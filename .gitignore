@@ -1,0 +1,9 @@
+# Rust build artifacts
+/target/
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+*.log

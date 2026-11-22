@@ -1,0 +1,424 @@
+use crate::types::{BotSnapshot, WorldFrameSnapshot};
+
+/// 3D 向量基础运算（UE4 左手系：+X前, +Y右, +Z上）
+#[inline]
+pub fn vec3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+pub fn vec3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+pub fn vec3_scale(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+#[inline]
+pub fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// 标准代数叉乘：在 UE4 左手系 (+X前, +Y右, +Z上) 中，
+/// W_up(0,0,1) x forward(1,0,0) = (0,1,0) = +Y (屏幕右侧)，
+/// forward(1,0,0) x right(0,1,0) = (0,0,1) = +Z (屏幕上方)。
+#[inline]
+pub fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+pub fn vec3_norm(v: [f64; 3]) -> f64 {
+    vec3_dot(v, v).sqrt()
+}
+
+#[inline]
+pub fn vec3_normalize(v: [f64; 3]) -> [f64; 3] {
+    let n = vec3_norm(v);
+    if n <= 1e-12 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [v[0] / n, v[1] / n, v[2] / n]
+    }
+}
+
+#[inline]
+pub fn to_f64_3(v: [f32; 3]) -> [f64; 3] {
+    [v[0] as f64, v[1] as f64, v[2] as f64]
+}
+
+/// 将角度归一化至 (-180.0, 180.0]
+#[inline]
+pub fn wrap_angle_deg(mut deg: f64) -> f64 {
+    deg %= 360.0;
+    if deg > 180.0 {
+        deg -= 360.0;
+    } else if deg <= -180.0 {
+        deg += 360.0;
+    }
+    deg
+}
+
+/// UE4 左手系视线单位向量：
+/// cam_rot = [Pitch, Yaw, Roll]（度），Pitch向上为正，Yaw顺时针向右为正。
+/// u_aim = [cos(pitch)*cos(yaw), cos(pitch)*sin(yaw), sin(pitch)]
+#[inline]
+pub fn aim_unit_vector(cam_rot: [f32; 3]) -> [f64; 3] {
+    let pitch = (cam_rot[0] as f64).to_radians();
+    let yaw = (cam_rot[1] as f64).to_radians();
+    let cp = pitch.cos();
+    [cp * yaw.cos(), cp * yaw.sin(), pitch.sin()]
+}
+
+/// 计算相机到目标的世界角 (pitch_deg, yaw_deg)
+#[inline]
+pub fn target_pitch_yaw_deg(cam_pos: [f32; 3], target_pos: [f32; 3]) -> (f64, f64) {
+    let diff = vec3_sub(to_f64_3(target_pos), to_f64_3(cam_pos));
+    let dist = vec3_norm(diff);
+    if dist <= 1e-9 {
+        return (0.0, 0.0);
+    }
+    let pitch = (diff[2] / dist).clamp(-1.0, 1.0).asin().to_degrees();
+    let yaw = diff[1].atan2(diff[0]).to_degrees();
+    (pitch, yaw)
+}
+
+/// 局部视图正交切平面（View-Aligned Target Plane）基向量
+#[derive(Debug, Clone, Copy)]
+pub struct ViewAlignedPlane {
+    pub origin: [f64; 3],
+    pub normal: [f64; 3],
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub distance: f64,
+}
+
+impl ViewAlignedPlane {
+    pub fn build(cam_pos: [f32; 3], target_pos: [f32; 3]) -> Option<Self> {
+        let p_cam = to_f64_3(cam_pos);
+        let t_pos = to_f64_3(target_pos);
+        let to_target = vec3_sub(t_pos, p_cam);
+        let d = vec3_norm(to_target);
+        if d <= 1e-6 {
+            return None;
+        }
+        let n = vec3_scale(to_target, 1.0 / d);
+        let w_up = [0.0, 0.0, 1.0];
+
+        // 退化保护：当视线几乎垂直向上/向下 (|n · W_up| > 0.999) 时，使用备用参考轴
+        let ref_up = if vec3_dot(n, w_up).abs() > 0.999 {
+            [1.0, 0.0, 0.0]
+        } else {
+            w_up
+        };
+
+        let e_x = vec3_normalize(vec3_cross(ref_up, n));
+        let e_y = vec3_normalize(vec3_cross(n, e_x));
+
+        Some(Self {
+            origin: t_pos,
+            normal: n,
+            right: e_x,
+            up: e_y,
+            distance: d,
+        })
+    }
+}
+
+/// 单次射线-靶面投影结果
+#[derive(Debug, Clone, Copy)]
+pub struct TargetProjection {
+    pub actor_id: u64,
+    pub target_pos: [f32; 3],
+    pub target_vel: [f32; 3],
+    pub target_dist_cm: f32,
+    pub target_radius_cm: f32,
+    pub target_half_height_cm: f32,
+    pub u_norm: f32,
+    pub v_norm: f32,
+    pub r_norm: f32,
+    pub delta_yaw_deg: f32,
+    pub delta_pitch_deg: f32,
+    pub angle_to_center_deg: f32,
+}
+
+/// 将相机视线投影到指定 Bot 的局部视图正交切平面上
+pub fn project_aim_onto_bot(
+    cam_pos: [f32; 3],
+    cam_rot: [f32; 3],
+    bot: &BotSnapshot,
+) -> Option<TargetProjection> {
+    let plane = ViewAlignedPlane::build(cam_pos, bot.pos)?;
+    let u_aim = aim_unit_vector(cam_rot);
+    let cos_theta = vec3_dot(u_aim, plane.normal);
+    let angle_deg = cos_theta.clamp(-1.0, 1.0).acos().to_degrees();
+
+    let r_eff = (bot.radius as f64).max(1e-3);
+    let h_eff = if bot.half_height > 1e-3 {
+        bot.half_height as f64
+    } else {
+        r_eff
+    };
+
+    let (u_norm, v_norm) = if cos_theta > 1e-5 {
+        let t = plane.distance / cos_theta;
+        let p_cam = to_f64_3(cam_pos);
+        let p_hit = vec3_add(p_cam, vec3_scale(u_aim, t));
+        let delta = vec3_sub(p_hit, plane.origin);
+        let u = vec3_dot(delta, plane.right) / r_eff;
+        let v = vec3_dot(delta, plane.up) / h_eff;
+        (u, v)
+    } else {
+        // 视线背离目标平面时使用角度投影兜底，避免除零或无穷大
+        let u = vec3_dot(u_aim, plane.right) * plane.distance / r_eff;
+        let v = vec3_dot(u_aim, plane.up) * plane.distance / h_eff;
+        (u, v)
+    };
+
+    let r_norm = (u_norm * u_norm + v_norm * v_norm).sqrt();
+    let (target_pitch, target_yaw) = target_pitch_yaw_deg(cam_pos, bot.pos);
+    let delta_yaw = wrap_angle_deg(cam_rot[1] as f64 - target_yaw);
+    let delta_pitch = cam_rot[0] as f64 - target_pitch;
+
+    Some(TargetProjection {
+        actor_id: bot.actor_id,
+        target_pos: bot.pos,
+        target_vel: bot.vel,
+        target_dist_cm: plane.distance as f32,
+        target_radius_cm: bot.radius,
+        target_half_height_cm: h_eff as f32,
+        u_norm: u_norm as f32,
+        v_norm: v_norm as f32,
+        r_norm: r_norm as f32,
+        delta_yaw_deg: delta_yaw as f32,
+        delta_pitch_deg: delta_pitch as f32,
+        angle_to_center_deg: angle_deg as f32,
+    })
+}
+
+/// 提取帧中有效的活动 Bot 切片
+#[inline]
+pub fn active_bots(frame: &WorldFrameSnapshot) -> &[BotSnapshot] {
+    let count = (frame.active_bots_count as usize).min(frame.bots.len());
+    &frame.bots[..count]
+}
+
+/// 防击杀消失与同帧瞬移回溯：
+/// 若帧 k 中目标列表相比 k-1 帧有目标消失，或某相同 actor_id 目标位置跳变 > 50.0 cm，
+/// 统一使用 k-1 帧的 bots 列表进行投影。
+pub fn select_bots_with_backtrack(frames: &[WorldFrameSnapshot], k: usize) -> &[BotSnapshot] {
+    let curr = active_bots(&frames[k]);
+    if k == 0 {
+        return curr;
+    }
+    let prev = active_bots(&frames[k - 1]);
+    if prev.is_empty() {
+        return curr;
+    }
+
+    const TELEPORT_THRESHOLD_CM: f64 = 50.0;
+
+    let mut need_backtrack = false;
+    for prev_bot in prev {
+        match curr.iter().find(|b| b.actor_id == prev_bot.actor_id) {
+            None => {
+                // 目标消失（击杀销毁等）
+                need_backtrack = true;
+                break;
+            }
+            Some(curr_bot) => {
+                let jump = vec3_norm(vec3_sub(to_f64_3(curr_bot.pos), to_f64_3(prev_bot.pos)));
+                if jump > TELEPORT_THRESHOLD_CM {
+                    // 同帧瞬移（重生复用 actor_id）
+                    need_backtrack = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if need_backtrack {
+        prev
+    } else {
+        curr
+    }
+}
+
+/// 计算单帧中视线与目标中心的夹角（度）
+#[inline]
+pub fn sightline_angle_deg(cam_pos: [f32; 3], cam_rot: [f32; 3], target_pos: [f32; 3]) -> f64 {
+    let u_aim = aim_unit_vector(cam_rot);
+    let to_target = vec3_sub(to_f64_3(target_pos), to_f64_3(cam_pos));
+    let d = vec3_norm(to_target);
+    if d <= 1e-9 {
+        return 0.0;
+    }
+    let n = vec3_scale(to_target, 1.0 / d);
+    vec3_dot(u_aim, n).clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+/// 意图目标 B* 锁定：
+/// 选取视线夹角 θ_i 最小的目标；若存在多个候选目标与最小夹角相差 <= 3.0°，
+/// 则优先选择过去 50ms 内视线正在逼近（夹角减小量最大）的目标。
+pub fn lock_intended_target(
+    frames: &[WorldFrameSnapshot],
+    k: usize,
+    candidates: &[BotSnapshot],
+) -> Option<BotSnapshot> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let frame = &frames[k];
+
+    let mut angles: Vec<(usize, f64)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (i, sightline_angle_deg(frame.cam_pos, frame.cam_rot, b.pos)))
+        .collect();
+    angles.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let min_angle = angles[0].1;
+    const CLOSE_ANGLE_TIE_DEG: f64 = 3.0;
+    let close_candidates: Vec<(usize, f64)> = angles
+        .iter()
+        .copied()
+        .filter(|&(_, ang)| (ang - min_angle) <= CLOSE_ANGLE_TIE_DEG)
+        .collect();
+
+    if close_candidates.len() == 1 || k == 0 {
+        return Some(candidates[close_candidates[0].0]);
+    }
+
+    // 寻找约 50ms 前的历史帧索引
+    let t_curr = frame.timestamp_ms;
+    let mut past_idx = k;
+    for j in (0..k).rev() {
+        past_idx = j;
+        if t_curr - frames[j].timestamp_ms >= 50.0 {
+            break;
+        }
+    }
+    let past_frame = &frames[past_idx];
+    let past_bots = active_bots(past_frame);
+
+    let mut best_idx = close_candidates[0].0;
+    let mut best_score = f64::NEG_INFINITY;
+
+    for (idx, curr_ang) in close_candidates {
+        let bot = &candidates[idx];
+        let past_pos = past_bots
+            .iter()
+            .find(|b| b.actor_id == bot.actor_id)
+            .map(|b| b.pos)
+            .unwrap_or(bot.pos);
+        let past_ang = sightline_angle_deg(past_frame.cam_pos, past_frame.cam_rot, past_pos);
+        // 逼近量 = past_ang - curr_ang（正值表示视线正在向该目标靠拢）
+        let approach_gain = past_ang - curr_ang;
+        // 综合评分：在角度相近的候选中优先逼近速度更快、当前更近的目标
+        let score = approach_gain - 0.25 * (curr_ang - min_angle);
+        if score > best_score {
+            best_score = score;
+            best_idx = idx;
+        }
+    }
+
+    Some(candidates[best_idx])
+}
+
+/// 开火事件检测结果
+#[derive(Debug, Clone)]
+pub struct DetectedShot {
+    pub shot_id: u32,
+    pub frame_idx: usize,
+    pub timestamp_ms: f64,
+    pub is_hit: bool,
+    pub projection: TargetProjection,
+    pub candidate_count: usize,
+    pub used_backtrack: bool,
+}
+
+/// 扫描全部帧，识别开火帧、命中状态（当帧或向后 50ms 窗口）及 3D 靶面投影
+pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedShot> {
+    if frames.len() < 2 {
+        return Vec::new();
+    }
+
+    // 预收集所有开火帧索引
+    let mut shot_indices: Vec<usize> = Vec::new();
+    for k in 1..frames.len() {
+        if frames[k].shots_fired_total > frames[k - 1].shots_fired_total {
+            shot_indices.push(k);
+        }
+    }
+
+    let mut shots = Vec::with_capacity(shot_indices.len());
+    let mut last_hit_consumed_frame: usize = 0;
+
+    for (shot_pos, &k) in shot_indices.iter().enumerate() {
+        let next_shot_idx = shot_indices
+            .get(shot_pos + 1)
+            .copied()
+            .unwrap_or(frames.len());
+        let t_shot = frames[k].timestamp_ms;
+
+        // 命中判定：当帧或向后 50ms 窗口内（且在下一发开火前）shots_hit_total 增加
+        let mut is_hit = false;
+        let search_start = k.max(last_hit_consumed_frame + 1);
+        for j in search_start..next_shot_idx {
+            if frames[j].timestamp_ms - t_shot > 50.0 {
+                break;
+            }
+            if frames[j].shots_hit_total > frames[j - 1].shots_hit_total {
+                is_hit = true;
+                last_hit_consumed_frame = j;
+                break;
+            }
+        }
+
+        let bots = select_bots_with_backtrack(frames, k);
+        let curr_bots = active_bots(&frames[k]);
+        let used_backtrack = !std::ptr::eq(bots.as_ptr(), curr_bots.as_ptr());
+
+        if let Some(target) = lock_intended_target(frames, k, bots) {
+            if let Some(proj) = project_aim_onto_bot(frames[k].cam_pos, frames[k].cam_rot, &target)
+            {
+                shots.push(DetectedShot {
+                    shot_id: (shots.len() + 1) as u32,
+                    frame_idx: k,
+                    timestamp_ms: t_shot,
+                    is_hit,
+                    projection: proj,
+                    candidate_count: bots.len(),
+                    used_backtrack,
+                });
+            }
+        }
+    }
+
+    shots
+}
+
+/// 将 2D 方向角（度，E=0°, N=90°, W=180°, S=270°）映射为 8 方向扇区标签
+pub fn angle_deg_to_sector_8way(angle_deg: f64) -> &'static str {
+    let mut a = angle_deg % 360.0;
+    if a < 0.0 {
+        a += 360.0;
+    }
+    let idx = (((a + 22.5) / 45.0).floor() as usize) % 8;
+    match idx {
+        0 => "E",
+        1 => "NE",
+        2 => "N",
+        3 => "NW",
+        4 => "W",
+        5 => "SW",
+        6 => "S",
+        _ => "SE",
+    }
+}
