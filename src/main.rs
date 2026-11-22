@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 
 use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, QpcClock};
-use kovaaks_telemetry::collector::perf_watcher::PerfWatcher;
+use kovaaks_telemetry::collector::perf_watcher::{
+    format_epoch_ms_iso8601, pick_frames_for_perf, span_shots, stash_matches_perf, PerfWatcher,
+};
 use kovaaks_telemetry::collector::raw_input::{spawn_raw_input_thread, RawInputAccumulator};
 use kovaaks_telemetry::exporter::ai_coach_schema::analyze_session;
 use kovaaks_telemetry::gui::{launch_gui, AppSharedState, CollectorStatus};
@@ -9,6 +11,7 @@ use kovaaks_telemetry::process::attach::ProcessHandle;
 use kovaaks_telemetry::process::scanner::scan_ue4_globals;
 use kovaaks_telemetry::process::ue4_reflection::{OffsetRegistry, Ue4Reflector};
 use kovaaks_telemetry::types::OfficialPerfSummary;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -145,6 +148,27 @@ fn format_epoch_date(days_since_1970: u64) -> String {
     format!("{:04}-{:02}-{:02}", year, m, d)
 }
 
+/// 对账诊断日志（任务包 A / 瓶颈 1）：追加写入 output/telemetry_reconcile.log。
+/// windows_subsystem 下 println 输出不可见，关键边界事件落盘便于实机快速重开复盘。
+/// 仅在状态跳变时写入（计数器重置、Bot 断流/恢复、perf 到达、帧窗决策、偏差告警），
+/// 不做每帧写入，避免影响 500Hz 采样循环。
+fn reconcile_log(data_root: &Path, msg: &str) {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let dir = data_root.join("output");
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("telemetry_reconcile.log"))
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "[{}] {}", format_epoch_ms_iso8601(now_ms), msg);
+    }
+}
+
 fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: PathBuf) {
     thread::Builder::new()
         .name("kovaaks-collector-500hz".to_string())
@@ -217,10 +241,13 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                 let mut prev_shots_fired: u32 = 0;
                 let mut prev_cam_rot: [f32; 3] = [0.0; 3];
                 let mut has_prev_rot = false;
-                let mut pending_completed_frames: Option<(
+                // 暂存队列（任务包 A）：快速重开可能连续产生多个待对账回合，
+                // 用 FIFO 队列替代单一 Option，避免后一次计数器重置覆盖前一次暂存。
+                let mut pending_completed_frames: VecDeque<(
                     i64,
                     Vec<kovaaks_telemetry::types::WorldFrameSnapshot>,
-                )> = None;
+                )> = VecDeque::new();
+                let mut prev_bots_count = 0u8;
 
                 while proc.is_alive() {
                     let now_ticks = sampler.clock.now_ticks();
@@ -238,13 +265,53 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                         cur_shots_hit = frame.shots_hit_total;
 
                         // If ShotsFired resets to 0 after shots were fired, stash prior buffer in case .perf is still flushing
+                        // 任务包 A：改为入队而非覆盖，保留连续快速重开的多个待对账回合。
                         if frame.shots_fired_total < prev_shots_fired && prev_shots_fired > 0 {
                             if !sampler.ring_buffer.is_empty() {
                                 let drained = sampler.ring_buffer.drain_to_vec();
-                                pending_completed_frames = Some((now_ticks, drained));
+                                reconcile_log(
+                                    &data_root,
+                                    &format!(
+                                        "计数器重置 {}→{}：暂存 {} 帧（队列长度 {}）",
+                                        prev_shots_fired,
+                                        frame.shots_fired_total,
+                                        drained.len(),
+                                        pending_completed_frames.len() + 1
+                                    ),
+                                );
+                                pending_completed_frames.push_back((now_ticks, drained));
+                                // 队列上限 3：超出时丢弃最旧暂存，防止无界增长
+                                while pending_completed_frames.len() > 3 {
+                                    pending_completed_frames.pop_front();
+                                    reconcile_log(&data_root, "暂存队列超过上限 3，丢弃最旧回合");
+                                }
                             }
                             challenge_start_ticks = Some(now_ticks);
                         }
+
+                        // Bot 断流/恢复诊断（瓶颈 1 根因排查）：遥测帧仅在 active_bots_count>0
+                        // 时入缓冲，中途 Bot 句柄丢失会造成帧窗截断（如 57/64 vs 97/105 案例），
+                        // 这里记录跳变便于实机定位上游采样问题。
+                        if prev_bots_count > 0 && cur_bots_count == 0 {
+                            reconcile_log(
+                                &data_root,
+                                &format!(
+                                    "Bot 断流：{}→0（当前累计开火 {}，ring {} 帧）",
+                                    prev_bots_count,
+                                    cur_shots_fired,
+                                    sampler.ring_buffer.len()
+                                ),
+                            );
+                        } else if prev_bots_count == 0 && cur_bots_count > 0 {
+                            reconcile_log(
+                                &data_root,
+                                &format!(
+                                    "Bot 恢复：0→{}（当前累计开火 {}）",
+                                    cur_bots_count, cur_shots_fired
+                                ),
+                            );
+                        }
+                        prev_bots_count = cur_bots_count;
 
                         let rot_moved = has_prev_rot
                             && ((frame.cam_rot[0] - prev_cam_rot[0]).abs() > 0.002
@@ -293,25 +360,66 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     // Poll for newly completed .perf / Stats.csv every ~250ms based on monotonic QPC clock
                     if sampler.clock.ticks_to_ms(now_ticks - last_perf_poll_ticks) >= 250.0 {
                         last_perf_poll_ticks = now_ticks;
-                        if let Some(perf_summary) = perf_watcher.poll_new_summary() {
+                        // 任务包 A：poll_new_summary 现按时间顺序返回全部新回合，逐个对账导出，
+                        // 快速重开时不再丢弃较早回合的 .perf。
+                        for perf_summary in perf_watcher.poll_new_summary() {
                             if let Ok(mut st) = shared_state.lock() {
                                 st.status = CollectorStatus::Exporting;
                             }
+                            reconcile_log(
+                                &data_root,
+                                &format!(
+                                    "perf 到达：{} 官方 {}/{} ts={}（暂存队列 {}）",
+                                    perf_summary.scenario_name,
+                                    perf_summary.official_shots_hit,
+                                    perf_summary.official_shots_fired,
+                                    perf_summary.timestamp_utc,
+                                    pending_completed_frames.len()
+                                ),
+                            );
 
-                            let mut frames = if let Some((stashed_ticks, stashed)) =
-                                pending_completed_frames.take()
-                            {
+                            // FIFO 配对：每个 perf 消费一个最旧暂存（若存在）。
+                            let stash_opt = pending_completed_frames.pop_front();
+                            let mut frames = if let Some((stashed_ticks, stashed)) = stash_opt {
                                 let age_ms = sampler.clock.ticks_to_ms(now_ticks - stashed_ticks);
-                                let stashed_shots =
-                                    stashed.last().map(|f| f.shots_fired_total).unwrap_or(0);
-                                let ring_len = sampler.ring_buffer.len();
-                                if age_ms <= 4500.0 && !stashed.is_empty()
-                                    && (ring_len < 1500
-                                        || stashed_shots == perf_summary.official_shots_fired)
-                                {
+                                if stash_matches_perf(
+                                    &stashed,
+                                    age_ms,
+                                    perf_summary.official_shots_fired,
+                                ) {
+                                    reconcile_log(
+                                        &data_root,
+                                        &format!(
+                                            "帧窗决策：stash 直接匹配（{} 帧，年龄 {:.0}ms）",
+                                            stashed.len(),
+                                            age_ms
+                                        ),
+                                    );
                                     stashed
                                 } else {
-                                    sampler.ring_buffer.drain_to_vec()
+                                    // stash 未直接匹配：排空 ring 后交由纯函数决策
+                                    // （连续合并 / ring 匹配 / stash 最优 / 过期丢弃）。
+                                    let ring_frames = sampler.ring_buffer.drain_to_vec();
+                                    let pick = pick_frames_for_perf(
+                                        Some((age_ms, stashed)),
+                                        ring_frames,
+                                        perf_summary.official_shots_fired,
+                                    );
+                                    // 未选用的 ring 帧按原顺序推回缓冲，留给下一回合
+                                    for f in pick.ring_leftover {
+                                        sampler.ring_buffer.push(f);
+                                    }
+                                    reconcile_log(
+                                        &data_root,
+                                        &format!(
+                                            "帧窗决策：{}（导出 {} 帧，span={}，官方 {}）",
+                                            pick.reason,
+                                            pick.frames.len(),
+                                            span_shots(&pick.frames),
+                                            perf_summary.official_shots_fired
+                                        ),
+                                    );
+                                    pick.frames
                                 }
                             } else {
                                 sampler.ring_buffer.drain_to_vec()
@@ -361,12 +469,31 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             challenge_start_ticks = None;
                             last_activity_ticks = None;
 
+                            // 对账偏差告警：切片后遥测开火增量与官方偏差超过 ±1 时落盘记录，
+                            // 便于实机快速重开验收时定位残余边界问题。
+                            let tel_span = span_shots(&frames);
+                            if tel_span.abs_diff(perf_summary.official_shots_fired) > 1 {
+                                reconcile_log(
+                                    &data_root,
+                                    &format!(
+                                        "对账偏差告警：遥测 span={} vs 官方 {}（{}）",
+                                        tel_span,
+                                        perf_summary.official_shots_fired,
+                                        perf_summary.scenario_name
+                                    ),
+                                );
+                            }
+
                             if !frames.is_empty() {
                                 if let Some(saved_path) = save_session_report_json(
                                     &data_root,
                                     &frames,
                                     Some(&perf_summary),
                                 ) {
+                                    reconcile_log(
+                                        &data_root,
+                                        &format!("导出完成：{}", saved_path.display()),
+                                    );
                                     if let Ok(mut st) = shared_state.lock() {
                                         st.latest_exported_session = Some(saved_path);
                                         st.status = CollectorStatus::IdleInMenu;
