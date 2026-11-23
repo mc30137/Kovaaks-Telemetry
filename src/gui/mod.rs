@@ -4,6 +4,10 @@
 
 pub mod app;
 pub mod coach_panel;
+pub mod data;
+pub(crate) mod tabs;
+pub(crate) mod theme;
+pub(crate) mod widgets;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
