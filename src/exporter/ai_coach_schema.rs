@@ -237,6 +237,8 @@ pub fn analyze_session(
         directional_anisotropy_8way,
         intra_run_fatigue_segments,
         shot_events,
+        // 临时占位：光束会话判定逻辑随任务书（一）完整文件应用后替换（当前回传文件被截断）
+        is_beam_tracking_session: false,
     }
 }
 

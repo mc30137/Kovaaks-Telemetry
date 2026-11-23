@@ -291,4 +291,7 @@ pub struct AiCoachSessionReport {
     pub directional_anisotropy_8way: DirectionalAnisotropy8Way,
     pub intra_run_fatigue_segments: Vec<FatigueSegment>,
     pub shot_events: Vec<ShotEventRecord>,
+    /// 是否为连续光束武器跟靶会话（基于计数器批量写入特征判定；为 true 时不产出离散甩枪与点击牵拉指标）
+    #[serde(default)]
+    pub is_beam_tracking_session: bool,
 }

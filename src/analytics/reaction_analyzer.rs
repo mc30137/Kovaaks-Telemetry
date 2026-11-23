@@ -1,5 +1,6 @@
 use crate::analytics::flick_analyzer::AnalyzedShotFlick;
 use crate::analytics::switching_analyzer::KillEvent;
+use crate::math::kinematics::{compute_ldlj, KinematicsSeries};
 use crate::types::{FatigueSegment, ReactionTimeFunnelMs, WorldFrameSnapshot};
 
 /// 聚合 4 阶段反应时间漏斗（TTFM -> 主拉枪 -> 微调 -> 扳机确认 -> 总 TTFS）
@@ -139,6 +140,117 @@ pub fn compute_fatigue_segments(
             } else {
                 0.0
             },
+        });
+    }
+
+    segments
+}
+
+/// 连续光束跟靶会话的对局内疲劳分段分析（按时间窗统计全帧/计数器口径，不依赖伪甩枪事件）：
+/// - `acc_pct`：分段内武器计数器跨度命中率（hit_span / fired_span * 100）
+/// - `ldlj`：分段内按 ~500ms（250 帧）子窗切分计算的 LDLJ 均值
+/// - `avg_ttk_ms` / `ttfm_ms`：连续光束无离散击杀 TTK 与甩枪 TTFM，固定为 0.0
+pub fn compute_beam_fatigue_segments(
+    frames: &[WorldFrameSnapshot],
+    kin: &KinematicsSeries,
+) -> Vec<FatigueSegment> {
+    if frames.len() < 2 {
+        return Vec::new();
+    }
+
+    let t_start_s = frames.first().map(|f| f.timestamp_ms * 1e-3).unwrap_or(0.0);
+    let t_end_s = frames.last().map(|f| f.timestamp_ms * 1e-3).unwrap_or(0.0);
+    let duration_s = (t_end_s - t_start_s).max(0.0);
+    if duration_s <= 1e-6 {
+        return Vec::new();
+    }
+
+    let num_segments: usize = if duration_s >= 30.0 {
+        ((duration_s / 20.0).round() as usize).clamp(3, 6)
+    } else if duration_s >= 3.0 {
+        3
+    } else {
+        1
+    };
+
+    let seg_len = duration_s / (num_segments as f64);
+    let mut segments = Vec::with_capacity(num_segments);
+
+    for seg_i in 0..num_segments {
+        let w_start = t_start_s + (seg_i as f64) * seg_len;
+        let w_end = if seg_i + 1 == num_segments {
+            t_end_s
+        } else {
+            w_start + seg_len
+        };
+
+        let mut fired_span = 0u32;
+        let mut hit_span = 0u32;
+        let mut first_idx: Option<usize> = None;
+        let mut last_idx: Option<usize> = None;
+
+        for k in 0..frames.len() {
+            let t_s = frames[k].timestamp_ms * 1e-3;
+            let in_window = if seg_i + 1 == num_segments {
+                t_s >= w_start && t_s <= w_end
+            } else {
+                t_s >= w_start && t_s < w_end
+            };
+            if in_window {
+                if first_idx.is_none() {
+                    first_idx = Some(k);
+                }
+                last_idx = Some(k);
+                if k > 0 {
+                    if frames[k].shots_fired_total > frames[k - 1].shots_fired_total {
+                        fired_span = fired_span.saturating_add(
+                            frames[k].shots_fired_total - frames[k - 1].shots_fired_total,
+                        );
+                    }
+                    if frames[k].shots_hit_total > frames[k - 1].shots_hit_total {
+                        hit_span = hit_span.saturating_add(
+                            frames[k].shots_hit_total - frames[k - 1].shots_hit_total,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 在当前分段内按 ~500ms（250 帧）子窗计算 LDLJ 均值，复用平滑度分析的整局切窗口径
+        let mut ldlj_sum = 0.0_f64;
+        let mut ldlj_cnt = 0_usize;
+        if let (Some(s_idx), Some(e_idx)) = (first_idx, last_idx) {
+            if e_idx >= s_idx + 25 {
+                let win = 250_usize;
+                let mut start = s_idx;
+                while start + 25 <= e_idx {
+                    let end = (start + win).min(e_idx);
+                    if let Some(val) = compute_ldlj(kin, start, end) {
+                        ldlj_sum += val;
+                        ldlj_cnt += 1;
+                    }
+                    if end == e_idx {
+                        break;
+                    }
+                    start += win;
+                }
+            }
+        }
+
+        segments.push(FatigueSegment {
+            window_sec: [w_start - t_start_s, w_end - t_start_s],
+            acc_pct: if fired_span > 0 {
+                (hit_span as f64 * 100.0 / fired_span as f64) as f32
+            } else {
+                0.0
+            },
+            avg_ttk_ms: 0.0,
+            ldlj: if ldlj_cnt > 0 {
+                (ldlj_sum / ldlj_cnt as f64) as f32
+            } else {
+                0.0
+            },
+            ttfm_ms: 0.0,
         });
     }
 

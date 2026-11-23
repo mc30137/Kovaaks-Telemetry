@@ -1,0 +1,3181 @@
+=== FILE: src\types.rs ===
+```rust
+use serde::{Deserialize, Serialize};
+
+pub const MAX_TRACKED_BOTS: usize = 16;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct BotSnapshot {
+    pub actor_id: u64,
+    pub pos: [f32; 3],       // UE4 左手系世界坐标 (X, Y, Z) 单位: cm (+X前, +Y右, +Z上)
+    pub vel: [f32; 3],       // 世界速度矢量 (Vx, Vy, Vz) 单位: cm/s
+    pub radius: f32,         // 碰撞体水平半径 R (cm)
+    pub half_height: f32,    // 碰撞体垂直半高 H (cm，球体则 H = R)
+    pub health: f32,
+    pub max_health: f32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct WorldFrameSnapshot {
+    pub timestamp_ms: f64,      // 相对对局开始的毫秒数 (500Hz, dt ≈ 2.0ms)
+    pub cam_pos: [f32; 3],      // 玩家相机世界坐标 (X, Y, Z) cm
+    pub cam_rot: [f32; 3],      // [Pitch, Yaw, Roll] 单位: 度 (Pitch向上为正, Yaw顺时针向右为正)
+    pub cam_fov: f32,           // 水平 FOV (如 103.0)
+    pub mouse_dx: i32,          // 本 2ms 窗口内累计 RawInput X counts
+    pub mouse_dy: i32,          // 本 2ms 窗口内累计 RawInput Y counts
+    pub lmb_pressed: bool,
+    pub shots_fired_total: u32,
+    pub shots_hit_total: u32,
+    pub damage_total: f32,
+    pub active_bots_count: u8,
+    pub bots: [BotSnapshot; 16],
+}
+
+impl Default for WorldFrameSnapshot {
+    fn default() -> Self {
+        Self {
+            timestamp_ms: 0.0,
+            cam_pos: [0.0; 3],
+            cam_rot: [0.0; 3],
+            cam_fov: 103.0,
+            mouse_dx: 0,
+            mouse_dy: 0,
+            lmb_pressed: false,
+            shots_fired_total: 0,
+            shots_hit_total: 0,
+            damage_total: 0.0,
+            active_bots_count: 0,
+            bots: [BotSnapshot::default(); 16],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OfficialPerfSummary {
+    pub perf_file_matched: bool,
+    pub scenario_name: String,
+    pub scenario_hash: String,
+    pub timestamp_utc: String,
+    pub duration_sec: f64,
+    pub official_shots_fired: u32,
+    pub official_shots_hit: u32,
+    pub official_kills: u32,
+    pub official_score: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IntegrityCheck {
+    pub perf_file_matched: bool,
+    pub official_shots_fired: u32,
+    pub telemetry_shots_fired: u32,
+    pub official_shots_hit: u32,
+    pub telemetry_shots_hit: u32,
+    pub official_score: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub scenario_name: String,
+    pub scenario_hash: String,
+    pub timestamp_utc: String,
+    pub duration_sec: f64,
+    pub sampling_rate_hz: f32,
+    pub raw_input_rate_hz: f32,
+    pub fov_horizontal: f32,
+    pub integrity_check: IntegrityCheck,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OverallSummary {
+    pub accuracy_pct: f32,
+    pub kills_total: u32,
+    pub avg_ttk_ms: f32,
+    pub median_ttk_ms: f32,
+    pub p90_ttk_ms: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct UvPoint {
+    pub u: f32,
+    pub v: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct SpreadStd {
+    pub u_std: f32,
+    pub v_std: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct QuadrantDistributionPct {
+    pub top_right: f32,
+    pub top_left: f32,
+    pub bottom_left: f32,
+    pub bottom_right: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct RadialZonePct {
+    #[serde(rename = "bullseye_0_to_0.33")]
+    pub bullseye_0_to_0_33: f32,
+    #[serde(rename = "inner_ring_0.33_to_0.66")]
+    pub inner_ring_0_33_to_0_66: f32,
+    #[serde(rename = "outer_edge_0.66_to_1.0")]
+    pub outer_edge_0_66_to_1_0: f32,
+    #[serde(rename = "near_miss_1.0_to_1.5")]
+    pub near_miss_1_0_to_1_5: f32,
+    #[serde(rename = "far_miss_gt_1.5")]
+    pub far_miss_gt_1_5: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct MissDirectionRoseDeg {
+    #[serde(rename = "E_0")]
+    pub e_0: f32,
+    #[serde(rename = "NE_45")]
+    pub ne_45: f32,
+    #[serde(rename = "N_90")]
+    pub n_90: f32,
+    #[serde(rename = "NW_135")]
+    pub nw_135: f32,
+    #[serde(rename = "W_180")]
+    pub w_180: f32,
+    #[serde(rename = "SW_225")]
+    pub sw_225: f32,
+    #[serde(rename = "S_270")]
+    pub s_270: f32,
+    #[serde(rename = "SE_315")]
+    pub se_315: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AccuracyHeatmap {
+    pub coordinate_system: String,
+    pub hit_centroid: UvPoint,
+    pub miss_centroid: UvPoint,
+    pub spread_std: SpreadStd,
+    pub quadrant_distribution_pct: QuadrantDistributionPct,
+    pub radial_zone_pct: RadialZonePct,
+    pub miss_direction_rose_deg: MissDirectionRoseDeg,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct InitialLandingClassificationPct {
+    pub on_target_initial: f32,
+    pub overshoot: f32,
+    pub undershoot: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FlickKinetics {
+    pub total_flicks_analyzed: u32,
+    pub avg_flick_angle_deg: f32,
+    pub avg_peak_angular_velocity_deg_s: f32,
+    pub initial_landing_classification_pct: InitialLandingClassificationPct,
+    pub avg_overshoot_magnitude_deg: f32,
+    pub avg_undershoot_magnitude_deg: f32,
+    pub avg_micro_correction_duration_ms: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct ReactionTimeFunnelMs {
+    pub ttfm_visual_confirmation_avg: f32,
+    pub primary_flick_transit_avg: f32,
+    pub micro_correction_avg: f32,
+    pub trigger_confirmation_delay_avg: f32,
+    pub total_ttfs_avg: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackingAnalysis {
+    pub applicable: bool,
+    pub velocity_gain_mean: f32,
+    pub velocity_gain_p25_p75: Option<[f32; 2]>,
+    pub reversal_reaction_latency_ms_avg: f32,
+    pub steady_state_rmse_deg: f32,
+    pub time_on_target_pct: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClickDisturbance {
+    pub avg_pre_click_12ms_drift_norm: f32,
+    pub click_tension_induced_misses_count: u32,
+    pub dominant_pull_direction: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SmoothnessAndMechanics {
+    pub log_dimensionless_jerk_avg: f32,
+    pub velocity_cv_steady: f32,
+    pub high_freq_tremor_8_25hz_power_ratio: f32,
+    pub click_disturbance: ClickDisturbance,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct TargetSwitching {
+    pub avg_path_efficiency_ratio: f32,
+    pub avg_overkill_stop_delay_ms: f32,
+    pub nearest_neighbor_selection_optimality_pct: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct DirectionalSectorStats {
+    pub count: u32,
+    pub acc_pct: f32,
+    pub overshoot_pct: f32,
+    pub undershoot_pct: f32,
+    pub avg_peak_vel: f32,
+    pub path_eff: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DirectionalAnisotropy8Way {
+    #[serde(rename = "E")]
+    pub e: DirectionalSectorStats,
+    #[serde(rename = "NE")]
+    pub ne: DirectionalSectorStats,
+    #[serde(rename = "N")]
+    pub n: DirectionalSectorStats,
+    #[serde(rename = "NW")]
+    pub nw: DirectionalSectorStats,
+    #[serde(rename = "W")]
+    pub w: DirectionalSectorStats,
+    #[serde(rename = "SW")]
+    pub sw: DirectionalSectorStats,
+    #[serde(rename = "S")]
+    pub s: DirectionalSectorStats,
+    #[serde(rename = "SE")]
+    pub se: DirectionalSectorStats,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FatigueSegment {
+    pub window_sec: [f64; 2],
+    pub acc_pct: f32,
+    pub avg_ttk_ms: f32,
+    pub ldlj: f32,
+    pub ttfm_ms: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShotEventRecord {
+    pub shot_id: u32,
+    pub t_ms: f64,
+    pub is_hit: bool,
+    pub u_norm: f32,
+    pub v_norm: f32,
+    pub r_norm: f32,
+    pub target_dist_cm: f32,
+    pub target_radius_cm: f32,
+    pub flick_angle_deg: f32,
+    pub direction_sector: String,
+    pub ttfm_ms: f32,
+    pub primary_flick_ms: f32,
+    pub micro_corr_ms: f32,
+    pub trigger_delay_ms: f32,
+    pub landing_type: String,
+    pub landing_ratio: f32,
+    pub path_eff: f32,
+    pub pre_click_drift_norm: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AiCoachSessionReport {
+    pub schema_version: String,
+    pub session_meta: SessionMeta,
+    pub overall_summary: OverallSummary,
+    pub accuracy_heatmap: AccuracyHeatmap,
+    pub flick_kinetics: FlickKinetics,
+    pub reaction_time_funnel_ms: ReactionTimeFunnelMs,
+    pub tracking_analysis: TrackingAnalysis,
+    pub smoothness_and_mechanics: SmoothnessAndMechanics,
+    pub target_switching: TargetSwitching,
+    pub directional_anisotropy_8way: DirectionalAnisotropy8Way,
+    pub intra_run_fatigue_segments: Vec<FatigueSegment>,
+    pub shot_events: Vec<ShotEventRecord>,
+}
+```
+=== END ===
+
+=== FILE: src\exporter\ai_coach_schema.rs ===
+```rust
+use crate::analytics::{
+    flick_analyzer::analyze_flicks,
+    heatmap::compute_accuracy_heatmap,
+    reaction_analyzer::{compute_fatigue_segments, compute_reaction_funnel},
+    smoothness_analyzer::analyze_smoothness,
+    switching_analyzer::{analyze_target_switching, detect_kills},
+    tracking_analyzer::analyze_tracking,
+};
+use crate::math::{kinematics::compute_kinematics, projection_3d::detect_and_project_shots};
+use crate::types::{
+    AiCoachSessionReport, IntegrityCheck, OfficialPerfSummary, OverallSummary, SessionMeta,
+    ShotEventRecord, WorldFrameSnapshot,
+};
+
+fn percentile_f32(sorted: &[f32], p: f64) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let idx = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = (idx - lo as f64) as f32;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// 估算 RawInput 有效上报率（Hz）：统计存在非零鼠标位移的帧率或与采样率对齐
+fn estimate_raw_input_rate_hz(frames: &[WorldFrameSnapshot], sampling_rate_hz: f32) -> f32 {
+    if frames.len() < 2 {
+        return sampling_rate_hz;
+    }
+    let duration_s = (frames.last().unwrap().timestamp_ms - frames.first().unwrap().timestamp_ms)
+        * 1e-3;
+    if duration_s <= 1e-6 {
+        return sampling_rate_hz;
+    }
+    let nonzero_mouse_frames = frames
+        .iter()
+        .filter(|f| f.mouse_dx != 0 || f.mouse_dy != 0)
+        .count();
+    if nonzero_mouse_frames == 0 {
+        sampling_rate_hz
+    } else {
+        let active_rate = (nonzero_mouse_frames as f64 / duration_s) as f32;
+        // 若多数帧均有 RawInput 计数，说明底层轮询率至少达到采样率
+        active_rate.max(sampling_rate_hz)
+    }
+}
+
+/// 计算帧序列中武器计数器的累计正向增量跨度 `(fired_span, hit_span)`。
+/// 用于连续光束/追踪武器（~50Hz 批量写内存，每批 ~10 tick）的对账口径对齐。
+fn compute_counter_spans(frames: &[WorldFrameSnapshot]) -> (u32, u32) {
+    let mut fired_span = 0u32;
+    let mut hit_span = 0u32;
+    for w in frames.windows(2) {
+        if w[1].shots_fired_total > w[0].shots_fired_total {
+            fired_span =
+                fired_span.saturating_add(w[1].shots_fired_total - w[0].shots_fired_total);
+        }
+        if w[1].shots_hit_total > w[0].shots_hit_total {
+            hit_span = hit_span.saturating_add(w[1].shots_hit_total - w[0].shots_hit_total);
+        }
+    }
+    (fired_span, hit_span)
+}
+
+/// KovaaK's 瞄准遥测纯算法解算层总入口
+pub fn analyze_session(
+    frames: &[WorldFrameSnapshot],
+    perf: Option<&OfficialPerfSummary>,
+) -> AiCoachSessionReport {
+    let kin = compute_kinematics(frames);
+    let detected_shots = detect_and_project_shots(frames);
+    let kills = detect_kills(frames, &detected_shots);
+
+    let accuracy_heatmap = compute_accuracy_heatmap(&detected_shots);
+    let (analyzed_flicks, flick_kinetics, directional_anisotropy_8way) =
+        analyze_flicks(frames, &kin, &detected_shots);
+    let reaction_time_funnel_ms = compute_reaction_funnel(&analyzed_flicks);
+    let tracking_analysis = analyze_tracking(frames, &kin);
+    let (smoothness_and_mechanics, per_shot_drifts) =
+        analyze_smoothness(frames, &kin, &analyzed_flicks);
+    let target_switching = analyze_target_switching(frames, &analyzed_flicks, &kills);
+    let intra_run_fatigue_segments = compute_fatigue_segments(frames, &analyzed_flicks, &kills);
+
+    // 汇总每发开火明细记录（光束场景下保持 ~50Hz 批事件采样点，供热力图与时间轴使用）
+    let mut shot_events = Vec::with_capacity(analyzed_flicks.len());
+    for (idx, item) in analyzed_flicks.iter().enumerate() {
+        let drift = per_shot_drifts.get(idx).copied().unwrap_or(0.0);
+        shot_events.push(ShotEventRecord {
+            shot_id: item.shot.shot_id,
+            t_ms: item.shot.timestamp_ms,
+            is_hit: item.shot.is_hit,
+            u_norm: item.shot.projection.u_norm,
+            v_norm: item.shot.projection.v_norm,
+            r_norm: item.shot.projection.r_norm,
+            target_dist_cm: item.shot.projection.target_dist_cm,
+            target_radius_cm: item.shot.projection.target_radius_cm,
+            flick_angle_deg: item.sub.flick_angle_deg,
+            direction_sector: item.sub.direction_sector.clone(),
+            ttfm_ms: item.sub.ttfm_ms,
+            primary_flick_ms: item.sub.primary_flick_ms,
+            micro_corr_ms: item.sub.micro_corr_ms,
+            trigger_delay_ms: item.sub.trigger_delay_ms,
+            landing_type: item.sub.landing_type.as_str().to_string(),
+            landing_ratio: item.sub.landing_ratio,
+            path_eff: item.sub.path_eff,
+            pre_click_drift_norm: drift,
+        });
+    }
+
+    // 统计遥测总开火与总命中：
+    // 点击/常规场景下每次开火计数器 +1，event_fired == counter_fired_span；
+    // 连续光束武器（如 Whisphere）下游戏按 ~50Hz 批量写入计数器（每次 +10），
+    // 当 counter_fired_span > event_fired * 2 时，IntegrityCheck 采用帧计数器跨度对账。
+    let event_fired = detected_shots.len() as u32;
+    let event_hit = detected_shots.iter().filter(|s| s.is_hit).count() as u32;
+    let (counter_fired_span, counter_hit_span) = compute_counter_spans(frames);
+    let (telemetry_shots_fired, telemetry_shots_hit) =
+        if counter_fired_span > event_fired.saturating_mul(2) {
+            (counter_fired_span, counter_hit_span)
+        } else {
+            (event_fired, event_hit)
+        };
+
+    let duration_sec_telemetry = if frames.len() >= 2 {
+        ((frames.last().unwrap().timestamp_ms - frames.first().unwrap().timestamp_ms) * 1e-3)
+            .max(0.0)
+    } else {
+        0.0
+    };
+
+    let fov_horizontal = frames.first().map(|f| f.cam_fov).unwrap_or(103.0);
+    let sampling_rate_hz = kin.sampling_rate_hz as f32;
+    let raw_input_rate_hz = estimate_raw_input_rate_hz(frames, sampling_rate_hz);
+
+    let (session_meta, kills_total, accuracy_pct) = if let Some(p) = perf {
+        let acc = if p.official_shots_fired > 0 {
+            (p.official_shots_hit as f64 * 100.0 / p.official_shots_fired as f64) as f32
+        } else if telemetry_shots_fired > 0 {
+            (telemetry_shots_hit as f64 * 100.0 / telemetry_shots_fired as f64) as f32
+        } else {
+            0.0
+        };
+        let meta = SessionMeta {
+            scenario_name: p.scenario_name.clone(),
+            scenario_hash: p.scenario_hash.clone(),
+            timestamp_utc: p.timestamp_utc.clone(),
+            duration_sec: if p.duration_sec > 0.0 {
+                p.duration_sec
+            } else {
+                duration_sec_telemetry
+            },
+            sampling_rate_hz,
+            raw_input_rate_hz,
+            fov_horizontal,
+            integrity_check: IntegrityCheck {
+                perf_file_matched: p.perf_file_matched,
+                official_shots_fired: p.official_shots_fired,
+                telemetry_shots_fired,
+                official_shots_hit: p.official_shots_hit,
+                telemetry_shots_hit,
+                official_score: p.official_score,
+            },
+        };
+        // 当已匹配官方成绩文件（或官方开火计数 > 0）时，无条件信任官方击杀数 p.official_kills
+        // （即使 0 击杀连续跟靶场景 p.official_kills == 0，也绝不回退到启发式 kills.len()）；
+        // 仅在未匹配官方成绩时才回退启发式击杀数。
+        let total_kills = if p.perf_file_matched || p.official_shots_fired > 0 {
+            p.official_kills
+        } else {
+            kills.len() as u32
+        };
+        (meta, total_kills, acc)
+    } else {
+        let acc = if telemetry_shots_fired > 0 {
+            (telemetry_shots_hit as f64 * 100.0 / telemetry_shots_fired as f64) as f32
+        } else {
+            0.0
+        };
+        let meta = SessionMeta {
+            scenario_name: "Unknown".to_string(),
+            scenario_hash: String::new(),
+            timestamp_utc: String::new(),
+            duration_sec: duration_sec_telemetry,
+            sampling_rate_hz,
+            raw_input_rate_hz,
+            fov_horizontal,
+            integrity_check: IntegrityCheck {
+                perf_file_matched: false,
+                official_shots_fired: 0,
+                telemetry_shots_fired,
+                official_shots_hit: 0,
+                telemetry_shots_hit,
+                official_score: 0.0,
+            },
+        };
+        (meta, kills.len() as u32, acc)
+    };
+
+    // TTK 均值、中位数、P90：
+    // 若 kills_total == 0（如 0 击杀连续跟靶局），三项 TTK 指标强制归零，
+    // 忽略启发式 detect_kills 因单帧位移 >50cm 误触发的伪击杀事件。
+    let (avg_ttk_ms, median_ttk_ms, p90_ttk_ms) = if kills_total == 0 {
+        (0.0, 0.0, 0.0)
+    } else {
+        let mut ttks: Vec<f32> = kills.iter().filter_map(|k| k.ttk_ms).collect();
+        ttks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let avg = if !ttks.is_empty() {
+            (ttks.iter().map(|&v| v as f64).sum::<f64>() / ttks.len() as f64) as f32
+        } else {
+            0.0
+        };
+        (avg, percentile_f32(&ttks, 0.50), percentile_f32(&ttks, 0.90))
+    };
+
+    let overall_summary = OverallSummary {
+        accuracy_pct,
+        kills_total,
+        avg_ttk_ms,
+        median_ttk_ms,
+        p90_ttk_ms,
+    };
+
+    AiCoachSessionReport {
+        schema_version: "1.0.0".to_string(),
+        session_meta,
+        overall_summary,
+        accuracy_heatmap,
+        flick_kinetics,
+        reaction_time_funnel_ms,
+        tracking_analysis,
+        smoothness_and_mechanics,
+        target_switching,
+        directional_anisotropy_8way,
+        intra_run_fatigue_segments,
+        shot_events,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::BotSnapshot;
+
+    /// 验证连续光束武器（~50Hz 批量写入，每次 +10 发）下：
+    /// `shot_events` 保持 ~50Hz 批事件列表，而 `integrity_check` 采用帧计数器总跨度（span）对账。
+    #[test]
+    fn test_beam_weapon_batched_counter_integrity_uses_span() {
+        let bot = BotSnapshot {
+            actor_id: 5001,
+            pos: [3000.0, 0.0, 0.0],
+            vel: [0.0, 400.0, 0.0],
+            radius: 70.0,
+            half_height: 70.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+
+        // 构造 301 帧（600ms @ 500Hz）：每 10 帧（20ms）批量增加 10 发开火、4 发命中，共 30 批 = 300 发 / 120 命中
+        let mut frames = Vec::with_capacity(301);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+        for i in 0..=300 {
+            if i > 0 && i % 10 == 0 {
+                fired += 10;
+                hit += 4;
+            }
+            let mut f = WorldFrameSnapshot {
+                timestamp_ms: i as f64 * 2.0,
+                cam_pos: [0.0, 0.0, 0.0],
+                cam_rot: [0.0, 0.0, 0.0],
+                cam_fov: 103.0,
+                lmb_pressed: true,
+                shots_fired_total: fired,
+                shots_hit_total: hit,
+                damage_total: hit as f32,
+                active_bots_count: 1,
+                ..Default::default()
+            };
+            f.bots[0] = bot;
+            frames.push(f);
+        }
+
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "Whisphere Viscose Easier".to_string(),
+            scenario_hash: "684cf97b1840961fa62be90b299754fd".to_string(),
+            timestamp_utc: "2026-11-22T20:10:16Z".to_string(),
+            duration_sec: 0.6,
+            official_shots_fired: 300,
+            official_shots_hit: 120,
+            official_kills: 0,
+            official_score: 120.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert_eq!(
+            report.shot_events.len(),
+            30,
+            "shot_events 应保留 30 个 ~50Hz 批量采样点"
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_fired, 300,
+            "光束场景 telemetry_shots_fired 应采用帧计数器 span (300)"
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_hit, 120,
+            "光束场景 telemetry_shots_hit 应采用帧计数器 span (120)"
+        );
+    }
+
+    /// 验证当官方成绩已匹配且 `official_kills == 0`（如 0 击杀连续跟靶场景 `VT Controlsphere`）时：
+    /// 即使帧序列中 Bot 坐标发生 >50cm 跳变触发启发式伪击杀，导出报告的
+    /// `overall_summary.kills_total` 仍严格为 `0`，且 `avg_ttk_ms / median_ttk_ms / p90_ttk_ms` 强制归零。
+    #[test]
+    fn test_zero_official_kills_suppresses_heuristic_false_kills() {
+        let base_bot = BotSnapshot {
+            actor_id: 6001,
+            pos: [1000.0, 0.0, 0.0],
+            vel: [0.0, 200.0, 0.0],
+            radius: 50.0,
+            half_height: 50.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+
+        let mut frames = Vec::with_capacity(200);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+        for i in 0..200 {
+            let mut bot = base_bot;
+            // 在第 20 帧与第 80 帧连续命中同一目标，并在第 80 帧及第 150 帧制造 >50cm 单帧坐标跳变，
+            // 使启发式 detect_kills 产生伪击杀与非零 TTK 样本
+            if i == 20 || i == 80 || i == 110 || i == 150 {
+                fired += 1;
+                hit += 1;
+            }
+            if i >= 80 && i < 150 {
+                bot.pos = [1000.0, 400.0, 0.0]; // 单帧位移 400cm (> 50cm)
+            } else if i >= 150 {
+                bot.pos = [1000.0, -400.0, 0.0]; // 再次单帧位移 800cm (> 50cm)
+            }
+            let mut f = WorldFrameSnapshot {
+                timestamp_ms: i as f64 * 2.0,
+                cam_pos: [0.0, 0.0, 0.0],
+                cam_rot: [0.0, 0.0, 0.0],
+                cam_fov: 103.0,
+                lmb_pressed: true,
+                shots_fired_total: fired,
+                shots_hit_total: hit,
+                damage_total: hit as f32,
+                active_bots_count: 1,
+                ..Default::default()
+            };
+            f.bots[0] = bot;
+            frames.push(f);
+        }
+
+        // 对照组：无官方 perf 时，启发式 detect_kills 会因 >50cm 跳变误检出伪击杀
+        let unverified_report = analyze_session(&frames, None);
+        assert!(
+            unverified_report.overall_summary.kills_total > 0,
+            "对照组在无官方 perf 时应触发启发式击杀"
+        );
+
+        // 实验组：官方 perf 已匹配且 official_kills == 0，必须压制启发式伪击杀并将 TTK 归零
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "VT Controlsphere Viscose Easier".to_string(),
+            scenario_hash: "2458be04be3c4d6923295d790c3e7e06".to_string(),
+            timestamp_utc: "2026-11-22T20:32:57Z".to_string(),
+            duration_sec: 0.4,
+            official_shots_fired: 4,
+            official_shots_hit: 4,
+            official_kills: 0,
+            official_score: 400.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert_eq!(
+            report.overall_summary.kills_total, 0,
+            "已匹配官方 0 击杀的跟靶局不得回退到启发式伪击杀数"
+        );
+        assert_eq!(
+            report.overall_summary.avg_ttk_ms, 0.0,
+            "0 击杀跟靶局 avg_ttk_ms 必须强制为 0.0"
+        );
+        assert_eq!(report.overall_summary.median_ttk_ms, 0.0);
+        assert_eq!(report.overall_summary.p90_ttk_ms, 0.0);
+    }
+}
+```
+=== END ===
+
+=== FILE: src\analytics\mod.rs ===
+```rust
+pub mod flick_analyzer;
+pub mod heatmap;
+pub mod reaction_analyzer;
+pub mod smoothness_analyzer;
+pub mod switching_analyzer;
+pub mod tracking_analyzer;
+```
+=== END ===
+
+=== FILE: src\analytics\flick_analyzer.rs ===
+```rust
+use crate::math::kinematics::{compute_ldlj, KinematicsSeries};
+use crate::math::projection_3d::{active_bots, DetectedShot};
+use crate::math::submovement::{analyze_submovement, LandingType, SubmovementResult};
+use crate::types::{
+    DirectionalAnisotropy8Way, DirectionalSectorStats, FlickKinetics,
+    InitialLandingClassificationPct, WorldFrameSnapshot,
+};
+
+#[derive(Debug, Clone)]
+pub struct AnalyzedShotFlick {
+    pub shot: DetectedShot,
+    pub sub: SubmovementResult,
+    pub ldlj: Option<f64>,
+}
+
+/// 确定单发开火对应的拉枪起始帧索引 t_0
+fn find_segment_start(
+    frames: &[WorldFrameSnapshot],
+    shots: &[DetectedShot],
+    shot_pos: usize,
+) -> usize {
+    let shot = &shots[shot_pos];
+    let shot_idx = shot.frame_idx;
+    let target_id = shot.projection.actor_id;
+
+    let min_idx = if shot_pos == 0 {
+        0
+    } else {
+        shots[shot_pos - 1].frame_idx
+    };
+
+    // 若目标在 [min_idx, shot_idx] 期间才首次出现，则以目标出现帧作为视觉刺激起点 t_0
+    let mut first_seen = min_idx;
+    for i in min_idx..=shot_idx {
+        if active_bots(&frames[i])
+            .iter()
+            .any(|b| b.actor_id == target_id)
+        {
+            first_seen = i;
+            break;
+        }
+    }
+
+    // 上限回溯窗口 2000ms，避免超长空闲期拉偏起始点
+    let t_shot = frames[shot_idx].timestamp_ms;
+    let mut start_idx = first_seen;
+    while start_idx < shot_idx && (t_shot - frames[start_idx].timestamp_ms) > 2000.0 {
+        start_idx += 1;
+    }
+    start_idx
+}
+
+#[derive(Default)]
+struct SectorAccum {
+    count: u32,
+    hits: u32,
+    overshoots: u32,
+    undershoots: u32,
+    peak_vel_sum: f64,
+    path_eff_sum: f64,
+}
+
+impl SectorAccum {
+    fn push(&mut self, item: &AnalyzedShotFlick) {
+        self.count += 1;
+        if item.shot.is_hit {
+            self.hits += 1;
+        }
+        match item.sub.landing_type {
+            LandingType::Overshoot => self.overshoots += 1,
+            LandingType::Undershoot => self.undershoots += 1,
+            LandingType::OnTarget => {}
+        }
+        self.peak_vel_sum += item.sub.peak_angular_velocity_deg_s as f64;
+        self.path_eff_sum += item.sub.path_eff as f64;
+    }
+
+    fn finalize(&self) -> DirectionalSectorStats {
+        if self.count == 0 {
+            return DirectionalSectorStats::default();
+        }
+        let c = self.count as f64;
+        DirectionalSectorStats {
+            count: self.count,
+            acc_pct: (self.hits as f64 * 100.0 / c) as f32,
+            overshoot_pct: (self.overshoots as f64 * 100.0 / c) as f32,
+            undershoot_pct: (self.undershoots as f64 * 100.0 / c) as f32,
+            avg_peak_vel: (self.peak_vel_sum / c) as f32,
+            path_eff: (self.path_eff_sum / c) as f32,
+        }
+    }
+}
+
+/// 执行全部开火事件的拉枪动力学分析与 8 方向各向异性汇总
+pub fn analyze_flicks(
+    frames: &[WorldFrameSnapshot],
+    kin: &KinematicsSeries,
+    shots: &[DetectedShot],
+) -> (
+    Vec<AnalyzedShotFlick>,
+    FlickKinetics,
+    DirectionalAnisotropy8Way,
+) {
+    let mut analyzed = Vec::with_capacity(shots.len());
+
+    for (idx, shot) in shots.iter().enumerate() {
+        let seg_start = find_segment_start(frames, shots, idx);
+        let sub = analyze_submovement(
+            frames,
+            kin,
+            seg_start,
+            shot.frame_idx,
+            shot.projection.target_pos,
+            shot.projection.target_radius_cm,
+            shot.projection.target_dist_cm,
+        );
+        let ldlj = compute_ldlj(kin, sub.move_onset_idx, sub.shot_idx);
+        analyzed.push(AnalyzedShotFlick {
+            shot: shot.clone(),
+            sub,
+            ldlj,
+        });
+    }
+
+    // 筛选有效拉枪（flick_angle >= 0.5°）；若全部小于阈值则退回全部开火以保持非空统计
+    let valid_flicks: Vec<&AnalyzedShotFlick> = {
+        let filtered: Vec<&AnalyzedShotFlick> = analyzed
+            .iter()
+            .filter(|a| a.sub.flick_angle_deg >= 0.5)
+            .collect();
+        if filtered.is_empty() {
+            analyzed.iter().collect()
+        } else {
+            filtered
+        }
+    };
+
+    let mut kinetics = FlickKinetics::default();
+    if !valid_flicks.is_empty() {
+        let n = valid_flicks.len() as f64;
+        let mut angle_sum = 0.0_f64;
+        let mut peak_vel_sum = 0.0_f64;
+        let mut micro_sum = 0.0_f64;
+
+        let mut on_target_cnt = 0_usize;
+        let mut overshoot_cnt = 0_usize;
+        let mut undershoot_cnt = 0_usize;
+        let mut overshoot_mag_sum = 0.0_f64;
+        let mut undershoot_mag_sum = 0.0_f64;
+
+        for f in &valid_flicks {
+            angle_sum += f.sub.flick_angle_deg as f64;
+            peak_vel_sum += f.sub.peak_angular_velocity_deg_s as f64;
+            micro_sum += f.sub.micro_corr_ms as f64;
+
+            match f.sub.landing_type {
+                LandingType::OnTarget => on_target_cnt += 1,
+                LandingType::Overshoot => {
+                    overshoot_cnt += 1;
+                    overshoot_mag_sum += f.sub.overshoot_magnitude_deg as f64;
+                }
+                LandingType::Undershoot => {
+                    undershoot_cnt += 1;
+                    undershoot_mag_sum += f.sub.undershoot_magnitude_deg as f64;
+                }
+            }
+        }
+
+        kinetics.total_flicks_analyzed = valid_flicks.len() as u32;
+        kinetics.avg_flick_angle_deg = (angle_sum / n) as f32;
+        kinetics.avg_peak_angular_velocity_deg_s = (peak_vel_sum / n) as f32;
+        kinetics.initial_landing_classification_pct = InitialLandingClassificationPct {
+            on_target_initial: (on_target_cnt as f64 * 100.0 / n) as f32,
+            overshoot: (overshoot_cnt as f64 * 100.0 / n) as f32,
+            undershoot: (undershoot_cnt as f64 * 100.0 / n) as f32,
+        };
+        kinetics.avg_overshoot_magnitude_deg = if overshoot_cnt > 0 {
+            (overshoot_mag_sum / overshoot_cnt as f64) as f32
+        } else {
+            0.0
+        };
+        kinetics.avg_undershoot_magnitude_deg = if undershoot_cnt > 0 {
+            (undershoot_mag_sum / undershoot_cnt as f64) as f32
+        } else {
+            0.0
+        };
+        kinetics.avg_micro_correction_duration_ms = (micro_sum / n) as f32;
+    }
+
+    // 8 方向各向异性统计
+    let mut e = SectorAccum::default();
+    let mut ne = SectorAccum::default();
+    let mut n_sec = SectorAccum::default();
+    let mut nw = SectorAccum::default();
+    let mut w = SectorAccum::default();
+    let mut sw = SectorAccum::default();
+    let mut s = SectorAccum::default();
+    let mut se = SectorAccum::default();
+
+    for item in &analyzed {
+        match item.sub.direction_sector.as_str() {
+            "E" => e.push(item),
+            "NE" => ne.push(item),
+            "N" => n_sec.push(item),
+            "NW" => nw.push(item),
+            "W" => w.push(item),
+            "SW" => sw.push(item),
+            "S" => s.push(item),
+            "SE" => se.push(item),
+            _ => e.push(item),
+        }
+    }
+
+    let anisotropy = DirectionalAnisotropy8Way {
+        e: e.finalize(),
+        ne: ne.finalize(),
+        n: n_sec.finalize(),
+        nw: nw.finalize(),
+        w: w.finalize(),
+        sw: sw.finalize(),
+        s: s.finalize(),
+        se: se.finalize(),
+    };
+
+    (analyzed, kinetics, anisotropy)
+}
+```
+=== END ===
+
+=== FILE: src\analytics\reaction_analyzer.rs ===
+```rust
+use crate::analytics::flick_analyzer::AnalyzedShotFlick;
+use crate::analytics::switching_analyzer::KillEvent;
+use crate::types::{FatigueSegment, ReactionTimeFunnelMs, WorldFrameSnapshot};
+
+/// 聚合 4 阶段反应时间漏斗（TTFM -> 主拉枪 -> 微调 -> 扳机确认 -> 总 TTFS）
+pub fn compute_reaction_funnel(flicks: &[AnalyzedShotFlick]) -> ReactionTimeFunnelMs {
+    if flicks.is_empty() {
+        return ReactionTimeFunnelMs::default();
+    }
+
+    let n = flicks.len() as f64;
+    let mut ttfm_sum = 0.0_f64;
+    let mut primary_sum = 0.0_f64;
+    let mut micro_sum = 0.0_f64;
+    let mut trigger_sum = 0.0_f64;
+    let mut total_sum = 0.0_f64;
+
+    for f in flicks {
+        let ttfm = f.sub.ttfm_ms as f64;
+        let primary = f.sub.primary_flick_ms as f64;
+        let micro = f.sub.micro_corr_ms as f64;
+        let trigger = f.sub.trigger_delay_ms as f64;
+
+        ttfm_sum += ttfm;
+        primary_sum += primary;
+        micro_sum += micro;
+        trigger_sum += trigger;
+        total_sum += ttfm + primary + micro + trigger;
+    }
+
+    ReactionTimeFunnelMs {
+        ttfm_visual_confirmation_avg: (ttfm_sum / n) as f32,
+        primary_flick_transit_avg: (primary_sum / n) as f32,
+        micro_correction_avg: (micro_sum / n) as f32,
+        trigger_confirmation_delay_avg: (trigger_sum / n) as f32,
+        total_ttfs_avg: (total_sum / n) as f32,
+    }
+}
+
+/// 对局内疲劳分段分析（将对局按时间均匀切分为 3 段或 20s 窗口，追踪命中率/TTK/LDLJ/TTFM 衰减）
+pub fn compute_fatigue_segments(
+    frames: &[WorldFrameSnapshot],
+    flicks: &[AnalyzedShotFlick],
+    kills: &[KillEvent],
+) -> Vec<FatigueSegment> {
+    if frames.len() < 2 {
+        return Vec::new();
+    }
+
+    let t_start_s = frames.first().map(|f| f.timestamp_ms * 1e-3).unwrap_or(0.0);
+    let t_end_s = frames.last().map(|f| f.timestamp_ms * 1e-3).unwrap_or(0.0);
+    let duration_s = (t_end_s - t_start_s).max(0.0);
+    if duration_s <= 1e-6 {
+        return Vec::new();
+    }
+
+    // 常规 60s 场景切分为 3 段（每段 20s）；较短测试场景按 3 段或 1 段切分
+    let num_segments: usize = if duration_s >= 30.0 {
+        ((duration_s / 20.0).round() as usize).clamp(3, 6)
+    } else if duration_s >= 3.0 {
+        3
+    } else {
+        1
+    };
+
+    let seg_len = duration_s / (num_segments as f64);
+    let mut segments = Vec::with_capacity(num_segments);
+
+    for seg_i in 0..num_segments {
+        let w_start = t_start_s + (seg_i as f64) * seg_len;
+        let w_end = if seg_i + 1 == num_segments {
+            t_end_s
+        } else {
+            w_start + seg_len
+        };
+
+        let mut shots_cnt = 0_usize;
+        let mut hits_cnt = 0_usize;
+        let mut ttfm_sum = 0.0_f64;
+        let mut ldlj_sum = 0.0_f64;
+        let mut ldlj_cnt = 0_usize;
+
+        for f in flicks {
+            let t_s = f.shot.timestamp_ms * 1e-3;
+            let in_window = if seg_i + 1 == num_segments {
+                t_s >= w_start && t_s <= w_end
+            } else {
+                t_s >= w_start && t_s < w_end
+            };
+            if in_window {
+                shots_cnt += 1;
+                if f.shot.is_hit {
+                    hits_cnt += 1;
+                }
+                ttfm_sum += f.sub.ttfm_ms as f64;
+                if let Some(val) = f.ldlj {
+                    ldlj_sum += val;
+                    ldlj_cnt += 1;
+                }
+            }
+        }
+
+        let mut ttk_sum = 0.0_f64;
+        let mut ttk_cnt = 0_usize;
+        for k in kills {
+            let t_s = k.timestamp_ms * 1e-3;
+            let in_window = if seg_i + 1 == num_segments {
+                t_s >= w_start && t_s <= w_end
+            } else {
+                t_s >= w_start && t_s < w_end
+            };
+            if in_window {
+                if let Some(ttk) = k.ttk_ms {
+                    ttk_sum += ttk as f64;
+                    ttk_cnt += 1;
+                }
+            }
+        }
+
+        segments.push(FatigueSegment {
+            window_sec: [w_start - t_start_s, w_end - t_start_s],
+            acc_pct: if shots_cnt > 0 {
+                (hits_cnt as f64 * 100.0 / shots_cnt as f64) as f32
+            } else {
+                0.0
+            },
+            avg_ttk_ms: if ttk_cnt > 0 {
+                (ttk_sum / ttk_cnt as f64) as f32
+            } else {
+                0.0
+            },
+            ldlj: if ldlj_cnt > 0 {
+                (ldlj_sum / ldlj_cnt as f64) as f32
+            } else {
+                0.0
+            },
+            ttfm_ms: if shots_cnt > 0 {
+                (ttfm_sum / shots_cnt as f64) as f32
+            } else {
+                0.0
+            },
+        });
+    }
+
+    segments
+}
+```
+=== END ===
+
+=== FILE: src\analytics\smoothness_analyzer.rs ===
+```rust
+use crate::analytics::flick_analyzer::AnalyzedShotFlick;
+use crate::math::kinematics::{compute_ldlj, compute_tremor_power_ratio, KinematicsSeries};
+use crate::math::projection_3d::{active_bots, angle_deg_to_sector_8way, project_aim_onto_bot};
+use crate::types::{ClickDisturbance, SmoothnessAndMechanics, WorldFrameSnapshot};
+
+/// 平滑度、高频震颤（8~25 Hz FFT 功率比）与点击扰动（Pre-Click 12ms Drift）分析
+/// 同时返回每发开火对应的 pre_click_drift_norm 列表
+pub fn analyze_smoothness(
+    frames: &[WorldFrameSnapshot],
+    kin: &KinematicsSeries,
+    flicks: &[AnalyzedShotFlick],
+) -> (SmoothnessAndMechanics, Vec<f32>) {
+    // 1. 平均 LDLJ：优先使用各次拉枪的 LDLJ；若无开火则按整局切窗计算
+    let mut ldlj_vals: Vec<f64> = flicks.iter().filter_map(|f| f.ldlj).collect();
+    if ldlj_vals.is_empty() && frames.len() >= 25 {
+        let win = 250_usize; // ~500ms 窗口
+        let mut start = 0;
+        while start + 25 < frames.len() {
+            let end = (start + win).min(frames.len() - 1);
+            if let Some(v) = compute_ldlj(kin, start, end) {
+                ldlj_vals.push(v);
+            }
+            start += win;
+        }
+    }
+    let log_dimensionless_jerk_avg = if !ldlj_vals.is_empty() {
+        (ldlj_vals.iter().sum::<f64>() / ldlj_vals.len() as f64) as f32
+    } else {
+        0.0
+    };
+
+    // 2. 稳态角速度变异系数 CV = std / mean（过滤静止帧与极端甩枪尖峰）
+    let steady_speeds: Vec<f64> = kin
+        .angular_speed_deg_s
+        .iter()
+        .copied()
+        .filter(|&v| v >= 5.0 && v <= 400.0)
+        .collect();
+    let velocity_cv_steady = if steady_speeds.len() >= 5 {
+        let n = steady_speeds.len() as f64;
+        let mean = steady_speeds.iter().sum::<f64>() / n;
+        if mean > 1e-6 {
+            let var = steady_speeds
+                .iter()
+                .map(|&v| (v - mean) * (v - mean))
+                .sum::<f64>()
+                / n;
+            (var.sqrt() / mean) as f32
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    // 3. 8~25 Hz 震颤功率比 R_tremor（基于平滑角速度序列）
+    let high_freq_tremor_8_25hz_power_ratio =
+        compute_tremor_power_ratio(&kin.angular_speed_deg_s, kin.sampling_rate_hz);
+
+    // 4. 点击前 12ms 扰动（Click Disturbance）
+    let mut per_shot_drifts: Vec<f32> = Vec::with_capacity(flicks.len());
+    let mut drift_sum = 0.0_f64;
+    let mut tension_misses = 0_u32;
+    let mut pull_du_sum = 0.0_f64;
+    let mut pull_dv_sum = 0.0_f64;
+    let mut pull_count = 0_usize;
+
+    for f in flicks {
+        let k = f.shot.frame_idx;
+        let t_shot = frames[k].timestamp_ms;
+        let target_id = f.shot.projection.actor_id;
+
+        // 寻找最接近 t_shot - 12ms 的前置帧
+        let mut pre_idx = k;
+        for j in (0..k).rev() {
+            pre_idx = j;
+            if t_shot - frames[j].timestamp_ms >= 12.0 {
+                break;
+            }
+        }
+
+        let pre_bot = active_bots(&frames[pre_idx])
+            .iter()
+            .find(|b| b.actor_id == target_id)
+            .copied()
+            .unwrap_or(crate::types::BotSnapshot {
+                actor_id: target_id,
+                pos: f.shot.projection.target_pos,
+                vel: f.shot.projection.target_vel,
+                radius: f.shot.projection.target_radius_cm,
+                half_height: f.shot.projection.target_half_height_cm,
+                health: 100.0,
+                max_health: 100.0,
+            });
+
+        let (drift_norm, was_on_target_pre, du, dv) = if pre_idx < k {
+            if let Some(pre_proj) =
+                project_aim_onto_bot(frames[pre_idx].cam_pos, frames[pre_idx].cam_rot, &pre_bot)
+            {
+                let du = f.shot.projection.u_norm as f64 - pre_proj.u_norm as f64;
+                let dv = f.shot.projection.v_norm as f64 - pre_proj.v_norm as f64;
+                let d = (du * du + dv * dv).sqrt();
+                (d, pre_proj.r_norm <= 1.0, du, dv)
+            } else {
+                (0.0, false, 0.0, 0.0)
+            }
+        } else {
+            (0.0, false, 0.0, 0.0)
+        };
+
+        per_shot_drifts.push(drift_norm as f32);
+        drift_sum += drift_norm;
+
+        if drift_norm > 1e-4 {
+            pull_du_sum += du;
+            pull_dv_sum += dv;
+            pull_count += 1;
+        }
+
+        // 点击前 12ms 在靶内，但开火瞬间漂移出靶外导致脱靶
+        if was_on_target_pre && !f.shot.is_hit && f.shot.projection.r_norm > 1.0 {
+            tension_misses += 1;
+        }
+    }
+
+    let avg_pre_click_12ms_drift_norm = if !per_shot_drifts.is_empty() {
+        (drift_sum / per_shot_drifts.len() as f64) as f32
+    } else {
+        0.0
+    };
+
+    let dominant_pull_direction = if pull_count > 0 && (pull_du_sum.hypot(pull_dv_sum) > 1e-5) {
+        let ang_deg = pull_dv_sum.atan2(pull_du_sum).to_degrees();
+        angle_deg_to_sector_8way(ang_deg).to_string()
+    } else {
+        "NONE".to_string()
+    };
+
+    let result = SmoothnessAndMechanics {
+        log_dimensionless_jerk_avg,
+        velocity_cv_steady,
+        high_freq_tremor_8_25hz_power_ratio,
+        click_disturbance: ClickDisturbance {
+            avg_pre_click_12ms_drift_norm,
+            click_tension_induced_misses_count: tension_misses,
+            dominant_pull_direction,
+        },
+    };
+
+    (result, per_shot_drifts)
+}
+```
+=== END ===
+
+=== FILE: src\analytics\tracking_analyzer.rs ===
+```rust
+use crate::math::kinematics::KinematicsSeries;
+use crate::math::projection_3d::{
+    active_bots, project_aim_onto_bot, sightline_angle_deg, target_pitch_yaw_deg, to_f64_3,
+    vec3_dot, vec3_norm, wrap_angle_deg, ViewAlignedPlane,
+};
+use crate::types::{BotSnapshot, TrackingAnalysis, WorldFrameSnapshot};
+
+#[derive(Debug, Clone, Copy)]
+struct TrackedSample {
+    t_ms: f64,
+    actor_id: u64,
+    target_vx_deg_s: f64,
+    target_vy_deg_s: f64,
+    player_vx_deg_s: f64,
+    player_vy_deg_s: f64,
+    ang_err_deg: f64,
+    on_target: bool,
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let idx = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// 在区间内寻找目标与玩家的主轴（水平优先）角速度过零点，计算变向反应延迟 (ms)
+fn compute_reversal_latencies_ms(samples: &[TrackedSample]) -> Vec<f64> {
+    if samples.len() < 10 {
+        return Vec::new();
+    }
+
+    // 选择能量更大的主轴（水平 vs 垂直）
+    let mut sum_x2 = 0.0_f64;
+    let mut sum_y2 = 0.0_f64;
+    for s in samples {
+        sum_x2 += s.target_vx_deg_s * s.target_vx_deg_s;
+        sum_y2 += s.target_vy_deg_s * s.target_vy_deg_s;
+    }
+    let use_horizontal = sum_x2 >= sum_y2;
+
+    let get_t_vel = |s: &TrackedSample| -> f64 {
+        if use_horizontal {
+            s.target_vx_deg_s
+        } else {
+            s.target_vy_deg_s
+        }
+    };
+    let get_p_vel = |s: &TrackedSample| -> f64 {
+        if use_horizontal {
+            s.player_vx_deg_s
+        } else {
+            s.player_vy_deg_s
+        }
+    };
+
+    // 1. 提取目标速度变向时刻 (t_rev_ms, sign_dir: +1 表示由负转正，-1 表示由正转负)
+    let mut target_reversals: Vec<(usize, f64, i8)> = Vec::new();
+    let mut last_rev_t = f64::NEG_INFINITY;
+
+    for i in 1..samples.len() {
+        if samples[i].actor_id != samples[i - 1].actor_id {
+            continue;
+        }
+        let v0 = get_t_vel(&samples[i - 1]);
+        let v1 = get_t_vel(&samples[i]);
+
+        let dir: i8 = if v0 > 0.0 && v1 <= 0.0 {
+            -1
+        } else if v0 < 0.0 && v1 >= 0.0 {
+            1
+        } else {
+            0
+        };
+        if dir == 0 {
+            continue;
+        }
+
+        // 线性插值精确过零时刻
+        let denom = (v0 - v1).abs();
+        let frac = if denom > 1e-9 {
+            (v0.abs() / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let t_rev = samples[i - 1].t_ms + frac * (samples[i].t_ms - samples[i - 1].t_ms);
+
+        // 最小变向间隔防抖 150ms
+        if t_rev - last_rev_t < 150.0 {
+            continue;
+        }
+
+        // 确认变向前/后 200ms 窗口内目标具备足够角速度幅值（排除静止噪声）
+        let pre_start = i.saturating_sub(100);
+        let post_end = (i + 100).min(samples.len());
+        let pre_peak = samples[pre_start..i]
+            .iter()
+            .map(|s| get_t_vel(s).abs())
+            .fold(0.0_f64, f64::max);
+        let post_peak = samples[i..post_end]
+            .iter()
+            .map(|s| get_t_vel(s).abs())
+            .fold(0.0_f64, f64::max);
+
+        if pre_peak >= 2.0 && post_peak >= 2.0 {
+            target_reversals.push((i, t_rev, dir));
+            last_rev_t = t_rev;
+        }
+    }
+
+    // 2. 为每次目标变向向后匹配 20ms ~ 600ms 内的首个同向玩家角速度过零时刻
+    let mut latencies = Vec::new();
+    for (idx_start, t_rev_target, dir) in target_reversals {
+        let actor_id = samples[idx_start].actor_id;
+        for j in (idx_start + 1)..samples.len() {
+            if samples[j].actor_id != actor_id {
+                break;
+            }
+            if samples[j].t_ms - t_rev_target > 600.0 {
+                break;
+            }
+            let pv0 = get_p_vel(&samples[j - 1]);
+            let pv1 = get_p_vel(&samples[j]);
+
+            let matched = (dir < 0 && pv0 > 0.0 && pv1 <= 0.0)
+                || (dir > 0 && pv0 < 0.0 && pv1 >= 0.0);
+            if matched {
+                let denom = (pv0 - pv1).abs();
+                let frac = if denom > 1e-9 {
+                    (pv0.abs() / denom).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let t_rev_player =
+                    samples[j - 1].t_ms + frac * (samples[j].t_ms - samples[j - 1].t_ms);
+                let lat = t_rev_player - t_rev_target;
+                if (20.0..=600.0).contains(&lat) {
+                    latencies.push(lat);
+                }
+                break;
+            }
+        }
+    }
+
+    latencies
+}
+
+/// 跟靶分析：速度增益、变向反应延迟、稳态 RMSE 与在靶时间占比
+pub fn analyze_tracking(
+    frames: &[WorldFrameSnapshot],
+    kin: &KinematicsSeries,
+) -> TrackingAnalysis {
+    if frames.len() < 10 {
+        return TrackingAnalysis::default();
+    }
+
+    let mut samples: Vec<TrackedSample> = Vec::with_capacity(frames.len());
+    let mut moving_bot_frames = 0_usize;
+
+    for i in 0..frames.len() {
+        let bots = active_bots(&frames[i]);
+        if bots.is_empty() {
+            continue;
+        }
+
+        // 选择当前视线夹角最小的目标
+        let mut best_bot: Option<&BotSnapshot> = None;
+        let mut best_ang = f64::INFINITY;
+        for b in bots {
+            let ang = sightline_angle_deg(frames[i].cam_pos, frames[i].cam_rot, b.pos);
+            if ang < best_ang {
+                best_ang = ang;
+                best_bot = Some(b);
+            }
+        }
+
+        let Some(bot) = best_bot else {
+            continue;
+        };
+
+        // 仅当玩家视线处于跟靶包络内（<= 25°）时纳入跟靶样本
+        if best_ang > 25.0 {
+            continue;
+        }
+
+        let Some(plane) = ViewAlignedPlane::build(frames[i].cam_pos, bot.pos) else {
+            continue;
+        };
+        let Some(proj) = project_aim_onto_bot(frames[i].cam_pos, frames[i].cam_rot, bot) else {
+            continue;
+        };
+
+        // 计算目标相对相机的角速度 (deg/s)：优先使用世界速度投影，若速度字段为 0 则用位置差分兜底
+        let vel_world = to_f64_3(bot.vel);
+        let (target_vx, target_vy) = if vec3_norm(vel_world) > 1e-3 {
+            let v_right = vec3_dot(vel_world, plane.right);
+            let v_up = vec3_dot(vel_world, plane.up);
+            (
+                (v_right / plane.distance).to_degrees(),
+                (v_up / plane.distance).to_degrees(),
+            )
+        } else if i > 0 {
+            if let Some(prev_bot) = active_bots(&frames[i - 1])
+                .iter()
+                .find(|b| b.actor_id == bot.actor_id)
+            {
+                let dt = ((frames[i].timestamp_ms - frames[i - 1].timestamp_ms) * 1e-3).max(1e-6);
+                let (p0, y0) = target_pitch_yaw_deg(frames[i - 1].cam_pos, prev_bot.pos);
+                let (p1, y1) = target_pitch_yaw_deg(frames[i].cam_pos, bot.pos);
+                let cp = ((p0 + p1) * 0.5).to_radians().cos();
+                (wrap_angle_deg(y1 - y0) * cp / dt, (p1 - p0) / dt)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+
+        let target_speed_deg_s = (target_vx * target_vx + target_vy * target_vy).sqrt();
+        if target_speed_deg_s >= 3.0 {
+            moving_bot_frames += 1;
+        }
+
+        let ang_err_deg = ((proj.delta_yaw_deg as f64).powi(2)
+            + (proj.delta_pitch_deg as f64).powi(2))
+        .sqrt();
+
+        samples.push(TrackedSample {
+            t_ms: frames[i].timestamp_ms,
+            actor_id: bot.actor_id,
+            target_vx_deg_s: target_vx,
+            target_vy_deg_s: target_vy,
+            player_vx_deg_s: kin.yaw_eff_vel_deg_s[i],
+            player_vy_deg_s: kin.pitch_vel_deg_s[i],
+            ang_err_deg,
+            on_target: proj.r_norm <= 1.0,
+        });
+    }
+
+    // 判定场景是否适用跟靶分析：存在至少 300ms 以上的移动目标跟踪帧
+    let moving_duration_ms = (moving_bot_frames as f64) * kin.dt_sec * 1000.0;
+    let applicable = moving_duration_ms >= 300.0 && samples.len() >= 50;
+    if !applicable {
+        return TrackingAnalysis {
+            applicable: false,
+            ..Default::default()
+        };
+    }
+
+    // 1. 变向反应延迟
+    let latencies = compute_reversal_latencies_ms(&samples);
+    let reversal_reaction_latency_ms_avg = if !latencies.is_empty() {
+        (latencies.iter().sum::<f64>() / latencies.len() as f64) as f32
+    } else {
+        0.0
+    };
+
+    // 2. 速度增益：在目标角速度足够大且同向跟靶的稳态帧上计算投影增益 (v_p · v_t) / ||v_t||^2
+    let max_t_speed = samples
+        .iter()
+        .map(|s| (s.target_vx_deg_s * s.target_vx_deg_s + s.target_vy_deg_s * s.target_vy_deg_s).sqrt())
+        .fold(0.0_f64, f64::max);
+    let vel_thresh = (0.25 * max_t_speed).max(5.0);
+
+    let mut gains: Vec<f64> = Vec::new();
+    for s in &samples {
+        let vt_sq = s.target_vx_deg_s * s.target_vx_deg_s + s.target_vy_deg_s * s.target_vy_deg_s;
+        let vt_mag = vt_sq.sqrt();
+        if vt_mag < vel_thresh {
+            continue;
+        }
+        let dot = s.player_vx_deg_s * s.target_vx_deg_s + s.player_vy_deg_s * s.target_vy_deg_s;
+        if dot > 0.0 {
+            let g = (dot / vt_sq).clamp(0.0, 3.0);
+            gains.push(g);
+        }
+    }
+
+    let (velocity_gain_mean, velocity_gain_p25_p75) = if !gains.is_empty() {
+        let mean = gains.iter().sum::<f64>() / gains.len() as f64;
+        gains.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p25 = percentile_sorted(&gains, 0.25) as f32;
+        let p75 = percentile_sorted(&gains, 0.75) as f32;
+        (mean as f32, Some([p25, p75]))
+    } else {
+        (0.0, None)
+    };
+
+    // 3. 稳态 RMSE 与在靶时间占比
+    let n = samples.len() as f64;
+    let rmse_sq_sum: f64 = samples.iter().map(|s| s.ang_err_deg * s.ang_err_deg).sum();
+    let steady_state_rmse_deg = (rmse_sq_sum / n).sqrt() as f32;
+    let on_target_cnt = samples.iter().filter(|s| s.on_target).count();
+    let time_on_target_pct = (on_target_cnt as f64 * 100.0 / n) as f32;
+
+    TrackingAnalysis {
+        applicable: true,
+        velocity_gain_mean,
+        velocity_gain_p25_p75,
+        reversal_reaction_latency_ms_avg,
+        steady_state_rmse_deg,
+        time_on_target_pct,
+    }
+}
+```
+=== END ===
+
+=== FILE: src\analytics\switching_analyzer.rs ===
+```rust
+use crate::analytics::flick_analyzer::AnalyzedShotFlick;
+use crate::math::projection_3d::{
+    active_bots, project_aim_onto_bot, sightline_angle_deg, to_f64_3, vec3_norm, vec3_sub,
+    DetectedShot,
+};
+use crate::types::{BotSnapshot, TargetSwitching, WorldFrameSnapshot};
+
+#[derive(Debug, Clone)]
+pub struct KillEvent {
+    pub frame_idx: usize,
+    pub timestamp_ms: f64,
+    pub actor_id: u64,
+    pub dead_bot_snapshot: BotSnapshot,
+    pub ttk_ms: Option<f32>,
+}
+
+/// 从帧序列中检测目标击杀事件（目标消失、血量归零或同 actor_id 瞬移重生）并估算 TTK
+pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Vec<KillEvent> {
+    if frames.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut kills = Vec::new();
+    let mut last_kill_t_ms: Option<f64> = None;
+
+    for k in 1..frames.len() {
+        let prev_bots = active_bots(&frames[k - 1]);
+        let curr_bots = active_bots(&frames[k]);
+
+        for prev_bot in prev_bots {
+            if prev_bot.health <= 0.0 && prev_bot.max_health > 0.0 {
+                continue;
+            }
+            let killed = match curr_bots.iter().find(|b| b.actor_id == prev_bot.actor_id) {
+                None => true,
+                Some(curr_bot) => {
+                    let hp_dropped_to_zero = prev_bot.health > 0.0 && curr_bot.health <= 0.0;
+                    let respawn_jump =
+                        vec3_norm(vec3_sub(to_f64_3(curr_bot.pos), to_f64_3(prev_bot.pos))) > 50.0;
+                    hp_dropped_to_zero || respawn_jump
+                }
+            };
+
+            if killed {
+                let t_kill = frames[k].timestamp_ms;
+                // 计算 TTK：优先用距上一次击杀的时间差，首杀用首枪或对局起始到击杀的时间
+                let ttk_ms = if let Some(prev_t) = last_kill_t_ms {
+                    Some((t_kill - prev_t).max(0.0) as f32)
+                } else {
+                    let first_ref = shots
+                        .iter()
+                        .find(|s| s.projection.actor_id == prev_bot.actor_id)
+                        .map(|s| s.timestamp_ms)
+                        .unwrap_or(frames[0].timestamp_ms);
+                    let dt = t_kill - first_ref;
+                    if dt > 0.0 {
+                        Some(dt as f32)
+                    } else {
+                        Some((t_kill - frames[0].timestamp_ms).max(0.0) as f32)
+                    }
+                };
+                last_kill_t_ms = Some(t_kill);
+                kills.push(KillEvent {
+                    frame_idx: k,
+                    timestamp_ms: t_kill,
+                    actor_id: prev_bot.actor_id,
+                    dead_bot_snapshot: *prev_bot,
+                    ttk_ms,
+                });
+            }
+        }
+    }
+
+    kills
+}
+
+/// 目标切换分析：平均路径效率、过杀停火延迟、最近邻目标选择最优率
+pub fn analyze_target_switching(
+    frames: &[WorldFrameSnapshot],
+    flicks: &[AnalyzedShotFlick],
+    kills: &[KillEvent],
+) -> TargetSwitching {
+    // 1. 平均路径效率
+    let avg_path_efficiency_ratio = if !flicks.is_empty() {
+        let sum: f64 = flicks.iter().map(|f| f.sub.path_eff as f64).sum();
+        (sum / flicks.len() as f64) as f32
+    } else {
+        0.0
+    };
+
+    // 2. 过杀停火延迟 (Overkill Stop Delay)：
+    //    在击杀发生后，若玩家仍按住 LMB 且瞄准点仍停留在已死亡目标位置上，
+    //    测量从击杀时刻到松开 LMB 或准星离开已死目标 (r_norm > 1.0) 的耗时
+    let mut overkill_delays: Vec<f64> = Vec::new();
+    for kill in kills {
+        let k = kill.frame_idx;
+        if k >= frames.len() || !frames[k].lmb_pressed {
+            continue;
+        }
+        let mut stop_t = frames[k].timestamp_ms;
+        for j in (k + 1)..frames.len() {
+            let dt = frames[j].timestamp_ms - frames[k].timestamp_ms;
+            if dt > 500.0 {
+                stop_t = frames[j].timestamp_ms;
+                break;
+            }
+            if !frames[j].lmb_pressed {
+                stop_t = frames[j].timestamp_ms;
+                break;
+            }
+            if let Some(proj) = project_aim_onto_bot(
+                frames[j].cam_pos,
+                frames[j].cam_rot,
+                &kill.dead_bot_snapshot,
+            ) {
+                if proj.r_norm > 1.0 {
+                    stop_t = frames[j].timestamp_ms;
+                    break;
+                }
+            } else {
+                stop_t = frames[j].timestamp_ms;
+                break;
+            }
+            stop_t = frames[j].timestamp_ms;
+        }
+        overkill_delays.push((stop_t - frames[k].timestamp_ms).max(0.0));
+    }
+
+    let avg_overkill_stop_delay_ms = if !overkill_delays.is_empty() {
+        (overkill_delays.iter().sum::<f64>() / overkill_delays.len() as f64) as f32
+    } else {
+        0.0
+    };
+
+    // 3. 最近邻目标选择最优率 (Nearest-Neighbor Selection Optimality)
+    let mut switch_total = 0_usize;
+    let mut switch_optimal = 0_usize;
+
+    for i in 1..flicks.len() {
+        let prev_id = flicks[i - 1].shot.projection.actor_id;
+        let curr_id = flicks[i].shot.projection.actor_id;
+        if curr_id == prev_id {
+            continue;
+        }
+
+        let start_idx = flicks[i].sub.segment_start_idx;
+        let start_frame = &frames[start_idx];
+        let candidates: Vec<&BotSnapshot> = active_bots(start_frame)
+            .iter()
+            .filter(|b| b.actor_id != prev_id)
+            .collect();
+        if candidates.len() < 2 {
+            continue;
+        }
+
+        // 计算切换起点时视线到每个候选目标的夹角
+        let mut min_ang = f64::INFINITY;
+        let mut chosen_ang = None;
+        for b in &candidates {
+            let ang = sightline_angle_deg(start_frame.cam_pos, start_frame.cam_rot, b.pos);
+            if ang < min_ang {
+                min_ang = ang;
+            }
+            if b.actor_id == curr_id {
+                chosen_ang = Some(ang);
+            }
+        }
+
+        if let Some(c_ang) = chosen_ang {
+            switch_total += 1;
+            // 允许 1.5° 容差视为最优最近邻选择
+            if (c_ang - min_ang) <= 1.5 {
+                switch_optimal += 1;
+            }
+        }
+    }
+
+    let nearest_neighbor_selection_optimality_pct = if switch_total > 0 {
+        (switch_optimal as f64 * 100.0 / switch_total as f64) as f32
+    } else {
+        0.0
+    };
+
+    TargetSwitching {
+        avg_path_efficiency_ratio,
+        avg_overkill_stop_delay_ms,
+        nearest_neighbor_selection_optimality_pct,
+    }
+}
+```
+=== END ===
+
+=== FILE: src\analytics\heatmap.rs ===
+```rust
+use crate::math::projection_3d::DetectedShot;
+use crate::types::{
+    AccuracyHeatmap, MissDirectionRoseDeg, QuadrantDistributionPct, RadialZonePct, SpreadStd,
+    UvPoint,
+};
+
+/// 基于 3D 靶面归一化投影 (u_norm, v_norm, r_norm) 构建命中热力图与脱靶方向玫瑰图
+pub fn compute_accuracy_heatmap(shots: &[DetectedShot]) -> AccuracyHeatmap {
+    let mut heatmap = AccuracyHeatmap {
+        coordinate_system: "view_aligned_target_plane_normalized_uv".to_string(),
+        ..Default::default()
+    };
+
+    if shots.is_empty() {
+        return heatmap;
+    }
+
+    let n_total = shots.len() as f64;
+    let mut hit_u_sum = 0.0_f64;
+    let mut hit_v_sum = 0.0_f64;
+    let mut hit_count = 0_usize;
+
+    let mut miss_u_sum = 0.0_f64;
+    let mut miss_v_sum = 0.0_f64;
+    let mut miss_count = 0_usize;
+
+    let mut all_u_sum = 0.0_f64;
+    let mut all_v_sum = 0.0_f64;
+
+    let mut q_tr = 0_usize;
+    let mut q_tl = 0_usize;
+    let mut q_bl = 0_usize;
+    let mut q_br = 0_usize;
+
+    let mut z_bull = 0_usize;
+    let mut z_inner = 0_usize;
+    let mut z_outer = 0_usize;
+    let mut z_near = 0_usize;
+    let mut z_far = 0_usize;
+
+    let mut rose_bins = [0_usize; 8];
+
+    for s in shots {
+        let u = s.projection.u_norm as f64;
+        let v = s.projection.v_norm as f64;
+        let r = s.projection.r_norm as f64;
+
+        all_u_sum += u;
+        all_v_sum += v;
+
+        if s.is_hit {
+            hit_u_sum += u;
+            hit_v_sum += v;
+            hit_count += 1;
+        } else {
+            miss_u_sum += u;
+            miss_v_sum += v;
+            miss_count += 1;
+
+            let mut deg = v.atan2(u).to_degrees() % 360.0;
+            if deg < 0.0 {
+                deg += 360.0;
+            }
+            let bin = (((deg + 22.5) / 45.0).floor() as usize) % 8;
+            rose_bins[bin] += 1;
+        }
+
+        // 象限分布
+        if u >= 0.0 && v >= 0.0 {
+            q_tr += 1;
+        } else if u < 0.0 && v >= 0.0 {
+            q_tl += 1;
+        } else if u < 0.0 && v < 0.0 {
+            q_bl += 1;
+        } else {
+            q_br += 1;
+        }
+
+        // 径向环带分布
+        if r < 0.33 {
+            z_bull += 1;
+        } else if r < 0.66 {
+            z_inner += 1;
+        } else if r <= 1.0 {
+            z_outer += 1;
+        } else if r <= 1.5 {
+            z_near += 1;
+        } else {
+            z_far += 1;
+        }
+    }
+
+    if hit_count > 0 {
+        heatmap.hit_centroid = UvPoint {
+            u: (hit_u_sum / hit_count as f64) as f32,
+            v: (hit_v_sum / hit_count as f64) as f32,
+        };
+    }
+
+    if miss_count > 0 {
+        heatmap.miss_centroid = UvPoint {
+            u: (miss_u_sum / miss_count as f64) as f32,
+            v: (miss_v_sum / miss_count as f64) as f32,
+        };
+
+        let mc = miss_count as f64;
+        heatmap.miss_direction_rose_deg = MissDirectionRoseDeg {
+            e_0: (rose_bins[0] as f64 * 100.0 / mc) as f32,
+            ne_45: (rose_bins[1] as f64 * 100.0 / mc) as f32,
+            n_90: (rose_bins[2] as f64 * 100.0 / mc) as f32,
+            nw_135: (rose_bins[3] as f64 * 100.0 / mc) as f32,
+            w_180: (rose_bins[4] as f64 * 100.0 / mc) as f32,
+            sw_225: (rose_bins[5] as f64 * 100.0 / mc) as f32,
+            s_270: (rose_bins[6] as f64 * 100.0 / mc) as f32,
+            se_315: (rose_bins[7] as f64 * 100.0 / mc) as f32,
+        };
+    }
+
+    // 总体散布标准差
+    let mean_u = all_u_sum / n_total;
+    let mean_v = all_v_sum / n_total;
+    let mut var_u = 0.0_f64;
+    let mut var_v = 0.0_f64;
+    for s in shots {
+        let du = s.projection.u_norm as f64 - mean_u;
+        let dv = s.projection.v_norm as f64 - mean_v;
+        var_u += du * du;
+        var_v += dv * dv;
+    }
+    heatmap.spread_std = SpreadStd {
+        u_std: (var_u / n_total).sqrt() as f32,
+        v_std: (var_v / n_total).sqrt() as f32,
+    };
+
+    heatmap.quadrant_distribution_pct = QuadrantDistributionPct {
+        top_right: (q_tr as f64 * 100.0 / n_total) as f32,
+        top_left: (q_tl as f64 * 100.0 / n_total) as f32,
+        bottom_left: (q_bl as f64 * 100.0 / n_total) as f32,
+        bottom_right: (q_br as f64 * 100.0 / n_total) as f32,
+    };
+
+    heatmap.radial_zone_pct = RadialZonePct {
+        bullseye_0_to_0_33: (z_bull as f64 * 100.0 / n_total) as f32,
+        inner_ring_0_33_to_0_66: (z_inner as f64 * 100.0 / n_total) as f32,
+        outer_edge_0_66_to_1_0: (z_outer as f64 * 100.0 / n_total) as f32,
+        near_miss_1_0_to_1_5: (z_near as f64 * 100.0 / n_total) as f32,
+        far_miss_gt_1_5: (z_far as f64 * 100.0 / n_total) as f32,
+    };
+
+    heatmap
+}
+```
+=== END ===
+
+=== FILE: src\math\projection_3d.rs ===
+```rust
+use crate::types::{BotSnapshot, WorldFrameSnapshot};
+
+/// 3D 向量基础运算（UE4 左手系：+X前, +Y右, +Z上）
+#[inline]
+pub fn vec3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+pub fn vec3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+pub fn vec3_scale(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+#[inline]
+pub fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// 标准代数叉乘：在 UE4 左手系 (+X前, +Y右, +Z上) 中，
+/// W_up(0,0,1) x forward(1,0,0) = (0,1,0) = +Y (屏幕右侧)，
+/// forward(1,0,0) x right(0,1,0) = (0,0,1) = +Z (屏幕上方)。
+#[inline]
+pub fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+pub fn vec3_norm(v: [f64; 3]) -> f64 {
+    vec3_dot(v, v).sqrt()
+}
+
+#[inline]
+pub fn vec3_normalize(v: [f64; 3]) -> [f64; 3] {
+    let n = vec3_norm(v);
+    if n <= 1e-12 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [v[0] / n, v[1] / n, v[2] / n]
+    }
+}
+
+#[inline]
+pub fn to_f64_3(v: [f32; 3]) -> [f64; 3] {
+    [v[0] as f64, v[1] as f64, v[2] as f64]
+}
+
+/// 将角度归一化至 (-180.0, 180.0]
+#[inline]
+pub fn wrap_angle_deg(mut deg: f64) -> f64 {
+    deg %= 360.0;
+    if deg > 180.0 {
+        deg -= 360.0;
+    } else if deg <= -180.0 {
+        deg += 360.0;
+    }
+    deg
+}
+
+/// UE4 左手系视线单位向量：
+/// cam_rot = [Pitch, Yaw, Roll]（度），Pitch向上为正，Yaw顺时针向右为正。
+/// u_aim = [cos(pitch)*cos(yaw), cos(pitch)*sin(yaw), sin(pitch)]
+#[inline]
+pub fn aim_unit_vector(cam_rot: [f32; 3]) -> [f64; 3] {
+    let pitch = (cam_rot[0] as f64).to_radians();
+    let yaw = (cam_rot[1] as f64).to_radians();
+    let cp = pitch.cos();
+    [cp * yaw.cos(), cp * yaw.sin(), pitch.sin()]
+}
+
+/// 计算相机到目标的世界角 (pitch_deg, yaw_deg)
+#[inline]
+pub fn target_pitch_yaw_deg(cam_pos: [f32; 3], target_pos: [f32; 3]) -> (f64, f64) {
+    let diff = vec3_sub(to_f64_3(target_pos), to_f64_3(cam_pos));
+    let dist = vec3_norm(diff);
+    if dist <= 1e-9 {
+        return (0.0, 0.0);
+    }
+    let pitch = (diff[2] / dist).clamp(-1.0, 1.0).asin().to_degrees();
+    let yaw = diff[1].atan2(diff[0]).to_degrees();
+    (pitch, yaw)
+}
+
+/// 局部视图正交切平面（View-Aligned Target Plane）基向量
+#[derive(Debug, Clone, Copy)]
+pub struct ViewAlignedPlane {
+    pub origin: [f64; 3],
+    pub normal: [f64; 3],
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub distance: f64,
+}
+
+impl ViewAlignedPlane {
+    pub fn build(cam_pos: [f32; 3], target_pos: [f32; 3]) -> Option<Self> {
+        let p_cam = to_f64_3(cam_pos);
+        let t_pos = to_f64_3(target_pos);
+        let to_target = vec3_sub(t_pos, p_cam);
+        let d = vec3_norm(to_target);
+        if d <= 1e-6 {
+            return None;
+        }
+        let n = vec3_scale(to_target, 1.0 / d);
+        let w_up = [0.0, 0.0, 1.0];
+
+        // 退化保护：当视线几乎垂直向上/向下 (|n · W_up| > 0.999) 时，使用备用参考轴
+        let ref_up = if vec3_dot(n, w_up).abs() > 0.999 {
+            [1.0, 0.0, 0.0]
+        } else {
+            w_up
+        };
+
+        let e_x = vec3_normalize(vec3_cross(ref_up, n));
+        let e_y = vec3_normalize(vec3_cross(n, e_x));
+
+        Some(Self {
+            origin: t_pos,
+            normal: n,
+            right: e_x,
+            up: e_y,
+            distance: d,
+        })
+    }
+}
+
+/// 单次射线-靶面投影结果
+#[derive(Debug, Clone, Copy)]
+pub struct TargetProjection {
+    pub actor_id: u64,
+    pub target_pos: [f32; 3],
+    pub target_vel: [f32; 3],
+    pub target_dist_cm: f32,
+    pub target_radius_cm: f32,
+    pub target_half_height_cm: f32,
+    pub u_norm: f32,
+    pub v_norm: f32,
+    pub r_norm: f32,
+    pub delta_yaw_deg: f32,
+    pub delta_pitch_deg: f32,
+    pub angle_to_center_deg: f32,
+}
+
+/// 将相机视线投影到指定 Bot 的局部视图正交切平面上
+pub fn project_aim_onto_bot(
+    cam_pos: [f32; 3],
+    cam_rot: [f32; 3],
+    bot: &BotSnapshot,
+) -> Option<TargetProjection> {
+    let plane = ViewAlignedPlane::build(cam_pos, bot.pos)?;
+    let u_aim = aim_unit_vector(cam_rot);
+    let cos_theta = vec3_dot(u_aim, plane.normal);
+    let angle_deg = cos_theta.clamp(-1.0, 1.0).acos().to_degrees();
+
+    let r_eff = (bot.radius as f64).max(1e-3);
+    let h_eff = if bot.half_height > 1e-3 {
+        bot.half_height as f64
+    } else {
+        r_eff
+    };
+
+    let (u_norm, v_norm) = if cos_theta > 1e-5 {
+        let t = plane.distance / cos_theta;
+        let p_cam = to_f64_3(cam_pos);
+        let p_hit = vec3_add(p_cam, vec3_scale(u_aim, t));
+        let delta = vec3_sub(p_hit, plane.origin);
+        let u = vec3_dot(delta, plane.right) / r_eff;
+        let v = vec3_dot(delta, plane.up) / h_eff;
+        (u, v)
+    } else {
+        // 视线背离目标平面时使用角度投影兜底，避免除零或无穷大
+        let u = vec3_dot(u_aim, plane.right) * plane.distance / r_eff;
+        let v = vec3_dot(u_aim, plane.up) * plane.distance / h_eff;
+        (u, v)
+    };
+
+    let r_norm = (u_norm * u_norm + v_norm * v_norm).sqrt();
+    let (target_pitch, target_yaw) = target_pitch_yaw_deg(cam_pos, bot.pos);
+    let delta_yaw = wrap_angle_deg(cam_rot[1] as f64 - target_yaw);
+    let delta_pitch = cam_rot[0] as f64 - target_pitch;
+
+    Some(TargetProjection {
+        actor_id: bot.actor_id,
+        target_pos: bot.pos,
+        target_vel: bot.vel,
+        target_dist_cm: plane.distance as f32,
+        target_radius_cm: bot.radius,
+        target_half_height_cm: h_eff as f32,
+        u_norm: u_norm as f32,
+        v_norm: v_norm as f32,
+        r_norm: r_norm as f32,
+        delta_yaw_deg: delta_yaw as f32,
+        delta_pitch_deg: delta_pitch as f32,
+        angle_to_center_deg: angle_deg as f32,
+    })
+}
+
+/// 提取帧中有效的活动 Bot 切片
+#[inline]
+pub fn active_bots(frame: &WorldFrameSnapshot) -> &[BotSnapshot] {
+    let count = (frame.active_bots_count as usize).min(frame.bots.len());
+    &frame.bots[..count]
+}
+
+/// 防击杀消失与同帧瞬移回溯：
+/// 若帧 k 中目标列表相比 k-1 帧有目标消失，或某相同 actor_id 目标位置跳变 > 50.0 cm，
+/// 统一使用 k-1 帧的 bots 列表进行投影。
+pub fn select_bots_with_backtrack(frames: &[WorldFrameSnapshot], k: usize) -> &[BotSnapshot] {
+    let curr = active_bots(&frames[k]);
+    if k == 0 {
+        return curr;
+    }
+    let prev = active_bots(&frames[k - 1]);
+    if prev.is_empty() {
+        return curr;
+    }
+
+    const TELEPORT_THRESHOLD_CM: f64 = 50.0;
+
+    let mut need_backtrack = false;
+    for prev_bot in prev {
+        match curr.iter().find(|b| b.actor_id == prev_bot.actor_id) {
+            None => {
+                // 目标消失（击杀销毁等）
+                need_backtrack = true;
+                break;
+            }
+            Some(curr_bot) => {
+                let jump = vec3_norm(vec3_sub(to_f64_3(curr_bot.pos), to_f64_3(prev_bot.pos)));
+                if jump > TELEPORT_THRESHOLD_CM {
+                    // 同帧瞬移（重生复用 actor_id）
+                    need_backtrack = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if need_backtrack {
+        prev
+    } else {
+        curr
+    }
+}
+
+/// 计算单帧中视线与目标中心的夹角（度）
+#[inline]
+pub fn sightline_angle_deg(cam_pos: [f32; 3], cam_rot: [f32; 3], target_pos: [f32; 3]) -> f64 {
+    let u_aim = aim_unit_vector(cam_rot);
+    let to_target = vec3_sub(to_f64_3(target_pos), to_f64_3(cam_pos));
+    let d = vec3_norm(to_target);
+    if d <= 1e-9 {
+        return 0.0;
+    }
+    let n = vec3_scale(to_target, 1.0 / d);
+    vec3_dot(u_aim, n).clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+/// 意图目标 B* 锁定：
+/// 选取视线夹角 θ_i 最小的目标；若存在多个候选目标与最小夹角相差 <= 3.0°，
+/// 则优先选择过去 50ms 内视线正在逼近（夹角减小量最大）的目标。
+pub fn lock_intended_target(
+    frames: &[WorldFrameSnapshot],
+    k: usize,
+    candidates: &[BotSnapshot],
+) -> Option<BotSnapshot> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let frame = &frames[k];
+
+    let mut angles: Vec<(usize, f64)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (i, sightline_angle_deg(frame.cam_pos, frame.cam_rot, b.pos)))
+        .collect();
+    angles.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let min_angle = angles[0].1;
+    const CLOSE_ANGLE_TIE_DEG: f64 = 3.0;
+    let close_candidates: Vec<(usize, f64)> = angles
+        .iter()
+        .copied()
+        .filter(|&(_, ang)| (ang - min_angle) <= CLOSE_ANGLE_TIE_DEG)
+        .collect();
+
+    if close_candidates.len() == 1 || k == 0 {
+        return Some(candidates[close_candidates[0].0]);
+    }
+
+    // 寻找约 50ms 前的历史帧索引
+    let t_curr = frame.timestamp_ms;
+    let mut past_idx = k;
+    for j in (0..k).rev() {
+        past_idx = j;
+        if t_curr - frames[j].timestamp_ms >= 50.0 {
+            break;
+        }
+    }
+    let past_frame = &frames[past_idx];
+    let past_bots = active_bots(past_frame);
+
+    let mut best_idx = close_candidates[0].0;
+    let mut best_score = f64::NEG_INFINITY;
+
+    for (idx, curr_ang) in close_candidates {
+        let bot = &candidates[idx];
+        let past_pos = past_bots
+            .iter()
+            .find(|b| b.actor_id == bot.actor_id)
+            .map(|b| b.pos)
+            .unwrap_or(bot.pos);
+        let past_ang = sightline_angle_deg(past_frame.cam_pos, past_frame.cam_rot, past_pos);
+        // 逼近量 = past_ang - curr_ang（正值表示视线正在向该目标靠拢）
+        let approach_gain = past_ang - curr_ang;
+        // 综合评分：在角度相近的候选中优先逼近速度更快、当前更近的目标
+        let score = approach_gain - 0.25 * (curr_ang - min_angle);
+        if score > best_score {
+            best_score = score;
+            best_idx = idx;
+        }
+    }
+
+    Some(candidates[best_idx])
+}
+
+/// 开火事件检测结果
+#[derive(Debug, Clone)]
+pub struct DetectedShot {
+    pub shot_id: u32,
+    pub frame_idx: usize,
+    pub timestamp_ms: f64,
+    pub is_hit: bool,
+    pub projection: TargetProjection,
+    pub candidate_count: usize,
+    pub used_backtrack: bool,
+}
+
+/// 扫描全部帧，识别开火帧、命中状态（当帧或向后 50ms 窗口）及 3D 靶面投影
+pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedShot> {
+    if frames.len() < 2 {
+        return Vec::new();
+    }
+
+    // 预收集所有开火帧索引
+    let mut shot_indices: Vec<usize> = Vec::new();
+    for k in 1..frames.len() {
+        if frames[k].shots_fired_total > frames[k - 1].shots_fired_total {
+            shot_indices.push(k);
+        }
+    }
+
+    let mut shots = Vec::with_capacity(shot_indices.len());
+    let mut last_hit_consumed_frame: usize = 0;
+
+    for (shot_pos, &k) in shot_indices.iter().enumerate() {
+        let next_shot_idx = shot_indices
+            .get(shot_pos + 1)
+            .copied()
+            .unwrap_or(frames.len());
+        let t_shot = frames[k].timestamp_ms;
+
+        // 命中判定：当帧或向后 50ms 窗口内（且在下一发开火前）shots_hit_total 增加
+        let mut is_hit = false;
+        let search_start = k.max(last_hit_consumed_frame + 1);
+        for j in search_start..next_shot_idx {
+            if frames[j].timestamp_ms - t_shot > 50.0 {
+                break;
+            }
+            if frames[j].shots_hit_total > frames[j - 1].shots_hit_total {
+                is_hit = true;
+                last_hit_consumed_frame = j;
+                break;
+            }
+        }
+
+        let bots = select_bots_with_backtrack(frames, k);
+        let curr_bots = active_bots(&frames[k]);
+        let used_backtrack = !std::ptr::eq(bots.as_ptr(), curr_bots.as_ptr());
+
+        if let Some(target) = lock_intended_target(frames, k, bots) {
+            if let Some(proj) = project_aim_onto_bot(frames[k].cam_pos, frames[k].cam_rot, &target)
+            {
+                shots.push(DetectedShot {
+                    shot_id: (shots.len() + 1) as u32,
+                    frame_idx: k,
+                    timestamp_ms: t_shot,
+                    is_hit,
+                    projection: proj,
+                    candidate_count: bots.len(),
+                    used_backtrack,
+                });
+            }
+        }
+    }
+
+    shots
+}
+
+/// 将 2D 方向角（度，E=0°, N=90°, W=180°, S=270°）映射为 8 方向扇区标签
+pub fn angle_deg_to_sector_8way(angle_deg: f64) -> &'static str {
+    let mut a = angle_deg % 360.0;
+    if a < 0.0 {
+        a += 360.0;
+    }
+    let idx = (((a + 22.5) / 45.0).floor() as usize) % 8;
+    match idx {
+        0 => "E",
+        1 => "NE",
+        2 => "N",
+        3 => "NW",
+        4 => "W",
+        5 => "SW",
+        6 => "S",
+        _ => "SE",
+    }
+}
+```
+=== END ===
+
+=== FILE: src\math\submovement.rs ===
+```rust
+use crate::math::kinematics::KinematicsSeries;
+use crate::math::projection_3d::{angle_deg_to_sector_8way, target_pitch_yaw_deg, wrap_angle_deg};
+use crate::types::WorldFrameSnapshot;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandingType {
+    OnTarget,
+    Overshoot,
+    Undershoot,
+}
+
+impl LandingType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LandingType::OnTarget => "ON_TARGET",
+            LandingType::Overshoot => "OVERSHOOT",
+            LandingType::Undershoot => "UNDERSHOOT",
+        }
+    }
+}
+
+/// 单次拉枪的 Meyer 亚运动分割与动力学特征
+#[derive(Debug, Clone)]
+pub struct SubmovementResult {
+    pub segment_start_idx: usize,
+    pub move_onset_idx: usize,
+    pub peak_vel_idx: usize,
+    pub primary_end_idx: usize,
+    pub settle_idx: usize,
+    pub shot_idx: usize,
+
+    pub flick_angle_deg: f32,
+    pub peak_angular_velocity_deg_s: f32,
+    pub direction_sector: String,
+
+    pub ttfm_ms: f32,
+    pub primary_flick_ms: f32,
+    pub micro_corr_ms: f32,
+    pub trigger_delay_ms: f32,
+
+    pub landing_type: LandingType,
+    pub landing_ratio: f32,
+    pub overshoot_magnitude_deg: f32,
+    pub undershoot_magnitude_deg: f32,
+    pub path_eff: f32,
+}
+
+/// Meyer 亚运动分割与落点分类：
+/// 在 [segment_start_idx, shot_idx] 内：
+/// 1. 定位峰值角速度 ω_peak 时刻 t_peak；
+/// 2. 确定运动启动时刻 t_move（视觉确认结束 / TTFM 终点）；
+/// 3. 主拉枪结束点 t_primary_end 为 t > t_peak 后首个满足：
+///    ω(t) < max(0.08 * ω_peak, 15.0 deg/s) 或 速度方向与主拉枪方向点积 < 0 的时刻；
+/// 4. 计算落点比例 η_land，并分类 ON_TARGET / OVERSHOOT / UNDERSHOOT；
+/// 5. 计算微调阶段与扳机确认延迟以及路径效率。
+pub fn analyze_submovement(
+    frames: &[WorldFrameSnapshot],
+    kin: &KinematicsSeries,
+    segment_start_idx: usize,
+    shot_idx: usize,
+    target_pos: [f32; 3],
+    target_radius_cm: f32,
+    target_dist_cm: f32,
+) -> SubmovementResult {
+    let seg_start = segment_start_idx.min(shot_idx);
+
+    // 1. 寻找区间 [seg_start, shot_idx] 内的峰值角速度 ω_peak
+    let mut peak_idx = seg_start;
+    let mut peak_vel = 0.0_f64;
+    for i in seg_start..=shot_idx {
+        if kin.angular_speed_deg_s[i] > peak_vel {
+            peak_vel = kin.angular_speed_deg_s[i];
+            peak_idx = i;
+        }
+    }
+
+    // 2. 寻找运动启动点 t_move：从 seg_start 向 peak_idx 搜索，
+    //    或从 peak_idx 向前回溯至首个低于 max(0.08 * peak_vel, 15.0) 的点后一帧
+    let onset_thresh = (0.08 * peak_vel).max(15.0);
+    let mut move_onset_idx = seg_start;
+    if peak_vel > onset_thresh {
+        let mut found = seg_start;
+        for i in (seg_start..=peak_idx).rev() {
+            if kin.angular_speed_deg_s[i] < onset_thresh {
+                found = (i + 1).min(peak_idx);
+                break;
+            }
+        }
+        move_onset_idx = found;
+    }
+
+    // 主拉枪方向向量（使用峰值时刻角速度方向；若峰值极低则用起点到目标方向）
+    let (target_pitch, target_yaw_wrapped) = target_pitch_yaw_deg(frames[shot_idx].cam_pos, target_pos);
+    let start_pitch = kin.pitch_deg[move_onset_idx];
+    let start_yaw = kin.unwrapped_yaw_deg[move_onset_idx];
+    let cos_p_ref = ((start_pitch + target_pitch) * 0.5).to_radians().cos();
+
+    // 将目标 yaw 展开到与 start_yaw 最近的连续分支
+    let start_yaw_wrapped = frames[move_onset_idx].cam_rot[1] as f64;
+    let req_dyaw_raw = wrap_angle_deg(target_yaw_wrapped - start_yaw_wrapped);
+    let req_dyaw_eff = req_dyaw_raw * cos_p_ref;
+    let req_dpitch = target_pitch - start_pitch;
+    let flick_angle_deg = (req_dyaw_eff * req_dyaw_eff + req_dpitch * req_dpitch).sqrt();
+
+    let (dir_x, dir_y) = {
+        let vx = kin.yaw_eff_vel_deg_s[peak_idx];
+        let vy = kin.pitch_vel_deg_s[peak_idx];
+        let vm = (vx * vx + vy * vy).sqrt();
+        if vm > 1e-6 {
+            (vx / vm, vy / vm)
+        } else if flick_angle_deg > 1e-6 {
+            (req_dyaw_eff / flick_angle_deg, req_dpitch / flick_angle_deg)
+        } else {
+            (1.0, 0.0)
+        }
+    };
+
+    // 3. Meyer 主拉枪结束点 t_primary_end：
+    //    t > t_peak 后首个满足 ω(t) < max(0.08 * ω_peak, 15.0 deg/s) 或 v(t)·d_primary < 0 的时刻
+    let stop_thresh = (0.08 * peak_vel).max(15.0);
+    let mut primary_end_idx = shot_idx;
+    if peak_idx < shot_idx {
+        for i in (peak_idx + 1)..=shot_idx {
+            let speed = kin.angular_speed_deg_s[i];
+            let dot = kin.yaw_eff_vel_deg_s[i] * dir_x + kin.pitch_vel_deg_s[i] * dir_y;
+            if speed < stop_thresh || dot < 0.0 {
+                primary_end_idx = i;
+                break;
+            }
+        }
+    }
+
+    // 4. 落点比例 η_land 与初始落点分类
+    let land_dyaw_eff = (kin.unwrapped_yaw_deg[primary_end_idx] - start_yaw) * cos_p_ref;
+    let land_dpitch = kin.pitch_deg[primary_end_idx] - start_pitch;
+
+    let landing_ratio = if flick_angle_deg > 0.25 {
+        (land_dyaw_eff * req_dyaw_eff + land_dpitch * req_dpitch)
+            / (flick_angle_deg * flick_angle_deg)
+    } else {
+        1.0
+    };
+
+    // 落点与目标中心的角度误差及目标角半径
+    let err_yaw = land_dyaw_eff - req_dyaw_eff;
+    let err_pitch = land_dpitch - req_dpitch;
+    let land_err_deg = (err_yaw * err_yaw + err_pitch * err_pitch).sqrt();
+    let target_angular_radius_deg = if target_dist_cm > 1e-3 {
+        ((target_radius_cm as f64) / (target_dist_cm as f64))
+            .atan()
+            .to_degrees()
+    } else {
+        0.5
+    };
+
+    let (landing_type, overshoot_mag, undershoot_mag) =
+        if land_err_deg <= target_angular_radius_deg || flick_angle_deg <= 0.25 {
+            (LandingType::OnTarget, 0.0_f64, 0.0_f64)
+        } else if landing_ratio > 1.0 {
+            let mag = (landing_ratio - 1.0) * flick_angle_deg;
+            (LandingType::Overshoot, mag, 0.0_f64)
+        } else {
+            let mag = (1.0 - landing_ratio) * flick_angle_deg;
+            (LandingType::Undershoot, 0.0_f64, mag)
+        };
+
+    // 5. 微调结束 / 稳定确认点 t_settle（用于拆分 micro_corr_ms 与 trigger_delay_ms）
+    //    从 primary_end_idx 到 shot_idx，寻找最后一个速度 >= 15 deg/s 或首次稳定进入目标半径的时刻
+    let mut settle_idx = primary_end_idx;
+    if primary_end_idx < shot_idx {
+        let mut last_active_corr = primary_end_idx;
+        for i in primary_end_idx..=shot_idx {
+            let dy_t = (kin.unwrapped_yaw_deg[i] - start_yaw) * cos_p_ref - req_dyaw_eff;
+            let dp_t = kin.pitch_deg[i] - start_pitch - req_dpitch;
+            let dist_t = (dy_t * dy_t + dp_t * dp_t).sqrt();
+            if kin.angular_speed_deg_s[i] >= 15.0 && dist_t > target_angular_radius_deg * 0.5 {
+                last_active_corr = i;
+            }
+        }
+        settle_idx = last_active_corr.min(shot_idx);
+    }
+
+    let t0 = kin.timestamps_ms[seg_start];
+    let t_move = kin.timestamps_ms[move_onset_idx];
+    let t_primary = kin.timestamps_ms[primary_end_idx];
+    let t_settle = kin.timestamps_ms[settle_idx];
+    let t_shot = kin.timestamps_ms[shot_idx];
+
+    let ttfm_ms = (t_move - t0).max(0.0) as f32;
+    let primary_flick_ms = (t_primary - t_move).max(0.0) as f32;
+    let micro_corr_ms = (t_settle - t_primary).max(0.0) as f32;
+    let trigger_delay_ms = (t_shot - t_settle).max(0.0) as f32;
+
+    // 6. 路径效率：起止点直线角距离 / 实际累计角轨迹弧长
+    let mut actual_path_deg = 0.0_f64;
+    for i in move_onset_idx..shot_idx {
+        let cp = ((kin.pitch_deg[i] + kin.pitch_deg[i + 1]) * 0.5)
+            .to_radians()
+            .cos();
+        let dy = (kin.unwrapped_yaw_deg[i + 1] - kin.unwrapped_yaw_deg[i]) * cp;
+        let dp = kin.pitch_deg[i + 1] - kin.pitch_deg[i];
+        actual_path_deg += (dy * dy + dp * dp).sqrt();
+    }
+    let straight_dy = (kin.unwrapped_yaw_deg[shot_idx] - start_yaw) * cos_p_ref;
+    let straight_dp = kin.pitch_deg[shot_idx] - start_pitch;
+    let straight_deg = (straight_dy * straight_dy + straight_dp * straight_dp).sqrt();
+    let path_eff = if actual_path_deg > 1e-6 {
+        (straight_deg / actual_path_deg).clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
+
+    // 8 方向拉枪扇区（屏幕坐标系：+Yaw 向右为 E=0°, +Pitch 向上为 N=90°）
+    let dir_angle_deg = req_dpitch.atan2(req_dyaw_eff).to_degrees();
+    let direction_sector = angle_deg_to_sector_8way(dir_angle_deg).to_string();
+
+    SubmovementResult {
+        segment_start_idx: seg_start,
+        move_onset_idx,
+        peak_vel_idx: peak_idx,
+        primary_end_idx,
+        settle_idx,
+        shot_idx,
+        flick_angle_deg: flick_angle_deg as f32,
+        peak_angular_velocity_deg_s: peak_vel as f32,
+        direction_sector,
+        ttfm_ms,
+        primary_flick_ms,
+        micro_corr_ms,
+        trigger_delay_ms,
+        landing_type,
+        landing_ratio: landing_ratio as f32,
+        overshoot_magnitude_deg: overshoot_mag as f32,
+        undershoot_magnitude_deg: undershoot_mag as f32,
+        path_eff,
+    }
+}
+```
+=== END ===
+
+=== FILE: src\math\kinematics.rs ===
+```rust
+use crate::math::projection_3d::wrap_angle_deg;
+use crate::types::WorldFrameSnapshot;
+use rustfft::{num_complex::Complex, FftPlanner};
+
+/// 逐帧运动学解算结果
+#[derive(Debug, Clone)]
+pub struct KinematicsSeries {
+    pub timestamps_ms: Vec<f64>,
+    pub dt_sec: f64,
+    pub sampling_rate_hz: f64,
+    pub pitch_deg: Vec<f64>,
+    pub unwrapped_yaw_deg: Vec<f64>,
+    /// 5 点 Savitzky-Golay 平滑后的角速度 (deg/s)
+    pub pitch_vel_deg_s: Vec<f64>,
+    pub yaw_vel_deg_s: Vec<f64>,
+    /// 有效水平角速度 yaw_dot * cos(pitch) (deg/s)
+    pub yaw_eff_vel_deg_s: Vec<f64>,
+    /// 合成标量角速度 ω(t) = sqrt((yaw_dot*cos(pitch))^2 + pitch_dot^2) (deg/s)
+    pub angular_speed_deg_s: Vec<f64>,
+    /// 2D 角加速度 (deg/s^2)
+    pub pitch_acc_deg_s2: Vec<f64>,
+    pub yaw_eff_acc_deg_s2: Vec<f64>,
+    pub angular_acc_deg_s2: Vec<f64>,
+    /// 2D 加加速度 Jerk (deg/s^3)
+    pub pitch_jerk_deg_s3: Vec<f64>,
+    pub yaw_eff_jerk_deg_s3: Vec<f64>,
+    pub angular_jerk_deg_s3: Vec<f64>,
+}
+
+/// Yaw 跨 ±180° 解缠绕（Angle Unwrapping）
+pub fn unwrap_yaw_angles(frames: &[WorldFrameSnapshot]) -> Vec<f64> {
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    let mut unwrapped = Vec::with_capacity(frames.len());
+    let mut acc = frames[0].cam_rot[1] as f64;
+    unwrapped.push(acc);
+    for i in 1..frames.len() {
+        let delta = wrap_angle_deg(frames[i].cam_rot[1] as f64 - frames[i - 1].cam_rot[1] as f64);
+        acc += delta;
+        unwrapped.push(acc);
+    }
+    unwrapped
+}
+
+/// 5 点 Savitzky-Golay 平滑滤波（0 阶，系数 [-3, 12, 17, 12, -3] / 35）
+pub fn savgol_5pt_smooth(data: &[f64]) -> Vec<f64> {
+    let n = data.len();
+    if n < 5 {
+        return data.to_vec();
+    }
+    let mut out = data.to_vec();
+    for i in 2..(n - 2) {
+        out[i] = (-3.0 * data[i - 2]
+            + 12.0 * data[i - 1]
+            + 17.0 * data[i]
+            + 12.0 * data[i + 1]
+            - 3.0 * data[i + 2])
+            / 35.0;
+    }
+    out
+}
+
+/// 5 点 Savitzky-Golay 一阶导数（二次多项式拟合，系数 [-2, -1, 0, 1, 2] / (10 * dt)）
+pub fn savgol_5pt_deriv1(data: &[f64], dt: f64) -> Vec<f64> {
+    let n = data.len();
+    if n == 0 || dt <= 1e-12 {
+        return vec![0.0; n];
+    }
+    if n == 1 {
+        return vec![0.0];
+    }
+    let mut out = vec![0.0; n];
+    if n < 5 {
+        for i in 0..n {
+            out[i] = if i == 0 {
+                (data[1] - data[0]) / dt
+            } else if i == n - 1 {
+                (data[n - 1] - data[n - 2]) / dt
+            } else {
+                (data[i + 1] - data[i - 1]) / (2.0 * dt)
+            };
+        }
+        return out;
+    }
+
+    // 边界点使用高阶单边/中心差分
+    out[0] = (-3.0 * data[0] + 4.0 * data[1] - data[2]) / (2.0 * dt);
+    out[1] = (data[2] - data[0]) / (2.0 * dt);
+
+    let denom = 10.0 * dt;
+    for i in 2..(n - 2) {
+        out[i] = (-2.0 * data[i - 2] - data[i - 1] + data[i + 1] + 2.0 * data[i + 2]) / denom;
+    }
+
+    out[n - 2] = (data[n - 1] - data[n - 3]) / (2.0 * dt);
+    out[n - 1] = (3.0 * data[n - 1] - 4.0 * data[n - 2] + data[n - 3]) / (2.0 * dt);
+    out
+}
+
+/// 5 点 Savitzky-Golay 二阶导数（二次多项式拟合，系数 [2, -1, -2, -1, 2] / (7 * dt^2)）
+pub fn savgol_5pt_deriv2(data: &[f64], dt: f64) -> Vec<f64> {
+    let n = data.len();
+    if n < 3 || dt <= 1e-12 {
+        return vec![0.0; n];
+    }
+    let mut out = vec![0.0; n];
+    let dt2 = dt * dt;
+    if n < 5 {
+        for i in 1..(n - 1) {
+            out[i] = (data[i - 1] - 2.0 * data[i] + data[i + 1]) / dt2;
+        }
+        out[0] = out[1];
+        out[n - 1] = out[n - 2];
+        return out;
+    }
+
+    let denom = 7.0 * dt2;
+    for i in 2..(n - 2) {
+        out[i] =
+            (2.0 * data[i - 2] - data[i - 1] - 2.0 * data[i] - data[i + 1] + 2.0 * data[i + 2])
+                / denom;
+    }
+    out[1] = (data[0] - 2.0 * data[1] + data[2]) / dt2;
+    out[0] = out[1];
+    out[n - 2] = (data[n - 3] - 2.0 * data[n - 2] + data[n - 1]) / dt2;
+    out[n - 1] = out[n - 2];
+    out
+}
+
+/// 估算稳健采样周期 dt（秒），使用中位数避免丢帧尖峰干扰
+pub fn estimate_dt_sec(frames: &[WorldFrameSnapshot]) -> f64 {
+    if frames.len() < 2 {
+        return 0.002; // 默认 500Hz
+    }
+    let mut dts: Vec<f64> = frames
+        .windows(2)
+        .map(|w| (w[1].timestamp_ms - w[0].timestamp_ms) * 1e-3)
+        .filter(|&dt| dt > 1e-6 && dt < 0.5)
+        .collect();
+    if dts.is_empty() {
+        return 0.002;
+    }
+    dts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    dts[dts.len() / 2]
+}
+
+/// 完整计算对局逐帧运动学（解缠绕 + 5点 SG 平滑求导：角速度、角加速度、Jerk）
+pub fn compute_kinematics(frames: &[WorldFrameSnapshot]) -> KinematicsSeries {
+    let n = frames.len();
+    let dt_sec = estimate_dt_sec(frames);
+    let sampling_rate_hz = if dt_sec > 1e-9 { 1.0 / dt_sec } else { 500.0 };
+
+    let timestamps_ms: Vec<f64> = frames.iter().map(|f| f.timestamp_ms).collect();
+    let raw_pitch: Vec<f64> = frames.iter().map(|f| f.cam_rot[0] as f64).collect();
+    let raw_yaw = unwrap_yaw_angles(frames);
+
+    let pitch_smooth = savgol_5pt_smooth(&raw_pitch);
+    let yaw_smooth = savgol_5pt_smooth(&raw_yaw);
+
+    let pitch_vel = savgol_5pt_deriv1(&pitch_smooth, dt_sec);
+    let yaw_vel = savgol_5pt_deriv1(&yaw_smooth, dt_sec);
+
+    let mut yaw_eff_vel = Vec::with_capacity(n);
+    let mut angular_speed = Vec::with_capacity(n);
+    for i in 0..n {
+        let cp = pitch_smooth[i].to_radians().cos();
+        let vy_eff = yaw_vel[i] * cp;
+        let vp = pitch_vel[i];
+        yaw_eff_vel.push(vy_eff);
+        angular_speed.push((vy_eff * vy_eff + vp * vp).sqrt());
+    }
+
+    let pitch_acc = savgol_5pt_deriv2(&pitch_smooth, dt_sec);
+    let yaw_acc_raw = savgol_5pt_deriv2(&yaw_smooth, dt_sec);
+    let mut yaw_eff_acc = Vec::with_capacity(n);
+    let mut angular_acc = Vec::with_capacity(n);
+    for i in 0..n {
+        let cp = pitch_smooth[i].to_radians().cos();
+        let ay_eff = yaw_acc_raw[i] * cp;
+        let ap = pitch_acc[i];
+        yaw_eff_acc.push(ay_eff);
+        angular_acc.push((ay_eff * ay_eff + ap * ap).sqrt());
+    }
+
+    // 对平滑后的角加速度施加 5 点 SG 一阶导数，抑制三阶差分高频放大
+    let pitch_jerk = savgol_5pt_deriv1(&pitch_acc, dt_sec);
+    let yaw_eff_jerk = savgol_5pt_deriv1(&yaw_eff_acc, dt_sec);
+    let mut angular_jerk = Vec::with_capacity(n);
+    for i in 0..n {
+        angular_jerk.push(
+            (yaw_eff_jerk[i] * yaw_eff_jerk[i] + pitch_jerk[i] * pitch_jerk[i]).sqrt(),
+        );
+    }
+
+    KinematicsSeries {
+        timestamps_ms,
+        dt_sec,
+        sampling_rate_hz,
+        pitch_deg: pitch_smooth,
+        unwrapped_yaw_deg: yaw_smooth,
+        pitch_vel_deg_s: pitch_vel,
+        yaw_vel_deg_s: yaw_vel,
+        yaw_eff_vel_deg_s: yaw_eff_vel,
+        angular_speed_deg_s: angular_speed,
+        pitch_acc_deg_s2: pitch_acc,
+        yaw_eff_acc_deg_s2: yaw_eff_acc,
+        angular_acc_deg_s2: angular_acc,
+        pitch_jerk_deg_s3: pitch_jerk,
+        yaw_eff_jerk_deg_s3: yaw_eff_jerk,
+        angular_jerk_deg_s3: angular_jerk,
+    }
+}
+
+/// 计算区间 [start_idx, end_idx] 的无量纲对数加加速度（LDLJ, Balasubramanian 2015）：
+/// LDLJ = -ln( (D^3 / v_peak^2) * ∫ ||j(t)||^2 dt )
+pub fn compute_ldlj(kin: &KinematicsSeries, start_idx: usize, end_idx: usize) -> Option<f64> {
+    if end_idx <= start_idx + 2 || end_idx >= kin.timestamps_ms.len() {
+        return None;
+    }
+    let duration_s = (kin.timestamps_ms[end_idx] - kin.timestamps_ms[start_idx]) * 1e-3;
+    if duration_s <= 1e-4 {
+        return None;
+    }
+
+    let mut v_peak = 0.0_f64;
+    for i in start_idx..=end_idx {
+        if kin.angular_speed_deg_s[i] > v_peak {
+            v_peak = kin.angular_speed_deg_s[i];
+        }
+    }
+    if v_peak <= 1e-3 {
+        return None;
+    }
+
+    // 梯形数值积分 ∫ ||j(t)||^2 dt
+    let mut jerk_sq_integral = 0.0_f64;
+    for i in start_idx..end_idx {
+        let dt = ((kin.timestamps_ms[i + 1] - kin.timestamps_ms[i]) * 1e-3).max(0.0);
+        let j0_sq = kin.angular_jerk_deg_s3[i] * kin.angular_jerk_deg_s3[i];
+        let j1_sq = kin.angular_jerk_deg_s3[i + 1] * kin.angular_jerk_deg_s3[i + 1];
+        jerk_sq_integral += 0.5 * (j0_sq + j1_sq) * dt;
+    }
+
+    let dimensionless_jerk = (duration_s.powi(3) / (v_peak * v_peak)) * jerk_sq_integral;
+    if dimensionless_jerk <= 1e-12 || !dimensionless_jerk.is_finite() {
+        return None;
+    }
+    Some(-dimensionless_jerk.ln())
+}
+
+/// 线性去趋势（Linear Detrend）
+pub fn linear_detrend(signal: &[f64]) -> Vec<f64> {
+    let n = signal.len();
+    if n < 2 {
+        return vec![0.0; n];
+    }
+    let nf = n as f64;
+    let sum_x = (nf - 1.0) * nf * 0.5;
+    let sum_x2 = (nf - 1.0) * nf * (2.0 * nf - 1.0) / 6.0;
+    let mut sum_y = 0.0;
+    let mut sum_xy = 0.0;
+    for (i, &y) in signal.iter().enumerate() {
+        let x = i as f64;
+        sum_y += y;
+        sum_xy += x * y;
+    }
+    let denom = nf * sum_x2 - sum_x * sum_x;
+    if denom.abs() <= 1e-12 {
+        let mean = sum_y / nf;
+        return signal.iter().map(|&y| y - mean).collect();
+    }
+    let slope = (nf * sum_xy - sum_x * sum_y) / denom;
+    let intercept = (sum_y - slope * sum_x) / nf;
+    signal
+        .iter()
+        .enumerate()
+        .map(|(i, &y)| y - (intercept + slope * (i as f64)))
+        .collect()
+}
+
+/// 线性去趋势 + 汉宁窗 + rustfft 计算 8~25 Hz 与 0.5~25 Hz 震颤功率比 R_tremor
+pub fn compute_tremor_power_ratio(signal: &[f64], sampling_rate_hz: f64) -> f32 {
+    let n = signal.len();
+    if n < 16 || sampling_rate_hz <= 50.0 {
+        return 0.0;
+    }
+
+    let detrended = linear_detrend(signal);
+    let n_fft = n.next_power_of_two();
+    let mut buffer: Vec<Complex<f64>> = vec![Complex::new(0.0, 0.0); n_fft];
+
+    let denom_w = (n - 1) as f64;
+    for i in 0..n {
+        let hann = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * (i as f64) / denom_w).cos());
+        buffer[i] = Complex::new(detrended[i] * hann, 0.0);
+    }
+
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(n_fft);
+    fft.process(&mut buffer);
+
+    let df = sampling_rate_hz / (n_fft as f64);
+    let nyquist_bin = n_fft / 2;
+
+    let mut power_8_25 = 0.0_f64;
+    let mut power_0_5_25 = 0.0_f64;
+
+    for k in 1..=nyquist_bin {
+        let freq = (k as f64) * df;
+        if freq > 25.0 {
+            break;
+        }
+        if freq >= 0.5 {
+            let p = buffer[k].norm_sqr();
+            power_0_5_25 += p;
+            if freq >= 8.0 {
+                power_8_25 += p;
+            }
+        }
+    }
+
+    if power_0_5_25 <= 1e-12 {
+        0.0
+    } else {
+        (power_8_25 / power_0_5_25).clamp(0.0, 1.0) as f32
+    }
+}
+```
+=== END ===
+
+=== FILE: tests\synthetic_replay_test.rs ===
+```rust
+use kovaaks_telemetry::{
+    analyze_session, BotSnapshot, OfficialPerfSummary, WorldFrameSnapshot,
+};
+
+fn make_bot(actor_id: u64, pos: [f32; 3], vel: [f32; 3], radius: f32) -> BotSnapshot {
+    BotSnapshot {
+        actor_id,
+        pos,
+        vel,
+        radius,
+        half_height: radius,
+        health: 100.0,
+        max_health: 100.0,
+    }
+}
+
+fn make_frame(t_ms: f64, pitch: f32, yaw: f32, bots: &[BotSnapshot]) -> WorldFrameSnapshot {
+    let mut frame = WorldFrameSnapshot {
+        timestamp_ms: t_ms,
+        cam_pos: [0.0, 0.0, 0.0],
+        cam_rot: [pitch, yaw, 0.0],
+        cam_fov: 103.0,
+        ..Default::default()
+    };
+    let count = bots.len().min(16);
+    frame.active_bots_count = count as u8;
+    for i in 0..count {
+        frame.bots[i] = bots[i];
+    }
+    frame
+}
+
+/// 单元测试 ①：靶面偏左 -0.8R 命中与 -1.2R 脱靶投影验证（含击杀瞬移回溯验证）
+#[test]
+fn test_target_plane_projection_left_hit_and_miss() {
+    let dist_cm = 1000.0_f32;
+    let radius_cm = 50.0_f32;
+    let bot = make_bot(101, [dist_cm, 0.0, 0.0], [0.0, 0.0, 0.0], radius_cm);
+
+    // 偏左 -0.8R 对应 Y = -40cm，偏左 -1.2R 对应 Y = -60cm
+    let yaw_hit_deg = (-0.8_f64 * radius_cm as f64).atan2(dist_cm as f64).to_degrees() as f32;
+    let yaw_miss_deg = (-1.2_f64 * radius_cm as f64).atan2(dist_cm as f64).to_degrees() as f32;
+
+    let mut frames = Vec::new();
+    let mut shots_fired = 0_u32;
+    let mut shots_hit = 0_u32;
+
+    for i in 0..100 {
+        let t_ms = (i as f64) * 2.0;
+        let yaw = if i < 40 { yaw_hit_deg } else { yaw_miss_deg };
+
+        // 在第 30 帧开火命中，并模拟同帧目标瞬移 500cm（触发 k-1 帧回溯保护）
+        let mut cur_bot = bot;
+        if i == 30 {
+            shots_fired += 1;
+            shots_hit += 1;
+            cur_bot.pos = [dist_cm, 500.0, 0.0];
+        }
+        // 在第 70 帧开火脱靶
+        if i == 70 {
+            shots_fired += 1;
+        }
+
+        let mut f = make_frame(t_ms, 0.0, yaw, &[cur_bot]);
+        f.shots_fired_total = shots_fired;
+        f.shots_hit_total = shots_hit;
+        f.lmb_pressed = i == 30 || i == 70;
+        frames.push(f);
+    }
+
+    let report = analyze_session(&frames, None);
+    assert_eq!(report.shot_events.len(), 2);
+
+    let s1 = &report.shot_events[0];
+    assert!(s1.is_hit, "第一发应判定为命中");
+    assert!(
+        (s1.u_norm - (-0.8)).abs() < 1e-3,
+        "命中点 u_norm 应为 -0.8，实际 {}",
+        s1.u_norm
+    );
+    assert!(s1.v_norm.abs() < 1e-3, "命中点 v_norm 应为 0.0");
+    assert!(
+        (s1.r_norm - 0.8).abs() < 1e-3,
+        "命中点 r_norm 应为 0.8，实际 {}",
+        s1.r_norm
+    );
+
+    let s2 = &report.shot_events[1];
+    assert!(!s2.is_hit, "第二发应判定为脱靶");
+    assert!(
+        (s2.u_norm - (-1.2)).abs() < 1e-3,
+        "脱靶点 u_norm 应为 -1.2，实际 {}",
+        s2.u_norm
+    );
+    assert!(s2.v_norm.abs() < 1e-3, "脱靶点 v_norm 应为 0.0");
+    assert!(
+        (s2.r_norm - 1.2).abs() < 1e-3,
+        "脱靶点 r_norm 应为 1.2，实际 {}",
+        s2.r_norm
+    );
+
+    // 验证脱靶方向玫瑰图指向正西 (W_180 = 100%)
+    assert!((report.accuracy_heatmap.miss_direction_rose_deg.w_180 - 100.0).abs() < 1e-3);
+    assert!((report.accuracy_heatmap.radial_zone_pct.outer_edge_0_66_to_1_0 - 50.0).abs() < 1e-3);
+    assert!((report.accuracy_heatmap.radial_zone_pct.near_miss_1_0_to_1_5 - 50.0).abs() < 1e-3);
+}
+
+/// 单元测试 ②：15° 拉枪过冲 2°（η_land ≈ 1.133，OVERSHOOT）验证
+#[test]
+fn test_flick_15deg_overshoot_2deg() {
+    let dist_cm = 1000.0_f64;
+    let target_yaw_deg = 15.0_f64;
+    let overshoot_yaw_deg = 17.0_f64;
+    let rad = target_yaw_deg.to_radians();
+
+    // 目标角半径约 0.57°（radius = 10cm, dist = 1000cm），2° 过冲明确落于靶外
+    let bot = make_bot(
+        202,
+        [(dist_cm * rad.cos()) as f32, (dist_cm * rad.sin()) as f32, 0.0],
+        [0.0, 0.0, 0.0],
+        10.0,
+    );
+
+    let mut frames = Vec::new();
+    let total_frames = 200; // 400ms @ 500Hz
+    let shot_frame = 180; // t = 360ms
+
+    for i in 0..total_frames {
+        let t_ms = (i as f64) * 2.0;
+        let yaw = if t_ms < 100.0 {
+            // 0~100ms：视觉确认静默期
+            0.0
+        } else if t_ms <= 260.0 {
+            // 100~260ms：平滑主拉枪 0° -> 17°（最小加加速度 S 曲线）
+            let s = (t_ms - 100.0) / 160.0;
+            let poly = 10.0 * s.powi(3) - 15.0 * s.powi(4) + 6.0 * s.powi(5);
+            overshoot_yaw_deg * poly
+        } else if t_ms <= 340.0 {
+            // 260~340ms：反向微调 17° -> 15°
+            let s = (t_ms - 260.0) / 80.0;
+            let poly = 10.0 * s.powi(3) - 15.0 * s.powi(4) + 6.0 * s.powi(5);
+            overshoot_yaw_deg - (overshoot_yaw_deg - target_yaw_deg) * poly
+        } else {
+            // 340~400ms：稳定并开火
+            target_yaw_deg
+        };
+
+        let mut f = make_frame(t_ms, 0.0, yaw as f32, &[bot]);
+        if i >= shot_frame {
+            f.shots_fired_total = 1;
+            f.shots_hit_total = 1;
+            f.lmb_pressed = i == shot_frame;
+        }
+        frames.push(f);
+    }
+
+    let perf = OfficialPerfSummary {
+        perf_file_matched: true,
+        scenario_name: "1w4ts_synthetic".to_string(),
+        scenario_hash: "deadbeef".to_string(),
+        timestamp_utc: "2026-11-21T00:00:00Z".to_string(),
+        duration_sec: 0.4,
+        official_shots_fired: 1,
+        official_shots_hit: 1,
+        official_kills: 1,
+        official_score: 100.0,
+    };
+
+    let report = analyze_session(&frames, Some(&perf));
+    assert_eq!(report.shot_events.len(), 1);
+
+    let shot = &report.shot_events[0];
+    assert_eq!(shot.landing_type, "OVERSHOOT");
+    assert!(
+        (shot.landing_ratio - (17.0 / 15.0)).abs() < 0.03,
+        "η_land 应接近 1.133，实际 {}",
+        shot.landing_ratio
+    );
+    assert!(
+        (report.flick_kinetics.avg_overshoot_magnitude_deg - 2.0).abs() < 0.4,
+        "过冲幅值应接近 2.0°，实际 {}",
+        report.flick_kinetics.avg_overshoot_magnitude_deg
+    );
+    assert!((report.flick_kinetics.initial_landing_classification_pct.overshoot - 100.0).abs() < 1e-3);
+    assert_eq!(shot.direction_sector, "E");
+
+    // 校验 JSON Schema 序列化与带小数点键名
+    let json_str = serde_json::to_string(&report).expect("报告应能成功序列化为 JSON");
+    assert!(json_str.contains("\"bullseye_0_to_0.33\""));
+    assert!(json_str.contains("\"inner_ring_0.33_to_0.66\""));
+    assert!(json_str.contains("\"outer_edge_0.66_to_1.0\""));
+    assert!(json_str.contains("\"near_miss_1.0_to_1.5\""));
+    assert!(json_str.contains("\"far_miss_gt_1.5\""));
+    assert!(json_str.contains("\"E_0\""));
+    assert!(json_str.contains("\"W_180\""));
+}
+
+/// 单元测试 ③：正弦波水平跟靶滞后 180ms 的 reversal_reaction_latency_ms_avg 与 velocity_gain_mean 验证
+#[test]
+fn test_sine_wave_tracking_180ms_lag() {
+    let dist_cm = 1000.0_f64;
+    let freq_hz = 0.25_f64; // 周期 4.0s，6.0s 内包含多次清晰变向
+    let omega = 2.0 * std::f64::consts::PI * freq_hz;
+    let amp_deg = 15.0_f64;
+    let lag_sec = 0.180_f64;
+
+    let total_frames = 3000; // 6000ms @ 500Hz
+    let mut frames = Vec::with_capacity(total_frames);
+
+    for i in 0..total_frames {
+        let t_ms = (i as f64) * 2.0;
+        let t_s = t_ms * 1e-3;
+
+        // 目标沿半径 1000cm 圆弧做水平正弦运动：yaw_t(t) = A * sin(ω t)
+        let yaw_t_deg = amp_deg * (omega * t_s).sin();
+        let yaw_t_rad = yaw_t_deg.to_radians();
+        let yaw_t_dot_rad_s = (amp_deg * omega * (omega * t_s).cos()).to_radians();
+
+        let pos = [
+            (dist_cm * yaw_t_rad.cos()) as f32,
+            (dist_cm * yaw_t_rad.sin()) as f32,
+            0.0,
+        ];
+        // 圆弧切向速度矢量 (Vx, Vy, 0) cm/s
+        let vel = [
+            (-dist_cm * yaw_t_rad.sin() * yaw_t_dot_rad_s) as f32,
+            (dist_cm * yaw_t_rad.cos() * yaw_t_dot_rad_s) as f32,
+            0.0,
+        ];
+
+        // 玩家以 180ms 纯滞后跟随目标：yaw_p(t) = A * sin(ω (t - 0.180))
+        let yaw_p_deg = amp_deg * (omega * (t_s - lag_sec)).sin();
+
+        let bot = make_bot(303, pos, vel, 35.0);
+        let mut f = make_frame(t_ms, 0.0, yaw_p_deg as f32, &[bot]);
+        f.lmb_pressed = true;
+        frames.push(f);
+    }
+
+    let report = analyze_session(&frames, None);
+    let trk = &report.tracking_analysis;
+
+    assert!(trk.applicable, "持续移动目标场景应启用跟靶分析");
+    assert!(
+        (trk.reversal_reaction_latency_ms_avg - 180.0).abs() < 8.0,
+        "变向反应延迟应接近 180ms，实际 {}ms",
+        trk.reversal_reaction_latency_ms_avg
+    );
+    // 理论稳态投影增益 ≈ cos(ω * lag) = cos(2π * 0.25 * 0.18) ≈ 0.960
+    assert!(
+        trk.velocity_gain_mean > 0.85 && trk.velocity_gain_mean < 1.05,
+        "稳态速度增益应在 [0.85, 1.05] 区间，实际 {}",
+        trk.velocity_gain_mean
+    );
+    assert!(
+        trk.velocity_gain_p25_p75.is_some(),
+        "应输出 velocity_gain_p25_p75 四分位区间"
+    );
+}
+```
+=== END ===
+
