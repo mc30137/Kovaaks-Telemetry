@@ -1,6 +1,6 @@
-# KovaaK's Route 3 遥测与 AI Coach 引擎 —— 项目交接与多 Agent 协同开发规范
+# KovaaK's Route 3 遥测与 AI Coach 引擎 —— 项目交接与多 Agent 协同开发规范（`AGENTS.md`）
 
-> **跨 Harness / 多 Agent 协同规范存档文档**（根目录自动加载入口见：[AGENTS.md](../AGENTS.md)）。
+> **跨 Harness / 多 Agent 协同入口文档**。
 > 完整系统架构与原始算法规格书请见：[kovaaks_route3_ai_coach_telemetry_spec.md](kovaaks_route3_ai_coach_telemetry_spec.md)。
 
 ---
@@ -53,14 +53,14 @@ cargo test --test synthetic_replay_test
 
 ---
 
-## 第二部分：任务状态封存（架构、已完成模块与当前瓶颈）
+## 第二部分：任务状态封存（架构、已完成模块与当前遗留问题）
 
 ### 2.1 五层核心架构
 1. **Layer 1 —— UE4 进程挂载、AOB 特征扫描与动态反射层**（`src/process/` + `src/bin/dump_inspector.rs`）
 2. **Layer 2 —— 500Hz 内存采样 + 1000Hz RawInput + 官方 `.perf` 对账采集层**（`src/collector/`）
 3. **Layer 3 —— 3D 靶面投影、运动学解算与 6 维度分析引擎**（`src/math/` + `src/analytics/` + `tests/`）
 4. **Layer 4 —— AI Coach 标准化导出与守护进程状态机**（`src/exporter/` + `src/main.rs`）
-5. **Layer 5 —— 原生 `eframe`/`egui` 6-Tab 桌面可视化应用**（`src/gui/`）
+5. **Layer 5 —— 原生 `eframe`/`egui` 7-Tab 桌面可视化应用（6 个分析 Tab + AI Coach 面板）**（`src/gui/`）
 
 ### 2.2 已完成并验证通过的模块清单（Milestone 1 – 4）
 
@@ -99,15 +99,15 @@ cargo test --test synthetic_replay_test
   - Yaw `±180°` 解卷绕、5 点 Savitzky-Golay 平滑求导、`LDLJ` 平滑度、8–25Hz FFT 震颤谱及 Meyer 主/微调子运动切分。
   - `cargo test --test synthetic_replay_test` 实测 `3 passed; 0 failed`（覆盖靶面左右命中/脱靶投影、`15°` Flick 过冲 `2°`、正弦追踪 `180ms` 延迟三大基准用例）。
 
-#### Milestone 4：6-Tab 原生 GUI、自动启停与跨仓库联动（已完成 & 实机验证）
+#### Milestone 4：原生 GUI（现为 7-Tab，含第一阶段 C 增量）、自动启停与跨仓库联动（已完成 & 实机验证）
 - **核心文件**：`src/gui/mod.rs`、`src/gui/app.rs`、`src/main.rs`。
 - **已验证能力**：
-  - `eframe 0.28`（`glow` 后端）桌面应用提供 6 大分析标签页：`1. Heatmap & Spatial`、`2. 8-Way Polar & Matrix`、`3. Reaction & Fitts's Law`、`4. Switching, Mechanics & Fatigue`、`5. Timeline & Inspector`、`6. Cross-Session Progression`。
+  - `eframe 0.28`（`glow` 后端）桌面应用提供 6 大分析标签页（第一阶段任务包 C 另增第 7 个 AI Coach 面板标签页）：`1. Heatmap & Spatial`、`2. 8-Way Polar & Matrix`、`3. Reaction & Fitts's Law`、`4. Switching, Mechanics & Fatigue`、`5. Timeline & Inspector`、`6. Cross-Session Progression`。
   - 局内智能低功耗休眠：存在活跃 Bot 且 `1.2s` 内检测到视角变化或射击行为时进入 `InChallenge`（500ms 轻量化刷新），暂停/结算/切屏立即唤醒为 `IdleInMenu`。
   - 实机采集验证：`output/sessions/2026-11-22/` 中多个实机回合与官方 `.perf` 实现 `96/102`、`95/102`、`92/98` 发射击/命中 0 误差对账。
   - **已归档会话数据差异说明**：
     - `output/sessions/2026-11-21/`：早期 GUI 测试用的合成 142 发演示数据与测试 JSON。
-    - `output/sessions/2026-11-22/`：实机 500Hz 全量 3D 遥测导出（`coordinate_system = "target_centric_normalized_radius_1"`）。
+    - `output/sessions/2026-11-22/`：实机 500Hz 全量 3D 遥测导出（`coordinate_system = "view_aligned_target_plane_normalized_uv"`）。
     - `output/sessions/2026-11-23/`：从外部 RawInput 历史录制 `.krun.gz` + `Stats.csv` + `.perf` 回填的 7 局样本（`coordinate_system = "backfilled_rawinput_only_no_3d_target_pos"`，因无 3D 靶点坐标，其 `u_norm / v_norm / r_norm` 均为 `0.0`）。
   - **外部集成位置（位于独立目录 `D:\Agent Workspace\AI Coach`，不在本 Git 仓库内）**：
     - `recorder.py`：配合 Steam 启动项 `--launch %command%`，通过 `_ensure_route3_telemetry_running()`（`STARTUPINFO` `SW_SHOWNORMAL = 1`）自动启动 `kovaaks-telemetry.exe`。
@@ -115,75 +115,74 @@ cargo test --test synthetic_replay_test
 
 ---
 
-### 2.3 当前封装的 4 大瓶颈与未完成问题
-1. **瓶颈 1（快速重开/边界时序导致的采集缺口）**：
-   - `output/sessions/2026-11-22/1wall_6targets_small_1795373050.json` 出现遥测记录 `57/64`（射击/命中）而官方汇总为 `97/105` 的截断差值。
-   - 疑似原因：玩家快速重开或结算边界时，`Stats.csv` 可能比 `.perf` 早 `1ms` 写入导致 `perf_watcher` 提前触发排空，或 `src/main.rs` 中 `pending_completed_frames` 暂存区在状态机重置时出现边界竞争。
-2. **瓶颈 2（非胶囊碰撞体靶标与 Tracking 光束武器适配缺失）**：
-   - 当前仅在静态胶囊体点击场景（如 `1wall 6targets small`）完成实机闭环。
-   - 对于动态或特殊碰撞体靶标场景（如 `Pasu`、`Smoothsphere`、`B180T`），尚需支持 `SphereComponent`（球体半径）、`BoxComponent`（盒体范围）及组件 `RelativeScale3D`；同时连续光束/追踪武器下 `ShotsFiredThisSession` 与伤害跳字的计数机制尚未标定。
-3. **瓶颈 3（`timestamp_utc` 字符串格式不统一导致跨局排序混乱）**：
-   - `src/collector/perf_watcher.rs` 解析 `.perf` 第 3 字段得到 Unix 毫秒时间戳（如 `"1795372149000"`），直接作为十进制数字字符串写入 `OfficialPerfSummary::timestamp_utc`，未转为标准 ISO-8601 UTC 字符串，导致在 GUI Tab 6 与回填样本的 `"2026-11-22T..."` 混排时字典序错乱。
-4. **瓶颈 4（GUI 与 `AI Coach` 简报及长期记忆闭环未打通）**：
-   - `egui` 客户端尚不能在界面内直接查看或触发 `AI Coach` 诊断简报；外部 `ac_brief.py --sync-memory` 也尚未将 3D 靶面热力图指标持久化写入 `player_profile.md`。
+### 2.3 第一阶段任务包 A / B / C / D —— 已完成并总验收封板
+> 封板基线：`main` 提交 `e1ccd23`；门禁 `cargo build --release --bin kovaaks-telemetry`、`cargo build --release --bin dump-inspector` 零警告，`cargo test` 共 `25 passed; 0 failed`（18 单元 + 4 对账集成 + 3 合成轨迹）。第一阶段临时交接文档、往返记录与分支已清理，以下为沉淀下来的已验证机制。
+
+- **任务包 A（时间戳与对账）已完成**：
+  - `src/collector/perf_watcher.rs::format_epoch_ms_iso8601` 将 `.perf` 毫秒时间戳转为 ISO-8601 UTC 字符串（纯算法，零新增依赖）。
+  - `Stats.csv` 先于 `.perf` 落盘时等待 `CSV_PERF_GRACE`（3s）再兜底；`pick_frames_for_perf` 支持 `stash+ring` 连续合并，修复同一回合被拆段导致的截断；对账状态跳变写入 `output/telemetry_reconcile.log`。
+  - 集成测试：`tests/perf_reconcile_test.rs`。
+- **任务包 B（非胶囊碰撞体与光束武器）已完成**：
+  - `src/collector/memory_sampler.rs` 以 `CharacterProfileNative::CharBoundingBox (@Profile+0xE0)` 的半径/总高为权威尺寸，并按 `CurrentBody`（`SphereBody` / `CubeBody` / `CylBody`）指针比对识别几何形态；柱体垂直半高与网格半高偏差 `> 20%` 时取网格躯干半高；几何缓存键为 `(bot_addr, root_comp_addr, bb_height_bits, bb_radius_bits)` 防止换图残留；`health <= 0.0` 的靶标在热路径中被探测复活。
+  - 光束武器计数器按约 `50Hz` 批量写入：`src/exporter/ai_coach_schema.rs::compute_counter_spans` 在 `counter_fired_span > event_fired * 2` 时以计数器跨度作为 `integrity_check` 对账口径；已匹配官方 `.perf` 的会话 `kills_total` 严格以 `official_kills` 为准（包括 `0`），`kills_total == 0` 时 TTK 三项强制为 `0.0`。
+  - 实机已验证：`SmoothBot`（柱体）、`Smoothsphere`（球体）。**尚缺盒体（`CubeBody`）实机样本**。
+- **任务包 C（GUI）已完成**：
+  - 7-Tab 原生 GUI：原 6 个分析 Tab + `7. AI Coach 简报 & 画像`（`src/gui/coach_panel.rs`，后台子进程调用 `ac_brief.py`，`--sync-memory` 完成后自动重载画像）。
+  - `timestamp_utc` 混合格式统一解析为 Unix 毫秒排序；`coordinate_system == "backfilled_rawinput_only_no_3d_target_pos"` 的回填会话显示降级横幅；`kills_total == 0` 或 `avg_ttk_ms <= 0.0` 的 TTK 显示 `—` 且不参与跨局均值与 PB；跨局均值不含当前局；Tab 5 对连续跟靶光束会话给出提示；已落盘的历史伪击杀局（`shots_fired >= 2000 && kills_total <= 2 && avg_ttk_ms < 500.0`）在加载时清洗。
+- **任务包 D（AI Coach 外部仓库）已完成**：
+  - `D:\Agent Workspace\AI Coach\ac_brief.py` 的 `4b` 节区分三种模式（实机 3D / RawInput 回填降级 / 最近参考会话）；对连续光束跟靶会话只输出跟靶同步动力学与平滑度，不输出光束 tick 伪造的反应漏斗与点击牵拉。
+  - `--sync-memory` 将 `memory/player_profile.md` 的 `AUTO-ROUTE3` 块拆为「甩枪着陆力学与平滑度」与「跟靶 3D 同步动力学与平滑度」两张表。
+- **`accuracy_heatmap.coordinate_system` 的实测取值（以此为准，覆盖早期描述）**：
+  - 实机 3D：`"view_aligned_target_plane_normalized_uv"`（早期合成演示数据兼容 `"target_centric_normalized_radius_1"`）；
+  - 离线回填：`"backfilled_rawinput_only_no_3d_target_pos"`（`u_norm / v_norm / r_norm` 全为 `0.0`，消费端禁止视为有效 3D 落点）。
+
+### 2.4 当前已知遗留问题（第二阶段输入）
+1. **光束跟靶会话被当成“点击”解算**：`flick_analyzer` / `smoothness_analyzer` / `reaction_analyzer` 把每个约 `10ms`（`100Hz`）或 `20ms`（`50Hz`）光束 tick 当成一次甩枪，导致 `shot_events` 有 `3000–6000` 条伪甩枪事件、四段反应漏斗总计 `~10–20ms`、“点击前 12ms 牵拉空枪”无物理意义。目前仅在 GUI 与 `ac_brief.py` 展示层绕开，解算层未改。
+2. **开局挂载缺口**：挑战开始瞬间 Bot/武器句柄 `0→N` 挂载前存在首帧缺口（实机日志显示开局累计开火 `0–130`），光束场景下官方与遥测 `span` 偏差约 `10–520` 发。
+3. **题型覆盖不足**：`Pasu`（动态点射）、`Static Switching`（转火）与盒体（`CubeBody`）场景尚无完整实机对账记录。
+4. **GUI 文件过大**：`src/gui/app.rs` 约 `5200` 行，难以多人并行维护；Tab 3 / Tab 4 对连续跟靶会话仍展示点击口径的图表。
+5. **画像自动化缺失**：`recorder.py` 不会在新对局落盘后自动触发 `--sync-memory`；`ac_brief.py` 第 4 节观察项尚未使用 3D 空间证据（偏心象限、点击牵拉、跟靶增益）。
 
 ---
 
-## 第三部分：解耦子任务拆分（Multi-Agent 任务包 A / B / C / D）
+## 第三部分：第二阶段解耦子任务拆分（任务包 E / F / G）
 
-为避免多 Agent 并行开发产生代码冲突，后续未完成工作严格按**文件所有权边界**拆分为以下 4 个独立子任务包。**每个 Agent 只能编辑自己任务包“负责文件”范围内的文件，不得越界修改冻结区。**
+为避免多 Agent 并行开发产生代码冲突，后续工作按**文件所有权边界**拆分为以下 3 个独立任务包。**每个 Agent 只能编辑自己任务包“负责文件”范围内的文件，不得越界修改冻结区。** 第一阶段 A / B / C / D 交付物（`perf_watcher.rs`、`main.rs` 的对账逻辑、`tests/perf_reconcile_test.rs` 等）视为冻结。
 
-### 任务包 A：时间戳标准化与快速重开/结算对账修复（采集状态机与 `.perf` 对账 Agent）
-- **负责文件**：`src/collector/perf_watcher.rs`、`src/main.rs`（仅限挑战生命周期判断、`pending_completed_frames` 暂存与 `.perf` 对账落盘逻辑）。
-- **冻结区（严禁修改）**：`src/types.rs` 字段定义、`src/math/`、`src/analytics/`、`src/gui/`。
-- **输入 / 输出契约**：
-  - 输入：游戏后台产生的 `*.perf` 与 `* Stats.csv` 文件流 + `MemorySampler` 产出的 `WorldFrameSnapshot` 帧序列。
-  - 输出：时间有序且无截断丢失的 `frames: &[WorldFrameSnapshot]` 与结构完整的 `OfficialPerfSummary`。
+### 任务包 E：解算层光束跟靶识别与开局挂载缺口修复（解算 / 采样 Agent）
+- **建议分支**：`feat/task-e-analytics-beam-and-box`
+- **负责文件**：`src/analytics/`、`src/exporter/ai_coach_schema.rs`、`src/collector/memory_sampler.rs`、`src/bin/dump_inspector.rs`。
+- **冻结区（严禁修改）**：`src/types.rs`（只能追加 `#[serde(default)]` 字段）、`src/gui/`、`src/collector/perf_watcher.rs`、`src/main.rs`、`tests/perf_reconcile_test.rs`。
 - **具体开发目标**：
-  1. 在 `src/collector/perf_watcher.rs` 中将 `.perf` 第 3 字段毫秒时间戳准确格式化为标准 ISO-8601 UTC 字符串（例如 `YYYY-MM-DDTHH:MM:SSZ`）填入 `OfficialPerfSummary::timestamp_utc`。
-  2. 排查并修复 `1wall_6targets_small_1795373050.json`（`57/64` vs `97/105`）暴露出的边界竞争：对齐 `Stats.csv` 与 `.perf` 写入先后差、`InChallenge` -> `IdleInMenu` 退局判定阈值以及 `pending_completed_frames` 的保留/合并/清理时序，确保连续快速重开时不丢首尾帧、不污染新回合。
-  3. 补充单元或集成回放测试（如解析 `.perf` 毫秒时间戳转 ISO-8601 的单元测试）。
+  1. 在解算入口识别连续光束跟靶会话（可依据 `tracking_analysis.applicable`、计数器批量写入特征 `counter_fired_span > event_fired * 2` 等），使其不再被切分为数千次伪造“甩枪”与“点击前牵拉空枪”；保持 JSON 顶层结构与字段名不变（需要新增标志位时只追加 `#[serde(default)]` 字段，并同步更新文档）。
+  2. 降低挑战开局瞬间 Bot / 武器句柄挂载前的首帧缺口，使光束场景官方与遥测 `span` 偏差明显缩小（例如 `SmoothBot` 当前偏差约 `500` 发）。
+  3. 在 `Pasu`（动态点射）、`Static Switching`（转火）与盒体（`CubeBody`）场景完成实机 `dump-inspector.exe --once` 与导出对账，并记录结果。
 - **验收命令**：
-  - `cargo build --release --bin kovaaks-telemetry` 通过且无警告；
-  - `cargo test` 通过新增时间解析测试与既有 `synthetic_replay_test`；
-  - 实机连续快速重开两把静态场景后，导出 JSON 的 `timestamp_utc` 为 ISO-8601 UTC 格式，且遥测总开火数与官方偏差在可解释的 `±1` 边界内。
+  - `cargo build --release --bin kovaaks-telemetry` 与 `cargo build --release --bin dump-inspector` 零警告；
+  - `cargo test` 全部通过，且新增覆盖“光束跟靶不产生伪甩枪”“开局缺口”的单元测试；
+  - 实机连续跟靶 / 点射各至少 3 局，`output/telemetry_reconcile.log` 中的 `对账偏差告警` 明显减少。
 
-### 任务包 B：UE4 非胶囊碰撞体适配与 Tracking 武器计数标定（UE4 内存探针 Agent）
-- **负责文件**：`src/process/ue4_reflection.rs`、`src/collector/memory_sampler.rs`、`src/bin/dump_inspector.rs`。
-- **冻结区（严禁修改）**：`src/types.rs`（沿用既有 `BotSnapshot` 字段承载等效几何尺寸）、`src/math/`、`src/analytics/`、`src/gui/`。
-- **输入 / 输出契约**：
-  - 输入：运行中的 `FPSAimTrainer-Win64-Shipping.exe` 只读进程句柄 + `offsets_cache.json` + `RawInputAccumulator`。
-  - 输出：每帧填充完整准确的 `WorldFrameSnapshot`（包含所有激活 Bot 的 `pos`、`vel`、`radius`、`half_height` 及 Tracking 射击/伤害统计）。
+### 任务包 F：GUI 模块化拆分与连续跟靶视图自适应（前端 Agent）
+- **建议分支**：`feat/task-f-gui-modular-and-ux`
+- **负责文件**：`src/gui/mod.rs`、`src/gui/app.rs`、`src/gui/coach_panel.rs` 及新增 `src/gui/*.rs`。
+- **冻结区（严禁修改）**：`src/process/`、`src/collector/`、`src/math/`、`src/analytics/`、`src/exporter/`、`src/types.rs`。
 - **具体开发目标**：
-  1. 在 `ue4_reflection.rs` 与 `memory_sampler.rs` 中补充反射与只读探测路径，支持非胶囊体靶标组件（包括但不限于 `SphereComponent::SphereRadius`、`BoxComponent::BoxExtent` 及其 `SceneComponent::RelativeScale3D` 世界缩放），将其等效半径与半高归一化映射至 `BotSnapshot.radius` 与 `BotSnapshot.half_height`。
-  2. 通过 `dump-inspector.exe` 实机排查 `Smoothsphere` / `Pasu` / `B180T` 场景中 Bot 实体结构与武器字段，验证持续光束/追踪武器下 `ShotsFiredThisSession`、`ShotsHitThisSession`、`DamageDoneThisSession` 的变化规律，保证动态追踪场景可稳定产出有效 `ShotEvent` 或连续命中计数。
+  1. 当会话为连续光束跟靶时，Tab 3 / Tab 4 自动提示或切换展示跟靶同步动力学（`velocity_gain_mean`、`reversal_reaction_latency_ms_avg`、`steady_state_rmse_deg`、`time_on_target_pct`），不再展示光束 tick 伪造的反应漏斗与点击牵拉。
+  2. 将约 `5200` 行的 `src/gui/app.rs` 按 Tab 与公共绘图组件拆分为多个子模块（如 `src/gui/tabs_*.rs`、`src/gui/widgets.rs`），保持 `src/gui/mod.rs` 的公开导出与 `launch_gui` 签名不变。
+  3. 保持既有行为：TTK 无样本显示 `—`、回填降级横幅、混合时间戳排序、`--sync-memory` 完成后画像自动重载。
 - **验收命令**：
-  - `cargo build --release --bin dump-inspector` 与 `cargo build --release --bin kovaaks-telemetry` 编译通过；
-  - `.\target\release\dump-inspector.exe --dump-sdk` 与 `--once` 在移动靶/追踪靶场景下能稳定输出正确的 `pos / vel / radius / half_height` 与单帧读取耗时（目标保持在 `< 100 μs` 量级）。
+  - `cargo build --release --bin kovaaks-telemetry` 零警告；`cargo test` 全部通过（既有 `gui::app::tests` 测试随拆分迁移后仍需通过）；
+  - 在真实桌面打开 GUI，遍历 7 个 Tab 与全部历史会话无 Panic。**不要在隔离沙盒桌面常驻拉起 GUI**（见 1.5）。
 
-### 任务包 C：GUI 多格式兼容、可视化增强与 AI Coach 内嵌面板（前端 / Gemini4neon 协同 Agent）
-- **负责文件**：`src/gui/mod.rs`、`src/gui/app.rs`（及按模块拆分时新增的 `src/gui/*.rs`）。
-- **冻结区（严禁修改）**：`src/process/`、`src/collector/`、`src/math/`、`src/analytics/`、`src/types.rs`。
-- **输入 / 输出契约**：
-  - 输入：实时共享状态 `Arc<Mutex<AppSharedState>>` 与硬盘目录下的 `output/sessions/**/*.json`（序列化自 `AiCoachSessionReport`）。
-  - 输出：稳定、流畅渲染 6 大维度图表及 AI Coach 简报面板的原生 `eframe`/`egui` 桌面 UI。
+### 任务包 G：AI Coach 自动记忆同步与 3D 空间证据融合（外部仓库 Agent）
+- **负责目录（独立外部仓库）**：`D:\Agent Workspace\AI Coach\`（`ac_brief.py`、`recorder.py`）。
+- **冻结区（严禁修改）**：本仓库内的 Rust 源码与 `src/types.rs`；只允许只读读取 `D:\Agent Workspace\Kovaaks Telemetry\output\sessions\**\*.json`。Python 版本为 `3.8`，需保持兼容。
 - **具体开发目标**：
-  1. 兼容解析混合历史格式的 `timestamp_utc`（同时支持新 ISO-8601 UTC 字符串与 `2026-11-22` 旧数字毫秒字符串），修复 Tab 6（`Cross-Session Progression`）的时序排序与横轴显示。
-  2. 对 `session_meta.coordinate_system == "backfilled_rawinput_only_no_3d_target_pos"` 的历史回填会话在 Tab 1 / Tab 2 给出明确状态提示（说明无 3D 靶面落点数据），避免误将全零 `(0.0, 0.0)` 点渲染成极高靶心命中率。
-  3. 深化 6-Tab 图表可读性与交互（如缩放/筛选/悬停详情），并在 GUI 内新增简报查看或快捷触发入口，便于用户在不切出桌面应用的情况下阅读 AI Coach 诊断结论。
-- **验收命令**：
-  - `cargo build --release --bin kovaaks-telemetry` 零错误通过；
-  - 在包含 `2026-11-21`、`2026-11-22`、`2026-11-23` 全量历史 JSON 的工作区打开界面，遍历全部 6 个 Tab 无 Panic、排序正确且回填提示清晰。
-
-### 任务包 D：AI Coach 长期记忆同步与 3D 遥测画像回写（外部仓库联调 Agent）
-- **负责目录（独立外部仓库）**：`D:\Agent Workspace\AI Coach\`（重点为 `ac_brief.py`，按需微调 `recorder.py`）。
-- **冻结区（严禁修改）**：本仓库内的 Rust 源码与 `src/types.rs` 导出 schema 契约；跨仓库只允许通过文件系统只读读取 `D:\Agent Workspace\Kovaaks Telemetry\output\sessions\**\*.json`。
-- **具体开发目标**：
-  1. 扩展 `ac_brief.py --sync-memory`，从 Route 3 导出的 `AiCoachSessionReport` JSON 提取 `accuracy_heatmap`（分象限偏差与半径分布）、`flick_kinetics`（过冲率与微调比例）及 `smoothness_and_mechanics`（`LDLJ` 与震颤指数），结构化写回 `player_profile.md` 长期选手画像。
-  2. 验证混合会话目录（实机 3D 会话 + 回填 RawInput 会话）下 `_load_route3_telemetry_section()` 对缺失字段或 `coordinate_system` 的降级处理。
+  1. `recorder.py` 在检测到新对局落盘后自动增量触发 `ac_brief.py --sync-memory`（需防抖，避免对局进行中频繁写 `player_profile.md`）。
+  2. 将 3D 靶面偏心象限、点击前牵拉与跟靶速度增益 Gain 等空间证据融入 `ac_brief.py` 第 4 节“观察项与事件级线索”的生成规则，并保持回填 / 合成会话的降级口径。
 - **验收命令**：
   - `py -m py_compile "D:\Agent Workspace\AI Coach\ac_brief.py" "D:\Agent Workspace\AI Coach\recorder.py"` 退出码 0；
-  - 针对 `output/sessions/2026-11-22/*.json` 执行简报生成与记忆同步，正确输出 `4b. 3D 靶面空间遥测与生物力学诊断` 并更新目标画像文件。
+  - 针对 `output/sessions/2026-11-22/*.json` 生成简报并执行 `--sync-memory`，核对 `4b` 节与 `AUTO-ROUTE3` 双表输出。
 
 ---
 
@@ -263,7 +262,7 @@ pub struct AiCoachSessionReport {
 | :--- | :--- | :--- |
 | 内存与输入采样 -> 帧结构 | `src/collector/memory_sampler.rs` | `pub fn sample_single_frame(&mut self, proc: &ProcessHandle, reflector: &mut Ue4Reflector, raw_input: &RawInputAccumulator, timestamp_ms: f64) -> Option<WorldFrameSnapshot>` |
 | 帧序列 + 官方对账 -> 报告 JSON | `src/exporter/ai_coach_schema.rs` | `pub fn analyze_session(frames: &[WorldFrameSnapshot], perf: Option<&OfficialPerfSummary>) -> AiCoachSessionReport` |
-| GUI 启动与状态通道 -> 桌面窗口 | `src/gui/mod.rs` | `pub fn launch_gui(shared_state: Arc<Mutex<AppSharedState>>, sessions_dir: impl Into<PathBuf>) -> eframe::Result<()>` |
+| 守护进程状态 -> 原生桌面 GUI | `src/gui/mod.rs` | `pub fn launch_gui(shared_state: Arc<Mutex<AppSharedState>>, sessions_dir: impl Into<PathBuf>) -> eframe::Result<()>` |
 
 ### 4.3 物理坐标系与数值假设
 1. **UE4 世界坐标系与角度定义**：
@@ -271,7 +270,7 @@ pub struct AiCoachSessionReport {
    - `cam_rot` 为 `[Pitch, Yaw, Roll]`，单位 **度（`deg`）**。其中 `Yaw` 在跨越 `±180°` 边界时会发生周期性跳变，任何角速度/角加速度求解（如 `kinematics.rs`）前必须先执行相位解卷绕（Unwrapping）。
 2. **靶心归一化空间（View-Aligned Target Plane Projection）**：
    - 以“当前参考靶标中心”为坐标原点、垂直于玩家视射线方向构建局部正交靶面（右方向为 `+u`，上方向为 `+v`）。
-   - 横纵偏差按目标自身包络半径 `radius`（与包络半高 `half_height`）做无量纲归一化，导出会话标识为 `coordinate_system = "target_centric_normalized_radius_1"`：
+   - 横纵偏差按目标自身包络半径 `radius`（与包络半高 `half_height`）做无量纲归一化，实机导出的会话标识为 `accuracy_heatmap.coordinate_system = "view_aligned_target_plane_normalized_uv"`（早期合成演示数据为 `"target_centric_normalized_radius_1"`，二者均视为有效 3D）：
      - `r_norm = sqrt(u_norm^2 + v_norm^2)`；当 `r_norm <= 1.0` 时落点位于有效圆形投影靶面内，当 `r_norm > 1.0` 时为脱靶偏移。
      - 当开火瞬时 `k` 发生击杀导致目标位置归零或瞬移切换时，投影求解器强制回溯使用 `k-1` 帧的目标位置与尺寸作为有效靶面基准。
    - 若历史会话由纯 RawInput 离线回填生成，则 `coordinate_system = "backfilled_rawinput_only_no_3d_target_pos"`，所有 `u_norm / v_norm / r_norm` 均为 `0.0`，消费端禁止将其视为有效 3D 命中落点。
@@ -281,11 +280,11 @@ pub struct AiCoachSessionReport {
    - 速度与急动度（Jerk）基于 5 点 Savitzky-Golay 卷积求导计算，`LDLJ`（Log Dimensionless Jerk）越接近 0 或绝对值越小代表越平滑；震颤（Tremor）通过 `8–25 Hz` 频段 FFT 能量评估；Submovement 按 Meyer 理论拆分为 Primary Flick 与 Micro-Correction。
 
 ### 4.4 多 Agent Git 分支与提交流程协议
-1. **分支隔离**：每个 Agent 认领任务包（A / B / C / D）后，须基于 `main` 创建专属功能分支后再动工：
-   - 任务包 A：`feat/task-a-perf-reconcile`
-   - 任务包 B：`feat/task-b-dynamic-collider`
-   - 任务包 C：`feat/task-c-gui-coach`
-   - 外部仓库任务包 D：在 `D:\Agent Workspace\AI Coach` 内部工作流按需独立提交，不污染本仓库目录。
+1. **分支隔离**：每个 Agent 认领任务包（E / F / G）后，须基于 `main` 创建专属功能分支后再动工：
+   - 任务包 E：`feat/task-e-analytics-beam-and-box`
+   - 任务包 F：`feat/task-f-gui-modular-and-ux`
+   - 外部仓库任务包 G：在 `D:\Agent Workspace\AI Coach`（非 git 仓库）内直接修改，不污染本仓库目录。
+   - 合并完成后及时删除已合并分支，并清理临时交接文件，避免仓库堆积往返记录。
 2. **禁止隐式破契约**：严禁在非对应任务包内“顺手修改”他人职责目录下的代码；确实存在跨模块需求时，先由发起 Agent 在提交 PR / 交接说明中明确列出契约差异。
 3. **中文 Commit 规范**：
    - 格式：`<type>(<scope>): <中文简要描述>`（如 `fix(collector): 将 timestamp_utc 统一为 ISO-8601 UTC 并修复快速重开截断`、`feat(process): 兼容 SphereComponent 与 BoxComponent 碰撞体读取`、`feat(gui): 兼容混合时间戳排序并新增 AI Coach 简报视图`）。
