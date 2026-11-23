@@ -69,6 +69,12 @@ pub struct IntegrityCheck {
     pub official_shots_hit: u32,
     pub telemetry_shots_hit: u32,
     pub official_score: f32,
+    /// 开局挂载盲窗基线补偿：首帧计数器已含、但帧窗口增量未覆盖的开火数（0 表示未补偿）
+    #[serde(default)]
+    pub opening_baseline_compensated_fired: u32,
+    /// 开局挂载盲窗基线补偿：命中数补偿量（0 表示未补偿）
+    #[serde(default)]
+    pub opening_baseline_compensated_hit: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
