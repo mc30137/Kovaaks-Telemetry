@@ -791,11 +791,15 @@ impl KovaaksCoachApp {
                                             &format!("Acc {:.1}%", entry.accuracy_pct),
                                             acc_color,
                                         );
-                                        render_mini_pill(
-                                            ui,
-                                            &format!("TTK {:.0}ms", entry.avg_ttk_ms),
-                                            palette::VIOLET,
-                                        );
+                                        // 0 击杀局无 TTK 样本，避免误读为「0ms 击杀」
+                                        let ttk_badge =
+                                            if ttk_sample_valid(entry.avg_ttk_ms, entry.kills_total)
+                                            {
+                                                format!("TTK {:.0}ms", entry.avg_ttk_ms)
+                                            } else {
+                                                "TTK —".to_string()
+                                            };
+                                        render_mini_pill(ui, &ttk_badge, palette::VIOLET);
                                         if entry.is_backfill {
                                             render_mini_pill(ui, "Raw回填", palette::AMBER);
                                         } else if entry.is_synthetic {
@@ -1082,12 +1086,23 @@ fn render_global_kpi_ribbon(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
             acc_color,
         );
 
-        // 3. TTK (Avg / Med / P90)
+        // 3. TTK (Avg / Med / P90)：0 击杀局无样本，显示「—」而不是 0ms
+        let ttk_valid = ttk_sample_valid(sum.avg_ttk_ms, sum.kills_total);
+        let ttk_head = if ttk_valid {
+            format!("{:.0} ms", sum.avg_ttk_ms)
+        } else {
+            "—".to_string()
+        };
+        let ttk_sub = if ttk_valid {
+            format!("Med {:.0}  •  P90 {:.0} ms", sum.median_ttk_ms, sum.p90_ttk_ms)
+        } else {
+            format!("本局 {} 击杀 · 无 TTK 样本", sum.kills_total)
+        };
         render_kpi_card(
             &mut cols[2],
             "TTK (Avg / Med / P90)",
-            &format!("{:.0} ms", sum.avg_ttk_ms),
-            &format!("Med {:.0}  •  P90 {:.0} ms", sum.median_ttk_ms, sum.p90_ttk_ms),
+            &ttk_head,
+            &ttk_sub,
             palette::CYAN,
         );
 
@@ -2352,25 +2367,41 @@ fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport
             "四段漏斗合计均值",
             palette::CYAN,
         );
-        render_kpi_card(
-            &mut cols[1],
-            "Avg TTK",
-            &format!("{:.1} ms", sum.avg_ttk_ms),
-            "全局平均击杀耗时",
-            palette::GREEN,
-        );
+        // 0 击杀局（静态点射场景）TTK 无样本，三张卡统一显示「—」并注明原因
+        let ttk_valid = ttk_sample_valid(sum.avg_ttk_ms, sum.kills_total);
+        let avg_head = if ttk_valid {
+            format!("{:.1} ms", sum.avg_ttk_ms)
+        } else {
+            "—".to_string()
+        };
+        let med_head = if ttk_valid {
+            format!("{:.1} ms", sum.median_ttk_ms)
+        } else {
+            "—".to_string()
+        };
+        let p90_head = if ttk_valid {
+            format!("{:.1} ms", sum.p90_ttk_ms)
+        } else {
+            "—".to_string()
+        };
+        let ttk_note = if ttk_valid {
+            "全局平均击杀耗时"
+        } else {
+            "本局 0 击杀 · 无 TTK 样本"
+        };
+        render_kpi_card(&mut cols[1], "Avg TTK", &avg_head, ttk_note, palette::GREEN);
         render_kpi_card(
             &mut cols[2],
             "Median TTK",
-            &format!("{:.1} ms", sum.median_ttk_ms),
-            "中位击杀耗时 (P50)",
+            &med_head,
+            if ttk_valid { "中位击杀耗时 (P50)" } else { "无击杀样本" },
             palette::VIOLET,
         );
         render_kpi_card(
             &mut cols[3],
             "P90 TTK",
-            &format!("{:.1} ms", sum.p90_ttk_ms),
-            "长尾 90 分位耗时",
+            &p90_head,
+            if ttk_valid { "长尾 90 分位耗时" } else { "无击杀样本" },
             palette::AMBER,
         );
     });
@@ -3433,6 +3464,25 @@ impl TimelineInspectorTab {
             self.y_axis.label(),
         );
 
+        // 静态点射场景（TTFS 逐发接近 0）自动提示：避免 0ms 波形被误读为数据丢失
+        if matches!(self.y_axis, TimelineYAxis::TotalTimeMs) && !window_shots.is_empty() {
+            let mut totals: Vec<f32> = window_shots.iter().map(|s| self.y_axis.extract(s)).collect();
+            totals.sort_by(|a, b| a.total_cmp(b));
+            let med = totals[totals.len() / 2];
+            if med < 5.0 {
+                painter.text(
+                    Pos2::new(plot_rect.min.x + 8.0, plot_rect.min.y + 6.0),
+                    Align2::LEFT_TOP,
+                    format!(
+                        "静态点射：逐发四段耗时中位 {:.1} ms（≈0）· 建议切换 r_norm / 拉枪幅度纵轴",
+                        med
+                    ),
+                    FontId::proportional(10.0),
+                    palette::TEXT_MUTED,
+                );
+            }
+        }
+
         // 阈值参考线
         if let Some((ref_v, ref_lbl, ref_col)) = self.y_axis.reference_line() {
             let y_ref = to_screen(x_min, ref_v).y;
@@ -3630,15 +3680,25 @@ impl TelemetryTab for ProgressionTab {
         });
 
         // 顶部：本局 vs 同场景历史均值 vs 历史最佳 (PB) 对比表
+        // 均值 / PB 必须排除当前局自身，否则「较均值变化」会被本局稀释
+        let mut history_excl: Vec<&SessionSummaryEntry> = matched
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != current_idx)
+            .map(|(_, s)| *s)
+            .collect();
+        if history_excl.is_empty() {
+            history_excl = matched.clone();
+        }
         render_section_card(
             ui,
             &format!(
-                "本局 vs 同场景历史均值 vs 历史最佳 (PB)  —  {} (近 {} 局)",
+                "本局 vs 同场景历史均值 (不含本局) vs 历史最佳 (PB)  —  {} (历史 {} 局)",
                 scenario,
-                matched.len()
+                history_excl.len()
             ),
             |ui| {
-                draw_progression_comparison_table(ui, report, &matched);
+                draw_progression_comparison_table(ui, report, &history_excl);
             },
         );
 
@@ -3709,6 +3769,16 @@ impl TelemetryTab for ProgressionTab {
                 ) {
                     clicked_idx = Some(i);
                 }
+                if matched
+                    .iter()
+                    .any(|s| !ttk_sample_valid(s.avg_ttk_ms, s.kills_total))
+                {
+                    ui.label(
+                        RichText::new("※ 0 ms 点 = 该局 0 击杀（无 TTK 样本），不代表 0ms 击杀")
+                            .size(10.0)
+                            .color(palette::TEXT_MUTED),
+                    );
+                }
             });
             render_section_card(
                 &mut cols[1],
@@ -3757,11 +3827,14 @@ fn draw_progression_comparison_table(
         .map(|s| s.accuracy_pct)
         .fold(f32::NEG_INFINITY, f32::max);
 
-    let avg_ttk = history.iter().map(|s| s.avg_ttk_ms).sum::<f32>() / n;
-    let pb_ttk = history
-        .iter()
-        .map(|s| s.avg_ttk_ms)
-        .fold(f32::INFINITY, f32::min);
+    // TTK 仅统计含击杀样本的对局：0 击杀局（avg_ttk_ms == 0.0）不得计入均值 / PB
+    let ttk_hist = history_ttk_values(history);
+    let avg_ttk = if ttk_hist.is_empty() {
+        f32::NAN
+    } else {
+        ttk_hist.iter().sum::<f32>() / ttk_hist.len() as f32
+    };
+    let pb_ttk = ttk_hist.iter().copied().fold(f32::INFINITY, f32::min);
 
     let avg_over = history.iter().map(|s| s.overshoot_pct).sum::<f32>() / n;
     let pb_over = history
@@ -3801,15 +3874,28 @@ fn draw_progression_comparison_table(
     let cur_ldlj = report.smoothness_and_mechanics.log_dimensionless_jerk_avg;
     let cur_eff = report.target_switching.avg_path_efficiency_ratio * 100.0;
 
-    // (指标名, 本局, 均值, PB, 单位, 越高越好)
-    let rows: [(&str, f32, f32, f32, &str, bool); 7] = [
-        ("Official Score", cur_score, avg_score, pb_score, "", true),
-        ("Accuracy", cur_acc, avg_acc, pb_acc, "%", true),
-        ("Avg TTK", cur_ttk, avg_ttk, pb_ttk, " ms", false),
-        ("Overshoot", cur_over, avg_over, pb_over, "%", false),
-        ("On-Target Initial", cur_ont, avg_ont, pb_ont, "%", true),
-        ("LDLJ (平滑度)", cur_ldlj, avg_ldlj, pb_ldlj, "", true),
-        ("Path Efficiency", cur_eff, avg_eff, pb_eff, "%", true),
+    let cur_ttk_ok = ttk_sample_valid(
+        report.overall_summary.avg_ttk_ms,
+        report.overall_summary.kills_total,
+    );
+
+    // (指标名, 本局, 均值, PB, 单位, 越高越好, 是否有有效样本)
+    let rows: [(&str, f32, f32, f32, &str, bool, bool); 7] = [
+        ("Official Score", cur_score, avg_score, pb_score, "", true, true),
+        ("Accuracy", cur_acc, avg_acc, pb_acc, "%", true, true),
+        (
+            "Avg TTK",
+            cur_ttk,
+            avg_ttk,
+            pb_ttk,
+            " ms",
+            false,
+            cur_ttk_ok && !ttk_hist.is_empty(),
+        ),
+        ("Overshoot", cur_over, avg_over, pb_over, "%", false, true),
+        ("On-Target Initial", cur_ont, avg_ont, pb_ont, "%", true, true),
+        ("LDLJ (平滑度)", cur_ldlj, avg_ldlj, pb_ldlj, "", true, true),
+        ("Path Efficiency", cur_eff, avg_eff, pb_eff, "%", true, true),
     ];
 
     egui::Grid::new("progression_pb_table")
@@ -3821,7 +3907,17 @@ fn draw_progression_comparison_table(
             }
             ui.end_row();
 
-            for (name, cur, avg, pb, unit, higher_is_better) in rows {
+            for (name, cur, avg, pb, unit, higher_is_better, available) in rows {
+                if !available {
+                    // 无有效击杀样本：全部显示「—」，既不参与均值，也不参与 PB 判定
+                    ui.label(RichText::new(name).strong().color(palette::TEXT_PRIMARY));
+                    ui.label(RichText::new("—").strong().color(palette::TEXT_MUTED));
+                    ui.label(RichText::new("—（0 击杀局不计入）").color(palette::TEXT_MUTED));
+                    ui.label(RichText::new("—").color(palette::TEXT_MUTED));
+                    ui.label(RichText::new("—").strong().color(palette::TEXT_MUTED));
+                    ui.end_row();
+                    continue;
+                }
                 let delta = cur - avg;
                 let improved = if higher_is_better {
                     delta >= 0.0
@@ -3864,6 +3960,23 @@ fn draw_progression_comparison_table(
                 ui.end_row();
             }
         });
+
+        if history
+            .iter()
+            .any(|s| !ttk_sample_valid(s.avg_ttk_ms, s.kills_total))
+        {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "TTK 有效样本：本局 {}，历史 {}/{} 局；0 击杀局不计入均值与 PB。",
+                    if cur_ttk_ok { "有效" } else { "无（0 击杀）" },
+                    ttk_hist.len(),
+                    history.len()
+                ))
+                .size(10.5)
+                .color(palette::TEXT_MUTED),
+            );
+        }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4026,7 +4139,11 @@ fn draw_progression_chart(
                 "Score: {:.1}  |  Kills: {}  |  Acc: {:.1}%",
                 s.official_score, s.kills_total, s.accuracy_pct
             ));
-            ui.label(format!("Avg TTK: {:.1} ms", s.avg_ttk_ms));
+            ui.label(if ttk_sample_valid(s.avg_ttk_ms, s.kills_total) {
+                format!("Avg TTK: {:.1} ms", s.avg_ttk_ms)
+            } else {
+                "Avg TTK: —（0 击杀无样本）".to_string()
+            });
             ui.label(format!(
                 "一步到位: {:.1}%  |  过冲: {:.1}%",
                 s.on_target_initial_pct, s.overshoot_pct
@@ -4508,6 +4625,23 @@ pub fn is_valid_3d_coordinate_system(coord: &str) -> bool {
 pub fn is_synthetic_scenario_hash(hash: &str) -> bool {
     let h = hash.trim();
     h == "live_telemetry_verify" || h == "a8f9d2c1e4b5"
+}
+
+/// 判定 TTK 是否具备有效击杀样本：无击杀或统计耗时 ≤ 0 时视为缺失样本。
+///
+/// 静态点射场景（如 `VT Controlsphere`）整局 0 击杀，`avg_ttk_ms` 恒为 0.0；
+/// 该值表示「无样本」而非「0ms 击杀」，跨局均值与 PB 比较必须将其剔除。
+fn ttk_sample_valid(avg_ttk_ms: f32, kills_total: u32) -> bool {
+    kills_total > 0 && avg_ttk_ms > 0.0
+}
+
+/// 从历史列表中提取具备有效击杀样本的 TTK 序列（用于均值 / PB / 走势图）
+fn history_ttk_values(history: &[&SessionSummaryEntry]) -> Vec<f32> {
+    history
+        .iter()
+        .filter(|s| ttk_sample_valid(s.avg_ttk_ms, s.kills_total))
+        .map(|s| s.avg_ttk_ms)
+        .collect()
 }
 
 /// 判定当前报告是否为连续光束武器 ~50Hz 批量计数会话
@@ -5023,5 +5157,53 @@ mod tests {
         assert!(!is_synthetic_scenario_hash(
             "7378a811f430b6072d052a75896afb98"
         ));
+    }
+
+    #[test]
+    fn test_ttk_sample_valid_rejects_zero_kill_runs() {
+        // 静态点射场景整局 0 击杀：即使历史值 250ms 也不得视为有效 TTK 样本
+        assert!(!ttk_sample_valid(0.0, 0));
+        assert!(!ttk_sample_valid(250.19, 0));
+        assert!(!ttk_sample_valid(0.0, 5));
+        // 正常击杀局
+        assert!(ttk_sample_valid(250.19, 5));
+        assert!(ttk_sample_valid(80.0, 3));
+    }
+
+    #[test]
+    fn test_history_ttk_values_skips_zero_samples() {
+        let mk = |ttk: f32, kills: u32| SessionSummaryEntry {
+            path: PathBuf::new(),
+            file_name: String::new(),
+            scenario_name: "VT Controlsphere Viscose Easier".to_string(),
+            scenario_hash: String::new(),
+            timestamp_utc: String::new(),
+            epoch_ms: 0,
+            date_label: String::new(),
+            coordinate_system: String::new(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            official_score: 0.0,
+            accuracy_pct: 0.0,
+            kills_total: kills,
+            avg_ttk_ms: ttk,
+            on_target_initial_pct: 0.0,
+            overshoot_pct: 0.0,
+            ldlj: 0.0,
+            path_eff_pct: 0.0,
+            modified_epoch_secs: 0,
+        };
+        let a = mk(250.19, 2);
+        let b = mk(0.0, 0);
+        let c = mk(80.0, 3);
+        let hist: Vec<&SessionSummaryEntry> = vec![&a, &b, &c];
+        // 0 击杀局（b）被剔除，仅保留 250.19 与 80.0
+        assert_eq!(history_ttk_values(&hist), vec![250.19, 80.0]);
+        let vals = history_ttk_values(&hist);
+        let avg = vals.iter().sum::<f32>() / vals.len() as f32;
+        assert!((avg - 165.095).abs() < 1e-3, "均值应为 165.095，实际 {}", avg);
+        let pb = vals.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!((pb - 80.0).abs() < 1e-6, "PB 应为 80.0，实际 {}", pb);
     }
 }
