@@ -130,6 +130,10 @@ struct CachedPlayerHandles {
     weapon_actor: u64,
 }
 
+/// 碰撞几何缓存复合键：包含 `(bot_addr, root_comp_addr, char_bb_height_bits, char_bb_radius_bits)`。
+/// 当场景切换或 Bot Profile 尺寸发生任何变更时，复合键自动失配并触发重新解算。
+type BotGeometryCacheKey = (u64, u64, u32, u32);
+
 pub struct MemorySampler {
     pub globals: GlobalAddresses,
     pub registry: OffsetRegistry,
@@ -137,8 +141,8 @@ pub struct MemorySampler {
     pub clock: QpcClock,
     cached_player: CachedPlayerHandles,
     cached_bots: Vec<CachedBotHandle>,
-    /// 按 Bot `actor_addr` 缓存已解算的等效 `(radius, half_height)`，避免每 500ms 刷新句柄时重复反射类名与遍历子组件
-    bot_geometry_cache: HashMap<u64, (f32, f32)>,
+    /// 按 `(bot_addr, root_comp_addr, bb_height_bits, bb_radius_bits)` 缓存已解算的等效 `(radius, half_height)`
+    bot_geometry_cache: HashMap<BotGeometryCacheKey, (f32, f32)>,
     non_bot_actors_cache: HashSet<u64>,
     last_actor_scan_ticks: Option<i64>,
     tick_counter: usize,
@@ -488,9 +492,13 @@ impl MemorySampler {
         let comp_scale = self.read_component_scale(proc, chosen_addr);
 
         // 3. 读取权威来源：CharacterProfileNative::CharBoundingBox (@Profile+0xE0)
-        // 实机布局验证（见 b_round1_inspect.log）：
-        //   floats[1] = Height / BodyDiameter（如移动球 176.0，静态微球 8.0）
-        //   floats[2] = Radius / HalfWidth（如移动球 88.0，静态微球 4.0）
+        // 实机布局验证（见 b_round1_inspect.log & b_round2_inspect.log）：
+        //   floats[0] = BoundingBoxType 枚举 + 3 字节对齐 padding
+        //   floats[1] = Height（总高度，如 SmoothBot 胶囊总高 583.0 = 2*186.5 柱高 + 2*105.0 半球帽，Smoothsphere 46.0）
+        //   floats[2] = Radius / HalfWidth（水平半径，如 SmoothBot 105.0，Smoothsphere 23.0，移动球 88.0，静态微球 4.0）
+        //   floats[3] = Headshottable / HeadshotOnly 布尔标志位
+        //   floats[4] = HeadRadius（头部判定球半径，默认 45.0 cm）
+        //   floats[5] = HeadOffset（头部垂直偏移，默认 0.0 cm）
         let prof_base = bot_addr + self.pawn_profile_native_off as u64;
         let char_bb: [f32; 7] = proc
             .read_val(prof_base + PROFILE_CHAR_BOUNDING_BOX_OFFSET)
@@ -502,14 +510,37 @@ impl MemorySampler {
         let raw_dims: [f32; 3];
         let (mut eff_radius, mut eff_half_height) = if has_valid_char_bb {
             let r = bb_radius;
+            let bb_hh =
+                if bb_height_total.is_finite() && (1.0..=1000.0).contains(&bb_height_total) {
+                    0.5 * bb_height_total
+                } else {
+                    r
+                };
+            // 计算激活子网格的 Z 向半高（50.0cm * scale_z），用于柱体/盒体垂直半高交叉校验
+            let mesh_hh = if chosen_addr != root_comp_addr
+                && chosen_class == "StaticMeshComponent"
+                && comp_scale[2] > 0.05
+            {
+                Some(UE4_UNIT_PRIM_HALF_EXTENT_CM * comp_scale[2])
+            } else {
+                None
+            };
+
             let hh = if chosen_kind == ColliderShapeKind::Sphere {
                 r
-            } else if bb_height_total.is_finite() && (1.0..=1000.0).contains(&bb_height_total) {
-                0.5 * bb_height_total
+            } else if let Some(m_hh) = mesh_hh {
+                // 交叉校验：当 CharBB[1]/2（含顶底球帽的胶囊全半高，如 SmoothBot 291.5cm）
+                // 与 CylBody/CubeBody 躯干网格半高（如 SmoothBot 3.73*50 = 186.5cm）偏差 > 20% 时，
+                // 采用网格躯干半高 m_hh，保证 v_norm 垂直靶面归一化反映真实圆柱躯干比例。
+                if (bb_hh - m_hh).abs() > 0.20 * m_hh {
+                    m_hh
+                } else {
+                    bb_hh
+                }
             } else {
-                r
+                bb_hh
             };
-            raw_dims = [r, r, hh];
+            raw_dims = [r, r, bb_hh];
             if chosen_source == "RootComponent" {
                 chosen_source = "CharBoundingBox".to_string();
             } else {
@@ -805,9 +836,17 @@ impl MemorySampler {
                 continue;
             }
 
-            // 优先复用按 actor_addr 缓存的几何包络尺寸，仅对首次出现的新 Bot 执行一次完整几何探测
+            // 读取 CharBoundingBox 的 Height (floats[1]) 与 Radius (floats[2]) 8 字节作为缓存校验签名：
+            // 即使同一 UWorld 下切换场景复用了 Actor 指针，一旦 Profile 包围盒尺寸变化，缓存立即自动更新。
+            let prof_bb_hw_addr = bot_addr
+                + self.pawn_profile_native_off as u64
+                + PROFILE_CHAR_BOUNDING_BOX_OFFSET
+                + 4;
+            let bb_hw: [u32; 2] = proc.read_val(prof_bb_hw_addr).unwrap_or([0, 0]);
+            let cache_key: BotGeometryCacheKey = (bot_addr, root_comp_addr, bb_hw[0], bb_hw[1]);
+
             let (radius, half_height) =
-                if let Some(&cached_geom) = self.bot_geometry_cache.get(&bot_addr) {
+                if let Some(&cached_geom) = self.bot_geometry_cache.get(&cache_key) {
                     cached_geom
                 } else {
                     let diag = self.resolve_bot_collider_geometry(
@@ -817,7 +856,7 @@ impl MemorySampler {
                         root_comp_addr,
                     );
                     let geom = (diag.effective_radius, diag.effective_half_height);
-                    self.bot_geometry_cache.insert(bot_addr, geom);
+                    self.bot_geometry_cache.insert(cache_key, geom);
                     geom
                 };
 
