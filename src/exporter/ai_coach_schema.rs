@@ -49,6 +49,23 @@ fn estimate_raw_input_rate_hz(frames: &[WorldFrameSnapshot], sampling_rate_hz: f
     }
 }
 
+/// 计算帧序列中武器计数器的累计正向增量跨度 `(fired_span, hit_span)`。
+/// 用于连续光束/追踪武器（~50Hz 批量写内存，每批 ~10 tick）的对账口径对齐。
+fn compute_counter_spans(frames: &[WorldFrameSnapshot]) -> (u32, u32) {
+    let mut fired_span = 0u32;
+    let mut hit_span = 0u32;
+    for w in frames.windows(2) {
+        if w[1].shots_fired_total > w[0].shots_fired_total {
+            fired_span =
+                fired_span.saturating_add(w[1].shots_fired_total - w[0].shots_fired_total);
+        }
+        if w[1].shots_hit_total > w[0].shots_hit_total {
+            hit_span = hit_span.saturating_add(w[1].shots_hit_total - w[0].shots_hit_total);
+        }
+    }
+    (fired_span, hit_span)
+}
+
 /// KovaaK's 瞄准遥测纯算法解算层总入口
 pub fn analyze_session(
     frames: &[WorldFrameSnapshot],
@@ -68,7 +85,7 @@ pub fn analyze_session(
     let target_switching = analyze_target_switching(frames, &analyzed_flicks, &kills);
     let intra_run_fatigue_segments = compute_fatigue_segments(frames, &analyzed_flicks, &kills);
 
-    // 汇总每发开火明细记录
+    // 汇总每发开火明细记录（光束场景下保持 ~50Hz 批事件采样点，供热力图与时间轴使用）
     let mut shot_events = Vec::with_capacity(analyzed_flicks.len());
     for (idx, item) in analyzed_flicks.iter().enumerate() {
         let drift = per_shot_drifts.get(idx).copied().unwrap_or(0.0);
@@ -94,9 +111,19 @@ pub fn analyze_session(
         });
     }
 
-    // 统计遥测总开火与总命中
-    let telemetry_shots_fired = detected_shots.len() as u32;
-    let telemetry_shots_hit = detected_shots.iter().filter(|s| s.is_hit).count() as u32;
+    // 统计遥测总开火与总命中：
+    // 点击/常规场景下每次开火计数器 +1，event_fired == counter_fired_span；
+    // 连续光束武器（如 Whisphere）下游戏按 ~50Hz 批量写入计数器（每次 +10），
+    // 当 counter_fired_span > event_fired * 2 时，IntegrityCheck 采用帧计数器跨度对账。
+    let event_fired = detected_shots.len() as u32;
+    let event_hit = detected_shots.iter().filter(|s| s.is_hit).count() as u32;
+    let (counter_fired_span, counter_hit_span) = compute_counter_spans(frames);
+    let (telemetry_shots_fired, telemetry_shots_hit) =
+        if counter_fired_span > event_fired.saturating_mul(2) {
+            (counter_fired_span, counter_hit_span)
+        } else {
+            (event_fired, event_hit)
+        };
 
     let duration_sec_telemetry = if frames.len() >= 2 {
         ((frames.last().unwrap().timestamp_ms - frames.first().unwrap().timestamp_ms) * 1e-3)
@@ -202,5 +229,78 @@ pub fn analyze_session(
         directional_anisotropy_8way,
         intra_run_fatigue_segments,
         shot_events,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::BotSnapshot;
+
+    /// 验证连续光束武器（~50Hz 批量写入，每次 +10 发）下：
+    /// `shot_events` 保持 ~50Hz 批事件列表，而 `integrity_check` 采用帧计数器总跨度（span）对账。
+    #[test]
+    fn test_beam_weapon_batched_counter_integrity_uses_span() {
+        let bot = BotSnapshot {
+            actor_id: 5001,
+            pos: [3000.0, 0.0, 0.0],
+            vel: [0.0, 400.0, 0.0],
+            radius: 70.0,
+            half_height: 70.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+
+        // 构造 301 帧（600ms @ 500Hz）：每 10 帧（20ms）批量增加 10 发开火、4 发命中，共 30 批 = 300 发 / 120 命中
+        let mut frames = Vec::with_capacity(301);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+        for i in 0..=300 {
+            if i > 0 && i % 10 == 0 {
+                fired += 10;
+                hit += 4;
+            }
+            let mut f = WorldFrameSnapshot {
+                timestamp_ms: i as f64 * 2.0,
+                cam_pos: [0.0, 0.0, 0.0],
+                cam_rot: [0.0, 0.0, 0.0],
+                cam_fov: 103.0,
+                lmb_pressed: true,
+                shots_fired_total: fired,
+                shots_hit_total: hit,
+                damage_total: hit as f32,
+                active_bots_count: 1,
+                ..Default::default()
+            };
+            f.bots[0] = bot;
+            frames.push(f);
+        }
+
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "Whisphere Viscose Easier".to_string(),
+            scenario_hash: "684cf97b1840961fa62be90b299754fd".to_string(),
+            timestamp_utc: "2026-11-22T20:10:16Z".to_string(),
+            duration_sec: 0.6,
+            official_shots_fired: 300,
+            official_shots_hit: 120,
+            official_kills: 0,
+            official_score: 120.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert_eq!(
+            report.shot_events.len(),
+            30,
+            "shot_events 应保留 30 个 ~50Hz 批量采样点"
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_fired, 300,
+            "光束场景 telemetry_shots_fired 应采用帧计数器 span (300)"
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_hit, 120,
+            "光束场景 telemetry_shots_hit 应采用帧计数器 span (120)"
+        );
     }
 }
