@@ -3,7 +3,7 @@ use crate::process::scanner::GlobalAddresses;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-// Standard UE4.26 64-bit internal reflection layout offsets (verified from binary disassembly)
+// 标准 UE4.26 64 位反射内部结构偏移（已通过二进制反汇编与实机验证）
 pub const UOBJECT_CLASS_OFFSET: u64 = 0x10;
 pub const UOBJECT_NAME_OFFSET: u64 = 0x18;
 pub const UOBJECT_OUTER_OFFSET: u64 = 0x20;
@@ -17,6 +17,7 @@ pub const FFIELD_NAME_OFFSET: u64 = 0x28;
 pub const FPROPERTY_ELEMENT_SIZE_OFFSET: u64 = 0x3C;
 pub const FPROPERTY_OFFSET_INTERNAL: u64 = 0x4C;
 
+/// 反射出的单个 UE4 属性字段元数据
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PropertyInfo {
     pub name: String,
@@ -25,6 +26,7 @@ pub struct PropertyInfo {
     pub element_size: u32,
 }
 
+/// 缓存至 `offsets_cache.json` 的核心偏移注册表
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OffsetRegistry {
     // UWorld
@@ -48,12 +50,25 @@ pub struct OffsetRegistry {
     pub actor_root_component: u32,
     pub actor_custom_time_dilation: u32,
     pub scene_relative_location: u32,
+    #[serde(default = "default_scene_relative_scale_3d")]
+    pub scene_relative_scale_3d: u32,
     pub scene_component_velocity: u32,
+    // UShapeComponent 派生碰撞体几何参数
     pub capsule_half_height: u32,
     pub capsule_radius: u32,
     pub sphere_radius: u32,
-    // Dynamic class property map: ClassName -> (PropertyName -> Offset)
+    #[serde(default = "default_box_extent")]
+    pub box_extent: u32,
+    // 动态类属性映射表：ClassName -> (PropertyName -> Offset)
     pub class_properties: HashMap<String, HashMap<String, u32>>,
+}
+
+fn default_scene_relative_scale_3d() -> u32 {
+    0x134
+}
+
+fn default_box_extent() -> u32 {
+    0x460
 }
 
 pub struct Ue4Reflector {
@@ -72,19 +87,28 @@ impl Ue4Reflector {
     }
 
     fn refresh_fname_blocks(&mut self, proc: &ProcessHandle) {
-        // FNamePool: +0x00 Lock(8), +0x08 CurrentBlock(u32), +0x0C CurrentByteCursor(u32), +0x10 Blocks[8192]
+        // FNamePool 布局：+0x00 Lock(8), +0x08 CurrentBlock(u32), +0x0C CurrentByteCursor(u32), +0x10 Blocks[8192]
         let current_block: u32 = proc.read_val(self.globals.gnames_addr + 0x08).unwrap_or(0);
         let num_blocks = ((current_block as usize) + 1).min(8192);
         if self.block_ptrs.len() < num_blocks {
             self.block_ptrs.resize(num_blocks, 0);
             let bytes_len = num_blocks * 8;
-            let buf_ptr =
-                unsafe { std::slice::from_raw_parts_mut(self.block_ptrs.as_mut_ptr() as *mut u8, bytes_len) };
+            let buf_ptr = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.block_ptrs.as_mut_ptr() as *mut u8,
+                    bytes_len,
+                )
+            };
             let _ = proc.read_bytes(self.globals.gnames_addr + 0x10, buf_ptr);
         }
     }
 
-    pub fn resolve_fname(&mut self, proc: &ProcessHandle, comparison_index: u32, number: u32) -> String {
+    pub fn resolve_fname(
+        &mut self,
+        proc: &ProcessHandle,
+        comparison_index: u32,
+        number: u32,
+    ) -> String {
         let base_str = if let Some(cached) = self.fname_cache.get(&comparison_index) {
             cached.clone()
         } else {
@@ -141,7 +165,9 @@ impl Ue4Reflector {
             return String::new();
         }
         let comp_idx: u32 = proc.read_val(obj_addr + UOBJECT_NAME_OFFSET).unwrap_or(0);
-        let num: u32 = proc.read_val(obj_addr + UOBJECT_NAME_OFFSET + 4).unwrap_or(0);
+        let num: u32 = proc
+            .read_val(obj_addr + UOBJECT_NAME_OFFSET + 4)
+            .unwrap_or(0);
         self.resolve_fname(proc, comp_idx, num)
     }
 
@@ -153,7 +179,7 @@ impl Ue4Reflector {
         self.get_object_name(proc, class_ptr)
     }
 
-    /// Walk `UStruct` inheritance chain (`SuperStruct` at +0x40) and return all `FField` properties (`ChildProperties` at +0x50).
+    /// 沿 `UStruct` 继承链（`SuperStruct` 位于 +0x40）遍历并收集全部 `FField` 属性（`ChildProperties` 位于 +0x50）
     pub fn collect_struct_properties(
         &mut self,
         proc: &ProcessHandle,
@@ -212,8 +238,12 @@ impl Ue4Reflector {
         props
     }
 
-    /// Return inheritance chain names for a `UClass` / `UStruct` (e.g. `["BP_Bot_C", "MetaCharacter", "Character", "Pawn", "Actor", "Object"]`).
-    pub fn get_struct_hierarchy(&mut self, proc: &ProcessHandle, mut ustruct_addr: u64) -> Vec<String> {
+    /// 返回给定 `UClass` / `UStruct` 的继承链名称列表（如 `["FPSCharacter_C", "MetaCharacter", "Character", "Pawn", "Actor", "Object"]`）
+    pub fn get_struct_hierarchy(
+        &mut self,
+        proc: &ProcessHandle,
+        mut ustruct_addr: u64,
+    ) -> Vec<String> {
         let mut chain = Vec::new();
         let mut depth = 0;
         while ustruct_addr != 0 && depth < 24 {
@@ -230,7 +260,20 @@ impl Ue4Reflector {
         chain
     }
 
-    /// Bootstrap `OffsetRegistry` by iterating `GUObjectArray` and resolving UE4 core & KovaaK's class properties.
+    /// 返回给定 `UObject` 实例所属 `UClass` 的完整继承链名称列表
+    pub fn get_object_class_hierarchy(
+        &mut self,
+        proc: &ProcessHandle,
+        obj_addr: u64,
+    ) -> Vec<String> {
+        if obj_addr == 0 {
+            return Vec::new();
+        }
+        let class_ptr: u64 = proc.read_val(obj_addr + UOBJECT_CLASS_OFFSET).unwrap_or(0);
+        self.get_struct_hierarchy(proc, class_ptr)
+    }
+
+    /// 遍历 `GUObjectArray` 解析 UE4 核心类与 KovaaK's 业务类属性偏移，构建 `OffsetRegistry`
     pub fn build_offset_registry(&mut self, proc: &ProcessHandle) -> Result<OffsetRegistry, String> {
         let objects_ptr: u64 = proc
             .read_val(self.globals.guobject_objects_addr)
@@ -243,7 +286,7 @@ impl Ue4Reflector {
             return Err("GUObjectArray is empty or not yet initialized".to_string());
         }
 
-        // Standard UE4.26 fallback defaults (overridden dynamically by reflection below)
+        // 标准 UE4.26 默认偏移兜底（将在下方被动态反射出的真实值覆盖）
         let mut reg = OffsetRegistry {
             uworld_persistent_level: 0x30,
             uworld_owning_game_instance: 0x180,
@@ -260,17 +303,22 @@ impl Ue4Reflector {
             actor_root_component: 0x130,
             actor_custom_time_dilation: 0x98,
             scene_relative_location: 0x11C,
+            scene_relative_scale_3d: 0x134,
             scene_component_velocity: 0x140,
-            capsule_half_height: 0x450,
-            capsule_radius: 0x454,
-            sphere_radius: 0x450,
+            capsule_half_height: 0x460,
+            capsule_radius: 0x464,
+            sphere_radius: 0x460,
+            box_extent: 0x460,
             class_properties: HashMap::new(),
         };
 
         let num_chunks = ((num_elements as usize) + 65535) / 65536;
         let mut chunk_ptrs = vec![0u64; num_chunks.min(64)];
         let chunk_bytes = unsafe {
-            std::slice::from_raw_parts_mut(chunk_ptrs.as_mut_ptr() as *mut u8, chunk_ptrs.len() * 8)
+            std::slice::from_raw_parts_mut(
+                chunk_ptrs.as_mut_ptr() as *mut u8,
+                chunk_ptrs.len() * 8,
+            )
         };
         let _ = proc.read_bytes(objects_ptr, chunk_bytes);
 
@@ -284,9 +332,13 @@ impl Ue4Reflector {
             "Pawn",
             "Character",
             "SceneComponent",
+            "PrimitiveComponent",
+            "ShapeComponent",
             "CapsuleComponent",
             "SphereComponent",
             "BoxComponent",
+            "StaticMeshComponent",
+            "SkeletalMeshComponent",
             "CameraCacheEntry",
             "MinimalViewInfo",
         ];
@@ -297,7 +349,7 @@ impl Ue4Reflector {
         let mut rot_in_pov: u32 = 0x0C;
         let mut fov_in_pov: u32 = 0x18;
 
-        // Read FUObjectItems chunk by chunk in bulk (65536 * 24 bytes = 1.5MB per chunk)
+        // 分块批量读取 FUObjectItem（每块 65536 * 24 字节 = 1.5MB）
         let mut chunk_buf = vec![0u8; 65536 * 24];
         for (chunk_idx, &chunk_ptr) in chunk_ptrs.iter().enumerate() {
             if chunk_ptr == 0 {
@@ -316,7 +368,10 @@ impl Ue4Reflector {
                     continue;
                 }
                 let class_name = self.get_class_name(proc, obj_addr);
-                if class_name != "Class" && class_name != "ScriptStruct" && class_name != "BlueprintGeneratedClass" {
+                if class_name != "Class"
+                    && class_name != "ScriptStruct"
+                    && class_name != "BlueprintGeneratedClass"
+                {
                     continue;
                 }
                 let obj_name = self.get_object_name(proc, obj_addr);
@@ -330,7 +385,13 @@ impl Ue4Reflector {
                     || obj_name.contains("Player")
                     || obj_name.contains("Weapon")
                     || obj_name.contains("Challenge")
-                    || obj_name.contains("GameState");
+                    || obj_name.contains("GameState")
+                    || obj_name.contains("BoundingBox")
+                    || obj_name.contains("Hitbox")
+                    || obj_name.contains("Sphere")
+                    || obj_name.contains("Box")
+                    || obj_name.contains("Capsule")
+                    || obj_name.contains("Cylinder");
 
                 if !is_target {
                     continue;
@@ -410,6 +471,9 @@ impl Ue4Reflector {
                         if let Some(&o) = map.get("RelativeLocation") {
                             reg.scene_relative_location = o;
                         }
+                        if let Some(&o) = map.get("RelativeScale3D") {
+                            reg.scene_relative_scale_3d = o;
+                        }
                         if let Some(&o) = map.get("ComponentVelocity") {
                             reg.scene_component_velocity = o;
                         }
@@ -425,6 +489,11 @@ impl Ue4Reflector {
                     "SphereComponent" => {
                         if let Some(&o) = map.get("SphereRadius") {
                             reg.sphere_radius = o;
+                        }
+                    }
+                    "BoxComponent" => {
+                        if let Some(&o) = map.get("BoxExtent") {
+                            reg.box_extent = o;
                         }
                     }
                     _ => {}

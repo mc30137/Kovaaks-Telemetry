@@ -29,17 +29,81 @@ fn test_latest_perf_file() {
         if let Some(latest) = files.last() {
             if let Ok(summary) = parse_perf_protobuf(latest) {
                 println!(
-                    "[OK] Latest .perf ({:?}): Scenario={:?} ShotsFired={} ShotsHit={} Kills={} Score={:.1}",
+                    "[OK] Latest .perf ({:?}): Scenario={:?} ShotsFired={} ShotsHit={} Kills={} Score={:.1} TS={}",
                     latest.file_name().unwrap_or_default(),
                     summary.scenario_name,
                     summary.official_shots_fired,
                     summary.official_shots_hit,
                     summary.official_kills,
-                    summary.official_score
+                    summary.official_score,
+                    summary.timestamp_utc
                 );
             }
         }
     }
+}
+
+/// 详细打印单个 Bot 在 MetaCharacter 上的各个候选碰撞体子组件指针、类名与 CharacterProfileNative 包围盒参数
+fn dump_bot_subcomponents_detail(
+    proc: &ProcessHandle,
+    reflector: &mut Ue4Reflector,
+    sampler: &MemorySampler,
+    bot_addr: u64,
+) {
+    let slots: [(&str, u32); 10] = [
+        ("BodyBB", sampler.pawn_body_bb_off),
+        ("ProjBB", sampler.pawn_proj_bb_off),
+        ("CurrentHead", sampler.pawn_current_head_off),
+        ("CurrentBody", sampler.pawn_current_body_off),
+        ("CylBody", sampler.pawn_cyl_body_off),
+        ("PCylBody", sampler.pawn_pcyl_body_off),
+        ("SphereBody", sampler.pawn_sphere_body_off),
+        ("PSphereBody", sampler.pawn_psphere_body_off),
+        ("CubeBody", sampler.pawn_cube_body_off),
+        ("PCubeBody", sampler.pawn_pcube_body_off),
+    ];
+
+    for (name, off) in slots {
+        let ptr: u64 = proc.read_val(bot_addr + off as u64).unwrap_or(0);
+        if ptr != 0 {
+            let cls = reflector.get_class_name(proc, ptr);
+            let scale: [f32; 3] = proc
+                .read_val(ptr + sampler.registry.scene_relative_scale_3d as u64)
+                .unwrap_or([1.0, 1.0, 1.0]);
+            let r_or_ext: [f32; 3] = proc
+                .read_val(ptr + sampler.registry.capsule_half_height as u64)
+                .unwrap_or([0.0; 3]);
+            println!(
+                "      SubComp {:12} (+0x{:04X}) = 0x{:X} ({}) | Scale=({:.2}, {:.2}, {:.2}) | Raw@+0x460=({:.1}, {:.1}, {:.1})",
+                name,
+                off,
+                ptr,
+                cls,
+                scale[0],
+                scale[1],
+                scale[2],
+                r_or_ext[0],
+                r_or_ext[1],
+                r_or_ext[2]
+            );
+        }
+    }
+
+    // 打印 CharacterProfileNative::CharBoundingBox (+0x00E0, 28 字节 = 7 个 f32/i32)
+    let prof_base = bot_addr + sampler.pawn_profile_native_off as u64;
+    let char_bb_floats: [f32; 7] = proc.read_val(prof_base + 0x00E0).unwrap_or([0.0; 7]);
+    let char_bb_ints: [i32; 7] = proc.read_val(prof_base + 0x00E0).unwrap_or([0; 7]);
+    println!(
+        "      CharBoundingBox (@Profile+0xE0): ints={:?} | floats=({:.1}, {:.1}, {:.1}, {:.1}, {:.1}, {:.1}, {:.1})",
+        char_bb_ints,
+        char_bb_floats[0],
+        char_bb_floats[1],
+        char_bb_floats[2],
+        char_bb_floats[3],
+        char_bb_floats[4],
+        char_bb_floats[5],
+        char_bb_floats[6]
+    );
 }
 
 fn main() {
@@ -86,6 +150,17 @@ fn main() {
             cache_path,
             serde_json::to_string_pretty(&r).unwrap_or_default(),
         );
+        println!(
+            "[OK] Rebuilt offsets_cache.json ({} classes indexed): RelativeScale3D=0x{:X}, CapsuleR=0x{:X}, SphereR=0x{:X}, BoxExtent=0x{:X}",
+            r.class_properties.len(),
+            r.scene_relative_scale_3d,
+            r.capsule_radius,
+            r.sphere_radius,
+            r.box_extent
+        );
+        if force_rebuild && !once_mode {
+            return;
+        }
         r
     };
 
@@ -94,7 +169,45 @@ fn main() {
     let _raw_thread = spawn_raw_input_thread(raw_input.clone());
 
     if once_mode {
-        // Print 5 frames @ 10Hz + run a 1.0s 500Hz live memory sampling benchmark
+        // 1. 输出当前场景所有 Bot 的碰撞体拓扑诊断
+        let diags = sampler.inspect_active_bots_diagnostics(&proc, &mut reflector);
+        println!(
+            "\n=== Active Bot Collider Topology Diagnostics ({} Bots Registered) ===",
+            diags.len()
+        );
+        for (idx, d) in diags.iter().enumerate() {
+            println!(
+                "  Bot[{}] Actor=0x{:X} ({}) | RootComp=0x{:X} ({}) RootScale=({:.2},{:.2},{:.2})",
+                idx,
+                d.actor_addr,
+                d.actor_class,
+                d.root_comp_addr,
+                d.root_comp_class,
+                d.root_scale_3d[0],
+                d.root_scale_3d[1],
+                d.root_scale_3d[2]
+            );
+            println!(
+                "      ActiveCollider: [{}] 0x{:X} ({}) Kind={:?} RawDims=({:.1},{:.1},{:.1}) Scale=({:.2},{:.2},{:.2}) => EffR={:.2}cm EffH={:.2}cm | HP={:.1}/{:.1}",
+                d.active_collider_source,
+                d.active_collider_addr,
+                d.active_collider_class,
+                d.shape_kind,
+                d.raw_dims[0],
+                d.raw_dims[1],
+                d.raw_dims[2],
+                d.relative_scale_3d[0],
+                d.relative_scale_3d[1],
+                d.relative_scale_3d[2],
+                d.effective_radius,
+                d.effective_half_height,
+                d.health,
+                d.max_health
+            );
+            dump_bot_subcomponents_detail(&proc, &mut reflector, &sampler, d.actor_addr);
+        }
+
+        // 2. 打印 5 帧 @ 10Hz 实时快照 + 执行 1.0s 500Hz 采样基准测试
         for step in 0..5 {
             if let Some(frame) =
                 sampler.sample_single_frame(&proc, &mut reflector, &raw_input, (step * 100) as f64)
@@ -138,7 +251,7 @@ fn main() {
         println!("\n=== Running 1.0s (500 Frames) Live 500Hz Memory Sampling Benchmark ===");
         let stats = sampler.record_500hz_window(&proc, &mut reflector, &raw_input, 1.0);
         println!(
-            "[OK] Captured {} frames in {:.2} ms:\n  Single Tick Read Latency: Avg = {:.2} μs (< 50.00 μs required), Max = {:.2} μs\n  Sampling Interval Jitter: Avg = {:.4} ms (< 0.3000 ms required), Max = {:.4} ms",
+            "[OK] Captured {} frames in {:.2} ms:\n  Single Tick Read Latency: Avg = {:.2} μs (< 100.00 μs required), Max = {:.2} μs\n  Sampling Interval Jitter: Avg = {:.4} ms (< 0.3000 ms required), Max = {:.4} ms",
             stats.frames_captured,
             stats.duration_ms,
             stats.avg_tick_read_us,

@@ -27,6 +27,7 @@ extern "system" {
 
 const TIMER_ALL_ACCESS: u32 = 0x1F0003;
 
+/// 500Hz 采样窗口性能与抖动基准汇总
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SamplerTelemetryStats {
     pub frames_captured: usize,
@@ -35,6 +36,43 @@ pub struct SamplerTelemetryStats {
     pub max_tick_read_us: f64,
     pub avg_interval_jitter_ms: f64,
     pub max_interval_jitter_ms: f64,
+}
+
+/// 碰撞体几何类型（用于将非胶囊碰撞体归一化映射至 `BotSnapshot.radius` 与 `half_height`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColliderShapeKind {
+    Capsule,
+    Sphere,
+    Box,
+    MeshOrUnknown,
+}
+
+impl Default for ColliderShapeKind {
+    fn default() -> Self {
+        Self::Capsule
+    }
+}
+
+/// 供 `dump-inspector` 诊断输出的单个 Bot 碰撞体拓扑详情
+#[derive(Debug, Clone)]
+pub struct BotColliderDiagnostic {
+    pub actor_addr: u64,
+    pub actor_class: String,
+    pub root_comp_addr: u64,
+    pub root_comp_class: String,
+    pub active_collider_addr: u64,
+    pub active_collider_source: String,
+    pub active_collider_class: String,
+    pub shape_kind: ColliderShapeKind,
+    pub raw_dims: [f32; 3],
+    pub relative_scale_3d: [f32; 3],
+    pub root_scale_3d: [f32; 3],
+    pub effective_radius: f32,
+    pub effective_half_height: f32,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub health: f32,
+    pub max_health: f32,
 }
 
 pub struct QpcClock {
@@ -82,6 +120,7 @@ struct CachedBotHandle {
 struct CachedPlayerHandles {
     uworld: u64,
     pcm: u64,
+    player_pawn: u64,
     weapon_actor: u64,
 }
 
@@ -95,14 +134,27 @@ pub struct MemorySampler {
     non_bot_actors_cache: HashSet<u64>,
     last_actor_scan_ticks: Option<i64>,
     tick_counter: usize,
-    // Reflected KovaaK's specific offsets
+    // 反射解析出的 KovaaK's 专用偏移
     pub gamestate_characters_off: u32,
     pub pawn_weapon_handler_off: u32,
     pub pawn_cached_weapons_off: u32,
     pub pawn_damage_done_off: u32,
     pub pawn_health_off: u32,
     pub pawn_max_health_off: u32,
+    pub pawn_profile_native_off: u32,
     pub pawn_last_vel_off: u32,
+    // MetaCharacter 碰撞体子组件指针偏移（用于 Pasu / Smoothsphere / B180T 等非默认根胶囊体靶标）
+    pub pawn_body_bb_off: u32,
+    pub pawn_proj_bb_off: u32,
+    pub pawn_current_head_off: u32,
+    pub pawn_current_body_off: u32,
+    pub pawn_cyl_body_off: u32,
+    pub pawn_pcyl_body_off: u32,
+    pub pawn_sphere_body_off: u32,
+    pub pawn_psphere_body_off: u32,
+    pub pawn_cube_body_off: u32,
+    pub pawn_pcube_body_off: u32,
+    // WeaponHandler & WeaponParentActor 偏移
     pub wh_native_weapons_off: u32,
     pub wh_current_weapon_num_off: u32,
     pub weap_shots_fired_session_off: u32,
@@ -127,8 +179,20 @@ impl MemorySampler {
             pawn_cached_weapons_off: 0x0940,
             pawn_damage_done_off: 0x0A20,
             pawn_health_off: 0x0E58,
-            pawn_max_health_off: 0x0610 + 0x18,
+            // 注意：CharacterProfileNative::maxHealth 位于 +0x10（旧代码误写为 +0x18 读到了 WeaponProfileNames 指针）
+            pawn_max_health_off: 0x0610 + 0x10,
+            pawn_profile_native_off: 0x0610,
             pawn_last_vel_off: 0x0C10,
+            pawn_body_bb_off: 0x0AC0,
+            pawn_proj_bb_off: 0x0AC8,
+            pawn_current_head_off: 0x0AD0,
+            pawn_current_body_off: 0x0AD8,
+            pawn_cyl_body_off: 0x0AF8,
+            pawn_pcyl_body_off: 0x0B28,
+            pawn_sphere_body_off: 0x0B58,
+            pawn_psphere_body_off: 0x0B78,
+            pawn_cube_body_off: 0x0B98,
+            pawn_pcube_body_off: 0x0BB8,
             wh_native_weapons_off: 0x0288,
             wh_current_weapon_num_off: 0x0298,
             weap_shots_fired_session_off: 0x0290,
@@ -140,6 +204,13 @@ impl MemorySampler {
     }
 
     fn resolve_dynamic_kovaak_offsets(&mut self) {
+        let profile_max_hp_sub_off = self
+            .registry
+            .class_properties
+            .get("CharacterProfileNative")
+            .and_then(|m| m.get("maxHealth").copied())
+            .unwrap_or(0x10);
+
         for (cls_name, props) in &self.registry.class_properties {
             match cls_name.as_str() {
                 "MetaGameState" | "KovGameState_C" => {
@@ -164,7 +235,38 @@ impl MemorySampler {
                         self.pawn_last_vel_off = o;
                     }
                     if let Some(&o) = props.get("mCharacterProfileNative") {
-                        self.pawn_max_health_off = o + 0x18;
+                        self.pawn_profile_native_off = o;
+                        self.pawn_max_health_off = o + profile_max_hp_sub_off;
+                    }
+                    if let Some(&o) = props.get("BodyBB") {
+                        self.pawn_body_bb_off = o;
+                    }
+                    if let Some(&o) = props.get("ProjBB") {
+                        self.pawn_proj_bb_off = o;
+                    }
+                    if let Some(&o) = props.get("CurrentHead") {
+                        self.pawn_current_head_off = o;
+                    }
+                    if let Some(&o) = props.get("CurrentBody") {
+                        self.pawn_current_body_off = o;
+                    }
+                    if let Some(&o) = props.get("CylBody") {
+                        self.pawn_cyl_body_off = o;
+                    }
+                    if let Some(&o) = props.get("PCylBody") {
+                        self.pawn_pcyl_body_off = o;
+                    }
+                    if let Some(&o) = props.get("SphereBody") {
+                        self.pawn_sphere_body_off = o;
+                    }
+                    if let Some(&o) = props.get("PSphereBody") {
+                        self.pawn_psphere_body_off = o;
+                    }
+                    if let Some(&o) = props.get("CubeBody") {
+                        self.pawn_cube_body_off = o;
+                    }
+                    if let Some(&o) = props.get("PCubeBody") {
+                        self.pawn_pcube_body_off = o;
                     }
                 }
                 "WeaponHandler" | "BP_WeaponHandler_C" => {
@@ -232,7 +334,287 @@ impl MemorySampler {
         0
     }
 
-    /// Refresh player & bot handles every 500ms (with negative-caching for static level actors so re-scans take `< 20 μs`).
+    /// 读取 `USceneComponent::RelativeScale3D`（若读取失败或数值非法则回退 `[1.0, 1.0, 1.0]`）
+    #[inline]
+    fn read_component_scale(&self, proc: &ProcessHandle, comp_addr: u64) -> [f32; 3] {
+        if comp_addr == 0 {
+            return [1.0, 1.0, 1.0];
+        }
+        let scale_off = if self.registry.scene_relative_scale_3d > 0 {
+            self.registry.scene_relative_scale_3d
+        } else {
+            0x134
+        };
+        let raw: [f32; 3] = proc
+            .read_val(comp_addr + scale_off as u64)
+            .unwrap_or([1.0, 1.0, 1.0]);
+        let sanitize = |v: f32| -> f32 {
+            let a = v.abs();
+            if a.is_finite() && (0.01..=100.0).contains(&a) {
+                a
+            } else {
+                1.0
+            }
+        };
+        [sanitize(raw[0]), sanitize(raw[1]), sanitize(raw[2])]
+    }
+
+    /// 根据组件类名及继承链判定碰撞体几何形态
+    fn classify_collider_component(
+        &self,
+        proc: &ProcessHandle,
+        reflector: &mut Ue4Reflector,
+        comp_addr: u64,
+    ) -> (String, ColliderShapeKind) {
+        let cls_name = reflector.get_class_name(proc, comp_addr);
+        if cls_name.contains("Sphere") {
+            return (cls_name, ColliderShapeKind::Sphere);
+        }
+        if cls_name.contains("Box") || cls_name.contains("Cube") {
+            return (cls_name, ColliderShapeKind::Box);
+        }
+        if cls_name.contains("Capsule") || cls_name.contains("Cyl") {
+            return (cls_name, ColliderShapeKind::Capsule);
+        }
+        let hierarchy = reflector.get_object_class_hierarchy(proc, comp_addr);
+        for h in &hierarchy {
+            if h == "SphereComponent" {
+                return (cls_name, ColliderShapeKind::Sphere);
+            }
+            if h == "BoxComponent" {
+                return (cls_name, ColliderShapeKind::Box);
+            }
+            if h == "CapsuleComponent" {
+                return (cls_name, ColliderShapeKind::Capsule);
+            }
+        }
+        (cls_name, ColliderShapeKind::MeshOrUnknown)
+    }
+
+    /// 探测并解算单个 Bot 的有效碰撞体几何尺寸（支持 Capsule / Sphere / Box + RelativeScale3D 归一化）
+    pub fn resolve_bot_collider_geometry(
+        &mut self,
+        proc: &ProcessHandle,
+        reflector: &mut Ue4Reflector,
+        bot_addr: u64,
+        root_comp_addr: u64,
+    ) -> BotColliderDiagnostic {
+        let actor_class = reflector.get_class_name(proc, bot_addr);
+        let (root_comp_class, root_kind) =
+            self.classify_collider_component(proc, reflector, root_comp_addr);
+        let root_scale = self.read_component_scale(proc, root_comp_addr);
+
+        // 候选碰撞体组件槽位（优先检查 KovaaK's MetaCharacter 当前激活的 Hitbox 组件，回退至 RootComponent）
+        let candidate_slots: [(&str, u32); 7] = [
+            ("BodyBB", self.pawn_body_bb_off),
+            ("CurrentBody", self.pawn_current_body_off),
+            ("ProjBB", self.pawn_proj_bb_off),
+            ("SphereBody", self.pawn_sphere_body_off),
+            ("CubeBody", self.pawn_cube_body_off),
+            ("CylBody", self.pawn_cyl_body_off),
+            ("CurrentHead", self.pawn_current_head_off),
+        ];
+
+        let mut chosen_addr = root_comp_addr;
+        let mut chosen_source = "RootComponent".to_string();
+        let mut chosen_class = root_comp_class.clone();
+        let mut chosen_kind = root_kind;
+
+        for (slot_name, off) in candidate_slots {
+            if off == 0 {
+                continue;
+            }
+            let ptr: u64 = proc.read_val(bot_addr + off as u64).unwrap_or(0);
+            if ptr == 0 || ptr == root_comp_addr || ptr < 0x10000 {
+                continue;
+            }
+            let (c_name, c_kind) = self.classify_collider_component(proc, reflector, ptr);
+            if c_name.is_empty() || c_name.starts_with("FName_") {
+                continue;
+            }
+            // 若找到了明确的碰撞形状组件或激活的 CurrentBody / BodyBB，则采用该组件计算几何包络
+            chosen_addr = ptr;
+            chosen_source = slot_name.to_string();
+            chosen_class = c_name;
+            chosen_kind = c_kind;
+            break;
+        }
+
+        let comp_scale = self.read_component_scale(proc, chosen_addr);
+        // 若选中组件是挂载在 RootComponent 下的子组件，且 RootComponent 自身有缩放，需要核对世界缩放
+        // 注意：若子组件的 RelativeScale3D 已经是非 1.0 的独立尺寸缩放，则以其自身缩放为准；
+        // 若子组件 RelativeScale3D 为 [1,1,1] 而 RootComponent 有缩放，则继承 RootComponent 缩放。
+        let eff_scale = if chosen_addr != root_comp_addr
+            && (comp_scale[0] - 1.0).abs() < 1e-3
+            && (comp_scale[1] - 1.0).abs() < 1e-3
+            && (comp_scale[2] - 1.0).abs() < 1e-3
+        {
+            root_scale
+        } else {
+            comp_scale
+        };
+
+        // raw_dims 在下方各 match 臂中按碰撞体类型分别赋值（避免初始值被覆盖产生 unused_assignments 警告）
+        let raw_dims;
+        let (mut eff_radius, mut eff_half_height) = match chosen_kind {
+            ColliderShapeKind::Sphere => {
+                let r: f32 = proc
+                    .read_val(chosen_addr + self.registry.sphere_radius as u64)
+                    .unwrap_or(35.0);
+                let base_r = if r.is_finite() && (0.5..=500.0).contains(&r) {
+                    r
+                } else {
+                    35.0
+                };
+                raw_dims = [base_r, base_r, base_r];
+                let scale_xy = 0.5 * (eff_scale[0] + eff_scale[1]);
+                let rad = base_r * scale_xy;
+                let hh = base_r * eff_scale[2];
+                (rad, hh)
+            }
+            ColliderShapeKind::Box => {
+                let box_off = if self.registry.box_extent > 0 {
+                    self.registry.box_extent
+                } else {
+                    0x460
+                };
+                let ext: [f32; 3] = proc
+                    .read_val(chosen_addr + box_off as u64)
+                    .unwrap_or([35.0, 35.0, 35.0]);
+                let ex = if ext[0].is_finite() && (0.5..=500.0).contains(&ext[0].abs()) {
+                    ext[0].abs()
+                } else {
+                    35.0
+                };
+                let ey = if ext[1].is_finite() && (0.5..=500.0).contains(&ext[1].abs()) {
+                    ext[1].abs()
+                } else {
+                    ex
+                };
+                let ez = if ext[2].is_finite() && (0.5..=500.0).contains(&ext[2].abs()) {
+                    ext[2].abs()
+                } else {
+                    ex
+                };
+                raw_dims = [ex, ey, ez];
+                let wx = ex * eff_scale[0];
+                let wy = ey * eff_scale[1];
+                let wz = ez * eff_scale[2];
+                (0.5 * (wx + wy), wz)
+            }
+            ColliderShapeKind::Capsule => {
+                let hh: f32 = proc
+                    .read_val(chosen_addr + self.registry.capsule_half_height as u64)
+                    .unwrap_or(35.0);
+                let r: f32 = proc
+                    .read_val(chosen_addr + self.registry.capsule_radius as u64)
+                    .unwrap_or(35.0);
+                let base_r = if r.is_finite() && (0.5..=500.0).contains(&r) {
+                    r
+                } else {
+                    35.0
+                };
+                let base_hh = if hh.is_finite() && (0.5..=500.0).contains(&hh) {
+                    hh
+                } else {
+                    base_r
+                };
+                raw_dims = [base_r, base_r, base_hh];
+                let scale_xy = 0.5 * (eff_scale[0] + eff_scale[1]);
+                (base_r * scale_xy, base_hh * eff_scale[2])
+            }
+            ColliderShapeKind::MeshOrUnknown => {
+                // KovaaK's 中 StaticMeshComponent（如 CylBody / SphereBody / CubeBody）常以单位网格配合 RelativeScale3D 表达尺寸，
+                // 或由 RootComponent 的 CapsuleRadius / CapsuleHalfHeight 承载真实碰撞尺寸
+                let root_hh: f32 = proc
+                    .read_val(root_comp_addr + self.registry.capsule_half_height as u64)
+                    .unwrap_or(35.0);
+                let root_r: f32 = proc
+                    .read_val(root_comp_addr + self.registry.capsule_radius as u64)
+                    .unwrap_or(35.0);
+                let base_r = if root_r.is_finite() && (0.5..=500.0).contains(&root_r) {
+                    root_r
+                } else {
+                    35.0
+                };
+                let base_hh = if root_hh.is_finite() && (0.5..=500.0).contains(&root_hh) {
+                    root_hh
+                } else {
+                    base_r
+                };
+                raw_dims = [base_r, base_r, base_hh];
+                let scale_xy = 0.5 * (root_scale[0] + root_scale[1]);
+                (base_r * scale_xy, base_hh * root_scale[2])
+            }
+        };
+
+        if !(0.5..=500.0).contains(&eff_radius) {
+            eff_radius = 35.0;
+        }
+        if !(0.5..=500.0).contains(&eff_half_height) {
+            eff_half_height = eff_radius;
+        }
+
+        let pos: [f32; 3] = proc
+            .read_val(root_comp_addr + self.registry.scene_relative_location as u64)
+            .unwrap_or([0.0; 3]);
+        let vel: [f32; 3] = proc
+            .read_val(root_comp_addr + self.registry.scene_component_velocity as u64)
+            .unwrap_or([0.0; 3]);
+        let health: f32 = proc
+            .read_val::<f32>(bot_addr + self.pawn_health_off as u64)
+            .unwrap_or(1.0);
+        let raw_max_hp: f32 = proc
+            .read_val::<f32>(bot_addr + self.pawn_max_health_off as u64)
+            .unwrap_or(health);
+        let max_health = if raw_max_hp.is_finite() && (0.1..=1_000_000.0).contains(&raw_max_hp) {
+            raw_max_hp.max(health)
+        } else {
+            health.max(1.0)
+        };
+
+        BotColliderDiagnostic {
+            actor_addr: bot_addr,
+            actor_class,
+            root_comp_addr,
+            root_comp_class,
+            active_collider_addr: chosen_addr,
+            active_collider_source: chosen_source,
+            active_collider_class: chosen_class,
+            shape_kind: chosen_kind,
+            raw_dims,
+            relative_scale_3d: comp_scale,
+            root_scale_3d: root_scale,
+            effective_radius: eff_radius,
+            effective_half_height: eff_half_height,
+            pos,
+            vel,
+            health,
+            max_health,
+        }
+    }
+
+    /// 供 `dump-inspector` 调用的当前场景全部 Bot 碰撞体拓扑诊断接口
+    pub fn inspect_active_bots_diagnostics(
+        &mut self,
+        proc: &ProcessHandle,
+        reflector: &mut Ue4Reflector,
+    ) -> Vec<BotColliderDiagnostic> {
+        let _ = self.refresh_actor_handles(proc, reflector);
+        let mut out = Vec::with_capacity(self.cached_bots.len());
+        let bots_copy = self.cached_bots.clone();
+        for bh in bots_copy {
+            out.push(self.resolve_bot_collider_geometry(
+                proc,
+                reflector,
+                bh.actor_addr,
+                bh.root_comp_addr,
+            ));
+        }
+        out
+    }
+
+    /// 周期性刷新玩家与 Bot 句柄（对静态场景 Actor 使用负缓存，常规重扫耗时 `< 20 μs`）
     pub fn refresh_actor_handles(
         &mut self,
         proc: &ProcessHandle,
@@ -266,17 +648,21 @@ impl MemorySampler {
         let player_pawn: u64 = proc
             .read_val(pc + self.registry.pc_acknowledged_pawn as u64)
             .unwrap_or(0);
+        if player_pawn != self.cached_player.player_pawn {
+            self.non_bot_actors_cache.clear();
+        }
         let weapon_actor = self.resolve_weapon_actor(proc, player_pawn);
 
         self.cached_player = CachedPlayerHandles {
             uworld,
             pcm,
+            player_pawn,
             weapon_actor,
         };
 
         let mut candidate_actors = Vec::with_capacity(MAX_TRACKED_BOTS);
 
-        // 1. Check MetaGameState::Characters first
+        // 1. 优先读取 MetaGameState::Characters 数组
         let game_state: u64 = proc
             .read_val(uworld + self.registry.uworld_game_state as u64)
             .unwrap_or(0);
@@ -303,7 +689,7 @@ impl MemorySampler {
             }
         }
 
-        // 2. Fallback to ULevel::Actors with negative cache for static actors
+        // 2. 若 Characters 为空，回退扫描 ULevel::Actors（配合静态 Actor 负缓存）
         if candidate_actors.is_empty() {
             let level: u64 = proc
                 .read_val(uworld + self.registry.uworld_persistent_level as u64)
@@ -329,6 +715,7 @@ impl MemorySampler {
                             if cls.contains("FPSCharacter")
                                 || cls.contains("MetaCharacter")
                                 || cls.contains("Bot")
+                                || cls.contains("Target")
                             {
                                 candidate_actors.push(act);
                                 if candidate_actors.len() >= MAX_TRACKED_BOTS {
@@ -355,36 +742,20 @@ impl MemorySampler {
             if root_comp_addr == 0 {
                 continue;
             }
-            let mut half_height: f32 = proc
-                .read_val(root_comp_addr + self.registry.capsule_half_height as u64)
-                .unwrap_or(35.0);
-            let mut radius: f32 = proc
-                .read_val(root_comp_addr + self.registry.capsule_radius as u64)
-                .unwrap_or(35.0);
-            if !(0.5..=500.0).contains(&radius) {
-                radius = 35.0;
-            }
-            if !(0.5..=500.0).contains(&half_height) {
-                half_height = radius;
-            }
-            let health: f32 = proc
-                .read_val::<f32>(bot_addr + self.pawn_health_off as u64)
-                .unwrap_or(1.0);
-            if health <= 0.0 {
-                continue;
-            }
-            let max_health: f32 = proc
-                .read_val::<f32>(bot_addr + self.pawn_max_health_off as u64)
-                .unwrap_or(1.0)
-                .max(health);
+            let diag =
+                self.resolve_bot_collider_geometry(proc, reflector, bot_addr, root_comp_addr);
 
+            // 关键修复（瓶颈 1 上游断流根因）：
+            // 即使在 500ms 扫描瞬间某个已注册 Bot 刚被击杀处于 health <= 0.0 的重生冷却帧，
+            // 也必须将其保留在 cached_bots 中，由 500Hz 热路径在其重生回血的第一帧立即恢复入帧，
+            // 避免因扫描瞬间恰好空血导致后续 500ms 整段丢帧或 active_bots_count 归零断流。
             self.cached_bots.push(CachedBotHandle {
                 actor_addr: bot_addr,
                 root_comp_addr,
-                radius,
-                half_height,
-                health,
-                max_health,
+                radius: diag.effective_radius,
+                half_height: diag.effective_half_height,
+                health: diag.health,
+                max_health: diag.max_health,
             });
             if self.cached_bots.len() >= MAX_TRACKED_BOTS {
                 break;
@@ -394,7 +765,7 @@ impl MemorySampler {
         true
     }
 
-    /// Execute a single 500Hz snapshot tick (`< 20 μs` typical: only 2 + 2*N bulk `ReadProcessMemory` syscalls).
+    /// 执行单次 500Hz 内存快照采样（典型耗时 `< 20 μs`：仅 2 + N 次批量 `ReadProcessMemory` 系统调用）
     #[inline]
     pub fn sample_single_frame(
         &mut self,
@@ -404,9 +775,17 @@ impl MemorySampler {
         timestamp_ms: f64,
     ) -> Option<WorldFrameSnapshot> {
         let now_ticks = self.clock.now_ticks();
+        // 当尚未发现活跃 Bot 或武器句柄为空（如刚按下重开/挑战刚开始）时，
+        // 将句柄刷新间隔从 500ms 缩短至 50ms，消除开局挂载延迟导致的漏帧（如 VT Controlsphere 开局差 7–43 发）。
+        let any_alive_bot = self.cached_bots.iter().any(|b| b.health > 0.0);
+        let rescan_interval_ms = if !any_alive_bot || self.cached_player.weapon_actor == 0 {
+            50.0
+        } else {
+            500.0
+        };
         let should_rescan = match self.last_actor_scan_ticks {
             None => true,
-            Some(prev) => self.clock.ticks_to_ms(now_ticks - prev) >= 500.0,
+            Some(prev) => self.clock.ticks_to_ms(now_ticks - prev) >= rescan_interval_ms,
         };
         if should_rescan || self.cached_player.pcm == 0 {
             if !self.refresh_actor_handles(proc, reflector) {
@@ -415,7 +794,7 @@ impl MemorySampler {
             self.last_actor_scan_ticks = Some(now_ticks);
         }
 
-        // 1. Single 28-byte ReadProcessMemory for Camera POV (Location + Rotation + FOV)
+        // 1. 单次 28 字节 ReadProcessMemory 读取玩家摄像机 POV（Location + Rotation + FOV）
         let pov_base = self.cached_player.pcm + self.registry.pcm_pov_location as u64;
         let mut pov_buf = [0u8; 28];
         if !proc.read_bytes(pov_base, &mut pov_buf) {
@@ -434,10 +813,10 @@ impl MemorySampler {
         ];
         let cam_fov = f32::from_le_bytes(pov_buf[24..28].try_into().unwrap());
 
-        // 2. Atomic RawInput consumption (< 10 ns)
+        // 2. 原子消费 RawInput 鼠标增量（< 10 ns）
         let (mouse_dx, mouse_dy, lmb_pressed) = raw_input.consume_frame_delta();
 
-        // 3. Single 36-byte ReadProcessMemory for WeaponParentActor session stats
+        // 3. 单次 36 字节 ReadProcessMemory 读取 WeaponParentActor 本局统计计数器
         let mut shots_fired_total = 0u32;
         let mut shots_hit_total = 0u32;
         let mut damage_total = 0.0f32;
@@ -466,7 +845,7 @@ impl MemorySampler {
             }
         }
 
-        // 4. Bot snapshots: 1 bulk 48-byte read on RootComponent per Bot (plus 1 round-robin health read per tick)
+        // 4. Bot 快照读取：每个 Bot 单次批量读取 RootComponent（含 RelativeLocation、ComponentVelocity）
         let mut bots = [BotSnapshot::default(); MAX_TRACKED_BOTS];
         let mut active_bots_count = 0usize;
 
@@ -481,10 +860,16 @@ impl MemorySampler {
         self.tick_counter = self.tick_counter.wrapping_add(1);
         let n_bots = self.cached_bots.len();
         if n_bots > 0 {
+            // 常规轮询更新 1 个存活 Bot 的血量；若某 Bot 当前处于 health <= 0.0 待重生状态，
+            // 则在热路径中每帧探测其血量，确保靶标复活的当帧立即恢复跟踪。
             let check_idx = self.tick_counter % n_bots;
-            let b_addr = self.cached_bots[check_idx].actor_addr;
-            if let Some(hp) = proc.read_val::<f32>(b_addr + self.pawn_health_off as u64) {
-                self.cached_bots[check_idx].health = hp;
+            for idx in 0..n_bots {
+                if idx == check_idx || self.cached_bots[idx].health <= 0.0 {
+                    let b_addr = self.cached_bots[idx].actor_addr;
+                    if let Some(hp) = proc.read_val::<f32>(b_addr + self.pawn_health_off as u64) {
+                        self.cached_bots[idx].health = hp;
+                    }
+                }
             }
         }
 
@@ -535,7 +920,7 @@ impl MemorySampler {
         })
     }
 
-    /// Run a timed 500Hz capture benchmark or active session for `duration_sec` using high-resolution waitable timer + QPC phase lock.
+    /// 使用高精度可等待定时器 + QPC 相位锁定执行指定时长的 500Hz 采样基准测试
     pub fn record_500hz_window(
         &mut self,
         proc: &ProcessHandle,
