@@ -443,7 +443,22 @@ impl KovaaksCoachApp {
         self.selected_shot_id = None;
         match fs::read_to_string(path) {
             Ok(raw) => match serde_json::from_str::<AiCoachSessionReport>(&raw) {
-                Ok(report) => {
+                Ok(mut report) => {
+                    let max_shots = report
+                        .session_meta
+                        .integrity_check
+                        .official_shots_fired
+                        .max(report.session_meta.integrity_check.telemetry_shots_fired);
+                    if is_legacy_beam_false_kill_sample(
+                        max_shots,
+                        report.overall_summary.kills_total,
+                        report.overall_summary.avg_ttk_ms,
+                    ) {
+                        report.overall_summary.kills_total = 0;
+                        report.overall_summary.avg_ttk_ms = 0.0;
+                        report.overall_summary.median_ttk_ms = 0.0;
+                        report.overall_summary.p90_ttk_ms = 0.0;
+                    }
                     self.current_report = Some(report);
                     self.load_error = None;
                 }
@@ -2367,7 +2382,7 @@ fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport
             "四段漏斗合计均值",
             palette::CYAN,
         );
-        // 0 击杀局（静态点射场景）TTK 无样本，三张卡统一显示「—」并注明原因
+        // 0 击杀局（连续跟靶 / 无击杀场景）TTK 无样本，三张卡统一显示「—」并注明原因
         let ttk_valid = ttk_sample_valid(sum.avg_ttk_ms, sum.kills_total);
         let avg_head = if ttk_valid {
             format!("{:.1} ms", sum.avg_ttk_ms)
@@ -3464,17 +3479,17 @@ impl TimelineInspectorTab {
             self.y_axis.label(),
         );
 
-        // 静态点射场景（TTFS 逐发接近 0）自动提示：避免 0ms 波形被误读为数据丢失
+        // 连续跟靶 / 无击杀场景（光束武器逐 tick 间隔 ~10ms/20ms 或低耗时）自动提示：避免被误读为单发点击反应耗时
         if matches!(self.y_axis, TimelineYAxis::TotalTimeMs) && !window_shots.is_empty() {
             let mut totals: Vec<f32> = window_shots.iter().map(|s| self.y_axis.extract(s)).collect();
             totals.sort_by(|a, b| a.total_cmp(b));
             let med = totals[totals.len() / 2];
-            if med < 5.0 {
+            if (report.tracking_analysis.applicable && med < 35.0) || med < 5.0 {
                 painter.text(
                     Pos2::new(plot_rect.min.x + 8.0, plot_rect.min.y + 6.0),
                     Align2::LEFT_TOP,
                     format!(
-                        "静态点射：逐发四段耗时中位 {:.1} ms（≈0）· 建议切换 r_norm / 拉枪幅度纵轴",
+                        "连续跟靶/光束武器：逐 tick 间隔中位 {:.1} ms（非单发点击反应耗时）· 建议切换 r_norm / 拉枪幅度纵轴",
                         med
                     ),
                     FontId::proportional(10.0),
@@ -4627,12 +4642,29 @@ pub fn is_synthetic_scenario_hash(hash: &str) -> bool {
     h == "live_telemetry_verify" || h == "a8f9d2c1e4b5"
 }
 
+/// 判定是否为历史落盘 JSON 中高射速光束跟靶局误触发的启发式伪击杀样本
+/// （如 `VT_Controlsphere_Viscose_Easier_1795379377.json` 与 `1795379592.json`，
+/// 其开火数 > 5000，但旧导出器因单帧位移 >50cm 误写入 `kills_total = 1..2, avg_ttk_ms ≈ 250ms`）。
+pub fn is_legacy_beam_false_kill_sample(
+    shots_fired: u32,
+    kills_total: u32,
+    avg_ttk_ms: f32,
+) -> bool {
+    shots_fired >= 2000 && kills_total <= 2 && avg_ttk_ms < 500.0
+}
+
 /// 判定 TTK 是否具备有效击杀样本：无击杀或统计耗时 ≤ 0 时视为缺失样本。
 ///
-/// 静态点射场景（如 `VT Controlsphere`）整局 0 击杀，`avg_ttk_ms` 恒为 0.0；
+/// 连续跟靶 / 无击杀场景（如 `VT Controlsphere`）整局 0 击杀，`avg_ttk_ms` 恒为 0.0；
 /// 该值表示「无样本」而非「0ms 击杀」，跨局均值与 PB 比较必须将其剔除。
 fn ttk_sample_valid(avg_ttk_ms: f32, kills_total: u32) -> bool {
     kills_total > 0 && avg_ttk_ms > 0.0
+}
+
+/// 结合总开火数判定 TTK 样本有效性（额外拦截高射速连续光束跟靶局的历史伪击杀样本）。
+fn ttk_sample_valid_with_shots(avg_ttk_ms: f32, kills_total: u32, shots_fired: u32) -> bool {
+    ttk_sample_valid(avg_ttk_ms, kills_total)
+        && !is_legacy_beam_false_kill_sample(shots_fired, kills_total, avg_ttk_ms)
 }
 
 /// 从历史列表中提取具备有效击杀样本的 TTK 序列（用于均值 / PB / 走势图）
@@ -4819,8 +4851,25 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         .unwrap_or_default();
     let is_backfill = is_backfill_coordinate_system(&coordinate_system);
     let is_synthetic = is_synthetic_scenario_hash(&hdr.session_meta.scenario_hash);
-    let is_empty_run = hdr.session_meta.integrity_check.official_shots_fired == 0
-        && hdr.session_meta.integrity_check.telemetry_shots_fired == 0;
+    let max_shots_fired = hdr
+        .session_meta
+        .integrity_check
+        .official_shots_fired
+        .max(hdr.session_meta.integrity_check.telemetry_shots_fired);
+    let is_empty_run = max_shots_fired == 0;
+    // 防护已落盘的历史光束跟靶伪击杀 JSON（shots_fired >= 2000 && kills_total <= 2 && avg_ttk_ms < 500.0）
+    let (kills_total, avg_ttk_ms) = if ttk_sample_valid_with_shots(
+        hdr.overall_summary.avg_ttk_ms,
+        hdr.overall_summary.kills_total,
+        max_shots_fired,
+    ) {
+        (
+            hdr.overall_summary.kills_total,
+            hdr.overall_summary.avg_ttk_ms,
+        )
+    } else {
+        (0, 0.0)
+    };
 
     Some(SessionSummaryEntry {
         path: path.to_path_buf(),
@@ -4836,8 +4885,8 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         is_empty_run,
         official_score: hdr.session_meta.integrity_check.official_score,
         accuracy_pct: hdr.overall_summary.accuracy_pct,
-        kills_total: hdr.overall_summary.kills_total,
-        avg_ttk_ms: hdr.overall_summary.avg_ttk_ms,
+        kills_total,
+        avg_ttk_ms,
         on_target_initial_pct,
         overshoot_pct,
         ldlj,
@@ -5161,13 +5210,21 @@ mod tests {
 
     #[test]
     fn test_ttk_sample_valid_rejects_zero_kill_runs() {
-        // 静态点射场景整局 0 击杀：即使历史值 250ms 也不得视为有效 TTK 样本
+        // 连续跟靶 / 无击杀场景整局 0 击杀：即使历史值 250ms 也不得视为有效 TTK 样本
         assert!(!ttk_sample_valid(0.0, 0));
         assert!(!ttk_sample_valid(250.19, 0));
         assert!(!ttk_sample_valid(0.0, 5));
         // 正常击杀局
         assert!(ttk_sample_valid(250.19, 5));
         assert!(ttk_sample_valid(80.0, 3));
+        // 历史高射速光束跟靶伪击杀局（shots_fired >= 2000 && kills_total <= 2 && avg_ttk_ms < 500.0）
+        assert!(is_legacy_beam_false_kill_sample(5400, 1, 249.7));
+        assert!(is_legacy_beam_false_kill_sample(5200, 2, 250.19));
+        assert!(!ttk_sample_valid_with_shots(249.7, 1, 5400));
+        assert!(!ttk_sample_valid_with_shots(250.19, 2, 5200));
+        // 常规点射或真击杀跟靶局（如 SmoothBot 12 杀 TTK ~2600ms，或点射 105 发 97 杀）不受影响
+        assert!(ttk_sample_valid_with_shots(2600.0, 12, 4788));
+        assert!(ttk_sample_valid_with_shots(249.7, 2, 120));
     }
 
     #[test]

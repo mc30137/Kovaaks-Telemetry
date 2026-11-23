@@ -41,6 +41,7 @@ struct AsyncJobState {
     brief_output: String,
     status_message: String,
     is_error: bool,
+    needs_profile_reload: bool,
 }
 
 pub struct AiCoachPanel {
@@ -75,6 +76,7 @@ impl Default for AiCoachPanel {
                 status_message: "就绪：点击上方按钮可针对当前场景实时生成 AI Coach 诊断简报或同步 3D 记忆画像。"
                     .to_string(),
                 is_error: false,
+                needs_profile_reload: false,
             })),
             cached_profile_full: String::new(),
             cached_profile_route3_block: String::new(),
@@ -131,7 +133,7 @@ impl AiCoachPanel {
     }
 
     /// 启动后台子进程执行 `ac_brief.py`
-    pub fn spawn_ac_brief_command(&mut self, args: Vec<String>, output_dir_for_refresh: PathBuf) {
+    pub fn spawn_ac_brief_command(&mut self, args: Vec<String>, _output_dir_for_refresh: PathBuf) {
         if let Ok(guard) = self.job.lock() {
             if guard.running {
                 return;
@@ -139,7 +141,6 @@ impl AiCoachPanel {
         }
 
         let script = self.script_path.clone();
-        let profile_path = self.profile_path.clone();
         let job_arc = self.job.clone();
 
         let cmd_preview = format!("py \"{}\" {}", script, args.join(" "));
@@ -189,6 +190,7 @@ impl AiCoachPanel {
                             guard.running = false;
                             guard.brief_output = combined;
                             guard.is_error = !ok;
+                            guard.needs_profile_reload = true;
                             guard.status_message = if ok {
                                 format!("执行成功 ({})", cmd_preview)
                             } else {
@@ -212,7 +214,6 @@ impl AiCoachPanel {
                         }
                     }
                 }
-                let _ = (profile_path, output_dir_for_refresh);
             })
             .ok();
     }
@@ -226,18 +227,27 @@ impl AiCoachPanel {
             self.last_loaded_scenario = current_scenario.to_string();
         }
 
-        let (is_running, status_msg, is_err, last_cmd, brief_text) = {
+        let (is_running, status_msg, is_err, last_cmd, brief_text, should_reload_profile) = {
             match self.job.lock() {
-                Ok(g) => (
-                    g.running,
-                    g.status_message.clone(),
-                    g.is_error,
-                    g.last_command.clone(),
-                    g.brief_output.clone(),
-                ),
-                Err(_) => (false, String::new(), false, String::new(), String::new()),
+                Ok(mut g) => {
+                    let reload = g.needs_profile_reload;
+                    g.needs_profile_reload = false;
+                    (
+                        g.running,
+                        g.status_message.clone(),
+                        g.is_error,
+                        g.last_command.clone(),
+                        g.brief_output.clone(),
+                        reload,
+                    )
+                }
+                Err(_) => (false, String::new(), false, String::new(), String::new(), false),
             }
         };
+
+        if should_reload_profile {
+            self.reload_profile_and_log(&output_dir);
+        }
 
         if is_running {
             ui.ctx()
@@ -368,7 +378,6 @@ impl AiCoachPanel {
                             vec!["--sync-memory".to_string()],
                             output_dir.clone(),
                         );
-                        self.reload_profile_and_log(&output_dir);
                     }
 
                     if ui

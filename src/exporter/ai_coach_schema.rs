@@ -165,7 +165,10 @@ pub fn analyze_session(
                 official_score: p.official_score,
             },
         };
-        let total_kills = if p.official_kills > 0 {
+        // 当已匹配官方成绩文件（或官方开火计数 > 0）时，无条件信任官方击杀数 p.official_kills
+        // （即使 0 击杀连续跟靶场景 p.official_kills == 0，也绝不回退到启发式 kills.len()）；
+        // 仅在未匹配官方成绩时才回退启发式击杀数。
+        let total_kills = if p.perf_file_matched || p.official_shots_fired > 0 {
             p.official_kills
         } else {
             kills.len() as u32
@@ -197,16 +200,21 @@ pub fn analyze_session(
         (meta, kills.len() as u32, acc)
     };
 
-    // TTK 均值、中位数、P90
-    let mut ttks: Vec<f32> = kills.iter().filter_map(|k| k.ttk_ms).collect();
-    ttks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let avg_ttk_ms = if !ttks.is_empty() {
-        (ttks.iter().map(|&v| v as f64).sum::<f64>() / ttks.len() as f64) as f32
+    // TTK 均值、中位数、P90：
+    // 若 kills_total == 0（如 0 击杀连续跟靶局），三项 TTK 指标强制归零，
+    // 忽略启发式 detect_kills 因单帧位移 >50cm 误触发的伪击杀事件。
+    let (avg_ttk_ms, median_ttk_ms, p90_ttk_ms) = if kills_total == 0 {
+        (0.0, 0.0, 0.0)
     } else {
-        0.0
+        let mut ttks: Vec<f32> = kills.iter().filter_map(|k| k.ttk_ms).collect();
+        ttks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let avg = if !ttks.is_empty() {
+            (ttks.iter().map(|&v| v as f64).sum::<f64>() / ttks.len() as f64) as f32
+        } else {
+            0.0
+        };
+        (avg, percentile_f32(&ttks, 0.50), percentile_f32(&ttks, 0.90))
     };
-    let median_ttk_ms = percentile_f32(&ttks, 0.50);
-    let p90_ttk_ms = percentile_f32(&ttks, 0.90);
 
     let overall_summary = OverallSummary {
         accuracy_pct,
@@ -302,5 +310,85 @@ mod tests {
             report.session_meta.integrity_check.telemetry_shots_hit, 120,
             "光束场景 telemetry_shots_hit 应采用帧计数器 span (120)"
         );
+    }
+
+    /// 验证当官方成绩已匹配且 `official_kills == 0`（如 0 击杀连续跟靶场景 `VT Controlsphere`）时：
+    /// 即使帧序列中 Bot 坐标发生 >50cm 跳变触发启发式伪击杀，导出报告的
+    /// `overall_summary.kills_total` 仍严格为 `0`，且 `avg_ttk_ms / median_ttk_ms / p90_ttk_ms` 强制归零。
+    #[test]
+    fn test_zero_official_kills_suppresses_heuristic_false_kills() {
+        let base_bot = BotSnapshot {
+            actor_id: 6001,
+            pos: [1000.0, 0.0, 0.0],
+            vel: [0.0, 200.0, 0.0],
+            radius: 50.0,
+            half_height: 50.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+
+        let mut frames = Vec::with_capacity(200);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+        for i in 0..200 {
+            let mut bot = base_bot;
+            // 在第 20 帧与第 80 帧连续命中同一目标，并在第 80 帧及第 150 帧制造 >50cm 单帧坐标跳变，
+            // 使启发式 detect_kills 产生伪击杀与非零 TTK 样本
+            if i == 20 || i == 80 || i == 110 || i == 150 {
+                fired += 1;
+                hit += 1;
+            }
+            if i >= 80 && i < 150 {
+                bot.pos = [1000.0, 400.0, 0.0]; // 单帧位移 400cm (> 50cm)
+            } else if i >= 150 {
+                bot.pos = [1000.0, -400.0, 0.0]; // 再次单帧位移 800cm (> 50cm)
+            }
+            let mut f = WorldFrameSnapshot {
+                timestamp_ms: i as f64 * 2.0,
+                cam_pos: [0.0, 0.0, 0.0],
+                cam_rot: [0.0, 0.0, 0.0],
+                cam_fov: 103.0,
+                lmb_pressed: true,
+                shots_fired_total: fired,
+                shots_hit_total: hit,
+                damage_total: hit as f32,
+                active_bots_count: 1,
+                ..Default::default()
+            };
+            f.bots[0] = bot;
+            frames.push(f);
+        }
+
+        // 对照组：无官方 perf 时，启发式 detect_kills 会因 >50cm 跳变误检出伪击杀
+        let unverified_report = analyze_session(&frames, None);
+        assert!(
+            unverified_report.overall_summary.kills_total > 0,
+            "对照组在无官方 perf 时应触发启发式击杀"
+        );
+
+        // 实验组：官方 perf 已匹配且 official_kills == 0，必须压制启发式伪击杀并将 TTK 归零
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "VT Controlsphere Viscose Easier".to_string(),
+            scenario_hash: "2458be04be3c4d6923295d790c3e7e06".to_string(),
+            timestamp_utc: "2026-11-22T20:32:57Z".to_string(),
+            duration_sec: 0.4,
+            official_shots_fired: 4,
+            official_shots_hit: 4,
+            official_kills: 0,
+            official_score: 400.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert_eq!(
+            report.overall_summary.kills_total, 0,
+            "已匹配官方 0 击杀的跟靶局不得回退到启发式伪击杀数"
+        );
+        assert_eq!(
+            report.overall_summary.avg_ttk_ms, 0.0,
+            "0 击杀跟靶局 avg_ttk_ms 必须强制为 0.0"
+        );
+        assert_eq!(report.overall_summary.median_ttk_ms, 0.0);
+        assert_eq!(report.overall_summary.p90_ttk_ms, 0.0);
     }
 }
