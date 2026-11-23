@@ -3,11 +3,16 @@
 //! 对外暴露共享状态类型 [`CollectorStatus`]、[`AppSharedState`]，以及启动桌面窗口的入口函数 [`launch_gui`]。
 
 pub mod app;
+pub mod coach_panel;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-pub use app::{AppSharedState, CollectorStatus, KovaaksCoachApp, TelemetryTab};
+pub use app::{
+    format_epoch_ms_short_utc, is_backfill_coordinate_system, is_synthetic_scenario_hash,
+    is_valid_3d_coordinate_system, parse_timestamp_utc_to_epoch_ms, AppSharedState,
+    CollectorStatus, KovaaksCoachApp, TelemetryTab,
+};
 
 /// 启动 KovaaK's 瞄准遥测原生桌面窗口（需在主线程调用）。
 ///
@@ -23,7 +28,7 @@ pub fn launch_gui(
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("KovaaK's Aim Telemetry Coach")
-            .with_inner_size([1440.0, 900.0])
+            .with_inner_size([1480.0, 920.0])
             .with_min_inner_size([1080.0, 680.0])
             .with_visible(true)
             .with_active(true),
@@ -35,7 +40,6 @@ pub fn launch_gui(
     eframe::run_native(
         "KovaaK's Aim Telemetry Coach",
         native_options,
-        // 注：此处为 eframe 0.28 签名（返回 Result）。若使用 eframe 0.27，请改为 `Box::new(|cc| Box::new(...))`
         Box::new(move |cc| {
             Ok(Box::new(KovaaksCoachApp::new(
                 cc,

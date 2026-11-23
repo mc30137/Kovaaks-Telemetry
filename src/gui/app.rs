@@ -11,6 +11,7 @@ use eframe::egui::{
 };
 use serde::Deserialize;
 
+use crate::gui::coach_panel::AiCoachPanel;
 use crate::types::{
     AiCoachSessionReport, DirectionalSectorStats, FatigueSegment, ShotEventRecord,
 };
@@ -98,8 +99,14 @@ struct SessionSummaryEntry {
     path: PathBuf,
     file_name: String,
     scenario_name: String,
+    scenario_hash: String,
     timestamp_utc: String,
+    epoch_ms: u64,
     date_label: String,
+    coordinate_system: String,
+    is_backfill: bool,
+    is_synthetic: bool,
+    is_empty_run: bool,
     official_score: f32,
     accuracy_pct: f32,
     kills_total: u32,
@@ -116,6 +123,8 @@ struct LightReportHeader {
     session_meta: LightSessionMeta,
     overall_summary: LightOverallSummary,
     #[serde(default)]
+    accuracy_heatmap: Option<LightAccuracyHeatmap>,
+    #[serde(default)]
     flick_kinetics: Option<LightFlickKinetics>,
     #[serde(default)]
     smoothness_and_mechanics: Option<LightSmoothness>,
@@ -124,8 +133,16 @@ struct LightReportHeader {
 }
 
 #[derive(Deserialize)]
+struct LightAccuracyHeatmap {
+    #[serde(default)]
+    coordinate_system: String,
+}
+
+#[derive(Deserialize)]
 struct LightSessionMeta {
     scenario_name: String,
+    #[serde(default)]
+    scenario_hash: String,
     timestamp_utc: String,
     integrity_check: LightIntegrityCheck,
 }
@@ -133,6 +150,10 @@ struct LightSessionMeta {
 #[derive(Deserialize)]
 struct LightIntegrityCheck {
     official_score: f32,
+    #[serde(default)]
+    official_shots_fired: u32,
+    #[serde(default)]
+    telemetry_shots_fired: u32,
 }
 
 #[derive(Deserialize)]
@@ -175,6 +196,7 @@ enum ActiveTabId {
     MechanicsFatigue = 3,
     TimelineInspector = 4,
     Progression = 5,
+    AiCoachBrief = 6,
 }
 
 pub struct TabSharedContext<'a> {
@@ -364,6 +386,7 @@ pub struct KovaaksCoachApp {
     tab_mechanics: MechanicsFatigueTab,
     tab_timeline: TimelineInspectorTab,
     tab_progression: ProgressionTab,
+    tab_coach: AiCoachPanel,
 }
 
 impl KovaaksCoachApp {
@@ -391,6 +414,7 @@ impl KovaaksCoachApp {
             tab_mechanics: MechanicsFatigueTab::default(),
             tab_timeline: TimelineInspectorTab::default(),
             tab_progression: ProgressionTab::default(),
+            tab_coach: AiCoachPanel::default(),
         };
 
         app.refresh_sessions();
@@ -403,9 +427,11 @@ impl KovaaksCoachApp {
     fn refresh_sessions(&mut self) {
         let mut entries = Vec::new();
         scan_sessions_recursive_one_level(&self.sessions_dir, &mut entries);
+        // 任务包 C：按统一解析出的 Unix 毫秒时间戳 epoch_ms 降序排列（最新在最前），
+        // 彻底解决新 ISO-8601 字符串 ("2026-11-22T...") 与旧毫秒数字串 ("1795372990000") 混排错乱问题。
         entries.sort_by(|a, b| {
-            b.timestamp_utc
-                .cmp(&a.timestamp_utc)
+            b.epoch_ms
+                .cmp(&a.epoch_ms)
                 .then_with(|| b.modified_epoch_secs.cmp(&a.modified_epoch_secs))
                 .then_with(|| b.file_name.cmp(&a.file_name))
         });
@@ -556,24 +582,25 @@ impl eframe::App for KovaaksCoachApp {
                     return;
                 };
 
-                // 场景元信息栏
-                render_session_header_bar(ui, report);
+                // 场景元信息栏（附带回填/合成/光束计数徽章与 AI Coach 简报快捷触发按钮）
+                render_session_header_bar(ui, report, &mut requested_tab);
                 ui.add_space(8.0);
 
                 // 顶部 6 卡片全局 KPI 横幅
                 render_global_kpi_ribbon(ui, report);
                 ui.add_space(10.0);
 
-                // 6 大功能标签栏
-                let tab_titles: [(ActiveTabId, &str); 6] = [
+                // 7 大功能标签栏（6 维度遥测 + AI Coach 简报与长期画像中心）
+                let tab_titles: [(ActiveTabId, &str); 7] = [
                     (ActiveTabId::Heatmap, self.tab_heatmap.name()),
                     (ActiveTabId::Polar8Way, self.tab_polar.name()),
                     (ActiveTabId::ReactionFitts, self.tab_reaction.name()),
                     (ActiveTabId::MechanicsFatigue, self.tab_mechanics.name()),
                     (ActiveTabId::TimelineInspector, self.tab_timeline.name()),
                     (ActiveTabId::Progression, self.tab_progression.name()),
+                    (ActiveTabId::AiCoachBrief, "7. AI Coach 简报 & 画像"),
                 ];
-                render_tab_bar(ui, &mut self.active_tab, tab_titles);
+                render_tab_bar(ui, &mut self.active_tab, &tab_titles);
                 ui.add_space(8.0);
 
                 // 标签页主体
@@ -602,6 +629,10 @@ impl eframe::App for KovaaksCoachApp {
                         }
                         ActiveTabId::Progression => {
                             self.tab_progression.ui(ui, report, &mut ctx_state)
+                        }
+                        ActiveTabId::AiCoachBrief => {
+                            self.tab_coach
+                                .ui(ui, &report.session_meta.scenario_name, &self.sessions_dir)
                         }
                     });
             });
@@ -760,11 +791,22 @@ impl KovaaksCoachApp {
                                             &format!("Acc {:.1}%", entry.accuracy_pct),
                                             acc_color,
                                         );
-                                        render_mini_pill(
-                                            ui,
-                                            &format!("TTK {:.0}ms", entry.avg_ttk_ms),
-                                            palette::VIOLET,
-                                        );
+                                        // 0 击杀局无 TTK 样本，避免误读为「0ms 击杀」
+                                        let ttk_badge =
+                                            if ttk_sample_valid(entry.avg_ttk_ms, entry.kills_total)
+                                            {
+                                                format!("TTK {:.0}ms", entry.avg_ttk_ms)
+                                            } else {
+                                                "TTK —".to_string()
+                                            };
+                                        render_mini_pill(ui, &ttk_badge, palette::VIOLET);
+                                        if entry.is_backfill {
+                                            render_mini_pill(ui, "Raw回填", palette::AMBER);
+                                        } else if entry.is_synthetic {
+                                            render_mini_pill(ui, "合成演示", palette::ORANGE);
+                                        } else if entry.is_empty_run {
+                                            render_mini_pill(ui, "0发空局", palette::TEXT_MUTED);
+                                        }
                                     });
 
                                     ui.add_space(4.0);
@@ -784,7 +826,14 @@ impl KovaaksCoachApp {
                                     });
                                 })
                                 .response
-                                .interact(Sense::click());
+                                .interact(Sense::click())
+                                .on_hover_text(format!(
+                                    "场景 hash: {}\n时间戳: {}\n坐标口径: {}\n文件: {}",
+                                    entry.scenario_hash,
+                                    entry.timestamp_utc,
+                                    entry.coordinate_system,
+                                    entry.file_name
+                                ));
 
                             if frame_resp.clicked() {
                                 clicked_path = Some(entry.path.clone());
@@ -807,7 +856,7 @@ impl KovaaksCoachApp {
 fn render_tab_bar(
     ui: &mut egui::Ui,
     active_tab: &mut ActiveTabId,
-    tabs: [(ActiveTabId, &str); 6],
+    tabs: &[(ActiveTabId, &str)],
 ) {
     egui::Frame::none()
         .fill(palette::BG_PANEL)
@@ -817,25 +866,35 @@ fn render_tab_bar(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                for (id, title) in tabs {
+                for &(id, title) in tabs {
                     let selected = *active_tab == id;
+                    let is_coach_tab = id == ActiveTabId::AiCoachBrief;
+                    let active_fill = if is_coach_tab {
+                        palette::GOLD
+                    } else {
+                        palette::CYAN
+                    };
                     let btn = egui::Button::new(
                         RichText::new(title)
                             .size(12.5)
                             .strong()
                             .color(if selected {
                                 Color32::from_rgb(10, 14, 20)
+                            } else if is_coach_tab {
+                                palette::GOLD
                             } else {
                                 palette::TEXT_SECONDARY
                             }),
                     )
                     .fill(if selected {
-                        palette::CYAN
+                        active_fill
                     } else {
                         palette::BG_CARD
                     })
                     .stroke(if selected {
-                        Stroke::new(1.0, palette::CYAN)
+                        Stroke::new(1.0, active_fill)
+                    } else if is_coach_tab {
+                        Stroke::new(1.0, palette::GOLD.linear_multiply(0.6))
                     } else {
                         Stroke::new(1.0, palette::BORDER)
                     })
@@ -884,9 +943,18 @@ fn render_collector_status_badge(
         });
 }
 
-fn render_session_header_bar(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+fn render_session_header_bar(
+    ui: &mut egui::Ui,
+    report: &AiCoachSessionReport,
+    requested_tab: &mut Option<ActiveTabId>,
+) {
     let meta = &report.session_meta;
     let ic = &meta.integrity_check;
+    let coord = &report.accuracy_heatmap.coordinate_system;
+    let is_backfill = is_backfill_coordinate_system(coord);
+    let is_synth = is_synthetic_scenario_hash(&meta.scenario_hash);
+    let is_beam_batched = is_beam_batched_session(report);
+
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(&meta.scenario_name)
@@ -908,6 +976,25 @@ fn render_session_header_bar(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
                 palette::AMBER
             },
         );
+        if is_backfill {
+            render_mini_pill(ui, "RawInput 历史回填 (无3D靶点)", palette::AMBER);
+        } else if is_valid_3d_coordinate_system(coord) {
+            render_mini_pill(ui, "500Hz 3D 靶面遥测", palette::GREEN);
+        }
+        if is_synth {
+            render_mini_pill(ui, "合成/演示数据", palette::ORANGE);
+        }
+        if is_beam_batched {
+            render_mini_pill(
+                ui,
+                &format!(
+                    "光束 ~50Hz 批采样 ({} 批 / 官方 {} tick)",
+                    report.shot_events.len(),
+                    ic.official_shots_fired
+                ),
+                palette::CYAN,
+            );
+        }
         render_mini_pill(
             ui,
             &format!("时长 {:.1}s", meta.duration_sec),
@@ -927,6 +1014,18 @@ fn render_session_header_bar(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
             palette::CYAN,
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .button(
+                    RichText::new("🤖 AI Coach 诊断简报")
+                        .size(11.5)
+                        .strong()
+                        .color(palette::GOLD),
+                )
+                .clicked()
+            {
+                *requested_tab = Some(ActiveTabId::AiCoachBrief);
+            }
+            ui.add_space(6.0);
             ui.label(
                 RichText::new(format!(
                     "{}  •  v{}",
@@ -966,23 +1065,44 @@ fn render_global_kpi_ribbon(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
         } else {
             palette::AMBER
         };
+        let acc_sub = if is_beam_batched_session(report)
+            && ic.telemetry_shots_fired < ic.official_shots_fired / 2
+        {
+            format!(
+                "光束批采样 {}/{} (~50Hz)",
+                ic.telemetry_shots_hit, ic.telemetry_shots_fired
+            )
+        } else {
+            format!(
+                "遥测 {}/{} 发",
+                ic.telemetry_shots_hit, ic.telemetry_shots_fired
+            )
+        };
         render_kpi_card(
             &mut cols[1],
             "Accuracy",
             &format!("{:.1}%", sum.accuracy_pct),
-            &format!(
-                "遥测 {}/{} 发",
-                ic.telemetry_shots_hit, ic.telemetry_shots_fired
-            ),
+            &acc_sub,
             acc_color,
         );
 
-        // 3. TTK (Avg / Med / P90)
+        // 3. TTK (Avg / Med / P90)：0 击杀局无样本，显示「—」而不是 0ms
+        let ttk_valid = ttk_sample_valid(sum.avg_ttk_ms, sum.kills_total);
+        let ttk_head = if ttk_valid {
+            format!("{:.0} ms", sum.avg_ttk_ms)
+        } else {
+            "—".to_string()
+        };
+        let ttk_sub = if ttk_valid {
+            format!("Med {:.0}  •  P90 {:.0} ms", sum.median_ttk_ms, sum.p90_ttk_ms)
+        } else {
+            format!("本局 {} 击杀 · 无 TTK 样本", sum.kills_total)
+        };
         render_kpi_card(
             &mut cols[2],
             "TTK (Avg / Med / P90)",
-            &format!("{:.0} ms", sum.avg_ttk_ms),
-            &format!("Med {:.0}  •  P90 {:.0} ms", sum.median_ttk_ms, sum.p90_ttk_ms),
+            &ttk_head,
+            &ttk_sub,
             palette::CYAN,
         );
 
@@ -1074,6 +1194,9 @@ struct HeatmapTab {
     show_sigma_ellipse: bool,
     color_by_landing_type: bool,
     show_direction_tails: bool,
+    zoom_level: f32,
+    shot_filter: ShotFilter,
+    decimate_large_tracking: bool,
 }
 
 impl Default for HeatmapTab {
@@ -1082,6 +1205,9 @@ impl Default for HeatmapTab {
             show_sigma_ellipse: true,
             color_by_landing_type: false,
             show_direction_tails: false,
+            zoom_level: 1.0,
+            shot_filter: ShotFilter::All,
+            decimate_large_tracking: true,
         }
     }
 }
@@ -1097,6 +1223,17 @@ impl TelemetryTab for HeatmapTab {
         report: &AiCoachSessionReport,
         ctx_state: &mut TabSharedContext<'_>,
     ) {
+        let coord = &report.accuracy_heatmap.coordinate_system;
+        let is_backfill = is_backfill_coordinate_system(coord);
+        if is_backfill {
+            render_backfill_warning_banner(
+                ui,
+                "当前会话为纯 RawInput 历史录制离线回填 (backfilled_rawinput_only_no_3d_target_pos)",
+                "因离线回填缺少 UE4 实时 3D 靶标世界坐标，所有 shot_events 的 (u_norm, v_norm, r_norm) 均为 (0.0, 0.0, 0.0) 占位。已自动拦截靶面散点与五环/四象限渲染，避免误判为 100% 靶心命中！请切换至 Tab 3 / Tab 4 / Tab 5 查看真实鼠标轨迹解算的拉枪、反应与平滑度指标，或在 Tab 7 查看 AI Coach 降级诊断简报。",
+            );
+            ui.add_space(8.0);
+        }
+
         ui.columns(2, |cols| {
             // 左侧：Aimlabs 风格双层靶面热力图 + 8 扇区脱靶玫瑰环
             render_section_card(&mut cols[0], "双层靶面落点热力图 & 8 扇区脱靶玫瑰环", |ui| {
@@ -1104,6 +1241,34 @@ impl TelemetryTab for HeatmapTab {
                     ui.checkbox(&mut self.show_sigma_ellipse, "显示 1σ 散布椭圆");
                     ui.checkbox(&mut self.color_by_landing_type, "按着陆类型着色");
                     ui.checkbox(&mut self.show_direction_tails, "显示拉枪方向短尾迹");
+                    if report.shot_events.len() > 800 {
+                        ui.checkbox(&mut self.decimate_large_tracking, "大样本智能抽稀 (60fps)");
+                    }
+                });
+
+                ui.add_space(4.0);
+                // 缩放与落点筛选控制栏
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("视图缩放:").size(11.5).color(palette::TEXT_SECONDARY));
+                    ui.add(
+                        egui::Slider::new(&mut self.zoom_level, 0.75..=2.25)
+                            .text("x")
+                            .fixed_decimals(2),
+                    );
+                    if (self.zoom_level - 1.0).abs() > 1e-2 && ui.small_button("重置缩放").clicked() {
+                        self.zoom_level = 1.0;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("筛选:").size(11.5).color(palette::TEXT_SECONDARY));
+                    for f in [
+                        ShotFilter::All,
+                        ShotFilter::HitsOnly,
+                        ShotFilter::MissesOnly,
+                        ShotFilter::OvershootOnly,
+                        ShotFilter::UndershootOnly,
+                    ] {
+                        ui.selectable_value(&mut self.shot_filter, f, f.label());
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -1164,12 +1329,33 @@ impl HeatmapTab {
         painter.rect_filled(rect, Rounding::same(8.0), Color32::from_rgb(14, 18, 26));
         painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
 
-        // 半径映射：靶面 r=1.0 -> r_unit; 外圈 r=2.5 -> 2.5*r_unit; 玫瑰环位于 [2.58*r_unit, 3.05*r_unit]
+        if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                "RawInput 离线回填会话 — 无 3D 靶面落点坐标\n(已拦截全零 (0.0, 0.0) 伪靶心散点渲染)",
+                FontId::proportional(14.5),
+                palette::AMBER,
+            );
+            return;
+        }
+        if report.shot_events.is_empty() {
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                "本局无有效开火落点记录 (0 发)",
+                FontId::proportional(14.0),
+                palette::TEXT_MUTED,
+            );
+            return;
+        }
+
+        // 半径映射：支持用户交互缩放 zoom_level
         let max_px = avail * 0.45;
         let r_rose_outer = max_px;
         let r_rose_inner = max_px * 0.84;
-        let r_outer_miss = max_px * 0.80; // 对应 r = 2.5
-        let r_unit = r_outer_miss / 2.5; // 对应 r = 1.0
+        let r_outer_miss = max_px * 0.80;
+        let r_unit = (r_outer_miss / 2.5) * self.zoom_level.clamp(0.75, 2.25);
 
         // 1. 绘制 8 扇区脱靶玫瑰环 (读取 accuracy_heatmap.miss_direction_rose_deg)
         let rose = &report.accuracy_heatmap.miss_direction_rose_deg;
@@ -1318,7 +1504,21 @@ impl HeatmapTab {
         let mut best_hover_dist = 10.0_f32;
         let mut clicked_shot_id: Option<u32> = None;
 
-        for shot in &report.shot_events {
+        let total_events = report.shot_events.len();
+        let stride = if self.decimate_large_tracking && total_events > 900 {
+            (total_events / 750).max(1)
+        } else {
+            1
+        };
+
+        for (idx, shot) in report.shot_events.iter().enumerate() {
+            if !self.shot_filter.matches(shot) {
+                continue;
+            }
+            let is_selected = *ctx_state.selected_shot_id == Some(shot.shot_id);
+            if stride > 1 && idx % stride != 0 && !is_selected {
+                continue;
+            }
             // 将落点约束在 r <= 2.45 内以便外圈可见
             let r_raw = (shot.u_norm * shot.u_norm + shot.v_norm * shot.v_norm).sqrt();
             let (u_draw, v_draw) = if r_raw > 2.45 && r_raw > 0.0 {
@@ -1402,6 +1602,14 @@ impl HeatmapTab {
 }
 
 fn draw_radial_zone_bars(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+    if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
+        ui.label(
+            RichText::new("⚠ RawInput 离线回填会话无 3D 靶点坐标，径向五环占比不可用（原始 JSON 中 bullseye=100% 为全零坐标占位，切勿作为真实靶心率）。")
+                .size(11.5)
+                .color(palette::AMBER),
+        );
+        return;
+    }
     let rz = &report.accuracy_heatmap.radial_zone_pct;
     let zones: [(&str, f32, Color32); 5] = [
         ("靶心 (0 ~ 0.33R)", rz.bullseye_0_to_0_33, palette::CYAN),
@@ -1436,6 +1644,14 @@ fn draw_radial_zone_bars(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
 }
 
 fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+    if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
+        ui.label(
+            RichText::new("⚠ RawInput 离线回填会话无 3D 靶点坐标，四象限分布不可用（原始 JSON 中右上象限=100% 为 (0,0) 边界归类占位）。")
+                .size(11.5)
+                .color(palette::AMBER),
+        );
+        return;
+    }
     let q = &report.accuracy_heatmap.quadrant_distribution_pct;
     let max_q = q
         .top_left
@@ -1601,6 +1817,14 @@ impl TelemetryTab for Polar8WayTab {
         report: &AiCoachSessionReport,
         _ctx_state: &mut TabSharedContext<'_>,
     ) {
+        if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
+            render_backfill_warning_banner(
+                ui,
+                "RawInput 离线回填模式说明 (8 方向极坐标与各向异性矩阵)",
+                "本局无 3D 靶面落点 (u_norm/v_norm=0)，但 8 方向拉枪扇区、峰值角速度、路径直度效率与过冲/不足率均由真实 1000Hz/125Hz RawInput 鼠标轨迹与官方命中事件解算，可正常参考。",
+            );
+            ui.add_space(8.0);
+        }
         let aniso = &report.directional_anisotropy_8way;
         let sectors: [(&str, f32, &DirectionalSectorStats); 8] = [
             ("E", 0.0, &aniso.e),
@@ -2143,25 +2367,41 @@ fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport
             "四段漏斗合计均值",
             palette::CYAN,
         );
-        render_kpi_card(
-            &mut cols[1],
-            "Avg TTK",
-            &format!("{:.1} ms", sum.avg_ttk_ms),
-            "全局平均击杀耗时",
-            palette::GREEN,
-        );
+        // 0 击杀局（静态点射场景）TTK 无样本，三张卡统一显示「—」并注明原因
+        let ttk_valid = ttk_sample_valid(sum.avg_ttk_ms, sum.kills_total);
+        let avg_head = if ttk_valid {
+            format!("{:.1} ms", sum.avg_ttk_ms)
+        } else {
+            "—".to_string()
+        };
+        let med_head = if ttk_valid {
+            format!("{:.1} ms", sum.median_ttk_ms)
+        } else {
+            "—".to_string()
+        };
+        let p90_head = if ttk_valid {
+            format!("{:.1} ms", sum.p90_ttk_ms)
+        } else {
+            "—".to_string()
+        };
+        let ttk_note = if ttk_valid {
+            "全局平均击杀耗时"
+        } else {
+            "本局 0 击杀 · 无 TTK 样本"
+        };
+        render_kpi_card(&mut cols[1], "Avg TTK", &avg_head, ttk_note, palette::GREEN);
         render_kpi_card(
             &mut cols[2],
             "Median TTK",
-            &format!("{:.1} ms", sum.median_ttk_ms),
-            "中位击杀耗时 (P50)",
+            &med_head,
+            if ttk_valid { "中位击杀耗时 (P50)" } else { "无击杀样本" },
             palette::VIOLET,
         );
         render_kpi_card(
             &mut cols[3],
             "P90 TTK",
-            &format!("{:.1} ms", sum.p90_ttk_ms),
-            "长尾 90 分位耗时",
+            &p90_head,
+            if ttk_valid { "长尾 90 分位耗时" } else { "无击杀样本" },
             palette::AMBER,
         );
     });
@@ -2879,6 +3119,8 @@ struct TimelineInspectorTab {
     y_axis: TimelineYAxis,
     filter: ShotFilter,
     sort: ShotSort,
+    time_window_sec: [f32; 2],
+    decimate_waveform: bool,
 }
 
 impl Default for TimelineInspectorTab {
@@ -2887,6 +3129,8 @@ impl Default for TimelineInspectorTab {
             y_axis: TimelineYAxis::TotalTimeMs,
             filter: ShotFilter::All,
             sort: ShotSort::ByIdAsc,
+            time_window_sec: [0.0, 60.0],
+            decimate_waveform: true,
         }
     }
 }
@@ -2902,7 +3146,7 @@ impl TelemetryTab for TimelineInspectorTab {
         report: &AiCoachSessionReport,
         ctx_state: &mut TabSharedContext<'_>,
     ) {
-        // 上半部：局内 60 秒逐发时序图
+        // 上半部：局内 60 秒逐发时序图（支持时间区间缩放与大体积 Tracking 会话自适应抽稀）
         render_section_card(ui, "局内逐发时序波形图 (Shot-by-Shot Timeline)", |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("纵轴指标:").size(12.0).color(palette::TEXT_SECONDARY));
@@ -2914,6 +3158,44 @@ impl TelemetryTab for TimelineInspectorTab {
                     TimelineYAxis::FlickAngleDeg,
                 ] {
                     ui.selectable_value(&mut self.y_axis, mode, mode.label());
+                }
+                if report.shot_events.len() > 800 {
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut self.decimate_waveform, "大样本包络抽稀渲染");
+                }
+            });
+            ui.add_space(4.0);
+            let max_dur = (report.session_meta.duration_sec as f32).max(10.0);
+            if self.time_window_sec[1] > max_dur + 5.0 || self.time_window_sec[1] <= self.time_window_sec[0] {
+                self.time_window_sec = [0.0, max_dur];
+            }
+            let start_t = self.time_window_sec[0];
+            let end_min = (start_t + 1.0).min(max_dur);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("时间轴缩放窗口 (s):").size(11.5).color(palette::TEXT_SECONDARY));
+                ui.add(
+                    egui::Slider::new(&mut self.time_window_sec[0], 0.0..=(max_dur - 2.0).max(1.0))
+                        .text("起点")
+                        .fixed_decimals(1),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.time_window_sec[1], end_min..=max_dur)
+                        .text("终点")
+                        .fixed_decimals(1),
+                );
+                if ui.small_button("全时段").clicked() {
+                    self.time_window_sec = [0.0, max_dur];
+                }
+                if max_dur >= 60.0 {
+                    if ui.small_button("前20s").clicked() {
+                        self.time_window_sec = [0.0, 20.0];
+                    }
+                    if ui.small_button("中20s").clicked() {
+                        self.time_window_sec = [20.0, 40.0];
+                    }
+                    if ui.small_button("后20s").clicked() {
+                        self.time_window_sec = [40.0, max_dur];
+                    }
                 }
             });
             ui.add_space(6.0);
@@ -3013,7 +3295,7 @@ impl TelemetryTab for TimelineInspectorTab {
                             }
                             ui.end_row();
 
-                            for shot in rows {
+                            for shot in rows.iter().copied().take(600) {
                                 let is_sel = *ctx_state.selected_shot_id == Some(shot.shot_id);
                                 let total_ms = shot.ttfm_ms
                                     + shot.primary_flick_ms
@@ -3129,7 +3411,7 @@ impl TimelineInspectorTab {
             return;
         }
 
-        let x_max = (report.session_meta.duration_sec as f32)
+        let full_dur = (report.session_meta.duration_sec as f32)
             .max(
                 report
                     .shot_events
@@ -3138,10 +3420,21 @@ impl TimelineInspectorTab {
                     .fold(10.0_f32, f32::max),
             )
             .max(1.0);
-        let x_min = 0.0_f32;
+        let x_min = self.time_window_sec[0].clamp(0.0, full_dur - 0.5);
+        let x_max = self.time_window_sec[1].clamp(x_min + 0.5, full_dur);
 
-        let mut y_max = report
+        // 仅收集当前时间窗口且符合筛选条件的事件
+        let mut window_shots: Vec<&ShotEventRecord> = report
             .shot_events
+            .iter()
+            .filter(|s| {
+                let ts = (s.t_ms / 1000.0) as f32;
+                ts >= x_min && ts <= x_max && self.filter.matches(s)
+            })
+            .collect();
+        window_shots.sort_by(|a, b| a.t_ms.total_cmp(&b.t_ms));
+
+        let mut y_max = window_shots
             .iter()
             .map(|s| self.y_axis.extract(s))
             .fold(0.5_f32, f32::max)
@@ -3171,9 +3464,28 @@ impl TimelineInspectorTab {
             self.y_axis.label(),
         );
 
+        // 静态点射场景（TTFS 逐发接近 0）自动提示：避免 0ms 波形被误读为数据丢失
+        if matches!(self.y_axis, TimelineYAxis::TotalTimeMs) && !window_shots.is_empty() {
+            let mut totals: Vec<f32> = window_shots.iter().map(|s| self.y_axis.extract(s)).collect();
+            totals.sort_by(|a, b| a.total_cmp(b));
+            let med = totals[totals.len() / 2];
+            if med < 5.0 {
+                painter.text(
+                    Pos2::new(plot_rect.min.x + 8.0, plot_rect.min.y + 6.0),
+                    Align2::LEFT_TOP,
+                    format!(
+                        "静态点射：逐发四段耗时中位 {:.1} ms（≈0）· 建议切换 r_norm / 拉枪幅度纵轴",
+                        med
+                    ),
+                    FontId::proportional(10.0),
+                    palette::TEXT_MUTED,
+                );
+            }
+        }
+
         // 阈值参考线
         if let Some((ref_v, ref_lbl, ref_col)) = self.y_axis.reference_line() {
-            let y_ref = to_screen(0.0, ref_v).y;
+            let y_ref = to_screen(x_min, ref_v).y;
             draw_dashed_line(
                 &painter,
                 Pos2::new(plot_rect.min.x, y_ref),
@@ -3191,12 +3503,20 @@ impl TimelineInspectorTab {
             );
         }
 
-        // 波形连线
-        let mut sorted_shots: Vec<&ShotEventRecord> = report.shot_events.iter().collect();
-        sorted_shots.sort_by(|a, b| a.t_ms.total_cmp(&b.t_ms));
+        // 大体积 Tracking 会话（如 Whisphere 3003 条、SmoothBot 4788 条）自适应抽稀预算
+        let n_win = window_shots.len();
+        let stride = if self.decimate_waveform && n_win > 600 {
+            (n_win / 500).max(1)
+        } else {
+            1
+        };
 
         let mut prev_pt: Option<Pos2> = None;
-        for shot in &sorted_shots {
+        for (idx, shot) in window_shots.iter().enumerate() {
+            let is_sel = *ctx_state.selected_shot_id == Some(shot.shot_id);
+            if stride > 1 && idx % stride != 0 && !is_sel {
+                continue;
+            }
             let pt = to_screen((shot.t_ms / 1000.0) as f32, self.y_axis.extract(shot));
             if let Some(pp) = prev_pt {
                 painter.line_segment(
@@ -3212,9 +3532,12 @@ impl TimelineInspectorTab {
         let mut hovered_shot: Option<&ShotEventRecord> = None;
         let mut best_dist = 10.0_f32;
 
-        for shot in &sorted_shots {
-            let pt = to_screen((shot.t_ms / 1000.0) as f32, self.y_axis.extract(shot));
+        for (idx, shot) in window_shots.iter().enumerate() {
             let is_sel = *ctx_state.selected_shot_id == Some(shot.shot_id);
+            if stride > 1 && idx % stride != 0 && !is_sel {
+                continue;
+            }
+            let pt = to_screen((shot.t_ms / 1000.0) as f32, self.y_axis.extract(shot));
             let col = if shot.is_hit {
                 palette::GREEN
             } else {
@@ -3252,8 +3575,21 @@ impl TimelineInspectorTab {
 // Tab 6: 同场景跨局历史进化走势 (Cross-Session Progression)
 // ============================================================================
 
-#[derive(Default)]
-struct ProgressionTab;
+struct ProgressionTab {
+    exclude_synthetic_and_empty: bool,
+    include_backfill_sessions: bool,
+    max_history_runs: usize,
+}
+
+impl Default for ProgressionTab {
+    fn default() -> Self {
+        Self {
+            exclude_synthetic_and_empty: true,
+            include_backfill_sessions: true,
+            max_history_runs: 20,
+        }
+    }
+}
 
 impl TelemetryTab for ProgressionTab {
     fn name(&self) -> &'static str {
@@ -3267,15 +3603,65 @@ impl TelemetryTab for ProgressionTab {
         ctx_state: &mut TabSharedContext<'_>,
     ) {
         let scenario = &report.session_meta.scenario_name;
+        let base_scenario = scenario.replace("(Live Capture)", "").trim().to_string();
 
-        // 筛选同场景最近最多 20 局，按时间正序排列（旧 -> 新）
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut self.exclude_synthetic_and_empty,
+                "排除 0 发空局与合成演示数据 (live_telemetry_verify / a8f9d2c1e4b5)",
+            );
+            ui.checkbox(
+                &mut self.include_backfill_sessions,
+                "包含 RawInput 历史回填会话",
+            );
+            ui.add_space(8.0);
+            ui.label(RichText::new("窗口局数:").size(11.5).color(palette::TEXT_SECONDARY));
+            for n in [10usize, 20, 35, 50] {
+                if ui
+                    .selectable_label(self.max_history_runs == n, format!("近{}局", n))
+                    .clicked()
+                {
+                    self.max_history_runs = n;
+                }
+            }
+        });
+        ui.add_space(6.0);
+
+        // 筛选同场景对局（ctx_state.all_sessions 已按 epoch_ms 降序，取最近 N 局后按 epoch_ms 升序排列）
         let mut matched: Vec<&SessionSummaryEntry> = ctx_state
             .all_sessions
             .iter()
-            .filter(|s| s.scenario_name == *scenario)
-            .take(20)
+            .filter(|s| {
+                let s_clean = s.scenario_name.replace("(Live Capture)", "");
+                let same_scen = s.scenario_name == *scenario
+                    || (!base_scenario.is_empty() && s_clean.trim().eq_ignore_ascii_case(&base_scenario));
+                if !same_scen {
+                    return false;
+                }
+                // 若当前选中的就是该文件，始终保留以便在图中高亮定位
+                let is_cur = ctx_state
+                    .current_session_path
+                    .map(|p| p == s.path.as_path())
+                    .unwrap_or(false);
+                if is_cur {
+                    return true;
+                }
+                if self.exclude_synthetic_and_empty && (s.is_synthetic || s.is_empty_run) {
+                    return false;
+                }
+                if !self.include_backfill_sessions && s.is_backfill {
+                    return false;
+                }
+                true
+            })
+            .take(self.max_history_runs)
             .collect();
-        matched.reverse();
+        matched.sort_by(|a, b| {
+            a.epoch_ms
+                .cmp(&b.epoch_ms)
+                .then_with(|| a.modified_epoch_secs.cmp(&b.modified_epoch_secs))
+                .then_with(|| a.file_name.cmp(&b.file_name))
+        });
 
         if matched.is_empty() {
             render_section_card(ui, "同场景跨局历史进化走势", |ui| {
@@ -3294,25 +3680,35 @@ impl TelemetryTab for ProgressionTab {
         });
 
         // 顶部：本局 vs 同场景历史均值 vs 历史最佳 (PB) 对比表
+        // 均值 / PB 必须排除当前局自身，否则「较均值变化」会被本局稀释
+        let mut history_excl: Vec<&SessionSummaryEntry> = matched
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != current_idx)
+            .map(|(_, s)| *s)
+            .collect();
+        if history_excl.is_empty() {
+            history_excl = matched.clone();
+        }
         render_section_card(
             ui,
             &format!(
-                "本局 vs 同场景历史均值 vs 历史最佳 (PB)  —  {} (近 {} 局)",
+                "本局 vs 同场景历史均值 (不含本局) vs 历史最佳 (PB)  —  {} (历史 {} 局)",
                 scenario,
-                matched.len()
+                history_excl.len()
             ),
             |ui| {
-                draw_progression_comparison_table(ui, report, &matched);
+                draw_progression_comparison_table(ui, report, &history_excl);
             },
         );
 
         ui.add_space(10.0);
 
-        // 下方：4 张跨局进化折线图（2x2）
+        // 下方：4 张跨局进化折线图（2x2），横轴使用标准化后的 MM-DD HH:MM 时间标签
         let labels: Vec<String> = matched
             .iter()
             .enumerate()
-            .map(|(i, s)| format!("#{} {}", i + 1, short_mm_dd(&s.date_label)))
+            .map(|(i, s)| format!("#{} {}", i + 1, short_mm_dd_hh_mm(&s.date_label)))
             .collect();
 
         let scores: Vec<f32> = matched.iter().map(|s| s.official_score).collect();
@@ -3373,6 +3769,16 @@ impl TelemetryTab for ProgressionTab {
                 ) {
                     clicked_idx = Some(i);
                 }
+                if matched
+                    .iter()
+                    .any(|s| !ttk_sample_valid(s.avg_ttk_ms, s.kills_total))
+                {
+                    ui.label(
+                        RichText::new("※ 0 ms 点 = 该局 0 击杀（无 TTK 样本），不代表 0ms 击杀")
+                            .size(10.0)
+                            .color(palette::TEXT_MUTED),
+                    );
+                }
             });
             render_section_card(
                 &mut cols[1],
@@ -3421,11 +3827,14 @@ fn draw_progression_comparison_table(
         .map(|s| s.accuracy_pct)
         .fold(f32::NEG_INFINITY, f32::max);
 
-    let avg_ttk = history.iter().map(|s| s.avg_ttk_ms).sum::<f32>() / n;
-    let pb_ttk = history
-        .iter()
-        .map(|s| s.avg_ttk_ms)
-        .fold(f32::INFINITY, f32::min);
+    // TTK 仅统计含击杀样本的对局：0 击杀局（avg_ttk_ms == 0.0）不得计入均值 / PB
+    let ttk_hist = history_ttk_values(history);
+    let avg_ttk = if ttk_hist.is_empty() {
+        f32::NAN
+    } else {
+        ttk_hist.iter().sum::<f32>() / ttk_hist.len() as f32
+    };
+    let pb_ttk = ttk_hist.iter().copied().fold(f32::INFINITY, f32::min);
 
     let avg_over = history.iter().map(|s| s.overshoot_pct).sum::<f32>() / n;
     let pb_over = history
@@ -3465,15 +3874,28 @@ fn draw_progression_comparison_table(
     let cur_ldlj = report.smoothness_and_mechanics.log_dimensionless_jerk_avg;
     let cur_eff = report.target_switching.avg_path_efficiency_ratio * 100.0;
 
-    // (指标名, 本局, 均值, PB, 单位, 越高越好)
-    let rows: [(&str, f32, f32, f32, &str, bool); 7] = [
-        ("Official Score", cur_score, avg_score, pb_score, "", true),
-        ("Accuracy", cur_acc, avg_acc, pb_acc, "%", true),
-        ("Avg TTK", cur_ttk, avg_ttk, pb_ttk, " ms", false),
-        ("Overshoot", cur_over, avg_over, pb_over, "%", false),
-        ("On-Target Initial", cur_ont, avg_ont, pb_ont, "%", true),
-        ("LDLJ (平滑度)", cur_ldlj, avg_ldlj, pb_ldlj, "", true),
-        ("Path Efficiency", cur_eff, avg_eff, pb_eff, "%", true),
+    let cur_ttk_ok = ttk_sample_valid(
+        report.overall_summary.avg_ttk_ms,
+        report.overall_summary.kills_total,
+    );
+
+    // (指标名, 本局, 均值, PB, 单位, 越高越好, 是否有有效样本)
+    let rows: [(&str, f32, f32, f32, &str, bool, bool); 7] = [
+        ("Official Score", cur_score, avg_score, pb_score, "", true, true),
+        ("Accuracy", cur_acc, avg_acc, pb_acc, "%", true, true),
+        (
+            "Avg TTK",
+            cur_ttk,
+            avg_ttk,
+            pb_ttk,
+            " ms",
+            false,
+            cur_ttk_ok && !ttk_hist.is_empty(),
+        ),
+        ("Overshoot", cur_over, avg_over, pb_over, "%", false, true),
+        ("On-Target Initial", cur_ont, avg_ont, pb_ont, "%", true, true),
+        ("LDLJ (平滑度)", cur_ldlj, avg_ldlj, pb_ldlj, "", true, true),
+        ("Path Efficiency", cur_eff, avg_eff, pb_eff, "%", true, true),
     ];
 
     egui::Grid::new("progression_pb_table")
@@ -3485,7 +3907,17 @@ fn draw_progression_comparison_table(
             }
             ui.end_row();
 
-            for (name, cur, avg, pb, unit, higher_is_better) in rows {
+            for (name, cur, avg, pb, unit, higher_is_better, available) in rows {
+                if !available {
+                    // 无有效击杀样本：全部显示「—」，既不参与均值，也不参与 PB 判定
+                    ui.label(RichText::new(name).strong().color(palette::TEXT_PRIMARY));
+                    ui.label(RichText::new("—").strong().color(palette::TEXT_MUTED));
+                    ui.label(RichText::new("—（0 击杀局不计入）").color(palette::TEXT_MUTED));
+                    ui.label(RichText::new("—").color(palette::TEXT_MUTED));
+                    ui.label(RichText::new("—").strong().color(palette::TEXT_MUTED));
+                    ui.end_row();
+                    continue;
+                }
                 let delta = cur - avg;
                 let improved = if higher_is_better {
                     delta >= 0.0
@@ -3528,6 +3960,23 @@ fn draw_progression_comparison_table(
                 ui.end_row();
             }
         });
+
+        if history
+            .iter()
+            .any(|s| !ttk_sample_valid(s.avg_ttk_ms, s.kills_total))
+        {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "TTK 有效样本：本局 {}，历史 {}/{} 局；0 击杀局不计入均值与 PB。",
+                    if cur_ttk_ok { "有效" } else { "无（0 击杀）" },
+                    ttk_hist.len(),
+                    history.len()
+                ))
+                .size(10.5)
+                .color(palette::TEXT_MUTED),
+            );
+        }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3690,7 +4139,11 @@ fn draw_progression_chart(
                 "Score: {:.1}  |  Kills: {}  |  Acc: {:.1}%",
                 s.official_score, s.kills_total, s.accuracy_pct
             ));
-            ui.label(format!("Avg TTK: {:.1} ms", s.avg_ttk_ms));
+            ui.label(if ttk_sample_valid(s.avg_ttk_ms, s.kills_total) {
+                format!("Avg TTK: {:.1} ms", s.avg_ttk_ms)
+            } else {
+                "Avg TTK: —（0 击杀无样本）".to_string()
+            });
             ui.label(format!(
                 "一步到位: {:.1}%  |  过冲: {:.1}%",
                 s.on_target_initial_pct, s.overshoot_pct
@@ -4157,6 +4610,169 @@ fn is_json_file(path: &Path) -> bool {
             .unwrap_or(false)
 }
 
+/// 判定坐标系是否为 RawInput 离线历史回填（无 3D 靶点坐标，u/v/r 全 0）
+pub fn is_backfill_coordinate_system(coord: &str) -> bool {
+    coord.trim() == "backfilled_rawinput_only_no_3d_target_pos"
+}
+
+/// 判定坐标系是否为有效的 3D 靶面归一化坐标系（兼容实机 `view_aligned_target_plane_normalized_uv` 与规范 `target_centric_normalized_radius_1`）
+pub fn is_valid_3d_coordinate_system(coord: &str) -> bool {
+    let c = coord.trim();
+    c == "view_aligned_target_plane_normalized_uv" || c == "target_centric_normalized_radius_1"
+}
+
+/// 判定 `scenario_hash` 是否为合成或 2s 捕获测试会话
+pub fn is_synthetic_scenario_hash(hash: &str) -> bool {
+    let h = hash.trim();
+    h == "live_telemetry_verify" || h == "a8f9d2c1e4b5"
+}
+
+/// 判定 TTK 是否具备有效击杀样本：无击杀或统计耗时 ≤ 0 时视为缺失样本。
+///
+/// 静态点射场景（如 `VT Controlsphere`）整局 0 击杀，`avg_ttk_ms` 恒为 0.0；
+/// 该值表示「无样本」而非「0ms 击杀」，跨局均值与 PB 比较必须将其剔除。
+fn ttk_sample_valid(avg_ttk_ms: f32, kills_total: u32) -> bool {
+    kills_total > 0 && avg_ttk_ms > 0.0
+}
+
+/// 从历史列表中提取具备有效击杀样本的 TTK 序列（用于均值 / PB / 走势图）
+fn history_ttk_values(history: &[&SessionSummaryEntry]) -> Vec<f32> {
+    history
+        .iter()
+        .filter(|s| ttk_sample_valid(s.avg_ttk_ms, s.kills_total))
+        .map(|s| s.avg_ttk_ms)
+        .collect()
+}
+
+/// 判定当前报告是否为连续光束武器 ~50Hz 批量计数会话
+fn is_beam_batched_session(report: &AiCoachSessionReport) -> bool {
+    let ic = &report.session_meta.integrity_check;
+    let n_ev = report.shot_events.len() as u32;
+    report.tracking_analysis.applicable
+        && n_ev > 100
+        && ic.official_shots_fired > n_ev.saturating_mul(2)
+}
+
+/// 将混合格式的 `timestamp_utc` 解析为 Unix 毫秒时间戳（零外部 crate 依赖，纯算法实现）。
+///
+/// 兼容格式：
+/// 1. 旧数字毫秒字符串（如 `"1795372990000"`）或秒级数字字符串（`< 1e11`，自动 `× 1000`）；
+/// 2. 标准 ISO-8601 UTC 字符串（如 `"2026-11-22T18:43:10Z"`、`"2026-11-22T18:43:10.123+00:00"`）。
+pub fn parse_timestamp_utc_to_epoch_ms(ts: &str) -> Option<u64> {
+    let s = ts.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let core_digits = s.strip_suffix('Z').unwrap_or(s);
+    if !core_digits.is_empty() && core_digits.bytes().all(|b| b.is_ascii_digit()) {
+        let v: u64 = core_digits.parse().ok()?;
+        return Some(if v < 100_000_000_000 {
+            v.saturating_mul(1000)
+        } else {
+            v
+        });
+    }
+
+    // 解析 YYYY-MM-DD[T ]HH:MM:SS(.sss)(Z|+HH:MM|-HH:MM)
+    if s.len() < 16 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u64 = s[11..13].parse().ok()?;
+    let minute: u64 = s[14..16].parse().ok()?;
+    let second: u64 = if s.len() >= 19 && bytes[16] == b':' {
+        s[17..19].parse().ok()?
+    } else {
+        0
+    };
+
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let base_secs = (days as u64)
+        .saturating_mul(86400)
+        .saturating_add(hour * 3600 + minute * 60 + second);
+
+    // 解析可选毫秒小数与时区偏移
+    let mut frac_ms: u64 = 0;
+    let mut tz_offset_secs: i64 = 0;
+    if s.len() > 19 {
+        let tail = &s[19..];
+        let mut rest = tail;
+        if let Some(after_dot) = tail.strip_prefix('.') {
+            let d_len = after_dot
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let d_str = &after_dot[..d_len];
+            rest = &after_dot[d_len..];
+            if !d_str.is_empty() {
+                let mut ms_val: u64 = 0;
+                let mut weight: u64 = 100;
+                for b in d_str.bytes().take(3) {
+                    ms_val += ((b - b'0') as u64) * weight;
+                    weight /= 10;
+                }
+                frac_ms = ms_val;
+            }
+        }
+        let rest = rest.trim();
+        if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 6 {
+            let sign: i64 = if rest.starts_with('+') { 1 } else { -1 };
+            let tz_h: i64 = rest[1..3].parse().unwrap_or(0);
+            let tz_m: i64 = rest[4..6].parse().unwrap_or(0);
+            tz_offset_secs = sign * (tz_h * 3600 + tz_m * 60);
+        }
+    }
+
+    let utc_secs = (base_secs as i64).saturating_sub(tz_offset_secs).max(0) as u64;
+    Some(utc_secs.saturating_mul(1000).saturating_add(frac_ms))
+}
+
+/// Howard Hinnant `days_from_civil` 纯算法：计算 `YYYY-MM-DD` 距离 `1970-01-01` 的天数
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + (doe as i64) - 719468
+}
+
+/// 将 Unix 毫秒时间戳格式化为统一短日期时间标签 `"YYYY-MM-DD HH:MM"`（UTC）
+pub fn format_epoch_ms_short_utc(epoch_ms: u64) -> String {
+    let secs = epoch_ms / 1000;
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", year, m, d, hour, minute)
+}
+
 fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
     let raw = fs::read_to_string(path).ok()?;
     let hdr: LightReportHeader = serde_json::from_str(&raw).ok()?;
@@ -4189,14 +4805,35 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         .map(|sw| sw.avg_path_efficiency_ratio * 100.0)
         .unwrap_or(0.0);
 
-    let date_label = format_timestamp_short(&hdr.session_meta.timestamp_utc);
+    let epoch_ms = parse_timestamp_utc_to_epoch_ms(&hdr.session_meta.timestamp_utc)
+        .unwrap_or_else(|| modified_epoch_secs.saturating_mul(1000));
+    let date_label = if epoch_ms > 0 {
+        format_epoch_ms_short_utc(epoch_ms)
+    } else {
+        format_timestamp_short(&hdr.session_meta.timestamp_utc)
+    };
+
+    let coordinate_system = hdr
+        .accuracy_heatmap
+        .map(|hm| hm.coordinate_system)
+        .unwrap_or_default();
+    let is_backfill = is_backfill_coordinate_system(&coordinate_system);
+    let is_synthetic = is_synthetic_scenario_hash(&hdr.session_meta.scenario_hash);
+    let is_empty_run = hdr.session_meta.integrity_check.official_shots_fired == 0
+        && hdr.session_meta.integrity_check.telemetry_shots_fired == 0;
 
     Some(SessionSummaryEntry {
         path: path.to_path_buf(),
         file_name,
         scenario_name: hdr.session_meta.scenario_name,
+        scenario_hash: hdr.session_meta.scenario_hash,
         timestamp_utc: hdr.session_meta.timestamp_utc,
+        epoch_ms,
         date_label,
+        coordinate_system,
+        is_backfill,
+        is_synthetic,
+        is_empty_run,
         official_score: hdr.session_meta.integrity_check.official_score,
         accuracy_pct: hdr.overall_summary.accuracy_pct,
         kills_total: hdr.overall_summary.kills_total,
@@ -4219,14 +4856,19 @@ fn matches_query(entry: &SessionSummaryEntry, query_lower: &str) -> bool {
 }
 
 fn format_timestamp_short(ts: &str) -> String {
-    // 将 "2026-11-21T14:32:05Z" 规整为 "2026-11-21 14:32"
+    // 兼容旧毫秒数字串 ("1795372990000") 与新 ISO-8601 ("2026-11-22T18:43:10Z")，统一输出 "YYYY-MM-DD HH:MM"
+    if let Some(ms) = parse_timestamp_utc_to_epoch_ms(ts) {
+        return format_epoch_ms_short_utc(ms);
+    }
     let cleaned = ts.replace('T', " ");
     cleaned.chars().take(16).collect()
 }
 
-fn short_mm_dd(date_label: &str) -> String {
+fn short_mm_dd_hh_mm(date_label: &str) -> String {
     let chars: Vec<char> = date_label.chars().collect();
-    if chars.len() >= 10 {
+    if chars.len() >= 16 {
+        chars[5..16].iter().collect()
+    } else if chars.len() >= 10 {
         chars[5..10].iter().collect()
     } else {
         date_label.to_string()
@@ -4244,7 +4886,9 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 }
 
 fn landing_type_color(landing_type: &str) -> Color32 {
-    if landing_type.eq_ignore_ascii_case("ON_TARGET_INITIAL") {
+    if landing_type.eq_ignore_ascii_case("ON_TARGET_INITIAL")
+        || landing_type.eq_ignore_ascii_case("ON_TARGET")
+    {
         palette::GREEN
     } else if landing_type.eq_ignore_ascii_case("OVERSHOOT") {
         palette::RED
@@ -4256,7 +4900,9 @@ fn landing_type_color(landing_type: &str) -> Color32 {
 }
 
 fn short_landing_label(landing_type: &str) -> &'static str {
-    if landing_type.eq_ignore_ascii_case("ON_TARGET_INITIAL") {
+    if landing_type.eq_ignore_ascii_case("ON_TARGET_INITIAL")
+        || landing_type.eq_ignore_ascii_case("ON_TARGET")
+    {
         "一步到位"
     } else if landing_type.eq_ignore_ascii_case("OVERSHOOT") {
         "过冲"
@@ -4265,6 +4911,29 @@ fn short_landing_label(landing_type: &str) -> &'static str {
     } else {
         "其他"
     }
+}
+
+fn render_backfill_warning_banner(ui: &mut egui::Ui, title: &str, desc: &str) {
+    egui::Frame::none()
+        .fill(Color32::from_rgb(48, 34, 16))
+        .stroke(Stroke::new(1.5, palette::AMBER))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(14.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!("⚠ {}", title))
+                    .size(13.5)
+                    .strong()
+                    .color(palette::AMBER),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(desc)
+                    .size(11.8)
+                    .color(palette::TEXT_PRIMARY),
+            );
+        });
 }
 
 fn direction_sector_unit_vec(sector: &str) -> Option<(f32, f32)> {
@@ -4313,6 +4982,12 @@ fn describe_offset_quadrant(u: f32, v: f32, threshold: f32) -> &'static str {
 
 fn build_spatial_diagnosis_text(report: &AiCoachSessionReport) -> String {
     let hm = &report.accuracy_heatmap;
+    if is_backfill_coordinate_system(&hm.coordinate_system) {
+        return "RawInput 离线回填会话无 3D 靶点空间坐标，质心与散点不可用；请查看反应漏斗、拉枪动力学与平滑度面板。".to_string();
+    }
+    if report.shot_events.is_empty() {
+        return "本局无开火落点记录 (0 发)。".to_string();
+    }
     let mc = &hm.miss_centroid;
     let hc = &hm.hit_centroid;
     let q = &hm.quadrant_distribution_pct;
@@ -4429,5 +5104,106 @@ fn configure_visuals_and_fonts(ctx: &egui::Context) {
             ctx.set_fonts(fonts);
             break;
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_mixed_timestamps_and_chronological_sort() {
+        // 1. 旧数字毫秒字符串（A 修复前导出，如 1wall_6targets_small_1795372743.json）
+        let ts_legacy_ms = "1795372990000";
+        let ms1 = parse_timestamp_utc_to_epoch_ms(ts_legacy_ms).expect("应解析旧毫秒数字串");
+        assert_eq!(ms1, 1_795_372_990_000);
+        assert_eq!(format_epoch_ms_short_utc(ms1), "2026-11-22 18:43");
+
+        // 2. 新 ISO-8601 UTC 字符串（A 修复后导出）
+        let ts_iso = "2026-11-22T18:43:10Z";
+        let ms2 = parse_timestamp_utc_to_epoch_ms(ts_iso).expect("应解析 ISO-8601 UTC");
+        assert_eq!(ms2, 1_795_372_990_000);
+
+        // 3. 回填会话 ISO-8601（2026-11-22T18:23:34Z，早于 18:43:10Z）
+        let ts_backfill = "2026-11-22T18:23:34Z";
+        let ms_bf = parse_timestamp_utc_to_epoch_ms(ts_backfill).expect("应解析回填 ISO");
+        assert!(
+            ms_bf < ms1,
+            "18:23:34Z ({}) 必须在 1795372990000 / 18:43:10Z ({}) 之前",
+            ms_bf,
+            ms1
+        );
+
+        // 4. 秒级数字兜底（< 1e11）
+        let ms_sec = parse_timestamp_utc_to_epoch_ms("1795372990").expect("应解析秒级数字串");
+        assert_eq!(ms_sec, 1_795_372_990_000);
+    }
+
+    #[test]
+    fn test_coordinate_system_and_synthetic_detection() {
+        assert!(is_valid_3d_coordinate_system(
+            "view_aligned_target_plane_normalized_uv"
+        ));
+        assert!(is_valid_3d_coordinate_system(
+            "target_centric_normalized_radius_1"
+        ));
+        assert!(!is_valid_3d_coordinate_system(
+            "backfilled_rawinput_only_no_3d_target_pos"
+        ));
+        assert!(is_backfill_coordinate_system(
+            "backfilled_rawinput_only_no_3d_target_pos"
+        ));
+        assert!(is_synthetic_scenario_hash("live_telemetry_verify"));
+        assert!(is_synthetic_scenario_hash("a8f9d2c1e4b5"));
+        assert!(!is_synthetic_scenario_hash(
+            "7378a811f430b6072d052a75896afb98"
+        ));
+    }
+
+    #[test]
+    fn test_ttk_sample_valid_rejects_zero_kill_runs() {
+        // 静态点射场景整局 0 击杀：即使历史值 250ms 也不得视为有效 TTK 样本
+        assert!(!ttk_sample_valid(0.0, 0));
+        assert!(!ttk_sample_valid(250.19, 0));
+        assert!(!ttk_sample_valid(0.0, 5));
+        // 正常击杀局
+        assert!(ttk_sample_valid(250.19, 5));
+        assert!(ttk_sample_valid(80.0, 3));
+    }
+
+    #[test]
+    fn test_history_ttk_values_skips_zero_samples() {
+        let mk = |ttk: f32, kills: u32| SessionSummaryEntry {
+            path: PathBuf::new(),
+            file_name: String::new(),
+            scenario_name: "VT Controlsphere Viscose Easier".to_string(),
+            scenario_hash: String::new(),
+            timestamp_utc: String::new(),
+            epoch_ms: 0,
+            date_label: String::new(),
+            coordinate_system: String::new(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            official_score: 0.0,
+            accuracy_pct: 0.0,
+            kills_total: kills,
+            avg_ttk_ms: ttk,
+            on_target_initial_pct: 0.0,
+            overshoot_pct: 0.0,
+            ldlj: 0.0,
+            path_eff_pct: 0.0,
+            modified_epoch_secs: 0,
+        };
+        let a = mk(250.19, 2);
+        let b = mk(0.0, 0);
+        let c = mk(80.0, 3);
+        let hist: Vec<&SessionSummaryEntry> = vec![&a, &b, &c];
+        // 0 击杀局（b）被剔除，仅保留 250.19 与 80.0
+        assert_eq!(history_ttk_values(&hist), vec![250.19, 80.0]);
+        let vals = history_ttk_values(&hist);
+        let avg = vals.iter().sum::<f32>() / vals.len() as f32;
+        assert!((avg - 165.095).abs() < 1e-3, "均值应为 165.095，实际 {}", avg);
+        let pb = vals.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!((pb - 80.0).abs() < 1e-6, "PB 应为 80.0，实际 {}", pb);
     }
 }
