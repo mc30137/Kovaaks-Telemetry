@@ -58,6 +58,7 @@ cargo test --test synthetic_replay_test
   1. 已跟踪部分：`git checkout stash@{n} -- <path>`
   2. 未跟踪部分在 stash 的第三父提交里：`git archive --format=tar stash@{n}^3 -o backup.tar`，再 `tar -xf backup.tar <path>` 精确解包。
 - **防范**：真实遥测数据（`output/sessions/**`）产生后应尽快提交归档；新源码文件尽早 `git add`；跨 Agent 交接或长时间任务前确认 `git status` 无未跟踪的重要文件，并留意当前分支是否被外部切走。
+- **多 worktree 并存的次生陷阱**：并行任务包各自使用独立 worktree（如 `D:\Agent Workspace\Kovaaks Telemetry-E`）时，各自的 `target/release/kovaaks-telemetry.exe` 会把会话写进**自己 worktree 的** `output/sessions/`。2026-11-24 实测：用户以为数据"丢了"，实际是新对局落在 `-E` worktree，而排查时只看主仓库目录。定位会话前先确认运行中的进程路径（`Get-Process kovaaks-telemetry | Select Path`）与对应 `output/sessions` 目录。
 
 ---
 
@@ -174,6 +175,13 @@ cargo test --test synthetic_replay_test
   - 光束转火 / 点射 → 隐藏反应漏斗、拉枪动力学、Fitts 散点、转火效率与「点击前 12ms 牵拉罗盘」，改为「点击口径不可用说明」+ 平滑度 + 局内疲劳；
   - 两者均保留「改为显示点击口径（仅诊断）」显式开关；会话元信息栏按口径显示「连续光束跟靶」/「光束逐 tick」徽章。
 - **实机复算（`output/sessions/2026-11-24/` 23 局）**：`SmoothBot` 6 / `VT Controlsphere` 1 / `Whisphere` 3 → 跟靶视图；`StaticSwitchingVox` 3 → 隐藏点击口径；`1wall 6targets` 3 / `Pasu Voltaic Reload` 3 / `eth Pasu Micro` 4 → 保持点击口径（漏斗 497–623 ms 属合理人类区间）。
+- **与任务包 E 的集成（重要）**：任务包 E 分支起，光束会话在**解算层**就整体抑制伪甩枪事件，导出的 `shot_events` 为**空数组**。若 GUI 仍以「事件数 ≥ 300」判定，会退回点击口径并渲染 `Total TTFS = 0.0 ms`、已分析拉枪总数 `0` 的空漏斗。为此新增兜底：
+  - `has_shot_events(report)`：区分「解算层抑制」与「本局没开火」；
+  - `has_smoothness_metrics(report)`：识别武器句柄未挂载导致的 LDLJ / Velocity CV 全 `0`，不再展示零值 KPI 卡；
+  - `is_continuous_beam_tracking` = `applicable && (光束逐 tick || 无逐发事件)`；
+  - 零事件时 Tab 3 / Tab 4 走「零事件说明卡」或跟靶同步动力学，元信息栏显示「解算层未产出逐发事件」徽章。
+  - **E 分支 7 局实测**（2026-11-24 22:03–22:12，位于 `D:\Agent Workspace\Kovaaks Telemetry-E\output\sessions\2026-11-24\`）：`Smoothbot Voltaic Easy` ×3 与 `StaticSwitchingVox` ×1 → 跟靶视图；`StaticSwitchingVox` ×1（`applicable=false`）与 `VT Pasu Novice S5` ×1 → 零事件说明卡；`VT Pasu Novice S5` ×1（正常）→ 点击口径。
+- **待任务包 E 排查的整局漏采**：`VT_Pasu_Novice_S5_1795529539.json` 官方 `121` 发 / `88` 杀，但 `telemetry_shots_fired = 0`、`shot_events` 为空、平滑度三项全 `0`——属武器句柄未挂载导致的整局漏采（**不是**光束抑制），应在任务包 E 的「开局挂载缺口」项下复核。
 - **门禁结果**：`cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector` 零警告；`cargo test` `26 passed; 0 failed`（19 单元 + 4 对账集成 + 3 合成轨迹）。`gui::app::tests` 4 项随拆分迁移后仍全部通过，新增 `test_beam_tick_and_continuous_tracking_view_switch` 覆盖「光束转火 beam_tick=true 但 tracking=false」与「真实点射两者均 false」。
 - **仍待完成**：真实桌面遍历 7 Tab × 全历史会话无 Panic，尚未由人工复核（Agent 禁止在隔离沙盒桌面拉起 GUI，见 1.5）。
 - **构建提示**：GUI 运行中时 `target/release/kovaaks-telemetry.exe` 被占用会导致链接失败（`os error 5`），可临时用 `CARGO_TARGET_DIR=target/gate-release` 完成门禁验证，不要为此杀掉用户正在使用的 GUI。
