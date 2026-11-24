@@ -180,5 +180,6 @@ cargo test exporter::ai_coach_schema -- --nocapture
    建议合并顺序：F（已在 main）→ E。
 3. 合并 E 后请同步 4.4 的文档，否则后续 Agent 会按旧契约理解 `IntegrityCheck`。
 4. 合并前建议先修 4.1，否则实机对账日志仍会持续输出错位告警，掩盖真实偏差。
-5. 本文档、`docs/task_e_gemini_round2.md` 与 `任务包E_附件三_帧窗配对源码合集.txt` 目前是**未跟踪文件**，
-   由主 Agent 决定是否随合并一起提交（建议单独一个 `docs:` 提交）。
+5. 本文档已随 `891efe6` 提交；后续 P0 配对修复的转交任务书见 `docs/task_h_frame_pairing_brief.md`
+   （编号 H：避免与既有「任务包 G＝AI Coach 外部仓库」冲突），源码合集 `任务包H_附件_帧窗配对源码合集.txt` 为**未跟踪的转发附件**，
+   转发完成后可直接删除（可随时由 git 内容重新生成）。
