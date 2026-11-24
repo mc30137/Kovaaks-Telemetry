@@ -2,7 +2,9 @@
 
 use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, QpcClock};
 use kovaaks_telemetry::collector::perf_watcher::{
-    format_epoch_ms_iso8601, pick_frames_for_perf, span_shots, stash_matches_perf, PerfWatcher,
+    format_epoch_ms_iso8601, insert_round_sorted, perf_end_epoch_ms, pick_frames_for_perf,
+    prune_expired_rounds, select_round_index_for_perf, span_shots, stash_matches_perf,
+    CompletedRoundFrames, CounterDropGuard, CounterDropOutcome, PerfWatcher,
 };
 use kovaaks_telemetry::collector::raw_input::{spawn_raw_input_thread, RawInputAccumulator};
 use kovaaks_telemetry::exporter::ai_coach_schema::analyze_session;
@@ -234,6 +236,12 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
 
                 let mut sampler = MemorySampler::new(globals, reg);
                 let daemon_start_ticks = sampler.clock.now_ticks();
+                // 墙钟锚点（任务包 H）：帧的 `timestamp_ms` 是「启动以来的单调毫秒」，
+                // 叠加该锚点即可换算为 Unix epoch 毫秒，供 `.perf` 与帧窗做时间轴配对。
+                let daemon_start_epoch_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
                 let mut last_perf_poll_ticks = daemon_start_ticks;
                 let mut last_ui_sync_ticks = daemon_start_ticks;
                 let mut last_activity_ticks: Option<i64> = None;
@@ -241,12 +249,13 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                 let mut prev_shots_fired: u32 = 0;
                 let mut prev_cam_rot: [f32; 3] = [0.0; 3];
                 let mut has_prev_rot = false;
-                // 暂存队列（任务包 A）：快速重开可能连续产生多个待对账回合，
-                // 用 FIFO 队列替代单一 Option，避免后一次计数器重置覆盖前一次暂存。
-                let mut pending_completed_frames: VecDeque<(
-                    i64,
-                    Vec<kovaaks_telemetry::types::WorldFrameSnapshot>,
-                )> = VecDeque::new();
+                // 暂存队列（任务包 A）：快速重开可能连续产生多个待对账回合，用队列替代单一 Option。
+                // 任务包 H：元素升级为「帧 + 墙钟时间窗 + 计数器跨度」的结构化候选，
+                // 使 `.perf` 到达时可按「时间邻近 + 开火数亲和度」择取，而不是盲目取队首。
+                let mut pending_completed_frames: VecDeque<CompletedRoundFrames> = VecDeque::new();
+                // 计数器回落确认状态机（任务包 H）：回落需持续 30ms 才判定为真实重置，
+                // 期间恢复则判定为单帧误读，避免把同一局切碎成数十帧的短窗。
+                let mut counter_drop_guard = CounterDropGuard::default();
                 let mut prev_bots_count = 0u8;
 
                 while proc.is_alive() {
@@ -264,29 +273,81 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                         cur_shots_fired = frame.shots_fired_total;
                         cur_shots_hit = frame.shots_hit_total;
 
-                        // If ShotsFired resets to 0 after shots were fired, stash prior buffer in case .perf is still flushing
-                        // 任务包 A：改为入队而非覆盖，保留连续快速重开的多个待对账回合。
-                        if frame.shots_fired_total < prev_shots_fired && prev_shots_fired > 0 {
-                            if !sampler.ring_buffer.is_empty() {
-                                let drained = sampler.ring_buffer.drain_to_vec();
+                        // 计数器回落可能是「真实的回合重置」，也可能是单帧误读抖动。
+                        // 任务包 H：交由 CounterDropGuard 判定——回落持续超过确认窗口才切分回合，
+                        // 期间恢复则判定为抖动并保持本回合完整（对应 4.6 的 45 帧短窗截断现象）。
+                        match counter_drop_guard.observe(
+                            frame.timestamp_ms,
+                            frame.shots_fired_total,
+                            prev_shots_fired,
+                        ) {
+                            CounterDropOutcome::Idle | CounterDropOutcome::Pending => {}
+                            CounterDropOutcome::Recovered { prev_value } => {
                                 reconcile_log(
                                     &data_root,
                                     &format!(
-                                        "计数器重置 {}→{}：暂存 {} 帧（队列长度 {}）",
-                                        prev_shots_fired,
-                                        frame.shots_fired_total,
-                                        drained.len(),
-                                        pending_completed_frames.len() + 1
+                                        "计数器抖动（疑似误读）：{}→{} 已恢复，忽略本次回落，不切分回合",
+                                        prev_value, frame.shots_fired_total
                                     ),
                                 );
-                                pending_completed_frames.push_back((now_ticks, drained));
-                                // 队列上限 3：超出时丢弃最旧暂存，防止无界增长
-                                while pending_completed_frames.len() > 3 {
-                                    pending_completed_frames.pop_front();
-                                    reconcile_log(&data_root, "暂存队列超过上限 3，丢弃最旧回合");
-                                }
                             }
-                            challenge_start_ticks = Some(now_ticks);
+                            CounterDropOutcome::Confirmed {
+                                reset_t_ms,
+                                prev_value,
+                            } => {
+                                // 回落持续超过确认窗口：判定为真实重置，切分并暂存上一回合
+                                if !sampler.ring_buffer.is_empty() {
+                                    let drained = sampler.ring_buffer.drain_to_vec();
+                                    // 只把「回落发生之前」的帧归入上一回合；回落之后已入 ring 的帧属于新回合，
+                                    // 按原顺序推回环形缓冲，避免新回合开局因确认窗口再丢 ~30ms 帧。
+                                    let (completed, next_round): (Vec<_>, Vec<_>) = drained
+                                        .into_iter()
+                                        .partition(|f| f.timestamp_ms <= reset_t_ms);
+                                    let next_round_len = next_round.len();
+                                    for f in next_round {
+                                        sampler.ring_buffer.push(f);
+                                    }
+                                    if !completed.is_empty() {
+                                        let candidate = CompletedRoundFrames::new(
+                                            now_ticks,
+                                            completed,
+                                            daemon_start_epoch_ms,
+                                        );
+                                        let candidate_frames = candidate.frames.len();
+                                        let candidate_span = candidate.counter_fired_span;
+                                        reconcile_log(
+                                            &data_root,
+                                            &format!(
+                                                "计数器重置 {}→{}：暂存 {} 帧 / 新回合回填 {} 帧（span={}，队列长度 {}）",
+                                                prev_value,
+                                                frame.shots_fired_total,
+                                                candidate_frames,
+                                                next_round_len,
+                                                candidate_span,
+                                                pending_completed_frames.len() + 1
+                                            ),
+                                        );
+                                        insert_round_sorted(
+                                            &mut pending_completed_frames,
+                                            candidate,
+                                        );
+                                        // 队列上限 3：超出时丢弃窗口最早的暂存，防止无界增长
+                                        while pending_completed_frames.len() > 3 {
+                                            pending_completed_frames.pop_front();
+                                            reconcile_log(&data_root, "暂存队列超过上限 3，丢弃最旧回合");
+                                        }
+                                    } else {
+                                        reconcile_log(
+                                            &data_root,
+                                            &format!(
+                                                "计数器重置 {}→{}：无有效帧可暂存（回填新回合 {} 帧）",
+                                                prev_value, frame.shots_fired_total, next_round_len
+                                            ),
+                                        );
+                                    }
+                                }
+                                challenge_start_ticks = Some(now_ticks);
+                            }
                         }
 
                         // Bot 断流/恢复诊断（瓶颈 1 根因排查）：遥测帧仅在 active_bots_count>0
@@ -378,10 +439,65 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                 ),
                             );
 
-                            // FIFO 配对：每个 perf 消费一个最旧暂存（若存在）。
-                            let stash_opt = pending_completed_frames.pop_front();
-                            let mut frames = if let Some((stashed_ticks, stashed)) = stash_opt {
-                                let age_ms = sampler.clock.ticks_to_ms(now_ticks - stashed_ticks);
+                            // 任务包 H：先淘汰过期候选，再按「时间窗邻近 + 开火数亲和度」择取本 perf 的帧窗，
+                            // 不再盲目消费队首——后者一旦遇到废局（中途退出、未生成 .perf），
+                            // 会让此后每次配对整体错位一轮。
+                            let now_epoch_ms = daemon_start_epoch_ms
+                                .saturating_add(mono_ms.max(0.0) as u64);
+                            let pruned =
+                                prune_expired_rounds(&mut pending_completed_frames, now_epoch_ms);
+                            if pruned > 0 {
+                                reconcile_log(
+                                    &data_root,
+                                    &format!(
+                                        "暂存队列淘汰过期回合 {} 个（剩余 {}）",
+                                        pruned,
+                                        pending_completed_frames.len()
+                                    ),
+                                );
+                            }
+                            let perf_end = perf_end_epoch_ms(&perf_summary);
+                            let selected_idx = {
+                                let candidates = pending_completed_frames.make_contiguous();
+                                select_round_index_for_perf(
+                                    candidates,
+                                    perf_summary.official_shots_fired,
+                                    perf_end,
+                                    now_epoch_ms,
+                                )
+                            };
+                            if !pending_completed_frames.is_empty() {
+                                let spans: Vec<String> = pending_completed_frames
+                                    .iter()
+                                    .map(|c| format!("span={}", c.counter_fired_span))
+                                    .collect();
+                                let chosen = match selected_idx {
+                                    Some(i) => format!(
+                                        "第 {} 个候选（span={}）",
+                                        i + 1,
+                                        pending_completed_frames[i].counter_fired_span
+                                    ),
+                                    None => "无（改用 ring）".to_string(),
+                                };
+                                reconcile_log(
+                                    &data_root,
+                                    &format!(
+                                        "帧窗配对：候选 {} 个（{}，官方 {}）→ 选择 {}",
+                                        pending_completed_frames.len(),
+                                        spans.join(" / "),
+                                        perf_summary.official_shots_fired,
+                                        chosen
+                                    ),
+                                );
+                            }
+
+                            let selected =
+                                selected_idx.and_then(|i| pending_completed_frames.remove(i));
+                            let mut frames = if let Some(candidate) = selected {
+                                let age_ms =
+                                    sampler.clock.ticks_to_ms(now_ticks - candidate.queued_ticks);
+                                let queued_ticks = candidate.queued_ticks;
+                                let stashed = candidate.frames;
                                 if stash_matches_perf(
                                     &stashed,
                                     age_ms,
@@ -409,16 +525,52 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                     for f in pick.ring_leftover {
                                         sampler.ring_buffer.push(f);
                                     }
-                                    reconcile_log(
-                                        &data_root,
-                                        &format!(
-                                            "帧窗决策：{}（导出 {} 帧，span={}，官方 {}）",
-                                            pick.reason,
-                                            pick.frames.len(),
-                                            span_shots(&pick.frames),
-                                            perf_summary.official_shots_fired
-                                        ),
-                                    );
+                                    // 未采用的本候选回填队列，等待后续到达的 .perf 配对
+                                    match pick.unused_stash {
+                                        Some(unused) if !unused.is_empty() => {
+                                            let refill = CompletedRoundFrames::new(
+                                                queued_ticks,
+                                                unused,
+                                                daemon_start_epoch_ms,
+                                            );
+                                            let refill_span = refill.counter_fired_span;
+                                            insert_round_sorted(
+                                                &mut pending_completed_frames,
+                                                refill,
+                                            );
+                                            // 回填同样受队列上限约束，防止无限增长
+                                            while pending_completed_frames.len() > 3 {
+                                                pending_completed_frames.pop_front();
+                                                reconcile_log(
+                                                    &data_root,
+                                                    "暂存队列超过上限 3，丢弃最旧回合",
+                                                );
+                                            }
+                                            reconcile_log(
+                                                &data_root,
+                                                &format!(
+                                                    "帧窗决策：{}，候选 span={} 回填队列（导出 {} 帧，span={}，官方 {}）",
+                                                    pick.reason,
+                                                    refill_span,
+                                                    pick.frames.len(),
+                                                    span_shots(&pick.frames),
+                                                    perf_summary.official_shots_fired
+                                                ),
+                                            );
+                                        }
+                                        _ => {
+                                            reconcile_log(
+                                                &data_root,
+                                                &format!(
+                                                    "帧窗决策：{}（导出 {} 帧，span={}，官方 {}）",
+                                                    pick.reason,
+                                                    pick.frames.len(),
+                                                    span_shots(&pick.frames),
+                                                    perf_summary.official_shots_fired
+                                                ),
+                                            );
+                                        }
+                                    }
                                     pick.frames
                                 }
                             } else {
