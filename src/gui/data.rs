@@ -496,10 +496,33 @@ pub(crate) fn is_beam_tick_session(report: &AiCoachSessionReport) -> bool {
     totals[totals.len() / 2] < 35.0
 }
 
+/// 解算层是否产出了逐发点击事件。
+///
+/// 任务包 E 起，连续光束跟靶会话在**解算层**就不再产出伪甩枪事件（`shot_events` 为空数组），
+/// 因此 GUI 不能把「事件数为 0」等同于「本局没开火」并退回点击口径渲染一张全零反应漏斗。
+/// 该判定用于把这类会话引导到跟靶 / 平滑度口径，或给出明确的成因说明。
+pub(crate) fn has_shot_events(report: &AiCoachSessionReport) -> bool {
+    !report.shot_events.is_empty()
+}
+
+/// 平滑度指标是否可用。
+///
+/// 武器 / Bot 句柄未挂载或对局过短时，解算层会把 `log_dimensionless_jerk_avg` 与
+/// `velocity_cv_steady` 留为 `0.0`；此时展示三张全零 KPI 卡反而误导，应直接隐藏。
+pub(crate) fn has_smoothness_metrics(report: &AiCoachSessionReport) -> bool {
+    let sm = &report.smoothness_and_mechanics;
+    sm.log_dimensionless_jerk_avg != 0.0 || sm.velocity_cv_steady != 0.0
+}
+
 /// 判定会话是否为「连续光束跟靶」会话（Tab 3 / Tab 4 需切换为跟靶同步动力学视图）。
 ///
-/// = [`is_beam_tick_session`]（光束逐 tick）+ `tracking_analysis.applicable`（存在持续跟靶段）。
-/// 光束转火 / 点射场景只满足前者，需要隐藏点击口径但无法展示跟靶同步动力学。
+/// 成立条件：`tracking_analysis.applicable`（存在持续跟靶段）且满足下列任一：
+/// - [`is_beam_tick_session`]：光束逐 tick 会话；
+/// - [`has_shot_events`] 为假：任务包 E 起，光束跟靶会话在解算层整体抑制伪甩枪事件，
+///   `shot_events` 为空数组，此时逐 tick 判据必然失效，但仍应展示跟靶同步动力学。
+///
+/// 真实点击式跟靶（事件数虽少但 `is_beam_tick_session == false` 且有事件）不会命中，
+/// 仍走点击口径。
 pub(crate) fn is_continuous_beam_tracking(report: &AiCoachSessionReport) -> bool {
-    report.tracking_analysis.applicable && is_beam_tick_session(report)
+    report.tracking_analysis.applicable && (is_beam_tick_session(report) || !has_shot_events(report))
 }

@@ -839,3 +839,41 @@ pub(crate) fn draw_smoothness_summary(ui: &mut egui::Ui, report: &AiCoachSession
         );
     });
 }
+
+/// 解算层未产出逐发点击事件时的说明卡（Tab 3 / Tab 4 共用）。
+///
+/// 两种常见成因需要向用户讲清楚，否则「0 发」会被误读为脱靶或导出失败：
+/// 1. 任务包 E 起，连续光束跟靶会话在解算层整体抑制伪甩枪事件，`shot_events` 为空数组；
+/// 2. 本局武器 / Bot 句柄未挂载或对局过短，未采到开火序列（此时官方仍可能有成绩）。
+pub(crate) fn draw_no_shot_events_notice(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+    let ic = &report.session_meta.integrity_check;
+    egui::Frame::none()
+        .fill(palette::BG_ROOT)
+        .stroke(Stroke::new(1.0, palette::BORDER))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(14.0, 12.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("本局未产出逐发点击事件，点击口径指标不可用")
+                    .size(12.5)
+                    .strong()
+                    .color(palette::TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "官方记录 {} 发 / 遥测 {} 发，但解算层输出的 shot_events 为 0 条。常见成因：① 光束武器按 tick 记火，伪甩枪事件已被解算层整体抑制；② 本局武器 / Bot 句柄未挂载或对局过短，未采到开火序列。",
+                    ic.official_shots_fired, ic.telemetry_shots_fired
+                ))
+                .size(11.5)
+                .color(palette::TEXT_SECONDARY),
+            );
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new("反应漏斗、拉枪动力学、Fitts 散点与点击前牵拉罗盘均依赖逐发事件，故本视图不渲染这些图表；下方平滑度、震颤与局内分段疲劳仍由 RawInput 真实轨迹解算，可正常参考。")
+                    .size(11.0)
+                    .color(palette::TEXT_MUTED),
+            );
+        });
+}

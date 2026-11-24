@@ -38,57 +38,21 @@ impl TelemetryTab for MechanicsFatigueTab {
         // 光束 tick 口径下无物理意义，自动隐藏点击口径。
         // 其中「连续跟靶」展示跟靶同步动力学；「光束转火 / 点射」无跟靶段，只保留平滑度与疲劳。
         let is_beam_tick = is_beam_tick_session(report);
+        let tracking_ok = is_continuous_beam_tracking(report);
+
+        // 任务包 E 起，光束会话在解算层就整体抑制伪甩枪事件，`shot_events` 可能为 0 条；
+        // 此时不能退回点击口径渲染全零的转火卡片与拉枪统计。
+        if !has_shot_events(report) {
+            render_non_click_view(ui, report, tracking_ok);
+            return;
+        }
+
         if is_beam_tick {
             render_tracking_view_switch(ui, report, &mut self.show_click_view_in_tracking);
             ui.add_space(8.0);
 
             if !self.show_click_view_in_tracking {
-                if is_continuous_beam_tracking(report) {
-                    render_section_card(
-                        ui,
-                        "区块 1：跟靶同步动力学 (Tracking Sync Dynamics)",
-                        |ui| {
-                            draw_tracking_analysis_section(ui, report);
-                        },
-                    );
-                } else {
-                    render_section_card(
-                        ui,
-                        "区块 1：点击口径不可用说明 (Click Metrics Not Applicable)",
-                        |ui| {
-                            draw_beam_switching_notice(ui, report);
-                        },
-                    );
-                }
-
-                ui.add_space(10.0);
-
-                render_section_card(
-                    ui,
-                    "区块 2：平滑度与高频震颤 (Smoothness & Tremor)",
-                    |ui| {
-                        draw_smoothness_summary(ui, report);
-                    },
-                );
-
-                ui.add_space(10.0);
-
-                render_section_card(
-                    ui,
-                    "区块 3：局内分段疲劳走势 (Intra-Run Fatigue Segments)",
-                    |ui| {
-                        draw_fatigue_segments_section(ui, &report.intra_run_fatigue_segments);
-                    },
-                );
-
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "说明：转火效率（路径直度 / 停火迟滞 / 最近邻最优率）与「点击前 12ms 牵拉罗盘」依赖逐发点击事件；光束武器逐 tick 记火时会被误判为数千次点击，故本视图隐藏这两块。可在上方切换回点击口径查看原始解算值。",
-                    )
-                    .size(11.0)
-                    .color(palette::TEXT_MUTED),
-                );
+                render_non_click_view(ui, report, tracking_ok);
                 return;
             }
         }
@@ -382,4 +346,66 @@ fn draw_fatigue_segments_section(ui: &mut egui::Ui, segments: &[FatigueSegment])
             None,
         );
     });
+}
+
+/// 非点击口径视图：跟靶同步动力学 / 口径说明 + 平滑度 + 局内分段疲劳。
+///
+/// 与 Tab 3 的 `ReactionFittsTab::render_non_click_view` 对应，区别在于本 Tab 额外保留疲劳走势。
+fn render_non_click_view(ui: &mut egui::Ui, report: &AiCoachSessionReport, tracking_ok: bool) {
+    if tracking_ok {
+        render_section_card(
+            ui,
+            "区块 1：跟靶同步动力学 (Tracking Sync Dynamics)",
+            |ui| {
+                draw_tracking_analysis_section(ui, report);
+            },
+        );
+    } else if has_shot_events(report) {
+        render_section_card(
+            ui,
+            "区块 1：点击口径不可用说明 (Click Metrics Not Applicable)",
+            |ui| {
+                draw_beam_switching_notice(ui, report);
+            },
+        );
+    } else {
+        render_section_card(
+            ui,
+            "区块 1：逐发事件缺失说明 (No Shot Events)",
+            |ui| {
+                draw_no_shot_events_notice(ui, report);
+            },
+        );
+    }
+
+    if has_smoothness_metrics(report) {
+        ui.add_space(10.0);
+        render_section_card(
+            ui,
+            "区块 2：平滑度与高频震颤 (Smoothness & Tremor)",
+            |ui| {
+                draw_smoothness_summary(ui, report);
+            },
+        );
+    }
+
+    if !report.intra_run_fatigue_segments.is_empty() {
+        ui.add_space(10.0);
+        render_section_card(
+            ui,
+            "区块 3：局内分段疲劳走势 (Intra-Run Fatigue Segments)",
+            |ui| {
+                draw_fatigue_segments_section(ui, &report.intra_run_fatigue_segments);
+            },
+        );
+    }
+
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(
+            "说明：转火效率（路径直度 / 停火迟滞 / 最近邻最优率）与「点击前 12ms 牵拉罗盘」依赖逐发点击事件；光束武器逐 tick 记火或解算层抑制逐发事件时该前提不成立，故本视图隐藏这两块。",
+        )
+        .size(11.0)
+        .color(palette::TEXT_MUTED),
+    );
 }

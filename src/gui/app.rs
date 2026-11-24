@@ -16,7 +16,7 @@ use eframe::egui::{
 
 use crate::gui::coach_panel::AiCoachPanel;
 use crate::gui::data::{
-    format_timestamp_short, is_beam_batched_session, is_beam_tick_session,
+    format_timestamp_short, has_shot_events, is_beam_batched_session, is_beam_tick_session,
     is_continuous_beam_tracking, is_legacy_beam_false_kill_sample, matches_query,
     scan_sessions_recursive_one_level, ttk_sample_valid, SessionSummaryEntry,
 };
@@ -752,6 +752,10 @@ fn render_session_header_bar(
             render_mini_pill(ui, "连续光束跟靶 · Tab3/Tab4 已切跟靶口径", palette::TEAL);
         } else if is_beam_tick {
             render_mini_pill(ui, "光束逐 tick · Tab3/Tab4 已隐藏点击口径", palette::TEAL);
+        } else if !has_shot_events(report) {
+            // 解算层抑制了逐发事件（任务包 E 的光束口径）或武器句柄未挂载：明确标注，
+            // 避免 Tab 1 / Tab 5 的「0 发」被误读为本局没开火。
+            render_mini_pill(ui, "解算层未产出逐发事件", palette::AMBER);
         }
         render_mini_pill(
             ui,
@@ -913,8 +917,8 @@ fn render_global_kpi_ribbon(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
 mod tests {
     use super::*;
     use crate::gui::data::{
-        history_ttk_values, is_beam_tick_session, is_continuous_beam_tracking,
-        ttk_sample_valid_with_shots,
+        has_smoothness_metrics, has_shot_events, history_ttk_values, is_beam_tick_session,
+        is_continuous_beam_tracking, ttk_sample_valid_with_shots,
     };
     use crate::types::ShotEventRecord;
 
@@ -1077,5 +1081,35 @@ mod tests {
         let sparse = make_tracking_report(true, 0, 50, 20.0);
         assert!(!is_beam_tick_session(&sparse));
         assert!(!is_continuous_beam_tracking(&sparse));
+    }
+
+    /// 任务包 E 起，光束会话在解算层就不产出逐发事件，`shot_events` 为空数组。
+    /// 此时逐 tick 判据必然失效，必须由 `has_shot_events` 兜底，否则 Tab 3 会退回点击口径
+    /// 渲染一张全零反应漏斗（2026-11-24 实机截图即为此现象）。
+    #[test]
+    fn test_suppressed_shot_events_fall_back_to_non_click_view() {
+        // 光束跟靶局：事件被解算层抑制，但 tracking.applicable 仍为真 -> 仍展示跟靶同步动力学
+        let suppressed_tracking = make_tracking_report(true, 3597, 0, 0.0);
+        assert!(!is_beam_tick_session(&suppressed_tracking));
+        assert!(is_continuous_beam_tracking(&suppressed_tracking));
+        assert!(!has_shot_events(&suppressed_tracking));
+        // 解算层抑制逐发事件时仍可能保留平滑度；默认报告全 0 视为不可用
+        assert!(!has_smoothness_metrics(&suppressed_tracking));
+
+        let mut with_smoothness = make_tracking_report(true, 3597, 0, 0.0);
+        with_smoothness
+            .smoothness_and_mechanics
+            .log_dimensionless_jerk_avg = -14.686;
+        assert!(has_smoothness_metrics(&with_smoothness));
+
+        // 零事件且无跟靶段（武器句柄未挂载 / 光束转火）：不得声称可展示跟靶动力学
+        let suppressed_switching = make_tracking_report(false, 121, 0, 0.0);
+        assert!(!is_continuous_beam_tracking(&suppressed_switching));
+        assert!(!has_shot_events(&suppressed_switching));
+
+        // 有逐发事件的常规会话不受影响
+        let normal = make_tracking_report(false, 102, 102, 560.0);
+        assert!(has_shot_events(&normal));
+        assert!(!is_continuous_beam_tracking(&normal));
     }
 }

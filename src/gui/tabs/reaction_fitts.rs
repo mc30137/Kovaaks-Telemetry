@@ -54,46 +54,21 @@ impl TelemetryTab for ReactionFittsTab {
         // 全部失去物理意义，因此自动隐藏点击口径（任务包 F）。
         // 其中「连续跟靶」可切换展示跟靶同步动力学；「光束转火 / 点射」无跟靶段，只保留平滑度。
         let is_beam_tick = is_beam_tick_session(report);
+        let tracking_ok = is_continuous_beam_tracking(report);
+
+        // 任务包 E 起，光束会话在解算层就整体抑制伪甩枪事件，`shot_events` 可能为 0 条。
+        // 此时绝不能退回点击口径去渲染一张全零漏斗，需直接走非点击视图。
+        if !has_shot_events(report) {
+            self.render_non_click_view(ui, report, tracking_ok);
+            return;
+        }
+
         if is_beam_tick {
             render_tracking_view_switch(ui, report, &mut self.show_click_view_in_tracking);
             ui.add_space(8.0);
 
             if !self.show_click_view_in_tracking {
-                if is_continuous_beam_tracking(report) {
-                    render_section_card(
-                        ui,
-                        "区块 1：跟靶同步动力学 (Tracking Sync Dynamics)",
-                        |ui| {
-                            draw_tracking_analysis_section(ui, report);
-                        },
-                    );
-                } else {
-                    render_section_card(
-                        ui,
-                        "区块 1：点击口径不可用说明 (Click Metrics Not Applicable)",
-                        |ui| {
-                            draw_beam_switching_notice(ui, report);
-                        },
-                    );
-                }
-
-                ui.add_space(10.0);
-
-                render_section_card(
-                    ui,
-                    "区块 2：平滑度与高频震颤 (Smoothness & Tremor)",
-                    |ui| {
-                        draw_smoothness_summary(ui, report);
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(
-                                "说明：反应漏斗（TTFM / 主拉枪 / 微调 / 扳机四段）与 Fitts 散点依赖「一次开火 = 一次甩枪」的前提；光束武器逐 tick 记火时该前提不成立，故本视图不再展示。可在上方切换回点击口径查看原始解算值。",
-                            )
-                            .size(11.0)
-                            .color(palette::TEXT_MUTED),
-                        );
-                    },
-                );
+                self.render_non_click_view(ui, report, tracking_ok);
                 return;
             }
         }
@@ -334,6 +309,64 @@ fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport)
 }
 
 impl ReactionFittsTab {
+    /// 非点击口径视图：把「跟靶同步动力学」或「为何没有点击口径」讲清楚，再补平滑度。
+    ///
+    /// 三种入参组合分别对应：
+    /// - `tracking_ok`：连续光束跟靶（含解算层已抑制逐发事件的会话）→ 跟靶同步动力学；
+    /// - 有逐发事件但被判定为光束转火 / 点射 → 说明卡；
+    /// - 完全没有逐发事件（武器句柄未挂载 / 解算层抑制）→ 零事件说明卡。
+    fn render_non_click_view(
+        &self,
+        ui: &mut egui::Ui,
+        report: &AiCoachSessionReport,
+        tracking_ok: bool,
+    ) {
+        if tracking_ok {
+            render_section_card(
+                ui,
+                "区块 1：跟靶同步动力学 (Tracking Sync Dynamics)",
+                |ui| {
+                    draw_tracking_analysis_section(ui, report);
+                },
+            );
+        } else if has_shot_events(report) {
+            render_section_card(
+                ui,
+                "区块 1：点击口径不可用说明 (Click Metrics Not Applicable)",
+                |ui| {
+                    draw_beam_switching_notice(ui, report);
+                },
+            );
+        } else {
+            render_section_card(
+                ui,
+                "区块 1：逐发事件缺失说明 (No Shot Events)",
+                |ui| {
+                    draw_no_shot_events_notice(ui, report);
+                },
+            );
+        }
+
+        if has_smoothness_metrics(report) {
+            ui.add_space(10.0);
+            render_section_card(
+                ui,
+                "区块 2：平滑度与高频震颤 (Smoothness & Tremor)",
+                |ui| {
+                    draw_smoothness_summary(ui, report);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "说明：反应漏斗（TTFM / 主拉枪 / 微调 / 扳机四段）与 Fitts 散点依赖「一次开火 = 一次甩枪」的前提；光束武器逐 tick 记火或解算层抑制逐发事件时该前提不成立，故本视图不再展示。",
+                        )
+                        .size(11.0)
+                        .color(palette::TEXT_MUTED),
+                    );
+                },
+            );
+        }
+    }
+
     fn draw_fitts_scatter(
         &self,
         ui: &mut egui::Ui,
