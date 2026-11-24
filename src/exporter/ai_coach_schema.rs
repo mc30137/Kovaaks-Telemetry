@@ -246,6 +246,14 @@ pub fn analyze_session(
     let detected_shots = detect_and_project_shots(frames);
     let kills = detect_kills(frames, &detected_shots);
 
+    // 击杀总数真值：当已匹配官方成绩文件（或官方开火计数 > 0）时，无条件信任官方击杀数
+    // `official_kills`（即使 0 击杀连续跟靶场景也为 0，绝不回退到启发式 `kills.len()`）；
+    // 仅在未匹配官方成绩时才回退启发式击杀数。提前解析以便光束分支的转火口径判定复用。
+    let resolved_kills_total = match perf {
+        Some(p) if p.perf_file_matched || p.official_shots_fired > 0 => p.official_kills,
+        _ => kills.len() as u32,
+    };
+
     // 统计遥测总开火与总命中，并优先识别连续光束跟靶会话：
     // 点击/常规场景下每次开火计数器 +1，event_fired == counter_fired_span；
     // 连续光束武器（Whisphere 型）下游戏按批量写入计数器（每次约 +10），跨度远大于事件数；
@@ -294,12 +302,24 @@ pub fn analyze_session(
         let (mut smoothness, _) = analyze_smoothness(frames, &kin, &[]);
         smoothness.click_disturbance = ClickDisturbance::default();
         let fatigue = compute_beam_fatigue_segments(frames, &kin);
+
+        // 转火分析：光束会话不切分离散甩枪，仅保留与武器模式无关的「过杀停火延迟」
+        // （击杀后仍按住开火键且准星停留在已死目标上的时长）——它是光束扫掠转火场景
+        // （如 StaticSwitchingVox）最核心的诊断指标。路径效率与最近邻最优率依赖离散子运动，
+        // 光束 tick 下无物理意义，随 `flicks` 传空而保持 0.0。
+        // 门槛取 `resolved_kills_total > 0`：0 击杀纯跟靶局（如 SmoothBot）不得因启发式伪击杀产生噪声值。
+        let target_switching = if resolved_kills_total > 0 {
+            analyze_target_switching(frames, &[], &kills)
+        } else {
+            TargetSwitching::default()
+        };
+
         (
             FlickKinetics::default(),
             DirectionalAnisotropy8Way::default(),
             ReactionTimeFunnelMs::default(),
             smoothness,
-            TargetSwitching::default(),
+            target_switching,
             fatigue,
             Vec::new(),
         )
@@ -392,15 +412,8 @@ pub fn analyze_session(
                 opening_baseline_compensated_hit: opening_baseline.hit,
             },
         };
-        // 当已匹配官方成绩文件（或官方开火计数 > 0）时，无条件信任官方击杀数 p.official_kills
-        // （即使 0 击杀连续跟靶场景 p.official_kills == 0，也绝不回退到启发式 kills.len()）；
-        // 仅在未匹配官方成绩时才回退启发式击杀数。
-        let total_kills = if p.perf_file_matched || p.official_shots_fired > 0 {
-            p.official_kills
-        } else {
-            kills.len() as u32
-        };
-        (meta, total_kills, acc)
+        // 击杀总数在函数入口已按「官方优先、未匹配才回退启发式」解析为 resolved_kills_total
+        (meta, resolved_kills_total, acc)
     } else {
         let acc = if telemetry_shots_fired > 0 {
             (telemetry_shots_hit as f64 * 100.0 / telemetry_shots_fired as f64) as f32
@@ -426,7 +439,7 @@ pub fn analyze_session(
                 opening_baseline_compensated_hit: opening_baseline.hit,
             },
         };
-        (meta, kills.len() as u32, acc)
+        (meta, resolved_kills_total, acc)
     };
 
     // TTK 均值、中位数、P90：
@@ -803,6 +816,70 @@ mod tests {
             "实机级别的 523 发开局缺口应被完整补偿"
         );
         assert!(report.shot_events.is_empty());
+    }
+
+    /// 验证光束 + 转火场景（如 `StaticSwitchingVox`）的口径定案：
+    /// 光束会话在有击杀时保留与武器模式无关的「过杀停火延迟」，
+    /// 而依赖离散甩枪子运动的路径效率与最近邻最优率保持 0.0（不产出伪值）。
+    #[test]
+    fn test_beam_switching_session_keeps_overkill_stop_delay() {
+        let bot_live = BotSnapshot {
+            actor_id: 9101,
+            pos: [1000.0, 0.0, 0.0],
+            vel: [0.0, 0.0, 0.0],
+            radius: 165.0,
+            half_height: 165.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+        let bot_dead = BotSnapshot {
+            health: 0.0,
+            ..bot_live
+        };
+
+        // 600 帧 @500Hz = 1.2s：每 10 帧批量 +10 发；第 300 帧目标死亡（血量归零），
+        // 玩家持续按住开火键并停留在已死目标上，直到第 400 帧松开（过杀停火延迟应为 200ms）
+        let mut frames = Vec::with_capacity(600);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+        for i in 0..600 {
+            if i > 0 && i % 10 == 0 {
+                fired += 10;
+                hit += 6;
+            }
+            let bot = if i >= 300 { bot_dead } else { bot_live };
+            let mut f = make_frame(i as f64 * 2.0, 0.0, fired, hit, bot);
+            f.lmb_pressed = i < 400;
+            frames.push(f);
+        }
+
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "StaticSwitchingVox".to_string(),
+            scenario_hash: "vox".to_string(),
+            timestamp_utc: "2026-11-24T14:07:00Z".to_string(),
+            duration_sec: 1.2,
+            official_shots_fired: 590,
+            official_shots_hit: 354,
+            official_kills: 1,
+            official_score: 0.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert!(report.is_beam_tracking_session);
+        assert_eq!(report.overall_summary.kills_total, 1);
+        assert_eq!(report.shot_events.len(), 0);
+        assert_eq!(report.flick_kinetics.total_flicks_analyzed, 0);
+
+        // 过杀停火延迟保留（约 200ms），其余两项依赖离散子运动，必须保持 0.0
+        let sw = &report.target_switching;
+        assert!(
+            (sw.avg_overkill_stop_delay_ms - 200.0).abs() < 5.0,
+            "过杀停火延迟应约为 200ms，实际 {}",
+            sw.avg_overkill_stop_delay_ms
+        );
+        assert_eq!(sw.avg_path_efficiency_ratio, 0.0);
+        assert_eq!(sw.nearest_neighbor_selection_optimality_pct, 0.0);
     }
 
     /// 验证离散点击会话（单帧 +1 计数器、离散开火）不受光束识别影响，保留完整甩枪与反应漏斗统计。
