@@ -51,6 +51,14 @@ cargo test --test synthetic_replay_test
 - `kovaaks-telemetry.exe` 启动时会创建命名互斥锁 `Local\KovaaksRoute3TelemetryMutex`，并通过 `resolve_data_root()` 定位工作目录，保证从 Steam 游戏工作目录启动时仍能读取项目根下的 `offsets_cache.json` 并写入 `output/sessions/`。
 - **Agent 运行警示**：若自动化 Agent 在隔离沙盒桌面（`exebox-...`）内通过命令行拉起 `kovaaks-telemetry.exe`，其 `egui` 窗口会创建在不可见的沙盒桌面上并持续占用互斥锁，导致用户在真实桌面双击或通过 Steam 启动时看不到窗口。调试完毕或交接前务必清理后台进程（`Stop-Process -Name kovaaks-telemetry`），常规文档/纯后端任务请勿常驻拉起 GUI。
 
+### 1.6 自动 checkout-checkpoint / autostash 卷走未跟踪数据的陷阱（2026-11-24 实测事故）
+- 本仓库所在的 IDE / Harness 存在**自动分支检查点**机制：切换分支时会生成 `[Checkout-checkpoint] from <A> to <B>` 提交；若工作区有改动，则先创建 `stash@{n} [Checkout-autostash] before branch switch`。
+- **该 autostash 会把未跟踪文件一并移出工作区**，包括 `output/sessions/<新日期>/`、`.workbuddy/memory/` 以及尚未 `git add` 的新源码文件。2026-11-24 实测：一次无提示的切回 `main`，导致当晚 23 局真实会话 JSON 与 `src/gui/` 新拆分文件同时从磁盘消失（`git status` 反而显示"干净"，极易误判为数据已丢失或被删除）。
+- **恢复方式**（不要直接 `git stash apply`，会与磁盘上已存在的同路径未跟踪文件冲突）：
+  1. 已跟踪部分：`git checkout stash@{n} -- <path>`
+  2. 未跟踪部分在 stash 的第三父提交里：`git archive --format=tar stash@{n}^3 -o backup.tar`，再 `tar -xf backup.tar <path>` 精确解包。
+- **防范**：真实遥测数据（`output/sessions/**`）产生后应尽快提交归档；新源码文件尽早 `git add`；跨 Agent 交接或长时间任务前确认 `git status` 无未跟踪的重要文件，并留意当前分支是否被外部切走。
+
 ---
 
 ## 第二部分：任务状态封存（架构、已完成模块与当前遗留问题）
@@ -109,6 +117,7 @@ cargo test --test synthetic_replay_test
     - `output/sessions/2026-11-21/`：早期 GUI 测试用的合成 142 发演示数据与测试 JSON。
     - `output/sessions/2026-11-22/`：实机 500Hz 全量 3D 遥测导出（`coordinate_system = "view_aligned_target_plane_normalized_uv"`）。
     - `output/sessions/2026-11-23/`：从外部 RawInput 历史录制 `.krun.gz` + `Stats.csv` + `.perf` 回填的 7 局样本（`coordinate_system = "backfilled_rawinput_only_no_3d_target_pos"`，因无 3D 靶点坐标，其 `u_norm / v_norm / r_norm` 均为 `0.0`）。
+    - `output/sessions/2026-11-24/`：实机 23 局（20 MB），全部为 `view_aligned_target_plane_normalized_uv` 完整 3D 遥测：`SmoothBot` ×6、`Whisphere` ×3、`VT Controlsphere` ×1、`StaticSwitchingVox` ×3、`1wall 6targets small` ×3、`Pasu Voltaic Reload` ×3、`eth Pasu Micro` ×4。**首次覆盖光束转火（`StaticSwitchingVox`）与 `Pasu` 动态点射题型**，是任务包 E 题型覆盖与 AI Coach 画像回归的主要基准。
   - **外部集成位置（位于独立目录 `D:\Agent Workspace\AI Coach`，不在本 Git 仓库内）**：
     - `recorder.py`：配合 Steam 启动项 `--launch %command%`，通过 `_ensure_route3_telemetry_running()`（`STARTUPINFO` `SW_SHOWNORMAL = 1`）自动启动 `kovaaks-telemetry.exe`。
     - `ac_brief.py`：通过 `_load_route3_telemetry_section()` 检索 `output/sessions/**/*.json`，向 AI Coach 简报自动注入 `4b. 3D 靶面空间遥测与生物力学诊断` 小节。
@@ -139,9 +148,34 @@ cargo test --test synthetic_replay_test
 ### 2.4 当前已知遗留问题（第二阶段输入）
 1. **光束跟靶会话被当成“点击”解算**：`flick_analyzer` / `smoothness_analyzer` / `reaction_analyzer` 把每个约 `10ms`（`100Hz`）或 `20ms`（`50Hz`）光束 tick 当成一次甩枪，导致 `shot_events` 有 `3000–6000` 条伪甩枪事件、四段反应漏斗总计 `~10–20ms`、“点击前 12ms 牵拉空枪”无物理意义。目前仅在 GUI 与 `ac_brief.py` 展示层绕开，解算层未改。
 2. **开局挂载缺口**：挑战开始瞬间 Bot/武器句柄 `0→N` 挂载前存在首帧缺口（实机日志显示开局累计开火 `0–130`），光束场景下官方与遥测 `span` 偏差约 `10–520` 发。
-3. **题型覆盖不足**：`Pasu`（动态点射）、`Static Switching`（转火）与盒体（`CubeBody`）场景尚无完整实机对账记录。
-4. **GUI 文件过大**：`src/gui/app.rs` 约 `5200` 行，难以多人并行维护；Tab 3 / Tab 4 对连续跟靶会话仍展示点击口径的图表。
+3. **题型覆盖不足**：`Pasu`（动态点射）与 `Static Switching`（转火）已于 2026-11-24 补齐实机样本（见 2.2）；**盒体（`CubeBody`）场景仍无完整实机对账记录**。
+4. ~~**GUI 文件过大**：`src/gui/app.rs` 约 `5200` 行……Tab 3 / Tab 4 对连续跟靶会话仍展示点击口径的图表。~~ → **已由任务包 F 解决**，见 2.5。
 5. **画像自动化缺失**：`recorder.py` 不会在新对局落盘后自动触发 `--sync-memory`；`ac_brief.py` 第 4 节观察项尚未使用 3D 空间证据（偏心象限、点击牵拉、跟靶增益）。
+6. **全局 KPI 横幅仍为点击口径**：`src/gui/app.rs::render_global_kpi_ribbon` 的「Initial On-Target」与「Mechanics & Tremor（点击牵拉空枪）」两卡在光束逐 tick 会话下无物理意义，尚未按会话类型改写（任务包 F 只处理了 Tab 3 / Tab 4 主体）。
+7. **光束转火 / 点射的解算层仍逐 tick 切分**：`StaticSwitchingVox` 这类会话已在展示层隐藏点击口径，但其 `shot_events` 仍是 3500+ 条伪事件，`flick_kinetics.total_flicks_analyzed`（实测 2650）、`target_switching` 等聚合字段依旧被污染，属**任务包 E 的解算层职责**。
+
+### 2.5 第二阶段任务包 F（GUI 模块化与光束口径自适应）—— 已完成（真机 UI 复核待人工）
+> 分支 `feat/task-f-gui-modular-and-ux`，提交 `2436a98`（模块拆分 + 跟靶视图自适应）、`acce04b`（光束转火判定补齐）、`ab8f1f9`（2026-11-24 会话归档）。**只改动了 `src/gui/`**，未触碰任何冻结区。
+
+- **模块拆分**：`src/gui/app.rs` 由 `5265` 行降至约 `1070` 行壳层，新增：
+  - `theme.rs`：`palette` 调色板常量与 `configure_visuals_and_fonts`（中文字体 / 暗色视觉）；
+  - `data.rs`：历史目录扫描、轻量元数据预解析、混合时间戳归一化、TTK 口径判定、光束会话判定；
+  - `widgets.rs`：卡片 / 徽章 / Tooltip / 2D 矢量绘图原语 / 跟靶同步动力学共用视图；
+  - `tabs/{heatmap,polar8way,reaction_fitts,mechanics,timeline,progression}.rs`：6 个分析 Tab 各自独立。
+  - `src/gui/mod.rs` 的 `pub use app::{...}` 公开导出集合与 `launch_gui` 签名**逐字未变**；已迁至 `data` 的公开函数由 `app.rs` 以 `pub use` 继续提供 `app::*` 路径。
+- **契约注意（后续改 GUI 必读）**：`TabSharedContext` 出现在 `pub trait TelemetryTab` 的方法签名中，因此**类型本身必须保持 `pub`**，只能把字段降为 `pub(crate)`；若整体降为 `pub(crate)` 会触发 E0446（private type in public interface）。
+- **两层光束判定（`src/gui/data.rs`）**：
+  - `is_beam_tick_session(report)`：**不要求** `tracking_analysis.applicable`。判据为「批采样签名（[`is_beam_batched_session`]）」**或**「`shot_events >= 300` 且四段耗时中位数 `< 35 ms`」（人类可持续点击下限约 36 ms）。
+  - `is_continuous_beam_tracking(report)` = `report.tracking_analysis.applicable && is_beam_tick_session(report)`。
+  - **为什么必须分两层**：`StaticSwitchingVox` 是光束武器（60s 内 3531 条、约每 10ms 一条、`ttfm` 中位 0、拉枪幅度仅 2.45°），但转火场景没有持续 >300ms 的跟靶段，`applicable == false`；若按"跟靶 && 光束"单判据，它会被当成点击局并展示合计仅 **17 ms** 的伪反应漏斗。
+- **Tab 3 / Tab 4 表现**：
+  - 连续跟靶 → 跟靶同步动力学（`velocity_gain_mean` / `reversal_reaction_latency_ms_avg` / `steady_state_rmse_deg` / `time_on_target_pct`）+ 平滑度与震颤；
+  - 光束转火 / 点射 → 隐藏反应漏斗、拉枪动力学、Fitts 散点、转火效率与「点击前 12ms 牵拉罗盘」，改为「点击口径不可用说明」+ 平滑度 + 局内疲劳；
+  - 两者均保留「改为显示点击口径（仅诊断）」显式开关；会话元信息栏按口径显示「连续光束跟靶」/「光束逐 tick」徽章。
+- **实机复算（`output/sessions/2026-11-24/` 23 局）**：`SmoothBot` 6 / `VT Controlsphere` 1 / `Whisphere` 3 → 跟靶视图；`StaticSwitchingVox` 3 → 隐藏点击口径；`1wall 6targets` 3 / `Pasu Voltaic Reload` 3 / `eth Pasu Micro` 4 → 保持点击口径（漏斗 497–623 ms 属合理人类区间）。
+- **门禁结果**：`cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector` 零警告；`cargo test` `26 passed; 0 failed`（19 单元 + 4 对账集成 + 3 合成轨迹）。`gui::app::tests` 4 项随拆分迁移后仍全部通过，新增 `test_beam_tick_and_continuous_tracking_view_switch` 覆盖「光束转火 beam_tick=true 但 tracking=false」与「真实点射两者均 false」。
+- **仍待完成**：真实桌面遍历 7 Tab × 全历史会话无 Panic，尚未由人工复核（Agent 禁止在隔离沙盒桌面拉起 GUI，见 1.5）。
+- **构建提示**：GUI 运行中时 `target/release/kovaaks-telemetry.exe` 被占用会导致链接失败（`os error 5`），可临时用 `CARGO_TARGET_DIR=target/gate-release` 完成门禁验证，不要为此杀掉用户正在使用的 GUI。
 
 ---
 
@@ -163,6 +197,7 @@ cargo test --test synthetic_replay_test
   - 实机连续跟靶 / 点射各至少 3 局，`output/telemetry_reconcile.log` 中的 `对账偏差告警` 明显减少。
 
 ### 任务包 F：GUI 模块化拆分与连续跟靶视图自适应（前端 Agent）
+> **状态：已完成**（提交 `2436a98` 模块拆分 + 跟靶视图自适应、`acce04b` 光束转火判定补齐）。交付细节、两层判定口径与门禁结果见 **2.5**；真机 7-Tab UI 复核仍待人工完成。
 - **建议分支**：`feat/task-f-gui-modular-and-ux`
 - **负责文件**：`src/gui/mod.rs`、`src/gui/app.rs`、`src/gui/coach_panel.rs` 及新增 `src/gui/*.rs`。
 - **冻结区（严禁修改）**：`src/process/`、`src/collector/`、`src/math/`、`src/analytics/`、`src/exporter/`、`src/types.rs`。
