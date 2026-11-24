@@ -16,9 +16,9 @@ use eframe::egui::{
 
 use crate::gui::coach_panel::AiCoachPanel;
 use crate::gui::data::{
-    format_timestamp_short, is_beam_batched_session, is_continuous_beam_tracking,
-    is_legacy_beam_false_kill_sample, matches_query, scan_sessions_recursive_one_level,
-    ttk_sample_valid, SessionSummaryEntry,
+    format_timestamp_short, is_beam_batched_session, is_beam_tick_session,
+    is_continuous_beam_tracking, is_legacy_beam_false_kill_sample, matches_query,
+    scan_sessions_recursive_one_level, ttk_sample_valid, SessionSummaryEntry,
 };
 use crate::gui::tabs::{
     ActiveTabId, HeatmapTab, MechanicsFatigueTab, Polar8WayTab, ProgressionTab,
@@ -703,8 +703,9 @@ fn render_session_header_bar(
     let is_backfill = is_backfill_coordinate_system(coord);
     let is_synth = is_synthetic_scenario_hash(&meta.scenario_hash);
     let is_beam_batched = is_beam_batched_session(report);
-    // 任务包 F：连续光束跟靶会话在 Tab 3 / Tab 4 自动切换为跟靶同步动力学口径，
-    // 此处给出全局徽章，使任意 Tab 下都能识别当前展示口径。
+    // 任务包 F：光束逐 tick 会话在 Tab 3 / Tab 4 自动隐藏点击口径，
+    // 连续跟靶另外切换为跟靶同步动力学；此处给出全局徽章，任意 Tab 下都能识别当前口径。
+    let is_beam_tick = is_beam_tick_session(report);
     let is_tracking_session = is_continuous_beam_tracking(report);
 
     ui.horizontal_wrapped(|ui| {
@@ -749,6 +750,8 @@ fn render_session_header_bar(
         }
         if is_tracking_session {
             render_mini_pill(ui, "连续光束跟靶 · Tab3/Tab4 已切跟靶口径", palette::TEAL);
+        } else if is_beam_tick {
+            render_mini_pill(ui, "光束逐 tick · Tab3/Tab4 已隐藏点击口径", palette::TEAL);
         }
         render_mini_pill(
             ui,
@@ -910,7 +913,8 @@ fn render_global_kpi_ribbon(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
 mod tests {
     use super::*;
     use crate::gui::data::{
-        history_ttk_values, is_continuous_beam_tracking, ttk_sample_valid_with_shots,
+        history_ttk_values, is_beam_tick_session, is_continuous_beam_tracking,
+        ttk_sample_valid_with_shots,
     };
     use crate::types::ShotEventRecord;
 
@@ -1043,25 +1047,35 @@ mod tests {
     }
 
     #[test]
-    fn test_continuous_beam_tracking_view_switch() {
-        // 非跟靶场景（纯点击 / 甩枪）：即使逐发事件量很大也不得切换到跟靶视图
+    fn test_beam_tick_and_continuous_tracking_view_switch() {
+        // 非光束的普通点击 / 甩枪场景：事件量大也不得判为光束 tick，更不得切换视图
         let click_run = make_tracking_report(false, 5000, 1200, 20.0);
+        assert!(is_beam_tick_session(&click_run));
         assert!(!is_continuous_beam_tracking(&click_run));
+
+        // 光束转火 / 点射（如 StaticSwitchingVox）：逐 tick 伪造事件但无持续跟靶段，
+        // 应隐藏点击口径，但不得声称可展示跟靶同步动力学
+        let beam_switching = make_tracking_report(false, 3533, 3531, 10.2);
+        assert!(is_beam_tick_session(&beam_switching));
+        assert!(!is_continuous_beam_tracking(&beam_switching));
 
         // 权威信号：跟靶可分析 + 光束批采样（事件数远小于官方 tick 数）
         let beam_batched = make_tracking_report(true, 5400, 120, 20.0);
+        assert!(is_beam_tick_session(&beam_batched));
         assert!(is_continuous_beam_tracking(&beam_batched));
 
         // 无官方 .perf 匹配时退化启发式：样本充足且逐 tick 间隔中位数 < 35ms
         let no_perf_beam = make_tracking_report(true, 0, 400, 20.0);
         assert!(is_continuous_beam_tracking(&no_perf_beam));
 
-        // 真实点击式跟靶（如 SmoothBot 12 杀）：单发耗时远大于 35ms，保持点击口径
+        // 真实点击式跟靶（如 SmoothBot 真实点击局 / Pasu 点射）：单发耗时远大于 35ms
         let real_click_tracking = make_tracking_report(true, 0, 400, 260.0);
+        assert!(!is_beam_tick_session(&real_click_tracking));
         assert!(!is_continuous_beam_tracking(&real_click_tracking));
 
-        // 样本不足时不做切换，避免误判
+        // 样本不足时不做判定，避免误判
         let sparse = make_tracking_report(true, 0, 50, 20.0);
+        assert!(!is_beam_tick_session(&sparse));
         assert!(!is_continuous_beam_tracking(&sparse));
     }
 }

@@ -50,21 +50,32 @@ impl TelemetryTab for ReactionFittsTab {
         report: &AiCoachSessionReport,
         ctx_state: &mut TabSharedContext<'_>,
     ) {
-        // 连续光束跟靶会话：逐 tick 事件会被解算成伪甩枪，反应漏斗 / 拉枪动力学 / Fitts 散点
-        // 全部失去物理意义，因此自动切换为跟靶同步动力学 + 平滑度视图（任务包 F）。
-        let is_tracking = is_continuous_beam_tracking(report);
-        if is_tracking {
+        // 光束逐 tick 会话：逐 tick 事件会被解算成伪甩枪，反应漏斗 / 拉枪动力学 / Fitts 散点
+        // 全部失去物理意义，因此自动隐藏点击口径（任务包 F）。
+        // 其中「连续跟靶」可切换展示跟靶同步动力学；「光束转火 / 点射」无跟靶段，只保留平滑度。
+        let is_beam_tick = is_beam_tick_session(report);
+        if is_beam_tick {
             render_tracking_view_switch(ui, report, &mut self.show_click_view_in_tracking);
             ui.add_space(8.0);
 
             if !self.show_click_view_in_tracking {
-                render_section_card(
-                    ui,
-                    "区块 1：跟靶同步动力学 (Tracking Sync Dynamics)",
-                    |ui| {
-                        draw_tracking_analysis_section(ui, report);
-                    },
-                );
+                if is_continuous_beam_tracking(report) {
+                    render_section_card(
+                        ui,
+                        "区块 1：跟靶同步动力学 (Tracking Sync Dynamics)",
+                        |ui| {
+                            draw_tracking_analysis_section(ui, report);
+                        },
+                    );
+                } else {
+                    render_section_card(
+                        ui,
+                        "区块 1：点击口径不可用说明 (Click Metrics Not Applicable)",
+                        |ui| {
+                            draw_beam_switching_notice(ui, report);
+                        },
+                    );
+                }
 
                 ui.add_space(10.0);
 

@@ -469,16 +469,18 @@ pub(crate) fn linear_regression(points: &[(f32, f32)]) -> Option<(f32, f32)> {
     Some((slope, intercept))
 }
 
-/// 判定会话是否为「连续光束跟靶」会话（Tab 3 / Tab 4 需切换为跟靶同步动力学视图）。
+/// 判定逐发开火事件是否为「光束武器逐 tick 伪事件」。
 ///
-/// 优先使用解算层权威信号：`tracking_analysis.applicable` 且逐 tick 光束批采样特征成立
-/// （`shot_events` 数量远小于官方开火 tick 数，即 [`is_beam_batched_session`]）。
-/// 若该局未匹配官方 `.perf`（`official_shots_fired == 0`），退化为逐 tick 间隔启发式：
-/// 事件样本充足且「四段耗时」中位数 `< 35 ms` 时视为光束 tick 间隔，而非真实点击反应耗时。
-pub(crate) fn is_continuous_beam_tracking(report: &AiCoachSessionReport) -> bool {
-    if !report.tracking_analysis.applicable {
-        return false;
-    }
+/// 两类光束签名任取其一即成立：
+/// 1. 解算层批采样签名成立（[`is_beam_batched_session`]）：官方开火 tick 数远大于遥测事件数；
+/// 2. 逐 tick 间隔启发式：事件样本 `>= 300` 且「TTFM + 主拉枪 + 微调 + 扳机」四段总耗时
+///    中位数 `< 35 ms`。人类可持续点击间隔下限约 36 ms（28 CPS），中位数低于该阈值意味着
+///    事件来自武器 tick 而非手指动作。
+///
+/// 该判定**不要求** `tracking_analysis.applicable`：`StaticSwitchingVox` 这类光束转火 /
+/// 动态点射场景没有持续 >300ms 的跟靶段（因此 `applicable == false`），但同样会逐 tick 写入
+/// 数千条伪事件，其四段反应漏斗实测仅约 `17 ms`，必须一并拦截。
+pub(crate) fn is_beam_tick_session(report: &AiCoachSessionReport) -> bool {
     if is_beam_batched_session(report) {
         return true;
     }
@@ -492,4 +494,12 @@ pub(crate) fn is_continuous_beam_tracking(report: &AiCoachSessionReport) -> bool
         .collect();
     totals.sort_by(|a, b| a.total_cmp(b));
     totals[totals.len() / 2] < 35.0
+}
+
+/// 判定会话是否为「连续光束跟靶」会话（Tab 3 / Tab 4 需切换为跟靶同步动力学视图）。
+///
+/// = [`is_beam_tick_session`]（光束逐 tick）+ `tracking_analysis.applicable`（存在持续跟靶段）。
+/// 光束转火 / 点射场景只满足前者，需要隐藏点击口径但无法展示跟靶同步动力学。
+pub(crate) fn is_continuous_beam_tracking(report: &AiCoachSessionReport) -> bool {
+    report.tracking_analysis.applicable && is_beam_tick_session(report)
 }

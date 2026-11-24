@@ -9,6 +9,7 @@ use std::path::Path;
 
 use eframe::egui::{self, *};
 
+use crate::gui::data::is_continuous_beam_tracking;
 use crate::gui::theme::palette;
 use crate::types::*;
 
@@ -686,29 +687,32 @@ pub(crate) fn draw_tracking_analysis_section(ui: &mut egui::Ui, report: &AiCoach
     });
 }
 
-/// 连续光束跟靶会话的视图口径切换横幅（Tab 3 / Tab 4 共用）。
+/// 光束逐 tick 会话的视图口径切换横幅（Tab 3 / Tab 4 共用）。
 ///
 /// 光束武器以约 50Hz / 100Hz 逐 tick 写入开火事件，逐 tick 会被解算成「一次甩枪 + 四段反应」，
-/// 由此得到的反应漏斗、拉枪动力学、点击牵拉罗盘与 Fitts 散点均无物理意义。本横幅在跟靶会话下
-/// 默认声明已切换为跟靶同步动力学口径，同时保留显式诊断开关以查看原始点击口径数值。
+/// 由此得到的反应漏斗、拉枪动力学、点击牵拉罗盘与 Fitts 散点均无物理意义。本横幅在光束会话下
+/// 默认声明已切换口径，同时保留显式诊断开关以查看原始点击口径数值。
+///
+/// 区分两种光束场景：连续跟靶展示跟靶同步动力学；光束转火 / 点射只隐藏点击口径（无跟靶段可展示）。
 pub(crate) fn render_tracking_view_switch(
     ui: &mut egui::Ui,
     report: &AiCoachSessionReport,
     show_click_view: &mut bool,
 ) {
     let tr = &report.tracking_analysis;
+    let tracking_ok = is_continuous_beam_tracking(report);
     let (fill, border, title, desc, accent) = if *show_click_view {
         (
             Color32::from_rgb(48, 34, 16),
             palette::AMBER,
             "已强制显示点击口径（诊断用）",
             format!(
-                "本局为连续光束跟靶会话（{} 条逐 tick 事件），下方反应漏斗 / 拉枪动力学 / 点击牵拉均由光束 tick 伪造，不具备物理意义；请优先查看跟靶同步动力学与平滑度指标。",
+                "本局为光束武器逐 tick 会话（{} 条事件），下方反应漏斗 / 拉枪动力学 / 点击牵拉均由光束 tick 伪造，不具备物理意义；请优先查看平滑度与震颤指标。",
                 report.shot_events.len()
             ),
             palette::AMBER,
         )
-    } else {
+    } else if tracking_ok {
         (
             Color32::from_rgb(16, 40, 48),
             palette::CYAN,
@@ -720,6 +724,17 @@ pub(crate) fn render_tracking_view_switch(
                 tr.reversal_reaction_latency_ms_avg,
                 tr.steady_state_rmse_deg,
                 tr.time_on_target_pct
+            ),
+            palette::CYAN,
+        )
+    } else {
+        (
+            Color32::from_rgb(16, 40, 48),
+            palette::CYAN,
+            "光束逐 tick 转火 / 点射会话 — 已隐藏逐 tick 伪造的点击口径",
+            format!(
+                "光束武器逐 tick 记火（{} 条事件，四段耗时中位远低于人类点击下限），但本局未产生持续 >300ms 的跟靶段，跟靶同步动力学不可用。本视图保留真实的平滑度、震颤与局内疲劳指标。",
+                report.shot_events.len()
             ),
             palette::CYAN,
         )
@@ -741,7 +756,7 @@ pub(crate) fn render_tracking_view_switch(
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if *show_click_view {
-                        "恢复跟靶同步动力学视图"
+                        "恢复光束口径视图"
                     } else {
                         "改为显示点击口径（仅诊断）"
                     };
@@ -750,6 +765,41 @@ pub(crate) fn render_tracking_view_switch(
             });
             ui.add_space(3.0);
             ui.label(RichText::new(desc).size(11.5).color(palette::TEXT_PRIMARY));
+        });
+}
+
+/// 光束转火 / 点射场景下替代反应漏斗的说明卡（无跟靶段可展示时的占位）。
+pub(crate) fn draw_beam_switching_notice(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+    let f = &report.reaction_time_funnel_ms;
+    egui::Frame::none()
+        .fill(palette::BG_ROOT)
+        .stroke(Stroke::new(1.0, palette::BORDER))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(14.0, 12.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("本局无「一次开火 = 一次点击」口径可展示")
+                    .size(12.5)
+                    .strong()
+                    .color(palette::TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "解算层把 {} 条光束 tick 事件切分成逐条「甩枪」，四段反应漏斗合计仅 {:.1} ms（人类反应下限约 150–250 ms），拉枪幅度中位亦仅数度，因此反应漏斗、拉枪动力学与 Fitts 散点均已隐藏。",
+                    report.shot_events.len(),
+                    f.total_ttfs_avg
+                ))
+                .size(11.5)
+                .color(palette::TEXT_SECONDARY),
+            );
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new("可查看下方平滑度与高频震颤（源自 RawInput 真实轨迹），或切回点击口径查看原始解算值。")
+                    .size(11.0)
+                    .color(palette::TEXT_MUTED),
+            );
         });
 }
 

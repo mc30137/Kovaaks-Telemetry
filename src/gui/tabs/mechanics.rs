@@ -34,21 +34,32 @@ impl TelemetryTab for MechanicsFatigueTab {
         report: &AiCoachSessionReport,
         _ctx_state: &mut TabSharedContext<'_>,
     ) {
-        // 连续光束跟靶会话：转火效率、点击前牵拉罗盘都建立在「一次开火 = 一次点击」之上，
-        // 光束 tick 口径下无物理意义，自动切换为跟靶同步动力学 + 平滑度 + 疲劳视图。
-        let is_tracking = is_continuous_beam_tracking(report);
-        if is_tracking {
+        // 光束逐 tick 会话：转火效率、点击前牵拉罗盘都建立在「一次开火 = 一次点击」之上，
+        // 光束 tick 口径下无物理意义，自动隐藏点击口径。
+        // 其中「连续跟靶」展示跟靶同步动力学；「光束转火 / 点射」无跟靶段，只保留平滑度与疲劳。
+        let is_beam_tick = is_beam_tick_session(report);
+        if is_beam_tick {
             render_tracking_view_switch(ui, report, &mut self.show_click_view_in_tracking);
             ui.add_space(8.0);
 
             if !self.show_click_view_in_tracking {
-                render_section_card(
-                    ui,
-                    "区块 1：跟靶同步动力学 (Tracking Sync Dynamics)",
-                    |ui| {
-                        draw_tracking_analysis_section(ui, report);
-                    },
-                );
+                if is_continuous_beam_tracking(report) {
+                    render_section_card(
+                        ui,
+                        "区块 1：跟靶同步动力学 (Tracking Sync Dynamics)",
+                        |ui| {
+                            draw_tracking_analysis_section(ui, report);
+                        },
+                    );
+                } else {
+                    render_section_card(
+                        ui,
+                        "区块 1：点击口径不可用说明 (Click Metrics Not Applicable)",
+                        |ui| {
+                            draw_beam_switching_notice(ui, report);
+                        },
+                    );
+                }
 
                 ui.add_space(10.0);
 
