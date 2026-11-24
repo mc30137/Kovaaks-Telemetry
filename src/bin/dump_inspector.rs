@@ -106,6 +106,24 @@ fn dump_bot_subcomponents_detail(
     );
 }
 
+/// 打印当前武器挂载状态与本局累计计数器首读值，用于实机取证「开局挂载盲窗缺口」：
+/// 武器句柄挂载瞬间读到的 `ShotsFiredThisSession` 即游戏侧绝对累计值，可与官方 `.perf` 对账偏差互相印证。
+fn dump_weapon_mount_diagnostic(proc: &ProcessHandle, sampler: &MemorySampler) {
+    let d = sampler.inspect_weapon_mount_diagnostic(proc);
+    println!("\n=== Weapon Mount / Counter First-Read Diagnostics ===");
+    println!(
+        "  WeaponActor=0x{:X} | ShotsFired={} ShotsHit={} Damage={:.1} | StartupFastScan={}",
+        d.weapon_actor,
+        d.shots_fired_total,
+        d.shots_hit_total,
+        d.damage_total,
+        sampler.startup_fast_scan_active()
+    );
+    if d.weapon_actor == 0 {
+        println!("  [Warn] 武器句柄尚未挂载：本帧 shots_fired_total 恒为 0，开局盲窗仍开放");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let once_mode = args.iter().any(|a| a == "--once");
@@ -207,7 +225,10 @@ fn main() {
             dump_bot_subcomponents_detail(&proc, &mut reflector, &sampler, d.actor_addr);
         }
 
-        // 2. 打印 5 帧 @ 10Hz 实时快照 + 执行 1.0s 500Hz 采样基准测试
+        // 2. 打印武器挂载与计数器首读诊断（开局盲窗缺口取证）
+        dump_weapon_mount_diagnostic(&proc, &sampler);
+
+        // 3. 打印 5 帧 @ 10Hz 实时快照 + 执行 1.0s 500Hz 采样基准测试
         for step in 0..5 {
             if let Some(frame) =
                 sampler.sample_single_frame(&proc, &mut reflector, &raw_input, (step * 100) as f64)

@@ -33,6 +33,79 @@ const PROFILE_CHAR_BOUNDING_BOX_OFFSET: u64 = 0x00E0;
 /// UE4 标准基础几何静态网格（Sphere / Cylinder / Cube）的默认单位半径/半边长（50.0 cm，直径 100.0 cm）
 const UE4_UNIT_PRIM_HALF_EXTENT_CM: f32 = 50.0;
 
+/// 常规句柄重扫周期（ms）：正常对局与纯菜单稳态均按此周期刷新玩家 / Bot / 武器句柄
+const REGULAR_ACTOR_SCAN_INTERVAL_MS: f64 = 500.0;
+
+/// 开局快扫周期（ms）：已有存活靶标但武器句柄未就绪，或处于开局快扫窗口时启用
+const STARTUP_FAST_SCAN_INTERVAL_MS: f64 = 50.0;
+
+/// 开局轻量探测周期（ms）：无已注册 Bot 时仅探测 UWorld/Pawn/武器句柄链路
+const STARTUP_PROBE_INTERVAL_MS: f64 = 50.0;
+
+/// 单次开局快扫窗口的最长持续时间（ms），到期自动回落 500ms 常规周期，
+/// 防止纯菜单（玩家手持武器但不进入挑战）长期高频扫描。
+const STARTUP_FAST_SCAN_MAX_WINDOW_MS: f64 = 3000.0;
+
+/// 纯逻辑：判定本次采样是否需要执行开局轻量探测（仅在没有任何存活靶标时才探测）。
+///
+/// 没有存活靶标 = 菜单 / 切图 / 回合间 / 上一回合残留句柄全部处于待重生状态，
+/// 正是「新回合即将开始、Bot 与武器句柄尚未挂载」的盲窗场景；此时无需担心对局中额外读取。
+fn startup_probe_due(no_alive_bot: bool, since_last_probe_ms: Option<f64>) -> bool {
+    if !no_alive_bot {
+        return false;
+    }
+    match since_last_probe_ms {
+        None => true,
+        Some(dt) => dt >= STARTUP_PROBE_INTERVAL_MS,
+    }
+}
+
+/// 纯逻辑：本次完整句柄重扫的间隔（ms）。
+///
+/// - 已有存活靶标但武器句柄为 0：挑战开局瞬间武器尚未挂载，维持 50ms 快扫直至挂载完成；
+/// - 处于开局快扫窗口：UWorld 已切换 / Pawn 已重生 / 武器已挂载但 Bot 尚未注册，按 50ms 快扫；
+/// - 其余（纯菜单、正常对局）：500ms 常规周期，保证读取负载与功耗不升高。
+fn resolve_rescan_interval_ms(
+    any_alive_bot: bool,
+    weapon_actor: u64,
+    startup_fast_scan: bool,
+) -> f64 {
+    if startup_fast_scan || (any_alive_bot && weapon_actor == 0) {
+        STARTUP_FAST_SCAN_INTERVAL_MS
+    } else {
+        REGULAR_ACTOR_SCAN_INTERVAL_MS
+    }
+}
+
+/// 纯逻辑：武器句柄是否发生「挂载 / 换实例」跃变。
+///
+/// - `0 -> 非 0`：武器刚挂载（挑战开局）；
+/// - `旧指针 -> 新指针`：新回合重建了武器实例（快速重开时旧实例已被销毁）；
+/// - `-> 0`：武器已卸载（回合结束回到菜单），不构成开局信号。
+fn is_weapon_mount_transition(prev: u64, current: u64) -> bool {
+    current != 0 && current != prev
+}
+
+/// 开局快扫状态机：把「UWorld 切换 / Pawn 重生 / 武器挂载」的发现延迟从最长 500ms 压缩到 ≤ 50ms。
+#[derive(Debug, Clone, Copy, Default)]
+struct StartupScanState {
+    /// 开局快扫窗口起始 QPC ticks（`None` 表示当前不处于快扫窗口）
+    window_start_ticks: Option<i64>,
+    /// 上一次开局轻量探测的 QPC ticks
+    last_probe_ticks: Option<i64>,
+    /// 上一次观测到的武器句柄（用于识别挂载 / 换实例跃变）
+    last_weapon_actor: u64,
+}
+
+/// 供 `dump-inspector` 取证开局挂载缺口的武器句柄与计数器首读值
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WeaponMountDiagnostic {
+    pub weapon_actor: u64,
+    pub shots_fired_total: u32,
+    pub shots_hit_total: u32,
+    pub damage_total: f32,
+}
+
 /// 500Hz 采样窗口性能与抖动基准汇总
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SamplerTelemetryStats {
@@ -146,6 +219,8 @@ pub struct MemorySampler {
     non_bot_actors_cache: HashSet<u64>,
     last_actor_scan_ticks: Option<i64>,
     tick_counter: usize,
+    /// 开局快扫状态机（无已注册 Bot 时按 50ms 探测 UWorld / Pawn / 武器跃变）
+    startup_scan: StartupScanState,
     // 反射解析出的 KovaaK's 专用偏移
     pub gamestate_characters_off: u32,
     pub pawn_weapon_handler_off: u32,
@@ -187,6 +262,7 @@ impl MemorySampler {
             non_bot_actors_cache: HashSet::with_capacity(4096),
             last_actor_scan_ticks: None,
             tick_counter: 0,
+            startup_scan: StartupScanState::default(),
             gamestate_characters_off: 0x02F0,
             pawn_weapon_handler_off: 0x05B8,
             pawn_cached_weapons_off: 0x0940,
@@ -704,6 +780,138 @@ impl MemorySampler {
         out
     }
 
+    /// 轻量读取 `(UWorld, 玩家 Pawn)`，不触发完整 Actor / 碰撞体扫描。
+    ///
+    /// 仅 6 次 `ReadProcessMemory`（UWorld → GameInstance → LocalPlayers[0] → PlayerController → Pawn），
+    /// 任一环节失败即返回 `None`（比赛 / 切图瞬间）。
+    fn probe_world_and_pawn(&self, proc: &ProcessHandle) -> Option<(u64, u64)> {
+        let uworld: u64 = proc.read_val(self.globals.gworld_addr)?;
+        if uworld == 0 {
+            return None;
+        }
+        let gi: u64 = proc.read_val(uworld + self.registry.uworld_owning_game_instance as u64)?;
+        if gi == 0 {
+            return None;
+        }
+        let lp_arr: u64 = proc.read_val(gi + self.registry.game_instance_local_players as u64)?;
+        if lp_arr == 0 {
+            return None;
+        }
+        let lp0: u64 = proc.read_val(lp_arr)?;
+        if lp0 == 0 {
+            return None;
+        }
+        let pc: u64 = proc.read_val(lp0 + self.registry.local_player_player_controller as u64)?;
+        if pc == 0 {
+            return None;
+        }
+        let pawn: u64 = proc.read_val(pc + self.registry.pc_acknowledged_pawn as u64)?;
+        Some((uworld, pawn))
+    }
+
+    /// 开局轻量探测：仅在「当前没有任何存活靶标」（菜单 / 切图 / 回合间 / 上一回合残留句柄待重生）时
+    /// 按 50ms 周期执行。
+    ///
+    /// 目的：挑战开局瞬间 Bot 与武器句柄同时晚于回合开始挂载，而完整重扫周期为 500ms，
+    /// 导致最长 500ms 内既无 Bot 帧（`src/main.rs` 只把 `active_bots_count > 0` 的帧写入环形缓冲）
+    /// 又丢失武器计数器基线。本探测把「UWorld 切换 / Pawn 重生 / 武器挂载或换实例」的发现延迟
+    /// 压缩到 ≤ 50ms，并立即强制一次完整重扫。
+    ///
+    /// 功耗上界：每次探测 ≤ 6（Pawn 链路）+ ≤ 6（武器 NativeWeapons 优先路径）≈ 12 次读取，
+    /// 20 Hz 即 ≤ 240 次/秒；正常对局 500Hz × (2 + N) 次/秒（≥ 1000 次/秒）远高于此，
+    /// 且探测仅在无存活靶标时启用，快扫窗口最长 3s 后自动回落 500ms 常规周期。
+    fn probe_startup_transition(&mut self, proc: &ProcessHandle, now_ticks: i64, no_alive_bot: bool) {
+        let since_last_probe_ms = self
+            .startup_scan
+            .last_probe_ticks
+            .map(|prev| self.clock.ticks_to_ms(now_ticks - prev));
+        if !startup_probe_due(no_alive_bot, since_last_probe_ms) {
+            return;
+        }
+        self.startup_scan.last_probe_ticks = Some(now_ticks);
+
+        let Some((uworld, pawn)) = self.probe_world_and_pawn(proc) else {
+            return;
+        };
+
+        // 首帧基准为 0 时不视为「变化」，避免首次采样就误开快扫窗口
+        let world_changed = self.cached_player.uworld != 0 && uworld != self.cached_player.uworld;
+        let pawn_changed =
+            self.cached_player.player_pawn != 0 && pawn != self.cached_player.player_pawn;
+        let weapon_actor = self.resolve_weapon_actor(proc, pawn);
+        let weapon_mounted =
+            is_weapon_mount_transition(self.startup_scan.last_weapon_actor, weapon_actor);
+        self.startup_scan.last_weapon_actor = weapon_actor;
+
+        if world_changed || pawn_changed || weapon_mounted {
+            // 开启开局快扫窗口，并强制本次采样立即执行完整重扫（不等下一个 500ms 周期）
+            self.startup_scan.window_start_ticks = Some(now_ticks);
+            self.last_actor_scan_ticks = None;
+        }
+    }
+
+    /// 当前是否处于开局快扫窗口（供 `dump-inspector` 实机取证）
+    pub fn startup_fast_scan_active(&self) -> bool {
+        self.startup_scan.window_start_ticks.is_some()
+    }
+
+    /// 读取当前武器实例的本局累计计数器 `(开火, 命中, 伤害)`。
+    ///
+    /// 武器句柄未挂载或读取失败时返回 `None`，由调用方回退为零值。
+    fn read_weapon_counters(&self, proc: &ProcessHandle) -> Option<(u32, u32, f32)> {
+        if self.cached_player.weapon_actor == 0 {
+            return None;
+        }
+        let base_off = self
+            .weap_shots_hit_session_off
+            .min(self.weap_shots_fired_session_off);
+        let mut wbuf = [0u8; 36];
+        if !proc.read_bytes(
+            self.cached_player.weapon_actor + base_off as u64,
+            &mut wbuf,
+        ) {
+            return None;
+        }
+        let hit_idx = (self.weap_shots_hit_session_off - base_off) as usize;
+        let fired_idx = (self.weap_shots_fired_session_off - base_off) as usize;
+        let dmg_idx = (self.weap_damage_session_off - base_off) as usize;
+        let shots_hit_total = i32::from_le_bytes(
+            wbuf[hit_idx..hit_idx + 4]
+                .try_into()
+                .expect("命中计数器切片长度恒为 4"),
+        )
+        .max(0) as u32;
+        let shots_fired_total = i32::from_le_bytes(
+            wbuf[fired_idx..fired_idx + 4]
+                .try_into()
+                .expect("开火计数器切片长度恒为 4"),
+        )
+        .max(0) as u32;
+        let damage_total = if dmg_idx + 4 <= wbuf.len() {
+            f32::from_le_bytes(
+                wbuf[dmg_idx..dmg_idx + 4]
+                    .try_into()
+                    .expect("伤害计数器切片长度恒为 4"),
+            )
+        } else {
+            0.0
+        };
+        Some((shots_fired_total, shots_hit_total, damage_total))
+    }
+
+    /// 供 `dump-inspector --once` 调用的开局挂载缺口取证接口：
+    /// 返回当前武器句柄与「首次读到的绝对累计计数」，用于核对官方 `.perf` 与遥测 span 的开局偏差。
+    pub fn inspect_weapon_mount_diagnostic(&self, proc: &ProcessHandle) -> WeaponMountDiagnostic {
+        let (shots_fired_total, shots_hit_total, damage_total) =
+            self.read_weapon_counters(proc).unwrap_or((0, 0, 0.0));
+        WeaponMountDiagnostic {
+            weapon_actor: self.cached_player.weapon_actor,
+            shots_fired_total,
+            shots_hit_total,
+            damage_total,
+        }
+    }
+
     /// 周期性刷新玩家与 Bot 句柄（对静态场景 Actor 使用负缓存，并对已识别 Bot 按 `actor_addr` 缓存碰撞几何，常规重扫耗时 `< 20 μs`）
     pub fn refresh_actor_handles(
         &mut self,
@@ -751,6 +959,8 @@ impl MemorySampler {
             player_pawn,
             weapon_actor,
         };
+        // 同步开局探测的武器基线，避免完整重扫后把同一句柄重复判定为「新挂载」
+        self.startup_scan.last_weapon_actor = weapon_actor;
 
         let mut candidate_actors = Vec::with_capacity(MAX_TRACKED_BOTS);
 
@@ -901,14 +1111,33 @@ impl MemorySampler {
         timestamp_ms: f64,
     ) -> Option<WorldFrameSnapshot> {
         let now_ticks = self.clock.now_ticks();
-        // 仅当场上已有存活靶标但玩家武器句柄尚未挂载（挑战刚开始瞬间）时启用 50ms 快扫；
-        // 纯菜单无靶标或正常对局中一律维持 500ms 常规扫描周期。
         let any_alive_bot = self.cached_bots.iter().any(|b| b.health > 0.0);
-        let rescan_interval_ms = if any_alive_bot && self.cached_player.weapon_actor == 0 {
-            50.0
-        } else {
-            500.0
+
+        // 0. 开局轻量探测：无存活靶标时按 50ms 探测 UWorld / Pawn / 武器跃变，
+        //    发现开局信号即开启快扫窗口并强制本次完整重扫（详见 probe_startup_transition）。
+        self.probe_startup_transition(proc, now_ticks, !any_alive_bot);
+
+        // 已有存活靶标说明 Bot 已挂载完成，快扫窗口使命结束，关闭以避免多余高频扫描
+        if any_alive_bot {
+            self.startup_scan.window_start_ticks = None;
+        }
+        // 快扫窗口到期自动回落（防纯菜单长期高频扫描）
+        let startup_fast_scan = match self.startup_scan.window_start_ticks {
+            Some(t0) => {
+                if self.clock.ticks_to_ms(now_ticks - t0) <= STARTUP_FAST_SCAN_MAX_WINDOW_MS {
+                    true
+                } else {
+                    self.startup_scan.window_start_ticks = None;
+                    false
+                }
+            }
+            None => false,
         };
+        let rescan_interval_ms = resolve_rescan_interval_ms(
+            any_alive_bot,
+            self.cached_player.weapon_actor,
+            startup_fast_scan,
+        );
         let should_rescan = match self.last_actor_scan_ticks {
             None => true,
             Some(prev) => self.clock.ticks_to_ms(now_ticks - prev) >= rescan_interval_ms,
@@ -943,33 +1172,8 @@ impl MemorySampler {
         let (mouse_dx, mouse_dy, lmb_pressed) = raw_input.consume_frame_delta();
 
         // 3. 单次 36 字节 ReadProcessMemory 读取 WeaponParentActor 本局统计计数器
-        let mut shots_fired_total = 0u32;
-        let mut shots_hit_total = 0u32;
-        let mut damage_total = 0.0f32;
-        if self.cached_player.weapon_actor != 0 {
-            let base_off = self
-                .weap_shots_hit_session_off
-                .min(self.weap_shots_fired_session_off);
-            let mut wbuf = [0u8; 36];
-            if proc.read_bytes(
-                self.cached_player.weapon_actor + base_off as u64,
-                &mut wbuf,
-            ) {
-                let hit_idx = (self.weap_shots_hit_session_off - base_off) as usize;
-                let fired_idx = (self.weap_shots_fired_session_off - base_off) as usize;
-                let dmg_idx = (self.weap_damage_session_off - base_off) as usize;
-                shots_hit_total =
-                    i32::from_le_bytes(wbuf[hit_idx..hit_idx + 4].try_into().unwrap()).max(0)
-                        as u32;
-                shots_fired_total =
-                    i32::from_le_bytes(wbuf[fired_idx..fired_idx + 4].try_into().unwrap()).max(0)
-                        as u32;
-                if dmg_idx + 4 <= wbuf.len() {
-                    damage_total =
-                        f32::from_le_bytes(wbuf[dmg_idx..dmg_idx + 4].try_into().unwrap());
-                }
-            }
-        }
+        let (shots_fired_total, shots_hit_total, damage_total) =
+            self.read_weapon_counters(proc).unwrap_or((0, 0, 0.0));
 
         // 4. Bot 快照读取：每个 Bot 单次批量读取 RootComponent（含 RelativeLocation、RelativeScale3D、ComponentVelocity）
         let mut bots = [BotSnapshot::default(); MAX_TRACKED_BOTS];
@@ -1142,5 +1346,104 @@ impl MemorySampler {
             },
             max_interval_jitter_ms: max_jitter_ms,
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证开局轻量探测仅在「没有任何存活靶标」时启用：
+    /// - 有存活靶标（正常对局）一律不探测，避免对局中额外读取；
+    /// - 无存活靶标时首次采样立即探测，之后受 50ms 周期约束。
+    #[test]
+    fn test_startup_probe_only_without_registered_bots() {
+        assert!(
+            !startup_probe_due(false, None),
+            "存在存活靶标时不得执行开局探测"
+        );
+        assert!(
+            !startup_probe_due(false, Some(10_000.0)),
+            "存在存活靶标时即使久未探测也不得执行"
+        );
+        assert!(
+            startup_probe_due(true, None),
+            "无存活靶标时首次采样应立即探测"
+        );
+        assert!(
+            !startup_probe_due(true, Some(STARTUP_PROBE_INTERVAL_MS * 0.5)),
+            "距上次探测不足 50ms 时应跳过，避免每帧都探测"
+        );
+        assert!(
+            startup_probe_due(true, Some(STARTUP_PROBE_INTERVAL_MS)),
+            "距上次探测达到 50ms 周期应再次探测"
+        );
+    }
+
+    /// 验证重扫周期契约：开局（快扫窗口内 / 武器未挂载但已有存活靶标）为 50ms，
+    /// 正常对局与纯菜单稳态维持 500ms，确保读取负载与功耗不整体升高。
+    #[test]
+    fn test_rescan_interval_prefers_fast_scan_on_startup() {
+        // 纯菜单：无 Bot、无武器、无快扫窗口 => 500ms
+        assert_eq!(
+            resolve_rescan_interval_ms(false, 0, false),
+            REGULAR_ACTOR_SCAN_INTERVAL_MS
+        );
+        // 正常对局：有 Bot、武器已挂载、无快扫窗口 => 500ms
+        assert_eq!(
+            resolve_rescan_interval_ms(true, 0x1234, false),
+            REGULAR_ACTOR_SCAN_INTERVAL_MS
+        );
+        // 开局：Bot 已挂载但武器未就绪 => 50ms 快扫
+        assert_eq!(
+            resolve_rescan_interval_ms(true, 0, false),
+            STARTUP_FAST_SCAN_INTERVAL_MS
+        );
+        // 开局：处于快扫窗口（武器或 Pawn 刚跃变） => 50ms 快扫
+        assert_eq!(
+            resolve_rescan_interval_ms(false, 0x1234, true),
+            STARTUP_FAST_SCAN_INTERVAL_MS
+        );
+        // 快扫窗口内即使已有存活 Bot 与武器，仍维持 50ms（直至窗口关闭）
+        assert_eq!(
+            resolve_rescan_interval_ms(true, 0x1234, true),
+            STARTUP_FAST_SCAN_INTERVAL_MS
+        );
+    }
+
+    /// 验证武器跃变判定：0 -> 非0（挂载）与非0 -> 非0（新回合重建实例）视为开局信号，
+    /// 保持同一句柄与卸载（-> 0）均不视为开局信号。
+    #[test]
+    fn test_weapon_mount_transition_detection() {
+        assert!(is_weapon_mount_transition(0, 0xAABB), "武器刚挂载应视为跃变");
+        assert!(
+            is_weapon_mount_transition(0xAABB, 0xCCDD),
+            "快速重开时武器实例重建（指针变化）应视为跃变"
+        );
+        assert!(
+            !is_weapon_mount_transition(0xAABB, 0xAABB),
+            "同一武器句柄不应视为跃变"
+        );
+        assert!(
+            !is_weapon_mount_transition(0xAABB, 0),
+            "武器卸载（-> 0）不应视为开局跃变"
+        );
+        assert!(
+            !is_weapon_mount_transition(0, 0),
+            "持续无武器不应视为跃变"
+        );
+    }
+
+    /// 验证快扫窗口上限常量为 3s，且显著大于常规重扫周期（保证窗口内至少能完成多次重扫）。
+    #[test]
+    fn test_startup_window_bounds_are_sane() {
+        assert_eq!(STARTUP_FAST_SCAN_MAX_WINDOW_MS, 3000.0);
+        assert!(
+            STARTUP_FAST_SCAN_MAX_WINDOW_MS >= REGULAR_ACTOR_SCAN_INTERVAL_MS,
+            "快扫窗口必须覆盖至少一个常规重扫周期"
+        );
+        assert!(
+            STARTUP_FAST_SCAN_INTERVAL_MS < REGULAR_ACTOR_SCAN_INTERVAL_MS,
+            "快扫周期必须严格短于常规周期"
+        );
     }
 }

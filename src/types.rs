@@ -69,6 +69,12 @@ pub struct IntegrityCheck {
     pub official_shots_hit: u32,
     pub telemetry_shots_hit: u32,
     pub official_score: f32,
+    /// 开局挂载盲窗基线补偿：首帧计数器已含、但帧窗口增量未覆盖的开火数（0 表示未补偿）
+    #[serde(default)]
+    pub opening_baseline_compensated_fired: u32,
+    /// 开局挂载盲窗基线补偿：命中数补偿量（0 表示未补偿）
+    #[serde(default)]
+    pub opening_baseline_compensated_hit: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -291,4 +297,7 @@ pub struct AiCoachSessionReport {
     pub directional_anisotropy_8way: DirectionalAnisotropy8Way,
     pub intra_run_fatigue_segments: Vec<FatigueSegment>,
     pub shot_events: Vec<ShotEventRecord>,
+    /// 是否为连续光束武器跟靶会话（基于计数器批量写入特征判定；为 true 时不产出离散甩枪与点击牵拉指标）
+    #[serde(default)]
+    pub is_beam_tracking_session: bool,
 }
