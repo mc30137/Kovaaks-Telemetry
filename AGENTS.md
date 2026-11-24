@@ -155,7 +155,8 @@ cargo test --test synthetic_replay_test
 7. **光束转火 / 点射的解算层仍逐 tick 切分**：`StaticSwitchingVox` 这类会话已在展示层隐藏点击口径，但其 `shot_events` 仍是 3500+ 条伪事件，`flick_kinetics.total_flicks_analyzed`（实测 2650）、`target_switching` 等聚合字段依旧被污染，属**任务包 E 的解算层职责**。
 
 ### 2.5 第二阶段任务包 F（GUI 模块化与光束口径自适应）—— 已完成（真机 UI 复核待人工）
-> 分支 `feat/task-f-gui-modular-and-ux`，提交 `2436a98`（模块拆分 + 跟靶视图自适应）、`acce04b`（光束转火判定补齐）、`ab8f1f9`（2026-11-24 会话归档）。**只改动了 `src/gui/`**，未触碰任何冻结区。
+> 分支 `feat/task-f-gui-modular-and-ux`，提交 `2436a98`（模块拆分 + 跟靶视图自适应）、`acce04b`（光束转火判定补齐）、`ab8f1f9`（2026-11-24 会话归档）、`60bdd01`（本交接文档更新）。
+> **代码改动仅涉及 `src/gui/`，未触碰任何冻结区**；`ab8f1f9` 只新增 `output/sessions/2026-11-24/`，`60bdd01` 只改本文件与镜像文档。
 
 - **模块拆分**：`src/gui/app.rs` 由 `5265` 行降至约 `1070` 行壳层，新增：
   - `theme.rs`：`palette` 调色板常量与 `configure_visuals_and_fonts`（中文字体 / 暗色视觉）；
