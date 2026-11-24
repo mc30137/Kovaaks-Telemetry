@@ -17,8 +17,9 @@ use eframe::egui::{
 use crate::gui::coach_panel::AiCoachPanel;
 use crate::gui::data::{
     format_timestamp_short, has_shot_events, is_beam_batched_session, is_beam_tick_session,
-    is_continuous_beam_tracking, is_legacy_beam_false_kill_sample, matches_query,
-    scan_sessions_recursive_one_level, ttk_sample_valid, SessionSummaryEntry,
+    is_continuous_beam_tracking, is_legacy_beam_false_kill_sample, kpi_metric_mode, matches_query,
+    opening_baseline_compensation, scan_sessions_recursive_one_level, ttk_sample_valid,
+    KpiMetricMode, SessionSummaryEntry,
 };
 use crate::gui::tabs::{
     ActiveTabId, HeatmapTab, MechanicsFatigueTab, Polar8WayTab, ProgressionTab,
@@ -757,6 +758,25 @@ fn render_session_header_bar(
             // 避免 Tab 1 / Tab 5 的「0 发」被误读为本局没开火。
             render_mini_pill(ui, "解算层未产出逐发事件", palette::AMBER);
         }
+        // 任务包 E：开局挂载盲窗的计数器基线补偿。telemetry_shots_fired 已包含该增量，
+        // 不标注会让用户误以为遥测多发或对账口径不一致。
+        if let Some((comp_fired, comp_hit)) = opening_baseline_compensation(report) {
+            render_mini_pill(
+                ui,
+                &format!("含开局盲窗基线补偿 +{} 发", comp_fired),
+                palette::AMBER,
+            )
+            .on_hover_text(format!(
+                "挑战开始瞬间武器 / Bot 句柄尚未挂载，首帧计数器已包含的开火数无法被帧窗口增量覆盖。\n\
+                 任务包 E 采样层以首帧计数器基线补偿：+{} 发开火 / +{} 发命中（官方 {} 发）。\n\
+                 因此 Accuracy 卡中的「遥测 {}/{} 发」已包含这部分补偿，并非重复计数。",
+                comp_fired,
+                comp_hit,
+                ic.official_shots_fired,
+                ic.telemetry_shots_hit,
+                ic.telemetry_shots_fired
+            ));
+        }
         render_mini_pill(
             ui,
             &format!("时长 {:.1}s", meta.duration_sec),
@@ -801,16 +821,23 @@ fn render_session_header_bar(
     });
 }
 
+/// 全局 6 卡片 KPI 横幅。
+///
+/// 任务包 F2：按 [`KpiMetricMode`] 分三种口径渲染，避免在光束会话下展示无物理意义的
+/// 「Initial On-Target 0.0%」「点击牵拉空枪 0 次」「路径效率 0.0%」。
+/// 真实点击 / 甩枪局完全保持原有 6 卡字段。
 fn render_global_kpi_ribbon(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+    let mode = kpi_metric_mode(report);
     let ic = &report.session_meta.integrity_check;
     let sum = &report.overall_summary;
     let fk = &report.flick_kinetics;
     let ilc = &fk.initial_landing_classification_pct;
     let sw = &report.target_switching;
     let sm = &report.smoothness_and_mechanics;
+    let tr = &report.tracking_analysis;
 
     ui.columns(6, |cols| {
-        // 1. Official Score & Kills
+        // 1. Official Score & Kills（三种口径一致）
         render_kpi_card(
             &mut cols[0],
             "Official Score",
@@ -819,7 +846,7 @@ fn render_global_kpi_ribbon(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
             palette::GOLD,
         );
 
-        // 2. Accuracy
+        // 2. Accuracy（三种口径一致）
         let acc_color = if sum.accuracy_pct >= 85.0 {
             palette::GREEN
         } else if sum.accuracy_pct >= 65.0 {
@@ -868,48 +895,159 @@ fn render_global_kpi_ribbon(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
             palette::CYAN,
         );
 
-        // 4. Initial On-Target
-        let ont_color = if ilc.on_target_initial >= 55.0 {
-            palette::GREEN
-        } else if ilc.on_target_initial >= 35.0 {
-            palette::AMBER
-        } else {
-            palette::RED
-        };
-        render_kpi_card(
-            &mut cols[3],
-            "Initial On-Target",
-            &format!("{:.1}%", ilc.on_target_initial),
-            &format!("过冲 {:.1}%  •  不足 {:.1}%", ilc.overshoot, ilc.undershoot),
-            ont_color,
-        );
+        // 4 ~ 6 按会话口径分流
+        match mode {
+            KpiMetricMode::Click => {
+                // 4. Initial On-Target
+                let ont_color = if ilc.on_target_initial >= 55.0 {
+                    palette::GREEN
+                } else if ilc.on_target_initial >= 35.0 {
+                    palette::AMBER
+                } else {
+                    palette::RED
+                };
+                render_kpi_card(
+                    &mut cols[3],
+                    "Initial On-Target",
+                    &format!("{:.1}%", ilc.on_target_initial),
+                    &format!("过冲 {:.1}%  •  不足 {:.1}%", ilc.overshoot, ilc.undershoot),
+                    ont_color,
+                );
 
-        // 5. Switch Path Efficiency
-        let eff_pct = sw.avg_path_efficiency_ratio * 100.0;
-        render_kpi_card(
-            &mut cols[4],
-            "Switch Path Efficiency",
-            &format!("{:.1}%", eff_pct),
-            &format!("停火迟滞 {:.0} ms", sw.avg_overkill_stop_delay_ms),
-            palette::VIOLET,
-        );
+                // 5. Switch Path Efficiency
+                let eff_pct = sw.avg_path_efficiency_ratio * 100.0;
+                render_kpi_card(
+                    &mut cols[4],
+                    "Switch Path Efficiency",
+                    &format!("{:.1}%", eff_pct),
+                    &format!("停火迟滞 {:.0} ms", sw.avg_overkill_stop_delay_ms),
+                    palette::VIOLET,
+                );
 
-        // 6. Mechanics & Tremor
-        let click_misses = sm.click_disturbance.click_tension_induced_misses_count;
-        let mech_color = if sm.high_freq_tremor_8_25hz_power_ratio > 0.18 || click_misses >= 5 {
-            palette::RED
-        } else if click_misses >= 2 {
-            palette::AMBER
-        } else {
-            palette::TEAL
-        };
-        render_kpi_card(
-            &mut cols[5],
-            "Mechanics & Tremor",
-            &format!("LDLJ {:.2}", sm.log_dimensionless_jerk_avg),
-            &format!("点击牵拉空枪 {} 次", click_misses),
-            mech_color,
-        );
+                // 6. Mechanics & Tremor
+                let click_misses = sm.click_disturbance.click_tension_induced_misses_count;
+                let mech_color = if sm.high_freq_tremor_8_25hz_power_ratio > 0.18
+                    || click_misses >= 5
+                {
+                    palette::RED
+                } else if click_misses >= 2 {
+                    palette::AMBER
+                } else {
+                    palette::TEAL
+                };
+                render_kpi_card(
+                    &mut cols[5],
+                    "Mechanics & Tremor",
+                    &format!("LDLJ {:.2}", sm.log_dimensionless_jerk_avg),
+                    &format!("点击牵拉空枪 {} 次", click_misses),
+                    mech_color,
+                );
+            }
+            KpiMetricMode::BeamTracking => {
+                // 4. 跟靶在靶率与速度增益：替代初始着陆分类（光束 tick 口径下无意义）
+                let tot_color = if tr.time_on_target_pct >= 50.0 {
+                    palette::GREEN
+                } else if tr.time_on_target_pct >= 25.0 {
+                    palette::CYAN
+                } else {
+                    palette::AMBER
+                };
+                let gain_sub = match tr.velocity_gain_p25_p75 {
+                    Some([p25, p75]) => format!(
+                        "Gain {:.3}  [P25–P75 {:.3}~{:.3}]",
+                        tr.velocity_gain_mean, p25, p75
+                    ),
+                    None => format!("速度增益 Gain {:.3}", tr.velocity_gain_mean),
+                };
+                render_kpi_card(
+                    &mut cols[3],
+                    "Tracking On-Target / Gain",
+                    &format!("{:.1}%", tr.time_on_target_pct),
+                    &gain_sub,
+                    tot_color,
+                );
+
+                // 5. 路径效率：光束口径下解算层可能不提供（0.0），此时显示「—」而非 0.0%
+                let eff_pct = sw.avg_path_efficiency_ratio * 100.0;
+                let (eff_head, eff_sub) = if sw.avg_path_efficiency_ratio > 0.0 {
+                    (format!("{:.1}%", eff_pct), "转火路径直度".to_string())
+                } else {
+                    ("—".to_string(), "光束口径未提供路径效率".to_string())
+                };
+                render_kpi_card(
+                    &mut cols[4],
+                    "Switch Path Efficiency",
+                    &eff_head,
+                    &eff_sub,
+                    palette::VIOLET,
+                );
+
+                // 6. 平滑度与震颤：去除「点击牵拉空枪」字样
+                let tremor = sm.high_freq_tremor_8_25hz_power_ratio;
+                let mech_color = if tremor > 0.18 {
+                    palette::RED
+                } else if tremor > 0.10 {
+                    palette::AMBER
+                } else {
+                    palette::TEAL
+                };
+                render_kpi_card(
+                    &mut cols[5],
+                    "Mechanics & Tremor",
+                    &format!("LDLJ {:.2}", sm.log_dimensionless_jerk_avg),
+                    &format!("8-25Hz 震颤比 {:.3}", tremor),
+                    mech_color,
+                );
+            }
+            KpiMetricMode::BeamSwitching => {
+                // 4. 过杀停火延迟：与武器模式无关，光束转火下唯一可信的转火指标
+                let overkill = sw.avg_overkill_stop_delay_ms;
+                let ok_color = if overkill <= 60.0 {
+                    palette::GREEN
+                } else if overkill <= 120.0 {
+                    palette::AMBER
+                } else {
+                    palette::RED
+                };
+                render_kpi_card(
+                    &mut cols[3],
+                    "过杀停火延迟",
+                    &format!("{:.0} ms", overkill),
+                    "击杀后停止多余开火并切靶的耗时",
+                    ok_color,
+                );
+
+                // 5. 轨迹平滑度（LDLJ）：替代无意义的路径效率
+                render_kpi_card(
+                    &mut cols[4],
+                    "轨迹平滑度 (LDLJ)",
+                    &format!("{:.2}", sm.log_dimensionless_jerk_avg),
+                    &format!("速度变异系数 {:.3}", sm.velocity_cv_steady),
+                    palette::CYAN,
+                );
+
+                // 6. 生理震颤：替代点击前牵拉计数
+                let tremor = sm.high_freq_tremor_8_25hz_power_ratio;
+                let tremor_color = if tremor > 0.18 {
+                    palette::RED
+                } else if tremor > 0.10 {
+                    palette::AMBER
+                } else {
+                    palette::GREEN
+                };
+                render_kpi_card(
+                    &mut cols[5],
+                    "8-25Hz 生理震颤比",
+                    &format!("{:.3}", tremor),
+                    if tremor > 0.18 {
+                        "⚠ 超过 0.18 预警阈值"
+                    } else {
+                        "处于正常范围 (≤ 0.18)"
+                    },
+                    tremor_color,
+                );
+            }
+        }
     });
 }
 
@@ -918,7 +1056,8 @@ mod tests {
     use super::*;
     use crate::gui::data::{
         has_smoothness_metrics, has_shot_events, history_ttk_values, is_beam_tick_session,
-        is_continuous_beam_tracking, ttk_sample_valid_with_shots,
+        is_continuous_beam_tracking, kpi_metric_mode, opening_baseline_compensation,
+        ttk_sample_valid_with_shots, KpiMetricMode,
     };
     use crate::types::ShotEventRecord;
 
@@ -1111,5 +1250,80 @@ mod tests {
         let normal = make_tracking_report(false, 102, 102, 560.0);
         assert!(has_shot_events(&normal));
         assert!(!is_continuous_beam_tracking(&normal));
+    }
+
+    /// 任务包 F2：权威字段 `is_beam_tracking_session`（`#[serde(default)]`）的接入与旧 JSON 兼容。
+    ///
+    /// 用「序列化 -> 删除字段 -> 反序列化」模拟两代格式，避免测试依赖具体的 `output/sessions` 文件。
+    #[test]
+    fn test_beam_flag_serde_compat_and_kpi_mode() {
+        let mut report = AiCoachSessionReport::default();
+        report.tracking_analysis.applicable = true;
+        report.tracking_analysis.velocity_gain_mean = 0.971;
+        report.tracking_analysis.time_on_target_pct = 23.7;
+        report.is_beam_tracking_session = true;
+        report
+            .session_meta
+            .integrity_check
+            .opening_baseline_compensated_fired = 314;
+        report
+            .session_meta
+            .integrity_check
+            .opening_baseline_compensated_hit = 60;
+
+        // —— 新格式（任务包 E）：显式携带权威字段 ——
+        let json = serde_json::to_string(&report).expect("报告应可序列化");
+        let parsed: AiCoachSessionReport = serde_json::from_str(&json).expect("新格式应可反序列化");
+        assert!(parsed.is_beam_tracking_session);
+        // 0 条逐发事件时逐 tick 启发式必然失效，必须靠权威字段判为光束口径
+        assert!(!has_shot_events(&parsed));
+        assert!(is_beam_tick_session(&parsed));
+        assert!(is_continuous_beam_tracking(&parsed));
+        assert_eq!(kpi_metric_mode(&parsed), KpiMetricMode::BeamTracking);
+        assert_eq!(opening_baseline_compensation(&parsed), Some((314, 60)));
+
+        // —— 旧格式（2026-11-22 / 2026-11-24 之前导出）：字段缺失，反序列化为 false ——
+        let legacy_json = json.replace(",\"is_beam_tracking_session\":true", "");
+        assert!(!legacy_json.contains("is_beam_tracking_session"));
+        let legacy: AiCoachSessionReport =
+            serde_json::from_str(&legacy_json).expect("旧格式应可反序列化");
+        assert!(!legacy.is_beam_tracking_session);
+        // 无逐发事件 + applicable，仍按既有兜底落到跟靶口径（历史样本行为不退化）
+        assert!(is_continuous_beam_tracking(&legacy));
+        assert_eq!(kpi_metric_mode(&legacy), KpiMetricMode::BeamTracking);
+        // 补偿字段同样兼容旧格式
+        assert_eq!(opening_baseline_compensation(&legacy), Some((314, 60)));
+    }
+
+    /// 任务包 F2：三种 KPI 横幅口径的解析。
+    #[test]
+    fn test_kpi_metric_mode_resolution() {
+        // 真实点击 / 甩枪局：保持原始 6 卡点击口径
+        let click = make_tracking_report(false, 102, 102, 560.0);
+        assert!(!click.is_beam_tracking_session);
+        assert_eq!(kpi_metric_mode(&click), KpiMetricMode::Click);
+        // 无开局补偿时不显示补偿徽章
+        assert_eq!(opening_baseline_compensation(&click), None);
+
+        // 旧格式光束转火（无权威字段）：靠逐 tick 启发式判为光束转火口径
+        let switching = make_tracking_report(false, 3533, 3531, 10.2);
+        assert!(!switching.is_beam_tracking_session);
+        assert_eq!(kpi_metric_mode(&switching), KpiMetricMode::BeamSwitching);
+
+        // 新格式光束转火（权威字段 true，但无持续跟靶段）：同为光束转火口径
+        let mut declared_switching = make_tracking_report(false, 3597, 0, 0.0);
+        declared_switching.is_beam_tracking_session = true;
+        assert_eq!(
+            kpi_metric_mode(&declared_switching),
+            KpiMetricMode::BeamSwitching
+        );
+
+        // 新格式连续跟靶（权威字段 true + applicable）：跟靶口径
+        let mut declared_tracking = make_tracking_report(true, 5601, 0, 0.0);
+        declared_tracking.is_beam_tracking_session = true;
+        assert_eq!(
+            kpi_metric_mode(&declared_tracking),
+            KpiMetricMode::BeamTracking
+        );
     }
 }

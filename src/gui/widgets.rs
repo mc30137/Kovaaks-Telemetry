@@ -359,7 +359,8 @@ pub(crate) fn render_section_card(
         });
 }
 
-pub(crate) fn render_mini_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+/// 渲染一枚小徽章，返回其 [`egui::Response`] 以便调用方追加 `on_hover_text` 说明。
+pub(crate) fn render_mini_pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
     egui::Frame::none()
         .fill(bg)
@@ -368,7 +369,8 @@ pub(crate) fn render_mini_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         .inner_margin(Margin::symmetric(6.0, 2.0))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(10.5).strong().color(color));
-        });
+        })
+        .response
 }
 
 pub(crate) fn render_legend_dot(ui: &mut egui::Ui, color: Color32, text: &str) {
