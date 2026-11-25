@@ -3,8 +3,8 @@
 use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, QpcClock};
 use kovaaks_telemetry::collector::perf_watcher::{
     format_epoch_ms_iso8601, insert_round_sorted, perf_end_epoch_ms, pick_frames_for_perf,
-    prune_expired_rounds, select_round_index_for_perf, span_shots, stash_matches_perf,
-    CompletedRoundFrames, CounterDropGuard, CounterDropOutcome, PerfWatcher,
+    prune_expired_rounds, select_round_index_for_perf, span_shots, split_frames_at_reset,
+    stash_matches_perf, CompletedRoundFrames, CounterDropGuard, CounterDropOutcome, PerfWatcher,
 };
 use kovaaks_telemetry::collector::raw_input::{spawn_raw_input_thread, RawInputAccumulator};
 use kovaaks_telemetry::exporter::ai_coach_schema::analyze_session;
@@ -298,11 +298,11 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                 // 回落持续超过确认窗口：判定为真实重置，切分并暂存上一回合
                                 if !sampler.ring_buffer.is_empty() {
                                     let drained = sampler.ring_buffer.drain_to_vec();
-                                    // 只把「回落发生之前」的帧归入上一回合；回落之后已入 ring 的帧属于新回合，
-                                    // 按原顺序推回环形缓冲，避免新回合开局因确认窗口再丢 ~30ms 帧。
-                                    let (completed, next_round): (Vec<_>, Vec<_>) = drained
-                                        .into_iter()
-                                        .partition(|f| f.timestamp_ms <= reset_t_ms);
+                                    // 只把「严格早于回落发生时刻」的帧归入上一回合；reset_t_ms 自身是计数器
+                                    // 已回落的那一帧（shots_fired_total 已归零），与后续帧同属新回合，
+                                    // 按原顺序推回环形缓冲，避免上一回合末尾混入 0 值且避免新回合丢开局帧。
+                                    let (completed, next_round) =
+                                        split_frames_at_reset(drained, reset_t_ms);
                                     let next_round_len = next_round.len();
                                     for f in next_round {
                                         sampler.ring_buffer.push(f);
@@ -574,7 +574,20 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                     pick.frames
                                 }
                             } else {
-                                sampler.ring_buffer.drain_to_vec()
+                                let drained = sampler.ring_buffer.drain_to_vec();
+                                // 若当前正处于 30ms 回落确认窗口内（下一局已开局归零、但尚未 Confirmed），
+                                // 须把 `>= pending_t` 的新回合帧按原序推回缓冲并复位状态机，避免上一局尾部混入 0 计数帧。
+                                if let Some(pending_t) = counter_drop_guard.pending_reset_t_ms() {
+                                    let (completed, next_round) =
+                                        split_frames_at_reset(drained, pending_t);
+                                    for f in next_round {
+                                        sampler.ring_buffer.push(f);
+                                    }
+                                    counter_drop_guard.clear();
+                                    completed
+                                } else {
+                                    drained
+                                }
                             };
 
                             // Slice to challenge duration and normalize timestamps to start at 0.0ms

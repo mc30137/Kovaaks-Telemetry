@@ -98,6 +98,30 @@ impl CounterDropGuard {
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
+
+    /// 返回当前待确认回落发生帧的单调时间戳（ms）。
+    pub fn pending_reset_t_ms(&self) -> Option<f64> {
+        self.pending.map(|(t, _)| t)
+    }
+
+    /// 清空待确认回落状态（例如确认窗内 `.perf` 提前排空缓冲后复位）。
+    pub fn clear(&mut self) {
+        self.pending = None;
+    }
+}
+
+/// 按计数器回落发生时刻 `reset_t_ms` 切分帧窗，返回 `(上一回合已结束帧, 新回合帧)`。
+///
+/// 必须严格使用 `timestamp_ms < reset_t_ms`：因为 `reset_t_ms` 是已经读到较低
+/// `shots_fired_total` 的那一帧（属于新回合首帧），并在 `observe` 之后入缓冲；
+/// 若误用 `<=`，会把归零帧划入上一回合末尾，导致 `span_shots` 计算成 `0`。
+pub fn split_frames_at_reset(
+    drained: Vec<WorldFrameSnapshot>,
+    reset_t_ms: f64,
+) -> (Vec<WorldFrameSnapshot>, Vec<WorldFrameSnapshot>) {
+    drained
+        .into_iter()
+        .partition(|f| f.timestamp_ms < reset_t_ms)
 }
 
 /// 一局完成后的待对账帧窗（结构化候选）。

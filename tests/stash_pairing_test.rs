@@ -7,8 +7,8 @@
 
 use kovaaks_telemetry::collector::perf_watcher::{
     insert_round_sorted, parse_iso8601_epoch_ms, perf_end_epoch_ms, pick_frames_for_perf,
-    prune_expired_rounds, select_round_index_for_perf, CompletedRoundFrames, CounterDropGuard,
-    CounterDropOutcome,
+    prune_expired_rounds, select_round_index_for_perf, split_frames_at_reset, CompletedRoundFrames,
+    CounterDropGuard, CounterDropOutcome,
 };
 use kovaaks_telemetry::types::{OfficialPerfSummary, WorldFrameSnapshot};
 use std::collections::VecDeque;
@@ -286,4 +286,43 @@ fn test_counter_drop_guard_ignores_startup_zero() {
     // 开局计数器本就是 0，不应被视为回落
     assert_eq!(guard.observe(0.0, 0, 0), CounterDropOutcome::Idle);
     assert!(!guard.has_pending());
+}
+
+#[test]
+fn test_split_frames_at_reset_excludes_drop_frame_from_completed() {
+    // 模拟主循环真实顺序：先 observe(frame) 再 push(frame) 到环形缓冲。
+    // t=100.0 是上一局最后一帧（shots=5601），t=102.0 是新回合首帧（shots=0）。
+    let mut guard = CounterDropGuard::default();
+    let seq = [
+        (96.0, 5599u32),
+        (98.0, 5600),
+        (100.0, 5601),
+        (102.0, 0),
+        (104.0, 0),
+        (132.0, 1),
+    ];
+    let mut ring = Vec::new();
+    let mut prev = 0u32;
+    let mut confirmed_reset_t = None;
+
+    for (t, shots) in seq {
+        match guard.observe(t, shots, prev) {
+            CounterDropOutcome::Confirmed { reset_t_ms, .. } => {
+                confirmed_reset_t = Some(reset_t_ms);
+            }
+            _ => {}
+        }
+        prev = shots;
+        ring.push(frame(t, shots));
+    }
+
+    let reset_t = confirmed_reset_t.expect("超过 30ms 后应确认真实重置");
+    assert_eq!(reset_t, 102.0);
+    let (completed, next_round) = split_frames_at_reset(ring, reset_t);
+    let cand = CompletedRoundFrames::new(0, completed, DAEMON_START_EPOCH_MS);
+
+    assert_eq!(cand.frames.len(), 3, "t=102.0 归零帧不得划入 completed");
+    assert_eq!(cand.counter_fired_span, 2, "completed 末帧应仍保留 5601（span=5601-5599=2）");
+    assert_eq!(next_round.len(), 3, "t=102.0 及之后帧应完整保留到新回合");
+    assert_eq!(next_round[0].shots_fired_total, 0);
 }
