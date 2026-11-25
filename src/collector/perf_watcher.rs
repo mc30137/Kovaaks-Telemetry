@@ -1,5 +1,5 @@
 use crate::types::{OfficialPerfSummary, WorldFrameSnapshot};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +26,328 @@ const MERGE_MAX_GAP_MS: f64 = 30_000.0;
 
 /// 遥测开火数与官方汇总的可接受边界误差（±1 发，见任务包 A 验收口径）。
 const SHOT_TOLERANCE: u32 = 1;
+
+/// `.perf` 回合结束时刻与帧窗时间范围的匹配容差（毫秒）。
+///
+/// 帧窗末端是该回合的最后一帧，`.perf` 记录的回合结束时刻为「开始时刻 + 官方时长」，
+/// 两者通常相差 1–3s（含结算界面停顿与帧窗切片），留 5s 余量。
+const PERF_WINDOW_TOLERANCE_MS: u64 = 5_000;
+
+/// 无法从 `.perf` 取得时间锚点时的兜底邻近窗口（毫秒）：
+/// 只与「最近 30s 内结束」的候选做时间邻近比较，避免把很久以前的回合误判为邻近。
+const PERF_ANCHOR_FALLBACK_MS: u64 = 30_000;
+
+/// 计数器回落确认窗口（毫秒）：回落需持续该时长仍未恢复，才判定为真实的回合重置。
+///
+/// 单帧误读（如 `5601 → 0 → 5601`）会在该窗口内恢复，从而不被误判为重置、不切分回合；
+/// 取值 30ms（约 15 帧 @500Hz）足以跨越一次抖动，且不会明显延迟新回合的计时起点。
+const RESET_CONFIRM_MS: f64 = 30.0;
+
+/// 计数器回落状态机的判定结果。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CounterDropOutcome {
+    /// 本帧未观测到回落，且没有待确认的回落
+    Idle,
+    /// 已观测到回落，正在等待确认窗口（暂不切分）
+    Pending,
+    /// 计数器恢复到回落前水平：判定为单帧误读抖动
+    Recovered { prev_value: u32 },
+    /// 回落持续超过确认窗口：判定为真实的回合重置
+    Confirmed { reset_t_ms: f64, prev_value: u32 },
+}
+
+/// 计数器回落确认状态机（纯逻辑，不依赖进程句柄，便于单元测试）。
+///
+/// 背景：`ShotsFiredThisSession` 由游戏引擎异步写入，偶发单帧误读会让
+/// `shots_fired_total` 瞬时回落。旧实现只要看到回落就立即排空环形缓冲并切分回合，
+/// 一旦误读就会把同一局切碎成数十帧的短窗（实机出现过 45 帧 / `span=0` 的废导出）。
+/// 本状态机要求回落**持续**超过 `RESET_CONFIRM_MS` 才确认，期间恢复则判定为抖动。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CounterDropGuard {
+    /// 待确认的回落：`(回落发生帧的单调时间戳 ms, 回落前累计开火数)`
+    pending: Option<(f64, u32)>,
+}
+
+impl CounterDropGuard {
+    /// 推进状态机：`current` 为本帧累计开火数，`prev` 为上一帧累计开火数。
+    pub fn observe(&mut self, timestamp_ms: f64, current: u32, prev: u32) -> CounterDropOutcome {
+        if let Some((reset_t_ms, prev_value)) = self.pending {
+            if current >= prev_value {
+                // 已恢复到回落前水平 => 单帧误读
+                self.pending = None;
+                return CounterDropOutcome::Recovered { prev_value };
+            }
+            if timestamp_ms - reset_t_ms >= RESET_CONFIRM_MS {
+                self.pending = None;
+                return CounterDropOutcome::Confirmed {
+                    reset_t_ms,
+                    prev_value,
+                };
+            }
+            return CounterDropOutcome::Pending;
+        }
+
+        if current < prev && prev > 0 {
+            self.pending = Some((timestamp_ms, prev));
+            return CounterDropOutcome::Pending;
+        }
+        CounterDropOutcome::Idle
+    }
+
+    /// 是否存在待确认的回落（供诊断用）。
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// 返回当前待确认回落发生帧的单调时间戳（ms）。
+    pub fn pending_reset_t_ms(&self) -> Option<f64> {
+        self.pending.map(|(t, _)| t)
+    }
+
+    /// 清空待确认回落状态（例如确认窗内 `.perf` 提前排空缓冲后复位）。
+    pub fn clear(&mut self) {
+        self.pending = None;
+    }
+}
+
+/// 按计数器回落发生时刻 `reset_t_ms` 切分帧窗，返回 `(上一回合已结束帧, 新回合帧)`。
+///
+/// 必须严格使用 `timestamp_ms < reset_t_ms`：因为 `reset_t_ms` 是已经读到较低
+/// `shots_fired_total` 的那一帧（属于新回合首帧），并在 `observe` 之后入缓冲；
+/// 若误用 `<=`，会把归零帧划入上一回合末尾，导致 `span_shots` 计算成 `0`。
+pub fn split_frames_at_reset(
+    drained: Vec<WorldFrameSnapshot>,
+    reset_t_ms: f64,
+) -> (Vec<WorldFrameSnapshot>, Vec<WorldFrameSnapshot>) {
+    drained
+        .into_iter()
+        .partition(|f| f.timestamp_ms < reset_t_ms)
+}
+
+/// 一局完成后的待对账帧窗（结构化候选）。
+///
+/// 相比旧实现的 `(i64, Vec<WorldFrameSnapshot>)`，额外记录**墙钟时间窗**与**计数器跨度**，
+/// 使 `.perf` 到达时可以按「时间窗重叠 + 开火数亲和度」择取，而不是盲目 FIFO 取队首——
+/// 后者一旦遇到「中途退出、没有生成 `.perf` 的废局」就会让此后每次配对整体错位一轮。
+#[derive(Debug, Clone)]
+pub struct CompletedRoundFrames {
+    /// 入队时刻的 QPC ticks（保留原有年龄语义，供 `stash_matches_perf` 使用）。
+    pub queued_ticks: i64,
+    /// 该回合的全部帧（按时间升序）。
+    pub frames: Vec<WorldFrameSnapshot>,
+    /// 帧窗起始墙钟时间（Unix epoch 毫秒）。
+    pub window_start_epoch_ms: u64,
+    /// 帧窗结束墙钟时间（Unix epoch 毫秒）。
+    pub window_end_epoch_ms: u64,
+    /// 计数器跨度（末帧 − 首帧，口径与 `span_shots` 一致）。
+    pub counter_fired_span: u32,
+}
+
+impl CompletedRoundFrames {
+    /// 由帧窗与守护进程启动时的墙钟锚点构造候选。
+    ///
+    /// `frame.timestamp_ms` 是「守护进程启动以来的单调毫秒」，因此
+    /// `墙钟 = daemon_start_epoch_ms + timestamp_ms`。
+    pub fn new(queued_ticks: i64, frames: Vec<WorldFrameSnapshot>, daemon_start_epoch_ms: u64) -> Self {
+        let to_epoch = |f: &WorldFrameSnapshot| -> u64 {
+            daemon_start_epoch_ms.saturating_add(f.timestamp_ms.max(0.0) as u64)
+        };
+        let window_start_epoch_ms = frames.first().map(to_epoch).unwrap_or(daemon_start_epoch_ms);
+        let window_end_epoch_ms = frames.last().map(to_epoch).unwrap_or(daemon_start_epoch_ms);
+        let counter_fired_span = span_shots(&frames);
+        Self {
+            queued_ticks,
+            frames,
+            window_start_epoch_ms,
+            window_end_epoch_ms,
+            counter_fired_span,
+        }
+    }
+
+    /// 帧窗结束至今的年龄（毫秒），用于过期淘汰。
+    pub fn age_ms(&self, now_epoch_ms: u64) -> u64 {
+        now_epoch_ms.saturating_sub(self.window_end_epoch_ms)
+    }
+}
+
+/// 解析 ISO-8601 UTC 时间戳（`YYYY-MM-DDTHH:MM:SS[.fff]Z`）为 Unix epoch 毫秒。
+///
+/// 仅覆盖 `.perf` 契约要求的格式（任务包 A：标准 ISO-8601 UTC 字符串）：
+/// 允许 `T` 或空格分隔、允许小数秒与结尾 `Z`、允许结尾 `+00:00` 形式的零时区后缀。
+/// 解析失败返回 `None`，由调用方退化为「当前墙钟」锚点。
+///
+/// 不引入 `chrono` / `time`：内部使用 Howard Hinnant 的 civil-from-days 逆算法，
+/// 纯整数运算，无时区数据库依赖。
+pub fn parse_iso8601_epoch_ms(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<i64> {
+        std::str::from_utf8(b.get(range)?).ok()?.parse::<i64>().ok()
+    };
+    if b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    if b[10] != b'T' && b[10] != b' ' {
+        return None;
+    }
+    let year = num(0..4)?;
+    let month = num(5..7)?;
+    let day = num(8..10)?;
+    let hour = num(11..13)?;
+    let minute = num(14..16)?;
+    let second = num(17..19)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+
+    // 小数秒：`YYYY-MM-DDTHH:MM:SS.fff`，只取毫秒精度
+    let mut milli = 0i64;
+    let mut idx = 19usize;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let digits = &s[start..idx];
+        if digits.is_empty() {
+            return None;
+        }
+        // 取前 3 位并对齐到毫秒
+        let mut scale = 100i64;
+        for ch in digits.chars().take(3) {
+            milli += (ch as u8 - b'0') as i64 * scale;
+            scale /= 10;
+        }
+    }
+    // 时区后缀：仅接受 `Z`（UTC）或 `+00:00` / `-00:00`，其余时区直接拒绝，
+    // 避免把本地时间误当 UTC 造成帧窗偏移。
+    match b.get(idx) {
+        None => {}
+        Some(&b'Z') | Some(&b'z') => {}
+        Some(c) if c.is_ascii_whitespace() => {}
+        Some(&b'+') | Some(&b'-') => {
+            let compact: String = s[idx + 1..]
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            if compact != "0000" && compact != "00" {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+
+    // civil-from-days（Howard Hinnant）：以 1970-01-01 为原点
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    if secs < 0 {
+        return None;
+    }
+    Some(secs as u64 * 1_000 + milli as u64)
+}
+
+/// 从官方汇总推算该回合的结束时刻（Unix epoch 毫秒）。
+///
+/// 契约：`timestamp_utc` 为回合**开始**时刻，因此结束时刻 = 开始 + `duration_sec`。
+/// 解析失败或时长非法时返回 `None`，由调用方退化为「当前墙钟」锚点。
+pub fn perf_end_epoch_ms(perf: &OfficialPerfSummary) -> Option<u64> {
+    let start = parse_iso8601_epoch_ms(&perf.timestamp_utc)?;
+    let dur_ms = if perf.duration_sec.is_finite() && perf.duration_sec > 0.0 {
+        (perf.duration_sec * 1000.0) as u64
+    } else {
+        0
+    };
+    Some(start.saturating_add(dur_ms))
+}
+
+/// 淘汰过期候选（帧窗结束至今超过 `STASH_EXPIRE_MS`），返回被淘汰的数量。
+pub fn prune_expired_rounds(
+    queue: &mut VecDeque<CompletedRoundFrames>,
+    now_epoch_ms: u64,
+) -> usize {
+    let before = queue.len();
+    queue.retain(|c| c.age_ms(now_epoch_ms) <= STASH_EXPIRE_MS as u64);
+    before - queue.len()
+}
+
+/// 按帧窗起始墙钟时间升序插入候选（队列最多 3 项，插入排序足够）。
+pub fn insert_round_sorted(queue: &mut VecDeque<CompletedRoundFrames>, item: CompletedRoundFrames) {
+    let pos = queue
+        .iter()
+        .position(|c| c.window_start_epoch_ms > item.window_start_epoch_ms)
+        .unwrap_or(queue.len());
+    queue.insert(pos, item);
+}
+
+/// 为到达的 `.perf` 选择对应回合的候选索引（纯函数，便于单元测试）。
+///
+/// 决策顺序：
+/// 1. **时间邻近集合**：帧窗 `[start, end]` 与 `.perf` 结束时刻相差不超过 `PERF_WINDOW_TOLERANCE_MS`
+///    （缺少时间锚点时退化为「最近 `PERF_ANCHOR_FALLBACK_MS` 内结束」）；
+/// 2. 邻近集合内按 **开火数亲和度** `|counter_fired_span − 官方开火数|` 择优，并列取帧窗更晚者；
+/// 3. 邻近集合为空（锚点缺失或全部远离）时，退化为**全候选**按亲和度择优，并列取更晚者；
+/// 4. 候选为空返回 `None`。
+///
+/// 该顺序保证：废局孤儿 stash 的跨度与官方相差极大，绝不会被优先选中；
+/// 而同一场景连续多局跨度接近时，由「时间邻近 + 取更晚者」保证取到刚结束的那一局。
+pub fn select_round_index_for_perf(
+    candidates: &[CompletedRoundFrames],
+    official_shots_fired: u32,
+    perf_end_epoch_ms: Option<u64>,
+    now_epoch_ms: u64,
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let is_near = |c: &CompletedRoundFrames| -> bool {
+        match perf_end_epoch_ms {
+            Some(p) => {
+                c.window_start_epoch_ms <= p.saturating_add(PERF_WINDOW_TOLERANCE_MS)
+                    && c.window_end_epoch_ms.saturating_add(PERF_WINDOW_TOLERANCE_MS) >= p
+            }
+            None => c.age_ms(now_epoch_ms) <= PERF_ANCHOR_FALLBACK_MS,
+        }
+    };
+
+    let mut best: Option<(usize, u32, u64)> = None;
+    let consider = |i: usize, c: &CompletedRoundFrames, best: &mut Option<(usize, u32, u64)>| {
+        let diff = c.counter_fired_span.abs_diff(official_shots_fired);
+        let better = match *best {
+            None => true,
+            // 亲和度更小者胜；并列时取帧窗更晚者（刚结束的回合）
+            Some((_, bd, b_end)) => diff < bd || (diff == bd && c.window_end_epoch_ms > b_end),
+        };
+        if better {
+            *best = Some((i, diff, c.window_end_epoch_ms));
+        }
+    };
+
+    for (i, c) in candidates.iter().enumerate() {
+        if is_near(c) {
+            consider(i, c, &mut best);
+        }
+    }
+    if best.is_none() {
+        for (i, c) in candidates.iter().enumerate() {
+            consider(i, c, &mut best);
+        }
+    }
+    best.map(|(i, _, _)| i)
+}
 
 pub struct PerfWatcher {
     pub perf_dir: PathBuf,
@@ -255,6 +577,12 @@ pub struct ReconcilePick {
     pub ring_leftover: Vec<WorldFrameSnapshot>,
     /// 决策原因（中文），供守护进程写入对账诊断日志。
     pub reason: &'static str,
+    /// 是否实际采用了传入的 stash（任务包 H 追加）。
+    /// 为 `false` 时调用方应把 `unused_stash` 回填队列，供后续到达的 `.perf` 配对，
+    /// 避免「本回合帧窗被误判为孤儿而丢弃」导致的后续全链错位。
+    pub used_stash: bool,
+    /// 未被采用、可原样回填队列的 stash 帧窗（仅 `used_stash == false` 且确实传入 stash 时非空）。
+    pub unused_stash: Option<Vec<WorldFrameSnapshot>>,
 }
 
 /// 在 stash 未直接匹配时，综合 stash 与已排空的 ring 选择最优帧窗。
@@ -299,6 +627,8 @@ pub fn pick_frames_for_perf(
                         frames,
                         ring_leftover: Vec::new(),
                         reason: "stash+ring 连续合并后与官方开火数匹配",
+                        used_stash: true,
+                        unused_stash: None,
                     };
                 }
             }
@@ -309,7 +639,9 @@ pub fn pick_frames_for_perf(
             return ReconcilePick {
                 frames: ring,
                 ring_leftover: Vec::new(),
-                reason: "ring 与官方开火数匹配（孤儿 stash 丢弃）",
+                reason: "ring 与官方开火数匹配（stash 回填队列）",
+                used_stash: false,
+                unused_stash: Some(st),
             };
         }
 
@@ -321,6 +653,8 @@ pub fn pick_frames_for_perf(
                 frames: st,
                 ring_leftover: ring,
                 reason: "stash 更接近官方开火数（ring 推回缓冲）",
+                used_stash: true,
+                unused_stash: None,
             };
         }
 
@@ -328,7 +662,9 @@ pub fn pick_frames_for_perf(
         return ReconcilePick {
             frames: ring,
             ring_leftover: Vec::new(),
-            reason: "ring 更接近官方开火数（stash 丢弃）",
+            reason: "ring 更接近官方开火数（stash 回填队列）",
+            used_stash: false,
+            unused_stash: Some(st),
         };
     }
 
@@ -336,6 +672,8 @@ pub fn pick_frames_for_perf(
         frames: ring,
         ring_leftover: Vec::new(),
         reason: "无 stash，直接使用 ring",
+        used_stash: false,
+        unused_stash: None,
     }
 }
 
