@@ -471,16 +471,25 @@ pub(crate) fn linear_regression(points: &[(f32, f32)]) -> Option<(f32, f32)> {
 
 /// 判定逐发开火事件是否为「光束武器逐 tick 伪事件」。
 ///
-/// 两类光束签名任取其一即成立：
+/// 判据按优先级：
+/// 0. **权威字段优先**：`report.is_beam_tracking_session`（任务包 E 追加，`#[serde(default)]`）。
+///    为 true 时解算层已确认该局为光束口径，且 `shot_events` 通常被整体抑制（0 条），
+///    后续启发式必然失效，故直接采信。
 /// 1. 解算层批采样签名成立（[`is_beam_batched_session`]）：官方开火 tick 数远大于遥测事件数；
 /// 2. 逐 tick 间隔启发式：事件样本 `>= 300` 且「TTFM + 主拉枪 + 微调 + 扳机」四段总耗时
 ///    中位数 `< 35 ms`。人类可持续点击间隔下限约 36 ms（28 CPS），中位数低于该阈值意味着
 ///    事件来自武器 tick 而非手指动作。
 ///
+/// 旧 JSON（2026-11-22 / 2026-11-24 之前导出）没有该字段，反序列化为 `false`，
+/// 完全走 1 / 2 两条启发式，历史样本行为不退化。
+///
 /// 该判定**不要求** `tracking_analysis.applicable`：`StaticSwitchingVox` 这类光束转火 /
 /// 动态点射场景没有持续 >300ms 的跟靶段（因此 `applicable == false`），但同样会逐 tick 写入
 /// 数千条伪事件，其四段反应漏斗实测仅约 `17 ms`，必须一并拦截。
 pub(crate) fn is_beam_tick_session(report: &AiCoachSessionReport) -> bool {
+    if report.is_beam_tracking_session {
+        return true;
+    }
     if is_beam_batched_session(report) {
         return true;
     }
@@ -525,4 +534,47 @@ pub(crate) fn has_smoothness_metrics(report: &AiCoachSessionReport) -> bool {
 /// 仍走点击口径。
 pub(crate) fn is_continuous_beam_tracking(report: &AiCoachSessionReport) -> bool {
     report.tracking_analysis.applicable && (is_beam_tick_session(report) || !has_shot_events(report))
+}
+
+/// 全局 KPI 横幅（`render_global_kpi_ribbon`）应采用的展示口径。
+///
+/// 三种口径决定第 4 / 5 / 6 张卡片的字段来源，避免在光束会话下展示
+/// 「Initial On-Target 0.0%」「点击牵拉空枪 0 次」「路径效率 0.0%」这类无物理意义的数值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KpiMetricMode {
+    /// 真实点击 / 甩枪局：沿用原始 6 卡点击口径，不做任何替换。
+    Click,
+    /// 连续光束跟靶：第 4 卡换为 Tracking On-Target + Velocity Gain，第 6 卡去除点击牵拉。
+    BeamTracking,
+    /// 光束转火 / 点射（无持续跟靶段）：隐藏 Initial On-Target 与点击牵拉计数，
+    /// 改为过杀停火延迟 + 平滑度 + 生理震颤。
+    BeamSwitching,
+}
+
+/// 依据会话类型解析全局 KPI 横幅口径。
+pub(crate) fn kpi_metric_mode(report: &AiCoachSessionReport) -> KpiMetricMode {
+    if is_continuous_beam_tracking(report) {
+        KpiMetricMode::BeamTracking
+    } else if is_beam_tick_session(report) {
+        KpiMetricMode::BeamSwitching
+    } else {
+        KpiMetricMode::Click
+    }
+}
+
+/// 开局挂载盲窗基线补偿量（任务包 E 追加字段）。
+///
+/// 挑战开始瞬间武器 / Bot 句柄尚未挂载，首帧计数器已包含但帧窗口增量未覆盖的开火与命中
+/// 会在此补偿。返回 `Some((fired, hit))` 表示本局发生过补偿；旧 JSON 两字段缺省为 `0`，
+/// 返回 `None`。GUI 需明示该增量，否则用户会误判 `telemetry_shots_fired` 的来源。
+pub(crate) fn opening_baseline_compensation(report: &AiCoachSessionReport) -> Option<(u32, u32)> {
+    let ic = &report.session_meta.integrity_check;
+    if ic.opening_baseline_compensated_fired > 0 || ic.opening_baseline_compensated_hit > 0 {
+        Some((
+            ic.opening_baseline_compensated_fired,
+            ic.opening_baseline_compensated_hit,
+        ))
+    } else {
+        None
+    }
 }
