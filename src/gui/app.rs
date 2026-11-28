@@ -1654,6 +1654,18 @@ impl KovaaksCoachApp {
                                             }
                                         }
                                     });
+                                ui.add_space(8.0);
+                                // 使用说明：以上文件由外部 AI 编程 harness 读取，
+                                // 必须先在该 harness 内把 AI Coach 文件夹选为工作目录才会被自动加载。
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "用法：在 Claude Code / Codex / Cursor 等 harness 中把本程序生成的 AI Coach 文件夹选为工作目录（或直接在该文件夹内启动会话），Agent 会自动读取 AGENTS.md / CLAUDE.md 的引导；打完新对局后再点「生成 / 更新 Agent 引导文件」刷新数据即可。",
+                                        "Usage: in your harness (Claude Code / Codex / Cursor) select the AI Coach folder generated here as the workspace root, or launch the session inside that folder — the agent then reads AGENTS.md / CLAUDE.md automatically. Refresh with 'Generate / Refresh Agent Docs' after new sessions.",
+                                    ))
+                                    .size(11.0)
+                                    .color(palette::TEXT_MUTED),
+                                );
                                 ui.add_space(10.0);
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
