@@ -1,0 +1,1441 @@
+use crate::analytics::{
+    flick_analyzer::analyze_flicks,
+    heatmap::{
+        build_uv_density_grid, compute_accuracy_heatmap, DEFAULT_DENSITY_GRID_EXTENT_R,
+        DEFAULT_DENSITY_GRID_SIZE,
+    },
+    reaction_analyzer::{
+        compute_beam_fatigue_segments, compute_fatigue_segments, compute_reaction_funnel,
+    },
+    smoothness_analyzer::analyze_smoothness,
+    switching_analyzer::{analyze_target_switching, detect_kills},
+    tracking_analyzer::analyze_tracking_with_heatmap,
+};
+use crate::math::{kinematics::compute_kinematics, projection_3d::detect_and_project_shots};
+use crate::types::{
+    AiCoachSessionReport, ClickDisturbance, DirectionalAnisotropy8Way, FlickKinetics,
+    IntegrityCheck, OfficialPerfSummary, OverallSummary, ReactionTimeFunnelMs, SessionMeta,
+    ShotEventRecord, TargetSwitching, WorldFrameSnapshot,
+};
+
+/// 连续光束会话判定：所需的最小计数器正增量事件数（约 0.3s 持续开火，排除零散点射）
+const BEAM_MIN_COUNTER_EVENTS: usize = 30;
+/// 连续光束会话判定（高频连发签名）：相邻增量事件间隔中位数上限（ms）。
+///
+/// 实机标定：`SmoothBot Perfected Easier` ≈ 12.1ms、`VT Controlsphere Viscose` ≈ 10.1ms、
+/// `Whisphere Viscose` ≈ 20.6ms；点击场景 `1wall6Targets` ≈ 563ms。
+/// 阈值取 25ms（≥ 40 发/秒）在两侧分别留有 2.4 倍与 22 倍余量。
+const BEAM_MAX_MEDIAN_TICK_MS: f64 = 25.0;
+/// 连续光束会话判定（批量写入签名）：间隔中位数上限（ms），覆盖 `+N` 批量写内存的慢速光束武器
+const BEAM_MAX_MEDIAN_BATCH_MS: f64 = 45.0;
+/// 连续光束会话判定：单帧计数器正增量达到该值即视为批量写入（点击武器单帧恒为 1）
+const BEAM_BATCH_DELTA_THRESHOLD: u32 = 2;
+/// 连续光束会话判定：批量写入事件（delta >= 2）占全部正增量事件的最小比例
+const BEAM_BATCH_EVENT_RATIO_MIN: f64 = 0.5;
+/// 连续光束会话判定（批量写入签名）：计数器总跨度需超过事件数的该倍数
+const BEAM_SPAN_TO_EVENT_MULTIPLIER: u32 = 2;
+
+fn percentile_f32(sorted: &[f32], p: f64) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let idx = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = (idx - lo as f64) as f32;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// 估算 RawInput 有效上报率（Hz）：统计存在非零鼠标位移的帧率或与采样率对齐
+fn estimate_raw_input_rate_hz(frames: &[WorldFrameSnapshot], sampling_rate_hz: f32) -> f32 {
+    if frames.len() < 2 {
+        return sampling_rate_hz;
+    }
+    let duration_s = (frames.last().unwrap().timestamp_ms - frames.first().unwrap().timestamp_ms)
+        * 1e-3;
+    if duration_s <= 1e-6 {
+        return sampling_rate_hz;
+    }
+    let nonzero_mouse_frames = frames
+        .iter()
+        .filter(|f| f.mouse_dx != 0 || f.mouse_dy != 0)
+        .count();
+    if nonzero_mouse_frames == 0 {
+        sampling_rate_hz
+    } else {
+        let active_rate = (nonzero_mouse_frames as f64 / duration_s) as f32;
+        // 若多数帧均有 RawInput 计数，说明底层轮询率至少达到采样率
+        active_rate.max(sampling_rate_hz)
+    }
+}
+
+/// 计算帧序列中武器计数器的累计正向增量跨度 `(fired_span, hit_span)`。
+/// 用于连续光束/追踪武器（~50Hz 批量写内存，每批 ~10 tick）的对账口径对齐。
+fn compute_counter_spans(frames: &[WorldFrameSnapshot]) -> (u32, u32) {
+    let mut fired_span = 0u32;
+    let mut hit_span = 0u32;
+    for w in frames.windows(2) {
+        if w[1].shots_fired_total > w[0].shots_fired_total {
+            fired_span =
+                fired_span.saturating_add(w[1].shots_fired_total - w[0].shots_fired_total);
+        }
+        if w[1].shots_hit_total > w[0].shots_hit_total {
+            hit_span = hit_span.saturating_add(w[1].shots_hit_total - w[0].shots_hit_total);
+        }
+    }
+    (fired_span, hit_span)
+}
+
+/// 取中位数（输入无需有序，空切片返回 `None`）
+fn median_f64(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        Some(sorted[mid])
+    } else {
+        Some(0.5 * (sorted[mid - 1] + sorted[mid]))
+    }
+}
+
+/// 基于武器计数器写入特征判定是否为「连续光束武器跟靶会话」。
+///
+/// 实机标定（500Hz / dt ≈ 2ms 采样，`output/sessions/2026-11-22` 全部会话）：
+/// | 场景 | 官方开火 | 遥测事件 | 事件间隔中位数 |
+/// | :--- | :--- | :--- | :--- |
+/// | SmoothBot Perfected Easier（光束） | 5311 | 4788 | 12.1 ms |
+/// | VT Controlsphere Viscose（光束） | 5949 | 5945 | 10.1 ms |
+/// | Whisphere Viscose（光束，`+10` 批量写） | 29730 | 2991 | 20.6 ms |
+/// | 1wall 6Targets（点击） | 102 | 102 | 563 ms |
+///
+/// 因此采用两条互不依赖的签名，任一成立即判定为连续光束：
+/// - **高频连发签名**：增量事件间隔中位数 ≤ 25ms。光束武器每个 tick（约 10–20ms）写入 1 发，
+///   单帧增量恒为 1，`span == 事件数`，无法用跨度比识别；而人手点击中位间隔 ≥ 380ms；
+/// - **批量写入签名**：中位间隔 ≤ 45ms 且单帧增量 ≥ 2 的事件占比 ≥ 50%、总跨度 > 事件数 × 2，
+///   覆盖引擎按 `+N` 批量写内存的光束武器（如 Whisphere 每批约 +10）。
+///
+/// 判定完全不依赖 `tracking_analysis.applicable`，避免把「移动靶 + 离散点射」（Pasu）误判为连续光束。
+pub(crate) fn detect_beam_tracking_session(
+    frames: &[WorldFrameSnapshot],
+    counter_fired_span: u32,
+    event_fired: u32,
+) -> bool {
+    if frames.len() < 2 {
+        return false;
+    }
+
+    // 逐对帧扫描计数器正增量：记录事件时刻与「批量写入」（单帧增量 >= 2）事件数
+    let mut inc_timestamps: Vec<f64> = Vec::new();
+    let mut batch_events: usize = 0;
+    for w in frames.windows(2) {
+        if w[1].shots_fired_total > w[0].shots_fired_total {
+            let delta = w[1].shots_fired_total - w[0].shots_fired_total;
+            inc_timestamps.push(w[1].timestamp_ms);
+            if delta >= BEAM_BATCH_DELTA_THRESHOLD {
+                batch_events += 1;
+            }
+        }
+    }
+
+    let total_inc_events = inc_timestamps.len();
+    if total_inc_events < BEAM_MIN_COUNTER_EVENTS {
+        return false;
+    }
+
+    // 增量事件间隔中位数（光束 ~10–20ms，点击 >= 380ms）
+    let intervals_ms: Vec<f64> = inc_timestamps
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|&dt| dt > 0.0)
+        .collect();
+    let Some(median_interval_ms) = median_f64(&intervals_ms) else {
+        return false;
+    };
+
+    // 签名一：高频连发（SmoothBot / VT Controlsphere 型）
+    if median_interval_ms <= BEAM_MAX_MEDIAN_TICK_MS {
+        return true;
+    }
+
+    // 签名二：批量写入（Whisphere 型），并要求跨度显著大于事件数
+    if median_interval_ms > BEAM_MAX_MEDIAN_BATCH_MS {
+        return false;
+    }
+    let span_exceeds_inc = counter_fired_span
+        > (total_inc_events as u32).saturating_mul(BEAM_SPAN_TO_EVENT_MULTIPLIER);
+    let span_exceeds_proj = event_fired == 0
+        || counter_fired_span > event_fired.saturating_mul(BEAM_SPAN_TO_EVENT_MULTIPLIER);
+    if !span_exceeds_inc || !span_exceeds_proj {
+        return false;
+    }
+    let batch_ratio = batch_events as f64 / total_inc_events as f64;
+    batch_ratio >= BEAM_BATCH_EVENT_RATIO_MIN
+}
+
+/// 开局盲窗首帧计数器基线补偿量 `(开火, 命中)`，单位：发
+#[derive(Debug, Clone, Copy, Default)]
+struct OpeningBaseline {
+    fired: u32,
+    hit: u32,
+}
+
+/// 判定首个遥测帧的计数器绝对值能否作为「开局挂载盲窗内已发生的开火/命中」计入对账 span。
+///
+/// 背景：环形缓冲只接收 `active_bots_count > 0` 的帧（`src/main.rs` 冻结门槛），而 Bot / 武器句柄
+/// 挂载存在滞后，武器挂载后首次读到的 `ShotsFiredThisSession` 是游戏侧绝对累计值 N；
+/// `compute_counter_spans` 只累计帧间正增量，这 N 发在吞吐口径下永久丢失
+/// （实机 `SmoothBot Perfected Easier` 官方 5311 发 vs 遥测 span 4788 发，缺口 ≈ 523 发）。
+///
+/// 甄别规则（全部满足才补偿，宁可少补不可错补）：
+/// 1. **仅连续光束跟靶会话**：点击场景缺口量级仅个位数（`1wall6Targets` 实测 0 发），
+///    补偿收益不足以承担误判风险；
+/// 2. **首帧开火计数 > 0**：为 0 说明盲窗内未发生开火，或武器晚于首帧挂载（其 N 会以帧间正增量计入）；
+/// 3. **窗口内计数器单调不减**：任何回落都意味着帧窗跨越了回合边界（快速重开时上一回合残留帧混入），
+///    此时首帧基线属于上一回合，严禁计入本局；
+/// 4. **已匹配官方成绩且官方开火计数 > 0**：以官方 `.perf` 为唯一真值基准；
+/// 5. **补偿量取 `min(首帧基线, 官方计数 − 遥测 span)`**：以官方计数为硬上界填补头部缺口，
+///    保证补偿后遥测永不超出官方（超出说明帧窗并非同一回合尾部切片，此时差额自动收缩为 0）。
+fn compute_opening_baseline(
+    frames: &[WorldFrameSnapshot],
+    is_beam_tracking_session: bool,
+    counter_fired_span: u32,
+    counter_hit_span: u32,
+    perf: Option<&OfficialPerfSummary>,
+) -> OpeningBaseline {
+    if !is_beam_tracking_session || frames.len() < 2 {
+        return OpeningBaseline::default();
+    }
+
+    let first_fired = frames.first().map(|f| f.shots_fired_total).unwrap_or(0);
+    if first_fired == 0 {
+        return OpeningBaseline::default();
+    }
+
+    // 帧窗内计数器出现回落 => 混入上一回合残留帧，首帧基线不可采信
+    let monotonic = frames.windows(2).all(|w| {
+        w[1].shots_fired_total >= w[0].shots_fired_total
+            && w[1].shots_hit_total >= w[0].shots_hit_total
+    });
+    if !monotonic {
+        return OpeningBaseline::default();
+    }
+
+    let Some(p) = perf else {
+        return OpeningBaseline::default();
+    };
+    if !(p.perf_file_matched || p.official_shots_fired > 0) || p.official_shots_fired == 0 {
+        return OpeningBaseline::default();
+    }
+
+    let fired = first_fired.min(p.official_shots_fired.saturating_sub(counter_fired_span));
+    let first_hit = frames.first().map(|f| f.shots_hit_total).unwrap_or(0);
+    let hit = first_hit.min(p.official_shots_hit.saturating_sub(counter_hit_span));
+
+    OpeningBaseline { fired, hit }
+}
+
+/// KovaaK's 瞄准遥测纯算法解算层总入口
+pub fn analyze_session(
+    frames: &[WorldFrameSnapshot],
+    perf: Option<&OfficialPerfSummary>,
+) -> AiCoachSessionReport {
+    let kin = compute_kinematics(frames);
+    let detected_shots = detect_and_project_shots(frames);
+    let kills = detect_kills(frames, &detected_shots);
+
+    // 击杀总数真值：当已匹配官方成绩文件（或官方开火计数 > 0）时，无条件信任官方击杀数
+    // `official_kills`（即使 0 击杀连续跟靶场景也为 0，绝不回退到启发式 `kills.len()`）；
+    // 仅在未匹配官方成绩时才回退启发式击杀数。提前解析以便光束分支的转火口径判定复用。
+    let resolved_kills_total = match perf {
+        Some(p) if p.perf_file_matched || p.official_shots_fired > 0 => p.official_kills,
+        _ => kills.len() as u32,
+    };
+
+    // 统计遥测总开火与总命中，并优先识别连续光束跟靶会话：
+    // 点击/常规场景下每次开火计数器 +1，event_fired == counter_fired_span；
+    // 连续光束武器（Whisphere 型）下游戏按批量写入计数器（每次约 +10），跨度远大于事件数；
+    // SmoothBot / VT Controlsphere 型光束虽每 tick 仅 +1，但 tick 间隔仅约 10–20ms，
+    // 会被识别为连续光束，此时同样采用计数器跨度口径（span == 事件数，二者等价）。
+    let event_fired = detected_shots.len() as u32;
+    let event_hit = detected_shots.iter().filter(|s| s.is_hit).count() as u32;
+    let (counter_fired_span, counter_hit_span) = compute_counter_spans(frames);
+    let is_beam_tracking_session =
+        detect_beam_tracking_session(frames, counter_fired_span, event_fired);
+
+    // 开局挂载盲窗首帧基线补偿（仅光束会话 + 官方计数一致时生效）
+    let opening_baseline = compute_opening_baseline(
+        frames,
+        is_beam_tracking_session,
+        counter_fired_span,
+        counter_hit_span,
+        perf,
+    );
+    let compensated_fired_span = counter_fired_span.saturating_add(opening_baseline.fired);
+    let compensated_hit_span = counter_hit_span.saturating_add(opening_baseline.hit);
+
+    let (telemetry_shots_fired, telemetry_shots_hit) = if is_beam_tracking_session
+        || counter_fired_span > event_fired.saturating_mul(2)
+    {
+        (compensated_fired_span, compensated_hit_span)
+    } else {
+        (event_fired, event_hit)
+    };
+
+    // 命中热力图保持批采样投影口径与 coordinate_system 不变；跟靶分析同步生成八方向与 2D 停留密度网格
+    let mut accuracy_heatmap = compute_accuracy_heatmap(&detected_shots);
+    let (tracking_analysis, tracking_density_grid) = analyze_tracking_with_heatmap(frames, &kin);
+    if tracking_analysis.applicable && tracking_density_grid.is_some() {
+        accuracy_heatmap.tracking_density_grid = tracking_density_grid;
+    } else if is_beam_tracking_session && !detected_shots.is_empty() {
+        // 光束转火（如 StaticSwitchingVox）无持续 >300ms 跟靶段，但批采样射线仍可生成靶面停留密度网格
+        accuracy_heatmap.tracking_density_grid = build_uv_density_grid(
+            detected_shots
+                .iter()
+                .map(|s| (s.projection.u_norm, s.projection.v_norm)),
+            DEFAULT_DENSITY_GRID_SIZE,
+            DEFAULT_DENSITY_GRID_EXTENT_R,
+        );
+    }
+    if accuracy_heatmap.tracking_density_grid.is_some()
+        && accuracy_heatmap.coordinate_system.is_empty()
+    {
+        accuracy_heatmap.coordinate_system = "view_aligned_target_plane_normalized_uv".to_string();
+    }
+
+    let (
+        flick_kinetics,
+        directional_anisotropy_8way,
+        reaction_time_funnel_ms,
+        smoothness_and_mechanics,
+        target_switching,
+        intra_run_fatigue_segments,
+        shot_events,
+    ) = if is_beam_tracking_session {
+        // 连续光束跟靶会话：不执行 Meyer 离散甩枪切分与点击前牵拉计算，
+        // 复用平滑度分析的整局切窗 LDLJ 及全帧 CV / 震颤功率比，并将点击扰动三项归零/空串。
+        let (mut smoothness, _) = analyze_smoothness(frames, &kin, &[]);
+        smoothness.click_disturbance = ClickDisturbance::default();
+        let fatigue = compute_beam_fatigue_segments(frames, &kin);
+
+        // 转火分析：光束会话不切分离散甩枪，仅保留与武器模式无关的「过杀停火延迟」
+        // （击杀后仍按住开火键且准星停留在已死目标上的时长）——它是光束扫掠转火场景
+        // （如 StaticSwitchingVox）最核心的诊断指标。路径效率与最近邻最优率依赖离散子运动，
+        // 光束 tick 下无物理意义，随 `flicks` 传空而保持 0.0。
+        // 门槛取 `resolved_kills_total > 0`：0 击杀纯跟靶局（如 SmoothBot）不得因启发式伪击杀产生噪声值。
+        let target_switching = if resolved_kills_total > 0 {
+            analyze_target_switching(frames, &[], &kills)
+        } else {
+            TargetSwitching::default()
+        };
+
+        (
+            FlickKinetics::default(),
+            DirectionalAnisotropy8Way::default(),
+            ReactionTimeFunnelMs::default(),
+            smoothness,
+            target_switching,
+            fatigue,
+            Vec::new(),
+        )
+    } else {
+        let (analyzed_flicks, flick_kinetics, directional_anisotropy_8way) =
+            analyze_flicks(frames, &kin, &detected_shots);
+        let reaction_time_funnel_ms = compute_reaction_funnel(&analyzed_flicks);
+        let (smoothness_and_mechanics, per_shot_drifts) =
+            analyze_smoothness(frames, &kin, &analyzed_flicks);
+        let target_switching = analyze_target_switching(frames, &analyzed_flicks, &kills);
+        let intra_run_fatigue_segments =
+            compute_fatigue_segments(frames, &analyzed_flicks, &kills);
+
+        // 汇总每发开火明细记录
+        let mut shot_events = Vec::with_capacity(analyzed_flicks.len());
+        for (idx, item) in analyzed_flicks.iter().enumerate() {
+            let drift = per_shot_drifts.get(idx).copied().unwrap_or(0.0);
+            shot_events.push(ShotEventRecord {
+                shot_id: item.shot.shot_id,
+                t_ms: item.shot.timestamp_ms,
+                is_hit: item.shot.is_hit,
+                u_norm: item.shot.projection.u_norm,
+                v_norm: item.shot.projection.v_norm,
+                r_norm: item.shot.projection.r_norm,
+                target_dist_cm: item.shot.projection.target_dist_cm,
+                target_radius_cm: item.shot.projection.target_radius_cm,
+                flick_angle_deg: item.sub.flick_angle_deg,
+                direction_sector: item.sub.direction_sector.clone(),
+                ttfm_ms: item.sub.ttfm_ms,
+                primary_flick_ms: item.sub.primary_flick_ms,
+                micro_corr_ms: item.sub.micro_corr_ms,
+                trigger_delay_ms: item.sub.trigger_delay_ms,
+                landing_type: item.sub.landing_type.as_str().to_string(),
+                landing_ratio: item.sub.landing_ratio,
+                path_eff: item.sub.path_eff,
+                pre_click_drift_norm: drift,
+            });
+        }
+
+        (
+            flick_kinetics,
+            directional_anisotropy_8way,
+            reaction_time_funnel_ms,
+            smoothness_and_mechanics,
+            target_switching,
+            intra_run_fatigue_segments,
+            shot_events,
+        )
+    };
+
+    let duration_sec_telemetry = if frames.len() >= 2 {
+        ((frames.last().unwrap().timestamp_ms - frames.first().unwrap().timestamp_ms) * 1e-3)
+            .max(0.0)
+    } else {
+        0.0
+    };
+
+    let fov_horizontal = frames.first().map(|f| f.cam_fov).unwrap_or(103.0);
+    let sampling_rate_hz = kin.sampling_rate_hz as f32;
+    let raw_input_rate_hz = estimate_raw_input_rate_hz(frames, sampling_rate_hz);
+
+    let (session_meta, kills_total, accuracy_pct) = if let Some(p) = perf {
+        let acc = if p.official_shots_fired > 0 {
+            (p.official_shots_hit as f64 * 100.0 / p.official_shots_fired as f64) as f32
+        } else if telemetry_shots_fired > 0 {
+            (telemetry_shots_hit as f64 * 100.0 / telemetry_shots_fired as f64) as f32
+        } else {
+            0.0
+        };
+        let meta = SessionMeta {
+            scenario_name: p.scenario_name.clone(),
+            scenario_hash: p.scenario_hash.clone(),
+            timestamp_utc: p.timestamp_utc.clone(),
+            duration_sec: if p.duration_sec > 0.0 {
+                p.duration_sec
+            } else {
+                duration_sec_telemetry
+            },
+            sampling_rate_hz,
+            raw_input_rate_hz,
+            fov_horizontal,
+            integrity_check: IntegrityCheck {
+                perf_file_matched: p.perf_file_matched,
+                official_shots_fired: p.official_shots_fired,
+                telemetry_shots_fired,
+                official_shots_hit: p.official_shots_hit,
+                telemetry_shots_hit,
+                official_score: p.official_score,
+                opening_baseline_compensated_fired: opening_baseline.fired,
+                opening_baseline_compensated_hit: opening_baseline.hit,
+            },
+            sensitivity: None,
+        };
+        // 击杀总数在函数入口已按「官方优先、未匹配才回退启发式」解析为 resolved_kills_total
+        (meta, resolved_kills_total, acc)
+    } else {
+        let acc = if telemetry_shots_fired > 0 {
+            (telemetry_shots_hit as f64 * 100.0 / telemetry_shots_fired as f64) as f32
+        } else {
+            0.0
+        };
+        let meta = SessionMeta {
+            scenario_name: "Unknown".to_string(),
+            scenario_hash: String::new(),
+            timestamp_utc: String::new(),
+            duration_sec: duration_sec_telemetry,
+            sampling_rate_hz,
+            raw_input_rate_hz,
+            fov_horizontal,
+            integrity_check: IntegrityCheck {
+                perf_file_matched: false,
+                official_shots_fired: 0,
+                telemetry_shots_fired,
+                official_shots_hit: 0,
+                telemetry_shots_hit,
+                official_score: 0.0,
+                opening_baseline_compensated_fired: opening_baseline.fired,
+                opening_baseline_compensated_hit: opening_baseline.hit,
+            },
+            sensitivity: None,
+        };
+        (meta, resolved_kills_total, acc)
+    };
+
+    // TTK 均值、中位数、P90：
+    // 若 kills_total == 0（如 0 击杀连续跟靶局），三项 TTK 指标强制归零，
+    // 忽略启发式 detect_kills 因单帧位移 >50cm 误触发的伪击杀事件。
+    let (avg_ttk_ms, median_ttk_ms, p90_ttk_ms) = if kills_total == 0 {
+        (0.0, 0.0, 0.0)
+    } else {
+        let mut ttks: Vec<f32> = kills.iter().filter_map(|k| k.ttk_ms).collect();
+        ttks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let avg = if !ttks.is_empty() {
+            (ttks.iter().map(|&v| v as f64).sum::<f64>() / ttks.len() as f64) as f32
+        } else {
+            0.0
+        };
+        (avg, percentile_f32(&ttks, 0.50), percentile_f32(&ttks, 0.90))
+    };
+
+    let overall_summary = OverallSummary {
+        accuracy_pct,
+        kills_total,
+        avg_ttk_ms,
+        median_ttk_ms,
+        p90_ttk_ms,
+    };
+
+    AiCoachSessionReport {
+        schema_version: "1.0.0".to_string(),
+        session_meta,
+        overall_summary,
+        accuracy_heatmap,
+        flick_kinetics,
+        reaction_time_funnel_ms,
+        tracking_analysis,
+        smoothness_and_mechanics,
+        target_switching,
+        directional_anisotropy_8way,
+        intra_run_fatigue_segments,
+        shot_events,
+        is_beam_tracking_session,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::BotSnapshot;
+
+    /// 构造一帧最小可投影场景（玩家位于原点朝向 +X，单个靶标位于 `pos`）
+    fn make_frame(
+        t_ms: f64,
+        cam_rot_yaw_deg: f32,
+        fired: u32,
+        hit: u32,
+        bot: BotSnapshot,
+    ) -> WorldFrameSnapshot {
+        let mut f = WorldFrameSnapshot {
+            timestamp_ms: t_ms,
+            cam_pos: [0.0, 0.0, 0.0],
+            cam_rot: [0.0, cam_rot_yaw_deg, 0.0],
+            cam_fov: 103.0,
+            lmb_pressed: true,
+            shots_fired_total: fired,
+            shots_hit_total: hit,
+            damage_total: hit as f32,
+            active_bots_count: 1,
+            ..Default::default()
+        };
+        f.bots[0] = bot;
+        f
+    }
+
+    /// 构造简化光束帧序列：首帧计数器即为 `baseline_fired / baseline_hit`（模拟开局盲窗后首个采样帧），
+    /// 之后每 `batch_frames` 帧批量 +`batch_fired` 发开火 / +`batch_hit` 发命中。
+    fn make_beam_frames(
+        total_frames: usize,
+        batch_frames: usize,
+        baseline_fired: u32,
+        baseline_hit: u32,
+        batch_fired: u32,
+        batch_hit: u32,
+    ) -> Vec<WorldFrameSnapshot> {
+        let bot = BotSnapshot {
+            actor_id: 5001,
+            pos: [1000.0, 0.0, 0.0],
+            vel: [0.0, 300.0, 0.0],
+            radius: 40.0,
+            half_height: 40.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+        let mut frames = Vec::with_capacity(total_frames);
+        let mut fired = baseline_fired;
+        let mut hit = baseline_hit;
+        for i in 0..total_frames {
+            if i > 0 && i % batch_frames == 0 {
+                fired += batch_fired;
+                hit += batch_hit;
+            }
+            frames.push(make_frame(i as f64 * 2.0, 0.0, fired, hit, bot));
+        }
+        frames
+    }
+
+    /// 验证连续光束武器（~50Hz 批量写入，每次 +10 发）下：
+    /// 识别为连续光束跟靶会话（`is_beam_tracking_session == true`），不产出伪甩枪事件，
+    /// 反应漏斗与点击牵拉归零，同时 `integrity_check` 仍采用帧计数器总跨度（span）对账。
+    #[test]
+    fn test_beam_weapon_batched_counter_integrity_uses_span() {
+        let bot = BotSnapshot {
+            actor_id: 5001,
+            pos: [3000.0, 0.0, 0.0],
+            vel: [0.0, 400.0, 0.0],
+            radius: 70.0,
+            half_height: 70.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+
+        // 构造 301 帧（600ms @ 500Hz）：每 10 帧（20ms）批量增加 10 发开火、4 发命中，共 30 批 = 300 发 / 120 命中
+        let mut frames = Vec::with_capacity(301);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+        for i in 0..=300 {
+            if i > 0 && i % 10 == 0 {
+                fired += 10;
+                hit += 4;
+            }
+            frames.push(make_frame(i as f64 * 2.0, 0.0, fired, hit, bot));
+        }
+
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "Whisphere Viscose Easier".to_string(),
+            scenario_hash: "684cf97b1840961fa62be90b299754fd".to_string(),
+            timestamp_utc: "2026-11-22T20:10:16Z".to_string(),
+            duration_sec: 0.6,
+            official_shots_fired: 300,
+            official_shots_hit: 120,
+            official_kills: 0,
+            official_score: 120.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert!(
+            report.is_beam_tracking_session,
+            "~50Hz 批量写入光束武器必须判定为连续光束跟靶会话"
+        );
+        assert!(
+            report.shot_events.is_empty(),
+            "光束会话不得再将批采样点作为离散甩枪写入 shot_events"
+        );
+        assert_eq!(report.flick_kinetics.total_flicks_analyzed, 0);
+        assert_eq!(report.reaction_time_funnel_ms.total_ttfs_avg, 0.0);
+        assert_eq!(
+            report
+                .smoothness_and_mechanics
+                .click_disturbance
+                .dominant_pull_direction,
+            ""
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_fired, 300,
+            "光束场景 telemetry_shots_fired 应采用帧计数器 span (300)"
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_hit, 120,
+            "光束场景 telemetry_shots_hit 应采用帧计数器 span (120)"
+        );
+    }
+
+    /// 验证连续光束跟靶会话（移动 Bot + 正弦跟靶 + 每 10 帧 +10/+6 批量写入 + 持续按住 LMB）：
+    /// 标志为 true、不产生伪甩枪/反应漏斗/点击牵拉/伪转火，同时完整保留跟靶主指标、整局切窗 LDLJ 与 span 对账。
+    #[test]
+    fn test_beam_tracking_session_suppresses_fake_flicks_and_preserves_tracking() {
+        let dist_cm = 1000.0_f64;
+        let freq_hz = 0.25_f64;
+        let omega = 2.0 * std::f64::consts::PI * freq_hz;
+        let amp_deg = 15.0_f64;
+        let lag_sec = 0.160_f64;
+
+        let total_frames = 2001_usize; // 4000ms @ 500Hz
+        let mut frames = Vec::with_capacity(total_frames);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+
+        for i in 0..total_frames {
+            let t_ms = i as f64 * 2.0;
+            let t_s = t_ms * 1e-3;
+
+            let yaw_t_deg = amp_deg * (omega * t_s).sin();
+            let yaw_t_rad = yaw_t_deg.to_radians();
+            let yaw_t_dot_rad_s = (amp_deg * omega * (omega * t_s).cos()).to_radians();
+
+            let pos = [
+                (dist_cm * yaw_t_rad.cos()) as f32,
+                (dist_cm * yaw_t_rad.sin()) as f32,
+                0.0,
+            ];
+            let vel = [
+                (-dist_cm * yaw_t_rad.sin() * yaw_t_dot_rad_s) as f32,
+                (dist_cm * yaw_t_rad.cos() * yaw_t_dot_rad_s) as f32,
+                0.0,
+            ];
+            let yaw_p_deg = amp_deg * (omega * (t_s - lag_sec)).sin();
+
+            if i > 0 && i % 10 == 0 {
+                fired += 10;
+                hit += 6;
+            }
+
+            let mut f = make_frame(t_ms, yaw_p_deg as f32, fired, hit, BotSnapshot::default());
+            f.bots[0] = BotSnapshot {
+                actor_id: 7001,
+                pos,
+                vel,
+                radius: 35.0,
+                half_height: 35.0,
+                health: 100.0,
+                max_health: 100.0,
+            };
+            frames.push(f);
+        }
+
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "SmoothBot Synthetic".to_string(),
+            scenario_hash: "beam_hash".to_string(),
+            timestamp_utc: "2026-11-23T12:00:00Z".to_string(),
+            duration_sec: 4.0,
+            official_shots_fired: 2000,
+            official_shots_hit: 1200,
+            official_kills: 0,
+            official_score: 1200.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+
+        assert!(report.is_beam_tracking_session);
+        assert!(report.shot_events.is_empty());
+
+        // 甩枪与反应漏斗归零
+        assert_eq!(report.flick_kinetics.total_flicks_analyzed, 0);
+        assert_eq!(report.flick_kinetics.avg_flick_angle_deg, 0.0);
+        assert_eq!(
+            report.reaction_time_funnel_ms.ttfm_visual_confirmation_avg,
+            0.0
+        );
+        assert_eq!(report.reaction_time_funnel_ms.primary_flick_transit_avg, 0.0);
+        assert_eq!(report.reaction_time_funnel_ms.micro_correction_avg, 0.0);
+        assert_eq!(
+            report.reaction_time_funnel_ms.trigger_confirmation_delay_avg,
+            0.0
+        );
+        assert_eq!(report.reaction_time_funnel_ms.total_ttfs_avg, 0.0);
+
+        // 点击牵拉归零/空串，同时整局切窗 LDLJ 保持有效非零
+        let cd = &report.smoothness_and_mechanics.click_disturbance;
+        assert_eq!(cd.avg_pre_click_12ms_drift_norm, 0.0);
+        assert_eq!(cd.click_tension_induced_misses_count, 0);
+        assert!(cd.dominant_pull_direction.is_empty());
+        assert!(
+            report.smoothness_and_mechanics.log_dimensionless_jerk_avg != 0.0,
+            "光束会话应通过整局切窗计算有效 LDLJ"
+        );
+
+        // 转火置零
+        assert_eq!(report.target_switching.avg_path_efficiency_ratio, 0.0);
+        assert_eq!(report.target_switching.avg_overkill_stop_delay_ms, 0.0);
+        assert_eq!(
+            report
+                .target_switching
+                .nearest_neighbor_selection_optimality_pct,
+            0.0
+        );
+
+        // 跟靶主指标与热力图口径保持有效
+        assert!(report.tracking_analysis.applicable);
+        assert!(report.tracking_analysis.velocity_gain_mean > 0.5);
+        assert!(report.tracking_analysis.time_on_target_pct > 0.0);
+        assert_eq!(
+            report.accuracy_heatmap.coordinate_system,
+            "view_aligned_target_plane_normalized_uv"
+        );
+
+        // 疲劳分段采用全帧/计数器窗口口径
+        assert_eq!(report.intra_run_fatigue_segments.len(), 3);
+        for seg in &report.intra_run_fatigue_segments {
+            assert_eq!(seg.ttfm_ms, 0.0);
+            assert_eq!(seg.avg_ttk_ms, 0.0);
+            assert!((seg.acc_pct - 60.0).abs() < 1e-2);
+        }
+
+        // 对账仍走计数器 span 口径，且首帧基线为 0 时不产生补偿
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_fired,
+            2000
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_hit,
+            1200
+        );
+        assert_eq!(
+            report
+                .session_meta
+                .integrity_check
+                .opening_baseline_compensated_fired,
+            0
+        );
+    }
+
+    /// 验证实机 `SmoothBot` / `VT Controlsphere` 型光束（每个 ~12ms tick 仅 +1 发、`span == 事件数`）：
+    /// 这类会话无法用「跨度 > 事件数 × 2」识别，必须由高频连发签名捕获；
+    /// 同时验证首帧基线补偿把实机级别的 ~500 发开局缺口补齐。
+    #[test]
+    fn test_tick_beam_session_detected_and_baseline_compensated() {
+        let bot = BotSnapshot {
+            actor_id: 5002,
+            pos: [1000.0, 0.0, 0.0],
+            vel: [0.0, 200.0, 0.0],
+            radius: 40.0,
+            half_height: 40.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+
+        // 600 帧 @500Hz = 1.2s：每 6 帧（12ms）计数器 +1（与 SmoothBot 实测 12.1ms 一致），
+        // 每 3 次开火命中 1 次；首帧基线 523 发（实机开局盲窗丢量）
+        let mut frames = Vec::with_capacity(600);
+        let mut fired = 523u32;
+        let mut hit = 200u32;
+        let mut tick = 0u32;
+        for i in 0..600 {
+            if i > 0 && i % 6 == 0 {
+                fired += 1;
+                tick += 1;
+                if tick % 3 == 0 {
+                    hit += 1;
+                }
+            }
+            frames.push(make_frame(i as f64 * 2.0, 0.0, fired, hit, bot));
+        }
+
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "SmoothBot Perfected Easier".to_string(),
+            scenario_hash: "smoothbot".to_string(),
+            timestamp_utc: "2026-11-22T20:13:13Z".to_string(),
+            duration_sec: 1.2,
+            // 第 6,12,…,594 帧共 99 次 tick => 窗口内 span 99 发、命中 33 发，
+            // 叠加首帧基线 523 发 / 200 命中即为官方总计数
+            official_shots_fired: 622,
+            official_shots_hit: 233,
+            official_kills: 0,
+            official_score: 0.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert!(
+            report.is_beam_tracking_session,
+            "每个 12ms tick 仅 +1 的光束会话必须由高频连发签名捕获"
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_fired,
+            perf.official_shots_fired,
+            "首帧基线补偿后遥测开火数应与官方一致"
+        );
+        assert_eq!(
+            report
+                .session_meta
+                .integrity_check
+                .opening_baseline_compensated_fired,
+            523,
+            "实机级别的 523 发开局缺口应被完整补偿"
+        );
+        assert!(report.shot_events.is_empty());
+    }
+
+    /// 验证光束 + 转火场景（如 `StaticSwitchingVox`）的口径定案：
+    /// 光束会话在有击杀时保留与武器模式无关的「过杀停火延迟」，
+    /// 而依赖离散甩枪子运动的路径效率与最近邻最优率保持 0.0（不产出伪值）。
+    #[test]
+    fn test_beam_switching_session_keeps_overkill_stop_delay() {
+        let bot_live = BotSnapshot {
+            actor_id: 9101,
+            pos: [1000.0, 0.0, 0.0],
+            vel: [0.0, 0.0, 0.0],
+            radius: 165.0,
+            half_height: 165.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+        let bot_dead = BotSnapshot {
+            health: 0.0,
+            ..bot_live
+        };
+
+        // 600 帧 @500Hz = 1.2s：每 10 帧批量 +10 发；第 300 帧目标死亡（血量归零），
+        // 玩家持续按住开火键并停留在已死目标上，直到第 400 帧松开（过杀停火延迟应为 200ms）
+        let mut frames = Vec::with_capacity(600);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+        for i in 0..600 {
+            if i > 0 && i % 10 == 0 {
+                fired += 10;
+                hit += 6;
+            }
+            let bot = if i >= 300 { bot_dead } else { bot_live };
+            let mut f = make_frame(i as f64 * 2.0, 0.0, fired, hit, bot);
+            f.lmb_pressed = i < 400;
+            frames.push(f);
+        }
+
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "StaticSwitchingVox".to_string(),
+            scenario_hash: "vox".to_string(),
+            timestamp_utc: "2026-11-24T14:07:00Z".to_string(),
+            duration_sec: 1.2,
+            official_shots_fired: 590,
+            official_shots_hit: 354,
+            official_kills: 1,
+            official_score: 0.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert!(report.is_beam_tracking_session);
+        assert_eq!(report.overall_summary.kills_total, 1);
+        assert_eq!(report.shot_events.len(), 0);
+        assert_eq!(report.flick_kinetics.total_flicks_analyzed, 0);
+
+        // 过杀停火延迟保留（约 200ms），其余两项依赖离散子运动，必须保持 0.0
+        let sw = &report.target_switching;
+        assert!(
+            (sw.avg_overkill_stop_delay_ms - 200.0).abs() < 5.0,
+            "过杀停火延迟应约为 200ms，实际 {}",
+            sw.avg_overkill_stop_delay_ms
+        );
+        assert_eq!(sw.avg_path_efficiency_ratio, 0.0);
+        assert_eq!(sw.nearest_neighbor_selection_optimality_pct, 0.0);
+    }
+
+    /// 验证离散点击会话（单帧 +1 计数器、离散开火）不受光束识别影响，保留完整甩枪与反应漏斗统计。
+    #[test]
+    fn test_discrete_clicking_session_not_misclassified_as_beam() {
+        let dist_cm = 1000.0_f64;
+        let target_yaw_deg = 10.0_f64;
+        let rad = target_yaw_deg.to_radians();
+        let bot = BotSnapshot {
+            actor_id: 8001,
+            pos: [
+                (dist_cm * rad.cos()) as f32,
+                (dist_cm * rad.sin()) as f32,
+                0.0,
+            ],
+            vel: [0.0, 0.0, 0.0],
+            radius: 25.0,
+            half_height: 25.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+
+        let mut frames = Vec::with_capacity(1100);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+
+        // 10 次离散点击，每 100 帧（200ms）拉枪 0° -> 10° 并单帧 +1 开火
+        for i in 0..1100 {
+            let phase = i % 100;
+            let yaw = if phase < 30 {
+                0.0
+            } else if phase <= 80 {
+                let s = (phase - 30) as f64 / 50.0;
+                target_yaw_deg * (10.0 * s.powi(3) - 15.0 * s.powi(4) + 6.0 * s.powi(5))
+            } else {
+                target_yaw_deg
+            };
+
+            let is_shot_frame = i > 0 && phase == 90 && fired < 10;
+            if is_shot_frame {
+                fired += 1;
+                hit += 1;
+            }
+
+            let mut f = make_frame(i as f64 * 2.0, yaw as f32, fired, hit, bot);
+            f.lmb_pressed = is_shot_frame;
+            frames.push(f);
+        }
+
+        let report = analyze_session(&frames, None);
+        assert!(
+            !report.is_beam_tracking_session,
+            "离散点击会话不得误判为光束会话"
+        );
+        assert_eq!(report.shot_events.len(), 10);
+        assert!(report.flick_kinetics.total_flicks_analyzed > 0);
+        assert!(report.reaction_time_funnel_ms.total_ttfs_avg > 0.0);
+        assert_eq!(report.session_meta.integrity_check.telemetry_shots_fired, 10);
+        assert_eq!(report.session_meta.integrity_check.telemetry_shots_hit, 10);
+    }
+
+    /// 验证 Pasu 型动态点射（移动目标使 tracking_analysis.applicable == true，但武器单帧 +1 离散点射）：
+    /// 绝不误判为光束会话，保持离散点击解算。
+    #[test]
+    fn test_pasu_dynamic_clicking_not_misclassified_as_beam() {
+        let dist_cm = 1000.0_f64;
+        let freq_hz = 0.25_f64;
+        let omega = 2.0 * std::f64::consts::PI * freq_hz;
+        let amp_deg = 12.0_f64;
+
+        let total_frames = 2000_usize; // 4000ms @ 500Hz
+        let mut frames = Vec::with_capacity(total_frames);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+
+        for i in 0..total_frames {
+            let t_ms = i as f64 * 2.0;
+            let t_s = t_ms * 1e-3;
+
+            let yaw_t_deg = amp_deg * (omega * t_s).sin();
+            let yaw_t_rad = yaw_t_deg.to_radians();
+            let yaw_t_dot_rad_s = (amp_deg * omega * (omega * t_s).cos()).to_radians();
+
+            let pos = [
+                (dist_cm * yaw_t_rad.cos()) as f32,
+                (dist_cm * yaw_t_rad.sin()) as f32,
+                0.0,
+            ];
+            let vel = [
+                (-dist_cm * yaw_t_rad.sin() * yaw_t_dot_rad_s) as f32,
+                (dist_cm * yaw_t_rad.cos() * yaw_t_dot_rad_s) as f32,
+                0.0,
+            ];
+
+            // 玩家持续微追并在每 150 帧（300ms）单帧 +1 点射一次，共 13 发
+            let yaw_p_deg = yaw_t_deg - 0.5;
+            let is_shot_frame = i > 0 && i % 150 == 0 && fired < 12;
+            if is_shot_frame {
+                fired += 1;
+                hit += 1;
+            }
+
+            let mut f = make_frame(t_ms, yaw_p_deg as f32, fired, hit, BotSnapshot::default());
+            f.lmb_pressed = is_shot_frame;
+            f.bots[0] = BotSnapshot {
+                actor_id: 9001,
+                pos,
+                vel,
+                radius: 30.0,
+                half_height: 30.0,
+                health: 100.0,
+                max_health: 100.0,
+            };
+            frames.push(f);
+        }
+
+        let report = analyze_session(&frames, None);
+        assert!(
+            report.tracking_analysis.applicable,
+            "Pasu 移动目标应满足 tracking_analysis.applicable == true"
+        );
+        assert!(
+            !report.is_beam_tracking_session,
+            "Pasu 动态点射虽移动目标 applicable=true，但计数器单帧 +1，严禁误判为光束会话"
+        );
+        assert_eq!(report.shot_events.len(), 12);
+        assert!(report.flick_kinetics.total_flicks_analyzed > 0);
+    }
+
+    /// 验证旧版 JSON 报告（不含新增 `is_beam_tracking_session` 与开局补偿字段）仍能向后兼容反序列化，
+    /// 缺省值为 false / 0。
+    #[test]
+    fn test_legacy_report_json_deserializes_without_new_fields() {
+        let report = AiCoachSessionReport::default();
+        let mut val = serde_json::to_value(&report).expect("默认报告应可序列化为 JSON Value");
+        let obj = val.as_object_mut().expect("顶层 JSON 必须为 Object");
+        assert!(
+            obj.remove("is_beam_tracking_session").is_some(),
+            "新报告应包含 is_beam_tracking_session 字段"
+        );
+        let ic = obj
+            .get_mut("session_meta")
+            .and_then(|m| m.get_mut("integrity_check"))
+            .and_then(|c| c.as_object_mut())
+            .expect("integrity_check 必须为 Object");
+        assert!(
+            ic.remove("opening_baseline_compensated_fired").is_some(),
+            "新报告应包含 opening_baseline_compensated_fired 字段"
+        );
+        assert!(
+            ic.remove("opening_baseline_compensated_hit").is_some(),
+            "新报告应包含 opening_baseline_compensated_hit 字段"
+        );
+
+        let legacy_json = serde_json::to_string(&val).expect("移除新字段后应可序列化");
+        let decoded: AiCoachSessionReport =
+            serde_json::from_str(&legacy_json).expect("缺少新字段的旧 JSON 必须能成功反序列化");
+        assert!(
+            !decoded.is_beam_tracking_session,
+            "旧 JSON 缺省反序列化 is_beam_tracking_session 应为 false"
+        );
+        assert_eq!(
+            decoded
+                .session_meta
+                .integrity_check
+                .opening_baseline_compensated_fired,
+            0
+        );
+        assert_eq!(
+            decoded
+                .session_meta
+                .integrity_check
+                .opening_baseline_compensated_hit,
+            0
+        );
+    }
+
+    /// 验证开局挂载盲窗基线补偿：首帧计数器即为 250 发（盲窗内已开火）、官方 550 发，
+    /// 遥测 span 仅 300 发时，补偿后 `telemetry_shots_fired` 与官方完全一致，且补偿量可从
+    /// `integrity_check.opening_baseline_compensated_fired/hit` 取证。
+    #[test]
+    fn test_opening_baseline_compensation_recovers_blind_window_shots() {
+        // 301 帧 @500Hz：每 10 帧 +10 发 / +6 命中，共 30 批 => span 300 发 / 180 命中
+        let frames = make_beam_frames(301, 10, 250, 100, 10, 6);
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "SmoothBot Viscose".to_string(),
+            scenario_hash: "smoothbot".to_string(),
+            timestamp_utc: "2026-11-23T12:00:00Z".to_string(),
+            duration_sec: 0.6,
+            official_shots_fired: 550,
+            official_shots_hit: 280,
+            official_kills: 0,
+            official_score: 2800.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert!(report.is_beam_tracking_session);
+        assert_eq!(
+            report
+                .session_meta
+                .integrity_check
+                .opening_baseline_compensated_fired,
+            250,
+            "首帧基线 250 发应作为开局盲窗补偿量暴露"
+        );
+        assert_eq!(
+            report
+                .session_meta
+                .integrity_check
+                .opening_baseline_compensated_hit,
+            100
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_fired, 550,
+            "补偿后遥测开火数应等于官方 550 发"
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_hit, 280,
+            "补偿后遥测命中数应等于官方 280 发"
+        );
+    }
+
+    /// 验证快速重开残留不误补：帧窗内计数器出现大幅回落（上一回合残留 900 发 -> 本回合 0 发），
+    /// 首帧基线属于上一回合，严禁计入本局 span。
+    #[test]
+    fn test_opening_baseline_rejected_on_counter_reset() {
+        let bot = BotSnapshot {
+            actor_id: 5001,
+            pos: [1000.0, 0.0, 0.0],
+            vel: [0.0, 300.0, 0.0],
+            radius: 40.0,
+            half_height: 40.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+
+        // 前 100 帧为上一回合残留（计数器 900/300），第 100 帧起本回合重新从 0 计数，
+        // 之后每 10 帧批量 +10 发 / +6 命中（第 110–590 帧共 49 批 => span 490 发 / 294 命中）
+        let mut frames = Vec::with_capacity(600);
+        let mut fired = 900u32;
+        let mut hit = 300u32;
+        for i in 0..600 {
+            if i >= 100 {
+                if i == 100 {
+                    fired = 0;
+                    hit = 0;
+                } else if (i - 100) % 10 == 0 {
+                    fired += 10;
+                    hit += 6;
+                }
+            }
+            frames.push(make_frame(i as f64 * 2.0, 0.0, fired, hit, bot));
+        }
+
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "SmoothBot Fast Restart".to_string(),
+            scenario_hash: "restart".to_string(),
+            timestamp_utc: "2026-11-23T12:00:00Z".to_string(),
+            duration_sec: 1.2,
+            official_shots_fired: 490,
+            official_shots_hit: 294,
+            official_kills: 0,
+            official_score: 2940.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert!(
+            report.is_beam_tracking_session,
+            "本回合批量写入特征仍应识别为光束会话"
+        );
+        assert_eq!(
+            report
+                .session_meta
+                .integrity_check
+                .opening_baseline_compensated_fired,
+            0,
+            "计数器回落说明帧窗跨越回合边界，不得补偿上一回合残留基线"
+        );
+        assert_eq!(
+            report
+                .session_meta
+                .integrity_check
+                .opening_baseline_compensated_hit,
+            0
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_fired, 490,
+            "未被污染的增量 span 仍应与官方一致"
+        );
+    }
+
+    /// 验证开局补偿以官方计数为硬上界：当官方开火计数小于「span + 首帧基线」时，
+    /// 补偿量收缩为 `官方 − span`，保证补偿后遥测恰好等于官方、绝不超出。
+    #[test]
+    fn test_opening_baseline_capped_by_official_count() {
+        let frames = make_beam_frames(301, 10, 250, 100, 10, 6);
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "SmoothBot Truncated".to_string(),
+            scenario_hash: "truncated".to_string(),
+            timestamp_utc: "2026-11-23T12:00:00Z".to_string(),
+            duration_sec: 0.6,
+            official_shots_fired: 400,
+            official_shots_hit: 200,
+            official_kills: 0,
+            official_score: 2000.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert_eq!(
+            report
+                .session_meta
+                .integrity_check
+                .opening_baseline_compensated_fired,
+            100,
+            "官方 400 发、span 300 发 => 头部可补上限为 100 发，应小于首帧基线 250"
+        );
+        assert_eq!(
+            report
+                .session_meta
+                .integrity_check
+                .opening_baseline_compensated_hit,
+            20,
+            "命中同理：官方 200 发、命中 span 180 发 => 上限 20 发"
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_fired, 400,
+            "补偿后遥测应恰好等于官方 400 发，绝不超出"
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_hit, 200
+        );
+    }
+
+    /// 验证遥测 span 已达到官方计数（无头部缺口或已超计）时不补偿，避免把遥测推高到超过官方。
+    #[test]
+    fn test_opening_baseline_skipped_without_headroom() {
+        let frames = make_beam_frames(301, 10, 250, 100, 10, 6);
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "SmoothBot Complete".to_string(),
+            scenario_hash: "complete".to_string(),
+            timestamp_utc: "2026-11-23T12:00:00Z".to_string(),
+            duration_sec: 0.6,
+            official_shots_fired: 300,
+            official_shots_hit: 180,
+            official_kills: 0,
+            official_score: 1800.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert_eq!(
+            report
+                .session_meta
+                .integrity_check
+                .opening_baseline_compensated_fired,
+            0,
+            "官方计数与遥测 span 相等，无可补头部缺口"
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_fired, 300
+        );
+    }
+
+    /// 验证离散点击会话（非光束）即使首帧计数器非零也不做基线补偿，保持点击口径不变。
+    #[test]
+    fn test_opening_baseline_not_applied_to_clicking_session() {
+        let bot = BotSnapshot {
+            actor_id: 8101,
+            pos: [1000.0, 0.0, 0.0],
+            vel: [0.0, 0.0, 0.0],
+            radius: 25.0,
+            half_height: 25.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+
+        // 首帧已累计 5 发（盲窗内点射），随后 10 次离散点击各 +1
+        let mut frames = Vec::with_capacity(1100);
+        let mut fired = 5u32;
+        let mut hit = 5u32;
+        for i in 0..1100 {
+            let is_shot_frame = i > 0 && i % 100 == 90 && fired < 15;
+            if is_shot_frame {
+                fired += 1;
+                hit += 1;
+            }
+            let mut f = make_frame(i as f64 * 2.0, 0.0, fired, hit, bot);
+            f.lmb_pressed = is_shot_frame;
+            frames.push(f);
+        }
+
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "1wall6Targets TE".to_string(),
+            scenario_hash: "click".to_string(),
+            timestamp_utc: "2026-11-23T12:00:00Z".to_string(),
+            duration_sec: 2.2,
+            official_shots_fired: 15,
+            official_shots_hit: 15,
+            official_kills: 0,
+            official_score: 0.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert!(!report.is_beam_tracking_session);
+        assert_eq!(
+            report
+                .session_meta
+                .integrity_check
+                .opening_baseline_compensated_fired,
+            0,
+            "点击会话不做开局基线补偿，避免误补"
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_fired, 10,
+            "点击会话 telemetry 仍按逐发事件计数（首帧基线不计入）"
+        );
+    }
+
+    /// 验证当官方成绩已匹配且 `official_kills == 0`（如 0 击杀连续跟靶场景 `VT Controlsphere`）时：
+    /// 即使帧序列中 Bot 坐标发生 >50cm 跳变触发启发式伪击杀，导出报告的
+    /// `overall_summary.kills_total` 仍严格为 `0`，且 `avg_ttk_ms / median_ttk_ms / p90_ttk_ms` 强制归零。
+    #[test]
+    fn test_zero_official_kills_suppresses_heuristic_false_kills() {
+        let base_bot = BotSnapshot {
+            actor_id: 6001,
+            pos: [1000.0, 0.0, 0.0],
+            vel: [0.0, 200.0, 0.0],
+            radius: 50.0,
+            half_height: 50.0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+
+        let mut frames = Vec::with_capacity(200);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+        for i in 0..200 {
+            let mut bot = base_bot;
+            // 在第 20 帧与第 80 帧连续命中同一目标，并在第 80 帧及第 150 帧制造 >50cm 单帧坐标跳变，
+            // 使启发式 detect_kills 产生伪击杀与非零 TTK 样本
+            if i == 20 || i == 80 || i == 110 || i == 150 {
+                fired += 1;
+                hit += 1;
+            }
+            if i >= 80 && i < 150 {
+                bot.pos = [1000.0, 400.0, 0.0]; // 单帧位移 400cm (> 50cm)
+            } else if i >= 150 {
+                bot.pos = [1000.0, -400.0, 0.0]; // 再次单帧位移 800cm (> 50cm)
+            }
+            frames.push(make_frame(i as f64 * 2.0, 0.0, fired, hit, bot));
+        }
+
+        // 对照组：无官方 perf 时，启发式 detect_kills 会因 >50cm 跳变误检出伪击杀
+        let unverified_report = analyze_session(&frames, None);
+        assert!(
+            unverified_report.overall_summary.kills_total > 0,
+            "对照组在无官方 perf 时应触发启发式击杀"
+        );
+
+        // 实验组：官方 perf 已匹配且 official_kills == 0，必须压制启发式伪击杀并将 TTK 归零
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "VT Controlsphere Viscose Easier".to_string(),
+            scenario_hash: "2458be04be3c4d6923295d790c3e7e06".to_string(),
+            timestamp_utc: "2026-11-22T20:32:57Z".to_string(),
+            duration_sec: 0.4,
+            official_shots_fired: 4,
+            official_shots_hit: 4,
+            official_kills: 0,
+            official_score: 400.0,
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert_eq!(
+            report.overall_summary.kills_total, 0,
+            "已匹配官方 0 击杀的跟靶局不得回退到启发式伪击杀数"
+        );
+        assert_eq!(
+            report.overall_summary.avg_ttk_ms, 0.0,
+            "0 击杀跟靶局 avg_ttk_ms 必须强制为 0.0"
+        );
+        assert_eq!(report.overall_summary.median_ttk_ms, 0.0);
+        assert_eq!(report.overall_summary.p90_ttk_ms, 0.0);
+    }
+
+    /// 验证光束转火会话（`is_beam_tracking_session == true && !tracking_analysis.applicable`）
+    /// 即使 `shot_events` 被整体抑制，仍会产出 2D 靶面停留密度网格供 Tab 1 展示。
+    #[test]
+    fn test_beam_switching_generates_density_grid_even_without_tracking_applicable() {
+        let mut frames = Vec::with_capacity(80);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+        for i in 0..80 {
+            if i >= 10 && i % 5 == 0 {
+                fired += 1;
+                hit += 1;
+            }
+            // 静止目标，因此 tracking_analysis.applicable == false
+            let bot = BotSnapshot {
+                actor_id: 7777,
+                pos: [1000.0, 0.0, 0.0],
+                vel: [0.0, 0.0, 0.0],
+                radius: 40.0,
+                half_height: 40.0,
+                health: 100.0,
+                max_health: 100.0,
+            };
+            let mut f = make_frame(i as f64 * 2.0, 0.0, fired, hit, bot);
+            f.lmb_pressed = i >= 10;
+            // 触发高频连续光束签名（>= 30 次增量，中位间隔 10ms <= 25ms）
+            if i >= 10 {
+                fired += 1;
+                hit += 1;
+                f.shots_fired_total = fired;
+                f.shots_hit_total = hit;
+            }
+            frames.push(f);
+        }
+
+        let report = analyze_session(&frames, None);
+        assert!(report.is_beam_tracking_session);
+        assert!(!report.tracking_analysis.applicable);
+        assert!(report.shot_events.is_empty());
+        let grid = report
+            .accuracy_heatmap
+            .tracking_density_grid
+            .as_ref()
+            .expect("光束转火会话也应产出 tracking_density_grid");
+        assert_eq!(grid.grid_size, 24);
+        assert!(grid.in_bounds_samples > 0);
+        assert_eq!(grid.cells.iter().sum::<u32>(), grid.in_bounds_samples);
+    }
+}

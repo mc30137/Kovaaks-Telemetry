@@ -1,0 +1,97 @@
+# KovaaK's Telemetry & AI Coach
+
+基于 **500Hz 只读外部进程内存采样 + 1000Hz Windows RawInput 鼠标增量监听** 的 KovaaK's（`FPSAimTrainer-Win64-Shipping.exe`）3D 靶面空间投影、瞄准生物力学可视化与本地 AI Coach 数据导出桌面工具（Rust + `eframe` / `egui`）。
+
+![KovaaK's Telemetry GUI](docs/screenshots/overview_heatmap.png)
+
+---
+
+## ⚠️ 免责声明与合规说明（请务必阅读）
+
+1. **AI 辅助开发与用途限定**：本项目代码与文档均在 **AI 辅助编程** 下完成，**仅供个人学习编程、Windows API、图形学、信号处理与遥测分析原理参考使用**，不构成任何商业软件或专业竞技训练保证。
+2. **内存读取与封号风险自负**：本程序在运行时会调用 Windows API（`OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION)` 与 `ReadProcessMemory`）读取运行中的 KovaaK's 进程内存，并结合被动 `RawInput` 监听采集鼠标增量。尽管程序在设计上坚持**严格只读**（不写入游戏内存、不注入 DLL、不安装 Inline Hook、不合成任何键鼠输入、不修改官方 `.perf` / `Stats.csv` 文件），但**作者无法保证绝对不会被游戏、平台、第三方反作弊或杀毒软件误判或导致账号封禁**。
+3. **严禁用于多人联网游戏**：本项目仅针对单机练枪工具 KovaaK's（UE4.26）进行学习研究，**严禁**将本项目代码或编译产物用于任何带有反作弊系统的多人联机游戏或破坏游戏公平性的用途。
+4. **风险承担与非官方声明**：使用、编译或修改本软件所产生的一切后果与风险均由使用者自行承担；本项目与 KovaaK's 官方无任何隶属、合作或背书关系。
+
+---
+
+## 核心特性
+
+- **严格只读 UE4.26 进程探针**：通过 `.text` 段 AOB 特征扫描与 `FNamePool` / `GUObjectArray` / `FField` 运行时反射解析场景、玩家视角、武器计数器与靶标状态，偏移缓存至 `offsets_cache.json`。
+- **500Hz 内存采样 + 1000Hz RawInput + 官方对账**：高精度定时器 + `QpcClock` 单调时钟驱动 `60,000` 帧环形缓冲，并自动监控与解析 KovaaK's 原生 `*.perf` 与 `Stats.csv` 进行回合对齐和完整性校验。
+- **3D 靶面投影与 6 维度运动学分析**：
+  - 视射线与靶面求交（`view_aligned_target_plane_normalized_uv`）、击杀 `k-1` 帧回溯、球体/柱体/盒体尺寸适配；
+  - Yaw `±180°` 解卷绕、5 点 Savitzky-Golay 平滑求导、`LDLJ` 平滑度、8–25Hz FFT 震颤功率谱与 Meyer 子运动切分；
+  - 自动区分点击/甩枪（Flick）、光束转火（Switching）与连续跟靶（Tracking）口径，输出靶面停留密度网格与八方向极坐标分布。
+- **现代化双语桌面界面（中文 / English）**：
+  - **历史记录**：支持按项目/日期/时间范围（当前对局、1 天、1 周、1 月、1 年、全部、自定义）聚合查看；内含 **Aimlabs 风格 3D 珠光热力球（新版）与经典靶面玫瑰环（旧版）** 一键切换、八方向雷达、反应漏斗 & Fitts's Law、平滑度 & 疲劳分段、逐发时序检视、跨局进化趋势。
+  - **概览**：图形化暗色 Bento 训练仪表盘（连续训练天数、活跃时长、最近训练项目趋势、月度打卡日历、表现分布与场景构成）。
+  - **评分**：仅限应用内展示的六维雷达能力评估、手部紧张度估算与灵敏度建议区间（**严格不会写入 AI Coach 导出数据**）。
+  - **AI 教练导出**：可按需勾选或一键导出未分析对局到用户自选目录下的 `AI Coach/` 工作区（自动生成脚手架模板与状态追踪）。
+  - **软件设置**：自定义数据保存根目录、Steam 启动项跟随游戏启动（`--launch %command%`）、可选开机自启、DPI/灵敏度/握姿配置与离线 HTML 战报导出。
+
+---
+
+## 环境要求与构建
+
+- **系统**：Windows 10 / 11（x64）
+- **游戏**：Steam 版 KovaaK's（`FPSAimTrainer-Win64-Shipping.exe`，UE4.26）
+- **工具链**：Rust（建议使用本仓库锁定的 `Cargo.lock`，构建前请勿随意执行 `cargo update`）
+
+```powershell
+# 1. 构建主桌面应用（GUI + 后台遥测守护进程）
+cargo build --release --bin kovaaks-telemetry
+
+# 2. 构建控制台内存诊断与基准测试工具（可选）
+cargo build --release --bin dump-inspector
+
+# 3. 运行单元测试与集成测试
+cargo test
+```
+
+> 如使用 Windows GNU 工具链（`x86_64-pc-windows-gnu`），请保留仓库中的 `Cargo.lock` 以维持兼容的底层 Windows crate 版本。
+
+---
+
+## 快速使用
+
+### 方式一：跟随 KovaaK's 启动（推荐）
+
+在 Steam 库中右键 **KovaaK's → 属性 → 启动选项**，填入：
+
+```text
+"你的程序路径\kovaaks-telemetry.exe" --launch %command%
+```
+
+启动游戏时程序会自动拉起并在对局内自动进入低功耗采集状态；结算返回菜单后自动唤醒查看分析报告。
+
+### 方式二：独立启动与首次配置
+
+1. 直接运行 `target\release\kovaaks-telemetry.exe`（建议保持 `offsets_cache.json` 与程序位于同一工作目录或仓库根目录；若游戏版本更新导致偏移失效，可在运行游戏时执行 `dump-inspector.exe --dump-sdk` 重新反射生成）。
+2. 在左侧底部点击 **设置**：
+   - 选择 **对局数据保存目录**，程序会在该目录下自动创建 `sessions/` 与 `AI Coach/` 工作区（内含给本地 AI Agent 使用的脚手架文件与分析脚本）；
+   - 确认 KovaaK's 安装目录、鼠标 DPI 与握姿设置。
+3. 使用 `scripts/package_release.ps1` 可一键构建并打包纯净的 Windows x64 分发压缩包。
+
+---
+
+## 仓库目录结构
+
+| 目录 / 文件 | 说明 |
+| :--- | :--- |
+| `src/process/` | UE4 进程只读挂载、AOB 扫描、`FNamePool` / `GUObjectArray` / `FField` 反射解析 |
+| `src/collector/` | 1000Hz RawInput、500Hz 高精度内存采样、环形缓冲、`.perf` / `Stats.csv` 对账与灵敏度解析 |
+| `src/math/` & `src/analytics/` | 3D 靶面投影、运动学解算、子运动切分与 6 维度分析引擎 |
+| `src/exporter/` | 客观遥测 JSON 报告导出（不含任何应用内主观评分） |
+| `src/gui/` | `eframe` / `egui` 桌面端（历史记录 7-Tab、概览、评分、AI 教练导出、软件设置、Aimlabs 热力球、HTML 战报） |
+| `src/bin/dump_inspector.rs` | 独立 CLI 探针，用于反射导出（`--dump-sdk`）与 500Hz 读取延迟基准测试（`--once`） |
+| `assets/ai_coach_template/` | 编译期内嵌的本地 AI Coach 工作区模板与分析脚本 |
+| `scripts/package_release.ps1` | Windows x64 纯净发行包构建脚本 |
+| `tests/` | 合成轨迹投影、`.perf` 对账与帧窗配对集成测试 |
+| `offsets_cache.json` | 预生成的 UE4.26 反射偏移缓存 |
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。你可以自由地学习、使用、修改和分发本代码，但须保留原版权与许可声明，并严格遵守上述免责条款。

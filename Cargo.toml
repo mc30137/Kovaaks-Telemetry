@@ -1,0 +1,37 @@
+[package]
+name = "kovaaks-telemetry"
+version = "1.0.0"
+edition = "2021"
+default-run = "kovaaks-telemetry"
+description = "KovaaK's 只读内存遥测与瞄准生物力学桌面分析工具（500Hz 采样 + 3D 靶面投影 + AI Coach 数据导出）"
+license = "MIT"
+repository = "https://github.com/mc30137/Kovaaks-Telemetry"
+keywords = ["kovaaks", "aim-trainer", "telemetry", "ue4", "egui"]
+categories = ["games", "visualization"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rustfft = "6.2"
+eframe = { version = "0.28", default-features = false, features = ["default_fonts", "glow"] }
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Performance",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+] }
+
+[[bin]]
+name = "kovaaks-telemetry"
+path = "src/main.rs"
+
+[[bin]]
+name = "dump-inspector"
+path = "src/bin/dump_inspector.rs"

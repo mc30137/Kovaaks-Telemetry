@@ -1,0 +1,4245 @@
+//! 主应用壳层：共享采集状态、历史对局侧边栏、场景元信息栏与 7-Tab 调度（`src/gui/app.rs`）。
+//!
+//! 自任务包 F 起，本文件只保留 `KovaaksCoachApp` 外壳与全局布局；具体 Tab 绘制见
+//! `src/gui/tabs/`，公共绘图组件见 `src/gui/widgets.rs`，历史数据解析见 `src/gui/data.rs`。
+
+#![allow(float_literal_f32_fallback)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use eframe::egui::{
+    self, Align, Color32, Layout, Margin, Pos2, RichText, Rounding, Sense, Stroke, Vec2,
+};
+
+use crate::collector::perf_watcher::detect_kovaaks_game_dir;
+use crate::collector::sensitivity::{
+    compute_cm_per_360, detect_kovaaks_sensitivity, normalize_sens_scale, scale_display_name,
+    DetectedKovaaksSens,
+};
+use crate::gui::coach_export::{CoachExportModal, CoachOverlayAction};
+use crate::gui::coach_panel::AiCoachPanel;
+use crate::gui::data::{
+    collect_available_dates, filter_same_scenario_entries, format_timestamp_short,
+    has_shot_events, is_beam_batched_session, is_beam_tick_session, is_continuous_beam_tracking,
+    is_legacy_beam_false_kill_sample, kpi_metric_mode, load_and_aggregate_same_scenario,
+    matches_session_filters, normalize_scenario_key, opening_baseline_compensation,
+    scan_sessions_recursive_one_level, ttk_sample_valid, AggregatedSessionView, KpiMetricMode,
+    ScenarioCategory, ScenarioTimeScope, SessionSummaryEntry,
+};
+use crate::gui::i18n::{tr, UiLang};
+use crate::gui::local_insights::FocusYAxisHint;
+use crate::gui::pages::{
+    render_overview_page, render_rating_page, OverviewUiState, PageNavActions,
+};
+use crate::gui::settings::{
+    ai_coach_dir_for_save_dir, build_steam_launch_option, effective_daily_goal_runs,
+    inspect_ai_coach_workspace, load_app_settings, open_folder_in_explorer,
+    query_windows_autostart_enabled, resolve_data_save_dir, resolve_effective_sensitivity_meta,
+    save_app_settings, scaffold_ai_coach_workspace, sessions_dir_for_save_dir,
+    set_windows_autostart, spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach,
+    AppSettings, GRIP_PRESETS,
+};
+use crate::gui::tabs::{
+    ActiveTabId, HeatmapTab, MechanicsFatigueTab, Polar8WayTab, ProgressionTab,
+    ReactionFittsTab, TimelineInspectorTab,
+};
+use crate::gui::theme::{configure_visuals_and_fonts, palette};
+use crate::gui::widgets::{
+    render_empty_state, render_error_banner, render_kpi_card, render_mini_pill,
+    render_section_card, render_segmented_pill_bar, truncate_str,
+};
+use crate::types::{AiCoachSessionReport, SensitivityMeta};
+
+// 任务包 F 契约：`src/gui/mod.rs` 的既有公开导出路径保持为 `app::*` 不变，
+// 因此对已迁移至 `data` 子模块的公开函数在此重新导出。
+pub use crate::gui::data::{
+    format_epoch_ms_short_utc, is_backfill_coordinate_system, is_synthetic_scenario_hash,
+    is_valid_3d_coordinate_system, parse_timestamp_utc_to_epoch_ms,
+};
+
+// ============================================================================
+// 对外公开状态结构体（供 src/gui/mod.rs 与 src/main.rs 调用）
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CollectorStatus {
+    WaitingForGame,
+    IdleInMenu,
+    InChallenge {
+        elapsed_sec: f32,
+        shots: u32,
+        hits: u32,
+    },
+    Exporting,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppSharedState {
+    pub status: CollectorStatus,
+    pub memory_hz: u32,
+    pub raw_input_hz: u32,
+    pub latest_exported_session: Option<PathBuf>,
+    /// 配置与程序数据根目录（`telemetry_settings.json` 所在路径）
+    pub data_root: PathBuf,
+    /// 当前生效的对局 JSON 保存目录（用户在设置页更换目录后同步更新）
+    pub active_sessions_dir: PathBuf,
+    /// 可选用户指定的 KovaaK's 游戏目录（空时自动探测 Steam 安装位置）
+    pub kovaaks_game_dir: PathBuf,
+    /// 当前生效的纯客观物理灵敏度元数据（随设置更新并注入新采集的 `session_meta.sensitivity`）
+    pub sensitivity_meta: Option<SensitivityMeta>,
+}
+
+impl Default for AppSharedState {
+    fn default() -> Self {
+        Self {
+            status: CollectorStatus::WaitingForGame,
+            memory_hz: 0,
+            raw_input_hz: 0,
+            latest_exported_session: None,
+            data_root: PathBuf::new(),
+            active_sessions_dir: PathBuf::new(),
+            kovaaks_game_dir: PathBuf::new(),
+            sensitivity_meta: None,
+        }
+    }
+}
+
+/// 跨标签页共享上下文：承载「选中子弹」「请求切换 Tab」「请求加载其它对局」三类交互。
+///
+/// 该类型出现在公开 trait [`TelemetryTab`] 的方法签名中，因此本身保持 `pub`；
+/// 字段仅对 `gui` 内部可见，外部 crate 无法构造，不影响公开 API 稳定性。
+pub struct TabSharedContext<'a> {
+    pub(crate) selected_shot_id: &'a mut Option<u32>,
+    pub(crate) requested_tab: &'a mut Option<ActiveTabId>,
+    pub(crate) requested_session_path: &'a mut Option<PathBuf>,
+    pub(crate) current_session_path: Option<&'a Path>,
+    pub(crate) all_sessions: &'a [SessionSummaryEntry],
+    /// 当前界面语言（支持中/英文实时切换）
+    pub(crate) lang: UiLang,
+    /// 当前是否处于「同练习项目多局聚合」视图（false = 单局，true = 按时间范围聚合）
+    pub(crate) is_aggregated_view: bool,
+    /// 聚合视图下合并的局数（单局模式下为 1）
+    pub(crate) aggregated_run_count: usize,
+}
+
+/// 遥测分析标签页统一接口
+pub trait TelemetryTab {
+    fn name(&self) -> &'static str;
+    fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        report: &AiCoachSessionReport,
+        ctx_state: &mut TabSharedContext<'_>,
+    );
+}
+
+// ============================================================================
+// 主导航与主应用结构体 KovaaksCoachApp
+// ============================================================================
+
+/// 左侧一级导航菜单页面
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrimaryNavPage {
+    /// 训练概览（状态总览、当前局速览、最近记录）
+    Overview,
+    /// 应用内能力评分（六维雷达图、分项评分、手部紧张度 0–100 + 10 段走势）
+    Rating,
+    /// 历史记录（保持原样：左侧历史对局边栏 + 右侧 7-Tab 原始 3D 遥测看板）
+    History,
+    /// 软件设置（数据保存路径、`AI Coach` Agent 工作区初始化、启动方式与硬件档案）
+    Settings,
+}
+
+type FolderPickerSlot = Arc<Mutex<Option<Result<Option<PathBuf>, String>>>>;
+
+pub struct KovaaksCoachApp {
+    shared_state: Arc<Mutex<AppSharedState>>,
+    data_root: PathBuf,
+    data_save_dir: PathBuf,
+    sessions_dir: PathBuf,
+    settings: AppSettings,
+    settings_path_input: String,
+    kovaaks_game_input: String,
+    detected_kovaaks_dir: Option<PathBuf>,
+    dpi_input: String,
+    sens_input: String,
+    sens_scale_input: String,
+    grip_style_input: String,
+    mouse_model_input: String,
+    mousepad_input: String,
+    detected_sens: Option<DetectedKovaaksSens>,
+    cached_sensitivity_meta: Option<SensitivityMeta>,
+    auto_start_enabled: bool,
+
+    active_page: PrimaryNavPage,
+    show_ai_coach_modal: bool,
+    html_export_feedback: Option<(bool, String, Option<PathBuf>)>,
+    pending_shot_jump: Option<(u32, FocusYAxisHint)>,
+    overview_state: OverviewUiState,
+    coach_export_modal: CoachExportModal,
+    folder_picker_result: FolderPickerSlot,
+    folder_picker_busy: bool,
+    settings_feedback: Option<(bool, String)>,
+
+    /// 全局界面语言（默认中文）
+    lang: UiLang,
+    /// 同练习项目数据范围（默认当前对局，可选 1天 / 1周 / 1月 / 1年 / 全部时间 / 自定义）
+    time_scope: ScenarioTimeScope,
+    /// 自定义日期范围起止（`YYYY-MM-DD`）
+    custom_date_start: String,
+    custom_date_end: String,
+    aggregated_view: Option<AggregatedSessionView>,
+    aggregated_cache_key: Option<String>,
+
+    sessions: Vec<SessionSummaryEntry>,
+    search_query: String,
+    /// 按日期筛选（`None` = 全部日期，`Some("YYYY-MM-DD")` = 仅显示该日对局）
+    selected_date_filter: Option<String>,
+    /// 按项目类型筛选（`None` = 全部类型，`Some(cat)` = 跟枪 / 静态 / 目标选择 / 其他）
+    selected_category_filter: Option<ScenarioCategory>,
+    selected_session_path: Option<PathBuf>,
+    last_seen_exported_path: Option<PathBuf>,
+
+    current_report: Option<AiCoachSessionReport>,
+    load_error: Option<String>,
+
+    active_tab: ActiveTabId,
+    selected_shot_id: Option<u32>,
+
+    tab_heatmap: HeatmapTab,
+    tab_polar: Polar8WayTab,
+    tab_reaction: ReactionFittsTab,
+    tab_mechanics: MechanicsFatigueTab,
+    tab_timeline: TimelineInspectorTab,
+    tab_progression: ProgressionTab,
+    tab_coach: AiCoachPanel,
+}
+
+fn infer_data_root_and_save_dir(
+    shared_state: &Arc<Mutex<AppSharedState>>,
+    sessions_dir: &Path,
+) -> (PathBuf, PathBuf) {
+    let shared_root = shared_state
+        .lock()
+        .ok()
+        .map(|g| g.data_root.clone())
+        .filter(|p| !p.as_os_str().is_empty());
+
+    let default_save_dir = if sessions_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("sessions"))
+        .unwrap_or(false)
+    {
+        sessions_dir.parent().unwrap_or(sessions_dir).to_path_buf()
+    } else {
+        sessions_dir.to_path_buf()
+    };
+
+    let data_root = shared_root.unwrap_or_else(|| {
+        if default_save_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("output"))
+            .unwrap_or(false)
+        {
+            default_save_dir
+                .parent()
+                .unwrap_or(&default_save_dir)
+                .to_path_buf()
+        } else {
+            default_save_dir.clone()
+        }
+    });
+
+    (data_root, default_save_dir)
+}
+
+impl KovaaksCoachApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        shared_state: Arc<Mutex<AppSharedState>>,
+        sessions_dir: PathBuf,
+    ) -> Self {
+        configure_visuals_and_fonts(&cc.egui_ctx);
+
+        let (data_root, fallback_save_dir) =
+            infer_data_root_and_save_dir(&shared_state, &sessions_dir);
+        let settings = load_app_settings(&data_root);
+        let initial_daily_goal = effective_daily_goal_runs(&settings) as usize;
+        let data_save_dir = if settings.data_save_dir.trim().is_empty() {
+            fallback_save_dir
+        } else {
+            resolve_data_save_dir(&data_root, &settings)
+        };
+        let effective_sessions_dir = if settings.data_save_dir.trim().is_empty() {
+            sessions_dir
+        } else {
+            sessions_dir_for_save_dir(&data_save_dir)
+        };
+        if let Ok(mut guard) = shared_state.lock() {
+            if guard.data_root.as_os_str().is_empty() {
+                guard.data_root = data_root.clone();
+            }
+            if guard.active_sessions_dir.as_os_str().is_empty() {
+                guard.active_sessions_dir = effective_sessions_dir.clone();
+            }
+        }
+
+        let lang = if settings.ui_lang.eq_ignore_ascii_case("en") {
+            UiLang::En
+        } else {
+            UiLang::Zh
+        };
+        let settings_path_input = data_save_dir.to_string_lossy().into_owned();
+        let detected_kovaaks_dir = detect_kovaaks_game_dir();
+        let kovaaks_game_input = settings.kovaaks_game_dir.clone();
+        let effective_game_dir = if !kovaaks_game_input.trim().is_empty() {
+            Some(PathBuf::from(kovaaks_game_input.trim()))
+        } else {
+            detected_kovaaks_dir.clone()
+        };
+        let detected_sens = detect_kovaaks_sensitivity(effective_game_dir.as_deref());
+        let cached_sensitivity_meta =
+            resolve_effective_sensitivity_meta(&settings, detected_sens.as_ref());
+        let dpi_input = if settings.mouse_dpi > 0 {
+            settings.mouse_dpi.to_string()
+        } else {
+            "800".to_string()
+        };
+        let sens_input = if settings.horizontal_sens > 0.0 {
+            format!("{:.4}", settings.horizontal_sens)
+        } else if let Some(ref d) = detected_sens {
+            format!("{:.4}", d.horizontal_sens)
+        } else {
+            String::new()
+        };
+        let sens_scale_input = if !settings.sens_scale.trim().is_empty() {
+            normalize_sens_scale(&settings.sens_scale).to_string()
+        } else if let Some(ref d) = detected_sens {
+            d.sens_scale.clone()
+        } else {
+            "valorant".to_string()
+        };
+        let grip_style_input = if settings.grip_style.trim().is_empty() {
+            "relaxed_claw".to_string()
+        } else {
+            settings.grip_style.clone()
+        };
+        let mouse_model_input = settings.mouse_model.clone();
+        let mousepad_input = settings.mousepad_type.clone();
+        let auto_start_enabled = std::env::current_exe()
+            .ok()
+            .map(|exe| query_windows_autostart_enabled(&exe))
+            .unwrap_or(settings.auto_start_with_windows);
+
+        if let Ok(mut guard) = shared_state.lock() {
+            if guard.kovaaks_game_dir.as_os_str().is_empty() && !kovaaks_game_input.trim().is_empty()
+            {
+                guard.kovaaks_game_dir = PathBuf::from(kovaaks_game_input.trim());
+            }
+            if guard.sensitivity_meta.is_none() {
+                guard.sensitivity_meta = cached_sensitivity_meta.clone();
+            }
+        }
+        let mut coach_export_modal = CoachExportModal::default();
+        coach_export_modal.reload_state(&data_save_dir);
+        let mut tab_coach = AiCoachPanel::default();
+        tab_coach.sync_workspace(&data_save_dir, effective_game_dir.as_deref());
+
+        let mut app = Self {
+            shared_state,
+            data_root,
+            data_save_dir,
+            sessions_dir: effective_sessions_dir,
+            settings,
+            settings_path_input,
+            kovaaks_game_input,
+            detected_kovaaks_dir,
+            dpi_input,
+            sens_input,
+            sens_scale_input,
+            grip_style_input,
+            mouse_model_input,
+            mousepad_input,
+            detected_sens,
+            cached_sensitivity_meta,
+            auto_start_enabled,
+            active_page: PrimaryNavPage::History,
+            show_ai_coach_modal: false,
+            html_export_feedback: None,
+            pending_shot_jump: None,
+            overview_state: OverviewUiState {
+                daily_goal: initial_daily_goal,
+                ..OverviewUiState::default()
+            },
+            coach_export_modal,
+            folder_picker_result: Arc::new(Mutex::new(None)),
+            folder_picker_busy: false,
+            settings_feedback: None,
+            lang,
+            time_scope: ScenarioTimeScope::CurrentRun,
+            custom_date_start: String::new(),
+            custom_date_end: String::new(),
+            aggregated_view: None,
+            aggregated_cache_key: None,
+            sessions: Vec::new(),
+            search_query: String::new(),
+            selected_date_filter: None,
+            selected_category_filter: None,
+            selected_session_path: None,
+            last_seen_exported_path: None,
+            current_report: None,
+            load_error: None,
+            active_tab: ActiveTabId::Heatmap,
+            selected_shot_id: None,
+            tab_heatmap: HeatmapTab::default(),
+            tab_polar: Polar8WayTab::default(),
+            tab_reaction: ReactionFittsTab::default(),
+            tab_mechanics: MechanicsFatigueTab::default(),
+            tab_timeline: TimelineInspectorTab::default(),
+            tab_progression: ProgressionTab::default(),
+            tab_coach,
+        };
+
+        app.refresh_sessions();
+        if let Some(first_path) = app.sessions.first().map(|s| s.path.clone()) {
+            app.load_session(&first_path);
+        }
+        app
+    }
+
+    fn persist_lang_setting(&mut self) {
+        let code = match self.lang {
+            UiLang::Zh => "zh",
+            UiLang::En => "en",
+        };
+        if self.settings.ui_lang != code {
+            self.settings.ui_lang = code.to_string();
+            let _ = save_app_settings(&self.data_root, &self.settings);
+        }
+    }
+
+    /// 切换并应用新的对局数据保存目录，自动生成 `AI Coach` 文件夹与开源本地 Agent 工具链
+    fn apply_new_data_save_dir(&mut self, new_save_dir: PathBuf, is_reset_default: bool) {
+        let new_sessions_dir = sessions_dir_for_save_dir(&new_save_dir);
+        if let Err(err) = fs::create_dir_all(&new_sessions_dir) {
+            self.settings_feedback = Some((
+                true,
+                format!(
+                    "{}: {}",
+                    tr(self.lang, "创建对局数据目录失败", "Failed to create sessions folder"),
+                    err
+                ),
+            ));
+            return;
+        }
+
+        let scaffold_res = scaffold_ai_coach_workspace(&new_save_dir);
+        self.data_save_dir = new_save_dir.clone();
+        self.sessions_dir = new_sessions_dir.clone();
+        self.settings.data_save_dir = if is_reset_default {
+            String::new()
+        } else {
+            new_save_dir.to_string_lossy().into_owned()
+        };
+        self.settings_path_input = new_save_dir.to_string_lossy().into_owned();
+
+        if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
+            self.settings_feedback = Some((true, err));
+            return;
+        }
+
+        if let Ok(mut guard) = self.shared_state.lock() {
+            guard.active_sessions_dir = new_sessions_dir;
+        }
+        let eff_game = self.effective_kovaaks_game_dir();
+        self.tab_coach
+            .sync_workspace(&self.data_save_dir, eff_game.as_deref());
+
+        self.selected_session_path = None;
+        self.current_report = None;
+        self.load_error = None;
+        self.aggregated_view = None;
+        self.aggregated_cache_key = None;
+        self.selected_date_filter = None;
+        self.selected_category_filter = None;
+
+        self.refresh_sessions();
+        if let Some(first_path) = self.sessions.first().map(|s| s.path.clone()) {
+            self.load_session(&first_path);
+        }
+
+        match scaffold_res {
+            Ok(rep) => {
+                self.settings_feedback = Some((
+                    false,
+                    match self.lang {
+                        UiLang::Zh => format!(
+                            "已应用保存路径，并生成 AI Coach 工作区：{}（新建 {} 项，刷新 {} 项，保留 {} 项）",
+                            rep.ai_coach_dir.display(),
+                            rep.created_files.len(),
+                            rep.updated_files.len(),
+                            rep.preserved_files.len()
+                        ),
+                        UiLang::En => format!(
+                            "Saved path updated & AI Coach workspace ready: {} (created {}, updated {}, kept {})",
+                            rep.ai_coach_dir.display(),
+                            rep.created_files.len(),
+                            rep.updated_files.len(),
+                            rep.preserved_files.len()
+                        ),
+                    },
+                ));
+            }
+            Err(err) => {
+                self.settings_feedback = Some((true, err));
+            }
+        }
+    }
+
+    fn effective_kovaaks_game_dir(&self) -> Option<PathBuf> {
+        let trimmed = self.settings.kovaaks_game_dir.trim();
+        if !trimmed.is_empty() {
+            Some(PathBuf::from(trimmed))
+        } else {
+            self.detected_kovaaks_dir.clone()
+        }
+    }
+
+    fn apply_kovaaks_game_dir(&mut self, custom_dir: Option<PathBuf>) {
+        self.settings.kovaaks_game_dir = custom_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.kovaaks_game_input = self.settings.kovaaks_game_dir.clone();
+        if self.settings.kovaaks_game_dir.is_empty() {
+            self.detected_kovaaks_dir = detect_kovaaks_game_dir();
+        }
+        if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
+            self.settings_feedback = Some((true, err));
+            return;
+        }
+        if let Ok(mut guard) = self.shared_state.lock() {
+            guard.kovaaks_game_dir = custom_dir.clone().unwrap_or_default();
+        }
+        let eff_game = self.effective_kovaaks_game_dir();
+        self.tab_coach
+            .sync_workspace(&self.data_save_dir, eff_game.as_deref());
+        self.settings_feedback = Some((
+            false,
+            tr(
+                self.lang,
+                "已更新 KovaaK's 游戏目录配置（下次采集会话生效；AI Coach 脚本已同步）。",
+                "Updated KovaaK's game directory setting (AI Coach workspace synced).",
+            )
+            .to_string(),
+        ));
+    }
+
+    fn refresh_detected_sensitivity(&mut self) {
+        let eff_game = self.effective_kovaaks_game_dir();
+        self.detected_sens = detect_kovaaks_sensitivity(eff_game.as_deref());
+        if let Some(ref d) = self.detected_sens {
+            self.sens_input = format!("{:.4}", d.horizontal_sens);
+            self.sens_scale_input = d.sens_scale.clone();
+            self.settings.horizontal_sens = 0.0;
+            self.settings.sens_scale = d.sens_scale.clone();
+            let _ = save_app_settings(&self.data_root, &self.settings);
+            self.cached_sensitivity_meta =
+                resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
+            if let Ok(mut g) = self.shared_state.lock() {
+                g.sensitivity_meta = self.cached_sensitivity_meta.clone();
+            }
+            self.settings_feedback = Some((
+                false,
+                match self.lang {
+                    UiLang::Zh => format!(
+                        "已自动读取 KovaaK's 灵敏度：{:.4}（{}，来自 {}）",
+                        d.horizontal_sens,
+                        scale_display_name(&d.sens_scale),
+                        d.source_path.display()
+                    ),
+                    UiLang::En => format!(
+                        "Detected KovaaK's sens: {:.4} ({}) from {}",
+                        d.horizontal_sens,
+                        scale_display_name(&d.sens_scale),
+                        d.source_path.display()
+                    ),
+                },
+            ));
+        } else {
+            self.settings_feedback = Some((
+                true,
+                tr(
+                    self.lang,
+                    "未找到 KovaaK's 本地 weaponsettings.ini，请确认游戏目录或手动填写。",
+                    "Could not find weaponsettings.ini; verify game dir or enter manually.",
+                )
+                .to_string(),
+            ));
+        }
+    }
+
+    fn apply_hardware_profile_and_sync(&mut self) {
+        let parsed_dpi = self.dpi_input.trim().parse::<u32>().unwrap_or(800).clamp(100, 32000);
+        let parsed_sens = self
+            .sens_input
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+
+        self.settings.mouse_dpi = parsed_dpi;
+        self.dpi_input = parsed_dpi.to_string();
+        self.settings.horizontal_sens = parsed_sens;
+        self.settings.sens_scale = normalize_sens_scale(&self.sens_scale_input).to_string();
+        self.settings.grip_style = self.grip_style_input.clone();
+        self.settings.mouse_model = self.mouse_model_input.trim().to_string();
+        self.settings.mousepad_type = self.mousepad_input.trim().to_string();
+
+        if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
+            self.settings_feedback = Some((true, err));
+            return;
+        }
+        self.cached_sensitivity_meta =
+            resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
+        if let Ok(mut g) = self.shared_state.lock() {
+            g.sensitivity_meta = self.cached_sensitivity_meta.clone();
+        }
+        match sync_hardware_profile_to_ai_coach(
+            &self.data_save_dir,
+            &self.settings,
+            self.detected_sens.as_ref(),
+        ) {
+            Ok(()) => {
+                let cm_note = self
+                    .cached_sensitivity_meta
+                    .as_ref()
+                    .map(|m| format!(" ({:.2} cm/360°)", m.cm_per_360))
+                    .unwrap_or_default();
+                self.settings_feedback = Some((
+                    false,
+                    match self.lang {
+                        UiLang::Zh => format!(
+                            "已保存硬件与握法档案{}，并同步纯客观参数至 AI Coach/memory/player_profile.md。",
+                            cm_note
+                        ),
+                        UiLang::En => format!(
+                            "Saved gear/grip profile{} and synced objective metadata to AI Coach.",
+                            cm_note
+                        ),
+                    },
+                ));
+            }
+            Err(err) => self.settings_feedback = Some((true, err)),
+        }
+    }
+
+    fn toggle_windows_autostart(&mut self, enabled: bool) {
+        let Ok(exe) = std::env::current_exe() else {
+            self.settings_feedback = Some((
+                true,
+                tr(self.lang, "无法定位当前可执行文件路径", "Cannot resolve current executable path")
+                    .to_string(),
+            ));
+            return;
+        };
+        match set_windows_autostart(&exe, enabled) {
+            Ok(()) => {
+                self.auto_start_enabled = enabled;
+                self.settings.auto_start_with_windows = enabled;
+                let _ = save_app_settings(&self.data_root, &self.settings);
+                self.settings_feedback = Some((
+                    false,
+                    if enabled {
+                        tr(
+                            self.lang,
+                            "已启用 Windows 登录开机最小化自启（可在上方继续保留 Steam 启动项方案）。",
+                            "Enabled optional Windows logon auto-start (--minimized).",
+                        )
+                    } else {
+                        tr(
+                            self.lang,
+                            "已关闭开机自动启动；推荐使用上方 Steam「跟随游戏启动」方案。",
+                            "Disabled Windows auto-start; Steam launch option stays recommended.",
+                        )
+                    }
+                    .to_string(),
+                ));
+            }
+            Err(err) => {
+                self.auto_start_enabled = query_windows_autostart_enabled(&exe);
+                self.settings_feedback = Some((true, err));
+            }
+        }
+    }
+
+    fn refresh_sessions(&mut self) {
+        let mut entries = Vec::new();
+        scan_sessions_recursive_one_level(&self.sessions_dir, &mut entries);
+        // 兼容用户选择已有直接存放日期目录/JSON的自定义路径（跳过 ai coach 目录）
+        if entries.is_empty() && self.data_save_dir != self.sessions_dir {
+            if let Ok(rd) = fs::read_dir(&self.data_save_dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    if name.eq_ignore_ascii_case("AI Coach")
+                        || name.eq_ignore_ascii_case("sessions")
+                    {
+                        continue;
+                    }
+                    if p.is_dir() {
+                        scan_sessions_recursive_one_level(&p, &mut entries);
+                    }
+                }
+            }
+        }
+        // 任务包 C：按统一解析出的 Unix 毫秒时间戳 epoch_ms 降序排列（最新在最前），
+        // 彻底解决新 ISO-8601 字符串 ("2026-11-22T...") 与旧毫秒数字串 ("1795372990000") 混排错乱问题。
+        entries.sort_by(|a, b| {
+            b.epoch_ms
+                .cmp(&a.epoch_ms)
+                .then_with(|| b.modified_epoch_secs.cmp(&a.modified_epoch_secs))
+                .then_with(|| b.file_name.cmp(&a.file_name))
+        });
+        if let Some(ref selected_day) = self.selected_date_filter {
+            if !entries.iter().any(|e| &e.date_day == selected_day) {
+                self.selected_date_filter = None;
+            }
+        }
+        self.sessions = entries;
+        self.aggregated_cache_key = None;
+        self.coach_export_modal.reload_state(&self.data_save_dir);
+    }
+
+    fn load_session(&mut self, path: &Path) {
+        let prev_scen_key = self
+            .current_report
+            .as_ref()
+            .map(|r| normalize_scenario_key(&r.session_meta.scenario_name))
+            .unwrap_or_default();
+        self.selected_session_path = Some(path.to_path_buf());
+        self.selected_shot_id = None;
+        self.aggregated_cache_key = None;
+        match fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<AiCoachSessionReport>(&raw) {
+                Ok(mut report) => {
+                    let max_shots = report
+                        .session_meta
+                        .integrity_check
+                        .official_shots_fired
+                        .max(report.session_meta.integrity_check.telemetry_shots_fired);
+                    if is_legacy_beam_false_kill_sample(
+                        max_shots,
+                        report.overall_summary.kills_total,
+                        report.overall_summary.avg_ttk_ms,
+                    ) {
+                        report.overall_summary.kills_total = 0;
+                        report.overall_summary.avg_ttk_ms = 0.0;
+                        report.overall_summary.median_ttk_ms = 0.0;
+                        report.overall_summary.p90_ttk_ms = 0.0;
+                    }
+                    let new_scen_key = normalize_scenario_key(&report.session_meta.scenario_name);
+                    if new_scen_key != prev_scen_key || self.custom_date_start.is_empty() {
+                        self.init_custom_date_bounds_for_scenario(&report.session_meta.scenario_name);
+                    }
+                    self.current_report = Some(report);
+                    self.load_error = None;
+                }
+                Err(err) => {
+                    self.current_report = None;
+                    self.load_error = Some(format!(
+                        "{} ({}): {}",
+                        tr(self.lang, "JSON 解析失败", "JSON parse failed"),
+                        path.display(),
+                        err
+                    ));
+                }
+            },
+            Err(err) => {
+                self.current_report = None;
+                self.load_error = Some(format!(
+                    "{} ({}): {}",
+                    tr(self.lang, "文件读取失败", "File read failed"),
+                    path.display(),
+                    err
+                ));
+            }
+        }
+    }
+
+    /// 为指定练习项目初始化默认的自定义起止日期（取该场景最早与最新日期）
+    fn init_custom_date_bounds_for_scenario(&mut self, scenario_name: &str) {
+        let all = filter_same_scenario_entries(
+            &self.sessions,
+            scenario_name,
+            ScenarioTimeScope::AllTime,
+            0,
+            "",
+            "",
+        );
+        if let (Some(first), Some(last)) = (all.first(), all.last()) {
+            if !first.date_day.is_empty() {
+                self.custom_date_start = first.date_day.clone();
+            }
+            if !last.date_day.is_empty() {
+                self.custom_date_end = last.date_day.clone();
+            }
+        }
+    }
+
+    /// 按需构建并缓存「同练习项目多局聚合」视图（缓存键未变时 0 磁盘 I/O）
+    fn ensure_aggregated_view(&mut self) {
+        if self.time_scope == ScenarioTimeScope::CurrentRun {
+            return;
+        }
+        let Some(ref cur) = self.current_report else {
+            self.aggregated_view = None;
+            return;
+        };
+        let scen = &cur.session_meta.scenario_name;
+        let scen_key = normalize_scenario_key(scen);
+        let anchor_ms = self
+            .sessions
+            .iter()
+            .filter(|s| normalize_scenario_key(&s.scenario_name) == scen_key)
+            .map(|s| s.epoch_ms)
+            .max()
+            .unwrap_or(0);
+        let latest_all = self.sessions.first().map(|s| s.epoch_ms).unwrap_or(0);
+        let cache_key = format!(
+            "{}|{:?}|{}|{}|{}|{}",
+            scen_key,
+            self.time_scope,
+            self.custom_date_start.trim(),
+            self.custom_date_end.trim(),
+            self.sessions.len(),
+            latest_all
+        );
+        if self.aggregated_cache_key.as_ref() == Some(&cache_key) {
+            return;
+        }
+
+        let matched = filter_same_scenario_entries(
+            &self.sessions,
+            scen,
+            self.time_scope,
+            anchor_ms,
+            &self.custom_date_start,
+            &self.custom_date_end,
+        );
+        self.aggregated_view = if matched.is_empty() {
+            None
+        } else {
+            load_and_aggregate_same_scenario(&matched, scen)
+        };
+        self.aggregated_cache_key = Some(cache_key);
+    }
+
+    fn check_auto_exported_session(&mut self, latest_exported: Option<PathBuf>) {
+        if let Some(path) = latest_exported {
+            if self.last_seen_exported_path.as_ref() != Some(&path) && path.exists() {
+                self.last_seen_exported_path = Some(path.clone());
+                self.refresh_sessions();
+                self.load_session(&path);
+            }
+        }
+    }
+}
+
+impl eframe::App for KovaaksCoachApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let (status, mem_hz, raw_hz, latest_exported) = {
+            match self.shared_state.lock() {
+                Ok(guard) => (
+                    guard.status.clone(),
+                    guard.memory_hz,
+                    guard.raw_input_hz,
+                    guard.latest_exported_session.clone(),
+                ),
+                Err(_) => (CollectorStatus::WaitingForGame, 0, 0, None),
+            }
+        };
+
+        // 对局中强制进入零掉帧休眠渲染（仅渲染极简静态提示，500ms 刷新一次）
+        if let CollectorStatus::InChallenge {
+            elapsed_sec,
+            shots,
+            hits,
+        } = status
+        {
+            let lang = self.lang;
+            ctx.request_repaint_after(Duration::from_millis(500));
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(palette::BG_ROOT))
+                .show(ctx, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        egui::Frame::none()
+                            .fill(palette::BG_CARD)
+                            .stroke(Stroke::new(1.5, palette::CYAN))
+                            .rounding(Rounding::same(12.0))
+                            .inner_margin(Margin::symmetric(36.0, 28.0))
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "● 对局遥测采集中 — 零掉帧休眠模式",
+                                            "● Telemetry Recording — Zero-Drop Sleep Mode",
+                                        ))
+                                        .size(20.0)
+                                        .strong()
+                                        .color(palette::CYAN),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "已暂停所有图表与面板重绘，保障游戏帧率零干扰",
+                                            "UI charts suspended for zero in-game frame interference",
+                                        ))
+                                        .size(13.0)
+                                        .color(palette::TEXT_SECONDARY),
+                                    );
+                                    ui.add_space(16.0);
+                                    let acc = if shots > 0 {
+                                        (hits as f32 / shots as f32) * 100.0
+                                    } else {
+                                        0.0
+                                    };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} {:.1}s   |   {} {}   |   {} {} ({:.1}%)",
+                                            tr(lang, "耗时", "Elapsed"),
+                                            elapsed_sec,
+                                            tr(lang, "开火", "Shots"),
+                                            shots,
+                                            tr(lang, "命中", "Hits"),
+                                            hits,
+                                            acc
+                                        ))
+                                        .size(16.0)
+                                        .strong()
+                                        .color(palette::TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Memory: {} Hz   •   Raw Input: {} Hz",
+                                            mem_hz, raw_hz
+                                        ))
+                                        .size(12.0)
+                                        .color(palette::TEXT_MUTED),
+                                    );
+                                });
+                            });
+                    });
+                });
+            return;
+        }
+
+        // 轮询原生文件夹选择对话框异步结果
+        if self.folder_picker_busy {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            let picked = self
+                .folder_picker_result
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(res) = picked {
+                self.folder_picker_busy = false;
+                match res {
+                    Ok(Some(chosen)) => self.apply_new_data_save_dir(chosen, false),
+                    Ok(None) => {}
+                    Err(err) => self.settings_feedback = Some((true, err)),
+                }
+            }
+        }
+
+        // 非对局状态：低频检查后台新导出报告并按需更新同项目聚合视图
+        self.check_auto_exported_session(latest_exported);
+        if self.active_page == PrimaryNavPage::History {
+            self.ensure_aggregated_view();
+        }
+        ctx.request_repaint_after(Duration::from_millis(1000));
+
+        // 1. 最左侧：一级导航菜单（概览 / 评分 / 历史记录 / AI 教练 + 底部齿轮设置 & 语言切换）
+        self.render_primary_nav_rail(ctx, &status, mem_hz, raw_hz);
+
+        // 2. 分派当前一级页面
+        let mut requested_tab: Option<ActiveTabId> = None;
+        let mut requested_session: Option<PathBuf> = None;
+
+        match self.active_page {
+            PrimaryNavPage::Overview => {
+                let pending_count = self
+                    .coach_export_modal
+                    .count_pending_unexported(&self.sessions);
+                let actions = render_overview_page(
+                    ctx,
+                    self.lang,
+                    &self.sessions,
+                    self.selected_session_path.as_deref(),
+                    self.current_report.as_ref(),
+                    self.cached_sensitivity_meta.as_ref(),
+                    &self.grip_style_input,
+                    &self.data_save_dir,
+                    pending_count,
+                    &mut self.overview_state,
+                    &mut self.html_export_feedback,
+                );
+                self.apply_page_nav_actions(actions, &mut requested_session);
+            }
+            PrimaryNavPage::Rating => {
+                let actions = render_rating_page(
+                    ctx,
+                    self.lang,
+                    &self.sessions,
+                    self.selected_session_path.as_deref(),
+                    self.current_report.as_ref(),
+                    self.cached_sensitivity_meta.as_ref(),
+                    &self.grip_style_input,
+                    &self.data_save_dir,
+                    &mut self.html_export_feedback,
+                );
+                self.apply_page_nav_actions(actions, &mut requested_session);
+            }
+            PrimaryNavPage::Settings => {
+                self.render_settings_page(ctx);
+            }
+            PrimaryNavPage::History => {
+                // 历史记录页面下的二级对局列表边栏（保持原样）
+                self.render_left_sidebar(ctx);
+
+                let lang = self.lang;
+                let is_agg_mode = self.time_scope != ScenarioTimeScope::CurrentRun;
+
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(palette::BG_ROOT)
+                            .inner_margin(Margin::symmetric(14.0, 12.0)),
+                    )
+                    .show(ctx, |ui| {
+                        if let Some(err) = &self.load_error {
+                            render_error_banner(ui, err, lang);
+                            return;
+                        }
+
+                        let Some(scen_name) = self
+                            .current_report
+                            .as_ref()
+                            .map(|r| r.session_meta.scenario_name.clone())
+                        else {
+                            render_empty_state(ui, &self.sessions_dir, lang);
+                            return;
+                        };
+
+                        // 场景元信息栏
+                        if let Some(base_report) = self.current_report.as_ref() {
+                            let header_report = self
+                                .aggregated_view
+                                .as_ref()
+                                .filter(|_| is_agg_mode)
+                                .map(|v| &v.report)
+                                .unwrap_or(base_report);
+                            render_session_header_bar(
+                                ui,
+                                header_report,
+                                lang,
+                                if is_agg_mode {
+                                    self.aggregated_view.as_ref()
+                                } else {
+                                    None
+                                },
+                            );
+                        }
+                        ui.add_space(6.0);
+
+                        // 同练习项目数据范围切换栏（默认当前对局，可选 1天 / 1周 / 1月 / 1年 / 全部时间 / 自定义）
+                        let avail_dates = collect_available_dates(&self.sessions);
+                        let prev_scope = self.time_scope;
+                        let prev_s = self.custom_date_start.clone();
+                        let prev_e = self.custom_date_end.clone();
+                        render_time_scope_bar(
+                            ui,
+                            lang,
+                            &mut self.time_scope,
+                            &mut self.custom_date_start,
+                            &mut self.custom_date_end,
+                            &avail_dates,
+                            self.aggregated_view.as_ref(),
+                            &mut self.aggregated_cache_key,
+                        );
+                        if self.time_scope != prev_scope
+                            || self.custom_date_start != prev_s
+                            || self.custom_date_end != prev_e
+                        {
+                            if self.time_scope == ScenarioTimeScope::CustomDateRange
+                                && self.custom_date_start.is_empty()
+                            {
+                                self.init_custom_date_bounds_for_scenario(&scen_name);
+                            }
+                            self.aggregated_cache_key = None;
+                            self.ensure_aggregated_view();
+                        }
+                        ui.add_space(8.0);
+
+                        // 若选定了非当前对局的时间范围但该范围内无匹配局，展示引导卡
+                        let active_agg = if self.time_scope != ScenarioTimeScope::CurrentRun {
+                            match self.aggregated_view.as_ref() {
+                                Some(v) => Some(v),
+                                None => {
+                                    render_empty_scope_notice(
+                                        ui,
+                                        lang,
+                                        &scen_name,
+                                        self.time_scope,
+                                        &mut self.time_scope,
+                                        &mut self.aggregated_cache_key,
+                                    );
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
+                        let Some(base_report) = self.current_report.as_ref() else {
+                            return;
+                        };
+                        let report = active_agg.map(|v| &v.report).unwrap_or(base_report);
+                        let agg_run_count = active_agg.map(|v| v.run_count).unwrap_or(1);
+
+                        // 顶部 6 卡片全局 KPI 横幅（窄屏自动切为 2×3 防止溢出）
+                        render_global_kpi_ribbon(ui, report, lang, active_agg);
+                        ui.add_space(10.0);
+
+                        // 7 大功能标签栏（支持中英文瞬时切换）
+                        let tab_titles: [(ActiveTabId, &str); 7] = [
+                            (ActiveTabId::Heatmap, tr(lang, "热力图 & 空间", "Heatmap & Spatial")),
+                            (ActiveTabId::Polar8Way, tr(lang, "八方向雷达", "8-Way Polar")),
+                            (
+                                ActiveTabId::ReactionFitts,
+                                tr(lang, "反应 & 动力学", "Reaction & Kinetics"),
+                            ),
+                            (
+                                ActiveTabId::MechanicsFatigue,
+                                tr(lang, "平滑 & 疲劳", "Smoothness & Fatigue"),
+                            ),
+                            (
+                                ActiveTabId::TimelineInspector,
+                                tr(lang, "逐发时序", "Shot Timeline"),
+                            ),
+                            (ActiveTabId::Progression, tr(lang, "历史进化", "Progression")),
+                            (ActiveTabId::AiCoachBrief, tr(lang, "AI 教练", "AI Coach")),
+                        ];
+                        render_tab_bar(ui, &mut self.active_tab, &tab_titles);
+                        ui.add_space(10.0);
+
+                        // 标签页主体
+                        let mut ctx_state = TabSharedContext {
+                            selected_shot_id: &mut self.selected_shot_id,
+                            requested_tab: &mut requested_tab,
+                            requested_session_path: &mut requested_session,
+                            current_session_path: self.selected_session_path.as_deref(),
+                            all_sessions: &self.sessions,
+                            lang,
+                            is_aggregated_view: active_agg.is_some(),
+                            aggregated_run_count: agg_run_count,
+                        };
+
+                        egui::ScrollArea::vertical()
+                            .id_source("main_tab_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match self.active_tab {
+                                ActiveTabId::Heatmap => self.tab_heatmap.ui(ui, report, &mut ctx_state),
+                                ActiveTabId::Polar8Way => self.tab_polar.ui(ui, report, &mut ctx_state),
+                                ActiveTabId::ReactionFitts => {
+                                    self.tab_reaction.ui(ui, report, &mut ctx_state)
+                                }
+                                ActiveTabId::MechanicsFatigue => {
+                                    self.tab_mechanics.ui(ui, report, &mut ctx_state)
+                                }
+                                ActiveTabId::TimelineInspector => {
+                                    self.tab_timeline.ui(ui, report, &mut ctx_state)
+                                }
+                                ActiveTabId::Progression => {
+                                    self.tab_progression.ui(ui, report, &mut ctx_state)
+                                }
+                                ActiveTabId::AiCoachBrief => self.tab_coach.ui(
+                                    ui,
+                                    &report.session_meta.scenario_name,
+                                    &self.sessions_dir,
+                                    lang,
+                                ),
+                            });
+                    });
+            }
+        }
+
+        if let Some(tab) = requested_tab {
+            self.active_tab = tab;
+        }
+        if let Some(path) = requested_session {
+            self.load_session(&path);
+        }
+        if let Some((shot_id, axis_hint)) = self.pending_shot_jump.take() {
+            let active_rep = self
+                .aggregated_view
+                .as_ref()
+                .filter(|_| self.time_scope != ScenarioTimeScope::CurrentRun)
+                .map(|v| &v.report)
+                .or(self.current_report.as_ref());
+            if let Some(rep) = active_rep {
+                self.active_tab = ActiveTabId::TimelineInspector;
+                self.selected_shot_id = Some(shot_id);
+                self.tab_timeline.focus_shot(shot_id, axis_hint, rep);
+            }
+        }
+
+        // 3. 分层弹窗：从左侧导航「AI 教练」打开的对局导出与分析状态页面
+        if self.show_ai_coach_modal {
+            match self.coach_export_modal.render_overlay(
+                ctx,
+                self.lang,
+                &self.data_save_dir,
+                &self.sessions,
+            ) {
+                CoachOverlayAction::None => {}
+                CoachOverlayAction::Close => {
+                    self.show_ai_coach_modal = false;
+                }
+                CoachOverlayAction::OpenSettings => {
+                    self.show_ai_coach_modal = false;
+                    self.active_page = PrimaryNavPage::Settings;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 一级左侧导航栏、软件设置页、历史对局边栏、顶部元信息与 6 卡片 KPI 仪表带
+// ============================================================================
+
+impl KovaaksCoachApp {
+    /// 处理「概览」或「评分」页回传的跨页跳转与发号回放定位请求
+    fn apply_page_nav_actions(
+        &mut self,
+        actions: PageNavActions,
+        requested_session: &mut Option<PathBuf>,
+    ) {
+        if let Some(p) = actions.select_session_path {
+            *requested_session = Some(p);
+        }
+        if actions.go_history {
+            self.active_page = PrimaryNavPage::History;
+        }
+        if actions.go_rating {
+            self.active_page = PrimaryNavPage::Rating;
+        }
+        if actions.go_settings {
+            self.active_page = PrimaryNavPage::Settings;
+        }
+        if actions.open_ai_coach_modal {
+            self.coach_export_modal.reload_state(&self.data_save_dir);
+            self.show_ai_coach_modal = true;
+        }
+        if let Some((shot_id, axis_hint)) = actions.jump_to_shot {
+            self.active_page = PrimaryNavPage::History;
+            self.pending_shot_jump = Some((shot_id, axis_hint));
+        }
+        // 概览页训练日历调过每日目标局数：立即落盘，下次启动沿用
+        if actions.daily_goal_changed {
+            let goal = (self.overview_state.daily_goal.clamp(1, 200)) as u32;
+            if self.settings.daily_goal_runs != goal {
+                self.settings.daily_goal_runs = goal;
+                let _ = save_app_settings(&self.data_root, &self.settings);
+            }
+        }
+    }
+
+    /// 最左侧一级导航栏（上方功能菜单：概览 / 评分 / 历史记录 / AI 教练；下方独立工具区：齿轮设置 / 中英切换）
+    fn render_primary_nav_rail(
+        &mut self,
+        ctx: &egui::Context,
+        status: &CollectorStatus,
+        mem_hz: u32,
+        raw_hz: u32,
+    ) {
+        let lang = self.lang;
+        let pending_count = self
+            .coach_export_modal
+            .count_pending_unexported(&self.sessions);
+
+        egui::SidePanel::left("primary_nav_menu")
+            .resizable(false)
+            .exact_width(164.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(palette::BG_PANEL)
+                    .stroke(Stroke::new(1.0, palette::BORDER))
+                    .inner_margin(Margin::symmetric(10.0, 12.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("KOVAAK'S")
+                            .size(14.0)
+                            .strong()
+                            .color(palette::TEXT_PRIMARY),
+                    );
+                    render_mini_pill(ui, "ROUTE3", palette::CYAN);
+                });
+                ui.add_space(8.0);
+                render_collector_status_badge(ui, status, mem_hz, raw_hz, lang);
+                ui.add_space(14.0);
+
+                ui.label(
+                    RichText::new(tr(lang, "功能导航", "NAVIGATION"))
+                        .size(10.5)
+                        .strong()
+                        .color(palette::TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+
+                // 1. 历史记录（默认启动页面，放第一项）
+                let is_history =
+                    self.active_page == PrimaryNavPage::History && !self.show_ai_coach_modal;
+                if render_nav_menu_button(
+                    ui,
+                    tr(lang, "历史记录", "History"),
+                    is_history,
+                    palette::TEXT_PRIMARY,
+                    None,
+                )
+                .clicked()
+                {
+                    self.active_page = PrimaryNavPage::History;
+                    self.show_ai_coach_modal = false;
+                }
+                ui.add_space(6.0);
+
+                // 2. 概览（图表为主 Bento 仪表盘）
+                let is_overview =
+                    self.active_page == PrimaryNavPage::Overview && !self.show_ai_coach_modal;
+                if render_nav_menu_button(
+                    ui,
+                    tr(lang, "概览", "Overview"),
+                    is_overview,
+                    palette::TEXT_PRIMARY,
+                    None,
+                )
+                .clicked()
+                {
+                    self.active_page = PrimaryNavPage::Overview;
+                    self.show_ai_coach_modal = false;
+                }
+                ui.add_space(6.0);
+
+                // 3. 评分（应用内六维评分与手部紧张度）
+                let is_rating =
+                    self.active_page == PrimaryNavPage::Rating && !self.show_ai_coach_modal;
+                if render_nav_menu_button(
+                    ui,
+                    tr(lang, "评分", "Rating"),
+                    is_rating,
+                    palette::TEXT_PRIMARY,
+                    None,
+                )
+                .clicked()
+                {
+                    self.active_page = PrimaryNavPage::Rating;
+                    self.show_ai_coach_modal = false;
+                }
+                ui.add_space(6.0);
+
+                // 4. AI 教练（点击弹出新一层导出与状态页面）
+                let badge_text = if pending_count > 0 {
+                    Some(format!("{}", pending_count))
+                } else {
+                    None
+                };
+                if render_nav_menu_button(
+                    ui,
+                    tr(lang, "AI 教练", "AI Coach"),
+                    self.show_ai_coach_modal,
+                    palette::CYAN,
+                    badge_text.as_deref(),
+                )
+                .clicked()
+                {
+                    self.coach_export_modal.reload_state(&self.data_save_dir);
+                    self.show_ai_coach_modal = true;
+                }
+
+                // 底部独立工具区：与上方功能菜单分隔开；设置按钮带齿轮图标，置于语言切换按钮上方
+                let mut lang_changed = false;
+                let is_settings =
+                    self.active_page == PrimaryNavPage::Settings && !self.show_ai_coach_modal;
+                let mut settings_clicked = false;
+                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new(truncate_str(
+                            &self.data_save_dir.to_string_lossy(),
+                            21,
+                        ))
+                        .size(10.0)
+                        .color(palette::TEXT_MUTED),
+                    )
+                    .on_hover_text(self.data_save_dir.to_string_lossy().as_ref());
+                    ui.label(
+                        RichText::new(tr(lang, "当前保存目录:", "Save Root:"))
+                            .size(10.0)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                    ui.add_space(6.0);
+                    lang_changed = render_segmented_pill_bar(
+                        ui,
+                        &mut self.lang,
+                        &[(UiLang::Zh, "中文"), (UiLang::En, "EN")],
+                    );
+                    ui.add_space(6.0);
+                    if render_settings_gear_button(
+                        ui,
+                        tr(lang, "设置", "Settings"),
+                        is_settings,
+                    )
+                    .clicked()
+                    {
+                        settings_clicked = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.separator();
+                });
+                if settings_clicked {
+                    self.active_page = PrimaryNavPage::Settings;
+                    self.show_ai_coach_modal = false;
+                }
+                if lang_changed {
+                    self.persist_lang_setting();
+                }
+            });
+    }
+
+    /// 软件设置页面：支持选择对局保存文件夹，自动生成 `AI Coach` 文件夹及本地 Agent 所需文件
+    fn render_settings_page(&mut self, ctx: &egui::Context) {
+        let lang = self.lang;
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(palette::BG_ROOT)
+                    .inner_margin(Margin::symmetric(24.0, 20.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_source("settings_page_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(tr(lang, "软件设置", "Settings"))
+                                .size(22.0)
+                                .strong()
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "配置对局数据保存目录，并在该目录下自动生成供本地 AI Agent 使用的「AI Coach」工作区（完整开源版工具链 + AGENTS.md + 长期记忆模板）。",
+                                "Configure where match telemetry JSON files are saved and initialize the portable AI Coach workspace (Python tools, AGENTS.md, and memory templates).",
+                            ))
+                            .size(12.5)
+                            .color(palette::TEXT_SECONDARY),
+                        );
+                        ui.add_space(14.0);
+
+                        // 卡片 1：对局数据保存路径配置
+                        render_section_card(
+                            ui,
+                            tr(
+                                lang,
+                                "对局数据保存路径 & AI Coach 自动生成",
+                                "Session Data Folder & AI Coach Workspace Setup",
+                            ),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "选择对局数据保存文件夹后，系统将在该文件夹下自动创建 sessions/ 与 AI Coach/，写入 AGENTS.md、CLAUDE.md、DATA_SCHEMA.md、ac_brief.py 等全套本地教练工具及 state/coach_state.json（已有的记忆与分析状态会自动保留）。",
+                                        "Selecting a folder creates sessions/ and AI Coach/, deploying AGENTS.md, CLAUDE.md, DATA_SCHEMA.md, ac_brief.py, and state/coach_state.json (existing memory & state are always preserved).",
+                                    ))
+                                    .size(12.0)
+                                    .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.add_space(10.0);
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(lang, "保存根目录:", "Save Root:"))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+                                    let input_w = (ui.available_width() - 160.0).clamp(200.0, 480.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.settings_path_input)
+                                            .hint_text(r"D:\KovaaksData")
+                                            .desired_width(input_w),
+                                    );
+
+                                    let pick_btn = egui::Button::new(
+                                        RichText::new(if self.folder_picker_busy {
+                                            tr(lang, "等待选择中...", "Choosing...")
+                                        } else {
+                                            tr(lang, "选择文件夹...", "Browse Folder...")
+                                        })
+                                        .strong()
+                                        .color(palette::TEXT_DARK),
+                                    )
+                                    .fill(palette::CYAN)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(112.0, 28.0));
+
+                                    if ui
+                                        .add_enabled(!self.folder_picker_busy, pick_btn)
+                                        .clicked()
+                                    {
+                                        self.folder_picker_busy = true;
+                                        if let Ok(mut g) = self.folder_picker_result.lock() {
+                                            *g = None;
+                                        }
+                                        spawn_windows_folder_picker(
+                                            Some(self.data_save_dir.clone()),
+                                            self.folder_picker_result.clone(),
+                                        );
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !self.settings_path_input.trim().is_empty(),
+                                            egui::Button::new(tr(lang, "应用路径", "Apply Path")),
+                                        )
+                                        .clicked()
+                                    {
+                                        let target =
+                                            PathBuf::from(self.settings_path_input.trim());
+                                        self.apply_new_data_save_dir(target, false);
+                                    }
+
+                                    if ui
+                                        .button(tr(lang, "恢复默认路径", "Reset Default"))
+                                        .clicked()
+                                    {
+                                        let default_dir = self.data_root.join("output");
+                                        self.apply_new_data_save_dir(default_dir, true);
+                                    }
+
+                                    if ui.button(tr(lang, "打开目录", "Open Folder")).clicked() {
+                                        if let Err(err) =
+                                            open_folder_in_explorer(&self.data_save_dir)
+                                        {
+                                            self.settings_feedback = Some((true, err));
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(10.0);
+                                egui::Grid::new("settings_paths_preview")
+                                    .spacing([14.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(tr(
+                                                lang,
+                                                "对局 JSON 目录:",
+                                                "Sessions JSON Dir:",
+                                            ))
+                                            .size(11.5)
+                                            .color(palette::TEXT_SECONDARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                self.sessions_dir.to_string_lossy().as_ref(),
+                                            )
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(palette::TEXT_PRIMARY),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label(
+                                            RichText::new(tr(
+                                                lang,
+                                                "AI Coach 目录:",
+                                                "AI Coach Dir:",
+                                            ))
+                                            .size(11.5)
+                                            .color(palette::TEXT_SECONDARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                ai_coach_dir_for_save_dir(&self.data_save_dir)
+                                                    .to_string_lossy()
+                                                    .as_ref(),
+                                            )
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(palette::CYAN),
+                                        );
+                                        ui.end_row();
+                                    });
+
+                                if let Some((is_err, ref msg)) = self.settings_feedback {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(msg)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if is_err {
+                                                palette::RED
+                                            } else {
+                                                palette::GREEN
+                                            }),
+                                    );
+                                }
+                            },
+                        );
+
+                        ui.add_space(12.0);
+
+                        // 卡片 2：ai coach 本地 Agent 文件完整性检查与快捷操作
+                        render_section_card(
+                            ui,
+                            tr(
+                                lang,
+                                "本地 AI Coach Agent 文件状态检查",
+                                "Local AI Coach Agent Files Checklist",
+                            ),
+                            |ui| {
+                                let checks = inspect_ai_coach_workspace(&self.data_save_dir);
+                                let grid_cols =
+                                    ((ui.available_width() / 205.0).floor() as usize).clamp(2, 4);
+                                egui::Grid::new("ai_coach_files_grid")
+                                    .num_columns(grid_cols)
+                                    .spacing([10.0, 6.0])
+                                    .show(ui, |ui| {
+                                        for (idx, (name, exists)) in checks.into_iter().enumerate() {
+                                            render_mini_pill(
+                                                ui,
+                                                &format!(
+                                                    "{} {}",
+                                                    if exists { "✓" } else { "○" },
+                                                    name
+                                                ),
+                                                if exists {
+                                                    palette::GREEN
+                                                } else {
+                                                    palette::AMBER
+                                                },
+                                            );
+                                            if (idx + 1) % grid_cols == 0 {
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(tr(
+                                                    lang,
+                                                    "生成 / 更新 Agent 引导文件",
+                                                    "Generate / Refresh Agent Docs",
+                                                ))
+                                                .strong()
+                                                .color(palette::TEXT_PRIMARY),
+                                            )
+                                            .fill(palette::BG_CARD_ALT)
+                                            .stroke(Stroke::new(1.0, palette::CYAN))
+                                            .rounding(Rounding::same(8.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        match scaffold_ai_coach_workspace(&self.data_save_dir) {
+                                            Ok(rep) => {
+                                                self.coach_export_modal
+                                                    .reload_state(&self.data_save_dir);
+                                                self.settings_feedback = Some((
+                                                    false,
+                                                    match lang {
+                                                        UiLang::Zh => format!(
+                                                            "已就绪 {}：新建 {} 项，刷新 {} 项，保留 {} 项（已有分析记录不受影响）",
+                                                            rep.ai_coach_dir.display(),
+                                                            rep.created_files.len(),
+                                                            rep.updated_files.len(),
+                                                            rep.preserved_files.len()
+                                                        ),
+                                                        UiLang::En => format!(
+                                                            "Workspace ready at {}: created {}, updated {}, kept {}",
+                                                            rep.ai_coach_dir.display(),
+                                                            rep.created_files.len(),
+                                                            rep.updated_files.len(),
+                                                            rep.preserved_files.len()
+                                                        ),
+                                                    },
+                                                ));
+                                            }
+                                            Err(err) => self.settings_feedback = Some((true, err)),
+                                        }
+                                    }
+
+                                    if ui
+                                        .button(tr(
+                                            lang,
+                                            "打开 AI Coach 文件夹",
+                                            "Open AI Coach Folder",
+                                        ))
+                                        .clicked()
+                                    {
+                                        let dir = ai_coach_dir_for_save_dir(&self.data_save_dir);
+                                        if let Err(err) = open_folder_in_explorer(&dir) {
+                                            self.settings_feedback = Some((true, err));
+                                        }
+                                    }
+
+                                    if ui
+                                        .button(tr(
+                                            lang,
+                                            "前往 AI 教练导出页面",
+                                            "Open AI Coach Export",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.coach_export_modal
+                                            .reload_state(&self.data_save_dir);
+                                        self.show_ai_coach_modal = true;
+                                    }
+                                });
+                            },
+                        );
+
+                        ui.add_space(12.0);
+
+                        // 卡片 3：KovaaK's 游戏目录（跨设备自动探测 / 手动覆盖）与界面语言设置
+                        render_section_card(
+                            ui,
+                            tr(
+                                lang,
+                                "KovaaK's 游戏目录 & 界面语言",
+                                "KovaaK's Game Path & UI Language",
+                            ),
+                            |ui| {
+                                let detected_text = self
+                                    .detected_kovaaks_dir
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| {
+                                        tr(
+                                            lang,
+                                            "未自动探测到（可下方手动填写 FPSAimTrainer 路径）",
+                                            "Not auto-detected (enter path manually below)",
+                                        )
+                                        .to_string()
+                                    });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}: {}",
+                                        tr(lang, "Steam 自动探测位置", "Auto-Detected Path"),
+                                        detected_text
+                                    ))
+                                    .size(11.5)
+                                    .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "自定义游戏目录(可选):",
+                                            "Custom Game Dir (Opt):",
+                                        ))
+                                        .size(12.0)
+                                        .color(palette::TEXT_PRIMARY),
+                                    );
+                                    let game_w = (ui.available_width() - 250.0).clamp(180.0, 420.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.kovaaks_game_input)
+                                            .hint_text(r"C:\Program Files (x86)\Steam\steamapps\common\FPSAimTrainer\FPSAimTrainer")
+                                            .desired_width(game_w),
+                                    );
+                                    if ui
+                                        .button(tr(lang, "保存游戏目录", "Apply Game Dir"))
+                                        .clicked()
+                                    {
+                                        let t = self.kovaaks_game_input.trim();
+                                        let opt = if t.is_empty() {
+                                            None
+                                        } else {
+                                            Some(PathBuf::from(t))
+                                        };
+                                        self.apply_kovaaks_game_dir(opt);
+                                    }
+                                    if ui
+                                        .button(tr(lang, "重置为自动探测", "Use Auto-Detect"))
+                                        .clicked()
+                                    {
+                                        self.apply_kovaaks_game_dir(None);
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(lang, "界面语言:", "UI Language:"))
+                                            .size(12.5)
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                    if render_segmented_pill_bar(
+                                        ui,
+                                        &mut self.lang,
+                                        &[(UiLang::Zh, "中文"), (UiLang::En, "EN")],
+                                    ) {
+                                        self.persist_lang_setting();
+                                    }
+                                });
+                            },
+                        );
+
+                        ui.add_space(12.0);
+
+                        // 卡片 4：启动方式（推荐跟随 KovaaK's 启动；Windows 开机自启为可选）
+                        render_section_card(
+                            ui,
+                            tr(
+                                lang,
+                                "启动方式（推荐跟随 KovaaK's 启动）",
+                                "Launch Mode (Recommended: Follow KovaaK's Launch)",
+                            ),
+                            |ui| {
+                                let exe_path = std::env::current_exe()
+                                    .unwrap_or_else(|_| PathBuf::from("kovaaks-telemetry.exe"));
+                                let launch_opt = build_steam_launch_option(&exe_path);
+
+                                ui.horizontal_wrapped(|ui| {
+                                    render_mini_pill(
+                                        ui,
+                                        tr(lang, "推荐 · 跟随游戏启动", "Recommended · Launch With Game"),
+                                        palette::GREEN,
+                                    );
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "无需后台常驻：打开 KovaaK's 自动开始遥测，关闭游戏时自动退出。",
+                                            "Zero idle background process: starts with KovaaK's and exits with it.",
+                                        ))
+                                        .size(12.0)
+                                        .color(palette::TEXT_SECONDARY),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut readonly_cmd = launch_opt.clone();
+                                    let cmd_w = (ui.available_width() - 190.0).clamp(220.0, 540.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut readonly_cmd)
+                                            .desired_width(cmd_w)
+                                            .interactive(false),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(tr(
+                                                    lang,
+                                                    "复制 Steam 启动项",
+                                                    "Copy Steam Launch Option",
+                                                ))
+                                                .strong()
+                                                .color(palette::TEXT_DARK),
+                                            )
+                                            .fill(palette::CYAN)
+                                            .stroke(Stroke::NONE)
+                                            .rounding(Rounding::same(8.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(launch_opt.clone());
+                                        self.settings_feedback = Some((
+                                            false,
+                                            tr(
+                                                lang,
+                                                "已复制 Steam 启动选项！请在 Steam 库右键 KovaaK's → 属性 → 通用 → 启动选项中粘贴。",
+                                                "Copied Steam launch option! Paste it into Steam -> KovaaK's Properties -> Launch Options.",
+                                            )
+                                            .to_string(),
+                                        ));
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "Steam 设置步骤：1) 打开 Steam 库右键 KovaaK's →「属性」  2) 找到「通用 → 启动选项」  3) 粘贴上方命令并保留引号与 %command%。",
+                                        "Steps: 1) Steam Library -> right-click KovaaK's -> Properties  2) General -> Launch Options  3) Paste command above keeping quotes and %command%.",
+                                    ))
+                                    .size(11.0)
+                                    .color(palette::TEXT_MUTED),
+                                );
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+                                let mut checked = self.auto_start_enabled;
+                                if ui
+                                    .checkbox(
+                                        &mut checked,
+                                        tr(
+                                            lang,
+                                            "可选：开机自动启动并静默最小化到任务栏 (--minimized)",
+                                            "Optional: Start minimized at Windows logon (--minimized)",
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    self.toggle_windows_autostart(checked);
+                                }
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "仅写入当前用户注册表 Run 键（HKCU）；如果已使用 Steam 启动项，通常保持关闭即可。二次双击图标会自动唤起窗口。",
+                                        "Uses current-user HKCU Run key only; keep unchecked if using Steam launch options.",
+                                    ))
+                                    .size(11.0)
+                                    .color(palette::TEXT_MUTED),
+                                );
+                            },
+                        );
+
+                        ui.add_space(12.0);
+
+                        // 卡片 5：鼠标灵敏度（自动读取 KovaaK's）、8 种握法与客观外设档案
+                        render_section_card(
+                            ui,
+                            tr(
+                                lang,
+                                "鼠标灵敏度、握法与外设档案（纯客观同步至 AI Coach）",
+                                "Sensitivity, Grip & Gear Profile (Objective Sync to AI Coach)",
+                            ),
+                            |ui| {
+                                let detected_txt = match &self.detected_sens {
+                                    Some(d) => match lang {
+                                        UiLang::Zh => format!(
+                                            "已自动读取 KovaaK's: {:.4} ({}) · {}",
+                                            d.horizontal_sens,
+                                            scale_display_name(&d.sens_scale),
+                                            d.source_path.display()
+                                        ),
+                                        UiLang::En => format!(
+                                            "Detected KovaaK's: {:.4} ({}) from {}",
+                                            d.horizontal_sens,
+                                            scale_display_name(&d.sens_scale),
+                                            d.source_path.display()
+                                        ),
+                                    },
+                                    None => tr(
+                                        lang,
+                                        "未在默认目录检测到 weaponsettings.ini（可点击重新读取或下方手动填写）",
+                                        "weaponsettings.ini not found (click Re-Detect or fill manually)",
+                                    )
+                                    .to_string(),
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(detected_txt)
+                                            .size(11.5)
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                    if ui
+                                        .button(tr(lang, "自动读取 KovaaK's 灵敏度", "Auto-Detect Sens"))
+                                        .clicked()
+                                    {
+                                        self.refresh_detected_sensitivity();
+                                    }
+                                });
+                                ui.add_space(8.0);
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("DPI:").size(12.0).color(palette::TEXT_PRIMARY));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.dpi_input)
+                                            .hint_text("800")
+                                            .desired_width(68.0),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(tr(lang, "游戏灵敏度:", "Sens:"))
+                                            .size(12.0)
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.sens_input)
+                                            .hint_text("0.35")
+                                            .desired_width(78.0),
+                                    );
+                                    ui.add_space(6.0);
+                                    egui::ComboBox::from_id_source("settings_sens_scale_combo")
+                                        .selected_text(scale_display_name(&self.sens_scale_input))
+                                        .show_ui(ui, |ui| {
+                                            for k in ["valorant", "cs2", "ow2", "r6", "cm360"] {
+                                                ui.selectable_value(
+                                                    &mut self.sens_scale_input,
+                                                    k.to_string(),
+                                                    scale_display_name(k),
+                                                );
+                                            }
+                                        });
+
+                                    let live_dpi = self.dpi_input.trim().parse::<u32>().unwrap_or(800);
+                                    let live_sens =
+                                        self.sens_input.trim().parse::<f32>().unwrap_or(0.0);
+                                    if let Some(cm) =
+                                        compute_cm_per_360(live_dpi, live_sens, &self.sens_scale_input)
+                                    {
+                                        render_mini_pill(
+                                            ui,
+                                            &format!("≈ {:.2} cm/360°", cm),
+                                            palette::CYAN,
+                                        );
+                                        if normalize_sens_scale(&self.sens_scale_input) != "cm360"
+                                            && live_dpi > 0
+                                        {
+                                            render_mini_pill(
+                                                ui,
+                                                &format!("eDPI {:.0}", live_dpi as f32 * live_sens),
+                                                palette::TEAL,
+                                            );
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(lang, "惯用握法:", "Grip Style:"))
+                                            .size(12.0)
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+                                    let selected_grip = crate::gui::settings::find_grip_preset(
+                                        &self.grip_style_input,
+                                    );
+                                    let grip_lbl = if lang == UiLang::Zh {
+                                        selected_grip.zh_name
+                                    } else {
+                                        selected_grip.en_name
+                                    };
+                                    egui::ComboBox::from_id_source("settings_grip_combo")
+                                        .selected_text(grip_lbl)
+                                        .width(240.0)
+                                        .show_ui(ui, |ui| {
+                                            for g in GRIP_PRESETS {
+                                                let lbl = if lang == UiLang::Zh {
+                                                    g.zh_name
+                                                } else {
+                                                    g.en_name
+                                                };
+                                                ui.selectable_value(
+                                                    &mut self.grip_style_input,
+                                                    g.key.to_string(),
+                                                    lbl,
+                                                );
+                                            }
+                                        });
+                                    ui.label(
+                                        RichText::new(if lang == UiLang::Zh {
+                                            selected_grip.zh_brief
+                                        } else {
+                                            selected_grip.en_brief
+                                        })
+                                        .size(11.0)
+                                        .color(palette::TEXT_MUTED),
+                                    );
+                                });
+
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(lang, "鼠标型号/重量:", "Mouse:"))
+                                            .size(12.0)
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.mouse_model_input)
+                                            .hint_text("GPX2 (60g)")
+                                            .desired_width(160.0),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(tr(lang, "鼠标垫类型:", "Mousepad:"))
+                                            .size(12.0)
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.mousepad_input)
+                                            .hint_text("balanced / control / speed")
+                                            .desired_width(180.0),
+                                    );
+                                    ui.add_space(10.0);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(tr(
+                                                    lang,
+                                                    "保存并同步至 AI Coach 档案",
+                                                    "Save & Sync to AI Coach Profile",
+                                                ))
+                                                .strong()
+                                                .color(palette::TEXT_DARK),
+                                            )
+                                            .fill(palette::CYAN)
+                                            .stroke(Stroke::NONE)
+                                            .rounding(Rounding::same(8.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.apply_hardware_profile_and_sync();
+                                    }
+                                });
+                            },
+                        );
+                    });
+            });
+    }
+
+    fn render_left_sidebar(&mut self, ctx: &egui::Context) {
+        let mut clicked_path: Option<PathBuf> = None;
+        let lang = self.lang;
+
+        egui::SidePanel::left("sessions_sidebar")
+            .resizable(true)
+            .default_width(252.0)
+            .min_width(205.0)
+            .max_width(360.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(palette::BG_PANEL)
+                    .stroke(Stroke::new(1.0, palette::BORDER))
+                    .inner_margin(Margin::symmetric(12.0, 12.0)),
+            )
+            .show(ctx, |ui| {
+                // 二级边栏标题：历史对局 + 刷新
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "历史对局记录", "Session History"))
+                            .size(15.0)
+                            .strong()
+                            .color(palette::TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button(
+                                RichText::new(tr(lang, "刷新", "Refresh"))
+                                    .color(palette::TEXT_PRIMARY),
+                            )
+                            .clicked()
+                        {
+                            self.refresh_sessions();
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // 场景搜索过滤框
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "搜索:", "Search:"))
+                            .size(12.0)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .hint_text(tr(
+                                lang,
+                                "输入场景名 / 日期 / 文件名...",
+                                "Scenario / date / file...",
+                            ))
+                            .desired_width(f32::INFINITY),
+                    );
+                    if !self.search_query.is_empty() && resp.lost_focus() {
+                        // 保持过滤状态
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // 按日期筛选下拉框（按日期降序展示各日局数）
+                let available_dates = collect_available_dates(&self.sessions);
+                let run_unit = tr(lang, "局", " runs");
+                let selected_date_text = match self.selected_date_filter.as_deref() {
+                    Some(day) => {
+                        let cnt = available_dates
+                            .iter()
+                            .find(|(d, _)| d == day)
+                            .map(|(_, c)| *c)
+                            .unwrap_or(0);
+                        format!("{} ({}{})", day, cnt, run_unit)
+                    }
+                    None => format!(
+                        "{} ({}{})",
+                        tr(lang, "全部日期", "All Dates"),
+                        self.sessions.len(),
+                        run_unit
+                    ),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "日期:", "Date:"))
+                            .size(12.0)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                    egui::ComboBox::from_id_source("sidebar_date_filter")
+                        .selected_text(selected_date_text)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.selected_date_filter,
+                                None,
+                                format!(
+                                    "{} ({}{})",
+                                    tr(lang, "全部日期", "All Dates"),
+                                    self.sessions.len(),
+                                    run_unit
+                                ),
+                            );
+                            for (day, count) in &available_dates {
+                                ui.selectable_value(
+                                    &mut self.selected_date_filter,
+                                    Some(day.clone()),
+                                    format!("{} ({}{})", day, count, run_unit),
+                                );
+                            }
+                        });
+                });
+
+                ui.add_space(6.0);
+
+                // 按项目类型筛选药丸栏（全部 / 跟枪 / 静态 / 目标选择 / 其他）
+                let query_lower = self.search_query.trim().to_lowercase();
+                let selected_date_ref = self.selected_date_filter.as_deref();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    let all_in_date_query = self
+                        .sessions
+                        .iter()
+                        .filter(|s| matches_session_filters(s, &query_lower, selected_date_ref, None))
+                        .count();
+                    let all_active = self.selected_category_filter.is_none();
+                    if render_category_filter_chip(
+                        ui,
+                        &format!("{} {}", tr(lang, "全部", "All"), all_in_date_query),
+                        all_active,
+                        palette::CYAN,
+                    )
+                    .clicked()
+                    {
+                        self.selected_category_filter = None;
+                    }
+                    for cat in ScenarioCategory::ALL {
+                        let cat_cnt = self
+                            .sessions
+                            .iter()
+                            .filter(|s| {
+                                matches_session_filters(
+                                    s,
+                                    &query_lower,
+                                    selected_date_ref,
+                                    Some(cat),
+                                )
+                            })
+                            .count();
+                        let active = self.selected_category_filter == Some(cat);
+                        let resp = render_category_filter_chip(
+                            ui,
+                            &format!("{} {}", cat.label_i18n(lang), cat_cnt),
+                            active,
+                            category_accent_color(cat),
+                        )
+                        .on_hover_text(cat.hint_i18n(lang));
+                        if resp.clicked() {
+                            self.selected_category_filter = if active { None } else { Some(cat) };
+                        }
+                    }
+                });
+
+                let selected_category = self.selected_category_filter;
+                let filtered_count = self
+                    .sessions
+                    .iter()
+                    .filter(|s| {
+                        matches_session_filters(
+                            s,
+                            &query_lower,
+                            selected_date_ref,
+                            selected_category,
+                        )
+                    })
+                    .count();
+                let has_active_filter = !query_lower.is_empty()
+                    || self.selected_date_filter.is_some()
+                    || self.selected_category_filter.is_some();
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({}/{})",
+                            tr(lang, "历史对局", "Sessions"),
+                            filtered_count,
+                            self.sessions.len()
+                        ))
+                        .size(11.0)
+                        .color(palette::TEXT_MUTED),
+                    );
+                    if has_active_filter {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button(
+                                    RichText::new(tr(lang, "重置筛选", "Reset"))
+                                        .size(10.5)
+                                        .color(palette::AMBER),
+                                )
+                                .clicked()
+                            {
+                                self.search_query.clear();
+                                self.selected_date_filter = None;
+                                self.selected_category_filter = None;
+                            }
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+
+                // 历史对局卡片列表
+                let selected_date_ref = self.selected_date_filter.as_deref();
+                let selected_category = self.selected_category_filter;
+                let query_lower = self.search_query.trim().to_lowercase();
+                egui::ScrollArea::vertical()
+                    .id_source("sidebar_session_list")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if filtered_count == 0 && !self.sessions.is_empty() {
+                            ui.add_space(16.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "当前筛选条件下暂无匹配对局",
+                                        "No matching sessions for active filters",
+                                    ))
+                                    .size(12.0)
+                                    .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "可切换日期 / 项目类型或点击「重置筛选」",
+                                        "Change date / category or click Reset",
+                                    ))
+                                    .size(10.5)
+                                    .color(palette::TEXT_MUTED),
+                                );
+                            });
+                            return;
+                        }
+                        for entry in &self.sessions {
+                            if !matches_session_filters(
+                                entry,
+                                &query_lower,
+                                selected_date_ref,
+                                selected_category,
+                            ) {
+                                continue;
+                            }
+                            let is_selected = self
+                                .selected_session_path
+                                .as_deref()
+                                .map(|p| p == entry.path.as_path())
+                                .unwrap_or(false);
+
+                            let fill = if is_selected {
+                                Color32::from_rgb(21, 30, 34)
+                            } else {
+                                palette::BG_CARD
+                            };
+                            let border = if is_selected {
+                                Stroke::new(1.5, palette::CYAN)
+                            } else {
+                                Stroke::new(1.0, palette::BORDER)
+                            };
+
+                            let frame_resp = egui::Frame::none()
+                                .fill(fill)
+                                .stroke(border)
+                                .rounding(Rounding::same(10.0))
+                                .inner_margin(Margin::symmetric(11.0, 9.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(&entry.scenario_name)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(if is_selected {
+                                                palette::TEXT_PRIMARY
+                                            } else {
+                                                Color32::from_rgb(224, 230, 240)
+                                            }),
+                                    );
+                                    ui.add_space(4.0);
+
+                                    // 项目类型 / Score / Acc% / TTK 彩色徽章
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        render_mini_pill(
+                                            ui,
+                                            entry.category.label_i18n(lang),
+                                            category_accent_color(entry.category),
+                                        );
+                                        render_mini_pill(
+                                            ui,
+                                            &format!("Score {:.0}", entry.official_score),
+                                            palette::GOLD,
+                                        );
+                                        let acc_color = if entry.accuracy_pct >= 85.0 {
+                                            palette::GREEN
+                                        } else if entry.accuracy_pct >= 65.0 {
+                                            palette::CYAN
+                                        } else {
+                                            palette::AMBER
+                                        };
+                                        render_mini_pill(
+                                            ui,
+                                            &format!("Acc {:.1}%", entry.accuracy_pct),
+                                            acc_color,
+                                        );
+                                        let ttk_badge =
+                                            if ttk_sample_valid(entry.avg_ttk_ms, entry.kills_total)
+                                            {
+                                                format!("TTK {:.0}ms", entry.avg_ttk_ms)
+                                            } else {
+                                                "TTK —".to_string()
+                                            };
+                                        render_mini_pill(ui, &ttk_badge, palette::VIOLET);
+                                        if entry.is_backfill {
+                                            render_mini_pill(
+                                                ui,
+                                                tr(lang, "Raw回填", "Backfill"),
+                                                palette::AMBER,
+                                            );
+                                        } else if entry.is_synthetic {
+                                            render_mini_pill(
+                                                ui,
+                                                tr(lang, "合成演示", "Synthetic"),
+                                                palette::ORANGE,
+                                            );
+                                        } else if entry.is_empty_run {
+                                            render_mini_pill(
+                                                ui,
+                                                tr(lang, "0发空局", "Empty"),
+                                                palette::TEXT_MUTED,
+                                            );
+                                        }
+                                    });
+
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&entry.date_label)
+                                                .size(10.5)
+                                                .color(palette::TEXT_SECONDARY),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(truncate_str(&entry.file_name, 22))
+                                                    .size(10.0)
+                                                    .color(palette::TEXT_MUTED),
+                                            );
+                                        });
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click())
+                                .on_hover_text(format!(
+                                    "{}: {}\n{} hash: {}\n{}: {}\n{}: {}\n{}: {}",
+                                    tr(lang, "项目类型", "Category"),
+                                    entry.category.label_i18n(lang),
+                                    tr(lang, "场景", "Scenario"),
+                                    entry.scenario_hash,
+                                    tr(lang, "时间戳", "Timestamp"),
+                                    entry.timestamp_utc,
+                                    tr(lang, "坐标口径", "Coord"),
+                                    entry.coordinate_system,
+                                    tr(lang, "文件", "File"),
+                                    entry.file_name
+                                ));
+
+                            if frame_resp.clicked() {
+                                clicked_path = Some(entry.path.clone());
+                            }
+                            if frame_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+
+                            ui.add_space(6.0);
+                        }
+                    });
+            });
+
+        if let Some(path) = clicked_path {
+            self.load_session(&path);
+        }
+    }
+}
+
+/// 渲染左侧一级导航菜单单项按钮（支持激活高亮与右侧计数徽章）
+fn render_nav_menu_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    badge: Option<&str>,
+) -> egui::Response {
+    let fill = if active {
+        accent
+    } else {
+        palette::BG_CARD
+    };
+    let text_col = if active {
+        palette::TEXT_DARK
+    } else {
+        palette::TEXT_PRIMARY
+    };
+    let stroke = Stroke::new(
+        1.0,
+        if active {
+            accent
+        } else if accent == palette::CYAN {
+            palette::CYAN.linear_multiply(0.45)
+        } else {
+            palette::BORDER
+        },
+    );
+
+    let frame_resp = egui::Frame::none()
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(12.0, 9.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(13.0).strong().color(text_col));
+                if let Some(b) = badge {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        render_mini_pill(
+                            ui,
+                            b,
+                            if active {
+                                palette::TEXT_DARK
+                            } else {
+                                palette::AMBER
+                            },
+                        );
+                    });
+                }
+            });
+        })
+        .response
+        .interact(Sense::click());
+
+    if frame_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    frame_resp
+}
+
+/// 渲染底部独立设置按钮（左侧绘制原生 8 齿齿轮矢量图标，清晰区别于上方菜单项）
+fn render_settings_gear_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let fill = if active {
+        palette::TEXT_PRIMARY
+    } else {
+        palette::BG_CARD
+    };
+    let text_col = if active {
+        palette::TEXT_DARK
+    } else {
+        palette::TEXT_SECONDARY
+    };
+    let stroke = Stroke::new(
+        1.0,
+        if active {
+            palette::TEXT_PRIMARY
+        } else {
+            palette::BORDER_STRONG
+        },
+    );
+
+    let frame_resp = egui::Frame::none()
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(10.0, 7.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                // 手绘矢量 8 齿齿轮图标
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                let p = ui.painter();
+                let c = icon_rect.center();
+                let teeth = 8usize;
+                for i in 0..teeth {
+                    let ang = (i as f32) * std::f32::consts::TAU / (teeth as f32);
+                    let a = Pos2::new(c.x + 4.3 * ang.cos(), c.y + 4.3 * ang.sin());
+                    let b = Pos2::new(c.x + 6.9 * ang.cos(), c.y + 6.9 * ang.sin());
+                    p.line_segment([a, b], Stroke::new(2.0, text_col));
+                }
+                p.circle_stroke(c, 4.4, Stroke::new(1.8, text_col));
+                p.circle_stroke(c, 1.8, Stroke::new(1.2, text_col));
+
+                ui.add_space(4.0);
+                ui.label(RichText::new(label).size(12.5).strong().color(text_col));
+            });
+        })
+        .response
+        .interact(Sense::click());
+
+    if frame_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    frame_resp
+}
+
+/// 项目类型对应的主题强调色
+fn category_accent_color(cat: ScenarioCategory) -> Color32 {
+    match cat {
+        ScenarioCategory::Tracking => palette::CYAN,
+        ScenarioCategory::Static => palette::GREEN,
+        ScenarioCategory::TargetSwitching => palette::VIOLET,
+        ScenarioCategory::Other => palette::AMBER,
+    }
+}
+
+/// 渲染侧边栏项目类型筛选药丸按钮
+fn render_category_filter_chip(
+    ui: &mut egui::Ui,
+    text: &str,
+    active: bool,
+    accent: Color32,
+) -> egui::Response {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .size(11.0)
+            .strong()
+            .color(if active {
+                palette::TEXT_DARK
+            } else {
+                accent
+            }),
+    )
+    .fill(if active {
+        accent
+    } else {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20)
+    })
+    .stroke(Stroke::new(
+        1.0,
+        if active {
+            accent
+        } else {
+            accent.linear_multiply(0.45)
+        },
+    ))
+    .rounding(Rounding::same(12.0))
+    .min_size(Vec2::new(0.0, 23.0));
+    ui.add(btn)
+}
+
+fn render_tab_bar(
+    ui: &mut egui::Ui,
+    active_tab: &mut ActiveTabId,
+    tabs: &[(ActiveTabId, &str)],
+) {
+    egui::Frame::none()
+        .fill(palette::BG_PANEL)
+        .stroke(Stroke::new(1.0, palette::BORDER))
+        .rounding(Rounding::same(14.0))
+        .inner_margin(Margin::symmetric(6.0, 5.0))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                for &(id, title) in tabs {
+                    let selected = *active_tab == id;
+                    let is_coach_tab = id == ActiveTabId::AiCoachBrief;
+                    let active_fill = if is_coach_tab {
+                        palette::CYAN
+                    } else {
+                        palette::TEXT_PRIMARY
+                    };
+                    let btn = egui::Button::new(
+                        RichText::new(title)
+                            .size(12.0)
+                            .strong()
+                            .color(if selected {
+                                palette::TEXT_DARK
+                            } else if is_coach_tab {
+                                palette::CYAN
+                            } else {
+                                palette::TEXT_SECONDARY
+                            }),
+                    )
+                    .fill(if selected {
+                        active_fill
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if selected {
+                        Stroke::NONE
+                    } else if is_coach_tab {
+                        Stroke::new(1.0, palette::CYAN.linear_multiply(0.45))
+                    } else {
+                        Stroke::NONE
+                    })
+                    .rounding(Rounding::same(11.0))
+                    .min_size(Vec2::new(0.0, 28.0));
+
+                    if ui.add(btn).clicked() {
+                        *active_tab = id;
+                    }
+                }
+            });
+        });
+}
+
+fn render_collector_status_badge(
+    ui: &mut egui::Ui,
+    status: &CollectorStatus,
+    mem_hz: u32,
+    raw_hz: u32,
+    lang: UiLang,
+) {
+    let (label, color) = match status {
+        CollectorStatus::WaitingForGame => (
+            tr(lang, "等待 KovaaK's 启动", "Waiting for KovaaK's"),
+            palette::TEXT_MUTED,
+        ),
+        CollectorStatus::IdleInMenu => (
+            tr(lang, "游戏已连接 • 菜单待机", "Connected • In Menu"),
+            palette::GREEN,
+        ),
+        CollectorStatus::InChallenge { .. } => (
+            tr(lang, "对局采集中", "In Challenge"),
+            palette::CYAN,
+        ),
+        CollectorStatus::Exporting => (
+            tr(lang, "正在导出遥测报告...", "Exporting report..."),
+            palette::AMBER,
+        ),
+    };
+
+    egui::Frame::none()
+        .fill(palette::BG_CARD)
+        .stroke(Stroke::new(1.0, palette::BORDER))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").size(10.5).color(color));
+                ui.label(RichText::new(label).size(12.0).strong().color(color));
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Mem: {} Hz   •   RawInput: {} Hz",
+                    mem_hz, raw_hz
+                ))
+                .size(10.5)
+                .color(palette::TEXT_MUTED),
+            );
+        });
+}
+
+fn render_session_header_bar(
+    ui: &mut egui::Ui,
+    report: &AiCoachSessionReport,
+    lang: UiLang,
+    agg_opt: Option<&AggregatedSessionView>,
+) {
+    let cur_lang = lang;
+    let meta = &report.session_meta;
+    let ic = &meta.integrity_check;
+    let coord = &report.accuracy_heatmap.coordinate_system;
+    let is_backfill = is_backfill_coordinate_system(coord);
+    let is_synth = is_synthetic_scenario_hash(&meta.scenario_hash);
+    let is_beam_batched = is_beam_batched_session(report);
+    let is_beam_tick = is_beam_tick_session(report);
+    let is_tracking_session = is_continuous_beam_tracking(report);
+
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(&meta.scenario_name)
+                        .size(20.0)
+                        .strong()
+                        .color(palette::TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                if let Some(agg) = agg_opt {
+                    render_mini_pill(
+                        ui,
+                        &if cur_lang == UiLang::Zh {
+                            format!("{} 局聚合视图", agg.run_count)
+                        } else {
+                            format!("Aggregated {} Runs", agg.run_count)
+                        },
+                        palette::CYAN,
+                    );
+                }
+                render_mini_pill(
+                    ui,
+                    if ic.perf_file_matched {
+                        tr(cur_lang, "官方对齐", "Official Aligned")
+                    } else {
+                        tr(cur_lang, "未匹配官方成绩", "Unmatched Perf")
+                    },
+                    if ic.perf_file_matched {
+                        palette::GREEN
+                    } else {
+                        palette::AMBER
+                    },
+                );
+                if is_backfill {
+                    render_mini_pill(
+                        ui,
+                        tr(cur_lang, "RawInput 回填", "RawInput Backfill"),
+                        palette::AMBER,
+                    );
+                } else if is_valid_3d_coordinate_system(coord) {
+                    render_mini_pill(
+                        ui,
+                        tr(cur_lang, "3D 靶面遥测", "3D Target Telemetry"),
+                        palette::CYAN,
+                    );
+                }
+                if is_synth {
+                    render_mini_pill(
+                        ui,
+                        tr(cur_lang, "合成数据", "Synthetic"),
+                        palette::ORANGE,
+                    );
+                }
+                if is_tracking_session {
+                    render_mini_pill(
+                        ui,
+                        tr(cur_lang, "连续跟靶口径", "Tracking Mode"),
+                        palette::TEAL,
+                    );
+                } else if is_beam_tick {
+                    render_mini_pill(
+                        ui,
+                        tr(cur_lang, "光束转火口径", "Beam Switching Mode"),
+                        palette::TEAL,
+                    );
+                } else if !has_shot_events(report) {
+                    render_mini_pill(
+                        ui,
+                        tr(cur_lang, "未产出逐发事件", "No Click Events"),
+                        palette::AMBER,
+                    );
+                }
+                if is_beam_batched {
+                    render_mini_pill(
+                        ui,
+                        &format!(
+                            "~50Hz ({}/{})",
+                            report.shot_events.len(),
+                            ic.official_shots_fired
+                        ),
+                        palette::SKY,
+                    );
+                }
+                if let Some((comp_fired, comp_hit)) = opening_baseline_compensation(report) {
+                    render_mini_pill(
+                        ui,
+                        &format!("{}+{}", tr(cur_lang, "开局补偿 ", "Startup +"), comp_fired),
+                        palette::AMBER,
+                    )
+                    .on_hover_text(if cur_lang == UiLang::Zh {
+                        format!(
+                            "挑战开始瞬间武器 / Bot 句柄尚未挂载，任务包 E 以首帧计数器基线补偿 +{} 发开火 / +{} 发命中（官方 {} 发）。",
+                            comp_fired, comp_hit, ic.official_shots_fired
+                        )
+                    } else {
+                        format!(
+                            "Opening mount blind-window compensation: +{} fired / +{} hit (Official {}).",
+                            comp_fired, comp_hit, ic.official_shots_fired
+                        )
+                    });
+                }
+            });
+            ui.add_space(2.0);
+            let time_span_text = if let Some(agg) = agg_opt {
+                if !agg.date_start.is_empty() {
+                    format!("{} ~ {}", agg.date_start, agg.date_end)
+                } else {
+                    format_timestamp_short(&meta.timestamp_utc)
+                }
+            } else {
+                format_timestamp_short(&meta.timestamp_utc)
+            };
+            ui.label(
+                RichText::new(format!(
+                    "{}  •  {} {:.1}s  •  FOV {:.1}°  •  {:.0}Hz / Raw {:.0}Hz  •  v{}",
+                    time_span_text,
+                    tr(cur_lang, "总时长", "Duration"),
+                    meta.duration_sec,
+                    meta.fov_horizontal,
+                    meta.sampling_rate_hz,
+                    meta.raw_input_rate_hz,
+                    report.schema_version
+                ))
+                .size(11.0)
+                .color(palette::TEXT_MUTED),
+            );
+        });
+    });
+}
+
+/// 同练习项目数据范围切换栏（默认当前对局，可选 1天 / 1周 / 1月 / 1年 / 全部时间 / 自定义）
+#[allow(clippy::too_many_arguments)]
+fn render_time_scope_bar(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    time_scope: &mut ScenarioTimeScope,
+    custom_start: &mut String,
+    custom_end: &mut String,
+    available_dates: &[(String, usize)],
+    agg_view: Option<&AggregatedSessionView>,
+    cache_key: &mut Option<String>,
+) {
+    let options: [(ScenarioTimeScope, &str); 7] = [
+        (
+            ScenarioTimeScope::CurrentRun,
+            ScenarioTimeScope::CurrentRun.label_i18n(lang),
+        ),
+        (
+            ScenarioTimeScope::Last1Day,
+            ScenarioTimeScope::Last1Day.label_i18n(lang),
+        ),
+        (
+            ScenarioTimeScope::Last1Week,
+            ScenarioTimeScope::Last1Week.label_i18n(lang),
+        ),
+        (
+            ScenarioTimeScope::Last1Month,
+            ScenarioTimeScope::Last1Month.label_i18n(lang),
+        ),
+        (
+            ScenarioTimeScope::Last1Year,
+            ScenarioTimeScope::Last1Year.label_i18n(lang),
+        ),
+        (
+            ScenarioTimeScope::AllTime,
+            ScenarioTimeScope::AllTime.label_i18n(lang),
+        ),
+        (
+            ScenarioTimeScope::CustomDateRange,
+            ScenarioTimeScope::CustomDateRange.label_i18n(lang),
+        ),
+    ];
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(tr(lang, "数据范围:", "Data Scope:"))
+                .size(11.5)
+                .color(palette::TEXT_SECONDARY),
+        );
+        render_segmented_pill_bar(ui, time_scope, &options);
+
+        if *time_scope != ScenarioTimeScope::CurrentRun {
+            if let Some(agg) = agg_view {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let msg = if lang == UiLang::Zh {
+                        format!(
+                            "已合并同项目 {} 局 ({} 局有效3D)  •  {} ~ {}",
+                            agg.run_count, agg.valid_3d_runs, agg.date_start, agg.date_end
+                        )
+                    } else {
+                        format!(
+                            "Merged {} runs ({} 3D)  •  {} ~ {}",
+                            agg.run_count, agg.valid_3d_runs, agg.date_start, agg.date_end
+                        )
+                    };
+                    render_mini_pill(ui, &msg, palette::CYAN);
+                });
+            }
+        }
+    });
+
+    if *time_scope == ScenarioTimeScope::CustomDateRange {
+        ui.add_space(4.0);
+        egui::Frame::none()
+            .fill(palette::BG_PANEL)
+            .stroke(Stroke::new(1.0, palette::BORDER))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "自定义起止日期:", "Custom Dates:"))
+                            .size(11.5)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(custom_start)
+                            .hint_text("YYYY-MM-DD")
+                            .desired_width(96.0),
+                    );
+                    if !available_dates.is_empty() {
+                        egui::ComboBox::from_id_source("custom_start_day_pick")
+                            .selected_text(tr(lang, "选", "Pick"))
+                            .width(56.0)
+                            .show_ui(ui, |ui| {
+                                for (day, cnt) in available_dates {
+                                    if ui
+                                        .selectable_label(
+                                            custom_start == day,
+                                            format!("{} ({})", day, cnt),
+                                        )
+                                        .clicked()
+                                    {
+                                        *custom_start = day.clone();
+                                        *cache_key = None;
+                                    }
+                                }
+                            });
+                    }
+                    ui.label(RichText::new("~").color(palette::TEXT_MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(custom_end)
+                            .hint_text("YYYY-MM-DD")
+                            .desired_width(96.0),
+                    );
+                    if !available_dates.is_empty() {
+                        egui::ComboBox::from_id_source("custom_end_day_pick")
+                            .selected_text(tr(lang, "选", "Pick"))
+                            .width(56.0)
+                            .show_ui(ui, |ui| {
+                                for (day, cnt) in available_dates {
+                                    if ui
+                                        .selectable_label(
+                                            custom_end == day,
+                                            format!("{} ({})", day, cnt),
+                                        )
+                                        .clicked()
+                                    {
+                                        *custom_end = day.clone();
+                                        *cache_key = None;
+                                    }
+                                }
+                            });
+                    }
+                    if ui
+                        .small_button(
+                            RichText::new(tr(lang, "应用", "Apply")).color(palette::CYAN),
+                        )
+                        .clicked()
+                    {
+                        *cache_key = None;
+                    }
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "（留空一端表示不限最早/最晚）",
+                            "(Leave blank for open start/end)",
+                        ))
+                        .size(10.5)
+                        .color(palette::TEXT_MUTED),
+                    );
+                });
+            });
+    }
+}
+
+/// 当选择的时间范围内没有任何同练习项目对局时的引导空态卡
+fn render_empty_scope_notice(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    scenario_name: &str,
+    cur_scope: ScenarioTimeScope,
+    time_scope: &mut ScenarioTimeScope,
+    cache_key: &mut Option<String>,
+) {
+    egui::Frame::none()
+        .fill(palette::BG_CARD)
+        .stroke(Stroke::new(1.0, palette::BORDER))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::symmetric(20.0, 22.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(if lang == UiLang::Zh {
+                        format!(
+                            "在「{}」范围内暂无「{}」的有效对局",
+                            cur_scope.label_i18n(lang),
+                            scenario_name
+                        )
+                    } else {
+                        format!(
+                            "No valid runs for \"{}\" in {}",
+                            scenario_name,
+                            cur_scope.label_i18n(lang)
+                        )
+                    })
+                    .size(15.0)
+                    .strong()
+                    .color(palette::TEXT_PRIMARY),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(tr(lang, "切到「全部时间」", "Switch to All Time"))
+                        .clicked()
+                    {
+                        *time_scope = ScenarioTimeScope::AllTime;
+                        *cache_key = None;
+                    }
+                    if ui
+                        .button(tr(lang, "返回「当前对局」", "Back to Current Run"))
+                        .clicked()
+                    {
+                        *time_scope = ScenarioTimeScope::CurrentRun;
+                        *cache_key = None;
+                    }
+                });
+            });
+        });
+}
+
+/// 全局 6 卡片 KPI 横幅（支持单局口径与同项目多局聚合口径 + 中英文切换）。
+fn render_global_kpi_ribbon(
+    ui: &mut egui::Ui,
+    report: &AiCoachSessionReport,
+    lang: UiLang,
+    agg_opt: Option<&AggregatedSessionView>,
+) {
+    let mode = kpi_metric_mode(report);
+    let ic = &report.session_meta.integrity_check;
+    let sum = &report.overall_summary;
+    let fk = &report.flick_kinetics;
+    let ilc = &fk.initial_landing_classification_pct;
+    let sw = &report.target_switching;
+    let sm = &report.smoothness_and_mechanics;
+    let tr_data = &report.tracking_analysis;
+
+    // 1. Official Score / Avg Score
+    let (score_title, score_sub) = if let Some(agg) = agg_opt {
+        (
+            tr(lang, "平均分数 (Avg Score)", "Avg Score"),
+            if lang == UiLang::Zh {
+                format!(
+                    "{} 局 · PB {:.1} · 总击杀 {}",
+                    agg.run_count, agg.best_score, sum.kills_total
+                )
+            } else {
+                format!(
+                    "{} runs · PB {:.1} · Kills {}",
+                    agg.run_count, agg.best_score, sum.kills_total
+                )
+            },
+        )
+    } else {
+        (
+            tr(lang, "官方分数 (Score)", "Official Score"),
+            if lang == UiLang::Zh {
+                format!(
+                    "Kills: {}  •  官方命中 {}/{}",
+                    sum.kills_total, ic.official_shots_hit, ic.official_shots_fired
+                )
+            } else {
+                format!(
+                    "Kills: {}  •  Hits {}/{}",
+                    sum.kills_total, ic.official_shots_hit, ic.official_shots_fired
+                )
+            },
+        )
+    };
+    let card1 = (
+        score_title,
+        format!("{:.1}", ic.official_score),
+        score_sub,
+        palette::GOLD,
+    );
+
+    // 2. Accuracy
+    let acc_color = if sum.accuracy_pct >= 85.0 {
+        palette::GREEN
+    } else if sum.accuracy_pct >= 65.0 {
+        palette::CYAN
+    } else {
+        palette::AMBER
+    };
+    let acc_sub = if is_beam_batched_session(report)
+        && ic.telemetry_shots_fired < ic.official_shots_fired / 2
+    {
+        format!(
+            "{} {}/{} (~50Hz)",
+            tr(lang, "光束批采样", "Beam Batch"),
+            ic.telemetry_shots_hit,
+            ic.telemetry_shots_fired
+        )
+    } else if agg_opt.is_some() && ic.official_shots_fired > 0 {
+        format!(
+            "{} {}/{}",
+            tr(lang, "累计官方", "Total Hits"),
+            ic.official_shots_hit,
+            ic.official_shots_fired
+        )
+    } else {
+        format!(
+            "{} {}/{}",
+            tr(lang, "遥测", "Telemetry"),
+            ic.telemetry_shots_hit,
+            ic.telemetry_shots_fired
+        )
+    };
+    let card2 = (
+        tr(lang, "命中率 (Accuracy)", "Accuracy"),
+        format!("{:.1}%", sum.accuracy_pct),
+        acc_sub,
+        acc_color,
+    );
+
+    // 3. TTK (Avg / Med / P90)
+    let ttk_valid = ttk_sample_valid(sum.avg_ttk_ms, sum.kills_total);
+    let ttk_head = if ttk_valid {
+        format!("{:.0} ms", sum.avg_ttk_ms)
+    } else {
+        "—".to_string()
+    };
+    let ttk_sub = if ttk_valid {
+        format!("Med {:.0}  •  P90 {:.0} ms", sum.median_ttk_ms, sum.p90_ttk_ms)
+    } else if lang == UiLang::Zh {
+        format!("{} 击杀 · 无 TTK 样本", sum.kills_total)
+    } else {
+        format!("{} kills · No TTK", sum.kills_total)
+    };
+    let card3 = (
+        "TTK (Avg / Med / P90)",
+        ttk_head,
+        ttk_sub,
+        palette::CYAN,
+    );
+
+    // 4 ~ 6 按会话口径分流
+    let (card4, card5, card6) = match mode {
+        KpiMetricMode::Click => {
+            let ont_color = if ilc.on_target_initial >= 55.0 {
+                palette::GREEN
+            } else if ilc.on_target_initial >= 35.0 {
+                palette::AMBER
+            } else {
+                palette::RED
+            };
+            let c4 = (
+                tr(lang, "首次落点在靶 (On-Target)", "Initial On-Target"),
+                format!("{:.1}%", ilc.on_target_initial),
+                format!(
+                    "{} {:.1}%  •  {} {:.1}%",
+                    tr(lang, "过冲", "Over"),
+                    ilc.overshoot,
+                    tr(lang, "不足", "Under"),
+                    ilc.undershoot
+                ),
+                ont_color,
+            );
+
+            let eff_pct = sw.avg_path_efficiency_ratio * 100.0;
+            let c5 = (
+                tr(lang, "转火路径效率", "Switch Path Eff"),
+                format!("{:.1}%", eff_pct),
+                format!(
+                    "{} {:.0} ms",
+                    tr(lang, "停火迟滞", "Stop Delay"),
+                    sw.avg_overkill_stop_delay_ms
+                ),
+                palette::VIOLET,
+            );
+
+            let click_misses = sm.click_disturbance.click_tension_induced_misses_count;
+            let mech_color = if sm.high_freq_tremor_8_25hz_power_ratio > 0.18
+                || click_misses >= 5
+            {
+                palette::RED
+            } else if click_misses >= 2 {
+                palette::AMBER
+            } else {
+                palette::TEAL
+            };
+            let c6 = (
+                tr(lang, "平滑度与震颤", "Mechanics & Tremor"),
+                format!("LDLJ {:.2}", sm.log_dimensionless_jerk_avg),
+                format!(
+                    "{} {}",
+                    tr(lang, "点击牵拉空枪", "Pull Misses"),
+                    click_misses
+                ),
+                mech_color,
+            );
+            (c4, c5, c6)
+        }
+        KpiMetricMode::BeamTracking => {
+            let tot_color = if tr_data.time_on_target_pct >= 50.0 {
+                palette::GREEN
+            } else if tr_data.time_on_target_pct >= 25.0 {
+                palette::CYAN
+            } else {
+                palette::AMBER
+            };
+            let gain_sub = match tr_data.velocity_gain_p25_p75 {
+                Some([p25, p75]) => format!(
+                    "Gain {:.3}  [{:.2}~{:.2}]",
+                    tr_data.velocity_gain_mean, p25, p75
+                ),
+                None => format!(
+                    "{} {:.3}",
+                    tr(lang, "速度增益", "Gain"),
+                    tr_data.velocity_gain_mean
+                ),
+            };
+            let c4 = (
+                tr(lang, "在靶保持率 / 增益", "Time on Target / Gain"),
+                format!("{:.1}%", tr_data.time_on_target_pct),
+                gain_sub,
+                tot_color,
+            );
+
+            let eff_pct = sw.avg_path_efficiency_ratio * 100.0;
+            let (eff_head, eff_sub) = if sw.avg_path_efficiency_ratio > 0.0 {
+                (
+                    format!("{:.1}%", eff_pct),
+                    tr(lang, "转火路径直度", "Switch Path").to_string(),
+                )
+            } else {
+                (
+                    "—".to_string(),
+                    tr(lang, "跟靶无离散转火", "N/A for tracking").to_string(),
+                )
+            };
+            let c5 = (
+                tr(lang, "转火路径效率", "Switch Path Eff"),
+                eff_head,
+                eff_sub,
+                palette::VIOLET,
+            );
+
+            let tremor = sm.high_freq_tremor_8_25hz_power_ratio;
+            let mech_color = if tremor > 0.18 {
+                palette::RED
+            } else if tremor > 0.10 {
+                palette::AMBER
+            } else {
+                palette::TEAL
+            };
+            let c6 = (
+                tr(lang, "平滑度与震颤", "Mechanics & Tremor"),
+                format!("LDLJ {:.2}", sm.log_dimensionless_jerk_avg),
+                format!("{} {:.3}", tr(lang, "8-25Hz 震颤", "Tremor"), tremor),
+                mech_color,
+            );
+            (c4, c5, c6)
+        }
+        KpiMetricMode::BeamSwitching => {
+            let overkill = sw.avg_overkill_stop_delay_ms;
+            let ok_color = if overkill <= 60.0 {
+                palette::GREEN
+            } else if overkill <= 120.0 {
+                palette::AMBER
+            } else {
+                palette::RED
+            };
+            let c4 = (
+                tr(lang, "过杀停火延迟", "Overkill Stop Delay"),
+                format!("{:.0} ms", overkill),
+                tr(lang, "击杀后停火切靶耗时", "Post-kill stop delay").to_string(),
+                ok_color,
+            );
+
+            let c5 = (
+                tr(lang, "轨迹平滑度 (LDLJ)", "Smoothness (LDLJ)"),
+                format!("{:.2}", sm.log_dimensionless_jerk_avg),
+                format!("{} {:.3}", tr(lang, "速度 CV", "Vel CV"), sm.velocity_cv_steady),
+                palette::CYAN,
+            );
+
+            let tremor = sm.high_freq_tremor_8_25hz_power_ratio;
+            let tremor_color = if tremor > 0.18 {
+                palette::RED
+            } else if tremor > 0.10 {
+                palette::AMBER
+            } else {
+                palette::GREEN
+            };
+            let c6 = (
+                tr(lang, "8-25Hz 震颤比", "8-25Hz Tremor"),
+                format!("{:.3}", tremor),
+                if tremor > 0.18 {
+                    tr(lang, "⚠ 超过 0.18 预警", "⚠ > 0.18 alert")
+                } else {
+                    tr(lang, "正常 (≤ 0.18)", "Normal (≤ 0.18)")
+                }
+                .to_string(),
+                tremor_color,
+            );
+            (c4, c5, c6)
+        }
+    };
+
+    let cards = [card1, card2, card3, card4, card5, card6];
+    if ui.available_width() >= 860.0 {
+        ui.columns(6, |cols| {
+            for (idx, (title, val, sub, color)) in cards.iter().enumerate() {
+                render_kpi_card(&mut cols[idx], title, val, sub, *color);
+            }
+        });
+    } else {
+        ui.columns(3, |cols| {
+            for (idx, (title, val, sub, color)) in cards[..3].iter().enumerate() {
+                render_kpi_card(&mut cols[idx], title, val, sub, *color);
+            }
+        });
+        ui.add_space(8.0);
+        ui.columns(3, |cols| {
+            for (idx, (title, val, sub, color)) in cards[3..].iter().enumerate() {
+                render_kpi_card(&mut cols[idx], title, val, sub, *color);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::data::{
+        aggregate_same_scenario_reports, classify_scenario_category, collect_available_dates,
+        extract_date_day, filter_same_scenario_entries, has_shot_events, has_smoothness_metrics,
+        history_ttk_values, is_beam_tick_session, is_continuous_beam_tracking, kpi_metric_mode,
+        matches_session_filters, opening_baseline_compensation, ttk_sample_valid_with_shots,
+        KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
+    };
+    use crate::gui::tabs::ShotFilter;
+    use crate::types::{
+        OverallSummary, ShotEventRecord, TrackingAnalysis, TrackingDirectional8Way,
+        TrackingDirectionalSectorStats, TrackingHeatmapGrid,
+    };
+
+    #[test]
+    fn test_parse_mixed_timestamps_and_chronological_sort() {
+        // 1. 旧数字毫秒字符串（A 修复前导出，如 1wall_6targets_small_1795372743.json）
+        let ts_legacy_ms = "1795372990000";
+        let ms1 = parse_timestamp_utc_to_epoch_ms(ts_legacy_ms).expect("应解析旧毫秒数字串");
+        assert_eq!(ms1, 1_795_372_990_000);
+        assert_eq!(format_epoch_ms_short_utc(ms1), "2026-11-22 18:43");
+
+        // 2. 新 ISO-8601 UTC 字符串（A 修复后导出）
+        let ts_iso = "2026-11-22T18:43:10Z";
+        let ms2 = parse_timestamp_utc_to_epoch_ms(ts_iso).expect("应解析 ISO-8601 UTC");
+        assert_eq!(ms2, 1_795_372_990_000);
+
+        // 3. 回填会话 ISO-8601（2026-11-22T18:23:34Z，早于 18:43:10Z）
+        let ts_backfill = "2026-11-22T18:23:34Z";
+        let ms_bf = parse_timestamp_utc_to_epoch_ms(ts_backfill).expect("应解析回填 ISO");
+        assert!(
+            ms_bf < ms1,
+            "18:23:34Z ({}) 必须在 1795372990000 / 18:43:10Z ({}) 之前",
+            ms_bf,
+            ms1
+        );
+
+        // 4. 秒级数字兜底（< 1e11）
+        let ms_sec = parse_timestamp_utc_to_epoch_ms("1795372990").expect("应解析秒级数字串");
+        assert_eq!(ms_sec, 1_795_372_990_000);
+    }
+
+    #[test]
+    fn test_coordinate_system_and_synthetic_detection() {
+        assert!(is_valid_3d_coordinate_system(
+            "view_aligned_target_plane_normalized_uv"
+        ));
+        assert!(is_valid_3d_coordinate_system(
+            "target_centric_normalized_radius_1"
+        ));
+        assert!(!is_valid_3d_coordinate_system(
+            "backfilled_rawinput_only_no_3d_target_pos"
+        ));
+        assert!(is_backfill_coordinate_system(
+            "backfilled_rawinput_only_no_3d_target_pos"
+        ));
+        assert!(is_synthetic_scenario_hash("live_telemetry_verify"));
+        assert!(is_synthetic_scenario_hash("a8f9d2c1e4b5"));
+        assert!(!is_synthetic_scenario_hash(
+            "7378a811f430b6072d052a75896afb98"
+        ));
+    }
+
+    #[test]
+    fn test_ttk_sample_valid_rejects_zero_kill_runs() {
+        // 连续跟靶 / 无击杀场景整局 0 击杀：即使历史值 250ms 也不得视为有效 TTK 样本
+        assert!(!ttk_sample_valid(0.0, 0));
+        assert!(!ttk_sample_valid(250.19, 0));
+        assert!(!ttk_sample_valid(0.0, 5));
+        // 正常击杀局
+        assert!(ttk_sample_valid(250.19, 5));
+        assert!(ttk_sample_valid(80.0, 3));
+        // 历史高射速光束跟靶伪击杀局（shots_fired >= 2000 && kills_total <= 2 && avg_ttk_ms < 500.0）
+        assert!(is_legacy_beam_false_kill_sample(5400, 1, 249.7));
+        assert!(is_legacy_beam_false_kill_sample(5200, 2, 250.19));
+        assert!(!ttk_sample_valid_with_shots(249.7, 1, 5400));
+        assert!(!ttk_sample_valid_with_shots(250.19, 2, 5200));
+        // 常规点射或真击杀跟靶局（如 SmoothBot 12 杀 TTK ~2600ms，或点射 105 发 97 杀）不受影响
+        assert!(ttk_sample_valid_with_shots(2600.0, 12, 4788));
+        assert!(ttk_sample_valid_with_shots(249.7, 2, 120));
+    }
+
+    #[test]
+    fn test_history_ttk_values_skips_zero_samples() {
+        let mk = |ttk: f32, kills: u32| SessionSummaryEntry {
+            path: PathBuf::new(),
+            file_name: String::new(),
+            scenario_name: "VT Controlsphere Viscose Easier".to_string(),
+            scenario_hash: String::new(),
+            timestamp_utc: String::new(),
+            epoch_ms: 0,
+            date_label: String::new(),
+            date_day: String::new(),
+            category: ScenarioCategory::Tracking,
+            coordinate_system: String::new(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            official_score: 0.0,
+            accuracy_pct: 0.0,
+            kills_total: kills,
+            avg_ttk_ms: ttk,
+            on_target_initial_pct: 0.0,
+            overshoot_pct: 0.0,
+            ldlj: 0.0,
+            path_eff_pct: 0.0,
+            modified_epoch_secs: 0,
+            duration_sec: 60.0,
+            cm_per_360: None,
+        };
+        let a = mk(250.19, 2);
+        let b = mk(0.0, 0);
+        let c = mk(80.0, 3);
+        let hist: Vec<&SessionSummaryEntry> = vec![&a, &b, &c];
+        // 0 击杀局（b）被剔除，仅保留 250.19 与 80.0
+        assert_eq!(history_ttk_values(&hist), vec![250.19, 80.0]);
+        let vals = history_ttk_values(&hist);
+        let avg = vals.iter().sum::<f32>() / vals.len() as f32;
+        assert!((avg - 165.095).abs() < 1e-3, "均值应为 165.095，实际 {}", avg);
+        let pb = vals.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!((pb - 80.0).abs() < 1e-6, "PB 应为 80.0，实际 {}", pb);
+    }
+
+    /// 构造用于「连续光束跟靶视图自适应」判定测试的合成报告。
+    fn make_tracking_report(
+        applicable: bool,
+        official_shots: u32,
+        event_count: usize,
+        per_event_total_ms: f32,
+    ) -> AiCoachSessionReport {
+        let mut report = AiCoachSessionReport::default();
+        report.tracking_analysis.applicable = applicable;
+        report.session_meta.integrity_check.official_shots_fired = official_shots;
+        report.shot_events = (0..event_count)
+            .map(|i| ShotEventRecord {
+                shot_id: i as u32,
+                ttfm_ms: per_event_total_ms * 0.4,
+                primary_flick_ms: per_event_total_ms * 0.3,
+                micro_corr_ms: per_event_total_ms * 0.2,
+                trigger_delay_ms: per_event_total_ms * 0.1,
+                ..Default::default()
+            })
+            .collect();
+        report
+    }
+
+    #[test]
+    fn test_beam_tick_and_continuous_tracking_view_switch() {
+        // 非光束的普通点击 / 甩枪场景：事件量大也不得判为光束 tick，更不得切换视图
+        let click_run = make_tracking_report(false, 5000, 1200, 20.0);
+        assert!(is_beam_tick_session(&click_run));
+        assert!(!is_continuous_beam_tracking(&click_run));
+
+        // 光束转火 / 点射（如 StaticSwitchingVox）：逐 tick 伪造事件但无持续跟靶段，
+        // 应隐藏点击口径，但不得声称可展示跟靶同步动力学
+        let beam_switching = make_tracking_report(false, 3533, 3531, 10.2);
+        assert!(is_beam_tick_session(&beam_switching));
+        assert!(!is_continuous_beam_tracking(&beam_switching));
+
+        // 权威信号：跟靶可分析 + 光束批采样（事件数远小于官方 tick 数）
+        let beam_batched = make_tracking_report(true, 5400, 120, 20.0);
+        assert!(is_beam_tick_session(&beam_batched));
+        assert!(is_continuous_beam_tracking(&beam_batched));
+
+        // 无官方 .perf 匹配时退化启发式：样本充足且逐 tick 间隔中位数 < 35ms
+        let no_perf_beam = make_tracking_report(true, 0, 400, 20.0);
+        assert!(is_continuous_beam_tracking(&no_perf_beam));
+
+        // 真实点击式跟靶（如 SmoothBot 真实点击局 / Pasu 点射）：单发耗时远大于 35ms
+        let real_click_tracking = make_tracking_report(true, 0, 400, 260.0);
+        assert!(!is_beam_tick_session(&real_click_tracking));
+        assert!(!is_continuous_beam_tracking(&real_click_tracking));
+
+        // 样本不足时不做判定，避免误判
+        let sparse = make_tracking_report(true, 0, 50, 20.0);
+        assert!(!is_beam_tick_session(&sparse));
+        assert!(!is_continuous_beam_tracking(&sparse));
+    }
+
+    /// 任务包 E 起，光束会话在解算层就不产出逐发事件，`shot_events` 为空数组。
+    /// 此时逐 tick 判据必然失效，必须由 `has_shot_events` 兜底，否则 Tab 3 会退回点击口径
+    /// 渲染一张全零反应漏斗（2026-11-24 实机截图即为此现象）。
+    #[test]
+    fn test_suppressed_shot_events_fall_back_to_non_click_view() {
+        // 光束跟靶局：事件被解算层抑制，但 tracking.applicable 仍为真 -> 仍展示跟靶同步动力学
+        let suppressed_tracking = make_tracking_report(true, 3597, 0, 0.0);
+        assert!(!is_beam_tick_session(&suppressed_tracking));
+        assert!(is_continuous_beam_tracking(&suppressed_tracking));
+        assert!(!has_shot_events(&suppressed_tracking));
+        // 解算层抑制逐发事件时仍可能保留平滑度；默认报告全 0 视为不可用
+        assert!(!has_smoothness_metrics(&suppressed_tracking));
+
+        let mut with_smoothness = make_tracking_report(true, 3597, 0, 0.0);
+        with_smoothness
+            .smoothness_and_mechanics
+            .log_dimensionless_jerk_avg = -14.686;
+        assert!(has_smoothness_metrics(&with_smoothness));
+
+        // 零事件且无跟靶段（武器句柄未挂载 / 光束转火）：不得声称可展示跟靶动力学
+        let suppressed_switching = make_tracking_report(false, 121, 0, 0.0);
+        assert!(!is_continuous_beam_tracking(&suppressed_switching));
+        assert!(!has_shot_events(&suppressed_switching));
+
+        // 有逐发事件的常规会话不受影响
+        let normal = make_tracking_report(false, 102, 102, 560.0);
+        assert!(has_shot_events(&normal));
+        assert!(!is_continuous_beam_tracking(&normal));
+    }
+
+    /// 任务包 F2：权威字段 `is_beam_tracking_session`（`#[serde(default)]`）的接入与旧 JSON 兼容。
+    ///
+    /// 用「序列化 -> 删除字段 -> 反序列化」模拟两代格式，避免测试依赖具体的 `output/sessions` 文件。
+    #[test]
+    fn test_beam_flag_serde_compat_and_kpi_mode() {
+        let mut report = AiCoachSessionReport::default();
+        report.tracking_analysis.applicable = true;
+        report.tracking_analysis.velocity_gain_mean = 0.971;
+        report.tracking_analysis.time_on_target_pct = 23.7;
+        report.is_beam_tracking_session = true;
+        report
+            .session_meta
+            .integrity_check
+            .opening_baseline_compensated_fired = 314;
+        report
+            .session_meta
+            .integrity_check
+            .opening_baseline_compensated_hit = 60;
+
+        // —— 新格式（任务包 E）：显式携带权威字段 ——
+        let json = serde_json::to_string(&report).expect("报告应可序列化");
+        let parsed: AiCoachSessionReport = serde_json::from_str(&json).expect("新格式应可反序列化");
+        assert!(parsed.is_beam_tracking_session);
+        // 0 条逐发事件时逐 tick 启发式必然失效，必须靠权威字段判为光束口径
+        assert!(!has_shot_events(&parsed));
+        assert!(is_beam_tick_session(&parsed));
+        assert!(is_continuous_beam_tracking(&parsed));
+        assert_eq!(kpi_metric_mode(&parsed), KpiMetricMode::BeamTracking);
+        assert_eq!(opening_baseline_compensation(&parsed), Some((314, 60)));
+
+        // —— 旧格式（2026-11-22 / 2026-11-24 之前导出）：字段缺失，反序列化为 false ——
+        let legacy_json = json.replace(",\"is_beam_tracking_session\":true", "");
+        assert!(!legacy_json.contains("is_beam_tracking_session"));
+        let legacy: AiCoachSessionReport =
+            serde_json::from_str(&legacy_json).expect("旧格式应可反序列化");
+        assert!(!legacy.is_beam_tracking_session);
+        // 无逐发事件 + applicable，仍按既有兜底落到跟靶口径（历史样本行为不退化）
+        assert!(is_continuous_beam_tracking(&legacy));
+        assert_eq!(kpi_metric_mode(&legacy), KpiMetricMode::BeamTracking);
+        // 补偿字段同样兼容旧格式
+        assert_eq!(opening_baseline_compensation(&legacy), Some((314, 60)));
+    }
+
+    /// 任务包 F2：三种 KPI 横幅口径的解析。
+    #[test]
+    fn test_kpi_metric_mode_resolution() {
+        // 真实点击 / 甩枪局：保持原始 6 卡点击口径
+        let click = make_tracking_report(false, 102, 102, 560.0);
+        assert!(!click.is_beam_tracking_session);
+        assert_eq!(kpi_metric_mode(&click), KpiMetricMode::Click);
+        // 无开局补偿时不显示补偿徽章
+        assert_eq!(opening_baseline_compensation(&click), None);
+
+        // 旧格式光束转火（无权威字段）：靠逐 tick 启发式判为光束转火口径
+        let switching = make_tracking_report(false, 3533, 3531, 10.2);
+        assert!(!switching.is_beam_tracking_session);
+        assert_eq!(kpi_metric_mode(&switching), KpiMetricMode::BeamSwitching);
+
+        // 新格式光束转火（权威字段 true，但无持续跟靶段）：同为光束转火口径
+        let mut declared_switching = make_tracking_report(false, 3597, 0, 0.0);
+        declared_switching.is_beam_tracking_session = true;
+        assert_eq!(
+            kpi_metric_mode(&declared_switching),
+            KpiMetricMode::BeamSwitching
+        );
+
+        // 新格式连续跟靶（权威字段 true + applicable）：跟靶口径
+        let mut declared_tracking = make_tracking_report(true, 5601, 0, 0.0);
+        declared_tracking.is_beam_tracking_session = true;
+        assert_eq!(
+            kpi_metric_mode(&declared_tracking),
+            KpiMetricMode::BeamTracking
+        );
+    }
+
+    #[test]
+    fn test_classify_scenario_category_all_four_buckets() {
+        // 1. 跟枪（Tracking）
+        assert_eq!(
+            classify_scenario_category("SmoothBot Perfected Easier", true, true, 12, 5300, 2600.0),
+            ScenarioCategory::Tracking
+        );
+        assert_eq!(
+            classify_scenario_category("VT Controlsphere Viscose Easier", true, true, 0, 5949, 0.0),
+            ScenarioCategory::Tracking
+        );
+        assert_eq!(
+            classify_scenario_category("Whisphere Viscose Easier", true, true, 0, 29730, 0.0),
+            ScenarioCategory::Tracking
+        );
+        assert_eq!(
+            classify_scenario_category("Air Angelic 4 Voltaic", true, true, 0, 4000, 0.0),
+            ScenarioCategory::Tracking
+        );
+
+        // 2. 静态（Static）
+        assert_eq!(
+            classify_scenario_category("1wall 6targets small", false, false, 95, 102, 580.0),
+            ScenarioCategory::Static
+        );
+        assert_eq!(
+            classify_scenario_category("ww5t Voltaic Slightly Larger", false, false, 127, 142, 420.0),
+            ScenarioCategory::Static
+        );
+        assert_eq!(
+            classify_scenario_category("Tile Frenzy", false, false, 93, 95, 310.0),
+            ScenarioCategory::Static
+        );
+        assert_eq!(
+            classify_scenario_category("Tile Frenzy Mini", false, false, 110, 115, 290.0),
+            ScenarioCategory::Static
+        );
+        // 6sphere 固定球不得被误判为跟枪
+        assert_eq!(
+            classify_scenario_category("1w6sphere Extra Small", false, false, 80, 95, 650.0),
+            ScenarioCategory::Static
+        );
+
+        // 3. 目标选择（Target Switching）—— 优先于 Static（StaticSwitchingVox 同时含 static 与 switch）
+        assert_eq!(
+            classify_scenario_category("StaticSwitchingVox", false, true, 108, 3533, 280.0),
+            ScenarioCategory::TargetSwitching
+        );
+        assert_eq!(
+            classify_scenario_category("voxTargetSwitch 30%", false, true, 90, 3200, 320.0),
+            ScenarioCategory::TargetSwitching
+        );
+        assert_eq!(
+            classify_scenario_category("kinTS Voltaic", false, true, 85, 2900, 340.0),
+            ScenarioCategory::TargetSwitching
+        );
+        assert_eq!(
+            classify_scenario_category("Pokeball Frenzy Auto 1w4ts", false, true, 95, 2800, 350.0),
+            ScenarioCategory::TargetSwitching
+        );
+
+        // 4. 其他（动态点射如 Pasu、Bounce、Popcorn 及未知自定义场景）
+        assert_eq!(
+            classify_scenario_category("Pasu Voltaic Reload Easier", true, false, 70, 100, 520.0),
+            ScenarioCategory::Other
+        );
+        assert_eq!(
+            classify_scenario_category("VT Pasu Novice S5", true, false, 90, 120, 480.0),
+            ScenarioCategory::Other
+        );
+        assert_eq!(
+            classify_scenario_category("eth Pasu Micro Easier", false, false, 107, 121, 450.0),
+            ScenarioCategory::Other
+        );
+        assert_eq!(
+            classify_scenario_category("My Custom Warmup", false, false, 10, 12, 900.0),
+            ScenarioCategory::Other
+        );
+
+        // 5. 未知场景名按遥测特征兜底
+        assert_eq!(
+            classify_scenario_category("Unknown Scenario X", true, true, 0, 5000, 0.0),
+            ScenarioCategory::Tracking
+        );
+        assert_eq!(
+            classify_scenario_category("Unknown Scenario Y", false, true, 80, 3000, 310.0),
+            ScenarioCategory::TargetSwitching
+        );
+    }
+
+    #[test]
+    fn test_session_date_and_category_filtering() {
+        let mk = |name: &str, date_label: &str, cat: ScenarioCategory| SessionSummaryEntry {
+            path: PathBuf::from(format!("{}.json", name)),
+            file_name: format!("{}.json", name),
+            scenario_name: name.to_string(),
+            scenario_hash: String::new(),
+            timestamp_utc: String::new(),
+            epoch_ms: 0,
+            date_label: date_label.to_string(),
+            date_day: extract_date_day(date_label),
+            category: cat,
+            coordinate_system: String::new(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            official_score: 0.0,
+            accuracy_pct: 0.0,
+            kills_total: 0,
+            avg_ttk_ms: 0.0,
+            on_target_initial_pct: 0.0,
+            overshoot_pct: 0.0,
+            ldlj: 0.0,
+            path_eff_pct: 0.0,
+            modified_epoch_secs: 0,
+            duration_sec: 60.0,
+            cm_per_360: None,
+        };
+
+        let sessions = vec![
+            mk("Tile Frenzy", "2026-11-28 07:30", ScenarioCategory::Static),
+            mk(
+                "Whisphere Viscose Easier",
+                "2026-11-28 07:45",
+                ScenarioCategory::Tracking,
+            ),
+            mk(
+                "StaticSwitchingVox",
+                "2026-11-24 14:20",
+                ScenarioCategory::TargetSwitching,
+            ),
+            mk(
+                "VT Pasu Novice S5",
+                "2026-11-24 15:00",
+                ScenarioCategory::Other,
+            ),
+            mk(
+                "1wall 6targets small",
+                "2026-11-22 18:43",
+                ScenarioCategory::Static,
+            ),
+        ];
+
+        // 日期列表按降序聚合
+        let dates = collect_available_dates(&sessions);
+        assert_eq!(
+            dates,
+            vec![
+                ("2026-11-28".to_string(), 2),
+                ("2026-11-24".to_string(), 2),
+                ("2026-11-22".to_string(), 1),
+            ]
+        );
+
+        // 仅按日期筛选
+        let day28: Vec<&str> = sessions
+            .iter()
+            .filter(|s| matches_session_filters(s, "", Some("2026-11-28"), None))
+            .map(|s| s.scenario_name.as_str())
+            .collect();
+        assert_eq!(day28, vec!["Tile Frenzy", "Whisphere Viscose Easier"]);
+
+        // 仅按项目类型筛选
+        let static_runs: Vec<&str> = sessions
+            .iter()
+            .filter(|s| matches_session_filters(s, "", None, Some(ScenarioCategory::Static)))
+            .map(|s| s.scenario_name.as_str())
+            .collect();
+        assert_eq!(static_runs, vec!["Tile Frenzy", "1wall 6targets small"]);
+
+        // 日期 + 项目类型 + 关键词组合筛选
+        let combo: Vec<&str> = sessions
+            .iter()
+            .filter(|s| {
+                matches_session_filters(
+                    s,
+                    "vox",
+                    Some("2026-11-24"),
+                    Some(ScenarioCategory::TargetSwitching),
+                )
+            })
+            .map(|s| s.scenario_name.as_str())
+            .collect();
+        assert_eq!(combo, vec!["StaticSwitchingVox"]);
+
+        // 不匹配组合返回空
+        assert!(sessions
+            .iter()
+            .filter(|s| {
+                matches_session_filters(
+                    s,
+                    "",
+                    Some("2026-11-22"),
+                    Some(ScenarioCategory::Tracking),
+                )
+            })
+            .count()
+            == 0);
+    }
+
+    #[test]
+    fn test_filter_same_scenario_time_scopes_and_custom_range() {
+        const DAY_MS: u64 = 86_400_000;
+        let anchor_ms = 1_795_891_200_000_u64; // 锚点参考时间
+        let mk_entry = |name: &str,
+                        day: &str,
+                        offset_days: u64,
+                        is_synthetic: bool,
+                        is_empty_run: bool| SessionSummaryEntry {
+            path: PathBuf::from(format!("{}_{}_{}.json", name, day, offset_days)),
+            file_name: format!("{}_{}.json", day, offset_days),
+            scenario_name: name.to_string(),
+            scenario_hash: "abc123".to_string(),
+            timestamp_utc: format!("{}T12:00:00Z", day),
+            epoch_ms: anchor_ms.saturating_sub(offset_days * DAY_MS),
+            date_label: format!("{} 12:00", day),
+            date_day: day.to_string(),
+            category: ScenarioCategory::Static,
+            coordinate_system: "view_aligned_target_plane_normalized_uv".to_string(),
+            is_backfill: false,
+            is_synthetic,
+            is_empty_run,
+            official_score: 100.0,
+            accuracy_pct: 90.0,
+            kills_total: 80,
+            avg_ttk_ms: 400.0,
+            on_target_initial_pct: 70.0,
+            overshoot_pct: 15.0,
+            ldlj: -4.0,
+            path_eff_pct: 92.0,
+            modified_epoch_secs: 0,
+            duration_sec: 60.0,
+            cm_per_360: None,
+        };
+
+        let entries = vec![
+            mk_entry("1wall 6targets small", "2026-11-28", 0, false, false),
+            mk_entry("1wall 6targets small (Live Capture)", "2026-11-24", 4, false, false),
+            mk_entry("1wall 6targets small", "2026-11-10", 18, false, false),
+            mk_entry("1wall 6targets small", "2026-08-01", 119, false, false),
+            mk_entry("1wall 6targets small", "2025-05-01", 576, false, false),
+            // 合成局 / 0发空局 / 其他项目必须被剔除
+            mk_entry("1wall 6targets small", "2026-11-28", 0, true, false),
+            mk_entry("1wall 6targets small", "2026-11-28", 0, false, true),
+            mk_entry("Smoothbot Voltaic Easy", "2026-11-28", 0, false, false),
+        ];
+
+        assert_eq!(
+            filter_same_scenario_entries(
+                &entries,
+                "1wall 6targets small",
+                ScenarioTimeScope::Last1Day,
+                anchor_ms,
+                "",
+                "",
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            filter_same_scenario_entries(
+                &entries,
+                "1wall 6targets small",
+                ScenarioTimeScope::Last1Week,
+                anchor_ms,
+                "",
+                "",
+            )
+            .len(),
+            2
+        );
+        assert_eq!(
+            filter_same_scenario_entries(
+                &entries,
+                "1wall 6targets small",
+                ScenarioTimeScope::Last1Month,
+                anchor_ms,
+                "",
+                "",
+            )
+            .len(),
+            3
+        );
+        assert_eq!(
+            filter_same_scenario_entries(
+                &entries,
+                "1wall 6targets small",
+                ScenarioTimeScope::Last1Year,
+                anchor_ms,
+                "",
+                "",
+            )
+            .len(),
+            4
+        );
+        assert_eq!(
+            filter_same_scenario_entries(
+                &entries,
+                "1wall 6targets small",
+                ScenarioTimeScope::AllTime,
+                anchor_ms,
+                "",
+                "",
+            )
+            .len(),
+            5
+        );
+
+        // 自定义区间支持起止日期反写自动交换，以及单边开区间
+        let swapped = filter_same_scenario_entries(
+            &entries,
+            "1wall 6targets small",
+            ScenarioTimeScope::CustomDateRange,
+            anchor_ms,
+            "2026-11-28",
+            "2026-11-10",
+        );
+        assert_eq!(swapped.len(), 3);
+        assert_eq!(swapped[0].date_day, "2026-11-10");
+        assert_eq!(swapped[2].date_day, "2026-11-28");
+
+        let open_start = filter_same_scenario_entries(
+            &entries,
+            "1wall 6targets small",
+            ScenarioTimeScope::CustomDateRange,
+            anchor_ms,
+            "",
+            "2026-11-10",
+        );
+        assert_eq!(open_start.len(), 3);
+    }
+
+    #[test]
+    fn test_aggregate_same_scenario_click_and_tracking_reports() {
+        // 1) 点击类报告 + 离线回填报告：回填报告不得污染 3D 靶面落点与射弹事件
+        let mut r_click_1 = AiCoachSessionReport::default();
+        r_click_1.session_meta.scenario_name = "1wall 6targets small".to_string();
+        r_click_1.session_meta.timestamp_utc = "2026-11-22T18:00:00Z".to_string();
+        r_click_1.session_meta.duration_sec = 60.0;
+        r_click_1.session_meta.integrity_check.perf_file_matched = true;
+        r_click_1.session_meta.integrity_check.official_score = 100.0;
+        r_click_1.session_meta.integrity_check.official_shots_fired = 10;
+        r_click_1.session_meta.integrity_check.official_shots_hit = 9;
+        r_click_1.overall_summary = OverallSummary {
+            accuracy_pct: 90.0,
+            kills_total: 9,
+            avg_ttk_ms: 420.0,
+            median_ttk_ms: 410.0,
+            p90_ttk_ms: 480.0,
+        };
+        r_click_1.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+        r_click_1.accuracy_heatmap.radial_zone_pct.bullseye_0_to_0_33 = 60.0;
+        r_click_1.flick_kinetics.total_flicks_analyzed = 1;
+        r_click_1.shot_events.push(ShotEventRecord {
+            shot_id: 1,
+            t_ms: 1200.0,
+            is_hit: true,
+            u_norm: 0.2,
+            v_norm: -0.1,
+            r_norm: 0.2236,
+            landing_type: "ON_TARGET_INITIAL".to_string(),
+            ..Default::default()
+        });
+
+        let mut r_backfill = AiCoachSessionReport::default();
+        r_backfill.session_meta.scenario_name = "1wall 6targets small".to_string();
+        r_backfill.session_meta.timestamp_utc = "2026-11-23T12:00:00Z".to_string();
+        r_backfill.session_meta.duration_sec = 60.0;
+        r_backfill.session_meta.integrity_check.perf_file_matched = true;
+        r_backfill.session_meta.integrity_check.official_score = 120.0;
+        r_backfill.session_meta.integrity_check.official_shots_fired = 10;
+        r_backfill.session_meta.integrity_check.official_shots_hit = 8;
+        r_backfill.overall_summary.accuracy_pct = 80.0;
+        r_backfill.overall_summary.kills_total = 8;
+        r_backfill.accuracy_heatmap.coordinate_system =
+            "backfilled_rawinput_only_no_3d_target_pos".to_string();
+        r_backfill.accuracy_heatmap.radial_zone_pct.bullseye_0_to_0_33 = 100.0;
+        r_backfill.shot_events.push(ShotEventRecord {
+            shot_id: 1,
+            t_ms: 800.0,
+            is_hit: true,
+            u_norm: 0.0,
+            v_norm: 0.0,
+            r_norm: 0.0,
+            ..Default::default()
+        });
+
+        let click_agg = aggregate_same_scenario_reports(
+            &[r_click_1, r_backfill],
+            "1wall 6targets small",
+        )
+        .expect("点击类聚合应成功");
+        assert_eq!(click_agg.run_count, 2);
+        assert_eq!(click_agg.valid_3d_runs, 1);
+        assert!((click_agg.best_score - 120.0).abs() < 1e-4);
+        assert!((click_agg.min_score - 100.0).abs() < 1e-4);
+        assert!(
+            (click_agg.report.accuracy_heatmap.radial_zone_pct.bullseye_0_to_0_33 - 60.0).abs()
+                < 1e-3,
+            "回填局不应污染 3D 五环靶心率"
+        );
+        assert_eq!(click_agg.report.shot_events.len(), 1);
+
+        // 2) 跟枪类报告：新版 24x24 密度网格 + 旧版带 shot_events 跟枪合并 + 八方向加权
+        let mut t1 = AiCoachSessionReport::default();
+        t1.session_meta.scenario_name = "Smoothbot Voltaic Easy".to_string();
+        t1.session_meta.timestamp_utc = "2026-11-28T10:00:00Z".to_string();
+        t1.session_meta.duration_sec = 60.0;
+        t1.is_beam_tracking_session = true;
+        t1.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+        t1.accuracy_heatmap.tracking_density_grid = Some(TrackingHeatmapGrid {
+            grid_size: 24,
+            extent_r: 2.5,
+            total_samples: 100,
+            in_bounds_samples: 100,
+            cells: vec![1; 24 * 24],
+        });
+        t1.tracking_analysis = TrackingAnalysis {
+            applicable: true,
+            velocity_gain_mean: 1.0,
+            velocity_gain_p25_p75: Some([0.9, 1.1]),
+            reversal_reaction_latency_ms_avg: 180.0,
+            steady_state_rmse_deg: 1.2,
+            time_on_target_pct: 60.0,
+            directional_8way: Some(TrackingDirectional8Way {
+                e: TrackingDirectionalSectorStats {
+                    sample_frames: 50,
+                    duration_sec: 5.0,
+                    time_on_target_pct: 80.0,
+                    velocity_gain_mean: 1.0,
+                    rmse_deg: 1.0,
+                    avg_target_speed_deg_s: 20.0,
+                    lag_pct: 10.0,
+                    lead_pct: 10.0,
+                },
+                ..Default::default()
+            }),
+        };
+
+        let mut t2_legacy = AiCoachSessionReport::default();
+        t2_legacy.session_meta.scenario_name = "Smoothbot Voltaic Easy".to_string();
+        t2_legacy.session_meta.timestamp_utc = "2026-11-24T10:00:00Z".to_string();
+        t2_legacy.session_meta.duration_sec = 60.0;
+        t2_legacy.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+        t2_legacy.tracking_analysis = TrackingAnalysis {
+            applicable: true,
+            velocity_gain_mean: 0.9,
+            velocity_gain_p25_p75: None,
+            reversal_reaction_latency_ms_avg: 200.0,
+            steady_state_rmse_deg: 1.6,
+            time_on_target_pct: 40.0,
+            directional_8way: Some(TrackingDirectional8Way {
+                e: TrackingDirectionalSectorStats {
+                    sample_frames: 50,
+                    duration_sec: 5.0,
+                    time_on_target_pct: 40.0,
+                    velocity_gain_mean: 0.8,
+                    rmse_deg: 2.0,
+                    avg_target_speed_deg_s: 20.0,
+                    lag_pct: 40.0,
+                    lead_pct: 5.0,
+                },
+                ..Default::default()
+            }),
+        };
+        t2_legacy.shot_events.push(ShotEventRecord {
+            shot_id: 1,
+            t_ms: 500.0,
+            is_hit: true,
+            u_norm: 0.0,
+            v_norm: 0.0,
+            r_norm: 0.0,
+            ..Default::default()
+        });
+
+        let track_agg = aggregate_same_scenario_reports(
+            &[t2_legacy, t1],
+            "Smoothbot Voltaic Easy",
+        )
+        .expect("跟枪类聚合应成功");
+        assert!(track_agg.report.is_beam_tracking_session);
+        assert!(track_agg.report.shot_events.is_empty(), "跟枪聚合不保留 tick shot_events");
+        let grid = track_agg
+            .report
+            .accuracy_heatmap
+            .tracking_density_grid
+            .as_ref()
+            .expect("应合并并栅格化 24x24 密度网格");
+        assert_eq!(grid.total_samples, 101);
+        let dir8 = track_agg
+            .report
+            .tracking_analysis
+            .directional_8way
+            .as_ref()
+            .expect("应聚合跟枪八方向数据");
+        assert!((dir8.e.time_on_target_pct - 60.0).abs() < 1e-3);
+        assert!((dir8.e.velocity_gain_mean - 0.9).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_i18n_tr_switches_cleanly() {
+        assert_eq!(tr(UiLang::Zh, "中文标题", "English Title"), "中文标题");
+        assert_eq!(tr(UiLang::En, "中文标题", "English Title"), "English Title");
+        assert_eq!(ScenarioCategory::Tracking.label_i18n(UiLang::Zh), "跟枪");
+        assert_eq!(ScenarioCategory::Tracking.label_i18n(UiLang::En), "Tracking");
+        assert_eq!(ScenarioTimeScope::CurrentRun.label_i18n(UiLang::Zh), "当前对局");
+        assert_eq!(ScenarioTimeScope::CurrentRun.label_i18n(UiLang::En), "Current Run");
+        assert_eq!(ScenarioTimeScope::CustomDateRange.label_i18n(UiLang::En), "Custom");
+        assert_eq!(ShotFilter::HitsOnly.label_i18n(UiLang::En), "Hits");
+    }
+}

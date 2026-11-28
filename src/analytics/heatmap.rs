@@ -1,0 +1,242 @@
+use crate::math::projection_3d::DetectedShot;
+use crate::types::{
+    AccuracyHeatmap, MissDirectionRoseDeg, QuadrantDistributionPct, RadialZonePct, SpreadStd,
+    TrackingHeatmapGrid, UvPoint,
+};
+
+/// 默认靶面停留密度网格尺寸（24×24）与半宽（2.5R，对应 Tab 1 外圈边界）
+pub const DEFAULT_DENSITY_GRID_SIZE: u16 = 24;
+pub const DEFAULT_DENSITY_GRID_EXTENT_R: f32 = 2.5;
+
+/// 将 `(u_norm, v_norm)` 样本序列栅格化为 2D 靶面停留密度网格。
+///
+/// 仅将位于 `[-extent_r, +extent_r]^2` 内的点计入 `cells`，避免远距切靶飞点堆积在网格边缘；
+/// `total_samples` 统计全部有限样本总数，便于 GUI 计算真实停留百分比。
+pub fn build_uv_density_grid<I>(
+    samples: I,
+    grid_size: u16,
+    extent_r: f32,
+) -> Option<TrackingHeatmapGrid>
+where
+    I: IntoIterator<Item = (f32, f32)>,
+{
+    if grid_size == 0 || !extent_r.is_finite() || extent_r <= 0.0 {
+        return None;
+    }
+
+    let n = grid_size as usize;
+    let mut cells = vec![0_u32; n * n];
+    let mut total_samples = 0_u32;
+    let mut in_bounds_samples = 0_u32;
+    let span = 2.0 * extent_r;
+
+    for (u, v) in samples {
+        if !u.is_finite() || !v.is_finite() {
+            continue;
+        }
+        total_samples = total_samples.saturating_add(1);
+        if u.abs() <= extent_r && v.abs() <= extent_r {
+            // row = 0 对应顶部 +extent_r，col = 0 对应左侧 -extent_r
+            let nx = ((u + extent_r) / span).clamp(0.0, 1.0);
+            let ny = ((extent_r - v) / span).clamp(0.0, 1.0);
+            let col = ((nx * n as f32).floor() as usize).min(n - 1);
+            let row = ((ny * n as f32).floor() as usize).min(n - 1);
+            let idx = row * n + col;
+            cells[idx] = cells[idx].saturating_add(1);
+            in_bounds_samples = in_bounds_samples.saturating_add(1);
+        }
+    }
+
+    if total_samples == 0 {
+        return None;
+    }
+
+    Some(TrackingHeatmapGrid {
+        grid_size,
+        extent_r,
+        total_samples,
+        in_bounds_samples,
+        cells,
+    })
+}
+
+/// 基于 3D 靶面归一化投影 (u_norm, v_norm, r_norm) 构建命中热力图与脱靶方向玫瑰图
+pub fn compute_accuracy_heatmap(shots: &[DetectedShot]) -> AccuracyHeatmap {
+    let mut heatmap = AccuracyHeatmap {
+        coordinate_system: "view_aligned_target_plane_normalized_uv".to_string(),
+        ..Default::default()
+    };
+
+    if shots.is_empty() {
+        return heatmap;
+    }
+
+    let n_total = shots.len() as f64;
+    let mut hit_u_sum = 0.0_f64;
+    let mut hit_v_sum = 0.0_f64;
+    let mut hit_count = 0_usize;
+
+    let mut miss_u_sum = 0.0_f64;
+    let mut miss_v_sum = 0.0_f64;
+    let mut miss_count = 0_usize;
+
+    let mut all_u_sum = 0.0_f64;
+    let mut all_v_sum = 0.0_f64;
+
+    let mut q_tr = 0_usize;
+    let mut q_tl = 0_usize;
+    let mut q_bl = 0_usize;
+    let mut q_br = 0_usize;
+
+    let mut z_bull = 0_usize;
+    let mut z_inner = 0_usize;
+    let mut z_outer = 0_usize;
+    let mut z_near = 0_usize;
+    let mut z_far = 0_usize;
+
+    let mut rose_bins = [0_usize; 8];
+
+    for s in shots {
+        let u = s.projection.u_norm as f64;
+        let v = s.projection.v_norm as f64;
+        let r = s.projection.r_norm as f64;
+
+        all_u_sum += u;
+        all_v_sum += v;
+
+        if s.is_hit {
+            hit_u_sum += u;
+            hit_v_sum += v;
+            hit_count += 1;
+        } else {
+            miss_u_sum += u;
+            miss_v_sum += v;
+            miss_count += 1;
+
+            let mut deg = v.atan2(u).to_degrees() % 360.0;
+            if deg < 0.0 {
+                deg += 360.0;
+            }
+            let bin = (((deg + 22.5) / 45.0).floor() as usize) % 8;
+            rose_bins[bin] += 1;
+        }
+
+        // 象限分布
+        if u >= 0.0 && v >= 0.0 {
+            q_tr += 1;
+        } else if u < 0.0 && v >= 0.0 {
+            q_tl += 1;
+        } else if u < 0.0 && v < 0.0 {
+            q_bl += 1;
+        } else {
+            q_br += 1;
+        }
+
+        // 径向环带分布
+        if r < 0.33 {
+            z_bull += 1;
+        } else if r < 0.66 {
+            z_inner += 1;
+        } else if r <= 1.0 {
+            z_outer += 1;
+        } else if r <= 1.5 {
+            z_near += 1;
+        } else {
+            z_far += 1;
+        }
+    }
+
+    if hit_count > 0 {
+        heatmap.hit_centroid = UvPoint {
+            u: (hit_u_sum / hit_count as f64) as f32,
+            v: (hit_v_sum / hit_count as f64) as f32,
+        };
+    }
+
+    if miss_count > 0 {
+        heatmap.miss_centroid = UvPoint {
+            u: (miss_u_sum / miss_count as f64) as f32,
+            v: (miss_v_sum / miss_count as f64) as f32,
+        };
+
+        let mc = miss_count as f64;
+        heatmap.miss_direction_rose_deg = MissDirectionRoseDeg {
+            e_0: (rose_bins[0] as f64 * 100.0 / mc) as f32,
+            ne_45: (rose_bins[1] as f64 * 100.0 / mc) as f32,
+            n_90: (rose_bins[2] as f64 * 100.0 / mc) as f32,
+            nw_135: (rose_bins[3] as f64 * 100.0 / mc) as f32,
+            w_180: (rose_bins[4] as f64 * 100.0 / mc) as f32,
+            sw_225: (rose_bins[5] as f64 * 100.0 / mc) as f32,
+            s_270: (rose_bins[6] as f64 * 100.0 / mc) as f32,
+            se_315: (rose_bins[7] as f64 * 100.0 / mc) as f32,
+        };
+    }
+
+    // 总体散布标准差
+    let mean_u = all_u_sum / n_total;
+    let mean_v = all_v_sum / n_total;
+    let mut var_u = 0.0_f64;
+    let mut var_v = 0.0_f64;
+    for s in shots {
+        let du = s.projection.u_norm as f64 - mean_u;
+        let dv = s.projection.v_norm as f64 - mean_v;
+        var_u += du * du;
+        var_v += dv * dv;
+    }
+    heatmap.spread_std = SpreadStd {
+        u_std: (var_u / n_total).sqrt() as f32,
+        v_std: (var_v / n_total).sqrt() as f32,
+    };
+
+    heatmap.quadrant_distribution_pct = QuadrantDistributionPct {
+        top_right: (q_tr as f64 * 100.0 / n_total) as f32,
+        top_left: (q_tl as f64 * 100.0 / n_total) as f32,
+        bottom_left: (q_bl as f64 * 100.0 / n_total) as f32,
+        bottom_right: (q_br as f64 * 100.0 / n_total) as f32,
+    };
+
+    heatmap.radial_zone_pct = RadialZonePct {
+        bullseye_0_to_0_33: (z_bull as f64 * 100.0 / n_total) as f32,
+        inner_ring_0_33_to_0_66: (z_inner as f64 * 100.0 / n_total) as f32,
+        outer_edge_0_66_to_1_0: (z_outer as f64 * 100.0 / n_total) as f32,
+        near_miss_1_0_to_1_5: (z_near as f64 * 100.0 / n_total) as f32,
+        far_miss_gt_1_5: (z_far as f64 * 100.0 / n_total) as f32,
+    };
+
+    heatmap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_uv_density_grid_mapping_and_bounds() {
+        let samples = vec![
+            (0.0, 0.0),   // 中心点
+            (-2.4, 2.4),  // 左上角 (row = 0, col = 0)
+            (2.4, -2.4),  // 右下角 (row = 23, col = 23)
+            (4.2, 0.0),   // 超出 extent_r，仅计入 total_samples
+            (f32::NAN, 0.0),
+        ];
+        let grid = build_uv_density_grid(
+            samples,
+            DEFAULT_DENSITY_GRID_SIZE,
+            DEFAULT_DENSITY_GRID_EXTENT_R,
+        )
+        .expect("应成功生成 2D 停留密度网格");
+
+        assert_eq!(grid.grid_size, 24);
+        assert_eq!(grid.cells.len(), 24 * 24);
+        assert_eq!(grid.total_samples, 4);
+        assert_eq!(grid.in_bounds_samples, 3);
+        assert_eq!(grid.cells.iter().sum::<u32>(), 3);
+
+        // 左上角 (-2.4, +2.4) -> row=0, col=0
+        assert_eq!(grid.cells[0], 1);
+        // 右下角 (+2.4, -2.4) -> row=23, col=23
+        assert_eq!(grid.cells[23 * 24 + 23], 1);
+        // 原点 (0.0, 0.0) 落入中心格 (row=12, col=12)
+        assert_eq!(grid.cells[12 * 24 + 12], 1);
+    }
+}

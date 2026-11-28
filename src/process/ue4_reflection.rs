@@ -1,0 +1,516 @@
+use crate::process::attach::ProcessHandle;
+use crate::process::scanner::GlobalAddresses;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+// 标准 UE4.26 64 位反射内部结构偏移（已通过二进制反汇编与实机验证）
+pub const UOBJECT_CLASS_OFFSET: u64 = 0x10;
+pub const UOBJECT_NAME_OFFSET: u64 = 0x18;
+pub const UOBJECT_OUTER_OFFSET: u64 = 0x20;
+pub const USTRUCT_SUPER_OFFSET: u64 = 0x40;
+pub const USTRUCT_CHILD_PROPERTIES_OFFSET: u64 = 0x50;
+pub const USTRUCT_PROPERTIES_SIZE_OFFSET: u64 = 0x58;
+
+pub const FFIELD_CLASS_OFFSET: u64 = 0x08;
+pub const FFIELD_NEXT_OFFSET: u64 = 0x20;
+pub const FFIELD_NAME_OFFSET: u64 = 0x28;
+pub const FPROPERTY_ELEMENT_SIZE_OFFSET: u64 = 0x3C;
+pub const FPROPERTY_OFFSET_INTERNAL: u64 = 0x4C;
+
+/// 反射出的单个 UE4 属性字段元数据
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PropertyInfo {
+    pub name: String,
+    pub field_class: String,
+    pub offset: u32,
+    pub element_size: u32,
+}
+
+/// 缓存至 `offsets_cache.json` 的核心偏移注册表
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OffsetRegistry {
+    // UWorld
+    pub uworld_persistent_level: u32,
+    pub uworld_owning_game_instance: u32,
+    pub uworld_game_state: u32,
+    // UGameInstance
+    pub game_instance_local_players: u32,
+    // ULocalPlayer
+    pub local_player_player_controller: u32,
+    // APlayerController
+    pub pc_player_camera_manager: u32,
+    pub pc_acknowledged_pawn: u32,
+    pub pc_control_rotation: u32,
+    // APlayerCameraManager
+    pub pcm_camera_cache_private: u32,
+    pub pcm_pov_location: u32,
+    pub pcm_pov_rotation: u32,
+    pub pcm_pov_fov: u32,
+    // AActor & USceneComponent
+    pub actor_root_component: u32,
+    pub actor_custom_time_dilation: u32,
+    pub scene_relative_location: u32,
+    #[serde(default = "default_scene_relative_scale_3d")]
+    pub scene_relative_scale_3d: u32,
+    pub scene_component_velocity: u32,
+    // UShapeComponent 派生碰撞体几何参数
+    pub capsule_half_height: u32,
+    pub capsule_radius: u32,
+    pub sphere_radius: u32,
+    #[serde(default = "default_box_extent")]
+    pub box_extent: u32,
+    // 动态类属性映射表：ClassName -> (PropertyName -> Offset)
+    pub class_properties: HashMap<String, HashMap<String, u32>>,
+}
+
+fn default_scene_relative_scale_3d() -> u32 {
+    0x134
+}
+
+fn default_box_extent() -> u32 {
+    0x460
+}
+
+pub struct Ue4Reflector {
+    pub globals: GlobalAddresses,
+    fname_cache: HashMap<u32, String>,
+    block_ptrs: Vec<u64>,
+}
+
+impl Ue4Reflector {
+    pub fn new(globals: GlobalAddresses) -> Self {
+        Self {
+            globals,
+            fname_cache: HashMap::with_capacity(4096),
+            block_ptrs: Vec::new(),
+        }
+    }
+
+    fn refresh_fname_blocks(&mut self, proc: &ProcessHandle) {
+        // FNamePool 布局：+0x00 Lock(8), +0x08 CurrentBlock(u32), +0x0C CurrentByteCursor(u32), +0x10 Blocks[8192]
+        let current_block: u32 = proc.read_val(self.globals.gnames_addr + 0x08).unwrap_or(0);
+        let num_blocks = ((current_block as usize) + 1).min(8192);
+        if self.block_ptrs.len() < num_blocks {
+            self.block_ptrs.resize(num_blocks, 0);
+            let bytes_len = num_blocks * 8;
+            let buf_ptr = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.block_ptrs.as_mut_ptr() as *mut u8,
+                    bytes_len,
+                )
+            };
+            let _ = proc.read_bytes(self.globals.gnames_addr + 0x10, buf_ptr);
+        }
+    }
+
+    pub fn resolve_fname(
+        &mut self,
+        proc: &ProcessHandle,
+        comparison_index: u32,
+        number: u32,
+    ) -> String {
+        let base_str = if let Some(cached) = self.fname_cache.get(&comparison_index) {
+            cached.clone()
+        } else {
+            let block = (comparison_index >> 16) as usize;
+            let offset = ((comparison_index & 0xFFFF) as u64) * 2;
+            if block >= self.block_ptrs.len() || self.block_ptrs[block] == 0 {
+                self.refresh_fname_blocks(proc);
+            }
+            let block_ptr = self.block_ptrs.get(block).copied().unwrap_or(0);
+            if block_ptr == 0 {
+                return format!("FName_{}", comparison_index);
+            }
+            let entry_addr = block_ptr + offset;
+            let header: u16 = match proc.read_val(entry_addr) {
+                Some(h) => h,
+                None => return format!("FName_{}", comparison_index),
+            };
+            let len = (header >> 6) as usize;
+            let is_wide = (header & 1) != 0;
+            if len == 0 || len > 1024 {
+                return String::new();
+            }
+            let s = if !is_wide {
+                let mut buf = vec![0u8; len];
+                if proc.read_bytes(entry_addr + 2, &mut buf) {
+                    String::from_utf8_lossy(&buf).into_owned()
+                } else {
+                    String::new()
+                }
+            } else {
+                let mut buf = vec![0u16; len];
+                let byte_slice = unsafe {
+                    std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, len * 2)
+                };
+                if proc.read_bytes(entry_addr + 2, byte_slice) {
+                    String::from_utf16_lossy(&buf)
+                } else {
+                    String::new()
+                }
+            };
+            self.fname_cache.insert(comparison_index, s.clone());
+            s
+        };
+
+        if number > 0 {
+            format!("{}_{}", base_str, number - 1)
+        } else {
+            base_str
+        }
+    }
+
+    pub fn get_object_name(&mut self, proc: &ProcessHandle, obj_addr: u64) -> String {
+        if obj_addr == 0 {
+            return String::new();
+        }
+        let comp_idx: u32 = proc.read_val(obj_addr + UOBJECT_NAME_OFFSET).unwrap_or(0);
+        let num: u32 = proc
+            .read_val(obj_addr + UOBJECT_NAME_OFFSET + 4)
+            .unwrap_or(0);
+        self.resolve_fname(proc, comp_idx, num)
+    }
+
+    pub fn get_class_name(&mut self, proc: &ProcessHandle, obj_addr: u64) -> String {
+        if obj_addr == 0 {
+            return String::new();
+        }
+        let class_ptr: u64 = proc.read_val(obj_addr + UOBJECT_CLASS_OFFSET).unwrap_or(0);
+        self.get_object_name(proc, class_ptr)
+    }
+
+    /// 沿 `UStruct` 继承链（`SuperStruct` 位于 +0x40）遍历并收集全部 `FField` 属性（`ChildProperties` 位于 +0x50）
+    pub fn collect_struct_properties(
+        &mut self,
+        proc: &ProcessHandle,
+        mut ustruct_addr: u64,
+    ) -> Vec<PropertyInfo> {
+        let mut props = Vec::new();
+        let mut depth = 0;
+
+        while ustruct_addr != 0 && depth < 24 {
+            let mut ffield_addr: u64 = proc
+                .read_val(ustruct_addr + USTRUCT_CHILD_PROPERTIES_OFFSET)
+                .unwrap_or(0);
+            let mut field_count = 0;
+
+            while ffield_addr != 0 && field_count < 512 {
+                let name_idx: u32 = proc.read_val(ffield_addr + FFIELD_NAME_OFFSET).unwrap_or(0);
+                let name_num: u32 = proc
+                    .read_val(ffield_addr + FFIELD_NAME_OFFSET + 4)
+                    .unwrap_or(0);
+                let prop_name = self.resolve_fname(proc, name_idx, name_num);
+
+                let ffield_class_ptr: u64 =
+                    proc.read_val(ffield_addr + FFIELD_CLASS_OFFSET).unwrap_or(0);
+                let field_class = if ffield_class_ptr != 0 {
+                    let fc_idx: u32 = proc.read_val(ffield_class_ptr).unwrap_or(0);
+                    self.resolve_fname(proc, fc_idx, 0)
+                } else {
+                    String::new()
+                };
+
+                let offset: i32 = proc
+                    .read_val(ffield_addr + FPROPERTY_OFFSET_INTERNAL)
+                    .unwrap_or(-1);
+                let elem_size: i32 = proc
+                    .read_val(ffield_addr + FPROPERTY_ELEMENT_SIZE_OFFSET)
+                    .unwrap_or(0);
+
+                if !prop_name.is_empty() && offset >= 0 && offset < 0x20000 {
+                    props.push(PropertyInfo {
+                        name: prop_name,
+                        field_class,
+                        offset: offset as u32,
+                        element_size: elem_size.max(0) as u32,
+                    });
+                }
+
+                ffield_addr = proc.read_val(ffield_addr + FFIELD_NEXT_OFFSET).unwrap_or(0);
+                field_count += 1;
+            }
+
+            ustruct_addr = proc
+                .read_val(ustruct_addr + USTRUCT_SUPER_OFFSET)
+                .unwrap_or(0);
+            depth += 1;
+        }
+        props
+    }
+
+    /// 返回给定 `UClass` / `UStruct` 的继承链名称列表（如 `["FPSCharacter_C", "MetaCharacter", "Character", "Pawn", "Actor", "Object"]`）
+    pub fn get_struct_hierarchy(
+        &mut self,
+        proc: &ProcessHandle,
+        mut ustruct_addr: u64,
+    ) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut depth = 0;
+        while ustruct_addr != 0 && depth < 24 {
+            let name = self.get_object_name(proc, ustruct_addr);
+            if name.is_empty() {
+                break;
+            }
+            chain.push(name);
+            ustruct_addr = proc
+                .read_val(ustruct_addr + USTRUCT_SUPER_OFFSET)
+                .unwrap_or(0);
+            depth += 1;
+        }
+        chain
+    }
+
+    /// 返回给定 `UObject` 实例所属 `UClass` 的完整继承链名称列表
+    pub fn get_object_class_hierarchy(
+        &mut self,
+        proc: &ProcessHandle,
+        obj_addr: u64,
+    ) -> Vec<String> {
+        if obj_addr == 0 {
+            return Vec::new();
+        }
+        let class_ptr: u64 = proc.read_val(obj_addr + UOBJECT_CLASS_OFFSET).unwrap_or(0);
+        self.get_struct_hierarchy(proc, class_ptr)
+    }
+
+    /// 遍历 `GUObjectArray` 解析 UE4 核心类与 KovaaK's 业务类属性偏移，构建 `OffsetRegistry`
+    pub fn build_offset_registry(&mut self, proc: &ProcessHandle) -> Result<OffsetRegistry, String> {
+        let objects_ptr: u64 = proc
+            .read_val(self.globals.guobject_objects_addr)
+            .ok_or("Failed to read GUObjectArray.ObjObjects.Objects")?;
+        let num_elements: i32 = proc
+            .read_val(self.globals.guobject_objects_addr + 0x14)
+            .unwrap_or(0);
+
+        if objects_ptr == 0 || num_elements <= 0 {
+            return Err("GUObjectArray is empty or not yet initialized".to_string());
+        }
+
+        // 标准 UE4.26 默认偏移兜底（将在下方被动态反射出的真实值覆盖）
+        let mut reg = OffsetRegistry {
+            uworld_persistent_level: 0x30,
+            uworld_owning_game_instance: 0x180,
+            uworld_game_state: 0x120,
+            game_instance_local_players: 0x38,
+            local_player_player_controller: 0x30,
+            pc_player_camera_manager: 0x2B8,
+            pc_acknowledged_pawn: 0x2A0,
+            pc_control_rotation: 0x288,
+            pcm_camera_cache_private: 0x1AE0,
+            pcm_pov_location: 0x1AE0 + 0x10,
+            pcm_pov_rotation: 0x1AE0 + 0x1C,
+            pcm_pov_fov: 0x1AE0 + 0x28,
+            actor_root_component: 0x130,
+            actor_custom_time_dilation: 0x98,
+            scene_relative_location: 0x11C,
+            scene_relative_scale_3d: 0x134,
+            scene_component_velocity: 0x140,
+            capsule_half_height: 0x460,
+            capsule_radius: 0x464,
+            sphere_radius: 0x460,
+            box_extent: 0x460,
+            class_properties: HashMap::new(),
+        };
+
+        let num_chunks = ((num_elements as usize) + 65535) / 65536;
+        let mut chunk_ptrs = vec![0u64; num_chunks.min(64)];
+        let chunk_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                chunk_ptrs.as_mut_ptr() as *mut u8,
+                chunk_ptrs.len() * 8,
+            )
+        };
+        let _ = proc.read_bytes(objects_ptr, chunk_bytes);
+
+        let target_classes = [
+            "World",
+            "GameInstance",
+            "LocalPlayer",
+            "PlayerController",
+            "PlayerCameraManager",
+            "Actor",
+            "Pawn",
+            "Character",
+            "SceneComponent",
+            "PrimitiveComponent",
+            "ShapeComponent",
+            "CapsuleComponent",
+            "SphereComponent",
+            "BoxComponent",
+            "StaticMeshComponent",
+            "SkeletalMeshComponent",
+            "CameraCacheEntry",
+            "MinimalViewInfo",
+        ];
+
+        let mut camera_cache_offset: Option<u32> = None;
+        let mut pov_in_cache_offset: u32 = 0x10;
+        let mut loc_in_pov: u32 = 0x00;
+        let mut rot_in_pov: u32 = 0x0C;
+        let mut fov_in_pov: u32 = 0x18;
+
+        // 分块批量读取 FUObjectItem（每块 65536 * 24 字节 = 1.5MB）
+        let mut chunk_buf = vec![0u8; 65536 * 24];
+        for (chunk_idx, &chunk_ptr) in chunk_ptrs.iter().enumerate() {
+            if chunk_ptr == 0 {
+                continue;
+            }
+            let items_in_chunk = ((num_elements as usize) - chunk_idx * 65536).min(65536);
+            let read_len = items_in_chunk * 24;
+            if !proc.read_bytes(chunk_ptr, &mut chunk_buf[..read_len]) {
+                continue;
+            }
+
+            for i in 0..items_in_chunk {
+                let obj_addr =
+                    u64::from_le_bytes(chunk_buf[i * 24..i * 24 + 8].try_into().unwrap());
+                if obj_addr == 0 {
+                    continue;
+                }
+                let class_name = self.get_class_name(proc, obj_addr);
+                if class_name != "Class"
+                    && class_name != "ScriptStruct"
+                    && class_name != "BlueprintGeneratedClass"
+                {
+                    continue;
+                }
+                let obj_name = self.get_object_name(proc, obj_addr);
+                let is_target = target_classes.contains(&obj_name.as_str())
+                    || obj_name.contains("Meta")
+                    || obj_name.contains("KovaaK")
+                    || obj_name.contains("FPS")
+                    || obj_name.contains("Bot")
+                    || obj_name.contains("Target")
+                    || obj_name.contains("Character")
+                    || obj_name.contains("Player")
+                    || obj_name.contains("Weapon")
+                    || obj_name.contains("Challenge")
+                    || obj_name.contains("GameState")
+                    || obj_name.contains("BoundingBox")
+                    || obj_name.contains("Hitbox")
+                    || obj_name.contains("Sphere")
+                    || obj_name.contains("Box")
+                    || obj_name.contains("Capsule")
+                    || obj_name.contains("Cylinder");
+
+                if !is_target {
+                    continue;
+                }
+
+                let props = self.collect_struct_properties(proc, obj_addr);
+                let mut map = HashMap::new();
+                for p in &props {
+                    map.entry(p.name.clone()).or_insert(p.offset);
+                }
+
+                match obj_name.as_str() {
+                    "World" => {
+                        if let Some(&o) = map.get("PersistentLevel") {
+                            reg.uworld_persistent_level = o;
+                        }
+                        if let Some(&o) = map.get("OwningGameInstance") {
+                            reg.uworld_owning_game_instance = o;
+                        }
+                        if let Some(&o) = map.get("GameState") {
+                            reg.uworld_game_state = o;
+                        }
+                    }
+                    "GameInstance" => {
+                        if let Some(&o) = map.get("LocalPlayers") {
+                            reg.game_instance_local_players = o;
+                        }
+                    }
+                    "LocalPlayer" => {
+                        if let Some(&o) = map.get("PlayerController") {
+                            reg.local_player_player_controller = o;
+                        }
+                    }
+                    "PlayerController" => {
+                        if let Some(&o) = map.get("PlayerCameraManager") {
+                            reg.pc_player_camera_manager = o;
+                        }
+                        if let Some(&o) = map.get("AcknowledgedPawn") {
+                            reg.pc_acknowledged_pawn = o;
+                        }
+                        if let Some(&o) = map.get("ControlRotation") {
+                            reg.pc_control_rotation = o;
+                        }
+                    }
+                    "PlayerCameraManager" => {
+                        if let Some(&o) = map.get("CameraCachePrivate") {
+                            camera_cache_offset = Some(o);
+                        } else if let Some(&o) = map.get("CameraCache") {
+                            camera_cache_offset = Some(o);
+                        }
+                    }
+                    "CameraCacheEntry" => {
+                        if let Some(&o) = map.get("POV") {
+                            pov_in_cache_offset = o;
+                        }
+                    }
+                    "MinimalViewInfo" => {
+                        if let Some(&o) = map.get("Location") {
+                            loc_in_pov = o;
+                        }
+                        if let Some(&o) = map.get("Rotation") {
+                            rot_in_pov = o;
+                        }
+                        if let Some(&o) = map.get("FOV") {
+                            fov_in_pov = o;
+                        }
+                    }
+                    "Actor" => {
+                        if let Some(&o) = map.get("RootComponent") {
+                            reg.actor_root_component = o;
+                        }
+                        if let Some(&o) = map.get("CustomTimeDilation") {
+                            reg.actor_custom_time_dilation = o;
+                        }
+                    }
+                    "SceneComponent" => {
+                        if let Some(&o) = map.get("RelativeLocation") {
+                            reg.scene_relative_location = o;
+                        }
+                        if let Some(&o) = map.get("RelativeScale3D") {
+                            reg.scene_relative_scale_3d = o;
+                        }
+                        if let Some(&o) = map.get("ComponentVelocity") {
+                            reg.scene_component_velocity = o;
+                        }
+                    }
+                    "CapsuleComponent" => {
+                        if let Some(&o) = map.get("CapsuleHalfHeight") {
+                            reg.capsule_half_height = o;
+                        }
+                        if let Some(&o) = map.get("CapsuleRadius") {
+                            reg.capsule_radius = o;
+                        }
+                    }
+                    "SphereComponent" => {
+                        if let Some(&o) = map.get("SphereRadius") {
+                            reg.sphere_radius = o;
+                        }
+                    }
+                    "BoxComponent" => {
+                        if let Some(&o) = map.get("BoxExtent") {
+                            reg.box_extent = o;
+                        }
+                    }
+                    _ => {}
+                }
+
+                reg.class_properties.insert(obj_name, map);
+            }
+        }
+
+        if let Some(cc) = camera_cache_offset {
+            reg.pcm_camera_cache_private = cc;
+            let pov_base = cc + pov_in_cache_offset;
+            reg.pcm_pov_location = pov_base + loc_in_pov;
+            reg.pcm_pov_rotation = pov_base + rot_in_pov;
+            reg.pcm_pov_fov = pov_base + fov_in_pov;
+        }
+
+        Ok(reg)
+    }
+}

@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+/dist/
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+*.log
+*.zip
+
+# 个人对局数据与本机运行时配置（含本机 DPI / 灵敏度 / 目录，不入库）
+/output/
+telemetry_settings.json
+
+# Agent 本地记忆与临时交付包
+.workbuddy/
+Gemini-UI-上传包/
