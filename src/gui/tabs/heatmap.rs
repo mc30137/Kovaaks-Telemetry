@@ -533,6 +533,26 @@ impl TelemetryTab for HeatmapTab {
     }
 }
 
+/// 计算 Aimlabs 正方形热力球纹理在任意宽高比画布内的 1:1 等比绘制区域、UV 裁剪区与每 1.0R 像素尺度 `r_unit`。
+///
+/// 无论画布在全屏/宽屏下是否被列布局横向拉伸，均保证水平与垂直 UV 像素密度严格一致，
+/// 防止热力球被拉扁为椭圆，并使缩放 `zoom ∈ [0.85, 2.0]` 在全区间内与覆盖层/鼠标坐标严格对齐。
+fn compute_aimlabs_texture_layout(inner: Rect, zoom: f32) -> (Rect, Rect, f32) {
+    let zoom = zoom.clamp(0.85, 2.0);
+    let side = inner.width().min(inner.height()).max(1.0);
+    let full_tex_px = side * zoom;
+    let full_tex_rect = Rect::from_center_size(inner.center(), Vec2::splat(full_tex_px));
+    let draw_rect = full_tex_rect.intersect(inner);
+    let u0 = ((draw_rect.min.x - full_tex_rect.min.x) / full_tex_px).clamp(0.0, 1.0);
+    let v0 = ((draw_rect.min.y - full_tex_rect.min.y) / full_tex_px).clamp(0.0, 1.0);
+    let u1 = ((draw_rect.max.x - full_tex_rect.min.x) / full_tex_px).clamp(0.0, 1.0);
+    let v1 = ((draw_rect.max.y - full_tex_rect.min.y) / full_tex_px).clamp(0.0, 1.0);
+    let uv_rect = Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1));
+    let vis_extent = AIMLABS_EXTENT_R / zoom;
+    let r_unit = (side * 0.5) / vis_extent;
+    (draw_rect, uv_rect, r_unit)
+}
+
 impl HeatmapTab {
     /// 绘制新版 Aimlabs 风格 3D 珠光热力球（支持 GPU UV 无损缩放与悬停/点击交互）
     fn draw_aimlabs_heatmap(
@@ -609,24 +629,21 @@ impl HeatmapTab {
 
         let zoom = self.zoom_level.clamp(0.85, 2.0);
         let vis_extent = AIMLABS_EXTENT_R / zoom;
-        let half_uv = (0.5 / zoom).min(0.5);
-        let uv_rect = Rect::from_min_max(
-            Pos2::new(0.5 - half_uv, 0.5 - half_uv),
-            Pos2::new(0.5 + half_uv, 0.5 + half_uv),
-        );
+        let (draw_rect, uv_rect, r_unit) =
+            compute_aimlabs_texture_layout(rect.shrink(1.0), zoom);
 
         let mut source_mode = AimlabsSourceMode::Empty;
         if let Some((_, mode, tex)) = &self.aimlabs_tex_cache {
             source_mode = *mode;
-            let mut mesh = egui::Mesh::with_texture(tex.id());
-            mesh.add_rect_with_uv(rect.shrink(1.0), uv_rect, Color32::WHITE);
-            painter.add(Shape::mesh(mesh));
+            if draw_rect.is_positive() {
+                let mut mesh = egui::Mesh::with_texture(tex.id());
+                mesh.add_rect_with_uv(draw_rect, uv_rect, Color32::WHITE);
+                painter.add(Shape::mesh(mesh));
+            }
         }
 
         // 外框细描边（放在纹理上层，呈现干净圆角边）
         painter.rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0, palette::BORDER));
-
-        let r_unit = (rect.width() * 0.5) / vis_extent;
 
         // 可选叠加：1σ 散布椭圆与质心标记
         if self.aimlabs_show_sigma && source_mode != AimlabsSourceMode::Empty {
@@ -864,8 +881,8 @@ impl HeatmapTab {
             return;
         }
 
-        // 半径映射：支持用户交互缩放 zoom_level
-        let max_px = avail * 0.45;
+        // 半径映射：支持用户交互缩放 zoom_level，始终以短边为基准防止宽屏/窄屏下比例畸变
+        let max_px = rect.width().min(rect.height()) * 0.45;
         let r_rose_outer = max_px;
         let r_rose_inner = max_px * 0.84;
         let r_outer_miss = max_px * 0.80;
@@ -1551,6 +1568,58 @@ fn build_spatial_diagnosis_text(report: &AiCoachSessionReport, lang: UiLang) -> 
                 "Placement centroid is well-balanced; peak density in {} ({:.1}%).",
                 top_q.0, top_q.1
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_aimlabs_texture_layout_preserves_square_aspect_ratio() {
+        let canvases = [
+            // 全屏宽列拉伸后的非正方形画布
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(660.0, 520.0)),
+            // 标准正方形画布
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0)),
+            // 窄高矩形画布
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 480.0)),
+        ];
+        for inner in canvases {
+            for zoom in [0.85_f32, 1.0, 1.5, 2.0] {
+                let (draw_rect, uv_rect, r_unit) = compute_aimlabs_texture_layout(inner, zoom);
+
+                assert!(
+                    inner.contains_rect(draw_rect),
+                    "draw_rect {:?} 必须完全落在 inner {:?} 内 (zoom={})",
+                    draw_rect,
+                    inner,
+                    zoom
+                );
+                assert!(uv_rect.width() > 0.0 && uv_rect.height() > 0.0);
+
+                // 水平与垂直的屏幕像素 / UV 跨度比必须严格相等（1:1 正圆）
+                let px_per_u = draw_rect.width() / uv_rect.width();
+                let px_per_v = draw_rect.height() / uv_rect.height();
+                assert!(
+                    (px_per_u - px_per_v).abs() < 1e-3,
+                    "非 1:1 等比映射导致椭圆畸变: px_per_u={}, px_per_v={} (inner={:?}, zoom={})",
+                    px_per_u,
+                    px_per_v,
+                    inner,
+                    zoom
+                );
+
+                // 叠加层与鼠标交互使用的 r_unit 必须与纹理每 1.0R 像素跨度一致
+                let expected_full_tex_px = r_unit * 2.0 * AIMLABS_EXTENT_R;
+                assert!(
+                    (px_per_u - expected_full_tex_px).abs() < 1e-3,
+                    "r_unit 与纹理映射尺度不一致: px_per_u={}, expected={}",
+                    px_per_u,
+                    expected_full_tex_px
+                );
+            }
         }
     }
 }
