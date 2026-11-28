@@ -69,23 +69,79 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 }
 
 fn resolve_data_root() -> PathBuf {
-    if Path::new("Cargo.toml").exists() || Path::new("output").exists() {
-        return PathBuf::from(".");
-    }
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            if exe_dir.join("Cargo.toml").exists() || exe_dir.join("output").exists() {
-                return exe_dir.to_path_buf();
-            }
-            if let Some(repo_dir) = exe_dir.parent().and_then(|p| p.parent()) {
-                if repo_dir.join("Cargo.toml").exists() || repo_dir.join("output").exists() {
-                    return repo_dir.to_path_buf();
-                }
-            }
-            return exe_dir.to_path_buf();
+    let exe = std::env::current_exe().ok();
+    resolve_data_root_from(Path::new("."), exe.as_deref())
+}
+
+/// 数据根目录解析（纯函数，便于单测）。
+///
+/// 优先级（防止 `target/release/output` 等残留目录劫持项目根目录，
+/// 否则直接双击 exe 时会把历史会话读写到错误位置）：
+/// 1. exe 位于 `<repo>/target/<profile>/` 且 `<repo>/Cargo.toml` 存在 → `<repo>`；
+/// 2. 工作目录存在 `Cargo.toml` → 工作目录；
+/// 3. exe 同目录存在 `Cargo.toml` 或 `output`（独立分发）→ exe 目录；
+/// 4. 工作目录存在 `output` → 工作目录；
+/// 5. 回退 exe 目录或当前目录。
+fn resolve_data_root_from(cwd: &Path, exe_path: Option<&Path>) -> PathBuf {
+    let exe_dir = exe_path.and_then(|p| p.parent());
+    if let Some(repo_dir) = exe_dir.and_then(|d| d.parent()).and_then(|p| p.parent()) {
+        if repo_dir.join("Cargo.toml").exists() {
+            return repo_dir.to_path_buf();
         }
     }
-    PathBuf::from(".")
+    if cwd.join("Cargo.toml").exists() {
+        return cwd.to_path_buf();
+    }
+    if let Some(d) = exe_dir {
+        if d.join("Cargo.toml").exists() || d.join("output").exists() {
+            return d.to_path_buf();
+        }
+    }
+    if cwd.join("output").exists() {
+        return cwd.to_path_buf();
+    }
+    exe_dir
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "kw_root_{}_{}_{}",
+            tag,
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn test_target_release_output_does_not_hijack_repo_root() {
+        let repo = temp_root("repo");
+        fs::write(repo.join("Cargo.toml"), "").unwrap();
+        let rel = repo.join("target").join("release");
+        fs::create_dir_all(rel.join("output")).unwrap();
+        let exe = rel.join("kovaaks-telemetry.exe");
+        // 工作目录 = target/release 且其下存在残留 output 目录
+        assert_eq!(resolve_data_root_from(&rel, Some(&exe)), repo);
+    }
+
+    #[test]
+    fn test_standalone_distribution_fallbacks() {
+        let dir = temp_root("dist");
+        let exe = dir.join("kovaaks-telemetry.exe");
+        // 无任何标记：回退 exe 目录
+        assert_eq!(resolve_data_root_from(&dir, Some(&exe)), dir);
+        // exe 同目录有 output：使用 exe 目录（工作目录取一个无标记的独立临时目录）
+        fs::create_dir_all(dir.join("output")).unwrap();
+        let other_cwd = temp_root("cwd");
+        assert_eq!(resolve_data_root_from(&other_cwd, Some(&exe)), dir);
+    }
 }
 
 fn sanitize_filename(s: &str) -> String {
