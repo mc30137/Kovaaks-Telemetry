@@ -257,3 +257,122 @@ fn test_sine_wave_tracking_180ms_lag() {
         "应输出 velocity_gain_p25_p75 四分位区间"
     );
 }
+
+/// 单元测试 ④：跟枪靶面停留密度网格 + 按目标瞬时运动方向划分的八方向雷达统计 + JSON 向后兼容
+#[test]
+fn test_tracking_density_grid_and_directional_8way() {
+    let dist_cm = 1000.0_f64;
+    let total_frames = 2000; // 4.0s @ 500Hz：前 2s 目标向东 (E) 移动，后 2s 目标向西 (W) 移动
+    let mut frames = Vec::with_capacity(total_frames);
+
+    // 半段行程：目标从 -15° 匀速向右 (+Yaw, 东向 E) 移动到 +15°，速度 15°/s；
+    // 后半段：目标从 +15° 匀速向左 (-Yaw, 西向 W) 移动回 -15°，速度 15°/s。
+    let omega_deg_s = 15.0_f64;
+    let omega_rad_s = omega_deg_s.to_radians();
+
+    for i in 0..total_frames {
+        let t_ms = (i as f64) * 2.0;
+        let t_s = t_ms * 1e-3;
+        let (yaw_t_deg, dir_sign) = if t_s < 2.0 {
+            (-15.0 + omega_deg_s * t_s, 1.0)
+        } else {
+            (15.0 - omega_deg_s * (t_s - 2.0), -1.0)
+        };
+        let yaw_t_rad = yaw_t_deg.to_radians();
+
+        let pos = [
+            (dist_cm * yaw_t_rad.cos()) as f32,
+            (dist_cm * yaw_t_rad.sin()) as f32,
+            0.0,
+        ];
+        // 切向速度方向与 dir_sign 一致（+1 向东 +Y，-1 向西 -Y）
+        let speed_cm_s = dist_cm * omega_rad_s * dir_sign;
+        let vel = [
+            (-yaw_t_rad.sin() * speed_cm_s) as f32,
+            (yaw_t_rad.cos() * speed_cm_s) as f32,
+            0.0,
+        ];
+
+        // 玩家在东向 (E) 几乎精确跟枪（轻微偏移 0.2°，速度匹配 ~1.0x）；
+        // 在西向 (W) 故意只按 0.55x 速度滞后跟枪且明显脱靶（角度落后超过 2.5°）。
+        let yaw_p_deg = if t_s < 2.0 {
+            yaw_t_deg - 0.1
+        } else {
+            15.0 - (omega_deg_s * 0.55) * (t_s - 2.0) + 3.2
+        };
+
+        let bot = make_bot(404, pos, vel, 30.0); // 目标角半径约 1.72°
+        let mut f = make_frame(t_ms, 0.0, yaw_p_deg as f32, &[bot]);
+        f.lmb_pressed = true;
+        frames.push(f);
+    }
+
+    let report = analyze_session(&frames, None);
+    let trk = &report.tracking_analysis;
+    assert!(trk.applicable);
+
+    // 1. 验证 2D 靶面停留密度网格
+    let grid = report
+        .accuracy_heatmap
+        .tracking_density_grid
+        .as_ref()
+        .expect("跟枪会话应生成 tracking_density_grid");
+    assert_eq!(grid.grid_size, 24);
+    assert_eq!(grid.cells.len(), 24 * 24);
+    assert!(grid.in_bounds_samples > 0);
+    assert_eq!(grid.cells.iter().sum::<u32>(), grid.in_bounds_samples);
+
+    // 2. 验证目标运动八方向动力学统计
+    let d8 = trk
+        .directional_8way
+        .as_ref()
+        .expect("跟枪会话应生成 directional_8way");
+    assert!(d8.e.sample_frames > 500, "东向 (E) 应有充足跟靶帧");
+    assert!(d8.w.sample_frames > 500, "西向 (W) 应有充足跟靶帧");
+    assert_eq!(d8.n.sample_frames, 0, "纯水平运动下北向 (N) 应为 0 帧");
+
+    assert!(
+        d8.e.time_on_target_pct > d8.w.time_on_target_pct + 40.0,
+        "东向在靶率 ({:.1}%) 应显著高于西向 ({:.1}%)",
+        d8.e.time_on_target_pct,
+        d8.w.time_on_target_pct
+    );
+    assert!(
+        (d8.e.velocity_gain_mean - 1.0).abs() < 0.15,
+        "东向速度增益应接近 1.0，实际 {:.3}",
+        d8.e.velocity_gain_mean
+    );
+    assert!(
+        d8.w.velocity_gain_mean < 0.75 && d8.w.lag_pct > 70.0,
+        "西向应显式表现为滞后 (gain={:.3}, lag_pct={:.1}%)",
+        d8.w.velocity_gain_mean,
+        d8.w.lag_pct
+    );
+    assert!(
+        d8.w.rmse_deg > d8.e.rmse_deg + 1.0,
+        "西向 RMSE ({:.2}°) 应高于东向 ({:.2}°)",
+        d8.w.rmse_deg,
+        d8.e.rmse_deg
+    );
+
+    // 3. 验证 JSON 往返与旧版 JSON（无两项新字段）兼容反序列化
+    let json = serde_json::to_string(&report).expect("应能序列化包含新字段的报告");
+    let parsed: kovaaks_telemetry::AiCoachSessionReport =
+        serde_json::from_str(&json).expect("应能反序列化包含新字段的报告");
+    assert!(parsed.accuracy_heatmap.tracking_density_grid.is_some());
+    assert!(parsed.tracking_analysis.directional_8way.is_some());
+
+    let mut raw_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+    raw_val["accuracy_heatmap"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tracking_density_grid");
+    raw_val["tracking_analysis"]
+        .as_object_mut()
+        .unwrap()
+        .remove("directional_8way");
+    let legacy: kovaaks_telemetry::AiCoachSessionReport =
+        serde_json::from_value(raw_val).expect("旧版缺少两项字段的 JSON 必须可无损反序列化");
+    assert!(legacy.accuracy_heatmap.tracking_density_grid.is_none());
+    assert!(legacy.tracking_analysis.directional_8way.is_none());
+}

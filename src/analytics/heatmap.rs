@@ -1,8 +1,64 @@
 use crate::math::projection_3d::DetectedShot;
 use crate::types::{
     AccuracyHeatmap, MissDirectionRoseDeg, QuadrantDistributionPct, RadialZonePct, SpreadStd,
-    UvPoint,
+    TrackingHeatmapGrid, UvPoint,
 };
+
+/// 默认靶面停留密度网格尺寸（24×24）与半宽（2.5R，对应 Tab 1 外圈边界）
+pub const DEFAULT_DENSITY_GRID_SIZE: u16 = 24;
+pub const DEFAULT_DENSITY_GRID_EXTENT_R: f32 = 2.5;
+
+/// 将 `(u_norm, v_norm)` 样本序列栅格化为 2D 靶面停留密度网格。
+///
+/// 仅将位于 `[-extent_r, +extent_r]^2` 内的点计入 `cells`，避免远距切靶飞点堆积在网格边缘；
+/// `total_samples` 统计全部有限样本总数，便于 GUI 计算真实停留百分比。
+pub fn build_uv_density_grid<I>(
+    samples: I,
+    grid_size: u16,
+    extent_r: f32,
+) -> Option<TrackingHeatmapGrid>
+where
+    I: IntoIterator<Item = (f32, f32)>,
+{
+    if grid_size == 0 || !extent_r.is_finite() || extent_r <= 0.0 {
+        return None;
+    }
+
+    let n = grid_size as usize;
+    let mut cells = vec![0_u32; n * n];
+    let mut total_samples = 0_u32;
+    let mut in_bounds_samples = 0_u32;
+    let span = 2.0 * extent_r;
+
+    for (u, v) in samples {
+        if !u.is_finite() || !v.is_finite() {
+            continue;
+        }
+        total_samples = total_samples.saturating_add(1);
+        if u.abs() <= extent_r && v.abs() <= extent_r {
+            // row = 0 对应顶部 +extent_r，col = 0 对应左侧 -extent_r
+            let nx = ((u + extent_r) / span).clamp(0.0, 1.0);
+            let ny = ((extent_r - v) / span).clamp(0.0, 1.0);
+            let col = ((nx * n as f32).floor() as usize).min(n - 1);
+            let row = ((ny * n as f32).floor() as usize).min(n - 1);
+            let idx = row * n + col;
+            cells[idx] = cells[idx].saturating_add(1);
+            in_bounds_samples = in_bounds_samples.saturating_add(1);
+        }
+    }
+
+    if total_samples == 0 {
+        return None;
+    }
+
+    Some(TrackingHeatmapGrid {
+        grid_size,
+        extent_r,
+        total_samples,
+        in_bounds_samples,
+        cells,
+    })
+}
 
 /// 基于 3D 靶面归一化投影 (u_norm, v_norm, r_norm) 构建命中热力图与脱靶方向玫瑰图
 pub fn compute_accuracy_heatmap(shots: &[DetectedShot]) -> AccuracyHeatmap {
@@ -148,4 +204,39 @@ pub fn compute_accuracy_heatmap(shots: &[DetectedShot]) -> AccuracyHeatmap {
     };
 
     heatmap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_uv_density_grid_mapping_and_bounds() {
+        let samples = vec![
+            (0.0, 0.0),   // 中心点
+            (-2.4, 2.4),  // 左上角 (row = 0, col = 0)
+            (2.4, -2.4),  // 右下角 (row = 23, col = 23)
+            (4.2, 0.0),   // 超出 extent_r，仅计入 total_samples
+            (f32::NAN, 0.0),
+        ];
+        let grid = build_uv_density_grid(
+            samples,
+            DEFAULT_DENSITY_GRID_SIZE,
+            DEFAULT_DENSITY_GRID_EXTENT_R,
+        )
+        .expect("应成功生成 2D 停留密度网格");
+
+        assert_eq!(grid.grid_size, 24);
+        assert_eq!(grid.cells.len(), 24 * 24);
+        assert_eq!(grid.total_samples, 4);
+        assert_eq!(grid.in_bounds_samples, 3);
+        assert_eq!(grid.cells.iter().sum::<u32>(), 3);
+
+        // 左上角 (-2.4, +2.4) -> row=0, col=0
+        assert_eq!(grid.cells[0], 1);
+        // 右下角 (+2.4, -2.4) -> row=23, col=23
+        assert_eq!(grid.cells[23 * 24 + 23], 1);
+        // 原点 (0.0, 0.0) 落入中心格 (row=12, col=12)
+        assert_eq!(grid.cells[12 * 24 + 12], 1);
+    }
 }

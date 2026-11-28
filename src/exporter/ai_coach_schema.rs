@@ -1,12 +1,15 @@
 use crate::analytics::{
     flick_analyzer::analyze_flicks,
-    heatmap::compute_accuracy_heatmap,
+    heatmap::{
+        build_uv_density_grid, compute_accuracy_heatmap, DEFAULT_DENSITY_GRID_EXTENT_R,
+        DEFAULT_DENSITY_GRID_SIZE,
+    },
     reaction_analyzer::{
         compute_beam_fatigue_segments, compute_fatigue_segments, compute_reaction_funnel,
     },
     smoothness_analyzer::analyze_smoothness,
     switching_analyzer::{analyze_target_switching, detect_kills},
-    tracking_analyzer::analyze_tracking,
+    tracking_analyzer::analyze_tracking_with_heatmap,
 };
 use crate::math::{kinematics::compute_kinematics, projection_3d::detect_and_project_shots};
 use crate::types::{
@@ -284,9 +287,26 @@ pub fn analyze_session(
         (event_fired, event_hit)
     };
 
-    // 命中热力图保持批采样投影口径与 coordinate_system 不变；跟靶分析保持逐帧算法不变
-    let accuracy_heatmap = compute_accuracy_heatmap(&detected_shots);
-    let tracking_analysis = analyze_tracking(frames, &kin);
+    // 命中热力图保持批采样投影口径与 coordinate_system 不变；跟靶分析同步生成八方向与 2D 停留密度网格
+    let mut accuracy_heatmap = compute_accuracy_heatmap(&detected_shots);
+    let (tracking_analysis, tracking_density_grid) = analyze_tracking_with_heatmap(frames, &kin);
+    if tracking_analysis.applicable && tracking_density_grid.is_some() {
+        accuracy_heatmap.tracking_density_grid = tracking_density_grid;
+    } else if is_beam_tracking_session && !detected_shots.is_empty() {
+        // 光束转火（如 StaticSwitchingVox）无持续 >300ms 跟靶段，但批采样射线仍可生成靶面停留密度网格
+        accuracy_heatmap.tracking_density_grid = build_uv_density_grid(
+            detected_shots
+                .iter()
+                .map(|s| (s.projection.u_norm, s.projection.v_norm)),
+            DEFAULT_DENSITY_GRID_SIZE,
+            DEFAULT_DENSITY_GRID_EXTENT_R,
+        );
+    }
+    if accuracy_heatmap.tracking_density_grid.is_some()
+        && accuracy_heatmap.coordinate_system.is_empty()
+    {
+        accuracy_heatmap.coordinate_system = "view_aligned_target_plane_normalized_uv".to_string();
+    }
 
     let (
         flick_kinetics,
@@ -1367,5 +1387,53 @@ mod tests {
         );
         assert_eq!(report.overall_summary.median_ttk_ms, 0.0);
         assert_eq!(report.overall_summary.p90_ttk_ms, 0.0);
+    }
+
+    /// 验证光束转火会话（`is_beam_tracking_session == true && !tracking_analysis.applicable`）
+    /// 即使 `shot_events` 被整体抑制，仍会产出 2D 靶面停留密度网格供 Tab 1 展示。
+    #[test]
+    fn test_beam_switching_generates_density_grid_even_without_tracking_applicable() {
+        let mut frames = Vec::with_capacity(80);
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+        for i in 0..80 {
+            if i >= 10 && i % 5 == 0 {
+                fired += 1;
+                hit += 1;
+            }
+            // 静止目标，因此 tracking_analysis.applicable == false
+            let bot = BotSnapshot {
+                actor_id: 7777,
+                pos: [1000.0, 0.0, 0.0],
+                vel: [0.0, 0.0, 0.0],
+                radius: 40.0,
+                half_height: 40.0,
+                health: 100.0,
+                max_health: 100.0,
+            };
+            let mut f = make_frame(i as f64 * 2.0, 0.0, fired, hit, bot);
+            f.lmb_pressed = i >= 10;
+            // 触发高频连续光束签名（>= 30 次增量，中位间隔 10ms <= 25ms）
+            if i >= 10 {
+                fired += 1;
+                hit += 1;
+                f.shots_fired_total = fired;
+                f.shots_hit_total = hit;
+            }
+            frames.push(f);
+        }
+
+        let report = analyze_session(&frames, None);
+        assert!(report.is_beam_tracking_session);
+        assert!(!report.tracking_analysis.applicable);
+        assert!(report.shot_events.is_empty());
+        let grid = report
+            .accuracy_heatmap
+            .tracking_density_grid
+            .as_ref()
+            .expect("光束转火会话也应产出 tracking_density_grid");
+        assert_eq!(grid.grid_size, 24);
+        assert!(grid.in_bounds_samples > 0);
+        assert_eq!(grid.cells.iter().sum::<u32>(), grid.in_bounds_samples);
     }
 }

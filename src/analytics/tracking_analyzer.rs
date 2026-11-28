@@ -1,14 +1,22 @@
+use crate::analytics::heatmap::{
+    build_uv_density_grid, DEFAULT_DENSITY_GRID_EXTENT_R, DEFAULT_DENSITY_GRID_SIZE,
+};
 use crate::math::kinematics::KinematicsSeries;
 use crate::math::projection_3d::{
     active_bots, project_aim_onto_bot, sightline_angle_deg, target_pitch_yaw_deg, to_f64_3,
     vec3_dot, vec3_norm, wrap_angle_deg, ViewAlignedPlane,
 };
-use crate::types::{BotSnapshot, TrackingAnalysis, WorldFrameSnapshot};
+use crate::types::{
+    BotSnapshot, TrackingAnalysis, TrackingDirectional8Way, TrackingDirectionalSectorStats,
+    TrackingHeatmapGrid, WorldFrameSnapshot,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct TrackedSample {
     t_ms: f64,
     actor_id: u64,
+    u_norm: f32,
+    v_norm: f32,
     target_vx_deg_s: f64,
     target_vy_deg_s: f64,
     player_vx_deg_s: f64,
@@ -152,13 +160,13 @@ fn compute_reversal_latencies_ms(samples: &[TrackedSample]) -> Vec<f64> {
     latencies
 }
 
-/// 跟靶分析：速度增益、变向反应延迟、稳态 RMSE 与在靶时间占比
-pub fn analyze_tracking(
+/// 跟靶分析（同时产出 2D 靶面停留密度网格）：速度增益、变向反应延迟、稳态 RMSE、在靶率与八方向各向异性
+pub fn analyze_tracking_with_heatmap(
     frames: &[WorldFrameSnapshot],
     kin: &KinematicsSeries,
-) -> TrackingAnalysis {
+) -> (TrackingAnalysis, Option<TrackingHeatmapGrid>) {
     if frames.len() < 10 {
-        return TrackingAnalysis::default();
+        return (TrackingAnalysis::default(), None);
     }
 
     let mut samples: Vec<TrackedSample> = Vec::with_capacity(frames.len());
@@ -235,6 +243,8 @@ pub fn analyze_tracking(
         samples.push(TrackedSample {
             t_ms: frames[i].timestamp_ms,
             actor_id: bot.actor_id,
+            u_norm: proj.u_norm,
+            v_norm: proj.v_norm,
             target_vx_deg_s: target_vx,
             target_vy_deg_s: target_vy,
             player_vx_deg_s: kin.yaw_eff_vel_deg_s[i],
@@ -248,10 +258,13 @@ pub fn analyze_tracking(
     let moving_duration_ms = (moving_bot_frames as f64) * kin.dt_sec * 1000.0;
     let applicable = moving_duration_ms >= 300.0 && samples.len() >= 50;
     if !applicable {
-        return TrackingAnalysis {
-            applicable: false,
-            ..Default::default()
-        };
+        return (
+            TrackingAnalysis {
+                applicable: false,
+                ..Default::default()
+            },
+            None,
+        );
     }
 
     // 1. 变向反应延迟
@@ -300,12 +313,135 @@ pub fn analyze_tracking(
     let on_target_cnt = samples.iter().filter(|s| s.on_target).count();
     let time_on_target_pct = (on_target_cnt as f64 * 100.0 / n) as f32;
 
-    TrackingAnalysis {
-        applicable: true,
-        velocity_gain_mean,
-        velocity_gain_p25_p75,
-        reversal_reaction_latency_ms_avg,
-        steady_state_rmse_deg,
-        time_on_target_pct,
+    // 4. 按目标瞬时屏幕运动方向划分八方向跟靶动力学，并构建 2D 靶面停留密度网格
+    let directional_8way = Some(compute_tracking_directional_8way(
+        &samples,
+        kin.dt_sec,
+        vel_thresh,
+    ));
+    let density_grid = build_uv_density_grid(
+        samples.iter().map(|s| (s.u_norm, s.v_norm)),
+        DEFAULT_DENSITY_GRID_SIZE,
+        DEFAULT_DENSITY_GRID_EXTENT_R,
+    );
+
+    (
+        TrackingAnalysis {
+            applicable: true,
+            velocity_gain_mean,
+            velocity_gain_p25_p75,
+            reversal_reaction_latency_ms_avg,
+            steady_state_rmse_deg,
+            time_on_target_pct,
+            directional_8way,
+        },
+        density_grid,
+    )
+}
+
+/// 兼容既有签名：只返回 `TrackingAnalysis`（内部复用 [`analyze_tracking_with_heatmap`]）
+pub fn analyze_tracking(
+    frames: &[WorldFrameSnapshot],
+    kin: &KinematicsSeries,
+) -> TrackingAnalysis {
+    analyze_tracking_with_heatmap(frames, kin).0
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TrackingSectorAcc {
+    frames: u32,
+    on_target_frames: u32,
+    err_sq_sum: f64,
+    target_speed_sum: f64,
+    gain_count: u32,
+    gain_sum: f64,
+    lag_count: u32,
+    lead_count: u32,
+}
+
+impl TrackingSectorAcc {
+    fn finalize(self, dt_sec: f64) -> TrackingDirectionalSectorStats {
+        if self.frames == 0 {
+            return TrackingDirectionalSectorStats::default();
+        }
+        let nf = self.frames as f64;
+        let (velocity_gain_mean, lag_pct, lead_pct) = if self.gain_count > 0 {
+            let ng = self.gain_count as f64;
+            (
+                (self.gain_sum / ng) as f32,
+                (self.lag_count as f64 * 100.0 / ng) as f32,
+                (self.lead_count as f64 * 100.0 / ng) as f32,
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        TrackingDirectionalSectorStats {
+            sample_frames: self.frames,
+            duration_sec: (nf * dt_sec) as f32,
+            time_on_target_pct: (self.on_target_frames as f64 * 100.0 / nf) as f32,
+            velocity_gain_mean,
+            rmse_deg: (self.err_sq_sum / nf).sqrt() as f32,
+            avg_target_speed_deg_s: (self.target_speed_sum / nf) as f32,
+            lag_pct,
+            lead_pct,
+        }
+    }
+}
+
+/// 按目标在屏幕切平面上的瞬时运动方向（E/NE/N/NW/W/SW/S/SE）统计跟枪各向异性
+fn compute_tracking_directional_8way(
+    samples: &[TrackedSample],
+    dt_sec: f64,
+    vel_thresh: f64,
+) -> TrackingDirectional8Way {
+    let mut acc = [TrackingSectorAcc::default(); 8];
+
+    for s in samples {
+        let vt_sq =
+            s.target_vx_deg_s * s.target_vx_deg_s + s.target_vy_deg_s * s.target_vy_deg_s;
+        let vt_mag = vt_sq.sqrt();
+        // 排除目标静止停顿帧，仅在有明确移动方向时划分扇区
+        if vt_mag < 3.0 {
+            continue;
+        }
+
+        let mut deg = s.target_vy_deg_s.atan2(s.target_vx_deg_s).to_degrees();
+        if deg < 0.0 {
+            deg += 360.0;
+        }
+        let idx = (((deg + 22.5) / 45.0).floor() as usize) % 8;
+        let slot = &mut acc[idx];
+        slot.frames = slot.frames.saturating_add(1);
+        if s.on_target {
+            slot.on_target_frames = slot.on_target_frames.saturating_add(1);
+        }
+        slot.err_sq_sum += s.ang_err_deg * s.ang_err_deg;
+        slot.target_speed_sum += vt_mag;
+
+        if vt_mag >= vel_thresh {
+            let dot =
+                s.player_vx_deg_s * s.target_vx_deg_s + s.player_vy_deg_s * s.target_vy_deg_s;
+            if dot > 0.0 {
+                let g = (dot / vt_sq).clamp(0.0, 3.0);
+                slot.gain_count = slot.gain_count.saturating_add(1);
+                slot.gain_sum += g;
+                if g < 0.85 {
+                    slot.lag_count = slot.lag_count.saturating_add(1);
+                } else if g > 1.15 {
+                    slot.lead_count = slot.lead_count.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    TrackingDirectional8Way {
+        e: acc[0].finalize(dt_sec),
+        ne: acc[1].finalize(dt_sec),
+        n: acc[2].finalize(dt_sec),
+        nw: acc[3].finalize(dt_sec),
+        w: acc[4].finalize(dt_sec),
+        sw: acc[5].finalize(dt_sec),
+        s: acc[6].finalize(dt_sec),
+        se: acc[7].finalize(dt_sec),
     }
 }

@@ -152,6 +152,23 @@ pub struct MissDirectionRoseDeg {
     pub se_315: f32,
 }
 
+/// 连续跟枪 / 光束会话的 2D 靶面停留密度网格（归一化视图切平面 `(u_norm, v_norm)`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackingHeatmapGrid {
+    /// 网格边长（默认 24，对应 `24 × 24 = 576` 格）
+    pub grid_size: u16,
+    /// 网格覆盖半宽（归一化靶半径倍率，默认 2.5，对应 `u, v ∈ [-2.5, +2.5]`）
+    pub extent_r: f32,
+    /// 纳入统计的总有效采样帧/事件数（用于计算每格停留占比 %）
+    pub total_samples: u32,
+    /// 落入 `[-extent_r, +extent_r]^2` 网格内的有效样本数
+    pub in_bounds_samples: u32,
+    /// 行优先计数数组（长度 `grid_size * grid_size`）：
+    /// `row = 0` 对应顶部 `+extent_r`，`row = grid_size - 1` 对应底部 `-extent_r`；
+    /// `col = 0` 对应左侧 `-extent_r`，`col = grid_size - 1` 对应右侧 `+extent_r`。
+    pub cells: Vec<u32>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AccuracyHeatmap {
     pub coordinate_system: String,
@@ -161,6 +178,9 @@ pub struct AccuracyHeatmap {
     pub quadrant_distribution_pct: QuadrantDistributionPct,
     pub radial_zone_pct: RadialZonePct,
     pub miss_direction_rose_deg: MissDirectionRoseDeg,
+    /// 连续跟枪 / 光束会话的 2D 靶面停留密度网格（旧 JSON 缺失时反序列化为 `None`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking_density_grid: Option<TrackingHeatmapGrid>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -190,6 +210,48 @@ pub struct ReactionTimeFunnelMs {
     pub total_ttfs_avg: f32,
 }
 
+/// 跟枪八方向（按目标瞬时屏幕运动方向划分）单扇区动力学统计
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct TrackingDirectionalSectorStats {
+    /// 落入该目标运动方向扇区的有效跟靶帧数（目标角速度 >= 3°/s）
+    pub sample_frames: u32,
+    /// 该扇区累计有效跟靶时长（秒）
+    pub duration_sec: f32,
+    /// 在靶率 On-Target（%，`r_norm <= 1.0` 帧占比）
+    pub time_on_target_pct: f32,
+    /// 稳态同向速度增益均值 Velocity Gain（1.0 = 同步，<1.0 滞后，>1.0 超前）
+    pub velocity_gain_mean: f32,
+    /// 稳态角度误差 RMSE（度，越低越稳）
+    pub rmse_deg: f32,
+    /// 目标在该方向运动时的平均角速度（°/s）
+    pub avg_target_speed_deg_s: f32,
+    /// 滞后占比（%，稳态速度增益 < 0.85 的帧占比）
+    pub lag_pct: f32,
+    /// 超前占比（%，稳态速度增益 > 1.15 的帧占比）
+    pub lead_pct: f32,
+}
+
+/// 跟枪八方向极坐标各向异性统计（按目标瞬时运动方向 E/NE/N/NW/W/SW/S/SE 划分）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackingDirectional8Way {
+    #[serde(rename = "E")]
+    pub e: TrackingDirectionalSectorStats,
+    #[serde(rename = "NE")]
+    pub ne: TrackingDirectionalSectorStats,
+    #[serde(rename = "N")]
+    pub n: TrackingDirectionalSectorStats,
+    #[serde(rename = "NW")]
+    pub nw: TrackingDirectionalSectorStats,
+    #[serde(rename = "W")]
+    pub w: TrackingDirectionalSectorStats,
+    #[serde(rename = "SW")]
+    pub sw: TrackingDirectionalSectorStats,
+    #[serde(rename = "S")]
+    pub s: TrackingDirectionalSectorStats,
+    #[serde(rename = "SE")]
+    pub se: TrackingDirectionalSectorStats,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrackingAnalysis {
     pub applicable: bool,
@@ -198,6 +260,9 @@ pub struct TrackingAnalysis {
     pub reversal_reaction_latency_ms_avg: f32,
     pub steady_state_rmse_deg: f32,
     pub time_on_target_pct: f32,
+    /// 按目标瞬时运动方向划分的八方向跟枪动力学统计（旧 JSON 缺失时反序列化为 `None`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directional_8way: Option<TrackingDirectional8Way>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
