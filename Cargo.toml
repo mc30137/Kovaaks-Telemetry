@@ -3,6 +3,11 @@ name = "kovaaks-telemetry"
 version = "1.0.0"
 edition = "2021"
 default-run = "kovaaks-telemetry"
+description = "KovaaK's 只读内存遥测与瞄准生物力学桌面分析工具（500Hz 采样 + 3D 靶面投影 + AI Coach 数据导出）"
+license = "MIT"
+repository = "https://github.com/mc30137/Kovaaks-Telemetry"
+keywords = ["kovaaks", "aim-trainer", "telemetry", "ue4", "egui"]
+categories = ["games", "visualization"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
