@@ -1,7 +1,10 @@
 # KovaaK's Route 3 遥测与 AI Coach 引擎 —— 项目交接与多 Agent 协同开发规范（`AGENTS.md`）
 
-> **跨 Harness / 多 Agent 协同入口文档**（同步镜像保存于 [docs/multi_agent_handoff.md](docs/multi_agent_handoff.md)）。
-> 完整系统架构与原始算法规格书请见：[docs/kovaaks_route3_ai_coach_telemetry_spec.md](docs/kovaaks_route3_ai_coach_telemetry_spec.md)。
+> **跨 Harness / 多 Agent 协同入口文档**：本文件即唯一交接入口，原 `docs/multi_agent_handoff.md` 镜像与
+> `docs/kovaaks_route3_ai_coach_telemetry_spec.md` 规格书已从工作区移除，**不要再假设它们存在**。
+> 现存配套文档：[docs/task_package_I_data_pipeline.md](docs/task_package_I_data_pipeline.md)（数据管线任务包）、
+> [docs/open_source_release_checklist.md](docs/open_source_release_checklist.md)（开源发布前脱敏与瘦身清单）。
+> 开源发布前须按后者处理本文件中的本机路径与用户名。
 
 ---
 
@@ -157,7 +160,7 @@ cargo test --test synthetic_replay_test
 6. ~~**全局 KPI 横幅光束口径 & E 权威字段接入**~~ → **已由任务包 F2 解决**，见 2.5。
 7. ~~**废局孤儿导致的 `.perf` 与帧窗错位、计数器单帧抖动切分**~~ → **已由任务包 H 解决**，见 2.7。
 
-- **当前主分支总门禁基线（`main`，已合入 E / F / F2 / H）**：
+- **第二阶段封板时的门禁基线（历史留档，当前值见 2.8）**：
   - `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector` 零警告；
   - `cargo test` **`58 passed; 0 failed`**（37 单元 + 4 对账集成 `perf_reconcile_test` + 14 帧窗配对 `stash_pairing_test` + 3 合成轨迹 `synthetic_replay_test`）；
   - 外部 `AI Coach`：`py -m py_compile ac_brief.py recorder.py` 退出码 `0`，`--sync-memory` 实测聚合 52 局有效 3D 会话并输出双表与新列。
@@ -227,16 +230,79 @@ cargo test --test synthetic_replay_test
   - 新增 `CounterDropGuard` 状态机（`RESET_CONFIRM_MS = 30ms` 确认窗口）抑制单帧误读抖动导致的短窗截断；
   - **验收补修（`c10828a`）**：抽离 `split_frames_at_reset` 严格使用 `f.timestamp_ms < reset_t_ms`（避免把归零帧划入上一回合末尾导致 `span_shots == 0`），并在确认窗内 `.perf` 提前直接排空 `ring` 时同步按 `pending_reset_t_ms()` 拆分；新增 `tests/stash_pairing_test.rs` 共 **14 项**测试。
 
+### 2.8 第三阶段：一级页面体系 + 概览页训练统计改造（2026-11-28，当前基线）
+
+> 本节描述**当前工作区的真实 GUI 结构**，与 2.2 / 2.5 中「7-Tab 单页应用」「`app.rs` 约 1070 行壳层」的旧描述冲突时，**以本节为准**。
+
+#### 2.8.1 一级页面体系（`PrimaryNavPage`）
+最左侧 164px 导航栏分派 4 个一级页面 + 1 个模态；**7-Tab 原始遥测看板现在只属于「历史记录」页**：
+
+| 一级页面 | 入口 | 职责 |
+| :--- | :--- | :--- |
+| `Overview` | `pages.rs::render_overview_page` | Bento 图表仪表盘（本节 2.8.3） |
+| `Rating` | `pages.rs::render_rating_page` | 应用内六维雷达 / 分项评分 / 手部紧张度 |
+| `History` | `app.rs` + `tabs/*` | 左侧对局边栏 + 右侧 7-Tab 3D 遥测看板 |
+| `Settings` | `app.rs::render_settings_page` + `settings.rs` | 数据目录 / AI Coach 工作区 / 启动方式 / 硬件档案 |
+| AI 教练模态 | `coach_export.rs` | 导出不含应用内评分的 JSON 给外部 AI Coach |
+
+新增支撑模块（均为本轮之前已存在于工作区、本次一并提交）：
+`i18n.rs`（`UiLang` + `tr`）、`settings.rs`（`AppSettings` 持久化）、`local_insights.rs`（应用内评分）、
+`html_report.rs`（离线战报）、`aimlabs_heatmap.rs`、`coach_export.rs`、`collector/sensitivity.rs`。
+
+- **i18n 参数顺序陷阱**：本仓库 `tr(lang, 中文, English)` —— **中文在前**。外部 Gemini 重构包里的 `theme.rs` 用的是相反顺序，直接套用会中英倒置。
+- **应用内评分红线**：评分只允许出现在前端渲染与离线 HTML，**禁止写入任何导出给 AI Coach 的 JSON**（`coach_export.rs` 有对应单测守卫）。
+
+#### 2.8.2 GUI 定高卡片契约（`pages.rs::bento_card`，改概览页必读）
+`bento_card` **必须用 `allocate_ui_with_layout` 显式分配固定高度**，不能只设 `set_min_height`：
+
+- 卡片内部的 `Layout::bottom_up` 会吃掉「剩余可用高度」。在 `ui.columns` 中列的 `max_rect` 高度等于整个视口可用高度，只设 min_height 会让微卡片被撑到 **872px**（实测），把后续模块全部挤出屏幕。
+- 现签名为 `bento_card(ui, height, contents)`：外层 `allocate_ui_with_layout(Vec2::new(w, height), top_down)`，内层 Frame 再 `set_min_height(height - 24.0)`（扣除上下各 12px `inner_margin`）。
+- 卡片内画布高度一律由 `ui.available_height()` 推导并 `clamp`，**不要写死**，否则自定义日期行等可变高度内容会溢出卡片。
+- 回归守卫：`pages.rs::tests::test_overview_bento_cards_keep_fixed_heights` 断言所有卡片高度 ≤ 320px 且两张模块卡等高。**不要删这条测试**。
+
+#### 2.8.3 概览页当前布局（本轮改造后）
+自上而下 5 段，均在 `overview_bento_scroll` 垂直滚动区内：
+
+1. **3 张微卡片横排**（各 104px）：连续训练与时长 / 上次训练 / 表现。宽度 < 560px 时改为竖排。
+2. **两张 300px 等高模块卡**（宽度 ≥ 680px 并排，否则竖排）：
+   - **最近训练项目统计图**：横向条形，范围胶囊 `一天 / 一周 / 一个月 / 自定义`（默认「一周」），指标胶囊 `局数 / 时长 / 均分`；自定义为两个 `YYYY-MM-DD` 输入框，非法标红并安全回退近 7 天，起止倒置自动交换；超行数合并末尾「其他 N 项」；点条形跳该项目最新一局。
+   - **本月训练日历**：7 列周一首排热力网格，`‹ › ` 翻月 + 「回到本月」；点有训练的格子跳当天最新一局。
+3. **最近分数 Catmull-Rom 样条**（176px，同场景最近 14 局）。
+4. 灵敏度摘要 + 导出 HTML / AI 教练 / 评分 / 设置按钮通栏。
+5. 底部双大图（各 310px）：表现-灵敏度散点 + 会话场景构成甜甜圈。
+
+**已删除**：原「会话和游戏时长」微卡片与「会话进度」甜甜圈。采集器状态与 Hz 原本只挂在前者，现由左侧导航栏 `render_collector_status_badge` 独家承担；`render_overview_page` 已不再接收 `status / mem_hz / raw_hz` 三个参数。
+
+#### 2.8.4 日期口径与日历配色（新增契约）
+- **自然日键统一走 UTC**：`SessionSummaryEntry::date_day` 由 `format_epoch_ms_short_utc` 生成，因此日历「今天」、统计图范围、`runs_per_day` 全部用 `today_days_utc()` 的 UTC 自然日，**与历史记录日期筛选、连续训练天数完全一致**。副作用：UTC+8 用户凌晨（00:00–08:00）训练会归到前一 UTC 日。**不要单独把日历改成本地时区**，会与同页 streak 打架。
+- 日期工具：`parse_ymd_days`（`"YYYY-MM-DD"` → 自 1970-01-01 连续天数）与 `civil_from_days` / `format_day_key` 严格互逆；`weekday_mon0` 以周一为 0（1970-01-01 为周四，索引 3）。
+- **格子底色**：`goal_cell_color(runs, goal)` —— 无训练 `BG_CARD_ALT` 灰；`0 < ratio < 1` 由 `rgb(62,66,78)` 线性插值到 `ORANGE`；`ratio >= 1` 为 `GREEN`。今天描 `BORDER_ACCENT` 青边，未来日只留暗轮廓不填色。
+- **日期数字与当日局数必须两套配色**：日期数字随底色取 `TEXT_DARK`（ratio ≥ 0.6）/ `TEXT_PRIMARY` / `TEXT_MUTED`；当日局数走独立常量 `CALENDAR_COUNT_CHIP`（预乘 alpha 深墨徽章 `from_rgba_premultiplied(8,9,11,175)`）+ `CALENDAR_COUNT_TEXT`（`palette::CYAN`）。徽章先把局部底色压暗，保证灰/橙/绿/渐变四种底上亮度差均 > 95。**`Color32::from_rgba_unmultiplied` 在锁定 egui 版本里不是 const fn**，写常量必须用 `from_rgba_premultiplied`。
+- **每日目标局数持久化**：`AppSettings.daily_goal_runs: u32`（`#[serde(default)]`，`0` = 未设置），经 `effective_daily_goal_runs()` 回退 20 并钳制 `1..=200`，落盘 `telemetry_settings.json`。UI 侧 `OverviewUiState.daily_goal` 改动后置 `PageNavActions.daily_goal_changed`，由 `app.rs::apply_page_nav_actions` 写盘 —— **页面函数不直接碰设置文件**。
+
+#### 2.8.5 无头渲染冒烟测试（新增验证手段）
+不启动真实桌面即可验证 GUI 不 panic：`egui::Context::default()` + `ctx.run(RawInput{screen_rect: Some(...)}, |ctx| render_xxx_page(...))`，再遍历 `FullOutput.shapes` 里的 `ClippedShape.shape` 做几何断言。
+
+现有覆盖：3 种窗宽 × 中英 × 4 种范围 × 3 种指标、空历史 + 翻月 + 极端目标值、卡片定高守卫、日历配色对比度。
+**注意**：Agent 仍禁止在隔离沙盒桌面拉起真实 GUI（见 1.5），无头冒烟不能替代真实桌面人工复核。
+
+#### 2.8.6 当前门禁基线（2026-11-28 实测）
+- `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector`：**零警告**；
+- `cargo test`：**`92 passed; 0 failed`**（68 lib 单元 + 2 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 4 `synthetic_replay_test`）；
+- 产物：`target/release/kovaaks-telemetry.exe` 约 16.26 MB。
+- **本机配置与临时产物已入 `.gitignore`**：`telemetry_settings.json`（含本机 DPI/灵敏度/目录）、`.workbuddy/`（Agent 记忆）、`Gemini-UI-上传包/`（临时上传包）。真实会话 `output/sessions/**` 仍按 1.6 要求尽快提交归档。
+
 ---
 
 ## 第三部分：后续待办与可选人工验证项
 
-> 第一、二阶段解耦任务包 **A / B / C / D / E / F / F2 / G / H** 已全部交付合入 `main`。目前仅剩两项需真实游戏 / 真实桌面的手工确认（无阻塞代码开发任务）：
+> 第一、二阶段解耦任务包 **A / B / C / D / E / F / F2 / G / H** 与第三阶段概览页改造（2.8）均已交付。目前仅剩需真实游戏 / 真实桌面的手工确认（无阻塞代码开发任务）：
 
 1. **盒体（`CubeBody`）场景实机取证（手工 `--once`）**：
    - 启动 KovaaK's 并进入方块靶场景，运行 `.\target\release\dump-inspector.exe --once`，确认输出 `ActiveCollider: [CurrentBody(CubeBody)] ... Kind=Box`；打完一局后核对导出 JSON 中 `accuracy_heatmap` 的四角分布。
 2. **真实桌面端到端复核（GUI + 任务包 H 实机配对）**：
-   - 在真实桌面启动 `.\target\release\kovaaks-telemetry.exe`（或由 `recorder.py --launch %command%` 自动拉起），遍历 **7 个 Tab** 与全部历史会话验证渲染与全局 KPI 横幅口径；
+   - 在真实桌面启动 `.\target\release\kovaaks-telemetry.exe`（或由 `recorder.py --launch %command%` 自动拉起），遍历 **4 个一级页面**、历史记录页下的 **7 个 Tab** 与全部历史会话，验证渲染与全局 KPI 横幅口径；
+   - 概览页专项：切换 `一天 / 一周 / 一个月 / 自定义` 与 `局数 / 时长 / 均分`，确认自定义非法日期标红且不崩；调整每日目标局数后**重启程序**确认 `telemetry_settings.json` 的 `daily_goal_runs` 已沿用；核对日历灰/橙/绿与青色局数徽章在真实数据下的可读性；
    - 故意中途退出一局（产生废局）后再正常完赛一局，查看 `output/telemetry_reconcile.log` 确认新 `帧窗配对` 日志准确命中当回合而不再错位。
 3. **未来扩展约束**：若后续再派发新的并行任务包，沿用第 4.4 节 `git worktree` 隔离协议分配独立目录与文件白名单。
 
