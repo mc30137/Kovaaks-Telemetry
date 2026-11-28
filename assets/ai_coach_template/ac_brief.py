@@ -890,19 +890,26 @@ def read_coach_state() -> Dict[str, Any]:
     return st
 
 
-def mark_coach_state_analyzed(session_keys: List[str], summary: str = "") -> None:
-    """将已分析对局的 session_key 回写至 state/coach_state.json，供 GUI 点亮「已分析」。"""
+def mark_coach_state_analyzed(session_keys: List[str], summary: str = "") -> Tuple[int, int]:
+    """将已分析对局的 session_key 回写至 state/coach_state.json 与 manifest.json，供 GUI 点亮「已分析」。
+
+    返回 `(本次新增标记局数, 累计已分析总览局数)`。
+    """
     cleaned = [k.strip().replace("\\", "/") for k in session_keys if k and k.strip()]
-    if not cleaned:
-        return
     st = read_coach_state()
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     analyzed_map = st["analyzed"]
+    if not cleaned:
+        return 0, len(analyzed_map)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    newly_marked = 0
     for key in cleaned:
-        prev = analyzed_map.get(key) if isinstance(analyzed_map.get(key), dict) else {}
+        prev = analyzed_map.get(key) if isinstance(analyzed_map.get(key), dict) else None
+        if prev is None and key not in analyzed_map:
+            newly_marked += 1
+        prev_dict = prev if prev is not None else {}
         analyzed_map[key] = {
             "analyzed_at": now_iso,
-            "summary": summary.strip() if summary and summary.strip() else prev.get("summary", ""),
+            "summary": summary.strip() if summary and summary.strip() else prev_dict.get("summary", ""),
         }
     st["updated_at"] = now_iso
     os.makedirs(os.path.dirname(COACH_STATE_FILE), exist_ok=True)
@@ -910,6 +917,54 @@ def mark_coach_state_analyzed(session_keys: List[str], summary: str = "") -> Non
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False, indent=2)
     os.replace(tmp, COACH_STATE_FILE)
+
+    # 同步回写 exported_sessions/manifest.json（若存在），保持清单状态与账本一致
+    manifest_path = os.path.join(BASE_DIR, "exported_sessions", "manifest.json")
+    manifest = load_json(manifest_path, None)
+    if isinstance(manifest, dict) and isinstance(manifest.get("sessions"), list):
+        key_set = set(cleaned)
+        base_set = {os.path.basename(k) for k in cleaned}
+        changed = False
+        for item in manifest["sessions"]:
+            if not isinstance(item, dict):
+                continue
+            sk = str(item.get("session_key") or "").strip().replace("\\", "/")
+            rel = str(item.get("exported_rel_path") or "").strip().replace("\\", "/")
+            bname = os.path.basename(sk or rel)
+            if sk in key_set or rel in key_set or (bname and bname in base_set):
+                if not item.get("analyzed"):
+                    item["analyzed"] = True
+                    changed = True
+                if not item.get("analyzed_at"):
+                    item["analyzed_at"] = now_iso
+                    changed = True
+        if changed:
+            manifest["updated_at"] = now_iso
+            m_tmp = manifest_path + ".tmp"
+            with open(m_tmp, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+            os.replace(m_tmp, manifest_path)
+
+    return newly_marked, len(analyzed_map)
+
+
+def collect_route3_keys_in_dir(root_dir: str) -> List[str]:
+    """递归收集指定目录下的全部 Route 3 会话 `session_key`（去重、排除 manifest.json）。"""
+    if not root_dir or not os.path.isdir(root_dir):
+        return []
+    keys: List[str] = []
+    seen = set()
+    for fp in sorted(glob.glob(os.path.join(root_dir, "**", "*.json"), recursive=True)):
+        if os.path.basename(fp).lower() == "manifest.json":
+            continue
+        data = load_json(fp, None)
+        if not isinstance(data, dict) or "session_meta" not in data:
+            continue
+        skey = _route3_session_key(fp, data)
+        if skey not in seen:
+            seen.add(skey)
+            keys.append(skey)
+    return keys
 
 
 # Route 3 会话坐标系契约（见 Kovaaks Telemetry AGENTS.md 4.3）：
@@ -2224,7 +2279,9 @@ def main() -> int:
     ap.add_argument("--no-mark", action="store_true", help="不更新 .state.json / coach_state.json 已分析状态")
     ap.add_argument("--exported", action="store_true", help="读取 exported_sessions/ 中尚未分析的导出对局并生成 Route 3 简报")
     ap.add_argument("--mark-analyzed", nargs="+", metavar="KEY", help="手动将指定 session_key 标记为已分析并回写 state/coach_state.json")
-    ap.add_argument("--summary", default="", help="配合 --mark-analyzed 使用的一句话复盘摘要")
+    ap.add_argument("--mark-all-exported", action="store_true", help="将 exported_sessions/ 中所有已导出对局批量标记为已分析")
+    ap.add_argument("--mark-all-sessions", action="store_true", help="将 exported_sessions/ 与 ../sessions/ 中的全部 Route 3 对局批量标记为已分析（适用于全量复盘后）")
+    ap.add_argument("--summary", default="", help="配合 --mark-analyzed / --mark-all-* 使用的一句话复盘摘要")
     ap.add_argument("--trend", type=int, default=6, help="走势表显示局数，默认 6")
     ap.add_argument("--out", help="写入文件")
     ap.add_argument("--clip", action="store_true", help="复制到剪贴板")
@@ -2234,8 +2291,26 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.mark_analyzed:
-        mark_coach_state_analyzed(args.mark_analyzed, summary=args.summary)
-        print(f"已将 {len(args.mark_analyzed)} 局回写至 {COACH_STATE_FILE}")
+        newly, total = mark_coach_state_analyzed(args.mark_analyzed, summary=args.summary)
+        print(f"已回写 {len(args.mark_analyzed)} 局（本次新增 {newly} 局，累计已分析 {total} 局） -> {COACH_STATE_FILE}")
+        return 0
+
+    if args.mark_all_exported:
+        keys = collect_route3_keys_in_dir(os.path.join(BASE_DIR, "exported_sessions"))
+        newly, total = mark_coach_state_analyzed(keys, summary=args.summary)
+        print(f"已扫描 exported_sessions/ 共 {len(keys)} 局（本次新增 {newly} 局，累计已分析 {total} 局） -> {COACH_STATE_FILE}")
+        return 0
+
+    if args.mark_all_sessions:
+        seen_k = set()
+        all_keys: List[str] = []
+        for d in [os.path.join(BASE_DIR, "exported_sessions"), os.path.join(os.path.dirname(BASE_DIR), "sessions")]:
+            for k in collect_route3_keys_in_dir(d):
+                if k not in seen_k:
+                    seen_k.add(k)
+                    all_keys.append(k)
+        newly, total = mark_coach_state_analyzed(all_keys, summary=args.summary)
+        print(f"已扫描全部 Route 3 会话共 {len(all_keys)} 局（本次新增 {newly} 局，累计已分析 {total} 局） -> {COACH_STATE_FILE}")
         return 0
 
     if args.exported:

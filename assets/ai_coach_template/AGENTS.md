@@ -4,6 +4,32 @@
 
 ---
 
+## 0. 完成前强制门禁（Hard Gate —— 未落盘禁止结束回复）
+
+> **无论本轮采用何种工具（直接读 JSON、运行 `ac_brief.py` 或全量历史复盘），只要分析了具体对局，在给出最终回复前必须完成以下 3 件事；任何一项未完成均不得结束对话：**
+
+1. **必须将已分析的对局标记到 `state/coach_state.json`**：
+   - **指定单局 / 多局**（推荐）：
+     `py ac_brief.py --mark-analyzed "<session_key_1>" "<session_key_2>" --summary "<一句中文复盘结论>"`
+   - **已分析 `exported_sessions/` 下全部导出对局**：
+     `py ac_brief.py --mark-all-exported --summary "<一句中文复盘结论>"`
+   - **全量/跨会话复盘（涵盖 `exported_sessions/` 与 `../sessions/` 全部对局）**：
+     `py ac_brief.py --mark-all-sessions --summary "<一句中文复盘结论>"`
+   - **无 Python 环境时的手动回写**：读取并保留 `state/coach_state.json` 原有的 `schema_version`、`exported` 与既有 `analyzed` 键，向 `"analyzed"` 对象追加本次分析的每个 `session_key`（格式见第 2 节），同时把 `exported_sessions/manifest.json` 对应条目的 `"analyzed"` 设为 `true`（若存在）并更新顶层 `"updated_at"`。
+2. **必须更新跨对话项目记忆**：
+   - 向 `memory/coaching_log.md` 追加一条 4–6 行精简记录（日期与场景 + 核心成绩 + 关键动作问题 + 下次任务与禁忌）；
+   - 若本轮为多局/全量复盘，或观察到长期基线/设备灵敏度变化，**必须执行** `py ac_brief.py --sync-memory`（或手动更新 `memory/player_profile.md`）。
+3. **必须在回复最末尾输出「状态与记忆落盘回执」**（按下方固定格式逐项实报，严禁未检查直接口头宣称已标记）：
+   ```markdown
+   ---
+   ### 状态与记忆落盘回执
+   - `state/coach_state.json`：本次新标记 X 局（累计已分析 Y 局）
+   - `memory/coaching_log.md`：已追加（条目标题：`YYYY-MM-DD · ...`）
+   - `memory/player_profile.md`：已同步更新 / 本次未改（原因：...）
+   ```
+
+---
+
 ## 1. 工作区文件地图
 
 - **Route 3 遥测导出与状态同步（由桌面客户端「AI 教练」页面维护）**：
@@ -36,20 +62,19 @@
      - `py ac_brief.py --new`（仅分析最新未复盘对局，自动防重复；若提示没有新对局，不要复读旧数据）
      - `py ac_brief.py --scenario "<关键词>" --last 1` / `--list 15` / `--run <序号>` / `--status`
      - `py ac_brief.py --sync-memory`（刷新 `memory/player_profile.md` 中的 `AUTO-BASELINES` 与 `AUTO-ROUTE3` 基线表）
-3. **分析后（必须回写状态与跨对话记忆）**：
-   - **回写 `state/coach_state.json`**（极重要，完成后必做，否则桌面端不会点亮绿色「已分析」标记）：
-     - 方式 A（推荐命令）：`py ac_brief.py --mark-analyzed "<session_key>" --summary "<一句中文复盘结论>"`
-     - 方式 B（直接编辑 JSON）：保留原有的 `schema_version`、`exported` 与已有的 `analyzed` 键，向 `"analyzed"` 对象追加本次分析的 `session_key`（如 `"2026-11-28/Tile_Frenzy_1795857000.json"`）：
-       ```json
-       "analyzed": {
-         "2026-11-28/Tile_Frenzy_1795857000.json": {
-           "analyzed_at": "2026-11-28T18:30:00Z",
-           "summary": "过冲偏高 24.5%，右上象限滞后，需放慢末端停稳确认"
-         }
+3. **分析后（必须回写状态与跨对话记忆，见第 0 节 Hard Gate）**：
+   - **回写 `state/coach_state.json`**：使用 `--mark-analyzed` / `--mark-all-exported` / `--mark-all-sessions`，或按以下结构追加 `"analyzed"`（务必保留既有 `exported` 与其他 `analyzed` 键）：
+     ```json
+     "analyzed": {
+       "2026-11-28/Tile_Frenzy_1795857000.json": {
+         "analyzed_at": "2026-11-28T18:30:00Z",
+         "summary": "过冲偏高 24.5%，右上象限滞后，需放慢末端停稳确认"
        }
-       ```
-       同步更新顶层 `"updated_at"` 为当前 UTC ISO-8601 时间。
-   - **更新记忆文件**：向 `memory/coaching_log.md` 追加一条 4–6 行精简记录（日期与场景 + 核心成绩 + 关键动作问题 + 下次任务与禁忌）；若积累了多局新训练或基线变化，更新 `memory/player_profile.md`（或运行 `py ac_brief.py --sync-memory`）。若 `coaching_log.md` 超过 30 条，可将旧记录归档至 `memory/archive/`。
+     }
+     ```
+     注意：即使是通过自写 Python 脚本、直接读文件或做全量汇总完成复盘，**只要引用并分析了对应对局数据，就必须将对应 `session_key` 回写进 `state/coach_state.json`**。
+   - **更新记忆文件**：向 `memory/coaching_log.md` 追加 4–6 行复盘记录，并在需要时运行 `py ac_brief.py --sync-memory` 更新 `memory/player_profile.md`。若 `coaching_log.md` 超过 30 条，可将旧记录归档至 `memory/archive/`。
+   - **检查并输出回执**：再次核对 `state/coach_state.json` 与 `memory/coaching_log.md` 写入结果后，按第 0 节模板在回复最末尾附上「状态与记忆落盘回执」。
 
 ---
 
@@ -63,12 +88,3 @@
 4. **单局不下结论**：必须结合同一场景历史基线（`player_profile.md` 或同场景多局汇总）分析；与基线偏差 `< 5%` 的稳定特征不是毛病。
 5. **时间锚点与录像提示**：给出局内时间锚点（如 `28.8s`）时提醒用户：游戏回放或录像 HUD 常显示**倒计时**，勿与已用时间混淆。
 6. **追问因果链**：用户追问“为什么”时，只解释数据支持的物理因果链（空间落点/象限 + 八方向扇区 + 速度曲线/点击牵拉/震颤）；数据链条断处直言“这一步现有遥测里没有依据”。
-
----
-
-## 4. 固定输出格式（四段，不加减）
-
-1. **一句话结论**：包含最关键的 1–2 个数字（分数、命中率/在靶率、TTK 等），并对照上次布置任务的兑现情况。
-2. **问题 2–3 条**：每条必须引用具体数字与历史基线对比，解释物理动作意义以及它如何影响命中/空枪/得分。
-3. **下次练什么**：具体场景名 + 剂量（几局/几分钟）+ 核心盯住指标 + 允许的波动范围（拒绝“多练练”等空话）。
-4. **这次不要做什么**：给出一条针对本局最明显坏习惯诱因的克制建议（例如“不要为了冲分提前抢射未停稳目标”）。

@@ -22,12 +22,13 @@ use crate::collector::sensitivity::{
 use crate::gui::coach_export::{CoachExportModal, CoachOverlayAction};
 use crate::gui::coach_panel::AiCoachPanel;
 use crate::gui::data::{
-    collect_available_dates, filter_same_scenario_entries, format_timestamp_short,
-    has_shot_events, is_beam_batched_session, is_beam_tick_session, is_continuous_beam_tracking,
-    is_legacy_beam_false_kill_sample, kpi_metric_mode, load_and_aggregate_same_scenario,
-    matches_session_filters, normalize_scenario_key, opening_baseline_compensation,
-    scan_sessions_recursive_one_level, ttk_sample_valid, AggregatedSessionView, KpiMetricMode,
-    ScenarioCategory, ScenarioTimeScope, SessionSummaryEntry,
+    collect_available_dates, collect_available_scenarios_by_recency, filter_same_scenario_entries,
+    format_timestamp_short, has_shot_events, is_beam_batched_session, is_beam_tick_session,
+    is_continuous_beam_tracking, is_legacy_beam_false_kill_sample, kpi_metric_mode,
+    load_and_aggregate_same_scenario, matches_session_filters_with_scenario,
+    normalize_scenario_key, opening_baseline_compensation, scan_sessions_recursive_one_level,
+    ttk_sample_valid, AggregatedSessionView, KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
+    SessionSummaryEntry,
 };
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::local_insights::FocusYAxisHint;
@@ -198,6 +199,8 @@ pub struct KovaaksCoachApp {
     search_query: String,
     /// 按日期筛选（`None` = 全部日期，`Some("YYYY-MM-DD")` = 仅显示该日对局）
     selected_date_filter: Option<String>,
+    /// 按练习项目筛选（`None` = 全部项目，`Some(name)` = 仅显示该项目对局，按最近游玩倒序排列）
+    selected_scenario_filter: Option<String>,
     /// 按项目类型筛选（`None` = 全部类型，`Some(cat)` = 跟枪 / 静态 / 目标选择 / 其他）
     selected_category_filter: Option<ScenarioCategory>,
     selected_session_path: Option<PathBuf>,
@@ -389,6 +392,7 @@ impl KovaaksCoachApp {
             sessions: Vec::new(),
             search_query: String::new(),
             selected_date_filter: None,
+            selected_scenario_filter: None,
             selected_category_filter: None,
             selected_session_path: None,
             last_seen_exported_path: None,
@@ -466,6 +470,7 @@ impl KovaaksCoachApp {
         self.aggregated_view = None;
         self.aggregated_cache_key = None;
         self.selected_date_filter = None;
+        self.selected_scenario_filter = None;
         self.selected_category_filter = None;
 
         self.refresh_sessions();
@@ -713,6 +718,14 @@ impl KovaaksCoachApp {
         if let Some(ref selected_day) = self.selected_date_filter {
             if !entries.iter().any(|e| &e.date_day == selected_day) {
                 self.selected_date_filter = None;
+            }
+        }
+        if let Some(ref selected_scen) = self.selected_scenario_filter {
+            if !entries
+                .iter()
+                .any(|e| e.scenario_name.trim() == selected_scen.trim())
+            {
+                self.selected_scenario_filter = None;
             }
         }
         self.sessions = entries;
@@ -1654,6 +1667,18 @@ impl KovaaksCoachApp {
                                             }
                                         }
                                     });
+                                ui.add_space(8.0);
+                                // 使用说明：以上文件由外部 AI 编程 harness 读取，
+                                // 必须先在该 harness 内把 AI Coach 文件夹选为工作目录才会被自动加载。
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "用法：在 Claude Code / Codex / Cursor 等 harness 中把本程序生成的 AI Coach 文件夹选为工作目录（或直接在该文件夹内启动会话），Agent 会自动读取 AGENTS.md / CLAUDE.md 的引导；打完新对局后再点「生成 / 更新 Agent 引导文件」刷新数据即可。",
+                                        "Usage: in your harness (Claude Code / Codex / Cursor) select the AI Coach folder generated here as the workspace root, or launch the session inside that folder — the agent then reads AGENTS.md / CLAUDE.md automatically. Refresh with 'Generate / Refresh Agent Docs' after new sessions.",
+                                    ))
+                                    .size(11.0)
+                                    .color(palette::TEXT_MUTED),
+                                );
                                 ui.add_space(10.0);
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
@@ -2234,15 +2259,87 @@ impl KovaaksCoachApp {
 
                 ui.add_space(6.0);
 
+                // 按练习项目筛选下拉框（按每个项目最近游玩时间降序：最新打的排在最上方）
+                let available_scenarios = collect_available_scenarios_by_recency(&self.sessions);
+                let selected_scen_text = match self.selected_scenario_filter.as_deref() {
+                    Some(scen) => {
+                        let cnt = available_scenarios
+                            .iter()
+                            .find(|(name, _)| name == scen)
+                            .map(|(_, c)| *c)
+                            .unwrap_or(0);
+                        format!("{} ({}{})", scen, cnt, run_unit)
+                    }
+                    None => format!(
+                        "{} ({}{})",
+                        tr(lang, "全部项目", "All Scenarios"),
+                        self.sessions.len(),
+                        run_unit
+                    ),
+                };
+                let prev_scenario = self.selected_scenario_filter.clone();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "项目:", "Scenario:"))
+                            .size(12.0)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                    egui::ComboBox::from_id_source("sidebar_scenario_filter")
+                        .selected_text(selected_scen_text)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.selected_scenario_filter,
+                                None,
+                                format!(
+                                    "{} ({}{})",
+                                    tr(lang, "全部项目", "All Scenarios"),
+                                    self.sessions.len(),
+                                    run_unit
+                                ),
+                            );
+                            for (scen, count) in &available_scenarios {
+                                ui.selectable_value(
+                                    &mut self.selected_scenario_filter,
+                                    Some(scen.clone()),
+                                    format!("{} ({}{})", scen, count, run_unit),
+                                );
+                            }
+                        });
+                });
+                if self.selected_scenario_filter != prev_scenario {
+                    if let (Some(ref scen), Some(cat)) =
+                        (&self.selected_scenario_filter, self.selected_category_filter)
+                    {
+                        let has_match = self.sessions.iter().any(|s| {
+                            s.scenario_name.trim() == scen.trim() && s.category == cat
+                        });
+                        if !has_match {
+                            self.selected_category_filter = None;
+                        }
+                    }
+                }
+
+                ui.add_space(6.0);
+
                 // 按项目类型筛选药丸栏（全部 / 跟枪 / 静态 / 目标选择 / 其他）
                 let query_lower = self.search_query.trim().to_lowercase();
                 let selected_date_ref = self.selected_date_filter.as_deref();
+                let selected_scen_ref = self.selected_scenario_filter.as_deref();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                     let all_in_date_query = self
                         .sessions
                         .iter()
-                        .filter(|s| matches_session_filters(s, &query_lower, selected_date_ref, None))
+                        .filter(|s| {
+                            matches_session_filters_with_scenario(
+                                s,
+                                &query_lower,
+                                selected_date_ref,
+                                selected_scen_ref,
+                                None,
+                            )
+                        })
                         .count();
                     let all_active = self.selected_category_filter.is_none();
                     if render_category_filter_chip(
@@ -2260,10 +2357,11 @@ impl KovaaksCoachApp {
                             .sessions
                             .iter()
                             .filter(|s| {
-                                matches_session_filters(
+                                matches_session_filters_with_scenario(
                                     s,
                                     &query_lower,
                                     selected_date_ref,
+                                    selected_scen_ref,
                                     Some(cat),
                                 )
                             })
@@ -2287,16 +2385,18 @@ impl KovaaksCoachApp {
                     .sessions
                     .iter()
                     .filter(|s| {
-                        matches_session_filters(
+                        matches_session_filters_with_scenario(
                             s,
                             &query_lower,
                             selected_date_ref,
+                            selected_scen_ref,
                             selected_category,
                         )
                     })
                     .count();
                 let has_active_filter = !query_lower.is_empty()
                     || self.selected_date_filter.is_some()
+                    || self.selected_scenario_filter.is_some()
                     || self.selected_category_filter.is_some();
 
                 ui.add_space(6.0);
@@ -2323,6 +2423,7 @@ impl KovaaksCoachApp {
                             {
                                 self.search_query.clear();
                                 self.selected_date_filter = None;
+                                self.selected_scenario_filter = None;
                                 self.selected_category_filter = None;
                             }
                         });
@@ -2332,6 +2433,7 @@ impl KovaaksCoachApp {
 
                 // 历史对局卡片列表
                 let selected_date_ref = self.selected_date_filter.as_deref();
+                let selected_scen_ref = self.selected_scenario_filter.as_deref();
                 let selected_category = self.selected_category_filter;
                 let query_lower = self.search_query.trim().to_lowercase();
                 egui::ScrollArea::vertical()
@@ -2354,8 +2456,8 @@ impl KovaaksCoachApp {
                                 ui.label(
                                     RichText::new(tr(
                                         lang,
-                                        "可切换日期 / 项目类型或点击「重置筛选」",
-                                        "Change date / category or click Reset",
+                                        "可切换日期 / 项目 / 项目类型或点击「重置筛选」",
+                                        "Change date / scenario / category or click Reset",
                                     ))
                                     .size(10.5)
                                     .color(palette::TEXT_MUTED),
@@ -2364,10 +2466,11 @@ impl KovaaksCoachApp {
                             return;
                         }
                         for entry in &self.sessions {
-                            if !matches_session_filters(
+                            if !matches_session_filters_with_scenario(
                                 entry,
                                 &query_lower,
                                 selected_date_ref,
+                                selected_scen_ref,
                                 selected_category,
                             ) {
                                 continue;
@@ -3448,10 +3551,11 @@ mod tests {
     use super::*;
     use crate::gui::data::{
         aggregate_same_scenario_reports, classify_scenario_category, collect_available_dates,
-        extract_date_day, filter_same_scenario_entries, has_shot_events, has_smoothness_metrics,
-        history_ttk_values, is_beam_tick_session, is_continuous_beam_tracking, kpi_metric_mode,
-        matches_session_filters, opening_baseline_compensation, ttk_sample_valid_with_shots,
-        KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
+        collect_available_scenarios_by_recency, extract_date_day, filter_same_scenario_entries,
+        has_shot_events, has_smoothness_metrics, history_ttk_values, is_beam_tick_session,
+        is_continuous_beam_tracking, kpi_metric_mode, matches_session_filters,
+        matches_session_filters_with_scenario, opening_baseline_compensation,
+        ttk_sample_valid_with_shots, KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
     };
     use crate::gui::tabs::ShotFilter;
     use crate::types::{
@@ -3927,6 +4031,110 @@ mod tests {
             })
             .count()
             == 0);
+    }
+
+    #[test]
+    fn test_scenario_filter_orders_by_most_recent_and_matches_exact() {
+        let mk_timed =
+            |name: &str, epoch_ms: u64, date_label: &str, cat: ScenarioCategory| SessionSummaryEntry {
+                path: PathBuf::from(format!("{}_{}.json", name, epoch_ms)),
+                file_name: format!("{}_{}.json", name, epoch_ms),
+                scenario_name: name.to_string(),
+                scenario_hash: String::new(),
+                timestamp_utc: String::new(),
+                epoch_ms,
+                date_label: date_label.to_string(),
+                date_day: extract_date_day(date_label),
+                category: cat,
+                coordinate_system: String::new(),
+                is_backfill: false,
+                is_synthetic: false,
+                is_empty_run: false,
+                official_score: 0.0,
+                accuracy_pct: 0.0,
+                kills_total: 0,
+                avg_ttk_ms: 0.0,
+                on_target_initial_pct: 0.0,
+                overshoot_pct: 0.0,
+                ldlj: 0.0,
+                path_eff_pct: 0.0,
+                modified_epoch_secs: 0,
+                duration_sec: 60.0,
+                cm_per_360: None,
+            };
+
+        let sessions = vec![
+            // 最新打过（只有 1 局，但时间最新 -> 必须排在最上方 index 0）
+            mk_timed(
+                "Tile Frenzy Mini",
+                1_795_900_900_000,
+                "2026-11-29 00:40",
+                ScenarioCategory::Static,
+            ),
+            // 其次最近（2 局）
+            mk_timed(
+                "Whisphere Viscose Easier",
+                1_795_900_500_000,
+                "2026-11-28 23:10",
+                ScenarioCategory::Tracking,
+            ),
+            mk_timed(
+                "Whisphere Viscose Easier",
+                1_795_800_100_000,
+                "2026-11-27 18:00",
+                ScenarioCategory::Tracking,
+            ),
+            // 较早项目，即使名字更通用也必须精确区分 Tile Frenzy vs Tile Frenzy Mini
+            mk_timed(
+                "Tile Frenzy",
+                1_795_850_000_000,
+                "2026-11-28 10:00",
+                ScenarioCategory::Static,
+            ),
+            mk_timed(
+                "Tile Frenzy",
+                1_795_700_000_000,
+                "2026-11-26 12:00",
+                ScenarioCategory::Static,
+            ),
+        ];
+
+        // 1. 下拉列表必须按“最近一局时间”降序排列：Tile Frenzy Mini -> Whisphere -> Tile Frenzy
+        let ordered = collect_available_scenarios_by_recency(&sessions);
+        assert_eq!(
+            ordered,
+            vec![
+                ("Tile Frenzy Mini".to_string(), 1),
+                ("Whisphere Viscose Easier".to_string(), 2),
+                ("Tile Frenzy".to_string(), 2),
+            ]
+        );
+
+        // 2. 项目筛选必须精确匹配，不把 "Tile Frenzy Mini" 混入 "Tile Frenzy"
+        let exact_tf: Vec<u64> = sessions
+            .iter()
+            .filter(|s| {
+                matches_session_filters_with_scenario(s, "", None, Some("Tile Frenzy"), None)
+            })
+            .map(|s| s.epoch_ms)
+            .collect();
+        assert_eq!(exact_tf, vec![1_795_850_000_000, 1_795_700_000_000]);
+
+        // 3. 项目 + 日期 + 类型 + 关键词组合筛选
+        let combo: Vec<&str> = sessions
+            .iter()
+            .filter(|s| {
+                matches_session_filters_with_scenario(
+                    s,
+                    "whisphere",
+                    Some("2026-11-28"),
+                    Some("Whisphere Viscose Easier"),
+                    Some(ScenarioCategory::Tracking),
+                )
+            })
+            .map(|s| s.date_label.as_str())
+            .collect();
+        assert_eq!(combo, vec!["2026-11-28 23:10"]);
     }
 
     #[test]
