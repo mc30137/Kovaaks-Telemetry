@@ -2,17 +2,20 @@
 
 use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, QpcClock};
 use kovaaks_telemetry::collector::perf_watcher::{
-    format_epoch_ms_iso8601, insert_round_sorted, perf_end_epoch_ms, pick_frames_for_perf,
-    prune_expired_rounds, select_round_index_for_perf, span_shots, split_frames_at_reset,
-    stash_matches_perf, CompletedRoundFrames, CounterDropGuard, CounterDropOutcome, PerfWatcher,
+    detect_kovaaks_game_dir, format_epoch_ms_iso8601, insert_round_sorted, perf_end_epoch_ms,
+    pick_frames_for_perf, prune_expired_rounds, select_round_index_for_perf, span_shots,
+    split_frames_at_reset, stash_matches_perf, CompletedRoundFrames, CounterDropGuard,
+    CounterDropOutcome, PerfWatcher,
 };
 use kovaaks_telemetry::collector::raw_input::{spawn_raw_input_thread, RawInputAccumulator};
+use kovaaks_telemetry::collector::sensitivity::detect_kovaaks_sensitivity;
 use kovaaks_telemetry::exporter::ai_coach_schema::analyze_session;
+use kovaaks_telemetry::gui::settings::{load_app_settings, resolve_effective_sensitivity_meta};
 use kovaaks_telemetry::gui::{launch_gui, AppSharedState, CollectorStatus};
 use kovaaks_telemetry::process::attach::ProcessHandle;
 use kovaaks_telemetry::process::scanner::scan_ue4_globals;
 use kovaaks_telemetry::process::ue4_reflection::{OffsetRegistry, Ue4Reflector};
-use kovaaks_telemetry::types::OfficialPerfSummary;
+use kovaaks_telemetry::types::{OfficialPerfSummary, SensitivityMeta};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,10 +46,77 @@ extern "system" {
         bInitialOwner: i32,
         lpName: *const u16,
     ) -> HANDLE;
+    fn CreateEventW(
+        lpEventAttributes: *const std::ffi::c_void,
+        bManualReset: i32,
+        bInitialState: i32,
+        lpName: *const u16,
+    ) -> HANDLE;
+    fn OpenEventW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> HANDLE;
+    fn SetEvent(hEvent: HANDLE) -> i32;
+    fn LoadLibraryW(lpLibFileName: *const u16) -> isize;
+    fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> isize;
+    fn FreeLibrary(hLibModule: isize) -> i32;
 }
 
 const TIMER_ALL_ACCESS: u32 = 0x1F0003;
 const TELEMETRY_MUTEX_NAME: &str = "Local\\KovaaksRoute3TelemetryMutex\0";
+const SHOW_WINDOW_EVENT_NAME: &str = "Local\\KovaaksRoute3ShowWindowEvent\0";
+const EVENT_MODIFY_STATE: u32 = 0x0002;
+const INFINITE_WAIT: u32 = 0xFFFF_FFFF;
+const SW_SHOWMINNOACTIVE: i32 = 7;
+const SW_RESTORE: i32 = 9;
+const MAIN_WINDOW_TITLE: &str = "KovaaK's Aim Telemetry Coach\0";
+
+type DwmSetWindowAttributeFn = unsafe extern "system" fn(isize, u32, *const i32, u32) -> i32;
+
+/// 动态加载 `dwmapi.dll` 为主窗口启用 Windows 10/11 原生深色标题栏，
+/// 避免在 `x86_64-pc-windows-gnu` 下直接静态链接 `dwmapi` 触发工具链问题。
+fn enable_dark_title_bar(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let dll_name: Vec<u16> = "dwmapi.dll\0".encode_utf16().collect();
+    let hmod = unsafe { LoadLibraryW(dll_name.as_ptr()) };
+    if hmod == 0 {
+        return;
+    }
+    let proc_addr = unsafe { GetProcAddress(hmod, b"DwmSetWindowAttribute\0".as_ptr()) };
+    if proc_addr != 0 {
+        let func: DwmSetWindowAttributeFn =
+            unsafe { std::mem::transmute::<usize, DwmSetWindowAttributeFn>(proc_addr as usize) };
+        let use_dark: i32 = 1;
+        // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11), 19 = 旧版 Win10
+        let hr = unsafe { func(hwnd, 20, &use_dark, std::mem::size_of::<i32>() as u32) };
+        if hr != 0 {
+            let _ = unsafe { func(hwnd, 19, &use_dark, std::mem::size_of::<i32>() as u32) };
+        }
+    }
+    unsafe {
+        FreeLibrary(hmod);
+    }
+}
+
+/// 当单实例已存在且用户再次打开程序时，向后台实例发送唤醒信号并将其窗口还原至前台。
+fn signal_existing_instance_to_show() {
+    let ev_name: Vec<u16> = SHOW_WINDOW_EVENT_NAME.encode_utf16().collect();
+    let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, ev_name.as_ptr()) };
+    if ev != 0 {
+        unsafe {
+            SetEvent(ev);
+            CloseHandle(ev);
+        }
+    }
+    let title: Vec<u16> = MAIN_WINDOW_TITLE.encode_utf16().collect();
+    let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
+    if hwnd != 0 {
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
 
 struct SingleInstanceGuard(HANDLE);
 
@@ -159,12 +229,17 @@ fn sanitize_filename(s: &str) -> String {
 }
 
 fn save_session_report_json(
-    data_root: &Path,
+    sessions_dir: &Path,
     frames: &[kovaaks_telemetry::types::WorldFrameSnapshot],
     perf: Option<&OfficialPerfSummary>,
+    sensitivity_meta: Option<&SensitivityMeta>,
 ) -> Option<PathBuf> {
     let t0 = Instant::now();
-    let report = analyze_session(frames, perf);
+    let mut report = analyze_session(frames, perf);
+    // 仅注入纯客观灵敏度硬件元数据（DPI / 灵敏度 / cm/360°），绝不写入任何主观评分
+    if let Some(sens) = sensitivity_meta {
+        report.session_meta.sensitivity = Some(sens.clone());
+    }
     let json_str = serde_json::to_string(&report).ok()?;
 
     let now_epoch = SystemTime::now()
@@ -174,7 +249,7 @@ fn save_session_report_json(
     // Group by date folder (UTC date from epoch)
     let days = now_epoch / 86400;
     let date_folder = format_epoch_date(days);
-    let dir = data_root.join("output").join("sessions").join(date_folder);
+    let dir = sessions_dir.join(date_folder);
     let _ = fs::create_dir_all(&dir);
 
     let scen = sanitize_filename(&report.session_meta.scenario_name);
@@ -189,6 +264,19 @@ fn save_session_report_json(
         t0.elapsed().as_secs_f64() * 1000.0
     );
     Some(out_path)
+}
+
+/// 读取当前生效的会话保存目录（随软件设置页更改动态生效，避免重启采集线程）
+fn resolve_active_sessions_dir(
+    shared_state: &Arc<Mutex<AppSharedState>>,
+    data_root: &Path,
+) -> PathBuf {
+    if let Ok(st) = shared_state.lock() {
+        if !st.active_sessions_dir.as_os_str().is_empty() {
+            return st.active_sessions_dir.clone();
+        }
+    }
+    data_root.join("output").join("sessions")
 }
 
 fn format_epoch_date(days_since_1970: u64) -> String {
@@ -233,7 +321,13 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
         .spawn(move || {
             let raw_acc = Arc::new(RawInputAccumulator::default());
             let _raw_thread = spawn_raw_input_thread(raw_acc.clone());
-            let mut perf_watcher = PerfWatcher::new();
+            let custom_game_dir = shared_state
+                .lock()
+                .ok()
+                .map(|g| g.kovaaks_game_dir.clone())
+                .filter(|p| !p.as_os_str().is_empty());
+            let detected_game_dir = custom_game_dir.or_else(detect_kovaaks_game_dir);
+            let mut perf_watcher = PerfWatcher::from_game_dir(detected_game_dir.as_deref());
 
             let timer = unsafe {
                 CreateWaitableTimerExW(
@@ -706,10 +800,17 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             }
 
                             if !frames.is_empty() {
+                                let target_sessions_dir =
+                                    resolve_active_sessions_dir(&shared_state, &data_root);
+                                let sens_meta = shared_state
+                                    .lock()
+                                    .ok()
+                                    .and_then(|st| st.sensitivity_meta.clone());
                                 if let Some(saved_path) = save_session_report_json(
-                                    &data_root,
+                                    &target_sessions_dir,
                                     &frames,
                                     Some(&perf_summary),
+                                    sens_meta.as_ref(),
                                 ) {
                                     reconcile_log(
                                         &data_root,
@@ -853,7 +954,8 @@ fn run_live_capture_and_export_test(data_root: &Path, seconds: f64) {
         official_score: last_hits as f32 * 10.0,
     };
 
-    if let Some(path) = save_session_report_json(data_root, &frames, Some(&perf)) {
+    let live_sessions_dir = data_root.join("output").join("sessions");
+    if let Some(path) = save_session_report_json(&live_sessions_dir, &frames, Some(&perf), None) {
         println!(
             "[OK] Live session exported to: {}\n  Frames: {}, Avg Tick Read: {:.2} μs, Avg Jitter: {:.4} ms",
             path.display(),
@@ -864,20 +966,52 @@ fn run_live_capture_and_export_test(data_root: &Path, seconds: f64) {
     }
 }
 
-fn spawn_window_show_enforcer() {
+/// 监听窗口创建与二次启动唤醒事件：
+/// 1. 首次找到窗口后自动设置原生深色标题栏，并根据 `start_minimized` 决定正常显示或最小化驻留；
+/// 2. 通过 `SHOW_WINDOW_EVENT_NAME` 阻塞等待用户二次双击唤醒信号，收到后立刻恢复到前台。
+fn spawn_window_show_enforcer(start_minimized: bool) {
     thread::Builder::new()
         .name("kovaaks-window-show".to_string())
-        .spawn(|| {
-            let title: Vec<u16> = "KovaaK's Aim Telemetry Coach\0".encode_utf16().collect();
-            for _ in 0..20 {
-                thread::sleep(Duration::from_millis(150));
+        .spawn(move || {
+            let ev_name: Vec<u16> = SHOW_WINDOW_EVENT_NAME.encode_utf16().collect();
+            let show_ev = unsafe { CreateEventW(null(), 0, 0, ev_name.as_ptr()) };
+            let title: Vec<u16> = MAIN_WINDOW_TITLE.encode_utf16().collect();
+
+            for _ in 0..35 {
+                thread::sleep(Duration::from_millis(100));
                 let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
                 if hwnd != 0 {
+                    enable_dark_title_bar(hwnd);
                     unsafe {
-                        ShowWindow(hwnd, SW_SHOWNORMAL);
-                        SetForegroundWindow(hwnd);
+                        if start_minimized {
+                            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                        } else {
+                            ShowWindow(hwnd, SW_SHOWNORMAL);
+                            SetForegroundWindow(hwnd);
+                        }
                     }
                     break;
+                }
+            }
+
+            if show_ev != 0 {
+                loop {
+                    let wait = unsafe { WaitForSingleObject(show_ev, INFINITE_WAIT) };
+                    if wait != 0 {
+                        break;
+                    }
+                    let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
+                    if hwnd != 0 {
+                        enable_dark_title_bar(hwnd);
+                        unsafe {
+                            ShowWindow(hwnd, SW_RESTORE);
+                            ShowWindow(hwnd, SW_SHOWNORMAL);
+                            SetForegroundWindow(hwnd);
+                        }
+                    }
+                }
+                unsafe {
+                    CloseHandle(show_ev);
                 }
             }
         })
@@ -914,17 +1048,21 @@ fn main() {
     }
 
     let headless = own_args.iter().any(|a| a == "--headless");
+    let start_minimized = own_args.iter().any(|a| a == "--minimized");
 
     if let Some(pos) = launch_pos {
         let launch_args = &args[pos + 1..];
         if launch_args.is_empty() {
             eprintln!(
-                "Usage: kovaaks-telemetry.exe --launch <exe> [args...]\nSteam Launch Options: \"d:\\Agent Workspace\\Kovaaks Telemetry\\target\\release\\kovaaks-telemetry.exe\" --launch %command%"
+                "Usage: kovaaks-telemetry.exe --launch <exe> [args...]\nSteam Launch Options: \"<path-to>\\kovaaks-telemetry.exe\" --launch %command%"
             );
             std::process::exit(1);
         }
 
         let Some(_guard) = acquire_single_instance() else {
+            if !headless && !start_minimized {
+                signal_existing_instance_to_show();
+            }
             let code = Command::new(&launch_args[0])
                 .args(&launch_args[1..])
                 .status()
@@ -938,9 +1076,33 @@ fn main() {
             Err(code) => std::process::exit(code),
         };
 
-        let sessions_dir = data_root.join("output").join("sessions");
+        let app_settings = load_app_settings(&data_root);
+        let save_dir =
+            kovaaks_telemetry::gui::settings::resolve_data_save_dir(&data_root, &app_settings);
+        let sessions_dir = kovaaks_telemetry::gui::settings::sessions_dir_for_save_dir(&save_dir);
         let _ = fs::create_dir_all(&sessions_dir);
-        let shared_state = Arc::new(Mutex::new(AppSharedState::default()));
+        if !app_settings.data_save_dir.trim().is_empty() {
+            let _ = kovaaks_telemetry::gui::settings::scaffold_ai_coach_workspace(&save_dir);
+        }
+        let kovaaks_game_dir = if app_settings.kovaaks_game_dir.trim().is_empty() {
+            PathBuf::new()
+        } else {
+            PathBuf::from(app_settings.kovaaks_game_dir.trim())
+        };
+        let detected_sens = detect_kovaaks_sensitivity(if kovaaks_game_dir.as_os_str().is_empty() {
+            None
+        } else {
+            Some(kovaaks_game_dir.as_path())
+        });
+        let sensitivity_meta =
+            resolve_effective_sensitivity_meta(&app_settings, detected_sens.as_ref());
+        let shared_state = Arc::new(Mutex::new(AppSharedState {
+            data_root: data_root.clone(),
+            active_sessions_dir: sessions_dir.clone(),
+            kovaaks_game_dir,
+            sensitivity_meta,
+            ..Default::default()
+        }));
         spawn_collector_daemon(shared_state.clone(), data_root.clone());
 
         if headless {
@@ -948,7 +1110,7 @@ fn main() {
             let code = child.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
             std::process::exit(code);
         } else {
-            spawn_window_show_enforcer();
+            spawn_window_show_enforcer(start_minimized);
             if let Err(e) = launch_gui(shared_state, sessions_dir) {
                 eprintln!("[GUI Error] {}", e);
             }
@@ -958,13 +1120,40 @@ fn main() {
     }
 
     let Some(_guard) = acquire_single_instance() else {
+        if !start_minimized {
+            signal_existing_instance_to_show();
+        }
         println!("KovaaK's Route 3 Telemetry Engine is already running.");
         return;
     };
 
-    let sessions_dir = data_root.join("output").join("sessions");
+    let app_settings = load_app_settings(&data_root);
+    let save_dir =
+        kovaaks_telemetry::gui::settings::resolve_data_save_dir(&data_root, &app_settings);
+    let sessions_dir = kovaaks_telemetry::gui::settings::sessions_dir_for_save_dir(&save_dir);
     let _ = fs::create_dir_all(&sessions_dir);
-    let shared_state = Arc::new(Mutex::new(AppSharedState::default()));
+    if !app_settings.data_save_dir.trim().is_empty() {
+        let _ = kovaaks_telemetry::gui::settings::scaffold_ai_coach_workspace(&save_dir);
+    }
+    let kovaaks_game_dir = if app_settings.kovaaks_game_dir.trim().is_empty() {
+        PathBuf::new()
+    } else {
+        PathBuf::from(app_settings.kovaaks_game_dir.trim())
+    };
+    let detected_sens = detect_kovaaks_sensitivity(if kovaaks_game_dir.as_os_str().is_empty() {
+        None
+    } else {
+        Some(kovaaks_game_dir.as_path())
+    });
+    let sensitivity_meta =
+        resolve_effective_sensitivity_meta(&app_settings, detected_sens.as_ref());
+    let shared_state = Arc::new(Mutex::new(AppSharedState {
+        data_root: data_root.clone(),
+        active_sessions_dir: sessions_dir.clone(),
+        kovaaks_game_dir,
+        sensitivity_meta,
+        ..Default::default()
+    }));
     spawn_collector_daemon(shared_state.clone(), data_root);
 
     if headless {
@@ -974,7 +1163,7 @@ fn main() {
         }
     }
 
-    spawn_window_show_enforcer();
+    spawn_window_show_enforcer(start_minimized);
     if let Err(e) = launch_gui(shared_state, sessions_dir) {
         eprintln!("[GUI Error] {}", e);
     }

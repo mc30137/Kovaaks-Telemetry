@@ -7,3 +7,10 @@ Thumbs.db
 *.tmp
 *.bak
 *.log
+
+# 本机运行时配置（含本机 DPI / 灵敏度 / 目录，不入库）
+telemetry_settings.json
+
+# Agent 本地记忆与临时交付包
+.workbuddy/
+Gemini-UI-上传包/

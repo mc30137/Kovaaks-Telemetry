@@ -5,9 +5,111 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_KOVAAK_PERF_DIR: &str =
-    r"D:\STEAM\steamapps\common\FPSAimTrainer\FPSAimTrainer\performances";
+    r"C:\Program Files (x86)\Steam\steamapps\common\FPSAimTrainer\FPSAimTrainer\performances";
 pub const DEFAULT_KOVAAK_STATS_DIR: &str =
-    r"D:\STEAM\steamapps\common\FPSAimTrainer\FPSAimTrainer\stats";
+    r"C:\Program Files (x86)\Steam\steamapps\common\FPSAimTrainer\FPSAimTrainer\stats";
+
+/// 解析 Steam `libraryfolders.vdf` 文本中的全部 `"path"` 库根目录（跳过无效转义）。
+pub fn parse_steam_library_folders(vdf_content: &str) -> Vec<PathBuf> {
+    let mut libs = Vec::new();
+    for line in vdf_content.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("\"path\"") {
+            continue;
+        }
+        let rest = trimmed[6..].trim();
+        if let Some(stripped) = rest.strip_prefix('"') {
+            if let Some(end_idx) = stripped.find('"') {
+                let raw = stripped[..end_idx].replace("\\\\", "\\");
+                if !raw.trim().is_empty() {
+                    let pb = PathBuf::from(raw.trim());
+                    if !libs.contains(&pb) {
+                        libs.push(pb);
+                    }
+                }
+            }
+        }
+    }
+    libs
+}
+
+fn check_fps_aim_trainer_dir(candidate: &Path) -> Option<PathBuf> {
+    if candidate.join("performances").is_dir() || candidate.join("stats").is_dir() {
+        return Some(candidate.to_path_buf());
+    }
+    let nested = candidate.join("FPSAimTrainer");
+    if nested.join("performances").is_dir() || nested.join("stats").is_dir() {
+        return Some(nested);
+    }
+    None
+}
+
+/// 自动探测本机 KovaaK's (`FPSAimTrainer`) 游戏子目录（无个人硬编码盘符依赖）。
+///
+/// 探测优先级：
+/// 1. 环境变量 `KOVAAKS_GAME_DIR`；
+/// 2. 遍历 Windows `C`..`Z` 盘符下的常见 Steam 安装目录，并解析 `steamapps/libraryfolders.vdf` 全部游戏库；
+/// 3. 均未命中时返回 `None`，由调用方回退至默认常量。
+pub fn detect_kovaaks_game_dir() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("KOVAAKS_GAME_DIR") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            if let Some(found) = check_fps_aim_trainer_dir(Path::new(trimmed)) {
+                return Some(found);
+            }
+        }
+    }
+
+    let mut steam_libs: Vec<PathBuf> = Vec::new();
+    for drv in 'C'..='Z' {
+        let root = PathBuf::from(format!("{}:\\", drv));
+        if !root.exists() {
+            continue;
+        }
+        for sub in [
+            r"Program Files (x86)\Steam",
+            r"Program Files\Steam",
+            "Steam",
+            "STEAM",
+            r"Games\Steam",
+            "SteamLibrary",
+        ] {
+            let sr = root.join(sub);
+            if !sr.is_dir() {
+                continue;
+            }
+            if !steam_libs.contains(&sr) {
+                steam_libs.push(sr.clone());
+            }
+            let vdf = sr.join("steamapps").join("libraryfolders.vdf");
+            if let Ok(content) = fs::read_to_string(&vdf) {
+                for lib in parse_steam_library_folders(&content) {
+                    if !steam_libs.contains(&lib) {
+                        steam_libs.push(lib);
+                    }
+                }
+            }
+        }
+    }
+
+    for lib in steam_libs {
+        let c1 = lib
+            .join("steamapps")
+            .join("common")
+            .join("FPSAimTrainer")
+            .join("FPSAimTrainer");
+        if let Some(found) = check_fps_aim_trainer_dir(&c1) {
+            return Some(found);
+        }
+        let c2 = lib.join("common").join("FPSAimTrainer").join("FPSAimTrainer");
+        if let Some(found) = check_fps_aim_trainer_dir(&c2) {
+            return Some(found);
+        }
+    }
+
+    None
+}
 
 /// Stats.csv 可能比同局 `.perf` 早约 1ms 落盘（见 AGENTS.md 瓶颈 1）。
 /// 发现新 CSV 后先等待该宽限期，让 `.perf` 有机会先被解析，避免提前排空环形缓冲。
@@ -364,11 +466,20 @@ pub struct PerfWatcher {
 
 impl PerfWatcher {
     pub fn new() -> Self {
-        Self::with_dirs(
-            PathBuf::from(DEFAULT_KOVAAK_PERF_DIR),
-            PathBuf::from(DEFAULT_KOVAAK_STATS_DIR),
-            CSV_PERF_GRACE,
-        )
+        Self::from_game_dir(detect_kovaaks_game_dir().as_deref())
+    }
+
+    /// 根据显式提供的 KovaaK's 游戏目录（或自动探测结果）构造监听器。
+    pub fn from_game_dir(game_dir: Option<&Path>) -> Self {
+        if let Some(dir) = game_dir.and_then(check_fps_aim_trainer_dir) {
+            Self::with_dirs(dir.join("performances"), dir.join("stats"), CSV_PERF_GRACE)
+        } else {
+            Self::with_dirs(
+                PathBuf::from(DEFAULT_KOVAAK_PERF_DIR),
+                PathBuf::from(DEFAULT_KOVAAK_STATS_DIR),
+                CSV_PERF_GRACE,
+            )
+        }
     }
 
     /// 可注入目录与 CSV 宽限期的构造器（便于单元/集成测试使用临时目录）。
@@ -1211,5 +1322,30 @@ mod tests {
         let pick = pick_frames_for_perf(Some((200_000.0, stash)), ring, 98);
         assert_eq!(span_shots(&pick.frames), 98, "过期 stash 应被丢弃，使用 ring");
         assert!(pick.reason.contains("无 stash"));
+    }
+
+    #[test]
+    fn test_parse_steam_library_folders_vdf() {
+        let vdf = r#"
+"libraryfolders"
+{
+	"0"
+	{
+		"path"		"C:\\Program Files (x86)\\Steam"
+	}
+	"1"
+	{
+		"path"		"E:\\Games\\SteamLibrary"
+	}
+}
+"#;
+        let libs = parse_steam_library_folders(vdf);
+        assert_eq!(
+            libs,
+            vec![
+                PathBuf::from(r"C:\Program Files (x86)\Steam"),
+                PathBuf::from(r"E:\Games\SteamLibrary"),
+            ]
+        );
     }
 }

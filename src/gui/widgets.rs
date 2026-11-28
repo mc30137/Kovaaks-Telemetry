@@ -10,6 +10,7 @@ use std::path::Path;
 use eframe::egui::{self, *};
 
 use crate::gui::data::is_continuous_beam_tracking;
+use crate::gui::i18n::{tr, UiLang};
 use crate::gui::theme::palette;
 use crate::types::*;
 
@@ -23,29 +24,79 @@ pub(crate) fn render_kpi_card(
     egui::Frame::none()
         .fill(palette::BG_CARD)
         .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(68.0);
+            ui.set_min_height(78.0);
             ui.horizontal(|ui| {
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(4.0, 12.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(dot_rect, Rounding::same(2.0), accent);
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 3.0, accent);
                 ui.label(
                     RichText::new(title)
-                        .size(11.0)
+                        .size(11.5)
                         .color(palette::TEXT_SECONDARY),
                 );
             });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(big_value)
+                    .size(21.5)
+                    .strong()
+                    .color(palette::TEXT_PRIMARY),
+            );
             ui.add_space(2.0);
-            ui.label(RichText::new(big_value).size(19.0).strong().color(accent));
             ui.label(
                 RichText::new(sub_text)
                     .size(10.5)
                     .color(palette::TEXT_MUTED),
             );
         });
+}
+
+/// Aimlabs 风格分段胶囊切换条（外槽深炭黑 + 激活项纯白/亮底高对比文字）
+pub(crate) fn render_segmented_pill_bar<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    egui::Frame::none()
+        .fill(palette::BG_ROOT)
+        .stroke(Stroke::new(1.0, palette::BORDER))
+        .rounding(Rounding::same(16.0))
+        .inner_margin(Margin::symmetric(4.0, 3.0))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                for &(opt, label) in options {
+                    let active = *value == opt;
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .size(11.5)
+                            .strong()
+                            .color(if active {
+                                palette::TEXT_DARK
+                            } else {
+                                palette::TEXT_SECONDARY
+                            }),
+                    )
+                    .fill(if active {
+                        palette::TEXT_PRIMARY
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(13.0))
+                    .min_size(Vec2::new(0.0, 24.0));
+                    if ui.add(btn).clicked() && !active {
+                        *value = opt;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
 }
 
 pub(crate) fn draw_mini_line_chart(
@@ -58,17 +109,33 @@ pub(crate) fn draw_mini_line_chart(
     highlight_idx: Option<usize>,
 ) {
     egui::Frame::none()
-        .fill(palette::BG_ROOT)
+        .fill(palette::BG_CANVAS)
         .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(6.0))
-        .inner_margin(Margin::symmetric(8.0, 6.0))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(11.5).strong().color(color));
-            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(title)
+                        .size(12.0)
+                        .strong()
+                        .color(palette::TEXT_PRIMARY),
+                );
+                if let Some(&last_v) = values.last() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        render_mini_pill(
+                            ui,
+                            &format!("最新: {:.1}{}", last_v, unit),
+                            color,
+                        );
+                    });
+                }
+            });
+            ui.add_space(6.0);
 
             let w = ui.available_width().max(120.0);
-            let h = 115.0;
+            let h = 122.0;
             let (resp, painter) = ui.allocate_painter(Vec2::new(w, h), Sense::hover());
             let rect = resp.rect;
             let plot = Rect::from_min_max(
@@ -100,6 +167,40 @@ pub(crate) fn draw_mini_line_chart(
                 )
             };
 
+            // 细水平参考网格与均值虚线
+            let grid_stroke = Stroke::new(0.7, Color32::from_rgba_unmultiplied(100, 116, 139, 36));
+            painter.line_segment(
+                [
+                    Pos2::new(plot.min.x, plot.center().y),
+                    Pos2::new(plot.max.x, plot.center().y),
+                ],
+                grid_stroke,
+            );
+            let mean_v = values.iter().sum::<f32>() / (n as f32).max(1.0);
+            let mean_y = map_p(0, mean_v).y;
+            draw_dashed_line(
+                &painter,
+                Pos2::new(plot.min.x, mean_y),
+                Pos2::new(plot.max.x, mean_y),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(244, 82, 196, 110)),
+                5.0,
+                4.0,
+            );
+
+            // 柔和面积填充（Aimlabs 折线下方暗色光晕）
+            let area_fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
+            for i in 0..n.saturating_sub(1) {
+                let p0 = map_p(i, values[i]);
+                let p1 = map_p(i + 1, values[i + 1]);
+                let b0 = Pos2::new(p0.x, plot.max.y);
+                let b1 = Pos2::new(p1.x, plot.max.y);
+                painter.add(Shape::convex_polygon(
+                    vec![p0, p1, b1, b0],
+                    area_fill,
+                    Stroke::NONE,
+                ));
+            }
+
             // 折线
             for i in 0..n.saturating_sub(1) {
                 painter.line_segment(
@@ -112,7 +213,16 @@ pub(crate) fn draw_mini_line_chart(
             for i in 0..n {
                 let p = map_p(i, values[i]);
                 let is_hi = highlight_idx == Some(i);
-                painter.circle_filled(p, if is_hi { 5.0 } else { 3.5 }, if is_hi { palette::GOLD } else { color });
+                painter.circle_filled(
+                    p,
+                    if is_hi { 5.0 } else { 3.5 },
+                    if is_hi { palette::GOLD } else { palette::TEXT_PRIMARY },
+                );
+                painter.circle_stroke(
+                    p,
+                    if is_hi { 5.0 } else { 3.5 },
+                    Stroke::new(1.5, if is_hi { palette::GOLD } else { color }),
+                );
                 painter.text(
                     Pos2::new(p.x, p.y - 7.0),
                     Align2::CENTER_BOTTOM,
@@ -344,31 +454,79 @@ pub(crate) fn render_section_card(
     egui::Frame::none()
         .fill(palette::BG_CARD)
         .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(12.0, 10.0))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::symmetric(16.0, 14.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new(title)
-                    .size(13.5)
+                    .size(14.0)
                     .strong()
                     .color(palette::TEXT_PRIMARY),
             );
-            ui.add_space(6.0);
+            ui.add_space(8.0);
+            add_contents(ui);
+        });
+}
+
+/// Aimlabs 风格卡片骨架：左上角标题 + 右上角紧凑数值胶囊
+pub(crate) fn render_section_card_with_badge(
+    ui: &mut egui::Ui,
+    title: &str,
+    badge_text: &str,
+    badge_color: Color32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::none()
+        .fill(palette::BG_CARD)
+        .stroke(Stroke::new(1.0, palette::BORDER))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::symmetric(16.0, 14.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(title)
+                        .size(14.0)
+                        .strong()
+                        .color(palette::TEXT_PRIMARY),
+                );
+                if !badge_text.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::Frame::none()
+                            .fill(palette::BG_CARD_ALT)
+                            .stroke(Stroke::new(1.0, palette::BORDER))
+                            .rounding(Rounding::same(12.0))
+                            .inner_margin(Margin::symmetric(10.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(badge_text)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(badge_color),
+                                );
+                            });
+                    });
+                }
+            });
+            ui.add_space(8.0);
             add_contents(ui);
         });
 }
 
 /// 渲染一枚小徽章，返回其 [`egui::Response`] 以便调用方追加 `on_hover_text` 说明。
 pub(crate) fn render_mini_pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
+    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 22);
     egui::Frame::none()
         .fill(bg)
-        .stroke(Stroke::new(0.8, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 110)))
-        .rounding(Rounding::same(4.0))
-        .inner_margin(Margin::symmetric(6.0, 2.0))
+        .stroke(Stroke::new(0.9, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95)))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(7.0, 2.0))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).strong().color(color));
+            ui.add(
+                egui::Label::new(RichText::new(text).size(10.5).strong().color(color))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
         })
         .response
 }
@@ -382,7 +540,7 @@ pub(crate) fn render_legend_dot(ui: &mut egui::Ui, color: Color32, text: &str) {
     });
 }
 
-pub(crate) fn render_shot_tooltip(ui: &mut egui::Ui, shot: &ShotEventRecord) {
+pub(crate) fn render_shot_tooltip(ui: &mut egui::Ui, shot: &ShotEventRecord, lang: UiLang) {
     let total_ms = shot.ttfm_ms + shot.primary_flick_ms + shot.micro_corr_ms + shot.trigger_delay_ms;
     ui.label(
         RichText::new(format!(
@@ -399,57 +557,93 @@ pub(crate) fn render_shot_tooltip(ui: &mut egui::Ui, shot: &ShotEventRecord) {
         }),
     );
     ui.label(format!(
-        "落点: (u={:+.2}, v={:+.2}, r={:.2}R)  方向: {}",
-        shot.u_norm, shot.v_norm, shot.r_norm, shot.direction_sector
+        "{}: (u={:+.2}, v={:+.2}, r={:.2}R)  {}: {}",
+        tr(lang, "落点", "Hit"),
+        shot.u_norm,
+        shot.v_norm,
+        shot.r_norm,
+        tr(lang, "方向", "Dir"),
+        shot.direction_sector
     ));
     ui.label(format!(
-        "拉枪角: {:.1}°  •  着陆: {} ({:.2})",
-        shot.flick_angle_deg, shot.landing_type, shot.landing_ratio
+        "{}: {:.1}°  •  {}: {} ({:.2})",
+        tr(lang, "拉枪角", "Flick"),
+        shot.flick_angle_deg,
+        tr(lang, "着陆", "Landing"),
+        short_landing_label(&shot.landing_type, lang),
+        shot.landing_ratio
     ));
     ui.label(format!(
-        "耗时: {:.0}ms (TTFM {:.0} + 主拉 {:.0} + 微调 {:.0} + 扳机 {:.0})",
-        total_ms, shot.ttfm_ms, shot.primary_flick_ms, shot.micro_corr_ms, shot.trigger_delay_ms
+        "{}: {:.0}ms (TTFM {:.0} + {} {:.0} + {} {:.0} + {} {:.0})",
+        tr(lang, "耗时", "Total"),
+        total_ms,
+        shot.ttfm_ms,
+        tr(lang, "主拉", "Flick"),
+        shot.primary_flick_ms,
+        tr(lang, "微调", "Micro"),
+        shot.micro_corr_ms,
+        tr(lang, "扳机", "Trig"),
+        shot.trigger_delay_ms
     ));
     ui.label(format!(
-        "路径效率: {:.1}%  •  点击漂移: {:.3}R",
+        "{}: {:.1}%  •  {}: {:.3}R",
+        tr(lang, "路径效率", "Path Eff"),
         shot.path_eff * 100.0,
+        tr(lang, "点击漂移", "Click Drift"),
         shot.pre_click_drift_norm
     ));
 }
 
-pub(crate) fn render_error_banner(ui: &mut egui::Ui, err: &str) {
+pub(crate) fn render_error_banner(ui: &mut egui::Ui, err: &str, lang: UiLang) {
     egui::Frame::none()
-        .fill(Color32::from_rgb(55, 22, 26))
+        .fill(Color32::from_rgb(38, 18, 22))
         .stroke(Stroke::new(1.0, palette::RED))
-        .rounding(Rounding::same(8.0))
+        .rounding(Rounding::same(12.0))
         .inner_margin(Margin::same(14.0))
         .show(ui, |ui| {
-            ui.label(RichText::new("报告加载失败").size(15.0).strong().color(palette::RED));
+            ui.label(
+                RichText::new(tr(lang, "报告加载失败", "Failed to load report"))
+                    .size(15.0)
+                    .strong()
+                    .color(palette::RED),
+            );
             ui.add_space(4.0);
             ui.label(RichText::new(err).color(palette::TEXT_PRIMARY));
         });
 }
 
-pub(crate) fn render_empty_state(ui: &mut egui::Ui, sessions_dir: &Path) {
+pub(crate) fn render_empty_state(ui: &mut egui::Ui, sessions_dir: &Path, lang: UiLang) {
     ui.centered_and_justified(|ui| {
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new("暂无可展示的 KovaaK's 遥测报告")
-                    .size(18.0)
-                    .strong()
-                    .color(palette::TEXT_PRIMARY),
+                RichText::new(tr(
+                    lang,
+                    "暂无可展示的 KovaaK's 遥测报告",
+                    "No KovaaK's Telemetry Reports Found",
+                ))
+                .size(18.0)
+                .strong()
+                .color(palette::TEXT_PRIMARY),
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new(format!("扫描目录: {}", sessions_dir.display()))
-                    .size(12.0)
-                    .color(palette::TEXT_MUTED),
+                RichText::new(format!(
+                    "{}: {}",
+                    tr(lang, "扫描目录", "Directory"),
+                    sessions_dir.display()
+                ))
+                .size(12.0)
+                .color(palette::TEXT_MUTED),
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new("完成一局训练后将自动导出并加载分析报告，或在左侧边栏点击“刷新”。")
-                    .size(12.0)
-                    .color(palette::TEXT_SECONDARY),
+                RichText::new(tr(
+                    lang,
+                    "完成一局训练后将自动导出并加载分析报告，或在左侧边栏点击“刷新”。",
+                    "Finish a run to auto-export a report, or click Refresh on the left sidebar.",
+                ))
+                .size(12.0)
+                .color(palette::TEXT_SECONDARY),
             );
         });
     });
@@ -479,31 +673,31 @@ pub(crate) fn landing_type_color(landing_type: &str) -> Color32 {
     }
 }
 
-pub(crate) fn short_landing_label(landing_type: &str) -> &'static str {
+pub(crate) fn short_landing_label(landing_type: &str, lang: UiLang) -> &'static str {
     if landing_type.eq_ignore_ascii_case("ON_TARGET_INITIAL")
         || landing_type.eq_ignore_ascii_case("ON_TARGET")
     {
-        "一步到位"
+        tr(lang, "一步到位", "On-Target")
     } else if landing_type.eq_ignore_ascii_case("OVERSHOOT") {
-        "过冲"
+        tr(lang, "过冲", "Overshoot")
     } else if landing_type.eq_ignore_ascii_case("UNDERSHOOT") {
-        "不足"
+        tr(lang, "不足", "Undershoot")
     } else {
-        "其他"
+        tr(lang, "其他", "Other")
     }
 }
 
 pub(crate) fn render_backfill_warning_banner(ui: &mut egui::Ui, title: &str, desc: &str) {
     egui::Frame::none()
-        .fill(Color32::from_rgb(48, 34, 16))
-        .stroke(Stroke::new(1.5, palette::AMBER))
-        .rounding(Rounding::same(8.0))
+        .fill(Color32::from_rgb(32, 26, 16))
+        .stroke(Stroke::new(1.2, palette::AMBER))
+        .rounding(Rounding::same(12.0))
         .inner_margin(Margin::symmetric(14.0, 10.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new(format!("⚠ {}", title))
-                    .size(13.5)
+                    .size(13.0)
                     .strong()
                     .color(palette::AMBER),
             );
@@ -548,15 +742,15 @@ pub(crate) fn parse_pull_direction_vec(dir: &str) -> Option<(f32, f32)> {
     }
 }
 
-pub(crate) fn describe_offset_quadrant(u: f32, v: f32, threshold: f32) -> &'static str {
+pub(crate) fn describe_offset_quadrant(u: f32, v: f32, threshold: f32, lang: UiLang) -> &'static str {
     if u.abs() < threshold && v.abs() < threshold {
-        return "居中稳定";
+        return tr(lang, "居中稳定", "Centered");
     }
     match (u >= 0.0, v >= 0.0) {
-        (true, true) => "偏向右上象限",
-        (false, true) => "偏向左上象限",
-        (false, false) => "偏向左下象限",
-        (true, false) => "偏向右下象限",
+        (true, true) => tr(lang, "偏向右上象限", "Top-Right bias"),
+        (false, true) => tr(lang, "偏向左上象限", "Top-Left bias"),
+        (false, false) => tr(lang, "偏向左下象限", "Bottom-Left bias"),
+        (true, false) => tr(lang, "偏向右下象限", "Bottom-Right bias"),
     }
 }
 
@@ -577,20 +771,28 @@ pub(crate) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 // 跟靶同步动力学共用视图（Tab 3 / Tab 4 在连续光束跟靶会话下复用）
 // ============================================================================
 
-pub(crate) fn draw_tracking_analysis_section(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
-    let tr = &report.tracking_analysis;
-    if !tr.applicable {
+pub(crate) fn draw_tracking_analysis_section(
+    ui: &mut egui::Ui,
+    report: &AiCoachSessionReport,
+    lang: UiLang,
+) {
+    let tr_data = &report.tracking_analysis;
+    if !tr_data.applicable {
         egui::Frame::none()
-            .fill(palette::BG_ROOT)
+            .fill(palette::BG_CANVAS)
             .stroke(Stroke::new(1.0, palette::BORDER))
-            .rounding(Rounding::same(6.0))
+            .rounding(Rounding::same(10.0))
             .inner_margin(Margin::symmetric(14.0, 12.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("当前为点击/甩枪类场景，未触发持续 >300ms 的移动跟靶段")
-                        .size(12.5)
-                        .color(palette::TEXT_MUTED),
+                    RichText::new(tr(
+                        lang,
+                        "当前为点击/甩枪类场景，未触发持续 >300ms 的移动跟靶段",
+                        "No sustained (>300ms) moving-target tracking segments detected.",
+                    ))
+                    .size(12.5)
+                    .color(palette::TEXT_MUTED),
                 );
             });
         return;
@@ -599,9 +801,10 @@ pub(crate) fn draw_tracking_analysis_section(ui: &mut egui::Ui, report: &AiCoach
     // 速度增益仪表条 (范围 0.5 ~ 1.5，中心 1.0 为完美同步)
     ui.label(
         RichText::new(format!(
-            "速度增益 (Velocity Gain Mean): {:.3}  {}",
-            tr.velocity_gain_mean,
-            match tr.velocity_gain_p25_p75 {
+            "{}: {:.3}  {}",
+            tr(lang, "速度增益 (Velocity Gain Mean)", "Velocity Gain Mean"),
+            tr_data.velocity_gain_mean,
+            match tr_data.velocity_gain_p25_p75 {
                 Some([p25, p75]) => format!("[P25–P75: {:.3} ~ {:.3}]", p25, p75),
                 None => String::new(),
             }
@@ -624,7 +827,7 @@ pub(crate) fn draw_tracking_analysis_section(ui: &mut egui::Ui, report: &AiCoach
     };
 
     // P25-P75 四分位区间带
-    if let Some([p25, p75]) = tr.velocity_gain_p25_p75 {
+    if let Some([p25, p75]) = tr_data.velocity_gain_p25_p75 {
         let x0 = map_gain(p25);
         let x1 = map_gain(p75);
         let iqr_rect = Rect::from_min_max(
@@ -646,19 +849,19 @@ pub(crate) fn draw_tracking_analysis_section(ui: &mut egui::Ui, report: &AiCoach
     );
 
     // Mean 指针
-    let x_mean = map_gain(tr.velocity_gain_mean);
+    let x_mean = map_gain(tr_data.velocity_gain_mean);
     painter.circle_filled(Pos2::new(x_mean, bar_rect.center().y), 6.0, palette::GOLD);
     painter.text(
         Pos2::new(bar_rect.min.x + 6.0, bar_rect.center().y),
         Align2::LEFT_CENTER,
-        "0.5 (滞后)",
+        tr(lang, "0.5 (滞后)", "0.5 (Lag)"),
         FontId::proportional(10.0),
         palette::TEXT_MUTED,
     );
     painter.text(
         Pos2::new(bar_rect.max.x - 6.0, bar_rect.center().y),
         Align2::RIGHT_CENTER,
-        "1.5 (超前)",
+        tr(lang, "1.5 (超前)", "1.5 (Lead)"),
         FontId::proportional(10.0),
         palette::TEXT_MUTED,
     );
@@ -667,85 +870,113 @@ pub(crate) fn draw_tracking_analysis_section(ui: &mut egui::Ui, report: &AiCoach
     ui.columns(3, |cols| {
         render_kpi_card(
             &mut cols[0],
-            "折返反应延迟",
-            &format!("{:.1} ms", tr.reversal_reaction_latency_ms_avg),
-            "目标变向后的平均反应时间",
+            tr(lang, "折返反应延迟", "Reversal Latency"),
+            &format!("{:.1} ms", tr_data.reversal_reaction_latency_ms_avg),
+            tr(lang, "目标变向后的平均反应时间", "Avg delay after target direction change"),
             palette::AMBER,
         );
         render_kpi_card(
             &mut cols[1],
-            "稳态跟靶 RMSE",
-            &format!("{:.3}°", tr.steady_state_rmse_deg),
-            "匀速段均方根误差角",
+            tr(lang, "稳态跟靶 RMSE", "Steady-State RMSE"),
+            &format!("{:.3}°", tr_data.steady_state_rmse_deg),
+            tr(lang, "匀速段均方根误差角", "Angular RMS error during steady tracking"),
             palette::CYAN,
         );
         render_kpi_card(
             &mut cols[2],
-            "靶上保持率 (Time on Target)",
-            &format!("{:.1}%", tr.time_on_target_pct),
-            "准星停留在靶面内的时间占比",
+            tr(lang, "靶上保持率 (Time on Target)", "Time on Target"),
+            &format!("{:.1}%", tr_data.time_on_target_pct),
+            tr(lang, "准星停留在靶面内的时间占比", "Share of frames inside target radius"),
             palette::GREEN,
         );
     });
 }
 
 /// 光束逐 tick 会话的视图口径切换横幅（Tab 3 / Tab 4 共用）。
-///
-/// 光束武器以约 50Hz / 100Hz 逐 tick 写入开火事件，逐 tick 会被解算成「一次甩枪 + 四段反应」，
-/// 由此得到的反应漏斗、拉枪动力学、点击牵拉罗盘与 Fitts 散点均无物理意义。本横幅在光束会话下
-/// 默认声明已切换口径，同时保留显式诊断开关以查看原始点击口径数值。
-///
-/// 区分两种光束场景：连续跟靶展示跟靶同步动力学；光束转火 / 点射只隐藏点击口径（无跟靶段可展示）。
 pub(crate) fn render_tracking_view_switch(
     ui: &mut egui::Ui,
     report: &AiCoachSessionReport,
     show_click_view: &mut bool,
+    lang: UiLang,
 ) {
-    let tr = &report.tracking_analysis;
+    let tr_data = &report.tracking_analysis;
     let tracking_ok = is_continuous_beam_tracking(report);
     let (fill, border, title, desc, accent) = if *show_click_view {
         (
-            Color32::from_rgb(48, 34, 16),
+            Color32::from_rgb(32, 26, 16),
             palette::AMBER,
-            "已强制显示点击口径（诊断用）",
-            format!(
-                "本局为光束武器逐 tick 会话（{} 条事件），下方反应漏斗 / 拉枪动力学 / 点击牵拉均由光束 tick 伪造，不具备物理意义；请优先查看平滑度与震颤指标。",
-                report.shot_events.len()
-            ),
+            tr(lang, "已强制显示点击口径（诊断用）", "Forced Click View (Diagnostics)"),
+            if lang == UiLang::Zh {
+                format!(
+                    "本局为光束武器逐 tick 会话（{} 条事件），下方反应漏斗 / 拉枪动力学 / 点击牵拉均由光束 tick 伪造，不具备物理意义；请优先查看平滑度与震颤指标。",
+                    report.shot_events.len()
+                )
+            } else {
+                format!(
+                    "Beam per-tick session ({} events): reaction funnel / flick kinetics / click pull are artifacts of weapon ticks. Refer to smoothness & tremor instead.",
+                    report.shot_events.len()
+                )
+            },
             palette::AMBER,
         )
     } else if tracking_ok {
         (
-            Color32::from_rgb(16, 40, 48),
+            Color32::from_rgb(14, 29, 30),
             palette::CYAN,
-            "连续光束跟靶会话 — 已自动切换为跟靶同步动力学视图",
-            format!(
-                "光束武器逐 tick 记火（{} 条事件）会把每次 tick 误算成一次甩枪。本视图改展示速度增益 Gain {:.3}、折返延迟 {:.1} ms、稳态 RMSE {:.3}°、在靶率 {:.1}%。",
-                report.shot_events.len(),
-                tr.velocity_gain_mean,
-                tr.reversal_reaction_latency_ms_avg,
-                tr.steady_state_rmse_deg,
-                tr.time_on_target_pct
+            tr(
+                lang,
+                "连续光束跟靶会话 — 已自动切换为跟靶同步动力学视图",
+                "Continuous Beam Tracking — Switched to Tracking Kinetics View",
             ),
+            if lang == UiLang::Zh {
+                format!(
+                    "光束武器逐 tick 记火（{} 条事件）会把每次 tick 误算成一次甩枪。本视图改展示速度增益 Gain {:.3}、折返延迟 {:.1} ms、稳态 RMSE {:.3}°、在靶率 {:.1}%。",
+                    report.shot_events.len(),
+                    tr_data.velocity_gain_mean,
+                    tr_data.reversal_reaction_latency_ms_avg,
+                    tr_data.steady_state_rmse_deg,
+                    tr_data.time_on_target_pct
+                )
+            } else {
+                format!(
+                    "Beam per-tick logging ({} events) cannot be segmented as flicks. Showing Gain {:.3}, Reversal {:.1} ms, RMSE {:.3}°, On-Target {:.1}%.",
+                    report.shot_events.len(),
+                    tr_data.velocity_gain_mean,
+                    tr_data.reversal_reaction_latency_ms_avg,
+                    tr_data.steady_state_rmse_deg,
+                    tr_data.time_on_target_pct
+                )
+            },
             palette::CYAN,
         )
     } else {
         (
-            Color32::from_rgb(16, 40, 48),
+            Color32::from_rgb(14, 29, 30),
             palette::CYAN,
-            "光束逐 tick 转火 / 点射会话 — 已隐藏逐 tick 伪造的点击口径",
-            format!(
-                "光束武器逐 tick 记火（{} 条事件，四段耗时中位远低于人类点击下限），但本局未产生持续 >300ms 的跟靶段，跟靶同步动力学不可用。本视图保留真实的平滑度、震颤与局内疲劳指标。",
-                report.shot_events.len()
+            tr(
+                lang,
+                "光束逐 tick 转火 / 点射会话 — 已隐藏逐 tick 伪造的点击口径",
+                "Beam Per-Tick Switching Session — Click Metrics Hidden",
             ),
+            if lang == UiLang::Zh {
+                format!(
+                    "光束武器逐 tick 记火（{} 条事件，四段耗时中位远低于人类点击下限），但本局未产生持续 >300ms 的跟靶段，跟靶同步动力学不可用。本视图保留真实的平滑度、震颤与局内疲劳指标。",
+                    report.shot_events.len()
+                )
+            } else {
+                format!(
+                    "Beam per-tick logging ({} events) with no >300ms sustained tracking segments. Showing smoothness, tremor and fatigue metrics.",
+                    report.shot_events.len()
+                )
+            },
             palette::CYAN,
         )
     };
 
     egui::Frame::none()
         .fill(fill)
-        .stroke(Stroke::new(1.4, border))
-        .rounding(Rounding::same(8.0))
+        .stroke(Stroke::new(1.2, border))
+        .rounding(Rounding::same(12.0))
         .inner_margin(Margin::symmetric(14.0, 10.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -758,9 +989,9 @@ pub(crate) fn render_tracking_view_switch(
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if *show_click_view {
-                        "恢复光束口径视图"
+                        tr(lang, "恢复光束口径视图", "Restore Beam View")
                     } else {
-                        "改为显示点击口径（仅诊断）"
+                        tr(lang, "改为显示点击口径（仅诊断）", "Show Click View (Diag)")
                     };
                     ui.checkbox(show_click_view, label);
                 });
@@ -771,67 +1002,91 @@ pub(crate) fn render_tracking_view_switch(
 }
 
 /// 光束转火 / 点射场景下替代反应漏斗的说明卡（无跟靶段可展示时的占位）。
-pub(crate) fn draw_beam_switching_notice(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+pub(crate) fn draw_beam_switching_notice(
+    ui: &mut egui::Ui,
+    report: &AiCoachSessionReport,
+    lang: UiLang,
+) {
     let f = &report.reaction_time_funnel_ms;
     egui::Frame::none()
-        .fill(palette::BG_ROOT)
+        .fill(palette::BG_CANVAS)
         .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(6.0))
+        .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("本局无「一次开火 = 一次点击」口径可展示")
-                    .size(12.5)
-                    .strong()
-                    .color(palette::TEXT_PRIMARY),
+                RichText::new(tr(
+                    lang,
+                    "本局无「一次开火 = 一次点击」口径可展示",
+                    "Click-based metrics are not applicable to this beam session",
+                ))
+                .size(12.5)
+                .strong()
+                .color(palette::TEXT_PRIMARY),
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!(
-                    "解算层把 {} 条光束 tick 事件切分成逐条「甩枪」，四段反应漏斗合计仅 {:.1} ms（人类反应下限约 150–250 ms），拉枪幅度中位亦仅数度，因此反应漏斗、拉枪动力学与 Fitts 散点均已隐藏。",
-                    report.shot_events.len(),
-                    f.total_ttfs_avg
-                ))
+                RichText::new(if lang == UiLang::Zh {
+                    format!(
+                        "解算层把 {} 条光束 tick 事件切分成逐条「甩枪」，四段反应漏斗合计仅 {:.1} ms（人类反应下限约 150–250 ms），拉枪幅度中位亦仅数度，因此反应漏斗、拉枪动力学与 Fitts 散点均已隐藏。",
+                        report.shot_events.len(),
+                        f.total_ttfs_avg
+                    )
+                } else {
+                    format!(
+                        "{} beam tick events yield artificial {:.1} ms reaction funnel (< human floor 150–250 ms), so flick/Fitts charts are hidden.",
+                        report.shot_events.len(),
+                        f.total_ttfs_avg
+                    )
+                })
                 .size(11.5)
                 .color(palette::TEXT_SECONDARY),
             );
             ui.add_space(3.0);
             ui.label(
-                RichText::new("可查看下方平滑度与高频震颤（源自 RawInput 真实轨迹），或切回点击口径查看原始解算值。")
-                    .size(11.0)
-                    .color(palette::TEXT_MUTED),
+                RichText::new(tr(
+                    lang,
+                    "可查看下方平滑度与高频震颤（源自 RawInput 真实轨迹），或切回点击口径查看原始解算值。",
+                    "Review smoothness and high-frequency tremor below (derived from true RawInput).",
+                ))
+                .size(11.0)
+                .color(palette::TEXT_MUTED),
             );
         });
 }
 
 /// 平滑度与高频震颤三指标卡：跟靶会话下替代「点击前 12ms 牵拉罗盘」。
-pub(crate) fn draw_smoothness_summary(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+pub(crate) fn draw_smoothness_summary(
+    ui: &mut egui::Ui,
+    report: &AiCoachSessionReport,
+    lang: UiLang,
+) {
     let sm = &report.smoothness_and_mechanics;
     let tremor_alert = sm.high_freq_tremor_8_25hz_power_ratio > 0.18;
     ui.columns(3, |cols| {
         render_kpi_card(
             &mut cols[0],
-            "对数无量纲急动度 (LDLJ)",
+            tr(lang, "对数无量纲急动度 (LDLJ)", "Smoothness (LDLJ)"),
             &format!("{:.3}", sm.log_dimensionless_jerk_avg),
-            "数值越接近 0 表示轨迹越平滑流畅",
+            tr(lang, "数值越接近 0 表示轨迹越平滑流畅", "Closer to 0 indicates smoother motion"),
             palette::CYAN,
         );
         render_kpi_card(
             &mut cols[1],
-            "稳态速度变异系数 (Velocity CV)",
+            tr(lang, "稳态速度变异系数 (Velocity CV)", "Velocity CV"),
             &format!("{:.3}", sm.velocity_cv_steady),
-            "越低表示匀速段速度控制越稳定",
+            tr(lang, "越低表示匀速段速度控制越稳定", "Lower means steadier velocity control"),
             palette::TEAL,
         );
         render_kpi_card(
             &mut cols[2],
-            "8-25Hz 高频生理震颤功率比",
+            tr(lang, "8-25Hz 高频生理震颤功率比", "8-25Hz Tremor Ratio"),
             &format!("{:.3}", sm.high_freq_tremor_8_25hz_power_ratio),
             if tremor_alert {
-                "⚠ 超过 0.18 预警阈值！建议检查握鼠张力或垫面摩擦"
+                tr(lang, "⚠ 超过 0.18 预警阈值！建议检查握鼠张力或垫面摩擦", "⚠ Above 0.18 threshold! Check grip tension")
             } else {
-                "处于正常范围 (≤ 0.18)"
+                tr(lang, "处于正常范围 (≤ 0.18)", "Normal range (≤ 0.18)")
             },
             if tremor_alert {
                 palette::RED
@@ -843,39 +1098,54 @@ pub(crate) fn draw_smoothness_summary(ui: &mut egui::Ui, report: &AiCoachSession
 }
 
 /// 解算层未产出逐发点击事件时的说明卡（Tab 3 / Tab 4 共用）。
-///
-/// 两种常见成因需要向用户讲清楚，否则「0 发」会被误读为脱靶或导出失败：
-/// 1. 任务包 E 起，连续光束跟靶会话在解算层整体抑制伪甩枪事件，`shot_events` 为空数组；
-/// 2. 本局武器 / Bot 句柄未挂载或对局过短，未采到开火序列（此时官方仍可能有成绩）。
-pub(crate) fn draw_no_shot_events_notice(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+pub(crate) fn draw_no_shot_events_notice(
+    ui: &mut egui::Ui,
+    report: &AiCoachSessionReport,
+    lang: UiLang,
+) {
     let ic = &report.session_meta.integrity_check;
     egui::Frame::none()
-        .fill(palette::BG_ROOT)
+        .fill(palette::BG_CANVAS)
         .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(6.0))
+        .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("本局未产出逐发点击事件，点击口径指标不可用")
-                    .size(12.5)
-                    .strong()
-                    .color(palette::TEXT_PRIMARY),
+                RichText::new(tr(
+                    lang,
+                    "本局未产出逐发点击事件，点击口径指标不可用",
+                    "No per-shot click events — click metrics unavailable",
+                ))
+                .size(12.5)
+                .strong()
+                .color(palette::TEXT_PRIMARY),
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!(
-                    "官方记录 {} 发 / 遥测 {} 发，但解算层输出的 shot_events 为 0 条。常见成因：① 光束武器按 tick 记火，伪甩枪事件已被解算层整体抑制；② 本局武器 / Bot 句柄未挂载或对局过短，未采到开火序列。",
-                    ic.official_shots_fired, ic.telemetry_shots_fired
-                ))
+                RichText::new(if lang == UiLang::Zh {
+                    format!(
+                        "官方记录 {} 发 / 遥测 {} 发，但解算层输出的 shot_events 为 0 条。常见成因：① 光束武器按 tick 记火，伪甩枪事件已被解算层整体抑制；② 本局武器 / Bot 句柄未挂载或对局过短，未采到开火序列。",
+                        ic.official_shots_fired, ic.telemetry_shots_fired
+                    )
+                } else {
+                    format!(
+                        "Official {} / Telemetry {} shots, with 0 per-shot events (suppressed beam-tick session or brief unmounted run).",
+                        ic.official_shots_fired, ic.telemetry_shots_fired
+                    )
+                })
                 .size(11.5)
                 .color(palette::TEXT_SECONDARY),
             );
             ui.add_space(3.0);
             ui.label(
-                RichText::new("反应漏斗、拉枪动力学、Fitts 散点与点击前牵拉罗盘均依赖逐发事件，故本视图不渲染这些图表；下方平滑度、震颤与局内分段疲劳仍由 RawInput 真实轨迹解算，可正常参考。")
-                    .size(11.0)
-                    .color(palette::TEXT_MUTED),
+                RichText::new(tr(
+                    lang,
+                    "反应漏斗、拉枪动力学、Fitts 散点与点击前牵拉罗盘均依赖逐发事件，故本视图不渲染这些图表；下方平滑度、震颤与局内分段疲劳仍由 RawInput 真实轨迹解算，可正常参考。",
+                    "Reaction funnel, flick kinetics, Fitts scatter and click-pull compass are omitted; smoothness, tremor and fatigue below remain valid.",
+                ))
+                .size(11.0)
+                .color(palette::TEXT_MUTED),
             );
         });
 }

@@ -6,6 +6,7 @@ use eframe::egui::{self, *};
 
 use crate::gui::app::{TabSharedContext, TelemetryTab};
 use crate::gui::data::*;
+use crate::gui::i18n::{tr, UiLang};
 use crate::gui::theme::palette;
 use crate::gui::widgets::*;
 use crate::types::*;
@@ -21,14 +22,14 @@ enum PolarMetric {
 }
 
 impl PolarMetric {
-    fn label(self) -> &'static str {
+    fn label_i18n(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Accuracy => "命中率 (%)",
-            Self::Overshoot => "过冲率 (%)",
-            Self::Undershoot => "不足率 (%)",
-            Self::PeakVel => "峰值角速度 (°/s)",
-            Self::PathEff => "路径效率 (%)",
-            Self::SampleCount => "样本分布 (发)",
+            Self::Accuracy => tr(lang, "命中率 (%)", "Accuracy (%)"),
+            Self::Overshoot => tr(lang, "过冲率 (%)", "Overshoot (%)"),
+            Self::Undershoot => tr(lang, "不足率 (%)", "Undershoot (%)"),
+            Self::PeakVel => tr(lang, "峰值角速度 (°/s)", "Peak Vel (°/s)"),
+            Self::PathEff => tr(lang, "路径效率 (%)", "Path Eff (%)"),
+            Self::SampleCount => tr(lang, "样本分布 (发)", "Shots"),
         }
     }
 
@@ -74,14 +75,14 @@ enum TrackingPolarMetric {
 }
 
 impl TrackingPolarMetric {
-    fn label(self) -> &'static str {
+    fn label_i18n(self, lang: UiLang) -> &'static str {
         match self {
-            Self::TimeOnTarget => "在靶率 (%)",
-            Self::VelocityGain => "速度增益 (x)",
-            Self::RmseDeg => "稳态 RMSE (°)",
-            Self::LagPct => "滞后率 (%)",
-            Self::LeadPct => "超前率 (%)",
-            Self::DurationSec => "样本时长 (s)",
+            Self::TimeOnTarget => tr(lang, "在靶率 (%)", "On-Target (%)"),
+            Self::VelocityGain => tr(lang, "速度增益 (x)", "Vel Gain (x)"),
+            Self::RmseDeg => tr(lang, "稳态 RMSE (°)", "RMSE (°)"),
+            Self::LagPct => tr(lang, "滞后率 (%)", "Lag (%)"),
+            Self::LeadPct => tr(lang, "超前率 (%)", "Lead (%)"),
+            Self::DurationSec => tr(lang, "样本时长 (s)", "Duration (s)"),
         }
     }
 
@@ -124,17 +125,17 @@ impl TrackingPolarMetric {
     }
 }
 
-fn tracking_direction_zh(dir: &str) -> &'static str {
+fn tracking_direction_label(dir: &str, lang: UiLang) -> &'static str {
     match dir {
-        "E" => "目标右移",
-        "NE" => "目标右上移",
-        "N" => "目标上移",
-        "NW" => "目标左上移",
-        "W" => "目标左移",
-        "SW" => "目标左下移",
-        "S" => "目标下移",
-        "SE" => "目标右下移",
-        _ => "目标移动",
+        "E" => tr(lang, "目标右移", "Target Right"),
+        "NE" => tr(lang, "目标右上移", "Target Up-Right"),
+        "N" => tr(lang, "目标上移", "Target Up"),
+        "NW" => tr(lang, "目标左上移", "Target Up-Left"),
+        "W" => tr(lang, "目标左移", "Target Left"),
+        "SW" => tr(lang, "目标左下移", "Target Down-Left"),
+        "S" => tr(lang, "目标下移", "Target Down"),
+        "SE" => tr(lang, "目标右下移", "Target Down-Right"),
+        _ => tr(lang, "目标移动", "Target Moving"),
     }
 }
 
@@ -165,20 +166,29 @@ impl Default for Polar8WayTab {
 
 impl TelemetryTab for Polar8WayTab {
     fn name(&self) -> &'static str {
-        "2. 8-Way Polar & Matrix"
+        "八方向雷达"
     }
 
     fn ui(
         &mut self,
         ui: &mut egui::Ui,
         report: &AiCoachSessionReport,
-        _ctx_state: &mut TabSharedContext<'_>,
+        ctx_state: &mut TabSharedContext<'_>,
     ) {
+        let lang = ctx_state.lang;
         if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
             render_backfill_warning_banner(
                 ui,
-                "RawInput 离线回填模式说明 (8 方向极坐标与各向异性矩阵)",
-                "本局无 3D 靶面落点 (u_norm/v_norm=0)，但 8 方向拉枪扇区、峰值角速度、路径直度效率与过冲/不足率均由真实 1000Hz/125Hz RawInput 鼠标轨迹与官方命中事件解算，可正常参考。",
+                tr(
+                    lang,
+                    "RawInput 离线回填模式说明 (8 方向极坐标与各向异性矩阵)",
+                    "Backfilled RawInput Mode Note (8-Way Polar & Anisotropy Matrix)",
+                ),
+                tr(
+                    lang,
+                    "本局无 3D 靶面落点 (u_norm/v_norm=0)，但 8 方向拉枪扇区、峰值角速度、路径直度效率与过冲/不足率均由真实 1000Hz/125Hz RawInput 鼠标轨迹与官方命中事件解算，可正常参考。",
+                    "This run has no 3D target coordinates, but 8-way flick sectors, peak velocity, path efficiency, and overshoot/undershoot rates are computed from real RawInput mouse trajectories and official hits.",
+                ),
             );
             ui.add_space(8.0);
         }
@@ -202,19 +212,19 @@ impl TelemetryTab for Polar8WayTab {
         if has_click_aniso && has_tracking_aniso && !is_tracking_primary {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("分析视图模式:")
+                    RichText::new(tr(lang, "分析视图模式:", "Analysis View:"))
                         .size(12.0)
                         .color(palette::TEXT_SECONDARY),
                 );
                 ui.selectable_value(
                     &mut self.prefer_tracking_polar_when_both,
                     false,
-                    "甩枪八方向",
+                    tr(lang, "甩枪八方向", "Flick 8-Way"),
                 );
                 ui.selectable_value(
                     &mut self.prefer_tracking_polar_when_both,
                     true,
-                    "跟枪八方向",
+                    tr(lang, "跟枪八方向", "Tracking 8-Way"),
                 );
             });
             ui.add_space(6.0);
@@ -224,70 +234,102 @@ impl TelemetryTab for Polar8WayTab {
             || (has_click_aniso && has_tracking_aniso && self.prefer_tracking_polar_when_both);
 
         if show_tracking_mode {
-            self.render_tracking_polar_view(ui, report);
+            self.render_tracking_polar_view(ui, report, lang);
             return;
         }
 
         ui.columns(2, |cols| {
             // 左侧：八方向极坐标雷达图
-            render_section_card(&mut cols[0], "八方向极坐标雷达图 (8-Way Polar Radar)", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(
-                        &mut self.overlay_over_under,
-                        "双层叠加对比 (Overshoot% 红 vs Undershoot% 琥珀)",
-                    );
-                });
-                ui.add_space(4.0);
-
-                if !self.overlay_over_under {
+            render_section_card(
+                &mut cols[0],
+                tr(
+                    lang,
+                    "八方向极坐标雷达图 (8-Way Polar Radar)",
+                    "8-Way Polar Radar",
+                ),
+                |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                        for m in [
-                            PolarMetric::Accuracy,
-                            PolarMetric::Overshoot,
-                            PolarMetric::Undershoot,
-                            PolarMetric::PeakVel,
-                            PolarMetric::PathEff,
-                            PolarMetric::SampleCount,
-                        ] {
-                            let active = self.selected_metric == m;
-                            if ui
-                                .selectable_label(
-                                    active,
-                                    RichText::new(m.label()).size(11.5).color(if active {
-                                        m.color()
-                                    } else {
-                                        palette::TEXT_SECONDARY
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                self.selected_metric = m;
-                            }
-                        }
+                        ui.checkbox(
+                            &mut self.overlay_over_under,
+                            tr(
+                                lang,
+                                "双层叠加对比 (Overshoot% 红 vs Undershoot% 琥珀)",
+                                "Overlay Comparison (Overshoot% Red vs Undershoot% Amber)",
+                            ),
+                        );
                     });
-                } else {
-                    ui.horizontal(|ui| {
-                        render_legend_dot(ui, palette::RED, "过冲率 Overshoot%");
-                        render_legend_dot(ui, palette::AMBER, "不足率 Undershoot%");
-                    });
-                }
+                    ui.add_space(4.0);
 
-                ui.add_space(6.0);
-                self.draw_polar_radar(ui, &sectors);
-            });
+                    if !self.overlay_over_under {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                            for m in [
+                                PolarMetric::Accuracy,
+                                PolarMetric::Overshoot,
+                                PolarMetric::Undershoot,
+                                PolarMetric::PeakVel,
+                                PolarMetric::PathEff,
+                                PolarMetric::SampleCount,
+                            ] {
+                                let active = self.selected_metric == m;
+                                if ui
+                                    .selectable_label(
+                                        active,
+                                        RichText::new(m.label_i18n(lang)).size(11.5).color(if active {
+                                            m.color()
+                                        } else {
+                                            palette::TEXT_SECONDARY
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    self.selected_metric = m;
+                                }
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            render_legend_dot(
+                                ui,
+                                palette::RED,
+                                tr(lang, "过冲率 Overshoot%", "Overshoot%"),
+                            );
+                            render_legend_dot(
+                                ui,
+                                palette::AMBER,
+                                tr(lang, "不足率 Undershoot%", "Undershoot%"),
+                            );
+                        });
+                    }
+
+                    ui.add_space(6.0);
+                    self.draw_polar_radar(ui, &sectors, lang);
+                },
+            );
 
             // 右侧：八方向全指标对比矩阵表 & 弱项诊断
             cols[1].vertical(|ui| {
-                render_section_card(ui, "八方向全指标对比矩阵 (Directional Anisotropy Matrix)", |ui| {
-                    draw_anisotropy_table(ui, &sectors);
-                });
+                render_section_card(
+                    ui,
+                    tr(
+                        lang,
+                        "八方向全指标对比矩阵 (Directional Anisotropy Matrix)",
+                        "Directional Anisotropy Matrix",
+                    ),
+                    |ui| {
+                        draw_anisotropy_table(ui, &sectors, lang);
+                    },
+                );
 
                 ui.add_space(10.0);
 
-                render_section_card(ui, "各向异性弱项自动诊断", |ui| {
-                    draw_anisotropy_diagnosis(ui, &sectors);
-                });
+                render_section_card(
+                    ui,
+                    tr(lang, "各向异性弱项自动诊断", "Anisotropy Weakness Diagnosis"),
+                    |ui| {
+                        draw_anisotropy_diagnosis(ui, &sectors, lang);
+                    },
+                );
             });
         });
     }
@@ -298,6 +340,7 @@ impl Polar8WayTab {
         &self,
         ui: &mut egui::Ui,
         sectors: &[(&str, f32, &DirectionalSectorStats); 8],
+        lang: UiLang,
     ) {
         let avail = ui.available_width().clamp(300.0, 520.0);
         let (response, painter) = ui.allocate_painter(Vec2::splat(avail), Sense::hover());
@@ -305,8 +348,8 @@ impl Polar8WayTab {
         let center = rect.center();
         let radius = avail * 0.36;
 
-        painter.rect_filled(rect, Rounding::same(8.0), Color32::from_rgb(14, 18, 26));
-        painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
+        painter.rect_filled(rect, Rounding::same(10.0), palette::BG_CANVAS);
+        painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, palette::BORDER));
 
         // 4 层同心网格环
         let grid_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(100, 116, 139, 75));
@@ -384,17 +427,31 @@ impl Polar8WayTab {
                 let (dir_name, _, st) = sectors[idx];
                 response.on_hover_ui_at_pointer(|ui| {
                     ui.label(
-                        RichText::new(format!("方向 {}  (样本 {} 发)", dir_name, st.count))
-                            .strong()
-                            .color(palette::CYAN),
+                        RichText::new(match lang {
+                            UiLang::Zh => format!("方向 {}  (样本 {} 发)", dir_name, st.count),
+                            UiLang::En => format!("Direction {}  ({} shots)", dir_name, st.count),
+                        })
+                        .strong()
+                        .color(palette::CYAN),
                     );
-                    ui.label(format!("命中率: {:.1}%", st.acc_pct));
+                    ui.label(format!("{}: {:.1}%", tr(lang, "命中率", "Accuracy"), st.acc_pct));
                     ui.label(format!(
-                        "过冲: {:.1}%  |  不足: {:.1}%",
-                        st.overshoot_pct, st.undershoot_pct
+                        "{}: {:.1}%  |  {}: {:.1}%",
+                        tr(lang, "过冲", "Overshoot"),
+                        st.overshoot_pct,
+                        tr(lang, "不足", "Undershoot"),
+                        st.undershoot_pct
                     ));
-                    ui.label(format!("峰值角速度: {:.1} °/s", st.avg_peak_vel));
-                    ui.label(format!("路径直度效率: {:.1}%", st.path_eff * 100.0));
+                    ui.label(format!(
+                        "{}: {:.1} °/s",
+                        tr(lang, "峰值角速度", "Peak Vel"),
+                        st.avg_peak_vel
+                    ));
+                    ui.label(format!(
+                        "{}: {:.1}%",
+                        tr(lang, "路径直度效率", "Path Efficiency"),
+                        st.path_eff * 100.0
+                    ));
                 });
             }
         }
@@ -403,6 +460,7 @@ impl Polar8WayTab {
         &self,
         ui: &mut egui::Ui,
         sectors: &[(&str, f32, &TrackingDirectionalSectorStats); 8],
+        lang: UiLang,
     ) {
         let avail = ui.available_width().clamp(300.0, 520.0);
         let (response, painter) = ui.allocate_painter(Vec2::splat(avail), Sense::hover());
@@ -410,8 +468,8 @@ impl Polar8WayTab {
         let center = rect.center();
         let radius = avail * 0.36;
 
-        painter.rect_filled(rect, Rounding::same(8.0), Color32::from_rgb(14, 18, 26));
-        painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
+        painter.rect_filled(rect, Rounding::same(10.0), palette::BG_CANVAS);
+        painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, palette::BORDER));
 
         // 4 层同心网格环
         let grid_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(100, 116, 139, 75));
@@ -478,7 +536,7 @@ impl Polar8WayTab {
                 painter.text(
                     Pos2::new(center.x - 4.0, center.y - sync_r),
                     Align2::RIGHT_BOTTOM,
-                    "1.0x 同步",
+                    tr(lang, "1.0x 同步", "1.0x Sync"),
                     FontId::proportional(9.5),
                     palette::GREEN,
                 );
@@ -513,73 +571,118 @@ impl Polar8WayTab {
                 let (dir_name, _, st) = sectors[idx];
                 response.on_hover_ui_at_pointer(|ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "{} ({})  •  {:.2}s ({} 帧)",
-                            dir_name,
-                            tracking_direction_zh(dir_name),
-                            st.duration_sec,
-                            st.sample_frames
-                        ))
+                        RichText::new(match lang {
+                            UiLang::Zh => format!(
+                                "{} ({})  •  {:.2}s ({} 帧)",
+                                dir_name,
+                                tracking_direction_label(dir_name, lang),
+                                st.duration_sec,
+                                st.sample_frames
+                            ),
+                            UiLang::En => format!(
+                                "{} ({})  •  {:.2}s ({} frames)",
+                                dir_name,
+                                tracking_direction_label(dir_name, lang),
+                                st.duration_sec,
+                                st.sample_frames
+                            ),
+                        })
                         .strong()
                         .color(palette::CYAN),
                     );
-                    ui.label(format!("在靶率: {:.1}%", st.time_on_target_pct));
-                    ui.label(format!("速度增益: {:.2}x", st.velocity_gain_mean));
-                    ui.label(format!("稳态 RMSE: {:.2}°", st.rmse_deg));
                     ui.label(format!(
-                        "滞后率: {:.1}%  |  超前率: {:.1}%",
-                        st.lag_pct, st.lead_pct
+                        "{}: {:.1}%",
+                        tr(lang, "在靶率", "On-Target"),
+                        st.time_on_target_pct
                     ));
-                    ui.label(format!("目标均速: {:.1} °/s", st.avg_target_speed_deg_s));
+                    ui.label(format!(
+                        "{}: {:.2}x",
+                        tr(lang, "速度增益", "Vel Gain"),
+                        st.velocity_gain_mean
+                    ));
+                    ui.label(format!(
+                        "{}: {:.2}°",
+                        tr(lang, "稳态 RMSE", "Steady RMSE"),
+                        st.rmse_deg
+                    ));
+                    ui.label(format!(
+                        "{}: {:.1}%  |  {}: {:.1}%",
+                        tr(lang, "滞后率", "Lag"),
+                        st.lag_pct,
+                        tr(lang, "超前率", "Lead"),
+                        st.lead_pct
+                    ));
+                    ui.label(format!(
+                        "{}: {:.1} °/s",
+                        tr(lang, "目标均速", "Avg Target Speed"),
+                        st.avg_target_speed_deg_s
+                    ));
                 });
             }
         }
     }
 
-    fn render_tracking_polar_view(&mut self, ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+    fn render_tracking_polar_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        report: &AiCoachSessionReport,
+        lang: UiLang,
+    ) {
         let Some(ref tr_aniso) = report.tracking_analysis.directional_8way else {
             // 兼容 2026-11-28 之前落盘的旧版跟枪存档（未包含 directional_8way 字段）
-            render_section_card(ui, "跟枪八方向动力学（兼容旧版存档提示）", |ui| {
-                ui.label(
-                    RichText::new("旧版跟枪存档未记录按目标运动方向切分的八方向字段；新对局将自动采集并展示八方向在靶率、速度增益与滞后/超前分布。")
+            render_section_card(
+                ui,
+                tr(
+                    lang,
+                    "跟枪八方向动力学（兼容旧版存档提示）",
+                    "Tracking 8-Way Kinetics (Legacy Save Notice)",
+                ),
+                |ui| {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "旧版跟枪存档未记录按目标运动方向切分的八方向字段；新对局将自动采集并展示八方向在靶率、速度增益与滞后/超前分布。",
+                            "Legacy tracking save lacks directional_8way target-motion breakdown; newer runs record 8-way on-target %, velocity gain, and lag/lead automatically.",
+                        ))
                         .size(12.5)
                         .color(palette::AMBER),
-                );
-                ui.add_space(10.0);
-                let tr = &report.tracking_analysis;
-                if tr.applicable {
-                    ui.columns(4, |cols| {
-                        render_kpi_card(
-                            &mut cols[0],
-                            "整局在靶率",
-                            &format!("{:.1}%", tr.time_on_target_pct),
-                            "r_norm ≤ 1.0 帧占比",
-                            palette::GREEN,
-                        );
-                        render_kpi_card(
-                            &mut cols[1],
-                            "速度增益均值",
-                            &format!("{:.3}x", tr.velocity_gain_mean),
-                            "1.0x 为完全同步",
-                            palette::CYAN,
-                        );
-                        render_kpi_card(
-                            &mut cols[2],
-                            "稳态误差 RMSE",
-                            &format!("{:.2}°", tr.steady_state_rmse_deg),
-                            "角误差均方根",
-                            palette::RED,
-                        );
-                        render_kpi_card(
-                            &mut cols[3],
-                            "变向反应延迟",
-                            &format!("{:.1} ms", tr.reversal_reaction_latency_ms_avg),
-                            "目标折返响应耗时",
-                            palette::AMBER,
-                        );
-                    });
-                }
-            });
+                    );
+                    ui.add_space(10.0);
+                    let tr_data = &report.tracking_analysis;
+                    if tr_data.applicable {
+                        ui.columns(4, |cols| {
+                            render_kpi_card(
+                                &mut cols[0],
+                                tr(lang, "整局在靶率", "On-Target %"),
+                                &format!("{:.1}%", tr_data.time_on_target_pct),
+                                tr(lang, "r_norm ≤ 1.0 帧占比", "Frames with r_norm ≤ 1.0"),
+                                palette::GREEN,
+                            );
+                            render_kpi_card(
+                                &mut cols[1],
+                                tr(lang, "速度增益均值", "Mean Vel Gain"),
+                                &format!("{:.3}x", tr_data.velocity_gain_mean),
+                                tr(lang, "1.0x 为完全同步", "1.0x = exact match"),
+                                palette::CYAN,
+                            );
+                            render_kpi_card(
+                                &mut cols[2],
+                                tr(lang, "稳态误差 RMSE", "Steady RMSE"),
+                                &format!("{:.2}°", tr_data.steady_state_rmse_deg),
+                                tr(lang, "角误差均方根", "Angular error RMS"),
+                                palette::RED,
+                            );
+                            render_kpi_card(
+                                &mut cols[3],
+                                tr(lang, "变向反应延迟", "Reversal Latency"),
+                                &format!("{:.1} ms", tr_data.reversal_reaction_latency_ms_avg),
+                                tr(lang, "目标折返响应耗时", "Direction-reversal lag"),
+                                palette::AMBER,
+                            );
+                        });
+                    }
+                },
+            );
             return;
         };
 
@@ -598,12 +701,20 @@ impl Polar8WayTab {
             // 左侧：跟枪八方向极坐标雷达图
             render_section_card(
                 &mut cols[0],
-                "跟枪八方向极坐标雷达图 (按目标移动方向)",
+                tr(
+                    lang,
+                    "跟枪八方向极坐标雷达图 (按目标移动方向)",
+                    "Tracking 8-Way Polar Radar (By Target Motion)",
+                ),
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(
                             &mut self.tracking_overlay_lag_lead,
-                            "双层叠加对比 (滞后率% 琥珀 vs 超前率% 红)",
+                            tr(
+                                lang,
+                                "双层叠加对比 (滞后率% 琥珀 vs 超前率% 红)",
+                                "Overlay Comparison (Lag% Amber vs Lead% Red)",
+                            ),
                         );
                     });
                     ui.add_space(4.0);
@@ -623,7 +734,7 @@ impl Polar8WayTab {
                                 if ui
                                     .selectable_label(
                                         active,
-                                        RichText::new(m.label()).size(11.5).color(if active {
+                                        RichText::new(m.label_i18n(lang)).size(11.5).color(if active {
                                             m.color()
                                         } else {
                                             palette::TEXT_SECONDARY
@@ -637,13 +748,21 @@ impl Polar8WayTab {
                         });
                     } else {
                         ui.horizontal(|ui| {
-                            render_legend_dot(ui, palette::AMBER, "滞后率 (Gain < 0.85)");
-                            render_legend_dot(ui, palette::RED, "超前率 (Gain > 1.15)");
+                            render_legend_dot(
+                                ui,
+                                palette::AMBER,
+                                tr(lang, "滞后率 (Gain < 0.85)", "Lag % (Gain < 0.85)"),
+                            );
+                            render_legend_dot(
+                                ui,
+                                palette::RED,
+                                tr(lang, "超前率 (Gain > 1.15)", "Lead % (Gain > 1.15)"),
+                            );
                         });
                     }
 
                     ui.add_space(6.0);
-                    self.draw_tracking_polar_radar(ui, &sectors);
+                    self.draw_tracking_polar_radar(ui, &sectors, lang);
                 },
             );
 
@@ -651,17 +770,25 @@ impl Polar8WayTab {
             cols[1].vertical(|ui| {
                 render_section_card(
                     ui,
-                    "跟枪八方向动力学对比矩阵 (按目标运动方向)",
+                    tr(
+                        lang,
+                        "跟枪八方向动力学对比矩阵 (按目标运动方向)",
+                        "Tracking 8-Way Kinetics Matrix (By Target Motion)",
+                    ),
                     |ui| {
-                        draw_tracking_anisotropy_table(ui, &sectors);
+                        draw_tracking_anisotropy_table(ui, &sectors, lang);
                     },
                 );
 
                 ui.add_space(10.0);
 
-                render_section_card(ui, "跟枪方向各向异性自动诊断", |ui| {
-                    draw_tracking_anisotropy_diagnosis(ui, &sectors);
-                });
+                render_section_card(
+                    ui,
+                    tr(lang, "跟枪方向各向异性自动诊断", "Tracking Directional Diagnosis"),
+                    |ui| {
+                        draw_tracking_anisotropy_diagnosis(ui, &sectors, lang);
+                    },
+                );
             });
         });
     }
@@ -737,6 +864,7 @@ fn draw_radar_polygon(
 fn draw_anisotropy_table(
     ui: &mut egui::Ui,
     sectors: &[(&str, f32, &DirectionalSectorStats); 8],
+    lang: UiLang,
 ) {
     let min_acc_idx = sectors
         .iter()
@@ -757,13 +885,13 @@ fn draw_anisotropy_table(
         .spacing([12.0, 7.0])
         .show(ui, |ui| {
             for h in [
-                "方向",
-                "样本数",
-                "命中率",
-                "过冲率",
-                "不足率",
-                "峰值速度(°/s)",
-                "路径效率",
+                tr(lang, "方向", "Dir"),
+                tr(lang, "样本数", "Shots"),
+                tr(lang, "命中率", "Acc"),
+                tr(lang, "过冲率", "Over"),
+                tr(lang, "不足率", "Under"),
+                tr(lang, "峰值速度(°/s)", "Peak(°/s)"),
+                tr(lang, "路径效率", "Path Eff"),
             ] {
                 ui.label(RichText::new(h).size(11.5).strong().color(palette::CYAN));
             }
@@ -840,10 +968,18 @@ fn draw_anisotropy_table(
 fn draw_anisotropy_diagnosis(
     ui: &mut egui::Ui,
     sectors: &[(&str, f32, &DirectionalSectorStats); 8],
+    lang: UiLang,
 ) {
     let valid: Vec<_> = sectors.iter().filter(|(_, _, s)| s.count > 0).collect();
     if valid.is_empty() {
-        ui.label(RichText::new("暂无足够的方向样本数据。").color(palette::TEXT_MUTED));
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "暂无足够的方向样本数据。",
+                "Not enough directional shot samples.",
+            ))
+            .color(palette::TEXT_MUTED),
+        );
         return;
     }
 
@@ -865,34 +1001,58 @@ fn draw_anisotropy_diagnosis(
         .unwrap();
 
     ui.label(
-        RichText::new(format!(
-            "• 命中率最弱扇区：{} ({:.1}%, 样本 {} 发)，较最强方向 {} ({:.1}%) 低 {:.1} 个百分点。",
-            worst_acc.0,
-            worst_acc.2.acc_pct,
-            worst_acc.2.count,
-            best_acc.0,
-            best_acc.2.acc_pct,
-            best_acc.2.acc_pct - worst_acc.2.acc_pct
-        ))
+        RichText::new(match lang {
+            UiLang::Zh => format!(
+                "• 命中率最弱扇区：{} ({:.1}%, 样本 {} 发)，较最强方向 {} ({:.1}%) 低 {:.1} 个百分点。",
+                worst_acc.0,
+                worst_acc.2.acc_pct,
+                worst_acc.2.count,
+                best_acc.0,
+                best_acc.2.acc_pct,
+                best_acc.2.acc_pct - worst_acc.2.acc_pct
+            ),
+            UiLang::En => format!(
+                "• Weakest sector: {} ({:.1}%, {} shots), {:.1} pts below best {} ({:.1}%).",
+                worst_acc.0,
+                worst_acc.2.acc_pct,
+                worst_acc.2.count,
+                best_acc.0,
+                best_acc.2.acc_pct,
+                best_acc.2.acc_pct - worst_acc.2.acc_pct
+            ),
+        })
         .size(12.0)
         .color(palette::RED),
     );
     ui.add_space(4.0);
     ui.label(
-        RichText::new(format!(
-            "• 过冲最高发扇区：{} (过冲率 {:.1}%，峰值角速度 {:.0}°/s)。建议针对该方向练习减速刹车。",
-            worst_over.0, worst_over.2.overshoot_pct, worst_over.2.avg_peak_vel
-        ))
+        RichText::new(match lang {
+            UiLang::Zh => format!(
+                "• 过冲最高发扇区：{} (过冲率 {:.1}%，峰值角速度 {:.0}°/s)。建议针对该方向练习减速刹车。",
+                worst_over.0, worst_over.2.overshoot_pct, worst_over.2.avg_peak_vel
+            ),
+            UiLang::En => format!(
+                "• Highest overshoot: {} ({:.1}%, peak {:.0}°/s). Practice deceleration along this axis.",
+                worst_over.0, worst_over.2.overshoot_pct, worst_over.2.avg_peak_vel
+            ),
+        })
         .size(12.0)
         .color(palette::AMBER),
     );
     ui.add_space(4.0);
     ui.label(
-        RichText::new(format!(
-            "• 路径弯曲最明显方向：{} (路径直度 {:.1}%)。",
-            worst_eff.0,
-            worst_eff.2.path_eff * 100.0
-        ))
+        RichText::new(match lang {
+            UiLang::Zh => format!(
+                "• 路径弯曲最明显方向：{} (路径直度 {:.1}%)。",
+                worst_eff.0,
+                worst_eff.2.path_eff * 100.0
+            ),
+            UiLang::En => format!(
+                "• Most curved path: {} (straightness {:.1}%).",
+                worst_eff.0,
+                worst_eff.2.path_eff * 100.0
+            ),
+        })
         .size(12.0)
         .color(palette::TEXT_SECONDARY),
     );
@@ -919,6 +1079,7 @@ fn pick_valid_tracking_sectors<'a>(
 fn draw_tracking_anisotropy_table(
     ui: &mut egui::Ui,
     sectors: &[(&str, f32, &TrackingDirectionalSectorStats); 8],
+    lang: UiLang,
 ) {
     let valid_dirs = pick_valid_tracking_sectors(sectors);
     let min_tot_dir = valid_dirs
@@ -935,13 +1096,13 @@ fn draw_tracking_anisotropy_table(
         .spacing([12.0, 7.0])
         .show(ui, |ui| {
             for h in [
-                "目标方向",
-                "时长(s)",
-                "在靶率",
-                "速度增益",
-                "RMSE(°)",
-                "滞后率",
-                "超前率",
+                tr(lang, "目标方向", "Target Dir"),
+                tr(lang, "时长(s)", "Dur(s)"),
+                tr(lang, "在靶率", "On-Tgt"),
+                tr(lang, "速度增益", "Gain"),
+                tr(lang, "RMSE(°)", "RMSE(°)"),
+                tr(lang, "滞后率", "Lag %"),
+                tr(lang, "超前率", "Lead %"),
             ] {
                 ui.label(RichText::new(h).size(11.5).strong().color(palette::CYAN));
             }
@@ -1043,10 +1204,18 @@ fn draw_tracking_anisotropy_table(
 fn draw_tracking_anisotropy_diagnosis(
     ui: &mut egui::Ui,
     sectors: &[(&str, f32, &TrackingDirectionalSectorStats); 8],
+    lang: UiLang,
 ) {
     let valid = pick_valid_tracking_sectors(sectors);
     if valid.is_empty() {
-        ui.label(RichText::new("暂无足够的目标运动方向跟靶样本。").color(palette::TEXT_MUTED));
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "暂无足够的目标运动方向跟靶样本。",
+                "Not enough directional tracking samples.",
+            ))
+            .color(palette::TEXT_MUTED),
+        );
         return;
     }
 
@@ -1064,16 +1233,28 @@ fn draw_tracking_anisotropy_diagnosis(
         .unwrap();
 
     ui.label(
-        RichText::new(format!(
-            "• 跟靶最弱方向：{} ({}，在靶率 {:.1}%，样本 {:.2}s)，较最强方向 {} ({:.1}%) 低 {:.1} 个百分点。",
-            worst_tot.0,
-            tracking_direction_zh(worst_tot.0),
-            worst_tot.2.time_on_target_pct,
-            worst_tot.2.duration_sec,
-            best_tot.0,
-            best_tot.2.time_on_target_pct,
-            best_tot.2.time_on_target_pct - worst_tot.2.time_on_target_pct,
-        ))
+        RichText::new(match lang {
+            UiLang::Zh => format!(
+                "• 跟靶最弱方向：{} ({}，在靶率 {:.1}%，样本 {:.2}s)，较最强方向 {} ({:.1}%) 低 {:.1} 个百分点。",
+                worst_tot.0,
+                tracking_direction_label(worst_tot.0, lang),
+                worst_tot.2.time_on_target_pct,
+                worst_tot.2.duration_sec,
+                best_tot.0,
+                best_tot.2.time_on_target_pct,
+                best_tot.2.time_on_target_pct - worst_tot.2.time_on_target_pct,
+            ),
+            UiLang::En => format!(
+                "• Weakest tracking direction: {} ({}, {:.1}% on-target, {:.2}s), {:.1} pts below {} ({:.1}%).",
+                worst_tot.0,
+                tracking_direction_label(worst_tot.0, lang),
+                worst_tot.2.time_on_target_pct,
+                worst_tot.2.duration_sec,
+                best_tot.0,
+                best_tot.2.time_on_target_pct,
+                best_tot.2.time_on_target_pct - worst_tot.2.time_on_target_pct,
+            ),
+        })
         .size(12.0)
         .color(palette::RED),
     );
@@ -1094,37 +1275,67 @@ fn draw_tracking_anisotropy_diagnosis(
     ) {
         let mut notes = Vec::new();
         if slowest.2.velocity_gain_mean < 0.90 {
-            notes.push(format!(
-                "{} 偏滞后 (增益 {:.2}x，滞后帧 {:.1}%)",
-                slowest.0, slowest.2.velocity_gain_mean, slowest.2.lag_pct
-            ));
+            notes.push(match lang {
+                UiLang::Zh => format!(
+                    "{} 偏滞后 (增益 {:.2}x，滞后帧 {:.1}%)",
+                    slowest.0, slowest.2.velocity_gain_mean, slowest.2.lag_pct
+                ),
+                UiLang::En => format!(
+                    "{} lags ({:.2}x gain, {:.1}% lag)",
+                    slowest.0, slowest.2.velocity_gain_mean, slowest.2.lag_pct
+                ),
+            });
         }
         if fastest.2.velocity_gain_mean > 1.10 {
-            notes.push(format!(
-                "{} 偏超前 (增益 {:.2}x，超前帧 {:.1}%)",
-                fastest.0, fastest.2.velocity_gain_mean, fastest.2.lead_pct
-            ));
+            notes.push(match lang {
+                UiLang::Zh => format!(
+                    "{} 偏超前 (增益 {:.2}x，超前帧 {:.1}%)",
+                    fastest.0, fastest.2.velocity_gain_mean, fastest.2.lead_pct
+                ),
+                UiLang::En => format!(
+                    "{} leads ({:.2}x gain, {:.1}% lead)",
+                    fastest.0, fastest.2.velocity_gain_mean, fastest.2.lead_pct
+                ),
+            });
         }
         let gain_msg = if notes.is_empty() {
-            format!(
-                "• 速度匹配整体均衡：各方向速度增益处于 {:.2}x ~ {:.2}x 同步区间。",
-                slowest.2.velocity_gain_mean, fastest.2.velocity_gain_mean
-            )
+            match lang {
+                UiLang::Zh => format!(
+                    "• 速度匹配整体均衡：各方向速度增益处于 {:.2}x ~ {:.2}x 同步区间。",
+                    slowest.2.velocity_gain_mean, fastest.2.velocity_gain_mean
+                ),
+                UiLang::En => format!(
+                    "• Velocity matching balanced across directions ({:.2}x ~ {:.2}x).",
+                    slowest.2.velocity_gain_mean, fastest.2.velocity_gain_mean
+                ),
+            }
         } else {
-            format!("• 速度匹配偏差：{}。", notes.join("；"))
+            match lang {
+                UiLang::Zh => format!("• 速度匹配偏差：{}。", notes.join("；")),
+                UiLang::En => format!("• Velocity matching skew: {}.", notes.join("; ")),
+            }
         };
         ui.label(RichText::new(gain_msg).size(12.0).color(palette::AMBER));
         ui.add_space(4.0);
     }
 
     ui.label(
-        RichText::new(format!(
-            "• 稳态抖动 / 偏差最大方向：{} ({}，RMSE {:.2}°，目标均速 {:.0}°/s)。",
-            worst_rmse.0,
-            tracking_direction_zh(worst_rmse.0),
-            worst_rmse.2.rmse_deg,
-            worst_rmse.2.avg_target_speed_deg_s,
-        ))
+        RichText::new(match lang {
+            UiLang::Zh => format!(
+                "• 稳态抖动 / 偏差最大方向：{} ({}，RMSE {:.2}°，目标均速 {:.0}°/s)。",
+                worst_rmse.0,
+                tracking_direction_label(worst_rmse.0, lang),
+                worst_rmse.2.rmse_deg,
+                worst_rmse.2.avg_target_speed_deg_s,
+            ),
+            UiLang::En => format!(
+                "• Highest steady error: {} ({}, RMSE {:.2}°, target speed {:.0}°/s).",
+                worst_rmse.0,
+                tracking_direction_label(worst_rmse.0, lang),
+                worst_rmse.2.rmse_deg,
+                worst_rmse.2.avg_target_speed_deg_s,
+            ),
+        })
         .size(12.0)
         .color(palette::TEXT_SECONDARY),
     );

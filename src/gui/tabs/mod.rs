@@ -12,6 +12,7 @@ pub(crate) mod progression;
 pub(crate) mod reaction_fitts;
 pub(crate) mod timeline;
 
+use crate::gui::i18n::{tr, UiLang};
 use crate::types::ShotEventRecord;
 
 pub(crate) use heatmap::HeatmapTab;
@@ -43,18 +44,18 @@ pub(crate) enum ShotFilter {
 }
 
 impl ShotFilter {
-    fn label(self) -> &'static str {
+    pub(crate) fn label_i18n(self, lang: UiLang) -> &'static str {
         match self {
-            Self::All => "全部",
-            Self::HitsOnly => "仅命中",
-            Self::MissesOnly => "仅脱靶",
-            Self::OvershootOnly => "仅过冲",
-            Self::UndershootOnly => "仅不足",
-            Self::HighClickDrift => "点击漂移 >0.15R",
+            Self::All => tr(lang, "全部", "All"),
+            Self::HitsOnly => tr(lang, "仅命中", "Hits"),
+            Self::MissesOnly => tr(lang, "仅脱靶", "Misses"),
+            Self::OvershootOnly => tr(lang, "仅过冲", "Overshoot"),
+            Self::UndershootOnly => tr(lang, "仅不足", "Undershoot"),
+            Self::HighClickDrift => tr(lang, "点击漂移 >0.15R", "Drift >0.15R"),
         }
     }
 
-    fn matches(self, s: &ShotEventRecord) -> bool {
+    pub(crate) fn matches(self, s: &ShotEventRecord) -> bool {
         match self {
             Self::All => true,
             Self::HitsOnly => s.is_hit,

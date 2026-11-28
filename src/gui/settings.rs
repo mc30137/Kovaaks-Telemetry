@@ -1,0 +1,919 @@
+//! 软件全局配置、对局数据保存目录管理与本地 AI Coach Agent 工作区脚手架（`src/gui/settings.rs`）。
+//!
+//! 职责：
+//! 1. 读写运行根目录下的 `telemetry_settings.json`，持久化保存对局数据根目录、语言偏好及可选的 KovaaK's 游戏目录。
+//! 2. 用户选定数据保存目录后，自动在该目录下生成 `sessions/` 与 **`AI Coach/`** 工作区，完整部署
+//!    `AGENTS.md`、`CLAUDE.md`、`DATA_SCHEMA.md`、`ac_brief.py`、`kinematics.py`、`perf_parser.py`、
+//!    `sce_parser.py`、`sources.py`、`recorder.py`、`make-brief.bat`、`recorder_ctl.bat` 与记忆/状态模板。
+//! 3. 兼容用户将既有的 `AI Coach` 目录（如 `memory/`、`state/`、`.state.json`、`data/`）原封不动迁入新路径：
+//!    脚手架仅刷新工具脚本与规范文档，绝不覆盖历史记忆与已分析状态。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::collector::perf_watcher::format_epoch_ms_iso8601;
+use crate::collector::sensitivity::{
+    compute_cm_per_360, normalize_sens_scale, scale_display_name, DetectedKovaaksSens,
+};
+use crate::types::SensitivityMeta;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 持久化配置文件名（保存在 `data_root` 下）
+pub const SETTINGS_FILE_NAME: &str = "telemetry_settings.json";
+
+/// 自动在保存根目录下生成的 AI Coach 文件夹名称
+pub const AI_COACH_DIR_NAME: &str = "AI Coach";
+
+/// 内嵌开源模板资源（位于 `assets/ai_coach_template/`）
+const TPL_AGENTS_MD: &str = include_str!("../../assets/ai_coach_template/AGENTS.md");
+const TPL_CLAUDE_MD: &str = include_str!("../../assets/ai_coach_template/CLAUDE.md");
+const TPL_DATA_SCHEMA_MD: &str = include_str!("../../assets/ai_coach_template/DATA_SCHEMA.md");
+const TPL_AC_BRIEF_PY: &str = include_str!("../../assets/ai_coach_template/ac_brief.py");
+const TPL_KINEMATICS_PY: &str = include_str!("../../assets/ai_coach_template/kinematics.py");
+const TPL_PERF_PARSER_PY: &str = include_str!("../../assets/ai_coach_template/perf_parser.py");
+const TPL_SCE_PARSER_PY: &str = include_str!("../../assets/ai_coach_template/sce_parser.py");
+const TPL_SOURCES_PY: &str = include_str!("../../assets/ai_coach_template/sources.py");
+const TPL_RECORDER_PY: &str = include_str!("../../assets/ai_coach_template/recorder.py");
+const TPL_MAKE_BRIEF_BAT: &str = include_str!("../../assets/ai_coach_template/make-brief.bat");
+const TPL_RECORDER_CTL_BAT: &str = include_str!("../../assets/ai_coach_template/recorder_ctl.bat");
+
+/// 软件全局配置结构
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AppSettings {
+    /// 用户选择的对局数据保存根目录（为空时回退 `<data_root>/output`）
+    #[serde(default)]
+    pub data_save_dir: String,
+    /// 界面语言偏好（`"zh"` 或 `"en"`，空值默认中文）
+    #[serde(default)]
+    pub ui_lang: String,
+    /// 可选手动覆盖 KovaaK's (`FPSAimTrainer`) 游戏目录（为空时自动遍历 Steam 库探测）
+    #[serde(default)]
+    pub kovaaks_game_dir: String,
+    /// 是否启用 Windows 登录开机自启（默认 `false`，仅为可选项；推荐通过 Steam 启动项跟随游戏启动）
+    #[serde(default)]
+    pub auto_start_with_windows: bool,
+    /// 鼠标 DPI（`0` 表示尚未设置，界面展示与换算时按 800 DPI 作为参考输入）
+    #[serde(default)]
+    pub mouse_dpi: u32,
+    /// 手动填写的水平灵敏度（`0.0` 表示优先采用自动读取的 KovaaK's `weaponsettings.ini`）
+    #[serde(default)]
+    pub horizontal_sens: f32,
+    /// 灵敏度比例模板（`"valorant"` / `"cs2"` / `"ow2"` / `"r6"` / `"cm360"`）
+    #[serde(default)]
+    pub sens_scale: String,
+    /// 玩家惯用鼠标握法 key（8 种预设之一，空默认 `"relaxed_claw"`）
+    #[serde(default)]
+    pub grip_style: String,
+    /// 可选鼠标型号/重量描述（如 `"GPX2 (60g)"`）
+    #[serde(default)]
+    pub mouse_model: String,
+    /// 可选鼠标垫阻尼类型或型号（`"speed"` / `"balanced"` / `"control"` 或自定义型号）
+    #[serde(default)]
+    pub mousepad_type: String,
+    /// 概览页训练日历的「每日目标局数」（`0` 表示尚未设置，消费端按 20 局兜底；有效区间 1..=200）
+    #[serde(default)]
+    pub daily_goal_runs: u32,
+}
+
+/// 解析生效的每日目标局数：`0`（未设置）回退 20，其余钳制到 `1..=200`
+pub fn effective_daily_goal_runs(settings: &AppSettings) -> u32 {
+    if settings.daily_goal_runs == 0 {
+        20
+    } else {
+        settings.daily_goal_runs.clamp(1, 200)
+    }
+}
+
+/// 鼠标握法预设描述
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GripPreset {
+    pub key: &'static str,
+    pub zh_name: &'static str,
+    pub en_name: &'static str,
+    pub zh_brief: &'static str,
+    pub en_brief: &'static str,
+}
+
+/// 内置 8 种常见 FPS 鼠标握法预设
+pub const GRIP_PRESETS: &[GripPreset] = &[
+    GripPreset {
+        key: "palm",
+        zh_name: "标准趴握 (Palm)",
+        en_name: "Palm Grip",
+        zh_brief: "全掌贴合鼠背，手臂发力为主，稳定性高、微调行程较依赖前臂。",
+        en_brief: "Full palm contact; arm-driven stability with smooth low-tension sweeps.",
+    },
+    GripPreset {
+        key: "relaxed_claw",
+        zh_name: "混合趴抓握 (Relaxed Claw)",
+        en_name: "Relaxed Claw",
+        zh_brief: "下掌贴合、指节微拱，兼顾大角度拉枪与末段手指微调的均衡握法。",
+        en_brief: "Lower palm anchored with gently arched fingers; balanced flick & micro control.",
+    },
+    GripPreset {
+        key: "forward_claw",
+        zh_name: "前抓握 (Forward Claw)",
+        en_name: "Forward Claw",
+        zh_brief: "掌心靠前高拱、指尖下压，爆发启动与急停干脆，需留意后半程手指紧绷。",
+        en_brief: "High forward arch; explosive starts and crisp stops, watch late-run tension.",
+    },
+    GripPreset {
+        key: "back_claw",
+        zh_name: "后抓握 (Back Claw)",
+        en_name: "Back Claw",
+        zh_brief: "仅尾掌轻贴、掌前留空，纵向微调幅度大、动态追枪灵活。",
+        en_brief: "Rear palm contact only with open mid-palm; agile vertical micro-corrections.",
+    },
+    GripPreset {
+        key: "pincer_claw",
+        zh_name: "内扣前抓握 (Pincer Claw)",
+        en_name: "Pincer Claw",
+        zh_brief: "小鱼际贴尾并伴拇指/无名指内扣夹持，急停锁点稳、防横向过度夹捏。",
+        en_brief: "Hypothenar contact with thumb/ring finger pinch; steady stops if grip stays light.",
+    },
+    GripPreset {
+        key: "tilted_claw",
+        zh_name: "倾腕抓握 (Tilted Claw)",
+        en_name: "Tilted Claw",
+        zh_brief: "手腕外侧轻倾贴垫，水平横拉顺滑自然，需关注左右向各向异性均衡。",
+        en_brief: "Slightly supinated wrist resting on pad; fluid horizontal tracking.",
+    },
+    GripPreset {
+        key: "fingertip",
+        zh_name: "纯指握 (Fingertip)",
+        en_name: "Fingertip Grip",
+        zh_brief: "掌心完全悬空、纯靠五指调节，极致敏捷微调，对低张力耐力要求最高。",
+        en_brief: "Zero palm contact; maximum micro precision, sensitive to grip over-tension.",
+    },
+    GripPreset {
+        key: "claw_131",
+        zh_name: "1-3-1 三指抓握",
+        en_name: "1-3-1 Claw",
+        zh_brief: "食中无名指分置左右键与滚轮，按键分离清晰，适合抑制点击牵拉。",
+        en_brief: "Index/middle/ring split across LMB/wheel/RMB; clean click isolation.",
+    },
+];
+
+/// 按 key 查找鼠标握法预设（无效或空串时回退 `relaxed_claw`）
+pub fn find_grip_preset(key: &str) -> &'static GripPreset {
+    let trimmed = key.trim();
+    GRIP_PRESETS
+        .iter()
+        .find(|p| p.key.eq_ignore_ascii_case(trimmed))
+        .unwrap_or(&GRIP_PRESETS[1])
+}
+
+/// 合成当前生效的纯客观灵敏度元数据（不含任何主观评价或调参建议）。
+pub fn resolve_effective_sensitivity_meta(
+    settings: &AppSettings,
+    detected: Option<&DetectedKovaaksSens>,
+) -> Option<SensitivityMeta> {
+    let dpi = if settings.mouse_dpi >= 100 && settings.mouse_dpi <= 32000 {
+        settings.mouse_dpi
+    } else {
+        800
+    };
+
+    let (sens, scale, source) = if settings.horizontal_sens > 0.0
+        && settings.horizontal_sens.is_finite()
+    {
+        let sc = if settings.sens_scale.trim().is_empty() {
+            detected
+                .map(|d| d.sens_scale.as_str())
+                .unwrap_or("valorant")
+        } else {
+            settings.sens_scale.as_str()
+        };
+        (
+            settings.horizontal_sens,
+            normalize_sens_scale(sc).to_string(),
+            "manual_settings".to_string(),
+        )
+    } else if let Some(d) = detected {
+        let sc = if settings.sens_scale.trim().is_empty() {
+            d.sens_scale.as_str()
+        } else {
+            settings.sens_scale.as_str()
+        };
+        (
+            d.horizontal_sens,
+            normalize_sens_scale(sc).to_string(),
+            "auto_weaponsettings_ini".to_string(),
+        )
+    } else {
+        return None;
+    };
+
+    let cm_per_360 = compute_cm_per_360(dpi, sens, &scale)?;
+    Some(SensitivityMeta {
+        dpi,
+        horizontal_sens: (sens * 10000.0).round() / 10000.0,
+        sens_scale: scale,
+        cm_per_360,
+        source,
+    })
+}
+
+/// 生成 Steam 启动选项字符串（首选推荐：跟随 KovaaK's 启动与自动关闭）
+pub fn build_steam_launch_option(exe_path: &Path) -> String {
+    format!("\"{}\" --launch %command%", exe_path.display())
+}
+
+const AUTOSTART_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_VALUE_NAME: &str = "KovaaksTelemetryCoach";
+
+/// 查询当前用户登录开机自启注册表项是否指向当前可执行文件（通过 `reg.exe` 执行，不引入额外链接库）。
+#[cfg(windows)]
+pub fn query_windows_autostart_enabled(exe_path: &Path) -> bool {
+    let Ok(out) = Command::new("reg.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["query", AUTOSTART_REG_KEY, "/v", AUTOSTART_VALUE_NAME])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected_exe = exe_path.to_string_lossy().to_ascii_lowercase();
+    stdout.to_ascii_lowercase().contains(&expected_exe)
+}
+
+#[cfg(not(windows))]
+pub fn query_windows_autostart_enabled(_exe_path: &Path) -> bool {
+    false
+}
+
+/// 开启或关闭 Windows 开机自启（静默最小化 `--minimized` 启动；纯可选项）。
+#[cfg(windows)]
+pub fn set_windows_autostart(exe_path: &Path, enabled: bool) -> Result<(), String> {
+    if enabled {
+        let cmd_val = format!("\"{}\" --minimized", exe_path.display());
+        if cmd_val.len() > 260 {
+            return Err(
+                "可执行文件路径过长（超过 260 字符），请将软件放到更短路径后再启用开机自启。"
+                    .to_string(),
+            );
+        }
+        let out = Command::new("reg.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "add",
+                AUTOSTART_REG_KEY,
+                "/v",
+                AUTOSTART_VALUE_NAME,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &cmd_val,
+                "/f",
+            ])
+            .output()
+            .map_err(|e| format!("调用 reg.exe 写入开机自启失败: {}", e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "写入开机自启注册表失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    } else {
+        let out = Command::new("reg.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "delete",
+                AUTOSTART_REG_KEY,
+                "/v",
+                AUTOSTART_VALUE_NAME,
+                "/f",
+            ])
+            .output()
+            .map_err(|e| format!("调用 reg.exe 删除开机自启失败: {}", e))?;
+        // 键值本就不存在时也视为取消成功
+        if !out.status.success() {
+            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let low = err_txt.to_ascii_lowercase();
+            if !low.contains("unable to find") && !err_txt.contains("找不到") {
+                return Err(format!("删除开机自启注册表失败: {}", err_txt));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_windows_autostart(_exe_path: &Path, _enabled: bool) -> Result<(), String> {
+    Err("仅支持在 Windows 平台配置注册表开机自启。".to_string())
+}
+
+const AUTO_HW_START: &str = "<!-- AUTO-HARDWARE-START -->";
+const AUTO_HW_END: &str = "<!-- AUTO-HARDWARE-END -->";
+
+/// 将纯客观的硬件、灵敏度与握法档案同步写入 `<save_dir>/AI Coach/memory/player_profile.md`
+/// 的 `AUTO-HARDWARE` 标记区块。
+///
+/// 严格约束：仅写入客观物理事实（DPI、灵敏度数值、换算比例、cm/360°、握法、鼠标/鼠标垫），
+/// 绝不写入任何应用内评分、评级或教练结论，且完整保留既有记忆与 `AUTO-BASELINES`/`AUTO-ROUTE3` 内容。
+pub fn sync_hardware_profile_to_ai_coach(
+    save_dir: &Path,
+    settings: &AppSettings,
+    detected: Option<&DetectedKovaaksSens>,
+) -> Result<(), String> {
+    let memory_dir = ai_coach_dir_for_save_dir(save_dir).join("memory");
+    fs::create_dir_all(&memory_dir)
+        .map_err(|e| format!("创建 AI Coach memory 目录失败 ({}): {}", memory_dir.display(), e))?;
+    let profile_path = memory_dir.join("player_profile.md");
+    let existing = if profile_path.is_file() {
+        fs::read_to_string(&profile_path)
+            .map_err(|e| format!("读取 player_profile.md 失败: {}", e))?
+    } else {
+        PLAYER_PROFILE_MD_TEMPLATE.to_string()
+    };
+
+    let grip = find_grip_preset(&settings.grip_style);
+    let eff_sens = resolve_effective_sensitivity_meta(settings, detected);
+    let mouse_desc = if settings.mouse_model.trim().is_empty() {
+        "未填写".to_string()
+    } else {
+        settings.mouse_model.trim().to_string()
+    };
+    let pad_desc = if settings.mousepad_type.trim().is_empty() {
+        "未填写".to_string()
+    } else {
+        settings.mousepad_type.trim().to_string()
+    };
+
+    let sens_lines = match eff_sens {
+        Some(s) => format!(
+            "- **鼠标 DPI**：`{}`\n- **游戏内水平灵敏度**：`{:.4}`（比例模板：`{}`，来源：`{}`）\n- **换算物理灵敏度**：`{:.2} cm/360°`",
+            s.dpi,
+            s.horizontal_sens,
+            scale_display_name(&s.sens_scale),
+            s.source,
+            s.cm_per_360
+        ),
+        None => {
+            let dpi_disp = if settings.mouse_dpi > 0 {
+                settings.mouse_dpi.to_string()
+            } else {
+                "未填写".to_string()
+            };
+            format!(
+                "- **鼠标 DPI**：`{}`\n- **游戏内水平灵敏度**：未检测到 `weaponsettings.ini` 且尚未手动填写",
+                dpi_disp
+            )
+        }
+    };
+
+    let block = format!(
+        "{}\n> 本区块仅包含桌面端同步的**纯客观硬件与灵敏度事实**（不含任何应用内评分），供本地 Agent 复盘参考。\n\n{}\n- **惯用鼠标握法**：{}\n- **鼠标型号/重量**：{}\n- **鼠标垫类型**：{}\n{}",
+        AUTO_HW_START,
+        sens_lines,
+        grip.zh_name,
+        mouse_desc,
+        pad_desc,
+        AUTO_HW_END
+    );
+
+    let updated = if let (Some(s_idx), Some(e_idx)) =
+        (existing.find(AUTO_HW_START), existing.find(AUTO_HW_END))
+    {
+        if s_idx <= e_idx {
+            let after_end = e_idx + AUTO_HW_END.len();
+            format!(
+                "{}{}{}",
+                &existing[..s_idx],
+                block,
+                &existing[after_end..]
+            )
+        } else {
+            format!("{}\n\n{}\n", existing.trim_end(), block)
+        }
+    } else if let Some(sec1_pos) = existing.find("## 1.") {
+        // 尽量紧跟在第 1 节标题下方插入，若无合适空行则直接追加
+        if let Some(rel_nl) = existing[sec1_pos..].find("\n\n") {
+            let insert_at = sec1_pos + rel_nl + 2;
+            format!(
+                "{}{}\n\n{}",
+                &existing[..insert_at],
+                block,
+                existing[insert_at..].trim_start_matches('\n')
+            )
+        } else {
+            format!("{}\n\n{}\n", existing.trim_end(), block)
+        }
+    } else {
+        format!("{}\n\n{}\n", existing.trim_end(), block)
+    };
+
+    fs::write(&profile_path, updated)
+        .map_err(|e| format!("写入 player_profile.md 失败: {}", e))
+}
+
+/// 生成 `AI Coach` 工作区文件的结果明细
+#[derive(Debug, Clone, Default)]
+pub struct ScaffoldReport {
+    pub ai_coach_dir: PathBuf,
+    pub created_files: Vec<String>,
+    pub updated_files: Vec<String>,
+    pub preserved_files: Vec<String>,
+}
+
+fn current_iso8601_utc() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    format_epoch_ms_iso8601(ms)
+}
+
+/// 从 `data_root/telemetry_settings.json` 读取配置（缺失或格式异常时安全回退默认值）
+pub fn load_app_settings(data_root: &Path) -> AppSettings {
+    let path = data_root.join(SETTINGS_FILE_NAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return AppSettings::default();
+    };
+    serde_json::from_str::<AppSettings>(&raw).unwrap_or_default()
+}
+
+/// 将配置保存为格式化 JSON 至 `data_root/telemetry_settings.json`
+pub fn save_app_settings(data_root: &Path, settings: &AppSettings) -> Result<(), String> {
+    fs::create_dir_all(data_root)
+        .map_err(|e| format!("创建配置根目录失败 ({}): {}", data_root.display(), e))?;
+    let path = data_root.join(SETTINGS_FILE_NAME);
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("序列化配置失败: {}", e))?;
+    fs::write(&path, json).map_err(|e| format!("写入配置文件失败 ({}): {}", path.display(), e))
+}
+
+/// 根据用户配置解析生效的「对局数据保存根目录」（为空时使用 `<data_root>/output`）
+pub fn resolve_data_save_dir(data_root: &Path, settings: &AppSettings) -> PathBuf {
+    let trimmed = settings.data_save_dir.trim();
+    if trimmed.is_empty() {
+        data_root.join("output")
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+/// 对局 JSON 保存子目录（`<save_dir>/sessions`）
+pub fn sessions_dir_for_save_dir(save_dir: &Path) -> PathBuf {
+    save_dir.join("sessions")
+}
+
+/// 本地 AI Coach Agent 工作区目录（`<save_dir>/AI Coach`）
+pub fn ai_coach_dir_for_save_dir(save_dir: &Path) -> PathBuf {
+    save_dir.join(AI_COACH_DIR_NAME)
+}
+
+fn write_always_refresh(
+    path: &Path,
+    label: &str,
+    content: &str,
+    report: &mut ScaffoldReport,
+) -> Result<(), String> {
+    let existed = path.exists();
+    fs::write(path, content)
+        .map_err(|e| format!("写入 {} 失败 ({}): {}", label, path.display(), e))?;
+    if existed {
+        report.updated_files.push(label.to_string());
+    } else {
+        report.created_files.push(label.to_string());
+    }
+    Ok(())
+}
+
+fn write_if_missing(
+    path: &Path,
+    label: &str,
+    content: &str,
+    report: &mut ScaffoldReport,
+) -> Result<(), String> {
+    if path.exists() {
+        report.preserved_files.push(label.to_string());
+        return Ok(());
+    }
+    fs::write(path, content)
+        .map_err(|e| format!("初始化 {} 失败 ({}): {}", label, path.display(), e))?;
+    report.created_files.push(label.to_string());
+    Ok(())
+}
+
+/// 在用户选择的保存目录下生成并维护 `AI Coach` 本地 Agent 教练工作区。
+///
+/// 策略：
+/// - 始终同步最新的开源文档与 Python 工具链脚本（`AGENTS.md`、`CLAUDE.md`、`DATA_SCHEMA.md`、
+///   `ac_brief.py`、`kinematics.py`、`perf_parser.py`、`sce_parser.py`、`sources.py`、
+///   `recorder.py`、`make-brief.bat`、`recorder_ctl.bat`）；
+/// - `state/coach_state.json`、`exported_sessions/manifest.json`、`memory/player_profile.md`、
+///   `memory/coaching_log.md` 仅在缺失时初始化，**绝不覆盖**已有的分析状态或跨对话记忆，
+///   确保用户把旧版个人 `AI Coach` 数据迁入时完整保留。
+pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, String> {
+    let sessions_dir = sessions_dir_for_save_dir(save_dir);
+    let ai_coach_dir = ai_coach_dir_for_save_dir(save_dir);
+    let exported_dir = ai_coach_dir.join("exported_sessions");
+    let state_dir = ai_coach_dir.join("state");
+    let memory_dir = ai_coach_dir.join("memory");
+    let data_runs_dir = ai_coach_dir.join("data").join("runs");
+
+    for dir in [
+        &sessions_dir,
+        &ai_coach_dir,
+        &exported_dir,
+        &state_dir,
+        &memory_dir,
+        &data_runs_dir,
+    ] {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("创建目录失败 ({}): {}", dir.display(), e))?;
+    }
+
+    let mut report = ScaffoldReport {
+        ai_coach_dir: ai_coach_dir.clone(),
+        ..Default::default()
+    };
+
+    for (name, content) in [
+        ("AGENTS.md", TPL_AGENTS_MD),
+        ("CLAUDE.md", TPL_CLAUDE_MD),
+        ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
+        ("ac_brief.py", TPL_AC_BRIEF_PY),
+        ("kinematics.py", TPL_KINEMATICS_PY),
+        ("perf_parser.py", TPL_PERF_PARSER_PY),
+        ("sce_parser.py", TPL_SCE_PARSER_PY),
+        ("sources.py", TPL_SOURCES_PY),
+        ("recorder.py", TPL_RECORDER_PY),
+        ("make-brief.bat", TPL_MAKE_BRIEF_BAT),
+        ("recorder_ctl.bat", TPL_RECORDER_CTL_BAT),
+    ] {
+        write_always_refresh(&ai_coach_dir.join(name), name, content, &mut report)?;
+    }
+
+    let empty_state = format!(
+        "{{\n  \"schema_version\": 1,\n  \"updated_at\": \"{}\",\n  \"exported\": {{}},\n  \"analyzed\": {{}}\n}}\n",
+        current_iso8601_utc()
+    );
+    write_if_missing(
+        &state_dir.join("coach_state.json"),
+        "state/coach_state.json",
+        &empty_state,
+        &mut report,
+    )?;
+
+    let empty_manifest = format!(
+        "{{\n  \"schema_version\": 1,\n  \"updated_at\": \"{}\",\n  \"sessions\": []\n}}\n",
+        current_iso8601_utc()
+    );
+    write_if_missing(
+        &exported_dir.join("manifest.json"),
+        "exported_sessions/manifest.json",
+        &empty_manifest,
+        &mut report,
+    )?;
+
+    write_if_missing(
+        &memory_dir.join("player_profile.md"),
+        "memory/player_profile.md",
+        PLAYER_PROFILE_MD_TEMPLATE,
+        &mut report,
+    )?;
+    write_if_missing(
+        &memory_dir.join("coaching_log.md"),
+        "memory/coaching_log.md",
+        COACHING_LOG_MD_TEMPLATE,
+        &mut report,
+    )?;
+
+    Ok(report)
+}
+
+/// 检查 `AI Coach` 工作区核心文件的存在情况（供设置页可视化展示）
+pub fn inspect_ai_coach_workspace(save_dir: &Path) -> Vec<(&'static str, bool)> {
+    let dir = ai_coach_dir_for_save_dir(save_dir);
+    vec![
+        ("AGENTS.md", dir.join("AGENTS.md").is_file()),
+        ("CLAUDE.md", dir.join("CLAUDE.md").is_file()),
+        ("DATA_SCHEMA.md", dir.join("DATA_SCHEMA.md").is_file()),
+        ("ac_brief.py", dir.join("ac_brief.py").is_file()),
+        ("kinematics.py", dir.join("kinematics.py").is_file()),
+        ("perf_parser.py", dir.join("perf_parser.py").is_file()),
+        ("sce_parser.py", dir.join("sce_parser.py").is_file()),
+        ("sources.py", dir.join("sources.py").is_file()),
+        ("recorder.py", dir.join("recorder.py").is_file()),
+        (
+            "state/coach_state.json",
+            dir.join("state").join("coach_state.json").is_file(),
+        ),
+        (
+            "exported_sessions/manifest.json",
+            dir.join("exported_sessions")
+                .join("manifest.json")
+                .is_file(),
+        ),
+        (
+            "memory/player_profile.md",
+            dir.join("memory").join("player_profile.md").is_file(),
+        ),
+        (
+            "memory/coaching_log.md",
+            dir.join("memory").join("coaching_log.md").is_file(),
+        ),
+    ]
+}
+
+/// 启动后台线程弹出原生 Windows 文件夹选择框，选定后将结果写入 `result_slot`。
+///
+/// 通过 `powershell.exe -STA` 调用 `System.Windows.Forms.FolderBrowserDialog`，
+/// 不引入任何额外 Cargo 依赖，兼容 `x86_64-pc-windows-gnu` 工具链。
+pub fn spawn_windows_folder_picker(
+    initial_dir: Option<PathBuf>,
+    result_slot: Arc<Mutex<Option<Result<Option<PathBuf>, String>>>>,
+) {
+    thread::Builder::new()
+        .name("kw-folder-picker".to_string())
+        .spawn(move || {
+            let res = run_windows_folder_picker_sync(initial_dir.as_deref());
+            if let Ok(mut guard) = result_slot.lock() {
+                *guard = Some(res);
+            }
+        })
+        .ok();
+}
+
+#[cfg(windows)]
+fn run_windows_folder_picker_sync(initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let init_escaped = initial_dir
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
+
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; \
+         $dlg.Description = '选择对局数据保存文件夹（将自动生成 AI Coach 工作区）'; \
+         $dlg.ShowNewFolderButton = $true; \
+         $dlg.UseDescriptionForTitle = $true; \
+         $init = '{}'; \
+         if ($init -and (Test-Path -LiteralPath $init)) {{ $dlg.SelectedPath = $init }}; \
+         if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+             [Console]::WriteLine($dlg.SelectedPath) \
+         }}",
+        init_escaped
+    );
+
+    let output = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .output()
+        .map_err(|e| format!("拉起 Windows 文件夹选择器失败: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("文件夹选择器返回异常状态码: {:?}", output.status.code())
+        } else {
+            stderr
+        });
+    }
+
+    let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if picked.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(picked)))
+    }
+}
+
+#[cfg(not(windows))]
+fn run_windows_folder_picker_sync(_initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    Err("当前仅在 Windows 平台支持原生文件夹选择弹窗，请直接在输入框填写路径。".to_string())
+}
+
+/// 在系统文件资源管理器中打开目标文件夹（若目录不存在则先创建）
+pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("创建目标目录失败 ({}): {}", dir.display(), e))?;
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("打开资源管理器失败 ({}): {}", dir.display(), e))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(format!("非 Windows 环境无法调用 explorer.exe: {}", dir.display()))
+    }
+}
+
+const PLAYER_PROFILE_MD_TEMPLATE: &str = r#"# 玩家档案与长期训练基线（`player_profile.md`）
+
+> 本文件保存玩家的设备配置、全 4 题型历史定量基线与长期稳定特征。
+> - `AUTO-BASELINES` 区块由 `py ac_brief.py --sync-memory` 自动维护，请勿手改标记内表格。
+> - `AUTO-ROUTE3` 区块由 `--sync-memory` 从 Route 3 实机 3D 遥测会话自动聚合（RawInput 回填与合成演示会话不计入）。
+> - 下方「长期稳定特征与当前训练焦点」由本地 AI Coach Agent 在多次复盘后增量沉淀。
+
+## 1. 设备与灵敏度配置
+
+- 鼠标 DPI / 游戏内灵敏度 / 视野 FOV / 分辨率：*（首次复盘时由教练结合遥测元数据或向用户确认补充）*
+
+## 2. 长期稳定特征与近期焦点
+
+- **稳定特征**：*（与个人基线偏差 `< 5%` 的习惯特征记录在此，避免单局误报）*
+- **当前训练焦点**：*（由教练 Agent 每次布置后更新）*
+"#;
+
+const COACHING_LOG_MD_TEMPLATE: &str = r#"# 跨对话教练复盘日志（`coaching_log.md`）
+
+> **Agent 规则**：
+> - 每次复盘前先读取本文件最近 3–5 条，核对上一条布置的「下次任务与指标」是否落实。
+> - 每次完成正式分析后，请按统一格式追加一条 4–6 行记录，并同步更新 `state/coach_state.json`。
+
+---
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir_for_test(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kw_settings_{}_{}_{}",
+            tag,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_app_settings_roundtrip_and_default_fallback() {
+        let root = temp_dir_for_test("roundtrip");
+        // 文件不存在时返回默认配置
+        let def = load_app_settings(&root);
+        assert_eq!(def, AppSettings::default());
+        assert_eq!(resolve_data_save_dir(&root, &def), root.join("output"));
+
+        let custom = AppSettings {
+            data_save_dir: r"D:\AimData\Kovaaks".to_string(),
+            ui_lang: "en".to_string(),
+            kovaaks_game_dir: r"E:\Steam\steamapps\common\FPSAimTrainer\FPSAimTrainer".to_string(),
+            auto_start_with_windows: true,
+            mouse_dpi: 1600,
+            horizontal_sens: 0.28,
+            sens_scale: "valorant".to_string(),
+            grip_style: "fingertip".to_string(),
+            mouse_model: "OP1 8k".to_string(),
+            mousepad_type: "control".to_string(),
+            daily_goal_runs: 30,
+        };
+        save_app_settings(&root, &custom).expect("应成功保存配置");
+        let loaded = load_app_settings(&root);
+        assert_eq!(loaded, custom);
+        assert_eq!(effective_daily_goal_runs(&loaded), 30);
+        assert_eq!(
+            resolve_data_save_dir(&root, &loaded),
+            PathBuf::from(r"D:\AimData\Kovaaks")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_effective_daily_goal_runs_fallback_and_clamp() {
+        let mut s = AppSettings::default();
+        // 0 表示尚未设置，回退 20 局
+        assert_eq!(effective_daily_goal_runs(&s), 20);
+        s.daily_goal_runs = 1;
+        assert_eq!(effective_daily_goal_runs(&s), 1);
+        s.daily_goal_runs = 999;
+        assert_eq!(effective_daily_goal_runs(&s), 200);
+        // 旧版配置文件缺失该字段时仍可正常反序列化
+        let legacy = r#"{"ui_lang":"zh","mouse_dpi":800}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).expect("旧配置应兼容");
+        assert_eq!(parsed.daily_goal_runs, 0);
+        assert_eq!(effective_daily_goal_runs(&parsed), 20);
+    }
+
+    #[test]
+    fn test_build_steam_launch_option() {
+        let exe = PathBuf::from(r"C:\Games\KovaaksTelemetry\kovaaks-telemetry.exe");
+        assert_eq!(
+            build_steam_launch_option(&exe),
+            r#""C:\Games\KovaaksTelemetry\kovaaks-telemetry.exe" --launch %command%"#
+        );
+    }
+
+    #[test]
+    fn test_sync_hardware_profile_preserves_existing_sections_and_has_no_scores() {
+        let save_dir = temp_dir_for_test("hw_sync");
+        scaffold_ai_coach_workspace(&save_dir).expect("工作区初始化应成功");
+
+        let profile_path = ai_coach_dir_for_save_dir(&save_dir)
+            .join("memory")
+            .join("player_profile.md");
+        // 写入模拟既有基线与用户手写笔记
+        let initial = "# 玩家档案\n\n## 1. 设备与灵敏度配置\n\n- 旧注释保留\n\n<!-- AUTO-ROUTE3-START -->\n| 场景 | 在靶率 |\n| SmoothBot | 58.2% |\n<!-- AUTO-ROUTE3-END -->\n\n## 2. 长期稳定特征与近期焦点\n\n- **稳定特征**：稳健。\n";
+        fs::write(&profile_path, initial).unwrap();
+
+        let settings = AppSettings {
+            mouse_dpi: 800,
+            horizontal_sens: 0.40,
+            sens_scale: "valorant".to_string(),
+            grip_style: "relaxed_claw".to_string(),
+            mouse_model: "GPX2 (60g)".to_string(),
+            mousepad_type: "balanced".to_string(),
+            ..Default::default()
+        };
+        sync_hardware_profile_to_ai_coach(&save_dir, &settings, None).expect("同步硬件档案应成功");
+        let synced = fs::read_to_string(&profile_path).unwrap();
+        assert!(synced.contains("<!-- AUTO-HARDWARE-START -->"));
+        assert!(synced.contains("800"));
+        assert!(synced.contains("0.4000"));
+        assert!(synced.contains("cm/360°"));
+        assert!(synced.contains("GPX2 (60g)"));
+        assert!(synced.contains("<!-- AUTO-ROUTE3-START -->"));
+        assert!(synced.contains("SmoothBot | 58.2%"));
+        assert!(synced.contains("稳定特征"));
+        // 严格验证不混入任何主观评分字样
+        assert!(!synced.contains("overall_score"));
+        assert!(!synced.contains("tension_index"));
+        assert!(!synced.contains("recommended_sens"));
+
+        // 二次覆盖更新（换 DPI 与握法），验证平滑替换不重复
+        let mut settings2 = settings.clone();
+        settings2.mouse_dpi = 1600;
+        settings2.grip_style = "fingertip".to_string();
+        sync_hardware_profile_to_ai_coach(&save_dir, &settings2, None).expect("二次同步应成功");
+        let synced2 = fs::read_to_string(&profile_path).unwrap();
+        assert_eq!(synced2.matches("<!-- AUTO-HARDWARE-START -->").count(), 1);
+        assert!(synced2.contains("1600"));
+        assert!(synced2.contains("纯指握"));
+        assert!(synced2.contains("SmoothBot | 58.2%"));
+
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn test_scaffold_ai_coach_workspace_creates_files_and_preserves_memory() {
+        let save_dir = temp_dir_for_test("scaffold");
+        let rep1 = scaffold_ai_coach_workspace(&save_dir).expect("首次生成应成功");
+        let coach_dir = ai_coach_dir_for_save_dir(&save_dir);
+        assert_eq!(coach_dir.file_name().unwrap().to_str().unwrap(), "AI Coach");
+        assert_eq!(rep1.ai_coach_dir, coach_dir);
+        for req in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            "DATA_SCHEMA.md",
+            "ac_brief.py",
+            "kinematics.py",
+            "perf_parser.py",
+            "sce_parser.py",
+            "sources.py",
+            "recorder.py",
+            "make-brief.bat",
+            "recorder_ctl.bat",
+        ] {
+            assert!(coach_dir.join(req).is_file(), "缺少 {}", req);
+        }
+        assert!(coach_dir.join("state").join("coach_state.json").is_file());
+        assert!(coach_dir.join("exported_sessions").join("manifest.json").is_file());
+        assert!(coach_dir.join("memory").join("player_profile.md").is_file());
+        assert!(coach_dir.join("memory").join("coaching_log.md").is_file());
+
+        // 模拟本地 Agent 或用户迁入已有分析状态与记忆日志，再次生成不得覆盖
+        let state_path = coach_dir.join("state").join("coach_state.json");
+        let log_path = coach_dir.join("memory").join("coaching_log.md");
+        fs::write(&state_path, r#"{"schema_version":1,"analyzed":{"a.json":{}}}"#).unwrap();
+        fs::write(&log_path, "# 历史教练记录\n- kept").unwrap();
+
+        let rep2 = scaffold_ai_coach_workspace(&save_dir).expect("二次生成应成功");
+        assert!(rep2.updated_files.contains(&"AGENTS.md".to_string()));
+        assert!(rep2.updated_files.contains(&"ac_brief.py".to_string()));
+        assert!(rep2.preserved_files.contains(&"state/coach_state.json".to_string()));
+        assert!(rep2.preserved_files.contains(&"memory/coaching_log.md".to_string()));
+        assert!(fs::read_to_string(&state_path).unwrap().contains("a.json"));
+        assert!(fs::read_to_string(&log_path).unwrap().contains("kept"));
+
+        let checks = inspect_ai_coach_workspace(&save_dir);
+        assert!(checks.iter().all(|(_, ok)| *ok));
+
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+}

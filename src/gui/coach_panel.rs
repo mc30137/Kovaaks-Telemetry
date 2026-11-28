@@ -1,14 +1,12 @@
 //! AI Coach 简报内嵌面板、长期 3D 画像读取与对账诊断日志视图 (`src/gui/coach_panel.rs`)。
 //!
 //! 职责：
-//! 1. 通过后台工作线程调用外部 Python 3.8 脚本 `D:\Agent Workspace\AI Coach\ac_brief.py`
-//!    （强制 `PYTHONIOENCODING=utf-8`），支持按当前场景生成最新简报（`--scenario "<场景>" --last 1 --no-mark`）、
-//!    分析最新未读局（`--new`）、或刷新长期 3D 靶面记忆画像（`--sync-memory`）。
-//! 2. 原样展示 `ac_brief.py` 输出的 Markdown 简报（包含第 `4b. 3D 靶面空间遥测与生物力学诊断` 小节的
-//!    实机 3D / RawInput 离线回填降级 / 最近参考会话三种模式，严禁改写口径）。
-//! 3. 直接读取 `D:\Agent Workspace\AI Coach\memory\player_profile.md` 并提取
-//!    `<!-- AUTO-ROUTE3:START -->` 至 `<!-- AUTO-ROUTE3:END -->` 长期 3D 靶面画像块与完整档案。
-//! 4. 读取本仓库 `output/telemetry_reconcile.log` 对账状态跳变日志，辅助自查快速重开、光束武器 span 与 Bot 断流状态。
+//! 1. 通过后台工作线程调用当前数据保存目录下的 `AI Coach/ac_brief.py`
+//!    （强制 `PYTHONIOENCODING=utf-8` 并注入 `KOVAAKS_ROUTE3_SESSIONS_DIR` / `KOVAAKS_GAME_DIR`），
+//!    支持按当前场景生成最新简报、分析最新未读局或刷新长期 3D 记忆画像（`--sync-memory`）。
+//! 2. 原样展示 `ac_brief.py` 输出的 Markdown 简报。
+//! 3. 直接读取当前工作区 `AI Coach/memory/player_profile.md` 并提取 `AUTO-ROUTE3` 长期 3D 画像块。
+//! 4. 读取当前保存目录下的 `telemetry_reconcile.log` 对账状态跳变日志。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,11 +14,19 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Rounding, Stroke};
+use eframe::egui::{self, Align, Layout, Margin, RichText, Rounding, Stroke, Vec2};
 
-pub const DEFAULT_AC_BRIEF_SCRIPT: &str = r"D:\Agent Workspace\AI Coach\ac_brief.py";
-pub const DEFAULT_PLAYER_PROFILE_MD: &str =
-    r"D:\Agent Workspace\AI Coach\memory\player_profile.md";
+use crate::gui::i18n::{tr, UiLang};
+use crate::gui::settings::{ai_coach_dir_for_save_dir, sessions_dir_for_save_dir};
+use crate::gui::theme::palette;
+use crate::gui::widgets::render_segmented_pill_bar;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 pub const DEFAULT_PYTHON_EXE: &str = r"C:\Windows\py.exe";
 
 /// AI Coach 面板内部子视图切换
@@ -48,6 +54,8 @@ pub struct AiCoachPanel {
     pub sub_view: CoachSubView,
     pub script_path: String,
     pub profile_path: String,
+    pub route3_sessions_dir: PathBuf,
+    pub kovaaks_game_dir: Option<PathBuf>,
     pub custom_run_id: String,
     pub trend_count: u32,
     pub include_raw_l0: bool,
@@ -63,8 +71,10 @@ impl Default for AiCoachPanel {
     fn default() -> Self {
         let mut panel = Self {
             sub_view: CoachSubView::BriefOutput,
-            script_path: DEFAULT_AC_BRIEF_SCRIPT.to_string(),
-            profile_path: DEFAULT_PLAYER_PROFILE_MD.to_string(),
+            script_path: String::new(),
+            profile_path: String::new(),
+            route3_sessions_dir: PathBuf::new(),
+            kovaaks_game_dir: None,
             custom_run_id: String::new(),
             trend_count: 6,
             include_raw_l0: false,
@@ -89,24 +99,56 @@ impl Default for AiCoachPanel {
 }
 
 impl AiCoachPanel {
-    /// 刷新读取 `player_profile.md`（提取 `AUTO-ROUTE3` 区块）与 `output/telemetry_reconcile.log`
+    /// 同步当前数据保存目录与可选 KovaaK's 游戏目录，动态绑定 `AI Coach/ac_brief.py` 与记忆文件。
+    pub fn sync_workspace(&mut self, save_dir: &Path, kovaaks_game_dir: Option<&Path>) {
+        let coach_dir = ai_coach_dir_for_save_dir(save_dir);
+        let new_script = coach_dir.join("ac_brief.py").to_string_lossy().into_owned();
+        let new_profile = coach_dir
+            .join("memory")
+            .join("player_profile.md")
+            .to_string_lossy()
+            .into_owned();
+        let new_sessions = sessions_dir_for_save_dir(save_dir);
+        let new_game = kovaaks_game_dir.map(|p| p.to_path_buf());
+
+        let changed = self.script_path != new_script
+            || self.profile_path != new_profile
+            || self.route3_sessions_dir != new_sessions
+            || self.kovaaks_game_dir != new_game;
+
+        self.script_path = new_script;
+        self.profile_path = new_profile;
+        self.route3_sessions_dir = new_sessions;
+        self.kovaaks_game_dir = new_game;
+
+        if changed {
+            self.reload_profile_and_log(save_dir);
+        }
+    }
+
+    /// 刷新读取 `player_profile.md`（提取 `AUTO-ROUTE3` 区块）与 `telemetry_reconcile.log`
     pub fn reload_profile_and_log(&mut self, output_dir: &Path) {
         let prof_path = Path::new(&self.profile_path);
-        if let Ok(raw) = fs::read_to_string(prof_path) {
-            self.cached_profile_route3_block = extract_auto_route3_block(&raw);
-            self.cached_profile_full = raw;
+        if !self.profile_path.is_empty() {
+            if let Ok(raw) = fs::read_to_string(prof_path) {
+                self.cached_profile_route3_block = extract_auto_route3_block(&raw);
+                self.cached_profile_full = raw;
+            } else {
+                self.cached_profile_route3_block = format!(
+                    "尚未读取到玩家画像文件：{}\n请先在「软件设置」点击「生成 / 更新 Agent 引导文件」，或点击「同步 3D 记忆 (--sync-memory)」生成。",
+                    self.profile_path
+                );
+                self.cached_profile_full.clear();
+            }
         } else {
-            self.cached_profile_route3_block = format!(
-                "尚未读取到玩家画像文件：{}\n请确认路径存在，或点击「同步 3D 记忆 (--sync-memory)」生成。",
-                self.profile_path
-            );
+            self.cached_profile_route3_block =
+                "尚未配置 AI Coach 工作区，请前往左侧「软件设置」选择保存目录并初始化。".to_string();
             self.cached_profile_full.clear();
         }
 
         let log_candidates = [
             output_dir.join("telemetry_reconcile.log"),
             PathBuf::from("output").join("telemetry_reconcile.log"),
-            PathBuf::from(r"D:\Agent Workspace\Kovaaks Telemetry\output\telemetry_reconcile.log"),
         ];
         let mut loaded_log = None;
         for p in &log_candidates {
@@ -127,12 +169,12 @@ impl AiCoachPanel {
             );
         } else {
             self.cached_reconcile_log =
-                "暂无 output/telemetry_reconcile.log 对账诊断日志（完成至少一局实机采集后自动生成）。"
+                "暂无 telemetry_reconcile.log 对账诊断日志（完成至少一局实机采集后自动生成）。"
                     .to_string();
         }
     }
 
-    /// 启动后台子进程执行 `ac_brief.py`
+    /// 启动后台子进程执行 `AI Coach/ac_brief.py`
     pub fn spawn_ac_brief_command(&mut self, args: Vec<String>, _output_dir_for_refresh: PathBuf) {
         if let Ok(guard) = self.job.lock() {
             if guard.running {
@@ -141,7 +183,20 @@ impl AiCoachPanel {
         }
 
         let script = self.script_path.clone();
+        let sessions_env = self.route3_sessions_dir.clone();
+        let game_env = self.kovaaks_game_dir.clone();
         let job_arc = self.job.clone();
+
+        if script.is_empty() || !Path::new(&script).is_file() {
+            if let Ok(mut guard) = job_arc.lock() {
+                guard.is_error = true;
+                guard.status_message = format!(
+                    "未找到 AI Coach 脚本：{}，请前往「软件设置」点击「生成 / 更新 Agent 引导文件」。",
+                    script
+                );
+            }
+            return;
+        }
 
         let cmd_preview = format!("py \"{}\" {}", script, args.join(" "));
         if let Ok(mut guard) = job_arc.lock() {
@@ -161,11 +216,21 @@ impl AiCoachPanel {
                 };
 
                 let mut cmd = Command::new(py_bin);
+                #[cfg(windows)]
+                cmd.creation_flags(CREATE_NO_WINDOW);
                 cmd.arg(&script);
                 for a in &args {
                     cmd.arg(a);
                 }
                 cmd.env("PYTHONIOENCODING", "utf-8");
+                if !sessions_env.as_os_str().is_empty() {
+                    cmd.env("KOVAAKS_ROUTE3_SESSIONS_DIR", &sessions_env);
+                }
+                if let Some(ref kd) = game_env {
+                    if !kd.as_os_str().is_empty() {
+                        cmd.env("KOVAAKS_GAME_DIR", kd);
+                    }
+                }
                 if let Some(parent) = Path::new(&script).parent() {
                     if parent.exists() {
                         cmd.current_dir(parent);
@@ -208,7 +273,7 @@ impl AiCoachPanel {
                             guard.status_message =
                                 format!("无法启动 Python 子进程 ({}): {}", py_bin, err);
                             guard.brief_output = format!(
-                                "启动失败：{}\n命令：{}\n请确认本机已安装 Python 3.8 (C:\\Windows\\py.exe) 且路径 \"{}\" 存在。",
+                                "启动失败：{}\n命令：{}\n请确认本机已安装 Python 3.8+ 且路径 \"{}\" 存在。",
                                 err, cmd_preview, script
                             );
                         }
@@ -219,7 +284,13 @@ impl AiCoachPanel {
     }
 
     /// 渲染 AI Coach 简报与长期画像内嵌标签页
-    pub fn ui(&mut self, ui: &mut egui::Ui, current_scenario: &str, sessions_dir: &Path) {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        current_scenario: &str,
+        sessions_dir: &Path,
+        lang: UiLang,
+    ) {
         let output_dir = sessions_dir.parent().unwrap_or(sessions_dir).to_path_buf();
 
         // 若用户切换了左侧场景且当前还没有生成过任何简报，提示当前绑定的场景名
@@ -256,43 +327,40 @@ impl AiCoachPanel {
 
         // 顶部操作控制卡
         egui::Frame::none()
-            .fill(Color32::from_rgb(26, 32, 44))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 56, 74)))
-            .rounding(Rounding::same(8.0))
-            .inner_margin(Margin::symmetric(12.0, 10.0))
+            .fill(palette::BG_CARD)
+            .stroke(Stroke::new(1.0_f32, palette::BORDER))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(16.0, 14.0))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("AI Coach 诊断引擎 & 长期 3D 画像中心")
-                            .size(14.5)
-                            .strong()
-                            .color(Color32::from_rgb(56, 189, 248)),
+                        RichText::new(tr(
+                            lang,
+                            "AI Coach 诊断引擎 & 长期 3D 画像中心",
+                            "AI Coach Engine & Long-Term 3D Profile Hub",
+                        ))
+                        .size(14.5)
+                        .strong()
+                        .color(palette::CYAN),
                     );
                     ui.add_space(10.0);
 
-                    // 子视图切换按钮
-                    ui.selectable_value(
+                    // Aimlabs 风格子视图切换胶囊
+                    let prev_view = self.sub_view;
+                    render_segmented_pill_bar(
+                        ui,
                         &mut self.sub_view,
-                        CoachSubView::BriefOutput,
-                        "📄 单局教练简报 (4b 3D 诊断)",
+                        &[
+                            (CoachSubView::BriefOutput, tr(lang, "单局教练简报", "Session Brief")),
+                            (CoachSubView::Route3Profile, tr(lang, "长期 3D 画像", "3D Profile")),
+                            (CoachSubView::ReconcileLog, tr(lang, "采集对账日志", "Reconcile Log")),
+                        ],
                     );
-                    if ui
-                        .selectable_value(
-                            &mut self.sub_view,
-                            CoachSubView::Route3Profile,
-                            "🧬 玩家长期 3D 画像 (AUTO-ROUTE3)",
+                    if self.sub_view != prev_view
+                        && matches!(
+                            self.sub_view,
+                            CoachSubView::Route3Profile | CoachSubView::ReconcileLog
                         )
-                        .clicked()
-                    {
-                        self.reload_profile_and_log(&output_dir);
-                    }
-                    if ui
-                        .selectable_value(
-                            &mut self.sub_view,
-                            CoachSubView::ReconcileLog,
-                            "🩺 采集与对账诊断日志",
-                        )
-                        .clicked()
                     {
                         self.reload_profile_and_log(&output_dir);
                     }
@@ -304,9 +372,17 @@ impl AiCoachPanel {
                 ui.horizontal_wrapped(|ui| {
                     let clean_scen = strip_capture_suffix(current_scenario);
                     let btn_scen_label = if clean_scen.is_empty() {
-                        "▶ 生成最新 1 局简报 (--last 1)".to_string()
+                        tr(
+                            lang,
+                            "生成最新 1 局简报 (--last 1)",
+                            "Generate Latest Brief (--last 1)",
+                        )
+                        .to_string()
                     } else {
-                        format!("▶ 生成当前场景简报 ({})", clean_scen)
+                        match lang {
+                            UiLang::Zh => format!("生成当前场景简报 ({})", clean_scen),
+                            UiLang::En => format!("Brief for Scenario ({})", clean_scen),
+                        }
                     };
 
                     if ui
@@ -315,9 +391,12 @@ impl AiCoachPanel {
                             egui::Button::new(
                                 RichText::new(btn_scen_label)
                                     .strong()
-                                    .color(Color32::from_rgb(10, 14, 20)),
+                                    .color(palette::TEXT_DARK),
                             )
-                            .fill(Color32::from_rgb(56, 189, 248)),
+                            .fill(palette::CYAN)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(8.0))
+                            .min_size(Vec2::new(0.0, 28.0)),
                         )
                         .clicked()
                     {
@@ -344,8 +423,12 @@ impl AiCoachPanel {
                         .add_enabled(
                             !is_running,
                             egui::Button::new(
-                                RichText::new("⚡ 分析最新未读局 (--new --force)")
-                                    .color(Color32::from_rgb(236, 242, 248)),
+                                RichText::new(tr(
+                                    lang,
+                                    "分析最新未读局 (--new --force)",
+                                    "Analyze Latest New (--new --force)",
+                                ))
+                                .color(palette::TEXT_PRIMARY),
                             ),
                         )
                         .clicked()
@@ -367,9 +450,13 @@ impl AiCoachPanel {
                         .add_enabled(
                             !is_running,
                             egui::Button::new(
-                                RichText::new("🔄 同步 3D 长期记忆 (--sync-memory)")
-                                    .strong()
-                                    .color(Color32::from_rgb(34, 197, 94)),
+                                RichText::new(tr(
+                                    lang,
+                                    "同步 3D 长期记忆 (--sync-memory)",
+                                    "Sync 3D Memory (--sync-memory)",
+                                ))
+                                .strong()
+                                .color(palette::GREEN),
                             ),
                         )
                         .clicked()
@@ -384,8 +471,12 @@ impl AiCoachPanel {
                         .add_enabled(
                             !is_running,
                             egui::Button::new(
-                                RichText::new("📋 最近 15 局跨源列表 (--list 15)")
-                                    .color(Color32::from_rgb(148, 163, 184)),
+                                RichText::new(tr(
+                                    lang,
+                                    "最近 15 局列表 (--list 15)",
+                                    "Recent 15 Runs (--list 15)",
+                                ))
+                                .color(palette::TEXT_SECONDARY),
                             ),
                         )
                         .clicked()
@@ -399,13 +490,13 @@ impl AiCoachPanel {
 
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("指定局号(#):")
+                        RichText::new(tr(lang, "指定局号(#):", "Run ID (#):"))
                             .size(11.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
+                            .color(palette::TEXT_SECONDARY),
                     );
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.custom_run_id)
-                            .hint_text("如 1849")
+                            .hint_text(tr(lang, "如 1849", "e.g. 1849"))
                             .desired_width(64.0),
                     );
                     let run_trimmed = self.custom_run_id.trim().to_string();
@@ -414,7 +505,7 @@ impl AiCoachPanel {
                         || ui
                             .add_enabled(
                                 !is_running && !run_trimmed.is_empty(),
-                                egui::Button::new("查询 #"),
+                                egui::Button::new(tr(lang, "查询 #", "Query #")),
                             )
                             .clicked();
                     if trigger_run && !run_trimmed.is_empty() {
@@ -429,26 +520,38 @@ impl AiCoachPanel {
                         self.spawn_ac_brief_command(args, output_dir.clone());
                     }
 
-                    ui.checkbox(&mut self.include_raw_l0, "附带 L0 原始输入 (--raw)");
-                    ui.checkbox(&mut self.no_mark_state, "不改写已读状态 (--no-mark)");
+                    ui.checkbox(
+                        &mut self.include_raw_l0,
+                        tr(lang, "附带 L0 原始输入 (--raw)", "Include Raw L0 (--raw)"),
+                    );
+                    ui.checkbox(
+                        &mut self.no_mark_state,
+                        tr(lang, "不改写已读状态 (--no-mark)", "Don't Mark Read (--no-mark)"),
+                    );
                 });
 
                 ui.add_space(6.0);
                 // 状态提示栏
                 ui.horizontal(|ui| {
                     let st_color = if is_running {
-                        Color32::from_rgb(245, 158, 11)
+                        palette::AMBER
                     } else if is_err {
-                        Color32::from_rgb(239, 68, 68)
+                        palette::RED
                     } else {
-                        Color32::from_rgb(34, 197, 94)
+                        palette::GREEN
                     };
                     ui.label(RichText::new("●").color(st_color));
                     ui.label(RichText::new(&status_msg).size(11.5).color(st_color));
                     if !last_cmd.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !brief_text.is_empty()
-                                && ui.small_button("复制简报全文到剪贴板").clicked()
+                                && ui
+                                    .small_button(tr(
+                                        lang,
+                                        "复制简报全文到剪贴板",
+                                        "Copy Brief to Clipboard",
+                                    ))
+                                    .clicked()
                             {
                                 ui.output_mut(|o| o.copied_text = brief_text.clone());
                             }
@@ -461,13 +564,13 @@ impl AiCoachPanel {
 
         match self.sub_view {
             CoachSubView::BriefOutput => {
-                self.render_brief_output_view(ui, &brief_text, is_running, current_scenario);
+                self.render_brief_output_view(ui, &brief_text, is_running, current_scenario, lang);
             }
             CoachSubView::Route3Profile => {
-                self.render_route3_profile_view(ui, &output_dir);
+                self.render_route3_profile_view(ui, &output_dir, lang);
             }
             CoachSubView::ReconcileLog => {
-                self.render_reconcile_log_view(ui, &output_dir);
+                self.render_reconcile_log_view(ui, &output_dir, lang);
             }
         }
     }
@@ -478,12 +581,13 @@ impl AiCoachPanel {
         brief_text: &str,
         is_running: bool,
         current_scenario: &str,
+        lang: UiLang,
     ) {
         egui::Frame::none()
-            .fill(Color32::from_rgb(26, 32, 44))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 56, 74)))
-            .rounding(Rounding::same(8.0))
-            .inner_margin(Margin::symmetric(14.0, 12.0))
+            .fill(palette::BG_CARD)
+            .stroke(Stroke::new(1.0_f32, palette::BORDER))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(16.0, 14.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if brief_text.trim().is_empty() {
@@ -491,22 +595,32 @@ impl AiCoachPanel {
                         ui.add_space(24.0);
                         ui.label(
                             RichText::new(if is_running {
-                                "正在调用 ac_brief.py 解算四题型运动学与 4b 3D 靶面遥测简报，请稍候..."
+                                tr(
+                                    lang,
+                                    "正在调用 ac_brief.py 解算四题型运动学与 4b 3D 靶面遥测简报，请稍候...",
+                                    "Running ac_brief.py to generate kinematics & 4b 3D telemetry brief...",
+                                )
                             } else {
-                                "尚未加载单局简报"
+                                tr(lang, "尚未加载单局简报", "No session brief loaded yet")
                             })
                             .size(15.0)
                             .strong()
-                            .color(Color32::from_rgb(236, 242, 248)),
+                            .color(palette::TEXT_PRIMARY),
                         );
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(format!(
-                                "点击上方「▶ 生成当前场景简报 ({})」即可在界面内直接查看含 4b 节（实机 3D / 回填降级 / 最近参考）的完整中文诊断。",
-                                strip_capture_suffix(current_scenario)
-                            ))
+                            RichText::new(match lang {
+                                UiLang::Zh => format!(
+                                    "点击上方「生成当前场景简报 ({})」即可在界面内直接查看含 4b 节（实机 3D / 回填降级 / 最近参考）的完整中文诊断。",
+                                    strip_capture_suffix(current_scenario)
+                                ),
+                                UiLang::En => format!(
+                                    "Click 'Brief for Scenario ({})' above to view the ac_brief.py diagnostics including Section 4b.",
+                                    strip_capture_suffix(current_scenario)
+                                ),
+                            })
                             .size(12.0)
-                            .color(Color32::from_rgb(148, 163, 184)),
+                            .color(palette::TEXT_SECONDARY),
                         );
                         ui.add_space(24.0);
                     });
@@ -518,15 +632,15 @@ impl AiCoachPanel {
                     let is_backfill = sec_4b.contains("RawInput 离线回填");
                     let is_ref_mismatch = sec_4b.contains("非本局数据");
                     let border_col = if is_backfill || is_ref_mismatch {
-                        Color32::from_rgb(245, 158, 11)
+                        palette::AMBER
                     } else {
-                        Color32::from_rgb(56, 189, 248)
+                        palette::CYAN
                     };
                     egui::Frame::none()
-                        .fill(Color32::from_rgb(16, 24, 36))
-                        .stroke(Stroke::new(1.5_f32, border_col))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(12.0, 10.0))
+                        .fill(palette::BG_CANVAS)
+                        .stroke(Stroke::new(1.2_f32, border_col))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(14.0, 12.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             for line in sec_4b.lines() {
@@ -538,18 +652,22 @@ impl AiCoachPanel {
 
                 // 完整简报原文（分节着色、原样透传）
                 ui.label(
-                    RichText::new("完整 AI Coach 简报原文（stdout 100% 原样透传）")
-                        .size(12.0)
-                        .strong()
-                        .color(Color32::from_rgb(148, 163, 184)),
+                    RichText::new(tr(
+                        lang,
+                        "完整 AI Coach 简报原文（stdout 100% 原样透传）",
+                        "Full AI Coach Brief Output (verbatim stdout)",
+                    ))
+                    .size(12.0)
+                    .strong()
+                    .color(palette::TEXT_SECONDARY),
                 );
                 ui.add_space(6.0);
 
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(13, 17, 23))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 56, 74)))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(Margin::symmetric(12.0, 10.0))
+                    .fill(palette::BG_CANVAS)
+                    .stroke(Stroke::new(1.0_f32, palette::BORDER))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::symmetric(14.0, 12.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         for line in brief_text.lines() {
@@ -559,26 +677,38 @@ impl AiCoachPanel {
             });
     }
 
-    fn render_route3_profile_view(&mut self, ui: &mut egui::Ui, output_dir: &Path) {
+    fn render_route3_profile_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        output_dir: &Path,
+        lang: UiLang,
+    ) {
         if self.cached_profile_route3_block.is_empty() {
             self.reload_profile_and_log(output_dir);
         }
 
         egui::Frame::none()
-            .fill(Color32::from_rgb(26, 32, 44))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 56, 74)))
-            .rounding(Rounding::same(8.0))
-            .inner_margin(Margin::symmetric(14.0, 12.0))
+            .fill(palette::BG_CARD)
+            .stroke(Stroke::new(1.0_f32, palette::BORDER))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(16.0, 14.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("AUTO-ROUTE3 长期 3D 靶面生物力学画像 (player_profile.md)")
-                            .size(14.0)
-                            .strong()
-                            .color(Color32::from_rgb(34, 197, 94)),
+                        RichText::new(tr(
+                            lang,
+                            "AUTO-ROUTE3 长期 3D 靶面生物力学画像 (player_profile.md)",
+                            "AUTO-ROUTE3 Long-Term 3D Profile (player_profile.md)",
+                        ))
+                        .size(14.0)
+                        .strong()
+                        .color(palette::GREEN),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("重新读取文件").clicked() {
+                        if ui
+                            .small_button(tr(lang, "重新读取文件", "Reload File"))
+                            .clicked()
+                        {
                             self.reload_profile_and_log(output_dir);
                         }
                     });
@@ -587,10 +717,10 @@ impl AiCoachPanel {
 
                 // 高亮展示 AUTO-ROUTE3 区块
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(13, 17, 23))
-                    .stroke(Stroke::new(1.2_f32, Color32::from_rgb(34, 197, 94)))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(Margin::symmetric(12.0, 10.0))
+                    .fill(palette::BG_CANVAS)
+                    .stroke(Stroke::new(1.2_f32, palette::GREEN))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::symmetric(14.0, 12.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         for line in self.cached_profile_route3_block.lines() {
@@ -601,15 +731,19 @@ impl AiCoachPanel {
                 if !self.cached_profile_full.is_empty() {
                     ui.add_space(12.0);
                     ui.collapsing(
-                        RichText::new("展开查看完整 player_profile.md（含 AUTO-BASELINES 四题型 20 局基线与长期焦点）")
-                            .size(12.5)
-                            .color(Color32::from_rgb(56, 189, 248)),
+                        RichText::new(tr(
+                            lang,
+                            "展开查看完整 player_profile.md（含 AUTO-BASELINES 四题型 20 局基线与长期焦点）",
+                            "Expand full player_profile.md (incl. AUTO-BASELINES)",
+                        ))
+                        .size(12.5)
+                        .color(palette::CYAN),
                         |ui| {
                             egui::Frame::none()
-                                .fill(Color32::from_rgb(13, 17, 23))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 56, 74)))
-                                .rounding(Rounding::same(6.0))
-                                .inner_margin(Margin::symmetric(12.0, 10.0))
+                                .fill(palette::BG_CANVAS)
+                                .stroke(Stroke::new(1.0_f32, palette::BORDER))
+                                .rounding(Rounding::same(10.0))
+                                .inner_margin(Margin::symmetric(14.0, 12.0))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     for line in self.cached_profile_full.lines() {
@@ -622,50 +756,66 @@ impl AiCoachPanel {
             });
     }
 
-    fn render_reconcile_log_view(&mut self, ui: &mut egui::Ui, output_dir: &Path) {
+    fn render_reconcile_log_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        output_dir: &Path,
+        lang: UiLang,
+    ) {
         egui::Frame::none()
-            .fill(Color32::from_rgb(26, 32, 44))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 56, 74)))
-            .rounding(Rounding::same(8.0))
-            .inner_margin(Margin::symmetric(14.0, 12.0))
+            .fill(palette::BG_CARD)
+            .stroke(Stroke::new(1.0_f32, palette::BORDER))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(16.0, 14.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("后台守护进程对账日志 (output/telemetry_reconcile.log)")
-                            .size(14.0)
-                            .strong()
-                            .color(Color32::from_rgb(250, 204, 21)),
+                        RichText::new(tr(
+                            lang,
+                            "后台守护进程对账日志 (output/telemetry_reconcile.log)",
+                            "Background Reconcile Log (output/telemetry_reconcile.log)",
+                        ))
+                        .size(14.0)
+                        .strong()
+                        .color(palette::GOLD),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("刷新日志").clicked() {
+                        if ui
+                            .small_button(tr(lang, "刷新日志", "Refresh Log"))
+                            .clicked()
+                        {
                             self.reload_profile_and_log(output_dir);
                         }
                     });
                 });
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("说明：记录计数器重置、Bot 断流/恢复、.perf 到达、stash/ring 帧窗决策与开火数对账偏差。")
-                        .size(11.5)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                    RichText::new(tr(
+                        lang,
+                        "说明：记录计数器重置、Bot 断流/恢复、.perf 到达、stash/ring 帧窗决策与开火数对账偏差。",
+                        "Note: Records counter resets, bot dropouts, .perf arrivals, stash/ring decisions, and shot reconciliation.",
+                    ))
+                    .size(11.5)
+                    .color(palette::TEXT_SECONDARY),
                 );
                 ui.add_space(6.0);
 
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(13, 17, 23))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 56, 74)))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(Margin::symmetric(12.0, 10.0))
+                    .fill(palette::BG_CANVAS)
+                    .stroke(Stroke::new(1.0_f32, palette::BORDER))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::symmetric(14.0, 12.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         for line in self.cached_reconcile_log.lines() {
                             let col = if line.contains("偏差告警") || line.contains("断流") {
-                                Color32::from_rgb(245, 158, 11)
+                                palette::AMBER
                             } else if line.contains("导出完成") || line.contains("直接匹配") {
-                                Color32::from_rgb(34, 197, 94)
+                                palette::GREEN
                             } else if line.starts_with('#') {
-                                Color32::from_rgb(56, 189, 248)
+                                palette::CYAN
                             } else {
-                                Color32::from_rgb(220, 228, 238)
+                                palette::TEXT_PRIMARY
                             };
                             ui.label(RichText::new(line).monospace().size(11.5).color(col));
                         }
@@ -728,7 +878,7 @@ fn render_markdown_line(ui: &mut egui::Ui, line: &str) {
             RichText::new(line)
                 .size(15.5)
                 .strong()
-                .color(Color32::from_rgb(56, 189, 248)),
+                .color(palette::CYAN),
         );
     } else if trimmed.starts_with("## ") {
         ui.add_space(4.0);
@@ -736,7 +886,7 @@ fn render_markdown_line(ui: &mut egui::Ui, line: &str) {
             RichText::new(line)
                 .size(13.8)
                 .strong()
-                .color(Color32::from_rgb(250, 204, 21)),
+                .color(palette::GOLD),
         );
     } else if trimmed.starts_with("### ") {
         ui.add_space(2.0);
@@ -744,7 +894,7 @@ fn render_markdown_line(ui: &mut egui::Ui, line: &str) {
             RichText::new(line)
                 .size(12.8)
                 .strong()
-                .color(Color32::from_rgb(20, 184, 166)),
+                .color(palette::TEAL),
         );
     } else if trimmed.starts_with('|') {
         let is_header = trimmed.contains("场景")
@@ -756,9 +906,9 @@ fn render_markdown_line(ui: &mut egui::Ui, line: &str) {
                 .monospace()
                 .size(11.5)
                 .color(if is_header {
-                    Color32::from_rgb(56, 189, 248)
+                    palette::CYAN
                 } else {
-                    Color32::from_rgb(226, 232, 240)
+                    palette::TEXT_PRIMARY
                 }),
         );
     } else if trimmed.contains("RawInput 离线回填")
@@ -769,20 +919,20 @@ fn render_markdown_line(ui: &mut egui::Ui, line: &str) {
             RichText::new(line)
                 .size(12.0)
                 .strong()
-                .color(Color32::from_rgb(245, 158, 11)),
+                .color(palette::AMBER),
         );
     } else if trimmed.contains("实机 3D 遥测") {
         ui.label(
             RichText::new(line)
                 .size(12.0)
                 .strong()
-                .color(Color32::from_rgb(34, 197, 94)),
+                .color(palette::GREEN),
         );
     } else {
         ui.label(
             RichText::new(line)
                 .size(12.0)
-                .color(Color32::from_rgb(236, 242, 248)),
+                .color(palette::TEXT_PRIMARY),
         );
     }
 }

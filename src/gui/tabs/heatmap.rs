@@ -4,18 +4,51 @@
 
 use eframe::egui::{self, *};
 
+use crate::gui::aimlabs_heatmap::{
+    build_aimlabs_heatmap_image, extract_valid_density_grid, report_has_heatmap_summary,
+    AimlabsSourceMode, AIMLABS_EXTENT_R,
+};
 use crate::gui::app::{TabSharedContext, TelemetryTab};
 use crate::gui::data::*;
+use crate::gui::i18n::{tr, UiLang};
 use crate::gui::tabs::*;
 use crate::gui::theme::palette;
 use crate::gui::widgets::*;
 use crate::types::*;
+
+/// 径向环带双语描述
+fn radial_ring_label(r: f32, lang: UiLang) -> &'static str {
+    if r <= 0.33 {
+        tr(lang, "靶心 (0~0.33R)", "Bullseye (0~0.33R)")
+    } else if r <= 0.66 {
+        tr(lang, "内环 (0.33~0.66R)", "Inner Ring (0.33~0.66R)")
+    } else if r <= 1.0 {
+        tr(lang, "边缘命中 (0.66~1.0R)", "Outer Hit (0.66~1.0R)")
+    } else if r <= 1.5 {
+        tr(lang, "近距脱靶 (1.0~1.5R)", "Near Miss (1.0~1.5R)")
+    } else {
+        tr(lang, "远距脱靶 (>1.5R)", "Far Miss (>1.5R)")
+    }
+}
+
+/// 靶面热力图视觉风格（支持在新版 Aimlabs 3D 热力球与旧版经典靶面之间自由切换）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeatmapVisualStyle {
+    /// 新版：Aimlabs 风格 3D 珠光球连续热力图 + 球外发光脱靶蓝点
+    AimlabsSphere,
+    /// 旧版：经典双层靶环 + 8 扇区脱靶玫瑰环 + 散点 / 离散网格
+    ClassicTarget,
+}
 
 // ============================================================================
 // Tab 1: 靶面热力图、五环分布与四象限分析 (Heatmap & Spatial Distribution)
 // ============================================================================
 
 pub(crate) struct HeatmapTab {
+    visual_style: HeatmapVisualStyle,
+    aimlabs_show_centroid: bool,
+    aimlabs_show_sigma: bool,
+    aimlabs_tex_cache: Option<(String, AimlabsSourceMode, egui::TextureHandle)>,
     show_sigma_ellipse: bool,
     color_by_landing_type: bool,
     show_direction_tails: bool,
@@ -29,6 +62,10 @@ pub(crate) struct HeatmapTab {
 impl Default for HeatmapTab {
     fn default() -> Self {
         Self {
+            visual_style: HeatmapVisualStyle::AimlabsSphere,
+            aimlabs_show_centroid: false,
+            aimlabs_show_sigma: false,
+            aimlabs_tex_cache: None,
             show_sigma_ellipse: true,
             color_by_landing_type: false,
             show_direction_tails: false,
@@ -40,45 +77,14 @@ impl Default for HeatmapTab {
     }
 }
 
-/// 判定热力图右侧/外圈汇总统计（五环/四象限/质心/密度网格）是否包含真实 3D 采样信息，
-/// 兼容旧版未生成 `tracking_density_grid` 但已落盘 `accuracy_heatmap` 的光束跟枪存档。
+/// 判定热力图右侧/外圈汇总统计（五环/四象限/质心/密度网格）是否包含真实 3D 采样信息
 fn has_heatmap_summary(report: &AiCoachSessionReport) -> bool {
-    let hm = &report.accuracy_heatmap;
-    if is_backfill_coordinate_system(&hm.coordinate_system) {
-        return false;
-    }
-    if hm
-        .tracking_density_grid
-        .as_ref()
-        .map(|g| g.total_samples > 0)
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    let rz = &hm.radial_zone_pct;
-    let rz_sum = rz.bullseye_0_to_0_33
-        + rz.inner_ring_0_33_to_0_66
-        + rz.outer_edge_0_66_to_1_0
-        + rz.near_miss_1_0_to_1_5
-        + rz.far_miss_gt_1_5;
-    let q = &hm.quadrant_distribution_pct;
-    let q_sum = q.top_right + q.top_left + q.bottom_left + q.bottom_right;
-    rz_sum > 0.1 || q_sum > 0.1
+    report_has_heatmap_summary(report)
 }
 
 /// 校验并提取可用的 2D 靶面停留密度网格
 fn valid_density_grid(report: &AiCoachSessionReport) -> Option<&TrackingHeatmapGrid> {
-    let g = report.accuracy_heatmap.tracking_density_grid.as_ref()?;
-    let expected = (g.grid_size as usize).checked_mul(g.grid_size as usize)?;
-    if g.grid_size > 0
-        && g.extent_r > 0.0
-        && g.in_bounds_samples > 0
-        && g.cells.len() == expected
-    {
-        Some(g)
-    } else {
-        None
-    }
+    extract_valid_density_grid(report)
 }
 
 /// 4 段连续热力渐变色（深靛蓝 → 青绿 → 琥珀黄 → 亮赤红）
@@ -110,24 +116,9 @@ fn heat_ramp_color(t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(r.round() as u8, g.round() as u8, b.round() as u8, alpha)
 }
 
-/// 判定格中心 `r_norm` 所属的径向环带中文名
-fn describe_radial_ring(r_norm: f32) -> &'static str {
-    if r_norm < 0.33 {
-        "靶心 (0~0.33R)"
-    } else if r_norm < 0.66 {
-        "内环 (0.33~0.66R)"
-    } else if r_norm <= 1.0 {
-        "边缘 (0.66~1.0R)"
-    } else if r_norm <= 1.5 {
-        "近距脱靶 (1.0~1.5R)"
-    } else {
-        "远距脱靶 (>1.5R)"
-    }
-}
-
 impl TelemetryTab for HeatmapTab {
     fn name(&self) -> &'static str {
-        "1. Heatmap & Spatial"
+        "热力图 & 空间"
     }
 
     fn ui(
@@ -136,13 +127,22 @@ impl TelemetryTab for HeatmapTab {
         report: &AiCoachSessionReport,
         ctx_state: &mut TabSharedContext<'_>,
     ) {
+        let lang = ctx_state.lang;
         let coord = &report.accuracy_heatmap.coordinate_system;
         let is_backfill = is_backfill_coordinate_system(coord);
         if is_backfill {
             render_backfill_warning_banner(
                 ui,
-                "当前会话为纯 RawInput 历史录制离线回填 (backfilled_rawinput_only_no_3d_target_pos)",
-                "因离线回填缺少 UE4 实时 3D 靶标世界坐标，所有 shot_events 的 (u_norm, v_norm, r_norm) 均为 (0.0, 0.0, 0.0) 占位。已自动拦截靶面散点与五环/四象限渲染，避免误判为 100% 靶心命中！请切换至 Tab 3 / Tab 4 / Tab 5 查看真实鼠标轨迹解算的拉枪、反应与平滑度指标，或在 Tab 7 查看 AI Coach 降级诊断简报。",
+                tr(
+                    lang,
+                    "当前会话为纯 RawInput 历史录制离线回填 (backfilled_rawinput_only_no_3d_target_pos)",
+                    "Backfilled RawInput-only session (backfilled_rawinput_only_no_3d_target_pos)",
+                ),
+                tr(
+                    lang,
+                    "因离线回填缺少 UE4 实时 3D 靶标世界坐标，所有 shot_events 的 (u_norm, v_norm, r_norm) 均为 (0.0, 0.0, 0.0) 占位。已自动拦截靶面散点与五环/四象限渲染，避免误判为 100% 靶心命中！请切换至「反应 & 动力学 / 平滑 & 疲劳 / 逐发时序」查看真实鼠标轨迹指标，或在「AI 教练」查看降级诊断简报。",
+                    "Because offline backfill lacks UE4 3D target coordinates, all shot_events use (0.0, 0.0, 0.0) placeholders. Target scatter and ring/quadrant rendering are blocked to avoid false 100% bullseye readings. Switch to Reaction & Kinetics / Smoothness & Fatigue / Timeline or AI Coach for valid trajectory metrics.",
+                ),
             );
             ui.add_space(8.0);
         }
@@ -153,115 +153,663 @@ impl TelemetryTab for HeatmapTab {
         let density_mode = has_grid
             && (!has_shots || is_continuous_beam_tracking(report) || self.prefer_density_overlay);
 
-        let left_card_title = if density_mode {
-            "靶面停留密度热力图 & 8 扇区脱靶玫瑰环"
-        } else if !has_shots && has_summary && !is_backfill {
-            "靶面空间分布与 8 扇区脱靶玫瑰环 (跟枪汇总)"
-        } else {
-            "双层靶面落点热力图 & 8 扇区脱靶玫瑰环"
+        let left_card_title = match self.visual_style {
+            HeatmapVisualStyle::AimlabsSphere => tr(lang, "精准度热力图", "Accuracy Heatmap"),
+            HeatmapVisualStyle::ClassicTarget => {
+                if density_mode {
+                    tr(
+                        lang,
+                        "靶面停留密度热力图 & 8 扇区脱靶玫瑰环",
+                        "Dwell Density Heatmap & 8-Sector Miss Rose",
+                    )
+                } else if !has_shots && has_summary && !is_backfill {
+                    tr(
+                        lang,
+                        "靶面空间分布与 8 扇区脱靶玫瑰环 (跟枪汇总)",
+                        "Spatial Distribution & 8-Sector Miss Rose (Tracking Summary)",
+                    )
+                } else {
+                    tr(
+                        lang,
+                        "双层靶面落点热力图 & 8 扇区脱靶玫瑰环",
+                        "Dual-Ring Hit Heatmap & 8-Sector Miss Rose",
+                    )
+                }
+            }
         };
 
-        ui.columns(2, |cols| {
-            // 左侧：Aimlabs 风格双层靶面热力图（或跟枪停留密度云图）+ 8 扇区脱靶玫瑰环
-            render_section_card(&mut cols[0], left_card_title, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.show_sigma_ellipse, "显示 1σ 散布椭圆");
-                    if !density_mode && has_shots {
-                        ui.checkbox(&mut self.color_by_landing_type, "按着陆类型着色");
-                        ui.checkbox(&mut self.show_direction_tails, "显示拉枪方向短尾迹");
-                        if report.shot_events.len() > 800 {
-                            ui.checkbox(&mut self.decimate_large_tracking, "大样本智能抽稀 (60fps)");
-                        }
-                    }
-                    if has_grid && has_shots && !is_continuous_beam_tracking(report) {
-                        ui.checkbox(&mut self.prefer_density_overlay, "切换为连续停留热力图");
-                    }
-                });
+        let acc_badge = if is_continuous_beam_tracking(report) && report.tracking_analysis.applicable {
+            format!(
+                "{} : {:.1}%",
+                tr(lang, "在靶率", "On-Target"),
+                report.tracking_analysis.time_on_target_pct
+            )
+        } else {
+            format!(
+                "{} : {:.2}%",
+                tr(lang, "精准度", "Accuracy"),
+                report.overall_summary.accuracy_pct
+            )
+        };
+        let acc_badge_color = if report.overall_summary.accuracy_pct >= 85.0 {
+            palette::GREEN
+        } else {
+            palette::CYAN
+        };
 
-                ui.add_space(4.0);
-                // 缩放与落点筛选控制栏
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("视图缩放:").size(11.5).color(palette::TEXT_SECONDARY));
-                    ui.add(
-                        egui::Slider::new(&mut self.zoom_level, 0.75..=2.25)
-                            .text("x")
-                            .fixed_decimals(2),
-                    );
-                    if (self.zoom_level - 1.0).abs() > 1e-2 && ui.small_button("重置缩放").clicked() {
-                        self.zoom_level = 1.0;
-                    }
-                    if !density_mode && has_shots {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("筛选:").size(11.5).color(palette::TEXT_SECONDARY));
-                        for f in [
-                            ShotFilter::All,
-                            ShotFilter::HitsOnly,
-                            ShotFilter::MissesOnly,
-                            ShotFilter::OvershootOnly,
-                            ShotFilter::UndershootOnly,
-                        ] {
-                            ui.selectable_value(&mut self.shot_filter, f, f.label());
-                        }
-                    }
-                });
-
-                ui.add_space(4.0);
-                // 图例
-                ui.horizontal_wrapped(|ui| {
-                    if density_mode {
-                        if let Some(grid) = valid_density_grid(report) {
-                            ui.label(
-                                RichText::new(format!(
-                                    "停留密度 ({}×{}, 有效帧 {}):",
-                                    grid.grid_size, grid.grid_size, grid.total_samples
-                                ))
-                                .size(11.0)
-                                .color(palette::TEXT_SECONDARY),
+        let mut render_left = |ui: &mut egui::Ui| {
+            // 左侧：Aimlabs 3D 热力球 (新版) / 经典靶面玫瑰环 (旧版)，支持随时切换
+            render_section_card_with_badge(
+                ui,
+                left_card_title,
+                &acc_badge,
+                acc_badge_color,
+                |ui| {
+                    // 顶部风格切换胶囊栏 + 辅助开关
+                    ui.horizontal_wrapped(|ui| {
+                        render_segmented_pill_bar(
+                            ui,
+                            &mut self.visual_style,
+                            &[
+                                (
+                                    HeatmapVisualStyle::AimlabsSphere,
+                                    tr(lang, "Aimlabs 热力球 (新版)", "Aimlabs Sphere (New)"),
+                                ),
+                                (
+                                    HeatmapVisualStyle::ClassicTarget,
+                                    tr(lang, "经典靶面 (旧版)", "Classic Target (Legacy)"),
+                                ),
+                            ],
+                        );
+                        if has_grid && has_shots && !is_continuous_beam_tracking(report) {
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut self.prefer_density_overlay,
+                                tr(lang, "按连续停留分布渲染", "Render Continuous Dwell Density"),
                             );
                         }
-                        render_legend_dot(ui, Color32::from_rgb(30, 58, 138), "低");
-                        render_legend_dot(ui, Color32::from_rgb(16, 185, 129), "中");
-                        render_legend_dot(ui, Color32::from_rgb(250, 204, 21), "高");
-                        render_legend_dot(ui, Color32::from_rgb(239, 68, 68), "热点");
-                    } else if self.color_by_landing_type {
-                        render_legend_dot(ui, palette::GREEN, "一步到位 (ON_TARGET)");
-                        render_legend_dot(ui, palette::RED, "过冲 (OVERSHOOT)");
-                        render_legend_dot(ui, palette::AMBER, "不足 (UNDERSHOOT)");
-                    } else {
-                        render_legend_dot(ui, palette::GREEN, "命中 (r≤1.0R)");
-                        render_legend_dot(ui, palette::RED, "脱靶 (r>1.0R)");
+                    });
+
+                    ui.add_space(6.0);
+
+                    match self.visual_style {
+                        HeatmapVisualStyle::AimlabsSphere => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(tr(lang, "缩放:", "Zoom:"))
+                                        .size(11.5)
+                                        .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut self.zoom_level, 0.85..=2.0)
+                                        .text("x")
+                                        .fixed_decimals(2),
+                                );
+                                if (self.zoom_level - 1.0).abs() > 1e-2
+                                    && ui.small_button(tr(lang, "重置", "Reset")).clicked()
+                                {
+                                    self.zoom_level = 1.0;
+                                }
+                                ui.checkbox(
+                                    &mut self.aimlabs_show_centroid,
+                                    tr(lang, "显示质心", "Show Centroid"),
+                                );
+                                ui.checkbox(
+                                    &mut self.aimlabs_show_sigma,
+                                    tr(lang, "显示 1σ 椭圆", "Show 1σ Ellipse"),
+                                );
+                            });
+
+                            if has_shots && !density_mode {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(lang, "筛选:", "Filter:"))
+                                            .size(11.5)
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                    for f in [
+                                        ShotFilter::All,
+                                        ShotFilter::HitsOnly,
+                                        ShotFilter::MissesOnly,
+                                        ShotFilter::OvershootOnly,
+                                        ShotFilter::UndershootOnly,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.shot_filter,
+                                            f,
+                                            f.label_i18n(lang),
+                                        );
+                                    }
+                                });
+                            }
+
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                render_legend_dot(
+                                    ui,
+                                    Color32::from_rgb(42, 200, 255),
+                                    tr(lang, "低", "Low"),
+                                );
+                                render_legend_dot(
+                                    ui,
+                                    Color32::from_rgb(84, 244, 150),
+                                    tr(lang, "中", "Med"),
+                                );
+                                render_legend_dot(
+                                    ui,
+                                    Color32::from_rgb(252, 234, 82),
+                                    tr(lang, "偏高", "High"),
+                                );
+                                render_legend_dot(
+                                    ui,
+                                    Color32::from_rgb(255, 86, 214),
+                                    tr(lang, "高密热点", "Peak"),
+                                );
+                                render_legend_dot(
+                                    ui,
+                                    palette::SKY,
+                                    tr(lang, "球外蓝点: 脱靶/偏靶", "Outer Dots: Misses"),
+                                );
+                            });
+                            ui.add_space(6.0);
+
+                            self.draw_aimlabs_heatmap(ui, report, ctx_state);
+                        }
+                        HeatmapVisualStyle::ClassicTarget => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(
+                                    &mut self.show_sigma_ellipse,
+                                    tr(lang, "显示 1σ 散布椭圆", "Show 1σ Ellipse"),
+                                );
+                                if !density_mode && has_shots {
+                                    ui.checkbox(
+                                        &mut self.color_by_landing_type,
+                                        tr(lang, "按着陆类型着色", "Color by Landing"),
+                                    );
+                                    ui.checkbox(
+                                        &mut self.show_direction_tails,
+                                        tr(lang, "显示拉枪方向短尾迹", "Show Direction Tails"),
+                                    );
+                                    if report.shot_events.len() > 800 {
+                                        ui.checkbox(
+                                            &mut self.decimate_large_tracking,
+                                            tr(
+                                                lang,
+                                                "大样本智能抽稀 (60fps)",
+                                                "Decimate Large Runs (60fps)",
+                                            ),
+                                        );
+                                    }
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(tr(lang, "视图缩放:", "Zoom:"))
+                                        .size(11.5)
+                                        .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut self.zoom_level, 0.75..=2.25)
+                                        .text("x")
+                                        .fixed_decimals(2),
+                                );
+                                if (self.zoom_level - 1.0).abs() > 1e-2
+                                    && ui.small_button(tr(lang, "重置缩放", "Reset Zoom")).clicked()
+                                {
+                                    self.zoom_level = 1.0;
+                                }
+                                if !density_mode && has_shots {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(tr(lang, "筛选:", "Filter:"))
+                                            .size(11.5)
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                    for f in [
+                                        ShotFilter::All,
+                                        ShotFilter::HitsOnly,
+                                        ShotFilter::MissesOnly,
+                                        ShotFilter::OvershootOnly,
+                                        ShotFilter::UndershootOnly,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.shot_filter,
+                                            f,
+                                            f.label_i18n(lang),
+                                        );
+                                    }
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if density_mode {
+                                    if let Some(grid) = valid_density_grid(report) {
+                                        ui.label(
+                                            RichText::new(match lang {
+                                                UiLang::Zh => format!(
+                                                    "停留密度 ({}×{}, 有效帧 {}):",
+                                                    grid.grid_size,
+                                                    grid.grid_size,
+                                                    grid.total_samples
+                                                ),
+                                                UiLang::En => format!(
+                                                    "Dwell Density ({}×{}, {} frames):",
+                                                    grid.grid_size,
+                                                    grid.grid_size,
+                                                    grid.total_samples
+                                                ),
+                                            })
+                                            .size(11.0)
+                                            .color(palette::TEXT_SECONDARY),
+                                        );
+                                    }
+                                    render_legend_dot(
+                                        ui,
+                                        Color32::from_rgb(30, 58, 138),
+                                        tr(lang, "低", "Low"),
+                                    );
+                                    render_legend_dot(
+                                        ui,
+                                        Color32::from_rgb(16, 185, 129),
+                                        tr(lang, "中", "Med"),
+                                    );
+                                    render_legend_dot(
+                                        ui,
+                                        Color32::from_rgb(250, 204, 21),
+                                        tr(lang, "高", "High"),
+                                    );
+                                    render_legend_dot(
+                                        ui,
+                                        Color32::from_rgb(239, 68, 68),
+                                        tr(lang, "热点", "Hot"),
+                                    );
+                                } else if self.color_by_landing_type {
+                                    render_legend_dot(
+                                        ui,
+                                        palette::GREEN,
+                                        tr(lang, "一步到位 (ON_TARGET)", "On Target"),
+                                    );
+                                    render_legend_dot(
+                                        ui,
+                                        palette::RED,
+                                        tr(lang, "过冲 (OVERSHOOT)", "Overshoot"),
+                                    );
+                                    render_legend_dot(
+                                        ui,
+                                        palette::AMBER,
+                                        tr(lang, "不足 (UNDERSHOOT)", "Undershoot"),
+                                    );
+                                } else {
+                                    render_legend_dot(
+                                        ui,
+                                        palette::GREEN,
+                                        tr(lang, "命中 (r≤1.0R)", "Hit (r≤1.0R)"),
+                                    );
+                                    render_legend_dot(
+                                        ui,
+                                        palette::RED,
+                                        tr(lang, "脱靶 (r>1.0R)", "Miss (r>1.0R)"),
+                                    );
+                                }
+                                render_legend_dot(
+                                    ui,
+                                    palette::CYAN,
+                                    tr(lang, "命中质心", "Hit Centroid"),
+                                );
+                                render_legend_dot(
+                                    ui,
+                                    palette::ORANGE,
+                                    tr(lang, "脱靶质心", "Miss Centroid"),
+                                );
+                            });
+                            ui.add_space(6.0);
+
+                            self.draw_target_heatmap(ui, report, ctx_state, density_mode);
+                        }
                     }
-                    render_legend_dot(ui, palette::CYAN, "命中质心");
-                    render_legend_dot(ui, palette::ORANGE, "脱靶质心");
-                });
-                ui.add_space(6.0);
+                },
+            );
+        };
 
-                self.draw_target_heatmap(ui, report, ctx_state, density_mode);
-            });
-
+        let render_right = |ui: &mut egui::Ui| {
             // 右侧：五层径向环分布 + 四象限热区矩阵 + 质心偏移诊断卡
-            cols[1].vertical(|ui| {
-                render_section_card(ui, "五层径向环分布 (Radial Zone Distribution)", |ui| {
-                    draw_radial_zone_bars(ui, report);
-                });
+            ui.vertical(|ui| {
+                render_section_card(
+                    ui,
+                    tr(
+                        lang,
+                        "五层径向环分布 (Radial Zone Distribution)",
+                        "Radial Zone Distribution (5 Rings)",
+                    ),
+                    |ui| {
+                        draw_radial_zone_bars(ui, report, lang);
+                    },
+                );
 
                 ui.add_space(10.0);
 
-                render_section_card(ui, "四象限落点热区矩阵 (Quadrant Distribution)", |ui| {
-                    draw_quadrant_matrix(ui, report);
-                });
+                render_section_card(
+                    ui,
+                    tr(
+                        lang,
+                        "四象限落点热区矩阵 (Quadrant Distribution)",
+                        "Quadrant Distribution Matrix",
+                    ),
+                    |ui| {
+                        draw_quadrant_matrix(ui, report, lang);
+                    },
+                );
 
                 ui.add_space(10.0);
 
-                render_section_card(ui, "质心偏移与散布诊断 (Centroid & Spread)", |ui| {
-                    draw_centroid_diagnosis(ui, report);
-                });
+                render_section_card(
+                    ui,
+                    tr(
+                        lang,
+                        "质心偏移与散布诊断 (Centroid & Spread)",
+                        "Centroid Offset & Spread Diagnosis",
+                    ),
+                    |ui| {
+                        draw_centroid_diagnosis(ui, report, lang);
+                    },
+                );
             });
-        });
+        };
+
+        if ui.available_width() >= 820.0 {
+            ui.columns(2, |cols| {
+                render_left(&mut cols[0]);
+                render_right(&mut cols[1]);
+            });
+        } else {
+            render_left(ui);
+            ui.add_space(10.0);
+            render_right(ui);
+        }
     }
 }
 
 impl HeatmapTab {
+    /// 绘制新版 Aimlabs 风格 3D 珠光热力球（支持 GPU UV 无损缩放与悬停/点击交互）
+    fn draw_aimlabs_heatmap(
+        &mut self,
+        ui: &mut egui::Ui,
+        report: &AiCoachSessionReport,
+        ctx_state: &mut TabSharedContext<'_>,
+    ) {
+        let lang = ctx_state.lang;
+        let avail = ui.available_width().clamp(240.0, 520.0);
+        let size = Vec2::splat(avail);
+        let sense = if report.shot_events.is_empty() {
+            Sense::hover()
+        } else {
+            Sense::click()
+        };
+        let (response, painter) = ui.allocate_painter(size, sense);
+        let rect = response.rect;
+        let center = rect.center();
+
+        // 纯暗炭黑画布背景
+        painter.rect_filled(rect, Rounding::same(12.0), palette::BG_CANVAS);
+
+        if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
+            painter.rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0, palette::BORDER));
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                tr(
+                    lang,
+                    "RawInput 离线回填会话 — 无 3D 靶面落点坐标\n(已拦截全零 (0.0, 0.0) 伪靶心渲染)",
+                    "Backfilled RawInput Session — No 3D Target Coordinates\n(Zero-placeholder scatter suppressed)",
+                ),
+                FontId::proportional(14.0),
+                palette::AMBER,
+            );
+            return;
+        }
+
+        // 计算缓存键：切换对局 / 聚合范围 / 筛选条件 / 连续覆盖开关时自动重建 256×256 纹理
+        let grid_samples = report
+            .accuracy_heatmap
+            .tracking_density_grid
+            .as_ref()
+            .map(|g| g.total_samples)
+            .unwrap_or(0);
+        let cache_key = format!(
+            "{}|{}|{}|{}|{}|{}|{:?}|{}",
+            report.session_meta.scenario_name,
+            report.session_meta.timestamp_utc,
+            ctx_state.is_aggregated_view,
+            ctx_state.aggregated_run_count,
+            report.shot_events.len(),
+            grid_samples,
+            self.shot_filter,
+            self.prefer_density_overlay
+        );
+
+        let needs_rebuild = self
+            .aimlabs_tex_cache
+            .as_ref()
+            .map(|(k, _, _)| k != &cache_key)
+            .unwrap_or(true);
+        if needs_rebuild {
+            let (img, mode) =
+                build_aimlabs_heatmap_image(report, self.shot_filter, self.prefer_density_overlay);
+            let tex = ui.ctx().load_texture(
+                format!("aimlabs_heatmap_{}", cache_key),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            self.aimlabs_tex_cache = Some((cache_key, mode, tex));
+        }
+
+        let zoom = self.zoom_level.clamp(0.85, 2.0);
+        let vis_extent = AIMLABS_EXTENT_R / zoom;
+        let half_uv = (0.5 / zoom).min(0.5);
+        let uv_rect = Rect::from_min_max(
+            Pos2::new(0.5 - half_uv, 0.5 - half_uv),
+            Pos2::new(0.5 + half_uv, 0.5 + half_uv),
+        );
+
+        let mut source_mode = AimlabsSourceMode::Empty;
+        if let Some((_, mode, tex)) = &self.aimlabs_tex_cache {
+            source_mode = *mode;
+            let mut mesh = egui::Mesh::with_texture(tex.id());
+            mesh.add_rect_with_uv(rect.shrink(1.0), uv_rect, Color32::WHITE);
+            painter.add(Shape::mesh(mesh));
+        }
+
+        // 外框细描边（放在纹理上层，呈现干净圆角边）
+        painter.rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0, palette::BORDER));
+
+        let r_unit = (rect.width() * 0.5) / vis_extent;
+
+        // 可选叠加：1σ 散布椭圆与质心标记
+        if self.aimlabs_show_sigma && source_mode != AimlabsSourceMode::Empty {
+            let hc = &report.accuracy_heatmap.hit_centroid;
+            let std = &report.accuracy_heatmap.spread_std;
+            let ell_center = Pos2::new(center.x + hc.u * r_unit, center.y - hc.v * r_unit);
+            let rx = (std.u_std * r_unit).max(2.0);
+            let ry = (std.v_std * r_unit).max(2.0);
+            draw_dashed_ellipse(
+                &painter,
+                ell_center,
+                rx,
+                ry,
+                Stroke::new(1.3, palette::CYAN.linear_multiply(0.85)),
+                56,
+            );
+        }
+        if self.aimlabs_show_centroid && source_mode != AimlabsSourceMode::Empty {
+            let hc = &report.accuracy_heatmap.hit_centroid;
+            let hc_pos = Pos2::new(
+                center.x + hc.u.clamp(-vis_extent, vis_extent) * r_unit,
+                center.y - hc.v.clamp(-vis_extent, vis_extent) * r_unit,
+            );
+            draw_cross_marker(&painter, hc_pos, 6.0, Stroke::new(2.0, palette::CYAN));
+            let mc = &report.accuracy_heatmap.miss_centroid;
+            let mc_pos = Pos2::new(
+                center.x + mc.u.clamp(-vis_extent, vis_extent) * r_unit,
+                center.y - mc.v.clamp(-vis_extent, vis_extent) * r_unit,
+            );
+            draw_diamond_marker(&painter, mc_pos, 5.5, palette::ORANGE);
+        }
+
+        // 若已通过点击选中某发子弹，在 Aimlabs 球面上保留轻量金色高亮环便于跨 Tab 联动
+        if let Some(sel_id) = *ctx_state.selected_shot_id {
+            if let Some(shot) = report.shot_events.iter().find(|s| s.shot_id == sel_id) {
+                let pt = Pos2::new(
+                    center.x + shot.u_norm * r_unit,
+                    center.y - shot.v_norm * r_unit,
+                );
+                if rect.contains(pt) {
+                    painter.circle_stroke(pt, 7.0, Stroke::new(1.8, palette::GOLD));
+                }
+            }
+        }
+
+        // 模式提示微胶囊（仅在旧存档近似重建或空局时提示）
+        if source_mode == AimlabsSourceMode::LegacySummaryApprox {
+            painter.text(
+                Pos2::new(rect.min.x + 12.0, rect.max.y - 10.0),
+                Align2::LEFT_BOTTOM,
+                tr(
+                    lang,
+                    "旧版跟枪存档无 2D 网格，当前由质心与 1σ 分布近似重建",
+                    "Legacy tracking save lacks 2D grid; reconstructed from centroid & 1σ",
+                ),
+                FontId::proportional(10.0),
+                palette::TEXT_MUTED,
+            );
+        } else if source_mode == AimlabsSourceMode::Empty {
+            painter.text(
+                Pos2::new(center.x, rect.max.y - 14.0),
+                Align2::CENTER_BOTTOM,
+                tr(lang, "本局无有效落点样本 (0 发)", "No valid hit/miss samples (0 shots)"),
+                FontId::proportional(11.5),
+                palette::TEXT_MUTED,
+            );
+        }
+
+        // 悬停交互与点击联动
+        if let Some(hp) = response.hover_pos() {
+            if rect.contains(hp) {
+                let u_mouse = (hp.x - center.x) / r_unit;
+                let v_mouse = (center.y - hp.y) / r_unit;
+                let r_mouse = (u_mouse * u_mouse + v_mouse * v_mouse).sqrt();
+
+                if source_mode == AimlabsSourceMode::ClickScatter && !report.shot_events.is_empty() {
+                    let mut nearest: Option<&ShotEventRecord> = None;
+                    let mut best_dist = 14.0_f32;
+                    for shot in &report.shot_events {
+                        if !self.shot_filter.matches(shot) {
+                            continue;
+                        }
+                        let pt = Pos2::new(
+                            center.x + shot.u_norm * r_unit,
+                            center.y - shot.v_norm * r_unit,
+                        );
+                        let d = hp.distance(pt);
+                        if d < best_dist {
+                            best_dist = d;
+                            nearest = Some(shot);
+                        }
+                    }
+                    if let Some(shot) = nearest {
+                        if response.clicked() {
+                            *ctx_state.selected_shot_id = Some(shot.shot_id);
+                        }
+                        response.on_hover_ui_at_pointer(|ui| {
+                            render_shot_tooltip(ui, shot, lang);
+                        });
+                    } else {
+                        response.on_hover_ui_at_pointer(|ui| {
+                            ui.label(
+                                RichText::new(tr(
+                                    lang,
+                                    "Aimlabs 3D 靶面位置",
+                                    "Aimlabs 3D Target Plane",
+                                ))
+                                .strong()
+                                .color(palette::CYAN),
+                            );
+                            ui.label(match lang {
+                                UiLang::Zh => format!(
+                                    "坐标: u={:+.2}R, v={:+.2}R  (r={:.2}R)",
+                                    u_mouse, v_mouse, r_mouse
+                                ),
+                                UiLang::En => format!(
+                                    "Coords: u={:+.2}R, v={:+.2}R  (r={:.2}R)",
+                                    u_mouse, v_mouse, r_mouse
+                                ),
+                            });
+                            ui.label(format!(
+                                "{}: {}",
+                                tr(lang, "所在环带", "Ring"),
+                                radial_ring_label(r_mouse, lang)
+                            ));
+                        });
+                    }
+                } else if source_mode == AimlabsSourceMode::TrackingGrid {
+                    if let Some(grid) = valid_density_grid(report) {
+                        let cell_uv = (2.0 * grid.extent_r) / (grid.grid_size as f32);
+                        let gs = grid.grid_size as usize;
+                        let col_i = ((u_mouse + grid.extent_r) / cell_uv).floor() as isize;
+                        let row_i = ((grid.extent_r - v_mouse) / cell_uv).floor() as isize;
+                        if (0..gs as isize).contains(&col_i) && (0..gs as isize).contains(&row_i) {
+                            let count = grid.cells[(row_i as usize) * gs + (col_i as usize)];
+                            let pct = if grid.total_samples > 0 {
+                                count as f32 * 100.0 / grid.total_samples as f32
+                            } else {
+                                0.0
+                            };
+                            response.on_hover_ui_at_pointer(|ui| {
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "跟枪靶面停留密度",
+                                        "Tracking Target Dwell Density",
+                                    ))
+                                    .strong()
+                                    .color(palette::CYAN),
+                                );
+                                ui.label(match lang {
+                                    UiLang::Zh => format!(
+                                        "坐标: u={:+.2}R, v={:+.2}R  (r={:.2}R)",
+                                        u_mouse, v_mouse, r_mouse
+                                    ),
+                                    UiLang::En => format!(
+                                        "Coords: u={:+.2}R, v={:+.2}R  (r={:.2}R)",
+                                        u_mouse, v_mouse, r_mouse
+                                    ),
+                                });
+                                ui.label(format!(
+                                    "{}: {}",
+                                    tr(lang, "环带", "Ring"),
+                                    radial_ring_label(r_mouse, lang)
+                                ));
+                                ui.label(match lang {
+                                    UiLang::Zh => format!(
+                                        "该区域停留: {} / {} 帧 ({:.2}%)",
+                                        count, grid.total_samples, pct
+                                    ),
+                                    UiLang::En => format!(
+                                        "Cell Dwell: {} / {} frames ({:.2}%)",
+                                        count, grid.total_samples, pct
+                                    ),
+                                });
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn draw_target_heatmap(
         &self,
         ui: &mut egui::Ui,
@@ -269,7 +817,8 @@ impl HeatmapTab {
         ctx_state: &mut TabSharedContext<'_>,
         density_mode: bool,
     ) {
-        let avail = ui.available_width().clamp(320.0, 560.0);
+        let lang = ctx_state.lang;
+        let avail = ui.available_width().clamp(240.0, 520.0);
         let size = Vec2::splat(avail);
         let sense = if density_mode || report.shot_events.is_empty() {
             Sense::hover()
@@ -281,14 +830,18 @@ impl HeatmapTab {
         let center = rect.center();
 
         // 背景板
-        painter.rect_filled(rect, Rounding::same(8.0), Color32::from_rgb(14, 18, 26));
-        painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
+        painter.rect_filled(rect, Rounding::same(12.0), palette::BG_CANVAS);
+        painter.rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0, palette::BORDER));
 
         if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
-                "RawInput 离线回填会话 — 无 3D 靶面落点坐标\n(已拦截全零 (0.0, 0.0) 伪靶心散点渲染)",
+                tr(
+                    lang,
+                    "RawInput 离线回填会话 — 无 3D 靶面落点坐标\n(已拦截全零 (0.0, 0.0) 伪靶心散点渲染)",
+                    "Backfilled RawInput Session — No 3D Target Coordinates\n(Zero-placeholder scatter suppressed)",
+                ),
                 FontId::proportional(14.5),
                 palette::AMBER,
             );
@@ -300,7 +853,11 @@ impl HeatmapTab {
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
-                "本局无有效开火落点记录 (0 发)",
+                tr(
+                    lang,
+                    "本局无有效开火落点记录 (0 发)",
+                    "No valid shot placement records (0 shots)",
+                ),
                 FontId::proportional(14.0),
                 palette::TEXT_MUTED,
             );
@@ -592,7 +1149,11 @@ impl HeatmapTab {
             painter.text(
                 Pos2::new(center.x, rect.max.y - 10.0),
                 Align2::CENTER_BOTTOM,
-                "旧版跟枪存档无 2D 停留网格，已展示玫瑰环/质心/1σ；新对局将自动渲染热力云图",
+                tr(
+                    lang,
+                    "旧版跟枪存档无 2D 停留网格，已展示玫瑰环/质心/1σ；新对局将自动渲染热力云图",
+                    "Legacy tracking save lacks 2D dwell grid; showing miss rose/centroid/1σ",
+                ),
                 FontId::proportional(10.0),
                 palette::TEXT_MUTED,
             );
@@ -623,44 +1184,90 @@ impl HeatmapTab {
             let r_c = (u_c * u_c + v_c * v_c).sqrt();
             response.on_hover_ui_at_pointer(|ui| {
                 ui.label(
-                    RichText::new("跟枪靶面停留密度格")
-                        .strong()
-                        .color(palette::CYAN),
+                    RichText::new(tr(
+                        lang,
+                        "跟枪靶面停留密度格",
+                        "Tracking Target Dwell Cell",
+                    ))
+                    .strong()
+                    .color(palette::CYAN),
                 );
+                ui.label(match lang {
+                    UiLang::Zh => format!(
+                        "区域 u: [{:+.2}R, {:+.2}R]  |  v: [{:+.2}R, {:+.2}R]",
+                        u_c - half_step,
+                        u_c + half_step,
+                        v_c - half_step,
+                        v_c + half_step
+                    ),
+                    UiLang::En => format!(
+                        "Cell u: [{:+.2}R, {:+.2}R]  |  v: [{:+.2}R, {:+.2}R]",
+                        u_c - half_step,
+                        u_c + half_step,
+                        v_c - half_step,
+                        v_c + half_step
+                    ),
+                });
                 ui.label(format!(
-                    "区域 u: [{:+.2}R, {:+.2}R]  |  v: [{:+.2}R, {:+.2}R]",
-                    u_c - half_step,
-                    u_c + half_step,
-                    v_c - half_step,
-                    v_c + half_step
+                    "{}: {} ({} r={:.2}R)",
+                    tr(lang, "所在环带", "Ring"),
+                    radial_ring_label(r_c, lang),
+                    tr(lang, "中心", "center"),
+                    r_c
                 ));
-                ui.label(format!("所在环带: {} (中心 r={:.2}R)", describe_radial_ring(r_c), r_c));
-                ui.label(format!("停留帧数: {} / {} 帧 ({:.2}%)", count, total, pct));
+                ui.label(match lang {
+                    UiLang::Zh => format!("停留帧数: {} / {} 帧 ({:.2}%)", count, total, pct),
+                    UiLang::En => format!("Dwell Frames: {} / {} ({:.2}%)", count, total, pct),
+                });
             });
         } else if let Some(shot) = hovered_shot {
             response.on_hover_ui_at_pointer(|ui| {
-                render_shot_tooltip(ui, shot);
+                render_shot_tooltip(ui, shot, lang);
             });
         }
     }
 }
 
-fn draw_radial_zone_bars(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+fn draw_radial_zone_bars(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: UiLang) {
     if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
         ui.label(
-            RichText::new("⚠ RawInput 离线回填会话无 3D 靶点坐标，径向五环占比不可用（原始 JSON 中 bullseye=100% 为全零坐标占位，切勿作为真实靶心率）。")
-                .size(11.5)
-                .color(palette::AMBER),
+            RichText::new(tr(
+                lang,
+                "⚠ RawInput 离线回填会话无 3D 靶点坐标，径向五环占比不可用（原始 JSON 中 bullseye=100% 为全零坐标占位，切勿作为真实靶心率）。",
+                "⚠ Backfilled RawInput session has no 3D coordinates; 5-ring distribution is unavailable.",
+            ))
+            .size(11.5)
+            .color(palette::AMBER),
         );
         return;
     }
     let rz = &report.accuracy_heatmap.radial_zone_pct;
     let zones: [(&str, f32, Color32); 5] = [
-        ("靶心 (0 ~ 0.33R)", rz.bullseye_0_to_0_33, palette::CYAN),
-        ("内环 (0.33 ~ 0.66R)", rz.inner_ring_0_33_to_0_66, palette::GREEN),
-        ("边缘 (0.66 ~ 1.0R)", rz.outer_edge_0_66_to_1_0, palette::TEAL),
-        ("近距脱靶 (1.0 ~ 1.5R)", rz.near_miss_1_0_to_1_5, palette::AMBER),
-        ("远距脱靶 (> 1.5R)", rz.far_miss_gt_1_5, palette::RED),
+        (
+            tr(lang, "靶心 (0 ~ 0.33R)", "Bullseye (0 ~ 0.33R)"),
+            rz.bullseye_0_to_0_33,
+            palette::CYAN,
+        ),
+        (
+            tr(lang, "内环 (0.33 ~ 0.66R)", "Inner (0.33 ~ 0.66R)"),
+            rz.inner_ring_0_33_to_0_66,
+            palette::GREEN,
+        ),
+        (
+            tr(lang, "边缘 (0.66 ~ 1.0R)", "Edge (0.66 ~ 1.0R)"),
+            rz.outer_edge_0_66_to_1_0,
+            palette::TEAL,
+        ),
+        (
+            tr(lang, "近距脱靶 (1.0 ~ 1.5R)", "Near Miss (1.0 ~ 1.5R)"),
+            rz.near_miss_1_0_to_1_5,
+            palette::AMBER,
+        ),
+        (
+            tr(lang, "远距脱靶 (> 1.5R)", "Far Miss (> 1.5R)"),
+            rz.far_miss_gt_1_5,
+            palette::RED,
+        ),
     ];
 
     for (label, pct, color) in zones {
@@ -687,12 +1294,16 @@ fn draw_radial_zone_bars(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
     }
 }
 
-fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: UiLang) {
     if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
         ui.label(
-            RichText::new("⚠ RawInput 离线回填会话无 3D 靶点坐标，四象限分布不可用（原始 JSON 中右上象限=100% 为 (0,0) 边界归类占位）。")
-                .size(11.5)
-                .color(palette::AMBER),
+            RichText::new(tr(
+                lang,
+                "⚠ RawInput 离线回填会话无 3D 靶点坐标，四象限分布不可用（原始 JSON 中右上象限=100% 为 (0,0) 边界归类占位）。",
+                "⚠ Backfilled RawInput session has no 3D coordinates; quadrant distribution is unavailable.",
+            ))
+            .size(11.5)
+            .color(palette::AMBER),
         );
         return;
     }
@@ -705,8 +1316,14 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
         .max(1.0);
 
     let cells: [[(&str, f32); 2]; 2] = [
-        [("左上 (TL)", q.top_left), ("右上 (TR)", q.top_right)],
-        [("左下 (BL)", q.bottom_left), ("右下 (BR)", q.bottom_right)],
+        [
+            (tr(lang, "左上 (TL)", "Top-Left (TL)"), q.top_left),
+            (tr(lang, "右上 (TR)", "Top-Right (TR)"), q.top_right),
+        ],
+        [
+            (tr(lang, "左下 (BL)", "Bottom-Left (BL)"), q.bottom_left),
+            (tr(lang, "右下 (BR)", "Bottom-Right (BR)"), q.bottom_right),
+        ],
     ];
 
     for row in cells {
@@ -714,8 +1331,8 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
             for (idx, (name, pct)) in row.iter().enumerate() {
                 let intensity = (*pct / max_q).clamp(0.0, 1.0);
                 let bg = lerp_color(
-                    Color32::from_rgb(22, 30, 44),
-                    Color32::from_rgb(30, 88, 128),
+                    palette::BG_CANVAS,
+                    Color32::from_rgb(20, 68, 74),
                     intensity,
                 );
                 egui::Frame::none()
@@ -728,22 +1345,28 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
                             palette::BORDER
                         },
                     ))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(Margin::symmetric(10.0, 8.0))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::symmetric(8.0, 6.0))
                     .show(&mut cols[idx], |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(*name)
-                                    .size(11.5)
-                                    .color(palette::TEXT_SECONDARY),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(*name)
+                                        .size(11.0)
+                                        .color(palette::TEXT_SECONDARY),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!("{:.1}%", pct))
-                                        .size(15.0)
-                                        .strong()
-                                        .color(palette::TEXT_PRIMARY),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{:.1}%", pct))
+                                            .size(13.5)
+                                            .strong()
+                                            .color(palette::TEXT_PRIMARY),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
                                 );
                             });
                         });
@@ -754,7 +1377,7 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
     }
 }
 
-fn draw_centroid_diagnosis(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+fn draw_centroid_diagnosis(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: UiLang) {
     let hm = &report.accuracy_heatmap;
     let hc = &hm.hit_centroid;
     let mc = &hm.miss_centroid;
@@ -762,9 +1385,13 @@ fn draw_centroid_diagnosis(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
 
     egui::Grid::new("centroid_metrics_grid")
         .num_columns(3)
-        .spacing([14.0, 6.0])
+        .spacing([8.0, 5.0])
         .show(ui, |ui| {
-            ui.label(RichText::new("命中质心 (u, v)").size(11.5).color(palette::TEXT_SECONDARY));
+            ui.label(
+                RichText::new(tr(lang, "命中质心 (u, v)", "Hit Centroid (u, v)"))
+                    .size(11.5)
+                    .color(palette::TEXT_SECONDARY),
+            );
             ui.label(
                 RichText::new(format!("({:+.3}, {:+.3})", hc.u, hc.v))
                     .size(12.5)
@@ -772,13 +1399,17 @@ fn draw_centroid_diagnosis(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
                     .color(palette::CYAN),
             );
             ui.label(
-                RichText::new(describe_offset_quadrant(hc.u, hc.v, 0.08))
+                RichText::new(describe_offset_quadrant(hc.u, hc.v, 0.08, lang))
                     .size(11.5)
                     .color(palette::TEXT_MUTED),
             );
             ui.end_row();
 
-            ui.label(RichText::new("脱靶质心 (u, v)").size(11.5).color(palette::TEXT_SECONDARY));
+            ui.label(
+                RichText::new(tr(lang, "脱靶质心 (u, v)", "Miss Centroid (u, v)"))
+                    .size(11.5)
+                    .color(palette::TEXT_SECONDARY),
+            );
             ui.label(
                 RichText::new(format!("({:+.3}, {:+.3})", mc.u, mc.v))
                     .size(12.5)
@@ -786,13 +1417,17 @@ fn draw_centroid_diagnosis(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
                     .color(palette::ORANGE),
             );
             ui.label(
-                RichText::new(describe_offset_quadrant(mc.u, mc.v, 0.15))
+                RichText::new(describe_offset_quadrant(mc.u, mc.v, 0.15, lang))
                     .size(11.5)
                     .color(palette::AMBER),
             );
             ui.end_row();
 
-            ui.label(RichText::new("1σ 散布标准差").size(11.5).color(palette::TEXT_SECONDARY));
+            ui.label(
+                RichText::new(tr(lang, "1σ 散布标准差", "1σ Spread Std"))
+                    .size(11.5)
+                    .color(palette::TEXT_SECONDARY),
+            );
             ui.label(
                 RichText::new(format!("σu = {:.3}   σv = {:.3}", std.u_std, std.v_std))
                     .size(12.5)
@@ -800,55 +1435,73 @@ fn draw_centroid_diagnosis(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
                     .color(palette::TEXT_PRIMARY),
             );
             let anisotropy_note = if std.u_std > std.v_std * 1.25 {
-                "水平散布偏宽"
+                tr(lang, "水平散布偏宽", "Wider horizontal spread")
             } else if std.v_std > std.u_std * 1.25 {
-                "垂直散布偏宽"
+                tr(lang, "垂直散布偏宽", "Wider vertical spread")
             } else {
-                "水平/垂直散布均衡"
+                tr(lang, "水平/垂直散布均衡", "Balanced H/V spread")
             };
             ui.label(RichText::new(anisotropy_note).size(11.5).color(palette::TEXT_MUTED));
             ui.end_row();
         });
 
     ui.add_space(6.0);
-    let diag_text = build_spatial_diagnosis_text(report);
+    let diag_text = build_spatial_diagnosis_text(report, lang);
     egui::Frame::none()
-        .fill(palette::BG_ROOT)
+        .fill(palette::BG_CANVAS)
         .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(6.0))
+        .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(10.0, 7.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new(format!("诊断: {}", diag_text))
-                    .size(11.5)
-                    .color(palette::TEXT_PRIMARY),
+                RichText::new(format!(
+                    "{}: {}",
+                    tr(lang, "诊断", "Diagnosis"),
+                    diag_text
+                ))
+                .size(11.5)
+                .color(palette::TEXT_PRIMARY),
             );
             ui.label(
-                RichText::new(format!("坐标系: {}", hm.coordinate_system))
-                    .size(10.0)
-                    .color(palette::TEXT_MUTED),
+                RichText::new(format!(
+                    "{}: {}",
+                    tr(lang, "坐标系", "Coords"),
+                    hm.coordinate_system
+                ))
+                .size(10.0)
+                .color(palette::TEXT_MUTED),
             );
         });
 }
 
-fn build_spatial_diagnosis_text(report: &AiCoachSessionReport) -> String {
+fn build_spatial_diagnosis_text(report: &AiCoachSessionReport, lang: UiLang) -> String {
     let hm = &report.accuracy_heatmap;
     if is_backfill_coordinate_system(&hm.coordinate_system) {
-        return "RawInput 离线回填会话无 3D 靶点空间坐标，质心与散点不可用；请查看反应漏斗、拉枪动力学与平滑度面板。".to_string();
+        return tr(
+            lang,
+            "RawInput 离线回填会话无 3D 靶点空间坐标，质心与散点不可用；请查看反应漏斗、拉枪动力学与平滑度面板。",
+            "Backfilled RawInput session has no 3D target coordinates; check Reaction & Kinetics or Smoothness tabs.",
+        )
+        .to_string();
     }
     if report.shot_events.is_empty() && !has_heatmap_summary(report) {
-        return "本局无开火落点记录 (0 发)。".to_string();
+        return tr(
+            lang,
+            "本局无开火落点记录 (0 发)。",
+            "No shot placement records in this run (0 shots).",
+        )
+        .to_string();
     }
     let mc = &hm.miss_centroid;
     let hc = &hm.hit_centroid;
     let q = &hm.quadrant_distribution_pct;
 
     let quads = [
-        ("右上象限", q.top_right),
-        ("左上象限", q.top_left),
-        ("左下象限", q.bottom_left),
-        ("右下象限", q.bottom_right),
+        (tr(lang, "右上象限", "Top-Right"), q.top_right),
+        (tr(lang, "左上象限", "Top-Left"), q.top_left),
+        (tr(lang, "左下象限", "Bottom-Left"), q.bottom_left),
+        (tr(lang, "右下象限", "Bottom-Right"), q.bottom_right),
     ];
     let top_q = quads
         .iter()
@@ -859,23 +1512,45 @@ fn build_spatial_diagnosis_text(report: &AiCoachSessionReport) -> String {
     let hit_mag = (hc.u * hc.u + hc.v * hc.v).sqrt();
 
     if miss_mag > 0.35 {
-        format!(
-            "脱靶质心显著{} (偏移 {:.2}R)，且 {} 占比最高 ({:.1}%)。",
-            describe_offset_quadrant(mc.u, mc.v, 0.15),
-            miss_mag,
-            top_q.0,
-            top_q.1
-        )
+        match lang {
+            UiLang::Zh => format!(
+                "脱靶质心显著{} (偏移 {:.2}R)，且 {} 占比最高 ({:.1}%)。",
+                describe_offset_quadrant(mc.u, mc.v, 0.15, lang),
+                miss_mag,
+                top_q.0,
+                top_q.1
+            ),
+            UiLang::En => format!(
+                "Miss centroid leans {} (offset {:.2}R); {} holds highest density ({:.1}%).",
+                describe_offset_quadrant(mc.u, mc.v, 0.15, lang),
+                miss_mag,
+                top_q.0,
+                top_q.1
+            ),
+        }
     } else if hit_mag > 0.20 {
-        format!(
-            "命中质心轻度{} (偏移 {:.2}R)，建议微调瞄准基线。",
-            describe_offset_quadrant(hc.u, hc.v, 0.08),
-            hit_mag
-        )
+        match lang {
+            UiLang::Zh => format!(
+                "命中质心轻度{} (偏移 {:.2}R)，建议微调瞄准基线。",
+                describe_offset_quadrant(hc.u, hc.v, 0.08, lang),
+                hit_mag
+            ),
+            UiLang::En => format!(
+                "Hit centroid slightly leans {} (offset {:.2}R); minor baseline adjustment advised.",
+                describe_offset_quadrant(hc.u, hc.v, 0.08, lang),
+                hit_mag
+            ),
+        }
     } else {
-        format!(
-            "落点质心整体居中均衡，最高热区位于 {} ({:.1}%)。",
-            top_q.0, top_q.1
-        )
+        match lang {
+            UiLang::Zh => format!(
+                "落点质心整体居中均衡，最高热区位于 {} ({:.1}%)。",
+                top_q.0, top_q.1
+            ),
+            UiLang::En => format!(
+                "Placement centroid is well-balanced; peak density in {} ({:.1}%).",
+                top_q.0, top_q.1
+            ),
+        }
     }
 }

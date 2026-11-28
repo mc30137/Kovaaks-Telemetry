@@ -77,6 +77,16 @@ pub struct IntegrityCheck {
     pub opening_baseline_compensated_hit: u32,
 }
 
+/// 对局使用的纯客观物理灵敏度元数据（不含任何主观评分或推荐建议）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SensitivityMeta {
+    pub dpi: u32,
+    pub horizontal_sens: f32,
+    pub sens_scale: String,
+    pub cm_per_360: f32,
+    pub source: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub scenario_name: String,
@@ -87,6 +97,9 @@ pub struct SessionMeta {
     pub raw_input_rate_hz: f32,
     pub fov_horizontal: f32,
     pub integrity_check: IntegrityCheck,
+    /// 可选：当前对局采纳的纯客观灵敏度元数据（旧 JSON 缺失时为 `None`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<SensitivityMeta>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

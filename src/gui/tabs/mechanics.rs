@@ -6,6 +6,7 @@ use eframe::egui::{self, *};
 
 use crate::gui::app::{TabSharedContext, TelemetryTab};
 use crate::gui::data::*;
+use crate::gui::i18n::{tr, UiLang};
 use crate::gui::theme::palette;
 use crate::gui::widgets::*;
 use crate::types::*;
@@ -25,15 +26,16 @@ pub(crate) struct MechanicsFatigueTab {
 
 impl TelemetryTab for MechanicsFatigueTab {
     fn name(&self) -> &'static str {
-        "4. Switching, Mechanics & Fatigue"
+        "平滑 & 疲劳"
     }
 
     fn ui(
         &mut self,
         ui: &mut egui::Ui,
         report: &AiCoachSessionReport,
-        _ctx_state: &mut TabSharedContext<'_>,
+        ctx_state: &mut TabSharedContext<'_>,
     ) {
+        let lang = ctx_state.lang;
         // 光束逐 tick 会话：转火效率、点击前牵拉罗盘都建立在「一次开火 = 一次点击」之上，
         // 光束 tick 口径下无物理意义，自动隐藏点击口径。
         // 其中「连续跟靶」展示跟靶同步动力学；「光束转火 / 点射」无跟靶段，只保留平滑度与疲劳。
@@ -43,67 +45,98 @@ impl TelemetryTab for MechanicsFatigueTab {
         // 任务包 E 起，光束会话在解算层就整体抑制伪甩枪事件，`shot_events` 可能为 0 条；
         // 此时不能退回点击口径渲染全零的转火卡片与拉枪统计。
         if !has_shot_events(report) {
-            render_non_click_view(ui, report, tracking_ok);
+            render_non_click_view(ui, report, tracking_ok, lang);
             return;
         }
 
         if is_beam_tick {
-            render_tracking_view_switch(ui, report, &mut self.show_click_view_in_tracking);
+            render_tracking_view_switch(ui, report, &mut self.show_click_view_in_tracking, lang);
             ui.add_space(8.0);
 
             if !self.show_click_view_in_tracking {
-                render_non_click_view(ui, report, tracking_ok);
+                render_non_click_view(ui, report, tracking_ok, lang);
                 return;
             }
         }
 
         // 区块 1：转火效率三要素卡片 (target_switching)
-        render_section_card(ui, "区块 1：转火效率三要素 (Target Switching)", |ui| {
-            let sw = &report.target_switching;
-            ui.columns(3, |cols| {
-                let eff_pct = sw.avg_path_efficiency_ratio * 100.0;
-                render_kpi_card(
-                    &mut cols[0],
-                    "路径直度效率 (Path Efficiency)",
-                    &format!("{:.1}%", eff_pct),
-                    &format!("原始比值 {:.3} (越接近 100% 越笔直)", sw.avg_path_efficiency_ratio),
-                    if eff_pct >= 88.0 {
-                        palette::GREEN
-                    } else if eff_pct >= 78.0 {
-                        palette::CYAN
-                    } else {
-                        palette::AMBER
-                    },
-                );
-                render_kpi_card(
-                    &mut cols[1],
-                    "停火转移迟滞 (Overkill Stop Delay)",
-                    &format!("{:.1} ms", sw.avg_overkill_stop_delay_ms),
-                    "击杀后停止多余开火并切靶的耗时",
-                    if sw.avg_overkill_stop_delay_ms <= 60.0 {
-                        palette::GREEN
-                    } else if sw.avg_overkill_stop_delay_ms <= 120.0 {
-                        palette::AMBER
-                    } else {
-                        palette::RED
-                    },
-                );
-                render_kpi_card(
-                    &mut cols[2],
-                    "最近邻目标路由最优率",
-                    &format!("{:.1}%", sw.nearest_neighbor_selection_optimality_pct),
-                    "优先选择最近目标的决策比例",
-                    palette::VIOLET,
-                );
-            });
-        });
+        render_section_card_with_badge(
+            ui,
+            tr(lang, "转火效率三要素", "Target Switching Efficiency"),
+            &format!(
+                "{} : {:.1}%",
+                tr(lang, "路径效率", "Path Eff"),
+                report.target_switching.avg_path_efficiency_ratio * 100.0
+            ),
+            palette::CYAN,
+            |ui| {
+                let sw = &report.target_switching;
+                ui.columns(3, |cols| {
+                    let eff_pct = sw.avg_path_efficiency_ratio * 100.0;
+                    render_kpi_card(
+                        &mut cols[0],
+                        tr(lang, "路径直度效率 (Path Efficiency)", "Path Efficiency"),
+                        &format!("{:.1}%", eff_pct),
+                        &match lang {
+                            UiLang::Zh => format!(
+                                "原始比值 {:.3} (越接近 100% 越笔直)",
+                                sw.avg_path_efficiency_ratio
+                            ),
+                            UiLang::En => format!(
+                                "Raw ratio {:.3} (closer to 100% = straighter)",
+                                sw.avg_path_efficiency_ratio
+                            ),
+                        },
+                        if eff_pct >= 88.0 {
+                            palette::GREEN
+                        } else if eff_pct >= 78.0 {
+                            palette::CYAN
+                        } else {
+                            palette::AMBER
+                        },
+                    );
+                    render_kpi_card(
+                        &mut cols[1],
+                        tr(lang, "停火转移迟滞 (Overkill Stop Delay)", "Overkill Stop Delay"),
+                        &format!("{:.1} ms", sw.avg_overkill_stop_delay_ms),
+                        tr(
+                            lang,
+                            "击杀后停止多余开火并切靶的耗时",
+                            "Extra firing delay after kill before switching",
+                        ),
+                        if sw.avg_overkill_stop_delay_ms <= 60.0 {
+                            palette::GREEN
+                        } else if sw.avg_overkill_stop_delay_ms <= 120.0 {
+                            palette::AMBER
+                        } else {
+                            palette::RED
+                        },
+                    );
+                    render_kpi_card(
+                        &mut cols[2],
+                        tr(lang, "最近邻目标路由最优率", "Nearest-Neighbor Optimality"),
+                        &format!("{:.1}%", sw.nearest_neighbor_selection_optimality_pct),
+                        tr(
+                            lang,
+                            "优先选择最近目标的决策比例",
+                            "Share of switches targeting nearest bot",
+                        ),
+                        palette::VIOLET,
+                    );
+                });
+            },
+        );
 
         ui.add_space(10.0);
 
         // 区块 2：平滑度、生理震颤与点击瞬间肌肉牵拉罗盘
         render_section_card(
             ui,
-            "区块 2：平滑度、高频震颤与点击前 12ms 肌肉牵拉罗盘 (Smoothness & Click Disturbance)",
+            tr(
+                lang,
+                "平滑度、高频震颤与点击前 12ms 肌肉牵拉罗盘",
+                "Smoothness, Tremor & Pre-Click 12ms Pull Compass",
+            ),
             |ui| {
                 let sm = &report.smoothness_and_mechanics;
                 let cd = &sm.click_disturbance;
@@ -113,28 +146,40 @@ impl TelemetryTab for MechanicsFatigueTab {
                     cols[0].vertical(|ui| {
                         render_kpi_card(
                             ui,
-                            "对数无量纲急动度 (LDLJ)",
+                            tr(lang, "对数无量纲急动度 (LDLJ)", "Smoothness (LDLJ)"),
                             &format!("{:.3}", sm.log_dimensionless_jerk_avg),
-                            "数值越接近 0 表示轨迹越平滑流畅",
+                            tr(
+                                lang,
+                                "数值越接近 0 表示轨迹越平滑流畅",
+                                "Closer to 0 indicates smoother motion",
+                            ),
                             palette::CYAN,
                         );
                         ui.add_space(8.0);
                         render_kpi_card(
                             ui,
-                            "稳态速度变异系数 (Velocity CV)",
+                            tr(lang, "稳态速度变异系数 (Velocity CV)", "Steady Velocity CV"),
                             &format!("{:.3}", sm.velocity_cv_steady),
-                            "越低表示匀速段速度控制越稳定",
+                            tr(
+                                lang,
+                                "越低表示匀速段速度控制越稳定",
+                                "Lower means steadier tracking/flick speed",
+                            ),
                             palette::TEAL,
                         );
                         ui.add_space(8.0);
                         render_kpi_card(
                             ui,
-                            "8-25Hz 高频生理震颤功率比",
+                            tr(lang, "8-25Hz 高频生理震颤功率比", "8-25Hz Tremor Power Ratio"),
                             &format!("{:.3}", sm.high_freq_tremor_8_25hz_power_ratio),
                             if tremor_alert {
-                                "⚠ 超过 0.18 预警阈值！建议检查握鼠张力或垫面摩擦"
+                                tr(
+                                    lang,
+                                    "⚠ 超过 0.18 预警阈值！建议检查握鼠张力或垫面摩擦",
+                                    "⚠ Above 0.18 alert! Check grip tension or mousepad friction",
+                                )
                             } else {
-                                "处于正常范围 (≤ 0.18)"
+                                tr(lang, "处于正常范围 (≤ 0.18)", "Within normal range (≤ 0.18)")
                             },
                             if tremor_alert {
                                 palette::RED
@@ -151,6 +196,7 @@ impl TelemetryTab for MechanicsFatigueTab {
                             &cd.dominant_pull_direction,
                             cd.avg_pre_click_12ms_drift_norm,
                             cd.click_tension_induced_misses_count,
+                            lang,
                         );
                     });
                 });
@@ -160,16 +206,32 @@ impl TelemetryTab for MechanicsFatigueTab {
         ui.add_space(10.0);
 
         // 区块 3：跟靶同步动力学 (tracking_analysis)
-        render_section_card(ui, "区块 3：跟靶同步动力学 (Tracking Analysis)", |ui| {
-            draw_tracking_analysis_section(ui, report);
-        });
+        render_section_card(
+            ui,
+            tr(
+                lang,
+                "区块 3：跟靶同步动力学 (Tracking Analysis)",
+                "Section 3: Tracking Sync Analysis",
+            ),
+            |ui| {
+                draw_tracking_analysis_section(ui, report, lang);
+            },
+        );
 
         ui.add_space(10.0);
 
         // 区块 4：局内分段疲劳走势 (intra_run_fatigue_segments)
-        render_section_card(ui, "区块 4：局内分段疲劳走势 (Intra-Run Fatigue Segments)", |ui| {
-            draw_fatigue_segments_section(ui, &report.intra_run_fatigue_segments);
-        });
+        render_section_card(
+            ui,
+            tr(
+                lang,
+                "区块 4：局内分段疲劳走势 (Intra-Run Fatigue Segments)",
+                "Section 4: Intra-Run Fatigue Segments",
+            ),
+            |ui| {
+                draw_fatigue_segments_section(ui, &report.intra_run_fatigue_segments, lang);
+            },
+        );
     }
 }
 
@@ -178,6 +240,7 @@ fn draw_click_pull_compass(
     dominant_dir: &str,
     avg_drift_norm: f32,
     tension_misses: u32,
+    lang: UiLang,
 ) {
     ui.horizontal(|ui| {
         let compass_size = 195.0;
@@ -186,8 +249,8 @@ fn draw_click_pull_compass(
         let center = rect.center();
         let radius = compass_size * 0.39;
 
-        painter.rect_filled(rect, Rounding::same(8.0), Color32::from_rgb(14, 18, 26));
-        painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
+        painter.rect_filled(rect, Rounding::same(10.0), palette::BG_CANVAS);
+        painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, palette::BORDER));
 
         // 刻度环
         painter.circle_stroke(center, radius, Stroke::new(1.2, palette::BORDER));
@@ -247,44 +310,57 @@ fn draw_click_pull_compass(
         ui.add_space(10.0);
         ui.vertical(|ui| {
             ui.label(
-                RichText::new("点击前 12ms 牵拉诊断")
+                RichText::new(tr(lang, "点击前 12ms 牵拉诊断", "Pre-Click 12ms Pull Diagnosis"))
                     .size(13.0)
                     .strong()
                     .color(palette::TEXT_PRIMARY),
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new(format!("主导牵拉方向: {}", dominant_dir))
-                    .size(12.0)
-                    .strong()
-                    .color(palette::AMBER),
+                RichText::new(format!(
+                    "{}: {}",
+                    tr(lang, "主导牵拉方向", "Dominant Pull"),
+                    dominant_dir
+                ))
+                .size(12.0)
+                .strong()
+                .color(palette::AMBER),
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!("平均点击漂移: {:.3} R", avg_drift_norm))
-                    .size(12.0)
-                    .color(if avg_drift_norm > 0.15 {
-                        palette::RED
-                    } else {
-                        palette::CYAN
-                    }),
+                RichText::new(format!(
+                    "{}: {:.3} R",
+                    tr(lang, "平均点击漂移", "Avg Pre-Click Drift"),
+                    avg_drift_norm
+                ))
+                .size(12.0)
+                .color(if avg_drift_norm > 0.15 {
+                    palette::RED
+                } else {
+                    palette::CYAN
+                }),
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!("牵拉致空枪次数: {} 次", tension_misses))
-                    .size(12.5)
-                    .strong()
-                    .color(if tension_misses > 0 {
-                        palette::RED
-                    } else {
-                        palette::GREEN
-                    }),
+                RichText::new(match lang {
+                    UiLang::Zh => format!("牵拉致空枪次数: {} 次", tension_misses),
+                    UiLang::En => format!("Tension-Induced Misses: {}", tension_misses),
+                })
+                .size(12.5)
+                .strong()
+                .color(if tension_misses > 0 {
+                    palette::RED
+                } else {
+                    palette::GREEN
+                }),
             );
             ui.add_space(8.0);
             ui.label(
-                RichText::new(
+                RichText::new(tr(
+                    lang,
                     "提示：点击瞬间手掌或食指发力易导致准星偏离靶心，虚线圆代表 0.15R 警戒线。",
-                )
+                    "Tip: Clicking tension can pull crosshair off target; dashed circle marks 0.15R threshold.",
+                ))
                 .size(10.5)
                 .color(palette::TEXT_MUTED),
             );
@@ -292,9 +368,16 @@ fn draw_click_pull_compass(
     });
 }
 
-fn draw_fatigue_segments_section(ui: &mut egui::Ui, segments: &[FatigueSegment]) {
+fn draw_fatigue_segments_section(
+    ui: &mut egui::Ui,
+    segments: &[FatigueSegment],
+    lang: UiLang,
+) {
     if segments.is_empty() {
-        ui.label(RichText::new("暂无局内分段疲劳数据。").color(palette::TEXT_MUTED));
+        ui.label(
+            RichText::new(tr(lang, "暂无局内分段疲劳数据。", "No intra-run fatigue segments."))
+                .color(palette::TEXT_MUTED),
+        );
         return;
     }
 
@@ -311,7 +394,7 @@ fn draw_fatigue_segments_section(ui: &mut egui::Ui, segments: &[FatigueSegment])
     ui.columns(4, |cols| {
         draw_mini_line_chart(
             &mut cols[0],
-            "命中率 acc_pct (%)",
+            tr(lang, "命中率 acc_pct (%)", "Accuracy (%)"),
             &labels,
             &acc_vals,
             palette::GREEN,
@@ -320,7 +403,7 @@ fn draw_fatigue_segments_section(ui: &mut egui::Ui, segments: &[FatigueSegment])
         );
         draw_mini_line_chart(
             &mut cols[1],
-            "平均 TTK (ms)",
+            tr(lang, "平均 TTK (ms)", "Avg TTK (ms)"),
             &labels,
             &ttk_vals,
             palette::CYAN,
@@ -329,7 +412,7 @@ fn draw_fatigue_segments_section(ui: &mut egui::Ui, segments: &[FatigueSegment])
         );
         draw_mini_line_chart(
             &mut cols[2],
-            "视觉确认 TTFM (ms)",
+            tr(lang, "视觉确认 TTFM (ms)", "Visual TTFM (ms)"),
             &labels,
             &ttfm_vals,
             palette::AMBER,
@@ -338,7 +421,7 @@ fn draw_fatigue_segments_section(ui: &mut egui::Ui, segments: &[FatigueSegment])
         );
         draw_mini_line_chart(
             &mut cols[3],
-            "平滑度 LDLJ",
+            tr(lang, "平滑度 LDLJ", "Smoothness (LDLJ)"),
             &labels,
             &ldlj_vals,
             palette::VIOLET,
@@ -351,29 +434,46 @@ fn draw_fatigue_segments_section(ui: &mut egui::Ui, segments: &[FatigueSegment])
 /// 非点击口径视图：跟靶同步动力学 / 口径说明 + 平滑度 + 局内分段疲劳。
 ///
 /// 与 Tab 3 的 `ReactionFittsTab::render_non_click_view` 对应，区别在于本 Tab 额外保留疲劳走势。
-fn render_non_click_view(ui: &mut egui::Ui, report: &AiCoachSessionReport, tracking_ok: bool) {
+fn render_non_click_view(
+    ui: &mut egui::Ui,
+    report: &AiCoachSessionReport,
+    tracking_ok: bool,
+    lang: UiLang,
+) {
     if tracking_ok {
         render_section_card(
             ui,
-            "区块 1：跟靶同步动力学 (Tracking Sync Dynamics)",
+            tr(
+                lang,
+                "区块 1：跟靶同步动力学 (Tracking Sync Dynamics)",
+                "Section 1: Tracking Sync Dynamics",
+            ),
             |ui| {
-                draw_tracking_analysis_section(ui, report);
+                draw_tracking_analysis_section(ui, report, lang);
             },
         );
     } else if has_shot_events(report) {
         render_section_card(
             ui,
-            "区块 1：点击口径不可用说明 (Click Metrics Not Applicable)",
+            tr(
+                lang,
+                "区块 1：点击口径不可用说明 (Click Metrics Not Applicable)",
+                "Section 1: Click Metrics Not Applicable",
+            ),
             |ui| {
-                draw_beam_switching_notice(ui, report);
+                draw_beam_switching_notice(ui, report, lang);
             },
         );
     } else {
         render_section_card(
             ui,
-            "区块 1：逐发事件缺失说明 (No Shot Events)",
+            tr(
+                lang,
+                "区块 1：逐发事件缺失说明 (No Shot Events)",
+                "Section 1: No Shot Events",
+            ),
             |ui| {
-                draw_no_shot_events_notice(ui, report);
+                draw_no_shot_events_notice(ui, report, lang);
             },
         );
     }
@@ -382,9 +482,13 @@ fn render_non_click_view(ui: &mut egui::Ui, report: &AiCoachSessionReport, track
         ui.add_space(10.0);
         render_section_card(
             ui,
-            "区块 2：平滑度与高频震颤 (Smoothness & Tremor)",
+            tr(
+                lang,
+                "区块 2：平滑度与高频震颤 (Smoothness & Tremor)",
+                "Section 2: Smoothness & Tremor",
+            ),
             |ui| {
-                draw_smoothness_summary(ui, report);
+                draw_smoothness_summary(ui, report, lang);
             },
         );
     }
@@ -393,18 +497,24 @@ fn render_non_click_view(ui: &mut egui::Ui, report: &AiCoachSessionReport, track
         ui.add_space(10.0);
         render_section_card(
             ui,
-            "区块 3：局内分段疲劳走势 (Intra-Run Fatigue Segments)",
+            tr(
+                lang,
+                "区块 3：局内分段疲劳走势 (Intra-Run Fatigue Segments)",
+                "Section 3: Intra-Run Fatigue Segments",
+            ),
             |ui| {
-                draw_fatigue_segments_section(ui, &report.intra_run_fatigue_segments);
+                draw_fatigue_segments_section(ui, &report.intra_run_fatigue_segments, lang);
             },
         );
     }
 
     ui.add_space(6.0);
     ui.label(
-        RichText::new(
+        RichText::new(tr(
+            lang,
             "说明：转火效率（路径直度 / 停火迟滞 / 最近邻最优率）与「点击前 12ms 牵拉罗盘」依赖逐发点击事件；光束武器逐 tick 记火或解算层抑制逐发事件时该前提不成立，故本视图隐藏这两块。",
-        )
+            "Note: Target switching and Pre-Click 12ms Pull Compass require discrete click events and are hidden for beam tick-firing or suppressed-shot sessions.",
+        ))
         .size(11.0)
         .color(palette::TEXT_MUTED),
     );

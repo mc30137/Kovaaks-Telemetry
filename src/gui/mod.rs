@@ -2,9 +2,16 @@
 //!
 //! 对外暴露共享状态类型 [`CollectorStatus`]、[`AppSharedState`]，以及启动桌面窗口的入口函数 [`launch_gui`]。
 
+pub(crate) mod aimlabs_heatmap;
 pub mod app;
+pub(crate) mod coach_export;
 pub mod coach_panel;
 pub mod data;
+pub(crate) mod html_report;
+pub(crate) mod i18n;
+pub(crate) mod local_insights;
+pub(crate) mod pages;
+pub mod settings;
 pub(crate) mod tabs;
 pub(crate) mod theme;
 pub(crate) mod widgets;
@@ -32,8 +39,8 @@ pub fn launch_gui(
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("KovaaK's Aim Telemetry Coach")
-            .with_inner_size([1480.0, 920.0])
-            .with_min_inner_size([1080.0, 680.0])
+            .with_inner_size([1360.0, 840.0])
+            .with_min_inner_size([960.0, 620.0])
             .with_visible(true)
             .with_active(true),
         // 降低空闲时的 GPU 唤醒开销，配合 InChallenge 500ms 休眠确保对局 0 掉帧

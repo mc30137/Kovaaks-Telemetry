@@ -11,7 +11,16 @@ use std::time::SystemTime;
 
 use serde::Deserialize;
 
-use crate::types::AiCoachSessionReport;
+use crate::analytics::heatmap::{
+    build_uv_density_grid, DEFAULT_DENSITY_GRID_EXTENT_R, DEFAULT_DENSITY_GRID_SIZE,
+};
+use crate::gui::i18n::{tr, UiLang};
+use crate::types::{
+    AiCoachSessionReport, ClickDisturbance, DirectionalAnisotropy8Way, DirectionalSectorStats,
+    FatigueSegment, FlickKinetics, IntegrityCheck, OverallSummary, ReactionTimeFunnelMs,
+    SessionMeta, SmoothnessAndMechanics, TargetSwitching, TrackingAnalysis,
+    TrackingDirectional8Way, TrackingDirectionalSectorStats, TrackingHeatmapGrid,
+};
 
 // ============================================================================
 // 历史对局项目类型分类（跟枪 / 静态 / 目标选择 / 其他）
@@ -41,21 +50,92 @@ impl ScenarioCategory {
 
     /// 中文短标签
     pub fn label(self) -> &'static str {
+        self.label_i18n(UiLang::Zh)
+    }
+
+    /// 双语短标签
+    pub fn label_i18n(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Tracking => "跟枪",
-            Self::Static => "静态",
-            Self::TargetSwitching => "目标选择",
-            Self::Other => "其他",
+            Self::Tracking => tr(lang, "跟枪", "Tracking"),
+            Self::Static => tr(lang, "静态", "Static"),
+            Self::TargetSwitching => tr(lang, "目标选择", "Switching"),
+            Self::Other => tr(lang, "其他", "Other"),
         }
     }
 
     /// 悬停提示说明
     pub fn hint(self) -> &'static str {
+        self.hint_i18n(UiLang::Zh)
+    }
+
+    /// 双语悬停提示说明
+    pub fn hint_i18n(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Tracking => "持续跟靶 / 控球 / 反应跟枪（如 SmoothBot、Whisphere、Controlsphere、Air）",
-            Self::Static => "固定靶点击 / 静态甩枪（如 1wall、ww5t、Tile Frenzy）",
-            Self::TargetSwitching => "多目标转火 / 快速切靶（如 StaticSwitching、Pokeball、*TS）",
-            Self::Other => "动态点射（如 Pasu、Bounce、Popcorn）及其他场景",
+            Self::Tracking => tr(
+                lang,
+                "持续跟靶 / 控球 / 反应跟枪（如 SmoothBot、Whisphere、Controlsphere、Air）",
+                "Sustained / reactive tracking (e.g. SmoothBot, Whisphere, Controlsphere, Air)",
+            ),
+            Self::Static => tr(
+                lang,
+                "固定靶点击 / 静态甩枪（如 1wall、ww5t、Tile Frenzy）",
+                "Static clicking / precision flicks (e.g. 1wall, ww5t, Tile Frenzy)",
+            ),
+            Self::TargetSwitching => tr(
+                lang,
+                "多目标转火 / 快速切靶（如 StaticSwitching、Pokeball、*TS）",
+                "Multi-target switching (e.g. StaticSwitching, Pokeball, *TS)",
+            ),
+            Self::Other => tr(
+                lang,
+                "动态点射（如 Pasu、Bounce、Popcorn）及其他场景",
+                "Dynamic clicking (e.g. Pasu, Bounce, Popcorn) & other scenarios",
+            ),
+        }
+    }
+}
+
+/// 同练习项目数据聚合范围（默认当前对局，对齐 Aimlabs 时间窗 + 自定义日期）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScenarioTimeScope {
+    /// 仅当前选中的单局对局（默认）
+    CurrentRun,
+    /// 最近 1 天（24 小时）
+    Last1Day,
+    /// 最近 1 周（7 天）
+    Last1Week,
+    /// 最近 1 个月（30 天）
+    Last1Month,
+    /// 最近 1 年（365 天）
+    Last1Year,
+    /// 全部时间
+    AllTime,
+    /// 自定义日期范围（含起止日期 `YYYY-MM-DD`）
+    CustomDateRange,
+}
+
+impl ScenarioTimeScope {
+    /// 界面展示顺序
+    pub const ALL: [ScenarioTimeScope; 7] = [
+        ScenarioTimeScope::CurrentRun,
+        ScenarioTimeScope::Last1Day,
+        ScenarioTimeScope::Last1Week,
+        ScenarioTimeScope::Last1Month,
+        ScenarioTimeScope::Last1Year,
+        ScenarioTimeScope::AllTime,
+        ScenarioTimeScope::CustomDateRange,
+    ];
+
+    /// 双语胶囊短标签
+    pub fn label_i18n(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::CurrentRun => tr(lang, "当前对局", "Current Run"),
+            Self::Last1Day => tr(lang, "1天", "1D"),
+            Self::Last1Week => tr(lang, "1周", "1W"),
+            Self::Last1Month => tr(lang, "1月", "1M"),
+            Self::Last1Year => tr(lang, "1年", "1Y"),
+            Self::AllTime => tr(lang, "全部时间", "All Time"),
+            Self::CustomDateRange => tr(lang, "自定义", "Custom"),
         }
     }
 }
@@ -249,6 +329,8 @@ pub(crate) struct SessionSummaryEntry {
     pub(crate) ldlj: f32,
     pub(crate) path_eff_pct: f32,
     pub(crate) modified_epoch_secs: u64,
+    pub(crate) duration_sec: f64,
+    pub(crate) cm_per_360: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -282,11 +364,21 @@ struct LightAccuracyHeatmap {
 }
 
 #[derive(Deserialize)]
+struct LightSensitivityMeta {
+    #[serde(default)]
+    cm_per_360: f32,
+}
+
+#[derive(Deserialize)]
 struct LightSessionMeta {
     scenario_name: String,
     #[serde(default)]
     scenario_hash: String,
     timestamp_utc: String,
+    #[serde(default)]
+    duration_sec: f64,
+    #[serde(default)]
+    sensitivity: Option<LightSensitivityMeta>,
     integrity_check: LightIntegrityCheck,
 }
 
@@ -649,6 +741,19 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         ldlj,
         path_eff_pct,
         modified_epoch_secs,
+        duration_sec: if hdr.session_meta.duration_sec.is_finite()
+            && hdr.session_meta.duration_sec > 0.0
+        {
+            hdr.session_meta.duration_sec
+        } else {
+            60.0
+        },
+        cm_per_360: hdr
+            .session_meta
+            .sensitivity
+            .as_ref()
+            .map(|s| s.cm_per_360)
+            .filter(|v| v.is_finite() && *v > 0.0),
     })
 }
 
@@ -846,4 +951,936 @@ pub(crate) fn opening_baseline_compensation(report: &AiCoachSessionReport) -> Op
     } else {
         None
     }
+}
+
+// ============================================================================
+// 同练习项目时间范围筛选与多局遥测报告聚合引擎
+// ============================================================================
+
+/// 归一化练习项目名（去除 `(Live Capture)` 后缀并转小写，用于聚合匹配同一训练场景）
+pub(crate) fn normalize_scenario_key(name: &str) -> String {
+    name.replace("(Live Capture)", "").trim().to_lowercase()
+}
+
+/// 解析合法的 `YYYY-MM-DD` 前缀（需满 10 字节且第 4/7 位为 `-`，其余为数字）
+fn parse_valid_day_str(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let prefix = &s[..10];
+    let b = prefix.as_bytes();
+    let valid = b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[4] == b'-'
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[7] == b'-'
+        && b[8..10].iter().all(|c| c.is_ascii_digit());
+    if valid {
+        Some(prefix.to_string())
+    } else {
+        None
+    }
+}
+
+/// 按时间范围筛选同一练习项目的全部有效历史对局（返回结果按 `epoch_ms` 升序排列）
+pub(crate) fn filter_same_scenario_entries<'a>(
+    sessions: &'a [SessionSummaryEntry],
+    scenario_name: &str,
+    scope: ScenarioTimeScope,
+    anchor_epoch_ms: u64,
+    custom_start_day: &str,
+    custom_end_day: &str,
+) -> Vec<&'a SessionSummaryEntry> {
+    let target_key = normalize_scenario_key(scenario_name);
+    if target_key.is_empty() {
+        return Vec::new();
+    }
+
+    const DAY_MS: u64 = 86_400_000;
+    let min_epoch_ms = match scope {
+        ScenarioTimeScope::CurrentRun => 0,
+        ScenarioTimeScope::Last1Day => anchor_epoch_ms.saturating_sub(DAY_MS),
+        ScenarioTimeScope::Last1Week => anchor_epoch_ms.saturating_sub(7 * DAY_MS),
+        ScenarioTimeScope::Last1Month => anchor_epoch_ms.saturating_sub(30 * DAY_MS),
+        ScenarioTimeScope::Last1Year => anchor_epoch_ms.saturating_sub(365 * DAY_MS),
+        ScenarioTimeScope::AllTime | ScenarioTimeScope::CustomDateRange => 0,
+    };
+
+    let (bound_start, bound_end) = if scope == ScenarioTimeScope::CustomDateRange {
+        let s = parse_valid_day_str(custom_start_day);
+        let e = parse_valid_day_str(custom_end_day);
+        match (s, e) {
+            (Some(a), Some(b)) if a > b => (Some(b), Some(a)),
+            pair => pair,
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut matched: Vec<&'a SessionSummaryEntry> = sessions
+        .iter()
+        .filter(|entry| {
+            if entry.is_synthetic || entry.is_empty_run {
+                return false;
+            }
+            if normalize_scenario_key(&entry.scenario_name) != target_key {
+                return false;
+            }
+            match scope {
+                ScenarioTimeScope::CurrentRun => true,
+                ScenarioTimeScope::Last1Day
+                | ScenarioTimeScope::Last1Week
+                | ScenarioTimeScope::Last1Month
+                | ScenarioTimeScope::Last1Year => entry.epoch_ms >= min_epoch_ms,
+                ScenarioTimeScope::AllTime => true,
+                ScenarioTimeScope::CustomDateRange => {
+                    if entry.date_day.is_empty() {
+                        return false;
+                    }
+                    if let Some(ref s) = bound_start {
+                        if entry.date_day.as_str() < s.as_str() {
+                            return false;
+                        }
+                    }
+                    if let Some(ref e) = bound_end {
+                        if entry.date_day.as_str() > e.as_str() {
+                            return false;
+                        }
+                    }
+                    true
+                }
+            }
+        })
+        .collect();
+
+    matched.sort_by(|a, b| {
+        a.epoch_ms
+            .cmp(&b.epoch_ms)
+            .then_with(|| a.modified_epoch_secs.cmp(&b.modified_epoch_secs))
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+    matched
+}
+
+/// 同练习项目多局合并后的展示视图（含聚合后的完整报告与范围统计摘要）
+#[derive(Debug, Clone)]
+pub(crate) struct AggregatedSessionView {
+    pub(crate) report: AiCoachSessionReport,
+    pub(crate) run_count: usize,
+    pub(crate) valid_3d_runs: usize,
+    pub(crate) date_start: String,
+    pub(crate) date_end: String,
+    pub(crate) best_score: f32,
+    #[allow(dead_code)]
+    pub(crate) min_score: f32,
+}
+
+fn clean_report_for_aggregation(mut report: AiCoachSessionReport) -> AiCoachSessionReport {
+    let max_shots = report
+        .session_meta
+        .integrity_check
+        .official_shots_fired
+        .max(report.session_meta.integrity_check.telemetry_shots_fired);
+    if is_legacy_beam_false_kill_sample(
+        max_shots,
+        report.overall_summary.kills_total,
+        report.overall_summary.avg_ttk_ms,
+    ) {
+        report.overall_summary.kills_total = 0;
+        report.overall_summary.avg_ttk_ms = 0.0;
+        report.overall_summary.median_ttk_ms = 0.0;
+        report.overall_summary.p90_ttk_ms = 0.0;
+    }
+    report
+}
+
+fn aggregate_click_sector(items: &[&DirectionalSectorStats]) -> DirectionalSectorStats {
+    let count: u32 = items.iter().map(|s| s.count).sum();
+    if count == 0 {
+        return DirectionalSectorStats::default();
+    }
+    let w_sum = count as f64;
+    let mut acc = 0.0_f64;
+    let mut over = 0.0_f64;
+    let mut under = 0.0_f64;
+    let mut vel = 0.0_f64;
+    let mut eff = 0.0_f64;
+    for s in items {
+        let w = s.count as f64;
+        acc += s.acc_pct as f64 * w;
+        over += s.overshoot_pct as f64 * w;
+        under += s.undershoot_pct as f64 * w;
+        vel += s.avg_peak_vel as f64 * w;
+        eff += s.path_eff as f64 * w;
+    }
+    DirectionalSectorStats {
+        count,
+        acc_pct: (acc / w_sum) as f32,
+        overshoot_pct: (over / w_sum) as f32,
+        undershoot_pct: (under / w_sum) as f32,
+        avg_peak_vel: (vel / w_sum) as f32,
+        path_eff: (eff / w_sum) as f32,
+    }
+}
+
+fn aggregate_tracking_sector(items: &[&TrackingDirectionalSectorStats]) -> TrackingDirectionalSectorStats {
+    let sample_frames: u32 = items.iter().map(|s| s.sample_frames).sum();
+    if sample_frames == 0 {
+        return TrackingDirectionalSectorStats::default();
+    }
+    let w_sum = sample_frames as f64;
+    let mut duration_sec = 0.0_f64;
+    let mut tot = 0.0_f64;
+    let mut rmse_sq = 0.0_f64;
+    let mut speed = 0.0_f64;
+    let mut gain_w_sum = 0.0_f64;
+    let mut gain_sum = 0.0_f64;
+    let mut lag_sum = 0.0_f64;
+    let mut lead_sum = 0.0_f64;
+
+    for s in items {
+        let w = s.sample_frames as f64;
+        duration_sec += s.duration_sec as f64;
+        tot += s.time_on_target_pct as f64 * w;
+        rmse_sq += (s.rmse_deg as f64) * (s.rmse_deg as f64) * w;
+        speed += s.avg_target_speed_deg_s as f64 * w;
+        if s.velocity_gain_mean > 0.0 {
+            gain_w_sum += w;
+            gain_sum += s.velocity_gain_mean as f64 * w;
+            lag_sum += s.lag_pct as f64 * w;
+            lead_sum += s.lead_pct as f64 * w;
+        }
+    }
+
+    TrackingDirectionalSectorStats {
+        sample_frames,
+        duration_sec: duration_sec as f32,
+        time_on_target_pct: (tot / w_sum) as f32,
+        velocity_gain_mean: if gain_w_sum > 0.0 {
+            (gain_sum / gain_w_sum) as f32
+        } else {
+            0.0
+        },
+        rmse_deg: (rmse_sq / w_sum).sqrt() as f32,
+        avg_target_speed_deg_s: (speed / w_sum) as f32,
+        lag_pct: if gain_w_sum > 0.0 {
+            (lag_sum / gain_w_sum) as f32
+        } else {
+            0.0
+        },
+        lead_pct: if gain_w_sum > 0.0 {
+            (lead_sum / gain_w_sum) as f32
+        } else {
+            0.0
+        },
+    }
+}
+
+/// 将同练习项目的多局 [`AiCoachSessionReport`] 合并为一份可用于所有分析 Tab 的聚合报告。
+///
+/// 合并口径原则：
+/// 1. 仅对具备真实 3D 靶面坐标的局汇总 `accuracy_heatmap`，彻底屏蔽 `backfilled_rawinput_only_no_3d_target_pos` 的全零 `(0,0)` 污染；
+/// 2. 跟枪 / 光束局累加 `24×24` 停留密度网格（若混入旧版无网格跟枪局且含 3D `shot_events`，同步栅格化并累加），并置空 `shot_events` 以免堆积数万条光束 tick；
+/// 3. 点击 / 动态点射局按时序拼接 `shot_events` 并顺延 `t_ms`，使热力球、Fitts 散点与时序波形完整展示。
+pub(crate) fn aggregate_same_scenario_reports(
+    raw_reports: &[AiCoachSessionReport],
+    fallback_scenario_name: &str,
+) -> Option<AggregatedSessionView> {
+    if raw_reports.is_empty() {
+        return None;
+    }
+
+    let reports: Vec<AiCoachSessionReport> = raw_reports
+        .iter()
+        .cloned()
+        .map(clean_report_for_aggregation)
+        .collect();
+    let run_count = reports.len();
+
+    // 1. 起止时间与元信息汇总
+    let first = &reports[0];
+    let last = &reports[run_count - 1];
+    let scenario_name = if !last.session_meta.scenario_name.is_empty() {
+        last.session_meta.scenario_name.clone()
+    } else {
+        fallback_scenario_name.to_string()
+    };
+
+    let mut min_epoch = u64::MAX;
+    let mut max_epoch = 0_u64;
+    let mut date_start = String::new();
+    let mut date_end = String::new();
+    for r in &reports {
+        if let Some(ms) = parse_timestamp_utc_to_epoch_ms(&r.session_meta.timestamp_utc) {
+            let day = extract_date_day(&format_epoch_ms_short_utc(ms));
+            if ms <= min_epoch {
+                min_epoch = ms;
+                date_start = day.clone();
+            }
+            if ms >= max_epoch {
+                max_epoch = ms;
+                date_end = day;
+            }
+        }
+    }
+
+    let mut total_duration = 0.0_f64;
+    let mut fov_sum = 0.0_f64;
+    let mut sr_sum = 0.0_f64;
+    let mut raw_sr_sum = 0.0_f64;
+    let mut score_sum = 0.0_f64;
+    let mut best_score = f32::NEG_INFINITY;
+    let mut min_score = f32::INFINITY;
+    let mut score_cnt = 0_usize;
+
+    let mut perf_matched_any = false;
+    let mut off_fired_sum = 0_u32;
+    let mut off_hit_sum = 0_u32;
+    let mut tel_fired_sum = 0_u32;
+    let mut tel_hit_sum = 0_u32;
+    let mut comp_fired_sum = 0_u32;
+    let mut comp_hit_sum = 0_u32;
+
+    let mut kills_sum = 0_u32;
+    let mut ttk_w_sum = 0.0_f64;
+    let mut avg_ttk_sum = 0.0_f64;
+    let mut med_ttk_sum = 0.0_f64;
+    let mut p90_ttk_sum = 0.0_f64;
+    let mut acc_w_sum = 0.0_f64;
+    let mut acc_weighted = 0.0_f64;
+
+    let mut beam_runs = 0_usize;
+
+    for r in &reports {
+        let meta = &r.session_meta;
+        let ic = &meta.integrity_check;
+        total_duration += meta.duration_sec.max(0.0);
+        fov_sum += meta.fov_horizontal as f64;
+        sr_sum += meta.sampling_rate_hz as f64;
+        raw_sr_sum += meta.raw_input_rate_hz as f64;
+
+        if ic.official_score > 0.0 || ic.perf_file_matched {
+            score_sum += ic.official_score as f64;
+            best_score = best_score.max(ic.official_score);
+            min_score = min_score.min(ic.official_score);
+            score_cnt += 1;
+        }
+        perf_matched_any |= ic.perf_file_matched;
+        off_fired_sum = off_fired_sum.saturating_add(ic.official_shots_fired);
+        off_hit_sum = off_hit_sum.saturating_add(ic.official_shots_hit);
+        tel_fired_sum = tel_fired_sum.saturating_add(ic.telemetry_shots_fired);
+        tel_hit_sum = tel_hit_sum.saturating_add(ic.telemetry_shots_hit);
+        comp_fired_sum = comp_fired_sum.saturating_add(ic.opening_baseline_compensated_fired);
+        comp_hit_sum = comp_hit_sum.saturating_add(ic.opening_baseline_compensated_hit);
+
+        let sum = &r.overall_summary;
+        kills_sum = kills_sum.saturating_add(sum.kills_total);
+        if ttk_sample_valid(sum.avg_ttk_ms, sum.kills_total) {
+            let kw = sum.kills_total as f64;
+            ttk_w_sum += kw;
+            avg_ttk_sum += sum.avg_ttk_ms as f64 * kw;
+            med_ttk_sum += sum.median_ttk_ms as f64 * kw;
+            p90_ttk_sum += sum.p90_ttk_ms as f64 * kw;
+        }
+        let aw = ic
+            .official_shots_fired
+            .max(ic.telemetry_shots_fired)
+            .max(r.shot_events.len() as u32)
+            .max(1) as f64;
+        acc_w_sum += aw;
+        acc_weighted += sum.accuracy_pct as f64 * aw;
+
+        if r.is_beam_tracking_session || is_beam_tick_session(r) {
+            beam_runs += 1;
+        }
+    }
+
+    let is_beam_agg = beam_runs * 2 >= run_count;
+    let avg_score = if score_cnt > 0 {
+        (score_sum / score_cnt as f64) as f32
+    } else {
+        0.0
+    };
+    if !best_score.is_finite() {
+        best_score = 0.0;
+        min_score = 0.0;
+    }
+
+    let agg_accuracy_pct = if off_fired_sum > 0 {
+        (off_hit_sum as f64 * 100.0 / off_fired_sum as f64) as f32
+    } else if tel_fired_sum > 0 {
+        (tel_hit_sum as f64 * 100.0 / tel_fired_sum as f64) as f32
+    } else if acc_w_sum > 0.0 {
+        (acc_weighted / acc_w_sum) as f32
+    } else {
+        0.0
+    };
+
+    let (avg_ttk_ms, median_ttk_ms, p90_ttk_ms) = if kills_sum == 0 || ttk_w_sum <= 0.0 {
+        (0.0, 0.0, 0.0)
+    } else {
+        (
+            (avg_ttk_sum / ttk_w_sum) as f32,
+            (med_ttk_sum / ttk_w_sum) as f32,
+            (p90_ttk_sum / ttk_w_sum) as f32,
+        )
+    };
+
+    // 2. 合并 3D 靶面热力图与 24×24 停留密度网格（严禁纳入 RawInput 回填局）
+    let mut valid_3d_runs = 0_usize;
+    let mut hm_w_sum = 0.0_f64;
+    let mut hc_u = 0.0_f64;
+    let mut hc_v = 0.0_f64;
+    let mut mc_u = 0.0_f64;
+    let mut mc_v = 0.0_f64;
+    let mut std_u_sq = 0.0_f64;
+    let mut std_v_sq = 0.0_f64;
+    let mut q_tr = 0.0_f64;
+    let mut q_tl = 0.0_f64;
+    let mut q_bl = 0.0_f64;
+    let mut q_br = 0.0_f64;
+    let mut z_bull = 0.0_f64;
+    let mut z_inner = 0.0_f64;
+    let mut z_outer = 0.0_f64;
+    let mut z_near = 0.0_f64;
+    let mut z_far = 0.0_f64;
+    let mut rose = [0.0_f64; 8];
+
+    let grid_n = DEFAULT_DENSITY_GRID_SIZE as usize;
+    let mut merged_cells = vec![0_u32; grid_n * grid_n];
+    let mut merged_total_samples = 0_u32;
+    let mut merged_in_bounds = 0_u32;
+    let mut has_merged_grid = false;
+
+    for r in &reports {
+        let hm = &r.accuracy_heatmap;
+        if is_backfill_coordinate_system(&hm.coordinate_system) {
+            continue;
+        }
+        let has_3d = is_valid_3d_coordinate_system(&hm.coordinate_system)
+            || hm.tracking_density_grid.is_some()
+            || !r.shot_events.is_empty();
+        if !has_3d {
+            continue;
+        }
+        valid_3d_runs += 1;
+
+        let grid_samples = hm
+            .tracking_density_grid
+            .as_ref()
+            .map(|g| g.total_samples)
+            .unwrap_or(0);
+        let w = (r.shot_events.len() as u32)
+            .max(grid_samples)
+            .max(r.session_meta.integrity_check.official_shots_fired)
+            .max(1) as f64;
+        hm_w_sum += w;
+        hc_u += hm.hit_centroid.u as f64 * w;
+        hc_v += hm.hit_centroid.v as f64 * w;
+        mc_u += hm.miss_centroid.u as f64 * w;
+        mc_v += hm.miss_centroid.v as f64 * w;
+        std_u_sq += (hm.spread_std.u_std as f64).powi(2) * w;
+        std_v_sq += (hm.spread_std.v_std as f64).powi(2) * w;
+
+        q_tr += hm.quadrant_distribution_pct.top_right as f64 * w;
+        q_tl += hm.quadrant_distribution_pct.top_left as f64 * w;
+        q_bl += hm.quadrant_distribution_pct.bottom_left as f64 * w;
+        q_br += hm.quadrant_distribution_pct.bottom_right as f64 * w;
+
+        z_bull += hm.radial_zone_pct.bullseye_0_to_0_33 as f64 * w;
+        z_inner += hm.radial_zone_pct.inner_ring_0_33_to_0_66 as f64 * w;
+        z_outer += hm.radial_zone_pct.outer_edge_0_66_to_1_0 as f64 * w;
+        z_near += hm.radial_zone_pct.near_miss_1_0_to_1_5 as f64 * w;
+        z_far += hm.radial_zone_pct.far_miss_gt_1_5 as f64 * w;
+
+        rose[0] += hm.miss_direction_rose_deg.e_0 as f64 * w;
+        rose[1] += hm.miss_direction_rose_deg.ne_45 as f64 * w;
+        rose[2] += hm.miss_direction_rose_deg.n_90 as f64 * w;
+        rose[3] += hm.miss_direction_rose_deg.nw_135 as f64 * w;
+        rose[4] += hm.miss_direction_rose_deg.w_180 as f64 * w;
+        rose[5] += hm.miss_direction_rose_deg.sw_225 as f64 * w;
+        rose[6] += hm.miss_direction_rose_deg.s_270 as f64 * w;
+        rose[7] += hm.miss_direction_rose_deg.se_315 as f64 * w;
+
+        if let Some(ref g) = hm.tracking_density_grid {
+            if g.grid_size == DEFAULT_DENSITY_GRID_SIZE
+                && (g.extent_r - DEFAULT_DENSITY_GRID_EXTENT_R).abs() < 0.05
+                && g.cells.len() == merged_cells.len()
+            {
+                for (dst, &src) in merged_cells.iter_mut().zip(g.cells.iter()) {
+                    *dst = dst.saturating_add(src);
+                }
+                merged_total_samples = merged_total_samples.saturating_add(g.total_samples);
+                merged_in_bounds = merged_in_bounds.saturating_add(g.in_bounds_samples);
+                has_merged_grid = true;
+            }
+        } else if (is_beam_agg || r.tracking_analysis.applicable) && !r.shot_events.is_empty() {
+            // 新旧混排跟枪合并时，把旧版局里的 3D shot_events 栅格化并累加到统一 24×24 密度网格
+            if let Some(g) = build_uv_density_grid(
+                r.shot_events.iter().map(|s| (s.u_norm, s.v_norm)),
+                DEFAULT_DENSITY_GRID_SIZE,
+                DEFAULT_DENSITY_GRID_EXTENT_R,
+            ) {
+                for (dst, &src) in merged_cells.iter_mut().zip(g.cells.iter()) {
+                    *dst = dst.saturating_add(src);
+                }
+                merged_total_samples = merged_total_samples.saturating_add(g.total_samples);
+                merged_in_bounds = merged_in_bounds.saturating_add(g.in_bounds_samples);
+                has_merged_grid = true;
+            }
+        }
+    }
+
+    let mut accuracy_heatmap = crate::types::AccuracyHeatmap::default();
+    if valid_3d_runs > 0 && hm_w_sum > 0.0 {
+        accuracy_heatmap.coordinate_system = "view_aligned_target_plane_normalized_uv".to_string();
+        accuracy_heatmap.hit_centroid.u = (hc_u / hm_w_sum) as f32;
+        accuracy_heatmap.hit_centroid.v = (hc_v / hm_w_sum) as f32;
+        accuracy_heatmap.miss_centroid.u = (mc_u / hm_w_sum) as f32;
+        accuracy_heatmap.miss_centroid.v = (mc_v / hm_w_sum) as f32;
+        accuracy_heatmap.spread_std.u_std = (std_u_sq / hm_w_sum).sqrt() as f32;
+        accuracy_heatmap.spread_std.v_std = (std_v_sq / hm_w_sum).sqrt() as f32;
+
+        accuracy_heatmap.quadrant_distribution_pct.top_right = (q_tr / hm_w_sum) as f32;
+        accuracy_heatmap.quadrant_distribution_pct.top_left = (q_tl / hm_w_sum) as f32;
+        accuracy_heatmap.quadrant_distribution_pct.bottom_left = (q_bl / hm_w_sum) as f32;
+        accuracy_heatmap.quadrant_distribution_pct.bottom_right = (q_br / hm_w_sum) as f32;
+
+        accuracy_heatmap.radial_zone_pct.bullseye_0_to_0_33 = (z_bull / hm_w_sum) as f32;
+        accuracy_heatmap.radial_zone_pct.inner_ring_0_33_to_0_66 = (z_inner / hm_w_sum) as f32;
+        accuracy_heatmap.radial_zone_pct.outer_edge_0_66_to_1_0 = (z_outer / hm_w_sum) as f32;
+        accuracy_heatmap.radial_zone_pct.near_miss_1_0_to_1_5 = (z_near / hm_w_sum) as f32;
+        accuracy_heatmap.radial_zone_pct.far_miss_gt_1_5 = (z_far / hm_w_sum) as f32;
+
+        accuracy_heatmap.miss_direction_rose_deg.e_0 = (rose[0] / hm_w_sum) as f32;
+        accuracy_heatmap.miss_direction_rose_deg.ne_45 = (rose[1] / hm_w_sum) as f32;
+        accuracy_heatmap.miss_direction_rose_deg.n_90 = (rose[2] / hm_w_sum) as f32;
+        accuracy_heatmap.miss_direction_rose_deg.nw_135 = (rose[3] / hm_w_sum) as f32;
+        accuracy_heatmap.miss_direction_rose_deg.w_180 = (rose[4] / hm_w_sum) as f32;
+        accuracy_heatmap.miss_direction_rose_deg.sw_225 = (rose[5] / hm_w_sum) as f32;
+        accuracy_heatmap.miss_direction_rose_deg.s_270 = (rose[6] / hm_w_sum) as f32;
+        accuracy_heatmap.miss_direction_rose_deg.se_315 = (rose[7] / hm_w_sum) as f32;
+
+        if has_merged_grid && merged_total_samples > 0 {
+            accuracy_heatmap.tracking_density_grid = Some(TrackingHeatmapGrid {
+                grid_size: DEFAULT_DENSITY_GRID_SIZE,
+                extent_r: DEFAULT_DENSITY_GRID_EXTENT_R,
+                total_samples: merged_total_samples,
+                in_bounds_samples: merged_in_bounds,
+                cells: merged_cells,
+            });
+        }
+    } else {
+        accuracy_heatmap.coordinate_system = first.accuracy_heatmap.coordinate_system.clone();
+    }
+
+    // 3. 拼接离散事件（跟枪光束局保持为空以免数万条逐 tick 污染图表）
+    let mut shot_events = Vec::new();
+    if !is_beam_agg {
+        let mut t_offset_ms = 0.0_f64;
+        let mut next_id = 1_u32;
+        for r in &reports {
+            if is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system) {
+                continue;
+            }
+            for ev in &r.shot_events {
+                let mut cloned = ev.clone();
+                cloned.shot_id = next_id;
+                cloned.t_ms = ev.t_ms + t_offset_ms;
+                shot_events.push(cloned);
+                next_id = next_id.saturating_add(1);
+            }
+            let max_ev_t = r
+                .shot_events
+                .iter()
+                .map(|s| s.t_ms)
+                .fold(0.0_f64, f64::max);
+            let run_ms = (r.session_meta.duration_sec as f64 * 1000.0).max(max_ev_t + 500.0);
+            t_offset_ms += run_ms;
+        }
+    }
+
+    // 4. 甩枪动力学与四段反应漏斗加权汇总
+    let mut flick_n_sum = 0_u32;
+    let mut flick_w_sum = 0.0_f64;
+    let mut fk_ang = 0.0_f64;
+    let mut fk_vel = 0.0_f64;
+    let mut fk_ont = 0.0_f64;
+    let mut fk_over = 0.0_f64;
+    let mut fk_under = 0.0_f64;
+    let mut fk_over_mag = 0.0_f64;
+    let mut fk_under_mag = 0.0_f64;
+    let mut fk_micro_ms = 0.0_f64;
+
+    let mut rf_ttfm = 0.0_f64;
+    let mut rf_prim = 0.0_f64;
+    let mut rf_micro = 0.0_f64;
+    let mut rf_trig = 0.0_f64;
+    let mut rf_tot = 0.0_f64;
+
+    for r in &reports {
+        let fk = &r.flick_kinetics;
+        let n = fk.total_flicks_analyzed;
+        if n == 0 {
+            continue;
+        }
+        let w = n as f64;
+        flick_n_sum = flick_n_sum.saturating_add(n);
+        flick_w_sum += w;
+        fk_ang += fk.avg_flick_angle_deg as f64 * w;
+        fk_vel += fk.avg_peak_angular_velocity_deg_s as f64 * w;
+        fk_ont += fk.initial_landing_classification_pct.on_target_initial as f64 * w;
+        fk_over += fk.initial_landing_classification_pct.overshoot as f64 * w;
+        fk_under += fk.initial_landing_classification_pct.undershoot as f64 * w;
+        fk_over_mag += fk.avg_overshoot_magnitude_deg as f64 * w;
+        fk_under_mag += fk.avg_undershoot_magnitude_deg as f64 * w;
+        fk_micro_ms += fk.avg_micro_correction_duration_ms as f64 * w;
+
+        let rf = &r.reaction_time_funnel_ms;
+        rf_ttfm += rf.ttfm_visual_confirmation_avg as f64 * w;
+        rf_prim += rf.primary_flick_transit_avg as f64 * w;
+        rf_micro += rf.micro_correction_avg as f64 * w;
+        rf_trig += rf.trigger_confirmation_delay_avg as f64 * w;
+        rf_tot += rf.total_ttfs_avg as f64 * w;
+    }
+
+    let (flick_kinetics, reaction_time_funnel_ms) = if flick_w_sum > 0.0 {
+        (
+            FlickKinetics {
+                total_flicks_analyzed: flick_n_sum,
+                avg_flick_angle_deg: (fk_ang / flick_w_sum) as f32,
+                avg_peak_angular_velocity_deg_s: (fk_vel / flick_w_sum) as f32,
+                initial_landing_classification_pct: crate::types::InitialLandingClassificationPct {
+                    on_target_initial: (fk_ont / flick_w_sum) as f32,
+                    overshoot: (fk_over / flick_w_sum) as f32,
+                    undershoot: (fk_under / flick_w_sum) as f32,
+                },
+                avg_overshoot_magnitude_deg: (fk_over_mag / flick_w_sum) as f32,
+                avg_undershoot_magnitude_deg: (fk_under_mag / flick_w_sum) as f32,
+                avg_micro_correction_duration_ms: (fk_micro_ms / flick_w_sum) as f32,
+            },
+            ReactionTimeFunnelMs {
+                ttfm_visual_confirmation_avg: (rf_ttfm / flick_w_sum) as f32,
+                primary_flick_transit_avg: (rf_prim / flick_w_sum) as f32,
+                micro_correction_avg: (rf_micro / flick_w_sum) as f32,
+                trigger_confirmation_delay_avg: (rf_trig / flick_w_sum) as f32,
+                total_ttfs_avg: (rf_tot / flick_w_sum) as f32,
+            },
+        )
+    } else {
+        (FlickKinetics::default(), ReactionTimeFunnelMs::default())
+    };
+
+    // 5. 点击八方向极坐标矩阵汇总
+    let directional_anisotropy_8way = DirectionalAnisotropy8Way {
+        e: aggregate_click_sector(&reports.iter().map(|r| &r.directional_anisotropy_8way.e).collect::<Vec<_>>()),
+        ne: aggregate_click_sector(&reports.iter().map(|r| &r.directional_anisotropy_8way.ne).collect::<Vec<_>>()),
+        n: aggregate_click_sector(&reports.iter().map(|r| &r.directional_anisotropy_8way.n).collect::<Vec<_>>()),
+        nw: aggregate_click_sector(&reports.iter().map(|r| &r.directional_anisotropy_8way.nw).collect::<Vec<_>>()),
+        w: aggregate_click_sector(&reports.iter().map(|r| &r.directional_anisotropy_8way.w).collect::<Vec<_>>()),
+        sw: aggregate_click_sector(&reports.iter().map(|r| &r.directional_anisotropy_8way.sw).collect::<Vec<_>>()),
+        s: aggregate_click_sector(&reports.iter().map(|r| &r.directional_anisotropy_8way.s).collect::<Vec<_>>()),
+        se: aggregate_click_sector(&reports.iter().map(|r| &r.directional_anisotropy_8way.se).collect::<Vec<_>>()),
+    };
+
+    // 6. 跟靶分析与目标运动八方向合并
+    let mut tr_w_sum = 0.0_f64;
+    let mut tr_gain_w = 0.0_f64;
+    let mut tr_gain = 0.0_f64;
+    let mut tr_p25 = 0.0_f64;
+    let mut tr_p75 = 0.0_f64;
+    let mut tr_p_cnt = 0.0_f64;
+    let mut tr_lat_w = 0.0_f64;
+    let mut tr_lat = 0.0_f64;
+    let mut tr_rmse_sq = 0.0_f64;
+    let mut tr_tot = 0.0_f64;
+    let mut d8_list: Vec<&TrackingDirectional8Way> = Vec::new();
+
+    for r in &reports {
+        let tr = &r.tracking_analysis;
+        if !tr.applicable {
+            continue;
+        }
+        let w = (r.session_meta.duration_sec as f64).max(1.0);
+        tr_w_sum += w;
+        tr_rmse_sq += (tr.steady_state_rmse_deg as f64).powi(2) * w;
+        tr_tot += tr.time_on_target_pct as f64 * w;
+        if tr.velocity_gain_mean > 0.0 {
+            tr_gain_w += w;
+            tr_gain += tr.velocity_gain_mean as f64 * w;
+        }
+        if let Some([p25, p75]) = tr.velocity_gain_p25_p75 {
+            tr_p_cnt += w;
+            tr_p25 += p25 as f64 * w;
+            tr_p75 += p75 as f64 * w;
+        }
+        if tr.reversal_reaction_latency_ms_avg > 0.0 {
+            tr_lat_w += w;
+            tr_lat += tr.reversal_reaction_latency_ms_avg as f64 * w;
+        }
+        if let Some(ref d8) = tr.directional_8way {
+            d8_list.push(d8);
+        }
+    }
+
+    let tracking_analysis = if tr_w_sum > 0.0 {
+        let directional_8way = if !d8_list.is_empty() {
+            Some(TrackingDirectional8Way {
+                e: aggregate_tracking_sector(&d8_list.iter().map(|d| &d.e).collect::<Vec<_>>()),
+                ne: aggregate_tracking_sector(&d8_list.iter().map(|d| &d.ne).collect::<Vec<_>>()),
+                n: aggregate_tracking_sector(&d8_list.iter().map(|d| &d.n).collect::<Vec<_>>()),
+                nw: aggregate_tracking_sector(&d8_list.iter().map(|d| &d.nw).collect::<Vec<_>>()),
+                w: aggregate_tracking_sector(&d8_list.iter().map(|d| &d.w).collect::<Vec<_>>()),
+                sw: aggregate_tracking_sector(&d8_list.iter().map(|d| &d.sw).collect::<Vec<_>>()),
+                s: aggregate_tracking_sector(&d8_list.iter().map(|d| &d.s).collect::<Vec<_>>()),
+                se: aggregate_tracking_sector(&d8_list.iter().map(|d| &d.se).collect::<Vec<_>>()),
+            })
+        } else {
+            None
+        };
+        TrackingAnalysis {
+            applicable: true,
+            velocity_gain_mean: if tr_gain_w > 0.0 {
+                (tr_gain / tr_gain_w) as f32
+            } else {
+                0.0
+            },
+            velocity_gain_p25_p75: if tr_p_cnt > 0.0 {
+                Some([(tr_p25 / tr_p_cnt) as f32, (tr_p75 / tr_p_cnt) as f32])
+            } else {
+                None
+            },
+            reversal_reaction_latency_ms_avg: if tr_lat_w > 0.0 {
+                (tr_lat / tr_lat_w) as f32
+            } else {
+                0.0
+            },
+            steady_state_rmse_deg: (tr_rmse_sq / tr_w_sum).sqrt() as f32,
+            time_on_target_pct: (tr_tot / tr_w_sum) as f32,
+            directional_8way,
+        }
+    } else {
+        TrackingAnalysis::default()
+    };
+
+    // 7. 平滑度、点击牵拉与转火效率合并
+    let mut sm_w = 0.0_f64;
+    let mut ldlj_sum = 0.0_f64;
+    let mut cv_sum = 0.0_f64;
+    let mut tremor_sum = 0.0_f64;
+    let mut drift_w = 0.0_f64;
+    let mut drift_sum = 0.0_f64;
+    let mut tension_misses_sum = 0_u32;
+    let mut dir_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    let mut sw_eff_w = 0.0_f64;
+    let mut sw_eff = 0.0_f64;
+    let mut sw_nn_w = 0.0_f64;
+    let mut sw_nn = 0.0_f64;
+    let mut sw_over_w = 0.0_f64;
+    let mut sw_over = 0.0_f64;
+
+    for r in &reports {
+        let w = (r.session_meta.duration_sec as f64).max(1.0);
+        if has_smoothness_metrics(r) {
+            let sm = &r.smoothness_and_mechanics;
+            sm_w += w;
+            ldlj_sum += sm.log_dimensionless_jerk_avg as f64 * w;
+            cv_sum += sm.velocity_cv_steady as f64 * w;
+            tremor_sum += sm.high_freq_tremor_8_25hz_power_ratio as f64 * w;
+        }
+        let cd = &r.smoothness_and_mechanics.click_disturbance;
+        if cd.avg_pre_click_12ms_drift_norm > 0.0 {
+            let dw = (r.flick_kinetics.total_flicks_analyzed.max(1)) as f64;
+            drift_w += dw;
+            drift_sum += cd.avg_pre_click_12ms_drift_norm as f64 * dw;
+        }
+        tension_misses_sum = tension_misses_sum.saturating_add(cd.click_tension_induced_misses_count);
+        let d_trimmed = cd.dominant_pull_direction.trim();
+        if !d_trimmed.is_empty() && d_trimmed != "NONE" {
+            *dir_counts.entry(d_trimmed.to_string()).or_insert(0) += 1;
+        }
+
+        let sw = &r.target_switching;
+        let kw = r.overall_summary.kills_total.max(1) as f64;
+        if sw.avg_path_efficiency_ratio > 0.0 {
+            sw_eff_w += kw;
+            sw_eff += sw.avg_path_efficiency_ratio as f64 * kw;
+        }
+        if sw.nearest_neighbor_selection_optimality_pct > 0.0 {
+            sw_nn_w += kw;
+            sw_nn += sw.nearest_neighbor_selection_optimality_pct as f64 * kw;
+        }
+        if sw.avg_overkill_stop_delay_ms > 0.0 {
+            sw_over_w += kw;
+            sw_over += sw.avg_overkill_stop_delay_ms as f64 * kw;
+        }
+    }
+
+    let dominant_pull_direction = dir_counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(k, _)| k)
+        .unwrap_or_default();
+
+    let smoothness_and_mechanics = SmoothnessAndMechanics {
+        log_dimensionless_jerk_avg: if sm_w > 0.0 {
+            (ldlj_sum / sm_w) as f32
+        } else {
+            0.0
+        },
+        velocity_cv_steady: if sm_w > 0.0 {
+            (cv_sum / sm_w) as f32
+        } else {
+            0.0
+        },
+        high_freq_tremor_8_25hz_power_ratio: if sm_w > 0.0 {
+            (tremor_sum / sm_w) as f32
+        } else {
+            0.0
+        },
+        click_disturbance: if is_beam_agg {
+            ClickDisturbance::default()
+        } else {
+            ClickDisturbance {
+                avg_pre_click_12ms_drift_norm: if drift_w > 0.0 {
+                    (drift_sum / drift_w) as f32
+                } else {
+                    0.0
+                },
+                click_tension_induced_misses_count: tension_misses_sum,
+                dominant_pull_direction,
+            }
+        },
+    };
+
+    let target_switching = TargetSwitching {
+        avg_path_efficiency_ratio: if sw_eff_w > 0.0 {
+            (sw_eff / sw_eff_w) as f32
+        } else {
+            0.0
+        },
+        avg_overkill_stop_delay_ms: if sw_over_w > 0.0 {
+            (sw_over / sw_over_w) as f32
+        } else {
+            0.0
+        },
+        nearest_neighbor_selection_optimality_pct: if sw_nn_w > 0.0 {
+            (sw_nn / sw_nn_w) as f32
+        } else {
+            0.0
+        },
+    };
+
+    // 8. 局内分段疲劳均值曲线（按分段下标对齐求平均）
+    let max_segs = reports
+        .iter()
+        .map(|r| r.intra_run_fatigue_segments.len())
+        .max()
+        .unwrap_or(0);
+    let mut intra_run_fatigue_segments = Vec::with_capacity(max_segs);
+    for seg_idx in 0..max_segs {
+        let mut cnt = 0.0_f64;
+        let mut w0 = 0.0_f64;
+        let mut w1 = 0.0_f64;
+        let mut acc_s = 0.0_f64;
+        let mut ttk_s = 0.0_f64;
+        let mut ttk_cnt = 0.0_f64;
+        let mut ldlj_s = 0.0_f64;
+        let mut ttfm_s = 0.0_f64;
+        for r in &reports {
+            if let Some(seg) = r.intra_run_fatigue_segments.get(seg_idx) {
+                cnt += 1.0;
+                w0 += seg.window_sec[0];
+                w1 += seg.window_sec[1];
+                acc_s += seg.acc_pct as f64;
+                if seg.avg_ttk_ms > 0.0 {
+                    ttk_s += seg.avg_ttk_ms as f64;
+                    ttk_cnt += 1.0;
+                }
+                ldlj_s += seg.ldlj as f64;
+                ttfm_s += seg.ttfm_ms as f64;
+            }
+        }
+        if cnt > 0.0 {
+            intra_run_fatigue_segments.push(FatigueSegment {
+                window_sec: [w0 / cnt, w1 / cnt],
+                acc_pct: (acc_s / cnt) as f32,
+                avg_ttk_ms: if ttk_cnt > 0.0 {
+                    (ttk_s / ttk_cnt) as f32
+                } else {
+                    0.0
+                },
+                ldlj: (ldlj_s / cnt) as f32,
+                ttfm_ms: (ttfm_s / cnt) as f32,
+            });
+        }
+    }
+
+    let report = AiCoachSessionReport {
+        schema_version: last.schema_version.clone(),
+        session_meta: SessionMeta {
+            scenario_name,
+            scenario_hash: last.session_meta.scenario_hash.clone(),
+            timestamp_utc: last.session_meta.timestamp_utc.clone(),
+            duration_sec: total_duration,
+            sampling_rate_hz: (sr_sum / run_count as f64) as f32,
+            raw_input_rate_hz: (raw_sr_sum / run_count as f64) as f32,
+            fov_horizontal: (fov_sum / run_count as f64) as f32,
+            integrity_check: IntegrityCheck {
+                perf_file_matched: perf_matched_any,
+                official_shots_fired: off_fired_sum,
+                telemetry_shots_fired: tel_fired_sum,
+                official_shots_hit: off_hit_sum,
+                telemetry_shots_hit: tel_hit_sum,
+                official_score: avg_score,
+                opening_baseline_compensated_fired: comp_fired_sum,
+                opening_baseline_compensated_hit: comp_hit_sum,
+            },
+            sensitivity: last.session_meta.sensitivity.clone(),
+        },
+        overall_summary: OverallSummary {
+            accuracy_pct: agg_accuracy_pct,
+            kills_total: kills_sum,
+            avg_ttk_ms,
+            median_ttk_ms,
+            p90_ttk_ms,
+        },
+        accuracy_heatmap,
+        flick_kinetics,
+        reaction_time_funnel_ms,
+        tracking_analysis,
+        smoothness_and_mechanics,
+        target_switching,
+        directional_anisotropy_8way,
+        intra_run_fatigue_segments,
+        shot_events,
+        is_beam_tracking_session: is_beam_agg,
+    };
+
+    Some(AggregatedSessionView {
+        report,
+        run_count,
+        valid_3d_runs,
+        date_start,
+        date_end,
+        best_score,
+        min_score,
+    })
+}
+
+/// 从磁盘批量读取同练习项目对局并聚合为 [`AggregatedSessionView`]
+pub(crate) fn load_and_aggregate_same_scenario(
+    entries: &[&SessionSummaryEntry],
+    scenario_name: &str,
+) -> Option<AggregatedSessionView> {
+    let mut reports = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Ok(raw) = fs::read_to_string(&entry.path) {
+            if let Ok(report) = serde_json::from_str::<AiCoachSessionReport>(&raw) {
+                reports.push(report);
+            }
+        }
+    }
+    aggregate_same_scenario_reports(&reports, scenario_name)
 }

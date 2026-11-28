@@ -431,6 +431,7 @@ pub fn analyze_session(
                 opening_baseline_compensated_fired: opening_baseline.fired,
                 opening_baseline_compensated_hit: opening_baseline.hit,
             },
+            sensitivity: None,
         };
         // 击杀总数在函数入口已按「官方优先、未匹配才回退启发式」解析为 resolved_kills_total
         (meta, resolved_kills_total, acc)
@@ -458,6 +459,7 @@ pub fn analyze_session(
                 opening_baseline_compensated_fired: opening_baseline.fired,
                 opening_baseline_compensated_hit: opening_baseline.hit,
             },
+            sensitivity: None,
         };
         (meta, resolved_kills_total, acc)
     };

@@ -6,6 +6,7 @@ use eframe::egui::{self, *};
 
 use crate::gui::app::{TabSharedContext, TelemetryTab};
 use crate::gui::data::*;
+use crate::gui::i18n::{tr, UiLang};
 use crate::gui::tabs::*;
 use crate::gui::theme::palette;
 use crate::gui::widgets::*;
@@ -41,7 +42,7 @@ impl Default for ReactionFittsTab {
 
 impl TelemetryTab for ReactionFittsTab {
     fn name(&self) -> &'static str {
-        "3. Reaction & Fitts's Law"
+        "反应 & 动力学"
     }
 
     fn ui(
@@ -50,6 +51,7 @@ impl TelemetryTab for ReactionFittsTab {
         report: &AiCoachSessionReport,
         ctx_state: &mut TabSharedContext<'_>,
     ) {
+        let lang = ctx_state.lang;
         // 光束逐 tick 会话：逐 tick 事件会被解算成伪甩枪，反应漏斗 / 拉枪动力学 / Fitts 散点
         // 全部失去物理意义，因此自动隐藏点击口径（任务包 F）。
         // 其中「连续跟靶」可切换展示跟靶同步动力学；「光束转火 / 点射」无跟靶段，只保留平滑度。
@@ -59,74 +61,130 @@ impl TelemetryTab for ReactionFittsTab {
         // 任务包 E 起，光束会话在解算层就整体抑制伪甩枪事件，`shot_events` 可能为 0 条。
         // 此时绝不能退回点击口径去渲染一张全零漏斗，需直接走非点击视图。
         if !has_shot_events(report) {
-            self.render_non_click_view(ui, report, tracking_ok);
+            self.render_non_click_view(ui, report, tracking_ok, lang);
             return;
         }
 
         if is_beam_tick {
-            render_tracking_view_switch(ui, report, &mut self.show_click_view_in_tracking);
+            render_tracking_view_switch(ui, report, &mut self.show_click_view_in_tracking, lang);
             ui.add_space(8.0);
 
             if !self.show_click_view_in_tracking {
-                self.render_non_click_view(ui, report, tracking_ok);
+                self.render_non_click_view(ui, report, tracking_ok, lang);
                 return;
             }
         }
 
         // 区块 1：TTK 四段式反应漏斗堆叠条形图 + 均值/中位/P90 卡片
-        render_section_card(ui, "区块 1：TTK 四段式反应漏斗 (Reaction Time Funnel)", |ui| {
-            draw_reaction_funnel_section(ui, report);
-        });
+        render_section_card_with_badge(
+            ui,
+            tr(lang, "TTK 四段式反应漏斗", "TTK 4-Stage Reaction Funnel"),
+            &format!("Total TTFS : {:.1} ms", report.reaction_time_funnel_ms.total_ttfs_avg),
+            palette::CYAN,
+            |ui| {
+                draw_reaction_funnel_section(ui, report, lang);
+            },
+        );
 
         ui.add_space(10.0);
 
         // 区块 2：拉枪动力学 KPI 与着陆分类占比条
-        render_section_card(ui, "区块 2：拉枪动力学与着陆分类 (Flick Kinetics)", |ui| {
-            draw_flick_kinetics_section(ui, report);
-        });
+        render_section_card_with_badge(
+            ui,
+            tr(lang, "拉枪动力学与着陆分类", "Flick Kinetics & Landing Breakdown"),
+            &match lang {
+                UiLang::Zh => format!("样本 : {} 发", report.flick_kinetics.total_flicks_analyzed),
+                UiLang::En => format!("Samples : {} shots", report.flick_kinetics.total_flicks_analyzed),
+            },
+            palette::GREEN,
+            |ui| {
+                draw_flick_kinetics_section(ui, report, lang);
+            },
+        );
 
         ui.add_space(10.0);
 
         // 区块 3：Fitts's Law 二维散点分析图
-        render_section_card(ui, "区块 3：Fitts's Law 二维散点分析 (点击散点可定位子弹)", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("纵轴指标:").size(12.0).color(palette::TEXT_SECONDARY));
-                ui.selectable_value(
-                    &mut self.fitts_y_axis,
-                    FittsYAxis::LandingRatio,
-                    "着陆比例 (landing_ratio)",
-                );
-                ui.selectable_value(
-                    &mut self.fitts_y_axis,
-                    FittsYAxis::FlickPlusMicroMs,
-                    "拉枪+微调总耗时 (ms)",
-                );
-                if let Some(sid) = *ctx_state.selected_shot_id {
-                    ui.add_space(12.0);
-                    render_mini_pill(ui, &format!("已选中 #{}", sid), palette::GOLD);
-                    if ui.small_button("在热力图查看").clicked() {
-                        *ctx_state.requested_tab = Some(ActiveTabId::Heatmap);
+        render_section_card(
+            ui,
+            tr(
+                lang,
+                "Fitts's Law 二维散点分析 (点击散点可定位子弹)",
+                "Fitts's Law 2D Scatter (Click dot to locate shot)",
+            ),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "纵轴指标:", "Y Axis:"))
+                            .size(12.0)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                    ui.selectable_value(
+                        &mut self.fitts_y_axis,
+                        FittsYAxis::LandingRatio,
+                        tr(lang, "着陆比例 (landing_ratio)", "Landing Ratio"),
+                    );
+                    ui.selectable_value(
+                        &mut self.fitts_y_axis,
+                        FittsYAxis::FlickPlusMicroMs,
+                        tr(lang, "拉枪+微调总耗时 (ms)", "Flick + Micro Time (ms)"),
+                    );
+                    if let Some(sid) = *ctx_state.selected_shot_id {
+                        ui.add_space(12.0);
+                        render_mini_pill(
+                            ui,
+                            &match lang {
+                                UiLang::Zh => format!("已选中 #{}", sid),
+                                UiLang::En => format!("Selected #{}", sid),
+                            },
+                            palette::GOLD,
+                        );
+                        if ui
+                            .small_button(tr(lang, "在热力图查看", "View in Heatmap"))
+                            .clicked()
+                        {
+                            *ctx_state.requested_tab = Some(ActiveTabId::Heatmap);
+                        }
+                        if ui
+                            .small_button(tr(lang, "在明细表查看", "View in Timeline"))
+                            .clicked()
+                        {
+                            *ctx_state.requested_tab = Some(ActiveTabId::TimelineInspector);
+                        }
                     }
-                    if ui.small_button("在明细表查看").clicked() {
-                        *ctx_state.requested_tab = Some(ActiveTabId::TimelineInspector);
-                    }
-                }
-            });
-            ui.add_space(6.0);
-            self.draw_fitts_scatter(ui, report, ctx_state);
-        });
+                });
+                ui.add_space(6.0);
+                self.draw_fitts_scatter(ui, report, ctx_state);
+            },
+        );
     }
 }
 
-fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: UiLang) {
     let f = &report.reaction_time_funnel_ms;
     let sum = &report.overall_summary;
 
     let segments: [(&str, f32, Color32); 4] = [
-        ("视觉确认 TTFM", f.ttfm_visual_confirmation_avg, palette::CYAN),
-        ("主拉枪位移", f.primary_flick_transit_avg, palette::GREEN),
-        ("微调修正", f.micro_correction_avg, palette::VIOLET),
-        ("扳机确认延迟", f.trigger_confirmation_delay_avg, palette::AMBER),
+        (
+            tr(lang, "视觉确认 TTFM", "Visual TTFM"),
+            f.ttfm_visual_confirmation_avg,
+            palette::CYAN,
+        ),
+        (
+            tr(lang, "主拉枪位移", "Primary Flick"),
+            f.primary_flick_transit_avg,
+            palette::GREEN,
+        ),
+        (
+            tr(lang, "微调修正", "Micro Corr"),
+            f.micro_correction_avg,
+            palette::VIOLET,
+        ),
+        (
+            tr(lang, "扳机确认延迟", "Trigger Delay"),
+            f.trigger_confirmation_delay_avg,
+            palette::AMBER,
+        ),
     ];
     let total = (f.ttfm_visual_confirmation_avg
         + f.primary_flick_transit_avg
@@ -152,7 +210,7 @@ fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport
                 Align2::CENTER_CENTER,
                 format!("{:.0}ms ({:.0}%)", ms, frac * 100.0),
                 FontId::proportional(11.0),
-                Color32::from_rgb(10, 14, 20),
+                Color32::from_rgb(11, 13, 16),
             );
         }
         cur_x += seg_w;
@@ -176,7 +234,7 @@ fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport
             &mut cols[0],
             "Total TTFS Avg",
             &format!("{:.1} ms", f.total_ttfs_avg),
-            "四段漏斗合计均值",
+            tr(lang, "四段漏斗合计均值", "4-stage funnel total avg"),
             palette::CYAN,
         );
         // 0 击杀局（连续跟靶 / 无击杀场景）TTK 无样本，三张卡统一显示「—」并注明原因
@@ -197,59 +255,67 @@ fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport
             "—".to_string()
         };
         let ttk_note = if ttk_valid {
-            "全局平均击杀耗时"
+            tr(lang, "全局平均击杀耗时", "Overall avg TTK")
         } else {
-            "本局 0 击杀 · 无 TTK 样本"
+            tr(lang, "本局 0 击杀 · 无 TTK 样本", "0 kills · No TTK samples")
         };
         render_kpi_card(&mut cols[1], "Avg TTK", &avg_head, ttk_note, palette::GREEN);
         render_kpi_card(
             &mut cols[2],
             "Median TTK",
             &med_head,
-            if ttk_valid { "中位击杀耗时 (P50)" } else { "无击杀样本" },
+            if ttk_valid {
+                tr(lang, "中位击杀耗时 (P50)", "Median TTK (P50)")
+            } else {
+                tr(lang, "无击杀样本", "No kill samples")
+            },
             palette::VIOLET,
         );
         render_kpi_card(
             &mut cols[3],
             "P90 TTK",
             &p90_head,
-            if ttk_valid { "长尾 90 分位耗时" } else { "无击杀样本" },
+            if ttk_valid {
+                tr(lang, "长尾 90 分位耗时", "90th percentile TTK")
+            } else {
+                tr(lang, "无击杀样本", "No kill samples")
+            },
             palette::AMBER,
         );
     });
 }
 
-fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
+fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: UiLang) {
     let fk = &report.flick_kinetics;
     let ilc = &fk.initial_landing_classification_pct;
 
     ui.columns(4, |cols| {
         render_kpi_card(
             &mut cols[0],
-            "已分析拉枪总数",
+            tr(lang, "已分析拉枪总数", "Flicks Analyzed"),
             &format!("{}", fk.total_flicks_analyzed),
-            "有效拉枪事件样本",
+            tr(lang, "有效拉枪事件样本", "Valid flick events"),
             palette::TEXT_PRIMARY,
         );
         render_kpi_card(
             &mut cols[1],
-            "平均拉枪角度",
+            tr(lang, "平均拉枪角度", "Avg Flick Angle"),
             &format!("{:.2}°", fk.avg_flick_angle_deg),
-            "目标切换空间角",
+            tr(lang, "目标切换空间角", "Target switch angle"),
             palette::CYAN,
         );
         render_kpi_card(
             &mut cols[2],
-            "平均峰值角速度",
+            tr(lang, "平均峰值角速度", "Avg Peak Velocity"),
             &format!("{:.0} °/s", fk.avg_peak_angular_velocity_deg_s),
-            "爆发甩枪角速率",
+            tr(lang, "爆发甩枪角速率", "Burst flick angular speed"),
             palette::GOLD,
         );
         render_kpi_card(
             &mut cols[3],
-            "平均微调耗时",
+            tr(lang, "平均微调耗时", "Avg Micro Time"),
             &format!("{:.1} ms", fk.avg_micro_correction_duration_ms),
-            "着陆后精细修正时间",
+            tr(lang, "着陆后精细修正时间", "Post-flick micro-correction"),
             palette::VIOLET,
         );
     });
@@ -263,9 +329,9 @@ fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport)
     painter.rect_filled(bar_rect, Rounding::same(6.0), palette::BG_ROOT);
 
     let parts = [
-        ("一步到位", ilc.on_target_initial, palette::GREEN),
-        ("过冲", ilc.overshoot, palette::RED),
-        ("不足", ilc.undershoot, palette::AMBER),
+        (tr(lang, "一步到位", "On-Target"), ilc.on_target_initial, palette::GREEN),
+        (tr(lang, "过冲", "Overshoot"), ilc.overshoot, palette::RED),
+        (tr(lang, "不足", "Undershoot"), ilc.undershoot, palette::AMBER),
     ];
     let mut x = bar_rect.min.x;
     for (name, pct, color) in parts {
@@ -278,7 +344,7 @@ fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport)
                 Align2::CENTER_CENTER,
                 format!("{} {:.1}%", name, pct),
                 FontId::proportional(11.0),
-                Color32::from_rgb(10, 14, 20),
+                Color32::from_rgb(11, 13, 16),
             );
         }
         x += w;
@@ -288,7 +354,8 @@ fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport)
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(format!(
-                "平均过冲幅度: {:.2}°",
+                "{}: {:.2}°",
+                tr(lang, "平均过冲幅度", "Avg Overshoot Mag"),
                 fk.avg_overshoot_magnitude_deg
             ))
             .size(12.0)
@@ -298,7 +365,8 @@ fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport)
         ui.add_space(18.0);
         ui.label(
             RichText::new(format!(
-                "平均不足幅度: {:.2}°",
+                "{}: {:.2}°",
+                tr(lang, "平均不足幅度", "Avg Undershoot Mag"),
                 fk.avg_undershoot_magnitude_deg
             ))
             .size(12.0)
@@ -320,29 +388,42 @@ impl ReactionFittsTab {
         ui: &mut egui::Ui,
         report: &AiCoachSessionReport,
         tracking_ok: bool,
+        lang: UiLang,
     ) {
         if tracking_ok {
             render_section_card(
                 ui,
-                "区块 1：跟靶同步动力学 (Tracking Sync Dynamics)",
+                tr(
+                    lang,
+                    "区块 1：跟靶同步动力学 (Tracking Sync Dynamics)",
+                    "Section 1: Tracking Sync Dynamics",
+                ),
                 |ui| {
-                    draw_tracking_analysis_section(ui, report);
+                    draw_tracking_analysis_section(ui, report, lang);
                 },
             );
         } else if has_shot_events(report) {
             render_section_card(
                 ui,
-                "区块 1：点击口径不可用说明 (Click Metrics Not Applicable)",
+                tr(
+                    lang,
+                    "区块 1：点击口径不可用说明 (Click Metrics Not Applicable)",
+                    "Section 1: Click Metrics Not Applicable",
+                ),
                 |ui| {
-                    draw_beam_switching_notice(ui, report);
+                    draw_beam_switching_notice(ui, report, lang);
                 },
             );
         } else {
             render_section_card(
                 ui,
-                "区块 1：逐发事件缺失说明 (No Shot Events)",
+                tr(
+                    lang,
+                    "区块 1：逐发事件缺失说明 (No Shot Events)",
+                    "Section 1: No Shot Events",
+                ),
                 |ui| {
-                    draw_no_shot_events_notice(ui, report);
+                    draw_no_shot_events_notice(ui, report, lang);
                 },
             );
         }
@@ -351,14 +432,20 @@ impl ReactionFittsTab {
             ui.add_space(10.0);
             render_section_card(
                 ui,
-                "区块 2：平滑度与高频震颤 (Smoothness & Tremor)",
+                tr(
+                    lang,
+                    "区块 2：平滑度与高频震颤 (Smoothness & Tremor)",
+                    "Section 2: Smoothness & Tremor",
+                ),
                 |ui| {
-                    draw_smoothness_summary(ui, report);
+                    draw_smoothness_summary(ui, report, lang);
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(
+                        RichText::new(tr(
+                            lang,
                             "说明：反应漏斗（TTFM / 主拉枪 / 微调 / 扳机四段）与 Fitts 散点依赖「一次开火 = 一次甩枪」的前提；光束武器逐 tick 记火或解算层抑制逐发事件时该前提不成立，故本视图不再展示。",
-                        )
+                            "Note: Reaction funnel and Fitts scatter assume one shot = one flick. That assumption fails for beam tick-firing or suppressed-shot sessions.",
+                        ))
                         .size(11.0)
                         .color(palette::TEXT_MUTED),
                     );
@@ -373,13 +460,14 @@ impl ReactionFittsTab {
         report: &AiCoachSessionReport,
         ctx_state: &mut TabSharedContext<'_>,
     ) {
+        let lang = ctx_state.lang;
         let width = ui.available_width().max(320.0);
         let height = 270.0;
         let (response, painter) = ui.allocate_painter(Vec2::new(width, height), Sense::click());
         let rect = response.rect;
 
-        painter.rect_filled(rect, Rounding::same(8.0), Color32::from_rgb(14, 18, 26));
-        painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
+        painter.rect_filled(rect, Rounding::same(10.0), palette::BG_CANVAS);
+        painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, palette::BORDER));
 
         let plot_rect = Rect::from_min_max(
             Pos2::new(rect.min.x + 54.0, rect.min.y + 18.0),
@@ -390,7 +478,7 @@ impl ReactionFittsTab {
             painter.text(
                 plot_rect.center(),
                 Align2::CENTER_CENTER,
-                "暂无逐发事件数据",
+                tr(lang, "暂无逐发事件数据", "No shot event data"),
                 FontId::proportional(13.0),
                 palette::TEXT_MUTED,
             );
@@ -458,10 +546,10 @@ impl ReactionFittsTab {
             x_max,
             y_min,
             y_max,
-            "拉枪角度 (°)",
+            tr(lang, "拉枪角度 (°)", "Flick Angle (°)"),
             match self.fitts_y_axis {
-                FittsYAxis::LandingRatio => "着陆比",
-                FittsYAxis::FlickPlusMicroMs => "耗时 (ms)",
+                FittsYAxis::LandingRatio => tr(lang, "着陆比", "Landing Ratio"),
+                FittsYAxis::FlickPlusMicroMs => tr(lang, "耗时 (ms)", "Time (ms)"),
             },
         );
 
@@ -479,7 +567,11 @@ impl ReactionFittsTab {
             painter.text(
                 Pos2::new(plot_rect.max.x - 4.0, y1 - 4.0),
                 Align2::RIGHT_BOTTOM,
-                "理想着陆 1.0 (上方过冲 / 下方不足)",
+                tr(
+                    lang,
+                    "理想着陆 1.0 (上方过冲 / 下方不足)",
+                    "Ideal Landing 1.0 (Above = Overshoot / Below = Undershoot)",
+                ),
                 FontId::proportional(10.0),
                 palette::CYAN,
             );
@@ -504,7 +596,10 @@ impl ReactionFittsTab {
                 painter.text(
                     Pos2::new(plot_rect.max.x - 4.0, plot_rect.min.y + 4.0),
                     Align2::RIGHT_TOP,
-                    format!("线性趋势: {:.1} ms/° + {:.0} ms", slope, intercept),
+                    match lang {
+                        UiLang::Zh => format!("线性趋势: {:.1} ms/° + {:.0} ms", slope, intercept),
+                        UiLang::En => format!("Linear Fit: {:.1} ms/° + {:.0} ms", slope, intercept),
+                    },
                     FontId::proportional(10.0),
                     palette::CYAN,
                 );
@@ -554,7 +649,7 @@ impl ReactionFittsTab {
         }
         if let Some(shot) = hovered_shot {
             response.on_hover_ui_at_pointer(|ui| {
-                render_shot_tooltip(ui, shot);
+                render_shot_tooltip(ui, shot, lang);
             });
         }
     }

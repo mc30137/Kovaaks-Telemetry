@@ -6,6 +6,7 @@ use eframe::egui::{self, *};
 
 use crate::gui::app::{TabSharedContext, TelemetryTab};
 use crate::gui::data::*;
+use crate::gui::i18n::{tr, UiLang};
 use crate::gui::theme::palette;
 use crate::gui::widgets::*;
 use crate::types::*;
@@ -32,7 +33,7 @@ impl Default for ProgressionTab {
 
 impl TelemetryTab for ProgressionTab {
     fn name(&self) -> &'static str {
-        "6. Cross-Session Progression"
+        "历史进化"
     }
 
     fn ui(
@@ -41,25 +42,40 @@ impl TelemetryTab for ProgressionTab {
         report: &AiCoachSessionReport,
         ctx_state: &mut TabSharedContext<'_>,
     ) {
+        let lang = ctx_state.lang;
+        let is_agg = ctx_state.is_aggregated_view;
         let scenario = &report.session_meta.scenario_name;
         let base_scenario = scenario.replace("(Live Capture)", "").trim().to_string();
 
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(
                 &mut self.exclude_synthetic_and_empty,
-                "排除 0 发空局与合成演示数据 (live_telemetry_verify / a8f9d2c1e4b5)",
+                tr(
+                    lang,
+                    "排除 0 发空局与合成演示数据 (live_telemetry_verify / a8f9d2c1e4b5)",
+                    "Exclude 0-shot & synthetic demo runs",
+                ),
             );
             ui.checkbox(
                 &mut self.include_backfill_sessions,
-                "包含 RawInput 历史回填会话",
+                tr(
+                    lang,
+                    "包含 RawInput 历史回填会话",
+                    "Include backfilled RawInput sessions",
+                ),
             );
             ui.add_space(8.0);
-            ui.label(RichText::new("窗口局数:").size(11.5).color(palette::TEXT_SECONDARY));
+            ui.label(
+                RichText::new(tr(lang, "窗口局数:", "Window:"))
+                    .size(11.5)
+                    .color(palette::TEXT_SECONDARY),
+            );
             for n in [10usize, 20, 35, 50] {
-                if ui
-                    .selectable_label(self.max_history_runs == n, format!("近{}局", n))
-                    .clicked()
-                {
+                let lbl = match lang {
+                    UiLang::Zh => format!("近{}局", n),
+                    UiLang::En => format!("{} runs", n),
+                };
+                if ui.selectable_label(self.max_history_runs == n, lbl).clicked() {
                     self.max_history_runs = n;
                 }
             }
@@ -103,20 +119,32 @@ impl TelemetryTab for ProgressionTab {
         });
 
         if matched.is_empty() {
-            render_section_card(ui, "同场景跨局历史进化走势", |ui| {
-                ui.label(
-                    RichText::new("尚未扫描到同场景的历史对局文件。")
+            render_section_card(
+                ui,
+                tr(lang, "同场景跨局历史进化走势", "Cross-Session Progression"),
+                |ui| {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "尚未扫描到同场景的历史对局文件。",
+                            "No historical runs found for this scenario.",
+                        ))
                         .color(palette::TEXT_MUTED),
-                );
-            });
+                    );
+                },
+            );
             return;
         }
 
-        let current_idx = ctx_state.current_session_path.and_then(|cur| {
-            matched
-                .iter()
-                .position(|s| s.path.as_path() == cur)
-        });
+        let current_idx = if is_agg {
+            None
+        } else {
+            ctx_state.current_session_path.and_then(|cur| {
+                matched
+                    .iter()
+                    .position(|s| s.path.as_path() == cur)
+            })
+        };
 
         // 顶部：本局 vs 同场景历史均值 vs 历史最佳 (PB) 对比表
         // 均值 / PB 必须排除当前局自身，否则「较均值变化」会被本局稀释
@@ -129,17 +157,33 @@ impl TelemetryTab for ProgressionTab {
         if history_excl.is_empty() {
             history_excl = matched.clone();
         }
-        render_section_card(
-            ui,
-            &format!(
+        let table_title = match (lang, is_agg) {
+            (UiLang::Zh, true) => format!(
+                "当前聚合均值 ({} 局) vs 同场景历史均值 vs 历史最佳 (PB)  —  {} (历史 {} 局)",
+                ctx_state.aggregated_run_count,
+                scenario,
+                history_excl.len()
+            ),
+            (UiLang::En, true) => format!(
+                "Aggregated Mean ({} runs) vs Scenario Avg vs PB  —  {} ({} runs)",
+                ctx_state.aggregated_run_count,
+                scenario,
+                history_excl.len()
+            ),
+            (UiLang::Zh, false) => format!(
                 "本局 vs 同场景历史均值 (不含本局) vs 历史最佳 (PB)  —  {} (历史 {} 局)",
                 scenario,
                 history_excl.len()
             ),
-            |ui| {
-                draw_progression_comparison_table(ui, report, &history_excl);
-            },
-        );
+            (UiLang::En, false) => format!(
+                "Current Run vs Scenario Avg (Excl. Self) vs PB  —  {} ({} runs)",
+                scenario,
+                history_excl.len()
+            ),
+        };
+        render_section_card(ui, &table_title, |ui| {
+            draw_progression_comparison_table(ui, report, &history_excl, lang, is_agg);
+        });
 
         ui.add_space(10.0);
 
@@ -159,69 +203,104 @@ impl TelemetryTab for ProgressionTab {
         let mut clicked_idx: Option<usize> = None;
 
         ui.columns(2, |cols| {
-            render_section_card(&mut cols[0], "① 官方分数 (Official Score) 进化走势", |ui| {
-                if let Some(i) = draw_progression_chart(
-                    ui,
-                    &labels,
-                    &scores,
-                    None,
-                    palette::GOLD,
-                    palette::RED,
-                    "",
-                    current_idx,
-                    &matched,
-                ) {
-                    clicked_idx = Some(i);
-                }
-            });
-            render_section_card(&mut cols[1], "② 命中率 (Accuracy %) 进化走势", |ui| {
-                if let Some(i) = draw_progression_chart(
-                    ui,
-                    &labels,
-                    &accs,
-                    None,
-                    palette::GREEN,
-                    palette::RED,
-                    "%",
-                    current_idx,
-                    &matched,
-                ) {
-                    clicked_idx = Some(i);
-                }
-            });
+            render_section_card(
+                &mut cols[0],
+                tr(
+                    lang,
+                    "① 官方分数 (Official Score) 进化走势",
+                    "1. Official Score Progression",
+                ),
+                |ui| {
+                    if let Some(i) = draw_progression_chart(
+                        ui,
+                        &labels,
+                        &scores,
+                        None,
+                        palette::GOLD,
+                        palette::RED,
+                        "",
+                        current_idx,
+                        &matched,
+                        lang,
+                    ) {
+                        clicked_idx = Some(i);
+                    }
+                },
+            );
+            render_section_card(
+                &mut cols[1],
+                tr(
+                    lang,
+                    "② 命中率 (Accuracy %) 进化走势",
+                    "2. Accuracy (%) Progression",
+                ),
+                |ui| {
+                    if let Some(i) = draw_progression_chart(
+                        ui,
+                        &labels,
+                        &accs,
+                        None,
+                        palette::GREEN,
+                        palette::RED,
+                        "%",
+                        current_idx,
+                        &matched,
+                        lang,
+                    ) {
+                        clicked_idx = Some(i);
+                    }
+                },
+            );
         });
 
         ui.add_space(10.0);
 
         ui.columns(2, |cols| {
-            render_section_card(&mut cols[0], "③ 平均 TTK (Avg TTK ms) 进化走势", |ui| {
-                if let Some(i) = draw_progression_chart(
-                    ui,
-                    &labels,
-                    &ttks,
-                    None,
-                    palette::CYAN,
-                    palette::RED,
-                    "ms",
-                    current_idx,
-                    &matched,
-                ) {
-                    clicked_idx = Some(i);
-                }
-                if matched
-                    .iter()
-                    .any(|s| !ttk_sample_valid(s.avg_ttk_ms, s.kills_total))
-                {
-                    ui.label(
-                        RichText::new("※ 0 ms 点 = 该局 0 击杀（无 TTK 样本），不代表 0ms 击杀")
+            render_section_card(
+                &mut cols[0],
+                tr(
+                    lang,
+                    "③ 平均 TTK (Avg TTK ms) 进化走势",
+                    "3. Avg TTK (ms) Progression",
+                ),
+                |ui| {
+                    if let Some(i) = draw_progression_chart(
+                        ui,
+                        &labels,
+                        &ttks,
+                        None,
+                        palette::CYAN,
+                        palette::RED,
+                        "ms",
+                        current_idx,
+                        &matched,
+                        lang,
+                    ) {
+                        clicked_idx = Some(i);
+                    }
+                    if matched
+                        .iter()
+                        .any(|s| !ttk_sample_valid(s.avg_ttk_ms, s.kills_total))
+                    {
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "※ 0 ms 点 = 该局 0 击杀（无 TTK 样本），不代表 0ms 击杀",
+                                "* 0 ms point = 0 kills (no TTK samples)",
+                            ))
                             .size(10.0)
                             .color(palette::TEXT_MUTED),
-                    );
-                }
-            });
+                        );
+                    }
+                },
+            );
             render_section_card(
                 &mut cols[1],
-                "④ 一步到位率 (绿) vs 过冲率 (红) 进化走势",
+                tr(
+                    lang,
+                    "④ 一步到位率 (绿) vs 过冲率 (红) 进化走势",
+                    "4. On-Target % (Green) vs Overshoot % (Red)",
+                ),
                 |ui| {
                     if let Some(i) = draw_progression_chart(
                         ui,
@@ -233,6 +312,7 @@ impl TelemetryTab for ProgressionTab {
                         "%",
                         current_idx,
                         &matched,
+                        lang,
                     ) {
                         clicked_idx = Some(i);
                     }
@@ -252,6 +332,8 @@ fn draw_progression_comparison_table(
     ui: &mut egui::Ui,
     report: &AiCoachSessionReport,
     history: &[&SessionSummaryEntry],
+    lang: UiLang,
+    is_agg: bool,
 ) {
     let n = history.len() as f32;
     let avg_score = history.iter().map(|s| s.official_score).sum::<f32>() / n;
@@ -333,15 +415,35 @@ fn draw_progression_comparison_table(
         ),
         ("Overshoot", cur_over, avg_over, pb_over, "%", false, true),
         ("On-Target Initial", cur_ont, avg_ont, pb_ont, "%", true, true),
-        ("LDLJ (平滑度)", cur_ldlj, avg_ldlj, pb_ldlj, "", true, true),
+        (
+            tr(lang, "LDLJ (平滑度)", "LDLJ (Smoothness)"),
+            cur_ldlj,
+            avg_ldlj,
+            pb_ldlj,
+            "",
+            true,
+            true,
+        ),
         ("Path Efficiency", cur_eff, avg_eff, pb_eff, "%", true, true),
     ];
+
+    let cur_col_hdr = if is_agg {
+        tr(lang, "当前均值", "Current Mean")
+    } else {
+        tr(lang, "本局表现", "Current Run")
+    };
 
     egui::Grid::new("progression_pb_table")
         .striped(true)
         .spacing([22.0, 6.0])
         .show(ui, |ui| {
-            for h in ["核心指标", "本局表现", "历史均值", "较均值变化", "历史最佳 (PB)"] {
+            for h in [
+                tr(lang, "核心指标", "Core Metric"),
+                cur_col_hdr,
+                tr(lang, "历史均值", "Hist Avg"),
+                tr(lang, "较均值变化", "Delta vs Avg"),
+                tr(lang, "历史最佳 (PB)", "Personal Best"),
+            ] {
                 ui.label(RichText::new(h).size(11.5).strong().color(palette::CYAN));
             }
             ui.end_row();
@@ -351,7 +453,10 @@ fn draw_progression_comparison_table(
                     // 无有效击杀样本：全部显示「—」，既不参与均值，也不参与 PB 判定
                     ui.label(RichText::new(name).strong().color(palette::TEXT_PRIMARY));
                     ui.label(RichText::new("—").strong().color(palette::TEXT_MUTED));
-                    ui.label(RichText::new("—（0 击杀局不计入）").color(palette::TEXT_MUTED));
+                    ui.label(
+                        RichText::new(tr(lang, "—（0 击杀局不计入）", "— (0-kill excluded)"))
+                            .color(palette::TEXT_MUTED),
+                    );
                     ui.label(RichText::new("—").color(palette::TEXT_MUTED));
                     ui.label(RichText::new("—").strong().color(palette::TEXT_MUTED));
                     ui.end_row();
@@ -406,12 +511,20 @@ fn draw_progression_comparison_table(
         {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!(
-                    "TTK 有效样本：本局 {}，历史 {}/{} 局；0 击杀局不计入均值与 PB。",
-                    if cur_ttk_ok { "有效" } else { "无（0 击杀）" },
-                    ttk_hist.len(),
-                    history.len()
-                ))
+                RichText::new(match lang {
+                    UiLang::Zh => format!(
+                        "TTK 有效样本：当前 {}，历史 {}/{} 局；0 击杀局不计入均值与 PB。",
+                        if cur_ttk_ok { "有效" } else { "无（0 击杀）" },
+                        ttk_hist.len(),
+                        history.len()
+                    ),
+                    UiLang::En => format!(
+                        "Valid TTK samples: current {}, history {}/{} runs (0-kill runs excluded).",
+                        if cur_ttk_ok { "valid" } else { "none (0 kills)" },
+                        ttk_hist.len(),
+                        history.len()
+                    ),
+                })
                 .size(10.5)
                 .color(palette::TEXT_MUTED),
             );
@@ -429,14 +542,15 @@ fn draw_progression_chart(
     unit: &str,
     current_idx: Option<usize>,
     sessions: &[&SessionSummaryEntry],
+    lang: UiLang,
 ) -> Option<usize> {
     let width = ui.available_width().max(240.0);
     let height = 185.0;
     let (response, painter) = ui.allocate_painter(Vec2::new(width, height), Sense::click());
     let rect = response.rect;
 
-    painter.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(14, 18, 26));
-    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0, palette::BORDER));
+    painter.rect_filled(rect, Rounding::same(10.0), palette::BG_CANVAS);
+    painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, palette::BORDER));
 
     let plot = Rect::from_min_max(
         Pos2::new(rect.min.x + 48.0, rect.min.y + 14.0),
@@ -505,6 +619,30 @@ fn draw_progression_chart(
                 painter.circle_stroke(p, 7.5, Stroke::new(1.8, palette::GOLD));
             }
         }
+    }
+
+    // 均值虚线参考线（Aimlabs 品红风格）
+    let mean_a = series_a.iter().sum::<f32>() / (series_a.len() as f32).max(1.0);
+    let mean_y = map_pt(0, mean_a).y;
+    draw_dashed_line(
+        &painter,
+        Pos2::new(plot.min.x, mean_y),
+        Pos2::new(plot.max.x, mean_y),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(244, 82, 196, 115)),
+        5.0,
+        4.0,
+    );
+
+    // 曲线 A 下方柔和面积填充
+    let area_a = Color32::from_rgba_unmultiplied(color_a.r(), color_a.g(), color_a.b(), 26);
+    for i in 0..series_a.len().saturating_sub(1) {
+        let p0 = map_pt(i, series_a[i]);
+        let p1 = map_pt(i + 1, series_a[i + 1]);
+        painter.add(Shape::convex_polygon(
+            vec![p0, p1, Pos2::new(p1.x, plot.max.y), Pos2::new(p0.x, plot.max.y)],
+            area_a,
+            Stroke::NONE,
+        ));
     }
 
     // 绘制曲线 A
@@ -581,14 +719,20 @@ fn draw_progression_chart(
             ui.label(if ttk_sample_valid(s.avg_ttk_ms, s.kills_total) {
                 format!("Avg TTK: {:.1} ms", s.avg_ttk_ms)
             } else {
-                "Avg TTK: —（0 击杀无样本）".to_string()
+                tr(lang, "Avg TTK: —（0 击杀无样本）", "Avg TTK: — (0 kills)").to_string()
             });
-            ui.label(format!(
-                "一步到位: {:.1}%  |  过冲: {:.1}%",
-                s.on_target_initial_pct, s.overshoot_pct
-            ));
+            ui.label(match lang {
+                UiLang::Zh => format!(
+                    "一步到位: {:.1}%  |  过冲: {:.1}%",
+                    s.on_target_initial_pct, s.overshoot_pct
+                ),
+                UiLang::En => format!(
+                    "On-Target: {:.1}%  |  Overshoot: {:.1}%",
+                    s.on_target_initial_pct, s.overshoot_pct
+                ),
+            });
             ui.label(
-                RichText::new("点击切换查看该对局")
+                RichText::new(tr(lang, "点击切换查看该对局", "Click to open this run"))
                     .size(10.5)
                     .color(palette::CYAN),
             );
