@@ -16,10 +16,11 @@ use eframe::egui::{
 
 use crate::gui::coach_panel::AiCoachPanel;
 use crate::gui::data::{
-    format_timestamp_short, has_shot_events, is_beam_batched_session, is_beam_tick_session,
-    is_continuous_beam_tracking, is_legacy_beam_false_kill_sample, kpi_metric_mode, matches_query,
-    opening_baseline_compensation, scan_sessions_recursive_one_level, ttk_sample_valid,
-    KpiMetricMode, SessionSummaryEntry,
+    collect_available_dates, format_timestamp_short, has_shot_events, is_beam_batched_session,
+    is_beam_tick_session, is_continuous_beam_tracking, is_legacy_beam_false_kill_sample,
+    kpi_metric_mode, matches_session_filters, opening_baseline_compensation,
+    scan_sessions_recursive_one_level, ttk_sample_valid, KpiMetricMode, ScenarioCategory,
+    SessionSummaryEntry,
 };
 use crate::gui::tabs::{
     ActiveTabId, HeatmapTab, MechanicsFatigueTab, Polar8WayTab, ProgressionTab,
@@ -106,6 +107,10 @@ pub struct KovaaksCoachApp {
 
     sessions: Vec<SessionSummaryEntry>,
     search_query: String,
+    /// 按日期筛选（`None` = 全部日期，`Some("YYYY-MM-DD")` = 仅显示该日对局）
+    selected_date_filter: Option<String>,
+    /// 按项目类型筛选（`None` = 全部类型，`Some(cat)` = 跟枪 / 静态 / 目标选择 / 其他）
+    selected_category_filter: Option<ScenarioCategory>,
     selected_session_path: Option<PathBuf>,
     last_seen_exported_path: Option<PathBuf>,
 
@@ -137,6 +142,8 @@ impl KovaaksCoachApp {
             sessions_dir,
             sessions: Vec::new(),
             search_query: String::new(),
+            selected_date_filter: None,
+            selected_category_filter: None,
             selected_session_path: None,
             last_seen_exported_path: None,
             current_report: None,
@@ -170,6 +177,11 @@ impl KovaaksCoachApp {
                 .then_with(|| b.modified_epoch_secs.cmp(&a.modified_epoch_secs))
                 .then_with(|| b.file_name.cmp(&a.file_name))
         });
+        if let Some(ref selected_day) = self.selected_date_filter {
+            if !entries.iter().any(|e| &e.date_day == selected_day) {
+                self.selected_date_filter = None;
+            }
+        }
         self.sessions = entries;
     }
 
@@ -446,7 +458,7 @@ impl KovaaksCoachApp {
 
                 // 场景搜索过滤框
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("筛选:").size(12.0).color(palette::TEXT_SECONDARY));
+                    ui.label(RichText::new("搜索:").size(12.0).color(palette::TEXT_SECONDARY));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
                             .hint_text("输入场景名 / 日期 / 文件名...")
@@ -457,32 +469,169 @@ impl KovaaksCoachApp {
                     }
                 });
 
+                ui.add_space(6.0);
+
+                // 按日期筛选下拉框（按日期降序展示各日局数）
+                let available_dates = collect_available_dates(&self.sessions);
+                let selected_date_text = match self.selected_date_filter.as_deref() {
+                    Some(day) => {
+                        let cnt = available_dates
+                            .iter()
+                            .find(|(d, _)| d == day)
+                            .map(|(_, c)| *c)
+                            .unwrap_or(0);
+                        format!("{} ({}局)", day, cnt)
+                    }
+                    None => format!("全部日期 ({}局)", self.sessions.len()),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("日期:").size(12.0).color(palette::TEXT_SECONDARY));
+                    egui::ComboBox::from_id_source("sidebar_date_filter")
+                        .selected_text(selected_date_text)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.selected_date_filter,
+                                None,
+                                format!("全部日期 ({}局)", self.sessions.len()),
+                            );
+                            for (day, count) in &available_dates {
+                                ui.selectable_value(
+                                    &mut self.selected_date_filter,
+                                    Some(day.clone()),
+                                    format!("{} ({}局)", day, count),
+                                );
+                            }
+                        });
+                });
+
+                ui.add_space(6.0);
+
+                // 按项目类型筛选药丸栏（全部 / 跟枪 / 静态 / 目标选择 / 其他）
                 let query_lower = self.search_query.trim().to_lowercase();
+                let selected_date_ref = self.selected_date_filter.as_deref();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    let all_in_date_query = self
+                        .sessions
+                        .iter()
+                        .filter(|s| matches_session_filters(s, &query_lower, selected_date_ref, None))
+                        .count();
+                    let all_active = self.selected_category_filter.is_none();
+                    if render_category_filter_chip(
+                        ui,
+                        &format!("全部 {}", all_in_date_query),
+                        all_active,
+                        palette::CYAN,
+                    )
+                    .clicked()
+                    {
+                        self.selected_category_filter = None;
+                    }
+                    for cat in ScenarioCategory::ALL {
+                        let cat_cnt = self
+                            .sessions
+                            .iter()
+                            .filter(|s| {
+                                matches_session_filters(
+                                    s,
+                                    &query_lower,
+                                    selected_date_ref,
+                                    Some(cat),
+                                )
+                            })
+                            .count();
+                        let active = self.selected_category_filter == Some(cat);
+                        let resp = render_category_filter_chip(
+                            ui,
+                            &format!("{} {}", cat.label(), cat_cnt),
+                            active,
+                            category_accent_color(cat),
+                        )
+                        .on_hover_text(cat.hint());
+                        if resp.clicked() {
+                            self.selected_category_filter = if active { None } else { Some(cat) };
+                        }
+                    }
+                });
+
+                let selected_category = self.selected_category_filter;
                 let filtered_count = self
                     .sessions
                     .iter()
-                    .filter(|s| matches_query(s, &query_lower))
+                    .filter(|s| {
+                        matches_session_filters(
+                            s,
+                            &query_lower,
+                            selected_date_ref,
+                            selected_category,
+                        )
+                    })
                     .count();
+                let has_active_filter = !query_lower.is_empty()
+                    || self.selected_date_filter.is_some()
+                    || self.selected_category_filter.is_some();
 
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "历史对局 ({}/{})",
-                        filtered_count,
-                        self.sessions.len()
-                    ))
-                    .size(11.0)
-                    .color(palette::TEXT_MUTED),
-                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "历史对局 ({}/{})",
+                            filtered_count,
+                            self.sessions.len()
+                        ))
+                        .size(11.0)
+                        .color(palette::TEXT_MUTED),
+                    );
+                    if has_active_filter {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button(
+                                    RichText::new("重置筛选").size(10.5).color(palette::AMBER),
+                                )
+                                .clicked()
+                            {
+                                self.search_query.clear();
+                                self.selected_date_filter = None;
+                                self.selected_category_filter = None;
+                            }
+                        });
+                    }
+                });
                 ui.add_space(6.0);
 
                 // 历史对局卡片列表
+                let selected_date_ref = self.selected_date_filter.as_deref();
+                let selected_category = self.selected_category_filter;
+                let query_lower = self.search_query.trim().to_lowercase();
                 egui::ScrollArea::vertical()
                     .id_source("sidebar_session_list")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if filtered_count == 0 && !self.sessions.is_empty() {
+                            ui.add_space(16.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("当前筛选条件下暂无匹配对局")
+                                        .size(12.0)
+                                        .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("可切换日期 / 项目类型或点击「重置筛选」")
+                                        .size(10.5)
+                                        .color(palette::TEXT_MUTED),
+                                );
+                            });
+                            return;
+                        }
                         for entry in &self.sessions {
-                            if !matches_query(entry, &query_lower) {
+                            if !matches_session_filters(
+                                entry,
+                                &query_lower,
+                                selected_date_ref,
+                                selected_category,
+                            ) {
                                 continue;
                             }
                             let is_selected = self
@@ -521,9 +670,14 @@ impl KovaaksCoachApp {
                                     );
                                     ui.add_space(4.0);
 
-                                    // Score / Acc% / TTK 彩色徽章
+                                    // 项目类型 / Score / Acc% / TTK 彩色徽章
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
+                                        render_mini_pill(
+                                            ui,
+                                            entry.category.label(),
+                                            category_accent_color(entry.category),
+                                        );
                                         render_mini_pill(
                                             ui,
                                             &format!("Score {:.0}", entry.official_score),
@@ -578,7 +732,8 @@ impl KovaaksCoachApp {
                                 .response
                                 .interact(Sense::click())
                                 .on_hover_text(format!(
-                                    "场景 hash: {}\n时间戳: {}\n坐标口径: {}\n文件: {}",
+                                    "项目类型: {}\n场景 hash: {}\n时间戳: {}\n坐标口径: {}\n文件: {}",
+                                    entry.category.label(),
                                     entry.scenario_hash,
                                     entry.timestamp_utc,
                                     entry.coordinate_system,
@@ -601,6 +756,51 @@ impl KovaaksCoachApp {
             self.load_session(&path);
         }
     }
+}
+
+/// 项目类型对应的主题强调色
+fn category_accent_color(cat: ScenarioCategory) -> Color32 {
+    match cat {
+        ScenarioCategory::Tracking => palette::CYAN,
+        ScenarioCategory::Static => palette::GREEN,
+        ScenarioCategory::TargetSwitching => palette::VIOLET,
+        ScenarioCategory::Other => palette::AMBER,
+    }
+}
+
+/// 渲染侧边栏项目类型筛选药丸按钮
+fn render_category_filter_chip(
+    ui: &mut egui::Ui,
+    text: &str,
+    active: bool,
+    accent: Color32,
+) -> egui::Response {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .size(11.0)
+            .strong()
+            .color(if active {
+                Color32::from_rgb(10, 14, 20)
+            } else {
+                accent
+            }),
+    )
+    .fill(if active {
+        accent
+    } else {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 24)
+    })
+    .stroke(Stroke::new(
+        1.0,
+        if active {
+            accent
+        } else {
+            accent.linear_multiply(0.55)
+        },
+    ))
+    .rounding(Rounding::same(5.0))
+    .min_size(Vec2::new(0.0, 22.0));
+    ui.add(btn)
 }
 
 fn render_tab_bar(
@@ -1055,9 +1255,11 @@ fn render_global_kpi_ribbon(ui: &mut egui::Ui, report: &AiCoachSessionReport) {
 mod tests {
     use super::*;
     use crate::gui::data::{
-        has_smoothness_metrics, has_shot_events, history_ttk_values, is_beam_tick_session,
-        is_continuous_beam_tracking, kpi_metric_mode, opening_baseline_compensation,
-        ttk_sample_valid_with_shots, KpiMetricMode,
+        classify_scenario_category, collect_available_dates, extract_date_day, has_shot_events,
+        has_smoothness_metrics, history_ttk_values, is_beam_tick_session,
+        is_continuous_beam_tracking, kpi_metric_mode, matches_session_filters,
+        opening_baseline_compensation, ttk_sample_valid_with_shots, KpiMetricMode,
+        ScenarioCategory,
     };
     use crate::types::ShotEventRecord;
 
@@ -1139,6 +1341,8 @@ mod tests {
             timestamp_utc: String::new(),
             epoch_ms: 0,
             date_label: String::new(),
+            date_day: String::new(),
+            category: ScenarioCategory::Tracking,
             coordinate_system: String::new(),
             is_backfill: false,
             is_synthetic: false,
@@ -1325,5 +1529,203 @@ mod tests {
             kpi_metric_mode(&declared_tracking),
             KpiMetricMode::BeamTracking
         );
+    }
+
+    #[test]
+    fn test_classify_scenario_category_all_four_buckets() {
+        // 1. 跟枪（Tracking）
+        assert_eq!(
+            classify_scenario_category("SmoothBot Perfected Easier", true, true, 12, 5300, 2600.0),
+            ScenarioCategory::Tracking
+        );
+        assert_eq!(
+            classify_scenario_category("VT Controlsphere Viscose Easier", true, true, 0, 5949, 0.0),
+            ScenarioCategory::Tracking
+        );
+        assert_eq!(
+            classify_scenario_category("Whisphere Viscose Easier", true, true, 0, 29730, 0.0),
+            ScenarioCategory::Tracking
+        );
+        assert_eq!(
+            classify_scenario_category("Air Angelic 4 Voltaic", true, true, 0, 4000, 0.0),
+            ScenarioCategory::Tracking
+        );
+
+        // 2. 静态（Static）
+        assert_eq!(
+            classify_scenario_category("1wall 6targets small", false, false, 95, 102, 580.0),
+            ScenarioCategory::Static
+        );
+        assert_eq!(
+            classify_scenario_category("ww5t Voltaic Slightly Larger", false, false, 127, 142, 420.0),
+            ScenarioCategory::Static
+        );
+        assert_eq!(
+            classify_scenario_category("Tile Frenzy", false, false, 93, 95, 310.0),
+            ScenarioCategory::Static
+        );
+        assert_eq!(
+            classify_scenario_category("Tile Frenzy Mini", false, false, 110, 115, 290.0),
+            ScenarioCategory::Static
+        );
+        // 6sphere 固定球不得被误判为跟枪
+        assert_eq!(
+            classify_scenario_category("1w6sphere Extra Small", false, false, 80, 95, 650.0),
+            ScenarioCategory::Static
+        );
+
+        // 3. 目标选择（Target Switching）—— 优先于 Static（StaticSwitchingVox 同时含 static 与 switch）
+        assert_eq!(
+            classify_scenario_category("StaticSwitchingVox", false, true, 108, 3533, 280.0),
+            ScenarioCategory::TargetSwitching
+        );
+        assert_eq!(
+            classify_scenario_category("voxTargetSwitch 30%", false, true, 90, 3200, 320.0),
+            ScenarioCategory::TargetSwitching
+        );
+        assert_eq!(
+            classify_scenario_category("kinTS Voltaic", false, true, 85, 2900, 340.0),
+            ScenarioCategory::TargetSwitching
+        );
+        assert_eq!(
+            classify_scenario_category("Pokeball Frenzy Auto 1w4ts", false, true, 95, 2800, 350.0),
+            ScenarioCategory::TargetSwitching
+        );
+
+        // 4. 其他（动态点射如 Pasu、Bounce、Popcorn 及未知自定义场景）
+        assert_eq!(
+            classify_scenario_category("Pasu Voltaic Reload Easier", true, false, 70, 100, 520.0),
+            ScenarioCategory::Other
+        );
+        assert_eq!(
+            classify_scenario_category("VT Pasu Novice S5", true, false, 90, 120, 480.0),
+            ScenarioCategory::Other
+        );
+        assert_eq!(
+            classify_scenario_category("eth Pasu Micro Easier", false, false, 107, 121, 450.0),
+            ScenarioCategory::Other
+        );
+        assert_eq!(
+            classify_scenario_category("My Custom Warmup", false, false, 10, 12, 900.0),
+            ScenarioCategory::Other
+        );
+
+        // 5. 未知场景名按遥测特征兜底
+        assert_eq!(
+            classify_scenario_category("Unknown Scenario X", true, true, 0, 5000, 0.0),
+            ScenarioCategory::Tracking
+        );
+        assert_eq!(
+            classify_scenario_category("Unknown Scenario Y", false, true, 80, 3000, 310.0),
+            ScenarioCategory::TargetSwitching
+        );
+    }
+
+    #[test]
+    fn test_session_date_and_category_filtering() {
+        let mk = |name: &str, date_label: &str, cat: ScenarioCategory| SessionSummaryEntry {
+            path: PathBuf::from(format!("{}.json", name)),
+            file_name: format!("{}.json", name),
+            scenario_name: name.to_string(),
+            scenario_hash: String::new(),
+            timestamp_utc: String::new(),
+            epoch_ms: 0,
+            date_label: date_label.to_string(),
+            date_day: extract_date_day(date_label),
+            category: cat,
+            coordinate_system: String::new(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            official_score: 0.0,
+            accuracy_pct: 0.0,
+            kills_total: 0,
+            avg_ttk_ms: 0.0,
+            on_target_initial_pct: 0.0,
+            overshoot_pct: 0.0,
+            ldlj: 0.0,
+            path_eff_pct: 0.0,
+            modified_epoch_secs: 0,
+        };
+
+        let sessions = vec![
+            mk("Tile Frenzy", "2026-11-28 07:30", ScenarioCategory::Static),
+            mk(
+                "Whisphere Viscose Easier",
+                "2026-11-28 07:45",
+                ScenarioCategory::Tracking,
+            ),
+            mk(
+                "StaticSwitchingVox",
+                "2026-11-24 14:20",
+                ScenarioCategory::TargetSwitching,
+            ),
+            mk(
+                "VT Pasu Novice S5",
+                "2026-11-24 15:00",
+                ScenarioCategory::Other,
+            ),
+            mk(
+                "1wall 6targets small",
+                "2026-11-22 18:43",
+                ScenarioCategory::Static,
+            ),
+        ];
+
+        // 日期列表按降序聚合
+        let dates = collect_available_dates(&sessions);
+        assert_eq!(
+            dates,
+            vec![
+                ("2026-11-28".to_string(), 2),
+                ("2026-11-24".to_string(), 2),
+                ("2026-11-22".to_string(), 1),
+            ]
+        );
+
+        // 仅按日期筛选
+        let day28: Vec<&str> = sessions
+            .iter()
+            .filter(|s| matches_session_filters(s, "", Some("2026-11-28"), None))
+            .map(|s| s.scenario_name.as_str())
+            .collect();
+        assert_eq!(day28, vec!["Tile Frenzy", "Whisphere Viscose Easier"]);
+
+        // 仅按项目类型筛选
+        let static_runs: Vec<&str> = sessions
+            .iter()
+            .filter(|s| matches_session_filters(s, "", None, Some(ScenarioCategory::Static)))
+            .map(|s| s.scenario_name.as_str())
+            .collect();
+        assert_eq!(static_runs, vec!["Tile Frenzy", "1wall 6targets small"]);
+
+        // 日期 + 项目类型 + 关键词组合筛选
+        let combo: Vec<&str> = sessions
+            .iter()
+            .filter(|s| {
+                matches_session_filters(
+                    s,
+                    "vox",
+                    Some("2026-11-24"),
+                    Some(ScenarioCategory::TargetSwitching),
+                )
+            })
+            .map(|s| s.scenario_name.as_str())
+            .collect();
+        assert_eq!(combo, vec!["StaticSwitchingVox"]);
+
+        // 不匹配组合返回空
+        assert!(sessions
+            .iter()
+            .filter(|s| {
+                matches_session_filters(
+                    s,
+                    "",
+                    Some("2026-11-22"),
+                    Some(ScenarioCategory::Tracking),
+                )
+            })
+            .count()
+            == 0);
     }
 }

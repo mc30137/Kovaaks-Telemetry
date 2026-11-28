@@ -4,6 +4,7 @@
 
 #![allow(float_literal_f32_fallback)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -11,6 +12,214 @@ use std::time::SystemTime;
 use serde::Deserialize;
 
 use crate::types::AiCoachSessionReport;
+
+// ============================================================================
+// 历史对局项目类型分类（跟枪 / 静态 / 目标选择 / 其他）
+// ============================================================================
+
+/// 历史对局项目类型分类（用于左侧历史记录筛选与卡片徽章）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScenarioCategory {
+    /// 跟枪：持续跟靶、控球、反应式跟枪（SmoothBot、Whisphere、Controlsphere、Air 等）
+    Tracking,
+    /// 静态：固定靶点击与经典静态甩枪（1wall、ww5t、Tile Frenzy 等）
+    Static,
+    /// 目标选择：快速转火与多目标切靶（StaticSwitching、Pokeball、*TS 等）
+    TargetSwitching,
+    /// 其他：动态点射（Pasu、Bounce、Popcorn 等）及其他未归类场景
+    Other,
+}
+
+impl ScenarioCategory {
+    /// 界面展示顺序
+    pub const ALL: [ScenarioCategory; 4] = [
+        ScenarioCategory::Tracking,
+        ScenarioCategory::Static,
+        ScenarioCategory::TargetSwitching,
+        ScenarioCategory::Other,
+    ];
+
+    /// 中文短标签
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tracking => "跟枪",
+            Self::Static => "静态",
+            Self::TargetSwitching => "目标选择",
+            Self::Other => "其他",
+        }
+    }
+
+    /// 悬停提示说明
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Tracking => "持续跟靶 / 控球 / 反应跟枪（如 SmoothBot、Whisphere、Controlsphere、Air）",
+            Self::Static => "固定靶点击 / 静态甩枪（如 1wall、ww5t、Tile Frenzy）",
+            Self::TargetSwitching => "多目标转火 / 快速切靶（如 StaticSwitching、Pokeball、*TS）",
+            Self::Other => "动态点射（如 Pasu、Bounce、Popcorn）及其他场景",
+        }
+    }
+}
+
+/// 检查原始场景名中是否存在独立的 ASCII 单词（不区分大小写，避免子串误匹配）
+fn has_ascii_word_ci(name: &str, word: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok.eq_ignore_ascii_case(word))
+}
+
+/// 检查原始场景名中是否包含以大写 `TS` 结尾的转火缩写词（如 `voxTS`、`kinTS`、`BounceTS`、`TS`）
+fn has_uppercase_ts_token(name: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok.len() >= 2 && tok.ends_with("TS"))
+}
+
+/// 结合场景名称与轻量遥测信号将对局归类为「跟枪 / 静态 / 目标选择 / 其他」。
+///
+/// 判定优先级：
+/// 1. 目标选择关键词优先于静态（例如 `StaticSwitchingVox` 同时含 `static` 与 `switch`，归入目标选择）；
+/// 2. 跟枪关键词（精确匹配 `smoothsphere` / `whisphere` / `controlsphere` 等，避免误伤 `6sphere` 等静态球）；
+/// 3. 动态点射显式护栏（`pasu` / `bounce` / `popcorn` / `floating` / `skyclick` / `arcshot`）归入「其他」，
+///    防止含短时跟靶段的动态点射被遥测兜底误判为跟枪；
+/// 4. 静态关键词（`1wall` / `ww5t` / `tile frenzy` / `static` / `6sphere` 等）归入「静态」；
+/// 5. 未知名称按遥测特征兜底：高频多杀短 TTK 归入目标选择，0 击杀高开火或光束持续跟靶归入跟枪，其余归入「其他」。
+pub fn classify_scenario_category(
+    scenario_name: &str,
+    tracking_applicable: bool,
+    is_beam_tracking_session: bool,
+    kills_total: u32,
+    max_shots_fired: u32,
+    avg_ttk_ms: f32,
+) -> ScenarioCategory {
+    let sc = scenario_name.trim().to_lowercase();
+
+    // 1. 目标选择（Target Switching）
+    const SWITCHING_KW: &[&str] = &[
+        "switch",
+        "pokeball",
+        "kints",
+        "voxts",
+        "patts",
+        "devts",
+        "psalmts",
+        "beants",
+        "waldts",
+        "waldost",
+        "controlts",
+        "dotts",
+        "driftts",
+        "eddiets",
+        "flyts",
+        "evats",
+        "smoothts",
+        "bouncets",
+    ];
+    if SWITCHING_KW.iter().any(|kw| sc.contains(kw)) || has_uppercase_ts_token(scenario_name) {
+        return ScenarioCategory::TargetSwitching;
+    }
+
+    // 2. 跟枪（Tracking）
+    const TRACKING_KW: &[&str] = &[
+        "smoothsphere",
+        "whisphere",
+        "controlsphere",
+        "smoothbot",
+        "b180t",
+        "track",
+        "leapstrafes",
+        "preciseorb",
+        "pgti",
+        "reactive",
+        "center",
+        "cloverrawcontrol",
+        "rawcontrol",
+        "raw control",
+        "ground plaza",
+        "plaza",
+        "aether",
+        "frogtagon",
+        "strafe",
+        "cata ic",
+        "close fast",
+        "close long",
+        "thin aiming",
+        "vertical long",
+    ];
+    if TRACKING_KW.iter().any(|kw| sc.contains(kw))
+        || has_ascii_word_ci(scenario_name, "air")
+        || has_ascii_word_ci(scenario_name, "pgt")
+        || has_ascii_word_ci(scenario_name, "csu")
+    {
+        return ScenarioCategory::Tracking;
+    }
+
+    // 3. 显式动态点射护栏：归入「其他」，避免被后续静态/遥测兜底误分类
+    const DYNAMIC_OTHER_KW: &[&str] = &[
+        "pasu", "bounce", "popcorn", "floating", "skyclick", "arcshot", "b180",
+    ];
+    if DYNAMIC_OTHER_KW.iter().any(|kw| sc.contains(kw)) {
+        return ScenarioCategory::Other;
+    }
+
+    // 4. 静态（Static Clicking）
+    const STATIC_KW: &[&str] = &[
+        "1wall",
+        "1w4t",
+        "1w5t",
+        "1w6t",
+        "1w2t",
+        "1w3t",
+        "ww3t",
+        "ww4t",
+        "ww5t",
+        "ww6t",
+        "wide wall",
+        "widewall",
+        "tile frenzy",
+        "tilefrenzy",
+        "static",
+        "6sphere",
+        "5sphere",
+        "4sphere",
+        "3sphere",
+        "gridshot",
+        "microshot",
+        "sixshot",
+        "multishot",
+        "clusters",
+        "pressure aiming",
+        "reflex",
+    ];
+    if STATIC_KW.iter().any(|kw| sc.contains(kw)) {
+        return ScenarioCategory::Static;
+    }
+
+    // 5. 未知场景名按遥测信号兜底
+    if (is_beam_tracking_session || max_shots_fired >= 300)
+        && kills_total >= 15
+        && avg_ttk_ms > 0.0
+        && avg_ttk_ms < 750.0
+    {
+        return ScenarioCategory::TargetSwitching;
+    }
+    if (kills_total == 0 && max_shots_fired > 80)
+        || (tracking_applicable && is_beam_tracking_session)
+    {
+        return ScenarioCategory::Tracking;
+    }
+
+    ScenarioCategory::Other
+}
+
+/// 从规范化日期时间标签（`"YYYY-MM-DD HH:MM"`）中提取 `"YYYY-MM-DD"` 日期键
+pub(crate) fn extract_date_day(date_label: &str) -> String {
+    let trimmed = date_label.trim();
+    if trimmed.len() >= 10 {
+        let bytes = trimmed.as_bytes();
+        if bytes[4] == b'-' && bytes[7] == b'-' {
+            return trimmed[0..10].to_string();
+        }
+    }
+    String::new()
+}
 
 // ============================================================================
 // 轻量级历史对局元数据预解析结构体（避免扫描列表时全量解析 shot_events）
@@ -25,6 +234,8 @@ pub(crate) struct SessionSummaryEntry {
     pub(crate) timestamp_utc: String,
     pub(crate) epoch_ms: u64,
     pub(crate) date_label: String,
+    pub(crate) date_day: String,
+    pub(crate) category: ScenarioCategory,
     pub(crate) coordinate_system: String,
     pub(crate) is_backfill: bool,
     pub(crate) is_synthetic: bool,
@@ -45,6 +256,10 @@ struct LightReportHeader {
     session_meta: LightSessionMeta,
     overall_summary: LightOverallSummary,
     #[serde(default)]
+    is_beam_tracking_session: bool,
+    #[serde(default)]
+    tracking_analysis: Option<LightTrackingAnalysis>,
+    #[serde(default)]
     accuracy_heatmap: Option<LightAccuracyHeatmap>,
     #[serde(default)]
     flick_kinetics: Option<LightFlickKinetics>,
@@ -52,6 +267,12 @@ struct LightReportHeader {
     smoothness_and_mechanics: Option<LightSmoothness>,
     #[serde(default)]
     target_switching: Option<LightTargetSwitching>,
+}
+
+#[derive(Deserialize)]
+struct LightTrackingAnalysis {
+    #[serde(default)]
+    applicable: bool,
 }
 
 #[derive(Deserialize)]
@@ -391,6 +612,20 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         (0, 0.0)
     };
 
+    let tracking_applicable = hdr
+        .tracking_analysis
+        .map(|tr| tr.applicable)
+        .unwrap_or(false);
+    let date_day = extract_date_day(&date_label);
+    let category = classify_scenario_category(
+        &hdr.session_meta.scenario_name,
+        tracking_applicable,
+        hdr.is_beam_tracking_session,
+        kills_total,
+        max_shots_fired,
+        avg_ttk_ms,
+    );
+
     Some(SessionSummaryEntry {
         path: path.to_path_buf(),
         file_name,
@@ -399,6 +634,8 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         timestamp_utc: hdr.session_meta.timestamp_utc,
         epoch_ms,
         date_label,
+        date_day,
+        category,
         coordinate_system,
         is_backfill,
         is_synthetic,
@@ -422,6 +659,38 @@ pub(crate) fn matches_query(entry: &SessionSummaryEntry, query_lower: &str) -> b
     entry.scenario_name.to_lowercase().contains(query_lower)
         || entry.file_name.to_lowercase().contains(query_lower)
         || entry.date_label.to_lowercase().contains(query_lower)
+        || entry.category.label().contains(query_lower)
+}
+
+/// 收集所有历史对局中出现过的日期及对应局数，按日期降序排列（最新日期在前）
+pub(crate) fn collect_available_dates(sessions: &[SessionSummaryEntry]) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for s in sessions {
+        if !s.date_day.is_empty() {
+            *counts.entry(s.date_day.clone()).or_insert(0) += 1;
+        }
+    }
+    counts.into_iter().rev().collect()
+}
+
+/// 组合校验关键词、日期与项目类型筛选条件
+pub(crate) fn matches_session_filters(
+    entry: &SessionSummaryEntry,
+    query_lower: &str,
+    selected_date: Option<&str>,
+    selected_category: Option<ScenarioCategory>,
+) -> bool {
+    if let Some(date) = selected_date {
+        if entry.date_day != date {
+            return false;
+        }
+    }
+    if let Some(cat) = selected_category {
+        if entry.category != cat {
+            return false;
+        }
+    }
+    matches_query(entry, query_lower)
 }
 
 pub(crate) fn format_timestamp_short(ts: &str) -> String {
