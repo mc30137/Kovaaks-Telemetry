@@ -502,6 +502,9 @@ pub fn analyze_session(
         intra_run_fatigue_segments,
         shot_events,
         is_beam_tracking_session,
+        // 回放侧车由守护进程导出阶段（`src/main.rs::save_session_report_json`）回填，
+        // 纯解算函数不持有磁盘路径。
+        replay_file: None,
     }
 }
 

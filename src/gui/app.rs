@@ -1,4 +1,4 @@
-//! 主应用壳层：共享采集状态、历史对局侧边栏、场景元信息栏与 7-Tab 调度（`src/gui/app.rs`）。
+//! 主应用壳层：共享采集状态、历史对局侧边栏、场景元信息栏与 8-Tab 调度（`src/gui/app.rs`）。
 //!
 //! 自任务包 F 起，本文件只保留 `KovaaksCoachApp` 外壳与全局布局；具体 Tab 绘制见
 //! `src/gui/tabs/`，公共绘图组件见 `src/gui/widgets.rs`，历史数据解析见 `src/gui/data.rs`。
@@ -34,6 +34,8 @@ use crate::gui::local_insights::FocusYAxisHint;
 use crate::gui::pages::{
     render_overview_page, render_rating_page, OverviewUiState, PageNavActions,
 };
+use crate::gui::replay_math::ReplaySequence;
+use crate::gui::replay_panel::ReplayTab;
 use crate::gui::settings::{
     ai_coach_dir_for_save_dir, build_steam_launch_option, effective_daily_goal_runs,
     inspect_ai_coach_workspace, load_app_settings, open_folder_in_explorer,
@@ -51,7 +53,7 @@ use crate::gui::widgets::{
     render_empty_state, render_error_banner, render_kpi_card, render_mini_pill,
     render_section_card, render_segmented_pill_bar, truncate_str,
 };
-use crate::types::{AiCoachSessionReport, SensitivityMeta};
+use crate::types::{AiCoachSessionReport, SensitivityMeta, SessionReplayData};
 
 // 任务包 F 契约：`src/gui/mod.rs` 的既有公开导出路径保持为 `app::*` 不变，
 // 因此对已迁移至 `data` 子模块的公开函数在此重新导出。
@@ -123,6 +125,12 @@ pub struct TabSharedContext<'a> {
     pub(crate) is_aggregated_view: bool,
     /// 聚合视图下合并的局数（单局模式下为 1）
     pub(crate) aggregated_run_count: usize,
+    /// 当前单局已重建的回放序列（聚合视图或旧会话为 `None`）
+    pub(crate) replay: Option<&'a ReplaySequence>,
+    /// 回放侧车加载失败原因（仅在 `replay == None` 且有侧车但解析失败时非空）
+    pub(crate) replay_error: Option<&'a str>,
+    /// 标签页内请求切换界面语言（由壳层统一写回设置并持久化）
+    pub(crate) requested_lang: &'a mut Option<UiLang>,
 }
 
 /// 遥测分析标签页统一接口
@@ -147,7 +155,7 @@ enum PrimaryNavPage {
     Overview,
     /// 应用内能力评分（六维雷达图、分项评分、手部紧张度 0–100 + 10 段走势）
     Rating,
-    /// 历史记录（保持原样：左侧历史对局边栏 + 右侧 7-Tab 原始 3D 遥测看板）
+    /// 历史记录（保持原样：左侧历史对局边栏 + 右侧 8-Tab 原始 3D 遥测看板，含双模回放）
     History,
     /// 软件设置（数据保存路径、`AI Coach` Agent 工作区初始化、启动方式与硬件档案）
     Settings,
@@ -205,6 +213,10 @@ pub struct KovaaksCoachApp {
 
     current_report: Option<AiCoachSessionReport>,
     load_error: Option<String>,
+    /// 当前单局经 `.replay.json` 重建的回放序列（无侧车 / 聚合视图时为 `None`）
+    current_replay: Option<ReplaySequence>,
+    /// 回放侧车读取或解析失败原因（`None` 表示未失败）
+    replay_error: Option<String>,
 
     active_tab: ActiveTabId,
     selected_shot_id: Option<u32>,
@@ -216,6 +228,7 @@ pub struct KovaaksCoachApp {
     tab_timeline: TimelineInspectorTab,
     tab_progression: ProgressionTab,
     tab_coach: AiCoachPanel,
+    tab_replay: ReplayTab,
 }
 
 fn infer_data_root_and_save_dir(
@@ -256,6 +269,67 @@ fn infer_data_root_and_save_dir(
     });
 
     (data_root, default_save_dir)
+}
+
+/// 按主报告的 `replay_file`（相对同目录文件名）读取并重建回放序列。
+///
+/// 返回 `(序列, 错误说明)`：
+/// - `(None, None)`：本局没有侧车（旧会话 / 录制关闭 / 聚合视图），属于正常情况；
+/// - `(None, Some(_))`：侧车存在但读取、解析失败或帧数不足，供面板显示具体原因；
+/// - `(Some(_), None)`：加载成功。
+pub(crate) fn load_replay_sidecar(
+    session_path: &Path,
+    report: &AiCoachSessionReport,
+    lang: UiLang,
+) -> (Option<ReplaySequence>, Option<String>) {
+    let Some(file_name) = report.replay_file.as_deref() else {
+        return (None, None);
+    };
+    let dir = session_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let sidecar = dir.join(file_name);
+    let raw = match fs::read_to_string(&sidecar) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                None,
+                Some(format!(
+                    "{} ({}): {}",
+                    tr(lang, "回放侧车读取失败", "Replay sidecar read failed"),
+                    sidecar.display(),
+                    err
+                )),
+            )
+        }
+    };
+    match serde_json::from_str::<SessionReplayData>(&raw) {
+        Ok(data) => {
+            let seq = ReplaySequence::build(&data);
+            if !seq.is_playable() {
+                return (
+                    None,
+                    Some(tr(
+                        lang,
+                        "回放侧车帧数不足 2 帧，无法绘制",
+                        "Replay sidecar has fewer than 2 frames",
+                    )
+                    .to_string()),
+                );
+            }
+            (Some(seq), None)
+        }
+        Err(err) => (
+            None,
+            Some(format!(
+                "{} ({}): {}",
+                tr(lang, "回放侧车 JSON 解析失败", "Replay sidecar JSON parse failed"),
+                sidecar.display(),
+                err
+            )),
+        ),
+    }
 }
 
 impl KovaaksCoachApp {
@@ -394,6 +468,8 @@ impl KovaaksCoachApp {
             last_seen_exported_path: None,
             current_report: None,
             load_error: None,
+            current_replay: None,
+            replay_error: None,
             active_tab: ActiveTabId::Heatmap,
             selected_shot_id: None,
             tab_heatmap: HeatmapTab::default(),
@@ -403,6 +479,7 @@ impl KovaaksCoachApp {
             tab_timeline: TimelineInspectorTab::default(),
             tab_progression: ProgressionTab::default(),
             tab_coach,
+            tab_replay: ReplayTab::new(),
         };
 
         app.refresh_sessions();
@@ -753,9 +830,15 @@ impl KovaaksCoachApp {
                     }
                     self.current_report = Some(report);
                     self.load_error = None;
+                    // 任务包 G：按主报告的 `replay_file` 相对路径读取同目录回放侧车
+                    let (replay, replay_err) = self.read_replay_sidecar(path);
+                    self.current_replay = replay;
+                    self.replay_error = replay_err;
                 }
                 Err(err) => {
                     self.current_report = None;
+                    self.current_replay = None;
+                    self.replay_error = None;
                     self.load_error = Some(format!(
                         "{} ({}): {}",
                         tr(self.lang, "JSON 解析失败", "JSON parse failed"),
@@ -766,6 +849,8 @@ impl KovaaksCoachApp {
             },
             Err(err) => {
                 self.current_report = None;
+                self.current_replay = None;
+                self.replay_error = None;
                 self.load_error = Some(format!(
                     "{} ({}): {}",
                     tr(self.lang, "文件读取失败", "File read failed"),
@@ -774,6 +859,20 @@ impl KovaaksCoachApp {
                 ));
             }
         }
+    }
+
+    /// 读取当前对局的回放侧车并重建为可查询序列。
+    ///
+    /// 主报告 `replay_file` 为 `None`（旧会话 / 录制关闭）时返回 `(None, None)`，
+    /// 面板只显示「本局无回放」说明，不会把缺失当成错误。
+    fn read_replay_sidecar(
+        &self,
+        session_path: &Path,
+    ) -> (Option<ReplaySequence>, Option<String>) {
+        let Some(report) = self.current_report.as_ref() else {
+            return (None, None);
+        };
+        load_replay_sidecar(session_path, report, self.lang)
     }
 
     /// 为指定练习项目初始化默认的自定义起止日期（取该场景最早与最新日期）
@@ -1123,8 +1222,8 @@ impl eframe::App for KovaaksCoachApp {
                         render_global_kpi_ribbon(ui, report, lang, active_agg);
                         ui.add_space(10.0);
 
-                        // 7 大功能标签栏（支持中英文瞬时切换）
-                        let tab_titles: [(ActiveTabId, &str); 7] = [
+                        // 8 大功能标签栏（支持中英文瞬时切换）
+                        let tab_titles: [(ActiveTabId, &str); 8] = [
                             (ActiveTabId::Heatmap, tr(lang, "热力图 & 空间", "Heatmap & Spatial")),
                             (ActiveTabId::Polar8Way, tr(lang, "八方向雷达", "8-Way Polar")),
                             (
@@ -1141,11 +1240,13 @@ impl eframe::App for KovaaksCoachApp {
                             ),
                             (ActiveTabId::Progression, tr(lang, "历史进化", "Progression")),
                             (ActiveTabId::AiCoachBrief, tr(lang, "AI 教练", "AI Coach")),
+                            (ActiveTabId::Replay, tr(lang, "双模回放", "Dual Replay")),
                         ];
                         render_tab_bar(ui, &mut self.active_tab, &tab_titles);
                         ui.add_space(10.0);
 
                         // 标签页主体
+                        let mut requested_lang: Option<UiLang> = None;
                         let mut ctx_state = TabSharedContext {
                             selected_shot_id: &mut self.selected_shot_id,
                             requested_tab: &mut requested_tab,
@@ -1155,33 +1256,52 @@ impl eframe::App for KovaaksCoachApp {
                             lang,
                             is_aggregated_view: active_agg.is_some(),
                             aggregated_run_count: agg_run_count,
+                            replay: self.current_replay.as_ref(),
+                            replay_error: self.replay_error.as_deref(),
+                            requested_lang: &mut requested_lang,
                         };
 
-                        egui::ScrollArea::vertical()
-                            .id_source("main_tab_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| match self.active_tab {
-                                ActiveTabId::Heatmap => self.tab_heatmap.ui(ui, report, &mut ctx_state),
-                                ActiveTabId::Polar8Way => self.tab_polar.ui(ui, report, &mut ctx_state),
-                                ActiveTabId::ReactionFitts => {
-                                    self.tab_reaction.ui(ui, report, &mut ctx_state)
-                                }
-                                ActiveTabId::MechanicsFatigue => {
-                                    self.tab_mechanics.ui(ui, report, &mut ctx_state)
-                                }
-                                ActiveTabId::TimelineInspector => {
-                                    self.tab_timeline.ui(ui, report, &mut ctx_state)
-                                }
-                                ActiveTabId::Progression => {
-                                    self.tab_progression.ui(ui, report, &mut ctx_state)
-                                }
-                                ActiveTabId::AiCoachBrief => self.tab_coach.ui(
-                                    ui,
-                                    &report.session_meta.scenario_name,
-                                    &self.sessions_dir,
-                                    lang,
-                                ),
-                            });
+                        // 回放页需要独占整块可用高度（内部再用面板切分工具栏/画布/时间轴），
+                        // 因此绕开外层 `ScrollArea`；其余标签页保持原有可滚动布局。
+                        if self.active_tab == ActiveTabId::Replay {
+                            self.tab_replay.ui(ui, report, &mut ctx_state);
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_source("main_tab_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| match self.active_tab {
+                                    ActiveTabId::Heatmap => self.tab_heatmap.ui(ui, report, &mut ctx_state),
+                                    ActiveTabId::Polar8Way => self.tab_polar.ui(ui, report, &mut ctx_state),
+                                    ActiveTabId::ReactionFitts => {
+                                        self.tab_reaction.ui(ui, report, &mut ctx_state)
+                                    }
+                                    ActiveTabId::MechanicsFatigue => {
+                                        self.tab_mechanics.ui(ui, report, &mut ctx_state)
+                                    }
+                                    ActiveTabId::TimelineInspector => {
+                                        self.tab_timeline.ui(ui, report, &mut ctx_state)
+                                    }
+                                    ActiveTabId::Progression => {
+                                        self.tab_progression.ui(ui, report, &mut ctx_state)
+                                    }
+                                    ActiveTabId::AiCoachBrief => self.tab_coach.ui(
+                                        ui,
+                                        &report.session_meta.scenario_name,
+                                        &self.sessions_dir,
+                                        lang,
+                                    ),
+                                    // 回放页已在上面独立渲染
+                                    ActiveTabId::Replay => {}
+                                });
+                        }
+
+                        // 面板内语言胶囊请求：统一写回并持久化
+                        if let Some(new_lang) = requested_lang {
+                            if new_lang != self.lang {
+                                self.lang = new_lang;
+                                self.persist_lang_setting();
+                            }
+                        }
                     });
             }
         }
@@ -4253,5 +4373,83 @@ mod tests {
         assert_eq!(ScenarioTimeScope::CurrentRun.label_i18n(UiLang::En), "Current Run");
         assert_eq!(ScenarioTimeScope::CustomDateRange.label_i18n(UiLang::En), "Custom");
         assert_eq!(ShotFilter::HitsOnly.label_i18n(UiLang::En), "Hits");
+    }
+
+    /// 侧车相对路径解析、缺失报错与「无侧车」三态必须稳定（GUI 回放加载链路的硬约束）。
+    #[test]
+    fn test_load_replay_sidecar_resolves_relative_file() {
+        use crate::types::{BotSnapshot, WorldFrameSnapshot};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kovaaks_replay_link_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+
+        let mut frames = Vec::new();
+        for i in 0..12u32 {
+            let mut bots = [BotSnapshot::default(); 16];
+            bots[0] = BotSnapshot {
+                actor_id: 1,
+                pos: [1200.0, 0.0, 90.0],
+                vel: [0.0; 3],
+                radius: 40.0,
+                half_height: 40.0,
+                health: 100.0,
+                max_health: 100.0,
+            };
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: i as f64 * 2.0,
+                cam_pos: [0.0, 0.0, 100.0],
+                cam_rot: [0.0, 90.0, 0.0],
+                cam_fov: 103.0,
+                mouse_dx: 0,
+                mouse_dy: 0,
+                lmb_pressed: false,
+                shots_fired_total: 0,
+                shots_hit_total: 0,
+                damage_total: 0.0,
+                active_bots_count: 1,
+                bots,
+            });
+        }
+
+        let (sidecar_json, _) =
+            crate::replay_recorder::build_replay_json(&frames, "ReplayLink", 0, false)
+                .expect("应生成侧车 JSON");
+
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = "ReplayLink".to_string();
+        report.replay_file = Some("ReplayLink_1.replay.json".to_string());
+
+        let main_path = dir.join("ReplayLink_1.json");
+        std::fs::write(&main_path, serde_json::to_string(&report).unwrap()).expect("写主报告");
+        std::fs::write(dir.join("ReplayLink_1.replay.json"), &sidecar_json).expect("写侧车");
+
+        let (seq, err) = load_replay_sidecar(&main_path, &report, UiLang::Zh);
+        let seq = seq.expect("应加载回放序列");
+        assert!(err.is_none(), "{err:?}");
+        assert!(seq.is_playable());
+        assert_eq!(seq.scenario_name, "ReplayLink");
+        assert!(seq.frames.len() >= 2);
+
+        // 侧车被删除 → 明确报错、不 panic
+        std::fs::remove_file(dir.join("ReplayLink_1.replay.json")).unwrap();
+        let (seq2, err2) = load_replay_sidecar(&main_path, &report, UiLang::Zh);
+        assert!(seq2.is_none());
+        assert!(err2.is_some(), "侧车缺失应给出可读错误");
+
+        // 主报告没有 replay_file → 正常「无回放」，不报错
+        report.replay_file = None;
+        let (seq3, err3) = load_replay_sidecar(&main_path, &report, UiLang::Zh);
+        assert!(seq3.is_none());
+        assert!(err3.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

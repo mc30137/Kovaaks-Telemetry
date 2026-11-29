@@ -4,6 +4,7 @@ pub mod exporter;
 pub mod gui;
 pub mod math;
 pub mod process;
+pub mod replay_recorder;
 pub mod types;
 
 pub use exporter::ai_coach_schema::analyze_session;

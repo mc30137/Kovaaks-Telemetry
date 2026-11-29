@@ -2,9 +2,9 @@
 
 use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, QpcClock};
 use kovaaks_telemetry::collector::perf_watcher::{
-    detect_kovaaks_game_dir, format_epoch_ms_iso8601, insert_round_sorted, perf_end_epoch_ms,
-    pick_frames_for_perf, prune_expired_rounds, select_round_index_for_perf, span_shots,
-    split_frames_at_reset, stash_matches_perf, CompletedRoundFrames, CounterDropGuard,
+    detect_kovaaks_game_dir, format_epoch_ms_iso8601, insert_round_sorted, parse_iso8601_epoch_ms,
+    perf_end_epoch_ms, pick_frames_for_perf, prune_expired_rounds, select_round_index_for_perf,
+    span_shots, split_frames_at_reset, stash_matches_perf, CompletedRoundFrames, CounterDropGuard,
     CounterDropOutcome, PerfWatcher,
 };
 use kovaaks_telemetry::collector::raw_input::{spawn_raw_input_thread, RawInputAccumulator};
@@ -15,6 +15,7 @@ use kovaaks_telemetry::gui::{launch_gui, AppSharedState, CollectorStatus};
 use kovaaks_telemetry::process::attach::ProcessHandle;
 use kovaaks_telemetry::process::scanner::scan_ue4_globals;
 use kovaaks_telemetry::process::ue4_reflection::{OffsetRegistry, Ue4Reflector};
+use kovaaks_telemetry::replay_recorder::build_replay_json;
 use kovaaks_telemetry::types::{OfficialPerfSummary, SensitivityMeta};
 use std::collections::VecDeque;
 use std::fs;
@@ -233,6 +234,7 @@ fn save_session_report_json(
     frames: &[kovaaks_telemetry::types::WorldFrameSnapshot],
     perf: Option<&OfficialPerfSummary>,
     sensitivity_meta: Option<&SensitivityMeta>,
+    record_replay: bool,
 ) -> Option<PathBuf> {
     let t0 = Instant::now();
     let mut report = analyze_session(frames, perf);
@@ -240,7 +242,6 @@ fn save_session_report_json(
     if let Some(sens) = sensitivity_meta {
         report.session_meta.sensitivity = Some(sens.clone());
     }
-    let json_str = serde_json::to_string(&report).ok()?;
 
     let now_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -253,14 +254,54 @@ fn save_session_report_json(
     let _ = fs::create_dir_all(&dir);
 
     let scen = sanitize_filename(&report.session_meta.scenario_name);
-    let file_name = format!("{}_{}.json", scen, now_epoch);
-    let out_path = dir.join(file_name);
+    let file_stem = format!("{}_{}", scen, now_epoch);
+    let out_path = dir.join(format!("{}.json", file_stem));
+    let replay_name = format!("{}.replay.json", file_stem);
+
+    // 任务包 G：回放侧车与主报告同目录、同 stem；主报告只存相对文件名，保持 <50 KB 与
+    // `schema_version = "1.0.0"` 兼容（旧消费端忽略未知字段）。
+    let replay_payload: Option<(String, usize)> = if record_replay {
+        let start_utc_ms = parse_iso8601_epoch_ms(&report.session_meta.timestamp_utc)
+            .map(|v| v as i64)
+            .unwrap_or_else(|| {
+                (now_epoch as i64)
+                    .saturating_sub((report.session_meta.duration_sec * 1000.0) as i64)
+            });
+        build_replay_json(
+            frames,
+            &report.session_meta.scenario_name,
+            start_utc_ms,
+            report.is_beam_tracking_session,
+        )
+    } else {
+        None
+    };
+    if replay_payload.is_some() {
+        report.replay_file = Some(replay_name.clone());
+    }
+
+    let json_str = serde_json::to_string(&report).ok()?;
     fs::write(&out_path, &json_str).ok()?;
 
+    let mut replay_size_kb = 0.0;
+    if let Some((replay_json, replay_bytes)) = replay_payload {
+        let replay_path = dir.join(&replay_name);
+        if fs::write(&replay_path, &replay_json).is_ok() {
+            replay_size_kb = replay_bytes as f64 / 1024.0;
+        } else {
+            // 侧车落盘失败时摘掉引用，避免主报告指向不存在的文件
+            report.replay_file = None;
+            if let Ok(fallback_json) = serde_json::to_string(&report) {
+                let _ = fs::write(&out_path, fallback_json);
+            }
+        }
+    }
+
     println!(
-        "[Exporter] Saved {} ({:.1} KB) in {:.2} ms",
+        "[Exporter] Saved {} ({:.1} KB, replay {:.1} KB) in {:.2} ms",
         out_path.display(),
         json_str.len() as f64 / 1024.0,
+        replay_size_kb,
         t0.elapsed().as_secs_f64() * 1000.0
     );
     Some(out_path)
@@ -811,6 +852,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                     &frames,
                                     Some(&perf_summary),
                                     sens_meta.as_ref(),
+                                    true,
                                 ) {
                                     reconcile_log(
                                         &data_root,
@@ -955,7 +997,9 @@ fn run_live_capture_and_export_test(data_root: &Path, seconds: f64) {
     };
 
     let live_sessions_dir = data_root.join("output").join("sessions");
-    if let Some(path) = save_session_report_json(&live_sessions_dir, &frames, Some(&perf), None) {
+    if let Some(path) =
+        save_session_report_json(&live_sessions_dir, &frames, Some(&perf), None, false)
+    {
         println!(
             "[OK] Live session exported to: {}\n  Frames: {}, Avg Tick Read: {:.2} μs, Avg Jitter: {:.4} ms",
             path.display(),

@@ -292,19 +292,60 @@ cargo test --test synthetic_replay_test
 - 产物：`target/release/kovaaks-telemetry.exe` 约 16.26 MB。
 - **本机配置与临时产物已入 `.gitignore`**：`telemetry_settings.json`（含本机 DPI/灵敏度/目录）、`.workbuddy/`（Agent 记忆）、`Gemini-UI-上传包/`（临时上传包）。真实会话 `output/sessions/**` 仍按 1.6 要求尽快提交归档。
 
+### 2.10 任务包 G：2D/3D 双模轻量化遥测回放（2026-11-29，分支 `feat/task-g-dual-mode-replay`）
+
+> 本 worktree 基线 `baf1076` 尚无灵敏度实验室章节，故本节暂用 §2.10 编号，把 §2.9 留给并行 `feat/sens-lab-v1.2` 分支；合并时只需确认先后顺序，不涉及代码冲突。
+> 规格书原文：`task_g_kovaaks_dual_mode_replay_spec.md`（工作区外，不随仓库分发）。
+
+#### 2.10.1 侧车文件与数据契约（`src/types.rs`）
+- 每局在会话 JSON 同目录、同 stem 生成 `*.replay.json`，`replay_version = "1.0.0"`（`REPLAY_SCHEMA_VERSION`）。
+- `SessionReplayData`：`replay_version / scenario_name / session_start_utc_ms / duration_ms / base_interval_ms(=8) / cam_origin_cm / cam_keys / target_catalog / frames / events`。
+- `ReplayFrameTuple` 首字段是**相对上一帧的毫秒增量 `dt_ms: u16`**（不是绝对时间），绝对时间必须整数累加还原；`alive_uids` 为空数组表示沿用上一帧存活集合；目标位置 = `target_catalog.anchor_pos_cm` + 本帧 `moved_deltas`；相机位置取「不晚于当前帧的最后一个 `cam_keys`」（分段常量）。
+- 主报告只追加 `#[serde(default, skip_serializing_if = "Option::is_none")] replay_file: Option<String>`，写的是**相对文件名**；主报告体积与 `<50KB` 口径不变，`ac_brief.py` 等旧消费端忽略未知字段。
+
+#### 2.10.2 构建路径：导出期确定性抽取，**不是**采样期双写（`src/replay_recorder.rs`）
+- 规格书 §4.1 建议在 500Hz 采样循环内双写 `ReplayRecorder` —— **明确不采用**：主循环帧窗要过「计数器重置切分 → stash → `.perf` 时间窗配对 → ring 合并/回填 → 时长切片 → 时间戳归零」六阶段，双写会形成第二套切分逻辑，stash 回填或切片边界一旦不同就与主报告错位（任务包 H 同源 P0）。改为对**最终导出帧窗**做一次性抽取：125Hz 抽取 + 角度 0.01° 量化 + 厘米量化 + 锚点增量 + 相机稀疏关键帧，回放帧与 `analyze_session` 输入严格一一对应，且为纯函数可单测。
+- 规格书 §4.2 的 `take_matching_stash`（结束时间 ±5s）**已由任务包 H** 的 `select_round_index_for_perf` 覆盖（时间窗 + 开火数亲和度 + 过期淘汰 + 未采用候选回填），**不再引入第二套匹配器**，回放直接复用 `.perf` 选中的最终帧窗。
+- `duration_ms` 由 `dt_ms` 累加得出（不再取原始末帧时间），保证时间轴长度与帧序列严格一致；125Hz 抽取的尾部截尾 ≤7ms，对 `.perf` ±50ms 验收口径无影响。
+- 实测体积：60s 移动单靶 **259.1 KB / 7500 帧 / 119 事件**，60s 六静态靶 **140.0 KB / 7500 帧 / 0 事件**，均低于 280KB 上限。
+- 事件流复用 `detect_and_project_shots` + `detect_kills`：同帧击杀合并为 `event_kind=2`（Kill），光束会话只保留击杀；超过 1200 条时保留全部 Kill、其余等步长抽稀。
+
+#### 2.10.3 GUI 第 8 个标签页（`src/gui/replay_math.rs` + `src/gui/replay_panel.rs`）
+- `ActiveTabId::Replay = 7`，标题栏 8 项（`双模回放 / Dual Replay`）；回放页**绕开** `main_tab_scroll`，直接 `TopBottomPanel::top(工具栏 56px) + TopBottomPanel::bottom(时间轴 68px) + CentralPanel(画布)`，否则 `ui.available_height()` 会被滚动区压成 0。
+- 工具栏：`3D 第一人称 / 2D 靶面微距`、播放暂停、`0.25× / 0.5× / 1.0×`、尾迹 `150/300/500ms`（单按钮循环）、`FOV 90°/103°/120°`（单按钮循环）、语言胶囊（`tr(lang, 中文, English)` 顺序，中文在前）。
+- 3D 第一人称：天球纬线/经线、球/胶囊/盒投影、主目标呼吸环、世界锚定的彗星尾迹（≥120°/s 蓝 `#38BDF8`、≥25°/s 黄 `#FACC15`、其余绿 `#34D399`）、事件闪光（Hit 绿圆环 / Miss 品红叉 / Kill 金色菱形）。
+- 2D 靶面微距：画布高度对应 6×radius、靶框（球/胶囊/盒）、环形 1R 刻度、`(du,dv)` 轨迹与事件落点。
+- 时间轴：Kill 金色刻度贴顶、Miss 品红圆点贴底、Hit 细刻度居中；拖动/点击 scrubber 定位；「上一处/下一处空枪」跳转到 `t−350ms` 并强制 `0.25×`，「上一次/下一次击杀」跳转到 `t−350ms`。
+- 数学层不变量：`lerp_angle_deg(179,-179,0.5) == ±180`；`project_world_to_screen` 对 `depth <= 10cm`（相机背后）返回 `None`；`camera_basis_ue4` 三轴正交；`project_ray_to_target_plane` 与 `src/math/projection_3d.rs` 的切平面同源（`cos_theta <= 0.1` 拒绝）。
+- 无头冒烟：`egui::Context::default()` 渲染 3D/2D 两模式并断言 `FullOutput.shapes` 非空，防止真实桌面外无法验证时出现 panic。
+
+#### 2.10.4 已知限制
+- **`BotSnapshot` 冻结契约不扩展**：碰撞体形态仅存在于 `memory_sampler.rs` 内部的 `chosen_source` 与 `BotColliderDiagnostic.shape_kind`，且全仓有 12+ 处 `BotSnapshot { … }` 字面量。回放层改用 `infer_collider_kind(radius, half_height)`（`|h−r| <= max(1.5cm, 6%r)` → Sphere，否则 Capsule）。**Box（`kind=2`）的数学与渲染分支已完整实现**，等实机 `CubeBody` 取证后由上游写入真实类型即可，无需再改 GUI。
+- 旧会话（2026-11-28 之前）没有侧车，回放页只显示说明卡，不视为错误；聚合视图同样不提供逐帧回放。
+- 真机 `.perf` ↔ 回放时长 ±50ms、末尾按 R 重开等场景仍待真实游戏手工复核。
+
+#### 2.10.5 门禁基线（2026-11-29 实测，本 worktree）
+- `cargo build --release --bin kovaaks-telemetry`：零警告（50.6s）；`--bin dump-inspector`：零警告（17.4s）；
+- `cargo test`：**`117 passed; 0 failed`**（93 lib 单元 + 2 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 4 `synthetic_replay_test`），新增回放相关 24 项（9 构建器 + 8 数学层 + 6 面板 + 1 侧车加载链路）。
+
 ---
 
 ## 第三部分：后续待办与可选人工验证项
 
-> 第一、二阶段解耦任务包 **A / B / C / D / E / F / F2 / G / H** 与第三阶段概览页改造（2.8）均已交付。目前仅剩需真实游戏 / 真实桌面的手工确认（无阻塞代码开发任务）：
+> 第一、二阶段解耦任务包 **A / B / C / D / E / F / F2 / G / H**、第三阶段概览页改造（2.8）与任务包 G 双模回放（2.10）均已交付。目前仅剩需真实游戏 / 真实桌面的手工确认（无阻塞代码开发任务）：
 
 1. **盒体（`CubeBody`）场景实机取证（手工 `--once`）**：
    - 启动 KovaaK's 并进入方块靶场景，运行 `.\target\release\dump-inspector.exe --once`，确认输出 `ActiveCollider: [CurrentBody(CubeBody)] ... Kind=Box`；打完一局后核对导出 JSON 中 `accuracy_heatmap` 的四角分布。
 2. **真实桌面端到端复核（GUI + 任务包 H 实机配对）**：
-   - 在真实桌面启动 `.\target\release\kovaaks-telemetry.exe`（或由 `recorder.py --launch %command%` 自动拉起），遍历 **4 个一级页面**、历史记录页下的 **7 个 Tab** 与全部历史会话，验证渲染与全局 KPI 横幅口径；
+   - 在真实桌面启动 `.\target\release\kovaaks-telemetry.exe`（或由 `recorder.py --launch %command%` 自动拉起），遍历 **4 个一级页面**、历史记录页下的 **8 个 Tab（含双模回放）** 与全部历史会话，验证渲染与全局 KPI 横幅口径；
    - 概览页专项：切换 `一天 / 一周 / 一个月 / 自定义` 与 `局数 / 时长 / 均分`，确认自定义非法日期标红且不崩；调整每日目标局数后**重启程序**确认 `telemetry_settings.json` 的 `daily_goal_runs` 已沿用；核对日历灰/橙/绿与青色局数徽章在真实数据下的可读性；
    - 故意中途退出一局（产生废局）后再正常完赛一局，查看 `output/telemetry_reconcile.log` 确认新 `帧窗配对` 日志准确命中当回合而不再错位。
-3. **未来扩展约束**：若后续再派发新的并行任务包，沿用第 4.4 节 `git worktree` 隔离协议分配独立目录与文件白名单。
+3. **任务包 G 双模回放实机复核**：
+   - 正常完赛一局，确认同目录生成 `*.replay.json` 且主报告 `replay_file` 指向它；60s 场景侧车体积应落在 150–280KB，主报告仍 `<50KB`；
+   - 打开「双模回放」Tab：3D 视口看天球网格、靶体、彗星尾迹与事件闪光；点 `2D 靶面` 看 6R 视野与 `(du,dv)` 轨迹；
+   - 拖时间轴与「上一处空枪」跳转（应回退 350ms 并自动 0.25×）；中途按 `R` 重开一局后，确认回放时长与 `.perf` 时长误差 ≤50ms、无跨局串帧；
+   - 旧会话（无侧车）打开回放页应显示说明卡而非报错。
+4. **未来扩展约束**：若后续再派发新的并行任务包，沿用第 4.4 节 `git worktree` 隔离协议分配独立目录与文件白名单。
 
 ---
 

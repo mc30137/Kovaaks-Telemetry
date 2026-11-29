@@ -1856,6 +1856,8 @@ pub(crate) fn aggregate_same_scenario_reports(
         intra_run_fatigue_segments,
         shot_events,
         is_beam_tracking_session: is_beam_agg,
+        // 聚合视图由多局合成，不对应任何单局回放侧车
+        replay_file: None,
     };
 
     Some(AggregatedSessionView {
