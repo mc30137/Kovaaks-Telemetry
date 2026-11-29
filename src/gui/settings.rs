@@ -96,6 +96,9 @@ pub struct AppSettings {
     /// 对应 `installed_release_tag` 安装时主程序 exe 的精确字节数，用于校验本地是否已被手动覆盖
     #[serde(default)]
     pub installed_exe_size: u64,
+    /// Digest of the executable extracted from a verified release asset.
+    #[serde(default)]
+    pub installed_exe_sha256: String,
 }
 
 /// 归一化鼠标垫基底类型：`"soft"`（软垫）/ `"hard"`（硬垫）/ `""`（未选择）
@@ -886,6 +889,7 @@ mod tests {
             daily_goal_runs: 30,
             installed_release_tag: "v1.0.1".to_string(),
             installed_exe_size: 17_000_000,
+            installed_exe_sha256: String::new(),
         };
         save_app_settings(&root, &custom).expect("应成功保存配置");
         let loaded = load_app_settings(&root);

@@ -1,14 +1,8 @@
 //! GitHub Release 检查更新与安全一键自更新引擎（`src/gui/updater.rs`）。
 //!
-//! 设计原则：
-//! 1. **零新增第三方依赖**：复用 Windows 10/11 原生内置的 `curl.exe`、`tar.exe` 与 `powershell.exe`，
-//!    不引入 TLS/HTTP crate，保持 `Cargo.toml` / `Cargo.lock` 与精简 GNU 工具链完全兼容。
-//! 2. **免受 GitHub REST API 403 限流影响**：通过 `github.com/<owner>/<repo>/releases/latest` 的
-//!    302 重定向获取最新 Tag，并通过 `releases/expanded_assets/<tag>` 解析真实下载附件，绕开
-//!    `api.github.com` 匿名 IP 每小时 60 次限制。
-//! 3. **小白一键安全覆盖**：下载后校验体积（>= 1MB）与 PE `MZ` 文件头，检测安装目录写权限并
-//!    保存 `installed_release_tag` 至配置；随后通过隐藏 PowerShell 脚本等待当前进程退出并释放互斥锁，
-//!    先备份 `.bak` 再原子替换并自动重启，**绝不触碰** `output/`、`telemetry_settings.json` 或 `AI Coach/`。
+//! 从 GitHub Releases 页面查询版本，安装时从对应标签的 API 响应读取附件 SHA-256。
+//! 将下载内容写入独立的临时目录，验证通过后再解包、校验 PE 并启动替换脚本。
+//! 保存已验证主程序的摘要，以便下次启动时确认安装标签对应的实际文件。
 
 #![allow(float_literal_f32_fallback)]
 
@@ -383,19 +377,14 @@ pub fn select_preferred_release_asset(
 pub fn evaluate_release_status(
     pkg_tag: &str,
     installed_tag: &str,
-    installed_exe_size: u64,
-    local_exe_size: Option<u64>,
+    installed_digest_matches: bool,
     remote_tag: &str,
     preferred_asset: &ReleaseAssetInfo,
     is_zip: bool,
     asset_size_bytes: Option<u64>,
-    remote_exe_size: Option<u64>,
 ) -> UpdateStatus {
     let trimmed_inst = installed_tag.trim();
-    let effective_local = if !trimmed_inst.is_empty()
-        && installed_exe_size > 0
-        && local_exe_size == Some(installed_exe_size)
-    {
+    let effective_local = if !trimmed_inst.is_empty() && installed_digest_matches {
         trimmed_inst.to_string()
     } else {
         pkg_tag.to_string()
@@ -404,14 +393,6 @@ pub fn evaluate_release_status(
     if remote_tag.eq_ignore_ascii_case(&effective_local) {
         return UpdateStatus::UpToDate {
             local_tag: effective_local,
-            remote_tag: remote_tag.to_string(),
-        };
-    }
-
-    // 若独立 exe 文件字节数与 GitHub 远端产物完全一致，无论本地/远端标签书写如何差异都已是最新版，避免重复提示
-    if remote_exe_size.is_some() && remote_exe_size == local_exe_size {
-        return UpdateStatus::UpToDate {
-            local_tag: remote_tag.to_string(),
             remote_tag: remote_tag.to_string(),
         };
     }
@@ -540,7 +521,7 @@ fn perform_check(settings: &AppSettings, lang: UiLang) -> Result<UpdateStatus, S
         )
     })?;
 
-    // 3. 探测主下载文件大小（以及若优先为 zip、同时存在独立 exe 时的 exe 精确大小用于比对）
+    // 仅用于显示所选附件的下载大小。
     let probe_head = |url: &str| -> Option<u64> {
         let out = run_hidden_command(
             curl,
@@ -563,30 +544,22 @@ fn perform_check(settings: &AppSettings, lang: UiLang) -> Result<UpdateStatus, S
     };
 
     let asset_size_bytes = probe_head(&preferred.download_url);
-    let remote_exe_size = if !is_zip {
-        asset_size_bytes
-    } else {
-        assets
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case("kovaaks-telemetry.exe"))
-            .and_then(|a| probe_head(&a.download_url))
-    };
-
-    let local_exe_size = std::env::current_exe()
-        .ok()
-        .and_then(|p| fs::metadata(p).ok())
-        .map(|m| m.len());
+    let installed_digest_matches = !settings.installed_exe_sha256.is_empty()
+        && std::env::current_exe()
+            .ok()
+            .and_then(|path| fs::File::open(path).ok())
+            .is_some_and(|mut file| {
+                verify_asset(&mut file, &settings.installed_exe_sha256).is_ok()
+            });
 
     Ok(evaluate_release_status(
         &current_pkg_version_tag(),
         &settings.installed_release_tag,
-        settings.installed_exe_size,
-        local_exe_size,
+        installed_digest_matches,
         &remote_tag,
         &preferred,
         is_zip,
         asset_size_bytes,
-        remote_exe_size,
     ))
 }
 
@@ -742,6 +715,42 @@ Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
     )
 }
 
+fn release_asset_digest(
+    metadata: &[u8],
+    tag: &str,
+    name: &str,
+    url: &str,
+) -> Result<String, String> {
+    let release: serde_json::Value = serde_json::from_slice(metadata).map_err(|e| e.to_string())?;
+    let digest = release["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| {
+            release["tag_name"] == tag && a["name"] == name && a["browser_download_url"] == url
+        })
+        .and_then(|asset| asset["digest"].as_str())
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    digest
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "缺少对应附件的官方 SHA-256，请前往 Releases 手动验证。".into())
+}
+
+fn file_digest(reader: &mut impl std::io::Read) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    std::io::copy(reader, &mut hash).map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn verify_asset(reader: &mut impl std::io::Read, expected: &str) -> Result<(), String> {
+    if file_digest(reader)? != expected {
+        return Err("SHA-256 校验失败，已取消更新。".into());
+    }
+    Ok(())
+}
+
 fn perform_download_and_schedule_swap(
     data_root: &Path,
     settings: &mut AppSettings,
@@ -774,26 +783,42 @@ fn perform_download_and_schedule_swap(
     let _ = fs::remove_file(&write_probe);
 
     // 1. 准备临时下载目录
-    let clean_tag: String = remote_tag
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let staging_root = std::env::temp_dir().join("KovaaksTelemetryUpdate");
-    let tag_dir = staging_root.join(&clean_tag);
-    if tag_dir.exists() {
-        let _ = fs::remove_dir_all(&tag_dir);
+    let valid_component = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    };
+    if !valid_component(remote_tag)
+        || !valid_component(asset_name)
+        || download_url != format!("{RELEASES_PAGE_URL}/download/{remote_tag}/{asset_name}")
+    {
+        return Err("Invalid release asset URL".into());
     }
-    fs::create_dir_all(&tag_dir)
-        .map_err(|e| format!("创建临时更新目录失败 ({}): {}", tag_dir.display(), e))?;
-
-    let download_file = tag_dir.join(asset_name);
+    let staging = tempfile::Builder::new()
+        .prefix("KovaaksTelemetryUpdate-")
+        .tempdir()
+        .map_err(|e| e.to_string())?;
+    let tag_dir = staging.path();
     let curl = find_curl_exe();
+    let api = format!("https://api.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/tags/{remote_tag}");
+    let metadata = run_hidden_command(
+        curl,
+        &[
+            "-fsS",
+            "--max-time",
+            "20",
+            "-H",
+            "User-Agent: Kovaaks-Telemetry",
+            &api,
+        ],
+    )?;
+    if !metadata.status.success() {
+        return Err("无法获取官方 SHA-256，请前往 Releases 手动验证。".into());
+    }
+    let expected = release_asset_digest(&metadata.stdout, remote_tag, asset_name, download_url)?;
+    let download_file = tag_dir.join(asset_name);
     let dl_str = download_file.to_string_lossy().into_owned();
 
     // 2. 下载 Release 附件
@@ -832,6 +857,11 @@ fn perform_download_and_schedule_swap(
             dl_len
         ));
     }
+
+    verify_asset(
+        &mut fs::File::open(&download_file).map_err(|e| e.to_string())?,
+        &expected,
+    )?;
 
     // 3. 若为 zip 则解压并提取 exe；若为 exe 则直接校验
     let (staged_exe, staged_dump_exe) = if is_zip {
@@ -885,6 +915,8 @@ fn perform_download_and_schedule_swap(
     let new_exe_len = validate_pe_exe(&staged_exe)?;
 
     // 4. 在退出替换前记录目标 Release Tag 与新 exe 字节数，防止重启后重复提示同一版本
+    settings.installed_exe_sha256 =
+        file_digest(&mut fs::File::open(&staged_exe).map_err(|e| e.to_string())?)?;
     settings.installed_release_tag = remote_tag.to_string();
     settings.installed_exe_size = new_exe_len;
     save_app_settings(data_root, settings)?;
@@ -899,7 +931,7 @@ fn perform_download_and_schedule_swap(
         &target_exe,
         staged_dump_exe.as_deref(),
         target_dump_exe.as_deref(),
-        &staging_root,
+        tag_dir,
     );
     let encoded = encode_powershell_utf16le_base64(&script);
 
@@ -919,6 +951,8 @@ fn perform_download_and_schedule_swap(
             ])
             .spawn()
             .map_err(|e| format!("启动后台更新替换脚本失败: {}", e))?;
+        // The launched swap process owns cleanup after this process exits.
+        let _ = staging.keep();
     }
     #[cfg(not(windows))]
     {
@@ -982,6 +1016,26 @@ mod tests {
     }
 
     #[test]
+    fn digest_must_match_the_exact_asset_before_unpacking() {
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let json = serde_json::json!({"tag_name":"v1", "assets":[{"name":"app.zip",
+            "browser_download_url":"url", "digest":format!("sha256:{digest}")}]});
+        let data = serde_json::to_vec(&json).unwrap();
+        assert_eq!(
+            release_asset_digest(&data, "v1", "app.zip", "url").unwrap(),
+            digest
+        );
+        assert!(release_asset_digest(&data, "v2", "app.zip", "url").is_err());
+        assert!(release_asset_digest(&data, "v1", "other.zip", "url").is_err());
+        assert!(
+            release_asset_digest(br#"{"tag_name":"v1","assets":[]}"#, "v1", "app.zip", "url")
+                .is_err()
+        );
+        assert!(verify_asset(&mut &b"abc"[..], digest).is_ok());
+        assert!(verify_asset(&mut &b"abd"[..], digest).is_err());
+    }
+
+    #[test]
     fn test_evaluate_release_status_and_ps_script_encoding() {
         let zip_asset = ReleaseAssetInfo {
             name: "kovaaks-telemetry-windows-x64.zip".to_string(),
@@ -993,31 +1047,27 @@ mod tests {
             evaluate_release_status(
                 "v1.0.0",
                 "",
-                0,
-                Some(17_000_000),
+                false,
                 "v1.0.1",
                 &zip_asset,
                 true,
                 Some(11_000_000),
-                None,
             ),
             UpdateStatus::UpdateAvailable { .. }
         ));
 
-        // 1b. 若手动下载最新版（即使本地未写入 installed_release_tag），exe 字节数完全一致则直接判为最新
+        // 1b. 不同标签不能通过文件大小推断为同一个版本
         assert!(matches!(
             evaluate_release_status(
                 "v1.0.0",
-                "",
-                0,
-                Some(17_053_770),
+                "v1.0.1",
+                false,
                 "v1.0.1",
                 &zip_asset,
                 true,
                 Some(11_340_308),
-                Some(17_053_770),
             ),
-            UpdateStatus::UpToDate { .. }
+            UpdateStatus::UpdateAvailable { .. }
         ));
 
         // 2. 通过一键更新记录的 Tag（即使 Cargo.toml 仍为 1.0.0）：v0.1.3 -> v0.1.4 准确识别新版本，且等于 v0.1.3 时判为最新
@@ -1025,13 +1075,11 @@ mod tests {
             evaluate_release_status(
                 "v1.0.0",
                 "v0.1.3",
-                17_053_770,
-                Some(17_053_770),
+                true,
                 "v0.1.3",
                 &zip_asset,
                 true,
                 Some(11_340_308),
-                None,
             ),
             UpdateStatus::UpToDate { .. }
         ));
@@ -1039,13 +1087,11 @@ mod tests {
             evaluate_release_status(
                 "v1.0.0",
                 "v0.1.3",
-                17_053_770,
-                Some(17_053_770),
+                true,
                 "v0.1.4",
                 &zip_asset,
                 true,
                 Some(11_400_000),
-                None,
             ),
             UpdateStatus::UpdateAvailable { .. }
         ));
@@ -1055,13 +1101,11 @@ mod tests {
             evaluate_release_status(
                 "v1.0.0",
                 "",
-                0,
-                Some(17_100_000),
+                false,
                 "v0.1.3",
                 &zip_asset,
                 true,
                 Some(11_340_308),
-                Some(17_000_000),
             ),
             UpdateStatus::RemoteOlderNote { .. }
         ));
