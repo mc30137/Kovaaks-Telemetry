@@ -33,6 +33,9 @@ Copy-Item (Join-Path $repoRoot "target\release\dump-inspector.exe") $pkgDir
 if (Test-Path (Join-Path $repoRoot "README.md")) {
     Copy-Item (Join-Path $repoRoot "README.md") $pkgDir
 }
+if (Test-Path (Join-Path $repoRoot "UPDATE_GUIDE.md")) {
+    Copy-Item (Join-Path $repoRoot "UPDATE_GUIDE.md") $pkgDir
+}
 if (Test-Path (Join-Path $repoRoot "LICENSE")) {
     Copy-Item (Join-Path $repoRoot "LICENSE") $pkgDir
 }

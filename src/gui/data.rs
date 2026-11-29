@@ -778,15 +778,69 @@ pub(crate) fn collect_available_dates(sessions: &[SessionSummaryEntry]) -> Vec<(
     counts.into_iter().rev().collect()
 }
 
-/// 组合校验关键词、日期与项目类型筛选条件
-pub(crate) fn matches_session_filters(
+/// 生成单局可比较的最近度键 `(epoch_ms, date_label, modified_epoch_secs)`。
+///
+/// 单元测试构造条目时可能只填 `date_label` 而将 `epoch_ms` 留 `0`，此时自动解析
+/// `timestamp_utc` 或 `date_label` 兜底，确保最近打过的项目排序稳定可靠。
+fn session_recency_key(s: &SessionSummaryEntry) -> (u64, String, u64) {
+    let eff_ms = if s.epoch_ms > 0 {
+        s.epoch_ms
+    } else {
+        parse_timestamp_utc_to_epoch_ms(&s.timestamp_utc)
+            .or_else(|| parse_timestamp_utc_to_epoch_ms(&s.date_label))
+            .unwrap_or(0)
+    };
+    (eff_ms, s.date_label.clone(), s.modified_epoch_secs)
+}
+
+/// 按“每个项目最近一局的游玩时间”降序收集可选项目列表（`("项目名", 局数)`）。
+///
+/// 最新打过的项目排在索引 0（最上方），最近打过的项目整体靠前，同时间按名称升序兜底。
+pub(crate) fn collect_available_scenarios_by_recency(
+    sessions: &[SessionSummaryEntry],
+) -> Vec<(String, usize)> {
+    let mut grouped: std::collections::HashMap<String, (usize, (u64, String, u64))> =
+        std::collections::HashMap::new();
+    for s in sessions {
+        let name = s.scenario_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let recency = session_recency_key(s);
+        let entry = grouped
+            .entry(name.to_string())
+            .or_insert_with(|| (0, recency.clone()));
+        entry.0 += 1;
+        if recency > entry.1 {
+            entry.1 = recency;
+        }
+    }
+    let mut items: Vec<(String, usize, (u64, String, u64))> = grouped
+        .into_iter()
+        .map(|(name, (cnt, recency))| (name, cnt, recency))
+        .collect();
+    items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    items
+        .into_iter()
+        .map(|(name, cnt, _)| (name, cnt))
+        .collect()
+}
+
+/// 组合校验关键词、日期、具体项目名与项目类型筛选条件
+pub(crate) fn matches_session_filters_with_scenario(
     entry: &SessionSummaryEntry,
     query_lower: &str,
     selected_date: Option<&str>,
+    selected_scenario: Option<&str>,
     selected_category: Option<ScenarioCategory>,
 ) -> bool {
     if let Some(date) = selected_date {
         if entry.date_day != date {
+            return false;
+        }
+    }
+    if let Some(scen) = selected_scenario {
+        if entry.scenario_name.trim() != scen.trim() {
             return false;
         }
     }
@@ -796,6 +850,22 @@ pub(crate) fn matches_session_filters(
         }
     }
     matches_query(entry, query_lower)
+}
+
+/// 组合校验关键词、日期与项目类型筛选条件
+pub(crate) fn matches_session_filters(
+    entry: &SessionSummaryEntry,
+    query_lower: &str,
+    selected_date: Option<&str>,
+    selected_category: Option<ScenarioCategory>,
+) -> bool {
+    matches_session_filters_with_scenario(
+        entry,
+        query_lower,
+        selected_date,
+        None,
+        selected_category,
+    )
 }
 
 pub(crate) fn format_timestamp_short(ts: &str) -> String {

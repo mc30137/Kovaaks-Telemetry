@@ -17,26 +17,29 @@ use eframe::egui::{
 use crate::collector::perf_watcher::detect_kovaaks_game_dir;
 use crate::collector::sensitivity::{
     compute_cm_per_360, detect_kovaaks_sensitivity, normalize_sens_scale, scale_display_name,
-    DetectedKovaaksSens,
+    DetectedKovaaksSens, SensScale,
 };
 use crate::gui::coach_export::{CoachExportModal, CoachOverlayAction};
 use crate::gui::coach_panel::AiCoachPanel;
 use crate::gui::data::{
-    collect_available_dates, filter_same_scenario_entries, format_timestamp_short,
-    has_shot_events, is_beam_batched_session, is_beam_tick_session, is_continuous_beam_tracking,
-    is_legacy_beam_false_kill_sample, kpi_metric_mode, load_and_aggregate_same_scenario,
-    matches_session_filters, normalize_scenario_key, opening_baseline_compensation,
-    scan_sessions_recursive_one_level, ttk_sample_valid, AggregatedSessionView, KpiMetricMode,
-    ScenarioCategory, ScenarioTimeScope, SessionSummaryEntry,
+    collect_available_dates, collect_available_scenarios_by_recency, filter_same_scenario_entries,
+    format_timestamp_short, has_shot_events, is_beam_batched_session, is_beam_tick_session,
+    is_continuous_beam_tracking, is_legacy_beam_false_kill_sample, kpi_metric_mode,
+    load_and_aggregate_same_scenario, matches_session_filters_with_scenario,
+    normalize_scenario_key, opening_baseline_compensation, scan_sessions_recursive_one_level,
+    ttk_sample_valid, AggregatedSessionView, KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
+    SessionSummaryEntry,
 };
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::local_insights::FocusYAxisHint;
 use crate::gui::pages::{
     render_overview_page, render_rating_page, OverviewUiState, PageNavActions,
 };
+use crate::gui::sens_lab::{render_sens_lab_page, SensLabState};
 use crate::gui::settings::{
     ai_coach_dir_for_save_dir, build_steam_launch_option, effective_daily_goal_runs,
-    inspect_ai_coach_workspace, load_app_settings, open_folder_in_explorer,
+    format_mouse_summary, format_mousepad_summary, inspect_ai_coach_workspace, load_app_settings,
+    normalize_mousepad_glide, normalize_mousepad_surface, open_folder_in_explorer,
     query_windows_autostart_enabled, resolve_data_save_dir, resolve_effective_sensitivity_meta,
     save_app_settings, scaffold_ai_coach_workspace, sessions_dir_for_save_dir,
     set_windows_autostart, spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach,
@@ -47,6 +50,10 @@ use crate::gui::tabs::{
     ReactionFittsTab, TimelineInspectorTab,
 };
 use crate::gui::theme::{configure_visuals_and_fonts, palette};
+use crate::gui::updater::{
+    current_pkg_version_tag, open_releases_page_in_browser, AppUpdater, UpdateStatus,
+    RELEASES_PAGE_URL,
+};
 use crate::gui::widgets::{
     render_empty_state, render_error_banner, render_kpi_card, render_mini_pill,
     render_section_card, render_segmented_pill_bar, truncate_str,
@@ -147,6 +154,8 @@ enum PrimaryNavPage {
     Overview,
     /// 应用内能力评分（六维雷达图、分项评分、手部紧张度 0–100 + 10 段走势）
     Rating,
+    /// 灵敏度实验室（交错式 5 档测试向导、物理 cm/360° 拟合曲线与纯客观 AI 裁判包导出）
+    SensLab,
     /// 历史记录（保持原样：左侧历史对局边栏 + 右侧 7-Tab 原始 3D 遥测看板）
     History,
     /// 软件设置（数据保存路径、`AI Coach` Agent 工作区初始化、启动方式与硬件档案）
@@ -169,7 +178,10 @@ pub struct KovaaksCoachApp {
     sens_scale_input: String,
     grip_style_input: String,
     mouse_model_input: String,
-    mousepad_input: String,
+    mouse_weight_input: String,
+    mousepad_surface_input: String,
+    mousepad_glide_input: String,
+    hw_autosave_notice: Option<String>,
     detected_sens: Option<DetectedKovaaksSens>,
     cached_sensitivity_meta: Option<SensitivityMeta>,
     auto_start_enabled: bool,
@@ -179,7 +191,9 @@ pub struct KovaaksCoachApp {
     html_export_feedback: Option<(bool, String, Option<PathBuf>)>,
     pending_shot_jump: Option<(u32, FocusYAxisHint)>,
     overview_state: OverviewUiState,
+    sens_lab_state: SensLabState,
     coach_export_modal: CoachExportModal,
+    updater: AppUpdater,
     folder_picker_result: FolderPickerSlot,
     folder_picker_busy: bool,
     settings_feedback: Option<(bool, String)>,
@@ -198,6 +212,8 @@ pub struct KovaaksCoachApp {
     search_query: String,
     /// 按日期筛选（`None` = 全部日期，`Some("YYYY-MM-DD")` = 仅显示该日对局）
     selected_date_filter: Option<String>,
+    /// 按练习项目筛选（`None` = 全部项目，`Some(name)` = 仅显示该项目对局，按最近游玩倒序排列）
+    selected_scenario_filter: Option<String>,
     /// 按项目类型筛选（`None` = 全部类型，`Some(cat)` = 跟枪 / 静态 / 目标选择 / 其他）
     selected_category_filter: Option<ScenarioCategory>,
     selected_session_path: Option<PathBuf>,
@@ -307,6 +323,8 @@ impl KovaaksCoachApp {
             resolve_effective_sensitivity_meta(&settings, detected_sens.as_ref());
         let dpi_input = if settings.mouse_dpi > 0 {
             settings.mouse_dpi.to_string()
+        } else if let Some(k_dpi) = detected_sens.as_ref().and_then(|d| d.dpi) {
+            k_dpi.to_string()
         } else {
             "800".to_string()
         };
@@ -330,7 +348,21 @@ impl KovaaksCoachApp {
             settings.grip_style.clone()
         };
         let mouse_model_input = settings.mouse_model.clone();
-        let mousepad_input = settings.mousepad_type.clone();
+        let mouse_weight_input = if settings.mouse_weight_g > 0 {
+            settings.mouse_weight_g.to_string()
+        } else {
+            String::new()
+        };
+        let mousepad_surface_input =
+            normalize_mousepad_surface(&settings.mousepad_surface).to_string();
+        let mousepad_glide_input = {
+            let norm = normalize_mousepad_glide(&settings.mousepad_type);
+            if !norm.is_empty() {
+                norm.to_string()
+            } else {
+                settings.mousepad_type.clone()
+            }
+        };
         let auto_start_enabled = std::env::current_exe()
             .ok()
             .map(|exe| query_windows_autostart_enabled(&exe))
@@ -364,7 +396,10 @@ impl KovaaksCoachApp {
             sens_scale_input,
             grip_style_input,
             mouse_model_input,
-            mousepad_input,
+            mouse_weight_input,
+            mousepad_surface_input,
+            mousepad_glide_input,
+            hw_autosave_notice: None,
             detected_sens,
             cached_sensitivity_meta,
             auto_start_enabled,
@@ -376,7 +411,9 @@ impl KovaaksCoachApp {
                 daily_goal: initial_daily_goal,
                 ..OverviewUiState::default()
             },
+            sens_lab_state: SensLabState::default(),
             coach_export_modal,
+            updater: AppUpdater::default(),
             folder_picker_result: Arc::new(Mutex::new(None)),
             folder_picker_busy: false,
             settings_feedback: None,
@@ -389,6 +426,7 @@ impl KovaaksCoachApp {
             sessions: Vec::new(),
             search_query: String::new(),
             selected_date_filter: None,
+            selected_scenario_filter: None,
             selected_category_filter: None,
             selected_session_path: None,
             last_seen_exported_path: None,
@@ -466,6 +504,7 @@ impl KovaaksCoachApp {
         self.aggregated_view = None;
         self.aggregated_cache_key = None;
         self.selected_date_filter = None;
+        self.selected_scenario_filter = None;
         self.selected_category_filter = None;
 
         self.refresh_sessions();
@@ -548,25 +587,39 @@ impl KovaaksCoachApp {
             self.sens_scale_input = d.sens_scale.clone();
             self.settings.horizontal_sens = 0.0;
             self.settings.sens_scale = d.sens_scale.clone();
+            if let Some(k_dpi) = d.dpi.filter(|&v| (100..=32000).contains(&v)) {
+                self.dpi_input = k_dpi.to_string();
+                self.settings.mouse_dpi = k_dpi;
+            }
             let _ = save_app_settings(&self.data_root, &self.settings);
             self.cached_sensitivity_meta =
                 resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
+            if let Some(ref meta) = self.cached_sensitivity_meta {
+                self.sens_lab_state.apply_live_sensitivity(meta);
+            }
             if let Ok(mut g) = self.shared_state.lock() {
                 g.sensitivity_meta = self.cached_sensitivity_meta.clone();
             }
+            let extra = self
+                .cached_sensitivity_meta
+                .as_ref()
+                .map(|m| format!(" · {} DPI · {:.2} cm/360°", m.dpi, m.cm_per_360))
+                .unwrap_or_default();
             self.settings_feedback = Some((
                 false,
                 match self.lang {
                     UiLang::Zh => format!(
-                        "已自动读取 KovaaK's 灵敏度：{:.4}（{}，来自 {}）",
+                        "已自动读取 KovaaK's 灵敏度：{:.4}（{}{}，来自 {}）",
                         d.horizontal_sens,
                         scale_display_name(&d.sens_scale),
+                        extra,
                         d.source_path.display()
                     ),
                     UiLang::En => format!(
-                        "Detected KovaaK's sens: {:.4} ({}) from {}",
+                        "Detected KovaaK's sens: {:.4} ({}{}) from {}",
                         d.horizontal_sens,
                         scale_display_name(&d.sens_scale),
+                        extra,
                         d.source_path.display()
                     ),
                 },
@@ -576,11 +629,72 @@ impl KovaaksCoachApp {
                 true,
                 tr(
                     self.lang,
-                    "未找到 KovaaK's 本地 weaponsettings.ini，请确认游戏目录或手动填写。",
-                    "Could not find weaponsettings.ini; verify game dir or enter manually.",
+                    "未找到 KovaaK's 本地 PrimaryUserSettings.json / weaponsettings.ini，请确认游戏目录或手动填写。",
+                    "Could not find PrimaryUserSettings.json or weaponsettings.ini; verify game dir or enter manually.",
                 )
                 .to_string(),
             ));
+        }
+    }
+
+    /// 静默自动持久化硬件与灵敏度设置（每次有效修改即时写入 `telemetry_settings.json`，无需手动再点保存）。
+    /// 当仅改动 DPI/外设而未手动改灵敏度文本时，保持 `horizontal_sens == 0.0` 以继续自动跟踪 KovaaK's 配置。
+    fn auto_save_hardware_settings(&mut self, sens_edited: bool) {
+        if let Ok(parsed_dpi) = self.dpi_input.trim().parse::<u32>() {
+            if (100..=32000).contains(&parsed_dpi) {
+                self.settings.mouse_dpi = parsed_dpi;
+            }
+        }
+        if sens_edited {
+            let parsed_sens = self
+                .sens_input
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            self.settings.horizontal_sens = parsed_sens;
+        }
+        self.settings.sens_scale = normalize_sens_scale(&self.sens_scale_input).to_string();
+        self.settings.grip_style = self.grip_style_input.clone();
+        self.settings.mouse_model = self.mouse_model_input.trim().to_string();
+        if self.mouse_weight_input.trim().is_empty() {
+            self.settings.mouse_weight_g = 0;
+        } else if let Ok(w) = self.mouse_weight_input.trim().parse::<u16>() {
+            if (10..=500).contains(&w) {
+                self.settings.mouse_weight_g = w;
+            }
+        }
+        self.settings.mousepad_surface =
+            normalize_mousepad_surface(&self.mousepad_surface_input).to_string();
+        self.settings.mousepad_type = {
+            let norm = normalize_mousepad_glide(&self.mousepad_glide_input);
+            if !norm.is_empty() {
+                norm.to_string()
+            } else {
+                self.mousepad_glide_input.trim().to_string()
+            }
+        };
+
+        if save_app_settings(&self.data_root, &self.settings).is_ok() {
+            self.cached_sensitivity_meta =
+                resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
+            if let Some(ref meta) = self.cached_sensitivity_meta {
+                self.sens_lab_state.apply_live_sensitivity(meta);
+            }
+            if let Ok(mut g) = self.shared_state.lock() {
+                g.sensitivity_meta = self.cached_sensitivity_meta.clone();
+            }
+            if ai_coach_dir_for_save_dir(&self.data_save_dir).is_dir() {
+                let _ = sync_hardware_profile_to_ai_coach(
+                    &self.data_save_dir,
+                    &self.settings,
+                    self.detected_sens.as_ref(),
+                );
+            }
+            self.hw_autosave_notice = Some(
+                tr(self.lang, "✓ 已自动保存", "✓ Auto-saved").to_string(),
+            );
         }
     }
 
@@ -600,7 +714,23 @@ impl KovaaksCoachApp {
         self.settings.sens_scale = normalize_sens_scale(&self.sens_scale_input).to_string();
         self.settings.grip_style = self.grip_style_input.clone();
         self.settings.mouse_model = self.mouse_model_input.trim().to_string();
-        self.settings.mousepad_type = self.mousepad_input.trim().to_string();
+        self.settings.mouse_weight_g = self
+            .mouse_weight_input
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|w| (10..=500).contains(w))
+            .unwrap_or(0);
+        self.settings.mousepad_surface =
+            normalize_mousepad_surface(&self.mousepad_surface_input).to_string();
+        self.settings.mousepad_type = {
+            let norm = normalize_mousepad_glide(&self.mousepad_glide_input);
+            if !norm.is_empty() {
+                norm.to_string()
+            } else {
+                self.mousepad_glide_input.trim().to_string()
+            }
+        };
 
         if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
             self.settings_feedback = Some((true, err));
@@ -608,9 +738,15 @@ impl KovaaksCoachApp {
         }
         self.cached_sensitivity_meta =
             resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
+        if let Some(ref meta) = self.cached_sensitivity_meta {
+            self.sens_lab_state.apply_live_sensitivity(meta);
+        }
         if let Ok(mut g) = self.shared_state.lock() {
             g.sensitivity_meta = self.cached_sensitivity_meta.clone();
         }
+        self.hw_autosave_notice = Some(
+            tr(self.lang, "✓ 已保存并同步", "✓ Saved & Synced").to_string(),
+        );
         match sync_hardware_profile_to_ai_coach(
             &self.data_save_dir,
             &self.settings,
@@ -713,6 +849,14 @@ impl KovaaksCoachApp {
         if let Some(ref selected_day) = self.selected_date_filter {
             if !entries.iter().any(|e| &e.date_day == selected_day) {
                 self.selected_date_filter = None;
+            }
+        }
+        if let Some(ref selected_scen) = self.selected_scenario_filter {
+            if !entries
+                .iter()
+                .any(|e| e.scenario_name.trim() == selected_scen.trim())
+            {
+                self.selected_scenario_filter = None;
             }
         }
         self.sessions = entries;
@@ -946,6 +1090,18 @@ impl eframe::App for KovaaksCoachApp {
             return;
         }
 
+        // 轮询 GitHub 自动更新后台结果与重启请求
+        if let Some(new_settings) = self.updater.take_updated_settings() {
+            self.settings = new_settings;
+        }
+        if self.updater.take_restart_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.updater.is_busy() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+
         // 轮询原生文件夹选择对话框异步结果
         if self.folder_picker_busy {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -1011,6 +1167,52 @@ impl eframe::App for KovaaksCoachApp {
                     &mut self.html_export_feedback,
                 );
                 self.apply_page_nav_actions(actions, &mut requested_session);
+            }
+            PrimaryNavPage::SensLab => {
+                let cur_dpi = self
+                    .dpi_input
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&d| (100..=32000).contains(&d))
+                    .unwrap_or_else(|| {
+                        if self.settings.mouse_dpi > 0 {
+                            self.settings.mouse_dpi
+                        } else {
+                            800
+                        }
+                    });
+                let parsed_weight = self
+                    .mouse_weight_input
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|w| (10..=500).contains(w))
+                    .unwrap_or(self.settings.mouse_weight_g);
+                let mouse_sum = format_mouse_summary(&self.mouse_model_input, parsed_weight);
+                let pad_sum = format_mousepad_summary(
+                    &self.mousepad_surface_input,
+                    &self.mousepad_glide_input,
+                );
+                let sens_actions = render_sens_lab_page(
+                    ctx,
+                    self.lang,
+                    &self.data_save_dir,
+                    &self.sessions,
+                    self.cached_sensitivity_meta.as_ref(),
+                    cur_dpi,
+                    &self.sens_scale_input,
+                    &self.grip_style_input,
+                    &mouse_sum,
+                    &pad_sum,
+                    &self.mousepad_surface_input,
+                    &self.mousepad_glide_input,
+                    &mut self.sens_lab_state,
+                );
+                if let Some(new_dpi) = sens_actions.updated_dpi {
+                    self.dpi_input = new_dpi.to_string();
+                    self.auto_save_hardware_settings(false);
+                }
             }
             PrimaryNavPage::Settings => {
                 self.render_settings_page(ctx);
@@ -1363,7 +1565,24 @@ impl KovaaksCoachApp {
                 }
                 ui.add_space(6.0);
 
-                // 4. AI 教练（点击弹出新一层导出与状态页面）
+                // 4. 灵敏度教练（静默历史评估 + 多梯度拟合 + 纯客观 AI 裁判包）
+                let is_sens_lab =
+                    self.active_page == PrimaryNavPage::SensLab && !self.show_ai_coach_modal;
+                if render_nav_menu_button(
+                    ui,
+                    tr(lang, "灵敏度教练", "Sens Coach"),
+                    is_sens_lab,
+                    palette::TEXT_PRIMARY,
+                    None,
+                )
+                .clicked()
+                {
+                    self.active_page = PrimaryNavPage::SensLab;
+                    self.show_ai_coach_modal = false;
+                }
+                ui.add_space(6.0);
+
+                // 5. AI 教练（点击弹出新一层导出与状态页面）
                 let badge_text = if pending_count > 0 {
                     Some(format!("{}", pending_count))
                 } else {
@@ -1388,6 +1607,56 @@ impl KovaaksCoachApp {
                     self.active_page == PrimaryNavPage::Settings && !self.show_ai_coach_modal;
                 let mut settings_clicked = false;
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    ui.horizontal(|ui| {
+                        let upd_st = self.updater.status_snapshot();
+                        let ver_txt = if !self.settings.installed_release_tag.trim().is_empty() {
+                            self.settings.installed_release_tag.as_str()
+                        } else {
+                            ""
+                        };
+                        let shown_ver = if !ver_txt.is_empty() {
+                            ver_txt.to_string()
+                        } else {
+                            current_pkg_version_tag()
+                        };
+                        ui.label(
+                            RichText::new(truncate_str(&shown_ver, 10))
+                                .size(10.0)
+                                .color(palette::TEXT_MUTED),
+                        );
+                        let (btn_lbl, btn_col) = match &upd_st {
+                            UpdateStatus::Checking => (
+                                tr(lang, "检查中...", "Checking...").to_string(),
+                                palette::TEXT_MUTED,
+                            ),
+                            UpdateStatus::UpdateAvailable { remote_tag, .. } => (
+                                format!("{} {}", tr(lang, "有新版", "New"), remote_tag),
+                                palette::CYAN,
+                            ),
+                            UpdateStatus::Downloading { .. } => (
+                                tr(lang, "更新中...", "Updating...").to_string(),
+                                palette::AMBER,
+                            ),
+                            _ => (
+                                tr(lang, "检查更新", "Updates").to_string(),
+                                palette::SKY,
+                            ),
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.updater.is_busy(),
+                                egui::Button::new(RichText::new(btn_lbl).size(10.0).color(btn_col))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            if !matches!(upd_st, UpdateStatus::UpdateAvailable { .. }) {
+                                self.updater.start_check(ctx.clone(), &self.settings, lang);
+                            }
+                            settings_clicked = true;
+                        }
+                    });
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(truncate_str(
                             &self.data_save_dir.to_string_lossy(),
@@ -1986,36 +2255,55 @@ impl KovaaksCoachApp {
                                 });
                                 ui.add_space(8.0);
 
+                                let mut hw_changed = false;
+                                let mut sens_edited = false;
+
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new("DPI:").size(12.0).color(palette::TEXT_PRIMARY));
-                                    ui.add(
+                                    let dpi_resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.dpi_input)
                                             .hint_text("800")
                                             .desired_width(68.0),
                                     );
+                                    if dpi_resp.changed() {
+                                        if let Ok(d) = self.dpi_input.trim().parse::<u32>() {
+                                            if (100..=32000).contains(&d) {
+                                                hw_changed = true;
+                                            }
+                                        }
+                                    }
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(tr(lang, "游戏灵敏度:", "Sens:"))
                                             .size(12.0)
                                             .color(palette::TEXT_PRIMARY),
                                     );
-                                    ui.add(
+                                    let sens_resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.sens_input)
-                                            .hint_text("0.35")
+                                            .hint_text("1.24")
                                             .desired_width(78.0),
                                     );
+                                    if sens_resp.changed() {
+                                        hw_changed = true;
+                                        sens_edited = true;
+                                    }
                                     ui.add_space(6.0);
+                                    let prev_scale = self.sens_scale_input.clone();
                                     egui::ComboBox::from_id_source("settings_sens_scale_combo")
                                         .selected_text(scale_display_name(&self.sens_scale_input))
+                                        .width(205.0)
                                         .show_ui(ui, |ui| {
-                                            for k in ["valorant", "cs2", "ow2", "r6", "cm360"] {
+                                            for sc in SensScale::ALL_SELECTABLE {
                                                 ui.selectable_value(
                                                     &mut self.sens_scale_input,
-                                                    k.to_string(),
-                                                    scale_display_name(k),
+                                                    sc.as_key().to_string(),
+                                                    sc.display_name(),
                                                 );
                                             }
                                         });
+                                    if self.sens_scale_input != prev_scale {
+                                        hw_changed = true;
+                                    }
 
                                     let live_dpi = self.dpi_input.trim().parse::<u32>().unwrap_or(800);
                                     let live_sens =
@@ -2028,9 +2316,8 @@ impl KovaaksCoachApp {
                                             &format!("≈ {:.2} cm/360°", cm),
                                             palette::CYAN,
                                         );
-                                        if normalize_sens_scale(&self.sens_scale_input) != "cm360"
-                                            && live_dpi > 0
-                                        {
+                                        let norm_sc = normalize_sens_scale(&self.sens_scale_input);
+                                        if norm_sc != "cm360" && norm_sc != "in360" && live_dpi > 0 {
                                             render_mini_pill(
                                                 ui,
                                                 &format!("eDPI {:.0}", live_dpi as f32 * live_sens),
@@ -2038,6 +2325,39 @@ impl KovaaksCoachApp {
                                             );
                                         }
                                     }
+                                });
+
+                                ui.add_space(4.0);
+                                egui::CollapsingHeader::new(
+                                    RichText::new(tr(
+                                        lang,
+                                        "？找不到你的游戏？查看如何直接提取或换算 cm/360°",
+                                        "? Game not listed? How to extract or convert cm/360°",
+                                    ))
+                                    .size(11.0)
+                                    .color(palette::TEXT_SECONDARY),
+                                )
+                                .id_source("settings_cm360_help_header")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "1. 最省事（让 KovaaK's 帮你换算）：部分含 FOV 非线性缩放的游戏（如 PUBG、战地系列、GTA 5 等）在不同 FOV 下偏航系数不固定，容易算错；你可以在 KovaaK's 主设置里填好该游戏灵敏度后，点击上方「自动读取 KovaaK's 灵敏度」，程序会直接同步你的真实 DPI 与灵敏度。",
+                                            "1. Easiest: games with FOV-dependent scaling (PUBG, Battlefield, GTA 5) have no single constant yaw ratio. Set it in KovaaK's and click Auto-Detect above.",
+                                        ))
+                                        .size(11.0)
+                                        .color(palette::TEXT_SECONDARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "2. 手动填入通用物理值：用在线灵敏度换算器，或用尺子实测鼠标水平移动多少厘米刚好让游戏内角色转身 360°，然后在比例下拉选择「cm/360°（通用物理灵敏度）」并填入测得的厘米数即可（所有训练与 AI 分析均以物理 cm/360° 为最终标准）。",
+                                            "2. Manual universal value: convert via a sensitivity calculator or measure horizontal cm per 360° in-game, select 'cm/360°', and enter that number directly.",
+                                        ))
+                                        .size(11.0)
+                                        .color(palette::TEXT_MUTED),
+                                    );
                                 });
 
                                 ui.add_space(8.0);
@@ -2055,6 +2375,7 @@ impl KovaaksCoachApp {
                                     } else {
                                         selected_grip.en_name
                                     };
+                                    let prev_grip = self.grip_style_input.clone();
                                     egui::ComboBox::from_id_source("settings_grip_combo")
                                         .selected_text(grip_lbl)
                                         .width(240.0)
@@ -2072,6 +2393,9 @@ impl KovaaksCoachApp {
                                                 );
                                             }
                                         });
+                                    if self.grip_style_input != prev_grip {
+                                        hw_changed = true;
+                                    }
                                     ui.label(
                                         RichText::new(if lang == UiLang::Zh {
                                             selected_grip.zh_brief
@@ -2086,34 +2410,130 @@ impl KovaaksCoachApp {
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
-                                        RichText::new(tr(lang, "鼠标型号/重量:", "Mouse:"))
+                                        RichText::new(tr(lang, "鼠标型号:", "Mouse Model:"))
                                             .size(12.0)
                                             .color(palette::TEXT_PRIMARY),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.mouse_model_input)
-                                            .hint_text("GPX2 (60g)")
-                                            .desired_width(160.0),
-                                    );
-                                    ui.add_space(8.0);
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.mouse_model_input)
+                                                .hint_text("GPX2 / OP1 8k")
+                                                .desired_width(150.0),
+                                        )
+                                        .changed()
+                                    {
+                                        hw_changed = true;
+                                    }
+                                    ui.add_space(6.0);
                                     ui.label(
-                                        RichText::new(tr(lang, "鼠标垫类型:", "Mousepad:"))
+                                        RichText::new(tr(lang, "鼠标重量:", "Weight:"))
                                             .size(12.0)
                                             .color(palette::TEXT_PRIMARY),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.mousepad_input)
-                                            .hint_text("balanced / control / speed")
-                                            .desired_width(180.0),
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.mouse_weight_input)
+                                                .hint_text("60")
+                                                .desired_width(52.0),
+                                        )
+                                        .changed()
+                                    {
+                                        hw_changed = true;
+                                    }
+                                    ui.label(
+                                        RichText::new("g")
+                                            .size(12.0)
+                                            .color(palette::TEXT_SECONDARY),
                                     );
+                                });
+
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(lang, "鼠标垫类型:", "Mousepad Surface:"))
+                                            .size(12.0)
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+                                    let surf_disp = match self.mousepad_surface_input.as_str() {
+                                        "soft" => tr(lang, "软垫（布垫等）", "Soft (Cloth)"),
+                                        "hard" => tr(lang, "硬垫（玻璃垫/树脂垫等）", "Hard (Glass/Resin)"),
+                                        _ => tr(lang, "请选择类型", "Select Surface"),
+                                    };
+                                    let prev_surf = self.mousepad_surface_input.clone();
+                                    egui::ComboBox::from_id_source("settings_mousepad_surface_combo")
+                                        .selected_text(surf_disp)
+                                        .width(195.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.mousepad_surface_input,
+                                                String::new(),
+                                                tr(lang, "未选择", "Unset"),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.mousepad_surface_input,
+                                                "soft".to_string(),
+                                                tr(lang, "软垫（布垫等）", "Soft (Cloth)"),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.mousepad_surface_input,
+                                                "hard".to_string(),
+                                                tr(lang, "硬垫（玻璃垫/树脂垫等）", "Hard (Glass/Resin)"),
+                                            );
+                                        });
+                                    if self.mousepad_surface_input != prev_surf {
+                                        hw_changed = true;
+                                        if !self.mousepad_surface_input.is_empty()
+                                            && normalize_mousepad_glide(&self.mousepad_glide_input).is_empty()
+                                        {
+                                            self.mousepad_glide_input = "balanced".to_string();
+                                        }
+                                    }
+
+                                    if !self.mousepad_surface_input.is_empty()
+                                        || !self.mousepad_glide_input.trim().is_empty()
+                                    {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(tr(lang, "滑度阻尼:", "Glide:"))
+                                                .size(12.0)
+                                                .color(palette::TEXT_PRIMARY),
+                                        );
+                                        let glide_disp = match normalize_mousepad_glide(&self.mousepad_glide_input) {
+                                            "control" => tr(lang, "控制 (Control)", "Control"),
+                                            "balanced" => tr(lang, "均衡 (Balanced)", "Balanced"),
+                                            "speed" => tr(lang, "速度 (Speed)", "Speed"),
+                                            _ => tr(lang, "请选择滑度", "Select Glide"),
+                                        };
+                                        let prev_glide = self.mousepad_glide_input.clone();
+                                        egui::ComboBox::from_id_source("settings_mousepad_glide_combo")
+                                            .selected_text(glide_disp)
+                                            .width(140.0)
+                                            .show_ui(ui, |ui| {
+                                                for (k, zh, en) in [
+                                                    ("control", "控制 (Control)", "Control"),
+                                                    ("balanced", "均衡 (Balanced)", "Balanced"),
+                                                    ("speed", "速度 (Speed)", "Speed"),
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut self.mousepad_glide_input,
+                                                        k.to_string(),
+                                                        tr(lang, zh, en),
+                                                    );
+                                                }
+                                            });
+                                        if self.mousepad_glide_input != prev_glide {
+                                            hw_changed = true;
+                                        }
+                                    }
+
                                     ui.add_space(10.0);
                                     if ui
                                         .add(
                                             egui::Button::new(
                                                 RichText::new(tr(
                                                     lang,
-                                                    "保存并同步至 AI Coach 档案",
-                                                    "Save & Sync to AI Coach Profile",
+                                                    "立即同步至 AI Coach 档案",
+                                                    "Sync to AI Coach Profile",
                                                 ))
                                                 .strong()
                                                 .color(palette::TEXT_DARK),
@@ -2126,7 +2546,298 @@ impl KovaaksCoachApp {
                                     {
                                         self.apply_hardware_profile_and_sync();
                                     }
+                                    if let Some(ref note) = self.hw_autosave_notice {
+                                        ui.label(
+                                            RichText::new(note)
+                                                .size(11.5)
+                                                .color(palette::GREEN),
+                                        );
+                                    }
                                 });
+
+                                if hw_changed {
+                                    self.auto_save_hardware_settings(sens_edited);
+                                }
+                            },
+                        );
+
+                        ui.add_space(12.0);
+
+                        // 卡片 6：检查更新与 GitHub 一键自动更新
+                        render_section_card(
+                            ui,
+                            tr(
+                                lang,
+                                "软件版本与检查更新（GitHub 一键自动升级）",
+                                "App Version & Auto-Update (GitHub Releases)",
+                            ),
+                            |ui| {
+                                let pkg_tag = current_pkg_version_tag();
+                                let cur_ver_display = if !self
+                                    .settings
+                                    .installed_release_tag
+                                    .trim()
+                                    .is_empty()
+                                {
+                                    format!(
+                                        "{}（Release {}）",
+                                        pkg_tag,
+                                        self.settings.installed_release_tag.trim()
+                                    )
+                                } else {
+                                    pkg_tag
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}: {}",
+                                            tr(lang, "当前版本", "Current Version"),
+                                            cur_ver_display
+                                        ))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(palette::TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("·  {}", RELEASES_PAGE_URL))
+                                            .size(11.0)
+                                            .color(palette::TEXT_MUTED),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "一键更新仅替换程序本身（.exe），绝不会覆盖个人对局数据、配置或 AI Coach 记忆目录。",
+                                        "One-click update replaces executables only; your sessions, settings, and AI Coach memory are untouched.",
+                                    ))
+                                    .size(11.0)
+                                    .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.add_space(8.0);
+
+                                let upd_status = self.updater.status_snapshot();
+                                let busy = self.updater.is_busy();
+                                ui.horizontal_wrapped(|ui| {
+                                    let check_btn = egui::Button::new(
+                                        RichText::new(if matches!(upd_status, UpdateStatus::Checking) {
+                                            tr(lang, "正在检查 GitHub 最新版本...", "Checking GitHub...")
+                                        } else {
+                                            tr(lang, "检查更新", "Check for Updates")
+                                        })
+                                        .strong()
+                                        .color(palette::TEXT_DARK),
+                                    )
+                                    .fill(if busy { palette::TEXT_MUTED } else { palette::CYAN })
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(110.0, 28.0));
+                                    if ui.add_enabled(!busy, check_btn).clicked() {
+                                        self.updater.start_check(ctx.clone(), &self.settings, lang);
+                                    }
+
+                                    if ui
+                                        .button(tr(
+                                            lang,
+                                            "在浏览器打开 GitHub Releases",
+                                            "Open GitHub Releases",
+                                        ))
+                                        .clicked()
+                                    {
+                                        if let Err(err) = open_releases_page_in_browser() {
+                                            self.settings_feedback = Some((true, err));
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                match upd_status {
+                                    UpdateStatus::Idle => {}
+                                    UpdateStatus::Checking => {
+                                        ui.label(
+                                            RichText::new(tr(
+                                                lang,
+                                                "正在连接 GitHub Releases 获取最新版本标签与安装包...",
+                                                "Connecting to GitHub Releases...",
+                                            ))
+                                            .size(11.5)
+                                            .color(palette::SKY),
+                                        );
+                                    }
+                                    UpdateStatus::UpToDate {
+                                        local_tag,
+                                        remote_tag,
+                                    } => {
+                                        ui.label(
+                                            RichText::new(match lang {
+                                                UiLang::Zh => format!(
+                                                    "✓ 当前已是最新版本（本地 {} / GitHub 最新 {}）",
+                                                    local_tag, remote_tag
+                                                ),
+                                                UiLang::En => format!(
+                                                    "✓ Up to date (Local {} / GitHub {})",
+                                                    local_tag, remote_tag
+                                                ),
+                                            })
+                                            .size(12.0)
+                                            .strong()
+                                            .color(palette::GREEN),
+                                        );
+                                    }
+                                    UpdateStatus::UpdateAvailable {
+                                        local_tag,
+                                        remote_tag,
+                                        asset_name,
+                                        download_url,
+                                        size_bytes,
+                                        is_zip,
+                                    } => {
+                                        let size_txt = size_bytes
+                                            .map(|b| format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)))
+                                            .unwrap_or_else(|| "—".to_string());
+                                        egui::Frame::none()
+                                            .fill(palette::BG_CARD_ALT)
+                                            .stroke(Stroke::new(1.0, palette::GREEN))
+                                            .rounding(Rounding::same(8.0))
+                                            .inner_margin(Margin::symmetric(12.0, 8.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new(match lang {
+                                                            UiLang::Zh => format!(
+                                                                "发现新版本 {}（当前 {}）· 附件: {} ({})",
+                                                                remote_tag, local_tag, asset_name, size_txt
+                                                            ),
+                                                            UiLang::En => format!(
+                                                                "New version {} available (current {}) · {} ({})",
+                                                                remote_tag, local_tag, asset_name, size_txt
+                                                            ),
+                                                        })
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(palette::TEXT_PRIMARY),
+                                                    );
+                                                    let upd_btn = egui::Button::new(
+                                                        RichText::new(tr(
+                                                            lang,
+                                                            "一键下载并自动更新",
+                                                            "One-Click Update & Restart",
+                                                        ))
+                                                        .strong()
+                                                        .color(palette::TEXT_DARK),
+                                                    )
+                                                    .fill(palette::GREEN)
+                                                    .stroke(Stroke::NONE)
+                                                    .rounding(Rounding::same(8.0))
+                                                    .min_size(Vec2::new(148.0, 28.0));
+                                                    if ui.add(upd_btn).clicked() {
+                                                        self.updater.start_one_click_update(
+                                                            ctx.clone(),
+                                                            self.data_root.clone(),
+                                                            &self.settings,
+                                                            remote_tag,
+                                                            asset_name,
+                                                            download_url,
+                                                            is_zip,
+                                                            lang,
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                    }
+                                    UpdateStatus::RemoteOlderNote {
+                                        local_tag,
+                                        remote_tag,
+                                        asset_name,
+                                        download_url,
+                                        size_bytes,
+                                        is_zip,
+                                    } => {
+                                        let size_txt = size_bytes
+                                            .map(|b| format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)))
+                                            .unwrap_or_else(|| "—".to_string());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(match lang {
+                                                    UiLang::Zh => format!(
+                                                        "当前程序 ({}) 版本号不低于 GitHub 最新 Release ({}) · 可选安装包: {} ({})",
+                                                        local_tag, remote_tag, asset_name, size_txt
+                                                    ),
+                                                    UiLang::En => format!(
+                                                        "Current build ({}) is already >= GitHub Release ({}) · {} ({})",
+                                                        local_tag, remote_tag, asset_name, size_txt
+                                                    ),
+                                                })
+                                                .size(11.5)
+                                                .color(palette::TEXT_SECONDARY),
+                                            );
+                                            if ui
+                                                .small_button(tr(
+                                                    lang,
+                                                    "下载并安装该 Release",
+                                                    "Install This Release",
+                                                ))
+                                                .clicked()
+                                            {
+                                                self.updater.start_one_click_update(
+                                                    ctx.clone(),
+                                                    self.data_root.clone(),
+                                                    &self.settings,
+                                                    remote_tag,
+                                                    asset_name,
+                                                    download_url,
+                                                    is_zip,
+                                                    lang,
+                                                );
+                                            }
+                                        });
+                                    }
+                                    UpdateStatus::Downloading {
+                                        remote_tag,
+                                        asset_name,
+                                    } => {
+                                        ui.label(
+                                            RichText::new(match lang {
+                                                UiLang::Zh => format!(
+                                                    "正在从 GitHub 下载 {} ({}) 并校验解压，完成后将自动重启软件...",
+                                                    remote_tag, asset_name
+                                                ),
+                                                UiLang::En => format!(
+                                                    "Downloading {} ({}) and staging update...",
+                                                    remote_tag, asset_name
+                                                ),
+                                            })
+                                            .size(12.0)
+                                            .strong()
+                                            .color(palette::AMBER),
+                                        );
+                                    }
+                                    UpdateStatus::ReadyToRestart { remote_tag } => {
+                                        ui.label(
+                                            RichText::new(match lang {
+                                                UiLang::Zh => format!(
+                                                    "更新包 {} 准备就绪，正在关闭并重启新版程序...",
+                                                    remote_tag
+                                                ),
+                                                UiLang::En => format!(
+                                                    "Update {} staged; restarting application...",
+                                                    remote_tag
+                                                ),
+                                            })
+                                            .size(12.0)
+                                            .strong()
+                                            .color(palette::GREEN),
+                                        );
+                                    }
+                                    UpdateStatus::Error(err) => {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(palette::RED),
+                                        );
+                                    }
+                                }
                             },
                         );
                     });
@@ -2246,15 +2957,87 @@ impl KovaaksCoachApp {
 
                 ui.add_space(6.0);
 
+                // 按练习项目筛选下拉框（按每个项目最近游玩时间降序：最新打的排在最上方）
+                let available_scenarios = collect_available_scenarios_by_recency(&self.sessions);
+                let selected_scen_text = match self.selected_scenario_filter.as_deref() {
+                    Some(scen) => {
+                        let cnt = available_scenarios
+                            .iter()
+                            .find(|(name, _)| name == scen)
+                            .map(|(_, c)| *c)
+                            .unwrap_or(0);
+                        format!("{} ({}{})", scen, cnt, run_unit)
+                    }
+                    None => format!(
+                        "{} ({}{})",
+                        tr(lang, "全部项目", "All Scenarios"),
+                        self.sessions.len(),
+                        run_unit
+                    ),
+                };
+                let prev_scenario = self.selected_scenario_filter.clone();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "项目:", "Scenario:"))
+                            .size(12.0)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                    egui::ComboBox::from_id_source("sidebar_scenario_filter")
+                        .selected_text(selected_scen_text)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.selected_scenario_filter,
+                                None,
+                                format!(
+                                    "{} ({}{})",
+                                    tr(lang, "全部项目", "All Scenarios"),
+                                    self.sessions.len(),
+                                    run_unit
+                                ),
+                            );
+                            for (scen, count) in &available_scenarios {
+                                ui.selectable_value(
+                                    &mut self.selected_scenario_filter,
+                                    Some(scen.clone()),
+                                    format!("{} ({}{})", scen, count, run_unit),
+                                );
+                            }
+                        });
+                });
+                if self.selected_scenario_filter != prev_scenario {
+                    if let (Some(ref scen), Some(cat)) =
+                        (&self.selected_scenario_filter, self.selected_category_filter)
+                    {
+                        let has_match = self.sessions.iter().any(|s| {
+                            s.scenario_name.trim() == scen.trim() && s.category == cat
+                        });
+                        if !has_match {
+                            self.selected_category_filter = None;
+                        }
+                    }
+                }
+
+                ui.add_space(6.0);
+
                 // 按项目类型筛选药丸栏（全部 / 跟枪 / 静态 / 目标选择 / 其他）
                 let query_lower = self.search_query.trim().to_lowercase();
                 let selected_date_ref = self.selected_date_filter.as_deref();
+                let selected_scen_ref = self.selected_scenario_filter.as_deref();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                     let all_in_date_query = self
                         .sessions
                         .iter()
-                        .filter(|s| matches_session_filters(s, &query_lower, selected_date_ref, None))
+                        .filter(|s| {
+                            matches_session_filters_with_scenario(
+                                s,
+                                &query_lower,
+                                selected_date_ref,
+                                selected_scen_ref,
+                                None,
+                            )
+                        })
                         .count();
                     let all_active = self.selected_category_filter.is_none();
                     if render_category_filter_chip(
@@ -2272,10 +3055,11 @@ impl KovaaksCoachApp {
                             .sessions
                             .iter()
                             .filter(|s| {
-                                matches_session_filters(
+                                matches_session_filters_with_scenario(
                                     s,
                                     &query_lower,
                                     selected_date_ref,
+                                    selected_scen_ref,
                                     Some(cat),
                                 )
                             })
@@ -2299,16 +3083,18 @@ impl KovaaksCoachApp {
                     .sessions
                     .iter()
                     .filter(|s| {
-                        matches_session_filters(
+                        matches_session_filters_with_scenario(
                             s,
                             &query_lower,
                             selected_date_ref,
+                            selected_scen_ref,
                             selected_category,
                         )
                     })
                     .count();
                 let has_active_filter = !query_lower.is_empty()
                     || self.selected_date_filter.is_some()
+                    || self.selected_scenario_filter.is_some()
                     || self.selected_category_filter.is_some();
 
                 ui.add_space(6.0);
@@ -2335,6 +3121,7 @@ impl KovaaksCoachApp {
                             {
                                 self.search_query.clear();
                                 self.selected_date_filter = None;
+                                self.selected_scenario_filter = None;
                                 self.selected_category_filter = None;
                             }
                         });
@@ -2344,6 +3131,7 @@ impl KovaaksCoachApp {
 
                 // 历史对局卡片列表
                 let selected_date_ref = self.selected_date_filter.as_deref();
+                let selected_scen_ref = self.selected_scenario_filter.as_deref();
                 let selected_category = self.selected_category_filter;
                 let query_lower = self.search_query.trim().to_lowercase();
                 egui::ScrollArea::vertical()
@@ -2366,8 +3154,8 @@ impl KovaaksCoachApp {
                                 ui.label(
                                     RichText::new(tr(
                                         lang,
-                                        "可切换日期 / 项目类型或点击「重置筛选」",
-                                        "Change date / category or click Reset",
+                                        "可切换日期 / 项目 / 项目类型或点击「重置筛选」",
+                                        "Change date / scenario / category or click Reset",
                                     ))
                                     .size(10.5)
                                     .color(palette::TEXT_MUTED),
@@ -2376,10 +3164,11 @@ impl KovaaksCoachApp {
                             return;
                         }
                         for entry in &self.sessions {
-                            if !matches_session_filters(
+                            if !matches_session_filters_with_scenario(
                                 entry,
                                 &query_lower,
                                 selected_date_ref,
+                                selected_scen_ref,
                                 selected_category,
                             ) {
                                 continue;
@@ -3460,10 +4249,11 @@ mod tests {
     use super::*;
     use crate::gui::data::{
         aggregate_same_scenario_reports, classify_scenario_category, collect_available_dates,
-        extract_date_day, filter_same_scenario_entries, has_shot_events, has_smoothness_metrics,
-        history_ttk_values, is_beam_tick_session, is_continuous_beam_tracking, kpi_metric_mode,
-        matches_session_filters, opening_baseline_compensation, ttk_sample_valid_with_shots,
-        KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
+        collect_available_scenarios_by_recency, extract_date_day, filter_same_scenario_entries,
+        has_shot_events, has_smoothness_metrics, history_ttk_values, is_beam_tick_session,
+        is_continuous_beam_tracking, kpi_metric_mode, matches_session_filters,
+        matches_session_filters_with_scenario, opening_baseline_compensation,
+        ttk_sample_valid_with_shots, KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
     };
     use crate::gui::tabs::ShotFilter;
     use crate::types::{
@@ -3939,6 +4729,110 @@ mod tests {
             })
             .count()
             == 0);
+    }
+
+    #[test]
+    fn test_scenario_filter_orders_by_most_recent_and_matches_exact() {
+        let mk_timed =
+            |name: &str, epoch_ms: u64, date_label: &str, cat: ScenarioCategory| SessionSummaryEntry {
+                path: PathBuf::from(format!("{}_{}.json", name, epoch_ms)),
+                file_name: format!("{}_{}.json", name, epoch_ms),
+                scenario_name: name.to_string(),
+                scenario_hash: String::new(),
+                timestamp_utc: String::new(),
+                epoch_ms,
+                date_label: date_label.to_string(),
+                date_day: extract_date_day(date_label),
+                category: cat,
+                coordinate_system: String::new(),
+                is_backfill: false,
+                is_synthetic: false,
+                is_empty_run: false,
+                official_score: 0.0,
+                accuracy_pct: 0.0,
+                kills_total: 0,
+                avg_ttk_ms: 0.0,
+                on_target_initial_pct: 0.0,
+                overshoot_pct: 0.0,
+                ldlj: 0.0,
+                path_eff_pct: 0.0,
+                modified_epoch_secs: 0,
+                duration_sec: 60.0,
+                cm_per_360: None,
+            };
+
+        let sessions = vec![
+            // 最新打过（只有 1 局，但时间最新 -> 必须排在最上方 index 0）
+            mk_timed(
+                "Tile Frenzy Mini",
+                1_795_900_900_000,
+                "2026-11-29 00:40",
+                ScenarioCategory::Static,
+            ),
+            // 其次最近（2 局）
+            mk_timed(
+                "Whisphere Viscose Easier",
+                1_795_900_500_000,
+                "2026-11-28 23:10",
+                ScenarioCategory::Tracking,
+            ),
+            mk_timed(
+                "Whisphere Viscose Easier",
+                1_795_800_100_000,
+                "2026-11-27 18:00",
+                ScenarioCategory::Tracking,
+            ),
+            // 较早项目，即使名字更通用也必须精确区分 Tile Frenzy vs Tile Frenzy Mini
+            mk_timed(
+                "Tile Frenzy",
+                1_795_850_000_000,
+                "2026-11-28 10:00",
+                ScenarioCategory::Static,
+            ),
+            mk_timed(
+                "Tile Frenzy",
+                1_795_700_000_000,
+                "2026-11-26 12:00",
+                ScenarioCategory::Static,
+            ),
+        ];
+
+        // 1. 下拉列表必须按“最近一局时间”降序排列：Tile Frenzy Mini -> Whisphere -> Tile Frenzy
+        let ordered = collect_available_scenarios_by_recency(&sessions);
+        assert_eq!(
+            ordered,
+            vec![
+                ("Tile Frenzy Mini".to_string(), 1),
+                ("Whisphere Viscose Easier".to_string(), 2),
+                ("Tile Frenzy".to_string(), 2),
+            ]
+        );
+
+        // 2. 项目筛选必须精确匹配，不把 "Tile Frenzy Mini" 混入 "Tile Frenzy"
+        let exact_tf: Vec<u64> = sessions
+            .iter()
+            .filter(|s| {
+                matches_session_filters_with_scenario(s, "", None, Some("Tile Frenzy"), None)
+            })
+            .map(|s| s.epoch_ms)
+            .collect();
+        assert_eq!(exact_tf, vec![1_795_850_000_000, 1_795_700_000_000]);
+
+        // 3. 项目 + 日期 + 类型 + 关键词组合筛选
+        let combo: Vec<&str> = sessions
+            .iter()
+            .filter(|s| {
+                matches_session_filters_with_scenario(
+                    s,
+                    "whisphere",
+                    Some("2026-11-28"),
+                    Some("Whisphere Viscose Easier"),
+                    Some(ScenarioCategory::Tracking),
+                )
+            })
+            .map(|s| s.date_label.as_str())
+            .collect();
+        assert_eq!(combo, vec!["2026-11-28 23:10"]);
     }
 
     #[test]
