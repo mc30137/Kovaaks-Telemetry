@@ -114,6 +114,9 @@ pub fn detect_kovaaks_game_dir() -> Option<PathBuf> {
 /// Stats.csv 可能比同局 `.perf` 早约 1ms 落盘（见 AGENTS.md 瓶颈 1）。
 /// 发现新 CSV 后先等待该宽限期，让 `.perf` 有机会先被解析，避免提前排空环形缓冲。
 const CSV_PERF_GRACE: Duration = Duration::from_secs(3);
+// Allow three normal directory scans for a companion CSV without holding up
+// frame reconciliation for games configured to export only performance files.
+const COMPANION_CSV_GRACE: Duration = Duration::from_millis(750);
 
 /// stash 直接匹配官方开火数时允许的最大暂存年龄（毫秒）。
 /// 覆盖 `.perf` 延迟落盘与快速重开场景；超过该年龄仍走完整选择流程。
@@ -451,11 +454,19 @@ pub fn select_round_index_for_perf(
     best.map(|(i, _, _)| i)
 }
 
+struct PendingPerformance {
+    round_id: String,
+    csv_path: PathBuf,
+    summary: OfficialPerfSummary,
+    first_seen: Instant,
+}
+
 pub struct PerfWatcher {
     pub perf_dir: PathBuf,
     pub stats_dir: PathBuf,
     known_perfs: HashSet<PathBuf>,
     known_csvs: HashSet<PathBuf>,
+    pending_perfs: VecDeque<PendingPerformance>,
     /// 已发现但尚未等到配对 `.perf` 的 Stats.csv 及其首次发现时刻（用于宽限期判定）。
     pending_csvs: HashMap<PathBuf, Instant>,
     /// 已经走 CSV 兜底导出过的 Stats.csv。若其 `.perf` 迟到，不再二次导出，
@@ -491,6 +502,7 @@ impl PerfWatcher {
             stats_dir,
             known_perfs,
             known_csvs,
+            pending_perfs: VecDeque::new(),
             pending_csvs: HashMap::new(),
             fallback_done_csvs: HashSet::new(),
             csv_grace,
@@ -537,6 +549,10 @@ impl PerfWatcher {
     }
 
     pub fn poll_new_rounds(&mut self) -> Vec<(String, OfficialPerfSummary)> {
+        self.poll_new_rounds_at(Instant::now())
+    }
+
+    fn poll_new_rounds_at(&mut self, now: Instant) -> Vec<(String, OfficialPerfSummary)> {
         let mut out = Vec::new();
 
         // ---- 1) 处理全部新 `.perf`（按文件名升序 = 时间升序）----
@@ -560,33 +576,43 @@ impl PerfWatcher {
                 continue;
             }
 
-            if let Ok(mut summary) = parse_perf_protobuf(perf_path) {
+            if let Ok(summary) = parse_perf_protobuf(perf_path) {
                 self.known_perfs.insert(perf_path.clone());
-                // Also try matching Stats.csv for exact score/hits if present
-                if csv_path.exists() {
-                    self.known_csvs.insert(csv_path.clone());
-                    self.pending_csvs.remove(&csv_path);
-                    let mut enriched = summary.clone();
-                    if enrich_from_stats_csv(&csv_path, &mut enriched).is_ok() {
-                        summary = enriched;
-                    }
-                }
-                out.push((stem, summary));
+                self.pending_perfs.push_back(PendingPerformance {
+                    round_id: stem,
+                    csv_path,
+                    summary,
+                    first_seen: now,
+                });
             }
+        }
+
+        let wait = self.csv_grace.min(COMPANION_CSV_GRACE);
+        while let Some(mut pending) = self.pending_perfs.pop_front() {
+            // Enrichment can fail after reading some fields. Keep the original
+            // performance summary intact until the whole CSV parses.
+            let mut enriched = pending.summary.clone();
+            if enrich_from_stats_csv(&pending.csv_path, &mut enriched).is_ok() {
+                pending.summary = enriched;
+            } else if now.saturating_duration_since(pending.first_seen) < wait {
+                self.pending_perfs.push_front(pending);
+                break;
+            }
+            self.pending_csvs.remove(&pending.csv_path);
+            self.known_csvs.insert(pending.csv_path);
+            out.push((pending.round_id, pending.summary));
         }
 
         // ---- 2) CSV 兜底（带宽限期，避免早于 `.perf` 1ms 落盘时提前排空）----
         let cur_csvs = Self::list_files(&self.stats_dir, "Stats.csv");
         for csv_path in cur_csvs.difference(&self.known_csvs) {
-            self.pending_csvs
-                .entry(csv_path.clone())
-                .or_insert_with(Instant::now);
+            self.pending_csvs.entry(csv_path.clone()).or_insert(now);
         }
 
         let mut ready_csvs: Vec<PathBuf> = self
             .pending_csvs
             .iter()
-            .filter(|(_, first_seen)| first_seen.elapsed() >= self.csv_grace)
+            .filter(|(_, first_seen)| now.saturating_duration_since(**first_seen) >= self.csv_grace)
             .map(|(p, _)| p.clone())
             .collect();
         ready_csvs.sort();
@@ -1238,7 +1264,13 @@ mod tests {
         write_perf(&perf_dir, "RunA - Challenge - 2026.11.22-01.00.00", 1795372683000, 102, 96);
         write_perf(&perf_dir, "RunB - Challenge - 2026.11.22-01.02.00", 1795372990000, 105, 97);
 
-        let summaries = w.poll_new_summary();
+        let now = Instant::now();
+        assert!(w.poll_new_rounds_at(now).is_empty());
+        let summaries: Vec<_> = w
+            .poll_new_rounds_at(now + COMPANION_CSV_GRACE)
+            .into_iter()
+            .map(|(_, summary)| summary)
+            .collect();
         assert_eq!(summaries.len(), 2, "两个新 perf 都应返回，不得丢弃");
         assert_eq!(summaries[0].timestamp_utc, "2026-11-22T18:38:03Z");
         assert_eq!(summaries[1].timestamp_utc, "2026-11-22T18:43:10Z");
@@ -1246,6 +1278,54 @@ mod tests {
         assert_eq!(summaries[1].official_shots_fired, 105);
         assert!(w.poll_new_summary().is_empty(), "重复轮询不应重复产出");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn companion_csv_can_arrive_and_unlock_after_perf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut w = PerfWatcher::with_dirs(path.into(), path.into(), CSV_PERF_GRACE);
+        let now = Instant::now();
+        write_perf(path, "round", 1_795_900_000_000, 3, 2);
+        assert!(w.poll_new_rounds_at(now).is_empty());
+
+        let csv = path.join("round Stats.csv");
+        fs::write(
+            &csv,
+            "Scenario,demo\nScore,7\nHit Count,2\nMiss Count,1\nPause Count,1\nPause Duration,344\n",
+        )
+        .unwrap();
+        let writer = fs::OpenOptions::new().write(true).open(csv).unwrap();
+        assert!(w.poll_new_rounds_at(now + Duration::from_millis(250)).is_empty());
+        drop(writer);
+
+        let rounds = w.poll_new_rounds_at(now + Duration::from_millis(500));
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0].1.pauses, Some((1, 344.0)));
+        assert!(rounds[0].1.perf_file_matched);
+        assert!(w.poll_new_rounds_at(now + COMPANION_CSV_GRACE).is_empty());
+    }
+
+    #[test]
+    fn unavailable_csv_times_out_without_blocking_the_next_round_or_emitting_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut w = PerfWatcher::with_dirs(path.into(), path.into(), CSV_PERF_GRACE);
+        let now = Instant::now();
+        write_perf(path, "A", 1_795_900_000_000, 3, 2);
+        fs::write(path.join("A Stats.csv"), "Scenario,demo\n").unwrap();
+        write_perf(path, "B", 1_795_900_060_000, 105, 97);
+        write_csv(path, "B");
+
+        assert!(w.poll_new_rounds_at(now).is_empty());
+        let at_deadline = w.poll_new_rounds_at(now + COMPANION_CSV_GRACE);
+        assert_eq!(at_deadline.len(), 2);
+        assert_eq!(at_deadline[0].0, "A");
+        assert_eq!(at_deadline[0].1.official_shots_fired, 3);
+        assert_eq!(at_deadline[1].0, "B");
+        write_csv(path, "A");
+        assert!(w.poll_new_rounds_at(now + CSV_PERF_GRACE).is_empty());
     }
 
     #[cfg(windows)]
