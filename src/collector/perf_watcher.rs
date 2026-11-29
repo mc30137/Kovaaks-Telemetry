@@ -530,6 +530,13 @@ impl PerfWatcher {
     ///    宽限期内 `.perf` 到达则走正常 perf 路径，兜底仅在 perf 确实缺席时触发。
     /// 3. 已兜底导出过的 CSV，其迟到的 `.perf` 不再重复导出。
     pub fn poll_new_summary(&mut self) -> Vec<OfficialPerfSummary> {
+        self.poll_new_rounds()
+            .into_iter()
+            .map(|(_, summary)| summary)
+            .collect()
+    }
+
+    pub fn poll_new_rounds(&mut self) -> Vec<(String, OfficialPerfSummary)> {
         let mut out = Vec::new();
 
         // ---- 1) 处理全部新 `.perf`（按文件名升序 = 时间升序）----
@@ -538,7 +545,6 @@ impl PerfWatcher {
         new_perfs.sort();
 
         for perf_path in &new_perfs {
-            self.known_perfs.insert(perf_path.clone());
             let file_name = perf_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -548,19 +554,24 @@ impl PerfWatcher {
 
             // 该回合已经通过 CSV 兜底导出过：迟到的 perf 仅标记已知，不再二次导出
             if self.fallback_done_csvs.contains(&csv_path) {
+                self.known_perfs.insert(perf_path.clone());
                 self.pending_csvs.remove(&csv_path);
                 self.known_csvs.insert(csv_path);
                 continue;
             }
 
             if let Ok(mut summary) = parse_perf_protobuf(perf_path) {
+                self.known_perfs.insert(perf_path.clone());
                 // Also try matching Stats.csv for exact score/hits if present
                 if csv_path.exists() {
                     self.known_csvs.insert(csv_path.clone());
                     self.pending_csvs.remove(&csv_path);
-                    let _ = enrich_from_stats_csv(&csv_path, &mut summary);
+                    let mut enriched = summary.clone();
+                    if enrich_from_stats_csv(&csv_path, &mut enriched).is_ok() {
+                        summary = enriched;
+                    }
                 }
-                out.push(summary);
+                out.push((stem, summary));
             }
         }
 
@@ -581,7 +592,6 @@ impl PerfWatcher {
         ready_csvs.sort();
 
         for csv_path in ready_csvs {
-            self.pending_csvs.remove(&csv_path);
             let file_name = csv_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -591,11 +601,11 @@ impl PerfWatcher {
 
             // 配对 perf 已被处理（本轮回或此前轮次）：无需兜底
             if self.known_perfs.contains(&perf_path) {
+                self.pending_csvs.remove(&csv_path);
                 self.known_csvs.insert(csv_path);
                 continue;
             }
 
-            self.known_csvs.insert(csv_path.clone());
             let mut summary = OfficialPerfSummary {
                 // 仅有 CSV、无 perf 文件时如实标记为未匹配 perf
                 perf_file_matched: false,
@@ -618,8 +628,10 @@ impl PerfWatcher {
                     });
                 let start_ms = end_ms.saturating_sub((summary.duration_sec * 1000.0) as u64);
                 summary.timestamp_utc = format_epoch_ms_iso8601(start_ms);
+                self.known_csvs.insert(csv_path.clone());
+                self.pending_csvs.remove(&csv_path);
                 self.fallback_done_csvs.insert(csv_path);
-                out.push(summary);
+                out.push((stem, summary));
             }
         }
 
@@ -788,12 +800,29 @@ pub fn pick_frames_for_perf(
     }
 }
 
+fn open_finished_score(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ only. Retry when the game's write handle closes.
+        options.share_mode(1);
+    }
+    options.open(path)
+}
+
 /// Native wire-format Protobuf parser for KovaaK's `*.perf` (`performance.proto` v1).
 pub fn parse_perf_protobuf(path: &Path) -> Result<OfficialPerfSummary, String> {
-    let blob = fs::read(path).map_err(|e| e.to_string())?;
+    use std::io::Read;
+    let mut blob = Vec::new();
+    open_finished_score(path)
+        .and_then(|mut f| f.read_to_end(&mut blob))
+        .map_err(|e| e.to_string())?;
     let top_fields = parse_pb_fields(&blob)?;
 
     let mut summary = OfficialPerfSummary {
+        pauses: None,
         perf_file_matched: true,
         duration_sec: 60.0,
         ..Default::default()
@@ -876,6 +905,9 @@ pub fn parse_perf_protobuf(path: &Path) -> Result<OfficialPerfSummary, String> {
         }
     }
 
+    if summary.scenario_name.is_empty() {
+        return Err("Incomplete performance header".into());
+    }
     if summary.timestamp_utc.is_empty() {
         let now_ms = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -888,7 +920,14 @@ pub fn parse_perf_protobuf(path: &Path) -> Result<OfficialPerfSummary, String> {
 }
 
 fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Result<(), String> {
-    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let text = open_finished_score(path)
+        .and_then(std::io::read_to_string)
+        .map_err(|e| e.to_string())?;
+    let mut pause_count = None;
+    let mut pause_duration = None;
+    let mut score_seen = false;
+    let mut hit_count = None;
+    let mut miss_count = None;
     let mut weapon_shots = 0u32;
     let mut weapon_hits = 0u32;
     let mut in_weapon_table = false;
@@ -918,8 +957,11 @@ fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Resu
                 "Scenario" if summary.scenario_name.is_empty() => {
                     summary.scenario_name = val.to_string();
                 }
+                "Pause Count" => pause_count = val.parse::<usize>().ok(),
+                "Pause Duration" => pause_duration = val.parse::<f64>().ok(),
                 "Score" => {
                     if let Ok(sc) = val.parse::<f32>() {
+                        score_seen = true;
                         summary.official_score = sc;
                     }
                 }
@@ -930,15 +972,12 @@ fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Resu
                 }
                 "Hit Count" => {
                     if let Ok(hc) = val.parse::<f32>() {
-                        summary.official_shots_hit = hc as u32;
+                        hit_count = Some(hc as u32);
                     }
                 }
                 "Miss Count" => {
                     if let Ok(mc) = val.parse::<f32>() {
-                        let misses = mc as u32;
-                        if summary.official_shots_hit > 0 {
-                            summary.official_shots_fired = summary.official_shots_hit + misses;
-                        }
+                        miss_count = Some(mc as u32);
                     }
                 }
                 _ => {}
@@ -946,7 +985,16 @@ fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Resu
         }
     }
 
-    if summary.official_shots_fired == 0 && weapon_shots > 0 {
+    summary.pauses = pause_count.zip(pause_duration);
+    if !score_seen || summary.scenario_name.is_empty() {
+        return Err("Incomplete stats summary".into());
+    }
+    if let (Some(hits), Some(misses)) = (hit_count, miss_count) {
+        summary.official_shots_hit = hits;
+        summary.official_shots_fired = hits.saturating_add(misses);
+    } else if !summary.perf_file_matched && weapon_shots == 0 {
+        return Err("Incomplete stats counters".into());
+    } else if summary.official_shots_fired == 0 && weapon_shots > 0 {
         summary.official_shots_fired = weapon_shots;
         summary.official_shots_hit = weapon_hits;
     }
@@ -1198,6 +1246,38 @@ mod tests {
         assert_eq!(summaries[1].official_shots_fired, 105);
         assert!(w.poll_new_summary().is_empty(), "重复轮询不应重复产出");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_perf_is_retried_after_writer_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = PerfWatcher::with_dirs(dir.path().into(), dir.path().into(), Duration::ZERO);
+        let path = write_perf(dir.path(), "locked", 1_795_900_000_000, 3, 2);
+        let writer = fs::OpenOptions::new().write(true).open(path).unwrap();
+        assert!(w.poll_new_rounds().is_empty());
+        drop(writer);
+        assert_eq!(w.poll_new_rounds()[0].1.official_shots_fired, 3);
+        assert!(w.poll_new_rounds().is_empty());
+    }
+
+    #[test]
+    fn unfinished_scores_retry_and_csv_can_take_over() {
+        let root = temp_dir("retry");
+        let mut w = PerfWatcher::with_dirs(root.clone(), root.clone(), Duration::ZERO);
+        fs::write(root.join("one Performance.perf"), []).unwrap();
+        fs::write(root.join("two Performance.perf"), []).unwrap();
+        fs::write(root.join("two Stats.csv"), "Scenario,test").unwrap();
+        assert!(w.poll_new_rounds().is_empty());
+        write_perf(&root, "one", 1_795_900_000_000, 3, 2);
+        write_csv(&root, "two");
+        let got = w.poll_new_rounds();
+        assert_eq!(got.len(), 2);
+        assert!(got[0].1.perf_file_matched);
+        assert!(!got[1].1.perf_file_matched);
+        write_perf(&root, "two", 1_795_900_000_000, 3, 2);
+        assert!(w.poll_new_rounds().is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

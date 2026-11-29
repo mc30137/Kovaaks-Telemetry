@@ -88,6 +88,7 @@ pub struct AppSharedState {
     pub status: CollectorStatus,
     pub memory_hz: u32,
     pub raw_input_hz: u32,
+    pub export_error: Option<String>,
     pub latest_exported_session: Option<PathBuf>,
     /// 配置与程序数据根目录（`telemetry_settings.json` 所在路径）
     pub data_root: PathBuf,
@@ -105,6 +106,7 @@ impl Default for AppSharedState {
             status: CollectorStatus::WaitingForGame,
             memory_hz: 0,
             raw_input_hz: 0,
+            export_error: None,
             latest_exported_session: None,
             data_root: PathBuf::new(),
             active_sessions_dir: PathBuf::new(),
@@ -1504,6 +1506,17 @@ impl KovaaksCoachApp {
                 });
                 ui.add_space(8.0);
                 render_collector_status_badge(ui, status, mem_hz, raw_hz, lang);
+                if let Some(error) = self
+                    .shared_state
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.export_error.clone())
+                {
+                    ui.label(format!(
+                        "{}: {error}",
+                        tr(lang, "对局保存失败", "Session export failed")
+                    ));
+                }
                 ui.add_space(14.0);
 
                 ui.label(
@@ -4978,6 +4991,8 @@ mod tests {
         r_click_1.session_meta.integrity_check.official_score = 100.0;
         r_click_1.session_meta.integrity_check.official_shots_fired = 10;
         r_click_1.session_meta.integrity_check.official_shots_hit = 9;
+        r_click_1.session_meta.integrity_check.telemetry_shots_fired = 10;
+        r_click_1.session_meta.integrity_check.telemetry_shots_hit = 9;
         r_click_1.overall_summary = OverallSummary {
             accuracy_pct: 90.0,
             kills_total: 9,
@@ -5024,7 +5039,11 @@ mod tests {
         });
 
         let click_agg = aggregate_same_scenario_reports(
-            &[r_click_1, r_backfill],
+            &[r_click_1.clone(), r_backfill, {
+                let mut missing = r_click_1;
+                missing.session_meta.integrity_check.telemetry_shots_fired = 0;
+                missing
+            }],
             "1wall 6targets small",
         )
         .expect("点击类聚合应成功");

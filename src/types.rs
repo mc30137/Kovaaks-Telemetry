@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_TRACKED_BOTS: usize = 16;
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct BotSnapshot {
     pub actor_id: u64,
     pub pos: [f32; 3],       // UE4 左手系世界坐标 (X, Y, Z) 单位: cm (+X前, +Y右, +Z上)
@@ -21,6 +21,11 @@ pub struct WorldFrameSnapshot {
     pub cam_fov: f32,           // 水平 FOV (如 103.0)
     pub mouse_dx: i32,          // 本 2ms 窗口内累计 RawInput X counts
     pub mouse_dy: i32,          // 本 2ms 窗口内累计 RawInput Y counts
+    /// Cumulative received mouse WM_INPUT messages at sample time.
+    #[serde(default)]
+    pub raw_input_events: u64,
+    #[serde(default)]
+    pub capture_gap: bool,
     pub lmb_pressed: bool,
     pub shots_fired_total: u32,
     pub shots_hit_total: u32,
@@ -38,6 +43,8 @@ impl Default for WorldFrameSnapshot {
             cam_fov: 103.0,
             mouse_dx: 0,
             mouse_dy: 0,
+            raw_input_events: 0,
+            capture_gap: false,
             lmb_pressed: false,
             shots_fired_total: 0,
             shots_hit_total: 0,
@@ -50,6 +57,9 @@ impl Default for WorldFrameSnapshot {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OfficialPerfSummary {
+    /// Pause count and total paused seconds, when supplied by Stats.csv.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pauses: Option<(usize, f64)>,
     pub perf_file_matched: bool,
     pub scenario_name: String,
     pub scenario_hash: String,
@@ -63,6 +73,9 @@ pub struct OfficialPerfSummary {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IntegrityCheck {
+    /// True when shot coverage or the active-time window could not be reconciled.
+    #[serde(default)]
+    pub incomplete_frame_data: bool,
     pub perf_file_matched: bool,
     pub official_shots_fired: u32,
     pub telemetry_shots_fired: u32,
@@ -75,6 +88,15 @@ pub struct IntegrityCheck {
     /// 开局挂载盲窗基线补偿：命中数补偿量（0 表示未补偿）
     #[serde(default)]
     pub opening_baseline_compensated_hit: u32,
+}
+
+impl IntegrityCheck {
+    pub fn incomplete_frames(&self) -> bool {
+        self.incomplete_frame_data
+            || ((self.perf_file_matched || self.official_shots_fired > 0)
+                && (self.telemetry_shots_fired != self.official_shots_fired
+                    || self.telemetry_shots_hit != self.official_shots_hit))
+    }
 }
 
 /// 对局使用的纯客观物理灵敏度元数据（不含任何主观评分或推荐建议）

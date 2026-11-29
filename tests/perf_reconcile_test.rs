@@ -48,6 +48,7 @@ fn make_full_run_frames() -> Vec<WorldFrameSnapshot> {
 
 fn official_perf() -> OfficialPerfSummary {
     OfficialPerfSummary {
+        pauses: None,
         perf_file_matched: true,
         scenario_name: "1wall 6targets small".to_string(),
         scenario_hash: "7378a811f430b6072d052a75896afb98".to_string(),

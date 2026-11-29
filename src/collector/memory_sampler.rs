@@ -1241,6 +1241,10 @@ impl MemorySampler {
             cam_fov,
             mouse_dx,
             mouse_dy,
+            capture_gap: false,
+            raw_input_events: raw_input
+                .total_events
+                .load(std::sync::atomic::Ordering::Relaxed),
             lmb_pressed,
             shots_fired_total,
             shots_hit_total,

@@ -49,26 +49,16 @@ fn percentile_f32(sorted: &[f32], p: f64) -> f32 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
-/// 估算 RawInput 有效上报率（Hz）：统计存在非零鼠标位移的帧率或与采样率对齐
-fn estimate_raw_input_rate_hz(frames: &[WorldFrameSnapshot], sampling_rate_hz: f32) -> f32 {
-    if frames.len() < 2 {
-        return sampling_rate_hz;
-    }
-    let duration_s = (frames.last().unwrap().timestamp_ms - frames.first().unwrap().timestamp_ms)
-        * 1e-3;
-    if duration_s <= 1e-6 {
-        return sampling_rate_hz;
-    }
-    let nonzero_mouse_frames = frames
-        .iter()
-        .filter(|f| f.mouse_dx != 0 || f.mouse_dy != 0)
-        .count();
-    if nonzero_mouse_frames == 0 {
-        sampling_rate_hz
+/// Observed WM_INPUT messages per second of captured wall time (including idle).
+fn estimate_raw_input_rate_hz(frames: &[WorldFrameSnapshot]) -> f32 {
+    let Some((first, last)) = frames.first().zip(frames.last()) else {
+        return 0.0;
+    };
+    let dt = last.timestamp_ms - first.timestamp_ms;
+    if dt > 0.0 {
+        (last.raw_input_events.saturating_sub(first.raw_input_events) as f64 * 1000.0 / dt) as f32
     } else {
-        let active_rate = (nonzero_mouse_frames as f64 / duration_s) as f32;
-        // 若多数帧均有 RawInput 计数，说明底层轮询率至少达到采样率
-        active_rate.max(sampling_rate_hz)
+        0.0
     }
 }
 
@@ -399,7 +389,7 @@ pub fn analyze_session(
 
     let fov_horizontal = frames.first().map(|f| f.cam_fov).unwrap_or(103.0);
     let sampling_rate_hz = kin.sampling_rate_hz as f32;
-    let raw_input_rate_hz = estimate_raw_input_rate_hz(frames, sampling_rate_hz);
+    let raw_input_rate_hz = estimate_raw_input_rate_hz(frames);
 
     let (session_meta, kills_total, accuracy_pct) = if let Some(p) = perf {
         let acc = if p.official_shots_fired > 0 {
@@ -422,6 +412,12 @@ pub fn analyze_session(
             raw_input_rate_hz,
             fov_horizontal,
             integrity_check: IntegrityCheck {
+                incomplete_frame_data: frames.is_empty()
+                    || frames.iter().any(|f| f.capture_gap)
+                    || telemetry_shots_fired != p.official_shots_fired
+                    || telemetry_shots_hit != p.official_shots_hit
+                    || opening_baseline.fired > 0
+                    || (p.duration_sec > 0.0 && duration_sec_telemetry > p.duration_sec + 1.0),
                 perf_file_matched: p.perf_file_matched,
                 official_shots_fired: p.official_shots_fired,
                 telemetry_shots_fired,
@@ -450,6 +446,7 @@ pub fn analyze_session(
             raw_input_rate_hz,
             fov_horizontal,
             integrity_check: IntegrityCheck {
+                incomplete_frame_data: frames.is_empty() || frames.iter().any(|f| f.capture_gap),
                 perf_file_matched: false,
                 official_shots_fired: 0,
                 telemetry_shots_fired,
@@ -594,6 +591,7 @@ mod tests {
         }
 
         let perf = OfficialPerfSummary {
+            pauses: None,
             perf_file_matched: true,
             scenario_name: "Whisphere Viscose Easier".to_string(),
             scenario_hash: "684cf97b1840961fa62be90b299754fd".to_string(),
@@ -687,6 +685,7 @@ mod tests {
         }
 
         let perf = OfficialPerfSummary {
+            pauses: None,
             perf_file_matched: true,
             scenario_name: "SmoothBot Synthetic".to_string(),
             scenario_hash: "beam_hash".to_string(),
@@ -806,6 +805,7 @@ mod tests {
         }
 
         let perf = OfficialPerfSummary {
+            pauses: None,
             perf_file_matched: true,
             scenario_name: "SmoothBot Perfected Easier".to_string(),
             scenario_hash: "smoothbot".to_string(),
@@ -876,6 +876,7 @@ mod tests {
         }
 
         let perf = OfficialPerfSummary {
+            pauses: None,
             perf_file_matched: true,
             scenario_name: "StaticSwitchingVox".to_string(),
             scenario_hash: "vox".to_string(),
@@ -1087,6 +1088,7 @@ mod tests {
         // 301 帧 @500Hz：每 10 帧 +10 发 / +6 命中，共 30 批 => span 300 发 / 180 命中
         let frames = make_beam_frames(301, 10, 250, 100, 10, 6);
         let perf = OfficialPerfSummary {
+            pauses: None,
             perf_file_matched: true,
             scenario_name: "SmoothBot Viscose".to_string(),
             scenario_hash: "smoothbot".to_string(),
@@ -1158,6 +1160,7 @@ mod tests {
         }
 
         let perf = OfficialPerfSummary {
+            pauses: None,
             perf_file_matched: true,
             scenario_name: "SmoothBot Fast Restart".to_string(),
             scenario_hash: "restart".to_string(),
@@ -1201,6 +1204,7 @@ mod tests {
     fn test_opening_baseline_capped_by_official_count() {
         let frames = make_beam_frames(301, 10, 250, 100, 10, 6);
         let perf = OfficialPerfSummary {
+            pauses: None,
             perf_file_matched: true,
             scenario_name: "SmoothBot Truncated".to_string(),
             scenario_hash: "truncated".to_string(),
@@ -1243,6 +1247,7 @@ mod tests {
     fn test_opening_baseline_skipped_without_headroom() {
         let frames = make_beam_frames(301, 10, 250, 100, 10, 6);
         let perf = OfficialPerfSummary {
+            pauses: None,
             perf_file_matched: true,
             scenario_name: "SmoothBot Complete".to_string(),
             scenario_hash: "complete".to_string(),
@@ -1297,6 +1302,7 @@ mod tests {
         }
 
         let perf = OfficialPerfSummary {
+            pauses: None,
             perf_file_matched: true,
             scenario_name: "1wall6Targets TE".to_string(),
             scenario_hash: "click".to_string(),
@@ -1367,6 +1373,7 @@ mod tests {
 
         // 实验组：官方 perf 已匹配且 official_kills == 0，必须压制启发式伪击杀并将 TTK 归零
         let perf = OfficialPerfSummary {
+            pauses: None,
             perf_file_matched: true,
             scenario_name: "VT Controlsphere Viscose Easier".to_string(),
             scenario_hash: "2458be04be3c4d6923295d790c3e7e06".to_string(),

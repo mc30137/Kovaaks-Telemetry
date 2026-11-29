@@ -170,7 +170,10 @@ pub fn analyze_tracking_with_heatmap(
     }
 
     let mut samples: Vec<TrackedSample> = Vec::with_capacity(frames.len());
-    let mut moving_bot_frames = 0_usize;
+    let mut moving_duration_ms = 0.0;
+    let mut observed_ms = 0.0;
+    let mut on_target_ms = 0.0;
+    let nominal_ms = kin.dt_sec * 1000.0;
 
     for i in 0..frames.len() {
         let bots = active_bots(&frames[i]);
@@ -193,18 +196,9 @@ pub fn analyze_tracking_with_heatmap(
             continue;
         };
 
-        // 仅当玩家视线处于跟靶包络内（<= 25°）时纳入跟靶样本
-        if best_ang > 25.0 {
-            continue;
-        }
-
         let Some(plane) = ViewAlignedPlane::build(frames[i].cam_pos, bot.pos) else {
             continue;
         };
-        let Some(proj) = project_aim_onto_bot(frames[i].cam_pos, frames[i].cam_rot, bot) else {
-            continue;
-        };
-
         // 计算目标相对相机的角速度 (deg/s)：优先使用世界速度投影，若速度字段为 0 则用位置差分兜底
         let vel_world = to_f64_3(bot.vel);
         let (target_vx, target_vy) = if vec3_norm(vel_world) > 1e-3 {
@@ -232,8 +226,25 @@ pub fn analyze_tracking_with_heatmap(
         };
 
         let target_speed_deg_s = (target_vx * target_vx + target_vy * target_vy).sqrt();
+        // Attribute each observed sample its interval. A discontinuity between
+        // samples supplies no evidence about aim during the missing interval.
+        let dt = frames
+            .get(i + 1)
+            .map(|f| f.timestamp_ms - frames[i].timestamp_ms)
+            .filter(|dt| *dt > 0.0 && *dt <= 5.0 * nominal_ms)
+            .unwrap_or(nominal_ms);
+        observed_ms += dt;
         if target_speed_deg_s >= 3.0 {
-            moving_bot_frames += 1;
+            moving_duration_ms += dt;
+        }
+        let Some(proj) = project_aim_onto_bot(frames[i].cam_pos, frames[i].cam_rot, bot) else {
+            continue;
+        };
+        if proj.r_norm <= 1.0 && best_ang < 90.0 {
+            on_target_ms += dt;
+        }
+        if best_ang > 25.0 {
+            continue;
         }
 
         let ang_err_deg = ((proj.delta_yaw_deg as f64).powi(2)
@@ -255,8 +266,7 @@ pub fn analyze_tracking_with_heatmap(
     }
 
     // 判定场景是否适用跟靶分析：存在至少 300ms 以上的移动目标跟踪帧
-    let moving_duration_ms = (moving_bot_frames as f64) * kin.dt_sec * 1000.0;
-    let applicable = moving_duration_ms >= 300.0 && samples.len() >= 50;
+    let applicable = moving_duration_ms >= 300.0;
     if !applicable {
         return (
             TrackingAnalysis {
@@ -307,11 +317,10 @@ pub fn analyze_tracking_with_heatmap(
     };
 
     // 3. 稳态 RMSE 与在靶时间占比
-    let n = samples.len() as f64;
+    let n = samples.len().max(1) as f64;
     let rmse_sq_sum: f64 = samples.iter().map(|s| s.ang_err_deg * s.ang_err_deg).sum();
     let steady_state_rmse_deg = (rmse_sq_sum / n).sqrt() as f32;
-    let on_target_cnt = samples.iter().filter(|s| s.on_target).count();
-    let time_on_target_pct = (on_target_cnt as f64 * 100.0 / n) as f32;
+    let time_on_target_pct = (100.0 * on_target_ms / observed_ms) as f32;
 
     // 4. 按目标瞬时屏幕运动方向划分八方向跟靶动力学，并构建 2D 靶面停留密度网格
     let directional_8way = Some(compute_tracking_directional_8way(
