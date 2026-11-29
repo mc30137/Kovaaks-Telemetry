@@ -1219,7 +1219,16 @@ pub(crate) fn render_overview_page(
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
-                                        .button(tr(lang, "导出离线 HTML", "Export HTML"))
+                                        .add_enabled(
+                                            current_report.is_some_and(|r| {
+                                                !r.session_meta.integrity_check.incomplete_frames()
+                                            }),
+                                            egui::Button::new(tr(
+                                                lang,
+                                                "导出离线 HTML",
+                                                "Export HTML",
+                                            )),
+                                        )
                                         .clicked()
                                     {
                                         if let Some(rep) = current_report {
@@ -2252,6 +2261,7 @@ pub(crate) fn render_rating_page(
 ) -> PageNavActions {
     let mut actions = PageNavActions::default();
     let insights_opt = current_report
+        .filter(|r| !r.session_meta.integrity_check.incomplete_frames())
         .map(|rep| compute_local_session_insights(rep, fallback_sens, grip_key, lang));
 
     egui::CentralPanel::default()
@@ -2374,6 +2384,11 @@ pub(crate) fn render_rating_page(
                     }
                     ui.add_space(12.0);
 
+                    if current_report.is_some_and(|r| r.session_meta.integrity_check.incomplete_frames()) {
+                        ui.label(tr(lang, "逐帧数据不完整，已保留官方成绩，本局跳过评分。",
+                            "Incomplete frame data. Official results are available in history; rating skipped."));
+                        return;
+                    }
                     let (Some(rep), Some(ins)) = (current_report, insights_opt.as_ref()) else {
                         render_section_card(
                             ui,

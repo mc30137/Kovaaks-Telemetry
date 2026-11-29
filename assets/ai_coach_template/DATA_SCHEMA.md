@@ -7,7 +7,8 @@
 - `schema_version`: 数据协议版本号。
 - `session_meta`: 对局元信息：
   - `scenario_name` / `scenario_hash` / `timestamp_utc` / `duration_sec` / `fov_horizontal`
-  - `sampling_rate_hz`（内存采样率，通常约 500Hz）、`raw_input_rate_hz`（鼠标原始输入率）
+  - `sampling_rate_hz`（内存采样率，通常约 500Hz）、`raw_input_rate_hz`（采集区间实际收到的 WM_INPUT 鼠标事件数/秒；静止或旧回放无事件计数时为 0，不代表设备标称回报率）
+  - `integrity_check.incomplete_frame_data` 为真表示逐帧数据或有效训练时长无法对账。保留官方成绩，跳过依赖完整轨迹的教练分析。
   - `integrity_check`: `{ perf_file_matched, official_shots_fired, telemetry_shots_fired, official_shots_hit, telemetry_shots_hit, official_score, opening_baseline_compensated_fired, opening_baseline_compensated_hit }`
   - `sensitivity`（可选，纯客观物理测量参数）：`{ dpi, horizontal_sens, sens_scale, cm_per_360, source }`（仅记录硬件/游戏换算参数，**不包含**任何应用内评分、评级或调参建议）
 - `overall_summary`: `{ accuracy_pct, kills_total, avg_ttk_ms, median_ttk_ms, p90_ttk_ms }`

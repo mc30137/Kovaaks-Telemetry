@@ -508,7 +508,8 @@ fn extract_sens_run_from_report(
     report: &AiCoachSessionReport,
 ) -> Option<CachedSensRun> {
     // 严格剔除回填占位、合成演示与 0 发空局
-    if entry.is_backfill
+    if report.session_meta.integrity_check.incomplete_frames()
+        || entry.is_backfill
         || entry.is_synthetic
         || entry.is_empty_run
         || is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system)
@@ -756,7 +757,7 @@ pub struct SilentSensDiagnosis {
     pub evidence_en: Vec<String>,
 }
 
-/// 静默读取历史 3D 对局（默认取最近 30 局；若已有 >= 3 局携带与当前灵敏度 ±1.0cm 匹配的标记则优先聚焦），
+/// 静默读取历史 3D 对局（默认取最近 30 局；只采纳与当前灵敏度 ±1.0cm 匹配的对局），
 /// 综合定位过冲/欠冲、8–25Hz 生理震颤、点击前牵拉与跟枪速度增益，判断当前灵敏度过高/过低/合适。
 fn evaluate_current_sensitivity_from_history(
     runs: &[&CachedSensRun],
@@ -765,24 +766,17 @@ fn evaluate_current_sensitivity_from_history(
     mousepad_surface: &str,
     mousepad_glide: &str,
 ) -> SilentSensDiagnosis {
-    let mut pool: Vec<&CachedSensRun> = runs.iter().copied().filter(|r| !r.mid_run_changed).collect();
-    pool.sort_by_key(|r| r.epoch_ms);
-
-    let same_cm_runs: Vec<&CachedSensRun> = pool
+    let mut selected: Vec<_> = runs
         .iter()
         .copied()
         .filter(|r| {
-            r.cm_per_360
-                .map(|c| (c - current_cm).abs() <= 1.0)
-                .unwrap_or(false)
+            !r.mid_run_changed
+                && r.cm_per_360
+                    .is_some_and(|cm| (cm - current_cm).abs() <= 1.0)
         })
         .collect();
-
-    let selected: Vec<&CachedSensRun> = if same_cm_runs.len() >= 3 {
-        same_cm_runs.into_iter().rev().take(30).collect()
-    } else {
-        pool.into_iter().rev().take(30).collect()
-    };
+    selected.sort_by_key(|r| std::cmp::Reverse(r.epoch_ms));
+    selected.truncate(30);
 
     if selected.len() < 3 {
         return SilentSensDiagnosis {
@@ -793,8 +787,8 @@ fn evaluate_current_sensitivity_from_history(
             current_cm_per_360: current_cm,
             suggested_cm_per_360: None,
             suggested_delta_pct: 0.0,
-            headline_zh: format!("历史有效 3D 样本不足（{}/3 局）", selected.len()),
-            headline_en: format!("Insufficient 3D history ({}/3 runs)", selected.len()),
+            headline_zh: format!("当前灵敏度的有效 3D 样本不足（{}/3 局）", selected.len()),
+            headline_en: format!("Insufficient 3D history at this sensitivity ({}/3 runs)", selected.len()),
             action_zh: "再完成几局有效 3D 训练后，灵敏度教练将自动静默评估你当前的灵敏度是偏高、偏低还是合适。".to_string(),
             action_en: "Complete at least 3 valid 3D runs for silent automatic sensitivity evaluation.".to_string(),
             evidence_zh: Vec::new(),
@@ -844,7 +838,7 @@ fn evaluate_current_sensitivity_from_history(
 
     if !click_slice.is_empty() {
         let diff = over - under;
-        if diff >= 6.0 || over >= 28.0 {
+        if diff >= 6.0 {
             let pts = if diff >= 14.0 || over >= 34.0 { 1.6 } else { 1.0 };
             high_score += pts * w_click;
             evidence_zh.push(format!(
@@ -859,7 +853,7 @@ fn evaluate_current_sensitivity_from_history(
                 over,
                 under
             ));
-        } else if -diff >= 6.0 || under >= 28.0 {
+        } else if -diff >= 6.0 {
             let pts = if -diff >= 14.0 || under >= 34.0 { 1.6 } else { 1.0 };
             low_score += pts * w_click;
             evidence_zh.push(format!(
@@ -873,6 +867,15 @@ fn evaluate_current_sensitivity_from_history(
                 click_slice.len(),
                 under,
                 over
+            ));
+        } else if over.min(under) >= 28.0 {
+            evidence_zh.push(format!(
+                "过冲 {:.1}% 和欠冲 {:.1}% 均较多，方向不一致",
+                over, under
+            ));
+            evidence_en.push(format!(
+                "Both overshoot ({:.1}%) and undershoot ({:.1}%) are frequent",
+                over, under
             ));
         } else {
             evidence_zh.push(format!(
@@ -2920,6 +2923,45 @@ mod tests {
     }
 
     #[test]
+    fn history_requires_three_runs_at_current_setting() {
+        let old = mk_cached_run(36.0, 9.0, 0.03, 1.0, false);
+        let mut current = old.clone();
+        current.cm_per_360 = Some(50.8);
+        let mut runs = vec![&old; 30];
+        for n in 0..=3 {
+            let d = evaluate_current_sensitivity_from_history(
+                &runs,
+                50.8,
+                TargetGameProfile::HybridArena,
+                "",
+                "",
+            );
+            assert_eq!(d.analyzed_runs, n);
+            assert_eq!(d.level == SilentSensVerdictLevel::InsufficientData, n < 3);
+            runs.push(&current);
+        }
+    }
+
+    #[test]
+    fn mixed_click_errors_follow_the_larger_median() {
+        for (over, under, evidence) in [
+            (28.03, 50.76, "median undershoot"),
+            (50.76, 28.03, "median overshoot"),
+            (35.0, 35.0, "Both overshoot"),
+        ] {
+            let run = mk_cached_run(over, under, 0.03, 1.0, false);
+            let d = evaluate_current_sensitivity_from_history(
+                &[&run; 3],
+                66.4,
+                TargetGameProfile::HybridArena,
+                "",
+                "",
+            );
+            assert!(d.evidence_en.iter().any(|line| line.contains(evidence)));
+        }
+    }
+
+    #[test]
     fn test_silent_sensitivity_diagnosis_detects_high_low_and_optimal() {
         // 1. 过高案例：严重过冲 + 震颤偏高 + 牵拉偏高 -> 判定 TooHigh 并建议增大 cm/360°
         let high_runs = [
@@ -2930,13 +2972,13 @@ mod tests {
         let high_refs: Vec<&CachedSensRun> = high_runs.iter().collect();
         let d_high = evaluate_current_sensitivity_from_history(
             &high_refs,
-            35.0,
+            66.4,
             TargetGameProfile::HybridArena,
             "hard",
             "speed",
         );
         assert_eq!(d_high.level, SilentSensVerdictLevel::TooHigh);
-        assert!(d_high.suggested_cm_per_360.unwrap() > 35.0);
+        assert!(d_high.suggested_cm_per_360.unwrap() > 66.4);
 
         // 2. 过低案例：严重欠冲 + 手臂增益短 + 跟枪滞后 -> 判定 TooLow 并建议缩小 cm/360°
         let low_runs = [
@@ -2964,7 +3006,7 @@ mod tests {
         let ok_refs: Vec<&CachedSensRun> = ok_runs.iter().collect();
         let d_ok = evaluate_current_sensitivity_from_history(
             &ok_refs,
-            50.0,
+            66.4,
             TargetGameProfile::HybridArena,
             "soft",
             "balanced",

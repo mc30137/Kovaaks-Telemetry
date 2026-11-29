@@ -1239,6 +1239,13 @@ pub fn export_sessions_for_web_ai(
             }
         };
         let parsed_report = serde_json::from_str::<AiCoachSessionReport>(&raw_str).ok();
+        if parsed_report.as_ref().is_some_and(|r| {
+            r.session_meta.integrity_check.incomplete_frames()
+                && !is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system)
+        }) {
+            skipped_count += 1;
+            continue;
+        }
         let row = build_objective_row(rows.len(), entry, parsed_report.as_ref(), lang);
         rows.push(row);
 
