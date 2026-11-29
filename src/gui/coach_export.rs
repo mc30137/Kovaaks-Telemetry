@@ -2786,6 +2786,7 @@ mod tests {
                     sens_scale: "valorant".to_string(),
                     cm_per_360: 46.65,
                     source: "manual_settings".to_string(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -2882,6 +2883,7 @@ mod tests {
                     sens_scale: "valorant".to_string(),
                     cm_per_360: 45.36,
                     source: "manual_settings".to_string(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             },

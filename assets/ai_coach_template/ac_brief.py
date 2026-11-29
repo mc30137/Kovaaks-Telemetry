@@ -2259,6 +2259,163 @@ def cmd_sync_memory(runs: List[Dict[str, Any]], cache: sources.CacheIndex) -> in
     return 0
 
 
+def _extract_session_cm_per_360(data: Dict[str, Any]) -> Optional[float]:
+    """提取单局纯客观物理 cm/360°（优先配置值，回退实测 Yaw 回归值；跳过中途改灵敏度废局）。"""
+    meta = data.get("session_meta") or {}
+    sens = meta.get("sensitivity") or {}
+    if not isinstance(sens, dict) or sens.get("mid_run_changed"):
+        return None
+    for key in ("cm_per_360", "empirical_cm_per_360"):
+        val = sens.get(key)
+        if isinstance(val, (int, float)) and 1.0 < float(val) < 250.0:
+            return float(val)
+    return None
+
+
+def _build_sensitivity_bucket_comparison_markdown(
+    sessions: List[Tuple[int, Dict[str, Any]]],
+    scenario_filter: Optional[str] = None,
+) -> str:
+    """按物理 cm/360°（±0.35cm 容差）聚合有效 3D 遥测对局，生成严格去偏的纯客观灵敏度对照简报。
+
+    防污染铁律：绝不输出任何预设评分、损失值或本地拟合最优推荐，仅呈现客观测量统计。
+    """
+    q = (scenario_filter or "").strip().lower()
+    valid_runs: List[Tuple[int, float, Dict[str, Any]]] = []
+    for ts_ms, data in sessions:
+        if not _route3_is_valid_3d(data):
+            continue
+        meta = data.get("session_meta") or {}
+        sc = (meta.get("scenario_name") or "").strip()
+        if q and q not in sc.lower():
+            continue
+        cm = _extract_session_cm_per_360(data)
+        if cm is None:
+            continue
+        valid_runs.append((ts_ms, cm, data))
+
+    if not valid_runs:
+        scope_txt = scenario_filter if scenario_filter else "全部有效 3D 场景"
+        return (
+            f"# 跨灵敏度物理梯度客观对比（{scope_txt}）\n\n"
+            "当前范围内暂无携带有效 `cm/360°` 元数据的 3D 遥测对局。\n"
+        )
+
+    valid_runs.sort(key=lambda x: x[1])
+    groups: List[Tuple[float, List[Tuple[int, float, Dict[str, Any]]]]] = []
+    for item in valid_runs:
+        cm = item[1]
+        if groups and abs(cm - groups[-1][0]) <= 0.35:
+            groups[-1][1].append(item)
+            new_c = sum(x[1] for x in groups[-1][1]) / len(groups[-1][1])
+            groups[-1] = (new_c, groups[-1][1])
+        else:
+            groups.append((cm, [item]))
+
+    def _med(vals: List[float]) -> Optional[float]:
+        return statistics.median(vals) if vals else None
+
+    lines = [
+        "# AI 灵敏度生物力学客观对比表（`ac_brief.py --sens-audit`）",
+        "",
+        "> 严格去偏协议：仅聚合 500Hz 3D 遥测与 1000Hz RawInput 的客观统计（同档位 >= 2 局自动剔除第 1 局冷启动热身），不包含任何本地主观评分或推荐灵敏度。",
+        f"- 筛选范围: `{scenario_filter or '全部有效 3D 场景'}` | 有效对局: `{len(valid_runs)}` 局 | 物理档位: `{len(groups)}` 档",
+        "",
+        "| 物理 cm/360° | 计分(总) | 命中率中位 | 一步到位% | 过冲% | 欠冲% | 微调 ms | 8-25Hz 震颤 | LDLJ 平滑度 | 跟枪 Gain/RMSE/折返 | <3° / 3-18° / >18° 增益 | 实测 R² |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|",
+    ]
+
+    for center_cm, grp in groups:
+        grp_sorted = sorted(grp, key=lambda x: x[0])
+        scored = grp_sorted[1:] if len(grp_sorted) >= 2 else grp_sorted
+
+        accs: List[float] = []
+        on_t: List[float] = []
+        over: List[float] = []
+        under: List[float] = []
+        micros: List[float] = []
+        tremors: List[float] = []
+        ldljs: List[float] = []
+        tr_gains: List[float] = []
+        tr_rmses: List[float] = []
+        tr_revs: List[float] = []
+        g_micro: List[float] = []
+        g_wrist: List[float] = []
+        g_arm: List[float] = []
+        r2s: List[float] = []
+
+        for _ts, _cm, d in scored:
+            ov = d.get("overall_summary") or {}
+            if isinstance(ov.get("accuracy_pct"), (int, float)):
+                accs.append(float(ov["accuracy_pct"]))
+            fk = d.get("flick_kinetics") or {}
+            il = fk.get("initial_landing_classification_pct") or {}
+            if isinstance(il.get("on_target_initial"), (int, float)):
+                on_t.append(float(il["on_target_initial"]))
+            if isinstance(il.get("overshoot"), (int, float)):
+                over.append(float(il["overshoot"]))
+            if isinstance(il.get("undershoot"), (int, float)):
+                under.append(float(il["undershoot"]))
+            rtf = d.get("reaction_time_funnel_ms") or {}
+            if isinstance(rtf.get("micro_correction_avg"), (int, float)):
+                micros.append(float(rtf["micro_correction_avg"]))
+            sm = d.get("smoothness_and_mechanics") or {}
+            if isinstance(sm.get("high_freq_tremor_8_25hz_power_ratio"), (int, float)):
+                tremors.append(float(sm["high_freq_tremor_8_25hz_power_ratio"]))
+            if isinstance(sm.get("log_dimensionless_jerk_avg"), (int, float)) and abs(float(sm["log_dimensionless_jerk_avg"])) > 1e-4:
+                ldljs.append(float(sm["log_dimensionless_jerk_avg"]))
+            tr = d.get("tracking_analysis") or {}
+            if tr.get("applicable") and isinstance(tr.get("velocity_gain_mean"), (int, float)) and float(tr["velocity_gain_mean"]) > 0.05:
+                tr_gains.append(float(tr["velocity_gain_mean"]))
+                if isinstance(tr.get("steady_state_rmse_deg"), (int, float)):
+                    tr_rmses.append(float(tr["steady_state_rmse_deg"]))
+                if isinstance(tr.get("reversal_reaction_latency_ms_avg"), (int, float)):
+                    tr_revs.append(float(tr["reversal_reaction_latency_ms_avg"]))
+            if not d.get("is_beam_tracking_session"):
+                for ev in (d.get("shot_events") or []):
+                    lr = ev.get("landing_ratio")
+                    ang = ev.get("flick_angle_deg")
+                    if not isinstance(lr, (int, float)) or not isinstance(ang, (int, float)):
+                        continue
+                    lr_f = float(lr)
+                    ang_f = abs(float(ang))
+                    if 0.1 < lr_f <= 3.0:
+                        if ang_f < 3.0:
+                            g_micro.append(lr_f)
+                        elif ang_f <= 18.0:
+                            g_wrist.append(lr_f)
+                        else:
+                            g_arm.append(lr_f)
+            sens = ((d.get("session_meta") or {}).get("sensitivity") or {})
+            r2 = sens.get("empirical_yaw_r2")
+            if isinstance(r2, (int, float)) and float(r2) > 0.01:
+                r2s.append(float(r2))
+
+        def _f(v: Optional[float], fmt: str) -> str:
+            return fmt.format(v) if v is not None else "—"
+
+        tr_col = (
+            f"{_f(_med(tr_gains), '{:.2f}')} / {_f(_med(tr_rmses), '{:.2f}°')} / {_f(_med(tr_revs), '{:.0f}ms')}"
+            if tr_gains
+            else "—"
+        )
+        ang_col = f"{_f(_med(g_micro), '{:.2f}')} / {_f(_med(g_wrist), '{:.2f}')} / {_f(_med(g_arm), '{:.2f}')}"
+        lines.append(
+            f"| {center_cm:.2f} | {len(scored)} ({len(grp_sorted)}) | {_f(_med(accs), '{:.1f}%')} | "
+            f"{_f(_med(on_t), '{:.1f}%')} | {_f(_med(over), '{:.1f}%')} | {_f(_med(under), '{:.1f}%')} | "
+            f"{_f(_med(micros), '{:.1f}')} | {_f(_med(tremors), '{:.4f}')} | {_f(_med(ldljs), '{:.2f}')} | "
+            f"{tr_col} | {ang_col} | {_f(_med(r2s), '{:.4f}')} |"
+        )
+
+    lines.extend([
+        "",
+        "## AI 教练独立审计提示",
+        "1. 优先排查是否存在 8-25Hz 高频震颤升高、手腕(3-18°)与手臂(>18°)增益断层或实测 R² < 0.94 的鼠标加速伪影。",
+        "2. 仅依据上述客观物理对照表与玩家握法/鼠标垫档案，独立给出物理 `cm/360°` 甜点区间与下一轮受控实验档位。",
+    ])
+    return "\n".join(lines) + "\n"
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -2278,6 +2435,7 @@ def main() -> int:
     ap.add_argument("--local-only", action="store_true", help="强制使用本地运动学引擎重算（不读 AC 派生表）")
     ap.add_argument("--no-mark", action="store_true", help="不更新 .state.json / coach_state.json 已分析状态")
     ap.add_argument("--exported", action="store_true", help="读取 exported_sessions/ 中尚未分析的导出对局并生成 Route 3 简报")
+    ap.add_argument("--sens-audit", action="store_true", help="按物理 cm/360° 分档生成纯客观灵敏度生物力学对照表（供 AI 独立裁决）")
     ap.add_argument("--mark-analyzed", nargs="+", metavar="KEY", help="手动将指定 session_key 标记为已分析并回写 state/coach_state.json")
     ap.add_argument("--mark-all-exported", action="store_true", help="将 exported_sessions/ 中所有已导出对局批量标记为已分析")
     ap.add_argument("--mark-all-sessions", action="store_true", help="将 exported_sessions/ 与 ../sessions/ 中的全部 Route 3 对局批量标记为已分析（适用于全量复盘后）")
@@ -2320,6 +2478,30 @@ def main() -> int:
             force=args.force,
             no_mark=args.no_mark,
         )
+
+    if args.sens_audit:
+        sens_md = _build_sensitivity_bucket_comparison_markdown(
+            _collect_route3_sessions(),
+            scenario_filter=args.scenario,
+        )
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as f:
+                f.write(sens_md)
+            print(f"已写入 {args.out}")
+        if args.clip:
+            try:
+                subprocess.run(
+                    "clip",
+                    input=sens_md.encode("utf-16-le") if os.name == "nt" else sens_md.encode(),
+                    shell=False,
+                    check=True,
+                )
+                print("已复制到剪贴板")
+            except Exception as e:
+                print(f"复制失败: {e}")
+        if not args.out and not args.clip:
+            print(sens_md)
+        return 0
 
     cache = sources.CacheIndex()
     analyses = sources.index_ac_analyses(cache=cache)

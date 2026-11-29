@@ -17,7 +17,7 @@ use eframe::egui::{
 use crate::collector::perf_watcher::detect_kovaaks_game_dir;
 use crate::collector::sensitivity::{
     compute_cm_per_360, detect_kovaaks_sensitivity, normalize_sens_scale, scale_display_name,
-    DetectedKovaaksSens,
+    DetectedKovaaksSens, SensScale,
 };
 use crate::gui::coach_export::{CoachExportModal, CoachOverlayAction};
 use crate::gui::coach_panel::AiCoachPanel;
@@ -35,9 +35,11 @@ use crate::gui::local_insights::FocusYAxisHint;
 use crate::gui::pages::{
     render_overview_page, render_rating_page, OverviewUiState, PageNavActions,
 };
+use crate::gui::sens_lab::{render_sens_lab_page, SensLabState};
 use crate::gui::settings::{
     ai_coach_dir_for_save_dir, build_steam_launch_option, effective_daily_goal_runs,
-    inspect_ai_coach_workspace, load_app_settings, open_folder_in_explorer,
+    format_mouse_summary, format_mousepad_summary, inspect_ai_coach_workspace, load_app_settings,
+    normalize_mousepad_glide, normalize_mousepad_surface, open_folder_in_explorer,
     query_windows_autostart_enabled, resolve_data_save_dir, resolve_effective_sensitivity_meta,
     save_app_settings, scaffold_ai_coach_workspace, sessions_dir_for_save_dir,
     set_windows_autostart, spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach,
@@ -152,6 +154,8 @@ enum PrimaryNavPage {
     Overview,
     /// 应用内能力评分（六维雷达图、分项评分、手部紧张度 0–100 + 10 段走势）
     Rating,
+    /// 灵敏度实验室（交错式 5 档测试向导、物理 cm/360° 拟合曲线与纯客观 AI 裁判包导出）
+    SensLab,
     /// 历史记录（保持原样：左侧历史对局边栏 + 右侧 7-Tab 原始 3D 遥测看板）
     History,
     /// 软件设置（数据保存路径、`AI Coach` Agent 工作区初始化、启动方式与硬件档案）
@@ -174,7 +178,10 @@ pub struct KovaaksCoachApp {
     sens_scale_input: String,
     grip_style_input: String,
     mouse_model_input: String,
-    mousepad_input: String,
+    mouse_weight_input: String,
+    mousepad_surface_input: String,
+    mousepad_glide_input: String,
+    hw_autosave_notice: Option<String>,
     detected_sens: Option<DetectedKovaaksSens>,
     cached_sensitivity_meta: Option<SensitivityMeta>,
     auto_start_enabled: bool,
@@ -184,6 +191,7 @@ pub struct KovaaksCoachApp {
     html_export_feedback: Option<(bool, String, Option<PathBuf>)>,
     pending_shot_jump: Option<(u32, FocusYAxisHint)>,
     overview_state: OverviewUiState,
+    sens_lab_state: SensLabState,
     coach_export_modal: CoachExportModal,
     updater: AppUpdater,
     folder_picker_result: FolderPickerSlot,
@@ -315,6 +323,8 @@ impl KovaaksCoachApp {
             resolve_effective_sensitivity_meta(&settings, detected_sens.as_ref());
         let dpi_input = if settings.mouse_dpi > 0 {
             settings.mouse_dpi.to_string()
+        } else if let Some(k_dpi) = detected_sens.as_ref().and_then(|d| d.dpi) {
+            k_dpi.to_string()
         } else {
             "800".to_string()
         };
@@ -338,7 +348,21 @@ impl KovaaksCoachApp {
             settings.grip_style.clone()
         };
         let mouse_model_input = settings.mouse_model.clone();
-        let mousepad_input = settings.mousepad_type.clone();
+        let mouse_weight_input = if settings.mouse_weight_g > 0 {
+            settings.mouse_weight_g.to_string()
+        } else {
+            String::new()
+        };
+        let mousepad_surface_input =
+            normalize_mousepad_surface(&settings.mousepad_surface).to_string();
+        let mousepad_glide_input = {
+            let norm = normalize_mousepad_glide(&settings.mousepad_type);
+            if !norm.is_empty() {
+                norm.to_string()
+            } else {
+                settings.mousepad_type.clone()
+            }
+        };
         let auto_start_enabled = std::env::current_exe()
             .ok()
             .map(|exe| query_windows_autostart_enabled(&exe))
@@ -372,7 +396,10 @@ impl KovaaksCoachApp {
             sens_scale_input,
             grip_style_input,
             mouse_model_input,
-            mousepad_input,
+            mouse_weight_input,
+            mousepad_surface_input,
+            mousepad_glide_input,
+            hw_autosave_notice: None,
             detected_sens,
             cached_sensitivity_meta,
             auto_start_enabled,
@@ -384,6 +411,7 @@ impl KovaaksCoachApp {
                 daily_goal: initial_daily_goal,
                 ..OverviewUiState::default()
             },
+            sens_lab_state: SensLabState::default(),
             coach_export_modal,
             updater: AppUpdater::default(),
             folder_picker_result: Arc::new(Mutex::new(None)),
@@ -559,25 +587,39 @@ impl KovaaksCoachApp {
             self.sens_scale_input = d.sens_scale.clone();
             self.settings.horizontal_sens = 0.0;
             self.settings.sens_scale = d.sens_scale.clone();
+            if let Some(k_dpi) = d.dpi.filter(|&v| (100..=32000).contains(&v)) {
+                self.dpi_input = k_dpi.to_string();
+                self.settings.mouse_dpi = k_dpi;
+            }
             let _ = save_app_settings(&self.data_root, &self.settings);
             self.cached_sensitivity_meta =
                 resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
+            if let Some(ref meta) = self.cached_sensitivity_meta {
+                self.sens_lab_state.apply_live_sensitivity(meta);
+            }
             if let Ok(mut g) = self.shared_state.lock() {
                 g.sensitivity_meta = self.cached_sensitivity_meta.clone();
             }
+            let extra = self
+                .cached_sensitivity_meta
+                .as_ref()
+                .map(|m| format!(" · {} DPI · {:.2} cm/360°", m.dpi, m.cm_per_360))
+                .unwrap_or_default();
             self.settings_feedback = Some((
                 false,
                 match self.lang {
                     UiLang::Zh => format!(
-                        "已自动读取 KovaaK's 灵敏度：{:.4}（{}，来自 {}）",
+                        "已自动读取 KovaaK's 灵敏度：{:.4}（{}{}，来自 {}）",
                         d.horizontal_sens,
                         scale_display_name(&d.sens_scale),
+                        extra,
                         d.source_path.display()
                     ),
                     UiLang::En => format!(
-                        "Detected KovaaK's sens: {:.4} ({}) from {}",
+                        "Detected KovaaK's sens: {:.4} ({}{}) from {}",
                         d.horizontal_sens,
                         scale_display_name(&d.sens_scale),
+                        extra,
                         d.source_path.display()
                     ),
                 },
@@ -587,11 +629,72 @@ impl KovaaksCoachApp {
                 true,
                 tr(
                     self.lang,
-                    "未找到 KovaaK's 本地 weaponsettings.ini，请确认游戏目录或手动填写。",
-                    "Could not find weaponsettings.ini; verify game dir or enter manually.",
+                    "未找到 KovaaK's 本地 PrimaryUserSettings.json / weaponsettings.ini，请确认游戏目录或手动填写。",
+                    "Could not find PrimaryUserSettings.json or weaponsettings.ini; verify game dir or enter manually.",
                 )
                 .to_string(),
             ));
+        }
+    }
+
+    /// 静默自动持久化硬件与灵敏度设置（每次有效修改即时写入 `telemetry_settings.json`，无需手动再点保存）。
+    /// 当仅改动 DPI/外设而未手动改灵敏度文本时，保持 `horizontal_sens == 0.0` 以继续自动跟踪 KovaaK's 配置。
+    fn auto_save_hardware_settings(&mut self, sens_edited: bool) {
+        if let Ok(parsed_dpi) = self.dpi_input.trim().parse::<u32>() {
+            if (100..=32000).contains(&parsed_dpi) {
+                self.settings.mouse_dpi = parsed_dpi;
+            }
+        }
+        if sens_edited {
+            let parsed_sens = self
+                .sens_input
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            self.settings.horizontal_sens = parsed_sens;
+        }
+        self.settings.sens_scale = normalize_sens_scale(&self.sens_scale_input).to_string();
+        self.settings.grip_style = self.grip_style_input.clone();
+        self.settings.mouse_model = self.mouse_model_input.trim().to_string();
+        if self.mouse_weight_input.trim().is_empty() {
+            self.settings.mouse_weight_g = 0;
+        } else if let Ok(w) = self.mouse_weight_input.trim().parse::<u16>() {
+            if (10..=500).contains(&w) {
+                self.settings.mouse_weight_g = w;
+            }
+        }
+        self.settings.mousepad_surface =
+            normalize_mousepad_surface(&self.mousepad_surface_input).to_string();
+        self.settings.mousepad_type = {
+            let norm = normalize_mousepad_glide(&self.mousepad_glide_input);
+            if !norm.is_empty() {
+                norm.to_string()
+            } else {
+                self.mousepad_glide_input.trim().to_string()
+            }
+        };
+
+        if save_app_settings(&self.data_root, &self.settings).is_ok() {
+            self.cached_sensitivity_meta =
+                resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
+            if let Some(ref meta) = self.cached_sensitivity_meta {
+                self.sens_lab_state.apply_live_sensitivity(meta);
+            }
+            if let Ok(mut g) = self.shared_state.lock() {
+                g.sensitivity_meta = self.cached_sensitivity_meta.clone();
+            }
+            if ai_coach_dir_for_save_dir(&self.data_save_dir).is_dir() {
+                let _ = sync_hardware_profile_to_ai_coach(
+                    &self.data_save_dir,
+                    &self.settings,
+                    self.detected_sens.as_ref(),
+                );
+            }
+            self.hw_autosave_notice = Some(
+                tr(self.lang, "✓ 已自动保存", "✓ Auto-saved").to_string(),
+            );
         }
     }
 
@@ -611,7 +714,23 @@ impl KovaaksCoachApp {
         self.settings.sens_scale = normalize_sens_scale(&self.sens_scale_input).to_string();
         self.settings.grip_style = self.grip_style_input.clone();
         self.settings.mouse_model = self.mouse_model_input.trim().to_string();
-        self.settings.mousepad_type = self.mousepad_input.trim().to_string();
+        self.settings.mouse_weight_g = self
+            .mouse_weight_input
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|w| (10..=500).contains(w))
+            .unwrap_or(0);
+        self.settings.mousepad_surface =
+            normalize_mousepad_surface(&self.mousepad_surface_input).to_string();
+        self.settings.mousepad_type = {
+            let norm = normalize_mousepad_glide(&self.mousepad_glide_input);
+            if !norm.is_empty() {
+                norm.to_string()
+            } else {
+                self.mousepad_glide_input.trim().to_string()
+            }
+        };
 
         if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
             self.settings_feedback = Some((true, err));
@@ -619,9 +738,15 @@ impl KovaaksCoachApp {
         }
         self.cached_sensitivity_meta =
             resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
+        if let Some(ref meta) = self.cached_sensitivity_meta {
+            self.sens_lab_state.apply_live_sensitivity(meta);
+        }
         if let Ok(mut g) = self.shared_state.lock() {
             g.sensitivity_meta = self.cached_sensitivity_meta.clone();
         }
+        self.hw_autosave_notice = Some(
+            tr(self.lang, "✓ 已保存并同步", "✓ Saved & Synced").to_string(),
+        );
         match sync_hardware_profile_to_ai_coach(
             &self.data_save_dir,
             &self.settings,
@@ -1043,6 +1168,52 @@ impl eframe::App for KovaaksCoachApp {
                 );
                 self.apply_page_nav_actions(actions, &mut requested_session);
             }
+            PrimaryNavPage::SensLab => {
+                let cur_dpi = self
+                    .dpi_input
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&d| (100..=32000).contains(&d))
+                    .unwrap_or_else(|| {
+                        if self.settings.mouse_dpi > 0 {
+                            self.settings.mouse_dpi
+                        } else {
+                            800
+                        }
+                    });
+                let parsed_weight = self
+                    .mouse_weight_input
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|w| (10..=500).contains(w))
+                    .unwrap_or(self.settings.mouse_weight_g);
+                let mouse_sum = format_mouse_summary(&self.mouse_model_input, parsed_weight);
+                let pad_sum = format_mousepad_summary(
+                    &self.mousepad_surface_input,
+                    &self.mousepad_glide_input,
+                );
+                let sens_actions = render_sens_lab_page(
+                    ctx,
+                    self.lang,
+                    &self.data_save_dir,
+                    &self.sessions,
+                    self.cached_sensitivity_meta.as_ref(),
+                    cur_dpi,
+                    &self.sens_scale_input,
+                    &self.grip_style_input,
+                    &mouse_sum,
+                    &pad_sum,
+                    &self.mousepad_surface_input,
+                    &self.mousepad_glide_input,
+                    &mut self.sens_lab_state,
+                );
+                if let Some(new_dpi) = sens_actions.updated_dpi {
+                    self.dpi_input = new_dpi.to_string();
+                    self.auto_save_hardware_settings(false);
+                }
+            }
             PrimaryNavPage::Settings => {
                 self.render_settings_page(ctx);
             }
@@ -1394,7 +1565,24 @@ impl KovaaksCoachApp {
                 }
                 ui.add_space(6.0);
 
-                // 4. AI 教练（点击弹出新一层导出与状态页面）
+                // 4. 灵敏度教练（静默历史评估 + 多梯度拟合 + 纯客观 AI 裁判包）
+                let is_sens_lab =
+                    self.active_page == PrimaryNavPage::SensLab && !self.show_ai_coach_modal;
+                if render_nav_menu_button(
+                    ui,
+                    tr(lang, "灵敏度教练", "Sens Coach"),
+                    is_sens_lab,
+                    palette::TEXT_PRIMARY,
+                    None,
+                )
+                .clicked()
+                {
+                    self.active_page = PrimaryNavPage::SensLab;
+                    self.show_ai_coach_modal = false;
+                }
+                ui.add_space(6.0);
+
+                // 5. AI 教练（点击弹出新一层导出与状态页面）
                 let badge_text = if pending_count > 0 {
                     Some(format!("{}", pending_count))
                 } else {
@@ -2067,36 +2255,55 @@ impl KovaaksCoachApp {
                                 });
                                 ui.add_space(8.0);
 
+                                let mut hw_changed = false;
+                                let mut sens_edited = false;
+
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new("DPI:").size(12.0).color(palette::TEXT_PRIMARY));
-                                    ui.add(
+                                    let dpi_resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.dpi_input)
                                             .hint_text("800")
                                             .desired_width(68.0),
                                     );
+                                    if dpi_resp.changed() {
+                                        if let Ok(d) = self.dpi_input.trim().parse::<u32>() {
+                                            if (100..=32000).contains(&d) {
+                                                hw_changed = true;
+                                            }
+                                        }
+                                    }
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(tr(lang, "游戏灵敏度:", "Sens:"))
                                             .size(12.0)
                                             .color(palette::TEXT_PRIMARY),
                                     );
-                                    ui.add(
+                                    let sens_resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.sens_input)
-                                            .hint_text("0.35")
+                                            .hint_text("1.24")
                                             .desired_width(78.0),
                                     );
+                                    if sens_resp.changed() {
+                                        hw_changed = true;
+                                        sens_edited = true;
+                                    }
                                     ui.add_space(6.0);
+                                    let prev_scale = self.sens_scale_input.clone();
                                     egui::ComboBox::from_id_source("settings_sens_scale_combo")
                                         .selected_text(scale_display_name(&self.sens_scale_input))
+                                        .width(205.0)
                                         .show_ui(ui, |ui| {
-                                            for k in ["valorant", "cs2", "ow2", "r6", "cm360"] {
+                                            for sc in SensScale::ALL_SELECTABLE {
                                                 ui.selectable_value(
                                                     &mut self.sens_scale_input,
-                                                    k.to_string(),
-                                                    scale_display_name(k),
+                                                    sc.as_key().to_string(),
+                                                    sc.display_name(),
                                                 );
                                             }
                                         });
+                                    if self.sens_scale_input != prev_scale {
+                                        hw_changed = true;
+                                    }
 
                                     let live_dpi = self.dpi_input.trim().parse::<u32>().unwrap_or(800);
                                     let live_sens =
@@ -2109,9 +2316,8 @@ impl KovaaksCoachApp {
                                             &format!("≈ {:.2} cm/360°", cm),
                                             palette::CYAN,
                                         );
-                                        if normalize_sens_scale(&self.sens_scale_input) != "cm360"
-                                            && live_dpi > 0
-                                        {
+                                        let norm_sc = normalize_sens_scale(&self.sens_scale_input);
+                                        if norm_sc != "cm360" && norm_sc != "in360" && live_dpi > 0 {
                                             render_mini_pill(
                                                 ui,
                                                 &format!("eDPI {:.0}", live_dpi as f32 * live_sens),
@@ -2119,6 +2325,39 @@ impl KovaaksCoachApp {
                                             );
                                         }
                                     }
+                                });
+
+                                ui.add_space(4.0);
+                                egui::CollapsingHeader::new(
+                                    RichText::new(tr(
+                                        lang,
+                                        "？找不到你的游戏？查看如何直接提取或换算 cm/360°",
+                                        "? Game not listed? How to extract or convert cm/360°",
+                                    ))
+                                    .size(11.0)
+                                    .color(palette::TEXT_SECONDARY),
+                                )
+                                .id_source("settings_cm360_help_header")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "1. 最省事（让 KovaaK's 帮你换算）：部分含 FOV 非线性缩放的游戏（如 PUBG、战地系列、GTA 5 等）在不同 FOV 下偏航系数不固定，容易算错；你可以在 KovaaK's 主设置里填好该游戏灵敏度后，点击上方「自动读取 KovaaK's 灵敏度」，程序会直接同步你的真实 DPI 与灵敏度。",
+                                            "1. Easiest: games with FOV-dependent scaling (PUBG, Battlefield, GTA 5) have no single constant yaw ratio. Set it in KovaaK's and click Auto-Detect above.",
+                                        ))
+                                        .size(11.0)
+                                        .color(palette::TEXT_SECONDARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "2. 手动填入通用物理值：用在线灵敏度换算器，或用尺子实测鼠标水平移动多少厘米刚好让游戏内角色转身 360°，然后在比例下拉选择「cm/360°（通用物理灵敏度）」并填入测得的厘米数即可（所有训练与 AI 分析均以物理 cm/360° 为最终标准）。",
+                                            "2. Manual universal value: convert via a sensitivity calculator or measure horizontal cm per 360° in-game, select 'cm/360°', and enter that number directly.",
+                                        ))
+                                        .size(11.0)
+                                        .color(palette::TEXT_MUTED),
+                                    );
                                 });
 
                                 ui.add_space(8.0);
@@ -2136,6 +2375,7 @@ impl KovaaksCoachApp {
                                     } else {
                                         selected_grip.en_name
                                     };
+                                    let prev_grip = self.grip_style_input.clone();
                                     egui::ComboBox::from_id_source("settings_grip_combo")
                                         .selected_text(grip_lbl)
                                         .width(240.0)
@@ -2153,6 +2393,9 @@ impl KovaaksCoachApp {
                                                 );
                                             }
                                         });
+                                    if self.grip_style_input != prev_grip {
+                                        hw_changed = true;
+                                    }
                                     ui.label(
                                         RichText::new(if lang == UiLang::Zh {
                                             selected_grip.zh_brief
@@ -2167,34 +2410,130 @@ impl KovaaksCoachApp {
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
-                                        RichText::new(tr(lang, "鼠标型号/重量:", "Mouse:"))
+                                        RichText::new(tr(lang, "鼠标型号:", "Mouse Model:"))
                                             .size(12.0)
                                             .color(palette::TEXT_PRIMARY),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.mouse_model_input)
-                                            .hint_text("GPX2 (60g)")
-                                            .desired_width(160.0),
-                                    );
-                                    ui.add_space(8.0);
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.mouse_model_input)
+                                                .hint_text("GPX2 / OP1 8k")
+                                                .desired_width(150.0),
+                                        )
+                                        .changed()
+                                    {
+                                        hw_changed = true;
+                                    }
+                                    ui.add_space(6.0);
                                     ui.label(
-                                        RichText::new(tr(lang, "鼠标垫类型:", "Mousepad:"))
+                                        RichText::new(tr(lang, "鼠标重量:", "Weight:"))
                                             .size(12.0)
                                             .color(palette::TEXT_PRIMARY),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.mousepad_input)
-                                            .hint_text("balanced / control / speed")
-                                            .desired_width(180.0),
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.mouse_weight_input)
+                                                .hint_text("60")
+                                                .desired_width(52.0),
+                                        )
+                                        .changed()
+                                    {
+                                        hw_changed = true;
+                                    }
+                                    ui.label(
+                                        RichText::new("g")
+                                            .size(12.0)
+                                            .color(palette::TEXT_SECONDARY),
                                     );
+                                });
+
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(lang, "鼠标垫类型:", "Mousepad Surface:"))
+                                            .size(12.0)
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+                                    let surf_disp = match self.mousepad_surface_input.as_str() {
+                                        "soft" => tr(lang, "软垫（布垫等）", "Soft (Cloth)"),
+                                        "hard" => tr(lang, "硬垫（玻璃垫/树脂垫等）", "Hard (Glass/Resin)"),
+                                        _ => tr(lang, "请选择类型", "Select Surface"),
+                                    };
+                                    let prev_surf = self.mousepad_surface_input.clone();
+                                    egui::ComboBox::from_id_source("settings_mousepad_surface_combo")
+                                        .selected_text(surf_disp)
+                                        .width(195.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.mousepad_surface_input,
+                                                String::new(),
+                                                tr(lang, "未选择", "Unset"),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.mousepad_surface_input,
+                                                "soft".to_string(),
+                                                tr(lang, "软垫（布垫等）", "Soft (Cloth)"),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.mousepad_surface_input,
+                                                "hard".to_string(),
+                                                tr(lang, "硬垫（玻璃垫/树脂垫等）", "Hard (Glass/Resin)"),
+                                            );
+                                        });
+                                    if self.mousepad_surface_input != prev_surf {
+                                        hw_changed = true;
+                                        if !self.mousepad_surface_input.is_empty()
+                                            && normalize_mousepad_glide(&self.mousepad_glide_input).is_empty()
+                                        {
+                                            self.mousepad_glide_input = "balanced".to_string();
+                                        }
+                                    }
+
+                                    if !self.mousepad_surface_input.is_empty()
+                                        || !self.mousepad_glide_input.trim().is_empty()
+                                    {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(tr(lang, "滑度阻尼:", "Glide:"))
+                                                .size(12.0)
+                                                .color(palette::TEXT_PRIMARY),
+                                        );
+                                        let glide_disp = match normalize_mousepad_glide(&self.mousepad_glide_input) {
+                                            "control" => tr(lang, "控制 (Control)", "Control"),
+                                            "balanced" => tr(lang, "均衡 (Balanced)", "Balanced"),
+                                            "speed" => tr(lang, "速度 (Speed)", "Speed"),
+                                            _ => tr(lang, "请选择滑度", "Select Glide"),
+                                        };
+                                        let prev_glide = self.mousepad_glide_input.clone();
+                                        egui::ComboBox::from_id_source("settings_mousepad_glide_combo")
+                                            .selected_text(glide_disp)
+                                            .width(140.0)
+                                            .show_ui(ui, |ui| {
+                                                for (k, zh, en) in [
+                                                    ("control", "控制 (Control)", "Control"),
+                                                    ("balanced", "均衡 (Balanced)", "Balanced"),
+                                                    ("speed", "速度 (Speed)", "Speed"),
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut self.mousepad_glide_input,
+                                                        k.to_string(),
+                                                        tr(lang, zh, en),
+                                                    );
+                                                }
+                                            });
+                                        if self.mousepad_glide_input != prev_glide {
+                                            hw_changed = true;
+                                        }
+                                    }
+
                                     ui.add_space(10.0);
                                     if ui
                                         .add(
                                             egui::Button::new(
                                                 RichText::new(tr(
                                                     lang,
-                                                    "保存并同步至 AI Coach 档案",
-                                                    "Save & Sync to AI Coach Profile",
+                                                    "立即同步至 AI Coach 档案",
+                                                    "Sync to AI Coach Profile",
                                                 ))
                                                 .strong()
                                                 .color(palette::TEXT_DARK),
@@ -2207,7 +2546,18 @@ impl KovaaksCoachApp {
                                     {
                                         self.apply_hardware_profile_and_sync();
                                     }
+                                    if let Some(ref note) = self.hw_autosave_notice {
+                                        ui.label(
+                                            RichText::new(note)
+                                                .size(11.5)
+                                                .color(palette::GREEN),
+                                        );
+                                    }
                                 });
+
+                                if hw_changed {
+                                    self.auto_save_hardware_settings(sens_edited);
+                                }
                             },
                         );
 

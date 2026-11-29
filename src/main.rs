@@ -8,7 +8,9 @@ use kovaaks_telemetry::collector::perf_watcher::{
     CounterDropOutcome, PerfWatcher,
 };
 use kovaaks_telemetry::collector::raw_input::{spawn_raw_input_thread, RawInputAccumulator};
-use kovaaks_telemetry::collector::sensitivity::detect_kovaaks_sensitivity;
+use kovaaks_telemetry::collector::sensitivity::{
+    compute_cm_per_360, detect_kovaaks_sensitivity, estimate_empirical_yaw_from_frames,
+};
 use kovaaks_telemetry::exporter::ai_coach_schema::analyze_session;
 use kovaaks_telemetry::gui::settings::{load_app_settings, resolve_effective_sensitivity_meta};
 use kovaaks_telemetry::gui::{launch_gui, AppSharedState, CollectorStatus};
@@ -228,17 +230,82 @@ fn sanitize_filename(s: &str) -> String {
     }
 }
 
+/// 只读探测当前 `weaponsettings.ini` 对应的物理 `cm/360°`（供开局/终局变更比对使用，绝不写盘）。
+fn probe_live_ini_cm360(game_dir: Option<&Path>, dpi: u32) -> Option<(f32, f32, String)> {
+    let det = detect_kovaaks_sensitivity(game_dir)?;
+    let cm = compute_cm_per_360(dpi, det.horizontal_sens, &det.sens_scale)?;
+    Some((cm, det.horizontal_sens, det.sens_scale))
+}
+
 fn save_session_report_json(
     sessions_dir: &Path,
     frames: &[kovaaks_telemetry::types::WorldFrameSnapshot],
     perf: Option<&OfficialPerfSummary>,
     sensitivity_meta: Option<&SensitivityMeta>,
+    game_dir: Option<&Path>,
+    challenge_start_cm360: Option<f32>,
 ) -> Option<PathBuf> {
     let t0 = Instant::now();
     let mut report = analyze_session(frames, perf);
-    // 仅注入纯客观灵敏度硬件元数据（DPI / 灵敏度 / cm/360°），绝不写入任何主观评分
-    if let Some(sens) = sensitivity_meta {
-        report.session_meta.sensitivity = Some(sens.clone());
+    // 仅注入纯客观灵敏度硬件元数据（DPI / 灵敏度 / cm/360° / 实测回归 R²），绝不写入任何主观评分
+    let base_dpi = sensitivity_meta
+        .map(|s| s.dpi)
+        .filter(|&d| (100..=32000).contains(&d))
+        .unwrap_or(800);
+    let end_ini = probe_live_ini_cm360(game_dir, base_dpi);
+    let mut final_sens: Option<SensitivityMeta> = match (sensitivity_meta, &end_ini) {
+        (Some(base), Some((end_cm, end_h, end_scale))) if base.source != "manual_settings" => {
+            // 自动读取模式：每次结算前重新只读抓取最新 weaponsettings.ini，
+            // 确保用户在灵敏度实验室切换梯度后无需重启即可准确归桶。
+            let mut m = base.clone();
+            m.horizontal_sens = (*end_h * 10000.0).round() / 10000.0;
+            m.sens_scale = end_scale.clone();
+            m.cm_per_360 = *end_cm;
+            m.source = "auto_weaponsettings_ini".to_string();
+            Some(m)
+        }
+        (Some(base), _) => Some(base.clone()),
+        (None, Some((end_cm, end_h, end_scale))) => Some(SensitivityMeta {
+            dpi: base_dpi,
+            horizontal_sens: (*end_h * 10000.0).round() / 10000.0,
+            sens_scale: end_scale.clone(),
+            cm_per_360: *end_cm,
+            source: "auto_weaponsettings_ini".to_string(),
+            ..Default::default()
+        }),
+        (None, None) => None,
+    };
+
+    // 开局与终局 weaponsettings.ini 交叉校验：偏差 > 0.05 cm 标记 mid_run_changed
+    let mid_run_changed = match (challenge_start_cm360, end_ini.as_ref().map(|x| x.0)) {
+        (Some(s_cm), Some(e_cm)) => (s_cm - e_cm).abs() > 0.05,
+        _ => false,
+    };
+
+    // 实测 Yaw 增益线性回归：结合 1000Hz RawInput ΔX 与 500Hz 视角 ΔYaw 反推真实物理 cm/360° 与 R²
+    let empirical = estimate_empirical_yaw_from_frames(frames, base_dpi);
+    if final_sens.is_none() {
+        if let Some(emp) = empirical {
+            final_sens = Some(SensitivityMeta {
+                dpi: base_dpi,
+                horizontal_sens: 0.0,
+                sens_scale: "cm360".to_string(),
+                cm_per_360: ((emp.effective_cm_per_360 * 100.0).round() / 100.0) as f32,
+                source: "empirical_yaw_regression".to_string(),
+                ..Default::default()
+            });
+        }
+    }
+    if let Some(ref mut m) = final_sens {
+        m.mid_run_changed = mid_run_changed;
+        if let Some(emp) = empirical {
+            m.empirical_cm_per_360 = ((emp.effective_cm_per_360 * 100.0).round() / 100.0) as f32;
+            m.empirical_yaw_r2 = ((emp.r_squared * 10000.0).round() / 10000.0) as f32;
+            m.accel_suspected = emp.accel_suspected;
+        }
+    }
+    if let Some(sens) = final_sens {
+        report.session_meta.sensitivity = Some(sens);
     }
     let json_str = serde_json::to_string(&report).ok()?;
 
@@ -396,6 +463,8 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                 let mut last_ui_sync_ticks = daemon_start_ticks;
                 let mut last_activity_ticks: Option<i64> = None;
                 let mut challenge_start_ticks: Option<i64> = None;
+                // 开局 weaponsettings.ini 物理 cm/360° 快照，用于终局比对是否局中修改过灵敏度
+                let mut challenge_start_cm360: Option<f32> = None;
                 let mut prev_shots_fired: u32 = 0;
                 let mut prev_cam_rot: [f32; 3] = [0.0; 3];
                 let mut has_prev_rot = false;
@@ -497,6 +566,14 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                     }
                                 }
                                 challenge_start_ticks = Some(now_ticks);
+                                let cur_dpi = shared_state
+                                    .lock()
+                                    .ok()
+                                    .and_then(|st| st.sensitivity_meta.as_ref().map(|s| s.dpi))
+                                    .unwrap_or(800);
+                                challenge_start_cm360 =
+                                    probe_live_ini_cm360(detected_game_dir.as_deref(), cur_dpi)
+                                        .map(|x| x.0);
                             }
                         }
 
@@ -538,6 +615,14 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                         if frame.active_bots_count > 0 {
                             if challenge_start_ticks.is_none() {
                                 challenge_start_ticks = Some(now_ticks);
+                                let cur_dpi = shared_state
+                                    .lock()
+                                    .ok()
+                                    .and_then(|st| st.sensitivity_meta.as_ref().map(|s| s.dpi))
+                                    .unwrap_or(800);
+                                challenge_start_cm360 =
+                                    probe_live_ini_cm360(detected_game_dir.as_deref(), cur_dpi)
+                                        .map(|x| x.0);
                             }
                             sampler.ring_buffer.push(frame);
                         } else {
@@ -783,6 +868,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
 
                             challenge_start_ticks = None;
                             last_activity_ticks = None;
+                            let run_start_cm = challenge_start_cm360.take();
 
                             // 对账偏差告警：切片后遥测开火增量与官方偏差超过 ±1 时落盘记录，
                             // 便于实机快速重开验收时定位残余边界问题。
@@ -811,6 +897,8 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                     &frames,
                                     Some(&perf_summary),
                                     sens_meta.as_ref(),
+                                    detected_game_dir.as_deref(),
+                                    run_start_cm,
                                 ) {
                                     reconcile_log(
                                         &data_root,
@@ -955,7 +1043,7 @@ fn run_live_capture_and_export_test(data_root: &Path, seconds: f64) {
     };
 
     let live_sessions_dir = data_root.join("output").join("sessions");
-    if let Some(path) = save_session_report_json(&live_sessions_dir, &frames, Some(&perf), None) {
+    if let Some(path) = save_session_report_json(&live_sessions_dir, &frames, Some(&perf), None, None, None) {
         println!(
             "[OK] Live session exported to: {}\n  Frames: {}, Avg Tick Read: {:.2} μs, Avg Jitter: {:.4} ms",
             path.display(),

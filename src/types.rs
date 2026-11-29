@@ -85,6 +85,18 @@ pub struct SensitivityMeta {
     pub sens_scale: String,
     pub cm_per_360: f32,
     pub source: String,
+    /// 由 1000Hz RawInput ΔX 与 500Hz 视角 ΔYaw 实测线性回归反推的有效 cm/360°（0 表示样本不足）
+    #[serde(default)]
+    pub empirical_cm_per_360: f32,
+    /// 实测 Yaw 增益线性回归决定系数 R²（[0.0, 1.0]，用于识别鼠标加速/非线性曲线）
+    #[serde(default)]
+    pub empirical_yaw_r2: f32,
+    /// 实测疑似存在鼠标加速或非线性缩放（样本充分且 R² < 0.94）
+    #[serde(default)]
+    pub accel_suspected: bool,
+    /// 对局开始与结束快照检测到灵敏度中途发生变更（灵敏度实验聚合应剔除此局）
+    #[serde(default)]
+    pub mid_run_changed: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

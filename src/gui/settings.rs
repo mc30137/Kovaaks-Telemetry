@@ -75,10 +75,16 @@ pub struct AppSettings {
     /// 玩家惯用鼠标握法 key（8 种预设之一，空默认 `"relaxed_claw"`）
     #[serde(default)]
     pub grip_style: String,
-    /// 可选鼠标型号/重量描述（如 `"GPX2 (60g)"`）
+    /// 可选鼠标型号（如 `"GPX2"`、`"OP1 8k"`）
     #[serde(default)]
     pub mouse_model: String,
-    /// 可选鼠标垫阻尼类型或型号（`"speed"` / `"balanced"` / `"control"` 或自定义型号）
+    /// 可选鼠标重量（克，`0` 表示尚未填写；有效范围如 `25..=200`）
+    #[serde(default)]
+    pub mouse_weight_g: u16,
+    /// 鼠标垫基底类型（`""` 未选 / `"soft"` 软垫 / `"hard"` 硬垫）
+    #[serde(default)]
+    pub mousepad_surface: String,
+    /// 鼠标垫滑度/阻尼（`"control"` 控制 / `"balanced"` 均衡 / `"speed"` 速度，兼容旧版自由文本）
     #[serde(default)]
     pub mousepad_type: String,
     /// 概览页训练日历的「每日目标局数」（`0` 表示尚未设置，消费端按 20 局兜底；有效区间 1..=200）
@@ -90,6 +96,72 @@ pub struct AppSettings {
     /// 对应 `installed_release_tag` 安装时主程序 exe 的精确字节数，用于校验本地是否已被手动覆盖
     #[serde(default)]
     pub installed_exe_size: u64,
+}
+
+/// 归一化鼠标垫基底类型：`"soft"`（软垫）/ `"hard"`（硬垫）/ `""`（未选择）
+pub fn normalize_mousepad_surface(raw: &str) -> &'static str {
+    let s = raw.trim().to_ascii_lowercase();
+    if s == "soft" || raw.contains("软") || s.contains("cloth") || s.contains("poron") {
+        "soft"
+    } else if s == "hard"
+        || raw.contains("硬")
+        || raw.contains("玻璃")
+        || raw.contains("树脂")
+        || s.contains("glass")
+        || s.contains("resin")
+    {
+        "hard"
+    } else {
+        ""
+    }
+}
+
+/// 归一化鼠标垫滑度档位：`"control"` / `"balanced"` / `"speed"` / `""`
+pub fn normalize_mousepad_glide(raw: &str) -> &'static str {
+    let s = raw.trim().to_ascii_lowercase();
+    if s == "control" || raw.contains("控") {
+        "control"
+    } else if s == "balanced" || raw.contains("均") || s.contains("balance") {
+        "balanced"
+    } else if s == "speed" || raw.contains("速") || raw.contains("滑") {
+        "speed"
+    } else {
+        ""
+    }
+}
+
+/// 格式化鼠标型号与重量摘要（纯客观）
+pub fn format_mouse_summary(model: &str, weight_g: u16) -> String {
+    let m = model.trim();
+    match (m.is_empty(), weight_g > 0) {
+        (true, false) => "未填写".to_string(),
+        (false, false) => m.to_string(),
+        (true, true) => format!("{}g", weight_g),
+        (false, true) => format!("{} ({}g)", m, weight_g),
+    }
+}
+
+/// 格式化鼠标垫基底类型与滑度摘要（纯客观，兼容旧版纯文本 `mousepad_type`）
+pub fn format_mousepad_summary(surface: &str, glide: &str) -> String {
+    let surf = normalize_mousepad_surface(surface);
+    let gl = normalize_mousepad_glide(glide);
+    let surf_txt = match surf {
+        "soft" => "软垫（布垫等）",
+        "hard" => "硬垫（玻璃垫/树脂垫等）",
+        _ => "",
+    };
+    let glide_txt = match gl {
+        "control" => "控制 (Control)",
+        "balanced" => "均衡 (Balanced)",
+        "speed" => "速度 (Speed)",
+        _ => glide.trim(),
+    };
+    match (surf_txt.is_empty(), glide_txt.is_empty()) {
+        (false, false) => format!("{} · {}", surf_txt, glide_txt),
+        (false, true) => surf_txt.to_string(),
+        (true, false) => glide_txt.to_string(),
+        (true, true) => "未填写".to_string(),
+    }
 }
 
 /// 解析生效的每日目标局数：`0`（未设置）回退 20，其余钳制到 `1..=200`
@@ -185,8 +257,10 @@ pub fn resolve_effective_sensitivity_meta(
     settings: &AppSettings,
     detected: Option<&DetectedKovaaksSens>,
 ) -> Option<SensitivityMeta> {
-    let dpi = if settings.mouse_dpi >= 100 && settings.mouse_dpi <= 32000 {
+    let dpi = if (100..=32000).contains(&settings.mouse_dpi) {
         settings.mouse_dpi
+    } else if let Some(d_dpi) = detected.and_then(|d| d.dpi).filter(|&v| (100..=32000).contains(&v)) {
+        d_dpi
     } else {
         800
     };
@@ -228,6 +302,7 @@ pub fn resolve_effective_sensitivity_meta(
         sens_scale: scale,
         cm_per_360,
         source,
+        ..Default::default()
     })
 }
 
@@ -349,16 +424,8 @@ pub fn sync_hardware_profile_to_ai_coach(
 
     let grip = find_grip_preset(&settings.grip_style);
     let eff_sens = resolve_effective_sensitivity_meta(settings, detected);
-    let mouse_desc = if settings.mouse_model.trim().is_empty() {
-        "未填写".to_string()
-    } else {
-        settings.mouse_model.trim().to_string()
-    };
-    let pad_desc = if settings.mousepad_type.trim().is_empty() {
-        "未填写".to_string()
-    } else {
-        settings.mousepad_type.trim().to_string()
-    };
+    let mouse_desc = format_mouse_summary(&settings.mouse_model, settings.mouse_weight_g);
+    let pad_desc = format_mousepad_summary(&settings.mousepad_surface, &settings.mousepad_type);
 
     let sens_lines = match eff_sens {
         Some(s) => format!(
@@ -376,14 +443,14 @@ pub fn sync_hardware_profile_to_ai_coach(
                 "未填写".to_string()
             };
             format!(
-                "- **鼠标 DPI**：`{}`\n- **游戏内水平灵敏度**：未检测到 `weaponsettings.ini` 且尚未手动填写",
+                "- **鼠标 DPI**：`{}`\n- **游戏内水平灵敏度**：未检测到 `PrimaryUserSettings.json` / `weaponsettings.ini` 且尚未手动填写",
                 dpi_disp
             )
         }
     };
 
     let block = format!(
-        "{}\n> 本区块仅包含桌面端同步的**纯客观硬件与灵敏度事实**（不含任何应用内评分），供本地 Agent 复盘参考。\n\n{}\n- **惯用鼠标握法**：{}\n- **鼠标型号/重量**：{}\n- **鼠标垫类型**：{}\n{}",
+        "{}\n> 本区块仅包含桌面端同步的**纯客观硬件与灵敏度事实**（不含任何应用内评分），供本地 Agent 复盘参考。\n\n{}\n- **惯用鼠标握法**：{}\n- **鼠标型号/重量**：{}\n- **鼠标垫类型/滑度**：{}\n{}",
         AUTO_HW_START,
         sens_lines,
         grip.zh_name,
@@ -813,6 +880,8 @@ mod tests {
             sens_scale: "valorant".to_string(),
             grip_style: "fingertip".to_string(),
             mouse_model: "OP1 8k".to_string(),
+            mouse_weight_g: 51,
+            mousepad_surface: "soft".to_string(),
             mousepad_type: "control".to_string(),
             daily_goal_runs: 30,
             installed_release_tag: "v1.0.1".to_string(),
@@ -821,6 +890,11 @@ mod tests {
         save_app_settings(&root, &custom).expect("应成功保存配置");
         let loaded = load_app_settings(&root);
         assert_eq!(loaded, custom);
+        assert_eq!(format_mouse_summary(&loaded.mouse_model, loaded.mouse_weight_g), "OP1 8k (51g)");
+        assert_eq!(
+            format_mousepad_summary(&loaded.mousepad_surface, &loaded.mousepad_type),
+            "软垫（布垫等） · 控制 (Control)"
+        );
         assert_eq!(effective_daily_goal_runs(&loaded), 30);
         assert_eq!(
             resolve_data_save_dir(&root, &loaded),
