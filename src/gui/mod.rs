@@ -14,6 +14,7 @@ pub(crate) mod pages;
 pub mod settings;
 pub(crate) mod tabs;
 pub(crate) mod theme;
+pub(crate) mod updater;
 pub(crate) mod widgets;
 
 use std::path::PathBuf;

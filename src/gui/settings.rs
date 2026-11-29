@@ -84,6 +84,12 @@ pub struct AppSettings {
     /// 概览页训练日历的「每日目标局数」（`0` 表示尚未设置，消费端按 20 局兜底；有效区间 1..=200）
     #[serde(default)]
     pub daily_goal_runs: u32,
+    /// 最近一次通过软件内一键更新成功安装的 GitHub Release 标签（如 `"v0.1.4"`）
+    #[serde(default)]
+    pub installed_release_tag: String,
+    /// 对应 `installed_release_tag` 安装时主程序 exe 的精确字节数，用于校验本地是否已被手动覆盖
+    #[serde(default)]
+    pub installed_exe_size: u64,
 }
 
 /// 解析生效的每日目标局数：`0`（未设置）回退 20，其余钳制到 `1..=200`
@@ -719,6 +725,32 @@ pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// 在系统文件资源管理器中打开导出目录；若指定目标文件存在，则在资源管理器中高亮选中该文件，
+/// 方便用户直接拖拽上传到网页端 AI 对话框。
+pub fn open_folder_or_select_file(dir: &Path, highlight_file: Option<&Path>) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("创建目标目录失败 ({}): {}", dir.display(), e))?;
+    #[cfg(windows)]
+    {
+        if let Some(file) = highlight_file {
+            if file.is_file() {
+                let win_path = file.to_string_lossy().replace('/', "\\");
+                Command::new("explorer.exe")
+                    .raw_arg(format!("/select,\"{}\"", win_path))
+                    .spawn()
+                    .map_err(|e| format!("打开并定位文件失败 ({}): {}", file.display(), e))?;
+                return Ok(());
+            }
+        }
+        open_folder_in_explorer(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = highlight_file;
+        open_folder_in_explorer(dir)
+    }
+}
+
 const PLAYER_PROFILE_MD_TEMPLATE: &str = r#"# 玩家档案与长期训练基线（`player_profile.md`）
 
 > 本文件保存玩家的设备配置、全 4 题型历史定量基线与长期稳定特征。
@@ -783,6 +815,8 @@ mod tests {
             mouse_model: "OP1 8k".to_string(),
             mousepad_type: "control".to_string(),
             daily_goal_runs: 30,
+            installed_release_tag: "v1.0.1".to_string(),
+            installed_exe_size: 17_000_000,
         };
         save_app_settings(&root, &custom).expect("应成功保存配置");
         let loaded = load_app_settings(&root);

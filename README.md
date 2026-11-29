@@ -14,6 +14,7 @@
 >
 > - **👉 [点击前往 GitHub Releases 下载最新 `.exe`（推荐小白直达）](https://github.com/mc30137/Kovaaks-Telemetry/releases/latest)**
 > - **📦 [查看全部 Release 历史版本](https://github.com/mc30137/Kovaaks-Telemetry/releases)**
+> - **📖 [如何更新软件？点击查看小白更新说明（支持软件内一键更新）](UPDATE_GUIDE.md)**
 >
 > **三步直接开用：**
 > 1. 下载页面中的 **`kovaaks-telemetry.exe`**（或解压 **`kovaaks-telemetry-windows-x64.zip`**）；
@@ -103,6 +104,7 @@ cargo test
 | `src/bin/dump_inspector.rs` | 独立 CLI 探针，用于反射导出（`--dump-sdk`）与 500Hz 读取延迟基准测试（`--once`） |
 | `assets/ai_coach_template/` | 编译期内嵌的本地 AI Coach 工作区模板与分析脚本 |
 | `scripts/package_release.ps1` | Windows x64 纯净发行包构建脚本 |
+| `UPDATE_GUIDE.md` | 普通用户更新说明指南（软件内一键更新 + 旧版手动覆盖步骤） |
 | `tests/` | 合成轨迹投影、`.perf` 对账与帧窗配对集成测试 |
 | `offsets_cache.json` | 预生成的 UE4.26 反射偏移缓存 |
 

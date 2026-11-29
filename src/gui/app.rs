@@ -48,6 +48,10 @@ use crate::gui::tabs::{
     ReactionFittsTab, TimelineInspectorTab,
 };
 use crate::gui::theme::{configure_visuals_and_fonts, palette};
+use crate::gui::updater::{
+    current_pkg_version_tag, open_releases_page_in_browser, AppUpdater, UpdateStatus,
+    RELEASES_PAGE_URL,
+};
 use crate::gui::widgets::{
     render_empty_state, render_error_banner, render_kpi_card, render_mini_pill,
     render_section_card, render_segmented_pill_bar, truncate_str,
@@ -181,6 +185,7 @@ pub struct KovaaksCoachApp {
     pending_shot_jump: Option<(u32, FocusYAxisHint)>,
     overview_state: OverviewUiState,
     coach_export_modal: CoachExportModal,
+    updater: AppUpdater,
     folder_picker_result: FolderPickerSlot,
     folder_picker_busy: bool,
     settings_feedback: Option<(bool, String)>,
@@ -380,6 +385,7 @@ impl KovaaksCoachApp {
                 ..OverviewUiState::default()
             },
             coach_export_modal,
+            updater: AppUpdater::default(),
             folder_picker_result: Arc::new(Mutex::new(None)),
             folder_picker_busy: false,
             settings_feedback: None,
@@ -959,6 +965,18 @@ impl eframe::App for KovaaksCoachApp {
             return;
         }
 
+        // 轮询 GitHub 自动更新后台结果与重启请求
+        if let Some(new_settings) = self.updater.take_updated_settings() {
+            self.settings = new_settings;
+        }
+        if self.updater.take_restart_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.updater.is_busy() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+
         // 轮询原生文件夹选择对话框异步结果
         if self.folder_picker_busy {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -1401,6 +1419,56 @@ impl KovaaksCoachApp {
                     self.active_page == PrimaryNavPage::Settings && !self.show_ai_coach_modal;
                 let mut settings_clicked = false;
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    ui.horizontal(|ui| {
+                        let upd_st = self.updater.status_snapshot();
+                        let ver_txt = if !self.settings.installed_release_tag.trim().is_empty() {
+                            self.settings.installed_release_tag.as_str()
+                        } else {
+                            ""
+                        };
+                        let shown_ver = if !ver_txt.is_empty() {
+                            ver_txt.to_string()
+                        } else {
+                            current_pkg_version_tag()
+                        };
+                        ui.label(
+                            RichText::new(truncate_str(&shown_ver, 10))
+                                .size(10.0)
+                                .color(palette::TEXT_MUTED),
+                        );
+                        let (btn_lbl, btn_col) = match &upd_st {
+                            UpdateStatus::Checking => (
+                                tr(lang, "检查中...", "Checking...").to_string(),
+                                palette::TEXT_MUTED,
+                            ),
+                            UpdateStatus::UpdateAvailable { remote_tag, .. } => (
+                                format!("{} {}", tr(lang, "有新版", "New"), remote_tag),
+                                palette::CYAN,
+                            ),
+                            UpdateStatus::Downloading { .. } => (
+                                tr(lang, "更新中...", "Updating...").to_string(),
+                                palette::AMBER,
+                            ),
+                            _ => (
+                                tr(lang, "检查更新", "Updates").to_string(),
+                                palette::SKY,
+                            ),
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.updater.is_busy(),
+                                egui::Button::new(RichText::new(btn_lbl).size(10.0).color(btn_col))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            if !matches!(upd_st, UpdateStatus::UpdateAvailable { .. }) {
+                                self.updater.start_check(ctx.clone(), &self.settings, lang);
+                            }
+                            settings_clicked = true;
+                        }
+                    });
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(truncate_str(
                             &self.data_save_dir.to_string_lossy(),
@@ -2140,6 +2208,286 @@ impl KovaaksCoachApp {
                                         self.apply_hardware_profile_and_sync();
                                     }
                                 });
+                            },
+                        );
+
+                        ui.add_space(12.0);
+
+                        // 卡片 6：检查更新与 GitHub 一键自动更新
+                        render_section_card(
+                            ui,
+                            tr(
+                                lang,
+                                "软件版本与检查更新（GitHub 一键自动升级）",
+                                "App Version & Auto-Update (GitHub Releases)",
+                            ),
+                            |ui| {
+                                let pkg_tag = current_pkg_version_tag();
+                                let cur_ver_display = if !self
+                                    .settings
+                                    .installed_release_tag
+                                    .trim()
+                                    .is_empty()
+                                {
+                                    format!(
+                                        "{}（Release {}）",
+                                        pkg_tag,
+                                        self.settings.installed_release_tag.trim()
+                                    )
+                                } else {
+                                    pkg_tag
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}: {}",
+                                            tr(lang, "当前版本", "Current Version"),
+                                            cur_ver_display
+                                        ))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(palette::TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("·  {}", RELEASES_PAGE_URL))
+                                            .size(11.0)
+                                            .color(palette::TEXT_MUTED),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "一键更新仅替换程序本身（.exe），绝不会覆盖个人对局数据、配置或 AI Coach 记忆目录。",
+                                        "One-click update replaces executables only; your sessions, settings, and AI Coach memory are untouched.",
+                                    ))
+                                    .size(11.0)
+                                    .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.add_space(8.0);
+
+                                let upd_status = self.updater.status_snapshot();
+                                let busy = self.updater.is_busy();
+                                ui.horizontal_wrapped(|ui| {
+                                    let check_btn = egui::Button::new(
+                                        RichText::new(if matches!(upd_status, UpdateStatus::Checking) {
+                                            tr(lang, "正在检查 GitHub 最新版本...", "Checking GitHub...")
+                                        } else {
+                                            tr(lang, "检查更新", "Check for Updates")
+                                        })
+                                        .strong()
+                                        .color(palette::TEXT_DARK),
+                                    )
+                                    .fill(if busy { palette::TEXT_MUTED } else { palette::CYAN })
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(110.0, 28.0));
+                                    if ui.add_enabled(!busy, check_btn).clicked() {
+                                        self.updater.start_check(ctx.clone(), &self.settings, lang);
+                                    }
+
+                                    if ui
+                                        .button(tr(
+                                            lang,
+                                            "在浏览器打开 GitHub Releases",
+                                            "Open GitHub Releases",
+                                        ))
+                                        .clicked()
+                                    {
+                                        if let Err(err) = open_releases_page_in_browser() {
+                                            self.settings_feedback = Some((true, err));
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                match upd_status {
+                                    UpdateStatus::Idle => {}
+                                    UpdateStatus::Checking => {
+                                        ui.label(
+                                            RichText::new(tr(
+                                                lang,
+                                                "正在连接 GitHub Releases 获取最新版本标签与安装包...",
+                                                "Connecting to GitHub Releases...",
+                                            ))
+                                            .size(11.5)
+                                            .color(palette::SKY),
+                                        );
+                                    }
+                                    UpdateStatus::UpToDate {
+                                        local_tag,
+                                        remote_tag,
+                                    } => {
+                                        ui.label(
+                                            RichText::new(match lang {
+                                                UiLang::Zh => format!(
+                                                    "✓ 当前已是最新版本（本地 {} / GitHub 最新 {}）",
+                                                    local_tag, remote_tag
+                                                ),
+                                                UiLang::En => format!(
+                                                    "✓ Up to date (Local {} / GitHub {})",
+                                                    local_tag, remote_tag
+                                                ),
+                                            })
+                                            .size(12.0)
+                                            .strong()
+                                            .color(palette::GREEN),
+                                        );
+                                    }
+                                    UpdateStatus::UpdateAvailable {
+                                        local_tag,
+                                        remote_tag,
+                                        asset_name,
+                                        download_url,
+                                        size_bytes,
+                                        is_zip,
+                                    } => {
+                                        let size_txt = size_bytes
+                                            .map(|b| format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)))
+                                            .unwrap_or_else(|| "—".to_string());
+                                        egui::Frame::none()
+                                            .fill(palette::BG_CARD_ALT)
+                                            .stroke(Stroke::new(1.0, palette::GREEN))
+                                            .rounding(Rounding::same(8.0))
+                                            .inner_margin(Margin::symmetric(12.0, 8.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new(match lang {
+                                                            UiLang::Zh => format!(
+                                                                "发现新版本 {}（当前 {}）· 附件: {} ({})",
+                                                                remote_tag, local_tag, asset_name, size_txt
+                                                            ),
+                                                            UiLang::En => format!(
+                                                                "New version {} available (current {}) · {} ({})",
+                                                                remote_tag, local_tag, asset_name, size_txt
+                                                            ),
+                                                        })
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(palette::TEXT_PRIMARY),
+                                                    );
+                                                    let upd_btn = egui::Button::new(
+                                                        RichText::new(tr(
+                                                            lang,
+                                                            "一键下载并自动更新",
+                                                            "One-Click Update & Restart",
+                                                        ))
+                                                        .strong()
+                                                        .color(palette::TEXT_DARK),
+                                                    )
+                                                    .fill(palette::GREEN)
+                                                    .stroke(Stroke::NONE)
+                                                    .rounding(Rounding::same(8.0))
+                                                    .min_size(Vec2::new(148.0, 28.0));
+                                                    if ui.add(upd_btn).clicked() {
+                                                        self.updater.start_one_click_update(
+                                                            ctx.clone(),
+                                                            self.data_root.clone(),
+                                                            &self.settings,
+                                                            remote_tag,
+                                                            asset_name,
+                                                            download_url,
+                                                            is_zip,
+                                                            lang,
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                    }
+                                    UpdateStatus::RemoteOlderNote {
+                                        local_tag,
+                                        remote_tag,
+                                        asset_name,
+                                        download_url,
+                                        size_bytes,
+                                        is_zip,
+                                    } => {
+                                        let size_txt = size_bytes
+                                            .map(|b| format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)))
+                                            .unwrap_or_else(|| "—".to_string());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(match lang {
+                                                    UiLang::Zh => format!(
+                                                        "当前程序 ({}) 版本号不低于 GitHub 最新 Release ({}) · 可选安装包: {} ({})",
+                                                        local_tag, remote_tag, asset_name, size_txt
+                                                    ),
+                                                    UiLang::En => format!(
+                                                        "Current build ({}) is already >= GitHub Release ({}) · {} ({})",
+                                                        local_tag, remote_tag, asset_name, size_txt
+                                                    ),
+                                                })
+                                                .size(11.5)
+                                                .color(palette::TEXT_SECONDARY),
+                                            );
+                                            if ui
+                                                .small_button(tr(
+                                                    lang,
+                                                    "下载并安装该 Release",
+                                                    "Install This Release",
+                                                ))
+                                                .clicked()
+                                            {
+                                                self.updater.start_one_click_update(
+                                                    ctx.clone(),
+                                                    self.data_root.clone(),
+                                                    &self.settings,
+                                                    remote_tag,
+                                                    asset_name,
+                                                    download_url,
+                                                    is_zip,
+                                                    lang,
+                                                );
+                                            }
+                                        });
+                                    }
+                                    UpdateStatus::Downloading {
+                                        remote_tag,
+                                        asset_name,
+                                    } => {
+                                        ui.label(
+                                            RichText::new(match lang {
+                                                UiLang::Zh => format!(
+                                                    "正在从 GitHub 下载 {} ({}) 并校验解压，完成后将自动重启软件...",
+                                                    remote_tag, asset_name
+                                                ),
+                                                UiLang::En => format!(
+                                                    "Downloading {} ({}) and staging update...",
+                                                    remote_tag, asset_name
+                                                ),
+                                            })
+                                            .size(12.0)
+                                            .strong()
+                                            .color(palette::AMBER),
+                                        );
+                                    }
+                                    UpdateStatus::ReadyToRestart { remote_tag } => {
+                                        ui.label(
+                                            RichText::new(match lang {
+                                                UiLang::Zh => format!(
+                                                    "更新包 {} 准备就绪，正在关闭并重启新版程序...",
+                                                    remote_tag
+                                                ),
+                                                UiLang::En => format!(
+                                                    "Update {} staged; restarting application...",
+                                                    remote_tag
+                                                ),
+                                            })
+                                            .size(12.0)
+                                            .strong()
+                                            .color(palette::GREEN),
+                                        );
+                                    }
+                                    UpdateStatus::Error(err) => {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(palette::RED),
+                                        );
+                                    }
+                                }
                             },
                         );
                     });
