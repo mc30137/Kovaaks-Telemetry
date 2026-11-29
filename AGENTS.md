@@ -292,17 +292,53 @@ cargo test --test synthetic_replay_test
 - 产物：`target/release/kovaaks-telemetry.exe` 约 16.26 MB。
 - **本机配置与临时产物已入 `.gitignore`**：`telemetry_settings.json`（含本机 DPI/灵敏度/目录）、`.workbuddy/`（Agent 记忆）、`Gemini-UI-上传包/`（临时上传包）。真实会话 `output/sessions/**` 仍按 1.6 要求尽快提交归档。
 
+### 2.9 第四阶段：灵敏度教练与灵敏度实验室（v1.1.0 起）
+
+> 本节记录 `src/gui/sens_lab.rs`（约 3100 行）与 `src/collector/sensitivity.rs` 的落地契约；**零新增第三方依赖**，全部拟合/矩阵求解使用纯 `std` 实现。
+
+#### 2.9.1 一级页面扩展
+- `PrimaryNavPage` 在原有 4 个一级页面（`Overview` / `Rating` / `History` / `Settings`）+ AI 教练模态之外，新增第 5 个一级页面 **`SensLab`**（灵敏度教练 / 灵敏度实验室）。
+- `app.rs` 只持有 `SensLabState` 与设置同步（`apply_live_sensitivity` 在设置自动读取、会话切换、页面切换时刷新 DPI/比例/基准值）；全部渲染与算法在 `sens_lab.rs`。
+
+#### 2.9.2 灵敏度快照数据流（只读红线不变）
+- `SensitivityMeta`（`session_meta.sensitivity`）新增四个 `#[serde(default)]` 字段：`empirical_cm_per_360` / `empirical_yaw_r2` / `accel_suspected` / `mid_run_changed`；旧 JSON 反序列化零破坏。
+- `main.rs::save_session_report_json` 在结算前重新只读探测 `PrimaryUserSettings.json` / `weaponsettings.ini`（自动模式以局末为准），并用开局快照交叉校验：局初/局末 `cm/360°` 偏差 `> 0.05` 即 `mid_run_changed = true`，该局在分桶拟合中被剔除（“局中改敏废局”）。
+- 实测 Yaw 回归：`estimate_empirical_yaw_from_frames` 以 4 帧（约 8ms）窗口聚合 1000Hz `mouse_dx` 与 500Hz `ΔYaw`，仅保留同号样本；`R² < 0.94` 且样本 ≥ 80 对时置 `accel_suspected`（提示 RawAccel / 指针精度干扰）。
+- 21 个独立游戏比例（`SensScale::ALL_SELECTABLE`）覆盖 `Valorant` / `CS2` / `Overwatch 2` / `R6` / `Strinova` / `Delta Force` / `Marvel Rivals` 等；`to_cm_per_360` / `from_cm_per_360` 双向换算误差 < `1e-4`。
+
+#### 2.9.3 多档分桶与二次拟合门禁
+- `cluster_runs_into_buckets`：按物理 `cm/360°` `±0.35` 聚类；同桶 ≥ 2 局时按时间剔除最早 1 局热身冷启动，`scored_runs` 才参与中位数统计。
+- `fit_sensitivity_curve`：有效档位 `< 3` 一律返回 `LowConfidenceSingleOrPair`（只给下一档试探方向，禁止宣称最优）；`≥ 3` 档在 `x = ln(cm/360°)` 空间做样本量加权二次回归（3×3 高斯消元），仅 `a > 0` 时输出谷底，并钳制在 `[0.88*min_cm, 1.12*max_cm]` 防止外推。
+- `pivot_fault`：同桶 `|gain(3–18°) − gain(>18°)| >= 0.12` 判定手腕—手臂支点断层，UI 显示橙色告警。
+
+#### 2.9.4 双层隔离与客观导出铁律
+- **Layer 1（应用内）**：允许展示 `L(S)` 损失曲线、拟合甜点区、置信度与分角度增益；这些值**永不进入导出 JSON**。
+- **Layer 2（AI 裁判包）**：`build_objective_ai_sensitivity_packet` 只输出分档 6 维客观中位数、分角度段增益、实测 `R²`、硬件档案、当前基准 `cm/360°`、八方向最弱象限摘要与 5 条强制因果排查指令；`test_objective_ai_packet_contains_zero_subjective_recommendations` 断言禁止出现 `FittedSweetSpot` / `optimal_cm_per_360` / `kinematic_loss` / `overall_score` 等字样。
+- 导出落盘至 `<ai_coach_dir>/web_exports/sens_audit_<ts>.md` 并同时复制到剪贴板。
+
+#### 2.9.5 外部 AI Coach（`ac_brief.py`）
+- 新增 `--sens-audit`（Python 3.8 兼容）：按 `cm/360°` `±0.35` 聚类输出纯客观对照表，`mid_run_changed` 局自动跳过，同档 ≥ 2 局剔除首局热身。
+- `_route3_session_dirs` 新增通用兜底：扫描同级工作区中任意 `<工程>/output/sessions`，便于 AI Coach 与遥测工程并列存放时直接读取原始会话（仍可用 `KOVAAKS_ROUTE3_SESSIONS_DIR` 覆盖）。
+- `assets/ai_coach_template/ac_brief.py` 为随包模板，需与外部工作区版本保持同步。
+- **AI Coach 工作区位置**：自 2026-11-29 起迁至 `<仓库>/output/ai coach`（`D:\Agent Workspace\AI Coach` 已废弃，勿再修改）；`recorder.py` / `ac_brief.py` 均以该目录为准，其 `ac_brief.py` 已包含 `--sens-audit`。
+
+#### 2.9.6 门禁基线（2026-11-29 实测）
+- `cargo test`：**`105 passed; 0 failed`**（81 lib 单元 + 2 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 4 `synthetic_replay_test`）；
+- `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector`：零警告；
+- `py -m py_compile ac_brief.py`（仓库模板 + 外部 AI Coach 副本）退出码 `0`；外部副本 `--sens-audit` 实测聚合 27 局 / 1 档。
+
 ---
 
 ## 第三部分：后续待办与可选人工验证项
 
-> 第一、二阶段解耦任务包 **A / B / C / D / E / F / F2 / G / H** 与第三阶段概览页改造（2.8）均已交付。目前仅剩需真实游戏 / 真实桌面的手工确认（无阻塞代码开发任务）：
+> 第一、二阶段解耦任务包 **A / B / C / D / E / F / F2 / G / H**、第三阶段概览页改造（2.8）与第四阶段灵敏度教练（2.9）均已交付。目前仅剩需真实游戏 / 真实桌面的手工确认（无阻塞代码开发任务）：
 
 1. **盒体（`CubeBody`）场景实机取证（手工 `--once`）**：
    - 启动 KovaaK's 并进入方块靶场景，运行 `.\target\release\dump-inspector.exe --once`，确认输出 `ActiveCollider: [CurrentBody(CubeBody)] ... Kind=Box`；打完一局后核对导出 JSON 中 `accuracy_heatmap` 的四角分布。
-2. **真实桌面端到端复核（GUI + 任务包 H 实机配对）**：
-   - 在真实桌面启动 `.\target\release\kovaaks-telemetry.exe`（或由 `recorder.py --launch %command%` 自动拉起），遍历 **4 个一级页面**、历史记录页下的 **7 个 Tab** 与全部历史会话，验证渲染与全局 KPI 横幅口径；
+2. **真实桌面端到端复核（GUI + 任务包 H 实机配对 + 灵敏度实验室）**：
+   - 在真实桌面启动 `.\target\release\kovaaks-telemetry.exe`（或由 `recorder.py --launch %command%` 自动拉起），遍历 **5 个一级页面**、历史记录页下的 **7 个 Tab** 与全部历史会话，验证渲染与全局 KPI 横幅口径；
    - 概览页专项：切换 `一天 / 一周 / 一个月 / 自定义` 与 `局数 / 时长 / 均分`，确认自定义非法日期标红且不崩；调整每日目标局数后**重启程序**确认 `telemetry_settings.json` 的 `daily_goal_runs` 已沿用；核对日历灰/橙/绿与青色局数徽章在真实数据下的可读性；
+   - 灵敏度实验室专项：确认 5 档阶梯复制按钮 → KovaaK's 粘贴 → 打完一局后自动点亮 `[热身 1/1] → [计分 2/2 ✓]`；确认 `< 3` 档时只显示琥珀色门禁条与下一档建议，不渲染虚假谷底；确认 `≥ 3` 档时 3 条曲线、甜点带与 Pivot Fault 徽标均正常；
    - 故意中途退出一局（产生废局）后再正常完赛一局，查看 `output/telemetry_reconcile.log` 确认新 `帧窗配对` 日志准确命中当回合而不再错位。
 3. **未来扩展约束**：若后续再派发新的并行任务包，沿用第 4.4 节 `git worktree` 隔离协议分配独立目录与文件白名单。
 

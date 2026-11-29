@@ -852,6 +852,16 @@ def _route3_session_dirs() -> List[str]:
         cands.append(env_dir)
     cands.append(os.path.join(BASE_DIR, "exported_sessions"))
     cands.append(os.path.join(os.path.dirname(BASE_DIR), "sessions"))
+    # 通用兜底：同级工作区中任意 `<工程>/output/sessions`（遥测应用默认输出目录），
+    # 便于 AI Coach 工作区与遥测工程并列存放时直接读取原始会话。
+    try:
+        parent = os.path.dirname(BASE_DIR)
+        for name in os.listdir(parent):
+            out_sessions = os.path.join(parent, name, "output", "sessions")
+            if os.path.isdir(out_sessions):
+                cands.append(out_sessions)
+    except OSError:
+        pass
 
     out: List[str] = []
     seen = set()
