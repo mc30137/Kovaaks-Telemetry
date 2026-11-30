@@ -116,6 +116,16 @@ fn heat_ramp_color(t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(r.round() as u8, g.round() as u8, b.round() as u8, alpha)
 }
 
+/// 单格驻留峰占靶内样本比例（>0.30 时触发双层稳健归一化提示）。
+/// Air Pure 旧存档的 `(row14,col9)=10237 / 25889 = 39.5%` 会在这里被识别。
+fn single_cell_spike_share(grid: &TrackingHeatmapGrid) -> Option<f32> {
+    if grid.total_samples == 0 || grid.in_bounds_samples == 0 {
+        return None;
+    }
+    let max_cell = grid.cells.iter().copied().max().unwrap_or(0) as f32;
+    Some(max_cell / grid.in_bounds_samples as f32)
+}
+
 impl TelemetryTab for HeatmapTab {
     fn name(&self) -> &'static str {
         "热力图 & 空间"
@@ -521,7 +531,7 @@ impl TelemetryTab for HeatmapTab {
         };
 
         if ui.available_width() >= 820.0 {
-            ui.columns(2, |cols| {
+            let _ = ui.columns(2, |cols| {
                 render_left(&mut cols[0]);
                 render_right(&mut cols[1]);
             });
@@ -529,6 +539,39 @@ impl TelemetryTab for HeatmapTab {
             render_left(ui);
             ui.add_space(10.0);
             render_right(ui);
+        }
+
+        // 任务包 J：单格驻留峰诊断。Air Pure 旧存档的 10237/25889 会被识别为
+        // 39.5%，提示当前图像已使用 P98/P95 双层稳健归一化，而非绝对峰值。
+        if let Some(grid) = report.accuracy_heatmap.tracking_density_grid.as_ref() {
+            if let Some(share) = single_cell_spike_share(grid).filter(|v| *v > 0.30) {
+                ui.add_space(8.0);
+                Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(52, 38, 18, 180))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(180, 120, 42)))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "⚠ {} {:.1}{}",
+                                tr(
+                                    lang,
+                                    "检测到单格驻留峰值占比",
+                                    "Single-cell dwell spike detected:",
+                                ),
+                                share * 100.0,
+                                tr(
+                                    lang,
+                                    "%（可能包含静止凝视帧），已启用双层稳健分位归一化以还原靶内分布与靶外脱靶层。",
+                                    "% (possibly static gaze frames); dual-layer robust percentile normalization keeps the in-target distribution and out-of-target miss layer visible.",
+                                )
+                            ))
+                            .size(10.5)
+                            .color(Color32::from_rgb(245, 190, 92)),
+                        );
+                    });
+            }
         }
     }
 }
@@ -887,6 +930,9 @@ impl HeatmapTab {
         let r_rose_inner = max_px * 0.84;
         let r_outer_miss = max_px * 0.80;
         let r_unit = (r_outer_miss / 2.5) * self.zoom_level.clamp(0.75, 2.25);
+        let collider_kind = resolve_report_collider_kind(report);
+        // 胶囊靶的纵横比 H/R；旧存档 R85/H15=0.176 时按 1+H/R 自愈为 1.176。
+        let target_aspect = resolve_report_target_aspect(report).clamp(0.2, 5.0);
 
         // 1. 绘制 8 扇区脱靶玫瑰环 (读取 accuracy_heatmap.miss_direction_rose_deg)
         let rose = &report.accuracy_heatmap.miss_direction_rose_deg;
@@ -1004,32 +1050,62 @@ impl HeatmapTab {
             }
         }
 
-        // r = 1.5 近距脱靶虚线环
-        draw_dashed_circle(
-            &painter,
-            center,
-            r_unit * 1.5,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 158, 11, 95)),
-            48,
-        );
+        // 参考环：按主目标真实几何绘制（Sphere 圆 / Capsule 胶囊框 / Box 方形框 + 四角保留）
+        let draw_target_ring = |r_px: f32, fill: Option<Color32>, stroke: Stroke| match collider_kind {
+            replay_collider_kind::BOX => {
+                let ring = Rect::from_center_size(center, Vec2::splat(2.0 * r_px));
+                let rounding = Rounding::same((r_px * 0.08).clamp(1.5, 6.0));
+                if let Some(fill) = fill {
+                    painter.rect_filled(ring, rounding, fill);
+                }
+                painter.rect_stroke(ring, rounding, stroke);
+            }
+            replay_collider_kind::CAPSULE => {
+                // 落点坐标 (u_norm, v_norm) 已分别按 R / H 归一化，因此 k 环在
+                // u 与 v 方向的半轴都是 r_px；胶囊的柱身半高由 H/R 纵横比决定，
+                // 圆角按 1/aspect 缩放。不能再把横向半宽缩成 0.72R，否则
+                // 0.72 < |u_norm| <= 1.0 的真实侧壁命中会被画到靶框外。
+                let ring = Rect::from_center_size(center, Vec2::splat(2.0 * r_px));
+                let effective_aspect = target_aspect.clamp(1.0, 4.0);
+                let max_rounding = (r_px * 0.85).max(2.0);
+                let rounding =
+                    Rounding::same((r_px / effective_aspect).clamp(2.0, max_rounding));
+                if let Some(fill) = fill {
+                    painter.rect_filled(ring, rounding, fill);
+                }
+                painter.rect_stroke(ring, rounding, stroke);
+            }
+            _ => {
+                if let Some(fill) = fill {
+                    painter.circle_filled(center, r_px, fill);
+                }
+                painter.circle_stroke(center, r_px, stroke);
+            }
+        };
+
+        // r = 1.5 近距脱靶参考环
+        let near_miss_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 158, 11, 95));
+        if collider_kind == replay_collider_kind::SPHERE {
+            draw_dashed_circle(&painter, center, r_unit * 1.5, near_miss_stroke, 48);
+        } else {
+            draw_target_ring(r_unit * 1.5, None, near_miss_stroke);
+        }
 
         // 靶面主体 r = 1.0
-        if !density_mode {
-            painter.circle_filled(
-                center,
-                r_unit,
-                Color32::from_rgba_unmultiplied(34, 197, 94, 24),
-            );
-        }
-        painter.circle_stroke(center, r_unit, Stroke::new(1.6, palette::GREEN));
-        painter.circle_stroke(
-            center,
+        let target_fill = if density_mode {
+            None
+        } else {
+            Some(Color32::from_rgba_unmultiplied(34, 197, 94, 24))
+        };
+        draw_target_ring(r_unit, target_fill, Stroke::new(1.6, palette::GREEN));
+        draw_target_ring(
             r_unit * 0.66,
+            None,
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 80)),
         );
-        painter.circle_stroke(
-            center,
+        draw_target_ring(
             r_unit * 0.33,
+            None,
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 120)),
         );
 
@@ -1621,5 +1697,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_single_cell_spike_share_flags_air_pure_peak() {
+        let grid = TrackingHeatmapGrid {
+            grid_size: 24,
+            extent_r: 2.5,
+            total_samples: 50_930,
+            in_bounds_samples: 25_889,
+            cells: {
+                let mut cells = vec![0_u32; 24 * 24];
+                cells[14 * 24 + 9] = 10_237;
+                cells
+            },
+        };
+        let share = single_cell_spike_share(&grid).expect("应识别单格峰值");
+        assert!(
+            (share - 0.3955).abs() < 0.001,
+            "Air Pure 单格峰值占比应为 39.5%，实际 {share}"
+        );
+        assert!(share > 0.30, "应触发琥珀色双层归一化提示");
     }
 }

@@ -2,9 +2,9 @@
 
 use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, QpcClock};
 use kovaaks_telemetry::collector::perf_watcher::{
-    detect_kovaaks_game_dir, format_epoch_ms_iso8601, insert_round_sorted, perf_end_epoch_ms,
-    pick_frames_for_perf, prune_expired_rounds, select_round_index_for_perf, span_shots,
-    split_frames_at_reset, stash_matches_perf, CompletedRoundFrames, CounterDropGuard,
+    detect_kovaaks_game_dir, format_epoch_ms_iso8601, insert_round_sorted, parse_iso8601_epoch_ms,
+    perf_end_epoch_ms, pick_frames_for_perf, prune_expired_rounds, select_round_index_for_perf,
+    span_shots, split_frames_at_reset, stash_matches_perf, CompletedRoundFrames, CounterDropGuard,
     CounterDropOutcome, PerfWatcher,
 };
 use kovaaks_telemetry::collector::raw_input::{spawn_raw_input_thread, RawInputAccumulator};
@@ -17,6 +17,7 @@ use kovaaks_telemetry::gui::{launch_gui, AppSharedState, CollectorStatus};
 use kovaaks_telemetry::process::attach::ProcessHandle;
 use kovaaks_telemetry::process::scanner::scan_ue4_globals;
 use kovaaks_telemetry::process::ue4_reflection::{OffsetRegistry, Ue4Reflector};
+use kovaaks_telemetry::replay_recorder::build_replay_json_with_target_duration;
 use kovaaks_telemetry::types::{OfficialPerfSummary, SensitivityMeta};
 use std::collections::VecDeque;
 use std::fs;
@@ -204,6 +205,105 @@ mod tests {
     }
 
     #[test]
+    fn test_trim_removes_menu_preview_and_empty_countdown() {
+        use kovaaks_telemetry::types::{BotSnapshot, WorldFrameSnapshot};
+
+        fn frame(t: f64, active: u8, cam_z: f32, shots: u32) -> WorldFrameSnapshot {
+            let mut bots = [BotSnapshot::default(); 16];
+            for (i, b) in bots.iter_mut().enumerate().take(active as usize) {
+                *b = BotSnapshot {
+                    actor_id: 100 + i as u64,
+                    pos: [1200.0, i as f32 * 100.0, 90.0],
+                    radius: 85.0,
+                    half_height: 100.0,
+                    collider_kind: 1,
+                    health: 100.0,
+                    max_health: 100.0,
+                    ..Default::default()
+                };
+            }
+            WorldFrameSnapshot {
+                timestamp_ms: t,
+                cam_pos: [0.0, 0.0, cam_z],
+                cam_rot: [0.0, 90.0, 0.0],
+                cam_fov: 103.0,
+                active_bots_count: active,
+                shots_fired_total: shots,
+                bots,
+                ..Default::default()
+            }
+        }
+
+        let mut frames = Vec::with_capacity(68_500);
+        // 0–63s：赛前菜单/靶场预览（3 个盒体靶，0 发，相机在世界原点）。
+        for i in 0..31_500 {
+            frames.push(frame(i as f64 * 2.0, 3, 0.0, 0));
+        }
+        // 63–65s：空靶倒计时，相机已切到正式回合位置。
+        for i in 31_500..32_500 {
+            frames.push(frame(i as f64 * 2.0, 0, 369.0, 0));
+        }
+        // 65–137s：72s 正式回合（1 个 R85/H100 胶囊靶）。
+        for i in 32_500_usize..68_500 {
+            let shots = i.saturating_sub(32_500) as u32 / 100;
+            frames.push(frame(i as f64 * 2.0, 1, 369.0, shots));
+        }
+
+        let trimmed = trim_frames_to_actual_round(&frames, Some(72_000)).expect("应裁剪菜单与尾帧");
+        let span = trimmed.last().unwrap().timestamp_ms - trimmed.first().unwrap().timestamp_ms;
+        assert!(
+            (span - 72_000.0).abs() < 1.0,
+            "裁剪后应精确覆盖 72s 正式回合，实际 {span}ms"
+        );
+        assert_eq!(trimmed.first().unwrap().timestamp_ms, 0.0);
+        let first_active = trimmed
+            .iter()
+            .find(|f| f.active_bots_count > 0)
+            .expect("正式回合必须保留存活靶");
+        assert_eq!(first_active.bots[0].collider_kind, 1);
+        assert_eq!(first_active.bots[0].radius, 85.0);
+        assert_eq!(first_active.bots[0].half_height, 100.0);
+        assert!(
+            first_active.timestamp_ms < 2_001.0,
+            "65s 空靶倒计时应剩余 ≤2s，实际首个存活帧 t={}",
+            first_active.timestamp_ms
+        );
+    }
+
+    #[test]
+    fn test_trim_early_first_shot_still_respects_actual_duration() {
+        use kovaaks_telemetry::types::WorldFrameSnapshot;
+
+        // 正式回合从 0s 开始、1s 即首发，但帧窗比官方 50s 多出 10s 结算/菜单尾。
+        let mut frames = Vec::with_capacity(30_000);
+        for i in 0..30_000usize {
+            let mut f = WorldFrameSnapshot {
+                timestamp_ms: i as f64 * 2.0,
+                active_bots_count: 1,
+                shots_fired_total: 0,
+                ..Default::default()
+            };
+            if i >= 500 && i < 27_500 {
+                f.shots_fired_total = (i - 500) as u32 / 100 + 1;
+            } else if i >= 27_500 {
+                f.shots_fired_total = 270;
+            }
+            frames.push(f);
+        }
+        let trimmed = trim_frames_to_actual_round(&frames, Some(50_000)).expect("应按官方时长裁尾");
+        let span = trimmed.last().unwrap().timestamp_ms - trimmed.first().unwrap().timestamp_ms;
+        assert!(
+            (span - 50_000.0).abs() < 5.0,
+            "首发早于 2.5s 时仍须按 50s 官方时长裁剪，实际 {span}ms"
+        );
+        assert_eq!(trimmed.first().unwrap().timestamp_ms, 0.0);
+        assert!(
+            trimmed[0].shots_fired_total > 0,
+            "裁剪起点应在首发之后，证明尾部/时长逻辑生效"
+        );
+    }
+
+    #[test]
     fn test_standalone_distribution_fallbacks() {
         let dir = temp_root("dist");
         let exe = dir.join("kovaaks-telemetry.exe");
@@ -237,6 +337,134 @@ fn probe_live_ini_cm360(game_dir: Option<&Path>, dpi: u32) -> Option<(f32, f32, 
     Some((cm, det.horizontal_sens, det.sens_scale))
 }
 
+/// 把帧窗收敛到真正的正式回合：
+///
+/// 1. 首个开火出现在首帧 2.5s 之后就视为「帧窗包含赛前菜单/靶场预览」。
+///    从首帧向首发反向扫描，取最近的相机跳变（`[0,0,0] → 非零` 或位移 >100cm）
+///    或 >250ms 的空靶窗口作为回合头；
+/// 2. 末发之后若还有 >1.5s 无新增开火，截断到最后一个有效计数帧 +250ms；
+/// 3. 若目标官方时长（`.perf`/`Stats.csv`）短于当前帧窗，再用目标时长从尾部反推起点，
+///    保证不会把 1000s 场景预算当成实际回合长度。
+///
+/// 返回 `None` 表示无需裁剪（调用方继续使用原切片，避免无意义拷贝）。
+/// 时间戳归零到新首帧，计数器与健康值保持不变。
+pub fn trim_frames_to_actual_round(
+    frames: &[kovaaks_telemetry::types::WorldFrameSnapshot],
+    target_duration_ms: Option<u32>,
+) -> Option<Vec<kovaaks_telemetry::types::WorldFrameSnapshot>> {
+    if frames.len() < 8 {
+        return None;
+    }
+    let base_shots = frames.first()?.shots_fired_total;
+    let first_shot_idx = frames
+        .iter()
+        .position(|f| f.shots_fired_total > base_shots);
+    // 0 发局（纯观战/未开火）没有首枪可回溯，仍从末尾反向寻找最后一个回合断点，
+    // 只保留最后一段连续活跃窗口；若找不到断点则交给 target_duration 裁剪兜底。
+    let scan_limit = first_shot_idx.unwrap_or(frames.len() - 1);
+    let scan_header = first_shot_idx
+        .map(|i| frames[i].timestamp_ms > 2_500.0)
+        .unwrap_or(true);
+
+    // 反向寻找最近的赛前断点。优先相机跳变，其次是「空靶倒计时 → 首个存活靶」。
+    let mut header_cut_idx = 0usize;
+    if scan_header {
+        let mut empty_run_spawn_idx: Option<usize> = None;
+        let mut empty_run_end_t: Option<f64> = None;
+        for i in (1..=scan_limit).rev() {
+            let cur = &frames[i];
+            let prev = &frames[i - 1];
+            let gap_ms = cur.timestamp_ms - prev.timestamp_ms;
+
+            // 两个存活帧之间出现 >250ms 断档，通常意味着菜单/切场景：从此帧重新开始。
+            if gap_ms >= 250.0 && cur.active_bots_count > 0 && prev.active_bots_count > 0 {
+                header_cut_idx = i;
+                break;
+            }
+
+            let prev_zero = prev.cam_pos.iter().all(|v| v.abs() < 0.5);
+            let cur_zero = cur.cam_pos.iter().all(|v| v.abs() < 0.5);
+            let dx = (cur.cam_pos[0] - prev.cam_pos[0]) as f64;
+            let dy = (cur.cam_pos[1] - prev.cam_pos[1]) as f64;
+            let dz = (cur.cam_pos[2] - prev.cam_pos[2]) as f64;
+            let cam_jump = (prev_zero && !cur_zero) || (dx * dx + dy * dy + dz * dz).sqrt() > 100.0;
+            if cam_jump {
+                header_cut_idx = i;
+                break;
+            }
+
+            // 反向扫描空靶段：记录空靶段结束后的首个存活帧，等跨过空靶段起点后回切到该帧。
+            if prev.active_bots_count == 0 {
+                if empty_run_end_t.is_none() {
+                    empty_run_end_t = Some(cur.timestamp_ms);
+                    empty_run_spawn_idx = Some(i);
+                }
+            } else if let Some(end_t) = empty_run_end_t {
+                if end_t - cur.timestamp_ms >= 250.0 {
+                    header_cut_idx = empty_run_spawn_idx.unwrap_or(i).min(scan_limit);
+                    break;
+                }
+                empty_run_end_t = None;
+                empty_run_spawn_idx = None;
+            }
+        }
+    }
+
+    // 尾部：最后一个有效开火之后 >1.5s 的帧没有复盘价值（结算画面/菜单）。
+    // 0 发局没有尾部开火可判，只由 target_duration 兜底。
+    let max_shots = frames
+        .iter()
+        .map(|f| f.shots_fired_total)
+        .max()
+        .unwrap_or(base_shots);
+    let tail_end_idx = if max_shots > base_shots {
+        let last_shot_idx = frames
+            .iter()
+            .rposition(|f| f.shots_fired_total == max_shots)
+            .unwrap_or(frames.len() - 1);
+        let first_max_idx = frames
+            .iter()
+            .position(|f| f.shots_fired_total == max_shots)
+            .unwrap_or(frames.len() - 1);
+        let last_frame_t = frames.last()?.timestamp_ms;
+        let last_shot_t = frames[last_shot_idx].timestamp_ms;
+        if last_frame_t - last_shot_t > 1_500.0 {
+            (first_max_idx + 125).min(frames.len())
+        } else {
+            frames.len()
+        }
+    } else {
+        frames.len()
+    };
+
+    let mut start_idx = header_cut_idx.min(tail_end_idx.saturating_sub(2));
+    let end_t = frames[tail_end_idx - 1].timestamp_ms;
+    let start_t = frames[start_idx].timestamp_ms;
+
+    // 官方时长优先：从尾部反推起点，避免 1000s 场景预算把整段菜单都留下。
+    if let Some(target_ms) = target_duration_ms.filter(|v| *v >= 500) {
+        let target = target_ms as f64;
+        if end_t - start_t > target {
+            let cutoff_t = end_t - target;
+            let cut = frames[..tail_end_idx].partition_point(|f| f.timestamp_ms < cutoff_t);
+            start_idx = start_idx.max(cut).min(tail_end_idx.saturating_sub(2));
+        }
+    }
+
+    if start_idx == 0 && tail_end_idx == frames.len() {
+        return None;
+    }
+
+    let new_start_t = frames[start_idx].timestamp_ms;
+    let mut out = Vec::with_capacity(tail_end_idx - start_idx);
+    for f in &frames[start_idx..tail_end_idx] {
+        let mut frame = *f;
+        frame.timestamp_ms = (frame.timestamp_ms - new_start_t).max(0.0);
+        out.push(frame);
+    }
+    Some(out)
+}
+
 fn save_session_report_json(
     sessions_dir: &Path,
     frames: &[kovaaks_telemetry::types::WorldFrameSnapshot],
@@ -244,9 +472,29 @@ fn save_session_report_json(
     sensitivity_meta: Option<&SensitivityMeta>,
     game_dir: Option<&Path>,
     challenge_start_cm360: Option<f32>,
+    record_replay: bool,
 ) -> Option<PathBuf> {
     let t0 = Instant::now();
-    let mut report = analyze_session(frames, perf);
+    // 任务包 J：先把菜单预览/结算尾帧裁掉，再做分析与回放导出。
+    // `Stats.csv` 的实际回合时长已在 watcher 层写回 `perf.duration_sec`，
+    // 这里把它作为目标时长；若视频帧窗更短则保留帧窗长度，由侧车记录差异。
+    let target_ms = perf
+        .map(|p| (p.duration_sec.max(0.0) * 1000.0).round() as u32)
+        .filter(|v| *v >= 500);
+    let trimmed_frames = trim_frames_to_actual_round(frames, target_ms);
+    let effective_frames = trimmed_frames.as_deref().unwrap_or(frames);
+    if let Some(t) = trimmed_frames.as_ref() {
+        if let (Some(first), Some(last)) = (t.first(), t.last()) {
+            eprintln!(
+                "[Trim] round window 0..{:.1}s ({} frames, first shots={}, last shots={})",
+                (last.timestamp_ms - first.timestamp_ms) / 1000.0,
+                t.len(),
+                first.shots_fired_total,
+                last.shots_fired_total
+            );
+        }
+    }
+    let mut report = analyze_session(effective_frames, perf);
     // 仅注入纯客观灵敏度硬件元数据（DPI / 灵敏度 / cm/360° / 实测回归 R²），绝不写入任何主观评分
     let base_dpi = sensitivity_meta
         .map(|s| s.dpi)
@@ -283,7 +531,7 @@ fn save_session_report_json(
     };
 
     // 实测 Yaw 增益线性回归：结合 1000Hz RawInput ΔX 与 500Hz 视角 ΔYaw 反推真实物理 cm/360° 与 R²
-    let empirical = estimate_empirical_yaw_from_frames(frames, base_dpi);
+    let empirical = estimate_empirical_yaw_from_frames(effective_frames, base_dpi);
     if final_sens.is_none() {
         if let Some(emp) = empirical {
             final_sens = Some(SensitivityMeta {
@@ -307,7 +555,6 @@ fn save_session_report_json(
     if let Some(sens) = final_sens {
         report.session_meta.sensitivity = Some(sens);
     }
-    let json_str = serde_json::to_string(&report).ok()?;
 
     let now_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -320,14 +567,55 @@ fn save_session_report_json(
     let _ = fs::create_dir_all(&dir);
 
     let scen = sanitize_filename(&report.session_meta.scenario_name);
-    let file_name = format!("{}_{}.json", scen, now_epoch);
-    let out_path = dir.join(file_name);
+    let file_stem = format!("{}_{}", scen, now_epoch);
+    let out_path = dir.join(format!("{}.json", file_stem));
+    let replay_name = format!("{}.replay.json", file_stem);
+
+    // 任务包 G：回放侧车与主报告同目录、同 stem；主报告只存相对文件名，保持 <50 KB 与
+    // `schema_version = "1.0.0"` 兼容（旧消费端忽略未知字段）。
+    let replay_payload: Option<(String, usize)> = if record_replay {
+        let start_utc_ms = parse_iso8601_epoch_ms(&report.session_meta.timestamp_utc)
+            .map(|v| v as i64)
+            .unwrap_or_else(|| {
+                (now_epoch as i64)
+                    .saturating_sub((report.session_meta.duration_sec * 1000.0) as i64)
+            });
+        build_replay_json_with_target_duration(
+            effective_frames,
+            &report.session_meta.scenario_name,
+            start_utc_ms,
+            report.is_beam_tracking_session,
+            target_ms,
+        )
+    } else {
+        None
+    };
+    if replay_payload.is_some() {
+        report.replay_file = Some(replay_name.clone());
+    }
+
+    let json_str = serde_json::to_string(&report).ok()?;
     fs::write(&out_path, &json_str).ok()?;
 
+    let mut replay_size_kb = 0.0;
+    if let Some((replay_json, replay_bytes)) = replay_payload {
+        let replay_path = dir.join(&replay_name);
+        if fs::write(&replay_path, &replay_json).is_ok() {
+            replay_size_kb = replay_bytes as f64 / 1024.0;
+        } else {
+            // 侧车落盘失败时摘掉引用，避免主报告指向不存在的文件
+            report.replay_file = None;
+            if let Ok(fallback_json) = serde_json::to_string(&report) {
+                let _ = fs::write(&out_path, fallback_json);
+            }
+        }
+    }
+
     println!(
-        "[Exporter] Saved {} ({:.1} KB) in {:.2} ms",
+        "[Exporter] Saved {} ({:.1} KB, replay {:.1} KB) in {:.2} ms",
         out_path.display(),
         json_str.len() as f64 / 1024.0,
+        replay_size_kb,
         t0.elapsed().as_secs_f64() * 1000.0
     );
     Some(out_path)
@@ -850,7 +1138,9 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                     }
                                 }
                                 if let Some(last_t) = frames.last().map(|f| f.timestamp_ms) {
-                                    let cutoff_t = last_t - (target_dur_ms + 250.0);
+                                    // 精确按 `.perf` 官方时长裁齐帧窗：不再额外保留 250ms 头部宽容度，
+                                    // 使回放侧车 duration_ms 与官方 60.0s / 30.0s 的偏差稳定在 ±16ms 内。
+                                    let cutoff_t = last_t - target_dur_ms;
                                     if let Some(start_idx) =
                                         frames.iter().position(|f| f.timestamp_ms >= cutoff_t)
                                     {
@@ -899,6 +1189,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                     sens_meta.as_ref(),
                                     detected_game_dir.as_deref(),
                                     run_start_cm,
+                                    true,
                                 ) {
                                     reconcile_log(
                                         &data_root,
@@ -1040,10 +1331,13 @@ fn run_live_capture_and_export_test(data_root: &Path, seconds: f64) {
         official_shots_hit: last_hits,
         official_kills: last_hits,
         official_score: last_hits as f32 * 10.0,
+        ..Default::default()
     };
 
     let live_sessions_dir = data_root.join("output").join("sessions");
-    if let Some(path) = save_session_report_json(&live_sessions_dir, &frames, Some(&perf), None, None, None) {
+    if let Some(path) =
+        save_session_report_json(&live_sessions_dir, &frames, Some(&perf), None, None, None, false)
+    {
         println!(
             "[OK] Live session exported to: {}\n  Frames: {}, Avg Tick Read: {:.2} μs, Avg Jitter: {:.4} ms",
             path.display(),

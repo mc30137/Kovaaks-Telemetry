@@ -9,6 +9,7 @@ fn make_bot(actor_id: u64, pos: [f32; 3], vel: [f32; 3], radius: f32) -> BotSnap
         vel,
         radius,
         half_height: radius,
+        collider_kind: 0,
         health: 100.0,
         max_health: 100.0,
     }
@@ -164,6 +165,7 @@ fn test_flick_15deg_overshoot_2deg() {
         official_shots_hit: 1,
         official_kills: 1,
         official_score: 100.0,
+        ..Default::default()
     };
 
     let report = analyze_session(&frames, Some(&perf));
@@ -256,6 +258,69 @@ fn test_sine_wave_tracking_180ms_lag() {
         trk.velocity_gain_p25_p75.is_some(),
         "应输出 velocity_gain_p25_p75 四分位区间"
     );
+}
+
+/// 单元测试 ⑤：方块靶四角命中必须按 `L∞` 边界判为靶内，并写入主目标几何元数据
+#[test]
+fn test_box_corner_shot_counts_as_hit() {
+    use kovaaks_telemetry::types::replay_collider_kind;
+
+    let dist_cm = 1000.0_f32;
+    let radius_cm = 100.0_f32;
+    let mut bot = make_bot(505, [dist_cm, 0.0, 0.0], [0.0; 3], radius_cm);
+    bot.half_height = radius_cm;
+    bot.collider_kind = replay_collider_kind::BOX;
+
+    // (u, v) = (0.95, 0.92)：欧氏半径 1.322 会被旧圆形边界误判脱靶，方块边界 max(|u|,|v|)=0.95 为命中。
+    let yaw = (0.95_f64 * radius_cm as f64)
+        .atan2(dist_cm as f64)
+        .to_degrees() as f32;
+    let pitch = (0.92_f64 * radius_cm as f64)
+        .atan2(dist_cm as f64)
+        .to_degrees() as f32;
+
+    let mut frames = Vec::new();
+    for i in 0..100 {
+        let mut f = make_frame((i as f64) * 2.0, pitch, yaw, &[bot]);
+        if i >= 90 {
+            f.shots_fired_total = 1;
+            f.shots_hit_total = 1;
+            f.lmb_pressed = i == 90;
+        }
+        frames.push(f);
+    }
+
+    let report = analyze_session(&frames, None);
+    assert_eq!(report.shot_events.len(), 1);
+    let shot = &report.shot_events[0];
+    assert!(shot.is_hit, "方块四角命中必须判为 is_hit=true");
+    assert!((shot.u_norm - 0.95).abs() < 0.01, "u_norm={}", shot.u_norm);
+    assert!((shot.v_norm - 0.92).abs() < 0.01, "v_norm={}", shot.v_norm);
+    assert!(
+        (shot.r_norm - 0.95).abs() < 0.01,
+        "方块边界 r_norm 应取 max(|u|,|v|)=0.95，实际 {}",
+        shot.r_norm
+    );
+    assert_eq!(
+        report.accuracy_heatmap.primary_collider_kind,
+        replay_collider_kind::BOX
+    );
+    assert!(
+        (report.accuracy_heatmap.primary_target_aspect - 1.0).abs() < 0.05,
+        "立方体纵横比应接近 1.0，实际 {}",
+        report.accuracy_heatmap.primary_target_aspect
+    );
+    assert!(
+        (report.accuracy_heatmap.radial_zone_pct.outer_edge_0_66_to_1_0 - 100.0).abs() < 1e-3,
+        "四角命中应落在 outer_edge 环带，实际 {}",
+        report.accuracy_heatmap.radial_zone_pct.outer_edge_0_66_to_1_0
+    );
+    assert_eq!(
+        report.accuracy_heatmap.radial_zone_pct.near_miss_1_0_to_1_5,
+        0.0,
+        "方块四角不得进入 near-miss 统计"
+    );
+    assert_eq!(report.is_beam_tracking_session, false);
 }
 
 /// 单元测试 ④：跟枪靶面停留密度网格 + 按目标瞬时运动方向划分的八方向雷达统计 + JSON 向后兼容

@@ -203,6 +203,41 @@ pub fn compute_accuracy_heatmap(shots: &[DetectedShot]) -> AccuracyHeatmap {
         far_miss_gt_1_5: (z_far as f64 * 100.0 / n_total) as f32,
     };
 
+    // 主目标碰撞体形态（众数）与纵横比：供热力图 UI 按真实几何绘制同心方框 / 胶囊框。
+    //
+    // 混合靶场景（Air Pure 的 3 个 Box + 8 个 Sphere + 1 个 Capsule）不能把 12 个靶的
+    // 纵横比直接平均；先按射击数取众数形态，再只平均该形态簇内的 H/R。
+    let mut kind_counts = [0usize; 3];
+    let mut kind_aspect_sums = [0.0_f64; 3];
+    for s in shots {
+        let k = (s.projection.collider_kind as usize).min(2);
+        kind_counts[k] += 1;
+        let r_cm = s.projection.target_radius_cm.max(0.5) as f64;
+        let h_cm = s.projection.target_half_height_cm.max(0.5) as f64;
+        let mut aspect = h_cm / r_cm;
+        // 胶囊总半高必须 >= 半径；旧采样把 CylBody 躯干半高（H<R）写进 half_height 时，
+        // 按 `1 + H/R` 还原为含球帽的真实比例，避免 UI 再次退化成球。
+        if k == 1 && aspect < 1.0 {
+            aspect = (1.0 + aspect).clamp(1.0, 5.0);
+        }
+        kind_aspect_sums[k] += aspect.clamp(0.2, 5.0);
+    }
+    heatmap.primary_collider_kind = if kind_counts[2] >= kind_counts[1]
+        && kind_counts[2] > kind_counts[0]
+    {
+        2
+    } else if kind_counts[1] > kind_counts[0] {
+        1
+    } else {
+        0
+    };
+    let dominant_kind = heatmap.primary_collider_kind as usize;
+    heatmap.primary_target_aspect = if kind_counts[dominant_kind] > 0 {
+        (kind_aspect_sums[dominant_kind] / kind_counts[dominant_kind] as f64) as f32
+    } else {
+        0.0
+    };
+
     heatmap
 }
 

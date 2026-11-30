@@ -16,10 +16,11 @@ use crate::analytics::heatmap::{
 };
 use crate::gui::i18n::{tr, UiLang};
 use crate::types::{
-    AiCoachSessionReport, ClickDisturbance, DirectionalAnisotropy8Way, DirectionalSectorStats,
-    FatigueSegment, FlickKinetics, IntegrityCheck, OverallSummary, ReactionTimeFunnelMs,
-    SessionMeta, SmoothnessAndMechanics, TargetSwitching, TrackingAnalysis,
-    TrackingDirectional8Way, TrackingDirectionalSectorStats, TrackingHeatmapGrid,
+    replay_collider_kind, AiCoachSessionReport, ClickDisturbance, DirectionalAnisotropy8Way,
+    DirectionalSectorStats, FatigueSegment, FlickKinetics, IntegrityCheck, OverallSummary,
+    ReactionTimeFunnelMs, ReplayTargetMeta, SessionMeta, SessionReplayData,
+    SmoothnessAndMechanics, TargetSwitching, TrackingAnalysis, TrackingDirectional8Way,
+    TrackingDirectionalSectorStats, TrackingHeatmapGrid,
 };
 
 // ============================================================================
@@ -467,6 +468,198 @@ pub fn is_backfill_coordinate_system(coord: &str) -> bool {
 pub fn is_valid_3d_coordinate_system(coord: &str) -> bool {
     let c = coord.trim();
     c == "view_aligned_target_plane_normalized_uv" || c == "target_centric_normalized_radius_1"
+}
+
+/// 根据场景名称识别经典方块靶（Tile / Cube / Box）或胶囊靶场景。
+///
+/// 仅用于**旧版存档**（`AccuracyHeatmap.primary_target_aspect <= 0.01` 且
+/// `primary_collider_kind == 0`）的自动回填；新导出的会话一律以采样层实测的
+/// `BotSnapshot.collider_kind` 为准。
+pub fn infer_collider_kind_from_scenario_name(scenario_name: &str) -> Option<u8> {
+    let lower = scenario_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    // 典型方块 / 瓷砖靶：Tile Frenzy、Jumbo Tile、Microshot Tile、Cube、Box 系列。
+    // 注意：KovaaK's 的 1wall 6targets small / TE / 9000 系列是 Spheroid 靶，
+    // 不是方块靶；“1wall”绝不能进入 BOX 分支。
+    if lower.contains("tile") || lower.contains("cube") || lower.contains("box") {
+        return Some(replay_collider_kind::BOX);
+    }
+    // 典型胶囊 / 柱体靶：SmoothBot、Vox、Cylinder、Capsule、Strafe、Gauntlet。
+    if lower.contains("smoothbot")
+        || lower.contains("vox")
+        || lower.contains("cylinder")
+        || lower.contains("capsule")
+        || lower.contains("strafe")
+        || lower.contains("gauntlet")
+    {
+        return Some(replay_collider_kind::CAPSULE);
+    }
+    None
+}
+
+/// 解析当前报告最可信的标靶几何形态：
+/// - 新版报告（`primary_target_aspect > 0.01`）直接采信导出期实测的
+///   `primary_collider_kind`，其中 `0` 代表实测确认的球体；
+/// - 旧版存档（两字段均为缺省 0）再按场景名回填（如 `Tile Frenzy` → Box）。
+pub fn resolve_report_collider_kind(report: &AiCoachSessionReport) -> u8 {
+    let kind = report.accuracy_heatmap.primary_collider_kind;
+    if kind == replay_collider_kind::BOX || kind == replay_collider_kind::CAPSULE {
+        return kind;
+    }
+    if report.accuracy_heatmap.primary_target_aspect > 0.01 {
+        return replay_collider_kind::SPHERE;
+    }
+    if let Some(inferred) =
+        infer_collider_kind_from_scenario_name(&report.session_meta.scenario_name)
+    {
+        return inferred;
+    }
+    replay_collider_kind::SPHERE
+}
+
+/// 解析报告的目标纵横比 `H/R`（胶囊靶的垂直半高比例）：
+/// - 胶囊的 `H/R` 理论上必须 >= 1.0；Task I 早期采样曾把 `CylBody` 躯干网格半高
+///   （如 Air Pure 的 15cm）写进 `half_height`，得到 0.05..0.50 的非法值；
+///   对这种旧存档按 `1 + H/R` 自愈回含上下球帽的真实比例；
+/// - 旧存档缺省 0 时给胶囊一个 1.85 的典型比例；
+/// - Sphere / Box 缺省时回退 1.0。
+pub fn resolve_report_target_aspect(report: &AiCoachSessionReport) -> f32 {
+    let kind = resolve_report_collider_kind(report);
+    let raw = report.accuracy_heatmap.primary_target_aspect;
+    if !raw.is_finite() {
+        return if kind == replay_collider_kind::CAPSULE {
+            1.85
+        } else {
+            1.0
+        };
+    }
+    if kind == replay_collider_kind::CAPSULE {
+        if (0.05..=0.50).contains(&raw) {
+            return (1.0 + raw).clamp(1.0, 1.5);
+        }
+        if raw < 1.0 {
+            return if raw <= 0.01 { 1.85 } else { 1.0 + raw };
+        }
+        return raw.clamp(1.0, 5.0);
+    }
+    if raw > 0.01 {
+        return raw.clamp(0.2, 5.0);
+    }
+    1.0
+}
+
+/// 自愈旧回放侧车中的胶囊几何：`CylBody` 躯干半高 H<R 时，按 `1 + H/R` 还原总半高。
+/// 只改胶囊目标，不动 Box / Sphere；返回修正的目标数量。
+pub fn repair_legacy_capsule_meta(catalog: &mut [ReplayTargetMeta]) -> usize {
+    let mut repaired = 0usize;
+    for meta in catalog {
+        if meta.collider_kind != replay_collider_kind::CAPSULE {
+            continue;
+        }
+        let r = meta.radius_cm.max(0.5);
+        let h = meta.half_height_cm;
+        if h > 0.5 && h / r < 0.50 {
+            let ratio = (h / r).clamp(0.05, 0.50);
+            meta.half_height_cm = r * (1.0 + ratio);
+            repaired += 1;
+        }
+    }
+    repaired
+}
+
+/// 旧侧车「赛前预览」兜底裁剪。
+///
+/// 2026-11-30 的 Air Pure 侧车时长 134.4s，但正式回合只有约 72s；相机关键帧在
+/// `61.564s` 处从 `[0,0,0]` 跳到 `[0,0,369]`，之前是菜单/预览。新导出已由
+/// `trim_frames_to_actual_round` 处理，这里只对旧存档做 GUI 级自愈：
+/// 找到最后一个「零相机 → 非零相机」关键帧作为正式回合起点，裁掉前缀并平移事件、
+/// 相机关键帧；返回被裁掉的前缀毫秒数（未裁剪返回 `None`）。
+pub fn trim_legacy_replay_pre_roll(
+    report_duration_sec: f64,
+    data: &mut SessionReplayData,
+) -> Option<u32> {
+    let old_duration = data.duration_ms;
+    if old_duration < 2_000 {
+        return None;
+    }
+    // 仅当报告时长显著大于侧车（旧版把 1000s 场景预算写进 duration_sec）时才启用。
+    if report_duration_sec <= old_duration as f64 / 1000.0 + 5.0 {
+        return None;
+    }
+
+    let mut prefix: Option<u32> = None;
+    for pair in data.cam_keys.windows(2) {
+        let prev = pair[0].1;
+        let cur = pair[1].1;
+        let prev_zero = prev.iter().all(|v| v.abs() < 1);
+        let cur_zero = cur.iter().all(|v| v.abs() < 1);
+        if prev_zero && !cur_zero {
+            prefix = Some(pair[1].0);
+        }
+    }
+    let prefix = prefix?;
+    if prefix < 500 || old_duration.saturating_sub(prefix) < 1_000 {
+        return None;
+    }
+
+    // 计算第一帧需要保留的 dt：跳过完整前缀帧，首帧保留 `dt - skip`。
+    let mut acc = 0u32;
+    let mut start_idx = 0usize;
+    let mut skip = 0u32;
+    for (i, f) in data.frames.iter().enumerate() {
+        let dt = f.dt_ms() as u32;
+        if acc.saturating_add(dt) < prefix {
+            acc = acc.saturating_add(dt);
+            continue;
+        }
+        start_idx = i;
+        skip = prefix.saturating_sub(acc);
+        break;
+    }
+    if start_idx >= data.frames.len() {
+        return None;
+    }
+    let mut frames = data.frames[start_idx..].to_vec();
+    if let Some(first) = frames.first_mut() {
+        first.0 = first.0.saturating_sub(skip as u16);
+    }
+    let new_duration: u32 = frames.iter().map(|f| f.dt_ms() as u32).sum();
+    if new_duration == 0 {
+        return None;
+    }
+    data.frames = frames;
+    data.duration_ms = new_duration;
+
+    // 事件统一平移；裁掉前缀内的事件，尾部超过新时长的钳到末帧。
+    data.events.retain(|e| e.t_offset_ms >= prefix);
+    for e in &mut data.events {
+        e.t_offset_ms = e
+            .t_offset_ms
+            .saturating_sub(prefix)
+            .min(data.duration_ms);
+    }
+
+    // 相机关键帧：取前缀时刻的最后一个关键帧作为 0s 原点，后续关键帧整体平移。
+    let base_pos = data
+        .cam_keys
+        .iter()
+        .filter(|(t, _)| *t <= prefix)
+        .last()
+        .map(|(_, p)| *p)
+        .unwrap_or(data.cam_origin_cm);
+    let mut cam_keys: Vec<(u32, [i32; 3])> = vec![(0, base_pos)];
+    for (t, p) in &data.cam_keys {
+        if *t > prefix {
+            cam_keys.push((t - prefix, *p));
+        }
+    }
+    cam_keys.dedup_by_key(|(t, _)| *t);
+    data.cam_keys = cam_keys;
+    data.cam_origin_cm = base_pos;
+    data.session_start_utc_ms = data.session_start_utc_ms.saturating_add(prefix as i64);
+    Some(prefix)
 }
 
 /// 判定 `scenario_hash` 是否为合成或 2s 捕获测试会话
@@ -1544,6 +1737,41 @@ pub(crate) fn aggregate_same_scenario_reports(
         accuracy_heatmap.coordinate_system = first.accuracy_heatmap.coordinate_system.clone();
     }
 
+    // 汇总多局主目标碰撞体形态（取众数）与平均纵横比：
+    // 新局按实测 primary_collider_kind / primary_target_aspect 统计，
+    // 旧局由 resolve_report_collider_kind 按场景名回填，避免聚合视图退回 Sphere。
+    let mut agg_kind_counts = [0usize; 3];
+    let mut agg_aspect_sum = 0.0_f64;
+    let mut agg_aspect_cnt = 0_usize;
+    for r in &reports {
+        let kind = resolve_report_collider_kind(r) as usize;
+        if kind < 3 {
+            agg_kind_counts[kind] += 1;
+        }
+        let aspect = if kind == replay_collider_kind::CAPSULE as usize {
+            resolve_report_target_aspect(r)
+        } else {
+            r.accuracy_heatmap.primary_target_aspect
+        };
+        if aspect > 0.01 && aspect.is_finite() {
+            agg_aspect_sum += aspect as f64;
+            agg_aspect_cnt += 1;
+        }
+    }
+    accuracy_heatmap.primary_collider_kind = if agg_kind_counts[2] >= agg_kind_counts[1]
+        && agg_kind_counts[2] > agg_kind_counts[0]
+    {
+        replay_collider_kind::BOX
+    } else if agg_kind_counts[1] > agg_kind_counts[0] {
+        replay_collider_kind::CAPSULE
+    } else {
+        replay_collider_kind::SPHERE
+    };
+    if agg_aspect_cnt > 0 {
+        accuracy_heatmap.primary_target_aspect =
+            (agg_aspect_sum / agg_aspect_cnt as f64) as f32;
+    }
+
     // 3. 拼接离散事件（跟枪光束局保持为空以免数万条逐 tick 污染图表）
     let mut shot_events = Vec::new();
     if !is_beam_agg {
@@ -1894,6 +2122,7 @@ pub(crate) fn aggregate_same_scenario_reports(
             scenario_hash: last.session_meta.scenario_hash.clone(),
             timestamp_utc: last.session_meta.timestamp_utc.clone(),
             duration_sec: total_duration,
+            scenario_budget_sec: 0.0,
             sampling_rate_hz: (sr_sum / run_count as f64) as f32,
             raw_input_rate_hz: (raw_sr_sum / run_count as f64) as f32,
             fov_horizontal: (fov_sum / run_count as f64) as f32,
@@ -1926,6 +2155,8 @@ pub(crate) fn aggregate_same_scenario_reports(
         intra_run_fatigue_segments,
         shot_events,
         is_beam_tracking_session: is_beam_agg,
+        // 聚合视图由多局合成，不对应任何单局回放侧车
+        replay_file: None,
     };
 
     Some(AggregatedSessionView {
@@ -1953,4 +2184,185 @@ pub(crate) fn load_and_aggregate_same_scenario(
         }
     }
     aggregate_same_scenario_reports(&reports, scenario_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 旧存档场景名回填：Tile / Cube / Box 必须识别为方块，SmoothBot 识别为胶囊，
+    /// 1wall 系列是 Spheroid 靶，不得识别为方块；未知场景返回 None。
+    #[test]
+    fn test_infer_collider_kind_from_scenario_name() {
+        assert_eq!(
+            infer_collider_kind_from_scenario_name("Tile Frenzy"),
+            Some(replay_collider_kind::BOX)
+        );
+        assert_eq!(
+            infer_collider_kind_from_scenario_name("1wall 6targets small"),
+            None,
+            "1wall 系列是 Spheroid 靶，不是方块靶"
+        );
+        assert_eq!(
+            infer_collider_kind_from_scenario_name("SmoothBot Voltaic Easy"),
+            Some(replay_collider_kind::CAPSULE)
+        );
+        assert_eq!(infer_collider_kind_from_scenario_name("Air Tracking"), None);
+
+        // 旧版 Tile 存档没有形状元数据（aspect = 0），按场景名回填 Box。
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = "Tile Frenzy".to_string();
+        assert_eq!(resolve_report_collider_kind(&report), replay_collider_kind::BOX);
+
+        // 新版报告已带 aspect，即使场景名是 Tile，也必须采信实测的 Sphere(0)；
+        // 这是区分“实测球体”与“旧存档缺省 0”的关键。
+        report.accuracy_heatmap.primary_collider_kind = replay_collider_kind::SPHERE;
+        report.accuracy_heatmap.primary_target_aspect = 1.0;
+        assert_eq!(
+            resolve_report_collider_kind(&report),
+            replay_collider_kind::SPHERE,
+            "新版实测 Sphere 不能被场景名启发式覆盖"
+        );
+
+        // 实测明确为 Capsule / Box 时优先返回实测值。
+        report.accuracy_heatmap.primary_collider_kind = replay_collider_kind::CAPSULE;
+        assert_eq!(
+            resolve_report_collider_kind(&report),
+            replay_collider_kind::CAPSULE,
+            "实测字段必须优先于场景名启发式"
+        );
+
+        // 旧版 1wall 存档缺省 kind=0 / aspect=0，不得被启发式升级成方块靶。
+        let mut old_1wall = AiCoachSessionReport::default();
+        old_1wall.session_meta.scenario_name = "1wall 6targets small".to_string();
+        assert_eq!(
+            resolve_report_collider_kind(&old_1wall),
+            replay_collider_kind::SPHERE,
+            "旧版 1wall 侧车应保持 Sphere 兜底"
+        );
+    }
+
+    fn shape_report(kind: u8, aspect: f32) -> AiCoachSessionReport {
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = "Test Scenario".to_string();
+        report.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+        report.accuracy_heatmap.primary_collider_kind = kind;
+        report.accuracy_heatmap.primary_target_aspect = aspect;
+        report
+    }
+
+    #[test]
+    fn test_aggregate_preserves_primary_collider_shape_and_aspect() {
+        let reports = vec![
+            shape_report(replay_collider_kind::CAPSULE, 2.0),
+            shape_report(replay_collider_kind::CAPSULE, 2.2),
+            shape_report(replay_collider_kind::BOX, 1.0),
+        ];
+        let agg = aggregate_same_scenario_reports(&reports, "Test Scenario")
+            .expect("三局同场景应可聚合");
+        assert_eq!(
+            agg.report.accuracy_heatmap.primary_collider_kind,
+            replay_collider_kind::CAPSULE,
+            "2 局胶囊 + 1 局方块应取胶囊众数"
+        );
+        assert!(
+            (agg.report.accuracy_heatmap.primary_target_aspect - 1.7333).abs() < 1e-3,
+            "聚合纵横比应为三局有效值的平均"
+        );
+    }
+
+    #[test]
+    fn test_resolve_legacy_capsule_aspect_self_heal() {
+        let old_air = shape_report(replay_collider_kind::CAPSULE, 0.176);
+        assert!(
+            (resolve_report_target_aspect(&old_air) - 1.176).abs() < 1e-4,
+            "R85/H15 的 0.176 应还原为 1+H/R=1.176"
+        );
+        let valid_air = shape_report(replay_collider_kind::CAPSULE, 1.176);
+        assert!((resolve_report_target_aspect(&valid_air) - 1.176).abs() < 1e-4);
+        let missing = shape_report(replay_collider_kind::CAPSULE, 0.0);
+        assert!((resolve_report_target_aspect(&missing) - 1.85).abs() < 1e-4);
+        let sphere = shape_report(replay_collider_kind::SPHERE, 0.0);
+        assert!((resolve_report_target_aspect(&sphere) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_repair_legacy_capsule_catalog_keeps_other_shapes() {
+        let mut catalog = vec![
+            ReplayTargetMeta {
+                target_uid: 1,
+                collider_kind: replay_collider_kind::BOX,
+                radius_cm: 100.0,
+                half_height_cm: 100.0,
+                anchor_pos_cm: [0; 3],
+            },
+            ReplayTargetMeta {
+                target_uid: 2,
+                collider_kind: replay_collider_kind::CAPSULE,
+                radius_cm: 85.0,
+                half_height_cm: 15.0,
+                anchor_pos_cm: [0; 3],
+            },
+        ];
+        let repaired = repair_legacy_capsule_meta(&mut catalog);
+        assert_eq!(repaired, 1);
+        assert!((catalog[1].half_height_cm - 100.0).abs() < 1e-4,
+            "R85/H15 应还原为 R*(1+15/85)=100cm");
+        assert_eq!(catalog[0].half_height_cm, 100.0, "Box 几何不得被误改");
+    }
+
+    #[test]
+    fn test_trim_legacy_replay_pre_roll_shifts_window_and_events() {
+        use crate::types::{ReplayCombatEvent, ReplayFrameTuple};
+        let mut data = SessionReplayData {
+            duration_ms: 30_000,
+            cam_origin_cm: [0; 3],
+            cam_keys: vec![(0, [0, 0, 0]), (20_000, [0, 0, 369])],
+            frames: (0..30)
+                .map(|_| ReplayFrameTuple(1000, 0, 9000, 1, vec![1], vec![]))
+                .collect(),
+            events: vec![ReplayCombatEvent {
+                t_offset_ms: 25_000,
+                event_kind: 2,
+                target_uid: 1,
+                plane_du_mm: 0,
+                plane_dv_mm: 0,
+                pitch_centi_deg: 0,
+                yaw_centi_deg: 0,
+            }],
+            session_start_utc_ms: 1_000,
+            ..Default::default()
+        };
+        let prefix = trim_legacy_replay_pre_roll(100.0, &mut data).expect("应裁剪 20s 前缀");
+        assert_eq!(prefix, 20_000);
+        assert_eq!(data.duration_ms, 10_000);
+        assert_eq!(data.events[0].t_offset_ms, 5_000);
+        assert_eq!(data.cam_origin_cm, [0, 0, 369]);
+        assert_eq!(data.cam_keys.first(), Some(&(0, [0, 0, 369])));
+        assert_eq!(data.session_start_utc_ms, 21_000);
+        // 报告时长 60s 且侧车 60s 时不得误裁
+        let mut normal = SessionReplayData {
+            duration_ms: 60_000,
+            cam_keys: vec![(0, [0, 0, 100]), (10_000, [0, 0, 100])],
+            ..Default::default()
+        };
+        assert!(trim_legacy_replay_pre_roll(60.0, &mut normal).is_none());
+    }
+
+    #[test]
+    fn test_aggregate_legacy_tile_falls_back_to_box() {
+        let mut old_tile = AiCoachSessionReport::default();
+        old_tile.session_meta.scenario_name = "Tile Frenzy".to_string();
+        old_tile.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+        let agg = aggregate_same_scenario_reports(&[old_tile], "Tile Frenzy")
+            .expect("单局旧存档应可聚合");
+        assert_eq!(
+            agg.report.accuracy_heatmap.primary_collider_kind,
+            replay_collider_kind::BOX,
+            "旧版 Tile 聚合必须按场景名回填 Box"
+        );
+        assert_eq!(agg.report.accuracy_heatmap.primary_target_aspect, 0.0);
+    }
 }

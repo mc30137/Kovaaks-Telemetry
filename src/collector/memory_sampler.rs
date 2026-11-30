@@ -46,6 +46,27 @@ const STARTUP_PROBE_INTERVAL_MS: f64 = 50.0;
 /// 防止纯菜单（玩家手持武器但不进入挑战）长期高频扫描。
 const STARTUP_FAST_SCAN_MAX_WINDOW_MS: f64 = 3000.0;
 
+/// 胶囊体垂直半高的权威口径：`CharBoundingBox` 的**总半高**（含上下球帽）优先。
+///
+/// `CylBody` 的静态网格半高只是圆柱躯干高度，不能直接当胶囊半高：
+/// - SmoothBot：CharBB 总半高 291.5cm，网格躯干半高 186.5cm；
+/// - Air Pure：R=85cm、CharBB 总半高 100cm（H/R=1.176）。
+///
+/// 若 CharBB 的 H 小于半径（旧版采样/异常反射），才回退 `网格半高 + 半径`；
+/// 两者都不可信时退回 `2*radius`，保证 `half_height >= radius`，不会再被 UI 当成球。
+fn resolve_capsule_half_height(
+    bb_radius: f32,
+    bb_half_height: f32,
+    mesh_half_height: Option<f32>,
+) -> f32 {
+    let r = bb_radius.max(0.5);
+    if bb_half_height >= r - 0.5 {
+        return bb_half_height;
+    }
+    let from_mesh = mesh_half_height.map(|m| m + r).unwrap_or(2.0 * r);
+    from_mesh.max(r)
+}
+
 /// 纯逻辑：判定本次采样是否需要执行开局轻量探测（仅在没有任何存活靶标时才探测）。
 ///
 /// 没有存活靶标 = 菜单 / 切图 / 回合间 / 上一回合残留句柄全部处于待重生状态，
@@ -132,6 +153,28 @@ impl Default for ColliderShapeKind {
     }
 }
 
+impl ColliderShapeKind {
+    /// 转换为跨模块契约常量 `replay_collider_kind::{SPHERE=0, CAPSULE=1, BOX=2}`。
+    /// `MeshOrUnknown` 按球体/胶囊的尺寸关系兜底推断，绝不返回 Box（避免把未知网格误标成方块靶）。
+    #[inline]
+    pub fn to_contract_u8(self, radius: f32, half_height: f32) -> u8 {
+        match self {
+            ColliderShapeKind::Sphere => crate::types::replay_collider_kind::SPHERE,
+            ColliderShapeKind::Box => crate::types::replay_collider_kind::BOX,
+            ColliderShapeKind::Capsule => crate::types::replay_collider_kind::CAPSULE,
+            ColliderShapeKind::MeshOrUnknown => {
+                let r = radius.abs().max(0.5);
+                let h = half_height.abs().max(0.5);
+                if (h - r).abs() <= (r * 0.06).max(1.5) {
+                    crate::types::replay_collider_kind::SPHERE
+                } else {
+                    crate::types::replay_collider_kind::CAPSULE
+                }
+            }
+        }
+    }
+}
+
 /// 供 `dump-inspector` 诊断输出的单个 Bot 碰撞体拓扑详情
 #[derive(Debug, Clone)]
 pub struct BotColliderDiagnostic {
@@ -191,6 +234,7 @@ struct CachedBotHandle {
     root_comp_addr: u64,
     radius: f32,
     half_height: f32,
+    collider_kind: u8,
     health: f32,
     max_health: f32,
 }
@@ -214,8 +258,8 @@ pub struct MemorySampler {
     pub clock: QpcClock,
     cached_player: CachedPlayerHandles,
     cached_bots: Vec<CachedBotHandle>,
-    /// 按 `(bot_addr, root_comp_addr, bb_height_bits, bb_radius_bits)` 缓存已解算的等效 `(radius, half_height)`
-    bot_geometry_cache: HashMap<BotGeometryCacheKey, (f32, f32)>,
+    /// 按 `(bot_addr, root_comp_addr, bb_height_bits, bb_radius_bits)` 缓存已解算的等效 `(radius, half_height, collider_kind)`
+    bot_geometry_cache: HashMap<BotGeometryCacheKey, (f32, f32, u8)>,
     non_bot_actors_cache: HashSet<u64>,
     last_actor_scan_ticks: Option<i64>,
     tick_counter: usize,
@@ -507,11 +551,20 @@ impl MemorySampler {
         let sphere_body_ptr: u64 = proc
             .read_val(bot_addr + self.pawn_sphere_body_off as u64)
             .unwrap_or(0);
+        let psphere_body_ptr: u64 = proc
+            .read_val(bot_addr + self.pawn_psphere_body_off as u64)
+            .unwrap_or(0);
         let cube_body_ptr: u64 = proc
             .read_val(bot_addr + self.pawn_cube_body_off as u64)
             .unwrap_or(0);
+        let pcube_body_ptr: u64 = proc
+            .read_val(bot_addr + self.pawn_pcube_body_off as u64)
+            .unwrap_or(0);
         let cyl_body_ptr: u64 = proc
             .read_val(bot_addr + self.pawn_cyl_body_off as u64)
+            .unwrap_or(0);
+        let pcyl_body_ptr: u64 = proc
+            .read_val(bot_addr + self.pawn_pcyl_body_off as u64)
             .unwrap_or(0);
         let body_bb_ptr: u64 = proc
             .read_val(bot_addr + self.pawn_body_bb_off as u64)
@@ -547,14 +600,14 @@ impl MemorySampler {
                 if !c_name.is_empty() && !c_name.starts_with("FName_") {
                     chosen_addr = cur_body_ptr;
                     chosen_class = c_name;
-                    // 通过 CurrentBody 与 SphereBody / CubeBody / CylBody 指针比对识别真实几何形态
-                    if cur_body_ptr == sphere_body_ptr {
+                    // 通过 CurrentBody 与 SphereBody / CubeBody / CylBody（含带物理材质的 P*Body）指针比对识别真实几何形态
+                    if cur_body_ptr == sphere_body_ptr || cur_body_ptr == psphere_body_ptr {
                         chosen_source = "CurrentBody(SphereBody)".to_string();
                         chosen_kind = ColliderShapeKind::Sphere;
-                    } else if cur_body_ptr == cube_body_ptr {
+                    } else if cur_body_ptr == cube_body_ptr || cur_body_ptr == pcube_body_ptr {
                         chosen_source = "CurrentBody(CubeBody)".to_string();
                         chosen_kind = ColliderShapeKind::Box;
-                    } else if cur_body_ptr == cyl_body_ptr {
+                    } else if cur_body_ptr == cyl_body_ptr || cur_body_ptr == pcyl_body_ptr {
                         chosen_source = "CurrentBody(CylBody)".to_string();
                         chosen_kind = ColliderShapeKind::Capsule;
                     } else {
@@ -583,6 +636,19 @@ impl MemorySampler {
         let bb_radius = char_bb[2];
         let has_valid_char_bb = bb_radius.is_finite() && (0.5..=500.0).contains(&bb_radius);
 
+        // 3b. 当仍回退在 RootComponent（未匹配到 CurrentBody 子网格）时，用 CharBoundingBox
+        // 首字节的 BoundingBoxType 枚举做形状双重校验：0 = Capsule, 1 = Sphere, 2 = Box。
+        // 该字段在 UE4 内存中为 `TEnumAsByte`（1 字节 + 3 字节 padding），读取为 f32 后低 8 位即枚举值。
+        if has_valid_char_bb && chosen_addr == root_comp_addr {
+            let bb_type_byte = (char_bb[0].to_bits() & 0xFF) as u8;
+            match bb_type_byte {
+                1 => chosen_kind = ColliderShapeKind::Sphere,
+                2 => chosen_kind = ColliderShapeKind::Box,
+                0 => chosen_kind = ColliderShapeKind::Capsule,
+                _ => {}
+            }
+        }
+
         let raw_dims: [f32; 3];
         let (mut eff_radius, mut eff_half_height) = if has_valid_char_bb {
             let r = bb_radius;
@@ -604,10 +670,13 @@ impl MemorySampler {
 
             let hh = if chosen_kind == ColliderShapeKind::Sphere {
                 r
+            } else if chosen_kind == ColliderShapeKind::Capsule {
+                // 胶囊必须使用 CharBB 的总半高（含球帽），不能把 CylBody 躯干网格半高
+                // 直接当成胶囊半高；否则 SmoothBot 的 291.5cm 会被误改成 186.5cm。
+                resolve_capsule_half_height(r, bb_hh, mesh_hh)
             } else if let Some(m_hh) = mesh_hh {
-                // 交叉校验：当 CharBB[1]/2（含顶底球帽的胶囊全半高，如 SmoothBot 291.5cm）
-                // 与 CylBody/CubeBody 躯干网格半高（如 SmoothBot 3.73*50 = 186.5cm）偏差 > 20% 时，
-                // 采用网格躯干半高 m_hh，保证 v_norm 垂直靶面归一化反映真实圆柱躯干比例。
+                // 盒体交叉校验：当 CharBB 半高与 CubeBody 躯干网格半高偏差 >20% 时，
+                // 采用网格躯干半高，保证盒体垂直比例与渲染一致。
                 if (bb_hh - m_hh).abs() > 0.20 * m_hh {
                     m_hh
                 } else {
@@ -1055,7 +1124,7 @@ impl MemorySampler {
             let bb_hw: [u32; 2] = proc.read_val(prof_bb_hw_addr).unwrap_or([0, 0]);
             let cache_key: BotGeometryCacheKey = (bot_addr, root_comp_addr, bb_hw[0], bb_hw[1]);
 
-            let (radius, half_height) =
+            let (radius, half_height, collider_kind) =
                 if let Some(&cached_geom) = self.bot_geometry_cache.get(&cache_key) {
                     cached_geom
                 } else {
@@ -1065,7 +1134,14 @@ impl MemorySampler {
                         bot_addr,
                         root_comp_addr,
                     );
-                    let geom = (diag.effective_radius, diag.effective_half_height);
+                    let kind_u8 = diag
+                        .shape_kind
+                        .to_contract_u8(diag.effective_radius, diag.effective_half_height);
+                    let geom = (
+                        diag.effective_radius,
+                        diag.effective_half_height,
+                        kind_u8,
+                    );
                     self.bot_geometry_cache.insert(cache_key, geom);
                     geom
                 };
@@ -1090,6 +1166,7 @@ impl MemorySampler {
                 root_comp_addr,
                 radius,
                 half_height,
+                collider_kind,
                 health,
                 max_health,
             });
@@ -1227,6 +1304,7 @@ impl MemorySampler {
                     vel,
                     radius: bh.radius,
                     half_height: bh.half_height,
+                    collider_kind: bh.collider_kind,
                     health: bh.health,
                     max_health: bh.max_health.max(bh.health),
                 };
@@ -1433,7 +1511,45 @@ mod tests {
         );
     }
 
-    /// 验证快扫窗口上限常量为 3s，且显著大于常规重扫周期（保证窗口内至少能完成多次重扫）。
+    /// 验证碰撞体形态到冻结契约的映射：真实 `CubeBody` 必须转为 BOX，未知网格只按尺寸兜底为
+    /// Sphere / Capsule，绝不冒充 Box。
+    #[test]
+    fn test_collider_shape_to_contract_kind() {
+        assert_eq!(
+            ColliderShapeKind::Sphere.to_contract_u8(100.0, 100.0),
+            crate::types::replay_collider_kind::SPHERE
+        );
+        assert_eq!(
+            ColliderShapeKind::Box.to_contract_u8(100.0, 100.0),
+            crate::types::replay_collider_kind::BOX
+        );
+        assert_eq!(
+            ColliderShapeKind::Capsule.to_contract_u8(50.0, 180.0),
+            crate::types::replay_collider_kind::CAPSULE
+        );
+        assert_eq!(
+            ColliderShapeKind::MeshOrUnknown.to_contract_u8(50.0, 50.0),
+            crate::types::replay_collider_kind::SPHERE
+        );
+        assert_eq!(
+            ColliderShapeKind::MeshOrUnknown.to_contract_u8(50.0, 150.0),
+            crate::types::replay_collider_kind::CAPSULE
+        );
+    }
+
+    /// 胶囊体必须以 CharBB 总半高为准；只有 H<R 的异常数据才回退到「躯干网格 + 半径」。
+    #[test]
+    fn test_capsule_char_bb_height_not_overwritten_by_trunk_mesh() {
+        // SmoothBot：总半高 291.5、半径 105、躯干网格 186.5 → 必须保留 291.5
+        assert!((resolve_capsule_half_height(105.0, 291.5, Some(186.5)) - 291.5).abs() < 1e-4);
+        // Air Pure：半径 85、总半高 100、躯干网格仅 15 → 必须保留 100
+        assert!((resolve_capsule_half_height(85.0, 100.0, Some(15.0)) - 100.0).abs() < 1e-4);
+        // 异常旧数据 H<R 且无网格：回退 2R，至少不再被当成球
+        assert!((resolve_capsule_half_height(85.0, 15.0, None) - 170.0).abs() < 1e-4);
+        // 异常旧数据 H<R 有躯干网格：使用 R + 网格躯干半高
+        assert!((resolve_capsule_half_height(85.0, 15.0, Some(15.0)) - 100.0).abs() < 1e-4);
+    }
+
     #[test]
     fn test_startup_window_bounds_are_sane() {
         assert_eq!(STARTUP_FAST_SCAN_MAX_WINDOW_MS, 3000.0);

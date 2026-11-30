@@ -12,6 +12,8 @@ pub(crate) mod i18n;
 pub(crate) mod local_insights;
 pub(crate) mod pages;
 pub mod sens_lab;
+pub(crate) mod replay_math;
+pub(crate) mod replay_panel;
 pub mod settings;
 pub(crate) mod tabs;
 pub(crate) mod theme;

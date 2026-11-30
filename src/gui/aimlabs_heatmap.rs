@@ -1,10 +1,10 @@
-//! Aimlabs 风格 3D 珠光热力球渲染引擎（`src/gui/aimlabs_heatmap.rs`）。
+//! Aimlabs 风格 3D 珠光多形态靶标（球体 / 胶囊柱体 / 倒角方块）热力渲染引擎（`src/gui/aimlabs_heatmap.rs`）。
 //!
 //! 本模块负责在纯 Rust 中离线生成 `256 × 256` RGBA [`egui::ColorImage`]：
 //! - 内部密度场在 `128 × 128` 分辨率上通过 `O(N)` 双线性投放（splatting）+ 两步可分离 1D 高斯模糊生成，
 //!   即使遇到包含 6,000 发逐 tick 事件的旧版光束跟靶存档也能在 < 2ms 内完成，彻底消除 UI 卡顿；
-//! - 最终着色在 `256 × 256` 上对密度场做双线性采样并结合 3D 半球法线 Blinn-Phong 珠光白球光照，
-//!   呈现 Aimlabs 标志性热力色谱（**冰蓝青 → 荧光薄荷绿 → 亮黄 → 高饱和品红/亮粉**）与球外电光蓝脱靶光斑。
+//! - 支持三种 3D 靶标几何形态（`SPHERE=0` 珠光白球、`CAPSULE=1` 珠光胶囊柱、`BOX=2` 3D 倒角方块瓷砖），
+//!   在 `BOX` 模式下完整保留正方形四角 (`|u|<=1, |v|<=1`) 的命中热力场并渲染 3D 倒角高光棱线。
 
 #![allow(float_literal_f32_fallback)]
 
@@ -12,10 +12,11 @@ use eframe::egui::{self, Color32};
 
 use crate::gui::data::{
     is_backfill_coordinate_system, is_beam_tick_session, is_continuous_beam_tracking,
+    resolve_report_collider_kind, resolve_report_target_aspect,
 };
 use crate::gui::tabs::ShotFilter;
 use crate::gui::theme::palette;
-use crate::types::{AiCoachSessionReport, TrackingHeatmapGrid};
+use crate::types::{replay_collider_kind, AiCoachSessionReport, TrackingHeatmapGrid};
 
 /// 内部连续密度场计算分辨率（128×128，搭配 256×256 球面双线性采样兼顾丝滑与极速）
 const FIELD_SIZE: usize = 128;
@@ -60,6 +61,82 @@ fn lerp_rgb(c0: [f32; 3], c1: [f32; 3], t: f32) -> [f32; 3] {
         c0[1] + (c1[1] - c0[1]) * t,
         c0[2] + (c1[2] - c0[2]) * t,
     ]
+}
+
+/// 根据碰撞体几何形态计算归一化边界距离 `r_shape`（靶面真实外边界恒对应 `r_shape == 1.0`）：
+/// - `SPHERE (0)`：单位圆 `sqrt(u² + v²)`；
+/// - `BOX (2)`：`L∞` 切比雪夫正方形 `max(|u|, |v|)`，完整保留四角命中（与 `projection_3d` 命中口径一致）；
+/// - `CAPSULE (1)`：竖直圆角胶囊体（柱身比例 `alpha` 与球帽比例 `beta` 由实际半径/半高推导）。
+#[inline]
+pub(crate) fn shape_normalized_r(u: f32, v: f32, radius_cm: f32, half_height_cm: f32, collider_kind: u8) -> f32 {
+    let au = u.abs();
+    let av = v.abs();
+    match collider_kind {
+        replay_collider_kind::BOX => au.max(av),
+        replay_collider_kind::CAPSULE => {
+            let r = radius_cm.max(0.5);
+            let h = half_height_cm.max(r);
+            if (h - r).abs() <= 0.5 {
+                return (au * au + av * av).sqrt();
+            }
+            let beta = (r / h).clamp(0.05, 1.0);
+            let alpha = 1.0 - beta;
+            if au <= 1.0 {
+                let cap_limit = alpha + beta * (1.0 - au * au).max(0.0).sqrt();
+                au.max(av / cap_limit.max(1e-5))
+            } else {
+                let dv_cap = (av - alpha).max(0.0) / beta;
+                (au * au + dv_cap * dv_cap).sqrt()
+            }
+        }
+        _ => (au * au + av * av).sqrt(),
+    }
+}
+
+/// 计算 3D 靶体表面在归一化坐标 `(u, v)` 处的单位法线 `(nx, ny, nz)`（Blinn-Phong 珠光着色）。
+///
+/// `target_aspect` 为胶囊的 `H/R`：圆柱躯干占归一化半高的 `alpha = 1 - 1/aspect`，
+/// 球帽占 `beta = 1/aspect`。这样 Air Pure 的 R85/H100（aspect≈1.18）会渲染成
+/// 近球形短胶囊，而不是与几何无关的固定 alpha=0.42 长柱。
+#[inline]
+fn surface_normal_3d(
+    u: f32,
+    v: f32,
+    collider_kind: u8,
+    target_aspect: f32,
+) -> (f32, f32, f32) {
+    match collider_kind {
+        replay_collider_kind::BOX => {
+            // 3D 倒角方块瓷砖：中心平坦微凸区 + 外圈 0.78..1.0 的倒角斜面。
+            let bevel_start = 0.78_f32;
+            let bevel_width = 0.22_f32;
+            let bx = ((u.abs() - bevel_start) / bevel_width).clamp(0.0, 1.0);
+            let by = ((v.abs() - bevel_start) / bevel_width).clamp(0.0, 1.0);
+            let nx = u.signum() * (0.16 * u.abs().min(bevel_start) + 0.68 * bx * bx);
+            let ny = v.signum() * (0.16 * v.abs().min(bevel_start) + 0.68 * by * by);
+            let nz = (1.0 - (nx * nx + ny * ny).min(0.96)).max(0.04).sqrt();
+            (nx, ny, nz)
+        }
+        replay_collider_kind::CAPSULE => {
+            // 3D 竖直胶囊柱面：水平方向圆柱法线，上下两端平滑过渡到半球帽法线。
+            let beta = (1.0 / target_aspect.max(1.0)).clamp(0.05, 1.0);
+            let alpha = 1.0 - beta;
+            let nx = u.clamp(-1.0, 1.0);
+            let ny = if v.abs() <= alpha {
+                v * 0.15
+            } else {
+                v.signum() * ((v.abs() - alpha) / beta).clamp(0.0, 1.0) * 0.88
+            };
+            let r2 = (nx * nx + ny * ny).min(0.98);
+            let nz = (1.0 - r2).max(0.02).sqrt();
+            (nx, ny, nz)
+        }
+        _ => {
+            let r_clamped = (u * u + v * v).sqrt().min(1.0);
+            let nz = (1.0 - r_clamped * r_clamped).max(0.0).sqrt();
+            (u, v, nz)
+        }
+    }
 }
 
 /// 判断报告是否包含可用于近似重建的旧版汇总统计（非回填且五环或四象限非零）
@@ -253,6 +330,9 @@ fn aimlabs_thermal_color(t: f32) -> ([f32; 3], f32) {
 /// 彻底消除 `24 × 24` 方格马赛克，还原连续流动的 Aimlabs 热力场。
 fn populate_from_density_grid(
     grid: &TrackingHeatmapGrid,
+    collider_kind: u8,
+    radius_cm: f32,
+    half_height_cm: f32,
     in_field: &mut [f32],
     out_field: &mut [f32],
 ) {
@@ -291,37 +371,82 @@ fn populate_from_density_grid(
     // 2. 两步可分离高斯模糊（sigma = 3.25 @ 128px 等价于 6.5 @ 256px）
     let (blurred, _) = separable_gaussian_blur(&raw, FIELD_SIZE, 3.25);
 
-    // 3. 分别计算球内峰值与全局峰值，并写入 in_field / out_field
+    // 3. 稳健归一化：不能直接用 128×128 场的绝对峰值。
+    // Air Pure 这种长局里单个 24×24 单元格可能占到全部样本的 39.5%（10237/25889），
+    // 用 max_in 归一化会把其余靶内样本压成接近透明。改用 24×24 原始网格的
+    // 「靶内非零 cell P98」作靶内分母，靶外独立取 P95 并乘脱靶率，避免热点吃掉全部动态范围。
+    let mut in_cells: Vec<f32> = Vec::new();
+    let mut out_cells: Vec<f32> = Vec::new();
     let mut max_in = 0.0_f32;
     let mut max_all = 0.0_f32;
     for py in 0..FIELD_SIZE {
         for px in 0..FIELD_SIZE {
             let (u, v) = grid_pixel_to_uv(px, py, FIELD_SIZE);
-            let r = (u * u + v * v).sqrt();
+            let r_shape = shape_normalized_r(u, v, radius_cm, half_height_cm, collider_kind);
             let val = blurred[py * FIELD_SIZE + px];
             if val > max_all {
                 max_all = val;
             }
-            if r <= 1.03 && val > max_in {
+            if r_shape <= 1.03 && val > max_in {
                 max_in = val;
             }
         }
     }
+    for r in 0..gs {
+        for c in 0..gs {
+            let count = grid.cells[r * gs + c] as f32;
+            if count <= 0.0 {
+                continue;
+            }
+            let u = (c as f32 + 0.5) / gs as f32 * 2.0 * grid.extent_r - grid.extent_r;
+            let v = grid.extent_r - (r as f32 + 0.5) / gs as f32 * 2.0 * grid.extent_r;
+            let r_shape = shape_normalized_r(u, v, radius_cm, half_height_cm, collider_kind);
+            if r_shape <= 1.03 {
+                in_cells.push(count);
+            } else if r_shape > 0.94 {
+                out_cells.push(count);
+            }
+        }
+    }
+    let percentile = |values: &mut [f32], q: f32| -> f32 {
+        if values.is_empty() {
+            return 0.0;
+        }
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let idx = (((values.len() - 1) as f32) * q.clamp(0.0, 1.0)).round() as usize;
+        values[idx]
+    };
+    let p98_in = percentile(&mut in_cells, 0.98);
+    let p95_out = percentile(&mut out_cells, 0.95);
+    let miss_share = if grid.total_samples > 0 {
+        ((grid.total_samples.saturating_sub(grid.in_bounds_samples)) as f32
+            / grid.total_samples as f32)
+            .clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+    // 少量样本或 P98 为 0 时用模糊场峰值的 2% 兜底，避免除零。
+    let denom_in = p98_in.max(max_in * 0.02).max(1.0);
+    let denom_out = if p95_out > 0.0 {
+        (p95_out * miss_share).max(1.0)
+    } else {
+        (max_all * 0.90).max(1.0)
+    };
 
-    let denom_in = (max_in * 0.92).max(1e-5);
-    let denom_all = max_all.max(1e-5);
     for py in 0..FIELD_SIZE {
         for px in 0..FIELD_SIZE {
             let idx = py * FIELD_SIZE + px;
             let (u, v) = grid_pixel_to_uv(px, py, FIELD_SIZE);
-            let r = (u * u + v * v).sqrt();
+            let r_shape = shape_normalized_r(u, v, radius_cm, half_height_cm, collider_kind);
+            let r_euclid = (u * u + v * v).sqrt();
             let val = blurred[idx];
-            if r <= 1.04 {
+            if r_shape <= 1.04 {
                 in_field[idx] = (val / denom_in).clamp(0.0, 1.0).powf(0.68);
             }
-            if r > 0.94 {
-                let edge_fade = smoothstep(AIMLABS_EXTENT_R - 0.05, AIMLABS_EXTENT_R - 0.50, r);
-                out_field[idx] = (val / denom_all).clamp(0.0, 1.0).powf(0.58) * 0.85 * edge_fade;
+            if r_shape > 0.94 {
+                let edge_fade =
+                    smoothstep(AIMLABS_EXTENT_R - 0.05, AIMLABS_EXTENT_R - 0.50, r_euclid);
+                out_field[idx] = (val / denom_out).clamp(0.0, 1.0).powf(0.58) * 0.85 * edge_fade;
             }
         }
     }
@@ -331,6 +456,9 @@ fn populate_from_density_grid(
 fn populate_from_shots(
     report: &AiCoachSessionReport,
     filter: ShotFilter,
+    collider_kind: u8,
+    radius_cm: f32,
+    half_height_cm: f32,
     in_field: &mut [f32],
     out_field: &mut [f32],
 ) -> bool {
@@ -364,17 +492,19 @@ fn populate_from_shots(
         if !s.u_norm.is_finite() || !s.v_norm.is_finite() {
             continue;
         }
-        let r_raw = (s.u_norm * s.u_norm + s.v_norm * s.v_norm).sqrt();
+        let r_shape =
+            shape_normalized_r(s.u_norm, s.v_norm, radius_cm, half_height_cm, collider_kind);
+        let r_euclid = (s.u_norm * s.u_norm + s.v_norm * s.v_norm).sqrt();
 
-        if s.is_hit || r_raw <= 1.35 {
+        if s.is_hit || r_shape <= 1.35 {
             let weight = if s.is_hit { 1.0 } else { 0.45 };
             splat_bilinear(&mut in_raw, FIELD_SIZE, s.u_norm, s.v_norm, weight);
         }
 
-        if !s.is_hit || r_raw > 1.0 {
+        if !s.is_hit || r_shape > 1.0 {
             let max_r = AIMLABS_EXTENT_R - 0.16;
-            let (um, vm) = if r_raw > max_r && r_raw > 1e-4 {
-                let k = max_r / r_raw;
+            let (um, vm) = if r_euclid > max_r && r_euclid > 1e-4 {
+                let k = max_r / r_euclid;
                 (s.u_norm * k, s.v_norm * k)
             } else {
                 (s.u_norm, s.v_norm)
@@ -391,7 +521,7 @@ fn populate_from_shots(
     for py in 0..FIELD_SIZE {
         for px in 0..FIELD_SIZE {
             let (u, v) = grid_pixel_to_uv(px, py, FIELD_SIZE);
-            if u * u + v * v <= 1.04 * 1.04 {
+            if shape_normalized_r(u, v, radius_cm, half_height_cm, collider_kind) <= 1.04 {
                 let val = in_blurred[py * FIELD_SIZE + px];
                 if val > max_in {
                     max_in = val;
@@ -419,9 +549,11 @@ fn populate_from_shots(
                 for px in 0..FIELD_SIZE {
                     let idx = py * FIELD_SIZE + px;
                     let (u, v) = grid_pixel_to_uv(px, py, FIELD_SIZE);
-                    let r = (u * u + v * v).sqrt();
-                    if r > 0.94 {
-                        let fade = smoothstep(AIMLABS_EXTENT_R - 0.05, AIMLABS_EXTENT_R - 0.50, r);
+                    let r_shape =
+                        shape_normalized_r(u, v, radius_cm, half_height_cm, collider_kind);
+                    let r_euclid = (u * u + v * v).sqrt();
+                    if r_shape > 0.94 {
+                        let fade = smoothstep(AIMLABS_EXTENT_R - 0.05, AIMLABS_EXTENT_R - 0.50, r_euclid);
                         out_field[idx] =
                             (out_blurred[idx] / max_out).clamp(0.0, 1.0).powf(0.58) * 0.85 * fade;
                     }
@@ -444,6 +576,9 @@ fn populate_from_shots(
 /// 依据 `hit_centroid`、`miss_centroid` 与 `spread_std` 重建平滑高斯近似热力场
 fn populate_from_legacy_summary(
     report: &AiCoachSessionReport,
+    collider_kind: u8,
+    radius_cm: f32,
+    half_height_cm: f32,
     in_field: &mut [f32],
     out_field: &mut [f32],
 ) {
@@ -457,28 +592,35 @@ fn populate_from_legacy_summary(
         for px in 0..FIELD_SIZE {
             let idx = py * FIELD_SIZE + px;
             let (u, v) = grid_pixel_to_uv(px, py, FIELD_SIZE);
-            let r = (u * u + v * v).sqrt();
+            let r_shape = shape_normalized_r(u, v, radius_cm, half_height_cm, collider_kind);
+            let r_euclid = (u * u + v * v).sqrt();
 
             let du = (u - hc.u) / sig_u;
             let dv = (v - hc.v) / sig_v;
             let g_in = (-0.5 * (du * du + dv * dv)).exp();
-            if r <= 1.04 {
+            if r_shape <= 1.04 {
                 in_field[idx] = g_in.powf(0.75);
             }
 
-            if r > 0.96 {
+            if r_shape > 0.96 {
                 let dmu = (u - mc.u) / (sig_u * 1.15);
                 let dmv = (v - mc.v) / (sig_v * 1.15);
                 let g_out = (-0.5 * (dmu * dmu + dmv * dmv)).exp();
-                let fade = smoothstep(AIMLABS_EXTENT_R - 0.05, AIMLABS_EXTENT_R - 0.55, r);
+                let fade = smoothstep(AIMLABS_EXTENT_R - 0.05, AIMLABS_EXTENT_R - 0.55, r_euclid);
                 out_field[idx] = g_out * 0.65 * fade;
             }
         }
     }
 }
 
-/// 将 `FIELD_SIZE × FIELD_SIZE` 球内/球外连续密度场采样并渲染为带 3D 珠光球面光照的 `256 × 256` `ColorImage`
-fn shade_aimlabs_sphere_image(in_field: &[f32], out_field: &[f32]) -> egui::ColorImage {
+/// 将 `FIELD_SIZE × FIELD_SIZE` 靶内/靶外连续密度场采样并渲染为带 3D 珠光多几何体光照的 `256 × 256` `ColorImage`
+fn shade_aimlabs_target_image(
+    in_field: &[f32],
+    out_field: &[f32],
+    collider_kind: u8,
+    radius_cm: f32,
+    half_height_cm: f32,
+) -> egui::ColorImage {
     let mut img = egui::ColorImage::new(
         [AIMLABS_TEX_SIZE, AIMLABS_TEX_SIZE],
         Color32::TRANSPARENT,
@@ -505,11 +647,11 @@ fn shade_aimlabs_sphere_image(in_field: &[f32], out_field: &[f32]) -> egui::Colo
         for px in 0..AIMLABS_TEX_SIZE {
             let idx = py * AIMLABS_TEX_SIZE + px;
             let (u, v) = grid_pixel_to_uv(px, py, AIMLABS_TEX_SIZE);
-            let r = (u * u + v * v).sqrt();
+            let r_shape = shape_normalized_r(u, v, radius_cm, half_height_cm, collider_kind);
 
-            // 1. 画布背景 + 球体外围柔和环境光晕 + 球外电光蓝脱靶光斑
-            let halo = if r > 1.0 {
-                let dr = (r - 1.0) / 0.24;
+            // 1. 画布背景 + 靶体外围柔和环境光晕 + 靶外电光蓝脱靶光斑
+            let halo = if r_shape > 1.0 {
+                let dr = (r_shape - 1.0) / 0.24;
                 (-dr * dr).exp() * 0.11
             } else {
                 0.0
@@ -521,18 +663,18 @@ fn shade_aimlabs_sphere_image(in_field: &[f32], out_field: &[f32]) -> egui::Colo
                 outer_rgb = lerp_rgb(outer_rgb, dot_rgb, out_v * 0.94);
             }
 
-            // 2. 3D 珠光白球与霓虹热力层合成（仅在 r <= 1.0 + aa 内）
-            let sphere_alpha = smoothstep(1.0 + aa, 1.0 - aa, r);
-            let final_rgb = if sphere_alpha > 0.0 {
-                let r_clamped = r.min(1.0);
-                let z = (1.0 - r_clamped * r_clamped).max(0.0).sqrt();
-                let ndotl = (u * lx + v * ly + z * lz).clamp(0.0, 1.0);
+            // 2. 3D 珠光几何体（Sphere / Capsule / Beveled Box）与霓虹热力层合成
+            let target_alpha = smoothstep(1.0 + aa, 1.0 - aa, r_shape);
+            let final_rgb = if target_alpha > 0.0 {
+                let target_aspect = (half_height_cm / radius_cm.max(0.5)).max(1.0);
+                let (nx, ny, nz) = surface_normal_3d(u, v, collider_kind, target_aspect);
+                let ndotl = (nx * lx + ny * ly + nz * lz).clamp(0.0, 1.0);
                 let shade = 0.42 + 0.58 * ndotl.powf(0.80);
-                let ndoth = (u * hx + v * hy + z * hz).clamp(0.0, 1.0);
-                let spec = ndoth.powf(24.0) * 0.20;
-                let rim = (1.0 - z).powf(2.6) * 0.08;
+                let ndoth = (nx * hx + ny * hy + nz * hz).clamp(0.0, 1.0);
+                let spec = ndoth.powf(24.0) * 0.22;
+                let rim = (1.0 - nz).powf(2.4) * 0.09;
 
-                let mut sphere_rgb = [
+                let mut body_rgb = [
                     (236.0 * shade + 255.0 * spec + 180.0 * rim).min(255.0),
                     (241.0 * shade + 255.0 * spec + 200.0 * rim).min(255.0),
                     (248.0 * shade + 255.0 * spec + 225.0 * rim).min(255.0),
@@ -541,16 +683,15 @@ fn shade_aimlabs_sphere_image(in_field: &[f32], out_field: &[f32]) -> egui::Colo
                 let in_v = sample_field_bilinear(in_field, FIELD_SIZE, u, v);
                 let (heat_rgb, heat_alpha) = aimlabs_thermal_color(in_v);
                 if heat_alpha > 0.0 {
-                    // 保留 3D 球面的明暗立体感，避免热点压平为 2D 贴图
                     let shaded_heat = [
                         (heat_rgb[0] * (0.72 + 0.28 * shade)).min(255.0),
                         (heat_rgb[1] * (0.72 + 0.28 * shade)).min(255.0),
                         (heat_rgb[2] * (0.72 + 0.28 * shade)).min(255.0),
                     ];
-                    sphere_rgb = lerp_rgb(sphere_rgb, shaded_heat, heat_alpha);
+                    body_rgb = lerp_rgb(body_rgb, shaded_heat, heat_alpha);
                 }
 
-                lerp_rgb(outer_rgb, sphere_rgb, sphere_alpha)
+                lerp_rgb(outer_rgb, body_rgb, target_alpha)
             } else {
                 outer_rgb
             };
@@ -575,10 +716,21 @@ pub(crate) fn build_aimlabs_heatmap_image(
     let len = FIELD_SIZE * FIELD_SIZE;
     let mut in_field = vec![0.0_f32; len];
     let mut out_field = vec![0.0_f32; len];
+    let collider_kind = resolve_report_collider_kind(report);
+    // 旧 Air Pure（R85/H15 被写成 0.176）在这里按 1+H/R 自愈为 1.176，
+    // 不再把薄饼靶强制当球。
+    let aspect = resolve_report_target_aspect(report).clamp(0.2, 5.0);
+    let (radius_cm, half_height_cm) = (1.0_f32, aspect);
 
     if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
         return (
-            shade_aimlabs_sphere_image(&in_field, &out_field),
+            shade_aimlabs_target_image(
+                &in_field,
+                &out_field,
+                collider_kind,
+                radius_cm,
+                half_height_cm,
+            ),
             AimlabsSourceMode::Empty,
         );
     }
@@ -589,22 +741,53 @@ pub(crate) fn build_aimlabs_heatmap_image(
         && (!has_shots || is_continuous_beam_tracking(report) || prefer_density_overlay);
 
     let mode = if use_grid {
-        populate_from_density_grid(grid_opt.unwrap(), &mut in_field, &mut out_field);
+        populate_from_density_grid(
+            grid_opt.unwrap(),
+            collider_kind,
+            radius_cm,
+            half_height_cm,
+            &mut in_field,
+            &mut out_field,
+        );
         AimlabsSourceMode::TrackingGrid
     } else if has_shots {
-        if populate_from_shots(report, filter, &mut in_field, &mut out_field) {
+        if populate_from_shots(
+            report,
+            filter,
+            collider_kind,
+            radius_cm,
+            half_height_cm,
+            &mut in_field,
+            &mut out_field,
+        ) {
             AimlabsSourceMode::ClickScatter
         } else {
             AimlabsSourceMode::Empty
         }
     } else if report_has_heatmap_summary(report) {
-        populate_from_legacy_summary(report, &mut in_field, &mut out_field);
+        populate_from_legacy_summary(
+            report,
+            collider_kind,
+            radius_cm,
+            half_height_cm,
+            &mut in_field,
+            &mut out_field,
+        );
         AimlabsSourceMode::LegacySummaryApprox
     } else {
         AimlabsSourceMode::Empty
     };
 
-    (shade_aimlabs_sphere_image(&in_field, &out_field), mode)
+    (
+        shade_aimlabs_target_image(
+            &in_field,
+            &out_field,
+            collider_kind,
+            radius_cm,
+            half_height_cm,
+        ),
+        mode,
+    )
 }
 
 #[cfg(test)]
@@ -693,6 +876,103 @@ mod tests {
         let (_, mode_empty) =
             build_aimlabs_heatmap_image(&empty_report, ShotFilter::All, false);
         assert_eq!(mode_empty, AimlabsSourceMode::Empty);
+    }
+
+    #[test]
+    fn test_aimlabs_heatmap_box_and_capsule_modes() {
+        #[inline]
+        fn pixel_for(u: f32, v: f32) -> usize {
+            let fx = (u / AIMLABS_EXTENT_R + 1.0) * 0.5;
+            let fy = (1.0 - v / AIMLABS_EXTENT_R) * 0.5;
+            let px = ((fx * AIMLABS_TEX_SIZE as f32) as usize).min(AIMLABS_TEX_SIZE - 1);
+            let py = ((fy * AIMLABS_TEX_SIZE as f32) as usize).min(AIMLABS_TEX_SIZE - 1);
+            py * AIMLABS_TEX_SIZE + px
+        }
+
+        // 1. 方块靶：四角 (0.85, 0.85) 必须保留珠光靶体像素，而不是被圆形边界裁掉。
+        let mut box_report = AiCoachSessionReport::default();
+        box_report.accuracy_heatmap.primary_collider_kind = replay_collider_kind::BOX;
+        box_report.accuracy_heatmap.primary_target_aspect = 1.0;
+        let (img_box, _) = build_aimlabs_heatmap_image(&box_report, ShotFilter::All, false);
+        let corner = img_box.pixels[pixel_for(0.85, 0.85)];
+        let bg = img_box.pixels[pixel_for(2.2, 2.2)];
+        assert!(
+            corner.r() > 120 && corner.g() > 120 && corner.b() > 120,
+            "方块四角应保留明亮靶体，实际 {:?}",
+            corner
+        );
+        assert!(
+            bg.r() <= 24 && bg.g() <= 26 && bg.b() <= 30,
+            "靶外远角应保持暗背景，实际 {:?}",
+            bg
+        );
+
+        // 2. 胶囊靶：长轴顶部 (0, 0.9) 在靶内，侧向超出 (1.3, 0) 在靶外。
+        let mut capsule_report = AiCoachSessionReport::default();
+        capsule_report.accuracy_heatmap.primary_collider_kind = replay_collider_kind::CAPSULE;
+        capsule_report.accuracy_heatmap.primary_target_aspect = 3.0;
+        let (img_cap, _) = build_aimlabs_heatmap_image(&capsule_report, ShotFilter::All, false);
+        let cap_top = img_cap.pixels[pixel_for(0.0, 0.9)];
+        let side_out = img_cap.pixels[pixel_for(1.3, 0.0)];
+        assert!(
+            cap_top.r() > 120 && cap_top.g() > 120 && cap_top.b() > 120,
+            "胶囊顶部球帽应为明亮靶体，实际 {:?}",
+            cap_top
+        );
+        assert!(
+            side_out.r() <= 30 && side_out.g() <= 34 && side_out.b() <= 40,
+            "胶囊侧向外沿应为暗背景，实际 {:?}",
+            side_out
+        );
+
+        // 3. 形状范数边界必须与投影层一致（Box 用 L∞，Capsule 侧壁/顶点为 1.0）。
+        assert!((shape_normalized_r(0.95, 0.92, 100.0, 100.0, replay_collider_kind::BOX) - 0.95).abs() < 1e-5);
+        assert!(
+            (shape_normalized_r(1.0, 0.0, 50.0, 150.0, replay_collider_kind::CAPSULE) - 1.0).abs()
+                < 1e-4
+        );
+        assert!(
+            (shape_normalized_r(0.0, 1.0, 50.0, 150.0, replay_collider_kind::CAPSULE) - 1.0).abs()
+                < 1e-4
+        );
+    }
+
+    #[test]
+    fn test_tracking_grid_robust_normalization_keeps_non_peak_visible() {
+        use crate::types::TrackingHeatmapGrid;
+        // 模拟 Air Pure：24×24 网格里 575 个 cell 各 22 样本，单个热点 10237 样本（39.5%）。
+        let gs = 24_u16;
+        let mut cells = vec![22_u32; gs as usize * gs as usize];
+        cells[14 * gs as usize + 9] = 10_237;
+        let grid = TrackingHeatmapGrid {
+            grid_size: gs,
+            extent_r: 2.5,
+            total_samples: 50_930,
+            in_bounds_samples: 25_889,
+            cells,
+        };
+        let len = FIELD_SIZE * FIELD_SIZE;
+        let mut in_field = vec![0.0_f32; len];
+        let mut out_field = vec![0.0_f32; len];
+        populate_from_density_grid(
+            &grid,
+            replay_collider_kind::CAPSULE,
+            1.0,
+            1.2,
+            &mut in_field,
+            &mut out_field,
+        );
+
+        let in_visible = in_field.iter().filter(|v| **v > 0.10).count();
+        let out_visible = out_field.iter().filter(|v| **v > 0.04).count();
+        assert!(
+            in_visible > 1500,
+            "靶内非峰值区域不应被单个 10237 热点压成透明，可见像素仅 {in_visible}"
+        );
+        assert!(
+            out_visible > 80,
+            "靶外脱靶场应独立归一化后仍然可见，可见像素仅 {out_visible}"
+        );
     }
 
     #[test]
