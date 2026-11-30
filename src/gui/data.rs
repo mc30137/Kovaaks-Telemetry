@@ -1873,15 +1873,18 @@ pub(crate) fn aggregate_same_scenario_reports(
     raw_reports: &[AiCoachSessionReport],
     fallback_scenario_name: &str,
 ) -> Option<AggregatedSessionView> {
-    if raw_reports.is_empty() {
-        return None;
-    }
-
     let reports: Vec<AiCoachSessionReport> = raw_reports
         .iter()
+        .filter(|r| {
+            !r.session_meta.integrity_check.incomplete_frames()
+                || is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system)
+        })
         .cloned()
         .map(clean_report_for_aggregation)
         .collect();
+    if reports.is_empty() {
+        return None;
+    }
     let run_count = reports.len();
 
     // 1. 起止时间与元信息汇总
@@ -2572,6 +2575,7 @@ pub(crate) fn aggregate_same_scenario_reports(
             raw_input_rate_hz: (raw_sr_sum / run_count as f64) as f32,
             fov_horizontal: (fov_sum / run_count as f64) as f32,
             integrity_check: IntegrityCheck {
+                incomplete_frame_data: false,
                 perf_file_matched: perf_matched_any,
                 official_shots_fired: off_fired_sum,
                 telemetry_shots_fired: tel_fired_sum,

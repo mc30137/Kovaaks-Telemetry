@@ -1320,7 +1320,16 @@ pub(crate) fn render_overview_page(
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
-                                        .button(tr(lang, "导出离线 HTML", "Export HTML"))
+                                        .add_enabled(
+                                            current_report.is_some_and(|r| {
+                                                !r.session_meta.integrity_check.incomplete_frames()
+                                            }),
+                                            egui::Button::new(tr(
+                                                lang,
+                                                "导出离线 HTML",
+                                                "Export HTML",
+                                            )),
+                                        )
                                         .clicked()
                                     {
                                         if let Some(rep) = current_report {
@@ -2681,9 +2690,11 @@ pub(crate) fn render_rating_page(
 
                     // 根据评估模式准备用于展示的 Insights 与 Hero 摘要
                     let single_insights = if rating_state.scope == RatingTimeScope::SingleSession {
-                        current_report.map(|rep| {
-                            compute_local_session_insights(rep, fallback_sens, grip_key, lang)
-                        })
+                        current_report
+                            .filter(|r| !r.session_meta.integrity_check.incomplete_frames())
+                            .map(|rep| {
+                                compute_local_session_insights(rep, fallback_sens, grip_key, lang)
+                            })
                     } else {
                         None
                     };
@@ -2794,6 +2805,28 @@ pub(crate) fn render_rating_page(
 
                     ui.add_space(12.0);
 
+                    if rating_state.scope == RatingTimeScope::SingleSession
+                        && current_report
+                            .is_some_and(|r| r.session_meta.integrity_check.incomplete_frames())
+                    {
+                        render_section_card(
+                            ui,
+                            tr(lang, "已保留官方成绩", "Official Results Preserved"),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "逐帧数据不完整，已保留官方成绩，本局跳过评分。",
+                                        "Incomplete frame data. Official results are available in history; rating skipped.",
+                                    ))
+                                    .size(13.0)
+                                    .color(palette::TEXT_MUTED),
+                                );
+                            },
+                        );
+                        return;
+                    }
+
                     let resolved: Option<(LocalSessionInsights, RatingHeroSummary)> = if rating_state.scope
                         == RatingTimeScope::SingleSession
                     {
@@ -2860,6 +2893,7 @@ pub(crate) fn render_rating_page(
                                     let computed = fs::read_to_string(&entry.path)
                                         .ok()
                                         .and_then(|raw| serde_json::from_str::<AiCoachSessionReport>(&raw).ok())
+                                        .filter(|rep| !rep.session_meta.integrity_check.incomplete_frames())
                                         .map(|rep| compute_local_session_insights(&rep, fallback_sens, grip_key, lang));
                                     rating_state.insights_cache.insert(key.clone(), computed);
                                 }

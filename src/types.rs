@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_TRACKED_BOTS: usize = 16;
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct BotSnapshot {
     pub actor_id: u64,
     pub pos: [f32; 3],       // UE4 左手系世界坐标 (X, Y, Z) 单位: cm (+X前, +Y右, +Z上)
@@ -25,6 +25,12 @@ pub struct WorldFrameSnapshot {
     pub cam_fov: f32,           // 水平 FOV (如 103.0)
     pub mouse_dx: i32,          // 本 2ms 窗口内累计 RawInput X counts
     pub mouse_dy: i32,          // 本 2ms 窗口内累计 RawInput Y counts
+    /// 采样时刻累计收到的鼠标 `WM_INPUT` 事件总数
+    #[serde(default)]
+    pub raw_input_events: u64,
+    /// 标记存在缺帧、溢写失败或未确认暂停等采集断档
+    #[serde(default)]
+    pub capture_gap: bool,
     pub lmb_pressed: bool,
     pub shots_fired_total: u32,
     pub shots_hit_total: u32,
@@ -42,6 +48,8 @@ impl Default for WorldFrameSnapshot {
             cam_fov: 103.0,
             mouse_dx: 0,
             mouse_dy: 0,
+            raw_input_events: 0,
+            capture_gap: false,
             lmb_pressed: false,
             shots_fired_total: 0,
             shots_hit_total: 0,
@@ -54,6 +62,9 @@ impl Default for WorldFrameSnapshot {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OfficialPerfSummary {
+    /// `Stats.csv` 提供的暂停次数与总暂停秒数
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pauses: Option<(usize, f64)>,
     pub perf_file_matched: bool,
     pub scenario_name: String,
     pub scenario_hash: String,
@@ -77,6 +88,9 @@ pub struct OfficialPerfSummary {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IntegrityCheck {
+    /// 逐帧数据覆盖或有效训练时长无法对账时为真（保留官方成绩，跳过依赖完整轨迹的教练评分）
+    #[serde(default)]
+    pub incomplete_frame_data: bool,
     pub perf_file_matched: bool,
     pub official_shots_fired: u32,
     pub telemetry_shots_fired: u32,
@@ -89,6 +103,16 @@ pub struct IntegrityCheck {
     /// 开局挂载盲窗基线补偿：命中数补偿量（0 表示未补偿）
     #[serde(default)]
     pub opening_baseline_compensated_hit: u32,
+}
+
+impl IntegrityCheck {
+    /// 判定该局逐帧数据是否不完整（显式缺帧标记，或已匹配官方成绩但遥测开火/命中计数对账不一致）
+    pub fn incomplete_frames(&self) -> bool {
+        self.incomplete_frame_data
+            || ((self.perf_file_matched || self.official_shots_fired > 0)
+                && (self.telemetry_shots_fired != self.official_shots_fired
+                    || self.telemetry_shots_hit != self.official_shots_hit))
+    }
 }
 
 /// 对局使用的纯客观物理灵敏度元数据（不含任何主观评分或推荐建议）

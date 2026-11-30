@@ -1040,6 +1040,13 @@ def _route3_is_valid_3d(data: Dict[str, Any]) -> bool:
     if (hm.get("coordinate_system") or "") not in ROUTE3_VALID_3D_COORDS:
         return False
     ic = meta.get("integrity_check") or {}
+    if ic.get("incomplete_frame_data"):
+        return False
+    if (ic.get("perf_file_matched") or ic.get("official_shots_fired")) and any(
+        ic.get("telemetry_shots_" + field, 0) != ic.get("official_shots_" + field, 0)
+        for field in ("fired", "hit")
+    ):
+        return False
     if not (ic.get("telemetry_shots_fired") or 0) > 0:
         return False
     if meta.get("scenario_hash") in ROUTE3_SYNTHETIC_HASHES:

@@ -441,3 +441,36 @@ fn test_tracking_density_grid_and_directional_8way() {
     assert!(legacy.accuracy_heatmap.tracking_density_grid.is_none());
     assert!(legacy.tracking_analysis.directional_8way.is_none());
 }
+
+#[test]
+fn whole_run_tracking_and_input_rates_include_observed_misses_and_idle() {
+    let bot = make_bot(1, [1000.0, 0.0, 0.0], [0.0, 200.0, 0.0], 20.0);
+    let mut frames: Vec<_> = (0..1200)
+        .map(|i| {
+            let targets = if i < 1000 {
+                std::slice::from_ref(&bot)
+            } else {
+                &[]
+            };
+            make_frame(
+                i as f64 * 2.0,
+                0.0,
+                if i < 500 { 0.0 } else { 40.0 },
+                targets,
+            )
+        })
+        .collect();
+    let report = analyze_session(&frames, None);
+    assert!(report.tracking_analysis.applicable);
+    assert!((report.tracking_analysis.time_on_target_pct - 50.0).abs() < 0.01);
+    assert_eq!(report.session_meta.raw_input_rate_hz, 0.0);
+    for (i, frame) in frames.iter_mut().enumerate() {
+        frame.raw_input_events = 42 + 2 * i as u64;
+    }
+    assert_eq!(
+        analyze_session(&frames, None)
+            .session_meta
+            .raw_input_rate_hz,
+        1000.0
+    );
+}

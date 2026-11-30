@@ -54,8 +54,9 @@ use crate::gui::tabs::{
 };
 use crate::gui::theme::{configure_visuals_and_fonts, palette};
 use crate::gui::updater::{
-    current_pkg_version_tag, effective_local_version_tag, open_releases_page_in_browser,
-    valid_installed_release_tag, AppUpdater, UpdateStatus, RELEASES_PAGE_URL,
+    current_exe_sha256, current_pkg_version_tag, effective_local_version_tag,
+    open_releases_page_in_browser, valid_installed_release_tag, AppUpdater, UpdateStatus,
+    RELEASES_PAGE_URL,
 };
 use crate::gui::widgets::{
     render_empty_state, render_error_banner, render_kpi_card_with_compare, render_mini_pill,
@@ -91,6 +92,7 @@ pub struct AppSharedState {
     pub status: CollectorStatus,
     pub memory_hz: u32,
     pub raw_input_hz: u32,
+    pub export_error: Option<String>,
     pub latest_exported_session: Option<PathBuf>,
     /// 配置与程序数据根目录（`telemetry_settings.json` 所在路径）
     pub data_root: PathBuf,
@@ -108,6 +110,7 @@ impl Default for AppSharedState {
             status: CollectorStatus::WaitingForGame,
             memory_hz: 0,
             raw_input_hz: 0,
+            export_error: None,
             latest_exported_session: None,
             data_root: PathBuf::new(),
             active_sessions_dir: PathBuf::new(),
@@ -438,21 +441,19 @@ impl KovaaksCoachApp {
         let (data_root, fallback_save_dir) =
             infer_data_root_and_save_dir(&shared_state, &sessions_dir);
         let mut settings = load_app_settings(&data_root);
-        // 启动自愈：若本地 .exe 已被手动替换或重新编译导致字节数与记录不符，清理残留旧版 Release 标记
-        let local_exe_size = std::env::current_exe()
-            .ok()
-            .and_then(|p| fs::metadata(p).ok())
-            .map(|m| m.len());
+        // 启动自愈：若本地 .exe 已被手动替换或重新编译导致 SHA-256 摘要与记录不符，清理残留旧版 Release 标记
+        let local_exe_sha256 = current_exe_sha256();
         if !settings.installed_release_tag.trim().is_empty()
             && valid_installed_release_tag(
                 &settings.installed_release_tag,
-                settings.installed_exe_size,
-                local_exe_size,
+                &settings.installed_exe_sha256,
+                local_exe_sha256.as_deref(),
             )
             .is_none()
         {
             settings.installed_release_tag.clear();
             settings.installed_exe_size = 0;
+            settings.installed_exe_sha256.clear();
             let _ = save_app_settings(&data_root, &settings);
         }
         let initial_daily_goal = effective_daily_goal_runs(&settings) as usize;
@@ -2020,6 +2021,22 @@ impl KovaaksCoachApp {
                 });
                 ui.add_space(8.0);
                 render_collector_status_badge(ui, status, mem_hz, raw_hz, lang);
+                if let Some(error) = self
+                    .shared_state
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.export_error.clone())
+                {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {error}",
+                            tr(lang, "对局保存失败", "Session export failed")
+                        ))
+                        .size(10.5)
+                        .color(palette::RED),
+                    );
+                }
                 ui.add_space(14.0);
 
                 ui.label(
@@ -6986,7 +7003,9 @@ mod tests {
         r_click_1.session_meta.integrity_check.perf_file_matched = true;
         r_click_1.session_meta.integrity_check.official_score = 100.0;
         r_click_1.session_meta.integrity_check.official_shots_fired = 10;
+        r_click_1.session_meta.integrity_check.telemetry_shots_fired = 10;
         r_click_1.session_meta.integrity_check.official_shots_hit = 9;
+        r_click_1.session_meta.integrity_check.telemetry_shots_hit = 9;
         r_click_1.overall_summary = OverallSummary {
             accuracy_pct: 90.0,
             kills_total: 9,
@@ -7038,9 +7057,13 @@ mod tests {
             ..Default::default()
         });
 
-        let click_agg =
-            aggregate_same_scenario_reports(&[r_click_1, r_backfill], "1wall 6targets small")
-                .expect("点击类聚合应成功");
+        let mut r_incomplete = r_click_1.clone();
+        r_incomplete.session_meta.integrity_check.incomplete_frame_data = true;
+        let click_agg = aggregate_same_scenario_reports(
+            &[r_click_1, r_backfill, r_incomplete],
+            "1wall 6targets small",
+        )
+        .expect("点击类聚合应成功");
         assert_eq!(click_agg.run_count, 2);
         assert_eq!(click_agg.valid_3d_runs, 1);
         assert!((click_agg.best_score - 120.0).abs() < 1e-4);
@@ -7224,6 +7247,7 @@ mod tests {
                 damage_total: 0.0,
                 active_bots_count: 1,
                 bots,
+                ..Default::default()
             });
         }
 
@@ -7304,6 +7328,7 @@ mod tests {
                 damage_total: 0.0,
                 active_bots_count: 1,
                 bots,
+                ..Default::default()
             });
         }
         let (sidecar_json, _) =
@@ -7375,6 +7400,7 @@ mod tests {
                 damage_total: 0.0,
                 active_bots_count: 1,
                 bots,
+                ..Default::default()
             });
         }
         let (sidecar_json, _) =
