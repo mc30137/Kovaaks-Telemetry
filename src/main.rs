@@ -15,7 +15,7 @@ use kovaaks_telemetry::gui::{launch_gui, AppSharedState, CollectorStatus};
 use kovaaks_telemetry::process::attach::ProcessHandle;
 use kovaaks_telemetry::process::scanner::scan_ue4_globals;
 use kovaaks_telemetry::process::ue4_reflection::{OffsetRegistry, Ue4Reflector};
-use kovaaks_telemetry::replay_recorder::build_replay_json;
+use kovaaks_telemetry::replay_recorder::build_replay_json_with_target_duration;
 use kovaaks_telemetry::types::{OfficialPerfSummary, SensitivityMeta};
 use std::collections::VecDeque;
 use std::fs;
@@ -267,11 +267,12 @@ fn save_session_report_json(
                 (now_epoch as i64)
                     .saturating_sub((report.session_meta.duration_sec * 1000.0) as i64)
             });
-        build_replay_json(
+        build_replay_json_with_target_duration(
             frames,
             &report.session_meta.scenario_name,
             start_utc_ms,
             report.is_beam_tracking_session,
+            perf.map(|p| (p.duration_sec.max(0.0) * 1000.0).round() as u32),
         )
     } else {
         None
@@ -806,7 +807,9 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                     }
                                 }
                                 if let Some(last_t) = frames.last().map(|f| f.timestamp_ms) {
-                                    let cutoff_t = last_t - (target_dur_ms + 250.0);
+                                    // 精确按 `.perf` 官方时长裁齐帧窗：不再额外保留 250ms 头部宽容度，
+                                    // 使回放侧车 duration_ms 与官方 60.0s / 30.0s 的偏差稳定在 ±16ms 内。
+                                    let cutoff_t = last_t - target_dur_ms;
                                     if let Some(start_idx) =
                                         frames.iter().position(|f| f.timestamp_ms >= cutoff_t)
                                     {

@@ -308,6 +308,25 @@ pub fn analyze_session(
         accuracy_heatmap.coordinate_system = "view_aligned_target_plane_normalized_uv".to_string();
     }
 
+    // 无逐发事件（光束跟枪 / 0 发局）时，从帧窗首个存活 Bot 回填主目标形态，
+    // 保证回放/热力图 UI 在光束会话里也能按真实几何绘制。
+    if accuracy_heatmap.primary_target_aspect <= 0.01 {
+        if let Some(first_bot) = frames
+            .iter()
+            .flat_map(|f| crate::math::projection_3d::active_bots(f).iter())
+            .next()
+        {
+            let r = first_bot.radius.max(0.5);
+            let h = if first_bot.half_height > 0.5 {
+                first_bot.half_height
+            } else {
+                r
+            };
+            accuracy_heatmap.primary_collider_kind = first_bot.collider_kind;
+            accuracy_heatmap.primary_target_aspect = (h / r).clamp(0.2, 5.0);
+        }
+    }
+
     let (
         flick_kinetics,
         directional_anisotropy_8way,
@@ -553,6 +572,7 @@ mod tests {
             vel: [0.0, 300.0, 0.0],
             radius: 40.0,
             half_height: 40.0,
+            collider_kind: 0,
             health: 100.0,
             max_health: 100.0,
         };
@@ -580,6 +600,7 @@ mod tests {
             vel: [0.0, 400.0, 0.0],
             radius: 70.0,
             half_height: 70.0,
+            collider_kind: 0,
             health: 100.0,
             max_health: 100.0,
         };
@@ -683,6 +704,7 @@ mod tests {
                 vel,
                 radius: 35.0,
                 half_height: 35.0,
+                collider_kind: 0,
                 health: 100.0,
                 max_health: 100.0,
             };
@@ -787,6 +809,7 @@ mod tests {
             vel: [0.0, 200.0, 0.0],
             radius: 40.0,
             half_height: 40.0,
+            collider_kind: 0,
             health: 100.0,
             max_health: 100.0,
         };
@@ -854,10 +877,12 @@ mod tests {
             vel: [0.0, 0.0, 0.0],
             radius: 165.0,
             half_height: 165.0,
+            collider_kind: 0,
             health: 100.0,
             max_health: 100.0,
         };
         let bot_dead = BotSnapshot {
+            collider_kind: 0,
             health: 0.0,
             ..bot_live
         };
@@ -923,6 +948,7 @@ mod tests {
             vel: [0.0, 0.0, 0.0],
             radius: 25.0,
             half_height: 25.0,
+            collider_kind: 0,
             health: 100.0,
             max_health: 100.0,
         };
@@ -1015,6 +1041,7 @@ mod tests {
                 vel,
                 radius: 30.0,
                 half_height: 30.0,
+                collider_kind: 0,
                 health: 100.0,
                 max_health: 100.0,
             };
@@ -1138,6 +1165,7 @@ mod tests {
             vel: [0.0, 300.0, 0.0],
             radius: 40.0,
             half_height: 40.0,
+            collider_kind: 0,
             health: 100.0,
             max_health: 100.0,
         };
@@ -1280,6 +1308,7 @@ mod tests {
             vel: [0.0, 0.0, 0.0],
             radius: 25.0,
             half_height: 25.0,
+            collider_kind: 0,
             health: 100.0,
             max_health: 100.0,
         };
@@ -1338,6 +1367,7 @@ mod tests {
             vel: [0.0, 200.0, 0.0],
             radius: 50.0,
             half_height: 50.0,
+            collider_kind: 0,
             health: 100.0,
             max_health: 100.0,
         };
@@ -1413,6 +1443,7 @@ mod tests {
                 vel: [0.0, 0.0, 0.0],
                 radius: 40.0,
                 half_height: 40.0,
+                collider_kind: 0,
                 health: 100.0,
                 max_health: 100.0,
             };

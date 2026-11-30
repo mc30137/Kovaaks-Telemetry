@@ -887,6 +887,7 @@ impl HeatmapTab {
         let r_rose_inner = max_px * 0.84;
         let r_outer_miss = max_px * 0.80;
         let r_unit = (r_outer_miss / 2.5) * self.zoom_level.clamp(0.75, 2.25);
+        let collider_kind = resolve_report_collider_kind(report);
 
         // 1. 绘制 8 扇区脱靶玫瑰环 (读取 accuracy_heatmap.miss_direction_rose_deg)
         let rose = &report.accuracy_heatmap.miss_direction_rose_deg;
@@ -1004,32 +1005,56 @@ impl HeatmapTab {
             }
         }
 
-        // r = 1.5 近距脱靶虚线环
-        draw_dashed_circle(
-            &painter,
-            center,
-            r_unit * 1.5,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 158, 11, 95)),
-            48,
-        );
+        // 参考环：按主目标真实几何绘制（Sphere 圆 / Capsule 胶囊框 / Box 方形框 + 四角保留）
+        let draw_target_ring = |r_px: f32, fill: Option<Color32>, stroke: Stroke| match collider_kind {
+            replay_collider_kind::BOX => {
+                let ring = Rect::from_center_size(center, Vec2::splat(2.0 * r_px));
+                let rounding = Rounding::same((r_px * 0.08).clamp(1.5, 6.0));
+                if let Some(fill) = fill {
+                    painter.rect_filled(ring, rounding, fill);
+                }
+                painter.rect_stroke(ring, rounding, stroke);
+            }
+            replay_collider_kind::CAPSULE => {
+                let half_w = r_px * 0.72;
+                let ring = Rect::from_center_size(center, Vec2::new(half_w * 2.0, r_px * 2.0));
+                let rounding = Rounding::same(half_w);
+                if let Some(fill) = fill {
+                    painter.rect_filled(ring, rounding, fill);
+                }
+                painter.rect_stroke(ring, rounding, stroke);
+            }
+            _ => {
+                if let Some(fill) = fill {
+                    painter.circle_filled(center, r_px, fill);
+                }
+                painter.circle_stroke(center, r_px, stroke);
+            }
+        };
+
+        // r = 1.5 近距脱靶参考环
+        let near_miss_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 158, 11, 95));
+        if collider_kind == replay_collider_kind::SPHERE {
+            draw_dashed_circle(&painter, center, r_unit * 1.5, near_miss_stroke, 48);
+        } else {
+            draw_target_ring(r_unit * 1.5, None, near_miss_stroke);
+        }
 
         // 靶面主体 r = 1.0
-        if !density_mode {
-            painter.circle_filled(
-                center,
-                r_unit,
-                Color32::from_rgba_unmultiplied(34, 197, 94, 24),
-            );
-        }
-        painter.circle_stroke(center, r_unit, Stroke::new(1.6, palette::GREEN));
-        painter.circle_stroke(
-            center,
+        let target_fill = if density_mode {
+            None
+        } else {
+            Some(Color32::from_rgba_unmultiplied(34, 197, 94, 24))
+        };
+        draw_target_ring(r_unit, target_fill, Stroke::new(1.6, palette::GREEN));
+        draw_target_ring(
             r_unit * 0.66,
+            None,
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 80)),
         );
-        painter.circle_stroke(
-            center,
+        draw_target_ring(
             r_unit * 0.33,
+            None,
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 120)),
         );
 

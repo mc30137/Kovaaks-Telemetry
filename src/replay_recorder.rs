@@ -16,9 +16,10 @@
 //! 捕获全部在导出阶段一次完成，**回放帧与主报告帧严格一一对应**，
 //! 且构建过程是纯函数，便于单元测试与离线回归。
 //!
-//! # 压缩策略（60 秒单局 150–280 KB 的关键）
+//! # 压缩策略（60 秒单局 150–180 KB 的关键）
 //! - **目标几何字典**：每个唯一 Target Actor 只登记一次（半径 / 半高 / 碰撞体类型 / 位置锚点）；
-//! - **锚点增量**：帧内只写 `world_pos - anchor_pos` 的整数厘米位移，静态靶标完全不占帧空间；
+//! - **零阶保持增量**：帧内只写「相对上一次上报位置」变化 >2cm 的目标；静态靶 / 重生后静止靶
+//!   后续帧完全不占空间，仅在击杀换位那一帧写一次新坐标；
 //! - **存活集合惰性写入**：`alive_uids` 为空数组表示沿用上一帧，多靶静态场景省掉每帧 uid 列表；
 //! - **相机稀疏关键帧**：KovaaK's 绝大多数场景玩家不位移，`cam_keys` 通常只有 1 条；
 //! - **扁平元组序列化**：`serde_json` 对元组结构体输出 JSON 数组，不重复字段名。
@@ -54,9 +55,10 @@ pub const MAX_REPLAY_EVENTS: usize = 1_200;
 /// 取 2 cm：量化抖动为 ±0.5 cm，连续位移会逐帧累积触发，静止场景永不触发。
 const CAMERA_MOVE_THRESHOLD_CM: f32 = 2.0;
 
-/// 目标相对锚点位移超过该阈值（cm）才写入帧内增量。
-/// 取 1 cm：低于该量的位移在 3D 视口里小于 1 像素，忽略可换来静态靶标零帧开销。
-const TARGET_MOVE_THRESHOLD_CM: f32 = 1.0;
+/// 目标相对**上一次写出位置**位移超过该阈值（cm）才写入帧内 `moved_deltas`（零阶保持）。
+/// 取 2 cm：过滤静态靶标 1 cm 级浮点/骨骼微抖动；静态靶被击杀后瞬移重生时，
+/// 只在重生当帧写出一次新坐标，后续静止帧不再产生任何增量。
+const TARGET_MOVE_THRESHOLD_CM: i32 = 2;
 
 /// 击杀事件与同帧开火事件的合并窗口（毫秒）：
 /// 同一次点击产生的 Hit 与 Kill 合并为单条 `Kill`，避免时间轴上出现两个重叠刻度。
@@ -82,15 +84,14 @@ pub fn quantize_cm(v: [f32; 3]) -> [i32; 3] {
     ]
 }
 
-/// 由碰撞体尺寸推断几何类型。
+/// 由碰撞体尺寸推断几何类型（**仅用于旧数据 / 缺省 `collider_kind=0` 的兜底**）。
 ///
-/// 现行 [`BotSnapshot`] 契约只携带 `radius` / `half_height`（AGENTS.md §4.1 冻结字段），
-/// 不含 `CurrentBody` 形态。可分辨的判据只有「球体半高等于半径」：
+/// 新采样层会在 [`BotSnapshot::collider_kind`] 中写入 `CurrentBody(CubeBody / SphereBody / CylBody)`
+/// 的真实形态；本函数只处理旧会话或合成数据：
 /// - `|half_height − radius| ≤ max(1.5 cm, 6% radius)` → [`replay_collider_kind::SPHERE`]
 /// - 其余 → [`replay_collider_kind::CAPSULE`]
 ///
-/// 盒体（`CubeBody`）与胶囊体在纯数值上不可区分，故当前推断不会产出 `BOX`；
-/// 渲染层仍完整支持 `BOX`（12 棱线 AABB），待实机 `CubeBody` 样本补齐后由上游写入真实类型即可。
+/// 纯数值无法区分盒体（`CubeBody`）与胶囊体，故兜底永不产出 `BOX`。
 #[inline]
 pub fn infer_collider_kind(radius_cm: f32, half_height_cm: f32) -> u8 {
     let r = radius_cm.abs().max(0.5);
@@ -120,9 +121,17 @@ impl UidAllocator {
         }
         let uid = (self.catalog.len() + 1) as u16;
         self.by_actor.insert(bot.actor_id, uid);
+        let collider_kind = if bot.collider_kind == replay_collider_kind::BOX
+            || bot.collider_kind == replay_collider_kind::CAPSULE
+        {
+            bot.collider_kind
+        } else {
+            // 默认 Sphere 且半高与半径明显不等时，仍按胶囊解算（兼容旧 JSON / 合成数据）。
+            infer_collider_kind(bot.radius, bot.half_height)
+        };
         self.catalog.push(ReplayTargetMeta {
             target_uid: uid,
-            collider_kind: infer_collider_kind(bot.radius, bot.half_height),
+            collider_kind,
             radius_cm: bot.radius,
             half_height_cm: if bot.half_height > 0.5 {
                 bot.half_height
@@ -179,6 +188,8 @@ pub fn build_session_replay(
     let mut last_cam: Option<[i32; 3]> = None;
     let mut last_alive: Vec<u16> = Vec::new();
     let mut last_record_t: Option<f64> = None;
+    // 每个 target_uid 上一次写入 moved_deltas 的相对 anchor 偏移，实现零阶保持（Zero-Order Hold）。
+    let mut last_reported_delta: HashMap<u16, [i16; 3]> = HashMap::new();
 
     for frame in frames {
         let n_bots = (frame.active_bots_count as usize).min(frame.bots.len());
@@ -206,7 +217,7 @@ pub fn build_session_replay(
         alive.sort_unstable();
         alive.dedup();
 
-        // 2) 相对锚点位移（仅收录超过阈值的目标）
+        // 2) 相对锚点偏移的零阶保持增量：仅当相对上一次上报位置变化超过阈值时才写入。
         let mut moved: Vec<(u16, i16, i16, i16)> = Vec::new();
         for bot in bots {
             let uid = alloc.uid_for(bot);
@@ -214,18 +225,22 @@ pub fn build_session_replay(
                 continue;
             };
             let pos = quantize_cm(bot.pos);
-            let d = [
-                pos[0] - meta.anchor_pos_cm[0],
-                pos[1] - meta.anchor_pos_cm[1],
-                pos[2] - meta.anchor_pos_cm[2],
-            ];
-            if d.iter().any(|v| v.abs() as f32 > TARGET_MOVE_THRESHOLD_CM) {
-                moved.push((
-                    uid,
-                    d[0].clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                    d[1].clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                    d[2].clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                ));
+            let dx =
+                (pos[0] - meta.anchor_pos_cm[0]).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let dy =
+                (pos[1] - meta.anchor_pos_cm[1]).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let dz =
+                (pos[2] - meta.anchor_pos_cm[2]).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+
+            let prev_d = last_reported_delta.get(&uid).copied().unwrap_or([0, 0, 0]);
+            let diff_max = (dx as i32 - prev_d[0] as i32)
+                .abs()
+                .max((dy as i32 - prev_d[1] as i32).abs())
+                .max((dz as i32 - prev_d[2] as i32).abs());
+
+            if diff_max > TARGET_MOVE_THRESHOLD_CM {
+                moved.push((uid, dx, dy, dz));
+                last_reported_delta.insert(uid, [dx, dy, dz]);
             }
         }
 
@@ -435,12 +450,46 @@ pub fn build_replay_json(
     session_start_utc_ms: i64,
     is_beam_tracking_session: bool,
 ) -> Option<(String, usize)> {
-    let replay = build_session_replay(
+    build_replay_json_with_target_duration(
+        frames,
+        scenario_name,
+        session_start_utc_ms,
+        is_beam_tracking_session,
+        None,
+    )
+}
+
+/// 与 [`build_replay_json`] 相同，但可传入 `.perf` 官方时长用于**尾部补齐**：
+/// 帧窗若因开局挂载/结算轮询早停而短于官方时长（实测 −80…−192ms），
+/// 复制最后一帧并延长其 `dt_ms`，保证侧车 `duration_ms` 与官方时长严格一致（±0ms）；
+/// 补长上限 2s，避免异常 `.perf` 把时间轴拉爆。
+pub fn build_replay_json_with_target_duration(
+    frames: &[WorldFrameSnapshot],
+    scenario_name: &str,
+    session_start_utc_ms: i64,
+    is_beam_tracking_session: bool,
+    target_duration_ms: Option<u32>,
+) -> Option<(String, usize)> {
+    let mut replay = build_session_replay(
         frames,
         scenario_name,
         session_start_utc_ms,
         is_beam_tracking_session,
     )?;
+
+    if let Some(target) = target_duration_ms.filter(|d| *d >= 500) {
+        let current: u32 = replay.frames.iter().map(|f| f.dt_ms() as u32).sum();
+        if current < target && target - current <= 2_000 {
+            if let Some(mut last) = replay.frames.last().cloned() {
+                let gap = target - current;
+                // 追加帧从「上一帧时间」走到官方终点，因此新帧 dt 就是 gap，而不是旧 dt + gap。
+                last.0 = gap.min(u16::MAX as u32) as u16;
+                replay.frames.push(last);
+                replay.duration_ms = target;
+            }
+        }
+    }
+
     let json = to_compact_json(&replay)?;
     Some((json.clone(), json.len()))
 }
@@ -478,6 +527,7 @@ mod tests {
                     vel: [0.0; 3],
                     radius: 40.0,
                     half_height: if b % 3 == 0 { 40.0 } else { 120.0 },
+                    collider_kind: if b % 3 == 0 { 0 } else { 1 },
                     health: 100.0,
                     max_health: 100.0,
                 };
@@ -643,6 +693,149 @@ mod tests {
             json.len() < 280 * 1024,
             "60s 六靶侧车超出 280KB: {:.1} KB",
             json.len() as f64 / 1024.0
+        );
+    }
+
+    /// 静态多靶「击杀瞬移重生」场景：零阶保持必须只在重生帧写一次新坐标，
+    /// 而不是像旧实现那样每帧都写相对初始锚点的大位移（实机 1wall 6targets 808 KB 的根因）。
+    #[test]
+    fn test_respawned_static_targets_emit_delta_only_once() {
+        let seconds = 60.0_f32;
+        let fps = 500.0_f32;
+        let n = (seconds * fps) as usize;
+        let respawn_every = 60usize; // 120ms
+        let bot_count = 6usize;
+
+        let mut frames = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 * 2.0;
+            let mut bots = [BotSnapshot::default(); 16];
+            let cycle = i / respawn_every;
+            for b in 0..bot_count {
+                // 每 120ms 只有 1 个靶标被击杀并换位重生（6 靶轮流），更贴近 1wall 的击杀节奏；
+                // 位移 40cm < 50cm 击杀跳变阈值，避免无开火合成数据被 detect_kills 误判成 3000 个击杀。
+                let teleports = if cycle >= b {
+                    (cycle - b) / bot_count + 1
+                } else {
+                    0
+                };
+                let jitter = if i % 7 == 0 { 0.8_f32 } else { -0.6_f32 };
+                bots[b] = BotSnapshot {
+                    actor_id: 9000 + b as u64,
+                    pos: [
+                        1200.0 + jitter,
+                        120.0 * b as f32 + 40.0 * teleports as f32 + jitter,
+                        90.0 - jitter,
+                    ],
+                    vel: [0.0; 3],
+                    radius: 100.0,
+                    half_height: 100.0,
+                    collider_kind: replay_collider_kind::BOX,
+                    health: 100.0,
+                    max_health: 100.0,
+                };
+            }
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: t,
+                cam_pos: [0.0, 0.0, 100.0],
+                cam_rot: [0.0, 90.0, 0.0],
+                cam_fov: 103.0,
+                mouse_dx: 0,
+                mouse_dy: 0,
+                lmb_pressed: false,
+                shots_fired_total: 0,
+                shots_hit_total: 0,
+                damage_total: 0.0,
+                active_bots_count: bot_count as u8,
+                bots,
+            });
+        }
+
+        let replay = build_session_replay(&frames, "1wall 6targets small", 1, false).unwrap();
+        assert_eq!(replay.target_catalog.len(), 6);
+        assert!(replay
+            .target_catalog
+            .iter()
+            .all(|m| m.collider_kind == replay_collider_kind::BOX));
+
+        let moved_entries: usize = replay
+            .frames
+            .iter()
+            .map(|f| f.moved_deltas().len())
+            .sum();
+        let expected_teleports = n / respawn_every;
+        assert!(
+            moved_entries <= expected_teleports + bot_count,
+            "每个重生事件最多写 1 条增量: {moved_entries} vs {expected_teleports}"
+        );
+
+        let json = to_compact_json(&replay).unwrap();
+        assert!(
+            json.len() < 180 * 1024,
+            "60s 六靶重生侧车应 <180KB，实际 {:.1} KB（{} 条 moved）",
+            json.len() as f64 / 1024.0,
+            moved_entries
+        );
+
+        // 解码后逐帧位置必须与源帧一致（零阶保持不能丢重生后的新坐标）。
+        let seq = crate::gui::replay_math::ReplaySequence::build(&replay);
+        let mut checked = 0usize;
+        for rf in &seq.frames {
+            for &(uid, pos) in &rf.targets {
+                let actor_id = 9000 + uid as u64 - 1;
+                let Some(src_frame) = frames
+                    .iter()
+                    .find(|f| (f.timestamp_ms - rf.t_ms as f64).abs() < 0.05)
+                else {
+                    continue;
+                };
+                let Some(src_bot) = src_frame.bots[..src_frame.active_bots_count as usize]
+                    .iter()
+                    .find(|b| b.actor_id == actor_id)
+                else {
+                    continue;
+                };
+                let err = ((pos[0] - src_bot.pos[0]).powi(2)
+                    + (pos[1] - src_bot.pos[1]).powi(2)
+                    + (pos[2] - src_bot.pos[2]).powi(2))
+                .sqrt();
+                // 零阶保持死区 2cm + 整数厘米量化，最坏偏差 ≤ sqrt(3)*2.5≈4.33cm；
+                // 这里取 4.5cm 仅验证「重生换位后新坐标确实被解码」，而非逐帧毫米级复现。
+                assert!(
+                    err <= 4.5,
+                    "t={}ms uid={} 解码位置 {:?} 与源帧 {:?} 偏差 {:.2}cm",
+                    rf.t_ms,
+                    uid,
+                    pos,
+                    src_bot.pos,
+                    err
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 40_000, "应逐帧校验全部目标位置，仅检查 {checked} 条");
+    }
+
+    /// `.perf` 官方时长尾部补齐：帧窗短 80–200ms 时复制末帧并延长 dt，侧车时长必须精确等于官方值。
+    #[test]
+    fn test_target_duration_pads_short_frame_window() {
+        let frames = synth_frames(4.0, 1, false, 0);
+        let (json, _) = build_replay_json_with_target_duration(
+            &frames,
+            "PadCase",
+            1,
+            false,
+            Some(4_100),
+        )
+        .unwrap();
+        let replay: SessionReplayData = serde_json::from_str(&json).unwrap();
+        let sum: u32 = replay.frames.iter().map(|f| f.dt_ms() as u32).sum();
+        assert_eq!(replay.duration_ms, 4_100, "duration_ms 应等于官方目标");
+        assert_eq!(sum, 4_100, "dt 累加值必须与 duration_ms 一致");
+        assert!(
+            replay.frames.len() <= 520,
+            "只允许追加 1 个尾帧，实际 {} 帧",
+            replay.frames.len()
         );
     }
 

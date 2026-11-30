@@ -203,6 +203,27 @@ pub fn compute_accuracy_heatmap(shots: &[DetectedShot]) -> AccuracyHeatmap {
         far_miss_gt_1_5: (z_far as f64 * 100.0 / n_total) as f32,
     };
 
+    // 主目标碰撞体形态（众数）与纵横比：供热力图 UI 按真实几何绘制同心方框 / 胶囊框。
+    let mut kind_counts = [0usize; 3];
+    let mut aspect_sum = 0.0_f64;
+    for s in shots {
+        let k = (s.projection.collider_kind as usize).min(2);
+        kind_counts[k] += 1;
+        let r_cm = s.projection.target_radius_cm.max(0.5) as f64;
+        let h_cm = s.projection.target_half_height_cm.max(0.5) as f64;
+        aspect_sum += (h_cm / r_cm).clamp(0.2, 5.0);
+    }
+    heatmap.primary_collider_kind = if kind_counts[2] >= kind_counts[1]
+        && kind_counts[2] > kind_counts[0]
+    {
+        2
+    } else if kind_counts[1] > kind_counts[0] {
+        1
+    } else {
+        0
+    };
+    heatmap.primary_target_aspect = (aspect_sum / n_total) as f32;
+
     heatmap
 }
 

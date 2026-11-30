@@ -19,6 +19,7 @@ fn make_full_run_frames() -> Vec<WorldFrameSnapshot> {
         vel: [0.0, 0.0, 0.0],
         radius: 60.0,
         half_height: 60.0,
+        collider_kind: 0,
         health: 100.0,
         max_health: 100.0,
     };

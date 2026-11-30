@@ -132,6 +132,28 @@ impl Default for ColliderShapeKind {
     }
 }
 
+impl ColliderShapeKind {
+    /// 转换为跨模块契约常量 `replay_collider_kind::{SPHERE=0, CAPSULE=1, BOX=2}`。
+    /// `MeshOrUnknown` 按球体/胶囊的尺寸关系兜底推断，绝不返回 Box（避免把未知网格误标成方块靶）。
+    #[inline]
+    pub fn to_contract_u8(self, radius: f32, half_height: f32) -> u8 {
+        match self {
+            ColliderShapeKind::Sphere => crate::types::replay_collider_kind::SPHERE,
+            ColliderShapeKind::Box => crate::types::replay_collider_kind::BOX,
+            ColliderShapeKind::Capsule => crate::types::replay_collider_kind::CAPSULE,
+            ColliderShapeKind::MeshOrUnknown => {
+                let r = radius.abs().max(0.5);
+                let h = half_height.abs().max(0.5);
+                if (h - r).abs() <= (r * 0.06).max(1.5) {
+                    crate::types::replay_collider_kind::SPHERE
+                } else {
+                    crate::types::replay_collider_kind::CAPSULE
+                }
+            }
+        }
+    }
+}
+
 /// 供 `dump-inspector` 诊断输出的单个 Bot 碰撞体拓扑详情
 #[derive(Debug, Clone)]
 pub struct BotColliderDiagnostic {
@@ -191,6 +213,7 @@ struct CachedBotHandle {
     root_comp_addr: u64,
     radius: f32,
     half_height: f32,
+    collider_kind: u8,
     health: f32,
     max_health: f32,
 }
@@ -214,8 +237,8 @@ pub struct MemorySampler {
     pub clock: QpcClock,
     cached_player: CachedPlayerHandles,
     cached_bots: Vec<CachedBotHandle>,
-    /// 按 `(bot_addr, root_comp_addr, bb_height_bits, bb_radius_bits)` 缓存已解算的等效 `(radius, half_height)`
-    bot_geometry_cache: HashMap<BotGeometryCacheKey, (f32, f32)>,
+    /// 按 `(bot_addr, root_comp_addr, bb_height_bits, bb_radius_bits)` 缓存已解算的等效 `(radius, half_height, collider_kind)`
+    bot_geometry_cache: HashMap<BotGeometryCacheKey, (f32, f32, u8)>,
     non_bot_actors_cache: HashSet<u64>,
     last_actor_scan_ticks: Option<i64>,
     tick_counter: usize,
@@ -507,11 +530,20 @@ impl MemorySampler {
         let sphere_body_ptr: u64 = proc
             .read_val(bot_addr + self.pawn_sphere_body_off as u64)
             .unwrap_or(0);
+        let psphere_body_ptr: u64 = proc
+            .read_val(bot_addr + self.pawn_psphere_body_off as u64)
+            .unwrap_or(0);
         let cube_body_ptr: u64 = proc
             .read_val(bot_addr + self.pawn_cube_body_off as u64)
             .unwrap_or(0);
+        let pcube_body_ptr: u64 = proc
+            .read_val(bot_addr + self.pawn_pcube_body_off as u64)
+            .unwrap_or(0);
         let cyl_body_ptr: u64 = proc
             .read_val(bot_addr + self.pawn_cyl_body_off as u64)
+            .unwrap_or(0);
+        let pcyl_body_ptr: u64 = proc
+            .read_val(bot_addr + self.pawn_pcyl_body_off as u64)
             .unwrap_or(0);
         let body_bb_ptr: u64 = proc
             .read_val(bot_addr + self.pawn_body_bb_off as u64)
@@ -547,14 +579,14 @@ impl MemorySampler {
                 if !c_name.is_empty() && !c_name.starts_with("FName_") {
                     chosen_addr = cur_body_ptr;
                     chosen_class = c_name;
-                    // 通过 CurrentBody 与 SphereBody / CubeBody / CylBody 指针比对识别真实几何形态
-                    if cur_body_ptr == sphere_body_ptr {
+                    // 通过 CurrentBody 与 SphereBody / CubeBody / CylBody（含带物理材质的 P*Body）指针比对识别真实几何形态
+                    if cur_body_ptr == sphere_body_ptr || cur_body_ptr == psphere_body_ptr {
                         chosen_source = "CurrentBody(SphereBody)".to_string();
                         chosen_kind = ColliderShapeKind::Sphere;
-                    } else if cur_body_ptr == cube_body_ptr {
+                    } else if cur_body_ptr == cube_body_ptr || cur_body_ptr == pcube_body_ptr {
                         chosen_source = "CurrentBody(CubeBody)".to_string();
                         chosen_kind = ColliderShapeKind::Box;
-                    } else if cur_body_ptr == cyl_body_ptr {
+                    } else if cur_body_ptr == cyl_body_ptr || cur_body_ptr == pcyl_body_ptr {
                         chosen_source = "CurrentBody(CylBody)".to_string();
                         chosen_kind = ColliderShapeKind::Capsule;
                     } else {
@@ -582,6 +614,19 @@ impl MemorySampler {
         let bb_height_total = char_bb[1];
         let bb_radius = char_bb[2];
         let has_valid_char_bb = bb_radius.is_finite() && (0.5..=500.0).contains(&bb_radius);
+
+        // 3b. 当仍回退在 RootComponent（未匹配到 CurrentBody 子网格）时，用 CharBoundingBox
+        // 首字节的 BoundingBoxType 枚举做形状双重校验：0 = Capsule, 1 = Sphere, 2 = Box。
+        // 该字段在 UE4 内存中为 `TEnumAsByte`（1 字节 + 3 字节 padding），读取为 f32 后低 8 位即枚举值。
+        if has_valid_char_bb && chosen_addr == root_comp_addr {
+            let bb_type_byte = (char_bb[0].to_bits() & 0xFF) as u8;
+            match bb_type_byte {
+                1 => chosen_kind = ColliderShapeKind::Sphere,
+                2 => chosen_kind = ColliderShapeKind::Box,
+                0 => chosen_kind = ColliderShapeKind::Capsule,
+                _ => {}
+            }
+        }
 
         let raw_dims: [f32; 3];
         let (mut eff_radius, mut eff_half_height) = if has_valid_char_bb {
@@ -1055,7 +1100,7 @@ impl MemorySampler {
             let bb_hw: [u32; 2] = proc.read_val(prof_bb_hw_addr).unwrap_or([0, 0]);
             let cache_key: BotGeometryCacheKey = (bot_addr, root_comp_addr, bb_hw[0], bb_hw[1]);
 
-            let (radius, half_height) =
+            let (radius, half_height, collider_kind) =
                 if let Some(&cached_geom) = self.bot_geometry_cache.get(&cache_key) {
                     cached_geom
                 } else {
@@ -1065,7 +1110,14 @@ impl MemorySampler {
                         bot_addr,
                         root_comp_addr,
                     );
-                    let geom = (diag.effective_radius, diag.effective_half_height);
+                    let kind_u8 = diag
+                        .shape_kind
+                        .to_contract_u8(diag.effective_radius, diag.effective_half_height);
+                    let geom = (
+                        diag.effective_radius,
+                        diag.effective_half_height,
+                        kind_u8,
+                    );
                     self.bot_geometry_cache.insert(cache_key, geom);
                     geom
                 };
@@ -1090,6 +1142,7 @@ impl MemorySampler {
                 root_comp_addr,
                 radius,
                 half_height,
+                collider_kind,
                 health,
                 max_health,
             });
@@ -1227,6 +1280,7 @@ impl MemorySampler {
                     vel,
                     radius: bh.radius,
                     half_height: bh.half_height,
+                    collider_kind: bh.collider_kind,
                     health: bh.health,
                     max_health: bh.max_health.max(bh.health),
                 };
@@ -1430,6 +1484,32 @@ mod tests {
         assert!(
             !is_weapon_mount_transition(0, 0),
             "持续无武器不应视为跃变"
+        );
+    }
+
+    /// 验证碰撞体形态到冻结契约的映射：真实 `CubeBody` 必须转为 BOX，未知网格只按尺寸兜底为
+    /// Sphere / Capsule，绝不冒充 Box。
+    #[test]
+    fn test_collider_shape_to_contract_kind() {
+        assert_eq!(
+            ColliderShapeKind::Sphere.to_contract_u8(100.0, 100.0),
+            crate::types::replay_collider_kind::SPHERE
+        );
+        assert_eq!(
+            ColliderShapeKind::Box.to_contract_u8(100.0, 100.0),
+            crate::types::replay_collider_kind::BOX
+        );
+        assert_eq!(
+            ColliderShapeKind::Capsule.to_contract_u8(50.0, 180.0),
+            crate::types::replay_collider_kind::CAPSULE
+        );
+        assert_eq!(
+            ColliderShapeKind::MeshOrUnknown.to_contract_u8(50.0, 50.0),
+            crate::types::replay_collider_kind::SPHERE
+        );
+        assert_eq!(
+            ColliderShapeKind::MeshOrUnknown.to_contract_u8(50.0, 150.0),
+            crate::types::replay_collider_kind::CAPSULE
         );
     }
 

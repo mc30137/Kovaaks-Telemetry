@@ -641,9 +641,16 @@ def _build_sce_lines(sce: Optional[Dict[str, Any]], domain: str, metrics: Dict[s
     lines: List[str] = []
     pt = sce.get("primary_target")
     if pt:
+        shape_key = str(pt.get("collider_shape") or "sphere").strip().lower()
+        shape_label = {
+            "box": "盒体 (Box)",
+            "capsule": "胶囊柱体 (Capsule)",
+            "sphere": "球体 (Sphere)",
+        }.get(shape_key, shape_key)
         tgt_s = (
             f"- 靶子物理(.sce)：{pt['character_name']} ×{pt['instances']}，"
-            f"碰撞半径 {pt['radius']:.1f}（高 {pt['height']:.1f}），"
+            f"碰撞体 {shape_label}，"
+            f"半径 {pt['radius']:.1f}（高 {pt['height']:.1f}），"
             f"移动速度 {pt['max_speed']:.0f}，血量 {pt['max_health']:g}，"
             f"重生延迟 [{pt['min_respawn_s']:g}, {pt['max_respawn_s']:g}]s"
         )

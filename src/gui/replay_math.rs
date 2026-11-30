@@ -9,6 +9,8 @@
 //! 全部为纯 `std` 数学，不依赖任何 3D 渲染库，也不触碰 `egui` 的绘制状态，
 //! 便于在无头测试里直接断言数值。
 
+use std::collections::HashMap;
+
 use eframe::egui::{Pos2, Rect, Vec2};
 
 use crate::types::{
@@ -69,13 +71,16 @@ impl ReplaySequence {
     /// 重建规则：
     /// - `dt_ms` 逐帧累加得到绝对时间戳（整数累加，无浮点漂移）；
     /// - `alive_uids` 为空数组时沿用上一帧存活集合；
-    /// - 目标位置 = `catalog.anchor_pos_cm` + 该帧 `moved_deltas`（缺省为 0）；
+    /// - 目标位置 = `catalog.anchor_pos_cm` + **零阶保持**的目标偏移：
+    ///   某帧 `moved_deltas` 只在该目标相对上一次上报位置位移超过阈值时出现，
+    ///   未出现的目标沿用上一帧的偏移（初始为 0，即锚点位置）；
     /// - 相机位置取「不晚于当前帧的最后一个 `cam_keys` 关键帧」（分段常量）。
     pub fn build(replay: &SessionReplayData) -> Self {
         let mut frames = Vec::with_capacity(replay.frames.len());
         let mut alive: Vec<u16> = Vec::new();
         let mut last_t: u32 = 0;
         let mut cam_idx = 0usize;
+        let mut last_target_deltas: HashMap<u16, [i32; 3]> = HashMap::new();
 
         let mut cam_keys: Vec<(u32, [f32; 3])> = replay
             .cam_keys
@@ -101,6 +106,11 @@ impl ReplaySequence {
                 alive.dedup();
             }
 
+            // 零阶保持：只有本帧出现的目标才更新偏移；其余目标沿用上一帧的位置。
+            for &(u, dx, dy, dz) in frame.moved_deltas() {
+                last_target_deltas.insert(u, [dx as i32, dy as i32, dz as i32]);
+            }
+
             // 相机关键帧：时间不晚于当前帧的最后一个
             while let Some(next) = cam_keys.get(cam_idx + 1) {
                 if next.0 <= last_t {
@@ -122,14 +132,10 @@ impl ReplaySequence {
                     .find(|meta| meta.target_uid == uid)
                     .map(|meta| meta.anchor_pos_cm)
                     .unwrap_or([0; 3]);
-                if let Some((_, dx, dy, dz)) = frame
-                    .moved_deltas()
-                    .iter()
-                    .find(|(u, _, _, _)| *u == uid)
-                {
-                    pos[0] += *dx as i32;
-                    pos[1] += *dy as i32;
-                    pos[2] += *dz as i32;
+                if let Some(&[dx, dy, dz]) = last_target_deltas.get(&uid) {
+                    pos[0] += dx;
+                    pos[1] += dy;
+                    pos[2] += dz;
                 }
                 targets.push((
                     uid,

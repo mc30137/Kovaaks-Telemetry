@@ -11,6 +11,10 @@ pub struct BotSnapshot {
     pub half_height: f32,    // 碰撞体垂直半高 H (cm，球体则 H = R)
     pub health: f32,
     pub max_health: f32,
+    /// 碰撞体几何形态：0 = Sphere (`replay_collider_kind::SPHERE`), 1 = Capsule (`CAPSULE`), 2 = Box (`BOX`)。
+    /// 旧 JSON 或合成测试字面量缺省为 0（Sphere）。
+    #[serde(default)]
+    pub collider_kind: u8,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -194,6 +198,12 @@ pub struct AccuracyHeatmap {
     /// 连续跟枪 / 光束会话的 2D 靶面停留密度网格（旧 JSON 缺失时反序列化为 `None`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracking_density_grid: Option<TrackingHeatmapGrid>,
+    /// 本局主目标的碰撞体几何形态：0 = Sphere, 1 = Capsule, 2 = Box（旧 JSON 缺省为 0）
+    #[serde(default)]
+    pub primary_collider_kind: u8,
+    /// 本局主目标的垂直半高与水平半宽之比 (`half_height / radius`；旧 JSON 缺省 0.0，渲染层回退 1.0)
+    #[serde(default)]
+    pub primary_target_aspect: f32,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -487,7 +497,8 @@ pub struct ReplayFrameTuple(
     pub u16,
     /// 当前帧存活目标 UID 集合；空数组 = 沿用上一帧（帧间存活集合未变化）
     pub Vec<u16>,
-    /// 当前帧相对锚点位移 `(target_uid, dx_cm, dy_cm, dz_cm)`，仅收录 |Δ| > 1 cm 的目标
+    /// 当前帧相对锚点位移 `(target_uid, dx_cm, dy_cm, dz_cm)`；
+    /// **零阶保持**：只在该目标相对上一次上报位置变化 >2cm 时出现，未出现则沿用上一帧位移。
     pub Vec<(u16, i16, i16, i16)>,
 );
 

@@ -305,7 +305,23 @@ pub(crate) fn load_replay_sidecar(
         }
     };
     match serde_json::from_str::<SessionReplayData>(&raw) {
-        Ok(data) => {
+        Ok(mut data) => {
+            // 旧侧车兼容升级：若 catalog 内全部为 SPHERE(0)，结合主报告的主目标形态或场景名
+            // 自动升级为 BOX / CAPSULE，使旧 `Tile Frenzy` 存档无需重打即可看到方块靶回放。
+            let fallback_kind = crate::gui::data::resolve_report_collider_kind(report);
+            let scen_kind =
+                crate::gui::data::infer_collider_kind_from_scenario_name(&data.scenario_name)
+                    .unwrap_or(fallback_kind);
+            if scen_kind != crate::types::replay_collider_kind::SPHERE
+                && data
+                    .target_catalog
+                    .iter()
+                    .all(|m| m.collider_kind == crate::types::replay_collider_kind::SPHERE)
+            {
+                for meta in &mut data.target_catalog {
+                    meta.collider_kind = scen_kind;
+                }
+            }
             let seq = ReplaySequence::build(&data);
             if !seq.is_playable() {
                 return (
@@ -4400,6 +4416,7 @@ mod tests {
                 vel: [0.0; 3],
                 radius: 40.0,
                 half_height: 40.0,
+                collider_kind: 0,
                 health: 100.0,
                 max_health: 100.0,
             };
@@ -4449,6 +4466,77 @@ mod tests {
         let (seq3, err3) = load_replay_sidecar(&main_path, &report, UiLang::Zh);
         assert!(seq3.is_none());
         assert!(err3.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧 `Tile Frenzy` 存档的侧车 catalog 全是 SPHERE(0)，加载时必须按场景名自动升级为 BOX(2)。
+    #[test]
+    fn test_legacy_tile_frenzy_sidecar_auto_upgrades_to_box() {
+        use crate::types::{replay_collider_kind, BotSnapshot, WorldFrameSnapshot};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kovaaks_tile_upgrade_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+
+        let mut frames = Vec::new();
+        for i in 0..24u32 {
+            let mut bots = [BotSnapshot::default(); 16];
+            // 旧采集器缺省 collider_kind=0：模拟 2026-11-29 实机 Tile Frenzy 侧车。
+            bots[0] = BotSnapshot {
+                actor_id: 7001,
+                pos: [1200.0, 0.0, 90.0],
+                vel: [0.0; 3],
+                radius: 100.0,
+                half_height: 100.0,
+                collider_kind: replay_collider_kind::SPHERE,
+                health: 100.0,
+                max_health: 100.0,
+            };
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: i as f64 * 2.0,
+                cam_pos: [0.0, 0.0, 100.0],
+                cam_rot: [0.0, 90.0, 0.0],
+                cam_fov: 103.0,
+                mouse_dx: 0,
+                mouse_dy: 0,
+                lmb_pressed: false,
+                shots_fired_total: 0,
+                shots_hit_total: 0,
+                damage_total: 0.0,
+                active_bots_count: 1,
+                bots,
+            });
+        }
+        let (sidecar_json, _) =
+            crate::replay_recorder::build_replay_json(&frames, "Tile Frenzy", 0, false)
+                .expect("应生成侧车");
+        let main_path = dir.join("Tile_Frenzy_legacy.json");
+        let sidecar_path = dir.join("Tile_Frenzy_legacy.replay.json");
+
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = "Tile Frenzy".to_string();
+        report.replay_file = Some("Tile_Frenzy_legacy.replay.json".to_string());
+        std::fs::write(&main_path, serde_json::to_string(&report).unwrap()).unwrap();
+        std::fs::write(&sidecar_path, sidecar_json).unwrap();
+
+        let (seq, err) = load_replay_sidecar(&main_path, &report, UiLang::Zh);
+        let seq = seq.expect("旧侧车应可加载");
+        assert!(err.is_none(), "{err:?}");
+        assert!(seq.is_playable());
+        assert_eq!(seq.catalog.len(), 1);
+        assert_eq!(
+            seq.catalog[0].collider_kind,
+            replay_collider_kind::BOX,
+            "Tile Frenzy 旧侧车必须自动升级为 BOX"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

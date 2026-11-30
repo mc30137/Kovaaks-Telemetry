@@ -16,9 +16,9 @@ use crate::analytics::heatmap::{
 };
 use crate::gui::i18n::{tr, UiLang};
 use crate::types::{
-    AiCoachSessionReport, ClickDisturbance, DirectionalAnisotropy8Way, DirectionalSectorStats,
-    FatigueSegment, FlickKinetics, IntegrityCheck, OverallSummary, ReactionTimeFunnelMs,
-    SessionMeta, SmoothnessAndMechanics, TargetSwitching, TrackingAnalysis,
+    replay_collider_kind, AiCoachSessionReport, ClickDisturbance, DirectionalAnisotropy8Way,
+    DirectionalSectorStats, FatigueSegment, FlickKinetics, IntegrityCheck, OverallSummary,
+    ReactionTimeFunnelMs, SessionMeta, SmoothnessAndMechanics, TargetSwitching, TrackingAnalysis,
     TrackingDirectional8Way, TrackingDirectionalSectorStats, TrackingHeatmapGrid,
 };
 
@@ -467,6 +467,51 @@ pub fn is_backfill_coordinate_system(coord: &str) -> bool {
 pub fn is_valid_3d_coordinate_system(coord: &str) -> bool {
     let c = coord.trim();
     c == "view_aligned_target_plane_normalized_uv" || c == "target_centric_normalized_radius_1"
+}
+
+/// 根据场景名称识别经典方块靶（Tile / Cube / Box）或胶囊靶场景。
+///
+/// 仅用于**旧版存档**（`AccuracyHeatmap.primary_collider_kind == 0` 且回放 catalog 全为 Sphere）
+/// 的自动回填；新导出的会话一律以采样层实测的 `BotSnapshot.collider_kind` 为准。
+pub fn infer_collider_kind_from_scenario_name(scenario_name: &str) -> Option<u8> {
+    let lower = scenario_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    // 典型方块 / 瓷砖靶：Tile Frenzy、Jumbo Tile、Microshot Tile、Cube、Box、1wall 系列。
+    if lower.contains("tile")
+        || lower.contains("cube")
+        || lower.contains("box")
+        || lower.contains("1wall")
+    {
+        return Some(replay_collider_kind::BOX);
+    }
+    // 典型胶囊 / 柱体靶：SmoothBot、Vox、Cylinder、Capsule、Strafe、Gauntlet。
+    if lower.contains("smoothbot")
+        || lower.contains("vox")
+        || lower.contains("cylinder")
+        || lower.contains("capsule")
+        || lower.contains("strafe")
+        || lower.contains("gauntlet")
+    {
+        return Some(replay_collider_kind::CAPSULE);
+    }
+    None
+}
+
+/// 解析当前报告最可信的标靶几何形态：优先采用导出期实测的 `primary_collider_kind`，
+/// 旧存档（缺省 0）再按场景名回填（如 `Tile Frenzy` → Box）。
+pub fn resolve_report_collider_kind(report: &AiCoachSessionReport) -> u8 {
+    let kind = report.accuracy_heatmap.primary_collider_kind;
+    if kind == replay_collider_kind::BOX || kind == replay_collider_kind::CAPSULE {
+        return kind;
+    }
+    if let Some(inferred) =
+        infer_collider_kind_from_scenario_name(&report.session_meta.scenario_name)
+    {
+        return inferred;
+    }
+    replay_collider_kind::SPHERE
 }
 
 /// 判定 `scenario_hash` 是否为合成或 2s 捕获测试会话
@@ -1885,4 +1930,38 @@ pub(crate) fn load_and_aggregate_same_scenario(
         }
     }
     aggregate_same_scenario_reports(&reports, scenario_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 旧存档场景名回填：Tile / 1wall 必须识别为方块，SmoothBot 识别为胶囊，
+    /// 未知场景不得瞎猜（返回 None，由调用方回退 Sphere）。
+    #[test]
+    fn test_infer_collider_kind_from_scenario_name() {
+        assert_eq!(
+            infer_collider_kind_from_scenario_name("Tile Frenzy"),
+            Some(replay_collider_kind::BOX)
+        );
+        assert_eq!(
+            infer_collider_kind_from_scenario_name("1wall 6targets small"),
+            Some(replay_collider_kind::BOX)
+        );
+        assert_eq!(
+            infer_collider_kind_from_scenario_name("SmoothBot Voltaic Easy"),
+            Some(replay_collider_kind::CAPSULE)
+        );
+        assert_eq!(infer_collider_kind_from_scenario_name("Air Tracking"), None);
+
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = "Tile Frenzy".to_string();
+        assert_eq!(resolve_report_collider_kind(&report), replay_collider_kind::BOX);
+        report.accuracy_heatmap.primary_collider_kind = replay_collider_kind::CAPSULE;
+        assert_eq!(
+            resolve_report_collider_kind(&report),
+            replay_collider_kind::CAPSULE,
+            "实测字段必须优先于场景名启发式"
+        );
+    }
 }
