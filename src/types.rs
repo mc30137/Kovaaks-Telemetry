@@ -472,6 +472,10 @@ pub struct SessionReplayData {
     /// 旧侧车缺省为 false）。为 true 时 GUI 必须提示“仅展示最近一段”。
     #[serde(default)]
     pub is_truncated_window: bool,
+    /// 可选：从 `.sce` 场景或地图提取的 3D 场景几何包围盒（墙体/平台/障碍块，单位 cm）；
+    /// 为空时 GUI 自动基于目标锚点与相机位置外推标准 KovaaK's 靶室网格。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub map_boxes: Vec<ReplayMapBox>,
 }
 
 impl Default for SessionReplayData {
@@ -488,8 +492,21 @@ impl Default for SessionReplayData {
             frames: Vec::new(),
             events: Vec::new(),
             is_truncated_window: false,
+            map_boxes: Vec::new(),
         }
     }
+}
+
+/// 3D 回放场景中的静态轴对齐几何块（墙壁 / 地面平台 / 掩体柱，单位：cm）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ReplayMapBox {
+    /// 最小世界坐标 `[min_x, min_y, min_z]` (cm)
+    pub min_cm: [i32; 3],
+    /// 最大世界坐标 `[max_x, max_y, max_z]` (cm)
+    pub max_cm: [i32; 3],
+    /// 材质语义分类：`0 = Wall（墙体）`, `1 = Floor（地面/平台）`, `2 = Ceiling（天花板）`, `3 = Obstacle（掩体块）`
+    #[serde(default)]
+    pub surface_kind: u8,
 }
 
 /// 目标碰撞体静态元数据（每个唯一 Target Actor 仅存一条）。
