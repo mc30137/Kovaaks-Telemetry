@@ -161,3 +161,134 @@
   - `select_round_index_for_perf` 按「过期淘汰（`STASH_EXPIRE_MS`）→ 时间窗 `±5s` 邻近优先 → 开火数亲和度兜底（并列取更晚）」择取候选；`ReconcilePick` 新增 `used_stash` / `unused_stash` 将未采用候选回填队列（上限 3），消除废局孤儿导致的后续全链错位；
   - 新增 `CounterDropGuard` 状态机（`RESET_CONFIRM_MS = 30ms` 确认窗口）抑制单帧误读抖动导致的短窗截断；
   - **验收补修（`c10828a`）**：抽离 `split_frames_at_reset` 严格使用 `f.timestamp_ms < reset_t_ms`（避免把归零帧划入上一回合末尾导致 `span_shots == 0`），并在确认窗内 `.perf` 提前直接排空 `ring` 时同步按 `pending_reset_t_ms()` 拆分；新增 `tests/stash_pairing_test.rs` 共 **14 项**测试。
+
+---
+
+## 附：任务包 G / I / J 详细封板记录（2026-11-30 由 `AGENTS.md` §2.8–2.10 迁入）
+
+> 迁入原因：`AGENTS.md` 只保留当前生效契约（见 §2.8 汇总），以下为完整实施过程、旧门禁数与历史测试数，仅作追溯。
+
+### 2.8 任务包 G：2D/3D 双模轻量化遥测回放（2026-11-29，分支 `feat/task-g-dual-mode-replay`）
+
+> 合并后按当前 `main` 基线编号为 §2.8；本节记录任务包 G 的双模回放契约。
+> 规格书原文：`task_g_kovaaks_dual_mode_replay_spec.md`（工作区外，不随仓库分发）。
+
+#### 2.8.1 侧车文件与数据契约（`src/types.rs`）
+- 每局在会话 JSON 同目录、同 stem 生成 `*.replay.json`，`replay_version = "1.0.0"`（`REPLAY_SCHEMA_VERSION`）。
+- `SessionReplayData`：`replay_version / scenario_name / session_start_utc_ms / duration_ms / base_interval_ms(=8) / cam_origin_cm / cam_keys / target_catalog / frames / events`；任务包 J 追加 `#[serde(default)] is_truncated_window`（>20,000 帧丢帧时为 true）。
+- `ReplayFrameTuple` 首字段是**相对上一帧的毫秒增量 `dt_ms: u16`**（不是绝对时间），绝对时间必须整数累加还原；`alive_uids` 为空数组表示沿用上一帧存活集合；目标位置 = `target_catalog.anchor_pos_cm` + 本帧 `moved_deltas`；相机位置取「不晚于当前帧的最后一个 `cam_keys`」（分段常量）。
+- 主报告只追加 `#[serde(default, skip_serializing_if = "Option::is_none")] replay_file: Option<String>`，写的是**相对文件名**；主报告体积与 `<50KB` 口径不变，`ac_brief.py` 等旧消费端忽略未知字段。
+
+#### 2.8.2 构建路径：导出期确定性抽取，**不是**采样期双写（`src/replay_recorder.rs`）
+- 规格书 §4.1 建议在 500Hz 采样循环内双写 `ReplayRecorder` —— **明确不采用**：主循环帧窗要过「计数器重置切分 → stash → `.perf` 时间窗配对 → ring 合并/回填 → 时长切片 → 时间戳归零」六阶段，双写会形成第二套切分逻辑，stash 回填或切片边界一旦不同就与主报告错位（任务包 H 同源 P0）。改为对**最终导出帧窗**做一次性抽取：125Hz 抽取 + 角度 0.01° 量化 + 厘米量化 + 锚点增量 + 相机稀疏关键帧，回放帧与 `analyze_session` 输入严格一一对应，且为纯函数可单测。
+- 规格书 §4.2 的 `take_matching_stash`（结束时间 ±5s）**已由任务包 H** 的 `select_round_index_for_perf` 覆盖（时间窗 + 开火数亲和度 + 过期淘汰 + 未采用候选回填），**不再引入第二套匹配器**，回放直接复用 `.perf` 选中的最终帧窗。
+- `duration_ms` 由 `dt_ms` 累加得出（不再取原始末帧时间），保证时间轴长度与帧序列严格一致；125Hz 抽取的尾部截尾 ≤7ms，对 `.perf` ±50ms 验收口径无影响。
+- 实测体积：60s 移动单靶 **259.1 KB / 7500 帧 / 119 事件**，60s 六静态靶 **140.0 KB / 7500 帧 / 0 事件**，均低于 280KB 上限。
+- 事件流复用 `detect_and_project_shots` + `detect_kills`：同帧击杀合并为 `event_kind=2`（Kill），光束会话只保留击杀；超过 1200 条时保留全部 Kill、其余等步长抽稀。
+
+#### 2.8.3 GUI 第 8 个标签页（`src/gui/replay_math.rs` + `src/gui/replay_panel.rs`）
+- `ActiveTabId::Replay = 7`，标题栏 8 项（`双模回放 / Dual Replay`）；回放页**绕开** `main_tab_scroll`，直接 `TopBottomPanel::top(工具栏 56px) + TopBottomPanel::bottom(时间轴 68px) + CentralPanel(画布)`，否则 `ui.available_height()` 会被滚动区压成 0。
+- 工具栏：`3D 第一人称 / 2D 靶面微距`、播放暂停、`0.25× / 0.5× / 1.0×`、尾迹 `150/300/500ms`（单按钮循环）、`FOV 90°/103°/120°`（单按钮循环）、语言胶囊（`tr(lang, 中文, English)` 顺序，中文在前）。
+- 3D 第一人称：天球纬线/经线、球/胶囊/盒投影、主目标呼吸环、世界锚定的彗星尾迹（≥120°/s 蓝 `#38BDF8`、≥25°/s 黄 `#FACC15`、其余绿 `#34D399`）、事件闪光（Hit 绿圆环 / Miss 品红叉 / Kill 金色菱形）。
+- 2D 靶面微距：画布高度对应 6×radius、靶框（球/胶囊/盒）、环形 1R 刻度、`(du,dv)` 轨迹与事件落点。
+- 时间轴：Kill 金色刻度贴顶、Miss 品红圆点贴底、Hit 细刻度居中；拖动/点击 scrubber 定位；「上一处/下一处空枪」跳转到 `t−350ms` 并强制 `0.25×`，「上一次/下一次击杀」跳转到 `t−350ms`。
+- 数学层不变量：`lerp_angle_deg(179,-179,0.5) == ±180`；`project_world_to_screen` 对 `depth <= 10cm`（相机背后）返回 `None`；`camera_basis_ue4` 三轴正交；`project_ray_to_target_plane` 与 `src/math/projection_3d.rs` 的切平面同源（`cos_theta <= 0.1` 拒绝）。
+- 无头冒烟：`egui::Context::default()` 渲染 3D/2D 两模式并断言 `FullOutput.shapes` 非空，防止真实桌面外无法验证时出现 panic。
+
+#### 2.8.4 已知限制（任务包 I 已解决形状问题，保留历史说明）
+- ~~**`BotSnapshot` 冻结契约不扩展**~~ → **已由任务包 I 解决**（见 2.9）：`BotSnapshot` 追加 `#[serde(default)] collider_kind`，采样层写入 `CurrentBody(CubeBody/SphereBody/CylBody)` 真实形态；回放不再依赖尺寸猜测。
+- 旧会话（2026-11-28 之前）没有侧车，回放页只显示说明卡，不视为错误；聚合视图同样不提供逐帧回放。
+- 旧版侧车（catalog 全为 Sphere 的 2026-11-29 实机 5 局）在 GUI 加载时按主报告 / 场景名自动升级形状，但**旧主报告里的 `r_norm / radial_zone_pct` 仍是圆形口径**，无法离线重算；新导出的会话才是完整形状口径。
+- 真机 `.perf` ↔ 回放时长已由导出层尾部补齐（±0ms），但真实桌面目视复核仍需人工完成。
+
+#### 2.8.5 门禁基线（2026-11-29 实测，本 worktree）
+- `cargo build --release --bin kovaaks-telemetry`：零警告（50.6s）；`--bin dump-inspector`：零警告（17.4s）；
+- `cargo test`：**`117 passed; 0 failed`**（93 lib 单元 + 2 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 4 `synthetic_replay_test`），新增回放相关 24 项（9 构建器 + 8 数学层 + 6 面板 + 1 侧车加载链路）。
+
+### 2.9 任务包 I：碰撞体形状贯通 + 回放瘦身（2026-11-30，分支 `feat/task-i-collider-shape-and-replay-slim`）
+
+> 规格书原文：`task_i_collider_shape_heatmap_and_replay_slim_spec.md`（工作区外，不随仓库分发）。
+> 目标：彻底修正「方块靶被当成圆形」的命中判定 / 热力图 / 回放三条链路，并把 1wall 6targets 侧车压回 180KB 内。
+
+#### 2.9.1 冻结契约扩展（`src/types.rs`）
+- `BotSnapshot` 末尾追加 `#[serde(default)] pub collider_kind: u8`：`0 = SPHERE`、`1 = CAPSULE`、`2 = BOX`（常量见 `types::replay_collider_kind`）。旧 JSON / 合成测试缺省为 0，反序列化零破坏。
+- `AccuracyHeatmap` 末尾追加 `#[serde(default)] primary_collider_kind: u8` 与 `#[serde(default)] primary_target_aspect: f32`（`H/R`，旧 JSON 缺省 0.0，渲染层回退 1.0）。
+- 全仓 `BotSnapshot { … }` 字面量已同步补 `collider_kind`（测试 / 合成数据统一填 0 或真实 kind）。
+
+#### 2.9.2 采样层真实形状识别（`src/collector/memory_sampler.rs`）
+- `resolve_bot_collider_geometry` 增加 `PSphereBody / PCubeBody / PCylBody` 指针比对（`CurrentBody` 带物理材质时此前会漏判）。
+- 回退 RootComponent 时读取 `CharBoundingBox` 首字节 `BoundingBoxType`：`0=Capsule, 1=Sphere, 2=Box`，作为第二道形态校验（`char_bb[0].to_bits() & 0xFF`）。
+- `CachedBotHandle` 与 `bot_geometry_cache` 的值从 `(radius, half_height)` 扩为 `(radius, half_height, collider_kind)`；缓存键仍为 `(bot_addr, root_comp_addr, bb_height_bits, bb_radius_bits)`，换图不会残留旧形态。`ColliderShapeKind::to_contract_u8` 对未知网格只按尺寸兜底为 Sphere/Capsule，**绝不返回 Box**。
+
+#### 2.9.3 投影与热力图形状口径（`src/math/projection_3d.rs` + `src/analytics/heatmap.rs`）
+- 新增 `compute_shape_normalized_radius(u, v, R, H, kind)`：
+  - Sphere = `sqrt(u²+v²)`；Box = `max(|u|,|v|)`（Chebyshev / L∞，四角 `(0.95,0.92)` 判为靶内）；Capsule = 中间圆柱段 + 上下半球帽分段包络。
+  - `TargetProjection` 追加 `collider_kind`；`r_norm <= 1.0` 从此对所有形状都表示「靶面真实外边界内」，五环 / 四象限 / 八方向玫瑰图同步获得形状语义。
+- `compute_accuracy_heatmap` 统计主目标形状众数与平均纵横比；无逐发事件（光束跟枪）时从帧窗首个存活 Bot 回填，保证 UI 不丢形状。
+
+#### 2.9.4 GUI 三态渲染（`aimlabs_heatmap.rs` / `heatmap.rs` / `data.rs` / `app.rs` / `replay_*`）
+- `data::resolve_report_collider_kind`：`BOX/CAPSULE` 直接采信；`primary_target_aspect > 0.01` 时 `kind = 0` 视为**新版实测 Sphere**（不再被场景名覆盖）；仅旧存档（`kind=0` 且 `aspect<=0.01`）才按场景名回填（`tile/cube/box → BOX`，`smoothbot/vox/cylinder/capsule/strafe/gauntlet → CAPSULE`）。**`1wall` 系列是 `Spheroid` 靶，绝不进入 `BOX` 分支**。
+- 多局聚合 `aggregate_same_scenario_reports` 同步汇总 `primary_collider_kind`（众数）与 `primary_target_aspect`（有效局平均），避免切到「1 天 / 1 周 / 全部」后退回 Sphere 或 `1.85` 硬编码；旧版 Tile 聚合仍按场景名回填 Box。
+- Aimlabs 珠光引擎新增 `shape_normalized_r` + `surface_normal_3d`：Sphere 圆球、Capsule 胶囊柱、Box 3D 倒角方块瓷砖；Box 四角不再被圆形遮罩裁掉，密度场 / 命中散点 / 旧汇总近似三条路径统一按形状判定。
+- 经典热力图参考环按主目标形态画圆 / 胶囊框 / 方形框；胶囊框在归一化 `(u,v)` 平面使用全宽 `2r_px`，圆角按 `1/aspect` 缩放，保证 `|u_norm| <= 1.0` 的侧壁命中落在绿色靶框内；回放 `ReplaySequence` 直接消费 catalog 的真实 kind。
+- **旧侧车兼容**：`load_replay_sidecar` 发现 catalog 全为 SPHERE 时，按主报告或场景名自动升级为 BOX/CAPSULE（不改磁盘文件），2026-11-29 的 Tile Frenzy 旧存档无需重打即可显示方块靶；`1wall` 旧侧车保持 Sphere，不再误升级为方块。
+
+#### 2.9.5 回放侧车瘦身与时长对齐（`src/replay_recorder.rs` + `src/main.rs` + `src/gui/replay_math.rs`）
+- `moved_deltas` 语义改为**相对上一次上报位置的零阶保持增量**：只有 `max(|Δx|,|Δy|,|Δz|) > 2cm` 才写一帧；静态靶 / 重生后静止靶后续帧完全不占空间。`ReplaySequence::build` 同步改为跨帧 `last_target_deltas` 继承。
+- `UidAllocator` 对 `BotSnapshot.collider_kind` 的 `0/1/2` 全部直接采信：显式 Sphere(0) 即使 `half_height` 与 `radius` 略有偏差，也不再被尺寸推断改判为 Capsule；仅 `collider_kind > 2` 的异常/合成数据走 `infer_collider_kind` 兜底。旧侧车的形状仍由 GUI 按主报告/场景名升级。
+- 1wall `1wall 6targets small` 实机复算：`moved` 38158/40314 → **85/85 条**，侧车 782.8/808.7KB → **169.3/167.8KB**（<180KB）；Tile Frenzy 244–261KB → **92–93KB**。
+- `.perf` 时长对齐：导出帧窗按 `last_t - target_dur_ms` 精确裁齐（删除旧 250ms 头部宽容度）；`build_replay_json_with_target_duration` 对短 80–192ms 的帧窗复制末帧并延长 `dt_ms`（上限 2s），`duration_ms` 与官方时长严格相等且仍等于 `dt` 累加值。
+
+#### 2.9.6 AI Coach `.sce` 形状旁证（`assets/ai_coach_template/{sce_parser.py,ac_brief.py}`）
+- `sce_parser` 新增 `_normalize_bb_shape(MainBBType, R, H)`：`Spherical/Spheroid/Cylindrical/Cuboid`（兼容 `Sphere/Capsule/Box`）→ 统一三态；未知值按 `|H/2 − R| <= max(1.5cm, 6%R)` 兜底 Sphere/Capsule。KovaaK's 实机 `.sce` 的 `Spheroid`（如 `1wall 6targets small`）必须归为 `sphere`。
+- `primary_target` 新增 `collider_shape` / `raw_bb_type`（`sphere/capsule/box` 小写三态）；`ac_brief._build_sce_lines` 的「靶子物理(.sce)」行输出 `碰撞体 盒体 (Box)`。模板经 `include_str!` 随 GUI 安装。
+
+#### 2.9.7 门禁与验证（2026-11-30）
+- `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector`：**零警告**（约 10.8s / 2.1s），主程序 16.48MB。
+- `cargo test`：**`129 passed; 0 failed`**（104 lib + 2 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 5 `synthetic_replay_test`）。
+- 新增测试：Box 四角命中 `(0.95,0.92)` / `r_norm=0.95`、Capsule 侧壁/顶点边界、Aimlabs Box 四角与 Capsule 顶部像素、1wall 六靶重生零阶保持 <180KB 且逐帧解码、官方时长尾部补齐、旧 Tile 侧车自动升级、`1wall` 旧存档保持 Sphere、新版实测 Sphere 不被侧车升级为 Box、多局聚合形状/纵横比、采样层 kind 映射。
+- `py -m py_compile sce_parser.py ac_brief.py` 退出码 0；合成 `.sce` 实测 `MainBBType=Cuboid → collider_shape=box`，简报输出 `碰撞体 盒体 (Box)`。
+- **待人工复核**：真实游戏 `dump-inspector --once` 确认 `CurrentBody(CubeBody)` / `Kind=Box`；真实桌面目视三态热力图与回放。
+
+### 2.10 任务包 J：回合生命周期、混合靶形态与稳健热力图（2026-11-30，分支 `feat/task-j-round-lifecycle`）
+
+> 规格书原文：`task_j_round_lifecycle_mixed_target_geometry_and_robust_heatmap_spec.md`（工作区外，不随仓库分发）。
+> 基线：Task I HEAD `6cc8840`；独立 worktree `<WorkspaceRoot>\Kovaaks Telemetry-task-j`，未触碰主工作树与 Task I 分支。
+
+#### 2.10.1 `.perf` 场景预算 vs `Stats.csv` 实际回合时长
+- `perf_watcher.rs` 新增 `parse_hms_to_sec_of_day` / `parse_duration_seconds`，从 `Stats.csv` 击杀表首行 `Kill #,Timestamp,...` 与各行时间戳求出 `Challenge Start → 最后一次击杀` 的实际墙钟时长；兼容跨午夜与 `Fight Time` 的 `HH:MM:SS.mmm` / 纯秒数两种写法。
+- `OfficialPerfSummary` 追加 `#[serde(default)] csv_wall_duration_sec`、`csv_fight_time_sec`、`scenario_budget_sec`。实测时长 > 5s 且与 `.perf` 偏差 > 5s 时，`duration_sec` 改写为实测墙钟时长，原 `.perf` 值存入 `scenario_budget_sec`。
+- `SessionMeta` 追加 `#[serde(default)] scenario_budget_sec`；GUI 元信息栏在 `scenario_budget_sec > duration_sec + 5` 时显示「72.0s（场景预算 1000s）」。
+- Air Pure 真实 Stats 实测：`duration=72.025`、`budget=1000`、`csv_wall=72.025`、`csv_fight=69.773003`、`fired=6777`、`hit=4000`、`kills=4`、`score=927.976064`。
+
+#### 2.10.2 帧窗按真实回合裁剪（`src/main.rs::trim_frames_to_actual_round`）
+- 首个开火晚于 2.5s 时反向扫描，优先按相机 `[0,0,0]→非零` 或 >100cm 跳变、其次按 >250ms 空靶窗口找赛前断点；末发后 >1.5s 无新增开火则截断尾部；目标官方时长短于当前帧窗时从尾部反推起点。时间戳归零，计数器/生命值保留。0 发局没有首枪可回溯，仍从末尾反向寻找最后一个回合断点，只保留最后一段连续活跃窗口。
+- `save_session_report_json` 在 `analyze_session` 与回放导出前统一使用裁剪帧；Air Pure 旧回放 `duration 134416ms`、赛前 61564ms 的根因即 `.perf` 1000s 预算与未裁剪帧窗。
+- 测试 `test_trim_removes_menu_preview_and_empty_countdown`：63s 菜单 + 2s 空靶 + 72s 正式回合，裁剪后跨度 72s、首帧时间戳 0、保留 R85/H100 胶囊。
+
+#### 2.10.3 胶囊垂直半高与混合靶主形态
+- `resolve_capsule_half_height` 对 `CylBody` 取 `CharBoundingBox` 总半高（含上下球帽），不再被躯干网格半高覆盖；SmoothBot 291.5 保持 291.5、Air Pure R85/H100 保持 100；仅异常 `H<R` 才回退「网格半高 + R」，无网格回退 2R。
+- `analytics/heatmap.rs` 不再平均全部射击的 H/R，而是按 `collider_kind` 取射击数众数，仅平均该众数簇纵横比；胶囊 H/R<1 按 `1+H/R` 自愈。
+- `exporter/ai_coach_schema.rs::infer_primary_geometry_from_frames` 在无逐发事件时，逐帧取与准星夹角 ≤25° 的最近目标按出现帧数取众数；旧胶囊同样自愈。修复 Air Pure 旧 JSON `primary_collider_kind=1`、`primary_target_aspect=0.2` 的渲染路径。
+
+#### 2.10.4 回放几何版本 UID 与时长漂移
+- `UidAllocator` 改按 `(actor_id, collider_kind, radius*10, half_height*10)` 分配 UID：同一 Actor 重生/换靶后几何变化生成新 UID，避免旧帧按新几何绘制；事件/击杀优先按事件帧精确几何取 UID，`uid_of_actor` 仅兜底。
+- 未截断时按末帧原始时间校正末帧 `dt`，消除长局逐帧四舍五入累积漂移（135s@481.7Hz 实测由约 130s 修复至 134990ms）；所有事件 `t_offset_ms` 钳制到 `duration_ms`；`SessionReplayData` 追加 `#[serde(default)] is_truncated_window`，>20,000 帧丢帧时置 true。
+
+#### 2.10.5 旧存档自愈（`src/gui/data.rs`）
+- `resolve_report_target_aspect`：胶囊旧值 0.05..0.50 按 `1+H/R` 还原；缺失按 1.85；Sphere/Box 缺失按 1.0。
+- `repair_legacy_capsule_meta`：只修 `CAPSULE` 且 H/R<0.50 的侧车目标；Air Pure R85/H15 → R85/H100。
+- `trim_legacy_replay_pre_roll`：旧报告时长显著大于侧车时长时，找最后一个相机零→非零关键帧裁剪赛前预览，平移事件与相机关键帧并调整 `session_start_utc_ms`。真实 Air Pure 旧侧车实测：`134416 → 72852ms`、`cam0=(0,[0,0,369])`、`events 33→22`、`max_event=72852`。
+- `tabs/heatmap.rs` 与 `aimlabs_heatmap.rs` 统一用 `resolve_report_target_aspect`，胶囊框不再把 0.2 当半径比例。
+
+#### 2.10.6 Aimlabs 热力图稳健归一化（`src/gui/aimlabs_heatmap.rs`）
+- 弃用 128×128 模糊场绝对峰值归一化；靶内使用 24×24 原始网格非零 cell 的 P98 作为分母（模糊场峰值 2% 防除零），靶外独立使用 P95 × 脱靶率；保留 0.68/0.58 gamma。
+- 3D 表面法线按 `target_aspect` 动态计算胶囊躯干/球帽比例，不再固定 `alpha=0.42/beta=0.58`。
+- Air Pure 单 cell `10237/25889` 极端热点实测：热点仍在左下，其余靶内区域与靶外蓝色光晕均可见。测试 `test_tracking_grid_robust_normalization_keeps_non_peak_visible` 断言靶内可见像素 >1500、靶外 >80。
+- `tabs/heatmap.rs` 新增单格驻留峰提示：`max_cell / in_bounds_samples > 30%` 时在热力图卡片底部显示琥珀色横幅，说明已启用 P98/P95 双层稳健归一化。
+
+#### 2.10.7 门禁与验证（2026-11-30）
+- `cargo test`：**`140 passed; 0 failed`**（113 lib + 4 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 5 `synthetic_replay_test`）。
+- `CARGO_TARGET_DIR=target\gate-release cargo build --release --bin kovaaks-telemetry` / `--bin dump-inspector`：零警告。
+- 真实 Air Pure 主报告/旧侧车/Stats.csv 已本地实测；热力图输出 `%USERPROFILE%\AppData\Local\Temp\air_pure_heatmap_taskj.png` 已目视确认。
+- **待真实桌面复核**：旧 Air Pure 回放裁剪与胶囊形态、新 Air Pure 热力图目视、5 个一级页面 / 历史 8 Tab（含双模回放）。
