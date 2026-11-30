@@ -2418,16 +2418,22 @@ fn render_sensitivity_charts(
             .inner_margin(Margin::symmetric(12.0, 10.0))
             .show(&mut cols[0], |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "综合生物力学损失 L(S) 曲线（越低越稳）",
-                        "Composite Kinematic Loss L(S) (Lower is Better)",
-                    ))
-                    .size(12.5)
-                    .strong()
-                    .color(palette::TEXT_PRIMARY),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "综合生物力学损失 L(S) 曲线（越低越稳）",
+                            "Composite Kinematic Loss L(S) (Lower is Better)",
+                        ))
+                        .size(12.5)
+                        .strong()
+                        .color(palette::TEXT_PRIMARY),
+                    );
+                    crate::gui::glossary::help_marker(
+                        ui,
+                        crate::gui::glossary::texts::SENS_LOSS_CURVE,
+                    );
+                });
                 ui.add_space(4.0);
                 let chart_w = ui.available_width().max(180.0);
                 let (rect, _) = ui.allocate_exact_size(
@@ -2587,6 +2593,10 @@ fn render_sensitivity_charts(
                         .size(12.5)
                         .strong()
                         .color(palette::TEXT_PRIMARY),
+                    );
+                    crate::gui::glossary::help_marker(
+                        ui,
+                        crate::gui::glossary::texts::SENS_CROSSOVER_TREMOR_CURVE,
                     );
                     ui.label(RichText::new(tr(lang, "●过冲%", "●Over%")).size(10.0).color(palette::RED));
                     ui.label(RichText::new(tr(lang, "●欠冲%", "●Under%")).size(10.0).color(palette::SKY));

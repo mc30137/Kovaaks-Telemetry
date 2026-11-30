@@ -16,6 +16,7 @@ pub mod sens_lab;
 pub(crate) mod replay_math;
 pub(crate) mod replay_panel;
 pub mod settings;
+pub(crate) mod storage_panel;
 pub(crate) mod tabs;
 pub(crate) mod theme;
 pub(crate) mod updater;

@@ -75,6 +75,10 @@ pub(crate) mod texts {
     pub const TIME_ON_TARGET_AND_GAIN: &str = "在靶保持率：跟枪过程中准星停留在目标判定框内的时间占比，越高说明锁靶越稳。速度增益 (Gain)：你的准星移速与目标移速的比值，1.0 代表完美同步，<1.0 说明跟枪偏慢滞后，>1.0 说明移速过快超前。";
     /// 最长不脱靶时间 (Max On-Target Streak)
     pub const MAX_ON_TARGET_STREAK: &str = "单次连续把准星牢牢贴在目标上不脱靶的最长持续时间。数值越长，说明你长距离跟枪的持久稳定性与抗变向脱靶能力越强。";
+    /// 综合生物力学损失曲线 L(S)
+    pub const SENS_LOSS_CURVE: &str = "综合生物力学损失 L(S) 由定位过冲/欠冲代价、微调耗时、8–25Hz 生理震颤及跟枪同步误差/折返延迟加权合成。曲线越低代表当前灵敏度下发力越稳；青色二次抛物线谷底与绿色竖带即为拟合甜点区间。";
+    /// 过冲 / 欠冲拐点 & 8-25Hz 震颤曲线
+    pub const SENS_CROSSOVER_TREMOR_CURVE: &str = "横轴为物理灵敏度（cm/360°）。红线（过冲%）越高说明偏快刹不住，蓝线（欠冲%）越高说明偏慢拉不到位，红蓝交点附近通常是控枪平衡拐点；琥珀线（8–25Hz 震颤×200）反映手部高频发抖强度，过高说明灵敏度过快或抓握过于紧绷。";
 }
 
 /// 将 Rating 页张力信号 `key` 映射到 v9 定稿文案。
@@ -129,6 +133,8 @@ mod tests {
             texts::POLAR_8WAY,
             texts::TIME_ON_TARGET_AND_GAIN,
             texts::MAX_ON_TARGET_STREAK,
+            texts::SENS_LOSS_CURVE,
+            texts::SENS_CROSSOVER_TREMOR_CURVE,
         ];
         for t in all {
             assert!(!t.trim().is_empty());

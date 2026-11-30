@@ -568,9 +568,9 @@ fn save_session_report_json(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // Group by date folder (UTC date from epoch)
-    let days = now_epoch / 86400;
-    let date_folder = format_epoch_date(days);
+    // 按本机系统时区自然日归档到 `sessions/YYYY-MM-DD/`
+    let date_folder =
+        kovaaks_telemetry::gui::data::format_epoch_ms_date_local(now_epoch.saturating_mul(1000));
     let dir = sessions_dir.join(date_folder);
     let _ = fs::create_dir_all(&dir);
 
@@ -640,21 +640,6 @@ fn resolve_active_sessions_dir(
         }
     }
     data_root.join("output").join("sessions")
-}
-
-fn format_epoch_date(days_since_1970: u64) -> String {
-    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
-    let z = days_since_1970 as i64 + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{:04}-{:02}-{:02}", year, m, d)
 }
 
 /// 对账诊断日志（任务包 A / 瓶颈 1）：追加写入 output/telemetry_reconcile.log。

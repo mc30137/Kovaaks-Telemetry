@@ -379,6 +379,40 @@ pub fn select_preferred_release_asset(
     None
 }
 
+/// 校验持久化保存的 `installed_release_tag` 是否与当前运行的 `.exe` 文件大小一致。
+///
+/// 防止用户手动替换或重新编译新版 `.exe` 后，配置中残留的旧版 `installed_release_tag` 误覆盖展示或升级判定。
+pub fn valid_installed_release_tag<'a>(
+    installed_tag: &'a str,
+    installed_exe_size: u64,
+    local_exe_size: Option<u64>,
+) -> Option<&'a str> {
+    let trimmed = installed_tag.trim();
+    if !trimmed.is_empty()
+        && installed_exe_size > 0
+        && local_exe_size == Some(installed_exe_size)
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// 获取当前进程用于前端展示的有效版本号（仅在 `.exe` 字节数精确匹配时采信 `installed_release_tag`，否则回退编译期版本号）
+pub fn effective_local_version_tag(settings: &AppSettings) -> String {
+    let local_exe_size = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.len());
+    valid_installed_release_tag(
+        &settings.installed_release_tag,
+        settings.installed_exe_size,
+        local_exe_size,
+    )
+    .map(str::to_string)
+    .unwrap_or_else(current_pkg_version_tag)
+}
+
 /// 计算有效本地版本标签与更新状态（纯逻辑，便于单元测试覆盖所有分支）
 pub fn evaluate_release_status(
     pkg_tag: &str,
@@ -391,15 +425,13 @@ pub fn evaluate_release_status(
     asset_size_bytes: Option<u64>,
     remote_exe_size: Option<u64>,
 ) -> UpdateStatus {
-    let trimmed_inst = installed_tag.trim();
-    let effective_local = if !trimmed_inst.is_empty()
-        && installed_exe_size > 0
-        && local_exe_size == Some(installed_exe_size)
-    {
-        trimmed_inst.to_string()
-    } else {
-        pkg_tag.to_string()
-    };
+    let effective_local = valid_installed_release_tag(
+        installed_tag,
+        installed_exe_size,
+        local_exe_size,
+    )
+    .map(str::to_string)
+    .unwrap_or_else(|| pkg_tag.to_string());
 
     if remote_tag.eq_ignore_ascii_case(&effective_local) {
         return UpdateStatus::UpToDate {
@@ -1082,5 +1114,24 @@ mod tests {
         let b64 = encode_powershell_utf16le_base64(&script);
         assert!(!b64.is_empty());
         assert_eq!(b64.len() % 4, 0);
+    }
+
+    #[test]
+    fn test_valid_installed_release_tag_checks_exe_size() {
+        // 1. 当前 exe 字节数与记录不一致（手动替换或重新编译新版）-> 拒绝旧标签残留
+        assert_eq!(
+            valid_installed_release_tag("v1.2.1", 17_000_000, Some(18_322_616)),
+            None
+        );
+        // 2. 记录的 installed_exe_size 为 0 -> 拒绝采信
+        assert_eq!(
+            valid_installed_release_tag("v1.2.1", 0, Some(18_322_616)),
+            None
+        );
+        // 3. 当前 exe 字节数精确匹配 -> 采信已安装 Release 标签
+        assert_eq!(
+            valid_installed_release_tag(" v1.2.4 ", 18_322_616, Some(18_322_616)),
+            Some("v1.2.4")
+        );
     }
 }

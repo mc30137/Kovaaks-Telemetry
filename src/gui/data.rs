@@ -814,13 +814,14 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146097 + (doe as i64) - 719468
 }
 
-/// 将 Unix 毫秒时间戳格式化为统一短日期时间标签 `"YYYY-MM-DD HH:MM"`（UTC）
-pub fn format_epoch_ms_short_utc(epoch_ms: u64) -> String {
+/// 将 Unix 毫秒时间戳拆解为 UTC `(year, month, day, hour, minute, second)`。
+fn epoch_ms_to_utc_ymd_hms(epoch_ms: u64) -> (i64, u32, u32, u32, u32, u32) {
     let secs = epoch_ms / 1000;
     let days = secs / 86400;
     let rem = secs % 86400;
-    let hour = rem / 3600;
-    let minute = (rem % 3600) / 60;
+    let hour = (rem / 3600) as u32;
+    let minute = ((rem % 3600) / 60) as u32;
+    let second = (rem % 60) as u32;
 
     let z = days as i64 + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -829,10 +830,103 @@ pub fn format_epoch_ms_short_utc(epoch_ms: u64) -> String {
     let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d, hour, minute, second)
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinSystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn SystemTimeToTzSpecificLocalTime(
+        lp_time_zone_information: *const core::ffi::c_void,
+        lp_universal_time: *const WinSystemTime,
+        lp_local_time: *mut WinSystemTime,
+    ) -> i32;
+    #[cfg(test)]
+    fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+}
+
+/// 将 Unix 毫秒时间戳转换为当前操作系统本地时区的 `(year, month, day, hour, minute, second)`。
+///
+/// Windows 平台调用 `SystemTimeToTzSpecificLocalTime` 精确应用本机系统时区与历史夏令时规则；
+/// 非 Windows 或越界年份回退为 UTC 拆解值。
+pub fn epoch_ms_to_local_ymd_hms(epoch_ms: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let utc = epoch_ms_to_utc_ymd_hms(epoch_ms);
+    #[cfg(windows)]
+    {
+        if (1601..=30827).contains(&utc.0) {
+            let utc_st = WinSystemTime {
+                year: utc.0 as u16,
+                month: utc.1 as u16,
+                day_of_week: 0,
+                day: utc.2 as u16,
+                hour: utc.3 as u16,
+                minute: utc.4 as u16,
+                second: utc.5 as u16,
+                milliseconds: (epoch_ms % 1000) as u16,
+            };
+            let mut local_st = WinSystemTime::default();
+            // SAFETY: 传入只读与可写栈上结构体指针，第一参数为空指针表示使用当前系统时区。
+            let ok = unsafe {
+                SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut local_st)
+            };
+            if ok != 0 {
+                return (
+                    local_st.year as i64,
+                    local_st.month as u32,
+                    local_st.day as u32,
+                    local_st.hour as u32,
+                    local_st.minute as u32,
+                    local_st.second as u32,
+                );
+            }
+        }
+    }
+    utc
+}
+
+/// 将 Unix 毫秒时间戳格式化为统一短日期时间标签 `"YYYY-MM-DD HH:MM"`（UTC）
+pub fn format_epoch_ms_short_utc(epoch_ms: u64) -> String {
+    let (year, m, d, hour, minute, _) = epoch_ms_to_utc_ymd_hms(epoch_ms);
     format!("{:04}-{:02}-{:02} {:02}:{:02}", year, m, d, hour, minute)
+}
+
+/// 将 Unix 毫秒时间戳格式化为本机系统时区短日期时间标签 `"YYYY-MM-DD HH:MM"`
+pub fn format_epoch_ms_short_local(epoch_ms: u64) -> String {
+    let (year, m, d, hour, minute, _) = epoch_ms_to_local_ymd_hms(epoch_ms);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", year, m, d, hour, minute)
+}
+
+/// 将 Unix 毫秒时间戳格式化为本机系统时区日期键 `"YYYY-MM-DD"`
+pub fn format_epoch_ms_date_local(epoch_ms: u64) -> String {
+    let (year, m, d, _, _, _) = epoch_ms_to_local_ymd_hms(epoch_ms);
+    format!("{:04}-{:02}-{:02}", year, m, d)
+}
+
+/// 获取当前系统本地日期 `(year, month, day)`
+pub(crate) fn today_local_ymd() -> (i64, u32, u32) {
+    let now_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let (y, m, d, _, _, _) = epoch_ms_to_local_ymd_hms(now_ms);
+    (y, m, d)
 }
 
 fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
@@ -870,7 +964,7 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
     let epoch_ms = parse_timestamp_utc_to_epoch_ms(&hdr.session_meta.timestamp_utc)
         .unwrap_or_else(|| modified_epoch_secs.saturating_mul(1000));
     let date_label = if epoch_ms > 0 {
-        format_epoch_ms_short_utc(epoch_ms)
+        format_epoch_ms_short_local(epoch_ms)
     } else {
         format_timestamp_short(&hdr.session_meta.timestamp_utc)
     };
@@ -1067,9 +1161,9 @@ pub(crate) fn matches_session_filters(
 }
 
 pub(crate) fn format_timestamp_short(ts: &str) -> String {
-    // 兼容旧毫秒数字串 ("1795372990000") 与新 ISO-8601 ("2026-11-22T18:43:10Z")，统一输出 "YYYY-MM-DD HH:MM"
+    // 兼容旧毫秒数字串 ("1795372990000") 与新 ISO-8601 ("2026-11-22T18:43:10Z")，统一按本机系统时区输出 "YYYY-MM-DD HH:MM"
     if let Some(ms) = parse_timestamp_utc_to_epoch_ms(ts) {
-        return format_epoch_ms_short_utc(ms);
+        return format_epoch_ms_short_local(ms);
     }
     let cleaned = ts.replace('T', " ");
     cleaned.chars().take(16).collect()
@@ -1805,7 +1899,7 @@ pub(crate) fn aggregate_same_scenario_reports(
     let mut date_end = String::new();
     for r in &reports {
         if let Some(ms) = parse_timestamp_utc_to_epoch_ms(&r.session_meta.timestamp_utc) {
-            let day = extract_date_day(&format_epoch_ms_short_utc(ms));
+            let day = format_epoch_ms_date_local(ms);
             if ms <= min_epoch {
                 min_epoch = ms;
                 date_start = day.clone();
@@ -2857,5 +2951,39 @@ mod tests {
         let resolved = resolve_max_on_target_streak_ms(&rep, Some(&seq))
             .expect("回放兜底应还原最长连续在靶时长");
         assert!((resolved - 48.0).abs() < 1e-3, "期望 48ms，实际 {}", resolved);
+    }
+
+    #[test]
+    fn test_local_time_formatting_matches_system_clock() {
+        let ts = "2026-11-30T14:35:14Z";
+        let ms = parse_timestamp_utc_to_epoch_ms(ts).expect("应解析 ISO-8601 UTC");
+        assert_eq!(format_timestamp_short(ts), format_epoch_ms_short_local(ms));
+        assert_eq!(
+            extract_date_day(&format_epoch_ms_short_local(ms)),
+            format_epoch_ms_date_local(ms)
+        );
+
+        #[cfg(windows)]
+        {
+            let now_ms = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let mut st = WinSystemTime::default();
+            // SAFETY: 传入栈上可写结构体指针读取系统本地时钟。
+            unsafe { GetLocalTime(&mut st) };
+            let os_local = format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                st.year, st.month, st.day, st.hour, st.minute
+            );
+            let ours = format_epoch_ms_short_local(now_ms);
+            // 允许分钟进位临界点 ±60s 差值
+            let ours_next = format_epoch_ms_short_local(now_ms + 60_000);
+            let ours_prev = format_epoch_ms_short_local(now_ms.saturating_sub(60_000));
+            assert!(
+                ours == os_local || ours_next == os_local || ours_prev == os_local,
+                "本机时区转换 {ours} 应与 Windows GetLocalTime ({os_local}) 一致"
+            );
+        }
     }
 }
