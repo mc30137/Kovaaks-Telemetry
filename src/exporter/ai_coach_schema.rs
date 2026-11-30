@@ -240,6 +240,59 @@ fn compute_opening_baseline(
     OpeningBaseline { fired, hit }
 }
 
+/// 无逐发事件（光束跟枪 / 0 发局）时，按「准星最近、且在 25° 视锥内」的主目标统计形状。
+///
+/// 混合靶场景（如 Air Pure 同时有 Box / Sphere / Capsule）不能拿全场首个 Bot 当主形态；
+/// 这里逐帧选与视线夹角最小的靶标，再按出现帧数取众数，纵横比只统计该众数簇。
+fn infer_primary_geometry_from_frames(frames: &[WorldFrameSnapshot]) -> Option<(u8, f32)> {
+    let mut counts = [0_usize; 3];
+    let mut aspect_sums = [0.0_f64; 3];
+    let mut first_bot: Option<(u8, f32)> = None;
+
+    for frame in frames {
+        let bots = crate::math::projection_3d::active_bots(frame);
+        let mut primary: Option<(&crate::types::BotSnapshot, f64)> = None;
+        for bot in bots {
+            if first_bot.is_none() {
+                let r = bot.radius.max(0.5);
+                let h = bot.half_height.max(0.5);
+                first_bot = Some((bot.collider_kind.min(2), (h / r).clamp(0.2, 5.0)));
+            }
+            let angle = crate::math::projection_3d::sightline_angle_deg(
+                frame.cam_pos,
+                frame.cam_rot,
+                bot.pos,
+            );
+            if angle <= 25.0 && primary.map(|(_, best)| angle < best).unwrap_or(true) {
+                primary = Some((bot, angle));
+            }
+        }
+        if let Some((bot, _)) = primary {
+            let k = (bot.collider_kind as usize).min(2);
+            counts[k] += 1;
+            let r = bot.radius.max(0.5) as f64;
+            let h = bot.half_height.max(0.5) as f64;
+            aspect_sums[k] += (h / r).clamp(0.2, 5.0);
+        }
+    }
+
+    let dominant = if counts[2] >= counts[1] && counts[2] > counts[0] {
+        2
+    } else if counts[1] > counts[0] {
+        1
+    } else {
+        0
+    };
+    if counts[dominant] > 0 {
+        Some((
+            dominant as u8,
+            (aspect_sums[dominant] / counts[dominant] as f64) as f32,
+        ))
+    } else {
+        first_bot
+    }
+}
+
 /// KovaaK's 瞄准遥测纯算法解算层总入口
 pub fn analyze_session(
     frames: &[WorldFrameSnapshot],
@@ -308,22 +361,20 @@ pub fn analyze_session(
         accuracy_heatmap.coordinate_system = "view_aligned_target_plane_normalized_uv".to_string();
     }
 
-    // 无逐发事件（光束跟枪 / 0 发局）时，从帧窗首个存活 Bot 回填主目标形态，
-    // 保证回放/热力图 UI 在光束会话里也能按真实几何绘制。
-    if accuracy_heatmap.primary_target_aspect <= 0.01 {
-        if let Some(first_bot) = frames
-            .iter()
-            .flat_map(|f| crate::math::projection_3d::active_bots(f).iter())
-            .next()
-        {
-            let r = first_bot.radius.max(0.5);
-            let h = if first_bot.half_height > 0.5 {
-                first_bot.half_height
+    // 无逐发事件（光束跟枪 / 0 发局）时，从帧窗主目标回填形状；若旧数据是
+    // `CylBody H < R` 被压成球，则按 `1 + H/R` 自愈为真实胶囊比例，避免 UI 继续画成球。
+    let needs_geometry_fill = accuracy_heatmap.primary_target_aspect <= 0.01
+        || accuracy_heatmap.primary_collider_kind > 2
+        || (accuracy_heatmap.primary_collider_kind == 1
+            && accuracy_heatmap.primary_target_aspect < 1.0);
+    if needs_geometry_fill {
+        if let Some((kind, aspect)) = infer_primary_geometry_from_frames(frames) {
+            accuracy_heatmap.primary_collider_kind = kind;
+            accuracy_heatmap.primary_target_aspect = if kind == 1 && aspect < 1.0 {
+                (1.0 + aspect).clamp(1.0, 5.0)
             } else {
-                r
+                aspect.clamp(0.2, 5.0)
             };
-            accuracy_heatmap.primary_collider_kind = first_bot.collider_kind;
-            accuracy_heatmap.primary_target_aspect = (h / r).clamp(0.2, 5.0);
         }
     }
 
@@ -437,6 +488,7 @@ pub fn analyze_session(
             } else {
                 duration_sec_telemetry
             },
+            scenario_budget_sec: p.scenario_budget_sec,
             sampling_rate_hz,
             raw_input_rate_hz,
             fov_horizontal,
@@ -465,6 +517,7 @@ pub fn analyze_session(
             scenario_hash: String::new(),
             timestamp_utc: String::new(),
             duration_sec: duration_sec_telemetry,
+            scenario_budget_sec: 0.0,
             sampling_rate_hz,
             raw_input_rate_hz,
             fov_horizontal,
@@ -627,6 +680,7 @@ mod tests {
             official_shots_hit: 120,
             official_kills: 0,
             official_score: 120.0,
+            ..Default::default()
         };
 
         let report = analyze_session(&frames, Some(&perf));
@@ -721,6 +775,7 @@ mod tests {
             official_shots_hit: 1200,
             official_kills: 0,
             official_score: 1200.0,
+            ..Default::default()
         };
 
         let report = analyze_session(&frames, Some(&perf));
@@ -843,6 +898,7 @@ mod tests {
             official_shots_hit: 233,
             official_kills: 0,
             official_score: 0.0,
+            ..Default::default()
         };
 
         let report = analyze_session(&frames, Some(&perf));
@@ -913,6 +969,7 @@ mod tests {
             official_shots_hit: 354,
             official_kills: 1,
             official_score: 0.0,
+            ..Default::default()
         };
 
         let report = analyze_session(&frames, Some(&perf));
@@ -1126,6 +1183,7 @@ mod tests {
             official_shots_hit: 280,
             official_kills: 0,
             official_score: 2800.0,
+            ..Default::default()
         };
 
         let report = analyze_session(&frames, Some(&perf));
@@ -1198,6 +1256,7 @@ mod tests {
             official_shots_hit: 294,
             official_kills: 0,
             official_score: 2940.0,
+            ..Default::default()
         };
 
         let report = analyze_session(&frames, Some(&perf));
@@ -1241,6 +1300,7 @@ mod tests {
             official_shots_hit: 200,
             official_kills: 0,
             official_score: 2000.0,
+            ..Default::default()
         };
 
         let report = analyze_session(&frames, Some(&perf));
@@ -1283,6 +1343,7 @@ mod tests {
             official_shots_hit: 180,
             official_kills: 0,
             official_score: 1800.0,
+            ..Default::default()
         };
 
         let report = analyze_session(&frames, Some(&perf));
@@ -1338,6 +1399,7 @@ mod tests {
             official_shots_hit: 15,
             official_kills: 0,
             official_score: 0.0,
+            ..Default::default()
         };
 
         let report = analyze_session(&frames, Some(&perf));
@@ -1409,6 +1471,7 @@ mod tests {
             official_shots_hit: 4,
             official_kills: 0,
             official_score: 400.0,
+            ..Default::default()
         };
 
         let report = analyze_session(&frames, Some(&perf));

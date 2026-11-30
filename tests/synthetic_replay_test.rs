@@ -165,6 +165,7 @@ fn test_flick_15deg_overshoot_2deg() {
         official_shots_hit: 1,
         official_kills: 1,
         official_score: 100.0,
+        ..Default::default()
     };
 
     let report = analyze_session(&frames, Some(&perf));

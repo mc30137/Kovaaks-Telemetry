@@ -12,7 +12,7 @@ use eframe::egui::{self, Color32};
 
 use crate::gui::data::{
     is_backfill_coordinate_system, is_beam_tick_session, is_continuous_beam_tracking,
-    resolve_report_collider_kind,
+    resolve_report_collider_kind, resolve_report_target_aspect,
 };
 use crate::gui::tabs::ShotFilter;
 use crate::gui::theme::palette;
@@ -94,8 +94,17 @@ pub(crate) fn shape_normalized_r(u: f32, v: f32, radius_cm: f32, half_height_cm:
 }
 
 /// 计算 3D 靶体表面在归一化坐标 `(u, v)` 处的单位法线 `(nx, ny, nz)`（Blinn-Phong 珠光着色）。
+///
+/// `target_aspect` 为胶囊的 `H/R`：圆柱躯干占归一化半高的 `alpha = 1 - 1/aspect`，
+/// 球帽占 `beta = 1/aspect`。这样 Air Pure 的 R85/H100（aspect≈1.18）会渲染成
+/// 近球形短胶囊，而不是与几何无关的固定 alpha=0.42 长柱。
 #[inline]
-fn surface_normal_3d(u: f32, v: f32, collider_kind: u8) -> (f32, f32, f32) {
+fn surface_normal_3d(
+    u: f32,
+    v: f32,
+    collider_kind: u8,
+    target_aspect: f32,
+) -> (f32, f32, f32) {
     match collider_kind {
         replay_collider_kind::BOX => {
             // 3D 倒角方块瓷砖：中心平坦微凸区 + 外圈 0.78..1.0 的倒角斜面。
@@ -110,8 +119,8 @@ fn surface_normal_3d(u: f32, v: f32, collider_kind: u8) -> (f32, f32, f32) {
         }
         replay_collider_kind::CAPSULE => {
             // 3D 竖直胶囊柱面：水平方向圆柱法线，上下两端平滑过渡到半球帽法线。
-            let alpha = 0.42_f32;
-            let beta = 0.58_f32;
+            let beta = (1.0 / target_aspect.max(1.0)).clamp(0.05, 1.0);
+            let alpha = 1.0 - beta;
             let nx = u.clamp(-1.0, 1.0);
             let ny = if v.abs() <= alpha {
                 v * 0.15
@@ -362,7 +371,12 @@ fn populate_from_density_grid(
     // 2. 两步可分离高斯模糊（sigma = 3.25 @ 128px 等价于 6.5 @ 256px）
     let (blurred, _) = separable_gaussian_blur(&raw, FIELD_SIZE, 3.25);
 
-    // 3. 分别计算球内峰值与全局峰值，并写入 in_field / out_field
+    // 3. 稳健归一化：不能直接用 128×128 场的绝对峰值。
+    // Air Pure 这种长局里单个 24×24 单元格可能占到全部样本的 39.5%（10237/25889），
+    // 用 max_in 归一化会把其余靶内样本压成接近透明。改用 24×24 原始网格的
+    // 「靶内非零 cell P98」作靶内分母，靶外独立取 P95 并乘脱靶率，避免热点吃掉全部动态范围。
+    let mut in_cells: Vec<f32> = Vec::new();
+    let mut out_cells: Vec<f32> = Vec::new();
     let mut max_in = 0.0_f32;
     let mut max_all = 0.0_f32;
     for py in 0..FIELD_SIZE {
@@ -378,9 +392,47 @@ fn populate_from_density_grid(
             }
         }
     }
+    for r in 0..gs {
+        for c in 0..gs {
+            let count = grid.cells[r * gs + c] as f32;
+            if count <= 0.0 {
+                continue;
+            }
+            let u = (c as f32 + 0.5) / gs as f32 * 2.0 * grid.extent_r - grid.extent_r;
+            let v = grid.extent_r - (r as f32 + 0.5) / gs as f32 * 2.0 * grid.extent_r;
+            let r_shape = shape_normalized_r(u, v, radius_cm, half_height_cm, collider_kind);
+            if r_shape <= 1.03 {
+                in_cells.push(count);
+            } else if r_shape > 0.94 {
+                out_cells.push(count);
+            }
+        }
+    }
+    let percentile = |values: &mut [f32], q: f32| -> f32 {
+        if values.is_empty() {
+            return 0.0;
+        }
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let idx = (((values.len() - 1) as f32) * q.clamp(0.0, 1.0)).round() as usize;
+        values[idx]
+    };
+    let p98_in = percentile(&mut in_cells, 0.98);
+    let p95_out = percentile(&mut out_cells, 0.95);
+    let miss_share = if grid.total_samples > 0 {
+        ((grid.total_samples.saturating_sub(grid.in_bounds_samples)) as f32
+            / grid.total_samples as f32)
+            .clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+    // 少量样本或 P98 为 0 时用模糊场峰值的 2% 兜底，避免除零。
+    let denom_in = p98_in.max(max_in * 0.02).max(1.0);
+    let denom_out = if p95_out > 0.0 {
+        (p95_out * miss_share).max(1.0)
+    } else {
+        (max_all * 0.90).max(1.0)
+    };
 
-    let denom_in = (max_in * 0.92).max(1e-5);
-    let denom_all = max_all.max(1e-5);
     for py in 0..FIELD_SIZE {
         for px in 0..FIELD_SIZE {
             let idx = py * FIELD_SIZE + px;
@@ -394,7 +446,7 @@ fn populate_from_density_grid(
             if r_shape > 0.94 {
                 let edge_fade =
                     smoothstep(AIMLABS_EXTENT_R - 0.05, AIMLABS_EXTENT_R - 0.50, r_euclid);
-                out_field[idx] = (val / denom_all).clamp(0.0, 1.0).powf(0.58) * 0.85 * edge_fade;
+                out_field[idx] = (val / denom_out).clamp(0.0, 1.0).powf(0.58) * 0.85 * edge_fade;
             }
         }
     }
@@ -614,7 +666,8 @@ fn shade_aimlabs_target_image(
             // 2. 3D 珠光几何体（Sphere / Capsule / Beveled Box）与霓虹热力层合成
             let target_alpha = smoothstep(1.0 + aa, 1.0 - aa, r_shape);
             let final_rgb = if target_alpha > 0.0 {
-                let (nx, ny, nz) = surface_normal_3d(u, v, collider_kind);
+                let target_aspect = (half_height_cm / radius_cm.max(0.5)).max(1.0);
+                let (nx, ny, nz) = surface_normal_3d(u, v, collider_kind, target_aspect);
                 let ndotl = (nx * lx + ny * ly + nz * lz).clamp(0.0, 1.0);
                 let shade = 0.42 + 0.58 * ndotl.powf(0.80);
                 let ndoth = (nx * hx + ny * hy + nz * hz).clamp(0.0, 1.0);
@@ -664,14 +717,9 @@ pub(crate) fn build_aimlabs_heatmap_image(
     let mut in_field = vec![0.0_f32; len];
     let mut out_field = vec![0.0_f32; len];
     let collider_kind = resolve_report_collider_kind(report);
-    let aspect = if report.accuracy_heatmap.primary_target_aspect > 0.01 {
-        report.accuracy_heatmap.primary_target_aspect.clamp(0.2, 5.0)
-    } else if collider_kind == replay_collider_kind::CAPSULE {
-        // 旧存档缺纵横比时给胶囊一个典型 1.6 比例，避免退化成圆球。
-        1.6_f32
-    } else {
-        1.0
-    };
+    // 旧 Air Pure（R85/H15 被写成 0.176）在这里按 1+H/R 自愈为 1.176，
+    // 不再把薄饼靶强制当球。
+    let aspect = resolve_report_target_aspect(report).clamp(0.2, 5.0);
     let (radius_cm, half_height_cm) = (1.0_f32, aspect);
 
     if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
@@ -886,6 +934,44 @@ mod tests {
         assert!(
             (shape_normalized_r(0.0, 1.0, 50.0, 150.0, replay_collider_kind::CAPSULE) - 1.0).abs()
                 < 1e-4
+        );
+    }
+
+    #[test]
+    fn test_tracking_grid_robust_normalization_keeps_non_peak_visible() {
+        use crate::types::TrackingHeatmapGrid;
+        // 模拟 Air Pure：24×24 网格里 575 个 cell 各 22 样本，单个热点 10237 样本（39.5%）。
+        let gs = 24_u16;
+        let mut cells = vec![22_u32; gs as usize * gs as usize];
+        cells[14 * gs as usize + 9] = 10_237;
+        let grid = TrackingHeatmapGrid {
+            grid_size: gs,
+            extent_r: 2.5,
+            total_samples: 50_930,
+            in_bounds_samples: 25_889,
+            cells,
+        };
+        let len = FIELD_SIZE * FIELD_SIZE;
+        let mut in_field = vec![0.0_f32; len];
+        let mut out_field = vec![0.0_f32; len];
+        populate_from_density_grid(
+            &grid,
+            replay_collider_kind::CAPSULE,
+            1.0,
+            1.2,
+            &mut in_field,
+            &mut out_field,
+        );
+
+        let in_visible = in_field.iter().filter(|v| **v > 0.10).count();
+        let out_visible = out_field.iter().filter(|v| **v > 0.04).count();
+        assert!(
+            in_visible > 1500,
+            "靶内非峰值区域不应被单个 10237 热点压成透明，可见像素仅 {in_visible}"
+        );
+        assert!(
+            out_visible > 80,
+            "靶外脱靶场应独立归一化后仍然可见，可见像素仅 {out_visible}"
         );
     }
 

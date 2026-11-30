@@ -105,23 +105,35 @@ pub fn infer_collider_kind(radius_cm: f32, half_height_cm: f32) -> u8 {
     }
 }
 
+/// 目标几何版本键：Actor 复用/重生后若形状或尺寸发生变化，必须分配新的 UID，
+/// 否则旧帧仍会按新几何绘制，回放中的靶体尺寸/形状会“穿越”。
+type TargetGeomKey = (u64, u8, i32, i32);
+
+#[inline]
+fn target_geom_key(bot: &BotSnapshot, collider_kind: u8) -> TargetGeomKey {
+    (
+        bot.actor_id,
+        collider_kind,
+        (bot.radius.max(0.5) * 10.0).round() as i32,
+        (bot.half_height.max(0.5) * 10.0).round() as i32,
+    )
+}
+
 /// 目标 UID 分配器：把 UE4 Actor 指针（u64）映射为稳定的 u16 序号，并维护几何字典。
 ///
 /// UID 从 1 起（0 保留为「无主目标」）。
 #[derive(Default)]
 struct UidAllocator {
-    by_actor: HashMap<u64, u16>,
+    /// 几何版本 → UID：同一 Actor 换形状/尺寸后会生成新版本，避免旧帧被新几何覆盖。
+    by_geometry: HashMap<TargetGeomKey, u16>,
+    /// Actor → 最近一次几何版本 UID，供无法回溯帧的兜底路径使用。
+    last_by_actor: HashMap<u64, u16>,
     catalog: Vec<ReplayTargetMeta>,
 }
 
 impl UidAllocator {
     /// 登记（或复用）一个目标，返回其 UID。
     fn uid_for(&mut self, bot: &BotSnapshot) -> u16 {
-        if let Some(&uid) = self.by_actor.get(&bot.actor_id) {
-            return uid;
-        }
-        let uid = (self.catalog.len() + 1) as u16;
-        self.by_actor.insert(bot.actor_id, uid);
         let collider_kind = if bot.collider_kind <= replay_collider_kind::BOX {
             // 0 Sphere / 1 Capsule / 2 Box 都是采样层写入的显式契约值；
             // 不能再因 half_height 与 radius 略有偏差，把显式 Sphere 改判为 Capsule。
@@ -130,6 +142,14 @@ impl UidAllocator {
             // 仅异常/合成数据才会落到这里，按尺寸兜底。
             infer_collider_kind(bot.radius, bot.half_height)
         };
+        let key = target_geom_key(bot, collider_kind);
+        if let Some(&uid) = self.by_geometry.get(&key) {
+            self.last_by_actor.insert(bot.actor_id, uid);
+            return uid;
+        }
+        let uid = (self.catalog.len() + 1) as u16;
+        self.by_geometry.insert(key, uid);
+        self.last_by_actor.insert(bot.actor_id, uid);
         self.catalog.push(ReplayTargetMeta {
             target_uid: uid,
             collider_kind,
@@ -146,7 +166,20 @@ impl UidAllocator {
 
     /// 查询已登记目标的 UID（未登记返回 `None`）。
     fn uid_of_actor(&self, actor_id: u64) -> Option<u16> {
-        self.by_actor.get(&actor_id).copied()
+        self.last_by_actor.get(&actor_id).copied()
+    }
+
+    /// 查询某帧 Bot 精确几何版本对应的 UID（优先于 `uid_of_actor` 的最终版本）。
+    fn uid_of_bot(&self, bot: &BotSnapshot) -> Option<u16> {
+        let kind = if bot.collider_kind <= replay_collider_kind::BOX {
+            bot.collider_kind
+        } else {
+            infer_collider_kind(bot.radius, bot.half_height)
+        };
+        self.by_geometry
+            .get(&target_geom_key(bot, kind))
+            .copied()
+            .or_else(|| self.uid_of_actor(bot.actor_id))
     }
 
     /// 按 UID 取几何元数据（用于事件偏移换算）。
@@ -189,6 +222,7 @@ pub fn build_session_replay(
     let mut last_cam: Option<[i32; 3]> = None;
     let mut last_alive: Vec<u16> = Vec::new();
     let mut last_record_t: Option<f64> = None;
+    let mut truncated_window = false;
     // 每个 target_uid 上一次写入 moved_deltas 的相对 anchor 偏移，实现零阶保持（Zero-Order Hold）。
     let mut last_reported_delta: HashMap<u16, [i16; 3]> = HashMap::new();
 
@@ -289,6 +323,7 @@ pub fn build_session_replay(
         ));
         if out_frames.len() > MAX_REPLAY_FRAMES {
             out_frames.pop_front();
+            truncated_window = true;
         }
     }
 
@@ -296,14 +331,31 @@ pub fn build_session_replay(
         return None;
     }
 
-    // 时长必须等于 `dt_ms` 的累加值：GUI 播放头按此钳制并在帧序列上二分，
-    // 若另取原始末帧时间，125 Hz 抽取丢掉的尾部 0–7 ms 会让时间轴与帧序列错位。
-    let duration_ms: u32 = out_frames.iter().map(|f| f.dt_ms() as u32).sum();
+    // 时长必须等于 `dt_ms` 的累加值：GUI 播放头按此钳制并在帧序列上二分。
+    // 125 Hz 抽取时每帧 dt 都独立四舍五入，长局会累积误差（Air Pure 135s 曾偏 0.749s）；
+    // 未截断时用最后帧原始时间校正末帧 dt，一次消除累计误差。
+    let mut duration_ms: u32 = out_frames.iter().map(|f| f.dt_ms() as u32).sum();
+    if !truncated_window {
+        if let (Some(expected), Some(last)) = (last_record_t, out_frames.back_mut()) {
+            let expected = expected.max(0.0).round() as i64;
+            let diff = expected - duration_ms as i64;
+            if diff != 0 {
+                let adjusted = (last.0 as i64 + diff).clamp(0, u16::MAX as i64) as u16;
+                last.0 = adjusted;
+                duration_ms = out_frames.iter().map(|f| f.dt_ms() as u32).sum();
+            }
+        }
+    }
     if duration_ms == 0 {
         return None;
     }
 
-    let events = build_combat_events(frames, &alloc, is_beam_tracking_session);
+    let mut events = build_combat_events(frames, &alloc, is_beam_tracking_session);
+    // 事件时间轴不得超过回放时长；超尾事件（旧版 0.749s 漂移）钳到末帧，
+    // 否则 GUI 时间轴标记会画到轨道外。
+    for e in &mut events {
+        e.t_offset_ms = e.t_offset_ms.min(duration_ms);
+    }
 
     let cam_origin_cm = cam_keys
         .first()
@@ -321,6 +373,7 @@ pub fn build_session_replay(
         target_catalog: alloc.catalog,
         frames: out_frames.into_iter().collect(),
         events,
+        is_truncated_window: truncated_window,
     })
 }
 
@@ -341,7 +394,13 @@ fn build_combat_events(
 
     let mut events: Vec<ReplayCombatEvent> = Vec::with_capacity(shots.len().min(MAX_REPLAY_EVENTS));
     for shot in &shots {
-        let Some(uid) = alloc.uid_of_actor(shot.projection.actor_id) else {
+        let shot_bot = crate::math::projection_3d::active_bots(&frames[shot.frame_idx])
+            .iter()
+            .find(|b| b.actor_id == shot.projection.actor_id);
+        let Some(uid) = shot_bot
+            .and_then(|b| alloc.uid_of_bot(b))
+            .or_else(|| alloc.uid_of_actor(shot.projection.actor_id))
+        else {
             continue;
         };
         events.push(ReplayCombatEvent {
@@ -363,7 +422,10 @@ fn build_combat_events(
 
     // 击杀事件：优先合并到同一次开火（同目标、±16 ms 内），否则独立成一条金色刻度
     for kill in detect_kills(frames, &shots) {
-        let Some(uid) = alloc.uid_of_actor(kill.actor_id) else {
+        let Some(uid) = alloc
+            .uid_of_bot(&kill.dead_bot_snapshot)
+            .or_else(|| alloc.uid_of_actor(kill.actor_id))
+        else {
             continue;
         };
         let t_kill = kill.timestamp_ms.max(0.0).round() as u32;
@@ -891,6 +953,69 @@ mod tests {
             (parsed.duration_ms as f32 - 20_000.0).abs() <= 20.0,
             "20s 帧窗时长偏差过大: {} ms",
             parsed.duration_ms
+        );
+    }
+
+    #[test]
+    fn test_uid_allocator_splits_geometry_versions() {
+        let mut alloc = UidAllocator::default();
+        let mut bot = BotSnapshot {
+            actor_id: 7,
+            radius: 40.0,
+            half_height: 40.0,
+            collider_kind: replay_collider_kind::SPHERE,
+            ..Default::default()
+        };
+        let u1 = alloc.uid_for(&bot);
+        // 同一 Actor 被复用/重生后半径变化：必须分配新 UID，不能沿用旧几何。
+        bot.radius = 85.0;
+        bot.half_height = 100.0;
+        bot.collider_kind = replay_collider_kind::CAPSULE;
+        let u2 = alloc.uid_for(&bot);
+        assert_ne!(u1, u2, "几何版本变化必须分配不同 UID");
+        assert_eq!(alloc.uid_for(&bot), u2, "相同几何应复用 UID");
+        assert_eq!(alloc.catalog.len(), 2);
+        assert_eq!(alloc.uid_of_bot(&bot), Some(u2));
+    }
+
+    #[test]
+    fn test_replay_duration_has_no_accumulated_rounding_drift() {
+        // Air Pure 实测采样约 481.7Hz，135s 长局逐帧 dt 四舍五入会把时长累积成 130s。
+        let hz = 481.695_56_f32;
+        let n = (135.0 * hz) as usize;
+        let per = 1000.0 / hz as f64;
+        let mut frames = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut bots = [BotSnapshot::default(); 16];
+            bots[0] = BotSnapshot {
+                actor_id: 42,
+                pos: [1200.0, 0.0, 90.0],
+                radius: 85.0,
+                half_height: 100.0,
+                collider_kind: replay_collider_kind::CAPSULE,
+                health: 100.0,
+                max_health: 100.0,
+                ..Default::default()
+            };
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: i as f64 * per,
+                cam_pos: [0.0, 0.0, 100.0],
+                cam_rot: [0.0, 90.0, 0.0],
+                cam_fov: 103.0,
+                active_bots_count: 1,
+                bots,
+                ..Default::default()
+            });
+        }
+        let replay = build_session_replay(&frames, "AirPureSynthetic", 1, false).unwrap();
+        let dt_sum: u32 = replay.frames.iter().map(|f| f.dt_ms() as u32).sum();
+        assert_eq!(dt_sum, replay.duration_ms);
+        let last_t = frames.last().unwrap().timestamp_ms.round() as u32;
+        assert!(
+            (replay.duration_ms as i64 - last_t as i64).abs() <= DEFAULT_REPLAY_INTERVAL_MS as i64,
+            "时长 {} 应接近末帧 {}（允许一个抽取间隔），不得累积 5s 级漂移",
+            replay.duration_ms,
+            last_t
         );
     }
 }

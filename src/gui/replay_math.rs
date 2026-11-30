@@ -63,6 +63,8 @@ pub struct ReplaySequence {
     pub cam_keys: Vec<(u32, [f32; 3])>,
     pub catalog: Vec<ReplayTargetMeta>,
     pub events: Vec<ReplayCombatEvent>,
+    /// 侧车是否因 160s 上限丢弃了更早帧（GUI 需提示仅展示最近一段）。
+    pub is_truncated_window: bool,
 }
 
 impl ReplaySequence {
@@ -161,6 +163,7 @@ impl ReplaySequence {
             cam_keys,
             catalog: replay.target_catalog.clone(),
             events: replay.events.clone(),
+            is_truncated_window: replay.is_truncated_window,
         }
     }
 
@@ -502,6 +505,7 @@ mod tests {
                 pitch_centi_deg: 0,
                 yaw_centi_deg: 9000,
             }],
+            is_truncated_window: false,
         };
         ReplaySequence::build(&replay)
     }

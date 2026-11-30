@@ -46,6 +46,27 @@ const STARTUP_PROBE_INTERVAL_MS: f64 = 50.0;
 /// 防止纯菜单（玩家手持武器但不进入挑战）长期高频扫描。
 const STARTUP_FAST_SCAN_MAX_WINDOW_MS: f64 = 3000.0;
 
+/// 胶囊体垂直半高的权威口径：`CharBoundingBox` 的**总半高**（含上下球帽）优先。
+///
+/// `CylBody` 的静态网格半高只是圆柱躯干高度，不能直接当胶囊半高：
+/// - SmoothBot：CharBB 总半高 291.5cm，网格躯干半高 186.5cm；
+/// - Air Pure：R=85cm、CharBB 总半高 100cm（H/R=1.176）。
+///
+/// 若 CharBB 的 H 小于半径（旧版采样/异常反射），才回退 `网格半高 + 半径`；
+/// 两者都不可信时退回 `2*radius`，保证 `half_height >= radius`，不会再被 UI 当成球。
+fn resolve_capsule_half_height(
+    bb_radius: f32,
+    bb_half_height: f32,
+    mesh_half_height: Option<f32>,
+) -> f32 {
+    let r = bb_radius.max(0.5);
+    if bb_half_height >= r - 0.5 {
+        return bb_half_height;
+    }
+    let from_mesh = mesh_half_height.map(|m| m + r).unwrap_or(2.0 * r);
+    from_mesh.max(r)
+}
+
 /// 纯逻辑：判定本次采样是否需要执行开局轻量探测（仅在没有任何存活靶标时才探测）。
 ///
 /// 没有存活靶标 = 菜单 / 切图 / 回合间 / 上一回合残留句柄全部处于待重生状态，
@@ -649,10 +670,13 @@ impl MemorySampler {
 
             let hh = if chosen_kind == ColliderShapeKind::Sphere {
                 r
+            } else if chosen_kind == ColliderShapeKind::Capsule {
+                // 胶囊必须使用 CharBB 的总半高（含球帽），不能把 CylBody 躯干网格半高
+                // 直接当成胶囊半高；否则 SmoothBot 的 291.5cm 会被误改成 186.5cm。
+                resolve_capsule_half_height(r, bb_hh, mesh_hh)
             } else if let Some(m_hh) = mesh_hh {
-                // 交叉校验：当 CharBB[1]/2（含顶底球帽的胶囊全半高，如 SmoothBot 291.5cm）
-                // 与 CylBody/CubeBody 躯干网格半高（如 SmoothBot 3.73*50 = 186.5cm）偏差 > 20% 时，
-                // 采用网格躯干半高 m_hh，保证 v_norm 垂直靶面归一化反映真实圆柱躯干比例。
+                // 盒体交叉校验：当 CharBB 半高与 CubeBody 躯干网格半高偏差 >20% 时，
+                // 采用网格躯干半高，保证盒体垂直比例与渲染一致。
                 if (bb_hh - m_hh).abs() > 0.20 * m_hh {
                     m_hh
                 } else {
@@ -1513,7 +1537,19 @@ mod tests {
         );
     }
 
-    /// 验证快扫窗口上限常量为 3s，且显著大于常规重扫周期（保证窗口内至少能完成多次重扫）。
+    /// 胶囊体必须以 CharBB 总半高为准；只有 H<R 的异常数据才回退到「躯干网格 + 半径」。
+    #[test]
+    fn test_capsule_char_bb_height_not_overwritten_by_trunk_mesh() {
+        // SmoothBot：总半高 291.5、半径 105、躯干网格 186.5 → 必须保留 291.5
+        assert!((resolve_capsule_half_height(105.0, 291.5, Some(186.5)) - 291.5).abs() < 1e-4);
+        // Air Pure：半径 85、总半高 100、躯干网格仅 15 → 必须保留 100
+        assert!((resolve_capsule_half_height(85.0, 100.0, Some(15.0)) - 100.0).abs() < 1e-4);
+        // 异常旧数据 H<R 且无网格：回退 2R，至少不再被当成球
+        assert!((resolve_capsule_half_height(85.0, 15.0, None) - 170.0).abs() < 1e-4);
+        // 异常旧数据 H<R 有躯干网格：使用 R + 网格躯干半高
+        assert!((resolve_capsule_half_height(85.0, 15.0, Some(15.0)) - 100.0).abs() < 1e-4);
+    }
+
     #[test]
     fn test_startup_window_bounds_are_sane() {
         assert_eq!(STARTUP_FAST_SCAN_MAX_WINDOW_MS, 3000.0);

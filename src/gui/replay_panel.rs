@@ -642,6 +642,20 @@ fn paint_fpv(
         palette::TEXT_MUTED,
     );
 
+    if seq.is_truncated_window {
+        painter.text(
+            Pos2::new(rect.left() + 12.0, rect.top() + 46.0),
+            Align2::LEFT_TOP,
+            tr(
+                lang,
+                "⚠ 超长局：仅展示最近 160s 帧窗",
+                "⚠ Long run: showing the latest 160s window only",
+            ),
+            FontId::proportional(10.0),
+            Color32::from_rgb(245, 158, 11),
+        );
+    }
+
     // HUD：右上角场景名与采样信息（回放帧率由 `base_interval_ms` 推导）
     let mut scen: String = seq.scenario_name.chars().take(42).collect();
     if seq.scenario_name.chars().count() > 42 {
@@ -1356,6 +1370,7 @@ mod tests {
                 pitch_centi_deg: 0,
                 yaw_centi_deg: 0,
             }],
+            is_truncated_window: false,
         }
     }
 

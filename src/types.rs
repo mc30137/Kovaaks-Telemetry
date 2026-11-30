@@ -59,6 +59,16 @@ pub struct OfficialPerfSummary {
     pub scenario_hash: String,
     pub timestamp_utc: String,
     pub duration_sec: f64,
+    /// Stats.csv 实测的「Challenge Start → 最后一次击杀」墙钟秒数（0 表示未解析到）
+    #[serde(default)]
+    pub csv_wall_duration_sec: f64,
+    /// Stats.csv 的 Fight Time 秒数（无法计算墙钟时长时的回退值）
+    #[serde(default)]
+    pub csv_fight_time_sec: f64,
+    /// `.perf` 原始场景预算时长（如 Air Pure 的 1000s）；`duration_sec` 被 Stats.csv 修正后，
+    /// 此字段保留原始预算供 GUI 显示“实测时长 / 场景预算”，0 表示无偏差或旧数据。
+    #[serde(default)]
+    pub scenario_budget_sec: f64,
     pub official_shots_fired: u32,
     pub official_shots_hit: u32,
     pub official_kills: u32,
@@ -97,6 +107,10 @@ pub struct SessionMeta {
     pub scenario_hash: String,
     pub timestamp_utc: String,
     pub duration_sec: f64,
+    /// `.perf` 原始场景预算（仅当与 Stats.csv 实测时长偏差 > 5s 时非 0）；
+    /// 用于区分“场景设定 1000s”与“本局实际只打 72s”，不得再把预算当实际时长。
+    #[serde(default)]
+    pub scenario_budget_sec: f64,
     pub sampling_rate_hz: f32,
     pub raw_input_rate_hz: f32,
     pub fov_horizontal: f32,
@@ -442,6 +456,10 @@ pub struct SessionReplayData {
     pub frames: Vec<ReplayFrameTuple>,
     /// 离散射击与击杀事件流（精确到 500 Hz 原始帧毫秒时间戳）
     pub events: Vec<ReplayCombatEvent>,
+    /// 是否因 `MAX_REPLAY_FRAMES` 上限丢弃了更早的帧（>160s 超长局降级标记；
+    /// 旧侧车缺省为 false）。为 true 时 GUI 必须提示“仅展示最近一段”。
+    #[serde(default)]
+    pub is_truncated_window: bool,
 }
 
 impl Default for SessionReplayData {
@@ -457,6 +475,7 @@ impl Default for SessionReplayData {
             target_catalog: Vec::new(),
             frames: Vec::new(),
             events: Vec::new(),
+            is_truncated_window: false,
         }
     }
 }

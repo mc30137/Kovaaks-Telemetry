@@ -330,6 +330,29 @@ pub(crate) fn load_replay_sidecar(
                     meta.collider_kind = scen_kind;
                 }
             }
+            // 任务包 J：旧侧车若把 CylBody 躯干半高（H<R）当成胶囊总半高，
+            // 按 1+H/R 自愈；否则 Air Pure 的 R85/H15 会在回放里被画成球。
+            let repaired = crate::gui::data::repair_legacy_capsule_meta(&mut data.target_catalog);
+            if repaired > 0 {
+                eprintln!(
+                    "[Replay] repaired {} legacy capsule target(s) in {}",
+                    repaired,
+                    sidecar.display()
+                );
+            }
+            // 任务包 J：旧 Air Pure 侧车含 ~61.5s 赛前菜单；按相机零→非零跳变裁掉前缀，
+            // 避免回放从 09:15:06 的预览画面开始、事件却落在 135s。
+            if let Some(prefix) = crate::gui::data::trim_legacy_replay_pre_roll(
+                report.session_meta.duration_sec,
+                &mut data,
+            ) {
+                eprintln!(
+                    "[Replay] trimmed legacy pre-roll {}ms from {} (new duration {}ms)",
+                    prefix,
+                    sidecar.display(),
+                    data.duration_ms
+                );
+            }
             let seq = ReplaySequence::build(&data);
             if !seq.is_playable() {
                 return (
@@ -3068,12 +3091,22 @@ fn render_session_header_bar(
             } else {
                 format_timestamp_short(&meta.timestamp_utc)
             };
+            let duration_text = if meta.scenario_budget_sec > meta.duration_sec + 5.0 {
+                format!(
+                    "{:.1}s（{} {:.0}s）",
+                    meta.duration_sec,
+                    tr(cur_lang, "场景预算", "budget"),
+                    meta.scenario_budget_sec
+                )
+            } else {
+                format!("{:.1}s", meta.duration_sec)
+            };
             ui.label(
                 RichText::new(format!(
-                    "{}  •  {} {:.1}s  •  FOV {:.1}°  •  {:.0}Hz / Raw {:.0}Hz  •  v{}",
+                    "{}  •  {} {}  •  FOV {:.1}°  •  {:.0}Hz / Raw {:.0}Hz  •  v{}",
                     time_span_text,
                     tr(cur_lang, "总时长", "Duration"),
-                    meta.duration_sec,
+                    duration_text,
                     meta.fov_horizontal,
                     meta.sampling_rate_hz,
                     meta.raw_input_rate_hz,

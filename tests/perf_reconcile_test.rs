@@ -58,6 +58,7 @@ fn official_perf() -> OfficialPerfSummary {
         official_shots_hit: 97,
         official_kills: 97,
         official_score: 896.0952,
+        ..Default::default()
     }
 }
 

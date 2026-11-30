@@ -299,7 +299,7 @@ cargo test --test synthetic_replay_test
 
 #### 2.10.1 侧车文件与数据契约（`src/types.rs`）
 - 每局在会话 JSON 同目录、同 stem 生成 `*.replay.json`，`replay_version = "1.0.0"`（`REPLAY_SCHEMA_VERSION`）。
-- `SessionReplayData`：`replay_version / scenario_name / session_start_utc_ms / duration_ms / base_interval_ms(=8) / cam_origin_cm / cam_keys / target_catalog / frames / events`。
+- `SessionReplayData`：`replay_version / scenario_name / session_start_utc_ms / duration_ms / base_interval_ms(=8) / cam_origin_cm / cam_keys / target_catalog / frames / events`；任务包 J 追加 `#[serde(default)] is_truncated_window`（>20,000 帧丢帧时为 true）。
 - `ReplayFrameTuple` 首字段是**相对上一帧的毫秒增量 `dt_ms: u16`**（不是绝对时间），绝对时间必须整数累加还原；`alive_uids` 为空数组表示沿用上一帧存活集合；目标位置 = `target_catalog.anchor_pos_cm` + 本帧 `moved_deltas`；相机位置取「不晚于当前帧的最后一个 `cam_keys`」（分段常量）。
 - 主报告只追加 `#[serde(default, skip_serializing_if = "Option::is_none")] replay_file: Option<String>`，写的是**相对文件名**；主报告体积与 `<50KB` 口径不变，`ac_brief.py` 等旧消费端忽略未知字段。
 
@@ -374,16 +374,59 @@ cargo test --test synthetic_replay_test
 - `py -m py_compile sce_parser.py ac_brief.py` 退出码 0；合成 `.sce` 实测 `MainBBType=Cuboid → collider_shape=box`，简报输出 `碰撞体 盒体 (Box)`。
 - **待人工复核**：真实游戏 `dump-inspector --once` 确认 `CurrentBody(CubeBody)` / `Kind=Box`；真实桌面目视三态热力图与回放。
 
+### 2.12 任务包 J：回合生命周期、混合靶形态与稳健热力图（2026-11-30，分支 `feat/task-j-round-lifecycle`）
+
+> 规格书原文：`task_j_round_lifecycle_mixed_target_geometry_and_robust_heatmap_spec.md`（工作区外，不随仓库分发）。
+> 基线：Task I HEAD `6cc8840`；独立 worktree `D:\Agent Workspace\Kovaaks Telemetry-task-j`，未触碰主工作树与 Task I 分支。
+
+#### 2.12.1 `.perf` 场景预算 vs `Stats.csv` 实际回合时长
+- `perf_watcher.rs` 新增 `parse_hms_to_sec_of_day` / `parse_duration_seconds`，从 `Stats.csv` 击杀表首行 `Kill #,Timestamp,...` 与各行时间戳求出 `Challenge Start → 最后一次击杀` 的实际墙钟时长；兼容跨午夜与 `Fight Time` 的 `HH:MM:SS.mmm` / 纯秒数两种写法。
+- `OfficialPerfSummary` 追加 `#[serde(default)] csv_wall_duration_sec`、`csv_fight_time_sec`、`scenario_budget_sec`。实测时长 > 5s 且与 `.perf` 偏差 > 5s 时，`duration_sec` 改写为实测墙钟时长，原 `.perf` 值存入 `scenario_budget_sec`。
+- `SessionMeta` 追加 `#[serde(default)] scenario_budget_sec`；GUI 元信息栏在 `scenario_budget_sec > duration_sec + 5` 时显示「72.0s（场景预算 1000s）」。
+- Air Pure 真实 Stats 实测：`duration=72.025`、`budget=1000`、`csv_wall=72.025`、`csv_fight=69.773003`、`fired=6777`、`hit=4000`、`kills=4`、`score=927.976064`。
+
+#### 2.12.2 帧窗按真实回合裁剪（`src/main.rs::trim_frames_to_actual_round`）
+- 首个开火晚于 2.5s 时反向扫描，优先按相机 `[0,0,0]→非零` 或 >100cm 跳变、其次按 >250ms 空靶窗口找赛前断点；末发后 >1.5s 无新增开火则截断尾部；目标官方时长短于当前帧窗时从尾部反推起点。时间戳归零，计数器/生命值保留。0 发局没有首枪可回溯，仍从末尾反向寻找最后一个回合断点，只保留最后一段连续活跃窗口。
+- `save_session_report_json` 在 `analyze_session` 与回放导出前统一使用裁剪帧；Air Pure 旧回放 `duration 134416ms`、赛前 61564ms 的根因即 `.perf` 1000s 预算与未裁剪帧窗。
+- 测试 `test_trim_removes_menu_preview_and_empty_countdown`：63s 菜单 + 2s 空靶 + 72s 正式回合，裁剪后跨度 72s、首帧时间戳 0、保留 R85/H100 胶囊。
+
+#### 2.12.3 胶囊垂直半高与混合靶主形态
+- `resolve_capsule_half_height` 对 `CylBody` 取 `CharBoundingBox` 总半高（含上下球帽），不再被躯干网格半高覆盖；SmoothBot 291.5 保持 291.5、Air Pure R85/H100 保持 100；仅异常 `H<R` 才回退「网格半高 + R」，无网格回退 2R。
+- `analytics/heatmap.rs` 不再平均全部射击的 H/R，而是按 `collider_kind` 取射击数众数，仅平均该众数簇纵横比；胶囊 H/R<1 按 `1+H/R` 自愈。
+- `exporter/ai_coach_schema.rs::infer_primary_geometry_from_frames` 在无逐发事件时，逐帧取与准星夹角 ≤25° 的最近目标按出现帧数取众数；旧胶囊同样自愈。修复 Air Pure 旧 JSON `primary_collider_kind=1`、`primary_target_aspect=0.2` 的渲染路径。
+
+#### 2.12.4 回放几何版本 UID 与时长漂移
+- `UidAllocator` 改按 `(actor_id, collider_kind, radius*10, half_height*10)` 分配 UID：同一 Actor 重生/换靶后几何变化生成新 UID，避免旧帧按新几何绘制；事件/击杀优先按事件帧精确几何取 UID，`uid_of_actor` 仅兜底。
+- 未截断时按末帧原始时间校正末帧 `dt`，消除长局逐帧四舍五入累积漂移（135s@481.7Hz 实测由约 130s 修复至 134990ms）；所有事件 `t_offset_ms` 钳制到 `duration_ms`；`SessionReplayData` 追加 `#[serde(default)] is_truncated_window`，>20,000 帧丢帧时置 true。
+
+#### 2.12.5 旧存档自愈（`src/gui/data.rs`）
+- `resolve_report_target_aspect`：胶囊旧值 0.05..0.50 按 `1+H/R` 还原；缺失按 1.85；Sphere/Box 缺失按 1.0。
+- `repair_legacy_capsule_meta`：只修 `CAPSULE` 且 H/R<0.50 的侧车目标；Air Pure R85/H15 → R85/H100。
+- `trim_legacy_replay_pre_roll`：旧报告时长显著大于侧车时长时，找最后一个相机零→非零关键帧裁剪赛前预览，平移事件与相机关键帧并调整 `session_start_utc_ms`。真实 Air Pure 旧侧车实测：`134416 → 72852ms`、`cam0=(0,[0,0,369])`、`events 33→22`、`max_event=72852`。
+- `tabs/heatmap.rs` 与 `aimlabs_heatmap.rs` 统一用 `resolve_report_target_aspect`，胶囊框不再把 0.2 当半径比例。
+
+#### 2.12.6 Aimlabs 热力图稳健归一化（`src/gui/aimlabs_heatmap.rs`）
+- 弃用 128×128 模糊场绝对峰值归一化；靶内使用 24×24 原始网格非零 cell 的 P98 作为分母（模糊场峰值 2% 防除零），靶外独立使用 P95 × 脱靶率；保留 0.68/0.58 gamma。
+- 3D 表面法线按 `target_aspect` 动态计算胶囊躯干/球帽比例，不再固定 `alpha=0.42/beta=0.58`。
+- Air Pure 单 cell `10237/25889` 极端热点实测：热点仍在左下，其余靶内区域与靶外蓝色光晕均可见。测试 `test_tracking_grid_robust_normalization_keeps_non_peak_visible` 断言靶内可见像素 >1500、靶外 >80。
+- `tabs/heatmap.rs` 新增单格驻留峰提示：`max_cell / in_bounds_samples > 30%` 时在热力图卡片底部显示琥珀色横幅，说明已启用 P98/P95 双层稳健归一化。
+
+#### 2.12.7 门禁与验证（2026-11-30）
+- `cargo test`：**`140 passed; 0 failed`**（113 lib + 4 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 5 `synthetic_replay_test`）。
+- `CARGO_TARGET_DIR=target\gate-release cargo build --release --bin kovaaks-telemetry` / `--bin dump-inspector`：零警告。
+- 真实 Air Pure 主报告/旧侧车/Stats.csv 已本地实测；热力图输出 `C:\Users\30603\AppData\Local\Temp\air_pure_heatmap_taskj.png` 已目视确认。
+- **待真实桌面复核**：旧 Air Pure 回放裁剪与胶囊形态、新 Air Pure 热力图目视、5 个一级页面 / 历史 7 Tab + 双模回放。
+
 ---
 
 ## 第三部分：后续待办与可选人工验证项
 
-> 第一、二阶段解耦任务包 **A / B / C / D / E / F / F2 / G / H**、第三阶段概览页改造（2.8）、任务包 G 双模回放（2.10）与任务包 I 形状贯通 + 回放瘦身（2.11）均已交付。目前仅剩需真实游戏 / 真实桌面的手工确认（无阻塞代码开发任务）：
+> 第一、二阶段解耦任务包 **A / B / C / D / E / F / F2 / G / H**、第三阶段概览页改造（2.8）、任务包 G 双模回放（2.10）、任务包 I 形状贯通 + 回放瘦身（2.11）与任务包 J 回合生命周期 / 混合靶形态 / 稳健热力图（2.12）均已交付。目前仅剩需真实游戏 / 真实桌面的手工确认（无阻塞代码开发任务）：
 
 1. **盒体（`CubeBody`）场景实机取证（手工 `--once`）**：
    - 启动 KovaaK's 并进入方块靶场景，运行 `.\target\release\dump-inspector.exe --once`，确认输出 `ActiveCollider: [CurrentBody(CubeBody)] ... Kind=Box`；打完一局后核对导出 JSON 中 `accuracy_heatmap` 的四角分布。
 2. **真实桌面端到端复核（GUI + 任务包 H 实机配对）**：
-   - 在真实桌面启动 `.\target\release\kovaaks-telemetry.exe`（或由 `recorder.py --launch %command%` 自动拉起），遍历 **4 个一级页面**、历史记录页下的 **8 个 Tab（含双模回放）** 与全部历史会话，验证渲染与全局 KPI 横幅口径；
+   - 在真实桌面启动 `.\target\release\kovaaks-telemetry.exe`（或由 `recorder.py --launch %command%` 自动拉起），遍历 **5 个一级页面**、历史记录页下的 **7 个 Tab + 双模回放** 与全部历史会话，验证渲染与全局 KPI 横幅口径；
    - 概览页专项：切换 `一天 / 一周 / 一个月 / 自定义` 与 `局数 / 时长 / 均分`，确认自定义非法日期标红且不崩；调整每日目标局数后**重启程序**确认 `telemetry_settings.json` 的 `daily_goal_runs` 已沿用；核对日历灰/橙/绿与青色局数徽章在真实数据下的可读性；
    - 故意中途退出一局（产生废局）后再正常完赛一局，查看 `output/telemetry_reconcile.log` 确认新 `帧窗配对` 日志准确命中当回合而不再错位。
 3. **任务包 G / I 双模回放与形状实机复核**：
@@ -392,7 +435,12 @@ cargo test --test synthetic_replay_test
    - 拖时间轴与「上一处空枪」跳转（应回退 350ms 并自动 0.25×）；中途按 `R` 重开一局后，确认回放时长与 `.perf` 时长误差 ≤50ms（任务包 I 已在导出层补齐为 ±0ms）、无跨局串帧；
    - 方块靶专项：打开 Tile Frenzy 等 `Cube` 场景，确认经典热力图靶面为方形、Aimlabs 纹理为 3D 倒角方块、回放 2D/3D 均为方盒；旧 2026-11-29 Tile 侧车应自动升级为 BOX。`1wall 6targets small` 是 `Spheroid` 靶，经典/Aimlabs/回放均应保持球/近球形态，不得再显示方块；
    - 旧会话（无侧车）打开回放页应显示说明卡而非报错。
-4. **未来扩展约束**：若后续再派发新的并行任务包，沿用第 4.4 节 `git worktree` 隔离协议分配独立目录与文件白名单。
+4. **任务包 J 专项复核（2026-11-30）**：
+   - 打开旧 Air Pure 会话：回放时长应从 `134.4s` 裁到 `72.9s` 左右，回放开头不得再出现赛前预览；胶囊靶显示 `R85/H100`，不得再压成扁饼；
+   - 新打一局 Air Pure：主报告 `duration_sec` 应为实际回合时长（约 72s），`scenario_budget_sec=1000`；GUI 顶部显示「72.0s（场景预算 1000s）」；
+   - Aimlabs 热力图：单个极端热点仍应可见，同时靶内其余区域与靶外脱靶光晕不得被压成纯白/纯黑；
+   - 长局回放时长应与 `.perf` 对齐，结束后 `events` 不得超过 `duration_ms`。
+5. **未来扩展约束**：若后续再派发新的并行任务包，沿用第 4.4 节 `git worktree` 隔离协议分配独立目录与文件白名单。
 
 ---
 
@@ -445,6 +493,14 @@ pub struct OfficialPerfSummary {
     pub scenario_hash: String,
     pub timestamp_utc: String, // 目标契约：标准 ISO-8601 UTC 字符串（任务包 A 负责修齐）
     pub duration_sec: f64,
+    /// 任务包 J 追加：Stats.csv 实际墙钟回合时长 / Fight Time；旧 JSON 缺省为 0
+    #[serde(default)]
+    pub csv_wall_duration_sec: f64,
+    #[serde(default)]
+    pub csv_fight_time_sec: f64,
+    /// 任务包 J 追加：.perf 场景预算时长（原 duration_sec）；0 表示未发生改写
+    #[serde(default)]
+    pub scenario_budget_sec: f64,
     pub official_shots_fired: u32,
     pub official_shots_hit: u32,
     pub official_kills: u32,
