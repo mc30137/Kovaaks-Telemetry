@@ -21,3 +21,4 @@
 
 1. 无后台 `kovaaks-telemetry.exe` / `dump-inspector.exe` 残留进程，无额外 worktree。
 2. 待实机验收：真实对局 500 Hz 采样间隔 P95/P99、长暂停跨段、以及从旧版本一键自更新（含 SHA-256 核验与重启）。
+3. **v1.2.5 已公开发布（2026-12-01）**：公开仓 `origin/main` 快进至纯净发布提交 `7311db2`（剔除内部文档与 `output/`），标签 `v1.2.5` 重指该提交；GitHub Release 已发布（zip + 独立 exe，官方 SHA-256 摘要与本地一致），Issue #1 自动关闭，PR #2 已致谢关闭。
