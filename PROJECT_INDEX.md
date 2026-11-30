@@ -3,7 +3,7 @@
 > **Agent 首要路由守则（按需检索，禁止盲目通读）**：
 > 1. 本文件是新窗口定位入口。请根据当前任务类型，**按需选择**下方对应文件或章节读取，**严禁把所有文档或源码全读一遍**。
 > 2. 凡标注 `[⚠️大文件: 禁通读]` 的源码（>500 行），**必须先用 `grep` / 符号搜索定位函数或结构体行号，再按行号切片读取（每次 80–150 行）**。
-> 3. 本文件的行数为 `v1.2.2`（基于 `main @ 29f2730` 增量更新）总行数实测值（`wc -l` 口径）；合入新任务包后若某文件膨胀 >200 行，顺手更新对应行。
+> 3. 本文件的行数为 `v1.2.3`（基于 `main` 增量更新）总行数实测值（`wc -l` 口径）；合入新任务包后若某文件膨胀 >200 行，顺手更新对应行。
 
 ---
 
@@ -54,12 +54,11 @@
 - `src/gui/sens_lab.rs` (3125 行) `[🚨严禁通读]`：SensLab 页面、`cluster_runs_into_buckets`、二次回归、`build_objective_ai_sensitivity_packet`。
 - `src/gui/coach_export.rs` (3004 行) `[🚨严禁通读]`：AI 教练模态弹窗、一键导出、`coach_state.json` 徽章同步。
 - `src/gui/data.rs` (2675 行) `[⚠️禁通读]`：会话加载缓存、`aggregate_same_scenario_reports`、`resolve_crosshair_angular_speed_deg_s`（三层准心移速解析）、`find_same_scenario_pb_entry`（同项目 PB 定位）、光束两层判定、旧存档自愈。
-- `src/gui/tabs/`（History 页 8 个 Tab，顺序：`热力图 & 空间` → `八方向雷达` → `反应 & 动力学` → `平滑 & 疲劳` → `逐发时序` → `历史进化` → `回放` → `AI 教练`）：
+- `src/gui/tabs/`（History 页 7 个 Tab，顺序：`热力图 & 空间` → `八方向雷达` → `反应 & 动力学` → `平滑 & 疲劳` → `逐发时序` → `历史进化` → `回放`）：
   - `heatmap.rs` (1722) `[⚠️禁通读]` + `src/gui/aimlabs_heatmap.rs` (1020) `[⚠️禁通读]`：经典五环热力图 + Aimlabs 珠光 3D 靶面（P98/P95 稳健归一化）。
   - `polar8way.rs` (1342) `[⚠️禁通读]`、`progression.rs` (746)、`timeline.rs` (696)、`reaction_fitts.rs` (656)、`mechanics.rs` (521)。
-  - `src/gui/replay_panel.rs` (2525) `[⚠️禁通读]` + `replay_math.rs` (929)：Tab 7 2D/3D 回放（位于 AI 教练左侧）。
-  - `src/gui/coach_panel.rs` (1393) `[⚠️禁通读]`：Tab 8 应用内 AI 简报面板。
-- 其他 GUI 模块：`local_insights.rs` (1388) `[⚠️禁通读]`、`widgets.rs` (1172)、`updater.rs` (1086)、`settings.rs` (1049，`AppSettings` 与 `scaffold_ai_coach_workspace`)、`html_report.rs` (576)、`theme.rs` (126)、`i18n.rs` (20，`tr(lang, 中文, English)` 中文在前)。
+  - `src/gui/replay_panel.rs` (2760) `[⚠️禁通读]` + `replay_math.rs` (929)：Tab 7 2D/3D 回放与双局并排同步回放对比（标签栏最后一页）。
+- 其他 GUI 模块：`comparison_insights.rs`（对局预设对比结论）、`local_insights.rs` (1388) `[⚠️禁通读]`、`widgets.rs` (1172)、`updater.rs` (1086)、`settings.rs` (1049，`AppSettings` 与 `scaffold_ai_coach_workspace`)、`glossary.rs` (138)、`html_report.rs` (576)、`theme.rs` (126)、`i18n.rs` (20，`tr(lang, 中文, English)` 中文在前)。
 
 ### AI Coach Python 模板与 MCP 服务（`assets/ai_coach_template/` → 同步至 `output/ai coach/`）
 - `ac_brief.py` (2778 行) `[🚨超大文件: 严禁通读]`：全源运动学简报生成器（`--new` / `--exported` / `--sync-memory` / `--sens-audit` / `--mark-analyzed`）。**修改后必须同步两处**。

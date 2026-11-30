@@ -306,12 +306,14 @@ pub fn analyze_tracking_with_heatmap(
         (0.0, None)
     };
 
-    // 3. 稳态 RMSE 与在靶时间占比
+    // 3. 稳态 RMSE、在靶时间占比与最长连续不脱靶时长
     let n = samples.len() as f64;
     let rmse_sq_sum: f64 = samples.iter().map(|s| s.ang_err_deg * s.ang_err_deg).sum();
     let steady_state_rmse_deg = (rmse_sq_sum / n).sqrt() as f32;
     let on_target_cnt = samples.iter().filter(|s| s.on_target).count();
     let time_on_target_pct = (on_target_cnt as f64 * 100.0 / n) as f32;
+    let max_on_target_streak_ms =
+        compute_max_on_target_streak_ms(&samples, kin.dt_sec * 1000.0);
 
     // 4. 按目标瞬时屏幕运动方向划分八方向跟靶动力学，并构建 2D 靶面停留密度网格
     let directional_8way = Some(compute_tracking_directional_8way(
@@ -333,10 +335,46 @@ pub fn analyze_tracking_with_heatmap(
             reversal_reaction_latency_ms_avg,
             steady_state_rmse_deg,
             time_on_target_pct,
+            max_on_target_streak_ms,
             directional_8way,
         },
         density_grid,
     )
+}
+
+/// 计算单次连续在靶（不脱靶）的最长持续时间（ms）。
+///
+/// 要求相邻在靶帧属于同一目标 `actor_id` 且时间间隔 `<= 100 ms`，
+/// 遇到脱靶帧、目标切换或采样断档时重新计数；每次连续段补齐一帧采样步长 `frame_dt_ms`。
+fn compute_max_on_target_streak_ms(samples: &[TrackedSample], frame_dt_ms: f64) -> f32 {
+    let dt_pad = frame_dt_ms.max(0.0);
+    let mut streak_start_ms: Option<f64> = None;
+    let mut streak_last_ms = 0.0_f64;
+    let mut streak_actor: Option<u64> = None;
+    let mut max_streak_ms = 0.0_f64;
+
+    for s in samples {
+        if s.on_target {
+            let cont = streak_start_ms.is_some()
+                && streak_actor == Some(s.actor_id)
+                && s.t_ms >= streak_last_ms
+                && (s.t_ms - streak_last_ms) <= 100.0;
+            if !cont {
+                streak_start_ms = Some(s.t_ms);
+                streak_actor = Some(s.actor_id);
+            }
+            streak_last_ms = s.t_ms;
+            let dur = (streak_last_ms - streak_start_ms.unwrap_or(s.t_ms)) + dt_pad;
+            if dur > max_streak_ms {
+                max_streak_ms = dur;
+            }
+        } else {
+            streak_start_ms = None;
+            streak_actor = None;
+        }
+    }
+
+    max_streak_ms as f32
 }
 
 /// 兼容既有签名：只返回 `TrackingAnalysis`（内部复用 [`analyze_tracking_with_heatmap`]）
@@ -443,5 +481,56 @@ fn compute_tracking_directional_8way(
         sw: acc[5].finalize(dt_sec),
         s: acc[6].finalize(dt_sec),
         se: acc[7].finalize(dt_sec),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_sample(t_ms: f64, actor_id: u64, on_target: bool) -> TrackedSample {
+        TrackedSample {
+            t_ms,
+            actor_id,
+            u_norm: 0.0,
+            v_norm: 0.0,
+            target_vx_deg_s: 0.0,
+            target_vy_deg_s: 0.0,
+            player_vx_deg_s: 0.0,
+            player_vy_deg_s: 0.0,
+            ang_err_deg: 0.0,
+            on_target,
+        }
+    }
+
+    #[test]
+    fn test_compute_max_on_target_streak_ms() {
+        // 全部脱靶应返回 0.0
+        let none_hit = vec![mk_sample(0.0, 1, false), mk_sample(2.0, 1, false)];
+        assert_eq!(compute_max_on_target_streak_ms(&none_hit, 2.0), 0.0);
+
+        // 两段连续在靶（中间脱靶断开），取较长段：1000..=1498 + 2 = 500ms
+        let mut split = Vec::new();
+        for i in 0..50 {
+            split.push(mk_sample(i as f64 * 2.0, 1, true));
+        }
+        split.push(mk_sample(100.0, 1, false));
+        for i in 0..250 {
+            split.push(mk_sample(1000.0 + i as f64 * 2.0, 1, true));
+        }
+        let s1 = compute_max_on_target_streak_ms(&split, 2.0);
+        assert!((s1 - 500.0).abs() < 1e-3, "期望 500ms，实际 {}", s1);
+
+        // 目标切换（actor_id 变化）与超过 100ms 断档均应打断连续段
+        let broken = vec![
+            mk_sample(0.0, 1, true),
+            mk_sample(20.0, 1, true),
+            mk_sample(40.0, 2, true),  // 切换目标
+            mk_sample(60.0, 2, true),
+            mk_sample(200.0, 2, true), // >100ms 断档
+            mk_sample(220.0, 2, true),
+        ];
+        let s2 = compute_max_on_target_streak_ms(&broken, 2.0);
+        assert!((s2 - 22.0).abs() < 1e-3, "期望 22ms，实际 {}", s2);
     }
 }

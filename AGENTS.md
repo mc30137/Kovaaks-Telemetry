@@ -106,7 +106,7 @@ cargo test
 2. **Layer 2 —— 500Hz 内存采样 + 1000Hz RawInput + 官方 `.perf` 对账采集层**（`src/collector/`）
 3. **Layer 3 —— 3D 靶面投影、运动学解算与 6 维度分析引擎**（`src/math/` + `src/analytics/` + `tests/`）
 4. **Layer 4 —— AI Coach 标准化导出与守护进程状态机**（`src/exporter/` + `src/main.rs`）
-5. **Layer 5 —— 原生 `eframe`/`egui` 桌面应用：5 个一级页面（`Overview` / `Rating` / `History` / `Settings` / `SensLab`）+ AI 教练模态；`History` 页内含 8 个 Tab（第 7 项为「回放」、第 8 项为「AI 教练」）**（`src/gui/`）
+5. **Layer 5 —— 原生 `eframe`/`egui` 桌面应用：5 个一级页面（`Overview` / `Rating` / `History` / `Settings` / `SensLab`）+ AI 教练模态；`History` 页内含 7 个 Tab（第 7 项为「回放」）**（`src/gui/`）
 
 ### 2.2 UE4.26 只读探针基准（当前有效常量）
 - **核心文件**：`src/process/attach.rs`、`src/process/scanner.rs`、`src/process/ue4_reflection.rs`、`src/bin/dump_inspector.rs`。
@@ -142,22 +142,24 @@ cargo test
 - **官方口径权威性**：已匹配 `.perf` 的会话 `kills_total` 严格以 `official_kills` 为准（包括 `0`）；`kills_total == 0` 时 TTK 三项强制 `0.0`。光束武器计数器约 `50 Hz` 批量写入，`counter_fired_span > event_fired * 2` 时以计数器跨度作为 `integrity_check` 对账口径。
 - **坐标口径**：实机 3D = `view_aligned_target_plane_normalized_uv`；早期合成演示兼容 `target_centric_normalized_radius_1`；纯 RawInput 回填 = `backfilled_rawinput_only_no_3d_target_pos`（`u_norm / v_norm / r_norm` 全 `0.0`，消费端禁止视为有效 3D 落点）。
 
-### 2.4 桌面端结构（5 个一级页面 + History 8 Tab）
+### 2.4 桌面端结构（5 个一级页面 + History 7 Tab）
 
-最左侧 `164 px` 导航栏分派 5 个一级页面 + 1 个 AI 教练模态；**8-Tab 遥测看板（含「回放」）只属于「历史记录」页**：
+最左侧 `164 px` 导航栏分派 5 个一级页面 + 1 个 AI 教练模态；**7-Tab 遥测看板（含「回放」）只属于「历史记录」页**：
 
 | 一级页面 | 入口 | 职责 |
 | :--- | :--- | :--- |
 | `Overview` | `pages.rs::render_overview_page` | Bento 图表仪表盘（见 2.5） |
 | `Rating` | `pages.rs::render_rating_page` | 应用内六维雷达 / 分项评分 / 手部紧张度（严禁写入导出 JSON） |
-| `History` | `app.rs` + `tabs/*` | 左侧对局边栏 + 右侧 8-Tab 3D 遥测看板（第 7 项为「回放」、第 8 项为「AI 教练」） |
+| `History` | `app.rs` + `tabs/*` | 左侧对局边栏 + 右侧 7-Tab 3D 遥测看板（第 7 项为「回放」） |
 | `Settings` | `app.rs::render_settings_page` + `settings.rs` | 数据目录 / AI Coach 工作区 / 启动方式 / 硬件档案 |
 | `SensLab` | `sens_lab.rs::render_sens_lab_page` | 灵敏度教练 / 灵敏度实验室（见 2.6） |
 | AI 教练模态 | `coach_export.rs` | 导出不含应用内评分的 JSON 给外部 AI Coach |
 
-`History` 页 8 个 Tab（从左到右）：`Heatmap & Spatial`、`8-Way Polar`、`Reaction & Kinetics`、`Smoothness & Fatigue`、`Shot Timeline`、`Progression`、`回放 / Replay`（`replay_panel.rs`，2D/3D 双模）、`AI Coach`（`coach_panel.rs`）。
+`History` 页 7 个 Tab（从左到右）：`Heatmap & Spatial`、`8-Way Polar`、`Reaction & Kinetics`、`Smoothness & Fatigue`、`Shot Timeline`、`Progression`、`回放 / Replay`（`replay_panel.rs`，2D/3D 双模）。
 
-- **双模 UI 可见性**：`Simple`（默认）仅渲染 `Heatmap / Replay / AI Coach` 三个 History Tab，**不显示逐发时序与高阶 Tab**；`Professional` 恢复完整 8 Tab。两模式都保留 `(?)` 悬浮注释；Rating 页五条张力信号（8-25Hz 震颤 / 点击瞬时牵拉 / 急停反弹张力 / 粘滞顿挫度 / 后半程紧绷累积）走 `glossary::tension_signal_help` 映射，文案以 v9 定稿为准。
+> 2026-11-30 变更：原第 8 项「AI 教练」Tab（`coach_panel.rs`）已整体移除，`coach_panel.rs` 文件删除；AI 教练能力**仅保留**左侧导航的导出模态（`coach_export.rs`）与 `output/ai coach` Python 工作区。
+
+- **双模 UI 可见性**：`Simple`（默认）仅渲染 `Heatmap / Replay` 两个 History Tab，**不显示逐发时序与高阶 Tab**；`Professional` 恢复完整 7 Tab。两模式都保留 `(?)` 悬浮注释；Rating 页五条张力信号（8-25Hz 震颤 / 点击瞬时牵拉 / 急停反弹张力 / 粘滞顿挫度 / 后半程紧绷累积）走 `glossary::tension_signal_help` 映射，文案以 v9 定稿为准。
 
 - **i18n 参数顺序陷阱**：本仓库 `tr(lang, 中文, English)` —— **中文在前**。外部 Gemini 重构包里的 `theme.rs` 用的是相反顺序，直接套用会中英倒置。
 - **光束口径两层判定（`src/gui/data.rs`）**：`is_beam_tick_session` **优先采信** `report.is_beam_tracking_session`（`#[serde(default)]`），旧 JSON 才回退「批采样签名 或 `shot_events >= 300` 且四段中位 `< 35 ms`」；`is_continuous_beam_tracking = tracking_analysis.applicable && is_beam_tick_session`。`StaticSwitchingVox` 这类光束转火没有 >300 ms 跟靶段（`applicable == false`），必须仍按「光束逐 tick」处理，否则会渲染合计约 **17 ms** 的伪反应漏斗。

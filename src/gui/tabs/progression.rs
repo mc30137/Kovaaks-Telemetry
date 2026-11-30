@@ -5,6 +5,9 @@
 use eframe::egui::{self, *};
 
 use crate::gui::app::{TabSharedContext, TelemetryTab};
+use crate::gui::comparison_insights::{
+    generate_preset_conclusions_i18n, render_conclusions_card, CompareMetrics,
+};
 use crate::gui::data::*;
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::theme::palette;
@@ -194,9 +197,14 @@ impl TelemetryTab for ProgressionTab {
             .map(|(i, s)| format!("#{} {}", i + 1, short_mm_dd_hh_mm(&s.date_label)))
             .collect();
 
+        let is_tracking = kpi_metric_mode(report) == KpiMetricMode::BeamTracking;
         let scores: Vec<f32> = matched.iter().map(|s| s.official_score).collect();
         let accs: Vec<f32> = matched.iter().map(|s| s.accuracy_pct).collect();
         let ttks: Vec<f32> = matched.iter().map(|s| s.avg_ttk_ms).collect();
+        let streaks_sec: Vec<f32> = matched
+            .iter()
+            .map(|s| s.max_on_target_streak_ms / 1000.0)
+            .collect();
         let ont_vals: Vec<f32> = matched.iter().map(|s| s.on_target_initial_pct).collect();
         let over_vals: Vec<f32> = matched.iter().map(|s| s.overshoot_pct).collect();
 
@@ -256,44 +264,82 @@ impl TelemetryTab for ProgressionTab {
         ui.add_space(10.0);
 
         ui.columns(2, |cols| {
-            render_section_card(
-                &mut cols[0],
-                tr(
-                    lang,
-                    "③ 平均 TTK (Avg TTK ms) 进化走势",
-                    "3. Avg TTK (ms) Progression",
-                ),
-                |ui| {
-                    if let Some(i) = draw_progression_chart(
-                        ui,
-                        &labels,
-                        &ttks,
-                        None,
-                        palette::CYAN,
-                        palette::RED,
-                        "ms",
-                        current_idx,
-                        &matched,
+            if is_tracking {
+                render_section_card(
+                    &mut cols[0],
+                    tr(
                         lang,
-                    ) {
-                        clicked_idx = Some(i);
-                    }
-                    if matched
-                        .iter()
-                        .any(|s| !ttk_sample_valid(s.avg_ttk_ms, s.kills_total))
-                    {
-                        ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "※ 0 ms 点 = 该局 0 击杀（无 TTK 样本），不代表 0ms 击杀",
-                                "* 0 ms point = 0 kills (no TTK samples)",
-                            ))
-                            .size(10.0)
-                            .color(palette::TEXT_MUTED),
-                        );
-                    }
-                },
-            );
+                        "③ 最长不脱靶时间 (s) 进化走势",
+                        "3. Max On-Target Streak (s) Progression",
+                    ),
+                    |ui| {
+                        if let Some(i) = draw_progression_chart(
+                            ui,
+                            &labels,
+                            &streaks_sec,
+                            None,
+                            palette::CYAN,
+                            palette::RED,
+                            "s",
+                            current_idx,
+                            &matched,
+                            lang,
+                        ) {
+                            clicked_idx = Some(i);
+                        }
+                        if matched.iter().any(|s| s.max_on_target_streak_ms <= 0.0) {
+                            ui.label(
+                                RichText::new(tr(
+                                    lang,
+                                    "※ 0 s 点 = 旧存档未记录该字段（点击该局加载回放后将自动补算）",
+                                    "* 0 s point = legacy run without cached streak (auto-backfilled on open)",
+                                ))
+                                .size(10.0)
+                                .color(palette::TEXT_MUTED),
+                            );
+                        }
+                    },
+                );
+            } else {
+                render_section_card(
+                    &mut cols[0],
+                    tr(
+                        lang,
+                        "③ 平均 TTK (Avg TTK ms) 进化走势",
+                        "3. Avg TTK (ms) Progression",
+                    ),
+                    |ui| {
+                        if let Some(i) = draw_progression_chart(
+                            ui,
+                            &labels,
+                            &ttks,
+                            None,
+                            palette::CYAN,
+                            palette::RED,
+                            "ms",
+                            current_idx,
+                            &matched,
+                            lang,
+                        ) {
+                            clicked_idx = Some(i);
+                        }
+                        if matched
+                            .iter()
+                            .any(|s| !ttk_sample_valid(s.avg_ttk_ms, s.kills_total))
+                        {
+                            ui.label(
+                                RichText::new(tr(
+                                    lang,
+                                    "※ 0 ms 点 = 该局 0 击杀（无 TTK 样本），不代表 0ms 击杀",
+                                    "* 0 ms point = 0 kills (no TTK samples)",
+                                ))
+                                .size(10.0)
+                                .color(palette::TEXT_MUTED),
+                            );
+                        }
+                    },
+                );
+            }
             render_section_card(
                 &mut cols[1],
                 tr(
@@ -319,6 +365,38 @@ impl TelemetryTab for ProgressionTab {
                 },
             );
         });
+
+        if matched.len() >= 2 {
+            let (base_metrics, cur_metrics) =
+                CompareMetrics::pair_from_report_and_history(report, &history_excl);
+            let conclusions =
+                generate_preset_conclusions_i18n(&base_metrics, &cur_metrics, lang);
+            let prog_subtitle = if lang == UiLang::Zh {
+                format!(
+                    "{} vs 同场景历史均值 ({} 局)",
+                    if is_agg { "当前聚合均值" } else { "本局" },
+                    history_excl.len()
+                )
+            } else {
+                format!(
+                    "{} vs Scenario Avg ({} runs)",
+                    if is_agg {
+                        "Aggregated Mean"
+                    } else {
+                        "Current Run"
+                    },
+                    history_excl.len()
+                )
+            };
+            ui.add_space(10.0);
+            render_conclusions_card(
+                ui,
+                &conclusions,
+                lang,
+                Some(&prog_subtitle),
+                "progression_comparison_insights_scroll",
+            );
+        }
 
         if let Some(idx) = clicked_idx {
             if let Some(entry) = matched.get(idx) {
@@ -395,16 +473,42 @@ fn draw_progression_comparison_table(
     let cur_ldlj = report.smoothness_and_mechanics.log_dimensionless_jerk_avg;
     let cur_eff = report.target_switching.avg_path_efficiency_ratio * 100.0;
 
+    let is_tracking = kpi_metric_mode(report) == KpiMetricMode::BeamTracking;
     let cur_ttk_ok = ttk_sample_valid(
         report.overall_summary.avg_ttk_ms,
         report.overall_summary.kills_total,
     );
 
+    let streak_hist: Vec<f32> = history
+        .iter()
+        .filter(|s| s.max_on_target_streak_ms > 0.0)
+        .map(|s| s.max_on_target_streak_ms / 1000.0)
+        .collect();
+    let avg_streak_sec = if streak_hist.is_empty() {
+        f32::NAN
+    } else {
+        streak_hist.iter().sum::<f32>() / streak_hist.len() as f32
+    };
+    let pb_streak_sec = streak_hist.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let cur_streak_sec = report.tracking_analysis.max_on_target_streak_ms.max(0.0) / 1000.0;
+
     // (指标名, 本局, 均值, PB, 单位, 越高越好, 是否有有效样本)
-    let rows: [(&str, f32, f32, f32, &str, bool, bool); 7] = [
+    let mut rows: Vec<(&str, f32, f32, f32, &str, bool, bool)> = vec![
         ("Official Score", cur_score, avg_score, pb_score, "", true, true),
         ("Accuracy", cur_acc, avg_acc, pb_acc, "%", true, true),
-        (
+    ];
+    if is_tracking {
+        rows.push((
+            tr(lang, "最长不脱靶时间", "Max On-Target Streak"),
+            cur_streak_sec,
+            avg_streak_sec,
+            pb_streak_sec,
+            " s",
+            true,
+            cur_streak_sec > 0.0 && !streak_hist.is_empty(),
+        ));
+    } else {
+        rows.push((
             "Avg TTK",
             cur_ttk,
             avg_ttk,
@@ -412,20 +516,24 @@ fn draw_progression_comparison_table(
             " ms",
             false,
             cur_ttk_ok && !ttk_hist.is_empty(),
-        ),
-        ("Overshoot", cur_over, avg_over, pb_over, "%", false, true),
-        ("On-Target Initial", cur_ont, avg_ont, pb_ont, "%", true, true),
-        (
-            tr(lang, "LDLJ (平滑度)", "LDLJ (Smoothness)"),
-            cur_ldlj,
-            avg_ldlj,
-            pb_ldlj,
-            "",
-            true,
-            true,
-        ),
-        ("Path Efficiency", cur_eff, avg_eff, pb_eff, "%", true, true),
-    ];
+        ));
+    }
+    if !is_tracking {
+        rows.push(("Overshoot", cur_over, avg_over, pb_over, "%", false, true));
+        rows.push(("On-Target Initial", cur_ont, avg_ont, pb_ont, "%", true, true));
+    }
+    rows.push((
+        tr(lang, "LDLJ (平滑度)", "LDLJ (Smoothness)"),
+        cur_ldlj,
+        avg_ldlj,
+        pb_ldlj,
+        "",
+        true,
+        true,
+    ));
+    if !is_tracking {
+        rows.push(("Path Efficiency", cur_eff, avg_eff, pb_eff, "%", true, true));
+    }
 
     let cur_col_hdr = if is_agg {
         tr(lang, "当前均值", "Current Mean")
@@ -450,12 +558,16 @@ fn draw_progression_comparison_table(
 
             for (name, cur, avg, pb, unit, higher_is_better, available) in rows {
                 if !available {
-                    // 无有效击杀样本：全部显示「—」，既不参与均值，也不参与 PB 判定
+                    // 无有效样本：全部显示「—」，既不参与均值，也不参与 PB 判定
                     ui.label(RichText::new(name).strong().color(palette::TEXT_PRIMARY));
                     ui.label(RichText::new("—").strong().color(palette::TEXT_MUTED));
                     ui.label(
-                        RichText::new(tr(lang, "—（0 击杀局不计入）", "— (0-kill excluded)"))
-                            .color(palette::TEXT_MUTED),
+                        RichText::new(if is_tracking {
+                            tr(lang, "—（暂无历史样本）", "— (no samples)")
+                        } else {
+                            tr(lang, "—（0 击杀局不计入）", "— (0-kill excluded)")
+                        })
+                        .color(palette::TEXT_MUTED),
                     );
                     ui.label(RichText::new("—").color(palette::TEXT_MUTED));
                     ui.label(RichText::new("—").strong().color(palette::TEXT_MUTED));
@@ -505,10 +617,11 @@ fn draw_progression_comparison_table(
             }
         });
 
-        if history
+    if !is_tracking
+        && history
             .iter()
             .any(|s| !ttk_sample_valid(s.avg_ttk_ms, s.kills_total))
-        {
+    {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(match lang {
@@ -716,7 +829,17 @@ fn draw_progression_chart(
                 "Score: {:.1}  |  Kills: {}  |  Acc: {:.1}%",
                 s.official_score, s.kills_total, s.accuracy_pct
             ));
-            ui.label(if ttk_sample_valid(s.avg_ttk_ms, s.kills_total) {
+            ui.label(if s.category == ScenarioCategory::Tracking {
+                if s.max_on_target_streak_ms > 0.0 {
+                    format!(
+                        "{}: {}",
+                        tr(lang, "最长不脱靶", "Max Streak"),
+                        format_streak_duration(s.max_on_target_streak_ms)
+                    )
+                } else {
+                    tr(lang, "最长不脱靶: —", "Max Streak: —").to_string()
+                }
+            } else if ttk_sample_valid(s.avg_ttk_ms, s.kills_total) {
                 format!("Avg TTK: {:.1} ms", s.avg_ttk_ms)
             } else {
                 tr(lang, "Avg TTK: —（0 击杀无样本）", "Avg TTK: — (0 kills)").to_string()

@@ -150,8 +150,8 @@ impl TelemetryTab for HeatmapTab {
                 ),
                 tr(
                     lang,
-                    "因离线回填缺少 UE4 实时 3D 靶标世界坐标，所有 shot_events 的 (u_norm, v_norm, r_norm) 均为 (0.0, 0.0, 0.0) 占位。已自动拦截靶面散点与五环/四象限渲染，避免误判为 100% 靶心命中！请切换至「反应 & 动力学 / 平滑 & 疲劳 / 逐发时序」查看真实鼠标轨迹指标，或在「AI 教练」查看降级诊断简报。",
-                    "Because offline backfill lacks UE4 3D target coordinates, all shot_events use (0.0, 0.0, 0.0) placeholders. Target scatter and ring/quadrant rendering are blocked to avoid false 100% bullseye readings. Switch to Reaction & Kinetics / Smoothness & Fatigue / Timeline or AI Coach for valid trajectory metrics.",
+                    "因离线回填缺少 UE4 实时 3D 靶标世界坐标，所有 shot_events 的 (u_norm, v_norm, r_norm) 均为 (0.0, 0.0, 0.0) 占位。已自动拦截靶面散点与五环/四象限渲染，避免误判为 100% 靶心命中！请切换至「反应 & 动力学 / 平滑 & 疲劳 / 逐发时序」查看真实鼠标轨迹指标，或在左侧导航「AI 教练」查看降级诊断简报。",
+                    "Because offline backfill lacks UE4 3D target coordinates, all shot_events use (0.0, 0.0, 0.0) placeholders. Target scatter and ring/quadrant rendering are blocked to avoid false 100% bullseye readings. Switch to Reaction & Kinetics / Smoothness & Fatigue / Timeline, or AI Coach in the left navigation, for valid trajectory metrics.",
                 ),
             );
             ui.add_space(8.0);

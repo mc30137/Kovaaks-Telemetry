@@ -1,4 +1,4 @@
-//! 8 大标签页的子模块集合与跨 Tab 共享上下文（`src/gui/tabs/mod.rs`）。
+//! History 页标签页的子模块集合与跨 Tab 共享上下文（`src/gui/tabs/mod.rs`）。
 //!
 //! 每个子模块只负责单一 Tab 的状态与绘制；跨 Tab 交互（选中子弹、请求切换标签页、
 //! 请求加载其它对局）统一通过 [`TabSharedContext`] 传递，避免相互直接依赖。
@@ -30,9 +30,8 @@ pub(crate) enum ActiveTabId {
     MechanicsFatigue = 3,
     TimelineInspector = 4,
     Progression = 5,
-    /// 2D/3D 轻量化遥测回放（任务包 G，位于 AI 教练左侧）
+    /// 2D/3D 轻量化遥测回放（任务包 G）
     Replay = 6,
-    AiCoachBrief = 7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

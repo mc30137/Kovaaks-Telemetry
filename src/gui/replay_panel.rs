@@ -1,4 +1,4 @@
-//! 第 8 个标签页 —— 2D/3D 双模轻量化遥测回放（`src/gui/replay_panel.rs`）。
+//! 第 7 个标签页 —— 2D/3D 双模轻量化遥测回放（`src/gui/replay_panel.rs`）。
 //!
 //! # 核心特性（Task G + Task K 升级版）
 //! - **CS2 Demo 风格时间轴**：底部 86px 进度台，显示 `MM:SS.dd / MM:SS.dd` 百分秒时间戳与 `Tick #cur / #total`、
@@ -18,6 +18,7 @@ use eframe::egui::{
 
 use crate::collector::sensitivity::{detect_kovaaks_palette, DetectedKovaaksPalette};
 use crate::gui::app::{TabSharedContext, TelemetryTab};
+use crate::gui::data::format_timestamp_short;
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::replay_math::{
     angular_speed_deg_s, collider_half_extent_cm, direction_from_pitch_yaw,
@@ -138,6 +139,8 @@ pub(crate) struct ReplayTab {
     pub(crate) custom_floor_rgb: [u8; 3],
     /// 用户单独设置的自定义天空/深景底色
     pub(crate) custom_sky_rgb: [u8; 3],
+    /// 是否开启「当前对局 vs 对比基准」双局并排同步回放
+    pub(crate) compare_sync_enabled: bool,
 }
 
 impl ReplayTab {
@@ -159,6 +162,7 @@ impl ReplayTab {
             custom_floor_rgb: kv_pal.floor_rgb,
             custom_sky_rgb: kv_pal.sky_rgb,
             kovaaks_palette: kv_pal,
+            compare_sync_enabled: false,
         }
     }
 
@@ -281,20 +285,20 @@ impl ReplayTab {
     }
 
     /// 对局切换时复位播放状态，避免沿用上一局的播放头
-    fn sync_session(&mut self, seq: &ReplaySequence, path: Option<&std::path::Path>) {
+    fn sync_session(&mut self, dur_ms: f32, path: Option<&std::path::Path>) {
         if self.last_session.as_deref() != path {
             self.last_session = path.map(|p| p.to_path_buf());
             self.playhead_ms = 0.0;
             self.playing = false;
         }
-        self.playhead_ms = self.playhead_ms.clamp(0.0, seq.duration_ms as f32);
+        self.playhead_ms = self.playhead_ms.clamp(0.0, dur_ms.max(0.0));
     }
 
-    fn toggle_play(&mut self, seq: &ReplaySequence) {
+    fn toggle_play(&mut self, dur_ms: f32) {
         if self.playing {
             self.playing = false;
         } else {
-            if self.playhead_ms >= seq.duration_ms as f32 - 1.0 {
+            if self.playhead_ms >= dur_ms - 1.0 {
                 self.playhead_ms = 0.0;
             }
             self.playing = true;
@@ -334,35 +338,35 @@ impl ReplayTab {
         self.playing = true;
     }
 
-    fn handle_keyboard_shortcuts(&mut self, ui: &egui::Ui, seq: &ReplaySequence) {
+    fn handle_keyboard_shortcuts(&mut self, ui: &egui::Ui, step_ms: f32, dur_ms: f32) {
         if ui.ctx().wants_keyboard_input() {
             return;
         }
-        let step_ms = seq.base_interval_ms.max(1) as f32;
-        let dur = seq.duration_ms as f32;
+        let step = step_ms.max(1.0);
+        let dur = dur_ms.max(0.0);
         ui.input(|i| {
             if i.key_pressed(egui::Key::Space) {
-                self.toggle_play(seq);
+                self.toggle_play(dur);
             }
             let mult = if i.modifiers.shift { 10.0 } else { 1.0 };
             if i.key_pressed(egui::Key::ArrowLeft) {
                 self.playing = false;
-                self.playhead_ms = (self.playhead_ms - step_ms * mult).clamp(0.0, dur);
+                self.playhead_ms = (self.playhead_ms - step * mult).clamp(0.0, dur);
             }
             if i.key_pressed(egui::Key::ArrowRight) {
                 self.playing = false;
-                self.playhead_ms = (self.playhead_ms + step_ms * mult).clamp(0.0, dur);
+                self.playhead_ms = (self.playhead_ms + step * mult).clamp(0.0, dur);
             }
         });
     }
 
-    fn advance(&mut self, ui: &egui::Ui, seq: &ReplaySequence) {
+    fn advance(&mut self, ui: &egui::Ui, dur_ms: f32) {
         if !self.playing {
             return;
         }
         let dt = ui.input(|i| i.stable_dt).min(0.05);
         self.playhead_ms += dt * 1000.0 * self.speed();
-        let dur = seq.duration_ms as f32;
+        let dur = dur_ms.max(0.0);
         if self.playhead_ms >= dur {
             self.playhead_ms = dur;
             self.playing = false;
@@ -455,12 +459,21 @@ impl TelemetryTab for ReplayTab {
             return;
         }
 
-        self.sync_session(seq, ctx_state.current_session_path);
-        self.handle_keyboard_shortcuts(ui, seq);
-        self.advance(ui, seq);
+        let compare_seq = ctx_state.compare_replay.filter(|s| s.is_playable());
+        let dual_active = self.compare_sync_enabled && compare_seq.is_some();
+        let effective_dur_ms = if let Some(cmp) = compare_seq.filter(|_| self.compare_sync_enabled)
+        {
+            seq.duration_ms.max(cmp.duration_ms) as f32
+        } else {
+            seq.duration_ms as f32
+        };
+        let step_ms = seq.base_interval_ms.max(1) as f32;
+
+        self.sync_session(effective_dur_ms, ctx_state.current_session_path);
+        self.handle_keyboard_shortcuts(ui, step_ms, effective_dur_ms);
+        self.advance(ui, effective_dur_ms);
 
         let now_secs = ui.input(|i| i.time);
-        let mut requested_lang: Option<UiLang> = None;
 
         // ---- 顶部工具栏 ----
         egui::TopBottomPanel::top("replay_toolbar")
@@ -491,6 +504,35 @@ impl TelemetryTab for ReplayTab {
                         self.mode = ReplayViewMode::TargetPlane;
                     }
 
+                    if compare_seq.is_some() {
+                        let sync_lbl = if self.compare_sync_enabled {
+                            tr(lang, "双局同播:开", "Dual Sync:ON")
+                        } else {
+                            tr(lang, "双局同播:关", "Dual Sync:OFF")
+                        };
+                        if pill(ui, self.compare_sync_enabled, sync_lbl)
+                            .on_hover_text(tr(
+                                lang,
+                                "并排同步播放当前对局与对比基准的回放画面",
+                                "Play current run and baseline side by side in lockstep",
+                            ))
+                            .clicked()
+                        {
+                            self.compare_sync_enabled = !self.compare_sync_enabled;
+                        }
+                    } else if ctx_state.compare_report.is_some() {
+                        ui.label(
+                            RichText::new(tr(lang, "对比局无回放", "No Target Replay"))
+                                .size(10.5)
+                                .color(palette::TEXT_MUTED),
+                        )
+                        .on_hover_text(tr(
+                            lang,
+                            "当前所选对比基准缺少 .replay.json 侧车文件",
+                            "Selected comparison run has no .replay.json sidecar",
+                        ));
+                    }
+
                     ui.add_space(3.0);
                     let play_text = if self.playing {
                         tr(lang, "⏸ 暂停", "⏸ Pause")
@@ -498,7 +540,7 @@ impl TelemetryTab for ReplayTab {
                         tr(lang, "▶ 播放", "▶ Play")
                     };
                     if pill(ui, self.playing, play_text).clicked() {
-                        self.toggle_play(seq);
+                        self.toggle_play(effective_dur_ms);
                     }
 
                     for (i, s) in SPEED_STEPS.iter().enumerate() {
@@ -650,15 +692,6 @@ impl TelemetryTab for ReplayTab {
                             self.fov_idx = (self.fov_idx + 1) % FOV_STEPS.len();
                         }
                     }
-
-                    // 语言胶囊
-                    let lang_text = if lang == UiLang::Zh { "EN" } else { "中" };
-                    if pill(ui, false, lang_text).clicked() {
-                        requested_lang = Some(match lang {
-                            UiLang::Zh => UiLang::En,
-                            UiLang::En => UiLang::Zh,
-                        });
-                    }
                 });
             });
 
@@ -683,6 +716,7 @@ impl TelemetryTab for ReplayTab {
                     &painter,
                     scrub_resp.rect,
                     seq,
+                    effective_dur_ms,
                     lang,
                     &mut hovered_event,
                     &mut hovered_time_ms,
@@ -694,7 +728,7 @@ impl TelemetryTab for ReplayTab {
                         let track = timeline_track_rect(scrub_resp.rect);
                         let frac =
                             ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
-                        self.playhead_ms = frac * seq.duration_ms as f32;
+                        self.playhead_ms = frac * effective_dur_ms;
                         self.playing = false;
                     }
                 }
@@ -705,7 +739,7 @@ impl TelemetryTab for ReplayTab {
 
                     // CS2 Demo 风格数字时钟与 Tick 计数器
                     let cur_time_str = format_cs2_time_ms(self.playhead_ms);
-                    let tot_time_str = format_cs2_time_ms(seq.duration_ms as f32);
+                    let tot_time_str = format_cs2_time_ms(effective_dur_ms);
                     let cur_tick = seq.tick_at_ms(self.playhead_ms);
                     let tot_tick = seq.total_ticks();
 
@@ -825,43 +859,239 @@ impl TelemetryTab for ReplayTab {
                 );
                 let (resp, painter) = ui.allocate_painter(size, Sense::click_and_drag());
                 let canvas = resp.rect;
-                let clip = painter.with_clip_rect(canvas);
 
-                if let Some(frame) = seq.sample_at(self.playhead_ms) {
-                    match self.mode {
-                        ReplayViewMode::Fpv => paint_fpv(
-                            &clip,
-                            canvas,
+                if dual_active {
+                    if let Some(cmp_seq) = compare_seq {
+                        let divider_w = 6.0_f32;
+                        let half_w = ((canvas.width() - divider_w) * 0.5).max(32.0);
+                        let left_outer = Rect::from_min_max(
+                            canvas.left_top(),
+                            Pos2::new(canvas.left() + half_w, canvas.bottom()),
+                        );
+                        let right_outer = Rect::from_min_max(
+                            Pos2::new(canvas.left() + half_w + divider_w, canvas.top()),
+                            canvas.right_bottom(),
+                        );
+                        let divider_rect = Rect::from_min_max(
+                            Pos2::new(left_outer.right(), canvas.top()),
+                            Pos2::new(right_outer.left(), canvas.bottom()),
+                        );
+                        painter.rect_filled(divider_rect, 0.0, palette::BG_ROOT);
+                        painter.line_segment(
+                            [
+                                Pos2::new(divider_rect.center().x, divider_rect.top()),
+                                Pos2::new(divider_rect.center().x, divider_rect.bottom()),
+                            ],
+                            Stroke::new(1.0, palette::BORDER_STRONG),
+                        );
+
+                        let hdr_h = 26.0_f32.min(canvas.height() * 0.25);
+                        let left_hdr = Rect::from_min_max(
+                            left_outer.left_top(),
+                            Pos2::new(left_outer.right(), left_outer.top() + hdr_h),
+                        );
+                        let left_view = Rect::from_min_max(
+                            Pos2::new(left_outer.left(), left_hdr.bottom()),
+                            left_outer.right_bottom(),
+                        );
+                        let right_hdr = Rect::from_min_max(
+                            right_outer.left_top(),
+                            Pos2::new(right_outer.right(), right_outer.top() + hdr_h),
+                        );
+                        let right_view = Rect::from_min_max(
+                            Pos2::new(right_outer.left(), right_hdr.bottom()),
+                            right_outer.right_bottom(),
+                        );
+
+                        paint_replay_pane_header(
+                            &painter.with_clip_rect(left_hdr),
+                            left_hdr,
+                            palette::CYAN,
+                            tr(lang, "当前对局", "Current Run"),
+                            Some(report),
                             seq,
-                            &frame,
-                            self.trail_ms(),
-                            self.hfov(),
-                            vis_cfg,
-                            now_secs,
+                            self.playhead_ms,
                             lang,
-                        ),
-                        ReplayViewMode::TargetPlane => paint_target_plane(
-                            &clip,
-                            canvas,
-                            seq,
-                            &frame,
-                            self.trail_ms(),
-                            vis_cfg,
+                        );
+                        paint_replay_pane_header(
+                            &painter.with_clip_rect(right_hdr),
+                            right_hdr,
+                            palette::GOLD,
+                            tr(lang, "对比基准", "Baseline"),
+                            ctx_state.compare_report,
+                            cmp_seq,
+                            self.playhead_ms,
                             lang,
-                        ),
+                        );
+
+                        let left_t = self.playhead_ms.min(seq.duration_ms as f32);
+                        if let Some(frame) = seq.sample_at(left_t) {
+                            let left_clip = painter.with_clip_rect(left_view);
+                            match self.mode {
+                                ReplayViewMode::Fpv => paint_fpv(
+                                    &left_clip,
+                                    left_view,
+                                    seq,
+                                    &frame,
+                                    self.trail_ms(),
+                                    self.hfov(),
+                                    vis_cfg,
+                                    now_secs,
+                                    lang,
+                                ),
+                                ReplayViewMode::TargetPlane => paint_target_plane(
+                                    &left_clip,
+                                    left_view,
+                                    seq,
+                                    &frame,
+                                    self.trail_ms(),
+                                    vis_cfg,
+                                    lang,
+                                ),
+                            }
+                        }
+
+                        let right_t = self.playhead_ms.min(cmp_seq.duration_ms as f32);
+                        if let Some(frame) = cmp_seq.sample_at(right_t) {
+                            let right_clip = painter.with_clip_rect(right_view);
+                            match self.mode {
+                                ReplayViewMode::Fpv => paint_fpv(
+                                    &right_clip,
+                                    right_view,
+                                    cmp_seq,
+                                    &frame,
+                                    self.trail_ms(),
+                                    self.hfov(),
+                                    vis_cfg,
+                                    now_secs,
+                                    lang,
+                                ),
+                                ReplayViewMode::TargetPlane => paint_target_plane(
+                                    &right_clip,
+                                    right_view,
+                                    cmp_seq,
+                                    &frame,
+                                    self.trail_ms(),
+                                    vis_cfg,
+                                    lang,
+                                ),
+                            }
+                        }
+                    }
+                } else {
+                    let clip = painter.with_clip_rect(canvas);
+                    if let Some(frame) = seq.sample_at(self.playhead_ms) {
+                        match self.mode {
+                            ReplayViewMode::Fpv => paint_fpv(
+                                &clip,
+                                canvas,
+                                seq,
+                                &frame,
+                                self.trail_ms(),
+                                self.hfov(),
+                                vis_cfg,
+                                now_secs,
+                                lang,
+                            ),
+                            ReplayViewMode::TargetPlane => paint_target_plane(
+                                &clip,
+                                canvas,
+                                seq,
+                                &frame,
+                                self.trail_ms(),
+                                vis_cfg,
+                                lang,
+                            ),
+                        }
                     }
                 }
 
                 // 单击画布切换播放（不干扰拖拽）
                 if resp.clicked() {
-                    self.toggle_play(seq);
+                    self.toggle_play(effective_dur_ms);
                 }
             });
-
-        if let Some(new_lang) = requested_lang {
-            *ctx_state.requested_lang = Some(new_lang);
-        }
     }
+}
+
+// ============================================================================
+// 双局并排分屏页眉栏 & 3D 第一人称视口
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn paint_replay_pane_header(
+    painter: &egui::Painter,
+    rect: Rect,
+    accent: Color32,
+    role_tag: &str,
+    report: Option<&AiCoachSessionReport>,
+    seq: &ReplaySequence,
+    playhead_ms: f32,
+    lang: UiLang,
+) {
+    painter.rect_filled(rect, 0.0, palette::BG_PANEL);
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, palette::BORDER),
+    );
+    painter.rect_filled(
+        Rect::from_min_max(rect.left_top(), Pos2::new(rect.left() + 3.0, rect.bottom())),
+        0.0,
+        accent,
+    );
+
+    let left_text = if let Some(rep) = report {
+        let ts = format_timestamp_short(&rep.session_meta.timestamp_utc);
+        let ts_part = if ts.is_empty() {
+            String::new()
+        } else {
+            format!(" · {ts}")
+        };
+        format!(
+            "{role_tag}  ·  Score {:.1} · Acc {:.1}%{ts_part}",
+            rep.session_meta.integrity_check.official_score,
+            rep.overall_summary.accuracy_pct
+        )
+    } else {
+        role_tag.to_string()
+    };
+
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        left_text,
+        FontId::proportional(11.0),
+        accent,
+    );
+
+    let seq_dur = seq.duration_ms as f32;
+    let clamped_t = playhead_ms.clamp(0.0, seq_dur);
+    let ended = playhead_ms > seq_dur + 1.0;
+    let right_text = if ended {
+        format!(
+            "{} / {}  ({})",
+            format_cs2_time_ms(clamped_t),
+            format_cs2_time_ms(seq_dur),
+            tr(lang, "已结束", "Ended")
+        )
+    } else {
+        format!(
+            "{} / {}",
+            format_cs2_time_ms(clamped_t),
+            format_cs2_time_ms(seq_dur)
+        )
+    };
+    painter.text(
+        Pos2::new(rect.right() - 10.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        right_text,
+        FontId::monospace(10.5),
+        if ended {
+            palette::AMBER
+        } else {
+            palette::TEXT_SECONDARY
+        },
+    );
 }
 
 // ============================================================================
@@ -1911,17 +2141,19 @@ fn timeline_track_rect(outer: Rect) -> Rect {
 }
 
 impl ReplayTab {
+    #[allow(clippy::too_many_arguments)]
     fn paint_cs2_timeline(
         &self,
         painter: &egui::Painter,
         outer: Rect,
         seq: &ReplaySequence,
+        dur_ms_override: f32,
         lang: UiLang,
         hovered_event: &mut Option<usize>,
         hovered_time_ms: &mut Option<f32>,
     ) {
         let track = timeline_track_rect(outer);
-        let dur_ms = seq.duration_ms.max(1) as f32;
+        let dur_ms = dur_ms_override.max(seq.duration_ms as f32).max(1.0);
 
         // 1. 轨道槽与已播放进度填充
         painter.rect_filled(track, 4.0, Color32::from_rgb(18, 21, 27));
@@ -2457,15 +2689,18 @@ mod tests {
         let seq = ReplaySequence::build(&sample_replay(triple_frames()));
         let path = std::path::Path::new("unit_replay.json");
         let mut tab = ReplayTab::new();
-        tab.sync_session(&seq, Some(path));
+        tab.sync_session(seq.duration_ms as f32, Some(path));
         assert_eq!(tab.playhead_ms, 0.0);
 
         tab.playhead_ms = 4.0;
         tab.mode = ReplayViewMode::TargetPlane;
-        tab.sync_session(&seq, Some(path));
+        tab.sync_session(seq.duration_ms as f32, Some(path));
         assert_eq!(tab.playhead_ms, 4.0);
 
-        tab.sync_session(&seq, Some(std::path::Path::new("other.json")));
+        tab.sync_session(
+            seq.duration_ms as f32,
+            Some(std::path::Path::new("other.json")),
+        );
         assert_eq!(tab.playhead_ms, 0.0);
     }
 
@@ -2492,7 +2727,6 @@ mod tests {
         let mut shot = None;
         let mut req_tab = None;
         let mut req_session = None;
-        let mut req_lang = None;
         let sessions: Vec<SessionSummaryEntry> = Vec::new();
 
         for mode in [ReplayViewMode::Fpv, ReplayViewMode::TargetPlane] {
@@ -2509,7 +2743,8 @@ mod tests {
                 aggregated_run_count: 1,
                 replay: Some(&seq),
                 replay_error: None,
-                requested_lang: &mut req_lang,
+                compare_report: None,
+                compare_replay: None,
             };
             let out = ctx.run(raw_input.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -2519,6 +2754,79 @@ mod tests {
             assert!(
                 !out.shapes.is_empty(),
                 "{mode:?} 模式无绘制图元，回放面板可能未渲染"
+            );
+        }
+    }
+
+    #[test]
+    fn test_replay_panel_dual_compare_sync_render() {
+        use crate::gui::data::SessionSummaryEntry;
+
+        let frames_cur = vec![
+            ReplayFrameTuple(0, 0, 0, 1, vec![1], vec![]),
+            ReplayFrameTuple(8, 200, 0, 1, vec![], vec![(1, 10, 0, 0)]),
+            ReplayFrameTuple(8, 0, 0, 1, vec![], vec![]),
+        ];
+        let frames_cmp = vec![
+            ReplayFrameTuple(0, 0, 0, 1, vec![1], vec![]),
+            ReplayFrameTuple(8, 100, 0, 1, vec![], vec![]),
+            ReplayFrameTuple(8, 200, 0, 1, vec![], vec![]),
+            ReplayFrameTuple(8, 300, 0, 1, vec![], vec![]),
+            ReplayFrameTuple(8, 400, 0, 1, vec![], vec![]),
+        ];
+        let seq_cur = ReplaySequence::build(&sample_replay(frames_cur));
+        let mut cmp_raw = sample_replay(frames_cmp);
+        cmp_raw.duration_ms = 32;
+        let seq_cmp = ReplaySequence::build(&cmp_raw);
+        let report_cur = AiCoachSessionReport::default();
+        let report_cmp = AiCoachSessionReport::default();
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+
+        let mut tab = ReplayTab::new();
+        tab.compare_sync_enabled = true;
+        let mut shot = None;
+        let mut req_tab = None;
+        let mut req_session = None;
+        let sessions: Vec<SessionSummaryEntry> = Vec::new();
+        let cur_path = std::path::Path::new("dual_cur.json");
+
+        for mode in [ReplayViewMode::Fpv, ReplayViewMode::TargetPlane] {
+            tab.mode = mode;
+            tab.sync_session(seq_cur.duration_ms.max(seq_cmp.duration_ms) as f32, Some(cur_path));
+            // 超过当前局 (16ms) 但仍在对比局 (32ms) 内：不得被截断到 16ms
+            tab.playhead_ms = 24.0;
+            let mut ctx_state = TabSharedContext {
+                selected_shot_id: &mut shot,
+                requested_tab: &mut req_tab,
+                requested_session_path: &mut req_session,
+                current_session_path: Some(cur_path),
+                all_sessions: &sessions,
+                lang: UiLang::Zh,
+                is_aggregated_view: false,
+                aggregated_run_count: 1,
+                replay: Some(&seq_cur),
+                replay_error: None,
+                compare_report: Some(&report_cmp),
+                compare_replay: Some(&seq_cmp),
+            };
+            let out = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tab.ui(ui, &report_cur, &mut ctx_state);
+                });
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "双局同步回放 {mode:?} 模式无绘制图元"
+            );
+            assert!(
+                (tab.playhead_ms - 24.0).abs() < 1e-3,
+                "双局同播播放头应保留在较长局范围内 (24.0ms)，实际 {}",
+                tab.playhead_ms
             );
         }
     }

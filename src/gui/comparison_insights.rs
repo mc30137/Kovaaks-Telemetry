@@ -1,0 +1,925 @@
+//! 对局预设对比结论生成器与 UI 卡片（`src/gui/comparison_insights.rs`）。
+//!
+//! 通过比对「基准会话（Baseline）」与「当前会话（Current）」的关键遥测指标，
+//! 自动计算绝对差值并生成带正向/负向/中立语义标识的中英双语诊断结论，
+//! 降低用户直接阅读多维原始对比表格时的认知负担。
+
+use eframe::egui::{self, RichText, Ui};
+
+use crate::gui::data::{
+    has_smoothness_metrics, is_beam_tick_session, ttk_sample_valid, SessionSummaryEntry,
+};
+use crate::gui::i18n::{tr, UiLang};
+use crate::gui::theme::palette;
+use crate::gui::widgets::{render_mini_pill, render_section_card};
+use crate::types::AiCoachSessionReport;
+
+// ============================================================================
+// 预设诊断阈值（结合 KovaaK's 500Hz 实机遥测波动范围标定）
+// ============================================================================
+
+/// 命中率显著变化阈值（百分点）
+const ACC_THRESHOLD_PCT: f32 = 2.0;
+/// 反应时间显著变化阈值（毫秒：点击适用 TTFM，跟靶适用折返反应延迟）
+const RT_THRESHOLD_MS: f32 = 15.0;
+/// 平均击杀耗时 (TTK) 显著变化阈值（毫秒）
+const TTK_THRESHOLD_MS: f32 = 30.0;
+/// 平滑度综合评分（1–99 分制）显著变化阈值
+const SMOOTHNESS_THRESHOLD_PTS: f32 = 5.0;
+/// 过度拉枪（Overflick / Overshoot）比例显著变化阈值（百分点）
+const OVERFLICK_THRESHOLD_PCT: f32 = 3.0;
+/// 连续跟靶在靶保持率（Time on Target）显著变化阈值（百分点）
+const TIME_ON_TARGET_THRESHOLD_PCT: f32 = 2.5;
+
+/// 用于对局自动诊断对比的标准化指标快照。
+///
+/// 约定：
+/// - `ttk_ms <= 0.0`、`reaction_time_ms <= 0.0`、`smoothness_score <= 0.0`
+///   分别表示对应维度无有效样本，比对时自动跳过以免产出伪结论；
+/// - `overflick_unavailable = true` 表示光束会话或无有效甩枪样本，跳过 Overflick 比对；
+/// - `reaction_is_reversal = true` 表示 `reaction_time_ms` 源于跟靶折返反应延迟，而非点击起手视觉确认。
+#[derive(Debug, Clone, Default)]
+pub struct CompareMetrics {
+    /// 命中率（0.0–100.0 %）
+    pub accuracy: f32,
+    /// 平均击杀耗时（ms；`<= 0.0` 视为无效/0 击杀）
+    pub ttk_ms: f32,
+    /// 反应时间（ms；点击为 TTFM，跟靶为折返反应延迟；`<= 0.0` 视为无效）
+    pub reaction_time_ms: f32,
+    /// 平滑度评分（1.0–99.0，数值越高越好；`<= 0.0` 视为无效）
+    pub smoothness_score: f32,
+    /// 拉枪过头（Overflick / Overshoot）比例（0.0–100.0 %）
+    pub overflick_rate: f32,
+    /// 是否缺失有效 Overflick 样本（光束会话或 `total_flicks_analyzed == 0`）
+    pub overflick_unavailable: bool,
+    /// 反应时间是否来自跟靶折返延迟（用于区分文案中的点击起手 vs 跟靶折返）
+    pub reaction_is_reversal: bool,
+    /// 连续跟靶在靶保持率（%）；仅当 `tracking_analysis.applicable == true` 时有效
+    pub time_on_target_pct: Option<f32>,
+}
+
+/// 诊断结论的情感极性分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsightType {
+    /// 正向提升
+    Positive,
+    /// 退步或需要留意的隐患
+    Negative,
+    /// 差异不明显，表现稳定
+    Neutral,
+}
+
+/// 单条自然语言预设诊断结论。
+#[derive(Debug, Clone)]
+pub struct Conclusion {
+    /// 结论极性（提升 / 隐患 / 稳定）
+    pub insight_type: InsightType,
+    /// 面向玩家的诊断说明文本
+    pub text: String,
+}
+
+impl Conclusion {
+    /// 转换为 `egui` 富文本，使用微软雅黑原生可渲染符号与 Aimlabs Pro 主题色。
+    pub fn to_rich_text(&self) -> RichText {
+        match self.insight_type {
+            InsightType::Positive => {
+                RichText::new(format!("▲ {}", self.text)).color(palette::GREEN)
+            }
+            InsightType::Negative => {
+                RichText::new(format!("▼ {}", self.text)).color(palette::RED)
+            }
+            InsightType::Neutral => {
+                RichText::new(format!("● {}", self.text)).color(palette::TEXT_SECONDARY)
+            }
+        }
+    }
+}
+
+/// 将实机 `LDLJ`、8–25Hz 高频震颤占比与稳态速度 CV 映射为 1–99 综合平滑度评分（越高越稳）。
+///
+/// 若三项指标全部为 0（无有效运动学样本），返回 `0.0` 作为缺失哨兵值。
+pub fn compute_smoothness_score(ldlj: f32, tremor_ratio: f32, velocity_cv: f32) -> f32 {
+    if ldlj == 0.0 && tremor_ratio <= 0.0 && velocity_cv == 0.0 {
+        return 0.0;
+    }
+    (98.0
+        - (ldlj.abs() - 4.0).max(0.0) * 3.8
+        - tremor_ratio.clamp(0.0, 0.50) * 70.0
+        - (velocity_cv - 0.20).max(0.0) * 25.0)
+        .clamp(1.0, 99.0)
+}
+
+/// 仅基于 `LDLJ` 计算平滑度评分（1–99 分），供历史摘要条目与单局同口径横向比对使用。
+///
+/// 若 `ldlj == 0.0`（缺失平滑度样本），返回 `0.0`。
+pub fn compute_ldlj_only_smoothness_score(ldlj: f32) -> f32 {
+    if ldlj == 0.0 {
+        return 0.0;
+    }
+    (98.0 - (ldlj.abs() - 4.0).max(0.0) * 3.8).clamp(1.0, 99.0)
+}
+
+impl CompareMetrics {
+    /// 从完整单局或聚合后的 [`AiCoachSessionReport`] 提取可比对指标快照。
+    ///
+    /// - 严格遵守 0 击杀无 TTK、光束逐 tick 会话不产出伪 TTFM / 伪 Overflick 等解算契约；
+    /// - 跟靶场景在无点击 TTFM 时自动回退到 `reversal_reaction_latency_ms_avg` 并附带在靶率。
+    pub fn from_report(report: &AiCoachSessionReport) -> Self {
+        let sum = &report.overall_summary;
+        let is_beam = is_beam_tick_session(report);
+
+        let ttk_ms = if ttk_sample_valid(sum.avg_ttk_ms, sum.kills_total) {
+            sum.avg_ttk_ms
+        } else {
+            0.0
+        };
+
+        let (reaction_time_ms, reaction_is_reversal) =
+            if !is_beam && report.reaction_time_funnel_ms.ttfm_visual_confirmation_avg > 0.0 {
+                (
+                    report.reaction_time_funnel_ms.ttfm_visual_confirmation_avg,
+                    false,
+                )
+            } else if report.tracking_analysis.applicable
+                && report.tracking_analysis.reversal_reaction_latency_ms_avg > 0.0
+            {
+                (
+                    report.tracking_analysis.reversal_reaction_latency_ms_avg,
+                    true,
+                )
+            } else {
+                (0.0, false)
+            };
+
+        let sm = &report.smoothness_and_mechanics;
+        let smoothness_score = if has_smoothness_metrics(report)
+            && (sm.log_dimensionless_jerk_avg != 0.0
+                || sm.velocity_cv_steady != 0.0
+                || sm.high_freq_tremor_8_25hz_power_ratio > 0.0)
+        {
+            compute_smoothness_score(
+                sm.log_dimensionless_jerk_avg,
+                sm.high_freq_tremor_8_25hz_power_ratio,
+                sm.velocity_cv_steady,
+            )
+        } else {
+            0.0
+        };
+
+        let overflick_unavailable = is_beam || report.flick_kinetics.total_flicks_analyzed == 0;
+        let overflick_rate = if overflick_unavailable {
+            0.0
+        } else {
+            report
+                .flick_kinetics
+                .initial_landing_classification_pct
+                .overshoot
+        };
+
+        let time_on_target_pct = if report.tracking_analysis.applicable {
+            Some(report.tracking_analysis.time_on_target_pct)
+        } else {
+            None
+        };
+
+        Self {
+            accuracy: sum.accuracy_pct,
+            ttk_ms,
+            reaction_time_ms,
+            smoothness_score,
+            overflick_rate,
+            overflick_unavailable,
+            reaction_is_reversal,
+            time_on_target_pct,
+        }
+    }
+
+    /// 构造「同场景历史均值 (`base`) vs 当前会话 (`current`)」的严格同口径指标对。
+    ///
+    /// 因轻量级历史摘要 [`SessionSummaryEntry`] 不缓存逐发 TTFM、8–25Hz 震颤与在靶率，
+    /// 此处统一将双方平滑度校准为纯 `LDLJ` 口径，并关闭反应时间与在靶率对比，避免跨口径失真。
+    pub(crate) fn pair_from_report_and_history(
+        report: &AiCoachSessionReport,
+        history: &[&SessionSummaryEntry],
+    ) -> (Self, Self) {
+        if history.is_empty() {
+            return (Self::default(), Self::default());
+        }
+
+        let n = history.len() as f32;
+        let base_acc = history.iter().map(|s| s.accuracy_pct).sum::<f32>() / n;
+        let cur_acc = report.overall_summary.accuracy_pct;
+
+        // TTK 仅统计有效击杀局，双方都有效时才纳入对比
+        let valid_ttks: Vec<f32> = history
+            .iter()
+            .filter(|s| ttk_sample_valid(s.avg_ttk_ms, s.kills_total))
+            .map(|s| s.avg_ttk_ms)
+            .collect();
+        let cur_ttk_ok = ttk_sample_valid(
+            report.overall_summary.avg_ttk_ms,
+            report.overall_summary.kills_total,
+        );
+        let (base_ttk, cur_ttk) = if !valid_ttks.is_empty() && cur_ttk_ok {
+            let avg_ttk = valid_ttks.iter().sum::<f32>() / valid_ttks.len() as f32;
+            (avg_ttk, report.overall_summary.avg_ttk_ms)
+        } else {
+            (0.0, 0.0)
+        };
+
+        // 平滑度统一采用 LDLJ 单指标口径，确保历史均值与当前局分制完全一致
+        let valid_ldljs: Vec<f32> = history
+            .iter()
+            .filter(|s| s.ldlj != 0.0)
+            .map(|s| s.ldlj)
+            .collect();
+        let cur_ldlj = report.smoothness_and_mechanics.log_dimensionless_jerk_avg;
+        let (base_smooth, cur_smooth) = if !valid_ldljs.is_empty() && cur_ldlj != 0.0 {
+            let avg_ldlj = valid_ldljs.iter().sum::<f32>() / valid_ldljs.len() as f32;
+            (
+                compute_ldlj_only_smoothness_score(avg_ldlj),
+                compute_ldlj_only_smoothness_score(cur_ldlj),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        let is_beam = is_beam_tick_session(report);
+        let history_has_flick = history
+            .iter()
+            .any(|s| s.overshoot_pct > 0.0 || s.on_target_initial_pct > 0.0);
+        let overflick_ok =
+            !is_beam && report.flick_kinetics.total_flicks_analyzed > 0 && history_has_flick;
+        let (base_overflick, cur_overflick, overflick_unavailable) = if overflick_ok {
+            let avg_over = history.iter().map(|s| s.overshoot_pct).sum::<f32>() / n;
+            (
+                avg_over,
+                report
+                    .flick_kinetics
+                    .initial_landing_classification_pct
+                    .overshoot,
+                false,
+            )
+        } else {
+            (0.0, 0.0, true)
+        };
+
+        let base = Self {
+            accuracy: base_acc,
+            ttk_ms: base_ttk,
+            reaction_time_ms: 0.0,
+            smoothness_score: base_smooth,
+            overflick_rate: base_overflick,
+            overflick_unavailable,
+            reaction_is_reversal: false,
+            time_on_target_pct: None,
+        };
+        let current = Self {
+            accuracy: cur_acc,
+            ttk_ms: cur_ttk,
+            reaction_time_ms: 0.0,
+            smoothness_score: cur_smooth,
+            overflick_rate: cur_overflick,
+            overflick_unavailable,
+            reaction_is_reversal: false,
+            time_on_target_pct: None,
+        };
+        (base, current)
+    }
+}
+
+/// 默认中文版预设结论生成器（兼容单语调用入口）。
+pub fn generate_preset_conclusions(
+    base: &CompareMetrics,
+    current: &CompareMetrics,
+) -> Vec<Conclusion> {
+    generate_preset_conclusions_i18n(base, current, UiLang::Zh)
+}
+
+/// 比对两组标准指标并生成中英双语自然语言预设结论。
+///
+/// 仅当对比双方在某一维度均具备有效遥测样本时才执行阈值判断；
+/// 若所有有效维度均未越过显著变化门槛，则输出一条中立稳定提示。
+pub fn generate_preset_conclusions_i18n(
+    base: &CompareMetrics,
+    current: &CompareMetrics,
+    lang: UiLang,
+) -> Vec<Conclusion> {
+    let mut insights = Vec::new();
+
+    // 1. 命中率 (Accuracy)
+    let acc_diff = current.accuracy - base.accuracy;
+    if acc_diff >= ACC_THRESHOLD_PCT {
+        insights.push(Conclusion {
+            insight_type: InsightType::Positive,
+            text: match lang {
+                UiLang::Zh => format!(
+                    "命中率显著提升 (+{:.1}%)，控枪稳定性更好，有效输出明显增加。",
+                    acc_diff
+                ),
+                UiLang::En => format!(
+                    "Accuracy improved significantly (+{:.1}%), indicating steadier crosshair control and higher effective output.",
+                    acc_diff
+                ),
+            },
+        });
+    } else if acc_diff <= -ACC_THRESHOLD_PCT {
+        insights.push(Conclusion {
+            insight_type: InsightType::Negative,
+            text: match lang {
+                UiLang::Zh => format!(
+                    "命中率出现下滑 ({:.1}%)，可能存在瞄准疲劳、注意力不集中或发力习惯改变。",
+                    acc_diff
+                ),
+                UiLang::En => format!(
+                    "Accuracy dropped ({:.1}%), possibly due to aiming fatigue, drift in focus, or inconsistent tension.",
+                    acc_diff
+                ),
+            },
+        });
+    }
+
+    // 2. 反应时间 (点击场景为 TTFM 起手反应，跟靶场景为折返反应延迟)
+    if base.reaction_time_ms > 0.0 && current.reaction_time_ms > 0.0 {
+        let rt_diff = base.reaction_time_ms - current.reaction_time_ms;
+        let is_reversal = base.reaction_is_reversal || current.reaction_is_reversal;
+        if rt_diff >= RT_THRESHOLD_MS {
+            insights.push(Conclusion {
+                insight_type: InsightType::Positive,
+                text: match (lang, is_reversal) {
+                    (UiLang::Zh, false) => format!(
+                        "起手反应变快 (-{:.0}ms)，视觉确认到肌肉发力的链路更加通畅。",
+                        rt_diff
+                    ),
+                    (UiLang::Zh, true) => format!(
+                        "目标折返反应变快 (-{:.0}ms)，变向读秒与手腕跟随衔接更敏捷。",
+                        rt_diff
+                    ),
+                    (UiLang::En, false) => format!(
+                        "Initial reaction (TTFM) got faster (-{:.0} ms), showing cleaner visual-to-motor initiation.",
+                        rt_diff
+                    ),
+                    (UiLang::En, true) => format!(
+                        "Reversal reaction got faster (-{:.0} ms), adapting quicker to sudden target direction changes.",
+                        rt_diff
+                    ),
+                },
+            });
+        } else if rt_diff <= -RT_THRESHOLD_MS {
+            insights.push(Conclusion {
+                insight_type: InsightType::Negative,
+                text: match (lang, is_reversal) {
+                    (UiLang::Zh, false) => format!(
+                        "起手反应变慢 (+{:.0}ms)，可能受到局部肌肉疲劳或精力分散的影响。",
+                        -rt_diff
+                    ),
+                    (UiLang::Zh, true) => format!(
+                        "目标折返反应变慢 (+{:.0}ms)，变向瞬间的视觉预测或跟手切换略显滞后。",
+                        -rt_diff
+                    ),
+                    (UiLang::En, false) => format!(
+                        "Initial reaction (TTFM) slowed down (+{:.0} ms), likely reflecting localized fatigue or lapse in focus.",
+                        -rt_diff
+                    ),
+                    (UiLang::En, true) => format!(
+                        "Reversal reaction slowed down (+{:.0} ms), indicating delayed read or recovery on direction switches.",
+                        -rt_diff
+                    ),
+                },
+            });
+        }
+    }
+
+    // 3. 击杀耗时 (TTK)
+    if base.ttk_ms > 0.0 && current.ttk_ms > 0.0 {
+        let ttk_diff = base.ttk_ms - current.ttk_ms;
+        if ttk_diff >= TTK_THRESHOLD_MS {
+            insights.push(Conclusion {
+                insight_type: InsightType::Positive,
+                text: match lang {
+                    UiLang::Zh => format!(
+                        "平均击杀耗时缩短 {:.0}ms，目标确认与切换效率有大幅提高。",
+                        ttk_diff
+                    ),
+                    UiLang::En => format!(
+                        "Average TTK improved by {:.0} ms, showing faster target confirmation and switching pace.",
+                        ttk_diff
+                    ),
+                },
+            });
+        } else if ttk_diff <= -TTK_THRESHOLD_MS {
+            insights.push(Conclusion {
+                insight_type: InsightType::Negative,
+                text: match lang {
+                    UiLang::Zh => format!(
+                        "平均击杀耗时增加 {:.0}ms，清靶效率下降，需注意目标切换时的连贯性。",
+                        -ttk_diff
+                    ),
+                    UiLang::En => format!(
+                        "Average TTK slowed by {:.0} ms, lowering clearing efficiency; focus on smoother target transitions.",
+                        -ttk_diff
+                    ),
+                },
+            });
+        }
+    }
+
+    // 4. 平滑度 (Smoothness)
+    if base.smoothness_score > 0.0 && current.smoothness_score > 0.0 {
+        let smooth_diff = current.smoothness_score - base.smoothness_score;
+        if smooth_diff >= SMOOTHNESS_THRESHOLD_PTS {
+            insights.push(Conclusion {
+                insight_type: InsightType::Positive,
+                text: match lang {
+                    UiLang::Zh => format!(
+                        "平滑度评分提高 (+{:.1})，轨迹抖动减少，跟枪与拉枪过程更加线性。",
+                        smooth_diff
+                    ),
+                    UiLang::En => format!(
+                        "Smoothness score rose (+{:.1}), with less trajectory jitter and more linear mouse motion.",
+                        smooth_diff
+                    ),
+                },
+            });
+        } else if smooth_diff <= -SMOOTHNESS_THRESHOLD_PTS {
+            insights.push(Conclusion {
+                insight_type: InsightType::Negative,
+                text: match lang {
+                    UiLang::Zh => format!(
+                        "平滑度下降 ({:.1})，微调修正动作或高频抖动增多，建议注意手腕与手臂放松，避免僵硬。",
+                        smooth_diff
+                    ),
+                    UiLang::En => format!(
+                        "Smoothness score dropped ({:.1}), with more micro-jitter or corrections; relax wrist/arm grip tension.",
+                        smooth_diff
+                    ),
+                },
+            });
+        }
+    }
+
+    // 5. 过度拉枪 (Overflick / Overshoot)
+    if !base.overflick_unavailable && !current.overflick_unavailable {
+        let overflick_diff = current.overflick_rate - base.overflick_rate;
+        if overflick_diff >= OVERFLICK_THRESHOLD_PCT {
+            insights.push(Conclusion {
+                insight_type: InsightType::Negative,
+                text: match lang {
+                    UiLang::Zh => format!(
+                        "Overflick（拉枪过头）比例增加 (+{:.1}%)，发力可能过猛，建议检查末端减速或加强急停控制。",
+                        overflick_diff
+                    ),
+                    UiLang::En => format!(
+                        "Overflick rate increased (+{:.1}%), suggesting excessive flick force; refine deceleration and stopping control.",
+                        overflick_diff
+                    ),
+                },
+            });
+        } else if overflick_diff <= -OVERFLICK_THRESHOLD_PCT {
+            insights.push(Conclusion {
+                insight_type: InsightType::Positive,
+                text: match lang {
+                    UiLang::Zh => format!(
+                        "拉枪精准度提升，过冲（Overflick）比例减少 ({:.1}%)，末端停枪更干脆。",
+                        overflick_diff
+                    ),
+                    UiLang::En => format!(
+                        "Flick stopping improved: overflick rate dropped ({:.1}%), reducing post-flick pull-back corrections.",
+                        overflick_diff
+                    ),
+                },
+            });
+        }
+    }
+
+    // 6. 跟靶在靶保持率 (Time on Target，仅连续跟靶适用)
+    if let (Some(base_tot), Some(cur_tot)) = (base.time_on_target_pct, current.time_on_target_pct) {
+        let tot_diff = cur_tot - base_tot;
+        if tot_diff >= TIME_ON_TARGET_THRESHOLD_PCT {
+            insights.push(Conclusion {
+                insight_type: InsightType::Positive,
+                text: match lang {
+                    UiLang::Zh => format!(
+                        "在靶保持率提升 (+{:.1}%)，稳态锁靶黏着度明显增强。",
+                        tot_diff
+                    ),
+                    UiLang::En => format!(
+                        "Time on Target improved (+{:.1}%), showing stronger steady-state tracking lock.",
+                        tot_diff
+                    ),
+                },
+            });
+        } else if tot_diff <= -TIME_ON_TARGET_THRESHOLD_PCT {
+            insights.push(Conclusion {
+                insight_type: InsightType::Negative,
+                text: match lang {
+                    UiLang::Zh => format!(
+                        "在靶保持率下降 ({:.1}%)，跟靶易脱靶或速度匹配出现滞后/超前。",
+                        tot_diff
+                    ),
+                    UiLang::En => format!(
+                        "Time on Target declined ({:.1}%), with more off-target drift or speed mismatch.",
+                        tot_diff
+                    ),
+                },
+            });
+        }
+    }
+
+    // 若所有有效维度均在平稳波动区间内，给出中立稳态总结
+    if insights.is_empty() {
+        insights.push(Conclusion {
+            insight_type: InsightType::Neutral,
+            text: match lang {
+                UiLang::Zh => "两组数据差异不明显，各项指标发挥非常稳定。".to_string(),
+                UiLang::En => {
+                    "No significant difference between the two runs; metrics are highly consistent."
+                        .to_string()
+                }
+            },
+        });
+    }
+
+    insights
+}
+
+/// 兼容单语直接挂载的结论卡片渲染入口。
+#[allow(dead_code)]
+pub fn render_conclusions(ui: &mut Ui, conclusions: &[Conclusion]) {
+    render_conclusions_card(
+        ui,
+        conclusions,
+        UiLang::Zh,
+        None,
+        "comparison_insights_default_scroll",
+    );
+}
+
+/// 在 Aimlabs Pro 风格区块卡片内渲染中英双语对比结论列表。
+pub fn render_conclusions_card(
+    ui: &mut Ui,
+    conclusions: &[Conclusion],
+    lang: UiLang,
+    subtitle: Option<&str>,
+    scroll_id: &str,
+) {
+    let base_title = tr(lang, "智能对比结论", "Comparison Insights");
+    let title = match subtitle {
+        Some(sub) if !sub.trim().is_empty() => format!("{base_title}  —  {sub}"),
+        _ => base_title.to_string(),
+    };
+
+    render_section_card(ui, &title, |ui| {
+        egui::ScrollArea::vertical()
+            .id_source(scroll_id)
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for (idx, conclusion) in conclusions.iter().enumerate() {
+                    let (badge_text, badge_color, text_color) = match conclusion.insight_type {
+                        InsightType::Positive => (
+                            tr(lang, "提升", "UP"),
+                            palette::GREEN,
+                            palette::TEXT_PRIMARY,
+                        ),
+                        InsightType::Negative => (
+                            tr(lang, "隐患", "RISK"),
+                            palette::RED,
+                            palette::TEXT_PRIMARY,
+                        ),
+                        InsightType::Neutral => (
+                            tr(lang, "稳定", "STABLE"),
+                            palette::TEXT_SECONDARY,
+                            palette::TEXT_SECONDARY,
+                        ),
+                    };
+                    ui.horizontal(|ui| {
+                        render_mini_pill(ui, badge_text, badge_color);
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&conclusion.text)
+                                    .size(12.0)
+                                    .color(text_color),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    if idx + 1 < conclusions.len() {
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+    });
+}
+
+// ============================================================================
+// 单元测试
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::data::ScenarioCategory;
+    use crate::types::{
+        FlickKinetics, InitialLandingClassificationPct, OverallSummary, ReactionTimeFunnelMs,
+        SmoothnessAndMechanics, TrackingAnalysis,
+    };
+    use std::path::PathBuf;
+
+    fn sample_summary_entry(
+        acc: f32,
+        kills: u32,
+        avg_ttk_ms: f32,
+        overshoot_pct: f32,
+        ldlj: f32,
+    ) -> SessionSummaryEntry {
+        SessionSummaryEntry {
+            path: PathBuf::from("dummy.json"),
+            file_name: "dummy.json".to_string(),
+            scenario_name: "1wall 6targets small".to_string(),
+            scenario_hash: "real_hash".to_string(),
+            timestamp_utc: "2026-11-30T10:00:00Z".to_string(),
+            epoch_ms: 1_796_000_000_000,
+            date_label: "2026-11-30 10:00".to_string(),
+            date_day: "2026-11-30".to_string(),
+            category: ScenarioCategory::Static,
+            coordinate_system: "view_aligned_target_plane_normalized_uv".to_string(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            official_score: 100.0,
+            accuracy_pct: acc,
+            kills_total: kills,
+            avg_ttk_ms,
+            on_target_initial_pct: 55.0,
+            overshoot_pct,
+            ldlj,
+            path_eff_pct: 85.0,
+            max_on_target_streak_ms: 0.0,
+            modified_epoch_secs: 1_796_000_000,
+            duration_sec: 60.0,
+            cm_per_360: Some(35.0),
+        }
+    }
+
+    #[test]
+    fn test_generate_conclusions_positive_and_negative_all_dimensions() {
+        let base = CompareMetrics {
+            accuracy: 85.0,
+            ttk_ms: 560.0,
+            reaction_time_ms: 195.0,
+            smoothness_score: 68.0,
+            overflick_rate: 22.0,
+            overflick_unavailable: false,
+            reaction_is_reversal: false,
+            time_on_target_pct: Some(50.0),
+        };
+        let improved = CompareMetrics {
+            accuracy: 88.5,
+            ttk_ms: 515.0,
+            reaction_time_ms: 175.0,
+            smoothness_score: 76.0,
+            overflick_rate: 17.5,
+            overflick_unavailable: false,
+            reaction_is_reversal: false,
+            time_on_target_pct: Some(54.0),
+        };
+
+        let pos = generate_preset_conclusions(&base, &improved);
+        assert_eq!(pos.len(), 6);
+        assert!(pos.iter().all(|c| c.insight_type == InsightType::Positive));
+        assert!(pos.iter().any(|c| c.text.contains("命中率显著提升")));
+        assert!(pos.iter().any(|c| c.text.contains("起手反应变快")));
+        assert!(pos.iter().any(|c| c.text.contains("平均击杀耗时缩短")));
+        assert!(pos.iter().any(|c| c.text.contains("平滑度评分提高")));
+        assert!(pos.iter().any(|c| c.text.contains("过冲（Overflick）比例减少")));
+        assert!(pos.iter().any(|c| c.text.contains("在靶保持率提升")));
+
+        let regressed = CompareMetrics {
+            accuracy: 81.5,
+            ttk_ms: 610.0,
+            reaction_time_ms: 218.0,
+            smoothness_score: 60.0,
+            overflick_rate: 27.5,
+            overflick_unavailable: false,
+            reaction_is_reversal: false,
+            time_on_target_pct: Some(46.0),
+        };
+        let neg = generate_preset_conclusions(&base, &regressed);
+        assert_eq!(neg.len(), 6);
+        assert!(neg.iter().all(|c| c.insight_type == InsightType::Negative));
+        assert!(neg.iter().any(|c| c.text.contains("命中率出现下滑")));
+        assert!(neg.iter().any(|c| c.text.contains("起手反应变慢")));
+        assert!(neg.iter().any(|c| c.text.contains("平均击杀耗时增加")));
+        assert!(neg.iter().any(|c| c.text.contains("平滑度下降")));
+        assert!(neg.iter().any(|c| c.text.contains("Overflick（拉枪过头）比例增加")));
+        assert!(neg.iter().any(|c| c.text.contains("在靶保持率下降")));
+    }
+
+    #[test]
+    fn test_generate_conclusions_neutral_and_bilingual() {
+        let base = CompareMetrics {
+            accuracy: 90.0,
+            ttk_ms: 580.0,
+            reaction_time_ms: 180.0,
+            smoothness_score: 72.0,
+            overflick_rate: 20.0,
+            overflick_unavailable: false,
+            reaction_is_reversal: false,
+            time_on_target_pct: None,
+        };
+        let near = CompareMetrics {
+            accuracy: 90.8,
+            ttk_ms: 572.0,
+            reaction_time_ms: 174.0,
+            smoothness_score: 73.5,
+            overflick_rate: 21.0,
+            overflick_unavailable: false,
+            reaction_is_reversal: false,
+            time_on_target_pct: None,
+        };
+
+        let zh = generate_preset_conclusions_i18n(&base, &near, UiLang::Zh);
+        assert_eq!(zh.len(), 1);
+        assert_eq!(zh[0].insight_type, InsightType::Neutral);
+        assert!(zh[0].text.contains("非常稳定"));
+        assert!(zh[0].to_rich_text().text().starts_with("● "));
+
+        let en = generate_preset_conclusions_i18n(&base, &near, UiLang::En);
+        assert_eq!(en.len(), 1);
+        assert_eq!(en[0].insight_type, InsightType::Neutral);
+        assert!(en[0].text.contains("consistent"));
+    }
+
+    #[test]
+    fn test_validity_guards_and_tracking_reversal_wording() {
+        // 0 击杀局 (ttk_ms = 0.0)、无平滑度 (0.0)、光束无 Overflick (unavailable = true)
+        // 应严格跳过对应维度，绝不触发虚假的 500ms 改善或 Overflick 结论
+        let base = CompareMetrics {
+            accuracy: 60.0,
+            ttk_ms: 0.0,
+            reaction_time_ms: 210.0,
+            smoothness_score: 0.0,
+            overflick_rate: 0.0,
+            overflick_unavailable: true,
+            reaction_is_reversal: true,
+            time_on_target_pct: Some(32.0),
+        };
+        let current = CompareMetrics {
+            accuracy: 60.5,
+            ttk_ms: 600.0,
+            reaction_time_ms: 180.0,
+            smoothness_score: 75.0,
+            overflick_rate: 25.0,
+            overflick_unavailable: true,
+            reaction_is_reversal: true,
+            time_on_target_pct: Some(33.0),
+        };
+
+        let zh = generate_preset_conclusions_i18n(&base, &current, UiLang::Zh);
+        assert_eq!(zh.len(), 1);
+        assert_eq!(zh[0].insight_type, InsightType::Positive);
+        assert!(zh[0].text.contains("折返反应变快"));
+
+        let en = generate_preset_conclusions_i18n(&base, &current, UiLang::En);
+        assert_eq!(en.len(), 1);
+        assert!(en[0].text.contains("Reversal reaction got faster"));
+    }
+
+    #[test]
+    fn test_from_report_click_and_beam_tracking() {
+        let click_rep = AiCoachSessionReport {
+            overall_summary: OverallSummary {
+                accuracy_pct: 91.2,
+                kills_total: 95,
+                avg_ttk_ms: 585.0,
+                ..Default::default()
+            },
+            reaction_time_funnel_ms: ReactionTimeFunnelMs {
+                ttfm_visual_confirmation_avg: 86.5,
+                ..Default::default()
+            },
+            flick_kinetics: FlickKinetics {
+                total_flicks_analyzed: 100,
+                initial_landing_classification_pct: InitialLandingClassificationPct {
+                    on_target_initial: 58.0,
+                    overshoot: 22.0,
+                    undershoot: 20.0,
+                },
+                ..Default::default()
+            },
+            smoothness_and_mechanics: SmoothnessAndMechanics {
+                log_dimensionless_jerk_avg: -14.3,
+                velocity_cv_steady: 0.35,
+                high_freq_tremor_8_25hz_power_ratio: 0.02,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let m_click = CompareMetrics::from_report(&click_rep);
+        assert!((m_click.accuracy - 91.2).abs() < 1e-4);
+        assert!((m_click.ttk_ms - 585.0).abs() < 1e-4);
+        assert!((m_click.reaction_time_ms - 86.5).abs() < 1e-4);
+        assert!(!m_click.reaction_is_reversal);
+        assert!(!m_click.overflick_unavailable);
+        assert!((m_click.overflick_rate - 22.0).abs() < 1e-4);
+        assert!(m_click.smoothness_score > 0.0);
+        assert!(m_click.time_on_target_pct.is_none());
+
+        let beam_rep = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            overall_summary: OverallSummary {
+                accuracy_pct: 59.0,
+                kills_total: 0,
+                avg_ttk_ms: 0.0,
+                ..Default::default()
+            },
+            flick_kinetics: FlickKinetics {
+                total_flicks_analyzed: 0,
+                initial_landing_classification_pct: InitialLandingClassificationPct {
+                    overshoot: 40.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            tracking_analysis: TrackingAnalysis {
+                applicable: true,
+                reversal_reaction_latency_ms_avg: 127.4,
+                time_on_target_pct: 27.9,
+                ..Default::default()
+            },
+            smoothness_and_mechanics: SmoothnessAndMechanics {
+                log_dimensionless_jerk_avg: -15.7,
+                velocity_cv_steady: 0.78,
+                high_freq_tremor_8_25hz_power_ratio: 0.30,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let m_beam = CompareMetrics::from_report(&beam_rep);
+        assert_eq!(m_beam.ttk_ms, 0.0);
+        assert!((m_beam.reaction_time_ms - 127.4).abs() < 1e-4);
+        assert!(m_beam.reaction_is_reversal);
+        assert!(m_beam.overflick_unavailable);
+        assert_eq!(m_beam.overflick_rate, 0.0);
+        assert_eq!(m_beam.time_on_target_pct, Some(27.9));
+        assert!(m_beam.smoothness_score > 0.0);
+    }
+
+    #[test]
+    fn test_pair_from_report_and_history_apples_to_apples() {
+        let cur_rep = AiCoachSessionReport {
+            overall_summary: OverallSummary {
+                accuracy_pct: 93.0,
+                kills_total: 98,
+                avg_ttk_ms: 540.0,
+                ..Default::default()
+            },
+            flick_kinetics: FlickKinetics {
+                total_flicks_analyzed: 100,
+                initial_landing_classification_pct: InitialLandingClassificationPct {
+                    overshoot: 16.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            smoothness_and_mechanics: SmoothnessAndMechanics {
+                log_dimensionless_jerk_avg: -12.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let h1 = sample_summary_entry(88.0, 90, 600.0, 23.0, -14.5);
+        let h2 = sample_summary_entry(90.0, 92, 580.0, 21.0, -14.0);
+        let history = [&h1, &h2];
+
+        let (base, cur) = CompareMetrics::pair_from_report_and_history(&cur_rep, &history);
+        assert!((base.accuracy - 89.0).abs() < 1e-4);
+        assert!((cur.accuracy - 93.0).abs() < 1e-4);
+        assert!((base.ttk_ms - 590.0).abs() < 1e-4);
+        assert!((cur.ttk_ms - 540.0).abs() < 1e-4);
+        assert_eq!(base.reaction_time_ms, 0.0);
+        assert_eq!(cur.reaction_time_ms, 0.0);
+        assert!(!base.overflick_unavailable);
+        assert!((base.overflick_rate - 22.0).abs() < 1e-4);
+        assert!((cur.overflick_rate - 16.0).abs() < 1e-4);
+        assert!(cur.smoothness_score > base.smoothness_score + 5.0);
+
+        let conclusions = generate_preset_conclusions(&base, &cur);
+        assert!(conclusions
+            .iter()
+            .any(|c| c.insight_type == InsightType::Positive && c.text.contains("命中率")));
+        assert!(conclusions
+            .iter()
+            .any(|c| c.insight_type == InsightType::Positive && c.text.contains("击杀耗时")));
+        assert!(conclusions
+            .iter()
+            .any(|c| c.insight_type == InsightType::Positive && c.text.contains("平滑度")));
+        assert!(conclusions
+            .iter()
+            .any(|c| c.insight_type == InsightType::Positive && c.text.contains("过冲")));
+    }
+}

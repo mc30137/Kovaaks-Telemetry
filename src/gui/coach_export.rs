@@ -2648,6 +2648,7 @@ mod tests {
             overshoot_pct: 12.0,
             ldlj: -4.2,
             path_eff_pct: 94.0,
+            max_on_target_streak_ms: 0.0,
             modified_epoch_secs: 0,
             duration_sec: 60.0,
             cm_per_360: None,

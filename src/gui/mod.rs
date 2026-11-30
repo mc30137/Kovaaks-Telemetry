@@ -5,7 +5,7 @@
 pub(crate) mod aimlabs_heatmap;
 pub mod app;
 pub(crate) mod coach_export;
-pub mod coach_panel;
+pub mod comparison_insights;
 pub mod data;
 pub(crate) mod glossary;
 pub(crate) mod html_report;
