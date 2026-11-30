@@ -1514,27 +1514,6 @@ impl eframe::App for KovaaksCoachApp {
                             return;
                         };
 
-                        // 顶栏界面模式切换器（简洁 / 专业，显眼常驻）
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(tr(lang, "界面模式", "UI Mode"))
-                                    .size(12.0)
-                                    .strong()
-                                    .color(palette::TEXT_SECONDARY),
-                            );
-                            if render_segmented_pill_bar(
-                                ui,
-                                &mut self.ui_mode,
-                                &[
-                                    (AppUiMode::Simple, tr(lang, "简洁", "Simple")),
-                                    (AppUiMode::Professional, tr(lang, "专业", "Pro")),
-                                ],
-                            ) {
-                                self.persist_ui_mode_setting();
-                            }
-                        });
-                        ui.add_space(6.0);
-
                         // 场景元信息栏
                         if let Some(base_report) = self.current_report.as_ref() {
                             let header_report = self
