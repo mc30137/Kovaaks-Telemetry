@@ -471,19 +471,18 @@ pub fn is_valid_3d_coordinate_system(coord: &str) -> bool {
 
 /// 根据场景名称识别经典方块靶（Tile / Cube / Box）或胶囊靶场景。
 ///
-/// 仅用于**旧版存档**（`AccuracyHeatmap.primary_collider_kind == 0` 且回放 catalog 全为 Sphere）
-/// 的自动回填；新导出的会话一律以采样层实测的 `BotSnapshot.collider_kind` 为准。
+/// 仅用于**旧版存档**（`AccuracyHeatmap.primary_target_aspect <= 0.01` 且
+/// `primary_collider_kind == 0`）的自动回填；新导出的会话一律以采样层实测的
+/// `BotSnapshot.collider_kind` 为准。
 pub fn infer_collider_kind_from_scenario_name(scenario_name: &str) -> Option<u8> {
     let lower = scenario_name.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
     }
-    // 典型方块 / 瓷砖靶：Tile Frenzy、Jumbo Tile、Microshot Tile、Cube、Box、1wall 系列。
-    if lower.contains("tile")
-        || lower.contains("cube")
-        || lower.contains("box")
-        || lower.contains("1wall")
-    {
+    // 典型方块 / 瓷砖靶：Tile Frenzy、Jumbo Tile、Microshot Tile、Cube、Box 系列。
+    // 注意：KovaaK's 的 1wall 6targets small / TE / 9000 系列是 Spheroid 靶，
+    // 不是方块靶；“1wall”绝不能进入 BOX 分支。
+    if lower.contains("tile") || lower.contains("cube") || lower.contains("box") {
         return Some(replay_collider_kind::BOX);
     }
     // 典型胶囊 / 柱体靶：SmoothBot、Vox、Cylinder、Capsule、Strafe、Gauntlet。
@@ -499,12 +498,17 @@ pub fn infer_collider_kind_from_scenario_name(scenario_name: &str) -> Option<u8>
     None
 }
 
-/// 解析当前报告最可信的标靶几何形态：优先采用导出期实测的 `primary_collider_kind`，
-/// 旧存档（缺省 0）再按场景名回填（如 `Tile Frenzy` → Box）。
+/// 解析当前报告最可信的标靶几何形态：
+/// - 新版报告（`primary_target_aspect > 0.01`）直接采信导出期实测的
+///   `primary_collider_kind`，其中 `0` 代表实测确认的球体；
+/// - 旧版存档（两字段均为缺省 0）再按场景名回填（如 `Tile Frenzy` → Box）。
 pub fn resolve_report_collider_kind(report: &AiCoachSessionReport) -> u8 {
     let kind = report.accuracy_heatmap.primary_collider_kind;
     if kind == replay_collider_kind::BOX || kind == replay_collider_kind::CAPSULE {
         return kind;
+    }
+    if report.accuracy_heatmap.primary_target_aspect > 0.01 {
+        return replay_collider_kind::SPHERE;
     }
     if let Some(inferred) =
         infer_collider_kind_from_scenario_name(&report.session_meta.scenario_name)
@@ -1519,6 +1523,37 @@ pub(crate) fn aggregate_same_scenario_reports(
         accuracy_heatmap.coordinate_system = first.accuracy_heatmap.coordinate_system.clone();
     }
 
+    // 汇总多局主目标碰撞体形态（取众数）与平均纵横比：
+    // 新局按实测 primary_collider_kind / primary_target_aspect 统计，
+    // 旧局由 resolve_report_collider_kind 按场景名回填，避免聚合视图退回 Sphere。
+    let mut agg_kind_counts = [0usize; 3];
+    let mut agg_aspect_sum = 0.0_f64;
+    let mut agg_aspect_cnt = 0_usize;
+    for r in &reports {
+        let kind = resolve_report_collider_kind(r) as usize;
+        if kind < 3 {
+            agg_kind_counts[kind] += 1;
+        }
+        let aspect = r.accuracy_heatmap.primary_target_aspect;
+        if aspect > 0.01 && aspect.is_finite() {
+            agg_aspect_sum += aspect as f64;
+            agg_aspect_cnt += 1;
+        }
+    }
+    accuracy_heatmap.primary_collider_kind = if agg_kind_counts[2] >= agg_kind_counts[1]
+        && agg_kind_counts[2] > agg_kind_counts[0]
+    {
+        replay_collider_kind::BOX
+    } else if agg_kind_counts[1] > agg_kind_counts[0] {
+        replay_collider_kind::CAPSULE
+    } else {
+        replay_collider_kind::SPHERE
+    };
+    if agg_aspect_cnt > 0 {
+        accuracy_heatmap.primary_target_aspect =
+            (agg_aspect_sum / agg_aspect_cnt as f64) as f32;
+    }
+
     // 3. 拼接离散事件（跟枪光束局保持为空以免数万条逐 tick 污染图表）
     let mut shot_events = Vec::new();
     if !is_beam_agg {
@@ -1936,8 +1971,8 @@ pub(crate) fn load_and_aggregate_same_scenario(
 mod tests {
     use super::*;
 
-    /// 旧存档场景名回填：Tile / 1wall 必须识别为方块，SmoothBot 识别为胶囊，
-    /// 未知场景不得瞎猜（返回 None，由调用方回退 Sphere）。
+    /// 旧存档场景名回填：Tile / Cube / Box 必须识别为方块，SmoothBot 识别为胶囊，
+    /// 1wall 系列是 Spheroid 靶，不得识别为方块；未知场景返回 None。
     #[test]
     fn test_infer_collider_kind_from_scenario_name() {
         assert_eq!(
@@ -1946,7 +1981,8 @@ mod tests {
         );
         assert_eq!(
             infer_collider_kind_from_scenario_name("1wall 6targets small"),
-            Some(replay_collider_kind::BOX)
+            None,
+            "1wall 系列是 Spheroid 靶，不是方块靶"
         );
         assert_eq!(
             infer_collider_kind_from_scenario_name("SmoothBot Voltaic Easy"),
@@ -1954,14 +1990,82 @@ mod tests {
         );
         assert_eq!(infer_collider_kind_from_scenario_name("Air Tracking"), None);
 
+        // 旧版 Tile 存档没有形状元数据（aspect = 0），按场景名回填 Box。
         let mut report = AiCoachSessionReport::default();
         report.session_meta.scenario_name = "Tile Frenzy".to_string();
         assert_eq!(resolve_report_collider_kind(&report), replay_collider_kind::BOX);
+
+        // 新版报告已带 aspect，即使场景名是 Tile，也必须采信实测的 Sphere(0)；
+        // 这是区分“实测球体”与“旧存档缺省 0”的关键。
+        report.accuracy_heatmap.primary_collider_kind = replay_collider_kind::SPHERE;
+        report.accuracy_heatmap.primary_target_aspect = 1.0;
+        assert_eq!(
+            resolve_report_collider_kind(&report),
+            replay_collider_kind::SPHERE,
+            "新版实测 Sphere 不能被场景名启发式覆盖"
+        );
+
+        // 实测明确为 Capsule / Box 时优先返回实测值。
         report.accuracy_heatmap.primary_collider_kind = replay_collider_kind::CAPSULE;
         assert_eq!(
             resolve_report_collider_kind(&report),
             replay_collider_kind::CAPSULE,
             "实测字段必须优先于场景名启发式"
         );
+
+        // 旧版 1wall 存档缺省 kind=0 / aspect=0，不得被启发式升级成方块靶。
+        let mut old_1wall = AiCoachSessionReport::default();
+        old_1wall.session_meta.scenario_name = "1wall 6targets small".to_string();
+        assert_eq!(
+            resolve_report_collider_kind(&old_1wall),
+            replay_collider_kind::SPHERE,
+            "旧版 1wall 侧车应保持 Sphere 兜底"
+        );
+    }
+
+    fn shape_report(kind: u8, aspect: f32) -> AiCoachSessionReport {
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = "Test Scenario".to_string();
+        report.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+        report.accuracy_heatmap.primary_collider_kind = kind;
+        report.accuracy_heatmap.primary_target_aspect = aspect;
+        report
+    }
+
+    #[test]
+    fn test_aggregate_preserves_primary_collider_shape_and_aspect() {
+        let reports = vec![
+            shape_report(replay_collider_kind::CAPSULE, 2.0),
+            shape_report(replay_collider_kind::CAPSULE, 2.2),
+            shape_report(replay_collider_kind::BOX, 1.0),
+        ];
+        let agg = aggregate_same_scenario_reports(&reports, "Test Scenario")
+            .expect("三局同场景应可聚合");
+        assert_eq!(
+            agg.report.accuracy_heatmap.primary_collider_kind,
+            replay_collider_kind::CAPSULE,
+            "2 局胶囊 + 1 局方块应取胶囊众数"
+        );
+        assert!(
+            (agg.report.accuracy_heatmap.primary_target_aspect - 1.7333).abs() < 1e-3,
+            "聚合纵横比应为三局有效值的平均"
+        );
+    }
+
+    #[test]
+    fn test_aggregate_legacy_tile_falls_back_to_box() {
+        let mut old_tile = AiCoachSessionReport::default();
+        old_tile.session_meta.scenario_name = "Tile Frenzy".to_string();
+        old_tile.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+        let agg = aggregate_same_scenario_reports(&[old_tile], "Tile Frenzy")
+            .expect("单局旧存档应可聚合");
+        assert_eq!(
+            agg.report.accuracy_heatmap.primary_collider_kind,
+            replay_collider_kind::BOX,
+            "旧版 Tile 聚合必须按场景名回填 Box"
+        );
+        assert_eq!(agg.report.accuracy_heatmap.primary_target_aspect, 0.0);
     }
 }

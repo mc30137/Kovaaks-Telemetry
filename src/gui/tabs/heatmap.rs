@@ -888,6 +888,8 @@ impl HeatmapTab {
         let r_outer_miss = max_px * 0.80;
         let r_unit = (r_outer_miss / 2.5) * self.zoom_level.clamp(0.75, 2.25);
         let collider_kind = resolve_report_collider_kind(report);
+        // 胶囊靶的纵横比 H/R；旧存档缺省 0 时由绘制回退为 1.85。
+        let target_aspect = report.accuracy_heatmap.primary_target_aspect;
 
         // 1. 绘制 8 扇区脱靶玫瑰环 (读取 accuracy_heatmap.miss_direction_rose_deg)
         let rose = &report.accuracy_heatmap.miss_direction_rose_deg;
@@ -1016,9 +1018,19 @@ impl HeatmapTab {
                 painter.rect_stroke(ring, rounding, stroke);
             }
             replay_collider_kind::CAPSULE => {
-                let half_w = r_px * 0.72;
-                let ring = Rect::from_center_size(center, Vec2::new(half_w * 2.0, r_px * 2.0));
-                let rounding = Rounding::same(half_w);
+                // 落点坐标 (u_norm, v_norm) 已分别按 R / H 归一化，因此 k 环在
+                // u 与 v 方向的半轴都是 r_px；胶囊的柱身半高由 H/R 纵横比决定，
+                // 圆角按 1/aspect 缩放。不能再把横向半宽缩成 0.72R，否则
+                // 0.72 < |u_norm| <= 1.0 的真实侧壁命中会被画到靶框外。
+                let ring = Rect::from_center_size(center, Vec2::splat(2.0 * r_px));
+                let effective_aspect = if target_aspect > 1.05 {
+                    target_aspect.clamp(1.05, 4.0)
+                } else {
+                    1.85
+                };
+                let max_rounding = (r_px * 0.85).max(2.0);
+                let rounding =
+                    Rounding::same((r_px / effective_aspect).clamp(2.0, max_rounding));
                 if let Some(fill) = fill {
                     painter.rect_filled(ring, rounding, fill);
                 }

@@ -351,25 +351,27 @@ cargo test --test synthetic_replay_test
 - `compute_accuracy_heatmap` 统计主目标形状众数与平均纵横比；无逐发事件（光束跟枪）时从帧窗首个存活 Bot 回填，保证 UI 不丢形状。
 
 #### 2.11.4 GUI 三态渲染（`aimlabs_heatmap.rs` / `heatmap.rs` / `data.rs` / `app.rs` / `replay_*`）
-- `data::resolve_report_collider_kind`：优先 `AccuracyHeatmap.primary_collider_kind`；旧存档按场景名回填（`tile/cube/box → BOX`，`smoothbot/vox/cylinder/capsule/strafe/gauntlet → CAPSULE`）。
+- `data::resolve_report_collider_kind`：`BOX/CAPSULE` 直接采信；`primary_target_aspect > 0.01` 时 `kind = 0` 视为**新版实测 Sphere**（不再被场景名覆盖）；仅旧存档（`kind=0` 且 `aspect<=0.01`）才按场景名回填（`tile/cube/box → BOX`，`smoothbot/vox/cylinder/capsule/strafe/gauntlet → CAPSULE`）。**`1wall` 系列是 `Spheroid` 靶，绝不进入 `BOX` 分支**。
+- 多局聚合 `aggregate_same_scenario_reports` 同步汇总 `primary_collider_kind`（众数）与 `primary_target_aspect`（有效局平均），避免切到「1 天 / 1 周 / 全部」后退回 Sphere 或 `1.85` 硬编码；旧版 Tile 聚合仍按场景名回填 Box。
 - Aimlabs 珠光引擎新增 `shape_normalized_r` + `surface_normal_3d`：Sphere 圆球、Capsule 胶囊柱、Box 3D 倒角方块瓷砖；Box 四角不再被圆形遮罩裁掉，密度场 / 命中散点 / 旧汇总近似三条路径统一按形状判定。
-- 经典热力图参考环按主目标形态画圆 / 胶囊框 / 方形框；回放 `ReplaySequence` 直接消费 catalog 的真实 kind。
-- **旧侧车兼容**：`load_replay_sidecar` 发现 catalog 全为 SPHERE 时，按主报告或场景名自动升级为 BOX/CAPSULE（不改磁盘文件），2026-11-29 的 Tile Frenzy 旧存档无需重打即可显示方块靶。
+- 经典热力图参考环按主目标形态画圆 / 胶囊框 / 方形框；胶囊框在归一化 `(u,v)` 平面使用全宽 `2r_px`，圆角按 `1/aspect` 缩放，保证 `|u_norm| <= 1.0` 的侧壁命中落在绿色靶框内；回放 `ReplaySequence` 直接消费 catalog 的真实 kind。
+- **旧侧车兼容**：`load_replay_sidecar` 发现 catalog 全为 SPHERE 时，按主报告或场景名自动升级为 BOX/CAPSULE（不改磁盘文件），2026-11-29 的 Tile Frenzy 旧存档无需重打即可显示方块靶；`1wall` 旧侧车保持 Sphere，不再误升级为方块。
 
 #### 2.11.5 回放侧车瘦身与时长对齐（`src/replay_recorder.rs` + `src/main.rs` + `src/gui/replay_math.rs`）
 - `moved_deltas` 语义改为**相对上一次上报位置的零阶保持增量**：只有 `max(|Δx|,|Δy|,|Δz|) > 2cm` 才写一帧；静态靶 / 重生后静止靶后续帧完全不占空间。`ReplaySequence::build` 同步改为跨帧 `last_target_deltas` 继承。
+- `UidAllocator` 对 `BotSnapshot.collider_kind` 的 `0/1/2` 全部直接采信：显式 Sphere(0) 即使 `half_height` 与 `radius` 略有偏差，也不再被尺寸推断改判为 Capsule；仅 `collider_kind > 2` 的异常/合成数据走 `infer_collider_kind` 兜底。旧侧车的形状仍由 GUI 按主报告/场景名升级。
 - 1wall `1wall 6targets small` 实机复算：`moved` 38158/40314 → **85/85 条**，侧车 782.8/808.7KB → **169.3/167.8KB**（<180KB）；Tile Frenzy 244–261KB → **92–93KB**。
 - `.perf` 时长对齐：导出帧窗按 `last_t - target_dur_ms` 精确裁齐（删除旧 250ms 头部宽容度）；`build_replay_json_with_target_duration` 对短 80–192ms 的帧窗复制末帧并延长 `dt_ms`（上限 2s），`duration_ms` 与官方时长严格相等且仍等于 `dt` 累加值。
 
 #### 2.11.6 AI Coach `.sce` 形状旁证（`assets/ai_coach_template/{sce_parser.py,ac_brief.py}`）
-- `sce_parser` 新增 `_normalize_bb_shape(MainBBType, R, H)`：`Spherical/Cylindrical/Cuboid`（兼容 `Sphere/Capsule/Box`）→ 统一三态；未知值按 `|H/2 − R| <= max(1.5cm, 6%R)` 兜底 Sphere/Capsule。
+- `sce_parser` 新增 `_normalize_bb_shape(MainBBType, R, H)`：`Spherical/Spheroid/Cylindrical/Cuboid`（兼容 `Sphere/Capsule/Box`）→ 统一三态；未知值按 `|H/2 − R| <= max(1.5cm, 6%R)` 兜底 Sphere/Capsule。KovaaK's 实机 `.sce` 的 `Spheroid`（如 `1wall 6targets small`）必须归为 `sphere`。
 - `primary_target` 新增 `collider_shape` / `raw_bb_type`（`sphere/capsule/box` 小写三态）；`ac_brief._build_sce_lines` 的「靶子物理(.sce)」行输出 `碰撞体 盒体 (Box)`。模板经 `include_str!` 随 GUI 安装。
 
 #### 2.11.7 门禁与验证（2026-11-30）
 - `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector`：**零警告**（约 10.8s / 2.1s），主程序 16.48MB。
-- `cargo test`：**`126 passed; 0 failed`**（101 lib + 2 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 5 `synthetic_replay_test`）。
-- 新增测试：Box 四角命中 `(0.95,0.92)` / `r_norm=0.95`、Capsule 侧壁/顶点边界、Aimlabs Box 四角与 Capsule 顶部像素、1wall 六靶重生零阶保持 <180KB 且逐帧解码、官方时长尾部补齐、旧 Tile 侧车自动升级、采样层 kind 映射。
-- `py -m py_compile sce_parser.py ac_brief.py` 退出码 0；合成 `.sce` 实测 `MainBBType=Cuboid → collider_shape=Box`，简报输出 `碰撞体 Box`。
+- `cargo test`：**`129 passed; 0 failed`**（104 lib + 2 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 5 `synthetic_replay_test`）。
+- 新增测试：Box 四角命中 `(0.95,0.92)` / `r_norm=0.95`、Capsule 侧壁/顶点边界、Aimlabs Box 四角与 Capsule 顶部像素、1wall 六靶重生零阶保持 <180KB 且逐帧解码、官方时长尾部补齐、旧 Tile 侧车自动升级、`1wall` 旧存档保持 Sphere、新版实测 Sphere 不被侧车升级为 Box、多局聚合形状/纵横比、采样层 kind 映射。
+- `py -m py_compile sce_parser.py ac_brief.py` 退出码 0；合成 `.sce` 实测 `MainBBType=Cuboid → collider_shape=box`，简报输出 `碰撞体 盒体 (Box)`。
 - **待人工复核**：真实游戏 `dump-inspector --once` 确认 `CurrentBody(CubeBody)` / `Kind=Box`；真实桌面目视三态热力图与回放。
 
 ---
@@ -388,7 +390,7 @@ cargo test --test synthetic_replay_test
    - 正常完赛一局，确认同目录生成 `*.replay.json` 且主报告 `replay_file` 指向它；60s 场景侧车体积应落在 150–180KB（任务包 I 后 1wall 实测 167–169KB），主报告仍 `<50KB`；
    - 打开「双模回放」Tab：3D 视口看天球网格、靶体、彗星尾迹与事件闪光；点 `2D 靶面` 看 6R 视野与 `(du,dv)` 轨迹；
    - 拖时间轴与「上一处空枪」跳转（应回退 350ms 并自动 0.25×）；中途按 `R` 重开一局后，确认回放时长与 `.perf` 时长误差 ≤50ms（任务包 I 已在导出层补齐为 ±0ms）、无跨局串帧；
-   - 方块靶专项：打开 Tile Frenzy / 1wall 6targets，确认经典热力图靶面为方形、Aimlabs 纹理为 3D 倒角方块、回放 2D/3D 均为方盒；旧 2026-11-29 侧车应自动升级为 BOX；
+   - 方块靶专项：打开 Tile Frenzy 等 `Cube` 场景，确认经典热力图靶面为方形、Aimlabs 纹理为 3D 倒角方块、回放 2D/3D 均为方盒；旧 2026-11-29 Tile 侧车应自动升级为 BOX。`1wall 6targets small` 是 `Spheroid` 靶，经典/Aimlabs/回放均应保持球/近球形态，不得再显示方块；
    - 旧会话（无侧车）打开回放页应显示说明卡而非报错。
 4. **未来扩展约束**：若后续再派发新的并行任务包，沿用第 4.4 节 `git worktree` 隔离协议分配独立目录与文件白名单。
 

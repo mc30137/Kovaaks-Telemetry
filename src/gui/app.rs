@@ -306,12 +306,20 @@ pub(crate) fn load_replay_sidecar(
     };
     match serde_json::from_str::<SessionReplayData>(&raw) {
         Ok(mut data) => {
-            // 旧侧车兼容升级：若 catalog 内全部为 SPHERE(0)，结合主报告的主目标形态或场景名
-            // 自动升级为 BOX / CAPSULE，使旧 `Tile Frenzy` 存档无需重打即可看到方块靶回放。
+            // 旧侧车兼容升级：仅当主报告本身仍是“旧版缺省形状元数据”时，才结合
+            // 场景名把全 Sphere catalog 升级为 BOX / CAPSULE。新版报告只要带
+            // `primary_target_aspect`，就必须采信采样层实测的 kind，避免把新版
+            // 1wall（Spheroid/Sphere）或实测球体误升级成方块。
             let fallback_kind = crate::gui::data::resolve_report_collider_kind(report);
-            let scen_kind =
+            let has_sampled_shape = report.accuracy_heatmap.primary_collider_kind
+                != crate::types::replay_collider_kind::SPHERE
+                || report.accuracy_heatmap.primary_target_aspect > 0.01;
+            let scen_kind = if has_sampled_shape {
+                fallback_kind
+            } else {
                 crate::gui::data::infer_collider_kind_from_scenario_name(&data.scenario_name)
-                    .unwrap_or(fallback_kind);
+                    .unwrap_or(fallback_kind)
+            };
             if scen_kind != crate::types::replay_collider_kind::SPHERE
                 && data
                     .target_catalog
@@ -4466,6 +4474,77 @@ mod tests {
         let (seq3, err3) = load_replay_sidecar(&main_path, &report, UiLang::Zh);
         assert!(seq3.is_none());
         assert!(err3.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 新版报告带 `primary_target_aspect` 时，即使场景名命中 `tile`，侧车全 Sphere
+    /// 也必须保持实测 Sphere，不能被旧档场景名启发式误升级为 BOX。
+    #[test]
+    fn test_new_sphere_report_is_not_upgraded_to_box() {
+        use crate::types::{replay_collider_kind, BotSnapshot, WorldFrameSnapshot};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kovaaks_new_sphere_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+
+        let mut frames = Vec::new();
+        for i in 0..24u32 {
+            let mut bots = [BotSnapshot::default(); 16];
+            bots[0] = BotSnapshot {
+                actor_id: 7002,
+                pos: [1200.0, 0.0, 90.0],
+                vel: [0.0; 3],
+                radius: 60.0,
+                half_height: 64.0,
+                collider_kind: replay_collider_kind::SPHERE,
+                health: 1.0,
+                max_health: 1.0,
+            };
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: i as f64 * 2.0,
+                cam_pos: [0.0, 0.0, 100.0],
+                cam_rot: [0.0, 90.0, 0.0],
+                cam_fov: 103.0,
+                mouse_dx: 0,
+                mouse_dy: 0,
+                lmb_pressed: false,
+                shots_fired_total: 0,
+                shots_hit_total: 0,
+                damage_total: 0.0,
+                active_bots_count: 1,
+                bots,
+            });
+        }
+        let (sidecar_json, _) =
+            crate::replay_recorder::build_replay_json(&frames, "Tile Frenzy", 0, false)
+                .expect("应生成侧车");
+        let main_path = dir.join("Tile_Frenzy_new.json");
+        let sidecar_path = dir.join("Tile_Frenzy_new.replay.json");
+
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = "Tile Frenzy".to_string();
+        report.accuracy_heatmap.primary_collider_kind = replay_collider_kind::SPHERE;
+        report.accuracy_heatmap.primary_target_aspect = 1.0;
+        report.replay_file = Some("Tile_Frenzy_new.replay.json".to_string());
+        std::fs::write(&main_path, serde_json::to_string(&report).unwrap()).unwrap();
+        std::fs::write(&sidecar_path, sidecar_json).unwrap();
+
+        let (seq, err) = load_replay_sidecar(&main_path, &report, UiLang::Zh);
+        let seq = seq.expect("新版球体侧车应可加载");
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(
+            seq.catalog[0].collider_kind,
+            replay_collider_kind::SPHERE,
+            "新版实测 Sphere 不得被场景名误升级为 BOX"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

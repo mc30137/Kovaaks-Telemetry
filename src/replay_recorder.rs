@@ -84,10 +84,11 @@ pub fn quantize_cm(v: [f32; 3]) -> [i32; 3] {
     ]
 }
 
-/// 由碰撞体尺寸推断几何类型（**仅用于旧数据 / 缺省 `collider_kind=0` 的兜底**）。
+/// 由碰撞体尺寸推断几何类型（**仅用于非法/未知 `collider_kind` 的兜底**）。
 ///
 /// 新采样层会在 [`BotSnapshot::collider_kind`] 中写入 `CurrentBody(CubeBody / SphereBody / CylBody)`
-/// 的真实形态；本函数只处理旧会话或合成数据：
+/// 的真实形态；`0/1/2` 都是合法显式值，必须直接采信，不能把显式 Sphere(0)
+/// 再按尺寸改判为 Capsule。本函数只处理 `collider_kind > 2` 的异常/合成数据：
 /// - `|half_height − radius| ≤ max(1.5 cm, 6% radius)` → [`replay_collider_kind::SPHERE`]
 /// - 其余 → [`replay_collider_kind::CAPSULE`]
 ///
@@ -121,12 +122,12 @@ impl UidAllocator {
         }
         let uid = (self.catalog.len() + 1) as u16;
         self.by_actor.insert(bot.actor_id, uid);
-        let collider_kind = if bot.collider_kind == replay_collider_kind::BOX
-            || bot.collider_kind == replay_collider_kind::CAPSULE
-        {
+        let collider_kind = if bot.collider_kind <= replay_collider_kind::BOX {
+            // 0 Sphere / 1 Capsule / 2 Box 都是采样层写入的显式契约值；
+            // 不能再因 half_height 与 radius 略有偏差，把显式 Sphere 改判为 Capsule。
             bot.collider_kind
         } else {
-            // 默认 Sphere 且半高与半径明显不等时，仍按胶囊解算（兼容旧 JSON / 合成数据）。
+            // 仅异常/合成数据才会落到这里，按尺寸兜底。
             infer_collider_kind(bot.radius, bot.half_height)
         };
         self.catalog.push(ReplayTargetMeta {

@@ -47,7 +47,9 @@ def _normalize_bb_shape(raw: Any, radius: float, height: float) -> str:
     """
     token = str(raw or "").strip().lower()
     if token:
-        if "sphere" in token or "ball" in token:
+        # Spheroid（KovaaK's 的球体/椭球体枚举）也包含 "spher"，必须归入 sphere，
+        # 不能落入 H/R 尺寸兜底被误判为 capsule。
+        if "spher" in token or "ball" in token:
             return "sphere"
         if "cyl" in token or "cap" in token:
             return "capsule"
