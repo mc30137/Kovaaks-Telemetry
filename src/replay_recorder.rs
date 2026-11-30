@@ -322,8 +322,26 @@ pub fn build_session_replay(
             moved,
         ));
         if out_frames.len() > MAX_REPLAY_FRAMES {
-            out_frames.pop_front();
-            truncated_window = true;
+            if let Some(popped) = out_frames.pop_front() {
+                truncated_window = true;
+                // P2 修复：把当前存活集合与所有目标的零阶保持位置烘焙到新队首帧，
+                // 防止 ReplaySequence::build 从新队首重建时丢失存活靶标或回退到初始 anchor_pos_cm。
+                // 不能只看被弹出帧的 moved_deltas：目标可能更早移动、随后静止，弹出帧本身为空。
+                if let Some(new_front) = out_frames.front_mut() {
+                    if new_front.4.is_empty() {
+                        new_front.4 = last_alive.clone();
+                    }
+                    for (u, d) in last_reported_delta.iter() {
+                        if !last_alive.contains(u) {
+                            continue;
+                        }
+                        if !new_front.5.iter().any(|(nu, _, _, _)| nu == u) {
+                            new_front.5.push((*u, d[0], d[1], d[2]));
+                        }
+                    }
+                }
+                let _ = popped; // 弹出帧仅用于触发截断标记
+            }
         }
     }
 
@@ -331,9 +349,19 @@ pub fn build_session_replay(
         return None;
     }
 
-    // 时长必须等于 `dt_ms` 的累加值：GUI 播放头按此钳制并在帧序列上二分。
-    // 125 Hz 抽取时每帧 dt 都独立四舍五入，长局会累积误差（Air Pure 135s 曾偏 0.749s）；
-    // 未截断时用最后帧原始时间校正末帧 dt，一次消除累计误差。
+    // 若发生过环形截断，新队首帧作为窗口 0ms 起点，并计算被裁掉的时间偏移以对齐事件与相机关键帧
+    let mut trimmed_prefix_ms: u32 = 0;
+    if truncated_window {
+        if let Some(front) = out_frames.front_mut() {
+            front.0 = 0;
+        }
+        let retained_sum: u32 = out_frames.iter().map(|f| f.dt_ms() as u32).sum();
+        if let Some(last_t) = last_record_t {
+            let total_ms = last_t.max(0.0).round() as u32;
+            trimmed_prefix_ms = total_ms.saturating_sub(retained_sum);
+        }
+    }
+
     let mut duration_ms: u32 = out_frames.iter().map(|f| f.dt_ms() as u32).sum();
     if !truncated_window {
         if let (Some(expected), Some(last)) = (last_record_t, out_frames.back_mut()) {
@@ -351,8 +379,26 @@ pub fn build_session_replay(
     }
 
     let mut events = build_combat_events(frames, &alloc, is_beam_tracking_session);
-    // 事件时间轴不得超过回放时长；超尾事件（旧版 0.749s 漂移）钳到末帧，
-    // 否则 GUI 时间轴标记会画到轨道外。
+    if trimmed_prefix_ms > 0 {
+        events.retain(|e| e.t_offset_ms >= trimmed_prefix_ms);
+        for e in &mut events {
+            e.t_offset_ms = e.t_offset_ms.saturating_sub(trimmed_prefix_ms);
+        }
+        let base_cam = cam_keys
+            .iter()
+            .rev()
+            .find(|(t, _)| *t <= trimmed_prefix_ms)
+            .map(|(_, p)| *p)
+            .or_else(|| cam_keys.first().map(|(_, p)| *p))
+            .unwrap_or([0, 0, 0]);
+        let mut shifted_cams: Vec<(u32, [i32; 3])> = vec![(0, base_cam)];
+        for (t, p) in cam_keys {
+            if t > trimmed_prefix_ms {
+                shifted_cams.push((t - trimmed_prefix_ms, p));
+            }
+        }
+        cam_keys = shifted_cams;
+    }
     for e in &mut events {
         e.t_offset_ms = e.t_offset_ms.min(duration_ms);
     }
@@ -374,6 +420,7 @@ pub fn build_session_replay(
         frames: out_frames.into_iter().collect(),
         events,
         is_truncated_window: truncated_window,
+        map_boxes: Vec::new(),
     })
 }
 
@@ -475,28 +522,37 @@ fn plane_offset_mm(norm: f32, scale_cm: f32) -> i16 {
         .clamp(i16::MIN as f32, i16::MAX as f32) as i16
 }
 
-/// 事件数超限时按等步长抽稀非击杀事件，击杀刻度全部保留。
 fn cap_events(events: Vec<ReplayCombatEvent>) -> Vec<ReplayCombatEvent> {
     if events.len() <= MAX_REPLAY_EVENTS {
         return events;
     }
-    let kill_count = events.iter().filter(|e| e.event_kind == 2).count();
-    let budget = MAX_REPLAY_EVENTS.saturating_sub(kill_count).max(1);
-    let other_count = events.len() - kill_count;
-    let stride = (other_count as f64 / budget as f64).ceil().max(1.0) as usize;
+    let kills: Vec<ReplayCombatEvent> = events.iter().copied().filter(|e| e.event_kind == 2).collect();
+    let misses: Vec<ReplayCombatEvent> = events.iter().copied().filter(|e| e.event_kind == 0).collect();
+    let hits: Vec<ReplayCombatEvent> = events.iter().copied().filter(|e| e.event_kind == 1).collect();
 
     let mut kept = Vec::with_capacity(MAX_REPLAY_EVENTS);
-    let mut other_idx = 0usize;
-    for event in events {
-        if event.event_kind == 2 {
-            kept.push(event);
-            continue;
+    kept.extend(kills.into_iter().take(MAX_REPLAY_EVENTS));
+
+    let rem_for_miss = MAX_REPLAY_EVENTS.saturating_sub(kept.len());
+    if rem_for_miss > 0 && !misses.is_empty() {
+        let stride = (misses.len() as f64 / rem_for_miss as f64).ceil().max(1.0) as usize;
+        for (i, m) in misses.into_iter().enumerate() {
+            if i % stride == 0 && kept.len() < MAX_REPLAY_EVENTS {
+                kept.push(m);
+            }
         }
-        if other_idx % stride == 0 && kept.len() < MAX_REPLAY_EVENTS {
-            kept.push(event);
-        }
-        other_idx += 1;
     }
+
+    let rem_for_hit = MAX_REPLAY_EVENTS.saturating_sub(kept.len());
+    if rem_for_hit > 0 && !hits.is_empty() {
+        let stride = (hits.len() as f64 / rem_for_hit as f64).ceil().max(1.0) as usize;
+        for (i, h) in hits.into_iter().enumerate() {
+            if i % stride == 0 && kept.len() < MAX_REPLAY_EVENTS {
+                kept.push(h);
+            }
+        }
+    }
+
     kept.sort_by_key(|e| e.t_offset_ms);
     kept
 }

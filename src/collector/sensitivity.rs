@@ -757,3 +757,292 @@ SensScale=Valorant
         assert!(reg_acc.accel_suspected, "应正确标红 accel_suspected");
     }
 }
+
+/// 从 KovaaK's 本地 `PrimaryUserSettings.json` 或 `Palette.ini` 只读解析出的用户场景视觉配色。
+///
+/// 当用户未在 KovaaK's 中自定义某项颜色或配置文件缺失时，对应字段自动采用 KovaaK's 经典灰蓝瓷砖房默认色。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedKovaaksPalette {
+    /// 墙体主色 `[R, G, B]`（默认 KovaaK's 经典灰石墙 `[58, 66, 82]`）
+    pub wall_rgb: [u8; 3],
+    /// 地板主色 `[R, G, B]`（默认 KovaaK's 暗灰地面 `[38, 43, 54]`）
+    pub floor_rgb: [u8; 3],
+    /// 天花板/天空背景色 `[R, G, B]`（默认 `[18, 22, 30]`）
+    pub sky_rgb: [u8; 3],
+    /// 网格线/砖缝色 `[R, G, B]`（默认 `[88, 100, 122]`）
+    pub grid_rgb: [u8; 3],
+    /// 靶体颜色（若检测到 `EnemyBodyColor` 则记录，供可选联动）
+    pub target_rgb: Option<[u8; 3]>,
+    /// 是否真的从本机 KovaaK's 配置文件中读到了用户颜色（`false` 表示使用 KovaaK's 官方默认色）
+    pub from_game_config: bool,
+    /// 命中的配置文件路径描述
+    pub source_label: String,
+}
+
+impl Default for DetectedKovaaksPalette {
+    fn default() -> Self {
+        Self {
+            wall_rgb: [58, 66, 82],
+            floor_rgb: [38, 43, 54],
+            sky_rgb: [18, 22, 30],
+            grid_rgb: [88, 100, 122],
+            target_rgb: None,
+            from_game_config: false,
+            source_label: "KovaaK's Default Theme".to_string(),
+        }
+    }
+}
+
+/// 将任意 JSON 值或 INI 字符串解析为 sRGB `[u8; 3]`。
+///
+/// 兼容格式：
+/// 1. UE4 `FLinearColor` / `FVector` JSON 对象：`{"R": 0.25, "G": 0.30, "B": 0.35}` 或 `{"X": ..., "Y": ..., "Z": ...}`；
+/// 2. 浮点或整数数组：`[0.25, 0.3, 0.35]` 或 `[64, 76, 89]`；
+/// 3. UE4 INI 括号文本：`"(R=0.250000,G=0.300000,B=0.350000,A=1.000000)"`；
+/// 4. 十六进制颜色串：`"#3A4252"` 或 `"3A4252"`。
+pub fn parse_flexible_rgb(val: &serde_json::Value) -> Option<[u8; 3]> {
+    let to_byte = |f: f64| -> u8 {
+        if !f.is_finite() {
+            return 0;
+        }
+        // 若三个分量都在 0.0..=1.0 之间，按比例映射到 0..=255
+        f.round().clamp(0.0, 255.0) as u8
+    };
+    let norms_to_rgb = |r: f64, g: f64, b: f64| -> Option<[u8; 3]> {
+        if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+            return None;
+        }
+        if r <= 1.001 && g <= 1.001 && b <= 1.001 && (r > 0.0 || g > 0.0 || b > 0.0) {
+            // 仅当最大值 <= 1.0 时视为归一化浮点颜色
+            Some([
+                (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ])
+        } else {
+            Some([to_byte(r), to_byte(g), to_byte(b)])
+        }
+    };
+
+    match val {
+        serde_json::Value::Object(map) => {
+            let get_num = |keys: &[&str]| -> Option<f64> {
+                for k in keys {
+                    if let Some(v) = map.get(*k).and_then(|v| v.as_f64()) {
+                        return Some(v);
+                    }
+                }
+                None
+            };
+            let r = get_num(&["R", "r", "X", "x"])?;
+            let g = get_num(&["G", "g", "Y", "y"])?;
+            let b = get_num(&["B", "b", "Z", "z"])?;
+            norms_to_rgb(r, g, b)
+        }
+        serde_json::Value::Array(arr) if arr.len() >= 3 => {
+            let r = arr[0].as_f64()?;
+            let g = arr[1].as_f64()?;
+            let b = arr[2].as_f64()?;
+            norms_to_rgb(r, g, b)
+        }
+        serde_json::Value::String(s) => parse_color_text_str(s),
+        _ => None,
+    }
+}
+
+/// 从 INI / 文本字符串解析 RGB 颜色（支持 `(R=...,G=...,B=...)`、`"r,g,b"` 与 `"#RRGGBB"`）
+pub fn parse_color_text_str(raw: &str) -> Option<[u8; 3]> {
+    let s = raw.trim().trim_matches('"');
+    if s.is_empty() {
+        return None;
+    }
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if (hex.len() == 6 || hex.len() == 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some([r, g, b]);
+    }
+
+    let inner = s.trim_start_matches('(').trim_end_matches(')');
+    let mut r_opt: Option<f64> = None;
+    let mut g_opt: Option<f64> = None;
+    let mut b_opt: Option<f64> = None;
+    let mut plain_nums: Vec<f64> = Vec::new();
+
+    for part in inner.split([',', ';']) {
+        let p = part.trim();
+        if let Some((k, v)) = p.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            if let Ok(num) = v.trim().parse::<f64>() {
+                match key.as_str() {
+                    "r" | "x" => r_opt = Some(num),
+                    "g" | "y" => g_opt = Some(num),
+                    "b" | "z" => b_opt = Some(num),
+                    _ => {}
+                }
+            }
+        } else if let Ok(num) = p.parse::<f64>() {
+            plain_nums.push(num);
+        }
+    }
+
+    let (r, g, b) = match (r_opt, g_opt, b_opt) {
+        (Some(r), Some(g), Some(b)) => (r, g, b),
+        _ if plain_nums.len() >= 3 => (plain_nums[0], plain_nums[1], plain_nums[2]),
+        _ => return None,
+    };
+
+    if r <= 1.001 && g <= 1.001 && b <= 1.001 && (r > 0.0 || g > 0.0 || b > 0.0) {
+        Some([
+            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ])
+    } else {
+        Some([
+            r.round().clamp(0.0, 255.0) as u8,
+            g.round().clamp(0.0, 255.0) as u8,
+            b.round().clamp(0.0, 255.0) as u8,
+        ])
+    }
+}
+
+fn classify_palette_key(key: &str, rgb: [u8; 3], palette: &mut DetectedKovaaksPalette) -> bool {
+    let low = key.to_ascii_lowercase();
+    if low.contains("wall") && !low.contains("rough") && !low.contains("metal") && !low.contains("scale") {
+        palette.wall_rgb = rgb;
+        // 自动由墙体颜色派生协调的砖缝网格色
+        palette.grid_rgb = [
+            rgb[0].saturating_add(26),
+            rgb[1].saturating_add(28),
+            rgb[2].saturating_add(34),
+        ];
+        true
+    } else if low.contains("floor") && !low.contains("rough") && !low.contains("metal") {
+        palette.floor_rgb = rgb;
+        true
+    } else if (low.contains("sky") || low.contains("ceiling") || low.contains("horizon") || low.contains("zenith"))
+        && !low.contains("curve")
+    {
+        palette.sky_rgb = rgb;
+        true
+    } else if low.contains("enemybody") && !low.contains("hit") {
+        palette.target_rgb = Some(rgb);
+        true
+    } else {
+        false
+    }
+}
+
+/// 从 `PrimaryUserSettings.json` 文本解析用户 KovaaK's 场景配色
+pub fn parse_primary_user_settings_palette(content: &str) -> Option<DetectedKovaaksPalette> {
+    let val: serde_json::Value = serde_json::from_str(content).ok()?;
+    let obj = val.as_object()?;
+    let mut pal = DetectedKovaaksPalette::default();
+    let mut hit_any = false;
+
+    for section_key in [
+        "colorSettings",
+        "mColorSettings",
+        "ColorSettings",
+        "vectorSettings",
+        "mVectorSettings",
+        "VectorSettings",
+        "stringSettings",
+    ] {
+        if let Some(sec) = obj.get(section_key).and_then(|v| v.as_object()) {
+            for (k, v) in sec {
+                if let Some(rgb) = parse_flexible_rgb(v) {
+                    if classify_palette_key(k, rgb, &mut pal) {
+                        hit_any = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if hit_any {
+        pal.from_game_config = true;
+        pal.source_label = "PrimaryUserSettings.json".to_string();
+        Some(pal)
+    } else {
+        None
+    }
+}
+
+/// 从 `Palette.ini` / `GameUserSettings.ini` 文本解析用户 KovaaK's 场景配色
+pub fn parse_palette_ini(content: &str) -> Option<DetectedKovaaksPalette> {
+    let mut pal = DetectedKovaaksPalette::default();
+    let mut hit_any = false;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if let Some(rgb) = parse_color_text_str(v) {
+                if classify_palette_key(k.trim(), rgb, &mut pal) {
+                    hit_any = true;
+                }
+            }
+        }
+    }
+
+    if hit_any {
+        pal.from_game_config = true;
+        pal.source_label = "Palette.ini".to_string();
+        Some(pal)
+    } else {
+        None
+    }
+}
+
+/// 自动探测本机 KovaaK's 场景视觉颜色配置（只读）：
+/// 依次检查 `Saved/SaveGames/PrimaryUserSettings.json`、`Palette.ini` 与 `Saved/Config/WindowsNoEditor/GameUserSettings.ini`；
+/// 若未找到或用户未配置自定义颜色，则返回 KovaaK's 标准灰蓝瓷砖房默认配色。
+pub fn detect_kovaaks_palette(game_dir: Option<&Path>) -> DetectedKovaaksPalette {
+    let mut savegames_dirs = Vec::new();
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app).join("FPSAimTrainer").join("Saved");
+        push_candidate_dir(&mut savegames_dirs, base.join("SaveGames"));
+        push_candidate_dir(&mut savegames_dirs, base.join("Config").join("WindowsNoEditor"));
+    }
+    let resolved_game_dir = game_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .or_else(detect_kovaaks_game_dir);
+    if let Some(gd) = resolved_game_dir {
+        push_candidate_dir(&mut savegames_dirs, gd.join("Saved").join("SaveGames"));
+        push_candidate_dir(
+            &mut savegames_dirs,
+            gd.join("FPSAimTrainer").join("Saved").join("SaveGames"),
+        );
+        push_candidate_dir(
+            &mut savegames_dirs,
+            gd.join("Saved").join("Config").join("WindowsNoEditor"),
+        );
+    }
+
+    for dir in &savegames_dirs {
+        let json_path = dir.join("PrimaryUserSettings.json");
+        if let Ok(raw) = fs::read_to_string(&json_path) {
+            if let Some(mut pal) = parse_primary_user_settings_palette(&raw) {
+                pal.source_label = json_path.display().to_string();
+                return pal;
+            }
+        }
+        for ini_name in ["Palette.ini", "visualsettings.ini", "GameUserSettings.ini"] {
+            let ini_path = dir.join(ini_name);
+            if let Ok(raw) = fs::read_to_string(&ini_path) {
+                if let Some(mut pal) = parse_palette_ini(&raw) {
+                    pal.source_label = ini_path.display().to_string();
+                    return pal;
+                }
+            }
+        }
+    }
+
+    DetectedKovaaksPalette::default()
+}

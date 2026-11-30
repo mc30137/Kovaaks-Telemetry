@@ -96,6 +96,27 @@ pub struct AppSettings {
     /// 对应 `installed_release_tag` 安装时主程序 exe 的精确字节数，用于校验本地是否已被手动覆盖
     #[serde(default)]
     pub installed_exe_size: u64,
+    /// 回放面板：是否隐藏「准心 → 下一个击杀目标」引导线（`false` = 默认显示，`true` = 用户主动关闭）
+    #[serde(default)]
+    pub replay_hide_next_kill_line: bool,
+    /// 回放面板：是否隐藏 3D 房间瓷砖网格（`false` = 默认显示 3D 场景房间，720° 贴合 KovaaK's，3D 空间感更强）
+    #[serde(default)]
+    pub replay_hide_room_grid: bool,
+    /// 回放面板：准心轨迹渐变模式（`""` 或 `"speed"` = Aimlabs 速度连续渐变，`"time"` = 时间彩虹渐变）
+    #[serde(default)]
+    pub replay_trail_color_mode: String,
+    /// 回放面板：3D 背景颜色来源（`""` 或 `"kovaaks"` = 默认同步用户 KovaaK's 颜色，`"custom"` = 用户自定义颜色）
+    #[serde(default)]
+    pub replay_bg_color_mode: String,
+    /// 回放面板：用户自定义 3D 墙体颜色 `[R, G, B]`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_custom_wall_rgb: Option<[u8; 3]>,
+    /// 回放面板：用户自定义 3D 地面颜色 `[R, G, B]`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_custom_floor_rgb: Option<[u8; 3]>,
+    /// 回放面板：用户自定义 3D 天空/深景底色 `[R, G, B]`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_custom_sky_rgb: Option<[u8; 3]>,
 }
 
 /// 归一化鼠标垫基底类型：`"soft"`（软垫）/ `"hard"`（硬垫）/ `""`（未选择）
@@ -886,6 +907,7 @@ mod tests {
             daily_goal_runs: 30,
             installed_release_tag: "v1.0.1".to_string(),
             installed_exe_size: 17_000_000,
+            ..Default::default()
         };
         save_app_settings(&root, &custom).expect("应成功保存配置");
         let loaded = load_app_settings(&root);
