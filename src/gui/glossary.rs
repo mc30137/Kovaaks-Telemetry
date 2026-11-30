@@ -8,9 +8,9 @@ use eframe::egui::{self, RichText};
 
 use super::theme::palette;
 
-/// v8 阶段 4 定稿词条（逐字使用，不得改写）。
+/// v8 / v9 阶段定稿词条（逐字使用，不得改写）。
 ///
-/// 说明：亚运动 / 急停反弹 / 离散点击节拍 / Fitts' ID / 吞吐量 这 5 项
+/// 说明：亚运动 / 离散点击节拍 / Fitts' ID / 吞吐量 这 4 项
 /// 目前尚无对应遥测字段，定稿文案先保留在词典中，待底层次指标落库后直接挂载；
 /// 其余词条均已在对应视图渲染 `(?)`。
 #[allow(dead_code)]
@@ -39,6 +39,9 @@ pub(crate) mod texts {
         "第一手甩枪直接锁定目标的概率。反映你能不能一步到位，而不是靠后续慢慢挪。";
     /// 急停反弹张力 (Stopping Rebound Tension)
     pub const STOP_REBOUND: &str = "刹车回弹。拉枪到位后手腕没刹住，导致准星往回抽搐的那一下。";
+    /// 点击瞬时牵拉 (Instantaneous Flick)
+    pub const INSTANT_FLICK: &str =
+        "开枪瞬间的那一小段极限拉枪。用来评估你是真的瞄准了才开枪，还是瞎甩过去靠运气『摸奖』。";
     /// 离散点击节拍 (Discrete Click Rhythm)
     pub const CLICK_RHYTHM: &str = "点射时的节奏稳定性。看你是稳定规律开火，还是慌乱中一顿狂点。";
     /// 菲茨指数 (Fitts' ID)
@@ -57,8 +60,8 @@ pub(crate) mod texts {
         "跟枪卡顿感。跟枪时像鼠标垫上有灰导致摩擦力突变一样，一卡一卡的掉速感。";
     /// 后半程紧绷累计 (Late-stage Tension Accumulation)
     pub const LATE_TENSION: &str = "长距离跟枪末端，手腕扭曲到极限导致的肌肉僵硬和掉速现象。";
-    /// 震颤 (Tremor)
-    pub const TREMOR: &str = "跟枪轨迹中多余的、无意义的高频发抖。";
+    /// 震颤 / 8-25Hz 震颤 (Tremor)
+    pub const TREMOR: &str = "高频手抖。准星轨迹中 8 到 25 赫兹的无意义发抖，通常是因为手太冷、精神过度紧张或鼠标垫摩擦力不均匀导致的。";
     /// 变向追踪滞后 (Direction-Change Tracking Lag)
     pub const DIRECTION_LAG: &str =
         "神经枪延迟。目标突然反转方向时，你的准星重新跟上所需的反应时间。";
@@ -68,6 +71,18 @@ pub(crate) mod texts {
     /// 八向极坐标 (Polar 8-way)
     pub const POLAR_8WAY: &str =
         "八个方向的发力习惯图。雷达图凹进去的方向，就是你拉枪最吃力、最容易失误的角度。";
+}
+
+/// 将 Rating 页张力信号 `key` 映射到 v9 定稿文案。
+pub(crate) fn tension_signal_help(key: &str) -> Option<&'static str> {
+    match key {
+        "tremor" => Some(texts::TREMOR),
+        "twitch" => Some(texts::INSTANT_FLICK),
+        "brake" => Some(texts::STOP_REBOUND),
+        "stiction" => Some(texts::VISCOUS_JERK),
+        "creep" => Some(texts::LATE_TENSION),
+        _ => None,
+    }
 }
 
 /// 在指标标题右侧渲染一个低调的 `(?)`，悬停展示定稿白话解释。
@@ -96,6 +111,7 @@ mod tests {
             texts::OVER_UNDER,
             texts::INITIAL_ACQUISITION,
             texts::STOP_REBOUND,
+            texts::INSTANT_FLICK,
             texts::CLICK_RHYTHM,
             texts::FITTS_ID,
             texts::THROUGHPUT,

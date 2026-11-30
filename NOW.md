@@ -7,11 +7,11 @@
 
 ## 1. 当前基线快照（2026-11-30）
 
-- **v1.3.0 双模 UI（本工作树）**：按《UI双模改造与理解降级任务书_v8_最终定稿版》落地。
-  - `AppSettings.ui_mode: AppUiMode`（`#[serde(default)]`，默认 `Simple`）；顶栏与设置页均可切换并即时持久化。
-  - `Simple`：History Tab 仅保留 `Timeline / Heatmap / Replay / AI Coach`；顶部改为「命中率 / 总击杀 / TTK 中位数」三张大卡（无有效击杀时显示「有效击杀不足，暂无数据」）；AI 教练隐藏本地工作流，只留「复制数据与提示词」。
+- **v1.3.0 双模 UI（本工作树）**：按《UI双模改造与理解降级任务书_v8_最终定稿版》落地，并按 v9 补丁补齐 5 条条形图注释。
+  - `AppSettings.ui_mode: AppUiMode`（`#[serde(default)]`，默认 `Simple`）；侧栏与设置页可切换并即时持久化（历史页顶栏冗余胶囊已移除）。
+  - `Simple`：History Tab 仅保留 `Heatmap / Replay / AI Coach`（逐发时序不显示）；顶部改为「命中率 / 总击杀 / TTK 中位数」三张大卡（无有效击杀时显示「有效击杀不足，暂无数据」）；AI 教练隐藏本地工作流，只留「复制数据与提示词」。
   - `Professional`：恢复 8 Tab、7 卡 KPI 与完整本地 Agent 工作流。
-  - 新增 `src/gui/glossary.rs`：v8 阶段 4 的 19 条定稿白话文案 + `(?)` 悬浮组件；已挂载 Heatmap / SensLab / Perf / Reaction / Mechanics / Polar 对应指标（5 条无底层字段的词条暂存词典）。
+  - 新增 `src/gui/glossary.rs`：v8/v9 定稿白话文案 + `(?)` 悬浮组件；Rating 页 5 条张力信号（8-25Hz 震颤 / 点击瞬时牵拉 / 急停反弹张力 / 粘滞顿挫度 / 后半程紧绷累积）已按 v9 注入；亚运动 / 离散点击节拍 / Fitts' ID / 吞吐量 4 条无底层字段的词条暂存词典。
 - **主仓与分支**：`main`（1.3.0 基线，上一提交 `1fd7803` v1.2.2 文档同步）；本地保留完整开发历史，与 GitHub 压缩发布历史互不影响。
 - **v1.2.2 本轮落地（2026-11-30）**：
   - `SmoothnessAndMechanics` 新增 `#[serde(default)]` 的 `avg_angular_velocity_deg_s` / `max_angular_velocity_deg_s`；`smoothness_analyzer` 按 5 点 SG 内部帧取峰值。
@@ -55,6 +55,6 @@
 - [x] **MCP 宿主接入（豆包工作）**：连接器 `kovaaks-telemetry` 已保存为 STDIO，命令改走无空格目录联接后状态 `READY`、工具数 2；真实调用 `read_project_source` 返回 `status=ok` / `total_lines=45`，无需人工授权。
 - [ ] **v1.2.2 7 卡 KPI 与 PB 对比目视验收**：真机进入「历史记录」，确认第 7 卡「准心移动速度 / Crosshair Speed」主数字与「最高速度」小字；点「★ 历史最高记录 (PB)」后 7 卡底部出现红绿差值、`展开全维对比 ▼` 可见 13 项；1080p 单行 7 列、窄窗 4+3 无截断。
 - [ ] **v1.2.2 Tab 顺序与双语**：确认「回放」位于「AI 教练」左侧，且 `回放 ↔ Replay`、`★ 历史最高记录 ↔ ★ Personal Best` 随语言切换即时更新。
-- [ ] **v1.3.0 双模 UI 实机验收**：默认简洁模式，顶栏/侧栏/设置页切换「简洁 ↔ 专业」后重启仍保持；简洁仅 4 个 Tab、顶部三张大卡（0 击杀时 TTK 显示「有效击杀不足，暂无数据」）；AI 教练简洁页只保留「复制数据与提示词」；专业模式恢复全部 Tab、7 卡 KPI 与本地 Agent 工作流；已挂载的 14 条 `(?)` 文案与 v8 逐字一致（亚运动/急停反弹/点击节拍/Fitts ID/吞吐量 5 条暂无底层字段，仅存词典）。
+- [ ] **v1.3.0 双模 UI 实机验收**：默认简洁模式，侧栏/设置页切换「简洁 ↔ 专业」后重启仍保持；简洁仅 3 个 Tab（Heatmap / Replay / AI Coach，无逐发时序）、顶部三张大卡（0 击杀时 TTK 显示「有效击杀不足，暂无数据」）；AI 教练简洁页只保留「复制数据与提示词」；专业模式恢复全部 Tab、7 卡 KPI 与本地 Agent 工作流；Rating 页 5 条张力信号 `(?)` 文案与 v9 逐字一致，其余已挂载注释与 v8 一致（亚运动/点击节拍/Fitts ID/吞吐量 4 条暂无底层字段，仅存词典）。
 - [ ] **盒体实机 `--once` 取证**：进入方块靶场景后运行 `.\target\release\dump-inspector.exe --once`，确认 `Kind=Box`。
 - [ ] 旧 Air Pure 回放自愈（134.4s→72.9s）、三态热力图等上轮遗留项仍待目视复核。

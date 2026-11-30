@@ -1654,26 +1654,21 @@ impl eframe::App for KovaaksCoachApp {
                         ui.add_space(10.0);
 
                         // 8 大功能标签栏（支持中英文瞬时切换；「回放」位于「AI 教练」左侧）
-                        // 简洁模式只保留 Timeline / Heatmap / Replay / AI Coach 四个入口，
-                        // 高阶图表入口（Polar8Way / ReactionFitts / MechanicsFatigue）隐藏在专业模式。
+                        // 简洁模式只保留 Heatmap / Replay / AI Coach 三个入口，
+                        // 逐发时序与高阶图表入口（Polar8Way / ReactionFitts / MechanicsFatigue）仅在专业模式显示。
                         let is_simple_mode = self.ui_mode.is_simple();
                         if is_simple_mode
                             && !matches!(
                                 self.active_tab,
-                                ActiveTabId::TimelineInspector
-                                    | ActiveTabId::Heatmap
+                                ActiveTabId::Heatmap
                                     | ActiveTabId::Replay
                                     | ActiveTabId::AiCoachBrief
                             )
                         {
-                            self.active_tab = ActiveTabId::TimelineInspector;
+                            self.active_tab = ActiveTabId::Heatmap;
                         }
                         let tab_titles: Vec<(ActiveTabId, &str)> = if is_simple_mode {
                             vec![
-                                (
-                                    ActiveTabId::TimelineInspector,
-                                    tr(lang, "逐发时序", "Shot Timeline"),
-                                ),
                                 (
                                     ActiveTabId::Heatmap,
                                     tr(lang, "热力图 & 空间", "Heatmap & Spatial"),

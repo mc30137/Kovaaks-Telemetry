@@ -2789,12 +2789,16 @@ fn draw_hand_tension_card(ui: &mut egui::Ui, tension: &HandTensionInsight, lang:
                         _ => palette::RED,
                     };
                     ui.horizontal(|ui| {
+                        let help = crate::gui::glossary::tension_signal_help(sig.key);
                         ui.label(
                             RichText::new(sig.name)
                                 .size(11.5)
                                 .color(palette::TEXT_PRIMARY),
                         )
-                        .on_hover_text(&sig.detail);
+                        .on_hover_text(help.unwrap_or(sig.detail.as_str()));
+                        if let Some(text) = help {
+                            crate::gui::glossary::help_marker(ui, text);
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             render_mini_pill(
                                 ui,
