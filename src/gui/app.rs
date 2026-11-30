@@ -3091,6 +3091,8 @@ fn render_session_header_bar(
             } else {
                 format_timestamp_short(&meta.timestamp_utc)
             };
+            let legacy_budget =
+                (meta.duration_sec - 1000.0).abs() < 0.5 && report.replay_file.is_some();
             let duration_text = if meta.scenario_budget_sec > meta.duration_sec + 5.0 {
                 format!(
                     "{:.1}s（{} {:.0}s）",
@@ -3098,14 +3100,28 @@ fn render_session_header_bar(
                     tr(cur_lang, "场景预算", "budget"),
                     meta.scenario_budget_sec
                 )
+            } else if legacy_budget {
+                // 旧存档只把 `.perf` 的 1000s 预算写进 duration_sec；实际回合长度
+                // 已由旧侧车 GUI 自愈裁剪，这里明确标成预算，不能再写“总时长”。
+                format!(
+                    "{:.0}s（{}{}）",
+                    meta.duration_sec,
+                    tr(cur_lang, "旧存档场景预算，", "legacy scenario budget; "),
+                    tr(cur_lang, "实际时长见回放", "see replay for actual duration")
+                )
             } else {
                 format!("{:.1}s", meta.duration_sec)
+            };
+            let duration_label = if legacy_budget {
+                tr(cur_lang, "场景预算", "Budget")
+            } else {
+                tr(cur_lang, "总时长", "Duration")
             };
             ui.label(
                 RichText::new(format!(
                     "{}  •  {} {}  •  FOV {:.1}°  •  {:.0}Hz / Raw {:.0}Hz  •  v{}",
                     time_span_text,
-                    tr(cur_lang, "总时长", "Duration"),
+                    duration_label,
                     duration_text,
                     meta.fov_horizontal,
                     meta.sampling_rate_hz,

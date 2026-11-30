@@ -1416,6 +1416,10 @@ mod tests {
     #[test]
     fn test_stats_csv_corrects_scenario_budget_to_actual_duration() {
         assert!((parse_hms_to_sec_of_day("09:17:20.621").unwrap() - (9.0 * 3600.0 + 17.0 * 60.0 + 20.621)).abs() < 1e-6);
+        assert!(
+            (parse_duration_seconds("69.773003").unwrap() - 69.773003).abs() < 1e-6,
+            "实机 Stats.csv 的 Fight Time 是纯秒数，不能只支持 HH:MM:SS"
+        );
         let dir = temp_dir("stats-duration");
         let csv = dir.join("Air Pure - Challenge - 2026.11.30-09.17.20 Stats.csv");
         std::fs::write(
