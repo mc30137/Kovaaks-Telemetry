@@ -5,9 +5,9 @@
 
 ---
 
-## 1. 当前基线快照（2026-11-30 17:00）
+## 1. 当前基线快照（2026-11-30）
 
-- **主仓与分支**：`main`（1.2.0，2026-11-30 提交）；本次交接包 7 改（含 `Cargo.toml`/`Cargo.lock` 版本号 1.1.0→1.2.0）+ 1 新增已全部入库，工作区干净。
+- **主仓与分支**：`main`（1.2.1）；Task K 双模回放 v2 已并入（合并提交 `c9bc988`），GitHub `main` 已快进至 `99f8d61` 并发布 `v1.2.1` Release。本地主仓保留完整开发历史，与 GitHub 的压缩发布历史互不影响。
 - **本轮落地（`LOCAL_AGENT_HANDOFF` 云端交接包）**：
   - `src/gui/coach_panel.rs`：`JobStatusKind` 状态机（渲染期按 `UiLang` 实时双语、零硬编码状态文案）；Markdown 宽表统一走 `ScrollArea::horizontal()`；新增 `--exported` / `--sens-audit` 触发按钮；补 4 项单测。
   - `src/exporter/ai_coach_schema.rs`：`needs_geometry_fill` 新增 `apply_geometry_fallback`；帧切片无法回溯时胶囊体 `kind == 1 && aspect < 1.0` 原地自愈为 `1.0 + aspect`；补 2 项单测。
@@ -29,11 +29,12 @@
 ## 2. 现场运行状态与待清理项
 
 1. 用户已实机启动 `kovaaks-telemetry.exe`（PID 29844 / 10960，13:32 / 13:37 启动），属用户桌面使用，Agent 未强杀；`dump-inspector.exe` 无残留。
-2. `output/ai coach/__pycache__` 已清理；1.2.0 交接包 7 改 + 1 新增已全部提交。
+2. `output/ai coach/__pycache__` 已清理；1.2.0 交接包 7 改 + 1 新增已全部提交，1.2.1 Task K 合并与版本号提升已入库。
 3. 豆包连接器常驻 Python PID 776（父进程 19796），命令行走无空格目录联接，重启宿主后按需重新拉起。
 
 ## 3. 待人工 / 实机桌面验收清单
 
+- [x] **Task K 双模回放 v2 实机验收**：用户 2026-11-30 确认通过；CS2 时间轴、Aimlabs 渐变轨迹、引导线、3D 场景背景均已完成目视核对。
 - [ ] **真实桌面 GUI 复核**（Agent 严禁在隔离桌面拉起 GUI）：切换中/英文，确认 AI Coach 状态栏、画像占位、对账日志提示全部随语言切换。
 - [ ] **按钮实机点击**：`导出对局复盘 (--exported)` 与 `灵敏度客观对照 (--sens-audit)` 在真实保存目录下能产出简报（宽表可横向滚动）。
 - [ ] **新导出对局复核**：`scenario_budget_sec` 有值且 `duration_sec` 为实测回合时长；胶囊 `primary_target_aspect >= 1.0`，4b 不再出现「旧存档未自愈」提示。
