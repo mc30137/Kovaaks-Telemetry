@@ -71,6 +71,10 @@ pub(crate) mod texts {
     /// 八向极坐标 (Polar 8-way)
     pub const POLAR_8WAY: &str =
         "八个方向的发力习惯图。雷达图凹进去的方向，就是你拉枪最吃力、最容易失误的角度。";
+    /// 在靶保持率 / 速度增益 (Time on Target / Velocity Gain)
+    pub const TIME_ON_TARGET_AND_GAIN: &str = "在靶保持率：跟枪过程中准星停留在目标判定框内的时间占比，越高说明锁靶越稳。速度增益 (Gain)：你的准星移速与目标移速的比值，1.0 代表完美同步，<1.0 说明跟枪偏慢滞后，>1.0 说明移速过快超前。";
+    /// 最长不脱靶时间 (Max On-Target Streak)
+    pub const MAX_ON_TARGET_STREAK: &str = "单次连续把准星牢牢贴在目标上不脱靶的最长持续时间。数值越长，说明你长距离跟枪的持久稳定性与抗变向脱靶能力越强。";
 }
 
 /// 将 Rating 页张力信号 `key` 映射到 v9 定稿文案。
@@ -123,6 +127,8 @@ mod tests {
             texts::DIRECTION_LAG,
             texts::PATH_EFFICIENCY,
             texts::POLAR_8WAY,
+            texts::TIME_ON_TARGET_AND_GAIN,
+            texts::MAX_ON_TARGET_STREAK,
         ];
         for t in all {
             assert!(!t.trim().is_empty());

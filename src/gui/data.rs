@@ -329,6 +329,8 @@ pub(crate) struct SessionSummaryEntry {
     pub(crate) overshoot_pct: f32,
     pub(crate) ldlj: f32,
     pub(crate) path_eff_pct: f32,
+    /// 跟枪单次连续在靶（不脱靶）最长持续时间（ms；未缓存/非跟枪为 0.0）
+    pub(crate) max_on_target_streak_ms: f32,
     pub(crate) modified_epoch_secs: u64,
     pub(crate) duration_sec: f64,
     pub(crate) cm_per_360: Option<f32>,
@@ -356,6 +358,8 @@ struct LightReportHeader {
 struct LightTrackingAnalysis {
     #[serde(default)]
     applicable: bool,
+    #[serde(default)]
+    max_on_target_streak_ms: f32,
 }
 
 #[derive(Deserialize)]
@@ -897,10 +901,10 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         (0, 0.0)
     };
 
-    let tracking_applicable = hdr
+    let (tracking_applicable, max_on_target_streak_ms) = hdr
         .tracking_analysis
-        .map(|tr| tr.applicable)
-        .unwrap_or(false);
+        .map(|tr| (tr.applicable, tr.max_on_target_streak_ms.max(0.0)))
+        .unwrap_or((false, 0.0));
     let date_day = extract_date_day(&date_label);
     let category = classify_scenario_category(
         &hdr.session_meta.scenario_name,
@@ -933,6 +937,7 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         overshoot_pct,
         ldlj,
         path_eff_pct,
+        max_on_target_streak_ms,
         modified_epoch_secs,
         duration_sec: if hdr.session_meta.duration_sec.is_finite()
             && hdr.session_meta.duration_sec > 0.0
@@ -1310,6 +1315,123 @@ pub(crate) fn resolve_crosshair_angular_speed_deg_s(
     }
 
     None
+}
+
+/// 将最长连续不脱靶时间（ms）格式化为易读字符串：
+/// - `>= 1000 ms` 显示为秒（如 `4.32 s`）；
+/// - `> 0 ms` 显示为毫秒（如 `680 ms`）；
+/// - `<= 0` 返回 `"—"`。
+pub(crate) fn format_streak_duration(ms: f32) -> String {
+    if !ms.is_finite() || ms <= 0.0 {
+        "—".to_string()
+    } else if ms >= 1000.0 {
+        format!("{:.2} s", ms / 1000.0)
+    } else {
+        format!("{:.0} ms", ms)
+    }
+}
+
+/// 两层兼容解析跟枪单次最长连续在靶（不脱靶）时长（ms）：
+///
+/// 1. **原生解算字段优先**：新版报告（`tracking_analysis.max_on_target_streak_ms > 0`）直接返回；
+/// 2. **125Hz 回放侧车兜底重建**：旧版 JSON 该字段为 0 时，若存在 `.replay.json` 序列，
+///    对每帧选择视线夹角最小（`<= 25°`）的主目标并按其胶囊/球/盒碰撞体归一化半径判定是否在靶（`r_norm <= 1.0`），
+///    统计同目标连续在靶且相邻帧间隔 `<= 100 ms` 的最长持续时间。
+pub(crate) fn resolve_max_on_target_streak_ms(
+    report: &AiCoachSessionReport,
+    replay: Option<&crate::gui::replay_math::ReplaySequence>,
+) -> Option<f32> {
+    if report.tracking_analysis.max_on_target_streak_ms > 0.0
+        && report.tracking_analysis.max_on_target_streak_ms.is_finite()
+    {
+        return Some(report.tracking_analysis.max_on_target_streak_ms);
+    }
+
+    let seq = replay?;
+    if seq.frames.len() < 2 {
+        return None;
+    }
+
+    let frame_dt_ms = (seq.base_interval_ms.max(1)) as f32;
+    let mut streak_start_ms: Option<f32> = None;
+    let mut streak_last_ms = 0.0_f32;
+    let mut streak_uid: Option<u16> = None;
+    let mut max_streak_ms = 0.0_f32;
+
+    for f in &seq.frames {
+        let mut best: Option<(u16, [f32; 3], f32)> = None;
+        for &(uid, pos) in &f.targets {
+            let ang = crate::gui::replay_math::sightline_angle_to_target_deg(
+                f.cam_pos,
+                f.pitch_deg,
+                f.yaw_deg,
+                pos,
+            );
+            if best.map(|(_, _, b)| ang < b).unwrap_or(true) {
+                best = Some((uid, pos, ang));
+            }
+        }
+
+        let mut on_target_uid: Option<u16> = None;
+        if let Some((uid, target_pos, best_ang)) = best {
+            if best_ang <= 25.0 {
+                if let Some(meta) = seq.target_meta(uid) {
+                    let (r_cm, h_cm) = crate::gui::replay_math::collider_half_extent_cm(meta);
+                    let eff_kind = if meta.collider_kind == replay_collider_kind::SPHERE
+                        && (h_cm - r_cm).abs() > (r_cm * 0.06).max(1.5)
+                    {
+                        replay_collider_kind::CAPSULE
+                    } else {
+                        meta.collider_kind
+                    };
+                    if let Some(off) = crate::gui::replay_math::project_ray_to_target_plane(
+                        f.cam_pos,
+                        target_pos,
+                        f.pitch_deg,
+                        f.yaw_deg,
+                    ) {
+                        let u_norm = off.x as f64 / (r_cm as f64).max(1e-3);
+                        let v_norm = off.y as f64 / (h_cm as f64).max(1e-3);
+                        let r_norm = crate::math::projection_3d::compute_shape_normalized_radius(
+                            u_norm,
+                            v_norm,
+                            r_cm as f64,
+                            h_cm as f64,
+                            eff_kind,
+                        );
+                        if r_norm <= 1.0 {
+                            on_target_uid = Some(uid);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(uid) = on_target_uid {
+            let cont = streak_start_ms.is_some()
+                && streak_uid == Some(uid)
+                && f.t_ms >= streak_last_ms
+                && (f.t_ms - streak_last_ms) <= 100.0;
+            if !cont {
+                streak_start_ms = Some(f.t_ms);
+                streak_uid = Some(uid);
+            }
+            streak_last_ms = f.t_ms;
+            let dur = (streak_last_ms - streak_start_ms.unwrap_or(f.t_ms)) + frame_dt_ms;
+            if dur > max_streak_ms {
+                max_streak_ms = dur;
+            }
+        } else {
+            streak_start_ms = None;
+            streak_uid = None;
+        }
+    }
+
+    if max_streak_ms > 0.0 {
+        Some(max_streak_ms)
+    } else {
+        None
+    }
 }
 
 /// 判定会话是否为「连续光束跟靶」会话（Tab 3 / Tab 4 需切换为跟靶同步动力学视图）。
@@ -2100,6 +2222,7 @@ pub(crate) fn aggregate_same_scenario_reports(
     let mut tr_lat = 0.0_f64;
     let mut tr_rmse_sq = 0.0_f64;
     let mut tr_tot = 0.0_f64;
+    let mut tr_max_streak_ms = 0.0_f32;
     let mut d8_list: Vec<&TrackingDirectional8Way> = Vec::new();
 
     for r in &reports {
@@ -2111,6 +2234,9 @@ pub(crate) fn aggregate_same_scenario_reports(
         tr_w_sum += w;
         tr_rmse_sq += (tr.steady_state_rmse_deg as f64).powi(2) * w;
         tr_tot += tr.time_on_target_pct as f64 * w;
+        if tr.max_on_target_streak_ms > tr_max_streak_ms {
+            tr_max_streak_ms = tr.max_on_target_streak_ms;
+        }
         if tr.velocity_gain_mean > 0.0 {
             tr_gain_w += w;
             tr_gain += tr.velocity_gain_mean as f64 * w;
@@ -2163,6 +2289,7 @@ pub(crate) fn aggregate_same_scenario_reports(
             },
             steady_state_rmse_deg: (tr_rmse_sq / tr_w_sum).sqrt() as f32,
             time_on_target_pct: (tr_tot / tr_w_sum) as f32,
+            max_on_target_streak_ms: tr_max_streak_ms,
             directional_8way,
         }
     } else {
@@ -2656,6 +2783,7 @@ mod tests {
                 overshoot_pct: 20.0,
                 ldlj: -5.0,
                 path_eff_pct: 85.0,
+                max_on_target_streak_ms: 0.0,
                 modified_epoch_secs: 0,
                 duration_sec: 60.0,
                 cm_per_360: None,
@@ -2671,5 +2799,63 @@ mod tests {
         let pb = find_same_scenario_pb_entry(&sessions, "1wall 6targets small")
             .expect("应找到同项目 PB");
         assert_eq!(pb.file_name, "c.json", "应排除合成局与异项目，并在同分 1340 时选高命中率 c.json");
+    }
+
+    #[test]
+    fn test_format_streak_duration_and_resolve_max_on_target_streak() {
+        assert_eq!(format_streak_duration(0.0), "—");
+        assert_eq!(format_streak_duration(-5.0), "—");
+        assert_eq!(format_streak_duration(680.4), "680 ms");
+        assert_eq!(format_streak_duration(1000.0), "1.00 s");
+        assert_eq!(format_streak_duration(4326.0), "4.33 s");
+
+        // Tier 1：主报告字段直接存在时优先返回
+        let mut rep = AiCoachSessionReport::default();
+        rep.tracking_analysis.applicable = true;
+        rep.tracking_analysis.max_on_target_streak_ms = 2450.0;
+        assert_eq!(resolve_max_on_target_streak_ms(&rep, None), Some(2450.0));
+
+        // Tier 2：旧存档字段为 0 时从 125Hz 回放侧车兜底还原
+        rep.tracking_analysis.max_on_target_streak_ms = 0.0;
+        assert_eq!(resolve_max_on_target_streak_ms(&rep, None), None);
+
+        use crate::gui::replay_math::{ReplaySequence, ResolvedFrame};
+        // 相机在原点朝 +X（pitch=0, yaw=0），球体在 (1000, 0, 0) 半径 50 cm：
+        // yaw=0° 在靶；yaw=10° 偏出约 176 cm (>50 cm) 脱靶。
+        let frames: Vec<ResolvedFrame> = (0..10)
+            .map(|i| {
+                let yaw = if i == 3 { 10.0 } else { 0.0 };
+                ResolvedFrame {
+                    t_ms: i as f32 * 8.0,
+                    cam_pos: [0.0, 0.0, 0.0],
+                    pitch_deg: 0.0,
+                    yaw_deg: yaw,
+                    primary_uid: 1,
+                    targets: vec![(1, [1000.0, 0.0, 0.0])],
+                }
+            })
+            .collect();
+        let seq = ReplaySequence {
+            scenario_name: "SmoothBot".to_string(),
+            duration_ms: 80,
+            base_interval_ms: 8,
+            frames,
+            cam_keys: vec![(0, [0.0, 0.0, 0.0])],
+            catalog: vec![ReplayTargetMeta {
+                target_uid: 1,
+                collider_kind: replay_collider_kind::SPHERE,
+                radius_cm: 50.0,
+                half_height_cm: 50.0,
+                anchor_pos_cm: [1000, 0, 0],
+            }],
+            events: Vec::new(),
+            is_truncated_window: false,
+            map_boxes: Vec::new(),
+            room_bounds: None,
+        };
+        // 帧 0..=2 (24ms) 与帧 4..=9 (48ms)，最长应为 48ms
+        let resolved = resolve_max_on_target_streak_ms(&rep, Some(&seq))
+            .expect("回放兜底应还原最长连续在靶时长");
+        assert!((resolved - 48.0).abs() < 1e-3, "期望 48ms，实际 {}", resolved);
     }
 }

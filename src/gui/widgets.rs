@@ -936,20 +936,26 @@ pub(crate) fn draw_tracking_analysis_section(
     }
 
     // 速度增益仪表条 (范围 0.5 ~ 1.5，中心 1.0 为完美同步)
-    ui.label(
-        RichText::new(format!(
-            "{}: {:.3}  {}",
-            tr(lang, "速度增益 (Velocity Gain Mean)", "Velocity Gain Mean"),
-            tr_data.velocity_gain_mean,
-            match tr_data.velocity_gain_p25_p75 {
-                Some([p25, p75]) => format!("[P25–P75: {:.3} ~ {:.3}]", p25, p75),
-                None => String::new(),
-            }
-        ))
-        .size(12.5)
-        .strong()
-        .color(palette::CYAN),
-    );
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "{}: {:.3}  {}",
+                tr(lang, "速度增益 (Velocity Gain Mean)", "Velocity Gain Mean"),
+                tr_data.velocity_gain_mean,
+                match tr_data.velocity_gain_p25_p75 {
+                    Some([p25, p75]) => format!("[P25–P75: {:.3} ~ {:.3}]", p25, p75),
+                    None => String::new(),
+                }
+            ))
+            .size(12.5)
+            .strong()
+            .color(palette::CYAN),
+        );
+        crate::gui::glossary::help_marker(
+            ui,
+            crate::gui::glossary::texts::TIME_ON_TARGET_AND_GAIN,
+        );
+    });
     ui.add_space(4.0);
 
     let bar_w = ui.available_width().max(260.0);
@@ -1034,7 +1040,7 @@ pub(crate) fn draw_tracking_analysis_section(
             ),
             palette::CYAN,
         );
-        render_kpi_card(
+        render_kpi_card_help(
             &mut cols[2],
             tr(lang, "靶上保持率 (Time on Target)", "Time on Target"),
             &format!("{:.1}%", tr_data.time_on_target_pct),
@@ -1044,6 +1050,7 @@ pub(crate) fn draw_tracking_analysis_section(
                 "Share of frames inside target radius",
             ),
             palette::GREEN,
+            crate::gui::glossary::texts::TIME_ON_TARGET_AND_GAIN,
         );
     });
 }

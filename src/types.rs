@@ -309,6 +309,9 @@ pub struct TrackingAnalysis {
     pub reversal_reaction_latency_ms_avg: f32,
     pub steady_state_rmse_deg: f32,
     pub time_on_target_pct: f32,
+    /// 单次连续在靶（不脱靶）的最长持续时间（ms；旧 JSON 缺省为 0.0）
+    #[serde(default)]
+    pub max_on_target_streak_ms: f32,
     /// 按目标瞬时运动方向划分的八方向跟枪动力学统计（旧 JSON 缺失时反序列化为 `None`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directional_8way: Option<TrackingDirectional8Way>,
