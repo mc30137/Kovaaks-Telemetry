@@ -54,8 +54,8 @@ use crate::gui::tabs::{
 };
 use crate::gui::theme::{configure_visuals_and_fonts, palette};
 use crate::gui::updater::{
-    current_pkg_version_tag, open_releases_page_in_browser, AppUpdater, UpdateStatus,
-    RELEASES_PAGE_URL,
+    current_pkg_version_tag, effective_local_version_tag, open_releases_page_in_browser,
+    valid_installed_release_tag, AppUpdater, UpdateStatus, RELEASES_PAGE_URL,
 };
 use crate::gui::widgets::{
     render_empty_state, render_error_banner, render_kpi_card_with_compare, render_mini_pill,
@@ -437,7 +437,24 @@ impl KovaaksCoachApp {
 
         let (data_root, fallback_save_dir) =
             infer_data_root_and_save_dir(&shared_state, &sessions_dir);
-        let settings = load_app_settings(&data_root);
+        let mut settings = load_app_settings(&data_root);
+        // 启动自愈：若本地 .exe 已被手动替换或重新编译导致字节数与记录不符，清理残留旧版 Release 标记
+        let local_exe_size = std::env::current_exe()
+            .ok()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len());
+        if !settings.installed_release_tag.trim().is_empty()
+            && valid_installed_release_tag(
+                &settings.installed_release_tag,
+                settings.installed_exe_size,
+                local_exe_size,
+            )
+            .is_none()
+        {
+            settings.installed_release_tag.clear();
+            settings.installed_exe_size = 0;
+            let _ = save_app_settings(&data_root, &settings);
+        }
         let initial_daily_goal = effective_daily_goal_runs(&settings) as usize;
         let data_save_dir = if settings.data_save_dir.trim().is_empty() {
             fallback_save_dir
@@ -2109,16 +2126,7 @@ impl KovaaksCoachApp {
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.horizontal(|ui| {
                         let upd_st = self.updater.status_snapshot();
-                        let ver_txt = if !self.settings.installed_release_tag.trim().is_empty() {
-                            self.settings.installed_release_tag.as_str()
-                        } else {
-                            ""
-                        };
-                        let shown_ver = if !ver_txt.is_empty() {
-                            ver_txt.to_string()
-                        } else {
-                            current_pkg_version_tag()
-                        };
+                        let shown_ver = effective_local_version_tag(&self.settings);
                         ui.label(
                             RichText::new(truncate_str(&shown_ver, 10))
                                 .size(10.0)
@@ -3252,12 +3260,9 @@ impl KovaaksCoachApp {
             ),
             |ui| {
                 let pkg_tag = current_pkg_version_tag();
-                let cur_ver_display = if !self.settings.installed_release_tag.trim().is_empty() {
-                    format!(
-                        "{}（Release {}）",
-                        pkg_tag,
-                        self.settings.installed_release_tag.trim()
-                    )
+                let eff_tag = effective_local_version_tag(&self.settings);
+                let cur_ver_display = if !eff_tag.eq_ignore_ascii_case(&pkg_tag) {
+                    format!("{}（Release {}）", pkg_tag, eff_tag)
                 } else {
                     pkg_tag
                 };
