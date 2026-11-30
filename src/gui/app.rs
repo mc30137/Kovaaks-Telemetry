@@ -5969,8 +5969,8 @@ fn render_sidebar_calendar_popup(
         }
     }
 
-    ui.set_min_width(248.0);
-    ui.set_max_width(268.0);
+    ui.set_min_width(260.0);
+    ui.set_max_width(284.0);
 
     // 顶栏：翻月与快捷操作
     ui.horizontal(|ui| {
@@ -6029,8 +6029,8 @@ fn render_sidebar_calendar_popup(
 
     // 7 列日历网格
     let gap = 3.0_f32;
-    let cell_w = 32.0_f32;
-    let cell_h = 30.0_f32;
+    let cell_w = 34.0_f32;
+    let cell_h = 32.0_f32;
     let header_h = 16.0_f32;
     let grid_w = cell_w * 7.0 + gap * 6.0;
     let grid_h = header_h + n_rows as f32 * cell_h + (n_rows as f32 - 1.0) * gap;
@@ -6097,7 +6097,7 @@ fn render_sidebar_calendar_popup(
                         palette::TEAL
                     },
                 ),
-                if t >= 0.72 {
+                if t >= 0.55 {
                     palette::TEXT_DARK
                 } else {
                     palette::TEXT_PRIMARY
@@ -6131,19 +6131,22 @@ fn render_sidebar_calendar_popup(
             day_txt_col,
         );
         if runs > 0 {
+            let chip_c = Pos2::new(cell.center().x, cell.min.y + 23.0);
+            let chip_rect = egui::Rect::from_center_size(chip_c, Vec2::new(cell_w - 4.0, 12.0));
+            painter.rect_filled(
+                chip_rect,
+                Rounding::same(3.0),
+                Color32::from_rgba_premultiplied(8, 10, 14, 195),
+            );
             painter.text(
-                Pos2::new(cell.center().x, cell.min.y + 21.5),
+                chip_c,
                 egui::Align2::CENTER_CENTER,
                 match lang {
                     UiLang::Zh => format!("{}局", runs),
                     UiLang::En => format!("{}r", runs),
                 },
-                egui::FontId::proportional(8.5),
-                if is_selected {
-                    palette::TEXT_DARK
-                } else {
-                    Color32::from_rgb(209, 250, 229)
-                },
+                egui::FontId::proportional(9.0),
+                palette::CYAN,
             );
         }
 
