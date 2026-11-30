@@ -5,34 +5,41 @@
 
 ---
 
-## 1. 当前基线快照（2026-11-30 11:40）
+## 1. 当前基线快照（2026-11-30 17:00）
 
-- **主仓位置与分支**：`main @ 5eef72d`（Task J `feat/task-j-round-lifecycle` 与 Task I `6cc8840` 均已合入；功能代码无未提交改动）。
-- **本次文档整理（docs/agent）**：
-  - 新增 `PROJECT_INDEX.md`（路由索引）、`NOW.md`（本文件）、`docs/DISTILLATION_SOP.md`（两阶段蒸馏 SOP）；
-  - `AGENTS.md` 顶部插入 §0（按需路由 / 定时换窗 / 静态宪法与动态进度分离）与 §1.7（高频错题红线），§2.8–2.10 详细过程迁入 `docs/archive/AGENTS_history_2026-11.md`（58.3 KB → 42.0 KB）；
-  - AI Coach 模板 `CLAUDE.md` / `AGENTS.md` 改为按需切片读取，并已同步 `output/ai coach/`。
+- **主仓与分支**：`main`（1.2.0，2026-11-30 提交）；本次交接包 7 改（含 `Cargo.toml`/`Cargo.lock` 版本号 1.1.0→1.2.0）+ 1 新增已全部入库，工作区干净。
+- **本轮落地（`LOCAL_AGENT_HANDOFF` 云端交接包）**：
+  - `src/gui/coach_panel.rs`：`JobStatusKind` 状态机（渲染期按 `UiLang` 实时双语、零硬编码状态文案）；Markdown 宽表统一走 `ScrollArea::horizontal()`；新增 `--exported` / `--sens-audit` 触发按钮；补 4 项单测。
+  - `src/exporter/ai_coach_schema.rs`：`needs_geometry_fill` 新增 `apply_geometry_fallback`；帧切片无法回溯时胶囊体 `kind == 1 && aspect < 1.0` 原地自愈为 `1.0 + aspect`；补 2 项单测。
+  - `assets/ai_coach_template/ac_brief.py`：4b 节消费 `scenario_budget_sec`、`primary_collider_kind`、`primary_target_aspect`、`tracking_density_grid`、`directional_8way`、`replay_file`（含旧存档胶囊自愈提示）；已同步 `output/ai coach/`。
+  - `assets/ai_coach_template/DATA_SCHEMA.md`：补齐 Task G/I/J 字段契约、`shot_events`、回放侧车结构、兼容回退口径；已同步 `output/ai coach/`。
+  - `kovaaks_mcp_server.py`（新增）：官方 `mcp` SDK 实现 `read_telemetry_data` / `read_project_source`（stdio，路径限制在项目根目录内）。
 - **自动化门禁（2026-11-30 实测）**：
-  - `cargo test`：**`152 passed; 0 failed`**（125 lib + 4 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 5 `synthetic_replay_test`）。
-  - `cargo build --release --bin kovaaks-telemetry` / `--bin dump-inspector`：**零警告**（15.5 s / 2.4 s）。
-  - `py -m py_compile assets/ai_coach_template/ac_brief.py "output/ai coach/ac_brief.py"`：退出码 `0`。
-  - `scripts/package_release.ps1`：已重打包 `dist\kovaaks-telemetry-windows-x64.zip`（12,970,888 B）。
-- **最近已完成闭环**：Task G（2D/3D 双模回放）、Task I（碰撞体三态贯穿 + 回放瘦身）、Task J（回合生命周期 + 混合靶形态 + 稳健热力图）。
+  - `cargo test`：**158 passed; 0 failed**（131 lib + 4 main + 4 perf_reconcile + 14 stash_pairing + 5 synthetic_replay）。
+  - `cargo build --release --bin kovaaks-telemetry` / `--bin dump-inspector`：**零警告**（12.72s / 2.29s）。
+  - `py -m py_compile assets/ai_coach_template/ac_brief.py "output/ai coach/ac_brief.py" kovaaks_mcp_server.py`：退出码 `0`。
+  - MCP 冒烟：`read_project_source("NOW.md", 1, 10)` → `ok`（38 行）；`read_telemetry_data(Air_Pure…)` → `ok`（Capsule，aspect 0.20→effective 1.20）；stdio 客户端 `list_tools` 返回两工具并可调用。
+- **MCP 依赖说明**：官方 `mcp`（2.3.0）要求 Python ≥ 3.10，本机 `py` 为 3.8.2；已装便携 Python 3.12.10 至 `D:\Agent Workspace\Tools\python312` 并完成 `pip install mcp`。GUI 内 `ac_brief.py` 仍用 `py`（3.8），不受影响。
+- **MCP 宿主接入（2026-11-30 14:30，豆包 16:55 补齐）**：
+  - **Antigravity**：全局 `%USERPROFILE%\.gemini\config\mcp_config.json` 已新增 `kovaaks-telemetry`（`python312.exe` + `kovaaks_mcp_server.py`，`KOVAAKS_PROJECT_ROOT` 指向主仓）；`config.json` 的 `globalPermissionGrants.allow` 已写入 `mcp(kovaaks-telemetry/read_telemetry_data)` 与 `mcp(kovaaks-telemetry/read_project_source)`。宿主启动后已生成 `.gemini\antigravity\mcp\kovaaks-telemetry\` 两个工具 schema，并以配置中的命令行拉起常驻服务（Python 3.12）。端到端实测：经 Antigravity `agentapi` 发起只读会话，代理实际调用 `read_project_source` 返回 `status=ok`、`total_lines=37`，工具授权与执行链路通过（测试会话标题 `MCP冒烟-只读`）。
+  - **WorkBuddy（腾讯 5.11.3.0）**：`%USERPROFILE%\.workbuddy\mcp.json` 的标准 `mcpServers` 已新增 `kovaaks-telemetry`（同 python312 + server 脚本 + 三个 env）；`mcp-approvals.json` 已写入按官方 trust material 算出的 `sha256::serverName` 预批准项。WorkBuddy 实际加载两工具，并在会话中真实调用 `read_project_source("NOW.md", 1, 5)`，返回 `status=ok`、`total_lines=38`。
+  - **DeepSeek Harness**：`%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml` 以顶层 `insert` 注入官方 `@deepseek-ai/dsh-mcp-client`（客户端 app.asar 内置 `0.2.1-rc.2`，无需 npm 安装）；桌面端启动后拉起 Python 常驻服务，请求工具表包含 `mcp__kovaaks-telemetry__read_project_source` / `read_telemetry_data`，工具回环返回 `status=ok`、`total_lines=38`。
+  - **豆包工作（2.37.18）**：已按「插件·技能·伙伴 → 管理 → 连接器 → + 添加 → 新建自定义连接器（STDIO）」保存 `kovaaks-telemetry`。豆包会把“命令”字段按空格切分，原始 `D:\Agent Workspace\...\python.exe` 被截成 `D:\Agent`，日志报 `CONNECTOR_STDIO_EXECUTABLE_NOT_FOUND / COMMAND_NOT_FOUND`；改用无空格目录联接 `C:\Users\30603\AppData\Local\KovaaksMcp\python312\python.exe` → `D:\Agent Workspace\Tools\python312` 后启动成功。连接器状态 `READY`、`tool_count=2`，实测 `read_project_source("NOW.md", 1, 5)` 返回正文与 `total_lines=45`；参数与三个 env 保持不变。
 
 ## 2. 现场运行状态与待清理项
 
-1. **已于 2026-11-30 清理完毕**：
-   - 结束残留 GUI PID 4016（旧 task-g worktree 实例），已释放 `Local\KovaaksRoute3TelemetryMutex` 与 `target\release` 文件锁；
-   - task-g worktree 中 16 个未入库对局（2026-11-29 两局 1wall / 三局 Tile、2026-11-30 Air Pure 与两局 Tile，含 replay 侧车）已拷回主仓 `output/sessions/`；
-   - `git worktree remove` 已删除 `Kovaaks Telemetry-task-g` 与 `Kovaaks Telemetry-task-j`，`git worktree prune` 后仅剩主工作树；
-   - 根目录 7 个历史任务 zip 与 handoff 包已移至 `D:\Agent Workspace\Archives\Kovaaks-Tasks-202611\`；
-   - `.workbuddy/memory/` 三篇旧日志（2026-11-23 / 24 / 28）已移入 `.workbuddy/memory/archive/`。
-2. **当前残留**：无后台 `kovaaks-telemetry.exe`；`dist/` 已与最新 release 产物同步。
+1. 用户已实机启动 `kovaaks-telemetry.exe`（PID 29844 / 10960，13:32 / 13:37 启动），属用户桌面使用，Agent 未强杀；`dump-inspector.exe` 无残留。
+2. `output/ai coach/__pycache__` 已清理；1.2.0 交接包 7 改 + 1 新增已全部提交。
+3. 豆包连接器常驻 Python PID 776（父进程 19796），命令行走无空格目录联接，重启宿主后按需重新拉起。
 
-## 3. 待人工 / 实机桌面验收清单（无阻塞代码开发任务）
+## 3. 待人工 / 实机桌面验收清单
 
-- [ ] **真实桌面 GUI 端到端目视复核**（Agent 严禁在隔离沙盒桌面拉起 GUI）：5 个一级页面（`Overview` / `Rating` / `History` / `Settings` / `SensLab`）与 History 下 8 个 Tab。
-- [ ] **旧 Air Pure 会话**：回放时长由 `134.4 s` 自愈裁剪至 `72.9 s`、无赛前菜单预览、胶囊靶为 `R85/H100`；Aimlabs 热力图左下热点外的靶内区域与靶外蓝色光晕清晰可见。
-- [ ] **三态形状复核**：`Tile Frenzy`（BOX）、`1wall 6targets small`（SPHERE）的经典热力图、Aimlabs 珠光热力图与双模回放。
-- [ ] **盒体实机 `--once` 取证**：进入方块靶场景后运行 `.\target\release\dump-inspector.exe --once`，确认输出 `ActiveCollider: [CurrentBody(CubeBody)] ... Kind=Box`。
-- [ ] **新对局复核**：`output/sessions/2026-11-30/Air_Pure_Easier_No_UFO_1796001440.json` 的 `duration_sec` 与 `scenario_budget_sec`、回放侧车体积（应 <180 KB）。
+- [ ] **真实桌面 GUI 复核**（Agent 严禁在隔离桌面拉起 GUI）：切换中/英文，确认 AI Coach 状态栏、画像占位、对账日志提示全部随语言切换。
+- [ ] **按钮实机点击**：`导出对局复盘 (--exported)` 与 `灵敏度客观对照 (--sens-audit)` 在真实保存目录下能产出简报（宽表可横向滚动）。
+- [ ] **新导出对局复核**：`scenario_budget_sec` 有值且 `duration_sec` 为实测回合时长；胶囊 `primary_target_aspect >= 1.0`，4b 不再出现「旧存档未自愈」提示。
+- [x] **MCP 宿主接入（Antigravity）**：配置、工具级常允许、宿主加载、双工具枚举与端到端调用（`read_project_source` 返回 `total_lines=37`）全部实测通过，无需再人工授权。
+- [x] **MCP 宿主接入（WorkBuddy）**：`mcp.json` + `mcp-approvals.json` 已落盘；宿主实际枚举两工具并调用 `read_project_source` 返回 `status=ok` / `total_lines=38`。
+- [x] **MCP 宿主接入（DeepSeek Harness）**：`cordis.patch.yml` 的 `insert` 已落盘；桌面端拉起 Python 服务并暴露 `mcp__kovaaks-telemetry__*`，工具回环返回 `status=ok` / `total_lines=38`。
+- [x] **MCP 宿主接入（豆包工作）**：连接器 `kovaaks-telemetry` 已保存为 STDIO，命令改走无空格目录联接后状态 `READY`、工具数 2；真实调用 `read_project_source` 返回 `status=ok` / `total_lines=45`，无需人工授权。
+- [ ] **盒体实机 `--once` 取证**：进入方块靶场景后运行 `.\target\release\dump-inspector.exe --once`，确认 `Kind=Box`。
+- [ ] 旧 Air Pure 回放自愈（134.4s→72.9s）、三态热力图等上轮遗留项仍待目视复核。

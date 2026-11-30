@@ -13,9 +13,9 @@ use crate::analytics::{
 };
 use crate::math::{kinematics::compute_kinematics, projection_3d::detect_and_project_shots};
 use crate::types::{
-    AiCoachSessionReport, ClickDisturbance, DirectionalAnisotropy8Way, FlickKinetics,
-    IntegrityCheck, OfficialPerfSummary, OverallSummary, ReactionTimeFunnelMs, SessionMeta,
-    ShotEventRecord, TargetSwitching, WorldFrameSnapshot,
+    AccuracyHeatmap, AiCoachSessionReport, ClickDisturbance, DirectionalAnisotropy8Way,
+    FlickKinetics, IntegrityCheck, OfficialPerfSummary, OverallSummary, ReactionTimeFunnelMs,
+    SessionMeta, ShotEventRecord, TargetSwitching, WorldFrameSnapshot,
 };
 
 /// 连续光束会话判定：所需的最小计数器正增量事件数（约 0.3s 持续开火，排除零散点射）
@@ -293,6 +293,29 @@ fn infer_primary_geometry_from_frames(frames: &[WorldFrameSnapshot]) -> Option<(
     }
 }
 
+/// 几何兜底自愈：优先用帧切片回溯主目标形态；帧切片不可用时，对**已明确标注为胶囊体**
+/// （`primary_collider_kind == 1`）但纵横比 `< 1.0` 的旧存档原地按 `1.0 + aspect` 展开，
+/// 还原 `CylBody` 总半高 `H = R + 半高偏移` 的真实比例（Task I/J 口径），避免 UI 继续画成球。
+fn apply_geometry_fallback(heatmap: &mut AccuracyHeatmap, frames: &[WorldFrameSnapshot]) {
+    if let Some((kind, aspect)) = infer_primary_geometry_from_frames(frames) {
+        heatmap.primary_collider_kind = kind;
+        heatmap.primary_target_aspect = if kind == 1 && aspect < 1.0 {
+            (1.0 + aspect).clamp(1.0, 5.0)
+        } else {
+            aspect.clamp(0.2, 5.0)
+        };
+        return;
+    }
+
+    // 帧切片无法回溯主目标（0 帧局 / 目标未进入 25° 视锥 / 离线回填）：
+    // 仅当已有可信胶囊标注时做原地自愈，球体与盒体（aspect 恒 1.0）保持不变。
+    let kind = heatmap.primary_collider_kind;
+    let aspect = heatmap.primary_target_aspect;
+    if kind == 1 && aspect > 0.01 && aspect < 1.0 {
+        heatmap.primary_target_aspect = (1.0 + aspect).clamp(1.0, 5.0);
+    }
+}
+
 /// KovaaK's 瞄准遥测纯算法解算层总入口
 pub fn analyze_session(
     frames: &[WorldFrameSnapshot],
@@ -368,14 +391,7 @@ pub fn analyze_session(
         || (accuracy_heatmap.primary_collider_kind == 1
             && accuracy_heatmap.primary_target_aspect < 1.0);
     if needs_geometry_fill {
-        if let Some((kind, aspect)) = infer_primary_geometry_from_frames(frames) {
-            accuracy_heatmap.primary_collider_kind = kind;
-            accuracy_heatmap.primary_target_aspect = if kind == 1 && aspect < 1.0 {
-                (1.0 + aspect).clamp(1.0, 5.0)
-            } else {
-                aspect.clamp(0.2, 5.0)
-            };
-        }
+        apply_geometry_fallback(&mut accuracy_heatmap, frames);
     }
 
     let (
@@ -1534,5 +1550,42 @@ mod tests {
         assert_eq!(grid.grid_size, 24);
         assert!(grid.in_bounds_samples > 0);
         assert_eq!(grid.cells.iter().sum::<u32>(), grid.in_bounds_samples);
+    }
+
+    /// 验证旧存档已标注胶囊体（`kind == 1`）但纵横比 `< 1.0`、且帧切片无法回溯主目标时，
+    /// 兜底逻辑将其原地自愈为 `1.0 + aspect`（还原 `CylBody` 总半高比例）。
+    #[test]
+    fn test_capsule_geometry_fallback_heals_in_place_without_frames() {
+        let mut heatmap = AccuracyHeatmap::default();
+        heatmap.primary_collider_kind = 1;
+        heatmap.primary_target_aspect = 0.62;
+
+        // 空帧切片：`infer_primary_geometry_from_frames` 返回 None
+        apply_geometry_fallback(&mut heatmap, &[]);
+
+        assert_eq!(heatmap.primary_collider_kind, 1);
+        assert!(
+            (heatmap.primary_target_aspect - 1.62).abs() < 1e-6,
+            "胶囊体纵横比应自愈为 1.0 + 0.62，实际 {}",
+            heatmap.primary_target_aspect
+        );
+    }
+
+    /// 球体（`kind == 0`）与盒体（`kind == 2`）不得被原地自愈改写。
+    #[test]
+    fn test_geometry_fallback_keeps_sphere_and_box_unmodified() {
+        let mut sphere = AccuracyHeatmap::default();
+        sphere.primary_collider_kind = 0;
+        sphere.primary_target_aspect = 0.0;
+        apply_geometry_fallback(&mut sphere, &[]);
+        assert_eq!(sphere.primary_collider_kind, 0);
+        assert_eq!(sphere.primary_target_aspect, 0.0);
+
+        let mut box_hm = AccuracyHeatmap::default();
+        box_hm.primary_collider_kind = 2;
+        box_hm.primary_target_aspect = 1.0;
+        apply_geometry_fallback(&mut box_hm, &[]);
+        assert_eq!(box_hm.primary_collider_kind, 2);
+        assert_eq!(box_hm.primary_target_aspect, 1.0);
     }
 }
