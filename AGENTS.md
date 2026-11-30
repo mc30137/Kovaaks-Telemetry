@@ -1,10 +1,11 @@
 # KovaaK's Route 3 遥测与 AI Coach 引擎 —— 项目交接与多 Agent 协同开发规范（`AGENTS.md`）
 
-> **跨 Harness / 多 Agent 协同入口文档**：本文件即唯一交接入口，原 `docs/multi_agent_handoff.md` 镜像与
-> `docs/kovaaks_route3_ai_coach_telemetry_spec.md` 规格书已从工作区移除，**不要再假设它们存在**。
-> 现存配套文档：[docs/task_package_I_data_pipeline.md](docs/task_package_I_data_pipeline.md)（数据管线任务包）、
-> [docs/open_source_release_checklist.md](docs/open_source_release_checklist.md)（开源发布前脱敏与瘦身清单）。
-> 开源发布前须按后者处理本文件中的本机路径与用户名。
+> **跨 Harness / 多 Agent 协同入口文档**：本文件只保留**当前基线**（v1.1.0，2026-11-30 复核）。
+> 历史阶段过程（Milestone 1–4、第一阶段任务包 A–D、第二阶段 E/F/F2/G/H 的封板日志、旧测试数、旧提交号与已废弃目录）
+> 已整节归档至 [docs/archive/AGENTS_history_2026-11.md](docs/archive/AGENTS_history_2026-11.md)，**不要再把它们当现状**。
+> 其他归档：[docs/archive/task_package_I_data_pipeline.md](docs/archive/task_package_I_data_pipeline.md)（未实施的数据管线方案）、
+> [docs/archive/open_source_release_checklist.md](docs/archive/open_source_release_checklist.md)（2026-11-28 发布前盘点）。
+> 开源发布前仍须按归档清单处理本文件中的本机路径与用户名。
 
 ---
 
@@ -41,8 +42,8 @@ cargo build --release --bin kovaaks-telemetry
 # 控制台内存探测与基准测试工具
 cargo build --release --bin dump-inspector
 
-# 3D 靶面投影与运动学核心单元测试（合成轨迹基准）
-cargo test --test synthetic_replay_test
+# 全量单元与集成测试（合入前必跑）
+cargo test
 ```
 - **控制台诊断注意**：`kovaaks-telemetry.exe` 声明了 `#![windows_subsystem = "windows"]`，命令行参数输出无法直接打印到终端；调试实时内存读取与反射请使用 `dump-inspector.exe`：
   ```powershell
@@ -61,281 +62,125 @@ cargo test --test synthetic_replay_test
   1. 已跟踪部分：`git checkout stash@{n} -- <path>`
   2. 未跟踪部分在 stash 的第三父提交里：`git archive --format=tar stash@{n}^3 -o backup.tar`，再 `tar -xf backup.tar <path>` 精确解包。
 - **防范**：真实遥测数据（`output/sessions/**`）产生后应尽快提交归档；新源码文件尽早 `git add`；跨 Agent 交接或长时间任务前确认 `git status` 无未跟踪的重要文件，并留意当前分支是否被外部切走。
-- **多 worktree 并存的次生陷阱**：并行任务包各自使用独立 worktree（如 `D:\Agent Workspace\Kovaaks Telemetry-E`）时，各自的 `target/release/kovaaks-telemetry.exe` 会把会话写进**自己 worktree 的** `output/sessions/`。2026-11-24 实测：用户以为数据"丢了"，实际是新对局落在 `-E` worktree，而排查时只看主仓库目录。定位会话前先确认运行中的进程路径（`Get-Process kovaaks-telemetry | Select Path`）与对应 `output/sessions` 目录。
-- **并行任务包强制使用独立 `git worktree`**：同一工作目录只允许一个任务包持有工作树。其他任务包一律 `git worktree add <仓库外目录> <分支>` 后在该目录构建与运行，禁止在主工作树内 `git checkout` 抢占分支——否则既会触发 1.6 的 autostash 事故，也会让 `target/release/kovaaks-telemetry.exe` 与单实例互斥锁互相占用（2026-11-24 实测：任务包 F 的构建产物导致任务包 E 的一整批实机验证走了错误二进制）。交接时用 `git worktree remove --force` + `git worktree prune` 清理，并把 worktree 内的 `output/sessions/` 证据复制回主仓。
+- **多 worktree 并存的次生陷阱**：并行任务包各自使用独立 worktree（如 `D:\Agent Workspace\Kovaaks Telemetry-E`）时，各自的 `target/release/kovaaks-telemetry.exe` 会把会话写进**自己 worktree 的** `output/sessions/`。定位会话前先确认运行中的进程路径（`Get-Process kovaaks-telemetry | Select Path`）与对应 `output/sessions` 目录。
+- **并行任务包强制使用独立 `git worktree`**：同一工作目录只允许一个任务包持有工作树。其他任务包一律 `git worktree add <仓库外目录> <分支>` 后在该目录构建与运行，禁止在主工作树内 `git checkout` 抢占分支——否则既会触发 1.6 的 autostash 事故，也会让 `target/release/kovaaks-telemetry.exe` 与单实例互斥锁互相占用。交接时用 `git worktree remove --force` + `git worktree prune` 清理，并把 worktree 内的 `output/sessions/` 证据复制回主仓。
 
 ---
 
-## 第二部分：任务状态封存（架构、已完成模块与当前遗留问题）
+## 第二部分：当前架构、关键契约与验收基线
 
 ### 2.1 五层核心架构
 1. **Layer 1 —— UE4 进程挂载、AOB 特征扫描与动态反射层**（`src/process/` + `src/bin/dump_inspector.rs`）
 2. **Layer 2 —— 500Hz 内存采样 + 1000Hz RawInput + 官方 `.perf` 对账采集层**（`src/collector/`）
 3. **Layer 3 —— 3D 靶面投影、运动学解算与 6 维度分析引擎**（`src/math/` + `src/analytics/` + `tests/`）
 4. **Layer 4 —— AI Coach 标准化导出与守护进程状态机**（`src/exporter/` + `src/main.rs`）
-5. **Layer 5 —— 原生 `eframe`/`egui` 7-Tab 桌面可视化应用（6 个分析 Tab + AI Coach 面板）**（`src/gui/`）
+5. **Layer 5 —— 原生 `eframe`/`egui` 桌面应用：5 个一级页面（`Overview` / `Rating` / `History` / `Settings` / `SensLab`）+ AI 教练模态；`History` 页内含 7 个分析 Tab**（`src/gui/`）
 
-### 2.2 已完成并验证通过的模块清单（Milestone 1 – 4）
-
-#### Milestone 1：UE4 挂载、AOB 扫描与动态反射（已完成 & 实机验证）
+### 2.2 UE4.26 只读探针基准（当前有效常量）
 - **核心文件**：`src/process/attach.rs`、`src/process/scanner.rs`、`src/process/ue4_reflection.rs`、`src/bin/dump_inspector.rs`。
-- **已验证机制**：
-  - `.text` 段 RIP 相对寻址 AOB 扫描 + 静态 PE 离线自检（实机扫描约 `30.8–37.1 ms`）。
-  - `FNamePool` 字符串解码、分块 `GUObjectArray` 扫描、`UStruct::ChildProperties` -> `FField` 属性链遍历（索引 380 个类并缓存至 `offsets_cache.json`）。
-- **已验证目标二进制与 UE4.26 偏移基准**：
+- **扫描机制**：`.text` 段 RIP 相对寻址 AOB 扫描 + 静态 PE 离线自检（实机扫描约 `30.8–37.1 ms`）；`FNamePool` 字符串解码、分块 `GUObjectArray` 扫描、`UStruct::ChildProperties` -> `FField` 属性链遍历，索引 380 个类并缓存至 `offsets_cache.json`。
+- **目标二进制与引擎版本**：
   - 游戏可执行文件：`D:\STEAM\steamapps\common\FPSAimTrainer\FPSAimTrainer\Binaries\Win64\FPSAimTrainer-Win64-Shipping.exe`
   - 引擎版本：`++UE4+Release-4.26`
-  - Struct/FField 内部偏移：`USTRUCT_SUPER_OFFSET = 0x40`、`USTRUCT_CHILD_PROPERTIES_OFFSET = 0x50`、`FFIELD_NEXT_OFFSET = 0x20`、`FFIELD_NAME_OFFSET = 0x28`、`FPROPERTY_OFFSET_INTERNAL = 0x4C`
-  - 全局 RVA 与 AOB 特征码：
-    - `GWorld` (`UWorld*`)：`0x52A75C8` —— AOB: `48 8B 1D ?? ?? ?? ?? 48 85 DB 74 ?? 41 B0 01`
-    - `GNames` (`FNamePool`)：`0x50F8400` —— AOB: `48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? C6 05 ?? ?? ?? ?? 01 0F 10 03 4C 8D`
-    - `GUObjectArray.ObjObjects`：`0x51706B8` —— AOB: `48 8B 05 ?? ?? ?? ?? 48 8B 0C C8 48 8D 04 D1`
-  - 游戏核心反射类与已验证字段偏移（保存在 `offsets_cache.json`）：
-    - `KovGameState_C` / `MetaGameState`：`Characters`（`+0x02F0`，`TArray<AMetaCharacter*>`，Bot 快速索引路径）
-    - `FPSCharacter_C` / `MetaCharacter`：`WeaponHandler`（`+0x05B8`）、`CachedWeapons`（`+0x0940`）、`DamageDone`（`+0x0A20`）、`LastVelocity`（`+0x0C10`）、`Health`（`+0x0E58`）、`mCharacterProfileNative`（`+0x0610`，其中 `maxHealth` 位于 `+0x18`）
-    - `BP_WeaponHandler_C` / `WeaponHandler`：`NativeWeapons`（`+0x0288`）、`CurrentWeaponNum_`（`+0x0298`）
-    - `WeaponParentActor`：`ShotsHitThisSession`（`+0x0288`）、`ShotsFiredThisSession`（`+0x0290`）、`DamageDoneThisSession`（`+0x02A8`）
-    - `PlayerCameraManager`：`CameraCachePrivate` POV 坐标 Location（`+0x1AF0`）、旋转 Rotation（`+0x1AFC`）、视场角 FOV（`+0x1B08`）
+- **Struct/FField 内部偏移**：`USTRUCT_SUPER_OFFSET = 0x40`、`USTRUCT_CHILD_PROPERTIES_OFFSET = 0x50`、`FFIELD_NEXT_OFFSET = 0x20`、`FFIELD_NAME_OFFSET = 0x28`、`FPROPERTY_OFFSET_INTERNAL = 0x4C`
+- **全局 RVA 与 AOB 特征码**：
+  - `GWorld` (`UWorld*`)：`0x52A75C8` —— AOB: `48 8B 1D ?? ?? ?? ?? 48 85 DB 74 ?? 41 B0 01`
+  - `GNames` (`FNamePool`)：`0x50F8400` —— AOB: `48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? C6 05 ?? ?? ?? ?? 01 0F 10 03 4C 8D`
+  - `GUObjectArray.ObjObjects`：`0x51706B8` —— AOB: `48 8B 05 ?? ?? ?? ?? 48 8B 0C C8 48 8D 04 D1`
+- **核心反射类与字段偏移**（保存在 `offsets_cache.json`）：
+  - `KovGameState_C` / `MetaGameState`：`Characters`（`+0x02F0`，`TArray<AMetaCharacter*>`，Bot 快速索引路径）
+  - `FPSCharacter_C` / `MetaCharacter`：`WeaponHandler`（`+0x05B8`）、`CachedWeapons`（`+0x0940`）、`DamageDone`（`+0x0A20`）、`LastVelocity`（`+0x0C10`）、`Health`（`+0x0E58`）、`mCharacterProfileNative`（`+0x0610`，其中 `maxHealth` 位于 `+0x18`）
+  - `BP_WeaponHandler_C` / `WeaponHandler`：`NativeWeapons`（`+0x0288`）、`CurrentWeaponNum_`（`+0x0298`）
+  - `WeaponParentActor`：`ShotsHitThisSession`（`+0x0288`）、`ShotsFiredThisSession`（`+0x0290`）、`DamageDoneThisSession`（`+0x02A8`）
+  - `PlayerCameraManager`：`CameraCachePrivate` POV 坐标 Location（`+0x1AF0`）、旋转 Rotation（`+0x1AFC`）、视场角 FOV（`+0x1B08`）
 
-#### Milestone 2：500Hz 内存采集 + 1000Hz RawInput + `.perf` 对账（已完成 & 实机验证）
-- **核心文件**：`src/collector/raw_input.rs`、`src/collector/memory_sampler.rs`、`src/collector/ring_buffer.rs`、`src/collector/perf_watcher.rs`。
-- **实机性能与能力**：
-  - `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` + `QpcClock` 单调时钟驱动 500Hz 采样；每 `500 ms`（通过 `last_actor_scan_ticks`）自动刷新玩家/武器/Bot 句柄（优先 `MetaGameState::Characters`，回退 `ULevel::Actors`）。
-  - 实机 1 秒 500Hz 基准：`Avg Tick Read = 44.80–49.39 μs`，`Avg Jitter = 0.0284–0.0778 ms`。
-  - 预分配 `60,000` 帧环形缓冲（对应 500Hz 下 `120s` 连续记录）。
-  - 原生 Protobuf Wire 解析器读取 `D:\STEAM\steamapps\common\FPSAimTrainer\FPSAimTrainer\performances\*.perf`，并与 `stats\* Stats.csv` 对账。
+### 2.3 采集、对账与解算口径契约
 
-#### Milestone 3：3D 靶面投影与 6 维度分析引擎（已完成 & 单元测试通过）
-- **核心文件**：`src/types.rs`、`src/math/projection_3d.rs`、`src/math/kinematics.rs`、`src/math/submovement.rs`、`src/analytics/{heatmap.rs, flick_analyzer.rs, tracking_analyzer.rs, smoothness_analyzer.rs, reaction_analyzer.rs, switching_analyzer.rs}`、`src/exporter/ai_coach_schema.rs`、`tests/synthetic_replay_test.rs`。
-- **已验证能力**：
-  - UE4 左手坐标系视射线与靶面求交及击杀/瞬移 `k-1` 帧坐标回溯。
-  - Yaw `±180°` 解卷绕、5 点 Savitzky-Golay 平滑求导、`LDLJ` 平滑度、8–25Hz FFT 震颤谱及 Meyer 主/微调子运动切分。
-  - `cargo test --test synthetic_replay_test` 实测 `3 passed; 0 failed`（覆盖靶面左右命中/脱靶投影、`15°` Flick 过冲 `2°`、正弦追踪 `180ms` 延迟三大基准用例）。
+- **采样时钟与缓冲**：`CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` + `QpcClock` 单调时钟驱动 `500 Hz` 采样（实机 `Avg Tick Read = 44.80–49.39 μs`、`Avg Jitter = 0.0284–0.0778 ms`），预分配 `60,000` 帧环形缓冲（`120 s`）。每 `500 ms` 刷新玩家/武器/Bot 句柄（优先 `MetaGameState::Characters`，回退 `ULevel::Actors`）。
+- **开局快扫**：无存活靶标时每 `50 ms` 做轻量探测（UWorld → GameInstance → LocalPlayers → PC → Pawn 与武器句柄）；发现 UWorld 切换 / Pawn 重生 / 武器挂载或换实例即开启 `50 ms` 快扫窗口并强制重扫，上限 `3 s` 后回落 `500 ms`（正常对局读取负载不变，探测 ≤ 240 次读取/秒）。
+- **靶标几何**：以 `CharacterProfileNative::CharBoundingBox (@Profile+0xE0)` 的半径/总高为权威尺寸，按 `CurrentBody`（`SphereBody` / `CubeBody` / `CylBody`）指针比对识别形态；柱体垂直半高与网格半高偏差 `> 20%` 时取网格躯干半高；几何缓存键为 `(bot_addr, root_comp_addr, bb_height_bits, bb_radius_bits)` 防止换图残留；`health <= 0.0` 的靶标在热路径中被探测复活。
+- **光束会话判定（解算层 `detect_beam_tracking_session`）**：双签名任一成立即判连续光束——
+  1. 高频连发签名：计数器增量事件间隔中位数 ≤ `25 ms`（≥ 40 发/秒）；
+  2. 批量写入签名：中位间隔 ≤ `45 ms` 且单帧增量 ≥ 2 的事件占比 ≥ 50% 且总跨度 > 事件数 × 2。
 
-#### Milestone 4：原生 GUI（现为 7-Tab，含第一阶段 C 增量）、自动启停与跨仓库联动（已完成 & 实机验证）
-- **核心文件**：`src/gui/mod.rs`、`src/gui/app.rs`、`src/main.rs`。
-- **已验证能力**：
-  - `eframe 0.28`（`glow` 后端）桌面应用提供 6 大分析标签页（第一阶段任务包 C 另增第 7 个 AI Coach 面板标签页）：`1. Heatmap & Spatial`、`2. 8-Way Polar & Matrix`、`3. Reaction & Fitts's Law`、`4. Switching, Mechanics & Fatigue`、`5. Timeline & Inspector`、`6. Cross-Session Progression`。
-  - 局内智能低功耗休眠：存在活跃 Bot 且 `1.2s` 内检测到视角变化或射击行为时进入 `InChallenge`（500ms 轻量化刷新），暂停/结算/切屏立即唤醒为 `IdleInMenu`。
-  - 实机采集验证：`output/sessions/2026-11-22/` 中多个实机回合与官方 `.perf` 实现 `96/102`、`95/102`、`92/98` 发射击/命中 0 误差对账。
-  - **已归档会话数据差异说明**：
-    - `output/sessions/2026-11-21/`：早期 GUI 测试用的合成 142 发演示数据与测试 JSON。
-    - `output/sessions/2026-11-22/`：实机 500Hz 全量 3D 遥测导出（`coordinate_system = "view_aligned_target_plane_normalized_uv"`）。
-    - `output/sessions/2026-11-23/`：从外部 RawInput 历史录制 `.krun.gz` + `Stats.csv` + `.perf` 回填的 7 局样本（`coordinate_system = "backfilled_rawinput_only_no_3d_target_pos"`，因无 3D 靶点坐标，其 `u_norm / v_norm / r_norm` 均为 `0.0`）。
-    - `output/sessions/2026-11-24/`：实机 23 局（20 MB），全部为 `view_aligned_target_plane_normalized_uv` 完整 3D 遥测：`SmoothBot` ×6、`Whisphere` ×3、`VT Controlsphere` ×1、`StaticSwitchingVox` ×3、`1wall 6targets small` ×3、`Pasu Voltaic Reload` ×3、`eth Pasu Micro` ×4。**首次覆盖光束转火（`StaticSwitchingVox`）与 `Pasu` 动态点射题型**。
-    - `output/sessions/2026-11-24-e/`：任务包 E 阶段实机 7 局（`Smoothbot Voltaic Easy` ×3、`StaticSwitchingVox` ×2、`VT Pasu Novice S5` ×2），携带 `is_beam_tracking_session` 与 `opening_baseline_compensated_*` 新字段。
-  - **外部集成位置（位于独立目录 `D:\Agent Workspace\AI Coach`，不在本 Git 仓库内）**：
-    - `recorder.py`：配合 Steam 启动项 `--launch %command%`，通过 `_ensure_route3_telemetry_running()`（`STARTUPINFO` `SW_SHOWNORMAL = 1`）自动启动 `kovaaks-telemetry.exe`。
-    - `ac_brief.py`：通过 `_load_route3_telemetry_section()` 检索 `output/sessions/**/*.json`，向 AI Coach 简报自动注入 `4b. 3D 靶面空间遥测与生物力学诊断` 小节。
+  实机标定：`SmoothBot` 12.1 ms、`VT Controlsphere` 10.1 ms、`Whisphere` 20.6 ms、点击场景 `1wall6Targets` 563 ms。**「跨度 > 事件数 × 2」单判据在每 tick 仅 `+1` 的光束会话上永不成立，不得回退为单判据。**
+- **光束会话口径**：`shot_events` 置空；`flick_kinetics` / `reaction_time_funnel_ms` / `directional_anisotropy_8way` / `click_disturbance` 归零；疲劳分段改用 `compute_beam_fatigue_segments`（全帧/计数器口径）；`tracking_analysis` 与 `accuracy_heatmap` 聚合统计保留；`target_switching` 仅在击杀总数 > 0 时保留 `avg_overkill_stop_delay_ms`，其余两项归零。
+- **开局盲窗补偿（导出层）**：补偿量 = `min(首帧计数器基线, 官方计数 − 遥测 span)`，仅在「光束会话 + 官方成绩已匹配 + 帧窗内计数器单调不减」时生效，补偿后永不超出官方计数（实机 `SmoothBot` 补 314 发、`StaticSwitchingVox` 补 28 发，均 `0` 偏差）。
+- **帧窗时间轴配对（`src/main.rs` + `src/collector/perf_watcher.rs`）**：`CompletedRoundFrames` 记录墙钟起止与 `counter_fired_span`，`main.rs` 以 `daemon_start_epoch_ms` 作墙钟锚点；`select_round_index_for_perf` 按「过期淘汰（`STASH_EXPIRE_MS`）→ 时间窗 `±5 s` 邻近优先 → 开火数亲和度兜底（并列取更晚）」择取，未采用候选经 `used_stash` / `unused_stash` 回填（上限 3）；`CounterDropGuard` 以 `RESET_CONFIRM_MS = 30 ms` 确认窗抑制单帧抖动；`split_frames_at_reset` 严格按 `f.timestamp_ms < reset_t_ms` 切分。
+- **官方口径权威性**：已匹配 `.perf` 的会话 `kills_total` 严格以 `official_kills` 为准（包括 `0`）；`kills_total == 0` 时 TTK 三项强制 `0.0`。光束武器计数器约 `50 Hz` 批量写入，`counter_fired_span > event_fired * 2` 时以计数器跨度作为 `integrity_check` 对账口径。
+- **坐标口径**：实机 3D = `view_aligned_target_plane_normalized_uv`；早期合成演示兼容 `target_centric_normalized_radius_1`；纯 RawInput 回填 = `backfilled_rawinput_only_no_3d_target_pos`（`u_norm / v_norm / r_norm` 全 `0.0`，消费端禁止视为有效 3D 落点）。
 
----
+### 2.4 桌面端结构（5 个一级页面 + History 7 Tab）
 
-### 2.3 第一阶段任务包 A / B / C / D —— 已完成并总验收封板
-> 封板基线：`main` 提交 `e1ccd23`；门禁 `cargo build --release --bin kovaaks-telemetry`、`cargo build --release --bin dump-inspector` 零警告，`cargo test` 共 `25 passed; 0 failed`（18 单元 + 4 对账集成 + 3 合成轨迹）。第一阶段临时交接文档、往返记录与分支已清理，以下为沉淀下来的已验证机制。
-
-- **任务包 A（时间戳与对账）已完成**：
-  - `src/collector/perf_watcher.rs::format_epoch_ms_iso8601` 将 `.perf` 毫秒时间戳转为 ISO-8601 UTC 字符串（纯算法，零新增依赖）。
-  - `Stats.csv` 先于 `.perf` 落盘时等待 `CSV_PERF_GRACE`（3s）再兜底；`pick_frames_for_perf` 支持 `stash+ring` 连续合并，修复同一回合被拆段导致的截断；对账状态跳变写入 `output/telemetry_reconcile.log`。
-  - 集成测试：`tests/perf_reconcile_test.rs`。
-- **任务包 B（非胶囊碰撞体与光束武器）已完成**：
-  - `src/collector/memory_sampler.rs` 以 `CharacterProfileNative::CharBoundingBox (@Profile+0xE0)` 的半径/总高为权威尺寸，并按 `CurrentBody`（`SphereBody` / `CubeBody` / `CylBody`）指针比对识别几何形态；柱体垂直半高与网格半高偏差 `> 20%` 时取网格躯干半高；几何缓存键为 `(bot_addr, root_comp_addr, bb_height_bits, bb_radius_bits)` 防止换图残留；`health <= 0.0` 的靶标在热路径中被探测复活。
-  - 光束武器计数器按约 `50Hz` 批量写入：`src/exporter/ai_coach_schema.rs::compute_counter_spans` 在 `counter_fired_span > event_fired * 2` 时以计数器跨度作为 `integrity_check` 对账口径；已匹配官方 `.perf` 的会话 `kills_total` 严格以 `official_kills` 为准（包括 `0`），`kills_total == 0` 时 TTK 三项强制为 `0.0`。
-  - 实机已验证：`SmoothBot`（柱体）、`Smoothsphere`（球体）。**尚缺盒体（`CubeBody`）实机样本**。
-- **任务包 C（GUI）已完成**：
-  - 7-Tab 原生 GUI：原 6 个分析 Tab + `7. AI Coach 简报 & 画像`（`src/gui/coach_panel.rs`，后台子进程调用 `ac_brief.py`，`--sync-memory` 完成后自动重载画像）。
-  - `timestamp_utc` 混合格式统一解析为 Unix 毫秒排序；`coordinate_system == "backfilled_rawinput_only_no_3d_target_pos"` 的回填会话显示降级横幅；`kills_total == 0` 或 `avg_ttk_ms <= 0.0` 的 TTK 显示 `—` 且不参与跨局均值与 PB；跨局均值不含当前局；Tab 5 对连续跟靶光束会话给出提示；已落盘的历史伪击杀局（`shots_fired >= 2000 && kills_total <= 2 && avg_ttk_ms < 500.0`）在加载时清洗。
-- **任务包 D（AI Coach 外部仓库）已完成**：
-  - `D:\Agent Workspace\AI Coach\ac_brief.py` 的 `4b` 节区分三种模式（实机 3D / RawInput 回填降级 / 最近参考会话）；对连续光束跟靶会话只输出跟靶同步动力学与平滑度，不输出光束 tick 伪造的反应漏斗与点击牵拉。
-  - `--sync-memory` 将 `memory/player_profile.md` 的 `AUTO-ROUTE3` 块拆为「甩枪着陆力学与平滑度」与「跟靶 3D 同步动力学与平滑度」两张表。
-- **`accuracy_heatmap.coordinate_system` 的实测取值（以此为准，覆盖早期描述）**：
-  - 实机 3D：`"view_aligned_target_plane_normalized_uv"`（早期合成演示数据兼容 `"target_centric_normalized_radius_1"`）；
-  - 离线回填：`"backfilled_rawinput_only_no_3d_target_pos"`（`u_norm / v_norm / r_norm` 全为 `0.0`，消费端禁止视为有效 3D 落点）。
-
-### 2.4 第二阶段（任务包 E / F / F2 / G / H）总验收封板状态
-1. ~~**光束跟靶会话被当成“点击”解算**~~ → **已由任务包 E 解决**（解算层双签名识别，见 2.6）。
-2. ~~**开局挂载缺口**~~ → **已由任务包 E 解决**（采样层 50ms 开局探测 + 导出层首帧基线补偿，见 2.6）。
-3. **题型覆盖**：`Pasu`（动态点射）与 `Static Switching`（转火）已补齐实机样本；**盒体（`CubeBody`）场景实机 `dump-inspector --once` 取证仍待人工跑一局采集**。
-4. ~~**GUI 文件过大 & Tab 3/4 跟靶自适应**~~ → **已由任务包 F 解决**，见 2.5。
-5. ~~**画像自动化与第 4 节 3D 空间证据融合**~~ → **已由任务包 G 解决**，见 2.7。
-6. ~~**全局 KPI 横幅光束口径 & E 权威字段接入**~~ → **已由任务包 F2 解决**，见 2.5。
-7. ~~**废局孤儿导致的 `.perf` 与帧窗错位、计数器单帧抖动切分**~~ → **已由任务包 H 解决**，见 2.7。
-
-- **第二阶段封板时的门禁基线（历史留档，当前值见 2.8）**：
-  - `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector` 零警告；
-  - `cargo test` **`58 passed; 0 failed`**（37 单元 + 4 对账集成 `perf_reconcile_test` + 14 帧窗配对 `stash_pairing_test` + 3 合成轨迹 `synthetic_replay_test`）；
-  - 外部 `AI Coach`：`py -m py_compile ac_brief.py recorder.py` 退出码 `0`，`--sync-memory` 实测聚合 52 局有效 3D 会话并输出双表与新列。
-
-### 2.5 第二阶段任务包 F + F2（GUI 模块化与全界面光束口径自适应）—— 已完成并合入 `main`
-> 任务包 F 提交：`2436a98`、`acce04b`、`addc401`、`86e4edc`；任务包 F2 提交：`678d97d` → `merge(task-f2)` 合入 `main`（`1b6601a`），临时 worktree 与旧分支已清理。
-
-- **模块拆分**：`src/gui/app.rs` 由 `5265` 行降至约 `1070` 行壳层，新增：
-  - `theme.rs`：`palette` 调色板常量与 `configure_visuals_and_fonts`（中文字体 / 暗色视觉）；
-  - `data.rs`：历史目录扫描、轻量元数据预解析、混合时间戳归一化、TTK 口径判定、光束会话判定；
-  - `widgets.rs`：卡片 / 徽章 / Tooltip / 2D 矢量绘图原语 / 跟靶同步动力学共用视图；
-  - `tabs/{heatmap,polar8way,reaction_fitts,mechanics,timeline,progression}.rs`：6 个分析 Tab 各自独立。
-  - `src/gui/mod.rs` 的 `pub use app::{...}` 公开导出集合与 `launch_gui` 签名**逐字未变**；已迁至 `data` 的公开函数由 `app.rs` 以 `pub use` 继续提供 `app::*` 路径。
-- **契约注意（后续改 GUI 必读）**：`TabSharedContext` 出现在 `pub trait TelemetryTab` 的方法签名中，因此**类型本身必须保持 `pub`**，只能把字段降为 `pub(crate)`；若整体降为 `pub(crate)` 会触发 E0446（private type in public interface）。
-- **两层光束判定（`src/gui/data.rs`）**：
-  - `is_beam_tick_session(report)`：**不要求** `tracking_analysis.applicable`。判据为「批采样签名（[`is_beam_batched_session`]）」**或**「`shot_events >= 300` 且四段耗时中位数 `< 35 ms`」（人类可持续点击下限约 36 ms）。
-  - `is_continuous_beam_tracking(report)` = `report.tracking_analysis.applicable && is_beam_tick_session(report)`。
-  - **为什么必须分两层**：`StaticSwitchingVox` 是光束武器（60s 内 3531 条、约每 10ms 一条、`ttfm` 中位 0、拉枪幅度仅 2.45°），但转火场景没有持续 >300ms 的跟靶段，`applicable == false`；若按"跟靶 && 光束"单判据，它会被当成点击局并展示合计仅 **17 ms** 的伪反应漏斗。
-- **Tab 3 / Tab 4 表现**：
-  - 连续跟靶 → 跟靶同步动力学（`velocity_gain_mean` / `reversal_reaction_latency_ms_avg` / `steady_state_rmse_deg` / `time_on_target_pct`）+ 平滑度与震颤；
-  - 光束转火 / 点射 → 隐藏反应漏斗、拉枪动力学、Fitts 散点、转火效率与「点击前 12ms 牵拉罗盘」，改为「点击口径不可用说明」+ 平滑度 + 局内疲劳；
-  - 两者均保留「改为显示点击口径（仅诊断）」显式开关；会话元信息栏按口径显示「连续光束跟靶」/「光束逐 tick」徽章。
-- **实机复算（`output/sessions/2026-11-24/` 23 局）**：`SmoothBot` 6 / `VT Controlsphere` 1 / `Whisphere` 3 → 跟靶视图；`StaticSwitchingVox` 3 → 隐藏点击口径；`1wall 6targets` 3 / `Pasu Voltaic Reload` 3 / `eth Pasu Micro` 4 → 保持点击口径（漏斗 497–623 ms 属合理人类区间）。
-- **与任务包 E 的集成（重要）**：任务包 E 分支起，光束会话在**解算层**就整体抑制伪甩枪事件，导出的 `shot_events` 为**空数组**。若 GUI 仍以「事件数 ≥ 300」判定，会退回点击口径并渲染 `Total TTFS = 0.0 ms`、已分析拉枪总数 `0` 的空漏斗。为此新增兜底：
-  - `has_shot_events(report)`：区分「解算层抑制」与「本局没开火」；
-  - `has_smoothness_metrics(report)`：识别武器句柄未挂载导致的 LDLJ / Velocity CV 全 `0`，不再展示零值 KPI 卡；
-  - `is_continuous_beam_tracking` = `applicable && (光束逐 tick || 无逐发事件)`；
-  - 零事件时 Tab 3 / Tab 4 走「零事件说明卡」或跟靶同步动力学，元信息栏显示「解算层未产出逐发事件」徽章。
-  - **E 分支 7 局实测**（2026-11-24 22:03–22:12，已归档至 `output/sessions/2026-11-24-e/`）：`Smoothbot Voltaic Easy` ×3 与 `StaticSwitchingVox` ×1 → 跟靶视图；`StaticSwitchingVox` ×1（`applicable=false`）与 `VT Pasu Novice S5` ×1 → 零事件说明卡；`VT Pasu Novice S5` ×1（正常）→ 点击口径。
-- **~~待任务包 E 排查的整局漏采~~（已澄清并由 H 修复）**：`VT_Pasu_Novice_S5_1795529539.json` 的 `telemetry_shots_fired = 0` **不是**武器句柄未挂载，而是 `.perf` 到达时 stash 队列已被错配腾空、ring 仅剩 45 帧残帧，已由任务包 H（见 2.7）根治。
-- **F2 新增（接入 E 权威字段 + 全局 KPI 横幅自适应，仅改 `src/gui/{app,data,widgets}.rs`）**：
-  - `is_beam_tick_session` 优先采信 `report.is_beam_tracking_session`（`#[serde(default)]`），同时保留旧 JSON 启发式兜底；
-  - 新增 `opening_baseline_compensation`，存在开局盲窗补偿时在会话元信息栏渲染琥珀色徽章与说明 Tooltip；
-  - `render_global_kpi_ribbon` 按 `KpiMetricMode`（`Click` / `BeamTracking` / `BeamSwitching`）分流第 4–6 卡，避免在光束会话下展示 `Initial On-Target 0%` 与点击牵拉空枪；新增 2 项 serde/口径单元测试。
-- **仍待完成**：真实桌面遍历 7 Tab × 全历史会话无 Panic，尚未由人工复核（Agent 禁止在隔离沙盒桌面拉起 GUI，见 1.5）。
-- **构建提示**：GUI 运行中时 `target/release/kovaaks-telemetry.exe` 被占用会导致链接失败（`os error 5`），可临时用 `CARGO_TARGET_DIR=target/gate-release` 完成门禁验证，不要为此杀掉用户正在使用的 GUI。
-
-### 2.6 第二阶段任务包 E（解算层光束识别 + 开局缺口）—— 已完成并合入 `main`
-> 原分支 `feat/task-e-analytics-beam-and-box`，提交 `ce1f085`、`2be93c8` → 已合入 `main`（`24d294a`）；实机 7 局样本归档于 `output/sessions/2026-11-24-e/`。
-
-- **光束判定（解算层）**：`detect_beam_tracking_session` 采用双签名，任一成立即判定为连续光束会话：
-  1. **高频连发签名**：计数器增量事件间隔中位数 ≤ `25 ms`（≥ 40 发/秒）；
-  2. **批量写入签名**：中位间隔 ≤ `45 ms` 且单帧增量 ≥ 2 的事件占比 ≥ 50% 且总跨度 > 事件数 × 2。
-  实机标定：`SmoothBot` 12.1ms、`VT Controlsphere` 10.1ms、`Whisphere` 20.6ms、点击场景 `1wall6Targets` 563ms。
-  **原任务书「跨度 > 事件数 × 2」单判据在此数据下永不成立**（SmoothBot/Controlsphere 每 tick 仅 `+1`，`span == 事件数`），不得回退。
-- **光束会话口径**：`shot_events` 置空、`flick_kinetics` / `reaction_time_funnel_ms` / `directional_anisotropy_8way` 归零、
-  `click_disturbance` 归零；疲劳分段改用 `compute_beam_fatigue_segments`（全帧/计数器口径）；
-  `tracking_analysis` 与 `accuracy_heatmap` 聚合统计保留；`target_switching` 仅在击杀总数 > 0 时保留
-  `avg_overkill_stop_delay_ms`，其余两项归零。
-- **开局缺口补偿（导出层）**：补偿量 = `min(首帧计数器基线, 官方计数 − 遥测 span)`，
-  仅在光束会话 + 官方成绩已匹配 + 帧窗内计数器单调不减时生效，补偿后永不超出官方计数。
-  实机：SmoothBot 补 314 发、Vox 补 28 发，两局均实现 `0` 偏差对账。
-- **采样层**：无存活靶标时每 `50 ms` 做开局轻量探测（UWorld → GameInstance → LocalPlayers → PC → Pawn 与武器句柄），
-  发现 UWorld 切换 / Pawn 重生 / 武器挂载或换实例即开启 `50 ms` 快扫窗口并强制重扫，窗口上限 `3 s`
-  后回落 `500 ms`；正常对局读取负载不变（探测 ≤ 240 次读取/秒）。
-- **诊断**：`dump-inspector.exe --once` 新增 `Weapon Mount / Counter First-Read Diagnostics` 段。
-- **仍待实机取证**：盒体 `CubeBody` 场景执行 `dump-inspector.exe --once`（`Kind=Box` + 四角分布）。
-
-### 2.7 第二阶段任务包 G（外部 AI Coach）与任务包 H（帧窗时间轴配对）—— 已完成并合入/验收
-- **任务包 G（`D:\Agent Workspace\AI Coach\{ac_brief.py, recorder.py}`）已完成并验收**：
-  - `recorder.py`：新增 `MemorySyncScheduler`（静默防抖 `120s` + 最小间隔 `300s` + `.sync_memory.lock` 互斥锁 + 退出前 `flush()`），接入 `run_daemon` / `cmd_launch` / `cmd_session`，支持 `--no-auto-sync`。
-  - `ac_brief.py`：新增 `_route3_peer_stats` / `_route3_spatial_obs`，将 3D 偏心象限（含抽样噪声门控、居中 12pp 守卫、擦边脱靶括注）、点击前牵拉（静态 OR / 动态 AND / `_route3_is_beam_like` 跳过）与跟靶速度增益（`0.90~1.12` + `p25/p75/IQR` 伪稳定分支 + `min_valid=0.20` 退化守卫）融入第 4 节观察项；`AUTO-ROUTE3` 表追加「点击牵拉」「增益四分位距」列；`cmd_sync_memory` 改用临时文件 + `os.replace` 原子写入。
-  - **验收补修**：接入任务包 E 的 `is_beam_tracking_session` 字段（`StaticSwitchingVox` 等光束转火不再把 0.000R 归零值当成稳定点击牵拉，4b 节为光束转火单独输出平滑度与 `avg_overkill_stop_delay`，并展示开局盲窗基线补偿量）。
-- **任务包 H（`src/main.rs`、`src/collector/perf_watcher.rs`、`tests/stash_pairing_test.rs`）已完成并合入 `main`（`9cf62de`）**：
-  - `pending_completed_frames` 升级为 `CompletedRoundFrames`（墙钟起止时间 + `counter_fired_span`），`main.rs` 引入 `daemon_start_epoch_ms` 墙钟锚点；
-  - `select_round_index_for_perf` 按「过期淘汰（`STASH_EXPIRE_MS`）→ 时间窗 `±5s` 邻近优先 → 开火数亲和度兜底（并列取更晚）」择取候选；`ReconcilePick` 新增 `used_stash` / `unused_stash` 将未采用候选回填队列（上限 3），消除废局孤儿导致的后续全链错位；
-  - 新增 `CounterDropGuard` 状态机（`RESET_CONFIRM_MS = 30ms` 确认窗口）抑制单帧误读抖动导致的短窗截断；
-  - **验收补修（`c10828a`）**：抽离 `split_frames_at_reset` 严格使用 `f.timestamp_ms < reset_t_ms`（避免把归零帧划入上一回合末尾导致 `span_shots == 0`），并在确认窗内 `.perf` 提前直接排空 `ring` 时同步按 `pending_reset_t_ms()` 拆分；新增 `tests/stash_pairing_test.rs` 共 **14 项**测试。
-
-### 2.8 第三阶段：一级页面体系 + 概览页训练统计改造（2026-11-28，当前基线）
-
-> 本节描述**当前工作区的真实 GUI 结构**，与 2.2 / 2.5 中「7-Tab 单页应用」「`app.rs` 约 1070 行壳层」的旧描述冲突时，**以本节为准**。
-
-#### 2.8.1 一级页面体系（`PrimaryNavPage`）
-最左侧 164px 导航栏分派 4 个一级页面 + 1 个模态；**7-Tab 原始遥测看板现在只属于「历史记录」页**：
+最左侧 `164 px` 导航栏分派 5 个一级页面 + 1 个 AI 教练模态；**7-Tab 遥测看板只属于「历史记录」页**：
 
 | 一级页面 | 入口 | 职责 |
 | :--- | :--- | :--- |
-| `Overview` | `pages.rs::render_overview_page` | Bento 图表仪表盘（本节 2.8.3） |
-| `Rating` | `pages.rs::render_rating_page` | 应用内六维雷达 / 分项评分 / 手部紧张度 |
+| `Overview` | `pages.rs::render_overview_page` | Bento 图表仪表盘（见 2.5） |
+| `Rating` | `pages.rs::render_rating_page` | 应用内六维雷达 / 分项评分 / 手部紧张度（严禁写入导出 JSON） |
 | `History` | `app.rs` + `tabs/*` | 左侧对局边栏 + 右侧 7-Tab 3D 遥测看板 |
 | `Settings` | `app.rs::render_settings_page` + `settings.rs` | 数据目录 / AI Coach 工作区 / 启动方式 / 硬件档案 |
+| `SensLab` | `sens_lab.rs::render_sens_lab_page` | 灵敏度教练 / 灵敏度实验室（见 2.6） |
 | AI 教练模态 | `coach_export.rs` | 导出不含应用内评分的 JSON 给外部 AI Coach |
 
-新增支撑模块（均为本轮之前已存在于工作区、本次一并提交）：
-`i18n.rs`（`UiLang` + `tr`）、`settings.rs`（`AppSettings` 持久化）、`local_insights.rs`（应用内评分）、
-`html_report.rs`（离线战报）、`aimlabs_heatmap.rs`、`coach_export.rs`、`collector/sensitivity.rs`。
+`History` 页 7 个 Tab：`Heatmap & Spatial`、`8-Way Polar`、`Reaction & Kinetics`、`Smoothness & Fatigue`、`Shot Timeline`、`Progression`、`AI Coach`（`coach_panel.rs`）。
 
 - **i18n 参数顺序陷阱**：本仓库 `tr(lang, 中文, English)` —— **中文在前**。外部 Gemini 重构包里的 `theme.rs` 用的是相反顺序，直接套用会中英倒置。
-- **应用内评分红线**：评分只允许出现在前端渲染与离线 HTML，**禁止写入任何导出给 AI Coach 的 JSON**（`coach_export.rs` 有对应单测守卫）。
+- **光束口径两层判定（`src/gui/data.rs`）**：`is_beam_tick_session` **优先采信** `report.is_beam_tracking_session`（`#[serde(default)]`），旧 JSON 才回退「批采样签名 或 `shot_events >= 300` 且四段中位 `< 35 ms`」；`is_continuous_beam_tracking = tracking_analysis.applicable && is_beam_tick_session`。`StaticSwitchingVox` 这类光束转火没有 >300 ms 跟靶段（`applicable == false`），必须仍按「光束逐 tick」处理，否则会渲染合计约 **17 ms** 的伪反应漏斗。
+- **全局 KPI 横幅**：`render_global_kpi_ribbon` 按 `KpiMetricMode`（`Click` / `BeamTracking` / `BeamSwitching`）分流第 4–6 卡，避免在光束会话下展示 `Initial On-Target 0%` 与点击牵拉空枪。
+- **契约注意（改 GUI 必读）**：`TabSharedContext` 出现在 `pub trait TelemetryTab` 的方法签名中，**类型本身必须保持 `pub`**，只能把字段降为 `pub(crate)`；整体降为 `pub(crate)` 会触发 E0446（private type in public interface）。
+- **构建提示**：GUI 运行中时 `target/release/kovaaks-telemetry.exe` 被占用会导致链接失败（`os error 5`），可临时用 `CARGO_TARGET_DIR=target/gate-release` 完成门禁验证，不要为此杀掉用户正在使用的 GUI。
 
-#### 2.8.2 GUI 定高卡片契约（`pages.rs::bento_card`，改概览页必读）
-`bento_card` **必须用 `allocate_ui_with_layout` 显式分配固定高度**，不能只设 `set_min_height`：
+### 2.5 概览页 Bento 布局与日期/日历契约
 
-- 卡片内部的 `Layout::bottom_up` 会吃掉「剩余可用高度」。在 `ui.columns` 中列的 `max_rect` 高度等于整个视口可用高度，只设 min_height 会让微卡片被撑到 **872px**（实测），把后续模块全部挤出屏幕。
-- 现签名为 `bento_card(ui, height, contents)`：外层 `allocate_ui_with_layout(Vec2::new(w, height), top_down)`，内层 Frame 再 `set_min_height(height - 24.0)`（扣除上下各 12px `inner_margin`）。
-- 卡片内画布高度一律由 `ui.available_height()` 推导并 `clamp`，**不要写死**，否则自定义日期行等可变高度内容会溢出卡片。
-- 回归守卫：`pages.rs::tests::test_overview_bento_cards_keep_fixed_heights` 断言所有卡片高度 ≤ 320px 且两张模块卡等高。**不要删这条测试**。
+概览页自上而下 5 段，均在 `overview_bento_scroll` 垂直滚动区内：
 
-#### 2.8.3 概览页当前布局（本轮改造后）
-自上而下 5 段，均在 `overview_bento_scroll` 垂直滚动区内：
-
-1. **3 张微卡片横排**（各 104px）：连续训练与时长 / 上次训练 / 表现。宽度 < 560px 时改为竖排。
-2. **两张 300px 等高模块卡**（宽度 ≥ 680px 并排，否则竖排）：
+1. **3 张微卡片横排**（各 `104 px`）：连续训练与时长 / 上次训练 / 表现。宽度 < `560 px` 时竖排。
+2. **两张 `300 px` 等高模块卡**（宽度 ≥ `680 px` 并排，否则竖排）：
    - **最近训练项目统计图**：横向条形，范围胶囊 `一天 / 一周 / 一个月 / 自定义`（默认「一周」），指标胶囊 `局数 / 时长 / 均分`；自定义为两个 `YYYY-MM-DD` 输入框，非法标红并安全回退近 7 天，起止倒置自动交换；超行数合并末尾「其他 N 项」；点条形跳该项目最新一局。
-   - **本月训练日历**：7 列周一首排热力网格，`‹ › ` 翻月 + 「回到本月」；点有训练的格子跳当天最新一局。
-3. **最近分数 Catmull-Rom 样条**（176px，同场景最近 14 局）。
+   - **本月训练日历**：7 列周一首排热力网格，`‹ ›` 翻月 + 「回到本月」；点有训练的格子跳当天最新一局。
+3. **最近分数 Catmull-Rom 样条**（`176 px`，同场景最近 14 局）。
 4. 灵敏度摘要 + 导出 HTML / AI 教练 / 评分 / 设置按钮通栏。
-5. 底部双大图（各 310px）：表现-灵敏度散点 + 会话场景构成甜甜圈。
+5. **底部双大图**（各 `310 px`）：表现-灵敏度散点 + 会话场景构成甜甜圈。
 
-**已删除**：原「会话和游戏时长」微卡片与「会话进度」甜甜圈。采集器状态与 Hz 原本只挂在前者，现由左侧导航栏 `render_collector_status_badge` 独家承担；`render_overview_page` 已不再接收 `status / mem_hz / raw_hz` 三个参数。
+**已删除**：原「会话和游戏时长」微卡片与「会话进度」甜甜圈；采集器状态与 Hz 现由左侧导航栏 `render_collector_status_badge` 独家承担，`render_overview_page` 不再接收 `status / mem_hz / raw_hz`。
 
-#### 2.8.4 日期口径与日历配色（新增契约）
-- **自然日键统一走 UTC**：`SessionSummaryEntry::date_day` 由 `format_epoch_ms_short_utc` 生成，因此日历「今天」、统计图范围、`runs_per_day` 全部用 `today_days_utc()` 的 UTC 自然日，**与历史记录日期筛选、连续训练天数完全一致**。副作用：UTC+8 用户凌晨（00:00–08:00）训练会归到前一 UTC 日。**不要单独把日历改成本地时区**，会与同页 streak 打架。
-- 日期工具：`parse_ymd_days`（`"YYYY-MM-DD"` → 自 1970-01-01 连续天数）与 `civil_from_days` / `format_day_key` 严格互逆；`weekday_mon0` 以周一为 0（1970-01-01 为周四，索引 3）。
-- **格子底色**：`goal_cell_color(runs, goal)` —— 无训练 `BG_CARD_ALT` 灰；`0 < ratio < 1` 由 `rgb(62,66,78)` 线性插值到 `ORANGE`；`ratio >= 1` 为 `GREEN`。今天描 `BORDER_ACCENT` 青边，未来日只留暗轮廓不填色。
-- **日期数字与当日局数必须两套配色**：日期数字随底色取 `TEXT_DARK`（ratio ≥ 0.6）/ `TEXT_PRIMARY` / `TEXT_MUTED`；当日局数走独立常量 `CALENDAR_COUNT_CHIP`（预乘 alpha 深墨徽章 `from_rgba_premultiplied(8,9,11,175)`）+ `CALENDAR_COUNT_TEXT`（`palette::CYAN`）。徽章先把局部底色压暗，保证灰/橙/绿/渐变四种底上亮度差均 > 95。**`Color32::from_rgba_unmultiplied` 在锁定 egui 版本里不是 const fn**，写常量必须用 `from_rgba_premultiplied`。
-- **每日目标局数持久化**：`AppSettings.daily_goal_runs: u32`（`#[serde(default)]`，`0` = 未设置），经 `effective_daily_goal_runs()` 回退 20 并钳制 `1..=200`，落盘 `telemetry_settings.json`。UI 侧 `OverviewUiState.daily_goal` 改动后置 `PageNavActions.daily_goal_changed`，由 `app.rs::apply_page_nav_actions` 写盘 —— **页面函数不直接碰设置文件**。
+- **定高卡片契约**：`bento_card(ui, height, contents)` **必须用 `allocate_ui_with_layout` 显式分配固定高度**，不能只设 `set_min_height`——`Layout::bottom_up` 会吃掉剩余高度，在 `ui.columns` 中只设 min_height 会把微卡片撑到 **872 px**（实测）。内层 Frame 再 `set_min_height(height - 24.0)`（扣除上下各 12 px `inner_margin`）；卡片内画布高度一律由 `ui.available_height()` 推导并 `clamp`，不要写死。
+- **回归守卫**：`pages.rs::tests::test_overview_bento_cards_keep_fixed_heights` 断言所有卡片高度 ≤ `320 px` 且两张模块卡等高，**不要删这条测试**。
+- **自然日键统一走 UTC**：`SessionSummaryEntry::date_day` 由 `format_epoch_ms_short_utc` 生成，日历「今天」、统计图范围、`runs_per_day` 全部用 `today_days_utc()` 的 UTC 自然日，与历史记录日期筛选、连续训练天数完全一致。副作用：UTC+8 用户凌晨（00:00–08:00）训练会归到前一 UTC 日；**不要单独把日历改成本地时区**。
+- **日期工具**：`parse_ymd_days`（`"YYYY-MM-DD"` → 自 1970-01-01 连续天数）与 `civil_from_days` / `format_day_key` 严格互逆；`weekday_mon0` 以周一为 0。
+- **日历配色**：`goal_cell_color(runs, goal)` —— 无训练 `BG_CARD_ALT` 灰；`0 < ratio < 1` 由 `rgb(62,66,78)` 线性插值到 `ORANGE`；`ratio >= 1` 为 `GREEN`。今天描 `BORDER_ACCENT` 青边，未来日只留暗轮廓。日期数字随底色取 `TEXT_DARK`（ratio ≥ 0.6）/ `TEXT_PRIMARY` / `TEXT_MUTED`；当日局数走独立常量 `CALENDAR_COUNT_CHIP`（`from_rgba_premultiplied(8,9,11,175)`）+ `CALENDAR_COUNT_TEXT`（`palette::CYAN`），保证四种底上亮度差均 > 95。**`Color32::from_rgba_unmultiplied` 在锁定 egui 版本里不是 const fn**。
+- **每日目标局数持久化**：`AppSettings.daily_goal_runs: u32`（`#[serde(default)]`，`0` = 未设置），经 `effective_daily_goal_runs()` 回退 20 并钳制 `1..=200`，落盘 `telemetry_settings.json`。UI 改动置 `PageNavActions.daily_goal_changed`，由 `app.rs::apply_page_nav_actions` 写盘——**页面函数不直接碰设置文件**。
 
-#### 2.8.5 无头渲染冒烟测试（新增验证手段）
-不启动真实桌面即可验证 GUI 不 panic：`egui::Context::default()` + `ctx.run(RawInput{screen_rect: Some(...)}, |ctx| render_xxx_page(...))`，再遍历 `FullOutput.shapes` 里的 `ClippedShape.shape` 做几何断言。
+### 2.6 灵敏度教练与灵敏度实验室（v1.1.0）
 
-现有覆盖：3 种窗宽 × 中英 × 4 种范围 × 3 种指标、空历史 + 翻月 + 极端目标值、卡片定高守卫、日历配色对比度。
-**注意**：Agent 仍禁止在隔离沙盒桌面拉起真实 GUI（见 1.5），无头冒烟不能替代真实桌面人工复核。
+- **页面与状态**：`SensLab` 为第 5 个一级页面；`app.rs` 只持有 `SensLabState` 与设置同步（`apply_live_sensitivity` 在设置自动读取、会话切换、页面切换时刷新 DPI/比例/基准值），全部渲染与算法在 `src/gui/sens_lab.rs`（约 3100 行）。**零新增第三方依赖**，拟合/矩阵求解全部纯 `std`。
+- **快照字段**：`SensitivityMeta`（`session_meta.sensitivity`）含 `empirical_cm_per_360` / `empirical_yaw_r2` / `accel_suspected` / `mid_run_changed`（均 `#[serde(default)]`，旧 JSON 零破坏）。`main.rs::save_session_report_json` 结算前重新只读探测 `PrimaryUserSettings.json` / `weaponsettings.ini`；局初/局末 `cm/360°` 偏差 `> 0.05` 即 `mid_run_changed = true`，该局从分桶拟合剔除。
+- **Yaw 回归**：`estimate_empirical_yaw_from_frames` 用 4 帧（约 8 ms）窗口聚合 1000 Hz `mouse_dx` 与 500 Hz `ΔYaw`，仅保留同号样本；`R² < 0.94` 且样本 ≥ 80 对时置 `accel_suspected`（提示 RawAccel / 指针精度干扰）。
+- **比例换算**：`SensScale::ALL_SELECTABLE` 共 21 个独立游戏比例（`Valorant` / `CS2` / `Overwatch 2` / `R6` / `Strinova` / `Delta Force` / `Marvel Rivals` 等），`to_cm_per_360` / `from_cm_per_360` 双向误差 < `1e-4`。
+- **分桶与拟合门禁**：`cluster_runs_into_buckets` 按物理 `cm/360°` `±0.35` 聚类，同桶 ≥ 2 局时按时间剔除最早 1 局热身，仅 `scored_runs` 参与中位数；有效档位 `< 3` 一律返回 `LowConfidenceSingleOrPair`（只给下一档试探方向，禁止宣称最优）；`≥ 3` 档在 `x = ln(cm/360°)` 空间做样本量加权二次回归（3×3 高斯消元），仅 `a > 0` 输出谷底并钳制在 `[0.88*min_cm, 1.12*max_cm]` 防外推。`pivot_fault`：同桶 `|gain(3–18°) − gain(>18°)| >= 0.12` 判手腕—手臂支点断层，UI 橙色告警。
+- **双层隔离铁律**：Layer 1（应用内）可展示 `L(S)` 曲线、甜点区、置信度与分角度增益，**永不进入导出 JSON**；Layer 2（`build_objective_ai_sensitivity_packet`）只输出分档 6 维客观中位数、分角度段增益、实测 `R²`、硬件档案、当前基准 `cm/360°`、八方向最弱象限与 5 条强制因果排查指令。`test_objective_ai_packet_contains_zero_subjective_recommendations` 断言禁止出现 `FittedSweetSpot` / `optimal_cm_per_360` / `kinematic_loss` / `overall_score` 等字样。导出落盘 `<ai_coach_dir>/web_exports/sens_audit_<ts>.md` 并复制到剪贴板。
+- **外部 AI Coach**：`ac_brief.py --sens-audit`（Python 3.8 兼容）按 `cm/360° ±0.35` 聚类输出纯客观对照表，跳过 `mid_run_changed` 局，同档 ≥ 2 局剔除首局热身。`assets/ai_coach_template/ac_brief.py` 为随包模板，需与工作区副本保持同步。
+- **工作区脚本**：`recorder.py` 内置 `MemorySyncScheduler`（静默防抖 `120 s` + 最小间隔 `300 s` + `.sync_memory.lock` 互斥，支持 `--no-auto-sync`）；`ac_brief.py` 的 `4b` 节区分实机 3D / RawInput 回填降级 / 最近参考会话三种模式，并将偏心象限、点击前牵拉与跟靶速度增益并入第 4 节观察项。
+- **AI Coach 工作区位置**：自 2026-11-29 起为 `<仓库>/output/ai coach`；`D:\Agent Workspace\AI Coach` 已废弃，勿再修改。
 
-#### 2.8.6 当前门禁基线（2026-11-28 实测）
-- `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector`：**零警告**；
-- `cargo test`：**`92 passed; 0 failed`**（68 lib 单元 + 2 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 4 `synthetic_replay_test`）；
-- 产物：`target/release/kovaaks-telemetry.exe` 约 16.26 MB。
-- **本机配置与临时产物已入 `.gitignore`**：`telemetry_settings.json`（含本机 DPI/灵敏度/目录）、`.workbuddy/`（Agent 记忆）、`Gemini-UI-上传包/`（临时上传包）。真实会话 `output/sessions/**` 仍按 1.6 要求尽快提交归档。
+### 2.7 当前验收门禁
 
-### 2.9 第四阶段：灵敏度教练与灵敏度实验室（v1.1.0 起）
-
-> 本节记录 `src/gui/sens_lab.rs`（约 3100 行）与 `src/collector/sensitivity.rs` 的落地契约；**零新增第三方依赖**，全部拟合/矩阵求解使用纯 `std` 实现。
-
-#### 2.9.1 一级页面扩展
-- `PrimaryNavPage` 在原有 4 个一级页面（`Overview` / `Rating` / `History` / `Settings`）+ AI 教练模态之外，新增第 5 个一级页面 **`SensLab`**（灵敏度教练 / 灵敏度实验室）。
-- `app.rs` 只持有 `SensLabState` 与设置同步（`apply_live_sensitivity` 在设置自动读取、会话切换、页面切换时刷新 DPI/比例/基准值）；全部渲染与算法在 `sens_lab.rs`。
-
-#### 2.9.2 灵敏度快照数据流（只读红线不变）
-- `SensitivityMeta`（`session_meta.sensitivity`）新增四个 `#[serde(default)]` 字段：`empirical_cm_per_360` / `empirical_yaw_r2` / `accel_suspected` / `mid_run_changed`；旧 JSON 反序列化零破坏。
-- `main.rs::save_session_report_json` 在结算前重新只读探测 `PrimaryUserSettings.json` / `weaponsettings.ini`（自动模式以局末为准），并用开局快照交叉校验：局初/局末 `cm/360°` 偏差 `> 0.05` 即 `mid_run_changed = true`，该局在分桶拟合中被剔除（“局中改敏废局”）。
-- 实测 Yaw 回归：`estimate_empirical_yaw_from_frames` 以 4 帧（约 8ms）窗口聚合 1000Hz `mouse_dx` 与 500Hz `ΔYaw`，仅保留同号样本；`R² < 0.94` 且样本 ≥ 80 对时置 `accel_suspected`（提示 RawAccel / 指针精度干扰）。
-- 21 个独立游戏比例（`SensScale::ALL_SELECTABLE`）覆盖 `Valorant` / `CS2` / `Overwatch 2` / `R6` / `Strinova` / `Delta Force` / `Marvel Rivals` 等；`to_cm_per_360` / `from_cm_per_360` 双向换算误差 < `1e-4`。
-
-#### 2.9.3 多档分桶与二次拟合门禁
-- `cluster_runs_into_buckets`：按物理 `cm/360°` `±0.35` 聚类；同桶 ≥ 2 局时按时间剔除最早 1 局热身冷启动，`scored_runs` 才参与中位数统计。
-- `fit_sensitivity_curve`：有效档位 `< 3` 一律返回 `LowConfidenceSingleOrPair`（只给下一档试探方向，禁止宣称最优）；`≥ 3` 档在 `x = ln(cm/360°)` 空间做样本量加权二次回归（3×3 高斯消元），仅 `a > 0` 时输出谷底，并钳制在 `[0.88*min_cm, 1.12*max_cm]` 防止外推。
-- `pivot_fault`：同桶 `|gain(3–18°) − gain(>18°)| >= 0.12` 判定手腕—手臂支点断层，UI 显示橙色告警。
-
-#### 2.9.4 双层隔离与客观导出铁律
-- **Layer 1（应用内）**：允许展示 `L(S)` 损失曲线、拟合甜点区、置信度与分角度增益；这些值**永不进入导出 JSON**。
-- **Layer 2（AI 裁判包）**：`build_objective_ai_sensitivity_packet` 只输出分档 6 维客观中位数、分角度段增益、实测 `R²`、硬件档案、当前基准 `cm/360°`、八方向最弱象限摘要与 5 条强制因果排查指令；`test_objective_ai_packet_contains_zero_subjective_recommendations` 断言禁止出现 `FittedSweetSpot` / `optimal_cm_per_360` / `kinematic_loss` / `overall_score` 等字样。
-- 导出落盘至 `<ai_coach_dir>/web_exports/sens_audit_<ts>.md` 并同时复制到剪贴板。
-
-#### 2.9.5 外部 AI Coach（`ac_brief.py`）
-- 新增 `--sens-audit`（Python 3.8 兼容）：按 `cm/360°` `±0.35` 聚类输出纯客观对照表，`mid_run_changed` 局自动跳过，同档 ≥ 2 局剔除首局热身。
-- `_route3_session_dirs` 新增通用兜底：扫描同级工作区中任意 `<工程>/output/sessions`，便于 AI Coach 与遥测工程并列存放时直接读取原始会话（仍可用 `KOVAAKS_ROUTE3_SESSIONS_DIR` 覆盖）。
-- `assets/ai_coach_template/ac_brief.py` 为随包模板，需与外部工作区版本保持同步。
-- **AI Coach 工作区位置**：自 2026-11-29 起迁至 `<仓库>/output/ai coach`（`D:\Agent Workspace\AI Coach` 已废弃，勿再修改）；`recorder.py` / `ac_brief.py` 均以该目录为准，其 `ac_brief.py` 已包含 `--sens-audit`。
-
-#### 2.9.6 门禁基线（2026-11-29 实测）
-- `cargo test`：**`105 passed; 0 failed`**（81 lib 单元 + 2 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 4 `synthetic_replay_test`）；
-- `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector`：零警告；
-- `py -m py_compile ac_brief.py`（仓库模板 + 外部 AI Coach 副本）退出码 `0`；外部副本 `--sens-audit` 实测聚合 27 局 / 1 档。
+- `cargo test`：**`105 passed; 0 failed`**（81 lib 单元 + 2 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 4 `synthetic_replay_test`，2026-11-30 复跑）。
+- `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector`：**零警告**。
+- `py -m py_compile ac_brief.py`（仓库模板 + `output/ai coach` 副本）退出码 `0`。
+- **无头渲染冒烟**：`egui::Context::default()` + `ctx.run(RawInput{screen_rect: Some(...)}, |ctx| render_xxx_page(...))`，再遍历 `FullOutput.shapes` 做几何断言；覆盖 3 种窗宽 × 中英 × 4 种范围 × 3 种指标、空历史 + 翻月 + 极端目标值、卡片定高守卫、日历配色对比度。**无头冒烟不能替代真实桌面人工复核**（Agent 仍禁止在沙盒桌面拉起真实 GUI，见 1.5）。
+- **本机配置与临时产物已入 `.gitignore`**：`telemetry_settings.json`、`.workbuddy/`、`Gemini-UI-上传包/`、`/dist/`。真实会话 `output/sessions/**` 仍按 1.6 要求尽快提交归档。
 
 ---
 
 ## 第三部分：后续待办与可选人工验证项
 
-> 第一、二阶段解耦任务包 **A / B / C / D / E / F / F2 / G / H**、第三阶段概览页改造（2.8）与第四阶段灵敏度教练（2.9）均已交付。目前仅剩需真实游戏 / 真实桌面的手工确认（无阻塞代码开发任务）：
+> 第一、二阶段解耦任务包 **A / B / C / D / E / F / F2 / G / H**、第三阶段一级页面与概览页改造、第四阶段灵敏度教练均已交付（过程记录见 `docs/archive/AGENTS_history_2026-11.md`）。目前仅剩需真实游戏 / 真实桌面的手工确认（无阻塞代码开发任务）：
 
 1. **盒体（`CubeBody`）场景实机取证（手工 `--once`）**：
    - 启动 KovaaK's 并进入方块靶场景，运行 `.\target\release\dump-inspector.exe --once`，确认输出 `ActiveCollider: [CurrentBody(CubeBody)] ... Kind=Box`；打完一局后核对导出 JSON 中 `accuracy_heatmap` 的四角分布。
-2. **真实桌面端到端复核（GUI + 任务包 H 实机配对 + 灵敏度实验室）**：
+2. **真实桌面端到端复核（GUI + 帧窗配对 + 灵敏度实验室）**：
    - 在真实桌面启动 `.\target\release\kovaaks-telemetry.exe`（或由 `recorder.py --launch %command%` 自动拉起），遍历 **5 个一级页面**、历史记录页下的 **7 个 Tab** 与全部历史会话，验证渲染与全局 KPI 横幅口径；
    - 概览页专项：切换 `一天 / 一周 / 一个月 / 自定义` 与 `局数 / 时长 / 均分`，确认自定义非法日期标红且不崩；调整每日目标局数后**重启程序**确认 `telemetry_settings.json` 的 `daily_goal_runs` 已沿用；核对日历灰/橙/绿与青色局数徽章在真实数据下的可读性；
    - 灵敏度实验室专项：确认 5 档阶梯复制按钮 → KovaaK's 粘贴 → 打完一局后自动点亮 `[热身 1/1] → [计分 2/2 ✓]`；确认 `< 3` 档时只显示琥珀色门禁条与下一档建议，不渲染虚假谷底；确认 `≥ 3` 档时 3 条曲线、甜点带与 Pivot Fault 徽标均正常；
@@ -412,7 +257,7 @@ pub struct AiCoachSessionReport {
     pub intra_run_fatigue_segments: Vec<FatigueSegment>,
     pub shot_events: Vec<ShotEventRecord>,
     /// 是否为连续光束武器跟靶会话（任务包 E 追加；为 true 时 shot_events 为空数组，
-    /// 甩枪 / 反应漏斗 / 点击前牵拉均不适用，details 见 4.5）
+    /// 甩枪 / 反应漏斗 / 点击前牵拉均不适用，详见 2.3）
     #[serde(default)]
     pub is_beam_tracking_session: bool,
 }
@@ -473,3 +318,15 @@ pub struct IntegrityCheck {
    cargo test
    ```
    并在提交说明中写明实测通过的具体用例与环境状态（纯单元测试 / 实机 KovaaK's 验证）。
+
+---
+
+## 第五部分：历史归档
+
+以下文件只作追溯，**不作为施工依据**；如需引用，先按当前 `main` 重新核对：
+
+| 归档文件 | 内容 |
+| :--- | :--- |
+| [docs/archive/AGENTS_history_2026-11.md](docs/archive/AGENTS_history_2026-11.md) | Milestone 1–4、第一阶段任务包 A–D、第二阶段 E/F/F2/G/H 的完整封板日志与旧门禁数 |
+| [docs/archive/task_package_I_data_pipeline.md](docs/archive/task_package_I_data_pipeline.md) | 未实施的 L1/L2/L3 数据管线方案（上游分析文档已移除，行号已漂移） |
+| [docs/archive/open_source_release_checklist.md](docs/archive/open_source_release_checklist.md) | 2026-11-28 开源发布前盘点（多数项已在 v1.1.0 完成；CI 与历史瘦身仍可参考） |

@@ -1,5 +1,8 @@
 # 任务包 I —— 数据管道与测量精度（AI 消费层）
 
+> **已归档（2026-11-30）**：本任务包未按原方案实施；上游 `ai_first_data_pipeline.md` 与 `aimtrace_feature_gap_analysis.md` 已从工作区移除，文中行号与代码位置基于 2026-11-28 基线，现已漂移。
+> 仅作历史方案留档，**不要按本文直接施工**；若重启该方向，请先按当前 `main` 重新核对。当前灵敏度链路已由 `src/collector/sensitivity.rs` 与 `src/gui/sens_lab.rs` 另行实现。
+>
 > 交接对象：本项目实现 Agent
 > 交接日期：2026-11-28
 > 上游分析：[ai_first_data_pipeline.md](ai_first_data_pipeline.md)（取舍与依据）、[aimtrace_feature_gap_analysis.md](aimtrace_feature_gap_analysis.md)（竞品对照，其中 4.1/4.3/4.7 已废弃）

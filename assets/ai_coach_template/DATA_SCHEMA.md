@@ -9,7 +9,7 @@
   - `scenario_name` / `scenario_hash` / `timestamp_utc` / `duration_sec` / `fov_horizontal`
   - `sampling_rate_hz`（内存采样率，通常约 500Hz）、`raw_input_rate_hz`（鼠标原始输入率）
   - `integrity_check`: `{ perf_file_matched, official_shots_fired, telemetry_shots_fired, official_shots_hit, telemetry_shots_hit, official_score, opening_baseline_compensated_fired, opening_baseline_compensated_hit }`
-  - `sensitivity`（可选，纯客观物理测量参数）：`{ dpi, horizontal_sens, sens_scale, cm_per_360, source }`（仅记录硬件/游戏换算参数，**不包含**任何应用内评分、评级或调参建议）
+  - `sensitivity`（可选，纯客观物理测量参数）：`{ dpi, horizontal_sens, sens_scale, cm_per_360, source, empirical_cm_per_360, empirical_yaw_r2, accel_suspected, mid_run_changed }` —— `empirical_cm_per_360` 为 1000Hz RawInput ΔX 与 500Hz ΔYaw 实测回归反推值（`0` = 样本不足），`empirical_yaw_r2` 为回归 R²，`accel_suspected` 为疑似鼠标加速/非线性（样本充分且 R² < 0.94），`mid_run_changed` 为局中改敏（灵敏度分桶时应剔除此局）。仅记录硬件/游戏换算参数，**不包含**任何应用内评分、评级或调参建议
 - `overall_summary`: `{ accuracy_pct, kills_total, avg_ttk_ms, median_ttk_ms, p90_ttk_ms }`
   - 注意：`kills_total == 0` 时 `avg_ttk_ms` 等均为 `0.0`（表示无击杀样本）。
 - `is_beam_tracking_session`: 布尔值。为 `true` 时表示连续光束武器跟靶（已抑制逐 tick 伪甩枪事件，`shot_events` 为空）。
