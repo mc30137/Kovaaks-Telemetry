@@ -31,6 +31,8 @@ pub(crate) enum ActiveTabId {
     TimelineInspector = 4,
     Progression = 5,
     AiCoachBrief = 6,
+    /// 2D/3D 双模轻量化遥测回放（任务包 G）
+    Replay = 7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

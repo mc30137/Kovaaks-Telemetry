@@ -89,6 +89,7 @@ pub fn analyze_smoothness(
                 vel: f.shot.projection.target_vel,
                 radius: f.shot.projection.target_radius_cm,
                 half_height: f.shot.projection.target_half_height_cm,
+                collider_kind: 0,
                 health: 100.0,
                 max_health: 100.0,
             });

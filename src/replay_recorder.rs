@@ -1,0 +1,1021 @@
+//! 2D/3D 双模回放侧车构建器（`src/replay_recorder.rs`）。
+//!
+//! # 职责
+//! 把守护进程已经解算并最终用于导出的 500 Hz 帧窗，抽取为 125 Hz（8 ms）的紧凑回放序列，
+//! 并输出 `<session_stem>.replay.json` 所需的 [`SessionReplayData`]。
+//!
+//! # 为什么在导出时构建，而不是在 500 Hz 采样循环里双写缓冲
+//! 规格书 §4.1 建议在采样循环中按压入节奏记录 `ReplayRecorder`。实机结论是**不可取**：
+//! 1. 主循环的帧窗会经历「计数器重置切分 → stash 暂存 → `.perf` 时间窗配对 →
+//!    环形缓冲合并 / 回填 → 时长切片 → 时间戳归零」六个阶段（见 `src/main.rs`），
+//!    采样期双写会让回放侧车与主报告各自走一套切分逻辑，一旦 stash 回填或切片边界不同，
+//!    回放与报告就会错位（这正是任务包 H 根治的 P0 同源问题）；
+//! 2. 双写需要额外的 20,000 帧常驻缓冲与第二套目标 UID 字典，纯属重复状态。
+//!
+//! 因此这里改为「对最终帧窗做确定性抽取」：125 Hz 抽取、角度量化、锚点增量压缩与事件
+//! 捕获全部在导出阶段一次完成，**回放帧与主报告帧严格一一对应**，
+//! 且构建过程是纯函数，便于单元测试与离线回归。
+//!
+//! # 压缩策略（60 秒单局 150–180 KB 的关键）
+//! - **目标几何字典**：每个唯一 Target Actor 只登记一次（半径 / 半高 / 碰撞体类型 / 位置锚点）；
+//! - **零阶保持增量**：帧内只写「相对上一次上报位置」变化 >2cm 的目标；静态靶 / 重生后静止靶
+//!   后续帧完全不占空间，仅在击杀换位那一帧写一次新坐标；
+//! - **存活集合惰性写入**：`alive_uids` 为空数组表示沿用上一帧，多靶静态场景省掉每帧 uid 列表；
+//! - **相机稀疏关键帧**：KovaaK's 绝大多数场景玩家不位移，`cam_keys` 通常只有 1 条；
+//! - **扁平元组序列化**：`serde_json` 对元组结构体输出 JSON 数组，不重复字段名。
+//!
+//! # `.perf` 时间戳窗口对齐
+//! 规格书 §4.2 提出的 `take_matching_stash`（结束时间 ±5 s + 时长加权）与任务包 H 已封板的
+//! [`select_round_index_for_perf`](crate::collector::perf_watcher::select_round_index_for_perf)
+//! 职责重叠，且后者更严格（时间窗重叠 + 开火数亲和度 + 过期淘汰 + 未采用候选回填）。
+//! 本模块**不再引入第二套匹配器**，回放直接复用 `.perf` 已选中的最终帧窗，天然不会错位。
+
+use std::collections::{HashMap, VecDeque};
+
+use crate::analytics::switching_analyzer::detect_kills;
+use crate::math::projection_3d::{
+    detect_and_project_shots, project_aim_onto_bot, sightline_angle_deg,
+};
+use crate::types::{
+    replay_collider_kind, BotSnapshot, ReplayCombatEvent, ReplayFrameTuple, ReplayTargetMeta,
+    SessionReplayData, WorldFrameSnapshot, REPLAY_SCHEMA_VERSION,
+};
+
+/// 基础采样间隔：500 Hz（2 ms）抽取到 125 Hz（8 ms）
+pub const DEFAULT_REPLAY_INTERVAL_MS: u16 = 8;
+
+/// 单局帧容量上限（20,000 帧 ≈ 160 秒 @125 Hz）。
+/// 超出后环形丢弃最旧帧，防止挂机自由练习（Freeplay）撑爆内存与侧车体积。
+pub const MAX_REPLAY_FRAMES: usize = 20_000;
+
+/// 单局事件上限。超出后保留全部击杀，其余按等步长抽稀，保证时间轴刻度不被单点淹没。
+pub const MAX_REPLAY_EVENTS: usize = 1_200;
+
+/// 相机位移超过该阈值（cm）才写入一个 `cam_keys` 关键帧。
+/// 取 2 cm：量化抖动为 ±0.5 cm，连续位移会逐帧累积触发，静止场景永不触发。
+const CAMERA_MOVE_THRESHOLD_CM: f32 = 2.0;
+
+/// 目标相对**上一次写出位置**位移超过该阈值（cm）才写入帧内 `moved_deltas`（零阶保持）。
+/// 取 2 cm：过滤静态靶标 1 cm 级浮点/骨骼微抖动；静态靶被击杀后瞬移重生时，
+/// 只在重生当帧写出一次新坐标，后续静止帧不再产生任何增量。
+const TARGET_MOVE_THRESHOLD_CM: i32 = 2;
+
+/// 击杀事件与同帧开火事件的合并窗口（毫秒）：
+/// 同一次点击产生的 Hit 与 Kill 合并为单条 `Kill`，避免时间轴上出现两个重叠刻度。
+const KILL_MERGE_WINDOW_MS: i64 = 16;
+
+/// 角度量化：度 → 0.01 度定点 i16，并按给定半量程钳制（Pitch ±90°，Yaw ±180°）。
+#[inline]
+pub fn quantize_angle(deg: f32, half_range_deg: f32) -> i16 {
+    if !deg.is_finite() {
+        return 0;
+    }
+    let limit = (half_range_deg * 100.0).round() as f32;
+    (deg * 100.0).round().clamp(-limit, limit) as i16
+}
+
+/// 世界坐标厘米量化（四舍五入到整数厘米）。
+#[inline]
+pub fn quantize_cm(v: [f32; 3]) -> [i32; 3] {
+    [
+        if v[0].is_finite() { v[0].round() as i32 } else { 0 },
+        if v[1].is_finite() { v[1].round() as i32 } else { 0 },
+        if v[2].is_finite() { v[2].round() as i32 } else { 0 },
+    ]
+}
+
+/// 由碰撞体尺寸推断几何类型（**仅用于非法/未知 `collider_kind` 的兜底**）。
+///
+/// 新采样层会在 [`BotSnapshot::collider_kind`] 中写入 `CurrentBody(CubeBody / SphereBody / CylBody)`
+/// 的真实形态；`0/1/2` 都是合法显式值，必须直接采信，不能把显式 Sphere(0)
+/// 再按尺寸改判为 Capsule。本函数只处理 `collider_kind > 2` 的异常/合成数据：
+/// - `|half_height − radius| ≤ max(1.5 cm, 6% radius)` → [`replay_collider_kind::SPHERE`]
+/// - 其余 → [`replay_collider_kind::CAPSULE`]
+///
+/// 纯数值无法区分盒体（`CubeBody`）与胶囊体，故兜底永不产出 `BOX`。
+#[inline]
+pub fn infer_collider_kind(radius_cm: f32, half_height_cm: f32) -> u8 {
+    let r = radius_cm.abs().max(0.5);
+    let h = half_height_cm.abs().max(0.5);
+    let tol = (r * 0.06).max(1.5);
+    if (h - r).abs() <= tol {
+        replay_collider_kind::SPHERE
+    } else {
+        replay_collider_kind::CAPSULE
+    }
+}
+
+/// 目标几何版本键：Actor 复用/重生后若形状或尺寸发生变化，必须分配新的 UID，
+/// 否则旧帧仍会按新几何绘制，回放中的靶体尺寸/形状会“穿越”。
+type TargetGeomKey = (u64, u8, i32, i32);
+
+#[inline]
+fn target_geom_key(bot: &BotSnapshot, collider_kind: u8) -> TargetGeomKey {
+    (
+        bot.actor_id,
+        collider_kind,
+        (bot.radius.max(0.5) * 10.0).round() as i32,
+        (bot.half_height.max(0.5) * 10.0).round() as i32,
+    )
+}
+
+/// 目标 UID 分配器：把 UE4 Actor 指针（u64）映射为稳定的 u16 序号，并维护几何字典。
+///
+/// UID 从 1 起（0 保留为「无主目标」）。
+#[derive(Default)]
+struct UidAllocator {
+    /// 几何版本 → UID：同一 Actor 换形状/尺寸后会生成新版本，避免旧帧被新几何覆盖。
+    by_geometry: HashMap<TargetGeomKey, u16>,
+    /// Actor → 最近一次几何版本 UID，供无法回溯帧的兜底路径使用。
+    last_by_actor: HashMap<u64, u16>,
+    catalog: Vec<ReplayTargetMeta>,
+}
+
+impl UidAllocator {
+    /// 登记（或复用）一个目标，返回其 UID。
+    fn uid_for(&mut self, bot: &BotSnapshot) -> u16 {
+        let collider_kind = if bot.collider_kind <= replay_collider_kind::BOX {
+            // 0 Sphere / 1 Capsule / 2 Box 都是采样层写入的显式契约值；
+            // 不能再因 half_height 与 radius 略有偏差，把显式 Sphere 改判为 Capsule。
+            bot.collider_kind
+        } else {
+            // 仅异常/合成数据才会落到这里，按尺寸兜底。
+            infer_collider_kind(bot.radius, bot.half_height)
+        };
+        let key = target_geom_key(bot, collider_kind);
+        if let Some(&uid) = self.by_geometry.get(&key) {
+            self.last_by_actor.insert(bot.actor_id, uid);
+            return uid;
+        }
+        let uid = (self.catalog.len() + 1) as u16;
+        self.by_geometry.insert(key, uid);
+        self.last_by_actor.insert(bot.actor_id, uid);
+        self.catalog.push(ReplayTargetMeta {
+            target_uid: uid,
+            collider_kind,
+            radius_cm: bot.radius,
+            half_height_cm: if bot.half_height > 0.5 {
+                bot.half_height
+            } else {
+                bot.radius
+            },
+            anchor_pos_cm: quantize_cm(bot.pos),
+        });
+        uid
+    }
+
+    /// 查询已登记目标的 UID（未登记返回 `None`）。
+    fn uid_of_actor(&self, actor_id: u64) -> Option<u16> {
+        self.last_by_actor.get(&actor_id).copied()
+    }
+
+    /// 查询某帧 Bot 精确几何版本对应的 UID（优先于 `uid_of_actor` 的最终版本）。
+    fn uid_of_bot(&self, bot: &BotSnapshot) -> Option<u16> {
+        let kind = if bot.collider_kind <= replay_collider_kind::BOX {
+            bot.collider_kind
+        } else {
+            infer_collider_kind(bot.radius, bot.half_height)
+        };
+        self.by_geometry
+            .get(&target_geom_key(bot, kind))
+            .copied()
+            .or_else(|| self.uid_of_actor(bot.actor_id))
+    }
+
+    /// 按 UID 取几何元数据（用于事件偏移换算）。
+    fn meta(&self, uid: u16) -> Option<&ReplayTargetMeta> {
+        if uid == 0 {
+            return None;
+        }
+        self.catalog.get(uid as usize - 1)
+    }
+}
+
+/// 把帧窗外推为 125 Hz 回放数据（纯函数，不触碰磁盘）。
+///
+/// # 参数
+/// - `frames`：**已经过时长切片与时间戳归零**的最终帧窗（与 `analyze_session` 输入完全一致）；
+/// - `scenario_name`：场景名，原样写入侧车；
+/// - `session_start_utc_ms`：本局起始墙钟时间（Unix epoch 毫秒）；
+/// - `is_beam_tracking_session`：连续光束跟靶会话。为 `true` 时不产出逐 tick 伪射击事件
+///   （光束武器每 10–20 ms 写一次计数器，逐 tick 的「Miss/Hit」没有复盘意义），
+///   只保留击杀刻度。
+///
+/// # 返回
+/// 帧数不足 2 或时长非正时返回 `None`（这类回合本身也不会导出主报告）。
+pub fn build_session_replay(
+    frames: &[WorldFrameSnapshot],
+    scenario_name: &str,
+    session_start_utc_ms: i64,
+    is_beam_tracking_session: bool,
+) -> Option<SessionReplayData> {
+    if frames.len() < 2 {
+        return None;
+    }
+    if frames.last()?.timestamp_ms <= 0.0 {
+        return None;
+    }
+
+    let mut alloc = UidAllocator::default();
+    let mut out_frames: VecDeque<ReplayFrameTuple> = VecDeque::new();
+    let mut cam_keys: Vec<(u32, [i32; 3])> = Vec::new();
+    let mut last_cam: Option<[i32; 3]> = None;
+    let mut last_alive: Vec<u16> = Vec::new();
+    let mut last_record_t: Option<f64> = None;
+    let mut truncated_window = false;
+    // 每个 target_uid 上一次写入 moved_deltas 的相对 anchor 偏移，实现零阶保持（Zero-Order Hold）。
+    let mut last_reported_delta: HashMap<u16, [i16; 3]> = HashMap::new();
+
+    for frame in frames {
+        let n_bots = (frame.active_bots_count as usize).min(frame.bots.len());
+        // 与环形缓冲入帧门槛一致：无存活靶标的菜单帧不入回放
+        if n_bots == 0 {
+            continue;
+        }
+        let t_ms = frame.timestamp_ms;
+        let dt_ms = match last_record_t {
+            Some(prev_t) => {
+                if t_ms - prev_t < DEFAULT_REPLAY_INTERVAL_MS as f64 {
+                    continue;
+                }
+                (t_ms - prev_t).round().clamp(0.0, u16::MAX as f64) as u16
+            }
+            // 首帧：距本局起点的偏移（时间戳归零后通常为 0）
+            None => t_ms.max(0.0).round().clamp(0.0, u16::MAX as f64) as u16,
+        };
+        last_record_t = Some(t_ms);
+
+        let bots = &frame.bots[..n_bots];
+
+        // 1) 存活集合（升序去重，便于跨帧比较）
+        let mut alive: Vec<u16> = bots.iter().map(|b| alloc.uid_for(b)).collect();
+        alive.sort_unstable();
+        alive.dedup();
+
+        // 2) 相对锚点偏移的零阶保持增量：仅当相对上一次上报位置变化超过阈值时才写入。
+        let mut moved: Vec<(u16, i16, i16, i16)> = Vec::new();
+        for bot in bots {
+            let uid = alloc.uid_for(bot);
+            let Some(meta) = alloc.meta(uid) else {
+                continue;
+            };
+            let pos = quantize_cm(bot.pos);
+            let dx =
+                (pos[0] - meta.anchor_pos_cm[0]).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let dy =
+                (pos[1] - meta.anchor_pos_cm[1]).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let dz =
+                (pos[2] - meta.anchor_pos_cm[2]).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+
+            let prev_d = last_reported_delta.get(&uid).copied().unwrap_or([0, 0, 0]);
+            let diff_max = (dx as i32 - prev_d[0] as i32)
+                .abs()
+                .max((dy as i32 - prev_d[1] as i32).abs())
+                .max((dz as i32 - prev_d[2] as i32).abs());
+
+            if diff_max > TARGET_MOVE_THRESHOLD_CM {
+                moved.push((uid, dx, dy, dz));
+                last_reported_delta.insert(uid, [dx, dy, dz]);
+            }
+        }
+
+        // 3) 主目标：与准星夹角最小者（与 `lock_intended_target` 的几何口径一致）
+        let mut primary: Option<(u16, f64)> = None;
+        for bot in bots {
+            let uid = alloc.uid_for(bot);
+            let angle = sightline_angle_deg(frame.cam_pos, frame.cam_rot, bot.pos);
+            if primary.map(|(_, best)| angle < best).unwrap_or(true) {
+                primary = Some((uid, angle));
+            }
+        }
+
+        // 4) 相机稀疏关键帧
+        let cam = quantize_cm(frame.cam_pos);
+        let need_cam_key = match last_cam {
+            None => true,
+            Some(prev) => {
+                let dx = (prev[0] - cam[0]) as f32;
+                let dy = (prev[1] - cam[1]) as f32;
+                let dz = (prev[2] - cam[2]) as f32;
+                (dx * dx + dy * dy + dz * dz).sqrt() > CAMERA_MOVE_THRESHOLD_CM
+            }
+        };
+        if need_cam_key {
+            cam_keys.push((t_ms.max(0.0).round() as u32, cam));
+            last_cam = Some(cam);
+        }
+
+        // 5) 存活集合惰性写入
+        let alive_field = if alive != last_alive {
+            last_alive = alive.clone();
+            alive
+        } else {
+            Vec::new()
+        };
+
+        out_frames.push_back(ReplayFrameTuple(
+            dt_ms,
+            quantize_angle(frame.cam_rot[0], 90.0),
+            quantize_angle(frame.cam_rot[1], 180.0),
+            primary.map(|(uid, _)| uid).unwrap_or(0),
+            alive_field,
+            moved,
+        ));
+        if out_frames.len() > MAX_REPLAY_FRAMES {
+            out_frames.pop_front();
+            truncated_window = true;
+        }
+    }
+
+    if out_frames.is_empty() {
+        return None;
+    }
+
+    // 时长必须等于 `dt_ms` 的累加值：GUI 播放头按此钳制并在帧序列上二分。
+    // 125 Hz 抽取时每帧 dt 都独立四舍五入，长局会累积误差（Air Pure 135s 曾偏 0.749s）；
+    // 未截断时用最后帧原始时间校正末帧 dt，一次消除累计误差。
+    let mut duration_ms: u32 = out_frames.iter().map(|f| f.dt_ms() as u32).sum();
+    if !truncated_window {
+        if let (Some(expected), Some(last)) = (last_record_t, out_frames.back_mut()) {
+            let expected = expected.max(0.0).round() as i64;
+            let diff = expected - duration_ms as i64;
+            if diff != 0 {
+                let adjusted = (last.0 as i64 + diff).clamp(0, u16::MAX as i64) as u16;
+                last.0 = adjusted;
+                duration_ms = out_frames.iter().map(|f| f.dt_ms() as u32).sum();
+            }
+        }
+    }
+    if duration_ms == 0 {
+        return None;
+    }
+
+    let mut events = build_combat_events(frames, &alloc, is_beam_tracking_session);
+    // 事件时间轴不得超过回放时长；超尾事件（旧版 0.749s 漂移）钳到末帧，
+    // 否则 GUI 时间轴标记会画到轨道外。
+    for e in &mut events {
+        e.t_offset_ms = e.t_offset_ms.min(duration_ms);
+    }
+
+    let cam_origin_cm = cam_keys
+        .first()
+        .map(|(_, p)| *p)
+        .unwrap_or([0, 0, 0]);
+
+    Some(SessionReplayData {
+        replay_version: REPLAY_SCHEMA_VERSION.to_string(),
+        scenario_name: scenario_name.to_string(),
+        session_start_utc_ms,
+        duration_ms,
+        base_interval_ms: DEFAULT_REPLAY_INTERVAL_MS,
+        cam_origin_cm,
+        cam_keys,
+        target_catalog: alloc.catalog,
+        frames: out_frames.into_iter().collect(),
+        events,
+        is_truncated_window: truncated_window,
+    })
+}
+
+/// 从 500 Hz 帧窗捕获离散开火 / 命中 / 击杀事件。
+///
+/// 命中判定沿用 [`detect_and_project_shots`] 的官方口径（开火后 50 ms 内命中计数增加，
+/// 且不跨过下一发开火），因此与主报告 `shot_events` 的同名统计一致。
+fn build_combat_events(
+    frames: &[WorldFrameSnapshot],
+    alloc: &UidAllocator,
+    is_beam_tracking_session: bool,
+) -> Vec<ReplayCombatEvent> {
+    let shots = if is_beam_tracking_session {
+        Vec::new()
+    } else {
+        detect_and_project_shots(frames)
+    };
+
+    let mut events: Vec<ReplayCombatEvent> = Vec::with_capacity(shots.len().min(MAX_REPLAY_EVENTS));
+    for shot in &shots {
+        let shot_bot = crate::math::projection_3d::active_bots(&frames[shot.frame_idx])
+            .iter()
+            .find(|b| b.actor_id == shot.projection.actor_id);
+        let Some(uid) = shot_bot
+            .and_then(|b| alloc.uid_of_bot(b))
+            .or_else(|| alloc.uid_of_actor(shot.projection.actor_id))
+        else {
+            continue;
+        };
+        events.push(ReplayCombatEvent {
+            t_offset_ms: shot.timestamp_ms.max(0.0).round() as u32,
+            event_kind: if shot.is_hit { 1 } else { 0 },
+            target_uid: uid,
+            plane_du_mm: plane_offset_mm(
+                shot.projection.u_norm,
+                shot.projection.target_radius_cm,
+            ),
+            plane_dv_mm: plane_offset_mm(
+                shot.projection.v_norm,
+                shot.projection.target_half_height_cm,
+            ),
+            pitch_centi_deg: quantize_angle(frames[shot.frame_idx].cam_rot[0], 90.0),
+            yaw_centi_deg: quantize_angle(frames[shot.frame_idx].cam_rot[1], 180.0),
+        });
+    }
+
+    // 击杀事件：优先合并到同一次开火（同目标、±16 ms 内），否则独立成一条金色刻度
+    for kill in detect_kills(frames, &shots) {
+        let Some(uid) = alloc
+            .uid_of_bot(&kill.dead_bot_snapshot)
+            .or_else(|| alloc.uid_of_actor(kill.actor_id))
+        else {
+            continue;
+        };
+        let t_kill = kill.timestamp_ms.max(0.0).round() as u32;
+        if let Some(existing) = events.iter_mut().rev().find(|e| {
+            e.target_uid == uid
+                && (e.t_offset_ms as i64 - t_kill as i64).abs() <= KILL_MERGE_WINDOW_MS
+        }) {
+            existing.event_kind = 2;
+            continue;
+        }
+
+        let frame = &frames[kill.frame_idx];
+        let (du_mm, dv_mm) = match project_aim_onto_bot(
+            frame.cam_pos,
+            frame.cam_rot,
+            &kill.dead_bot_snapshot,
+        ) {
+            Some(proj) => (
+                plane_offset_mm(proj.u_norm, proj.target_radius_cm),
+                plane_offset_mm(proj.v_norm, proj.target_half_height_cm),
+            ),
+            None => (0, 0),
+        };
+        events.push(ReplayCombatEvent {
+            t_offset_ms: t_kill,
+            event_kind: 2,
+            target_uid: uid,
+            plane_du_mm: du_mm,
+            plane_dv_mm: dv_mm,
+            pitch_centi_deg: quantize_angle(frame.cam_rot[0], 90.0),
+            yaw_centi_deg: quantize_angle(frame.cam_rot[1], 180.0),
+        });
+    }
+
+    events.sort_by_key(|e| e.t_offset_ms);
+    cap_events(events)
+}
+
+/// 归一化靶面偏移（`u_norm`，以该目标半径为单位）→ 毫米级整数偏移。
+#[inline]
+fn plane_offset_mm(norm: f32, scale_cm: f32) -> i16 {
+    if !norm.is_finite() || !scale_cm.is_finite() {
+        return 0;
+    }
+    (norm * scale_cm * 10.0)
+        .round()
+        .clamp(i16::MIN as f32, i16::MAX as f32) as i16
+}
+
+/// 事件数超限时按等步长抽稀非击杀事件，击杀刻度全部保留。
+fn cap_events(events: Vec<ReplayCombatEvent>) -> Vec<ReplayCombatEvent> {
+    if events.len() <= MAX_REPLAY_EVENTS {
+        return events;
+    }
+    let kill_count = events.iter().filter(|e| e.event_kind == 2).count();
+    let budget = MAX_REPLAY_EVENTS.saturating_sub(kill_count).max(1);
+    let other_count = events.len() - kill_count;
+    let stride = (other_count as f64 / budget as f64).ceil().max(1.0) as usize;
+
+    let mut kept = Vec::with_capacity(MAX_REPLAY_EVENTS);
+    let mut other_idx = 0usize;
+    for event in events {
+        if event.event_kind == 2 {
+            kept.push(event);
+            continue;
+        }
+        if other_idx % stride == 0 && kept.len() < MAX_REPLAY_EVENTS {
+            kept.push(event);
+        }
+        other_idx += 1;
+    }
+    kept.sort_by_key(|e| e.t_offset_ms);
+    kept
+}
+
+/// 把 [`SessionReplayData`] 序列化为紧凑 JSON 字符串（无缩进）。
+pub fn to_compact_json(replay: &SessionReplayData) -> Option<String> {
+    serde_json::to_string(replay).ok()
+}
+
+/// 便捷入口：构建 + 序列化，同时返回 `(JSON 字符串, 字节数)`。
+pub fn build_replay_json(
+    frames: &[WorldFrameSnapshot],
+    scenario_name: &str,
+    session_start_utc_ms: i64,
+    is_beam_tracking_session: bool,
+) -> Option<(String, usize)> {
+    build_replay_json_with_target_duration(
+        frames,
+        scenario_name,
+        session_start_utc_ms,
+        is_beam_tracking_session,
+        None,
+    )
+}
+
+/// 与 [`build_replay_json`] 相同，但可传入 `.perf` 官方时长用于**尾部补齐**：
+/// 帧窗若因开局挂载/结算轮询早停而短于官方时长（实测 −80…−192ms），
+/// 复制最后一帧并延长其 `dt_ms`，保证侧车 `duration_ms` 与官方时长严格一致（±0ms）；
+/// 补长上限 2s，避免异常 `.perf` 把时间轴拉爆。
+pub fn build_replay_json_with_target_duration(
+    frames: &[WorldFrameSnapshot],
+    scenario_name: &str,
+    session_start_utc_ms: i64,
+    is_beam_tracking_session: bool,
+    target_duration_ms: Option<u32>,
+) -> Option<(String, usize)> {
+    let mut replay = build_session_replay(
+        frames,
+        scenario_name,
+        session_start_utc_ms,
+        is_beam_tracking_session,
+    )?;
+
+    if let Some(target) = target_duration_ms.filter(|d| *d >= 500) {
+        let current: u32 = replay.frames.iter().map(|f| f.dt_ms() as u32).sum();
+        if current < target && target - current <= 2_000 {
+            if let Some(mut last) = replay.frames.last().cloned() {
+                let gap = target - current;
+                // 追加帧从「上一帧时间」走到官方终点，因此新帧 dt 就是 gap，而不是旧 dt + gap。
+                last.0 = gap.min(u16::MAX as u32) as u16;
+                replay.frames.push(last);
+                replay.duration_ms = target;
+            }
+        }
+    }
+
+    let json = to_compact_json(&replay)?;
+    Some((json.clone(), json.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::BotSnapshot;
+
+    /// 构造 60 秒的 500 Hz 合成帧窗：单靶标静止或绕轴旋转。
+    fn synth_frames(
+        seconds: f32,
+        bot_count: usize,
+        animate: bool,
+        total_shots: u32,
+    ) -> Vec<WorldFrameSnapshot> {
+        let n = (seconds * 500.0) as usize;
+        let mut frames = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 * 2.0;
+            let mut bots = [BotSnapshot::default(); 16];
+            for b in 0..bot_count {
+                let phase = i as f32 * 0.02 + b as f32 * 1.2;
+                bots[b] = BotSnapshot {
+                    actor_id: 9000 + b as u64,
+                    pos: if animate {
+                        [
+                            1200.0 + 150.0 * phase.cos(),
+                            (b as f32 * 60.0) + 120.0 * phase.sin(),
+                            90.0,
+                        ]
+                    } else {
+                        [1200.0, b as f32 * 120.0, 90.0]
+                    },
+                    vel: [0.0; 3],
+                    radius: 40.0,
+                    half_height: if b % 3 == 0 { 40.0 } else { 120.0 },
+                    collider_kind: if b % 3 == 0 { 0 } else { 1 },
+                    health: 100.0,
+                    max_health: 100.0,
+                };
+            }
+            // 均匀铺开发射计数，保证有可识别的事件
+            let fired = ((i as u64 * total_shots as u64) / n as u64) as u32;
+            let hit = fired / 2;
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: t,
+                cam_pos: [0.0, 0.0, 100.0],
+                cam_rot: [
+                    0.0,
+                    if animate {
+                        ((t * 0.3) as f32).min(179.0)
+                    } else {
+                        90.0
+                    },
+                    0.0,
+                ],
+                cam_fov: 103.0,
+                mouse_dx: 0,
+                mouse_dy: 0,
+                lmb_pressed: false,
+                shots_fired_total: fired,
+                shots_hit_total: hit,
+                damage_total: 0.0,
+                active_bots_count: bot_count as u8,
+                bots,
+            });
+        }
+        frames
+    }
+
+    #[test]
+    fn test_quantize_angle_clamps_and_rounds() {
+        assert_eq!(quantize_angle(12.345, 90.0), 1235);
+        assert_eq!(quantize_angle(-90.4, 90.0), -9000);
+        assert_eq!(quantize_angle(180.7, 180.0), 18000);
+        assert_eq!(quantize_angle(f32::NAN, 90.0), 0);
+    }
+
+    #[test]
+    fn test_infer_collider_kind_sphere_vs_capsule() {
+        assert_eq!(infer_collider_kind(40.0, 40.0), replay_collider_kind::SPHERE);
+        // 球体量化误差容差（6% 半径 = 2.4cm）
+        assert_eq!(infer_collider_kind(40.0, 42.0), replay_collider_kind::SPHERE);
+        assert_eq!(
+            infer_collider_kind(105.0, 186.5),
+            replay_collider_kind::CAPSULE
+        );
+    }
+
+    #[test]
+    fn test_build_replay_decimates_to_125hz_and_compresses_static_targets() {
+        let frames = synth_frames(20.0, 1, false, 60);
+        let replay = build_session_replay(&frames, "SmoothBot", 1_795_372_990_000, false).unwrap();
+
+        // 20s @125Hz ≈ 2500 帧（±1 帧抽取边界）
+        assert!(
+            (replay.frames.len() as i32 - 2500).abs() <= 2,
+            "125Hz 抽取帧数异常: {}",
+            replay.frames.len()
+        );
+        assert_eq!(replay.target_catalog.len(), 1);
+        assert_eq!(replay.target_catalog[0].collider_kind, replay_collider_kind::SPHERE);
+        // 静止单靶：只有首帧写入存活集合，其余沿用；且没有任何位移增量
+        assert_eq!(replay.frames[0].alive_uids().len(), 1);
+        assert!(replay.frames[1..].iter().all(|f| f.alive_uids().is_empty()));
+        assert!(replay.frames.iter().all(|f| f.moved_deltas().is_empty()));
+        // 相机静止：只留 1 个关键帧
+        assert_eq!(replay.cam_keys.len(), 1);
+        // 时长由 dt 增量累加得出，允许末尾 0–7ms 抽取截尾（对 .perf ±50ms 口径无影响）
+        assert!(
+            (replay.duration_ms as f32 - 20_000.0).abs() <= 20.0,
+            "20s 时长异常: {}",
+            replay.duration_ms
+        );
+        // 20s 体积应远低于 60s 的 280KB 预算（约 1/3）
+        let json = to_compact_json(&replay).unwrap();
+        assert!(
+            json.len() < 100 * 1024,
+            "20s 侧车体积超出预算: {:.1} KB",
+            json.len() as f64 / 1024.0
+        );
+        // 事件流非空且时间单调
+        assert!(!replay.events.is_empty());
+        assert!(replay
+            .events
+            .windows(2)
+            .all(|w| w[0].t_offset_ms <= w[1].t_offset_ms));
+    }
+
+    #[test]
+    fn test_six_static_targets_keep_size_budget() {
+        let frames = synth_frames(20.0, 6, false, 0);
+        let replay = build_session_replay(&frames, "1wall 6targets small", 1_795_372_990_000, false)
+            .unwrap();
+        assert_eq!(replay.target_catalog.len(), 6);
+        // 6 个静态靶不应产生任何帧内位移
+        assert!(replay.frames.iter().all(|f| f.moved_deltas().is_empty()));
+        let json = to_compact_json(&replay).unwrap();
+        assert!(
+            json.len() < 82 * 1024,
+            "6 靶 20s 体积超出预算: {:.1} KB",
+            json.len() as f64 / 1024.0
+        );
+    }
+
+    #[test]
+    fn test_moving_target_emits_anchor_deltas() {
+        let frames = synth_frames(10.0, 1, true, 0);
+        let replay = build_session_replay(&frames, "SmoothBot", 1_795_372_990_000, false).unwrap();
+        let moved_frames = replay
+            .frames
+            .iter()
+            .filter(|f| !f.moved_deltas().is_empty())
+            .count();
+        assert!(
+            moved_frames > replay.frames.len() / 2,
+            "移动靶应持续产生位移增量: {moved_frames}/{}",
+            replay.frames.len()
+        );
+        // 首个位移增量必须与锚点一致可重建
+        let meta = &replay.target_catalog[0];
+        let first = replay
+            .frames
+            .iter()
+            .find(|f| !f.moved_deltas().is_empty())
+            .unwrap();
+        let (uid, dx, dy, dz) = first.moved_deltas()[0];
+        assert_eq!(uid, meta.target_uid);
+        assert!(dx.abs() + dy.abs() > 0 || dz.abs() > 0);
+    }
+
+    #[test]
+    fn test_60s_replay_size_budget() {
+        // 验收口径：60 秒常规场景侧车控制在 150–280 KB
+        let moving = synth_frames(60.0, 1, true, 120);
+        let replay = build_session_replay(&moving, "SmoothBot", 1, false).unwrap();
+        let json = to_compact_json(&replay).unwrap();
+        println!(
+            "[size] 60s 移动单靶: {:.1} KB / {} 帧 / {} 事件",
+            json.len() as f64 / 1024.0,
+            replay.frames.len(),
+            replay.events.len()
+        );
+        assert!(
+            json.len() < 280 * 1024,
+            "60s 移动单靶侧车超出 280KB: {:.1} KB",
+            json.len() as f64 / 1024.0
+        );
+
+        let static_six = synth_frames(60.0, 6, false, 0);
+        let replay = build_session_replay(&static_six, "1wall 6targets small", 1, false).unwrap();
+        let json = to_compact_json(&replay).unwrap();
+        println!(
+            "[size] 60s 六静态靶: {:.1} KB / {} 帧 / {} 事件",
+            json.len() as f64 / 1024.0,
+            replay.frames.len(),
+            replay.events.len()
+        );
+        assert!(
+            json.len() < 280 * 1024,
+            "60s 六靶侧车超出 280KB: {:.1} KB",
+            json.len() as f64 / 1024.0
+        );
+    }
+
+    /// 静态多靶「击杀瞬移重生」场景：零阶保持必须只在重生帧写一次新坐标，
+    /// 而不是像旧实现那样每帧都写相对初始锚点的大位移（实机 1wall 6targets 808 KB 的根因）。
+    #[test]
+    fn test_respawned_static_targets_emit_delta_only_once() {
+        let seconds = 60.0_f32;
+        let fps = 500.0_f32;
+        let n = (seconds * fps) as usize;
+        let respawn_every = 60usize; // 120ms
+        let bot_count = 6usize;
+
+        let mut frames = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 * 2.0;
+            let mut bots = [BotSnapshot::default(); 16];
+            let cycle = i / respawn_every;
+            for b in 0..bot_count {
+                // 每 120ms 只有 1 个靶标被击杀并换位重生（6 靶轮流），更贴近 1wall 的击杀节奏；
+                // 位移 40cm < 50cm 击杀跳变阈值，避免无开火合成数据被 detect_kills 误判成 3000 个击杀。
+                let teleports = if cycle >= b {
+                    (cycle - b) / bot_count + 1
+                } else {
+                    0
+                };
+                let jitter = if i % 7 == 0 { 0.8_f32 } else { -0.6_f32 };
+                bots[b] = BotSnapshot {
+                    actor_id: 9000 + b as u64,
+                    pos: [
+                        1200.0 + jitter,
+                        120.0 * b as f32 + 40.0 * teleports as f32 + jitter,
+                        90.0 - jitter,
+                    ],
+                    vel: [0.0; 3],
+                    radius: 100.0,
+                    half_height: 100.0,
+                    collider_kind: replay_collider_kind::BOX,
+                    health: 100.0,
+                    max_health: 100.0,
+                };
+            }
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: t,
+                cam_pos: [0.0, 0.0, 100.0],
+                cam_rot: [0.0, 90.0, 0.0],
+                cam_fov: 103.0,
+                mouse_dx: 0,
+                mouse_dy: 0,
+                lmb_pressed: false,
+                shots_fired_total: 0,
+                shots_hit_total: 0,
+                damage_total: 0.0,
+                active_bots_count: bot_count as u8,
+                bots,
+            });
+        }
+
+        let replay = build_session_replay(&frames, "1wall 6targets small", 1, false).unwrap();
+        assert_eq!(replay.target_catalog.len(), 6);
+        assert!(replay
+            .target_catalog
+            .iter()
+            .all(|m| m.collider_kind == replay_collider_kind::BOX));
+
+        let moved_entries: usize = replay
+            .frames
+            .iter()
+            .map(|f| f.moved_deltas().len())
+            .sum();
+        let expected_teleports = n / respawn_every;
+        assert!(
+            moved_entries <= expected_teleports + bot_count,
+            "每个重生事件最多写 1 条增量: {moved_entries} vs {expected_teleports}"
+        );
+
+        let json = to_compact_json(&replay).unwrap();
+        assert!(
+            json.len() < 180 * 1024,
+            "60s 六靶重生侧车应 <180KB，实际 {:.1} KB（{} 条 moved）",
+            json.len() as f64 / 1024.0,
+            moved_entries
+        );
+
+        // 解码后逐帧位置必须与源帧一致（零阶保持不能丢重生后的新坐标）。
+        let seq = crate::gui::replay_math::ReplaySequence::build(&replay);
+        let mut checked = 0usize;
+        for rf in &seq.frames {
+            for &(uid, pos) in &rf.targets {
+                let actor_id = 9000 + uid as u64 - 1;
+                let Some(src_frame) = frames
+                    .iter()
+                    .find(|f| (f.timestamp_ms - rf.t_ms as f64).abs() < 0.05)
+                else {
+                    continue;
+                };
+                let Some(src_bot) = src_frame.bots[..src_frame.active_bots_count as usize]
+                    .iter()
+                    .find(|b| b.actor_id == actor_id)
+                else {
+                    continue;
+                };
+                let err = ((pos[0] - src_bot.pos[0]).powi(2)
+                    + (pos[1] - src_bot.pos[1]).powi(2)
+                    + (pos[2] - src_bot.pos[2]).powi(2))
+                .sqrt();
+                // 零阶保持死区 2cm + 整数厘米量化，最坏偏差 ≤ sqrt(3)*2.5≈4.33cm；
+                // 这里取 4.5cm 仅验证「重生换位后新坐标确实被解码」，而非逐帧毫米级复现。
+                assert!(
+                    err <= 4.5,
+                    "t={}ms uid={} 解码位置 {:?} 与源帧 {:?} 偏差 {:.2}cm",
+                    rf.t_ms,
+                    uid,
+                    pos,
+                    src_bot.pos,
+                    err
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 40_000, "应逐帧校验全部目标位置，仅检查 {checked} 条");
+    }
+
+    /// `.perf` 官方时长尾部补齐：帧窗短 80–200ms 时复制末帧并延长 dt，侧车时长必须精确等于官方值。
+    #[test]
+    fn test_target_duration_pads_short_frame_window() {
+        let frames = synth_frames(4.0, 1, false, 0);
+        let (json, _) = build_replay_json_with_target_duration(
+            &frames,
+            "PadCase",
+            1,
+            false,
+            Some(4_100),
+        )
+        .unwrap();
+        let replay: SessionReplayData = serde_json::from_str(&json).unwrap();
+        let sum: u32 = replay.frames.iter().map(|f| f.dt_ms() as u32).sum();
+        assert_eq!(replay.duration_ms, 4_100, "duration_ms 应等于官方目标");
+        assert_eq!(sum, 4_100, "dt 累加值必须与 duration_ms 一致");
+        assert!(
+            replay.frames.len() <= 520,
+            "只允许追加 1 个尾帧，实际 {} 帧",
+            replay.frames.len()
+        );
+    }
+
+    #[test]
+    fn test_hit_shot_marked_as_hit_and_camera_keys_sparse() {
+        let frames = synth_frames(5.0, 1, false, 20);
+        // 制造一次明确的击杀：第 1000 帧把靶标血量清零
+        let mut frames = frames;
+        for f in frames.iter_mut().skip(1000) {
+            f.bots[0].health = 0.0;
+        }
+        let replay = build_session_replay(&frames, "KillCase", 1, false).unwrap();
+        assert!(replay.events.iter().any(|e| e.event_kind == 2), "应识别击杀刻度");
+        assert!(replay.events.iter().any(|e| e.event_kind <= 1), "应保留射击刻度");
+    }
+
+    #[test]
+    fn test_beam_session_suppresses_per_tick_shot_events() {
+        let frames = synth_frames(5.0, 1, true, 600);
+        let replay = build_session_replay(&frames, "SmoothBot", 1, true).unwrap();
+        assert!(
+            replay.events.is_empty() || replay.events.iter().all(|e| e.event_kind == 2),
+            "光束会话不得产出逐 tick 伪射击事件"
+        );
+    }
+
+    /// 侧车 JSON 必须能被自身数据结构无损反序列化（GUI 加载路径的硬约束）。
+    #[test]
+    fn test_replay_json_roundtrip_and_dt_accumulation() {
+        let frames = synth_frames(20.0, 4, true, 40);
+        let (json, bytes) =
+            build_replay_json(&frames, "Roundtrip", 1_700_000_000_000, false).expect("应生成回放 JSON");
+        assert_eq!(bytes, json.len());
+
+        let parsed: SessionReplayData =
+            serde_json::from_str(&json).expect("侧车 JSON 必须能反序列化回 SessionReplayData");
+        assert_eq!(parsed.replay_version, REPLAY_SCHEMA_VERSION);
+        assert_eq!(parsed.scenario_name, "Roundtrip");
+        assert_eq!(parsed.base_interval_ms, DEFAULT_REPLAY_INTERVAL_MS);
+        assert_eq!(parsed.frames.len(), 2500);
+        assert_eq!(parsed.target_catalog.len(), 4);
+        assert!(!parsed.cam_keys.is_empty(), "至少要保留相机原点关键帧");
+
+        // dt 增量必须能精确累加回总时长（整数运算，无浮点漂移）
+        let mut t = 0u32;
+        for f in &parsed.frames {
+            t = t.saturating_add(f.dt_ms() as u32);
+        }
+        assert_eq!(t, parsed.duration_ms);
+        // 125 Hz 抽取后末帧可能落在 20s 前 1–2 个采样周期内，允许 ≤ 20ms 截尾误差
+        assert!(
+            (parsed.duration_ms as f32 - 20_000.0).abs() <= 20.0,
+            "20s 帧窗时长偏差过大: {} ms",
+            parsed.duration_ms
+        );
+    }
+
+    #[test]
+    fn test_uid_allocator_splits_geometry_versions() {
+        let mut alloc = UidAllocator::default();
+        let mut bot = BotSnapshot {
+            actor_id: 7,
+            radius: 40.0,
+            half_height: 40.0,
+            collider_kind: replay_collider_kind::SPHERE,
+            ..Default::default()
+        };
+        let u1 = alloc.uid_for(&bot);
+        // 同一 Actor 被复用/重生后半径变化：必须分配新 UID，不能沿用旧几何。
+        bot.radius = 85.0;
+        bot.half_height = 100.0;
+        bot.collider_kind = replay_collider_kind::CAPSULE;
+        let u2 = alloc.uid_for(&bot);
+        assert_ne!(u1, u2, "几何版本变化必须分配不同 UID");
+        assert_eq!(alloc.uid_for(&bot), u2, "相同几何应复用 UID");
+        assert_eq!(alloc.catalog.len(), 2);
+        assert_eq!(alloc.uid_of_bot(&bot), Some(u2));
+    }
+
+    #[test]
+    fn test_replay_duration_has_no_accumulated_rounding_drift() {
+        // Air Pure 实测采样约 481.7Hz，135s 长局逐帧 dt 四舍五入会把时长累积成 130s。
+        let hz = 481.695_56_f32;
+        let n = (135.0 * hz) as usize;
+        let per = 1000.0 / hz as f64;
+        let mut frames = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut bots = [BotSnapshot::default(); 16];
+            bots[0] = BotSnapshot {
+                actor_id: 42,
+                pos: [1200.0, 0.0, 90.0],
+                radius: 85.0,
+                half_height: 100.0,
+                collider_kind: replay_collider_kind::CAPSULE,
+                health: 100.0,
+                max_health: 100.0,
+                ..Default::default()
+            };
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: i as f64 * per,
+                cam_pos: [0.0, 0.0, 100.0],
+                cam_rot: [0.0, 90.0, 0.0],
+                cam_fov: 103.0,
+                active_bots_count: 1,
+                bots,
+                ..Default::default()
+            });
+        }
+        let replay = build_session_replay(&frames, "AirPureSynthetic", 1, false).unwrap();
+        let dt_sum: u32 = replay.frames.iter().map(|f| f.dt_ms() as u32).sum();
+        assert_eq!(dt_sum, replay.duration_ms);
+        let last_t = frames.last().unwrap().timestamp_ms.round() as u32;
+        assert!(
+            (replay.duration_ms as i64 - last_t as i64).abs() <= DEFAULT_REPLAY_INTERVAL_MS as i64,
+            "时长 {} 应接近末帧 {}（允许一个抽取间隔），不得累积 5s 级漂移",
+            replay.duration_ms,
+            last_t
+        );
+    }
+}

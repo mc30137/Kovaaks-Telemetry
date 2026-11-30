@@ -887,20 +887,70 @@ pub fn parse_perf_protobuf(path: &Path) -> Result<OfficialPerfSummary, String> {
     Ok(summary)
 }
 
+/// 把 `Stats.csv` 的 `HH:MM:SS.mmm` 时间转成当日秒数。
+///
+/// Stats.csv 的时间没有日期，只用于同一行表内的首杀/末杀差值，因此使用「当日秒数」
+/// 即可；跨午夜时由调用方补 86400 秒。
+fn parse_hms_to_sec_of_day(raw: &str) -> Option<f64> {
+    let mut parts = raw.trim().split(':');
+    let h: f64 = parts.next()?.trim().parse().ok()?;
+    let m: f64 = parts.next()?.trim().parse().ok()?;
+    let s: f64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() || !h.is_finite() || !m.is_finite() || !s.is_finite() {
+        return None;
+    }
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
+/// Fight Time 在不同游戏版本里可能是 `HH:MM:SS.mmm`，也可能直接是秒数
+/// （实机 Air Pure Stats.csv 为 `69.773003`）。
+fn parse_duration_seconds(raw: &str) -> Option<f64> {
+    parse_hms_to_sec_of_day(raw).or_else(|| {
+        let v: f64 = raw.trim().parse().ok()?;
+        (v.is_finite() && v >= 0.0 && v < 86_400.0).then_some(v)
+    })
+}
+
+/// 解析 `Stats.csv` 并回填官方计数与实测时长。
 fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Result<(), String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut weapon_shots = 0u32;
     let mut weapon_hits = 0u32;
     let mut in_weapon_table = false;
+    let mut in_kill_table = false;
+    let mut challenge_start_sec: Option<f64> = None;
+    let mut first_kill_sec: Option<f64> = None;
+    let mut last_kill_sec: Option<f64> = None;
+    let mut fight_time_sec: Option<f64> = None;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             in_weapon_table = false;
+            in_kill_table = false;
+            continue;
+        }
+        if line.starts_with("Kill #,") {
+            in_kill_table = true;
+            in_weapon_table = false;
             continue;
         }
         if line.starts_with("Weapon,") {
             in_weapon_table = true;
+            in_kill_table = false;
+            continue;
+        }
+        if in_kill_table {
+            // 击杀表每行：`序号,HH:MM:SS.mmm,...`；只取前两列的首末击杀时间。
+            let parts: Vec<&str> = line.split(',').collect();
+            if parts.len() >= 2 {
+                if let Some(t) = parse_hms_to_sec_of_day(parts[1]) {
+                    if first_kill_sec.is_none() {
+                        first_kill_sec = Some(t);
+                    }
+                    last_kill_sec = Some(t);
+                }
+            }
             continue;
         }
         if in_weapon_table {
@@ -941,6 +991,12 @@ fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Resu
                         }
                     }
                 }
+                "Challenge Start" => {
+                    challenge_start_sec = parse_hms_to_sec_of_day(val);
+                }
+                "Fight Time" => {
+                    fight_time_sec = parse_duration_seconds(val);
+                }
                 _ => {}
             }
         }
@@ -949,6 +1005,39 @@ fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Resu
     if summary.official_shots_fired == 0 && weapon_shots > 0 {
         summary.official_shots_fired = weapon_shots;
         summary.official_shots_hit = weapon_hits;
+    }
+
+    // Stats.csv 的实际回合时长：
+    // 1) 优先 `Challenge Start → 末次击杀`（与回放/导出帧窗同一物理回合口径）；
+    // 2) 没有击杀表时回退 `Fight Time`（至少覆盖 0 杀跟靶局）；
+    // 3) 仅在实测值可信（>5s）且与 `.perf` 偏差 >5s 时改写，避免旧格式误伤。
+    summary.csv_fight_time_sec = fight_time_sec.unwrap_or(0.0);
+    let wall_duration = match (challenge_start_sec, last_kill_sec) {
+        (Some(start), Some(last)) => {
+            let mut span = last - start;
+            if span < 0.0 {
+                // 跨午夜：末杀时间小于挑战开始时间，按次日累计。
+                span += 86_400.0;
+            }
+            if span > 0.0 {
+                Some(span)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    summary.csv_wall_duration_sec = wall_duration.unwrap_or(0.0);
+
+    let actual = wall_duration
+        .filter(|v| v.is_finite() && *v > 5.0)
+        .or(fight_time_sec.filter(|v| v.is_finite() && *v > 5.0));
+    if let Some(actual) = actual {
+        let old = summary.duration_sec;
+        if (old - actual).abs() > 5.0 {
+            summary.scenario_budget_sec = if old > actual + 5.0 { old } else { 0.0 };
+            summary.duration_sec = actual;
+        }
     }
 
     Ok(())
@@ -1322,6 +1411,53 @@ mod tests {
         let pick = pick_frames_for_perf(Some((200_000.0, stash)), ring, 98);
         assert_eq!(span_shots(&pick.frames), 98, "过期 stash 应被丢弃，使用 ring");
         assert!(pick.reason.contains("无 stash"));
+    }
+
+    #[test]
+    fn test_stats_csv_corrects_scenario_budget_to_actual_duration() {
+        assert!((parse_hms_to_sec_of_day("09:17:20.621").unwrap() - (9.0 * 3600.0 + 17.0 * 60.0 + 20.621)).abs() < 1e-6);
+        assert!(
+            (parse_duration_seconds("69.773003").unwrap() - 69.773003).abs() < 1e-6,
+            "实机 Stats.csv 的 Fight Time 是纯秒数，不能只支持 HH:MM:SS"
+        );
+        let dir = temp_dir("stats-duration");
+        let csv = dir.join("Air Pure - Challenge - 2026.11.30-09.17.20 Stats.csv");
+        std::fs::write(
+            &csv,
+            "\
+Scenario,Air Pure Easier No UFO
+Score,4000
+Kills,4
+Hit Count,4000
+Miss Count,2777
+Challenge Start,09:16:08.596
+Challenge End,09:17:20.621
+Fight Time,00:01:09.773
+
+Kill #,Timestamp,Target,Weapon,Distance,Fight Time
+1,09:16:25.075,Target 1,Default,10.0,00:00:16.479
+2,09:16:42.683,Target 2,Default,10.0,00:00:34.087
+3,09:17:02.915,Target 3,Default,10.0,00:00:54.319
+4,09:17:20.621,Target 4,Default,10.0,00:01:12.025
+",
+        )
+        .unwrap();
+        let mut summary = OfficialPerfSummary {
+            duration_sec: 1000.0,
+            ..Default::default()
+        };
+        enrich_from_stats_csv(&csv, &mut summary).unwrap();
+        assert!(
+            (summary.duration_sec - 72.025).abs() < 1e-6,
+            "实际时长应为 72.025s，得到 {}",
+            summary.duration_sec
+        );
+        assert!(
+            (summary.scenario_budget_sec - 1000.0).abs() < 1e-6,
+            "原始 .perf 预算必须留存到 scenario_budget_sec"
+        );
+        assert!((summary.csv_wall_duration_sec - 72.025).abs() < 1e-6);
+        assert!((summary.csv_fight_time_sec - 69.773).abs() < 1e-6);
     }
 
     #[test]

@@ -641,9 +641,16 @@ def _build_sce_lines(sce: Optional[Dict[str, Any]], domain: str, metrics: Dict[s
     lines: List[str] = []
     pt = sce.get("primary_target")
     if pt:
+        shape_key = str(pt.get("collider_shape") or "sphere").strip().lower()
+        shape_label = {
+            "box": "盒体 (Box)",
+            "capsule": "胶囊柱体 (Capsule)",
+            "sphere": "球体 (Sphere)",
+        }.get(shape_key, shape_key)
         tgt_s = (
             f"- 靶子物理(.sce)：{pt['character_name']} ×{pt['instances']}，"
-            f"碰撞半径 {pt['radius']:.1f}（高 {pt['height']:.1f}），"
+            f"碰撞体 {shape_label}，"
+            f"半径 {pt['radius']:.1f}（高 {pt['height']:.1f}），"
             f"移动速度 {pt['max_speed']:.0f}，血量 {pt['max_health']:g}，"
             f"重生延迟 [{pt['min_respawn_s']:g}, {pt['max_respawn_s']:g}]s"
         )
@@ -852,6 +859,16 @@ def _route3_session_dirs() -> List[str]:
         cands.append(env_dir)
     cands.append(os.path.join(BASE_DIR, "exported_sessions"))
     cands.append(os.path.join(os.path.dirname(BASE_DIR), "sessions"))
+    # 通用兜底：同级工作区中任意 `<工程>/output/sessions`（遥测应用默认输出目录），
+    # 便于 AI Coach 工作区与遥测工程并列存放时直接读取原始会话。
+    try:
+        parent = os.path.dirname(BASE_DIR)
+        for name in os.listdir(parent):
+            out_sessions = os.path.join(parent, name, "output", "sessions")
+            if os.path.isdir(out_sessions):
+                cands.append(out_sessions)
+    except OSError:
+        pass
 
     out: List[str] = []
     seen = set()
@@ -1615,6 +1632,63 @@ def _load_route3_telemetry_section_with_key(
             "落点分布/质心/径向占比均为 0.0 占位，不得解读为靶心命中；"
             "下方甩枪/反应/平滑度指标仍由真实鼠标轨迹解算，继续有效"
         )
+
+    # Task I/J 新增契约：主目标碰撞体形态、场景预算与实际时长、回放侧车
+    try:
+        kind_val = int(hm.get("primary_collider_kind"))
+    except (TypeError, ValueError):
+        kind_val = -1
+    kind_label = {0: "球体 (Sphere)", 1: "胶囊柱体 (Capsule)", 2: "盒体 (Box)"}.get(
+        kind_val, "未知 (Unknown)"
+    )
+    try:
+        aspect_val = float(hm.get("primary_target_aspect") or 0.0)
+    except (TypeError, ValueError):
+        aspect_val = 0.0
+    if aspect_val > 0.01:
+        healed_note = ""
+        if kind_val == 1 and aspect_val < 1.0:
+            healed_note = (
+                f"（旧存档未自愈，按 Task I/J 口径总半高应为 {min(1.0 + aspect_val, 5.0):.2f}；"
+                "重新导出后自动修正）"
+            )
+        lines.append(
+            f"- 主目标几何：{kind_label} · 纵横比 aspect={aspect_val:.2f}"
+            f"（半高/水平半宽，1.0 = 球体或立方体）{healed_note}"
+        )
+    else:
+        lines.append(
+            f"- 主目标几何：{kind_label} · 纵横比未采集"
+            "（旧版存档或本局无目标样本，渲染层回退 1.0）"
+        )
+
+    try:
+        budget_val = float(meta.get("scenario_budget_sec") or 0.0)
+    except (TypeError, ValueError):
+        budget_val = 0.0
+    dur_val = meta.get("duration_sec") or 0.0
+    if budget_val > 0.01:
+        lines.append(
+            f"- 场景预算与实际时长：`.perf` 场景预算 {budget_val:.1f}s · "
+            f"本局有效采集 {fmt_num(dur_val)}s（已按 Stats 实测裁掉赛前菜单，不得把预算当实际时长）"
+        )
+    else:
+        lines.append(
+            f"- 场景预算与实际时长：本局有效采集 {fmt_num(dur_val)}s"
+            "（旧存档无预算标注或预算与实测一致）"
+        )
+
+    replay_name = best_data.get("replay_file")
+    if replay_name:
+        rep_path = os.path.join(os.path.dirname(best_fp), str(replay_name))
+        if os.path.isfile(rep_path):
+            rep_kb = os.path.getsize(rep_path) / 1024.0
+            lines.append(f"- 回放侧车：`{replay_name}`（{rep_kb:.1f} KB，125Hz 2D/3D 双模）")
+        else:
+            lines.append(f"- 回放侧车：`{replay_name}`（记录存在但同目录文件缺失）")
+    else:
+        lines.append("- 回放侧车：无（离线回填 / 旧版本会话 / 采集时禁用回放）")
+
     comp_f = ic.get("opening_baseline_compensated_fired") or 0
     comp_h = ic.get("opening_baseline_compensated_hit") or 0
     comp_note = f"（含开局盲窗基线补偿 +{comp_f}/+{comp_h}）" if (comp_f > 0 or comp_h > 0) else ""
@@ -1651,6 +1725,59 @@ def _load_route3_telemetry_section_with_key(
             lines.append(
                 f"- 跟靶同步动力学：速度匹配增益(Gain)={fmt_num(tr.get('velocity_gain_mean'))} · 变向反应延迟={fmt_num(tr.get('reversal_reaction_latency_ms_avg'))}ms · 稳态误差RMSE={fmt_num(tr.get('steady_state_rmse_deg'))}° · 在靶时长占比={fmt_num(tr.get('time_on_target_pct'))}%"
             )
+    # Task I/J 新增契约：跟枪八方向最弱扇区与 2D 靶面停留密度峰值格
+    dir8 = tr.get("directional_8way") if isinstance(tr.get("directional_8way"), dict) else {}
+    valid_sectors = [
+        (name, stat)
+        for name, stat in dir8.items()
+        if isinstance(stat, dict) and (stat.get("sample_frames") or 0) >= 20
+    ]
+    if tr.get("applicable") and valid_sectors:
+        weakest = min(
+            valid_sectors, key=lambda kv: kv[1].get("time_on_target_pct", 100.0)
+        )
+        strongest = max(
+            valid_sectors, key=lambda kv: kv[1].get("time_on_target_pct", 0.0)
+        )
+
+        def _gain_text(stat: Dict[str, Any]) -> str:
+            try:
+                gain = float(stat.get("velocity_gain_mean") or 0.0)
+            except (TypeError, ValueError):
+                gain = 0.0
+            return f"{gain:.2f}x" if gain > 0.0 else "—"
+
+        lines.append(
+            f"- 跟枪八方向扇区：最弱 {weakest[0]}（在靶 {fmt_num(weakest[1].get('time_on_target_pct'))}% · "
+            f"Gain {_gain_text(weakest[1])} · RMSE {fmt_num(weakest[1].get('rmse_deg'))}°） / "
+            f"最强 {strongest[0]}（在靶 {fmt_num(strongest[1].get('time_on_target_pct'))}% · "
+            f"Gain {_gain_text(strongest[1])}）"
+        )
+
+    grid = hm.get("tracking_density_grid") if isinstance(hm.get("tracking_density_grid"), dict) else {}
+    cells = grid.get("cells") if isinstance(grid.get("cells"), list) else []
+    if cells:
+        grid_size = int(grid.get("grid_size") or 0)
+        extent_r = float(grid.get("extent_r") or 0.0)
+        if grid_size > 0 and len(cells) >= grid_size * grid_size and extent_r > 0.0:
+            peak_idx = max(
+                range(grid_size * grid_size), key=lambda i: int(cells[i] or 0)
+            )
+            row, col = divmod(peak_idx, grid_size)
+            peak_u = (col + 0.5) / grid_size * 2.0 * extent_r - extent_r
+            peak_v = extent_r - (row + 0.5) / grid_size * 2.0 * extent_r
+            total_cells = sum(int(v or 0) for v in cells)
+            share = (
+                100.0 * float(cells[peak_idx] or 0) / total_cells if total_cells > 0 else 0.0
+            )
+            in_bounds = int(grid.get("in_bounds_samples") or 0)
+            total_samples = int(grid.get("total_samples") or 0)
+            lines.append(
+                f"- 靶面停留密度（{grid_size}×{grid_size} 网格，±{extent_r:.1f}R）：峰值格 "
+                f"(u≈{peak_u:+.2f}R, v≈{peak_v:+.2f}R) 占 {share:.1f}% · "
+                f"在靶样本 {in_bounds}/{total_samples}"
+            )
+
     if segs:
         seg_parts = [
             f"{s.get('window_sec')}s(准度{fmt_num(s.get('acc_pct'))}%/TTK {fmt_num(s.get('avg_ttk_ms'))}ms/LDLJ {fmt_num(s.get('ldlj'))})"

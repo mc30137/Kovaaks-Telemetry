@@ -36,6 +36,30 @@ def _si(v: Any, default: int = 0) -> int:
         return default
 
 
+def _normalize_bb_shape(raw: Any, radius: float, height: float) -> str:
+    """Normalize KovaaK's `MainBBType` into canonical lowercase shape.
+
+    Returns one of ``"sphere"`` / ``"capsule"`` / ``"box"``.  The editor writes
+    `Spherical` / `Cylindrical` / `Cuboid` (older .sce may use `Sphere` /
+    `Capsule` / `Box`); unknown values fall back to the radius/height relation,
+    matching the telemetry sampler's contract:
+    `|half_height - radius| <= max(1.5cm, 6% radius)` means sphere, otherwise capsule.
+    """
+    token = str(raw or "").strip().lower()
+    if token:
+        # Spheroid（KovaaK's 的球体/椭球体枚举）也包含 "spher"，必须归入 sphere，
+        # 不能落入 H/R 尺寸兜底被误判为 capsule。
+        if "spher" in token or "ball" in token:
+            return "sphere"
+        if "cyl" in token or "cap" in token:
+            return "capsule"
+        if "cube" in token or "box" in token or "cuboid" in token:
+            return "box"
+    r = max(0.5, float(radius or 0.0))
+    h = max(0.5, float(height or 0.0) * 0.5)
+    return "sphere" if abs(h - r) <= max(1.5, r * 0.06) else "capsule"
+
+
 def index_sce_files(refresh: bool = False) -> Dict[str, str]:
     """Index all .sce scenario files on disk by lowercase scenario name."""
     global _SCE_INDEX
@@ -156,12 +180,19 @@ def parse_sce_file(
         dist_maxs = [_sf(d.get("MaxTargetDistance")) for d in dodges if _sf(d.get("MaxTargetDistance")) > 0]
         jump_freqs = [_sf(d.get("JumpFrequency")) for d in dodges if _sf(d.get("JumpFrequency")) > 0]
 
+        radius = _sf(cprof.get("MainBBRadius"))
+        height = _sf(cprof.get("MainBBHeight"))
+        raw_bb_type = cprof.get("MainBBType") or cprof.get("ProjBBType") or ""
+
         targets.append({
             "bot_name": bot_name,
             "character_name": char_name,
             "instances": count,
-            "radius": _sf(cprof.get("MainBBRadius")),
-            "height": _sf(cprof.get("MainBBHeight")),
+            "radius": radius,
+            "height": height,
+            # 统一为 sphere / capsule / box 三态，供 AI Coach 简报与回放诊断直接消费
+            "collider_shape": _normalize_bb_shape(raw_bb_type, radius, height),
+            "raw_bb_type": str(raw_bb_type).strip() or "Default",
             "max_speed": _sf(cprof.get("MaxSpeed")),
             "max_health": _sf(cprof.get("MaxHealth"), 1.0),
             "health_regen": _sf(cprof.get("HealthRegenPerSec")),

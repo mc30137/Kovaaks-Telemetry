@@ -51,9 +51,10 @@
 
 ## 2. 跨对话记忆与复盘协议（每次分析必执行）
 
-1. **分析前（读取记忆与待分析对局）**：
-   - 先读取 `memory/player_profile.md` 与 `memory/coaching_log.md`（最近 3–5 条），核对上次布置的「下次练什么」任务、目标指标与禁忌。
-   - 检查 `exported_sessions/manifest.json` 与 `state/coach_state.json`：找出存在于 `exported`（或 `exported_sessions/`）中但尚未写入 `state/coach_state.json -> analyzed` 的 `session_key`。
+1. **分析前（按需检索记忆与待分析对局，禁止全量通读）**：
+   - **按需切片读日志**：仅读取 `memory/coaching_log.md` **末尾最后 40–50 行（最近 3–5 条记录）**，核对上次布置的「下次任务、目标指标与禁忌」；若该文件超过 30 条，先将旧条目归档至 `memory/archive/`。
+   - **按需查基线**：读取 `memory/player_profile.md` 的硬件灵敏度区块、末尾长期特征及**本轮涉及场景的基线表行**。
+   - **差集定位新对局**：比对 `exported_sessions/manifest.json` 与 `state/coach_state.json -> analyzed`，仅加载尚未分析的 `session_key`（或直接运行 `py ac_brief.py --exported` 提取摘要），严禁遍历读取 `exported_sessions/` 下已分析过的历史 JSON。
 2. **分析时（获取确定性证据）**：
    - **优先分析已导出的 Route 3 遥测局**：
      - 直接读取 `exported_sessions/` 下未分析的 `.json` 文件（结合 `DATA_SCHEMA.md` 解释 3D 质心、五环/四象限、跟靶八方向、点击前 12ms 牵拉与 8–25Hz 震颤）；

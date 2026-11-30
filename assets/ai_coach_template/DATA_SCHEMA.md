@@ -2,17 +2,22 @@
 
 每份导出至 `exported_sessions/` 的 `.json` 文件均对应一次完整对局的 500Hz UE4 内存采样 + 1000Hz RawInput + KovaaK's `.perf` 官方对账报告（归一化半径 `R = 1.0` 代表目标碰撞半径）。
 
+> 字段契约覆盖 Task G（2D/3D 双模回放侧车）、Task I（碰撞体三态贯穿与回放瘦身）、Task J（回合生命周期 + 混合靶形态 + 稳健热力图）。旧版 JSON 缺失的新字段一律走 `#[serde(default)]`，读取端按本文「兼容与回退口径」降级，不得当作真实测量值。
+
 ## 1. 顶层结构概览
 
 - `schema_version`: 数据协议版本号。
 - `session_meta`: 对局元信息：
-  - `scenario_name` / `scenario_hash` / `timestamp_utc` / `duration_sec` / `fov_horizontal`
+  - `scenario_name` / `scenario_hash` / `timestamp_utc` / `fov_horizontal`
+  - `duration_sec`：本局**有效采集时长**（已按 `.perf` 同目录 `Stats.csv` 实测裁掉赛前菜单；1000s 场景预算不等于本局实际时长）。
+  - `scenario_budget_sec`：`.perf` 原始场景预算（秒）。仅当与 Stats 实测时长偏差 > 5s 时非 `0.0`，用于区分「场景设定 1000s」与「本局实际只打 72s」；**不得把预算当实际时长**。
   - `sampling_rate_hz`（内存采样率，通常约 500Hz）、`raw_input_rate_hz`（鼠标原始输入率）
   - `integrity_check`: `{ perf_file_matched, official_shots_fired, telemetry_shots_fired, official_shots_hit, telemetry_shots_hit, official_score, opening_baseline_compensated_fired, opening_baseline_compensated_hit }`
-  - `sensitivity`（可选，纯客观物理测量参数）：`{ dpi, horizontal_sens, sens_scale, cm_per_360, source }`（仅记录硬件/游戏换算参数，**不包含**任何应用内评分、评级或调参建议）
+  - `sensitivity`（可选，纯客观物理测量参数）：`{ dpi, horizontal_sens, sens_scale, cm_per_360, source, empirical_cm_per_360, empirical_yaw_r2, accel_suspected, mid_run_changed }` —— `empirical_cm_per_360` 为 1000Hz RawInput ΔX 与 500Hz ΔYaw 实测回归反推值（`0` = 样本不足），`empirical_yaw_r2` 为回归 R²，`accel_suspected` 为疑似鼠标加速/非线性（样本充分且 R² < 0.94），`mid_run_changed` 为局中改敏（灵敏度分桶时应剔除此局）。仅记录硬件/游戏换算参数，**不包含**任何应用内评分、评级或调参建议
 - `overall_summary`: `{ accuracy_pct, kills_total, avg_ttk_ms, median_ttk_ms, p90_ttk_ms }`
   - 注意：`kills_total == 0` 时 `avg_ttk_ms` 等均为 `0.0`（表示无击杀样本）。
 - `is_beam_tracking_session`: 布尔值。为 `true` 时表示连续光束武器跟靶（已抑制逐 tick 伪甩枪事件，`shot_events` 为空）。
+- `replay_file`（可选，Task G）：本局回放侧车文件名（相对主报告同目录，如 `SmoothBot_1795372990.replay.json`）；缺失表示该局没有回放数据（离线回填、旧版本会话或采集时回放被禁用）。
 
 > **数据纯净性声明**：导出至 `exported_sessions/` 的遥测 JSON 与 `manifest.json` **严格不包含任何应用内主观评分（如能力总分、评级、手部紧张度评分或教练总结）**，确保本地 AI Agent 独立基于客观 3D 与运动学测量值进行诊断。
 
@@ -25,26 +30,54 @@
 - `spread_std`: `{ u_std, v_std }`（1σ 标准差）。
 - `quadrant_distribution_pct`: `top_right`、`top_left`、`bottom_left`、`bottom_right` 占比（%）。
 - `radial_zone_pct`: 五环占比（靶心 `0~0.33R`、内环 `0.33~0.66R`、边缘 `0.66~1.0R`、近距脱靶 `1.0~1.5R`、远距脱靶 `>1.5R`）。
-- `miss_direction_rose_deg`: 8 方向脱靶玫瑰图百分比。
-- `tracking_density_grid`（可选）: 连续跟靶/光束转火的 `24 × 24` 靶面停留密度矩阵（`extent_r = 2.5`，记录每格帧数）。
+- `miss_direction_rose_deg`: 8 方向脱靶玫瑰图百分比（`E_0` / `NE_45` / `N_90` / `NW_135` / `W_180` / `SW_225` / `S_270` / `SE_315`）。
+- `primary_collider_kind`（Task I，旧 JSON 缺省 `0`）：本局主目标碰撞体形态，`0 = Sphere`、`1 = Capsule`、`2 = Box`。混合靶场景按「与视线夹角最小的主目标」逐帧投票取众数，不得取全场首个 Bot。
+- `primary_target_aspect`（Task I，旧 JSON 缺省 `0.0`）：主目标垂直半高与水平半宽之比 `half_height / radius`。
+  - 球体 / 立方体恒为 `1.0`；胶囊柱体由 `1.0 + (半高偏移 / R)` 表达，必须 `>= 1.0`。
+  - 读取端回退：`<= 0.01` 视为未采集；`kind == 1 && aspect < 1.0` 为旧存档未自愈，渲染/UI 按 `min(1.0 + aspect, 5.0)` 修正。
+- `tracking_density_grid`（可选，Task I/J）: 连续跟靶/光束转火的 2D 靶面停留密度矩阵：
+  - `grid_size`: 网格边长（默认 `24`，即 `24 × 24 = 576` 格）。
+  - `extent_r`: 网格覆盖半宽（归一化靶半径倍率，默认 `2.5`，即 `u, v ∈ [-2.5, +2.5]`）。
+  - `total_samples`: 纳入统计的总有效采样帧/事件数。
+  - `in_bounds_samples`: 落入 `[-extent_r, +extent_r]^2` 的有效样本数（等于 `cells` 求和）。
+  - `cells`: 行优先计数数组（长度 `grid_size * grid_size`）。`row = 0` 对应顶部 `+extent_r`，`row = grid_size - 1` 对应底部 `-extent_r`；`col = 0` 对应左侧 `-extent_r`，`col = grid_size - 1` 对应右侧 `+extent_r`。每格中心 `u = (col + 0.5) / grid_size * 2 * extent_r - extent_r`，`v = extent_r - (row + 0.5) / grid_size * 2 * extent_r`。
+  - 无逐发事件的光束转火会话（`tracking_analysis.applicable == false`）仍可由批采样射线生成该网格。
 
-## 3. 甩枪与反应漏斗（点击 / 动态点射 / 离散转火）
+## 3. 逐发明细 `shot_events`
+
+点击 / 动态点射 / 离散转火会话的逐发记录（连续光束会话为空数组）：
+
+| 字段 | 含义 |
+| :--- | :--- |
+| `shot_id` | 发序（从 1 开始） |
+| `t_ms` | 开火时刻（相对本局首帧，毫秒） |
+| `is_hit` | 是否命中（按 `primary_collider_kind` 对应的形状范数判定） |
+| `u_norm` / `v_norm` / `r_norm` | 视图切平面归一化落点与形状归一化半径（单位 `R`） |
+| `target_dist_cm` / `target_radius_cm` | 开火瞬间目标距离与碰撞半径（厘米） |
+| `flick_angle_deg` | 本次甩枪角（°） |
+| `direction_sector` | 甩枪方向扇区（`E/NE/N/NW/W/SW/S/SE`） |
+| `ttfm_ms` / `primary_flick_ms` / `micro_corr_ms` / `trigger_delay_ms` | 四段式反应漏斗拆分（ms） |
+| `landing_type` / `landing_ratio` | 首次着陆分类（`ON_TARGET` / `OVERSHOOT` / `UNDERSHOOT`）与着陆比 |
+| `path_eff` | 路径直度 |
+| `pre_click_drift_norm` | 点击前 12ms 手部牵拉偏移（单位 `R`） |
+
+## 4. 甩枪与反应漏斗（点击 / 动态点射 / 离散转火）
 
 - `flick_kinetics`: `{ total_flicks_analyzed, avg_flick_angle_deg, avg_peak_angular_velocity_deg_s, initial_landing_classification_pct: { on_target_initial, overshoot, undershoot }, avg_overshoot_magnitude_deg, avg_undershoot_magnitude_deg, avg_micro_correction_duration_ms }`
 - `reaction_time_funnel_ms`: 四段耗时均值（`ttfm_visual_confirmation_avg`、`primary_flick_transit_avg`、`micro_correction_avg`、`trigger_confirmation_delay_avg`、`total_ttfs_avg`）。
 - `directional_anisotropy_8way`: `E / NE / N / NW / W / SW / S / SE` 8 个拉枪方向的 `{ count, acc_pct, overshoot_pct, undershoot_pct, avg_peak_vel, path_eff }`。
 - `target_switching`: `{ avg_path_efficiency_ratio, avg_overkill_stop_delay_ms, nearest_neighbor_selection_optimality_pct }`。
 
-## 4. 跟靶动力学 `tracking_analysis`（跟枪场景重点）
+## 5. 跟靶动力学 `tracking_analysis`（跟枪场景重点）
 
 - `applicable`: 是否触发连续跟靶同步分析。
 - `velocity_gain_mean` & `velocity_gain_p25_p75`: 速度增益（`1.0` 为完全同步，`<1.0` 偏滞后，`>1.0` 偏超前）。
 - `reversal_reaction_latency_ms_avg`: 目标变向折返的平均反应延迟（ms）。
 - `steady_state_rmse_deg`: 稳态角误差 RMSE（°）。
 - `time_on_target_pct`: 在靶率（%）。
-- `directional_8way`（可选）: 按目标瞬时屏幕运动方向切分的 8 方向统计 `{ sample_frames, duration_sec, time_on_target_pct, velocity_gain_mean, rmse_deg, avg_target_speed_deg_s, lag_pct, lead_pct }`。
+- `directional_8way`（可选）: 按目标瞬时屏幕运动方向切分的 8 方向统计 `{ sample_frames, duration_sec, time_on_target_pct, velocity_gain_mean, rmse_deg, avg_target_speed_deg_s, lag_pct, lead_pct }`；读取端过滤 `sample_frames < 20` 的扇区后再比较强弱。
 
-## 5. 平滑度、震颤与局内疲劳
+## 6. 平滑度、震颤与局内疲劳
 
 - `smoothness_and_mechanics`:
   - `log_dimensionless_jerk_avg` (`LDLJ`，越接近 `0` 越平滑)
@@ -52,3 +85,24 @@
   - `high_freq_tremor_8_25hz_power_ratio`（8–25Hz 生理震颤功率比，`> 0.18` 为紧绷预警）
   - `click_disturbance`: 点击前 12ms 肌肉牵拉漂移 `{ avg_pre_click_12ms_drift_norm, click_tension_induced_misses_count, dominant_pull_direction }`
 - `intra_run_fatigue_segments`: 局内分时间段（如 `0-20s`, `20-40s`, `40-60s`）的命中率、TTK、LDLJ、TTFM 走势。
+
+## 7. 回放侧车 `<session_stem>.replay.json`（Task G）
+
+与主报告同目录、由 `replay_file` 指向的 125Hz 2D/3D 双模侧车，独立版本号 `replay_version = "1.0.0"`：
+
+- `scenario_name`：场景名（与主报告一致）。
+- `session_start_utc_ms`：本局起始墙钟时间（Unix epoch 毫秒），用于与主报告对时。
+- `duration_ms`：回放覆盖时长（毫秒，等于帧序列 `dt_ms` 累加值，已与 `.perf` 官方时长对齐）。
+- `base_interval_ms`：基础采样间隔（默认 `8`，对应 125Hz）。
+- `cam_origin_cm` / `cam_keys`: 相机世界坐标锚点（cm）与变化关键帧 `(t_offset_ms, [x, y, z])`；仅位移超过 2cm 时追加。
+- `target_catalog`: 目标几何字典 `{ target_uid, collider_kind, radius_cm, half_height_cm }`，每局每几何版本仅存一条。
+- `frames`: 帧体元组数组（量化定点 + 锚点增量 + 零阶保持），帧内只存相对位移。
+- `events`: 离散射击/击杀事件流（精确到 500Hz 原始帧时间戳）。
+- `is_truncated_window`: 超长局（> `MAX_REPLAY_FRAMES`）降级标记；为 `true` 时 GUI 只展示最近一段。
+
+## 8. 兼容与回退口径（Task I/J 验收基线）
+
+1. 旧 JSON 缺 `scenario_budget_sec` → 反序列化为 `0.0`，简报按「本局有效采集 `duration_sec`」展示，不推断预算。
+2. 旧 JSON 缺 `primary_collider_kind` / `primary_target_aspect` → `0 / 0.0`；解算层在 `needs_geometry_fill` 时先用帧切片回溯，无法回溯且 `kind == 1 && aspect < 1.0` 时原地自愈为 `1.0 + aspect`。
+3. 旧 JSON 缺 `tracking_density_grid` → `None`；UI 不绘制密度层，不补零造图。
+4. 旧 JSON 缺 `replay_file` → 回放 Tab 显示「无回放数据」，不得回退到其他会话的侧车。

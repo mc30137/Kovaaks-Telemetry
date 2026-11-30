@@ -461,7 +461,7 @@ pub fn fit_sensitivity_curve(
 // ============================================================================
 
 /// 轻量缓存：单局提取后的灵敏度实验特征（避免每帧重读 JSON；兼容无 sensitivity 元数据的历史 3D 对局）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct CachedSensRun {
     epoch_ms: u64,
     scenario_name: String,
@@ -488,6 +488,10 @@ struct CachedSensRun {
     empirical_r2: f64,
     accel_suspected: bool,
     mid_run_changed: bool,
+    /// 八方向扇区累计样本数（顺序 `E, NE, N, NW, W, SW, S, SE`）
+    octant_counts: [u32; 8],
+    /// 八方向扇区累计命中数（`count * acc_pct / 100`），用于跨局加权汇总 weakest octant
+    octant_hits: [f32; 8],
 }
 
 fn median_f64(vals: &mut [f64]) -> f64 {
@@ -574,6 +578,21 @@ fn extract_sens_run_from_report(
     };
 
     let landing = &report.flick_kinetics.initial_landing_classification_pct;
+
+    // 八方向扇区命中率样本（顺序 E, NE, N, NW, W, SW, S, SE），仅用于客观包的「薄弱象限」上下文
+    let mut octant_counts = [0u32; 8];
+    let mut octant_hits = [0f32; 8];
+    {
+        let da = &report.directional_anisotropy_8way;
+        let sectors = [&da.e, &da.ne, &da.n, &da.nw, &da.w, &da.sw, &da.s, &da.se];
+        for (i, sec) in sectors.iter().enumerate() {
+            if sec.count > 0 {
+                octant_counts[i] = sec.count;
+                octant_hits[i] = sec.count as f32 * (sec.acc_pct.clamp(0.0, 100.0) / 100.0);
+            }
+        }
+    }
+
     Some(CachedSensRun {
         epoch_ms: entry.epoch_ms,
         scenario_name: report.session_meta.scenario_name.clone(),
@@ -604,6 +623,8 @@ fn extract_sens_run_from_report(
         empirical_r2,
         accel_suspected,
         mid_run_changed,
+        octant_counts,
+        octant_hits,
     })
 }
 
@@ -727,6 +748,67 @@ fn cluster_runs_into_buckets(runs: &[&CachedSensRun]) -> Vec<SensBucketMetrics> 
 // ============================================================================
 // 静默历史灵敏度自动评估引擎（仅 Layer 1 应用内展示，绝不写入 AI 导出包）
 // ============================================================================
+
+/// 汇总全部有效对局的方向扇区命中率，输出八方向极坐标「最弱象限」的一句话客观摘要。
+///
+/// 仅统计样本量 >= max(5 发, 总样本 2.5%) 的扇区，避免极小样本噪声误导 AI 裁判；
+/// 返回空字符串表示八方向样本不足（调用方应回退为「样本不足」说明）。
+fn summarize_weakest_octant(runs: &[&CachedSensRun]) -> String {
+    /// 与 [`crate::types::DirectionalAnisotropy8Way`] 字段顺序一致
+    const LABELS: [(&str, &str); 8] = [
+        ("E", "正右/东"),
+        ("NE", "右上/东北"),
+        ("N", "正上/北"),
+        ("NW", "左上/西北"),
+        ("W", "正左/西"),
+        ("SW", "左下/西南"),
+        ("S", "正下/南"),
+        ("SE", "右下/东南"),
+    ];
+
+    let mut counts = [0u64; 8];
+    let mut hits = [0f64; 8];
+    for run in runs {
+        for i in 0..8 {
+            counts[i] += run.octant_counts[i] as u64;
+            hits[i] += run.octant_hits[i] as f64;
+        }
+    }
+    let total: u64 = counts.iter().sum();
+    if total < 30 {
+        return String::new();
+    }
+    let min_samples = (total / 40).max(5);
+
+    let mut weakest_idx: Option<usize> = None;
+    let mut weakest_acc = f64::INFINITY;
+    let mut weakest_samples = 0u64;
+    for i in 0..8 {
+        if counts[i] < min_samples {
+            continue;
+        }
+        let acc = hits[i] / counts[i] as f64 * 100.0;
+        if acc < weakest_acc {
+            weakest_acc = acc;
+            weakest_idx = Some(i);
+            weakest_samples = counts[i];
+        }
+    }
+
+    let Some(idx) = weakest_idx else {
+        return String::new();
+    };
+    let (letter, dir_zh) = LABELS[idx];
+    format!(
+        "`{}` 扇区（{}）命中率 `{:.1}%`（样本 {} 发，占八方向发展 {} 发中的 {:.1}%）为最弱象限",
+        letter,
+        dir_zh,
+        weakest_acc,
+        weakest_samples,
+        total,
+        weakest_samples as f64 / total as f64 * 100.0
+    )
+}
 
 /// 静默自动评估的当前灵敏度状态等级
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1067,6 +1149,12 @@ pub struct HardwareContextExport {
     pub mouse_model: String,
     pub mousepad: String,
     pub scenario_scope: String,
+    /// 当前游戏内水平灵敏度数值（`0` 表示未检测到，改用 `current_cm_per_360` 作为基准说明）
+    pub current_in_game_sens: f64,
+    /// 当前物理基准灵敏度（cm/360°）
+    pub current_cm_per_360: f64,
+    /// 八方向极坐标最弱象限客观摘要（空字符串表示样本不足）
+    pub weakest_octant_summary: String,
 }
 
 /// 生成供外部 AI 教练 / 网页端大模型独立裁决的**纯客观**灵敏度诊断数据包（Markdown）。
@@ -1093,6 +1181,17 @@ pub fn build_objective_ai_sensitivity_packet(
         "- **灵敏度换算比例**: {} | **鼠标 DPI**: {}\n",
         hw.sens_scale_name, hw.dpi
     ));
+    if hw.current_in_game_sens > 0.0 {
+        md.push_str(&format!(
+            "- **当前基准灵敏度**: `{:.4}`（`{}` @ `{}` DPI）→ 物理 **`{:.2} cm/360°`**\n",
+            hw.current_in_game_sens, hw.sens_scale_name, hw.dpi, hw.current_cm_per_360
+        ));
+    } else if hw.current_cm_per_360 > 1.0 {
+        md.push_str(&format!(
+            "- **当前基准灵敏度**: 未检测到游戏内数值，按物理基准 **`{:.2} cm/360°`** 记录\n",
+            hw.current_cm_per_360
+        ));
+    }
     md.push_str(&format!(
         "- **惯用握法**: {} | **鼠标型号**: {} | **鼠标垫**: {}\n",
         if hw.grip_style.trim().is_empty() { "未填写" } else { hw.grip_style.trim() },
@@ -1100,6 +1199,14 @@ pub fn build_objective_ai_sensitivity_packet(
         if hw.mousepad.trim().is_empty() { "未填写" } else { hw.mousepad.trim() }
     ));
     md.push_str(&format!("- **场景聚合范围**: {}\n", hw.scenario_scope));
+    md.push_str(&format!(
+        "- **八方向极坐标薄弱象限**: {}\n",
+        if hw.weakest_octant_summary.trim().is_empty() {
+            "样本不足（八方向扇区有效样本 < 30 发）".to_string()
+        } else {
+            hw.weakest_octant_summary.trim().to_string()
+        }
+    ));
     md.push_str(&format!(
         "- **有效物理灵敏度档位数**: {} 档（同档位 >= 2 局时已自动剔除首局冷启动热身）\n\n",
         buckets.len()
@@ -1184,10 +1291,12 @@ pub fn build_objective_ai_sensitivity_packet(
         md.push('\n');
     }
 
-    md.push_str("## 4. 请 AI 教练执行的独立审计任务（分析指令）\n");
-    md.push_str("1. **排除假性灵敏度问题**：首先核查 8-25Hz 高频震颤、点击前 12ms 牵拉漂移、实测 Yaw R² 与手腕/手臂角度断层——判断问题究竟源于“物理 cm/360° 不合适”，还是源于握鼠过紧、鼠标垫阻力不均、或手臂/手腕衔接习惯。\n");
-    md.push_str("2. **多目标权衡与甜点区间**：结合玩家目标游戏类型、握法与鼠标垫特性，对比各档位的过冲/欠冲拐点、微调耗时、跟枪速度增益与局内疲劳衰减，独立给出你判断的物理 `cm/360°` 区间（以及换算到目标游戏比例的参考值）。\n");
-    md.push_str("3. **下一轮受控微调实验设计**：若当前样本档位 < 3 档或覆盖范围未跨过明显拐点，请明确指出下一步最值得测试的 1~2 个物理 `cm/360°` 档位与建议验证场景，以及如何避免肌肉记忆干扰。\n");
+    md.push_str("## 4. 请 AI 教练执行的独立审计任务（五条强制因果排查）\n");
+    md.push_str("1. **因果剥离（改灵敏度 vs 改发力技术）**：对比各档位过冲/欠冲与分角度段增益。若 `<18°` 手腕桶接近 `1.00x`，仅在 `>18°` 手臂桶出现 `<0.90x` 欠冲或明显过冲，请判定为「手腕→手臂支点切换断层」而非全局灵敏度错误，不要直接建议大幅改敏破坏微调。\n");
+    md.push_str("2. **肌张力与高频失控守门**：观察提敏（`cm/360°` 变小）后 `8–25Hz 震颤`、`点击前 12ms 牵拉` 与「局内疲劳ΔAcc」是否出现非线性陡增。若有，即使该档得分略好，也应判定为高敏肌张力代偿失控并予以否决。\n");
+    md.push_str("3. **折返延迟与跟靶增益解耦**：若 `跟枪 Gain` 处于 `0.97–1.03x` 但 `稳态 RMSE` 偏高且 `折返延迟 > 220ms`，请判定为视觉确认变向滞后，禁止以提敏作为解决方案。\n");
+    md.push_str("4. **支点断层与尾段疲劳复核**：结合八方向薄弱象限摘要与手腕/手臂增益差值，判断是否存在握姿、鼠标垫阻力或支点衔接问题；若尾段疲劳劣化明显，先给动作层面修正再谈数值调整。\n");
+    md.push_str("5. **最终定量处方**：给出针对玩家目标游戏的物理 `cm/360°` 推荐区间，并换算为该游戏内数值 @ 指定 DPI；若存在大小角度撕裂，明确说明是否保留较高练枪敏用于发力突破，或是否值得引入轻度动态加速曲线。\n");
     md
 }
 
@@ -1364,6 +1473,7 @@ pub(crate) fn render_sens_lab_page(
     );
     let buckets = cluster_runs_into_buckets(&all_valid_runs);
     let verdict = fit_sensitivity_curve(&buckets, state.profile);
+    let weakest_octant = summarize_weakest_octant(&all_valid_runs);
     let ladder = generate_guided_ladder(base_cm, state.scale, dpi_val as f64);
 
     egui::CentralPanel::default()
@@ -1415,6 +1525,15 @@ pub(crate) fn render_sens_lab_page(
                                 } else {
                                     state.scenario_filter.clone()
                                 },
+                                current_in_game_sens: current_sens
+                                    .map(|s| s.horizontal_sens as f64)
+                                    .filter(|v| *v > 0.0)
+                                    .unwrap_or(0.0),
+                                current_cm_per_360: current_sens
+                                    .map(|s| s.cm_per_360 as f64)
+                                    .filter(|c| *c > 1.0)
+                                    .unwrap_or(base_cm),
+                                weakest_octant_summary: weakest_octant.clone(),
                             };
 
                             // 导出客观包到磁盘并定位文件（给网页端 AI / 本地 Agent）
@@ -2854,6 +2973,10 @@ mod tests {
             mouse_model: "GPX2".to_string(),
             mousepad: "Artisan Zero Soft".to_string(),
             scenario_scope: "1wall 6targets small".to_string(),
+            current_in_game_sens: 1.24,
+            current_cm_per_360: 29.51,
+            weakest_octant_summary:
+                "`E` 扇区（正右/东）命中率 `42.1%`（样本 120 发）为最弱象限".to_string(),
         };
         let buckets = vec![
             mk_bucket(28.0, 32.0, 10.0, 105.0, 0.085, 1.14),
@@ -2868,6 +2991,12 @@ mod tests {
         assert!(md.contains("34.00"));
         assert!(md.contains("42.00"));
         assert!(md.contains("Strinova"));
+
+        // 客观上下文补全：当前基准灵敏度、八方向薄弱象限与五条强制排查指令
+        assert!(md.contains("当前基准灵敏度"), "缺少当前基准灵敏度上下文");
+        assert!(md.contains("八方向极坐标薄弱象限"), "缺少八方向薄弱象限上下文");
+        assert!(md.contains("42.1%"), "应包含八方向最弱象限的具体命中率");
+        assert!(md.contains("5. **最终定量处方**"), "应包含五条强制因果排查指令");
 
         // 严格防污染红线断言：禁止出现任何本地拟合值、损失值或主观推荐词
         for forbidden in [
@@ -2888,6 +3017,26 @@ mod tests {
         // 额外验证往返换算函数已被正常链接
         let cm = to_cm_per_360(SensScale::Strinova, 1.2, 800.0).unwrap();
         assert!(cm > 40.0);
+    }
+
+    #[test]
+    fn test_weakest_octant_summary_requires_volume_and_picks_min_accuracy() {
+        // 样本不足（< 30 发）时不输出任何象限结论，避免误导 AI 裁判
+        let mut sparse = CachedSensRun::default();
+        sparse.octant_counts = [0, 0, 5, 0, 0, 0, 0, 0];
+        sparse.octant_hits = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let sparse_refs: Vec<&CachedSensRun> = vec![&sparse];
+        assert!(summarize_weakest_octant(&sparse_refs).is_empty());
+
+        // 足量样本：E 扇区命中率最低，应被判定为最弱象限
+        let mut run = CachedSensRun::default();
+        run.octant_counts = [100, 100, 100, 100, 100, 100, 100, 100];
+        run.octant_hits = [35.0, 60.0, 66.0, 71.0, 78.0, 64.0, 59.0, 52.0];
+        let refs: Vec<&CachedSensRun> = vec![&run];
+        let summary = summarize_weakest_octant(&refs);
+        assert!(summary.contains("`E`"), "实际摘要: {}", summary);
+        assert!(summary.contains("正右/东"), "实际摘要: {}", summary);
+        assert!(summary.contains("35.0%"), "实际摘要: {}", summary);
     }
 
     fn mk_cached_run(over: f64, under: f64, tremor: f64, gain: f64, tracking: bool) -> CachedSensRun {
@@ -2916,6 +3065,7 @@ mod tests {
             empirical_r2: 0.996,
             accel_suspected: false,
             mid_run_changed: false,
+            ..Default::default()
         }
     }
 

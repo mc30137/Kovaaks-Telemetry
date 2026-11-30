@@ -3,10 +3,14 @@
 //! 职责：
 //! 1. 通过后台工作线程调用当前数据保存目录下的 `AI Coach/ac_brief.py`
 //!    （强制 `PYTHONIOENCODING=utf-8` 并注入 `KOVAAKS_ROUTE3_SESSIONS_DIR` / `KOVAAKS_GAME_DIR`），
-//!    支持按当前场景生成最新简报、分析最新未读局或刷新长期 3D 记忆画像（`--sync-memory`）。
-//! 2. 原样展示 `ac_brief.py` 输出的 Markdown 简报。
+//!    支持按当前场景生成最新简报、分析最新未读局、刷新长期 3D 记忆画像（`--sync-memory`）、
+//!    复盘 `exported_sessions/` 导出对局（`--exported`）与生成灵敏度客观对照表（`--sens-audit`）。
+//! 2. 原样展示 `ac_brief.py` 输出的 Markdown 简报（宽表走横向滚动，避免被侧栏挤压）。
 //! 3. 直接读取当前工作区 `AI Coach/memory/player_profile.md` 并提取 `AUTO-ROUTE3` 长期 3D 画像块。
 //! 4. 读取当前保存目录下的 `telemetry_reconcile.log` 对账状态跳变日志。
+//!
+//! 国际化约定：所有运行状态均以 [`JobStatusKind`] 枚举保存，渲染时按当前 [`UiLang`]
+//! 现场格式化，因此切换语言后历史状态消息会同步切换，不会残留上一个语言的硬编码文案。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +18,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use eframe::egui::{self, Align, Layout, Margin, RichText, Rounding, Stroke, Vec2};
+use eframe::egui::{self, Align, Layout, Margin, RichText, Rounding, ScrollArea, Stroke, Vec2};
 
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::settings::{ai_coach_dir_for_save_dir, sessions_dir_for_save_dir};
@@ -40,14 +44,163 @@ pub enum CoachSubView {
     ReconcileLog,
 }
 
+/// 后台任务状态机的「无参数基类型」。
+///
+/// 只保存可枚举的语义，不保存任何已格式化的中/英文文本；具体文案由
+/// [`JobStatusKind::format_message`] 按渲染时的 [`UiLang`] 生成，
+/// 从根上避免「任务开始时是中文、切英文后仍显示中文」的硬编码残留。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JobStatusKind {
+    #[default]
+    Ready,
+    Running,
+    Success,
+    ScriptMissing,
+    ExitCodeInvalid,
+    SpawnFailed,
+}
+
+impl JobStatusKind {
+    /// 状态基座文案（带参数的场景由 [`JobStatus::format_message`] 在此结果上追加细节）
+    pub fn format_message(&self, lang: UiLang) -> String {
+        match self {
+            Self::Ready => tr(
+                lang,
+                "就绪：点击上方按钮可针对当前场景生成 AI Coach 诊断简报、复盘导出对局、生成灵敏度客观对照表或同步 3D 记忆画像。",
+                "Ready: click a button above to generate an AI Coach brief, audit exported runs, build the objective sensitivity table, or sync the 3D memory profile.",
+            ),
+            Self::Running => tr(lang, "正在后台执行…", "Running in the background…"),
+            Self::Success => tr(lang, "执行成功", "Completed successfully"),
+            Self::ScriptMissing => tr(
+                lang,
+                "未找到 AI Coach 脚本，请前往「软件设置」点击「生成 / 更新 Agent 引导文件」。",
+                "AI Coach script not found. Open Settings and click 'Generate / Update Agent Files'.",
+            ),
+            Self::ExitCodeInvalid => tr(
+                lang,
+                "脚本退出码异常，请查看下方输出详情。",
+                "The script exited with a non-zero code; check the details below.",
+            ),
+            Self::SpawnFailed => tr(
+                lang,
+                "无法启动 Python 子进程，请确认本机已安装 Python 3.8+。",
+                "Failed to launch the Python subprocess. Make sure Python 3.8+ is installed.",
+            ),
+        }
+        .to_string()
+    }
+}
+
+/// 后台任务状态（基类型 + 可选参数细节），渲染时按语言现场组装。
+#[derive(Debug, Clone, Default)]
+struct JobStatus {
+    kind: JobStatusKind,
+    detail: String,
+}
+
+impl JobStatus {
+    fn new(kind: JobStatusKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// 按当前界面语言格式化完整状态文案（切换语言后旧状态同样即时双语化）。
+    fn format_message(&self, lang: UiLang) -> String {
+        let base = self.kind.format_message(lang);
+        if self.detail.is_empty() {
+            return base;
+        }
+        match self.kind {
+            JobStatusKind::Running => match lang {
+                UiLang::Zh => format!("正在后台执行：{} ...", self.detail),
+                UiLang::En => format!("Running in the background: {} ...", self.detail),
+            },
+            JobStatusKind::Success => match lang {
+                UiLang::Zh => format!("执行成功 ({})", self.detail),
+                UiLang::En => format!("Completed successfully ({})", self.detail),
+            },
+            JobStatusKind::ScriptMissing => match lang {
+                UiLang::Zh => format!(
+                    "未找到 AI Coach 脚本：{}，请前往「软件设置」点击「生成 / 更新 Agent 引导文件」。",
+                    self.detail
+                ),
+                UiLang::En => format!(
+                    "AI Coach script not found: {}. Open Settings and click 'Generate / Update Agent Files'.",
+                    self.detail
+                ),
+            },
+            JobStatusKind::ExitCodeInvalid => match lang {
+                UiLang::Zh => format!(
+                    "脚本退出码异常 ({})：请查看下方输出详情",
+                    self.detail
+                ),
+                UiLang::En => format!(
+                    "The script exited with code {}; check the details below",
+                    self.detail
+                ),
+            },
+            JobStatusKind::SpawnFailed => match lang {
+                UiLang::Zh => format!(
+                    "无法启动 Python 子进程 ({})：请确认本机已安装 Python 3.8+ 并检查脚本路径",
+                    self.detail
+                ),
+                UiLang::En => format!(
+                    "Failed to launch the Python subprocess ({}). Make sure Python 3.8+ is installed and the script path is valid",
+                    self.detail
+                ),
+            },
+            JobStatusKind::Ready => base,
+        }
+    }
+}
+
+/// Python 子进程启动失败时保留的原始参数（渲染时再双语化提示，避免写入中文死文案）。
+#[derive(Debug, Clone, Default)]
+struct SpawnFailure {
+    py_bin: String,
+    err: String,
+    script: String,
+    command: String,
+}
+
 #[derive(Debug, Clone, Default)]
 struct AsyncJobState {
     running: bool,
     last_command: String,
     brief_output: String,
-    status_message: String,
-    is_error: bool,
+    status: JobStatus,
     needs_profile_reload: bool,
+    spawn_failure: Option<SpawnFailure>,
+}
+
+/// `player_profile.md` 读取状态（文案全部延迟到渲染期按语言生成）
+#[derive(Debug, Clone, Default)]
+enum ProfileViewState {
+    #[default]
+    NoWorkspace,
+    MissingFile {
+        path: String,
+    },
+    Loaded {
+        /// `AUTO-ROUTE3` 区块；`None` 表示文件中缺少标记
+        route3_block: Option<String>,
+        full: String,
+    },
+}
+
+/// `telemetry_reconcile.log` 读取状态
+#[derive(Debug, Clone, Default)]
+enum ReconcileLogState {
+    #[default]
+    Missing,
+    Loaded {
+        path: String,
+        shown: usize,
+        total: usize,
+        body: String,
+    },
 }
 
 pub struct AiCoachPanel {
@@ -61,9 +214,8 @@ pub struct AiCoachPanel {
     pub include_raw_l0: bool,
     pub no_mark_state: bool,
     job: Arc<Mutex<AsyncJobState>>,
-    cached_profile_full: String,
-    cached_profile_route3_block: String,
-    cached_reconcile_log: String,
+    profile_view: ProfileViewState,
+    reconcile_log: ReconcileLogState,
     last_loaded_scenario: String,
 }
 
@@ -83,14 +235,12 @@ impl Default for AiCoachPanel {
                 running: false,
                 last_command: String::new(),
                 brief_output: String::new(),
-                status_message: "就绪：点击上方按钮可针对当前场景实时生成 AI Coach 诊断简报或同步 3D 记忆画像。"
-                    .to_string(),
-                is_error: false,
+                status: JobStatus::default(),
                 needs_profile_reload: false,
+                spawn_failure: None,
             })),
-            cached_profile_full: String::new(),
-            cached_profile_route3_block: String::new(),
-            cached_reconcile_log: String::new(),
+            profile_view: ProfileViewState::NoWorkspace,
+            reconcile_log: ReconcileLogState::Missing,
             last_loaded_scenario: String::new(),
         };
         panel.reload_profile_and_log(Path::new("output"));
@@ -128,22 +278,23 @@ impl AiCoachPanel {
 
     /// 刷新读取 `player_profile.md`（提取 `AUTO-ROUTE3` 区块）与 `telemetry_reconcile.log`
     pub fn reload_profile_and_log(&mut self, output_dir: &Path) {
-        let prof_path = Path::new(&self.profile_path);
-        if !self.profile_path.is_empty() {
-            if let Ok(raw) = fs::read_to_string(prof_path) {
-                self.cached_profile_route3_block = extract_auto_route3_block(&raw);
-                self.cached_profile_full = raw;
-            } else {
-                self.cached_profile_route3_block = format!(
-                    "尚未读取到玩家画像文件：{}\n请先在「软件设置」点击「生成 / 更新 Agent 引导文件」，或点击「同步 3D 记忆 (--sync-memory)」生成。",
-                    self.profile_path
-                );
-                self.cached_profile_full.clear();
-            }
+        if self.profile_path.is_empty() {
+            self.profile_view = ProfileViewState::NoWorkspace;
         } else {
-            self.cached_profile_route3_block =
-                "尚未配置 AI Coach 工作区，请前往左侧「软件设置」选择保存目录并初始化。".to_string();
-            self.cached_profile_full.clear();
+            match fs::read_to_string(&self.profile_path) {
+                Ok(raw) => {
+                    let route3_block = extract_auto_route3_block(&raw);
+                    self.profile_view = ProfileViewState::Loaded {
+                        route3_block,
+                        full: raw,
+                    };
+                }
+                Err(_) => {
+                    self.profile_view = ProfileViewState::MissingFile {
+                        path: self.profile_path.clone(),
+                    };
+                }
+            }
         }
 
         let log_candidates = [
@@ -157,21 +308,19 @@ impl AiCoachPanel {
                 break;
             }
         }
-        if let Some((path_str, content)) = loaded_log {
-            let lines: Vec<&str> = content.lines().collect();
-            let start = lines.len().saturating_sub(200);
-            self.cached_reconcile_log = format!(
-                "# 日志文件: {} (显示最近 {} / {} 行)\n\n{}",
-                path_str,
-                lines.len() - start,
-                lines.len(),
-                lines[start..].join("\n")
-            );
-        } else {
-            self.cached_reconcile_log =
-                "暂无 telemetry_reconcile.log 对账诊断日志（完成至少一局实机采集后自动生成）。"
-                    .to_string();
-        }
+        self.reconcile_log = match loaded_log {
+            Some((path, content)) => {
+                let lines: Vec<&str> = content.lines().collect();
+                let start = lines.len().saturating_sub(200);
+                ReconcileLogState::Loaded {
+                    path,
+                    shown: lines.len() - start,
+                    total: lines.len(),
+                    body: lines[start..].join("\n"),
+                }
+            }
+            None => ReconcileLogState::Missing,
+        };
     }
 
     /// 启动后台子进程执行 `AI Coach/ac_brief.py`
@@ -189,11 +338,8 @@ impl AiCoachPanel {
 
         if script.is_empty() || !Path::new(&script).is_file() {
             if let Ok(mut guard) = job_arc.lock() {
-                guard.is_error = true;
-                guard.status_message = format!(
-                    "未找到 AI Coach 脚本：{}，请前往「软件设置」点击「生成 / 更新 Agent 引导文件」。",
-                    script
-                );
+                guard.status = JobStatus::new(JobStatusKind::ScriptMissing, script);
+                guard.spawn_failure = None;
             }
             return;
         }
@@ -202,8 +348,8 @@ impl AiCoachPanel {
         if let Ok(mut guard) = job_arc.lock() {
             guard.running = true;
             guard.last_command = cmd_preview.clone();
-            guard.status_message = format!("正在后台执行：{} ...", cmd_preview);
-            guard.is_error = false;
+            guard.status = JobStatus::new(JobStatusKind::Running, cmd_preview.clone());
+            guard.spawn_failure = None;
         }
 
         thread::Builder::new()
@@ -254,14 +400,14 @@ impl AiCoachPanel {
                         if let Ok(mut guard) = job_arc.lock() {
                             guard.running = false;
                             guard.brief_output = combined;
-                            guard.is_error = !ok;
                             guard.needs_profile_reload = true;
-                            guard.status_message = if ok {
-                                format!("执行成功 ({})", cmd_preview)
+                            guard.spawn_failure = None;
+                            guard.status = if ok {
+                                JobStatus::new(JobStatusKind::Success, cmd_preview)
                             } else {
-                                format!(
-                                    "脚本退出码异常 ({:?})：请查看下方输出详情",
-                                    out.status.code()
+                                JobStatus::new(
+                                    JobStatusKind::ExitCodeInvalid,
+                                    format!("{:?}", out.status.code()),
                                 )
                             };
                         }
@@ -269,13 +415,17 @@ impl AiCoachPanel {
                     Err(err) => {
                         if let Ok(mut guard) = job_arc.lock() {
                             guard.running = false;
-                            guard.is_error = true;
-                            guard.status_message =
-                                format!("无法启动 Python 子进程 ({}): {}", py_bin, err);
-                            guard.brief_output = format!(
-                                "启动失败：{}\n命令：{}\n请确认本机已安装 Python 3.8+ 且路径 \"{}\" 存在。",
-                                err, cmd_preview, script
+                            guard.brief_output.clear();
+                            guard.status = JobStatus::new(
+                                JobStatusKind::SpawnFailed,
+                                format!("{} | {}", py_bin, err),
                             );
+                            guard.spawn_failure = Some(SpawnFailure {
+                                py_bin: py_bin.to_string(),
+                                err: err.to_string(),
+                                script: script.clone(),
+                                command: cmd_preview.clone(),
+                            });
                         }
                     }
                 }
@@ -298,21 +448,28 @@ impl AiCoachPanel {
             self.last_loaded_scenario = current_scenario.to_string();
         }
 
-        let (is_running, status_msg, is_err, last_cmd, brief_text, should_reload_profile) = {
+        let (is_running, status, last_cmd, brief_text, spawn_failure, should_reload_profile) = {
             match self.job.lock() {
                 Ok(mut g) => {
                     let reload = g.needs_profile_reload;
                     g.needs_profile_reload = false;
                     (
                         g.running,
-                        g.status_message.clone(),
-                        g.is_error,
+                        g.status.clone(),
                         g.last_command.clone(),
                         g.brief_output.clone(),
+                        g.spawn_failure.clone(),
                         reload,
                     )
                 }
-                Err(_) => (false, String::new(), false, String::new(), String::new(), false),
+                Err(_) => (
+                    false,
+                    JobStatus::default(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    false,
+                ),
             }
         };
 
@@ -488,6 +645,56 @@ impl AiCoachPanel {
                         );
                     }
 
+                    // 导出对局复盘：读取 exported_sessions/ 中尚未分析的 Route 3 JSON
+                    if ui
+                        .add_enabled(
+                            !is_running,
+                            egui::Button::new(
+                                RichText::new(tr(
+                                    lang,
+                                    "导出对局复盘 (--exported)",
+                                    "Exported Runs (--exported)",
+                                ))
+                                .color(palette::TEAL),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.sub_view = CoachSubView::BriefOutput;
+                        let mut args = vec![
+                            "--exported".to_string(),
+                            "--last".to_string(),
+                            "1".to_string(),
+                        ];
+                        if self.no_mark_state {
+                            args.push("--no-mark".to_string());
+                        }
+                        self.spawn_ac_brief_command(args, output_dir.clone());
+                    }
+
+                    // 灵敏度客观对照表：按物理 cm/360° 分档输出纯客观生物力学表
+                    if ui
+                        .add_enabled(
+                            !is_running,
+                            egui::Button::new(
+                                RichText::new(tr(
+                                    lang,
+                                    "灵敏度客观对照 (--sens-audit)",
+                                    "Sens Audit (--sens-audit)",
+                                ))
+                                .color(palette::GOLD),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.sub_view = CoachSubView::BriefOutput;
+                        // 灵敏度客观对照需跨全部有效 3D 场景按物理 cm/360° 分档，故不注入场景过滤。
+                        self.spawn_ac_brief_command(
+                            vec!["--sens-audit".to_string()],
+                            output_dir.clone(),
+                        );
+                    }
+
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(tr(lang, "指定局号(#):", "Run ID (#):"))
@@ -531,17 +738,21 @@ impl AiCoachPanel {
                 });
 
                 ui.add_space(6.0);
-                // 状态提示栏
+                // 状态提示栏（按当前语言现场格式化，切换语言后即时双语化）
                 ui.horizontal(|ui| {
-                    let st_color = if is_running {
-                        palette::AMBER
-                    } else if is_err {
-                        palette::RED
-                    } else {
-                        palette::GREEN
+                    let st_color = match status.kind {
+                        JobStatusKind::Running => palette::AMBER,
+                        JobStatusKind::ScriptMissing
+                        | JobStatusKind::ExitCodeInvalid
+                        | JobStatusKind::SpawnFailed => palette::RED,
+                        JobStatusKind::Ready | JobStatusKind::Success => palette::GREEN,
                     };
                     ui.label(RichText::new("●").color(st_color));
-                    ui.label(RichText::new(&status_msg).size(11.5).color(st_color));
+                    ui.label(
+                        RichText::new(status.format_message(lang))
+                            .size(11.5)
+                            .color(st_color),
+                    );
                     if !last_cmd.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !brief_text.is_empty()
@@ -564,7 +775,14 @@ impl AiCoachPanel {
 
         match self.sub_view {
             CoachSubView::BriefOutput => {
-                self.render_brief_output_view(ui, &brief_text, is_running, current_scenario, lang);
+                self.render_brief_output_view(
+                    ui,
+                    &brief_text,
+                    spawn_failure.as_ref(),
+                    is_running,
+                    current_scenario,
+                    lang,
+                );
             }
             CoachSubView::Route3Profile => {
                 self.render_route3_profile_view(ui, &output_dir, lang);
@@ -579,6 +797,7 @@ impl AiCoachPanel {
         &mut self,
         ui: &mut egui::Ui,
         brief_text: &str,
+        spawn_failure: Option<&SpawnFailure>,
         is_running: bool,
         current_scenario: &str,
         lang: UiLang,
@@ -591,6 +810,33 @@ impl AiCoachPanel {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if brief_text.trim().is_empty() {
+                    if let Some(failure) = spawn_failure {
+                        ui.add_space(12.0);
+                        let body = match lang {
+                            UiLang::Zh => format!(
+                                "启动失败：{}\nPython：{}\n命令：{}\n脚本：{}\n请确认本机已安装 Python 3.8+ 且脚本路径存在。",
+                                failure.err,
+                                failure.py_bin,
+                                failure.command,
+                                failure.script
+                            ),
+                            UiLang::En => format!(
+                                "Launch failed: {}\nPython: {}\nCommand: {}\nScript: {}\nMake sure Python 3.8+ is installed and the script path exists.",
+                                failure.err,
+                                failure.py_bin,
+                                failure.command,
+                                failure.script
+                            ),
+                        };
+                        ui.label(
+                            RichText::new(body)
+                                .monospace()
+                                .size(12.0)
+                                .color(palette::AMBER),
+                        );
+                        ui.add_space(12.0);
+                        return;
+                    }
                     ui.vertical_centered(|ui| {
                         ui.add_space(24.0);
                         ui.label(
@@ -643,9 +889,7 @@ impl AiCoachPanel {
                         .inner_margin(Margin::symmetric(14.0, 12.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            for line in sec_4b.lines() {
-                                render_markdown_line(ui, line);
-                            }
+                            render_markdown_block(ui, &sec_4b, "coach_brief_4b");
                         });
                     ui.add_space(10.0);
                 }
@@ -670,9 +914,7 @@ impl AiCoachPanel {
                     .inner_margin(Margin::symmetric(14.0, 12.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        for line in brief_text.lines() {
-                            render_markdown_line(ui, line);
-                        }
+                        render_markdown_block(ui, brief_text, "coach_brief_full");
                     });
             });
     }
@@ -683,7 +925,10 @@ impl AiCoachPanel {
         output_dir: &Path,
         lang: UiLang,
     ) {
-        if self.cached_profile_route3_block.is_empty() {
+        if matches!(
+            self.profile_view,
+            ProfileViewState::NoWorkspace | ProfileViewState::MissingFile { .. }
+        ) {
             self.reload_profile_and_log(output_dir);
         }
 
@@ -693,6 +938,7 @@ impl AiCoachPanel {
             .rounding(Rounding::same(12.0))
             .inner_margin(Margin::symmetric(16.0, 14.0))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(tr(
@@ -715,6 +961,41 @@ impl AiCoachPanel {
                 });
                 ui.add_space(8.0);
 
+                let (route3_block, full_profile, placeholder): (
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                ) = match &self.profile_view {
+                    ProfileViewState::Loaded {
+                        route3_block,
+                        full,
+                    } => (route3_block.clone(), Some(full.clone()), None),
+                    ProfileViewState::MissingFile { path } => (
+                        None,
+                        None,
+                        Some(match lang {
+                            UiLang::Zh => format!(
+                                "尚未读取到玩家画像文件：{}\n请先在「软件设置」点击「生成 / 更新 Agent 引导文件」，或点击「同步 3D 长期记忆 (--sync-memory)」生成。",
+                                path
+                            ),
+                            UiLang::En => format!(
+                                "Player profile not found: {}\nOpen Settings and click 'Generate / Update Agent Files', or run 'Sync 3D Memory (--sync-memory)'.",
+                                path
+                            ),
+                        }),
+                    ),
+                    ProfileViewState::NoWorkspace => (
+                        None,
+                        None,
+                        Some(tr(
+                            lang,
+                            "尚未配置 AI Coach 工作区，请前往左侧「软件设置」选择保存目录并初始化。",
+                            "AI Coach workspace is not configured. Choose a save directory in Settings and initialize it.",
+                        )
+                        .to_string()),
+                    ),
+                };
+
                 // 高亮展示 AUTO-ROUTE3 区块
                 egui::Frame::none()
                     .fill(palette::BG_CANVAS)
@@ -723,12 +1004,27 @@ impl AiCoachPanel {
                     .inner_margin(Margin::symmetric(14.0, 12.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        for line in self.cached_profile_route3_block.lines() {
-                            render_markdown_line(ui, line);
+                        match route3_block {
+                            Some(block) => render_markdown_block(ui, &block, "coach_route3_block"),
+                            None => {
+                                let text = placeholder.unwrap_or_else(|| {
+                                    tr(
+                                        lang,
+                                        "未在 player_profile.md 中找到 <!-- AUTO-ROUTE3:START --> 区块，请点击上方「同步 3D 长期记忆 (--sync-memory)」生成。",
+                                        "No <!-- AUTO-ROUTE3:START --> block found in player_profile.md. Click 'Sync 3D Memory (--sync-memory)' above to generate it.",
+                                    )
+                                    .to_string()
+                                });
+                                ui.label(
+                                    RichText::new(text)
+                                        .size(12.0)
+                                        .color(palette::TEXT_SECONDARY),
+                                );
+                            }
                         }
                     });
 
-                if !self.cached_profile_full.is_empty() {
+                if let Some(full) = full_profile {
                     ui.add_space(12.0);
                     ui.collapsing(
                         RichText::new(tr(
@@ -746,9 +1042,7 @@ impl AiCoachPanel {
                                 .inner_margin(Margin::symmetric(14.0, 12.0))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    for line in self.cached_profile_full.lines() {
-                                        render_markdown_line(ui, line);
-                                    }
+                                    render_markdown_block(ui, &full, "coach_profile_full");
                                 });
                         },
                     );
@@ -768,6 +1062,7 @@ impl AiCoachPanel {
             .rounding(Rounding::same(12.0))
             .inner_margin(Margin::symmetric(16.0, 14.0))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(tr(
@@ -807,35 +1102,88 @@ impl AiCoachPanel {
                     .inner_margin(Margin::symmetric(14.0, 12.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        for line in self.cached_reconcile_log.lines() {
-                            let col = if line.contains("偏差告警") || line.contains("断流") {
-                                palette::AMBER
-                            } else if line.contains("导出完成") || line.contains("直接匹配") {
-                                palette::GREEN
-                            } else if line.starts_with('#') {
-                                palette::CYAN
-                            } else {
-                                palette::TEXT_PRIMARY
-                            };
-                            ui.label(RichText::new(line).monospace().size(11.5).color(col));
+                        match &self.reconcile_log {
+                            ReconcileLogState::Loaded {
+                                path,
+                                shown,
+                                total,
+                                body,
+                            } => {
+                                ui.label(
+                                    RichText::new(match lang {
+                                        UiLang::Zh => format!(
+                                            "# 日志文件: {} (显示最近 {} / {} 行)",
+                                            path, shown, total
+                                        ),
+                                        UiLang::En => format!(
+                                            "# Log file: {} (showing latest {} / {} lines)",
+                                            path, shown, total
+                                        ),
+                                    })
+                                    .size(11.5)
+                                    .strong()
+                                    .color(palette::CYAN),
+                                );
+                                ScrollArea::horizontal()
+                                    .id_source("coach_reconcile_log")
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.vertical(|ui| {
+                                            for line in body.lines() {
+                                                let col = if line.contains("偏差告警")
+                                                    || line.contains("断流")
+                                                {
+                                                    palette::AMBER
+                                                } else if line.contains("导出完成")
+                                                    || line.contains("直接匹配")
+                                                {
+                                                    palette::GREEN
+                                                } else if line.starts_with('#') {
+                                                    palette::CYAN
+                                                } else {
+                                                    palette::TEXT_PRIMARY
+                                                };
+                                                ui.label(
+                                                    RichText::new(line)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(col),
+                                                );
+                                            }
+                                        });
+                                    });
+                            }
+                            ReconcileLogState::Missing => {
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "暂无 telemetry_reconcile.log 对账诊断日志（完成至少一局实机采集后自动生成）。",
+                                        "No telemetry_reconcile.log yet. It is generated after at least one live capture.",
+                                    ))
+                                    .size(12.0)
+                                    .color(palette::TEXT_SECONDARY),
+                                );
+                            }
                         }
                     });
             });
     }
 }
 
-/// 从 `player_profile.md` 提取 `<!-- AUTO-ROUTE3:START -->` 到 `<!-- AUTO-ROUTE3:END -->` 区块
-pub fn extract_auto_route3_block(md: &str) -> String {
+/// 从 `player_profile.md` 提取 `<!-- AUTO-ROUTE3:START -->` 到 `<!-- AUTO-ROUTE3:END -->` 区块。
+///
+/// 返回 `None` 表示文件缺少起始标记（调用方按当前语言给出本地化提示），
+/// 起始标记存在但缺少结束标记时返回其后的全部内容。
+pub fn extract_auto_route3_block(md: &str) -> Option<String> {
     let start_tag = "<!-- AUTO-ROUTE3:START -->";
     let end_tag = "<!-- AUTO-ROUTE3:END -->";
-    if let Some(s_idx) = md.find(start_tag) {
-        let after_start = &md[s_idx + start_tag.len()..];
-        if let Some(e_idx) = after_start.find(end_tag) {
-            return after_start[..e_idx].trim().to_string();
-        }
-        return after_start.trim().to_string();
+    let s_idx = md.find(start_tag)?;
+    let after_start = &md[s_idx + start_tag.len()..];
+    if let Some(e_idx) = after_start.find(end_tag) {
+        Some(after_start[..e_idx].trim().to_string())
+    } else {
+        Some(after_start.trim().to_string())
     }
-    "未在 player_profile.md 中找到 <!-- AUTO-ROUTE3:START --> 区块，请点击上方「🔄 同步 3D 长期记忆 (--sync-memory)」生成。".to_string()
 }
 
 /// 从 `ac_brief.py` 输出中提取 `## 4b.` 小节（直到下一个 `## ` 标题前）
@@ -864,6 +1212,34 @@ fn extract_section_4b(brief: &str) -> Option<String> {
 
 fn strip_capture_suffix(scen: &str) -> String {
     scen.replace("(Live Capture)", "").trim().to_string()
+}
+
+/// 渲染 Markdown 文本块：连续 `|` 表格行整体放入一个横向滚动区，
+/// 避免宽表被面板右侧挤压成不可读的窄列；普通段落仍按可用宽度自动换行。
+fn render_markdown_block(ui: &mut egui::Ui, text: &str, id: &'static str) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim_start().starts_with('|') {
+            let start = i;
+            while i < lines.len() && lines[i].trim_start().starts_with('|') {
+                i += 1;
+            }
+            ScrollArea::horizontal()
+                .id_source((id, start))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        for line in &lines[start..i] {
+                            render_markdown_line(ui, line);
+                        }
+                    });
+                });
+        } else {
+            render_markdown_line(ui, lines[i]);
+            i += 1;
+        }
+    }
 }
 
 /// 轻量级 Markdown 行着色渲染（保持原始文本 100% 不变，增强标题/表格/警示可读性）
@@ -933,6 +1309,85 @@ fn render_markdown_line(ui: &mut egui::Ui, line: &str) {
             RichText::new(line)
                 .size(12.0)
                 .color(palette::TEXT_PRIMARY),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 判定字符串是否包含 CJK 统一表意文字（用于校验英文模式不得残留中文）
+    fn contains_cjk(text: &str) -> bool {
+        text.chars()
+            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    }
+
+    /// `JobStatusKind::Ready` 在中英文下必须输出不同文案，且英文模式不含任何中文字符。
+    #[test]
+    fn test_job_status_ready_is_bilingual_and_ascii_in_english() {
+        let en = JobStatusKind::Ready.format_message(UiLang::En);
+        let zh = JobStatusKind::Ready.format_message(UiLang::Zh);
+        assert_ne!(en, zh, "Ready 状态的中英文文案必须互异");
+        assert!(
+            !contains_cjk(&en),
+            "英文模式的 Ready 状态不得含中文字符：{}",
+            en
+        );
+        assert!(!en.is_empty());
+    }
+
+    /// 其余状态基类型同样必须在英文模式下零中文残留。
+    #[test]
+    fn test_all_job_status_kinds_english_have_no_cjk() {
+        for kind in [
+            JobStatusKind::Ready,
+            JobStatusKind::Running,
+            JobStatusKind::Success,
+            JobStatusKind::ScriptMissing,
+            JobStatusKind::ExitCodeInvalid,
+            JobStatusKind::SpawnFailed,
+        ] {
+            let en = kind.format_message(UiLang::En);
+            assert!(
+                !contains_cjk(&en),
+                "{:?} 的英文文案含中文：{}",
+                kind,
+                en
+            );
+        }
+    }
+
+    /// `JobStatus::format_message` 在切换语言后应重新生成对应语言（历史状态不残留旧语言）。
+    #[test]
+    fn test_job_status_detail_is_relocalized_per_language() {
+        let status = JobStatus::new(JobStatusKind::Success, "py ac_brief.py --last 1");
+        let zh = status.format_message(UiLang::Zh);
+        let en = status.format_message(UiLang::En);
+        assert_ne!(zh, en);
+        assert!(!contains_cjk(&en));
+        assert!(en.contains("py ac_brief.py --last 1"));
+    }
+
+    /// 缺少 `AUTO-ROUTE3` 标记时返回 `None`；正常包含标记时返回区块正文。
+    #[test]
+    fn test_extract_auto_route3_block_missing_and_present() {
+        assert!(
+            extract_auto_route3_block("# 玩家画像\n没有任何标记\n").is_none(),
+            "缺少 AUTO-ROUTE3:START 标记必须返回 None"
+        );
+
+        let md = "# 玩家画像\n<!-- AUTO-ROUTE3:START -->\n- 3D 基线: Gain 1.10\n<!-- AUTO-ROUTE3:END -->\n尾部说明";
+        assert_eq!(
+            extract_auto_route3_block(md).as_deref(),
+            Some("- 3D 基线: Gain 1.10")
+        );
+
+        // 有起始标记但缺少结束标记时，返回其后的全部内容
+        let truncated = "<!-- AUTO-ROUTE3:START -->\n- 3D 基线: 半截";
+        assert_eq!(
+            extract_auto_route3_block(truncated).as_deref(),
+            Some("- 3D 基线: 半截")
         );
     }
 }

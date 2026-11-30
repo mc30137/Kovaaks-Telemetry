@@ -1,4 +1,4 @@
-use crate::types::{BotSnapshot, WorldFrameSnapshot};
+use crate::types::{replay_collider_kind, BotSnapshot, WorldFrameSnapshot};
 
 /// 3D 向量基础运算（UE4 左手系：+X前, +Y右, +Z上）
 #[inline]
@@ -140,12 +140,53 @@ pub struct TargetProjection {
     pub target_dist_cm: f32,
     pub target_radius_cm: f32,
     pub target_half_height_cm: f32,
+    /// 实际参与归一化计算的碰撞体形态（0 = Sphere, 1 = Capsule, 2 = Box）
+    pub collider_kind: u8,
     pub u_norm: f32,
     pub v_norm: f32,
     pub r_norm: f32,
     pub delta_yaw_deg: f32,
     pub delta_pitch_deg: f32,
     pub angle_to_center_deg: f32,
+}
+
+/// 依据碰撞体几何类型计算靶面边界归一化半径 `r_norm`：
+/// 靶面真实物理外边界恒对应 `r_norm == 1.0`，因此下游所有 `r_norm <= 1.0` 判定自动获得形状语义。
+///
+/// - `SPHERE`：欧氏范数 `sqrt(u² + v²)`（兼容椭球截面）；
+/// - `BOX`：`L∞` 切比雪夫范数 `max(|u|, |v|)`，方块四角命中不再误判为脱靶；
+/// - `CAPSULE`：中间圆柱段 + 上下半球帽的分段包络范数。
+#[inline]
+pub fn compute_shape_normalized_radius(
+    u_norm: f64,
+    v_norm: f64,
+    radius_cm: f64,
+    half_height_cm: f64,
+    collider_kind: u8,
+) -> f64 {
+    let au = u_norm.abs();
+    let av = v_norm.abs();
+    match collider_kind {
+        replay_collider_kind::BOX => au.max(av),
+        replay_collider_kind::CAPSULE => {
+            let r = radius_cm.max(1e-3);
+            let h = half_height_cm.max(r);
+            if (h - r).abs() <= 1e-3 {
+                return (au * au + av * av).sqrt();
+            }
+            // beta = 半球帽占总半高的比例；alpha = 圆柱直立段占总半高的比例。
+            let beta = (r / h).clamp(0.05, 1.0);
+            let alpha = 1.0 - beta;
+            if au <= 1.0 {
+                let cap_limit = alpha + beta * (1.0 - au * au).max(0.0).sqrt();
+                au.max(av / cap_limit.max(1e-6))
+            } else {
+                let dv_cap = (av - alpha).max(0.0) / beta;
+                (au * au + dv_cap * dv_cap).sqrt()
+            }
+        }
+        _ => (au * au + av * av).sqrt(),
+    }
 }
 
 /// 将相机视线投影到指定 Bot 的局部视图正交切平面上
@@ -181,7 +222,15 @@ pub fn project_aim_onto_bot(
         (u, v)
     };
 
-    let r_norm = (u_norm * u_norm + v_norm * v_norm).sqrt();
+    // 旧版 JSON / 合成数据缺省 kind=0：若半径与半高明显不等，仍按胶囊解算，保持历史口径。
+    let eff_kind = if bot.collider_kind == replay_collider_kind::SPHERE
+        && (h_eff - r_eff).abs() > (r_eff * 0.06).max(1.5)
+    {
+        replay_collider_kind::CAPSULE
+    } else {
+        bot.collider_kind
+    };
+    let r_norm = compute_shape_normalized_radius(u_norm, v_norm, r_eff, h_eff, eff_kind);
     let (target_pitch, target_yaw) = target_pitch_yaw_deg(cam_pos, bot.pos);
     let delta_yaw = wrap_angle_deg(cam_rot[1] as f64 - target_yaw);
     let delta_pitch = cam_rot[0] as f64 - target_pitch;
@@ -193,6 +242,7 @@ pub fn project_aim_onto_bot(
         target_dist_cm: plane.distance as f32,
         target_radius_cm: bot.radius,
         target_half_height_cm: h_eff as f32,
+        collider_kind: eff_kind,
         u_norm: u_norm as f32,
         v_norm: v_norm as f32,
         r_norm: r_norm as f32,
@@ -420,5 +470,58 @@ pub fn angle_deg_to_sector_8way(angle_deg: f64) -> &'static str {
         5 => "SW",
         6 => "S",
         _ => "SE",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_box_corner_norm_uses_chebyshev_boundary() {
+        // 方块靶四角 (0.95, 0.92) 属于靶内；欧氏半径 1.322 会误判脱靶。
+        assert_eq!(
+            compute_shape_normalized_radius(0.95, 0.92, 100.0, 100.0, replay_collider_kind::BOX),
+            0.95
+        );
+        // 边界点 |u| = 1 或 |v| = 1 恒为 1.0
+        assert_eq!(
+            compute_shape_normalized_radius(1.0, 0.0, 100.0, 100.0, replay_collider_kind::BOX),
+            1.0
+        );
+        assert_eq!(
+            compute_shape_normalized_radius(0.0, 1.0, 100.0, 100.0, replay_collider_kind::BOX),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_capsule_side_and_cap_norm_equal_one() {
+        let r_norm = compute_shape_normalized_radius(
+            1.0,
+            0.0,
+            50.0,
+            150.0,
+            replay_collider_kind::CAPSULE,
+        );
+        let cap_norm = compute_shape_normalized_radius(
+            0.0,
+            1.0,
+            50.0,
+            150.0,
+            replay_collider_kind::CAPSULE,
+        );
+        assert!((r_norm - 1.0).abs() < 1e-9, "侧壁边界应为 1.0，实际 {r_norm}");
+        assert!((cap_norm - 1.0).abs() < 1e-9, "顶点边界应为 1.0，实际 {cap_norm}");
+        // 胶囊中段外侧明显超出边界
+        assert!(
+            compute_shape_normalized_radius(
+                1.2,
+                0.0,
+                50.0,
+                150.0,
+                replay_collider_kind::CAPSULE
+            ) > 1.0
+        );
     }
 }
