@@ -76,10 +76,14 @@ impl TelemetryTab for ReactionFittsTab {
         }
 
         // 区块 1：TTK 四段式反应漏斗堆叠条形图 + 均值/中位/P90 卡片
-        render_section_card_with_badge(
+        render_section_card_with_badge_help(
             ui,
             tr(lang, "TTK 四段式反应漏斗", "TTK 4-Stage Reaction Funnel"),
-            &format!("Total TTFS : {:.1} ms", report.reaction_time_funnel_ms.total_ttfs_avg),
+            crate::gui::glossary::texts::TTK_FUNNEL,
+            &format!(
+                "Total TTFS : {:.1} ms",
+                report.reaction_time_funnel_ms.total_ttfs_avg
+            ),
             palette::CYAN,
             |ui| {
                 draw_reaction_funnel_section(ui, report, lang);
@@ -89,12 +93,20 @@ impl TelemetryTab for ReactionFittsTab {
         ui.add_space(10.0);
 
         // 区块 2：拉枪动力学 KPI 与着陆分类占比条
-        render_section_card_with_badge(
+        render_section_card_with_badge_help(
             ui,
-            tr(lang, "拉枪动力学与着陆分类", "Flick Kinetics & Landing Breakdown"),
+            tr(
+                lang,
+                "拉枪动力学与着陆分类",
+                "Flick Kinetics & Landing Breakdown",
+            ),
+            crate::gui::glossary::texts::INITIAL_ACQUISITION,
             &match lang {
                 UiLang::Zh => format!("样本 : {} 发", report.flick_kinetics.total_flicks_analyzed),
-                UiLang::En => format!("Samples : {} shots", report.flick_kinetics.total_flicks_analyzed),
+                UiLang::En => format!(
+                    "Samples : {} shots",
+                    report.flick_kinetics.total_flicks_analyzed
+                ),
             },
             palette::GREEN,
             |ui| {
@@ -202,7 +214,10 @@ fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport
     for (name, ms, color) in segments {
         let frac = (ms / total).clamp(0.0, 1.0);
         let seg_w = bar_rect.width() * frac;
-        let seg_rect = Rect::from_min_size(Pos2::new(cur_x, bar_rect.min.y), Vec2::new(seg_w, bar_rect.height()));
+        let seg_rect = Rect::from_min_size(
+            Pos2::new(cur_x, bar_rect.min.y),
+            Vec2::new(seg_w, bar_rect.height()),
+        );
         painter.rect_filled(seg_rect, Rounding::same(2.0), color);
         if seg_w >= 62.0 {
             painter.text(
@@ -220,9 +235,12 @@ fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport
     ui.add_space(6.0);
     // 图例与四段精确数值
     ui.horizontal_wrapped(|ui| {
-        for (name, ms, color) in segments {
-            let pct = (ms / total) * 100.0;
-            render_legend_dot(ui, color, &format!("{}: {:.1} ms ({:.1}%)", name, ms, pct));
+        for (idx, (name, ms, color)) in segments.iter().enumerate() {
+            let pct = (*ms / total) * 100.0;
+            render_legend_dot(ui, *color, &format!("{}: {:.1} ms ({:.1}%)", name, ms, pct));
+            if idx == 0 {
+                crate::gui::glossary::help_marker(ui, crate::gui::glossary::texts::REACTION_TIME);
+            }
             ui.add_space(8.0);
         }
     });
@@ -257,7 +275,11 @@ fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport
         let ttk_note = if ttk_valid {
             tr(lang, "全局平均击杀耗时", "Overall avg TTK")
         } else {
-            tr(lang, "本局 0 击杀 · 无 TTK 样本", "0 kills · No TTK samples")
+            tr(
+                lang,
+                "本局 0 击杀 · 无 TTK 样本",
+                "0 kills · No TTK samples",
+            )
         };
         render_kpi_card(&mut cols[1], "Avg TTK", &avg_head, ttk_note, palette::GREEN);
         render_kpi_card(
@@ -322,6 +344,15 @@ fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport,
 
     ui.add_space(8.0);
     // 着陆分类占比条
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, "着陆分类", "Landing Breakdown"))
+                .size(11.5)
+                .strong()
+                .color(palette::TEXT_SECONDARY),
+        );
+        crate::gui::glossary::help_marker(ui, crate::gui::glossary::texts::OVER_UNDER);
+    });
     let total_ilc = (ilc.on_target_initial + ilc.overshoot + ilc.undershoot).max(1e-3);
     let bar_w = ui.available_width().max(260.0);
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 26.0), Sense::hover());
@@ -329,14 +360,25 @@ fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport,
     painter.rect_filled(bar_rect, Rounding::same(6.0), palette::BG_ROOT);
 
     let parts = [
-        (tr(lang, "一步到位", "On-Target"), ilc.on_target_initial, palette::GREEN),
+        (
+            tr(lang, "一步到位", "On-Target"),
+            ilc.on_target_initial,
+            palette::GREEN,
+        ),
         (tr(lang, "过冲", "Overshoot"), ilc.overshoot, palette::RED),
-        (tr(lang, "不足", "Undershoot"), ilc.undershoot, palette::AMBER),
+        (
+            tr(lang, "不足", "Undershoot"),
+            ilc.undershoot,
+            palette::AMBER,
+        ),
     ];
     let mut x = bar_rect.min.x;
     for (name, pct, color) in parts {
         let w = bar_rect.width() * (pct / total_ilc).clamp(0.0, 1.0);
-        let r = Rect::from_min_size(Pos2::new(x, bar_rect.min.y), Vec2::new(w, bar_rect.height()));
+        let r = Rect::from_min_size(
+            Pos2::new(x, bar_rect.min.y),
+            Vec2::new(w, bar_rect.height()),
+        );
         painter.rect_filled(r, Rounding::same(2.0), color);
         if w >= 68.0 {
             painter.text(
@@ -467,7 +509,11 @@ impl ReactionFittsTab {
         let rect = response.rect;
 
         painter.rect_filled(rect, Rounding::same(10.0), palette::BG_CANVAS);
-        painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, palette::BORDER));
+        painter.rect_stroke(
+            rect,
+            Rounding::same(10.0),
+            Stroke::new(1.0, palette::BORDER),
+        );
 
         let plot_rect = Rect::from_min_max(
             Pos2::new(rect.min.x + 54.0, rect.min.y + 18.0),
@@ -585,20 +631,15 @@ impl ReactionFittsTab {
             if let Some((slope, intercept)) = linear_regression(&pts) {
                 let p0 = to_screen(x_min, intercept + slope * x_min);
                 let p1 = to_screen(x_max, intercept + slope * x_max);
-                draw_dashed_line(
-                    &painter,
-                    p0,
-                    p1,
-                    Stroke::new(1.4, palette::CYAN),
-                    6.0,
-                    4.0,
-                );
+                draw_dashed_line(&painter, p0, p1, Stroke::new(1.4, palette::CYAN), 6.0, 4.0);
                 painter.text(
                     Pos2::new(plot_rect.max.x - 4.0, plot_rect.min.y + 4.0),
                     Align2::RIGHT_TOP,
                     match lang {
                         UiLang::Zh => format!("线性趋势: {:.1} ms/° + {:.0} ms", slope, intercept),
-                        UiLang::En => format!("Linear Fit: {:.1} ms/° + {:.0} ms", slope, intercept),
+                        UiLang::En => {
+                            format!("Linear Fit: {:.1} ms/° + {:.0} ms", slope, intercept)
+                        }
                     },
                     FontId::proportional(10.0),
                     palette::CYAN,

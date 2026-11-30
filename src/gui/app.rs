@@ -24,9 +24,8 @@ use crate::gui::coach_panel::AiCoachPanel;
 use crate::gui::data::{
     collect_available_dates, collect_available_scenarios_by_recency, filter_same_scenario_entries,
     format_timestamp_short, has_shot_events, has_smoothness_metrics, is_beam_batched_session,
-    is_beam_tick_session,
-    is_continuous_beam_tracking, is_legacy_beam_false_kill_sample, kpi_metric_mode,
-    load_and_aggregate_same_scenario, matches_session_filters_with_scenario,
+    is_beam_tick_session, is_continuous_beam_tracking, is_legacy_beam_false_kill_sample,
+    kpi_metric_mode, load_and_aggregate_same_scenario, matches_session_filters_with_scenario,
     normalize_scenario_key, opening_baseline_compensation, scan_sessions_recursive_one_level,
     ttk_sample_valid, AggregatedSessionView, KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
     SessionSummaryEntry,
@@ -36,21 +35,21 @@ use crate::gui::local_insights::FocusYAxisHint;
 use crate::gui::pages::{
     render_overview_page, render_rating_page, OverviewUiState, PageNavActions,
 };
-use crate::gui::sens_lab::{render_sens_lab_page, SensLabState};
 use crate::gui::replay_math::ReplaySequence;
 use crate::gui::replay_panel::ReplayTab;
+use crate::gui::sens_lab::{render_sens_lab_page, SensLabState};
 use crate::gui::settings::{
     ai_coach_dir_for_save_dir, build_steam_launch_option, effective_daily_goal_runs,
-    format_mouse_summary, format_mousepad_summary, inspect_ai_coach_workspace, load_app_settings,
-    normalize_mousepad_glide, normalize_mousepad_surface, open_folder_in_explorer,
-    query_windows_autostart_enabled, resolve_data_save_dir, resolve_effective_sensitivity_meta,
-    save_app_settings, scaffold_ai_coach_workspace, sessions_dir_for_save_dir,
-    set_windows_autostart, spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach,
-    AppSettings, GRIP_PRESETS,
+    effective_ui_mode, format_mouse_summary, format_mousepad_summary, inspect_ai_coach_workspace,
+    load_app_settings, normalize_mousepad_glide, normalize_mousepad_surface,
+    open_folder_in_explorer, query_windows_autostart_enabled, resolve_data_save_dir,
+    resolve_effective_sensitivity_meta, save_app_settings, scaffold_ai_coach_workspace,
+    sessions_dir_for_save_dir, set_windows_autostart, spawn_windows_folder_picker,
+    sync_hardware_profile_to_ai_coach, AppSettings, AppUiMode, GRIP_PRESETS,
 };
 use crate::gui::tabs::{
-    ActiveTabId, HeatmapTab, MechanicsFatigueTab, Polar8WayTab, ProgressionTab,
-    ReactionFittsTab, TimelineInspectorTab,
+    ActiveTabId, HeatmapTab, MechanicsFatigueTab, Polar8WayTab, ProgressionTab, ReactionFittsTab,
+    TimelineInspectorTab,
 };
 use crate::gui::theme::{configure_visuals_and_fonts, palette};
 use crate::gui::updater::{
@@ -209,6 +208,8 @@ pub struct KovaaksCoachApp {
 
     /// 全局界面语言（默认中文）
     lang: UiLang,
+    /// 界面信息密度模式（简洁 / 专业，默认专业）
+    ui_mode: AppUiMode,
     /// 同练习项目数据范围（默认当前对局，可选 1天 / 1周 / 1月 / 1年 / 全部时间 / 自定义）
     time_scope: ScenarioTimeScope,
     /// 自定义日期范围起止（`YYYY-MM-DD`）
@@ -380,12 +381,14 @@ pub(crate) fn load_replay_sidecar(
             if !seq.is_playable() {
                 return (
                     None,
-                    Some(tr(
-                        lang,
-                        "回放侧车帧数不足 2 帧，无法绘制",
-                        "Replay sidecar has fewer than 2 frames",
-                    )
-                    .to_string()),
+                    Some(
+                        tr(
+                            lang,
+                            "回放侧车帧数不足 2 帧，无法绘制",
+                            "Replay sidecar has fewer than 2 frames",
+                        )
+                        .to_string(),
+                    ),
                 );
             }
             (Some(seq), None)
@@ -394,7 +397,11 @@ pub(crate) fn load_replay_sidecar(
             None,
             Some(format!(
                 "{} ({}): {}",
-                tr(lang, "回放侧车 JSON 解析失败", "Replay sidecar JSON parse failed"),
+                tr(
+                    lang,
+                    "回放侧车 JSON 解析失败",
+                    "Replay sidecar JSON parse failed"
+                ),
                 sidecar.display(),
                 err
             )),
@@ -438,6 +445,7 @@ impl KovaaksCoachApp {
         } else {
             UiLang::Zh
         };
+        let initial_ui_mode = effective_ui_mode(&settings);
         let settings_path_input = data_save_dir.to_string_lossy().into_owned();
         let detected_kovaaks_dir = detect_kovaaks_game_dir();
         let kovaaks_game_input = settings.kovaaks_game_dir.clone();
@@ -497,7 +505,8 @@ impl KovaaksCoachApp {
             .unwrap_or(settings.auto_start_with_windows);
 
         if let Ok(mut guard) = shared_state.lock() {
-            if guard.kovaaks_game_dir.as_os_str().is_empty() && !kovaaks_game_input.trim().is_empty()
+            if guard.kovaaks_game_dir.as_os_str().is_empty()
+                && !kovaaks_game_input.trim().is_empty()
             {
                 guard.kovaaks_game_dir = PathBuf::from(kovaaks_game_input.trim());
             }
@@ -549,6 +558,7 @@ impl KovaaksCoachApp {
             folder_picker_busy: false,
             settings_feedback: None,
             lang,
+            ui_mode: initial_ui_mode,
             time_scope: ScenarioTimeScope::CurrentRun,
             custom_date_start: String::new(),
             custom_date_end: String::new(),
@@ -599,6 +609,13 @@ impl KovaaksCoachApp {
         }
     }
 
+    fn persist_ui_mode_setting(&mut self) {
+        if self.settings.ui_mode != self.ui_mode {
+            self.settings.ui_mode = self.ui_mode;
+            let _ = save_app_settings(&self.data_root, &self.settings);
+        }
+    }
+
     /// 切换并应用新的对局数据保存目录，自动生成 `AI Coach` 文件夹与开源本地 Agent 工具链
     fn apply_new_data_save_dir(&mut self, new_save_dir: PathBuf, is_reset_default: bool) {
         let new_sessions_dir = sessions_dir_for_save_dir(&new_save_dir);
@@ -607,7 +624,11 @@ impl KovaaksCoachApp {
                 true,
                 format!(
                     "{}: {}",
-                    tr(self.lang, "创建对局数据目录失败", "Failed to create sessions folder"),
+                    tr(
+                        self.lang,
+                        "创建对局数据目录失败",
+                        "Failed to create sessions folder"
+                    ),
                     err
                 ),
             ));
@@ -830,14 +851,18 @@ impl KovaaksCoachApp {
                     self.detected_sens.as_ref(),
                 );
             }
-            self.hw_autosave_notice = Some(
-                tr(self.lang, "✓ 已自动保存", "✓ Auto-saved").to_string(),
-            );
+            self.hw_autosave_notice =
+                Some(tr(self.lang, "✓ 已自动保存", "✓ Auto-saved").to_string());
         }
     }
 
     fn apply_hardware_profile_and_sync(&mut self) {
-        let parsed_dpi = self.dpi_input.trim().parse::<u32>().unwrap_or(800).clamp(100, 32000);
+        let parsed_dpi = self
+            .dpi_input
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(800)
+            .clamp(100, 32000);
         let parsed_sens = self
             .sens_input
             .trim()
@@ -882,9 +907,8 @@ impl KovaaksCoachApp {
         if let Ok(mut g) = self.shared_state.lock() {
             g.sensitivity_meta = self.cached_sensitivity_meta.clone();
         }
-        self.hw_autosave_notice = Some(
-            tr(self.lang, "✓ 已保存并同步", "✓ Saved & Synced").to_string(),
-        );
+        self.hw_autosave_notice =
+            Some(tr(self.lang, "✓ 已保存并同步", "✓ Saved & Synced").to_string());
         match sync_hardware_profile_to_ai_coach(
             &self.data_save_dir,
             &self.settings,
@@ -918,8 +942,12 @@ impl KovaaksCoachApp {
         let Ok(exe) = std::env::current_exe() else {
             self.settings_feedback = Some((
                 true,
-                tr(self.lang, "无法定位当前可执行文件路径", "Cannot resolve current executable path")
-                    .to_string(),
+                tr(
+                    self.lang,
+                    "无法定位当前可执行文件路径",
+                    "Cannot resolve current executable path",
+                )
+                .to_string(),
             ));
             return;
         };
@@ -961,10 +989,7 @@ impl KovaaksCoachApp {
             if let Ok(rd) = fs::read_dir(&self.data_save_dir) {
                 for ent in rd.flatten() {
                     let p = ent.path();
-                    let name = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default();
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
                     if name.eq_ignore_ascii_case("AI Coach")
                         || name.eq_ignore_ascii_case("sessions")
                     {
@@ -1031,7 +1056,9 @@ impl KovaaksCoachApp {
                     }
                     let new_scen_key = normalize_scenario_key(&report.session_meta.scenario_name);
                     if new_scen_key != prev_scen_key || self.custom_date_start.is_empty() {
-                        self.init_custom_date_bounds_for_scenario(&report.session_meta.scenario_name);
+                        self.init_custom_date_bounds_for_scenario(
+                            &report.session_meta.scenario_name,
+                        );
                     }
                     if new_scen_key != prev_scen_key {
                         self.clear_compare_session();
@@ -1088,10 +1115,7 @@ impl KovaaksCoachApp {
     ///
     /// 主报告 `replay_file` 为 `None`（旧会话 / 录制关闭）时返回 `(None, None)`，
     /// 面板只显示「本局无回放」说明，不会把缺失当成错误。
-    fn read_replay_sidecar(
-        &self,
-        session_path: &Path,
-    ) -> (Option<ReplaySequence>, Option<String>) {
+    fn read_replay_sidecar(&self, session_path: &Path) -> (Option<ReplaySequence>, Option<String>) {
         let Some(report) = self.current_report.as_ref() else {
             return (None, None);
         };
@@ -1395,6 +1419,7 @@ impl eframe::App for KovaaksCoachApp {
                     pending_count,
                     &mut self.overview_state,
                     &mut self.html_export_feedback,
+                    self.ui_mode,
                 );
                 self.apply_page_nav_actions(actions, &mut requested_session);
             }
@@ -1489,6 +1514,27 @@ impl eframe::App for KovaaksCoachApp {
                             return;
                         };
 
+                        // 顶栏界面模式切换器（简洁 / 专业，显眼常驻）
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr(lang, "界面模式", "UI Mode"))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(palette::TEXT_SECONDARY),
+                            );
+                            if render_segmented_pill_bar(
+                                ui,
+                                &mut self.ui_mode,
+                                &[
+                                    (AppUiMode::Simple, tr(lang, "简洁", "Simple")),
+                                    (AppUiMode::Professional, tr(lang, "专业", "Pro")),
+                                ],
+                            ) {
+                                self.persist_ui_mode_setting();
+                            }
+                        });
+                        ui.add_space(6.0);
+
                         // 场景元信息栏
                         if let Some(base_report) = self.current_report.as_ref() {
                             let header_report = self
@@ -1562,6 +1608,7 @@ impl eframe::App for KovaaksCoachApp {
                         render_session_comparison_bar(
                             ui,
                             lang,
+                            !self.ui_mode.is_simple(),
                             &scen_name,
                             &self.sessions,
                             self.selected_session_path.as_deref(),
@@ -1597,17 +1644,21 @@ impl eframe::App for KovaaksCoachApp {
                             None
                         };
 
-                        // 顶部 7 卡片全局 KPI 横幅（含准心移动速度与同项目对局对比差值；窄屏自动切为 4+3 双行）
-                        render_global_kpi_ribbon(
-                            ui,
-                            report,
-                            cur_replay_for_kpi,
-                            lang,
-                            active_agg,
-                            self.compare_report.as_ref(),
-                            self.compare_replay.as_ref(),
-                        );
-                        if self.show_compare_detail_table {
+                        // 顶部核心数据：简洁模式三张大卡；专业模式保留 7 卡全局 KPI 横幅。
+                        if self.ui_mode.is_simple() {
+                            render_simple_core_kpi(ui, report, lang);
+                        } else {
+                            render_global_kpi_ribbon(
+                                ui,
+                                report,
+                                cur_replay_for_kpi,
+                                lang,
+                                active_agg,
+                                self.compare_report.as_ref(),
+                                self.compare_replay.as_ref(),
+                            );
+                        }
+                        if self.show_compare_detail_table && !self.ui_mode.is_simple() {
                             if let Some(cmp_rep) = self.compare_report.as_ref() {
                                 ui.add_space(8.0);
                                 render_head_to_head_comparison_panel(
@@ -1624,25 +1675,63 @@ impl eframe::App for KovaaksCoachApp {
                         ui.add_space(10.0);
 
                         // 8 大功能标签栏（支持中英文瞬时切换；「回放」位于「AI 教练」左侧）
-                        let tab_titles: [(ActiveTabId, &str); 8] = [
-                            (ActiveTabId::Heatmap, tr(lang, "热力图 & 空间", "Heatmap & Spatial")),
-                            (ActiveTabId::Polar8Way, tr(lang, "八方向雷达", "8-Way Polar")),
-                            (
-                                ActiveTabId::ReactionFitts,
-                                tr(lang, "反应 & 动力学", "Reaction & Kinetics"),
-                            ),
-                            (
-                                ActiveTabId::MechanicsFatigue,
-                                tr(lang, "平滑 & 疲劳", "Smoothness & Fatigue"),
-                            ),
-                            (
-                                ActiveTabId::TimelineInspector,
-                                tr(lang, "逐发时序", "Shot Timeline"),
-                            ),
-                            (ActiveTabId::Progression, tr(lang, "历史进化", "Progression")),
-                            (ActiveTabId::Replay, tr(lang, "回放", "Replay")),
-                            (ActiveTabId::AiCoachBrief, tr(lang, "AI 教练", "AI Coach")),
-                        ];
+                        // 简洁模式只保留 Timeline / Heatmap / Replay / AI Coach 四个入口，
+                        // 高阶图表入口（Polar8Way / ReactionFitts / MechanicsFatigue）隐藏在专业模式。
+                        let is_simple_mode = self.ui_mode.is_simple();
+                        if is_simple_mode
+                            && !matches!(
+                                self.active_tab,
+                                ActiveTabId::TimelineInspector
+                                    | ActiveTabId::Heatmap
+                                    | ActiveTabId::Replay
+                                    | ActiveTabId::AiCoachBrief
+                            )
+                        {
+                            self.active_tab = ActiveTabId::TimelineInspector;
+                        }
+                        let tab_titles: Vec<(ActiveTabId, &str)> = if is_simple_mode {
+                            vec![
+                                (
+                                    ActiveTabId::TimelineInspector,
+                                    tr(lang, "逐发时序", "Shot Timeline"),
+                                ),
+                                (
+                                    ActiveTabId::Heatmap,
+                                    tr(lang, "热力图 & 空间", "Heatmap & Spatial"),
+                                ),
+                                (ActiveTabId::Replay, tr(lang, "回放", "Replay")),
+                                (ActiveTabId::AiCoachBrief, tr(lang, "AI 教练", "AI Coach")),
+                            ]
+                        } else {
+                            vec![
+                                (
+                                    ActiveTabId::Heatmap,
+                                    tr(lang, "热力图 & 空间", "Heatmap & Spatial"),
+                                ),
+                                (
+                                    ActiveTabId::Polar8Way,
+                                    tr(lang, "八方向雷达", "8-Way Polar"),
+                                ),
+                                (
+                                    ActiveTabId::ReactionFitts,
+                                    tr(lang, "反应 & 动力学", "Reaction & Kinetics"),
+                                ),
+                                (
+                                    ActiveTabId::MechanicsFatigue,
+                                    tr(lang, "平滑 & 疲劳", "Smoothness & Fatigue"),
+                                ),
+                                (
+                                    ActiveTabId::TimelineInspector,
+                                    tr(lang, "逐发时序", "Shot Timeline"),
+                                ),
+                                (
+                                    ActiveTabId::Progression,
+                                    tr(lang, "历史进化", "Progression"),
+                                ),
+                                (ActiveTabId::Replay, tr(lang, "回放", "Replay")),
+                                (ActiveTabId::AiCoachBrief, tr(lang, "AI 教练", "AI Coach")),
+                            ]
+                        };
                         render_tab_bar(ui, &mut self.active_tab, &tab_titles);
                         ui.add_space(10.0);
 
@@ -1674,8 +1763,12 @@ impl eframe::App for KovaaksCoachApp {
                                 .id_source("main_tab_scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| match self.active_tab {
-                                    ActiveTabId::Heatmap => self.tab_heatmap.ui(ui, report, &mut ctx_state),
-                                    ActiveTabId::Polar8Way => self.tab_polar.ui(ui, report, &mut ctx_state),
+                                    ActiveTabId::Heatmap => {
+                                        self.tab_heatmap.ui(ui, report, &mut ctx_state)
+                                    }
+                                    ActiveTabId::Polar8Way => {
+                                        self.tab_polar.ui(ui, report, &mut ctx_state)
+                                    }
                                     ActiveTabId::ReactionFitts => {
                                         self.tab_reaction.ui(ui, report, &mut ctx_state)
                                     }
@@ -1688,12 +1781,17 @@ impl eframe::App for KovaaksCoachApp {
                                     ActiveTabId::Progression => {
                                         self.tab_progression.ui(ui, report, &mut ctx_state)
                                     }
-                                    ActiveTabId::AiCoachBrief => self.tab_coach.ui(
-                                        ui,
-                                        &report.session_meta.scenario_name,
-                                        &self.sessions_dir,
-                                        lang,
-                                    ),
+                                    ActiveTabId::AiCoachBrief => {
+                                        // 简洁/专业分流在 coach_panel 内部处理：
+                                        // Simple 只显示手动复制入口，Professional 渲染完整本地工作流。
+                                        self.tab_coach.ui(
+                                            ui,
+                                            &report.session_meta.scenario_name,
+                                            &self.sessions_dir,
+                                            lang,
+                                            self.ui_mode,
+                                        );
+                                    }
                                     // 回放页已在上面独立渲染
                                     ActiveTabId::Replay => {}
                                 });
@@ -1925,6 +2023,7 @@ impl KovaaksCoachApp {
 
                 // 底部独立工具区：与上方功能菜单分隔开；设置按钮带齿轮图标，置于语言切换按钮上方
                 let mut lang_changed = false;
+                let mut ui_mode_changed = false;
                 let is_settings =
                     self.active_page == PrimaryNavPage::Settings && !self.show_ai_coach_modal;
                 let mut settings_clicked = false;
@@ -1959,10 +2058,7 @@ impl KovaaksCoachApp {
                                 tr(lang, "更新中...", "Updating...").to_string(),
                                 palette::AMBER,
                             ),
-                            _ => (
-                                tr(lang, "检查更新", "Updates").to_string(),
-                                palette::SKY,
-                            ),
+                            _ => (tr(lang, "检查更新", "Updates").to_string(), palette::SKY),
                         };
                         if ui
                             .add_enabled(
@@ -1980,12 +2076,9 @@ impl KovaaksCoachApp {
                     });
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(truncate_str(
-                            &self.data_save_dir.to_string_lossy(),
-                            21,
-                        ))
-                        .size(10.0)
-                        .color(palette::TEXT_MUTED),
+                        RichText::new(truncate_str(&self.data_save_dir.to_string_lossy(), 21))
+                            .size(10.0)
+                            .color(palette::TEXT_MUTED),
                     )
                     .on_hover_text(self.data_save_dir.to_string_lossy().as_ref());
                     ui.label(
@@ -1999,13 +2092,23 @@ impl KovaaksCoachApp {
                         &mut self.lang,
                         &[(UiLang::Zh, "中文"), (UiLang::En, "EN")],
                     );
-                    ui.add_space(6.0);
-                    if render_settings_gear_button(
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(tr(lang, "界面模式", "UI Mode"))
+                            .size(10.0)
+                            .color(palette::TEXT_MUTED),
+                    );
+                    ui_mode_changed = render_segmented_pill_bar(
                         ui,
-                        tr(lang, "设置", "Settings"),
-                        is_settings,
-                    )
-                    .clicked()
+                        &mut self.ui_mode,
+                        &[
+                            (AppUiMode::Simple, tr(lang, "简洁", "Simple")),
+                            (AppUiMode::Professional, tr(lang, "专业", "Pro")),
+                        ],
+                    );
+                    ui.add_space(6.0);
+                    if render_settings_gear_button(ui, tr(lang, "设置", "Settings"), is_settings)
+                        .clicked()
                     {
                         settings_clicked = true;
                     }
@@ -2018,6 +2121,9 @@ impl KovaaksCoachApp {
                 }
                 if lang_changed {
                     self.persist_lang_setting();
+                }
+                if ui_mode_changed {
+                    self.persist_ui_mode_setting();
                 }
             });
     }
@@ -2053,6 +2159,43 @@ impl KovaaksCoachApp {
                             .color(palette::TEXT_SECONDARY),
                         );
                         ui.add_space(14.0);
+
+                        // 卡片 0：界面信息密度模式（简洁 / 专业）
+                        render_section_card(
+                            ui,
+                            tr(lang, "界面模式（简洁 / 专业）", "UI Mode (Simple / Professional)"),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "简洁模式：仅保留逐发时序、热力图、回放与 AI 教练四个入口，高阶图表与本地自动化工作流隐藏；全部指标数值与「(?)」白话注释仍然保留。专业模式：展开八方向雷达、反应动力学、平滑疲劳与历史进化等全部图表。",
+                                        "Simple: keeps Shot Timeline, Heatmap, Replay and AI Coach only; advanced charts and local automation are hidden. All metric values and (?) tooltips stay. Professional: restores the full chart set.",
+                                    ))
+                                    .size(12.0)
+                                    .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(lang, "当前模式:", "Current:"))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(palette::TEXT_PRIMARY),
+                                    );
+                                    if render_segmented_pill_bar(
+                                        ui,
+                                        &mut self.ui_mode,
+                                        &[
+                                            (AppUiMode::Simple, tr(lang, "简洁", "Simple")),
+                                            (AppUiMode::Professional, tr(lang, "专业", "Professional")),
+                                        ],
+                                    ) {
+                                        self.persist_ui_mode_setting();
+                                    }
+                                });
+                            },
+                        );
+                        ui.add_space(12.0);
 
                         // 卡片 1：对局数据保存路径配置
                         render_section_card(
@@ -3328,12 +3471,14 @@ impl KovaaksCoachApp {
                         });
                 });
                 if self.selected_scenario_filter != prev_scenario {
-                    if let (Some(ref scen), Some(cat)) =
-                        (&self.selected_scenario_filter, self.selected_category_filter)
-                    {
-                        let has_match = self.sessions.iter().any(|s| {
-                            s.scenario_name.trim() == scen.trim() && s.category == cat
-                        });
+                    if let (Some(ref scen), Some(cat)) = (
+                        &self.selected_scenario_filter,
+                        self.selected_category_filter,
+                    ) {
+                        let has_match = self
+                            .sessions
+                            .iter()
+                            .any(|s| s.scenario_name.trim() == scen.trim() && s.category == cat);
                         if !has_match {
                             self.selected_category_filter = None;
                         }
@@ -3556,13 +3701,14 @@ impl KovaaksCoachApp {
                                             &format!("Acc {:.1}%", entry.accuracy_pct),
                                             acc_color,
                                         );
-                                        let ttk_badge =
-                                            if ttk_sample_valid(entry.avg_ttk_ms, entry.kills_total)
-                                            {
-                                                format!("TTK {:.0}ms", entry.avg_ttk_ms)
-                                            } else {
-                                                "TTK —".to_string()
-                                            };
+                                        let ttk_badge = if ttk_sample_valid(
+                                            entry.avg_ttk_ms,
+                                            entry.kills_total,
+                                        ) {
+                                            format!("TTK {:.0}ms", entry.avg_ttk_ms)
+                                        } else {
+                                            "TTK —".to_string()
+                                        };
                                         render_mini_pill(ui, &ttk_badge, palette::VIOLET);
                                         if entry.is_backfill {
                                             render_mini_pill(
@@ -3592,13 +3738,19 @@ impl KovaaksCoachApp {
                                                 .size(10.5)
                                                 .color(palette::TEXT_SECONDARY),
                                         );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(truncate_str(&entry.file_name, 22))
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(truncate_str(
+                                                        &entry.file_name,
+                                                        22,
+                                                    ))
                                                     .size(10.0)
                                                     .color(palette::TEXT_MUTED),
-                                            );
-                                        });
+                                                );
+                                            },
+                                        );
                                     });
                                 })
                                 .response
@@ -3643,11 +3795,7 @@ fn render_nav_menu_button(
     accent: Color32,
     badge: Option<&str>,
 ) -> egui::Response {
-    let fill = if active {
-        accent
-    } else {
-        palette::BG_CARD
-    };
+    let fill = if active { accent } else { palette::BG_CARD };
     let text_col = if active {
         palette::TEXT_DARK
     } else {
@@ -3698,11 +3846,7 @@ fn render_nav_menu_button(
 }
 
 /// 渲染底部独立设置按钮（左侧绘制原生 8 齿齿轮矢量图标，清晰区别于上方菜单项）
-fn render_settings_gear_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    active: bool,
-) -> egui::Response {
+fn render_settings_gear_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let fill = if active {
         palette::TEXT_PRIMARY
     } else {
@@ -3774,16 +3918,11 @@ fn render_category_filter_chip(
     active: bool,
     accent: Color32,
 ) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(text)
-            .size(11.0)
-            .strong()
-            .color(if active {
-                palette::TEXT_DARK
-            } else {
-                accent
-            }),
-    )
+    let btn = egui::Button::new(RichText::new(text).size(11.0).strong().color(if active {
+        palette::TEXT_DARK
+    } else {
+        accent
+    }))
     .fill(if active {
         accent
     } else {
@@ -3802,11 +3941,7 @@ fn render_category_filter_chip(
     ui.add(btn)
 }
 
-fn render_tab_bar(
-    ui: &mut egui::Ui,
-    active_tab: &mut ActiveTabId,
-    tabs: &[(ActiveTabId, &str)],
-) {
+fn render_tab_bar(ui: &mut egui::Ui, active_tab: &mut ActiveTabId, tabs: &[(ActiveTabId, &str)]) {
     egui::Frame::none()
         .fill(palette::BG_PANEL)
         .stroke(Stroke::new(1.0, palette::BORDER))
@@ -3823,18 +3958,15 @@ fn render_tab_bar(
                     } else {
                         palette::TEXT_PRIMARY
                     };
-                    let btn = egui::Button::new(
-                        RichText::new(title)
-                            .size(12.0)
-                            .strong()
-                            .color(if selected {
-                                palette::TEXT_DARK
-                            } else if is_coach_tab {
-                                palette::CYAN
-                            } else {
-                                palette::TEXT_SECONDARY
-                            }),
-                    )
+                    let btn = egui::Button::new(RichText::new(title).size(12.0).strong().color(
+                        if selected {
+                            palette::TEXT_DARK
+                        } else if is_coach_tab {
+                            palette::CYAN
+                        } else {
+                            palette::TEXT_SECONDARY
+                        },
+                    ))
                     .fill(if selected {
                         active_fill
                     } else {
@@ -3874,10 +4006,9 @@ fn render_collector_status_badge(
             tr(lang, "游戏已连接 • 菜单待机", "Connected • In Menu"),
             palette::GREEN,
         ),
-        CollectorStatus::InChallenge { .. } => (
-            tr(lang, "对局采集中", "In Challenge"),
-            palette::CYAN,
-        ),
+        CollectorStatus::InChallenge { .. } => {
+            (tr(lang, "对局采集中", "In Challenge"), palette::CYAN)
+        }
         CollectorStatus::Exporting => (
             tr(lang, "正在导出遥测报告...", "Exporting report..."),
             palette::AMBER,
@@ -3896,12 +4027,9 @@ fn render_collector_status_badge(
                 ui.label(RichText::new(label).size(12.0).strong().color(color));
             });
             ui.label(
-                RichText::new(format!(
-                    "Mem: {} Hz   •   RawInput: {} Hz",
-                    mem_hz, raw_hz
-                ))
-                .size(10.5)
-                .color(palette::TEXT_MUTED),
+                RichText::new(format!("Mem: {} Hz   •   RawInput: {} Hz", mem_hz, raw_hz))
+                    .size(10.5)
+                    .color(palette::TEXT_MUTED),
             );
         });
 }
@@ -3955,6 +4083,18 @@ fn render_session_header_bar(
                     } else {
                         palette::AMBER
                     },
+                )
+                .on_hover_ui(|ui| {
+                    ui.set_max_width(320.0);
+                    ui.label(
+                        RichText::new(crate::gui::glossary::texts::PERF_ALIGNMENT)
+                            .size(12.0)
+                            .color(palette::TEXT_PRIMARY),
+                    );
+                });
+                crate::gui::glossary::help_marker(
+                    ui,
+                    crate::gui::glossary::texts::PERF_ALIGNMENT,
                 );
                 if is_backfill {
                     render_mini_pill(
@@ -4214,9 +4354,7 @@ fn render_time_scope_bar(
                             });
                     }
                     if ui
-                        .small_button(
-                            RichText::new(tr(lang, "应用", "Apply")).color(palette::CYAN),
-                        )
+                        .small_button(RichText::new(tr(lang, "应用", "Apply")).color(palette::CYAN))
                         .clicked()
                     {
                         *cache_key = None;
@@ -4296,6 +4434,7 @@ fn render_empty_scope_notice(
 fn render_session_comparison_bar(
     ui: &mut egui::Ui,
     lang: UiLang,
+    allow_detail_table: bool,
     scenario_name: &str,
     sessions: &[SessionSummaryEntry],
     current_session_path: Option<&Path>,
@@ -4463,7 +4602,7 @@ fn render_session_comparison_bar(
                     }
                 }
 
-                if compare_report.is_some() {
+                if compare_report.is_some() && allow_detail_table {
                     let detail_lbl = if *show_detail_table {
                         tr(lang, "收起对比明细 ▲", "Hide Details ▲")
                     } else {
@@ -4562,14 +4701,22 @@ fn render_head_to_head_comparison_panel(
     let title = if lang == UiLang::Zh {
         format!(
             "同项目对局全维对比  —  {} ({})  vs  对比基准 ({})",
-            if is_agg_mode { "当前聚合均值" } else { "当前对局" },
+            if is_agg_mode {
+                "当前聚合均值"
+            } else {
+                "当前对局"
+            },
             cur_ts,
             cmp_ts
         )
     } else {
         format!(
             "Head-to-Head Comparison  —  {} ({})  vs  Target ({})",
-            if is_agg_mode { "Aggregated Mean" } else { "Current Run" },
+            if is_agg_mode {
+                "Aggregated Mean"
+            } else {
+                "Current Run"
+            },
             cur_ts,
             cmp_ts
         )
@@ -4646,7 +4793,11 @@ fn render_head_to_head_comparison_panel(
                 cur_spd.is_some() && cmp_spd.is_some(),
             ),
             (
-                tr(lang, "首次落点在靶 (Initial On-Target)", "Initial On-Target"),
+                tr(
+                    lang,
+                    "首次落点在靶 (Initial On-Target)",
+                    "Initial On-Target",
+                ),
                 cur_report
                     .flick_kinetics
                     .initial_landing_classification_pct
@@ -4706,8 +4857,12 @@ fn render_head_to_head_comparison_panel(
             ),
             (
                 tr(lang, "平滑度 (LDLJ)", "Smoothness (LDLJ)"),
-                cur_report.smoothness_and_mechanics.log_dimensionless_jerk_avg,
-                cmp_report.smoothness_and_mechanics.log_dimensionless_jerk_avg,
+                cur_report
+                    .smoothness_and_mechanics
+                    .log_dimensionless_jerk_avg,
+                cmp_report
+                    .smoothness_and_mechanics
+                    .log_dimensionless_jerk_avg,
                 "",
                 2,
                 Some(true),
@@ -4792,7 +4947,11 @@ fn render_head_to_head_comparison_panel(
                     };
 
                     ui.label(RichText::new(name).strong().color(palette::TEXT_PRIMARY));
-                    ui.label(RichText::new(fmt_v(cur_v)).strong().color(palette::TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new(fmt_v(cur_v))
+                            .strong()
+                            .color(palette::TEXT_PRIMARY),
+                    );
                     ui.label(RichText::new(fmt_v(cmp_v)).color(palette::TEXT_SECONDARY));
                     ui.label(RichText::new(fmt_d(diff)).strong().color(col));
                     ui.label(
@@ -4810,6 +4969,76 @@ fn render_head_to_head_comparison_panel(
 }
 
 /// 全局 7 卡片 KPI 横幅（含准心移动速度平均/最高速度、单局/聚合口径与同项目对局对比差值）。
+/// 简洁模式顶部核心数据：命中率、总击杀、TTK 中位数三张大卡。
+fn render_simple_core_kpi(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: UiLang) {
+    let sum = &report.overall_summary;
+    let ttk_ok = sum.kills_total > 0 && ttk_sample_valid(sum.avg_ttk_ms, sum.kills_total);
+    ui.columns(3, |cols| {
+        render_simple_stat_card(
+            &mut cols[0],
+            tr(lang, "命中率", "Accuracy"),
+            &format!("{:.1}%", sum.accuracy_pct),
+            palette::CYAN,
+            false,
+        );
+        render_simple_stat_card(
+            &mut cols[1],
+            tr(lang, "总击杀", "Total Kills"),
+            &format!("{}", sum.kills_total),
+            palette::GOLD,
+            false,
+        );
+        if ttk_ok {
+            render_simple_stat_card(
+                &mut cols[2],
+                tr(lang, "TTK 中位数", "Median TTK"),
+                &format!("{:.0} ms", sum.median_ttk_ms),
+                palette::VIOLET,
+                false,
+            );
+        } else {
+            render_simple_stat_card(
+                &mut cols[2],
+                tr(lang, "TTK 中位数", "Median TTK"),
+                tr(lang, "有效击杀不足，暂无数据", "Not enough valid kills"),
+                palette::TEXT_MUTED,
+                true,
+            );
+        }
+    });
+}
+
+fn render_simple_stat_card(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    accent: Color32,
+    value_is_message: bool,
+) {
+    egui::Frame::none()
+        .fill(palette::BG_CARD)
+        .stroke(Stroke::new(1.0, palette::BORDER))
+        .rounding(Rounding::same(14.0))
+        .inner_margin(Margin::symmetric(18.0, 16.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(92.0);
+            ui.label(
+                RichText::new(label)
+                    .size(12.0)
+                    .strong()
+                    .color(palette::TEXT_SECONDARY),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(value)
+                    .size(if value_is_message { 15.0 } else { 28.0 })
+                    .strong()
+                    .color(accent),
+            );
+        });
+}
+
 fn render_global_kpi_ribbon(
     ui: &mut egui::Ui,
     report: &AiCoachSessionReport,
@@ -4876,6 +5105,7 @@ fn render_global_kpi_ribbon(
         score_sub,
         palette::GOLD,
         cmp_delta_1,
+        None,
     );
 
     // 2. Accuracy
@@ -4926,6 +5156,7 @@ fn render_global_kpi_ribbon(
         acc_sub,
         acc_color,
         cmp_delta_2,
+        None,
     );
 
     // 3. TTK (Avg / Med / P90)
@@ -4936,7 +5167,10 @@ fn render_global_kpi_ribbon(
         "—".to_string()
     };
     let ttk_sub = if ttk_valid {
-        format!("Med {:.0}  •  P90 {:.0} ms", sum.median_ttk_ms, sum.p90_ttk_ms)
+        format!(
+            "Med {:.0}  •  P90 {:.0} ms",
+            sum.median_ttk_ms, sum.p90_ttk_ms
+        )
     } else if lang == UiLang::Zh {
         format!("{} 击杀 · 无 TTK 样本", sum.kills_total)
     } else {
@@ -4944,7 +5178,10 @@ fn render_global_kpi_ribbon(
     };
     let cmp_delta_3 = compare_report.and_then(|cmp| {
         if ttk_valid
-            && ttk_sample_valid(cmp.overall_summary.avg_ttk_ms, cmp.overall_summary.kills_total)
+            && ttk_sample_valid(
+                cmp.overall_summary.avg_ttk_ms,
+                cmp.overall_summary.kills_total,
+            )
         {
             Some(format_kpi_compare_delta(
                 lang,
@@ -4964,6 +5201,7 @@ fn render_global_kpi_ribbon(
         ttk_sub,
         palette::CYAN,
         cmp_delta_3,
+        Some(crate::gui::glossary::texts::TTK_FUNNEL),
     );
 
     // 4 ~ 6 按会话口径分流
@@ -4989,7 +5227,7 @@ fn render_global_kpi_ribbon(
                 )
             });
             let c4 = (
-                tr(lang, "首次落点在靶 (On-Target)", "Initial On-Target"),
+                tr(lang, "首发落点在靶 (On-Target)", "Initial On-Target"),
                 format!("{:.1}%", ilc.on_target_initial),
                 format!(
                     "{} {:.1}%  •  {} {:.1}%",
@@ -5000,6 +5238,7 @@ fn render_global_kpi_ribbon(
                 ),
                 ont_color,
                 cmp_d4,
+                Some(crate::gui::glossary::texts::INITIAL_ACQUISITION),
             );
 
             let eff_pct = sw.avg_path_efficiency_ratio * 100.0;
@@ -5023,12 +5262,11 @@ fn render_global_kpi_ribbon(
                 ),
                 palette::VIOLET,
                 cmp_d5,
+                Some(crate::gui::glossary::texts::PATH_EFFICIENCY),
             );
 
             let click_misses = sm.click_disturbance.click_tension_induced_misses_count;
-            let mech_color = if sm.high_freq_tremor_8_25hz_power_ratio > 0.18
-                || click_misses >= 5
-            {
+            let mech_color = if sm.high_freq_tremor_8_25hz_power_ratio > 0.18 || click_misses >= 5 {
                 palette::RED
             } else if click_misses >= 2 {
                 palette::AMBER
@@ -5055,6 +5293,7 @@ fn render_global_kpi_ribbon(
                 ),
                 mech_color,
                 cmp_d6,
+                Some(crate::gui::glossary::texts::JERK),
             );
             (c4, c5, c6)
         }
@@ -5093,6 +5332,7 @@ fn render_global_kpi_ribbon(
                 gain_sub,
                 tot_color,
                 cmp_d4,
+                None,
             );
 
             let eff_pct = sw.avg_path_efficiency_ratio * 100.0;
@@ -5129,6 +5369,7 @@ fn render_global_kpi_ribbon(
                 eff_sub,
                 palette::VIOLET,
                 cmp_d5,
+                Some(crate::gui::glossary::texts::PATH_EFFICIENCY),
             );
 
             let tremor = sm.high_freq_tremor_8_25hz_power_ratio;
@@ -5155,6 +5396,7 @@ fn render_global_kpi_ribbon(
                 format!("{} {:.3}", tr(lang, "8-25Hz 震颤", "Tremor"), tremor),
                 mech_color,
                 cmp_d6,
+                Some(crate::gui::glossary::texts::JERK),
             );
             (c4, c5, c6)
         }
@@ -5183,6 +5425,7 @@ fn render_global_kpi_ribbon(
                 tr(lang, "击杀后停火切靶耗时", "Post-kill stop delay").to_string(),
                 ok_color,
                 cmp_d4,
+                None,
             );
 
             let cmp_d5 = compare_report.map(|cmp| {
@@ -5198,9 +5441,14 @@ fn render_global_kpi_ribbon(
             let c5 = (
                 tr(lang, "轨迹平滑度 (LDLJ)", "Smoothness (LDLJ)"),
                 format!("{:.2}", sm.log_dimensionless_jerk_avg),
-                format!("{} {:.3}", tr(lang, "速度 CV", "Vel CV"), sm.velocity_cv_steady),
+                format!(
+                    "{} {:.3}",
+                    tr(lang, "速度 CV", "Vel CV"),
+                    sm.velocity_cv_steady
+                ),
                 palette::CYAN,
                 cmp_d5,
+                Some(crate::gui::glossary::texts::JERK),
             );
 
             let tremor = sm.high_freq_tremor_8_25hz_power_ratio;
@@ -5233,6 +5481,7 @@ fn render_global_kpi_ribbon(
                 .to_string(),
                 tremor_color,
                 cmp_d6,
+                Some(crate::gui::glossary::texts::TREMOR),
             );
             (c4, c5, c6)
         }
@@ -5246,11 +5495,7 @@ fn render_global_kpi_ribbon(
     let (speed_head, speed_sub) = match cur_speed {
         Some((avg_deg_s, max_deg_s)) => (
             format!("{:.0} °/s", avg_deg_s),
-            format!(
-                "{} {:.0} °/s",
-                tr(lang, "最高速度", "Max Speed"),
-                max_deg_s
-            ),
+            format!("{} {:.0} °/s", tr(lang, "最高速度", "Max Speed"), max_deg_s),
         ),
         None => (
             "—".to_string(),
@@ -5276,12 +5521,13 @@ fn render_global_kpi_ribbon(
         speed_sub,
         palette::SKY,
         cmp_delta_7,
+        None,
     );
 
     let cards = [card1, card2, card3, card4, card5, card6, card7];
     if ui.available_width() >= 980.0 {
         ui.columns(7, |cols| {
-            for (idx, (title, val, sub, color, delta)) in cards.iter().enumerate() {
+            for (idx, (title, val, sub, color, delta, help)) in cards.iter().enumerate() {
                 render_kpi_card_with_compare(
                     &mut cols[idx],
                     title,
@@ -5289,12 +5535,13 @@ fn render_global_kpi_ribbon(
                     sub,
                     *color,
                     delta.as_ref().map(|(s, c)| (s.as_str(), *c)),
+                    *help,
                 );
             }
         });
     } else {
         ui.columns(4, |cols| {
-            for (idx, (title, val, sub, color, delta)) in cards[..4].iter().enumerate() {
+            for (idx, (title, val, sub, color, delta, help)) in cards[..4].iter().enumerate() {
                 render_kpi_card_with_compare(
                     &mut cols[idx],
                     title,
@@ -5302,12 +5549,13 @@ fn render_global_kpi_ribbon(
                     sub,
                     *color,
                     delta.as_ref().map(|(s, c)| (s.as_str(), *c)),
+                    *help,
                 );
             }
         });
         ui.add_space(8.0);
         ui.columns(3, |cols| {
-            for (idx, (title, val, sub, color, delta)) in cards[4..].iter().enumerate() {
+            for (idx, (title, val, sub, color, delta, help)) in cards[4..].iter().enumerate() {
                 render_kpi_card_with_compare(
                     &mut cols[idx],
                     title,
@@ -5315,6 +5563,7 @@ fn render_global_kpi_ribbon(
                     sub,
                     *color,
                     delta.as_ref().map(|(s, c)| (s.as_str(), *c)),
+                    *help,
                 );
             }
         });
@@ -5442,7 +5691,11 @@ mod tests {
         assert_eq!(history_ttk_values(&hist), vec![250.19, 80.0]);
         let vals = history_ttk_values(&hist);
         let avg = vals.iter().sum::<f32>() / vals.len() as f32;
-        assert!((avg - 165.095).abs() < 1e-3, "均值应为 165.095，实际 {}", avg);
+        assert!(
+            (avg - 165.095).abs() < 1e-3,
+            "均值应为 165.095，实际 {}",
+            avg
+        );
         let pb = vals.iter().copied().fold(f32::INFINITY, f32::min);
         assert!((pb - 80.0).abs() < 1e-6, "PB 应为 80.0，实际 {}", pb);
     }
@@ -5634,7 +5887,14 @@ mod tests {
             ScenarioCategory::Static
         );
         assert_eq!(
-            classify_scenario_category("ww5t Voltaic Slightly Larger", false, false, 127, 142, 420.0),
+            classify_scenario_category(
+                "ww5t Voltaic Slightly Larger",
+                false,
+                false,
+                127,
+                142,
+                420.0
+            ),
             ScenarioCategory::Static
         );
         assert_eq!(
@@ -5794,24 +6054,26 @@ mod tests {
         assert_eq!(combo, vec!["StaticSwitchingVox"]);
 
         // 不匹配组合返回空
-        assert!(sessions
-            .iter()
-            .filter(|s| {
-                matches_session_filters(
-                    s,
-                    "",
-                    Some("2026-11-22"),
-                    Some(ScenarioCategory::Tracking),
-                )
-            })
-            .count()
-            == 0);
+        assert!(
+            sessions
+                .iter()
+                .filter(|s| {
+                    matches_session_filters(
+                        s,
+                        "",
+                        Some("2026-11-22"),
+                        Some(ScenarioCategory::Tracking),
+                    )
+                })
+                .count()
+                == 0
+        );
     }
 
     #[test]
     fn test_scenario_filter_orders_by_most_recent_and_matches_exact() {
-        let mk_timed =
-            |name: &str, epoch_ms: u64, date_label: &str, cat: ScenarioCategory| SessionSummaryEntry {
+        let mk_timed = |name: &str, epoch_ms: u64, date_label: &str, cat: ScenarioCategory| {
+            SessionSummaryEntry {
                 path: PathBuf::from(format!("{}_{}.json", name, epoch_ms)),
                 file_name: format!("{}_{}.json", name, epoch_ms),
                 scenario_name: name.to_string(),
@@ -5836,7 +6098,8 @@ mod tests {
                 modified_epoch_secs: 0,
                 duration_sec: 60.0,
                 cm_per_360: None,
-            };
+            }
+        };
 
         let sessions = vec![
             // 最新打过（只有 1 局，但时间最新 -> 必须排在最上方 index 0）
@@ -5916,40 +6179,45 @@ mod tests {
     fn test_filter_same_scenario_time_scopes_and_custom_range() {
         const DAY_MS: u64 = 86_400_000;
         let anchor_ms = 1_795_891_200_000_u64; // 锚点参考时间
-        let mk_entry = |name: &str,
-                        day: &str,
-                        offset_days: u64,
-                        is_synthetic: bool,
-                        is_empty_run: bool| SessionSummaryEntry {
-            path: PathBuf::from(format!("{}_{}_{}.json", name, day, offset_days)),
-            file_name: format!("{}_{}.json", day, offset_days),
-            scenario_name: name.to_string(),
-            scenario_hash: "abc123".to_string(),
-            timestamp_utc: format!("{}T12:00:00Z", day),
-            epoch_ms: anchor_ms.saturating_sub(offset_days * DAY_MS),
-            date_label: format!("{} 12:00", day),
-            date_day: day.to_string(),
-            category: ScenarioCategory::Static,
-            coordinate_system: "view_aligned_target_plane_normalized_uv".to_string(),
-            is_backfill: false,
-            is_synthetic,
-            is_empty_run,
-            official_score: 100.0,
-            accuracy_pct: 90.0,
-            kills_total: 80,
-            avg_ttk_ms: 400.0,
-            on_target_initial_pct: 70.0,
-            overshoot_pct: 15.0,
-            ldlj: -4.0,
-            path_eff_pct: 92.0,
-            modified_epoch_secs: 0,
-            duration_sec: 60.0,
-            cm_per_360: None,
-        };
+        let mk_entry =
+            |name: &str, day: &str, offset_days: u64, is_synthetic: bool, is_empty_run: bool| {
+                SessionSummaryEntry {
+                    path: PathBuf::from(format!("{}_{}_{}.json", name, day, offset_days)),
+                    file_name: format!("{}_{}.json", day, offset_days),
+                    scenario_name: name.to_string(),
+                    scenario_hash: "abc123".to_string(),
+                    timestamp_utc: format!("{}T12:00:00Z", day),
+                    epoch_ms: anchor_ms.saturating_sub(offset_days * DAY_MS),
+                    date_label: format!("{} 12:00", day),
+                    date_day: day.to_string(),
+                    category: ScenarioCategory::Static,
+                    coordinate_system: "view_aligned_target_plane_normalized_uv".to_string(),
+                    is_backfill: false,
+                    is_synthetic,
+                    is_empty_run,
+                    official_score: 100.0,
+                    accuracy_pct: 90.0,
+                    kills_total: 80,
+                    avg_ttk_ms: 400.0,
+                    on_target_initial_pct: 70.0,
+                    overshoot_pct: 15.0,
+                    ldlj: -4.0,
+                    path_eff_pct: 92.0,
+                    modified_epoch_secs: 0,
+                    duration_sec: 60.0,
+                    cm_per_360: None,
+                }
+            };
 
         let entries = vec![
             mk_entry("1wall 6targets small", "2026-11-28", 0, false, false),
-            mk_entry("1wall 6targets small (Live Capture)", "2026-11-24", 4, false, false),
+            mk_entry(
+                "1wall 6targets small (Live Capture)",
+                "2026-11-24",
+                4,
+                false,
+                false,
+            ),
             mk_entry("1wall 6targets small", "2026-11-10", 18, false, false),
             mk_entry("1wall 6targets small", "2026-08-01", 119, false, false),
             mk_entry("1wall 6targets small", "2025-05-01", 576, false, false),
@@ -6064,7 +6332,10 @@ mod tests {
         };
         r_click_1.accuracy_heatmap.coordinate_system =
             "view_aligned_target_plane_normalized_uv".to_string();
-        r_click_1.accuracy_heatmap.radial_zone_pct.bullseye_0_to_0_33 = 60.0;
+        r_click_1
+            .accuracy_heatmap
+            .radial_zone_pct
+            .bullseye_0_to_0_33 = 60.0;
         r_click_1.flick_kinetics.total_flicks_analyzed = 1;
         r_click_1.shot_events.push(ShotEventRecord {
             shot_id: 1,
@@ -6089,7 +6360,10 @@ mod tests {
         r_backfill.overall_summary.kills_total = 8;
         r_backfill.accuracy_heatmap.coordinate_system =
             "backfilled_rawinput_only_no_3d_target_pos".to_string();
-        r_backfill.accuracy_heatmap.radial_zone_pct.bullseye_0_to_0_33 = 100.0;
+        r_backfill
+            .accuracy_heatmap
+            .radial_zone_pct
+            .bullseye_0_to_0_33 = 100.0;
         r_backfill.shot_events.push(ShotEventRecord {
             shot_id: 1,
             t_ms: 800.0,
@@ -6100,17 +6374,21 @@ mod tests {
             ..Default::default()
         });
 
-        let click_agg = aggregate_same_scenario_reports(
-            &[r_click_1, r_backfill],
-            "1wall 6targets small",
-        )
-        .expect("点击类聚合应成功");
+        let click_agg =
+            aggregate_same_scenario_reports(&[r_click_1, r_backfill], "1wall 6targets small")
+                .expect("点击类聚合应成功");
         assert_eq!(click_agg.run_count, 2);
         assert_eq!(click_agg.valid_3d_runs, 1);
         assert!((click_agg.best_score - 120.0).abs() < 1e-4);
         assert!((click_agg.min_score - 100.0).abs() < 1e-4);
         assert!(
-            (click_agg.report.accuracy_heatmap.radial_zone_pct.bullseye_0_to_0_33 - 60.0).abs()
+            (click_agg
+                .report
+                .accuracy_heatmap
+                .radial_zone_pct
+                .bullseye_0_to_0_33
+                - 60.0)
+                .abs()
                 < 1e-3,
             "回填局不应污染 3D 五环靶心率"
         );
@@ -6190,13 +6468,13 @@ mod tests {
             ..Default::default()
         });
 
-        let track_agg = aggregate_same_scenario_reports(
-            &[t2_legacy, t1],
-            "Smoothbot Voltaic Easy",
-        )
-        .expect("跟枪类聚合应成功");
+        let track_agg = aggregate_same_scenario_reports(&[t2_legacy, t1], "Smoothbot Voltaic Easy")
+            .expect("跟枪类聚合应成功");
         assert!(track_agg.report.is_beam_tracking_session);
-        assert!(track_agg.report.shot_events.is_empty(), "跟枪聚合不保留 tick shot_events");
+        assert!(
+            track_agg.report.shot_events.is_empty(),
+            "跟枪聚合不保留 tick shot_events"
+        );
         let grid = track_agg
             .report
             .accuracy_heatmap
@@ -6219,10 +6497,22 @@ mod tests {
         assert_eq!(tr(UiLang::Zh, "中文标题", "English Title"), "中文标题");
         assert_eq!(tr(UiLang::En, "中文标题", "English Title"), "English Title");
         assert_eq!(ScenarioCategory::Tracking.label_i18n(UiLang::Zh), "跟枪");
-        assert_eq!(ScenarioCategory::Tracking.label_i18n(UiLang::En), "Tracking");
-        assert_eq!(ScenarioTimeScope::CurrentRun.label_i18n(UiLang::Zh), "当前对局");
-        assert_eq!(ScenarioTimeScope::CurrentRun.label_i18n(UiLang::En), "Current Run");
-        assert_eq!(ScenarioTimeScope::CustomDateRange.label_i18n(UiLang::En), "Custom");
+        assert_eq!(
+            ScenarioCategory::Tracking.label_i18n(UiLang::En),
+            "Tracking"
+        );
+        assert_eq!(
+            ScenarioTimeScope::CurrentRun.label_i18n(UiLang::Zh),
+            "当前对局"
+        );
+        assert_eq!(
+            ScenarioTimeScope::CurrentRun.label_i18n(UiLang::En),
+            "Current Run"
+        );
+        assert_eq!(
+            ScenarioTimeScope::CustomDateRange.label_i18n(UiLang::En),
+            "Custom"
+        );
         assert_eq!(ShotFilter::HitsOnly.label_i18n(UiLang::En), "Hits");
     }
 

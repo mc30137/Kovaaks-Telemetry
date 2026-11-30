@@ -1490,16 +1490,22 @@ pub(crate) fn render_sens_lab_page(
                     // ── 顶部标题栏与纯客观 AI 裁判包操作区 ─────────────────────────────
                     ui.horizontal_wrapped(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(tr(
-                                    lang,
-                                    "灵敏度教练 · Sensitivity Coach",
-                                    "Sensitivity Coach",
-                                ))
-                                .size(21.0)
-                                .strong()
-                                .color(palette::TEXT_PRIMARY),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "灵敏度教练 · Sensitivity Coach",
+                                        "Sensitivity Coach",
+                                    ))
+                                    .size(21.0)
+                                    .strong()
+                                    .color(palette::TEXT_PRIMARY),
+                                );
+                                crate::gui::glossary::help_marker(
+                                    ui,
+                                    crate::gui::glossary::texts::SENS_GATING,
+                                );
+                            });
                             ui.label(
                                 RichText::new(tr(
                                     lang,

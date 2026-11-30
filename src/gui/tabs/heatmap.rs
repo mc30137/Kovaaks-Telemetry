@@ -209,9 +209,10 @@ impl TelemetryTab for HeatmapTab {
 
         let mut render_left = |ui: &mut egui::Ui| {
             // 左侧：Aimlabs 3D 热力球 (新版) / 经典靶面玫瑰环 (旧版)，支持随时切换
-            render_section_card_with_badge(
+            render_section_card_with_badge_help(
                 ui,
                 left_card_title,
+                crate::gui::glossary::texts::HEATMAP,
                 &acc_badge,
                 acc_badge_color,
                 |ui| {
@@ -1182,7 +1183,7 @@ impl HeatmapTab {
                 }
                 // 将落点约束在 r <= 2.45 内以便外圈可见
                 let r_raw = (shot.u_norm * shot.u_norm + shot.v_norm * shot.v_norm).sqrt();
-                let (u_draw, v_draw) = if r_raw > 2.45 && r_raw > 0.0 {
+                let (u_draw, v_draw) = if r_raw > 2.45 {
                     let scale = 2.45 / r_raw;
                     (shot.u_norm * scale, shot.v_norm * scale)
                 } else {

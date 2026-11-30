@@ -48,6 +48,26 @@ const TPL_RECORDER_PY: &str = include_str!("../../assets/ai_coach_template/recor
 const TPL_MAKE_BRIEF_BAT: &str = include_str!("../../assets/ai_coach_template/make-brief.bat");
 const TPL_RECORDER_CTL_BAT: &str = include_str!("../../assets/ai_coach_template/recorder_ctl.bat");
 
+/// 界面信息密度模式。
+///
+/// - `Simple`：默认模式，仅保留核心入口与核心数据，高阶图表入口隐藏。
+/// - `Professional`：展开全部图表、统计视图与本地自动化工作流。
+///
+/// `#[serde(default)]` + `Default = Simple` 保证旧配置文件可无缝升级。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppUiMode {
+    #[default]
+    Simple,
+    Professional,
+}
+
+impl AppUiMode {
+    pub fn is_simple(self) -> bool {
+        matches!(self, Self::Simple)
+    }
+}
+
 /// 软件全局配置结构
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
@@ -57,6 +77,11 @@ pub struct AppSettings {
     /// 界面语言偏好（`"zh"` 或 `"en"`，空值默认中文）
     #[serde(default)]
     pub ui_lang: String,
+    /// 界面信息密度模式（默认简洁，专业模式展开高阶图表）
+    ///
+    /// 铁律：新增字段必须带 `#[serde(default)]`，保证旧配置文件反序列化不失败。
+    #[serde(default)]
+    pub ui_mode: AppUiMode,
     /// 可选手动覆盖 KovaaK's (`FPSAimTrainer`) 游戏目录（为空时自动遍历 Steam 库探测）
     #[serde(default)]
     pub kovaaks_game_dir: String,
@@ -239,7 +264,8 @@ pub const GRIP_PRESETS: &[GripPreset] = &[
         zh_name: "内扣前抓握 (Pincer Claw)",
         en_name: "Pincer Claw",
         zh_brief: "小鱼际贴尾并伴拇指/无名指内扣夹持，急停锁点稳、防横向过度夹捏。",
-        en_brief: "Hypothenar contact with thumb/ring finger pinch; steady stops if grip stays light.",
+        en_brief:
+            "Hypothenar contact with thumb/ring finger pinch; steady stops if grip stays light.",
     },
     GripPreset {
         key: "tilted_claw",
@@ -280,41 +306,43 @@ pub fn resolve_effective_sensitivity_meta(
 ) -> Option<SensitivityMeta> {
     let dpi = if (100..=32000).contains(&settings.mouse_dpi) {
         settings.mouse_dpi
-    } else if let Some(d_dpi) = detected.and_then(|d| d.dpi).filter(|&v| (100..=32000).contains(&v)) {
+    } else if let Some(d_dpi) = detected
+        .and_then(|d| d.dpi)
+        .filter(|&v| (100..=32000).contains(&v))
+    {
         d_dpi
     } else {
         800
     };
 
-    let (sens, scale, source) = if settings.horizontal_sens > 0.0
-        && settings.horizontal_sens.is_finite()
-    {
-        let sc = if settings.sens_scale.trim().is_empty() {
-            detected
-                .map(|d| d.sens_scale.as_str())
-                .unwrap_or("valorant")
+    let (sens, scale, source) =
+        if settings.horizontal_sens > 0.0 && settings.horizontal_sens.is_finite() {
+            let sc = if settings.sens_scale.trim().is_empty() {
+                detected
+                    .map(|d| d.sens_scale.as_str())
+                    .unwrap_or("valorant")
+            } else {
+                settings.sens_scale.as_str()
+            };
+            (
+                settings.horizontal_sens,
+                normalize_sens_scale(sc).to_string(),
+                "manual_settings".to_string(),
+            )
+        } else if let Some(d) = detected {
+            let sc = if settings.sens_scale.trim().is_empty() {
+                d.sens_scale.as_str()
+            } else {
+                settings.sens_scale.as_str()
+            };
+            (
+                d.horizontal_sens,
+                normalize_sens_scale(sc).to_string(),
+                "auto_weaponsettings_ini".to_string(),
+            )
         } else {
-            settings.sens_scale.as_str()
+            return None;
         };
-        (
-            settings.horizontal_sens,
-            normalize_sens_scale(sc).to_string(),
-            "manual_settings".to_string(),
-        )
-    } else if let Some(d) = detected {
-        let sc = if settings.sens_scale.trim().is_empty() {
-            d.sens_scale.as_str()
-        } else {
-            settings.sens_scale.as_str()
-        };
-        (
-            d.horizontal_sens,
-            normalize_sens_scale(sc).to_string(),
-            "auto_weaponsettings_ini".to_string(),
-        )
-    } else {
-        return None;
-    };
 
     let cm_per_360 = compute_cm_per_360(dpi, sens, &scale)?;
     Some(SensitivityMeta {
@@ -433,8 +461,13 @@ pub fn sync_hardware_profile_to_ai_coach(
     detected: Option<&DetectedKovaaksSens>,
 ) -> Result<(), String> {
     let memory_dir = ai_coach_dir_for_save_dir(save_dir).join("memory");
-    fs::create_dir_all(&memory_dir)
-        .map_err(|e| format!("创建 AI Coach memory 目录失败 ({}): {}", memory_dir.display(), e))?;
+    fs::create_dir_all(&memory_dir).map_err(|e| {
+        format!(
+            "创建 AI Coach memory 目录失败 ({}): {}",
+            memory_dir.display(),
+            e
+        )
+    })?;
     let profile_path = memory_dir.join("player_profile.md");
     let existing = if profile_path.is_file() {
         fs::read_to_string(&profile_path)
@@ -485,12 +518,7 @@ pub fn sync_hardware_profile_to_ai_coach(
     {
         if s_idx <= e_idx {
             let after_end = e_idx + AUTO_HW_END.len();
-            format!(
-                "{}{}{}",
-                &existing[..s_idx],
-                block,
-                &existing[after_end..]
-            )
+            format!("{}{}{}", &existing[..s_idx], block, &existing[after_end..])
         } else {
             format!("{}\n\n{}\n", existing.trim_end(), block)
         }
@@ -511,8 +539,7 @@ pub fn sync_hardware_profile_to_ai_coach(
         format!("{}\n\n{}\n", existing.trim_end(), block)
     };
 
-    fs::write(&profile_path, updated)
-        .map_err(|e| format!("写入 player_profile.md 失败: {}", e))
+    fs::write(&profile_path, updated).map_err(|e| format!("写入 player_profile.md 失败: {}", e))
 }
 
 /// 生成 `AI Coach` 工作区文件的结果明细
@@ -546,9 +573,14 @@ pub fn save_app_settings(data_root: &Path, settings: &AppSettings) -> Result<(),
     fs::create_dir_all(data_root)
         .map_err(|e| format!("创建配置根目录失败 ({}): {}", data_root.display(), e))?;
     let path = data_root.join(SETTINGS_FILE_NAME);
-    let json = serde_json::to_string_pretty(settings)
-        .map_err(|e| format!("序列化配置失败: {}", e))?;
+    let json =
+        serde_json::to_string_pretty(settings).map_err(|e| format!("序列化配置失败: {}", e))?;
     fs::write(&path, json).map_err(|e| format!("写入配置文件失败 ({}): {}", path.display(), e))
+}
+
+/// 根据用户配置解析生效的界面模式（旧配置缺字段时按 `Simple` 兜底）
+pub fn effective_ui_mode(settings: &AppSettings) -> AppUiMode {
+    settings.ui_mode
 }
 
 /// 根据用户配置解析生效的「对局数据保存根目录」（为空时使用 `<data_root>/output`）
@@ -629,8 +661,7 @@ pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, St
         &memory_dir,
         &data_runs_dir,
     ] {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("创建目录失败 ({}): {}", dir.display(), e))?;
+        fs::create_dir_all(dir).map_err(|e| format!("创建目录失败 ({}): {}", dir.display(), e))?;
     }
 
     let mut report = ScaffoldReport {
@@ -797,8 +828,7 @@ fn run_windows_folder_picker_sync(_initial_dir: Option<&Path>) -> Result<Option<
 
 /// 在系统文件资源管理器中打开目标文件夹（若目录不存在则先创建）
 pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("创建目标目录失败 ({}): {}", dir.display(), e))?;
+    fs::create_dir_all(dir).map_err(|e| format!("创建目标目录失败 ({}): {}", dir.display(), e))?;
     #[cfg(windows)]
     {
         Command::new("explorer.exe")
@@ -809,15 +839,17 @@ pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        Err(format!("非 Windows 环境无法调用 explorer.exe: {}", dir.display()))
+        Err(format!(
+            "非 Windows 环境无法调用 explorer.exe: {}",
+            dir.display()
+        ))
     }
 }
 
 /// 在系统文件资源管理器中打开导出目录；若指定目标文件存在，则在资源管理器中高亮选中该文件，
 /// 方便用户直接拖拽上传到网页端 AI 对话框。
 pub fn open_folder_or_select_file(dir: &Path, highlight_file: Option<&Path>) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("创建目标目录失败 ({}): {}", dir.display(), e))?;
+    fs::create_dir_all(dir).map_err(|e| format!("创建目标目录失败 ({}): {}", dir.display(), e))?;
     #[cfg(windows)]
     {
         if let Some(file) = highlight_file {
@@ -907,12 +939,16 @@ mod tests {
             daily_goal_runs: 30,
             installed_release_tag: "v1.0.1".to_string(),
             installed_exe_size: 17_000_000,
+            ui_mode: AppUiMode::Professional,
             ..Default::default()
         };
         save_app_settings(&root, &custom).expect("应成功保存配置");
         let loaded = load_app_settings(&root);
         assert_eq!(loaded, custom);
-        assert_eq!(format_mouse_summary(&loaded.mouse_model, loaded.mouse_weight_g), "OP1 8k (51g)");
+        assert_eq!(
+            format_mouse_summary(&loaded.mouse_model, loaded.mouse_weight_g),
+            "OP1 8k (51g)"
+        );
         assert_eq!(
             format_mousepad_summary(&loaded.mousepad_surface, &loaded.mousepad_type),
             "软垫（布垫等） · 控制 (Control)"
@@ -939,6 +975,8 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(legacy).expect("旧配置应兼容");
         assert_eq!(parsed.daily_goal_runs, 0);
         assert_eq!(effective_daily_goal_runs(&parsed), 20);
+        // v8：旧配置缺 ui_mode 时默认简洁模式
+        assert_eq!(parsed.ui_mode, AppUiMode::Simple);
     }
 
     #[test]
@@ -1023,21 +1061,32 @@ mod tests {
             assert!(coach_dir.join(req).is_file(), "缺少 {}", req);
         }
         assert!(coach_dir.join("state").join("coach_state.json").is_file());
-        assert!(coach_dir.join("exported_sessions").join("manifest.json").is_file());
+        assert!(coach_dir
+            .join("exported_sessions")
+            .join("manifest.json")
+            .is_file());
         assert!(coach_dir.join("memory").join("player_profile.md").is_file());
         assert!(coach_dir.join("memory").join("coaching_log.md").is_file());
 
         // 模拟本地 Agent 或用户迁入已有分析状态与记忆日志，再次生成不得覆盖
         let state_path = coach_dir.join("state").join("coach_state.json");
         let log_path = coach_dir.join("memory").join("coaching_log.md");
-        fs::write(&state_path, r#"{"schema_version":1,"analyzed":{"a.json":{}}}"#).unwrap();
+        fs::write(
+            &state_path,
+            r#"{"schema_version":1,"analyzed":{"a.json":{}}}"#,
+        )
+        .unwrap();
         fs::write(&log_path, "# 历史教练记录\n- kept").unwrap();
 
         let rep2 = scaffold_ai_coach_workspace(&save_dir).expect("二次生成应成功");
         assert!(rep2.updated_files.contains(&"AGENTS.md".to_string()));
         assert!(rep2.updated_files.contains(&"ac_brief.py".to_string()));
-        assert!(rep2.preserved_files.contains(&"state/coach_state.json".to_string()));
-        assert!(rep2.preserved_files.contains(&"memory/coaching_log.md".to_string()));
+        assert!(rep2
+            .preserved_files
+            .contains(&"state/coach_state.json".to_string()));
+        assert!(rep2
+            .preserved_files
+            .contains(&"memory/coaching_log.md".to_string()));
         assert!(fs::read_to_string(&state_path).unwrap().contains("a.json"));
         assert!(fs::read_to_string(&log_path).unwrap().contains("kept"));
 

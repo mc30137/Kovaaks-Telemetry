@@ -216,6 +216,7 @@ impl TelemetryTab for Polar8WayTab {
                         .size(12.0)
                         .color(palette::TEXT_SECONDARY),
                 );
+                crate::gui::glossary::help_marker(ui, crate::gui::glossary::texts::POLAR_8WAY);
                 ui.selectable_value(
                     &mut self.prefer_tracking_polar_when_both,
                     false,
@@ -240,13 +241,14 @@ impl TelemetryTab for Polar8WayTab {
 
         ui.columns(2, |cols| {
             // 左侧：八方向极坐标雷达图
-            render_section_card(
+            render_section_card_help(
                 &mut cols[0],
                 tr(
                     lang,
                     "八方向极坐标雷达图 (8-Way Polar Radar)",
                     "8-Way Polar Radar",
                 ),
+                crate::gui::glossary::texts::POLAR_8WAY,
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(
@@ -275,11 +277,13 @@ impl TelemetryTab for Polar8WayTab {
                                 if ui
                                     .selectable_label(
                                         active,
-                                        RichText::new(m.label_i18n(lang)).size(11.5).color(if active {
-                                            m.color()
-                                        } else {
-                                            palette::TEXT_SECONDARY
-                                        }),
+                                        RichText::new(m.label_i18n(lang)).size(11.5).color(
+                                            if active {
+                                                m.color()
+                                            } else {
+                                                palette::TEXT_SECONDARY
+                                            },
+                                        ),
                                     )
                                     .clicked()
                                 {
@@ -325,7 +329,11 @@ impl TelemetryTab for Polar8WayTab {
 
                 render_section_card(
                     ui,
-                    tr(lang, "各向异性弱项自动诊断", "Anisotropy Weakness Diagnosis"),
+                    tr(
+                        lang,
+                        "各向异性弱项自动诊断",
+                        "Anisotropy Weakness Diagnosis",
+                    ),
                     |ui| {
                         draw_anisotropy_diagnosis(ui, &sectors, lang);
                     },
@@ -349,7 +357,11 @@ impl Polar8WayTab {
         let radius = avail * 0.36;
 
         painter.rect_filled(rect, Rounding::same(10.0), palette::BG_CANVAS);
-        painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, palette::BORDER));
+        painter.rect_stroke(
+            rect,
+            Rounding::same(10.0),
+            Stroke::new(1.0, palette::BORDER),
+        );
 
         // 4 层同心网格环
         let grid_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(100, 116, 139, 75));
@@ -390,8 +402,22 @@ impl Polar8WayTab {
             let over_vals: [f32; 8] = std::array::from_fn(|i| sectors[i].2.overshoot_pct);
             let under_vals: [f32; 8] = std::array::from_fn(|i| sectors[i].2.undershoot_pct);
 
-            draw_radar_polygon(&painter, center, radius, scale_max, &over_vals, palette::RED);
-            draw_radar_polygon(&painter, center, radius, scale_max, &under_vals, palette::AMBER);
+            draw_radar_polygon(
+                &painter,
+                center,
+                radius,
+                scale_max,
+                &over_vals,
+                palette::RED,
+            );
+            draw_radar_polygon(
+                &painter,
+                center,
+                radius,
+                scale_max,
+                &under_vals,
+                palette::AMBER,
+            );
         } else {
             let vals: [f32; 8] =
                 std::array::from_fn(|i| self.selected_metric.extract(sectors[i].2));
@@ -434,7 +460,11 @@ impl Polar8WayTab {
                         .strong()
                         .color(palette::CYAN),
                     );
-                    ui.label(format!("{}: {:.1}%", tr(lang, "命中率", "Accuracy"), st.acc_pct));
+                    ui.label(format!(
+                        "{}: {:.1}%",
+                        tr(lang, "命中率", "Accuracy"),
+                        st.acc_pct
+                    ));
                     ui.label(format!(
                         "{}: {:.1}%  |  {}: {:.1}%",
                         tr(lang, "过冲", "Overshoot"),
@@ -469,7 +499,11 @@ impl Polar8WayTab {
         let radius = avail * 0.36;
 
         painter.rect_filled(rect, Rounding::same(10.0), palette::BG_CANVAS);
-        painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, palette::BORDER));
+        painter.rect_stroke(
+            rect,
+            Rounding::same(10.0),
+            Stroke::new(1.0, palette::BORDER),
+        );
 
         // 4 层同心网格环
         let grid_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(100, 116, 139, 75));
@@ -510,8 +544,22 @@ impl Polar8WayTab {
             let lag_vals: [f32; 8] = std::array::from_fn(|i| sectors[i].2.lag_pct);
             let lead_vals: [f32; 8] = std::array::from_fn(|i| sectors[i].2.lead_pct);
 
-            draw_radar_polygon(&painter, center, radius, scale_max, &lag_vals, palette::AMBER);
-            draw_radar_polygon(&painter, center, radius, scale_max, &lead_vals, palette::RED);
+            draw_radar_polygon(
+                &painter,
+                center,
+                radius,
+                scale_max,
+                &lag_vals,
+                palette::AMBER,
+            );
+            draw_radar_polygon(
+                &painter,
+                center,
+                radius,
+                scale_max,
+                &lead_vals,
+                palette::RED,
+            );
         } else {
             let vals: [f32; 8] =
                 std::array::from_fn(|i| self.tracking_metric.extract(sectors[i].2));
@@ -672,12 +720,13 @@ impl Polar8WayTab {
                                 tr(lang, "角误差均方根", "Angular error RMS"),
                                 palette::RED,
                             );
-                            render_kpi_card(
+                            render_kpi_card_help(
                                 &mut cols[3],
                                 tr(lang, "变向反应延迟", "Reversal Latency"),
                                 &format!("{:.1} ms", tr_data.reversal_reaction_latency_ms_avg),
                                 tr(lang, "目标折返响应耗时", "Direction-reversal lag"),
                                 palette::AMBER,
+                                crate::gui::glossary::texts::DIRECTION_LAG,
                             );
                         });
                     }
@@ -699,13 +748,14 @@ impl Polar8WayTab {
 
         ui.columns(2, |cols| {
             // 左侧：跟枪八方向极坐标雷达图
-            render_section_card(
+            render_section_card_help(
                 &mut cols[0],
                 tr(
                     lang,
                     "跟枪八方向极坐标雷达图 (按目标移动方向)",
                     "Tracking 8-Way Polar Radar (By Target Motion)",
                 ),
+                crate::gui::glossary::texts::POLAR_8WAY,
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(
@@ -734,11 +784,13 @@ impl Polar8WayTab {
                                 if ui
                                     .selectable_label(
                                         active,
-                                        RichText::new(m.label_i18n(lang)).size(11.5).color(if active {
-                                            m.color()
-                                        } else {
-                                            palette::TEXT_SECONDARY
-                                        }),
+                                        RichText::new(m.label_i18n(lang)).size(11.5).color(
+                                            if active {
+                                                m.color()
+                                            } else {
+                                                palette::TEXT_SECONDARY
+                                            },
+                                        ),
                                     )
                                     .clicked()
                                 {
@@ -768,13 +820,14 @@ impl Polar8WayTab {
 
             // 右侧：跟枪八方向动力学对比矩阵 + 自动诊断
             cols[1].vertical(|ui| {
-                render_section_card(
+                render_section_card_help(
                     ui,
                     tr(
                         lang,
                         "跟枪八方向动力学对比矩阵 (按目标运动方向)",
                         "Tracking 8-Way Kinetics Matrix (By Target Motion)",
                     ),
+                    crate::gui::glossary::texts::POLAR_8WAY,
                     |ui| {
                         draw_tracking_anisotropy_table(ui, &sectors, lang);
                     },
@@ -784,7 +837,11 @@ impl Polar8WayTab {
 
                 render_section_card(
                     ui,
-                    tr(lang, "跟枪方向各向异性自动诊断", "Tracking Directional Diagnosis"),
+                    tr(
+                        lang,
+                        "跟枪方向各向异性自动诊断",
+                        "Tracking Directional Diagnosis",
+                    ),
                     |ui| {
                         draw_tracking_anisotropy_diagnosis(ui, &sectors, lang);
                     },
@@ -911,15 +968,13 @@ fn draw_anisotropy_table(
                     (*dir).to_string()
                 };
 
-                ui.label(
-                    RichText::new(dir_label).strong().color(if is_worst_acc {
-                        palette::RED
-                    } else if is_worst_over {
-                        palette::AMBER
-                    } else {
-                        palette::TEXT_PRIMARY
-                    }),
-                );
+                ui.label(RichText::new(dir_label).strong().color(if is_worst_acc {
+                    palette::RED
+                } else if is_worst_over {
+                    palette::AMBER
+                } else {
+                    palette::TEXT_PRIMARY
+                }));
 
                 ui.label(RichText::new(format!("{}", st.count)).color(palette::TEXT_SECONDARY));
 
@@ -953,12 +1008,9 @@ fn draw_anisotropy_table(
                     RichText::new(format!("{:.1}%", st.undershoot_pct))
                         .color(palette::TEXT_SECONDARY),
                 );
+                ui.label(RichText::new(format!("{:.0}", st.avg_peak_vel)).color(palette::CYAN));
                 ui.label(
-                    RichText::new(format!("{:.0}", st.avg_peak_vel)).color(palette::CYAN),
-                );
-                ui.label(
-                    RichText::new(format!("{:.1}%", st.path_eff * 100.0))
-                        .color(palette::VIOLET),
+                    RichText::new(format!("{:.1}%", st.path_eff * 100.0)).color(palette::VIOLET),
                 );
                 ui.end_row();
             }
@@ -1130,15 +1182,13 @@ fn draw_tracking_anisotropy_table(
                     dir.to_string()
                 };
 
-                ui.label(
-                    RichText::new(dir_label).strong().color(if is_worst_tot {
-                        palette::RED
-                    } else if is_worst_rmse {
-                        palette::AMBER
-                    } else {
-                        palette::TEXT_PRIMARY
-                    }),
-                );
+                ui.label(RichText::new(dir_label).strong().color(if is_worst_tot {
+                    palette::RED
+                } else if is_worst_rmse {
+                    palette::AMBER
+                } else {
+                    palette::TEXT_PRIMARY
+                }));
 
                 ui.label(
                     RichText::new(format!("{:.2}s", st.duration_sec))
@@ -1182,20 +1232,20 @@ fn draw_tracking_anisotropy_table(
                         palette::TEXT_PRIMARY
                     }),
                 );
-                ui.label(
-                    RichText::new(format!("{:.1}%", st.lag_pct)).color(if st.lag_pct >= 45.0 {
+                ui.label(RichText::new(format!("{:.1}%", st.lag_pct)).color(
+                    if st.lag_pct >= 45.0 {
                         palette::AMBER
                     } else {
                         palette::TEXT_SECONDARY
-                    }),
-                );
-                ui.label(
-                    RichText::new(format!("{:.1}%", st.lead_pct)).color(if st.lead_pct >= 45.0 {
+                    },
+                ));
+                ui.label(RichText::new(format!("{:.1}%", st.lead_pct)).color(
+                    if st.lead_pct >= 45.0 {
                         palette::RED
                     } else {
                         palette::TEXT_SECONDARY
-                    }),
-                );
+                    },
+                ));
                 ui.end_row();
             }
         });

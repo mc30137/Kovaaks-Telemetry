@@ -21,7 +21,7 @@ use std::thread;
 use eframe::egui::{self, Align, Layout, Margin, RichText, Rounding, ScrollArea, Stroke, Vec2};
 
 use crate::gui::i18n::{tr, UiLang};
-use crate::gui::settings::{ai_coach_dir_for_save_dir, sessions_dir_for_save_dir};
+use crate::gui::settings::{ai_coach_dir_for_save_dir, sessions_dir_for_save_dir, AppUiMode};
 use crate::gui::theme::palette;
 use crate::gui::widgets::render_segmented_pill_bar;
 
@@ -217,6 +217,8 @@ pub struct AiCoachPanel {
     profile_view: ProfileViewState,
     reconcile_log: ReconcileLogState,
     last_loaded_scenario: String,
+    /// 简洁模式「复制数据与提示词」的最近一次反馈
+    simple_copy_status: Option<(bool, String)>,
 }
 
 impl Default for AiCoachPanel {
@@ -242,6 +244,7 @@ impl Default for AiCoachPanel {
             profile_view: ProfileViewState::NoWorkspace,
             reconcile_log: ReconcileLogState::Missing,
             last_loaded_scenario: String::new(),
+            simple_copy_status: None,
         };
         panel.reload_profile_and_log(Path::new("output"));
         panel
@@ -440,8 +443,15 @@ impl AiCoachPanel {
         current_scenario: &str,
         sessions_dir: &Path,
         lang: UiLang,
+        ui_mode: AppUiMode,
     ) {
         let output_dir = sessions_dir.parent().unwrap_or(sessions_dir).to_path_buf();
+
+        // 简洁模式：隐藏本地 Agent 自动化工作流，只保留手动复制数据与提示词入口。
+        if ui_mode.is_simple() {
+            self.render_simple_mode_view(ui, current_scenario, sessions_dir, lang);
+            return;
+        }
 
         // 若用户切换了左侧场景且当前还没有生成过任何简报，提示当前绑定的场景名
         if self.last_loaded_scenario != current_scenario && !current_scenario.is_empty() {
@@ -508,9 +518,18 @@ impl AiCoachPanel {
                         ui,
                         &mut self.sub_view,
                         &[
-                            (CoachSubView::BriefOutput, tr(lang, "单局教练简报", "Session Brief")),
-                            (CoachSubView::Route3Profile, tr(lang, "长期 3D 画像", "3D Profile")),
-                            (CoachSubView::ReconcileLog, tr(lang, "采集对账日志", "Reconcile Log")),
+                            (
+                                CoachSubView::BriefOutput,
+                                tr(lang, "单局教练简报", "Session Brief"),
+                            ),
+                            (
+                                CoachSubView::Route3Profile,
+                                tr(lang, "长期 3D 画像", "3D Profile"),
+                            ),
+                            (
+                                CoachSubView::ReconcileLog,
+                                tr(lang, "采集对账日志", "Reconcile Log"),
+                            ),
                         ],
                     );
                     if self.sub_view != prev_view
@@ -733,7 +752,11 @@ impl AiCoachPanel {
                     );
                     ui.checkbox(
                         &mut self.no_mark_state,
-                        tr(lang, "不改写已读状态 (--no-mark)", "Don't Mark Read (--no-mark)"),
+                        tr(
+                            lang,
+                            "不改写已读状态 (--no-mark)",
+                            "Don't Mark Read (--no-mark)",
+                        ),
                     );
                 });
 
@@ -791,6 +814,81 @@ impl AiCoachPanel {
                 self.render_reconcile_log_view(ui, &output_dir, lang);
             }
         }
+    }
+
+    /// 简洁模式 AI 教练视图：隐藏极客工作流，只保留「复制数据与提示词」。
+    fn render_simple_mode_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        current_scenario: &str,
+        sessions_dir: &Path,
+        lang: UiLang,
+    ) {
+        egui::Frame::none()
+            .fill(palette::BG_CARD)
+            .stroke(Stroke::new(1.0_f32, palette::BORDER))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(20.0, 18.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(tr(lang, "AI 教练 · 简洁模式", "AI Coach · Simple Mode"))
+                            .size(18.0)
+                            .strong()
+                            .color(palette::CYAN),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "💡 本地 Agent 自动化模式已隐藏。当前为简洁模式，仅支持手动导出数据。如需使用本地全自动的分析工作流，请在顶栏切换至「专业模式」。",
+                            "💡 Local Agent automation is hidden in Simple mode. Only manual data export is available. Switch to Professional in the top bar for the full local workflow.",
+                        ))
+                        .size(13.0)
+                        .color(palette::TEXT_SECONDARY),
+                    );
+                    ui.add_space(18.0);
+                    let btn = egui::Button::new(
+                        RichText::new(tr(
+                            lang,
+                            "📋 复制数据与提示词 (去网页直接发给大模型)",
+                            "📋 Copy Data & Prompt (send to a web LLM)",
+                        ))
+                        .size(14.0)
+                        .strong()
+                        .color(palette::TEXT_DARK),
+                    )
+                    .fill(palette::CYAN)
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(10.0))
+                    .min_size(Vec2::new(380.0, 42.0));
+                    if ui.add(btn).clicked() {
+                        let (payload, has_data) =
+                            build_web_prompt(sessions_dir, current_scenario, lang);
+                        ui.output_mut(|o| o.copied_text = payload);
+                        self.simple_copy_status = Some((
+                            has_data,
+                            tr(
+                                lang,
+                                "已复制最近一局数据与提示词，可直接粘贴到网页大模型。",
+                                "Copied latest run data and prompt. Paste it into a web LLM.",
+                            )
+                            .to_string(),
+                        ));
+                    }
+                    ui.add_space(10.0);
+                    if let Some((ok, msg)) = &self.simple_copy_status {
+                        ui.label(
+                            RichText::new(msg)
+                                .size(12.0)
+                                .color(if *ok { palette::GREEN } else { palette::AMBER }),
+                        );
+                    }
+                    ui.add_space(10.0);
+                });
+            });
     }
 
     fn render_brief_output_view(
@@ -919,12 +1017,7 @@ impl AiCoachPanel {
             });
     }
 
-    fn render_route3_profile_view(
-        &mut self,
-        ui: &mut egui::Ui,
-        output_dir: &Path,
-        lang: UiLang,
-    ) {
+    fn render_route3_profile_view(&mut self, ui: &mut egui::Ui, output_dir: &Path, lang: UiLang) {
         if matches!(
             self.profile_view,
             ProfileViewState::NoWorkspace | ProfileViewState::MissingFile { .. }
@@ -1050,12 +1143,7 @@ impl AiCoachPanel {
             });
     }
 
-    fn render_reconcile_log_view(
-        &mut self,
-        ui: &mut egui::Ui,
-        output_dir: &Path,
-        lang: UiLang,
-    ) {
+    fn render_reconcile_log_view(&mut self, ui: &mut egui::Ui, output_dir: &Path, lang: UiLang) {
         egui::Frame::none()
             .fill(palette::BG_CARD)
             .stroke(Stroke::new(1.0_f32, palette::BORDER))
@@ -1250,28 +1338,13 @@ fn render_markdown_line(ui: &mut egui::Ui, line: &str) {
         return;
     }
     if trimmed.starts_with("# ") {
-        ui.label(
-            RichText::new(line)
-                .size(15.5)
-                .strong()
-                .color(palette::CYAN),
-        );
+        ui.label(RichText::new(line).size(15.5).strong().color(palette::CYAN));
     } else if trimmed.starts_with("## ") {
         ui.add_space(4.0);
-        ui.label(
-            RichText::new(line)
-                .size(13.8)
-                .strong()
-                .color(palette::GOLD),
-        );
+        ui.label(RichText::new(line).size(13.8).strong().color(palette::GOLD));
     } else if trimmed.starts_with("### ") {
         ui.add_space(2.0);
-        ui.label(
-            RichText::new(line)
-                .size(12.8)
-                .strong()
-                .color(palette::TEAL),
-        );
+        ui.label(RichText::new(line).size(12.8).strong().color(palette::TEAL));
     } else if trimmed.starts_with('|') {
         let is_header = trimmed.contains("场景")
             || trimmed.contains("指标")
@@ -1305,11 +1378,64 @@ fn render_markdown_line(ui: &mut egui::Ui, line: &str) {
                 .color(palette::GREEN),
         );
     } else {
-        ui.label(
-            RichText::new(line)
-                .size(12.0)
-                .color(palette::TEXT_PRIMARY),
-        );
+        ui.label(RichText::new(line).size(12.0).color(palette::TEXT_PRIMARY));
+    }
+}
+
+/// 找到 `sessions_dir` 下最近写入的单局 JSON（排除 `.replay.json` 侧车）。
+fn latest_session_json_path(sessions_dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(sessions_dir).ok()?;
+    entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .map(|ext| ext.eq_ignore_ascii_case("json"))
+                .unwrap_or(false)
+        })
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            !name.contains(".replay.") && !name.starts_with("aggregate")
+        })
+        .max_by_key(|p| {
+            p.metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+        })
+}
+
+/// 组装「数据 + 提示词」，供简洁模式下直接粘贴给网页大模型。
+///
+/// 返回 `(payload, 是否包含单局数据)`；未找到单局 JSON 时仍会返回提示词骨架。
+fn build_web_prompt(sessions_dir: &Path, scenario: &str, lang: UiLang) -> (String, bool) {
+    let mut out = String::new();
+    out.push_str(tr(
+        lang,
+        "你是一名专业的 KovaaK's 瞄准教练。请阅读下面这一局遥测 JSON，输出：\n1) 最关键的 3 个问题；\n2) 每个问题对应的数据证据；\n3) 下一次训练的具体练习建议。\n",
+        "You are a professional KovaaK's aim coach. Read the telemetry JSON below and output:\n1) the 3 most important issues;\n2) the data evidence for each issue;\n3) concrete practice advice for the next session.\n",
+    ));
+    if !scenario.trim().is_empty() {
+        out.push_str(&format!("\nScenario: {}\n", scenario.trim()));
+    }
+    match latest_session_json_path(sessions_dir)
+        .and_then(|p| fs::read_to_string(&p).ok().map(|body| (p, body)))
+    {
+        Some((path, body)) => {
+            out.push_str(&format!(
+                "\nSession JSON: {}\n```json\n{}\n```\n",
+                path.display(),
+                body
+            ));
+            (out, true)
+        }
+        None => {
+            out.push_str(tr(
+                lang,
+                "\n（未找到可用的单局 JSON。请先在软件中完成一局训练，或在「软件设置」确认对局数据保存目录。）\n",
+                "\n(No usable session JSON found. Finish a run first, or verify the session data folder in Settings.)\n",
+            ));
+            (out, false)
+        }
     }
 }
 
@@ -1319,8 +1445,7 @@ mod tests {
 
     /// 判定字符串是否包含 CJK 统一表意文字（用于校验英文模式不得残留中文）
     fn contains_cjk(text: &str) -> bool {
-        text.chars()
-            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
     }
 
     /// `JobStatusKind::Ready` 在中英文下必须输出不同文案，且英文模式不含任何中文字符。
@@ -1349,12 +1474,7 @@ mod tests {
             JobStatusKind::SpawnFailed,
         ] {
             let en = kind.format_message(UiLang::En);
-            assert!(
-                !contains_cjk(&en),
-                "{:?} 的英文文案含中文：{}",
-                kind,
-                en
-            );
+            assert!(!contains_cjk(&en), "{:?} 的英文文案含中文：{}", kind, en);
         }
     }
 

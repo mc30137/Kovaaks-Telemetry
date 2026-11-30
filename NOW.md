@@ -7,7 +7,12 @@
 
 ## 1. 当前基线快照（2026-11-30）
 
-- **主仓与分支**：`main`（1.2.1 发布基线 `29f2730`）；**v1.2.2（Task L）补丁已合入本地 `main` 工作树**（7 卡 KPI 准心移速、同项目 PB 对比、回放 Tab 左移、PE 扫描边界加固、MCP 摘要补全、模板双写）。Task K 双模回放 v2 已并入（合并提交 `c9bc988`），GitHub `main` 已快进至 `99f8d61` 并发布 `v1.2.1` Release。本地主仓保留完整开发历史，与 GitHub 的压缩发布历史互不影响。
+- **v1.3.0 双模 UI（本工作树）**：按《UI双模改造与理解降级任务书_v8_最终定稿版》落地。
+  - `AppSettings.ui_mode: AppUiMode`（`#[serde(default)]`，默认 `Simple`）；顶栏与设置页均可切换并即时持久化。
+  - `Simple`：History Tab 仅保留 `Timeline / Heatmap / Replay / AI Coach`；顶部改为「命中率 / 总击杀 / TTK 中位数」三张大卡（无有效击杀时显示「有效击杀不足，暂无数据」）；AI 教练隐藏本地工作流，只留「复制数据与提示词」。
+  - `Professional`：恢复 8 Tab、7 卡 KPI 与完整本地 Agent 工作流。
+  - 新增 `src/gui/glossary.rs`：v8 阶段 4 的 19 条定稿白话文案 + `(?)` 悬浮组件；已挂载 Heatmap / SensLab / Perf / Reaction / Mechanics / Polar 对应指标（5 条无底层字段的词条暂存词典）。
+- **主仓与分支**：`main`（1.3.0 基线，上一提交 `1fd7803` v1.2.2 文档同步）；本地保留完整开发历史，与 GitHub 压缩发布历史互不影响。
 - **v1.2.2 本轮落地（2026-11-30）**：
   - `SmoothnessAndMechanics` 新增 `#[serde(default)]` 的 `avg_angular_velocity_deg_s` / `max_angular_velocity_deg_s`；`smoothness_analyzer` 按 5 点 SG 内部帧取峰值。
   - `src/gui/data.rs`：三层准心移速解析（原生字段 → 125Hz 侧车积分 → 旧版回退）、同项目对比候选与 PB 定位、聚合视图角速度加权。
@@ -20,9 +25,9 @@
   - `assets/ai_coach_template/ac_brief.py`：4b 节消费 `scenario_budget_sec`、`primary_collider_kind`、`primary_target_aspect`、`tracking_density_grid`、`directional_8way`、`replay_file`（含旧存档胶囊自愈提示）；已同步 `output/ai coach/`。
   - `assets/ai_coach_template/DATA_SCHEMA.md`：补齐 Task G/I/J 字段契约、`shot_events`、回放侧车结构、兼容回退口径；已同步 `output/ai coach/`。
   - `kovaaks_mcp_server.py`（新增）：官方 `mcp` SDK 实现 `read_telemetry_data` / `read_project_source`（stdio，路径限制在项目根目录内）。
-- **自动化门禁（2026-11-30 v1.2.2 实测）**：
-  - `cargo test`：**166 passed; 0 failed**（139 lib + 4 main + 4 perf_reconcile + 14 stash_pairing + 5 synthetic_replay）。
-  - `cargo build --release --bin kovaaks-telemetry` / `--bin dump-inspector`：**零警告**（18.09s / 2.45s，`CARGO_TARGET_DIR=target\gate-release`）。
+- **自动化门禁（2026-11-30 v1.3.0 实测）**：
+  - `cargo test`：**167 passed; 0 failed**（140 lib + 4 main + 4 perf_reconcile + 14 stash_pairing + 5 synthetic_replay）。
+  - `cargo build --release --bin kovaaks-telemetry` / `--bin dump-inspector`：**零警告**（包版本 `1.3.0`）。
   - `py -m py_compile assets/ai_coach_template/ac_brief.py "output/ai coach/ac_brief.py" kovaaks_mcp_server.py`：退出码 `0`。
   - MCP 冒烟：`read_telemetry_data(*.replay.json)` → `ok`（`replay_sidecar`，7089 帧 / 6 靶）；主报告四板块 `flick_kinetics` / `reaction_time_funnel_ms` / `smoothness_and_mechanics` / `target_switching` 均存在。
 - **MCP 依赖说明**：官方 `mcp`（2.3.0）要求 Python ≥ 3.10，本机 `py` 为 3.8.2；已装便携 Python 3.12.10 至 `D:\Agent Workspace\Tools\python312` 并完成 `pip install mcp`。GUI 内 `ac_brief.py` 仍用 `py`（3.8），不受影响。
@@ -50,5 +55,6 @@
 - [x] **MCP 宿主接入（豆包工作）**：连接器 `kovaaks-telemetry` 已保存为 STDIO，命令改走无空格目录联接后状态 `READY`、工具数 2；真实调用 `read_project_source` 返回 `status=ok` / `total_lines=45`，无需人工授权。
 - [ ] **v1.2.2 7 卡 KPI 与 PB 对比目视验收**：真机进入「历史记录」，确认第 7 卡「准心移动速度 / Crosshair Speed」主数字与「最高速度」小字；点「★ 历史最高记录 (PB)」后 7 卡底部出现红绿差值、`展开全维对比 ▼` 可见 13 项；1080p 单行 7 列、窄窗 4+3 无截断。
 - [ ] **v1.2.2 Tab 顺序与双语**：确认「回放」位于「AI 教练」左侧，且 `回放 ↔ Replay`、`★ 历史最高记录 ↔ ★ Personal Best` 随语言切换即时更新。
+- [ ] **v1.3.0 双模 UI 实机验收**：默认简洁模式，顶栏/侧栏/设置页切换「简洁 ↔ 专业」后重启仍保持；简洁仅 4 个 Tab、顶部三张大卡（0 击杀时 TTK 显示「有效击杀不足，暂无数据」）；AI 教练简洁页只保留「复制数据与提示词」；专业模式恢复全部 Tab、7 卡 KPI 与本地 Agent 工作流；已挂载的 14 条 `(?)` 文案与 v8 逐字一致（亚运动/急停反弹/点击节拍/Fitts ID/吞吐量 5 条暂无底层字段，仅存词典）。
 - [ ] **盒体实机 `--once` 取证**：进入方块靶场景后运行 `.\target\release\dump-inspector.exe --once`，确认 `Kind=Box`。
 - [ ] 旧 Air Pure 回放自愈（134.4s→72.9s）、三态热力图等上轮遗留项仍待目视复核。

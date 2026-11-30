@@ -198,7 +198,7 @@ cargo test
 
 ### 2.7 当前验收门禁
 
-- `cargo test`：**`166 passed; 0 failed`**（139 lib 单元 + 4 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 5 `synthetic_replay_test`，2026-11-30 合入 v1.2.2 后复跑）。
+- `cargo test`：**`167 passed; 0 failed`**（140 lib 单元 + 4 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 5 `synthetic_replay_test`，2026-11-30 合入 v1.3.0 双模 UI 后复跑）。
 - `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector`：**零警告**。
 - `py -m py_compile ac_brief.py`（仓库模板 + `output/ai coach` 副本）退出码 `0`。
 - **无头渲染冒烟**：`egui::Context::default()` + `ctx.run(RawInput{screen_rect: Some(...)}, |ctx| render_xxx_page(...))`，再遍历 `FullOutput.shapes` 做几何断言；覆盖 3 种窗宽 × 中英 × 4 种范围 × 3 种指标、空历史 + 翻月 + 极端目标值、卡片定高守卫、日历配色对比度。**无头冒烟不能替代真实桌面人工复核**（Agent 仍禁止在沙盒桌面拉起真实 GUI，见 1.5）。
