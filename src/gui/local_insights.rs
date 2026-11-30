@@ -915,47 +915,7 @@ fn build_hand_tension_insight(
         + (s_creep as f32) * 0.12;
     let index = clamp_score(weighted_tension, 5.0, 98.0);
 
-    let (level, label, verdict) = if index < 32 {
-        (
-            "relaxed",
-            tr(lang, "松弛流畅", "Relaxed & Fluid"),
-            tr(
-                lang,
-                "握鼠力度控制非常理想，高频微颤与点击瞬间牵拉都保持在低位。",
-                "Healthy grip relaxation with minimal tremor and click pull.",
-            ),
-        )
-    } else if index < 54 {
-        (
-            "mild",
-            tr(lang, "轻度紧绷", "Mild Tension"),
-            tr(
-                lang,
-                "整体发力尚可，但在连续定位或局末阶段出现轻度握力上升，建议每轮间歇松手。",
-                "Manageable tension overall with slight late-run stiffening; shake out fingers between runs.",
-            ),
-        )
-    } else if index < 74 {
-        (
-            "high",
-            tr(lang, "明显绷紧", "Elevated Tension"),
-            tr(
-                lang,
-                "手腕或手指抓握张力明显偏高，容易同时推高震颤与过冲反弹，建议刻意降低 30% 握力。",
-                "Noticeably elevated grip tension amplifying tremor and braking rebounds; lighten grip by ~30%.",
-            ),
-        )
-    } else {
-        (
-            "severe",
-            tr(lang, "过度绷紧预警", "Over-Gripping Alert"),
-            tr(
-                lang,
-                "检测到强捏鼠与僵硬代偿信号（高震颤 / 强点击牵拉 / 后程下滑），急需把注意力放回放松手腕与桌面轻滑。",
-                "Strong over-gripping signatures detected; prioritize loose wrist glide and gentle index clicks.",
-            ),
-        )
-    };
+    let (level, label, verdict) = tension_level_meta(index, lang);
 
     // 构建全程 10 段紧张走势
     let mut segment_tension = [index; 10];
@@ -1115,6 +1075,415 @@ fn status_of(score: u8) -> &'static str {
     } else {
         "bad"
     }
+}
+
+/// 根据 0–100 手部紧张度指数返回 `(等级键, 状态标签, 总结评语)`
+fn tension_level_meta(index: u8, lang: UiLang) -> (&'static str, &'static str, &'static str) {
+    if index < 32 {
+        (
+            "relaxed",
+            tr(lang, "松弛流畅", "Relaxed & Fluid"),
+            tr(
+                lang,
+                "握鼠力度控制非常理想，高频微颤与点击瞬间牵拉都保持在低位。",
+                "Healthy grip relaxation with minimal tremor and click pull.",
+            ),
+        )
+    } else if index < 54 {
+        (
+            "mild",
+            tr(lang, "轻度紧绷", "Mild Tension"),
+            tr(
+                lang,
+                "整体发力尚可，但在连续定位或局末阶段出现轻度握力上升，建议每轮间歇松手。",
+                "Manageable tension overall with slight late-run stiffening; shake out fingers between runs.",
+            ),
+        )
+    } else if index < 74 {
+        (
+            "high",
+            tr(lang, "明显绷紧", "Elevated Tension"),
+            tr(
+                lang,
+                "手腕或手指抓握张力明显偏高，容易同时推高震颤与过冲反弹，建议刻意降低 30% 握力。",
+                "Noticeably elevated grip tension amplifying tremor and braking rebounds; lighten grip by ~30%.",
+            ),
+        )
+    } else {
+        (
+            "severe",
+            tr(lang, "过度绷紧预警", "Over-Gripping Alert"),
+            tr(
+                lang,
+                "检测到强捏鼠与僵硬代偿信号（高震颤 / 强点击牵拉 / 后程下滑），急需把注意力放回放松手腕与桌面轻滑。",
+                "Strong over-gripping signatures detected; prioritize loose wrist glide and gentle index clicks.",
+            ),
+        )
+    }
+}
+
+/// 将多局应用内单局评分聚合成周期综合评分（仅内存展示，不序列化）
+pub(crate) fn aggregate_period_insights(
+    runs: &[&LocalSessionInsights],
+    lang: UiLang,
+) -> Option<LocalSessionInsights> {
+    if runs.is_empty() {
+        return None;
+    }
+    let n = runs.len();
+    let tracking_cnt = runs.iter().filter(|r| r.is_tracking_mode).count();
+    let click_cnt = n - tracking_cnt;
+    let all_tracking = tracking_cnt == n;
+    let all_click = click_cnt == n;
+    let is_tracking_mode = tracking_cnt > click_cnt;
+
+    let mode_label = if all_tracking {
+        match lang {
+            UiLang::Zh => format!("连续跟靶周期 · {} 局", n),
+            UiLang::En => format!("Tracking Period · {} runs", n),
+        }
+    } else if all_click {
+        match lang {
+            UiLang::Zh => format!("定位点射周期 · {} 局", n),
+            UiLang::En => format!("Clicking Period · {} runs", n),
+        }
+    } else {
+        match lang {
+            UiLang::Zh => format!("综合周期评分 · {} 局 ({} 定位 / {} 跟枪)", n, click_cnt, tracking_cnt),
+            UiLang::En => format!("Mixed Period · {} runs ({} Click / {} Track)", n, click_cnt, tracking_cnt),
+        }
+    };
+
+    let dim_specs: [(&str, &str, f32); 6] = if all_tracking {
+        [
+            ("accuracy_or_tot", tr(lang, "在靶保持", "On-Target"), 0.26),
+            ("stopping_or_rmse", tr(lang, "跟靶贴合", "Steady Lock"), 0.20),
+            ("micro_or_gain", tr(lang, "速度同步", "Velocity Sync"), 0.16),
+            ("tempo_or_reversal", tr(lang, "折返响应", "Reversal Lag"), 0.12),
+            ("smoothness", tr(lang, "动作平滑", "Smoothness"), 0.16),
+            ("consistency", tr(lang, "全程稳定", "Consistency"), 0.10),
+        ]
+    } else if all_click {
+        [
+            ("accuracy_or_tot", tr(lang, "命中精度", "Accuracy"), 0.22),
+            ("stopping_or_rmse", tr(lang, "急停控枪", "Stopping Ctrl"), 0.22),
+            ("micro_or_gain", tr(lang, "微调稳度", "Micro-Stability"), 0.18),
+            ("tempo_or_reversal", tr(lang, "反应节奏", "Tempo & TTFS"), 0.16),
+            ("smoothness", tr(lang, "动作平滑", "Smoothness"), 0.12),
+            ("consistency", tr(lang, "全程稳定", "Consistency"), 0.10),
+        ]
+    } else {
+        [
+            ("accuracy_or_tot", tr(lang, "精准 / 在靶", "Acc / On-Target"), 0.24),
+            ("stopping_or_rmse", tr(lang, "急停 / 跟靶", "Stop / Lock"), 0.21),
+            ("micro_or_gain", tr(lang, "微调 / 同步", "Micro / Sync"), 0.17),
+            ("tempo_or_reversal", tr(lang, "节奏 / 变向", "Tempo / Reversal"), 0.14),
+            ("smoothness", tr(lang, "动作平滑", "Smoothness"), 0.14),
+            ("consistency", tr(lang, "全程稳定", "Consistency"), 0.10),
+        ]
+    };
+
+    let mut dimensions = Vec::with_capacity(6);
+    for (key, name, weight) in dim_specs {
+        let mut sum = 0.0_f32;
+        let mut min_s = u8::MAX;
+        let mut max_s = 0_u8;
+        let mut cnt = 0usize;
+        let mut single_metric = String::new();
+        for run in runs {
+            if let Some(d) = run.dimensions.iter().find(|d| d.key == key) {
+                sum += d.score as f32;
+                min_s = min_s.min(d.score);
+                max_s = max_s.max(d.score);
+                if cnt == 0 {
+                    single_metric = d.metric_value.clone();
+                }
+                cnt += 1;
+            }
+        }
+        let avg_score = if cnt > 0 {
+            clamp_score(sum / cnt as f32, 0.0, 100.0)
+        } else {
+            70
+        };
+        if cnt == 0 {
+            min_s = avg_score;
+            max_s = avg_score;
+        }
+        let metric_value = if n == 1 && !single_metric.is_empty() {
+            single_metric
+        } else {
+            match lang {
+                UiLang::Zh => format!("均值 {} · 区间 {}-{}", avg_score, min_s, max_s),
+                UiLang::En => format!("Avg {} · Range {}-{}", avg_score, min_s, max_s),
+            }
+        };
+        let summary = if avg_score >= 84 {
+            match lang {
+                UiLang::Zh => format!("统计周期内 {} 均值达到 {}（最高 {}），属于当前稳定强势项。", name, avg_score, max_s),
+                UiLang::En => format!("{} averages {} (peak {}) across this period — a clear strength.", name, avg_score, max_s),
+            }
+        } else if avg_score >= 70 {
+            match lang {
+                UiLang::Zh => format!("{} 周期均值 {}（波动 {}-{}），整体稳健，可通过针对性热身继续拔高上限。", name, avg_score, min_s, max_s),
+                UiLang::En => format!("{} averages {} ({}-{} range); steady overall with room to raise your ceiling.", name, avg_score, min_s, max_s),
+            }
+        } else {
+            match lang {
+                UiLang::Zh => format!("{} 周期均值偏低（{}，最低 {}），建议下一阶段列为优先专项突破。", name, avg_score, min_s),
+                UiLang::En => format!("{} averages {} (low {}); prioritize this dimension in your next block.", name, avg_score, min_s),
+            }
+        };
+        dimensions.push(DimensionScore {
+            key,
+            name,
+            score: avg_score,
+            grade: grade_of(avg_score),
+            metric_value,
+            summary,
+            weight,
+        });
+    }
+
+    let weighted_sum: f32 = dimensions.iter().map(|d| d.score as f32 * d.weight).sum();
+    let overall_score = clamp_score(weighted_sum, 0.0, 100.0);
+    let overall_grade = grade_of(overall_score);
+
+    // 聚合手部紧张度与 10 段全程走势
+    let avg_tension_f = runs.iter().map(|r| r.tension.index as f32).sum::<f32>() / n as f32;
+    let t_index = clamp_score(avg_tension_f, 5.0, 98.0);
+    let (t_level, t_label, t_verdict) = tension_level_meta(t_index, lang);
+    let mut segment_tension = [t_index; 10];
+    for (seg_i, slot) in segment_tension.iter_mut().enumerate() {
+        let seg_avg = runs
+            .iter()
+            .map(|r| r.tension.segment_tension[seg_i] as f32)
+            .sum::<f32>()
+            / n as f32;
+        *slot = clamp_score(seg_avg, 5.0, 98.0);
+    }
+
+    let signal_specs: [(&str, &str, &str); 5] = [
+        (
+            "tremor",
+            tr(lang, "8-25Hz 震颤", "8-25Hz Tremor"),
+            tr(
+                lang,
+                "周期平均高频肌肉震颤强度（越低越稳）。",
+                "Period average high-frequency tremor intensity (lower is steadier).",
+            ),
+        ),
+        (
+            "twitch",
+            tr(lang, "点击瞬时牵拉", "Click Pull"),
+            tr(
+                lang,
+                "周期平均开火瞬间肌肉牵拉偏移强度。",
+                "Period average pre-click tension pull intensity.",
+            ),
+        ),
+        (
+            "brake",
+            tr(lang, "急停反弹张力", "Stiff Braking"),
+            tr(
+                lang,
+                "周期平均定位末端刹车僵硬与过冲反弹倾向。",
+                "Period average stiff braking & rebound tendency.",
+            ),
+        ),
+        (
+            "stiction",
+            tr(lang, "粘滞顿挫度", "Friction Jerk"),
+            tr(
+                lang,
+                "周期平均下按垫面静摩擦引起的微调顿挫。",
+                "Period average downward-pressure micro-stiction.",
+            ),
+        ),
+        (
+            "creep",
+            tr(lang, "后半程紧绷累积", "Late Creep"),
+            tr(
+                lang,
+                "周期平均单局后半程疲劳与紧绷上升幅度。",
+                "Period average late-run fatigue & tension creep.",
+            ),
+        ),
+    ];
+
+    let mut signals = Vec::with_capacity(5);
+    let mut s_tremor_avg = 0_u8;
+    let mut s_twitch_avg = 0_u8;
+    let mut s_stiction_avg = 0_u8;
+    for (skey, sname, sdetail) in signal_specs {
+        let mut ssum = 0.0_f32;
+        let mut scnt = 0usize;
+        for r in runs {
+            if let Some(sig) = r.tension.signals.iter().find(|s| s.key == skey) {
+                ssum += sig.score as f32;
+                scnt += 1;
+            }
+        }
+        let sc = if scnt > 0 {
+            clamp_score(ssum / scnt as f32, 5.0, 98.0)
+        } else {
+            20
+        };
+        match skey {
+            "tremor" => s_tremor_avg = sc,
+            "twitch" => s_twitch_avg = sc,
+            "stiction" => s_stiction_avg = sc,
+            _ => {}
+        }
+        signals.push(TensionSignalItem {
+            key: skey,
+            name: sname,
+            score: sc,
+            value_text: match lang {
+                UiLang::Zh => format!("均分 {}/100", sc),
+                UiLang::En => format!("Avg {}/100", sc),
+            },
+            status: status_of(sc),
+            detail: sdetail.to_string(),
+        });
+    }
+
+    let mut relaxation_tips = Vec::new();
+    if let Some(first_tip) = runs.first().and_then(|r| r.tension.relaxation_tips.first()) {
+        relaxation_tips.push(first_tip.clone());
+    }
+    if s_twitch_avg > 45 {
+        relaxation_tips.push(
+            tr(
+                lang,
+                "【周期重点 · 食指独立轻点】统计期内点击瞬时牵拉偏高，开火瞬间注意保持拇指与无名指轻触壳体。",
+                "[Period Focus · Isolated Click] Elevated average click pull; keep thumb and ring finger relaxed during shots.",
+            )
+            .to_string(),
+        );
+    }
+    if s_tremor_avg > 45 || s_stiction_avg > 45 {
+        relaxation_tips.push(
+            tr(
+                lang,
+                "【周期重点 · 减轻垂直下压】统计期内震颤或粘滞偏高，练习时刻意让鼠标轻滑过垫面而非下压刹车。",
+                "[Period Focus · Light Glide] Elevated tremor/stiction across runs; avoid pressing down into the pad to brake.",
+            )
+            .to_string(),
+        );
+    }
+    if relaxation_tips.len() < 2 {
+        relaxation_tips.push(
+            tr(
+                lang,
+                "【保持周期节奏】当前统计周期整体握持放松度稳定，继续维持局间 15 秒松腕恢复习惯。",
+                "[Steady Rhythm] Grip tension stayed controlled across this period; maintain 15s wrist resets between runs.",
+            )
+            .to_string(),
+        );
+    }
+
+    let tension = HandTensionInsight {
+        index: t_index,
+        level: t_level,
+        label: t_label,
+        verdict: t_verdict.to_string(),
+        segment_tension,
+        signals,
+        relaxation_tips,
+    };
+
+    // 周期亮点与瓶颈诊断
+    let mut ranked_desc = dimensions.clone();
+    ranked_desc.sort_by(|a, b| b.score.cmp(&a.score));
+    let mut highlights = Vec::new();
+    for best in ranked_desc.iter().take(2) {
+        if best.score < 70 && !highlights.is_empty() {
+            break;
+        }
+        highlights.push(CoachHighlight {
+            title: match lang {
+                UiLang::Zh => format!("{} 周期表现突出（均分 {}）", best.name, best.score),
+                UiLang::En => format!("{} Strong Over Period (Avg {})", best.name, best.score),
+            },
+            badge: format!("{} · {}", best.grade, best.metric_value),
+            detail: best.summary.clone(),
+        });
+    }
+
+    let mut ranked_asc = dimensions.clone();
+    ranked_asc.sort_by(|a, b| a.score.cmp(&b.score));
+    let mut issues = Vec::new();
+    for weak in ranked_asc.iter().take(2) {
+        if weak.score >= 78 && !issues.is_empty() {
+            break;
+        }
+        if weak.score >= 82 {
+            continue;
+        }
+        issues.push(CoachIssue {
+            title: match lang {
+                UiLang::Zh => format!("周期主要短板：{}（均分 {}）", weak.name, weak.score),
+                UiLang::En => format!("Period Bottleneck: {} (Avg {})", weak.name, weak.score),
+            },
+            severity: if weak.score < 64 { "high" } else { "medium" },
+            metric: weak.metric_value.clone(),
+            detail: weak.summary.clone(),
+            example_shots: Vec::new(),
+            focus_axis: FocusYAxisHint::TotalTimeMs,
+        });
+    }
+
+    let next_session_goal = if let Some(top_weak) = issues.first() {
+        let target_sc = (ranked_asc.first().map(|d| d.score).unwrap_or(70) + 5).min(95);
+        match lang {
+            UiLang::Zh => format!(
+                "下一阶段量化目标：保持强势项的同时，将「{}」周期均分提升至 {} 分以上。",
+                top_weak.title, target_sc
+            ),
+            UiLang::En => format!(
+                "Next Period Goal: Raise {} average above {} while preserving your strengths.",
+                top_weak.title, target_sc
+            ),
+        }
+    } else {
+        match lang {
+            UiLang::Zh => format!(
+                "下一阶段量化目标：六维均衡优秀（{} 分），可适度提高目标移动速度或缩小靶径进阶。",
+                overall_score
+            ),
+            UiLang::En => format!(
+                "Next Period Goal: Well-rounded ({}); step up target speed or smaller target variants.",
+                overall_score
+            ),
+        }
+    };
+
+    let sensitivity_hint = runs.iter().find_map(|r| {
+        r.sensitivity_hint.as_ref().map(|sh| {
+            let mut cloned = sh.clone();
+            if n > 1 {
+                cloned.summary = match lang {
+                    UiLang::Zh => format!("（基于最近对局灵敏度 · 本周期共 {} 局）{}", n, sh.summary),
+                    UiLang::En => format!("(Latest run sens · {} runs in period) {}", n, sh.summary),
+                };
+            }
+            cloned
+        })
+    });
+
+    Some(LocalSessionInsights {
+        mode_label,
+        is_tracking_mode,
+        overall_score,
+        overall_grade,
+        dimensions,
+        highlights,
+        issues,
+        next_session_goal,
+        tension,
+        sensitivity_hint,
+    })
 }
 
 fn build_sensitivity_hint(
@@ -1384,5 +1753,46 @@ mod tests {
         assert!(ins.is_tracking_mode);
         assert!(ins.overall_score >= 60);
         assert!(ins.tension.relaxation_tips[0].contains("标准趴握"));
+    }
+
+    #[test]
+    fn test_aggregate_period_insights_single_and_mixed_modes() {
+        let click_rep = sample_click_report();
+        let click_ins = compute_local_session_insights(&click_rep, None, "relaxed_claw", UiLang::Zh);
+
+        let mut track_rep = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            tracking_analysis: TrackingAnalysis {
+                applicable: true,
+                velocity_gain_mean: 0.96,
+                reversal_reaction_latency_ms_avg: 165.0,
+                steady_state_rmse_deg: 1.05,
+                time_on_target_pct: 70.0,
+                ..Default::default()
+            },
+            smoothness_and_mechanics: SmoothnessAndMechanics {
+                log_dimensionless_jerk_avg: -4.4,
+                velocity_cv_steady: 0.19,
+                high_freq_tremor_8_25hz_power_ratio: 0.07,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        track_rep.session_meta.duration_sec = 60.0;
+        let track_ins = compute_local_session_insights(&track_rep, None, "relaxed_claw", UiLang::Zh);
+
+        assert!(aggregate_period_insights(&[], UiLang::Zh).is_none());
+
+        let click_only = aggregate_period_insights(&[&click_ins, &click_ins], UiLang::Zh)
+            .expect("纯定位周期应返回聚合评分");
+        assert!(!click_only.is_tracking_mode);
+        assert_eq!(click_only.dimensions.len(), 6);
+        assert_eq!(click_only.overall_score, click_ins.overall_score);
+
+        let mixed = aggregate_period_insights(&[&click_ins, &track_ins], UiLang::Zh)
+            .expect("混合模式周期应返回聚合评分");
+        assert_eq!(mixed.dimensions.len(), 6);
+        assert!(mixed.mode_label.contains("2 局"));
+        assert_eq!(mixed.tension.signals.len(), 5);
     }
 }

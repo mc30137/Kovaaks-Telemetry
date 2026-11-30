@@ -10,9 +10,9 @@
 
 #![allow(float_literal_f32_fallback)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense,
@@ -20,11 +20,15 @@ use eframe::egui::{
 };
 
 use crate::collector::sensitivity::scale_display_name;
-use crate::gui::data::{normalize_scenario_key, ScenarioCategory, SessionSummaryEntry};
+use crate::gui::data::{
+    collect_available_scenarios_by_recency, normalize_scenario_key, ScenarioCategory,
+    SessionSummaryEntry,
+};
 use crate::gui::html_report::export_html_report_to_dir;
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::local_insights::{
-    compute_local_session_insights, FocusYAxisHint, HandTensionInsight, LocalSessionInsights,
+    aggregate_period_insights, compute_local_session_insights, FocusYAxisHint,
+    HandTensionInsight, LocalSessionInsights,
 };
 use crate::gui::settings::{find_grip_preset, AppUiMode};
 use crate::gui::theme::palette;
@@ -124,6 +128,93 @@ impl Default for OverviewUiState {
     }
 }
 
+/// 评分页评估周期（单局 / 一天 / 一周 / 一个月 / 自定义 / 全部时间）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RatingTimeScope {
+    SingleSession,
+    Day,
+    Week,
+    Month,
+    Custom,
+    AllTime,
+}
+
+impl Default for RatingTimeScope {
+    fn default() -> Self {
+        Self::SingleSession
+    }
+}
+
+/// 单局评分缓存键：`(文件路径, 修改时间戳, 语言索引, 握法, 备用cm360*100)`
+type RatingCacheKey = (PathBuf, u64, u8, String, i64);
+
+/// 评分页面交互状态与惰性单局评分缓存（由主应用持久化保留）
+#[derive(Debug, Default)]
+pub(crate) struct RatingUiState {
+    pub scope: RatingTimeScope,
+    /// 自定义日期范围起始日（`"YYYY-MM-DD"`，空串表示尚未填写）
+    pub custom_start: String,
+    /// 自定义日期范围结束日（`"YYYY-MM-DD"`，空串表示尚未填写）
+    pub custom_end: String,
+    /// 按训练项目筛选（`None` = 全部项目）
+    pub selected_scenario: Option<String>,
+    /// 多局周期聚合用的单局评分缓存（避免重复读取 JSON 文件）
+    insights_cache: HashMap<RatingCacheKey, Option<LocalSessionInsights>>,
+}
+
+impl RatingUiState {
+    /// 清空已缓存的单局评分（切换数据目录或强制刷新时调用）
+    pub(crate) fn clear_cache(&mut self) {
+        self.insights_cache.clear();
+    }
+}
+
+/// 解析评分页时间周期对应的本地自然日闭区间；单局与全部时间返回 `None`
+pub(crate) fn resolve_rating_date_range(
+    scope: RatingTimeScope,
+    custom_start: &str,
+    custom_end: &str,
+    today: i64,
+) -> Option<(i64, i64)> {
+    match scope {
+        RatingTimeScope::SingleSession | RatingTimeScope::AllTime => None,
+        RatingTimeScope::Day => Some((today, today)),
+        RatingTimeScope::Week => Some((today - 6, today)),
+        RatingTimeScope::Month => Some((today - 29, today)),
+        RatingTimeScope::Custom => Some(resolve_trend_range(
+            OverviewTrendScope::Custom,
+            custom_start,
+            custom_end,
+            today,
+        )),
+    }
+}
+
+/// 根据周期和训练项目筛选评分候选对局（自动剔除空局）
+pub(crate) fn filter_rating_sessions<'a>(
+    sessions: &'a [SessionSummaryEntry],
+    scope: RatingTimeScope,
+    custom_start: &str,
+    custom_end: &str,
+    selected_scenario: Option<&str>,
+    today: i64,
+) -> Vec<&'a SessionSummaryEntry> {
+    let range = resolve_rating_date_range(scope, custom_start, custom_end, today);
+    let target_scen = selected_scenario.map(str::trim).filter(|s| !s.is_empty());
+    sessions
+        .iter()
+        .filter(|s| !s.is_empty_run)
+        .filter(|s| match target_scen {
+            Some(scen) => s.scenario_name.trim() == scen,
+            None => true,
+        })
+        .filter(|s| match range {
+            Some((d0, d1)) => parse_ymd_days(&s.date_day).is_some_and(|d| d >= d0 && d <= d1),
+            None => true,
+        })
+        .collect()
+}
+
 fn score_accent(score: u8) -> Color32 {
     if score >= 86 {
         palette::GREEN
@@ -179,7 +270,7 @@ fn format_duration_compact(sec: f64) -> String {
 }
 
 /// 将 `"YYYY-MM-DD"` 转为自公元 0 年起的连续天数，用于准确计算连续训练天数（Streak）
-fn parse_ymd_days(day: &str) -> Option<i64> {
+pub(crate) fn parse_ymd_days(day: &str) -> Option<i64> {
     let b = day.trim().as_bytes();
     if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
@@ -224,7 +315,7 @@ pub(crate) fn compute_training_streak_days(sessions: &[SessionSummaryEntry]) -> 
 }
 
 /// 由自 1970-01-01 起的连续天数反解 `(年, 月, 日)`（`parse_ymd_days` 的逆运算）
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -238,25 +329,22 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// 将连续天数格式化为 `"YYYY-MM-DD"` 日期键
-fn format_day_key(days: i64) -> String {
+pub(crate) fn format_day_key(days: i64) -> String {
     let (y, m, d) = civil_from_days(days);
     format!("{:04}-{:02}-{:02}", y, m, d)
 }
 
-/// 当前系统时刻对应的自然日连续天数。
+/// 当前系统本地时刻对应的自然日连续天数。
 ///
-/// 口径说明：`SessionSummaryEntry::date_day` 由 `format_epoch_ms_short_utc` 生成，
-/// 因此这里同样按 UTC 自然日取整，保证日历 / 统计图与历史记录日期筛选、连续训练天数完全一致。
-fn today_days_utc() -> i64 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    secs.div_euclid(86_400)
+/// 口径说明：`SessionSummaryEntry::date_day` 由 `format_epoch_ms_short_local` 生成，
+/// 因此这里同样按本机系统时区自然日取整，保证日历 / 统计图与历史记录日期筛选、连续训练天数完全一致。
+pub(crate) fn today_days_local() -> i64 {
+    let (y, m, d) = crate::gui::data::today_local_ymd();
+    parse_ymd_days(&format!("{:04}-{:02}-{:02}", y, m, d)).unwrap_or(0)
 }
 
 /// 某年某月的天数（含格里高利闰年规则）
-fn days_in_month(year: i64, month: u32) -> u32 {
+pub(crate) fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -273,7 +361,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 }
 
 /// 该连续天数是周几（`0 = 周一` … `6 = 周日`；1970-01-01 为周四）
-fn weekday_mon0(days: i64) -> usize {
+pub(crate) fn weekday_mon0(days: i64) -> usize {
     (days + 3).rem_euclid(7) as usize
 }
 
@@ -541,8 +629,8 @@ pub(crate) fn render_overview_page(
 
     let latest_day_dur_sec: f64 = latest_day_runs.iter().map(|s| s.duration_sec).sum();
     let streak_days = compute_training_streak_days(sessions);
-    // 训练日历与统计图共用的「今天」与每日局数聚合（与 date_day 同为 UTC 自然日口径）
-    let today_days = today_days_utc();
+    // 训练日历与统计图共用的「今天」与每日局数聚合（与 date_day 同为本机系统时区自然日口径）
+    let today_days = today_days_local();
     let day_run_counts = runs_per_day(&valid_sessions);
 
     // 参考对局：优先当前已选对局，否则取最新有效局
@@ -619,6 +707,13 @@ pub(crate) fn render_overview_page(
                                             .size(12.0)
                                             .color(palette::TEXT_SECONDARY),
                                     );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(tr(lang, "近 7 天", "Last 7d"))
+                                                .size(10.0)
+                                                .color(palette::TEXT_MUTED),
+                                        );
+                                    });
                                 });
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
@@ -641,26 +736,31 @@ pub(crate) fn render_overview_page(
                                         .color(palette::TEXT_MUTED),
                                     );
                                 });
-                                // 底部 7 日每日局数暖金色 Sparkline
-                                let mut day_counts: BTreeMap<String, usize> = BTreeMap::new();
+                                // 底部最近连续 7 个本地自然日训练量（0 局休息日如实落回基线）
+                                let mut day_stats: BTreeMap<String, (usize, f64)> = BTreeMap::new();
                                 for s in &valid_sessions {
                                     if !s.date_day.is_empty() {
-                                        *day_counts.entry(s.date_day.clone()).or_insert(0) += 1;
+                                        let entry = day_stats
+                                            .entry(s.date_day.clone())
+                                            .or_insert((0, 0.0));
+                                        entry.0 += 1;
+                                        entry.1 += s.duration_sec.max(0.0);
                                     }
                                 }
-                                let vals: Vec<f32> = day_counts
-                                    .into_values()
+                                let recent7: Vec<(String, usize, f64)> = (0..7_i64)
                                     .rev()
-                                    .take(7)
-                                    .collect::<Vec<_>>()
-                                    .into_iter()
-                                    .rev()
-                                    .map(|v| v as f32)
+                                    .map(|offset| {
+                                        let key = format_day_key(today_days - offset);
+                                        let (runs, dur) =
+                                            day_stats.get(&key).copied().unwrap_or((0, 0.0));
+                                        (key, runs, dur)
+                                    })
                                     .collect();
                                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                                     let sw = ui.available_width().max(80.0);
-                                    let (sr, sp) = ui.allocate_painter(Vec2::new(sw, 26.0), Sense::hover());
-                                    draw_sparkline_ribbon(&sp, sr.rect, &vals, palette::AMBER);
+                                    let (sr, sp) =
+                                        ui.allocate_painter(Vec2::new(sw, 28.0), Sense::hover());
+                                    draw_sparkline_ribbon(&sr, &sp, &recent7, palette::AMBER, lang);
                                 });
                             });
                         };
@@ -1470,38 +1570,189 @@ fn bento_card(
     .inner
 }
 
-/// 绘制 7 日训练量暖金色轻量折线 Sparkline
-fn draw_sparkline_ribbon(painter: &egui::Painter, rect: Rect, vals: &[f32], color: Color32) {
-    if vals.len() < 2 {
-        let y = rect.max.y - 4.0;
-        painter.line_segment(
-            [Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)],
-            Stroke::new(1.8, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 140)),
-        );
+/// Catmull-Rom 样条插值：在给定锚点之间生成平滑曲线点列并夹紧纵坐标。
+fn catmull_rom_smooth_points(
+    anchors: &[Pos2],
+    steps_per_seg: usize,
+    min_y: f32,
+    max_y: f32,
+) -> Vec<Pos2> {
+    if anchors.len() < 2 {
+        return anchors.to_vec();
+    }
+    let steps = steps_per_seg.max(1);
+    let mut smooth = Vec::with_capacity((anchors.len() - 1) * (steps + 1));
+    for i in 0..anchors.len() - 1 {
+        let p0 = if i == 0 { anchors[0] } else { anchors[i - 1] };
+        let p1 = anchors[i];
+        let p2 = anchors[i + 1];
+        let p3 = if i + 2 >= anchors.len() {
+            anchors[anchors.len() - 1]
+        } else {
+            anchors[i + 2]
+        };
+        let start_step = if i == 0 { 0 } else { 1 };
+        for step in start_step..=steps {
+            let t = step as f32 / steps as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = 0.5
+                * ((2.0 * p1.x)
+                    + (-p0.x + p2.x) * t
+                    + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
+                    + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
+            let y = 0.5
+                * ((2.0 * p1.y)
+                    + (-p0.y + p2.y) * t
+                    + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+                    + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+            smooth.push(Pos2::new(x, y.clamp(min_y, max_y)));
+        }
+    }
+    smooth
+}
+
+/// 绘制最近 7 个自然日的暖金色平滑训练量 Sparkline（垂直渐变填充 + 节点圆点 + 悬停每日明细）
+fn draw_sparkline_ribbon(
+    resp: &egui::Response,
+    painter: &egui::Painter,
+    days: &[(String, usize, f64)],
+    color: Color32,
+    lang: UiLang,
+) {
+    let rect = resp.rect;
+    let base_y = rect.max.y - 3.0;
+    let top_y = rect.min.y + 4.0;
+
+    // 柔和水平基线
+    painter.line_segment(
+        [Pos2::new(rect.min.x + 4.0, base_y), Pos2::new(rect.max.x - 4.0, base_y)],
+        Stroke::new(1.0, palette::BORDER),
+    );
+
+    if days.len() < 2 {
         return;
     }
-    let max_v = vals.iter().copied().fold(1.0_f32, f32::max);
-    let min_v = vals.iter().copied().fold(max_v, f32::min);
-    let span = (max_v - min_v).max(1.0);
-    let mut pts = Vec::with_capacity(vals.len());
-    for (i, v) in vals.iter().enumerate() {
-        let tx = i as f32 / (vals.len() - 1) as f32;
-        let ty = ((v - min_v) / span).clamp(0.0, 1.0);
-        pts.push(Pos2::new(
-            rect.min.x + tx * rect.width(),
-            rect.max.y - 3.0 - ty * (rect.height() - 6.0),
-        ));
+
+    let max_runs = days.iter().map(|(_, r, _)| *r as f32).fold(1.0_f32, f32::max);
+    let left_x = rect.min.x + 6.0;
+    let span_x = (rect.width() - 12.0).max(1.0);
+    let span_y = (base_y - top_y).max(1.0);
+
+    let anchors: Vec<Pos2> = days
+        .iter()
+        .enumerate()
+        .map(|(i, (_, runs, _))| {
+            let tx = i as f32 / (days.len() - 1) as f32;
+            let ty = (*runs as f32 / max_runs).clamp(0.0, 1.0);
+            Pos2::new(left_x + tx * span_x, base_y - ty * span_y)
+        })
+        .collect();
+
+    let curve_pts = catmull_rom_smooth_points(&anchors, 10, top_y, base_y);
+
+    // 垂直渐变 Mesh 填充（避免凸多边形在波谷处产生斜切伪影）
+    if curve_pts.len() >= 2 {
+        let mut mesh = egui::epaint::Mesh::default();
+        let top_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 72);
+        let bot_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 4);
+        for pt in &curve_pts {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: *pt,
+                uv: egui::epaint::WHITE_UV,
+                color: top_col,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(pt.x, base_y),
+                uv: egui::epaint::WHITE_UV,
+                color: bot_col,
+            });
+        }
+        for i in 0..curve_pts.len() - 1 {
+            let v0 = (i * 2) as u32;
+            let v1 = v0 + 1;
+            let v2 = v0 + 2;
+            let v3 = v0 + 3;
+            mesh.indices.extend_from_slice(&[v0, v2, v3, v0, v3, v1]);
+        }
+        painter.add(egui::Shape::mesh(mesh));
     }
-    // 先绘半透明底部柔化多边形填充
-    let mut fill_pts = pts.clone();
-    fill_pts.push(Pos2::new(rect.max.x, rect.max.y));
-    fill_pts.push(Pos2::new(rect.min.x, rect.max.y));
-    painter.add(egui::Shape::convex_polygon(
-        fill_pts,
-        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28),
-        Stroke::NONE,
-    ));
-    painter.add(egui::Shape::line(pts, Stroke::new(1.8, color)));
+
+    painter.add(egui::Shape::line(curve_pts, Stroke::new(2.0, color)));
+
+    let last_idx = days.len() - 1;
+    for (idx, pt) in anchors.iter().enumerate() {
+        let runs = days[idx].1;
+        if runs == 0 {
+            painter.circle_filled(*pt, 1.8, palette::BORDER_STRONG);
+        } else if idx == last_idx {
+            painter.circle_filled(
+                *pt,
+                5.0,
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 45),
+            );
+            painter.circle_filled(*pt, 2.8, palette::ORANGE);
+            painter.circle_stroke(*pt, 2.8, Stroke::new(1.3, color));
+        } else {
+            painter.circle_filled(*pt, 2.4, palette::BG_CARD);
+            painter.circle_stroke(*pt, 2.4, Stroke::new(1.4, color));
+        }
+    }
+
+    if let Some(pointer) = resp.hover_pos() {
+        if rect.expand(4.0).contains(pointer) {
+            if let Some((h_idx, h_pt)) = anchors
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| (a.x - pointer.x).abs().total_cmp(&(b.x - pointer.x).abs()))
+            {
+                painter.line_segment(
+                    [Pos2::new(h_pt.x, top_y - 2.0), Pos2::new(h_pt.x, base_y)],
+                    Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95),
+                    ),
+                );
+                painter.circle_filled(*h_pt, 3.6, palette::TEXT_PRIMARY);
+                painter.circle_stroke(*h_pt, 3.6, Stroke::new(1.5, color));
+
+                let (ref day_key, runs, dur_sec) = days[h_idx];
+                let today_tag = if h_idx == last_idx {
+                    tr(lang, "（今天）", " (Today)")
+                } else {
+                    ""
+                };
+                resp.clone().on_hover_ui_at_pointer(|ui| {
+                    ui.label(
+                        RichText::new(format!("{day_key}{today_tag}"))
+                            .size(11.5)
+                            .strong()
+                            .color(palette::TEXT_PRIMARY),
+                    );
+                    if runs == 0 {
+                        ui.label(
+                            RichText::new(tr(lang, "未训练", "Rest day"))
+                                .size(11.0)
+                                .color(palette::TEXT_MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(match lang {
+                                UiLang::Zh => {
+                                    format!("{runs} 局 · {}", format_duration_compact(dur_sec))
+                                }
+                                UiLang::En => {
+                                    format!("{runs} runs · {}", format_duration_compact(dur_sec))
+                                }
+                            })
+                            .size(11.0)
+                            .color(color),
+                        );
+                    }
+                });
+            }
+        }
+    }
 }
 
 /// 使用 Catmull-Rom 样条插值绘制丝滑最近分数趋势图 + 均值虚线 + 悬停节点 Tooltip
@@ -1576,33 +1827,7 @@ fn draw_recent_score_spline(
         .collect();
 
     if anchors.len() >= 2 {
-        let mut smooth = Vec::with_capacity(anchors.len() * 8);
-        for i in 0..anchors.len() - 1 {
-            let p0 = if i == 0 { anchors[0] } else { anchors[i - 1] };
-            let p1 = anchors[i];
-            let p2 = anchors[i + 1];
-            let p3 = if i + 2 >= anchors.len() {
-                anchors[anchors.len() - 1]
-            } else {
-                anchors[i + 2]
-            };
-            for step in 0..=8 {
-                let t = step as f32 / 8.0;
-                let t2 = t * t;
-                let t3 = t2 * t;
-                let x = 0.5
-                    * ((2.0 * p1.x)
-                        + (-p0.x + p2.x) * t
-                        + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
-                        + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
-                let y = 0.5
-                    * ((2.0 * p1.y)
-                        + (-p0.y + p2.y) * t
-                        + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
-                        + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
-                smooth.push(Pos2::new(x, y.clamp(plot.min.y, plot.max.y)));
-            }
-        }
+        let smooth = catmull_rom_smooth_points(&anchors, 8, plot.min.y, plot.max.y);
         painter.add(egui::Shape::line(smooth, Stroke::new(2.0, palette::GREEN)));
     }
 
@@ -2240,7 +2465,14 @@ fn draw_composition_donut(
     }
 }
 
-/// 渲染「评分 (In-App Rating)」一级页面：六维雷达、分项评分、手部紧张度 0–100 + 10 段走势
+/// 构造评分页单个 Hero 信息摘要结构（兼容单局模式与多局周期模式）
+struct RatingHeroSummary {
+    title: String,
+    desc: String,
+    pills: Vec<(String, Color32)>,
+}
+
+/// 渲染「评分 (In-App Rating)」一级页面：支持单局与一天/一周/一个月/自定义/全部时间周期评估，并支持按项目筛选
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_rating_page(
     ctx: &egui::Context,
@@ -2251,11 +2483,19 @@ pub(crate) fn render_rating_page(
     fallback_sens: Option<&SensitivityMeta>,
     grip_key: &str,
     data_save_dir: &Path,
+    rating_state: &mut RatingUiState,
     html_feedback: &mut Option<(bool, String, Option<PathBuf>)>,
 ) -> PageNavActions {
     let mut actions = PageNavActions::default();
-    let insights_opt = current_report
-        .map(|rep| compute_local_session_insights(rep, fallback_sens, grip_key, lang));
+    let today_days = today_days_local();
+    let lang_code: u8 = match lang {
+        UiLang::Zh => 0,
+        UiLang::En => 1,
+    };
+    let fallback_cm_bits: i64 = fallback_sens
+        .map(|s| (s.cm_per_360 * 100.0).round() as i64)
+        .unwrap_or(0);
+    let grip_owned = grip_key.to_string();
 
     egui::CentralPanel::default()
         .frame(
@@ -2283,116 +2523,476 @@ pub(crate) fn render_rating_page(
                             palette::TEAL,
                         );
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
+
+                    // 第一行筛选栏：时间周期胶囊 + 训练项目下拉筛选
+                    let run_unit = tr(lang, "局", " runs");
+                    let date_filtered_only = filter_rating_sessions(
+                        sessions,
+                        rating_state.scope,
+                        &rating_state.custom_start,
+                        &rating_state.custom_end,
+                        None,
+                        today_days,
+                    );
+                    let owned_for_scenarios: Vec<SessionSummaryEntry> =
+                        date_filtered_only.iter().map(|s| (*s).clone()).collect();
+                    let scenarios_in_scope =
+                        collect_available_scenarios_by_recency(&owned_for_scenarios);
 
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(tr(lang, "查看对局:", "Session:"))
+                            RichText::new(tr(lang, "评估周期:", "Period:"))
                                 .size(12.0)
                                 .color(palette::TEXT_SECONDARY),
                         );
-                        let current_label = selected_session_path
-                            .and_then(|sel| sessions.iter().find(|s| s.path == sel))
-                            .map(|s| {
-                                format!(
-                                    "{} · {} ({:.1}%)",
-                                    s.date_label,
-                                    truncate_str(&s.scenario_name, 26),
-                                    s.accuracy_pct
-                                )
-                            })
-                            .unwrap_or_else(|| tr(lang, "尚未选择对局", "No Session").to_string());
-
-                        egui::ComboBox::from_id_source("rating_session_combo")
-                            .selected_text(current_label)
-                            .width(300.0)
+                        render_segmented_pill_bar(
+                            ui,
+                            &mut rating_state.scope,
+                            &[
+                                (RatingTimeScope::SingleSession, tr(lang, "单局", "Run")),
+                                (RatingTimeScope::Day, tr(lang, "一天", "1D")),
+                                (RatingTimeScope::Week, tr(lang, "一周", "7D")),
+                                (RatingTimeScope::Month, tr(lang, "一个月", "30D")),
+                                (RatingTimeScope::Custom, tr(lang, "自定义", "Custom")),
+                                (RatingTimeScope::AllTime, tr(lang, "全部时间", "All Time")),
+                            ],
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(tr(lang, "训练项目:", "Scenario:"))
+                                .size(12.0)
+                                .color(palette::TEXT_SECONDARY),
+                        );
+                        let cur_scen_text = match rating_state.selected_scenario.as_deref() {
+                            Some(scen) => {
+                                let cnt = scenarios_in_scope
+                                    .iter()
+                                    .find(|(n, _)| n.trim() == scen.trim())
+                                    .map(|(_, c)| *c)
+                                    .unwrap_or(0);
+                                format!("{} ({}{})", truncate_str(scen, 24), cnt, run_unit)
+                            }
+                            None => format!(
+                                "{} ({}{})",
+                                tr(lang, "全部项目", "All Scenarios"),
+                                date_filtered_only.len(),
+                                run_unit
+                            ),
+                        };
+                        let prev_scen = rating_state.selected_scenario.clone();
+                        egui::ComboBox::from_id_source("rating_scenario_combo")
+                            .selected_text(cur_scen_text)
+                            .width(230.0)
                             .show_ui(ui, |ui| {
-                                for entry in sessions.iter().take(30) {
-                                    let selected = selected_session_path == Some(entry.path.as_path());
-                                    let item_lbl = format!(
-                                        "{} · {} ({:.0} | {:.1}%)",
-                                        entry.date_label,
-                                        truncate_str(&entry.scenario_name, 24),
-                                        entry.official_score,
-                                        entry.accuracy_pct
+                                ui.selectable_value(
+                                    &mut rating_state.selected_scenario,
+                                    None,
+                                    format!(
+                                        "{} ({}{})",
+                                        tr(lang, "全部项目", "All Scenarios"),
+                                        date_filtered_only.len(),
+                                        run_unit
+                                    ),
+                                );
+                                for (scen, cnt) in &scenarios_in_scope {
+                                    ui.selectable_value(
+                                        &mut rating_state.selected_scenario,
+                                        Some(scen.clone()),
+                                        format!("{} ({}{})", scen, cnt, run_unit),
                                     );
-                                    if ui.selectable_label(selected, item_lbl).clicked() {
-                                        actions.select_session_path = Some(entry.path.clone());
-                                    }
                                 }
                             });
-
-                        if let (Some(rep), Some(ins)) = (current_report, insights_opt.as_ref()) {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(tr(lang, "导出离线 HTML 战报", "Export HTML Report"))
-                                            .size(12.0)
-                                            .strong()
-                                            .color(palette::TEXT_DARK),
-                                    )
-                                    .fill(palette::CYAN)
-                                    .stroke(Stroke::NONE)
-                                    .rounding(Rounding::same(8.0)),
-                                )
-                                .clicked()
-                            {
-                                match export_html_report_to_dir(data_save_dir, rep, ins, lang) {
-                                    Ok(path) => {
-                                        *html_feedback = Some((
-                                            false,
-                                            match lang {
-                                                UiLang::Zh => format!("已导出离线战报: {}", path.display()),
-                                                UiLang::En => format!("Exported HTML report: {}", path.display()),
-                                            },
-                                            Some(path),
-                                        ));
+                        // 单局模式下若切换了项目且当前选中对局不属于新项目，自动切换至该项目最新一局
+                        if rating_state.scope == RatingTimeScope::SingleSession
+                            && rating_state.selected_scenario != prev_scen
+                        {
+                            if let Some(ref scen) = rating_state.selected_scenario {
+                                let cur_matches = selected_session_path
+                                    .and_then(|sel| sessions.iter().find(|s| s.path == sel))
+                                    .is_some_and(|s| s.scenario_name.trim() == scen.trim());
+                                if !cur_matches {
+                                    if let Some(first_hit) = sessions
+                                        .iter()
+                                        .find(|s| !s.is_empty_run && s.scenario_name.trim() == scen.trim())
+                                    {
+                                        actions.select_session_path = Some(first_hit.path.clone());
                                     }
-                                    Err(err) => *html_feedback = Some((true, err, None)),
                                 }
                             }
                         }
                     });
 
-                    if let Some((is_err, ref msg, ref opt_path)) = *html_feedback {
-                        ui.add_space(4.0);
+                    // 自定义日期范围输入框（首次切换自动填入近 7 天，格式非法红字提示并安全回退）
+                    if rating_state.scope == RatingTimeScope::Custom {
+                        if rating_state.custom_start.is_empty() {
+                            rating_state.custom_start = format_day_key(today_days - 6);
+                        }
+                        if rating_state.custom_end.is_empty() {
+                            rating_state.custom_end = format_day_key(today_days);
+                        }
+                        let start_ok = parse_ymd_days(&rating_state.custom_start).is_some();
+                        let end_ok = parse_ymd_days(&rating_state.custom_end).is_some();
+                        ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(msg)
+                                RichText::new(tr(lang, "自定义区间 从", "Custom Range From"))
                                     .size(11.5)
-                                    .color(if is_err { palette::RED } else { palette::GREEN }),
+                                    .color(palette::TEXT_SECONDARY),
                             );
-                            if let Some(ref p) = opt_path {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut rating_state.custom_start)
+                                    .desired_width(92.0)
+                                    .hint_text("YYYY-MM-DD")
+                                    .text_color(if start_ok {
+                                        palette::TEXT_PRIMARY
+                                    } else {
+                                        palette::RED
+                                    }),
+                            );
+                            ui.label(
+                                RichText::new(tr(lang, "至", "To"))
+                                    .size(11.5)
+                                    .color(palette::TEXT_SECONDARY),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut rating_state.custom_end)
+                                    .desired_width(92.0)
+                                    .hint_text("YYYY-MM-DD")
+                                    .text_color(if end_ok {
+                                        palette::TEXT_PRIMARY
+                                    } else {
+                                        palette::RED
+                                    }),
+                            );
+                            if !start_ok || !end_ok {
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "日期格式需为 YYYY-MM-DD（暂按近 7 天统计）",
+                                        "Use YYYY-MM-DD (falling back to 7D)",
+                                    ))
+                                    .size(11.0)
+                                    .color(palette::RED),
+                                );
+                            }
+                        });
+                    }
+
+                    // 根据评估模式准备用于展示的 Insights 与 Hero 摘要
+                    let single_insights = if rating_state.scope == RatingTimeScope::SingleSession {
+                        current_report.map(|rep| {
+                            compute_local_session_insights(rep, fallback_sens, grip_key, lang)
+                        })
+                    } else {
+                        None
+                    };
+
+                    if rating_state.scope == RatingTimeScope::SingleSession {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(tr(lang, "查看对局:", "Session:"))
+                                    .size(12.0)
+                                    .color(palette::TEXT_SECONDARY),
+                            );
+                            let filtered_single: Vec<&SessionSummaryEntry> = sessions
+                                .iter()
+                                .filter(|s| {
+                                    rating_state
+                                        .selected_scenario
+                                        .as_deref()
+                                        .is_none_or(|sc| s.scenario_name.trim() == sc.trim())
+                                })
+                                .take(40)
+                                .collect();
+                            let current_label = selected_session_path
+                                .and_then(|sel| sessions.iter().find(|s| s.path == sel))
+                                .map(|s| {
+                                    format!(
+                                        "{} · {} ({:.1}%)",
+                                        s.date_label,
+                                        truncate_str(&s.scenario_name, 26),
+                                        s.accuracy_pct
+                                    )
+                                })
+                                .unwrap_or_else(|| tr(lang, "尚未选择对局", "No Session").to_string());
+
+                            egui::ComboBox::from_id_source("rating_session_combo")
+                                .selected_text(current_label)
+                                .width(300.0)
+                                .show_ui(ui, |ui| {
+                                    for entry in filtered_single {
+                                        let selected = selected_session_path == Some(entry.path.as_path());
+                                        let item_lbl = format!(
+                                            "{} · {} ({:.0} | {:.1}%)",
+                                            entry.date_label,
+                                            truncate_str(&entry.scenario_name, 24),
+                                            entry.official_score,
+                                            entry.accuracy_pct
+                                        );
+                                        if ui.selectable_label(selected, item_lbl).clicked() {
+                                            actions.select_session_path = Some(entry.path.clone());
+                                        }
+                                    }
+                                });
+
+                            if let (Some(rep), Some(ins)) = (current_report, single_insights.as_ref()) {
                                 if ui
-                                    .small_button(tr(lang, "在浏览器中打开", "Open HTML"))
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(tr(lang, "导出离线 HTML 战报", "Export HTML Report"))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(palette::TEXT_DARK),
+                                        )
+                                        .fill(palette::CYAN)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(8.0)),
+                                    )
                                     .clicked()
                                 {
-                                    #[cfg(windows)]
-                                    {
-                                        let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+                                    match export_html_report_to_dir(data_save_dir, rep, ins, lang) {
+                                        Ok(path) => {
+                                            *html_feedback = Some((
+                                                false,
+                                                match lang {
+                                                    UiLang::Zh => format!("已导出离线战报: {}", path.display()),
+                                                    UiLang::En => format!("Exported HTML report: {}", path.display()),
+                                                },
+                                                Some(path),
+                                            ));
+                                        }
+                                        Err(err) => *html_feedback = Some((true, err, None)),
                                     }
                                 }
                             }
                         });
+
+                        if let Some((is_err, ref msg, ref opt_path)) = *html_feedback {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(msg)
+                                        .size(11.5)
+                                        .color(if is_err { palette::RED } else { palette::GREEN }),
+                                );
+                                if let Some(ref p) = opt_path {
+                                    if ui
+                                        .small_button(tr(lang, "在浏览器中打开", "Open HTML"))
+                                        .clicked()
+                                    {
+                                        #[cfg(windows)]
+                                        {
+                                            let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+                                        }
+                                    }
+                                }
+                            });
+                        }
                     }
+
                     ui.add_space(12.0);
 
-                    let (Some(rep), Some(ins)) = (current_report, insights_opt.as_ref()) else {
-                        render_section_card(
-                            ui,
-                            tr(lang, "等待有效对局数据", "Waiting for Session Data"),
-                            |ui| {
-                                ui.label(
-                                    RichText::new(tr(
-                                        lang,
-                                        "请先在「历史记录」中选择一局或完成一局 KovaaK's 练习。",
-                                        "Select a run or finish a KovaaK's challenge to inspect rating.",
-                                    ))
-                                    .size(13.0)
-                                    .color(palette::TEXT_MUTED),
-                                );
-                            },
+                    let resolved: Option<(LocalSessionInsights, RatingHeroSummary)> = if rating_state.scope
+                        == RatingTimeScope::SingleSession
+                    {
+                        match (current_report, single_insights) {
+                            (Some(rep), Some(ins)) => {
+                                let mut pills = vec![
+                                    (
+                                        format!("Score {:.1}", rep.session_meta.integrity_check.official_score),
+                                        palette::GOLD,
+                                    ),
+                                    (
+                                        format!("Acc {:.1}%", rep.overall_summary.accuracy_pct),
+                                        palette::GREEN,
+                                    ),
+                                    (
+                                        format!("Kills {}", rep.overall_summary.kills_total),
+                                        palette::CYAN,
+                                    ),
+                                ];
+                                if rep.overall_summary.avg_ttk_ms > 0.0 {
+                                    pills.push((
+                                        format!("TTK {:.0} ms", rep.overall_summary.avg_ttk_ms),
+                                        palette::SKY,
+                                    ));
+                                }
+                                Some((
+                                    ins,
+                                    RatingHeroSummary {
+                                        title: rep.session_meta.scenario_name.clone(),
+                                        desc: tr(
+                                            lang,
+                                            "根据 3D 靶面投影、反应速度、防过冲急停、平滑度与分段耐力实时计算，绝不写入 AI 导出包。",
+                                            "Computed locally from 3D target plane, reaction, braking, jerk & fatigue; excluded from AI Coach JSON.",
+                                        )
+                                        .to_string(),
+                                        pills,
+                                    },
+                                ))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        let matched = filter_rating_sessions(
+                            sessions,
+                            rating_state.scope,
+                            &rating_state.custom_start,
+                            &rating_state.custom_end,
+                            rating_state.selected_scenario.as_deref(),
+                            today_days,
                         );
+                        if matched.is_empty() {
+                            None
+                        } else {
+                            let mut keys = Vec::with_capacity(matched.len());
+                            for entry in &matched {
+                                let key: RatingCacheKey = (
+                                    entry.path.clone(),
+                                    entry.modified_epoch_secs,
+                                    lang_code,
+                                    grip_owned.clone(),
+                                    fallback_cm_bits,
+                                );
+                                if !rating_state.insights_cache.contains_key(&key) {
+                                    let computed = fs::read_to_string(&entry.path)
+                                        .ok()
+                                        .and_then(|raw| serde_json::from_str::<AiCoachSessionReport>(&raw).ok())
+                                        .map(|rep| compute_local_session_insights(&rep, fallback_sens, grip_key, lang));
+                                    rating_state.insights_cache.insert(key.clone(), computed);
+                                }
+                                keys.push(key);
+                            }
+                            let ins_refs: Vec<&LocalSessionInsights> = keys
+                                .iter()
+                                .filter_map(|k| rating_state.insights_cache.get(k).and_then(|opt| opt.as_ref()))
+                                .collect();
+                            aggregate_period_insights(&ins_refs, lang).map(|agg_ins| {
+                                let n = matched.len();
+                                let avg_score = matched.iter().map(|s| s.official_score as f64).sum::<f64>()
+                                    / n as f64;
+                                let best_score = matched
+                                    .iter()
+                                    .map(|s| s.official_score)
+                                    .fold(f32::NEG_INFINITY, f32::max);
+                                let avg_acc = matched.iter().map(|s| s.accuracy_pct as f64).sum::<f64>()
+                                    / n as f64;
+                                let total_kills: u64 = matched.iter().map(|s| s.kills_total as u64).sum();
+                                let total_dur: f64 = matched.iter().map(|s| s.duration_sec.max(0.0)).sum();
+                                let range_str = match resolve_rating_date_range(
+                                    rating_state.scope,
+                                    &rating_state.custom_start,
+                                    &rating_state.custom_end,
+                                    today_days,
+                                ) {
+                                    Some((d0, d1)) if d0 == d1 => format_day_key(d0),
+                                    Some((d0, d1)) => format!("{} ~ {}", format_day_key(d0), format_day_key(d1)),
+                                    None => {
+                                        let min_day = matched
+                                            .iter()
+                                            .map(|s| s.date_day.as_str())
+                                            .filter(|d| !d.is_empty())
+                                            .min();
+                                        let max_day = matched
+                                            .iter()
+                                            .map(|s| s.date_day.as_str())
+                                            .filter(|d| !d.is_empty())
+                                            .max();
+                                        match (min_day, max_day) {
+                                            (Some(a), Some(b)) if a != b => format!("{} ({} ~ {})", tr(lang, "全部时间", "All Time"), a, b),
+                                            (Some(a), _) => format!("{} ({})", tr(lang, "全部时间", "All Time"), a),
+                                            _ => tr(lang, "全部时间", "All Time").to_string(),
+                                        }
+                                    }
+                                };
+                                let title = rating_state
+                                    .selected_scenario
+                                    .clone()
+                                    .unwrap_or_else(|| tr(lang, "全部训练项目 · 周期综合评估", "All Scenarios · Period Rating").to_string());
+                                let desc = match lang {
+                                    UiLang::Zh => format!(
+                                        "统计范围：{} · 聚合 {} 局完整遥测对局，绝不写入 AI 导出包。",
+                                        range_str, n
+                                    ),
+                                    UiLang::En => format!(
+                                        "Period: {} · Aggregated across {} runs; excluded from AI Coach JSON.",
+                                        range_str, n
+                                    ),
+                                };
+                                let pills = vec![
+                                    (format!("{}{}", n, run_unit), palette::CYAN),
+                                    (
+                                        match lang {
+                                            UiLang::Zh => format!("均分 {:.1} / 最高 {:.1}", avg_score, best_score),
+                                            UiLang::En => format!("Avg {:.1} / Best {:.1}", avg_score, best_score),
+                                        },
+                                        palette::GOLD,
+                                    ),
+                                    (
+                                        match lang {
+                                            UiLang::Zh => format!("均命中 {:.1}%", avg_acc),
+                                            UiLang::En => format!("Avg Acc {:.1}%", avg_acc),
+                                        },
+                                        palette::GREEN,
+                                    ),
+                                    (
+                                        match lang {
+                                            UiLang::Zh => format!("总击杀 {}", total_kills),
+                                            UiLang::En => format!("Kills {}", total_kills),
+                                        },
+                                        palette::SKY,
+                                    ),
+                                    (
+                                        match lang {
+                                            UiLang::Zh => format!("时长 {}", format_duration_compact(total_dur)),
+                                            UiLang::En => format!("Time {}", format_duration_compact(total_dur)),
+                                        },
+                                        palette::TEAL,
+                                    ),
+                                ];
+                                (agg_ins, RatingHeroSummary { title, desc, pills })
+                            })
+                        }
+                    };
+
+                    let Some((ref ins, ref hero)) = resolved else {
+                        let empty_title = if rating_state.scope == RatingTimeScope::SingleSession {
+                            tr(lang, "等待有效对局数据", "Waiting for Session Data")
+                        } else {
+                            tr(lang, "当前筛选周期内暂无对局", "No Sessions in Selected Period")
+                        };
+                        let empty_msg = if rating_state.scope == RatingTimeScope::SingleSession {
+                            tr(
+                                lang,
+                                "请先在「历史记录」中选择一局或完成一局 KovaaK's 练习。",
+                                "Select a run or finish a KovaaK's challenge to inspect rating.",
+                            )
+                        } else {
+                            tr(
+                                lang,
+                                "当前时间周期与训练项目组合下没有可用有效对局，可切换为「全部时间」或「全部项目」。",
+                                "No valid runs matched this period and scenario filter. Try switching to All Time or All Scenarios.",
+                            )
+                        };
+                        render_section_card(ui, empty_title, |ui| {
+                            ui.label(RichText::new(empty_msg).size(13.0).color(palette::TEXT_MUTED));
+                            if rating_state.scope != RatingTimeScope::SingleSession {
+                                ui.add_space(8.0);
+                                if ui
+                                    .button(tr(
+                                        lang,
+                                        "切换为「全部时间 + 全部项目」",
+                                        "Reset to All Time & All Scenarios",
+                                    ))
+                                    .clicked()
+                                {
+                                    rating_state.scope = RatingTimeScope::AllTime;
+                                    rating_state.selected_scenario = None;
+                                }
+                            }
+                        });
                         return;
                     };
 
@@ -2400,7 +3000,7 @@ pub(crate) fn render_rating_page(
                     let draw_hero = |ui: &mut egui::Ui| {
                         render_section_card_with_badge(
                             ui,
-                            &rep.session_meta.scenario_name,
+                            &hero.title,
                             &ins.mode_label,
                             palette::CYAN,
                             |ui| {
@@ -2419,37 +3019,14 @@ pub(crate) fn render_rating_page(
                                             .color(palette::TEXT_PRIMARY),
                                         );
                                         ui.label(
-                                            RichText::new(tr(
-                                                lang,
-                                                "根据 3D 靶面投影、反应速度、防过冲急停、平滑度与分段耐力实时计算，绝不写入 AI 导出包。",
-                                                "Computed locally from 3D target plane, reaction, braking, jerk & fatigue; excluded from AI Coach JSON.",
-                                            ))
-                                            .size(11.5)
-                                            .color(palette::TEXT_SECONDARY),
+                                            RichText::new(&hero.desc)
+                                                .size(11.5)
+                                                .color(palette::TEXT_SECONDARY),
                                         );
                                         ui.add_space(8.0);
                                         ui.horizontal_wrapped(|ui| {
-                                            render_mini_pill(
-                                                ui,
-                                                &format!("Score {:.1}", rep.session_meta.integrity_check.official_score),
-                                                palette::GOLD,
-                                            );
-                                            render_mini_pill(
-                                                ui,
-                                                &format!("Acc {:.1}%", rep.overall_summary.accuracy_pct),
-                                                palette::GREEN,
-                                            );
-                                            render_mini_pill(
-                                                ui,
-                                                &format!("Kills {}", rep.overall_summary.kills_total),
-                                                palette::CYAN,
-                                            );
-                                            if rep.overall_summary.avg_ttk_ms > 0.0 {
-                                                render_mini_pill(
-                                                    ui,
-                                                    &format!("TTK {:.0} ms", rep.overall_summary.avg_ttk_ms),
-                                                    palette::SKY,
-                                                );
+                                            for (text, col) in &hero.pills {
+                                                render_mini_pill(ui, text, *col);
                                             }
                                         });
                                     });
@@ -3257,7 +3834,7 @@ mod tests {
 
     /// 构造覆盖最近 40 个自然日的合成会话，用于日历 / 统计图的无头渲染冒烟
     fn mk_recent_sessions() -> Vec<SessionSummaryEntry> {
-        let today = today_days_utc();
+        let today = today_days_local();
         let names = [
             "Whisphere",
             "SmoothBot Voltaic Easy",
@@ -3290,7 +3867,7 @@ mod tests {
     #[test]
     fn smoke_render_overview_new_charts_without_panic() {
         let sessions = mk_recent_sessions();
-        let today = today_days_utc();
+        let today = today_days_local();
         for (w, h) in [(1440.0_f32, 900.0_f32), (760.0, 820.0), (430.0, 780.0)] {
             for lang in [UiLang::Zh, UiLang::En] {
                 for scope in [
@@ -3349,7 +3926,7 @@ mod tests {
     /// 空历史 + 翻月 + 极端目标值下的日历渲染冒烟（不得 panic、不得除零）
     #[test]
     fn smoke_render_overview_empty_and_month_navigation() {
-        let today = today_days_utc();
+        let today = today_days_local();
         let (y, m, _) = civil_from_days(today);
         let prev = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
         for lang in [UiLang::Zh, UiLang::En] {
@@ -3393,5 +3970,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_rating_period_date_and_scenario_filtering() {
+        let today = parse_ymd_days("2026-11-30").unwrap();
+        let make = |name: &str, day: &str, empty: bool| -> SessionSummaryEntry {
+            let mut s = mk_day_entry(day);
+            s.scenario_name = name.to_string();
+            s.is_empty_run = empty;
+            s
+        };
+        let sessions = vec![
+            make("1wall 6targets small", "2026-11-30", false),
+            make("Smoothbot Voltaic Easy", "2026-11-26", false),
+            make("1wall 6targets small", "2026-11-10", false),
+            make("1wall 6targets small", "2026-10-01", false),
+            make("1wall 6targets small", "2026-11-30", true),
+        ];
+
+        // 1. 一天仅含今日有效局
+        let day_runs = filter_rating_sessions(&sessions, RatingTimeScope::Day, "", "", None, today);
+        assert_eq!(day_runs.len(), 1);
+
+        // 2. 一周含近 7 天两局（不同项目），叠加上项目筛选后仅剩 1 局
+        let week_all = filter_rating_sessions(&sessions, RatingTimeScope::Week, "", "", None, today);
+        assert_eq!(week_all.len(), 2);
+        let week_1wall = filter_rating_sessions(
+            &sessions,
+            RatingTimeScope::Week,
+            "",
+            "",
+            Some("1wall 6targets small"),
+            today,
+        );
+        assert_eq!(week_1wall.len(), 1);
+
+        // 3. 一个月覆盖近 30 天（11-01 ~ 11-30），排除 10-01
+        let month_runs = filter_rating_sessions(&sessions, RatingTimeScope::Month, "", "", None, today);
+        assert_eq!(month_runs.len(), 3);
+
+        // 4. 自定义倒置日期自动交换，非法格式安全回退近 7 天
+        let custom_swapped = filter_rating_sessions(
+            &sessions,
+            RatingTimeScope::Custom,
+            "2026-11-28",
+            "2026-11-10",
+            None,
+            today,
+        );
+        assert_eq!(custom_swapped.len(), 2);
+        let custom_invalid = filter_rating_sessions(
+            &sessions,
+            RatingTimeScope::Custom,
+            "bad-date",
+            "",
+            None,
+            today,
+        );
+        assert_eq!(custom_invalid.len(), 2);
+
+        // 5. 全部时间包含全部 4 局非空对局
+        let all_runs = filter_rating_sessions(&sessions, RatingTimeScope::AllTime, "", "", None, today);
+        assert_eq!(all_runs.len(), 4);
     }
 }

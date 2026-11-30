@@ -477,7 +477,7 @@ function filterShots(mode) {{
         html_lang = if lang == UiLang::Zh { "zh-CN" } else { "en" },
         page_title = escape_html(&title),
         scen_name = escape_html(&meta.scenario_name),
-        ts = escape_html(&meta.timestamp_utc),
+        ts = escape_html(&crate::gui::data::format_timestamp_short(&meta.timestamp_utc)),
         dur = meta.duration_sec,
         fov = meta.fov_horizontal,
         mode_lbl = escape_html(&insights.mode_label),
