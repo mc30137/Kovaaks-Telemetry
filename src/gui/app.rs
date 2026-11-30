@@ -503,6 +503,9 @@ impl KovaaksCoachApp {
         let mut tab_coach = AiCoachPanel::default();
         tab_coach.sync_workspace(&data_save_dir, effective_game_dir.as_deref());
 
+        let mut tab_replay = ReplayTab::new();
+        tab_replay.apply_settings(&settings, effective_game_dir.as_deref());
+
         let mut app = Self {
             shared_state,
             data_root,
@@ -564,7 +567,7 @@ impl KovaaksCoachApp {
             tab_timeline: TimelineInspectorTab::default(),
             tab_progression: ProgressionTab::default(),
             tab_coach,
-            tab_replay: ReplayTab::new(),
+            tab_replay,
         };
 
         app.refresh_sessions();
@@ -1063,7 +1066,27 @@ impl KovaaksCoachApp {
         let Some(report) = self.current_report.as_ref() else {
             return (None, None);
         };
-        load_replay_sidecar(session_path, report, self.lang)
+        let game_dir = self.detected_kovaaks_dir.clone().or_else(|| {
+            let configured = self.settings.kovaaks_game_dir.trim();
+            if configured.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(configured))
+            }
+        });
+        let (mut replay, err) = load_replay_sidecar(session_path, report, self.lang);
+        if let Some(seq) = replay.as_mut() {
+            if seq.map_boxes.is_empty() {
+                let boxes = crate::collector::sce_map_loader::load_scenario_map_boxes(
+                    game_dir.as_deref(),
+                    &seq.scenario_name,
+                );
+                if !boxes.is_empty() {
+                    seq.set_map_boxes(boxes);
+                }
+            }
+        }
+        (replay, err)
     }
 
     /// 为指定练习项目初始化默认的自定义起止日期（取该场景最早与最新日期）
@@ -1514,6 +1537,9 @@ impl eframe::App for KovaaksCoachApp {
                         // 因此绕开外层 `ScrollArea`；其余标签页保持原有可滚动布局。
                         if self.active_tab == ActiveTabId::Replay {
                             self.tab_replay.ui(ui, report, &mut ctx_state);
+                            if self.tab_replay.sync_to_settings(&mut self.settings) {
+                                let _ = save_app_settings(&self.data_root, &self.settings);
+                            }
                         } else {
                             egui::ScrollArea::vertical()
                                 .id_source("main_tab_scroll")

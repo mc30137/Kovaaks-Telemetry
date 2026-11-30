@@ -1,13 +1,14 @@
 //! 第 8 个标签页 —— 2D/3D 双模轻量化遥测回放（`src/gui/replay_panel.rs`）。
 //!
-//! # 零新增依赖的渲染策略
-//! - **3D 第一人称视口**：纯投影数学（[`crate::gui::replay_math`]）+ `egui::Painter` 画线/多边形，
-//!   不做 z-buffer、不做透视纹理，天球网格、球/胶囊/盒碰撞体、彗星尾迹全部由解析几何直接绘制；
-//! - **2D 靶面微距**：以主目标中心为原点、`6×radius` 为画布高度，绘制靶框与 `(du, dv)` 视线偏移轨迹；
-//! - **事件时间轴**：底部固定 68px，Kill 金色刻度贴顶、Miss 品红圆点贴底，支持拖动 scrubber 与
-//!   「上一处/下一处空枪」「上一次/下一次击杀」跳转（Miss 自动回退 350 ms 并切 0.25× 慢放）。
-//!
-//! 所有回放数据来自同目录的 `*.replay.json` 侧车；缺失时只显示说明卡，不阻断其它标签页。
+//! # 核心特性（Task G + Task K 升级版）
+//! - **CS2 Demo 风格时间轴**：底部 86px 进度台，显示 `MM:SS.dd / MM:SS.dd` 百分秒时间戳与 `Tick #cur / #total`、
+//!   自适应主/副时间刻度尺、鼠标悬停垂直游标与浮动预览时间胶囊，以及 Kill/Miss/Hit 三层战斗标记；
+//! - **3D KovaaK's 场景背景与配色同步**：绘制具有深度透视与近平面裁剪的四壁/地面/天花板及 100cm 标准瓷砖网格，
+//!   默认同步用户本机 KovaaK's 配置文件配色（`PrimaryUserSettings.json` / `Palette.ini`），同时支持单独开启自定义墙/地/天空颜色选择器；
+//! - **Aimlabs 风格连续 RGB 渐变准心轨迹**：支持「速度五段连续平滑渐变（蓝青→翠绿→明黄→橙红→品红）」与
+//!   「时间彩虹连续渐变」双模式，叠加时间衰减透明度与彗星线宽锥化；
+//! - **准心 → 下一击杀目标引导线**：在 3D 视口与 2D 靶面微距中绘制连接准心与下一个即将被击杀目标的引导虚线、
+//!   目标锁定外框及实时角度距离 `Δθ°`，用户可在工具栏一键开启或关闭。
 
 #![allow(float_literal_f32_fallback)]
 
@@ -15,42 +16,48 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
 };
 
+use crate::collector::sensitivity::{detect_kovaaks_palette, DetectedKovaaksPalette};
 use crate::gui::app::{TabSharedContext, TelemetryTab};
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::replay_math::{
     angular_speed_deg_s, collider_half_extent_cm, direction_from_pitch_yaw,
-    project_direction_to_screen, project_ray_to_target_plane, project_world_to_screen,
-    InterpolatedFrame, ReplaySequence,
+    project_direction_to_screen, project_ray_to_target_plane, project_world_polygon_clipped,
+    project_world_segment_clipped, project_world_to_screen, sightline_angle_to_target_deg,
+    InterpolatedFrame, ReplaySequence, RoomBoundsCm,
 };
 use crate::gui::theme::palette;
 use crate::gui::widgets::{draw_dashed_circle, draw_dashed_line};
 use crate::types::{replay_collider_kind, AiCoachSessionReport, ReplayTargetMeta};
 
 // ============================================================================
-// 常量：配色、时间轴与工具栏度量
+// 常量：Aimlabs 渐变锚点、事件颜色与时间轴度量
 // ============================================================================
 
-/// 高速拉枪（≥ 120°/s）
-const TRAIL_FLICK: Color32 = Color32::from_rgb(56, 189, 248);
-/// 微调（25–120°/s）
-const TRAIL_MICRO: Color32 = Color32::from_rgb(250, 204, 21);
-/// 稳定跟枪（< 25°/s）
-const TRAIL_TRACK: Color32 = Color32::from_rgb(52, 211, 153);
+/// Aimlabs 速度渐变五段色标（0°/s → 35°/s → 110°/s → 260°/s → ≥480°/s）
+const AIMLABS_SPEED_SLOW: Color32 = Color32::from_rgb(56, 189, 248); // 冷静冰蓝 (<15°/s)
+const AIMLABS_SPEED_TRACK: Color32 = Color32::from_rgb(52, 211, 153); // 稳定跟枪翠绿 (~45°/s)
+const AIMLABS_SPEED_MICRO: Color32 = Color32::from_rgb(250, 204, 21); // 微调明黄 (~110°/s)
+const AIMLABS_SPEED_FLICK: Color32 = Color32::from_rgb(251, 113, 36); // 高速甩枪琥珀橙 (~260°/s)
+const AIMLABS_SPEED_BURST: Color32 = Color32::from_rgb(244, 63, 140); // 极限爆发霓虹品红 (≥460°/s)
 
 const EVENT_HIT: Color32 = Color32::from_rgb(34, 197, 94);
 const EVENT_MISS: Color32 = Color32::from_rgb(244, 63, 94);
 const EVENT_KILL: Color32 = Color32::from_rgb(245, 158, 11);
 
-/// 目标主体填充（暖红，暗底上可辨识且不刺眼；预乘 alpha 常量，避免 const 限制）
+/// 准心到下一击杀目标引导线配色（亮青金渐变）
+const GUIDE_LINE_COLOR: Color32 = Color32::from_rgb(45, 212, 191);
+const GUIDE_KILL_LOCK_COLOR: Color32 = Color32::from_rgb(251, 191, 36);
+
+/// 目标主体默认填充（暖红）
 const TARGET_FILL: Color32 = Color32::from_rgba_premultiplied(80, 29, 30, 168);
 const TARGET_STROKE: Color32 = Color32::from_rgb(248, 113, 113);
 
-const TOOLBAR_HEIGHT: f32 = 56.0;
-const TIMELINE_HEIGHT: f32 = 68.0;
-const TIMELINE_TRACK_H: f32 = 30.0;
+const TOOLBAR_HEIGHT: f32 = 60.0;
+const TIMELINE_HEIGHT: f32 = 88.0;
+const TIMELINE_SCRUB_AREA_H: f32 = 44.0;
 
-const SPEED_STEPS: [f32; 3] = [0.25, 0.5, 1.0];
-const TRAIL_STEPS: [f32; 3] = [150.0, 300.0, 500.0];
+const SPEED_STEPS: [f32; 4] = [0.25, 0.5, 1.0, 2.0];
+const TRAIL_STEPS: [f32; 3] = [180.0, 320.0, 550.0];
 const FOV_STEPS: [f32; 3] = [90.0, 103.0, 120.0];
 
 // 事件类型（与 `src/replay_recorder.rs` 的写入约定一致）
@@ -69,6 +76,36 @@ enum ReplayViewMode {
     TargetPlane,
 }
 
+/// 准心移动轨迹渐变着色模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrailGradientMode {
+    /// Aimlabs 经典角速度连续渐变（慢→快：蓝→绿→黄→橙→品红）
+    VelocityGradient,
+    /// Aimlabs 时间彩虹渐变（尾端→准心：深紫→青蓝→翠绿→暖金）
+    TimeRainbow,
+}
+
+/// 3D 回放背景配色来源
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BgColorSource {
+    /// 默认与用户本机 KovaaK's 场景颜色保持一致
+    KovaaksSync,
+    /// 用户单独设置自定义颜色
+    CustomColor,
+}
+
+/// 3D 视口渲染配置快照
+#[derive(Debug, Clone, Copy)]
+struct FpvVisualConfig {
+    show_room_scene: bool,
+    wall_rgb: [u8; 3],
+    floor_rgb: [u8; 3],
+    sky_rgb: [u8; 3],
+    target_override_rgb: Option<[u8; 3]>,
+    trail_mode: TrailGradientMode,
+    show_next_kill_line: bool,
+}
+
 // ============================================================================
 // 标签页状态
 // ============================================================================
@@ -85,18 +122,146 @@ pub(crate) struct ReplayTab {
     playhead_ms: f32,
     /// 当前缓存对应的对局路径（切换对局时重置播放头）
     last_session: Option<std::path::PathBuf>,
+    /// 是否显示「准心 → 下一个击杀目标」引导连线（用户可自主开启/关闭）
+    pub(crate) show_next_kill_line: bool,
+    /// 是否显示 3D 场景房间背景（四壁 + 地板 + 100cm 瓷砖网格）
+    pub(crate) show_room_scene: bool,
+    /// 准心轨迹渐变模式
+    pub(crate) trail_mode: TrailGradientMode,
+    /// 背景颜色来源（默认同步 KovaaK's 配色 vs 单独自定义）
+    pub(crate) bg_source: BgColorSource,
+    /// 从本机 KovaaK's 自动探测到的场景配色
+    pub(crate) kovaaks_palette: DetectedKovaaksPalette,
+    /// 用户单独设置的自定义墙面颜色
+    pub(crate) custom_wall_rgb: [u8; 3],
+    /// 用户单独设置的自定义地板颜色
+    pub(crate) custom_floor_rgb: [u8; 3],
+    /// 用户单独设置的自定义天空/深景底色
+    pub(crate) custom_sky_rgb: [u8; 3],
 }
 
 impl ReplayTab {
     pub(crate) fn new() -> Self {
+        let kv_pal = detect_kovaaks_palette(None);
         Self {
             mode: ReplayViewMode::Fpv,
             playing: false,
-            speed_idx: 2,
-            trail_idx: 1,
-            fov_idx: 1,
+            speed_idx: 2, // 1.0x
+            trail_idx: 1, // 320ms
+            fov_idx: 1,   // 103°
             playhead_ms: 0.0,
             last_session: None,
+            show_next_kill_line: true,
+            show_room_scene: true,
+            trail_mode: TrailGradientMode::VelocityGradient,
+            bg_source: BgColorSource::KovaaksSync,
+            custom_wall_rgb: kv_pal.wall_rgb,
+            custom_floor_rgb: kv_pal.floor_rgb,
+            custom_sky_rgb: kv_pal.sky_rgb,
+            kovaaks_palette: kv_pal,
+        }
+    }
+
+    /// 从 `AppSettings` 与游戏目录初始化回放视觉偏好（启动或切换游戏目录时调用）
+    pub(crate) fn apply_settings(
+        &mut self,
+        settings: &crate::gui::settings::AppSettings,
+        game_dir: Option<&std::path::Path>,
+    ) {
+        self.kovaaks_palette = detect_kovaaks_palette(game_dir);
+        self.show_next_kill_line = !settings.replay_hide_next_kill_line;
+        self.show_room_scene = !settings.replay_hide_room_grid;
+        self.trail_mode = if settings.replay_trail_color_mode.eq_ignore_ascii_case("time") {
+            TrailGradientMode::TimeRainbow
+        } else {
+            TrailGradientMode::VelocityGradient
+        };
+        self.bg_source = if settings.replay_bg_color_mode.eq_ignore_ascii_case("custom") {
+            BgColorSource::CustomColor
+        } else {
+            BgColorSource::KovaaksSync
+        };
+        self.custom_wall_rgb = settings
+            .replay_custom_wall_rgb
+            .unwrap_or(self.kovaaks_palette.wall_rgb);
+        self.custom_floor_rgb = settings
+            .replay_custom_floor_rgb
+            .unwrap_or(self.kovaaks_palette.floor_rgb);
+        self.custom_sky_rgb = settings
+            .replay_custom_sky_rgb
+            .unwrap_or(self.kovaaks_palette.sky_rgb);
+    }
+
+    /// 将当前回放面板内的用户视觉开关同步写回 `AppSettings`（若发生变化则返回 `true` 以便落盘）
+    pub(crate) fn sync_to_settings(&self, settings: &mut crate::gui::settings::AppSettings) -> bool {
+        let hide_line = !self.show_next_kill_line;
+        let hide_room = !self.show_room_scene;
+        let trail_str = match self.trail_mode {
+            TrailGradientMode::VelocityGradient => "speed",
+            TrailGradientMode::TimeRainbow => "time",
+        };
+        let bg_str = match self.bg_source {
+            BgColorSource::KovaaksSync => "kovaaks",
+            BgColorSource::CustomColor => "custom",
+        };
+        let mut changed = false;
+        if settings.replay_hide_next_kill_line != hide_line {
+            settings.replay_hide_next_kill_line = hide_line;
+            changed = true;
+        }
+        if settings.replay_hide_room_grid != hide_room {
+            settings.replay_hide_room_grid = hide_room;
+            changed = true;
+        }
+        if settings.replay_trail_color_mode != trail_str {
+            settings.replay_trail_color_mode = trail_str.to_string();
+            changed = true;
+        }
+        if settings.replay_bg_color_mode != bg_str {
+            settings.replay_bg_color_mode = bg_str.to_string();
+            changed = true;
+        }
+        if self.bg_source == BgColorSource::CustomColor {
+            if settings.replay_custom_wall_rgb != Some(self.custom_wall_rgb) {
+                settings.replay_custom_wall_rgb = Some(self.custom_wall_rgb);
+                changed = true;
+            }
+            if settings.replay_custom_floor_rgb != Some(self.custom_floor_rgb) {
+                settings.replay_custom_floor_rgb = Some(self.custom_floor_rgb);
+                changed = true;
+            }
+            if settings.replay_custom_sky_rgb != Some(self.custom_sky_rgb) {
+                settings.replay_custom_sky_rgb = Some(self.custom_sky_rgb);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    #[inline]
+    fn visual_config(&self) -> FpvVisualConfig {
+        let (wall_rgb, floor_rgb, sky_rgb, target_override_rgb) = match self.bg_source {
+            BgColorSource::KovaaksSync => (
+                self.kovaaks_palette.wall_rgb,
+                self.kovaaks_palette.floor_rgb,
+                self.kovaaks_palette.sky_rgb,
+                self.kovaaks_palette.target_rgb,
+            ),
+            BgColorSource::CustomColor => (
+                self.custom_wall_rgb,
+                self.custom_floor_rgb,
+                self.custom_sky_rgb,
+                None,
+            ),
+        };
+        FpvVisualConfig {
+            show_room_scene: self.show_room_scene,
+            wall_rgb,
+            floor_rgb,
+            sky_rgb,
+            target_override_rgb,
+            trail_mode: self.trail_mode,
+            show_next_kill_line: self.show_next_kill_line,
         }
     }
 
@@ -169,6 +334,28 @@ impl ReplayTab {
         self.playing = true;
     }
 
+    fn handle_keyboard_shortcuts(&mut self, ui: &egui::Ui, seq: &ReplaySequence) {
+        if ui.ctx().wants_keyboard_input() {
+            return;
+        }
+        let step_ms = seq.base_interval_ms.max(1) as f32;
+        let dur = seq.duration_ms as f32;
+        ui.input(|i| {
+            if i.key_pressed(egui::Key::Space) {
+                self.toggle_play(seq);
+            }
+            let mult = if i.modifiers.shift { 10.0 } else { 1.0 };
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                self.playing = false;
+                self.playhead_ms = (self.playhead_ms - step_ms * mult).clamp(0.0, dur);
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                self.playing = false;
+                self.playhead_ms = (self.playhead_ms + step_ms * mult).clamp(0.0, dur);
+            }
+        });
+    }
+
     fn advance(&mut self, ui: &egui::Ui, seq: &ReplaySequence) {
         if !self.playing {
             return;
@@ -182,6 +369,23 @@ impl ReplayTab {
         }
         ui.ctx().request_repaint();
     }
+}
+
+/// 将毫秒数格式化为 CS2 Demo 进度条风格的时间字符串 `MM:SS.dd`（百分之一秒精度）。
+pub fn format_cs2_time_ms(ms: f32) -> String {
+    let clamped = ms.max(0.0).round() as u64;
+    let total_secs = clamped / 1000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    let centis = (clamped % 1000) / 10;
+    format!("{:02}:{:02}.{:02}", mins, secs, centis)
+}
+
+/// 将毫秒数格式化为刻度尺短时间标签 `M:SS`（用于底部时间轴刻度尺）。
+fn format_ruler_tick_sec(sec: u32) -> String {
+    let m = sec / 60;
+    let s = sec % 60;
+    format!("{}:{:02}", m, s)
 }
 
 // ============================================================================
@@ -252,6 +456,7 @@ impl TelemetryTab for ReplayTab {
         }
 
         self.sync_session(seq, ctx_state.current_session_path);
+        self.handle_keyboard_shortcuts(ui, seq);
         self.advance(ui, seq);
 
         let now_secs = ui.input(|i| i.time);
@@ -286,7 +491,7 @@ impl TelemetryTab for ReplayTab {
                         self.mode = ReplayViewMode::TargetPlane;
                     }
 
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                     let play_text = if self.playing {
                         tr(lang, "⏸ 暂停", "⏸ Pause")
                     } else {
@@ -296,10 +501,9 @@ impl TelemetryTab for ReplayTab {
                         self.toggle_play(seq);
                     }
 
-                    ui.add_space(4.0);
                     for (i, s) in SPEED_STEPS.iter().enumerate() {
-                        let text = if *s >= 1.0 {
-                            "1.0×".to_string()
+                        let text = if (*s - s.round()).abs() < 0.05 {
+                            format!("{s:.1}×")
                         } else {
                             format!("{s:.2}×")
                         };
@@ -308,8 +512,8 @@ impl TelemetryTab for ReplayTab {
                         }
                     }
 
-                    ui.add_space(4.0);
-                    // 尾迹窗口：单按钮循环 150 → 300 → 500 ms
+                    ui.add_space(3.0);
+                    // 尾迹窗口：单按钮循环 180 → 320 → 550 ms
                     let trail_label = format!(
                         "{} {}ms",
                         tr(lang, "尾迹", "Trail"),
@@ -319,24 +523,135 @@ impl TelemetryTab for ReplayTab {
                         self.trail_idx = (self.trail_idx + 1) % TRAIL_STEPS.len();
                     }
 
-                    // FOV：单按钮循环 90 → 103 → 120°
-                    if pill(ui, false, &format!("FOV {:.0}°", self.hfov())).clicked() {
-                        self.fov_idx = (self.fov_idx + 1) % FOV_STEPS.len();
+                    // Aimlabs 轨迹渐变模式切换（速度五段渐变 vs 时间彩虹渐变）
+                    let grad_label = match self.trail_mode {
+                        TrailGradientMode::VelocityGradient => {
+                            tr(lang, "轨迹:速度渐变", "Trail:Velocity")
+                        }
+                        TrailGradientMode::TimeRainbow => {
+                            tr(lang, "轨迹:时间渐变", "Trail:Time")
+                        }
+                    };
+                    if pill(ui, true, grad_label)
+                        .on_hover_text(tr(
+                            lang,
+                            "点击切换 Aimlabs 3D 准心轨迹渐变模式（速度五段平滑渐变 / 时间彩虹渐变）",
+                            "Toggle Aimlabs 3D trail gradient mode (5-stop velocity gradient / time rainbow gradient)",
+                        ))
+                        .clicked()
+                    {
+                        self.trail_mode = match self.trail_mode {
+                            TrailGradientMode::VelocityGradient => TrailGradientMode::TimeRainbow,
+                            TrailGradientMode::TimeRainbow => TrailGradientMode::VelocityGradient,
+                        };
                     }
 
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{:.2}s / {:.2}s",
-                            self.playhead_ms / 1000.0,
-                            seq.duration_ms as f32 / 1000.0
+                    // 准心 → 下一击杀目标引导线开关
+                    let guide_label = if self.show_next_kill_line {
+                        tr(lang, "🎯 目标连线:开", "🎯 Target Line:ON")
+                    } else {
+                        tr(lang, "🎯 目标连线:关", "🎯 Target Line:OFF")
+                    };
+                    if pill(ui, self.show_next_kill_line, guide_label)
+                        .on_hover_text(tr(
+                            lang,
+                            "开启或关闭连接准心与下一个被击杀目标的引导线",
+                            "Toggle the guide line connecting the crosshair to the next killed target",
                         ))
-                        .size(11.0)
-                        .color(palette::TEXT_SECONDARY),
-                    );
+                        .clicked()
+                    {
+                        self.show_next_kill_line = !self.show_next_kill_line;
+                    }
 
-                    // 语言胶囊（面板内即时切换，写回全局语言）
-                    ui.add_space(4.0);
+                    if self.mode == ReplayViewMode::Fpv {
+                        // 3D 场景房间背景开关
+                        let room_label = if self.show_room_scene {
+                            tr(lang, "🏠 3D场景:开", "🏠 3D Scene:ON")
+                        } else {
+                            tr(lang, "🏠 3D场景:关", "🏠 3D Scene:OFF")
+                        };
+                        if pill(ui, self.show_room_scene, room_label)
+                            .on_hover_text(tr(
+                                lang,
+                                "显示与 KovaaK's 场景一致的 3D 靶室墙壁、地板与 100cm 瓷砖网格",
+                                "Render KovaaK's 3D arena walls, floor, and 100cm tile grid",
+                            ))
+                            .clicked()
+                        {
+                            self.show_room_scene = !self.show_room_scene;
+                        }
+
+                        // 背景配色来源切换：默认跟随 KovaaK's 配色 vs 单独自定义颜色
+                        let bg_src_label = match self.bg_source {
+                            BgColorSource::KovaaksSync => {
+                                tr(lang, "🎨 配色:跟随KovaaK's", "🎨 Color:KovaaK's")
+                            }
+                            BgColorSource::CustomColor => {
+                                tr(lang, "🎨 配色:自定义", "🎨 Color:Custom")
+                            }
+                        };
+                        if pill(
+                            ui,
+                            self.bg_source == BgColorSource::CustomColor,
+                            bg_src_label,
+                        )
+                        .on_hover_text(format!(
+                            "{} ({})",
+                            tr(
+                                lang,
+                                "默认同步用户 KovaaK's 场景颜色，点击可切换为单独自定义墙/地/天空颜色",
+                                "Defaults to your KovaaK's palette; click to set custom wall/floor/sky colors"
+                            ),
+                            self.kovaaks_palette.source_label
+                        ))
+                        .clicked()
+                        {
+                            self.bg_source = match self.bg_source {
+                                BgColorSource::KovaaksSync => BgColorSource::CustomColor,
+                                BgColorSource::CustomColor => BgColorSource::KovaaksSync,
+                            };
+                        }
+
+                        if self.bg_source == BgColorSource::CustomColor {
+                            ui.label(
+                                RichText::new(tr(lang, "墙", "Wall"))
+                                    .size(10.0)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            ui.color_edit_button_srgb(&mut self.custom_wall_rgb);
+                            ui.label(
+                                RichText::new(tr(lang, "地", "Floor"))
+                                    .size(10.0)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            ui.color_edit_button_srgb(&mut self.custom_floor_rgb);
+                            ui.label(
+                                RichText::new(tr(lang, "天", "Sky"))
+                                    .size(10.0)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            ui.color_edit_button_srgb(&mut self.custom_sky_rgb);
+                            if pill(ui, false, tr(lang, "重置", "Reset"))
+                                .on_hover_text(tr(
+                                    lang,
+                                    "恢复为 KovaaK's 场景配色",
+                                    "Reset to KovaaK's palette",
+                                ))
+                                .clicked()
+                            {
+                                self.custom_wall_rgb = self.kovaaks_palette.wall_rgb;
+                                self.custom_floor_rgb = self.kovaaks_palette.floor_rgb;
+                                self.custom_sky_rgb = self.kovaaks_palette.sky_rgb;
+                            }
+                        }
+
+                        // FOV：单按钮循环 90 → 103 → 120°
+                        if pill(ui, false, &format!("FOV {:.0}°", self.hfov())).clicked() {
+                            self.fov_idx = (self.fov_idx + 1) % FOV_STEPS.len();
+                        }
+                    }
+
+                    // 语言胶囊
                     let lang_text = if lang == UiLang::Zh { "EN" } else { "中" };
                     if pill(ui, false, lang_text).clicked() {
                         requested_lang = Some(match lang {
@@ -344,21 +659,10 @@ impl TelemetryTab for ReplayTab {
                             UiLang::En => UiLang::Zh,
                         });
                     }
-
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {}",
-                            tr(lang, "击杀", "Kills"),
-                            report.overall_summary.kills_total
-                        ))
-                        .size(10.5)
-                        .color(palette::TEXT_MUTED),
-                    );
                 });
             });
 
-        // ---- 底部事件时间轴（固定 68px）----
+        // ---- 底部 CS2 Demo 风格事件时间轴（固定 88px）----
         egui::TopBottomPanel::bottom("replay_timeline")
             .exact_height(TIMELINE_HEIGHT)
             .frame(
@@ -370,24 +674,63 @@ impl TelemetryTab for ReplayTab {
             )
             .show_inside(ui, |ui| {
                 let (scrub_resp, painter) = ui.allocate_painter(
-                    Vec2::new(ui.available_width(), TIMELINE_TRACK_H),
+                    Vec2::new(ui.available_width(), TIMELINE_SCRUB_AREA_H),
                     Sense::click_and_drag(),
                 );
                 let mut hovered_event: Option<usize> = None;
-                self.paint_timeline(&painter, scrub_resp.rect, seq, &mut hovered_event);
+                let mut hovered_time_ms: Option<f32> = None;
+                self.paint_cs2_timeline(
+                    &painter,
+                    scrub_resp.rect,
+                    seq,
+                    lang,
+                    &mut hovered_event,
+                    &mut hovered_time_ms,
+                );
 
                 // 拖动 / 点击定位
                 if scrub_resp.dragged() || scrub_resp.clicked() {
                     if let Some(pos) = scrub_resp.interact_pointer_pos() {
                         let track = timeline_track_rect(scrub_resp.rect);
-                        let frac = ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+                        let frac =
+                            ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
                         self.playhead_ms = frac * seq.duration_ms as f32;
                         self.playing = false;
                     }
                 }
 
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+
+                    // CS2 Demo 风格数字时钟与 Tick 计数器
+                    let cur_time_str = format_cs2_time_ms(self.playhead_ms);
+                    let tot_time_str = format_cs2_time_ms(seq.duration_ms as f32);
+                    let cur_tick = seq.tick_at_ms(self.playhead_ms);
+                    let tot_tick = seq.total_ticks();
+
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(12, 15, 20))
+                        .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(Margin::symmetric(8.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{cur_time_str} / {tot_time_str}"))
+                                    .monospace()
+                                    .size(11.5)
+                                    .strong()
+                                    .color(palette::CYAN),
+                            );
+                            ui.label(
+                                RichText::new(format!("Tick {cur_tick}/{tot_tick}"))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(palette::TEXT_SECONDARY),
+                            );
+                        });
+
+                    ui.add_space(4.0);
                     let miss_prev = tr(lang, "◀ 上一空枪", "◀ Prev Miss");
                     let miss_next = tr(lang, "下一空枪 ▶", "Next Miss ▶");
                     let kill_prev = tr(lang, "◀ 上次击杀", "◀ Prev Kill");
@@ -413,9 +756,16 @@ impl TelemetryTab for ReplayTab {
                             tr(lang, "命中", "Hit"),
                             seq.events.iter().filter(|e| e.event_kind == KIND_HIT).count(),
                             tr(lang, "空枪", "Miss"),
-                            seq.events.iter().filter(|e| e.event_kind == KIND_MISS).count(),
+                            seq.events
+                                .iter()
+                                .filter(|e| e.event_kind == KIND_MISS)
+                                .count(),
                             tr(lang, "击杀", "Kill"),
-                            seq.events.iter().filter(|e| e.event_kind == KIND_KILL).count(),
+                            seq.events
+                                .iter()
+                                .filter(|e| e.event_kind == KIND_KILL)
+                                .count()
+                                .max(report.overall_summary.kills_total as usize),
                         ))
                         .size(10.0)
                         .color(palette::TEXT_MUTED),
@@ -425,20 +775,33 @@ impl TelemetryTab for ReplayTab {
                         if let Some(e) = seq.events.get(idx) {
                             ui.label(
                                 RichText::new(format!(
-                                    "{} @ {:.2}s",
+                                    "● {} @ {} (Tick #{})",
                                     event_kind_label(e.event_kind, lang),
-                                    e.t_offset_ms as f32 / 1000.0
+                                    format_cs2_time_ms(e.t_offset_ms as f32),
+                                    seq.tick_at_ms(e.t_offset_ms as f32)
                                 ))
                                 .size(10.0)
+                                .strong()
                                 .color(event_kind_color(e.event_kind)),
                             );
                         }
+                    } else if let Some(ht) = hovered_time_ms {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {} · Tick #{}",
+                                tr(lang, "预览时刻", "Preview"),
+                                format_cs2_time_ms(ht),
+                                seq.tick_at_ms(ht)
+                            ))
+                            .size(10.0)
+                            .color(palette::TEXT_SECONDARY),
+                        );
                     } else {
                         ui.label(
                             RichText::new(tr(
                                 lang,
-                                "拖拽时间轴可逐帧定位；空枪跳转会回退 350ms 并切 0.25× 慢放",
-                                "Drag the timeline to scrub; Miss jumps rewind 350ms and switch to 0.25×",
+                                "Space 播放/暂停 · ←/→ 逐Tick步进 (Shift×10)",
+                                "Space Play/Pause · ←/→ Step Tick (Shift×10)",
                             ))
                             .size(10.0)
                             .color(palette::TEXT_MUTED),
@@ -448,8 +811,13 @@ impl TelemetryTab for ReplayTab {
             });
 
         // ---- 中央画布（3D / 2D 双模）----
+        let vis_cfg = self.visual_config();
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(palette::BG_CANVAS))
+            .frame(egui::Frame::none().fill(Color32::from_rgb(
+                vis_cfg.sky_rgb[0],
+                vis_cfg.sky_rgb[1],
+                vis_cfg.sky_rgb[2],
+            )))
             .show_inside(ui, |ui| {
                 let size = Vec2::new(
                     ui.available_width().max(64.0),
@@ -468,12 +836,19 @@ impl TelemetryTab for ReplayTab {
                             &frame,
                             self.trail_ms(),
                             self.hfov(),
+                            vis_cfg,
                             now_secs,
                             lang,
                         ),
-                        ReplayViewMode::TargetPlane => {
-                            paint_target_plane(&clip, canvas, seq, &frame, self.trail_ms(), lang)
-                        }
+                        ReplayViewMode::TargetPlane => paint_target_plane(
+                            &clip,
+                            canvas,
+                            seq,
+                            &frame,
+                            self.trail_ms(),
+                            vis_cfg,
+                            lang,
+                        ),
                     }
                 }
 
@@ -490,9 +865,10 @@ impl TelemetryTab for ReplayTab {
 }
 
 // ============================================================================
-// 3D 第一人称视口
+// 3D 第一人称视口（含 KovaaK's 场景靶室、Aimlabs 渐变轨迹与下一击杀目标连线）
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn paint_fpv(
     painter: &egui::Painter,
     rect: Rect,
@@ -500,62 +876,78 @@ fn paint_fpv(
     frame: &InterpolatedFrame,
     trail_ms: f32,
     hfov: f32,
+    vis_cfg: FpvVisualConfig,
     now_secs: f64,
     lang: UiLang,
 ) {
-    // 背景：上暗下略亮的舞台底，避免纯黑与网格糊在一起
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(13, 15, 19));
+    // 1. 填充天空/深景底色
+    let sky_col = Color32::from_rgb(vis_cfg.sky_rgb[0], vis_cfg.sky_rgb[1], vis_cfg.sky_rgb[2]);
+    painter.rect_filled(rect, 0.0, sky_col);
 
-    let project_dir = |pitch: f32, yaw: f32| -> Option<Pos2> {
-        project_direction_to_screen(
-            direction_from_pitch_yaw(pitch, yaw),
-            frame.pitch_deg,
-            frame.yaw_deg,
-            hfov,
-            rect,
-        )
-        .map(|(p, _)| p)
-    };
-
-    // 天球纬线（Pitch = -60°…60°，Yaw 每 10° 一点）
-    for pitch in (-60..=60).step_by(15) {
-        let stroke = if pitch == 0 {
-            Stroke::new(1.3, Color32::from_rgba_unmultiplied(40, 78, 78, 150))
-        } else {
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(30, 58, 78, 96))
-        };
-        let mut prev: Option<Pos2> = None;
-        for yaw in (-180..=180).step_by(10) {
-            let p = project_dir(pitch as f32, yaw as f32);
-            if let (Some(a), Some(b)) = (prev, p) {
-                painter.line_segment([a, b], stroke);
-            }
-            prev = p;
+    // 2. 绘制 KovaaK's 3D 靶室背景（地面、天花板、四壁与 100cm 标准瓷砖网格）
+    if vis_cfg.show_room_scene {
+        if let Some(bounds) = seq.room_bounds {
+            paint_kovaaks_3d_room(painter, rect, frame, hfov, &bounds, vis_cfg);
         }
+    } else {
+        // 极简天球经纬线模式
+        paint_celestial_grid(painter, rect, frame, hfov);
     }
 
-    // 天球经线（Yaw 每 15°，Pitch 每 5° 一点）
-    for yaw in (-180..=180).step_by(15) {
-        let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(30, 58, 78, 92));
-        let mut prev: Option<Pos2> = None;
-        for pitch in (-70..=70).step_by(5) {
-            let p = project_dir(pitch as f32, yaw as f32);
-            if let (Some(a), Some(b)) = (prev, p) {
-                painter.line_segment([a, b], stroke);
-            }
-            prev = p;
-        }
-    }
-
-    // 距离主目标的空间深度（用于把角度事件锚定在目标同一深度）
-    let anchor_dist = frame
-        .target_pos(frame.primary_uid)
-        .map(|p| dist3(p, frame.cam_pos))
+    // 3. 距离主目标的空间深度（用于把角度事件与准心轨迹锚定在目标同一深度平面）
+    let guide_target = seq.resolve_guide_target(frame);
+    let anchor_dist = guide_target
+        .map(|(_, pos, _)| dist3(pos, frame.cam_pos))
+        .or_else(|| {
+            frame
+                .target_pos(frame.primary_uid)
+                .map(|p| dist3(p, frame.cam_pos))
+        })
         .filter(|d| *d > 50.0)
         .unwrap_or(500.0)
         .clamp(120.0, 4000.0);
 
-    // 彗星尾迹（世界锚定，按角速度着色）
+    // 4. 目标体绘制（先画目标体，再画引导线与准心轨迹，避免靶体遮盖准心与轨迹）
+    for &(uid, pos) in &frame.targets {
+        let Some(meta) = seq.target_meta(uid) else {
+            continue;
+        };
+        let is_primary = uid == frame.primary_uid;
+        let is_next_kill = guide_target
+            .map(|(g_uid, _, is_k)| g_uid == uid && is_k)
+            .unwrap_or(false);
+        paint_target_body(
+            painter,
+            rect,
+            meta,
+            pos,
+            frame,
+            hfov,
+            is_primary,
+            is_next_kill,
+            vis_cfg.target_override_rgb,
+            now_secs,
+        );
+    }
+
+    // 5. 「准心 → 下一个被击杀目标」引导连线（用户可自主开启/关闭）
+    if vis_cfg.show_next_kill_line {
+        if let Some((target_uid, target_pos, is_next_kill)) = guide_target {
+            paint_next_kill_guide_line_3d(
+                painter,
+                rect,
+                seq,
+                frame,
+                target_uid,
+                target_pos,
+                is_next_kill,
+                hfov,
+                lang,
+            );
+        }
+    }
+
+    // 6. Aimlabs 风格连续 RGB 渐变准心轨迹
     paint_trail_3d(
         painter,
         rect,
@@ -564,25 +956,20 @@ fn paint_fpv(
         trail_ms,
         hfov,
         anchor_dist,
+        vis_cfg.trail_mode,
     );
 
-    // 目标体
-    for &(uid, pos) in &frame.targets {
-        let Some(meta) = seq.target_meta(uid) else {
-            continue;
-        };
-        let is_primary = uid == frame.primary_uid;
-        paint_target_body(painter, rect, meta, pos, frame, hfov, is_primary, now_secs);
-    }
-
-    // 射击 / 击杀事件标记（限制在尾迹窗口内，避免长期残影）
+    // 7. 射击 / 击杀事件标记（限制在尾迹窗口内）
     let t_now = frame.t_ms;
     for e in &seq.events {
         let t = e.t_offset_ms as f32;
-        if t > t_now || t < t_now - trail_ms.max(150.0) {
+        if t > t_now || t < t_now - trail_ms.max(180.0) {
             continue;
         }
-        let dir = direction_from_pitch_yaw(e.pitch_centi_deg as f32 / 100.0, e.yaw_centi_deg as f32 / 100.0);
+        let dir = direction_from_pitch_yaw(
+            e.pitch_centi_deg as f32 / 100.0,
+            e.yaw_centi_deg as f32 / 100.0,
+        );
         let world = [
             frame.cam_pos[0] + dir[0] * anchor_dist,
             frame.cam_pos[1] + dir[1] * anchor_dist,
@@ -603,10 +990,614 @@ fn paint_fpv(
         paint_event_marker(painter, p, e.event_kind, alpha, 1.0, lang);
     }
 
-    // 准星
+    // 8. 准星
     paint_crosshair(painter, rect.center(), 6.0, 2.0);
 
-    // HUD：左上角目标读数
+    // 9. HUD 读数与 Aimlabs 渐变色标图例
+    paint_fpv_hud_and_legend(painter, rect, seq, frame, trail_ms, hfov, vis_cfg, lang);
+}
+
+/// 渲染与 KovaaK's 靶场一致的 3D 房间（地板、天花板、四壁面片及 100–200cm 瓷砖网格线）。
+fn paint_kovaaks_3d_room(
+    painter: &egui::Painter,
+    rect: Rect,
+    frame: &InterpolatedFrame,
+    hfov: f32,
+    b: &RoomBoundsCm,
+    vis: FpvVisualConfig,
+) {
+    let wall_base = Color32::from_rgb(vis.wall_rgb[0], vis.wall_rgb[1], vis.wall_rgb[2]);
+    let floor_base = Color32::from_rgb(vis.floor_rgb[0], vis.floor_rgb[1], vis.floor_rgb[2]);
+    let ceil_base = lerp_color_rgb(
+        Color32::from_rgb(vis.sky_rgb[0], vis.sky_rgb[1], vis.sky_rgb[2]),
+        wall_base,
+        0.35,
+    );
+
+    // 轻微明暗区分前后与左右墙，增强 3D 空间立体感（模仿 KovaaK's 顶光漫反射）
+    let wall_front_back = wall_base;
+    let wall_left_right = scale_rgb_brightness(wall_base, 0.86);
+
+    let faces: [([[f32; 3]; 4], Color32); 6] = [
+        // 地板 (z = min_z)
+        (
+            [
+                [b.min_x, b.min_y, b.min_z],
+                [b.max_x, b.min_y, b.min_z],
+                [b.max_x, b.max_y, b.min_z],
+                [b.min_x, b.max_y, b.min_z],
+            ],
+            floor_base,
+        ),
+        // 天花板 (z = max_z)
+        (
+            [
+                [b.min_x, b.min_y, b.max_z],
+                [b.max_x, b.min_y, b.max_z],
+                [b.max_x, b.max_y, b.max_z],
+                [b.min_x, b.max_y, b.max_z],
+            ],
+            ceil_base,
+        ),
+        // 前主靶墙 (x = max_x)
+        (
+            [
+                [b.max_x, b.min_y, b.min_z],
+                [b.max_x, b.max_y, b.min_z],
+                [b.max_x, b.max_y, b.max_z],
+                [b.max_x, b.min_y, b.max_z],
+            ],
+            wall_front_back,
+        ),
+        // 后墙 (x = min_x)
+        (
+            [
+                [b.min_x, b.min_y, b.min_z],
+                [b.min_x, b.max_y, b.min_z],
+                [b.min_x, b.max_y, b.max_z],
+                [b.min_x, b.min_y, b.max_z],
+            ],
+            wall_front_back,
+        ),
+        // 左墙 (y = min_y)
+        (
+            [
+                [b.min_x, b.min_y, b.min_z],
+                [b.max_x, b.min_y, b.min_z],
+                [b.max_x, b.min_y, b.max_z],
+                [b.min_x, b.min_y, b.max_z],
+            ],
+            wall_left_right,
+        ),
+        // 右墙 (y = max_y)
+        (
+            [
+                [b.min_x, b.max_y, b.min_z],
+                [b.max_x, b.max_y, b.min_z],
+                [b.max_x, b.max_y, b.max_z],
+                [b.min_x, b.max_y, b.max_z],
+            ],
+            wall_left_right,
+        ),
+    ];
+
+    for (quad, color) in faces {
+        let poly = project_world_polygon_clipped(
+            &quad,
+            frame.cam_pos,
+            frame.pitch_deg,
+            frame.yaw_deg,
+            hfov,
+            rect,
+        );
+        if poly.len() >= 3 {
+            painter.add(egui::Shape::convex_polygon(poly, color, Stroke::NONE));
+        }
+    }
+
+    // 绘制 KovaaK's 标志性的墙壁与地板瓷砖网格线
+    let draw_seg = |a: [f32; 3], b_pt: [f32; 3], stroke: Stroke| {
+        if let Some([pa, pb]) = project_world_segment_clipped(
+            a,
+            b_pt,
+            frame.cam_pos,
+            frame.pitch_deg,
+            frame.yaw_deg,
+            hfov,
+            rect,
+        ) {
+            painter.line_segment([pa, pb], stroke);
+        }
+    };
+
+    let wall_grid_col = Color32::from_rgba_unmultiplied(
+        vis.wall_rgb[0].saturating_add(28),
+        vis.wall_rgb[1].saturating_add(32),
+        vis.wall_rgb[2].saturating_add(40),
+        115,
+    );
+    let floor_grid_col = Color32::from_rgba_unmultiplied(
+        vis.floor_rgb[0].saturating_add(26),
+        vis.floor_rgb[1].saturating_add(30),
+        vis.floor_rgb[2].saturating_add(38),
+        125,
+    );
+    let corner_seam_stroke = Stroke::new(
+        1.5,
+        Color32::from_rgba_unmultiplied(
+            vis.wall_rgb[0].saturating_div(2),
+            vis.wall_rgb[1].saturating_div(2),
+            vis.wall_rgb[2].saturating_div(2),
+            210,
+        ),
+    );
+    let wall_grid_stroke = Stroke::new(0.9, wall_grid_col);
+    let floor_grid_stroke = Stroke::new(0.9, floor_grid_col);
+
+    let step = b.tile_step_cm.max(100.0);
+
+    // 地板 (z = min_z) 网格线
+    let mut x = b.min_x;
+    while x <= b.max_x + 0.5 {
+        draw_seg([x, b.min_y, b.min_z], [x, b.max_y, b.min_z], floor_grid_stroke);
+        // 左右墙竖向砖缝 (y = min_y / max_y)
+        draw_seg([x, b.min_y, b.min_z], [x, b.min_y, b.max_z], wall_grid_stroke);
+        draw_seg([x, b.max_y, b.min_z], [x, b.max_y, b.max_z], wall_grid_stroke);
+        x += step;
+    }
+
+    let mut y = b.min_y;
+    while y <= b.max_y + 0.5 {
+        draw_seg([b.min_x, y, b.min_z], [b.max_x, y, b.min_z], floor_grid_stroke);
+        // 前后靶墙竖向砖缝 (x = min_x / max_x)
+        draw_seg([b.max_x, y, b.min_z], [b.max_x, y, b.max_z], wall_grid_stroke);
+        draw_seg([b.min_x, y, b.min_z], [b.min_x, y, b.max_z], wall_grid_stroke);
+        y += step;
+    }
+
+    // 四面墙的水平砖缝 (z 方向分层)
+    let mut z = b.min_z + step;
+    while z < b.max_z - 0.5 {
+        draw_seg([b.max_x, b.min_y, z], [b.max_x, b.max_y, z], wall_grid_stroke);
+        draw_seg([b.min_x, b.min_y, z], [b.min_x, b.max_y, z], wall_grid_stroke);
+        draw_seg([b.min_x, b.min_y, z], [b.max_x, b.min_y, z], wall_grid_stroke);
+        draw_seg([b.min_x, b.max_y, z], [b.max_x, b.max_y, z], wall_grid_stroke);
+        z += step;
+    }
+
+    // 房间 12 条结构折角线（强化墙地交界透视感）
+    for &z_edge in &[b.min_z, b.max_z] {
+        draw_seg([b.min_x, b.min_y, z_edge], [b.max_x, b.min_y, z_edge], corner_seam_stroke);
+        draw_seg([b.max_x, b.min_y, z_edge], [b.max_x, b.max_y, z_edge], corner_seam_stroke);
+        draw_seg([b.max_x, b.max_y, z_edge], [b.min_x, b.max_y, z_edge], corner_seam_stroke);
+        draw_seg([b.min_x, b.max_y, z_edge], [b.min_x, b.min_y, z_edge], corner_seam_stroke);
+    }
+    for &(cx, cy) in &[
+        (b.min_x, b.min_y),
+        (b.max_x, b.min_y),
+        (b.max_x, b.max_y),
+        (b.min_x, b.max_y),
+    ] {
+        draw_seg([cx, cy, b.min_z], [cx, cy, b.max_z], corner_seam_stroke);
+    }
+}
+
+/// 极简天球经纬线（当用户关闭 3D 场景房间时作为方向参照）
+fn paint_celestial_grid(
+    painter: &egui::Painter,
+    rect: Rect,
+    frame: &InterpolatedFrame,
+    hfov: f32,
+) {
+    let project_dir = |pitch: f32, yaw: f32| -> Option<Pos2> {
+        project_direction_to_screen(
+            direction_from_pitch_yaw(pitch, yaw),
+            frame.pitch_deg,
+            frame.yaw_deg,
+            hfov,
+            rect,
+        )
+        .map(|(p, _)| p)
+    };
+
+    for pitch in (-60..=60).step_by(15) {
+        let stroke = if pitch == 0 {
+            Stroke::new(1.3, Color32::from_rgba_unmultiplied(40, 78, 78, 150))
+        } else {
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(30, 58, 78, 96))
+        };
+        let mut prev: Option<Pos2> = None;
+        for yaw in (-180..=180).step_by(10) {
+            let p = project_dir(pitch as f32, yaw as f32);
+            if let (Some(a), Some(b)) = (prev, p) {
+                painter.line_segment([a, b], stroke);
+            }
+            prev = p;
+        }
+    }
+
+    for yaw in (-180..=180).step_by(15) {
+        let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(30, 58, 78, 92));
+        let mut prev: Option<Pos2> = None;
+        for pitch in (-70..=70).step_by(5) {
+            let p = project_dir(pitch as f32, yaw as f32);
+            if let (Some(a), Some(b)) = (prev, p) {
+                painter.line_segment([a, b], stroke);
+            }
+            prev = p;
+        }
+    }
+}
+
+/// 3D 视口中绘制「准心 → 下一个被击杀目标」的引导线、方向箭头与角度偏差读数。
+#[allow(clippy::too_many_arguments)]
+fn paint_next_kill_guide_line_3d(
+    painter: &egui::Painter,
+    rect: Rect,
+    seq: &ReplaySequence,
+    frame: &InterpolatedFrame,
+    target_uid: u16,
+    target_pos: [f32; 3],
+    is_next_kill: bool,
+    hfov: f32,
+    lang: UiLang,
+) {
+    let crosshair = rect.center();
+    let ang_deg = sightline_angle_to_target_deg(
+        frame.cam_pos,
+        frame.pitch_deg,
+        frame.yaw_deg,
+        target_pos,
+    );
+    let line_col = if is_next_kill {
+        GUIDE_KILL_LOCK_COLOR
+    } else {
+        GUIDE_LINE_COLOR
+    };
+
+    if let Some((target_screen, depth, focal)) = project_world_to_screen(
+        target_pos,
+        frame.cam_pos,
+        frame.pitch_deg,
+        frame.yaw_deg,
+        hfov,
+        rect,
+    ) {
+        let delta = target_screen - crosshair;
+        let dist_px = delta.length();
+        if dist_px > 6.0 {
+            draw_dashed_line(
+                painter,
+                crosshair,
+                target_screen,
+                Stroke::new(1.6, line_col.linear_multiply(0.88)),
+                7.0,
+                4.5,
+            );
+            // 目标中心锁定小菱形
+            painter.circle_filled(target_screen, 3.0, line_col);
+        }
+
+        // 若为即将击杀的目标，在目标外围绘制 Aimlabs 风格的金色准星锁定四角括号
+        if is_next_kill {
+            let r_cm = seq
+                .target_meta(target_uid)
+                .map(|m| m.radius_cm.max(m.half_height_cm))
+                .unwrap_or(45.0);
+            let r_px = ((r_cm / depth) * focal).clamp(8.0, 120.0) + 5.0;
+            paint_target_lock_brackets(painter, target_screen, r_px, line_col);
+        }
+
+        // 在引导线中点偏上标注剩余角度距离 Δθ
+        if dist_px > 42.0 {
+            let mid = Pos2::new(
+                crosshair.x + delta.x * 0.52,
+                crosshair.y + delta.y * 0.52 - 9.0,
+            );
+            let tag = if is_next_kill {
+                format!("{} {:.1}°", tr(lang, "下一击杀", "Next Kill"), ang_deg)
+            } else {
+                format!("Δ {:.1}°", ang_deg)
+            };
+            painter.text(
+                mid,
+                Align2::CENTER_BOTTOM,
+                tag,
+                FontId::proportional(9.5),
+                line_col,
+            );
+        }
+    } else {
+        // 目标在视野背面或 >90° 侧方：利用近平面裁剪从准心前方锚点向目标真实 3D 坐标投射方向指示线
+        let aim_dir = direction_from_pitch_yaw(frame.pitch_deg, frame.yaw_deg);
+        let front_anchor = [
+            frame.cam_pos[0] + aim_dir[0] * 200.0,
+            frame.cam_pos[1] + aim_dir[1] * 200.0,
+            frame.cam_pos[2] + aim_dir[2] * 200.0,
+        ];
+        if let Some([_, edge_pt]) = project_world_segment_clipped(
+            front_anchor,
+            target_pos,
+            frame.cam_pos,
+            frame.pitch_deg,
+            frame.yaw_deg,
+            hfov,
+            rect,
+        ) {
+            draw_dashed_line(
+                painter,
+                crosshair,
+                edge_pt,
+                Stroke::new(1.5, line_col.linear_multiply(0.75)),
+                6.0,
+                5.0,
+            );
+        }
+    }
+}
+
+/// 在目标四周绘制四角锁定框（标识「下一击杀目标」）
+fn paint_target_lock_brackets(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
+    let arm = (radius * 0.38).clamp(4.0, 14.0);
+    let stroke = Stroke::new(1.5, color);
+    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let corner = Pos2::new(center.x + sx * radius, center.y + sy * radius);
+        painter.line_segment(
+            [corner, Pos2::new(corner.x - sx * arm, corner.y)],
+            stroke,
+        );
+        painter.line_segment(
+            [corner, Pos2::new(corner.x, corner.y - sy * arm)],
+            stroke,
+        );
+    }
+}
+
+/// 3D 尾迹：在尾迹窗口内按 4 ms 高密重采样，渲染 Aimlabs 风格连续 RGB 渐变轨迹。
+#[allow(clippy::too_many_arguments)]
+fn paint_trail_3d(
+    painter: &egui::Painter,
+    rect: Rect,
+    seq: &ReplaySequence,
+    frame: &InterpolatedFrame,
+    trail_ms: f32,
+    hfov: f32,
+    anchor_dist: f32,
+    trail_mode: TrailGradientMode,
+) {
+    let start = (frame.t_ms - trail_ms).max(0.0);
+    let step = 4.0_f32; // 250Hz 加密插值步长，使高速甩枪弧线与颜色过渡丝滑连续
+    let mut prev: Option<(Pos2, InterpolatedFrame)> = None;
+    let mut t = start;
+    while t <= frame.t_ms + 0.01 {
+        let Some(sample) = seq.sample_at(t) else {
+            break;
+        };
+        let dir = direction_from_pitch_yaw(sample.pitch_deg, sample.yaw_deg);
+        let world = [
+            sample.cam_pos[0] + dir[0] * anchor_dist,
+            sample.cam_pos[1] + dir[1] * anchor_dist,
+            sample.cam_pos[2] + dir[2] * anchor_dist,
+        ];
+        let screen = project_world_to_screen(
+            world,
+            frame.cam_pos,
+            frame.pitch_deg,
+            frame.yaw_deg,
+            hfov,
+            rect,
+        )
+        .map(|(p, _, _)| p);
+
+        if let (Some((a, prev_sample)), Some(b)) = (prev, screen) {
+            let speed = angular_speed_deg_s(&prev_sample, &sample);
+            let recency = ((t - start) / trail_ms.max(1.0)).clamp(0.0, 1.0);
+            let width = 1.1 + 2.8 * recency * recency;
+            let base_col = match trail_mode {
+                TrailGradientMode::VelocityGradient => aimlabs_speed_gradient_color(speed),
+                TrailGradientMode::TimeRainbow => aimlabs_time_gradient_color(recency),
+            };
+            let alpha_fade = 0.18 + 0.82 * recency.powf(0.85);
+            // 外层微光晕 + 内层高亮芯线，复刻 Aimlabs 3D 轨迹质感
+            painter.line_segment(
+                [a, b],
+                Stroke::new(width + 1.6, base_col.linear_multiply(alpha_fade * 0.25)),
+            );
+            painter.line_segment([a, b], Stroke::new(width, base_col.linear_multiply(alpha_fade)));
+        }
+        prev = screen.map(|p| (p, sample));
+        t += step;
+    }
+}
+
+/// 绘制单个目标体（球 / 胶囊 / 盒），盒体棱线支持近平面裁剪，杜绝近距闪烁消失。
+#[allow(clippy::too_many_arguments)]
+fn paint_target_body(
+    painter: &egui::Painter,
+    rect: Rect,
+    meta: &ReplayTargetMeta,
+    pos: [f32; 3],
+    frame: &InterpolatedFrame,
+    hfov: f32,
+    is_primary: bool,
+    is_next_kill: bool,
+    target_override_rgb: Option<[u8; 3]>,
+    now_secs: f64,
+) {
+    let project = |p: [f32; 3]| {
+        project_world_to_screen(p, frame.cam_pos, frame.pitch_deg, frame.yaw_deg, hfov, rect)
+    };
+    let (half_w, half_h) = collider_half_extent_cm(meta);
+
+    let (fill_col, stroke_col) = if let Some([r, g, b]) = target_override_rgb {
+        (
+            Color32::from_rgba_unmultiplied(r, g, b, 175),
+            Color32::from_rgb(r.saturating_add(45), g.saturating_add(45), b.saturating_add(45)),
+        )
+    } else {
+        (TARGET_FILL, TARGET_STROKE)
+    };
+
+    match meta.collider_kind {
+        replay_collider_kind::CAPSULE => {
+            let cap_off = (half_h - half_w).max(0.0);
+            let top = [pos[0], pos[1], pos[2] + cap_off];
+            let bottom = [pos[0], pos[1], pos[2] - cap_off];
+            let (Some((p_top, d_top, focal)), Some((p_bot, d_bot, _))) =
+                (project(top), project(bottom))
+            else {
+                return;
+            };
+            let r_top = (half_w / d_top) * focal;
+            let r_bot = (half_w / d_bot) * focal;
+            if r_top < 0.5 || r_bot < 0.5 {
+                return;
+            }
+            let body = Rect::from_min_max(
+                Pos2::new(p_top.x - r_top.min(r_bot), p_top.y),
+                Pos2::new(p_top.x + r_top.min(r_bot), p_bot.y),
+            );
+            if body.height() > 1.0 {
+                let rounding =
+                    Rounding::same(r_top.min(r_bot).min(body.height() * 0.5).max(1.0));
+                painter.rect_filled(body, rounding, fill_col);
+                painter.circle_filled(p_top, r_top, fill_col);
+                painter.circle_filled(p_bot, r_bot, fill_col);
+                painter.circle_stroke(p_top, r_top, Stroke::new(1.2, stroke_col));
+                painter.circle_stroke(p_bot, r_bot, Stroke::new(1.2, stroke_col));
+            }
+            if is_primary || is_next_kill {
+                let pulse = 3.0 + 2.0 * ((now_secs as f32) * 3.0).sin();
+                if let Some(p) = project(pos) {
+                    let ring_col = if is_next_kill {
+                        GUIDE_KILL_LOCK_COLOR
+                    } else {
+                        palette::ORANGE
+                    };
+                    painter.circle_stroke(
+                        p.0,
+                        (half_w.max(half_h) / p.1) * p.2 + pulse,
+                        Stroke::new(1.2, ring_col),
+                    );
+                }
+            }
+        }
+        replay_collider_kind::BOX => {
+            // P1 修复：盒体 8 个世界顶点使用近平面裁剪线段 + 有效前方顶点凸包，不在单角点过近时整块丢弃
+            let mut world_corners = [[0.0_f32; 3]; 8];
+            let mut visible_pts: Vec<Pos2> = Vec::with_capacity(8);
+            for (i, sx) in [-half_w, half_w].iter().enumerate() {
+                for (j, sy) in [-half_w, half_w].iter().enumerate() {
+                    for (k, sz) in [-half_h, half_h].iter().enumerate() {
+                        let idx = i | (j << 1) | (k << 2);
+                        let wp = [pos[0] + sx, pos[1] + sy, pos[2] + sz];
+                        world_corners[idx] = wp;
+                        if let Some((p, _, _)) = project(wp) {
+                            visible_pts.push(p);
+                        }
+                    }
+                }
+            }
+            if visible_pts.is_empty() {
+                return;
+            }
+            if visible_pts.len() >= 3 {
+                let hull = convex_hull(visible_pts.clone());
+                if hull.len() >= 3 {
+                    painter.add(egui::Shape::convex_polygon(
+                        hull,
+                        fill_col,
+                        Stroke::new(1.0, stroke_col.linear_multiply(0.7)),
+                    ));
+                }
+            }
+            for (a, b) in [
+                (0, 1),
+                (0, 2),
+                (0, 4),
+                (1, 3),
+                (1, 5),
+                (2, 3),
+                (2, 6),
+                (3, 7),
+                (4, 5),
+                (4, 6),
+                (5, 7),
+                (6, 7),
+            ] {
+                if let Some([pa, pb]) = project_world_segment_clipped(
+                    world_corners[a],
+                    world_corners[b],
+                    frame.cam_pos,
+                    frame.pitch_deg,
+                    frame.yaw_deg,
+                    hfov,
+                    rect,
+                ) {
+                    painter.line_segment(
+                        [pa, pb],
+                        Stroke::new(1.0, stroke_col.linear_multiply(0.85)),
+                    );
+                }
+            }
+            if is_primary || is_next_kill {
+                let n = visible_pts.len() as f32;
+                let center = Pos2::new(
+                    visible_pts.iter().map(|p| p.x).sum::<f32>() / n,
+                    visible_pts.iter().map(|p| p.y).sum::<f32>() / n,
+                );
+                let pulse = 3.0 + 2.0 * ((now_secs as f32) * 3.0).sin();
+                let radius = visible_pts
+                    .iter()
+                    .map(|p| (*p - center).length())
+                    .fold(0.0_f32, f32::max);
+                let ring_col = if is_next_kill {
+                    GUIDE_KILL_LOCK_COLOR
+                } else {
+                    palette::ORANGE
+                };
+                painter.circle_stroke(center, radius + pulse, Stroke::new(1.2, ring_col));
+            }
+        }
+        _ => {
+            let Some((c, depth, focal)) = project(pos) else {
+                return;
+            };
+            let r_px = (half_w / depth) * focal;
+            if r_px < 0.6 {
+                return;
+            }
+            painter.circle_filled(c, r_px, fill_col);
+            painter.circle_stroke(c, r_px, Stroke::new(1.2, stroke_col));
+            painter.circle_filled(
+                Pos2::new(c.x - r_px * 0.34, c.y - r_px * 0.36),
+                (r_px * 0.34).max(0.8),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+            );
+            if is_primary || is_next_kill {
+                let pulse = 3.0 + 2.0 * ((now_secs as f32) * 3.0).sin();
+                let ring_col = if is_next_kill {
+                    GUIDE_KILL_LOCK_COLOR
+                } else {
+                    palette::ORANGE
+                };
+                painter.circle_stroke(c, r_px + pulse, Stroke::new(1.2, ring_col));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_fpv_hud_and_legend(
+    painter: &egui::Painter,
+    rect: Rect,
+    seq: &ReplaySequence,
+    frame: &InterpolatedFrame,
+    trail_ms: f32,
+    hfov: f32,
+    vis_cfg: FpvVisualConfig,
+    lang: UiLang,
+) {
     if let Some(meta) = seq.target_meta(frame.primary_uid) {
         if let Some(pos) = frame.target_pos(frame.primary_uid) {
             let dist = dist3(pos, frame.cam_pos) / 100.0;
@@ -656,7 +1647,6 @@ fn paint_fpv(
         );
     }
 
-    // HUD：右上角场景名与采样信息（回放帧率由 `base_interval_ms` 推导）
     let mut scen: String = seq.scenario_name.chars().take(42).collect();
     if seq.scenario_name.chars().count() > 42 {
         scen.push('…');
@@ -681,223 +1671,50 @@ fn paint_fpv(
         palette::TEXT_MUTED,
     );
 
-    // 速度图例（左下角）
+    // 左下角连续渐变图例条（Aimlabs 风格）
     let legend_y = rect.bottom() - 16.0;
     let mut x = rect.left() + 12.0;
-    for (color, label) in [
-        (TRAIL_FLICK, tr(lang, "高速拉枪", "Initial Flick")),
-        (TRAIL_MICRO, tr(lang, "微调纠偏", "Micro-correction")),
-        (TRAIL_TRACK, tr(lang, "稳定跟枪", "Tracking / Hold")),
-    ] {
-        painter.circle_filled(Pos2::new(x + 3.0, legend_y), 3.0, color);
-        let galley = painter.layout_no_wrap(
-            label.to_string(),
-            FontId::proportional(9.5),
-            palette::TEXT_MUTED,
-        );
-        painter.galley(Pos2::new(x + 10.0, legend_y - 6.0), galley.clone(), palette::TEXT_MUTED);
-        x += 10.0 + galley.size().x + 12.0;
-    }
-}
-
-/// 3D 尾迹：在尾迹窗口内按 8 ms 重采样，把视线方向锚定在主目标深度处再投影。
-fn paint_trail_3d(
-    painter: &egui::Painter,
-    rect: Rect,
-    seq: &ReplaySequence,
-    frame: &InterpolatedFrame,
-    trail_ms: f32,
-    hfov: f32,
-    anchor_dist: f32,
-) {
-    let start = (frame.t_ms - trail_ms).max(0.0);
-    let step = 8.0_f32;
-    let mut prev: Option<(Pos2, InterpolatedFrame)> = None;
-    let mut t = start;
-    while t <= frame.t_ms + 0.01 {
-        let Some(sample) = seq.sample_at(t) else {
-            break;
+    let bar_w = 88.0;
+    let bar_h = 6.0;
+    let bar_rect = Rect::from_min_size(Pos2::new(x, legend_y - 3.0), Vec2::new(bar_w, bar_h));
+    let segs = 22usize;
+    for i in 0..segs {
+        let t0 = i as f32 / segs as f32;
+        let t1 = (i + 1) as f32 / segs as f32;
+        let col = match vis_cfg.trail_mode {
+            TrailGradientMode::VelocityGradient => aimlabs_speed_gradient_color(t0 * 460.0),
+            TrailGradientMode::TimeRainbow => aimlabs_time_gradient_color(t0),
         };
-        let dir = direction_from_pitch_yaw(sample.pitch_deg, sample.yaw_deg);
-        let world = [
-            sample.cam_pos[0] + dir[0] * anchor_dist,
-            sample.cam_pos[1] + dir[1] * anchor_dist,
-            sample.cam_pos[2] + dir[2] * anchor_dist,
-        ];
-        let screen = project_world_to_screen(
-            world,
-            frame.cam_pos,
-            frame.pitch_deg,
-            frame.yaw_deg,
-            hfov,
-            rect,
-        )
-        .map(|(p, _, _)| p);
-
-        if let (Some((a, prev_sample)), Some(b)) = (prev, screen) {
-            let speed = angular_speed_deg_s(&prev_sample, &sample);
-            let recency = ((t - start) / trail_ms.max(1.0)).clamp(0.0, 1.0);
-            let width = 1.0 + 2.4 * recency;
-            let color = speed_color(speed).linear_multiply(0.25 + 0.75 * recency);
-            painter.line_segment([a, b], Stroke::new(width, color));
-        }
-        prev = screen.map(|p| (p, sample));
-        t += step;
+        let r_seg = Rect::from_min_max(
+            Pos2::new(bar_rect.left() + bar_w * t0, bar_rect.top()),
+            Pos2::new(bar_rect.left() + bar_w * t1, bar_rect.bottom()),
+        );
+        painter.rect_filled(r_seg, 0.0, col);
     }
-}
-
-/// 绘制单个目标体（球 / 胶囊 / 盒），主目标附带呼吸环。
-#[allow(clippy::too_many_arguments)]
-fn paint_target_body(
-    painter: &egui::Painter,
-    rect: Rect,
-    meta: &ReplayTargetMeta,
-    pos: [f32; 3],
-    frame: &InterpolatedFrame,
-    hfov: f32,
-    is_primary: bool,
-    now_secs: f64,
-) {
-    let project = |p: [f32; 3]| {
-        project_world_to_screen(p, frame.cam_pos, frame.pitch_deg, frame.yaw_deg, hfov, rect)
+    x += bar_w + 8.0;
+    let legend_text = match vis_cfg.trail_mode {
+        TrailGradientMode::VelocityGradient => tr(
+            lang,
+            "慢速跟枪 → 微调 → 高速甩枪 → 极限爆发 (连续速度渐变)",
+            "Slow Track → Micro → Fast Flick → Peak Burst (Velocity Gradient)",
+        ),
+        TrailGradientMode::TimeRainbow => tr(
+            lang,
+            "历史尾迹 → 当前准星 (Aimlabs 时间彩虹渐变)",
+            "Older Trail → Current Crosshair (Aimlabs Time Gradient)",
+        ),
     };
-    let (half_w, half_h) = collider_half_extent_cm(meta);
-
-    match meta.collider_kind {
-        replay_collider_kind::CAPSULE => {
-            // 胶囊：上下两个半球心 + 侧壁，屏幕空间用圆角矩形近似 + 两个半圆帽
-            let cap_off = (half_h - half_w).max(0.0);
-            let top = [pos[0], pos[1], pos[2] + cap_off];
-            let bottom = [pos[0], pos[1], pos[2] - cap_off];
-            let (Some((p_top, d_top, focal)), Some((p_bot, d_bot, _))) =
-                (project(top), project(bottom))
-            else {
-                return;
-            };
-            let r_top = (half_w / d_top) * focal;
-            let r_bot = (half_w / d_bot) * focal;
-            if r_top < 0.5 || r_bot < 0.5 {
-                return;
-            }
-            let body = Rect::from_min_max(
-                Pos2::new(p_top.x - r_top.min(r_bot), p_top.y),
-                Pos2::new(p_top.x + r_top.min(r_bot), p_bot.y),
-            );
-            if body.height() > 1.0 {
-                let rounding = Rounding::same(r_top.min(r_bot).min(body.height() * 0.5).max(1.0));
-                painter.rect_filled(body, rounding, TARGET_FILL);
-                painter.circle_filled(p_top, r_top, TARGET_FILL);
-                painter.circle_filled(p_bot, r_bot, TARGET_FILL);
-                painter.circle_stroke(p_top, r_top, Stroke::new(1.2, TARGET_STROKE));
-                painter.circle_stroke(p_bot, r_bot, Stroke::new(1.2, TARGET_STROKE));
-            }
-            if is_primary {
-                let pulse = 3.0 + 2.0 * ((now_secs as f32) * 3.0).sin();
-                if let Some(p) = project(pos) {
-                    painter.circle_stroke(
-                        p.0,
-                        (half_w.max(half_h) / p.1) * p.2 + pulse,
-                        Stroke::new(1.2, palette::ORANGE),
-                    );
-                }
-            }
-        }
-        replay_collider_kind::BOX => {
-            // 盒体：投影 8 个角点，绘制 12 条棱 + 凸包半透明填充
-            let mut corners = [Pos2::ZERO; 8];
-            let mut ok = true;
-            for (i, sx) in [-half_w, half_w].iter().enumerate() {
-                for (j, sy) in [-half_w, half_w].iter().enumerate() {
-                    for (k, sz) in [-half_h, half_h].iter().enumerate() {
-                        let idx = i | (j << 1) | (k << 2);
-                        match project([pos[0] + sx, pos[1] + sy, pos[2] + sz]) {
-                            Some((p, depth, _)) => {
-                                if depth <= 10.0 {
-                                    ok = false;
-                                }
-                                corners[idx] = p;
-                            }
-                            None => {
-                                ok = false;
-                            }
-                        }
-                    }
-                }
-            }
-            if !ok {
-                return;
-            }
-            let hull = convex_hull(corners.to_vec());
-            if hull.len() >= 3 {
-                painter.add(egui::Shape::convex_polygon(
-                    hull,
-                    TARGET_FILL,
-                    Stroke::new(1.0, TARGET_STROKE.linear_multiply(0.7)),
-                ));
-            }
-            for (a, b) in [
-                (0, 1),
-                (0, 2),
-                (0, 4),
-                (1, 3),
-                (1, 5),
-                (2, 3),
-                (2, 6),
-                (3, 7),
-                (4, 5),
-                (4, 6),
-                (5, 7),
-                (6, 7),
-            ] {
-                painter.line_segment(
-                    [corners[a], corners[b]],
-                    Stroke::new(1.0, TARGET_STROKE.linear_multiply(0.8)),
-                );
-            }
-            if is_primary {
-                let center = Pos2::new(
-                    corners.iter().map(|p| p.x).sum::<f32>() / 8.0,
-                    corners.iter().map(|p| p.y).sum::<f32>() / 8.0,
-                );
-                let pulse = 3.0 + 2.0 * ((now_secs as f32) * 3.0).sin();
-                let radius = corners
-                    .iter()
-                    .map(|p| (*p - center).length())
-                    .fold(0.0_f32, f32::max);
-                painter.circle_stroke(
-                    center,
-                    radius + pulse,
-                    Stroke::new(1.2, palette::ORANGE),
-                );
-            }
-        }
-        _ => {
-            // 球体（含缺省分支）
-            let Some((c, depth, focal)) = project(pos) else {
-                return;
-            };
-            let r_px = (half_w / depth) * focal;
-            if r_px < 0.6 {
-                return;
-            }
-            painter.circle_filled(c, r_px, TARGET_FILL);
-            painter.circle_stroke(c, r_px, Stroke::new(1.2, TARGET_STROKE));
-            // 左上高光，模拟受光面
-            painter.circle_filled(
-                Pos2::new(c.x - r_px * 0.34, c.y - r_px * 0.36),
-                (r_px * 0.34).max(0.8),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-            );
-            if is_primary {
-                let pulse = 3.0 + 2.0 * ((now_secs as f32) * 3.0).sin();
-                painter.circle_stroke(c, r_px + pulse, Stroke::new(1.2, palette::ORANGE));
-            }
-        }
-    }
+    painter.text(
+        Pos2::new(x, legend_y),
+        Align2::LEFT_CENTER,
+        legend_text,
+        FontId::proportional(9.5),
+        palette::TEXT_SECONDARY,
+    );
 }
 
 // ============================================================================
-// 2D 靶面微距
+// 2D 靶面微距（同样接入 Aimlabs 连续渐变与目标引导连线）
 // ============================================================================
 
 fn paint_target_plane(
@@ -906,12 +1723,19 @@ fn paint_target_plane(
     seq: &ReplaySequence,
     frame: &InterpolatedFrame,
     trail_ms: f32,
+    vis_cfg: FpvVisualConfig,
     lang: UiLang,
 ) {
     painter.rect_filled(rect, 0.0, Color32::from_rgb(13, 15, 19));
     let center = rect.center();
 
-    let Some(meta) = seq.target_meta(frame.primary_uid) else {
+    let guide_target = seq.resolve_guide_target(frame);
+    let active_uid = guide_target
+        .map(|(u, _, _)| u)
+        .filter(|&u| u != 0)
+        .unwrap_or(frame.primary_uid);
+
+    let Some(meta) = seq.target_meta(active_uid) else {
         painter.text(
             center,
             Align2::CENTER_CENTER,
@@ -923,12 +1747,10 @@ fn paint_target_plane(
     };
 
     let (half_w, half_h) = collider_half_extent_cm(meta);
-    // 画布高度对应 6×radius（半径视野 3R）
     let scale = (rect.height() * 0.84) / (6.0 * half_w.max(1.0));
     let r_px = half_w * scale;
     let h_px = half_h * scale;
 
-    // 靶面栅格（每 R 一环）与十字轴
     for k in 1..=3 {
         draw_dashed_circle(
             painter,
@@ -955,7 +1777,6 @@ fn paint_target_plane(
         6.0,
     );
 
-    // 靶框轮廓
     match meta.collider_kind {
         replay_collider_kind::CAPSULE => {
             let body = Rect::from_center_size(center, Vec2::new(2.0 * r_px, 2.0 * h_px));
@@ -973,7 +1794,7 @@ fn paint_target_plane(
         }
     }
 
-    // (du, dv) 轨迹
+    // (du, dv) Aimlabs 连续渐变轨迹
     let start = (frame.t_ms - trail_ms).max(0.0);
     let mut prev: Option<(Pos2, InterpolatedFrame)> = None;
     let mut t = start;
@@ -981,9 +1802,9 @@ fn paint_target_plane(
         let Some(sample) = seq.sample_at(t) else {
             break;
         };
-        let Some(target_pos) = sample.target_pos(frame.primary_uid) else {
+        let Some(target_pos) = sample.target_pos(active_uid) else {
             prev = None;
-            t += 8.0;
+            t += 4.0;
             continue;
         };
         let off = project_ray_to_target_plane(
@@ -996,20 +1817,24 @@ fn paint_target_plane(
         if let (Some((a, prev_sample)), Some(b)) = (prev, screen) {
             let speed = angular_speed_deg_s(&prev_sample, &sample);
             let recency = ((t - start) / trail_ms.max(1.0)).clamp(0.0, 1.0);
+            let base_col = match vis_cfg.trail_mode {
+                TrailGradientMode::VelocityGradient => aimlabs_speed_gradient_color(speed),
+                TrailGradientMode::TimeRainbow => aimlabs_time_gradient_color(recency),
+            };
             painter.line_segment(
                 [a, b],
                 Stroke::new(
-                    1.0 + 2.4 * recency,
-                    speed_color(speed).linear_multiply(0.25 + 0.75 * recency),
+                    1.1 + 2.6 * recency * recency,
+                    base_col.linear_multiply(0.20 + 0.80 * recency),
                 ),
             );
         }
         prev = screen.map(|p| (p, sample));
-        t += 8.0;
+        t += 4.0;
     }
 
-    // 当前准星位置
-    if let Some(target_pos) = frame.target_pos(frame.primary_uid) {
+    // 当前准星位置 & 准心到靶心引导线
+    if let Some(target_pos) = frame.target_pos(active_uid) {
         if let Some(off) = project_ray_to_target_plane(
             frame.cam_pos,
             target_pos,
@@ -1017,6 +1842,16 @@ fn paint_target_plane(
             frame.yaw_deg,
         ) {
             let p = Pos2::new(center.x + off.x * scale, center.y - off.y * scale);
+            if vis_cfg.show_next_kill_line && (p - center).length() > 4.0 {
+                draw_dashed_line(
+                    painter,
+                    p,
+                    center,
+                    Stroke::new(1.5, GUIDE_KILL_LOCK_COLOR.linear_multiply(0.85)),
+                    6.0,
+                    4.0,
+                );
+            }
             paint_crosshair(painter, p, 5.0, 2.0);
             let dist = dist3(target_pos, frame.cam_pos) / 100.0;
             painter.text(
@@ -1035,7 +1870,6 @@ fn paint_target_plane(
         }
     }
 
-    // 事件落点
     for e in &seq.events {
         let t = e.t_offset_ms as f32;
         if t > frame.t_ms || t < frame.t_ms - trail_ms.max(150.0) {
@@ -1046,10 +1880,16 @@ fn paint_target_plane(
             center.y - (e.plane_dv_mm as f32 / 10.0) * scale,
         );
         let age = (frame.t_ms - t) / trail_ms.max(1.0);
-        paint_event_marker(painter, p, e.event_kind, (1.0 - age * 0.65).clamp(0.2, 1.0), 1.1, lang);
+        paint_event_marker(
+            painter,
+            p,
+            e.event_kind,
+            (1.0 - age * 0.65).clamp(0.2, 1.0),
+            1.1,
+            lang,
+        );
     }
 
-    // 视野标注
     painter.text(
         Pos2::new(rect.right() - 12.0, rect.bottom() - 18.0),
         Align2::RIGHT_BOTTOM,
@@ -1060,91 +1900,267 @@ fn paint_target_plane(
 }
 
 // ============================================================================
-// 时间轴
+// CS2 Demo 风格时间轴（带时间刻度尺、悬停时刻气泡与事件分层标记）
 // ============================================================================
 
 fn timeline_track_rect(outer: Rect) -> Rect {
     Rect::from_min_max(
-        Pos2::new(outer.left() + 8.0, outer.top() + 10.0),
-        Pos2::new(outer.right() - 8.0, outer.top() + 22.0),
+        Pos2::new(outer.left() + 10.0, outer.top() + 13.0),
+        Pos2::new(outer.right() - 10.0, outer.top() + 27.0),
     )
 }
 
 impl ReplayTab {
-    fn paint_timeline(
+    fn paint_cs2_timeline(
         &self,
         painter: &egui::Painter,
         outer: Rect,
         seq: &ReplaySequence,
-        hovered: &mut Option<usize>,
+        lang: UiLang,
+        hovered_event: &mut Option<usize>,
+        hovered_time_ms: &mut Option<f32>,
     ) {
         let track = timeline_track_rect(outer);
-        painter.rect_filled(track, 4.0, Color32::from_rgb(21, 24, 30));
+        let dur_ms = seq.duration_ms.max(1) as f32;
+
+        // 1. 轨道槽与已播放进度填充
+        painter.rect_filled(track, 4.0, Color32::from_rgb(18, 21, 27));
         painter.rect_stroke(track, 4.0, Stroke::new(1.0, palette::BORDER));
 
-        let frac = (self.playhead_ms / seq.duration_ms.max(1) as f32).clamp(0.0, 1.0);
+        let frac = (self.playhead_ms / dur_ms).clamp(0.0, 1.0);
         let head_x = track.left() + track.width() * frac;
         let filled = Rect::from_min_max(track.left_top(), Pos2::new(head_x, track.bottom()));
-        painter.rect_filled(filled, 3.0, Color32::from_rgba_unmultiplied(20, 78, 74, 130));
+        painter.rect_filled(
+            filled,
+            3.0,
+            Color32::from_rgba_unmultiplied(20, 96, 92, 155),
+        );
 
+        // 2. CS2 Demo 风格底部时间刻度尺（自适应主/副秒级刻度与时间戳标签）
+        let dur_sec = (dur_ms / 1000.0).ceil() as u32;
+        let (major_step_s, minor_step_s) = if dur_sec <= 25 {
+            (5u32, 1u32)
+        } else if dur_sec <= 75 {
+            (10u32, 2u32)
+        } else if dur_sec <= 180 {
+            (15u32, 5u32)
+        } else {
+            (30u32, 10u32)
+        };
+
+        let mut s = 0u32;
+        while s <= dur_sec {
+            let t_ms = (s * 1000) as f32;
+            if t_ms <= dur_ms + 50.0 {
+                let ratio = (t_ms / dur_ms).clamp(0.0, 1.0);
+                let x = track.left() + track.width() * ratio;
+                let is_major = s % major_step_s == 0;
+                if is_major {
+                    painter.line_segment(
+                        [
+                            Pos2::new(x, track.bottom()),
+                            Pos2::new(x, track.bottom() + 5.0),
+                        ],
+                        Stroke::new(1.1, Color32::from_rgba_unmultiplied(148, 163, 184, 150)),
+                    );
+                    let align = if s == 0 {
+                        Align2::LEFT_TOP
+                    } else if t_ms >= dur_ms - 500.0 {
+                        Align2::RIGHT_TOP
+                    } else {
+                        Align2::CENTER_TOP
+                    };
+                    painter.text(
+                        Pos2::new(x, track.bottom() + 6.0),
+                        align,
+                        format_ruler_tick_sec(s),
+                        FontId::monospace(9.0),
+                        palette::TEXT_MUTED,
+                    );
+                } else if s % minor_step_s == 0 {
+                    painter.line_segment(
+                        [
+                            Pos2::new(x, track.bottom()),
+                            Pos2::new(x, track.bottom() + 3.0),
+                        ],
+                        Stroke::new(0.8, Color32::from_rgba_unmultiplied(100, 116, 139, 95)),
+                    );
+                }
+            }
+            s += minor_step_s.max(1);
+        }
+
+        // 3. 战斗事件标记（Kill 贴顶金色菱形旗标、Miss 轨道内下沿品红点、Hit 绿细线）
+        let pointer_pos = painter.ctx().pointer_hover_pos();
+        let mut best_hover_dist = 5.5_f32;
         for (idx, e) in seq.events.iter().enumerate() {
-            let x = track.left() + track.width() * (e.t_offset_ms as f32 / seq.duration_ms.max(1) as f32);
+            let x = track.left() + track.width() * (e.t_offset_ms as f32 / dur_ms);
             match e.event_kind {
                 KIND_KILL => {
                     painter.line_segment(
-                        [Pos2::new(x, track.top() - 8.0), Pos2::new(x, track.top())],
-                        Stroke::new(2.0, EVENT_KILL),
+                        [Pos2::new(x, track.top() - 7.0), Pos2::new(x, track.top())],
+                        Stroke::new(1.8, EVENT_KILL),
                     );
                     painter.add(egui::Shape::convex_polygon(
                         vec![
                             Pos2::new(x, track.top() - 11.0),
-                            Pos2::new(x + 3.0, track.top() - 8.0),
-                            Pos2::new(x, track.top() - 5.0),
-                            Pos2::new(x - 3.0, track.top() - 8.0),
+                            Pos2::new(x + 3.2, track.top() - 7.5),
+                            Pos2::new(x, track.top() - 4.0),
+                            Pos2::new(x - 3.2, track.top() - 7.5),
                         ],
                         EVENT_KILL,
                         Stroke::NONE,
                     ));
                 }
                 KIND_MISS => {
-                    painter.circle_filled(Pos2::new(x, track.bottom() + 6.0), 2.6, EVENT_MISS);
+                    painter.circle_filled(Pos2::new(x, track.bottom() - 2.8), 2.5, EVENT_MISS);
                 }
                 _ => {
                     painter.line_segment(
-                        [Pos2::new(x, track.center().y - 3.0), Pos2::new(x, track.center().y + 3.0)],
+                        [
+                            Pos2::new(x, track.center().y - 3.2),
+                            Pos2::new(x, track.center().y + 3.2),
+                        ],
                         Stroke::new(1.0, EVENT_HIT.linear_multiply(0.75)),
                     );
                 }
             }
-            // 悬停判定：以当前指针位置横向最近 4px
-            if let Some(pointer) = painter.ctx().pointer_hover_pos() {
-                if (pointer.x - x).abs() <= 4.0 && outer.contains(pointer) {
-                    *hovered = Some(idx);
+            if let Some(pointer) = pointer_pos {
+                if outer.contains(pointer) {
+                    let d = (pointer.x - x).abs();
+                    if d <= best_hover_dist {
+                        best_hover_dist = d;
+                        *hovered_event = Some(idx);
+                    }
                 }
             }
         }
 
-        // 播放头
+        // 4. CS2 Demo 悬停预览游标与顶部浮动时间戳胶囊
+        if let Some(pointer) = pointer_pos {
+            if outer.contains(pointer) {
+                let h_frac = ((pointer.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+                let h_ms = h_frac * dur_ms;
+                let hx = track.left() + track.width() * h_frac;
+                *hovered_time_ms = Some(h_ms);
+
+                painter.line_segment(
+                    [
+                        Pos2::new(hx, track.top() - 4.0),
+                        Pos2::new(hx, track.bottom() + 4.0),
+                    ],
+                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(241, 245, 249, 170)),
+                );
+
+                let tip_text = if let Some(ev_idx) = *hovered_event {
+                    let ev = &seq.events[ev_idx];
+                    format!(
+                        "{} · {}",
+                        format_cs2_time_ms(ev.t_offset_ms as f32),
+                        event_kind_label(ev.event_kind, lang)
+                    )
+                } else {
+                    format!(
+                        "{} · T#{}",
+                        format_cs2_time_ms(h_ms),
+                        seq.tick_at_ms(h_ms)
+                    )
+                };
+                let galley = painter.layout_no_wrap(
+                    tip_text,
+                    FontId::monospace(9.5),
+                    palette::TEXT_PRIMARY,
+                );
+                let pill_w = galley.size().x + 10.0;
+                let pill_h = 14.0;
+                let pill_x = hx.clamp(
+                    track.left() + pill_w * 0.5,
+                    track.right() - pill_w * 0.5,
+                );
+                let pill_rect = Rect::from_center_size(
+                    Pos2::new(pill_x, outer.top() + 5.5),
+                    Vec2::new(pill_w, pill_h),
+                );
+                painter.rect_filled(pill_rect, 4.0, Color32::from_rgba_premultiplied(11, 13, 18, 235));
+                painter.rect_stroke(pill_rect, 4.0, Stroke::new(1.0, palette::CYAN));
+                painter.galley(
+                    Pos2::new(pill_rect.left() + 5.0, pill_rect.top() + 1.5),
+                    galley,
+                    palette::TEXT_PRIMARY,
+                );
+            }
+        }
+
+        // 5. 当前播放头（CS2 风格亮青竖针 + 双层圆环手柄）
         painter.line_segment(
-            [Pos2::new(head_x, track.top() - 3.0), Pos2::new(head_x, track.bottom() + 3.0)],
-            Stroke::new(2.0, palette::CYAN),
+            [
+                Pos2::new(head_x, track.top() - 4.0),
+                Pos2::new(head_x, track.bottom() + 4.0),
+            ],
+            Stroke::new(2.2, palette::CYAN),
         );
-        painter.circle_filled(Pos2::new(head_x, track.center().y), 4.5, palette::CYAN);
-        painter.circle_filled(Pos2::new(head_x, track.center().y), 2.0, Color32::from_rgb(6, 8, 10));
+        painter.circle_filled(Pos2::new(head_x, track.center().y), 5.0, palette::CYAN);
+        painter.circle_filled(
+            Pos2::new(head_x, track.center().y),
+            2.2,
+            Color32::from_rgb(6, 8, 10),
+        );
     }
 }
 
 // ============================================================================
-// 通用绘图小件
+// Aimlabs 连续 RGB 渐变着色器与通用绘图小件
 // ============================================================================
 
-fn speed_color(speed_deg_s: f32) -> Color32 {
-    if speed_deg_s >= 120.0 {
-        TRAIL_FLICK
-    } else if speed_deg_s >= 25.0 {
-        TRAIL_MICRO
+#[inline]
+fn lerp_color_rgb(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+#[inline]
+fn scale_rgb_brightness(c: Color32, factor: f32) -> Color32 {
+    let sc = |v: u8| ((v as f32) * factor).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(sc(c.r()), sc(c.g()), sc(c.b()))
+}
+
+/// Aimlabs 3D 回放风格：将瞬时角速度（`°/s`）映射为五段平滑连续渐变的 RGB 颜色。
+///
+/// - `0 .. 35 °/s`：冰蓝 [`AIMLABS_SPEED_SLOW`] → 翠绿 [`AIMLABS_SPEED_TRACK`]
+/// - `35 .. 120 °/s`：翠绿 [`AIMLABS_SPEED_TRACK`] → 明黄 [`AIMLABS_SPEED_MICRO`]
+/// - `120 .. 260 °/s`：明黄 [`AIMLABS_SPEED_MICRO`] → 琥珀橙 [`AIMLABS_SPEED_FLICK`]
+/// - `260 .. 460 °/s`：琥珀橙 [`AIMLABS_SPEED_FLICK`] → 霓虹品红 [`AIMLABS_SPEED_BURST`]
+pub fn aimlabs_speed_gradient_color(speed_deg_s: f32) -> Color32 {
+    let s = if speed_deg_s.is_finite() {
+        speed_deg_s.max(0.0)
     } else {
-        TRAIL_TRACK
+        0.0
+    };
+    if s < 35.0 {
+        lerp_color_rgb(AIMLABS_SPEED_SLOW, AIMLABS_SPEED_TRACK, s / 35.0)
+    } else if s < 120.0 {
+        lerp_color_rgb(AIMLABS_SPEED_TRACK, AIMLABS_SPEED_MICRO, (s - 35.0) / 85.0)
+    } else if s < 260.0 {
+        lerp_color_rgb(AIMLABS_SPEED_MICRO, AIMLABS_SPEED_FLICK, (s - 120.0) / 140.0)
+    } else {
+        lerp_color_rgb(AIMLABS_SPEED_FLICK, AIMLABS_SPEED_BURST, (s - 260.0) / 200.0)
+    }
+}
+
+/// Aimlabs 时间彩虹渐变：按轨迹新旧程度 `recency ∈ [0.0, 1.0]` 平滑插值（深紫 → 电光青 → 翠绿 → 暖金）。
+pub fn aimlabs_time_gradient_color(recency: f32) -> Color32 {
+    let r = recency.clamp(0.0, 1.0);
+    let c0 = Color32::from_rgb(139, 92, 246); // 尾端紫罗兰
+    let c1 = Color32::from_rgb(56, 189, 248); // 中段电光蓝
+    let c2 = Color32::from_rgb(52, 211, 153); // 前段薄荷绿
+    let c3 = Color32::from_rgb(250, 204, 21); // 准心端暖金
+    if r < 0.33 {
+        lerp_color_rgb(c0, c1, r / 0.33)
+    } else if r < 0.66 {
+        lerp_color_rgb(c1, c2, (r - 0.33) / 0.33)
+    } else {
+        lerp_color_rgb(c2, c3, (r - 0.66) / 0.34)
     }
 }
 
@@ -1180,7 +2196,6 @@ fn paint_event_marker(
     };
     match kind {
         KIND_KILL => {
-            // 金色菱形随事件年龄扩散（"扩散菱形框"），到窗口末端收缩淡出
             let r = 6.0 * scale + 7.0 * (1.0 - alpha).clamp(0.0, 1.0);
             painter.add(egui::Shape::convex_polygon(
                 vec![
@@ -1299,14 +2314,16 @@ fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
     (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
 }
 
-/// Andrew monotone chain 凸包（盒体 8 角点的半透明填充用）。
+/// Andrew monotone chain 凸包（盒体可见角点的半透明填充用）。
 fn convex_hull(mut points: Vec<Pos2>) -> Vec<Pos2> {
     if points.len() < 3 {
         return points;
     }
-    points.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal).then(
-        a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal),
-    ));
+    points.sort_by(|a, b| {
+        a.x.partial_cmp(&b.x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal))
+    });
     let cross = |o: Pos2, a: Pos2, b: Pos2| -> f32 {
         (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
     };
@@ -1343,7 +2360,6 @@ mod tests {
     use crate::gui::replay_math::ReplaySequence;
     use crate::types::{ReplayCombatEvent, ReplayFrameTuple, SessionReplayData};
 
-    /// 构建最小可用会话（不依赖磁盘文件）
     fn sample_replay(frames: Vec<ReplayFrameTuple>) -> SessionReplayData {
         SessionReplayData {
             replay_version: crate::types::REPLAY_SCHEMA_VERSION.to_string(),
@@ -1371,6 +2387,7 @@ mod tests {
                 yaw_centi_deg: 0,
             }],
             is_truncated_window: false,
+            map_boxes: vec![],
         }
     }
 
@@ -1383,6 +2400,24 @@ mod tests {
     }
 
     #[test]
+    fn test_format_cs2_time_ms() {
+        assert_eq!(format_cs2_time_ms(0.0), "00:00.00");
+        assert_eq!(format_cs2_time_ms(12_345.0), "00:12.34");
+        assert_eq!(format_cs2_time_ms(65_890.0), "01:05.89");
+    }
+
+    #[test]
+    fn test_aimlabs_continuous_gradient_varies_smoothly() {
+        let c_slow = aimlabs_speed_gradient_color(0.0);
+        let c_mid = aimlabs_speed_gradient_color(80.0);
+        let c_fast = aimlabs_speed_gradient_color(500.0);
+        assert_eq!(c_slow, AIMLABS_SPEED_SLOW);
+        assert_eq!(c_fast, AIMLABS_SPEED_BURST);
+        assert_ne!(c_mid, c_slow);
+        assert_ne!(c_mid, c_fast);
+    }
+
+    #[test]
     fn test_replay_tab_jump_to_miss_rewinds_and_slows() {
         let replay = sample_replay(triple_frames());
         let seq = ReplaySequence::build(&replay);
@@ -1390,7 +2425,6 @@ mod tests {
         tab.playhead_ms = 0.0;
         tab.speed_idx = 2;
         tab.jump_to_event(&seq, KIND_MISS, true, MISS_LEAD_MS, true);
-        // 空枪在 8ms，回退 350ms 后钳制到 0
         assert_eq!(tab.playhead_ms, 0.0);
         assert_eq!(tab.speed(), 0.25);
         assert!(tab.playing);
@@ -1401,7 +2435,6 @@ mod tests {
         let seq = ReplaySequence::build(&sample_replay(triple_frames()));
         let mut tab = ReplayTab::new();
         tab.playhead_ms = 12.0;
-        // 已经越过唯一空枪 → 不应移动
         tab.jump_to_event(&seq, KIND_MISS, true, MISS_LEAD_MS, true);
         assert_eq!(tab.playhead_ms, 12.0);
     }
@@ -1416,36 +2449,26 @@ mod tests {
             Pos2::new(5.0, 5.0),
         ];
         let hull = convex_hull(pts);
-        assert_eq!(hull.len(), 4, "内部点应被剔除");
+        assert_eq!(hull.len(), 4);
     }
 
-    #[test]
-    fn test_speed_thresholds() {
-        assert_eq!(speed_color(500.0), TRAIL_FLICK);
-        assert_eq!(speed_color(60.0), TRAIL_MICRO);
-        assert_eq!(speed_color(5.0), TRAIL_TRACK);
-    }
-
-    /// 切换 3D/2D 不得重置播放进度（规格书 §7 Step 3 验收项）。
     #[test]
     fn test_view_mode_switch_keeps_playhead() {
         let seq = ReplaySequence::build(&sample_replay(triple_frames()));
         let path = std::path::Path::new("unit_replay.json");
         let mut tab = ReplayTab::new();
-        tab.sync_session(&seq, Some(path)); // 首次进入：复位到 0
+        tab.sync_session(&seq, Some(path));
         assert_eq!(tab.playhead_ms, 0.0);
 
         tab.playhead_ms = 4.0;
         tab.mode = ReplayViewMode::TargetPlane;
-        tab.sync_session(&seq, Some(path)); // 同一对局再次渲染
-        assert_eq!(tab.playhead_ms, 4.0, "切换视图模式不应重置播放头");
+        tab.sync_session(&seq, Some(path));
+        assert_eq!(tab.playhead_ms, 4.0);
 
-        // 换一局才应复位
         tab.sync_session(&seq, Some(std::path::Path::new("other.json")));
         assert_eq!(tab.playhead_ms, 0.0);
     }
 
-    /// 无头渲染冒烟：3D / 2D 两种模式都不得 panic，且必须产生绘制图元。
     #[test]
     fn test_replay_panel_headless_render_both_modes() {
         use crate::gui::data::SessionSummaryEntry;

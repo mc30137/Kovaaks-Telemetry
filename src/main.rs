@@ -362,9 +362,17 @@ pub fn trim_frames_to_actual_round(
     // 0 发局（纯观战/未开火）没有首枪可回溯，仍从末尾反向寻找最后一个回合断点，
     // 只保留最后一段连续活跃窗口；若找不到断点则交给 target_duration 裁剪兜底。
     let scan_limit = first_shot_idx.unwrap_or(frames.len() - 1);
-    let scan_header = first_shot_idx
-        .map(|i| frames[i].timestamp_ms > 2_500.0)
-        .unwrap_or(true);
+    let total_span_ms = frames.last()?.timestamp_ms - frames.first()?.timestamp_ms;
+    let first_cam_nonzero = frames.first()?.cam_pos.iter().any(|v| v.abs() >= 0.5);
+    let already_within_target = target_duration_ms
+        .filter(|v| *v >= 500)
+        .map(|target| total_span_ms <= target as f64 + 500.0 && first_cam_nonzero)
+        .unwrap_or(false);
+
+    let scan_header = !already_within_target
+        && first_shot_idx
+            .map(|i| frames[i].timestamp_ms > 2_500.0)
+            .unwrap_or(true);
 
     // 反向寻找最近的赛前断点。优先相机跳变，其次是「空靶倒计时 → 首个存活靶」。
     let mut header_cut_idx = 0usize;
