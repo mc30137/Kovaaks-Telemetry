@@ -106,7 +106,7 @@ cargo test
 2. **Layer 2 —— 500Hz 内存采样 + 1000Hz RawInput + 官方 `.perf` 对账采集层**（`src/collector/`）
 3. **Layer 3 —— 3D 靶面投影、运动学解算与 6 维度分析引擎**（`src/math/` + `src/analytics/` + `tests/`）
 4. **Layer 4 —— AI Coach 标准化导出与守护进程状态机**（`src/exporter/` + `src/main.rs`）
-5. **Layer 5 —— 原生 `eframe`/`egui` 桌面应用：5 个一级页面（`Overview` / `Rating` / `History` / `Settings` / `SensLab`）+ AI 教练模态；`History` 页内含 8 个 Tab（第 8 项为双模回放）**（`src/gui/`）
+5. **Layer 5 —— 原生 `eframe`/`egui` 桌面应用：5 个一级页面（`Overview` / `Rating` / `History` / `Settings` / `SensLab`）+ AI 教练模态；`History` 页内含 8 个 Tab（第 7 项为「回放」、第 8 项为「AI 教练」）**（`src/gui/`）
 
 ### 2.2 UE4.26 只读探针基准（当前有效常量）
 - **核心文件**：`src/process/attach.rs`、`src/process/scanner.rs`、`src/process/ue4_reflection.rs`、`src/bin/dump_inspector.rs`。
@@ -144,22 +144,22 @@ cargo test
 
 ### 2.4 桌面端结构（5 个一级页面 + History 8 Tab）
 
-最左侧 `164 px` 导航栏分派 5 个一级页面 + 1 个 AI 教练模态；**8-Tab 遥测看板（含双模回放）只属于「历史记录」页**：
+最左侧 `164 px` 导航栏分派 5 个一级页面 + 1 个 AI 教练模态；**8-Tab 遥测看板（含「回放」）只属于「历史记录」页**：
 
 | 一级页面 | 入口 | 职责 |
 | :--- | :--- | :--- |
 | `Overview` | `pages.rs::render_overview_page` | Bento 图表仪表盘（见 2.5） |
 | `Rating` | `pages.rs::render_rating_page` | 应用内六维雷达 / 分项评分 / 手部紧张度（严禁写入导出 JSON） |
-| `History` | `app.rs` + `tabs/*` | 左侧对局边栏 + 右侧 8-Tab 3D 遥测看板（第 8 项为双模回放） |
+| `History` | `app.rs` + `tabs/*` | 左侧对局边栏 + 右侧 8-Tab 3D 遥测看板（第 7 项为「回放」、第 8 项为「AI 教练」） |
 | `Settings` | `app.rs::render_settings_page` + `settings.rs` | 数据目录 / AI Coach 工作区 / 启动方式 / 硬件档案 |
 | `SensLab` | `sens_lab.rs::render_sens_lab_page` | 灵敏度教练 / 灵敏度实验室（见 2.6） |
 | AI 教练模态 | `coach_export.rs` | 导出不含应用内评分的 JSON 给外部 AI Coach |
 
-`History` 页 8 个 Tab：`Heatmap & Spatial`、`8-Way Polar`、`Reaction & Kinetics`、`Smoothness & Fatigue`、`Shot Timeline`、`Progression`、`AI Coach`（`coach_panel.rs`）、`双模回放 / Dual Replay`（`replay_panel.rs`）。
+`History` 页 8 个 Tab（从左到右）：`Heatmap & Spatial`、`8-Way Polar`、`Reaction & Kinetics`、`Smoothness & Fatigue`、`Shot Timeline`、`Progression`、`回放 / Replay`（`replay_panel.rs`，2D/3D 双模）、`AI Coach`（`coach_panel.rs`）。
 
 - **i18n 参数顺序陷阱**：本仓库 `tr(lang, 中文, English)` —— **中文在前**。外部 Gemini 重构包里的 `theme.rs` 用的是相反顺序，直接套用会中英倒置。
 - **光束口径两层判定（`src/gui/data.rs`）**：`is_beam_tick_session` **优先采信** `report.is_beam_tracking_session`（`#[serde(default)]`），旧 JSON 才回退「批采样签名 或 `shot_events >= 300` 且四段中位 `< 35 ms`」；`is_continuous_beam_tracking = tracking_analysis.applicable && is_beam_tick_session`。`StaticSwitchingVox` 这类光束转火没有 >300 ms 跟靶段（`applicable == false`），必须仍按「光束逐 tick」处理，否则会渲染合计约 **17 ms** 的伪反应漏斗。
-- **全局 KPI 横幅**：`render_global_kpi_ribbon` 按 `KpiMetricMode`（`Click` / `BeamTracking` / `BeamSwitching`）分流第 4–6 卡，避免在光束会话下展示 `Initial On-Target 0%` 与点击牵拉空枪。
+- **全局 KPI 横幅**：`render_global_kpi_ribbon` 按 `KpiMetricMode`（`Click` / `BeamTracking` / `BeamSwitching`）分流第 4–6 卡，避免在光束会话下展示 `Initial On-Target 0%` 与点击牵拉空枪；第 7 卡为「准心移动速度 / Crosshair Speed」（平均 °/s 主数字 + 最高速度小字），宽度 `>= 980 px` 单行 7 列、否则 `4 + 3` 双行。顶部对局对比栏（`render_session_comparison_bar`）支持同项目任意局与一键 PB，7 卡底部显示极性着色差值，`展开全维对比` 展示 13 项 Δ/相对变化。
 - **契约注意（改 GUI 必读）**：`TabSharedContext` 出现在 `pub trait TelemetryTab` 的方法签名中，**类型本身必须保持 `pub`**，只能把字段降为 `pub(crate)`；整体降为 `pub(crate)` 会触发 E0446（private type in public interface）。
 - **构建提示**：GUI 运行中时 `target/release/kovaaks-telemetry.exe` 被占用会导致链接失败（`os error 5`），可临时用 `CARGO_TARGET_DIR=target/gate-release` 完成门禁验证，不要为此杀掉用户正在使用的 GUI。
 
@@ -198,7 +198,7 @@ cargo test
 
 ### 2.7 当前验收门禁
 
-- `cargo test`：**`152 passed; 0 failed`**（125 lib 单元 + 4 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 5 `synthetic_replay_test`，2026-11-30 合并 Task J 后复跑）。
+- `cargo test`：**`166 passed; 0 failed`**（139 lib 单元 + 4 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 5 `synthetic_replay_test`，2026-11-30 合入 v1.2.2 后复跑）。
 - `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector`：**零警告**。
 - `py -m py_compile ac_brief.py`（仓库模板 + `output/ai coach` 副本）退出码 `0`。
 - **无头渲染冒烟**：`egui::Context::default()` + `ctx.run(RawInput{screen_rect: Some(...)}, |ctx| render_xxx_page(...))`，再遍历 `FullOutput.shapes` 做几何断言；覆盖 3 种窗宽 × 中英 × 4 种范围 × 3 种指标、空历史 + 翻月 + 极端目标值、卡片定高守卫、日历配色对比度。**无头冒烟不能替代真实桌面人工复核**（Agent 仍禁止在沙盒桌面拉起真实 GUI，见 1.5）。
