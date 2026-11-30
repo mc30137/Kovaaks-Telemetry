@@ -675,6 +675,7 @@ mod tests {
                 damage_total: 0.0,
                 active_bots_count: bot_count as u8,
                 bots,
+                ..Default::default()
             });
         }
         frames
@@ -867,6 +868,7 @@ mod tests {
                 damage_total: 0.0,
                 active_bots_count: bot_count as u8,
                 bots,
+                ..Default::default()
             });
         }
 

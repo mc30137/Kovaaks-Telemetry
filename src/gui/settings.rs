@@ -121,6 +121,9 @@ pub struct AppSettings {
     /// 对应 `installed_release_tag` 安装时主程序 exe 的精确字节数，用于校验本地是否已被手动覆盖
     #[serde(default)]
     pub installed_exe_size: u64,
+    /// 已验证安装的 Release 主程序 SHA-256 摘要，用于在启动及检查更新时核实当前运行文件身份
+    #[serde(default)]
+    pub installed_exe_sha256: String,
     /// 回放面板：是否隐藏「准心 → 下一个击杀目标」引导线（`false` = 默认显示，`true` = 用户主动关闭）
     #[serde(default)]
     pub replay_hide_next_kill_line: bool,
@@ -939,6 +942,7 @@ mod tests {
             daily_goal_runs: 30,
             installed_release_tag: "v1.0.1".to_string(),
             installed_exe_size: 17_000_000,
+            installed_exe_sha256: String::new(),
             ui_mode: AppUiMode::Professional,
             ..Default::default()
         };

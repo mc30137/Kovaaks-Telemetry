@@ -19,8 +19,10 @@ use kovaaks_telemetry::process::scanner::scan_ue4_globals;
 use kovaaks_telemetry::process::ue4_reflection::{OffsetRegistry, Ue4Reflector};
 use kovaaks_telemetry::replay_recorder::build_replay_json_with_target_duration;
 use kovaaks_telemetry::types::{OfficialPerfSummary, SensitivityMeta};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::ptr::null;
@@ -449,13 +451,26 @@ pub fn trim_frames_to_actual_round(
     let end_t = frames[tail_end_idx - 1].timestamp_ms;
     let start_t = frames[start_idx].timestamp_ms;
 
+    // 头部裁剪不得越过首次开火/命中变化点；存在采集断档（如未确认暂停）时保留双侧开火上下文
+    let had_gap = frames.iter().any(|f| f.capture_gap);
+    let first_change_idx = frames.windows(2).position(|w| {
+        w[0].shots_fired_total != w[1].shots_fired_total
+            || w[0].shots_hit_total != w[1].shots_hit_total
+    });
+
     // 官方时长优先：从尾部反推起点，避免 1000s 场景预算把整段菜单都留下。
     if let Some(target_ms) = target_duration_ms.filter(|v| *v >= 500) {
         let target = target_ms as f64;
         if end_t - start_t > target {
             let cutoff_t = end_t - target;
             let cut = frames[..tail_end_idx].partition_point(|f| f.timestamp_ms < cutoff_t);
-            start_idx = start_idx.max(cut).min(tail_end_idx.saturating_sub(2));
+            let mut next_start = start_idx.max(cut).min(tail_end_idx.saturating_sub(2));
+            if had_gap {
+                if let Some(fc) = first_change_idx {
+                    next_start = next_start.min(fc);
+                }
+            }
+            start_idx = next_start;
         }
     }
 
@@ -470,7 +485,197 @@ pub fn trim_frames_to_actual_round(
         frame.timestamp_ms = (frame.timestamp_ms - new_start_t).max(0.0);
         out.push(frame);
     }
+    if had_gap {
+        if let Some(first) = out.first_mut() {
+            first.capture_gap = true;
+        }
+    }
     Some(out)
+}
+
+/// 仅在静止区间的数量与总时长均与官方 `Stats.csv` 暂停记录一致时折叠暂停时间并扣除暂停期鼠标事件；
+/// 若数量或时长对不上，保留原始帧并标记 `capture_gap = true` 供完整性复核。
+fn remove_confirmed_pauses(
+    frames: &mut Vec<kovaaks_telemetry::WorldFrameSnapshot>,
+    pauses: Option<(usize, f64)>,
+) {
+    let Some((count, seconds)) = pauses else {
+        return;
+    };
+    if count == 0 || !seconds.is_finite() || seconds <= 0.0 || frames.len() < 2 {
+        return;
+    }
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for end in 1..=frames.len() {
+        if end < frames.len() {
+            let a = &frames[end - 1];
+            let b = &frames[end];
+            if a.cam_pos == b.cam_pos
+                && a.cam_rot == b.cam_rot
+                && a.cam_fov == b.cam_fov
+                && a.shots_fired_total == b.shots_fired_total
+                && a.shots_hit_total == b.shots_hit_total
+                && a.damage_total == b.damage_total
+                && a.active_bots_count == b.active_bots_count
+                && a.bots == b.bots
+            {
+                continue;
+            }
+        }
+        if frames[end - 1].timestamp_ms - frames[start].timestamp_ms >= 500.0 {
+            spans.push((start, end - 1));
+        }
+        start = end;
+    }
+    let elapsed: f64 = spans
+        .iter()
+        .map(|&(a, b)| frames[b].timestamp_ms - frames[a].timestamp_ms)
+        .sum();
+    if spans.len() != count || (elapsed - seconds * 1000.0).abs() > 100.0 * count as f64 {
+        frames[0].capture_gap = true;
+        return;
+    }
+    let mut next = spans.into_iter().peekable();
+    let mut skipped_ms = 0.0;
+    let mut skipped_events = 0_u64;
+    let mut keep = 0;
+    for i in 0..frames.len() {
+        if let Some(&(a, b)) = next.peek() {
+            if i == a {
+                let duration = frames[b].timestamp_ms - frames[a].timestamp_ms;
+                let events = frames[b]
+                    .raw_input_events
+                    .saturating_sub(frames[a].raw_input_events);
+                let mut first = frames[a];
+                first.timestamp_ms -= skipped_ms;
+                first.raw_input_events = first.raw_input_events.saturating_sub(skipped_events);
+                frames[keep] = first;
+                keep += 1;
+                skipped_ms += duration;
+                skipped_events += events;
+                continue;
+            }
+            if i > a && i <= b {
+                if i == b {
+                    next.next();
+                }
+                continue;
+            }
+        }
+        let mut frame = frames[i];
+        frame.timestamp_ms -= skipped_ms;
+        frame.raw_input_events = frame.raw_input_events.saturating_sub(skipped_events);
+        frames[keep] = frame;
+        keep += 1;
+    }
+    frames.truncate(keep);
+}
+
+/// 保留名义回合时间窗，并保护其之外观测到的首次/末次开火或命中计数变化不被截断。
+fn prepare_round_frames(
+    frames: &mut Vec<kovaaks_telemetry::WorldFrameSnapshot>,
+    duration_sec: f64,
+) {
+    let Some(first) = frames.first() else { return };
+    let start = first.timestamp_ms;
+    let incomplete = frames.iter().any(|f| f.capture_gap);
+    if duration_sec > 0.0 {
+        let changed = |pair: &[kovaaks_telemetry::WorldFrameSnapshot]| {
+            pair[0].shots_fired_total != pair[1].shots_fired_total
+                || pair[0].shots_hit_total != pair[1].shots_hit_total
+        };
+        if let Some(last_change) = frames.windows(2).rposition(changed) {
+            let end = (start + duration_sec * 1000.0 + 250.0)
+                .max(frames[last_change + 1].timestamp_ms + 250.0);
+            frames.truncate(frames.partition_point(|f| f.timestamp_ms <= end));
+        }
+        if let Some(last) = frames.last() {
+            let cutoff = last.timestamp_ms - duration_sec * 1000.0 - 250.0;
+            let mut drain = frames.partition_point(|f| f.timestamp_ms < cutoff);
+            if let Some(first_change) = frames.windows(2).position(changed) {
+                drain = drain.min(first_change);
+            }
+            frames.drain(..drain);
+        }
+    }
+    if let Some(first) = frames.first_mut() {
+        first.capture_gap |= incomplete;
+    }
+    if let Some(t0) = frames.first().map(|f| f.timestamp_ms) {
+        for f in frames {
+            f.timestamp_ms -= t0;
+        }
+    }
+}
+
+struct RoundExport {
+    dir: PathBuf,
+    frames: Vec<kovaaks_telemetry::WorldFrameSnapshot>,
+    summary: OfficialPerfSummary,
+    round_id: String,
+    sensitivity: Option<SensitivityMeta>,
+    game_dir: Option<PathBuf>,
+    start_cm: Option<f32>,
+}
+
+fn export_rounds(
+    rx: std::sync::mpsc::Receiver<RoundExport>,
+    state: Arc<Mutex<AppSharedState>>,
+    root: PathBuf,
+) {
+    for mut job in rx {
+        remove_confirmed_pauses(&mut job.frames, job.summary.pauses);
+        prepare_round_frames(&mut job.frames, job.summary.duration_sec);
+        let span = span_shots(&job.frames);
+        if span.abs_diff(job.summary.official_shots_fired) > 1 {
+            reconcile_log(
+                &root,
+                &format!(
+                    "对账偏差告警：遥测 span={} vs 官方 {}（{}）",
+                    span, job.summary.official_shots_fired, job.summary.scenario_name
+                ),
+            );
+        }
+        let base_dpi = job
+            .sensitivity
+            .as_ref()
+            .map(|s| s.dpi)
+            .filter(|&d| (100..=32000).contains(&d))
+            .unwrap_or(800);
+        let end_ini = probe_live_ini_cm360(job.game_dir.as_deref(), base_dpi);
+        let result = save_session_report_json(
+            &job.dir,
+            &job.frames,
+            Some(&job.summary),
+            job.sensitivity.as_ref(),
+            end_ini,
+            job.start_cm,
+            Some(&job.round_id),
+            true,
+        );
+        match result {
+            Ok(path) => {
+                reconcile_log(&root, &format!("导出完成：{}", path.display()));
+                if let Ok(mut st) = state.lock() {
+                    st.latest_exported_session = Some(path);
+                    st.export_error = None;
+                    if matches!(st.status, CollectorStatus::Exporting) {
+                        st.status = CollectorStatus::IdleInMenu;
+                    }
+                }
+            }
+            Err(err) => {
+                reconcile_log(&root, &format!("导出失败：{err}"));
+                if let Ok(mut st) = state.lock() {
+                    st.export_error = Some(err.to_string());
+                    if matches!(st.status, CollectorStatus::Exporting) {
+                        st.status = CollectorStatus::IdleInMenu;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn save_session_report_json(
@@ -478,10 +683,11 @@ fn save_session_report_json(
     frames: &[kovaaks_telemetry::types::WorldFrameSnapshot],
     perf: Option<&OfficialPerfSummary>,
     sensitivity_meta: Option<&SensitivityMeta>,
-    game_dir: Option<&Path>,
+    end_ini: Option<(f32, f32, String)>,
     challenge_start_cm360: Option<f32>,
+    round_id: Option<&str>,
     record_replay: bool,
-) -> Option<PathBuf> {
+) -> io::Result<PathBuf> {
     let t0 = Instant::now();
     // 任务包 J：先把菜单预览/结算尾帧裁掉，再做分析与回放导出。
     // `Stats.csv` 的实际回合时长已在 watcher 层写回 `perf.duration_sec`，
@@ -508,7 +714,6 @@ fn save_session_report_json(
         .map(|s| s.dpi)
         .filter(|&d| (100..=32000).contains(&d))
         .unwrap_or(800);
-    let end_ini = probe_live_ini_cm360(game_dir, base_dpi);
     let mut final_sens: Option<SensitivityMeta> = match (sensitivity_meta, &end_ini) {
         (Some(base), Some((end_cm, end_h, end_scale))) if base.source != "manual_settings" => {
             // 自动读取模式：每次结算前重新只读抓取最新 weaponsettings.ini，
@@ -564,28 +769,45 @@ fn save_session_report_json(
         report.session_meta.sensitivity = Some(sens);
     }
 
-    let now_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let epoch = perf
+        .and_then(|p| parse_iso8601_epoch_ms(&p.timestamp_utc))
+        .map(|ms| ms / 1000)
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        });
     // 按本机系统时区自然日归档到 `sessions/YYYY-MM-DD/`
     let date_folder =
-        kovaaks_telemetry::gui::data::format_epoch_ms_date_local(now_epoch.saturating_mul(1000));
+        kovaaks_telemetry::gui::data::format_epoch_ms_date_local(epoch.saturating_mul(1000));
     let dir = sessions_dir.join(date_folder);
-    let _ = fs::create_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
 
+    let mut temp = kovaaks_telemetry::temp_util::AtomicTempFile::new_in(&dir)?;
+    let tag = match round_id {
+        Some(id) => format!("{:x}", Sha256::digest(id.as_bytes()))[..20].to_owned(),
+        None => temp
+            .path()
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "session".to_string()),
+    };
     let scen = sanitize_filename(&report.session_meta.scenario_name);
-    let file_stem = format!("{}_{}", scen, now_epoch);
+    let file_stem = format!("{}_{}_{}", scen, tag, epoch);
     let out_path = dir.join(format!("{}.json", file_stem));
+    if round_id.is_some() && out_path.exists() {
+        return Ok(out_path);
+    }
     let replay_name = format!("{}.replay.json", file_stem);
 
     // 任务包 G：回放侧车与主报告同目录、同 stem；主报告只存相对文件名，保持 <50 KB 与
     // `schema_version = "1.0.0"` 兼容（旧消费端忽略未知字段）。
-    let replay_payload: Option<(String, usize)> = if record_replay {
+    let replay_payload: Option<(String, usize)> = if record_replay && !effective_frames.is_empty() {
         let start_utc_ms = parse_iso8601_epoch_ms(&report.session_meta.timestamp_utc)
             .map(|v| v as i64)
             .unwrap_or_else(|| {
-                (now_epoch as i64)
+                (epoch as i64)
                     .saturating_sub((report.session_meta.duration_sec * 1000.0) as i64)
             });
         build_replay_json_with_target_duration(
@@ -598,35 +820,46 @@ fn save_session_report_json(
     } else {
         None
     };
-    if replay_payload.is_some() {
-        report.replay_file = Some(replay_name.clone());
-    }
-
-    let json_str = serde_json::to_string(&report).ok()?;
-    fs::write(&out_path, &json_str).ok()?;
 
     let mut replay_size_kb = 0.0;
     if let Some((replay_json, replay_bytes)) = replay_payload {
         let replay_path = dir.join(&replay_name);
-        if fs::write(&replay_path, &replay_json).is_ok() {
-            replay_size_kb = replay_bytes as f64 / 1024.0;
-        } else {
-            // 侧车落盘失败时摘掉引用，避免主报告指向不存在的文件
-            report.replay_file = None;
-            if let Ok(fallback_json) = serde_json::to_string(&report) {
-                let _ = fs::write(&out_path, fallback_json);
+        let write_replay = (|| -> io::Result<()> {
+            let mut rtmp = kovaaks_telemetry::temp_util::AtomicTempFile::new_in(&dir)?;
+            rtmp.file_mut().write_all(replay_json.as_bytes())?;
+            rtmp.file_mut().flush()?;
+            match rtmp.persist_noclobber(&replay_path) {
+                Ok(()) => Ok(()),
+                Err(e) if round_id.is_some() && e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(e) => Err(e),
             }
+        })();
+        if write_replay.is_ok() {
+            report.replay_file = Some(replay_name);
+            replay_size_kb = replay_bytes as f64 / 1024.0;
         }
+    }
+
+    {
+        let mut writer = io::BufWriter::new(temp.file_mut());
+        serde_json::to_writer(&mut writer, &report)?;
+        writer.flush()?;
+    }
+    let len = temp.file().metadata()?.len();
+    match temp.persist_noclobber(&out_path) {
+        Ok(()) => {}
+        Err(e) if round_id.is_some() && e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
     }
 
     println!(
         "[Exporter] Saved {} ({:.1} KB, replay {:.1} KB) in {:.2} ms",
         out_path.display(),
-        json_str.len() as f64 / 1024.0,
+        len as f64 / 1024.0,
         replay_size_kb,
         t0.elapsed().as_secs_f64() * 1000.0
     );
-    Some(out_path)
+    Ok(out_path)
 }
 
 /// 读取当前生效的会话保存目录（随软件设置页更改动态生效，避免重启采集线程）
@@ -676,6 +909,23 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                 .filter(|p| !p.as_os_str().is_empty());
             let detected_game_dir = custom_game_dir.or_else(detect_kovaaks_game_dir);
             let mut perf_watcher = PerfWatcher::from_game_dir(detected_game_dir.as_deref());
+            let (scan_tx, scan_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (round_tx, round_rx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                while scan_rx.recv().is_ok() {
+                    for round in perf_watcher.poll_new_rounds() {
+                        if round_tx.send(round).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+
+            // 有界单槽通道提供背压保护：按回合顺序后台分析与写盘，不阻塞 500Hz 采样且不丢已完赛局
+            let (export_tx, export_rx) = std::sync::mpsc::sync_channel::<RoundExport>(1);
+            let export_state = shared_state.clone();
+            let export_root = data_root.clone();
+            thread::spawn(move || export_rounds(export_rx, export_state, export_root));
 
             let timer = unsafe {
                 CreateWaitableTimerExW(
@@ -689,6 +939,8 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
             loop {
                 if let Ok(mut st) = shared_state.lock() {
                     st.status = CollectorStatus::WaitingForGame;
+                    st.memory_hz = 0;
+                    st.raw_input_hz = 0;
                 }
 
                 let proc = match ProcessHandle::attach() {
@@ -733,6 +985,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                 };
 
                 let mut sampler = MemorySampler::new(globals, reg);
+                sampler.ring_buffer.retain_started_rounds();
                 let daemon_start_ticks = sampler.clock.now_ticks();
                 // 墙钟锚点（任务包 H）：帧的 `timestamp_ms` 是「启动以来的单调毫秒」，
                 // 叠加该锚点即可换算为 Unix epoch 毫秒，供 `.perf` 与帧窗做时间轴配对。
@@ -742,6 +995,8 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     .unwrap_or(0);
                 let mut last_perf_poll_ticks = daemon_start_ticks;
                 let mut last_ui_sync_ticks = daemon_start_ticks;
+                let mut sampled_frames = 0_u32;
+                let mut raw_at_sync = raw_acc.total_events.load(Ordering::Relaxed);
                 let mut last_activity_ticks: Option<i64> = None;
                 let mut challenge_start_ticks: Option<i64> = None;
                 // 开局 weaponsettings.ini 物理 cm/360° 快照，用于终局比对是否局中修改过灵敏度
@@ -769,6 +1024,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     if let Some(frame) =
                         sampler.sample_single_frame(&proc, &mut reflector, &raw_acc, mono_ms)
                     {
+                        sampled_frames += 1;
                         cur_bots_count = frame.active_bots_count;
                         cur_shots_fired = frame.shots_fired_total;
                         cur_shots_hit = frame.shots_hit_total;
@@ -913,6 +1169,9 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
 
                     // Update UI status every ~250ms (wake UI immediately when challenge pauses/ends or Alt-Tabbed)
                     if sampler.clock.ticks_to_ms(now_ticks - last_ui_sync_ticks) >= 250.0 {
+                        let window_s =
+                            sampler.clock.ticks_to_ms(now_ticks - last_ui_sync_ticks) / 1000.0;
+                        let raw_now = raw_acc.total_events.load(Ordering::Relaxed);
                         last_ui_sync_ticks = now_ticks;
                         let active_recently = last_activity_ticks
                             .map(|t| sampler.clock.ticks_to_ms(now_ticks - t) <= 1200.0)
@@ -931,271 +1190,210 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                         };
                         if let Ok(mut st) = shared_state.lock() {
                             st.status = new_status;
+                            if window_s > 0.0 {
+                                st.memory_hz = (f64::from(sampled_frames) / window_s).round() as u32;
+                                st.raw_input_hz =
+                                    (raw_now.saturating_sub(raw_at_sync) as f64 / window_s)
+                                        .round() as u32;
+                            }
                         }
+                        sampled_frames = 0;
+                        raw_at_sync = raw_now;
                     }
 
-                    // Poll for newly completed .perf / Stats.csv every ~250ms based on monotonic QPC clock
+                    // Poll for newly completed .perf / Stats.csv every ~250ms on background scanner thread
                     if sampler.clock.ticks_to_ms(now_ticks - last_perf_poll_ticks) >= 250.0 {
                         last_perf_poll_ticks = now_ticks;
-                        // 任务包 A：poll_new_summary 现按时间顺序返回全部新回合，逐个对账导出，
-                        // 快速重开时不再丢弃较早回合的 .perf。
-                        for perf_summary in perf_watcher.poll_new_summary() {
-                            if let Ok(mut st) = shared_state.lock() {
-                                st.status = CollectorStatus::Exporting;
-                            }
+                        let _ = scan_tx.try_send(());
+                    }
+
+                    for (round_id, perf_summary) in round_rx.try_iter() {
+                        if let Ok(mut st) = shared_state.lock() {
+                            st.status = CollectorStatus::Exporting;
+                        }
+                        reconcile_log(
+                            &data_root,
+                            &format!(
+                                "perf 到达：{} 官方 {}/{} ts={}（暂存队列 {}）",
+                                perf_summary.scenario_name,
+                                perf_summary.official_shots_hit,
+                                perf_summary.official_shots_fired,
+                                perf_summary.timestamp_utc,
+                                pending_completed_frames.len()
+                            ),
+                        );
+
+                        // 任务包 H：先淘汰过期候选，再按「时间窗邻近 + 开火数亲和度」择取本 perf 的帧窗，
+                        // 不再盲目消费队首——后者一旦遇到废局（中途退出、未生成 .perf），
+                        // 会让此后每次配对整体错位一轮。
+                        let now_epoch_ms = daemon_start_epoch_ms
+                            .saturating_add(mono_ms.max(0.0) as u64);
+                        let pruned =
+                            prune_expired_rounds(&mut pending_completed_frames, now_epoch_ms);
+                        if pruned > 0 {
                             reconcile_log(
                                 &data_root,
                                 &format!(
-                                    "perf 到达：{} 官方 {}/{} ts={}（暂存队列 {}）",
-                                    perf_summary.scenario_name,
-                                    perf_summary.official_shots_hit,
-                                    perf_summary.official_shots_fired,
-                                    perf_summary.timestamp_utc,
+                                    "暂存队列淘汰过期回合 {} 个（剩余 {}）",
+                                    pruned,
                                     pending_completed_frames.len()
                                 ),
                             );
-
-                            // 任务包 H：先淘汰过期候选，再按「时间窗邻近 + 开火数亲和度」择取本 perf 的帧窗，
-                            // 不再盲目消费队首——后者一旦遇到废局（中途退出、未生成 .perf），
-                            // 会让此后每次配对整体错位一轮。
-                            let now_epoch_ms = daemon_start_epoch_ms
-                                .saturating_add(mono_ms.max(0.0) as u64);
-                            let pruned =
-                                prune_expired_rounds(&mut pending_completed_frames, now_epoch_ms);
-                            if pruned > 0 {
-                                reconcile_log(
-                                    &data_root,
-                                    &format!(
-                                        "暂存队列淘汰过期回合 {} 个（剩余 {}）",
-                                        pruned,
-                                        pending_completed_frames.len()
-                                    ),
-                                );
-                            }
-                            let perf_end = perf_end_epoch_ms(&perf_summary);
-                            let selected_idx = {
-                                let candidates = pending_completed_frames.make_contiguous();
-                                select_round_index_for_perf(
-                                    candidates,
-                                    perf_summary.official_shots_fired,
-                                    perf_end,
-                                    now_epoch_ms,
-                                )
+                        }
+                        let perf_end = perf_end_epoch_ms(&perf_summary);
+                        let selected_idx = {
+                            let candidates = pending_completed_frames.make_contiguous();
+                            select_round_index_for_perf(
+                                candidates,
+                                perf_summary.official_shots_fired,
+                                perf_end,
+                                now_epoch_ms,
+                            )
+                        };
+                        if !pending_completed_frames.is_empty() {
+                            let spans: Vec<String> = pending_completed_frames
+                                .iter()
+                                .map(|c| format!("span={}", c.counter_fired_span))
+                                .collect();
+                            let chosen = match selected_idx {
+                                Some(i) => format!(
+                                    "第 {} 个候选（span={}）",
+                                    i + 1,
+                                    pending_completed_frames[i].counter_fired_span
+                                ),
+                                None => "无（改用 ring）".to_string(),
                             };
-                            if !pending_completed_frames.is_empty() {
-                                let spans: Vec<String> = pending_completed_frames
-                                    .iter()
-                                    .map(|c| format!("span={}", c.counter_fired_span))
-                                    .collect();
-                                let chosen = match selected_idx {
-                                    Some(i) => format!(
-                                        "第 {} 个候选（span={}）",
-                                        i + 1,
-                                        pending_completed_frames[i].counter_fired_span
-                                    ),
-                                    None => "无（改用 ring）".to_string(),
-                                };
+                            reconcile_log(
+                                &data_root,
+                                &format!(
+                                    "帧窗配对：候选 {} 个（{}，官方 {}）→ 选择 {}",
+                                    pending_completed_frames.len(),
+                                    spans.join(" / "),
+                                    perf_summary.official_shots_fired,
+                                    chosen
+                                ),
+                            );
+                        }
+
+                        let selected =
+                            selected_idx.and_then(|i| pending_completed_frames.remove(i));
+                        let frames = if let Some(candidate) = selected {
+                            let age_ms =
+                                sampler.clock.ticks_to_ms(now_ticks - candidate.queued_ticks);
+                            let queued_ticks = candidate.queued_ticks;
+                            let stashed = candidate.frames;
+                            if stash_matches_perf(
+                                &stashed,
+                                age_ms,
+                                perf_summary.official_shots_fired,
+                            ) {
                                 reconcile_log(
                                     &data_root,
                                     &format!(
-                                        "帧窗配对：候选 {} 个（{}，官方 {}）→ 选择 {}",
-                                        pending_completed_frames.len(),
-                                        spans.join(" / "),
-                                        perf_summary.official_shots_fired,
-                                        chosen
+                                        "帧窗决策：stash 直接匹配（{} 帧，年龄 {:.0}ms）",
+                                        stashed.len(),
+                                        age_ms
                                     ),
                                 );
-                            }
-
-                            let selected =
-                                selected_idx.and_then(|i| pending_completed_frames.remove(i));
-                            let mut frames = if let Some(candidate) = selected {
-                                let age_ms =
-                                    sampler.clock.ticks_to_ms(now_ticks - candidate.queued_ticks);
-                                let queued_ticks = candidate.queued_ticks;
-                                let stashed = candidate.frames;
-                                if stash_matches_perf(
-                                    &stashed,
-                                    age_ms,
-                                    perf_summary.official_shots_fired,
-                                ) {
-                                    reconcile_log(
-                                        &data_root,
-                                        &format!(
-                                            "帧窗决策：stash 直接匹配（{} 帧，年龄 {:.0}ms）",
-                                            stashed.len(),
-                                            age_ms
-                                        ),
-                                    );
-                                    stashed
-                                } else {
-                                    // stash 未直接匹配：排空 ring 后交由纯函数决策
-                                    // （连续合并 / ring 匹配 / stash 最优 / 过期丢弃）。
-                                    let ring_frames = sampler.ring_buffer.drain_to_vec();
-                                    let pick = pick_frames_for_perf(
-                                        Some((age_ms, stashed)),
-                                        ring_frames,
-                                        perf_summary.official_shots_fired,
-                                    );
-                                    // 未选用的 ring 帧按原顺序推回缓冲，留给下一回合
-                                    for f in pick.ring_leftover {
-                                        sampler.ring_buffer.push(f);
-                                    }
-                                    // 未采用的本候选回填队列，等待后续到达的 .perf 配对
-                                    match pick.unused_stash {
-                                        Some(unused) if !unused.is_empty() => {
-                                            let refill = CompletedRoundFrames::new(
-                                                queued_ticks,
-                                                unused,
-                                                daemon_start_epoch_ms,
-                                            );
-                                            let refill_span = refill.counter_fired_span;
-                                            insert_round_sorted(
-                                                &mut pending_completed_frames,
-                                                refill,
-                                            );
-                                            // 回填同样受队列上限约束，防止无限增长
-                                            while pending_completed_frames.len() > 3 {
-                                                pending_completed_frames.pop_front();
-                                                reconcile_log(
-                                                    &data_root,
-                                                    "暂存队列超过上限 3，丢弃最旧回合",
-                                                );
-                                            }
-                                            reconcile_log(
-                                                &data_root,
-                                                &format!(
-                                                    "帧窗决策：{}，候选 span={} 回填队列（导出 {} 帧，span={}，官方 {}）",
-                                                    pick.reason,
-                                                    refill_span,
-                                                    pick.frames.len(),
-                                                    span_shots(&pick.frames),
-                                                    perf_summary.official_shots_fired
-                                                ),
-                                            );
-                                        }
-                                        _ => {
-                                            reconcile_log(
-                                                &data_root,
-                                                &format!(
-                                                    "帧窗决策：{}（导出 {} 帧，span={}，官方 {}）",
-                                                    pick.reason,
-                                                    pick.frames.len(),
-                                                    span_shots(&pick.frames),
-                                                    perf_summary.official_shots_fired
-                                                ),
-                                            );
-                                        }
-                                    }
-                                    pick.frames
-                                }
+                                stashed
                             } else {
-                                let drained = sampler.ring_buffer.drain_to_vec();
-                                // 若当前正处于 30ms 回落确认窗口内（下一局已开局归零、但尚未 Confirmed），
-                                // 须把 `>= pending_t` 的新回合帧按原序推回缓冲并复位状态机，避免上一局尾部混入 0 计数帧。
-                                if let Some(pending_t) = counter_drop_guard.pending_reset_t_ms() {
-                                    let (completed, next_round) =
-                                        split_frames_at_reset(drained, pending_t);
-                                    for f in next_round {
-                                        sampler.ring_buffer.push(f);
-                                    }
-                                    counter_drop_guard.clear();
-                                    completed
-                                } else {
-                                    drained
-                                }
-                            };
-
-                            // Slice to challenge duration and normalize timestamps to start at 0.0ms
-                            if frames.len() >= 2 {
-                                let target_dur_ms = if perf_summary.duration_sec > 0.0 {
-                                    perf_summary.duration_sec * 1000.0
-                                } else {
-                                    60_000.0
-                                };
-                                if let Some(first_max_idx) = frames
-                                    .iter()
-                                    .rposition(|f| f.shots_fired_total > 0)
-                                    .and_then(|last_idx| {
-                                        let max_shots = frames[last_idx].shots_fired_total;
-                                        frames
-                                            .iter()
-                                            .position(|f| f.shots_fired_total == max_shots)
-                                    })
-                                {
-                                    let t_max = frames[first_max_idx].timestamp_ms;
-                                    let t_last = frames[frames.len() - 1].timestamp_ms;
-                                    if t_last - t_max > 1500.0 {
-                                        let end_idx = (first_max_idx + 125).min(frames.len());
-                                        frames.truncate(end_idx);
-                                    }
-                                }
-                                if let Some(last_t) = frames.last().map(|f| f.timestamp_ms) {
-                                    // 精确按 `.perf` 官方时长裁齐帧窗：不再额外保留 250ms 头部宽容度，
-                                    // 使回放侧车 duration_ms 与官方 60.0s / 30.0s 的偏差稳定在 ±16ms 内。
-                                    let cutoff_t = last_t - target_dur_ms;
-                                    if let Some(start_idx) =
-                                        frames.iter().position(|f| f.timestamp_ms >= cutoff_t)
-                                    {
-                                        if start_idx > 0 {
-                                            frames.drain(0..start_idx);
-                                        }
-                                    }
-                                }
-                                if let Some(t0) = frames.first().map(|f| f.timestamp_ms) {
-                                    for f in &mut frames {
-                                        f.timestamp_ms -= t0;
-                                    }
-                                }
-                            }
-
-                            challenge_start_ticks = None;
-                            last_activity_ticks = None;
-                            let run_start_cm = challenge_start_cm360.take();
-
-                            // 对账偏差告警：切片后遥测开火增量与官方偏差超过 ±1 时落盘记录，
-                            // 便于实机快速重开验收时定位残余边界问题。
-                            let tel_span = span_shots(&frames);
-                            if tel_span.abs_diff(perf_summary.official_shots_fired) > 1 {
-                                reconcile_log(
-                                    &data_root,
-                                    &format!(
-                                        "对账偏差告警：遥测 span={} vs 官方 {}（{}）",
-                                        tel_span,
-                                        perf_summary.official_shots_fired,
-                                        perf_summary.scenario_name
-                                    ),
+                                // stash 未直接匹配：排空 ring 后交由纯函数决策
+                                // （连续合并 / ring 匹配 / stash 最优 / 过期丢弃）。
+                                let ring_frames = sampler.ring_buffer.drain_to_vec();
+                                let pick = pick_frames_for_perf(
+                                    Some((age_ms, stashed)),
+                                    ring_frames,
+                                    perf_summary.official_shots_fired,
                                 );
-                            }
-
-                            if !frames.is_empty() {
-                                let target_sessions_dir =
-                                    resolve_active_sessions_dir(&shared_state, &data_root);
-                                let sens_meta = shared_state
-                                    .lock()
-                                    .ok()
-                                    .and_then(|st| st.sensitivity_meta.clone());
-                                if let Some(saved_path) = save_session_report_json(
-                                    &target_sessions_dir,
-                                    &frames,
-                                    Some(&perf_summary),
-                                    sens_meta.as_ref(),
-                                    detected_game_dir.as_deref(),
-                                    run_start_cm,
-                                    true,
-                                ) {
-                                    reconcile_log(
-                                        &data_root,
-                                        &format!("导出完成：{}", saved_path.display()),
-                                    );
-                                    if let Ok(mut st) = shared_state.lock() {
-                                        st.latest_exported_session = Some(saved_path);
-                                        st.status = CollectorStatus::IdleInMenu;
+                                // 未选用的 ring 帧按原顺序推回缓冲，留给下一回合
+                                for f in pick.ring_leftover {
+                                    sampler.ring_buffer.push(f);
+                                }
+                                // 未采用的本候选回填队列，等待后续到达的 .perf 配对
+                                match pick.unused_stash {
+                                    Some(unused) if !unused.is_empty() => {
+                                        let refill = CompletedRoundFrames::new(
+                                            queued_ticks,
+                                            unused,
+                                            daemon_start_epoch_ms,
+                                        );
+                                        let refill_span = refill.counter_fired_span;
+                                        insert_round_sorted(
+                                            &mut pending_completed_frames,
+                                            refill,
+                                        );
+                                        // 回填同样受队列上限约束，防止无限增长
+                                        while pending_completed_frames.len() > 3 {
+                                            pending_completed_frames.pop_front();
+                                            reconcile_log(
+                                                &data_root,
+                                                "暂存队列超过上限 3，丢弃最旧回合",
+                                            );
+                                        }
+                                        reconcile_log(
+                                            &data_root,
+                                            &format!(
+                                                "帧窗决策：{}，候选 span={} 回填队列（导出 {} 帧，span={}，官方 {}）",
+                                                pick.reason,
+                                                refill_span,
+                                                pick.frames.len(),
+                                                span_shots(&pick.frames),
+                                                perf_summary.official_shots_fired
+                                            ),
+                                        );
+                                    }
+                                    _ => {
+                                        reconcile_log(
+                                            &data_root,
+                                            &format!(
+                                                "帧窗决策：{}（导出 {} 帧，span={}，官方 {}）",
+                                                pick.reason,
+                                                pick.frames.len(),
+                                                span_shots(&pick.frames),
+                                                perf_summary.official_shots_fired
+                                            ),
+                                        );
                                     }
                                 }
-                            } else if let Ok(mut st) = shared_state.lock() {
-                                st.status = CollectorStatus::IdleInMenu;
+                                pick.frames
                             }
+                        } else {
+                            let drained = sampler.ring_buffer.drain_to_vec();
+                            // 若当前正处于 30ms 回落确认窗口内（下一局已开局归零、但尚未 Confirmed），
+                            // 须把 `>= pending_t` 的新回合帧按原序推回缓冲并复位状态机，避免上一局尾部混入 0 计数帧。
+                            if let Some(pending_t) = counter_drop_guard.pending_reset_t_ms() {
+                                let (completed, next_round) =
+                                    split_frames_at_reset(drained, pending_t);
+                                for f in next_round {
+                                    sampler.ring_buffer.push(f);
+                                }
+                                counter_drop_guard.clear();
+                                completed
+                            } else {
+                                drained
+                            }
+                        };
+
+                        challenge_start_ticks = None;
+                        last_activity_ticks = None;
+                        let run_start_cm = challenge_start_cm360.take();
+                        let dir = resolve_active_sessions_dir(&shared_state, &data_root);
+                        let sens_meta = shared_state
+                            .lock()
+                            .ok()
+                            .and_then(|st| st.sensitivity_meta.clone());
+                        let job = RoundExport {
+                            dir,
+                            frames,
+                            summary: perf_summary,
+                            round_id,
+                            sensitivity: sens_meta,
+                            game_dir: detected_game_dir.clone(),
+                            start_cm: run_start_cm,
+                        };
+                        if export_tx.send(job).is_err() {
+                            reconcile_log(&data_root, "导出线程意外退出");
+                            return;
                         }
                     }
 
@@ -1328,16 +1526,26 @@ fn run_live_capture_and_export_test(data_root: &Path, seconds: f64) {
     };
 
     let live_sessions_dir = data_root.join("output").join("sessions");
-    if let Some(path) =
-        save_session_report_json(&live_sessions_dir, &frames, Some(&perf), None, None, None, false)
-    {
-        println!(
-            "[OK] Live session exported to: {}\n  Frames: {}, Avg Tick Read: {:.2} μs, Avg Jitter: {:.4} ms",
-            path.display(),
-            stats.frames_captured,
-            stats.avg_tick_read_us,
-            stats.avg_interval_jitter_ms
-        );
+    match save_session_report_json(
+        &live_sessions_dir,
+        &frames,
+        Some(&perf),
+        None,
+        probe_live_ini_cm360(None, 800),
+        None,
+        None,
+        false,
+    ) {
+        Ok(path) => {
+            println!(
+                "[OK] Live session exported to: {}\n  Frames: {}, Avg Tick Read: {:.2} μs, Avg Jitter: {:.4} ms",
+                path.display(),
+                stats.frames_captured,
+                stats.avg_tick_read_us,
+                stats.avg_interval_jitter_ms
+            );
+        }
+        Err(err) => eprintln!("Export failed: {err}"),
     }
 }
 
@@ -1541,5 +1749,90 @@ fn main() {
     spawn_window_show_enforcer(start_minimized);
     if let Err(e) = launch_gui(shared_state, sessions_dir) {
         eprintln!("[GUI Error] {}", e);
+    }
+}
+
+#[cfg(test)]
+mod round_export_tests {
+    use super::*;
+    use kovaaks_telemetry::WorldFrameSnapshot;
+
+    #[test]
+    fn trimming_keeps_shots_on_both_sides_of_a_pause() {
+        let mut frames: Vec<_> = [0.0, 2.0, 4.0, 344_000.0, 344_002.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| WorldFrameSnapshot {
+                timestamp_ms: t,
+                shots_fired_total: (i > 0) as u32 + (i > 3) as u32,
+                ..Default::default()
+            })
+            .collect();
+        prepare_round_frames(&mut frames, 60.0);
+        assert_eq!(span_shots(&frames), 2);
+        assert_eq!(frames[0].timestamp_ms, 0.0);
+    }
+
+    #[test]
+    fn confirmed_freeze_removes_pause_time_and_menu_input() {
+        let make = || {
+            [0.0, 2.0, 4.0, 344_004.0, 344_006.0]
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| WorldFrameSnapshot {
+                    timestamp_ms: t,
+                    shots_fired_total: (i > 1) as u32 + (i > 3) as u32,
+                    raw_input_events: [0, 1, 2, 502, 503][i],
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut frames = make();
+        remove_confirmed_pauses(&mut frames, Some((1, 344.0)));
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames.last().unwrap().timestamp_ms, 6.0);
+        assert_eq!(frames.last().unwrap().raw_input_events, 3);
+        assert_eq!(span_shots(&frames), 2);
+        let mut ambiguous = make();
+        remove_confirmed_pauses(&mut ambiguous, Some((2, 344.0)));
+        assert_eq!(ambiguous.len(), 5);
+        assert!(ambiguous[0].capture_gap);
+    }
+
+    #[test]
+    fn same_second_exports_are_distinct_and_retry_is_idempotent() {
+        let dir = kovaaks_telemetry::temp_util::StagingTempDir::with_prefix("kw-export-test-")
+            .unwrap();
+        let perf = OfficialPerfSummary {
+            scenario_name: "demo".into(),
+            timestamp_utc: "2026-11-20T00:00:00Z".into(),
+            official_shots_fired: 3,
+            ..Default::default()
+        };
+        let save = |id| {
+            save_session_report_json(
+                dir.path(),
+                &[],
+                Some(&perf),
+                None,
+                None,
+                None,
+                Some(id),
+                false,
+            )
+            .unwrap()
+        };
+        let first = save("round-a");
+        let second = save("round-b");
+        assert_ne!(first, second);
+        assert_eq!(first, save("round-a"));
+        for path in [first, second] {
+            let report: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                report["session_meta"]["integrity_check"]["incomplete_frame_data"],
+                true
+            );
+        }
     }
 }
