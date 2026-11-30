@@ -1157,7 +1157,159 @@ pub(crate) fn has_shot_events(report: &AiCoachSessionReport) -> bool {
 /// `velocity_cv_steady` 留为 `0.0`；此时展示三张全零 KPI 卡反而误导，应直接隐藏。
 pub(crate) fn has_smoothness_metrics(report: &AiCoachSessionReport) -> bool {
     let sm = &report.smoothness_and_mechanics;
-    sm.log_dimensionless_jerk_avg != 0.0 || sm.velocity_cv_steady != 0.0
+    sm.log_dimensionless_jerk_avg != 0.0
+        || sm.velocity_cv_steady != 0.0
+        || sm.avg_angular_velocity_deg_s > 0.0
+        || sm.max_angular_velocity_deg_s > 0.0
+}
+
+/// 三层兼容解析整局准心移动速度 `(平均速度 °/s, 最高速度 °/s)`：
+///
+/// 1. **原生解算字段优先**：新版报告（`SmoothnessAndMechanics::avg_angular_velocity_deg_s > 0`
+///    或 `max_angular_velocity_deg_s > 0`）直接返回 500Hz 5 点 SG 平滑解算值；
+/// 2. **125Hz 回放侧车精确积分回退**：旧版 JSON 字段为 0 但存在 `.replay.json` 侧车序列时，
+///    按逐帧 `(pitch_deg, yaw_deg)` 与 `cos(pitch)` 水平投影积分还原整局平均角速度与峰值角速度；
+/// 3. **旧版纯主报告兜底估算**：既无新字段也无回放侧车时，综合 `flick_kinetics`、8 方向峰值速度、
+///    `shot_events` 拉枪角位移或 `tracking_analysis.directional_8way` 跟靶扇区速度给出稳健回退。
+pub(crate) fn resolve_crosshair_angular_speed_deg_s(
+    report: &AiCoachSessionReport,
+    replay: Option<&crate::gui::replay_math::ReplaySequence>,
+) -> Option<(f32, f32)> {
+    let sm = &report.smoothness_and_mechanics;
+    if sm.avg_angular_velocity_deg_s > 0.05 && sm.max_angular_velocity_deg_s > 0.05 {
+        let avg = sm.avg_angular_velocity_deg_s;
+        let max = sm.max_angular_velocity_deg_s.max(avg);
+        return Some((avg, max));
+    }
+
+    // 层级 2：从 125Hz 回放侧车帧序列精确计算整局平均角速度与最高角速度
+    if let Some(seq) = replay {
+        if seq.frames.len() >= 2 {
+            let mut total_ang_deg = 0.0_f64;
+            let mut total_dt_s = 0.0_f64;
+            let mut max_speed = 0.0_f32;
+            for pair in seq.frames.windows(2) {
+                let prev = &pair[0];
+                let curr = &pair[1];
+                let dt_ms = curr.t_ms - prev.t_ms;
+                if dt_ms <= 0.5 || !dt_ms.is_finite() {
+                    continue;
+                }
+                let d_pitch = curr.pitch_deg - prev.pitch_deg;
+                let mut d_yaw = (curr.yaw_deg - prev.yaw_deg) % 360.0;
+                if d_yaw > 180.0 {
+                    d_yaw -= 360.0;
+                } else if d_yaw < -180.0 {
+                    d_yaw += 360.0;
+                }
+                let d_yaw_eff = d_yaw * prev.pitch_deg.to_radians().cos();
+                let ang = (d_pitch * d_pitch + d_yaw_eff * d_yaw_eff).sqrt();
+                let dt_s = (dt_ms as f64) * 0.001;
+                let inst_speed = (ang as f64 / dt_s) as f32;
+                if inst_speed.is_finite() && inst_speed >= 0.0 {
+                    total_ang_deg += ang as f64;
+                    total_dt_s += dt_s;
+                    if inst_speed > max_speed {
+                        max_speed = inst_speed;
+                    }
+                }
+            }
+            // 仅要求时间跨度足以避免除零（真实侧车为整局 60s 量级；此处放宽到 1ms，
+            //  以便 20ms 级的确定性单测也能验证积分逻辑）
+            if total_dt_s > 1e-3 && max_speed > 0.05 {
+                let avg_speed = (total_ang_deg / total_dt_s) as f32;
+                return Some((avg_speed, max_speed.max(avg_speed)));
+            }
+        }
+    }
+
+    // 层级 3a：旧版点击 / 转火报告（含 flick_kinetics / 8 方向峰值 / shot_events）
+    let fk = &report.flick_kinetics;
+    let da = &report.directional_anisotropy_8way;
+    let sector_peaks = [
+        da.e.avg_peak_vel,
+        da.ne.avg_peak_vel,
+        da.n.avg_peak_vel,
+        da.nw.avg_peak_vel,
+        da.w.avg_peak_vel,
+        da.sw.avg_peak_vel,
+        da.s.avg_peak_vel,
+        da.se.avg_peak_vel,
+    ];
+    let max_sector_peak = sector_peaks
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold(0.0_f32, f32::max);
+
+    let mut max_shot_peak = 0.0_f32;
+    let mut total_flick_deg = 0.0_f64;
+    let mut total_transit_s = 0.0_f64;
+    for ev in &report.shot_events {
+        if ev.flick_angle_deg.is_finite() && ev.flick_angle_deg > 0.0 {
+            let eff = (ev.path_eff as f64).clamp(0.35, 1.0);
+            let actual_arc_deg = (ev.flick_angle_deg as f64) / eff;
+            total_flick_deg += actual_arc_deg;
+            let active_ms = (ev.primary_flick_ms + ev.micro_corr_ms).max(12.0) as f64;
+            total_transit_s += active_ms * 0.001;
+            let est_peak = (ev.flick_angle_deg / ((ev.primary_flick_ms.max(8.0)) * 0.001)) * 1.55;
+            if est_peak.is_finite() && est_peak > max_shot_peak {
+                max_shot_peak = est_peak;
+            }
+        }
+    }
+
+    let peak_click = fk
+        .avg_peak_angular_velocity_deg_s
+        .max(max_sector_peak)
+        .max(max_shot_peak);
+    if peak_click > 0.05 {
+        let dur_s = report.session_meta.duration_sec.max(total_transit_s);
+        let avg_click = if sm.avg_angular_velocity_deg_s > 0.05 {
+            sm.avg_angular_velocity_deg_s
+        } else if total_flick_deg > 0.1 && dur_s > 0.5 {
+            (total_flick_deg / dur_s) as f32
+        } else {
+            fk.avg_peak_angular_velocity_deg_s * 0.35
+        };
+        if avg_click > 0.05 {
+            return Some((avg_click, peak_click.max(avg_click)));
+        }
+    }
+
+    // 层级 3b：旧版跟枪报告（基于 tracking_analysis.directional_8way 扇区目标速度 × 速度增益）
+    if report.tracking_analysis.applicable {
+        if let Some(ref d8) = report.tracking_analysis.directional_8way {
+            let secs = [&d8.e, &d8.ne, &d8.n, &d8.nw, &d8.w, &d8.sw, &d8.s, &d8.se];
+            let mut w_sum = 0.0_f64;
+            let mut spd_sum = 0.0_f64;
+            let mut max_sec_spd = 0.0_f32;
+            for s in secs {
+                if s.sample_frames > 0 && s.avg_target_speed_deg_s > 0.0 {
+                    let gain = if s.velocity_gain_mean > 0.05 {
+                        s.velocity_gain_mean
+                    } else if report.tracking_analysis.velocity_gain_mean > 0.05 {
+                        report.tracking_analysis.velocity_gain_mean
+                    } else {
+                        1.0
+                    };
+                    let ch_spd = s.avg_target_speed_deg_s * gain;
+                    let w = s.sample_frames as f64;
+                    w_sum += w;
+                    spd_sum += (ch_spd as f64) * w;
+                    if ch_spd * 1.45 > max_sec_spd {
+                        max_sec_spd = ch_spd * 1.45;
+                    }
+                }
+            }
+            if w_sum > 0.0 {
+                let avg = (spd_sum / w_sum) as f32;
+                return Some((avg, max_sec_spd.max(avg)));
+            }
+        }
+    }
+
+    None
 }
 
 /// 判定会话是否为「连续光束跟靶」会话（Tab 3 / Tab 4 需切换为跟靶同步动力学视图）。
@@ -1323,6 +1475,62 @@ pub(crate) fn filter_same_scenario_entries<'a>(
             .then_with(|| a.file_name.cmp(&b.file_name))
     });
     matched
+}
+
+/// 筛选同一练习项目下可用于单局对比的全部有效对局（按最近游玩时间降序排列）。
+pub(crate) fn collect_same_scenario_comparison_candidates<'a>(
+    sessions: &'a [SessionSummaryEntry],
+    scenario_name: &str,
+) -> Vec<&'a SessionSummaryEntry> {
+    let target_key = normalize_scenario_key(scenario_name);
+    if target_key.is_empty() {
+        return Vec::new();
+    }
+    let mut list: Vec<&'a SessionSummaryEntry> = sessions
+        .iter()
+        .filter(|entry| {
+            !entry.is_synthetic
+                && !entry.is_empty_run
+                && normalize_scenario_key(&entry.scenario_name) == target_key
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        b.epoch_ms
+            .cmp(&a.epoch_ms)
+            .then_with(|| b.modified_epoch_secs.cmp(&a.modified_epoch_secs))
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+    list
+}
+
+/// 在同一练习项目的有效历史对局中定位「历史最高记录 (PB)」对局：
+/// - 首选 `official_score` 最高；
+/// - 同分时取 `accuracy_pct` 更高；
+/// - 仍相同时优先有效 `avg_ttk_ms` 更短，最后取时间更新的对局。
+pub(crate) fn find_same_scenario_pb_entry<'a>(
+    sessions: &'a [SessionSummaryEntry],
+    scenario_name: &str,
+) -> Option<&'a SessionSummaryEntry> {
+    let candidates = collect_same_scenario_comparison_candidates(sessions, scenario_name);
+    candidates.into_iter().max_by(|a, b| {
+        a.official_score
+            .total_cmp(&b.official_score)
+            .then_with(|| a.accuracy_pct.total_cmp(&b.accuracy_pct))
+            .then_with(|| {
+                let ta = if ttk_sample_valid(a.avg_ttk_ms, a.kills_total) {
+                    a.avg_ttk_ms
+                } else {
+                    f32::INFINITY
+                };
+                let tb = if ttk_sample_valid(b.avg_ttk_ms, b.kills_total) {
+                    b.avg_ttk_ms
+                } else {
+                    f32::INFINITY
+                };
+                tb.total_cmp(&ta)
+            })
+            .then_with(|| a.epoch_ms.cmp(&b.epoch_ms))
+    })
 }
 
 /// 同练习项目多局合并后的展示视图（含聚合后的完整报告与范围统计摘要）
@@ -1961,11 +2169,14 @@ pub(crate) fn aggregate_same_scenario_reports(
         TrackingAnalysis::default()
     };
 
-    // 7. 平滑度、点击牵拉与转火效率合并
+    // 7. 平滑度、准心移速、点击牵拉与转火效率合并
     let mut sm_w = 0.0_f64;
     let mut ldlj_sum = 0.0_f64;
     let mut cv_sum = 0.0_f64;
     let mut tremor_sum = 0.0_f64;
+    let mut vel_w = 0.0_f64;
+    let mut avg_vel_sum = 0.0_f64;
+    let mut max_vel_peak = 0.0_f32;
     let mut drift_w = 0.0_f64;
     let mut drift_sum = 0.0_f64;
     let mut tension_misses_sum = 0_u32;
@@ -1986,6 +2197,13 @@ pub(crate) fn aggregate_same_scenario_reports(
             ldlj_sum += sm.log_dimensionless_jerk_avg as f64 * w;
             cv_sum += sm.velocity_cv_steady as f64 * w;
             tremor_sum += sm.high_freq_tremor_8_25hz_power_ratio as f64 * w;
+        }
+        if let Some((avg_spd, max_spd)) = resolve_crosshair_angular_speed_deg_s(r, None) {
+            vel_w += w;
+            avg_vel_sum += avg_spd as f64 * w;
+            if max_spd > max_vel_peak {
+                max_vel_peak = max_spd;
+            }
         }
         let cd = &r.smoothness_and_mechanics.click_disturbance;
         if cd.avg_pre_click_12ms_drift_norm > 0.0 {
@@ -2050,6 +2268,12 @@ pub(crate) fn aggregate_same_scenario_reports(
                 dominant_pull_direction,
             }
         },
+        avg_angular_velocity_deg_s: if vel_w > 0.0 {
+            (avg_vel_sum / vel_w) as f32
+        } else {
+            0.0
+        },
+        max_angular_velocity_deg_s: max_vel_peak,
     };
 
     let target_switching = TargetSwitching {
@@ -2364,5 +2588,88 @@ mod tests {
             "旧版 Tile 聚合必须按场景名回填 Box"
         );
         assert_eq!(agg.report.accuracy_heatmap.primary_target_aspect, 0.0);
+    }
+
+    #[test]
+    fn test_resolve_crosshair_angular_speed_three_tiers() {
+        use crate::gui::replay_math::ReplaySequence;
+        use crate::types::ReplayFrameTuple;
+
+        // Tier 1: 原生解算字段直接命中
+        let mut r1 = AiCoachSessionReport::default();
+        r1.smoothness_and_mechanics.avg_angular_velocity_deg_s = 135.4;
+        r1.smoothness_and_mechanics.max_angular_velocity_deg_s = 682.0;
+        let (avg1, max1) =
+            resolve_crosshair_angular_speed_deg_s(&r1, None).expect("Tier 1 原生字段应命中");
+        assert!((avg1 - 135.4).abs() < 1e-3);
+        assert!((max1 - 682.0).abs() < 1e-3);
+
+        // Tier 2: 旧版 JSON 字段为 0，由 125Hz 回放侧车精确积分还原
+        let r2 = AiCoachSessionReport::default();
+        let replay_data = SessionReplayData {
+            duration_ms: 20,
+            frames: vec![
+                ReplayFrameTuple(0, 0, 0, 1, vec![1], vec![]),
+                ReplayFrameTuple(10, 0, 100, 1, vec![], vec![]), // 10ms 内 Yaw +1.0° => 100 °/s
+                ReplayFrameTuple(10, 0, 400, 1, vec![], vec![]), // 10ms 内 Yaw +3.0° => 300 °/s
+            ],
+            ..Default::default()
+        };
+        let seq = ReplaySequence::build(&replay_data);
+        let (avg2, max2) = resolve_crosshair_angular_speed_deg_s(&r2, Some(&seq))
+            .expect("Tier 2 回放侧车积分应命中");
+        assert!((avg2 - 200.0).abs() < 1.0, "20ms 内累计 4° 均值应为 200°/s，实际 {avg2}");
+        assert!((max2 - 300.0).abs() < 1.0, "峰值应为 300°/s，实际 {max2}");
+
+        // Tier 3: 无侧车旧版点击报告按 flick_kinetics / 8 方向峰值回退
+        let mut r3 = AiCoachSessionReport::default();
+        r3.session_meta.duration_sec = 60.0;
+        r3.flick_kinetics.avg_peak_angular_velocity_deg_s = 420.0;
+        r3.directional_anisotropy_8way.e.avg_peak_vel = 510.0;
+        let (avg3, max3) =
+            resolve_crosshair_angular_speed_deg_s(&r3, None).expect("Tier 3 点击回退应命中");
+        assert!(avg3 > 100.0 && max3 >= 510.0);
+    }
+
+    #[test]
+    fn test_find_same_scenario_pb_entry_selects_highest_score_and_tiebreaks() {
+        let mk = |file: &str, scen: &str, score: f32, acc: f32, ttk: f32, epoch: u64, synth: bool| {
+            SessionSummaryEntry {
+                path: PathBuf::from(file),
+                file_name: file.to_string(),
+                scenario_name: scen.to_string(),
+                scenario_hash: String::new(),
+                timestamp_utc: String::new(),
+                epoch_ms: epoch,
+                date_label: "2026-11-30 12:00".to_string(),
+                date_day: "2026-11-30".to_string(),
+                category: ScenarioCategory::Static,
+                coordinate_system: "view_aligned_target_plane_normalized_uv".to_string(),
+                is_backfill: false,
+                is_synthetic: synth,
+                is_empty_run: false,
+                official_score: score,
+                accuracy_pct: acc,
+                kills_total: 100,
+                avg_ttk_ms: ttk,
+                on_target_initial_pct: 50.0,
+                overshoot_pct: 20.0,
+                ldlj: -5.0,
+                path_eff_pct: 85.0,
+                modified_epoch_secs: 0,
+                duration_sec: 60.0,
+                cm_per_360: None,
+            }
+        };
+        let sessions = vec![
+            mk("a.json", "1wall 6targets small", 1210.0, 91.0, 480.0, 100, false),
+            mk("b.json", "1wall 6targets small (Live Capture)", 1340.0, 92.0, 450.0, 200, false),
+            mk("c.json", "1wall 6targets small", 1340.0, 94.5, 440.0, 150, false),
+            mk("synth.json", "1wall 6targets small", 9999.0, 100.0, 100.0, 300, true),
+            mk("other.json", "SmoothBot", 5000.0, 99.0, 0.0, 400, false),
+        ];
+        let pb = find_same_scenario_pb_entry(&sessions, "1wall 6targets small")
+            .expect("应找到同项目 PB");
+        assert_eq!(pb.file_name, "c.json", "应排除合成局与异项目，并在同分 1340 时选高命中率 c.json");
     }
 }

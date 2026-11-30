@@ -7,6 +7,7 @@ pub mod app;
 pub(crate) mod coach_export;
 pub mod coach_panel;
 pub mod data;
+pub(crate) mod glossary;
 pub(crate) mod html_report;
 pub(crate) mod i18n;
 pub(crate) mod local_insights;

@@ -83,6 +83,8 @@
   - `log_dimensionless_jerk_avg` (`LDLJ`，越接近 `0` 越平滑)
   - `velocity_cv_steady`（匀速段速度变异系数，越低越稳）
   - `high_freq_tremor_8_25hz_power_ratio`（8–25Hz 生理震颤功率比，`> 0.18` 为紧绷预警）
+  - `avg_angular_velocity_deg_s`（整局准心平均移动角速度，单位 `°/s`，基于 500Hz 5 点 Savitzky-Golay 平滑标量角速度序列；旧 JSON 缺省为 `0.0`）
+  - `max_angular_velocity_deg_s`（整局准心最高移动角速度，单位 `°/s`；旧 JSON 缺省为 `0.0`）
   - `click_disturbance`: 点击前 12ms 肌肉牵拉漂移 `{ avg_pre_click_12ms_drift_norm, click_tension_induced_misses_count, dominant_pull_direction }`
 - `intra_run_fatigue_segments`: 局内分时间段（如 `0-20s`, `20-40s`, `40-60s`）的命中率、TTK、LDLJ、TTFM 走势。
 

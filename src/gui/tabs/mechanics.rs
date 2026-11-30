@@ -60,9 +60,10 @@ impl TelemetryTab for MechanicsFatigueTab {
         }
 
         // 区块 1：转火效率三要素卡片 (target_switching)
-        render_section_card_with_badge(
+        render_section_card_with_badge_help(
             ui,
             tr(lang, "转火效率三要素", "Target Switching Efficiency"),
+            crate::gui::glossary::texts::PATH_EFFICIENCY,
             &format!(
                 "{} : {:.1}%",
                 tr(lang, "路径效率", "Path Eff"),
@@ -97,7 +98,11 @@ impl TelemetryTab for MechanicsFatigueTab {
                     );
                     render_kpi_card(
                         &mut cols[1],
-                        tr(lang, "停火转移迟滞 (Overkill Stop Delay)", "Overkill Stop Delay"),
+                        tr(
+                            lang,
+                            "停火转移迟滞 (Overkill Stop Delay)",
+                            "Overkill Stop Delay",
+                        ),
                         &format!("{:.1} ms", sw.avg_overkill_stop_delay_ms),
                         tr(
                             lang,
@@ -130,13 +135,14 @@ impl TelemetryTab for MechanicsFatigueTab {
         ui.add_space(10.0);
 
         // 区块 2：平滑度、生理震颤与点击瞬间肌肉牵拉罗盘
-        render_section_card(
+        render_section_card_help(
             ui,
             tr(
                 lang,
                 "平滑度、高频震颤与点击前 12ms 肌肉牵拉罗盘",
                 "Smoothness, Tremor & Pre-Click 12ms Pull Compass",
             ),
+            crate::gui::glossary::texts::JERK,
             |ui| {
                 let sm = &report.smoothness_and_mechanics;
                 let cd = &sm.click_disturbance;
@@ -144,7 +150,7 @@ impl TelemetryTab for MechanicsFatigueTab {
 
                 ui.columns(2, |cols| {
                     cols[0].vertical(|ui| {
-                        render_kpi_card(
+                        render_kpi_card_help(
                             ui,
                             tr(lang, "对数无量纲急动度 (LDLJ)", "Smoothness (LDLJ)"),
                             &format!("{:.3}", sm.log_dimensionless_jerk_avg),
@@ -154,9 +160,10 @@ impl TelemetryTab for MechanicsFatigueTab {
                                 "Closer to 0 indicates smoother motion",
                             ),
                             palette::CYAN,
+                            crate::gui::glossary::texts::JERK,
                         );
                         ui.add_space(8.0);
-                        render_kpi_card(
+                        render_kpi_card_help(
                             ui,
                             tr(lang, "稳态速度变异系数 (Velocity CV)", "Steady Velocity CV"),
                             &format!("{:.3}", sm.velocity_cv_steady),
@@ -166,11 +173,16 @@ impl TelemetryTab for MechanicsFatigueTab {
                                 "Lower means steadier tracking/flick speed",
                             ),
                             palette::TEAL,
+                            crate::gui::glossary::texts::VISCOUS_JERK,
                         );
                         ui.add_space(8.0);
-                        render_kpi_card(
+                        render_kpi_card_help(
                             ui,
-                            tr(lang, "8-25Hz 高频生理震颤功率比", "8-25Hz Tremor Power Ratio"),
+                            tr(
+                                lang,
+                                "8-25Hz 高频生理震颤功率比",
+                                "8-25Hz Tremor Power Ratio",
+                            ),
                             &format!("{:.3}", sm.high_freq_tremor_8_25hz_power_ratio),
                             if tremor_alert {
                                 tr(
@@ -179,13 +191,18 @@ impl TelemetryTab for MechanicsFatigueTab {
                                     "⚠ Above 0.18 alert! Check grip tension or mousepad friction",
                                 )
                             } else {
-                                tr(lang, "处于正常范围 (≤ 0.18)", "Within normal range (≤ 0.18)")
+                                tr(
+                                    lang,
+                                    "处于正常范围 (≤ 0.18)",
+                                    "Within normal range (≤ 0.18)",
+                                )
                             },
                             if tremor_alert {
                                 palette::RED
                             } else {
                                 palette::GREEN
                             },
+                            crate::gui::glossary::texts::TREMOR,
                         );
                     });
 
@@ -221,13 +238,14 @@ impl TelemetryTab for MechanicsFatigueTab {
         ui.add_space(10.0);
 
         // 区块 4：局内分段疲劳走势 (intra_run_fatigue_segments)
-        render_section_card(
+        render_section_card_help(
             ui,
             tr(
                 lang,
                 "区块 4：局内分段疲劳走势 (Intra-Run Fatigue Segments)",
                 "Section 4: Intra-Run Fatigue Segments",
             ),
+            crate::gui::glossary::texts::LATE_TENSION,
             |ui| {
                 draw_fatigue_segments_section(ui, &report.intra_run_fatigue_segments, lang);
             },
@@ -368,15 +386,15 @@ fn draw_click_pull_compass(
     });
 }
 
-fn draw_fatigue_segments_section(
-    ui: &mut egui::Ui,
-    segments: &[FatigueSegment],
-    lang: UiLang,
-) {
+fn draw_fatigue_segments_section(ui: &mut egui::Ui, segments: &[FatigueSegment], lang: UiLang) {
     if segments.is_empty() {
         ui.label(
-            RichText::new(tr(lang, "暂无局内分段疲劳数据。", "No intra-run fatigue segments."))
-                .color(palette::TEXT_MUTED),
+            RichText::new(tr(
+                lang,
+                "暂无局内分段疲劳数据。",
+                "No intra-run fatigue segments.",
+            ))
+            .color(palette::TEXT_MUTED),
         );
         return;
     }
@@ -495,13 +513,14 @@ fn render_non_click_view(
 
     if !report.intra_run_fatigue_segments.is_empty() {
         ui.add_space(10.0);
-        render_section_card(
+        render_section_card_help(
             ui,
             tr(
                 lang,
                 "区块 3：局内分段疲劳走势 (Intra-Run Fatigue Segments)",
                 "Section 3: Intra-Run Fatigue Segments",
             ),
+            crate::gui::glossary::texts::LATE_TENSION,
             |ui| {
                 draw_fatigue_segments_section(ui, &report.intra_run_fatigue_segments, lang);
             },

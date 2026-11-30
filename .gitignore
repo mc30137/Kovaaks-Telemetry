@@ -17,3 +17,7 @@ telemetry_settings.json
 # Agent 本地记忆与临时交付包
 .workbuddy/
 Gemini-UI-上传包/
+
+# Python bytecode cache
+__pycache__/
+*.py[cod]

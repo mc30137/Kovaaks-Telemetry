@@ -1,0 +1,132 @@
+//! 指标「大白话」词典与 `(?)` 悬浮注释组件（`src/gui/glossary.rs`）。
+//!
+//! 文案来源：《UI双模改造与理解降级任务书_v8_最终定稿版》阶段 4 定稿词条。
+//! **铁律：以下字符串为最终定稿，注入 UI 时必须字字对应，禁止机翻、改写或缩短。**
+//! Simple / Professional 两种模式都必须保留全部 `(?)` 注释。
+
+use eframe::egui::{self, RichText};
+
+use super::theme::palette;
+
+/// v8 / v9 阶段定稿词条（逐字使用，不得改写）。
+///
+/// 说明：亚运动 / 离散点击节拍 / Fitts' ID / 吞吐量 这 4 项
+/// 目前尚无对应遥测字段，定稿文案先保留在词典中，待底层次指标落库后直接挂载；
+/// 其余词条均已在对应视图渲染 `(?)`。
+#[allow(dead_code)]
+pub(crate) mod texts {
+    // ---- 4.1 核心系统与工作流 ----
+    /// 命中热力图 (Heatmap)
+    pub const HEATMAP: &str =
+        "颜色越红代表开火时准星越集中在靶心。最直接反映你定位准不准、有没有手抖的习惯。";
+    /// 灵敏度教练门禁 (Sens Lab Gating)
+    pub const SENS_GATING: &str = "数据有效性门槛。剔除了你发呆、切屏或无意义乱晃的鼠标轨迹，只保留真正交火时的有效发力数据。";
+    /// Perf 对齐 (Perf Reconciliation)
+    pub const PERF_ALIGNMENT: &str =
+        "官方分数校准。核对后台抓取的实时数据与游戏官方结算面板是否一致，确保数据没算错。";
+    /// TTK 四段式反应漏斗 (TTK 4-Stage Funnel)
+    pub const TTK_FUNNEL: &str = "一次击杀的时间流逝：1. 看到目标(反应) -> 2. 粗略拉枪 -> 3. 减速微调 -> 4. 确认开火。帮你抓出哪一步拖了后腿。";
+
+    // ---- 4.2 发力与甩枪/点射指标 ----
+    /// 亚运动 (Submovement)
+    pub const SUBMOVEMENT: &str =
+        "拉枪过程中的『发力修正次数』。一次甩枪如果包含了多次停顿和重新发力，说明肌肉记忆不自信。";
+    /// 过冲 (Overshoot) / 欠调 (Undershoot)
+    pub const OVER_UNDER: &str =
+        "甩过头了 (准星飞出目标) / 没甩到位 (准星还没碰到目标就提前刹车了)。";
+    /// 首发落点在靶 (Initial Acquisition)
+    pub const INITIAL_ACQUISITION: &str =
+        "第一手甩枪直接锁定目标的概率。反映你能不能一步到位，而不是靠后续慢慢挪。";
+    /// 急停反弹张力 (Stopping Rebound Tension)
+    pub const STOP_REBOUND: &str = "刹车回弹。拉枪到位后手腕没刹住，导致准星往回抽搐的那一下。";
+    /// 点击瞬时牵拉 (Instantaneous Flick)
+    pub const INSTANT_FLICK: &str =
+        "开枪瞬间的那一小段极限拉枪。用来评估你是真的瞄准了才开枪，还是瞎甩过去靠运气『摸奖』。";
+    /// 离散点击节拍 (Discrete Click Rhythm)
+    pub const CLICK_RHYTHM: &str = "点射时的节奏稳定性。看你是稳定规律开火，还是慌乱中一顿狂点。";
+    /// 菲茨指数 (Fitts' ID)
+    pub const FITTS_ID: &str = "综合拉枪难度。目标越小、距离越远，难度系数越大。";
+    /// 吞吐量 (Throughput)
+    pub const THROUGHPUT: &str = "手部信息处理效率。在不同难度下，你拉枪又快又准的综合得分。";
+    /// 反应时间 (Reaction Time)
+    pub const REACTION_TIME: &str =
+        "从目标出现到你鼠标开始产生位移的纯粹神经反射时间（不是到开火的时间）。";
+
+    // ---- 4.3 连续跟枪与转火指标 ----
+    /// 加加速度/抽搐度 (Jerk)
+    pub const JERK: &str = "手抖程度。发力不均匀导致的准星卡顿，轨迹像锯齿一样。";
+    /// 黏滞顿挫度 (Viscous Jerkiness)
+    pub const VISCOUS_JERK: &str =
+        "跟枪卡顿感。跟枪时像鼠标垫上有灰导致摩擦力突变一样，一卡一卡的掉速感。";
+    /// 后半程紧绷累计 (Late-stage Tension Accumulation)
+    pub const LATE_TENSION: &str = "长距离跟枪末端，手腕扭曲到极限导致的肌肉僵硬和掉速现象。";
+    /// 震颤 / 8-25Hz 震颤 (Tremor)
+    pub const TREMOR: &str = "高频手抖。准星轨迹中 8 到 25 赫兹的无意义发抖，通常是因为手太冷、精神过度紧张或鼠标垫摩擦力不均匀导致的。";
+    /// 变向追踪滞后 (Direction-Change Tracking Lag)
+    pub const DIRECTION_LAG: &str =
+        "神经枪延迟。目标突然反转方向时，你的准星重新跟上所需的反应时间。";
+    /// 转火路径效率 (Path Efficiency)
+    pub const PATH_EFFICIENCY: &str =
+        "拉枪直不直。两个目标切换时，轨迹是不是两点一线，有没有绕大弯。";
+    /// 八向极坐标 (Polar 8-way)
+    pub const POLAR_8WAY: &str =
+        "八个方向的发力习惯图。雷达图凹进去的方向，就是你拉枪最吃力、最容易失误的角度。";
+}
+
+/// 将 Rating 页张力信号 `key` 映射到 v9 定稿文案。
+pub(crate) fn tension_signal_help(key: &str) -> Option<&'static str> {
+    match key {
+        "tremor" => Some(texts::TREMOR),
+        "twitch" => Some(texts::INSTANT_FLICK),
+        "brake" => Some(texts::STOP_REBOUND),
+        "stiction" => Some(texts::VISCOUS_JERK),
+        "creep" => Some(texts::LATE_TENSION),
+        _ => None,
+    }
+}
+
+/// 在指标标题右侧渲染一个低调的 `(?)`，悬停展示定稿白话解释。
+///
+/// 注释采用 320px 最大宽度的悬浮卡片，避免长句被拉成一行。
+pub(crate) fn help_marker(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new("(?)").size(10.0).color(palette::TEXT_MUTED))
+        .on_hover_ui(|ui| {
+            ui.set_max_width(320.0);
+            ui.label(RichText::new(text).size(12.0).color(palette::TEXT_PRIMARY));
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::texts;
+
+    #[test]
+    fn glossary_texts_are_non_empty_and_chinese() {
+        let all = [
+            texts::HEATMAP,
+            texts::SENS_GATING,
+            texts::PERF_ALIGNMENT,
+            texts::TTK_FUNNEL,
+            texts::SUBMOVEMENT,
+            texts::OVER_UNDER,
+            texts::INITIAL_ACQUISITION,
+            texts::STOP_REBOUND,
+            texts::INSTANT_FLICK,
+            texts::CLICK_RHYTHM,
+            texts::FITTS_ID,
+            texts::THROUGHPUT,
+            texts::REACTION_TIME,
+            texts::JERK,
+            texts::VISCOUS_JERK,
+            texts::LATE_TENSION,
+            texts::TREMOR,
+            texts::DIRECTION_LAG,
+            texts::PATH_EFFICIENCY,
+            texts::POLAR_8WAY,
+        ];
+        for t in all {
+            assert!(!t.trim().is_empty());
+            assert!(t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+        }
+    }
+}

@@ -21,6 +21,43 @@ pub(crate) fn render_kpi_card(
     sub_text: &str,
     accent: Color32,
 ) {
+    render_kpi_card_impl(ui, title, big_value, sub_text, accent, None, None);
+}
+
+/// 带 `(?)` 白话注释的 KPI 卡（注释不会替代原有副标题，两者并存）。
+pub(crate) fn render_kpi_card_help(
+    ui: &mut egui::Ui,
+    title: &str,
+    big_value: &str,
+    sub_text: &str,
+    accent: Color32,
+    help: &str,
+) {
+    render_kpi_card_impl(ui, title, big_value, sub_text, accent, None, Some(help));
+}
+
+pub(crate) fn render_kpi_card_with_compare(
+    ui: &mut egui::Ui,
+    title: &str,
+    big_value: &str,
+    sub_text: &str,
+    accent: Color32,
+    compare_delta: Option<(&str, Color32)>,
+    help: Option<&str>,
+) {
+    render_kpi_card_impl(ui, title, big_value, sub_text, accent, compare_delta, help);
+}
+
+fn render_kpi_card_impl(
+    ui: &mut egui::Ui,
+    title: &str,
+    big_value: &str,
+    sub_text: &str,
+    accent: Color32,
+    compare_delta: Option<(&str, Color32)>,
+    help: Option<&str>,
+) {
+    let min_h = if compare_delta.is_some() { 94.0 } else { 78.0 };
     egui::Frame::none()
         .fill(palette::BG_CARD)
         .stroke(Stroke::new(1.0, palette::BORDER))
@@ -28,7 +65,7 @@ pub(crate) fn render_kpi_card(
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(78.0);
+            ui.set_min_height(min_h);
             ui.horizontal(|ui| {
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 3.0, accent);
@@ -37,6 +74,9 @@ pub(crate) fn render_kpi_card(
                         .size(11.5)
                         .color(palette::TEXT_SECONDARY),
                 );
+                if let Some(text) = help {
+                    crate::gui::glossary::help_marker(ui, text);
+                }
             });
             ui.add_space(4.0);
             ui.label(
@@ -51,6 +91,15 @@ pub(crate) fn render_kpi_card(
                     .size(10.5)
                     .color(palette::TEXT_MUTED),
             );
+            if let Some((delta_txt, delta_col)) = compare_delta {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(delta_txt)
+                        .size(10.5)
+                        .strong()
+                        .color(delta_col),
+                );
+            }
         });
 }
 
@@ -71,16 +120,13 @@ pub(crate) fn render_segmented_pill_bar<T: Copy + PartialEq>(
                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 for &(opt, label) in options {
                     let active = *value == opt;
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(11.5)
-                            .strong()
-                            .color(if active {
-                                palette::TEXT_DARK
-                            } else {
-                                palette::TEXT_SECONDARY
-                            }),
-                    )
+                    let btn = egui::Button::new(RichText::new(label).size(11.5).strong().color(
+                        if active {
+                            palette::TEXT_DARK
+                        } else {
+                            palette::TEXT_SECONDARY
+                        },
+                    ))
                     .fill(if active {
                         palette::TEXT_PRIMARY
                     } else {
@@ -124,11 +170,7 @@ pub(crate) fn draw_mini_line_chart(
                 );
                 if let Some(&last_v) = values.last() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        render_mini_pill(
-                            ui,
-                            &format!("最新: {:.1}{}", last_v, unit),
-                            color,
-                        );
+                        render_mini_pill(ui, &format!("最新: {:.1}{}", last_v, unit), color);
                     });
                 }
             });
@@ -216,7 +258,11 @@ pub(crate) fn draw_mini_line_chart(
                 painter.circle_filled(
                     p,
                     if is_hi { 5.0 } else { 3.5 },
-                    if is_hi { palette::GOLD } else { palette::TEXT_PRIMARY },
+                    if is_hi {
+                        palette::GOLD
+                    } else {
+                        palette::TEXT_PRIMARY
+                    },
                 );
                 painter.circle_stroke(
                     p,
@@ -260,7 +306,10 @@ pub(crate) fn draw_cartesian_grid(
     for i in 0..=4 {
         let f = i as f32 / 4.0;
         let y = plot.max.y - f * plot.height();
-        painter.line_segment([Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)], grid_stroke);
+        painter.line_segment(
+            [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
+            grid_stroke,
+        );
         let yv = y_min + f * (y_max - y_min);
         painter.text(
             Pos2::new(plot.min.x - 5.0, y),
@@ -275,7 +324,10 @@ pub(crate) fn draw_cartesian_grid(
         );
 
         let x = plot.min.x + f * plot.width();
-        painter.line_segment([Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)], grid_stroke);
+        painter.line_segment(
+            [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
+            grid_stroke,
+        );
         let xv = x_min + f * (x_max - x_min);
         painter.text(
             Pos2::new(x, plot.max.y + 4.0),
@@ -287,11 +339,17 @@ pub(crate) fn draw_cartesian_grid(
     }
 
     painter.line_segment(
-        [Pos2::new(plot.min.x, plot.max.y), Pos2::new(plot.max.x, plot.max.y)],
+        [
+            Pos2::new(plot.min.x, plot.max.y),
+            Pos2::new(plot.max.x, plot.max.y),
+        ],
         axis_stroke,
     );
     painter.line_segment(
-        [Pos2::new(plot.min.x, plot.min.y), Pos2::new(plot.min.x, plot.max.y)],
+        [
+            Pos2::new(plot.min.x, plot.min.y),
+            Pos2::new(plot.min.x, plot.max.y),
+        ],
         axis_stroke,
     );
 
@@ -336,7 +394,12 @@ pub(crate) fn draw_annular_sector(
 
     for i in 0..steps {
         painter.add(Shape::convex_polygon(
-            vec![inner_pts[i], outer_pts[i], outer_pts[i + 1], inner_pts[i + 1]],
+            vec![
+                inner_pts[i],
+                outer_pts[i],
+                outer_pts[i + 1],
+                inner_pts[i + 1],
+            ],
             fill,
             Stroke::NONE,
         ));
@@ -402,11 +465,17 @@ pub(crate) fn draw_dashed_ellipse(
 
 pub(crate) fn draw_cross_marker(painter: &egui::Painter, center: Pos2, half: f32, stroke: Stroke) {
     painter.line_segment(
-        [Pos2::new(center.x - half, center.y), Pos2::new(center.x + half, center.y)],
+        [
+            Pos2::new(center.x - half, center.y),
+            Pos2::new(center.x + half, center.y),
+        ],
         stroke,
     );
     painter.line_segment(
-        [Pos2::new(center.x, center.y - half), Pos2::new(center.x, center.y + half)],
+        [
+            Pos2::new(center.x, center.y - half),
+            Pos2::new(center.x, center.y + half),
+        ],
         stroke,
     );
 }
@@ -451,6 +520,25 @@ pub(crate) fn render_section_card(
     title: &str,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
+    render_section_card_impl(ui, title, None, add_contents);
+}
+
+/// 带 `(?)` 白话注释的区块卡片。
+pub(crate) fn render_section_card_help(
+    ui: &mut egui::Ui,
+    title: &str,
+    help: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    render_section_card_impl(ui, title, Some(help), add_contents);
+}
+
+fn render_section_card_impl(
+    ui: &mut egui::Ui,
+    title: &str,
+    help: Option<&str>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
     egui::Frame::none()
         .fill(palette::BG_CARD)
         .stroke(Stroke::new(1.0, palette::BORDER))
@@ -458,12 +546,17 @@ pub(crate) fn render_section_card(
         .inner_margin(Margin::symmetric(16.0, 14.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(title)
-                    .size(14.0)
-                    .strong()
-                    .color(palette::TEXT_PRIMARY),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(title)
+                        .size(14.0)
+                        .strong()
+                        .color(palette::TEXT_PRIMARY),
+                );
+                if let Some(text) = help {
+                    crate::gui::glossary::help_marker(ui, text);
+                }
+            });
             ui.add_space(8.0);
             add_contents(ui);
         });
@@ -473,6 +566,36 @@ pub(crate) fn render_section_card(
 pub(crate) fn render_section_card_with_badge(
     ui: &mut egui::Ui,
     title: &str,
+    badge_text: &str,
+    badge_color: Color32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    render_section_card_with_badge_impl(ui, title, None, badge_text, badge_color, add_contents);
+}
+
+/// 带 `(?)` 白话注释 + 右上角数值胶囊的区块卡片。
+pub(crate) fn render_section_card_with_badge_help(
+    ui: &mut egui::Ui,
+    title: &str,
+    help: &str,
+    badge_text: &str,
+    badge_color: Color32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    render_section_card_with_badge_impl(
+        ui,
+        title,
+        Some(help),
+        badge_text,
+        badge_color,
+        add_contents,
+    );
+}
+
+fn render_section_card_with_badge_impl(
+    ui: &mut egui::Ui,
+    title: &str,
+    help: Option<&str>,
     badge_text: &str,
     badge_color: Color32,
     add_contents: impl FnOnce(&mut egui::Ui),
@@ -491,6 +614,9 @@ pub(crate) fn render_section_card_with_badge(
                         .strong()
                         .color(palette::TEXT_PRIMARY),
                 );
+                if let Some(text) = help {
+                    crate::gui::glossary::help_marker(ui, text);
+                }
                 if !badge_text.is_empty() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         egui::Frame::none()
@@ -519,7 +645,10 @@ pub(crate) fn render_mini_pill(ui: &mut egui::Ui, text: &str, color: Color32) ->
     let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 22);
     egui::Frame::none()
         .fill(bg)
-        .stroke(Stroke::new(0.9, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95)))
+        .stroke(Stroke::new(
+            0.9,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95),
+        ))
         .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(7.0, 2.0))
         .show(ui, |ui| {
@@ -536,12 +665,17 @@ pub(crate) fn render_legend_dot(ui: &mut egui::Ui, color: Color32, text: &str) {
         ui.spacing_mut().item_spacing.x = 4.0;
         let (r, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
         ui.painter().circle_filled(r.center(), 4.0, color);
-        ui.label(RichText::new(text).size(11.0).color(palette::TEXT_SECONDARY));
+        ui.label(
+            RichText::new(text)
+                .size(11.0)
+                .color(palette::TEXT_SECONDARY),
+        );
     });
 }
 
 pub(crate) fn render_shot_tooltip(ui: &mut egui::Ui, shot: &ShotEventRecord, lang: UiLang) {
-    let total_ms = shot.ttfm_ms + shot.primary_flick_ms + shot.micro_corr_ms + shot.trigger_delay_ms;
+    let total_ms =
+        shot.ttfm_ms + shot.primary_flick_ms + shot.micro_corr_ms + shot.trigger_delay_ms;
     ui.label(
         RichText::new(format!(
             "Shot #{}  •  {:.2}s  •  {}",
@@ -702,11 +836,7 @@ pub(crate) fn render_backfill_warning_banner(ui: &mut egui::Ui, title: &str, des
                     .color(palette::AMBER),
             );
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(desc)
-                    .size(11.8)
-                    .color(palette::TEXT_PRIMARY),
-            );
+            ui.label(RichText::new(desc).size(11.8).color(palette::TEXT_PRIMARY));
         });
 }
 
@@ -742,7 +872,12 @@ pub(crate) fn parse_pull_direction_vec(dir: &str) -> Option<(f32, f32)> {
     }
 }
 
-pub(crate) fn describe_offset_quadrant(u: f32, v: f32, threshold: f32, lang: UiLang) -> &'static str {
+pub(crate) fn describe_offset_quadrant(
+    u: f32,
+    v: f32,
+    threshold: f32,
+    lang: UiLang,
+) -> &'static str {
     if u.abs() < threshold && v.abs() < threshold {
         return tr(lang, "居中稳定", "Centered");
     }
@@ -757,7 +892,9 @@ pub(crate) fn describe_offset_quadrant(u: f32, v: f32, threshold: f32, lang: UiL
 pub(crate) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let lerp_u8 = |c0: u8, c1: u8| -> u8 {
-        (c0 as f32 + (c1 as f32 - c0 as f32) * t).round().clamp(0.0, 255.0) as u8
+        (c0 as f32 + (c1 as f32 - c0 as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
     };
     Color32::from_rgba_unmultiplied(
         lerp_u8(a.r(), b.r()),
@@ -819,7 +956,11 @@ pub(crate) fn draw_tracking_analysis_section(
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 28.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(bar_rect, Rounding::same(6.0), palette::BG_ROOT);
-    painter.rect_stroke(bar_rect, Rounding::same(6.0), Stroke::new(1.0, palette::BORDER));
+    painter.rect_stroke(
+        bar_rect,
+        Rounding::same(6.0),
+        Stroke::new(1.0, palette::BORDER),
+    );
 
     let map_gain = |g: f32| -> f32 {
         let t = ((g - 0.5) / 1.0).clamp(0.0, 1.0);
@@ -844,7 +985,10 @@ pub(crate) fn draw_tracking_analysis_section(
     // 1.0 理想参考线
     let x_ideal = map_gain(1.0);
     painter.line_segment(
-        [Pos2::new(x_ideal, bar_rect.min.y), Pos2::new(x_ideal, bar_rect.max.y)],
+        [
+            Pos2::new(x_ideal, bar_rect.min.y),
+            Pos2::new(x_ideal, bar_rect.max.y),
+        ],
         Stroke::new(1.5, palette::GREEN),
     );
 
@@ -872,21 +1016,33 @@ pub(crate) fn draw_tracking_analysis_section(
             &mut cols[0],
             tr(lang, "折返反应延迟", "Reversal Latency"),
             &format!("{:.1} ms", tr_data.reversal_reaction_latency_ms_avg),
-            tr(lang, "目标变向后的平均反应时间", "Avg delay after target direction change"),
+            tr(
+                lang,
+                "目标变向后的平均反应时间",
+                "Avg delay after target direction change",
+            ),
             palette::AMBER,
         );
         render_kpi_card(
             &mut cols[1],
             tr(lang, "稳态跟靶 RMSE", "Steady-State RMSE"),
             &format!("{:.3}°", tr_data.steady_state_rmse_deg),
-            tr(lang, "匀速段均方根误差角", "Angular RMS error during steady tracking"),
+            tr(
+                lang,
+                "匀速段均方根误差角",
+                "Angular RMS error during steady tracking",
+            ),
             palette::CYAN,
         );
         render_kpi_card(
             &mut cols[2],
             tr(lang, "靶上保持率 (Time on Target)", "Time on Target"),
             &format!("{:.1}%", tr_data.time_on_target_pct),
-            tr(lang, "准星停留在靶面内的时间占比", "Share of frames inside target radius"),
+            tr(
+                lang,
+                "准星停留在靶面内的时间占比",
+                "Share of frames inside target radius",
+            ),
             palette::GREEN,
         );
     });
@@ -905,7 +1061,11 @@ pub(crate) fn render_tracking_view_switch(
         (
             Color32::from_rgb(32, 26, 16),
             palette::AMBER,
-            tr(lang, "已强制显示点击口径（诊断用）", "Forced Click View (Diagnostics)"),
+            tr(
+                lang,
+                "已强制显示点击口径（诊断用）",
+                "Forced Click View (Diagnostics)",
+            ),
             if lang == UiLang::Zh {
                 format!(
                     "本局为光束武器逐 tick 会话（{} 条事件），下方反应漏斗 / 拉枪动力学 / 点击牵拉均由光束 tick 伪造，不具备物理意义；请优先查看平滑度与震颤指标。",
@@ -1069,14 +1229,22 @@ pub(crate) fn draw_smoothness_summary(
             &mut cols[0],
             tr(lang, "对数无量纲急动度 (LDLJ)", "Smoothness (LDLJ)"),
             &format!("{:.3}", sm.log_dimensionless_jerk_avg),
-            tr(lang, "数值越接近 0 表示轨迹越平滑流畅", "Closer to 0 indicates smoother motion"),
+            tr(
+                lang,
+                "数值越接近 0 表示轨迹越平滑流畅",
+                "Closer to 0 indicates smoother motion",
+            ),
             palette::CYAN,
         );
         render_kpi_card(
             &mut cols[1],
             tr(lang, "稳态速度变异系数 (Velocity CV)", "Velocity CV"),
             &format!("{:.3}", sm.velocity_cv_steady),
-            tr(lang, "越低表示匀速段速度控制越稳定", "Lower means steadier velocity control"),
+            tr(
+                lang,
+                "越低表示匀速段速度控制越稳定",
+                "Lower means steadier velocity control",
+            ),
             palette::TEAL,
         );
         render_kpi_card(
@@ -1084,7 +1252,11 @@ pub(crate) fn draw_smoothness_summary(
             tr(lang, "8-25Hz 高频生理震颤功率比", "8-25Hz Tremor Ratio"),
             &format!("{:.3}", sm.high_freq_tremor_8_25hz_power_ratio),
             if tremor_alert {
-                tr(lang, "⚠ 超过 0.18 预警阈值！建议检查握鼠张力或垫面摩擦", "⚠ Above 0.18 threshold! Check grip tension")
+                tr(
+                    lang,
+                    "⚠ 超过 0.18 预警阈值！建议检查握鼠张力或垫面摩擦",
+                    "⚠ Above 0.18 threshold! Check grip tension",
+                )
             } else {
                 tr(lang, "处于正常范围 (≤ 0.18)", "Normal range (≤ 0.18)")
             },

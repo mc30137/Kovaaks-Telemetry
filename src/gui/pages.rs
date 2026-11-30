@@ -26,7 +26,7 @@ use crate::gui::i18n::{tr, UiLang};
 use crate::gui::local_insights::{
     compute_local_session_insights, FocusYAxisHint, HandTensionInsight, LocalSessionInsights,
 };
-use crate::gui::settings::find_grip_preset;
+use crate::gui::settings::{find_grip_preset, AppUiMode};
 use crate::gui::theme::palette;
 use crate::gui::widgets::{
     draw_dashed_line, render_mini_pill, render_section_card, render_section_card_with_badge,
@@ -521,6 +521,7 @@ pub(crate) fn render_overview_page(
     pending_export_count: usize,
     ov_state: &mut OverviewUiState,
     html_feedback: &mut Option<(bool, String, Option<PathBuf>)>,
+    ui_mode: AppUiMode,
 ) -> PageNavActions {
     let mut actions = PageNavActions::default();
     let valid_sessions: Vec<&SessionSummaryEntry> = sessions
@@ -1424,15 +1425,17 @@ pub(crate) fn render_overview_page(
                         });
                     };
 
-                    if ui.available_width() >= 840.0 {
-                        ui.columns(2, |cols| {
-                            draw_bottom_left(&mut cols[0], ov_state);
-                            draw_bottom_right(&mut cols[1], ov_state);
-                        });
-                    } else {
-                        draw_bottom_left(ui, ov_state);
-                        ui.add_space(10.0);
-                        draw_bottom_right(ui, ov_state);
+                    if ui_mode == AppUiMode::Professional {
+                        if ui.available_width() >= 840.0 {
+                            ui.columns(2, |cols| {
+                                draw_bottom_left(&mut cols[0], ov_state);
+                                draw_bottom_right(&mut cols[1], ov_state);
+                            });
+                        } else {
+                            draw_bottom_left(ui, ov_state);
+                            ui.add_space(10.0);
+                            draw_bottom_right(ui, ov_state);
+                        }
                     }
                 });
         });
@@ -2786,12 +2789,16 @@ fn draw_hand_tension_card(ui: &mut egui::Ui, tension: &HandTensionInsight, lang:
                         _ => palette::RED,
                     };
                     ui.horizontal(|ui| {
+                        let help = crate::gui::glossary::tension_signal_help(sig.key);
                         ui.label(
                             RichText::new(sig.name)
                                 .size(11.5)
                                 .color(palette::TEXT_PRIMARY),
                         )
-                        .on_hover_text(&sig.detail);
+                        .on_hover_text(help.unwrap_or(sig.detail.as_str()));
+                        if let Some(text) = help {
+                            crate::gui::glossary::help_marker(ui, text);
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             render_mini_pill(
                                 ui,
@@ -3218,6 +3225,7 @@ mod tests {
                     0,
                     st,
                     fb,
+                    AppUiMode::Professional,
                 );
             });
             let mut heights: Vec<f32> = Vec::new();
@@ -3322,6 +3330,7 @@ mod tests {
                                 0,
                                 state_ref,
                                 fb_ref,
+                                AppUiMode::Professional,
                             );
                             assert!(!acts.go_history && !acts.daily_goal_changed);
                         });
@@ -3377,6 +3386,7 @@ mod tests {
                             0,
                             state_ref,
                             fb_ref,
+                            AppUiMode::Professional,
                         );
                     });
                 }
