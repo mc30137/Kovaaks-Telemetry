@@ -53,6 +53,31 @@ pub fn analyze_smoothness(
         0.0
     };
 
+    // 2b. 整局准心平均移动速度与最高速度（°/s）：
+    //     n >= 5 时峰值仅在 5 点 Savitzky-Golay 完全覆盖的内部帧 [2..n-2] 上取值，抑制首尾单边差分伪尖峰。
+    let valid_speeds: Vec<f64> = kin
+        .angular_speed_deg_s
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .collect();
+    let avg_angular_velocity_deg_s = if !valid_speeds.is_empty() {
+        (valid_speeds.iter().sum::<f64>() / valid_speeds.len() as f64) as f32
+    } else {
+        0.0
+    };
+    let peak_slice = if kin.angular_speed_deg_s.len() >= 5 {
+        &kin.angular_speed_deg_s[2..(kin.angular_speed_deg_s.len() - 2)]
+    } else {
+        &kin.angular_speed_deg_s[..]
+    };
+    let max_angular_velocity_deg_s = peak_slice
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .fold(0.0_f64, f64::max)
+        .max(avg_angular_velocity_deg_s as f64) as f32;
+
     // 3. 8~25 Hz 震颤功率比 R_tremor（基于平滑角速度序列）
     let high_freq_tremor_8_25hz_power_ratio =
         compute_tremor_power_ratio(&kin.angular_speed_deg_s, kin.sampling_rate_hz);
@@ -146,6 +171,8 @@ pub fn analyze_smoothness(
             click_tension_induced_misses_count: tension_misses,
             dominant_pull_direction,
         },
+        avg_angular_velocity_deg_s,
+        max_angular_velocity_deg_s,
     };
 
     (result, per_shot_drifts)

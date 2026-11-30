@@ -327,6 +327,12 @@ pub struct SmoothnessAndMechanics {
     pub velocity_cv_steady: f32,
     pub high_freq_tremor_8_25hz_power_ratio: f32,
     pub click_disturbance: ClickDisturbance,
+    /// 整局准心平均移动角速度（°/s，基于 500Hz 5 点 Savitzky-Golay 平滑标量角速度序列；旧 JSON 缺省为 0.0）
+    #[serde(default)]
+    pub avg_angular_velocity_deg_s: f32,
+    /// 整局准心最高移动角速度（°/s，基于 500Hz 5 点 Savitzky-Golay 平滑标量角速度峰值；旧 JSON 缺省为 0.0）
+    #[serde(default)]
+    pub max_angular_velocity_deg_s: f32,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

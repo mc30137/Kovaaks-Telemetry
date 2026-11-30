@@ -3,7 +3,7 @@
 > **Agent 首要路由守则（按需检索，禁止盲目通读）**：
 > 1. 本文件是新窗口定位入口。请根据当前任务类型，**按需选择**下方对应文件或章节读取，**严禁把所有文档或源码全读一遍**。
 > 2. 凡标注 `[⚠️大文件: 禁通读]` 的源码（>500 行），**必须先用 `grep` / 符号搜索定位函数或结构体行号，再按行号切片读取（每次 80–150 行）**。
-> 3. 本文件的行数为 `main @ 5eef72d` 实测值；合入新任务包后若某文件膨胀 >200 行，顺手更新对应行。
+> 3. 本文件的行数为 `v1.2.2`（基于 `main @ 29f2730` 增量更新）总行数实测值（`wc -l` 口径）；合入新任务包后若某文件膨胀 >200 行，顺手更新对应行。
 
 ---
 
@@ -24,45 +24,47 @@
 ## 二、五层架构源码地图与大文件检索指南
 
 ### Layer 0 —— 跨模块冻结契约与入口
-- `src/types.rs` (580 行) `[先查 struct 名]`：`BotSnapshot`、`WorldFrameSnapshot`、`OfficialPerfSummary`、`AiCoachSessionReport`、`SessionReplayData`。**铁律：新增字段必加 `#[serde(default)]`**。
-- `src/main.rs` (1,552 行) `[⚠️大文件: 禁通读]`：守护进程主循环、`CompletedRoundFrames`、`select_round_index_for_perf`（时间窗配对）、`trim_frames_to_actual_round`（赛前/尾帧裁剪）、`save_session_report_json`。
-- `src/replay_recorder.rs` (1,021 行) `[⚠️大文件: 禁通读]`：导出期 125Hz 确定性抽取、`UidAllocator`、零阶保持增量 `moved_deltas`、`build_replay_json_with_target_duration`。
-- `src/lib.rs`：crate 根，模块导出。
+- `src/types.rs` (603 行) `[先查 struct 名]`：`BotSnapshot`、`WorldFrameSnapshot`、`OfficialPerfSummary`、`AiCoachSessionReport`、`SessionReplayData`、`ReplayMapBox`。**铁律：新增字段必加 `#[serde(default)]`**。
+- `src/main.rs` (1560 行) `[⚠️大文件: 禁通读]`：守护进程主循环、`CompletedRoundFrames`、`select_round_index_for_perf`（时间窗配对）、`trim_frames_to_actual_round`（赛前/尾帧裁剪）、`save_session_report_json`。
+- `src/replay_recorder.rs` (1077 行) `[⚠️大文件: 禁通读]`：导出期 125Hz 确定性抽取、`UidAllocator`、零阶保持增量 `moved_deltas`、`build_replay_json_with_target_duration`。
+- `src/lib.rs` (11 行)：crate 根，模块导出。
 
 ### Layer 1 —— UE4.26 进程挂载与只读反射（`src/process/` + `src/bin/`）
 - `src/process/attach.rs` (163 行)：`OpenProcess(PROCESS_VM_READ)` 与 `ReadProcessMemory` 封装。
-- `src/process/scanner.rs` (253 行)：`.text` 段 AOB 扫描（`GWorld` / `GNames` / `GUObjectArray`）。
+- `src/process/scanner.rs` (267 行)：`.text` 段 AOB 扫描（`GWorld` / `GNames` / `GUObjectArray`）及离线 PE 边界保护。
 - `src/process/ue4_reflection.rs` (516 行)：`FNamePool` 解码、`UStruct` 属性链遍历与 `offsets_cache.json`。
 - `src/bin/dump_inspector.rs` (319 行)：命令行实机内存诊断（`--once` 500Hz 基准、`--dump-sdk`）。
 
 ### Layer 2 —— 500Hz 内存采样、RawInput 与官方 `.perf` 对账（`src/collector/`）
-- `src/collector/memory_sampler.rs` (1,565 行) `[⚠️禁通读]`：500Hz 采样、`resolve_bot_collider_geometry`（Sphere/Capsule/Box 识别）、50ms 开局快扫。
-- `src/collector/perf_watcher.rs` (1,487 行) `[⚠️禁通读]`：`.perf` 与 `Stats.csv` 解析、`parse_hms_to_sec_of_day`（实际墙钟 vs 场景预算）。
-- `src/collector/sensitivity.rs` (759 行)：KovaaK's 灵敏度只读解析与 21 款游戏 `SensScale` 换算。
+- `src/collector/memory_sampler.rs` (1565 行) `[⚠️禁通读]`：500Hz 采样、`resolve_bot_collider_geometry`（Sphere/Capsule/Box 识别）、50ms 开局快扫。
+- `src/collector/perf_watcher.rs` (1487 行) `[⚠️禁通读]`：`.perf` 与 `Stats.csv` 解析、`parse_hms_to_sec_of_day`（实际墙钟 vs 场景预算）。
+- `src/collector/sce_map_loader.rs` (327 行)：`.sce` `[Map Data]` brush AABB 解析（3D 回放靶室背景几何）。
+- `src/collector/sensitivity.rs` (1048 行) `[⚠️禁通读]`：KovaaK's 灵敏度只读解析与 21 款游戏 `SensScale` 换算。
 - `src/collector/raw_input.rs` (192 行) / `ring_buffer.rs` (61 行)：1000Hz 鼠标增量消息泵与 60,000 帧环形缓冲。
 
 ### Layer 3 & 4 —— 3D 靶面投影、6 维解算与报告导出（`src/math/` + `src/analytics/` + `src/exporter/`）
 - `src/math/projection_3d.rs` (527 行)：视射线到局部正交靶面 `(u,v)` 投影、`compute_shape_normalized_radius`。
 - `src/math/kinematics.rs` (328 行) / `submovement.rs` (237 行)：Savitzky-Golay 求导、LDLJ、8–25Hz FFT 震颤、Meyer 子运动拆解。
-- `src/analytics/`：`tracking_analyzer.rs` (447)、`heatmap.rs` (277)、`reaction_analyzer.rs` (258)、`flick_analyzer.rs` (226)、`switching_analyzer.rs` (189)、`smoothness_analyzer.rs` (152)。
-- `src/exporter/ai_coach_schema.rs` (1,538 行) `[⚠️禁通读]`：`analyze_session` 总入口、`detect_beam_tracking_session`（双签名光束判定）、开局盲窗基线补偿、`infer_primary_geometry_from_frames`。
+- `src/analytics/`：`tracking_analyzer.rs` (447)、`heatmap.rs` (277)、`reaction_analyzer.rs` (258)、`flick_analyzer.rs` (226)、`switching_analyzer.rs` (189)、`smoothness_analyzer.rs` (179)。
+- `src/exporter/ai_coach_schema.rs` (1591 行) `[⚠️禁通读]`：`analyze_session` 总入口、`detect_beam_tracking_session`（双签名光束判定）、开局盲窗基线补偿、`infer_primary_geometry_from_frames`。
 
 ### Layer 5 —— `eframe`/`egui` 桌面客户端（`src/gui/`）
-- `src/gui/app.rs` (5,565 行) `[🚨超大文件: 严禁通读]`：主窗口壳层、导航栏、History 侧栏、`render_global_kpi_ribbon`、`render_settings_page`。检索词：`KovaaksCoachApp`、`apply_page_nav_actions`。
-- `src/gui/pages.rs` (3,386 行) `[🚨严禁通读]`：`render_overview_page`（Bento 仪表盘、`bento_card` 定高契约、UTC 训练日历）、`render_rating_page`（应用内六维评分）。
-- `src/gui/sens_lab.rs` (3,125 行) `[🚨严禁通读]`：SensLab 页面、`cluster_runs_into_buckets`、二次回归、`build_objective_ai_sensitivity_packet`。
-- `src/gui/coach_export.rs` (3,004 行) `[🚨严禁通读]`：AI 教练模态弹窗、一键导出、`coach_state.json` 徽章同步。
-- `src/gui/data.rs` (2,368 行) `[⚠️禁通读]`：会话加载缓存、`aggregate_same_scenario_reports`、光束两层判定、旧存档自愈（`resolve_report_collider_kind` / `trim_legacy_replay_pre_roll`）。
-- `src/gui/tabs/`（History 页 8 个 Tab）：
-  - `heatmap.rs` (1,722) `[⚠️禁通读]` + `src/gui/aimlabs_heatmap.rs` (1,020) `[⚠️禁通读]`：经典五环热力图 + Aimlabs 珠光 3D 靶面（P98/P95 稳健归一化）。
-  - `polar8way.rs` (1,342) `[⚠️禁通读]`、`progression.rs` (746)、`timeline.rs` (696)、`reaction_fitts.rs` (656)、`mechanics.rs` (521)。
-  - `src/gui/coach_panel.rs` (938)：Tab 7 应用内 AI 简报面板。
-  - `src/gui/replay_panel.rs` (1,502) `[⚠️禁通读]` + `replay_math.rs` (638)：Tab 8 2D/3D 双模回放。
-- 其他 GUI 模块：`local_insights.rs` (1,387) `[⚠️禁通读]`、`widgets.rs` (1,151)、`updater.rs` (1,086)、`settings.rs` (1,027，`AppSettings` 与 `scaffold_ai_coach_workspace`)、`html_report.rs` (576)、`theme.rs` (126)、`i18n.rs` (20，`tr(lang, 中文, English)` 中文在前)。
+- `src/gui/app.rs` (6449 行) `[🚨超大文件: 严禁通读]`：主窗口壳层、导航栏、History 侧栏、`render_session_comparison_bar`、`render_global_kpi_ribbon`（7 卡 KPI 含准心移速与对局对比差值）、`render_head_to_head_comparison_panel`、`render_settings_page`。检索词：`KovaaksCoachApp`、`render_global_kpi_ribbon`。
+- `src/gui/pages.rs` (3386 行) `[🚨严禁通读]`：`render_overview_page`（Bento 仪表盘、`bento_card` 定高契约、UTC 训练日历）、`render_rating_page`（应用内六维评分）。
+- `src/gui/sens_lab.rs` (3125 行) `[🚨严禁通读]`：SensLab 页面、`cluster_runs_into_buckets`、二次回归、`build_objective_ai_sensitivity_packet`。
+- `src/gui/coach_export.rs` (3004 行) `[🚨严禁通读]`：AI 教练模态弹窗、一键导出、`coach_state.json` 徽章同步。
+- `src/gui/data.rs` (2675 行) `[⚠️禁通读]`：会话加载缓存、`aggregate_same_scenario_reports`、`resolve_crosshair_angular_speed_deg_s`（三层准心移速解析）、`find_same_scenario_pb_entry`（同项目 PB 定位）、光束两层判定、旧存档自愈。
+- `src/gui/tabs/`（History 页 8 个 Tab，顺序：`热力图 & 空间` → `八方向雷达` → `反应 & 动力学` → `平滑 & 疲劳` → `逐发时序` → `历史进化` → `回放` → `AI 教练`）：
+  - `heatmap.rs` (1722) `[⚠️禁通读]` + `src/gui/aimlabs_heatmap.rs` (1020) `[⚠️禁通读]`：经典五环热力图 + Aimlabs 珠光 3D 靶面（P98/P95 稳健归一化）。
+  - `polar8way.rs` (1342) `[⚠️禁通读]`、`progression.rs` (746)、`timeline.rs` (696)、`reaction_fitts.rs` (656)、`mechanics.rs` (521)。
+  - `src/gui/replay_panel.rs` (2525) `[⚠️禁通读]` + `replay_math.rs` (929)：Tab 7 2D/3D 回放（位于 AI 教练左侧）。
+  - `src/gui/coach_panel.rs` (1393) `[⚠️禁通读]`：Tab 8 应用内 AI 简报面板。
+- 其他 GUI 模块：`local_insights.rs` (1388) `[⚠️禁通读]`、`widgets.rs` (1172)、`updater.rs` (1086)、`settings.rs` (1049，`AppSettings` 与 `scaffold_ai_coach_workspace`)、`html_report.rs` (576)、`theme.rs` (126)、`i18n.rs` (20，`tr(lang, 中文, English)` 中文在前)。
 
-### AI Coach Python 模板与工具链（`assets/ai_coach_template/` → 同步至 `output/ai coach/`）
-- `ac_brief.py` (2,662 行) `[🚨超大文件: 严禁通读]`：全源运动学简报生成器（`--new` / `--exported` / `--sync-memory` / `--sens-audit` / `--mark-analyzed`）。**修改后必须同步两处**。
-- `kinematics.py` (1,205) `[⚠️禁通读]`、`recorder.py` (1,137，含 `MemorySyncScheduler`)、`perf_parser.py` (617)、`sources.py` (592)、`sce_parser.py` (281)。
+### AI Coach Python 模板与 MCP 服务（`assets/ai_coach_template/` → 同步至 `output/ai coach/`）
+- `ac_brief.py` (2778 行) `[🚨超大文件: 严禁通读]`：全源运动学简报生成器（`--new` / `--exported` / `--sync-memory` / `--sens-audit` / `--mark-analyzed`）。**修改后必须同步两处**。
+- `kinematics.py` (1205) `[⚠️禁通读]`、`recorder.py` (1137，含 `MemorySyncScheduler`)、`perf_parser.py` (617)、`sources.py` (592)、`sce_parser.py` (281)。
+- `kovaaks_mcp_server.py` (576 行)：stdio MCP 服务（`read_telemetry_data` / `read_project_source`，路径限制在项目根目录内）。
 
 ---
 

@@ -1297,6 +1297,7 @@ mod tests {
                     click_tension_induced_misses_count: 3,
                     dominant_pull_direction: "SE".to_string(),
                 },
+                ..Default::default()
             },
             target_switching: TargetSwitching {
                 avg_path_efficiency_ratio: 0.89,

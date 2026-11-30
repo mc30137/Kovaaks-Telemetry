@@ -98,18 +98,26 @@ pub fn scan_pe_file_globals(exe_path: &std::path::Path) -> Result<GlobalAddresse
         return Err("Invalid PE file".to_string());
     }
     let e_lfanew = u32::from_le_bytes(file_bytes[0x3C..0x40].try_into().unwrap()) as usize;
+    if e_lfanew.saturating_add(24) > file_bytes.len() {
+        return Err("Invalid PE header offset (e_lfanew out of bounds)".to_string());
+    }
     let num_sections =
         u16::from_le_bytes(file_bytes[e_lfanew + 6..e_lfanew + 8].try_into().unwrap()) as usize;
     let size_of_opt_header =
         u16::from_le_bytes(file_bytes[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
-    let sec_table_off = e_lfanew + 24 + size_of_opt_header;
+    let sec_table_off = e_lfanew
+        .saturating_add(24)
+        .saturating_add(size_of_opt_header);
 
     let mut text_rva = 0x1000usize;
     let mut text_raw_ptr = 0x400usize;
     let mut text_raw_size = 0usize;
 
     for i in 0..num_sections {
-        let off = sec_table_off + i * 40;
+        let off = sec_table_off.saturating_add(i.saturating_mul(40));
+        if off.saturating_add(40) > file_bytes.len() {
+            return Err("Invalid PE section table (truncated file)".to_string());
+        }
         if &file_bytes[off..off + 5] == b".text" {
             text_rva = u32::from_le_bytes(file_bytes[off + 12..off + 16].try_into().unwrap()) as usize;
             text_raw_size =
@@ -120,7 +128,13 @@ pub fn scan_pe_file_globals(exe_path: &std::path::Path) -> Result<GlobalAddresse
         }
     }
 
-    let text_buf = &file_bytes[text_raw_ptr..(text_raw_ptr + text_raw_size).min(file_bytes.len())];
+    if text_raw_ptr >= file_bytes.len() || text_raw_size == 0 {
+        return Err("Invalid PE .text section bounds".to_string());
+    }
+    let text_end = text_raw_ptr
+        .saturating_add(text_raw_size)
+        .min(file_bytes.len());
+    let text_buf = &file_bytes[text_raw_ptr..text_end];
 
     let gnames_rva = scan_rip_relative(
         text_buf,

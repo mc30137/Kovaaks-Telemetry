@@ -21,6 +21,18 @@ pub(crate) fn render_kpi_card(
     sub_text: &str,
     accent: Color32,
 ) {
+    render_kpi_card_with_compare(ui, title, big_value, sub_text, accent, None);
+}
+
+pub(crate) fn render_kpi_card_with_compare(
+    ui: &mut egui::Ui,
+    title: &str,
+    big_value: &str,
+    sub_text: &str,
+    accent: Color32,
+    compare_delta: Option<(&str, Color32)>,
+) {
+    let min_h = if compare_delta.is_some() { 94.0 } else { 78.0 };
     egui::Frame::none()
         .fill(palette::BG_CARD)
         .stroke(Stroke::new(1.0, palette::BORDER))
@@ -28,7 +40,7 @@ pub(crate) fn render_kpi_card(
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(78.0);
+            ui.set_min_height(min_h);
             ui.horizontal(|ui| {
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 3.0, accent);
@@ -51,6 +63,15 @@ pub(crate) fn render_kpi_card(
                     .size(10.5)
                     .color(palette::TEXT_MUTED),
             );
+            if let Some((delta_txt, delta_col)) = compare_delta {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(delta_txt)
+                        .size(10.5)
+                        .strong()
+                        .color(delta_col),
+                );
+            }
         });
 }
 

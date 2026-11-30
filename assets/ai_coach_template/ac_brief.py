@@ -1702,6 +1702,12 @@ def _load_route3_telemetry_section_with_key(
         lines.append(
             f"  - 径向环占比：靶心(0~0.33R) {fmt_num(rz.get('bullseye_0_to_0.33'))}% / 内环(0.33~0.66R) {fmt_num(rz.get('inner_ring_0.33_to_0.66'))}% / 边缘(0.66~1.0R) {fmt_num(rz.get('outer_edge_0.66_to_1.0'))}% / 近距脱靶(1.0~1.5R) {fmt_num(rz.get('near_miss_1.0_to_1.5'))}% / 远距脱靶(>1.5R) {fmt_num(rz.get('far_miss_gt_1.5'))}%"
         )
+    avg_ang_v = float(sm.get("avg_angular_velocity_deg_s") or 0.0)
+    max_ang_v = float(sm.get("max_angular_velocity_deg_s") or 0.0)
+    if avg_ang_v > 0.05 or max_ang_v > 0.05:
+        lines.append(
+            f"- 准心移动角速度：平均 {avg_ang_v:.1f} °/s · 最高 {max_ang_v:.1f} °/s"
+        )
     if _route3_is_continuous_tracking(best_data):
         lines.extend([
             f"- 跟靶同步动力学：速度匹配增益(Gain)={fmt_num(tr.get('velocity_gain_mean'))} · 变向反应延迟={fmt_num(tr.get('reversal_reaction_latency_ms_avg'))}ms · 稳态误差RMSE={fmt_num(tr.get('steady_state_rmse_deg'))}° · 在靶时长占比={fmt_num(tr.get('time_on_target_pct'))}%",

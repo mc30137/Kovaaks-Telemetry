@@ -347,6 +347,26 @@ def read_telemetry_data(
     if not isinstance(data, dict):
         return {"status": "error", "error": "顶层不是 JSON 对象，非 Route 3 报告", "resolved_path": str(resolved)}
 
+    # 支持直接传入 `*.replay.json` 侧车文件返回结构化侧车摘要
+    if "replay_version" in data and "frames" in data and "session_meta" not in data:
+        catalog = data.get("target_catalog") or []
+        return {
+            "status": "ok",
+            "file_kind": "replay_sidecar",
+            "resolved_path": str(resolved),
+            "relative_path": str(resolved.relative_to(project_root())).replace("\\", "/"),
+            "replay_version": data.get("replay_version"),
+            "scenario_name": data.get("scenario_name"),
+            "session_start_utc_ms": data.get("session_start_utc_ms"),
+            "duration_ms": data.get("duration_ms"),
+            "base_interval_ms": data.get("base_interval_ms"),
+            "frame_count": len(data.get("frames") or []),
+            "event_count": len(data.get("events") or []),
+            "target_catalog_size": len(catalog) if isinstance(catalog, list) else 0,
+            "map_box_count": len(data.get("map_boxes") or []),
+            "is_truncated_window": bool(data.get("is_truncated_window")),
+        }
+
     meta = data.get("session_meta") or {}
     if not isinstance(meta, dict):
         meta = {}
@@ -362,6 +382,24 @@ def read_telemetry_data(
     overall = data.get("overall_summary") or {}
     if not isinstance(overall, dict):
         overall = {}
+    flick = data.get("flick_kinetics") or {}
+    if not isinstance(flick, dict):
+        flick = {}
+    landing = flick.get("initial_landing_classification_pct") or {}
+    if not isinstance(landing, dict):
+        landing = {}
+    funnel = data.get("reaction_time_funnel_ms") or {}
+    if not isinstance(funnel, dict):
+        funnel = {}
+    smoothness = data.get("smoothness_and_mechanics") or {}
+    if not isinstance(smoothness, dict):
+        smoothness = {}
+    click_dist = smoothness.get("click_disturbance") or {}
+    if not isinstance(click_dist, dict):
+        click_dist = {}
+    switching = data.get("target_switching") or {}
+    if not isinstance(switching, dict):
+        switching = {}
 
     geometry = _geometry_summary(heatmap)
     warnings: List[str] = []
@@ -414,6 +452,34 @@ def read_telemetry_data(
         "miss_centroid": heatmap.get("miss_centroid"),
         "radial_zone_pct": heatmap.get("radial_zone_pct"),
         "tracking_density_grid": _grid_peak_summary(heatmap.get("tracking_density_grid")),
+        "flick_kinetics": {
+            "total_flicks_analyzed": int(flick.get("total_flicks_analyzed") or 0),
+            "avg_flick_angle_deg": _fmt_metric(flick.get("avg_flick_angle_deg")),
+            "avg_peak_angular_velocity_deg_s": _fmt_metric(
+                flick.get("avg_peak_angular_velocity_deg_s")
+            ),
+            "initial_landing_classification_pct": {
+                "on_target_initial": _fmt_metric(landing.get("on_target_initial")),
+                "overshoot": _fmt_metric(landing.get("overshoot")),
+                "undershoot": _fmt_metric(landing.get("undershoot")),
+            },
+            "avg_overshoot_magnitude_deg": _fmt_metric(flick.get("avg_overshoot_magnitude_deg")),
+            "avg_undershoot_magnitude_deg": _fmt_metric(flick.get("avg_undershoot_magnitude_deg")),
+            "avg_micro_correction_duration_ms": _fmt_metric(
+                flick.get("avg_micro_correction_duration_ms")
+            ),
+        },
+        "reaction_time_funnel_ms": {
+            "ttfm_visual_confirmation_avg": _fmt_metric(
+                funnel.get("ttfm_visual_confirmation_avg")
+            ),
+            "primary_flick_transit_avg": _fmt_metric(funnel.get("primary_flick_transit_avg")),
+            "micro_correction_avg": _fmt_metric(funnel.get("micro_correction_avg")),
+            "trigger_confirmation_delay_avg": _fmt_metric(
+                funnel.get("trigger_confirmation_delay_avg")
+            ),
+            "total_ttfs_avg": _fmt_metric(funnel.get("total_ttfs_avg")),
+        },
         "tracking_analysis": {
             "applicable": bool(tracking.get("applicable")),
             "velocity_gain_mean": _fmt_metric(tracking.get("velocity_gain_mean")),
@@ -423,6 +489,41 @@ def read_telemetry_data(
                 tracking.get("reversal_reaction_latency_ms_avg")
             ),
             "directional_8way": _directional_8way_summary(tracking.get("directional_8way")),
+        },
+        "smoothness_and_mechanics": {
+            "log_dimensionless_jerk_avg": _fmt_metric(
+                smoothness.get("log_dimensionless_jerk_avg")
+            ),
+            "velocity_cv_steady": _fmt_metric(smoothness.get("velocity_cv_steady"), 3),
+            "high_freq_tremor_8_25hz_power_ratio": _fmt_metric(
+                smoothness.get("high_freq_tremor_8_25hz_power_ratio"), 3
+            ),
+            "avg_angular_velocity_deg_s": _fmt_metric(
+                smoothness.get("avg_angular_velocity_deg_s")
+            ),
+            "max_angular_velocity_deg_s": _fmt_metric(
+                smoothness.get("max_angular_velocity_deg_s")
+            ),
+            "click_disturbance": {
+                "avg_pre_click_12ms_drift_norm": _fmt_metric(
+                    click_dist.get("avg_pre_click_12ms_drift_norm"), 3
+                ),
+                "click_tension_induced_misses_count": int(
+                    click_dist.get("click_tension_induced_misses_count") or 0
+                ),
+                "dominant_pull_direction": click_dist.get("dominant_pull_direction"),
+            },
+        },
+        "target_switching": {
+            "avg_path_efficiency_ratio": _fmt_metric(
+                switching.get("avg_path_efficiency_ratio"), 3
+            ),
+            "avg_overkill_stop_delay_ms": _fmt_metric(
+                switching.get("avg_overkill_stop_delay_ms")
+            ),
+            "nearest_neighbor_selection_optimality_pct": _fmt_metric(
+                switching.get("nearest_neighbor_selection_optimality_pct")
+            ),
         },
         "shot_event_count": len(shot_events),
         "shot_events": sampled_shots,
