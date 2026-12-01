@@ -19,7 +19,7 @@ if ($LASTEXITCODE -ne 0) { throw "kovaaks-telemetry 编译失败 ($LASTEXITCODE)
 cargo build --release --bin dump-inspector
 if ($LASTEXITCODE -ne 0) { throw "dump-inspector 编译失败 ($LASTEXITCODE)" }
 
-Write-Host "[2/4] 组装纯净分发目录（绝不包含个人 output/、offsets_cache.json 或日志）..." -ForegroundColor Cyan
+Write-Host "[2/4] 组装纯净分发目录（绝不包含个人 output/、日志；附带 UE4 偏移缓存）..." -ForegroundColor Cyan
 $distRoot = Join-Path $repoRoot "dist"
 $pkgDir = Join-Path $distRoot "kovaaks-telemetry-windows-x64"
 $zipPath = Join-Path $distRoot "kovaaks-telemetry-windows-x64.zip"
@@ -38,6 +38,14 @@ if (Test-Path (Join-Path $repoRoot "UPDATE_GUIDE.md")) {
 }
 if (Test-Path (Join-Path $repoRoot "LICENSE")) {
     Copy-Item (Join-Path $repoRoot "LICENSE") $pkgDir
+}
+# 附带 380 个 UE4 类的属性偏移缓存：新用户解压即用，免去首次启动的实时反射扫描等待。
+# 该文件只含类名/属性偏移，不含任何个人信息与对局数据。
+$offsetsCache = Join-Path $repoRoot "offsets_cache.json"
+if (Test-Path $offsetsCache) {
+    Copy-Item $offsetsCache $pkgDir
+} else {
+    Write-Warning "offsets_cache.json 缺失：发布包将退化为首次启动实时反射扫描"
 }
 
 # 生成纯中文+英文快速上手说明，方便解压后直接按照 Steam 启动项方式使用

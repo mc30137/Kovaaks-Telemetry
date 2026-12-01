@@ -4454,6 +4454,19 @@ fn render_session_header_bar(
                         )
                     });
                 }
+                // 逐帧数据不完整（仅官方成绩 / 暂停未对齐 / 计数器对不上）时显式提示：
+                // 否则用户会疑惑「这局有分数，为什么没有热力球、也不进 7D 聚合」。
+                if ic.incomplete_frames() && !is_backfill {
+                    render_mini_pill(
+                        ui,
+                        tr(
+                            cur_lang,
+                            "逐帧数据不完整（仅保留官方成绩）",
+                            "Incomplete Frames (Official Score Only)",
+                        ),
+                        palette::RED,
+                    );
+                }
             });
             ui.add_space(2.0);
             let time_span_text = if let Some(agg) = agg_opt {

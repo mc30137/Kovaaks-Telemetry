@@ -7,18 +7,39 @@
 
 ## 1. 当前基线快照（2026-12-01）
 
-- **版本与分支**：`main`（`v1.2.5`，已合入 PR #2 / Issue #1 八项修复并保留双模 UI + 7-Tab 看板）。
-- **本轮新增与改造（`v1.2.5`）**：
-  - **采集溢写与暂停折叠（`ring_buffer.rs`、`main.rs`、`types.rs`）**：已开火回合超 60,000 帧溢写至私有临时文件（上限 256 MiB）；仅当静止区间数量与时长均匹配 `Stats.csv` 时折叠暂停并扣除暂停期鼠标事件，否则置 `capture_gap = true` / `incomplete_frame_data`。
-  - **异步解耦、写句柄重试与原子落盘（`perf_watcher.rs`、`main.rs`、`app.rs`）**：目录扫描与顺序分析导出移出 500 Hz 采样线程；成绩文件按 `FILE_SHARE_READ` 打开、失败重试，主成绩等待配套 CSV 750 ms 宽限期；输出按源摘要去重并原子提交，失败反馈至侧栏 `export_error`。
-  - **指标与教练过滤（`tracking_analyzer.rs`、`ai_coach_schema.rs`、`sens_lab.rs`、`pages.rs`、`coach_export.rs`、`data.rs`、`assets/ai_coach_template/`）**：整局跟枪在靶率按目标可观测时间计算；`raw_input_rate_hz` 按实测 `WM_INPUT` 计数增量计算；灵敏度诊断按中位数差值判方向并严限当前 `cm/360° ±1.0 cm` 内 ≥3 局；不完整局跳过评分/导出/聚合/3D 教练筛选。
-  - **更新包 SHA-256 校验与零依赖原语（`updater.rs`、`settings.rs`、`temp_util.rs`）**：安装前校验 GitHub Release API 附件官方 SHA-256 摘要，启动及检查更新改用缓存的本地 EXE SHA-256 校验版本身份；以零依赖 `src/temp_util.rs` 替代 `tempfile`，兼容 GNU 工具链。
-- **自动化门禁（2026-12-01 实测）**：
-  - `cargo test --locked --offline`：**193 passed; 0 failed**（162 lib + 7 main + 4 perf_reconcile + 14 stash_pairing + 6 synthetic_replay）。
-  - `cargo build --release --locked --offline`：`kovaaks-telemetry` 与 `dump-inspector` 双二进制直出 `target\release\`。
+- **分支与工作树**：`fix/v1.2.5-audit`，独立工作树 `D:\Agent Workspace\Kovaaks-Telemetry-v125-AuditFix`
+  （按 AGENTS 1.6/1.7.8 在仓库外建树，**未**并入 `main`，待评审后合入）。
+- **本轮任务**：按 `kovaaks_telemetry_v1_2_5_pr1_and_code_review.md` 落地 P0-1～P2-2 全部 8 项修复。
+- **已完成改动**：
+  - **P0-1（`exporter/ai_coach_schema.rs`）**：`incomplete_frame_data` 不再因 `opening_baseline.fired > 0` 一刀切置真；
+    改为 `excessive_opening_gap = fired > (official/7).max(350)`，正常开局挂载盲窗补偿（如 10 发）恢复为有效局。
+  - **P0-2（`collector/perf_watcher.rs`）**：`Stats.csv` 墙钟时长先扣 `Pause Duration` 再与 `.perf` 比对，
+    消除 60s 局显示 402s 的双重计算。
+  - **P0-3（`collector/ring_buffer.rs`）**：溢写失败 `capture_gap` 由 `last_mut` 改 `first_mut`，缺帧标志 100% 留在上一局。
+  - **P1-1（`main.rs`）**：`prepare_round_frames` 以**首次开火**为尾部锚点（不再用含菜单的首帧）；
+    `trim_frames_to_actual_round` 统一保护首枪跳变前帧；`remove_confirmed_pauses` 新增
+    `select_matching_pause_spans`（菜单/结算静止段不再让合法暂停折叠失败，优先局内段）。
+  - **P1-2（`ring_buffer.rs`）**：溢写/回读改 64 KiB 块缓冲，降低 500Hz 线程解包 I/O 开销。
+  - **P1-3（`main.rs`）**：`scan_tx` 载荷改 `Option<PathBuf>`，设置页改游戏目录后 250ms 内重建 `PerfWatcher`；
+    新增 `active_game_dir` 同步 ini 探测与导出任务；进程重挂载前排空 `round_rx`。
+  - **P1-4（`gui/data.rs`、`comparison_insights.rs`、`kovaaks_mcp_server.py`、`ai_coach_template/ac_brief.py`）**：
+    聚合视图按侧车补算 `max_on_target_streak_ms`/角速度；对比结论新增「最长不脱靶时间」维度；
+    MCP 补 `incomplete_frame_data` 与 `opening_baseline_*`、`max_on_target_streak_ms`；简报跟靶行补不脱靶时长。
+  - **P2-1（`gui/app.rs`）**：History 场景头新增 `逐帧数据不完整（仅保留官方成绩）` 徽章。
+  - **P2-2（`scripts/package_release.ps1`）**：发布包附带 `offsets_cache.json`（缺失时告警）。
+- **测试补充**：ring_buffer 溢写跨回合污染、`Stats.csv` 暂停扣减、菜单静止段与暂停折叠、局末未开火跟枪帧、
+  开盘补偿完整/超限两态、不脱靶时间结论（共 +6 个用例）。
+- **自动化门禁（2026-12-01 实测，工作树）**：
+  - `cargo test --offline --locked`：**198 passed; 0 failed**（165 lib + 9 main + 4 perf_reconcile + 14 stash_pairing + 6 synthetic_replay）。
+  - `cargo test --release --offline --locked`：同上全绿。
+  - `cargo build --release --bin kovaaks-telemetry`：通过。
+  - `py -m py_compile ac_brief.py kovaaks_mcp_server.py`：通过。
 
 ## 2. 现场运行状态与待验收项
 
-1. 无后台 `kovaaks-telemetry.exe` / `dump-inspector.exe` 残留进程，无额外 worktree。
-2. 待实机验收：真实对局 500 Hz 采样间隔 P95/P99、长暂停跨段、以及从旧版本一键自更新（含 SHA-256 核验与重启）。
-3. **v1.2.5 已公开发布（2026-12-01）**：公开仓 `origin/main` 快进至纯净发布提交 `7311db2`（剔除内部文档与 `output/`），标签 `v1.2.5` 重指该提交；GitHub Release 已发布（zip + 独立 exe，官方 SHA-256 摘要与本地一致），Issue #1 自动关闭，PR #2 已致谢关闭。
+1. 主工作树 `main` 未改动；`assets/ai_coach_template/{ac_brief.py,DATA_SCHEMA.md}` 已同步到
+   `output/ai coach/`（设置页「生成 / 更新 Agent 引导文件」亦可重建）。
+2. 本轮 release 构建复用了主仓 `target/`，`target\release\kovaaks-telemetry.exe` 现为**本修复分支**产物；未拉起 GUI，无残留进程。
+3. 待实机验收：① 触发了开局补偿的 `SmoothBot` 局是否进入 7D 聚合与 3D 简报；② 含击杀表 + 暂停局时长是否为真实秒数；
+   ③ 连打两局后第二局是否仍为 `incomplete_frame_data=false`；④ 设置页改游戏目录后无需重启即可扫到新 `.perf`。
+4. 合入前建议：评审通过后 fast-forward `main`，再跑一次 `scripts/package_release.ps1` 生成新发布包。

@@ -183,6 +183,19 @@ def fmt_num(v: Any, unit: str = "") -> str:
     return f"{v}{unit}"
 
 
+def _fmt_streak_ms(v: Any) -> str:
+    """把 `max_on_target_streak_ms`（毫秒）渲染为秒；缺失/0 时返回 `—`。
+
+    旧存档（v1.2.2 及更早）该字段恒为 0，简报里必须显式区分「无样本」与「0 秒锁靶」，
+    避免把历史存档直接读成退步。
+    """
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return "—"
+    if v <= 0:
+        return "—"
+    return f"{v / 1000.0:.2f}s"
+
+
 def local_time_iso(iso: Optional[str]) -> str:
     if not iso:
         return "—"
@@ -1441,7 +1454,7 @@ def _route3_spatial_obs(data: Dict[str, Any]) -> List[Dict[str, Any]]:
             f"，四分位 {fmt_num(p25)}~{fmt_num(p75)}（IQR {fmt_num(iqr)}）"
             if iqr is not None else ""
         )
-        dyn = f"折返延迟 {fmt_num(rev)}ms、稳态 RMSE {fmt_num(rmse)}°、在靶 {fmt_num(tot)}%"
+        dyn = f"折返延迟 {fmt_num(rev)}ms、稳态 RMSE {fmt_num(rmse)}°、在靶 {fmt_num(tot)}%、最长不脱靶 {_fmt_streak_ms(tr.get('max_on_target_streak_ms'))}"
 
         if gain < ROUTE3_GAIN_LOW:
             drop_txt = (
@@ -1717,7 +1730,7 @@ def _load_route3_telemetry_section_with_key(
         )
     if _route3_is_continuous_tracking(best_data):
         lines.extend([
-            f"- 跟靶同步动力学：速度匹配增益(Gain)={fmt_num(tr.get('velocity_gain_mean'))} · 变向反应延迟={fmt_num(tr.get('reversal_reaction_latency_ms_avg'))}ms · 稳态误差RMSE={fmt_num(tr.get('steady_state_rmse_deg'))}° · 在靶时长占比={fmt_num(tr.get('time_on_target_pct'))}%",
+            f"- 跟靶同步动力学：速度匹配增益(Gain)={fmt_num(tr.get('velocity_gain_mean'))} · 变向反应延迟={fmt_num(tr.get('reversal_reaction_latency_ms_avg'))}ms · 稳态误差RMSE={fmt_num(tr.get('steady_state_rmse_deg'))}° · 在靶时长占比={fmt_num(tr.get('time_on_target_pct'))}% · 最长不脱靶={_fmt_streak_ms(tr.get('max_on_target_streak_ms'))}",
             f"- 平滑度与稳定性：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz生理震颤比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))}",
             "- 采样说明：连续光束跟靶场景（按住左键持续射击），不适用单发点击反应漏斗与点击前牵拉指标",
         ])
@@ -1736,7 +1749,7 @@ def _load_route3_telemetry_section_with_key(
         ])
         if tr.get("applicable"):
             lines.append(
-                f"- 跟靶同步动力学：速度匹配增益(Gain)={fmt_num(tr.get('velocity_gain_mean'))} · 变向反应延迟={fmt_num(tr.get('reversal_reaction_latency_ms_avg'))}ms · 稳态误差RMSE={fmt_num(tr.get('steady_state_rmse_deg'))}° · 在靶时长占比={fmt_num(tr.get('time_on_target_pct'))}%"
+                f"- 跟靶同步动力学：速度匹配增益(Gain)={fmt_num(tr.get('velocity_gain_mean'))} · 变向反应延迟={fmt_num(tr.get('reversal_reaction_latency_ms_avg'))}ms · 稳态误差RMSE={fmt_num(tr.get('steady_state_rmse_deg'))}° · 在靶时长占比={fmt_num(tr.get('time_on_target_pct'))}% · 最长不脱靶={_fmt_streak_ms(tr.get('max_on_target_streak_ms'))}"
             )
     # Task I/J 新增契约：跟枪八方向最弱扇区与 2D 靶面停留密度峰值格
     dir8 = tr.get("directional_8way") if isinstance(tr.get("directional_8way"), dict) else {}

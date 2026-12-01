@@ -485,6 +485,13 @@ pub fn analyze_session(
         } else {
             0.0
         };
+        // 区分「开局数十毫秒内的正常武器句柄挂载盲窗补偿」与「中途才启动采集器导致的整片开局缺失」：
+        // 只有补偿量超过官方总开火数的 1/7（且下限兜底 350 发，避免小局误伤）才算真实缺帧。
+        // 补偿后开火/命中已与官方 100% 对账的开局基线，不能再触发 `incomplete_frame_data`，
+        // 否则所有触发了 Task E 开局补偿的光束跟枪局都会被 Rating / 聚合 / SensLab / AI Coach 永久拉黑。
+        let excessive_opening_gap = opening_baseline.fired > 0
+            && opening_baseline.fired > (p.official_shots_fired / 7).max(350);
+
         let meta = SessionMeta {
             scenario_name: p.scenario_name.clone(),
             scenario_hash: p.scenario_hash.clone(),
@@ -503,7 +510,7 @@ pub fn analyze_session(
                     || frames.iter().any(|f| f.capture_gap)
                     || telemetry_shots_fired != p.official_shots_fired
                     || telemetry_shots_hit != p.official_shots_hit
-                    || opening_baseline.fired > 0
+                    || excessive_opening_gap
                     || (p.duration_sec > 0.0 && duration_sec_telemetry > p.duration_sec + 1.0),
                 perf_file_matched: p.perf_file_matched,
                 official_shots_fired: p.official_shots_fired,
@@ -932,6 +939,12 @@ mod tests {
             523,
             "实机级别的 523 发开局缺口应被完整补偿"
         );
+        // 523 发已超过 `official/7` 与 350 发的双重阈值，属于「采集器中途才启动」的整片缺失，
+        // 仍必须保留不完整标记（不能被 P0-1 的例外放行）。
+        assert!(
+            report.session_meta.integrity_check.incomplete_frame_data,
+            "超大幅开局盲窗（> 350 发）必须继续判为逐帧数据不完整"
+        );
         assert!(report.shot_events.is_empty());
     }
 
@@ -1223,6 +1236,12 @@ mod tests {
         assert_eq!(
             report.session_meta.integrity_check.telemetry_shots_hit, 280,
             "补偿后遥测命中数应等于官方 280 发"
+        );
+        // P0-1：250 发开局补偿（<= 350 发且 <= official/7 的兜底上界）属于正常的武器挂载盲窗，
+        // 补偿后与官方 100% 对账即视为完整有效局，不得再被 Rating / 聚合 / SensLab 拉黑。
+        assert!(
+            !report.session_meta.integrity_check.incomplete_frame_data,
+            "正常开局盲窗补偿后的光束局应判定为逐帧数据完整"
         );
     }
 

@@ -19,7 +19,12 @@ impl RoundHistory {
             return Err(io::Error::other("round history reached its storage limit"));
         }
         if self.file.is_none() {
-            self.file = Some(BufWriter::new(crate::temp_util::anonymous_temp_file()?));
+            // 64 KiB 块缓冲：把逐帧 8 KiB 默认缓冲产生的系统调用放大压下去，
+            // 减少 `drain` 时 240,000+ 次反序列化读盘对 500Hz 采样线程的 I/O 拖累。
+            self.file = Some(BufWriter::with_capacity(
+                64 * 1024,
+                crate::temp_util::anonymous_temp_file()?,
+            ));
         }
         bincode::serialize_into(self.file.as_mut().unwrap(), frame).map_err(io::Error::other)?;
         self.count += 1;
@@ -30,7 +35,7 @@ impl RoundHistory {
         if let Some(mut writer) = self.file {
             writer.flush()?;
             writer.seek(SeekFrom::Start(0))?;
-            let mut reader = BufReader::new(writer.get_ref());
+            let mut reader = BufReader::with_capacity(64 * 1024, writer.get_ref());
             for _ in 0..self.count {
                 out.push(bincode::deserialize_from(&mut reader).map_err(io::Error::other)?);
             }
@@ -126,7 +131,11 @@ impl FrameRingBuffer {
             out.push(self.storage[idx]);
         }
         if missing {
-            if let Some(f) = out.last_mut() {
+            // 溢写丢的是最早被环形缓冲淘汰的头部帧；而 `out` 的末尾可能已混入
+            // CounterDropGuard 确认窗内（reset 之后）的下一回合开局帧。
+            // 因此缺帧只能标在首帧上：`split_frames_at_reset` 会把首帧留在 completed（上一局），
+            // 不会把 `capture_gap` 带回下一回合造成无辜污染。
+            if let Some(f) = out.first_mut() {
                 f.capture_gap = true;
             }
         }
@@ -138,6 +147,7 @@ impl FrameRingBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collector::perf_watcher::split_frames_at_reset;
 
     #[test]
     fn live_capacity_keeps_opening_of_a_125_second_round_at_500hz() {
@@ -179,5 +189,51 @@ mod tests {
             assert_eq!(frames[199].shots_fired_total, if paused { 2 } else { 99 });
             assert!(ring.drain_to_vec().is_empty());
         }
+    }
+
+    /// 溢写失败（临时文件写满 / 读盘错误）时必须把 `capture_gap` 标在**首帧**：
+    /// 溢出丢的是最早的头部帧，且 `out` 末尾可能已含 CounterDropGuard 确认窗内的
+    /// 下一回合开局帧；若标在末帧，`split_frames_at_reset` 会把缺帧标志带进新回合。
+    #[test]
+    fn spool_failure_marks_first_frame_so_next_round_stays_clean() {
+        let mut ring = FrameRingBuffer::with_capacity(4);
+        ring.retain_started_rounds();
+        // Round 1 前 8 帧：开火数递增，溢出部分（最早的 4 帧）写入临时文件
+        for i in 0..8 {
+            ring.push(WorldFrameSnapshot {
+                timestamp_ms: i as f64 * 2.0,
+                shots_fired_total: i as u32 + 1,
+                ..Default::default()
+            });
+        }
+        // 模拟后续溢写失败：`append` 全部走 `history.failed` 分支
+        ring.history.as_mut().unwrap().failed = true;
+        // Round 2 确认窗内的 4 帧（计数器已归零，时间戳 >= reset 时刻 16ms）
+        for i in 8..12 {
+            ring.push(WorldFrameSnapshot {
+                timestamp_ms: i as f64 * 2.0,
+                shots_fired_total: 0,
+                ..Default::default()
+            });
+        }
+
+        let frames = ring.drain_to_vec();
+        assert_eq!(frames.len(), 8);
+        assert_eq!(frames[0].timestamp_ms, 0.0, "首帧应是溢写文件里最早的头部帧");
+        assert!(frames[0].capture_gap, "缺帧必须标在上一回合的首帧");
+        assert!(
+            !frames.last().unwrap().capture_gap,
+            "末帧属于下一回合开局，不能被污染"
+        );
+        assert_eq!(frames.iter().filter(|f| f.capture_gap).count(), 1);
+
+        // 按 reset 时刻切分：缺帧标志必须 100% 留在 completed（上一局）
+        let (completed, next_round) = split_frames_at_reset(frames, 16.0);
+        assert_eq!(completed.len(), 4);
+        assert!(completed.iter().any(|f| f.capture_gap));
+        assert!(
+            next_round.iter().all(|f| !f.capture_gap),
+            "新回合不得继承上一回合的溢写缺帧标志"
+        );
     }
 }
