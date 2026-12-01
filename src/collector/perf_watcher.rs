@@ -1089,12 +1089,21 @@ fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Resu
     // 2) 没有击杀表时回退 `Fight Time`（至少覆盖 0 杀跟靶局）；
     // 3) 仅在实测值可信（>5s）且与 `.perf` 偏差 >5s 时改写，避免旧格式误伤。
     summary.csv_fight_time_sec = fight_time_sec.unwrap_or(0.0);
+    // 暂停时长必须是有限正数才参与扣减；`Pause Count = 0` 时 `Pause Duration` 可能缺失或为 0。
+    let paused_sec = pause_duration
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
     let wall_duration = match (challenge_start_sec, last_kill_sec) {
         (Some(start), Some(last)) => {
             let mut span = last - start;
             if span < 0.0 {
                 // 跨午夜：末杀时间小于挑战开始时间，按次日累计。
                 span += 86_400.0;
+            }
+            // `Challenge Start` 与末杀时间戳都是系统墙钟时刻，当局中存在暂停时，
+            // 该跨度包含整段暂停时间；扣减后才是与帧序列折叠口径一致的有效回合时长。
+            if span > paused_sec + 1.0 {
+                span -= paused_sec;
             }
             if span > 0.0 {
                 Some(span)
@@ -1621,6 +1630,49 @@ Kill #,Timestamp,Target,Weapon,Distance,Fight Time
         );
         assert!((summary.csv_wall_duration_sec - 72.025).abs() < 1e-6);
         assert!((summary.csv_fight_time_sec - 69.773).abs() < 1e-6);
+    }
+
+    /// P0-2 反例：60s 对局中途暂停 344s 时，`Challenge Start → 末次击杀` 的墙钟跨度为 402s，
+    /// 必须扣除 `Pause Duration` 还原为 58s，否则 `duration_sec` 被改写后与暂停折叠后的
+    /// 帧序列口径冲突，导致报告时长、SPM/KPS 与回放对齐同时失真。
+    #[test]
+    fn test_stats_csv_wall_duration_excludes_pause_time() {
+        let dir = temp_dir("stats-pause");
+        let csv = dir.join("1wall 6targets small - Challenge - 2026.11.30-12.00.00 Stats.csv");
+        std::fs::write(
+            &csv,
+            "\
+Scenario,1wall 6targets small
+Score,95
+Kills,95
+Hit Count,95
+Miss Count,60
+Challenge Start,12:00:00.000
+Pause Count,1
+Pause Duration,344.0
+Fight Time,60.0
+
+Kill #,Timestamp,Target,Weapon,Distance,Fight Time
+95,12:06:42.000,Target 1,Default,10.0,00:00:58.000
+",
+        )
+        .unwrap();
+        let mut summary = OfficialPerfSummary {
+            duration_sec: 60.0,
+            ..Default::default()
+        };
+        enrich_from_stats_csv(&csv, &mut summary).unwrap();
+        assert!(
+            (summary.csv_wall_duration_sec - 58.0).abs() < 1e-6,
+            "墙钟跨度 402s 扣除 344s 暂停后应为 58s，得到 {}",
+            summary.csv_wall_duration_sec
+        );
+        assert!(
+            (summary.duration_sec - 60.0).abs() < 1e-6,
+            "与 `.perf` 偏差在 5s 内时不得被暂停墙钟跨度覆写，得到 {}",
+            summary.duration_sec
+        );
+        assert_eq!(summary.pauses, Some((1, 344.0)));
     }
 
     #[test]

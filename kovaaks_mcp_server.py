@@ -432,12 +432,19 @@ def read_telemetry_data(
         "fov_horizontal": _num(meta.get("fov_horizontal"), 1),
         "is_beam_tracking_session": bool(data.get("is_beam_tracking_session")),
         "integrity_check": {
+            "incomplete_frame_data": bool(integrity.get("incomplete_frame_data")),
             "perf_file_matched": bool(integrity.get("perf_file_matched")),
             "official_shots_hit": integrity.get("official_shots_hit"),
             "official_shots_fired": integrity.get("official_shots_fired"),
             "telemetry_shots_hit": integrity.get("telemetry_shots_hit"),
             "telemetry_shots_fired": integrity.get("telemetry_shots_fired"),
             "official_score": _num(integrity.get("official_score"), 2),
+            "opening_baseline_compensated_fired": int(
+                integrity.get("opening_baseline_compensated_fired") or 0
+            ),
+            "opening_baseline_compensated_hit": int(
+                integrity.get("opening_baseline_compensated_hit") or 0
+            ),
         },
         "overall_summary": {
             "accuracy_pct": _fmt_metric(overall.get("accuracy_pct")),
@@ -485,6 +492,9 @@ def read_telemetry_data(
             "velocity_gain_mean": _fmt_metric(tracking.get("velocity_gain_mean")),
             "steady_state_rmse_deg": _fmt_metric(tracking.get("steady_state_rmse_deg")),
             "time_on_target_pct": _fmt_metric(tracking.get("time_on_target_pct")),
+            "max_on_target_streak_ms": _fmt_metric(
+                tracking.get("max_on_target_streak_ms")
+            ),
             "reversal_reaction_latency_ms_avg": _fmt_metric(
                 tracking.get("reversal_reaction_latency_ms_avg")
             ),

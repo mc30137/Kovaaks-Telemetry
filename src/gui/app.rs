@@ -1319,11 +1319,22 @@ impl KovaaksCoachApp {
             &self.custom_date_start,
             &self.custom_date_end,
         );
+        let mut backfilled: Vec<(PathBuf, f32)> = Vec::new();
         self.aggregated_view = if matched.is_empty() {
             None
         } else {
-            load_and_aggregate_same_scenario(&matched, scen)
+            load_and_aggregate_same_scenario(&matched, scen, &mut backfilled)
         };
+        // 把侧车回填出的连击峰值写回 `sessions` 内存缓存：实现「单次懒回填、终身复用」，
+        // 否则每次切换 1D/7D/30D/AllTime 都会重复解析同一份 `.replay.json`，
+        // 且左侧历史列表与「历史进化」折线在用户点开该局之前一直显示 `—`。
+        for (path, streak) in backfilled {
+            if let Some(orig) = self.sessions.iter_mut().find(|s| s.path == path) {
+                if orig.max_on_target_streak_ms <= 0.0 {
+                    orig.max_on_target_streak_ms = streak;
+                }
+            }
+        }
         self.aggregated_cache_key = Some(cache_key);
     }
 
@@ -4453,6 +4464,22 @@ fn render_session_header_bar(
                             comp_fired, comp_hit, ic.official_shots_fired
                         )
                     });
+                }
+                // 逐帧数据不完整（仅官方成绩 / 暂停未对齐 / 计数器对不上）时显式提示：
+                // 否则用户会疑惑「这局有分数，为什么没有热力球、也不进 7D 聚合」。
+                // 仅限单局视图：1D/7D/30D/AllTime 聚合视图把回填局与无 `.perf` 局的官方计数
+                // 合并到一条报告，`official_shots_fired != telemetry_shots_fired` 是聚合口径的
+                // 正常结果，不能据此给整个聚合视图挂「不完整」红牌。
+                if agg_opt.is_none() && ic.incomplete_frames() && !is_backfill {
+                    render_mini_pill(
+                        ui,
+                        tr(
+                            cur_lang,
+                            "逐帧数据不完整（仅保留官方成绩）",
+                            "Incomplete Frames (Official Score Only)",
+                        ),
+                        palette::RED,
+                    );
                 }
             });
             ui.add_space(2.0);

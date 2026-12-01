@@ -2620,14 +2620,54 @@ pub(crate) fn aggregate_same_scenario_reports(
 }
 
 /// 从磁盘批量读取同练习项目对局并聚合为 [`AggregatedSessionView`]
+///
+/// 旧存档（`v1.2.2` 及更早）磁盘 JSON 上的 `tracking_analysis.max_on_target_streak_ms`
+/// 与角速度字段均为 0，单局视图靠 `.replay.json` 侧车实时补算；聚合视图若不做同样补算，
+/// KPI「最长不脱靶时间」会在切到 1D / 7D / 全部时间后突然变成 `—`。
+/// 因此这里在聚合前先按侧车补齐，保证当前视图与聚合视图口径一致。
 pub(crate) fn load_and_aggregate_same_scenario(
     entries: &[&SessionSummaryEntry],
     scenario_name: &str,
+    backfilled: &mut Vec<(PathBuf, f32)>,
 ) -> Option<AggregatedSessionView> {
     let mut reports = Vec::with_capacity(entries.len());
     for entry in entries {
         if let Ok(raw) = fs::read_to_string(&entry.path) {
-            if let Ok(report) = serde_json::from_str::<AiCoachSessionReport>(&raw) {
+            if let Ok(mut report) = serde_json::from_str::<AiCoachSessionReport>(&raw) {
+                // 历史摘要已缓存的值可直接回填，省去读侧车
+                if report.tracking_analysis.max_on_target_streak_ms <= 0.0
+                    && entry.max_on_target_streak_ms > 0.0
+                {
+                    report.tracking_analysis.max_on_target_streak_ms =
+                        entry.max_on_target_streak_ms;
+                }
+                let need_vel =
+                    report.smoothness_and_mechanics.avg_angular_velocity_deg_s <= 0.05;
+                let need_streak = report.tracking_analysis.applicable
+                    && report.tracking_analysis.max_on_target_streak_ms <= 0.0;
+                if need_vel || need_streak {
+                    let (replay_opt, _) =
+                        crate::gui::app::load_replay_sidecar(&entry.path, &report, UiLang::Zh);
+                    if need_vel {
+                        if let Some((avg_spd, max_spd)) =
+                            resolve_crosshair_angular_speed_deg_s(&report, replay_opt.as_ref())
+                        {
+                            report.smoothness_and_mechanics.avg_angular_velocity_deg_s = avg_spd;
+                            report.smoothness_and_mechanics.max_angular_velocity_deg_s = max_spd;
+                        }
+                    }
+                    if need_streak {
+                        if let Some(streak_ms) =
+                            resolve_max_on_target_streak_ms(&report, replay_opt.as_ref())
+                        {
+                            report.tracking_analysis.max_on_target_streak_ms = streak_ms;
+                            // 侧车回填结果同时登记，调用方可写回 `sessions` 内存缓存：
+                            // 既避免在 1D/7D/30D/AllTime 之间切换时反复读盘解析同一份侧车，
+                            // 也让左侧历史列表与「历史进化」折线图立刻拿到该峰值。
+                            backfilled.push((entry.path.clone(), streak_ms));
+                        }
+                    }
+                }
                 reports.push(report);
             }
         }

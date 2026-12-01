@@ -30,6 +30,8 @@ const SMOOTHNESS_THRESHOLD_PTS: f32 = 5.0;
 const OVERFLICK_THRESHOLD_PCT: f32 = 3.0;
 /// 连续跟靶在靶保持率（Time on Target）显著变化阈值（百分点）
 const TIME_ON_TARGET_THRESHOLD_PCT: f32 = 2.5;
+/// 跟枪单次最长不脱靶时间（On-Target Streak）显著变化阈值（毫秒）
+const STREAK_THRESHOLD_MS: f32 = 100.0;
 
 /// 用于对局自动诊断对比的标准化指标快照。
 ///
@@ -56,6 +58,8 @@ pub struct CompareMetrics {
     pub reaction_is_reversal: bool,
     /// 连续跟靶在靶保持率（%）；仅当 `tracking_analysis.applicable == true` 时有效
     pub time_on_target_pct: Option<f32>,
+    /// 跟枪单次最长不脱靶时间（ms）；仅当 `tracking_analysis.applicable == true` 时有效
+    pub max_on_target_streak_ms: Option<f32>,
 }
 
 /// 诊断结论的情感极性分类。
@@ -182,6 +186,16 @@ impl CompareMetrics {
             None
         };
 
+        // 最长不脱靶时间：仅在跟靶适用且已解算出正样本时纳入对比，避免把旧存档的 0 当成「退步」
+        let max_on_target_streak_ms = if report.tracking_analysis.applicable
+            && report.tracking_analysis.max_on_target_streak_ms > 0.0
+            && report.tracking_analysis.max_on_target_streak_ms.is_finite()
+        {
+            Some(report.tracking_analysis.max_on_target_streak_ms)
+        } else {
+            None
+        };
+
         Self {
             accuracy: sum.accuracy_pct,
             ttk_ms,
@@ -191,6 +205,7 @@ impl CompareMetrics {
             overflick_unavailable,
             reaction_is_reversal,
             time_on_target_pct,
+            max_on_target_streak_ms,
         }
     }
 
@@ -264,6 +279,20 @@ impl CompareMetrics {
             (0.0, 0.0, true)
         };
 
+        // 跟枪单次最长不脱靶时间：`SessionSummaryEntry` 自 `parse_session_summary` 起就已缓存
+        // `tracking_analysis.max_on_target_streak_ms`（旧存档由 `.replay.json` 侧车回填），
+        // 因此历史一侧可以直接取均值，不再恒为 `None`；任一侧无有效样本则不纳入对比。
+        let valid_streaks: Vec<f32> = history
+            .iter()
+            .map(|s| s.max_on_target_streak_ms)
+            .filter(|v| *v > 0.0 && v.is_finite())
+            .collect();
+        let cur_streak = report.tracking_analysis.max_on_target_streak_ms;
+        let has_streak = !valid_streaks.is_empty()
+            && report.tracking_analysis.applicable
+            && cur_streak > 0.0
+            && cur_streak.is_finite();
+
         let base = Self {
             accuracy: base_acc,
             ttk_ms: base_ttk,
@@ -273,6 +302,11 @@ impl CompareMetrics {
             overflick_unavailable,
             reaction_is_reversal: false,
             time_on_target_pct: None,
+            max_on_target_streak_ms: if has_streak {
+                Some(valid_streaks.iter().sum::<f32>() / valid_streaks.len() as f32)
+            } else {
+                None
+            },
         };
         let current = Self {
             accuracy: cur_acc,
@@ -283,6 +317,7 @@ impl CompareMetrics {
             overflick_unavailable,
             reaction_is_reversal: false,
             time_on_target_pct: None,
+            max_on_target_streak_ms: if has_streak { Some(cur_streak) } else { None },
         };
         (base, current)
     }
@@ -526,6 +561,46 @@ pub fn generate_preset_conclusions_i18n(
         }
     }
 
+    // 7. 跟枪单次最长不脱靶时间 (On-Target Streak，仅连续跟靶适用)
+    if let (Some(base_streak), Some(cur_streak)) =
+        (base.max_on_target_streak_ms, current.max_on_target_streak_ms)
+    {
+        let streak_diff = cur_streak - base_streak;
+        if streak_diff >= STREAK_THRESHOLD_MS {
+            insights.push(Conclusion {
+                insight_type: InsightType::Positive,
+                text: match lang {
+                    UiLang::Zh => format!(
+                        "最长不脱靶时间提升 (+{:.0}ms，{:.2}s)，单段锁靶续航明显更持久。",
+                        streak_diff,
+                        cur_streak / 1000.0
+                    ),
+                    UiLang::En => format!(
+                        "Longest on-target streak improved (+{:.0} ms, {:.2}s), showing more durable sustained tracking lock.",
+                        streak_diff,
+                        cur_streak / 1000.0
+                    ),
+                },
+            });
+        } else if streak_diff <= -STREAK_THRESHOLD_MS {
+            insights.push(Conclusion {
+                insight_type: InsightType::Negative,
+                text: match lang {
+                    UiLang::Zh => format!(
+                        "最长不脱靶时间缩短 ({:.0}ms，{:.2}s)，锁靶续航下降，建议检查速度匹配与变向时的提前量。",
+                        -streak_diff,
+                        cur_streak / 1000.0
+                    ),
+                    UiLang::En => format!(
+                        "Longest on-target streak shortened ({:.0} ms, {:.2}s); sustained lock degraded, check speed matching and lead on reversals.",
+                        -streak_diff,
+                        cur_streak / 1000.0
+                    ),
+                },
+            });
+        }
+    }
+
     // 若所有有效维度均在平稳波动区间内，给出中立稳态总结
     if insights.is_empty() {
         insights.push(Conclusion {
@@ -673,6 +748,7 @@ mod tests {
             overflick_unavailable: false,
             reaction_is_reversal: false,
             time_on_target_pct: Some(50.0),
+            max_on_target_streak_ms: None,
         };
         let improved = CompareMetrics {
             accuracy: 88.5,
@@ -683,6 +759,7 @@ mod tests {
             overflick_unavailable: false,
             reaction_is_reversal: false,
             time_on_target_pct: Some(54.0),
+            max_on_target_streak_ms: None,
         };
 
         let pos = generate_preset_conclusions(&base, &improved);
@@ -704,6 +781,7 @@ mod tests {
             overflick_unavailable: false,
             reaction_is_reversal: false,
             time_on_target_pct: Some(46.0),
+            max_on_target_streak_ms: None,
         };
         let neg = generate_preset_conclusions(&base, &regressed);
         assert_eq!(neg.len(), 6);
@@ -727,6 +805,7 @@ mod tests {
             overflick_unavailable: false,
             reaction_is_reversal: false,
             time_on_target_pct: None,
+            max_on_target_streak_ms: None,
         };
         let near = CompareMetrics {
             accuracy: 90.8,
@@ -737,6 +816,7 @@ mod tests {
             overflick_unavailable: false,
             reaction_is_reversal: false,
             time_on_target_pct: None,
+            max_on_target_streak_ms: None,
         };
 
         let zh = generate_preset_conclusions_i18n(&base, &near, UiLang::Zh);
@@ -764,6 +844,7 @@ mod tests {
             overflick_unavailable: true,
             reaction_is_reversal: true,
             time_on_target_pct: Some(32.0),
+            max_on_target_streak_ms: None,
         };
         let current = CompareMetrics {
             accuracy: 60.5,
@@ -774,6 +855,7 @@ mod tests {
             overflick_unavailable: true,
             reaction_is_reversal: true,
             time_on_target_pct: Some(33.0),
+            max_on_target_streak_ms: None,
         };
 
         let zh = generate_preset_conclusions_i18n(&base, &current, UiLang::Zh);
@@ -847,6 +929,7 @@ mod tests {
                 applicable: true,
                 reversal_reaction_latency_ms_avg: 127.4,
                 time_on_target_pct: 27.9,
+                max_on_target_streak_ms: 2450.0,
                 ..Default::default()
             },
             smoothness_and_mechanics: SmoothnessAndMechanics {
@@ -865,7 +948,38 @@ mod tests {
         assert!(m_beam.overflick_unavailable);
         assert_eq!(m_beam.overflick_rate, 0.0);
         assert_eq!(m_beam.time_on_target_pct, Some(27.9));
+        assert_eq!(m_beam.max_on_target_streak_ms, Some(2450.0));
         assert!(m_beam.smoothness_score > 0.0);
+        // 非跟靶局不得产出「最长不脱靶时间」样本
+        assert!(m_click.max_on_target_streak_ms.is_none());
+    }
+
+    /// 跟枪「最长不脱靶时间」必须参与智能对比结论：显著变长判为正提升，显著变短判为退步。
+    #[test]
+    fn test_max_on_target_streak_conclusions() {
+        let make = |streak: Option<f32>| CompareMetrics {
+            accuracy: 60.0,
+            max_on_target_streak_ms: streak,
+            ..Default::default()
+        };
+
+        let base = make(Some(1200.0));
+        let longer = make(Some(1800.0));
+        let shorter = make(Some(700.0));
+
+        let pos = generate_preset_conclusions(&base, &longer);
+        assert_eq!(pos.len(), 1);
+        assert_eq!(pos[0].insight_type, InsightType::Positive);
+        assert!(pos[0].text.contains("最长不脱靶时间"));
+
+        let neg = generate_preset_conclusions(&base, &shorter);
+        assert_eq!(neg.len(), 1);
+        assert_eq!(neg[0].insight_type, InsightType::Negative);
+
+        // 缺失样本（旧存档补算失败 / 非跟靶）不得产出伪结论
+        let neutral = generate_preset_conclusions(&base, &make(None));
+        assert_eq!(neutral.len(), 1);
+        assert_eq!(neutral[0].insight_type, InsightType::Neutral);
     }
 
     #[test]
@@ -889,11 +1003,18 @@ mod tests {
                 log_dimensionless_jerk_avg: -12.0,
                 ..Default::default()
             },
+            tracking_analysis: TrackingAnalysis {
+                applicable: true,
+                max_on_target_streak_ms: 2_100.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
 
-        let h1 = sample_summary_entry(88.0, 90, 600.0, 23.0, -14.5);
-        let h2 = sample_summary_entry(90.0, 92, 580.0, 21.0, -14.0);
+        let mut h1 = sample_summary_entry(88.0, 90, 600.0, 23.0, -14.5);
+        h1.max_on_target_streak_ms = 800.0;
+        let mut h2 = sample_summary_entry(90.0, 92, 580.0, 21.0, -14.0);
+        h2.max_on_target_streak_ms = 1_200.0;
         let history = [&h1, &h2];
 
         let (base, cur) = CompareMetrics::pair_from_report_and_history(&cur_rep, &history);
@@ -908,7 +1029,15 @@ mod tests {
         assert!((cur.overflick_rate - 16.0).abs() < 1e-4);
         assert!(cur.smoothness_score > base.smoothness_score + 5.0);
 
+        // P1-C 回归：历史一侧必须复用 `SessionSummaryEntry` 已缓存的连击峰值，
+        // 否则「历史进化」页永远看不到「最长不脱靶时间」对比结论。
+        assert_eq!(base.max_on_target_streak_ms, Some(1_000.0));
+        assert_eq!(cur.max_on_target_streak_ms, Some(2_100.0));
+
         let conclusions = generate_preset_conclusions(&base, &cur);
+        assert!(conclusions.iter().any(|c| {
+            c.insight_type == InsightType::Positive && c.text.contains("最长不脱靶时间")
+        }));
         assert!(conclusions
             .iter()
             .any(|c| c.insight_type == InsightType::Positive && c.text.contains("命中率")));

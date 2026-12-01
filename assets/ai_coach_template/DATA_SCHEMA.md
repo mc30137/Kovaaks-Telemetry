@@ -76,6 +76,7 @@
 - `reversal_reaction_latency_ms_avg`: 目标变向折返的平均反应延迟（ms）。
 - `steady_state_rmse_deg`: 稳态角误差 RMSE（°）。
 - `time_on_target_pct`: 在靶率（%）。
+- `max_on_target_streak_ms`: 单次最长连续不脱靶（锁靶）时长（ms）。旧存档（`v1.2.2` 及更早）缺省为 `0.0`，读取端应结合 `.replay.json` 侧车补算，且不得把 `0.0` 读成「锁靶 0 秒」。
 - `directional_8way`（可选）: 按目标瞬时屏幕运动方向切分的 8 方向统计 `{ sample_frames, duration_sec, time_on_target_pct, velocity_gain_mean, rmse_deg, avg_target_speed_deg_s, lag_pct, lead_pct }`；读取端过滤 `sample_frames < 20` 的扇区后再比较强弱。
 
 ## 6. 平滑度、震颤与局内疲劳
