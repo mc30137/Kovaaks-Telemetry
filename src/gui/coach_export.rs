@@ -75,6 +75,8 @@ pub struct ExportedRecord {
     pub exported_rel_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_tier: Option<String>,
     #[serde(default)]
     pub source_path: String,
 }
@@ -390,6 +392,8 @@ struct ManifestEntry<'a> {
     exported_rel_path: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     replay_rel_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_tier: Option<&'a str>,
     exported_at: &'a str,
     analyzed: bool,
     analyzed_at: &'a str,
@@ -400,6 +404,8 @@ struct ManifestEntry<'a> {
 struct ManifestFile<'a> {
     schema_version: u32,
     updated_at: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_replay_tier: Option<&'a str>,
     sessions: Vec<ManifestEntry<'a>>,
 }
 
@@ -429,11 +435,19 @@ pub fn resolve_companion_replay_path(session_json_path: &Path) -> Option<(PathBu
     }
 }
 
-/// 将指定对局 JSON（及同目录配套的 `.replay.json` 回放侧车）批量导出至 `<save_dir>/ai coach/exported_sessions/`，
+/// 将指定对局 JSON 按选定档位（`AiReplayDetailTier`）瘦身导出至 `<save_dir>/ai coach/exported_sessions/`，
 /// 并更新 `state/coach_state.json` 与 `exported_sessions/manifest.json`（完整保留既有的 `analyzed` 标记）。
-pub fn export_sessions_to_ai_coach(
+///
+/// - **源目录隔离**：只读 `output/sessions/` 原文件，绝不改动原始存档或原始 `.replay.json`；
+/// - **Token 省流与侧车策略**：
+///   - `Tier1Summary` (`L1`)：剥离 `shot_events` 与 `tracking_density_grid`，不复制 `.replay.json`（并清理旧残余）；
+///   - `Tier2KeyReplay` (`L2`)：将 `shot_events` 转为紧凑 CSV 并预嵌入 `replay_ai_digest`（2s 节奏 + 空枪前 350ms 微回放），不复制数百 KB 原始 `.replay.json`；
+///   - `Tier3FullTrajectory` (`L3`)：嵌入含全程 10Hz 连续轨迹的 `replay_ai_digest`，并同步复制 125Hz `.replay.json` 侧车供精细切片。
+pub fn export_sessions_to_ai_coach_with_tier(
     save_dir: &Path,
     entries: &[&SessionSummaryEntry],
+    tier: AiReplayDetailTier,
+    lang: UiLang,
 ) -> Result<ExportBatchResult, String> {
     let scaffold = scaffold_ai_coach_workspace(save_dir)?;
     let ai_coach_dir = scaffold.ai_coach_dir;
@@ -441,6 +455,7 @@ pub fn export_sessions_to_ai_coach(
 
     let mut state = load_coach_state(&ai_coach_dir);
     let now_iso = now_iso8601_utc();
+    let tier_tag = tier.short_tag();
 
     let mut exported_count = 0usize;
     let mut skipped_count = 0usize;
@@ -459,28 +474,75 @@ pub fn export_sessions_to_ai_coach(
         fs::create_dir_all(&dst_dir)
             .map_err(|e| format!("创建导出日期目录失败 ({}): {}", dst_dir.display(), e))?;
         let dst_path = dst_dir.join(&entry.file_name);
-        fs::copy(&entry.path, &dst_path).map_err(|e| {
+
+        let raw_str = fs::read_to_string(&entry.path).map_err(|e| {
+            format!("读取源对局文件失败 ({}): {}", entry.path.display(), e)
+        })?;
+        let parsed_report = serde_json::from_str::<AiCoachSessionReport>(&raw_str).ok();
+        let replay_loaded = if tier != AiReplayDetailTier::Tier1Summary {
+            load_replay_sequence_for_session(&entry.path)
+        } else {
+            None
+        };
+        let tiered_val = build_tiered_objective_json_value(
+            entry,
+            &raw_str,
+            parsed_report.as_ref(),
+            replay_loaded.as_ref(),
+            tier,
+            lang,
+        );
+        let tiered_json = serde_json::to_string_pretty(&tiered_val)
+            .map_err(|e| format!("序列化按档位瘦身 JSON 失败 ({}): {}", entry.file_name, e))?;
+        fs::write(&dst_path, tiered_json).map_err(|e| {
             format!(
-                "复制对局文件失败 ({} -> {}): {}",
+                "写入对局文件失败 ({} -> {}): {}",
                 entry.path.display(),
                 dst_path.display(),
                 e
             )
         })?;
 
-        // 同步复制同目录下的 125Hz 回放侧车（若存在），使本地 AI Agent 能直接访问完整回放
-        let replay_rel_path = if let Some((rep_src, rep_name)) = resolve_companion_replay_path(&entry.path) {
-            let rep_dst = dst_dir.join(&rep_name);
-            if fs::copy(&rep_src, &rep_dst).is_ok() {
-                Some(format!("exported_sessions/{}/{}", sub_folder, rep_name))
+        let key = canonical_session_key(entry);
+        let companion = resolve_companion_replay_path(&entry.path);
+        // 侧车策略：仅 L3 同步拷贝数百 KB 的 125Hz .replay.json；L1/L2 不拷贝，且清理目标目录可能残留的旧侧车
+        let replay_rel_path = if tier == AiReplayDetailTier::Tier3FullTrajectory {
+            if let Some((rep_src, rep_name)) = companion {
+                let rep_dst = dst_dir.join(&rep_name);
+                if fs::copy(&rep_src, &rep_dst).is_ok() {
+                    Some(format!("exported_sessions/{}/{}", sub_folder, rep_name))
+                } else {
+                    None
+                }
             } else {
                 None
             }
         } else {
+            if let Some((_, rep_name)) = companion {
+                let stale = dst_dir.join(&rep_name);
+                if stale.is_file() {
+                    let _ = fs::remove_file(&stale);
+                }
+            }
+            if let Some(stem) = entry.path.file_stem().and_then(|s| s.to_str()) {
+                let fallback_stale = dst_dir.join(format!("{}.replay.json", stem));
+                if fallback_stale.is_file() {
+                    let _ = fs::remove_file(&fallback_stale);
+                }
+            }
+            if let Some(prev_rec) = state.exported.get(&key) {
+                if let Some(ref prev_rel) = prev_rec.replay_rel_path {
+                    if let Some(prev_name) = Path::new(prev_rel).file_name() {
+                        let prev_file = dst_dir.join(prev_name);
+                        if prev_file.is_file() {
+                            let _ = fs::remove_file(&prev_file);
+                        }
+                    }
+                }
+            }
             None
         };
 
-        let key = canonical_session_key(entry);
         let rel_path = format!("exported_sessions/{}/{}", sub_folder, entry.file_name);
         state.exported.insert(
             key,
@@ -490,6 +552,7 @@ pub fn export_sessions_to_ai_coach(
                 exported_at: now_iso.clone(),
                 exported_rel_path: rel_path,
                 replay_rel_path,
+                replay_tier: Some(tier_tag.to_string()),
                 source_path: entry.path.to_string_lossy().into_owned(),
             },
         );
@@ -527,6 +590,7 @@ pub fn export_sessions_to_ai_coach(
                 date_day: exp.date_day.as_str(),
                 exported_rel_path: exp.exported_rel_path.as_str(),
                 replay_rel_path: exp.replay_rel_path.as_deref(),
+                replay_tier: exp.replay_tier.as_deref(),
                 exported_at: exp.exported_at.as_str(),
                 analyzed: analyzed_rec.is_some(),
                 analyzed_at: analyzed_rec.map(|r| r.analyzed_at.as_str()).unwrap_or(""),
@@ -539,6 +603,7 @@ pub fn export_sessions_to_ai_coach(
     let manifest = ManifestFile {
         schema_version: 1,
         updated_at: &now_iso,
+        default_replay_tier: Some(tier_tag),
         sessions: manifest_items,
     };
     let manifest_path = exported_root.join("manifest.json");
@@ -552,6 +617,20 @@ pub fn export_sessions_to_ai_coach(
         skipped_count,
         target_dir: exported_root,
     })
+}
+
+/// 默认二档（`Tier2KeyReplay`）兼容入口：供旧测试与便捷调用方复用。
+#[allow(dead_code)]
+pub fn export_sessions_to_ai_coach(
+    save_dir: &Path,
+    entries: &[&SessionSummaryEntry],
+) -> Result<ExportBatchResult, String> {
+    export_sessions_to_ai_coach_with_tier(
+        save_dir,
+        entries,
+        AiReplayDetailTier::Tier2KeyReplay,
+        UiLang::Zh,
+    )
 }
 
 /// 面向网页端 AI（ChatGPT / Claude / Gemini / DeepSeek 等）的自选导出文件格式
@@ -669,18 +748,39 @@ impl AiReplayDetailTier {
         match self {
             Self::Tier1Summary => tr(
                 lang,
-                "一档 · 省流统计 (~1k Tokens/局)",
-                "Tier 1 · Compact Summary (~1k tok/run)",
+                "一档 · 省流统计（约 1,000 Token/局）",
+                "Tier 1 · Compact Summary (~1,000 Tokens/run)",
             ),
             Self::Tier2KeyReplay => tr(
                 lang,
-                "二档 · 关键回放切片 (~4.5k Tokens/局 · 推荐)",
-                "Tier 2 · Key Replay Slices (~4.5k tok/run · Default)",
+                "二档 · 关键回放切片（约 4,500 Token/局 · 推荐）",
+                "Tier 2 · Key Replay Slices (~4,500 Tokens/run · Recommended)",
             ),
             Self::Tier3FullTrajectory => tr(
                 lang,
-                "三档 · 单局全程高密轨迹 (~13k+ Tokens/局)",
-                "Tier 3 · Full 10Hz Trajectory (~13k+ tok/run)",
+                "三档 · 单局全程高密轨迹（约 13,000+ Token/局）",
+                "Tier 3 · Full 10Hz Trajectory (~13,000+ Tokens/run)",
+            ),
+        }
+    }
+
+    /// 鼠标悬停胶囊时展示：该档位具体会发送给 AI 哪些信息、省略哪些信息及适用场景
+    pub fn hover_detail_i18n(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Tier1Summary => tr(
+                lang,
+                "【一档 · 省流统计（约 1,000 Token/局）】\n• 会发送：官方成绩、命中率/TTK、3D 靶面落点质心与五环/四象限、甩枪与反应漏斗汇总、跟靶同步指标、八方向强弱与局内分段疲劳。\n• 会省略：不含逐发开火明细表、不含 24×24 密度网格、不附带 125Hz 回放轨迹。\n• 适用场景：一次让 AI 看 10~30 局的长期趋势或跨局对比，极省 API 额度。",
+                "[Tier 1 · Compact Summary (~1,000 Tokens/run)]\n• Sends: Official score, accuracy/TTK, 3D target centroids/rings/quadrants, flick/reaction/tracking summaries, 8-way sectors & intra-run fatigue.\n• Omits: Shot-by-shot table, 24x24 density grid, and 125Hz replay trajectories.\n• Best for: Multi-run (10-30 runs) trend audits at minimum API token cost.",
+            ),
+            Self::Tier2KeyReplay => tr(
+                lang,
+                "【二档 · 关键回放切片（约 4,500 Token/局 · 推荐）】\n• 会发送：一档全部汇总 + 紧凑编码的「逐发开火明细表」（全部 16 项物理列）+ 整局每 2 秒节奏时间轴 + 每次空枪/脱靶前 350ms 靶面微距慢动作轨迹（-320ms → 0ms）。\n• 会省略：不复制数百 KB 原始 125Hz 帧数组，避免本地 Agent 误读爆额度。\n• 适用场景：日常主力复盘（推荐），让 AI 精准看清为什么空枪、过冲、欠冲或点击牵拉。",
+                "[Tier 2 · Key Replay Slices (~4,500 Tokens/run · Recommended)]\n• Sends: All Tier 1 metrics + compact CSV shot-by-shot table (all 16 columns) + 2s pacing timeline + 350ms pre-miss micro-replays (-320ms -> 0ms).\n• Omits: Raw multi-hundred-KB 125Hz frame arrays so local Agents do not waste tokens.\n• Best for: Daily coaching (Recommended) to diagnose exact miss/overshoot/pull causes.",
+            ),
+            Self::Tier3FullTrajectory => tr(
+                lang,
+                "【三档 · 单局全程高密轨迹（约 13,000+ Token/局）】\n• 会发送：二档全部内容 + 整局 10Hz（每 100ms）连续预投影靶面轨迹流 + 125Hz 原始回放侧车（本地 Agent 模式）。\n• 适用场景：连续光束跟靶（SmoothBot / Controlsphere 等）或单局全场视野路线深度显微镜排查。",
+                "[Tier 3 · Full 10Hz Trajectory (~13,000+ Tokens/run)]\n• Sends: All Tier 2 data + full-run 10Hz continuous target-plane trajectory CSV + 125Hz replay sidecar (Local Agent mode).\n• Best for: Continuous beam tracking or deep single-run camera routing audits.",
             ),
         }
     }
@@ -1106,7 +1206,7 @@ pub fn load_replay_sequence_for_session(session_json_path: &Path) -> Option<(Ses
     }
 }
 
-/// 估算单局在三档导出下的 Token 开销，供单局列表行上的「三档完整回放」确认弹窗实时展示
+/// 估算单局在三档导出下的 Token 开销，供单局列表行上的「导出完整回放」确认弹窗实时展示
 pub fn estimate_session_tier_tokens(entry: &SessionSummaryEntry) -> Tier3ConfirmState {
     let raw_main = fs::read_to_string(&entry.path).unwrap_or_default();
     let parsed_report = serde_json::from_str::<AiCoachSessionReport>(&raw_main).ok();
@@ -1181,6 +1281,75 @@ pub fn estimate_session_tier_tokens(entry: &SessionSummaryEntry) -> Tier3Confirm
         est_tier3_tokens,
         est_raw_125hz_tokens,
     }
+}
+
+/// 将 Token 数格式化为带千分位逗号的字符串（如 `1050` -> `"1,050"`）
+pub fn format_token_count(tokens: usize) -> String {
+    let s = tokens.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// 基于内存中的 `SessionSummaryEntry` 快速估算单局导出交给 AI 分析的约估 Token（零磁盘 I/O，用于 GUI 实时渲染）
+fn estimate_single_entry_tokens_fast(
+    entry: &SessionSummaryEntry,
+    tier: AiReplayDetailTier,
+) -> usize {
+    let base_l1 = 1_050usize;
+    if tier == AiReplayDetailTier::Tier1Summary {
+        return base_l1;
+    }
+
+    let est_shots = if entry.category == ScenarioCategory::Tracking || entry.is_backfill {
+        0usize
+    } else if entry.accuracy_pct > 5.0 && entry.kills_total > 0 {
+        ((entry.kills_total as f64) / ((entry.accuracy_pct as f64) / 100.0))
+            .round()
+            .clamp(entry.kills_total as f64, 400.0) as usize
+    } else {
+        (entry.duration_sec.max(1.0) * 1.5).round() as usize
+    };
+    let compact_shots_tokens = est_shots.min(260) * 22;
+    let micro_replay_tokens = if !entry.is_backfill { 1_450 } else { 0 };
+    let tier2 = base_l1 + compact_shots_tokens + micro_replay_tokens + 450;
+
+    if tier == AiReplayDetailTier::Tier2KeyReplay {
+        return tier2;
+    }
+
+    let full_10hz_tokens = if !entry.is_backfill {
+        (entry.duration_sec.max(1.0) * 125.0).round() as usize
+    } else {
+        0
+    };
+    tier2 + full_10hz_tokens
+}
+
+/// 批量估算一次导出交给 AI 分析所需的约估 Token（`web_format == None` 为本地 Agent；`Some(...)` 为网页端打包）
+pub fn estimate_batch_export_tokens(
+    entries: &[&SessionSummaryEntry],
+    tier: AiReplayDetailTier,
+    web_format: Option<WebAiExportFormat>,
+) -> usize {
+    if entries.is_empty() {
+        return 0;
+    }
+    if web_format == Some(WebAiExportFormat::CsvSummary) {
+        return 200 + entries.len() * 120;
+    }
+    let sum: usize = entries
+        .iter()
+        .map(|e| estimate_single_entry_tokens_fast(e, tier))
+        .sum();
+    let prompt_overhead = if web_format.is_some() { 450 } else { 0 };
+    sum + prompt_overhead
 }
 
 /// 生成紧凑 CSV 表头化的逐发开火明细（相比原始 JSON 缩进对象数组节省 ~87.7% Token，且保留全部 16 个物理维度）
@@ -1958,6 +2127,71 @@ pub fn export_sessions_for_web_ai(
     )
 }
 
+/// 按选定回放档位生成严格客观的单局 JSON `Value`（本地 Agent 瘦身导出与网页端 `CombinedJson` 共享同一口径）
+fn build_tiered_objective_json_value(
+    entry: &SessionSummaryEntry,
+    raw_str: &str,
+    parsed_report: Option<&AiCoachSessionReport>,
+    replay_loaded: Option<&(SessionReplayData, ReplaySequence)>,
+    tier: AiReplayDetailTier,
+    lang: UiLang,
+) -> Value {
+    let mut val = serde_json::from_str::<Value>(raw_str).unwrap_or_else(|_| {
+        serde_json::json!({
+            "session_meta": {
+                "scenario_name": entry.scenario_name,
+                "timestamp_utc": entry.timestamp_utc,
+                "duration_sec": entry.duration_sec,
+            },
+            "accuracy_pct": entry.accuracy_pct,
+            "official_score": entry.official_score,
+            "kills_total": entry.kills_total,
+            "source_file": entry.file_name,
+        })
+    });
+    strip_subjective_fields_from_json_value(&mut val);
+
+    if let Value::Object(ref mut map) = val {
+        map.insert(
+            "export_replay_tier".to_string(),
+            Value::String(tier.short_tag().to_string()),
+        );
+        match tier {
+            AiReplayDetailTier::Tier1Summary => {
+                // 一档省流模式：剥离占 93% 体积的 shot_events 与 576 格密度网格
+                map.remove("shot_events");
+                if let Some(Value::Object(ref mut hm)) = map.get_mut("accuracy_heatmap") {
+                    hm.remove("tracking_density_grid");
+                }
+            }
+            AiReplayDetailTier::Tier2KeyReplay | AiReplayDetailTier::Tier3FullTrajectory => {
+                // 二档/三档：将冗长重复键名的 shot_events JSON 对象数组替换为紧凑 CSV 表 + 预投影回放摘要
+                if let Some(rep) = parsed_report {
+                    if !rep.shot_events.is_empty() {
+                        map.remove("shot_events");
+                        map.insert(
+                            "shot_events_compact_csv".to_string(),
+                            Value::String(format_compact_shot_events_block(rep, lang)),
+                        );
+                    }
+                }
+                if let Some((_, seq)) = replay_loaded {
+                    map.insert(
+                        "replay_ai_digest".to_string(),
+                        Value::String(format_replay_digest_for_ai(
+                            seq,
+                            parsed_report,
+                            tier,
+                            lang,
+                        )),
+                    );
+                }
+            }
+        }
+    }
+    val
+}
+
 /// 按指定的回放信息档位（`AiReplayDetailTier`）与文件格式导出对局至 `<save_dir>/AI Coach/web_exports/`
 pub fn export_sessions_for_web_ai_with_tier(
     save_dir: &Path,
@@ -2043,55 +2277,14 @@ pub fn export_sessions_for_web_ai_with_tier(
         extra_sections.push(extra_text);
 
         if format == WebAiExportFormat::CombinedJson {
-            let mut val = serde_json::from_str::<Value>(&raw_str).unwrap_or_else(|_| {
-                serde_json::json!({
-                    "session_meta": {
-                        "scenario_name": entry.scenario_name,
-                        "timestamp_utc": entry.timestamp_utc,
-                        "duration_sec": entry.duration_sec,
-                    },
-                    "accuracy_pct": entry.accuracy_pct,
-                    "official_score": entry.official_score,
-                    "kills_total": entry.kills_total,
-                    "source_file": entry.file_name,
-                })
-            });
-            strip_subjective_fields_from_json_value(&mut val);
-
-            if let Value::Object(ref mut map) = val {
-                match tier {
-                    AiReplayDetailTier::Tier1Summary => {
-                        // 一档省流模式：剥离占 93% 体积的 shot_events 与 576 格密度网格
-                        map.remove("shot_events");
-                        if let Some(Value::Object(ref mut hm)) = map.get_mut("accuracy_heatmap") {
-                            hm.remove("tracking_density_grid");
-                        }
-                    }
-                    AiReplayDetailTier::Tier2KeyReplay | AiReplayDetailTier::Tier3FullTrajectory => {
-                        // 二档/三档：将冗长重复键名的 shot_events JSON 对象数组替换为紧凑 CSV 表 + 预投影回放摘要
-                        if let Some(ref rep) = parsed_report {
-                            if !rep.shot_events.is_empty() {
-                                map.remove("shot_events");
-                                map.insert(
-                                    "shot_events_compact_csv".to_string(),
-                                    Value::String(format_compact_shot_events_block(rep, lang)),
-                                );
-                            }
-                        }
-                        if let Some((_, ref seq)) = replay_loaded {
-                            map.insert(
-                                "replay_ai_digest".to_string(),
-                                Value::String(format_replay_digest_for_ai(
-                                    seq,
-                                    parsed_report.as_ref(),
-                                    tier,
-                                    lang,
-                                )),
-                            );
-                        }
-                    }
-                }
-            }
+            let val = build_tiered_objective_json_value(
+                entry,
+                &raw_str,
+                parsed_report.as_ref(),
+                replay_loaded.as_ref(),
+                tier,
+                lang,
+            );
             json_bundles.push(val);
         }
     }
@@ -2162,6 +2355,15 @@ enum CoachHelpTopic {
     WebAi,
 }
 
+/// 单局「导出完整回放」二次确认弹窗的导出目标
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier3ExportTarget {
+    /// 本地 Agent 主力（写入 `AI Coach/exported_sessions/` 并同步 125Hz 侧车与 `coach_state.json`）
+    LocalAgent,
+    /// 网页端 AI 对话（生成单文件至 `AI Coach/web_exports/`）
+    WebAi,
+}
+
 /// 分层 AI Coach 导出与状态查看弹窗控制器
 pub(crate) struct CoachExportModal {
     coach_state: CoachStateFile,
@@ -2173,13 +2375,17 @@ pub(crate) struct CoachExportModal {
     date_filter: Option<String>,
     exclude_synthetic_empty: bool,
     web_export_format: WebAiExportFormat,
-    /// 顶栏批量导出可选的一档/二档回放细节档位（默认二档 `Tier2KeyReplay`）
+    /// 顶栏全局共享的一档/二档回放细节档位（本地 Agent 主力与网页端共用，默认二档 `Tier2KeyReplay`）
     batch_replay_tier: AiReplayDetailTier,
-    /// 单局列表行点击「三档完整回放」后弹出的 Token 预估与适用范围二次确认状态
+    /// 单局列表行点击「导出完整回放」后弹出的 Token 预估与适用范围二次确认状态
     pending_tier3_confirm: Option<Tier3ConfirmState>,
+    /// 单局三档确认弹窗的导出目标（默认本地 Agent 主力）
+    tier3_export_target: Tier3ExportTarget,
     last_web_export_file: Option<PathBuf>,
     active_help_topic: Option<CoachHelpTopic>,
     feedback: Option<(bool, String)>,
+    #[cfg(test)]
+    last_full_replay_btn_rect: Option<egui::Rect>,
 }
 
 impl Default for CoachExportModal {
@@ -2196,9 +2402,12 @@ impl Default for CoachExportModal {
             web_export_format: WebAiExportFormat::MarkdownPrompt,
             batch_replay_tier: AiReplayDetailTier::Tier2KeyReplay,
             pending_tier3_confirm: None,
+            tier3_export_target: Tier3ExportTarget::LocalAgent,
             last_web_export_file: None,
             active_help_topic: None,
             feedback: None,
+            #[cfg(test)]
+            last_full_replay_btn_rect: None,
         }
     }
 }
@@ -2238,6 +2447,10 @@ impl CoachExportModal {
         sessions: &[SessionSummaryEntry],
     ) -> CoachOverlayAction {
         self.ensure_loaded(save_dir);
+        #[cfg(test)]
+        {
+            self.last_full_replay_btn_rect = None;
+        }
 
         let mut action = CoachOverlayAction::None;
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2421,7 +2634,11 @@ impl CoachExportModal {
                             });
                         });
 
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
+
+                        // ---- 全局共享：回放与 Token 档位控制条（本地 Agent 主力 + 网页端 AI 共用） ----
+                        self.render_shared_tier_bar(ui, lang);
+                        ui.add_space(6.0);
 
                         // ---- 双分区：左侧「给本地 Agent」 vs 右侧「使用网页端 AI」 ----
                         let unexported_targets = collect_unexported_and_unanalyzed(
@@ -2721,7 +2938,9 @@ impl CoachExportModal {
                                         ),
                                     };
 
-                                    let row_resp = egui::Frame::none()
+                                    // 注意：不要在整行 Frame 上后置 interact(Sense::click())，
+                                    // 否则 egui 0.28 会把整行点击层压在右侧按钮之上，彻底吞掉按钮点击与悬停。
+                                    let toggle_row = egui::Frame::none()
                                         .fill(bg)
                                         .stroke(Stroke::new(
                                             if checked || status != CoachSessionStatus::NotExported
@@ -2745,60 +2964,63 @@ impl CoachExportModal {
                                                     }
                                                 }
 
-                                                ui.vertical(|ui| {
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        ui.label(
-                                                            RichText::new(truncate_str(
-                                                                &entry.scenario_name,
-                                                                38,
-                                                            ))
-                                                            .size(13.0)
-                                                            .strong()
-                                                            .color(title_color),
-                                                        );
-                                                        render_mini_pill(
-                                                            ui,
-                                                            entry.category.label_i18n(lang),
-                                                            palette::TEXT_SECONDARY,
-                                                        );
-                                                        ui.label(
-                                                            RichText::new(format!(
-                                                                "{}  •  Score {:.1}  •  Acc {:.1}%  •  Kills {}",
-                                                                entry.date_label,
-                                                                entry.official_score,
-                                                                entry.accuracy_pct,
-                                                                entry.kills_total
-                                                            ))
-                                                            .size(11.0)
-                                                            .color(palette::TEXT_SECONDARY),
-                                                        );
-                                                    });
-
-                                                    if let Some(rec) = analyzed_rec {
-                                                        let mut note_parts = Vec::new();
-                                                        if !rec.analyzed_at.is_empty() {
-                                                            note_parts.push(format!(
-                                                                "{}: {}",
-                                                                tr(lang, "分析时间", "Analyzed"),
-                                                                rec.analyzed_at
-                                                            ));
-                                                        }
-                                                        if !rec.summary.is_empty() {
-                                                            note_parts.push(rec.summary.clone());
-                                                        }
-                                                        if !note_parts.is_empty() {
+                                                let info_resp = ui
+                                                    .vertical(|ui| {
+                                                        ui.horizontal_wrapped(|ui| {
                                                             ui.label(
-                                                                RichText::new(
-                                                                    note_parts.join("  |  "),
-                                                                )
-                                                                .size(10.5)
-                                                                .color(palette::TEXT_PRIMARY),
+                                                                RichText::new(truncate_str(
+                                                                    &entry.scenario_name,
+                                                                    38,
+                                                                ))
+                                                                .size(13.0)
+                                                                .strong()
+                                                                .color(title_color),
                                                             );
-                                                        }
-                                                    }
-                                                });
+                                                            render_mini_pill(
+                                                                ui,
+                                                                entry.category.label_i18n(lang),
+                                                                palette::TEXT_SECONDARY,
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{}  •  Score {:.1}  •  Acc {:.1}%  •  Kills {}",
+                                                                    entry.date_label,
+                                                                    entry.official_score,
+                                                                    entry.accuracy_pct,
+                                                                    entry.kills_total
+                                                                ))
+                                                                .size(11.0)
+                                                                .color(palette::TEXT_SECONDARY),
+                                                            );
+                                                        });
 
-                                                let mut tier3_btn_clicked = false;
+                                                        if let Some(rec) = analyzed_rec {
+                                                            let mut note_parts = Vec::new();
+                                                            if !rec.analyzed_at.is_empty() {
+                                                                note_parts.push(format!(
+                                                                    "{}: {}",
+                                                                    tr(lang, "分析时间", "Analyzed"),
+                                                                    rec.analyzed_at
+                                                                ));
+                                                            }
+                                                            if !rec.summary.is_empty() {
+                                                                note_parts.push(rec.summary.clone());
+                                                            }
+                                                            if !note_parts.is_empty() {
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        note_parts.join("  |  "),
+                                                                    )
+                                                                    .size(10.5)
+                                                                    .color(palette::TEXT_PRIMARY),
+                                                                );
+                                                            }
+                                                        }
+                                                    })
+                                                    .response
+                                                    .interact(Sense::click());
+
+                                                let mut row_blank_clicked = info_resp.clicked();
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
@@ -2822,8 +3044,8 @@ impl CoachExportModal {
                                                         let t3_btn = egui::Button::new(
                                                             RichText::new(tr(
                                                                 lang,
-                                                                "三档完整回放",
-                                                                "Tier 3 Full Replay",
+                                                                "导出完整回放",
+                                                                "Export Full Replay",
                                                             ))
                                                             .size(10.5)
                                                             .strong()
@@ -2835,16 +3057,20 @@ impl CoachExportModal {
                                                             palette::VIOLET.linear_multiply(0.75),
                                                         ))
                                                         .rounding(Rounding::same(6.0));
-                                                        if ui
-                                                            .add(t3_btn)
-                                                            .on_hover_text(tr(
+                                                        let t3_resp = ui.add(t3_btn).on_hover_text(
+                                                            tr(
                                                                 lang,
-                                                                "导出本局三档（全程 10Hz 连续靶面回放轨迹），点击查看预估 Token 开销与适用场景确认弹窗",
-                                                                "Export single-run Tier 3 (full 10Hz target-plane trajectory) with token cost confirmation",
-                                                            ))
-                                                            .clicked()
+                                                                "导出本局完整回放（三档：全程 10Hz 连续靶面轨迹 + 125Hz 侧车），点击查看预估 Token 与导出目标确认弹窗",
+                                                                "Export single-run full replay (Tier 3: 10Hz target-plane trajectory + 125Hz sidecar) with token & target confirmation",
+                                                            ),
+                                                        );
+                                                        #[cfg(test)]
+                                                        if self.last_full_replay_btn_rect.is_none()
                                                         {
-                                                            tier3_btn_clicked = true;
+                                                            self.last_full_replay_btn_rect =
+                                                                Some(t3_resp.rect);
+                                                        }
+                                                        if t3_resp.clicked() {
                                                             self.pending_tier3_confirm = Some(
                                                                 estimate_session_tier_tokens(entry),
                                                             );
@@ -2858,16 +3084,27 @@ impl CoachExportModal {
                                                             .size(10.0)
                                                             .color(palette::TEXT_MUTED),
                                                         );
+
+                                                        let spacer_w = ui.available_width().max(0.0);
+                                                        if spacer_w > 4.0
+                                                            && ui
+                                                                .allocate_response(
+                                                                    Vec2::new(spacer_w, 24.0),
+                                                                    Sense::click(),
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            row_blank_clicked = true;
+                                                        }
                                                     },
                                                 );
-                                                tier3_btn_clicked
+                                                row_blank_clicked
                                             })
                                             .inner
-                                        });
+                                        })
+                                        .inner;
 
-                                    let tier3_clicked = row_resp.inner;
-                                    let row_click = row_resp.response.interact(Sense::click());
-                                    if row_click.clicked() && !tier3_clicked {
+                                    if toggle_row {
                                         if self.selected_keys.contains(&key) {
                                             self.selected_keys.remove(&key);
                                         } else {
@@ -2886,7 +3123,7 @@ impl CoachExportModal {
                     });
             });
 
-        // 3. 若用户点击了某分区的「? 使用说明」或某局的「三档完整回放」，在最顶层渲染二级弹窗
+        // 3. 若用户点击了某分区的「? 使用说明」或某局的「导出完整回放」，在最顶层渲染二级弹窗
         if let Some(topic) = self.active_help_topic {
             self.render_help_modal(ctx, lang, save_dir, topic);
         }
@@ -2902,7 +3139,111 @@ impl CoachExportModal {
         action
     }
 
-    /// 渲染左分区：「给本地 Agent」专属操作卡片（导出至 `AI Coach/exported_sessions/` + 状态同步 + 说明）
+    /// 渲染全局共享「回放与 Token 档位」整宽控制条（本地 Agent 主力与网页端共用，避免挤在窄卡片内折行）
+    fn render_shared_tier_bar(&mut self, ui: &mut egui::Ui, lang: UiLang) {
+        egui::Frame::none()
+            .fill(palette::BG_CARD)
+            .stroke(Stroke::new(1.0, palette::CYAN.linear_multiply(0.45)))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::symmetric(12.0, 7.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "回放与 Token 档位", "Replay & Token Tier"))
+                            .size(13.0)
+                            .strong()
+                            .color(palette::TEXT_PRIMARY),
+                    );
+                    render_mini_pill(
+                        ui,
+                        tr(lang, "本地 Agent 主力 · 网页端共用", "Local Agent Primary · Shared"),
+                        palette::CYAN,
+                    );
+                    ui.add_space(6.0);
+
+                    // 批量档位胶囊由 `BATCH_TIERS` 驱动，且每颗胶囊独立挂载详细悬停说明
+                    egui::Frame::none()
+                        .fill(palette::BG_ROOT)
+                        .stroke(Stroke::new(1.0, palette::BORDER))
+                        .rounding(Rounding::same(16.0))
+                        .inner_margin(Margin::symmetric(4.0, 3.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                                for &tier in &AiReplayDetailTier::BATCH_TIERS {
+                                    let active = self.batch_replay_tier == tier;
+                                    let label = match tier {
+                                        AiReplayDetailTier::Tier1Summary => tr(
+                                            lang,
+                                            "一档·省流（约 1,000 Token/局）",
+                                            "L1 Summary (~1,000 Tokens/run)",
+                                        ),
+                                        _ => tr(
+                                            lang,
+                                            "二档·关键回放（约 4,500 Token/局 · 推荐）",
+                                            "L2 Key Replay (~4,500 Tokens/run · Recommended)",
+                                        ),
+                                    };
+                                    let btn = egui::Button::new(
+                                        RichText::new(label).size(11.5).strong().color(
+                                            if active {
+                                                palette::TEXT_DARK
+                                            } else {
+                                                palette::TEXT_SECONDARY
+                                            },
+                                        ),
+                                    )
+                                    .fill(if active {
+                                        palette::TEXT_PRIMARY
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(13.0))
+                                    .min_size(Vec2::new(0.0, 24.0));
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_text(tier.hover_detail_i18n(lang))
+                                        .clicked()
+                                        && !active
+                                    {
+                                        self.batch_replay_tier = tier;
+                                    }
+                                }
+                            });
+                        });
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "（悬停档位查看发送内容）",
+                            "(Hover tier to preview payload)",
+                        ))
+                        .size(10.5)
+                        .color(palette::TEXT_MUTED),
+                    );
+                });
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} | {}",
+                            self.batch_replay_tier.hint_i18n(lang),
+                            tr(
+                                lang,
+                                "仅瘦身导出副本，原始 output/sessions/ 完整保留",
+                                "Compacts exported copies only; raw output/sessions/ stays intact",
+                            )
+                        ))
+                        .size(10.5)
+                        .color(palette::TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+            });
+    }
+
+    /// 渲染左分区：「给本地 Agent」专属操作卡片（按顶栏档位导出至 `AI Coach/exported_sessions/` + 状态同步 + 说明）
     fn render_local_agent_zone(
         &mut self,
         ui: &mut egui::Ui,
@@ -2913,6 +3254,15 @@ impl CoachExportModal {
     ) {
         let unexported_len = unexported_targets.len();
         let selected_len = selected_entries.len();
+        let tier = self.batch_replay_tier;
+        let unexp_tokens = estimate_batch_export_tokens(unexported_targets, tier, None);
+        let sel_tokens = estimate_batch_export_tokens(selected_entries, tier, None);
+        let tier_badge = match (lang, tier) {
+            (UiLang::Zh, AiReplayDetailTier::Tier1Summary) => "当前：一档·省流",
+            (UiLang::Zh, _) => "当前：二档·关键回放（推荐）",
+            (UiLang::En, AiReplayDetailTier::Tier1Summary) => "Tier: L1 Summary",
+            (UiLang::En, _) => "Tier: L2 Key Replay (Rec.)",
+        };
 
         egui::Frame::none()
             .fill(palette::BG_CARD)
@@ -2933,6 +3283,7 @@ impl CoachExportModal {
                         tr(lang, "JSON · 状态同步", "JSON · State Sync"),
                         palette::CYAN,
                     );
+                    render_mini_pill(ui, tier_badge, palette::SKY);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let help_btn = egui::Button::new(
                             RichText::new(tr(lang, "? 使用说明", "? Guide"))
@@ -2952,8 +3303,8 @@ impl CoachExportModal {
                     egui::Label::new(
                         RichText::new(tr(
                             lang,
-                            "导出单局原始 3D 遥测到 AI Coach/exported_sessions/，供本地 Agent 深度复盘并自动标记「已分析」。",
-                            "Exports raw 3D JSONs to AI Coach/exported_sessions/ with automatic Analyzed tracking.",
+                            "按上方档位瘦身写入 AI Coach/exported_sessions/ 并同步 manifest 与「已分析」账本，为按量计费 Agent 节省 73%~94% Token。",
+                            "Exports tier-compacted JSONs to AI Coach/exported_sessions/ with manifest & Analyzed state sync, saving 73%-94% Agent tokens.",
                         ))
                         .size(11.0)
                         .color(palette::TEXT_MUTED),
@@ -2982,8 +3333,31 @@ impl CoachExportModal {
                     .rounding(Rounding::same(8.0))
                     .min_size(Vec2::new(0.0, 29.0));
 
-                    if ui.add_enabled(unexported_len > 0, one_click_btn).clicked() {
-                        match export_sessions_to_ai_coach(save_dir, unexported_targets) {
+                    let one_click_hover = match lang {
+                        UiLang::Zh => format!(
+                            "导出 {} 局给本地 Agent，交给 AI 分析预计约 {} Token（当前：{}）",
+                            unexported_len,
+                            format_token_count(unexp_tokens),
+                            tier.label_i18n(lang)
+                        ),
+                        UiLang::En => format!(
+                            "Exports {} runs to Local Agent (~{} Tokens for AI analysis, {})",
+                            unexported_len,
+                            format_token_count(unexp_tokens),
+                            tier.short_tag()
+                        ),
+                    };
+                    if ui
+                        .add_enabled(unexported_len > 0, one_click_btn)
+                        .on_hover_text(one_click_hover)
+                        .clicked()
+                    {
+                        match export_sessions_to_ai_coach_with_tier(
+                            save_dir,
+                            unexported_targets,
+                            tier,
+                            lang,
+                        ) {
                             Ok(res) => {
                                 self.reload_state(save_dir);
                                 self.selected_keys.clear();
@@ -2991,12 +3365,14 @@ impl CoachExportModal {
                                     false,
                                     match lang {
                                         UiLang::Zh => format!(
-                                            "【本地 Agent】一键导出完成：{} 局 -> {}",
+                                            "【本地 Agent · {}】一键导出完成：{} 局 -> {}",
+                                            tier.short_tag(),
                                             res.exported_count,
                                             res.target_dir.display()
                                         ),
                                         UiLang::En => format!(
-                                            "[Local Agent] Exported {} unexported sessions -> {}",
+                                            "[Local Agent · {}] Exported {} unexported sessions -> {}",
+                                            tier.short_tag(),
                                             res.exported_count,
                                             res.target_dir.display()
                                         ),
@@ -3024,8 +3400,31 @@ impl CoachExportModal {
                     .rounding(Rounding::same(8.0))
                     .min_size(Vec2::new(0.0, 29.0));
 
-                    if ui.add_enabled(selected_len > 0, sel_btn).clicked() {
-                        match export_sessions_to_ai_coach(save_dir, selected_entries) {
+                    let sel_hover = match lang {
+                        UiLang::Zh => format!(
+                            "导出已勾选的 {} 局给本地 Agent，交给 AI 分析预计约 {} Token（当前：{}）",
+                            selected_len,
+                            format_token_count(sel_tokens),
+                            tier.label_i18n(lang)
+                        ),
+                        UiLang::En => format!(
+                            "Exports {} selected runs to Local Agent (~{} Tokens for AI analysis, {})",
+                            selected_len,
+                            format_token_count(sel_tokens),
+                            tier.short_tag()
+                        ),
+                    };
+                    if ui
+                        .add_enabled(selected_len > 0, sel_btn)
+                        .on_hover_text(sel_hover)
+                        .clicked()
+                    {
+                        match export_sessions_to_ai_coach_with_tier(
+                            save_dir,
+                            selected_entries,
+                            tier,
+                            lang,
+                        ) {
                             Ok(res) => {
                                 self.reload_state(save_dir);
                                 self.selected_keys.clear();
@@ -3033,12 +3432,14 @@ impl CoachExportModal {
                                     false,
                                     match lang {
                                         UiLang::Zh => format!(
-                                            "【本地 Agent】已导出勾选的 {} 局 -> {}",
+                                            "【本地 Agent · {}】已导出勾选的 {} 局 -> {}",
+                                            tier.short_tag(),
                                             res.exported_count,
                                             res.target_dir.display()
                                         ),
                                         UiLang::En => format!(
-                                            "[Local Agent] Exported {} selected sessions -> {}",
+                                            "[Local Agent · {}] Exported {} selected sessions -> {}",
+                                            tier.short_tag(),
                                             res.exported_count,
                                             res.target_dir.display()
                                         ),
@@ -3066,11 +3467,21 @@ impl CoachExportModal {
                             self.feedback = Some((true, e));
                         }
                     }
+
+                    render_token_estimate_pill(
+                        ui,
+                        lang,
+                        selected_len,
+                        sel_tokens,
+                        unexported_len,
+                        unexp_tokens,
+                        palette::CYAN,
+                    );
                 });
             });
     }
 
-    /// 渲染右分区：「使用网页端 AI」专属操作卡片（自选文件格式 + 导出 + 一键打开并高亮文件位置 + 说明）
+    /// 渲染右分区：「使用网页端 AI」专属操作卡片（自选文件格式 + 复用顶栏档位导出 + 一键打开文件位置）
     fn render_web_ai_zone(
         &mut self,
         ui: &mut egui::Ui,
@@ -3081,6 +3492,16 @@ impl CoachExportModal {
     ) {
         let unexported_len = unexported_targets.len();
         let selected_len = selected_entries.len();
+        let unexp_tokens = estimate_batch_export_tokens(
+            unexported_targets,
+            self.batch_replay_tier,
+            Some(self.web_export_format),
+        );
+        let sel_tokens = estimate_batch_export_tokens(
+            selected_entries,
+            self.batch_replay_tier,
+            Some(self.web_export_format),
+        );
 
         egui::Frame::none()
             .fill(palette::BG_CARD)
@@ -3124,7 +3545,7 @@ impl CoachExportModal {
                     );
                     egui::ComboBox::from_id_source("coach_web_export_format")
                         .selected_text(self.web_export_format.label_i18n(lang))
-                        .width(195.0)
+                        .width(230.0)
                         .show_ui(ui, |ui| {
                             for fmt in WebAiExportFormat::ALL {
                                 ui.selectable_value(
@@ -3135,40 +3556,11 @@ impl CoachExportModal {
                                 .on_hover_text(fmt.short_hint_i18n(lang));
                             }
                         });
-
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(tr(lang, "批量回放档位:", "Batch Tier:"))
-                            .size(11.5)
-                            .color(palette::TEXT_SECONDARY),
-                    );
-                    // 批量档位胶囊由 `BATCH_TIERS` 驱动，保证「可批量导出的档位」只有一处权威定义
-                    let mut tier_value = self.batch_replay_tier;
-                    let tier_pills: Vec<(AiReplayDetailTier, &str)> =
-                        AiReplayDetailTier::BATCH_TIERS
-                            .iter()
-                            .map(|tier| {
-                                let label = match tier {
-                                    AiReplayDetailTier::Tier1Summary => {
-                                        tr(lang, "一档·省流 (~1k/局)", "L1 Summary (~1k)")
-                                    }
-                                    _ => tr(
-                                        lang,
-                                        "二档·关键回放 (~4.5k/局)",
-                                        "L2 Key Replay (~4.5k)",
-                                    ),
-                                };
-                                (*tier, label)
-                            })
-                            .collect();
-                    if render_segmented_pill_bar(ui, &mut tier_value, &tier_pills) {
-                        self.batch_replay_tier = tier_value;
-                    }
                 });
                 ui.add_space(3.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(self.batch_replay_tier.hint_i18n(lang))
+                        RichText::new(self.web_export_format.short_hint_i18n(lang))
                             .size(10.5)
                             .color(palette::TEXT_MUTED),
                     )
@@ -3204,7 +3596,27 @@ impl CoachExportModal {
                     .rounding(Rounding::same(8.0))
                     .min_size(Vec2::new(0.0, 29.0));
 
-                    if ui.add_enabled(selected_len > 0, web_sel_btn).clicked() {
+                    let web_sel_hover = match lang {
+                        UiLang::Zh => format!(
+                            "打包已勾选的 {} 局（.{}），交给 AI 分析预计约 {} Token（当前：{}）",
+                            selected_len,
+                            self.web_export_format.extension(),
+                            format_token_count(sel_tokens),
+                            self.batch_replay_tier.label_i18n(lang)
+                        ),
+                        UiLang::En => format!(
+                            "Bundles {} selected runs (.{}), ~{} Tokens for AI analysis ({})",
+                            selected_len,
+                            self.web_export_format.extension(),
+                            format_token_count(sel_tokens),
+                            self.batch_replay_tier.short_tag()
+                        ),
+                    };
+                    if ui
+                        .add_enabled(selected_len > 0, web_sel_btn)
+                        .on_hover_text(web_sel_hover)
+                        .clicked()
+                    {
                         match export_sessions_for_web_ai_with_tier(
                             save_dir,
                             selected_entries,
@@ -3219,13 +3631,15 @@ impl CoachExportModal {
                                     false,
                                     match lang {
                                         UiLang::Zh => format!(
-                                            "【网页端 AI】已生成 {} 局 {} 文件：{}（可点右侧「打开导出文件位置」直接上传）",
+                                            "【网页端 AI · {}】已生成 {} 局 {} 文件：{}（可点右侧「打开导出文件位置」直接上传）",
+                                            self.batch_replay_tier.short_tag(),
                                             res.exported_count,
                                             self.web_export_format.extension().to_uppercase(),
                                             res.output_file.display()
                                         ),
                                         UiLang::En => format!(
-                                            "[Web AI] Exported {} runs to {} (click Open Export Location to upload)",
+                                            "[Web AI · {}] Exported {} runs to {} (click Open Export Location to upload)",
+                                            self.batch_replay_tier.short_tag(),
                                             res.exported_count,
                                             res.output_file.display()
                                         ),
@@ -3261,7 +3675,27 @@ impl CoachExportModal {
                     .rounding(Rounding::same(8.0))
                     .min_size(Vec2::new(0.0, 29.0));
 
-                    if ui.add_enabled(unexported_len > 0, web_unexp_btn).clicked() {
+                    let web_unexp_hover = match lang {
+                        UiLang::Zh => format!(
+                            "一键打包未导出的 {} 局（.{}），交给 AI 分析预计约 {} Token（当前：{}）",
+                            unexported_len,
+                            self.web_export_format.extension(),
+                            format_token_count(unexp_tokens),
+                            self.batch_replay_tier.label_i18n(lang)
+                        ),
+                        UiLang::En => format!(
+                            "Bundles {} unexported runs (.{}), ~{} Tokens for AI analysis ({})",
+                            unexported_len,
+                            self.web_export_format.extension(),
+                            format_token_count(unexp_tokens),
+                            self.batch_replay_tier.short_tag()
+                        ),
+                    };
+                    if ui
+                        .add_enabled(unexported_len > 0, web_unexp_btn)
+                        .on_hover_text(web_unexp_hover)
+                        .clicked()
+                    {
                         match export_sessions_for_web_ai_with_tier(
                             save_dir,
                             unexported_targets,
@@ -3275,12 +3709,14 @@ impl CoachExportModal {
                                     false,
                                     match lang {
                                         UiLang::Zh => format!(
-                                            "【网页端 AI】已打包 {} 局至：{}（可点右侧「打开导出文件位置」直接上传）",
+                                            "【网页端 AI · {}】已打包 {} 局至：{}（可点右侧「打开导出文件位置」直接上传）",
+                                            self.batch_replay_tier.short_tag(),
                                             res.exported_count,
                                             res.output_file.display()
                                         ),
                                         UiLang::En => format!(
-                                            "[Web AI] Bundled {} unexported runs to {}",
+                                            "[Web AI · {}] Bundled {} unexported runs to {}",
+                                            self.batch_replay_tier.short_tag(),
                                             res.exported_count,
                                             res.output_file.display()
                                         ),
@@ -3312,6 +3748,16 @@ impl CoachExportModal {
                             self.feedback = Some((true, e));
                         }
                     }
+
+                    render_token_estimate_pill(
+                        ui,
+                        lang,
+                        selected_len,
+                        sel_tokens,
+                        unexported_len,
+                        unexp_tokens,
+                        palette::VIOLET,
+                    );
                 });
             });
     }
@@ -3443,8 +3889,8 @@ impl CoachExportModal {
                                             tr(lang, "3. 操作步骤", "3. Steps"),
                                             tr(
                                                 lang,
-                                                "① 点击「一键导出未导出且未分析」或勾选对局后点「导出已勾选」，JSON 会保存到 exported_sessions/；\n② 点「打开 AI Coach 目录」，将该目录作为工作区让本地 Agent 打开；\n③ 直接对 Agent 说“帮我分析新导出的对局并记录进记忆”；\n④ Agent 分析完会自动回写 state/coach_state.json 与 memory/，回到本页面点「刷新状态」，对应对局会变为翠绿色「已分析」，下次一键导出自动跳过。",
-                                                "1) Click Export All Unexported or Export Selected -> saves JSONs to exported_sessions/.\n2) Click Open AI Coach Folder and open it in your local AI Agent.\n3) Ask the agent to analyze newly exported runs and update memory.\n4) Click Refresh here: analyzed runs turn Emerald Green and are skipped on future one-click exports.",
+                                                "① 在顶栏选择「回放与 Token 档位」（一档约 1,000 Token/局省流看多局趋势；二档约 4,500 Token/局含 350ms 空枪微回放，推荐日常主力）；若某局需全程 10Hz 轨迹与 125Hz 侧车，点列表行右侧「导出完整回放」；\n② 点击「一键导出未导出且未分析」或勾选后点「导出已勾选」，文件会按档位瘦身写入 exported_sessions/（原始 output/sessions/ 保持原样不变）；\n③ 点「打开 AI Coach 目录」让本地 Agent 打开工作区并分析，完成后点「刷新状态」同步翠绿色「已分析」。",
+                                                "1) Pick Replay & Token Tier in the top bar (L1 ~1,000 Tokens/run for trends, L2 ~4,500 Tokens/run with 350ms micro-replays, Recommended); use per-row Export Full Replay when needed.\n2) Click Export All Unexported or Export Selected -> writes tier-compacted JSONs to exported_sessions/ (raw output/sessions/ stays untouched).\n3) Open AI Coach Folder in your local Agent, then click Refresh here to sync Emerald Green Analyzed status.",
                                             ),
                                             palette::TEXT_SECONDARY,
                                         );
@@ -3488,8 +3934,8 @@ impl CoachExportModal {
                                                 "{}\n{}",
                                                 tr(
                                                     lang,
-                                                    "① 在右侧「导出文件类型」选好格式（默认推荐 Markdown .md）；\n② 勾选要分析的对局点「导出已勾选」，或直接点「一键打包未导出」生成汇总文件；\n③ 点击「打开导出文件位置」会直接打开下方目录并自动高亮选中刚导出的文件，拖进网页 AI 对话框即可：",
-                                                    "1) Pick File Type (Markdown .md recommended).\n2) Select sessions and click Export Selected, or click Bundle Unexported.\n3) Click Open Export Location to highlight the generated file and drag it into your Web AI chat:",
+                                                    "① 在顶栏选好「回放与 Token 档位」（本地 Agent 与网页端共用），在右侧选好「文件类型」（默认推荐 Markdown .md）；\n② 勾选对局点「导出已勾选」，或点「一键打包未导出」生成汇总文件；\n③ 点击「打开导出文件位置」会打开下方目录并高亮刚导出的文件，拖进网页对话框即可：",
+                                                    "1) Pick Replay Tier in the top shared bar and File Type on the right (Markdown .md recommended).\n2) Select sessions and click Export Selected, or click Bundle Unexported.\n3) Click Open Export Location to highlight the generated file and drag it into your Web AI chat:",
                                                 ),
                                                 web_dir.display()
                                             ),
@@ -3535,7 +3981,7 @@ impl CoachExportModal {
         }
     }
 
-    /// 渲染单局「三档完整回放」导出的 Token 消耗预估与适用范围二次确认弹窗
+    /// 渲染单局「导出完整回放（三档）」导出的 Token 消耗预估与适用范围二次确认弹窗
     fn render_tier3_confirm_modal(
         &mut self,
         ctx: &egui::Context,
@@ -3569,8 +4015,8 @@ impl CoachExportModal {
             close_confirm = true;
         }
 
-        let dlg_w = (screen_rect.width() * 0.54).clamp(520.0, 700.0);
-        let dlg_h = (screen_rect.height() * 0.62).clamp(400.0, 540.0);
+        let dlg_w = (screen_rect.width() * 0.56).clamp(540.0, 720.0);
+        let dlg_h = (screen_rect.height() * 0.66).clamp(430.0, 570.0);
         let dlg_size = Vec2::new(dlg_w, dlg_h);
         let dlg_pos = screen_rect.center() - dlg_size * 0.5;
 
@@ -3616,7 +4062,7 @@ impl CoachExportModal {
                         ui.separator();
                         ui.add_space(8.0);
 
-                        let body_h = (ui.available_height() - 46.0).max(180.0);
+                        let body_h = (ui.available_height() - 78.0).max(160.0);
                         egui::ScrollArea::vertical()
                             .id_source("ai_coach_tier3_confirm_scroll")
                             .max_height(body_h)
@@ -3667,11 +4113,11 @@ impl CoachExportModal {
                                     ),
                                     &match lang {
                                         UiLang::Zh => format!(
-                                            "• 一档（仅全局统计）：约 ~{} Tokens\n• 二档（完整复盘 + 空枪/脱靶前 350ms 慢动作微回放）：约 ~{} Tokens【推荐日常使用】\n• 三档（二档 + 整局 10Hz 每 100ms 连续靶面轨迹流）：约 ~{} Tokens\n  （注：相比未经优化的原始 125Hz JSON 直出 ~{} Tokens，本三档已为您节省约 {:.0}% Token）",
-                                            confirm.est_tier1_tokens,
-                                            confirm.est_tier2_tokens,
-                                            confirm.est_tier3_tokens,
-                                            confirm.est_raw_125hz_tokens,
+                                            "• 一档（仅全局统计）：约 {} Token\n• 二档（完整复盘 + 空枪/脱靶前 350ms 慢动作微回放）：约 {} Token【推荐日常使用】\n• 三档（二档 + 整局 10Hz 每 100ms 连续靶面轨迹流）：约 {} Token\n  （注：相比未经优化的原始 125Hz JSON 直出约 {} Token，本三档已为您节省约 {:.0}% Token）",
+                                            format_token_count(confirm.est_tier1_tokens),
+                                            format_token_count(confirm.est_tier2_tokens),
+                                            format_token_count(confirm.est_tier3_tokens),
+                                            format_token_count(confirm.est_raw_125hz_tokens),
                                             if confirm.est_raw_125hz_tokens > confirm.est_tier3_tokens {
                                                 100.0 * (1.0 - confirm.est_tier3_tokens as f64 / confirm.est_raw_125hz_tokens.max(1) as f64)
                                             } else {
@@ -3680,15 +4126,15 @@ impl CoachExportModal {
                                         ),
                                         UiLang::En => format!(
                                             "• Tier 1 (Global Summary): ~{} Tokens\n• Tier 2 (Full Report + 350ms Pre-Miss Micro-Replays): ~{} Tokens [Recommended]\n• Tier 3 (Tier 2 + Full-Run 10Hz Continuous Trajectory Stream): ~{} Tokens\n  (Saves ~{:.0}% vs raw unoptimized 125Hz JSON dump at ~{} Tokens)",
-                                            confirm.est_tier1_tokens,
-                                            confirm.est_tier2_tokens,
-                                            confirm.est_tier3_tokens,
+                                            format_token_count(confirm.est_tier1_tokens),
+                                            format_token_count(confirm.est_tier2_tokens),
+                                            format_token_count(confirm.est_tier3_tokens),
                                             if confirm.est_raw_125hz_tokens > confirm.est_tier3_tokens {
                                                 100.0 * (1.0 - confirm.est_tier3_tokens as f64 / confirm.est_raw_125hz_tokens.max(1) as f64)
                                             } else {
                                                 0.0
                                             },
-                                            confirm.est_raw_125hz_tokens
+                                            format_token_count(confirm.est_raw_125hz_tokens)
                                         ),
                                     },
                                     palette::SKY,
@@ -3715,22 +4161,64 @@ impl CoachExportModal {
                                 );
                             });
 
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(tr(lang, "导出目标:", "Export Target:"))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(palette::TEXT_SECONDARY),
+                            );
+                            let mut target_val = self.tier3_export_target;
+                            if render_segmented_pill_bar(
+                                ui,
+                                &mut target_val,
+                                &[
+                                    (
+                                        Tier3ExportTarget::LocalAgent,
+                                        tr(
+                                            lang,
+                                            "本地 Agent (主力 · 写入 exported_sessions + 125Hz 侧车)",
+                                            "Local Agent (Primary · exported_sessions + 125Hz sidecar)",
+                                        ),
+                                    ),
+                                    (
+                                        Tier3ExportTarget::WebAi,
+                                        tr(
+                                            lang,
+                                            "网页端 AI (生成单文件上传)",
+                                            "Web AI (Single Upload File)",
+                                        ),
+                                    ),
+                                ],
+                            ) {
+                                self.tier3_export_target = target_val;
+                            }
+                        });
+                        ui.add_space(6.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let primary_btn_label = match self.tier3_export_target {
+                                Tier3ExportTarget::LocalAgent => tr(
+                                    lang,
+                                    "确认导出三档给本地 Agent",
+                                    "Confirm Tier 3 -> Local Agent",
+                                ),
+                                Tier3ExportTarget::WebAi => tr(
+                                    lang,
+                                    "确认导出三档给网页端 AI",
+                                    "Confirm Tier 3 -> Web AI",
+                                ),
+                            };
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(tr(
-                                            lang,
-                                            "确认导出三档完整回放",
-                                            "Confirm Tier 3 Export",
-                                        ))
-                                        .strong()
-                                        .color(palette::TEXT_DARK),
+                                        RichText::new(primary_btn_label)
+                                            .strong()
+                                            .color(palette::TEXT_DARK),
                                     )
                                     .fill(palette::VIOLET)
                                     .rounding(Rounding::same(8.0))
-                                    .min_size(Vec2::new(152.0, 29.0)),
+                                    .min_size(Vec2::new(172.0, 29.0)),
                                 )
                                 .clicked()
                             {
@@ -3773,35 +4261,71 @@ impl CoachExportModal {
                 .iter()
                 .find(|e| canonical_session_key(e) == confirm.session_key)
             {
-                match export_sessions_for_web_ai_with_tier(
-                    save_dir,
-                    &[target_entry],
-                    self.web_export_format,
-                    chosen_tier,
-                    lang,
-                ) {
-                    Ok(res) => {
-                        self.last_web_export_file = Some(res.output_file.clone());
-                        self.feedback = Some((
-                            false,
-                            match lang {
-                                UiLang::Zh => format!(
-                                    "【网页端 AI · {}】已导出《{}》-> {}（可点右上「打开导出文件位置」上传）",
-                                    chosen_tier.short_tag(),
-                                    confirm.scenario_name,
-                                    res.output_file.display()
-                                ),
-                                UiLang::En => format!(
-                                    "[Web AI · {}] Exported '{}' -> {}",
-                                    chosen_tier.short_tag(),
-                                    confirm.scenario_name,
-                                    res.output_file.display()
-                                ),
-                            },
-                        ));
+                match self.tier3_export_target {
+                    Tier3ExportTarget::LocalAgent => {
+                        match export_sessions_to_ai_coach_with_tier(
+                            save_dir,
+                            &[target_entry],
+                            chosen_tier,
+                            lang,
+                        ) {
+                            Ok(res) => {
+                                self.reload_state(save_dir);
+                                self.feedback = Some((
+                                    false,
+                                    match lang {
+                                        UiLang::Zh => format!(
+                                            "【本地 Agent · {}】已导出《{}》-> {}",
+                                            chosen_tier.short_tag(),
+                                            confirm.scenario_name,
+                                            res.target_dir.display()
+                                        ),
+                                        UiLang::En => format!(
+                                            "[Local Agent · {}] Exported '{}' -> {}",
+                                            chosen_tier.short_tag(),
+                                            confirm.scenario_name,
+                                            res.target_dir.display()
+                                        ),
+                                    },
+                                ));
+                            }
+                            Err(err) => {
+                                self.feedback = Some((true, err));
+                            }
+                        }
                     }
-                    Err(err) => {
-                        self.feedback = Some((true, err));
+                    Tier3ExportTarget::WebAi => {
+                        match export_sessions_for_web_ai_with_tier(
+                            save_dir,
+                            &[target_entry],
+                            self.web_export_format,
+                            chosen_tier,
+                            lang,
+                        ) {
+                            Ok(res) => {
+                                self.last_web_export_file = Some(res.output_file.clone());
+                                self.feedback = Some((
+                                    false,
+                                    match lang {
+                                        UiLang::Zh => format!(
+                                            "【网页端 AI · {}】已导出《{}》-> {}（可点右上「打开导出文件位置」上传）",
+                                            chosen_tier.short_tag(),
+                                            confirm.scenario_name,
+                                            res.output_file.display()
+                                        ),
+                                        UiLang::En => format!(
+                                            "[Web AI · {}] Exported '{}' -> {}",
+                                            chosen_tier.short_tag(),
+                                            confirm.scenario_name,
+                                            res.output_file.display()
+                                        ),
+                                    },
+                                ));
+                            }
+                            Err(err) => {
+                                self.feedback = Some((true, err));
+                            }
+                        }
                     }
                 }
             }
@@ -3812,6 +4336,77 @@ impl CoachExportModal {
             self.pending_tier3_confirm = None;
         }
     }
+}
+
+/// 在导出按钮旁渲染实时「本次导出交给 AI 分析约需多少 Token」预估胶囊（优先反映已勾选，否则反映未导出待打包）
+fn render_token_estimate_pill(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    selected_len: usize,
+    sel_tokens: usize,
+    unexported_len: usize,
+    unexp_tokens: usize,
+    accent: Color32,
+) {
+    let (text, fg, stroke_col) = if selected_len > 0 {
+        let label = match lang {
+            UiLang::Zh => format!(
+                "AI 分析约需 {} Token（已选 {} 局）",
+                format_token_count(sel_tokens),
+                selected_len
+            ),
+            UiLang::En => format!(
+                "~{} Tokens for AI ({} selected)",
+                format_token_count(sel_tokens),
+                selected_len
+            ),
+        };
+        (label, accent, accent.linear_multiply(0.55))
+    } else if unexported_len > 0 {
+        let label = match lang {
+            UiLang::Zh => format!(
+                "AI 分析约需 {} Token（未导出 {} 局）",
+                format_token_count(unexp_tokens),
+                unexported_len
+            ),
+            UiLang::En => format!(
+                "~{} Tokens for AI ({} unexported)",
+                format_token_count(unexp_tokens),
+                unexported_len
+            ),
+        };
+        (label, palette::SKY, palette::SKY.linear_multiply(0.45))
+    } else {
+        let label = tr(lang, "AI 分析约需 0 Token", "~0 Tokens for AI").to_string();
+        (label, palette::TEXT_MUTED, palette::BORDER)
+    };
+
+    let hover = match lang {
+        UiLang::Zh => format!(
+            "估算本次导出后交给 AI 分析的上下文消耗（按当前档位实时估算）：\n• 若点「导出已勾选（{} 局）」：约 {} Token\n• 若点「一键导出未导出（{} 局）」：约 {} Token\n注：不含您与 AI 多轮追问的对话历史。",
+            selected_len,
+            format_token_count(sel_tokens),
+            unexported_len,
+            format_token_count(unexp_tokens)
+        ),
+        UiLang::En => format!(
+            "Estimated AI context consumption for this export:\n• Export Selected ({} runs): ~{} Tokens\n• Export Unexported ({} runs): ~{} Tokens\nNote: excludes multi-turn chat history.",
+            selected_len,
+            format_token_count(sel_tokens),
+            unexported_len,
+            format_token_count(unexp_tokens)
+        ),
+    };
+
+    egui::Frame::none()
+        .fill(palette::BG_ROOT)
+        .stroke(Stroke::new(1.0, stroke_col))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(8.0, 5.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).strong().color(fg))
+                .on_hover_text(hover);
+        });
 }
 
 fn render_help_section(ui: &mut egui::Ui, heading: &str, body: &str, body_color: Color32) {
@@ -4601,20 +5196,95 @@ mod tests {
         let sidecar_path = entry.path.parent().unwrap().join("pasu_tier_test.replay.json");
         fs::write(&sidecar_path, serde_json::to_string(&rep_data).unwrap()).unwrap();
 
-        // 1. 验证本地 Agent 导出同步复制 .replay.json 且不把 .replay.json 当成独立对局
-        let local_res = export_sessions_to_ai_coach(&save_dir, &[&entry]).unwrap();
-        assert_eq!(local_res.exported_count, 1);
-        let copied_sidecar = local_res
-            .target_dir
+        let orig_json_len = fs::metadata(&entry.path).unwrap().len() as usize;
+        let exported_json_path = ai_coach_dir_for_save_dir(&save_dir)
+            .join("exported_sessions")
+            .join("2026-11-30")
+            .join("pasu_tier_test.json");
+        let copied_sidecar = ai_coach_dir_for_save_dir(&save_dir)
+            .join("exported_sessions")
             .join("2026-11-30")
             .join("pasu_tier_test.replay.json");
-        assert!(copied_sidecar.is_file(), "本地 Agent 导出应同步拷贝 .replay.json 侧车");
+        let manifest_path = ai_coach_dir_for_save_dir(&save_dir)
+            .join("exported_sessions")
+            .join("manifest.json");
+
+        // 1a. 本地 Agent L1：剥离 shot_events，不嵌入 replay_ai_digest，不拷贝 .replay.json
+        let res_a1 = export_sessions_to_ai_coach_with_tier(
+            &save_dir,
+            &[&entry],
+            AiReplayDetailTier::Tier1Summary,
+            UiLang::Zh,
+        )
+        .unwrap();
+        assert_eq!(res_a1.exported_count, 1);
+        assert!(!copied_sidecar.is_file(), "L1 不应拷贝 .replay.json 侧车");
+        let j_a1: Value = serde_json::from_str(&fs::read_to_string(&exported_json_path).unwrap()).unwrap();
+        assert_eq!(j_a1["export_replay_tier"], "L1");
+        assert!(j_a1.get("shot_events").is_none());
+        assert!(j_a1.get("shot_events_compact_csv").is_none());
+        assert!(j_a1.get("replay_ai_digest").is_none());
+        let mf_a1 = fs::read_to_string(&manifest_path).unwrap();
+        assert!(mf_a1.contains("\"replay_tier\": \"L1\""));
+
+        // 1b. 本地 Agent L2（默认推荐）：紧凑 CSV + 350ms 微回放，不拷贝数百 KB 原始 .replay.json，且体积显著小于原 JSON
+        let res_a2 = export_sessions_to_ai_coach(&save_dir, &[&entry]).unwrap();
+        assert_eq!(res_a2.exported_count, 1);
+        assert!(!copied_sidecar.is_file(), "L2 不应拷贝原始 .replay.json 侧车");
+        let raw_a2 = fs::read_to_string(&exported_json_path).unwrap();
+        assert!(
+            raw_a2.len() < orig_json_len,
+            "L2 瘦身 JSON ({}) 应显著小于原始 JSON ({})",
+            raw_a2.len(),
+            orig_json_len
+        );
+        let j_a2: Value = serde_json::from_str(&raw_a2).unwrap();
+        assert_eq!(j_a2["export_replay_tier"], "L2");
+        assert!(j_a2.get("shot_events").is_none());
+        let csv_a2 = j_a2["shot_events_compact_csv"].as_str().unwrap();
+        assert!(csv_a2.contains("id,t_s,hit,u_r,v_r"));
+        let dig_a2 = j_a2["replay_ai_digest"].as_str().unwrap();
+        assert!(dig_a2.contains("Miss#1"));
+        assert!(!dig_a2.contains("t_s,pitch_deg,yaw_deg,aim_spd_deg_s"));
+
+        // 1c. 本地 Agent L3：嵌入 10Hz 全程轨迹并同步拷贝 .replay.json，且不把 .replay.json 误识别为第二局
+        let res_a3 = export_sessions_to_ai_coach_with_tier(
+            &save_dir,
+            &[&entry],
+            AiReplayDetailTier::Tier3FullTrajectory,
+            UiLang::Zh,
+        )
+        .unwrap();
+        assert_eq!(res_a3.exported_count, 1);
+        assert!(copied_sidecar.is_file(), "L3 导出应同步拷贝 .replay.json 侧车");
+        let j_a3: Value = serde_json::from_str(&fs::read_to_string(&exported_json_path).unwrap()).unwrap();
+        assert_eq!(j_a3["export_replay_tier"], "L3");
+        assert!(j_a3["replay_ai_digest"]
+            .as_str()
+            .unwrap()
+            .contains("t_s,pitch_deg,yaw_deg,aim_spd_deg_s"));
+        let mf_a3 = fs::read_to_string(&manifest_path).unwrap();
+        assert!(mf_a3.contains("\"replay_rel_path\""));
+        assert!(mf_a3.contains("\"replay_tier\": \"L3\""));
         let reloaded_state = load_coach_state(&ai_coach_dir_for_save_dir(&save_dir));
         assert_eq!(
             reloaded_state.exported.len(),
             1,
             "扫描 exported_sessions 时不得将 .replay.json 误识别为第二局会话"
         );
+
+        // 1d. 降档回 L1 重新导出时应自动清理旧 L3 侧车，且原始 sessions/ 文件丝毫未变
+        let _ = export_sessions_to_ai_coach_with_tier(
+            &save_dir,
+            &[&entry],
+            AiReplayDetailTier::Tier1Summary,
+            UiLang::Zh,
+        )
+        .unwrap();
+        assert!(!copied_sidecar.is_file(), "降档导出 L1 后应清理残留的旧 .replay.json");
+        assert!(sidecar_path.is_file(), "原始 sessions/ 下的 .replay.json 必须保持原样");
+        let orig_after: Value = serde_json::from_str(&fs::read_to_string(&entry.path).unwrap()).unwrap();
+        assert_eq!(orig_after["shot_events"].as_array().unwrap().len(), 20);
 
         // 2. 验证三档导出与 Token 递进关系：L1 < L2 < L3，且 L2 包含 350ms 微回放、L3 包含 10Hz 全程轨迹
         let r_l1 = export_sessions_for_web_ai_with_tier(
@@ -4658,6 +5328,137 @@ mod tests {
         assert!(est.has_replay_sidecar);
         assert!(est.est_tier1_tokens < est.est_tier2_tokens);
         assert!(est.est_tier2_tokens < est.est_tier3_tokens);
+
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn test_token_formatting_and_batch_estimation_and_hover_hints() {
+        assert_eq!(format_token_count(0), "0");
+        assert_eq!(format_token_count(950), "950");
+        assert_eq!(format_token_count(1050), "1,050");
+        assert_eq!(format_token_count(212498), "212,498");
+
+        let save_dir = temp_dir_for_test("batch_token_est");
+        let e1 = mk_entry(&save_dir, "2026-11-30", "est_1.json", "1wall 6targets small");
+        let e2 = mk_entry(&save_dir, "2026-11-30", "est_2.json", "VT Pasu Novice S5");
+        let refs = [&e1, &e2];
+
+        assert_eq!(
+            estimate_batch_export_tokens(&[], AiReplayDetailTier::Tier2KeyReplay, None),
+            0
+        );
+
+        let t1_agent = estimate_batch_export_tokens(&refs, AiReplayDetailTier::Tier1Summary, None);
+        let t2_agent =
+            estimate_batch_export_tokens(&refs, AiReplayDetailTier::Tier2KeyReplay, None);
+        let t3_agent =
+            estimate_batch_export_tokens(&refs, AiReplayDetailTier::Tier3FullTrajectory, None);
+        let t2_web_md = estimate_batch_export_tokens(
+            &refs,
+            AiReplayDetailTier::Tier2KeyReplay,
+            Some(WebAiExportFormat::MarkdownPrompt),
+        );
+        let t2_web_csv = estimate_batch_export_tokens(
+            &refs,
+            AiReplayDetailTier::Tier2KeyReplay,
+            Some(WebAiExportFormat::CsvSummary),
+        );
+
+        assert!(t1_agent < t2_agent, "L1 Token 应显著低于 L2");
+        assert!(t2_agent < t3_agent, "L2 Token 应显著低于 L3");
+        assert!(t2_web_md > t2_agent, "网页端 Markdown 应包含提示词开销");
+        assert!(t2_web_csv < t1_agent, "纯表格 CSV 应比 L1 更省");
+
+        for tier in AiReplayDetailTier::BATCH_TIERS {
+            let zh = tier.hover_detail_i18n(UiLang::Zh);
+            let en = tier.hover_detail_i18n(UiLang::En);
+            assert!(zh.contains("Token") && zh.contains("会发送"));
+            assert!(en.contains("Token") && en.contains("Sends"));
+        }
+        assert!(
+            AiReplayDetailTier::Tier2KeyReplay
+                .label_i18n(UiLang::Zh)
+                .contains("推荐")
+        );
+
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    /// 回归：行内「导出完整回放」按钮不能被整行点击勾选吞掉，点击按钮中心应弹出三档确认弹窗且不误勾选该行
+    #[test]
+    fn row_full_replay_button_click_opens_tier3_confirm_modal() {
+        let ctx = egui::Context::default();
+        let save_dir = temp_dir_for_test("row_full_replay_click");
+        let e1 = mk_entry(&save_dir, "2026-12-01", "row_btn_1.json", "1wall 6targets small");
+        let sessions = vec![e1];
+        let mut modal = CoachExportModal::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 840.0));
+
+        // 第 1 帧：渲染列表，记录「导出完整回放」按钮屏幕坐标
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            },
+        );
+        // egui Area/Frame 首帧可能仍在收敛布局，补跑一帧确保坐标稳定
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            },
+        );
+        let btn_center = modal
+            .last_full_replay_btn_rect
+            .expect("列表行应渲染并记录「导出完整回放」按钮区域")
+            .center();
+
+        // 第 2/3 帧：向按钮中心发送左键按下与松开
+        let mut raw_press = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw_press.events.push(egui::Event::PointerMoved(btn_center));
+        raw_press.events.push(egui::Event::PointerButton {
+            pos: btn_center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        let _ = ctx.run(raw_press, |ctx| {
+            let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+        });
+
+        let mut raw_release = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw_release.events.push(egui::Event::PointerMoved(btn_center));
+        raw_release.events.push(egui::Event::PointerButton {
+            pos: btn_center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        let _ = ctx.run(raw_release, |ctx| {
+            let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+        });
+
+        assert!(
+            modal.pending_tier3_confirm.is_some(),
+            "点击行内「导出完整回放」按钮应弹出确认弹窗"
+        );
+        assert!(
+            modal.selected_keys.is_empty(),
+            "点击行内「导出完整回放」按钮不应误勾选该行"
+        );
 
         let _ = fs::remove_dir_all(&save_dir);
     }

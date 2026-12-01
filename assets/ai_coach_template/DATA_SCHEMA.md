@@ -92,12 +92,13 @@
 
 ## 7. 回放侧车 `<session_stem>.replay.json` 与三档高密度回放协议（Task G + AI Replay Tiers）
 
-与主报告同目录、由 `replay_file` 指向的 125Hz 2D/3D 双模侧车（导出至 `exported_sessions/` 时由桌面端自动同步复制），独立版本号 `replay_version = "1.0.0"`。
+桌面端顶栏共享的「回放与 Token 档位」同时控制本地 Agent 导出（`exported_sessions/`，主力按量计费防超支）与网页端打包导出，原始 `output/sessions/` 始终保持完整只读不变：
 
-为平衡回放时序视野与大模型 Token 消耗，桌面端导出、`ac_brief.py --replay-tier` 与 `kovaaks_mcp_server.py::read_telemetry_data` 统一支持三档回放信息分级：
-- **一档 (`L1` / `Tier1Summary`)**：仅导出全局 3D 统计与八方向/分段疲劳汇总（剥离逐发与回放帧，约 `~1,000 Tokens/局`），适合 10~30 局批量看长期走势；
-- **二档 (`L2` / `Tier2KeyReplay`，默认推荐)**：将 `shot_events` 编码为紧凑 CSV 表（省去 87% JSON 重复键名开销），并从 `.replay.json` 预投影提取 **整局 2 秒级节奏时间轴** 与 **关键空枪/脱靶前 350ms 靶面微距慢动作轨迹**（`-320ms -> -160ms -> -80ms -> -40ms -> -16ms -> 0ms` 的归一化切平面坐标 `u_r, v_r`、形状半径 `r_norm`、准星角速度与靶标速度，约 `~4,500 Tokens/局`）；
-- **三档 (`L3` / `Tier3FullTrajectory`，单局深度显微镜)**：在二档基础上追加 **整局 10Hz（每 100ms）连续预投影靶面轨迹流 CSV**（或通过 MCP `replay_start_sec` / `replay_end_sec` 拉取指定时间窗 125Hz 逐帧轨迹，约 `~12,000~25,000 Tokens/局`）。
+- **一档 (`L1` / `Tier1Summary`)**：导出 JSON 剥离 `shot_events` 与 `tracking_density_grid`、标注 `export_replay_tier = "L1"`，**不复制** `.replay.json` 侧车（约 `~1,000 Tokens/局`），适合 10~30 局批量看长期走势；
+- **二档 (`L2` / `Tier2KeyReplay`，默认推荐)**：导出 JSON 将 `shot_events` 替换为紧凑 CSV 表 `shot_events_compact_csv`（省去 87% JSON 重复键名开销），并预嵌入 `replay_ai_digest`（含 **整局 2 秒级节奏时间轴** 与 **关键空枪/脱靶前 350ms 靶面微距慢动作轨迹**：`-320ms -> -160ms -> -80ms -> -40ms -> -16ms -> 0ms` 的 `u_r, v_r`、`r_norm`、准星角速度与靶标速度），**不复制**数百 KB 的原始 `.replay.json`（约 `~4,500 Tokens/局`）；
+- **三档 (`L3` / `Tier3FullTrajectory`，单局深度显微镜)**：在二档基础上于 `replay_ai_digest` 中追加 **整局 10Hz（每 100ms）连续预投影靶面轨迹流 CSV**，本地 Agent 导出同步复制 `<stem>.replay.json` 125Hz 侧车（供 MCP `replay_start_sec` / `replay_end_sec` 拉取 <=10s 窗口的 125Hz 逐帧轨迹，约 `~12,000~25,000 Tokens/局`）。
+
+`ac_brief.py --exported` 与 `kovaaks_mcp_server.py::read_telemetry_data` 均默认自动跟随每局 `export_replay_tier`（旧存档回退 `L2`），也可按需显式传 `--replay-tier` / `replay_tier` 临时覆盖。
 
 原始 `.replay.json` 侧车底层结构：
 
