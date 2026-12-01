@@ -28,9 +28,9 @@
   - **P2-1（`gui/app.rs`）**：History 场景头新增 `逐帧数据不完整（仅保留官方成绩）` 徽章。
   - **P2-2（`scripts/package_release.ps1`）**：发布包附带 `offsets_cache.json`（缺失时告警）。
 - **测试补充**：ring_buffer 溢写跨回合污染、`Stats.csv` 暂停扣减、菜单静止段与暂停折叠、局末未开火跟枪帧、
-  开盘补偿完整/超限两态、不脱靶时间结论（共 +6 个用例）。
+  开局补偿完整/超限两态、不脱靶时间结论、首枪前帧保护（共 +7 个用例）。
 - **自动化门禁（2026-12-01 实测，工作树）**：
-  - `cargo test --offline --locked`：**198 passed; 0 failed**（165 lib + 9 main + 4 perf_reconcile + 14 stash_pairing + 6 synthetic_replay）。
+  - `cargo test --offline --locked`：**199 passed; 0 failed**（165 lib + 10 main + 4 perf_reconcile + 14 stash_pairing + 6 synthetic_replay）。
   - `cargo test --release --offline --locked`：同上全绿。
   - `cargo build --release --bin kovaaks-telemetry`：通过。
   - `py -m py_compile ac_brief.py kovaaks_mcp_server.py`：通过。

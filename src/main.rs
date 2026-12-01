@@ -305,9 +305,36 @@ mod tests {
         );
     }
 
+    /// P1-1 反例 C：按官方时长从尾部反推起点时，若首枪跳变前的帧仍落在回合跨度内，
+    /// 必须保留它，否则切片首帧已是 `shots_fired_total = 1`，`span_shots` 会少算 1 发。
     #[test]
-    fn test_standalone_distribution_fallbacks() {
-        let dir = temp_root("dist");
+    fn test_trim_keeps_pre_first_shot_frame_on_target_rewind() {
+        use kovaaks_telemetry::types::WorldFrameSnapshot;
+
+        // 0–62s 帧窗：1s 首枪、61s 末枪，官方时长 60s，因此需要从尾部反推起点。
+        let frames: Vec<_> = (0..31_001usize)
+            .map(|i| {
+                let t = i as f64 * 2.0;
+                WorldFrameSnapshot {
+                    timestamp_ms: t,
+                    active_bots_count: 1,
+                    shots_fired_total: u32::from(t >= 1_000.0) + u32::from(t >= 61_000.0),
+                    ..Default::default()
+                }
+            })
+            .collect();
+
+        let trimmed = trim_frames_to_actual_round(&frames, Some(60_000)).expect("应按时长裁头");
+        assert_eq!(
+            trimmed[0].shots_fired_total, 0,
+            "首枪前的那一帧必须保留，否则开火跨度会少算 1 发"
+        );
+        assert_eq!(span_shots(&trimmed), 2, "0→2 的两次开火跳变都必须落在帧窗内");
+        assert_eq!(trimmed[0].timestamp_ms, 0.0);
+    }
+
+    #[test]
+    fn test_standalone_distribution_fallbacks() {        let dir = temp_root("dist");
         let exe = dir.join("kovaaks-telemetry.exe");
         // 无任何标记：回退 exe 目录
         assert_eq!(resolve_data_root_from(&dir, Some(&exe)), dir);
