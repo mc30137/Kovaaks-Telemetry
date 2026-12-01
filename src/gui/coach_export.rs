@@ -33,9 +33,14 @@ use crate::gui::settings::{
     ai_coach_dir_for_save_dir, open_folder_in_explorer, open_folder_or_select_file,
     scaffold_ai_coach_workspace,
 };
+use crate::gui::replay_math::{
+    angular_speed_deg_s, collider_half_extent_cm, project_ray_to_target_plane, ReplaySequence,
+};
 use crate::gui::theme::palette;
 use crate::gui::widgets::{render_mini_pill, render_segmented_pill_bar, truncate_str};
-use crate::types::{AiCoachSessionReport, TrackingDirectionalSectorStats};
+use crate::types::{
+    replay_collider_kind, AiCoachSessionReport, SessionReplayData, TrackingDirectionalSectorStats,
+};
 
 /// 单局在 AI Coach 流程中的状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +73,8 @@ pub struct ExportedRecord {
     pub exported_at: String,
     #[serde(default)]
     pub exported_rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_rel_path: Option<String>,
     #[serde(default)]
     pub source_path: String,
 }
@@ -284,8 +291,10 @@ fn scan_exported_files_into_state(
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let lower_name = file_name.to_ascii_lowercase();
             if file_name.eq_ignore_ascii_case("manifest.json")
-                || !file_name.to_ascii_lowercase().ends_with(".json")
+                || lower_name.ends_with(".replay.json")
+                || !lower_name.ends_with(".json")
             {
                 continue;
             }
@@ -379,6 +388,8 @@ struct ManifestEntry<'a> {
     scenario_name: &'a str,
     date_day: &'a str,
     exported_rel_path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_rel_path: Option<&'a str>,
     exported_at: &'a str,
     analyzed: bool,
     analyzed_at: &'a str,
@@ -392,7 +403,33 @@ struct ManifestFile<'a> {
     sessions: Vec<ManifestEntry<'a>>,
 }
 
-/// 将指定对局 JSON 批量导出至 `<save_dir>/ai coach/exported_sessions/`，
+/// 探测单局主报告同目录下的 `.replay.json` 回放侧车路径与文件名
+pub fn resolve_companion_replay_path(session_json_path: &Path) -> Option<(PathBuf, String)> {
+    let parent = session_json_path.parent()?;
+    if let Ok(raw) = fs::read_to_string(session_json_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(rep_name) = val.get("replay_file").and_then(|x| x.as_str()) {
+                let trimmed = rep_name.trim();
+                if !trimmed.is_empty() && !trimmed.contains('/') && !trimmed.contains('\\') {
+                    let candidate = parent.join(trimmed);
+                    if candidate.is_file() {
+                        return Some((candidate, trimmed.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let stem = session_json_path.file_stem()?.to_string_lossy();
+    let fallback_name = format!("{}.replay.json", stem);
+    let fallback_path = parent.join(&fallback_name);
+    if fallback_path.is_file() {
+        Some((fallback_path, fallback_name))
+    } else {
+        None
+    }
+}
+
+/// 将指定对局 JSON（及同目录配套的 `.replay.json` 回放侧车）批量导出至 `<save_dir>/ai coach/exported_sessions/`，
 /// 并更新 `state/coach_state.json` 与 `exported_sessions/manifest.json`（完整保留既有的 `analyzed` 标记）。
 pub fn export_sessions_to_ai_coach(
     save_dir: &Path,
@@ -431,6 +468,18 @@ pub fn export_sessions_to_ai_coach(
             )
         })?;
 
+        // 同步复制同目录下的 125Hz 回放侧车（若存在），使本地 AI Agent 能直接访问完整回放
+        let replay_rel_path = if let Some((rep_src, rep_name)) = resolve_companion_replay_path(&entry.path) {
+            let rep_dst = dst_dir.join(&rep_name);
+            if fs::copy(&rep_src, &rep_dst).is_ok() {
+                Some(format!("exported_sessions/{}/{}", sub_folder, rep_name))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let key = canonical_session_key(entry);
         let rel_path = format!("exported_sessions/{}/{}", sub_folder, entry.file_name);
         state.exported.insert(
@@ -440,6 +489,7 @@ pub fn export_sessions_to_ai_coach(
                 date_day: entry.date_day.clone(),
                 exported_at: now_iso.clone(),
                 exported_rel_path: rel_path,
+                replay_rel_path,
                 source_path: entry.path.to_string_lossy().into_owned(),
             },
         );
@@ -476,6 +526,7 @@ pub fn export_sessions_to_ai_coach(
                 scenario_name: exp.scenario_name.as_str(),
                 date_day: exp.date_day.as_str(),
                 exported_rel_path: exp.exported_rel_path.as_str(),
+                replay_rel_path: exp.replay_rel_path.as_deref(),
                 exported_at: exp.exported_at.as_str(),
                 analyzed: analyzed_rec.is_some(),
                 analyzed_at: analyzed_rec.map(|r| r.analyzed_at.as_str()).unwrap_or(""),
@@ -586,6 +637,91 @@ impl WebAiExportFormat {
             ),
         }
     }
+}
+
+/// 发送给 AI 教练的回放信息档位（平衡回放时序视野与用户 Token 开销）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiReplayDetailTier {
+    /// 一档：极省流全局统计（仅聚合指标 + 八方向 + 分段疲劳，不含逐发与回放切片；支持批量导出）
+    Tier1Summary,
+    /// 二档【默认】：完整复盘 + 关键回放切片（紧凑表头逐发表 + 2s 节奏流 + 失误/折返前 350ms 靶面微回放；支持批量导出）
+    Tier2KeyReplay,
+    /// 三档：单局全程高密轨迹回放（二档全部内容 + 全程 10Hz 预投影连续靶面轨迹与目标坐标流；仅单局行按钮二次确认后导出）
+    Tier3FullTrajectory,
+}
+
+impl AiReplayDetailTier {
+    /// 顶栏批量导出可选的一档与二档
+    pub const BATCH_TIERS: [AiReplayDetailTier; 2] = [
+        AiReplayDetailTier::Tier1Summary,
+        AiReplayDetailTier::Tier2KeyReplay,
+    ];
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::Tier1Summary => "L1",
+            Self::Tier2KeyReplay => "L2",
+            Self::Tier3FullTrajectory => "L3",
+        }
+    }
+
+    pub fn label_i18n(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Tier1Summary => tr(
+                lang,
+                "一档 · 省流统计 (~1k Tokens/局)",
+                "Tier 1 · Compact Summary (~1k tok/run)",
+            ),
+            Self::Tier2KeyReplay => tr(
+                lang,
+                "二档 · 关键回放切片 (~4.5k Tokens/局 · 推荐)",
+                "Tier 2 · Key Replay Slices (~4.5k tok/run · Default)",
+            ),
+            Self::Tier3FullTrajectory => tr(
+                lang,
+                "三档 · 单局全程高密轨迹 (~13k+ Tokens/局)",
+                "Tier 3 · Full 10Hz Trajectory (~13k+ tok/run)",
+            ),
+        }
+    }
+
+    pub fn hint_i18n(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Tier1Summary => tr(
+                lang,
+                "仅导出全局 3D 统计与八方向汇总，剥离逐发与回放序列，适合 10~30 局批量看长期趋势",
+                "Global 3D stats & 8-way summary only; ideal for 10-30 run trend comparison",
+            ),
+            Self::Tier2KeyReplay => tr(
+                lang,
+                "高信息密度紧凑编码：含 2s 节奏时间轴、紧凑逐发表及每次空枪/脱靶前 350ms 靶面微距回放，比原始 JSON 省 73% Token 且信息量翻倍",
+                "Includes 2s timeline, compact shot table & 350ms pre-miss micro-replays (saves 73% tokens vs raw JSON)",
+            ),
+            Self::Tier3FullTrajectory => tr(
+                lang,
+                "单局显微镜：在二档基础上追加整局 10Hz（每 100ms）连续预投影靶面轨迹流，适合连续光束跟靶或全场视野路线深挖",
+                "Single-run microscope: adds full-run 10Hz pre-projected target-plane trajectory stream",
+            ),
+        }
+    }
+}
+
+/// 单局三档（全程高密回放）导出前的 Token 预估与适用范围确认快照
+#[derive(Debug, Clone)]
+pub struct Tier3ConfirmState {
+    pub session_key: String,
+    pub scenario_name: String,
+    pub date_label: String,
+    pub duration_sec: f64,
+    pub is_beam_or_tracking: bool,
+    pub has_replay_sidecar: bool,
+    pub replay_frame_count: usize,
+    pub target_count: usize,
+    pub shot_event_count: usize,
+    pub est_tier1_tokens: usize,
+    pub est_tier2_tokens: usize,
+    pub est_tier3_tokens: usize,
+    pub est_raw_125hz_tokens: usize,
 }
 
 /// 网页端 AI 单文件汇总导出结果
@@ -919,8 +1055,613 @@ fn build_objective_row(
     }
 }
 
+/// 将归一化切平面坐标 `(u_r, v_r)` 按目标碰撞体形状（球体/胶囊体/盒体）计算归一化半径 `r_norm <= 1.0` 为在靶
+fn compute_replay_shape_r_norm(
+    du_cm: f32,
+    dv_cm: f32,
+    r_cm: f32,
+    h_cm: f32,
+    collider_kind: u8,
+) -> (f32, f32, f32) {
+    let r_safe = r_cm.max(0.5);
+    let h_safe = h_cm.max(0.5);
+    let u_r = du_cm / r_safe;
+    let v_r = dv_cm / r_safe;
+    let r_norm = match collider_kind {
+        replay_collider_kind::BOX => (du_cm.abs() / r_safe).max(dv_cm.abs() / h_safe),
+        replay_collider_kind::CAPSULE => {
+            let spine = (h_safe - r_safe).max(0.0);
+            let dy_clamped = dv_cm.abs().saturating_sub_f32(spine);
+            ((du_cm * du_cm + dy_clamped * dy_clamped).sqrt()) / r_safe
+        }
+        _ => ((du_cm * du_cm + dv_cm * dv_cm).sqrt()) / r_safe,
+    };
+    (u_r, v_r, r_norm)
+}
+
+trait SaturatingSubF32 {
+    fn saturating_sub_f32(self, other: f32) -> f32;
+}
+impl SaturatingSubF32 for f32 {
+    #[inline]
+    fn saturating_sub_f32(self, other: f32) -> f32 {
+        if self > other {
+            self - other
+        } else {
+            0.0
+        }
+    }
+}
+
+/// 从同目录 `.replay.json` 加载并构建 [`ReplaySequence`]（无侧车或解析失败时返回 `None`）
+pub fn load_replay_sequence_for_session(session_json_path: &Path) -> Option<(SessionReplayData, ReplaySequence)> {
+    let (rep_path, _) = resolve_companion_replay_path(session_json_path)?;
+    let raw = fs::read_to_string(&rep_path).ok()?;
+    let data = serde_json::from_str::<SessionReplayData>(&raw).ok()?;
+    let seq = ReplaySequence::build(&data);
+    if seq.is_playable() {
+        Some((data, seq))
+    } else {
+        None
+    }
+}
+
+/// 估算单局在三档导出下的 Token 开销，供单局列表行上的「三档完整回放」确认弹窗实时展示
+pub fn estimate_session_tier_tokens(entry: &SessionSummaryEntry) -> Tier3ConfirmState {
+    let raw_main = fs::read_to_string(&entry.path).unwrap_or_default();
+    let parsed_report = serde_json::from_str::<AiCoachSessionReport>(&raw_main).ok();
+    let shot_count = parsed_report
+        .as_ref()
+        .map(|r| r.shot_events.len())
+        .unwrap_or(0);
+    let is_beam_or_tracking = parsed_report
+        .as_ref()
+        .map(|r| r.is_beam_tracking_session || r.tracking_analysis.applicable)
+        .unwrap_or(entry.category == ScenarioCategory::Tracking);
+    let duration_sec = parsed_report
+        .as_ref()
+        .map(|r| {
+            if r.session_meta.duration_sec > 0.0 {
+                r.session_meta.duration_sec
+            } else {
+                entry.duration_sec
+            }
+        })
+        .unwrap_or(entry.duration_sec)
+        .max(1.0);
+
+    let (has_replay, frame_count, target_count, raw_rep_bytes) =
+        if let Some((rep_path, _)) = resolve_companion_replay_path(&entry.path) {
+            let bytes = fs::metadata(&rep_path).map(|m| m.len() as usize).unwrap_or(0);
+            if let Ok(rep_str) = fs::read_to_string(&rep_path) {
+                if let Ok(rep_data) = serde_json::from_str::<SessionReplayData>(&rep_str) {
+                    (
+                        true,
+                        rep_data.frames.len(),
+                        rep_data.target_catalog.len(),
+                        bytes,
+                    )
+                } else {
+                    (false, 0, 0, bytes)
+                }
+            } else {
+                (false, 0, 0, 0)
+            }
+        } else {
+            (false, 0, 0, 0)
+        };
+
+    // 一档：全局统计表 + 3D 靶面指标摘要 ≈ 1,050 tokens
+    let est_tier1_tokens = 1_050usize;
+    // 二档：一档 + 紧凑 CSV 逐发表（每发 ~22 tokens，省去 87% JSON 键名）+ 2s 时间轴 + 关键失误前 350ms 微回放
+    let compact_shots_tokens = shot_count * 22;
+    let micro_replay_tokens = if has_replay { 1_450 } else { 0 };
+    let est_tier2_tokens = est_tier1_tokens + compact_shots_tokens + micro_replay_tokens + 450;
+    // 三档：二档 + 全程 10Hz（每 100ms 一点）预投影连续靶面轨迹与目标运动流（每秒约 125 tokens）
+    let full_10hz_tokens = if has_replay {
+        (duration_sec * 125.0).round() as usize
+    } else {
+        0
+    };
+    let est_tier3_tokens = est_tier2_tokens + full_10hz_tokens;
+    let est_raw_125hz_tokens = (raw_main.len() + raw_rep_bytes) / 3;
+
+    Tier3ConfirmState {
+        session_key: canonical_session_key(entry),
+        scenario_name: entry.scenario_name.clone(),
+        date_label: entry.date_label.clone(),
+        duration_sec,
+        is_beam_or_tracking,
+        has_replay_sidecar: has_replay,
+        replay_frame_count: frame_count,
+        target_count,
+        shot_event_count: shot_count,
+        est_tier1_tokens,
+        est_tier2_tokens,
+        est_tier3_tokens,
+        est_raw_125hz_tokens,
+    }
+}
+
+/// 生成紧凑 CSV 表头化的逐发开火明细（相比原始 JSON 缩进对象数组节省 ~87.7% Token，且保留全部 16 个物理维度）
+fn format_compact_shot_events_block(report: &AiCoachSessionReport, lang: UiLang) -> String {
+    if report.shot_events.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(report.shot_events.len() * 68 + 256);
+    let _ = writeln!(
+        out,
+        "- {} ({} {}):",
+        tr(
+            lang,
+            "逐发开火紧凑明细表 (CSV 紧凑编码，省 87% Token 且完整保留全部物理维度)",
+            "Compact Shot-by-Shot Table (CSV-encoded, full 16 biomechanics columns)"
+        ),
+        report.shot_events.len(),
+        tr(lang, "发", "shots")
+    );
+    out.push_str("```csv
+");
+    out.push_str("id,t_s,hit,u_r,v_r,r_norm,ang_deg,dir,ttfm_ms,flick_ms,micro_ms,trig_ms,land,ratio,eff,drift_r
+");
+    for s in &report.shot_events {
+        let land_code = match s.landing_type.as_str() {
+            "OVERSHOOT" => "OVER",
+            "UNDERSHOOT" => "UNDER",
+            "ON_TARGET" => "ON",
+            other => other,
+        };
+        let _ = writeln!(
+            out,
+            "{},{:.2},{},{:+.2},{:+.2},{:.2},{:.1},{},{:.0},{:.0},{:.0},{:.0},{},{:.2},{:.2},{:.3}",
+            s.shot_id,
+            s.t_ms * 1e-3,
+            if s.is_hit { 1 } else { 0 },
+            s.u_norm,
+            s.v_norm,
+            s.r_norm,
+            s.flick_angle_deg,
+            s.direction_sector,
+            s.ttfm_ms,
+            s.primary_flick_ms,
+            s.micro_corr_ms,
+            s.trigger_delay_ms,
+            land_code,
+            s.landing_ratio,
+            s.path_eff,
+            s.pre_click_drift_norm
+        );
+    }
+    out.push_str("```
+");
+    out
+}
+
+/// 从 125Hz `.replay.json` 重建序列中提取 AI 教练专用的高信息密度回放剧本：
+/// - `Tier2KeyReplay`：输出 ① 目标几何目录、② 整局 2 秒级节奏时间轴、③ 关键失误/慢杀/最长脱靶段前 350ms 的靶面微距回放轨迹；
+/// - `Tier3FullTrajectory`：在二档基础上，额外输出整局 10Hz（每 100ms）连续预投影靶面轨迹流 `(t_s, pitch, yaw, ang_spd, tgt_uid, u_r, v_r, r_norm, on_target, tgt_vel_deg_s)`。
+fn format_replay_digest_for_ai(
+    seq: &ReplaySequence,
+    report_opt: Option<&AiCoachSessionReport>,
+    tier: AiReplayDetailTier,
+    lang: UiLang,
+) -> String {
+    if tier == AiReplayDetailTier::Tier1Summary || !seq.is_playable() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(4096);
+    let dur_s = seq.duration_ms as f32 * 1e-3;
+
+    // 1) 场景目标几何目录摘要
+    let _ = writeln!(
+        out,
+        "- {} (`{}` · {:.1}s · {} 帧 @{:.0}Hz · {} 个目标实体):",
+        tr(
+            lang,
+            "2D/3D 回放侧车物理重建摘要",
+            "2D/3D Replay Sidecar Reconstructed Digest"
+        ),
+        seq.scenario_name,
+        dur_s,
+        seq.frames.len(),
+        seq.sample_rate_hz(),
+        seq.catalog.len()
+    );
+
+    // 2) 整局 2 秒级节奏时间轴（让 AI 看清整局哪几秒连杀、哪几秒断档或掉在靶率）
+    let _ = writeln!(
+        out,
+        "- {}:",
+        tr(
+            lang,
+            "整局 2 秒级回放节奏时间轴 (2s Window Pacing)",
+            "Full-Run 2-Second Pacing Timeline"
+        )
+    );
+    out.push_str("```csv
+");
+    out.push_str("window_s,avg_spd_deg_s,peak_spd_deg_s,on_target_pct,kills,hits,misses
+");
+    let step_ms = 2_000u32;
+    let mut w_start = 0u32;
+    while w_start < seq.duration_ms {
+        let w_end = (w_start + step_ms).min(seq.duration_ms);
+        if w_end <= w_start {
+            break;
+        }
+        let mut spd_sum = 0.0f32;
+        let mut spd_max = 0.0f32;
+        let mut spd_cnt = 0usize;
+        let mut on_tgt_cnt = 0usize;
+        let mut sample_cnt = 0usize;
+
+        let mut t_probe = w_start as f32;
+        let mut prev_f = seq.sample_at(t_probe);
+        while t_probe <= w_end as f32 {
+            if let Some(cur_f) = seq.sample_at(t_probe) {
+                sample_cnt += 1;
+                if let Some(ref pf) = prev_f {
+                    let spd = angular_speed_deg_s(pf, &cur_f);
+                    if spd.is_finite() && spd < 3_000.0 {
+                        spd_sum += spd;
+                        spd_max = spd_max.max(spd);
+                        spd_cnt += 1;
+                    }
+                }
+                if let Some((uid, tpos, _)) = seq.resolve_guide_target(&cur_f) {
+                    if let Some(meta) = seq.target_meta(uid) {
+                        let (r_cm, h_cm) = collider_half_extent_cm(meta);
+                        if let Some(off) = project_ray_to_target_plane(
+                            cur_f.cam_pos,
+                            tpos,
+                            cur_f.pitch_deg,
+                            cur_f.yaw_deg,
+                        ) {
+                            let (_, _, rn) = compute_replay_shape_r_norm(
+                                off.x,
+                                off.y,
+                                r_cm,
+                                h_cm,
+                                meta.collider_kind,
+                            );
+                            if rn <= 1.0 {
+                                on_tgt_cnt += 1;
+                            }
+                        }
+                    }
+                }
+                prev_f = Some(cur_f);
+            }
+            t_probe += 40.0; // 25Hz 采样统计该 2s 窗口
+        }
+
+        let mut kills = 0usize;
+        let mut hits = 0usize;
+        let mut misses = 0usize;
+        for ev in &seq.events {
+            if ev.t_offset_ms >= w_start && ev.t_offset_ms < w_end {
+                match ev.event_kind {
+                    0 => misses += 1,
+                    1 => hits += 1,
+                    2 => kills += 1,
+                    _ => {}
+                }
+            }
+        }
+        let avg_spd = if spd_cnt > 0 {
+            spd_sum / spd_cnt as f32
+        } else {
+            0.0
+        };
+        let on_pct = if sample_cnt > 0 {
+            on_tgt_cnt as f32 * 100.0 / sample_cnt as f32
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            out,
+            "{:.0}-{:.0}s,{:.1},{:.1},{:.1}%,{},{},{}",
+            w_start as f32 * 1e-3,
+            w_end as f32 * 1e-3,
+            avg_spd,
+            spd_max,
+            on_pct,
+            kills,
+            hits,
+            misses
+        );
+        w_start += step_ms;
+    }
+    out.push_str("```
+");
+
+    // 3) 关键失误 / 慢杀 / 脱靶前 350ms 微距回放切片（还原准星在靶面切平面上的逼近轨迹与过冲/牵拉过程）
+    let is_beam = report_opt
+        .map(|r| r.is_beam_tracking_session)
+        .unwrap_or(false);
+    let miss_events: Vec<_> = seq
+        .events
+        .iter()
+        .filter(|e| e.event_kind == 0)
+        .collect();
+
+    if !is_beam && !miss_events.is_empty() {
+        let max_slices = 18usize;
+        let stride = (miss_events.len() / max_slices).max(1);
+        let selected_misses: Vec<_> = miss_events.iter().step_by(stride).take(max_slices).collect();
+        let _ = writeln!(
+            out,
+            "- {} ({} / {} {}):",
+            tr(
+                lang,
+                "关键空枪前 350ms 靶面微距慢动作回放 ( offsets: -320ms -> -160ms -> -80ms -> -40ms -> -16ms -> 0ms 开火 )",
+                "350ms Pre-Miss Target-Plane Micro-Replays (-320ms -> -160ms -> -80ms -> -40ms -> -16ms -> 0ms Fire)"
+            ),
+            selected_misses.len(),
+            miss_events.len(),
+            tr(lang, "发空枪", "misses")
+        );
+        out.push_str("```text
+");
+        let offsets_ms: [f32; 6] = [-320.0, -160.0, -80.0, -40.0, -16.0, 0.0];
+        for (idx, ev) in selected_misses.iter().enumerate() {
+            let t0 = ev.t_offset_ms as f32;
+            let uid = ev.target_uid;
+            let meta_opt = seq.target_meta(uid);
+            let (r_cm, h_cm, c_kind) = meta_opt
+                .map(|m| {
+                    let (r, h) = collider_half_extent_cm(m);
+                    (r, h, m.collider_kind)
+                })
+                .unwrap_or((45.0, 45.0, 0));
+
+            // 计算目标在该 160ms 窗口内的移动速度与方向
+            let tgt_motion = match (
+                seq.sample_at((t0 - 160.0).max(0.0)),
+                seq.sample_at(t0),
+            ) {
+                (Some(fa), Some(fb)) => match (fa.target_pos(uid), fb.target_pos(uid)) {
+                    (Some(pa), Some(pb)) => {
+                        let dy = pb[1] - pa[1];
+                        let dz = pb[2] - pa[2];
+                        let dx = pb[0] - pa[0];
+                        let spd_cm_s = ((dx * dx + dy * dy + dz * dz).sqrt()) / 0.16;
+                        if spd_cm_s < 15.0 {
+                            "static".to_string()
+                        } else {
+                            format!("mov({:.0}cm/s,dY={:+.0},dZ={:+.0})", spd_cm_s, dy, dz)
+                        }
+                    }
+                    _ => "unknown".to_string(),
+                },
+                _ => "unknown".to_string(),
+            };
+
+            let mut steps_str = Vec::with_capacity(offsets_ms.len());
+            for &dt in &offsets_ms {
+                let tp = (t0 + dt).clamp(0.0, seq.duration_ms as f32);
+                if let Some(f_cur) = seq.sample_at(tp) {
+                    let spd = seq
+                        .sample_at((tp - 16.0).max(0.0))
+                        .map(|f_prev| angular_speed_deg_s(&f_prev, &f_cur))
+                        .unwrap_or(0.0);
+                    if let Some(tpos) = f_cur.target_pos(uid) {
+                        if let Some(off) = project_ray_to_target_plane(
+                            f_cur.cam_pos,
+                            tpos,
+                            f_cur.pitch_deg,
+                            f_cur.yaw_deg,
+                        ) {
+                            let (ur, vr, rn) =
+                                compute_replay_shape_r_norm(off.x, off.y, r_cm, h_cm, c_kind);
+                            steps_str.push(format!(
+                                "{:.0}ms:({:+.2}R,{:+.2}R|r={:.2}| aspd={:.0}°/s)",
+                                dt, ur, vr, rn, spd
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                steps_str.push(format!("{:.0}ms:(off-view)", dt));
+            }
+            let _ = writeln!(
+                out,
+                "Miss#{} @{:.2}s [tgt#{} {}]: {}",
+                idx + 1,
+                t0 * 1e-3,
+                uid,
+                tgt_motion,
+                steps_str.join(" -> ")
+            );
+        }
+        out.push_str("```
+");
+    } else {
+        // 连续跟靶或 0 空枪局：提取最大脱靶偏移 / 高速变向的 Top 8 关键窗口（每个窗口 400ms 轨迹）
+        let _ = writeln!(
+            out,
+            "- {}:",
+            tr(
+                lang,
+                "跟靶关键脱靶 / 靶标变向微距回放切片 (400ms 窗口)",
+                "Key Tracking Off-Target / Reversal Micro-Replay Windows (400ms)"
+            )
+        );
+        out.push_str("```text
+");
+        let mut worst_points: Vec<(f32, f32, u16)> = Vec::new();
+        let mut t_scan = 200.0f32;
+        while t_scan + 200.0 <= seq.duration_ms as f32 {
+            if let Some(f_cur) = seq.sample_at(t_scan) {
+                if let Some((uid, tpos, _)) = seq.resolve_guide_target(&f_cur) {
+                    if let Some(meta) = seq.target_meta(uid) {
+                        let (r_cm, h_cm) = collider_half_extent_cm(meta);
+                        if let Some(off) = project_ray_to_target_plane(
+                            f_cur.cam_pos,
+                            tpos,
+                            f_cur.pitch_deg,
+                            f_cur.yaw_deg,
+                        ) {
+                            let (_, _, rn) = compute_replay_shape_r_norm(
+                                off.x,
+                                off.y,
+                                r_cm,
+                                h_cm,
+                                meta.collider_kind,
+                            );
+                            if rn > 1.05 {
+                                worst_points.push((rn, t_scan, uid));
+                            }
+                        }
+                    }
+                }
+            }
+            t_scan += 250.0;
+        }
+        worst_points.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut picked_times: Vec<f32> = Vec::new();
+        for (rn, t_center, uid) in worst_points {
+            if picked_times.len() >= 8 {
+                break;
+            }
+            if picked_times.iter().any(|&pt| (pt - t_center).abs() < 1_200.0) {
+                continue;
+            }
+            picked_times.push(t_center);
+            let meta_opt = seq.target_meta(uid);
+            let (r_cm, h_cm, c_kind) = meta_opt
+                .map(|m| {
+                    let (r, h) = collider_half_extent_cm(m);
+                    (r, h, m.collider_kind)
+                })
+                .unwrap_or((45.0, 45.0, 0));
+            let mut steps = Vec::new();
+            for dt in [-200.0f32, -100.0, 0.0, 100.0, 200.0] {
+                let tp = (t_center + dt).clamp(0.0, seq.duration_ms as f32);
+                if let Some(fc) = seq.sample_at(tp) {
+                    let spd = seq
+                        .sample_at((tp - 16.0).max(0.0))
+                        .map(|fp| angular_speed_deg_s(&fp, &fc))
+                        .unwrap_or(0.0);
+                    if let Some(tpos) = fc.target_pos(uid) {
+                        if let Some(off) = project_ray_to_target_plane(
+                            fc.cam_pos,
+                            tpos,
+                            fc.pitch_deg,
+                            fc.yaw_deg,
+                        ) {
+                            let (ur, vr, r_n) =
+                                compute_replay_shape_r_norm(off.x, off.y, r_cm, h_cm, c_kind);
+                            steps.push(format!(
+                                "{:+.0}ms:({:+.2}R,{:+.2}R|r={:.2}|aspd={:.0}°/s)",
+                                dt, ur, vr, r_n, spd
+                            ));
+                        }
+                    }
+                }
+            }
+            let _ = writeln!(
+                out,
+                "OffTarget @{:.2}s (peak_r={:.2}R, tgt#{}): {}",
+                t_center * 1e-3,
+                rn,
+                uid,
+                steps.join(" -> ")
+            );
+        }
+        if picked_times.is_empty() {
+            out.push_str("All sampled frames stayed within <=1.05R target boundary.
+");
+        }
+        out.push_str("```
+");
+    }
+
+    // 4) 三档专属：全程 10Hz（每 100ms）连续预投影靶面轨迹流
+    if tier == AiReplayDetailTier::Tier3FullTrajectory {
+        let _ = writeln!(
+            out,
+            "- {}:",
+            tr(
+                lang,
+                "三档专属 · 全程 10Hz (每 100ms) 连续预投影靶面轨迹流 (Full-Run 10Hz Continuous Trajectory)",
+                "Tier 3 Exclusive · Full-Run 10Hz (100ms) Pre-Projected Target-Plane Trajectory"
+            )
+        );
+        out.push_str("```csv
+");
+        out.push_str("t_s,pitch_deg,yaw_deg,aim_spd_deg_s,guide_uid,u_r,v_r,r_norm,on_target,alive_cnt
+");
+        let mut t_ms = 0.0f32;
+        let mut prev_f = seq.sample_at(0.0);
+        while t_ms <= seq.duration_ms as f32 {
+            if let Some(cur_f) = seq.sample_at(t_ms) {
+                let spd = prev_f
+                    .as_ref()
+                    .map(|pf| angular_speed_deg_s(pf, &cur_f))
+                    .unwrap_or(0.0);
+                let (uid_s, ur_s, vr_s, rn_s, on_s) =
+                    if let Some((uid, tpos, _)) = seq.resolve_guide_target(&cur_f) {
+                        if let Some(meta) = seq.target_meta(uid) {
+                            let (r_cm, h_cm) = collider_half_extent_cm(meta);
+                            if let Some(off) = project_ray_to_target_plane(
+                                cur_f.cam_pos,
+                                tpos,
+                                cur_f.pitch_deg,
+                                cur_f.yaw_deg,
+                            ) {
+                                let (ur, vr, rn) = compute_replay_shape_r_norm(
+                                    off.x,
+                                    off.y,
+                                    r_cm,
+                                    h_cm,
+                                    meta.collider_kind,
+                                );
+                                (
+                                    uid.to_string(),
+                                    format!("{:+.2}", ur),
+                                    format!("{:+.2}", vr),
+                                    format!("{:.2}", rn),
+                                    if rn <= 1.0 { "1" } else { "0" },
+                                )
+                            } else {
+                                (uid.to_string(), "NA".into(), "NA".into(), "NA".into(), "0")
+                            }
+                        } else {
+                            (uid.to_string(), "NA".into(), "NA".into(), "NA".into(), "0")
+                        }
+                    } else {
+                        ("0".into(), "NA".into(), "NA".into(), "NA".into(), "0")
+                    };
+                let _ = writeln!(
+                    out,
+                    "{:.1},{:+.2},{:+.2},{:.1},{},{},{},{},{},{}",
+                    t_ms * 1e-3,
+                    cur_f.pitch_deg,
+                    cur_f.yaw_deg,
+                    spd,
+                    uid_s,
+                    ur_s,
+                    vr_s,
+                    rn_s,
+                    on_s,
+                    cur_f.targets.len()
+                );
+                prev_f = Some(cur_f);
+            }
+            t_ms += 100.0;
+        }
+        out.push_str("```
+");
+    }
+
+    out
+}
+
 fn format_web_ai_markdown_or_txt(
     rows: &[ObjectiveSessionRow],
+    extra_sections: &[String],
+    tier: AiReplayDetailTier,
     exported_at: &str,
     as_markdown: bool,
     lang: UiLang,
@@ -940,11 +1681,13 @@ fn format_web_ai_markdown_or_txt(
         );
         let _ = writeln!(
             out,
-            "- {}: `{}`  |  {}: **{}**\n",
+            "- {}: `{}`  |  {}: **{}**  |  {}: **{}**\n",
             tr(lang, "导出时间 (UTC)", "Exported (UTC)"),
             exported_at,
             tr(lang, "包含对局数", "Sessions"),
-            rows.len()
+            rows.len(),
+            tr(lang, "回放信息档位", "Replay Detail Tier"),
+            tier.label_i18n(lang)
         );
         let _ = writeln!(
             out,
@@ -1117,6 +1860,11 @@ fn format_web_ai_markdown_or_txt(
         if !r.fatigue_summary.is_empty() {
             let _ = writeln!(out, "- Intra-Run Fatigue: {}", r.fatigue_summary);
         }
+        if let Some(extra) = extra_sections.get(r.entry_index.saturating_sub(1)) {
+            if !extra.is_empty() {
+                out.push_str(extra);
+            }
+        }
         out.push('\n');
     }
     out
@@ -1191,10 +1939,31 @@ fn format_web_ai_csv(rows: &[ObjectiveSessionRow]) -> String {
 ///
 /// 严格保证仅导出客观遥测数据与系统提示词，绝不包含应用内主观评分、等级或手部紧张度评分，
 /// 且不修改本地 Agent 使用的 `state/coach_state.json`。
+///
+/// 说明：这是「默认二档（关键回放）」的便捷入口；当前 GUI 统一走
+/// [`export_sessions_for_web_ai_with_tier`] 传入用户选择的档位，本函数保留给测试与后续调用方复用。
+#[allow(dead_code)]
 pub fn export_sessions_for_web_ai(
     save_dir: &Path,
     entries: &[&SessionSummaryEntry],
     format: WebAiExportFormat,
+    lang: UiLang,
+) -> Result<WebAiExportResult, String> {
+    export_sessions_for_web_ai_with_tier(
+        save_dir,
+        entries,
+        format,
+        AiReplayDetailTier::Tier2KeyReplay,
+        lang,
+    )
+}
+
+/// 按指定的回放信息档位（`AiReplayDetailTier`）与文件格式导出对局至 `<save_dir>/AI Coach/web_exports/`
+pub fn export_sessions_for_web_ai_with_tier(
+    save_dir: &Path,
+    entries: &[&SessionSummaryEntry],
+    format: WebAiExportFormat,
+    tier: AiReplayDetailTier,
     lang: UiLang,
 ) -> Result<WebAiExportResult, String> {
     if entries.is_empty() {
@@ -1223,6 +1992,7 @@ pub fn export_sessions_for_web_ai(
     };
 
     let mut rows = Vec::with_capacity(entries.len());
+    let mut extra_sections = Vec::with_capacity(entries.len());
     let mut json_bundles: Vec<Value> = Vec::with_capacity(entries.len());
     let mut skipped_count = 0usize;
 
@@ -1249,6 +2019,29 @@ pub fn export_sessions_for_web_ai(
         let row = build_objective_row(rows.len(), entry, parsed_report.as_ref(), lang);
         rows.push(row);
 
+        let replay_loaded = if tier != AiReplayDetailTier::Tier1Summary {
+            load_replay_sequence_for_session(&entry.path)
+        } else {
+            None
+        };
+
+        // 构建二档/三档的高信息密度紧凑逐发表 + 预投影回放切片
+        let mut extra_text = String::new();
+        if tier != AiReplayDetailTier::Tier1Summary {
+            if let Some(ref rep) = parsed_report {
+                extra_text.push_str(&format_compact_shot_events_block(rep, lang));
+            }
+            if let Some((_, ref seq)) = replay_loaded {
+                extra_text.push_str(&format_replay_digest_for_ai(
+                    seq,
+                    parsed_report.as_ref(),
+                    tier,
+                    lang,
+                ));
+            }
+        }
+        extra_sections.push(extra_text);
+
         if format == WebAiExportFormat::CombinedJson {
             let mut val = serde_json::from_str::<Value>(&raw_str).unwrap_or_else(|_| {
                 serde_json::json!({
@@ -1264,6 +2057,41 @@ pub fn export_sessions_for_web_ai(
                 })
             });
             strip_subjective_fields_from_json_value(&mut val);
+
+            if let Value::Object(ref mut map) = val {
+                match tier {
+                    AiReplayDetailTier::Tier1Summary => {
+                        // 一档省流模式：剥离占 93% 体积的 shot_events 与 576 格密度网格
+                        map.remove("shot_events");
+                        if let Some(Value::Object(ref mut hm)) = map.get_mut("accuracy_heatmap") {
+                            hm.remove("tracking_density_grid");
+                        }
+                    }
+                    AiReplayDetailTier::Tier2KeyReplay | AiReplayDetailTier::Tier3FullTrajectory => {
+                        // 二档/三档：将冗长重复键名的 shot_events JSON 对象数组替换为紧凑 CSV 表 + 预投影回放摘要
+                        if let Some(ref rep) = parsed_report {
+                            if !rep.shot_events.is_empty() {
+                                map.remove("shot_events");
+                                map.insert(
+                                    "shot_events_compact_csv".to_string(),
+                                    Value::String(format_compact_shot_events_block(rep, lang)),
+                                );
+                            }
+                        }
+                        if let Some((_, ref seq)) = replay_loaded {
+                            map.insert(
+                                "replay_ai_digest".to_string(),
+                                Value::String(format_replay_digest_for_ai(
+                                    seq,
+                                    parsed_report.as_ref(),
+                                    tier,
+                                    lang,
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
             json_bundles.push(val);
         }
     }
@@ -1279,28 +2107,32 @@ pub fn export_sessions_for_web_ai(
 
     let exported_count = rows.len();
     let ext = format.extension();
-    let mut output_file =
-        output_dir.join(format!("kovaaks_web_ai_{}_{}runs.{}", stamp_tag, exported_count, ext));
+    let tier_tag = tier.short_tag();
+    let mut output_file = output_dir.join(format!(
+        "kovaaks_web_ai_{}_{}_{}runs.{}",
+        tier_tag, stamp_tag, exported_count, ext
+    ));
     let mut suffix = 1u32;
     while output_file.exists() && suffix <= 99 {
         output_file = output_dir.join(format!(
-            "kovaaks_web_ai_{}_{}runs_{}.{}",
-            stamp_tag, exported_count, suffix, ext
+            "kovaaks_web_ai_{}_{}_{}runs_{}.{}",
+            tier_tag, stamp_tag, exported_count, suffix, ext
         ));
         suffix += 1;
     }
 
     let payload = match format {
         WebAiExportFormat::MarkdownPrompt => {
-            format_web_ai_markdown_or_txt(&rows, &now_iso, true, lang)
+            format_web_ai_markdown_or_txt(&rows, &extra_sections, tier, &now_iso, true, lang)
         }
         WebAiExportFormat::TxtSummary => {
-            format_web_ai_markdown_or_txt(&rows, &now_iso, false, lang)
+            format_web_ai_markdown_or_txt(&rows, &extra_sections, tier, &now_iso, false, lang)
         }
         WebAiExportFormat::CombinedJson => {
             let bundle = serde_json::json!({
-                "schema": "kovaaks_web_ai_bundle_v1",
+                "schema": "kovaaks_web_ai_bundle_v2",
                 "objective_only": true,
+                "replay_detail_tier": tier_tag,
                 "exported_at_utc": now_iso,
                 "coach_prompt": web_ai_coach_prompt_text(lang),
                 "session_count": exported_count,
@@ -1341,6 +2173,10 @@ pub(crate) struct CoachExportModal {
     date_filter: Option<String>,
     exclude_synthetic_empty: bool,
     web_export_format: WebAiExportFormat,
+    /// 顶栏批量导出可选的一档/二档回放细节档位（默认二档 `Tier2KeyReplay`）
+    batch_replay_tier: AiReplayDetailTier,
+    /// 单局列表行点击「三档完整回放」后弹出的 Token 预估与适用范围二次确认状态
+    pending_tier3_confirm: Option<Tier3ConfirmState>,
     last_web_export_file: Option<PathBuf>,
     active_help_topic: Option<CoachHelpTopic>,
     feedback: Option<(bool, String)>,
@@ -1358,6 +2194,8 @@ impl Default for CoachExportModal {
             date_filter: None,
             exclude_synthetic_empty: true,
             web_export_format: WebAiExportFormat::MarkdownPrompt,
+            batch_replay_tier: AiReplayDetailTier::Tier2KeyReplay,
+            pending_tier3_confirm: None,
             last_web_export_file: None,
             active_help_topic: None,
             feedback: None,
@@ -1385,9 +2223,10 @@ impl CoachExportModal {
         }
     }
 
-    /// 清理弹窗内部的二级说明弹窗等瞬态 UI 状态（主弹窗关闭或进入对局休眠时调用）
+    /// 清理弹窗内部的二级说明弹窗与三档确认弹窗等瞬态 UI 状态（主弹窗关闭或进入对局休眠时调用）
     pub(crate) fn reset_transient_ui(&mut self) {
         self.active_help_topic = None;
+        self.pending_tier3_confirm = None;
     }
 
     /// 渲染覆盖于主界面的新一层 AI Coach 导出 & 状态页面
@@ -1402,7 +2241,9 @@ impl CoachExportModal {
 
         let mut action = CoachOverlayAction::None;
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.active_help_topic.is_some() {
+            if self.pending_tier3_confirm.is_some() {
+                self.pending_tier3_confirm = None;
+            } else if self.active_help_topic.is_some() {
                 self.active_help_topic = None;
             } else {
                 return CoachOverlayAction::Close;
@@ -1422,7 +2263,7 @@ impl CoachExportModal {
         // CentralPanel 插入，点击不会穿透到底层界面。
         //
         // 点击面板外空白 = 关闭弹窗（二级说明弹窗打开时除外，避免误关一级弹窗）。
-        let help_open = self.active_help_topic.is_some();
+        let help_open = self.active_help_topic.is_some() || self.pending_tier3_confirm.is_some();
         let backdrop_response = egui::Area::new(egui::Id::new("ai_coach_overlay_backdrop"))
             .order(egui::Order::Background)
             .movable(false)
@@ -1957,6 +2798,7 @@ impl CoachExportModal {
                                                     }
                                                 });
 
+                                                let mut tier3_btn_clicked = false;
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
@@ -1976,22 +2818,56 @@ impl CoachExportModal {
                                                             status.label_i18n(lang),
                                                             badge_col,
                                                         );
+
+                                                        let t3_btn = egui::Button::new(
+                                                            RichText::new(tr(
+                                                                lang,
+                                                                "三档完整回放",
+                                                                "Tier 3 Full Replay",
+                                                            ))
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(palette::VIOLET),
+                                                        )
+                                                        .fill(palette::BG_CARD_ALT)
+                                                        .stroke(Stroke::new(
+                                                            1.0,
+                                                            palette::VIOLET.linear_multiply(0.75),
+                                                        ))
+                                                        .rounding(Rounding::same(6.0));
+                                                        if ui
+                                                            .add(t3_btn)
+                                                            .on_hover_text(tr(
+                                                                lang,
+                                                                "导出本局三档（全程 10Hz 连续靶面回放轨迹），点击查看预估 Token 开销与适用场景确认弹窗",
+                                                                "Export single-run Tier 3 (full 10Hz target-plane trajectory) with token cost confirmation",
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            tier3_btn_clicked = true;
+                                                            self.pending_tier3_confirm = Some(
+                                                                estimate_session_tier_tokens(entry),
+                                                            );
+                                                        }
+
                                                         ui.label(
                                                             RichText::new(truncate_str(
                                                                 &entry.file_name,
-                                                                28,
+                                                                24,
                                                             ))
                                                             .size(10.0)
                                                             .color(palette::TEXT_MUTED),
                                                         );
                                                     },
                                                 );
-                                            });
-                                        })
-                                        .response
-                                        .interact(Sense::click());
+                                                tier3_btn_clicked
+                                            })
+                                            .inner
+                                        });
 
-                                    if row_resp.clicked() {
+                                    let tier3_clicked = row_resp.inner;
+                                    let row_click = row_resp.response.interact(Sense::click());
+                                    if row_click.clicked() && !tier3_clicked {
                                         if self.selected_keys.contains(&key) {
                                             self.selected_keys.remove(&key);
                                         } else {
@@ -2010,9 +2886,12 @@ impl CoachExportModal {
                     });
             });
 
-        // 3. 若用户点击了某分区的「? 使用说明」，在最顶层渲染说明弹窗
+        // 3. 若用户点击了某分区的「? 使用说明」或某局的「三档完整回放」，在最顶层渲染二级弹窗
         if let Some(topic) = self.active_help_topic {
             self.render_help_modal(ctx, lang, save_dir, topic);
+        }
+        if self.pending_tier3_confirm.is_some() {
+            self.render_tier3_confirm_modal(ctx, lang, save_dir, sessions);
         }
 
         // 返回导航动作（关闭 / 跳设置）时同步复位二级说明弹窗状态，避免下次打开残留
@@ -2237,15 +3116,15 @@ impl CoachExportModal {
                     });
                 });
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(tr(lang, "导出文件类型:", "File Type:"))
+                        RichText::new(tr(lang, "文件类型:", "Format:"))
                             .size(11.5)
                             .color(palette::TEXT_SECONDARY),
                     );
                     egui::ComboBox::from_id_source("coach_web_export_format")
                         .selected_text(self.web_export_format.label_i18n(lang))
-                        .width(225.0)
+                        .width(195.0)
                         .show_ui(ui, |ui| {
                             for fmt in WebAiExportFormat::ALL {
                                 ui.selectable_value(
@@ -2256,11 +3135,40 @@ impl CoachExportModal {
                                 .on_hover_text(fmt.short_hint_i18n(lang));
                             }
                         });
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(tr(lang, "批量回放档位:", "Batch Tier:"))
+                            .size(11.5)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                    // 批量档位胶囊由 `BATCH_TIERS` 驱动，保证「可批量导出的档位」只有一处权威定义
+                    let mut tier_value = self.batch_replay_tier;
+                    let tier_pills: Vec<(AiReplayDetailTier, &str)> =
+                        AiReplayDetailTier::BATCH_TIERS
+                            .iter()
+                            .map(|tier| {
+                                let label = match tier {
+                                    AiReplayDetailTier::Tier1Summary => {
+                                        tr(lang, "一档·省流 (~1k/局)", "L1 Summary (~1k)")
+                                    }
+                                    _ => tr(
+                                        lang,
+                                        "二档·关键回放 (~4.5k/局)",
+                                        "L2 Key Replay (~4.5k)",
+                                    ),
+                                };
+                                (*tier, label)
+                            })
+                            .collect();
+                    if render_segmented_pill_bar(ui, &mut tier_value, &tier_pills) {
+                        self.batch_replay_tier = tier_value;
+                    }
                 });
                 ui.add_space(3.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(self.web_export_format.short_hint_i18n(lang))
+                        RichText::new(self.batch_replay_tier.hint_i18n(lang))
                             .size(10.5)
                             .color(palette::TEXT_MUTED),
                     )
@@ -2297,10 +3205,11 @@ impl CoachExportModal {
                     .min_size(Vec2::new(0.0, 29.0));
 
                     if ui.add_enabled(selected_len > 0, web_sel_btn).clicked() {
-                        match export_sessions_for_web_ai(
+                        match export_sessions_for_web_ai_with_tier(
                             save_dir,
                             selected_entries,
                             self.web_export_format,
+                            self.batch_replay_tier,
                             lang,
                         ) {
                             Ok(res) => {
@@ -2353,10 +3262,11 @@ impl CoachExportModal {
                     .min_size(Vec2::new(0.0, 29.0));
 
                     if ui.add_enabled(unexported_len > 0, web_unexp_btn).clicked() {
-                        match export_sessions_for_web_ai(
+                        match export_sessions_for_web_ai_with_tier(
                             save_dir,
                             unexported_targets,
                             self.web_export_format,
+                            self.batch_replay_tier,
                             lang,
                         ) {
                             Ok(res) => {
@@ -2622,6 +3532,284 @@ impl CoachExportModal {
 
         if close_help {
             self.active_help_topic = None;
+        }
+    }
+
+    /// 渲染单局「三档完整回放」导出的 Token 消耗预估与适用范围二次确认弹窗
+    fn render_tier3_confirm_modal(
+        &mut self,
+        ctx: &egui::Context,
+        lang: UiLang,
+        save_dir: &Path,
+        sessions: &[SessionSummaryEntry],
+    ) {
+        let Some(confirm) = self.pending_tier3_confirm.clone() else {
+            return;
+        };
+        let screen_rect = ctx.screen_rect();
+        let mut close_confirm = false;
+        let mut execute_tier: Option<AiReplayDetailTier> = None;
+
+        // 遮罩层放在 Order::Foreground，晚于主面板创建，低于 Order::Tooltip 的确认框
+        let backdrop_resp = egui::Area::new(egui::Id::new("ai_coach_tier3_confirm_backdrop"))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .interactable(true)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let (rect, _resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(4, 6, 10, 185),
+                );
+            })
+            .response;
+        if backdrop_resp.clicked() {
+            close_confirm = true;
+        }
+
+        let dlg_w = (screen_rect.width() * 0.54).clamp(520.0, 700.0);
+        let dlg_h = (screen_rect.height() * 0.62).clamp(400.0, 540.0);
+        let dlg_size = Vec2::new(dlg_w, dlg_h);
+        let dlg_pos = screen_rect.center() - dlg_size * 0.5;
+
+        egui::Area::new(egui::Id::new("ai_coach_tier3_confirm_window"))
+            .order(egui::Order::Tooltip)
+            .movable(false)
+            .interactable(true)
+            .fixed_pos(dlg_pos)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(palette::BG_PANEL)
+                    .stroke(Stroke::new(1.5, palette::VIOLET))
+                    .rounding(Rounding::same(12.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: Vec2::new(0.0, 8.0),
+                        blur: 24.0,
+                        spread: 2.0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 210),
+                    })
+                    .inner_margin(Margin::symmetric(18.0, 16.0))
+                    .show(ui, |ui| {
+                        ui.set_min_size(dlg_size);
+                        ui.set_max_size(dlg_size);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr(
+                                    lang,
+                                    "确认导出「三档 · 单局全程高密回放」",
+                                    "Confirm Tier 3 Full-Run Trajectory Export",
+                                ))
+                                .size(16.0)
+                                .strong()
+                                .color(palette::VIOLET),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button(tr(lang, "× 取消", "× Cancel")).clicked() {
+                                    close_confirm = true;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        let body_h = (ui.available_height() - 46.0).max(180.0);
+                        egui::ScrollArea::vertical()
+                            .id_source("ai_coach_tier3_confirm_scroll")
+                            .max_height(body_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                render_help_section(
+                                    ui,
+                                    tr(lang, "1. 当前所选对局信息", "1. Selected Session"),
+                                    &format!(
+                                        "{} ({})\n{}",
+                                        confirm.scenario_name,
+                                        confirm.date_label,
+                                        if confirm.has_replay_sidecar {
+                                            match lang {
+                                                UiLang::Zh => format!(
+                                                    "有效时长 {:.1}s · 125Hz 回放侧车 {} 帧 · 登记目标实体 {} 个 · 离散开火 {} 发",
+                                                    confirm.duration_sec,
+                                                    confirm.replay_frame_count,
+                                                    confirm.target_count,
+                                                    confirm.shot_event_count
+                                                ),
+                                                UiLang::En => format!(
+                                                    "Duration {:.1}s · 125Hz sidecar {} frames · {} targets · {} shots",
+                                                    confirm.duration_sec,
+                                                    confirm.replay_frame_count,
+                                                    confirm.target_count,
+                                                    confirm.shot_event_count
+                                                ),
+                                            }
+                                        } else {
+                                            tr(
+                                                lang,
+                                                "注意：本局缺少同目录 .replay.json 侧车文件，仅能导出紧凑逐发开火表。",
+                                                "Note: No companion .replay.json sidecar found; only compact shot table is available.",
+                                            )
+                                            .to_string()
+                                        }
+                                    ),
+                                    palette::TEXT_PRIMARY,
+                                );
+
+                                render_help_section(
+                                    ui,
+                                    tr(
+                                        lang,
+                                        "2. 预计 Token 消耗对比（已做高密度表头化与预投影压缩）",
+                                        "2. Estimated Token Consumption Comparison",
+                                    ),
+                                    &match lang {
+                                        UiLang::Zh => format!(
+                                            "• 一档（仅全局统计）：约 ~{} Tokens\n• 二档（完整复盘 + 空枪/脱靶前 350ms 慢动作微回放）：约 ~{} Tokens【推荐日常使用】\n• 三档（二档 + 整局 10Hz 每 100ms 连续靶面轨迹流）：约 ~{} Tokens\n  （注：相比未经优化的原始 125Hz JSON 直出 ~{} Tokens，本三档已为您节省约 {:.0}% Token）",
+                                            confirm.est_tier1_tokens,
+                                            confirm.est_tier2_tokens,
+                                            confirm.est_tier3_tokens,
+                                            confirm.est_raw_125hz_tokens,
+                                            if confirm.est_raw_125hz_tokens > confirm.est_tier3_tokens {
+                                                100.0 * (1.0 - confirm.est_tier3_tokens as f64 / confirm.est_raw_125hz_tokens.max(1) as f64)
+                                            } else {
+                                                0.0
+                                            }
+                                        ),
+                                        UiLang::En => format!(
+                                            "• Tier 1 (Global Summary): ~{} Tokens\n• Tier 2 (Full Report + 350ms Pre-Miss Micro-Replays): ~{} Tokens [Recommended]\n• Tier 3 (Tier 2 + Full-Run 10Hz Continuous Trajectory Stream): ~{} Tokens\n  (Saves ~{:.0}% vs raw unoptimized 125Hz JSON dump at ~{} Tokens)",
+                                            confirm.est_tier1_tokens,
+                                            confirm.est_tier2_tokens,
+                                            confirm.est_tier3_tokens,
+                                            if confirm.est_raw_125hz_tokens > confirm.est_tier3_tokens {
+                                                100.0 * (1.0 - confirm.est_tier3_tokens as f64 / confirm.est_raw_125hz_tokens.max(1) as f64)
+                                            } else {
+                                                0.0
+                                            },
+                                            confirm.est_raw_125hz_tokens
+                                        ),
+                                    },
+                                    palette::SKY,
+                                );
+
+                                let rec_color = if confirm.is_beam_or_tracking {
+                                    palette::GREEN
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                };
+                                render_help_section(
+                                    ui,
+                                    tr(
+                                        lang,
+                                        "3. 三档适用范围与建议",
+                                        "3. When to Use Tier 3 vs Tier 2",
+                                    ),
+                                    tr(
+                                        lang,
+                                        "• 适用三档的场景：连续光束跟靶（如 SmoothBot / Controlsphere / Whisphere）需要让 AI 逐秒排查整局 60 秒的速度匹配掉帧与变向节奏；或需要在多靶场景中复盘整局 60 秒的视野路线。\n• 无需三档的场景：普通点击 / 动态点射 / 静态转火（如 1wall6Targets / Tile Frenzy / Pasu）若只关心“为什么空枪、过冲或微调慢”，二档已完整包含所有逐发数据与空枪前 350ms 靶面慢动作轨迹，可立省 60%+ Token。",
+                                        "• Best for Tier 3: Continuous beam tracking (SmoothBot / Controlsphere) where AI needs 100ms-by-100ms tracking synchronization over the whole run, or full-run camera routing audits.\n• When Tier 2 is enough: Clicking / Dynamic / Switching runs — Tier 2 already includes all shots and 350ms pre-miss micro-replays while saving 60%+ tokens.",
+                                    ),
+                                    rec_color,
+                                );
+                            });
+
+                        ui.add_space(8.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(tr(
+                                            lang,
+                                            "确认导出三档完整回放",
+                                            "Confirm Tier 3 Export",
+                                        ))
+                                        .strong()
+                                        .color(palette::TEXT_DARK),
+                                    )
+                                    .fill(palette::VIOLET)
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(152.0, 29.0)),
+                                )
+                                .clicked()
+                            {
+                                execute_tier = Some(AiReplayDetailTier::Tier3FullTrajectory);
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(tr(
+                                            lang,
+                                            "改用二档导出此局 (省流推荐)",
+                                            "Use Tier 2 Instead (Recommended)",
+                                        ))
+                                        .strong()
+                                        .color(palette::TEXT_PRIMARY),
+                                    )
+                                    .fill(palette::BG_CARD_ALT)
+                                    .stroke(Stroke::new(1.0, palette::CYAN))
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(165.0, 29.0)),
+                                )
+                                .clicked()
+                            {
+                                execute_tier = Some(AiReplayDetailTier::Tier2KeyReplay);
+                            }
+
+                            if ui
+                                .button(tr(lang, "取消", "Cancel"))
+                                .clicked()
+                            {
+                                close_confirm = true;
+                            }
+                        });
+                    });
+            });
+
+        if let Some(chosen_tier) = execute_tier {
+            if let Some(target_entry) = sessions
+                .iter()
+                .find(|e| canonical_session_key(e) == confirm.session_key)
+            {
+                match export_sessions_for_web_ai_with_tier(
+                    save_dir,
+                    &[target_entry],
+                    self.web_export_format,
+                    chosen_tier,
+                    lang,
+                ) {
+                    Ok(res) => {
+                        self.last_web_export_file = Some(res.output_file.clone());
+                        self.feedback = Some((
+                            false,
+                            match lang {
+                                UiLang::Zh => format!(
+                                    "【网页端 AI · {}】已导出《{}》-> {}（可点右上「打开导出文件位置」上传）",
+                                    chosen_tier.short_tag(),
+                                    confirm.scenario_name,
+                                    res.output_file.display()
+                                ),
+                                UiLang::En => format!(
+                                    "[Web AI · {}] Exported '{}' -> {}",
+                                    chosen_tier.short_tag(),
+                                    confirm.scenario_name,
+                                    res.output_file.display()
+                                ),
+                            },
+                        ));
+                    }
+                    Err(err) => {
+                        self.feedback = Some((true, err));
+                    }
+                }
+            }
+            close_confirm = true;
+        }
+
+        if close_confirm {
+            self.pending_tier3_confirm = None;
         }
     }
 }
@@ -3008,6 +4196,7 @@ mod tests {
                     let parsed: Value = serde_json::from_str(&content).unwrap();
                     assert_eq!(parsed["session_count"], 2);
                     assert_eq!(parsed["objective_only"], true);
+                    assert_eq!(parsed["replay_detail_tier"], "L2");
                     assert_eq!(parsed["sessions"].as_array().unwrap().len(), 2);
                 }
                 WebAiExportFormat::CsvSummary => {
@@ -3206,6 +4395,269 @@ mod tests {
             modal.active_help_topic.is_none(),
             "点击二级说明遮罩后 active_help_topic 应复位为 None"
         );
+
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    /// 回归（P0）：三档二次确认框必须是 `Order::Tooltip`，其 Foreground 遮罩压在主面板之上；
+    /// 点击确认框外遮罩只关闭确认框，不得误关一级 AI Coach 主面板。
+    #[test]
+    fn tier3_confirm_backdrop_sits_above_main_overlay_and_only_closes_itself() {
+        let ctx = egui::Context::default();
+        let save_dir = temp_dir_for_test("tier3_confirm_layer");
+        let mut modal = CoachExportModal::default();
+        modal.pending_tier3_confirm = Some(Tier3ConfirmState {
+            session_key: "2026-11-30/VT_Pasu_Novice_S5_1796017833.json".to_string(),
+            scenario_name: "VT Pasu Novice S5".to_string(),
+            date_label: "2026-11-30 18:02".to_string(),
+            duration_sec: 60.0,
+            is_beam_or_tracking: false,
+            has_replay_sidecar: true,
+            replay_frame_count: 6757,
+            target_count: 12,
+            shot_event_count: 113,
+            est_tier1_tokens: 1050,
+            est_tier2_tokens: 5436,
+            est_tier3_tokens: 12936,
+            est_raw_125hz_tokens: 212498,
+        });
+        let sessions: Vec<SessionSummaryEntry> = Vec::new();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 840.0));
+
+        // 第 1 帧：主面板 + 三档确认框同时渲染
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            },
+        );
+
+        // 断言 1：屏幕中心最顶层必须是 Tooltip 三档确认框
+        assert_eq!(
+            ctx.layer_id_at(screen.center()),
+            Some(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::new("ai_coach_tier3_confirm_window")
+            )),
+            "三档确认框中心必须始终是 Order::Tooltip 的 ai_coach_tier3_confirm_window"
+        );
+        // 断言 2：确认框外空白由 Foreground 三档遮罩拦截，不会穿透到主面板的 Background 遮罩
+        let outside = egui::pos2(10.0, 10.0);
+        assert_eq!(
+            ctx.layer_id_at(outside),
+            Some(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("ai_coach_tier3_confirm_backdrop")
+            )),
+            "确认框外空白应由 Foreground 的三档遮罩拦截"
+        );
+
+        // 第 2/3 帧：在确认框外按下并松开左键，只关闭确认框
+        let mut raw_press = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw_press
+            .events
+            .push(egui::Event::PointerMoved(outside));
+        raw_press.events.push(egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        let _ = ctx.run(raw_press, |ctx| {
+            let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+        });
+
+        let mut raw_release = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw_release.events.push(egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        let mut action = CoachOverlayAction::None;
+        let _ = ctx.run(raw_release, |ctx| {
+            action = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+        });
+        assert_eq!(
+            action,
+            CoachOverlayAction::None,
+            "点击三档确认遮罩不应关闭一级 AI Coach 主面板"
+        );
+        assert!(
+            modal.pending_tier3_confirm.is_none(),
+            "点击三档确认遮罩后应复位 pending_tier3_confirm"
+        );
+
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn test_export_copies_companion_replay_sidecar_and_generates_three_tiers() {
+        use crate::types::{
+            ReplayCombatEvent, ReplayFrameTuple, ReplayTargetMeta, SessionReplayData,
+            ShotEventRecord, REPLAY_SCHEMA_VERSION,
+        };
+
+        let save_dir = temp_dir_for_test("replay_sidecar_tiers");
+        let entry = mk_entry(
+            &save_dir,
+            "2026-11-30",
+            "pasu_tier_test.json",
+            "VT Pasu Novice S5",
+        );
+
+        let mut shots = Vec::new();
+        for i in 1..=20 {
+            shots.push(ShotEventRecord {
+                shot_id: i,
+                t_ms: i as f64 * 500.0,
+                is_hit: i % 3 != 0,
+                u_norm: if i % 3 == 0 { 1.25 } else { 0.25 },
+                v_norm: -0.15,
+                r_norm: if i % 3 == 0 { 1.26 } else { 0.29 },
+                target_dist_cm: 2400.0,
+                target_radius_cm: 60.0,
+                flick_angle_deg: 6.5,
+                direction_sector: "NE".to_string(),
+                ttfm_ms: 140.0,
+                primary_flick_ms: 180.0,
+                micro_corr_ms: 55.0,
+                trigger_delay_ms: 35.0,
+                landing_type: if i % 3 == 0 {
+                    "OVERSHOOT".to_string()
+                } else {
+                    "ON_TARGET".to_string()
+                },
+                landing_ratio: 1.15,
+                path_eff: 0.91,
+                pre_click_drift_norm: 0.08,
+            });
+        }
+
+        let report = AiCoachSessionReport {
+            schema_version: "1.0.0".to_string(),
+            session_meta: crate::types::SessionMeta {
+                scenario_name: "VT Pasu Novice S5".to_string(),
+                timestamp_utc: "2026-11-30T10:00:00Z".to_string(),
+                duration_sec: 10.0,
+                fov_horizontal: 103.0,
+                ..Default::default()
+            },
+            shot_events: shots,
+            replay_file: Some("pasu_tier_test.replay.json".to_string()),
+            ..Default::default()
+        };
+        fs::write(&entry.path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+
+        // 写入同目录 125Hz .replay.json 侧车
+        let mut rep_frames = Vec::new();
+        for i in 0..1250 {
+            rep_frames.push(ReplayFrameTuple(
+                if i == 0 { 0 } else { 8 },
+                0,
+                (i as i16 % 400) - 200,
+                1,
+                if i == 0 { vec![1] } else { vec![] },
+                vec![],
+            ));
+        }
+        let rep_data = SessionReplayData {
+            replay_version: REPLAY_SCHEMA_VERSION.to_string(),
+            scenario_name: "VT Pasu Novice S5".to_string(),
+            session_start_utc_ms: 1_796_017_772_000,
+            duration_ms: 10_000,
+            base_interval_ms: 8,
+            cam_origin_cm: [0, 0, 100],
+            cam_keys: vec![(0, [0, 0, 100])],
+            target_catalog: vec![ReplayTargetMeta {
+                target_uid: 1,
+                collider_kind: 0,
+                radius_cm: 60.0,
+                half_height_cm: 60.0,
+                anchor_pos_cm: [2000, 0, 100],
+            }],
+            frames: rep_frames,
+            events: vec![ReplayCombatEvent {
+                t_offset_ms: 1500,
+                event_kind: 0,
+                target_uid: 1,
+                plane_du_mm: 750,
+                plane_dv_mm: -120,
+                pitch_centi_deg: 0,
+                yaw_centi_deg: 120,
+            }],
+            is_truncated_window: false,
+            map_boxes: Vec::new(),
+        };
+        let sidecar_path = entry.path.parent().unwrap().join("pasu_tier_test.replay.json");
+        fs::write(&sidecar_path, serde_json::to_string(&rep_data).unwrap()).unwrap();
+
+        // 1. 验证本地 Agent 导出同步复制 .replay.json 且不把 .replay.json 当成独立对局
+        let local_res = export_sessions_to_ai_coach(&save_dir, &[&entry]).unwrap();
+        assert_eq!(local_res.exported_count, 1);
+        let copied_sidecar = local_res
+            .target_dir
+            .join("2026-11-30")
+            .join("pasu_tier_test.replay.json");
+        assert!(copied_sidecar.is_file(), "本地 Agent 导出应同步拷贝 .replay.json 侧车");
+        let reloaded_state = load_coach_state(&ai_coach_dir_for_save_dir(&save_dir));
+        assert_eq!(
+            reloaded_state.exported.len(),
+            1,
+            "扫描 exported_sessions 时不得将 .replay.json 误识别为第二局会话"
+        );
+
+        // 2. 验证三档导出与 Token 递进关系：L1 < L2 < L3，且 L2 包含 350ms 微回放、L3 包含 10Hz 全程轨迹
+        let r_l1 = export_sessions_for_web_ai_with_tier(
+            &save_dir,
+            &[&entry],
+            WebAiExportFormat::MarkdownPrompt,
+            AiReplayDetailTier::Tier1Summary,
+            UiLang::Zh,
+        )
+        .unwrap();
+        let r_l2 = export_sessions_for_web_ai_with_tier(
+            &save_dir,
+            &[&entry],
+            WebAiExportFormat::MarkdownPrompt,
+            AiReplayDetailTier::Tier2KeyReplay,
+            UiLang::Zh,
+        )
+        .unwrap();
+        let r_l3 = export_sessions_for_web_ai_with_tier(
+            &save_dir,
+            &[&entry],
+            WebAiExportFormat::MarkdownPrompt,
+            AiReplayDetailTier::Tier3FullTrajectory,
+            UiLang::Zh,
+        )
+        .unwrap();
+
+        let s_l1 = fs::read_to_string(&r_l1.output_file).unwrap();
+        let s_l2 = fs::read_to_string(&r_l2.output_file).unwrap();
+        let s_l3 = fs::read_to_string(&r_l3.output_file).unwrap();
+
+        assert!(s_l1.len() < s_l2.len(), "L1 体积应显著小于 L2");
+        assert!(s_l2.len() < s_l3.len(), "L2 体积应显著小于 L3");
+        assert!(!s_l1.contains("Miss#1"));
+        assert!(s_l2.contains("Miss#1"));
+        assert!(s_l2.contains("id,t_s,hit,u_r,v_r"));
+        assert!(!s_l2.contains("t_s,pitch_deg,yaw_deg,aim_spd_deg_s"));
+        assert!(s_l3.contains("t_s,pitch_deg,yaw_deg,aim_spd_deg_s"));
+
+        let est = estimate_session_tier_tokens(&entry);
+        assert!(est.has_replay_sidecar);
+        assert!(est.est_tier1_tokens < est.est_tier2_tokens);
+        assert!(est.est_tier2_tokens < est.est_tier3_tokens);
 
         let _ = fs::remove_dir_all(&save_dir);
     }

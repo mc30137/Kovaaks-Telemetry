@@ -33,7 +33,7 @@
 ## 1. 工作区文件地图
 
 - **Route 3 遥测导出与状态同步（由桌面客户端「AI 教练」页面维护）**：
-  - `exported_sessions/`：用户在软件界面勾选或一键导出的完整 3D 遥测 JSON（按日期子目录归档，例如 `exported_sessions/2026-11-28/Tile_Frenzy_1795857000.json`）。
+  - `exported_sessions/`：用户在软件界面勾选或一键导出的完整 3D 遥测 JSON 及同目录配套的 `*.replay.json` 125Hz 回放侧车（按日期子目录归档，例如 `exported_sessions/2026-11-28/Tile_Frenzy_1795857000.json` 与 `Tile_Frenzy_1795857000.replay.json`）。
   - `exported_sessions/manifest.json`：已导出对局索引清单（含 `session_key`、`scenario_name`、`date_day`、`exported_rel_path`、`analyzed` 与 `analyzed_at`）。
   - `state/coach_state.json`：**软件界面状态同步的核心账本**。桌面客户端读取本文件中的 `exported` 与 `analyzed` 字段，分别以青蓝色标注「已导出」、翠绿色标注「已分析」，并据此决定一键导出跳过哪些对局。
   - `DATA_SCHEMA.md`：Route 3 3D 遥测 JSON 完整字段规格说明书。
@@ -58,7 +58,7 @@
 2. **分析时（获取确定性证据）**：
    - **优先分析已导出的 Route 3 遥测局**：
      - 直接读取 `exported_sessions/` 下未分析的 `.json` 文件（结合 `DATA_SCHEMA.md` 解释 3D 质心、五环/四象限、跟靶八方向、点击前 12ms 牵拉与 8–25Hz 震颤）；
-     - 也可运行 `py ac_brief.py --exported` 一次性提取所有未分析导出局的 3D 摘要与八方向弱项（默认自动回写 `state/coach_state.json`；预览加 `--no-mark`）。
+     - 也可运行 `py ac_brief.py --exported`（支持 `--replay-tier L1|L2|L3`，默认 `L2` 自动从 `.replay.json` 还原空枪前 350ms 靶面微距慢动作轨迹与 2s 节奏流，无需直接通读数十万 Token 的原始 `.replay.json` 帧数组）一次性提取所有未分析导出局的 3D 摘要、八方向弱项与关键回放切片（默认自动回写 `state/coach_state.json`；预览加 `--no-mark`）。
    - **调用全源简报工具**（当本机有 KovaaK's `stats/*.csv`、`.perf` 或 `.krun.gz` 时）：
      - `py ac_brief.py --new`（仅分析最新未复盘对局，自动防重复；若提示没有新对局，不要复读旧数据）
      - `py ac_brief.py --scenario "<关键词>" --last 1` / `--list 15` / `--run <序号>` / `--status`
