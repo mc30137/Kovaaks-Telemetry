@@ -985,7 +985,7 @@ def collect_route3_keys_in_dir(root_dir: str) -> List[str]:
     keys: List[str] = []
     seen = set()
     for fp in sorted(glob.glob(os.path.join(root_dir, "**", "*.json"), recursive=True)):
-        if os.path.basename(fp).lower() == "manifest.json":
+        if os.path.basename(fp).lower() == "manifest.json" or fp.lower().endswith(".replay.json"):
             continue
         data = load_json(fp, None)
         if not isinstance(data, dict) or "session_meta" not in data:
@@ -1503,6 +1503,30 @@ def _route3_spatial_obs(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     return obs
 
 
+def _compact_shot_csv_rows(data: Dict[str, Any]) -> List[List[str]]:
+    """解析 L2/L3 瘦身导出中的 `shot_events_compact_csv` 数据行（跳过标题与代码块围栏）。"""
+    raw = data.get("shot_events_compact_csv")
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    rows: List[List[str]] = []
+    in_csv = False
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith("```csv"):
+            in_csv = True
+            continue
+        if s.startswith("```"):
+            if in_csv:
+                break
+            continue
+        if s.startswith("id,t_s,"):
+            in_csv = True
+            continue
+        if in_csv and s and "," in s:
+            rows.append(s.split(","))
+    return rows
+
+
 def _route3_is_beam_like(data: Dict[str, Any]) -> bool:
     """判定会话是否为“光束/点射跟靶”（非单发点击，牵拉指标不可采信）。
 
@@ -1510,7 +1534,7 @@ def _route3_is_beam_like(data: Dict[str, Any]) -> bool:
     1. 任务包 E 权威字段 `is_beam_tracking_session=true`（含连续跟靶与 `StaticSwitchingVox` 光束转火）；
     2. 连续光束跟靶（`_route3_is_continuous_tracking`）；
     3. `tracking_analysis.applicable` 为真且开火 >= 250 发；
-    4. 历史光束逐 tick 会话（`shot_events >= 300` 且四段耗时 `total_ttfs_avg < 35ms`，如旧版 `StaticSwitchingVox`）。
+    4. 历史光束逐 tick 会话（`shot_events >= 300` 或紧凑 CSV >= 300 行且四段耗时 `total_ttfs_avg < 35ms`）。
     第 4 节牵拉规则、4b 诊断口径与长期画像“点击牵拉”列共用此判定，避免两处口径分裂。
     """
     if not isinstance(data, dict):
@@ -1521,9 +1545,10 @@ def _route3_is_beam_like(data: Dict[str, Any]) -> bool:
     ic = ((data.get("session_meta") or {}).get("integrity_check") or {})
     shots = ic.get("telemetry_shots_fired") or 0
     shot_events = data.get("shot_events") or []
+    shot_cnt = len(shot_events) if shot_events else len(_compact_shot_csv_rows(data))
     rf = data.get("reaction_time_funnel_ms") or {}
     ttfs_avg = rf.get("total_ttfs_avg")
-    if len(shot_events) >= 300 and isinstance(ttfs_avg, (int, float)) and ttfs_avg < 35.0:
+    if shot_cnt >= 300 and isinstance(ttfs_avg, (int, float)) and ttfs_avg < 35.0:
         return True
     return bool(_route3_is_continuous_tracking(data) or (tr.get("applicable") and shots >= ROUTE3_BEAM_MIN_SHOTS))
 
@@ -1535,7 +1560,7 @@ def _collect_route3_sessions_with_paths() -> List[Tuple[int, str, Dict[str, Any]
     for base_dir in _route3_session_dirs():
         for fp in glob.glob(os.path.join(base_dir, "**", "*.json"), recursive=True):
             fname = os.path.basename(fp)
-            if fname.lower() == "manifest.json":
+            if fname.lower() == "manifest.json" or fname.lower().endswith(".replay.json"):
                 continue
             dedup_key = _route3_session_key(fp, {})
             if dedup_key in seen_files:
@@ -1560,68 +1585,208 @@ def _collect_route3_sessions() -> List[Tuple[int, Dict[str, Any]]]:
     return [(ts, data) for ts, _fp, data in _collect_route3_sessions_with_paths()]
 
 
-def _load_route3_telemetry_section_with_key(
-    scenario: str, target_w0_ms: Optional[int]
-) -> Tuple[Optional[Dict[str, Any]], List[str], Optional[str]]:
-    dirs = _route3_session_dirs()
-    if not dirs:
-        return None, [], None
-    files: List[str] = []
-    seen_names = set()
-    for d in dirs:
-        for fp in glob.glob(os.path.join(d, "**", "*.json"), recursive=True):
-            fname = os.path.basename(fp)
-            if fname.lower() == "manifest.json":
-                continue
-            norm_k = _route3_session_key(fp, {})
-            if norm_k not in seen_names:
-                seen_names.add(norm_k)
-                files.append(fp)
-    if not files:
-        return None, [], None
+def _resolve_route3_replay_sidecar_path(report_fp: str, replay_name: Any) -> Optional[str]:
+    if not isinstance(replay_name, str) or not replay_name.strip():
+        return None
+    clean = replay_name.strip()
+    cand1 = os.path.join(os.path.dirname(report_fp), clean)
+    if os.path.isfile(cand1):
+        return cand1
+    # 回退到 ../sessions/<date>/ 同名侧车（兼容旧版导出未复制侧车的情形）
+    parent_day = os.path.basename(os.path.dirname(report_fp))
+    for sdir in _route3_session_dirs():
+        cand2 = os.path.join(sdir, parent_day, clean)
+        if os.path.isfile(cand2):
+            return cand2
+        cand3 = os.path.join(sdir, clean)
+        if os.path.isfile(cand3):
+            return cand3
+    return None
 
-    sc_norm = (scenario or "").strip().lower()
-    best_data: Optional[Dict[str, Any]] = None
-    best_fp: Optional[str] = None
-    best_score = -1e18
-    best_in_tol = False
-    best_anchor_ms: Optional[int] = None
 
-    for fp in files:
-        data = load_json(fp)
-        if not isinstance(data, dict) or data.get("schema_version") != "1.0.0":
+def _format_route3_replay_digest_lines(rep_path: str, tier: str = "L2") -> List[str]:
+    """从 `.replay.json` 提取紧凑 2s 节奏时间轴与空枪前 350ms 靶面微距回放，供本地 AI 教练直接阅读。"""
+    tier_u = (tier or "L2").strip().upper()
+    if tier_u == "L1":
+        return []
+    rep_data = load_json(rep_path)
+    if not isinstance(rep_data, dict) or not isinstance(rep_data.get("frames"), list):
+        return []
+
+    import math
+    catalog: Dict[int, Dict[str, Any]] = {}
+    for m in rep_data.get("target_catalog") or []:
+        if isinstance(m, dict) and m.get("target_uid") is not None:
+            catalog[int(m["target_uid"])] = m
+
+    cam_keys = sorted(
+        [
+            (int(k[0]), [float(k[1][0]), float(k[1][1]), float(k[1][2])])
+            for k in (rep_data.get("cam_keys") or [])
+            if isinstance(k, list) and len(k) == 2 and isinstance(k[1], list) and len(k[1]) >= 3
+        ],
+        key=lambda x: x[0],
+    )
+    if not cam_keys:
+        orig = rep_data.get("cam_origin_cm") or [0, 0, 0]
+        cam_keys = [(0, [float(orig[0]), float(orig[1]), float(orig[2])])]
+
+    frames: List[Dict[str, Any]] = []
+    alive: List[int] = []
+    last_t = 0
+    cam_idx = 0
+    last_deltas: Dict[int, List[int]] = {}
+    for row in rep_data.get("frames") or []:
+        if not isinstance(row, list) or len(row) < 6:
             continue
-        meta = data.get("session_meta") or {}
-        r_scen = (meta.get("scenario_name") or "").strip().lower()
-        if sc_norm and r_scen and (sc_norm not in r_scen and r_scen not in sc_norm):
-            continue
-        try:
-            mtime_ms = int(os.path.getmtime(fp) * 1000)
-        except OSError:
-            mtime_ms = 0
-        # 优先用会话开始时间戳匹配（新 ISO-8601 与旧毫秒字符串均可解析），
-        # 缺失时回退“文件 mtime ≈ 回合结束”，兼容混合历史格式。
-        start_ms = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
-        anchor_ms = start_ms if start_ms is not None else mtime_ms - 60_000
-        if target_w0_ms:
-            diff_ms = abs(anchor_ms - target_w0_ms)
-            if diff_ms <= 300_000:
-                score = 1e15 - diff_ms
-            else:
-                score = float(mtime_ms)
+        dt_ms, pitch_cd, yaw_cd, puid, alive_uids, moved = (
+            int(row[0]),
+            int(row[1]),
+            int(row[2]),
+            int(row[3]),
+            row[4],
+            row[5],
+        )
+        last_t += max(0, dt_ms)
+        if isinstance(alive_uids, list) and alive_uids:
+            alive = sorted(set(int(u) for u in alive_uids))
+        if isinstance(moved, list):
+            for md in moved:
+                if isinstance(md, list) and len(md) >= 4:
+                    last_deltas[int(md[0])] = [int(md[1]), int(md[2]), int(md[3])]
+        while cam_idx + 1 < len(cam_keys) and cam_keys[cam_idx + 1][0] <= last_t:
+            cam_idx += 1
+        cpos = cam_keys[cam_idx][1]
+        tgts: Dict[int, List[float]] = {}
+        for uid in alive:
+            anc = (catalog.get(uid) or {}).get("anchor_pos_cm") or [0, 0, 0]
+            d = last_deltas.get(uid) or [0, 0, 0]
+            tgts[uid] = [float(anc[0] + d[0]), float(anc[1] + d[1]), float(anc[2] + d[2])]
+        frames.append(
+            {
+                "t_ms": last_t,
+                "cam_pos": cpos,
+                "pitch_deg": pitch_cd * 0.01,
+                "yaw_deg": yaw_cd * 0.01,
+                "primary_uid": puid,
+                "targets": tgts,
+            }
+        )
+    if not frames:
+        return []
+
+    def _proj(cpos: List[float], tpos: List[float], p_deg: float, y_deg: float, meta: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
+        rx, ry, rz = tpos[0] - cpos[0], tpos[1] - cpos[1], tpos[2] - cpos[2]
+        dsq = rx * rx + ry * ry + rz * rz
+        if dsq < 1.0:
+            return None
+        dist = math.sqrt(dsq)
+        td = [rx / dist, ry / dist, rz / dist]
+        hz = math.sqrt(td[0] * td[0] + td[1] * td[1])
+        pu = [-td[1] / hz, td[0] / hz, 0.0] if hz > 1e-4 else [0.0, 1.0, 0.0]
+        pv = [-td[2] * pu[1], td[2] * pu[0], td[0] * pu[1] - td[1] * pu[0]]
+        pr, yr = math.radians(p_deg), math.radians(y_deg)
+        sp, cp, sy, cy = math.sin(pr), math.cos(pr), math.sin(yr), math.cos(yr)
+        ray = [cp * cy, cp * sy, sp]
+        ct = ray[0] * td[0] + ray[1] * td[1] + ray[2] * td[2]
+        if ct <= 0.1:
+            return None
+        sc = dist / ct
+        hx, hy, hz_v = ray[0] * sc - rx, ray[1] * sc - ry, ray[2] * sc - rz
+        du = hx * pu[0] + hy * pu[1] + hz_v * pu[2]
+        dv = hx * pv[0] + hy * pv[1] + hz_v * pv[2]
+        r_cm = max(float(meta.get("radius_cm") or 45.0), 0.5)
+        h_cm = max(float(meta.get("half_height_cm") or r_cm), 0.5)
+        ck = int(meta.get("collider_kind") or 0)
+        if ck == 2:
+            rn = max(abs(du) / r_cm, abs(dv) / h_cm)
+        elif ck == 1:
+            dy_c = max(abs(dv) - max(h_cm - r_cm, 0.0), 0.0)
+            rn = math.sqrt(du * du + dy_c * dy_c) / r_cm
         else:
-            diff_ms = None
-            score = float(start_ms if start_ms is not None else mtime_ms)
-        if score > best_score:
-            best_score = score
-            best_data = data
-            best_fp = fp
-            best_in_tol = diff_ms is not None and diff_ms <= 300_000
-            best_anchor_ms = anchor_ms
+            rn = math.sqrt(du * du + dv * dv) / r_cm
+        return du / r_cm, dv / r_cm, rn
 
-    if not best_data or not best_fp:
-        return None, [], None
+    def _aspd(f0: Dict[str, Any], f1: Dict[str, Any]) -> float:
+        dt = float(f1["t_ms"]) - float(f0["t_ms"])
+        if dt <= 0.5:
+            return 0.0
+        dp = float(f1["pitch_deg"]) - float(f0["pitch_deg"])
+        dy = (float(f1["yaw_deg"]) - float(f0["yaw_deg"])) % 360.0
+        if dy > 180.0:
+            dy -= 360.0
+        elif dy < -180.0:
+            dy += 360.0
+        dy_e = dy * math.cos(math.radians(float(f0["pitch_deg"])))
+        return math.sqrt(dp * dp + dy_e * dy_e) / (dt * 0.001)
 
+    def _at(tms: float) -> Dict[str, Any]:
+        lo, hi = 0, len(frames) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if frames[mid]["t_ms"] <= tms:
+                lo = mid
+            else:
+                hi = mid - 1
+        return frames[lo]
+
+    events = rep_data.get("events") or []
+    misses = [e for e in events if isinstance(e, dict) and e.get("event_kind") == 0]
+    out_lines: List[str] = []
+    if misses:
+        stride = max(1, len(misses) // 10)
+        picked = misses[::stride][:10]
+        out_lines.append(f"  - 关键空枪前 350ms 靶面微距慢动作回放（抽样 {len(picked)}/{len(misses)} 发，-320ms -> -160ms -> -80ms -> -40ms -> -16ms -> 0ms）：")
+        for idx, ev in enumerate(picked, 1):
+            t0 = float(ev.get("t_offset_ms") or 0.0)
+            uid = int(ev.get("target_uid") or 0)
+            meta = catalog.get(uid) or {}
+            steps = []
+            for dt in (-320.0, -160.0, -80.0, -40.0, -16.0, 0.0):
+                tp = max(0.0, t0 + dt)
+                fc = _at(tp)
+                fp = _at(max(0.0, tp - 16.0))
+                tpos = fc["targets"].get(uid)
+                if tpos:
+                    pr = _proj(fc["cam_pos"], tpos, fc["pitch_deg"], fc["yaw_deg"], meta)
+                    if pr:
+                        steps.append(f"{dt:.0f}ms:({pr[0]:+.2f}R,{pr[1]:+.2f}R|r={pr[2]:.2f}|{_aspd(fp, fc):.0f}°/s)")
+                        continue
+                steps.append(f"{dt:.0f}ms:(off)")
+            out_lines.append(f"    - Miss#{idx} @{t0/1000:.2f}s [tgt#{uid}]: " + " -> ".join(steps))
+
+    if tier_u == "L3":
+        dur_ms = int(rep_data.get("duration_ms") or frames[-1]["t_ms"])
+        out_lines.append("  - 三档专属 · 全程 10Hz (每 100ms) 连续预投影靶面轨迹流 (CSV):")
+        out_lines.append("    ```csv")
+        out_lines.append("    t_s,pitch_deg,yaw_deg,aim_spd_deg_s,primary_uid,u_r,v_r,r_norm,on_target")
+        t_c = 0.0
+        pf = frames[0]
+        while t_c <= dur_ms:
+            fc = _at(t_c)
+            sp = _aspd(pf, fc)
+            puid = fc["primary_uid"]
+            tpos = fc["targets"].get(puid)
+            meta = catalog.get(puid) or {}
+            pr = _proj(fc["cam_pos"], tpos, fc["pitch_deg"], fc["yaw_deg"], meta) if tpos else None
+            if pr:
+                out_lines.append(f"    {t_c/1000:.1f},{fc['pitch_deg']:+.2f},{fc['yaw_deg']:+.2f},{sp:.1f},{puid},{pr[0]:+.2f},{pr[1]:+.2f},{pr[2]:.2f},{1 if pr[2]<=1.0 else 0}")
+            else:
+                out_lines.append(f"    {t_c/1000:.1f},{fc['pitch_deg']:+.2f},{fc['yaw_deg']:+.2f},{sp:.1f},{puid},NA,NA,NA,0")
+            pf = fc
+            t_c += 100.0
+        out_lines.append("    ```")
+    return out_lines
+
+
+def _render_route3_telemetry_section(
+    best_fp: str,
+    best_data: Dict[str, Any],
+    target_w0_ms: Optional[int] = None,
+    best_in_tol: bool = True,
+    best_anchor_ms: Optional[int] = None,
+) -> List[str]:
+    """将单份 Route 3 会话 JSON 渲染为 `## 4b.` 3D 靶面与回放微距诊断段落。"""
     meta = best_data.get("session_meta") or {}
     ic = meta.get("integrity_check") or {}
     hm = best_data.get("accuracy_heatmap") or {}
@@ -1698,12 +1863,39 @@ def _load_route3_telemetry_section_with_key(
             "（旧存档无预算标注或预算与实测一致）"
         )
 
+    explicit_tier = (os.environ.get("KOVAAKS_REPLAY_TIER_EXPLICIT") or "").strip().upper()
+    exported_tier = (best_data.get("export_replay_tier") or "").strip().upper()
+    effective_tier = (
+        explicit_tier
+        if explicit_tier in ("L1", "L2", "L3")
+        else (exported_tier if exported_tier in ("L1", "L2", "L3") else "L2")
+    )
+    if exported_tier in ("L1", "L2", "L3"):
+        override_note = (
+            f"（当前命令行覆盖：{effective_tier}）" if effective_tier != exported_tier else ""
+        )
+        lines.append(f"- 导出回放档位：`{exported_tier}`{override_note}")
+
     replay_name = best_data.get("replay_file")
-    if replay_name:
-        rep_path = os.path.join(os.path.dirname(best_fp), str(replay_name))
-        if os.path.isfile(rep_path):
+    embedded_digest = best_data.get("replay_ai_digest")
+    if effective_tier == "L1":
+        lines.append("- 回放侧车：已按一档（L1 省流）省略逐发与微回放")
+    elif isinstance(embedded_digest, str) and embedded_digest.strip() and (
+        effective_tier == "L2" or exported_tier == "L3"
+    ):
+        lines.append(
+            f"- 回放微距摘要（已按 `{effective_tier}` 预投影嵌入，零额外侧车读取开销）："
+        )
+        for dl in embedded_digest.strip().splitlines():
+            lines.append(f"  {dl}" if dl else "")
+    elif replay_name:
+        rep_path = _resolve_route3_replay_sidecar_path(best_fp, replay_name)
+        if rep_path and os.path.isfile(rep_path):
             rep_kb = os.path.getsize(rep_path) / 1024.0
-            lines.append(f"- 回放侧车：`{replay_name}`（{rep_kb:.1f} KB，125Hz 2D/3D 双模）")
+            lines.append(
+                f"- 回放侧车：`{replay_name}`（{rep_kb:.1f} KB，125Hz 2D/3D 双模，按 `{effective_tier}` 提取关键微回放）"
+            )
+            lines.extend(_format_route3_replay_digest_lines(rep_path, tier=effective_tier))
         else:
             lines.append(f"- 回放侧车：`{replay_name}`（记录存在但同目录文件缺失）")
     else:
@@ -1817,6 +2009,78 @@ def _load_route3_telemetry_section_with_key(
         lines.append(
             f"- 匹配说明：未找到与本局开始时间 ±300s 内配对的 3D 会话，以上为最近参考会话（开始时间差 {gap_s:.0f}s），非本局数据"
         )
+    return lines
+
+
+def _load_route3_telemetry_section_with_key(
+    scenario: str, target_w0_ms: Optional[int]
+) -> Tuple[Optional[Dict[str, Any]], List[str], Optional[str]]:
+    dirs = _route3_session_dirs()
+    if not dirs:
+        return None, [], None
+    files: List[str] = []
+    seen_names = set()
+    for d in dirs:
+        for fp in glob.glob(os.path.join(d, "**", "*.json"), recursive=True):
+            fname = os.path.basename(fp)
+            if fname.lower() == "manifest.json" or fname.lower().endswith(".replay.json"):
+                continue
+            norm_k = _route3_session_key(fp, {})
+            if norm_k not in seen_names:
+                seen_names.add(norm_k)
+                files.append(fp)
+    if not files:
+        return None, [], None
+
+    sc_norm = (scenario or "").strip().lower()
+    best_data: Optional[Dict[str, Any]] = None
+    best_fp: Optional[str] = None
+    best_score = -1e18
+    best_in_tol = False
+    best_anchor_ms: Optional[int] = None
+
+    for fp in files:
+        data = load_json(fp)
+        if not isinstance(data, dict) or data.get("schema_version") != "1.0.0":
+            continue
+        meta = data.get("session_meta") or {}
+        r_scen = (meta.get("scenario_name") or "").strip().lower()
+        if sc_norm and r_scen and (sc_norm not in r_scen and r_scen not in sc_norm):
+            continue
+        try:
+            mtime_ms = int(os.path.getmtime(fp) * 1000)
+        except OSError:
+            mtime_ms = 0
+        # 优先用会话开始时间戳匹配（新 ISO-8601 与旧毫秒字符串均可解析），
+        # 缺失时回退“文件 mtime ≈ 回合结束”，兼容混合历史格式。
+        start_ms = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
+        anchor_ms = start_ms if start_ms is not None else mtime_ms - 60_000
+        if target_w0_ms:
+            diff_ms = abs(anchor_ms - target_w0_ms)
+            if diff_ms <= 300_000:
+                score = 1e15 - diff_ms
+            else:
+                score = float(mtime_ms)
+        else:
+            diff_ms = None
+            score = float(start_ms if start_ms is not None else mtime_ms)
+        if score > best_score:
+            best_score = score
+            best_data = data
+            best_fp = fp
+            best_in_tol = diff_ms is not None and diff_ms <= 300_000
+            best_anchor_ms = anchor_ms
+
+    if not best_data or not best_fp:
+        return None, [], None
+
+    lines = _render_route3_telemetry_section(
+        best_fp,
+        best_data,
+        target_w0_ms=target_w0_ms,
+        best_in_tol=best_in_tol,
+        best_anchor_ms=best_anchor_ms,
+    )
     matched_key = _route3_session_key(best_fp, best_data) if (best_in_tol or not target_w0_ms) else None
     return best_data, lines, matched_key
 
@@ -1845,7 +2109,7 @@ def cmd_exported_brief(
 
     candidates: List[Tuple[int, str, str, Dict[str, Any]]] = []
     for fp in glob.glob(os.path.join(exp_dir, "**", "*.json"), recursive=True):
-        if os.path.basename(fp).lower() == "manifest.json":
+        if os.path.basename(fp).lower() == "manifest.json" or fp.lower().endswith(".replay.json"):
             continue
         data = load_json(fp)
         if not isinstance(data, dict):
@@ -1887,7 +2151,7 @@ def cmd_exported_brief(
             f"- 官方成绩: 分数 `{fmt_num(ic.get('official_score'))}` · 命中 `{ic.get('official_shots_hit', 0)}/{ic.get('official_shots_fired', 0)}` ({fmt_num(os_sum.get('accuracy_pct'))}%) · 击杀 `{os_sum.get('kills_total', 0)}`",
             "",
         ]
-        _d, r3_sec = _load_route3_telemetry_section(scen, _route3_ts_to_epoch_ms(meta.get("timestamp_utc")))
+        r3_sec = _render_route3_telemetry_section(fp, d)
         if r3_sec:
             sec_lines.extend(r3_sec)
         else:
@@ -2525,20 +2789,38 @@ def _build_sensitivity_bucket_comparison_markdown(
                 if isinstance(tr.get("reversal_reaction_latency_ms_avg"), (int, float)):
                     tr_revs.append(float(tr["reversal_reaction_latency_ms_avg"]))
             if not d.get("is_beam_tracking_session"):
-                for ev in (d.get("shot_events") or []):
-                    lr = ev.get("landing_ratio")
-                    ang = ev.get("flick_angle_deg")
-                    if not isinstance(lr, (int, float)) or not isinstance(ang, (int, float)):
-                        continue
-                    lr_f = float(lr)
-                    ang_f = abs(float(ang))
-                    if 0.1 < lr_f <= 3.0:
-                        if ang_f < 3.0:
-                            g_micro.append(lr_f)
-                        elif ang_f <= 18.0:
-                            g_wrist.append(lr_f)
-                        else:
-                            g_arm.append(lr_f)
+                shot_evs = d.get("shot_events") or []
+                if shot_evs:
+                    for ev in shot_evs:
+                        lr = ev.get("landing_ratio")
+                        ang = ev.get("flick_angle_deg")
+                        if not isinstance(lr, (int, float)) or not isinstance(ang, (int, float)):
+                            continue
+                        lr_f = float(lr)
+                        ang_f = abs(float(ang))
+                        if 0.1 < lr_f <= 3.0:
+                            if ang_f < 3.0:
+                                g_micro.append(lr_f)
+                            elif ang_f <= 18.0:
+                                g_wrist.append(lr_f)
+                            else:
+                                g_arm.append(lr_f)
+                else:
+                    for cols in _compact_shot_csv_rows(d):
+                        if len(cols) < 14:
+                            continue
+                        try:
+                            ang_f = abs(float(cols[6]))
+                            lr_f = float(cols[13])
+                        except ValueError:
+                            continue
+                        if 0.1 < lr_f <= 3.0:
+                            if ang_f < 3.0:
+                                g_micro.append(lr_f)
+                            elif ang_f <= 18.0:
+                                g_wrist.append(lr_f)
+                            else:
+                                g_arm.append(lr_f)
             sens = ((d.get("session_meta") or {}).get("sensitivity") or {})
             r2 = sens.get("empirical_yaw_r2")
             if isinstance(r2, (int, float)) and float(r2) > 0.01:
@@ -2596,10 +2878,16 @@ def main() -> int:
     ap.add_argument("--trend", type=int, default=6, help="走势表显示局数，默认 6")
     ap.add_argument("--out", help="写入文件")
     ap.add_argument("--clip", action="store_true", help="复制到剪贴板")
+    ap.add_argument("--replay-tier", choices=["L1", "L2", "L3", "auto", "l1", "l2", "l3", "AUTO"], default=None, help="Route 3 回放信息档位：默认自动跟随导出档位（无标注历史局按 L2）；也可强制指定 L1 / L2 / L3")
     ap.add_argument("--raw", action="store_true", help="追加原始输入采样校验")
     ap.add_argument("--frames", help="按时间锚点抽帧（仅存在 MP4 时可用），如 13.3,28.8")
     ap.add_argument("--ffmpeg", help="ffmpeg 路径（默认自动找）")
     args = ap.parse_args()
+    req_tier = (args.replay_tier or "").strip().upper()
+    if req_tier in ("L1", "L2", "L3"):
+        os.environ["KOVAAKS_REPLAY_TIER_EXPLICIT"] = req_tier
+    else:
+        os.environ.pop("KOVAAKS_REPLAY_TIER_EXPLICIT", None)
 
     if args.mark_analyzed:
         newly, total = mark_coach_state_analyzed(args.mark_analyzed, summary=args.summary)

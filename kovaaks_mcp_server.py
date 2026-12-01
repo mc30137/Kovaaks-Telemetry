@@ -263,11 +263,330 @@ def _directional_8way_summary(directional: Any, min_frames: int = 20) -> Optiona
     return {"weakest": _one(weakest), "strongest": _one(strongest)}
 
 
-def _replay_summary(report_path: Path, replay_name: Any) -> Optional[Dict[str, Any]]:
-    """读取回放侧车摘要：文件名、体积、覆盖时长、目标几何条目数、是否截断。"""
+
+import math
+
+
+def _camera_basis_ue4(pitch_deg: float, yaw_deg: float) -> Tuple[List[float], List[float], List[float]]:
+    pr = math.radians(pitch_deg)
+    yr = math.radians(yaw_deg)
+    sp, cp = math.sin(pr), math.cos(pr)
+    sy, cy = math.sin(yr), math.cos(yr)
+    fwd = [cp * cy, cp * sy, sp]
+    right = [-sy, cy, 0.0]
+    up = [-sp * cy, -sp * sy, cp]
+    return fwd, right, up
+
+
+def _project_ray_to_target_plane_py(
+    cam_pos: List[float],
+    target_pos: List[float],
+    pitch_deg: float,
+    yaw_deg: float,
+) -> Optional[Tuple[float, float]]:
+    rx = target_pos[0] - cam_pos[0]
+    ry = target_pos[1] - cam_pos[1]
+    rz = target_pos[2] - cam_pos[2]
+    dist_sq = rx * rx + ry * ry + rz * rz
+    if dist_sq < 1.0:
+        return None
+    dist = math.sqrt(dist_sq)
+    td = [rx / dist, ry / dist, rz / dist]
+    horiz = math.sqrt(td[0] * td[0] + td[1] * td[1])
+    if horiz > 1e-4:
+        pu = [-td[1] / horiz, td[0] / horiz, 0.0]
+    else:
+        pu = [0.0, 1.0, 0.0]
+    pv = [
+        -td[2] * pu[1],
+        td[2] * pu[0],
+        td[0] * pu[1] - td[1] * pu[0],
+    ]
+    ray, _, _ = _camera_basis_ue4(pitch_deg, yaw_deg)
+    cos_t = ray[0] * td[0] + ray[1] * td[1] + ray[2] * td[2]
+    if cos_t <= 0.1:
+        return None
+    scale = dist / cos_t
+    hx = ray[0] * scale - rx
+    hy = ray[1] * scale - ry
+    hz = ray[2] * scale - rz
+    du = hx * pu[0] + hy * pu[1] + hz * pu[2]
+    dv = hx * pv[0] + hy * pv[1] + hz * pv[2]
+    return du, dv
+
+
+def _shape_r_norm_py(du_cm: float, dv_cm: float, r_cm: float, h_cm: float, kind: int) -> Tuple[float, float, float]:
+    rs = max(float(r_cm or 45.0), 0.5)
+    hs = max(float(h_cm or rs), 0.5)
+    ur = du_cm / rs
+    vr = dv_cm / rs
+    if kind == 2:
+        rn = max(abs(du_cm) / rs, abs(dv_cm) / hs)
+    elif kind == 1:
+        spine = max(hs - rs, 0.0)
+        dy_c = max(abs(dv_cm) - spine, 0.0)
+        rn = math.sqrt(du_cm * du_cm + dy_c * dy_c) / rs
+    else:
+        rn = math.sqrt(du_cm * du_cm + dv_cm * dv_cm) / rs
+    return round(ur, 3), round(vr, 3), round(rn, 3)
+
+
+def _angular_speed_py(f_prev: Dict[str, Any], f_curr: Dict[str, Any]) -> float:
+    dt = float(f_curr["t_ms"]) - float(f_prev["t_ms"])
+    if dt <= 0.5:
+        return 0.0
+    dp = float(f_curr["pitch_deg"]) - float(f_prev["pitch_deg"])
+    dy = (float(f_curr["yaw_deg"]) - float(f_prev["yaw_deg"])) % 360.0
+    if dy > 180.0:
+        dy -= 360.0
+    elif dy < -180.0:
+        dy += 360.0
+    dy_eff = dy * math.cos(math.radians(float(f_prev["pitch_deg"])))
+    return round(math.sqrt(dp * dp + dy_eff * dy_eff) / (dt * 0.001), 1)
+
+
+def _rebuild_replay_frames_py(data: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[int, Dict[str, Any]]]:
+    catalog: Dict[int, Dict[str, Any]] = {}
+    for m in data.get("target_catalog") or []:
+        if isinstance(m, dict) and m.get("target_uid") is not None:
+            catalog[int(m["target_uid"])] = m
+    cam_keys = sorted(
+        [
+            (int(k[0]), [float(k[1][0]), float(k[1][1]), float(k[1][2])])
+            for k in (data.get("cam_keys") or [])
+            if isinstance(k, list) and len(k) == 2 and isinstance(k[1], list) and len(k[1]) >= 3
+        ],
+        key=lambda x: x[0],
+    )
+    if not cam_keys:
+        orig = data.get("cam_origin_cm") or [0, 0, 0]
+        cam_keys = [(0, [float(orig[0]), float(orig[1]), float(orig[2])])]
+
+    frames: List[Dict[str, Any]] = []
+    alive: List[int] = []
+    last_t = 0
+    cam_idx = 0
+    last_deltas: Dict[int, List[int]] = {}
+    for row in data.get("frames") or []:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        dt_ms, pitch_cd, yaw_cd, primary_uid, alive_uids, moved_deltas = (
+            int(row[0]),
+            int(row[1]),
+            int(row[2]),
+            int(row[3]),
+            row[4],
+            row[5],
+        )
+        last_t += max(0, dt_ms)
+        if isinstance(alive_uids, list) and alive_uids:
+            alive = sorted(set(int(u) for u in alive_uids))
+        if isinstance(moved_deltas, list):
+            for md in moved_deltas:
+                if isinstance(md, list) and len(md) >= 4:
+                    last_deltas[int(md[0])] = [int(md[1]), int(md[2]), int(md[3])]
+        while cam_idx + 1 < len(cam_keys) and cam_keys[cam_idx + 1][0] <= last_t:
+            cam_idx += 1
+        cam_pos = cam_keys[cam_idx][1]
+        targets: Dict[int, List[float]] = {}
+        for uid in alive:
+            anc = (catalog.get(uid) or {}).get("anchor_pos_cm") or [0, 0, 0]
+            d = last_deltas.get(uid) or [0, 0, 0]
+            targets[uid] = [float(anc[0] + d[0]), float(anc[1] + d[1]), float(anc[2] + d[2])]
+        frames.append(
+            {
+                "t_ms": last_t,
+                "cam_pos": cam_pos,
+                "pitch_deg": round(pitch_cd * 0.01, 2),
+                "yaw_deg": round(yaw_cd * 0.01, 2),
+                "primary_uid": primary_uid,
+                "targets": targets,
+            }
+        )
+    return frames, catalog
+
+
+def _find_frame_at_ms_py(frames: List[Dict[str, Any]], target_ms: float) -> Optional[Dict[str, Any]]:
+    if not frames:
+        return None
+    lo, hi = 0, len(frames) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if frames[mid]["t_ms"] <= target_ms:
+            lo = mid
+        else:
+            hi = mid - 1
+    return frames[lo]
+
+
+def _build_replay_ai_digest_py(
+    replay_data: Dict[str, Any],
+    tier: str = "L2",
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+    max_micro_replays: int = 15,
+) -> Dict[str, Any]:
+    """把 125Hz `.replay.json` 重建为高信息密度、低 Token 的 AI 教练时序摘要与微距回放切片。"""
+    tier_u = (tier or "L2").strip().upper()
+    frames, catalog = _rebuild_replay_frames_py(replay_data)
+    duration_ms = int(replay_data.get("duration_ms") or (frames[-1]["t_ms"] if frames else 0))
+    events = replay_data.get("events") or []
+
+    # 1. 2秒级节奏时间轴
+    pacing_2s: List[Dict[str, Any]] = []
+    step_ms = 2000
+    w0 = 0
+    while w0 < duration_ms and frames:
+        w1 = min(w0 + step_ms, duration_ms)
+        w_frames = [f for f in frames if w0 <= f["t_ms"] <= w1]
+        spds: List[float] = []
+        on_cnt = 0
+        probe_cnt = 0
+        for idx in range(0, len(w_frames), max(1, len(w_frames) // 40)):
+            fc = w_frames[idx]
+            probe_cnt += 1
+            if idx > 0:
+                spds.append(_angular_speed_py(w_frames[idx - 1], fc))
+            puid = fc["primary_uid"]
+            tpos = fc["targets"].get(puid)
+            meta = catalog.get(puid)
+            if tpos and meta:
+                off = _project_ray_to_target_plane_py(fc["cam_pos"], tpos, fc["pitch_deg"], fc["yaw_deg"])
+                if off:
+                    _, _, rn = _shape_r_norm_py(
+                        off[0],
+                        off[1],
+                        float(meta.get("radius_cm") or 45.0),
+                        float(meta.get("half_height_cm") or meta.get("radius_cm") or 45.0),
+                        int(meta.get("collider_kind") or 0),
+                    )
+                    if rn <= 1.0:
+                        on_cnt += 1
+        w_evs = [e for e in events if isinstance(e, dict) and w0 <= int(e.get("t_offset_ms") or 0) < w1]
+        pacing_2s.append(
+            {
+                "window_s": f"{w0/1000:.0f}-{w1/1000:.0f}s",
+                "avg_spd_deg_s": round(sum(spds) / len(spds), 1) if spds else 0.0,
+                "peak_spd_deg_s": round(max(spds), 1) if spds else 0.0,
+                "on_target_pct": round(on_cnt * 100.0 / probe_cnt, 1) if probe_cnt > 0 else 0.0,
+                "kills": sum(1 for e in w_evs if e.get("event_kind") == 2),
+                "hits": sum(1 for e in w_evs if e.get("event_kind") == 1),
+                "misses": sum(1 for e in w_evs if e.get("event_kind") == 0),
+            }
+        )
+        w0 += step_ms
+
+    # 2. 空枪前 350ms 靶面微距慢动作回放（还原 -320ms -> -160ms -> -80ms -> -40ms -> -16ms -> 0ms 轨迹）
+    misses = [e for e in events if isinstance(e, dict) and e.get("event_kind") == 0]
+    micro_replays: List[Dict[str, Any]] = []
+    if misses and frames and tier_u in ("L2", "L3"):
+        limit = max(1, min(int(max_micro_replays or 15), 40))
+        stride = max(1, len(misses) // limit)
+        for ev in misses[::stride][:limit]:
+            t0 = float(ev.get("t_offset_ms") or 0.0)
+            uid = int(ev.get("target_uid") or 0)
+            meta = catalog.get(uid) or {}
+            r_cm = float(meta.get("radius_cm") or 45.0)
+            h_cm = float(meta.get("half_height_cm") or r_cm)
+            ckind = int(meta.get("collider_kind") or 0)
+
+            fa = _find_frame_at_ms_py(frames, max(0.0, t0 - 160.0))
+            fb = _find_frame_at_ms_py(frames, t0)
+            tgt_motion = "static"
+            if fa and fb and uid in fa["targets"] and uid in fb["targets"]:
+                pa, pb = fa["targets"][uid], fb["targets"][uid]
+                dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+                spd_cm = math.sqrt(dx * dx + dy * dy + dz * dz) / 0.16
+                if spd_cm >= 15.0:
+                    tgt_motion = f"mov({spd_cm:.0f}cm/s,dY={dy:+.0f},dZ={dz:+.0f})"
+
+            trace_steps: List[str] = []
+            for dt in (-320.0, -160.0, -80.0, -40.0, -16.0, 0.0):
+                tp = max(0.0, min(float(duration_ms), t0 + dt))
+                fc = _find_frame_at_ms_py(frames, tp)
+                fp = _find_frame_at_ms_py(frames, max(0.0, tp - 16.0))
+                if fc and uid in fc["targets"]:
+                    aspd = _angular_speed_py(fp, fc) if fp else 0.0
+                    off = _project_ray_to_target_plane_py(fc["cam_pos"], fc["targets"][uid], fc["pitch_deg"], fc["yaw_deg"])
+                    if off:
+                        ur, vr, rn = _shape_r_norm_py(off[0], off[1], r_cm, h_cm, ckind)
+                        trace_steps.append(f"{dt:.0f}ms:({ur:+.2f}R,{vr:+.2f}R|r={rn:.2f}|aspd={aspd:.0f}deg/s)")
+                        continue
+                trace_steps.append(f"{dt:.0f}ms:(off-view)")
+            micro_replays.append(
+                {
+                    "t_s": round(t0 / 1000.0, 2),
+                    "target_uid": uid,
+                    "target_motion": tgt_motion,
+                    "trajectory_350ms": " -> ".join(trace_steps),
+                }
+            )
+
+    out: Dict[str, Any] = {
+        "tier": tier_u,
+        "pacing_2s_windows": pacing_2s,
+        "miss_micro_replays_350ms": micro_replays,
+    }
+
+    # 3. 若请求了 L3 或指定了 [start_sec, end_sec] 区间，附带紧凑 CSV 连续预投影轨迹流
+    if (tier_u == "L3" or start_sec is not None or end_sec is not None) and frames:
+        s_ms = max(0.0, float(start_sec or 0.0) * 1000.0)
+        e_ms = min(float(duration_ms), float(end_sec * 1000.0) if end_sec is not None else float(duration_ms))
+        if s_ms > e_ms:
+            s_ms, e_ms = e_ms, s_ms
+        # 指定短窗口(<=10s)时提供 125Hz 逐帧精度；整局 L3 提供 10Hz(100ms) 连续采样以节省 Token
+        step = 8.0 if (e_ms - s_ms) <= 10_000.0 and (start_sec is not None or end_sec is not None) else 100.0
+        csv_lines = ["t_s,pitch_deg,yaw_deg,aim_spd_deg_s,primary_uid,u_r,v_r,r_norm,on_target,alive_cnt"]
+        t_cur = s_ms
+        prev_f = _find_frame_at_ms_py(frames, s_ms)
+        while t_cur <= e_ms + 1e-3:
+            fc = _find_frame_at_ms_py(frames, t_cur)
+            if fc:
+                aspd = _angular_speed_py(prev_f, fc) if prev_f else 0.0
+                puid = fc["primary_uid"]
+                tpos = fc["targets"].get(puid)
+                meta = catalog.get(puid)
+                if tpos and meta:
+                    off = _project_ray_to_target_plane_py(fc["cam_pos"], tpos, fc["pitch_deg"], fc["yaw_deg"])
+                    if off:
+                        ur, vr, rn = _shape_r_norm_py(
+                            off[0],
+                            off[1],
+                            float(meta.get("radius_cm") or 45.0),
+                            float(meta.get("half_height_cm") or meta.get("radius_cm") or 45.0),
+                            int(meta.get("collider_kind") or 0),
+                        )
+                        u_s, v_s, r_s, on_s = f"{ur:+.2f}", f"{vr:+.2f}", f"{rn:.2f}", ("1" if rn <= 1.0 else "0")
+                    else:
+                        u_s, v_s, r_s, on_s = "NA", "NA", "NA", "0"
+                else:
+                    u_s, v_s, r_s, on_s = "NA", "NA", "NA", "0"
+                csv_lines.append(
+                    f"{t_cur/1000.0:.2f},{fc['pitch_deg']:+.2f},{fc['yaw_deg']:+.2f},{aspd:.1f},{puid},{u_s},{v_s},{r_s},{on_s},{len(fc['targets'])}"
+                )
+                prev_f = fc
+            t_cur += step
+        out["continuous_trajectory_csv"] = "\n".join(csv_lines)
+
+    return out
+
+
+def _replay_summary(
+    report_path: Path,
+    replay_name: Any,
+    replay_tier: str = "L2",
+    replay_start_sec: Optional[float] = None,
+    replay_end_sec: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """读取回放侧车摘要，并按 replay_tier (L1/L2/L3) 提取 2s 节奏流、空枪前 350ms 微距回放或连续轨迹。"""
     if not isinstance(replay_name, str) or not replay_name.strip():
         return None
     sidecar = report_path.parent / replay_name
+    if not sidecar.is_file():
+        # 兼容从 exported_sessions/<date>/ 回退到 output/sessions/<date>/ 查找同文件名侧车
+        alt = project_root() / "output" / "sessions" / report_path.parent.name / replay_name
+        if alt.is_file():
+            sidecar = alt
     summary: Dict[str, Any] = {"file": replay_name, "exists": sidecar.is_file()}
     if not sidecar.is_file():
         return summary
@@ -283,6 +602,14 @@ def _replay_summary(report_path: Path, replay_name: Any) -> Optional[Dict[str, A
             catalog = data.get("target_catalog") or []
             summary["target_catalog_size"] = len(catalog) if isinstance(catalog, list) else 0
             summary["is_truncated_window"] = bool(data.get("is_truncated_window"))
+            tier_u = (replay_tier or "L2").strip().upper()
+            if tier_u in ("L2", "L3") or replay_start_sec is not None or replay_end_sec is not None:
+                summary["ai_digest"] = _build_replay_ai_digest_py(
+                    data,
+                    tier=tier_u,
+                    start_sec=replay_start_sec,
+                    end_sec=replay_end_sec,
+                )
     except (OSError, ValueError):
         summary["parse_error"] = True
     return summary
@@ -314,18 +641,48 @@ def _geometry_summary(heatmap: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _count_compact_csv_shots(compact_csv: Any) -> int:
+    if not isinstance(compact_csv, str) or not compact_csv.strip():
+        return 0
+    cnt = 0
+    in_csv = False
+    for line in compact_csv.splitlines():
+        s = line.strip()
+        if s.startswith("```csv"):
+            in_csv = True
+            continue
+        if s.startswith("```"):
+            if in_csv:
+                break
+            continue
+        if s.startswith("id,t_s,"):
+            in_csv = True
+            continue
+        if in_csv and s and "," in s:
+            cnt += 1
+    return cnt
+
+
 def read_telemetry_data(
     path: str,
     include_shot_events: bool = False,
     max_shot_events: int = 20,
+    replay_tier: Optional[str] = None,
+    replay_start_sec: Optional[float] = None,
+    replay_end_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """解析单份 Route 3 遥测 JSON，返回可直接用于教练诊断的结构化摘要。
 
     Args:
         path: 相对项目根目录的 JSON 路径，如
             `output/sessions/2026-11-30/Air_Pure_Easier_No_UFO_1796001440.json`。
-        include_shot_events: 是否附带逐发事件抽样（默认 False，避免上下文膨胀）。
+        include_shot_events: 是否附带逐发事件抽样或紧凑 CSV 表（默认 False，避免上下文膨胀）。
         max_shot_events: 逐发事件抽样上限（1–200）。
+        replay_tier: 回放信息档位（默认 `None` 自动跟随 JSON 中的 `export_replay_tier`，历史无标注默认 `L2`）：
+            传入 `L1`/`L2`/`L3` 可强制覆盖。`L1` 仅返回侧车基础统计；`L2` 提取 2s 节奏流与空枪前 350ms 靶面微回放；
+            `L3` 额外返回整局 10Hz 连续预投影轨迹流。
+        replay_start_sec: 可选回放切片起始时间（秒）。与 `replay_end_sec` 配合且窗口 <= 10s 时，按 125Hz（每 8ms）逐帧输出微距轨迹。
+        replay_end_sec: 可选回放切片结束时间（秒）。若与 `replay_start_sec` 倒置会自动交换区间。
     """
     resolved, err = _resolve_inside_project(path)
     if err:
@@ -347,9 +704,10 @@ def read_telemetry_data(
     if not isinstance(data, dict):
         return {"status": "error", "error": "顶层不是 JSON 对象，非 Route 3 报告", "resolved_path": str(resolved)}
 
-    # 支持直接传入 `*.replay.json` 侧车文件返回结构化侧车摘要
+    # 支持直接传入 `*.replay.json` 侧车文件返回结构化侧车摘要与预投影回放剧本
     if "replay_version" in data and "frames" in data and "session_meta" not in data:
         catalog = data.get("target_catalog") or []
+        tier_u = (replay_tier or "L2").strip().upper()
         return {
             "status": "ok",
             "file_kind": "replay_sidecar",
@@ -365,6 +723,14 @@ def read_telemetry_data(
             "target_catalog_size": len(catalog) if isinstance(catalog, list) else 0,
             "map_box_count": len(data.get("map_boxes") or []),
             "is_truncated_window": bool(data.get("is_truncated_window")),
+            "ai_digest": _build_replay_ai_digest_py(
+                data,
+                tier=tier_u,
+                start_sec=replay_start_sec,
+                end_sec=replay_end_sec,
+            )
+            if (tier_u in ("L2", "L3") or replay_start_sec is not None or replay_end_sec is not None)
+            else None,
         }
 
     meta = data.get("session_meta") or {}
@@ -413,16 +779,48 @@ def read_telemetry_data(
     shot_events = data.get("shot_events") or []
     if not isinstance(shot_events, list):
         shot_events = []
+    compact_csv = data.get("shot_events_compact_csv")
+    shot_count = len(shot_events) if shot_events else _count_compact_csv_shots(compact_csv)
     sampled_shots: Optional[List[Dict[str, Any]]] = None
     if include_shot_events and shot_events:
         limit = max(1, min(int(max_shot_events or 20), 200))
         sampled_shots = [s for s in shot_events[:limit] if isinstance(s, dict)]
+
+    explicit_tier = (replay_tier or "").strip().upper()
+    exported_tier = str(data.get("export_replay_tier") or "").strip().upper()
+    effective_tier = (
+        explicit_tier
+        if explicit_tier in ("L1", "L2", "L3")
+        else (exported_tier if exported_tier in ("L1", "L2", "L3") else "L2")
+    )
+    has_slice = replay_start_sec is not None or replay_end_sec is not None
+    embedded_digest = data.get("replay_ai_digest")
+    can_reuse_embedded = (
+        not has_slice
+        and effective_tier != "L1"
+        and isinstance(embedded_digest, str)
+        and bool(embedded_digest.strip())
+        and (effective_tier == "L2" or exported_tier == "L3")
+    )
+    replay_summary_obj = _replay_summary(
+        resolved,
+        data.get("replay_file"),
+        replay_tier="L1" if can_reuse_embedded else effective_tier,
+        replay_start_sec=replay_start_sec,
+        replay_end_sec=replay_end_sec,
+    )
+    if can_reuse_embedded:
+        if replay_summary_obj is None:
+            replay_summary_obj = {"file": data.get("replay_file"), "exists": False}
+        replay_summary_obj["embedded_ai_digest"] = embedded_digest
 
     result: Dict[str, Any] = {
         "status": "ok",
         "resolved_path": str(resolved),
         "relative_path": str(resolved.relative_to(project_root())).replace("\\", "/"),
         "schema_version": data.get("schema_version"),
+        "export_replay_tier": data.get("export_replay_tier"),
+        "effective_replay_tier": effective_tier,
         "scenario_name": meta.get("scenario_name"),
         "timestamp_utc": meta.get("timestamp_utc"),
         "duration_sec": _num(meta.get("duration_sec"), 2),
@@ -535,9 +933,10 @@ def read_telemetry_data(
                 switching.get("nearest_neighbor_selection_optimality_pct")
             ),
         },
-        "shot_event_count": len(shot_events),
+        "shot_event_count": shot_count,
         "shot_events": sampled_shots,
-        "replay_file": _replay_summary(resolved, data.get("replay_file")),
+        "shot_events_compact_csv": compact_csv if (include_shot_events and not shot_events and isinstance(compact_csv, str)) else None,
+        "replay_file": replay_summary_obj,
         "warnings": warnings,
     }
     return result
