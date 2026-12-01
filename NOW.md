@@ -7,7 +7,7 @@
 
 ## 1. 当前基线快照（2026-12-01）
 
-- **分支**：`main`（`fix/v1.2.5-audit` 已 fast-forward 合入），版本 **v1.2.6**，已发布 GitHub Release。
+- **分支**：本地 `main`（`fix/v1.2.5-audit` 已 fast-forward 合入），版本 **v1.2.6**，已发布 GitHub Release（远端 `main` = `cae668d`）。
 - **本轮任务**：两轮反例审查（`..._pr1_and_code_review.md` 8 项 + `..._second_audit_review.md` 7 项）+ `..._final_signoff_review.md` 签收。
 - **本轮改动摘要**：
   - **首轮 8 项**：`incomplete_frame_data` 改按 `(official/7).max(350)` 判开局缺口；`Stats.csv` 墙钟时长先扣 `Pause Duration`；
@@ -34,5 +34,16 @@
 3. **已知遗留（非阻塞）**：`trim_frames_to_actual_round` 中 `last_shot_idx` 恒等于末帧（累计计数单调），
    真正的「最后一发」时刻由 `first_max_idx` 代表；当前由 `target_duration` 裁剪 + 右端收紧兜底，结果正确。
    若要启用 1.5s 尾部停火裁剪，需同步评估与 `incomplete_frame_data` 时长下界的耦合（提前停火局会被判残缺），留待后续迭代。
-4. **发布流程留档**：`chore(release)` 提交 → `git tag v1.2.x` → `git push origin main --tags`
-   → `gh release create <tag> dist\kovaaks-telemetry-windows-x64.zip target\release\kovaaks-telemetry.exe --notes-file ...`
+4. **发布流程留档（重要）**：本仓 `main` 与 `origin/main` 是**两条互不相关的历史**（远端为「纯净历史」，剔除
+   `output/**` 真实会话、`AGENTS.md` / `NOW.md` / `PROJECT_INDEX.md` / `docs/*.md` 内部文档）。因此**禁止直接
+   `git push origin main`**（已实测非快进被拒），也禁止 `git reset --hard` 对齐远端（会删除工作树里被跟踪的真实会话数据）。
+   正确做法：以 `origin/main` 为父、用 `git read-tree` + `git update-index --cacheinfo` 从本地 HEAD 取 13 个
+   可公开文件（`Cargo.toml/lock`、`src/**`、`assets/ai_coach_template/**`、`kovaaks_mcp_server.py`、`scripts/package_release.ps1`）
+   组装树并 `git commit-tree`，再 `git push origin refs/heads/release/vX.Y.Z:refs/heads/main`，最后 `git tag -a` + `gh release create`。
+
+## 3. 发布记录（v1.2.6，2026-12-01）
+
+- **远端 main**：`cae668d`（父 `7311db2`），本地 `main` 仍为 `4f61416`（含内部文档与真实会话，**不要直接推送**）。
+- **Release**：<https://github.com/mc30137/Kovaaks-Telemetry/releases/tag/v1.2.6>（`releases/latest` 302 已指向 v1.2.6）。
+- **附件摘要**：`kovaaks-telemetry-windows-x64.zip` = `6BB03D995100C775D8947492DC32781B4079BB71DC52248F82D0889A6D1969DB`；
+  `kovaaks-telemetry.exe` = `FD0C29C57983CD1F12561B1077B46CC4E7ED4AC73BBE1FAE3496F9A18B8A9AE5`（与 GitHub 官方 digest 一致）。
