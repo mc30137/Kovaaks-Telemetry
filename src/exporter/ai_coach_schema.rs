@@ -491,6 +491,14 @@ pub fn analyze_session(
         // 否则所有触发了 Task E 开局补偿的光束跟枪局都会被 Rating / 聚合 / SensLab / AI Coach 永久拉黑。
         let excessive_opening_gap = opening_baseline.fired > 0
             && opening_baseline.fired > (p.official_shots_fired / 7).max(350);
+        // 真实的开局挂载盲窗（50ms 快扫，极端回退上限 < 2.0s）只会丢掉开局极短的一段；
+        // 若官方时长 >= 5.0s 的对局却只采到 `官方时长 - 2.0s` 以内的帧跨度，说明采集器是
+        // 对局中途才挂载（或中途断流）的残局，无论漏枪数是否超过 350 发都必须标记不完整。
+        // 上界（`> 官方时长 + 1.0s`）与下界成对校验，避免「补偿后计数对账通过」放行残缺轨迹。
+        let duration_mismatch = p.duration_sec > 0.0
+            && (duration_sec_telemetry > p.duration_sec + 1.0
+                || (p.duration_sec >= 5.0
+                    && duration_sec_telemetry + 2.0 < p.duration_sec));
 
         let meta = SessionMeta {
             scenario_name: p.scenario_name.clone(),
@@ -511,7 +519,7 @@ pub fn analyze_session(
                     || telemetry_shots_fired != p.official_shots_fired
                     || telemetry_shots_hit != p.official_shots_hit
                     || excessive_opening_gap
-                    || (p.duration_sec > 0.0 && duration_sec_telemetry > p.duration_sec + 1.0),
+                    || duration_mismatch,
                 perf_file_matched: p.perf_file_matched,
                 official_shots_fired: p.official_shots_fired,
                 telemetry_shots_fired,
@@ -946,6 +954,58 @@ mod tests {
             "超大幅开局盲窗（> 350 发）必须继续判为逐帧数据不完整"
         );
         assert!(report.shot_events.is_empty());
+    }
+
+    /// 验证「对局中途才完成挂载」的残局判定：官方 60.0s 对局只采到后 35.0s，
+    /// 错过的 25s 仅开了 340 枪（低于 `(official / 7).max(350)` 的 350 发阈值），
+    /// 补偿后开火/命中与官方完全对账——此时必须仅凭时长下界（缺 25s > 2s）判为残缺。
+    #[test]
+    fn test_mid_run_attach_with_low_missed_shots_still_marks_incomplete_duration() {
+        let bot = BotSnapshot {
+            actor_id: 5003,
+            pos: [1000.0, 0.0, 0.0],
+            vel: [0.0, 0.0, 0.0],
+            radius: 40.0,
+            half_height: 40.0,
+            collider_kind: 0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+
+        // 1751 帧 @20ms = 35.0s 帧窗；首帧计数器已含错过的 340 发，末帧到达官方 2400 发
+        let mut frames = Vec::with_capacity(1751);
+        for i in 0..=1750u32 {
+            let fired = 340 + ((i as u64 * 2060) / 1750) as u32;
+            let hit = fired / 2;
+            frames.push(make_frame(i as f64 * 20.0, 0.0, fired, hit, bot));
+        }
+
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "SmoothBot Perfected Easier".to_string(),
+            scenario_hash: "smoothbot".to_string(),
+            timestamp_utc: "2026-11-30T21:00:00Z".to_string(),
+            duration_sec: 60.0,
+            official_shots_fired: 2400,
+            official_shots_hit: 1200,
+            official_kills: 0,
+            official_score: 0.0,
+            ..Default::default()
+        };
+
+        let report = analyze_session(&frames, Some(&perf));
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_fired, perf.official_shots_fired,
+            "340 发开局补偿后开火数应与官方完全对账，不该被 `(official / 7).max(350)` 拦下"
+        );
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_hit, perf.official_shots_hit,
+            "命中数同样补偿到官方一致"
+        );
+        assert!(
+            report.session_meta.integrity_check.incomplete_frame_data,
+            "只采到 35.0s / 官方 60.0s 的中途挂载残局必须标记 incomplete_frame_data"
+        );
     }
 
     /// 验证光束 + 转火场景（如 `StaticSwitchingVox`）的口径定案：

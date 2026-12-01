@@ -398,10 +398,15 @@ pub fn trim_frames_to_actual_round(
         .map(|target| total_span_ms <= target as f64 + 500.0 && first_cam_nonzero)
         .unwrap_or(false);
 
-    let scan_header = !already_within_target
-        && first_shot_idx
-            .map(|i| frames[i].timestamp_ms > 2_500.0)
-            .unwrap_or(true);
+    // 首帧仍在世界原点（`cam_pos == [0,0,0]`）时，帧窗头部必然残留局前菜单预览：
+    // `prepare_round_frames` 已把时间戳整体归零，首枪时间戳会被压到 `<= 2.5s`，
+    // 若仍按「首枪是否晚于 2.5s」判定就会漏扫头部，把 `[0,0,0]` 原点帧与相机瞬移一起留下。
+    // 因此首帧仍在原点时无条件扫描头部，只有首帧已在有效世界坐标时才允许跳过。
+    let scan_header = !first_cam_nonzero
+        || (!already_within_target
+            && first_shot_idx
+                .map(|i| frames[i].timestamp_ms > 2_500.0)
+                .unwrap_or(true));
 
     // 反向寻找最近的赛前断点。优先相机跳变，其次是「空靶倒计时 → 首个存活靶」。
     let mut header_cut_idx = 0usize;
@@ -454,7 +459,7 @@ pub fn trim_frames_to_actual_round(
         .map(|f| f.shots_fired_total)
         .max()
         .unwrap_or(base_shots);
-    let tail_end_idx = if max_shots > base_shots {
+    let mut tail_end_idx = if max_shots > base_shots {
         let last_shot_idx = frames
             .iter()
             .rposition(|f| f.shots_fired_total == max_shots)
@@ -506,6 +511,31 @@ pub fn trim_frames_to_actual_round(
                 }
             }
             start_idx = next_start;
+        }
+
+        // 保首枪把左端拉回 `cutoff_t` 左侧后，多出来的时长全部堆在右端的结算等待帧上
+        // （尾部停火 `<= 1.5s` 时不会触发上面的尾部裁剪）。若不放从右端收紧，切片总跨度会突破
+        // `目标时长 + 1.0s`，被 `analyze_session` 的时长上界校验误判为残局。
+        // 收紧下界不早于最后一次开火/命中计数变化帧，绝不切掉任何真实计数变化。
+        let cur_start_t = frames[start_idx].timestamp_ms;
+        let cur_end_t = frames[tail_end_idx - 1].timestamp_ms;
+        if !had_gap && cur_end_t - cur_start_t > target {
+            let desired_end_t = cur_start_t + target;
+            let min_tail_idx = frames[..tail_end_idx]
+                .windows(2)
+                .rposition(|w| {
+                    w[0].shots_fired_total != w[1].shots_fired_total
+                        || w[0].shots_hit_total != w[1].shots_hit_total
+                })
+                .map(|idx| idx + 2)
+                .unwrap_or(start_idx + 2);
+            let cap_idx = frames[..tail_end_idx]
+                .partition_point(|f| f.timestamp_ms <= desired_end_t)
+                .max(min_tail_idx)
+                .min(tail_end_idx);
+            if cap_idx > start_idx + 1 {
+                tail_end_idx = cap_idx;
+            }
         }
     }
 
@@ -630,6 +660,19 @@ fn remove_confirmed_pauses(
     if count == 0 || !seconds.is_finite() || seconds <= 0.0 || frames.len() < 2 {
         return;
     }
+    // 纯菜单静止段：既无存活靶子、又无任何开火记录、且相机仍停在世界原点。
+    // 这类段（开局前菜单 / 靶场预览）时长常与真实暂停接近，一旦被折叠进「已确认暂停」，
+    // 就会放过局内真正的暂停且不标记 `capture_gap`，因此直接排除在候选之外。
+    let is_pure_menu_origin_span = |a: usize, b: usize| -> bool {
+        frames[a].shots_fired_total == 0
+            && frames[b].shots_fired_total == 0
+            && frames[a].shots_hit_total == 0
+            && frames[b].shots_hit_total == 0
+            && frames[a].active_bots_count == 0
+            && frames[b].active_bots_count == 0
+            && frames[a].cam_pos.iter().all(|v| v.abs() < 0.5)
+            && frames[b].cam_pos.iter().all(|v| v.abs() < 0.5)
+    };
     let mut spans = Vec::new();
     let mut start = 0;
     for end in 1..=frames.len() {
@@ -648,7 +691,9 @@ fn remove_confirmed_pauses(
                 continue;
             }
         }
-        if frames[end - 1].timestamp_ms - frames[start].timestamp_ms >= 500.0 {
+        if frames[end - 1].timestamp_ms - frames[start].timestamp_ms >= 500.0
+            && !is_pure_menu_origin_span(start, end - 1)
+        {
             spans.push((start, end - 1));
         }
         start = end;
@@ -1186,7 +1231,15 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                 let mut prev_bots_count = 0u8;
                 // 当前生效的 KovaaK's 目录：每 250ms 跟随设置页热更新，
                 // 供 `weaponsettings.ini` 只读探测与导出任务使用。
-                let mut active_game_dir = detected_game_dir.clone();
+                // 挂载瞬间必须优先读取 `shared_state` 的最新路径，而不是启动快照 `detected_game_dir`：
+                // 否则用户在设置页改过游戏目录后，挂载后的首个 250ms 轮询前若已进入对局，
+                // `probe_live_ini_cm360` 会读到旧路径（或 `None`）漏掉本局灵敏度。
+                let mut active_game_dir = shared_state
+                    .lock()
+                    .ok()
+                    .map(|g| g.kovaaks_game_dir.clone())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .or_else(|| detected_game_dir.clone());
 
                 // 进程重新挂载：上一生命周期可能残留未消费的回合消息，先排空避免错配到新对局
                 while round_rx.try_recv().is_ok() {}
@@ -2128,5 +2181,49 @@ mod round_export_tests {
         );
         assert_eq!(span_shots(&frames), 2, "首末两次开火都必须留在帧窗内");
         assert_eq!(frames[0].timestamp_ms, 0.0);
+    }
+
+    /// P0-B 反例：`t = 98ms` 早开火 + 尾部 `1.3s` 结算等待帧（未触发 1.5s 尾裁剪）时，
+    /// 首枪保护把左端拉回 `98ms`，若右端不收紧，切片跨度会变成 `61.1s`，
+    /// 被 `analyze_session` 的 `duration_sec_telemetry > 官方时长 + 1.0s` 上界校验误杀成残局。
+    #[test]
+    fn trim_frames_early_first_shot_with_1300ms_scoreboard_tail_stays_within_target_duration() {
+        let mut frames = Vec::with_capacity(3061);
+        for i in 0..=3060u32 {
+            let t = i as f64 * 20.0; // 0..61,200ms
+            let fired = if t < 98.0 {
+                0
+            } else if t <= 59_900.0 {
+                1 + ((t - 98.0) / 200.0) as u32
+            } else {
+                300
+            };
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: t,
+                cam_pos: [100.0, 200.0, 300.0],
+                shots_fired_total: fired,
+                shots_hit_total: fired / 2,
+                active_bots_count: 1,
+                ..Default::default()
+            });
+        }
+
+        let trimmed = trim_frames_to_actual_round(&frames, Some(60_000)).expect("应按时长收紧帧窗");
+        let first_t = trimmed.first().unwrap().timestamp_ms;
+        let last_t = trimmed.last().unwrap().timestamp_ms;
+        let span_sec = (last_t - first_t) / 1000.0;
+
+        assert!(
+            first_t <= 100.0,
+            "首枪约在 98ms，保护后切片首帧不应越过它，得到 first_t={first_t}"
+        );
+        assert!(
+            span_sec <= 60.5,
+            "切片跨度不得超过 60.0s + 1.0s（实际 {span_sec}s），否则 analyze_session 会误判残局"
+        );
+        assert_eq!(
+            trimmed.last().unwrap().shots_fired_total, 300,
+            "尾部收紧不得切掉任何开火计数变化帧"
+        );
     }
 }

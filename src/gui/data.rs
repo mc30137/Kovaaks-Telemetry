@@ -2628,6 +2628,7 @@ pub(crate) fn aggregate_same_scenario_reports(
 pub(crate) fn load_and_aggregate_same_scenario(
     entries: &[&SessionSummaryEntry],
     scenario_name: &str,
+    backfilled: &mut Vec<(PathBuf, f32)>,
 ) -> Option<AggregatedSessionView> {
     let mut reports = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -2660,6 +2661,10 @@ pub(crate) fn load_and_aggregate_same_scenario(
                             resolve_max_on_target_streak_ms(&report, replay_opt.as_ref())
                         {
                             report.tracking_analysis.max_on_target_streak_ms = streak_ms;
+                            // 侧车回填结果同时登记，调用方可写回 `sessions` 内存缓存：
+                            // 既避免在 1D/7D/30D/AllTime 之间切换时反复读盘解析同一份侧车，
+                            // 也让左侧历史列表与「历史进化」折线图立刻拿到该峰值。
+                            backfilled.push((entry.path.clone(), streak_ms));
                         }
                     }
                 }

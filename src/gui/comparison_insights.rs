@@ -279,6 +279,20 @@ impl CompareMetrics {
             (0.0, 0.0, true)
         };
 
+        // 跟枪单次最长不脱靶时间：`SessionSummaryEntry` 自 `parse_session_summary` 起就已缓存
+        // `tracking_analysis.max_on_target_streak_ms`（旧存档由 `.replay.json` 侧车回填），
+        // 因此历史一侧可以直接取均值，不再恒为 `None`；任一侧无有效样本则不纳入对比。
+        let valid_streaks: Vec<f32> = history
+            .iter()
+            .map(|s| s.max_on_target_streak_ms)
+            .filter(|v| *v > 0.0 && v.is_finite())
+            .collect();
+        let cur_streak = report.tracking_analysis.max_on_target_streak_ms;
+        let has_streak = !valid_streaks.is_empty()
+            && report.tracking_analysis.applicable
+            && cur_streak > 0.0
+            && cur_streak.is_finite();
+
         let base = Self {
             accuracy: base_acc,
             ttk_ms: base_ttk,
@@ -288,7 +302,11 @@ impl CompareMetrics {
             overflick_unavailable,
             reaction_is_reversal: false,
             time_on_target_pct: None,
-            max_on_target_streak_ms: None,
+            max_on_target_streak_ms: if has_streak {
+                Some(valid_streaks.iter().sum::<f32>() / valid_streaks.len() as f32)
+            } else {
+                None
+            },
         };
         let current = Self {
             accuracy: cur_acc,
@@ -299,7 +317,7 @@ impl CompareMetrics {
             overflick_unavailable,
             reaction_is_reversal: false,
             time_on_target_pct: None,
-            max_on_target_streak_ms: None,
+            max_on_target_streak_ms: if has_streak { Some(cur_streak) } else { None },
         };
         (base, current)
     }
@@ -985,11 +1003,18 @@ mod tests {
                 log_dimensionless_jerk_avg: -12.0,
                 ..Default::default()
             },
+            tracking_analysis: TrackingAnalysis {
+                applicable: true,
+                max_on_target_streak_ms: 2_100.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
 
-        let h1 = sample_summary_entry(88.0, 90, 600.0, 23.0, -14.5);
-        let h2 = sample_summary_entry(90.0, 92, 580.0, 21.0, -14.0);
+        let mut h1 = sample_summary_entry(88.0, 90, 600.0, 23.0, -14.5);
+        h1.max_on_target_streak_ms = 800.0;
+        let mut h2 = sample_summary_entry(90.0, 92, 580.0, 21.0, -14.0);
+        h2.max_on_target_streak_ms = 1_200.0;
         let history = [&h1, &h2];
 
         let (base, cur) = CompareMetrics::pair_from_report_and_history(&cur_rep, &history);
@@ -1004,7 +1029,15 @@ mod tests {
         assert!((cur.overflick_rate - 16.0).abs() < 1e-4);
         assert!(cur.smoothness_score > base.smoothness_score + 5.0);
 
+        // P1-C 回归：历史一侧必须复用 `SessionSummaryEntry` 已缓存的连击峰值，
+        // 否则「历史进化」页永远看不到「最长不脱靶时间」对比结论。
+        assert_eq!(base.max_on_target_streak_ms, Some(1_000.0));
+        assert_eq!(cur.max_on_target_streak_ms, Some(2_100.0));
+
         let conclusions = generate_preset_conclusions(&base, &cur);
+        assert!(conclusions.iter().any(|c| {
+            c.insight_type == InsightType::Positive && c.text.contains("最长不脱靶时间")
+        }));
         assert!(conclusions
             .iter()
             .any(|c| c.insight_type == InsightType::Positive && c.text.contains("命中率")));
