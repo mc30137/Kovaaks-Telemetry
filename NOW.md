@@ -25,12 +25,13 @@
 
 ## 2. 现场运行状态与待验收项
 
-1. 独立工作树 `D:\Agent Workspace\Kovaaks-Telemetry-v125-AuditFix`（`fix/v1.2.5-audit`）已合入，可随时
-   `git worktree remove --force` + `git worktree prune` 清理。
+1. 独立工作树 `D:\Agent Workspace\Kovaaks-Telemetry-v125-AuditFix`（`fix/v1.2.5-audit`）**已于 2026-12-01 清理**：
+   先行核对 `output/**` 83 个文件全部是主仓的子集（无独有会话），再 `git worktree remove --force` + `git worktree prune`；
+   合并分支 `fix/v1.2.5-audit` 已删除（内容合入本地 `main` `4f61416` 与远端 `cae668d`）。
 2. **待实机验收（发布后）**：① 60s 局第 25s 才挂载的残局是否标记 `incomplete_frame_data=true`；
    ② 早开火 + 1.3s 结算尾帧的正常 60s 局是否仍为 `false`；③ 含 `[0,0,0]` 菜单预览的局是否不再残留原点帧；
    ④ 1D/7D/30D/AllTime 聚合顶栏不再误报红牌、「历史进化」页出现「最长不脱靶时间」结论；
-   ⑤ 设置页改游戏目录后无需重启即可扫到新 `.perf`。
+   ⑤ 设置页改游戏目录后无需重启即可扫到新 `.perf`；⑥ 更新器是否识别 v1.2.6 并通过附件 SHA-256 校验。
 3. **已知遗留（非阻塞）**：`trim_frames_to_actual_round` 中 `last_shot_idx` 恒等于末帧（累计计数单调），
    真正的「最后一发」时刻由 `first_max_idx` 代表；当前由 `target_duration` 裁剪 + 右端收紧兜底，结果正确。
    若要启用 1.5s 尾部停火裁剪，需同步评估与 `incomplete_frame_data` 时长下界的耦合（提前停火局会被判残缺），留待后续迭代。
