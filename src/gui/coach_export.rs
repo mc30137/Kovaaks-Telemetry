@@ -1385,6 +1385,11 @@ impl CoachExportModal {
         }
     }
 
+    /// 清理弹窗内部的二级说明弹窗等瞬态 UI 状态（主弹窗关闭或进入对局休眠时调用）
+    pub(crate) fn reset_transient_ui(&mut self) {
+        self.active_help_topic = None;
+    }
+
     /// 渲染覆盖于主界面的新一层 AI Coach 导出 & 状态页面
     pub(crate) fn render_overlay(
         &mut self,
@@ -1407,18 +1412,35 @@ impl CoachExportModal {
         let screen_rect = ctx.screen_rect();
 
         // 1. 全屏半透明遮罩层（拦截底层点击）
-        egui::Area::new(egui::Id::new("ai_coach_overlay_backdrop"))
-            .order(egui::Order::Foreground)
+        //
+        // 必须放在 `Order::Background`：egui 0.28 的 `Area::begin` 在任意按下命中该层时
+        // 都会调用 `move_to_top`（`area.rs:477-483`），帧末再按 `(order, wants_to_be_on_top)`
+        // 排序（`memory.rs:1084`）。若遮罩与主面板同处 `Order::Foreground`，点击面板外空白
+        // 会把遮罩反超到面板之上，随后全屏点击被遮罩吞掉、面板上的「× 关闭」再也点不到，
+        // 形成只能重启的死锁。跨 Order 分层后，遮罩即使在 Background 内被置顶也永远
+        // 低于 Foreground 主面板；同时它仍晚于 `LayerId::background()` 的 SidePanel /
+        // CentralPanel 插入，点击不会穿透到底层界面。
+        //
+        // 点击面板外空白 = 关闭弹窗（二级说明弹窗打开时除外，避免误关一级弹窗）。
+        let help_open = self.active_help_topic.is_some();
+        let backdrop_response = egui::Area::new(egui::Id::new("ai_coach_overlay_backdrop"))
+            .order(egui::Order::Background)
+            .movable(false)
             .fixed_pos(screen_rect.min)
             .show(ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                let (rect, _resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
                 ui.painter().rect_filled(
                     rect,
                     Rounding::ZERO,
                     Color32::from_rgba_unmultiplied(6, 9, 14, 200),
                 );
-                let _ = resp;
-            });
+            })
+            .response;
+        // egui 0.28 的点击命中会落在 Area 自身的交互层（而非内部 allocate 的全屏组件），
+        // 因此必须读取 `Area::show` 返回的 response，不能依赖内层 `Response::clicked()`。
+        if backdrop_response.clicked() && !help_open {
+            action = CoachOverlayAction::Close;
+        }
 
         // 2. 居中的悬浮主面板
         let modal_w = (screen_rect.width() * 0.90).clamp(760.0, 1220.0);
@@ -1428,6 +1450,7 @@ impl CoachExportModal {
 
         egui::Area::new(egui::Id::new("ai_coach_overlay_window"))
             .order(egui::Order::Foreground)
+            .movable(false)
             .fixed_pos(modal_pos)
             .show(ctx, |ui| {
                 egui::Frame::none()
@@ -1992,6 +2015,11 @@ impl CoachExportModal {
             self.render_help_modal(ctx, lang, save_dir, topic);
         }
 
+        // 返回导航动作（关闭 / 跳设置）时同步复位二级说明弹窗状态，避免下次打开残留
+        if action != CoachOverlayAction::None {
+            self.reset_transient_ui();
+        }
+
         action
     }
 
@@ -2390,21 +2418,28 @@ impl CoachExportModal {
         let mut close_help = false;
 
         // 半透明拦截遮罩（点击弹窗外部空白区域也可关闭）
-        egui::Area::new(egui::Id::new("ai_coach_help_backdrop"))
-            .order(egui::Order::Tooltip)
+        //
+        // 放在 `Order::Foreground` 而非 `Order::Tooltip`：与说明面板（Tooltip）跨层，
+        // 避免点击说明面板外空白时把遮罩自身 `move_to_top` 反超到说明面板之上；
+        // 同时它在 Foreground 内晚于主面板创建，天然压住主面板，保证三明治层级
+        // Background(主遮罩) < Foreground(主面板 < 说明遮罩) < Tooltip(说明面板)。
+        let help_backdrop_response = egui::Area::new(egui::Id::new("ai_coach_help_backdrop"))
+            .order(egui::Order::Foreground)
+            .movable(false)
             .interactable(true)
             .fixed_pos(screen_rect.min)
             .show(ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                let (rect, _resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
                 ui.painter().rect_filled(
                     rect,
                     Rounding::ZERO,
                     Color32::from_rgba_unmultiplied(4, 6, 10, 175),
                 );
-                if resp.clicked() {
-                    close_help = true;
-                }
-            });
+            })
+            .response;
+        if help_backdrop_response.clicked() {
+            close_help = true;
+        }
 
         let help_w = (screen_rect.width() * 0.56).clamp(500.0, 720.0);
         let help_h = (screen_rect.height() * 0.64).clamp(380.0, 560.0);
@@ -2426,6 +2461,7 @@ impl CoachExportModal {
 
         egui::Area::new(egui::Id::new("ai_coach_help_window"))
             .order(egui::Order::Tooltip)
+            .movable(false)
             .interactable(true)
             .fixed_pos(help_pos)
             .show(ctx, |ui| {
@@ -3006,6 +3042,170 @@ mod tests {
             .join("state")
             .join("coach_state.json")
             .exists());
+
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    /// 回归（P0）：点击主弹窗外部空白不得让遮罩反超主面板，且应返回 `CoachOverlayAction::Close`。
+    ///
+    /// 复现旧版死锁：遮罩与主面板同处 `Order::Foreground`，按下遮罩触发 `move_to_top`，
+    /// 帧末遮罩被排到主面板之上，随后全屏点击被遮罩吞掉、面板按钮永久不可点。
+    #[test]
+    fn backdrop_click_never_covers_dialog_layer_and_closes_modal() {
+        let ctx = egui::Context::default();
+        let save_dir = temp_dir_for_test("modal_layer_order");
+        let mut modal = CoachExportModal::default();
+        let sessions: Vec<SessionSummaryEntry> = Vec::new();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 840.0));
+
+        // 第 1 帧：正常渲染弹窗
+        let mut action_f1 = CoachOverlayAction::None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                action_f1 = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            },
+        );
+        assert_eq!(action_f1, CoachOverlayAction::None);
+
+        // 第 2 帧：在主面板外部左上角 (10, 10) 按下鼠标左键
+        let outside_pos = egui::pos2(10.0, 10.0);
+        let mut raw_press = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw_press.events.push(egui::Event::PointerMoved(outside_pos));
+        raw_press.events.push(egui::Event::PointerButton {
+            pos: outside_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        let _ = ctx.run(raw_press, |ctx| {
+            let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+        });
+
+        // 断言 1：屏幕中心的最顶层可交互层仍必须是 Foreground 主面板，不能被 Background 遮罩反超
+        assert_eq!(
+            ctx.layer_id_at(screen.center()),
+            Some(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("ai_coach_overlay_window")
+            )),
+            "点击面板外部后，面板中心的最上层仍必须是 ai_coach_overlay_window"
+        );
+        // 断言 2：面板外部空白由 Background 遮罩拦截，不会穿透到底层 SidePanel/CentralPanel
+        assert_eq!(
+            ctx.layer_id_at(outside_pos),
+            Some(egui::LayerId::new(
+                egui::Order::Background,
+                egui::Id::new("ai_coach_overlay_backdrop")
+            )),
+            "面板外部空白处应由 Background 遮罩层拦截"
+        );
+
+        // 第 3 帧：松开左键完成一次 click，应返回 Close
+        let mut raw_release = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw_release.events.push(egui::Event::PointerButton {
+            pos: outside_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        let mut action_f3 = CoachOverlayAction::None;
+        let _ = ctx.run(raw_release, |ctx| {
+            action_f3 = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+        });
+        assert_eq!(
+            action_f3,
+            CoachOverlayAction::Close,
+            "点击外部遮罩应触发 CoachOverlayAction::Close 关闭弹窗"
+        );
+
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    /// 回归（P0）：二级说明弹窗打开时，遮罩必须夹在主面板与说明面板之间；
+    /// 点击说明面板外空白只关闭说明层，不得误关一级主弹窗。
+    #[test]
+    fn help_modal_backdrop_stays_between_main_dialog_and_help_window() {
+        let ctx = egui::Context::default();
+        let save_dir = temp_dir_for_test("help_modal_layer_order");
+        let mut modal = CoachExportModal::default();
+        modal.active_help_topic = Some(CoachHelpTopic::LocalAgent);
+        let sessions: Vec<SessionSummaryEntry> = Vec::new();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 840.0));
+
+        // 第 1 帧：渲染主弹窗 + 二级说明弹窗
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            },
+        );
+
+        // 第 2 帧：在说明面板外部（但位于主面板内部，例如 (220, 220)）按下鼠标左键
+        let outside_help_pos = egui::pos2(220.0, 220.0);
+        let mut raw_press = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw_press
+            .events
+            .push(egui::Event::PointerMoved(outside_help_pos));
+        raw_press.events.push(egui::Event::PointerButton {
+            pos: outside_help_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        let _ = ctx.run(raw_press, |ctx| {
+            let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+        });
+
+        // 断言 1：屏幕中心最顶层必须是 Tooltip 二级说明面板
+        assert_eq!(
+            ctx.layer_id_at(screen.center()),
+            Some(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::new("ai_coach_help_window")
+            )),
+            "二级说明弹窗中心必须始终是 Order::Tooltip 的 ai_coach_help_window"
+        );
+
+        // 第 3 帧：松开左键完成点击，仅关闭二级说明弹窗，主弹窗保持打开
+        let mut raw_release = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw_release.events.push(egui::Event::PointerButton {
+            pos: outside_help_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        let mut action_f3 = CoachOverlayAction::None;
+        let _ = ctx.run(raw_release, |ctx| {
+            action_f3 = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+        });
+        assert_eq!(
+            action_f3,
+            CoachOverlayAction::None,
+            "二级说明弹窗打开时点击外部，只应关闭二级说明弹窗，不应关闭一级主弹窗"
+        );
+        assert!(
+            modal.active_help_topic.is_none(),
+            "点击二级说明遮罩后 active_help_topic 应复位为 None"
+        );
 
         let _ = fs::remove_dir_all(&save_dir);
     }

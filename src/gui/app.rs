@@ -1370,6 +1370,13 @@ impl eframe::App for KovaaksCoachApp {
             hits,
         } = status
         {
+            // 进入对局休眠模式时立即清理 AI 教练弹窗及其二级说明状态：
+            // 该分支会提前 return、不渲染 overlay，若保留 show_ai_coach_modal = true，
+            // 对局结束后弹窗会带着旧状态重新出现（遮罩/说明弹窗悬挂）。
+            if self.show_ai_coach_modal {
+                self.show_ai_coach_modal = false;
+                self.coach_export_modal.reset_transient_ui();
+            }
             let lang = self.lang;
             ctx.request_repaint_after(Duration::from_millis(500));
             egui::CentralPanel::default()
@@ -1947,9 +1954,11 @@ impl eframe::App for KovaaksCoachApp {
                 CoachOverlayAction::None => {}
                 CoachOverlayAction::Close => {
                     self.show_ai_coach_modal = false;
+                    self.coach_export_modal.reset_transient_ui();
                 }
                 CoachOverlayAction::OpenSettings => {
                     self.show_ai_coach_modal = false;
+                    self.coach_export_modal.reset_transient_ui();
                     self.active_page = PrimaryNavPage::Settings;
                 }
             }
