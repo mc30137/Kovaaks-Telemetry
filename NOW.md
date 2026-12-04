@@ -4,18 +4,17 @@
 
 ---
 
-## 1. 当前基线快照（2026-12-04）
+## 1. 当前基线快照（2026-12-05）
 
-- **当前分支基线**：`apple-graphite-ui-v2`（融合版，基于 `v1.2.7` / `17432c8` 完成 Apple macOS Graphite Dark UI 架构级重构）。
-- **核心架构演进**：
-  1. **动态主题与 Gamma 混色（`theme.rs` + `settings.rs`）**：移除全部 `palette::CYAN` / `SKY` / `BORDER_ACCENT` 旧静态常量（0 残留），全库 189 处主题色调用统一走无锁原子函数 `palette::accent()` / `palette::chart_secondary()` 与 Gamma 空间预乘函数 `palette::tint()`；设置页提供 `AccentPreset` 四档预设与自定义双取色器（均带 `#[serde(default)]`，严守双层客观隔离）。
-  2. **真粗体与 6 级语义字阶（`RichTextExt::bold` + `type_scale`）**：注册系统 `segoeui.ttf` / `seguisb.ttf` / `msyh.ttc` / `msyhbd.ttc` 双字重链，将 `TextStyle::Heading` 绑定至 `graphite-semibold`，全库 171 处 `.bold()` 渲染真 Semibold 字重且无头单测安全回退。
-  3. **五大表面容器原语（`widgets.rs`）**：统一收口为 `show_card` / `show_card_compact`（自动绘制 1px 发丝边 + 顶部 1px `SPECULAR_TOP` 微高光）、`show_inset`（无框次级内嵌块）、`show_canvas`（内凹图表画布）与 `show_tinted_notice`（低饱和语义底 + 左侧 3px 竖条）。
-  4. **融合修复闭环**：分段滑块 `render_segmented_control` 与 AI Coach 档位条统一采用逐项 `animate_bool_with_time`（140ms 零重影、折行安全、静置零重绘）；灵敏度 5 阶阶梯卡与热力图四象限格去框并补齐左侧 3px 状态/强度竖条；无头截图画廊常规单测走临时目录烟雾测试（`generate_apple_ui_screenshots` 标记 `#[ignore]` 避免污染工作树）。
+- **当前分支基线**：`main`（已快进合入石墨深灰 UI v2，基于 `v1.2.7` / `17432c8`；远端 `origin/main` 仍为纯净开源提交 `7afe1a8`）。
+- **本轮收尾与合入**：
+  1. **动态主题与 Gamma 混色（`theme.rs` + `settings.rs`）**：全库主题色统一走无锁原子函数 `palette::accent()` / `palette::chart_secondary()` 与 `palette::tint()`；`AccentPreset` 四档预设与自定义双取色器（`#[serde(default)]`）已全部统一启用高辨识度冷暖热力图配色（`aimlabs_thermal_color` + 固定图例色），并移除主题配色展示文案中的相关品牌描述，同时保留旧配置 `serde` key 兼容。
+  2. **真粗体、6 级字阶与五大容器原语（`widgets.rs`）**：`show_card` / `show_card_compact` / `show_inset` / `show_canvas` / `show_tinted_notice` 统一收口，分段滑块与 AI Coach 档位条采用 140ms 平滑过渡。
+  3. **分支与工作树清理**：已移除 `Kovaaks Telemetry-AppleUI`、`Kovaaks Telemetry-AppleUI2` 两个临时 worktree 并 `prune`；已清理所有废弃本地分支，本地仅保留 `main`（所有 `v1.2.*` tag 与 `origin/main` 完整保留）。
 
 ## 2. 待人工桌面目视验收（3～5 分钟）
 
-1. **主题切换**：设置 →「主题配色」依次切换 4 档预设并拖动自定义取色器，确认导航条、KPI 圆点、训练日历热力格、图表主辅色实时联动且重启保持。
+1. **主题与热力图配色**：设置 →「主题配色」依次切换 4 档预设并拖动自定义取色器，确认界面强调色联动正常，且 3D 热力球与经典靶面图例始终保持高辨识度冷暖配色。
 2. **分段滑块与弹窗**：切换顶部 7 个 Tab 与 AI Coach 顶栏档位条，确认 140ms 柔和过渡无双文字重影；确认 AI Coach 模态与 Tier 3 二级确认弹窗层级正确。
 3. **响应式契约**：缩至最小窗口 `960 × 620` 并切换中英双语，确认 Overview 顶部 3 张 104px Bento 微卡与 History 对比 KPI 卡无裁切或异常撑高。
 
