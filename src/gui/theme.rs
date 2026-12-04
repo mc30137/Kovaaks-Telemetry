@@ -105,8 +105,8 @@ pub(crate) mod palette {
     static ACCENT_RGB: AtomicU32 = AtomicU32::new(0x00_0A_84_FF);
     /// 图表辅助色（默认 Indigo `#5E5CE6`）
     static SECONDARY_RGB: AtomicU32 = AtomicU32::new(0x00_5E_5C_E6);
-    /// 「混合高辨识度」模式下，3D 热力球 / 雷达图保留高对比冷暖渐变
-    static HYBRID_CHARTS: AtomicBool = AtomicBool::new(false);
+    /// 全主题统一启用高对比冷暖渐变热力图
+    static HYBRID_CHARTS: AtomicBool = AtomicBool::new(true);
 
     #[inline]
     fn unpack(v: u32) -> Color32 {
@@ -164,7 +164,8 @@ pub(crate) mod palette {
         accent_soft(115)
     }
 
-    /// 「混合高辨识度」模式下图表是否保留高对比冷暖渐变。
+    /// 图表是否保留高对比冷暖渐变（全主题现已统一开启）。
+    #[allow(dead_code)]
     #[inline]
     pub fn hybrid_charts() -> bool {
         HYBRID_CHARTS.load(Ordering::Relaxed)

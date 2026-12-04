@@ -77,12 +77,12 @@ impl AppUiMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccentPreset {
-    /// 经典苹果蓝 + 靛紫（默认）：纯正 macOS / Instruments 专业感
+    /// 经典钴蓝 + 靛紫（默认）：冷静克制的专业仪表盘质感
     #[default]
     AppleBlue,
-    /// Apple Fitness 冰青 + 活力绿：兼具苹果质感与训练软件的运动感
+    /// 冰青 + 活力绿：清爽高活力的训练视觉
     FitnessIce,
-    /// 混合高辨识度：界面控件保持克制苹果蓝，3D 热力球与雷达图保留高对比冷暖渐变
+    /// 混合高辨识度：克制钴蓝控件 + 高对比冷暖热力图（全主题现已统一高辨识度热力配色）
     HybridPro,
     /// 用户自定义：通过取色器自选主强调色与图表辅助色
     Custom,
@@ -112,16 +112,16 @@ impl AccentPreset {
         match self {
             AccentPreset::AppleBlue => {
                 if zh {
-                    "经典苹果蓝"
+                    "经典钴蓝"
                 } else {
-                    "Apple Blue"
+                    "Cobalt Blue"
                 }
             }
             AccentPreset::FitnessIce => {
                 if zh {
                     "冰青活力绿"
                 } else {
-                    "Fitness Ice"
+                    "Glacier Mint"
                 }
             }
             AccentPreset::HybridPro => {
@@ -146,23 +146,23 @@ impl AccentPreset {
         match self {
             AccentPreset::AppleBlue => {
                 if zh {
-                    "System Blue + Indigo，最贴近 macOS 原生专业工具"
+                    "钴蓝 + 靛紫，冷静克制的专业仪表盘质感"
                 } else {
-                    "System Blue + Indigo, closest to native macOS pro tools"
+                    "Cobalt Blue + Indigo for a calm, refined dashboard look"
                 }
             }
             AccentPreset::FitnessIce => {
                 if zh {
-                    "Ice Cyan + Mint Green，Apple Fitness+ 的运动感"
+                    "冰青 + 薄荷绿，清爽高活力的训练视觉"
                 } else {
-                    "Ice Cyan + Mint Green, Apple Fitness+ energy"
+                    "Ice Cyan + Mint Green for crisp, energetic training visuals"
                 }
             }
             AccentPreset::HybridPro => {
                 if zh {
-                    "控件保持克制苹果蓝，3D 热力球与雷达图保留高对比冷暖渐变"
+                    "克制钴蓝控件 + 高对比冷暖热力图（全主题现已统一高辨识度热力配色）"
                 } else {
-                    "Restrained blue controls; heat sphere & radar keep vivid gradients"
+                    "Restrained cobalt controls with vivid thermal heatmap (unified across all themes)"
                 }
             }
             AccentPreset::Custom => {
@@ -178,7 +178,7 @@ impl AccentPreset {
     /// 预设内置的主强调色 `[R, G, B]`。
     pub fn accent_rgb(self) -> [u8; 3] {
         match self {
-            // Apple System Blue (Dark)
+            // Cobalt Blue
             AccentPreset::AppleBlue | AccentPreset::HybridPro => [10, 132, 255],
             // Ice Cyan
             AccentPreset::FitnessIce => [100, 210, 255],
@@ -198,9 +198,9 @@ impl AccentPreset {
         }
     }
 
-    /// 是否让 3D 热力球 / 雷达图保留高对比冷暖渐变。
+    /// 是否让 3D 热力球 / 雷达图保留高对比冷暖渐变（全主题现已统一开启）。
     pub fn hybrid_charts(self) -> bool {
-        matches!(self, AccentPreset::HybridPro)
+        true
     }
 }
 
@@ -1263,5 +1263,45 @@ mod tests {
         assert!(checks.iter().all(|(_, ok)| *ok));
 
         let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn test_accent_presets_unified_heatmap_and_neutral_wording() {
+        let forbidden = ["苹果", "apple", "macos", "instruments", "fitness"];
+        for p in AccentPreset::ALL {
+            assert!(
+                p.hybrid_charts(),
+                "预设 {:?} 应启用高辨识度热力配色",
+                p
+            );
+            for text in [
+                p.label_i18n(true),
+                p.label_i18n(false),
+                p.hint_i18n(true),
+                p.hint_i18n(false),
+            ] {
+                let lower = text.to_lowercase();
+                for word in forbidden {
+                    assert!(
+                        !lower.contains(word),
+                        "预设 {:?} 文案 {:?} 不应包含避嫌词 {:?}",
+                        p,
+                        text,
+                        word
+                    );
+                }
+            }
+        }
+
+        // 历史 serde key 反序列化兼容性验证
+        for (raw, expected) in [
+            ("\"apple_blue\"", AccentPreset::AppleBlue),
+            ("\"fitness_ice\"", AccentPreset::FitnessIce),
+            ("\"hybrid_pro\"", AccentPreset::HybridPro),
+            ("\"custom\"", AccentPreset::Custom),
+        ] {
+            let parsed: AccentPreset = serde_json::from_str(raw).expect("旧配置 key 应可反序列化");
+            assert_eq!(parsed, expected);
+        }
     }
 }

@@ -299,27 +299,27 @@ impl TelemetryTab for HeatmapTab {
                             ui.horizontal_wrapped(|ui| {
                                 render_legend_dot(
                                     ui,
-                                    palette::chart_secondary(),
+                                    Color32::from_rgb(42, 200, 255),
                                     tr(lang, "低", "Low"),
                                 );
                                 render_legend_dot(
                                     ui,
-                                    palette::accent(),
+                                    Color32::from_rgb(84, 244, 150),
                                     tr(lang, "中", "Med"),
                                 );
                                 render_legend_dot(
                                     ui,
-                                    palette::GOLD,
+                                    Color32::from_rgb(252, 234, 82),
                                     tr(lang, "偏高", "High"),
                                 );
                                 render_legend_dot(
                                     ui,
-                                    palette::TEXT_PRIMARY,
+                                    Color32::from_rgb(255, 86, 214),
                                     tr(lang, "高密热点", "Peak"),
                                 );
                                 render_legend_dot(
                                     ui,
-                                    palette::chart_secondary(),
+                                    Color32::from_rgb(56, 189, 248),
                                     tr(lang, "球外蓝点: 脱靶/偏靶", "Outer Dots: Misses"),
                                 );
                             });
@@ -420,7 +420,7 @@ impl TelemetryTab for HeatmapTab {
                                     }
                                     render_legend_dot(
                                         ui,
-                                        palette::chart_secondary().linear_multiply(0.55),
+                                        Color32::from_rgb(56, 189, 248).linear_multiply(0.55),
                                         tr(lang, "低", "Low"),
                                     );
                                     render_legend_dot(

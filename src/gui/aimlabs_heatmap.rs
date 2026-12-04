@@ -326,54 +326,6 @@ fn aimlabs_thermal_color(t: f32) -> ([f32; 3], f32) {
     }
 }
 
-/// Apple Instruments 风格克制热力色谱：`([R, G, B], alpha)`。
-///
-/// 低密度近乎透明，中段沿用当前主题强调色，高密度收口到近白热点；
-/// 长时间查看不刺眼，且随用户在设置页选择的配色预设联动。
-fn apple_thermal_color(t: f32) -> ([f32; 3], f32) {
-    let t = t.clamp(0.0, 1.0);
-    let accent = palette::accent();
-    let secondary = palette::chart_secondary();
-    let a = [
-        accent.r() as f32,
-        accent.g() as f32,
-        accent.b() as f32,
-    ];
-    let s = [
-        secondary.r() as f32,
-        secondary.g() as f32,
-        secondary.b() as f32,
-    ];
-    const WARM: [f32; 3] = [255.0, 214.0, 10.0];
-    const WHITE_HOT: [f32; 3] = [255.0, 255.0, 255.0];
-
-    if t < 0.08 {
-        return (s, 0.0);
-    }
-    if t < 0.34 {
-        let k = (t - 0.08) / 0.26;
-        let alpha = smoothstep(0.08, 0.34, t) * 0.62;
-        (lerp_rgb(s, a, k), alpha)
-    } else if t < 0.62 {
-        let k = (t - 0.34) / 0.28;
-        let alpha = lerp_f32(0.62, 0.82, k);
-        (lerp_rgb(a, WARM, k), alpha)
-    } else {
-        let k = (t - 0.62) / 0.38;
-        let alpha = lerp_f32(0.82, 0.94, k);
-        (lerp_rgb(WARM, WHITE_HOT, k), alpha)
-    }
-}
-
-/// 当前生效的热力色谱：`HybridPro` 预设下保留高对比冷暖渐变，其余预设走克制苹果色谱。
-fn thermal_color(t: f32) -> ([f32; 3], f32) {
-    if palette::hybrid_charts() {
-        aimlabs_thermal_color(t)
-    } else {
-        apple_thermal_color(t)
-    }
-}
-
 /// 将 `TrackingHeatmapGrid` 双线性升采样到 `FIELD_SIZE × FIELD_SIZE` 并执行可分离高斯平滑，
 /// 彻底消除 `24 × 24` 方格马赛克，还原连续流动的 Aimlabs 热力场。
 fn populate_from_density_grid(
@@ -729,7 +681,7 @@ fn shade_aimlabs_target_image(
                 ];
 
                 let in_v = sample_field_bilinear(in_field, FIELD_SIZE, u, v);
-                let (heat_rgb, heat_alpha) = thermal_color(in_v);
+                let (heat_rgb, heat_alpha) = aimlabs_thermal_color(in_v);
                 if heat_alpha > 0.0 {
                     let shaded_heat = [
                         (heat_rgb[0] * (0.72 + 0.28 * shade)).min(255.0),
@@ -1064,5 +1016,60 @@ mod tests {
             "6000 发旧光束热力球渲染耗时过长 ({:.1} ms)",
             elapsed_ms
         );
+    }
+
+    #[test]
+    fn test_aimlabs_heatmap_uses_high_contrast_palette_for_all_presets() {
+        use crate::gui::settings::{apply_accent_preset, AccentPreset, AppSettings};
+
+        let mut click_report = AiCoachSessionReport::default();
+        click_report.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+        for i in 0..24 {
+            let ang = (i as f32) * 0.25;
+            click_report.shot_events.push(ShotEventRecord {
+                shot_id: i,
+                is_hit: true,
+                u_norm: 0.12 * ang.cos(),
+                v_norm: 0.12 * ang.sin(),
+                r_norm: 0.12,
+                ..Default::default()
+            });
+        }
+
+        let mut baseline_pixels: Option<Vec<Color32>> = None;
+        for preset in AccentPreset::ALL {
+            let settings = AppSettings {
+                accent_preset: preset,
+                ..Default::default()
+            };
+            apply_accent_preset(&settings);
+
+            let (img, mode) =
+                build_aimlabs_heatmap_image(&click_report, ShotFilter::All, false);
+            assert_eq!(mode, AimlabsSourceMode::ClickScatter);
+
+            let center_px =
+                img.pixels[(AIMLABS_TEX_SIZE / 2) * AIMLABS_TEX_SIZE + AIMLABS_TEX_SIZE / 2];
+            assert!(
+                center_px.r() > 200 && center_px.b() > 160 && center_px.g() < 180,
+                "预设 {:?} 的靶心热点应保持高辨识度霓虹品红/粉，实际 {:?}",
+                preset,
+                center_px
+            );
+
+            if let Some(prev) = &baseline_pixels {
+                assert_eq!(
+                    &img.pixels, prev,
+                    "预设 {:?} 的热力图像素应与基准完全一致",
+                    preset
+                );
+            } else {
+                baseline_pixels = Some(img.pixels);
+            }
+        }
+
+        // 恢复默认全局主题色，避免影响其他并发测试
+        apply_accent_preset(&AppSettings::default());
     }
 }
