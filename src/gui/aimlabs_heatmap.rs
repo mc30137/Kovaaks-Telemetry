@@ -326,6 +326,54 @@ fn aimlabs_thermal_color(t: f32) -> ([f32; 3], f32) {
     }
 }
 
+/// Apple Instruments 风格克制热力色谱：`([R, G, B], alpha)`。
+///
+/// 低密度近乎透明，中段沿用当前主题强调色，高密度收口到近白热点；
+/// 长时间查看不刺眼，且随用户在设置页选择的配色预设联动。
+fn apple_thermal_color(t: f32) -> ([f32; 3], f32) {
+    let t = t.clamp(0.0, 1.0);
+    let accent = palette::accent();
+    let secondary = palette::chart_secondary();
+    let a = [
+        accent.r() as f32,
+        accent.g() as f32,
+        accent.b() as f32,
+    ];
+    let s = [
+        secondary.r() as f32,
+        secondary.g() as f32,
+        secondary.b() as f32,
+    ];
+    const WARM: [f32; 3] = [255.0, 214.0, 10.0];
+    const WHITE_HOT: [f32; 3] = [255.0, 255.0, 255.0];
+
+    if t < 0.08 {
+        return (s, 0.0);
+    }
+    if t < 0.34 {
+        let k = (t - 0.08) / 0.26;
+        let alpha = smoothstep(0.08, 0.34, t) * 0.62;
+        (lerp_rgb(s, a, k), alpha)
+    } else if t < 0.62 {
+        let k = (t - 0.34) / 0.28;
+        let alpha = lerp_f32(0.62, 0.82, k);
+        (lerp_rgb(a, WARM, k), alpha)
+    } else {
+        let k = (t - 0.62) / 0.38;
+        let alpha = lerp_f32(0.82, 0.94, k);
+        (lerp_rgb(WARM, WHITE_HOT, k), alpha)
+    }
+}
+
+/// 当前生效的热力色谱：`HybridPro` 预设下保留高对比冷暖渐变，其余预设走克制苹果色谱。
+fn thermal_color(t: f32) -> ([f32; 3], f32) {
+    if palette::hybrid_charts() {
+        aimlabs_thermal_color(t)
+    } else {
+        apple_thermal_color(t)
+    }
+}
+
 /// 将 `TrackingHeatmapGrid` 双线性升采样到 `FIELD_SIZE × FIELD_SIZE` 并执行可分离高斯平滑，
 /// 彻底消除 `24 × 24` 方格马赛克，还原连续流动的 Aimlabs 热力场。
 fn populate_from_density_grid(
@@ -681,7 +729,7 @@ fn shade_aimlabs_target_image(
                 ];
 
                 let in_v = sample_field_bilinear(in_field, FIELD_SIZE, u, v);
-                let (heat_rgb, heat_alpha) = aimlabs_thermal_color(in_v);
+                let (heat_rgb, heat_alpha) = thermal_color(in_v);
                 if heat_alpha > 0.0 {
                     let shaded_heat = [
                         (heat_rgb[0] * (0.72 + 0.28 * shade)).min(255.0),

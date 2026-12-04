@@ -68,6 +68,162 @@ impl AppUiMode {
     }
 }
 
+/// 界面配色预设。
+///
+/// 仅影响**视觉层**（强调色 / 图表辅助色 / 图表冷暖渐变口径），
+/// 严禁写入对局导出 JSON 或任何客观数据包（双层客观隔离红线）。
+///
+/// `#[serde(default)]` + `Default = AppleBlue` 保证旧配置文件可无缝升级。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentPreset {
+    /// 经典苹果蓝 + 靛紫（默认）：纯正 macOS / Instruments 专业感
+    #[default]
+    AppleBlue,
+    /// Apple Fitness 冰青 + 活力绿：兼具苹果质感与训练软件的运动感
+    FitnessIce,
+    /// 混合高辨识度：界面控件保持克制苹果蓝，3D 热力球与雷达图保留高对比冷暖渐变
+    HybridPro,
+    /// 用户自定义：通过取色器自选主强调色与图表辅助色
+    Custom,
+}
+
+impl AccentPreset {
+    /// 全部预设（按设置页展示顺序）。
+    pub const ALL: [AccentPreset; 4] = [
+        AccentPreset::AppleBlue,
+        AccentPreset::FitnessIce,
+        AccentPreset::HybridPro,
+        AccentPreset::Custom,
+    ];
+
+    /// 预设的稳定 key（用于持久化与日志）。
+    pub fn key(self) -> &'static str {
+        match self {
+            AccentPreset::AppleBlue => "apple_blue",
+            AccentPreset::FitnessIce => "fitness_ice",
+            AccentPreset::HybridPro => "hybrid_pro",
+            AccentPreset::Custom => "custom",
+        }
+    }
+
+    /// 预设的中英文名称。
+    pub fn label_i18n(self, zh: bool) -> &'static str {
+        match self {
+            AccentPreset::AppleBlue => {
+                if zh {
+                    "经典苹果蓝"
+                } else {
+                    "Apple Blue"
+                }
+            }
+            AccentPreset::FitnessIce => {
+                if zh {
+                    "冰青活力绿"
+                } else {
+                    "Fitness Ice"
+                }
+            }
+            AccentPreset::HybridPro => {
+                if zh {
+                    "混合高辨识度"
+                } else {
+                    "Hybrid Pro"
+                }
+            }
+            AccentPreset::Custom => {
+                if zh {
+                    "自定义配色"
+                } else {
+                    "Custom"
+                }
+            }
+        }
+    }
+
+    /// 预设的一句话说明。
+    pub fn hint_i18n(self, zh: bool) -> &'static str {
+        match self {
+            AccentPreset::AppleBlue => {
+                if zh {
+                    "System Blue + Indigo，最贴近 macOS 原生专业工具"
+                } else {
+                    "System Blue + Indigo, closest to native macOS pro tools"
+                }
+            }
+            AccentPreset::FitnessIce => {
+                if zh {
+                    "Ice Cyan + Mint Green，Apple Fitness+ 的运动感"
+                } else {
+                    "Ice Cyan + Mint Green, Apple Fitness+ energy"
+                }
+            }
+            AccentPreset::HybridPro => {
+                if zh {
+                    "控件保持克制苹果蓝，3D 热力球与雷达图保留高对比冷暖渐变"
+                } else {
+                    "Restrained blue controls; heat sphere & radar keep vivid gradients"
+                }
+            }
+            AccentPreset::Custom => {
+                if zh {
+                    "用下方取色器自选主强调色与图表辅助色"
+                } else {
+                    "Pick your own accent and chart secondary colors below"
+                }
+            }
+        }
+    }
+
+    /// 预设内置的主强调色 `[R, G, B]`。
+    pub fn accent_rgb(self) -> [u8; 3] {
+        match self {
+            // Apple System Blue (Dark)
+            AccentPreset::AppleBlue | AccentPreset::HybridPro => [10, 132, 255],
+            // Ice Cyan
+            AccentPreset::FitnessIce => [100, 210, 255],
+            AccentPreset::Custom => [10, 132, 255],
+        }
+    }
+
+    /// 预设内置的图表辅助色 `[R, G, B]`。
+    pub fn secondary_rgb(self) -> [u8; 3] {
+        match self {
+            // Indigo
+            AccentPreset::AppleBlue => [94, 92, 230],
+            // Mint Green
+            AccentPreset::FitnessIce => [48, 209, 88],
+            AccentPreset::HybridPro => [94, 92, 230],
+            AccentPreset::Custom => [94, 92, 230],
+        }
+    }
+
+    /// 是否让 3D 热力球 / 雷达图保留高对比冷暖渐变。
+    pub fn hybrid_charts(self) -> bool {
+        matches!(self, AccentPreset::HybridPro)
+    }
+}
+
+/// 把配置里的配色预设 + 自定义色安装到 `theme` 的无锁动态主题色里。
+///
+/// 纯视觉层操作：不触碰任何导出数据结构。
+pub fn apply_accent_preset(settings: &AppSettings) {
+    let preset = settings.accent_preset;
+    let (accent, secondary) = if preset == AccentPreset::Custom {
+        (
+            settings
+                .custom_accent_rgb
+                .unwrap_or_else(|| AccentPreset::AppleBlue.accent_rgb()),
+            settings
+                .custom_secondary_rgb
+                .unwrap_or_else(|| AccentPreset::AppleBlue.secondary_rgb()),
+        )
+    } else {
+        (preset.accent_rgb(), preset.secondary_rgb())
+    };
+    crate::gui::theme::palette::install(accent, secondary, preset.hybrid_charts());
+}
+
 /// 软件全局配置结构
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
@@ -145,6 +301,15 @@ pub struct AppSettings {
     /// 回放面板：用户自定义 3D 天空/深景底色 `[R, G, B]`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_custom_sky_rgb: Option<[u8; 3]>,
+    /// 界面配色预设（纯视觉层；`#[serde(default)]` 保证旧配置无缝升级）
+    #[serde(default)]
+    pub accent_preset: AccentPreset,
+    /// 「自定义配色」模式下的主强调色 `[R, G, B]`（仅在 `accent_preset == Custom` 时生效）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_accent_rgb: Option<[u8; 3]>,
+    /// 「自定义配色」模式下的图表辅助色 `[R, G, B]`（仅在 `accent_preset == Custom` 时生效）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_secondary_rgb: Option<[u8; 3]>,
 }
 
 /// 归一化鼠标垫基底类型：`"soft"`（软垫）/ `"hard"`（硬垫）/ `""`（未选择）

@@ -10,7 +10,7 @@ use crate::gui::comparison_insights::{
 };
 use crate::gui::data::*;
 use crate::gui::i18n::{tr, UiLang};
-use crate::gui::theme::palette;
+use crate::gui::theme::{palette, RichTextExt};
 use crate::gui::widgets::*;
 use crate::types::*;
 
@@ -278,7 +278,7 @@ impl TelemetryTab for ProgressionTab {
                             &labels,
                             &streaks_sec,
                             None,
-                            palette::CYAN,
+                            palette::accent(),
                             palette::RED,
                             "s",
                             current_idx,
@@ -314,7 +314,7 @@ impl TelemetryTab for ProgressionTab {
                             &labels,
                             &ttks,
                             None,
-                            palette::CYAN,
+                            palette::accent(),
                             palette::RED,
                             "ms",
                             current_idx,
@@ -552,15 +552,15 @@ fn draw_progression_comparison_table(
                 tr(lang, "较均值变化", "Delta vs Avg"),
                 tr(lang, "历史最佳 (PB)", "Personal Best"),
             ] {
-                ui.label(RichText::new(h).size(11.5).strong().color(palette::CYAN));
+                ui.label(RichText::new(h).size(11.5).bold().color(palette::accent()));
             }
             ui.end_row();
 
             for (name, cur, avg, pb, unit, higher_is_better, available) in rows {
                 if !available {
                     // 无有效样本：全部显示「—」，既不参与均值，也不参与 PB 判定
-                    ui.label(RichText::new(name).strong().color(palette::TEXT_PRIMARY));
-                    ui.label(RichText::new("—").strong().color(palette::TEXT_MUTED));
+                    ui.label(RichText::new(name).bold().color(palette::TEXT_PRIMARY));
+                    ui.label(RichText::new("—").bold().color(palette::TEXT_MUTED));
                     ui.label(
                         RichText::new(if is_tracking {
                             tr(lang, "—（暂无历史样本）", "— (no samples)")
@@ -570,7 +570,7 @@ fn draw_progression_comparison_table(
                         .color(palette::TEXT_MUTED),
                     );
                     ui.label(RichText::new("—").color(palette::TEXT_MUTED));
-                    ui.label(RichText::new("—").strong().color(palette::TEXT_MUTED));
+                    ui.label(RichText::new("—").bold().color(palette::TEXT_MUTED));
                     ui.end_row();
                     continue;
                 }
@@ -586,10 +586,10 @@ fn draw_progression_comparison_table(
                     cur <= pb + 1e-4
                 };
 
-                ui.label(RichText::new(name).strong().color(palette::TEXT_PRIMARY));
+                ui.label(RichText::new(name).bold().color(palette::TEXT_PRIMARY));
                 ui.label(
                     RichText::new(format!("{:.2}{}", cur, unit))
-                        .strong()
+                        .bold()
                         .color(if is_pb {
                             palette::GOLD
                         } else {
@@ -601,7 +601,7 @@ fn draw_progression_comparison_table(
                 );
                 ui.label(
                     RichText::new(format!("{:+.2}{}", delta, unit))
-                        .strong()
+                        .bold()
                         .color(if improved { palette::GREEN } else { palette::RED }),
                 );
                 ui.label(
@@ -610,7 +610,7 @@ fn draw_progression_comparison_table(
                     } else {
                         format!("{:.2}{}", pb, unit)
                     })
-                    .strong()
+                    .bold()
                     .color(palette::GOLD),
                 );
                 ui.end_row();
@@ -701,7 +701,7 @@ fn draw_progression_chart(
     };
 
     // 水平参考网格
-    let grid_stroke = Stroke::new(0.7, Color32::from_rgba_unmultiplied(100, 116, 139, 55));
+    let grid_stroke = Stroke::new(1.0, palette::GRID_LINE);
     for step in 0..=3 {
         let frac = step as f32 / 3.0;
         let y = plot.max.y - frac * plot.height();
@@ -741,7 +741,7 @@ fn draw_progression_chart(
         &painter,
         Pos2::new(plot.min.x, mean_y),
         Pos2::new(plot.max.x, mean_y),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(244, 82, 196, 115)),
+        Stroke::new(1.0, palette::secondary_soft(140)),
         5.0,
         4.0,
     );
@@ -777,7 +777,7 @@ fn draw_progression_chart(
             painter.circle_filled(
                 p,
                 9.5,
-                Color32::from_rgba_unmultiplied(250, 204, 21, 55),
+                palette::GOLD.linear_multiply(0.25),
             );
             painter.circle_filled(p, 5.5, palette::GOLD);
             painter.circle_stroke(p, 6.5, Stroke::new(1.5, palette::BG_ROOT));
@@ -822,7 +822,7 @@ fn draw_progression_chart(
         response.on_hover_ui_at_pointer(|ui| {
             ui.label(
                 RichText::new(format!("{}  ({})", labels[idx], s.date_label))
-                    .strong()
+                    .bold()
                     .color(palette::GOLD),
             );
             ui.label(format!(
@@ -857,7 +857,7 @@ fn draw_progression_chart(
             ui.label(
                 RichText::new(tr(lang, "点击切换查看该对局", "Click to open this run"))
                     .size(10.5)
-                    .color(palette::CYAN),
+                    .color(palette::accent()),
             );
         });
         if clicked {

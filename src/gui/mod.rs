@@ -16,6 +16,10 @@ pub mod sens_lab;
 pub(crate) mod replay_math;
 pub(crate) mod replay_panel;
 pub mod settings;
+#[cfg(test)]
+pub(crate) mod screenshot;
+#[cfg(test)]
+pub(crate) mod screenshot_gallery;
 pub(crate) mod storage_panel;
 pub(crate) mod tabs;
 pub(crate) mod theme;

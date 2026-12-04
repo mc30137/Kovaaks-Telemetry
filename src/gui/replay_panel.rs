@@ -26,7 +26,7 @@ use crate::gui::replay_math::{
     project_world_segment_clipped, project_world_to_screen, sightline_angle_to_target_deg,
     InterpolatedFrame, ReplaySequence, RoomBoundsCm,
 };
-use crate::gui::theme::palette;
+use crate::gui::theme::{palette, RichTextExt};
 use crate::gui::widgets::{draw_dashed_circle, draw_dashed_line};
 use crate::types::{replay_collider_kind, AiCoachSessionReport, ReplayTargetMeta};
 
@@ -753,8 +753,8 @@ impl TelemetryTab for ReplayTab {
                                 RichText::new(format!("{cur_time_str} / {tot_time_str}"))
                                     .monospace()
                                     .size(11.5)
-                                    .strong()
-                                    .color(palette::CYAN),
+                                    .bold()
+                                    .color(palette::accent()),
                             );
                             ui.label(
                                 RichText::new(format!("Tick {cur_tick}/{tot_tick}"))
@@ -815,7 +815,7 @@ impl TelemetryTab for ReplayTab {
                                     seq.tick_at_ms(e.t_offset_ms as f32)
                                 ))
                                 .size(10.0)
-                                .strong()
+                                .bold()
                                 .color(event_kind_color(e.event_kind)),
                             );
                         }
@@ -906,7 +906,7 @@ impl TelemetryTab for ReplayTab {
                         paint_replay_pane_header(
                             &painter.with_clip_rect(left_hdr),
                             left_hdr,
-                            palette::CYAN,
+                            palette::accent(),
                             tr(lang, "当前对局", "Current Run"),
                             Some(report),
                             seq,
@@ -2314,7 +2314,7 @@ impl ReplayTab {
                     Vec2::new(pill_w, pill_h),
                 );
                 painter.rect_filled(pill_rect, 4.0, Color32::from_rgba_premultiplied(11, 13, 18, 235));
-                painter.rect_stroke(pill_rect, 4.0, Stroke::new(1.0, palette::CYAN));
+                painter.rect_stroke(pill_rect, 4.0, Stroke::new(1.0, palette::accent()));
                 painter.galley(
                     Pos2::new(pill_rect.left() + 5.0, pill_rect.top() + 1.5),
                     galley,
@@ -2329,9 +2329,9 @@ impl ReplayTab {
                 Pos2::new(head_x, track.top() - 4.0),
                 Pos2::new(head_x, track.bottom() + 4.0),
             ],
-            Stroke::new(2.2, palette::CYAN),
+            Stroke::new(2.2, palette::accent()),
         );
-        painter.circle_filled(Pos2::new(head_x, track.center().y), 5.0, palette::CYAN);
+        painter.circle_filled(Pos2::new(head_x, track.center().y), 5.0, palette::accent());
         painter.circle_filled(
             Pos2::new(head_x, track.center().y),
             2.2,
@@ -2494,7 +2494,7 @@ fn pill(ui: &mut egui::Ui, active: bool, text: &str) -> egui::Response {
     let btn = egui::Button::new(
         RichText::new(text)
             .size(10.5)
-            .strong()
+            .bold()
             .color(if active {
                 palette::TEXT_DARK
             } else {
@@ -2530,7 +2530,7 @@ fn render_replay_notice(
         .rounding(Rounding::same(12.0))
         .inner_margin(Margin::symmetric(16.0, 14.0))
         .show(ui, |ui| {
-            ui.label(RichText::new(title).size(14.0).strong().color(accent));
+            ui.label(RichText::new(title).size(14.0).bold().color(accent));
             ui.add_space(6.0);
             ui.label(
                 RichText::new(detail)

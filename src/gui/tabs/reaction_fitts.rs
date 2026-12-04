@@ -8,7 +8,7 @@ use crate::gui::app::{TabSharedContext, TelemetryTab};
 use crate::gui::data::*;
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::tabs::*;
-use crate::gui::theme::palette;
+use crate::gui::theme::{palette, RichTextExt};
 use crate::gui::widgets::*;
 use crate::types::*;
 
@@ -84,7 +84,7 @@ impl TelemetryTab for ReactionFittsTab {
                 "Total TTFS : {:.1} ms",
                 report.reaction_time_funnel_ms.total_ttfs_avg
             ),
-            palette::CYAN,
+            palette::accent(),
             |ui| {
                 draw_reaction_funnel_section(ui, report, lang);
             },
@@ -180,7 +180,7 @@ fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport
         (
             tr(lang, "视觉确认 TTFM", "Visual TTFM"),
             f.ttfm_visual_confirmation_avg,
-            palette::CYAN,
+            palette::accent(),
         ),
         (
             tr(lang, "主拉枪位移", "Primary Flick"),
@@ -225,7 +225,7 @@ fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport
                 Align2::CENTER_CENTER,
                 format!("{:.0}ms ({:.0}%)", ms, frac * 100.0),
                 FontId::proportional(11.0),
-                Color32::from_rgb(11, 13, 16),
+                palette::TEXT_DARK,
             );
         }
         cur_x += seg_w;
@@ -253,7 +253,7 @@ fn draw_reaction_funnel_section(ui: &mut egui::Ui, report: &AiCoachSessionReport
             "Total TTFS Avg",
             &format!("{:.1} ms", f.total_ttfs_avg),
             tr(lang, "四段漏斗合计均值", "4-stage funnel total avg"),
-            palette::CYAN,
+            palette::accent(),
         );
         // 0 击杀局（连续跟靶 / 无击杀场景）TTK 无样本，三张卡统一显示「—」并注明原因
         let ttk_valid = ttk_sample_valid(sum.avg_ttk_ms, sum.kills_total);
@@ -324,7 +324,7 @@ fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport,
             tr(lang, "平均拉枪角度", "Avg Flick Angle"),
             &format!("{:.2}°", fk.avg_flick_angle_deg),
             tr(lang, "目标切换空间角", "Target switch angle"),
-            palette::CYAN,
+            palette::accent(),
         );
         render_kpi_card(
             &mut cols[2],
@@ -348,7 +348,7 @@ fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport,
         ui.label(
             RichText::new(tr(lang, "着陆分类", "Landing Breakdown"))
                 .size(11.5)
-                .strong()
+                .bold()
                 .color(palette::TEXT_SECONDARY),
         );
         crate::gui::glossary::help_marker(ui, crate::gui::glossary::texts::OVER_UNDER);
@@ -386,7 +386,7 @@ fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport,
                 Align2::CENTER_CENTER,
                 format!("{} {:.1}%", name, pct),
                 FontId::proportional(11.0),
-                Color32::from_rgb(11, 13, 16),
+                palette::TEXT_DARK,
             );
         }
         x += w;
@@ -401,7 +401,7 @@ fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport,
                 fk.avg_overshoot_magnitude_deg
             ))
             .size(12.0)
-            .strong()
+            .bold()
             .color(palette::RED),
         );
         ui.add_space(18.0);
@@ -412,7 +412,7 @@ fn draw_flick_kinetics_section(ui: &mut egui::Ui, report: &AiCoachSessionReport,
                 fk.avg_undershoot_magnitude_deg
             ))
             .size(12.0)
-            .strong()
+            .bold()
             .color(palette::AMBER),
         );
     });
@@ -575,12 +575,12 @@ impl ReactionFittsTab {
             painter.rect_filled(
                 over_rect,
                 Rounding::ZERO,
-                Color32::from_rgba_unmultiplied(239, 68, 68, 16),
+                palette::RED.linear_multiply(0.08),
             );
             painter.rect_filled(
                 under_rect,
                 Rounding::ZERO,
-                Color32::from_rgba_unmultiplied(245, 158, 11, 14),
+                palette::ORANGE.linear_multiply(0.07),
             );
         }
 
@@ -606,7 +606,7 @@ impl ReactionFittsTab {
                 &painter,
                 Pos2::new(plot_rect.min.x, y1),
                 Pos2::new(plot_rect.max.x, y1),
-                Stroke::new(1.5, palette::CYAN),
+                Stroke::new(1.5, palette::accent()),
                 6.0,
                 4.0,
             );
@@ -619,7 +619,7 @@ impl ReactionFittsTab {
                     "Ideal Landing 1.0 (Above = Overshoot / Below = Undershoot)",
                 ),
                 FontId::proportional(10.0),
-                palette::CYAN,
+                palette::accent(),
             );
         } else {
             // 简单最小二乘线性回归趋势线
@@ -631,7 +631,7 @@ impl ReactionFittsTab {
             if let Some((slope, intercept)) = linear_regression(&pts) {
                 let p0 = to_screen(x_min, intercept + slope * x_min);
                 let p1 = to_screen(x_max, intercept + slope * x_max);
-                draw_dashed_line(&painter, p0, p1, Stroke::new(1.4, palette::CYAN), 6.0, 4.0);
+                draw_dashed_line(&painter, p0, p1, Stroke::new(1.4, palette::accent()), 6.0, 4.0);
                 painter.text(
                     Pos2::new(plot_rect.max.x - 4.0, plot_rect.min.y + 4.0),
                     Align2::RIGHT_TOP,
@@ -642,7 +642,7 @@ impl ReactionFittsTab {
                         }
                     },
                     FontId::proportional(10.0),
-                    palette::CYAN,
+                    palette::accent(),
                 );
             }
         }
