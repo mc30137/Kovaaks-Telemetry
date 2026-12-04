@@ -29,6 +29,7 @@ use crate::gui::settings::{
     normalize_mousepad_surface, open_folder_or_select_file,
 };
 use crate::gui::theme::{palette, RichTextExt};
+use crate::gui::widgets::paint_specular_top;
 use crate::types::{AiCoachSessionReport, SensitivityMeta};
 
 // ============================================================================
@@ -1888,7 +1889,7 @@ pub(crate) fn render_sens_lab_page(
                                         .map(|s| (s.cm_per_360 as f64 - step.target_cm_per_360).abs() <= 0.35)
                                         .unwrap_or(false);
 
-                                    let _border_col = if is_complete {
+                                    let status_bar_col = if is_complete {
                                         palette::GREEN
                                     } else if is_live_match {
                                         palette::accent()
@@ -1896,7 +1897,7 @@ pub(crate) fn render_sens_lab_page(
                                         palette::BORDER
                                     };
 
-                                    egui::Frame::none()
+                                    let ladder_resp = egui::Frame::none()
                                         .fill(palette::BG_CARD_ALT)
                                         .stroke(Stroke::NONE)
                                         .rounding(Rounding::same(10.0))
@@ -1999,6 +2000,17 @@ pub(crate) fn render_sens_lab_page(
                                                 ),
                                             );
                                         });
+
+                                    if is_complete || is_live_match {
+                                        let rect = ladder_resp.response.rect;
+                                        let bar_rect = Rect::from_center_size(
+                                            Pos2::new(rect.min.x + 1.5, rect.center().y),
+                                            Vec2::new(3.0, 16.0),
+                                        );
+                                        col_ui
+                                            .painter()
+                                            .rect_filled(bar_rect, Rounding::same(1.5), status_bar_col);
+                                    }
                                 }
                             });
                         });
@@ -2044,7 +2056,7 @@ fn render_silent_diagnosis_card(
         }
     };
 
-    egui::Frame::none()
+    let diag_resp = egui::Frame::none()
         .fill(palette::BG_CARD)
         .stroke(Stroke::new(1.0, palette::BORDER))
         .rounding(Rounding::same(12.0))
@@ -2201,6 +2213,7 @@ fn render_silent_diagnosis_card(
                 .color(palette::TEXT_MUTED),
             );
         });
+    paint_specular_top(ui, diag_resp.response.rect);
 }
 
 fn render_verdict_banner(
@@ -2277,7 +2290,7 @@ fn render_verdict_banner(
             ..
         } => {
             let opt_sens = from_cm_per_360(scale, *optimal_cm_per_360, dpi);
-            egui::Frame::none()
+            let verdict_resp = egui::Frame::none()
                 .fill(palette::BG_CARD)
                 .stroke(Stroke::new(1.0, palette::BORDER))
                 .rounding(Rounding::same(12.0))
@@ -2400,6 +2413,7 @@ fn render_verdict_banner(
                         );
                     }
                 });
+            paint_specular_top(ui, verdict_resp.response.rect);
         }
     }
 }

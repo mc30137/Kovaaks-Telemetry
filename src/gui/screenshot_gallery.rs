@@ -439,6 +439,29 @@ fn gallery_components(ctx: &egui::Context) {
 }
 
 #[test]
+fn headless_rasterizer_smoke_test() {
+    // 默认单测仅在临时目录做一次轻量无头光栅化校验，不切换全局非默认配色、不覆写 docs/screenshots/
+    let ctx = egui::Context::default();
+    configure_visuals_and_fonts(&ctx);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "kovaaks_graphite_smoke_{}.png",
+        std::process::id()
+    ));
+    capture(
+        &ctx,
+        Vec2::new(320.0, 180.0),
+        palette::BG_ROOT,
+        &tmp_path,
+        gallery_components,
+    )
+    .expect("无头光栅器应能正常输出临时 PNG");
+    let meta = std::fs::metadata(&tmp_path).expect("应能读取临时 PNG 元数据");
+    assert!(meta.len() > 1_000, "临时 PNG 大小应大于 1KB");
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+#[ignore = "手工刷新 docs/screenshots 设计系统预览图时显式运行：cargo test --lib screenshot_gallery -- --ignored --nocapture"]
 fn generate_apple_ui_screenshots() {
     let dir = screenshot_dir();
     std::fs::create_dir_all(&dir).expect("应能创建截图目录");

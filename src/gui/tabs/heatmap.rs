@@ -1424,22 +1424,17 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: 
         ui.columns(2, |cols| {
             for (idx, (name, pct)) in row.iter().enumerate() {
                 let intensity = (*pct / max_q).clamp(0.0, 1.0);
+                let acc = palette::accent();
                 let bg = lerp_color(
-                    palette::BG_CANVAS,
-                    palette::accent().linear_multiply(0.35),
+                    palette::BG_CARD_ALT,
+                    palette::accent_soft(42),
                     intensity,
                 );
-                egui::Frame::none()
+                // 内嵌象限格去框线：靠纯色块明暗 + 左侧薄色条表达强度。
+                let cell_resp = egui::Frame::none()
                     .fill(bg)
-                    .stroke(Stroke::new(
-                        1.0,
-                        if intensity > 0.85 {
-                            palette::accent()
-                        } else {
-                            palette::BORDER
-                        },
-                    ))
-                    .rounding(Rounding::same(10.0))
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(9.0))
                     .inner_margin(Margin::symmetric(8.0, 6.0))
                     .show(&mut cols[idx], |ui| {
                         ui.set_width(ui.available_width());
@@ -1465,6 +1460,16 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: 
                             });
                         });
                     });
+                if intensity > 0.85 {
+                    let rect = cell_resp.response.rect;
+                    let bar_rect = Rect::from_center_size(
+                        Pos2::new(rect.min.x + 1.5, rect.center().y),
+                        Vec2::new(3.0, 14.0),
+                    );
+                    cols[idx]
+                        .painter()
+                        .rect_filled(bar_rect, Rounding::same(1.5), acc);
+                }
             }
         });
         ui.add_space(6.0);

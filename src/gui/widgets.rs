@@ -248,12 +248,12 @@ fn segmented_anim_id<T: Copy>(ui: &egui::Ui, options: &[(T, &str)]) -> Id {
     Id::new(("graphite_segmented", ui.id(), hash, options.len()))
 }
 
-/// macOS 分段切换条：深色内凹外槽 + 中灰抬升滑块 + 约 130ms 平滑过渡。
+/// macOS 分段切换条：深色内凹外槽 + 中灰抬升滑块 + 140ms 平滑过渡。
 ///
-/// - 未激活项透明无框，仅文字变亮；
-/// - 激活项为 `#3A3A3C` 抬升滑块 + 纯白字 + 顶部微高光；
-/// - 滑块位置与宽度通过 `ctx.animate_value_with_time` 过渡，
-///   **动画收敛后 egui 不再请求重绘**（后台零耗电）。
+/// - 未激活项透明无框，悬停时浮现柔和微光；
+/// - 激活项为 `#3A3A3C` 抬升滑块 + 纯白字 + 顶部 1px 微高光；
+/// - 使用 `ctx.animate_bool_with_time` 逐项插值：既消除跨按钮滑块重绘导致的双文字重影，
+///   也在窄窗口 `horizontal_wrapped` 折行时保持位置绝对稳定，且**收敛后零后台重绘**。
 pub(crate) fn render_segmented_pill_bar<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     value: &mut T,
@@ -284,6 +284,7 @@ fn render_segmented_control<T: Copy + PartialEq>(
     }
     let anim_id = segmented_anim_id(ui, options);
     let outer_rounding = (item_h * 0.5 + 3.0).min(11.0);
+    let pill_rounding = Rounding::same(item_h * 0.5);
 
     egui::Frame::none()
         .fill(palette::BG_ROOT)
@@ -293,30 +294,41 @@ fn render_segmented_control<T: Copy + PartialEq>(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
-                // 记录每个分段的矩形，动画结束后统一绘制滑块
-                let mut rects: Vec<Rect> = Vec::with_capacity(options.len());
-                for &(opt, label) in options {
+                for (idx, &(opt, label)) in options.iter().enumerate() {
                     let active = *value == opt;
-                    // 激活项文字由下方滑块统一重绘（纯白压在滑块上），
-                    // 按钮自身一律用次级灰，避免动画过程中出现「最终位置 + 滑块」双重文字。
-                    let text_col = palette::TEXT_SECONDARY;
+                    let t = ui
+                        .ctx()
+                        .animate_bool_with_time(anim_id.with(idx), active, 0.14);
+                    let fill = lerp_color(Color32::TRANSPARENT, palette::BG_RAISED, t);
+                    let text_col = lerp_color(palette::TEXT_SECONDARY, palette::TEXT_PRIMARY, t);
                     let btn = egui::Button::new(
                         RichText::new(label)
                             .size(font_size)
                             .bold()
                             .color(text_col),
                     )
-                    .fill(Color32::TRANSPARENT)
+                    .fill(fill)
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(item_h * 0.5))
+                    .rounding(pill_rounding)
                     .min_size(Vec2::new(0.0, item_h));
                     let resp = ui.add(btn);
-                    rects.push(resp.rect);
                     if resp.hovered() && !active {
                         ui.painter().rect_filled(
                             resp.rect,
-                            Rounding::same(item_h * 0.5),
+                            pill_rounding,
                             Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                        );
+                    }
+                    if t > 0.05 && resp.rect.width() > 20.0 {
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(resp.rect.min.x + 8.0, resp.rect.min.y + 1.0),
+                                Pos2::new(resp.rect.max.x - 8.0, resp.rect.min.y + 1.0),
+                            ],
+                            Stroke::new(
+                                1.0,
+                                palette::SPECULAR_TOP.linear_multiply(t),
+                            ),
                         );
                     }
                     if resp.clicked() && !active {
@@ -324,63 +336,6 @@ fn render_segmented_control<T: Copy + PartialEq>(
                         changed = true;
                     }
                 }
-
-                // 滑块目标位置 / 宽度（按当前选中项），带 130ms 过渡
-                let active_idx = options
-                    .iter()
-                    .position(|(opt, _)| *opt == *value)
-                    .unwrap_or(0);
-                let target = rects[active_idx];
-                let ctx = ui.ctx().clone();
-                let ax = ctx.animate_value_with_time(
-                    anim_id.with("x"),
-                    target.min.x,
-                    0.13,
-                );
-                let ay = ctx.animate_value_with_time(
-                    anim_id.with("y"),
-                    target.min.y,
-                    0.13,
-                );
-                let aw = ctx.animate_value_with_time(
-                    anim_id.with("w"),
-                    target.width(),
-                    0.13,
-                );
-                let ah = ctx.animate_value_with_time(
-                    anim_id.with("h"),
-                    target.height(),
-                    0.13,
-                );
-                let slider = Rect::from_min_size(Pos2::new(ax, ay), Vec2::new(aw, ah));
-                let slider_rounding = Rounding::same(ah * 0.5);
-                let painter = ui.painter();
-                // 滑块阴影（向下 1px 的暗色投影，营造抬升感）
-                painter.rect_filled(
-                    slider.translate(Vec2::new(0.0, 1.0)),
-                    slider_rounding,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 90),
-                );
-                painter.rect_filled(slider, slider_rounding, palette::BG_RAISED);
-                // 滑块顶部微高光
-                if slider.width() > 20.0 {
-                    painter.line_segment(
-                        [
-                            Pos2::new(slider.min.x + 8.0, slider.min.y + 1.0),
-                            Pos2::new(slider.max.x - 8.0, slider.min.y + 1.0),
-                        ],
-                        Stroke::new(1.0, palette::SPECULAR_TOP),
-                    );
-                }
-                // 滑块盖在文字下方：重绘激活项文字，保证纯白字压在滑块之上
-                let (_, label) = options[active_idx];
-                painter.text(
-                    slider.center(),
-                    Align2::CENTER_CENTER,
-                    label,
-                    crate::gui::theme::semibold_font(ui.ctx(), font_size),
-                    palette::TEXT_PRIMARY,
-                );
             });
         });
     changed
@@ -1306,10 +1261,8 @@ pub(crate) fn render_tracking_view_switch(
 ) {
     let tr_data = &report.tracking_analysis;
     let tracking_ok = is_continuous_beam_tracking(report);
-    let (_fill, _border, title, desc, accent) = if *show_click_view {
+    let (title, desc, accent) = if *show_click_view {
         (
-            Color32::from_rgb(32, 26, 16),
-            palette::AMBER,
             tr(
                 lang,
                 "已强制显示点击口径（诊断用）",
@@ -1330,8 +1283,6 @@ pub(crate) fn render_tracking_view_switch(
         )
     } else if tracking_ok {
         (
-            Color32::from_rgb(14, 29, 30),
-            palette::accent(),
             tr(
                 lang,
                 "连续光束跟靶会话 — 已自动切换为跟靶同步动力学视图",
@@ -1360,8 +1311,6 @@ pub(crate) fn render_tracking_view_switch(
         )
     } else {
         (
-            Color32::from_rgb(14, 29, 30),
-            palette::accent(),
             tr(
                 lang,
                 "光束逐 tick 转火 / 点射会话 — 已隐藏逐 tick 伪造的点击口径",

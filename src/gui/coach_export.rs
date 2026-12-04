@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
-    self, Align, Color32, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2,
+    self, Align, Color32, Layout, Margin, Pos2, RichText, Rounding, Sense, Stroke, Vec2,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,7 +37,7 @@ use crate::gui::replay_math::{
     angular_speed_deg_s, collider_half_extent_cm, project_ray_to_target_plane, ReplaySequence,
 };
 use crate::gui::theme::{palette, RichTextExt};
-use crate::gui::widgets::{render_mini_pill, render_segmented_pill_bar, truncate_str};
+use crate::gui::widgets::{lerp_color, paint_specular_top, render_mini_pill, render_segmented_pill_bar, truncate_str};
 use crate::types::{
     replay_collider_kind, AiCoachSessionReport, SessionReplayData, TrackingDirectionalSectorStats,
 };
@@ -2507,7 +2507,7 @@ impl CoachExportModal {
             .movable(false)
             .fixed_pos(modal_pos)
             .show(ctx, |ui| {
-                egui::Frame::none()
+                let overlay_resp = egui::Frame::none()
                     .fill(palette::BG_PANEL)
                     .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
                     .rounding(Rounding::same(14.0))
@@ -3121,6 +3121,7 @@ impl CoachExportModal {
                             ui.label(RichText::new(msg).size(11.5).bold().color(col));
                         }
                     });
+                paint_specular_top(ui, overlay_resp.response.rect);
             });
 
         // 3. 若用户点击了某分区的「? 使用说明」或某局的「导出完整回放」，在最顶层渲染二级弹窗
@@ -3162,17 +3163,28 @@ impl CoachExportModal {
                     );
                     ui.add_space(6.0);
 
-                    // 批量档位胶囊由 `BATCH_TIERS` 驱动，且每颗胶囊独立挂载详细悬停说明
+                    // 批量档位胶囊由 `BATCH_TIERS` 驱动，统一采用 Apple 140ms 分段滑块动画并挂载独立悬停说明
+                    let tier_bar_id = ui.auto_id_with("coach_tier_bar");
                     egui::Frame::none()
                         .fill(palette::BG_ROOT)
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(16.0))
-                        .inner_margin(Margin::symmetric(4.0, 3.0))
+                        .rounding(Rounding::same(11.0))
+                        .inner_margin(Margin::symmetric(3.0, 3.0))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                                for &tier in &AiReplayDetailTier::BATCH_TIERS {
+                                ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                                for (idx, &tier) in AiReplayDetailTier::BATCH_TIERS.iter().enumerate() {
                                     let active = self.batch_replay_tier == tier;
+                                    let t = ui
+                                        .ctx()
+                                        .animate_bool_with_time(tier_bar_id.with(idx), active, 0.14);
+                                    let fill = lerp_color(
+                                        Color32::TRANSPARENT,
+                                        palette::BG_RAISED,
+                                        t,
+                                    );
+                                    let text_col =
+                                        lerp_color(palette::TEXT_SECONDARY, palette::TEXT_PRIMARY, t);
                                     let label = match tier {
                                         AiReplayDetailTier::Tier1Summary => tr(
                                             lang,
@@ -3185,25 +3197,32 @@ impl CoachExportModal {
                                             "L2 Key Replay (~4,500 Tokens/run · Recommended)",
                                         ),
                                     };
+                                    let pill_rounding = Rounding::same(12.0);
                                     let btn = egui::Button::new(
-                                        RichText::new(label).size(11.5).bold().color(
-                                            if active {
-                                                palette::TEXT_DARK
-                                            } else {
-                                                palette::TEXT_SECONDARY
-                                            },
-                                        ),
+                                        RichText::new(label).size(11.5).bold().color(text_col),
                                     )
-                                    .fill(if active {
-                                        palette::TEXT_PRIMARY
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
+                                    .fill(fill)
                                     .stroke(Stroke::NONE)
-                                    .rounding(Rounding::same(13.0))
+                                    .rounding(pill_rounding)
                                     .min_size(Vec2::new(0.0, 24.0));
-                                    if ui
-                                        .add(btn)
+                                    let resp = ui.add(btn);
+                                    if resp.hovered() && !active {
+                                        ui.painter().rect_filled(
+                                            resp.rect,
+                                            pill_rounding,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                                        );
+                                    }
+                                    if t > 0.05 && resp.rect.width() > 20.0 {
+                                        ui.painter().line_segment(
+                                            [
+                                                Pos2::new(resp.rect.min.x + 8.0, resp.rect.min.y + 1.0),
+                                                Pos2::new(resp.rect.max.x - 8.0, resp.rect.min.y + 1.0),
+                                            ],
+                                            Stroke::new(1.0, palette::SPECULAR_TOP.linear_multiply(t)),
+                                        );
+                                    }
+                                    if resp
                                         .on_hover_text(tier.hover_detail_i18n(lang))
                                         .clicked()
                                         && !active
@@ -4026,7 +4045,7 @@ impl CoachExportModal {
             .interactable(true)
             .fixed_pos(dlg_pos)
             .show(ctx, |ui| {
-                egui::Frame::none()
+                let tier3_resp = egui::Frame::none()
                     .fill(palette::BG_PANEL)
                     .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
                     .rounding(Rounding::same(12.0))
@@ -4254,6 +4273,7 @@ impl CoachExportModal {
                             }
                         });
                     });
+                paint_specular_top(ui, tier3_resp.response.rect);
             });
 
         if let Some(chosen_tier) = execute_tier {
@@ -4348,7 +4368,7 @@ fn render_token_estimate_pill(
     unexp_tokens: usize,
     accent: Color32,
 ) {
-    let (text, fg, _stroke_col) = if selected_len > 0 {
+    let (text, fg) = if selected_len > 0 {
         let label = match lang {
             UiLang::Zh => format!(
                 "AI 分析约需 {} Token（已选 {} 局）",
@@ -4361,7 +4381,7 @@ fn render_token_estimate_pill(
                 selected_len
             ),
         };
-        (label, accent, accent.linear_multiply(0.55))
+        (label, accent)
     } else if unexported_len > 0 {
         let label = match lang {
             UiLang::Zh => format!(
@@ -4375,10 +4395,10 @@ fn render_token_estimate_pill(
                 unexported_len
             ),
         };
-        (label, palette::chart_secondary(), palette::chart_secondary().linear_multiply(0.45))
+        (label, palette::chart_secondary())
     } else {
         let label = tr(lang, "AI 分析约需 0 Token", "~0 Tokens for AI").to_string();
-        (label, palette::TEXT_MUTED, palette::BORDER)
+        (label, palette::TEXT_MUTED)
     };
 
     let hover = match lang {

@@ -383,13 +383,14 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
-/// 训练日历「当日局数」徽章底色：半透明深墨，压在灰 / 橙 / 绿任意格子底色上都能压暗出稳定对比
+/// 训练日历「当日局数」徽章底色：半透明深墨，压在灰 / 强调色 / 绿任意格子底色上都能压暗出稳定对比
 const CALENDAR_COUNT_CHIP: Color32 = Color32::from_rgba_premultiplied(8, 9, 11, 175);
-/// 训练日历「当日局数」数字色：高亮金，与日期数字（深墨 / 近白 / 暗灰）明确区分，
-/// 且不随用户配色预设变化（保证在绿 / 橙 / 灰任意格子底上都有稳定亮度对比）。
-const CALENDAR_COUNT_TEXT: Color32 = palette::GOLD;
+/// 训练日历「当日局数」数字色：Apple Ice Cyan，与日期数字（深墨 / 近白 / 暗灰）明确区分，
+/// 且在石墨深灰 / 强调色 / 绿等徽章底色上保持足够亮度差。
+const CALENDAR_COUNT_TEXT: Color32 = Color32::from_rgb(100, 210, 255);
 
-/// 训练日历单元格配色：无训练 = 灰色；有训练时按达成度由灰渐变到橙色；达标（>= 目标）= 绿色
+/// 训练日历单元格配色：无训练 = 灰色；有训练时按达成度由灰渐变到当前强调色；
+/// 达标（>= 目标）= Apple 系统绿色。渐变跟随预设实时联动。
 fn goal_cell_color(runs: usize, goal: usize) -> Color32 {
     if runs == 0 {
         return palette::BG_CARD_ALT;
@@ -398,7 +399,7 @@ fn goal_cell_color(runs: usize, goal: usize) -> Color32 {
     if ratio >= 1.0 {
         return palette::GREEN;
     }
-    lerp_color(palette::BG_RAISED, palette::ORANGE, ratio)
+    lerp_color(Color32::from_rgb(62, 66, 78), palette::accent(), ratio)
 }
 
 /// 解析「最近训练项目」统计图的时间范围，返回闭区间 `(起始日, 结束日)` 连续天数。
@@ -3729,13 +3730,18 @@ mod tests {
         assert_eq!(goal_cell_color(35, 20), palette::GREEN);
         // 目标为 0 不得除零，有训练即视为达标
         assert_eq!(goal_cell_color(1, 0), palette::GREEN);
-        // 未达标区间随达成度单调趋近橙色
+        // 未达标区间随达成度单调趋近当前动态强调色（随预设联动）
         let low = goal_cell_color(2, 20);
         let mid = goal_cell_color(10, 20);
         let high = goal_cell_color(18, 20);
-        assert!(low.r() < mid.r() && mid.r() < high.r());
-        assert!(high.r() <= palette::ORANGE.r());
-        assert!(low.g() < high.g());
+        let accent = palette::accent();
+        let dist = |c: Color32| -> f32 {
+            let dr = c.r() as f32 - accent.r() as f32;
+            let dg = c.g() as f32 - accent.g() as f32;
+            let db = c.b() as f32 - accent.b() as f32;
+            dr * dr + dg * dg + db * db
+        };
+        assert!(dist(high) < dist(mid) && dist(mid) < dist(low));
     }
 
     #[test]
