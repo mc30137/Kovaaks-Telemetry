@@ -6,23 +6,23 @@
 
 ## 1. 当前基线快照（2026-12-05）
 
-- **当前分支基线**：`main`（已发布 **v1.3.0**；远端 `origin/main` 为纯净开源提交 `d6bc998`，父提交 `7afe1a8`）。
+- **当前分支基线**：`main`（已发布 **v1.3.1**；远端 `origin/main` 为纯净开源提交 `77c0dd3`，父提交 `21fea19`）。
 - **本轮收尾与合入**：
-  1. **石墨深灰 UI v2（`theme.rs` / `widgets.rs` / `settings.rs`）**：动态主题配色（4 档预设 + 自定义双取色器，全主题统一高辨识度冷暖热力图配色）、系统双字重真粗体与 6 级语义字阶、五大表面容器原语及 140ms 分段滑块。
-  2. **D1 应用图标与开始菜单固定（`build.rs` / `mod.rs` / `settings.rs` / `app.rs`）**：透明圆角多尺寸图标零依赖 PE64 `.rsrc` 嵌入 `.exe` 与运行期 64×64 窗口图标；设置页支持一键固定到 Windows「开始」菜单/开始屏幕、刷新图标、定位快捷方式与移除。
-  3. **窗口化 KPI 数据卡对齐修复（`widgets.rs` / `app.rs`）**：`KPI_CARD_HEIGHT` / `KPI_CARD_HEIGHT_COMPARE` 统一等高、`Layout::top_down(Align::LEFT)` 消除长值折行拉散、单行截断/自动缩字号与响应式对称分行（`3×2` / `2×3` / `4+3`）。
+  1. **初次上手引导（`src/gui/onboarding.rs` / `app.rs` / `settings.rs`）**：4 步引导完成语言与界面密度、保存目录与 KovaaK's 路径、DPI/灵敏度/握法及启动方式；支持在设置页与空历史页重新唤起。
+  2. **免 Steam 跟随 KovaaK's 启动（`src/main.rs` / `src/gui/tray.rs` / `src/process/attach.rs`）**：`--monitor` 零显卡占用系统托盘待机 + 3 秒只读进程监听 + `×` 缩回托盘；并在引导页与设置页选项旁明确标注「需跟随 Windows 启动」（写入当前用户 `HKCU\...\Run`）。
+  3. **稳定性与目标过滤（`src/main.rs` / `src/collector/memory_sampler.rs`）**：修复游戏运行中关闭遥测卡死；过滤 `InvinciblePlayer` 不可伤物理辅助 Bot（`Launcher*` / `Repel *`）。
 - **自动化门禁（`--release --locked --offline`，`target\gate-release`）**：
-  - `cargo test`：**214 passed, 0 failed, 1 ignored**（179 lib + 11 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 6 `synthetic_replay_test`）。
+  - `cargo test`：**220 passed, 0 failed, 1 ignored**（184 lib + 12 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 6 `synthetic_replay_test`）。
   - `cargo build --release --locked --offline --bin kovaaks-telemetry --bin dump-inspector`：零警告、零错误。
 
-## 2. 发布记录（v1.3.0，2026-12-05）
+## 2. 发布记录（v1.3.1，2026-12-05）
 
-- **远端 `origin/main`**：`d6bc998`（85 个纯净开源文件，不含 `output/`、内部文档与运行时 `app_icon.ico`）。
-- **Release**：<https://github.com/mc30137/Kovaaks-Telemetry/releases/tag/v1.3.0>
+- **远端 `origin/main`**：`77c0dd3`（90 个纯净开源文件，不含 `output/`、内部文档与运行时 `app_icon.ico`）。
+- **Release**：<https://github.com/mc30137/Kovaaks-Telemetry/releases/tag/v1.3.1>
 - **附件 SHA-256**：
-  - `kovaaks-telemetry.exe` = `3778ACA4AA3AB0FCC159CA4B947E18912A8FD0AB89B4A3302E1540164E617455`
-  - `kovaaks-telemetry-windows-x64.zip` = `CD6F5161DA7D5AAC084BB2756E07AD293AD4A616A2BAEB254E349F68C7A53CC1`
-- **桌面运行态注意**：发布时检测到桌面 GUI 正在运行，按铁律未强杀、未覆盖 `target\release\kovaaks-telemetry.exe`；`v1.3.0` 最新成品位于 `dist\` 与 `target\gate-release\release\`（可通过应用内自动更新升级，或关闭旧窗口后复制/重编）。
+  - `kovaaks-telemetry-windows-x64.zip` = `C8592A54F7F0FB16C91295637A978DCF9566BCA79BDB6DA1E24B692464B9F9E8`
+  - `kovaaks-telemetry.exe` = `A4FA33DC92268334DA8A2CDE3F1ABBD1C13959149C0C4F92DD60F4F5FA5104F6`
+- **桌面运行态注意**：发布时检测到桌面 GUI 正在运行（PID 37452），按铁律未强杀、未覆盖 `target\release\kovaaks-telemetry.exe`；`v1.3.1` 最新成品位于 `dist\` 与 `target\gate-release\release\`（可在应用内点击检查更新升级，或关闭旧窗口后复制覆盖）。
 
 ## 3. 长期红线提醒
 
