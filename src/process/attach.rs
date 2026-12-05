@@ -24,6 +24,11 @@ unsafe impl Send for ProcessHandle {}
 unsafe impl Sync for ProcessHandle {}
 
 impl ProcessHandle {
+    /// 只读探测 `FPSAimTrainer-Win64-Shipping.exe` 当前是否正在运行（不打开进程句柄，仅枚举快照）。
+    pub fn is_kovaaks_running() -> bool {
+        Self::find_pid(TARGET_EXE_NAME).is_some()
+    }
+
     /// Locate `FPSAimTrainer-Win64-Shipping.exe` and open a strictly read-only handle.
     pub fn attach() -> Result<Self, String> {
         let pid = Self::find_pid(TARGET_EXE_NAME)
