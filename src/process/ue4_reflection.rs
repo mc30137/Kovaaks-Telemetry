@@ -41,7 +41,7 @@ pub struct OffsetRegistry {
     pub uworld_persistent_level: u32,
     pub uworld_owning_game_instance: u32,
     pub uworld_game_state: u32,
-    // ULevel (非 UPROPERTY 原生成员，支持缓存覆盖，默认 0x98)
+    // ULevel（标准 UE4.26 中 Actors 为非 UPROPERTY 原生成员，若反射出 Level.Actors 则动态覆盖，否则回落默认 0x98）
     #[serde(default = "default_ulevel_actors_offset")]
     pub ulevel_actors_offset: u32,
     // UGameInstance
@@ -84,6 +84,16 @@ fn default_scene_relative_scale_3d() -> u32 {
 
 fn default_box_extent() -> u32 {
     0x460
+}
+
+/// 当反射出的 `Level` 类暴露了 `Actors` 属性且偏移有效（`> 0`）时，动态覆盖 `reg.ulevel_actors_offset`；
+/// 标准 UE4.26 中 `ULevel::Actors` 并非 `UPROPERTY`，未暴露时保留默认 `0x98` 安全兜底，不做猜测。
+fn apply_level_class_offsets(reg: &mut OffsetRegistry, map: &HashMap<String, u32>) {
+    if let Some(&o) = map.get("Actors") {
+        if o > 0 {
+            reg.ulevel_actors_offset = o;
+        }
+    }
 }
 
 impl OffsetRegistry {
@@ -441,6 +451,7 @@ impl Ue4Reflector {
 
         let target_classes = [
             "World",
+            "Level",
             "GameInstance",
             "LocalPlayer",
             "PlayerController",
@@ -531,6 +542,9 @@ impl Ue4Reflector {
                         if let Some(&o) = map.get("GameState") {
                             reg.uworld_game_state = o;
                         }
+                    }
+                    "Level" => {
+                        apply_level_class_offsets(&mut reg, &map);
                     }
                     "GameInstance" => {
                         if let Some(&o) = map.get("LocalPlayers") {
@@ -708,5 +722,24 @@ mod tests {
             timestamp: 0x6700_9999,
             image_size: 0x0580_0000,
         }));
+    }
+
+    #[test]
+    fn test_apply_level_class_offsets() {
+        let mut reg = OffsetRegistry {
+            ulevel_actors_offset: default_ulevel_actors_offset(),
+            ..Default::default()
+        };
+        assert_eq!(reg.ulevel_actors_offset, 0x98);
+
+        // 缺少 Actors 或值为 0 时，必须保留默认 0x98
+        apply_level_class_offsets(&mut reg, &HashMap::from([("OwningWorld".to_string(), 0xB8)]));
+        assert_eq!(reg.ulevel_actors_offset, 0x98);
+        apply_level_class_offsets(&mut reg, &HashMap::from([("Actors".to_string(), 0)]));
+        assert_eq!(reg.ulevel_actors_offset, 0x98);
+
+        // 反射到有效 Actors 偏移时，应动态覆盖
+        apply_level_class_offsets(&mut reg, &HashMap::from([("Actors".to_string(), 0xA0)]));
+        assert_eq!(reg.ulevel_actors_offset, 0xA0);
     }
 }

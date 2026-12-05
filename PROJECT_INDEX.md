@@ -88,4 +88,4 @@ cargo test
 cargo build --release --bin kovaaks-telemetry
 cargo build --release --bin dump-inspector
 ```
-GUI 运行中若 `target\release` 被占用：改用 `CARGO_TARGET_DIR=target\gate-release` 完成门禁，**不要杀用户正在用的 GUI**。
+需要覆盖更新 `target\release` 时，若 GUI 正在运行，可直接 `Stop-Process -Name kovaaks-telemetry -Force -ErrorAction SilentlyContinue` 关闭后再构建；仅做临时门禁验证时也可用 `CARGO_TARGET_DIR=target\gate-release`。

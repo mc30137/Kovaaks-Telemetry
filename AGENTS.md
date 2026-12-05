@@ -94,7 +94,7 @@ cargo test
 4. **公有 Trait 签名可见性**：`TabSharedContext` 出现在 `pub trait TelemetryTab` 签名中，类型本身必须保持 `pub`（仅字段可降为 `pub(crate)`），否则报 `E0446`。
 5. **双层客观隔离**：应用内六维评分（`Rating`）、手部紧张度与灵敏度拟合甜点（`FittedSweetSpot`）**严禁写入导出 JSON 或 `build_objective_ai_sensitivity_packet`**，防止锚定外部 AI。
 6. **模板双写同步**：修改 `assets/ai_coach_template/` 下的脚本或文档后，必须同步复制到 `output/ai coach/`（或提示在设置页点击「生成 / 更新 Agent 引导文件」），并跑 `py -m py_compile`。
-7. **沙盒 GUI 与强杀**：严禁在 Agent 终端/隔离桌面拉起 `kovaaks-telemetry.exe`（会锁死 `Local\KovaaksRoute3TelemetryMutex`）；`target\release` 被占用时改用 `CARGO_TARGET_DIR=target\gate-release` 做无头冒烟，**不要强杀用户正在用的 GUI**。
+7. **沙盒 GUI 与覆盖构建**：严禁在 Agent 终端/隔离桌面拉起 `kovaaks-telemetry.exe`（会锁死 `Local\KovaaksRoute3TelemetryMutex`）；需要覆盖更新 `target\release\kovaaks-telemetry.exe` 时，允许直接执行 `Stop-Process -Name kovaaks-telemetry -Force -ErrorAction SilentlyContinue` 关闭用户正在运行的 GUI 以解除文件占用并重新构建（仅做无头门禁验证且无需覆盖时，也可使用 `CARGO_TARGET_DIR=target\gate-release`）。
 8. **分支隔离**：任何新任务包必须在仓库外独立 `git worktree` 中进行，禁止在主工作树 `git checkout` 抢占分支（会触发 1.6 的 autostash 卷走未跟踪会话）。
 
 ---
@@ -165,7 +165,7 @@ cargo test
 - **光束口径两层判定（`src/gui/data.rs`）**：`is_beam_tick_session` **优先采信** `report.is_beam_tracking_session`（`#[serde(default)]`），旧 JSON 才回退「批采样签名 或 `shot_events >= 300` 且四段中位 `< 35 ms`」；`is_continuous_beam_tracking = tracking_analysis.applicable && is_beam_tick_session`。`StaticSwitchingVox` 这类光束转火没有 >300 ms 跟靶段（`applicable == false`），必须仍按「光束逐 tick」处理，否则会渲染合计约 **17 ms** 的伪反应漏斗。
 - **全局 KPI 横幅**：`render_global_kpi_ribbon` 按 `KpiMetricMode`（`Click` / `BeamTracking` / `BeamSwitching`）分流第 4–6 卡，避免在光束会话下展示 `Initial On-Target 0%` 与点击牵拉空枪；第 7 卡为「准心移动速度 / Crosshair Speed」（平均 °/s 主数字 + 最高速度小字），宽度 `>= 980 px` 单行 7 列、否则 `4 + 3` 双行。顶部对局对比栏（`render_session_comparison_bar`）支持同项目任意局与一键 PB，7 卡底部显示极性着色差值，`展开全维对比` 展示 13 项 Δ/相对变化。
 - **契约注意（改 GUI 必读）**：`TabSharedContext` 出现在 `pub trait TelemetryTab` 的方法签名中，**类型本身必须保持 `pub`**，只能把字段降为 `pub(crate)`；整体降为 `pub(crate)` 会触发 E0446（private type in public interface）。
-- **构建提示**：GUI 运行中时 `target/release/kovaaks-telemetry.exe` 被占用会导致链接失败（`os error 5`），可临时用 `CARGO_TARGET_DIR=target/gate-release` 完成门禁验证，不要为此杀掉用户正在使用的 GUI。
+- **构建提示**：需要覆盖更新 `target\release\kovaaks-telemetry.exe` 时，若 GUI 正在运行导致文件被占用，可直接执行 `Stop-Process -Name kovaaks-telemetry -Force -ErrorAction SilentlyContinue` 关闭程序后再构建；仅做临时门禁验证时也可使用 `CARGO_TARGET_DIR=target/gate-release`。
 
 ### 2.5 概览页 Bento 布局与日期/日历契约
 

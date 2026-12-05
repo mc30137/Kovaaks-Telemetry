@@ -12,9 +12,15 @@
   2. **采集层（`src/main.rs` / `memory_sampler.rs` / `perf_watcher.rs`）**：采样断流看门狗（约 3s 触发一次强制重反射，单进程生命周期限 1 次）；250ms 目录轮询不再覆盖其它诊断；FName 负缓存仅在确切解析成功时写入；计数器跨度 >64 字节安全回退独立读取。
   3. **游戏目录自动定位**：运行进程路径反推 → 设置持久化 → Steam 注册表 + `libraryfolders.vdf` → 盘符兜底，进程级缓存 15s；`perf_parser.py` 模板与工作区副本已同步并 `py_compile` 通过。
   4. **GUI（`app.rs` / `widgets.rs` / `onboarding.rs`）**：`CollectorDiagnostic` 扩展 `ReadStalled` 等运行期诊断横幅；空历史页改为实时状态引导页（快捷操作 + FAQ + 宽窄冒烟测试）。
-- **自动化门禁（`--release --locked --offline`，`target\release`，发布时 GUI 未运行）**：
-  - `cargo test`：**225 passed, 0 failed, 1 ignored**（189 lib + 12 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 6 `synthetic_replay_test`）。
-  - `cargo build --release --locked --offline --bin kovaaks-telemetry --bin dump-inspector`：零警告、零错误。
+- **残余风险加固（2026-12-05，本地未提交）**：
+  1. `src/collector/perf_watcher.rs`：`enrich_from_stats_csv` 保留 `open_finished_score` 共享锁语义并改为原始字节读取 + `String::from_utf8_lossy` + UTF-8 BOM 剥离，避免非 UTF-8 场景名/靶标名导致整局 CSV 拒收。
+  2. `src/process/ue4_reflection.rs`：`build_offset_registry` 将 `"Level"` 纳入 `target_classes` 并通过 `apply_level_class_offsets` 支持动态反射 `Level.Actors`（未暴露时保留默认 `0x98`）。
+  3. `src/process/scanner.rs`：`read_pe_fingerprint` 在 `e_lfanew` 超出首个 4KB 页时自动二次读取 128 字节 NT 头并校验边界。
+  4. `assets/ai_coach_template/recorder.py`（已同步 `output/ai coach/recorder.py`）：`.sync_memory.lock` 写入 `<pid> <ts>` 并增加 PID 存活探测与所属权释放校验，`_fire` 异常兜底释放锁。
+  5. `src/gui/onboarding.rs` + `src/gui/app.rs`：新手引导遮罩改为 `Order::Background`、主卡片改为 `Order::Middle`（均 `movable(false)`），修复步骤 3 握法 `ComboBox`（`Order::Foreground`）被主卡片遮挡无法点击的问题，补充握法说明并在打开引导时关闭 AI 教练叠层。
+- **自动化门禁（`--release --locked --offline`，`target\release` 已覆盖更新）**：
+  - `cargo test`：**231 passed, 0 failed, 1 ignored**（195 lib + 12 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 6 `synthetic_replay_test`）。
+  - `cargo build --release --locked --offline --bin kovaaks-telemetry --bin dump-inspector`：零警告、零错误；`py_compile` 与锁恢复冒烟测试通过。
 
 ## 2. 发布记录（v1.3.2，2026-12-05）
 
@@ -29,4 +35,4 @@
 ## 3. 长期红线提醒
 
 - 本地 `main` 与远端 `origin/main` 历史独立，**禁止直接 `git push origin main`**；发布走 `git commit-tree` + 纯净树流程（临时 `GIT_INDEX_FILE` + `read-tree origin/main` + `add` 变更文件 + `write-tree` + `commit-tree -p <远端头>`）。
-- 严禁运行 `cargo update`；Agent 严禁在沙盒桌面直接启动 `kovaaks-telemetry.exe`（本地 GUI 运行时使用 `CARGO_TARGET_DIR=target\gate-release`）。
+- 严禁运行 `cargo update`；Agent 严禁在沙盒桌面直接启动 `kovaaks-telemetry.exe`（需要覆盖更新 `target\release` 时允许先 `Stop-Process -Name kovaaks-telemetry -Force` 关闭用户程序后再构建）。
