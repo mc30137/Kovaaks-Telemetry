@@ -17,7 +17,7 @@ use crate::collector::sensitivity::{
     compute_cm_per_360, normalize_sens_scale, scale_display_name, DetectedKovaaksSens,
 };
 use crate::gui::i18n::{tr, UiLang};
-use crate::gui::settings::{AppUiMode, GRIP_PRESETS};
+use crate::gui::settings::{find_grip_preset, AppUiMode, GRIP_PRESETS};
 use crate::gui::theme::{palette, type_scale, RichTextExt};
 use crate::gui::widgets::{
     paint_specular_top, render_mini_pill, show_inset, show_tinted_notice, CARD_ROUNDING,
@@ -81,8 +81,14 @@ pub(crate) fn render_onboarding_modal(
     let screen_rect = ctx.screen_rect();
 
     // 1. 全屏半透明压暗遮罩（拦截底层交互）
+    //    egui::Order 分层契约：
+    //    - 底层面板（SidePanel/CentralPanel）：Order::Background
+    //    - 本遮罩：Order::Background（晚于底层面板插入，阻止点击穿透；即使被点击置顶也不会越过 Middle）
+    //    - 引导主卡片：Order::Middle（严格高于遮罩，且低于 ComboBox 下拉层的 Order::Foreground）
+    //    - ComboBox 下拉菜单：Order::Foreground；悬浮提示：Order::Tooltip
     egui::Area::new(egui::Id::new("onboarding_backdrop"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Background)
+        .movable(false)
         .fixed_pos(screen_rect.min)
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
@@ -94,9 +100,10 @@ pub(crate) fn render_onboarding_modal(
     let modal_h = (screen_rect.height() - 48.0).clamp(460.0, 540.0);
     let lang = state.lang;
 
-    // 2. 居中向导卡片
+    // 2. 居中向导卡片（置于 Order::Middle，确保 ComboBox 的 Order::Foreground 下拉层不会被主卡片遮挡）
     egui::Area::new(egui::Id::new("onboarding_modal_card"))
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Middle)
+        .movable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             let resp = egui::Frame::none()
@@ -675,21 +682,50 @@ fn render_step_dpi_and_grip(
             .color(palette::TEXT_PRIMARY),
         );
         ui.add_space(6.0);
-        egui::ComboBox::from_id_source("onboarding_grip_combo")
-            .selected_text(
-                GRIP_PRESETS
-                    .iter()
-                    .find(|g| g.key == state.grip_style)
-                    .map(|g| if lang == UiLang::Zh { g.zh_name } else { g.en_name })
-                    .unwrap_or("混合趴抓握 (Relaxed Claw)"),
-            )
+        let selected_grip = find_grip_preset(&state.grip_style);
+        let selected_label = if lang == UiLang::Zh {
+            selected_grip.zh_name
+        } else {
+            selected_grip.en_name
+        };
+        let combo_resp = egui::ComboBox::from_id_source("onboarding_grip_combo")
+            .selected_text(selected_label)
             .width(340.0)
             .show_ui(ui, |ui| {
                 for g in GRIP_PRESETS {
                     let label = if lang == UiLang::Zh { g.zh_name } else { g.en_name };
-                    ui.selectable_value(&mut state.grip_style, g.key.to_string(), label);
+                    let _opt_resp =
+                        ui.selectable_value(&mut state.grip_style, g.key.to_string(), label);
+                    #[cfg(test)]
+                    if g.key == "fingertip" {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::new("onboarding_grip_opt_fingertip_rect"),
+                                _opt_resp.rect,
+                            );
+                        });
+                    }
                 }
             });
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("onboarding_grip_combo_rect"),
+                combo_resp.response.rect,
+            );
+        });
+        let _ = combo_resp;
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(if lang == UiLang::Zh {
+                selected_grip.zh_brief
+            } else {
+                selected_grip.en_brief
+            })
+            .size(type_scale::CAPTION)
+            .color(palette::TEXT_MUTED),
+        );
     });
 }
 
@@ -823,5 +859,115 @@ mod tests {
             });
             assert_eq!(action, OnboardingAction::None);
         }
+    }
+
+    #[test]
+    fn test_onboarding_step3_grip_combobox_opens_above_modal_and_selects() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let mut state = OnboardingState {
+            open: true,
+            step: 2,
+            grip_style: "relaxed_claw".to_string(),
+            ..Default::default()
+        };
+
+        let render_frame = |raw: egui::RawInput, state: &mut OnboardingState| {
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.label("background");
+                });
+                let _ = render_onboarding_modal(ctx, state, None, None);
+            });
+        };
+
+        let click_at = |pos: Pos2, state: &mut OnboardingState| {
+            let mut press = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            press.events.push(egui::Event::PointerMoved(pos));
+            press.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            render_frame(press, state);
+
+            let mut release = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            release.events.push(egui::Event::PointerMoved(pos));
+            release.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            render_frame(release, state);
+        };
+
+        // 1. 首帧渲染，记录 ComboBox 位置
+        render_frame(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut state,
+        );
+
+        // 2. 点击遮罩空白处，验证遮罩处于 Order::Background 且不会反超 Order::Middle 主卡片
+        let outside_pos = egui::pos2(10.0, 10.0);
+        click_at(outside_pos, &mut state);
+        assert_eq!(
+            ctx.layer_id_at(screen.center()),
+            Some(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new("onboarding_modal_card")
+            )),
+            "点击遮罩后，屏幕中心仍必须是 Order::Middle 的引导主卡片"
+        );
+        assert_eq!(
+            ctx.layer_id_at(outside_pos),
+            Some(egui::LayerId::new(
+                egui::Order::Background,
+                egui::Id::new("onboarding_backdrop")
+            )),
+            "弹窗外空白处应由 Order::Background 遮罩拦截"
+        );
+
+        // 3. 点击握法下拉框，打开 ComboBox 菜单
+        let combo_rect: Rect = ctx
+            .data(|d| d.get_temp(egui::Id::new("onboarding_grip_combo_rect")))
+            .expect("combo rect should be recorded");
+        click_at(combo_rect.center(), &mut state);
+        assert!(
+            ctx.memory(|m| m.any_popup_open()),
+            "点击握法 ComboBox 后应展开下拉菜单"
+        );
+
+        // 4. 验证下拉选项层位于 Order::Foreground（严格高于 Order::Middle 引导卡片）
+        let opt_rect: Rect = ctx
+            .data(|d| d.get_temp(egui::Id::new("onboarding_grip_opt_fingertip_rect")))
+            .expect("fingertip option rect should be recorded");
+        assert_eq!(
+            ctx.layer_id_at(opt_rect.center()).map(|l| l.order),
+            Some(egui::Order::Foreground),
+            "ComboBox 下拉菜单必须位于 Order::Foreground，不能被主卡片遮挡"
+        );
+
+        // 5. 点击「纯指握 (Fingertip)」选项，确认状态成功切换
+        let mut hover = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        hover.events.push(egui::Event::PointerMoved(opt_rect.center()));
+        render_frame(hover, &mut state);
+        click_at(opt_rect.center(), &mut state);
+        assert_eq!(state.grip_style, "fingertip");
     }
 }

@@ -338,18 +338,47 @@ def _python_launcher() -> str:
     return shutil.which("py") or sys.executable
 
 
-def _acquire_sync_lock() -> bool:
-    """抢占 --sync-memory 锁文件；陈旧锁（上次异常退出遗留）超过超时时间即回收。"""
+def _read_sync_lock_pid(lock_path: str) -> Optional[int]:
+    """读取锁文件首字段中的持有者 PID（兼容 `<pid>` 与 `<pid> <timestamp>` 两种格式）。"""
     try:
+        with open(lock_path, "r", encoding="ascii", errors="ignore") as f:
+            first_tok = (f.read().strip().split() or [None])[0]
+        if first_tok is None:
+            return None
+        pid = int(first_tok)
+        return pid if pid > 0 else None
+    except Exception:
+        return None
+
+
+def _acquire_sync_lock() -> bool:
+    """抢占 --sync-memory 锁文件；支持持有者 PID 存活探测与超时兜底，避免进程崩溃后锁僵死。"""
+    try:
+        lock_dir = os.path.dirname(AUTO_SYNC_LOCK_FILE)
+        if lock_dir:
+            os.makedirs(lock_dir, exist_ok=True)
         if os.path.exists(AUTO_SYNC_LOCK_FILE):
-            age = time.time() - os.path.getmtime(AUTO_SYNC_LOCK_FILE)
-            if age > AUTO_SYNC_TIMEOUT_SEC:
-                os.remove(AUTO_SYNC_LOCK_FILE)
+            age = max(0.0, time.time() - os.path.getmtime(AUTO_SYNC_LOCK_FILE))
+            owner_pid = _read_sync_lock_pid(AUTO_SYNC_LOCK_FILE)
+            is_stale = age > AUTO_SYNC_TIMEOUT_SEC
+            if not is_stale:
+                if owner_pid is not None:
+                    # 持有进程已退出则立即回收陈旧锁，无需苦等 300s 超时
+                    is_stale = owner_pid != os.getpid() and not _is_pid_alive(owner_pid)
+                else:
+                    # 兼容刚创建尚未写入 PID 的极短竞态窗口，仅超过 5s 才视为陈旧空锁
+                    is_stale = age > 5.0
+            if is_stale:
+                try:
+                    os.remove(AUTO_SYNC_LOCK_FILE)
+                except FileNotFoundError:
+                    pass
             else:
                 return False
         fd = os.open(AUTO_SYNC_LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         try:
-            os.write(fd, str(os.getpid()).encode("ascii", "ignore"))
+            payload = f"{os.getpid()} {int(time.time())}\n".encode("ascii", "ignore")
+            os.write(fd, payload)
         finally:
             os.close(fd)
         return True
@@ -358,8 +387,11 @@ def _acquire_sync_lock() -> bool:
 
 
 def _release_sync_lock() -> None:
+    """仅当锁文件无有效 PID 或属于当前进程时才释放，防止超时后误删其他活跃进程的锁。"""
     try:
-        os.remove(AUTO_SYNC_LOCK_FILE)
+        owner_pid = _read_sync_lock_pid(AUTO_SYNC_LOCK_FILE)
+        if owner_pid is None or owner_pid == os.getpid():
+            os.remove(AUTO_SYNC_LOCK_FILE)
     except OSError:
         pass
 
@@ -458,8 +490,14 @@ class MemorySyncScheduler:
             return False
         self._pending_since = None
         self._last_fire = now
-        t = threading.Thread(target=_run_sync_memory, args=(reason,), daemon=True)
-        t.start()
+        try:
+            t = threading.Thread(target=_run_sync_memory, args=(reason,), daemon=True)
+            t.start()
+        except Exception as e:
+            _release_sync_lock()
+            self._pending_since = now
+            _log(f"WARN AUTO-SYNC thread launch failed ({reason}): {e}")
+            return False
         self._threads = [x for x in self._threads if x.is_alive()] + [t]
         return True
 

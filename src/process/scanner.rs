@@ -27,30 +27,62 @@ impl PeBuildFingerprint {
     }
 }
 
-/// 从远端进程主模块基址只读提取 PE 构建指纹 `(TimeDateStamp, SizeOfImage)`。
-pub fn read_pe_fingerprint(proc: &ProcessHandle) -> Option<PeBuildFingerprint> {
-    let mut header = [0u8; 0x1000];
-    if !proc.read_bytes(proc.base_address, &mut header) {
+/// 从 NT 头切片（起始于 `PE\0\0` 签名，至少 `0x58` 字节）解析 `(TimeDateStamp, SizeOfImage)`。
+fn parse_pe_fingerprint_from_nt_headers(nt_headers: &[u8]) -> Option<PeBuildFingerprint> {
+    if nt_headers.len() < 0x58 || &nt_headers[0..4] != b"PE\0\0" {
         return None;
     }
-    if &header[0..2] != b"MZ" {
-        return None;
-    }
-    let e_lfanew = u32::from_le_bytes(header[0x3C..0x40].try_into().ok()?) as usize;
-    if e_lfanew.saturating_add(0x58) > header.len() || &header[e_lfanew..e_lfanew + 4] != b"PE\0\0"
-    {
-        return None;
-    }
-    let timestamp = u32::from_le_bytes(header[e_lfanew + 8..e_lfanew + 12].try_into().ok()?);
-    // OptionalHeader 起始于 e_lfanew + 24 (0x18)，SizeOfImage 位于 OptionalHeader + 56 (0x38) => e_lfanew + 0x50
-    let image_size =
-        u32::from_le_bytes(header[e_lfanew + 0x50..e_lfanew + 0x54].try_into().ok()?);
+    let timestamp = u32::from_le_bytes(nt_headers[0x08..0x0C].try_into().ok()?);
+    // OptionalHeader 起始于 NT 头 + 24 (0x18)，SizeOfImage 位于 OptionalHeader + 56 (0x38) => +0x50
+    let image_size = u32::from_le_bytes(nt_headers[0x50..0x54].try_into().ok()?);
     if timestamp == 0 || image_size == 0 {
         return None;
     }
     Some(PeBuildFingerprint {
         timestamp,
         image_size,
+    })
+}
+
+/// 通过相对模块基址的只读回调提取 PE 构建指纹；当 `e_lfanew` 超出首个 4KB 页时自动二次读取 128 字节 NT 头。
+fn read_pe_fingerprint_with<F>(module_size: usize, mut read_at: F) -> Option<PeBuildFingerprint>
+where
+    F: FnMut(u64, &mut [u8]) -> bool,
+{
+    const MAX_E_LFANEW: usize = 0x0100_0000; // 16 MB 合理性上限
+    let mut header = [0u8; 0x1000];
+    if !read_at(0, &mut header) {
+        return None;
+    }
+    if &header[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes(header[0x3C..0x40].try_into().ok()?) as usize;
+    if e_lfanew < 0x40 || e_lfanew > MAX_E_LFANEW {
+        return None;
+    }
+    if module_size > 0 && e_lfanew.saturating_add(0x58) > module_size {
+        return None;
+    }
+
+    if e_lfanew.saturating_add(0x58) <= header.len() {
+        return parse_pe_fingerprint_from_nt_headers(&header[e_lfanew..]);
+    }
+
+    // 极端加壳/大 DOS Stub 场景下 NT 头位于 4KB 之外，按 e_lfanew 二次读取 128 字节
+    let mut nt_buf = [0u8; 0x80];
+    if !read_at(e_lfanew as u64, &mut nt_buf) {
+        return None;
+    }
+    parse_pe_fingerprint_from_nt_headers(&nt_buf)
+}
+
+/// 从远端进程主模块基址只读提取 PE 构建指纹 `(TimeDateStamp, SizeOfImage)`。
+pub fn read_pe_fingerprint(proc: &ProcessHandle) -> Option<PeBuildFingerprint> {
+    read_pe_fingerprint_with(proc.module_size, |rva, buf| {
+        proc.base_address
+            .checked_add(rva)
+            .map_or(false, |addr| proc.read_bytes(addr, buf))
     })
 }
 
@@ -374,4 +406,98 @@ fn scan_rip_relative(
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_synthetic_pe(e_lfanew: usize, timestamp: u32, image_size: u32) -> Vec<u8> {
+        let total_len = (e_lfanew + 0x80).max(0x1000);
+        let mut buf = vec![0u8; total_len];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+        buf[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+        buf[e_lfanew + 0x08..e_lfanew + 0x0C].copy_from_slice(&timestamp.to_le_bytes());
+        buf[e_lfanew + 0x50..e_lfanew + 0x54].copy_from_slice(&image_size.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn test_read_pe_fingerprint_within_first_page() {
+        let image = build_synthetic_pe(0x100, 0x6700_1234, 0x0580_0000);
+        let mut read_calls = 0usize;
+        let fp = read_pe_fingerprint_with(image.len(), |rva, dst| {
+            read_calls += 1;
+            let start = rva as usize;
+            let end = start + dst.len();
+            if end > image.len() {
+                return false;
+            }
+            dst.copy_from_slice(&image[start..end]);
+            true
+        });
+        assert_eq!(read_calls, 1);
+        assert_eq!(
+            fp,
+            Some(PeBuildFingerprint {
+                timestamp: 0x6700_1234,
+                image_size: 0x0580_0000,
+            })
+        );
+    }
+
+    #[test]
+    fn test_read_pe_fingerprint_beyond_4kb_second_read() {
+        let image = build_synthetic_pe(0x1800, 0x6755_ABCD, 0x0640_0000);
+        let mut read_rvas = Vec::new();
+        let fp = read_pe_fingerprint_with(image.len(), |rva, dst| {
+            read_rvas.push((rva, dst.len()));
+            let start = rva as usize;
+            let end = start + dst.len();
+            if end > image.len() {
+                return false;
+            }
+            dst.copy_from_slice(&image[start..end]);
+            true
+        });
+        assert_eq!(read_rvas, vec![(0, 0x1000), (0x1800, 0x80)]);
+        assert_eq!(
+            fp,
+            Some(PeBuildFingerprint {
+                timestamp: 0x6755_ABCD,
+                image_size: 0x0640_0000,
+            })
+        );
+    }
+
+    #[test]
+    fn test_read_pe_fingerprint_rejects_out_of_bounds_or_invalid_sig() {
+        // 超过 module_size 时直接拒绝，不发起越界二次读取
+        let image = build_synthetic_pe(0x1800, 0x6755_ABCD, 0x0640_0000);
+        let fp_oob = read_pe_fingerprint_with(0x1820, |rva, dst| {
+            let start = rva as usize;
+            let end = start + dst.len();
+            if end > image.len() {
+                return false;
+            }
+            dst.copy_from_slice(&image[start..end]);
+            true
+        });
+        assert_eq!(fp_oob, None);
+
+        // 非法 PE 签名返回 None
+        let mut bad_sig = build_synthetic_pe(0x1800, 0x6755_ABCD, 0x0640_0000);
+        bad_sig[0x1800..0x1804].copy_from_slice(b"NE\0\0");
+        let fp_bad = read_pe_fingerprint_with(bad_sig.len(), |rva, dst| {
+            let start = rva as usize;
+            let end = start + dst.len();
+            if end > bad_sig.len() {
+                return false;
+            }
+            dst.copy_from_slice(&bad_sig[start..end]);
+            true
+        });
+        assert_eq!(fp_bad, None);
+    }
 }

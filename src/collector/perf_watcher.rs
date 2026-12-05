@@ -1102,9 +1102,15 @@ fn parse_duration_seconds(raw: &str) -> Option<f64> {
 
 /// 解析 `Stats.csv` 并回填官方计数、暂停记录与实测时长。
 fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Result<(), String> {
-    let text = open_finished_score(path)
-        .and_then(std::io::read_to_string)
+    use std::io::Read;
+    // 保留 open_finished_score 的 FILE_SHARE_READ 共享锁语义，避免读取游戏尚未写完的半成品 CSV；
+    // 先读原始字节再做容错解码，防止本地化场景名中的非 UTF-8 字节触发 InvalidData 导致整局统计被拒收。
+    let mut raw_bytes = Vec::new();
+    open_finished_score(path)
+        .and_then(|mut f| f.read_to_end(&mut raw_bytes))
         .map_err(|e| e.to_string())?;
+    let decoded = String::from_utf8_lossy(&raw_bytes);
+    let text = decoded.strip_prefix('\u{FEFF}').unwrap_or(&decoded);
     let mut pause_count = None;
     let mut pause_duration = None;
     let mut score_seen = false;
@@ -1867,5 +1873,48 @@ Kill #,Timestamp,Target,Weapon,Distance,Fight Time
         assert!(is_valid_kovaaks_game_dir(&inner));
         assert_eq!(check_fps_aim_trainer_dir(&outer), Some(inner.clone()));
         assert_eq!(game_dir_from_exe_path(&exe_path), Some(inner));
+    }
+
+    #[test]
+    fn test_stats_csv_tolerates_non_utf8_bytes() {
+        let dir = temp_dir("stats-non-utf8");
+        let csv = dir.join("NonUtf8 - Challenge - 2026.12.05-12.00.00 Stats.csv");
+        let mut raw = Vec::new();
+        // 含 UTF-8 BOM 与非法字节序列（0xFF 0xFE / 0x80）的场景名与靶标名
+        raw.extend_from_slice("\u{FEFF}Scenario,Custom \x00".as_bytes());
+        raw.pop(); // 去掉占位 \x00
+        raw.extend_from_slice(&[0xFF, 0xFE, b' ', b'A', b'i', b'm', b'\n']);
+        raw.extend_from_slice(
+            b"Score,120.5\n\
+Kills,12\n\
+Hit Count,24\n\
+Miss Count,6\n\
+Pause Count,1\n\
+Pause Duration,2.5\n\
+Challenge Start,10:00:00.000\n\
+Fight Time,00:00:57.500\n\
+\n\
+Kill #,Timestamp,Target,Weapon,Distance,Fight Time\n",
+        );
+        raw.extend_from_slice(b"1,10:00:05.000,Bot_");
+        raw.extend_from_slice(&[0x80, 0xA0]);
+        raw.extend_from_slice(b",Default,10.0,00:00:05.000\n");
+        raw.extend_from_slice(b"12,10:01:02.500,Bot_Ok,Default,10.0,00:01:00.000\n");
+        fs::write(&csv, &raw).unwrap();
+
+        let mut summary = OfficialPerfSummary {
+            duration_sec: 100.0,
+            ..Default::default()
+        };
+        enrich_from_stats_csv(&csv, &mut summary).unwrap();
+        assert!(summary.scenario_name.starts_with("Custom "));
+        assert!((summary.official_score - 120.5).abs() < 1e-4);
+        assert_eq!(summary.official_kills, 12);
+        assert_eq!(summary.official_shots_hit, 24);
+        assert_eq!(summary.official_shots_fired, 30);
+        assert_eq!(summary.pauses, Some((1, 2.5)));
+        // 墙钟 10:00:00 -> 10:01:02.5 = 62.5s，扣除 Pause Duration 2.5s = 60.0s
+        assert!((summary.csv_wall_duration_sec - 60.0).abs() < 1e-6);
+        assert!((summary.csv_fight_time_sec - 57.5).abs() < 1e-6);
     }
 }

@@ -726,6 +726,9 @@ impl KovaaksCoachApp {
     }
 
     fn open_onboarding_guide(&mut self, first_run_default_follow: bool) {
+        // 避免与 Order::Foreground 的 AI 教练弹窗叠层，打开引导时先关闭互斥弹窗
+        self.show_ai_coach_modal = false;
+        self.coach_export_modal.reset_transient_ui();
         self.onboarding = OnboardingState {
             open: true,
             step: 0,
