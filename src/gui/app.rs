@@ -16,7 +16,7 @@ use eframe::egui::{
     Vec2,
 };
 
-use crate::collector::perf_watcher::detect_kovaaks_game_dir;
+use crate::collector::perf_watcher::{detect_kovaaks_game_dir, is_valid_kovaaks_game_dir};
 use crate::collector::sensitivity::{
     compute_cm_per_360, detect_kovaaks_sensitivity, normalize_sens_scale, scale_display_name,
     DetectedKovaaksSens, SensScale,
@@ -67,7 +67,7 @@ use crate::gui::updater::{
 use crate::gui::widgets::{
     render_empty_state, render_error_banner, render_kpi_card_with_compare_row, render_mini_pill,
     render_section_card, render_segmented_pill_bar, render_segmented_tab_bar, show_inset,
-    truncate_str, CARD_ROUNDING, INSET_ROUNDING,
+    truncate_str, EmptyStateAction, EmptyStateContext, CARD_ROUNDING, INSET_ROUNDING,
 };
 use crate::types::{AiCoachSessionReport, SensitivityMeta, SessionReplayData};
 
@@ -92,6 +92,23 @@ pub enum CollectorStatus {
         hits: u32,
     },
     Exporting,
+}
+
+/// 后台采集守护线程的运行期诊断信息（仅内存，不持久化，供左侧栏和设置页提示排障）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectorDiagnostic {
+    /// 目标进程存在但只读句柄被拒（常见于游戏以管理员运行或安全软件拦截）
+    AttachAccessDenied { pid: u32 },
+    /// 其他挂载或主模块枚举失败
+    AttachFailed(String),
+    /// AOB 特征扫描失败（附带具体缺失特征或 `.text` 读取失败原因）
+    AobScanFailed(String),
+    /// UE4 属性反射失败（附带缺失的关键类列表或未就绪原因）
+    ReflectionFailed(String),
+    /// 已挂载到进程且 `UWorld` 存在，但玩家相机/控制器句柄链连续读取失败（偏移失配或读取被拦截）
+    ReadStalled { consecutive_failures: u32 },
+    /// 未定位到含 `performances` / `stats` 的 KovaaK's 游戏数据目录
+    GameDirMissing,
 }
 
 /// 无待处理窗口显示请求
@@ -129,6 +146,10 @@ pub struct AppSharedState {
     pub sensitivity_meta: Option<SensitivityMeta>,
     /// 后台托盘与 KovaaK's 进程监控无锁控制句柄
     pub monitor: Arc<MonitorControl>,
+    /// 后台采集器的最新运行期诊断提示（无故障时为 `None`）
+    pub collector_diagnostic: Option<CollectorDiagnostic>,
+    /// 后台实际生效的 KovaaK's 游戏数据目录（含运行进程路径反推结果）
+    pub resolved_game_dir: Option<PathBuf>,
 }
 
 impl Default for AppSharedState {
@@ -144,6 +165,8 @@ impl Default for AppSharedState {
             kovaaks_game_dir: PathBuf::new(),
             sensitivity_meta: None,
             monitor: Arc::new(MonitorControl::default()),
+            collector_diagnostic: None,
+            resolved_game_dir: None,
         }
     }
 }
@@ -877,13 +900,32 @@ impl KovaaksCoachApp {
     fn effective_kovaaks_game_dir(&self) -> Option<PathBuf> {
         let trimmed = self.settings.kovaaks_game_dir.trim();
         if !trimmed.is_empty() {
-            Some(PathBuf::from(trimmed))
-        } else {
-            self.detected_kovaaks_dir.clone()
+            return Some(PathBuf::from(trimmed));
         }
+        if let Some(ref dir) = self.detected_kovaaks_dir {
+            return Some(dir.clone());
+        }
+        self.shared_state
+            .lock()
+            .ok()
+            .and_then(|st| st.resolved_game_dir.clone())
     }
 
     fn apply_kovaaks_game_dir(&mut self, custom_dir: Option<PathBuf>) {
+        if let Some(ref p) = custom_dir {
+            if !is_valid_kovaaks_game_dir(p) {
+                self.settings_feedback = Some((
+                    true,
+                    tr(
+                        self.lang,
+                        "所选目录未包含 performances 或 stats 子目录，请选择 FPSAimTrainer 目录。",
+                        "Selected directory does not contain 'performances' or 'stats'; please select the FPSAimTrainer folder.",
+                    )
+                    .to_string(),
+                ));
+                return;
+            }
+        }
         self.settings.kovaaks_game_dir = custom_dir
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
@@ -896,15 +938,30 @@ impl KovaaksCoachApp {
             self.settings_feedback = Some((true, err));
             return;
         }
+        let eff_game = self.effective_kovaaks_game_dir();
+        self.detected_sens = detect_kovaaks_sensitivity(eff_game.as_deref());
+        self.cached_sensitivity_meta =
+            resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
+        if let Some(ref meta) = self.cached_sensitivity_meta {
+            self.sens_lab_state.apply_live_sensitivity(meta);
+        }
         if let Ok(mut guard) = self.shared_state.lock() {
             guard.kovaaks_game_dir = custom_dir.clone().unwrap_or_default();
+            guard.sensitivity_meta = self.cached_sensitivity_meta.clone();
+        }
+        if ai_coach_dir_for_save_dir(&self.data_save_dir).is_dir() {
+            let _ = sync_hardware_profile_to_ai_coach(
+                &self.data_save_dir,
+                &self.settings,
+                self.detected_sens.as_ref(),
+            );
         }
         self.settings_feedback = Some((
             false,
             tr(
                 self.lang,
-                "已更新 KovaaK's 游戏目录配置（下次采集会话生效；AI Coach 脚本已同步）。",
-                "Updated KovaaK's game directory setting (AI Coach workspace synced).",
+                "已更新 KovaaK's 游戏目录配置（实时生效，已同步灵敏度与 AI Coach 档案）。",
+                "Updated KovaaK's game directory (active immediately; sensitivity & AI Coach profile synced).",
             )
             .to_string(),
         ));
@@ -1355,14 +1412,7 @@ impl KovaaksCoachApp {
         let Some(report) = self.current_report.as_ref() else {
             return (None, None);
         };
-        let game_dir = self.detected_kovaaks_dir.clone().or_else(|| {
-            let configured = self.settings.kovaaks_game_dir.trim();
-            if configured.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(configured))
-            }
-        });
+        let game_dir = self.effective_kovaaks_game_dir();
         let (mut replay, err) = load_replay_sidecar(session_path, report, self.lang);
         if let Some(seq) = replay.as_mut() {
             if seq.map_boxes.is_empty() {
@@ -1413,14 +1463,7 @@ impl KovaaksCoachApp {
         let (mut replay, _) = load_replay_sidecar(path, &report, self.lang);
         if let Some(seq) = replay.as_mut() {
             if seq.map_boxes.is_empty() {
-                let game_dir = self.detected_kovaaks_dir.clone().or_else(|| {
-                    let configured = self.settings.kovaaks_game_dir.trim();
-                    if configured.is_empty() {
-                        None
-                    } else {
-                        Some(PathBuf::from(configured))
-                    }
-                });
+                let game_dir = self.effective_kovaaks_game_dir();
                 let boxes = crate::collector::sce_map_loader::load_scenario_map_boxes(
                     game_dir.as_deref(),
                     &seq.scenario_name,
@@ -1844,30 +1887,43 @@ impl eframe::App for KovaaksCoachApp {
                             .as_ref()
                             .map(|r| r.session_meta.scenario_name.clone())
                         else {
-                            render_empty_state(ui, &self.sessions_dir, lang);
-                            ui.add_space(10.0);
-                            ui.vertical_centered(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(tr(
-                                                lang,
-                                                "打开新手引导设置",
-                                                "Open Setup Guide",
-                                            ))
-                                            .size(type_scale::BODY)
-                                            .bold()
-                                            .color(palette::TEXT_DARK),
-                                        )
-                                        .fill(palette::accent())
-                                        .stroke(Stroke::NONE)
-                                        .rounding(Rounding::same(8.0)),
+                            let (game_connected, diag_opt) = self
+                                .shared_state
+                                .lock()
+                                .ok()
+                                .map(|st| {
+                                    (
+                                        !matches!(st.status, CollectorStatus::WaitingForGame),
+                                        st.collector_diagnostic.clone(),
                                     )
-                                    .clicked()
-                                {
+                                })
+                                .unwrap_or((false, None));
+                            let game_dir_ok = self
+                                .effective_kovaaks_game_dir()
+                                .as_deref()
+                                .map(is_valid_kovaaks_game_dir)
+                                .unwrap_or(false);
+                            let diag_hint = diag_opt
+                                .as_ref()
+                                .map(|d| collector_diagnostic_text(d, lang).1);
+                            let empty_ctx = EmptyStateContext {
+                                sessions_dir: &self.sessions_dir,
+                                game_connected,
+                                game_dir_ok,
+                                diagnostic_hint: diag_hint.as_deref(),
+                            };
+                            match render_empty_state(ui, &empty_ctx, lang) {
+                                Some(EmptyStateAction::OpenOnboarding) => {
                                     self.open_onboarding_guide(false);
                                 }
-                            });
+                                Some(EmptyStateAction::OpenSettings) => {
+                                    self.active_page = PrimaryNavPage::Settings;
+                                }
+                                Some(EmptyStateAction::RefreshList) => {
+                                    self.refresh_sessions();
+                                }
+                                None => {}
+                            }
                             return;
                         };
 
@@ -2233,10 +2289,16 @@ impl eframe::App for KovaaksCoachApp {
 
         // 4. 初次上手引导向导弹窗
         if self.onboarding.open {
+            let auto_game_dir = self.detected_kovaaks_dir.clone().or_else(|| {
+                self.shared_state
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.resolved_game_dir.clone())
+            });
             match render_onboarding_modal(
                 ctx,
                 &mut self.onboarding,
-                self.detected_kovaaks_dir.as_ref(),
+                auto_game_dir.as_ref(),
                 self.detected_sens.as_ref(),
             ) {
                 OnboardingAction::None => {}
@@ -2267,7 +2329,7 @@ impl eframe::App for KovaaksCoachApp {
                         let initial_opt = if initial.is_dir() {
                             Some(initial)
                         } else {
-                            self.detected_kovaaks_dir.clone()
+                            auto_game_dir.clone()
                         };
                         spawn_windows_folder_picker(initial_opt, self.folder_picker_result.clone());
                     }
@@ -2365,12 +2427,20 @@ impl KovaaksCoachApp {
                 });
                 ui.add_space(8.0);
                 render_collector_status_badge(ui, status, mem_hz, raw_hz, lang);
-                if let Some(error) = self
+                let (diag_opt, export_err_opt) = self
                     .shared_state
                     .lock()
                     .ok()
-                    .and_then(|st| st.export_error.clone())
-                {
+                    .map(|st| (st.collector_diagnostic.clone(), st.export_error.clone()))
+                    .unwrap_or((None, None));
+                if let Some(diag) = diag_opt {
+                    ui.add_space(4.0);
+                    if render_collector_diagnostic_banner(ui, &diag, lang) {
+                        self.active_page = PrimaryNavPage::Settings;
+                        self.show_ai_coach_modal = false;
+                    }
+                }
+                if let Some(error) = export_err_opt {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!(
@@ -2973,12 +3043,28 @@ impl KovaaksCoachApp {
     /// 卡片：KovaaK's 游戏目录（跨设备自动探测 / 手动覆盖）
     fn render_settings_game_dir_card(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
+        let runtime_dir = self
+            .shared_state
+            .lock()
+            .ok()
+            .and_then(|st| st.resolved_game_dir.clone());
+        let effective_auto_dir = self.detected_kovaaks_dir.clone().or(runtime_dir);
+        let custom_trim = self.kovaaks_game_input.trim();
+        let active_candidate = if !custom_trim.is_empty() {
+            Some(PathBuf::from(custom_trim))
+        } else {
+            effective_auto_dir.clone()
+        };
+        let path_ok = active_candidate
+            .as_deref()
+            .map(is_valid_kovaaks_game_dir)
+            .unwrap_or(false);
+
         render_section_card(
             ui,
             tr(lang, "KovaaK's 游戏目录", "KovaaK's Game Path"),
             |ui| {
-                let detected_text = self
-                    .detected_kovaaks_dir
+                let detected_text = effective_auto_dir
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| {
@@ -2989,15 +3075,30 @@ impl KovaaksCoachApp {
                         )
                         .to_string()
                     });
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {}",
-                        tr(lang, "Steam 自动探测位置", "Auto-Detected Path"),
-                        detected_text
-                    ))
-                    .size(11.5)
-                    .color(palette::TEXT_SECONDARY),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            tr(lang, "自动探测位置", "Auto-Detected Path"),
+                            detected_text
+                        ))
+                        .size(11.5)
+                        .color(palette::TEXT_SECONDARY),
+                    );
+                    if path_ok {
+                        render_mini_pill(
+                            ui,
+                            tr(lang, "已命中 performances/stats", "performances/stats OK"),
+                            palette::GREEN,
+                        );
+                    } else {
+                        render_mini_pill(
+                            ui,
+                            tr(lang, "未定位到目录", "Path Not Found"),
+                            palette::AMBER,
+                        );
+                    }
+                });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -5024,6 +5125,128 @@ fn render_collector_status_badge(
                     .color(palette::TEXT_MUTED),
             );
         });
+}
+
+fn collector_diagnostic_text(
+    diag: &CollectorDiagnostic,
+    lang: UiLang,
+) -> (&'static str, String, Color32) {
+    match diag {
+        CollectorDiagnostic::AttachAccessDenied { pid } => (
+            tr(lang, "读取权限被拒绝", "Process Access Denied"),
+            if lang == UiLang::Zh {
+                format!(
+                    "无法读取游戏进程 (PID {})：请检查 KovaaK's/Steam 是否以管理员身份运行，或被安全软件拦截。",
+                    pid
+                )
+            } else {
+                format!(
+                    "Cannot read game (PID {}): check if KovaaK's/Steam runs as Admin or is blocked by AV.",
+                    pid
+                )
+            },
+            palette::RED,
+        ),
+        CollectorDiagnostic::AttachFailed(err) => (
+            tr(lang, "进程连接失败", "Attach Failed"),
+            err.clone(),
+            palette::RED,
+        ),
+        CollectorDiagnostic::AobScanFailed(detail) => (
+            tr(lang, "游戏特征扫描失败", "AOB Scan Failed"),
+            if lang == UiLang::Zh {
+                format!(
+                    "未定位到 UE4 内存入口（{}），可能是游戏刚更新或内存读取受限。",
+                    detail
+                )
+            } else {
+                format!(
+                    "UE4 globals not found ({}); game may have updated or memory read is blocked.",
+                    detail
+                )
+            },
+            palette::RED,
+        ),
+        CollectorDiagnostic::ReflectionFailed(detail) => (
+            tr(lang, "偏移反射未就绪", "Reflection Incomplete"),
+            if lang == UiLang::Zh {
+                format!(
+                    "UE4 关键类反射未完成（{}），若游戏刚启动请稍候 2 秒自动重试。",
+                    detail
+                )
+            } else {
+                format!(
+                    "UE4 class reflection incomplete ({}); auto-retrying in 2s if game is still loading.",
+                    detail
+                )
+            },
+            palette::RED,
+        ),
+        CollectorDiagnostic::ReadStalled {
+            consecutive_failures,
+        } => (
+            tr(lang, "内存采样断流 (0 Hz)", "Memory Sampling Stalled (0 Hz)"),
+            if lang == UiLang::Zh {
+                format!(
+                    "已连接游戏进程，但连续 {} 次未能读取到有效相机/控制器数据，正在自动刷新偏移缓存。",
+                    consecutive_failures
+                )
+            } else {
+                format!(
+                    "Attached to game, but failed to read camera/controller for {} ticks; auto-rebuilding offset cache.",
+                    consecutive_failures
+                )
+            },
+            palette::RED,
+        ),
+        CollectorDiagnostic::GameDirMissing => (
+            tr(lang, "未找到游戏结算目录", "Game Path Missing"),
+            tr(
+                lang,
+                "500Hz 实时内存正常，但未找到 performances/stats；请到「设置 → KovaaK's 游戏目录」手动指定以保存结算报告。",
+                "500Hz memory OK, but performances/stats not found. Set KovaaK's Game Path in Settings to save reports.",
+            )
+            .to_string(),
+            palette::AMBER,
+        ),
+    }
+}
+
+fn render_collector_diagnostic_banner(
+    ui: &mut egui::Ui,
+    diag: &CollectorDiagnostic,
+    lang: UiLang,
+) -> bool {
+    let (title, hint, color) = collector_diagnostic_text(diag, lang);
+    let sub = tr(
+        lang,
+        "悬停查看详情 · 点击前往设置",
+        "Hover details · Click Settings",
+    );
+
+    let resp = egui::Frame::none()
+        .fill(palette::BG_CARD)
+        .stroke(Stroke::new(1.0, color))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(8.0, 5.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(title)
+                    .size(type_scale::FOOTNOTE)
+                    .bold()
+                    .color(color),
+            );
+            ui.label(
+                RichText::new(sub)
+                    .size(10.0)
+                    .color(palette::TEXT_SECONDARY),
+            );
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_text(hint);
+    resp.clicked()
 }
 
 fn render_session_header_bar(

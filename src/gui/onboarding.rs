@@ -8,10 +8,11 @@
 
 #![allow(float_literal_f32_fallback)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Rounding, Stroke, Vec2};
 
+use crate::collector::perf_watcher::is_valid_kovaaks_game_dir;
 use crate::collector::sensitivity::{
     compute_cm_per_360, normalize_sens_scale, scale_display_name, DetectedKovaaksSens,
 };
@@ -519,10 +520,27 @@ fn render_step_directories(
                 .bold()
                 .color(palette::TEXT_PRIMARY),
             );
-            if detected_kovaaks_dir.is_some() {
+            let manual_dir = state.game_dir_input.trim();
+            if !manual_dir.is_empty() {
+                if is_valid_kovaaks_game_dir(Path::new(manual_dir)) {
+                    render_mini_pill(
+                        ui,
+                        tr(lang, "已命中 performances/stats", "performances/stats OK"),
+                        palette::GREEN,
+                    );
+                } else {
+                    render_mini_pill(
+                        ui,
+                        tr(
+                            lang,
+                            "未找到 performances/stats · 请指向 FPSAimTrainer",
+                            "Missing performances/stats · Pick FPSAimTrainer",
+                        ),
+                        palette::AMBER,
+                    );
+                }
+            } else if detected_kovaaks_dir.is_some() {
                 render_mini_pill(ui, tr(lang, "已自动探测", "Auto-Detected"), palette::GREEN);
-            } else if !state.game_dir_input.trim().is_empty() {
-                render_mini_pill(ui, tr(lang, "已手动指定", "Manual"), palette::accent());
             } else {
                 render_mini_pill(ui, tr(lang, "未自动找到 · 请手动选择", "Not Found · Browse"), palette::AMBER);
             }

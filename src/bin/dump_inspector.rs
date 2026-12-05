@@ -5,7 +5,7 @@ use kovaaks_telemetry::collector::perf_watcher::{
 use kovaaks_telemetry::collector::raw_input::{spawn_raw_input_thread, RawInputAccumulator};
 use kovaaks_telemetry::process::attach::ProcessHandle;
 use kovaaks_telemetry::process::scanner::scan_ue4_globals;
-use kovaaks_telemetry::process::ue4_reflection::{OffsetRegistry, Ue4Reflector};
+use kovaaks_telemetry::process::ue4_reflection::{load_or_rebuild_offset_registry, Ue4Reflector};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -157,30 +157,30 @@ fn main() {
 
     let mut reflector = Ue4Reflector::new(globals);
     let cache_path = Path::new("offsets_cache.json");
-    let reg: OffsetRegistry = if !force_rebuild && cache_path.exists() {
-        let s = fs::read_to_string(cache_path).expect("Failed to read offsets_cache.json");
-        serde_json::from_str(&s).expect("Failed to parse offsets_cache.json")
-    } else {
-        let r = reflector
-            .build_offset_registry(&proc)
-            .expect("Failed to build OffsetRegistry");
-        let _ = fs::write(
-            cache_path,
-            serde_json::to_string_pretty(&r).unwrap_or_default(),
-        );
+    let (reg, rebuilt, write_warn) =
+        load_or_rebuild_offset_registry(&proc, &mut reflector, cache_path, force_rebuild)
+            .expect("Failed to load or build OffsetRegistry");
+    if let Some(warn) = write_warn {
+        eprintln!("[WARN] {}", warn);
+    }
+    if rebuilt {
         println!(
             "[OK] Rebuilt offsets_cache.json ({} classes indexed): RelativeScale3D=0x{:X}, CapsuleR=0x{:X}, SphereR=0x{:X}, BoxExtent=0x{:X}",
-            r.class_properties.len(),
-            r.scene_relative_scale_3d,
-            r.capsule_radius,
-            r.sphere_radius,
-            r.box_extent
+            reg.class_properties.len(),
+            reg.scene_relative_scale_3d,
+            reg.capsule_radius,
+            reg.sphere_radius,
+            reg.box_extent
         );
         if force_rebuild && !once_mode {
             return;
         }
-        r
-    };
+    } else {
+        println!(
+            "[OK] Loaded offsets_cache.json ({} classes indexed, PE fingerprint matched)",
+            reg.class_properties.len()
+        );
+    }
 
     let mut sampler = MemorySampler::new(globals, reg);
     let raw_input = Arc::new(RawInputAccumulator::default());
