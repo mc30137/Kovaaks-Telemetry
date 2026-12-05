@@ -1,7 +1,9 @@
 use crate::process::attach::ProcessHandle;
-use crate::process::scanner::GlobalAddresses;
+use crate::process::scanner::{read_pe_fingerprint, GlobalAddresses, PeBuildFingerprint};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 
 // 标准 UE4.26 64 位反射内部结构偏移（已通过二进制反汇编与实机验证）
 pub const UOBJECT_CLASS_OFFSET: u64 = 0x10;
@@ -29,10 +31,19 @@ pub struct PropertyInfo {
 /// 缓存至 `offsets_cache.json` 的核心偏移注册表
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OffsetRegistry {
+    /// 远端可执行文件 PE `TimeDateStamp`（旧缓存反序列化默认为 0，触发一次重反射升级）
+    #[serde(default)]
+    pub pe_timestamp: u32,
+    /// 远端可执行文件 PE `SizeOfImage`（旧缓存反序列化默认为 0）
+    #[serde(default)]
+    pub pe_image_size: u32,
     // UWorld
     pub uworld_persistent_level: u32,
     pub uworld_owning_game_instance: u32,
     pub uworld_game_state: u32,
+    // ULevel (非 UPROPERTY 原生成员，支持缓存覆盖，默认 0x98)
+    #[serde(default = "default_ulevel_actors_offset")]
+    pub ulevel_actors_offset: u32,
     // UGameInstance
     pub game_instance_local_players: u32,
     // ULocalPlayer
@@ -63,12 +74,115 @@ pub struct OffsetRegistry {
     pub class_properties: HashMap<String, HashMap<String, u32>>,
 }
 
+fn default_ulevel_actors_offset() -> u32 {
+    0x98
+}
+
 fn default_scene_relative_scale_3d() -> u32 {
     0x134
 }
 
 fn default_box_extent() -> u32 {
     0x460
+}
+
+impl OffsetRegistry {
+    /// 校验缓存中的 PE 构建指纹是否与当前挂载的远端进程一致。
+    pub fn matches_fingerprint(&self, fp: PeBuildFingerprint) -> bool {
+        fp.is_valid() && self.pe_timestamp == fp.timestamp && self.pe_image_size == fp.image_size
+    }
+
+    /// 校验核心 UE4 偏移与 KovaaK's 关键业务类是否完整命中（防止游戏刚启动 Splash 阶段或大更新后把残缺偏移当作成功）。
+    pub fn validate_critical_offsets(&self) -> Result<(), Vec<&'static str>> {
+        let mut missing = Vec::new();
+
+        if self.uworld_owning_game_instance == 0 || self.uworld_game_state == 0 {
+            missing.push("World(OwningGameInstance/GameState)");
+        }
+        if self.pc_player_camera_manager == 0 || self.pc_acknowledged_pawn == 0 {
+            missing.push("PlayerController(PlayerCameraManager/AcknowledgedPawn)");
+        }
+        if self.pcm_camera_cache_private == 0 || self.pcm_pov_location == 0 {
+            missing.push("PlayerCameraManager(CameraCachePrivate/POV)");
+        }
+        if self.actor_root_component == 0 || self.scene_relative_location == 0 {
+            missing.push("Actor/SceneComponent(RootComponent/RelativeLocation)");
+        }
+
+        let has_prop = |classes: &[&str], prop: &str| -> bool {
+            classes.iter().any(|&cls| {
+                self.class_properties
+                    .get(cls)
+                    .and_then(|m| m.get(prop))
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+            })
+        };
+
+        if !has_prop(&["MetaCharacter", "FPSCharacter_C"], "Health")
+            || !has_prop(&["MetaCharacter", "FPSCharacter_C"], "mCharacterProfileNative")
+        {
+            missing.push("MetaCharacter/FPSCharacter_C(Health, mCharacterProfileNative)");
+        }
+        if !has_prop(&["MetaGameState", "KovGameState_C"], "Characters") {
+            missing.push("MetaGameState/KovGameState_C(Characters)");
+        }
+        if !has_prop(&["WeaponHandler", "BP_WeaponHandler_C"], "NativeWeapons") {
+            missing.push("WeaponHandler(NativeWeapons)");
+        }
+        if !has_prop(&["WeaponParentActor"], "ShotsFiredThisSession")
+            || !has_prop(&["WeaponParentActor"], "ShotsHitThisSession")
+        {
+            missing.push("WeaponParentActor(ShotsFiredThisSession, ShotsHitThisSession)");
+        }
+
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(missing)
+        }
+    }
+}
+
+/// 统一加载或实时重建 `OffsetRegistry`（主程序与 `dump-inspector` 共用，杜绝逻辑分叉）。
+///
+/// - 仅当磁盘缓存存在、PE 构建指纹匹配且关键类完整性校验通过时才复用缓存；
+/// - 否则执行实时反射，校验通过后自动覆写缓存（写盘失败仅返回非致命 warning，不阻塞采集）。
+pub fn load_or_rebuild_offset_registry(
+    proc: &ProcessHandle,
+    reflector: &mut Ue4Reflector,
+    cache_path: &Path,
+    force_rebuild: bool,
+) -> Result<(OffsetRegistry, bool, Option<String>), String> {
+    let live_fp = read_pe_fingerprint(proc).unwrap_or_default();
+
+    if !force_rebuild && cache_path.exists() {
+        if let Some(cached) = fs::read_to_string(cache_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<OffsetRegistry>(&s).ok())
+        {
+            if cached.matches_fingerprint(live_fp) && cached.validate_critical_offsets().is_ok() {
+                return Ok((cached, false, None));
+            }
+        }
+    }
+
+    let mut fresh = reflector.build_offset_registry(proc)?;
+    fresh.pe_timestamp = live_fp.timestamp;
+    fresh.pe_image_size = live_fp.image_size;
+
+    let write_warn = match serde_json::to_string_pretty(&fresh) {
+        Ok(json) => fs::write(cache_path, json).err().map(|e| {
+            format!(
+                "offsets_cache.json 写盘失败（{}），本次会话使用内存偏移继续运行",
+                e
+            )
+        }),
+        Err(e) => Some(format!("offsets_cache.json 序列化失败：{}", e)),
+    };
+
+    Ok((fresh, true, write_warn))
 }
 
 pub struct Ue4Reflector {
@@ -282,24 +396,27 @@ impl Ue4Reflector {
             .read_val(self.globals.guobject_objects_addr + 0x14)
             .unwrap_or(0);
 
-        if objects_ptr == 0 || num_elements <= 0 {
+        if objects_ptr == 0 || !(1..=16_777_216).contains(&num_elements) {
             return Err("GUObjectArray is empty or not yet initialized".to_string());
         }
 
-        // 标准 UE4.26 默认偏移兜底（将在下方被动态反射出的真实值覆盖）
+        // 标准 UE4.26 默认偏移兜底（将在下方被动态反射出的真实值覆盖；CameraCachePrivate 置 0 以强制要求真实反射命中）
         let mut reg = OffsetRegistry {
+            pe_timestamp: 0,
+            pe_image_size: 0,
             uworld_persistent_level: 0x30,
             uworld_owning_game_instance: 0x180,
             uworld_game_state: 0x120,
+            ulevel_actors_offset: default_ulevel_actors_offset(),
             game_instance_local_players: 0x38,
             local_player_player_controller: 0x30,
             pc_player_camera_manager: 0x2B8,
             pc_acknowledged_pawn: 0x2A0,
             pc_control_rotation: 0x288,
-            pcm_camera_cache_private: 0x1AE0,
-            pcm_pov_location: 0x1AE0 + 0x10,
-            pcm_pov_rotation: 0x1AE0 + 0x1C,
-            pcm_pov_fov: 0x1AE0 + 0x28,
+            pcm_camera_cache_private: 0,
+            pcm_pov_location: 0,
+            pcm_pov_rotation: 0,
+            pcm_pov_fov: 0,
             actor_root_component: 0x130,
             actor_custom_time_dilation: 0x98,
             scene_relative_location: 0x11C,
@@ -313,7 +430,7 @@ impl Ue4Reflector {
         };
 
         let num_chunks = ((num_elements as usize) + 65535) / 65536;
-        let mut chunk_ptrs = vec![0u64; num_chunks.min(64)];
+        let mut chunk_ptrs = vec![0u64; num_chunks.min(256)];
         let chunk_bytes = unsafe {
             std::slice::from_raw_parts_mut(
                 chunk_ptrs.as_mut_ptr() as *mut u8,
@@ -511,6 +628,85 @@ impl Ue4Reflector {
             reg.pcm_pov_fov = pov_base + fov_in_pov;
         }
 
+        if let Err(missing) = reg.validate_critical_offsets() {
+            return Err(format!(
+                "Incomplete UE4 reflection (missing: {})",
+                missing.join(", ")
+            ));
+        }
+
+        let live_fp = read_pe_fingerprint(proc).unwrap_or_default();
+        reg.pe_timestamp = live_fp.timestamp;
+        reg.pe_image_size = live_fp.image_size;
+
         Ok(reg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_complete_registry() -> OffsetRegistry {
+        let mut reg = OffsetRegistry {
+            pe_timestamp: 0x6700_1234,
+            pe_image_size: 0x0580_0000,
+            uworld_persistent_level: 0x30,
+            uworld_owning_game_instance: 0x180,
+            uworld_game_state: 0x120,
+            ulevel_actors_offset: 0x98,
+            pc_player_camera_manager: 0x2B8,
+            pc_acknowledged_pawn: 0x2A0,
+            pcm_camera_cache_private: 0x1AE0,
+            pcm_pov_location: 0x1AF0,
+            actor_root_component: 0x130,
+            scene_relative_location: 0x11C,
+            ..Default::default()
+        };
+        reg.class_properties.insert(
+            "FPSCharacter_C".to_string(),
+            HashMap::from([
+                ("Health".to_string(), 0xE58),
+                ("mCharacterProfileNative".to_string(), 0x610),
+            ]),
+        );
+        reg.class_properties.insert(
+            "KovGameState_C".to_string(),
+            HashMap::from([("Characters".to_string(), 0x2F0)]),
+        );
+        reg.class_properties.insert(
+            "BP_WeaponHandler_C".to_string(),
+            HashMap::from([("NativeWeapons".to_string(), 0x288)]),
+        );
+        reg.class_properties.insert(
+            "WeaponParentActor".to_string(),
+            HashMap::from([
+                ("ShotsFiredThisSession".to_string(), 0x290),
+                ("ShotsHitThisSession".to_string(), 0x288),
+            ]),
+        );
+        reg
+    }
+
+    #[test]
+    fn test_offset_registry_legacy_json_compat_and_validation() {
+        // 旧版缓存无 pe_timestamp / pe_image_size / ulevel_actors_offset，必须能反序列化且默认 ulevel_actors_offset = 0x98
+        let legacy_json = r#"{"uworld_persistent_level":48,"uworld_owning_game_instance":384,"uworld_game_state":288,"game_instance_local_players":56,"local_player_player_controller":48,"pc_player_camera_manager":696,"pc_acknowledged_pawn":672,"pc_control_rotation":648,"pcm_camera_cache_private":6880,"pcm_pov_location":6896,"pcm_pov_rotation":6908,"pcm_pov_fov":6920,"actor_root_component":304,"actor_custom_time_dilation":152,"scene_relative_location":284,"scene_component_velocity":320,"capsule_half_height":1120,"capsule_radius":1124,"sphere_radius":1120,"class_properties":{}}"#;
+        let legacy: OffsetRegistry = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.pe_timestamp, 0);
+        assert_eq!(legacy.pe_image_size, 0);
+        assert_eq!(legacy.ulevel_actors_offset, 0x98);
+        assert!(legacy.validate_critical_offsets().is_err());
+
+        let reg = sample_complete_registry();
+        assert!(reg.validate_critical_offsets().is_ok());
+        assert!(reg.matches_fingerprint(PeBuildFingerprint {
+            timestamp: 0x6700_1234,
+            image_size: 0x0580_0000,
+        }));
+        assert!(!reg.matches_fingerprint(PeBuildFingerprint {
+            timestamp: 0x6700_9999,
+            image_size: 0x0580_0000,
+        }));
     }
 }

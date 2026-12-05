@@ -2,10 +2,10 @@
 
 use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, QpcClock};
 use kovaaks_telemetry::collector::perf_watcher::{
-    detect_kovaaks_game_dir, format_epoch_ms_iso8601, insert_round_sorted, parse_iso8601_epoch_ms,
-    perf_end_epoch_ms, pick_frames_for_perf, prune_expired_rounds, select_round_index_for_perf,
-    span_shots, split_frames_at_reset, stash_matches_perf, CompletedRoundFrames, CounterDropGuard,
-    CounterDropOutcome, PerfWatcher,
+    detect_kovaaks_game_dir, format_epoch_ms_iso8601, game_dir_from_exe_path, insert_round_sorted,
+    is_valid_kovaaks_game_dir, parse_iso8601_epoch_ms, perf_end_epoch_ms, pick_frames_for_perf,
+    prune_expired_rounds, select_round_index_for_perf, span_shots, split_frames_at_reset,
+    stash_matches_perf, CompletedRoundFrames, CounterDropGuard, CounterDropOutcome, PerfWatcher,
 };
 use kovaaks_telemetry::collector::raw_input::{spawn_raw_input_thread, RawInputAccumulator};
 use kovaaks_telemetry::collector::sensitivity::{
@@ -16,12 +16,14 @@ use kovaaks_telemetry::gui::settings::{
     load_app_settings, resolve_effective_sensitivity_meta, sync_windows_autostart_monitor,
 };
 use kovaaks_telemetry::gui::{
-    launch_gui_with_options, AppSharedState, CollectorStatus, MonitorControl, SHOW_REQ_FOREGROUND,
-    SHOW_REQ_NO_ACTIVATE,
+    launch_gui_with_options, AppSharedState, CollectorDiagnostic, CollectorStatus, MonitorControl,
+    SHOW_REQ_FOREGROUND, SHOW_REQ_NO_ACTIVATE,
 };
-use kovaaks_telemetry::process::attach::ProcessHandle;
+use kovaaks_telemetry::process::attach::{AttachError, ProcessHandle};
 use kovaaks_telemetry::process::scanner::scan_ue4_globals;
-use kovaaks_telemetry::process::ue4_reflection::{OffsetRegistry, Ue4Reflector};
+use kovaaks_telemetry::process::ue4_reflection::{
+    load_or_rebuild_offset_registry, OffsetRegistry, Ue4Reflector,
+};
 use kovaaks_telemetry::replay_recorder::build_replay_json_with_target_duration;
 use kovaaks_telemetry::types::{OfficialPerfSummary, SensitivityMeta};
 use sha2::{Digest, Sha256};
@@ -1116,25 +1118,29 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
         .spawn(move || {
             let raw_acc = Arc::new(RawInputAccumulator::default());
             let _raw_thread = spawn_raw_input_thread(raw_acc.clone());
+            let auto_detected_game_dir = detect_kovaaks_game_dir();
             let custom_game_dir = shared_state
                 .lock()
                 .ok()
                 .map(|g| g.kovaaks_game_dir.clone())
                 .filter(|p| !p.as_os_str().is_empty());
-            let detected_game_dir = custom_game_dir.or_else(detect_kovaaks_game_dir);
+            let initial_game_dir = custom_game_dir
+                .filter(|p| is_valid_kovaaks_game_dir(p))
+                .or_else(|| auto_detected_game_dir.clone());
+            if let Ok(mut st) = shared_state.lock() {
+                st.resolved_game_dir = initial_game_dir.clone();
+            }
             // 监控目录由后台扫描线程独占持有，并通过 `scan_rx` 接收设置页热更新后的目标路径，
             // 否则用户在设置页改完游戏目录后必须重启软件才能扫到新的 `.perf`。
-            let mut watched_game_dir = detected_game_dir.clone();
+            let mut watched_game_dir = initial_game_dir;
             let mut perf_watcher = PerfWatcher::from_game_dir(watched_game_dir.as_deref());
             let (scan_tx, scan_rx) = std::sync::mpsc::sync_channel::<Option<PathBuf>>(1);
             let (round_tx, round_rx) = std::sync::mpsc::channel();
             thread::spawn(move || {
                 while let Ok(desired_dir) = scan_rx.recv() {
-                    if let Some(dir) = desired_dir {
-                        if watched_game_dir.as_ref() != Some(&dir) {
-                            watched_game_dir = Some(dir);
-                            perf_watcher = PerfWatcher::from_game_dir(watched_game_dir.as_deref());
-                        }
+                    if watched_game_dir != desired_dir {
+                        watched_game_dir = desired_dir;
+                        perf_watcher = PerfWatcher::from_game_dir(watched_game_dir.as_deref());
                     }
                     for round in perf_watcher.poll_new_rounds() {
                         if round_tx.send(round).is_err() {
@@ -1158,6 +1164,8 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     TIMER_ALL_ACCESS,
                 )
             };
+            // 同一游戏进程生命周期内最多触发 1 次看门狗强制重反射，防止更新后引发 60MB/96MB 反射风暴（R3/R17）
+            let mut force_rebuild_for_pid: Option<u32> = None;
 
             loop {
                 if let Ok(mut st) = shared_state.lock() {
@@ -1166,17 +1174,45 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     st.raw_input_hz = 0;
                 }
 
-                let proc = match ProcessHandle::attach() {
+                let proc = match ProcessHandle::attach_detailed() {
                     Ok(p) => p,
-                    Err(_) => {
+                    Err(AttachError::NotRunning) => {
+                        force_rebuild_for_pid = None;
+                        if let Ok(mut st) = shared_state.lock() {
+                            st.collector_diagnostic = None;
+                        }
+                        thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                    Err(AttachError::AccessDenied { pid }) => {
+                        if let Ok(mut st) = shared_state.lock() {
+                            st.collector_diagnostic =
+                                Some(CollectorDiagnostic::AttachAccessDenied { pid });
+                        }
+                        thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                    Err(AttachError::Other(msg)) => {
+                        if let Ok(mut st) = shared_state.lock() {
+                            st.collector_diagnostic = Some(CollectorDiagnostic::AttachFailed(msg));
+                        }
                         thread::sleep(Duration::from_secs(2));
                         continue;
                     }
                 };
 
+                let proc_game_dir = proc
+                    .executable_path()
+                    .as_deref()
+                    .and_then(game_dir_from_exe_path);
+
                 let globals = match scan_ue4_globals(&proc) {
                     Ok(g) => g,
-                    Err(_) => {
+                    Err(err) => {
+                        reconcile_log(&data_root, &format!("AOB 扫描失败：{}", err));
+                        if let Ok(mut st) = shared_state.lock() {
+                            st.collector_diagnostic = Some(CollectorDiagnostic::AobScanFailed(err));
+                        }
                         thread::sleep(Duration::from_secs(2));
                         continue;
                     }
@@ -1184,26 +1220,27 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
 
                 let mut reflector = Ue4Reflector::new(globals);
                 let cache_path = data_root.join("offsets_cache.json");
-                let reg: OffsetRegistry = if cache_path.exists() {
-                    fs::read_to_string(&cache_path)
-                        .ok()
-                        .and_then(|s| serde_json::from_str(&s).ok())
-                        .unwrap_or_else(|| {
-                            reflector.build_offset_registry(&proc).unwrap_or_default()
-                        })
-                } else {
-                    match reflector.build_offset_registry(&proc) {
-                        Ok(r) => {
-                            let _ = fs::write(
-                                &cache_path,
-                                serde_json::to_string_pretty(&r).unwrap_or_default(),
-                            );
-                            r
+                let force_rebuild = force_rebuild_for_pid == Some(proc.pid);
+                let reg: OffsetRegistry = match load_or_rebuild_offset_registry(
+                    &proc,
+                    &mut reflector,
+                    &cache_path,
+                    force_rebuild,
+                ) {
+                    Ok((r, _rebuilt, write_warn)) => {
+                        if let Some(warn) = write_warn {
+                            reconcile_log(&data_root, &warn);
                         }
-                        Err(_) => {
-                            thread::sleep(Duration::from_secs(2));
-                            continue;
+                        r
+                    }
+                    Err(err) => {
+                        reconcile_log(&data_root, &format!("UE4 反射未就绪：{}", err));
+                        if let Ok(mut st) = shared_state.lock() {
+                            st.collector_diagnostic =
+                                Some(CollectorDiagnostic::ReflectionFailed(err));
                         }
+                        thread::sleep(Duration::from_secs(2));
+                        continue;
                     }
                 };
 
@@ -1240,15 +1277,39 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                 // 挂载瞬间必须优先读取 `shared_state` 的最新路径，而不是启动快照 `detected_game_dir`：
                 // 否则用户在设置页改过游戏目录后，挂载后的首个 250ms 轮询前若已进入对局，
                 // `probe_live_ini_cm360` 会读到旧路径（或 `None`）漏掉本局灵敏度。
-                let mut active_game_dir = shared_state
+                let resolve_effective_dir = |custom_dir: Option<&PathBuf>| -> Option<PathBuf> {
+                    custom_dir
+                        .filter(|p| is_valid_kovaaks_game_dir(p))
+                        .cloned()
+                        .or_else(|| proc_game_dir.clone())
+                        .or_else(|| {
+                            auto_detected_game_dir
+                                .as_ref()
+                                .filter(|p| is_valid_kovaaks_game_dir(p))
+                                .cloned()
+                                .or_else(detect_kovaaks_game_dir)
+                        })
+                };
+                let initial_custom = shared_state
                     .lock()
                     .ok()
                     .map(|g| g.kovaaks_game_dir.clone())
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .or_else(|| detected_game_dir.clone());
+                    .filter(|p| !p.as_os_str().is_empty());
+                let mut active_game_dir = resolve_effective_dir(initial_custom.as_ref());
+                let _ = scan_tx.try_send(active_game_dir.clone());
+                if let Ok(mut st) = shared_state.lock() {
+                    st.resolved_game_dir = active_game_dir.clone();
+                    st.collector_diagnostic = if active_game_dir.is_none() {
+                        Some(CollectorDiagnostic::GameDirMissing)
+                    } else {
+                        None
+                    };
+                }
 
                 // 进程重新挂载：上一生命周期可能残留未消费的回合消息，先排空避免错配到新对局
                 while round_rx.try_recv().is_ok() {}
+
+                let mut consecutive_none_frames: u32 = 0;
 
                 while proc.is_alive() {
                     let now_ticks = sampler.clock.now_ticks();
@@ -1261,6 +1322,21 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     if let Some(frame) =
                         sampler.sample_single_frame(&proc, &mut reflector, &raw_acc, mono_ms)
                     {
+                        if consecutive_none_frames > 0 {
+                            consecutive_none_frames = 0;
+                            if let Ok(mut st) = shared_state.lock() {
+                                if matches!(
+                                    st.collector_diagnostic,
+                                    Some(CollectorDiagnostic::ReadStalled { .. })
+                                ) {
+                                    st.collector_diagnostic = if active_game_dir.is_none() {
+                                        Some(CollectorDiagnostic::GameDirMissing)
+                                    } else {
+                                        None
+                                    };
+                                }
+                            }
+                        }
                         sampled_frames += 1;
                         cur_bots_count = frame.active_bots_count;
                         cur_shots_fired = frame.shots_fired_total;
@@ -1345,9 +1421,10 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                     .ok()
                                     .and_then(|st| st.sensitivity_meta.as_ref().map(|s| s.dpi))
                                     .unwrap_or(800);
-                                challenge_start_cm360 =
-                                    probe_live_ini_cm360(active_game_dir.as_deref(), cur_dpi)
-                                        .map(|x| x.0);
+                                challenge_start_cm360 = active_game_dir
+                                    .as_deref()
+                                    .and_then(|dir| probe_live_ini_cm360(Some(dir), cur_dpi))
+                                    .map(|x| x.0);
                             }
                         }
 
@@ -1394,13 +1471,39 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                     .ok()
                                     .and_then(|st| st.sensitivity_meta.as_ref().map(|s| s.dpi))
                                     .unwrap_or(800);
-                                challenge_start_cm360 =
-                                    probe_live_ini_cm360(active_game_dir.as_deref(), cur_dpi)
-                                        .map(|x| x.0);
+                                challenge_start_cm360 = active_game_dir
+                                    .as_deref()
+                                    .and_then(|dir| probe_live_ini_cm360(Some(dir), cur_dpi))
+                                    .map(|x| x.0);
                             }
                             sampler.ring_buffer.push(frame);
                         } else {
                             challenge_start_ticks = None;
+                        }
+                    } else {
+                        // 仅在 UWorld 非空（非切图/启动过场）时累计断流计数，达到 ~3s 时触发看门狗重反射
+                        let uworld_ptr: u64 = proc.read_val(globals.gworld_addr).unwrap_or(0);
+                        if uworld_ptr != 0 {
+                            consecutive_none_frames = consecutive_none_frames.saturating_add(1);
+                            if consecutive_none_frames >= 1500 {
+                                if let Ok(mut st) = shared_state.lock() {
+                                    st.collector_diagnostic =
+                                        Some(CollectorDiagnostic::ReadStalled {
+                                            consecutive_failures: consecutive_none_frames,
+                                        });
+                                }
+                                if force_rebuild_for_pid != Some(proc.pid) {
+                                    force_rebuild_for_pid = Some(proc.pid);
+                                    reconcile_log(
+                                        &data_root,
+                                        &format!(
+                                            "采样断流看门狗触发：PID {} 连续 {} 次未读到有效帧，强制实时重建偏移缓存",
+                                            proc.pid, consecutive_none_frames
+                                        ),
+                                    );
+                                    break;
+                                }
+                            }
                         }
                     }
 
@@ -1442,14 +1545,30 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     if sampler.clock.ticks_to_ms(now_ticks - last_perf_poll_ticks) >= 250.0 {
                         last_perf_poll_ticks = now_ticks;
                         // 设置页修改游戏目录后即时下发，扫描线程据此重建 watcher
-                        let latest_dir = shared_state
+                        let custom_dir = shared_state
                             .lock()
                             .ok()
                             .map(|g| g.kovaaks_game_dir.clone())
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .or_else(|| detected_game_dir.clone());
+                            .filter(|p| !p.as_os_str().is_empty());
+                        let latest_dir = resolve_effective_dir(custom_dir.as_ref());
                         if let Some(dir) = &latest_dir {
                             active_game_dir = Some(dir.clone());
+                        } else {
+                            active_game_dir = None;
+                        }
+                        if let Ok(mut st) = shared_state.lock() {
+                            st.resolved_game_dir = latest_dir.clone();
+                            // R3：250ms 目录轮询仅维护 GameDirMissing 状态，绝不覆盖 ReadStalled / Attach / AOB / Reflection 诊断
+                            if matches!(
+                                st.collector_diagnostic,
+                                None | Some(CollectorDiagnostic::GameDirMissing)
+                            ) {
+                                st.collector_diagnostic = if latest_dir.is_none() {
+                                    Some(CollectorDiagnostic::GameDirMissing)
+                                } else {
+                                    None
+                                };
+                            }
                         }
                         let _ = scan_tx.try_send(latest_dir);
                     }
@@ -1744,11 +1863,8 @@ fn run_live_capture_and_export_test(data_root: &Path, seconds: f64) {
     let globals = scan_ue4_globals(&proc).expect("AOB scan failed");
     let mut reflector = Ue4Reflector::new(globals);
     let cache_path = data_root.join("offsets_cache.json");
-    let reg: OffsetRegistry = if cache_path.exists() {
-        serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap()
-    } else {
-        reflector.build_offset_registry(&proc).unwrap()
-    };
+    let (reg, _, _) = load_or_rebuild_offset_registry(&proc, &mut reflector, &cache_path, false)
+        .expect("Failed to load or build OffsetRegistry");
 
     let mut sampler = MemorySampler::new(globals, reg);
     let raw_acc = Arc::new(RawInputAccumulator::default());

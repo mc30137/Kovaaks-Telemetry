@@ -2,7 +2,12 @@ use crate::types::{OfficialPerfSummary, WorldFrameSnapshot};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static DETECTED_GAME_DIR_CACHE: OnceLock<Mutex<Option<(Instant, Option<PathBuf>)>>> =
+    OnceLock::new();
+const GAME_DIR_MISS_RETRY_TTL: Duration = Duration::from_secs(15);
 
 pub const DEFAULT_KOVAAK_PERF_DIR: &str =
     r"C:\Program Files (x86)\Steam\steamapps\common\FPSAimTrainer\FPSAimTrainer\performances";
@@ -34,65 +39,106 @@ pub fn parse_steam_library_folders(vdf_content: &str) -> Vec<PathBuf> {
     libs
 }
 
-fn check_fps_aim_trainer_dir(candidate: &Path) -> Option<PathBuf> {
-    if candidate.join("performances").is_dir() || candidate.join("stats").is_dir() {
-        return Some(candidate.to_path_buf());
-    }
-    let nested = candidate.join("FPSAimTrainer");
-    if nested.join("performances").is_dir() || nested.join("stats").is_dir() {
-        return Some(nested);
+/// 判断给定目录（或其 `FPSAimTrainer` 子目录）是否为有效的 KovaaK's 数据目录（含 `performances` 或 `stats`）。
+pub fn is_valid_kovaaks_game_dir(candidate: &Path) -> bool {
+    check_fps_aim_trainer_dir(candidate).is_some()
+}
+
+/// 从运行中的 `FPSAimTrainer-Win64-Shipping.exe` 完整路径向上反推包含 `performances` / `stats` 的游戏数据目录。
+///
+/// 典型路径：`...\FPSAimTrainer\FPSAimTrainer\Binaries\Win64\FPSAimTrainer-Win64-Shipping.exe`
+/// 向上逐级检查最多 4 层祖先目录，返回首个命中 `performances` 或 `stats` 的标准目录。
+pub fn game_dir_from_exe_path(exe_path: &Path) -> Option<PathBuf> {
+    let mut cur = exe_path.parent()?;
+    for _ in 0..4 {
+        if let Some(found) = check_fps_aim_trainer_dir(cur) {
+            return Some(found);
+        }
+        cur = cur.parent()?;
     }
     None
 }
 
-/// 自动探测本机 KovaaK's (`FPSAimTrainer`) 游戏子目录（无个人硬编码盘符依赖）。
-///
-/// 探测优先级：
-/// 1. 环境变量 `KOVAAKS_GAME_DIR`；
-/// 2. 遍历 Windows `C`..`Z` 盘符下的常见 Steam 安装目录，并解析 `steamapps/libraryfolders.vdf` 全部游戏库；
-/// 3. 均未命中时返回 `None`，由调用方回退至默认常量。
-pub fn detect_kovaaks_game_dir() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("KOVAAKS_GAME_DIR") {
-        let trimmed = env_path.trim();
-        if !trimmed.is_empty() {
-            if let Some(found) = check_fps_aim_trainer_dir(Path::new(trimmed)) {
-                return Some(found);
-            }
-        }
-    }
-
-    let mut steam_libs: Vec<PathBuf> = Vec::new();
-    for drv in 'C'..='Z' {
-        let root = PathBuf::from(format!("{}:\\", drv));
-        if !root.exists() {
+/// 解析 `reg.exe query` 输出中的 `REG_SZ` 字符串值，并将 Steam 常见的 `/` 斜杠规整为 `\`。
+pub fn parse_reg_query_sz_value(stdout: &str, value_name: &str) -> Option<String> {
+    let needle_name = value_name.to_ascii_lowercase();
+    for line in stdout.lines() {
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains(&needle_name) {
             continue;
         }
-        for sub in [
-            r"Program Files (x86)\Steam",
-            r"Program Files\Steam",
-            "Steam",
-            "STEAM",
-            r"Games\Steam",
-            "SteamLibrary",
-        ] {
-            let sr = root.join(sub);
-            if !sr.is_dir() {
-                continue;
-            }
-            if !steam_libs.contains(&sr) {
-                steam_libs.push(sr.clone());
-            }
-            let vdf = sr.join("steamapps").join("libraryfolders.vdf");
-            if let Ok(content) = fs::read_to_string(&vdf) {
-                for lib in parse_steam_library_folders(&content) {
-                    if !steam_libs.contains(&lib) {
-                        steam_libs.push(lib);
-                    }
-                }
+        if let Some(idx) = lower.find("reg_sz") {
+            let val = line[idx + "reg_sz".len()..].trim();
+            if !val.is_empty() {
+                return Some(val.replace('/', "\\"));
             }
         }
     }
+    None
+}
 
+#[cfg(windows)]
+fn query_steam_roots_from_registry() -> Vec<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let queries = [
+        (r"HKCU\Software\Valve\Steam", "SteamPath"),
+        (r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+    ];
+    let mut out = Vec::new();
+    for (key, val_name) in queries {
+        let Ok(res) = Command::new("reg.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["query", key, "/v", val_name])
+            .output()
+        else {
+            continue;
+        };
+        if !res.status.success() {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        if let Some(raw) = parse_reg_query_sz_value(&stdout, val_name) {
+            let p = PathBuf::from(raw);
+            if p.is_dir() && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn query_steam_roots_from_registry() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn is_fps_aim_trainer_data_root(dir: &Path) -> bool {
+    dir.join("performances").is_dir()
+        || dir.join("stats").is_dir()
+        || dir
+            .join("Binaries")
+            .join("Win64")
+            .join("FPSAimTrainer-Win64-Shipping.exe")
+            .is_file()
+        || (dir.join("Saved").is_dir() && dir.join("Content").is_dir())
+}
+
+fn check_fps_aim_trainer_dir(candidate: &Path) -> Option<PathBuf> {
+    let nested = candidate.join("FPSAimTrainer");
+    // 先检查嵌套的内层 FPSAimTrainer（Steam 顶层目录常为 steamapps/common/FPSAimTrainer）
+    if is_fps_aim_trainer_data_root(&nested) {
+        return Some(nested);
+    }
+    if is_fps_aim_trainer_data_root(candidate) {
+        return Some(candidate.to_path_buf());
+    }
+    None
+}
+
+fn search_kovaaks_in_steam_libs(steam_libs: &[PathBuf]) -> Option<PathBuf> {
     for lib in steam_libs {
         let c1 = lib
             .join("steamapps")
@@ -107,8 +153,90 @@ pub fn detect_kovaaks_game_dir() -> Option<PathBuf> {
             return Some(found);
         }
     }
-
     None
+}
+
+/// 自动探测本机 KovaaK's (`FPSAimTrainer`) 游戏子目录（无个人硬编码盘符依赖）。
+///
+/// 探测优先级：
+/// 1. 环境变量 `KOVAAKS_GAME_DIR`；
+/// 2. 进程级内存缓存（命中后校验有效即返回，未命中则缓存 15s 防 500Hz/UI 热路径重复扫描）；
+/// 3. Windows 注册表 Steam 安装根目录及 `libraryfolders.vdf`（命中即提前返回，不再遍历盘符）；
+/// 4. 注册表未命中时才遍历 Windows `C`..`Z` 盘符下的常见 Steam 安装目录。
+pub fn detect_kovaaks_game_dir() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("KOVAAKS_GAME_DIR") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            if let Some(found) = check_fps_aim_trainer_dir(Path::new(trimmed)) {
+                return Some(found);
+            }
+        }
+    }
+
+    let cache_mutex = DETECTED_GAME_DIR_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache_mutex.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if cached.as_deref().is_some_and(is_valid_kovaaks_game_dir) {
+                return cached.clone();
+            }
+            if cached.is_none() && ts.elapsed() < GAME_DIR_MISS_RETRY_TTL {
+                return None;
+            }
+        }
+    }
+
+    fn push_steam_root(steam_libs: &mut Vec<PathBuf>, sr: PathBuf) {
+        if !sr.is_dir() {
+            return;
+        }
+        if !steam_libs.contains(&sr) {
+            steam_libs.push(sr.clone());
+        }
+        let vdf = sr.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(content) = fs::read_to_string(&vdf) {
+            for lib in parse_steam_library_folders(&content) {
+                if !steam_libs.contains(&lib) {
+                    steam_libs.push(lib);
+                }
+            }
+        }
+    }
+
+    let mut steam_libs: Vec<PathBuf> = Vec::new();
+
+    // 优先读取 Windows 注册表记录的 Steam 安装根目录，命中即提前返回，免去 C..Z 盘符遍历
+    for reg_root in query_steam_roots_from_registry() {
+        push_steam_root(&mut steam_libs, reg_root);
+    }
+    if let Some(found) = search_kovaaks_in_steam_libs(&steam_libs) {
+        if let Ok(mut guard) = cache_mutex.lock() {
+            *guard = Some((Instant::now(), Some(found.clone())));
+        }
+        return Some(found);
+    }
+
+    for drv in 'C'..='Z' {
+        let root = PathBuf::from(format!("{}:\\", drv));
+        if !root.exists() {
+            continue;
+        }
+        for sub in [
+            r"Program Files (x86)\Steam",
+            r"Program Files\Steam",
+            "Steam",
+            "STEAM",
+            r"Games\Steam",
+            "SteamLibrary",
+        ] {
+            push_steam_root(&mut steam_libs, root.join(sub));
+        }
+    }
+
+    let result = search_kovaaks_in_steam_libs(&steam_libs);
+    if let Ok(mut guard) = cache_mutex.lock() {
+        *guard = Some((Instant::now(), result.clone()));
+    }
+    result
 }
 
 /// Stats.csv 可能比同局 `.perf` 早约 1ms 落盘（见 AGENTS.md 瓶颈 1）。
@@ -1698,5 +1826,46 @@ Kill #,Timestamp,Target,Weapon,Distance,Fight Time
                 PathBuf::from(r"E:\Games\SteamLibrary"),
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_reg_query_sz_value_normalizes_steam_path() {
+        let stdout = "\r\nHKEY_CURRENT_USER\\Software\\Valve\\Steam\r\n    SteamPath    REG_SZ    d:/soft/My Steam\r\n";
+        assert_eq!(
+            parse_reg_query_sz_value(stdout, "SteamPath").as_deref(),
+            Some(r"d:\soft\My Steam")
+        );
+        assert_eq!(parse_reg_query_sz_value(stdout, "MissingKey"), None);
+    }
+
+    #[test]
+    fn test_game_dir_from_exe_path_locates_parent_with_perf_dir() {
+        let root = temp_dir("exe-path-backtrack");
+        let game_dir = root.join("FPSAimTrainer").join("FPSAimTrainer");
+        let perf_dir = game_dir.join("performances");
+        let exe_dir = game_dir.join("Binaries").join("Win64");
+        fs::create_dir_all(&perf_dir).unwrap();
+        fs::create_dir_all(&exe_dir).unwrap();
+        let exe_path = exe_dir.join("FPSAimTrainer-Win64-Shipping.exe");
+        fs::write(&exe_path, b"").unwrap();
+
+        assert_eq!(game_dir_from_exe_path(&exe_path), Some(game_dir));
+    }
+
+    #[test]
+    fn test_fresh_install_dir_without_perf_or_stats_is_recognized() {
+        let root = temp_dir("fresh-install");
+        let outer = root.join("FPSAimTrainer");
+        let inner = outer.join("FPSAimTrainer");
+        let bin_dir = inner.join("Binaries").join("Win64");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let exe_path = bin_dir.join("FPSAimTrainer-Win64-Shipping.exe");
+        fs::write(&exe_path, b"").unwrap();
+
+        // 即使还没有 stats/performances 文件夹，选外层或内层目录都应归一识别为内层 FPSAimTrainer
+        assert!(is_valid_kovaaks_game_dir(&outer));
+        assert!(is_valid_kovaaks_game_dir(&inner));
+        assert_eq!(check_fps_aim_trainer_dir(&outer), Some(inner.clone()));
+        assert_eq!(game_dir_from_exe_path(&exe_path), Some(inner));
     }
 }

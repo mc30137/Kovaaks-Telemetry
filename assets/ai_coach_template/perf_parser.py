@@ -36,22 +36,118 @@ def _parse_steam_library_paths(vdf_path: str) -> List[str]:
     return paths
 
 
+def _read_settings_kovaaks_game_dir() -> str:
+    """Read persisted `kovaaks_game_dir` from `telemetry_settings.json` near the workspace."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(os.path.dirname(here), "telemetry_settings.json"),
+        os.path.join(os.path.dirname(os.path.dirname(here)), "telemetry_settings.json"),
+    ]
+    for cfg_path in candidates:
+        if not os.path.isfile(cfg_path):
+            continue
+        try:
+            with open(cfg_path, encoding="utf-8", errors="ignore") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                val = str(data.get("kovaaks_game_dir") or "").strip()
+                if val:
+                    return val
+        except (OSError, ValueError):
+            continue
+    return ""
+
+
+def _query_steam_roots_winreg() -> List[str]:
+    """Query Windows registry via stdlib `winreg` for custom Steam installation paths."""
+    roots: List[str] = []
+    if os.name != "nt":
+        return roots
+    try:
+        import winreg
+    except ImportError:
+        return roots
+
+    queries = (
+        (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+    )
+    for hive, subkey, value_name in queries:
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                val, _ = winreg.QueryValueEx(key, value_name)
+                raw = str(val).strip().replace("/", "\\")
+                if raw and os.path.isdir(raw) and raw not in roots:
+                    roots.append(raw)
+        except OSError:
+            continue
+    return roots
+
+
+def _resolve_kovaaks_from_roots(
+    cand_game_roots: List[str],
+    steam_libs: List[str],
+) -> Optional[Tuple[str, str, str, str]]:
+    for root in cand_game_roots:
+        stats_p = os.path.join(root, "stats")
+        perf_p = os.path.join(root, "performances")
+        if os.path.isdir(stats_p) or os.path.isdir(perf_p):
+            local_sce = os.path.join(root, "Saved", "SaveGames", "Scenarios")
+            steamapps_dir = os.path.dirname(os.path.dirname(os.path.dirname(root)))
+            workshop_sce = os.path.join(steamapps_dir, "workshop", "content", "824270")
+            if not os.path.isdir(workshop_sce):
+                for lib in steam_libs:
+                    w = os.path.join(lib, "steamapps", "workshop", "content", "824270")
+                    if os.path.isdir(w):
+                        workshop_sce = w
+                        break
+            return stats_p, perf_p, local_sce, workshop_sce
+    return None
+
+
 def detect_kovaaks_paths() -> Tuple[str, str, str, str]:
     """Auto-detect KovaaK's (stats, performances, local scenarios, workshop scenarios).
 
     Priority:
       1. Environment variable KOVAAKS_GAME_DIR (supports either FPSAimTrainer root
          or its nested FPSAimTrainer subfolder)
-      2. Steam roots across Windows drive letters + steamapps/libraryfolders.vdf
-      3. Standard Steam default path under C:\\Program Files (x86)\\Steam
+      2. Persisted `kovaaks_game_dir` in `telemetry_settings.json`
+      3. Windows registry Steam paths (`winreg`) + steamapps/libraryfolders.vdf (early return)
+      4. Steam roots across Windows drive letters + steamapps/libraryfolders.vdf
+      5. Standard Steam default path under C:\\Program Files (x86)\\Steam
     """
-    env_dir = (os.environ.get("KOVAAKS_GAME_DIR") or "").strip()
     cand_game_roots: List[str] = []
-    if env_dir:
-        cand_game_roots.append(env_dir)
-        cand_game_roots.append(os.path.join(env_dir, "FPSAimTrainer"))
+    for explicit in (
+        (os.environ.get("KOVAAKS_GAME_DIR") or "").strip(),
+        _read_settings_kovaaks_game_dir(),
+    ):
+        if explicit:
+            cand_game_roots.append(explicit)
+            cand_game_roots.append(os.path.join(explicit, "FPSAimTrainer"))
 
-    steam_roots: List[str] = []
+    steam_libs: List[str] = []
+
+    def _add_steam_root(sr: str) -> None:
+        if not os.path.isdir(sr):
+            return
+        if sr not in steam_libs:
+            steam_libs.append(sr)
+        vdf = os.path.join(sr, "steamapps", "libraryfolders.vdf")
+        if os.path.isfile(vdf):
+            for lib in _parse_steam_library_paths(vdf):
+                if lib not in steam_libs:
+                    steam_libs.append(lib)
+
+    for reg_root in _query_steam_roots_winreg():
+        _add_steam_root(reg_root)
+    for lib in steam_libs:
+        cand_game_roots.append(os.path.join(lib, "steamapps", "common", "FPSAimTrainer", "FPSAimTrainer"))
+        cand_game_roots.append(os.path.join(lib, "common", "FPSAimTrainer", "FPSAimTrainer"))
+
+    hit = _resolve_kovaaks_from_roots(cand_game_roots, steam_libs)
+    if hit is not None:
+        return hit
+
     for drv in "CDEFGHIJKLMNOPQRSTUVWXYZ":
         if not os.path.exists(f"{drv}:\\"):
             continue
@@ -63,39 +159,16 @@ def detect_kovaaks_paths() -> Tuple[str, str, str, str]:
             r"Games\Steam",
             "SteamLibrary",
         ):
-            p = os.path.join(f"{drv}:\\", sub)
-            if os.path.isdir(p) and p not in steam_roots:
-                steam_roots.append(p)
+            _add_steam_root(os.path.join(f"{drv}:\\", sub))
 
-    steam_libs: List[str] = []
-    for sr in steam_roots:
-        if sr not in steam_libs:
-            steam_libs.append(sr)
-        vdf = os.path.join(sr, "steamapps", "libraryfolders.vdf")
-        if os.path.isfile(vdf):
-            for lib in _parse_steam_library_paths(vdf):
-                if lib not in steam_libs:
-                    steam_libs.append(lib)
-
+    drive_cands: List[str] = []
     for lib in steam_libs:
-        cand_game_roots.append(os.path.join(lib, "steamapps", "common", "FPSAimTrainer", "FPSAimTrainer"))
-        cand_game_roots.append(os.path.join(lib, "common", "FPSAimTrainer", "FPSAimTrainer"))
+        drive_cands.append(os.path.join(lib, "steamapps", "common", "FPSAimTrainer", "FPSAimTrainer"))
+        drive_cands.append(os.path.join(lib, "common", "FPSAimTrainer", "FPSAimTrainer"))
 
-    for root in cand_game_roots:
-        stats_p = os.path.join(root, "stats")
-        perf_p = os.path.join(root, "performances")
-        if os.path.isdir(stats_p) or os.path.isdir(perf_p):
-            local_sce = os.path.join(root, "Saved", "SaveGames", "Scenarios")
-            # Derive Workshop 824270 dir from <steamapps>/common/FPSAimTrainer/FPSAimTrainer
-            steamapps_dir = os.path.dirname(os.path.dirname(os.path.dirname(root)))
-            workshop_sce = os.path.join(steamapps_dir, "workshop", "content", "824270")
-            if not os.path.isdir(workshop_sce):
-                for lib in steam_libs:
-                    w = os.path.join(lib, "steamapps", "workshop", "content", "824270")
-                    if os.path.isdir(w):
-                        workshop_sce = w
-                        break
-            return stats_p, perf_p, local_sce, workshop_sce
+    hit = _resolve_kovaaks_from_roots(drive_cands, steam_libs)
+    if hit is not None:
+        return hit
 
     fallback = r"C:\Program Files (x86)\Steam\steamapps\common\FPSAimTrainer\FPSAimTrainer"
     return (

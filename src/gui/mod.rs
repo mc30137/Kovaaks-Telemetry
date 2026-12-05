@@ -34,8 +34,8 @@ use std::sync::{Arc, Mutex};
 pub use app::{
     format_epoch_ms_short_utc, is_backfill_coordinate_system, is_synthetic_scenario_hash,
     is_valid_3d_coordinate_system, parse_timestamp_utc_to_epoch_ms, AppSharedState,
-    CollectorStatus, KovaaksCoachApp, MonitorControl, TelemetryTab, SHOW_REQ_FOREGROUND,
-    SHOW_REQ_NONE, SHOW_REQ_NO_ACTIVATE,
+    CollectorDiagnostic, CollectorStatus, KovaaksCoachApp, MonitorControl, TelemetryTab,
+    SHOW_REQ_FOREGROUND, SHOW_REQ_NONE, SHOW_REQ_NO_ACTIVATE,
 };
 
 /// 从编译期内嵌的 `assets/app_icon.ico` 中零依赖提取 64×64 32-bit BGRA DIB 帧并转为 RGBA，

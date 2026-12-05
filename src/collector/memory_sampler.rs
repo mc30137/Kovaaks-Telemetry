@@ -950,43 +950,34 @@ impl MemorySampler {
     ///
     /// 武器句柄未挂载或读取失败时返回 `None`，由调用方回退为零值。
     fn read_weapon_counters(&self, proc: &ProcessHandle) -> Option<(u32, u32, f32)> {
-        if self.cached_player.weapon_actor == 0 {
+        let weap = self.cached_player.weapon_actor;
+        if weap == 0 {
             return None;
         }
-        let base_off = self
-            .weap_shots_hit_session_off
-            .min(self.weap_shots_fired_session_off);
-        let mut wbuf = [0u8; 36];
-        if !proc.read_bytes(
-            self.cached_player.weapon_actor + base_off as u64,
-            &mut wbuf,
-        ) {
-            return None;
+        let hit_off = self.weap_shots_hit_session_off;
+        let fired_off = self.weap_shots_fired_session_off;
+        let dmg_off = self.weap_damage_session_off;
+        let base_off = hit_off.min(fired_off).min(dmg_off);
+        let max_off = hit_off.max(fired_off).max(dmg_off).saturating_add(4);
+        let span = (max_off - base_off) as usize;
+
+        let mut wbuf = [0u8; 64];
+        if span <= wbuf.len() && proc.read_bytes(weap + base_off as u64, &mut wbuf[..span]) {
+            let hit_idx = (hit_off - base_off) as usize;
+            let fired_idx = (fired_off - base_off) as usize;
+            let dmg_idx = (dmg_off - base_off) as usize;
+            let shots_hit_total =
+                i32::from_le_bytes(wbuf[hit_idx..hit_idx + 4].try_into().ok()?).max(0) as u32;
+            let shots_fired_total =
+                i32::from_le_bytes(wbuf[fired_idx..fired_idx + 4].try_into().ok()?).max(0) as u32;
+            let damage_total = f32::from_le_bytes(wbuf[dmg_idx..dmg_idx + 4].try_into().ok()?);
+            return Some((shots_fired_total, shots_hit_total, damage_total));
         }
-        let hit_idx = (self.weap_shots_hit_session_off - base_off) as usize;
-        let fired_idx = (self.weap_shots_fired_session_off - base_off) as usize;
-        let dmg_idx = (self.weap_damage_session_off - base_off) as usize;
-        let shots_hit_total = i32::from_le_bytes(
-            wbuf[hit_idx..hit_idx + 4]
-                .try_into()
-                .expect("命中计数器切片长度恒为 4"),
-        )
-        .max(0) as u32;
-        let shots_fired_total = i32::from_le_bytes(
-            wbuf[fired_idx..fired_idx + 4]
-                .try_into()
-                .expect("开火计数器切片长度恒为 4"),
-        )
-        .max(0) as u32;
-        let damage_total = if dmg_idx + 4 <= wbuf.len() {
-            f32::from_le_bytes(
-                wbuf[dmg_idx..dmg_idx + 4]
-                    .try_into()
-                    .expect("伤害计数器切片长度恒为 4"),
-            )
-        } else {
-            0.0
-        };
+
+        // 若三字段跨度超过 64 字节，安全回退为三次独立读取，绝不越界 Panic
+        let shots_hit_total = proc.read_val::<i32>(weap + hit_off as u64)?.max(0) as u32;
+        let shots_fired_total = proc.read_val::<i32>(weap + fired_off as u64)?.max(0) as u32;
+        let damage_total = proc.read_val::<f32>(weap + dmg_off as u64).unwrap_or(0.0);
         Some((shots_fired_total, shots_hit_total, damage_total))
     }
 
@@ -1088,8 +1079,13 @@ impl MemorySampler {
                 .read_val(uworld + self.registry.uworld_persistent_level as u64)
                 .unwrap_or(0);
             if level != 0 {
-                let actors_data: u64 = proc.read_val(level + 0x98).unwrap_or(0);
-                let actors_count: i32 = proc.read_val(level + 0xA0).unwrap_or(0);
+                let actors_off = if self.registry.ulevel_actors_offset > 0 {
+                    self.registry.ulevel_actors_offset as u64
+                } else {
+                    0x98
+                };
+                let actors_data: u64 = proc.read_val(level + actors_off).unwrap_or(0);
+                let actors_count: i32 = proc.read_val(level + actors_off + 8).unwrap_or(0);
                 if actors_data != 0 && (1..=10000).contains(&actors_count) {
                     let count = (actors_count as usize).min(4096);
                     let mut ptrs = vec![0u64; count];
@@ -1114,7 +1110,8 @@ impl MemorySampler {
                                 if candidate_actors.len() >= MAX_TRACKED_BOTS {
                                     break;
                                 }
-                            } else {
+                            } else if !cls.is_empty() && !cls.starts_with("FName_") {
+                                // R10：仅当 FName 确切解析成功且非靶标类时才写入负缓存，防止瞬时未就绪把真 Bot 永久拉黑
                                 self.non_bot_actors_cache.insert(act);
                             }
                         }
