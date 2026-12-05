@@ -310,6 +310,33 @@ pub struct AppSettings {
     /// 「自定义配色」模式下的图表辅助色 `[R, G, B]`（仅在 `accent_preset == Custom` 时生效）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_secondary_rgb: Option<[u8; 3]>,
+    /// 是否已完成或跳过初次上手引导（`#[serde(default)]` 兼容旧配置）
+    #[serde(default)]
+    pub onboarding_completed: bool,
+}
+
+/// 判断启动时是否应自动弹出「初次上手引导」向导（纯函数，便于单测）。
+///
+/// 规则：
+/// - 若已标记 `onboarding_completed == true`，绝不再自动打扰；
+/// - 若配置文件尚不存在且本地尚无任何历史对局（全新用户），自动弹出；
+/// - 若配置文件已存在但既未选定保存目录也未设置 DPI，且无历史对局，自动弹出；
+/// - 其余情况（已有历史对局或已完成过关键配置的老用户升级），不自动弹窗，可随时在设置页手动唤起。
+pub fn should_auto_open_onboarding(
+    settings: &AppSettings,
+    settings_file_existed: bool,
+    existing_sessions_count: usize,
+) -> bool {
+    if settings.onboarding_completed {
+        return false;
+    }
+    if !settings_file_existed && existing_sessions_count == 0 {
+        return true;
+    }
+    settings_file_existed
+        && settings.data_save_dir.trim().is_empty()
+        && settings.mouse_dpi == 0
+        && existing_sessions_count == 0
 }
 
 /// 归一化鼠标垫基底类型：`"soft"`（软垫）/ `"hard"`（硬垫）/ `""`（未选择）
@@ -531,6 +558,18 @@ pub fn build_steam_launch_option(exe_path: &Path) -> String {
 const AUTOSTART_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTOSTART_VALUE_NAME: &str = "KovaaksTelemetryCoach";
 
+/// 生成写入 Windows 开机自启注册表的 `--monitor` 后台监听命令行（参照 RefleK's 方案：
+/// 登录后无窗口/零 GPU 占用常驻系统托盘，检测到 KovaaK's 启动时自动弹出主界面）。
+pub fn build_autostart_monitor_command(exe_path: &Path) -> String {
+    format!("\"{}\" --monitor", exe_path.display())
+}
+
+/// 纯逻辑：校验 `reg query` 输出是否指向当前可执行文件。
+pub fn autostart_registry_matches_exe(reg_stdout: &str, exe_path: &Path) -> bool {
+    let expected_exe = exe_path.to_string_lossy().to_ascii_lowercase();
+    reg_stdout.to_ascii_lowercase().contains(&expected_exe)
+}
+
 /// 查询当前用户登录开机自启注册表项是否指向当前可执行文件（通过 `reg.exe` 执行，不引入额外链接库）。
 #[cfg(windows)]
 pub fn query_windows_autostart_enabled(exe_path: &Path) -> bool {
@@ -545,8 +584,7 @@ pub fn query_windows_autostart_enabled(exe_path: &Path) -> bool {
         return false;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let expected_exe = exe_path.to_string_lossy().to_ascii_lowercase();
-    stdout.to_ascii_lowercase().contains(&expected_exe)
+    autostart_registry_matches_exe(&stdout, exe_path)
 }
 
 #[cfg(not(windows))]
@@ -554,14 +592,21 @@ pub fn query_windows_autostart_enabled(_exe_path: &Path) -> bool {
     false
 }
 
-/// 开启或关闭 Windows 开机自启（静默最小化 `--minimized` 启动；纯可选项）。
+/// 启动时自动对账 Windows 注册表自启项：
+/// - `enabled == true`：将 HKCU Run 键同步更新为当前 `exe_path --monitor`（自动修复搬移目录/升级后的旧路径或旧 `--minimized` 参数）；
+/// - `enabled == false`：若存在残留键值则清理，避免退出设置后仍悄悄自启。
+pub fn sync_windows_autostart_monitor(exe_path: &Path, enabled: bool) -> Result<(), String> {
+    set_windows_autostart(exe_path, enabled)
+}
+
+/// 开启或关闭 Windows 开机自启（使用 `--monitor` 零 GPU 托盘待机，检测到 KovaaK's 启动即自动唤起）。
 #[cfg(windows)]
 pub fn set_windows_autostart(exe_path: &Path, enabled: bool) -> Result<(), String> {
     if enabled {
-        let cmd_val = format!("\"{}\" --minimized", exe_path.display());
+        let cmd_val = build_autostart_monitor_command(exe_path);
         if cmd_val.len() > 260 {
             return Err(
-                "可执行文件路径过长（超过 260 字符），请将软件放到更短路径后再启用开机自启。"
+                "可执行文件路径过长（超过 260 字符），请将软件放到更短路径后再启用跟随 KovaaK's 自动启动。"
                     .to_string(),
             );
         }
@@ -1447,5 +1492,40 @@ mod tests {
             let parsed: AccentPreset = serde_json::from_str(raw).expect("旧配置 key 应可反序列化");
             assert_eq!(parsed, expected);
         }
+    }
+
+    #[test]
+    fn test_should_auto_open_onboarding_rules() {
+        let mut s = AppSettings::default();
+        // 全新安装（无配置文件且无历史对局）应自动弹出引导
+        assert!(should_auto_open_onboarding(&s, false, 0));
+        // 老用户已有历史对局，即使无配置文件也不强行弹出
+        assert!(!should_auto_open_onboarding(&s, false, 3));
+        // 配置文件存在但既未选保存目录也未填 DPI 且无历史对局 -> 弹出
+        assert!(should_auto_open_onboarding(&s, true, 0));
+        // 已有保存目录或 DPI 则不自动打扰
+        s.mouse_dpi = 800;
+        assert!(!should_auto_open_onboarding(&s, true, 0));
+        // 明确标记已完成后永不自动弹出
+        s.mouse_dpi = 0;
+        s.onboarding_completed = true;
+        assert!(!should_auto_open_onboarding(&s, false, 0));
+        assert!(!should_auto_open_onboarding(&s, true, 0));
+    }
+
+    #[test]
+    fn test_build_autostart_monitor_command_and_legacy_serde() {
+        let exe = PathBuf::from(r"C:\Games\KovaaksTelemetry\kovaaks-telemetry.exe");
+        assert_eq!(
+            build_autostart_monitor_command(&exe),
+            r#""C:\Games\KovaaksTelemetry\kovaaks-telemetry.exe" --monitor"#
+        );
+        let reg_out = r#"    KovaaksTelemetryCoach    REG_SZ    "c:\games\kovaakstelemetry\kovaaks-telemetry.exe" --monitor"#;
+        assert!(autostart_registry_matches_exe(reg_out, &exe));
+
+        // 缺少 onboarding_completed 的旧配置文件必须可反序列化并默认为 false
+        let legacy: AppSettings = serde_json::from_str(r#"{"mouse_dpi":1600}"#).unwrap();
+        assert_eq!(legacy.mouse_dpi, 1600);
+        assert!(!legacy.onboarding_completed);
     }
 }

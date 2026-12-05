@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use crate::collector::sensitivity::{
     DetectedKovaaksSens, SensScale,
 };
 use crate::gui::coach_export::{CoachExportModal, CoachOverlayAction};
+use crate::gui::onboarding::{render_onboarding_modal, OnboardingAction, OnboardingState};
 use crate::gui::data::{
     collect_available_dates, collect_available_scenarios_by_recency, filter_same_scenario_entries,
     format_timestamp_short, has_shot_events, has_smoothness_metrics, is_beam_batched_session,
@@ -48,9 +50,9 @@ use crate::gui::settings::{
     query_windows_autostart_enabled, query_windows_start_menu_pinned, resolve_data_save_dir,
     resolve_effective_sensitivity_meta, save_app_settings, scaffold_ai_coach_workspace,
     sessions_dir_for_save_dir, set_windows_autostart, set_windows_start_menu_shortcut,
-    spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach,
+    should_auto_open_onboarding, spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach,
     windows_start_menu_programs_dir, windows_start_menu_shortcut_path, AccentPreset, AppSettings,
-    AppUiMode, GRIP_PRESETS,
+    AppUiMode, GRIP_PRESETS, SETTINGS_FILE_NAME,
 };
 use crate::gui::tabs::{
     ActiveTabId, HeatmapTab, MechanicsFatigueTab, Polar8WayTab, ProgressionTab, ReactionFittsTab,
@@ -92,6 +94,24 @@ pub enum CollectorStatus {
     Exporting,
 }
 
+/// 无待处理窗口显示请求
+pub const SHOW_REQ_NONE: u8 = 0;
+/// 仅显示窗口但不抢占前台焦点（用于跟随 KovaaK's 自动启动时避免打断游戏）
+pub const SHOW_REQ_NO_ACTIVATE: u8 = 1;
+/// 显示并前置激活窗口（用于用户点击托盘图标或双击主程序唤醒）
+pub const SHOW_REQ_FOREGROUND: u8 = 2;
+
+/// 跨线程无锁托盘/进程监控控制通道（连接托盘线程、KovaaK's 进程监控线程与 GUI 主循环）。
+#[derive(Debug, Default)]
+pub struct MonitorControl {
+    /// 是否启用「跟随 KovaaK's 启动（后台托盘常驻监听）」模式
+    pub follow_kovaaks_enabled: AtomicBool,
+    /// 待处理的窗口唤醒请求：`SHOW_REQ_NONE` / `SHOW_REQ_NO_ACTIVATE` / `SHOW_REQ_FOREGROUND`
+    pub show_window_request: AtomicU8,
+    /// 用户通过托盘右键「完全退出」或设置页按钮请求彻底退出程序
+    pub quit_requested: AtomicBool,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppSharedState {
     pub status: CollectorStatus,
@@ -107,6 +127,8 @@ pub struct AppSharedState {
     pub kovaaks_game_dir: PathBuf,
     /// 当前生效的纯客观物理灵敏度元数据（随设置更新并注入新采集的 `session_meta.sensitivity`）
     pub sensitivity_meta: Option<SensitivityMeta>,
+    /// 后台托盘与 KovaaK's 进程监控无锁控制句柄
+    pub monitor: Arc<MonitorControl>,
 }
 
 impl Default for AppSharedState {
@@ -121,6 +143,7 @@ impl Default for AppSharedState {
             active_sessions_dir: PathBuf::new(),
             kovaaks_game_dir: PathBuf::new(),
             sensitivity_meta: None,
+            monitor: Arc::new(MonitorControl::default()),
         }
     }
 }
@@ -194,6 +217,13 @@ enum SettingsSection {
 
 type FolderPickerSlot = Arc<Mutex<Option<Result<Option<PathBuf>, String>>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderPickerTarget {
+    SettingsSaveDir,
+    OnboardingSaveDir,
+    OnboardingGameDir,
+}
+
 pub struct KovaaksCoachApp {
     shared_state: Arc<Mutex<AppSharedState>>,
     data_root: PathBuf,
@@ -228,7 +258,12 @@ pub struct KovaaksCoachApp {
     updater: AppUpdater,
     folder_picker_result: FolderPickerSlot,
     folder_picker_busy: bool,
+    folder_picker_target: FolderPickerTarget,
     settings_feedback: Option<(bool, String)>,
+    onboarding: OnboardingState,
+    hidden_in_tray: bool,
+    force_quit: bool,
+    monitor: Arc<MonitorControl>,
 
     /// 全局界面语言（默认中文）
     lang: UiLang,
@@ -446,6 +481,7 @@ impl KovaaksCoachApp {
 
         let (data_root, fallback_save_dir) =
             infer_data_root_and_save_dir(&shared_state, &sessions_dir);
+        let settings_existed = data_root.join(SETTINGS_FILE_NAME).is_file();
         let mut settings = load_app_settings(&data_root);
         // 安装用户选择的配色预设到无锁动态主题色，并按新强调色刷新 egui::Visuals
         apply_accent_preset(&settings);
@@ -549,6 +585,13 @@ impl KovaaksCoachApp {
             .map(|exe| query_windows_autostart_enabled(&exe))
             .unwrap_or(settings.auto_start_with_windows);
         let start_menu_pinned = query_windows_start_menu_pinned();
+        let monitor = shared_state
+            .lock()
+            .map(|g| g.monitor.clone())
+            .unwrap_or_default();
+        monitor
+            .follow_kovaaks_enabled
+            .store(auto_start_enabled, Ordering::Release);
 
         if let Ok(mut guard) = shared_state.lock() {
             if guard.kovaaks_game_dir.as_os_str().is_empty()
@@ -602,7 +645,12 @@ impl KovaaksCoachApp {
             updater: AppUpdater::default(),
             folder_picker_result: Arc::new(Mutex::new(None)),
             folder_picker_busy: false,
+            folder_picker_target: FolderPickerTarget::SettingsSaveDir,
             settings_feedback: None,
+            onboarding: OnboardingState::default(),
+            hidden_in_tray: false,
+            force_quit: false,
+            monitor,
             lang,
             ui_mode: initial_ui_mode,
             time_scope: ScenarioTimeScope::CurrentRun,
@@ -643,7 +691,87 @@ impl KovaaksCoachApp {
         if let Some(first_path) = app.sessions.first().map(|s| s.path.clone()) {
             app.load_session(&first_path);
         }
+        if should_auto_open_onboarding(&app.settings, settings_existed, app.sessions.len()) {
+            app.open_onboarding_guide(true);
+        } else if !app.settings.onboarding_completed {
+            app.settings.onboarding_completed = true;
+            if settings_existed {
+                let _ = save_app_settings(&app.data_root, &app.settings);
+            }
+        }
         app
+    }
+
+    fn open_onboarding_guide(&mut self, first_run_default_follow: bool) {
+        self.onboarding = OnboardingState {
+            open: true,
+            step: 0,
+            lang: self.lang,
+            ui_mode: self.ui_mode,
+            save_dir_input: self.settings.data_save_dir.clone(),
+            game_dir_input: self.kovaaks_game_input.clone(),
+            dpi_input: if self.settings.mouse_dpi > 0 {
+                self.settings.mouse_dpi.to_string()
+            } else {
+                "800".to_string()
+            },
+            grip_style: if self.grip_style_input.trim().is_empty() {
+                "relaxed_claw".to_string()
+            } else {
+                self.grip_style_input.clone()
+            },
+            follow_kovaaks: if first_run_default_follow {
+                true
+            } else {
+                self.auto_start_enabled
+            },
+            pin_start_menu_done: self.start_menu_pinned,
+            feedback: None,
+        };
+    }
+
+    fn complete_onboarding(&mut self, apply_draft: bool) {
+        if apply_draft {
+            self.lang = self.onboarding.lang;
+            self.persist_lang_setting();
+            self.ui_mode = self.onboarding.ui_mode;
+            self.persist_ui_mode_setting();
+
+            let save_trimmed = self.onboarding.save_dir_input.trim();
+            if save_trimmed != self.settings.data_save_dir.trim() {
+                if save_trimmed.is_empty() {
+                    let default_dir = self.data_root.join("output");
+                    self.apply_new_data_save_dir(default_dir, true);
+                } else {
+                    self.apply_new_data_save_dir(PathBuf::from(save_trimmed), false);
+                }
+            }
+
+            let game_trimmed = self.onboarding.game_dir_input.trim();
+            if game_trimmed != self.settings.kovaaks_game_dir.trim() {
+                let opt = if game_trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(game_trimmed))
+                };
+                self.apply_kovaaks_game_dir(opt);
+            }
+
+            if let Ok(dpi) = self.onboarding.dpi_input.trim().parse::<u32>() {
+                if dpi > 0 {
+                    self.dpi_input = dpi.to_string();
+                }
+            }
+            self.grip_style_input = self.onboarding.grip_style.clone();
+            self.auto_save_hardware_settings(false);
+
+            if self.onboarding.follow_kovaaks != self.auto_start_enabled {
+                self.toggle_windows_autostart(self.onboarding.follow_kovaaks);
+            }
+        }
+        self.settings.onboarding_completed = true;
+        let _ = save_app_settings(&self.data_root, &self.settings);
+        self.onboarding.open = false;
     }
 
     fn persist_lang_setting(&mut self) {
@@ -999,20 +1127,23 @@ impl KovaaksCoachApp {
             Ok(()) => {
                 self.auto_start_enabled = enabled;
                 self.settings.auto_start_with_windows = enabled;
+                self.monitor
+                    .follow_kovaaks_enabled
+                    .store(enabled, Ordering::Release);
                 let _ = save_app_settings(&self.data_root, &self.settings);
                 self.settings_feedback = Some((
                     false,
                     if enabled {
                         tr(
                             self.lang,
-                            "已启用 Windows 登录开机最小化自启（可在上方继续保留 Steam 启动项方案）。",
-                            "Enabled optional Windows logon auto-start (--minimized).",
+                            "已启用「跟随 KovaaK's 自动启动」：无需配置 Steam 启动项，平时将在托盘零显卡占用待机，检测到 KovaaK's 启动即自动弹出。",
+                            "Enabled Follow KovaaK's auto-launch (--monitor): zero-GPU tray standby, pops up automatically when KovaaK's starts.",
                         )
                     } else {
                         tr(
                             self.lang,
-                            "已关闭开机自动启动；推荐使用上方 Steam「跟随游戏启动」方案。",
-                            "Disabled Windows auto-start; Steam launch option stays recommended.",
+                            "已关闭「跟随 KovaaK's 自动启动」；关闭窗口将直接退出程序。",
+                            "Disabled Follow KovaaK's auto-launch; closing the window exits the app.",
                         )
                     }
                     .to_string(),
@@ -1411,6 +1542,37 @@ impl KovaaksCoachApp {
 
 impl eframe::App for KovaaksCoachApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 0. 托盘「完全退出」或窗口关闭拦截：开启跟随 KovaaK's 模式时，点右上角 × 缩回托盘并停止渲染（零 GPU 占用）
+        if self.monitor.quit_requested.load(Ordering::Acquire) {
+            self.force_quit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !self.force_quit
+            && ctx.input(|i| i.viewport().close_requested())
+            && self.monitor.follow_kovaaks_enabled.load(Ordering::Acquire)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden_in_tray = true;
+            return;
+        }
+        let wake_req = self
+            .monitor
+            .show_window_request
+            .swap(SHOW_REQ_NONE, Ordering::AcqRel);
+        if wake_req != SHOW_REQ_NONE {
+            self.hidden_in_tray = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if wake_req == SHOW_REQ_FOREGROUND {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        if self.hidden_in_tray {
+            ctx.request_repaint_after(Duration::from_millis(350));
+            return;
+        }
+
         let (status, mem_hz, raw_hz, latest_exported) = {
             match self.shared_state.lock() {
                 Ok(guard) => (
@@ -1529,10 +1691,32 @@ impl eframe::App for KovaaksCoachApp {
                 .and_then(|mut g| g.take());
             if let Some(res) = picked {
                 self.folder_picker_busy = false;
+                let target = self.folder_picker_target;
+                self.folder_picker_target = FolderPickerTarget::SettingsSaveDir;
                 match res {
-                    Ok(Some(chosen)) => self.apply_new_data_save_dir(chosen, false),
+                    Ok(Some(chosen)) => match target {
+                        FolderPickerTarget::SettingsSaveDir => {
+                            self.apply_new_data_save_dir(chosen, false);
+                        }
+                        FolderPickerTarget::OnboardingSaveDir => {
+                            self.onboarding.save_dir_input =
+                                chosen.to_string_lossy().into_owned();
+                            self.onboarding.feedback = None;
+                        }
+                        FolderPickerTarget::OnboardingGameDir => {
+                            self.onboarding.game_dir_input =
+                                chosen.to_string_lossy().into_owned();
+                            self.onboarding.feedback = None;
+                        }
+                    },
                     Ok(None) => {}
-                    Err(err) => self.settings_feedback = Some((true, err)),
+                    Err(err) => {
+                        if self.onboarding.open {
+                            self.onboarding.feedback = Some((true, err));
+                        } else {
+                            self.settings_feedback = Some((true, err));
+                        }
+                    }
                 }
             }
         }
@@ -1661,6 +1845,29 @@ impl eframe::App for KovaaksCoachApp {
                             .map(|r| r.session_meta.scenario_name.clone())
                         else {
                             render_empty_state(ui, &self.sessions_dir, lang);
+                            ui.add_space(10.0);
+                            ui.vertical_centered(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(tr(
+                                                lang,
+                                                "打开新手引导设置",
+                                                "Open Setup Guide",
+                                            ))
+                                            .size(type_scale::BODY)
+                                            .bold()
+                                            .color(palette::TEXT_DARK),
+                                        )
+                                        .fill(palette::accent())
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(8.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_onboarding_guide(false);
+                                }
+                            });
                             return;
                         };
 
@@ -2023,6 +2230,63 @@ impl eframe::App for KovaaksCoachApp {
                 }
             }
         }
+
+        // 4. 初次上手引导向导弹窗
+        if self.onboarding.open {
+            match render_onboarding_modal(
+                ctx,
+                &mut self.onboarding,
+                self.detected_kovaaks_dir.as_ref(),
+                self.detected_sens.as_ref(),
+            ) {
+                OnboardingAction::None => {}
+                OnboardingAction::BrowseSaveDir => {
+                    if !self.folder_picker_busy {
+                        self.folder_picker_busy = true;
+                        self.folder_picker_target = FolderPickerTarget::OnboardingSaveDir;
+                        if let Ok(mut g) = self.folder_picker_result.lock() {
+                            *g = None;
+                        }
+                        let initial = PathBuf::from(self.onboarding.save_dir_input.trim());
+                        let initial_opt = if initial.is_dir() {
+                            Some(initial)
+                        } else {
+                            Some(self.data_save_dir.clone())
+                        };
+                        spawn_windows_folder_picker(initial_opt, self.folder_picker_result.clone());
+                    }
+                }
+                OnboardingAction::BrowseGameDir => {
+                    if !self.folder_picker_busy {
+                        self.folder_picker_busy = true;
+                        self.folder_picker_target = FolderPickerTarget::OnboardingGameDir;
+                        if let Ok(mut g) = self.folder_picker_result.lock() {
+                            *g = None;
+                        }
+                        let initial = PathBuf::from(self.onboarding.game_dir_input.trim());
+                        let initial_opt = if initial.is_dir() {
+                            Some(initial)
+                        } else {
+                            self.detected_kovaaks_dir.clone()
+                        };
+                        spawn_windows_folder_picker(initial_opt, self.folder_picker_result.clone());
+                    }
+                }
+                OnboardingAction::PinStartMenu => {
+                    self.update_windows_start_menu_pin(true);
+                    self.onboarding.pin_start_menu_done = self.start_menu_pinned;
+                    if let Some((is_err, msg)) = &self.settings_feedback {
+                        self.onboarding.feedback = Some((*is_err, msg.clone()));
+                    }
+                }
+                OnboardingAction::Skip => {
+                    self.complete_onboarding(false);
+                }
+                OnboardingAction::Finish => {
+                    self.complete_onboarding(true);
+                }
+            }
+        }
     }
 }
 
@@ -2257,6 +2521,27 @@ impl KovaaksCoachApp {
                             }
                             settings_clicked = true;
                         }
+                        if self.auto_start_enabled
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(tr(lang, "退出", "Quit"))
+                                            .size(10.0)
+                                            .color(palette::TEXT_MUTED),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text(tr(
+                                    lang,
+                                    "彻底退出软件（停止后台托盘监听）",
+                                    "Quit application completely",
+                                ))
+                                .clicked()
+                        {
+                            self.force_quit = true;
+                            self.monitor.quit_requested.store(true, Ordering::Release);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                     });
                     ui.add_space(4.0);
                     ui.label(
@@ -2342,12 +2627,36 @@ impl KovaaksCoachApp {
                     .id_source("settings_page_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(tr(lang, "软件设置", "Settings"))
-                                .size(22.0)
-                                .bold()
-                                .color(palette::TEXT_PRIMARY),
-                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(tr(lang, "软件设置", "Settings"))
+                                    .size(22.0)
+                                    .bold()
+                                    .color(palette::TEXT_PRIMARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(tr(
+                                                lang,
+                                                "重新运行新手引导",
+                                                "Setup Guide",
+                                            ))
+                                            .size(type_scale::CAPTION)
+                                            .bold()
+                                            .color(palette::TEXT_PRIMARY),
+                                        )
+                                        .fill(palette::BG_CARD_ALT)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(8.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_onboarding_guide(false);
+                                }
+                            });
+                        });
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(tr(
@@ -2745,65 +3054,59 @@ impl KovaaksCoachApp {
                 let launch_opt = build_steam_launch_option(&exe_path);
 
                 ui.horizontal_wrapped(|ui| {
+                    let mut checked = self.auto_start_enabled;
+                    if ui
+                        .checkbox(
+                            &mut checked,
+                            RichText::new(tr(
+                                lang,
+                                "跟随 KovaaK's 自动启动（免配 Steam 启动项，推荐）",
+                                "Auto-Launch with KovaaK's (No Steam Launch Options, Recommended)",
+                            ))
+                            .size(type_scale::BODY)
+                            .bold()
+                            .color(palette::TEXT_PRIMARY),
+                        )
+                        .changed()
+                    {
+                        self.toggle_windows_autostart(checked);
+                    }
                     render_mini_pill(
                         ui,
-                        tr(lang, "推荐 · 跟随游戏启动", "Recommended · Launch With Game"),
-                        palette::GREEN,
+                        tr(lang, "需跟随 Windows 启动", "Requires Windows Startup"),
+                        palette::AMBER,
                     );
-                    ui.label(
-                        RichText::new(tr(
-                            lang,
-                            "无需后台常驻：打开 KovaaK's 自动开始遥测，关闭游戏时自动退出。",
-                            "Zero idle background process: starts with KovaaK's and exits with it.",
-                        ))
-                        .size(12.0)
-                        .color(palette::TEXT_SECONDARY),
-                    );
-                });
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    let mut readonly_cmd = launch_opt.clone();
-                    let cmd_w = (ui.available_width() - 190.0).clamp(220.0, 540.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut readonly_cmd)
-                            .desired_width(cmd_w)
-                            .interactive(false),
-                    );
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(tr(
-                                    lang,
-                                    "复制 Steam 启动项",
-                                    "Copy Steam Launch Option",
-                                ))
-                                .bold()
-                                .color(palette::TEXT_DARK),
+                    if self.auto_start_enabled {
+                        render_mini_pill(
+                            ui,
+                            tr(lang, "托盘监听已开启", "Tray Monitor Active"),
+                            palette::GREEN,
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(tr(lang, "完全退出软件", "Quit App"))
+                                        .size(type_scale::CAPTION)
+                                        .color(palette::TEXT_SECONDARY),
+                                )
+                                .fill(palette::BG_ROOT)
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(8.0)),
                             )
-                            .fill(palette::accent())
-                            .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(8.0)),
-                        )
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(launch_opt.clone());
-                        self.settings_feedback = Some((
-                            false,
-                            tr(
-                                lang,
-                                "已复制 Steam 启动选项！请在 Steam 库右键 KovaaK's → 属性 → 通用 → 启动选项中粘贴。",
-                                "Copied Steam launch option! Paste it into Steam -> KovaaK's Properties -> Launch Options.",
-                            )
-                            .to_string(),
-                        ));
+                            .clicked()
+                        {
+                            self.force_quit = true;
+                            self.monitor.quit_requested.store(true, Ordering::Release);
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                     }
                 });
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(tr(
                         lang,
-                        "Steam 设置步骤：1) 打开 Steam 库右键 KovaaK's →「属性」  2) 找到「通用 → 启动选项」  3) 粘贴上方命令并保留引号与 %command%。",
-                        "Steps: 1) Steam Library -> right-click KovaaK's -> Properties  2) General -> Launch Options  3) Paste command above keeping quotes and %command%.",
+                        "开启后会写入当前用户的 Windows 开机自启（无需修改 Steam 启动项）：登录系统时以零显卡占用常驻系统托盘，检测到 KovaaK's 启动即自动弹出主界面；点右上角 × 会缩回托盘，右键托盘图标或点上方「完全退出软件」可彻底关闭。",
+                        "Enables Windows startup for this user (no Steam launch options needed): idles in the Windows tray with zero GPU usage, opens automatically when KovaaK's starts, and hides to tray on close. Right-click the tray icon to Quit completely.",
                     ))
                     .size(11.0)
                     .color(palette::TEXT_MUTED),
@@ -2812,29 +3115,66 @@ impl KovaaksCoachApp {
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(8.0);
-                let mut checked = self.auto_start_enabled;
-                if ui
-                    .checkbox(
-                        &mut checked,
-                        tr(
-                            lang,
-                            "可选：开机自动启动并静默最小化到任务栏 (--minimized)",
-                            "Optional: Start minimized at Windows logon (--minimized)",
-                        ),
-                    )
-                    .changed()
-                {
-                    self.toggle_windows_autostart(checked);
-                }
-                ui.label(
+                egui::CollapsingHeader::new(
                     RichText::new(tr(
                         lang,
-                        "仅写入当前用户注册表 Run 键（HKCU）；如果已使用 Steam 启动项，通常保持关闭即可。二次双击图标会自动唤起窗口。",
-                        "Uses current-user HKCU Run key only; keep unchecked if using Steam launch options.",
+                        "高级 / 备选：通过 Steam 启动项跟随启动 (--launch %command%)",
+                        "Advanced / Legacy: Steam Launch Option (--launch %command%)",
                     ))
-                    .size(11.0)
-                    .color(palette::TEXT_MUTED),
-                );
+                    .size(type_scale::CAPTION)
+                    .color(palette::TEXT_SECONDARY),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let mut readonly_cmd = launch_opt.clone();
+                        let cmd_w = (ui.available_width() - 190.0).clamp(220.0, 540.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut readonly_cmd)
+                                .desired_width(cmd_w)
+                                .interactive(false),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(tr(
+                                        lang,
+                                        "复制 Steam 启动项",
+                                        "Copy Steam Launch Option",
+                                    ))
+                                    .bold()
+                                    .color(palette::TEXT_DARK),
+                                )
+                                .fill(palette::accent())
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(8.0)),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(launch_opt.clone());
+                            self.settings_feedback = Some((
+                                false,
+                                tr(
+                                    lang,
+                                    "已复制 Steam 启动选项！请在 Steam 库右键 KovaaK's → 属性 → 通用 → 启动选项中粘贴。",
+                                    "Copied Steam launch option! Paste it into Steam -> KovaaK's Properties -> Launch Options.",
+                                )
+                                .to_string(),
+                            ));
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "仅在不想常驻托盘时使用：Steam 库右键 KovaaK's → 属性 → 启动选项粘贴上方命令。若已开启上方「跟随 KovaaK's 自动启动」，无需再配置此项。",
+                            "Optional alternative if you prefer no tray icon: paste into Steam -> KovaaK's -> Properties -> Launch Options.",
+                        ))
+                        .size(11.0)
+                        .color(palette::TEXT_MUTED),
+                    );
+                });
 
                 ui.add_space(10.0);
                 ui.separator();

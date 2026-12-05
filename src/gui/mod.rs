@@ -11,6 +11,7 @@ pub(crate) mod glossary;
 pub(crate) mod html_report;
 pub(crate) mod i18n;
 pub(crate) mod local_insights;
+pub(crate) mod onboarding;
 pub(crate) mod pages;
 pub mod sens_lab;
 pub(crate) mod replay_math;
@@ -23,6 +24,7 @@ pub(crate) mod screenshot_gallery;
 pub(crate) mod storage_panel;
 pub(crate) mod tabs;
 pub(crate) mod theme;
+pub mod tray;
 pub(crate) mod updater;
 pub(crate) mod widgets;
 
@@ -32,7 +34,8 @@ use std::sync::{Arc, Mutex};
 pub use app::{
     format_epoch_ms_short_utc, is_backfill_coordinate_system, is_synthetic_scenario_hash,
     is_valid_3d_coordinate_system, parse_timestamp_utc_to_epoch_ms, AppSharedState,
-    CollectorStatus, KovaaksCoachApp, TelemetryTab,
+    CollectorStatus, KovaaksCoachApp, MonitorControl, TelemetryTab, SHOW_REQ_FOREGROUND,
+    SHOW_REQ_NONE, SHOW_REQ_NO_ACTIVATE,
 };
 
 /// 从编译期内嵌的 `assets/app_icon.ico` 中零依赖提取 64×64 32-bit BGRA DIB 帧并转为 RGBA，
@@ -119,6 +122,17 @@ pub fn launch_gui(
     shared_state: Arc<Mutex<AppSharedState>>,
     sessions_dir: impl Into<PathBuf>,
 ) -> eframe::Result<()> {
+    launch_gui_with_options(shared_state, sessions_dir, true)
+}
+
+/// 启动 KovaaK's 瞄准遥测原生桌面窗口，并可控制首次显示是否抢占前台焦点。
+///
+/// 当跟随 KovaaK's 启动自动拉起界面时，传 `activate_on_start = false` 以避免打断游戏焦点。
+pub fn launch_gui_with_options(
+    shared_state: Arc<Mutex<AppSharedState>>,
+    sessions_dir: impl Into<PathBuf>,
+    activate_on_start: bool,
+) -> eframe::Result<()> {
     let sessions_dir = sessions_dir.into();
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
@@ -126,7 +140,7 @@ pub fn launch_gui(
         .with_inner_size([1360.0, 840.0])
         .with_min_inner_size([960.0, 620.0])
         .with_visible(true)
-        .with_active(true);
+        .with_active(activate_on_start);
     if let Some(icon) = load_app_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }

@@ -67,6 +67,18 @@ fn resolve_capsule_half_height(
     from_mesh.max(r)
 }
 
+/// 识别 KovaaK's 场景中的「隐形物理推力 / 边界约束辅助 Bot」（如 `cloverRawControl`、`Flower`、
+/// `VT Raw Control`、`VT Controlsphere` 中的 `Launcher*` / `Repel *`）。
+///
+/// 判定依据（经 93 个实机 `.sce` 场景核验）：
+/// 1. `CharacterProfileNative::InvinciblePlayer == true`：玩家子弹完全无法对其造成伤害
+///    （常规无敌跟枪靶标使用高血量 + 高速回血，不会置此位）；
+/// 2. `0.0 < CharBoundingBox.Radius < 0.5 cm`：2mm / 0.2mm 级不可见辅助碰撞体
+///    （`0.0` 表示未初始化或读取失败，不做误杀）。
+fn is_non_target_helper_bot(invincible_to_player: bool, bb_radius: f32) -> bool {
+    invincible_to_player || (bb_radius.is_finite() && bb_radius > 0.0 && bb_radius < 0.5)
+}
+
 /// 纯逻辑：判定本次采样是否需要执行开局轻量探测（仅在没有任何存活靶标时才探测）。
 ///
 /// 没有存活靶标 = 菜单 / 切图 / 回合间 / 上一回合残留句柄全部处于待重生状态，
@@ -273,6 +285,7 @@ pub struct MemorySampler {
     pub pawn_health_off: u32,
     pub pawn_max_health_off: u32,
     pub pawn_profile_native_off: u32,
+    pub pawn_invincible_player_off: u32,
     pub pawn_last_vel_off: u32,
     // MetaCharacter 碰撞体子组件指针偏移（用于 Pasu / Smoothsphere / B180T / SmoothBot 等场景）
     pub pawn_body_bb_off: u32,
@@ -315,6 +328,8 @@ impl MemorySampler {
             // CharacterProfileNative::maxHealth 位于 +0x10（16）
             pawn_max_health_off: 0x0610 + 0x10,
             pawn_profile_native_off: 0x0610,
+            // CharacterProfileNative::InvinciblePlayer 位于 +0x119
+            pawn_invincible_player_off: 0x0610 + 0x0119,
             pawn_last_vel_off: 0x0C10,
             pawn_body_bb_off: 0x0AC0,
             pawn_proj_bb_off: 0x0AC8,
@@ -343,6 +358,12 @@ impl MemorySampler {
             .get("CharacterProfileNative")
             .and_then(|m| m.get("maxHealth").copied())
             .unwrap_or(0x10);
+        let profile_invincible_player_sub_off = self
+            .registry
+            .class_properties
+            .get("CharacterProfileNative")
+            .and_then(|m| m.get("InvinciblePlayer").copied())
+            .unwrap_or(0x0119);
 
         for (cls_name, props) in &self.registry.class_properties {
             match cls_name.as_str() {
@@ -370,6 +391,7 @@ impl MemorySampler {
                     if let Some(&o) = props.get("mCharacterProfileNative") {
                         self.pawn_profile_native_off = o;
                         self.pawn_max_health_off = o + profile_max_hp_sub_off;
+                        self.pawn_invincible_player_off = o + profile_invincible_player_sub_off;
                     }
                     if let Some(&o) = props.get("BodyBB") {
                         self.pawn_body_bb_off = o;
@@ -1122,6 +1144,14 @@ impl MemorySampler {
                 + PROFILE_CHAR_BOUNDING_BOX_OFFSET
                 + 4;
             let bb_hw: [u32; 2] = proc.read_val(prof_bb_hw_addr).unwrap_or([0, 0]);
+            let bb_radius = f32::from_bits(bb_hw[1]);
+            let invincible_to_player = proc
+                .read_val::<u8>(bot_addr + self.pawn_invincible_player_off as u64)
+                .unwrap_or(0)
+                != 0;
+            if is_non_target_helper_bot(invincible_to_player, bb_radius) {
+                continue;
+            }
             let cache_key: BotGeometryCacheKey = (bot_addr, root_comp_addr, bb_hw[0], bb_hw[1]);
 
             let (radius, half_height, collider_kind) =
@@ -1565,5 +1595,26 @@ mod tests {
             STARTUP_FAST_SCAN_INTERVAL_MS < REGULAR_ACTOR_SCAN_INTERVAL_MS,
             "快扫周期必须严格短于常规周期"
         );
+    }
+
+    #[test]
+    fn test_non_target_helper_bot_filter_excludes_launchers_and_keeps_real_targets() {
+        // Launcher* (0.1cm, InvinciblePlayer=true) 与 Repel* (0.01cm, InvinciblePlayer=true) 必须过滤
+        assert!(is_non_target_helper_bot(true, 0.1));
+        assert!(is_non_target_helper_bot(true, 0.01));
+        // 即使半径正常但对玩家完全无敌的辅助体也必须过滤
+        assert!(is_non_target_helper_bot(true, 26.0));
+        // < 0.5cm 的极小辅助碰撞体即使未设无敌标志也应过滤
+        assert!(is_non_target_helper_bot(false, 0.1));
+
+        // 真实靶标（从 0.5cm 微球到 50cm 大球）必须保留
+        assert!(!is_non_target_helper_bot(false, 0.5));
+        assert!(!is_non_target_helper_bot(false, 4.0));
+        assert!(!is_non_target_helper_bot(false, 26.0));
+        assert!(!is_non_target_helper_bot(false, 50.0));
+
+        // 未初始化 (0.0) 或非有限数值不得误杀
+        assert!(!is_non_target_helper_bot(false, 0.0));
+        assert!(!is_non_target_helper_bot(false, f32::NAN));
     }
 }

@@ -12,8 +12,13 @@ use kovaaks_telemetry::collector::sensitivity::{
     compute_cm_per_360, detect_kovaaks_sensitivity, estimate_empirical_yaw_from_frames,
 };
 use kovaaks_telemetry::exporter::ai_coach_schema::analyze_session;
-use kovaaks_telemetry::gui::settings::{load_app_settings, resolve_effective_sensitivity_meta};
-use kovaaks_telemetry::gui::{launch_gui, AppSharedState, CollectorStatus};
+use kovaaks_telemetry::gui::settings::{
+    load_app_settings, resolve_effective_sensitivity_meta, sync_windows_autostart_monitor,
+};
+use kovaaks_telemetry::gui::{
+    launch_gui_with_options, AppSharedState, CollectorStatus, MonitorControl, SHOW_REQ_FOREGROUND,
+    SHOW_REQ_NO_ACTIVATE,
+};
 use kovaaks_telemetry::process::attach::ProcessHandle;
 use kovaaks_telemetry::process::scanner::scan_ue4_globals;
 use kovaaks_telemetry::process::ue4_reflection::{OffsetRegistry, Ue4Reflector};
@@ -69,6 +74,7 @@ const TELEMETRY_MUTEX_NAME: &str = "Local\\KovaaksRoute3TelemetryMutex\0";
 const SHOW_WINDOW_EVENT_NAME: &str = "Local\\KovaaksRoute3ShowWindowEvent\0";
 const EVENT_MODIFY_STATE: u32 = 0x0002;
 const INFINITE_WAIT: u32 = 0xFFFF_FFFF;
+const SW_SHOWNOACTIVATE: i32 = 4;
 const SW_SHOWMINNOACTIVE: i32 = 7;
 const SW_RESTORE: i32 = 9;
 const MAIN_WINDOW_TITLE: &str = "KovaaK's Aim Telemetry Coach\0";
@@ -1790,10 +1796,19 @@ fn run_live_capture_and_export_test(data_root: &Path, seconds: f64) {
     }
 }
 
-/// 监听窗口创建与二次启动唤醒事件：
-/// 1. 首次找到窗口后自动设置原生深色标题栏，并根据 `start_minimized` 决定正常显示或最小化驻留；
-/// 2. 通过 `SHOW_WINDOW_EVENT_NAME` 阻塞等待用户二次双击唤醒信号，收到后立刻恢复到前台。
-fn spawn_window_show_enforcer(start_minimized: bool) {
+/// 纯逻辑：仅在 KovaaK's 由「未运行」跃迁为「运行中」时触发自动唤醒显示，避免用户手动关窗后每 3 秒反复弹出。
+fn kovaaks_watcher_should_show(prev_running: bool, cur_running: bool) -> bool {
+    !prev_running && cur_running
+}
+
+/// 监听窗口创建与二次启动/托盘唤醒事件：
+/// 1. 首次找到窗口后自动设置原生深色标题栏，并根据 `start_minimized` / `activate_on_start` 决定显示方式；
+/// 2. 通过 `SHOW_WINDOW_EVENT_NAME` 阻塞等待用户二次双击或托盘点击唤醒信号，收到后立刻恢复到前台。
+fn spawn_window_show_enforcer(
+    activate_on_start: bool,
+    start_minimized: bool,
+    monitor: Arc<MonitorControl>,
+) {
     thread::Builder::new()
         .name("kovaaks-window-show".to_string())
         .spawn(move || {
@@ -1809,6 +1824,8 @@ fn spawn_window_show_enforcer(start_minimized: bool) {
                     unsafe {
                         if start_minimized {
                             ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                        } else if !activate_on_start {
+                            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         } else {
                             ShowWindow(hwnd, SW_SHOWNORMAL);
                             SetForegroundWindow(hwnd);
@@ -1824,6 +1841,14 @@ fn spawn_window_show_enforcer(start_minimized: bool) {
                     if wait != 0 {
                         break;
                     }
+                    if monitor.quit_requested.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if monitor.show_window_request.load(Ordering::Acquire) == 0 {
+                        monitor
+                            .show_window_request
+                            .store(SHOW_REQ_FOREGROUND, Ordering::Release);
+                    }
                     let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
                     if hwnd != 0 {
                         enable_dark_title_bar(hwnd);
@@ -1837,6 +1862,86 @@ fn spawn_window_show_enforcer(start_minimized: bool) {
                 unsafe {
                     CloseHandle(show_ev);
                 }
+            }
+        })
+        .ok();
+}
+
+/// 启动前零 GPU 占用待机循环（`--monitor` 模式）：
+/// 在创建 OpenGL / `eframe` 窗口之前仅监听 `SHOW_WINDOW_EVENT` 与 KovaaK's 进程出现，
+/// 返回 `true` 表示用户主动点击托盘/双击唤醒（需前台激活），`false` 表示检测到 KovaaK's 启动（不抢焦点显示）。
+fn wait_in_monitor_standby(monitor: &MonitorControl) -> bool {
+    let ev_name: Vec<u16> = SHOW_WINDOW_EVENT_NAME.encode_utf16().collect();
+    let show_ev = unsafe { CreateEventW(null(), 0, 0, ev_name.as_ptr()) };
+    let mut last_probe = Instant::now() - Duration::from_secs(3);
+    let mut activate_on_start = false;
+
+    loop {
+        if monitor.quit_requested.load(Ordering::Acquire) {
+            break;
+        }
+        let req = monitor.show_window_request.swap(0, Ordering::AcqRel);
+        if req == SHOW_REQ_FOREGROUND {
+            activate_on_start = true;
+            break;
+        }
+        if show_ev != 0 {
+            let wait = unsafe { WaitForSingleObject(show_ev, 200) };
+            if wait == 0 {
+                if monitor.quit_requested.load(Ordering::Acquire) {
+                    break;
+                }
+                activate_on_start = true;
+                break;
+            }
+        } else {
+            thread::sleep(Duration::from_millis(200));
+        }
+        if last_probe.elapsed() >= Duration::from_secs(3) {
+            last_probe = Instant::now();
+            if ProcessHandle::is_kovaaks_running() {
+                activate_on_start = false;
+                break;
+            }
+        }
+    }
+
+    if show_ev != 0 {
+        unsafe {
+            CloseHandle(show_ev);
+        }
+    }
+    activate_on_start
+}
+
+/// 后台 KovaaK's 进程监控线程（每 3 秒轻量枚举进程快照，零读取游戏内存）：
+/// 当开启「跟随 KovaaK's 自动启动」且游戏从「未运行」变为「运行中」时，通知隐藏在托盘的主窗口无焦点显现。
+fn spawn_kovaaks_process_watcher(monitor: Arc<MonitorControl>) {
+    thread::Builder::new()
+        .name("kovaaks-proc-watch".to_string())
+        .spawn(move || {
+            let mut prev_running = ProcessHandle::is_kovaaks_running();
+            let title: Vec<u16> = MAIN_WINDOW_TITLE.encode_utf16().collect();
+            loop {
+                thread::sleep(Duration::from_secs(3));
+                if monitor.quit_requested.load(Ordering::Acquire) {
+                    break;
+                }
+                let cur_running = ProcessHandle::is_kovaaks_running();
+                if monitor.follow_kovaaks_enabled.load(Ordering::Acquire)
+                    && kovaaks_watcher_should_show(prev_running, cur_running)
+                {
+                    monitor
+                        .show_window_request
+                        .store(SHOW_REQ_NO_ACTIVATE, Ordering::Release);
+                    let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
+                    if hwnd != 0 {
+                        unsafe {
+                            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        }
+                    }
+                }
+                prev_running = cur_running;
             }
         })
         .ok();
@@ -1873,6 +1978,7 @@ fn main() {
 
     let headless = own_args.iter().any(|a| a == "--headless");
     let start_minimized = own_args.iter().any(|a| a == "--minimized");
+    let start_monitor = own_args.iter().any(|a| a == "--monitor");
 
     if let Some(pos) = launch_pos {
         let launch_args = &args[pos + 1..];
@@ -1934,17 +2040,26 @@ fn main() {
             let code = child.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
             std::process::exit(code);
         } else {
-            spawn_window_show_enforcer(start_minimized);
-            if let Err(e) = launch_gui(shared_state, sessions_dir) {
+            let monitor = shared_state
+                .lock()
+                .map(|g| g.monitor.clone())
+                .unwrap_or_default();
+            spawn_window_show_enforcer(true, start_minimized, monitor);
+            if let Err(e) = launch_gui_with_options(shared_state, sessions_dir, true) {
                 eprintln!("[GUI Error] {}", e);
             }
-            let code = child.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
-            std::process::exit(code);
+            // 用户主动关闭 GUI 窗口后必须立即释放互斥锁并退出进程，绝不阻塞在 child.wait()：
+            // 1. eframe 默认 run_and_return 会在主线程保留 winit 隐藏消息窗口，主线程阻塞在
+            //    child.wait() 停止泵消息会导致 Windows/UIA 判定假死未响应，且锁死单实例互斥锁；
+            // 2. drop(child) 仅关闭进程句柄，不会影响正在运行的 KovaaK's 游戏进程。
+            drop(child);
+            drop(_guard);
+            std::process::exit(0);
         }
     }
 
     let Some(_guard) = acquire_single_instance() else {
-        if !start_minimized {
+        if !start_minimized && !start_monitor {
             signal_existing_instance_to_show();
         }
         println!("KovaaK's Route 3 Telemetry Engine is already running.");
@@ -1952,6 +2067,9 @@ fn main() {
     };
 
     let app_settings = load_app_settings(&data_root);
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = sync_windows_autostart_monitor(&exe, app_settings.auto_start_with_windows);
+    }
     let save_dir =
         kovaaks_telemetry::gui::settings::resolve_data_save_dir(&data_root, &app_settings);
     let sessions_dir = kovaaks_telemetry::gui::settings::sessions_dir_for_save_dir(&save_dir);
@@ -1971,11 +2089,16 @@ fn main() {
     });
     let sensitivity_meta =
         resolve_effective_sensitivity_meta(&app_settings, detected_sens.as_ref());
+    let monitor = Arc::new(MonitorControl::default());
+    monitor
+        .follow_kovaaks_enabled
+        .store(app_settings.auto_start_with_windows, Ordering::Release);
     let shared_state = Arc::new(Mutex::new(AppSharedState {
         data_root: data_root.clone(),
         active_sessions_dir: sessions_dir.clone(),
         kovaaks_game_dir,
         sensitivity_meta,
+        monitor: monitor.clone(),
         ..Default::default()
     }));
     spawn_collector_daemon(shared_state.clone(), data_root);
@@ -1987,10 +2110,33 @@ fn main() {
         }
     }
 
-    spawn_window_show_enforcer(start_minimized);
-    if let Err(e) = launch_gui(shared_state, sessions_dir) {
+    let tray = kovaaks_telemetry::gui::tray::spawn_system_tray(
+        monitor.clone(),
+        SHOW_WINDOW_EVENT_NAME,
+    );
+
+    // 若从旧版/手动 `--monitor` 启动，但用户已关闭「跟随 KovaaK's 自动启动」，则立即打开窗口，避免留下无头幽灵进程
+    let enter_standby = start_monitor && app_settings.auto_start_with_windows;
+    let activate_on_start = if enter_standby {
+        let activate = wait_in_monitor_standby(&monitor);
+        if monitor.quit_requested.load(Ordering::Acquire) {
+            tray.shutdown();
+            drop(_guard);
+            std::process::exit(0);
+        }
+        activate
+    } else {
+        true
+    };
+
+    spawn_kovaaks_process_watcher(monitor.clone());
+    spawn_window_show_enforcer(activate_on_start, start_minimized, monitor);
+    if let Err(e) = launch_gui_with_options(shared_state, sessions_dir, activate_on_start) {
         eprintln!("[GUI Error] {}", e);
     }
+    tray.shutdown();
+    drop(_guard);
+    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -2225,5 +2371,13 @@ mod round_export_tests {
             trimmed.last().unwrap().shots_fired_total, 300,
             "尾部收紧不得切掉任何开火计数变化帧"
         );
+    }
+
+    #[test]
+    fn test_kovaaks_watcher_transition() {
+        assert!(!kovaaks_watcher_should_show(false, false));
+        assert!(kovaaks_watcher_should_show(false, true));
+        assert!(!kovaaks_watcher_should_show(true, true));
+        assert!(!kovaaks_watcher_should_show(true, false));
     }
 }
