@@ -6,7 +6,7 @@
 
 ## 1. 当前基线快照（2026-12-05）
 
-- **当前分支基线**：`main`（已发布 **v1.3.2** 并完成 main 增量推送；远端 `origin/main` 为纯净开源提交 `00d5eea`，父提交 `93534f0`；本地 `main` 对应功能提交 `7d9a95f`）。
+- **当前分支基线**：`main`（已发布 **v1.3.3**；远端 `origin/main` 为纯净版本提交 `15bb67c`，父提交 `00d5eea`；本地 `main` 对应版本提交 `0057aa4`）。
 - **本轮合入（v1.3.2，读取链路加固）**：
   1. **进程层（`src/process/*` / `src/bin/dump_inspector.rs`）**：`offsets_cache.json` 增加 PE 构建指纹（`TimeDateStamp`/`SizeOfImage`）校验与关键类完整性断言；主程序与 dump-inspector 统一缓存加载/重建入口；挂载失败结构化归因 + 多候选 PID；`.text` 4MB 分块读取统计失败率；AOB 命中解引用校验；`ULevel::Actors` 偏移纳入反射。
   2. **采集层（`src/main.rs` / `memory_sampler.rs` / `perf_watcher.rs`）**：采样断流看门狗（约 3s 触发一次强制重反射，单进程生命周期限 1 次）；250ms 目录轮询不再覆盖其它诊断；FName 负缓存仅在确切解析成功时写入；计数器跨度 >64 字节安全回退独立读取。
@@ -22,16 +22,16 @@
   - `cargo test`：**231 passed, 0 failed, 1 ignored**（195 lib + 12 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 6 `synthetic_replay_test`）。
   - `cargo build --release --locked --offline --bin kovaaks-telemetry --bin dump-inspector`：零警告、零错误；`py_compile` 与锁恢复冒烟测试通过。
 
-## 2. 发布记录（v1.3.2，2026-12-05）
+## 2. 发布记录（v1.3.3，2026-12-05）
 
-- **main 增量推送（2026-12-05）**：纯净提交 `00d5eea`（父 `93534f0`），仅含 6 个开源源码文件（+432/−37）：`assets/ai_coach_template/recorder.py`、`src/collector/perf_watcher.rs`、`src/gui/app.rs`、`src/gui/onboarding.rs`、`src/process/scanner.rs`、`src/process/ue4_reflection.rs`；本地对应提交 `7d9a95f`（含内部文档更新）。本次仅推送代码，未执行 GitHub Release 与二进制附件发布，`Cargo.toml` 版本仍为 `1.3.2`。
-
-- **远端 `origin/main`**：`93534f0`（纯净树仅含开源文件，本次变更恰为 14 个文件 +1616/−334；不含 `output/`、内部文档与 `Gemini-源码审查包/`）。
-- **Release**：<https://github.com/mc30137/Kovaaks-Telemetry/releases/tag/v1.3.2>
+- **main 增量推送**：纯净提交 `00d5eea`（父 `93534f0`），仅 6 个开源源码文件（+432/−37）：`recorder.py`、`perf_watcher.rs`、`gui/app.rs`、`gui/onboarding.rs`、`process/scanner.rs`、`process/ue4_reflection.rs`；本地对应 `7d9a95f`。
+- **版本提交**：`15bb67c`（`chore(release): v1.3.3`，父 `00d5eea`，仅 `Cargo.toml` / `Cargo.lock`）；本地对应 `0057aa4`。
+- **Release**：<https://github.com/mc30137/Kovaaks-Telemetry/releases/tag/v1.3.3>（tag 指向 `15bb67c`）。
 - **附件 SHA-256**（已与 GitHub 上传 digest 核对一致）：
-  - `kovaaks-telemetry-windows-x64.zip`（14,564,255 B）= `AE136F5B4873CB4F07867259368C1E877150D3CF03FC7FB03CBC7DC46769E273`
-  - `kovaaks-telemetry.exe`（19,317,755 B）= `D910F975561CB0B7A04B3B600132E146715A8F293D79F429C7838FA6BA0D87F3`
-- **产物位置**：`dist\` 与 `target\release\` 均为 v1.3.2 最新成品；旧版 GUI 若在运行可在应用内点击检查更新升级。
+  - `kovaaks-telemetry-windows-x64.zip`（14,562,508 B）= `03AF92618411502CC112708299A1A7D55BE94056F380C0A85DFD2A67EEB00D03`
+  - `kovaaks-telemetry.exe`（19,317,823 B）= `5E2D1FAF8A2ADBF176ECD7F71E52BEEE75E85A7364099B63ADFC7B966D46CC72`
+- **产物位置**：`dist\` 与 `target\release\` 均为 v1.3.3 最新成品。打包前已 `Stop-Process` 关闭用户正在运行的 GUI，升级后需手动重新启动；旧版可在应用内点击检查更新升级。
+- **上一版（v1.3.2，2026-12-05）**：远端 `93534f0`；Release 附件 zip 14,564,255 B / exe 19,317,755 B。
 - **工作区残留**：未跟踪 `Gemini-源码审查包/`（内部审查资料，未纳入提交与发布）；无残留 worktree / 后台进程。
 
 ## 3. 长期红线提醒
