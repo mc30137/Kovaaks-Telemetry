@@ -13,6 +13,8 @@ Thumbs.db
 # 个人对局数据与本机运行时配置（含本机 DPI / 灵敏度 / 目录，不入库）
 /output/
 telemetry_settings.json
+# 运行时为「开始」菜单快捷方式释放的独立图标文件
+/app_icon.ico
 
 # Agent 本地记忆与临时交付包
 .workbuddy/

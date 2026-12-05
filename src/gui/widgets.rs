@@ -66,6 +66,7 @@ pub(crate) fn paint_specular_top(ui: &egui::Ui, rect: Rect) {
 }
 
 /// 一级卡片的紧凑变体（KPI 卡 / 列表行用，内边距更小）。
+#[allow(dead_code)]
 pub(crate) fn show_card_compact(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui),
@@ -145,6 +146,11 @@ pub(crate) fn show_tinted_notice(
     resp
 }
 
+/// 标准 KPI 卡固定外高度（无对比行，确保同排卡片高度绝对齐平）。
+pub(crate) const KPI_CARD_HEIGHT: f32 = 96.0;
+/// 带对比差值行的 KPI 卡固定外高度（含对比行占位，确保同排卡片高度绝对齐平）。
+pub(crate) const KPI_CARD_HEIGHT_COMPARE: f32 = 116.0;
+
 pub(crate) fn render_kpi_card(
     ui: &mut egui::Ui,
     title: &str,
@@ -152,7 +158,7 @@ pub(crate) fn render_kpi_card(
     sub_text: &str,
     accent: Color32,
 ) {
-    render_kpi_card_impl(ui, title, big_value, sub_text, accent, None, None);
+    render_kpi_card_impl(ui, title, big_value, sub_text, accent, None, None, false);
 }
 
 /// 带 `(?)` 白话注释的 KPI 卡（注释不会替代原有副标题，两者并存）。
@@ -164,9 +170,10 @@ pub(crate) fn render_kpi_card_help(
     accent: Color32,
     help: &str,
 ) {
-    render_kpi_card_impl(ui, title, big_value, sub_text, accent, None, Some(help));
+    render_kpi_card_impl(ui, title, big_value, sub_text, accent, None, Some(help), false);
 }
 
+#[allow(dead_code)]
 pub(crate) fn render_kpi_card_with_compare(
     ui: &mut egui::Ui,
     title: &str,
@@ -176,7 +183,40 @@ pub(crate) fn render_kpi_card_with_compare(
     compare_delta: Option<(&str, Color32)>,
     help: Option<&str>,
 ) {
-    render_kpi_card_impl(ui, title, big_value, sub_text, accent, compare_delta, help);
+    render_kpi_card_impl(
+        ui,
+        title,
+        big_value,
+        sub_text,
+        accent,
+        compare_delta,
+        help,
+        compare_delta.is_some(),
+    );
+}
+
+/// 带整行对齐开关的 KPI 卡：当 `reserve_compare_row == true` 时，即使当前卡无差值也会保留对比行占位，
+/// 保证同一横幅内所有卡片外高度完全一致。
+pub(crate) fn render_kpi_card_with_compare_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    big_value: &str,
+    sub_text: &str,
+    accent: Color32,
+    compare_delta: Option<(&str, Color32)>,
+    help: Option<&str>,
+    reserve_compare_row: bool,
+) -> egui::Response {
+    render_kpi_card_impl(
+        ui,
+        title,
+        big_value,
+        sub_text,
+        accent,
+        compare_delta,
+        help,
+        reserve_compare_row,
+    )
 }
 
 fn render_kpi_card_impl(
@@ -187,47 +227,187 @@ fn render_kpi_card_impl(
     accent: Color32,
     compare_delta: Option<(&str, Color32)>,
     help: Option<&str>,
-) {
-    let min_h = if compare_delta.is_some() { 96.0 } else { 80.0 };
-    show_card_compact(ui, |ui| {
-        ui.set_min_height(min_h);
-        // 标题行：6px 语义色圆点 + 浅灰小标签（与下方粗体大数字形成字重反差）
-        ui.horizontal(|ui| {
-            let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
-            ui.painter().circle_filled(dot_rect.center(), 3.0, accent);
-            ui.label(
-                RichText::new(title)
-                    .size(type_scale::CAPTION)
-                    .color(palette::TEXT_SECONDARY),
-            );
-            if let Some(text) = help {
-                crate::gui::glossary::help_marker(ui, text);
-            }
-        });
-        ui.add_space(2.0);
-        // Hero Metric：Semibold 紧凑大数字
-        ui.label(
-            RichText::new(big_value)
-                .size(type_scale::HERO)
-                .bold()
-                .color(palette::TEXT_PRIMARY),
-        );
-        ui.add_space(1.0);
-        ui.label(
-            RichText::new(sub_text)
-                .size(type_scale::FOOTNOTE)
-                .color(palette::TEXT_MUTED),
-        );
-        if let Some((delta_txt, delta_col)) = compare_delta {
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(delta_txt)
-                    .size(type_scale::FOOTNOTE)
-                    .bold()
-                    .color(delta_col),
-            );
-        }
-    });
+    reserve_compare_row: bool,
+) -> egui::Response {
+    let has_compare = reserve_compare_row || compare_delta.is_some();
+    let outer_h = if has_compare {
+        KPI_CARD_HEIGHT_COMPARE
+    } else {
+        KPI_CARD_HEIGHT
+    };
+    let w = ui.available_width().max(80.0);
+    let inner_w = (w - 28.0).max(40.0);
+    let inner_h = (outer_h - 24.0).max(0.0);
+
+    // 显式分配固定外尺寸并切回普通 top_down(LEFT)，避免 ui.columns 的 top_down_justified
+    // 在文本折行时把首行文字两端对齐拉散（如 "L  D  L  J"）或把同排卡片撑成高低不一。
+    ui.allocate_ui_with_layout(Vec2::new(w, outer_h), Layout::top_down(Align::LEFT), |ui| {
+        let resp = egui::Frame::none()
+            .fill(palette::BG_CARD)
+            .stroke(Stroke::new(1.0, palette::BORDER))
+            .rounding(Rounding::same(CARD_ROUNDING))
+            .inner_margin(Margin::symmetric(14.0, 12.0))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.set_min_height(inner_h);
+                ui.spacing_mut().item_spacing.y = 3.0;
+
+                // 1. 标题行（16px 固定高）：6px 语义色圆点 + 单行截断标题 + 可选 (?) 注释
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, 16.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 3.0, accent);
+
+                        let help_reserve = if help.is_some() { 24.0 } else { 0.0 };
+                        let max_title_w = (inner_w - 12.0 - help_reserve).max(24.0);
+                        let title_font = FontId::proportional(type_scale::CAPTION);
+                        let title_full_w = ui
+                            .fonts(|f| {
+                                f.layout_no_wrap(
+                                    title.to_owned(),
+                                    title_font,
+                                    palette::TEXT_SECONDARY,
+                                )
+                                .rect
+                                .width()
+                            });
+                        let title_resp = ui
+                            .allocate_ui_with_layout(
+                                Vec2::new(title_full_w.min(max_title_w), 16.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title)
+                                                .size(type_scale::CAPTION)
+                                                .color(palette::TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                },
+                            )
+                            .inner;
+                        if title_full_w > max_title_w + 0.5 {
+                            title_resp.on_hover_text(title);
+                        }
+                        if let Some(text) = help {
+                            crate::gui::glossary::help_marker(ui, text);
+                        }
+                    },
+                );
+
+                // 2. Hero 主数字行（32px 固定高）：超宽时自动等比缩字号，确保单行不折行
+                let hero_font = crate::gui::theme::semibold_font(ui.ctx(), type_scale::HERO);
+                let full_w = ui.fonts(|f| {
+                    f.layout_no_wrap(big_value.to_owned(), hero_font, palette::TEXT_PRIMARY)
+                        .rect
+                        .width()
+                });
+                let hero_size = if full_w > inner_w && full_w > 1.0 {
+                    (type_scale::HERO * (inner_w / full_w)).clamp(14.0, type_scale::HERO)
+                } else {
+                    type_scale::HERO
+                };
+                let hero_resp = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(inner_w, 32.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(big_value)
+                                        .size(hero_size)
+                                        .bold()
+                                        .color(palette::TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            )
+                        },
+                    )
+                    .inner;
+                if full_w > inner_w && hero_size <= 14.01 {
+                    hero_resp.on_hover_text(big_value);
+                }
+
+                // 3. 副标题行（16px 固定高）：单行截断，超长时悬停看全文
+                let sub_font = FontId::proportional(type_scale::FOOTNOTE);
+                let sub_full_w = ui.fonts(|f| {
+                    f.layout_no_wrap(sub_text.to_owned(), sub_font, palette::TEXT_MUTED)
+                        .rect
+                        .width()
+                });
+                let sub_resp = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(inner_w, 16.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(sub_text)
+                                        .size(type_scale::FOOTNOTE)
+                                        .color(palette::TEXT_MUTED),
+                                )
+                                .truncate(),
+                            )
+                        },
+                    )
+                    .inner;
+                if sub_full_w > inner_w + 0.5 {
+                    sub_resp.on_hover_text(sub_text);
+                }
+
+                // 4. 可选对比差值行（16px 固定高）：同排开启对比时统一占位
+                if has_compare {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, 16.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            if let Some((delta_txt, delta_col)) = compare_delta {
+                                let delta_font = crate::gui::theme::semibold_font(
+                                    ui.ctx(),
+                                    type_scale::FOOTNOTE,
+                                );
+                                let delta_full_w = ui.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        delta_txt.to_owned(),
+                                        delta_font,
+                                        delta_col,
+                                    )
+                                    .rect
+                                    .width()
+                                });
+                                let delta_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(delta_txt)
+                                            .size(type_scale::FOOTNOTE)
+                                            .bold()
+                                            .color(delta_col),
+                                    )
+                                    .truncate(),
+                                );
+                                if delta_full_w > inner_w + 0.5 {
+                                    delta_resp.on_hover_text(delta_txt);
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("—")
+                                        .size(type_scale::FOOTNOTE)
+                                        .color(palette::TEXT_MUTED),
+                                );
+                            }
+                        },
+                    );
+                }
+            })
+            .response;
+        paint_specular_top(ui, resp.rect);
+        resp
+    })
+    .inner
 }
 
 // ============================================================================
@@ -1457,6 +1637,171 @@ pub(crate) fn draw_smoothness_summary(
             },
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_kpi_cards_have_uniform_height_and_width_in_narrow_columns() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+
+        let mut normal_rects = Vec::new();
+        let mut compare_rects = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.columns(6, |cols| {
+                    normal_rects.push(
+                        render_kpi_card_with_compare_row(
+                            &mut cols[0],
+                            "官方分数 (Score)",
+                            "7446.0",
+                            "Kills: 0  •  官方命中 2482/6001",
+                            palette::GOLD,
+                            None,
+                            None,
+                            false,
+                        )
+                        .rect,
+                    );
+                    normal_rects.push(
+                        render_kpi_card_with_compare_row(
+                            &mut cols[1],
+                            "命中率 (Accuracy)",
+                            "41.4%",
+                            "遥测 2482/6001",
+                            palette::AMBER,
+                            None,
+                            None,
+                            false,
+                        )
+                        .rect,
+                    );
+                    normal_rects.push(
+                        render_kpi_card_with_compare_row(
+                            &mut cols[2],
+                            "最长不脱靶时间",
+                            "858 ms",
+                            "单次连续锁靶最久时长",
+                            palette::accent(),
+                            None,
+                            Some("连续在靶说明"),
+                            false,
+                        )
+                        .rect,
+                    );
+                    normal_rects.push(
+                        render_kpi_card_with_compare_row(
+                            &mut cols[3],
+                            "在靶保持率 / 增益",
+                            "42.1%",
+                            "Gain 1.101  [0.58~1.46]",
+                            palette::AMBER,
+                            None,
+                            Some("在靶说明"),
+                            false,
+                        )
+                        .rect,
+                    );
+                    normal_rects.push(
+                        render_kpi_card_with_compare_row(
+                            &mut cols[4],
+                            "平滑度 (LDLJ)",
+                            "LDLJ -15.20",
+                            "8-25Hz 震颤 0.131",
+                            palette::AMBER,
+                            None,
+                            Some("平滑度说明"),
+                            false,
+                        )
+                        .rect,
+                    );
+                    normal_rects.push(
+                        render_kpi_card_with_compare_row(
+                            &mut cols[5],
+                            "准心移动速度",
+                            "9 °/s",
+                            "最高速度 46 °/s",
+                            palette::chart_secondary(),
+                            None,
+                            None,
+                            false,
+                        )
+                        .rect,
+                    );
+                });
+
+                ui.add_space(12.0);
+                ui.columns(6, |cols| {
+                    for idx in 0..6 {
+                        let delta = if idx % 2 == 0 {
+                            Some(("对比 +12.5 (+3.2%)", palette::GREEN))
+                        } else {
+                            None
+                        };
+                        compare_rects.push(
+                            render_kpi_card_with_compare_row(
+                                &mut cols[idx],
+                                "对比测试指标标题超长截断",
+                                "1234.5 ms",
+                                "超长副标题内容测试截断与等高",
+                                palette::accent(),
+                                delta,
+                                Some("注释"),
+                                true,
+                            )
+                            .rect,
+                        );
+                    }
+                });
+            });
+        });
+
+        assert_eq!(normal_rects.len(), 6);
+        let base_w = normal_rects[0].width();
+        for (i, r) in normal_rects.iter().enumerate() {
+            assert!(
+                (r.height() - KPI_CARD_HEIGHT).abs() <= 0.5,
+                "普通 KPI 卡 #{} 高度应为 {}，实测 {}",
+                i,
+                KPI_CARD_HEIGHT,
+                r.height()
+            );
+            assert!(
+                (r.width() - base_w).abs() <= 0.5,
+                "普通 KPI 卡 #{} 宽度应一致，期望 {} 实测 {}",
+                i,
+                base_w,
+                r.width()
+            );
+        }
+
+        assert_eq!(compare_rects.len(), 6);
+        let cmp_w = compare_rects[0].width();
+        for (i, r) in compare_rects.iter().enumerate() {
+            assert!(
+                (r.height() - KPI_CARD_HEIGHT_COMPARE).abs() <= 0.5,
+                "对比 KPI 卡 #{} 高度应为 {}，实测 {}",
+                i,
+                KPI_CARD_HEIGHT_COMPARE,
+                r.height()
+            );
+            assert!(
+                (r.width() - cmp_w).abs() <= 0.5,
+                "对比 KPI 卡 #{} 宽度应一致，期望 {} 实测 {}",
+                i,
+                cmp_w,
+                r.width()
+            );
+        }
+    }
 }
 
 /// 解算层未产出逐发点击事件时的说明卡（Tab 3 / Tab 4 共用）。

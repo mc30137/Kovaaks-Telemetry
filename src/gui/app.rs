@@ -44,10 +44,12 @@ use crate::gui::settings::{
     ai_coach_dir_for_save_dir, apply_accent_preset, build_steam_launch_option,
     effective_daily_goal_runs, effective_ui_mode, format_mouse_summary, format_mousepad_summary,
     inspect_ai_coach_workspace, load_app_settings, normalize_mousepad_glide,
-    normalize_mousepad_surface, open_folder_in_explorer, query_windows_autostart_enabled,
-    resolve_data_save_dir, resolve_effective_sensitivity_meta, save_app_settings,
-    scaffold_ai_coach_workspace, sessions_dir_for_save_dir, set_windows_autostart,
-    spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach, AccentPreset, AppSettings,
+    normalize_mousepad_surface, open_folder_in_explorer, open_folder_or_select_file,
+    query_windows_autostart_enabled, query_windows_start_menu_pinned, resolve_data_save_dir,
+    resolve_effective_sensitivity_meta, save_app_settings, scaffold_ai_coach_workspace,
+    sessions_dir_for_save_dir, set_windows_autostart, set_windows_start_menu_shortcut,
+    spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach,
+    windows_start_menu_programs_dir, windows_start_menu_shortcut_path, AccentPreset, AppSettings,
     AppUiMode, GRIP_PRESETS,
 };
 use crate::gui::tabs::{
@@ -61,7 +63,7 @@ use crate::gui::updater::{
     RELEASES_PAGE_URL,
 };
 use crate::gui::widgets::{
-    render_empty_state, render_error_banner, render_kpi_card_with_compare, render_mini_pill,
+    render_empty_state, render_error_banner, render_kpi_card_with_compare_row, render_mini_pill,
     render_section_card, render_segmented_pill_bar, render_segmented_tab_bar, show_inset,
     truncate_str, CARD_ROUNDING, INSET_ROUNDING,
 };
@@ -213,6 +215,7 @@ pub struct KovaaksCoachApp {
     detected_sens: Option<DetectedKovaaksSens>,
     cached_sensitivity_meta: Option<SensitivityMeta>,
     auto_start_enabled: bool,
+    start_menu_pinned: bool,
 
     active_page: PrimaryNavPage,
     show_ai_coach_modal: bool,
@@ -545,6 +548,7 @@ impl KovaaksCoachApp {
             .ok()
             .map(|exe| query_windows_autostart_enabled(&exe))
             .unwrap_or(settings.auto_start_with_windows);
+        let start_menu_pinned = query_windows_start_menu_pinned();
 
         if let Ok(mut guard) = shared_state.lock() {
             if guard.kovaaks_game_dir.as_os_str().is_empty()
@@ -583,6 +587,7 @@ impl KovaaksCoachApp {
             detected_sens,
             cached_sensitivity_meta,
             auto_start_enabled,
+            start_menu_pinned,
             active_page: PrimaryNavPage::History,
             show_ai_coach_modal: false,
             html_export_feedback: None,
@@ -1015,6 +1020,55 @@ impl KovaaksCoachApp {
             }
             Err(err) => {
                 self.auto_start_enabled = query_windows_autostart_enabled(&exe);
+                self.settings_feedback = Some((true, err));
+            }
+        }
+    }
+
+    fn update_windows_start_menu_pin(&mut self, enabled: bool) {
+        let Ok(exe) = std::env::current_exe() else {
+            self.settings_feedback = Some((
+                true,
+                tr(
+                    self.lang,
+                    "无法定位当前可执行文件路径",
+                    "Cannot resolve current executable path",
+                )
+                .to_string(),
+            ));
+            return;
+        };
+        match set_windows_start_menu_shortcut(&exe, &self.data_root, enabled) {
+            Ok(Some(lnk_path)) => {
+                self.start_menu_pinned = true;
+                self.settings_feedback = Some((
+                    false,
+                    match self.lang {
+                        UiLang::Zh => format!(
+                            "已将程序图标添加并固定到「开始」菜单（{}）！按 Win 键即可直接启动；若 Windows 11 需置顶到开始屏幕首屏磁贴，可点右侧「打开快捷方式位置」右键固定。",
+                            lnk_path.display()
+                        ),
+                        UiLang::En => format!(
+                            "Pinned shortcut to Windows Start Menu ({})! Press Win key to launch.",
+                            lnk_path.display()
+                        ),
+                    },
+                ));
+            }
+            Ok(None) => {
+                self.start_menu_pinned = false;
+                self.settings_feedback = Some((
+                    false,
+                    tr(
+                        self.lang,
+                        "已从 Windows「开始」菜单移除快捷方式。",
+                        "Removed shortcut from Windows Start Menu.",
+                    )
+                    .to_string(),
+                ));
+            }
+            Err(err) => {
+                self.start_menu_pinned = query_windows_start_menu_pinned();
                 self.settings_feedback = Some((true, err));
             }
         }
@@ -2777,6 +2831,116 @@ impl KovaaksCoachApp {
                         lang,
                         "仅写入当前用户注册表 Run 键（HKCU）；如果已使用 Steam 启动项，通常保持关闭即可。二次双击图标会自动唤起窗口。",
                         "Uses current-user HKCU Run key only; keep unchecked if using Steam launch options.",
+                    ))
+                    .size(11.0)
+                    .color(palette::TEXT_MUTED),
+                );
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "Windows「开始」屏幕与开始菜单:",
+                            "Windows Start Screen & Start Menu:",
+                        ))
+                        .size(type_scale::BODY)
+                        .bold()
+                        .color(palette::TEXT_PRIMARY),
+                    );
+                    if self.start_menu_pinned {
+                        render_mini_pill(
+                            ui,
+                            tr(lang, "已添加到开始菜单", "Added to Start Menu"),
+                            palette::GREEN,
+                        );
+                    } else {
+                        render_mini_pill(
+                            ui,
+                            tr(lang, "未固定", "Not Pinned"),
+                            palette::TEXT_MUTED,
+                        );
+                    }
+
+                    let pin_btn_label = if self.start_menu_pinned {
+                        tr(lang, "刷新“开始”屏幕图标", "Refresh Start Icon")
+                    } else {
+                        tr(lang, "固定到“开始”屏幕", "Pin to Start Screen")
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(pin_btn_label)
+                                    .size(type_scale::CAPTION)
+                                    .bold()
+                                    .color(palette::TEXT_DARK),
+                            )
+                            .fill(palette::accent())
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(8.0)),
+                        )
+                        .clicked()
+                    {
+                        self.update_windows_start_menu_pin(true);
+                    }
+
+                    if self.start_menu_pinned {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(tr(
+                                        lang,
+                                        "打开快捷方式位置",
+                                        "Reveal Shortcut",
+                                    ))
+                                    .size(type_scale::CAPTION)
+                                    .color(palette::TEXT_PRIMARY),
+                                )
+                                .fill(palette::BG_CARD_ALT)
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(8.0)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(prog_dir) = windows_start_menu_programs_dir() {
+                                let lnk = windows_start_menu_shortcut_path();
+                                if let Err(err) =
+                                    open_folder_or_select_file(&prog_dir, lnk.as_deref())
+                                {
+                                    self.settings_feedback = Some((true, err));
+                                }
+                            }
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(tr(
+                                        lang,
+                                        "从“开始”菜单移除",
+                                        "Remove from Start",
+                                    ))
+                                    .size(type_scale::CAPTION)
+                                    .color(palette::TEXT_SECONDARY),
+                                )
+                                .fill(palette::BG_ROOT)
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(8.0)),
+                            )
+                            .clicked()
+                        {
+                            self.update_windows_start_menu_pin(false);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "在当前用户的 Windows「开始」菜单创建带最新应用图标的快捷方式（支持按 Win 键搜索启动），并自动请求固定到「开始」屏幕磁贴区。",
+                        "Creates a Start Menu shortcut with the latest app icon (searchable via Win key) and pins it to the Start screen.",
                     ))
                     .size(11.0)
                     .color(palette::TEXT_MUTED),
@@ -5625,42 +5789,122 @@ fn render_simple_stat_card(
     accent: Color32,
     value_is_message: bool,
 ) {
-    let resp = egui::Frame::none()
-        .fill(palette::BG_CARD)
-        .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(CARD_ROUNDING))
-        .inner_margin(Margin::symmetric(18.0, 16.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(92.0);
-            // 小标签：6px 语义色圆点 + 浅灰字（与下方粗体大数字形成字重反差）
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.0, accent);
-                ui.label(
-                    RichText::new(label)
-                        .size(type_scale::CAPTION)
-                        .color(palette::TEXT_SECONDARY),
+    let outer_h = 96.0;
+    let w = ui.available_width().max(80.0);
+    let inner_w = (w - 36.0).max(40.0);
+    let inner_h = 64.0;
+
+    ui.allocate_ui_with_layout(Vec2::new(w, outer_h), Layout::top_down(Align::LEFT), |ui| {
+        let resp = egui::Frame::none()
+            .fill(palette::BG_CARD)
+            .stroke(Stroke::new(1.0, palette::BORDER))
+            .rounding(Rounding::same(CARD_ROUNDING))
+            .inner_margin(Margin::symmetric(18.0, 16.0))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.set_min_height(inner_h);
+                ui.spacing_mut().item_spacing.y = 4.0;
+
+                // 小标签：6px 语义色圆点 + 单行截断浅灰字
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, 16.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.0, accent);
+                        let label_font = egui::FontId::proportional(type_scale::CAPTION);
+                        let label_full_w = ui.fonts(|f| {
+                            f.layout_no_wrap(label.to_owned(), label_font, palette::TEXT_SECONDARY)
+                                .rect
+                                .width()
+                        });
+                        let label_resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(label)
+                                    .size(type_scale::CAPTION)
+                                    .color(palette::TEXT_SECONDARY),
+                            )
+                            .truncate(),
+                        );
+                        if label_full_w > (inner_w - 12.0) + 0.5 {
+                            label_resp.on_hover_text(label);
+                        }
+                    },
                 );
-            });
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(value)
-                    .size(if value_is_message {
-                        type_scale::PAGE_TITLE
-                    } else {
-                        30.0
-                    })
-                    .bold()
-                    .color(if value_is_message {
-                        palette::TEXT_SECONDARY
-                    } else {
-                        palette::TEXT_PRIMARY
-                    }),
-            );
-        })
-        .response;
-    crate::gui::widgets::paint_specular_top(ui, resp.rect);
+
+                // 主数字 / 状态提示：超宽时自动缩字号确保单行不折行
+                let base_size = if value_is_message {
+                    type_scale::PAGE_TITLE
+                } else {
+                    30.0
+                };
+                let value_color = if value_is_message {
+                    palette::TEXT_SECONDARY
+                } else {
+                    palette::TEXT_PRIMARY
+                };
+                let val_font = crate::gui::theme::semibold_font(ui.ctx(), base_size);
+                let full_w = ui.fonts(|f| {
+                    f.layout_no_wrap(value.to_owned(), val_font, value_color)
+                        .rect
+                        .width()
+                });
+                let fitted_size = if full_w > inner_w && full_w > 1.0 {
+                    (base_size * (inner_w / full_w)).clamp(13.0, base_size)
+                } else {
+                    base_size
+                };
+                let val_resp = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(inner_w, 40.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(value)
+                                        .size(fitted_size)
+                                        .bold()
+                                        .color(value_color),
+                                )
+                                .truncate(),
+                            )
+                        },
+                    )
+                    .inner;
+                if full_w > inner_w && fitted_size <= 13.01 {
+                    val_resp.on_hover_text(value);
+                }
+            })
+            .response;
+        crate::gui::widgets::paint_specular_top(ui, resp.rect);
+    });
+}
+
+/// 根据 KPI 卡片总数与可用宽度决定每行卡片数，避免窗口化模式下单行挤入过多窄卡导致文字拥挤。
+fn kpi_ribbon_row_splits(card_count: usize, available_width: f32) -> &'static [usize] {
+    match card_count {
+        6 => {
+            if available_width >= 1140.0 {
+                &[6]
+            } else if available_width >= 560.0 {
+                &[3, 3]
+            } else {
+                &[2, 2, 2]
+            }
+        }
+        7 => {
+            if available_width >= 1320.0 {
+                &[7]
+            } else if available_width >= 720.0 {
+                &[4, 3]
+            } else {
+                &[3, 2, 2]
+            }
+        }
+        _ => &[],
+    }
 }
 
 fn render_global_kpi_ribbon(
@@ -5942,8 +6186,8 @@ fn render_global_kpi_ribbon(
                 )
             });
             let c6 = (
-                tr(lang, "平滑度与震颤", "Mechanics & Tremor"),
-                format!("LDLJ {:.2}", sm.log_dimensionless_jerk_avg),
+                tr(lang, "平滑度 (LDLJ)", "Smoothness (LDLJ)"),
+                format!("{:.2}", sm.log_dimensionless_jerk_avg),
                 format!(
                     "{} {}",
                     tr(lang, "点击牵拉空枪", "Pull Misses"),
@@ -6012,8 +6256,8 @@ fn render_global_kpi_ribbon(
                 )
             });
             let c6 = (
-                tr(lang, "平滑度与震颤", "Mechanics & Tremor"),
-                format!("LDLJ {:.2}", sm.log_dimensionless_jerk_avg),
+                tr(lang, "平滑度 (LDLJ)", "Smoothness (LDLJ)"),
+                format!("{:.2}", sm.log_dimensionless_jerk_avg),
                 format!("{} {:.3}", tr(lang, "8-25Hz 震颤", "Tremor"), tremor),
                 mech_color,
                 cmp_d6,
@@ -6149,12 +6393,13 @@ fn render_global_kpi_ribbon(
     cards.extend(mid_cards);
     cards.push(card7);
 
+    let has_compare_row = compare_report.is_some();
     let render_slice =
         |ui: &mut egui::Ui,
          slice: &[(&str, String, String, Color32, Option<(String, Color32)>, Option<&'static str>)]| {
             ui.columns(slice.len(), |cols| {
                 for (idx, (title, val, sub, color, delta, help)) in slice.iter().enumerate() {
-                    render_kpi_card_with_compare(
+                    render_kpi_card_with_compare_row(
                         &mut cols[idx],
                         title,
                         val,
@@ -6162,25 +6407,29 @@ fn render_global_kpi_ribbon(
                         *color,
                         delta.as_ref().map(|(s, c)| (s.as_str(), *c)),
                         *help,
+                        has_compare_row,
                     );
                 }
             });
         };
 
-    if cards.len() == 6 {
-        if ui.available_width() >= 900.0 {
+    let splits = kpi_ribbon_row_splits(cards.len(), ui.available_width());
+    if splits.is_empty() {
+        if !cards.is_empty() {
             render_slice(ui, &cards);
-        } else {
-            render_slice(ui, &cards[..3]);
-            ui.add_space(8.0);
-            render_slice(ui, &cards[3..]);
         }
-    } else if ui.available_width() >= 980.0 {
-        render_slice(ui, &cards);
     } else {
-        render_slice(ui, &cards[..4]);
-        ui.add_space(8.0);
-        render_slice(ui, &cards[4..]);
+        let mut offset = 0usize;
+        for (row_idx, &count) in splits.iter().enumerate() {
+            if row_idx > 0 {
+                ui.add_space(8.0);
+            }
+            let end = (offset + count).min(cards.len());
+            if offset < end {
+                render_slice(ui, &cards[offset..end]);
+            }
+            offset = end;
+        }
     }
 }
 
@@ -7655,5 +7904,16 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_kpi_ribbon_row_splits_responsive() {
+        assert_eq!(kpi_ribbon_row_splits(6, 1470.0), &[6]);
+        assert_eq!(kpi_ribbon_row_splits(6, 910.0), &[3, 3]);
+        assert_eq!(kpi_ribbon_row_splits(6, 510.0), &[2, 2, 2]);
+
+        assert_eq!(kpi_ribbon_row_splits(7, 1470.0), &[7]);
+        assert_eq!(kpi_ribbon_row_splits(7, 910.0), &[4, 3]);
+        assert_eq!(kpi_ribbon_row_splits(7, 510.0), &[3, 2, 2]);
     }
 }

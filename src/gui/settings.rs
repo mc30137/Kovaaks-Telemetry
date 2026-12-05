@@ -615,6 +615,138 @@ pub fn set_windows_autostart(_exe_path: &Path, _enabled: bool) -> Result<(), Str
     Err("仅支持在 Windows 平台配置注册表开机自启。".to_string())
 }
 
+/// Windows「开始」菜单快捷方式文件名。
+pub const START_MENU_SHORTCUT_NAME: &str = "KovaaK's Aim Telemetry Coach.lnk";
+
+/// 解析当前用户的 Windows「开始」菜单程序目录（`%APPDATA%\Microsoft\Windows\Start Menu\Programs`）。
+pub fn windows_start_menu_programs_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|appdata| {
+        PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+    })
+}
+
+/// 解析当前用户的 Windows「开始」菜单快捷方式完整路径。
+pub fn windows_start_menu_shortcut_path() -> Option<PathBuf> {
+    windows_start_menu_programs_dir().map(|dir| dir.join(START_MENU_SHORTCUT_NAME))
+}
+
+/// 检查当前用户「开始」菜单中是否已存在本程序的快捷方式（零子进程开销）。
+pub fn query_windows_start_menu_pinned() -> bool {
+    windows_start_menu_shortcut_path()
+        .map(|p| p.is_file())
+        .unwrap_or(false)
+}
+
+/// 将程序图标添加/固定到 Windows「开始」屏幕与开始菜单，或从中移除。
+///
+/// 实现细节：
+/// 1. 将编译期内嵌的 `assets/app_icon.ico` 同步写出到 `<data_root>/app_icon.ico`，
+///    并将快捷方式的 `IconLocation` 指向该独立 `.ico`（若写盘失败则回退指向 `<exe_path>,0`），
+///    彻底避免 Windows Explorer 因旧版同名 `.exe` 图标缓存而不刷新图标的问题；
+/// 2. 通过 `WScript.Shell` 在 `%APPDATA%\Microsoft\Windows\Start Menu\Programs` 下创建
+///    `KovaaK's Aim Telemetry Coach.lnk`，立即支持「开始」菜单所有应用列表与 `Win` 键搜索；
+/// 3. 自动尝试调用 Shell 对象的 `pintostartscreen` 动词将其固定到「开始」屏幕磁贴区。
+#[cfg(windows)]
+pub fn set_windows_start_menu_shortcut(
+    exe_path: &Path,
+    data_root: &Path,
+    enabled: bool,
+) -> Result<Option<PathBuf>, String> {
+    let programs_dir = windows_start_menu_programs_dir()
+        .ok_or_else(|| "无法读取 APPDATA 环境变量以定位 Windows 开始菜单目录。".to_string())?;
+    let lnk_path = programs_dir.join(START_MENU_SHORTCUT_NAME);
+
+    if enabled {
+        fs::create_dir_all(&programs_dir).map_err(|e| {
+            format!(
+                "创建 Windows 开始菜单目录失败 ({}): {}",
+                programs_dir.display(),
+                e
+            )
+        })?;
+
+        // 将内嵌的 D1 图标释放到 data_root/app_icon.ico，确保快捷方式图标100%最新且不受旧 exe 缓存影响
+        const EMBEDDED_ICO: &[u8] = include_bytes!("../../assets/app_icon.ico");
+        let icon_file = data_root.join("app_icon.ico");
+        let icon_target = if fs::create_dir_all(data_root).is_ok()
+            && fs::write(&icon_file, EMBEDDED_ICO).is_ok()
+        {
+            icon_file
+        } else {
+            exe_path.to_path_buf()
+        };
+
+        let work_dir = exe_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+
+        let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;              $lnk = '{lnk}';              $exe = '{exe}';              $wd  = '{wd}';              $ico = '{ico},0';              $ws = New-Object -ComObject WScript.Shell;              $sc = $ws.CreateShortcut($lnk);              $sc.TargetPath = $exe;              $sc.WorkingDirectory = $wd;              $sc.IconLocation = $ico;              $sc.Description = 'KovaaK''s Aim Telemetry Coach';              $sc.Save();              try {{                  $shell = New-Object -ComObject Shell.Application;                  $folder = $shell.Namespace('{prog_dir}');                  if ($null -ne $folder) {{                      $item = $folder.ParseName('{lnk_name}');                      if ($null -ne $item) {{                          foreach ($v in $item.Verbs()) {{                              $n = $v.Name.Replace('&', '');                              if ($n -match '固定到.开始.屏幕|Pin to Start|pintostartscreen') {{                                  $v.DoIt();                                  break                              }}                          }}                      }}                  }}              }} catch {{ }}",
+            lnk = esc(&lnk_path),
+            exe = esc(exe_path),
+            wd = esc(&work_dir),
+            ico = esc(&icon_target),
+            prog_dir = esc(&programs_dir),
+            lnk_name = START_MENU_SHORTCUT_NAME.replace('\'', "''"),
+        );
+
+        let output = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .map_err(|e| format!("调用 PowerShell 创建开始菜单快捷方式失败: {}", e))?;
+
+        if !output.status.success() || !lnk_path.is_file() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!(
+                "创建开始菜单快捷方式失败: {}",
+                if stderr.is_empty() {
+                    "未知错误"
+                } else {
+                    &stderr
+                }
+            ));
+        }
+        Ok(Some(lnk_path))
+    } else {
+        if lnk_path.is_file() {
+            let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+            let unpin_script = format!(
+                "try {{                      $shell = New-Object -ComObject Shell.Application;                      $folder = $shell.Namespace('{prog_dir}');                      if ($null -ne $folder) {{                          $item = $folder.ParseName('{lnk_name}');                          if ($null -ne $item) {{                              foreach ($v in $item.Verbs()) {{                                  $n = $v.Name.Replace('&', '');                                  if ($n -match '从.开始.屏幕取消固定|Unpin from Start|unpinfromstartscreen') {{                                      $v.DoIt();                                      break                                  }}                              }}                          }}                      }}                  }} catch {{ }}",
+                prog_dir = esc(&programs_dir),
+                lnk_name = START_MENU_SHORTCUT_NAME.replace('\'', "''"),
+            );
+            let _ = Command::new("powershell.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-NonInteractive", "-Command", &unpin_script])
+                .output();
+            fs::remove_file(&lnk_path).map_err(|e| {
+                format!(
+                    "删除开始菜单快捷方式失败 ({}): {}",
+                    lnk_path.display(),
+                    e
+                )
+            })?;
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_windows_start_menu_shortcut(
+    _exe_path: &Path,
+    _data_root: &Path,
+    _enabled: bool,
+) -> Result<Option<PathBuf>, String> {
+    Err("仅支持在 Windows 平台创建「开始」菜单与「开始」屏幕快捷方式。".to_string())
+}
+
 const AUTO_HW_START: &str = "<!-- AUTO-HARDWARE-START -->";
 const AUTO_HW_END: &str = "<!-- AUTO-HARDWARE-END -->";
 
@@ -1155,6 +1287,18 @@ mod tests {
             build_steam_launch_option(&exe),
             r#""C:\Games\KovaaksTelemetry\kovaaks-telemetry.exe" --launch %command%"#
         );
+    }
+
+    #[test]
+    fn test_windows_start_menu_shortcut_path_resolution() {
+        if let Some(p) = windows_start_menu_shortcut_path() {
+            assert_eq!(
+                p.file_name().and_then(|n| n.to_str()),
+                Some(START_MENU_SHORTCUT_NAME)
+            );
+            let full = p.to_string_lossy();
+            assert!(full.contains("Start Menu") && full.contains("Programs"));
+        }
     }
 
     #[test]
