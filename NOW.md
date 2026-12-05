@@ -6,19 +6,23 @@
 
 ## 1. 当前基线快照（2026-12-05）
 
-- **当前分支基线**：`main`（已快进合入石墨深灰 UI v2，基于 `v1.2.7` / `17432c8`；远端 `origin/main` 仍为纯净开源提交 `7afe1a8`）。
+- **当前分支基线**：`main`（已发布 **v1.3.0**；远端 `origin/main` 为纯净开源提交 `d6bc998`，父提交 `7afe1a8`）。
 - **本轮收尾与合入**：
-  1. **动态主题与 Gamma 混色（`theme.rs` + `settings.rs`）**：全库主题色统一走无锁原子函数 `palette::accent()` / `palette::chart_secondary()` 与 `palette::tint()`；`AccentPreset` 四档预设与自定义双取色器（`#[serde(default)]`）已全部统一启用高辨识度冷暖热力图配色（`aimlabs_thermal_color` + 固定图例色），并移除主题配色展示文案中的相关品牌描述，同时保留旧配置 `serde` key 兼容。
-  2. **真粗体、6 级字阶与五大容器原语（`widgets.rs`）**：`show_card` / `show_card_compact` / `show_inset` / `show_canvas` / `show_tinted_notice` 统一收口，分段滑块与 AI Coach 档位条采用 140ms 平滑过渡。
-  3. **分支与工作树清理**：已移除 `Kovaaks Telemetry-AppleUI`、`Kovaaks Telemetry-AppleUI2` 两个临时 worktree 并 `prune`；已清理所有废弃本地分支，本地仅保留 `main`（所有 `v1.2.*` tag 与 `origin/main` 完整保留）。
-  4. **D1 应用图标集成与固定到「开始」屏幕**：新增透明圆角多尺寸 `assets/app_icon.ico`（16/24/32/48/64/256px）与 `assets/app_icon.png`；通过零依赖 `build.rs` 生成 PE64 `.rsrc` COFF 目标文件嵌入 `kovaaks-telemetry.exe`，在 `src/gui/mod.rs` 零依赖解码 64×64 帧接入 `ViewportBuilder::with_icon`；并在「软件设置 → 启动方式」卡片新增一键「固定到“开始”屏幕 / 刷新图标 / 打开快捷方式位置 / 移除」功能（`src/gui/settings.rs` + `src/gui/app.rs`）。
+  1. **石墨深灰 UI v2（`theme.rs` / `widgets.rs` / `settings.rs`）**：动态主题配色（4 档预设 + 自定义双取色器，全主题统一高辨识度冷暖热力图配色）、系统双字重真粗体与 6 级语义字阶、五大表面容器原语及 140ms 分段滑块。
+  2. **D1 应用图标与开始菜单固定（`build.rs` / `mod.rs` / `settings.rs` / `app.rs`）**：透明圆角多尺寸图标零依赖 PE64 `.rsrc` 嵌入 `.exe` 与运行期 64×64 窗口图标；设置页支持一键固定到 Windows「开始」菜单/开始屏幕、刷新图标、定位快捷方式与移除。
+  3. **窗口化 KPI 数据卡对齐修复（`widgets.rs` / `app.rs`）**：`KPI_CARD_HEIGHT` / `KPI_CARD_HEIGHT_COMPARE` 统一等高、`Layout::top_down(Align::LEFT)` 消除长值折行拉散、单行截断/自动缩字号与响应式对称分行（`3×2` / `2×3` / `4+3`）。
+- **自动化门禁（`--release --locked --offline`，`target\gate-release`）**：
+  - `cargo test`：**214 passed, 0 failed, 1 ignored**（179 lib + 11 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 6 `synthetic_replay_test`）。
+  - `cargo build --release --locked --offline --bin kovaaks-telemetry --bin dump-inspector`：零警告、零错误。
 
-## 2. 待人工桌面目视验收（3～5 分钟）
+## 2. 发布记录（v1.3.0，2026-12-05）
 
-1. **主题与热力图配色**：设置 →「主题配色」依次切换 4 档预设并拖动自定义取色器，确认界面强调色联动正常，且 3D 热力球与经典靶面图例始终保持高辨识度冷暖配色。
-2. **分段滑块与弹窗**：切换顶部 7 个 Tab 与 AI Coach 顶栏档位条，确认 140ms 柔和过渡无双文字重影；确认 AI Coach 模态与 Tier 3 二级确认弹窗层级正确。
-3. **响应式契约**：缩至最小窗口 `960 × 620` 并切换中英双语，确认 Overview 顶部 3 张 104px Bento 微卡与 History 对比 KPI 卡无裁切或异常撑高。
-4. **D1 图标与开始菜单固定**：双击 `target\release\kovaaks-telemetry.exe` 确认任务栏与窗口左上角显示 D1 蓝白同心准星靶 + 燕尾红箭头图标；在「设置 → 启动方式」点击「固定到“开始”屏幕」后按 `Win` 键确认带新图标的 `KovaaK's Aim Telemetry Coach` 快捷方式可用。
+- **远端 `origin/main`**：`d6bc998`（85 个纯净开源文件，不含 `output/`、内部文档与运行时 `app_icon.ico`）。
+- **Release**：<https://github.com/mc30137/Kovaaks-Telemetry/releases/tag/v1.3.0>
+- **附件 SHA-256**：
+  - `kovaaks-telemetry.exe` = `3778ACA4AA3AB0FCC159CA4B947E18912A8FD0AB89B4A3302E1540164E617455`
+  - `kovaaks-telemetry-windows-x64.zip` = `CD6F5161DA7D5AAC084BB2756E07AD293AD4A616A2BAEB254E349F68C7A53CC1`
+- **桌面运行态注意**：发布时检测到桌面 GUI 正在运行，按铁律未强杀、未覆盖 `target\release\kovaaks-telemetry.exe`；`v1.3.0` 最新成品位于 `dist\` 与 `target\gate-release\release\`（可通过应用内自动更新升级，或关闭旧窗口后复制/重编）。
 
 ## 3. 长期红线提醒
 
