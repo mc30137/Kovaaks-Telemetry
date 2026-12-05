@@ -16,6 +16,10 @@ pub mod sens_lab;
 pub(crate) mod replay_math;
 pub(crate) mod replay_panel;
 pub mod settings;
+#[cfg(test)]
+pub(crate) mod screenshot;
+#[cfg(test)]
+pub(crate) mod screenshot_gallery;
 pub(crate) mod storage_panel;
 pub(crate) mod tabs;
 pub(crate) mod theme;
@@ -31,6 +35,81 @@ pub use app::{
     CollectorStatus, KovaaksCoachApp, TelemetryTab,
 };
 
+/// 从编译期内嵌的 `assets/app_icon.ico` 中零依赖提取 64×64 32-bit BGRA DIB 帧并转为 RGBA，
+/// 供 `ViewportBuilder::with_icon` 设置运行期窗口标题栏与任务栏图标。
+pub(crate) fn load_app_window_icon() -> Option<eframe::egui::IconData> {
+    const APP_ICON_ICO: &[u8] = include_bytes!("../../assets/app_icon.ico");
+    if APP_ICON_ICO.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([APP_ICON_ICO[0], APP_ICON_ICO[1]]);
+    let ico_type = u16::from_le_bytes([APP_ICON_ICO[2], APP_ICON_ICO[3]]);
+    let count = u16::from_le_bytes([APP_ICON_ICO[4], APP_ICON_ICO[5]]) as usize;
+    if reserved != 0 || ico_type != 1 || APP_ICON_ICO.len() < 6 + count * 16 {
+        return None;
+    }
+
+    let mut chosen: Option<(usize, usize, usize, usize)> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        let w = match APP_ICON_ICO[base] {
+            0 => 256usize,
+            v => v as usize,
+        };
+        let h = match APP_ICON_ICO[base + 1] {
+            0 => 256usize,
+            v => v as usize,
+        };
+        let size = u32::from_le_bytes([
+            APP_ICON_ICO[base + 8],
+            APP_ICON_ICO[base + 9],
+            APP_ICON_ICO[base + 10],
+            APP_ICON_ICO[base + 11],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            APP_ICON_ICO[base + 12],
+            APP_ICON_ICO[base + 13],
+            APP_ICON_ICO[base + 14],
+            APP_ICON_ICO[base + 15],
+        ]) as usize;
+        if w == 64 && h == 64 {
+            chosen = Some((w, h, offset, size));
+            break;
+        }
+    }
+
+    let (w, h, offset, size) = chosen?;
+    let pixel_bytes = w * h * 4;
+    if offset + size > APP_ICON_ICO.len() || size < 40 + pixel_bytes {
+        return None;
+    }
+    let dib = &APP_ICON_ICO[offset..offset + size];
+    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+    if header_size != 40 || bit_count != 32 || dib.len() < 40 + pixel_bytes {
+        return None;
+    }
+
+    let bgra = &dib[40..40 + pixel_bytes];
+    let mut rgba = Vec::with_capacity(pixel_bytes);
+    for y in 0..h {
+        let src_row = (h - 1 - y) * w * 4;
+        for x in 0..w {
+            let p = src_row + x * 4;
+            rgba.push(bgra[p + 2]);
+            rgba.push(bgra[p + 1]);
+            rgba.push(bgra[p]);
+            rgba.push(bgra[p + 3]);
+        }
+    }
+
+    Some(eframe::egui::IconData {
+        rgba,
+        width: w as u32,
+        height: h as u32,
+    })
+}
+
 /// 启动 KovaaK's 瞄准遥测原生桌面窗口（需在主线程调用）。
 ///
 /// # 参数
@@ -42,13 +121,18 @@ pub fn launch_gui(
 ) -> eframe::Result<()> {
     let sessions_dir = sessions_dir.into();
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("KovaaK's Aim Telemetry Coach")
+        .with_inner_size([1360.0, 840.0])
+        .with_min_inner_size([960.0, 620.0])
+        .with_visible(true)
+        .with_active(true);
+    if let Some(icon) = load_app_window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("KovaaK's Aim Telemetry Coach")
-            .with_inner_size([1360.0, 840.0])
-            .with_min_inner_size([960.0, 620.0])
-            .with_visible(true)
-            .with_active(true),
+        viewport,
         // 降低空闲时的 GPU 唤醒开销，配合 InChallenge 500ms 休眠确保对局 0 掉帧
         vsync: true,
         ..Default::default()
@@ -65,4 +149,23 @@ pub fn launch_gui(
             )))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_app_window_icon;
+
+    #[test]
+    fn test_app_window_icon_ico_loads_valid_rgba() {
+        let icon = load_app_window_icon().expect("应能从内嵌 app_icon.ico 解码 64x64 窗口图标");
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        // 圆角外侧四角像素应为完全透明
+        assert_eq!(icon.rgba[3], 0, "左上角圆角外侧应为透明");
+        assert_eq!(icon.rgba[(63 * 4) + 3], 0, "右上角圆角外侧应为透明");
+        // 图标中心像素应为完全不透明
+        let center_alpha = icon.rgba[(32 * 64 + 32) * 4 + 3];
+        assert_eq!(center_alpha, 255, "中心靶心区域应为不透明");
+    }
 }

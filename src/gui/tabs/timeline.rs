@@ -8,7 +8,7 @@ use crate::gui::app::{TabSharedContext, TelemetryTab};
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::local_insights::FocusYAxisHint;
 use crate::gui::tabs::*;
-use crate::gui::theme::palette;
+use crate::gui::theme::{palette, RichTextExt};
 use crate::gui::widgets::*;
 use crate::types::*;
 
@@ -48,7 +48,7 @@ impl TimelineYAxis {
         match self {
             Self::TotalTimeMs => None,
             Self::RadialError => Some((1.0, tr(lang, "命中边界 r=1.0R", "Hit Edge r=1.0R"), palette::AMBER)),
-            Self::LandingRatio => Some((1.0, tr(lang, "理想着陆 1.0", "Ideal Landing 1.0"), palette::CYAN)),
+            Self::LandingRatio => Some((1.0, tr(lang, "理想着陆 1.0", "Ideal Landing 1.0"), palette::accent())),
             Self::PreClickDrift => Some((0.15, tr(lang, "牵拉警戒 0.15R", "Pull Alert 0.15R"), palette::RED)),
             Self::FlickAngleDeg => None,
         }
@@ -406,7 +406,7 @@ impl TelemetryTab for TimelineInspectorTab {
                                     tr(lang, "定位", "Locate"),
                                 ] {
                                     ui.label(
-                                        RichText::new(h).size(11.0).strong().color(palette::CYAN),
+                                        RichText::new(h).size(11.0).bold().color(palette::accent()),
                                     );
                                 }
                                 ui.end_row();
@@ -429,7 +429,7 @@ impl TelemetryTab for TimelineInspectorTab {
                                         } else {
                                             format!("{}", shot.shot_id)
                                         })
-                                        .strong()
+                                        .bold()
                                         .color(id_color),
                                     );
 
@@ -437,7 +437,7 @@ impl TelemetryTab for TimelineInspectorTab {
 
                                     ui.label(
                                         RichText::new(if shot.is_hit { "HIT" } else { "MISS" })
-                                            .strong()
+                                            .bold()
                                             .color(if shot.is_hit {
                                                 palette::GREEN
                                             } else {
@@ -471,7 +471,7 @@ impl TelemetryTab for TimelineInspectorTab {
                                     ui.label(format!("{:.0}", shot.trigger_delay_ms));
                                     ui.label(
                                         RichText::new(format!("{:.0}ms", total_ms))
-                                            .strong()
+                                            .bold()
                                             .color(palette::TEXT_PRIMARY),
                                     );
                                     ui.label(format!("{:.1}%", shot.path_eff * 100.0));
@@ -645,7 +645,7 @@ impl TimelineInspectorTab {
             if let Some(pp) = prev_pt {
                 painter.line_segment(
                     [pp, pt],
-                    Stroke::new(1.1, Color32::from_rgba_unmultiplied(148, 163, 184, 95)),
+                    Stroke::new(1.0, palette::AXIS_LINE),
                 );
             }
             prev_pt = Some(pt);

@@ -28,7 +28,8 @@ use crate::gui::settings::{
     ai_coach_dir_for_save_dir, find_grip_preset, normalize_mousepad_glide,
     normalize_mousepad_surface, open_folder_or_select_file,
 };
-use crate::gui::theme::palette;
+use crate::gui::theme::{palette, RichTextExt};
+use crate::gui::widgets::paint_specular_top;
 use crate::types::{AiCoachSessionReport, SensitivityMeta};
 
 // ============================================================================
@@ -1501,7 +1502,7 @@ pub(crate) fn render_sens_lab_page(
                                         "Sensitivity Coach",
                                     ))
                                     .size(21.0)
-                                    .strong()
+                                    .bold()
                                     .color(palette::TEXT_PRIMARY),
                                 );
                                 crate::gui::glossary::help_marker(
@@ -1553,10 +1554,10 @@ pub(crate) fn render_sens_lab_page(
                                     "Export Objective AI Packet (.md)",
                                 ))
                                 .size(12.0)
-                                .strong()
+                                .bold()
                                 .color(palette::TEXT_DARK),
                             )
-                            .fill(palette::CYAN)
+                            .fill(palette::accent())
                             .rounding(Rounding::same(8.0))
                             .min_size(Vec2::new(0.0, 30.0));
                             if ui.add(export_btn).on_hover_text(tr(
@@ -1601,7 +1602,7 @@ pub(crate) fn render_sens_lab_page(
                                 .color(palette::TEXT_PRIMARY),
                             )
                             .fill(palette::BG_CARD_ALT)
-                            .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
+                            .stroke(Stroke::NONE)
                             .rounding(Rounding::same(8.0))
                             .min_size(Vec2::new(0.0, 30.0));
                             if ui.add(copy_btn).on_hover_text(tr(
@@ -1631,7 +1632,7 @@ pub(crate) fn render_sens_lab_page(
                         let accent = if ok { palette::GREEN } else { palette::RED };
                         egui::Frame::none()
                             .fill(palette::BG_CARD)
-                            .stroke(Stroke::new(1.0, accent))
+                            .stroke(Stroke::NONE)
                             .rounding(Rounding::same(8.0))
                             .inner_margin(Margin::symmetric(10.0, 6.0))
                             .show(ui, |ui| {
@@ -1854,7 +1855,7 @@ pub(crate) fn render_sens_lab_page(
                                         "5-Rung Interleaved Log Ladder (0% → -8% → +8% → -16% → +16%)",
                                     ))
                                     .size(14.0)
-                                    .strong()
+                                    .bold()
                                     .color(palette::TEXT_PRIMARY),
                                 );
                                 ui.label(
@@ -1888,17 +1889,17 @@ pub(crate) fn render_sens_lab_page(
                                         .map(|s| (s.cm_per_360 as f64 - step.target_cm_per_360).abs() <= 0.35)
                                         .unwrap_or(false);
 
-                                    let border_col = if is_complete {
+                                    let status_bar_col = if is_complete {
                                         palette::GREEN
                                     } else if is_live_match {
-                                        palette::CYAN
+                                        palette::accent()
                                     } else {
                                         palette::BORDER
                                     };
 
-                                    egui::Frame::none()
+                                    let ladder_resp = egui::Frame::none()
                                         .fill(palette::BG_CARD_ALT)
-                                        .stroke(Stroke::new(1.0, border_col))
+                                        .stroke(Stroke::NONE)
                                         .rounding(Rounding::same(10.0))
                                         .inner_margin(Margin::symmetric(10.0, 9.0))
                                         .show(col_ui, |ui| {
@@ -1907,7 +1908,7 @@ pub(crate) fn render_sens_lab_page(
                                                 ui.label(
                                                     RichText::new(tr(lang, step.label_zh, step.label_en))
                                                         .size(12.0)
-                                                        .strong()
+                                                        .bold()
                                                         .color(if is_complete {
                                                             palette::GREEN
                                                         } else {
@@ -1918,7 +1919,7 @@ pub(crate) fn render_sens_lab_page(
                                                     ui.label(
                                                         RichText::new(tr(lang, "● 当前", "● Live"))
                                                             .size(10.0)
-                                                            .color(palette::CYAN),
+                                                            .color(palette::accent()),
                                                     );
                                                 }
                                             });
@@ -1926,8 +1927,8 @@ pub(crate) fn render_sens_lab_page(
                                             ui.label(
                                                 RichText::new(format!("{:.2} cm/360°", step.target_cm_per_360))
                                                     .size(15.0)
-                                                    .strong()
-                                                    .color(palette::CYAN),
+                                                    .bold()
+                                                    .color(palette::accent()),
                                             );
                                             if let Some(gs) = step.target_game_sens {
                                                 let gs_text = if matches!(state.scale, SensScale::CmPer360 | SensScale::InPer360) {
@@ -1999,6 +2000,17 @@ pub(crate) fn render_sens_lab_page(
                                                 ),
                                             );
                                         });
+
+                                    if is_complete || is_live_match {
+                                        let rect = ladder_resp.response.rect;
+                                        let bar_rect = Rect::from_center_size(
+                                            Pos2::new(rect.min.x + 1.5, rect.center().y),
+                                            Vec2::new(3.0, 16.0),
+                                        );
+                                        col_ui
+                                            .painter()
+                                            .rect_filled(bar_rect, Rounding::same(1.5), status_bar_col);
+                                    }
                                 }
                             });
                         });
@@ -2037,31 +2049,31 @@ fn render_silent_diagnosis_card(
 ) {
     let (accent, badge_txt) = match diag.level {
         SilentSensVerdictLevel::TooHigh => (palette::RED, tr(lang, "偏高 · 建议放慢", "Too High · Slow Down")),
-        SilentSensVerdictLevel::TooLow => (palette::SKY, tr(lang, "偏低 · 建议加快", "Too Low · Speed Up")),
+        SilentSensVerdictLevel::TooLow => (palette::chart_secondary(), tr(lang, "偏低 · 建议加快", "Too Low · Speed Up")),
         SilentSensVerdictLevel::Optimal => (palette::GREEN, tr(lang, "合适 · 保持巩固", "Optimal · Keep Steady")),
         SilentSensVerdictLevel::InsufficientData => {
             (palette::AMBER, tr(lang, "样本积累中", "Gathering Data"))
         }
     };
 
-    egui::Frame::none()
+    let diag_resp = egui::Frame::none()
         .fill(palette::BG_CARD)
-        .stroke(Stroke::new(1.2, accent))
+        .stroke(Stroke::new(1.0, palette::BORDER))
         .rounding(Rounding::same(12.0))
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 egui::Frame::none()
-                    .fill(accent.linear_multiply(0.18))
-                    .stroke(Stroke::new(1.0, accent))
+                    .fill(accent.linear_multiply(0.16))
+                    .stroke(Stroke::NONE)
                     .rounding(Rounding::same(6.0))
                     .inner_margin(Margin::symmetric(8.0, 3.0))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(badge_txt)
                                 .size(11.5)
-                                .strong()
+                                .bold()
                                 .color(accent),
                         );
                     });
@@ -2071,7 +2083,7 @@ fn render_silent_diagnosis_card(
                         UiLang::En => diag.headline_en.as_str(),
                     })
                     .size(15.0)
-                    .strong()
+                    .bold()
                     .color(palette::TEXT_PRIMARY),
                 );
                 ui.label(
@@ -2127,7 +2139,7 @@ fn render_silent_diagnosis_card(
                                 sug_gs_txt
                             ))
                             .size(13.5)
-                            .strong()
+                            .bold()
                             .color(accent),
                         );
                         if ui
@@ -2135,7 +2147,7 @@ fn render_silent_diagnosis_card(
                                 egui::Button::new(
                                     RichText::new(tr(lang, "复制建议数值", "Copy Suggested"))
                                         .size(11.5)
-                                        .strong()
+                                        .bold()
                                         .color(palette::TEXT_DARK),
                                 )
                                 .fill(accent)
@@ -2201,6 +2213,7 @@ fn render_silent_diagnosis_card(
                 .color(palette::TEXT_MUTED),
             );
         });
+    paint_specular_top(ui, diag_resp.response.rect);
 }
 
 fn render_verdict_banner(
@@ -2234,7 +2247,7 @@ fn render_verdict_banner(
                                 bucket_count
                             ))
                             .size(14.0)
-                            .strong()
+                            .bold()
                             .color(palette::AMBER),
                         );
                         if let Some(next_cm) = suggested_next_cm {
@@ -2249,8 +2262,8 @@ fn render_verdict_banner(
                                     sens_hint
                                 ))
                                 .size(12.5)
-                                .strong()
-                                .color(palette::CYAN),
+                                .bold()
+                                .color(palette::accent()),
                             );
                         }
                     });
@@ -2277,9 +2290,9 @@ fn render_verdict_banner(
             ..
         } => {
             let opt_sens = from_cm_per_360(scale, *optimal_cm_per_360, dpi);
-            egui::Frame::none()
+            let verdict_resp = egui::Frame::none()
                 .fill(palette::BG_CARD)
-                .stroke(Stroke::new(1.2, palette::CYAN))
+                .stroke(Stroke::new(1.0, palette::BORDER))
                 .rounding(Rounding::same(12.0))
                 .inner_margin(Margin::symmetric(14.0, 12.0))
                 .show(ui, |ui| {
@@ -2307,8 +2320,8 @@ fn render_verdict_banner(
                             ui.label(
                                 RichText::new(format!("{:.2} cm/360°", optimal_cm_per_360))
                                     .size(24.0)
-                                    .strong()
-                                    .color(palette::CYAN),
+                                    .bold()
+                                    .color(palette::accent()),
                             );
                         });
                         if let Some(gs) = opt_sens {
@@ -2329,7 +2342,7 @@ fn render_verdict_banner(
                                         format!("{:.4}", gs)
                                     })
                                     .size(24.0)
-                                    .strong()
+                                    .bold()
                                     .color(palette::TEXT_PRIMARY),
                                 );
                             });
@@ -2343,7 +2356,7 @@ fn render_verdict_banner(
                             ui.label(
                                 RichText::new(format!("{:.1} ~ {:.1} cm", band_min_cm, band_max_cm))
                                     .size(18.0)
-                                    .strong()
+                                    .bold()
                                     .color(palette::GREEN),
                             );
                         });
@@ -2361,7 +2374,7 @@ fn render_verdict_banner(
                             ui.label(
                                 RichText::new(format!("{:.0}% · {}", confidence_pct, shape_txt))
                                     .size(15.0)
-                                    .strong()
+                                    .bold()
                                     .color(if *confidence_pct >= 75.0 {
                                         palette::GREEN
                                     } else {
@@ -2400,6 +2413,7 @@ fn render_verdict_banner(
                         );
                     }
                 });
+            paint_specular_top(ui, verdict_resp.response.rect);
         }
     }
 }
@@ -2429,7 +2443,7 @@ fn render_sensitivity_charts(
                             "Composite Kinematic Loss L(S) (Lower is Better)",
                         ))
                         .size(12.5)
-                        .strong()
+                        .bold()
                         .color(palette::TEXT_PRIMARY),
                     );
                     crate::gui::glossary::help_marker(
@@ -2503,7 +2517,7 @@ fn render_sensitivity_charts(
                     let y_val = y_max - (frac as f64) * (y_max - y_min);
                     painter.line_segment(
                         [Pos2::new(plot.min.x, y_px), Pos2::new(plot.max.x, y_px)],
-                        Stroke::new(0.7, Color32::from_rgba_unmultiplied(148, 159, 178, 30)),
+                        Stroke::new(1.0, palette::GRID_LINE),
                     );
                     painter.text(
                         Pos2::new(plot.min.x - 6.0, y_px),
@@ -2530,7 +2544,7 @@ fn render_sensitivity_charts(
                     painter.rect_filled(
                         Rect::from_min_max(Pos2::new(bx0, plot.min.y), Pos2::new(bx1, plot.max.y)),
                         Rounding::ZERO,
-                        Color32::from_rgba_unmultiplied(52, 211, 153, 28),
+                        palette::GREEN.linear_multiply(0.14),
                     );
 
                     let mut curve_pts = Vec::with_capacity(48);
@@ -2545,7 +2559,7 @@ fn render_sensitivity_charts(
                     if curve_pts.len() >= 2 {
                         painter.add(Shape::line(
                             curve_pts,
-                            Stroke::new(2.0, palette::CYAN),
+                            Stroke::new(2.0, palette::accent()),
                         ));
                     }
 
@@ -2567,7 +2581,7 @@ fn render_sensitivity_charts(
                 for (cm, loss) in &pts {
                     let p = Pos2::new(map_x(*cm), map_y(*loss));
                     painter.circle_filled(p, 4.5, palette::TEXT_PRIMARY);
-                    painter.circle_stroke(p, 4.5, Stroke::new(1.5, palette::CYAN));
+                    painter.circle_stroke(p, 4.5, Stroke::new(1.5, palette::accent()));
                     painter.text(
                         Pos2::new(p.x, plot.max.y + 12.0),
                         Align2::CENTER_CENTER,
@@ -2594,7 +2608,7 @@ fn render_sensitivity_charts(
                             "Overshoot / Undershoot Crossover & Tremor",
                         ))
                         .size(12.5)
-                        .strong()
+                        .bold()
                         .color(palette::TEXT_PRIMARY),
                     );
                     crate::gui::glossary::help_marker(
@@ -2602,7 +2616,7 @@ fn render_sensitivity_charts(
                         crate::gui::glossary::texts::SENS_CROSSOVER_TREMOR_CURVE,
                     );
                     ui.label(RichText::new(tr(lang, "●过冲%", "●Over%")).size(10.0).color(palette::RED));
-                    ui.label(RichText::new(tr(lang, "●欠冲%", "●Under%")).size(10.0).color(palette::SKY));
+                    ui.label(RichText::new(tr(lang, "●欠冲%", "●Under%")).size(10.0).color(palette::chart_secondary()));
                     ui.label(RichText::new(tr(lang, "●震颤×200", "●Tremor×200")).size(10.0).color(palette::AMBER));
                 });
                 ui.add_space(4.0);
@@ -2670,7 +2684,7 @@ fn render_sensitivity_charts(
                     let y_val = y_max * (1.0 - frac as f64);
                     painter.line_segment(
                         [Pos2::new(plot.min.x, y_px), Pos2::new(plot.max.x, y_px)],
-                        Stroke::new(0.7, Color32::from_rgba_unmultiplied(148, 159, 178, 30)),
+                        Stroke::new(1.0, palette::GRID_LINE),
                     );
                     painter.text(
                         Pos2::new(plot.min.x - 5.0, y_px),
@@ -2700,14 +2714,14 @@ fn render_sensitivity_charts(
 
                 if over_pts.len() >= 2 {
                     painter.add(Shape::line(over_pts.clone(), Stroke::new(1.8, palette::RED)));
-                    painter.add(Shape::line(under_pts.clone(), Stroke::new(1.8, palette::SKY)));
+                    painter.add(Shape::line(under_pts.clone(), Stroke::new(1.8, palette::chart_secondary())));
                     painter.add(Shape::line(trem_pts.clone(), Stroke::new(1.6, palette::AMBER)));
                 }
                 for p in over_pts {
                     painter.circle_filled(p, 3.2, palette::RED);
                 }
                 for p in under_pts {
-                    painter.circle_filled(p, 3.2, palette::SKY);
+                    painter.circle_filled(p, 3.2, palette::chart_secondary());
                 }
                 for p in trem_pts {
                     painter.circle_filled(p, 3.0, palette::AMBER);
@@ -2737,7 +2751,7 @@ fn render_bucket_comparison_table(
                     "Multi-Step 6D Objective Biomechanical Matrix (Warmup Auto-Dropped)",
                 ))
                 .size(13.5)
-                .strong()
+                .bold()
                 .color(palette::TEXT_PRIMARY),
             );
             ui.add_space(6.0);
@@ -2779,7 +2793,7 @@ fn render_bucket_comparison_table(
                                 ui.label(
                                     RichText::new(h)
                                         .size(11.0)
-                                        .strong()
+                                        .bold()
                                         .color(palette::TEXT_SECONDARY),
                                 );
                             }
@@ -2798,8 +2812,8 @@ fn render_bucket_comparison_table(
                                 ui.label(
                                     RichText::new(format!("{:.2} cm", b.cm_per_360))
                                         .size(11.5)
-                                        .strong()
-                                        .color(palette::CYAN),
+                                        .bold()
+                                        .color(palette::accent()),
                                 );
                                 ui.label(RichText::new(gs_txt).size(11.5).color(palette::TEXT_PRIMARY));
                                 ui.label(
@@ -2826,7 +2840,7 @@ fn render_bucket_comparison_table(
                                     .color(if b.overshoot_pct > b.undershoot_pct + 8.0 {
                                         palette::RED
                                     } else if b.undershoot_pct > b.overshoot_pct + 8.0 {
-                                        palette::SKY
+                                        palette::chart_secondary()
                                     } else {
                                         palette::TEXT_PRIMARY
                                     }),

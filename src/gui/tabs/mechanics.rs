@@ -7,7 +7,7 @@ use eframe::egui::{self, *};
 use crate::gui::app::{TabSharedContext, TelemetryTab};
 use crate::gui::data::*;
 use crate::gui::i18n::{tr, UiLang};
-use crate::gui::theme::palette;
+use crate::gui::theme::{palette, RichTextExt};
 use crate::gui::widgets::*;
 use crate::types::*;
 
@@ -69,7 +69,7 @@ impl TelemetryTab for MechanicsFatigueTab {
                 tr(lang, "路径效率", "Path Eff"),
                 report.target_switching.avg_path_efficiency_ratio * 100.0
             ),
-            palette::CYAN,
+            palette::accent(),
             |ui| {
                 let sw = &report.target_switching;
                 ui.columns(3, |cols| {
@@ -91,7 +91,7 @@ impl TelemetryTab for MechanicsFatigueTab {
                         if eff_pct >= 88.0 {
                             palette::GREEN
                         } else if eff_pct >= 78.0 {
-                            palette::CYAN
+                            palette::accent()
                         } else {
                             palette::AMBER
                         },
@@ -159,7 +159,7 @@ impl TelemetryTab for MechanicsFatigueTab {
                                 "数值越接近 0 表示轨迹越平滑流畅",
                                 "Closer to 0 indicates smoother motion",
                             ),
-                            palette::CYAN,
+                            palette::accent(),
                             crate::gui::glossary::texts::JERK,
                         );
                         ui.add_space(8.0);
@@ -275,19 +275,19 @@ fn draw_click_pull_compass(
         painter.circle_stroke(
             center,
             radius * 0.5,
-            Stroke::new(0.9, Color32::from_rgba_unmultiplied(100, 116, 139, 80)),
+            Stroke::new(1.0, palette::GRID_LINE),
         );
         // 0.15R 警戒环（满量程按 0.30R 映射）
         draw_dashed_circle(
             &painter,
             center,
             radius * 0.5,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(239, 68, 68, 120)),
+            Stroke::new(1.0, palette::RED.linear_multiply(0.6)),
             36,
         );
 
         // 十字准星
-        let cross = Stroke::new(0.9, Color32::from_rgba_unmultiplied(148, 163, 184, 70));
+        let cross = Stroke::new(1.0, palette::AXIS_LINE);
         painter.line_segment(
             [Pos2::new(center.x - radius, center.y), Pos2::new(center.x + radius, center.y)],
             cross,
@@ -319,7 +319,7 @@ fn draw_click_pull_compass(
             } else if avg_drift_norm > 0.08 {
                 palette::AMBER
             } else {
-                palette::CYAN
+                palette::accent()
             };
             draw_arrow(&painter, center, tip, Stroke::new(2.6, vec_color), 8.5);
         }
@@ -330,7 +330,7 @@ fn draw_click_pull_compass(
             ui.label(
                 RichText::new(tr(lang, "点击前 12ms 牵拉诊断", "Pre-Click 12ms Pull Diagnosis"))
                     .size(13.0)
-                    .strong()
+                    .bold()
                     .color(palette::TEXT_PRIMARY),
             );
             ui.add_space(6.0);
@@ -341,7 +341,7 @@ fn draw_click_pull_compass(
                     dominant_dir
                 ))
                 .size(12.0)
-                .strong()
+                .bold()
                 .color(palette::AMBER),
             );
             ui.add_space(4.0);
@@ -355,7 +355,7 @@ fn draw_click_pull_compass(
                 .color(if avg_drift_norm > 0.15 {
                     palette::RED
                 } else {
-                    palette::CYAN
+                    palette::accent()
                 }),
             );
             ui.add_space(4.0);
@@ -365,7 +365,7 @@ fn draw_click_pull_compass(
                     UiLang::En => format!("Tension-Induced Misses: {}", tension_misses),
                 })
                 .size(12.5)
-                .strong()
+                .bold()
                 .color(if tension_misses > 0 {
                     palette::RED
                 } else {
@@ -424,7 +424,7 @@ fn draw_fatigue_segments_section(ui: &mut egui::Ui, segments: &[FatigueSegment],
             tr(lang, "平均 TTK (ms)", "Avg TTK (ms)"),
             &labels,
             &ttk_vals,
-            palette::CYAN,
+            palette::accent(),
             "ms",
             None,
         );

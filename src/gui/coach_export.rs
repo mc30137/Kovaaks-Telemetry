@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
-    self, Align, Color32, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2,
+    self, Align, Color32, Layout, Margin, Pos2, RichText, Rounding, Sense, Stroke, Vec2,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,8 +36,8 @@ use crate::gui::settings::{
 use crate::gui::replay_math::{
     angular_speed_deg_s, collider_half_extent_cm, project_ray_to_target_plane, ReplaySequence,
 };
-use crate::gui::theme::palette;
-use crate::gui::widgets::{render_mini_pill, render_segmented_pill_bar, truncate_str};
+use crate::gui::theme::{palette, RichTextExt};
+use crate::gui::widgets::{lerp_color, paint_specular_top, render_mini_pill, render_segmented_pill_bar, truncate_str};
 use crate::types::{
     replay_collider_kind, AiCoachSessionReport, SessionReplayData, TrackingDirectionalSectorStats,
 };
@@ -2486,7 +2486,7 @@ impl CoachExportModal {
                 ui.painter().rect_filled(
                     rect,
                     Rounding::ZERO,
-                    Color32::from_rgba_unmultiplied(6, 9, 14, 200),
+                    Color32::from_rgba_premultiplied(2, 2, 3, 200),
                 );
             })
             .response;
@@ -2507,9 +2507,9 @@ impl CoachExportModal {
             .movable(false)
             .fixed_pos(modal_pos)
             .show(ctx, |ui| {
-                egui::Frame::none()
+                let overlay_resp = egui::Frame::none()
                     .fill(palette::BG_PANEL)
-                    .stroke(Stroke::new(1.5, palette::BORDER_ACCENT))
+                    .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
                     .rounding(Rounding::same(14.0))
                     .shadow(egui::epaint::Shadow {
                         offset: Vec2::new(0.0, 10.0),
@@ -2550,7 +2550,7 @@ impl CoachExportModal {
                                             "AI Coach · Session Export & Analysis Hub",
                                         ))
                                         .size(18.0)
-                                        .strong()
+                                        .bold()
                                         .color(palette::TEXT_PRIMARY),
                                     );
                                     ui.add_space(6.0);
@@ -2570,7 +2570,7 @@ impl CoachExportModal {
                                             tr(lang, "已导出", "Exported"),
                                             count_exported
                                         ),
-                                        palette::SKY,
+                                        palette::chart_secondary(),
                                     );
                                     render_mini_pill(
                                         ui,
@@ -2598,11 +2598,11 @@ impl CoachExportModal {
                                     .add(
                                         egui::Button::new(
                                             RichText::new(tr(lang, "× 关闭", "× Close"))
-                                                .strong()
+                                                .bold()
                                                 .color(palette::TEXT_PRIMARY),
                                         )
                                         .fill(palette::BG_CARD_ALT)
-                                        .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
+                                        .stroke(Stroke::NONE)
                                         .rounding(Rounding::same(8.0))
                                         .min_size(Vec2::new(78.0, 28.0)),
                                     )
@@ -2713,7 +2713,7 @@ impl CoachExportModal {
                             render_mini_pill(
                                 ui,
                                 tr(lang, "已导出（青蓝）", "Exported (Sky)"),
-                                palette::SKY,
+                                palette::chart_secondary(),
                             );
                             render_mini_pill(
                                 ui,
@@ -2918,19 +2918,19 @@ impl CoachExportModal {
 
                                     let (bg, border, title_color) = match status {
                                         CoachSessionStatus::Analyzed => (
-                                            Color32::from_rgba_unmultiplied(52, 211, 153, 8),
+                                            palette::GREEN.linear_multiply(0.05),
                                             palette::GREEN.linear_multiply(0.55),
                                             palette::TEXT_PRIMARY,
                                         ),
                                         CoachSessionStatus::Exported => (
-                                            Color32::from_rgba_unmultiplied(56, 189, 248, 16),
-                                            palette::SKY.linear_multiply(0.75),
-                                            palette::SKY,
+                                            palette::chart_secondary().linear_multiply(0.08),
+                                            palette::chart_secondary().linear_multiply(0.75),
+                                            palette::chart_secondary(),
                                         ),
                                         CoachSessionStatus::NotExported => (
                                             palette::BG_CARD,
                                             if checked {
-                                                palette::CYAN
+                                                palette::accent()
                                             } else {
                                                 palette::BORDER
                                             },
@@ -2973,7 +2973,7 @@ impl CoachExportModal {
                                                                     38,
                                                                 ))
                                                                 .size(13.0)
-                                                                .strong()
+                                                                .bold()
                                                                 .color(title_color),
                                                             );
                                                             render_mini_pill(
@@ -3029,7 +3029,7 @@ impl CoachExportModal {
                                                                 palette::GREEN
                                                             }
                                                             CoachSessionStatus::Exported => {
-                                                                palette::SKY
+                                                                palette::chart_secondary()
                                                             }
                                                             CoachSessionStatus::NotExported => {
                                                                 palette::TEXT_MUTED
@@ -3048,7 +3048,7 @@ impl CoachExportModal {
                                                                 "Export Full Replay",
                                                             ))
                                                             .size(10.5)
-                                                            .strong()
+                                                            .bold()
                                                             .color(palette::VIOLET),
                                                         )
                                                         .fill(palette::BG_CARD_ALT)
@@ -3118,9 +3118,10 @@ impl CoachExportModal {
                         if let Some((is_err, ref msg)) = self.feedback {
                             ui.add_space(6.0);
                             let col = if is_err { palette::RED } else { palette::GREEN };
-                            ui.label(RichText::new(msg).size(11.5).strong().color(col));
+                            ui.label(RichText::new(msg).size(11.5).bold().color(col));
                         }
                     });
+                paint_specular_top(ui, overlay_resp.response.rect);
             });
 
         // 3. 若用户点击了某分区的「? 使用说明」或某局的「导出完整回放」，在最顶层渲染二级弹窗
@@ -3143,7 +3144,7 @@ impl CoachExportModal {
     fn render_shared_tier_bar(&mut self, ui: &mut egui::Ui, lang: UiLang) {
         egui::Frame::none()
             .fill(palette::BG_CARD)
-            .stroke(Stroke::new(1.0, palette::CYAN.linear_multiply(0.45)))
+            .stroke(Stroke::new(1.0, palette::BORDER))
             .rounding(Rounding::same(10.0))
             .inner_margin(Margin::symmetric(12.0, 7.0))
             .show(ui, |ui| {
@@ -3152,27 +3153,38 @@ impl CoachExportModal {
                     ui.label(
                         RichText::new(tr(lang, "回放与 Token 档位", "Replay & Token Tier"))
                             .size(13.0)
-                            .strong()
+                            .bold()
                             .color(palette::TEXT_PRIMARY),
                     );
                     render_mini_pill(
                         ui,
                         tr(lang, "本地 Agent 主力 · 网页端共用", "Local Agent Primary · Shared"),
-                        palette::CYAN,
+                        palette::accent(),
                     );
                     ui.add_space(6.0);
 
-                    // 批量档位胶囊由 `BATCH_TIERS` 驱动，且每颗胶囊独立挂载详细悬停说明
+                    // 批量档位胶囊由 `BATCH_TIERS` 驱动，统一采用 Apple 140ms 分段滑块动画并挂载独立悬停说明
+                    let tier_bar_id = ui.auto_id_with("coach_tier_bar");
                     egui::Frame::none()
                         .fill(palette::BG_ROOT)
-                        .stroke(Stroke::new(1.0, palette::BORDER))
-                        .rounding(Rounding::same(16.0))
-                        .inner_margin(Margin::symmetric(4.0, 3.0))
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(11.0))
+                        .inner_margin(Margin::symmetric(3.0, 3.0))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                                for &tier in &AiReplayDetailTier::BATCH_TIERS {
+                                ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                                for (idx, &tier) in AiReplayDetailTier::BATCH_TIERS.iter().enumerate() {
                                     let active = self.batch_replay_tier == tier;
+                                    let t = ui
+                                        .ctx()
+                                        .animate_bool_with_time(tier_bar_id.with(idx), active, 0.14);
+                                    let fill = lerp_color(
+                                        Color32::TRANSPARENT,
+                                        palette::BG_RAISED,
+                                        t,
+                                    );
+                                    let text_col =
+                                        lerp_color(palette::TEXT_SECONDARY, palette::TEXT_PRIMARY, t);
                                     let label = match tier {
                                         AiReplayDetailTier::Tier1Summary => tr(
                                             lang,
@@ -3185,25 +3197,32 @@ impl CoachExportModal {
                                             "L2 Key Replay (~4,500 Tokens/run · Recommended)",
                                         ),
                                     };
+                                    let pill_rounding = Rounding::same(12.0);
                                     let btn = egui::Button::new(
-                                        RichText::new(label).size(11.5).strong().color(
-                                            if active {
-                                                palette::TEXT_DARK
-                                            } else {
-                                                palette::TEXT_SECONDARY
-                                            },
-                                        ),
+                                        RichText::new(label).size(11.5).bold().color(text_col),
                                     )
-                                    .fill(if active {
-                                        palette::TEXT_PRIMARY
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
+                                    .fill(fill)
                                     .stroke(Stroke::NONE)
-                                    .rounding(Rounding::same(13.0))
+                                    .rounding(pill_rounding)
                                     .min_size(Vec2::new(0.0, 24.0));
-                                    if ui
-                                        .add(btn)
+                                    let resp = ui.add(btn);
+                                    if resp.hovered() && !active {
+                                        ui.painter().rect_filled(
+                                            resp.rect,
+                                            pill_rounding,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                                        );
+                                    }
+                                    if t > 0.05 && resp.rect.width() > 20.0 {
+                                        ui.painter().line_segment(
+                                            [
+                                                Pos2::new(resp.rect.min.x + 8.0, resp.rect.min.y + 1.0),
+                                                Pos2::new(resp.rect.max.x - 8.0, resp.rect.min.y + 1.0),
+                                            ],
+                                            Stroke::new(1.0, palette::SPECULAR_TOP.linear_multiply(t)),
+                                        );
+                                    }
+                                    if resp
                                         .on_hover_text(tier.hover_detail_i18n(lang))
                                         .clicked()
                                         && !active
@@ -3266,7 +3285,7 @@ impl CoachExportModal {
 
         egui::Frame::none()
             .fill(palette::BG_CARD)
-            .stroke(Stroke::new(1.0, palette::CYAN.linear_multiply(0.55)))
+            .stroke(Stroke::new(1.0, palette::BORDER))
             .rounding(Rounding::same(10.0))
             .inner_margin(Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
@@ -3275,15 +3294,15 @@ impl CoachExportModal {
                     ui.label(
                         RichText::new(tr(lang, "给本地 Agent", "For Local Agent"))
                             .size(13.5)
-                            .strong()
-                            .color(palette::CYAN),
+                            .bold()
+                            .color(palette::accent()),
                     );
                     render_mini_pill(
                         ui,
                         tr(lang, "JSON · 状态同步", "JSON · State Sync"),
-                        palette::CYAN,
+                        palette::accent(),
                     );
-                    render_mini_pill(ui, tier_badge, palette::SKY);
+                    render_mini_pill(ui, tier_badge, palette::chart_secondary());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let help_btn = egui::Button::new(
                             RichText::new(tr(lang, "? 使用说明", "? Guide"))
@@ -3291,7 +3310,7 @@ impl CoachExportModal {
                                 .color(palette::TEXT_PRIMARY),
                         )
                         .fill(palette::BG_CARD_ALT)
-                        .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
+                        .stroke(Stroke::NONE)
                         .rounding(Rounding::same(6.0));
                         if ui.add(help_btn).clicked() {
                             self.active_help_topic = Some(CoachHelpTopic::LocalAgent);
@@ -3321,11 +3340,11 @@ impl CoachExportModal {
                     let one_click_btn = egui::Button::new(
                         RichText::new(one_click_label)
                             .size(12.0)
-                            .strong()
+                            .bold()
                             .color(palette::TEXT_DARK),
                     )
                     .fill(if unexported_len > 0 {
-                        palette::CYAN
+                        palette::accent()
                     } else {
                         palette::TEXT_MUTED
                     })
@@ -3392,11 +3411,11 @@ impl CoachExportModal {
                     let sel_btn = egui::Button::new(
                         RichText::new(sel_label)
                             .size(11.5)
-                            .strong()
+                            .bold()
                             .color(palette::TEXT_PRIMARY),
                     )
                     .fill(palette::BG_CARD_ALT)
-                    .stroke(Stroke::new(1.0, palette::SKY))
+                    .stroke(Stroke::new(1.0, palette::chart_secondary()))
                     .rounding(Rounding::same(8.0))
                     .min_size(Vec2::new(0.0, 29.0));
 
@@ -3458,7 +3477,7 @@ impl CoachExportModal {
                             .color(palette::TEXT_SECONDARY),
                     )
                     .fill(palette::BG_ROOT)
-                    .stroke(Stroke::new(1.0, palette::BORDER))
+                    .stroke(Stroke::NONE)
                     .rounding(Rounding::same(8.0))
                     .min_size(Vec2::new(0.0, 29.0));
                     if ui.add(open_btn).clicked() {
@@ -3475,7 +3494,7 @@ impl CoachExportModal {
                         sel_tokens,
                         unexported_len,
                         unexp_tokens,
-                        palette::CYAN,
+                        palette::accent(),
                     );
                 });
             });
@@ -3505,7 +3524,7 @@ impl CoachExportModal {
 
         egui::Frame::none()
             .fill(palette::BG_CARD)
-            .stroke(Stroke::new(1.0, palette::VIOLET.linear_multiply(0.65)))
+            .stroke(Stroke::new(1.0, palette::BORDER))
             .rounding(Rounding::same(10.0))
             .inner_margin(Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
@@ -3514,7 +3533,7 @@ impl CoachExportModal {
                     ui.label(
                         RichText::new(tr(lang, "使用网页端 AI", "For Web AI Chat"))
                             .size(13.5)
-                            .strong()
+                            .bold()
                             .color(palette::VIOLET),
                     );
                     render_mini_pill(
@@ -3529,7 +3548,7 @@ impl CoachExportModal {
                                 .color(palette::TEXT_PRIMARY),
                         )
                         .fill(palette::BG_CARD_ALT)
-                        .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
+                        .stroke(Stroke::NONE)
                         .rounding(Rounding::same(6.0));
                         if ui.add(help_btn).clicked() {
                             self.active_help_topic = Some(CoachHelpTopic::WebAi);
@@ -3584,7 +3603,7 @@ impl CoachExportModal {
                     let web_sel_btn = egui::Button::new(
                         RichText::new(web_sel_label)
                             .size(12.0)
-                            .strong()
+                            .bold()
                             .color(palette::TEXT_DARK),
                     )
                     .fill(if selected_len > 0 {
@@ -3667,7 +3686,7 @@ impl CoachExportModal {
                     let web_unexp_btn = egui::Button::new(
                         RichText::new(web_unexp_label)
                             .size(11.5)
-                            .strong()
+                            .bold()
                             .color(palette::TEXT_PRIMARY),
                     )
                     .fill(palette::BG_CARD_ALT)
@@ -3732,11 +3751,11 @@ impl CoachExportModal {
                     let open_web_btn = egui::Button::new(
                         RichText::new(tr(lang, "打开导出文件位置", "Open Export Location"))
                             .size(11.5)
-                            .strong()
-                            .color(palette::SKY),
+                            .bold()
+                            .color(palette::chart_secondary()),
                     )
                     .fill(palette::BG_ROOT)
-                    .stroke(Stroke::new(1.0, palette::SKY.linear_multiply(0.7)))
+                    .stroke(Stroke::new(1.0, palette::chart_secondary().linear_multiply(0.7)))
                     .rounding(Rounding::same(8.0))
                     .min_size(Vec2::new(0.0, 29.0));
                     if ui.add(open_web_btn).clicked() {
@@ -3789,7 +3808,7 @@ impl CoachExportModal {
                 ui.painter().rect_filled(
                     rect,
                     Rounding::ZERO,
-                    Color32::from_rgba_unmultiplied(4, 6, 10, 175),
+                    Color32::from_rgba_premultiplied(1, 1, 2, 175),
                 );
             })
             .response;
@@ -3803,7 +3822,7 @@ impl CoachExportModal {
         let help_pos = screen_rect.center() - help_size * 0.5;
 
         let accent = match topic {
-            CoachHelpTopic::LocalAgent => palette::CYAN,
+            CoachHelpTopic::LocalAgent => palette::accent(),
             CoachHelpTopic::WebAi => palette::VIOLET,
         };
         let title = match topic {
@@ -3823,7 +3842,7 @@ impl CoachExportModal {
             .show(ctx, |ui| {
                 egui::Frame::none()
                     .fill(palette::BG_PANEL)
-                    .stroke(Stroke::new(1.5, accent))
+                    .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
                     .rounding(Rounding::same(12.0))
                     .shadow(egui::epaint::Shadow {
                         offset: Vec2::new(0.0, 8.0),
@@ -3837,7 +3856,7 @@ impl CoachExportModal {
                         ui.set_max_size(help_size);
 
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).size(16.0).strong().color(accent));
+                            ui.label(RichText::new(title).size(16.0).bold().color(accent));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
                                     .button(tr(lang, "× 关闭", "× Close"))
@@ -3882,7 +3901,7 @@ impl CoachExportModal {
                                                     "Includes AGENTS.md, CLAUDE.md, DATA_SCHEMA.md, ac_brief.py, and memory/ templates."
                                                 )
                                             ),
-                                            palette::CYAN,
+                                            palette::accent(),
                                         );
                                         render_help_section(
                                             ui,
@@ -3939,7 +3958,7 @@ impl CoachExportModal {
                                                 ),
                                                 web_dir.display()
                                             ),
-                                            palette::SKY,
+                                            palette::chart_secondary(),
                                         );
                                         render_help_section(
                                             ui,
@@ -3961,7 +3980,7 @@ impl CoachExportModal {
                                 .add(
                                     egui::Button::new(
                                         RichText::new(tr(lang, "我知道了", "Got It"))
-                                            .strong()
+                                            .bold()
                                             .color(palette::TEXT_DARK),
                                     )
                                     .fill(accent)
@@ -4007,7 +4026,7 @@ impl CoachExportModal {
                 ui.painter().rect_filled(
                     rect,
                     Rounding::ZERO,
-                    Color32::from_rgba_unmultiplied(4, 6, 10, 185),
+                    Color32::from_rgba_premultiplied(1, 1, 2, 185),
                 );
             })
             .response;
@@ -4026,9 +4045,9 @@ impl CoachExportModal {
             .interactable(true)
             .fixed_pos(dlg_pos)
             .show(ctx, |ui| {
-                egui::Frame::none()
+                let tier3_resp = egui::Frame::none()
                     .fill(palette::BG_PANEL)
-                    .stroke(Stroke::new(1.5, palette::VIOLET))
+                    .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
                     .rounding(Rounding::same(12.0))
                     .shadow(egui::epaint::Shadow {
                         offset: Vec2::new(0.0, 8.0),
@@ -4049,7 +4068,7 @@ impl CoachExportModal {
                                     "Confirm Tier 3 Full-Run Trajectory Export",
                                 ))
                                 .size(16.0)
-                                .strong()
+                                .bold()
                                 .color(palette::VIOLET),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4137,7 +4156,7 @@ impl CoachExportModal {
                                             format_token_count(confirm.est_raw_125hz_tokens)
                                         ),
                                     },
-                                    palette::SKY,
+                                    palette::chart_secondary(),
                                 );
 
                                 let rec_color = if confirm.is_beam_or_tracking {
@@ -4166,7 +4185,7 @@ impl CoachExportModal {
                             ui.label(
                                 RichText::new(tr(lang, "导出目标:", "Export Target:"))
                                     .size(11.5)
-                                    .strong()
+                                    .bold()
                                     .color(palette::TEXT_SECONDARY),
                             );
                             let mut target_val = self.tier3_export_target;
@@ -4213,7 +4232,7 @@ impl CoachExportModal {
                                 .add(
                                     egui::Button::new(
                                         RichText::new(primary_btn_label)
-                                            .strong()
+                                            .bold()
                                             .color(palette::TEXT_DARK),
                                     )
                                     .fill(palette::VIOLET)
@@ -4233,11 +4252,11 @@ impl CoachExportModal {
                                             "改用二档导出此局 (省流推荐)",
                                             "Use Tier 2 Instead (Recommended)",
                                         ))
-                                        .strong()
+                                        .bold()
                                         .color(palette::TEXT_PRIMARY),
                                     )
                                     .fill(palette::BG_CARD_ALT)
-                                    .stroke(Stroke::new(1.0, palette::CYAN))
+                                    .stroke(Stroke::new(1.0, palette::accent()))
                                     .rounding(Rounding::same(8.0))
                                     .min_size(Vec2::new(165.0, 29.0)),
                                 )
@@ -4254,6 +4273,7 @@ impl CoachExportModal {
                             }
                         });
                     });
+                paint_specular_top(ui, tier3_resp.response.rect);
             });
 
         if let Some(chosen_tier) = execute_tier {
@@ -4348,7 +4368,7 @@ fn render_token_estimate_pill(
     unexp_tokens: usize,
     accent: Color32,
 ) {
-    let (text, fg, stroke_col) = if selected_len > 0 {
+    let (text, fg) = if selected_len > 0 {
         let label = match lang {
             UiLang::Zh => format!(
                 "AI 分析约需 {} Token（已选 {} 局）",
@@ -4361,7 +4381,7 @@ fn render_token_estimate_pill(
                 selected_len
             ),
         };
-        (label, accent, accent.linear_multiply(0.55))
+        (label, accent)
     } else if unexported_len > 0 {
         let label = match lang {
             UiLang::Zh => format!(
@@ -4375,10 +4395,10 @@ fn render_token_estimate_pill(
                 unexported_len
             ),
         };
-        (label, palette::SKY, palette::SKY.linear_multiply(0.45))
+        (label, palette::chart_secondary())
     } else {
         let label = tr(lang, "AI 分析约需 0 Token", "~0 Tokens for AI").to_string();
-        (label, palette::TEXT_MUTED, palette::BORDER)
+        (label, palette::TEXT_MUTED)
     };
 
     let hover = match lang {
@@ -4399,12 +4419,12 @@ fn render_token_estimate_pill(
     };
 
     egui::Frame::none()
-        .fill(palette::BG_ROOT)
-        .stroke(Stroke::new(1.0, stroke_col))
+        .fill(palette::BG_CARD_ALT)
+        .stroke(Stroke::NONE)
         .rounding(Rounding::same(8.0))
         .inner_margin(Margin::symmetric(8.0, 5.0))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(fg))
+            ui.label(RichText::new(text).size(11.0).bold().color(fg))
                 .on_hover_text(hover);
         });
 }
@@ -4413,7 +4433,7 @@ fn render_help_section(ui: &mut egui::Ui, heading: &str, body: &str, body_color:
     ui.label(
         RichText::new(heading)
             .size(12.5)
-            .strong()
+            .bold()
             .color(palette::TEXT_PRIMARY),
     );
     ui.add_space(2.0);

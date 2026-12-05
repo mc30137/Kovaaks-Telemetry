@@ -7,7 +7,7 @@ use eframe::egui::{self, *};
 use crate::gui::app::{TabSharedContext, TelemetryTab};
 use crate::gui::data::*;
 use crate::gui::i18n::{tr, UiLang};
-use crate::gui::theme::palette;
+use crate::gui::theme::{palette, RichTextExt};
 use crate::gui::widgets::*;
 use crate::types::*;
 
@@ -38,7 +38,7 @@ impl PolarMetric {
             Self::Accuracy => palette::GREEN,
             Self::Overshoot => palette::RED,
             Self::Undershoot => palette::AMBER,
-            Self::PeakVel => palette::CYAN,
+            Self::PeakVel => palette::accent(),
             Self::PathEff => palette::VIOLET,
             Self::SampleCount => palette::TEAL,
         }
@@ -89,7 +89,7 @@ impl TrackingPolarMetric {
     fn color(self) -> Color32 {
         match self {
             Self::TimeOnTarget => palette::GREEN,
-            Self::VelocityGain => palette::CYAN,
+            Self::VelocityGain => palette::accent(),
             Self::RmseDeg => palette::RED,
             Self::LagPct => palette::AMBER,
             Self::LeadPct => palette::ORANGE,
@@ -364,7 +364,7 @@ impl Polar8WayTab {
         );
 
         // 4 层同心网格环
-        let grid_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(100, 116, 139, 75));
+        let grid_stroke = Stroke::new(1.0, palette::GRID_LINE);
         for ring in 1..=4 {
             let r = radius * (ring as f32 / 4.0);
             painter.circle_stroke(center, r, grid_stroke);
@@ -457,8 +457,8 @@ impl Polar8WayTab {
                             UiLang::Zh => format!("方向 {}  (样本 {} 发)", dir_name, st.count),
                             UiLang::En => format!("Direction {}  ({} shots)", dir_name, st.count),
                         })
-                        .strong()
-                        .color(palette::CYAN),
+                        .bold()
+                        .color(palette::accent()),
                     );
                     ui.label(format!(
                         "{}: {:.1}%",
@@ -506,7 +506,7 @@ impl Polar8WayTab {
         );
 
         // 4 层同心网格环
-        let grid_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(100, 116, 139, 75));
+        let grid_stroke = Stroke::new(1.0, palette::GRID_LINE);
         for ring in 1..=4 {
             let r = radius * (ring as f32 / 4.0);
             painter.circle_stroke(center, r, grid_stroke);
@@ -635,8 +635,8 @@ impl Polar8WayTab {
                                 st.sample_frames
                             ),
                         })
-                        .strong()
-                        .color(palette::CYAN),
+                        .bold()
+                        .color(palette::accent()),
                     );
                     ui.label(format!(
                         "{}: {:.1}%",
@@ -711,7 +711,7 @@ impl Polar8WayTab {
                                 tr(lang, "速度增益均值", "Mean Vel Gain"),
                                 &format!("{:.3}x", tr_data.velocity_gain_mean),
                                 tr(lang, "1.0x 为完全同步", "1.0x = exact match"),
-                                palette::CYAN,
+                                palette::accent(),
                             );
                             render_kpi_card(
                                 &mut cols[2],
@@ -950,7 +950,7 @@ fn draw_anisotropy_table(
                 tr(lang, "峰值速度(°/s)", "Peak(°/s)"),
                 tr(lang, "路径效率", "Path Eff"),
             ] {
-                ui.label(RichText::new(h).size(11.5).strong().color(palette::CYAN));
+                ui.label(RichText::new(h).size(11.5).bold().color(palette::accent()));
             }
             ui.end_row();
 
@@ -968,7 +968,7 @@ fn draw_anisotropy_table(
                     (*dir).to_string()
                 };
 
-                ui.label(RichText::new(dir_label).strong().color(if is_worst_acc {
+                ui.label(RichText::new(dir_label).bold().color(if is_worst_acc {
                     palette::RED
                 } else if is_worst_over {
                     palette::AMBER
@@ -987,7 +987,7 @@ fn draw_anisotropy_table(
                 };
                 ui.label(
                     RichText::new(format!("{:.1}%", st.acc_pct))
-                        .strong()
+                        .bold()
                         .color(acc_color),
                 );
 
@@ -1000,7 +1000,7 @@ fn draw_anisotropy_table(
                 };
                 ui.label(
                     RichText::new(format!("{:.1}%", st.overshoot_pct))
-                        .strong()
+                        .bold()
                         .color(over_color),
                 );
 
@@ -1008,7 +1008,7 @@ fn draw_anisotropy_table(
                     RichText::new(format!("{:.1}%", st.undershoot_pct))
                         .color(palette::TEXT_SECONDARY),
                 );
-                ui.label(RichText::new(format!("{:.0}", st.avg_peak_vel)).color(palette::CYAN));
+                ui.label(RichText::new(format!("{:.0}", st.avg_peak_vel)).color(palette::accent()));
                 ui.label(
                     RichText::new(format!("{:.1}%", st.path_eff * 100.0)).color(palette::VIOLET),
                 );
@@ -1156,7 +1156,7 @@ fn draw_tracking_anisotropy_table(
                 tr(lang, "滞后率", "Lag %"),
                 tr(lang, "超前率", "Lead %"),
             ] {
-                ui.label(RichText::new(h).size(11.5).strong().color(palette::CYAN));
+                ui.label(RichText::new(h).size(11.5).bold().color(palette::accent()));
             }
             ui.end_row();
 
@@ -1182,7 +1182,7 @@ fn draw_tracking_anisotropy_table(
                     dir.to_string()
                 };
 
-                ui.label(RichText::new(dir_label).strong().color(if is_worst_tot {
+                ui.label(RichText::new(dir_label).bold().color(if is_worst_tot {
                     palette::RED
                 } else if is_worst_rmse {
                     palette::AMBER
@@ -1204,7 +1204,7 @@ fn draw_tracking_anisotropy_table(
                 };
                 ui.label(
                     RichText::new(format!("{:.1}%", st.time_on_target_pct))
-                        .strong()
+                        .bold()
                         .color(tot_color),
                 );
 
@@ -1217,11 +1217,11 @@ fn draw_tracking_anisotropy_table(
                 } else if st.velocity_gain_mean > 1.15 {
                     palette::RED
                 } else {
-                    palette::CYAN
+                    palette::accent()
                 };
                 ui.label(
                     RichText::new(format!("{:.2}x", st.velocity_gain_mean))
-                        .strong()
+                        .bold()
                         .color(gain_color),
                 );
 

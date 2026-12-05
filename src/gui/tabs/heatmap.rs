@@ -12,7 +12,7 @@ use crate::gui::app::{TabSharedContext, TelemetryTab};
 use crate::gui::data::*;
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::tabs::*;
-use crate::gui::theme::palette;
+use crate::gui::theme::{palette, RichTextExt};
 use crate::gui::widgets::*;
 use crate::types::*;
 
@@ -204,7 +204,7 @@ impl TelemetryTab for HeatmapTab {
         let acc_badge_color = if report.overall_summary.accuracy_pct >= 85.0 {
             palette::GREEN
         } else {
-            palette::CYAN
+            palette::accent()
         };
 
         let mut render_left = |ui: &mut egui::Ui| {
@@ -319,7 +319,7 @@ impl TelemetryTab for HeatmapTab {
                                 );
                                 render_legend_dot(
                                     ui,
-                                    palette::SKY,
+                                    Color32::from_rgb(56, 189, 248),
                                     tr(lang, "球外蓝点: 脱靶/偏靶", "Outer Dots: Misses"),
                                 );
                             });
@@ -420,22 +420,22 @@ impl TelemetryTab for HeatmapTab {
                                     }
                                     render_legend_dot(
                                         ui,
-                                        Color32::from_rgb(30, 58, 138),
+                                        Color32::from_rgb(56, 189, 248).linear_multiply(0.55),
                                         tr(lang, "低", "Low"),
                                     );
                                     render_legend_dot(
                                         ui,
-                                        Color32::from_rgb(16, 185, 129),
+                                        palette::GREEN,
                                         tr(lang, "中", "Med"),
                                     );
                                     render_legend_dot(
                                         ui,
-                                        Color32::from_rgb(250, 204, 21),
+                                        palette::GOLD,
                                         tr(lang, "高", "High"),
                                     );
                                     render_legend_dot(
                                         ui,
-                                        Color32::from_rgb(239, 68, 68),
+                                        palette::RED,
                                         tr(lang, "热点", "Hot"),
                                     );
                                 } else if self.color_by_landing_type {
@@ -468,7 +468,7 @@ impl TelemetryTab for HeatmapTab {
                                 }
                                 render_legend_dot(
                                     ui,
-                                    palette::CYAN,
+                                    palette::accent(),
                                     tr(lang, "命中质心", "Hit Centroid"),
                                 );
                                 render_legend_dot(
@@ -548,8 +548,8 @@ impl TelemetryTab for HeatmapTab {
             if let Some(share) = single_cell_spike_share(grid).filter(|v| *v > 0.30) {
                 ui.add_space(8.0);
                 Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(52, 38, 18, 180))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(180, 120, 42)))
+                    .fill(palette::AMBER.linear_multiply(0.14))
+                    .stroke(Stroke::NONE)
                     .rounding(Rounding::same(8.0))
                     .inner_margin(Margin::symmetric(10.0, 8.0))
                     .show(ui, |ui| {
@@ -569,7 +569,7 @@ impl TelemetryTab for HeatmapTab {
                                 )
                             ))
                             .size(10.5)
-                            .color(Color32::from_rgb(245, 190, 92)),
+                            .color(palette::AMBER),
                         );
                     });
             }
@@ -701,7 +701,7 @@ impl HeatmapTab {
                 ell_center,
                 rx,
                 ry,
-                Stroke::new(1.3, palette::CYAN.linear_multiply(0.85)),
+                Stroke::new(1.3, palette::accent().linear_multiply(0.85)),
                 56,
             );
         }
@@ -711,7 +711,7 @@ impl HeatmapTab {
                 center.x + hc.u.clamp(-vis_extent, vis_extent) * r_unit,
                 center.y - hc.v.clamp(-vis_extent, vis_extent) * r_unit,
             );
-            draw_cross_marker(&painter, hc_pos, 6.0, Stroke::new(2.0, palette::CYAN));
+            draw_cross_marker(&painter, hc_pos, 6.0, Stroke::new(2.0, palette::accent()));
             let mc = &report.accuracy_heatmap.miss_centroid;
             let mc_pos = Pos2::new(
                 center.x + mc.u.clamp(-vis_extent, vis_extent) * r_unit,
@@ -795,8 +795,8 @@ impl HeatmapTab {
                                     "Aimlabs 3D 靶面位置",
                                     "Aimlabs 3D Target Plane",
                                 ))
-                                .strong()
-                                .color(palette::CYAN),
+                                .bold()
+                                .color(palette::accent()),
                             );
                             ui.label(match lang {
                                 UiLang::Zh => format!(
@@ -835,8 +835,8 @@ impl HeatmapTab {
                                         "跟枪靶面停留密度",
                                         "Tracking Target Dwell Density",
                                     ))
-                                    .strong()
-                                    .color(palette::CYAN),
+                                    .bold()
+                                    .color(palette::accent()),
                                 );
                                 ui.label(match lang {
                                     UiLang::Zh => format!(
@@ -956,8 +956,8 @@ impl HeatmapTab {
             let intensity = (pct / rose_max).clamp(0.0, 1.0);
             let wedge_outer = r_rose_inner + (r_rose_outer - r_rose_inner) * (0.22 + 0.78 * intensity);
             let fill = lerp_color(
-                Color32::from_rgba_unmultiplied(45, 58, 80, 90),
-                Color32::from_rgba_unmultiplied(239, 68, 68, 200),
+                palette::BG_RAISED.linear_multiply(0.7),
+                palette::RED.linear_multiply(0.85),
                 intensity,
             );
             draw_annular_sector(
@@ -968,7 +968,7 @@ impl HeatmapTab {
                 deg_center - 20.5,
                 deg_center + 20.5,
                 fill,
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+                Stroke::new(1.0, palette::BORDER),
             );
 
             // 扇区外标
@@ -992,12 +992,12 @@ impl HeatmapTab {
         painter.circle_filled(
             center,
             r_outer_miss,
-            Color32::from_rgba_unmultiplied(24, 30, 42, 220),
+            palette::BG_CANVAS,
         );
         painter.circle_stroke(
             center,
             r_outer_miss,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(100, 116, 139, 100)),
+            Stroke::new(1.0, palette::BORDER_STRONG),
         );
 
         // 2b. 连续跟枪 2D 停留密度云图（位于底圆之上、参考环之下，保证环线与质心清晰可见）
@@ -1085,7 +1085,7 @@ impl HeatmapTab {
         };
 
         // r = 1.5 近距脱靶参考环
-        let near_miss_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 158, 11, 95));
+        let near_miss_stroke = Stroke::new(1.0, palette::ORANGE.linear_multiply(0.55));
         if collider_kind == replay_collider_kind::SPHERE {
             draw_dashed_circle(&painter, center, r_unit * 1.5, near_miss_stroke, 48);
         } else {
@@ -1096,22 +1096,22 @@ impl HeatmapTab {
         let target_fill = if density_mode {
             None
         } else {
-            Some(Color32::from_rgba_unmultiplied(34, 197, 94, 24))
+            Some(palette::GREEN.linear_multiply(0.12))
         };
         draw_target_ring(r_unit, target_fill, Stroke::new(1.6, palette::GREEN));
         draw_target_ring(
             r_unit * 0.66,
             None,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 80)),
+            Stroke::new(1.0, palette::chart_secondary().linear_multiply(0.4)),
         );
         draw_target_ring(
             r_unit * 0.33,
             None,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 120)),
+            Stroke::new(1.0, palette::chart_secondary().linear_multiply(0.6)),
         );
 
         // 十字坐标轴
-        let axis_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(148, 163, 184, 65));
+        let axis_stroke = Stroke::new(1.0, palette::AXIS_LINE);
         painter.line_segment(
             [
                 Pos2::new(center.x - r_outer_miss, center.y),
@@ -1155,7 +1155,7 @@ impl HeatmapTab {
                 ell_center,
                 rx,
                 ry,
-                Stroke::new(1.5, palette::CYAN),
+                Stroke::new(1.5, palette::accent()),
                 56,
             );
         }
@@ -1259,7 +1259,7 @@ impl HeatmapTab {
             center.x + hc.u.clamp(-2.4, 2.4) * r_unit,
             center.y - hc.v.clamp(-2.4, 2.4) * r_unit,
         );
-        draw_cross_marker(&painter, hc_pos, 6.5, Stroke::new(2.0, palette::CYAN));
+        draw_cross_marker(&painter, hc_pos, 6.5, Stroke::new(2.0, palette::accent()));
 
         let mc = &report.accuracy_heatmap.miss_centroid;
         let mc_pos = Pos2::new(
@@ -1283,8 +1283,8 @@ impl HeatmapTab {
                         "跟枪靶面停留密度格",
                         "Tracking Target Dwell Cell",
                     ))
-                    .strong()
-                    .color(palette::CYAN),
+                    .bold()
+                    .color(palette::accent()),
                 );
                 ui.label(match lang {
                     UiLang::Zh => format!(
@@ -1340,7 +1340,7 @@ fn draw_radial_zone_bars(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang:
         (
             tr(lang, "靶心 (0 ~ 0.33R)", "Bullseye (0 ~ 0.33R)"),
             rz.bullseye_0_to_0_33,
-            palette::CYAN,
+            palette::accent(),
         ),
         (
             tr(lang, "内环 (0.33 ~ 0.66R)", "Inner (0.33 ~ 0.66R)"),
@@ -1380,7 +1380,7 @@ fn draw_radial_zone_bars(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang:
             ui.label(
                 RichText::new(format!("{:.1}%", pct))
                     .size(11.5)
-                    .strong()
+                    .bold()
                     .color(color),
             );
         });
@@ -1424,22 +1424,17 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: 
         ui.columns(2, |cols| {
             for (idx, (name, pct)) in row.iter().enumerate() {
                 let intensity = (*pct / max_q).clamp(0.0, 1.0);
+                let acc = palette::accent();
                 let bg = lerp_color(
-                    palette::BG_CANVAS,
-                    Color32::from_rgb(20, 68, 74),
+                    palette::BG_CARD_ALT,
+                    palette::accent_soft(42),
                     intensity,
                 );
-                egui::Frame::none()
+                // 内嵌象限格去框线：靠纯色块明暗 + 左侧薄色条表达强度。
+                let cell_resp = egui::Frame::none()
                     .fill(bg)
-                    .stroke(Stroke::new(
-                        1.0,
-                        if intensity > 0.85 {
-                            palette::CYAN
-                        } else {
-                            palette::BORDER
-                        },
-                    ))
-                    .rounding(Rounding::same(10.0))
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(9.0))
                     .inner_margin(Margin::symmetric(8.0, 6.0))
                     .show(&mut cols[idx], |ui| {
                         ui.set_width(ui.available_width());
@@ -1457,7 +1452,7 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: 
                                     egui::Label::new(
                                         RichText::new(format!("{:.1}%", pct))
                                             .size(13.5)
-                                            .strong()
+                                            .bold()
                                             .color(palette::TEXT_PRIMARY),
                                     )
                                     .wrap_mode(egui::TextWrapMode::Extend),
@@ -1465,6 +1460,16 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: 
                             });
                         });
                     });
+                if intensity > 0.85 {
+                    let rect = cell_resp.response.rect;
+                    let bar_rect = Rect::from_center_size(
+                        Pos2::new(rect.min.x + 1.5, rect.center().y),
+                        Vec2::new(3.0, 14.0),
+                    );
+                    cols[idx]
+                        .painter()
+                        .rect_filled(bar_rect, Rounding::same(1.5), acc);
+                }
             }
         });
         ui.add_space(6.0);
@@ -1489,8 +1494,8 @@ fn draw_centroid_diagnosis(ui: &mut egui::Ui, report: &AiCoachSessionReport, lan
             ui.label(
                 RichText::new(format!("({:+.3}, {:+.3})", hc.u, hc.v))
                     .size(12.5)
-                    .strong()
-                    .color(palette::CYAN),
+                    .bold()
+                    .color(palette::accent()),
             );
             ui.label(
                 RichText::new(describe_offset_quadrant(hc.u, hc.v, 0.08, lang))
@@ -1507,7 +1512,7 @@ fn draw_centroid_diagnosis(ui: &mut egui::Ui, report: &AiCoachSessionReport, lan
             ui.label(
                 RichText::new(format!("({:+.3}, {:+.3})", mc.u, mc.v))
                     .size(12.5)
-                    .strong()
+                    .bold()
                     .color(palette::ORANGE),
             );
             ui.label(
@@ -1525,7 +1530,7 @@ fn draw_centroid_diagnosis(ui: &mut egui::Ui, report: &AiCoachSessionReport, lan
             ui.label(
                 RichText::new(format!("σu = {:.3}   σv = {:.3}", std.u_std, std.v_std))
                     .size(12.5)
-                    .strong()
+                    .bold()
                     .color(palette::TEXT_PRIMARY),
             );
             let anisotropy_note = if std.u_std > std.v_std * 1.25 {
@@ -1543,7 +1548,7 @@ fn draw_centroid_diagnosis(ui: &mut egui::Ui, report: &AiCoachSessionReport, lan
     let diag_text = build_spatial_diagnosis_text(report, lang);
     egui::Frame::none()
         .fill(palette::BG_CANVAS)
-        .stroke(Stroke::new(1.0, palette::BORDER))
+        .stroke(Stroke::NONE)
         .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(10.0, 7.0))
         .show(ui, |ui| {

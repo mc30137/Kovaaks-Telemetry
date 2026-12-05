@@ -1017,4 +1017,59 @@ mod tests {
             elapsed_ms
         );
     }
+
+    #[test]
+    fn test_aimlabs_heatmap_uses_high_contrast_palette_for_all_presets() {
+        use crate::gui::settings::{apply_accent_preset, AccentPreset, AppSettings};
+
+        let mut click_report = AiCoachSessionReport::default();
+        click_report.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+        for i in 0..24 {
+            let ang = (i as f32) * 0.25;
+            click_report.shot_events.push(ShotEventRecord {
+                shot_id: i,
+                is_hit: true,
+                u_norm: 0.12 * ang.cos(),
+                v_norm: 0.12 * ang.sin(),
+                r_norm: 0.12,
+                ..Default::default()
+            });
+        }
+
+        let mut baseline_pixels: Option<Vec<Color32>> = None;
+        for preset in AccentPreset::ALL {
+            let settings = AppSettings {
+                accent_preset: preset,
+                ..Default::default()
+            };
+            apply_accent_preset(&settings);
+
+            let (img, mode) =
+                build_aimlabs_heatmap_image(&click_report, ShotFilter::All, false);
+            assert_eq!(mode, AimlabsSourceMode::ClickScatter);
+
+            let center_px =
+                img.pixels[(AIMLABS_TEX_SIZE / 2) * AIMLABS_TEX_SIZE + AIMLABS_TEX_SIZE / 2];
+            assert!(
+                center_px.r() > 200 && center_px.b() > 160 && center_px.g() < 180,
+                "预设 {:?} 的靶心热点应保持高辨识度霓虹品红/粉，实际 {:?}",
+                preset,
+                center_px
+            );
+
+            if let Some(prev) = &baseline_pixels {
+                assert_eq!(
+                    &img.pixels, prev,
+                    "预设 {:?} 的热力图像素应与基准完全一致",
+                    preset
+                );
+            } else {
+                baseline_pixels = Some(img.pixels);
+            }
+        }
+
+        // 恢复默认全局主题色，避免影响其他并发测试
+        apply_accent_preset(&AppSettings::default());
+    }
 }

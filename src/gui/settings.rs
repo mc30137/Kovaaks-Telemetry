@@ -68,6 +68,162 @@ impl AppUiMode {
     }
 }
 
+/// 界面配色预设。
+///
+/// 仅影响**视觉层**（强调色 / 图表辅助色 / 图表冷暖渐变口径），
+/// 严禁写入对局导出 JSON 或任何客观数据包（双层客观隔离红线）。
+///
+/// `#[serde(default)]` + `Default = AppleBlue` 保证旧配置文件可无缝升级。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentPreset {
+    /// 经典钴蓝 + 靛紫（默认）：冷静克制的专业仪表盘质感
+    #[default]
+    AppleBlue,
+    /// 冰青 + 活力绿：清爽高活力的训练视觉
+    FitnessIce,
+    /// 混合高辨识度：克制钴蓝控件 + 高对比冷暖热力图（全主题现已统一高辨识度热力配色）
+    HybridPro,
+    /// 用户自定义：通过取色器自选主强调色与图表辅助色
+    Custom,
+}
+
+impl AccentPreset {
+    /// 全部预设（按设置页展示顺序）。
+    pub const ALL: [AccentPreset; 4] = [
+        AccentPreset::AppleBlue,
+        AccentPreset::FitnessIce,
+        AccentPreset::HybridPro,
+        AccentPreset::Custom,
+    ];
+
+    /// 预设的稳定 key（用于持久化与日志）。
+    pub fn key(self) -> &'static str {
+        match self {
+            AccentPreset::AppleBlue => "apple_blue",
+            AccentPreset::FitnessIce => "fitness_ice",
+            AccentPreset::HybridPro => "hybrid_pro",
+            AccentPreset::Custom => "custom",
+        }
+    }
+
+    /// 预设的中英文名称。
+    pub fn label_i18n(self, zh: bool) -> &'static str {
+        match self {
+            AccentPreset::AppleBlue => {
+                if zh {
+                    "经典钴蓝"
+                } else {
+                    "Cobalt Blue"
+                }
+            }
+            AccentPreset::FitnessIce => {
+                if zh {
+                    "冰青活力绿"
+                } else {
+                    "Glacier Mint"
+                }
+            }
+            AccentPreset::HybridPro => {
+                if zh {
+                    "混合高辨识度"
+                } else {
+                    "Hybrid Pro"
+                }
+            }
+            AccentPreset::Custom => {
+                if zh {
+                    "自定义配色"
+                } else {
+                    "Custom"
+                }
+            }
+        }
+    }
+
+    /// 预设的一句话说明。
+    pub fn hint_i18n(self, zh: bool) -> &'static str {
+        match self {
+            AccentPreset::AppleBlue => {
+                if zh {
+                    "钴蓝 + 靛紫，冷静克制的专业仪表盘质感"
+                } else {
+                    "Cobalt Blue + Indigo for a calm, refined dashboard look"
+                }
+            }
+            AccentPreset::FitnessIce => {
+                if zh {
+                    "冰青 + 薄荷绿，清爽高活力的训练视觉"
+                } else {
+                    "Ice Cyan + Mint Green for crisp, energetic training visuals"
+                }
+            }
+            AccentPreset::HybridPro => {
+                if zh {
+                    "克制钴蓝控件 + 高对比冷暖热力图（全主题现已统一高辨识度热力配色）"
+                } else {
+                    "Restrained cobalt controls with vivid thermal heatmap (unified across all themes)"
+                }
+            }
+            AccentPreset::Custom => {
+                if zh {
+                    "用下方取色器自选主强调色与图表辅助色"
+                } else {
+                    "Pick your own accent and chart secondary colors below"
+                }
+            }
+        }
+    }
+
+    /// 预设内置的主强调色 `[R, G, B]`。
+    pub fn accent_rgb(self) -> [u8; 3] {
+        match self {
+            // Cobalt Blue
+            AccentPreset::AppleBlue | AccentPreset::HybridPro => [10, 132, 255],
+            // Ice Cyan
+            AccentPreset::FitnessIce => [100, 210, 255],
+            AccentPreset::Custom => [10, 132, 255],
+        }
+    }
+
+    /// 预设内置的图表辅助色 `[R, G, B]`。
+    pub fn secondary_rgb(self) -> [u8; 3] {
+        match self {
+            // Indigo
+            AccentPreset::AppleBlue => [94, 92, 230],
+            // Mint Green
+            AccentPreset::FitnessIce => [48, 209, 88],
+            AccentPreset::HybridPro => [94, 92, 230],
+            AccentPreset::Custom => [94, 92, 230],
+        }
+    }
+
+    /// 是否让 3D 热力球 / 雷达图保留高对比冷暖渐变（全主题现已统一开启）。
+    pub fn hybrid_charts(self) -> bool {
+        true
+    }
+}
+
+/// 把配置里的配色预设 + 自定义色安装到 `theme` 的无锁动态主题色里。
+///
+/// 纯视觉层操作：不触碰任何导出数据结构。
+pub fn apply_accent_preset(settings: &AppSettings) {
+    let preset = settings.accent_preset;
+    let (accent, secondary) = if preset == AccentPreset::Custom {
+        (
+            settings
+                .custom_accent_rgb
+                .unwrap_or_else(|| AccentPreset::AppleBlue.accent_rgb()),
+            settings
+                .custom_secondary_rgb
+                .unwrap_or_else(|| AccentPreset::AppleBlue.secondary_rgb()),
+        )
+    } else {
+        (preset.accent_rgb(), preset.secondary_rgb())
+    };
+    crate::gui::theme::palette::install(accent, secondary, preset.hybrid_charts());
+}
+
 /// 软件全局配置结构
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
@@ -145,6 +301,15 @@ pub struct AppSettings {
     /// 回放面板：用户自定义 3D 天空/深景底色 `[R, G, B]`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_custom_sky_rgb: Option<[u8; 3]>,
+    /// 界面配色预设（纯视觉层；`#[serde(default)]` 保证旧配置无缝升级）
+    #[serde(default)]
+    pub accent_preset: AccentPreset,
+    /// 「自定义配色」模式下的主强调色 `[R, G, B]`（仅在 `accent_preset == Custom` 时生效）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_accent_rgb: Option<[u8; 3]>,
+    /// 「自定义配色」模式下的图表辅助色 `[R, G, B]`（仅在 `accent_preset == Custom` 时生效）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_secondary_rgb: Option<[u8; 3]>,
 }
 
 /// 归一化鼠标垫基底类型：`"soft"`（软垫）/ `"hard"`（硬垫）/ `""`（未选择）
@@ -448,6 +613,138 @@ pub fn set_windows_autostart(exe_path: &Path, enabled: bool) -> Result<(), Strin
 #[cfg(not(windows))]
 pub fn set_windows_autostart(_exe_path: &Path, _enabled: bool) -> Result<(), String> {
     Err("仅支持在 Windows 平台配置注册表开机自启。".to_string())
+}
+
+/// Windows「开始」菜单快捷方式文件名。
+pub const START_MENU_SHORTCUT_NAME: &str = "KovaaK's Aim Telemetry Coach.lnk";
+
+/// 解析当前用户的 Windows「开始」菜单程序目录（`%APPDATA%\Microsoft\Windows\Start Menu\Programs`）。
+pub fn windows_start_menu_programs_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|appdata| {
+        PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+    })
+}
+
+/// 解析当前用户的 Windows「开始」菜单快捷方式完整路径。
+pub fn windows_start_menu_shortcut_path() -> Option<PathBuf> {
+    windows_start_menu_programs_dir().map(|dir| dir.join(START_MENU_SHORTCUT_NAME))
+}
+
+/// 检查当前用户「开始」菜单中是否已存在本程序的快捷方式（零子进程开销）。
+pub fn query_windows_start_menu_pinned() -> bool {
+    windows_start_menu_shortcut_path()
+        .map(|p| p.is_file())
+        .unwrap_or(false)
+}
+
+/// 将程序图标添加/固定到 Windows「开始」屏幕与开始菜单，或从中移除。
+///
+/// 实现细节：
+/// 1. 将编译期内嵌的 `assets/app_icon.ico` 同步写出到 `<data_root>/app_icon.ico`，
+///    并将快捷方式的 `IconLocation` 指向该独立 `.ico`（若写盘失败则回退指向 `<exe_path>,0`），
+///    彻底避免 Windows Explorer 因旧版同名 `.exe` 图标缓存而不刷新图标的问题；
+/// 2. 通过 `WScript.Shell` 在 `%APPDATA%\Microsoft\Windows\Start Menu\Programs` 下创建
+///    `KovaaK's Aim Telemetry Coach.lnk`，立即支持「开始」菜单所有应用列表与 `Win` 键搜索；
+/// 3. 自动尝试调用 Shell 对象的 `pintostartscreen` 动词将其固定到「开始」屏幕磁贴区。
+#[cfg(windows)]
+pub fn set_windows_start_menu_shortcut(
+    exe_path: &Path,
+    data_root: &Path,
+    enabled: bool,
+) -> Result<Option<PathBuf>, String> {
+    let programs_dir = windows_start_menu_programs_dir()
+        .ok_or_else(|| "无法读取 APPDATA 环境变量以定位 Windows 开始菜单目录。".to_string())?;
+    let lnk_path = programs_dir.join(START_MENU_SHORTCUT_NAME);
+
+    if enabled {
+        fs::create_dir_all(&programs_dir).map_err(|e| {
+            format!(
+                "创建 Windows 开始菜单目录失败 ({}): {}",
+                programs_dir.display(),
+                e
+            )
+        })?;
+
+        // 将内嵌的 D1 图标释放到 data_root/app_icon.ico，确保快捷方式图标100%最新且不受旧 exe 缓存影响
+        const EMBEDDED_ICO: &[u8] = include_bytes!("../../assets/app_icon.ico");
+        let icon_file = data_root.join("app_icon.ico");
+        let icon_target = if fs::create_dir_all(data_root).is_ok()
+            && fs::write(&icon_file, EMBEDDED_ICO).is_ok()
+        {
+            icon_file
+        } else {
+            exe_path.to_path_buf()
+        };
+
+        let work_dir = exe_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+
+        let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;              $lnk = '{lnk}';              $exe = '{exe}';              $wd  = '{wd}';              $ico = '{ico},0';              $ws = New-Object -ComObject WScript.Shell;              $sc = $ws.CreateShortcut($lnk);              $sc.TargetPath = $exe;              $sc.WorkingDirectory = $wd;              $sc.IconLocation = $ico;              $sc.Description = 'KovaaK''s Aim Telemetry Coach';              $sc.Save();              try {{                  $shell = New-Object -ComObject Shell.Application;                  $folder = $shell.Namespace('{prog_dir}');                  if ($null -ne $folder) {{                      $item = $folder.ParseName('{lnk_name}');                      if ($null -ne $item) {{                          foreach ($v in $item.Verbs()) {{                              $n = $v.Name.Replace('&', '');                              if ($n -match '固定到.开始.屏幕|Pin to Start|pintostartscreen') {{                                  $v.DoIt();                                  break                              }}                          }}                      }}                  }}              }} catch {{ }}",
+            lnk = esc(&lnk_path),
+            exe = esc(exe_path),
+            wd = esc(&work_dir),
+            ico = esc(&icon_target),
+            prog_dir = esc(&programs_dir),
+            lnk_name = START_MENU_SHORTCUT_NAME.replace('\'', "''"),
+        );
+
+        let output = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .map_err(|e| format!("调用 PowerShell 创建开始菜单快捷方式失败: {}", e))?;
+
+        if !output.status.success() || !lnk_path.is_file() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!(
+                "创建开始菜单快捷方式失败: {}",
+                if stderr.is_empty() {
+                    "未知错误"
+                } else {
+                    &stderr
+                }
+            ));
+        }
+        Ok(Some(lnk_path))
+    } else {
+        if lnk_path.is_file() {
+            let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+            let unpin_script = format!(
+                "try {{                      $shell = New-Object -ComObject Shell.Application;                      $folder = $shell.Namespace('{prog_dir}');                      if ($null -ne $folder) {{                          $item = $folder.ParseName('{lnk_name}');                          if ($null -ne $item) {{                              foreach ($v in $item.Verbs()) {{                                  $n = $v.Name.Replace('&', '');                                  if ($n -match '从.开始.屏幕取消固定|Unpin from Start|unpinfromstartscreen') {{                                      $v.DoIt();                                      break                                  }}                              }}                          }}                      }}                  }} catch {{ }}",
+                prog_dir = esc(&programs_dir),
+                lnk_name = START_MENU_SHORTCUT_NAME.replace('\'', "''"),
+            );
+            let _ = Command::new("powershell.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-NonInteractive", "-Command", &unpin_script])
+                .output();
+            fs::remove_file(&lnk_path).map_err(|e| {
+                format!(
+                    "删除开始菜单快捷方式失败 ({}): {}",
+                    lnk_path.display(),
+                    e
+                )
+            })?;
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_windows_start_menu_shortcut(
+    _exe_path: &Path,
+    _data_root: &Path,
+    _enabled: bool,
+) -> Result<Option<PathBuf>, String> {
+    Err("仅支持在 Windows 平台创建「开始」菜单与「开始」屏幕快捷方式。".to_string())
 }
 
 const AUTO_HW_START: &str = "<!-- AUTO-HARDWARE-START -->";
@@ -993,6 +1290,18 @@ mod tests {
     }
 
     #[test]
+    fn test_windows_start_menu_shortcut_path_resolution() {
+        if let Some(p) = windows_start_menu_shortcut_path() {
+            assert_eq!(
+                p.file_name().and_then(|n| n.to_str()),
+                Some(START_MENU_SHORTCUT_NAME)
+            );
+            let full = p.to_string_lossy();
+            assert!(full.contains("Start Menu") && full.contains("Programs"));
+        }
+    }
+
+    #[test]
     fn test_sync_hardware_profile_preserves_existing_sections_and_has_no_scores() {
         let save_dir = temp_dir_for_test("hw_sync");
         scaffold_ai_coach_workspace(&save_dir).expect("工作区初始化应成功");
@@ -1098,5 +1407,45 @@ mod tests {
         assert!(checks.iter().all(|(_, ok)| *ok));
 
         let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn test_accent_presets_unified_heatmap_and_neutral_wording() {
+        let forbidden = ["苹果", "apple", "macos", "instruments", "fitness"];
+        for p in AccentPreset::ALL {
+            assert!(
+                p.hybrid_charts(),
+                "预设 {:?} 应启用高辨识度热力配色",
+                p
+            );
+            for text in [
+                p.label_i18n(true),
+                p.label_i18n(false),
+                p.hint_i18n(true),
+                p.hint_i18n(false),
+            ] {
+                let lower = text.to_lowercase();
+                for word in forbidden {
+                    assert!(
+                        !lower.contains(word),
+                        "预设 {:?} 文案 {:?} 不应包含避嫌词 {:?}",
+                        p,
+                        text,
+                        word
+                    );
+                }
+            }
+        }
+
+        // 历史 serde key 反序列化兼容性验证
+        for (raw, expected) in [
+            ("\"apple_blue\"", AccentPreset::AppleBlue),
+            ("\"fitness_ice\"", AccentPreset::FitnessIce),
+            ("\"hybrid_pro\"", AccentPreset::HybridPro),
+            ("\"custom\"", AccentPreset::Custom),
+        ] {
+            let parsed: AccentPreset = serde_json::from_str(raw).expect("旧配置 key 应可反序列化");
+            assert_eq!(parsed, expected);
+        }
     }
 }

@@ -31,7 +31,7 @@ use crate::gui::local_insights::{
     HandTensionInsight, LocalSessionInsights,
 };
 use crate::gui::settings::{find_grip_preset, AppUiMode};
-use crate::gui::theme::palette;
+use crate::gui::theme::{palette, RichTextExt};
 use crate::gui::widgets::{
     draw_dashed_line, render_mini_pill, render_section_card, render_section_card_with_badge,
     render_segmented_pill_bar, truncate_str,
@@ -219,7 +219,7 @@ fn score_accent(score: u8) -> Color32 {
     if score >= 86 {
         palette::GREEN
     } else if score >= 74 {
-        palette::CYAN
+        palette::accent()
     } else if score >= 62 {
         palette::AMBER
     } else {
@@ -230,7 +230,7 @@ fn score_accent(score: u8) -> Color32 {
 fn tension_accent(level: &str) -> Color32 {
     match level {
         "relaxed" => palette::GREEN,
-        "mild" => palette::CYAN,
+        "mild" => palette::accent(),
         "high" => palette::AMBER,
         _ => palette::RED,
     }
@@ -383,12 +383,14 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
-/// 训练日历「当日局数」徽章底色：半透明深墨，压在灰 / 橙 / 绿任意格子底色上都能压暗出稳定对比
+/// 训练日历「当日局数」徽章底色：半透明深墨，压在灰 / 强调色 / 绿任意格子底色上都能压暗出稳定对比
 const CALENDAR_COUNT_CHIP: Color32 = Color32::from_rgba_premultiplied(8, 9, 11, 175);
-/// 训练日历「当日局数」数字色：薄荷青，与日期数字（深墨 / 近白 / 暗灰）明确区分
-const CALENDAR_COUNT_TEXT: Color32 = palette::CYAN;
+/// 训练日历「当日局数」数字色：Apple Ice Cyan，与日期数字（深墨 / 近白 / 暗灰）明确区分，
+/// 且在石墨深灰 / 强调色 / 绿等徽章底色上保持足够亮度差。
+const CALENDAR_COUNT_TEXT: Color32 = Color32::from_rgb(100, 210, 255);
 
-/// 训练日历单元格配色：无训练 = 灰色；有训练时按达成度由灰渐变到橙色；达标（>= 目标）= 绿色
+/// 训练日历单元格配色：无训练 = 灰色；有训练时按达成度由灰渐变到当前强调色；
+/// 达标（>= 目标）= Apple 系统绿色。渐变跟随预设实时联动。
 fn goal_cell_color(runs: usize, goal: usize) -> Color32 {
     if runs == 0 {
         return palette::BG_CARD_ALT;
@@ -397,7 +399,7 @@ fn goal_cell_color(runs: usize, goal: usize) -> Color32 {
     if ratio >= 1.0 {
         return palette::GREEN;
     }
-    lerp_color(Color32::from_rgb(62, 66, 78), palette::ORANGE, ratio)
+    lerp_color(Color32::from_rgb(62, 66, 78), palette::accent(), ratio)
 }
 
 /// 解析「最近训练项目」统计图的时间范围，返回闭区间 `(起始日, 结束日)` 连续天数。
@@ -565,7 +567,7 @@ fn draw_micro_icon(ui: &mut egui::Ui, icon: MicroIcon, color: Color32) {
 
 fn category_color(cat: ScenarioCategory) -> Color32 {
     match cat {
-        ScenarioCategory::Tracking => palette::CYAN,
+        ScenarioCategory::Tracking => palette::accent(),
         ScenarioCategory::Static => palette::GREEN,
         ScenarioCategory::TargetSwitching => palette::VIOLET,
         ScenarioCategory::Other => palette::AMBER,
@@ -723,7 +725,7 @@ pub(crate) fn render_overview_page(
                                             UiLang::En => format!("{}d", streak_days),
                                         })
                                         .size(22.0)
-                                        .strong()
+                                        .bold()
                                         .color(palette::ORANGE),
                                     );
                                     ui.label(
@@ -790,14 +792,14 @@ pub(crate) fn render_overview_page(
                                         ui.label(
                                             RichText::new(format_compact_number(e.official_score))
                                                 .size(22.0)
-                                                .strong()
+                                                .bold()
                                                 .color(palette::TEXT_PRIMARY),
                                         );
                                         draw_micro_icon(ui, MicroIcon::Target, palette::TEXT_MUTED);
                                         ui.label(
                                             RichText::new(format!("{:.1}%", e.accuracy_pct))
                                                 .size(14.5)
-                                                .strong()
+                                                .bold()
                                                 .color(palette::TEXT_SECONDARY),
                                         );
                                     });
@@ -862,7 +864,7 @@ pub(crate) fn render_overview_page(
                                         tr(lang, "需要更多同项目历史记录", "Need >=4 runs for trend").to_string(),
                                     ),
                                 };
-                                ui.label(RichText::new(big_txt).size(22.0).strong().color(col));
+                                ui.label(RichText::new(big_txt).size(22.0).bold().color(col));
                                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                                     ui.label(
                                         RichText::new(sub_txt).size(10.5).color(palette::TEXT_MUTED),
@@ -896,11 +898,11 @@ pub(crate) fn render_overview_page(
                         bento_card(ui, module_card_h, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.horizontal(|ui| {
-                                    draw_micro_icon(ui, MicroIcon::Gamepad, palette::CYAN);
+                                    draw_micro_icon(ui, MicroIcon::Gamepad, palette::accent());
                                     ui.label(
                                         RichText::new(tr(lang, "最近训练项目", "Recent Scenarios"))
                                             .size(13.5)
-                                            .strong()
+                                            .bold()
                                             .color(palette::TEXT_PRIMARY),
                                     );
                                 });
@@ -1076,7 +1078,7 @@ pub(crate) fn render_overview_page(
                                     ui.label(
                                         RichText::new(tr(lang, "训练日历", "Training Calendar"))
                                             .size(13.5)
-                                            .strong()
+                                            .bold()
                                             .color(palette::TEXT_PRIMARY),
                                     );
                                 });
@@ -1096,7 +1098,7 @@ pub(crate) fn render_overview_page(
                                             tr(lang, "局/天", "runs/day")
                                         ))
                                         .size(11.0)
-                                        .strong()
+                                        .bold()
                                         .color(palette::TEXT_SECONDARY),
                                     );
                                     if ui
@@ -1131,7 +1133,7 @@ pub(crate) fn render_overview_page(
                                         UiLang::En => format!("{:04}-{:02}", view_y, view_m),
                                     })
                                     .size(11.5)
-                                    .strong()
+                                    .bold()
                                     .color(palette::TEXT_PRIMARY),
                                 );
                                 if ui.small_button("›").clicked() {
@@ -1215,7 +1217,7 @@ pub(crate) fn render_overview_page(
                                 ui.label(
                                     RichText::new(tr(lang, "最近分数", "Recent Scores"))
                                         .size(13.0)
-                                        .strong()
+                                        .bold()
                                         .color(palette::TEXT_PRIMARY),
                                 );
                                 if let Some(e) = anchor_entry {
@@ -1300,7 +1302,7 @@ pub(crate) fn render_overview_page(
                                             "AI Coach & In-App Insights",
                                         ))
                                         .size(13.5)
-                                        .strong()
+                                        .bold()
                                         .color(palette::TEXT_PRIMARY),
                                     );
                                     ui.label(
@@ -1434,7 +1436,7 @@ pub(crate) fn render_overview_page(
                                             tr(lang, "同场景表现分布", "Scenario Performance Scatter")
                                         })
                                         .size(13.5)
-                                        .strong()
+                                        .bold()
                                         .color(palette::TEXT_PRIMARY),
                                     );
                                     let scen_title = anchor_entry
@@ -1500,7 +1502,7 @@ pub(crate) fn render_overview_page(
                                     ui.label(
                                         RichText::new(tr(lang, "会话场景构成", "Session Composition"))
                                             .size(13.5)
-                                            .strong()
+                                            .bold()
                                             .color(palette::TEXT_PRIMARY),
                                     );
                                     ui.label(
@@ -1563,7 +1565,7 @@ fn bento_card(
 ) -> egui::Response {
     let w = ui.available_width();
     ui.allocate_ui_with_layout(Vec2::new(w, height), Layout::top_down(Align::LEFT), |ui| {
-        egui::Frame::none()
+        let resp = egui::Frame::none()
             .fill(palette::BG_CARD)
             .stroke(Stroke::new(1.0, palette::BORDER))
             .rounding(Rounding::same(12.0))
@@ -1574,7 +1576,10 @@ fn bento_card(
                 ui.set_min_height((height - 24.0).max(0.0));
                 add_contents(ui);
             })
-            .response
+            .response;
+        // Apple 卡片顶部 1px 反光高光（Specular Top Hairline）
+        crate::gui::widgets::paint_specular_top(ui, resp.rect);
+        resp
     })
     .inner
 }
@@ -1735,7 +1740,7 @@ fn draw_sparkline_ribbon(
                     ui.label(
                         RichText::new(format!("{day_key}{today_tag}"))
                             .size(11.5)
-                            .strong()
+                            .bold()
                             .color(palette::TEXT_PRIMARY),
                     );
                     if runs == 0 {
@@ -1801,7 +1806,7 @@ fn draw_recent_score_spline(
         let val = y_min + frac * (y_max - y_min);
         painter.line_segment(
             [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
-            Stroke::new(0.8, Color32::from_rgba_unmultiplied(148, 163, 184, 30)),
+            Stroke::new(1.0, palette::GRID_LINE),
         );
         painter.text(
             Pos2::new(plot.min.x - 5.0, y),
@@ -1819,7 +1824,7 @@ fn draw_recent_score_spline(
         painter,
         Pos2::new(plot.min.x, avg_y),
         Pos2::new(plot.max.x, avg_y),
-        Stroke::new(1.2, Color32::from_rgba_unmultiplied(251, 191, 36, 175)),
+        Stroke::new(1.2, palette::GOLD.linear_multiply(0.7)),
         4.0,
         3.0,
     );
@@ -1856,7 +1861,7 @@ fn draw_recent_score_spline(
     }
     if let Some(i) = hovered_idx {
         let e = runs[i];
-        painter.circle_stroke(anchors[i], 6.0, Stroke::new(1.5, palette::CYAN));
+        painter.circle_stroke(anchors[i], 6.0, Stroke::new(1.5, palette::accent()));
         resp.clone().on_hover_text(format!(
             "{}  •  {} {:.1}  •  {:.1}%",
             e.date_label,
@@ -2105,7 +2110,7 @@ fn draw_calendar_grid(
             painter.rect_stroke(
                 cell,
                 Rounding::same(5.0),
-                Stroke::new(1.5, palette::BORDER_ACCENT),
+                Stroke::new(1.5, palette::border_accent()),
             );
         }
 
@@ -2227,7 +2232,7 @@ fn draw_overview_scatter_plot(
         let val = y_min + frac * (y_max - y_min);
         painter.line_segment(
             [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
-            Stroke::new(0.8, Color32::from_rgba_unmultiplied(148, 163, 184, 34)),
+            Stroke::new(1.0, palette::GRID_LINE),
         );
         let lbl = if metric == OverviewScatterMetric::Accuracy {
             format!("{:.0}%", val)
@@ -2293,7 +2298,7 @@ fn draw_overview_scatter_plot(
             painter,
             Pos2::new(plot.min.x, avg_y),
             Pos2::new(plot.max.x, avg_y),
-            Stroke::new(1.1, Color32::from_rgba_unmultiplied(251, 191, 36, 150)),
+            Stroke::new(1.1, palette::GOLD.linear_multiply(0.65)),
             5.0,
             4.0,
         );
@@ -2322,7 +2327,7 @@ fn draw_overview_scatter_plot(
         painter.circle_filled(
             pt,
             6.5,
-            Color32::from_rgba_unmultiplied(52, 211, 153, 35),
+            palette::GREEN.linear_multiply(0.16),
         );
         painter.circle_filled(pt, 4.0, palette::GREEN);
         if let Some(hp) = hover {
@@ -2336,7 +2341,7 @@ fn draw_overview_scatter_plot(
 
     if let Some((idx, pt)) = hovered {
         let s = runs[idx];
-        painter.circle_stroke(pt, 7.0, Stroke::new(1.6, palette::CYAN));
+        painter.circle_stroke(pt, 7.0, Stroke::new(1.6, palette::accent()));
         let sens_note = s
             .cm_per_360
             .map(|cm| format!("  •  {:.1} cm/360°", cm))
@@ -2379,9 +2384,9 @@ fn draw_composition_donut(
 
     let mut slices: Vec<(String, usize, Color32)> = Vec::new();
     let palette_colors = [
-        palette::CYAN,
+        palette::accent(),
         palette::GREEN,
-        palette::SKY,
+        palette::chart_secondary(),
         palette::VIOLET,
         palette::AMBER,
         palette::ORANGE,
@@ -2521,7 +2526,7 @@ pub(crate) fn render_rating_page(
                         ui.label(
                             RichText::new(tr(lang, "能力评分 & 手部紧张度", "Ability Rating & Hand Tension"))
                                 .size(21.0)
-                                .strong()
+                                .bold()
                                 .color(palette::TEXT_PRIMARY),
                         );
                         ui.add_space(6.0);
@@ -2754,10 +2759,10 @@ pub(crate) fn render_rating_page(
                                         egui::Button::new(
                                             RichText::new(tr(lang, "导出离线 HTML 战报", "Export HTML Report"))
                                                 .size(12.0)
-                                                .strong()
+                                                .bold()
                                                 .color(palette::TEXT_DARK),
                                         )
-                                        .fill(palette::CYAN)
+                                        .fill(palette::accent())
                                         .stroke(Stroke::NONE)
                                         .rounding(Rounding::same(8.0)),
                                     )
@@ -2843,13 +2848,13 @@ pub(crate) fn render_rating_page(
                                     ),
                                     (
                                         format!("Kills {}", rep.overall_summary.kills_total),
-                                        palette::CYAN,
+                                        palette::accent(),
                                     ),
                                 ];
                                 if rep.overall_summary.avg_ttk_ms > 0.0 {
                                     pills.push((
                                         format!("TTK {:.0} ms", rep.overall_summary.avg_ttk_ms),
-                                        palette::SKY,
+                                        palette::chart_secondary(),
                                     ));
                                 }
                                 Some((
@@ -2956,7 +2961,7 @@ pub(crate) fn render_rating_page(
                                     ),
                                 };
                                 let pills = vec![
-                                    (format!("{}{}", n, run_unit), palette::CYAN),
+                                    (format!("{}{}", n, run_unit), palette::accent()),
                                     (
                                         match lang {
                                             UiLang::Zh => format!("均分 {:.1} / 最高 {:.1}", avg_score, best_score),
@@ -2976,7 +2981,7 @@ pub(crate) fn render_rating_page(
                                             UiLang::Zh => format!("总击杀 {}", total_kills),
                                             UiLang::En => format!("Kills {}", total_kills),
                                         },
-                                        palette::SKY,
+                                        palette::chart_secondary(),
                                     ),
                                     (
                                         match lang {
@@ -3036,7 +3041,7 @@ pub(crate) fn render_rating_page(
                             ui,
                             &hero.title,
                             &ins.mode_label,
-                            palette::CYAN,
+                            palette::accent(),
                             |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     draw_score_ring(ui, ins.overall_score, ins.overall_grade);
@@ -3049,7 +3054,7 @@ pub(crate) fn render_rating_page(
                                                 "Overall In-App Ability Score",
                                             ))
                                             .size(16.0)
-                                            .strong()
+                                            .bold()
                                             .color(palette::TEXT_PRIMARY),
                                         );
                                         ui.label(
@@ -3103,7 +3108,7 @@ pub(crate) fn render_rating_page(
                                         let col = score_accent(dim.score);
                                         egui::Frame::none()
                                             .fill(palette::BG_CANVAS)
-                                            .stroke(Stroke::new(1.0, palette::BORDER))
+                                            .stroke(Stroke::NONE)
                                             .rounding(Rounding::same(10.0))
                                             .inner_margin(Margin::symmetric(12.0, 10.0))
                                             .show(&mut cols[idx], |ui| {
@@ -3112,7 +3117,7 @@ pub(crate) fn render_rating_page(
                                                     ui.label(
                                                         RichText::new(dim.name)
                                                             .size(13.0)
-                                                            .strong()
+                                                            .bold()
                                                             .color(palette::TEXT_PRIMARY),
                                                     );
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3137,8 +3142,8 @@ pub(crate) fn render_rating_page(
                                                 ui.label(
                                                     RichText::new(&dim.metric_value)
                                                         .size(12.0)
-                                                        .strong()
-                                                        .color(palette::CYAN),
+                                                        .bold()
+                                                        .color(palette::accent()),
                                                 );
                                                 ui.label(
                                                     RichText::new(&dim.summary)
@@ -3202,7 +3207,7 @@ fn render_takeaways_body(
                 ui.label(
                     RichText::new(format!("◆ {}  [{}]", hi.title, hi.badge))
                         .size(12.5)
-                        .strong()
+                        .bold()
                         .color(palette::GREEN),
                 );
                 ui.label(
@@ -3225,7 +3230,7 @@ fn render_takeaways_body(
                 ui.label(
                     RichText::new(format!("▲ {}  [{}]", iss.title, iss.metric))
                         .size(12.5)
-                        .strong()
+                        .bold()
                         .color(palette::AMBER),
                 );
                 ui.label(
@@ -3258,7 +3263,7 @@ fn render_takeaways_body(
 
     egui::Frame::none()
         .fill(palette::BG_CARD_ALT)
-        .stroke(Stroke::new(1.0, palette::CYAN))
+        .stroke(Stroke::new(1.0, palette::accent()))
         .rounding(Rounding::same(8.0))
         .inner_margin(Margin::symmetric(10.0, 8.0))
         .show(ui, |ui| {
@@ -3266,8 +3271,8 @@ fn render_takeaways_body(
             ui.label(
                 RichText::new(&ins.next_session_goal)
                     .size(12.0)
-                    .strong()
-                    .color(palette::CYAN),
+                    .bold()
+                    .color(palette::accent()),
             );
         });
 }
@@ -3282,11 +3287,11 @@ fn render_sensitivity_comfort_card(
         ui,
         tr(lang, "动态灵敏度舒适区间 (±8%)", "Sensitivity Comfort Band (±8%)"),
         tr(lang, "仅供参考", "Reference"),
-        palette::SKY,
+        palette::chart_secondary(),
         |ui| {
             if let Some(ref sens) = ins.sensitivity_hint {
                 ui.horizontal_wrapped(|ui| {
-                    render_mini_pill(ui, &sens.band_label, palette::SKY);
+                    render_mini_pill(ui, &sens.band_label, palette::chart_secondary());
                     render_mini_pill(ui, &sens.direction_label, palette::TEAL);
                 });
                 ui.add_space(8.0);
@@ -3335,7 +3340,7 @@ fn draw_hand_tension_card(ui: &mut egui::Ui, tension: &HandTensionInsight, lang:
                     ui.label(
                         RichText::new(format!("{}/100", tension.index))
                             .size(30.0)
-                            .strong()
+                            .bold()
                             .color(level_col),
                     );
                     ui.add_space(8.0);
@@ -3377,7 +3382,7 @@ fn draw_hand_tension_card(ui: &mut egui::Ui, tension: &HandTensionInsight, lang:
                 for tip in &tension.relaxation_tips {
                     egui::Frame::none()
                         .fill(palette::BG_CANVAS)
-                        .stroke(Stroke::new(1.0, palette::BORDER))
+                        .stroke(Stroke::NONE)
                         .rounding(Rounding::same(8.0))
                         .inner_margin(Margin::symmetric(10.0, 6.0))
                         .show(ui, |ui| {
@@ -3551,7 +3556,7 @@ fn draw_radar_canvas(ui: &mut egui::Ui, insights: &LocalSessionInsights, lang: U
             .collect();
         painter.add(egui::Shape::closed_line(
             pts,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 163, 184, 55)),
+            Stroke::new(1.0, palette::AXIS_LINE),
         ));
     }
 
@@ -3562,7 +3567,7 @@ fn draw_radar_canvas(ui: &mut egui::Ui, insights: &LocalSessionInsights, lang: U
         let axis_end = Pos2::new(center.x + r_max * ang.cos(), center.y + r_max * ang.sin());
         painter.line_segment(
             [center, axis_end],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 163, 184, 55)),
+            Stroke::new(1.0, palette::AXIS_LINE),
         );
         let ratio = (dim.score as f32 / 100.0).clamp(0.08, 1.0);
         data_pts.push(Pos2::new(
@@ -3585,11 +3590,11 @@ fn draw_radar_canvas(ui: &mut egui::Ui, insights: &LocalSessionInsights, lang: U
 
     painter.add(egui::Shape::convex_polygon(
         data_pts.clone(),
-        Color32::from_rgba_unmultiplied(45, 212, 191, 56),
-        Stroke::new(2.0, palette::CYAN),
+        palette::accent_soft(56),
+        Stroke::new(2.0, palette::accent()),
     ));
     for pt in data_pts {
-        painter.circle_filled(pt, 3.2, palette::CYAN);
+        painter.circle_filled(pt, 3.2, palette::accent());
     }
     painter.text(
         Pos2::new(rect.min.x + 10.0, rect.min.y + 8.0),
@@ -3725,13 +3730,18 @@ mod tests {
         assert_eq!(goal_cell_color(35, 20), palette::GREEN);
         // 目标为 0 不得除零，有训练即视为达标
         assert_eq!(goal_cell_color(1, 0), palette::GREEN);
-        // 未达标区间随达成度单调趋近橙色
+        // 未达标区间随达成度单调趋近当前动态强调色（随预设联动）
         let low = goal_cell_color(2, 20);
         let mid = goal_cell_color(10, 20);
         let high = goal_cell_color(18, 20);
-        assert!(low.r() < mid.r() && mid.r() < high.r());
-        assert!(high.r() <= palette::ORANGE.r());
-        assert!(low.g() < high.g());
+        let accent = palette::accent();
+        let dist = |c: Color32| -> f32 {
+            let dr = c.r() as f32 - accent.r() as f32;
+            let dg = c.g() as f32 - accent.g() as f32;
+            let db = c.b() as f32 - accent.b() as f32;
+            dr * dr + dg * dg + db * db
+        };
+        assert!(dist(high) < dist(mid) && dist(mid) < dist(low));
     }
 
     #[test]

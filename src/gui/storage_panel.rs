@@ -18,7 +18,7 @@ use eframe::egui::{self, Color32, Margin, Pos2, Rect, RichText, Rounding, Sense,
 use crate::gui::data::{format_epoch_ms_short_local, SessionSummaryEntry};
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::settings::open_folder_in_explorer;
-use crate::gui::theme::palette;
+use crate::gui::theme::{palette, RichTextExt};
 use crate::gui::widgets::{render_mini_pill, render_section_card, truncate_str};
 
 /// 30 天对应的秒数（用于筛选可安全清理的历史陈旧文件）
@@ -99,7 +99,7 @@ impl StorageCategory {
 
     pub(crate) fn accent_color(self) -> Color32 {
         match self {
-            Self::SessionReports => palette::CYAN,
+            Self::SessionReports => palette::accent(),
             Self::ReplaySidecars => palette::VIOLET,
             Self::AiExportsAndBriefs => palette::GOLD,
             Self::HtmlReports => palette::GREEN,
@@ -514,7 +514,7 @@ pub(crate) fn render_storage_management_card(
                         format_bytes_human(total_bytes)
                     ))
                     .size(14.5)
-                    .strong()
+                    .bold()
                     .color(palette::TEXT_PRIMARY),
                 );
                 ui.label(
@@ -585,7 +585,7 @@ pub(crate) fn render_storage_management_card(
                                     ),
                                 })
                                 .size(12.0)
-                                .strong()
+                                .bold()
                                 .color(palette::RED),
                             );
                             if ui
@@ -593,7 +593,7 @@ pub(crate) fn render_storage_management_card(
                                     egui::Button::new(
                                         RichText::new(tr(lang, "确认删除", "Confirm Delete"))
                                             .size(11.5)
-                                            .strong()
+                                            .bold()
                                             .color(palette::TEXT_DARK),
                                     )
                                     .fill(palette::RED),
@@ -641,7 +641,7 @@ pub(crate) fn render_storage_management_card(
                 ui.label(
                     RichText::new(msg)
                         .size(11.5)
-                        .strong()
+                        .bold()
                         .color(if is_err { palette::RED } else { palette::GREEN }),
                 );
                 ui.add_space(6.0);
@@ -681,7 +681,7 @@ pub(crate) fn render_storage_management_card(
                             ui.label(
                                 RichText::new(cat.label(lang))
                                     .size(13.0)
-                                    .strong()
+                                    .bold()
                                     .color(palette::TEXT_PRIMARY),
                             );
                             render_mini_pill(

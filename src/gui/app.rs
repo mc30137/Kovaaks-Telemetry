@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Color32, Layout, Margin, Pos2, RichText, Rounding, Sense, Stroke, Vec2,
+    self, Align, Align2, Color32, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke,
+    Vec2,
 };
 
 use crate::collector::perf_watcher::detect_kovaaks_game_dir;
@@ -40,27 +41,31 @@ use crate::gui::replay_math::ReplaySequence;
 use crate::gui::replay_panel::ReplayTab;
 use crate::gui::sens_lab::{render_sens_lab_page, SensLabState};
 use crate::gui::settings::{
-    ai_coach_dir_for_save_dir, build_steam_launch_option, effective_daily_goal_runs,
-    effective_ui_mode, format_mouse_summary, format_mousepad_summary, inspect_ai_coach_workspace,
-    load_app_settings, normalize_mousepad_glide, normalize_mousepad_surface,
-    open_folder_in_explorer, query_windows_autostart_enabled, resolve_data_save_dir,
+    ai_coach_dir_for_save_dir, apply_accent_preset, build_steam_launch_option,
+    effective_daily_goal_runs, effective_ui_mode, format_mouse_summary, format_mousepad_summary,
+    inspect_ai_coach_workspace, load_app_settings, normalize_mousepad_glide,
+    normalize_mousepad_surface, open_folder_in_explorer, open_folder_or_select_file,
+    query_windows_autostart_enabled, query_windows_start_menu_pinned, resolve_data_save_dir,
     resolve_effective_sensitivity_meta, save_app_settings, scaffold_ai_coach_workspace,
-    sessions_dir_for_save_dir, set_windows_autostart, spawn_windows_folder_picker,
-    sync_hardware_profile_to_ai_coach, AppSettings, AppUiMode, GRIP_PRESETS,
+    sessions_dir_for_save_dir, set_windows_autostart, set_windows_start_menu_shortcut,
+    spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach,
+    windows_start_menu_programs_dir, windows_start_menu_shortcut_path, AccentPreset, AppSettings,
+    AppUiMode, GRIP_PRESETS,
 };
 use crate::gui::tabs::{
     ActiveTabId, HeatmapTab, MechanicsFatigueTab, Polar8WayTab, ProgressionTab, ReactionFittsTab,
     TimelineInspectorTab,
 };
-use crate::gui::theme::{configure_visuals_and_fonts, palette};
+use crate::gui::theme::{apply_visuals, configure_visuals_and_fonts, palette, type_scale, RichTextExt};
 use crate::gui::updater::{
     current_exe_sha256, current_pkg_version_tag, effective_local_version_tag,
     open_releases_page_in_browser, valid_installed_release_tag, AppUpdater, UpdateStatus,
     RELEASES_PAGE_URL,
 };
 use crate::gui::widgets::{
-    render_empty_state, render_error_banner, render_kpi_card_with_compare, render_mini_pill,
-    render_section_card, render_segmented_pill_bar, truncate_str,
+    render_empty_state, render_error_banner, render_kpi_card_with_compare_row, render_mini_pill,
+    render_section_card, render_segmented_pill_bar, render_segmented_tab_bar, show_inset,
+    truncate_str, CARD_ROUNDING, INSET_ROUNDING,
 };
 use crate::types::{AiCoachSessionReport, SensitivityMeta, SessionReplayData};
 
@@ -210,6 +215,7 @@ pub struct KovaaksCoachApp {
     detected_sens: Option<DetectedKovaaksSens>,
     cached_sensitivity_meta: Option<SensitivityMeta>,
     auto_start_enabled: bool,
+    start_menu_pinned: bool,
 
     active_page: PrimaryNavPage,
     show_ai_coach_modal: bool,
@@ -441,6 +447,9 @@ impl KovaaksCoachApp {
         let (data_root, fallback_save_dir) =
             infer_data_root_and_save_dir(&shared_state, &sessions_dir);
         let mut settings = load_app_settings(&data_root);
+        // 安装用户选择的配色预设到无锁动态主题色，并按新强调色刷新 egui::Visuals
+        apply_accent_preset(&settings);
+        apply_visuals(&cc.egui_ctx);
         // 启动自愈：若本地 .exe 已被手动替换或重新编译导致 SHA-256 摘要与记录不符，清理残留旧版 Release 标记
         let local_exe_sha256 = current_exe_sha256();
         if !settings.installed_release_tag.trim().is_empty()
@@ -539,6 +548,7 @@ impl KovaaksCoachApp {
             .ok()
             .map(|exe| query_windows_autostart_enabled(&exe))
             .unwrap_or(settings.auto_start_with_windows);
+        let start_menu_pinned = query_windows_start_menu_pinned();
 
         if let Ok(mut guard) = shared_state.lock() {
             if guard.kovaaks_game_dir.as_os_str().is_empty()
@@ -577,6 +587,7 @@ impl KovaaksCoachApp {
             detected_sens,
             cached_sensitivity_meta,
             auto_start_enabled,
+            start_menu_pinned,
             active_page: PrimaryNavPage::History,
             show_ai_coach_modal: false,
             html_export_feedback: None,
@@ -1014,6 +1025,55 @@ impl KovaaksCoachApp {
         }
     }
 
+    fn update_windows_start_menu_pin(&mut self, enabled: bool) {
+        let Ok(exe) = std::env::current_exe() else {
+            self.settings_feedback = Some((
+                true,
+                tr(
+                    self.lang,
+                    "无法定位当前可执行文件路径",
+                    "Cannot resolve current executable path",
+                )
+                .to_string(),
+            ));
+            return;
+        };
+        match set_windows_start_menu_shortcut(&exe, &self.data_root, enabled) {
+            Ok(Some(lnk_path)) => {
+                self.start_menu_pinned = true;
+                self.settings_feedback = Some((
+                    false,
+                    match self.lang {
+                        UiLang::Zh => format!(
+                            "已将程序图标添加并固定到「开始」菜单（{}）！按 Win 键即可直接启动；若 Windows 11 需置顶到开始屏幕首屏磁贴，可点右侧「打开快捷方式位置」右键固定。",
+                            lnk_path.display()
+                        ),
+                        UiLang::En => format!(
+                            "Pinned shortcut to Windows Start Menu ({})! Press Win key to launch.",
+                            lnk_path.display()
+                        ),
+                    },
+                ));
+            }
+            Ok(None) => {
+                self.start_menu_pinned = false;
+                self.settings_feedback = Some((
+                    false,
+                    tr(
+                        self.lang,
+                        "已从 Windows「开始」菜单移除快捷方式。",
+                        "Removed shortcut from Windows Start Menu.",
+                    )
+                    .to_string(),
+                ));
+            }
+            Err(err) => {
+                self.start_menu_pinned = query_windows_start_menu_pinned();
+                self.settings_feedback = Some((true, err));
+            }
+        }
+    }
+
     fn refresh_sessions(&mut self) {
         let mut entries = Vec::new();
         scan_sessions_recursive_one_level(&self.sessions_dir, &mut entries);
@@ -1385,7 +1445,7 @@ impl eframe::App for KovaaksCoachApp {
                     ui.centered_and_justified(|ui| {
                         egui::Frame::none()
                             .fill(palette::BG_CARD)
-                            .stroke(Stroke::new(1.5, palette::CYAN))
+                            .stroke(Stroke::new(1.5, palette::accent()))
                             .rounding(Rounding::same(12.0))
                             .inner_margin(Margin::symmetric(36.0, 28.0))
                             .show(ui, |ui| {
@@ -1397,8 +1457,8 @@ impl eframe::App for KovaaksCoachApp {
                                             "● Telemetry Recording — Zero-Drop Sleep Mode",
                                         ))
                                         .size(20.0)
-                                        .strong()
-                                        .color(palette::CYAN),
+                                        .bold()
+                                        .color(palette::accent()),
                                     );
                                     ui.add_space(10.0);
                                     ui.label(
@@ -1428,7 +1488,7 @@ impl eframe::App for KovaaksCoachApp {
                                             acc
                                         ))
                                         .size(16.0)
-                                        .strong()
+                                        .bold()
                                         .color(palette::TEXT_PRIMARY),
                                     );
                                     ui.add_space(8.0);
@@ -2022,22 +2082,22 @@ impl KovaaksCoachApp {
 
         egui::SidePanel::left("primary_nav_menu")
             .resizable(false)
-            .exact_width(164.0)
+            .exact_width(172.0)
             .frame(
                 egui::Frame::none()
                     .fill(palette::BG_PANEL)
-                    .stroke(Stroke::new(1.0, palette::BORDER))
+                    .stroke(Stroke::NONE)
                     .inner_margin(Margin::symmetric(10.0, 12.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("KOVAAK'S")
-                            .size(14.0)
-                            .strong()
+                            .size(type_scale::SECTION_TITLE)
+                            .bold()
                             .color(palette::TEXT_PRIMARY),
                     );
-                    render_mini_pill(ui, "ROUTE3", palette::CYAN);
+                    render_mini_pill(ui, "ROUTE3", palette::accent());
                 });
                 ui.add_space(8.0);
                 render_collector_status_badge(ui, status, mem_hz, raw_hz, lang);
@@ -2053,19 +2113,19 @@ impl KovaaksCoachApp {
                             "{}: {error}",
                             tr(lang, "对局保存失败", "Session export failed")
                         ))
-                        .size(10.5)
+                        .size(type_scale::FOOTNOTE)
                         .color(palette::RED),
                     );
                 }
-                ui.add_space(14.0);
+                ui.add_space(16.0);
 
                 ui.label(
                     RichText::new(tr(lang, "功能导航", "NAVIGATION"))
-                        .size(10.5)
-                        .strong()
+                        .size(type_scale::FOOTNOTE)
+                        .bold()
                         .color(palette::TEXT_MUTED),
                 );
-                ui.add_space(6.0);
+                ui.add_space(4.0);
 
                 // 1. 历史记录（默认启动页面，放第一项）
                 let is_history =
@@ -2074,7 +2134,7 @@ impl KovaaksCoachApp {
                     ui,
                     tr(lang, "历史记录", "History"),
                     is_history,
-                    palette::TEXT_PRIMARY,
+                    palette::accent(),
                     None,
                 )
                 .clicked()
@@ -2082,7 +2142,7 @@ impl KovaaksCoachApp {
                     self.active_page = PrimaryNavPage::History;
                     self.show_ai_coach_modal = false;
                 }
-                ui.add_space(6.0);
+                ui.add_space(2.0);
 
                 // 2. 概览（图表为主 Bento 仪表盘）
                 let is_overview =
@@ -2091,7 +2151,7 @@ impl KovaaksCoachApp {
                     ui,
                     tr(lang, "概览", "Overview"),
                     is_overview,
-                    palette::TEXT_PRIMARY,
+                    palette::accent(),
                     None,
                 )
                 .clicked()
@@ -2099,7 +2159,7 @@ impl KovaaksCoachApp {
                     self.active_page = PrimaryNavPage::Overview;
                     self.show_ai_coach_modal = false;
                 }
-                ui.add_space(6.0);
+                ui.add_space(2.0);
 
                 // 3. 评分（应用内六维评分与手部紧张度）
                 let is_rating =
@@ -2108,7 +2168,7 @@ impl KovaaksCoachApp {
                     ui,
                     tr(lang, "评分", "Rating"),
                     is_rating,
-                    palette::TEXT_PRIMARY,
+                    palette::accent(),
                     None,
                 )
                 .clicked()
@@ -2116,7 +2176,7 @@ impl KovaaksCoachApp {
                     self.active_page = PrimaryNavPage::Rating;
                     self.show_ai_coach_modal = false;
                 }
-                ui.add_space(6.0);
+                ui.add_space(2.0);
 
                 // 4. 灵敏度教练（静默历史评估 + 多梯度拟合 + 纯客观 AI 裁判包）
                 let is_sens_lab =
@@ -2125,7 +2185,7 @@ impl KovaaksCoachApp {
                     ui,
                     tr(lang, "灵敏度教练", "Sens Coach"),
                     is_sens_lab,
-                    palette::TEXT_PRIMARY,
+                    palette::accent(),
                     None,
                 )
                 .clicked()
@@ -2133,7 +2193,7 @@ impl KovaaksCoachApp {
                     self.active_page = PrimaryNavPage::SensLab;
                     self.show_ai_coach_modal = false;
                 }
-                ui.add_space(6.0);
+                ui.add_space(2.0);
 
                 // 5. AI 教练（点击弹出新一层导出与状态页面）
                 let badge_text = if pending_count > 0 {
@@ -2145,7 +2205,7 @@ impl KovaaksCoachApp {
                     ui,
                     tr(lang, "AI 教练", "AI Coach"),
                     self.show_ai_coach_modal,
-                    palette::CYAN,
+                    palette::accent(),
                     badge_text.as_deref(),
                 )
                 .clicked()
@@ -2176,13 +2236,13 @@ impl KovaaksCoachApp {
                             ),
                             UpdateStatus::UpdateAvailable { remote_tag, .. } => (
                                 format!("{} {}", tr(lang, "有新版", "New"), remote_tag),
-                                palette::CYAN,
+                                palette::accent(),
                             ),
                             UpdateStatus::Downloading { .. } => (
                                 tr(lang, "更新中...", "Updating...").to_string(),
                                 palette::AMBER,
                             ),
-                            _ => (tr(lang, "检查更新", "Updates").to_string(), palette::SKY),
+                            _ => (tr(lang, "检查更新", "Updates").to_string(), palette::chart_secondary()),
                         };
                         if ui
                             .add_enabled(
@@ -2257,11 +2317,11 @@ impl KovaaksCoachApp {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 14.0), Sense::hover());
-            ui.painter().rect_filled(bar, Rounding::same(1.5), palette::CYAN);
+            ui.painter().rect_filled(bar, Rounding::same(1.5), palette::accent());
             ui.label(
                 RichText::new(title)
                     .size(13.0)
-                    .strong()
+                    .bold()
                     .color(palette::TEXT_SECONDARY),
             );
         });
@@ -2285,7 +2345,7 @@ impl KovaaksCoachApp {
                         ui.label(
                             RichText::new(tr(lang, "软件设置", "Settings"))
                                 .size(22.0)
-                                .strong()
+                                .bold()
                                 .color(palette::TEXT_PRIMARY),
                         );
                         ui.add_space(4.0);
@@ -2414,15 +2474,15 @@ impl KovaaksCoachApp {
                         "简洁模式：仅保留热力图与回放入口，高阶图表与本地自动化工作流隐藏；全部指标数值与「(?)」白话注释仍然保留。专业模式：展开八方向雷达、反应动力学、平滑疲劳与历史进化等全部图表。",
                         "Simple: keeps Heatmap and Replay only; advanced charts and local automation are hidden. All metric values and (?) tooltips stay. Professional: restores the full chart set.",
                     ))
-                    .size(12.0)
+                    .size(type_scale::BODY)
                     .color(palette::TEXT_SECONDARY),
                 );
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(tr(lang, "界面信息密度:", "UI Density:"))
-                            .size(12.5)
-                            .strong()
+                            .size(type_scale::BODY)
+                            .bold()
                             .color(palette::TEXT_PRIMARY),
                     );
                     if render_segmented_pill_bar(
@@ -2443,8 +2503,8 @@ impl KovaaksCoachApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(tr(lang, "界面语言:", "UI Language:"))
-                            .size(12.5)
-                            .strong()
+                            .size(type_scale::BODY)
+                            .bold()
                             .color(palette::TEXT_PRIMARY),
                     );
                     if render_segmented_pill_bar(
@@ -2457,6 +2517,148 @@ impl KovaaksCoachApp {
                 });
             },
         );
+
+        // 卡片：主题配色（多套内置预设 + 用户自定义取色器）
+        self.render_settings_accent_card(ui);
+    }
+
+    /// 卡片：主题配色预设与自定义取色器。
+    ///
+    /// 纯视觉层配置：只写入 `telemetry_settings.json`，
+    /// **严禁**进入对局导出 JSON 或任何客观数据包（双层客观隔离红线）。
+    fn render_settings_accent_card(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let zh = lang == UiLang::Zh;
+        let mut preset = self.settings.accent_preset;
+        let mut custom_accent = self
+            .settings
+            .custom_accent_rgb
+            .unwrap_or_else(|| AccentPreset::AppleBlue.accent_rgb());
+        let mut custom_secondary = self
+            .settings
+            .custom_secondary_rgb
+            .unwrap_or_else(|| AccentPreset::AppleBlue.secondary_rgb());
+        let mut changed = false;
+
+        render_section_card(ui, tr(lang, "主题配色", "Theme Accent"), |ui| {
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "配色只影响界面强调色与图表辅助色，不改变任何指标数值、解算口径或导出数据。",
+                    "Accent colors affect UI emphasis and chart secondary colors only. No metric, algorithm or exported data is changed.",
+                ))
+                .size(type_scale::BODY)
+                .color(palette::TEXT_SECONDARY),
+            );
+            ui.add_space(10.0);
+
+            // 预设列表：每项一枚色卡 + 名称 + 一句话说明
+            for p in AccentPreset::ALL {
+                let active = preset == p;
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 44.0),
+                    Sense::click(),
+                );
+                let painter = ui.painter();
+                let rounding = Rounding::same(INSET_ROUNDING);
+                if active {
+                    painter.rect_filled(rect, rounding, palette::accent_soft(34));
+                    painter.rect_stroke(
+                        rect,
+                        rounding,
+                        Stroke::new(1.0, palette::border_accent()),
+                    );
+                } else if resp.hovered() {
+                    painter.rect_filled(
+                        rect,
+                        rounding,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+                    );
+                }
+                let sw_a = if p == AccentPreset::Custom {
+                    custom_accent
+                } else {
+                    p.accent_rgb()
+                };
+                let sw_b = if p == AccentPreset::Custom {
+                    custom_secondary
+                } else {
+                    p.secondary_rgb()
+                };
+                let sw = Rect::from_min_max(
+                    Pos2::new(rect.min.x + 12.0, rect.center().y - 9.0),
+                    Pos2::new(rect.min.x + 30.0, rect.center().y + 9.0),
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(sw.min, Pos2::new(sw.center().x, sw.max.y)),
+                    Rounding::same(5.0),
+                    Color32::from_rgb(sw_a[0], sw_a[1], sw_a[2]),
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(sw.center().x, sw.min.y), sw.max),
+                    Rounding::same(5.0),
+                    Color32::from_rgb(sw_b[0], sw_b[1], sw_b[2]),
+                );
+                painter.text(
+                    Pos2::new(rect.min.x + 42.0, rect.min.y + 15.0),
+                    Align2::LEFT_CENTER,
+                    p.label_i18n(zh),
+                    crate::gui::theme::semibold_font(ui.ctx(), type_scale::BODY),
+                    if active {
+                        palette::TEXT_PRIMARY
+                    } else {
+                        palette::TEXT_SECONDARY
+                    },
+                );
+                painter.text(
+                    Pos2::new(rect.min.x + 42.0, rect.min.y + 31.0),
+                    Align2::LEFT_CENTER,
+                    p.hint_i18n(zh),
+                    egui::FontId::proportional(type_scale::FOOTNOTE),
+                    palette::TEXT_MUTED,
+                );
+                if resp.clicked() && !active {
+                    preset = p;
+                    changed = true;
+                }
+                ui.add_space(2.0);
+            }
+
+            // 自定义取色器（仅 Custom 预设生效）
+            if preset == AccentPreset::Custom {
+                ui.add_space(8.0);
+                show_inset(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, "主强调色:", "Accent:"))
+                                .size(type_scale::BODY)
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                        if ui.color_edit_button_srgb(&mut custom_accent).changed() {
+                            changed = true;
+                        }
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(tr(lang, "图表辅助色:", "Chart Secondary:"))
+                                .size(type_scale::BODY)
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                        if ui.color_edit_button_srgb(&mut custom_secondary).changed() {
+                            changed = true;
+                        }
+                    });
+                });
+            }
+        });
+
+        if changed {
+            self.settings.accent_preset = preset;
+            self.settings.custom_accent_rgb = Some(custom_accent);
+            self.settings.custom_secondary_rgb = Some(custom_secondary);
+            apply_accent_preset(&self.settings);
+            apply_visuals(ui.ctx());
+            let _ = save_app_settings(&self.data_root, &self.settings);
+        }
     }
 
     /// 卡片：KovaaK's 游戏目录（跨设备自动探测 / 手动覆盖）
@@ -2575,10 +2777,10 @@ impl KovaaksCoachApp {
                                     "复制 Steam 启动项",
                                     "Copy Steam Launch Option",
                                 ))
-                                .strong()
+                                .bold()
                                 .color(palette::TEXT_DARK),
                             )
-                            .fill(palette::CYAN)
+                            .fill(palette::accent())
                             .stroke(Stroke::NONE)
                             .rounding(Rounding::same(8.0)),
                         )
@@ -2629,6 +2831,116 @@ impl KovaaksCoachApp {
                         lang,
                         "仅写入当前用户注册表 Run 键（HKCU）；如果已使用 Steam 启动项，通常保持关闭即可。二次双击图标会自动唤起窗口。",
                         "Uses current-user HKCU Run key only; keep unchecked if using Steam launch options.",
+                    ))
+                    .size(11.0)
+                    .color(palette::TEXT_MUTED),
+                );
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "Windows「开始」屏幕与开始菜单:",
+                            "Windows Start Screen & Start Menu:",
+                        ))
+                        .size(type_scale::BODY)
+                        .bold()
+                        .color(palette::TEXT_PRIMARY),
+                    );
+                    if self.start_menu_pinned {
+                        render_mini_pill(
+                            ui,
+                            tr(lang, "已添加到开始菜单", "Added to Start Menu"),
+                            palette::GREEN,
+                        );
+                    } else {
+                        render_mini_pill(
+                            ui,
+                            tr(lang, "未固定", "Not Pinned"),
+                            palette::TEXT_MUTED,
+                        );
+                    }
+
+                    let pin_btn_label = if self.start_menu_pinned {
+                        tr(lang, "刷新“开始”屏幕图标", "Refresh Start Icon")
+                    } else {
+                        tr(lang, "固定到“开始”屏幕", "Pin to Start Screen")
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(pin_btn_label)
+                                    .size(type_scale::CAPTION)
+                                    .bold()
+                                    .color(palette::TEXT_DARK),
+                            )
+                            .fill(palette::accent())
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(8.0)),
+                        )
+                        .clicked()
+                    {
+                        self.update_windows_start_menu_pin(true);
+                    }
+
+                    if self.start_menu_pinned {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(tr(
+                                        lang,
+                                        "打开快捷方式位置",
+                                        "Reveal Shortcut",
+                                    ))
+                                    .size(type_scale::CAPTION)
+                                    .color(palette::TEXT_PRIMARY),
+                                )
+                                .fill(palette::BG_CARD_ALT)
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(8.0)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(prog_dir) = windows_start_menu_programs_dir() {
+                                let lnk = windows_start_menu_shortcut_path();
+                                if let Err(err) =
+                                    open_folder_or_select_file(&prog_dir, lnk.as_deref())
+                                {
+                                    self.settings_feedback = Some((true, err));
+                                }
+                            }
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(tr(
+                                        lang,
+                                        "从“开始”菜单移除",
+                                        "Remove from Start",
+                                    ))
+                                    .size(type_scale::CAPTION)
+                                    .color(palette::TEXT_SECONDARY),
+                                )
+                                .fill(palette::BG_ROOT)
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(8.0)),
+                            )
+                            .clicked()
+                        {
+                            self.update_windows_start_menu_pin(false);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "在当前用户的 Windows「开始」菜单创建带最新应用图标的快捷方式（支持按 Win 键搜索启动），并自动请求固定到「开始」屏幕磁贴区。",
+                        "Creates a Start Menu shortcut with the latest app icon (searchable via Win key) and pins it to the Start screen.",
                     ))
                     .size(11.0)
                     .color(palette::TEXT_MUTED),
@@ -2738,7 +3050,7 @@ impl KovaaksCoachApp {
                     let live_dpi = self.dpi_input.trim().parse::<u32>().unwrap_or(800);
                     let live_sens = self.sens_input.trim().parse::<f32>().unwrap_or(0.0);
                     if let Some(cm) = compute_cm_per_360(live_dpi, live_sens, &self.sens_scale_input) {
-                        render_mini_pill(ui, &format!("≈ {:.2} cm/360°", cm), palette::CYAN);
+                        render_mini_pill(ui, &format!("≈ {:.2} cm/360°", cm), palette::accent());
                         let norm_sc = normalize_sens_scale(&self.sens_scale_input);
                         if norm_sc != "cm360" && norm_sc != "in360" && live_dpi > 0 {
                             render_mini_pill(
@@ -2956,10 +3268,10 @@ impl KovaaksCoachApp {
                                     "立即同步至 AI Coach 档案",
                                     "Sync to AI Coach Profile",
                                 ))
-                                .strong()
+                                .bold()
                                 .color(palette::TEXT_DARK),
                             )
-                            .fill(palette::CYAN)
+                            .fill(palette::accent())
                             .stroke(Stroke::NONE)
                             .rounding(Rounding::same(8.0)),
                         )
@@ -3009,7 +3321,7 @@ impl KovaaksCoachApp {
                     ui.label(
                         RichText::new(tr(lang, "保存根目录:", "Save Root:"))
                             .size(12.5)
-                            .strong()
+                            .bold()
                             .color(palette::TEXT_PRIMARY),
                     );
                     let input_w = (ui.available_width() - 160.0).clamp(200.0, 480.0);
@@ -3025,10 +3337,10 @@ impl KovaaksCoachApp {
                         } else {
                             tr(lang, "选择文件夹...", "Browse Folder...")
                         })
-                        .strong()
+                        .bold()
                         .color(palette::TEXT_DARK),
                     )
-                    .fill(palette::CYAN)
+                    .fill(palette::accent())
                     .stroke(Stroke::NONE)
                     .rounding(Rounding::same(8.0))
                     .min_size(Vec2::new(112.0, 28.0));
@@ -3105,7 +3417,7 @@ impl KovaaksCoachApp {
                             )
                             .monospace()
                             .size(11.5)
-                            .color(palette::CYAN),
+                            .color(palette::accent()),
                         );
                         ui.end_row();
                     });
@@ -3115,7 +3427,7 @@ impl KovaaksCoachApp {
                     ui.label(
                         RichText::new(msg)
                             .size(12.0)
-                            .strong()
+                            .bold()
                             .color(if is_err { palette::RED } else { palette::GREEN }),
                     );
                 }
@@ -3226,11 +3538,11 @@ impl KovaaksCoachApp {
                                     "生成 / 更新 Agent 引导文件",
                                     "Generate / Refresh Agent Docs",
                                 ))
-                                .strong()
+                                .bold()
                                 .color(palette::TEXT_PRIMARY),
                             )
                             .fill(palette::BG_CARD_ALT)
-                            .stroke(Stroke::new(1.0, palette::CYAN))
+                            .stroke(Stroke::new(1.0, palette::accent()))
                             .rounding(Rounding::same(8.0)),
                         )
                         .clicked()
@@ -3311,7 +3623,7 @@ impl KovaaksCoachApp {
                             cur_ver_display
                         ))
                         .size(12.5)
-                        .strong()
+                        .bold()
                         .color(palette::TEXT_PRIMARY),
                     );
                     ui.label(
@@ -3341,10 +3653,10 @@ impl KovaaksCoachApp {
                         } else {
                             tr(lang, "检查更新", "Check for Updates")
                         })
-                        .strong()
+                        .bold()
                         .color(palette::TEXT_DARK),
                     )
-                    .fill(if busy { palette::TEXT_MUTED } else { palette::CYAN })
+                    .fill(if busy { palette::TEXT_MUTED } else { palette::accent() })
                     .stroke(Stroke::NONE)
                     .rounding(Rounding::same(8.0))
                     .min_size(Vec2::new(110.0, 28.0));
@@ -3377,7 +3689,7 @@ impl KovaaksCoachApp {
                                 "Connecting to GitHub Releases...",
                             ))
                             .size(11.5)
-                            .color(palette::SKY),
+                            .color(palette::chart_secondary()),
                         );
                     }
                     UpdateStatus::UpToDate {
@@ -3396,7 +3708,7 @@ impl KovaaksCoachApp {
                                 ),
                             })
                             .size(12.0)
-                            .strong()
+                            .bold()
                             .color(palette::GREEN),
                         );
                     }
@@ -3430,7 +3742,7 @@ impl KovaaksCoachApp {
                                             ),
                                         })
                                         .size(12.0)
-                                        .strong()
+                                        .bold()
                                         .color(palette::TEXT_PRIMARY),
                                     );
                                     let upd_btn = egui::Button::new(
@@ -3439,7 +3751,7 @@ impl KovaaksCoachApp {
                                             "一键下载并自动更新",
                                             "One-Click Update & Restart",
                                         ))
-                                        .strong()
+                                        .bold()
                                         .color(palette::TEXT_DARK),
                                     )
                                     .fill(palette::GREEN)
@@ -3524,7 +3836,7 @@ impl KovaaksCoachApp {
                                 ),
                             })
                             .size(12.0)
-                            .strong()
+                            .bold()
                             .color(palette::AMBER),
                         );
                     }
@@ -3541,7 +3853,7 @@ impl KovaaksCoachApp {
                                 ),
                             })
                             .size(12.0)
-                            .strong()
+                            .bold()
                             .color(palette::GREEN),
                         );
                     }
@@ -3549,7 +3861,7 @@ impl KovaaksCoachApp {
                         ui.label(
                             RichText::new(err)
                                 .size(11.5)
-                                .strong()
+                                .bold()
                                 .color(palette::RED),
                         );
                     }
@@ -3570,7 +3882,7 @@ impl KovaaksCoachApp {
             .frame(
                 egui::Frame::none()
                     .fill(palette::BG_PANEL)
-                    .stroke(Stroke::new(1.0, palette::BORDER))
+                    .stroke(Stroke::NONE)
                     .inner_margin(Margin::symmetric(12.0, 12.0)),
             )
             .show(ctx, |ui| {
@@ -3578,8 +3890,8 @@ impl KovaaksCoachApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(tr(lang, "历史对局记录", "Session History"))
-                            .size(15.0)
-                            .strong()
+                            .size(type_scale::PAGE_TITLE)
+                            .bold()
                             .color(palette::TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3656,27 +3968,20 @@ impl KovaaksCoachApp {
                     let is_filtered = self.selected_date_filter.is_some();
                     let btn = egui::Button::new(
                         RichText::new(&selected_date_text)
-                            .size(11.5)
+                            .size(type_scale::CAPTION)
                             .color(if is_filtered {
-                                palette::CYAN
+                                palette::accent()
                             } else {
                                 palette::TEXT_PRIMARY
                             }),
                     )
                     .fill(if is_filtered {
-                        Color32::from_rgba_unmultiplied(34, 211, 238, 22)
+                        palette::accent_soft(38)
                     } else {
                         palette::BG_CARD_ALT
                     })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if is_filtered {
-                            palette::CYAN
-                        } else {
-                            palette::BORDER
-                        },
-                    ))
-                    .rounding(Rounding::same(6.0))
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(7.0))
                     .min_size(Vec2::new(btn_w, 24.0));
                     let resp = ui.add(btn);
                     if resp.clicked() {
@@ -3815,7 +4120,7 @@ impl KovaaksCoachApp {
                         ui,
                         &format!("{} {}", tr(lang, "全部", "All"), all_in_date_query),
                         all_active,
-                        palette::CYAN,
+                        palette::accent(),
                     )
                     .clicked()
                     {
@@ -3950,148 +4255,74 @@ impl KovaaksCoachApp {
                                 .map(|p| p == entry.path.as_path())
                                 .unwrap_or(false);
 
-                            let fill = if is_selected {
-                                Color32::from_rgb(21, 30, 34)
-                            } else {
-                                palette::BG_CARD
-                            };
-                            let border = if is_selected {
-                                Stroke::new(1.5, palette::CYAN)
-                            } else {
-                                Stroke::new(1.0, palette::BORDER)
-                            };
-
-                            let frame_resp = egui::Frame::none()
-                                .fill(fill)
-                                .stroke(border)
-                                .rounding(Rounding::same(10.0))
-                                .inner_margin(Margin::symmetric(11.0, 9.0))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new(&entry.scenario_name)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(if is_selected {
-                                                palette::TEXT_PRIMARY
-                                            } else {
-                                                Color32::from_rgb(224, 230, 240)
-                                            }),
-                                    );
-                                    ui.add_space(4.0);
-
-                                    // 项目类型 / Score / Acc% / TTK 彩色徽章
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        render_mini_pill(
-                                            ui,
-                                            entry.category.label_i18n(lang),
-                                            category_accent_color(entry.category),
-                                        );
-                                        render_mini_pill(
-                                            ui,
-                                            &format!("Score {:.0}", entry.official_score),
-                                            palette::GOLD,
-                                        );
-                                        let acc_color = if entry.accuracy_pct >= 85.0 {
-                                            palette::GREEN
-                                        } else if entry.accuracy_pct >= 65.0 {
-                                            palette::CYAN
-                                        } else {
-                                            palette::AMBER
-                                        };
-                                        render_mini_pill(
-                                            ui,
-                                            &format!("Acc {:.1}%", entry.accuracy_pct),
-                                            acc_color,
-                                        );
-                                        let third_badge =
-                                            if entry.category == ScenarioCategory::Tracking {
-                                                if entry.max_on_target_streak_ms > 0.0 {
-                                                    format!(
-                                                        "{} {}",
-                                                        tr(lang, "最长在靶", "Streak"),
-                                                        crate::gui::data::format_streak_duration(
-                                                            entry.max_on_target_streak_ms
-                                                        )
-                                                    )
-                                                } else {
-                                                    tr(lang, "最长在靶 —", "Streak —").to_string()
-                                                }
-                                            } else if ttk_sample_valid(
-                                                entry.avg_ttk_ms,
-                                                entry.kills_total,
-                                            ) {
-                                                format!("TTK {:.0}ms", entry.avg_ttk_ms)
-                                            } else {
-                                                "TTK —".to_string()
-                                            };
-                                        render_mini_pill(ui, &third_badge, palette::VIOLET);
-                                        if entry.is_backfill {
-                                            render_mini_pill(
-                                                ui,
-                                                tr(lang, "Raw回填", "Backfill"),
-                                                palette::AMBER,
-                                            );
-                                        } else if entry.is_synthetic {
-                                            render_mini_pill(
-                                                ui,
-                                                tr(lang, "合成演示", "Synthetic"),
-                                                palette::ORANGE,
-                                            );
-                                        } else if entry.is_empty_run {
-                                            render_mini_pill(
-                                                ui,
-                                                tr(lang, "0发空局", "Empty"),
-                                                palette::TEXT_MUTED,
-                                            );
-                                        }
-                                    });
-
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&entry.date_label)
-                                                .size(10.5)
-                                                .color(palette::TEXT_SECONDARY),
-                                        );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(truncate_str(
-                                                        &entry.file_name,
-                                                        22,
-                                                    ))
-                                                    .size(10.0)
-                                                    .color(palette::TEXT_MUTED),
-                                                );
-                                            },
-                                        );
-                                    });
-                                })
-                                .response
-                                .interact(Sense::click())
-                                .on_hover_text({
-                                    let ts_display = if entry.timestamp_utc.is_empty() {
-                                        entry.date_label.clone()
+                            // 指标行：1 枚类别彩色小圆点 + 纯净次级灰指标（Score · Acc · TTK）
+                            let third_metric =
+                                if entry.category == ScenarioCategory::Tracking {
+                                    if entry.max_on_target_streak_ms > 0.0 {
+                                        format!(
+                                            "{} {}",
+                                            tr(lang, "最长在靶", "Streak"),
+                                            crate::gui::data::format_streak_duration(
+                                                entry.max_on_target_streak_ms
+                                            )
+                                        )
                                     } else {
-                                        format!("{} (UTC: {})", entry.date_label, entry.timestamp_utc)
-                                    };
-                                    format!(
-                                        "{}: {}\n{} hash: {}\n{}: {}\n{}: {}\n{}: {}",
-                                        tr(lang, "项目类型", "Category"),
-                                        entry.category.label_i18n(lang),
-                                        tr(lang, "场景", "Scenario"),
-                                        entry.scenario_hash,
-                                        tr(lang, "时间戳", "Timestamp"),
-                                        ts_display,
-                                        tr(lang, "坐标口径", "Coord"),
-                                        entry.coordinate_system,
-                                        tr(lang, "文件", "File"),
-                                        entry.file_name
-                                    )
-                                });
+                                        tr(lang, "最长在靶 —", "Streak —").to_string()
+                                    }
+                                } else if ttk_sample_valid(entry.avg_ttk_ms, entry.kills_total) {
+                                    format!("TTK {:.0}ms", entry.avg_ttk_ms)
+                                } else {
+                                    "TTK —".to_string()
+                                };
+                            let metrics_line = format!(
+                                "{}   ·   Score {:.0}   ·   Acc {:.1}%   ·   {}",
+                                entry.category.label_i18n(lang),
+                                entry.official_score,
+                                entry.accuracy_pct,
+                                third_metric
+                            );
+                            let flag = if entry.is_backfill {
+                                Some((tr(lang, "Raw回填", "Backfill"), palette::AMBER))
+                            } else if entry.is_synthetic {
+                                Some((tr(lang, "合成演示", "Synthetic"), palette::ORANGE))
+                            } else if entry.is_empty_run {
+                                Some((tr(lang, "0发空局", "Empty"), palette::TEXT_MUTED))
+                            } else {
+                                None
+                            };
+
+                            let frame_resp = render_session_list_row(
+                                ui,
+                                entry.path.as_os_str().to_string_lossy().as_ref(),
+                                &entry.scenario_name,
+                                category_accent_color(entry.category),
+                                &metrics_line,
+                                &entry.date_label,
+                                &entry.file_name,
+                                flag,
+                                is_selected,
+                            );
+
+                            let frame_resp = frame_resp.on_hover_text({
+                                let ts_display = if entry.timestamp_utc.is_empty() {
+                                    entry.date_label.clone()
+                                } else {
+                                    format!("{} (UTC: {})", entry.date_label, entry.timestamp_utc)
+                                };
+                                format!(
+                                    "{}: {}\n{} hash: {}\n{}: {}\n{}: {}\n{}: {}",
+                                    tr(lang, "项目类型", "Category"),
+                                    entry.category.label_i18n(lang),
+                                    tr(lang, "场景", "Scenario"),
+                                    entry.scenario_hash,
+                                    tr(lang, "时间戳", "Timestamp"),
+                                    ts_display,
+                                    tr(lang, "坐标口径", "Coord"),
+                                    entry.coordinate_system,
+                                    tr(lang, "文件", "File"),
+                                    entry.file_name
+                                )
+                            });
 
                             if frame_resp.clicked() {
                                 clicked_path = Some(entry.path.clone());
@@ -4100,7 +4331,7 @@ impl KovaaksCoachApp {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
 
-                            ui.add_space(6.0);
+                            ui.add_space(2.0);
                         }
                     });
             });
@@ -4111,193 +4342,304 @@ impl KovaaksCoachApp {
     }
 }
 
-/// 渲染左侧一级导航菜单单项按钮（支持激活高亮与右侧计数徽章）
-fn render_nav_menu_button(
+/// 历史对局列表行（Apple 化）。
+///
+/// - 默认**无描边、无底色**，仅悬停时浮现 5% 白色圆角底；
+/// - 选中态给柔和强调色圆角高亮 + 左侧胶囊指示条（约 120ms 淡入淡出）；
+/// - 第 1 行：场景名（Semibold）；仅异常状态才追加一枚克制的文字小标；
+/// - 第 2 行：1 枚类别彩色小圆点 + 纯净次级灰指标行（Score · Acc · TTK）；
+/// - 第 3 行：日期（左）+ 文件名（右），弱化到脚注灰。
+///
+/// 抽出为独立函数，供侧边栏列表与设计系统截图画廊共用，保证两处视觉完全一致。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_session_list_row(
+    ui: &mut egui::Ui,
+    anim_key: &str,
+    title: &str,
+    category_color: Color32,
+    metrics_line: &str,
+    date_label: &str,
+    file_name: &str,
+    flag: Option<(&str, Color32)>,
+    is_selected: bool,
+) -> egui::Response {
+    let anim_id = ui.make_persistent_id(("graphite_session_row", anim_key));
+    let t = ui.ctx().animate_bool_with_time(anim_id, is_selected, 0.12);
+
+    let row_w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 64.0), Sense::click());
+    let rounding = Rounding::same(8.0);
+    let painter = ui.painter().with_clip_rect(rect);
+
+    if resp.hovered() && !is_selected {
+        painter.rect_filled(
+            rect,
+            rounding,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+        );
+    }
+    if t > 0.002 {
+        painter.rect_filled(
+            rect,
+            rounding,
+            palette::accent_soft((52.0 * t).round().clamp(0.0, 255.0) as u8),
+        );
+        let half = 11.0 * t;
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.min.x + 4.0, rect.center().y - half),
+            Pos2::new(rect.min.x + 7.0, rect.center().y + half),
+        );
+        painter.rect_filled(bar, Rounding::same(1.5), palette::accent());
+    }
+
+    let inner_left = rect.min.x + 13.0;
+
+    painter.text(
+        Pos2::new(inner_left, rect.min.y + 15.0),
+        Align2::LEFT_CENTER,
+        truncate_str(title, 30),
+        crate::gui::theme::semibold_font(ui.ctx(), type_scale::BODY),
+        palette::TEXT_PRIMARY,
+    );
+    if let Some((flag_text, flag_col)) = flag {
+        painter.text(
+            Pos2::new(rect.max.x - 10.0, rect.min.y + 15.0),
+            Align2::RIGHT_CENTER,
+            flag_text,
+            crate::gui::theme::semibold_font(ui.ctx(), type_scale::FOOTNOTE),
+            flag_col,
+        );
+    }
+
+    let y2 = rect.min.y + 34.0;
+    painter.circle_filled(Pos2::new(inner_left + 3.0, y2), 3.0, category_color);
+    painter.text(
+        Pos2::new(inner_left + 11.0, y2),
+        Align2::LEFT_CENTER,
+        metrics_line,
+        egui::FontId::proportional(type_scale::FOOTNOTE),
+        palette::TEXT_SECONDARY,
+    );
+
+    let y3 = rect.min.y + 51.0;
+    painter.text(
+        Pos2::new(inner_left, y3),
+        Align2::LEFT_CENTER,
+        date_label,
+        egui::FontId::proportional(type_scale::FOOTNOTE),
+        palette::TEXT_MUTED,
+    );
+    painter.text(
+        Pos2::new(rect.max.x - 10.0, y3),
+        Align2::RIGHT_CENTER,
+        truncate_str(file_name, 22),
+        egui::FontId::proportional(type_scale::FOOTNOTE),
+        palette::TEXT_MUTED,
+    );
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 渲染左侧一级导航菜单单项（macOS Finder / 系统设置侧边栏风格）。
+///
+/// - 未激活项**透明无框**，悬停时轻柔浮现 5% 白色圆角底；
+/// - 激活项为柔和半透明强调色圆角高亮条 + 左侧胶囊指示条，
+///   并通过 `animate_bool_with_time` 做约 120ms 淡入淡出（收敛后不再请求重绘）。
+pub(crate) fn render_nav_menu_button(
     ui: &mut egui::Ui,
     label: &str,
     active: bool,
     accent: Color32,
     badge: Option<&str>,
 ) -> egui::Response {
-    let fill = if active { accent } else { palette::BG_CARD };
-    let text_col = if active {
-        palette::TEXT_DARK
-    } else {
+    let ctx = ui.ctx().clone();
+    let anim_id = ui.make_persistent_id(("graphite_nav_item", label));
+    let t = ctx.animate_bool_with_time(anim_id, active, 0.12);
+
+    let row_h = 32.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), row_h),
+        Sense::click(),
+    );
+    let rounding = Rounding::same(8.0);
+    let painter = ui.painter();
+
+    if resp.hovered() && !active {
+        painter.rect_filled(
+            rect,
+            rounding,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+        );
+    }
+    if t > 0.002 {
+        painter.rect_filled(
+            rect,
+            rounding,
+            Color32::from_rgba_unmultiplied(
+                accent.r(),
+                accent.g(),
+                accent.b(),
+                (44.0 * t).round().clamp(0.0, 255.0) as u8,
+            ),
+        );
+        let half = 9.0 * t;
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.min.x + 4.0, rect.center().y - half),
+            Pos2::new(rect.min.x + 7.0, rect.center().y + half),
+        );
+        painter.rect_filled(bar, Rounding::same(1.5), accent);
+    }
+
+    let text_col = if active || resp.hovered() {
         palette::TEXT_PRIMARY
+    } else {
+        Color32::from_rgb(212, 212, 218)
     };
-    let stroke = Stroke::new(
-        1.0,
-        if active {
-            accent
-        } else if accent == palette::CYAN {
-            palette::CYAN.linear_multiply(0.45)
-        } else {
-            palette::BORDER
-        },
+    painter.text(
+        Pos2::new(rect.min.x + 14.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        crate::gui::theme::semibold_font(ui.ctx(), type_scale::BODY),
+        text_col,
     );
 
-    let frame_resp = egui::Frame::none()
-        .fill(fill)
-        .stroke(stroke)
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(12.0, 9.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(label).size(13.0).strong().color(text_col));
-                if let Some(b) = badge {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        render_mini_pill(
-                            ui,
-                            b,
-                            if active {
-                                palette::TEXT_DARK
-                            } else {
-                                palette::AMBER
-                            },
-                        );
-                    });
-                }
-            });
-        })
-        .response
-        .interact(Sense::click());
-
-    if frame_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    if let Some(b) = badge {
+        let badge_font = crate::gui::theme::semibold_font(ui.ctx(), type_scale::FOOTNOTE);
+        let galley = painter.layout_no_wrap(b.to_owned(), badge_font, palette::TEXT_PRIMARY);
+        let bw = galley.size().x + 14.0;
+        let bh = 17.0;
+        let brect = Rect::from_min_max(
+            Pos2::new(rect.max.x - bw - 8.0, rect.center().y - bh * 0.5),
+            Pos2::new(rect.max.x - 8.0, rect.center().y + bh * 0.5),
+        );
+        painter.rect_filled(
+            brect,
+            Rounding::same(bh * 0.5),
+            palette::accent_soft(if active { 190 } else { 130 }),
+        );
+        painter.text(
+            brect.center(),
+            Align2::CENTER_CENTER,
+            b,
+            crate::gui::theme::semibold_font(ui.ctx(), type_scale::FOOTNOTE),
+            palette::TEXT_PRIMARY,
+        );
     }
-    frame_resp
+
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
-/// 渲染底部独立设置按钮（左侧绘制原生 8 齿齿轮矢量图标，清晰区别于上方菜单项）
-fn render_settings_gear_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let fill = if active {
+/// 渲染底部独立设置按钮（左侧绘制原生 8 齿齿轮矢量图标，清晰区别于上方菜单项）。
+///
+/// 与 [`render_nav_menu_button`] 同一套 Finder 侧边栏视觉：未激活透明无框，
+/// 激活时为抬升中灰圆角条。
+pub(crate) fn render_settings_gear_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let anim_id = ui.make_persistent_id(("graphite_nav_gear", label));
+    let t = ctx.animate_bool_with_time(anim_id, active, 0.12);
+
+    let row_h = 32.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), row_h),
+        Sense::click(),
+    );
+    let rounding = Rounding::same(8.0);
+    let painter = ui.painter();
+
+    if resp.hovered() && !active {
+        painter.rect_filled(
+            rect,
+            rounding,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+        );
+    }
+    if t > 0.002 {
+        painter.rect_filled(
+            rect,
+            rounding,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (30.0 * t).round() as u8),
+        );
+    }
+
+    let text_col = if active || resp.hovered() {
         palette::TEXT_PRIMARY
-    } else {
-        palette::BG_CARD
-    };
-    let text_col = if active {
-        palette::TEXT_DARK
     } else {
         palette::TEXT_SECONDARY
     };
-    let stroke = Stroke::new(
-        1.0,
-        if active {
-            palette::TEXT_PRIMARY
-        } else {
-            palette::BORDER_STRONG
-        },
+
+    // 手绘矢量 8 齿齿轮图标
+    let c = Pos2::new(rect.min.x + 20.0, rect.center().y);
+    let teeth = 8usize;
+    for i in 0..teeth {
+        let ang = (i as f32) * std::f32::consts::TAU / (teeth as f32);
+        let a = Pos2::new(c.x + 4.3 * ang.cos(), c.y + 4.3 * ang.sin());
+        let b = Pos2::new(c.x + 6.9 * ang.cos(), c.y + 6.9 * ang.sin());
+        painter.line_segment([a, b], Stroke::new(2.0, text_col));
+    }
+    painter.circle_stroke(c, 4.4, Stroke::new(1.8, text_col));
+    painter.circle_stroke(c, 1.8, Stroke::new(1.2, text_col));
+
+    painter.text(
+        Pos2::new(rect.min.x + 34.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        crate::gui::theme::semibold_font(ui.ctx(), type_scale::BODY),
+        text_col,
     );
 
-    let frame_resp = egui::Frame::none()
-        .fill(fill)
-        .stroke(stroke)
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(10.0, 7.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                // 手绘矢量 8 齿齿轮图标
-                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                let p = ui.painter();
-                let c = icon_rect.center();
-                let teeth = 8usize;
-                for i in 0..teeth {
-                    let ang = (i as f32) * std::f32::consts::TAU / (teeth as f32);
-                    let a = Pos2::new(c.x + 4.3 * ang.cos(), c.y + 4.3 * ang.sin());
-                    let b = Pos2::new(c.x + 6.9 * ang.cos(), c.y + 6.9 * ang.sin());
-                    p.line_segment([a, b], Stroke::new(2.0, text_col));
-                }
-                p.circle_stroke(c, 4.4, Stroke::new(1.8, text_col));
-                p.circle_stroke(c, 1.8, Stroke::new(1.2, text_col));
-
-                ui.add_space(4.0);
-                ui.label(RichText::new(label).size(12.5).strong().color(text_col));
-            });
-        })
-        .response
-        .interact(Sense::click());
-
-    if frame_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    frame_resp
+    resp
 }
 
 /// 项目类型对应的主题强调色
-fn category_accent_color(cat: ScenarioCategory) -> Color32 {
+pub(crate) fn category_accent_color(cat: ScenarioCategory) -> Color32 {
     match cat {
-        ScenarioCategory::Tracking => palette::CYAN,
+        ScenarioCategory::Tracking => palette::accent(),
         ScenarioCategory::Static => palette::GREEN,
         ScenarioCategory::TargetSwitching => palette::VIOLET,
         ScenarioCategory::Other => palette::AMBER,
     }
 }
 
-/// 渲染侧边栏项目类型筛选药丸按钮
-fn render_category_filter_chip(
+/// 渲染侧边栏项目类型筛选药丸按钮（Apple 化：无描边，激活态为柔和强调色底 + 强调色文字）
+pub(crate) fn render_category_filter_chip(
     ui: &mut egui::Ui,
     text: &str,
     active: bool,
     accent: Color32,
 ) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(text).size(11.0).strong().color(if active {
-        palette::TEXT_DARK
-    } else {
-        accent
-    }))
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .size(type_scale::FOOTNOTE)
+            .bold()
+            .color(if active {
+                accent
+            } else {
+                palette::TEXT_SECONDARY
+            }),
+    )
     .fill(if active {
-        accent
+        palette::tint(accent, 52)
     } else {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20)
+        palette::BG_CARD_ALT
     })
-    .stroke(Stroke::new(
-        1.0,
-        if active {
-            accent
-        } else {
-            accent.linear_multiply(0.45)
-        },
-    ))
-    .rounding(Rounding::same(12.0))
-    .min_size(Vec2::new(0.0, 23.0));
+    .stroke(Stroke::NONE)
+    .rounding(Rounding::same(11.0))
+    .min_size(Vec2::new(0.0, 22.0));
     ui.add(btn)
 }
 
+/// 顶部 7-Tab 切换栏：直接复用 Apple 分段滑块组件（不再手写第二套逻辑）。
 fn render_tab_bar(ui: &mut egui::Ui, active_tab: &mut ActiveTabId, tabs: &[(ActiveTabId, &str)]) {
-    egui::Frame::none()
-        .fill(palette::BG_PANEL)
-        .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(14.0))
-        .inner_margin(Margin::symmetric(6.0, 5.0))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                for &(id, title) in tabs {
-                    let selected = *active_tab == id;
-                    let btn = egui::Button::new(RichText::new(title).size(12.0).strong().color(
-                        if selected {
-                            palette::TEXT_DARK
-                        } else {
-                            palette::TEXT_SECONDARY
-                        },
-                    ))
-                    .fill(if selected {
-                        palette::TEXT_PRIMARY
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(11.0))
-                    .min_size(Vec2::new(0.0, 28.0));
-
-                    if ui.add(btn).clicked() {
-                        *active_tab = id;
-                    }
-                }
-            });
-        });
+    render_segmented_tab_bar(ui, active_tab, tabs);
 }
 
 fn render_collector_status_badge(
@@ -4317,7 +4659,7 @@ fn render_collector_status_badge(
             palette::GREEN,
         ),
         CollectorStatus::InChallenge { .. } => {
-            (tr(lang, "对局采集中", "In Challenge"), palette::CYAN)
+            (tr(lang, "对局采集中", "In Challenge"), palette::accent())
         }
         CollectorStatus::Exporting => (
             tr(lang, "正在导出遥测报告...", "Exporting report..."),
@@ -4334,7 +4676,7 @@ fn render_collector_status_badge(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new("●").size(10.5).color(color));
-                ui.label(RichText::new(label).size(12.0).strong().color(color));
+                ui.label(RichText::new(label).size(12.0).bold().color(color));
             });
             ui.label(
                 RichText::new(format!("Mem: {} Hz   •   RawInput: {} Hz", mem_hz, raw_hz))
@@ -4366,7 +4708,7 @@ fn render_session_header_bar(
                 ui.label(
                     RichText::new(&meta.scenario_name)
                         .size(20.0)
-                        .strong()
+                        .bold()
                         .color(palette::TEXT_PRIMARY),
                 );
                 ui.add_space(6.0);
@@ -4378,7 +4720,7 @@ fn render_session_header_bar(
                         } else {
                             format!("Aggregated {} Runs", agg.run_count)
                         },
-                        palette::CYAN,
+                        palette::accent(),
                     );
                 }
                 render_mini_pill(
@@ -4416,7 +4758,7 @@ fn render_session_header_bar(
                     render_mini_pill(
                         ui,
                         tr(cur_lang, "3D 靶面遥测", "3D Target Telemetry"),
-                        palette::CYAN,
+                        palette::accent(),
                     );
                 }
                 if is_synth {
@@ -4453,7 +4795,7 @@ fn render_session_header_bar(
                             report.shot_events.len(),
                             ic.official_shots_fired
                         ),
-                        palette::SKY,
+                        palette::chart_secondary(),
                     );
                 }
                 if let Some((comp_fired, comp_hit)) = opening_baseline_compensation(report) {
@@ -4610,7 +4952,7 @@ fn render_time_scope_bar(
                             agg.run_count, agg.valid_3d_runs, agg.date_start, agg.date_end
                         )
                     };
-                    render_mini_pill(ui, &msg, palette::CYAN);
+                    render_mini_pill(ui, &msg, palette::accent());
                 });
             }
         }
@@ -4680,7 +5022,7 @@ fn render_time_scope_bar(
                             });
                     }
                     if ui
-                        .small_button(RichText::new(tr(lang, "应用", "Apply")).color(palette::CYAN))
+                        .small_button(RichText::new(tr(lang, "应用", "Apply")).color(palette::accent()))
                         .clicked()
                     {
                         *cache_key = None;
@@ -4731,7 +5073,7 @@ fn render_empty_scope_notice(
                         )
                     })
                     .size(15.0)
-                    .strong()
+                    .bold()
                     .color(palette::TEXT_PRIMARY),
                 );
                 ui.add_space(10.0);
@@ -4895,7 +5237,7 @@ fn render_session_comparison_bar(
                     let pb_btn = egui::Button::new(
                         RichText::new(pb_btn_label)
                             .size(11.5)
-                            .strong()
+                            .bold()
                             .color(if is_pb_selected {
                                 palette::TEXT_DARK
                             } else {
@@ -4947,29 +5289,29 @@ fn render_session_comparison_bar(
                     let dual_btn = egui::Button::new(
                         RichText::new(tr(lang, "▶ 双局回放对比", "▶ Compare Replays"))
                             .size(11.5)
-                            .strong()
+                            .bold()
                             .color(if !can_compare_replay {
                                 palette::TEXT_MUTED
                             } else if dual_replay_active {
                                 palette::TEXT_DARK
                             } else {
-                                palette::CYAN
+                                palette::accent()
                             }),
                     )
                     .fill(if dual_replay_active && can_compare_replay {
-                        palette::CYAN
+                        palette::accent()
                     } else {
                         Color32::from_rgba_unmultiplied(
-                            palette::CYAN.r(),
-                            palette::CYAN.g(),
-                            palette::CYAN.b(),
+                            palette::accent().r(),
+                            palette::accent().g(),
+                            palette::accent().b(),
                             if can_compare_replay { 22 } else { 8 },
                         )
                     })
                     .stroke(Stroke::new(
                         1.0,
                         if can_compare_replay {
-                            palette::CYAN
+                            palette::accent()
                         } else {
                             palette::BORDER
                         },
@@ -5001,7 +5343,7 @@ fn render_session_comparison_bar(
                             tr(lang, "展开全维对比 ▼", "Full Comparison ▼")
                         };
                         if ui
-                            .button(RichText::new(detail_lbl).size(11.5).color(palette::CYAN))
+                            .button(RichText::new(detail_lbl).size(11.5).color(palette::accent()))
                             .clicked()
                         {
                             *show_detail_table = !*show_detail_table;
@@ -5067,7 +5409,7 @@ fn format_kpi_compare_delta(
                 palette::TEXT_SECONDARY
             }
         }
-        None => palette::SKY,
+        None => palette::chart_secondary(),
     };
     let prefix = tr(lang, "对比", "vs");
     let text = match decimals {
@@ -5306,7 +5648,7 @@ fn render_head_to_head_comparison_panel(
                     tr(lang, "绝对差值 (Δ)", "Delta (Δ)"),
                     tr(lang, "相对变化 (%)", "Rel Change (%)"),
                 ] {
-                    ui.label(RichText::new(hdr).size(11.5).strong().color(palette::CYAN));
+                    ui.label(RichText::new(hdr).size(11.5).bold().color(palette::accent()));
                 }
                 ui.end_row();
 
@@ -5339,7 +5681,7 @@ fn render_head_to_head_comparison_panel(
                                 palette::TEXT_SECONDARY
                             }
                         }
-                        None => palette::SKY,
+                        None => palette::chart_secondary(),
                     };
                     let fmt_v = |v: f32| match dec {
                         0 => format!("{:.0}{unit}", v),
@@ -5354,14 +5696,14 @@ fn render_head_to_head_comparison_panel(
                         _ => format!("{:+.3}{unit}", v),
                     };
 
-                    ui.label(RichText::new(name).strong().color(palette::TEXT_PRIMARY));
+                    ui.label(RichText::new(name).bold().color(palette::TEXT_PRIMARY));
                     ui.label(
                         RichText::new(fmt_v(cur_v))
-                            .strong()
+                            .bold()
                             .color(palette::TEXT_PRIMARY),
                     );
                     ui.label(RichText::new(fmt_v(cmp_v)).color(palette::TEXT_SECONDARY));
-                    ui.label(RichText::new(fmt_d(diff)).strong().color(col));
+                    ui.label(RichText::new(fmt_d(diff)).bold().color(col));
                     ui.label(
                         RichText::new(
                             rel_pct
@@ -5392,7 +5734,7 @@ fn render_simple_core_kpi(
             &mut cols[0],
             tr(lang, "命中率", "Accuracy"),
             &format!("{:.1}%", sum.accuracy_pct),
-            palette::CYAN,
+            palette::accent(),
             false,
         );
         render_simple_stat_card(
@@ -5408,7 +5750,7 @@ fn render_simple_core_kpi(
                     &mut cols[2],
                     tr(lang, "最长不脱靶时间", "Max On-Target Streak"),
                     &crate::gui::data::format_streak_duration(ms),
-                    palette::CYAN,
+                    palette::accent(),
                     false,
                 );
             } else {
@@ -5447,28 +5789,122 @@ fn render_simple_stat_card(
     accent: Color32,
     value_is_message: bool,
 ) {
-    egui::Frame::none()
-        .fill(palette::BG_CARD)
-        .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(14.0))
-        .inner_margin(Margin::symmetric(18.0, 16.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(92.0);
-            ui.label(
-                RichText::new(label)
-                    .size(12.0)
-                    .strong()
-                    .color(palette::TEXT_SECONDARY),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(value)
-                    .size(if value_is_message { 15.0 } else { 28.0 })
-                    .strong()
-                    .color(accent),
-            );
-        });
+    let outer_h = 96.0;
+    let w = ui.available_width().max(80.0);
+    let inner_w = (w - 36.0).max(40.0);
+    let inner_h = 64.0;
+
+    ui.allocate_ui_with_layout(Vec2::new(w, outer_h), Layout::top_down(Align::LEFT), |ui| {
+        let resp = egui::Frame::none()
+            .fill(palette::BG_CARD)
+            .stroke(Stroke::new(1.0, palette::BORDER))
+            .rounding(Rounding::same(CARD_ROUNDING))
+            .inner_margin(Margin::symmetric(18.0, 16.0))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.set_min_height(inner_h);
+                ui.spacing_mut().item_spacing.y = 4.0;
+
+                // 小标签：6px 语义色圆点 + 单行截断浅灰字
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, 16.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.0, accent);
+                        let label_font = egui::FontId::proportional(type_scale::CAPTION);
+                        let label_full_w = ui.fonts(|f| {
+                            f.layout_no_wrap(label.to_owned(), label_font, palette::TEXT_SECONDARY)
+                                .rect
+                                .width()
+                        });
+                        let label_resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(label)
+                                    .size(type_scale::CAPTION)
+                                    .color(palette::TEXT_SECONDARY),
+                            )
+                            .truncate(),
+                        );
+                        if label_full_w > (inner_w - 12.0) + 0.5 {
+                            label_resp.on_hover_text(label);
+                        }
+                    },
+                );
+
+                // 主数字 / 状态提示：超宽时自动缩字号确保单行不折行
+                let base_size = if value_is_message {
+                    type_scale::PAGE_TITLE
+                } else {
+                    30.0
+                };
+                let value_color = if value_is_message {
+                    palette::TEXT_SECONDARY
+                } else {
+                    palette::TEXT_PRIMARY
+                };
+                let val_font = crate::gui::theme::semibold_font(ui.ctx(), base_size);
+                let full_w = ui.fonts(|f| {
+                    f.layout_no_wrap(value.to_owned(), val_font, value_color)
+                        .rect
+                        .width()
+                });
+                let fitted_size = if full_w > inner_w && full_w > 1.0 {
+                    (base_size * (inner_w / full_w)).clamp(13.0, base_size)
+                } else {
+                    base_size
+                };
+                let val_resp = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(inner_w, 40.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(value)
+                                        .size(fitted_size)
+                                        .bold()
+                                        .color(value_color),
+                                )
+                                .truncate(),
+                            )
+                        },
+                    )
+                    .inner;
+                if full_w > inner_w && fitted_size <= 13.01 {
+                    val_resp.on_hover_text(value);
+                }
+            })
+            .response;
+        crate::gui::widgets::paint_specular_top(ui, resp.rect);
+    });
+}
+
+/// 根据 KPI 卡片总数与可用宽度决定每行卡片数，避免窗口化模式下单行挤入过多窄卡导致文字拥挤。
+fn kpi_ribbon_row_splits(card_count: usize, available_width: f32) -> &'static [usize] {
+    match card_count {
+        6 => {
+            if available_width >= 1140.0 {
+                &[6]
+            } else if available_width >= 560.0 {
+                &[3, 3]
+            } else {
+                &[2, 2, 2]
+            }
+        }
+        7 => {
+            if available_width >= 1320.0 {
+                &[7]
+            } else if available_width >= 720.0 {
+                &[4, 3]
+            } else {
+                &[3, 2, 2]
+            }
+        }
+        _ => &[],
+    }
 }
 
 fn render_global_kpi_ribbon(
@@ -5544,7 +5980,7 @@ fn render_global_kpi_ribbon(
     let acc_color = if sum.accuracy_pct >= 85.0 {
         palette::GREEN
     } else if sum.accuracy_pct >= 65.0 {
-        palette::CYAN
+        palette::accent()
     } else {
         palette::AMBER
     };
@@ -5620,7 +6056,7 @@ fn render_global_kpi_ribbon(
             tr(lang, "最长不脱靶时间", "Max On-Target Streak"),
             streak_head,
             streak_sub,
-            palette::CYAN,
+            palette::accent(),
             cmp_delta_3,
             Some(crate::gui::glossary::texts::MAX_ON_TARGET_STREAK),
         )
@@ -5664,7 +6100,7 @@ fn render_global_kpi_ribbon(
             "TTK (Avg / Med / P90)",
             ttk_head,
             ttk_sub,
-            palette::CYAN,
+            palette::accent(),
             cmp_delta_3,
             Some(crate::gui::glossary::texts::TTK_FUNNEL),
         )
@@ -5750,8 +6186,8 @@ fn render_global_kpi_ribbon(
                 )
             });
             let c6 = (
-                tr(lang, "平滑度与震颤", "Mechanics & Tremor"),
-                format!("LDLJ {:.2}", sm.log_dimensionless_jerk_avg),
+                tr(lang, "平滑度 (LDLJ)", "Smoothness (LDLJ)"),
+                format!("{:.2}", sm.log_dimensionless_jerk_avg),
                 format!(
                     "{} {}",
                     tr(lang, "点击牵拉空枪", "Pull Misses"),
@@ -5767,7 +6203,7 @@ fn render_global_kpi_ribbon(
             let tot_color = if tr_data.time_on_target_pct >= 50.0 {
                 palette::GREEN
             } else if tr_data.time_on_target_pct >= 25.0 {
-                palette::CYAN
+                palette::accent()
             } else {
                 palette::AMBER
             };
@@ -5820,8 +6256,8 @@ fn render_global_kpi_ribbon(
                 )
             });
             let c6 = (
-                tr(lang, "平滑度与震颤", "Mechanics & Tremor"),
-                format!("LDLJ {:.2}", sm.log_dimensionless_jerk_avg),
+                tr(lang, "平滑度 (LDLJ)", "Smoothness (LDLJ)"),
+                format!("{:.2}", sm.log_dimensionless_jerk_avg),
                 format!("{} {:.3}", tr(lang, "8-25Hz 震颤", "Tremor"), tremor),
                 mech_color,
                 cmp_d6,
@@ -5875,7 +6311,7 @@ fn render_global_kpi_ribbon(
                     tr(lang, "速度 CV", "Vel CV"),
                     sm.velocity_cv_steady
                 ),
-                palette::CYAN,
+                palette::accent(),
                 cmp_d5,
                 Some(crate::gui::glossary::texts::JERK),
             );
@@ -5940,7 +6376,7 @@ fn render_global_kpi_ribbon(
             } else {
                 format!("vs Avg{:+.0} / Max{:+.0} °/s", d_avg, d_max)
             };
-            Some((txt, palette::SKY))
+            Some((txt, palette::chart_secondary()))
         }
         _ => None,
     };
@@ -5948,7 +6384,7 @@ fn render_global_kpi_ribbon(
         tr(lang, "准心移动速度", "Crosshair Speed"),
         speed_head,
         speed_sub,
-        palette::SKY,
+        palette::chart_secondary(),
         cmp_delta_7,
         None,
     );
@@ -5957,12 +6393,13 @@ fn render_global_kpi_ribbon(
     cards.extend(mid_cards);
     cards.push(card7);
 
+    let has_compare_row = compare_report.is_some();
     let render_slice =
         |ui: &mut egui::Ui,
          slice: &[(&str, String, String, Color32, Option<(String, Color32)>, Option<&'static str>)]| {
             ui.columns(slice.len(), |cols| {
                 for (idx, (title, val, sub, color, delta, help)) in slice.iter().enumerate() {
-                    render_kpi_card_with_compare(
+                    render_kpi_card_with_compare_row(
                         &mut cols[idx],
                         title,
                         val,
@@ -5970,25 +6407,29 @@ fn render_global_kpi_ribbon(
                         *color,
                         delta.as_ref().map(|(s, c)| (s.as_str(), *c)),
                         *help,
+                        has_compare_row,
                     );
                 }
             });
         };
 
-    if cards.len() == 6 {
-        if ui.available_width() >= 900.0 {
+    let splits = kpi_ribbon_row_splits(cards.len(), ui.available_width());
+    if splits.is_empty() {
+        if !cards.is_empty() {
             render_slice(ui, &cards);
-        } else {
-            render_slice(ui, &cards[..3]);
-            ui.add_space(8.0);
-            render_slice(ui, &cards[3..]);
         }
-    } else if ui.available_width() >= 980.0 {
-        render_slice(ui, &cards);
     } else {
-        render_slice(ui, &cards[..4]);
-        ui.add_space(8.0);
-        render_slice(ui, &cards[4..]);
+        let mut offset = 0usize;
+        for (row_idx, &count) in splits.iter().enumerate() {
+            if row_idx > 0 {
+                ui.add_space(8.0);
+            }
+            let end = (offset + count).min(cards.len());
+            if offset < end {
+                render_slice(ui, &cards[offset..end]);
+            }
+            offset = end;
+        }
     }
 }
 
@@ -6049,7 +6490,7 @@ fn render_sidebar_calendar_popup(
                 UiLang::En => format!("{:04}-{:02}", view_y, view_m),
             })
             .size(12.5)
-            .strong()
+            .bold()
             .color(palette::TEXT_PRIMARY),
         );
         if ui
@@ -6133,7 +6574,7 @@ fn render_sidebar_calendar_popup(
         // 配色：可筛选日期（runs > 0）用青绿色梯度高亮标记；已选中日期为亮青色；无记录日期为暗灰不可选
         let (fill_col, border_stroke, day_txt_col) = if is_selected {
             (
-                palette::CYAN,
+                palette::accent(),
                 Stroke::new(1.5, palette::TEXT_PRIMARY),
                 palette::TEXT_DARK,
             )
@@ -6164,7 +6605,7 @@ fn render_sidebar_calendar_popup(
         } else if is_today {
             (
                 palette::BG_CANVAS,
-                Stroke::new(1.0, palette::BORDER_ACCENT),
+                Stroke::new(1.0, palette::border_accent()),
                 palette::TEXT_SECONDARY,
             )
         } else {
@@ -6204,7 +6645,7 @@ fn render_sidebar_calendar_popup(
                     UiLang::En => format!("{}r", runs),
                 },
                 egui::FontId::proportional(9.0),
-                palette::CYAN,
+                palette::accent(),
             );
         }
 
@@ -6248,7 +6689,7 @@ fn render_sidebar_calendar_popup(
                 .color(palette::TEXT_SECONDARY),
         );
         let (s2, p2) = ui.allocate_painter(Vec2::splat(9.0), Sense::hover());
-        p2.rect_filled(s2.rect, Rounding::same(2.0), palette::CYAN);
+        p2.rect_filled(s2.rect, Rounding::same(2.0), palette::accent());
         ui.label(
             RichText::new(tr(lang, "已选中", "Selected"))
                 .size(10.0)
@@ -7463,5 +7904,16 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_kpi_ribbon_row_splits_responsive() {
+        assert_eq!(kpi_ribbon_row_splits(6, 1470.0), &[6]);
+        assert_eq!(kpi_ribbon_row_splits(6, 910.0), &[3, 3]);
+        assert_eq!(kpi_ribbon_row_splits(6, 510.0), &[2, 2, 2]);
+
+        assert_eq!(kpi_ribbon_row_splits(7, 1470.0), &[7]);
+        assert_eq!(kpi_ribbon_row_splits(7, 910.0), &[4, 3]);
+        assert_eq!(kpi_ribbon_row_splits(7, 510.0), &[3, 2, 2]);
     }
 }
