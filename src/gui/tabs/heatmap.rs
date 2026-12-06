@@ -1908,6 +1908,7 @@ mod tests {
             is_backfill: false,
             is_synthetic: false,
             is_empty_run: false,
+            is_incomplete: false,
             official_score: 105.0,
             accuracy_pct: 82.5,
             kills_total: 90,

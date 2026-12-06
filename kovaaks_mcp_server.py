@@ -426,6 +426,7 @@ def _build_replay_ai_digest_py(
     start_sec: Optional[float] = None,
     end_sec: Optional[float] = None,
     max_micro_replays: int = 15,
+    is_beam: bool = False,
 ) -> Dict[str, Any]:
     """把 125Hz `.replay.json` 重建为高信息密度、低 Token 的 AI 教练时序摘要与微距回放切片。"""
     tier_u = (tier or "L2").strip().upper()
@@ -439,13 +440,13 @@ def _build_replay_ai_digest_py(
     w0 = 0
     while w0 < duration_ms and frames:
         w1 = min(w0 + step_ms, duration_ms)
+        is_last_window = w1 >= duration_ms
         w_frames = [f for f in frames if w0 <= f["t_ms"] <= w1]
         spds: List[float] = []
         on_cnt = 0
-        probe_cnt = 0
+        valid_proj_cnt = 0
         for idx in range(0, len(w_frames), max(1, len(w_frames) // 40)):
             fc = w_frames[idx]
-            probe_cnt += 1
             if idx > 0:
                 spds.append(_angular_speed_py(w_frames[idx - 1], fc))
             puid = fc["primary_uid"]
@@ -454,6 +455,7 @@ def _build_replay_ai_digest_py(
             if tpos and meta:
                 off = _project_ray_to_target_plane_py(fc["cam_pos"], tpos, fc["pitch_deg"], fc["yaw_deg"])
                 if off:
+                    valid_proj_cnt += 1
                     _, _, rn = _shape_r_norm_py(
                         off[0],
                         off[1],
@@ -463,18 +465,27 @@ def _build_replay_ai_digest_py(
                     )
                     if rn <= 1.0:
                         on_cnt += 1
-        w_evs = [e for e in events if isinstance(e, dict) and w0 <= int(e.get("t_offset_ms") or 0) < w1]
-        pacing_2s.append(
-            {
-                "window_s": f"{w0/1000:.0f}-{w1/1000:.0f}s",
-                "avg_spd_deg_s": round(sum(spds) / len(spds), 1) if spds else 0.0,
-                "peak_spd_deg_s": round(max(spds), 1) if spds else 0.0,
-                "on_target_pct": round(on_cnt * 100.0 / probe_cnt, 1) if probe_cnt > 0 else 0.0,
-                "kills": sum(1 for e in w_evs if e.get("event_kind") == 2),
-                "hits": sum(1 for e in w_evs if e.get("event_kind") == 1),
-                "misses": sum(1 for e in w_evs if e.get("event_kind") == 0),
-            }
-        )
+        w_evs = [
+            e
+            for e in events
+            if isinstance(e, dict)
+            and (
+                w0 <= int(e.get("t_offset_ms") or 0) <= w1
+                if is_last_window
+                else w0 <= int(e.get("t_offset_ms") or 0) < w1
+            )
+        ]
+        pacing_row: Dict[str, Any] = {
+            "window_s": f"{w0/1000:.0f}-{w1/1000:.0f}s",
+            "avg_spd_deg_s": round(sum(spds) / len(spds), 1) if spds else 0.0,
+            "peak_spd_deg_s": round(max(spds), 1) if spds else 0.0,
+            "on_target_pct": round(on_cnt * 100.0 / valid_proj_cnt, 1) if valid_proj_cnt > 0 else None,
+            "valid_proj_samples": valid_proj_cnt,
+            "kills": sum(1 for e in w_evs if e.get("event_kind") == 2),
+            "hits": None if is_beam else sum(1 for e in w_evs if e.get("event_kind") == 1),
+            "misses": None if is_beam else sum(1 for e in w_evs if e.get("event_kind") == 0),
+        }
+        pacing_2s.append(pacing_row)
         w0 += step_ms
 
     # 2. 空枪前 350ms 靶面微距慢动作回放（还原 -320ms -> -160ms -> -80ms -> -40ms -> -16ms -> 0ms 轨迹）
@@ -525,9 +536,12 @@ def _build_replay_ai_digest_py(
 
     out: Dict[str, Any] = {
         "tier": tier_u,
+        "is_beam_tracking_session": is_beam,
         "pacing_2s_windows": pacing_2s,
         "miss_micro_replays_350ms": micro_replays,
     }
+    if is_beam:
+        out["shot_events_note"] = "beam_tracking_use_integrity_check_totals"
 
     # 3. 若请求了 L3 或指定了 [start_sec, end_sec] 区间，附带紧凑 CSV 连续预投影轨迹流
     if (tier_u == "L3" or start_sec is not None or end_sec is not None) and frames:
@@ -578,17 +592,26 @@ def _replay_summary(
     replay_tier: str = "L2",
     replay_start_sec: Optional[float] = None,
     replay_end_sec: Optional[float] = None,
+    is_beam: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """读取回放侧车摘要，并按 replay_tier (L1/L2/L3) 提取 2s 节奏流、空枪前 350ms 微距回放或连续轨迹。"""
     if not isinstance(replay_name, str) or not replay_name.strip():
         return None
     sidecar = report_path.parent / replay_name
+    sidecar_source = "same_dir"
     if not sidecar.is_file():
         # 兼容从 exported_sessions/<date>/ 回退到 output/sessions/<date>/ 查找同文件名侧车
         alt = project_root() / "output" / "sessions" / report_path.parent.name / replay_name
         if alt.is_file():
             sidecar = alt
-    summary: Dict[str, Any] = {"file": replay_name, "exists": sidecar.is_file()}
+            sidecar_source = "fallback_sessions_dir"
+        else:
+            sidecar_source = "missing"
+    summary: Dict[str, Any] = {
+        "file": replay_name,
+        "exists": sidecar.is_file(),
+        "sidecar_source": sidecar_source,
+    }
     if not sidecar.is_file():
         return summary
     try:
@@ -610,6 +633,7 @@ def _replay_summary(
                     tier=tier_u,
                     start_sec=replay_start_sec,
                     end_sec=replay_end_sec,
+                    is_beam=is_beam,
                 )
     except (OSError, ValueError):
         summary["parse_error"] = True
@@ -809,6 +833,7 @@ def read_telemetry_data(
         replay_tier="L1" if can_reuse_embedded else effective_tier,
         replay_start_sec=replay_start_sec,
         replay_end_sec=replay_end_sec,
+        is_beam=bool(data.get("is_beam_tracking_session")),
     )
     if can_reuse_embedded:
         if replay_summary_obj is None:

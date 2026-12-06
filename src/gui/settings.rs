@@ -224,6 +224,38 @@ pub fn apply_accent_preset(settings: &AppSettings) {
     crate::gui::theme::palette::install(accent, secondary, preset.hybrid_charts());
 }
 
+/// 界面字体缩放允许的最小倍率（85%）
+pub const MIN_UI_FONT_SCALE: f32 = 0.85;
+/// 界面字体缩放允许的最大倍率（150%）
+pub const MAX_UI_FONT_SCALE: f32 = 1.50;
+/// 界面字体缩放默认倍率（100%）
+pub const DEFAULT_UI_FONT_SCALE: f32 = 1.0;
+/// 界面字体缩放步进（5%）
+pub const UI_FONT_SCALE_STEP: f32 = 0.05;
+/// 快捷字体缩放预设：`(倍率, 中文标签, 英文标签)`
+pub const UI_FONT_SCALE_PRESETS: &[(f32, &str, &str)] = &[
+    (0.90, "紧凑 90%", "Compact 90%"),
+    (1.00, "标准 100%", "Standard 100%"),
+    (1.15, "较大 115%", "Large 115%"),
+    (1.25, "大号 125%", "XL 125%"),
+    (1.40, "特大 140%", "XXL 140%"),
+];
+
+/// 将任意输入字体缩放倍率规范化到 `[MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE]`（保留两位小数）；
+/// 0.0 / 负数 / 非有限值统一回退 `DEFAULT_UI_FONT_SCALE` (`1.0`)。
+pub fn normalize_ui_font_scale(raw: f32) -> f32 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return DEFAULT_UI_FONT_SCALE;
+    }
+    let clamped = raw.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE);
+    (clamped * 100.0).round() / 100.0
+}
+
+/// 读取用户配置中实际生效的字体与界面缩放倍率（缺省/旧配置自动回退 `1.0`）
+pub fn effective_ui_font_scale(settings: &AppSettings) -> f32 {
+    normalize_ui_font_scale(settings.ui_font_scale)
+}
+
 /// 软件全局配置结构
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
@@ -313,6 +345,9 @@ pub struct AppSettings {
     /// 是否已完成或跳过初次上手引导（`#[serde(default)]` 兼容旧配置）
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// 界面字体与整体缩放倍率（`0.0` 表示未设置，按 `1.00` 标准缩放兜底；有效区间 `0.85..=1.50`）
+    #[serde(default)]
+    pub ui_font_scale: f32,
 }
 
 /// 判断启动时是否应自动弹出「初次上手引导」向导（纯函数，便于单测）。
@@ -913,14 +948,13 @@ pub fn load_app_settings(data_root: &Path) -> AppSettings {
     serde_json::from_str::<AppSettings>(&raw).unwrap_or_default()
 }
 
-/// 将配置保存为格式化 JSON 至 `data_root/telemetry_settings.json`
+/// 将配置原子保存为格式化 JSON 至 `data_root/telemetry_settings.json`
 pub fn save_app_settings(data_root: &Path, settings: &AppSettings) -> Result<(), String> {
-    fs::create_dir_all(data_root)
-        .map_err(|e| format!("创建配置根目录失败 ({}): {}", data_root.display(), e))?;
     let path = data_root.join(SETTINGS_FILE_NAME);
     let json =
         serde_json::to_string_pretty(settings).map_err(|e| format!("序列化配置失败: {}", e))?;
-    fs::write(&path, json).map_err(|e| format!("写入配置文件失败 ({}): {}", path.display(), e))
+    crate::temp_util::write_bytes_atomic(&path, json.as_bytes())
+        .map_err(|e| format!("写入配置文件失败 ({}): {}", path.display(), e))
 }
 
 /// 根据用户配置解析生效的界面模式（旧配置缺字段时按 `Simple` 兜底）
@@ -1523,9 +1557,29 @@ mod tests {
         let reg_out = r#"    KovaaksTelemetryCoach    REG_SZ    "c:\games\kovaakstelemetry\kovaaks-telemetry.exe" --monitor"#;
         assert!(autostart_registry_matches_exe(reg_out, &exe));
 
-        // 缺少 onboarding_completed 的旧配置文件必须可反序列化并默认为 false
+        // 缺少 onboarding_completed / ui_font_scale 的旧配置文件必须可反序列化并安全回退默认值
         let legacy: AppSettings = serde_json::from_str(r#"{"mouse_dpi":1600}"#).unwrap();
         assert_eq!(legacy.mouse_dpi, 1600);
         assert!(!legacy.onboarding_completed);
+        assert_eq!(effective_ui_font_scale(&legacy), DEFAULT_UI_FONT_SCALE);
+    }
+
+    #[test]
+    fn test_ui_font_scale_normalization_and_roundtrip() {
+        assert_eq!(normalize_ui_font_scale(0.0), 1.0);
+        assert_eq!(normalize_ui_font_scale(-1.0), 1.0);
+        assert_eq!(normalize_ui_font_scale(f32::NAN), 1.0);
+        assert_eq!(normalize_ui_font_scale(0.20), MIN_UI_FONT_SCALE);
+        assert_eq!(normalize_ui_font_scale(3.50), MAX_UI_FONT_SCALE);
+        assert_eq!(normalize_ui_font_scale(1.246), 1.25);
+
+        let root = std::env::temp_dir().join("kovaaks_font_scale_roundtrip_test");
+        let _ = fs::remove_dir_all(&root);
+        let mut s = AppSettings::default();
+        s.ui_font_scale = 1.25;
+        save_app_settings(&root, &s).unwrap();
+        let loaded = load_app_settings(&root);
+        assert!((effective_ui_font_scale(&loaded) - 1.25).abs() < 1e-4);
+        let _ = fs::remove_dir_all(&root);
     }
 }

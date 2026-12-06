@@ -1,4 +1,4 @@
-//! AI Coach 对局导出管理、本地 Agent 分析状态追踪与分层导出弹窗（`src/gui/coach_export.rs`）。
+//! AI Coach 对局导出管理、本地 Agent 分析状态追踪与双栏工作台页面（`src/gui/coach_export.rs`）。
 //!
 //! 职责：
 //! 1. 读取 `<save_dir>/AI Coach/state/coach_state.json` 及 `exported_sessions/`，精确判定每局对局的三种状态：
@@ -7,7 +7,8 @@
 //!    - `Analyzed`：已被本地 AI Agent 分析并回写状态（以翠绿色标记为「已分析」）。
 //! 2. 支持勾选特定对局导出，以及**一键导出所有未导出且未被分析过的对局**，同步更新 `coach_state.json`
 //!    与 `exported_sessions/manifest.json`，供本地 Agent 即开即读。
-//! 3. 作为覆盖于主窗口之上的独立分层页面渲染，支持搜索、按状态/项目类型/日期筛选与快速勾选。
+//! 3. 作为一级页面（类「历史记录」双栏布局：左侧可拖拽筛选/勾选边栏 + 右侧今日练习清单与双通道导出工作台）渲染，
+//!    支持搜索、按状态/项目类型/日期筛选、快速勾选与 Token 档位预估。
 
 #![allow(float_literal_f32_fallback)]
 
@@ -24,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::collector::perf_watcher::format_epoch_ms_iso8601;
+use crate::gui::app::category_accent_color;
 use crate::gui::data::{
     collect_available_dates, is_backfill_coordinate_system, is_continuous_beam_tracking,
     matches_session_filters, normalize_scenario_key, ScenarioCategory, SessionSummaryEntry,
@@ -36,10 +38,10 @@ use crate::gui::settings::{
 use crate::gui::replay_math::{
     angular_speed_deg_s, collider_half_extent_cm, project_ray_to_target_plane, ReplaySequence,
 };
-use crate::gui::theme::{palette, RichTextExt};
+use crate::gui::theme::{palette, type_scale, RichTextExt};
 use crate::gui::widgets::{
     lerp_color, paint_specular_top, render_mini_pill, render_segmented_pill_bar, show_card,
-    show_inset, truncate_str,
+    show_card_compact, show_inset, show_tinted_notice, truncate_str,
 };
 use crate::types::{
     replay_collider_kind, AiCoachSessionReport, SessionReplayData, TrackingDirectionalSectorStats,
@@ -232,13 +234,20 @@ pub struct ExportBatchResult {
     pub target_dir: PathBuf,
 }
 
-/// 分层弹窗向主应用发送的导航事件
+/// AI 教练页面向主应用发送的导航事件
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CoachOverlayAction {
+pub(crate) enum CoachPageAction {
     None,
-    Close,
     OpenSettings,
     OpenSession(PathBuf),
+    SessionsDeleted,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeleteSessionsResult {
+    pub deleted_sessions: usize,
+    pub deleted_files: usize,
+    pub freed_bytes: u64,
 }
 
 fn now_iso8601_utc() -> String {
@@ -493,7 +502,7 @@ pub fn resolve_session_status(
     }
 }
 
-/// 收集全部「未被导出且未被本地 Agent 分析过」的对局列表
+/// 收集全部「未被导出且未被本地 Agent 分析过」的对局列表（自动排除逐帧不完整残局）
 pub fn collect_unexported_and_unanalyzed<'a>(
     sessions: &'a [SessionSummaryEntry],
     state: &CoachStateFile,
@@ -502,6 +511,9 @@ pub fn collect_unexported_and_unanalyzed<'a>(
     sessions
         .iter()
         .filter(|entry| {
+            if entry.is_incomplete {
+                return false;
+            }
             if exclude_synthetic_empty && (entry.is_synthetic || entry.is_empty_run) {
                 return false;
             }
@@ -535,6 +547,141 @@ struct ManifestFile<'a> {
     sessions: Vec<ManifestEntry<'a>>,
 }
 
+/// 从 `save_dir` 中永久删除指定的对局原始 JSON、配套 `.replay.json` 侧车，
+/// 以及 `ai coach/exported_sessions/` 下的导出副本，并同步更新 `coach_state.json` 与 `manifest.json`。
+pub fn delete_sessions_from_ai_coach(
+    save_dir: &Path,
+    entries: &[&SessionSummaryEntry],
+) -> Result<DeleteSessionsResult, String> {
+    if entries.is_empty() {
+        return Ok(DeleteSessionsResult::default());
+    }
+
+    let mut paths_to_delete: Vec<PathBuf> = Vec::new();
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for entry in entries {
+        if seen_paths.insert(entry.path.clone()) {
+            paths_to_delete.push(entry.path.clone());
+        }
+        if let Some((rep_path, _)) = resolve_companion_replay_path(&entry.path) {
+            if seen_paths.insert(rep_path.clone()) {
+                paths_to_delete.push(rep_path);
+            }
+        }
+        if let (Some(parent), Some(stem)) = (
+            entry.path.parent(),
+            entry.path.file_stem().and_then(|s| s.to_str()),
+        ) {
+            let fallback_rep = parent.join(format!("{}.replay.json", stem));
+            if fallback_rep.is_file() && seen_paths.insert(fallback_rep.clone()) {
+                paths_to_delete.push(fallback_rep);
+            }
+        }
+    }
+
+    let ai_coach_dir = ai_coach_dir_for_save_dir(save_dir);
+    let exported_root = ai_coach_dir.join("exported_sessions");
+    let mut state = load_coach_state(&ai_coach_dir);
+    let mut state_dirty = false;
+
+    for entry in entries {
+        let sub_folder = if entry.date_day.is_empty() {
+            "misc"
+        } else {
+            entry.date_day.as_str()
+        };
+        let dst_dir = exported_root.join(sub_folder);
+        let dst_path = dst_dir.join(&entry.file_name);
+        let key = canonical_session_key(entry);
+        let had_exported = state.exported.contains_key(&key) || dst_path.is_file();
+        let had_analyzed = state.analyzed.remove(&key).is_some();
+        invalidate_rejected_exported_session(&dst_path, &dst_dir, &entry.path, &key, &mut state);
+        if had_exported || had_analyzed {
+            state_dirty = true;
+        }
+        if dst_dir.is_dir() {
+            if let Ok(mut rd) = fs::read_dir(&dst_dir) {
+                if rd.next().is_none() {
+                    let _ = fs::remove_dir(&dst_dir);
+                }
+            }
+        }
+    }
+
+    let (deleted_files, freed_bytes, _) =
+        crate::gui::storage_panel::delete_storage_paths_safely(save_dir, &paths_to_delete);
+
+    let deleted_sessions = entries.iter().filter(|e| !e.path.exists()).count();
+
+    if state_dirty && ai_coach_dir.is_dir() {
+        let now_iso = now_iso8601_utc();
+        state.schema_version = 1;
+        state.updated_at = now_iso.clone();
+        let state_path = ai_coach_dir.join("state").join("coach_state.json");
+        if let Some(parent) = state_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let state_json = serde_json::to_string_pretty(&state)
+            .map_err(|e| format!("序列化 coach_state.json 失败: {}", e))?;
+        crate::temp_util::write_bytes_atomic(&state_path, state_json.as_bytes())
+            .map_err(|e| format!("写入 {} 失败: {}", state_path.display(), e))?;
+
+        if exported_root.is_dir() {
+            let mut manifest_items: Vec<ManifestEntry<'_>> = state
+                .exported
+                .iter()
+                .map(|(key, exp)| {
+                    let analyzed_rec = state.analyzed.get(key).or_else(|| {
+                        let fname = key.rsplit('/').next().unwrap_or(key);
+                        state.analyzed.iter().find_map(|(ak, av)| {
+                            let ank = normalize_key(ak);
+                            if ank == *key || ank == fname || ank.ends_with(&format!("/{}", fname)) {
+                                Some(av)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    ManifestEntry {
+                        session_key: key.as_str(),
+                        scenario_name: exp.scenario_name.as_str(),
+                        date_day: exp.date_day.as_str(),
+                        exported_rel_path: exp.exported_rel_path.as_str(),
+                        replay_rel_path: exp.replay_rel_path.as_deref(),
+                        replay_tier: exp.replay_tier.as_deref(),
+                        exported_at: exp.exported_at.as_str(),
+                        analyzed: analyzed_rec.is_some(),
+                        analyzed_at: analyzed_rec.map(|r| r.analyzed_at.as_str()).unwrap_or(""),
+                        summary: analyzed_rec.map(|r| r.summary.as_str()).unwrap_or(""),
+                    }
+                })
+                .collect();
+            manifest_items.sort_by(|a, b| b.session_key.cmp(a.session_key));
+            let manifest = ManifestFile {
+                schema_version: 1,
+                updated_at: &now_iso,
+                default_replay_tier: None,
+                sessions: manifest_items,
+            };
+            let manifest_path = exported_root.join("manifest.json");
+            let manifest_json = serde_json::to_string_pretty(&manifest)
+                .map_err(|e| format!("序列化 manifest.json 失败: {}", e))?;
+            crate::temp_util::write_bytes_atomic(&manifest_path, manifest_json.as_bytes())
+                .map_err(|e| format!("写入 {} 失败: {}", manifest_path.display(), e))?;
+        }
+    }
+
+    if deleted_files == 0 && deleted_sessions == 0 {
+        return Err("未删除任何文件（目标文件可能已被移除或不在当前数据目录下）。".to_string());
+    }
+
+    Ok(DeleteSessionsResult {
+        deleted_sessions,
+        deleted_files,
+        freed_bytes,
+    })
+}
+
 /// 探测单局主报告同目录下的 `.replay.json` 回放侧车路径与文件名
 pub fn resolve_companion_replay_path(session_json_path: &Path) -> Option<(PathBuf, String)> {
     let parent = session_json_path.parent()?;
@@ -558,6 +705,41 @@ pub fn resolve_companion_replay_path(session_json_path: &Path) -> Option<(PathBu
         Some((fallback_path, fallback_name))
     } else {
         None
+    }
+}
+
+/// 清理被当前导出规则拒绝的旧导出文件与侧车，并从 manifest/导出账本中移除失效条目
+fn invalidate_rejected_exported_session(
+    dst_path: &Path,
+    dst_dir: &Path,
+    src_path: &Path,
+    key: &str,
+    state: &mut CoachStateFile,
+) {
+    if dst_path.is_file() {
+        let _ = fs::remove_file(dst_path);
+    }
+    if let Some((_, rep_name)) = resolve_companion_replay_path(src_path) {
+        let rep_file = dst_dir.join(&rep_name);
+        if rep_file.is_file() {
+            let _ = fs::remove_file(&rep_file);
+        }
+    }
+    if let Some(stem) = src_path.file_stem().and_then(|s| s.to_str()) {
+        let fallback_rep = dst_dir.join(format!("{}.replay.json", stem));
+        if fallback_rep.is_file() {
+            let _ = fs::remove_file(&fallback_rep);
+        }
+    }
+    if let Some(prev_rec) = state.exported.remove(key) {
+        if let Some(ref prev_rel) = prev_rec.replay_rel_path {
+            if let Some(prev_name) = Path::new(prev_rel).file_name() {
+                let prev_file = dst_dir.join(prev_name);
+                if prev_file.is_file() {
+                    let _ = fs::remove_file(&prev_file);
+                }
+            }
+        }
     }
 }
 
@@ -585,6 +767,8 @@ pub fn export_sessions_to_ai_coach_with_tier(
 
     let mut exported_count = 0usize;
     let mut skipped_count = 0usize;
+    let mut incomplete_or_corrupt_skipped = 0usize;
+    let mut state_dirty = false;
 
     for entry in entries {
         if !entry.path.is_file() {
@@ -601,10 +785,32 @@ pub fn export_sessions_to_ai_coach_with_tier(
             .map_err(|e| format!("创建导出日期目录失败 ({}): {}", dst_dir.display(), e))?;
         let dst_path = dst_dir.join(&entry.file_name);
 
-        let raw_str = fs::read_to_string(&entry.path).map_err(|e| {
-            format!("读取源对局文件失败 ({}): {}", entry.path.display(), e)
-        })?;
-        let parsed_report = serde_json::from_str::<AiCoachSessionReport>(&raw_str).ok();
+        let key = canonical_session_key(entry);
+        let raw_str = match fs::read_to_string(&entry.path) {
+            Ok(s) => s,
+            Err(_) => {
+                invalidate_rejected_exported_session(&dst_path, &dst_dir, &entry.path, &key, &mut state);
+                state_dirty = true;
+                skipped_count += 1;
+                continue;
+            }
+        };
+        let Some(parsed_report) = serde_json::from_str::<AiCoachSessionReport>(&raw_str).ok() else {
+            invalidate_rejected_exported_session(&dst_path, &dst_dir, &entry.path, &key, &mut state);
+            state_dirty = true;
+            skipped_count += 1;
+            incomplete_or_corrupt_skipped += 1;
+            continue;
+        };
+        if parsed_report.session_meta.integrity_check.incomplete_frames()
+            && !is_backfill_coordinate_system(&parsed_report.accuracy_heatmap.coordinate_system)
+        {
+            invalidate_rejected_exported_session(&dst_path, &dst_dir, &entry.path, &key, &mut state);
+            state_dirty = true;
+            skipped_count += 1;
+            incomplete_or_corrupt_skipped += 1;
+            continue;
+        }
         let replay_loaded = if tier != AiReplayDetailTier::Tier1Summary {
             load_replay_sequence_for_session(&entry.path)
         } else {
@@ -613,14 +819,14 @@ pub fn export_sessions_to_ai_coach_with_tier(
         let tiered_val = build_tiered_objective_json_value(
             entry,
             &raw_str,
-            parsed_report.as_ref(),
+            Some(&parsed_report),
             replay_loaded.as_ref(),
             tier,
             lang,
         );
         let tiered_json = serde_json::to_string_pretty(&tiered_val)
             .map_err(|e| format!("序列化按档位瘦身 JSON 失败 ({}): {}", entry.file_name, e))?;
-        fs::write(&dst_path, tiered_json).map_err(|e| {
+        crate::temp_util::write_bytes_atomic(&dst_path, tiered_json.as_bytes()).map_err(|e| {
             format!(
                 "写入对局文件失败 ({} -> {}): {}",
                 entry.path.display(),
@@ -629,7 +835,6 @@ pub fn export_sessions_to_ai_coach_with_tier(
             )
         })?;
 
-        let key = canonical_session_key(entry);
         let companion = resolve_companion_replay_path(&entry.path);
         // 侧车策略：仅 L3 同步拷贝数百 KB 的 125Hz .replay.json；L1/L2 不拷贝，且清理目标目录可能残留的旧侧车
         let replay_rel_path = if tier == AiReplayDetailTier::Tier3FullTrajectory {
@@ -685,13 +890,79 @@ pub fn export_sessions_to_ai_coach_with_tier(
         exported_count += 1;
     }
 
+    if exported_count == 0 && !entries.is_empty() {
+        if state_dirty {
+            state.schema_version = 1;
+            state.updated_at = now_iso.clone();
+            let state_path = ai_coach_dir.join("state").join("coach_state.json");
+            if let Ok(state_json) = serde_json::to_string_pretty(&state) {
+                let _ = crate::temp_util::write_bytes_atomic(&state_path, state_json.as_bytes());
+            }
+            let mut manifest_items: Vec<ManifestEntry<'_>> = state
+                .exported
+                .iter()
+                .map(|(key, exp)| {
+                    let analyzed_rec = state.analyzed.get(key).or_else(|| {
+                        let fname = key.rsplit('/').next().unwrap_or(key);
+                        state.analyzed.iter().find_map(|(ak, av)| {
+                            let ank = normalize_key(ak);
+                            if ank == *key || ank == fname || ank.ends_with(&format!("/{}", fname)) {
+                                Some(av)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    ManifestEntry {
+                        session_key: key.as_str(),
+                        scenario_name: exp.scenario_name.as_str(),
+                        date_day: exp.date_day.as_str(),
+                        exported_rel_path: exp.exported_rel_path.as_str(),
+                        replay_rel_path: exp.replay_rel_path.as_deref(),
+                        replay_tier: exp.replay_tier.as_deref(),
+                        exported_at: exp.exported_at.as_str(),
+                        analyzed: analyzed_rec.is_some(),
+                        analyzed_at: analyzed_rec.map(|r| r.analyzed_at.as_str()).unwrap_or(""),
+                        summary: analyzed_rec.map(|r| r.summary.as_str()).unwrap_or(""),
+                    }
+                })
+                .collect();
+            manifest_items.sort_by(|a, b| b.session_key.cmp(a.session_key));
+            let manifest = ManifestFile {
+                schema_version: 1,
+                updated_at: &now_iso,
+                default_replay_tier: Some(tier_tag),
+                sessions: manifest_items,
+            };
+            let manifest_path = exported_root.join("manifest.json");
+            if let Ok(manifest_json) = serde_json::to_string_pretty(&manifest) {
+                let _ = crate::temp_util::write_bytes_atomic(&manifest_path, manifest_json.as_bytes());
+            }
+        }
+        return Err(if incomplete_or_corrupt_skipped > 0 {
+            tr(
+                lang,
+                "所选对局均存在逐帧数据不完整或文件损坏，已自动拦截以避免 AI 误判。请勾选完整的对局再导出。",
+                "All selected sessions have incomplete frame data or corrupted JSON and were skipped to prevent AI misdiagnosis.",
+            )
+            .to_string()
+        } else {
+            tr(
+                lang,
+                "未能读取到有效的对局 JSON 文件（文件可能已被移动或删除）。",
+                "No valid session JSON files could be read from disk.",
+            )
+            .to_string()
+        });
+    }
+
     state.schema_version = 1;
     state.updated_at = now_iso.clone();
 
     let state_path = ai_coach_dir.join("state").join("coach_state.json");
     let state_json = serde_json::to_string_pretty(&state)
         .map_err(|e| format!("序列化 coach_state.json 失败: {}", e))?;
-    fs::write(&state_path, state_json)
+    crate::temp_util::write_bytes_atomic(&state_path, state_json.as_bytes())
         .map_err(|e| format!("写入 {} 失败: {}", state_path.display(), e))?;
 
     // 重建 exported_sessions/manifest.json（按导出键降序排列，便于本地 Agent 优先处理最新局）
@@ -735,7 +1006,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
     let manifest_path = exported_root.join("manifest.json");
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("序列化 manifest.json 失败: {}", e))?;
-    fs::write(&manifest_path, manifest_json)
+    crate::temp_util::write_bytes_atomic(&manifest_path, manifest_json.as_bytes())
         .map_err(|e| format!("写入 {} 失败: {}", manifest_path.display(), e))?;
 
     Ok(ExportBatchResult {
@@ -974,7 +1245,7 @@ fn web_ai_coach_prompt_text(lang: UiLang) -> &'static str {
             "分析规则：\n",
             "1. 区分题型与口径：若 `tracking_applicable = true` 或为连续光束跟靶（`is_beam_tracking_session = true`），请重点解读在靶率（On-Target %）、速度增益（Velocity Gain，<1.0 为滞后，>1.0 为超前）、折返反应延迟、稳态 RMSE、跟靶八方向最弱扇区与 LDLJ/震颤，切勿将空的甩枪数据或 0 击杀 TTK 当作缺陷。\n",
             "2. 点击/动态点射/转火模式：请重点分析反应时间四段漏斗（TTFM / 主拉枪 / 微调 / 扳机确认）、首落点一步到位率/过冲率/不足率、点击前 12ms 牵拉方向与幅度、路径效率与五环/四象限落点重心。\n",
-            "3. 坐标系防护：若 `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`，说明无 3D 靶点坐标，请勿解读五环、四象限或质心。\n",
+            "3. 坐标系与字段口径防护：若 `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`，说明无 3D 靶点坐标，请勿解读五环、四象限或质心；`raw_input_rate_hz = 0` 仅表示 RawInput 静止或未计数，连续光束跟靶局中 `shot_events` 为空属正常协议口径，均不代表数据损坏。\n",
             "4. 请按「核心优势 → 主要动作瓶颈（附物理因果链）→ 可量化训练任务与禁忌」三部分输出具体可执行的复盘建议。"
         ),
         UiLang::En => concat!(
@@ -982,7 +1253,7 @@ fn web_ai_coach_prompt_text(lang: UiLang) -> &'static str {
             "Rules:\n",
             "1. Distinguish scenario mechanics: if `tracking_applicable = true` or `is_beam_tracking_session = true`, analyze On-Target %, Velocity Gain (<1.0 = lag, >1.0 = lead), Reversal Reaction Latency, Steady-State RMSE, weakest 8-way tracking sectors, LDLJ, and 8-25Hz tremor; do not treat empty flick fields or 0-kill TTK as flaws.\n",
             "2. Clicking / Dynamic Clicking / Switching: analyze the 4-stage reaction funnel (TTFM / Primary Flick / Micro-Correction / Trigger Delay), initial landing (On-Target / Overshoot / Undershoot), pre-click 12ms pull drift & direction, path efficiency, and 5-ring / quadrant / centroid distributions.\n",
-            "3. Coordinate guard: if `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`, ignore 3D rings, quadrants, and centroids.\n",
+            "3. Coordinate & field guard: if `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`, ignore 3D rings, quadrants, and centroids; `raw_input_rate_hz = 0` only means RawInput was idle/uncounted, and empty `shot_events` on continuous beam runs is expected by schema (not file corruption).\n",
             "4. Output: Strengths -> Primary Mechanical Bottlenecks (with causal evidence) -> Quantified Drills & Guardrails."
         ),
     }
@@ -1563,6 +1834,9 @@ fn format_replay_digest_for_ai(
         seq.catalog.len()
     );
 
+    let is_beam = report_opt
+        .map(|r| r.is_beam_tracking_session)
+        .unwrap_or(false);
     // 2) 整局 2 秒级节奏时间轴（让 AI 看清整局哪几秒连杀、哪几秒断档或掉在靶率）
     let _ = writeln!(
         out,
@@ -1573,6 +1847,17 @@ fn format_replay_digest_for_ai(
             "Full-Run 2-Second Pacing Timeline"
         )
     );
+    if is_beam {
+        let _ = writeln!(
+            out,
+            "  > {}",
+            tr(
+                lang,
+                "说明：本局为连续光束场景，逐发事件不记录，分窗 hits/misses 标为 NA（非零命中）；权威总命中/总开火请以 session_meta.integrity_check 为准。",
+                "Note: Continuous beam session — per-shot events are not recorded, so per-window hits/misses are marked NA (not zero hits); use session_meta.integrity_check for authoritative hit/fired totals."
+            )
+        );
+    }
     out.push_str("```csv
 ");
     out.push_str("window_s,avg_spd_deg_s,peak_spd_deg_s,on_target_pct,kills,hits,misses
@@ -1584,17 +1869,17 @@ fn format_replay_digest_for_ai(
         if w_end <= w_start {
             break;
         }
+        let is_last_window = w_end >= seq.duration_ms;
         let mut spd_sum = 0.0f32;
         let mut spd_max = 0.0f32;
         let mut spd_cnt = 0usize;
         let mut on_tgt_cnt = 0usize;
-        let mut sample_cnt = 0usize;
+        let mut valid_proj_cnt = 0usize;
 
         let mut t_probe = w_start as f32;
         let mut prev_f = seq.sample_at(t_probe);
         while t_probe <= w_end as f32 {
             if let Some(cur_f) = seq.sample_at(t_probe) {
-                sample_cnt += 1;
                 if let Some(ref pf) = prev_f {
                     let spd = angular_speed_deg_s(pf, &cur_f);
                     if spd.is_finite() && spd < 3_000.0 {
@@ -1612,6 +1897,7 @@ fn format_replay_digest_for_ai(
                             cur_f.pitch_deg,
                             cur_f.yaw_deg,
                         ) {
+                            valid_proj_cnt += 1;
                             let (_, _, rn) = compute_replay_shape_r_norm(
                                 off.x,
                                 off.y,
@@ -1634,7 +1920,13 @@ fn format_replay_digest_for_ai(
         let mut hits = 0usize;
         let mut misses = 0usize;
         for ev in &seq.events {
-            if ev.t_offset_ms >= w_start && ev.t_offset_ms < w_end {
+            let in_window = ev.t_offset_ms >= w_start
+                && if is_last_window {
+                    ev.t_offset_ms <= w_end
+                } else {
+                    ev.t_offset_ms < w_end
+                };
+            if in_window {
                 match ev.event_kind {
                     0 => misses += 1,
                     1 => hits += 1,
@@ -1648,22 +1940,27 @@ fn format_replay_digest_for_ai(
         } else {
             0.0
         };
-        let on_pct = if sample_cnt > 0 {
-            on_tgt_cnt as f32 * 100.0 / sample_cnt as f32
+        let on_pct_str = if valid_proj_cnt > 0 {
+            format!("{:.1}%", on_tgt_cnt as f32 * 100.0 / valid_proj_cnt as f32)
         } else {
-            0.0
+            "NA".to_string()
+        };
+        let (hits_str, misses_str) = if is_beam {
+            ("NA".to_string(), "NA".to_string())
+        } else {
+            (hits.to_string(), misses.to_string())
         };
         let _ = writeln!(
             out,
-            "{:.0}-{:.0}s,{:.1},{:.1},{:.1}%,{},{},{}",
+            "{:.0}-{:.0}s,{:.1},{:.1},{},{},{},{}",
             w_start as f32 * 1e-3,
             w_end as f32 * 1e-3,
             avg_spd,
             spd_max,
-            on_pct,
+            on_pct_str,
             kills,
-            hits,
-            misses
+            hits_str,
+            misses_str
         );
         w_start += step_ms;
     }
@@ -1671,9 +1968,6 @@ fn format_replay_digest_for_ai(
 ");
 
     // 3) 关键失误 / 慢杀 / 脱靶前 350ms 微距回放切片（还原准星在靶面切平面上的逼近轨迹与过冲/牵拉过程）
-    let is_beam = report_opt
-        .map(|r| r.is_beam_tracking_session)
-        .unwrap_or(false);
     let miss_events: Vec<_> = seq
         .events
         .iter()
@@ -1785,6 +2079,7 @@ fn format_replay_digest_for_ai(
         out.push_str("```text
 ");
         let mut worst_points: Vec<(f32, f32, u16)> = Vec::new();
+        let mut scanned_valid_proj_cnt = 0usize;
         let mut t_scan = 200.0f32;
         while t_scan + 200.0 <= seq.duration_ms as f32 {
             if let Some(f_cur) = seq.sample_at(t_scan) {
@@ -1797,6 +2092,7 @@ fn format_replay_digest_for_ai(
                             f_cur.pitch_deg,
                             f_cur.yaw_deg,
                         ) {
+                            scanned_valid_proj_cnt += 1;
                             let (_, _, rn) = compute_replay_shape_r_norm(
                                 off.x,
                                 off.y,
@@ -1865,8 +2161,13 @@ fn format_replay_digest_for_ai(
             );
         }
         if picked_times.is_empty() {
-            out.push_str("All sampled frames stayed within <=1.05R target boundary.
+            if scanned_valid_proj_cnt > 0 {
+                out.push_str("All sampled frames stayed within <=1.05R target boundary.
 ");
+            } else {
+                out.push_str("No valid target projections in sampled frames (target absent or projection unavailable).
+");
+            }
         }
         out.push_str("```
 ");
@@ -2284,8 +2585,13 @@ fn build_tiered_objective_json_value(
         );
         match tier {
             AiReplayDetailTier::Tier1Summary => {
-                // 一档省流模式：剥离占 93% 体积的 shot_events 与 576 格密度网格
+                // 一档省流模式：剥离占 93% 体积的 shot_events 与 576 格密度网格，同时移除未随包交付的悬空侧车引用
                 map.remove("shot_events");
+                map.remove("replay_file");
+                map.insert(
+                    "replay_digest_status".to_string(),
+                    Value::String("omitted_tier1".to_string()),
+                );
                 if let Some(Value::Object(ref mut hm)) = map.get_mut("accuracy_heatmap") {
                     hm.remove("tracking_density_grid");
                 }
@@ -2310,6 +2616,25 @@ fn build_tiered_objective_json_value(
                             tier,
                             lang,
                         )),
+                    );
+                    if tier == AiReplayDetailTier::Tier2KeyReplay {
+                        // 二档不交付独立 .replay.json 侧车，移除悬空文件名引用
+                        map.remove("replay_file");
+                        map.insert(
+                            "replay_digest_status".to_string(),
+                            Value::String("embedded".to_string()),
+                        );
+                    } else {
+                        map.insert(
+                            "replay_digest_status".to_string(),
+                            Value::String("embedded_with_sidecar".to_string()),
+                        );
+                    }
+                } else {
+                    map.remove("replay_file");
+                    map.insert(
+                        "replay_digest_status".to_string(),
+                        Value::String("unavailable_sidecar_missing_or_corrupt".to_string()),
                     );
                 }
             }
@@ -2355,6 +2680,7 @@ pub fn export_sessions_for_web_ai_with_tier(
     let mut extra_sections = Vec::with_capacity(entries.len());
     let mut json_bundles: Vec<Value> = Vec::with_capacity(entries.len());
     let mut skipped_count = 0usize;
+    let mut incomplete_or_corrupt_skipped = 0usize;
 
     for entry in entries {
         if !entry.path.is_file() {
@@ -2368,15 +2694,19 @@ pub fn export_sessions_for_web_ai_with_tier(
                 continue;
             }
         };
-        let parsed_report = serde_json::from_str::<AiCoachSessionReport>(&raw_str).ok();
-        if parsed_report.as_ref().is_some_and(|r| {
-            r.session_meta.integrity_check.incomplete_frames()
-                && !is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system)
-        }) {
+        let Some(parsed_report) = serde_json::from_str::<AiCoachSessionReport>(&raw_str).ok() else {
             skipped_count += 1;
+            incomplete_or_corrupt_skipped += 1;
+            continue;
+        };
+        if parsed_report.session_meta.integrity_check.incomplete_frames()
+            && !is_backfill_coordinate_system(&parsed_report.accuracy_heatmap.coordinate_system)
+        {
+            skipped_count += 1;
+            incomplete_or_corrupt_skipped += 1;
             continue;
         }
-        let row = build_objective_row(rows.len(), entry, parsed_report.as_ref(), lang);
+        let row = build_objective_row(rows.len(), entry, Some(&parsed_report), lang);
         rows.push(row);
 
         let replay_loaded = if tier != AiReplayDetailTier::Tier1Summary {
@@ -2388,13 +2718,11 @@ pub fn export_sessions_for_web_ai_with_tier(
         // 构建二档/三档的高信息密度紧凑逐发表 + 预投影回放切片
         let mut extra_text = String::new();
         if tier != AiReplayDetailTier::Tier1Summary {
-            if let Some(ref rep) = parsed_report {
-                extra_text.push_str(&format_compact_shot_events_block(rep, lang));
-            }
+            extra_text.push_str(&format_compact_shot_events_block(&parsed_report, lang));
             if let Some((_, ref seq)) = replay_loaded {
                 extra_text.push_str(&format_replay_digest_for_ai(
                     seq,
-                    parsed_report.as_ref(),
+                    Some(&parsed_report),
                     tier,
                     lang,
                 ));
@@ -2406,7 +2734,7 @@ pub fn export_sessions_for_web_ai_with_tier(
             let val = build_tiered_objective_json_value(
                 entry,
                 &raw_str,
-                parsed_report.as_ref(),
+                Some(&parsed_report),
                 replay_loaded.as_ref(),
                 tier,
                 lang,
@@ -2416,12 +2744,21 @@ pub fn export_sessions_for_web_ai_with_tier(
     }
 
     if rows.is_empty() {
-        return Err(tr(
-            lang,
-            "未能读取到有效的对局 JSON 文件（文件可能已被移动或删除）。",
-            "No valid session JSON files could be read from disk.",
-        )
-        .to_string());
+        return Err(if incomplete_or_corrupt_skipped > 0 {
+            tr(
+                lang,
+                "所选对局均存在逐帧数据不完整或文件损坏，已自动拦截以避免 AI 误判。请勾选完整的 3D 对局再导出。",
+                "All selected sessions have incomplete frame data or corrupted JSON and were skipped to prevent AI misdiagnosis.",
+            )
+            .to_string()
+        } else {
+            tr(
+                lang,
+                "未能读取到有效的对局 JSON 文件（文件可能已被移动或删除）。",
+                "No valid session JSON files could be read from disk.",
+            )
+            .to_string()
+        });
     }
 
     let exported_count = rows.len();
@@ -2463,7 +2800,7 @@ pub fn export_sessions_for_web_ai_with_tier(
         WebAiExportFormat::CsvSummary => format_web_ai_csv(&rows),
     };
 
-    fs::write(&output_file, payload)
+    crate::temp_util::write_bytes_atomic(&output_file, payload.as_bytes())
         .map_err(|e| format!("写入网页端 AI 导出文件失败 ({}): {}", output_file.display(), e))?;
 
     Ok(WebAiExportResult {
@@ -2490,8 +2827,24 @@ enum Tier3ExportTarget {
     WebAi,
 }
 
-/// 分层 AI Coach 导出与状态查看弹窗控制器
-pub(crate) struct CoachExportModal {
+/// 删除对局二次确认弹窗的单条目摘要
+#[derive(Debug, Clone)]
+struct DeleteConfirmItem {
+    key: String,
+    path: PathBuf,
+    scenario_name: String,
+    date_label: String,
+    is_incomplete: bool,
+}
+
+/// 删除对局二次确认弹窗状态
+#[derive(Debug, Clone)]
+struct DeleteConfirmState {
+    items: Vec<DeleteConfirmItem>,
+}
+
+/// AI 教练导出与分析状态双栏页面控制器
+pub(crate) struct CoachExportPage {
     coach_state: CoachStateFile,
     loaded_for_dir: Option<PathBuf>,
     selected_keys: BTreeSet<String>,
@@ -2501,10 +2854,12 @@ pub(crate) struct CoachExportModal {
     date_filter: Option<String>,
     exclude_synthetic_empty: bool,
     web_export_format: WebAiExportFormat,
-    /// 顶栏全局共享的一档/二档回放细节档位（本地 Agent 主力与网页端共用，默认二档 `Tier2KeyReplay`）
+    /// 右侧工作台全局共享的一档/二档回放细节档位（本地 Agent 主力与网页端共用，默认二档 `Tier2KeyReplay`）
     batch_replay_tier: AiReplayDetailTier,
     /// 单局列表行点击「导出完整回放」后弹出的 Token 预估与适用范围二次确认状态
     pending_tier3_confirm: Option<Tier3ConfirmState>,
+    /// 单局或批量删除对局前的二次确认弹窗状态
+    pending_delete_confirm: Option<DeleteConfirmState>,
     /// 单局三档确认弹窗的导出目标（默认本地 Agent 主力）
     tier3_export_target: Tier3ExportTarget,
     last_web_export_file: Option<PathBuf>,
@@ -2512,9 +2867,11 @@ pub(crate) struct CoachExportModal {
     feedback: Option<(bool, String)>,
     #[cfg(test)]
     last_full_replay_btn_rect: Option<egui::Rect>,
+    #[cfg(test)]
+    last_row_body_rect: Option<egui::Rect>,
 }
 
-impl Default for CoachExportModal {
+impl Default for CoachExportPage {
     fn default() -> Self {
         Self {
             coach_state: CoachStateFile::default(),
@@ -2528,18 +2885,21 @@ impl Default for CoachExportModal {
             web_export_format: WebAiExportFormat::MarkdownPrompt,
             batch_replay_tier: AiReplayDetailTier::Tier2KeyReplay,
             pending_tier3_confirm: None,
+            pending_delete_confirm: None,
             tier3_export_target: Tier3ExportTarget::LocalAgent,
             last_web_export_file: None,
             active_help_topic: None,
             feedback: None,
             #[cfg(test)]
             last_full_replay_btn_rect: None,
+            #[cfg(test)]
+            last_row_body_rect: None,
         }
     }
 }
 
-impl CoachExportModal {
-    /// 重新从磁盘 `<save_dir>/ai coach/state/coach_state.json` 加载状态（打开弹窗或导出后调用）
+impl CoachExportPage {
+    /// 重新从磁盘 `<save_dir>/ai coach/state/coach_state.json` 加载状态（进入页面或导出后调用）
     pub(crate) fn reload_state(&mut self, save_dir: &Path) {
         let coach_dir = ai_coach_dir_for_save_dir(save_dir);
         self.coach_state = load_coach_state(&coach_dir);
@@ -2566,189 +2926,761 @@ impl CoachExportModal {
             .filter(|rx| !rx.items.is_empty())
     }
 
-    /// 清理弹窗内部的二级说明弹窗与三档确认弹窗等瞬态 UI 状态（主弹窗关闭或进入对局休眠时调用）
+    /// 清理页面内部的二级说明弹窗与三档确认弹窗等瞬态 UI 状态（切页或进入对局休眠时调用）
     pub(crate) fn reset_transient_ui(&mut self) {
         self.active_help_topic = None;
         self.pending_tier3_confirm = None;
+        self.pending_delete_confirm = None;
     }
 
-    /// 渲染覆盖于主界面的新一层 AI Coach 导出 & 状态页面
-    pub(crate) fn render_overlay(
+    /// 渲染类「历史记录」双栏布局的 AI 教练主页面（左侧对局勾选边栏 + 右侧工作台）
+    pub(crate) fn render_page(
         &mut self,
         ctx: &egui::Context,
         lang: UiLang,
         save_dir: &Path,
         sessions: &[SessionSummaryEntry],
-    ) -> CoachOverlayAction {
+    ) -> CoachPageAction {
         self.ensure_loaded(save_dir);
         #[cfg(test)]
         {
             self.last_full_replay_btn_rect = None;
+            self.last_row_body_rect = None;
         }
 
-        let mut action = CoachOverlayAction::None;
+        let mut action = CoachPageAction::None;
+        // Escape 仅关闭页面内的二级说明或三档确认子弹窗，不退出主页面
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.pending_tier3_confirm.is_some() {
+            if self.pending_delete_confirm.is_some() {
+                self.pending_delete_confirm = None;
+            } else if self.pending_tier3_confirm.is_some() {
                 self.pending_tier3_confirm = None;
             } else if self.active_help_topic.is_some() {
                 self.active_help_topic = None;
-            } else {
-                return CoachOverlayAction::Close;
             }
         }
 
-        let screen_rect = ctx.screen_rect();
-
-        // 1. 全屏半透明遮罩层（拦截底层点击）
-        //
-        // 必须放在 `Order::Background`：egui 0.28 的 `Area::begin` 在任意按下命中该层时
-        // 都会调用 `move_to_top`（`area.rs:477-483`），帧末再按 `(order, wants_to_be_on_top)`
-        // 排序（`memory.rs:1084`）。若遮罩与主面板同处 `Order::Foreground`，点击面板外空白
-        // 会把遮罩反超到面板之上，随后全屏点击被遮罩吞掉、面板上的「× 关闭」再也点不到，
-        // 形成只能重启的死锁。跨 Order 分层后，遮罩即使在 Background 内被置顶也永远
-        // 低于 Foreground 主面板；同时它仍晚于 `LayerId::background()` 的 SidePanel /
-        // CentralPanel 插入，点击不会穿透到底层界面。
-        //
-        // 点击面板外空白 = 关闭弹窗（二级说明弹窗打开时除外，避免误关一级弹窗）。
-        let help_open = self.active_help_topic.is_some() || self.pending_tier3_confirm.is_some();
-        let backdrop_response = egui::Area::new(egui::Id::new("ai_coach_overlay_backdrop"))
-            .order(egui::Order::Background)
-            .movable(false)
-            .fixed_pos(screen_rect.min)
-            .show(ctx, |ui| {
-                let (rect, _resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    Rounding::ZERO,
-                    Color32::from_rgba_premultiplied(2, 2, 3, 200),
-                );
-            })
-            .response;
-        // egui 0.28 的点击命中会落在 Area 自身的交互层（而非内部 allocate 的全屏组件），
-        // 因此必须读取 `Area::show` 返回的 response，不能依赖内层 `Response::clicked()`。
-        if backdrop_response.clicked() && !help_open {
-            action = CoachOverlayAction::Close;
+        // ---- 预先统计三态数量、未导出列表、已选集合与过滤后列表 ----
+        let mut count_unexported = 0usize;
+        let mut count_exported = 0usize;
+        let mut count_analyzed = 0usize;
+        let mut total_pool = 0usize;
+        for entry in sessions {
+            if self.exclude_synthetic_empty && (entry.is_synthetic || entry.is_empty_run) {
+                continue;
+            }
+            total_pool += 1;
+            match resolve_session_status(&self.coach_state, entry) {
+                CoachSessionStatus::NotExported => count_unexported += 1,
+                CoachSessionStatus::Exported => count_exported += 1,
+                CoachSessionStatus::Analyzed => count_analyzed += 1,
+            }
         }
 
-        // 2. 居中的悬浮主面板
-        let modal_w = (screen_rect.width() * 0.90).clamp(760.0, 1220.0);
-        let modal_h = (screen_rect.height() * 0.90).clamp(540.0, 860.0);
-        let modal_size = Vec2::new(modal_w, modal_h);
-        let modal_pos = screen_rect.center() - modal_size * 0.5;
+        let unexported_targets = collect_unexported_and_unanalyzed(
+            sessions,
+            &self.coach_state,
+            self.exclude_synthetic_empty,
+        );
+        let selected_entries: Vec<&SessionSummaryEntry> = sessions
+            .iter()
+            .filter(|e| self.selected_keys.contains(&canonical_session_key(e)))
+            .collect();
+        let selected_len = selected_entries.len();
 
-        egui::Area::new(egui::Id::new("ai_coach_overlay_window"))
-            .order(egui::Order::Foreground)
-            .movable(false)
-            .fixed_pos(modal_pos)
-            .show(ctx, |ui| {
-                let overlay_resp = egui::Frame::none()
+        let available_dates = collect_available_dates(sessions);
+        let query_lower = self.search_query.trim().to_lowercase();
+        let filtered_entries: Vec<&SessionSummaryEntry> = sessions
+            .iter()
+            .filter(|e| {
+                if self.exclude_synthetic_empty && (e.is_synthetic || e.is_empty_run) {
+                    return false;
+                }
+                if !matches_session_filters(
+                    e,
+                    &query_lower,
+                    self.date_filter.as_deref(),
+                    self.category_filter,
+                ) {
+                    return false;
+                }
+                if let Some(target_st) = self.status_filter {
+                    if resolve_session_status(&self.coach_state, e) != target_st {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let has_active_filter = !query_lower.is_empty()
+            || self.status_filter.is_some()
+            || self.date_filter.is_some()
+            || self.category_filter.is_some();
+
+        // ====================================================================
+        // 1. 左侧二级边栏：对局筛选、批量勾选与状态清单（与 History 侧栏同源风格）
+        // ====================================================================
+        egui::SidePanel::left("ai_coach_sessions_sidebar")
+            .resizable(true)
+            .default_width(336.0)
+            .min_width(276.0)
+            .max_width(480.0)
+            .frame(
+                egui::Frame::none()
                     .fill(palette::BG_PANEL)
-                    .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
-                    .rounding(Rounding::same(14.0))
-                    .shadow(egui::epaint::Shadow {
-                        offset: Vec2::new(0.0, 10.0),
-                        blur: 28.0,
-                        spread: 2.0,
-                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 180),
-                    })
-                    .inner_margin(Margin::symmetric(18.0, 14.0))
-                    .show(ui, |ui| {
-                        ui.set_min_size(modal_size);
-                        ui.set_max_size(modal_size);
+                    .stroke(Stroke::NONE)
+                    .inner_margin(Margin::symmetric(12.0, 12.0)),
+            )
+            .show(ctx, |ui| {
+                // 标题与刷新状态按钮
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "对局导出列表", "Session Queue"))
+                            .size(type_scale::PAGE_TITLE)
+                            .bold()
+                            .color(palette::TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button(
+                                RichText::new(tr(lang, "刷新", "Refresh"))
+                                    .color(palette::TEXT_PRIMARY),
+                            )
+                            .clicked()
+                        {
+                            self.reload_state(save_dir);
+                            self.feedback = Some((
+                                false,
+                                tr(
+                                    lang,
+                                    "已重新读取 state/coach_state.json 与已导出文件列表。",
+                                    "Reloaded state/coach_state.json and exported files.",
+                                )
+                                .to_string(),
+                            ));
+                        }
+                    });
+                });
 
-                        // ---- 统计三态总览 ----
-                        let mut count_unexported = 0usize;
-                        let mut count_exported = 0usize;
-                        let mut count_analyzed = 0usize;
-                        for entry in sessions {
-                            if self.exclude_synthetic_empty
-                                && (entry.is_synthetic || entry.is_empty_run)
+                ui.add_space(8.0);
+
+                // 搜索框（非空时右侧附带快捷清空按钮）
+                ui.horizontal(|ui| {
+                    let clear_w = if self.search_query.is_empty() {
+                        0.0
+                    } else {
+                        24.0
+                    };
+                    let edit_w = (ui.available_width() - clear_w).max(120.0);
+                    ui.add_sized(
+                        [edit_w, 26.0],
+                        egui::TextEdit::singleline(&mut self.search_query).hint_text(tr(
+                            lang,
+                            "搜索场景名 / 日期 / 文件名...",
+                            "Search scenario / date / file...",
+                        )),
+                    );
+                    if !self.search_query.is_empty()
+                        && ui
+                            .small_button("×")
+                            .on_hover_text(tr(lang, "清空搜索", "Clear search"))
+                            .clicked()
+                    {
+                        self.search_query.clear();
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // 状态分段胶囊筛选栏
+                let mut status_opt: usize = match self.status_filter {
+                    None => 0,
+                    Some(CoachSessionStatus::NotExported) => 1,
+                    Some(CoachSessionStatus::Exported) => 2,
+                    Some(CoachSessionStatus::Analyzed) => 3,
+                };
+                if render_segmented_pill_bar(
+                    ui,
+                    &mut status_opt,
+                    &[
+                        (0, tr(lang, "全部", "All")),
+                        (1, tr(lang, "未导出", "Pending")),
+                        (2, tr(lang, "已导出", "Exported")),
+                        (3, tr(lang, "已分析", "Analyzed")),
+                    ],
+                ) {
+                    self.status_filter = match status_opt {
+                        1 => Some(CoachSessionStatus::NotExported),
+                        2 => Some(CoachSessionStatus::Exported),
+                        3 => Some(CoachSessionStatus::Analyzed),
+                        _ => None,
+                    };
+                }
+
+                ui.add_space(6.0);
+
+                // 日期 + 项目类型双列下拉筛选
+                ui.columns(2, |cols| {
+                    let col_w0 = cols[0].available_width().max(90.0);
+                    egui::ComboBox::from_id_source("coach_page_date_filter")
+                        .selected_text(match self.date_filter.as_deref() {
+                            Some(d) => d.to_string(),
+                            None => tr(lang, "全部日期", "All Dates").to_string(),
+                        })
+                        .width(col_w0)
+                        .show_ui(&mut cols[0], |ui| {
+                            ui.selectable_value(
+                                &mut self.date_filter,
+                                None,
+                                tr(lang, "全部日期", "All Dates"),
+                            );
+                            for (day, cnt) in &available_dates {
+                                ui.selectable_value(
+                                    &mut self.date_filter,
+                                    Some(day.clone()),
+                                    format!("{} ({})", day, cnt),
+                                );
+                            }
+                        });
+
+                    let col_w1 = cols[1].available_width().max(90.0);
+                    egui::ComboBox::from_id_source("coach_page_cat_filter")
+                        .selected_text(match self.category_filter {
+                            Some(c) => c.label_i18n(lang),
+                            None => tr(lang, "全部类型", "All Types"),
+                        })
+                        .width(col_w1)
+                        .show_ui(&mut cols[1], |ui| {
+                            ui.selectable_value(
+                                &mut self.category_filter,
+                                None,
+                                tr(lang, "全部类型", "All Types"),
+                            );
+                            for c in ScenarioCategory::ALL {
+                                ui.selectable_value(
+                                    &mut self.category_filter,
+                                    Some(c),
+                                    c.label_i18n(lang),
+                                );
+                            }
+                        });
+                });
+
+                ui.add_space(4.0);
+
+                // 排除空局开关 + 一键重置筛选
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.exclude_synthetic_empty,
+                        tr(lang, "排除空局与合成数据", "Exclude empty & synthetic"),
+                    );
+                    if has_active_filter {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button(
+                                    RichText::new(tr(lang, "重置筛选", "Reset"))
+                                        .size(type_scale::FOOTNOTE)
+                                        .color(palette::AMBER),
+                                )
+                                .clicked()
                             {
-                                continue;
+                                self.search_query.clear();
+                                self.status_filter = None;
+                                self.date_filter = None;
+                                self.category_filter = None;
                             }
-                            match resolve_session_status(&self.coach_state, entry) {
-                                CoachSessionStatus::NotExported => count_unexported += 1,
-                                CoachSessionStatus::Exported => count_exported += 1,
-                                CoachSessionStatus::Analyzed => count_analyzed += 1,
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // 批量勾选控制条
+                egui::Frame::none()
+                    .fill(palette::BG_CARD_ALT)
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(8.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(match lang {
+                                    UiLang::Zh => format!("匹配 {} 局", filtered_entries.len()),
+                                    UiLang::En => format!("{} shown", filtered_entries.len()),
+                                })
+                                .size(type_scale::CAPTION)
+                                .color(palette::TEXT_SECONDARY),
+                            );
+                            ui.label(
+                                RichText::new("•")
+                                    .size(type_scale::CAPTION)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            ui.label(
+                                RichText::new(match lang {
+                                    UiLang::Zh => format!("已选 {} 局", selected_len),
+                                    UiLang::En => format!("{} selected", selected_len),
+                                })
+                                .size(type_scale::CAPTION)
+                                .bold()
+                                .color(if selected_len > 0 {
+                                    palette::accent()
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                }),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button(tr(lang, "全选当前", "Select All"))
+                                .clicked()
+                            {
+                                for e in &filtered_entries {
+                                    if !e.is_incomplete {
+                                        self.selected_keys.insert(canonical_session_key(e));
+                                    }
+                                }
                             }
+                            if ui
+                                .small_button(tr(lang, "选未导出", "Unexported"))
+                                .clicked()
+                            {
+                                for e in &filtered_entries {
+                                    if !e.is_incomplete
+                                        && resolve_session_status(&self.coach_state, e)
+                                            == CoachSessionStatus::NotExported
+                                    {
+                                        self.selected_keys.insert(canonical_session_key(e));
+                                    }
+                                }
+                            }
+                            if ui
+                                .add_enabled(
+                                    selected_len > 0,
+                                    egui::Button::new(
+                                        RichText::new(tr(lang, "清空", "Clear"))
+                                            .size(type_scale::CAPTION),
+                                    )
+                                    .small(),
+                                )
+                                .clicked()
+                            {
+                                self.selected_keys.clear();
+                            }
+                            if ui
+                                .add_enabled(
+                                    selected_len > 0,
+                                    egui::Button::new(
+                                        RichText::new(tr(lang, "删除所选", "Delete Selected"))
+                                            .size(type_scale::CAPTION)
+                                            .color(if selected_len > 0 {
+                                                palette::RED
+                                            } else {
+                                                palette::TEXT_MUTED
+                                            }),
+                                    )
+                                    .small(),
+                                )
+                                .on_hover_text(tr(
+                                    lang,
+                                    "永久删除当前勾选的对局原始记录、回放侧车及已导出副本",
+                                    "Permanently delete selected session JSONs, replay sidecars, and exported copies",
+                                ))
+                                .clicked()
+                            {
+                                let items: Vec<DeleteConfirmItem> = sessions
+                                    .iter()
+                                    .filter(|e| self.selected_keys.contains(&canonical_session_key(e)))
+                                    .map(|e| DeleteConfirmItem {
+                                        key: canonical_session_key(e),
+                                        path: e.path.clone(),
+                                        scenario_name: e.scenario_name.clone(),
+                                        date_label: e.date_label.clone(),
+                                        is_incomplete: e.is_incomplete,
+                                    })
+                                    .collect();
+                                if !items.is_empty() {
+                                    self.pending_delete_confirm = Some(DeleteConfirmState { items });
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(6.0);
+
+                // 可滚动对局卡片列表（撑满左侧边栏剩余高度）
+                egui::ScrollArea::vertical()
+                    .id_source("coach_export_sessions_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if filtered_entries.is_empty() {
+                            ui.add_space(28.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "当前筛选条件下没有对局数据。",
+                                        "No sessions match the current filters.",
+                                    ))
+                                    .size(type_scale::BODY)
+                                    .color(palette::TEXT_MUTED),
+                                );
+                            });
+                            return;
                         }
 
-                        // ---- 顶栏标题与全局控制按钮 ----
-                        ui.horizontal(|ui| {
+                        for entry in &filtered_entries {
+                            let key = canonical_session_key(entry);
+                            let status = resolve_session_status(&self.coach_state, entry);
+                            let analyzed_rec = lookup_analyzed_record(&self.coach_state, entry);
+                            let mut checked = self.selected_keys.contains(&key);
+
+                            let (bg, border, stripe_col, title_color) = match status {
+                                CoachSessionStatus::Analyzed => (
+                                    palette::tint(palette::GREEN, 14),
+                                    if checked {
+                                        palette::border_accent()
+                                    } else {
+                                        palette::BORDER
+                                    },
+                                    palette::GREEN,
+                                    palette::TEXT_PRIMARY,
+                                ),
+                                CoachSessionStatus::Exported => (
+                                    palette::tint(palette::chart_secondary(), 18),
+                                    if checked {
+                                        palette::border_accent()
+                                    } else {
+                                        palette::BORDER
+                                    },
+                                    palette::chart_secondary(),
+                                    palette::TEXT_PRIMARY,
+                                ),
+                                CoachSessionStatus::NotExported => (
+                                    if checked {
+                                        palette::accent_soft(24)
+                                    } else {
+                                        palette::BG_CARD
+                                    },
+                                    if checked {
+                                        palette::border_accent()
+                                    } else {
+                                        palette::BORDER
+                                    },
+                                    if checked {
+                                        palette::accent()
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    },
+                                    palette::TEXT_PRIMARY,
+                                ),
+                            };
+
+                            // 注意：不要在整行 Frame 上后置 interact(Sense::click())，
+                            // 否则 egui 0.28 会把整行点击层压在行内按钮之上，彻底吞掉「导出完整回放」点击。
+                            let frame_out = egui::Frame::none()
+                                .fill(bg)
+                                .stroke(Stroke::new(if checked { 1.2 } else { 1.0 }, border))
+                                .rounding(Rounding::same(9.0))
+                                .inner_margin(Margin {
+                                    left: 11.0,
+                                    right: 9.0,
+                                    top: 7.0,
+                                    bottom: 7.0,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+
+                                    let mut row_body_clicked = false;
+                                    // 第 1 行：复选框 + 场景名 + 右侧状态胶囊
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            if checked {
+                                                self.selected_keys.insert(key.clone());
+                                            } else {
+                                                self.selected_keys.remove(&key);
+                                            }
+                                        }
+                                        let title_resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(truncate_str(
+                                                    &entry.scenario_name,
+                                                    24,
+                                                ))
+                                                .size(12.5)
+                                                .bold()
+                                                .color(title_color),
+                                            )
+                                            .sense(Sense::click()),
+                                        );
+                                        if title_resp.clicked() {
+                                            row_body_clicked = true;
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            render_mini_pill(
+                                                ui,
+                                                status.label_i18n(lang),
+                                                stripe_col,
+                                            );
+                                            if entry.is_incomplete {
+                                                let inc_resp = ui.label(
+                                                    RichText::new(tr(lang, "不完整", "Incomplete"))
+                                                        .size(type_scale::FOOTNOTE)
+                                                        .bold()
+                                                        .color(palette::AMBER),
+                                                );
+                                                inc_resp.on_hover_text(tr(
+                                                    lang,
+                                                    "该局逐帧记录不完整，导出给 AI 时会自动跳过以避免被判为数据损坏。",
+                                                    "Frame telemetry is incomplete; auto-skipped during AI export to avoid misdiagnosis.",
+                                                ));
+                                            }
+                                        });
+                                    });
+
+                                    // 第 2 行：类别圆点 + 客观成绩摘要（可点击切换勾选）
+                                    let metrics_label_resp = ui
+                                        .horizontal(|ui| {
+                                            let (dot_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(7.0, 14.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                dot_rect.center(),
+                                                3.0,
+                                                category_accent_color(entry.category),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "Score {:.0}  ·  Acc {:.1}%  ·  Kills {}",
+                                                        entry.official_score,
+                                                        entry.accuracy_pct,
+                                                        entry.kills_total
+                                                    ))
+                                                    .size(type_scale::CAPTION)
+                                                    .color(palette::TEXT_SECONDARY),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                        })
+                                        .inner;
+                                    #[cfg(test)]
+                                    if self.last_row_body_rect.is_none() {
+                                        self.last_row_body_rect = Some(metrics_label_resp.rect);
+                                    }
+                                    if metrics_label_resp.clicked() {
+                                        row_body_clicked = true;
+                                    }
+
+                                    // 第 3 行：左侧时间 + 右侧「导出完整回放」独立按钮
+                                    ui.horizontal(|ui| {
+                                        let date_resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&entry.date_label)
+                                                    .size(type_scale::FOOTNOTE)
+                                                    .color(palette::TEXT_MUTED),
+                                            )
+                                            .sense(Sense::click()),
+                                        );
+                                        if date_resp.clicked() {
+                                            row_body_clicked = true;
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let del_btn = egui::Button::new(
+                                                RichText::new(tr(lang, "删除", "Delete"))
+                                                    .size(type_scale::FOOTNOTE)
+                                                    .color(palette::RED),
+                                            )
+                                            .fill(palette::BG_CARD_ALT)
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                palette::RED.linear_multiply(0.55),
+                                            ))
+                                            .rounding(Rounding::same(6.0));
+                                            if ui
+                                                .add(del_btn)
+                                                .on_hover_text(tr(
+                                                    lang,
+                                                    "永久删除本局原始记录、回放侧车及已导出副本",
+                                                    "Permanently delete this session JSON, replay sidecar, and exported copy",
+                                                ))
+                                                .clicked()
+                                            {
+                                                self.pending_delete_confirm =
+                                                    Some(DeleteConfirmState {
+                                                        items: vec![DeleteConfirmItem {
+                                                            key: key.clone(),
+                                                            path: entry.path.clone(),
+                                                            scenario_name: entry
+                                                                .scenario_name
+                                                                .clone(),
+                                                            date_label: entry.date_label.clone(),
+                                                            is_incomplete: entry.is_incomplete,
+                                                        }],
+                                                    });
+                                            }
+                                            ui.add_space(4.0);
+                                            let t3_btn = egui::Button::new(
+                                                RichText::new(tr(
+                                                    lang,
+                                                    "导出完整回放",
+                                                    "Full Replay",
+                                                ))
+                                                .size(type_scale::FOOTNOTE)
+                                                .bold()
+                                                .color(palette::VIOLET),
+                                            )
+                                            .fill(palette::BG_CARD_ALT)
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                palette::VIOLET.linear_multiply(0.75),
+                                            ))
+                                            .rounding(Rounding::same(6.0));
+                                            let t3_resp = ui.add(t3_btn).on_hover_text(tr(
+                                                lang,
+                                                "导出本局完整回放（三档：全程 10Hz 连续靶面轨迹 + 125Hz 侧车），点击查看预估 Token 与导出目标确认弹窗",
+                                                "Export single-run full replay (Tier 3: 10Hz target-plane trajectory + 125Hz sidecar) with token & target confirmation",
+                                            ));
+                                            #[cfg(test)]
+                                            if self.last_full_replay_btn_rect.is_none() {
+                                                self.last_full_replay_btn_rect =
+                                                    Some(t3_resp.rect);
+                                            }
+                                            if t3_resp.clicked() {
+                                                self.pending_tier3_confirm = Some(
+                                                    estimate_session_tier_tokens(entry),
+                                                );
+                                            }
+                                        });
+                                    });
+
+                                    // 可选第 4 行：已分析摘要提示
+                                    if let Some(rec) = analyzed_rec {
+                                        let mut note_parts = Vec::new();
+                                        if !rec.analyzed_at.is_empty() {
+                                            note_parts.push(rec.analyzed_at.clone());
+                                        }
+                                        if !rec.summary.is_empty() {
+                                            note_parts.push(rec.summary.clone());
+                                        }
+                                        if !note_parts.is_empty() {
+                                            ui.label(
+                                                RichText::new(truncate_str(
+                                                    &note_parts.join(" · "),
+                                                    42,
+                                                ))
+                                                .size(type_scale::FOOTNOTE)
+                                                .color(palette::GREEN),
+                                            );
+                                        }
+                                    }
+
+                                    let _ = metrics_label_resp.on_hover_text({
+                                        let base = format!(
+                                            "{}\n{}  ·  {}",
+                                            entry.scenario_name,
+                                            entry.date_label,
+                                            entry.file_name
+                                        );
+                                        if let Some(rec) = analyzed_rec {
+                                            if !rec.summary.is_empty() {
+                                                format!("{base}\n{}: {}", tr(lang, "教练摘要", "Summary"), rec.summary)
+                                            } else {
+                                                base
+                                            }
+                                        } else {
+                                            base
+                                        }
+                                    });
+
+                                    row_body_clicked
+                                });
+
+                            // 左侧 3px 状态色条
+                            let row_rect = frame_out.response.rect;
+                            let stripe = egui::Rect::from_min_max(
+                                Pos2::new(row_rect.min.x + 1.0, row_rect.min.y + 5.0),
+                                Pos2::new(row_rect.min.x + 4.0, row_rect.max.y - 5.0),
+                            );
+                            ui.painter()
+                                .rect_filled(stripe, Rounding::same(1.5), stripe_col);
+
+                            if frame_out.inner {
+                                if self.selected_keys.contains(&key) {
+                                    self.selected_keys.remove(&key);
+                                } else {
+                                    self.selected_keys.insert(key);
+                                }
+                            }
+                            ui.add_space(5.0);
+                        }
+                    });
+            });
+
+        // ====================================================================
+        // 2. 右侧主工作区：页头、状态 KPI、今日练习清单与双通道导出工作台
+        // ====================================================================
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(palette::BG_ROOT)
+                    .inner_margin(Margin::symmetric(18.0, 14.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_source("ai_coach_main_workspace_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let avail_w = ui.available_width();
+
+                        // ---- 2.1 页头与快捷操作按钮 ----
+                        ui.horizontal_wrapped(|ui| {
                             ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
-                                        RichText::new(tr(
-                                            lang,
-                                            "AI 教练 · 对局数据导出与分析状态中心",
-                                            "AI Coach · Session Export & Analysis Hub",
-                                        ))
-                                        .size(18.0)
-                                        .bold()
-                                        .color(palette::TEXT_PRIMARY),
-                                    );
-                                    ui.add_space(6.0);
-                                    render_mini_pill(
-                                        ui,
-                                        &format!(
-                                            "{} {}",
-                                            tr(lang, "未导出", "Pending"),
-                                            count_unexported
-                                        ),
-                                        palette::TEXT_SECONDARY,
+                                        RichText::new(tr(lang, "AI 教练", "AI Coach"))
+                                            .size(20.0)
+                                            .bold()
+                                            .color(palette::TEXT_PRIMARY),
                                     );
                                     render_mini_pill(
                                         ui,
-                                        &format!(
-                                            "{} {}",
-                                            tr(lang, "已导出", "Exported"),
-                                            count_exported
-                                        ),
-                                        palette::chart_secondary(),
-                                    );
-                                    render_mini_pill(
-                                        ui,
-                                        &format!(
-                                            "{} {}",
-                                            tr(lang, "已分析", "Analyzed"),
-                                            count_analyzed
-                                        ),
-                                        palette::GREEN,
+                                        tr(lang, "导出与分析中心", "Export & Analysis Hub"),
+                                        palette::accent(),
                                     );
                                 });
+                                let coach_dir = ai_coach_dir_for_save_dir(save_dir);
                                 ui.label(
                                     RichText::new(format!(
                                         "{}: {}",
-                                        tr(lang, "AI Coach 根目录", "AI Coach Root"),
-                                        ai_coach_dir_for_save_dir(save_dir).display()
+                                        tr(lang, "工作区", "Workspace"),
+                                        truncate_str(&coach_dir.display().to_string(), 72)
                                     ))
-                                    .size(11.0)
+                                    .size(type_scale::CAPTION)
                                     .color(palette::TEXT_MUTED),
-                                );
+                                )
+                                .on_hover_text(coach_dir.display().to_string());
                             });
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(tr(lang, "× 关闭", "× Close"))
-                                                .bold()
-                                                .color(palette::TEXT_PRIMARY),
-                                        )
-                                        .fill(palette::BG_CARD_ALT)
-                                        .stroke(Stroke::NONE)
-                                        .rounding(Rounding::same(8.0))
-                                        .min_size(Vec2::new(78.0, 28.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    action = CoachOverlayAction::Close;
-                                }
-                                if ui
                                     .button(tr(lang, "设置路径", "Settings"))
                                     .clicked()
                                 {
-                                    action = CoachOverlayAction::OpenSettings;
+                                    action = CoachPageAction::OpenSettings;
+                                }
+                                if ui
+                                    .button(tr(lang, "打开目录", "Open Folder"))
+                                    .clicked()
+                                {
+                                    let coach_dir = ai_coach_dir_for_save_dir(save_dir);
+                                    if let Err(e) = open_folder_in_explorer(&coach_dir) {
+                                        self.feedback = Some((true, e));
+                                    }
                                 }
                                 if ui
                                     .button(tr(lang, "刷新状态", "Refresh"))
@@ -2768,9 +3700,163 @@ impl CoachExportModal {
                             });
                         });
 
-                        ui.add_space(6.0);
+                        ui.add_space(10.0);
 
-                        // ---- 今日 AI 教练练习清单与自动打卡进度（置顶显示）----
+                        // ---- 2.2 四格状态 KPI 总览带 ----
+                        let draw_kpi_tile = |ui: &mut egui::Ui,
+                                             title: &str,
+                                             value: usize,
+                                             color: Color32,
+                                             hint: &str| {
+                            show_card_compact(ui, |ui| {
+                                ui.label(
+                                    RichText::new(title)
+                                        .size(type_scale::CAPTION)
+                                        .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(value.to_string())
+                                        .size(20.0)
+                                        .bold()
+                                        .color(color),
+                                );
+                                ui.label(
+                                    RichText::new(hint)
+                                        .size(type_scale::FOOTNOTE)
+                                        .color(palette::TEXT_MUTED),
+                                );
+                            });
+                        };
+
+                        let pending_hint = match lang {
+                            UiLang::Zh => format!("有效对局共 {total_pool} 局"),
+                            UiLang::En => format!("of {total_pool} valid runs"),
+                        };
+                        let exported_hint =
+                            tr(lang, "等待本地 Agent 复盘", "Awaiting local review");
+                        let analyzed_hint =
+                            tr(lang, "已写入教练分析账本", "Logged in coach state");
+                        let selected_hint = if selected_len > 0 {
+                            tr(lang, "可用于右侧批量导出", "Ready for batch export")
+                        } else {
+                            tr(lang, "在左侧勾选特定对局", "Check runs on the left")
+                        };
+
+                        if avail_w >= 640.0 {
+                            ui.columns(4, |cols| {
+                                draw_kpi_tile(
+                                    &mut cols[0],
+                                    tr(lang, "待导出", "Pending"),
+                                    count_unexported,
+                                    if count_unexported > 0 {
+                                        palette::AMBER
+                                    } else {
+                                        palette::TEXT_SECONDARY
+                                    },
+                                    &pending_hint,
+                                );
+                                draw_kpi_tile(
+                                    &mut cols[1],
+                                    tr(lang, "已导出", "Exported"),
+                                    count_exported,
+                                    palette::chart_secondary(),
+                                    exported_hint,
+                                );
+                                draw_kpi_tile(
+                                    &mut cols[2],
+                                    tr(lang, "已分析", "Analyzed"),
+                                    count_analyzed,
+                                    palette::GREEN,
+                                    analyzed_hint,
+                                );
+                                draw_kpi_tile(
+                                    &mut cols[3],
+                                    tr(lang, "当前勾选", "Selected"),
+                                    selected_len,
+                                    if selected_len > 0 {
+                                        palette::accent()
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    },
+                                    selected_hint,
+                                );
+                            });
+                        } else {
+                            ui.columns(2, |cols| {
+                                draw_kpi_tile(
+                                    &mut cols[0],
+                                    tr(lang, "待导出", "Pending"),
+                                    count_unexported,
+                                    if count_unexported > 0 {
+                                        palette::AMBER
+                                    } else {
+                                        palette::TEXT_SECONDARY
+                                    },
+                                    &pending_hint,
+                                );
+                                draw_kpi_tile(
+                                    &mut cols[1],
+                                    tr(lang, "已导出", "Exported"),
+                                    count_exported,
+                                    palette::chart_secondary(),
+                                    exported_hint,
+                                );
+                            });
+                            ui.add_space(8.0);
+                            ui.columns(2, |cols| {
+                                draw_kpi_tile(
+                                    &mut cols[0],
+                                    tr(lang, "已分析", "Analyzed"),
+                                    count_analyzed,
+                                    palette::GREEN,
+                                    analyzed_hint,
+                                );
+                                draw_kpi_tile(
+                                    &mut cols[1],
+                                    tr(lang, "当前勾选", "Selected"),
+                                    selected_len,
+                                    if selected_len > 0 {
+                                        palette::accent()
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    },
+                                    selected_hint,
+                                );
+                            });
+                        }
+
+                        ui.add_space(10.0);
+
+                        // ---- 2.3 操作反馈横幅（可一键关闭） ----
+                        let mut clear_feedback = false;
+                        if let Some((is_err, ref msg)) = self.feedback {
+                            let tint = if is_err { palette::RED } else { palette::GREEN };
+                            show_tinted_notice(ui, tint, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(msg)
+                                                .size(type_scale::BODY)
+                                                .bold()
+                                                .color(tint),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            clear_feedback = true;
+                                        }
+                                    });
+                                });
+                            });
+                            ui.add_space(10.0);
+                        }
+                        if clear_feedback {
+                            self.feedback = None;
+                        }
+
+                        // ---- 2.4 今日 AI 教练练习清单与自动打卡进度 ----
                         if let Some(rx) = self
                             .coach_state
                             .active_prescription
@@ -2780,11 +3866,10 @@ impl CoachExportModal {
                             if let Some(open_path) =
                                 render_active_prescription_card(ui, rx, sessions, lang)
                             {
-                                action = CoachOverlayAction::OpenSession(open_path);
+                                action = CoachPageAction::OpenSession(open_path);
                             }
-                            ui.add_space(6.0);
                         } else {
-                            show_inset(ui, |ui| {
+                            show_card(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(tr(
@@ -2792,7 +3877,7 @@ impl CoachExportModal {
                                             "📋 AI 教练今日练习清单",
                                             "📋 AI Coach Daily Playlist",
                                         ))
-                                        .size(12.5)
+                                        .size(type_scale::SECTION_TITLE)
                                         .bold()
                                         .color(palette::TEXT_PRIMARY),
                                     );
@@ -2801,40 +3886,31 @@ impl CoachExportModal {
                                         tr(lang, "尚未生成", "Not set"),
                                         palette::TEXT_MUTED,
                                     );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(tr(
-                                                lang,
-                                                "让 AI 教练完成复盘并生成 KovaaK's 练习清单后，这里会自动同步练习项目与完成进度。",
-                                                "Once your AI Coach generates a KovaaK's playlist after review, exercises and progress will sync here automatically.",
-                                            ))
-                                            .size(11.0)
-                                            .color(palette::TEXT_SECONDARY),
-                                        )
-                                        .wrap(),
-                                    );
                                 });
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(tr(
+                                            lang,
+                                            "让 AI 教练完成复盘并生成 KovaaK's 练习清单后，这里会自动同步练习项目与完成进度。",
+                                            "Once your AI Coach generates a KovaaK's playlist after review, exercises and progress will sync here automatically.",
+                                        ))
+                                        .size(type_scale::CAPTION)
+                                        .color(palette::TEXT_SECONDARY),
+                                    )
+                                    .wrap(),
+                                );
                             });
-                            ui.add_space(6.0);
                         }
 
-                        // ---- 全局共享：回放与 Token 档位控制条（本地 Agent 主力 + 网页端 AI 共用） ----
+                        ui.add_space(10.0);
+
+                        // ---- 2.5 全局共享：回放与 Token 档位控制条 ----
                         self.render_shared_tier_bar(ui, lang);
-                        ui.add_space(6.0);
+                        ui.add_space(10.0);
 
-                        // ---- 双分区：左侧「给本地 Agent」 vs 右侧「使用网页端 AI」 ----
-                        let unexported_targets = collect_unexported_and_unanalyzed(
-                            sessions,
-                            &self.coach_state,
-                            self.exclude_synthetic_empty,
-                        );
-                        let selected_entries: Vec<&SessionSummaryEntry> = sessions
-                            .iter()
-                            .filter(|e| self.selected_keys.contains(&canonical_session_key(e)))
-                            .collect();
-                        let selected_len = selected_entries.len();
-
-                        if modal_w >= 860.0 {
+                        // ---- 2.6 双通道导出工作台：「给本地 Agent」 vs 「使用网页端 AI」 ----
+                        if avail_w >= 680.0 {
                             ui.columns(2, |cols| {
                                 self.render_local_agent_zone(
                                     &mut cols[0],
@@ -2859,7 +3935,7 @@ impl CoachExportModal {
                                 &unexported_targets,
                                 &selected_entries,
                             );
-                            ui.add_space(6.0);
+                            ui.add_space(10.0);
                             self.render_web_ai_zone(
                                 ui,
                                 lang,
@@ -2869,453 +3945,122 @@ impl CoachExportModal {
                             );
                         }
 
-                        ui.add_space(6.0);
+                        ui.add_space(10.0);
 
-                        // ---- 紧凑图例与全局过滤开关 ----
-                        ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(
-                                &mut self.exclude_synthetic_empty,
-                                tr(
-                                    lang,
-                                    "排除 0 发空局与合成数据",
-                                    "Exclude 0-shot & synthetic",
-                                ),
-                            );
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(tr(lang, "状态颜色：", "Legend:"))
-                                    .size(11.0)
-                                    .color(palette::TEXT_SECONDARY),
-                            );
-                            render_mini_pill(
-                                ui,
-                                tr(lang, "未导出（深灰）", "Pending (Gray)"),
-                                palette::TEXT_SECONDARY,
-                            );
-                            render_mini_pill(
-                                ui,
-                                tr(lang, "已导出（青蓝）", "Exported (Sky)"),
-                                palette::chart_secondary(),
-                            );
-                            render_mini_pill(
-                                ui,
-                                tr(lang, "已分析（翠绿）", "Analyzed (Green)"),
-                                palette::GREEN,
-                            );
-                        });
-
-                        ui.add_space(6.0);
-
-                        // ---- 筛选与快速勾选栏 ----
-                        let available_dates = collect_available_dates(sessions);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(tr(lang, "搜索:", "Search:"))
-                                    .size(11.5)
-                                    .color(palette::TEXT_SECONDARY),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.search_query)
-                                    .hint_text(tr(
-                                        lang,
-                                        "场景名 / 日期 / 文件名...",
-                                        "Scenario / date / file...",
-                                    ))
-                                    .desired_width(170.0),
-                            );
-
-                            let mut status_opt: usize = match self.status_filter {
-                                None => 0,
-                                Some(CoachSessionStatus::NotExported) => 1,
-                                Some(CoachSessionStatus::Exported) => 2,
-                                Some(CoachSessionStatus::Analyzed) => 3,
-                            };
-                            if render_segmented_pill_bar(
-                                ui,
-                                &mut status_opt,
-                                &[
-                                    (0, tr(lang, "全部状态", "All")),
-                                    (1, tr(lang, "未导出", "Pending")),
-                                    (2, tr(lang, "已导出", "Exported")),
-                                    (3, tr(lang, "已分析", "Analyzed")),
-                                ],
-                            ) {
-                                self.status_filter = match status_opt {
-                                    1 => Some(CoachSessionStatus::NotExported),
-                                    2 => Some(CoachSessionStatus::Exported),
-                                    3 => Some(CoachSessionStatus::Analyzed),
-                                    _ => None,
-                                };
-                            }
-
-                            egui::ComboBox::from_id_source("coach_modal_date_filter")
-                                .selected_text(match self.date_filter.as_deref() {
-                                    Some(d) => d.to_string(),
-                                    None => tr(lang, "全部日期", "All Dates").to_string(),
-                                })
-                                .width(115.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.date_filter,
-                                        None,
-                                        tr(lang, "全部日期", "All Dates"),
+                        // ---- 2.7 底部语境卡片：已选预览队列 OR 工作流与状态图例 ----
+                        if selected_len > 0 {
+                            show_card(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(match lang {
+                                            UiLang::Zh => {
+                                                format!("已勾选待导出对局（{selected_len} 局）")
+                                            }
+                                            UiLang::En => {
+                                                format!("Selected for Export ({selected_len})")
+                                            }
+                                        })
+                                        .size(type_scale::SECTION_TITLE)
+                                        .bold()
+                                        .color(palette::TEXT_PRIMARY),
                                     );
-                                    for (day, cnt) in &available_dates {
-                                        ui.selectable_value(
-                                            &mut self.date_filter,
-                                            Some(day.clone()),
-                                            format!("{} ({})", day, cnt),
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .small_button(tr(lang, "清空勾选", "Clear Selection"))
+                                            .clicked()
+                                        {
+                                            self.selected_keys.clear();
+                                        }
+                                    });
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for entry in selected_entries.iter().take(8) {
+                                        let chip_txt = format!(
+                                            "{} · {} · {:.0}",
+                                            truncate_str(&entry.scenario_name, 20),
+                                            entry.date_label,
+                                            entry.official_score
                                         );
+                                        render_mini_pill(ui, &chip_txt, palette::accent());
+                                    }
+                                    if selected_len > 8 {
+                                        let rest = selected_len - 8;
+                                        let more_txt = match lang {
+                                            UiLang::Zh => format!("+ 其余 {rest} 局"),
+                                            UiLang::En => format!("+ {rest} more"),
+                                        };
+                                        render_mini_pill(ui, &more_txt, palette::TEXT_SECONDARY);
                                     }
                                 });
-
-                            egui::ComboBox::from_id_source("coach_modal_cat_filter")
-                                .selected_text(match self.category_filter {
-                                    Some(c) => c.label_i18n(lang),
-                                    None => tr(lang, "全部类型", "All Types"),
-                                })
-                                .width(92.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.category_filter,
-                                        None,
-                                        tr(lang, "全部类型", "All Types"),
+                            });
+                        } else {
+                            show_card(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "工作流与状态图例",
+                                            "Workflow & Status Legend",
+                                        ))
+                                        .size(type_scale::SECTION_TITLE)
+                                        .bold()
+                                        .color(palette::TEXT_PRIMARY),
                                     );
-                                    for c in ScenarioCategory::ALL {
-                                        ui.selectable_value(
-                                            &mut self.category_filter,
-                                            Some(c),
-                                            c.label_i18n(lang),
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        render_mini_pill(
+                                            ui,
+                                            tr(lang, "已分析（翠绿）", "Analyzed (Green)"),
+                                            palette::GREEN,
                                         );
-                                    }
-                                });
-                        });
-
-                        ui.add_space(4.0);
-
-                        let query_lower = self.search_query.trim().to_lowercase();
-                        let filtered_entries: Vec<&SessionSummaryEntry> = sessions
-                            .iter()
-                            .filter(|e| {
-                                if self.exclude_synthetic_empty
-                                    && (e.is_synthetic || e.is_empty_run)
-                                {
-                                    return false;
-                                }
-                                if !matches_session_filters(
-                                    e,
-                                    &query_lower,
-                                    self.date_filter.as_deref(),
-                                    self.category_filter,
-                                ) {
-                                    return false;
-                                }
-                                if let Some(target_st) = self.status_filter {
-                                    if resolve_session_status(&self.coach_state, e) != target_st {
-                                        return false;
-                                    }
-                                }
-                                true
-                            })
-                            .collect();
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(match lang {
-                                    UiLang::Zh => format!(
-                                        "当前匹配 {} 局  •  已勾选 {} 局",
-                                        filtered_entries.len(),
-                                        selected_len
-                                    ),
-                                    UiLang::En => format!(
-                                        "Showing {} runs  •  {} selected",
-                                        filtered_entries.len(),
-                                        selected_len
-                                    ),
-                                })
-                                .size(11.0)
-                                .color(palette::TEXT_SECONDARY),
-                            );
-                            if ui
-                                .small_button(tr(lang, "全选当前列表", "Select All Visible"))
-                                .clicked()
-                            {
-                                for e in &filtered_entries {
-                                    self.selected_keys.insert(canonical_session_key(e));
-                                }
-                            }
-                            if ui
-                                .small_button(tr(lang, "仅勾选未导出", "Select Unexported"))
-                                .clicked()
-                            {
-                                for e in &filtered_entries {
-                                    if resolve_session_status(&self.coach_state, e)
-                                        == CoachSessionStatus::NotExported
-                                    {
-                                        self.selected_keys.insert(canonical_session_key(e));
-                                    }
-                                }
-                            }
-                            if ui
-                                .small_button(tr(lang, "清空勾选", "Clear Selection"))
-                                .clicked()
-                            {
-                                self.selected_keys.clear();
-                            }
-                        });
-
-                        ui.add_space(6.0);
-
-                        // ---- 可滚动的对局选择列表（清晰区分 未导出 / 已导出 / 已分析 颜色） ----
-                        let footer_reserve = if self.feedback.is_some() { 34.0 } else { 8.0 };
-                        let scroll_h = (ui.available_height() - footer_reserve).max(160.0);
-
-                        egui::ScrollArea::vertical()
-                            .id_source("coach_export_sessions_scroll")
-                            .max_height(scroll_h)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if filtered_entries.is_empty() {
-                                    ui.add_space(28.0);
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(
-                                            RichText::new(tr(
-                                                lang,
-                                                "当前筛选条件下没有对局数据。",
-                                                "No sessions match the current filters.",
-                                            ))
-                                            .size(13.0)
-                                            .color(palette::TEXT_MUTED),
+                                        render_mini_pill(
+                                            ui,
+                                            tr(lang, "已导出（青蓝）", "Exported (Sky)"),
+                                            palette::chart_secondary(),
+                                        );
+                                        render_mini_pill(
+                                            ui,
+                                            tr(lang, "未导出（深灰）", "Pending (Gray)"),
+                                            palette::TEXT_MUTED,
                                         );
                                     });
-                                    return;
-                                }
-
-                                for entry in &filtered_entries {
-                                    let key = canonical_session_key(entry);
-                                    let status = resolve_session_status(&self.coach_state, entry);
-                                    let analyzed_rec =
-                                        lookup_analyzed_record(&self.coach_state, entry);
-                                    let mut checked = self.selected_keys.contains(&key);
-
-                                    let (bg, border, title_color) = match status {
-                                        CoachSessionStatus::Analyzed => (
-                                            palette::GREEN.linear_multiply(0.05),
-                                            palette::GREEN.linear_multiply(0.55),
-                                            palette::TEXT_PRIMARY,
-                                        ),
-                                        CoachSessionStatus::Exported => (
-                                            palette::chart_secondary().linear_multiply(0.08),
-                                            palette::chart_secondary().linear_multiply(0.75),
-                                            palette::chart_secondary(),
-                                        ),
-                                        CoachSessionStatus::NotExported => (
-                                            palette::BG_CARD,
-                                            if checked {
-                                                palette::accent()
-                                            } else {
-                                                palette::BORDER
-                                            },
-                                            palette::TEXT_PRIMARY,
-                                        ),
-                                    };
-
-                                    // 注意：不要在整行 Frame 上后置 interact(Sense::click())，
-                                    // 否则 egui 0.28 会把整行点击层压在右侧按钮之上，彻底吞掉按钮点击与悬停。
-                                    let toggle_row = egui::Frame::none()
-                                        .fill(bg)
-                                        .stroke(Stroke::new(
-                                            if checked || status != CoachSessionStatus::NotExported
-                                            {
-                                                1.3
-                                            } else {
-                                                1.0
-                                            },
-                                            border,
+                                });
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(tr(
+                                            lang,
+                                            "① 在左侧筛选或勾选要复盘的对局（单局需全程 10Hz 轨迹时点行内「导出完整回放」） → ② 选择档位并一键导出给本地 Agent 或网页端 AI → ③ 复盘后点「刷新状态」同步翠绿「已分析」与今日练习清单。",
+                                            "1) Filter or check runs on the left (use per-row Full Replay for 10Hz trajectories) → 2) Pick a tier and export for Local Agent or Web AI → 3) Click Refresh after review to sync Analyzed status and Daily Playlist.",
                                         ))
-                                        .rounding(Rounding::same(9.0))
-                                        .inner_margin(Margin::symmetric(10.0, 7.0))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.horizontal(|ui| {
-                                                if ui.checkbox(&mut checked, "").changed() {
-                                                    if checked {
-                                                        self.selected_keys.insert(key.clone());
-                                                    } else {
-                                                        self.selected_keys.remove(&key);
-                                                    }
-                                                }
-
-                                                let info_resp = ui
-                                                    .vertical(|ui| {
-                                                        ui.horizontal_wrapped(|ui| {
-                                                            ui.label(
-                                                                RichText::new(truncate_str(
-                                                                    &entry.scenario_name,
-                                                                    38,
-                                                                ))
-                                                                .size(13.0)
-                                                                .bold()
-                                                                .color(title_color),
-                                                            );
-                                                            render_mini_pill(
-                                                                ui,
-                                                                entry.category.label_i18n(lang),
-                                                                palette::TEXT_SECONDARY,
-                                                            );
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "{}  •  Score {:.1}  •  Acc {:.1}%  •  Kills {}",
-                                                                    entry.date_label,
-                                                                    entry.official_score,
-                                                                    entry.accuracy_pct,
-                                                                    entry.kills_total
-                                                                ))
-                                                                .size(11.0)
-                                                                .color(palette::TEXT_SECONDARY),
-                                                            );
-                                                        });
-
-                                                        if let Some(rec) = analyzed_rec {
-                                                            let mut note_parts = Vec::new();
-                                                            if !rec.analyzed_at.is_empty() {
-                                                                note_parts.push(format!(
-                                                                    "{}: {}",
-                                                                    tr(lang, "分析时间", "Analyzed"),
-                                                                    rec.analyzed_at
-                                                                ));
-                                                            }
-                                                            if !rec.summary.is_empty() {
-                                                                note_parts.push(rec.summary.clone());
-                                                            }
-                                                            if !note_parts.is_empty() {
-                                                                ui.label(
-                                                                    RichText::new(
-                                                                        note_parts.join("  |  "),
-                                                                    )
-                                                                    .size(10.5)
-                                                                    .color(palette::TEXT_PRIMARY),
-                                                                );
-                                                            }
-                                                        }
-                                                    })
-                                                    .response
-                                                    .interact(Sense::click());
-
-                                                let mut row_blank_clicked = info_resp.clicked();
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        let badge_col = match status {
-                                                            CoachSessionStatus::Analyzed => {
-                                                                palette::GREEN
-                                                            }
-                                                            CoachSessionStatus::Exported => {
-                                                                palette::chart_secondary()
-                                                            }
-                                                            CoachSessionStatus::NotExported => {
-                                                                palette::TEXT_MUTED
-                                                            }
-                                                        };
-                                                        render_mini_pill(
-                                                            ui,
-                                                            status.label_i18n(lang),
-                                                            badge_col,
-                                                        );
-
-                                                        let t3_btn = egui::Button::new(
-                                                            RichText::new(tr(
-                                                                lang,
-                                                                "导出完整回放",
-                                                                "Export Full Replay",
-                                                            ))
-                                                            .size(10.5)
-                                                            .bold()
-                                                            .color(palette::VIOLET),
-                                                        )
-                                                        .fill(palette::BG_CARD_ALT)
-                                                        .stroke(Stroke::new(
-                                                            1.0,
-                                                            palette::VIOLET.linear_multiply(0.75),
-                                                        ))
-                                                        .rounding(Rounding::same(6.0));
-                                                        let t3_resp = ui.add(t3_btn).on_hover_text(
-                                                            tr(
-                                                                lang,
-                                                                "导出本局完整回放（三档：全程 10Hz 连续靶面轨迹 + 125Hz 侧车），点击查看预估 Token 与导出目标确认弹窗",
-                                                                "Export single-run full replay (Tier 3: 10Hz target-plane trajectory + 125Hz sidecar) with token & target confirmation",
-                                                            ),
-                                                        );
-                                                        #[cfg(test)]
-                                                        if self.last_full_replay_btn_rect.is_none()
-                                                        {
-                                                            self.last_full_replay_btn_rect =
-                                                                Some(t3_resp.rect);
-                                                        }
-                                                        if t3_resp.clicked() {
-                                                            self.pending_tier3_confirm = Some(
-                                                                estimate_session_tier_tokens(entry),
-                                                            );
-                                                        }
-
-                                                        ui.label(
-                                                            RichText::new(truncate_str(
-                                                                &entry.file_name,
-                                                                24,
-                                                            ))
-                                                            .size(10.0)
-                                                            .color(palette::TEXT_MUTED),
-                                                        );
-
-                                                        let spacer_w = ui.available_width().max(0.0);
-                                                        if spacer_w > 4.0
-                                                            && ui
-                                                                .allocate_response(
-                                                                    Vec2::new(spacer_w, 24.0),
-                                                                    Sense::click(),
-                                                                )
-                                                                .clicked()
-                                                        {
-                                                            row_blank_clicked = true;
-                                                        }
-                                                    },
-                                                );
-                                                row_blank_clicked
-                                            })
-                                            .inner
-                                        })
-                                        .inner;
-
-                                    if toggle_row {
-                                        if self.selected_keys.contains(&key) {
-                                            self.selected_keys.remove(&key);
-                                        } else {
-                                            self.selected_keys.insert(key);
-                                        }
-                                    }
-                                    ui.add_space(5.0);
-                                }
+                                        .size(type_scale::CAPTION)
+                                        .color(palette::TEXT_SECONDARY),
+                                    )
+                                    .wrap(),
+                                );
                             });
-
-                        if let Some((is_err, ref msg)) = self.feedback {
-                            ui.add_space(6.0);
-                            let col = if is_err { palette::RED } else { palette::GREEN };
-                            ui.label(RichText::new(msg).size(11.5).bold().color(col));
                         }
+
+                        ui.add_space(8.0);
                     });
-                paint_specular_top(ui, overlay_resp.response.rect);
             });
 
-        // 3. 若用户点击了某分区的「? 使用说明」或某局的「导出完整回放」，在最顶层渲染二级弹窗
+        // ====================================================================
+        // 3. 二级说明弹窗与单局三档确认弹窗（置于 Order::Tooltip 最顶层）
+        // ====================================================================
         if let Some(topic) = self.active_help_topic {
             self.render_help_modal(ctx, lang, save_dir, topic);
         }
         if self.pending_tier3_confirm.is_some() {
             self.render_tier3_confirm_modal(ctx, lang, save_dir, sessions);
         }
+        if self.pending_delete_confirm.is_some() {
+            if self.render_delete_confirm_modal(ctx, lang, save_dir, sessions) {
+                action = CoachPageAction::SessionsDeleted;
+            }
+        }
 
-        // 返回导航动作（关闭 / 跳设置）时同步复位二级说明弹窗状态，避免下次打开残留
-        if action != CoachOverlayAction::None {
+        if action != CoachPageAction::None {
             self.reset_transient_ui();
         }
 
@@ -3324,127 +4069,124 @@ impl CoachExportModal {
 
     /// 渲染全局共享「回放与 Token 档位」整宽控制条（本地 Agent 主力与网页端共用，避免挤在窄卡片内折行）
     fn render_shared_tier_bar(&mut self, ui: &mut egui::Ui, lang: UiLang) {
-        egui::Frame::none()
-            .fill(palette::BG_CARD)
-            .stroke(Stroke::new(1.0, palette::BORDER))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::symmetric(12.0, 7.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(tr(lang, "回放与 Token 档位", "Replay & Token Tier"))
-                            .size(13.0)
-                            .bold()
-                            .color(palette::TEXT_PRIMARY),
-                    );
-                    render_mini_pill(
-                        ui,
-                        tr(lang, "本地 Agent 主力 · 网页端共用", "Local Agent Primary · Shared"),
-                        palette::accent(),
-                    );
-                    ui.add_space(6.0);
+        show_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, "回放与 Token 档位", "Replay & Token Tier"))
+                        .size(type_scale::SECTION_TITLE)
+                        .bold()
+                        .color(palette::TEXT_PRIMARY),
+                );
+                render_mini_pill(
+                    ui,
+                    tr(lang, "本地 Agent 主力 · 网页端共用", "Local Agent Primary · Shared"),
+                    palette::accent(),
+                );
+                ui.add_space(4.0);
 
-                    // 批量档位胶囊由 `BATCH_TIERS` 驱动，统一采用 Apple 140ms 分段滑块动画并挂载独立悬停说明
-                    let tier_bar_id = ui.auto_id_with("coach_tier_bar");
-                    egui::Frame::none()
-                        .fill(palette::BG_ROOT)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(11.0))
-                        .inner_margin(Margin::symmetric(3.0, 3.0))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
-                                for (idx, &tier) in AiReplayDetailTier::BATCH_TIERS.iter().enumerate() {
-                                    let active = self.batch_replay_tier == tier;
-                                    let t = ui
-                                        .ctx()
-                                        .animate_bool_with_time(tier_bar_id.with(idx), active, 0.14);
-                                    let fill = lerp_color(
-                                        Color32::TRANSPARENT,
-                                        palette::BG_RAISED,
-                                        t,
+                // 批量档位胶囊由 `BATCH_TIERS` 驱动，统一采用 Apple 140ms 分段滑块动画并挂载独立悬停说明
+                let tier_bar_id = ui.auto_id_with("coach_tier_bar");
+                egui::Frame::none()
+                    .fill(palette::BG_ROOT)
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(11.0))
+                    .inner_margin(Margin::symmetric(3.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                            for (idx, &tier) in AiReplayDetailTier::BATCH_TIERS.iter().enumerate() {
+                                let active = self.batch_replay_tier == tier;
+                                let t = ui
+                                    .ctx()
+                                    .animate_bool_with_time(tier_bar_id.with(idx), active, 0.14);
+                                let fill = lerp_color(
+                                    Color32::TRANSPARENT,
+                                    palette::BG_RAISED,
+                                    t,
+                                );
+                                let text_col =
+                                    lerp_color(palette::TEXT_SECONDARY, palette::TEXT_PRIMARY, t);
+                                let label = match tier {
+                                    AiReplayDetailTier::Tier1Summary => tr(
+                                        lang,
+                                        "一档·省流（约 1,000 Token/局）",
+                                        "L1 Summary (~1,000 Tokens/run)",
+                                    ),
+                                    _ => tr(
+                                        lang,
+                                        "二档·关键回放（约 4,500 Token/局 · 推荐）",
+                                        "L2 Key Replay (~4,500 Tokens/run · Recommended)",
+                                    ),
+                                };
+                                let pill_rounding = Rounding::same(12.0);
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .size(type_scale::CAPTION)
+                                        .bold()
+                                        .color(text_col),
+                                )
+                                .fill(fill)
+                                .stroke(Stroke::NONE)
+                                .rounding(pill_rounding)
+                                .min_size(Vec2::new(0.0, 24.0));
+                                let resp = ui.add(btn);
+                                if resp.hovered() && !active {
+                                    ui.painter().rect_filled(
+                                        resp.rect,
+                                        pill_rounding,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
                                     );
-                                    let text_col =
-                                        lerp_color(palette::TEXT_SECONDARY, palette::TEXT_PRIMARY, t);
-                                    let label = match tier {
-                                        AiReplayDetailTier::Tier1Summary => tr(
-                                            lang,
-                                            "一档·省流（约 1,000 Token/局）",
-                                            "L1 Summary (~1,000 Tokens/run)",
-                                        ),
-                                        _ => tr(
-                                            lang,
-                                            "二档·关键回放（约 4,500 Token/局 · 推荐）",
-                                            "L2 Key Replay (~4,500 Tokens/run · Recommended)",
-                                        ),
-                                    };
-                                    let pill_rounding = Rounding::same(12.0);
-                                    let btn = egui::Button::new(
-                                        RichText::new(label).size(11.5).bold().color(text_col),
-                                    )
-                                    .fill(fill)
-                                    .stroke(Stroke::NONE)
-                                    .rounding(pill_rounding)
-                                    .min_size(Vec2::new(0.0, 24.0));
-                                    let resp = ui.add(btn);
-                                    if resp.hovered() && !active {
-                                        ui.painter().rect_filled(
-                                            resp.rect,
-                                            pill_rounding,
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-                                        );
-                                    }
-                                    if t > 0.05 && resp.rect.width() > 20.0 {
-                                        ui.painter().line_segment(
-                                            [
-                                                Pos2::new(resp.rect.min.x + 8.0, resp.rect.min.y + 1.0),
-                                                Pos2::new(resp.rect.max.x - 8.0, resp.rect.min.y + 1.0),
-                                            ],
-                                            Stroke::new(1.0, palette::SPECULAR_TOP.linear_multiply(t)),
-                                        );
-                                    }
-                                    if resp
-                                        .on_hover_text(tier.hover_detail_i18n(lang))
-                                        .clicked()
-                                        && !active
-                                    {
-                                        self.batch_replay_tier = tier;
-                                    }
                                 }
-                            });
+                                if t > 0.05 && resp.rect.width() > 20.0 {
+                                    ui.painter().line_segment(
+                                        [
+                                            Pos2::new(resp.rect.min.x + 8.0, resp.rect.min.y + 1.0),
+                                            Pos2::new(resp.rect.max.x - 8.0, resp.rect.min.y + 1.0),
+                                        ],
+                                        Stroke::new(1.0, palette::SPECULAR_TOP.linear_multiply(t)),
+                                    );
+                                }
+                                if resp
+                                    .on_hover_text(tier.hover_detail_i18n(lang))
+                                    .clicked()
+                                    && !active
+                                {
+                                    self.batch_replay_tier = tier;
+                                }
+                            }
                         });
-                    ui.label(
-                        RichText::new(tr(
-                            lang,
-                            "（悬停档位查看发送内容）",
-                            "(Hover tier to preview payload)",
-                        ))
-                        .size(10.5)
-                        .color(palette::TEXT_MUTED),
-                    );
-                });
-                ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "{} | {}",
-                            self.batch_replay_tier.hint_i18n(lang),
-                            tr(
-                                lang,
-                                "仅瘦身导出副本，原始 output/sessions/ 完整保留",
-                                "Compacts exported copies only; raw output/sessions/ stays intact",
-                            )
-                        ))
-                        .size(10.5)
-                        .color(palette::TEXT_MUTED),
-                    )
-                    .wrap(),
+                    });
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "（悬停档位预览发送内容）",
+                        "(Hover tier to preview payload)",
+                    ))
+                    .size(type_scale::FOOTNOTE)
+                    .color(palette::TEXT_MUTED),
                 );
             });
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{}  |  {}",
+                        self.batch_replay_tier.hint_i18n(lang),
+                        tr(
+                            lang,
+                            "仅瘦身导出副本，原始 output/sessions/ 完整保留",
+                            "Compacts exported copies only; raw output/sessions/ stays intact",
+                        )
+                    ))
+                    .size(type_scale::CAPTION)
+                    .color(palette::TEXT_MUTED),
+                )
+                .wrap(),
+            );
+        });
     }
 
-    /// 渲染左分区：「给本地 Agent」专属操作卡片（按顶栏档位导出至 `AI Coach/exported_sessions/` + 状态同步 + 说明）
+    /// 渲染左分区：「给本地 Agent」专属操作卡片（按档位导出至 `AI Coach/exported_sessions/` + 状态同步 + 说明）
     fn render_local_agent_zone(
         &mut self,
         ui: &mut egui::Ui,
@@ -3459,230 +4201,251 @@ impl CoachExportModal {
         let unexp_tokens = estimate_batch_export_tokens(unexported_targets, tier, None);
         let sel_tokens = estimate_batch_export_tokens(selected_entries, tier, None);
         let tier_badge = match (lang, tier) {
-            (UiLang::Zh, AiReplayDetailTier::Tier1Summary) => "当前：一档·省流",
-            (UiLang::Zh, _) => "当前：二档·关键回放（推荐）",
-            (UiLang::En, AiReplayDetailTier::Tier1Summary) => "Tier: L1 Summary",
-            (UiLang::En, _) => "Tier: L2 Key Replay (Rec.)",
+            (UiLang::Zh, AiReplayDetailTier::Tier1Summary) => "一档·省流",
+            (UiLang::Zh, _) => "二档·关键回放",
+            (UiLang::En, AiReplayDetailTier::Tier1Summary) => "L1 Summary",
+            (UiLang::En, _) => "L2 Key Replay",
         };
 
-        egui::Frame::none()
-            .fill(palette::BG_CARD)
-            .stroke(Stroke::new(1.0, palette::BORDER))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::symmetric(12.0, 10.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(tr(lang, "给本地 Agent", "For Local Agent"))
-                            .size(13.5)
-                            .bold()
-                            .color(palette::accent()),
-                    );
-                    render_mini_pill(
-                        ui,
-                        tr(lang, "JSON · 状态同步", "JSON · State Sync"),
-                        palette::accent(),
-                    );
-                    render_mini_pill(ui, tier_badge, palette::chart_secondary());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let help_btn = egui::Button::new(
-                            RichText::new(tr(lang, "? 使用说明", "? Guide"))
-                                .size(11.0)
-                                .color(palette::TEXT_PRIMARY),
-                        )
-                        .fill(palette::BG_CARD_ALT)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(6.0));
-                        if ui.add(help_btn).clicked() {
-                            self.active_help_topic = Some(CoachHelpTopic::LocalAgent);
-                        }
-                    });
-                });
-
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(tr(
-                            lang,
-                            "按上方档位瘦身写入 AI Coach/exported_sessions/ 并同步 manifest 与「已分析」账本，为按量计费 Agent 节省 73%~94% Token。",
-                            "Exports tier-compacted JSONs to AI Coach/exported_sessions/ with manifest & Analyzed state sync, saving 73%-94% Agent tokens.",
-                        ))
-                        .size(11.0)
-                        .color(palette::TEXT_MUTED),
-                    )
-                    .wrap(),
+        show_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, "给本地 Agent", "For Local Agent"))
+                        .size(type_scale::SECTION_TITLE)
+                        .bold()
+                        .color(palette::accent()),
                 );
-                ui.add_space(6.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    let one_click_label = match lang {
-                        UiLang::Zh => format!("一键导出未导出且未分析 ({} 局)", unexported_len),
-                        UiLang::En => format!("Export All Unexported ({})", unexported_len),
-                    };
-                    let one_click_btn = egui::Button::new(
-                        RichText::new(one_click_label)
-                            .size(12.0)
-                            .bold()
-                            .color(palette::TEXT_DARK),
-                    )
-                    .fill(if unexported_len > 0 {
-                        palette::accent()
-                    } else {
-                        palette::TEXT_MUTED
-                    })
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(8.0))
-                    .min_size(Vec2::new(0.0, 29.0));
-
-                    let one_click_hover = match lang {
-                        UiLang::Zh => format!(
-                            "导出 {} 局给本地 Agent，交给 AI 分析预计约 {} Token（当前：{}）",
-                            unexported_len,
-                            format_token_count(unexp_tokens),
-                            tier.label_i18n(lang)
-                        ),
-                        UiLang::En => format!(
-                            "Exports {} runs to Local Agent (~{} Tokens for AI analysis, {})",
-                            unexported_len,
-                            format_token_count(unexp_tokens),
-                            tier.short_tag()
-                        ),
-                    };
-                    if ui
-                        .add_enabled(unexported_len > 0, one_click_btn)
-                        .on_hover_text(one_click_hover)
-                        .clicked()
-                    {
-                        match export_sessions_to_ai_coach_with_tier(
-                            save_dir,
-                            unexported_targets,
-                            tier,
-                            lang,
-                        ) {
-                            Ok(res) => {
-                                self.reload_state(save_dir);
-                                self.selected_keys.clear();
-                                self.feedback = Some((
-                                    false,
-                                    match lang {
-                                        UiLang::Zh => format!(
-                                            "【本地 Agent · {}】一键导出完成：{} 局 -> {}",
-                                            tier.short_tag(),
-                                            res.exported_count,
-                                            res.target_dir.display()
-                                        ),
-                                        UiLang::En => format!(
-                                            "[Local Agent · {}] Exported {} unexported sessions -> {}",
-                                            tier.short_tag(),
-                                            res.exported_count,
-                                            res.target_dir.display()
-                                        ),
-                                    },
-                                ));
-                            }
-                            Err(err) => {
-                                self.feedback = Some((true, err));
-                            }
-                        }
-                    }
-
-                    let sel_label = match lang {
-                        UiLang::Zh => format!("导出已勾选 ({} 局)", selected_len),
-                        UiLang::En => format!("Export Selected ({})", selected_len),
-                    };
-                    let sel_btn = egui::Button::new(
-                        RichText::new(sel_label)
-                            .size(11.5)
-                            .bold()
+                render_mini_pill(
+                    ui,
+                    &format!("JSON · {}", tier_badge),
+                    palette::accent(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let help_btn = egui::Button::new(
+                        RichText::new(tr(lang, "? 使用说明", "? Guide"))
+                            .size(type_scale::CAPTION)
                             .color(palette::TEXT_PRIMARY),
                     )
                     .fill(palette::BG_CARD_ALT)
-                    .stroke(Stroke::new(1.0, palette::chart_secondary()))
-                    .rounding(Rounding::same(8.0))
-                    .min_size(Vec2::new(0.0, 29.0));
-
-                    let sel_hover = match lang {
-                        UiLang::Zh => format!(
-                            "导出已勾选的 {} 局给本地 Agent，交给 AI 分析预计约 {} Token（当前：{}）",
-                            selected_len,
-                            format_token_count(sel_tokens),
-                            tier.label_i18n(lang)
-                        ),
-                        UiLang::En => format!(
-                            "Exports {} selected runs to Local Agent (~{} Tokens for AI analysis, {})",
-                            selected_len,
-                            format_token_count(sel_tokens),
-                            tier.short_tag()
-                        ),
-                    };
-                    if ui
-                        .add_enabled(selected_len > 0, sel_btn)
-                        .on_hover_text(sel_hover)
-                        .clicked()
-                    {
-                        match export_sessions_to_ai_coach_with_tier(
-                            save_dir,
-                            selected_entries,
-                            tier,
-                            lang,
-                        ) {
-                            Ok(res) => {
-                                self.reload_state(save_dir);
-                                self.selected_keys.clear();
-                                self.feedback = Some((
-                                    false,
-                                    match lang {
-                                        UiLang::Zh => format!(
-                                            "【本地 Agent · {}】已导出勾选的 {} 局 -> {}",
-                                            tier.short_tag(),
-                                            res.exported_count,
-                                            res.target_dir.display()
-                                        ),
-                                        UiLang::En => format!(
-                                            "[Local Agent · {}] Exported {} selected sessions -> {}",
-                                            tier.short_tag(),
-                                            res.exported_count,
-                                            res.target_dir.display()
-                                        ),
-                                    },
-                                ));
-                            }
-                            Err(err) => {
-                                self.feedback = Some((true, err));
-                            }
-                        }
-                    }
-
-                    let open_btn = egui::Button::new(
-                        RichText::new(tr(lang, "打开 AI Coach 目录", "Open AI Coach Folder"))
-                            .size(11.5)
-                            .color(palette::TEXT_SECONDARY),
-                    )
-                    .fill(palette::BG_ROOT)
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(8.0))
-                    .min_size(Vec2::new(0.0, 29.0));
-                    if ui.add(open_btn).clicked() {
-                        let coach_dir = ai_coach_dir_for_save_dir(save_dir);
-                        if let Err(e) = open_folder_in_explorer(&coach_dir) {
-                            self.feedback = Some((true, e));
-                        }
+                    .rounding(Rounding::same(6.0));
+                    if ui.add(help_btn).clicked() {
+                        self.active_help_topic = Some(CoachHelpTopic::LocalAgent);
                     }
-
-                    render_token_estimate_pill(
-                        ui,
-                        lang,
-                        selected_len,
-                        sel_tokens,
-                        unexported_len,
-                        unexp_tokens,
-                        palette::accent(),
-                    );
                 });
             });
+
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 44.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(tr(
+                                lang,
+                                "按上方档位瘦身写入 AI Coach/exported_sessions/ 并同步 manifest 与「已分析」账本，为按量计费 Agent 节省 73%~94% Token。",
+                                "Exports tier-compacted JSONs to AI Coach/exported_sessions/ with manifest & Analyzed state sync, saving 73%-94% Agent tokens.",
+                            ))
+                            .size(type_scale::CAPTION)
+                            .color(palette::TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
+
+            ui.add_space(8.0);
+            render_token_estimate_strip(
+                ui,
+                lang,
+                selected_len,
+                sel_tokens,
+                unexported_len,
+                unexp_tokens,
+                palette::accent(),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                let one_click_label = match lang {
+                    UiLang::Zh => format!("一键导出未导出 ({} 局)", unexported_len),
+                    UiLang::En => format!("Export Unexported ({})", unexported_len),
+                };
+                let one_click_btn = egui::Button::new(
+                    RichText::new(one_click_label)
+                        .size(type_scale::BODY)
+                        .bold()
+                        .color(palette::TEXT_DARK),
+                )
+                .fill(if unexported_len > 0 {
+                    palette::accent()
+                } else {
+                    palette::TEXT_MUTED
+                })
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(8.0))
+                .min_size(Vec2::new(0.0, 29.0));
+
+                let one_click_hover = match lang {
+                    UiLang::Zh => format!(
+                        "导出 {} 局给本地 Agent，交给 AI 分析预计约 {} Token（当前：{}）",
+                        unexported_len,
+                        format_token_count(unexp_tokens),
+                        tier.label_i18n(lang)
+                    ),
+                    UiLang::En => format!(
+                        "Exports {} runs to Local Agent (~{} Tokens for AI analysis, {})",
+                        unexported_len,
+                        format_token_count(unexp_tokens),
+                        tier.short_tag()
+                    ),
+                };
+                if ui
+                    .add_enabled(unexported_len > 0, one_click_btn)
+                    .on_hover_text(one_click_hover)
+                    .clicked()
+                {
+                    match export_sessions_to_ai_coach_with_tier(
+                        save_dir,
+                        unexported_targets,
+                        tier,
+                        lang,
+                    ) {
+                        Ok(res) => {
+                            self.reload_state(save_dir);
+                            self.selected_keys.clear();
+                            self.feedback = Some((
+                                false,
+                                match lang {
+                                    UiLang::Zh => format!(
+                                        "【本地 Agent · {}】一键导出完成：{} 局 -> {}{}",
+                                        tier.short_tag(),
+                                        res.exported_count,
+                                        res.target_dir.display(),
+                                        if res.skipped_count > 0 {
+                                            format!("（已自动跳过 {} 局不完整/损坏对局）", res.skipped_count)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ),
+                                    UiLang::En => format!(
+                                        "[Local Agent · {}] Exported {} unexported sessions -> {}{}",
+                                        tier.short_tag(),
+                                        res.exported_count,
+                                        res.target_dir.display(),
+                                        if res.skipped_count > 0 {
+                                            format!(" (skipped {} incomplete/corrupt)", res.skipped_count)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ),
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            self.feedback = Some((true, err));
+                        }
+                    }
+                }
+
+                let sel_label = match lang {
+                    UiLang::Zh => format!("导出已勾选 ({} 局)", selected_len),
+                    UiLang::En => format!("Export Selected ({})", selected_len),
+                };
+                let sel_btn = egui::Button::new(
+                    RichText::new(sel_label)
+                        .size(type_scale::CAPTION)
+                        .bold()
+                        .color(palette::TEXT_PRIMARY),
+                )
+                .fill(palette::BG_CARD_ALT)
+                .stroke(Stroke::new(1.0, palette::chart_secondary()))
+                .rounding(Rounding::same(8.0))
+                .min_size(Vec2::new(0.0, 29.0));
+
+                let sel_hover = match lang {
+                    UiLang::Zh => format!(
+                        "导出已勾选的 {} 局给本地 Agent，交给 AI 分析预计约 {} Token（当前：{}）",
+                        selected_len,
+                        format_token_count(sel_tokens),
+                        tier.label_i18n(lang)
+                    ),
+                    UiLang::En => format!(
+                        "Exports {} selected runs to Local Agent (~{} Tokens for AI analysis, {})",
+                        selected_len,
+                        format_token_count(sel_tokens),
+                        tier.short_tag()
+                    ),
+                };
+                if ui
+                    .add_enabled(selected_len > 0, sel_btn)
+                    .on_hover_text(sel_hover)
+                    .clicked()
+                {
+                    match export_sessions_to_ai_coach_with_tier(
+                        save_dir,
+                        selected_entries,
+                        tier,
+                        lang,
+                    ) {
+                        Ok(res) => {
+                            self.reload_state(save_dir);
+                            self.selected_keys.clear();
+                            self.feedback = Some((
+                                false,
+                                match lang {
+                                    UiLang::Zh => format!(
+                                        "【本地 Agent · {}】已导出勾选的 {} 局 -> {}{}",
+                                        tier.short_tag(),
+                                        res.exported_count,
+                                        res.target_dir.display(),
+                                        if res.skipped_count > 0 {
+                                            format!("（已自动跳过 {} 局不完整/损坏对局）", res.skipped_count)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ),
+                                    UiLang::En => format!(
+                                        "[Local Agent · {}] Exported {} selected sessions -> {}{}",
+                                        tier.short_tag(),
+                                        res.exported_count,
+                                        res.target_dir.display(),
+                                        if res.skipped_count > 0 {
+                                            format!(" (skipped {} incomplete/corrupt)", res.skipped_count)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ),
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            self.feedback = Some((true, err));
+                        }
+                    }
+                }
+
+                let open_btn = egui::Button::new(
+                    RichText::new(tr(lang, "打开工作区", "Open Workspace"))
+                        .size(type_scale::CAPTION)
+                        .color(palette::TEXT_SECONDARY),
+                )
+                .fill(palette::BG_ROOT)
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(8.0))
+                .min_size(Vec2::new(0.0, 29.0));
+                if ui.add(open_btn).clicked() {
+                    let coach_dir = ai_coach_dir_for_save_dir(save_dir);
+                    if let Err(e) = open_folder_in_explorer(&coach_dir) {
+                        self.feedback = Some((true, e));
+                    }
+                }
+            });
+        });
     }
 
-    /// 渲染右分区：「使用网页端 AI」专属操作卡片（自选文件格式 + 复用顶栏档位导出 + 一键打开文件位置）
+    /// 渲染右分区：「使用网页端 AI」专属操作卡片（自选文件格式 + 复用档位导出 + 一键打开文件位置）
     fn render_web_ai_zone(
         &mut self,
         ui: &mut egui::Ui,
@@ -3704,263 +4467,286 @@ impl CoachExportModal {
             Some(self.web_export_format),
         );
 
-        egui::Frame::none()
-            .fill(palette::BG_CARD)
-            .stroke(Stroke::new(1.0, palette::BORDER))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::symmetric(12.0, 10.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(tr(lang, "使用网页端 AI", "For Web AI Chat"))
-                            .size(13.5)
-                            .bold()
-                            .color(palette::VIOLET),
-                    );
-                    render_mini_pill(
-                        ui,
-                        tr(lang, "直接上传对话", "Upload Ready"),
-                        palette::VIOLET,
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let help_btn = egui::Button::new(
-                            RichText::new(tr(lang, "? 使用说明", "? Guide"))
-                                .size(11.0)
-                                .color(palette::TEXT_PRIMARY),
-                        )
-                        .fill(palette::BG_CARD_ALT)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(6.0));
-                        if ui.add(help_btn).clicked() {
-                            self.active_help_topic = Some(CoachHelpTopic::WebAi);
-                        }
-                    });
-                });
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(tr(lang, "文件类型:", "Format:"))
-                            .size(11.5)
-                            .color(palette::TEXT_SECONDARY),
-                    );
-                    egui::ComboBox::from_id_source("coach_web_export_format")
-                        .selected_text(self.web_export_format.label_i18n(lang))
-                        .width(230.0)
-                        .show_ui(ui, |ui| {
-                            for fmt in WebAiExportFormat::ALL {
-                                ui.selectable_value(
-                                    &mut self.web_export_format,
-                                    fmt,
-                                    fmt.label_i18n(lang),
-                                )
-                                .on_hover_text(fmt.short_hint_i18n(lang));
-                            }
-                        });
-                });
-                ui.add_space(3.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(self.web_export_format.short_hint_i18n(lang))
-                            .size(10.5)
-                            .color(palette::TEXT_MUTED),
-                    )
-                    .wrap(),
+        show_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, "使用网页端 AI", "For Web AI Chat"))
+                        .size(type_scale::SECTION_TITLE)
+                        .bold()
+                        .color(palette::VIOLET),
                 );
-                ui.add_space(6.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    let web_sel_label = match lang {
-                        UiLang::Zh => format!(
-                            "导出已勾选 .{} ({} 局)",
-                            self.web_export_format.extension(),
-                            selected_len
-                        ),
-                        UiLang::En => format!(
-                            "Export Selected .{} ({})",
-                            self.web_export_format.extension(),
-                            selected_len
-                        ),
-                    };
-                    let web_sel_btn = egui::Button::new(
-                        RichText::new(web_sel_label)
-                            .size(12.0)
-                            .bold()
-                            .color(palette::TEXT_DARK),
-                    )
-                    .fill(if selected_len > 0 {
-                        palette::VIOLET
-                    } else {
-                        palette::TEXT_MUTED
-                    })
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(8.0))
-                    .min_size(Vec2::new(0.0, 29.0));
-
-                    let web_sel_hover = match lang {
-                        UiLang::Zh => format!(
-                            "打包已勾选的 {} 局（.{}），交给 AI 分析预计约 {} Token（当前：{}）",
-                            selected_len,
-                            self.web_export_format.extension(),
-                            format_token_count(sel_tokens),
-                            self.batch_replay_tier.label_i18n(lang)
-                        ),
-                        UiLang::En => format!(
-                            "Bundles {} selected runs (.{}), ~{} Tokens for AI analysis ({})",
-                            selected_len,
-                            self.web_export_format.extension(),
-                            format_token_count(sel_tokens),
-                            self.batch_replay_tier.short_tag()
-                        ),
-                    };
-                    if ui
-                        .add_enabled(selected_len > 0, web_sel_btn)
-                        .on_hover_text(web_sel_hover)
-                        .clicked()
-                    {
-                        match export_sessions_for_web_ai_with_tier(
-                            save_dir,
-                            selected_entries,
-                            self.web_export_format,
-                            self.batch_replay_tier,
-                            lang,
-                        ) {
-                            Ok(res) => {
-                                self.last_web_export_file = Some(res.output_file.clone());
-                                self.selected_keys.clear();
-                                self.feedback = Some((
-                                    false,
-                                    match lang {
-                                        UiLang::Zh => format!(
-                                            "【网页端 AI · {}】已生成 {} 局 {} 文件：{}（可点右侧「打开导出文件位置」直接上传）",
-                                            self.batch_replay_tier.short_tag(),
-                                            res.exported_count,
-                                            self.web_export_format.extension().to_uppercase(),
-                                            res.output_file.display()
-                                        ),
-                                        UiLang::En => format!(
-                                            "[Web AI · {}] Exported {} runs to {} (click Open Export Location to upload)",
-                                            self.batch_replay_tier.short_tag(),
-                                            res.exported_count,
-                                            res.output_file.display()
-                                        ),
-                                    },
-                                ));
-                            }
-                            Err(err) => {
-                                self.feedback = Some((true, err));
-                            }
-                        }
-                    }
-
-                    let web_unexp_label = match lang {
-                        UiLang::Zh => format!(
-                            "一键打包未导出 .{} ({} 局)",
-                            self.web_export_format.extension(),
-                            unexported_len
-                        ),
-                        UiLang::En => format!(
-                            "Bundle Unexported .{} ({})",
-                            self.web_export_format.extension(),
-                            unexported_len
-                        ),
-                    };
-                    let web_unexp_btn = egui::Button::new(
-                        RichText::new(web_unexp_label)
-                            .size(11.5)
-                            .bold()
+                render_mini_pill(
+                    ui,
+                    tr(lang, "直接上传对话", "Upload Ready"),
+                    palette::VIOLET,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let help_btn = egui::Button::new(
+                        RichText::new(tr(lang, "? 使用说明", "? Guide"))
+                            .size(type_scale::CAPTION)
                             .color(palette::TEXT_PRIMARY),
                     )
                     .fill(palette::BG_CARD_ALT)
-                    .stroke(Stroke::new(1.0, palette::VIOLET))
-                    .rounding(Rounding::same(8.0))
-                    .min_size(Vec2::new(0.0, 29.0));
-
-                    let web_unexp_hover = match lang {
-                        UiLang::Zh => format!(
-                            "一键打包未导出的 {} 局（.{}），交给 AI 分析预计约 {} Token（当前：{}）",
-                            unexported_len,
-                            self.web_export_format.extension(),
-                            format_token_count(unexp_tokens),
-                            self.batch_replay_tier.label_i18n(lang)
-                        ),
-                        UiLang::En => format!(
-                            "Bundles {} unexported runs (.{}), ~{} Tokens for AI analysis ({})",
-                            unexported_len,
-                            self.web_export_format.extension(),
-                            format_token_count(unexp_tokens),
-                            self.batch_replay_tier.short_tag()
-                        ),
-                    };
-                    if ui
-                        .add_enabled(unexported_len > 0, web_unexp_btn)
-                        .on_hover_text(web_unexp_hover)
-                        .clicked()
-                    {
-                        match export_sessions_for_web_ai_with_tier(
-                            save_dir,
-                            unexported_targets,
-                            self.web_export_format,
-                            self.batch_replay_tier,
-                            lang,
-                        ) {
-                            Ok(res) => {
-                                self.last_web_export_file = Some(res.output_file.clone());
-                                self.feedback = Some((
-                                    false,
-                                    match lang {
-                                        UiLang::Zh => format!(
-                                            "【网页端 AI · {}】已打包 {} 局至：{}（可点右侧「打开导出文件位置」直接上传）",
-                                            self.batch_replay_tier.short_tag(),
-                                            res.exported_count,
-                                            res.output_file.display()
-                                        ),
-                                        UiLang::En => format!(
-                                            "[Web AI · {}] Bundled {} unexported runs to {}",
-                                            self.batch_replay_tier.short_tag(),
-                                            res.exported_count,
-                                            res.output_file.display()
-                                        ),
-                                    },
-                                ));
-                            }
-                            Err(err) => {
-                                self.feedback = Some((true, err));
-                            }
-                        }
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(6.0));
+                    if ui.add(help_btn).clicked() {
+                        self.active_help_topic = Some(CoachHelpTopic::WebAi);
                     }
-
-                    let open_web_btn = egui::Button::new(
-                        RichText::new(tr(lang, "打开导出文件位置", "Open Export Location"))
-                            .size(11.5)
-                            .bold()
-                            .color(palette::chart_secondary()),
-                    )
-                    .fill(palette::BG_ROOT)
-                    .stroke(Stroke::new(1.0, palette::chart_secondary().linear_multiply(0.7)))
-                    .rounding(Rounding::same(8.0))
-                    .min_size(Vec2::new(0.0, 29.0));
-                    if ui.add(open_web_btn).clicked() {
-                        let web_dir = web_ai_exports_dir_for_save_dir(save_dir);
-                        if let Err(e) = open_folder_or_select_file(
-                            &web_dir,
-                            self.last_web_export_file.as_deref(),
-                        ) {
-                            self.feedback = Some((true, e));
-                        }
-                    }
-
-                    render_token_estimate_pill(
-                        ui,
-                        lang,
-                        selected_len,
-                        sel_tokens,
-                        unexported_len,
-                        unexp_tokens,
-                        palette::VIOLET,
-                    );
                 });
             });
+
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 44.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, "文件类型:", "Format:"))
+                                .size(type_scale::CAPTION)
+                                .color(palette::TEXT_SECONDARY),
+                        );
+                        egui::ComboBox::from_id_source("coach_web_export_format")
+                            .selected_text(self.web_export_format.label_i18n(lang))
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                for fmt in WebAiExportFormat::ALL {
+                                    ui.selectable_value(
+                                        &mut self.web_export_format,
+                                        fmt,
+                                        fmt.label_i18n(lang),
+                                    )
+                                    .on_hover_text(fmt.short_hint_i18n(lang));
+                                }
+                            });
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(self.web_export_format.short_hint_i18n(lang))
+                                .size(type_scale::FOOTNOTE)
+                                .color(palette::TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
+
+            ui.add_space(8.0);
+            render_token_estimate_strip(
+                ui,
+                lang,
+                selected_len,
+                sel_tokens,
+                unexported_len,
+                unexp_tokens,
+                palette::VIOLET,
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                let web_sel_label = match lang {
+                    UiLang::Zh => format!(
+                        "导出已勾选 .{} ({} 局)",
+                        self.web_export_format.extension(),
+                        selected_len
+                    ),
+                    UiLang::En => format!(
+                        "Export Selected .{} ({})",
+                        self.web_export_format.extension(),
+                        selected_len
+                    ),
+                };
+                let web_sel_btn = egui::Button::new(
+                    RichText::new(web_sel_label)
+                        .size(type_scale::BODY)
+                        .bold()
+                        .color(palette::TEXT_DARK),
+                )
+                .fill(if selected_len > 0 {
+                    palette::VIOLET
+                } else {
+                    palette::TEXT_MUTED
+                })
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(8.0))
+                .min_size(Vec2::new(0.0, 29.0));
+
+                let web_sel_hover = match lang {
+                    UiLang::Zh => format!(
+                        "打包已勾选的 {} 局（.{}），交给 AI 分析预计约 {} Token（当前：{}）",
+                        selected_len,
+                        self.web_export_format.extension(),
+                        format_token_count(sel_tokens),
+                        self.batch_replay_tier.label_i18n(lang)
+                    ),
+                    UiLang::En => format!(
+                        "Bundles {} selected runs (.{}), ~{} Tokens for AI analysis ({})",
+                        selected_len,
+                        self.web_export_format.extension(),
+                        format_token_count(sel_tokens),
+                        self.batch_replay_tier.short_tag()
+                    ),
+                };
+                if ui
+                    .add_enabled(selected_len > 0, web_sel_btn)
+                    .on_hover_text(web_sel_hover)
+                    .clicked()
+                {
+                    match export_sessions_for_web_ai_with_tier(
+                        save_dir,
+                        selected_entries,
+                        self.web_export_format,
+                        self.batch_replay_tier,
+                        lang,
+                    ) {
+                        Ok(res) => {
+                            self.last_web_export_file = Some(res.output_file.clone());
+                            self.selected_keys.clear();
+                            self.feedback = Some((
+                                false,
+                                match lang {
+                                    UiLang::Zh => format!(
+                                        "【网页端 AI · {}】已生成 {} 局 {} 文件：{}（可点「打开文件位置」直接上传）{}",
+                                        self.batch_replay_tier.short_tag(),
+                                        res.exported_count,
+                                        self.web_export_format.extension().to_uppercase(),
+                                        res.output_file.display(),
+                                        if res.skipped_count > 0 {
+                                            format!("；已自动跳过 {} 局不完整/损坏对局", res.skipped_count)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ),
+                                    UiLang::En => format!(
+                                        "[Web AI · {}] Exported {} runs to {} (click Open Export Location to upload){}",
+                                        self.batch_replay_tier.short_tag(),
+                                        res.exported_count,
+                                        res.output_file.display(),
+                                        if res.skipped_count > 0 {
+                                            format!("; skipped {} incomplete/corrupt", res.skipped_count)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ),
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            self.feedback = Some((true, err));
+                        }
+                    }
+                }
+
+                let web_unexp_label = match lang {
+                    UiLang::Zh => format!(
+                        "打包未导出 .{} ({} 局)",
+                        self.web_export_format.extension(),
+                        unexported_len
+                    ),
+                    UiLang::En => format!(
+                        "Bundle Unexported .{} ({})",
+                        self.web_export_format.extension(),
+                        unexported_len
+                    ),
+                };
+                let web_unexp_btn = egui::Button::new(
+                    RichText::new(web_unexp_label)
+                        .size(type_scale::CAPTION)
+                        .bold()
+                        .color(palette::TEXT_PRIMARY),
+                )
+                .fill(palette::BG_CARD_ALT)
+                .stroke(Stroke::new(1.0, palette::VIOLET))
+                .rounding(Rounding::same(8.0))
+                .min_size(Vec2::new(0.0, 29.0));
+
+                let web_unexp_hover = match lang {
+                    UiLang::Zh => format!(
+                        "一键打包未导出的 {} 局（.{}），交给 AI 分析预计约 {} Token（当前：{}）",
+                        unexported_len,
+                        self.web_export_format.extension(),
+                        format_token_count(unexp_tokens),
+                        self.batch_replay_tier.label_i18n(lang)
+                    ),
+                    UiLang::En => format!(
+                        "Bundles {} unexported runs (.{}), ~{} Tokens for AI analysis ({})",
+                        unexported_len,
+                        self.web_export_format.extension(),
+                        format_token_count(unexp_tokens),
+                        self.batch_replay_tier.short_tag()
+                    ),
+                };
+                if ui
+                    .add_enabled(unexported_len > 0, web_unexp_btn)
+                    .on_hover_text(web_unexp_hover)
+                    .clicked()
+                {
+                    match export_sessions_for_web_ai_with_tier(
+                        save_dir,
+                        unexported_targets,
+                        self.web_export_format,
+                        self.batch_replay_tier,
+                        lang,
+                    ) {
+                        Ok(res) => {
+                            self.last_web_export_file = Some(res.output_file.clone());
+                            self.feedback = Some((
+                                false,
+                                match lang {
+                                    UiLang::Zh => format!(
+                                        "【网页端 AI · {}】已打包 {} 局至：{}（可点「打开文件位置」直接上传）{}",
+                                        self.batch_replay_tier.short_tag(),
+                                        res.exported_count,
+                                        res.output_file.display(),
+                                        if res.skipped_count > 0 {
+                                            format!("；已自动跳过 {} 局不完整/损坏对局", res.skipped_count)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ),
+                                    UiLang::En => format!(
+                                        "[Web AI · {}] Bundled {} unexported runs to {}{}",
+                                        self.batch_replay_tier.short_tag(),
+                                        res.exported_count,
+                                        res.output_file.display(),
+                                        if res.skipped_count > 0 {
+                                            format!("; skipped {} incomplete/corrupt", res.skipped_count)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ),
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            self.feedback = Some((true, err));
+                        }
+                    }
+                }
+
+                let open_web_btn = egui::Button::new(
+                    RichText::new(tr(lang, "打开文件位置", "Open Location"))
+                        .size(type_scale::CAPTION)
+                        .bold()
+                        .color(palette::chart_secondary()),
+                )
+                .fill(palette::BG_ROOT)
+                .stroke(Stroke::new(
+                    1.0,
+                    palette::chart_secondary().linear_multiply(0.7),
+                ))
+                .rounding(Rounding::same(8.0))
+                .min_size(Vec2::new(0.0, 29.0));
+                if ui.add(open_web_btn).clicked() {
+                    let web_dir = web_ai_exports_dir_for_save_dir(save_dir);
+                    if let Err(e) =
+                        open_folder_or_select_file(&web_dir, self.last_web_export_file.as_deref())
+                    {
+                        self.feedback = Some((true, e));
+                    }
+                }
+            });
+        });
     }
 
     /// 渲染「给本地 Agent」或「使用网页端 AI」的可点开使用说明二级弹窗
@@ -4090,8 +4876,8 @@ impl CoachExportModal {
                                             tr(lang, "3. 操作步骤", "3. Steps"),
                                             tr(
                                                 lang,
-                                                "① 在顶栏选择「回放与 Token 档位」（一档约 1,000 Token/局省流看多局趋势；二档约 4,500 Token/局含 350ms 空枪微回放，推荐日常主力）；若某局需全程 10Hz 轨迹与 125Hz 侧车，点列表行右侧「导出完整回放」；\n② 点击「一键导出未导出且未分析」或勾选后点「导出已勾选」，文件会按档位瘦身写入 exported_sessions/（原始 output/sessions/ 保持原样不变）；\n③ 点「打开 AI Coach 目录」让本地 Agent 打开工作区并分析，完成后点「刷新状态」同步翠绿色「已分析」。",
-                                                "1) Pick Replay & Token Tier in the top bar (L1 ~1,000 Tokens/run for trends, L2 ~4,500 Tokens/run with 350ms micro-replays, Recommended); use per-row Export Full Replay when needed.\n2) Click Export All Unexported or Export Selected -> writes tier-compacted JSONs to exported_sessions/ (raw output/sessions/ stays untouched).\n3) Open AI Coach Folder in your local Agent, then click Refresh here to sync Emerald Green Analyzed status.",
+                                                "① 在右侧「回放与 Token 档位」选择档位（一档约 1,000 Token/局省流看多局趋势；二档约 4,500 Token/局含 350ms 空枪微回放，推荐日常主力）；若某局需全程 10Hz 轨迹与 125Hz 侧车，点左侧对局卡片中的「导出完整回放」；\n② 点击「一键导出未导出」或勾选左侧对局后点「导出已勾选」，文件会按档位瘦身写入 exported_sessions/（原始 output/sessions/ 保持原样不变）；\n③ 点「打开工作区」让本地 Agent 打开目录并分析，完成后点「刷新状态」同步翠绿色「已分析」。",
+                                                "1) Pick Replay & Token Tier on the right (L1 ~1,000 Tokens/run for trends, L2 ~4,500 Tokens/run with 350ms micro-replays, Recommended); use per-row Full Replay in the left queue when needed.\n2) Click Export Unexported or check runs on the left and click Export Selected -> writes tier-compacted JSONs to exported_sessions/ (raw output/sessions/ stays untouched).\n3) Click Open Workspace in your local Agent, then click Refresh here to sync Emerald Green Analyzed status.",
                                             ),
                                             palette::TEXT_SECONDARY,
                                         );
@@ -4135,8 +4921,8 @@ impl CoachExportModal {
                                                 "{}\n{}",
                                                 tr(
                                                     lang,
-                                                    "① 在顶栏选好「回放与 Token 档位」（本地 Agent 与网页端共用），在右侧选好「文件类型」（默认推荐 Markdown .md）；\n② 勾选对局点「导出已勾选」，或点「一键打包未导出」生成汇总文件；\n③ 点击「打开导出文件位置」会打开下方目录并高亮刚导出的文件，拖进网页对话框即可：",
-                                                    "1) Pick Replay Tier in the top shared bar and File Type on the right (Markdown .md recommended).\n2) Select sessions and click Export Selected, or click Bundle Unexported.\n3) Click Open Export Location to highlight the generated file and drag it into your Web AI chat:",
+                                                    "① 在右侧「回放与 Token 档位」选好档位（本地 Agent 与网页端共用），并在卡片中选好「文件类型」（默认推荐 Markdown .md）；\n② 勾选左侧对局点「导出已勾选」，或点「打包未导出」生成汇总文件；\n③ 点击「打开文件位置」会打开下方目录并高亮刚导出的文件，拖进网页对话框即可：",
+                                                    "1) Pick Replay Tier in the shared bar on the right and File Type in the Web AI card (Markdown .md recommended).\n2) Select sessions on the left and click Export Selected, or click Bundle Unexported.\n3) Click Open Location to highlight the generated file and drag it into your Web AI chat:",
                                                 ),
                                                 web_dir.display()
                                             ),
@@ -4180,6 +4966,217 @@ impl CoachExportModal {
         if close_help {
             self.active_help_topic = None;
         }
+    }
+
+    /// 渲染单局/批量永久删除对局的二次确认弹窗（返回 true 表示已成功执行删除）
+    fn render_delete_confirm_modal(
+        &mut self,
+        ctx: &egui::Context,
+        lang: UiLang,
+        save_dir: &Path,
+        sessions: &[SessionSummaryEntry],
+    ) -> bool {
+        let Some(confirm) = self.pending_delete_confirm.clone() else {
+            return false;
+        };
+        let screen_rect = ctx.screen_rect();
+        let mut close_confirm = false;
+        let mut execute_delete = false;
+
+        let backdrop_resp = egui::Area::new(egui::Id::new("ai_coach_delete_confirm_backdrop"))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .interactable(true)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let (rect, _resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    Rounding::ZERO,
+                    Color32::from_rgba_premultiplied(1, 1, 2, 185),
+                );
+            })
+            .response;
+        if backdrop_resp.clicked() {
+            close_confirm = true;
+        }
+
+        let dlg_w = (screen_rect.width() * 0.46).clamp(430.0, 580.0);
+        let dlg_h = (screen_rect.height() * 0.48).clamp(290.0, 420.0);
+        let dlg_size = Vec2::new(dlg_w, dlg_h);
+        let dlg_pos = screen_rect.center() - dlg_size * 0.5;
+
+        egui::Area::new(egui::Id::new("ai_coach_delete_confirm_window"))
+            .order(egui::Order::Tooltip)
+            .movable(false)
+            .interactable(true)
+            .fixed_pos(dlg_pos)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(palette::BG_PANEL)
+                    .stroke(Stroke::new(1.0, palette::RED.linear_multiply(0.75)))
+                    .rounding(Rounding::same(12.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: Vec2::new(0.0, 8.0),
+                        blur: 24.0,
+                        spread: 2.0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 210),
+                    })
+                    .inner_margin(Margin::symmetric(18.0, 16.0))
+                    .show(ui, |ui| {
+                        ui.set_min_size(dlg_size);
+                        ui.set_max_size(dlg_size);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr(
+                                    lang,
+                                    "确认永久删除对局",
+                                    "Confirm Permanent Deletion",
+                                ))
+                                .size(type_scale::SECTION_TITLE)
+                                .bold()
+                                .color(palette::RED),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("×").clicked() {
+                                    close_confirm = true;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "将永久删除以下对局的原始遥测 JSON、回放侧车 (.replay.json) 以及 ai coach/exported_sessions/ 下的已导出副本，此操作不可撤销：",
+                                "This will permanently delete the original telemetry JSON, .replay.json sidecar, and any exported copy under ai coach/exported_sessions/ (cannot be undone):",
+                            ))
+                            .size(type_scale::BODY)
+                            .color(palette::TEXT_SECONDARY),
+                        );
+                        ui.add_space(8.0);
+
+                        egui::Frame::none()
+                            .fill(palette::BG_CARD_ALT)
+                            .stroke(Stroke::new(1.0, palette::BORDER))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(10.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for item in confirm.items.iter().take(6) {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "• {}  ({})",
+                                                truncate_str(&item.scenario_name, 30),
+                                                item.date_label
+                                            ))
+                                            .size(type_scale::CAPTION)
+                                            .color(palette::TEXT_PRIMARY),
+                                        );
+                                        if item.is_incomplete {
+                                            render_mini_pill(
+                                                ui,
+                                                tr(lang, "不完整", "Incomplete"),
+                                                palette::AMBER,
+                                            );
+                                        }
+                                    });
+                                }
+                                if confirm.items.len() > 6 {
+                                    let more_label = if lang == UiLang::Zh {
+                                        format!("… 等共 {} 局", confirm.items.len())
+                                    } else {
+                                        format!("… and {} sessions total", confirm.items.len())
+                                    };
+                                    ui.label(
+                                        RichText::new(more_label)
+                                            .size(type_scale::CAPTION)
+                                            .color(palette::TEXT_MUTED),
+                                    );
+                                }
+                            });
+
+                        ui.add_space(12.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(tr(lang, "确认删除", "Delete"))
+                                            .bold()
+                                            .color(palette::TEXT_DARK),
+                                    )
+                                    .fill(palette::RED)
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(108.0, 29.0)),
+                                )
+                                .clicked()
+                            {
+                                execute_delete = true;
+                            }
+                            ui.add_space(6.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(tr(lang, "取消", "Cancel"))
+                                            .color(palette::TEXT_PRIMARY),
+                                    )
+                                    .fill(palette::BG_CARD_ALT)
+                                    .stroke(Stroke::new(1.0, palette::BORDER))
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(84.0, 29.0)),
+                                )
+                                .clicked()
+                            {
+                                close_confirm = true;
+                            }
+                        });
+                    });
+            });
+
+        if execute_delete {
+            let target_paths: BTreeSet<&Path> =
+                confirm.items.iter().map(|i| i.path.as_path()).collect();
+            let targets: Vec<&SessionSummaryEntry> = sessions
+                .iter()
+                .filter(|e| target_paths.contains(e.path.as_path()))
+                .collect();
+            let mut deleted_ok = false;
+            match delete_sessions_from_ai_coach(save_dir, &targets) {
+                Ok(res) => {
+                    for item in &confirm.items {
+                        self.selected_keys.remove(&item.key);
+                    }
+                    self.reload_state(save_dir);
+                    let freed_kb = res.freed_bytes as f64 / 1024.0;
+                    self.feedback = Some((
+                        false,
+                        if lang == UiLang::Zh {
+                            format!(
+                                "已永久删除 {} 局对局（清理 {} 个文件，释放 {:.1} KB）。",
+                                res.deleted_sessions, res.deleted_files, freed_kb
+                            )
+                        } else {
+                            format!(
+                                "Permanently deleted {} session(s) ({} files removed, {:.1} KB freed).",
+                                res.deleted_sessions, res.deleted_files, freed_kb
+                            )
+                        },
+                    ));
+                    deleted_ok = true;
+                }
+                Err(err) => {
+                    self.feedback = Some((true, err));
+                }
+            }
+            self.pending_delete_confirm = None;
+            return deleted_ok;
+        }
+
+        if close_confirm {
+            self.pending_delete_confirm = None;
+        }
+        false
     }
 
     /// 渲染单局「导出完整回放（三档）」导出的 Token 消耗预估与适用范围二次确认弹窗
@@ -4540,8 +5537,8 @@ impl CoachExportModal {
     }
 }
 
-/// 在导出按钮旁渲染实时「本次导出交给 AI 分析约需多少 Token」预估胶囊（优先反映已勾选，否则反映未导出待打包）
-fn render_token_estimate_pill(
+/// 渲染卡片内的实时「本次导出交给 AI 分析约需多少 Token」全宽条（优先反映已勾选，否则反映未导出待打包）
+fn render_token_estimate_strip(
     ui: &mut egui::Ui,
     lang: UiLang,
     selected_len: usize,
@@ -4553,7 +5550,7 @@ fn render_token_estimate_pill(
     let (text, fg) = if selected_len > 0 {
         let label = match lang {
             UiLang::Zh => format!(
-                "AI 分析约需 {} Token（已选 {} 局）",
+                "AI 分析约需 {} Token（已勾选 {} 局）",
                 format_token_count(sel_tokens),
                 selected_len
             ),
@@ -4600,15 +5597,24 @@ fn render_token_estimate_pill(
         ),
     };
 
-    egui::Frame::none()
-        .fill(palette::BG_CARD_ALT)
-        .stroke(Stroke::NONE)
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(8.0, 5.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).bold().color(fg))
+    show_inset(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "上下文预估", "Context Est."))
+                    .size(type_scale::FOOTNOTE)
+                    .color(palette::TEXT_MUTED),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(text)
+                        .size(type_scale::CAPTION)
+                        .bold()
+                        .color(fg),
+                )
                 .on_hover_text(hover);
+            });
         });
+    });
 }
 
 fn render_help_section(ui: &mut egui::Ui, heading: &str, body: &str, body_color: Color32) {
@@ -4713,10 +5719,36 @@ pub(crate) fn render_active_prescription_card(
             );
         }
 
-        ui.add_space(6.0);
+        if total_runs > 0 {
+            ui.add_space(6.0);
+            let frac = (done_runs as f32 / total_runs as f32).clamp(0.0, 1.0);
+            let bar_col = if all_done {
+                palette::GREEN
+            } else if done_runs > 0 {
+                palette::AMBER
+            } else {
+                palette::accent()
+            };
+            let (bar_rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), 5.0),
+                Sense::hover(),
+            );
+            ui.painter()
+                .rect_filled(bar_rect, Rounding::same(2.5), palette::BG_ROOT);
+            if frac > 0.0 {
+                let fill_rect = egui::Rect::from_min_size(
+                    bar_rect.min,
+                    Vec2::new((bar_rect.width() * frac).max(5.0), bar_rect.height()),
+                );
+                ui.painter()
+                    .rect_filled(fill_rect, Rounding::same(2.5), bar_col);
+            }
+        }
+
+        ui.add_space(8.0);
         egui::ScrollArea::vertical()
             .id_source("coach_modal_prescription_scroll")
-            .max_height(185.0)
+            .max_height(280.0)
             .show(ui, |ui| {
                 for (idx, (item, prog)) in rx.items.iter().zip(progress_list.iter()).enumerate() {
                     let status_col = if prog.is_done {
@@ -4878,14 +5910,14 @@ mod tests {
         let day_dir = dir.join("sessions").join(day);
         fs::create_dir_all(&day_dir).unwrap();
         let file_path = day_dir.join(file_name);
-        fs::write(
-            &file_path,
-            format!(
-                "{{\"session_meta\":{{\"scenario_name\":\"{}\"}}}}",
-                scenario
-            ),
-        )
-        .unwrap();
+        let mut rep = AiCoachSessionReport::default();
+        rep.schema_version = "1.0.0".to_string();
+        rep.session_meta.scenario_name = scenario.to_string();
+        rep.session_meta.timestamp_utc = format!("{}T12:00:00Z", day);
+        rep.session_meta.duration_sec = 60.0;
+        rep.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+        fs::write(&file_path, serde_json::to_string(&rep).unwrap()).unwrap();
 
         SessionSummaryEntry {
             path: file_path,
@@ -4901,6 +5933,7 @@ mod tests {
             is_backfill: false,
             is_synthetic: false,
             is_empty_run: false,
+            is_incomplete: false,
             official_score: 100.0,
             accuracy_pct: 91.5,
             kills_total: 90,
@@ -5265,114 +6298,126 @@ mod tests {
         let _ = fs::remove_dir_all(&save_dir);
     }
 
-    /// 回归（P0）：点击主弹窗外部空白不得让遮罩反超主面板，且应返回 `CoachOverlayAction::Close`。
-    ///
-    /// 复现旧版死锁：遮罩与主面板同处 `Order::Foreground`，按下遮罩触发 `move_to_top`，
-    /// 帧末遮罩被排到主面板之上，随后全屏点击被遮罩吞掉、面板按钮永久不可点。
+    /// 回归：AI 教练双栏页面在宽屏与窄屏、中英文下均应正常渲染且不崩溃；
+    /// 按 Escape 不退出主页面；点击左侧对局行主体区域应切换选中状态。
     #[test]
-    fn backdrop_click_never_covers_dialog_layer_and_closes_modal() {
-        let ctx = egui::Context::default();
-        let save_dir = temp_dir_for_test("modal_layer_order");
-        let mut modal = CoachExportModal::default();
-        let sessions: Vec<SessionSummaryEntry> = Vec::new();
-        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 840.0));
+    fn ai_coach_page_renders_sidebar_and_workspace_and_toggles_selection() {
+        let save_dir = temp_dir_for_test("ai_coach_page_layout");
+        let e1 = mk_entry(&save_dir, "2026-12-01", "page_1.json", "1wall 6targets small");
+        let sessions = vec![e1];
 
-        // 第 1 帧：正常渲染弹窗
-        let mut action_f1 = CoachOverlayAction::None;
-        let _ = ctx.run(
-            egui::RawInput {
+        for (lang, width, height) in [
+            (UiLang::Zh, 1360.0, 840.0),
+            (UiLang::En, 960.0, 680.0),
+        ] {
+            let ctx = egui::Context::default();
+            crate::gui::theme::configure_visuals_and_fonts(&ctx);
+            let mut page = CoachExportPage::default();
+            let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let mut action = CoachPageAction::None;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    action = page.render_page(ctx, lang, &save_dir, &sessions);
+                },
+            );
+            assert_eq!(action, CoachPageAction::None);
+            assert!(!out.shapes.is_empty());
+        }
+
+        // 验证无子弹窗时按 Escape 不会关闭主页面，且点击行主体区域会切换勾选状态
+        let ctx = egui::Context::default();
+        let mut page = CoachExportPage::default();
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 840.0));
+        for _ in 0..2 {
+            let mut raw = egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
-            },
-            |ctx| {
-                action_f1 = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
-            },
-        );
-        assert_eq!(action_f1, CoachOverlayAction::None);
+            };
+            raw.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            });
+            let mut action = CoachPageAction::None;
+            let _ = ctx.run(raw, |ctx| {
+                action = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
+            });
+            assert_eq!(action, CoachPageAction::None);
+        }
 
-        // 第 2 帧：在主面板外部左上角 (10, 10) 按下鼠标左键
-        let outside_pos = egui::pos2(10.0, 10.0);
+        let body_center = page
+            .last_row_body_rect
+            .expect("左侧对局卡片应记录行主体可点击区域")
+            .center();
         let mut raw_press = egui::RawInput {
             screen_rect: Some(screen),
             ..Default::default()
         };
-        raw_press.events.push(egui::Event::PointerMoved(outside_pos));
+        raw_press.events.push(egui::Event::PointerMoved(body_center));
         raw_press.events.push(egui::Event::PointerButton {
-            pos: outside_pos,
+            pos: body_center,
             button: egui::PointerButton::Primary,
             pressed: true,
             modifiers: Default::default(),
         });
         let _ = ctx.run(raw_press, |ctx| {
-            let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            let _ = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
         });
 
-        // 断言 1：屏幕中心的最顶层可交互层仍必须是 Foreground 主面板，不能被 Background 遮罩反超
-        assert_eq!(
-            ctx.layer_id_at(screen.center()),
-            Some(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::new("ai_coach_overlay_window")
-            )),
-            "点击面板外部后，面板中心的最上层仍必须是 ai_coach_overlay_window"
-        );
-        // 断言 2：面板外部空白由 Background 遮罩拦截，不会穿透到底层 SidePanel/CentralPanel
-        assert_eq!(
-            ctx.layer_id_at(outside_pos),
-            Some(egui::LayerId::new(
-                egui::Order::Background,
-                egui::Id::new("ai_coach_overlay_backdrop")
-            )),
-            "面板外部空白处应由 Background 遮罩层拦截"
-        );
-
-        // 第 3 帧：松开左键完成一次 click，应返回 Close
         let mut raw_release = egui::RawInput {
             screen_rect: Some(screen),
             ..Default::default()
         };
+        raw_release
+            .events
+            .push(egui::Event::PointerMoved(body_center));
         raw_release.events.push(egui::Event::PointerButton {
-            pos: outside_pos,
+            pos: body_center,
             button: egui::PointerButton::Primary,
             pressed: false,
             modifiers: Default::default(),
         });
-        let mut action_f3 = CoachOverlayAction::None;
         let _ = ctx.run(raw_release, |ctx| {
-            action_f3 = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            let _ = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
         });
         assert_eq!(
-            action_f3,
-            CoachOverlayAction::Close,
-            "点击外部遮罩应触发 CoachOverlayAction::Close 关闭弹窗"
+            page.selected_keys.len(),
+            1,
+            "点击左侧对局行主体应选中该局"
         );
 
         let _ = fs::remove_dir_all(&save_dir);
     }
 
-    /// 回归（P0）：二级说明弹窗打开时，遮罩必须夹在主面板与说明面板之间；
-    /// 点击说明面板外空白只关闭说明层，不得误关一级主弹窗。
+    /// 回归（P0）：二级说明弹窗打开时，遮罩必须夹在主页面与说明面板之间；
+    /// 点击说明面板外空白只关闭说明层，不触发主页面跳转。
     #[test]
     fn help_modal_backdrop_stays_between_main_dialog_and_help_window() {
         let ctx = egui::Context::default();
         let save_dir = temp_dir_for_test("help_modal_layer_order");
-        let mut modal = CoachExportModal::default();
-        modal.active_help_topic = Some(CoachHelpTopic::LocalAgent);
+        let mut page = CoachExportPage::default();
+        page.active_help_topic = Some(CoachHelpTopic::LocalAgent);
         let sessions: Vec<SessionSummaryEntry> = Vec::new();
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 840.0));
 
-        // 第 1 帧：渲染主弹窗 + 二级说明弹窗
+        // 第 1 帧：渲染双栏主页面 + 二级说明弹窗
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
             |ctx| {
-                let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+                let _ = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
             },
         );
 
-        // 第 2 帧：在说明面板外部（但位于主面板内部，例如 (220, 220)）按下鼠标左键
+        // 第 2 帧：在说明面板外部（例如 (220, 220)）按下鼠标左键
         let outside_help_pos = egui::pos2(220.0, 220.0);
         let mut raw_press = egui::RawInput {
             screen_rect: Some(screen),
@@ -5388,7 +6433,7 @@ mod tests {
             modifiers: Default::default(),
         });
         let _ = ctx.run(raw_press, |ctx| {
-            let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            let _ = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
         });
 
         // 断言 1：屏幕中心最顶层必须是 Tooltip 二级说明面板
@@ -5401,7 +6446,7 @@ mod tests {
             "二级说明弹窗中心必须始终是 Order::Tooltip 的 ai_coach_help_window"
         );
 
-        // 第 3 帧：松开左键完成点击，仅关闭二级说明弹窗，主弹窗保持打开
+        // 第 3 帧：松开左键完成点击，仅关闭二级说明弹窗
         let mut raw_release = egui::RawInput {
             screen_rect: Some(screen),
             ..Default::default()
@@ -5412,31 +6457,31 @@ mod tests {
             pressed: false,
             modifiers: Default::default(),
         });
-        let mut action_f3 = CoachOverlayAction::None;
+        let mut action_f3 = CoachPageAction::None;
         let _ = ctx.run(raw_release, |ctx| {
-            action_f3 = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            action_f3 = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
         });
         assert_eq!(
             action_f3,
-            CoachOverlayAction::None,
-            "二级说明弹窗打开时点击外部，只应关闭二级说明弹窗，不应关闭一级主弹窗"
+            CoachPageAction::None,
+            "二级说明弹窗打开时点击外部，只应关闭二级说明弹窗"
         );
         assert!(
-            modal.active_help_topic.is_none(),
+            page.active_help_topic.is_none(),
             "点击二级说明遮罩后 active_help_topic 应复位为 None"
         );
 
         let _ = fs::remove_dir_all(&save_dir);
     }
 
-    /// 回归（P0）：三档二次确认框必须是 `Order::Tooltip`，其 Foreground 遮罩压在主面板之上；
-    /// 点击确认框外遮罩只关闭确认框，不得误关一级 AI Coach 主面板。
+    /// 回归（P0）：三档二次确认框必须是 `Order::Tooltip`，其 Foreground 遮罩压在主页面之上；
+    /// 点击确认框外遮罩只关闭确认框，不触发主页面跳转。
     #[test]
     fn tier3_confirm_backdrop_sits_above_main_overlay_and_only_closes_itself() {
         let ctx = egui::Context::default();
         let save_dir = temp_dir_for_test("tier3_confirm_layer");
-        let mut modal = CoachExportModal::default();
-        modal.pending_tier3_confirm = Some(Tier3ConfirmState {
+        let mut page = CoachExportPage::default();
+        page.pending_tier3_confirm = Some(Tier3ConfirmState {
             session_key: "2026-11-30/VT_Pasu_Novice_S5_1796017833.json".to_string(),
             scenario_name: "VT Pasu Novice S5".to_string(),
             date_label: "2026-11-30 18:02".to_string(),
@@ -5454,14 +6499,14 @@ mod tests {
         let sessions: Vec<SessionSummaryEntry> = Vec::new();
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 840.0));
 
-        // 第 1 帧：主面板 + 三档确认框同时渲染
+        // 第 1 帧：双栏主页面 + 三档确认框同时渲染
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
             |ctx| {
-                let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+                let _ = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
             },
         );
 
@@ -5474,7 +6519,7 @@ mod tests {
             )),
             "三档确认框中心必须始终是 Order::Tooltip 的 ai_coach_tier3_confirm_window"
         );
-        // 断言 2：确认框外空白由 Foreground 三档遮罩拦截，不会穿透到主面板的 Background 遮罩
+        // 断言 2：确认框外空白由 Foreground 三档遮罩拦截，不会穿透到底层 SidePanel/CentralPanel
         let outside = egui::pos2(10.0, 10.0);
         assert_eq!(
             ctx.layer_id_at(outside),
@@ -5500,7 +6545,7 @@ mod tests {
             modifiers: Default::default(),
         });
         let _ = ctx.run(raw_press, |ctx| {
-            let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            let _ = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
         });
 
         let mut raw_release = egui::RawInput {
@@ -5513,17 +6558,17 @@ mod tests {
             pressed: false,
             modifiers: Default::default(),
         });
-        let mut action = CoachOverlayAction::None;
+        let mut action = CoachPageAction::None;
         let _ = ctx.run(raw_release, |ctx| {
-            action = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            action = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
         });
         assert_eq!(
             action,
-            CoachOverlayAction::None,
-            "点击三档确认遮罩不应关闭一级 AI Coach 主面板"
+            CoachPageAction::None,
+            "点击三档确认遮罩不应触发主页面跳转"
         );
         assert!(
-            modal.pending_tier3_confirm.is_none(),
+            page.pending_tier3_confirm.is_none(),
             "点击三档确认遮罩后应复位 pending_tier3_confirm"
         );
 
@@ -5829,7 +6874,7 @@ mod tests {
         let save_dir = temp_dir_for_test("row_full_replay_click");
         let e1 = mk_entry(&save_dir, "2026-12-01", "row_btn_1.json", "1wall 6targets small");
         let sessions = vec![e1];
-        let mut modal = CoachExportModal::default();
+        let mut page = CoachExportPage::default();
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 840.0));
 
         // 第 1 帧：渲染列表，记录「导出完整回放」按钮屏幕坐标
@@ -5839,20 +6884,20 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+                let _ = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
             },
         );
-        // egui Area/Frame 首帧可能仍在收敛布局，补跑一帧确保坐标稳定
+        // egui SidePanel/Frame 首帧可能仍在收敛布局，补跑一帧确保坐标稳定
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
             |ctx| {
-                let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+                let _ = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
             },
         );
-        let btn_center = modal
+        let btn_center = page
             .last_full_replay_btn_rect
             .expect("列表行应渲染并记录「导出完整回放」按钮区域")
             .center();
@@ -5870,7 +6915,7 @@ mod tests {
             modifiers: Default::default(),
         });
         let _ = ctx.run(raw_press, |ctx| {
-            let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            let _ = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
         });
 
         let mut raw_release = egui::RawInput {
@@ -5885,15 +6930,15 @@ mod tests {
             modifiers: Default::default(),
         });
         let _ = ctx.run(raw_release, |ctx| {
-            let _ = modal.render_overlay(ctx, UiLang::Zh, &save_dir, &sessions);
+            let _ = page.render_page(ctx, UiLang::Zh, &save_dir, &sessions);
         });
 
         assert!(
-            modal.pending_tier3_confirm.is_some(),
+            page.pending_tier3_confirm.is_some(),
             "点击行内「导出完整回放」按钮应弹出确认弹窗"
         );
         assert!(
-            modal.selected_keys.is_empty(),
+            page.selected_keys.is_empty(),
             "点击行内「导出完整回放」按钮不应误勾选该行"
         );
 
@@ -5968,6 +7013,7 @@ mod tests {
             is_backfill: false,
             is_synthetic: false,
             is_empty_run: false,
+            is_incomplete: false,
             official_score: 100.0,
             accuracy_pct: 90.0,
             kills_total: 80,
@@ -6022,6 +7068,7 @@ mod tests {
             is_backfill: false,
             is_synthetic: false,
             is_empty_run: false,
+            is_incomplete: false,
             official_score: score,
             accuracy_pct: acc,
             kills_total: 80,
@@ -6088,5 +7135,303 @@ mod tests {
             );
             assert!(!out.shapes.is_empty());
         }
+    }
+
+    #[test]
+    fn test_local_and_web_export_skip_incomplete_and_corrupted_sessions() {
+        let dir = std::env::temp_dir().join("kovaaks_export_skip_bad_test");
+        let _ = fs::remove_dir_all(&dir);
+        let sessions_dir = dir.join("sessions").join("2026-12-06");
+        fs::create_dir_all(&sessions_dir).unwrap();
+
+        let mk_report = |incomplete: bool| {
+            let mut r = AiCoachSessionReport::default();
+            r.schema_version = "1.0.0".into();
+            r.session_meta.scenario_name = "1wall 6targets small".into();
+            r.session_meta.timestamp_utc = "2026-12-06T12:00:00Z".into();
+            r.session_meta.duration_sec = 60.0;
+            r.session_meta.integrity_check = crate::types::IntegrityCheck {
+                incomplete_frame_data: incomplete,
+                perf_file_matched: true,
+                official_shots_fired: 100,
+                telemetry_shots_fired: if incomplete { 45 } else { 100 },
+                official_shots_hit: 90,
+                telemetry_shots_hit: if incomplete { 40 } else { 90 },
+                official_score: 900.0,
+                ..Default::default()
+            };
+            r.accuracy_heatmap.coordinate_system =
+                "view_aligned_target_plane_normalized_uv".into();
+            r
+        };
+
+        let good_path = sessions_dir.join("good.json");
+        let inc_path = sessions_dir.join("incomplete.json");
+        let bad_path = sessions_dir.join("corrupted.json");
+        fs::write(&good_path, serde_json::to_string(&mk_report(false)).unwrap()).unwrap();
+        fs::write(&inc_path, serde_json::to_string(&mk_report(true)).unwrap()).unwrap();
+        fs::write(&bad_path, "{ \"schema_version\": \"1.0.0\", \"broken\": ").unwrap();
+
+        let mk_entry = |p: PathBuf, name: &str, incomplete: bool| SessionSummaryEntry {
+            path: p,
+            file_name: name.into(),
+            scenario_name: "1wall 6targets small".into(),
+            scenario_hash: "h".into(),
+            timestamp_utc: "2026-12-06T12:00:00Z".into(),
+            epoch_ms: 1_796_558_400_000,
+            date_label: "2026-12-06 12:00".into(),
+            date_day: "2026-12-06".into(),
+            category: ScenarioCategory::Static,
+            coordinate_system: "view_aligned_target_plane_normalized_uv".into(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            is_incomplete: incomplete,
+            official_score: 900.0,
+            accuracy_pct: 90.0,
+            kills_total: 90,
+            avg_ttk_ms: 500.0,
+            on_target_initial_pct: 70.0,
+            overshoot_pct: 10.0,
+            ldlj: -4.0,
+            path_eff_pct: 90.0,
+            max_on_target_streak_ms: 0.0,
+            modified_epoch_secs: 0,
+            duration_sec: 60.0,
+            cm_per_360: None,
+        };
+
+        let e_good = mk_entry(good_path, "good.json", false);
+        let e_inc = mk_entry(inc_path, "incomplete.json", true);
+        let e_bad = mk_entry(bad_path, "corrupted.json", false);
+
+        // 本地 Agent 导出应只导出 good.json，跳过 incomplete 与 corrupted
+        let res_local = export_sessions_to_ai_coach_with_tier(
+            &dir,
+            &[&e_good, &e_inc, &e_bad],
+            AiReplayDetailTier::Tier1Summary,
+            UiLang::Zh,
+        )
+        .unwrap();
+        assert_eq!(res_local.exported_count, 1);
+        assert_eq!(res_local.skipped_count, 2);
+        assert!(res_local.target_dir.join("2026-12-06").join("good.json").is_file());
+        assert!(!res_local.target_dir.join("2026-12-06").join("corrupted.json").exists());
+
+        // 网页端 CombinedJson 导出同样只包含 1 局且 JSON 合法
+        let res_web = export_sessions_for_web_ai_with_tier(
+            &dir,
+            &[&e_good, &e_inc, &e_bad],
+            WebAiExportFormat::CombinedJson,
+            AiReplayDetailTier::Tier1Summary,
+            UiLang::Zh,
+        )
+        .unwrap();
+        assert_eq!(res_web.exported_count, 1);
+        assert_eq!(res_web.skipped_count, 2);
+        let bundle: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&res_web.output_file).unwrap()).unwrap();
+        assert_eq!(bundle["session_count"], 1);
+
+        // 仅选损坏/不完整对局时应明确拦截报错
+        let err = export_sessions_for_web_ai_with_tier(
+            &dir,
+            &[&e_inc, &e_bad],
+            WebAiExportFormat::MarkdownPrompt,
+            AiReplayDetailTier::Tier1Summary,
+            UiLang::Zh,
+        )
+        .unwrap_err();
+        assert!(err.contains("不完整") || err.contains("损坏"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_beam_l2_digest_uses_na_and_handles_endpoint_kill_empty_proj_and_stale_cleanup() {
+        let dir = std::env::temp_dir().join(format!(
+            "kovaaks_beam_l2_fix_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sessions_dir = dir.join("sessions").join("2026-12-06");
+        fs::create_dir_all(&sessions_dir).unwrap();
+
+        let mut rep = AiCoachSessionReport::default();
+        rep.schema_version = "1.0.0".to_string();
+        rep.session_meta.scenario_name = "Air CELESTIAL No UFO Medium".to_string();
+        rep.session_meta.timestamp_utc = "2026-12-06T14:31:19Z".to_string();
+        rep.session_meta.duration_sec = 4.0;
+        rep.session_meta.integrity_check = crate::types::IntegrityCheck {
+            incomplete_frame_data: false,
+            perf_file_matched: true,
+            official_shots_fired: 400,
+            telemetry_shots_fired: 400,
+            official_shots_hit: 200,
+            telemetry_shots_hit: 200,
+            official_score: 800.0,
+            ..Default::default()
+        };
+        rep.overall_summary.accuracy_pct = 50.0;
+        rep.overall_summary.kills_total = 1;
+        rep.is_beam_tracking_session = true;
+        rep.replay_file = Some("air_beam.replay.json".to_string());
+
+        let rep_path = sessions_dir.join("air_beam.json");
+        fs::write(&rep_path, serde_json::to_string(&rep).unwrap()).unwrap();
+
+        // 构造无有效靶标投影（primary_uid = 0 且 target_catalog 为空）但终点 t=4000ms 有击杀的回放侧车
+        let seq = SessionReplayData {
+            source_start_ms: None,
+            replay_version: crate::types::REPLAY_SCHEMA_VERSION.to_string(),
+            scenario_name: "Air CELESTIAL No UFO Medium".to_string(),
+            session_start_utc_ms: 1_796_567_479_000,
+            duration_ms: 4_000,
+            base_interval_ms: 8,
+            cam_origin_cm: [0, 0, 100],
+            cam_keys: vec![(0, [0, 0, 100])],
+            target_catalog: vec![],
+            frames: vec![
+                crate::types::ReplayFrameTuple(0, 0, 0, 0, vec![], vec![]),
+                crate::types::ReplayFrameTuple(2000, 0, 10, 0, vec![], vec![]),
+                crate::types::ReplayFrameTuple(2000, 0, 20, 0, vec![], vec![]),
+            ],
+            events: vec![crate::types::ReplayCombatEvent {
+                t_offset_ms: 4_000,
+                event_kind: 2,
+                target_uid: 1,
+                plane_du_mm: 0,
+                plane_dv_mm: 0,
+                pitch_centi_deg: 0,
+                yaw_centi_deg: 0,
+            }],
+            is_truncated_window: false,
+            map_boxes: Vec::new(),
+        };
+        fs::write(
+            sessions_dir.join("air_beam.replay.json"),
+            serde_json::to_string(&seq).unwrap(),
+        )
+        .unwrap();
+
+        let entry = SessionSummaryEntry {
+            file_name: "air_beam.json".to_string(),
+            path: rep_path.clone(),
+            scenario_name: "Air CELESTIAL No UFO Medium".to_string(),
+            scenario_hash: "h".to_string(),
+            timestamp_utc: "2026-12-06T14:31:19Z".to_string(),
+            epoch_ms: 1_796_567_479_000,
+            date_label: "2026-12-06 14:31".to_string(),
+            date_day: "2026-12-06".to_string(),
+            category: ScenarioCategory::Tracking,
+            coordinate_system: "view_aligned_target_plane_normalized_uv".to_string(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            is_incomplete: false,
+            accuracy_pct: 50.0,
+            official_score: 800.0,
+            kills_total: 1,
+            avg_ttk_ms: 4000.0,
+            on_target_initial_pct: 0.0,
+            overshoot_pct: 0.0,
+            ldlj: -14.0,
+            path_eff_pct: 0.0,
+            max_on_target_streak_ms: 500.0,
+            modified_epoch_secs: 0,
+            duration_sec: 4.0,
+            cm_per_360: None,
+        };
+
+        let res = export_sessions_to_ai_coach_with_tier(
+            &dir,
+            &[&entry],
+            AiReplayDetailTier::Tier2KeyReplay,
+            UiLang::Zh,
+        )
+        .unwrap();
+        assert_eq!(res.exported_count, 1);
+        let exported_file = res.target_dir.join("2026-12-06").join("air_beam.json");
+        let j: Value = serde_json::from_str(&fs::read_to_string(&exported_file).unwrap()).unwrap();
+        // #11: L2 移除悬空 replay_file 并标明嵌入式摘要状态
+        assert!(j.get("replay_file").is_none(), "L2 不应保留悬空 replay_file");
+        assert_eq!(j["replay_digest_status"], "embedded");
+        let digest = j["replay_ai_digest"].as_str().unwrap();
+        // #1: 光束局分窗 hits/misses 必须输出 NA 而非 0,0
+        assert!(digest.contains(",NA,NA"), "光束分窗应标 NA: {}", digest);
+        assert!(!digest.contains(",0,0\n"), "光束分窗不得把未记录逐发输出为 0,0");
+        // #8b: 最后一个 2s 窗口包含右端点 t=4000ms 的击杀
+        assert!(digest.contains("2-4s,"), "应包含末窗 2-4s");
+        assert!(digest.contains(",1,NA,NA"), "末窗应计入 t=4000ms 的击杀: {}", digest);
+        // #15: 无有效投影时不得输出 0.0% 或 "All sampled frames stayed within <=1.05R"
+        assert!(digest.contains(",NA,") , "无有效投影时在靶率应标 NA");
+        assert!(!digest.contains("All sampled frames stayed within <=1.05R"));
+        assert!(digest.contains("No valid target projections in sampled frames"));
+
+        // #12: 当同一对局后续被判不完整重导时，应清理旧坏导出并从 manifest 移除
+        rep.session_meta.integrity_check.telemetry_shots_fired = 399;
+        fs::write(&rep_path, serde_json::to_string(&rep).unwrap()).unwrap();
+        let mut entry_bad = entry.clone();
+        entry_bad.is_incomplete = true;
+        let _ = export_sessions_to_ai_coach_with_tier(
+            &dir,
+            &[&entry_bad],
+            AiReplayDetailTier::Tier2KeyReplay,
+            UiLang::Zh,
+        );
+        assert!(!exported_file.exists(), "被新规则拒绝的旧导出文件应被清理");
+        let manifest_raw = fs::read_to_string(res.target_dir.join("manifest.json")).unwrap();
+        assert!(!manifest_raw.contains("air_beam.json"), "manifest 应移除已失效的旧导出");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_delete_sessions_from_ai_coach_removes_source_replay_and_exported_manifest_entries() {
+        let save_dir = temp_dir_for_test("ai_coach_delete_sessions");
+        let e1 = mk_entry(&save_dir, "2026-12-06", "del_run_1.json", "Air CELESTIAL No UFO Medium");
+        let e2 = mk_entry(&save_dir, "2026-12-06", "keep_run_2.json", "Air CELESTIAL No UFO Medium");
+
+        // 为 del_run_1 补充回放侧车，并先导出两局使 exported_sessions 与 manifest.json 均存在记录
+        let sidecar1 = e1.path.parent().unwrap().join("del_run_1.replay.json");
+        fs::write(&sidecar1, "{\"frames\":[]}").unwrap();
+        let res_exp = export_sessions_to_ai_coach_with_tier(
+            &save_dir,
+            &[&e1, &e2],
+            AiReplayDetailTier::Tier1Summary,
+            UiLang::Zh,
+        )
+        .unwrap();
+        assert_eq!(res_exp.exported_count, 2);
+
+        let exported1 = res_exp.target_dir.join("2026-12-06").join("del_run_1.json");
+        let exported2 = res_exp.target_dir.join("2026-12-06").join("keep_run_2.json");
+        assert!(exported1.is_file());
+        assert!(exported2.is_file());
+
+        // 删除 e1 后应同时删除原始 JSON、.replay.json、exported 副本并更新 manifest/coach_state
+        let del_res = delete_sessions_from_ai_coach(&save_dir, &[&e1]).unwrap();
+        assert_eq!(del_res.deleted_sessions, 1);
+        assert_eq!(del_res.deleted_files, 2);
+        assert!(!e1.path.exists());
+        assert!(!sidecar1.exists());
+        assert!(!exported1.exists());
+        assert!(e2.path.is_file());
+        assert!(exported2.is_file());
+
+        let manifest_raw = fs::read_to_string(res_exp.target_dir.join("manifest.json")).unwrap();
+        assert!(!manifest_raw.contains("del_run_1.json"));
+        assert!(manifest_raw.contains("keep_run_2.json"));
+
+        // 再删除最后一局 e2 后，空的 sessions/2026-12-06 日期目录应被一并清理
+        let del_res2 = delete_sessions_from_ai_coach(&save_dir, &[&e2]).unwrap();
+        assert_eq!(del_res2.deleted_sessions, 1);
+        assert!(!e2.path.exists());
+        assert!(!save_dir.join("sessions").join("2026-12-06").exists());
+
+        let _ = fs::remove_dir_all(&save_dir);
     }
 }

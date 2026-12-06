@@ -45,7 +45,7 @@ pub(crate) struct PageNavActions {
     pub go_history: bool,
     pub go_rating: bool,
     pub go_settings: bool,
-    pub open_ai_coach_modal: bool,
+    pub go_ai_coach: bool,
     pub jump_to_replay_shot: Option<u32>,
     pub jump_to_shot: Option<(u32, FocusYAxisHint)>,
     /// 概览页训练日历的「每日目标局数」被用户改动，需要主应用落盘持久化
@@ -776,7 +776,7 @@ pub(crate) fn render_overview_page(
                                     ))
                                     .clicked()
                                 {
-                                    actions.open_ai_coach_modal = true;
+                                    actions.go_ai_coach = true;
                                 }
                             });
                         });
@@ -1449,7 +1449,7 @@ pub(crate) fn render_overview_page(
                                         .button(tr(lang, "打开 AI 教练", "Open AI Coach"))
                                         .clicked()
                                     {
-                                        actions.open_ai_coach_modal = true;
+                                        actions.go_ai_coach = true;
                                     }
                                     if ui
                                         .button(tr(lang, "查看能力评分", "View Rating"))
@@ -3736,6 +3736,7 @@ mod tests {
             is_backfill: false,
             is_synthetic: false,
             is_empty_run: false,
+            is_incomplete: false,
             official_score: 100.0,
             accuracy_pct: 90.0,
             kills_total: 80,

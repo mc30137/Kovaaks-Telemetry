@@ -1820,7 +1820,7 @@ def _resolve_route3_replay_sidecar_path(report_fp: str, replay_name: Any) -> Opt
     return None
 
 
-def _format_route3_replay_digest_lines(rep_path: str, tier: str = "L2") -> List[str]:
+def _format_route3_replay_digest_lines(rep_path: str, tier: str = "L2", is_beam: bool = False) -> List[str]:
     """从 `.replay.json` 提取紧凑 2s 节奏时间轴与空枪前 350ms 靶面微距回放，供本地 AI 教练直接阅读。"""
     tier_u = (tier or "L2").strip().upper()
     if tier_u == "L1":
@@ -1949,7 +1949,9 @@ def _format_route3_replay_digest_lines(rep_path: str, tier: str = "L2") -> List[
     events = rep_data.get("events") or []
     misses = [e for e in events if isinstance(e, dict) and e.get("event_kind") == 0]
     out_lines: List[str] = []
-    if misses:
+    if is_beam:
+        out_lines.append("  - 连续光束跟靶会话：逐发事件不记录，权威总命中/总开火请以 session_meta.integrity_check 为准。")
+    elif misses:
         stride = max(1, len(misses) // 10)
         picked = misses[::stride][:10]
         out_lines.append(f"  - 关键空枪前 350ms 靶面微距慢动作回放（抽样 {len(picked)}/{len(misses)} 发，-320ms -> -160ms -> -80ms -> -40ms -> -16ms -> 0ms）：")
@@ -2027,11 +2029,22 @@ def _render_route3_telemetry_section(
     ]
     if valid_3d:
         lines.append(f"- 数据模式：实机 3D 遥测（{coord}）")
-    else:
+    elif coord == "backfilled_rawinput_only_no_3d_target_pos":
         lines.append(
             f"- 数据模式：RawInput 离线回填（{coord}）——无 3D 靶点坐标，"
             "落点分布/质心/径向占比均为 0.0 占位，不得解读为靶心命中；"
             "下方甩枪/反应/平滑度指标仍由真实鼠标轨迹解算，继续有效"
+        )
+    else:
+        ic_incomplete = bool(ic.get("incomplete_frame_data"))
+        ic_fired_off = ic.get("official_shots_fired") or 0
+        ic_fired_tel = ic.get("telemetry_shots_fired") or 0
+        ic_hit_off = ic.get("official_shots_hit") or 0
+        ic_hit_tel = ic.get("telemetry_shots_hit") or 0
+        lines.append(
+            f"- 数据模式：3D 遥测对账不完整（{coord}，非 RawInput 回填；"
+            f"incomplete_frame_data={ic_incomplete}, fired={ic_fired_tel}/{ic_fired_off}, "
+            f"hit={ic_hit_tel}/{ic_hit_off}）——存在漏帧或计数不一致，需先排查采集完整性"
         )
 
     # Task I/J 新增契约：主目标碰撞体形态、场景预算与实际时长、回放侧车
@@ -2111,7 +2124,13 @@ def _render_route3_telemetry_section(
             lines.append(
                 f"- 回放侧车：`{replay_name}`（{rep_kb:.1f} KB，125Hz 2D/3D 双模，按 `{effective_tier}` 提取关键微回放）"
             )
-            lines.extend(_format_route3_replay_digest_lines(rep_path, tier=effective_tier))
+            lines.extend(
+                _format_route3_replay_digest_lines(
+                    rep_path,
+                    tier=effective_tier,
+                    is_beam=bool(best_data.get("is_beam_tracking_session")),
+                )
+            )
         else:
             lines.append(f"- 回放侧车：`{replay_name}`（记录存在但同目录文件缺失）")
     else:
@@ -2323,14 +2342,42 @@ def cmd_exported_brief(
     state = read_coach_state()
     analyzed_set = set(state.get("analyzed", {}).keys())
 
+    manifest_path = os.path.join(exp_dir, "manifest.json")
+    manifest_allowed_files: Optional[set] = None
+    if os.path.isfile(manifest_path):
+        mf = load_json(manifest_path)
+        if isinstance(mf, dict) and isinstance(mf.get("sessions"), list):
+            manifest_allowed_files = set()
+            for item in mf["sessions"]:
+                if isinstance(item, dict):
+                    rel_file = item.get("exported_rel_path") or item.get("file")
+                    if rel_file:
+                        rel_norm = os.path.normpath(os.path.join(BASE_DIR, str(rel_file)))
+                        manifest_allowed_files.add(os.path.normcase(rel_norm))
+
     candidates: List[Tuple[int, str, str, Dict[str, Any]]] = []
     for fp in glob.glob(os.path.join(exp_dir, "**", "*.json"), recursive=True):
         if os.path.basename(fp).lower() == "manifest.json" or fp.lower().endswith(".replay.json"):
+            continue
+        if manifest_allowed_files is not None and os.path.normcase(os.path.normpath(fp)) not in manifest_allowed_files:
             continue
         data = load_json(fp)
         if not isinstance(data, dict):
             continue
         meta = data.get("session_meta") or {}
+        hm = data.get("accuracy_heatmap") or {}
+        ic = meta.get("integrity_check") or {}
+        coord = str(hm.get("coordinate_system") or "")
+        is_backfill = coord == "backfilled_rawinput_only_no_3d_target_pos"
+        has_shot_mismatch = bool(
+            (ic.get("perf_file_matched") or (ic.get("official_shots_fired") or 0) > 0)
+            and (
+                (ic.get("telemetry_shots_fired") or 0) != (ic.get("official_shots_fired") or 0)
+                or (ic.get("telemetry_shots_hit") or 0) != (ic.get("official_shots_hit") or 0)
+            )
+        )
+        if not is_backfill and (ic.get("incomplete_frame_data") or has_shot_mismatch):
+            continue
         scen = (meta.get("scenario_name") or "").strip()
         if scenario_filter and scenario_filter.lower() not in scen.lower():
             continue

@@ -37,6 +37,16 @@ pub struct WorldFrameSnapshot {
     pub damage_total: f32,
     pub active_bots_count: u8,
     pub bots: [BotSnapshot; 16],
+    /// 本帧计数器有实测读数或同一武器的短时保持值。
+    #[serde(default = "default_true")]
+    pub weapon_counter_valid: bool,
+    /// 采样时的武器实例地址，旧帧缺省为零。
+    #[serde(default)]
+    pub weapon_actor_id: u64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for WorldFrameSnapshot {
@@ -50,6 +60,8 @@ impl Default for WorldFrameSnapshot {
             mouse_dy: 0,
             raw_input_events: 0,
             capture_gap: false,
+            weapon_counter_valid: true,
+            weapon_actor_id: 0,
             lmb_pressed: false,
             shots_fired_total: 0,
             shots_hit_total: 0,
@@ -84,6 +96,15 @@ pub struct OfficialPerfSummary {
     pub official_shots_hit: u32,
     pub official_kills: u32,
     pub official_score: f32,
+    /// 相对挑战开始的击杀墙钟毫秒数，包含暂停。
+    #[serde(default)]
+    pub csv_kill_timestamps_ms: Vec<f64>,
+    /// 回合结束的 Unix 墙钟毫秒数。
+    #[serde(default)]
+    pub wall_end_epoch_ms: Option<i64>,
+    /// 官方成绩明确给出了击杀数或有效击杀行。
+    #[serde(default)]
+    pub official_kills_verified: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -103,6 +124,9 @@ pub struct IntegrityCheck {
     /// 开局挂载盲窗基线补偿：命中数补偿量（0 表示未补偿）
     #[serde(default)]
     pub opening_baseline_compensated_hit: u32,
+    /// 长预算场景缺少可独立核验的实测时长。
+    #[serde(default)]
+    pub duration_unverified: bool,
 }
 
 impl IntegrityCheck {

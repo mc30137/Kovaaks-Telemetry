@@ -46,6 +46,55 @@ const STARTUP_PROBE_INTERVAL_MS: f64 = 50.0;
 /// 防止纯菜单（玩家手持武器但不进入挑战）长期高频扫描。
 const STARTUP_FAST_SCAN_MAX_WINDOW_MS: f64 = 3000.0;
 
+/// 局中武器句柄或计数器瞬时读取失败时的最大保持窗口（ms）：
+/// 在 `< 250ms` 内沿用上一有效计数，防止单帧/短窗读取失败产生伪 `0` 并触发 30ms `CounterDropGuard` 假切分。
+const WEAPON_COUNTER_HOLD_MAX_MS: f64 = 250.0;
+
+/// 根据武器计数器读取结果与局内状态解析本帧最终计数器，并同步更新保持状态：
+/// - 读取成功：刷新 `last_valid_counters` 并清空缺失计时；
+/// - 局中（`any_alive_bot == true`）瞬时读取失败且持续 `< WEAPON_COUNTER_HOLD_MAX_MS`：沿用上一次有效计数；
+/// - 其余情形（无存活靶标或持续失败 `>= 250ms`）：清空保持态并回落 `(0, 0, 0.0)`。
+fn resolve_fallback_weapon_counters(
+    clock: &QpcClock,
+    now_ticks: i64,
+    any_alive_bot: bool,
+    read_result: Option<(u32, u32, f32)>,
+    last_valid_counters: &mut Option<(u32, u32, f32)>,
+    miss_since_ticks: &mut Option<i64>,
+) -> (u32, u32, f32, bool) {
+    if let Some(counters) = read_result {
+        *last_valid_counters = Some(counters);
+        *miss_since_ticks = None;
+        return (counters.0, counters.1, counters.2, true);
+    }
+
+    if any_alive_bot {
+        if let Some(prev) = *last_valid_counters {
+            let start_ticks = *miss_since_ticks.get_or_insert(now_ticks);
+            if clock.ticks_to_ms(now_ticks - start_ticks) < WEAPON_COUNTER_HOLD_MAX_MS {
+                return (prev.0, prev.1, prev.2, true);
+            }
+        }
+    }
+
+    *last_valid_counters = None;
+    *miss_since_ticks = None;
+    (0, 0, 0.0, false)
+}
+
+fn bind_weapon_counter_cache(
+    weapon: u64,
+    last_valid_weapon_actor: &mut u64,
+    counters: &mut Option<(u32, u32, f32)>,
+    miss_since: &mut Option<i64>,
+) {
+    if weapon != *last_valid_weapon_actor {
+        *counters = None;
+        *miss_since = None;
+        *last_valid_weapon_actor = weapon;
+    }
+}
+
 /// 胶囊体垂直半高的权威口径：`CharBoundingBox` 的**总半高**（含上下球帽）优先。
 ///
 /// `CylBody` 的静态网格半高只是圆柱躯干高度，不能直接当胶囊半高：
@@ -128,6 +177,18 @@ struct StartupScanState {
     last_probe_ticks: Option<i64>,
     /// 上一次观测到的武器句柄（用于识别挂载 / 换实例跃变）
     last_weapon_actor: u64,
+    had_alive_bot: bool,
+}
+
+impl StartupScanState {
+    fn observe_targets(&mut self, now_ticks: i64, alive: bool) {
+        if alive {
+            self.window_start_ticks = None;
+        } else if self.had_alive_bot {
+            self.window_start_ticks = Some(now_ticks);
+        }
+        self.had_alive_bot = alive;
+    }
 }
 
 /// 供 `dump-inspector` 取证开局挂载缺口的武器句柄与计数器首读值
@@ -277,6 +338,11 @@ pub struct MemorySampler {
     tick_counter: usize,
     /// 开局快扫状态机（无已注册 Bot 时按 50ms 探测 UWorld / Pawn / 武器跃变）
     startup_scan: StartupScanState,
+    /// 最近一次成功读到的武器累计计数（用于局中瞬时读失败兜底，防触发 30ms 假重置）
+    last_valid_counters: Option<(u32, u32, f32)>,
+    last_valid_weapon_actor: u64,
+    /// 武器计数器连续读取失败的起始 QPC tick（超时后清空兜底）
+    weapon_read_miss_since_ticks: Option<i64>,
     // 反射解析出的 KovaaK's 专用偏移
     pub gamestate_characters_off: u32,
     pub pawn_weapon_handler_off: u32,
@@ -320,6 +386,9 @@ impl MemorySampler {
             last_actor_scan_ticks: None,
             tick_counter: 0,
             startup_scan: StartupScanState::default(),
+            last_valid_counters: None,
+            last_valid_weapon_actor: 0,
+            weapon_read_miss_since_ticks: None,
             gamestate_characters_off: 0x02F0,
             pawn_weapon_handler_off: 0x05B8,
             pawn_cached_weapons_off: 0x0940,
@@ -462,15 +531,15 @@ impl MemorySampler {
             let nw_count: i32 = proc
                 .read_val(wh + self.wh_native_weapons_off as u64 + 8)
                 .unwrap_or(0);
-            let cur_idx: i32 = proc
-                .read_val(wh + self.wh_current_weapon_num_off as u64)
-                .unwrap_or(0);
-            if nw_data != 0 && nw_count > 0 {
-                let idx = if (0..nw_count).contains(&cur_idx) {
-                    cur_idx as u64
-                } else {
-                    0
-                };
+            let current = proc.read_val::<i32>(wh + self.wh_current_weapon_num_off as u64);
+            if current.is_none()
+                && player_pawn == self.cached_player.player_pawn
+                && self.read_weapon_counters(proc).is_some()
+            {
+                return self.cached_player.weapon_actor;
+            }
+            if let Some(idx) = current.filter(|i| nw_data != 0 && (0..nw_count).contains(i)) {
+                let idx = idx as u64;
                 let w = proc.read_val(nw_data + idx * 8).unwrap_or(0);
                 if w != 0 {
                     return w;
@@ -966,17 +1035,22 @@ impl MemorySampler {
             let hit_idx = (hit_off - base_off) as usize;
             let fired_idx = (fired_off - base_off) as usize;
             let dmg_idx = (dmg_off - base_off) as usize;
-            let shots_hit_total =
-                i32::from_le_bytes(wbuf[hit_idx..hit_idx + 4].try_into().ok()?).max(0) as u32;
-            let shots_fired_total =
-                i32::from_le_bytes(wbuf[fired_idx..fired_idx + 4].try_into().ok()?).max(0) as u32;
+            let shots_hit_total = u32::try_from(i32::from_le_bytes(
+                wbuf[hit_idx..hit_idx + 4].try_into().ok()?,
+            ))
+            .ok()?;
+            let shots_fired_total = u32::try_from(i32::from_le_bytes(
+                wbuf[fired_idx..fired_idx + 4].try_into().ok()?,
+            ))
+            .ok()?;
             let damage_total = f32::from_le_bytes(wbuf[dmg_idx..dmg_idx + 4].try_into().ok()?);
             return Some((shots_fired_total, shots_hit_total, damage_total));
         }
 
         // 若三字段跨度超过 64 字节，安全回退为三次独立读取，绝不越界 Panic
-        let shots_hit_total = proc.read_val::<i32>(weap + hit_off as u64)?.max(0) as u32;
-        let shots_fired_total = proc.read_val::<i32>(weap + fired_off as u64)?.max(0) as u32;
+        let shots_hit_total = u32::try_from(proc.read_val::<i32>(weap + hit_off as u64)?).ok()?;
+        let shots_fired_total =
+            u32::try_from(proc.read_val::<i32>(weap + fired_off as u64)?).ok()?;
         let damage_total = proc.read_val::<f32>(weap + dmg_off as u64).unwrap_or(0.0);
         Some((shots_fired_total, shots_hit_total, damage_total))
     }
@@ -1008,6 +1082,8 @@ impl MemorySampler {
             self.non_bot_actors_cache.clear();
             self.bot_geometry_cache.clear();
             self.cached_bots.clear();
+            self.last_valid_counters = None;
+            self.weapon_read_miss_since_ticks = None;
         }
 
         let gi: u64 = proc
@@ -1032,8 +1108,16 @@ impl MemorySampler {
         if player_pawn != self.cached_player.player_pawn {
             self.non_bot_actors_cache.clear();
             self.bot_geometry_cache.clear();
+            self.last_valid_counters = None;
+            self.weapon_read_miss_since_ticks = None;
         }
         let weapon_actor = self.resolve_weapon_actor(proc, player_pawn);
+        bind_weapon_counter_cache(
+            weapon_actor,
+            &mut self.last_valid_weapon_actor,
+            &mut self.last_valid_counters,
+            &mut self.weapon_read_miss_since_ticks,
+        );
 
         self.cached_player = CachedPlayerHandles {
             uworld,
@@ -1215,16 +1299,12 @@ impl MemorySampler {
         timestamp_ms: f64,
     ) -> Option<WorldFrameSnapshot> {
         let now_ticks = self.clock.now_ticks();
-        let any_alive_bot = self.cached_bots.iter().any(|b| b.health > 0.0);
+        let previously_alive = self.startup_scan.had_alive_bot;
 
         // 0. 开局轻量探测：无存活靶标时按 50ms 探测 UWorld / Pawn / 武器跃变，
         //    发现开局信号即开启快扫窗口并强制本次完整重扫（详见 probe_startup_transition）。
-        self.probe_startup_transition(proc, now_ticks, !any_alive_bot);
+        self.probe_startup_transition(proc, now_ticks, !previously_alive);
 
-        // 已有存活靶标说明 Bot 已挂载完成，快扫窗口使命结束，关闭以避免多余高频扫描
-        if any_alive_bot {
-            self.startup_scan.window_start_ticks = None;
-        }
         // 快扫窗口到期自动回落（防纯菜单长期高频扫描）
         let startup_fast_scan = match self.startup_scan.window_start_ticks {
             Some(t0) => {
@@ -1238,7 +1318,7 @@ impl MemorySampler {
             None => false,
         };
         let rescan_interval_ms = resolve_rescan_interval_ms(
-            any_alive_bot,
+            previously_alive,
             self.cached_player.weapon_actor,
             startup_fast_scan,
         );
@@ -1275,10 +1355,20 @@ impl MemorySampler {
         // 2. 原子消费 RawInput 鼠标增量（< 10 ns）
         let (mouse_dx, mouse_dy, lmb_pressed) = raw_input.consume_frame_delta();
 
-        // 3. 单次 36 字节 ReadProcessMemory 读取 WeaponParentActor 本局统计计数器
-        let (shots_fired_total, shots_hit_total, damage_total) =
-            self.read_weapon_counters(proc).unwrap_or((0, 0, 0.0));
-
+        // 3. 单次 36 字节 ReadProcessMemory 读取 WeaponParentActor 本局统计计数器；
+        //    读取失败且曾挂载过武器时立即尝试重解析武器句柄，仍失败则由 250ms 保持窗口兜底防假重置。
+        let mut read_counters = self.read_weapon_counters(proc);
+        if read_counters.is_none()
+            && self.cached_player.weapon_actor != 0
+            && self.cached_player.player_pawn != 0
+        {
+            let refreshed = self.resolve_weapon_actor(proc, self.cached_player.player_pawn);
+            self.cached_player.weapon_actor = refreshed;
+            self.startup_scan.last_weapon_actor = refreshed;
+            if refreshed != 0 {
+                read_counters = self.read_weapon_counters(proc);
+            }
+        }
         // 4. Bot 快照读取：每个 Bot 单次批量读取 RootComponent（含 RelativeLocation、RelativeScale3D、ComponentVelocity）
         let mut bots = [BotSnapshot::default(); MAX_TRACKED_BOTS];
         let mut active_bots_count = 0usize;
@@ -1339,7 +1429,27 @@ impl MemorySampler {
             }
         }
 
+        let alive = active_bots_count > 0;
+        self.startup_scan.observe_targets(now_ticks, alive);
+        bind_weapon_counter_cache(
+            self.cached_player.weapon_actor,
+            &mut self.last_valid_weapon_actor,
+            &mut self.last_valid_counters,
+            &mut self.weapon_read_miss_since_ticks,
+        );
+        let (shots_fired_total, shots_hit_total, damage_total, weapon_counter_valid) =
+            resolve_fallback_weapon_counters(
+                &self.clock,
+                now_ticks,
+                alive,
+                read_counters,
+                &mut self.last_valid_counters,
+                &mut self.weapon_read_miss_since_ticks,
+            );
+
         Some(WorldFrameSnapshot {
+            weapon_counter_valid,
+            weapon_actor_id: self.cached_player.weapon_actor,
             timestamp_ms,
             cam_pos,
             cam_rot,
@@ -1613,5 +1723,106 @@ mod tests {
         // 未初始化 (0.0) 或非有限数值不得误杀
         assert!(!is_non_target_helper_bot(false, 0.0));
         assert!(!is_non_target_helper_bot(false, f32::NAN));
+    }
+
+    #[test]
+    fn legacy_frame_defaults_keep_valid_counters_and_unknown_weapon() {
+        let frame = WorldFrameSnapshot::default();
+        assert!(frame.weapon_counter_valid);
+        assert_eq!(frame.weapon_actor_id, 0);
+        let mut json = serde_json::to_value(frame).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("weapon_counter_valid");
+        fields.remove("weapon_actor_id");
+        let legacy: WorldFrameSnapshot = serde_json::from_value(json).unwrap();
+        assert!(legacy.weapon_counter_valid);
+        assert_eq!(legacy.weapon_actor_id, 0);
+    }
+
+    #[test]
+    fn last_target_loss_starts_one_bounded_window() {
+        let mut scan = StartupScanState::default();
+        scan.observe_targets(10, true);
+        scan.observe_targets(20, false);
+        scan.observe_targets(30, false);
+        assert_eq!(scan.window_start_ticks, Some(20));
+        scan.observe_targets(40, true);
+        assert_eq!(scan.window_start_ticks, None);
+    }
+
+    #[test]
+    fn new_weapon_discards_held_counters_and_timer() {
+        let mut actor = 42;
+        let mut held = Some((100, 80, 5.0));
+        let mut since = Some(10);
+        bind_weapon_counter_cache(42, &mut actor, &mut held, &mut since);
+        assert!(held.is_some());
+        bind_weapon_counter_cache(43, &mut actor, &mut held, &mut since);
+        assert_eq!((actor, held, since), (43, None, None));
+    }
+
+    #[test]
+    fn test_weapon_counter_fallback_holds_brief_glitches_and_expires_after_250ms() {
+        let clock = QpcClock::new();
+        let mut last_valid = None;
+        let mut miss_since = None;
+
+        // 先建立有效基线
+        let t0 = clock.now_ticks();
+        let c0 = resolve_fallback_weapon_counters(
+            &clock,
+            t0,
+            true,
+            Some((42, 35, 3500.0)),
+            &mut last_valid,
+            &mut miss_since,
+        );
+        assert_eq!(c0, (42, 35, 3500.0, true));
+
+        // 局中瞬时读取失败（0ms / 50ms < 250ms）：应保持 42 不归零
+        let t1 = t0 + ((clock.freq as f64 * 0.05) as i64);
+        let c1 = resolve_fallback_weapon_counters(
+            &clock,
+            t1,
+            true,
+            None,
+            &mut last_valid,
+            &mut miss_since,
+        );
+        assert_eq!(c1, (42, 35, 3500.0, true));
+        assert!(miss_since.is_some());
+
+        // 超过 250ms（300ms）：应清空兜底并返回 (0, 0, 0.0)
+        let t2 = t1 + ((clock.freq as f64 * 0.30) as i64);
+        let c2 = resolve_fallback_weapon_counters(
+            &clock,
+            t2,
+            true,
+            None,
+            &mut last_valid,
+            &mut miss_since,
+        );
+        assert_eq!(c2, (0, 0, 0.0, false));
+        assert!(last_valid.is_none());
+
+        // 无存活靶标时即使刚失读也立即归零，不拖尾到下一局
+        let _ = resolve_fallback_weapon_counters(
+            &clock,
+            t2,
+            true,
+            Some((10, 8, 800.0)),
+            &mut last_valid,
+            &mut miss_since,
+        );
+        let c3 = resolve_fallback_weapon_counters(
+            &clock,
+            t2 + 10,
+            false,
+            None,
+            &mut last_valid,
+            &mut miss_since,
+        );
+        assert_eq!(c3, (0, 0, 0.0, false));
+        assert!(last_valid.is_none());
     }
 }

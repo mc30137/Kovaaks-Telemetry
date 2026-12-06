@@ -321,6 +321,7 @@ pub(crate) struct SessionSummaryEntry {
     pub(crate) is_backfill: bool,
     pub(crate) is_synthetic: bool,
     pub(crate) is_empty_run: bool,
+    pub(crate) is_incomplete: bool,
     pub(crate) official_score: f32,
     pub(crate) accuracy_pct: f32,
     pub(crate) kills_total: u32,
@@ -391,9 +392,17 @@ struct LightSessionMeta {
 struct LightIntegrityCheck {
     official_score: f32,
     #[serde(default)]
+    incomplete_frame_data: bool,
+    #[serde(default)]
+    perf_file_matched: bool,
+    #[serde(default)]
     official_shots_fired: u32,
     #[serde(default)]
     telemetry_shots_fired: u32,
+    #[serde(default)]
+    official_shots_hit: u32,
+    #[serde(default)]
+    telemetry_shots_hit: u32,
 }
 
 #[derive(Deserialize)]
@@ -975,11 +984,15 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         .unwrap_or_default();
     let is_backfill = is_backfill_coordinate_system(&coordinate_system);
     let is_synthetic = is_synthetic_scenario_hash(&hdr.session_meta.scenario_hash);
-    let max_shots_fired = hdr
-        .session_meta
-        .integrity_check
+    let ic_hdr = &hdr.session_meta.integrity_check;
+    let is_incomplete = !is_backfill
+        && (ic_hdr.incomplete_frame_data
+            || ((ic_hdr.perf_file_matched || ic_hdr.official_shots_fired > 0)
+                && (ic_hdr.telemetry_shots_fired != ic_hdr.official_shots_fired
+                    || ic_hdr.telemetry_shots_hit != ic_hdr.official_shots_hit)));
+    let max_shots_fired = ic_hdr
         .official_shots_fired
-        .max(hdr.session_meta.integrity_check.telemetry_shots_fired);
+        .max(ic_hdr.telemetry_shots_fired);
     let is_empty_run = max_shots_fired == 0;
     // 防护已落盘的历史光束跟靶伪击杀 JSON（shots_fired >= 2000 && kills_total <= 2 && avg_ttk_ms < 500.0）
     let (kills_total, avg_ttk_ms) = if ttk_sample_valid_with_shots(
@@ -1023,6 +1036,7 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         is_backfill,
         is_synthetic,
         is_empty_run,
+        is_incomplete,
         official_score: hdr.session_meta.integrity_check.official_score,
         accuracy_pct: hdr.overall_summary.accuracy_pct,
         kills_total,
@@ -2698,6 +2712,7 @@ pub(crate) fn aggregate_same_scenario_reports(
                 official_score: avg_score,
                 opening_baseline_compensated_fired: comp_fired_sum,
                 opening_baseline_compensated_hit: comp_hit_sum,
+                duration_unverified: false,
             },
             sensitivity: last.session_meta.sensitivity.clone(),
         },
@@ -3027,6 +3042,7 @@ mod tests {
                 is_backfill: false,
                 is_synthetic: synth,
                 is_empty_run: false,
+                is_incomplete: false,
                 official_score: score,
                 accuracy_pct: acc,
                 kills_total: 100,

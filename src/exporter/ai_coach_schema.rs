@@ -63,17 +63,41 @@ fn estimate_raw_input_rate_hz(frames: &[WorldFrameSnapshot]) -> f32 {
 }
 
 /// 计算帧序列中武器计数器的累计正向增量跨度 `(fired_span, hit_span)`。
-/// 用于连续光束/追踪武器（~50Hz 批量写内存，每批 ~10 tick）的对账口径对齐。
+/// 跳过无效计数帧；若同武器发生明确重置（如未切分的上一回合残留 900→0），重置高水位以累计新回合增量，
+/// 而单帧无效抖动已被 `weapon_counter_valid = false` 过滤，不会重复累加。
 fn compute_counter_spans(frames: &[WorldFrameSnapshot]) -> (u32, u32) {
     let mut fired_span = 0u32;
     let mut hit_span = 0u32;
-    for w in frames.windows(2) {
-        if w[1].shots_fired_total > w[0].shots_fired_total {
-            fired_span =
-                fired_span.saturating_add(w[1].shots_fired_total - w[0].shots_fired_total);
+    let mut cur_weapon: Option<u64> = None;
+    let mut prev_fired = 0u32;
+    let mut prev_hit = 0u32;
+
+    for f in frames {
+        if !f.weapon_counter_valid {
+            continue;
         }
-        if w[1].shots_hit_total > w[0].shots_hit_total {
-            hit_span = hit_span.saturating_add(w[1].shots_hit_total - w[0].shots_hit_total);
+        if let Some(prev_w) = cur_weapon {
+            if f.weapon_actor_id != 0 && prev_w != 0 && f.weapon_actor_id != prev_w {
+                cur_weapon = Some(f.weapon_actor_id);
+                prev_fired = f.shots_fired_total;
+                prev_hit = f.shots_hit_total;
+                continue;
+            }
+            if f.shots_fired_total > prev_fired {
+                fired_span = fired_span.saturating_add(f.shots_fired_total - prev_fired);
+            }
+            if f.shots_hit_total > prev_hit {
+                hit_span = hit_span.saturating_add(f.shots_hit_total - prev_hit);
+            }
+            prev_fired = f.shots_fired_total;
+            prev_hit = f.shots_hit_total;
+            if prev_w == 0 && f.weapon_actor_id != 0 {
+                cur_weapon = Some(f.weapon_actor_id);
+            }
+        } else {
+            cur_weapon = Some(f.weapon_actor_id);
+            prev_fired = f.shots_fired_total;
+            prev_hit = f.shots_hit_total;
         }
     }
     (fired_span, hit_span)
@@ -120,17 +144,27 @@ pub(crate) fn detect_beam_tracking_session(
         return false;
     }
 
-    // 逐对帧扫描计数器正增量：记录事件时刻与「批量写入」（单帧增量 >= 2）事件数
+    // 逐对有效帧扫描计数器正增量：记录事件时刻与「批量写入」（单帧增量 >= 2）事件数
     let mut inc_timestamps: Vec<f64> = Vec::new();
     let mut batch_events: usize = 0;
-    for w in frames.windows(2) {
-        if w[1].shots_fired_total > w[0].shots_fired_total {
-            let delta = w[1].shots_fired_total - w[0].shots_fired_total;
-            inc_timestamps.push(w[1].timestamp_ms);
-            if delta >= BEAM_BATCH_DELTA_THRESHOLD {
-                batch_events += 1;
+    let mut prev_valid: Option<&WorldFrameSnapshot> = None;
+    for f in frames {
+        if !f.weapon_counter_valid {
+            continue;
+        }
+        if let Some(prev) = prev_valid {
+            let same_weapon = prev.weapon_actor_id == 0
+                || f.weapon_actor_id == 0
+                || prev.weapon_actor_id == f.weapon_actor_id;
+            if same_weapon && f.shots_fired_total > prev.shots_fired_total {
+                let delta = f.shots_fired_total - prev.shots_fired_total;
+                inc_timestamps.push(f.timestamp_ms);
+                if delta >= BEAM_BATCH_DELTA_THRESHOLD {
+                    batch_events += 1;
+                }
             }
         }
+        prev_valid = Some(f);
     }
 
     let total_inc_events = inc_timestamps.len();
@@ -153,15 +187,15 @@ pub(crate) fn detect_beam_tracking_session(
         return true;
     }
 
-    // 签名二：批量写入（Whisphere 型），并要求跨度显著大于事件数
+    // 签名二：批量写入（Whisphere 型），覆盖恰好 `+2` 连续批写使 span == 2x 的边界情况
     if median_interval_ms > BEAM_MAX_MEDIAN_BATCH_MS {
         return false;
     }
-    let span_exceeds_inc = counter_fired_span
-        > (total_inc_events as u32).saturating_mul(BEAM_SPAN_TO_EVENT_MULTIPLIER);
-    let span_exceeds_proj = event_fired == 0
-        || counter_fired_span > event_fired.saturating_mul(BEAM_SPAN_TO_EVENT_MULTIPLIER);
-    if !span_exceeds_inc || !span_exceeds_proj {
+    let span_matches_batch_inc = counter_fired_span
+        >= (total_inc_events as u32).saturating_mul(BEAM_SPAN_TO_EVENT_MULTIPLIER);
+    let span_matches_batch_proj = event_fired == 0
+        || counter_fired_span >= event_fired.saturating_mul(BEAM_SPAN_TO_EVENT_MULTIPLIER);
+    if !span_matches_batch_inc || !span_matches_batch_proj {
         return false;
     }
     let batch_ratio = batch_events as f64 / total_inc_events as f64;
@@ -198,18 +232,32 @@ fn compute_opening_baseline(
     counter_hit_span: u32,
     perf: Option<&OfficialPerfSummary>,
 ) -> OpeningBaseline {
-    if !is_beam_tracking_session || frames.len() < 2 {
+    if !is_beam_tracking_session {
         return OpeningBaseline::default();
     }
 
-    let first_fired = frames.first().map(|f| f.shots_fired_total).unwrap_or(0);
+    let valid_frames: Vec<&WorldFrameSnapshot> =
+        frames.iter().filter(|f| f.weapon_counter_valid).collect();
+    if valid_frames.len() < 2 {
+        return OpeningBaseline::default();
+    }
+
+    let first_fired = valid_frames[0].shots_fired_total;
     if first_fired == 0 {
         return OpeningBaseline::default();
     }
+    let first_hit = valid_frames[0].shots_hit_total;
+    if first_hit > first_fired {
+        return OpeningBaseline::default();
+    }
 
-    // 帧窗内计数器出现回落 => 混入上一回合残留帧，首帧基线不可采信
-    let monotonic = frames.windows(2).all(|w| {
-        w[1].shots_fired_total >= w[0].shots_fired_total
+    // 有效帧窗内同武器计数器出现回落 => 混入上一回合残留帧，首帧基线不可采信
+    let monotonic = valid_frames.windows(2).all(|w| {
+        let same_weapon = w[0].weapon_actor_id == 0
+            || w[1].weapon_actor_id == 0
+            || w[0].weapon_actor_id == w[1].weapon_actor_id;
+        same_weapon
+            && w[1].shots_fired_total >= w[0].shots_fired_total
             && w[1].shots_hit_total >= w[0].shots_hit_total
     });
     if !monotonic {
@@ -224,8 +272,12 @@ fn compute_opening_baseline(
     }
 
     let fired = first_fired.min(p.official_shots_fired.saturating_sub(counter_fired_span));
-    let first_hit = frames.first().map(|f| f.shots_hit_total).unwrap_or(0);
-    let hit = first_hit.min(p.official_shots_hit.saturating_sub(counter_hit_span));
+    if fired == 0 {
+        return OpeningBaseline::default();
+    }
+    let hit = first_hit
+        .min(p.official_shots_hit.saturating_sub(counter_hit_span))
+        .min(fired);
 
     OpeningBaseline { fired, hit }
 }
@@ -303,6 +355,191 @@ fn apply_geometry_fallback(heatmap: &mut AccuracyHeatmap, frames: &[WorldFrameSn
     let aspect = heatmap.primary_target_aspect;
     if kind == 1 && aspect > 0.01 && aspect < 1.0 {
         heatmap.primary_target_aspect = (1.0 + aspect).clamp(1.0, 5.0);
+    }
+}
+
+#[inline]
+fn zero_if_non_finite_f32(v: &mut f32) {
+    if !v.is_finite() {
+        *v = 0.0;
+    }
+}
+
+#[inline]
+fn zero_if_non_finite_f64(v: &mut f64) {
+    if !v.is_finite() {
+        *v = 0.0;
+    }
+}
+
+/// 递归清洗报告中所有浮点字段的非有限值（`NaN` / `±Inf` → `0.0`），
+/// 防止 `serde_json` 序列化出 `null` 或非标准浮点导致外部 AI 判为数据损坏。
+pub fn sanitize_report_non_finite(report: &mut AiCoachSessionReport) {
+    zero_if_non_finite_f64(&mut report.session_meta.duration_sec);
+    zero_if_non_finite_f64(&mut report.session_meta.scenario_budget_sec);
+    zero_if_non_finite_f32(&mut report.session_meta.sampling_rate_hz);
+    zero_if_non_finite_f32(&mut report.session_meta.raw_input_rate_hz);
+    zero_if_non_finite_f32(&mut report.session_meta.fov_horizontal);
+    zero_if_non_finite_f32(&mut report.session_meta.integrity_check.official_score);
+    if let Some(ref mut sens) = report.session_meta.sensitivity {
+        zero_if_non_finite_f32(&mut sens.empirical_sensor_angle_deg);
+        zero_if_non_finite_f32(&mut sens.sensor_angle_east_median_deg);
+        zero_if_non_finite_f32(&mut sens.sensor_angle_west_median_deg);
+        zero_if_non_finite_f32(&mut sens.empirical_pitch_cm_per_360);
+        zero_if_non_finite_f32(&mut sens.empirical_pitch_r2);
+        zero_if_non_finite_f32(&mut sens.horizontal_sens);
+        zero_if_non_finite_f32(&mut sens.cm_per_360);
+        zero_if_non_finite_f32(&mut sens.empirical_cm_per_360);
+        zero_if_non_finite_f32(&mut sens.empirical_yaw_r2);
+    }
+
+    zero_if_non_finite_f32(&mut report.overall_summary.accuracy_pct);
+    zero_if_non_finite_f32(&mut report.overall_summary.avg_ttk_ms);
+    zero_if_non_finite_f32(&mut report.overall_summary.median_ttk_ms);
+    zero_if_non_finite_f32(&mut report.overall_summary.p90_ttk_ms);
+
+    let hm = &mut report.accuracy_heatmap;
+    zero_if_non_finite_f32(&mut hm.hit_centroid.u);
+    zero_if_non_finite_f32(&mut hm.hit_centroid.v);
+    zero_if_non_finite_f32(&mut hm.miss_centroid.u);
+    zero_if_non_finite_f32(&mut hm.miss_centroid.v);
+    zero_if_non_finite_f32(&mut hm.spread_std.u_std);
+    zero_if_non_finite_f32(&mut hm.spread_std.v_std);
+    zero_if_non_finite_f32(&mut hm.quadrant_distribution_pct.top_right);
+    zero_if_non_finite_f32(&mut hm.quadrant_distribution_pct.top_left);
+    zero_if_non_finite_f32(&mut hm.quadrant_distribution_pct.bottom_left);
+    zero_if_non_finite_f32(&mut hm.quadrant_distribution_pct.bottom_right);
+    zero_if_non_finite_f32(&mut hm.radial_zone_pct.bullseye_0_to_0_33);
+    zero_if_non_finite_f32(&mut hm.radial_zone_pct.inner_ring_0_33_to_0_66);
+    zero_if_non_finite_f32(&mut hm.radial_zone_pct.outer_edge_0_66_to_1_0);
+    zero_if_non_finite_f32(&mut hm.radial_zone_pct.near_miss_1_0_to_1_5);
+    zero_if_non_finite_f32(&mut hm.radial_zone_pct.far_miss_gt_1_5);
+    zero_if_non_finite_f32(&mut hm.miss_direction_rose_deg.e_0);
+    zero_if_non_finite_f32(&mut hm.miss_direction_rose_deg.ne_45);
+    zero_if_non_finite_f32(&mut hm.miss_direction_rose_deg.n_90);
+    zero_if_non_finite_f32(&mut hm.miss_direction_rose_deg.nw_135);
+    zero_if_non_finite_f32(&mut hm.miss_direction_rose_deg.w_180);
+    zero_if_non_finite_f32(&mut hm.miss_direction_rose_deg.sw_225);
+    zero_if_non_finite_f32(&mut hm.miss_direction_rose_deg.s_270);
+    zero_if_non_finite_f32(&mut hm.miss_direction_rose_deg.se_315);
+    zero_if_non_finite_f32(&mut hm.primary_target_aspect);
+    if let Some(ref mut grid) = hm.tracking_density_grid {
+        zero_if_non_finite_f32(&mut grid.extent_r);
+    }
+    if let Some(ref mut fgrid) = hm.fov_zone_grid {
+        zero_if_non_finite_f32(&mut fgrid.center_ttfm_ms);
+        zero_if_non_finite_f32(&mut fgrid.peripheral_ttfm_ms);
+        for c in &mut fgrid.cells {
+            zero_if_non_finite_f32(&mut c.acc_pct);
+            zero_if_non_finite_f32(&mut c.avg_ttfm_ms);
+            zero_if_non_finite_f32(&mut c.avg_ttfs_ms);
+        }
+    }
+
+    let fk = &mut report.flick_kinetics;
+    zero_if_non_finite_f32(&mut fk.avg_flick_angle_deg);
+    zero_if_non_finite_f32(&mut fk.avg_peak_angular_velocity_deg_s);
+    zero_if_non_finite_f32(&mut fk.initial_landing_classification_pct.on_target_initial);
+    zero_if_non_finite_f32(&mut fk.initial_landing_classification_pct.overshoot);
+    zero_if_non_finite_f32(&mut fk.initial_landing_classification_pct.undershoot);
+    zero_if_non_finite_f32(&mut fk.avg_overshoot_magnitude_deg);
+    zero_if_non_finite_f32(&mut fk.avg_undershoot_magnitude_deg);
+    zero_if_non_finite_f32(&mut fk.avg_micro_correction_duration_ms);
+    zero_if_non_finite_f32(&mut fk.miss_timing_breakdown.early_click_pct);
+    zero_if_non_finite_f32(&mut fk.miss_timing_breakdown.late_click_pct);
+    zero_if_non_finite_f32(&mut fk.miss_timing_breakdown.trajectory_miss_pct);
+    zero_if_non_finite_f32(&mut fk.miss_timing_breakdown.avg_early_lead_ms);
+    zero_if_non_finite_f32(&mut fk.miss_timing_breakdown.avg_late_lag_ms);
+
+    let rf = &mut report.reaction_time_funnel_ms;
+    zero_if_non_finite_f32(&mut rf.ttfm_visual_confirmation_avg);
+    zero_if_non_finite_f32(&mut rf.primary_flick_transit_avg);
+    zero_if_non_finite_f32(&mut rf.micro_correction_avg);
+    zero_if_non_finite_f32(&mut rf.trigger_confirmation_delay_avg);
+    zero_if_non_finite_f32(&mut rf.total_ttfs_avg);
+
+    let tr = &mut report.tracking_analysis;
+    zero_if_non_finite_f32(&mut tr.core_tracking_pct);
+    zero_if_non_finite_f32(&mut tr.edge_tracking_pct);
+    zero_if_non_finite_f32(&mut tr.leading_exit_pct);
+    zero_if_non_finite_f32(&mut tr.lagging_exit_pct);
+    zero_if_non_finite_f32(&mut tr.avg_reacquisition_ms);
+    zero_if_non_finite_f32(&mut tr.anticipation_reversal_pct);
+    zero_if_non_finite_f32(&mut tr.observed_ms);
+    zero_if_non_finite_f32(&mut tr.velocity_gain_mean);
+    if let Some([p25, p75]) = tr.velocity_gain_p25_p75.as_mut() {
+        zero_if_non_finite_f32(p25);
+        zero_if_non_finite_f32(p75);
+    }
+    zero_if_non_finite_f32(&mut tr.reversal_reaction_latency_ms_avg);
+    zero_if_non_finite_f32(&mut tr.steady_state_rmse_deg);
+    zero_if_non_finite_f32(&mut tr.time_on_target_pct);
+    zero_if_non_finite_f32(&mut tr.max_on_target_streak_ms);
+    if let Some(ref mut d8) = tr.directional_8way {
+        for s in [
+            &mut d8.e, &mut d8.ne, &mut d8.n, &mut d8.nw, &mut d8.w, &mut d8.sw, &mut d8.s,
+            &mut d8.se,
+        ] {
+            zero_if_non_finite_f32(&mut s.duration_sec);
+            zero_if_non_finite_f32(&mut s.time_on_target_pct);
+            zero_if_non_finite_f32(&mut s.velocity_gain_mean);
+            zero_if_non_finite_f32(&mut s.rmse_deg);
+            zero_if_non_finite_f32(&mut s.avg_target_speed_deg_s);
+            zero_if_non_finite_f32(&mut s.lag_pct);
+            zero_if_non_finite_f32(&mut s.lead_pct);
+        }
+    }
+
+    let sm = &mut report.smoothness_and_mechanics;
+    zero_if_non_finite_f32(&mut sm.log_dimensionless_jerk_avg);
+    zero_if_non_finite_f32(&mut sm.velocity_cv_steady);
+    zero_if_non_finite_f32(&mut sm.high_freq_tremor_8_25hz_power_ratio);
+    zero_if_non_finite_f32(&mut sm.avg_angular_velocity_deg_s);
+    zero_if_non_finite_f32(&mut sm.max_angular_velocity_deg_s);
+    zero_if_non_finite_f32(&mut sm.click_disturbance.avg_pre_click_12ms_drift_norm);
+
+    let sw = &mut report.target_switching;
+    zero_if_non_finite_f32(&mut sw.avg_path_efficiency_ratio);
+    zero_if_non_finite_f32(&mut sw.avg_overkill_stop_delay_ms);
+    zero_if_non_finite_f32(&mut sw.nearest_neighbor_selection_optimality_pct);
+
+    let d8 = &mut report.directional_anisotropy_8way;
+    for s in [
+        &mut d8.e, &mut d8.ne, &mut d8.n, &mut d8.nw, &mut d8.w, &mut d8.sw, &mut d8.s,
+        &mut d8.se,
+    ] {
+        zero_if_non_finite_f32(&mut s.acc_pct);
+        zero_if_non_finite_f32(&mut s.overshoot_pct);
+        zero_if_non_finite_f32(&mut s.undershoot_pct);
+        zero_if_non_finite_f32(&mut s.avg_peak_vel);
+        zero_if_non_finite_f32(&mut s.path_eff);
+    }
+
+    for seg in &mut report.intra_run_fatigue_segments {
+        zero_if_non_finite_f64(&mut seg.window_sec[0]);
+        zero_if_non_finite_f64(&mut seg.window_sec[1]);
+        zero_if_non_finite_f32(&mut seg.acc_pct);
+        zero_if_non_finite_f32(&mut seg.avg_ttk_ms);
+        zero_if_non_finite_f32(&mut seg.ldlj);
+        zero_if_non_finite_f32(&mut seg.ttfm_ms);
+    }
+
+    for ev in &mut report.shot_events {
+        zero_if_non_finite_f32(&mut ev.shot_angular_speed_deg_s);
+        zero_if_non_finite_f64(&mut ev.t_ms);
+        zero_if_non_finite_f32(&mut ev.u_norm);
+        zero_if_non_finite_f32(&mut ev.v_norm);
+        zero_if_non_finite_f32(&mut ev.r_norm);
+        zero_if_non_finite_f32(&mut ev.target_dist_cm);
+        zero_if_non_finite_f32(&mut ev.target_radius_cm);
+        zero_if_non_finite_f32(&mut ev.flick_angle_deg);
+        zero_if_non_finite_f32(&mut ev.ttfm_ms);
+        zero_if_non_finite_f32(&mut ev.primary_flick_ms);
+        zero_if_non_finite_f32(&mut ev.micro_corr_ms);
+        zero_if_non_finite_f32(&mut ev.trigger_delay_ms);
+        zero_if_non_finite_f32(&mut ev.landing_ratio);
+        zero_if_non_finite_f32(&mut ev.path_eff);
+        zero_if_non_finite_f32(&mut ev.pre_click_drift_norm);
     }
 }
 
@@ -516,33 +753,68 @@ pub fn analyze_session(
         // 只有补偿量超过官方总开火数的 1/7（且下限兜底 350 发，避免小局误伤）才算真实缺帧。
         // 补偿后开火/命中已与官方 100% 对账的开局基线，不能再触发 `incomplete_frame_data`，
         // 否则所有触发了 Task E 开局补偿的光束跟枪局都会被 Rating / 聚合 / SensLab / AI Coach 永久拉黑。
-        let excessive_opening_gap = opening_baseline.fired > 0
-            && opening_baseline.fired > (p.official_shots_fired / 7).max(350);
+        let excessive_opening_gap = (opening_baseline.fired > 0
+            && opening_baseline.fired > (p.official_shots_fired / 7).max(350))
+            || (p.official_shots_hit > 0
+                && opening_baseline.hit > (p.official_shots_hit / 7).max(350));
+        // 长预算场景（如 1000s Air Pure）若配套 Stats.csv 未能补全实测时长，
+        // 且遥测计数与官方计数在 ±1 发内完全对账，则采用实测遥测时长并留存原预算，
+        // 同时标记 `duration_unverified = true` 并检查内部大跨度无暂停空洞。
+        let counts_reconciled = telemetry_shots_fired.abs_diff(p.official_shots_fired) <= 1
+            && telemetry_shots_hit.abs_diff(p.official_shots_hit) <= 1;
+        let has_usable_csv_dur =
+            crate::collector::perf_watcher::is_usable_csv_duration(p.csv_wall_duration_sec)
+                || crate::collector::perf_watcher::is_usable_csv_duration(p.csv_fight_time_sec);
+        let has_internal_unpaused_hole = p.pauses.is_none()
+            && frames
+                .windows(2)
+                .any(|w| (w[1].timestamp_ms - w[0].timestamp_ms) > 2500.0);
+        let is_uncorrected_long_budget = p.duration_sec > 300.0
+            && !has_usable_csv_dur
+            && duration_sec_telemetry >= 5.0
+            && counts_reconciled;
+        let (resolved_duration_sec, resolved_budget_sec) = if is_uncorrected_long_budget {
+            (
+                duration_sec_telemetry,
+                if p.scenario_budget_sec > 0.0 {
+                    p.scenario_budget_sec
+                } else {
+                    p.duration_sec
+                },
+            )
+        } else {
+            (
+                if p.duration_sec > 0.0 {
+                    p.duration_sec
+                } else {
+                    duration_sec_telemetry
+                },
+                p.scenario_budget_sec,
+            )
+        };
+
         // 真实的开局挂载盲窗（50ms 快扫，极端回退上限 < 2.0s）只会丢掉开局极短的一段；
         // 若官方时长 >= 5.0s 的对局却只采到 `官方时长 - 2.0s` 以内的帧跨度，说明采集器是
         // 对局中途才挂载（或中途断流）的残局，无论漏枪数是否超过 350 发都必须标记不完整。
         // 上界（`> 官方时长 + 1.0s`）与下界成对校验，避免「补偿后计数对账通过」放行残缺轨迹。
-        let duration_mismatch = p.duration_sec > 0.0
-            && (duration_sec_telemetry > p.duration_sec + 1.0
-                || (p.duration_sec >= 5.0
-                    && duration_sec_telemetry + 2.0 < p.duration_sec));
+        let duration_mismatch = resolved_duration_sec > 0.0
+            && (duration_sec_telemetry > resolved_duration_sec + 1.0
+                || (resolved_duration_sec >= 5.0
+                    && duration_sec_telemetry + 2.0 < resolved_duration_sec));
 
         let meta = SessionMeta {
             scenario_name: p.scenario_name.clone(),
             scenario_hash: p.scenario_hash.clone(),
             timestamp_utc: p.timestamp_utc.clone(),
-            duration_sec: if p.duration_sec > 0.0 {
-                p.duration_sec
-            } else {
-                duration_sec_telemetry
-            },
-            scenario_budget_sec: p.scenario_budget_sec,
+            duration_sec: resolved_duration_sec,
+            scenario_budget_sec: resolved_budget_sec,
             sampling_rate_hz,
             raw_input_rate_hz,
             fov_horizontal,
             integrity_check: IntegrityCheck {
                 incomplete_frame_data: frames.is_empty()
                     || frames.iter().any(|f| f.capture_gap)
+                    || has_internal_unpaused_hole
                     || telemetry_shots_fired != p.official_shots_fired
                     || telemetry_shots_hit != p.official_shots_hit
                     || excessive_opening_gap
@@ -555,6 +827,7 @@ pub fn analyze_session(
                 official_score: p.official_score,
                 opening_baseline_compensated_fired: opening_baseline.fired,
                 opening_baseline_compensated_hit: opening_baseline.hit,
+                duration_unverified: is_uncorrected_long_budget,
             },
             sensitivity: angle_measurement,
         };
@@ -585,6 +858,7 @@ pub fn analyze_session(
                 official_score: 0.0,
                 opening_baseline_compensated_fired: opening_baseline.fired,
                 opening_baseline_compensated_hit: opening_baseline.hit,
+                duration_unverified: false,
             },
             sensitivity: angle_measurement,
         };
@@ -592,12 +866,40 @@ pub fn analyze_session(
     };
 
     // TTK 均值、中位数、P90：
-    // 若 kills_total == 0（如 0 击杀连续跟靶局），三项 TTK 指标强制归零，
-    // 忽略启发式 detect_kills 因单帧位移 >50cm 误触发的伪击杀事件。
+    // 若 kills_total == 0（如 0 击杀连续跟靶局），三项 TTK 指标强制归零；
+    // 若 Stats.csv 提供了有效击杀表时间且与官方击杀数一致，优先按 CSV 击杀表间隔计算，
+    // 否则在遥测击杀中优先采信已确认击杀，避免跨盲窗位移假杀拉偏中位 TTK。
     let (avg_ttk_ms, median_ttk_ms, p90_ttk_ms) = if kills_total == 0 {
         (0.0, 0.0, 0.0)
     } else {
-        let mut ttks: Vec<f32> = kills.iter().filter_map(|k| k.ttk_ms).collect();
+        let mut ttks: Vec<f32> = if let Some(p) = perf.filter(|p| {
+            !p.csv_kill_timestamps_ms.is_empty()
+                && p.csv_kill_timestamps_ms.len() as u32 == kills_total
+        }) {
+            let mut sorted_ts = p.csv_kill_timestamps_ms.clone();
+            sorted_ts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut out = Vec::with_capacity(sorted_ts.len());
+            for (idx, &t) in sorted_ts.iter().enumerate() {
+                let dt = if idx == 0 {
+                    t.max(0.0)
+                } else {
+                    (t - sorted_ts[idx - 1]).max(0.0)
+                };
+                out.push(dt as f32);
+            }
+            out
+        } else {
+            let confirmed_ttks: Vec<f32> = kills
+                .iter()
+                .filter(|k| k.confirmed)
+                .filter_map(|k| k.ttk_ms)
+                .collect();
+            if !confirmed_ttks.is_empty() {
+                confirmed_ttks
+            } else {
+                kills.iter().filter_map(|k| k.ttk_ms).collect()
+            }
+        };
         ttks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let avg = if !ttks.is_empty() {
             (ttks.iter().map(|&v| v as f64).sum::<f64>() / ttks.len() as f64) as f32
@@ -615,7 +917,7 @@ pub fn analyze_session(
         p90_ttk_ms,
     };
 
-    AiCoachSessionReport {
+    let mut report = AiCoachSessionReport {
         schema_version: "1.0.0".to_string(),
         session_meta,
         overall_summary,
@@ -632,7 +934,9 @@ pub fn analyze_session(
         // 回放侧车由守护进程导出阶段（`src/main.rs::save_session_report_json`）回填，
         // 纯解算函数不持有磁盘路径。
         replay_file: None,
-    }
+    };
+    sanitize_report_non_finite(&mut report);
+    report
 }
 
 #[cfg(test)]
@@ -1690,5 +1994,92 @@ mod tests {
         apply_geometry_fallback(&mut box_hm, &[]);
         assert_eq!(box_hm.primary_collider_kind, 2);
         assert_eq!(box_hm.primary_target_aspect, 1.0);
+    }
+
+    #[test]
+    fn test_long_budget_without_csv_uses_telemetry_duration_when_counts_match() {
+        let bot = BotSnapshot {
+            actor_id: 1,
+            pos: [1000.0, 0.0, 0.0],
+            radius: 30.0,
+            half_height: 30.0,
+            health: 100.0,
+            max_health: 100.0,
+            ..Default::default()
+        };
+        // 构造 67 秒光束对局（每 20ms 一帧，每帧 +1 发，共 3350 发）
+        let mut frames = Vec::with_capacity(3351);
+        for i in 0..=3350u32 {
+            frames.push(make_frame(i as f64 * 20.0, 0.0, i, i / 2, bot));
+        }
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            scenario_name: "Air Pure Easier No UFO".to_string(),
+            scenario_hash: "air_pure".to_string(),
+            timestamp_utc: "2026-12-06T12:00:00Z".to_string(),
+            duration_sec: 1000.0,
+            csv_wall_duration_sec: 0.0,
+            csv_fight_time_sec: 0.0,
+            official_shots_fired: 3350,
+            official_shots_hit: 1675,
+            official_kills: 4,
+            official_score: 900.0,
+            ..Default::default()
+        };
+        let report = analyze_session(&frames, Some(&perf));
+        assert!(
+            !report.session_meta.integrity_check.incomplete_frame_data,
+            "计数对账的 1000s 长预算局不应误判 incomplete_frame_data"
+        );
+        assert!((report.session_meta.duration_sec - 67.0).abs() < 0.2);
+        assert!((report.session_meta.scenario_budget_sec - 1000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_sanitize_report_non_finite_clears_nan_and_inf() {
+        let mut report = AiCoachSessionReport::default();
+        report.overall_summary.accuracy_pct = f32::NAN;
+        report.tracking_analysis.steady_state_rmse_deg = f32::INFINITY;
+        report.session_meta.duration_sec = f64::NEG_INFINITY;
+        report.session_meta.sensitivity = Some(crate::types::SensitivityMeta {
+            empirical_cm_per_360: f32::NAN,
+            empirical_yaw_r2: f32::INFINITY,
+            horizontal_sens: f32::NEG_INFINITY,
+            ..Default::default()
+        });
+        sanitize_report_non_finite(&mut report);
+        assert_eq!(report.overall_summary.accuracy_pct, 0.0);
+        assert_eq!(report.tracking_analysis.steady_state_rmse_deg, 0.0);
+        assert_eq!(report.session_meta.duration_sec, 0.0);
+        let sens = report.session_meta.sensitivity.unwrap();
+        assert_eq!(sens.empirical_cm_per_360, 0.0);
+        assert_eq!(sens.empirical_yaw_r2, 0.0);
+        assert_eq!(sens.horizontal_sens, 0.0);
+    }
+
+    #[test]
+    fn test_compute_counter_spans_ignores_invalid_and_recovered_jitter_and_detects_exact_2x_beam() {
+        let bot = BotSnapshot {
+            actor_id: 1,
+            pos: [1000.0, 0.0, 0.0],
+            radius: 30.0,
+            half_height: 30.0,
+            health: 100.0,
+            max_health: 100.0,
+            ..Default::default()
+        };
+        // 构造连续 +2 批写（每 32ms 一次，共 32 次增量，span == 64 == 2 * events）
+        // 并在中间插入一帧已恢复的 0 值抖动，验证 span 不被双倍叠加且仍判为光束
+        let mut frames = Vec::new();
+        for i in 0..33u32 {
+            frames.push(make_frame(i as f64 * 32.0, 0.0, i * 2, i, bot));
+        }
+        let mut glitch = make_frame(176.0, 0.0, 0, 0, bot);
+        glitch.weapon_counter_valid = false;
+        frames.insert(6, glitch);
+        let (f_span, h_span) = compute_counter_spans(&frames);
+        assert_eq!(f_span, 64);
+        assert_eq!(h_span, 32);
+        assert!(detect_beam_tracking_session(&frames, f_span, 32));
     }
 }

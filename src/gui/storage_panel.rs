@@ -1171,6 +1171,7 @@ mod tests {
             is_backfill: false,
             is_synthetic: synth,
             is_empty_run: empty,
+            is_incomplete: false,
             official_score: 100.0,
             accuracy_pct: 90.0,
             kills_total: 80,

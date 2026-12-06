@@ -123,6 +123,28 @@ impl AtomicTempFile {
             Err(e) => Err(e),
         }
     }
+
+    /// 刷新并关闭句柄后，原子覆盖提交到 `dest`（Windows 下先释放句柄再 `fs::rename`）。
+    pub fn persist_overwrite(mut self, dest: &Path) -> io::Result<()> {
+        if let Some(mut f) = self.file.take() {
+            f.flush()?;
+        }
+        fs::rename(&self.path, dest)?;
+        self.persisted = true;
+        Ok(())
+    }
+}
+
+/// 将字节切片原子写入 `dest`（先写同目录临时文件再覆盖重命名，杜绝半写损坏文件）。
+pub fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = AtomicTempFile::new_in(parent)?;
+    tmp.file_mut().write_all(bytes)?;
+    tmp.persist_overwrite(dest)
 }
 
 impl Drop for AtomicTempFile {
@@ -210,6 +232,26 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert!(!second_tmp.exists());
         assert_eq!(fs::read_to_string(&dest).unwrap(), "first");
+    }
+
+    #[test]
+    fn atomic_write_overwrites_existing_file_cleanly() {
+        let dir = StagingTempDir::with_prefix("kw-atomic-overwrite-").unwrap();
+        let dest = dir.path().join("nested").join("config.json");
+
+        write_bytes_atomic(&dest, b"{\"v\":1}").unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "{\"v\":1}");
+
+        write_bytes_atomic(&dest, b"{\"v\":2,\"ok\":true}").unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "{\"v\":2,\"ok\":true}");
+
+        // 确认同目录不残留 .kw_tmp_* 临时文件
+        let leftovers: Vec<_> = fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".kw_tmp_"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件: {:?}", leftovers);
     }
 
     #[test]

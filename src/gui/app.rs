@@ -21,7 +21,7 @@ use crate::collector::sensitivity::{
     compute_cm_per_360, detect_kovaaks_sensitivity, normalize_sens_scale, scale_display_name,
     DetectedKovaaksSens, SensScale,
 };
-use crate::gui::coach_export::{CoachExportModal, CoachOverlayAction};
+use crate::gui::coach_export::{CoachExportPage, CoachPageAction};
 use crate::gui::onboarding::{render_onboarding_modal, OnboardingAction, OnboardingState};
 use crate::gui::data::{
     collect_available_dates, collect_available_scenarios_by_recency, filter_same_scenario_entries,
@@ -44,15 +44,17 @@ use crate::gui::replay_panel::ReplayTab;
 use crate::gui::sens_lab::{render_sens_lab_page, SensLabState};
 use crate::gui::settings::{
     ai_coach_dir_for_save_dir, apply_accent_preset, build_steam_launch_option,
-    effective_daily_goal_runs, effective_ui_mode, format_mouse_summary, format_mousepad_summary,
-    inspect_ai_coach_workspace, load_app_settings, normalize_mousepad_glide,
-    normalize_mousepad_surface, open_folder_in_explorer, open_folder_or_select_file,
-    query_windows_autostart_enabled, query_windows_start_menu_pinned, resolve_data_save_dir,
-    resolve_effective_sensitivity_meta, save_app_settings, scaffold_ai_coach_workspace,
-    sessions_dir_for_save_dir, set_windows_autostart, set_windows_start_menu_shortcut,
-    should_auto_open_onboarding, spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach,
+    effective_daily_goal_runs, effective_ui_font_scale, effective_ui_mode, format_mouse_summary,
+    format_mousepad_summary, inspect_ai_coach_workspace, load_app_settings,
+    normalize_mousepad_glide, normalize_mousepad_surface, normalize_ui_font_scale,
+    open_folder_in_explorer, open_folder_or_select_file, query_windows_autostart_enabled,
+    query_windows_start_menu_pinned, resolve_data_save_dir, resolve_effective_sensitivity_meta,
+    save_app_settings, scaffold_ai_coach_workspace, sessions_dir_for_save_dir,
+    set_windows_autostart, set_windows_start_menu_shortcut, should_auto_open_onboarding,
+    spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach,
     windows_start_menu_programs_dir, windows_start_menu_shortcut_path, AccentPreset, AppSettings,
-    AppUiMode, GRIP_PRESETS, SETTINGS_FILE_NAME,
+    AppUiMode, DEFAULT_UI_FONT_SCALE, GRIP_PRESETS, MAX_UI_FONT_SCALE, MIN_UI_FONT_SCALE,
+    SETTINGS_FILE_NAME, UI_FONT_SCALE_PRESETS, UI_FONT_SCALE_STEP,
 };
 use crate::gui::tabs::{
     ActiveTabId, HeatmapTab, MechanicsFatigueTab, Polar8WayTab, ProgressionTab, ReactionFittsTab,
@@ -232,6 +234,8 @@ enum PrimaryNavPage {
     SensLab,
     /// 历史记录（左侧历史对局边栏 + 右侧 7-Tab 原始 3D 遥测看板，含双模回放）
     History,
+    /// AI 教练（左侧可勾选对局状态边栏 + 右侧今日练习清单与双通道导出工作台）
+    AiCoach,
     /// 软件设置（数据保存路径、`AI Coach` Agent 工作区初始化、启动方式与硬件档案）
     Settings,
 }
@@ -280,7 +284,6 @@ pub struct KovaaksCoachApp {
     start_menu_pinned: bool,
 
     active_page: PrimaryNavPage,
-    show_ai_coach_modal: bool,
     html_export_feedback: Option<(bool, String, Option<PathBuf>)>,
     history_verdict: Option<(
         UiLang,
@@ -292,7 +295,7 @@ pub struct KovaaksCoachApp {
     overview_state: OverviewUiState,
     rating_state: RatingUiState,
     sens_lab_state: SensLabState,
-    coach_export_modal: CoachExportModal,
+    coach_export_page: CoachExportPage,
     updater: AppUpdater,
     folder_picker_result: FolderPickerSlot,
     folder_picker_busy: bool,
@@ -307,6 +310,12 @@ pub struct KovaaksCoachApp {
     lang: UiLang,
     /// 界面信息密度模式（简洁 / 专业，默认专业）
     ui_mode: AppUiMode,
+    /// 当前已应用到 `egui::Context` 的字体/界面缩放倍率
+    applied_font_scale: f32,
+    /// 设置页字体缩放滑块的当前显示值（拖拽中不实时改 `zoom_factor`，松手后生效）
+    font_scale_slider_val: f32,
+    /// 首帧是否已将持久化字体缩放倍率同步到 `egui::Context`
+    font_scale_synced_once: bool,
     /// 同练习项目数据范围（默认当前对局，可选 1天 / 1周 / 1月 / 1年 / 全部时间 / 自定义）
     time_scope: ScenarioTimeScope,
     /// 自定义日期范围起止（`YYYY-MM-DD`）
@@ -528,6 +537,8 @@ impl KovaaksCoachApp {
         // 安装用户选择的配色预设到无锁动态主题色，并按新强调色刷新 egui::Visuals
         apply_accent_preset(&settings);
         apply_visuals(&cc.egui_ctx);
+        let initial_font_scale = effective_ui_font_scale(&settings);
+        cc.egui_ctx.set_zoom_factor(initial_font_scale);
         // 启动自愈：若本地 .exe 已被手动替换或重新编译导致 SHA-256 摘要与记录不符，清理残留旧版 Release 标记
         let local_exe_sha256 = current_exe_sha256();
         if !settings.installed_release_tag.trim().is_empty()
@@ -645,8 +656,8 @@ impl KovaaksCoachApp {
                 guard.sensitivity_meta = cached_sensitivity_meta.clone();
             }
         }
-        let mut coach_export_modal = CoachExportModal::default();
-        coach_export_modal.reload_state(&data_save_dir);
+        let mut coach_export_page = CoachExportPage::default();
+        coach_export_page.reload_state(&data_save_dir);
 
         let mut tab_replay = ReplayTab::new();
         tab_replay.apply_settings(&settings, effective_game_dir.as_deref());
@@ -674,7 +685,6 @@ impl KovaaksCoachApp {
             auto_start_enabled,
             start_menu_pinned,
             active_page: PrimaryNavPage::History,
-            show_ai_coach_modal: false,
             html_export_feedback: None,
             history_verdict: None,
             pending_replay_shot: None,
@@ -685,7 +695,7 @@ impl KovaaksCoachApp {
             },
             rating_state: RatingUiState::default(),
             sens_lab_state: SensLabState::default(),
-            coach_export_modal,
+            coach_export_page,
             updater: AppUpdater::default(),
             folder_picker_result: Arc::new(Mutex::new(None)),
             folder_picker_busy: false,
@@ -697,6 +707,9 @@ impl KovaaksCoachApp {
             monitor,
             lang,
             ui_mode: initial_ui_mode,
+            applied_font_scale: initial_font_scale,
+            font_scale_slider_val: initial_font_scale,
+            font_scale_synced_once: false,
             time_scope: ScenarioTimeScope::CurrentRun,
             custom_date_start: String::new(),
             custom_date_end: String::new(),
@@ -747,9 +760,8 @@ impl KovaaksCoachApp {
     }
 
     fn open_onboarding_guide(&mut self, first_run_default_follow: bool) {
-        // 避免与 Order::Foreground 的 AI 教练弹窗叠层，打开引导时先关闭互斥弹窗
-        self.show_ai_coach_modal = false;
-        self.coach_export_modal.reset_transient_ui();
+        // 避免与 Order::Foreground 的二级弹窗叠层，打开引导时先清理瞬态子弹窗
+        self.coach_export_page.reset_transient_ui();
         self.onboarding = OnboardingState {
             open: true,
             step: 0,
@@ -835,6 +847,18 @@ impl KovaaksCoachApp {
     fn persist_ui_mode_setting(&mut self) {
         if self.settings.ui_mode != self.ui_mode {
             self.settings.ui_mode = self.ui_mode;
+            let _ = save_app_settings(&self.data_root, &self.settings);
+        }
+    }
+
+    /// 将规范化后的字体/界面缩放倍率应用到 `egui::Context`，并在变更时持久化至 `telemetry_settings.json`
+    fn apply_ui_font_scale(&mut self, ctx: &egui::Context, scale: f32) {
+        let norm = normalize_ui_font_scale(scale);
+        ctx.set_zoom_factor(norm);
+        self.applied_font_scale = norm;
+        self.font_scale_slider_val = norm;
+        if (self.settings.ui_font_scale - norm).abs() > 0.001 {
+            self.settings.ui_font_scale = norm;
             let _ = save_app_settings(&self.data_root, &self.settings);
         }
     }
@@ -1329,7 +1353,7 @@ impl KovaaksCoachApp {
         }
         self.sessions = entries;
         self.aggregated_cache_key = None;
-        self.coach_export_modal.reload_state(&self.data_save_dir);
+        self.coach_export_page.reload_state(&self.data_save_dir);
     }
 
     fn load_session(&mut self, path: &Path) {
@@ -1645,6 +1669,18 @@ impl eframe::App for KovaaksCoachApp {
             return;
         }
 
+        // 首帧确保将持久化的字体缩放倍率写入 egui::Context；之后同步 Ctrl + / Ctrl - / Ctrl 0 快捷键缩放
+        if !self.font_scale_synced_once {
+            ctx.set_zoom_factor(self.applied_font_scale);
+            self.font_scale_synced_once = true;
+        } else {
+            let current_zoom = ctx.zoom_factor();
+            if (current_zoom - self.applied_font_scale).abs() > 0.005 {
+                let clamped = normalize_ui_font_scale(current_zoom);
+                self.apply_ui_font_scale(ctx, clamped);
+            }
+        }
+
         let (status, mem_hz, raw_hz, latest_exported) = {
             match self.shared_state.lock() {
                 Ok(guard) => (
@@ -1664,13 +1700,9 @@ impl eframe::App for KovaaksCoachApp {
             hits,
         } = status
         {
-            // 进入对局休眠模式时立即清理 AI 教练弹窗及其二级说明状态：
-            // 该分支会提前 return、不渲染 overlay，若保留 show_ai_coach_modal = true，
-            // 对局结束后弹窗会带着旧状态重新出现（遮罩/说明弹窗悬挂）。
-            if self.show_ai_coach_modal {
-                self.show_ai_coach_modal = false;
-                self.coach_export_modal.reset_transient_ui();
-            }
+            // 进入对局休眠模式时清理 AI 教练页的二级说明/确认子弹窗状态，
+            // 避免对局结束后子弹窗带着旧状态重新出现。
+            self.coach_export_page.reset_transient_ui();
             let lang = self.lang;
             ctx.request_repaint_after(Duration::from_millis(500));
             egui::CentralPanel::default()
@@ -1811,9 +1843,9 @@ impl eframe::App for KovaaksCoachApp {
         match self.active_page {
             PrimaryNavPage::Overview => {
                 let pending_count = self
-                    .coach_export_modal
+                    .coach_export_page
                     .count_pending_unexported(&self.sessions);
-                let active_rx = self.coach_export_modal.active_prescription().cloned();
+                let active_rx = self.coach_export_page.active_prescription().cloned();
                 let actions = render_overview_page(
                     ctx,
                     self.lang,
@@ -1895,6 +1927,50 @@ impl eframe::App for KovaaksCoachApp {
             }
             PrimaryNavPage::Settings => {
                 self.render_settings_page(ctx);
+            }
+            PrimaryNavPage::AiCoach => {
+                match self.coach_export_page.render_page(
+                    ctx,
+                    self.lang,
+                    &self.data_save_dir,
+                    &self.sessions,
+                ) {
+                    CoachPageAction::None => {}
+                    CoachPageAction::OpenSettings => {
+                        self.coach_export_page.reset_transient_ui();
+                        self.active_page = PrimaryNavPage::Settings;
+                    }
+                    CoachPageAction::OpenSession(path) => {
+                        self.coach_export_page.reset_transient_ui();
+                        self.active_page = PrimaryNavPage::History;
+                        requested_session = Some(path);
+                    }
+                    CoachPageAction::SessionsDeleted => {
+                        if let Some(ref sel) = self.selected_session_path {
+                            if !sel.exists() {
+                                self.selected_session_path = None;
+                                self.current_report = None;
+                                self.current_replay = None;
+                                self.replay_error = None;
+                            }
+                        }
+                        if let Some(ref cmp_sel) = self.compare_session_path {
+                            if !cmp_sel.exists() {
+                                self.clear_compare_session();
+                            }
+                        }
+                        self.aggregated_cache_key = None;
+                        self.aggregated_view = None;
+                        self.storage_panel.mark_dirty();
+                        self.refresh_sessions();
+                        if self.selected_session_path.is_none() {
+                            if let Some(first_path) = self.sessions.first().map(|s| s.path.clone()) {
+                                self.load_session(&first_path);
+                            }
+                        }
+                        self.coach_export_page.reload_state(&self.data_save_dir);
+                    }
+                }
             }
             PrimaryNavPage::History => {
                 // 历史记录页面下的二级对局列表边栏（保持原样）
@@ -2369,34 +2445,7 @@ impl eframe::App for KovaaksCoachApp {
             }
         }
 
-        // 3. 分层弹窗：从左侧导航「AI 教练」打开的对局导出与分析状态页面
-        if self.show_ai_coach_modal {
-            match self.coach_export_modal.render_overlay(
-                ctx,
-                self.lang,
-                &self.data_save_dir,
-                &self.sessions,
-            ) {
-                CoachOverlayAction::None => {}
-                CoachOverlayAction::Close => {
-                    self.show_ai_coach_modal = false;
-                    self.coach_export_modal.reset_transient_ui();
-                }
-                CoachOverlayAction::OpenSettings => {
-                    self.show_ai_coach_modal = false;
-                    self.coach_export_modal.reset_transient_ui();
-                    self.active_page = PrimaryNavPage::Settings;
-                }
-                CoachOverlayAction::OpenSession(path) => {
-                    self.show_ai_coach_modal = false;
-                    self.coach_export_modal.reset_transient_ui();
-                    self.active_page = PrimaryNavPage::History;
-                    self.load_session(&path);
-                }
-            }
-        }
-
-        // 4. 初次上手引导向导弹窗
+        // 3. 初次上手引导向导弹窗
         if self.onboarding.open {
             let auto_game_dir = self.detected_kovaaks_dir.clone().or_else(|| {
                 self.shared_state
@@ -2484,9 +2533,9 @@ impl KovaaksCoachApp {
         if actions.go_settings {
             self.active_page = PrimaryNavPage::Settings;
         }
-        if actions.open_ai_coach_modal {
-            self.coach_export_modal.reload_state(&self.data_save_dir);
-            self.show_ai_coach_modal = true;
+        if actions.go_ai_coach {
+            self.coach_export_page.reload_state(&self.data_save_dir);
+            self.active_page = PrimaryNavPage::AiCoach;
         }
         if let Some(id) = actions.jump_to_replay_shot {
             self.pending_replay_shot = Some(id);
@@ -2516,7 +2565,7 @@ impl KovaaksCoachApp {
     ) {
         let lang = self.lang;
         let pending_count = self
-            .coach_export_modal
+            .coach_export_page
             .count_pending_unexported(&self.sessions);
 
         egui::SidePanel::left("primary_nav_menu")
@@ -2549,8 +2598,8 @@ impl KovaaksCoachApp {
                 if let Some(diag) = diag_opt {
                     ui.add_space(4.0);
                     if render_collector_diagnostic_banner(ui, &diag, lang) {
+                        self.coach_export_page.reset_transient_ui();
                         self.active_page = PrimaryNavPage::Settings;
-                        self.show_ai_coach_modal = false;
                     }
                 }
                 if let Some(error) = export_err_opt {
@@ -2575,8 +2624,7 @@ impl KovaaksCoachApp {
                 ui.add_space(4.0);
 
                 // 1. 历史记录（默认启动页面，放第一项）
-                let is_history =
-                    self.active_page == PrimaryNavPage::History && !self.show_ai_coach_modal;
+                let is_history = self.active_page == PrimaryNavPage::History;
                 if render_nav_menu_button(
                     ui,
                     tr(lang, "历史记录", "History"),
@@ -2586,14 +2634,13 @@ impl KovaaksCoachApp {
                 )
                 .clicked()
                 {
+                    self.coach_export_page.reset_transient_ui();
                     self.active_page = PrimaryNavPage::History;
-                    self.show_ai_coach_modal = false;
                 }
                 ui.add_space(2.0);
 
                 // 2. 概览（图表为主 Bento 仪表盘）
-                let is_overview =
-                    self.active_page == PrimaryNavPage::Overview && !self.show_ai_coach_modal;
+                let is_overview = self.active_page == PrimaryNavPage::Overview;
                 if render_nav_menu_button(
                     ui,
                     tr(lang, "概览", "Overview"),
@@ -2603,14 +2650,13 @@ impl KovaaksCoachApp {
                 )
                 .clicked()
                 {
+                    self.coach_export_page.reset_transient_ui();
                     self.active_page = PrimaryNavPage::Overview;
-                    self.show_ai_coach_modal = false;
                 }
                 ui.add_space(2.0);
 
                 // 3. 评分（应用内六维评分与手部紧张度）
-                let is_rating =
-                    self.active_page == PrimaryNavPage::Rating && !self.show_ai_coach_modal;
+                let is_rating = self.active_page == PrimaryNavPage::Rating;
                 if render_nav_menu_button(
                     ui,
                     tr(lang, "评分", "Rating"),
@@ -2620,14 +2666,13 @@ impl KovaaksCoachApp {
                 )
                 .clicked()
                 {
+                    self.coach_export_page.reset_transient_ui();
                     self.active_page = PrimaryNavPage::Rating;
-                    self.show_ai_coach_modal = false;
                 }
                 ui.add_space(2.0);
 
                 // 4. 灵敏度教练（静默历史评估 + 多梯度拟合 + 纯客观 AI 裁判包）
-                let is_sens_lab =
-                    self.active_page == PrimaryNavPage::SensLab && !self.show_ai_coach_modal;
+                let is_sens_lab = self.active_page == PrimaryNavPage::SensLab;
                 if render_nav_menu_button(
                     ui,
                     tr(lang, "灵敏度教练", "Sens Coach"),
@@ -2637,12 +2682,13 @@ impl KovaaksCoachApp {
                 )
                 .clicked()
                 {
+                    self.coach_export_page.reset_transient_ui();
                     self.active_page = PrimaryNavPage::SensLab;
-                    self.show_ai_coach_modal = false;
                 }
                 ui.add_space(2.0);
 
-                // 5. AI 教练（点击弹出新一层导出与状态页面）
+                // 5. AI 教练（类历史记录双栏页面：左侧勾选边栏 + 右侧练习清单与导出工作台）
+                let is_ai_coach = self.active_page == PrimaryNavPage::AiCoach;
                 let badge_text = if pending_count > 0 {
                     Some(format!("{}", pending_count))
                 } else {
@@ -2651,21 +2697,20 @@ impl KovaaksCoachApp {
                 if render_nav_menu_button(
                     ui,
                     tr(lang, "AI 教练", "AI Coach"),
-                    self.show_ai_coach_modal,
+                    is_ai_coach,
                     palette::accent(),
                     badge_text.as_deref(),
                 )
                 .clicked()
                 {
-                    self.coach_export_modal.reload_state(&self.data_save_dir);
-                    self.show_ai_coach_modal = true;
+                    self.coach_export_page.reload_state(&self.data_save_dir);
+                    self.active_page = PrimaryNavPage::AiCoach;
                 }
 
                 // 底部独立工具区：与上方功能菜单分隔开；设置按钮带齿轮图标，置于语言切换按钮上方
                 let mut lang_changed = false;
                 let mut ui_mode_changed = false;
-                let is_settings =
-                    self.active_page == PrimaryNavPage::Settings && !self.show_ai_coach_modal;
+                let is_settings = self.active_page == PrimaryNavPage::Settings;
                 let mut settings_clicked = false;
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.horizontal(|ui| {
@@ -2768,8 +2813,8 @@ impl KovaaksCoachApp {
                     ui.separator();
                 });
                 if settings_clicked {
+                    self.coach_export_page.reset_transient_ui();
                     self.active_page = PrimaryNavPage::Settings;
-                    self.show_ai_coach_modal = false;
                 }
                 if lang_changed {
                     self.persist_lang_setting();
@@ -3007,11 +3052,152 @@ impl KovaaksCoachApp {
                         self.persist_lang_setting();
                     }
                 });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+                self.render_settings_font_scale_controls(ui);
             },
         );
 
         // 卡片：主题配色（多套内置预设 + 用户自定义取色器）
         self.render_settings_accent_card(ui);
+    }
+
+    /// 卡片内字体大小与界面缩放调节区（预设胶囊 + 步进按钮 + 松手生效滑块 + 重置）
+    fn render_settings_font_scale_controls(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let current_pct = (self.applied_font_scale * 100.0).round() as i32;
+        let mut pending_apply: Option<f32> = None;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "字体大小:", "Font Size:"))
+                    .size(type_scale::BODY)
+                    .bold()
+                    .color(palette::TEXT_PRIMARY),
+            );
+            render_mini_pill(ui, &format!("{}%", current_pct), palette::accent());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_reset = (self.applied_font_scale - DEFAULT_UI_FONT_SCALE).abs() > 0.005;
+                let reset_btn = egui::Button::new(
+                    RichText::new(tr(lang, "重置 100%", "Reset 100%"))
+                        .size(type_scale::CAPTION)
+                        .color(if can_reset {
+                            palette::TEXT_PRIMARY
+                        } else {
+                            palette::TEXT_MUTED
+                        }),
+                )
+                .fill(palette::BG_CARD_ALT)
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(6.0));
+                if ui.add_enabled(can_reset, reset_btn).clicked() {
+                    pending_apply = Some(DEFAULT_UI_FONT_SCALE);
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for &(scale, zh_lbl, en_lbl) in UI_FONT_SCALE_PRESETS {
+                let active = (self.applied_font_scale - scale).abs() <= 0.015;
+                let btn = egui::Button::new(
+                    RichText::new(tr(lang, zh_lbl, en_lbl))
+                        .size(type_scale::CAPTION)
+                        .color(if active {
+                            palette::TEXT_DARK
+                        } else {
+                            palette::TEXT_PRIMARY
+                        }),
+                )
+                .fill(if active {
+                    palette::accent()
+                } else {
+                    palette::BG_CARD_ALT
+                })
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(7.0));
+                if ui.add(btn).clicked() && !active {
+                    pending_apply = Some(scale);
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let can_dec = self.applied_font_scale > MIN_UI_FONT_SCALE + 0.005;
+            if ui
+                .add_enabled(
+                    can_dec,
+                    egui::Button::new(
+                        RichText::new("-5%")
+                            .size(type_scale::CAPTION)
+                            .color(palette::TEXT_PRIMARY),
+                    )
+                    .fill(palette::BG_CARD_ALT)
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(6.0)),
+                )
+                .clicked()
+            {
+                pending_apply = Some(self.applied_font_scale - UI_FONT_SCALE_STEP);
+            }
+
+            let slider_resp = ui.add(
+                egui::Slider::new(
+                    &mut self.font_scale_slider_val,
+                    MIN_UI_FONT_SCALE..=MAX_UI_FONT_SCALE,
+                )
+                .step_by(UI_FONT_SCALE_STEP as f64)
+                .show_value(true)
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            );
+            if slider_resp.drag_stopped() || (!slider_resp.dragged() && slider_resp.changed()) {
+                pending_apply = Some(self.font_scale_slider_val);
+            }
+
+            let can_inc = self.applied_font_scale < MAX_UI_FONT_SCALE - 0.005;
+            if ui
+                .add_enabled(
+                    can_inc,
+                    egui::Button::new(
+                        RichText::new("+5%")
+                            .size(type_scale::CAPTION)
+                            .color(palette::TEXT_PRIMARY),
+                    )
+                    .fill(palette::BG_CARD_ALT)
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(6.0)),
+                )
+                .clicked()
+            {
+                pending_apply = Some(self.applied_font_scale + UI_FONT_SCALE_STEP);
+            }
+
+            if slider_resp.dragged() {
+                ui.label(
+                    RichText::new(tr(lang, "松开鼠标生效", "Release to apply"))
+                        .size(type_scale::FOOTNOTE)
+                        .color(palette::AMBER),
+                );
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "等比放大全部文字、表格与卡片，保持清晰不裁剪；任意页面也支持 Ctrl + / Ctrl - / Ctrl 0 快捷缩放。",
+                "Scales all text, tables, and cards crisply without clipping. Also supports Ctrl + / Ctrl - / Ctrl 0 anywhere.",
+            ))
+            .size(type_scale::FOOTNOTE)
+            .color(palette::TEXT_MUTED),
+        );
+
+        if let Some(target_scale) = pending_apply {
+            self.apply_ui_font_scale(ui.ctx(), target_scale);
+        }
     }
 
     /// 卡片：主题配色预设与自定义取色器。
@@ -4103,7 +4289,7 @@ impl KovaaksCoachApp {
                     {
                         match scaffold_ai_coach_workspace(&self.data_save_dir) {
                             Ok(rep) => {
-                                self.coach_export_modal.reload_state(&self.data_save_dir);
+                                self.coach_export_page.reload_state(&self.data_save_dir);
                                 self.storage_panel.mark_dirty();
                                 self.settings_feedback = Some((
                                     false,
@@ -4143,8 +4329,8 @@ impl KovaaksCoachApp {
                         .button(tr(lang, "前往 AI 教练导出页面", "Open AI Coach Export"))
                         .clicked()
                     {
-                        self.coach_export_modal.reload_state(&self.data_save_dir);
-                        self.show_ai_coach_modal = true;
+                        self.coach_export_page.reload_state(&self.data_save_dir);
+                        self.active_page = PrimaryNavPage::AiCoach;
                     }
                 });
             },
@@ -7658,6 +7844,7 @@ mod tests {
             is_backfill: false,
             is_synthetic: false,
             is_empty_run: false,
+            is_incomplete: false,
             official_score: 0.0,
             accuracy_pct: 0.0,
             kills_total: kills,
@@ -7962,6 +8149,7 @@ mod tests {
             is_backfill: false,
             is_synthetic: false,
             is_empty_run: false,
+            is_incomplete: false,
             official_score: 0.0,
             accuracy_pct: 0.0,
             kills_total: 0,
@@ -8076,6 +8264,7 @@ mod tests {
                 is_backfill: false,
                 is_synthetic: false,
                 is_empty_run: false,
+                is_incomplete: false,
                 official_score: 0.0,
                 accuracy_pct: 0.0,
                 kills_total: 0,
@@ -8185,6 +8374,7 @@ mod tests {
                     is_backfill: false,
                     is_synthetic,
                     is_empty_run,
+                    is_incomplete: false,
                     official_score: 100.0,
                     accuracy_pct: 90.0,
                     kills_total: 80,
@@ -8750,5 +8940,56 @@ mod tests {
         assert_eq!(kpi_ribbon_row_splits(7, 1470.0), &[7]);
         assert_eq!(kpi_ribbon_row_splits(7, 910.0), &[4, 3]);
         assert_eq!(kpi_ribbon_row_splits(7, 510.0), &[3, 2, 2]);
+    }
+
+    #[test]
+    fn test_ui_font_scale_apply_updates_zoom_and_persists_settings() {
+        let dir = std::env::temp_dir().join("kovaaks_app_font_scale_ui_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        let mut applied = DEFAULT_UI_FONT_SCALE;
+        let mut slider_val = DEFAULT_UI_FONT_SCALE;
+        let mut settings = AppSettings::default();
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let norm = normalize_ui_font_scale(1.25);
+                ctx.set_zoom_factor(norm);
+                applied = norm;
+                slider_val = norm;
+                settings.ui_font_scale = norm;
+                let _ = save_app_settings(&dir, &settings);
+
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        render_mini_pill(ui, &format!("{}%", (applied * 100.0).round() as i32), palette::accent());
+                        ui.add(
+                            egui::Slider::new(&mut slider_val, MIN_UI_FONT_SCALE..=MAX_UI_FONT_SCALE)
+                                .step_by(UI_FONT_SCALE_STEP as f64),
+                        );
+                    });
+                });
+            },
+        );
+        assert!(!out.shapes.is_empty());
+        // egui::Context::set_zoom_factor 在下一帧 begin_frame 时生效到 ctx.zoom_factor()
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        assert!((ctx.zoom_factor() - 1.25).abs() < 1e-4);
+        let reloaded = load_app_settings(&dir);
+        assert!((effective_ui_font_scale(&reloaded) - 1.25).abs() < 1e-4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
