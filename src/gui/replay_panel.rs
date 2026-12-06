@@ -54,7 +54,6 @@ const GUIDE_KILL_LOCK_COLOR: Color32 = Color32::from_rgb(251, 191, 36);
 const TARGET_FILL: Color32 = Color32::from_rgba_premultiplied(80, 29, 30, 168);
 const TARGET_STROKE: Color32 = Color32::from_rgb(248, 113, 113);
 
-const TOOLBAR_HEIGHT: f32 = 60.0;
 const TIMELINE_HEIGHT: f32 = 88.0;
 const TIMELINE_SCRUB_AREA_H: f32 = 44.0;
 
@@ -195,6 +194,8 @@ pub(crate) struct ReplayTab {
     pip_expanded: bool,
     /// 右下角「靶面微距」悬浮小窗相对默认右下角停靠位的拖拽偏移
     pip_offset_from_br: Vec2,
+    /// 外层滚动视口可用高度提示（由宿主页面在进入 ScrollArea 前注入，用于自适应画布高度）
+    viewport_height_hint: Option<f32>,
 }
 
 impl ReplayTab {
@@ -228,7 +229,13 @@ impl ReplayTab {
             pip_visible: true,
             pip_expanded: false,
             pip_offset_from_br: Vec2::ZERO,
+            viewport_height_hint: None,
         }
+    }
+
+    /// 注入外层可用高度提示，使回放画布在全屏时自动铺满、在滚动容器内保持健康比例
+    pub(crate) fn set_viewport_height_hint(&mut self, height: Option<f32>) {
+        self.viewport_height_hint = height;
     }
 
     /// 从 `AppSettings` 与游戏目录初始化回放视觉偏好（启动或切换游戏目录时调用）
@@ -573,18 +580,16 @@ impl TelemetryTab for ReplayTab {
         self.advance(ui, effective_dur_ms, loop_range);
 
         let now_secs = ui.input(|i| i.time);
+        let panel_top_y = ui.cursor().top();
 
-        // ---- 顶部工具栏 ----
-        egui::TopBottomPanel::top("replay_toolbar")
-            .exact_height(TOOLBAR_HEIGHT)
-            .frame(
-                egui::Frame::none()
-                    .fill(palette::BG_PANEL)
-                    .stroke(Stroke::new(1.0, palette::BORDER))
-                    .rounding(Rounding::same(12.0))
-                    .inner_margin(Margin::symmetric(10.0, 6.0)),
-            )
-            .show_inside(ui, |ui| {
+        // ---- 顶部工具栏（使用普通 Frame 而非 TopBottomPanel::show_inside，严格遵守外层 ScrollArea 裁剪） ----
+        egui::Frame::none()
+            .fill(palette::BG_PANEL)
+            .stroke(Stroke::new(1.0, palette::BORDER))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
 
@@ -971,6 +976,7 @@ impl TelemetryTab for ReplayTab {
                     }
                 });
             });
+        ui.add_space(4.0);
 
         // ---- 问题枪一键 0.25× 慢放条（仅本局存在可回放问题枪时显示）----
         if !ctx_state.is_aggregated_view {
@@ -984,15 +990,13 @@ impl TelemetryTab for ReplayTab {
                     .collect();
                 if !playable_ids.is_empty() {
                     let mut jump_id: Option<u32> = None;
-                    egui::TopBottomPanel::top("replay_problem_shots_strip")
-                        .frame(
-                            egui::Frame::none()
-                                .fill(palette::tint(palette::AMBER, 22))
-                                .stroke(Stroke::new(1.0, palette::tint(palette::AMBER, 90)))
-                                .rounding(Rounding::same(10.0))
-                                .inner_margin(Margin::symmetric(10.0, 5.0)),
-                        )
-                        .show_inside(ui, |ui| {
+                    egui::Frame::none()
+                        .fill(palette::tint(palette::AMBER, 22))
+                        .stroke(Stroke::new(1.0, palette::tint(palette::AMBER, 90)))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(10.0, 5.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                 ui.label(
@@ -1028,6 +1032,7 @@ impl TelemetryTab for ReplayTab {
                                 }
                             });
                         });
+                    ui.add_space(4.0);
                     if let Some(id) = jump_id {
                         self.jump_to_shot_slowmo(id, report, seq);
                     }
@@ -1035,223 +1040,18 @@ impl TelemetryTab for ReplayTab {
             }
         }
 
-        // ---- 底部 CS2 Demo 风格事件时间轴（固定 88px）----
-        egui::TopBottomPanel::bottom("replay_timeline")
-            .exact_height(TIMELINE_HEIGHT)
-            .frame(
-                egui::Frame::none()
-                    .fill(palette::BG_PANEL)
-                    .stroke(Stroke::new(1.0, palette::BORDER))
-                    .rounding(Rounding::same(12.0))
-                    .inner_margin(Margin::symmetric(10.0, 6.0)),
-            )
-            .show_inside(ui, |ui| {
-                let (scrub_resp, painter) = ui.allocate_painter(
-                    Vec2::new(ui.available_width(), TIMELINE_SCRUB_AREA_H),
-                    Sense::click_and_drag(),
-                );
-                let mut hovered_event: Option<usize> = None;
-                let mut hovered_time_ms: Option<f32> = None;
-                self.paint_cs2_timeline(
-                    &painter,
-                    scrub_resp.rect,
-                    seq,
-                    effective_dur_ms,
-                    lang,
-                    &mut hovered_event,
-                    &mut hovered_time_ms,
-                );
-
-                // 拖动 / 点击定位
-                if scrub_resp.dragged() || scrub_resp.clicked() {
-                    if let Some(pos) = scrub_resp.interact_pointer_pos() {
-                        let track = timeline_track_rect(scrub_resp.rect);
-                        let frac =
-                            ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
-                        self.playhead_ms = frac * effective_dur_ms;
-                        self.playing = false;
-                        if let Some((ks, ke)) = loop_range {
-                            if self.playhead_ms < ks - 10.0 || self.playhead_ms > ke + 10.0 {
-                                self.trace2d_selected_kill = None;
-                            }
-                        }
-                    }
-                }
-
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
-
-                    // CS2 Demo 风格数字时钟与 Tick 计数器
-                    let cur_time_str = format_cs2_time_ms(self.playhead_ms);
-                    let tot_time_str = format_cs2_time_ms(effective_dur_ms);
-                    let cur_tick = seq.tick_at_ms(self.playhead_ms);
-                    let tot_tick = seq.total_ticks();
-
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(12, 15, 20))
-                        .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
-                        .rounding(Rounding::same(6.0))
-                        .inner_margin(Margin::symmetric(8.0, 2.0))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("{cur_time_str} / {tot_time_str}"))
-                                    .monospace()
-                                    .size(11.5)
-                                    .bold()
-                                    .color(palette::accent()),
-                            );
-                            ui.label(
-                                RichText::new(format!("Tick {cur_tick}/{tot_tick}"))
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(palette::TEXT_SECONDARY),
-                            );
-                        });
-
-                    ui.add_space(4.0);
-                    let miss_prev = tr(lang, "◀ 上一空枪", "◀ Prev Miss");
-                    let miss_next = tr(lang, "下一空枪 ▶", "Next Miss ▶");
-                    let kill_prev = tr(lang, "◀ 上次击杀", "◀ Prev Kill");
-                    let kill_next = tr(lang, "下次击杀 ▶", "Next Kill ▶");
-
-                    if pill(ui, false, miss_prev).clicked() {
-                        self.jump_to_event(seq, KIND_MISS, false, MISS_LEAD_MS, true);
-                    }
-                    let bottom_play_text = if self.playing {
-                        tr(lang, "⏸ 暂停", "⏸ Pause")
-                    } else {
-                        tr(lang, "▶ 播放", "▶ Play")
-                    };
-                    if pill(ui, self.playing, bottom_play_text).clicked() {
-                        self.toggle_play(effective_dur_ms);
-                    }
-                    if pill(ui, false, miss_next).clicked() {
-                        self.jump_to_event(seq, KIND_MISS, true, MISS_LEAD_MS, true);
-                    }
-                    if pill(ui, false, kill_prev).clicked() {
-                        self.jump_to_event(seq, KIND_KILL, false, MISS_LEAD_MS, false);
-                    }
-                    if pill(ui, false, kill_next).clicked() {
-                        self.jump_to_event(seq, KIND_KILL, true, MISS_LEAD_MS, false);
-                    }
-
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {} · {} {} · {} {}",
-                            tr(lang, "命中", "Hit"),
-                            seq.events.iter().filter(|e| e.event_kind == KIND_HIT).count(),
-                            tr(lang, "空枪", "Miss"),
-                            seq.events
-                                .iter()
-                                .filter(|e| e.event_kind == KIND_MISS)
-                                .count(),
-                            tr(lang, "击杀", "Kill"),
-                            seq.events
-                                .iter()
-                                .filter(|e| e.event_kind == KIND_KILL)
-                                .count()
-                                .max(report.overall_summary.kills_total as usize),
-                        ))
-                        .size(10.0)
-                        .color(palette::TEXT_MUTED),
-                    );
-
-                    if !seq.performance.segments.is_empty() {
-                        ui.add_space(4.0);
-                        let (swatch_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(10.0, 7.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            swatch_rect,
-                            1.5,
-                            palette::tint(palette::accent(), 60),
-                        );
-                        ui.painter().line_segment(
-                            [swatch_rect.left_top(), swatch_rect.right_top()],
-                            Stroke::new(1.5, palette::accent()),
-                        );
-                        let perf_help = if seq.performance.is_beam {
-                            tr(
-                                lang,
-                                "表现曲线（跟枪）：以当前时刻为中心、前后各 1 秒（总宽 2 秒）三角加权计算的实时在靶率（0%–100% 真实比例，边界自动校正铺满全程）。\n工具栏「最佳 5s / 最差 5s」仍按完整 5 秒窗口定位。",
-                                "Perf curve (Tracking): Centered ±1s (2s wide) triangular-weighted on-target ratio (0%–100% true scale, boundary-normalized across the full timeline).\nToolbar 'Best 5s / Worst 5s' still locates full 5-second windows.",
-                            )
-                        } else {
-                            tr(
-                                lang,
-                                "表现曲线（点击）：以当前时刻为中心、前后各 1.5 秒（总宽 3 秒）三角加权计算的净得分速率（命中 +1、空枪 -0.5）。局内相对缩放，轨道中线代表 0 分/秒（上半区正收益、下半区负收益），边界自动校正铺满全程。\n工具栏「最佳 5s / 最差 5s」仍按完整 5 秒窗口定位。",
-                                "Perf curve (Clicking): Centered ±1.5s (3s wide) triangular-weighted net score rate (Hit +1, Miss -0.5). Scaled relative to this run with the midline at 0/s (above = positive, below = negative), boundary-normalized across the full timeline.\nToolbar 'Best 5s / Worst 5s' still locates full 5-second windows.",
-                            )
-                        };
-                        ui.label(
-                            RichText::new(tr(lang, "表现曲线", "Perf curve"))
-                                .size(10.0)
-                                .color(palette::TEXT_SECONDARY),
-                        )
-                        .on_hover_text(perf_help);
-                        crate::gui::glossary::help_badge_tooltip(ui, perf_help);
-                    }
-
-                    if let Some(idx) = hovered_event {
-                        if let Some(e) = seq.events.get(idx) {
-                            ui.label(
-                                RichText::new(format!(
-                                    "● {} @ {} (Tick #{})",
-                                    event_kind_label(e.event_kind, lang),
-                                    format_cs2_time_ms(e.t_offset_ms as f32),
-                                    seq.tick_at_ms(e.t_offset_ms as f32)
-                                ))
-                                .size(10.0)
-                                .bold()
-                                .color(event_kind_color(e.event_kind)),
-                            );
-                        }
-                    } else if let Some(ht) = hovered_time_ms {
-                        let perf_txt = match seq.performance.value_at_ms(ht) {
-                            Some(v) if seq.performance.is_beam => format!(
-                                " · {} {:.0}%",
-                                tr(lang, "在靶率", "On-target"),
-                                v * 100.0
-                            ),
-                            Some(r) => format!(
-                                " · {} {:+.1}/s",
-                                tr(lang, "得分率", "Rate"),
-                                r
-                            ),
-                            None => String::new(),
-                        };
-                        ui.label(
-                            RichText::new(format!(
-                                "{} {} · Tick #{}{}",
-                                tr(lang, "预览时刻", "Preview"),
-                                format_cs2_time_ms(ht),
-                                seq.tick_at_ms(ht),
-                                perf_txt
-                            ))
-                            .size(10.0)
-                            .color(palette::TEXT_SECONDARY),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "Space 播放/暂停 · ←/→ 逐Tick步进 (Shift×10)",
-                                "Space Play/Pause · ←/→ Step Tick (Shift×10)",
-                            ))
-                            .size(10.0)
-                            .color(palette::TEXT_MUTED),
-                        );
-                    }
-                });
-            });
-
-        // ---- 2D 轨迹底部击杀路径分析条（仅 2D 轨迹模式且存在击杀时显示） ----
-        if self.mode == ReplayViewMode::Trace2D && !seq.trace_2d_kills.is_empty() {
-            self.render_trace2d_kill_strip(ui, seq, lang);
-        }
-
         // ---- 中央画布（3D FPV / RefleK's 2D 轨迹 + 右下角靶面微距悬浮小窗）----
+        let top_used_h = (ui.cursor().top() - panel_top_y).max(0.0);
+        let has_2d_kill_strip = self.mode == ReplayViewMode::Trace2D && !seq.trace_2d_kills.is_empty();
+        let bottom_needed_h = TIMELINE_HEIGHT + if has_2d_kill_strip { 38.0 } else { 0.0 } + 10.0;
+        let avail_w = ui.available_width().max(64.0);
+        let min_canvas_h = (avail_w * 9.0 / 16.0).clamp(260.0, 440.0);
+        let outer_h = self
+            .viewport_height_hint
+            .unwrap_or_else(|| ui.available_height().max(320.0));
+        let fit_canvas_h = (outer_h - top_used_h - bottom_needed_h).max(0.0);
+        let canvas_h = fit_canvas_h.max(min_canvas_h);
+
         let vis_cfg = self.visual_config();
         let canvas_bg = match self.mode {
             ReplayViewMode::Fpv => Color32::from_rgb(
@@ -1261,13 +1061,10 @@ impl TelemetryTab for ReplayTab {
             ),
             ReplayViewMode::Trace2D => palette::BG_CANVAS,
         };
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(canvas_bg))
-            .show_inside(ui, |ui| {
-                let size = Vec2::new(
-                    ui.available_width().max(64.0),
-                    ui.available_height().max(64.0),
-                );
+        egui::Frame::none()
+            .fill(canvas_bg)
+            .show(ui, |ui| {
+                let size = Vec2::new(avail_w, canvas_h);
                 let (canvas, _) = ui.allocate_exact_size(size, Sense::hover());
                 let painter = ui.painter_at(canvas);
                 let main_resp =
@@ -1559,11 +1356,11 @@ impl TelemetryTab for ReplayTab {
 
                         let left_t = self.playhead_ms.min(seq.duration_ms as f32);
                         if let Some(frame) = seq.sample_at(left_t) {
-                            let left_clip = painter.with_clip_rect(left_view);
                             match self.mode {
-                                ReplayViewMode::Fpv => paint_fpv(
-                                    &left_clip,
+                                ReplayViewMode::Fpv => paint_fpv_fitted(
+                                    &painter,
                                     left_view,
+                                    canvas_bg,
                                     seq,
                                     &frame,
                                     self.trail_ms(),
@@ -1572,25 +1369,28 @@ impl TelemetryTab for ReplayTab {
                                     now_secs,
                                     lang,
                                 ),
-                                ReplayViewMode::Trace2D => paint_refleks_2d_trace(
-                                    &left_clip,
-                                    left_view,
-                                    seq,
-                                    &frame,
-                                    merged_2d_bounds,
-                                    trace2d_cfg,
-                                    lang,
-                                ),
+                                ReplayViewMode::Trace2D => {
+                                    let left_clip = painter.with_clip_rect(left_view);
+                                    paint_refleks_2d_trace(
+                                        &left_clip,
+                                        left_view,
+                                        seq,
+                                        &frame,
+                                        merged_2d_bounds,
+                                        trace2d_cfg,
+                                        lang,
+                                    );
+                                }
                             }
                         }
 
                         let right_t = self.playhead_ms.min(cmp_seq.duration_ms as f32);
                         if let Some(frame) = cmp_seq.sample_at(right_t) {
-                            let right_clip = painter.with_clip_rect(right_view);
                             match self.mode {
-                                ReplayViewMode::Fpv => paint_fpv(
-                                    &right_clip,
+                                ReplayViewMode::Fpv => paint_fpv_fitted(
+                                    &painter,
                                     right_view,
+                                    canvas_bg,
                                     cmp_seq,
                                     &frame,
                                     self.trail_ms(),
@@ -1600,6 +1400,7 @@ impl TelemetryTab for ReplayTab {
                                     lang,
                                 ),
                                 ReplayViewMode::Trace2D => {
+                                    let right_clip = painter.with_clip_rect(right_view);
                                     let mut cmp_cfg = trace2d_cfg;
                                     cmp_cfg.selected_kill = None;
                                     paint_refleks_2d_trace(
@@ -1616,12 +1417,12 @@ impl TelemetryTab for ReplayTab {
                         }
                     }
                 } else {
-                    let clip = painter.with_clip_rect(canvas);
                     if let Some(frame) = seq.sample_at(self.playhead_ms) {
                         match self.mode {
-                            ReplayViewMode::Fpv => paint_fpv(
-                                &clip,
+                            ReplayViewMode::Fpv => paint_fpv_fitted(
+                                &painter,
                                 canvas,
+                                canvas_bg,
                                 seq,
                                 &frame,
                                 self.trail_ms(),
@@ -1630,15 +1431,18 @@ impl TelemetryTab for ReplayTab {
                                 now_secs,
                                 lang,
                             ),
-                            ReplayViewMode::Trace2D => paint_refleks_2d_trace(
-                                &clip,
-                                canvas,
-                                seq,
-                                &frame,
-                                seq.trace_2d_bounds,
-                                trace2d_cfg,
-                                lang,
-                            ),
+                            ReplayViewMode::Trace2D => {
+                                let clip = painter.with_clip_rect(canvas);
+                                paint_refleks_2d_trace(
+                                    &clip,
+                                    canvas,
+                                    seq,
+                                    &frame,
+                                    seq.trace_2d_bounds,
+                                    trace2d_cfg,
+                                    lang,
+                                );
+                            }
                         }
                     }
                 }
@@ -1699,6 +1503,228 @@ impl TelemetryTab for ReplayTab {
                 if main_resp.clicked() && !pointer_in_overlay && !pip_dragging {
                     self.toggle_play(effective_dur_ms);
                 }
+            });
+
+        ui.add_space(4.0);
+
+        // ---- 2D 轨迹底部击杀路径分析条（仅 2D 轨迹模式且存在击杀时显示） ----
+        if self.mode == ReplayViewMode::Trace2D && !seq.trace_2d_kills.is_empty() {
+            self.render_trace2d_kill_strip(ui, seq, lang);
+            ui.add_space(4.0);
+        }
+
+        // ---- 底部 CS2 Demo 风格事件时间轴 ----
+        egui::Frame::none()
+            .fill(palette::BG_PANEL)
+            .stroke(Stroke::new(1.0, palette::BORDER))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let (scrub_resp, painter) = ui.allocate_painter(
+                    Vec2::new(ui.available_width(), TIMELINE_SCRUB_AREA_H),
+                    Sense::click_and_drag(),
+                );
+                let mut hovered_event: Option<usize> = None;
+                let mut hovered_time_ms: Option<f32> = None;
+                self.paint_cs2_timeline(
+                    &painter,
+                    scrub_resp.rect,
+                    seq,
+                    effective_dur_ms,
+                    lang,
+                    &mut hovered_event,
+                    &mut hovered_time_ms,
+                );
+
+                // 拖动 / 点击定位
+                if scrub_resp.dragged() || scrub_resp.clicked() {
+                    if let Some(pos) = scrub_resp.interact_pointer_pos() {
+                        let track = timeline_track_rect(scrub_resp.rect);
+                        let frac =
+                            ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+                        self.playhead_ms = frac * effective_dur_ms;
+                        self.playing = false;
+                        if let Some((ks, ke)) = loop_range {
+                            if self.playhead_ms < ks - 10.0 || self.playhead_ms > ke + 10.0 {
+                                self.trace2d_selected_kill = None;
+                            }
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                }
+
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+
+                    // CS2 Demo 风格数字时钟与 Tick 计数器
+                    let cur_time_str = format_cs2_time_ms(self.playhead_ms);
+                    let tot_time_str = format_cs2_time_ms(effective_dur_ms);
+                    let cur_tick = seq.tick_at_ms(self.playhead_ms);
+                    let tot_tick = seq.total_ticks();
+
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(12, 15, 20))
+                        .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(Margin::symmetric(8.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{cur_time_str} / {tot_time_str}"))
+                                    .monospace()
+                                    .size(11.5)
+                                    .bold()
+                                    .color(palette::accent()),
+                            );
+                            ui.label(
+                                RichText::new(format!("Tick {cur_tick}/{tot_tick}"))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(palette::TEXT_SECONDARY),
+                            );
+                        });
+
+                    ui.add_space(4.0);
+                    let miss_prev = tr(lang, "◀ 上一空枪", "◀ Prev Miss");
+                    let miss_next = tr(lang, "下一空枪 ▶", "Next Miss ▶");
+                    let kill_prev = tr(lang, "◀ 上次击杀", "◀ Prev Kill");
+                    let kill_next = tr(lang, "下次击杀 ▶", "Next Kill ▶");
+
+                    if pill(ui, false, miss_prev).clicked() {
+                        self.jump_to_event(seq, KIND_MISS, false, MISS_LEAD_MS, true);
+                        ui.ctx().request_repaint();
+                    }
+                    let bottom_play_text = if self.playing {
+                        tr(lang, "⏸ 暂停", "⏸ Pause")
+                    } else {
+                        tr(lang, "▶ 播放", "▶ Play")
+                    };
+                    if pill(ui, self.playing, bottom_play_text).clicked() {
+                        self.toggle_play(effective_dur_ms);
+                        ui.ctx().request_repaint();
+                    }
+                    if pill(ui, false, miss_next).clicked() {
+                        self.jump_to_event(seq, KIND_MISS, true, MISS_LEAD_MS, true);
+                        ui.ctx().request_repaint();
+                    }
+                    if pill(ui, false, kill_prev).clicked() {
+                        self.jump_to_event(seq, KIND_KILL, false, MISS_LEAD_MS, false);
+                        ui.ctx().request_repaint();
+                    }
+                    if pill(ui, false, kill_next).clicked() {
+                        self.jump_to_event(seq, KIND_KILL, true, MISS_LEAD_MS, false);
+                        ui.ctx().request_repaint();
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} · {} {} · {} {}",
+                            tr(lang, "命中", "Hit"),
+                            seq.events.iter().filter(|e| e.event_kind == KIND_HIT).count(),
+                            tr(lang, "空枪", "Miss"),
+                            seq.events
+                                .iter()
+                                .filter(|e| e.event_kind == KIND_MISS)
+                                .count(),
+                            tr(lang, "击杀", "Kill"),
+                            seq.events
+                                .iter()
+                                .filter(|e| e.event_kind == KIND_KILL)
+                                .count()
+                                .max(report.overall_summary.kills_total as usize),
+                        ))
+                        .size(10.0)
+                        .color(palette::TEXT_MUTED),
+                    );
+
+                    if !seq.performance.segments.is_empty() {
+                        ui.add_space(4.0);
+                        let (swatch_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(10.0, 7.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            swatch_rect,
+                            1.5,
+                            palette::tint(palette::accent(), 60),
+                        );
+                        ui.painter().line_segment(
+                            [swatch_rect.left_top(), swatch_rect.right_top()],
+                            Stroke::new(1.5, palette::accent()),
+                        );
+                        let perf_help = if seq.performance.is_beam {
+                            tr(
+                                lang,
+                                "表现曲线（跟枪）：以当前时刻为中心、前后各 1 秒（总宽 2 秒）三角加权计算的实时在靶率（0%–100% 真实比例，边界自动校正铺满全程）。\n工具栏「最佳 5s / 最差 5s」仍按完整 5 秒窗口定位。",
+                                "Perf curve (Tracking): Centered ±1s (2s wide) triangular-weighted on-target ratio (0%–100% true scale, boundary-normalized across the full timeline).\nToolbar 'Best 5s / Worst 5s' still locates full 5-second windows.",
+                            )
+                        } else {
+                            tr(
+                                lang,
+                                "表现曲线（点击）：以当前时刻为中心、前后各 1.5 秒（总宽 3 秒）三角加权计算的净得分速率（命中 +1、空枪 -0.5）。局内相对缩放，轨道中线代表 0 分/秒（上半区正收益、下半区负收益），边界自动校正铺满全程。\n工具栏「最佳 5s / 最差 5s」仍按完整 5 秒窗口定位。",
+                                "Perf curve (Clicking): Centered ±1.5s (3s wide) triangular-weighted net score rate (Hit +1, Miss -0.5). Scaled relative to this run with the midline at 0/s (above = positive, below = negative), boundary-normalized across the full timeline.\nToolbar 'Best 5s / Worst 5s' still locates full 5-second windows.",
+                            )
+                        };
+                        ui.label(
+                            RichText::new(tr(lang, "表现曲线", "Perf curve"))
+                                .size(10.0)
+                                .color(palette::TEXT_SECONDARY),
+                        )
+                        .on_hover_text(perf_help);
+                        crate::gui::glossary::help_badge_tooltip(ui, perf_help);
+                    }
+
+                    if let Some(idx) = hovered_event {
+                        if let Some(e) = seq.events.get(idx) {
+                            ui.label(
+                                RichText::new(format!(
+                                    "● {} @ {} (Tick #{})",
+                                    event_kind_label(e.event_kind, lang),
+                                    format_cs2_time_ms(e.t_offset_ms as f32),
+                                    seq.tick_at_ms(e.t_offset_ms as f32)
+                                ))
+                                .size(10.0)
+                                .bold()
+                                .color(event_kind_color(e.event_kind)),
+                            );
+                        }
+                    } else if let Some(ht) = hovered_time_ms {
+                        let perf_txt = match seq.performance.value_at_ms(ht) {
+                            Some(v) if seq.performance.is_beam => format!(
+                                " · {} {:.0}%",
+                                tr(lang, "在靶率", "On-target"),
+                                v * 100.0
+                            ),
+                            Some(r) => format!(
+                                " · {} {:+.1}/s",
+                                tr(lang, "得分率", "Rate"),
+                                r
+                            ),
+                            None => String::new(),
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {} · Tick #{}{}",
+                                tr(lang, "预览时刻", "Preview"),
+                                format_cs2_time_ms(ht),
+                                seq.tick_at_ms(ht),
+                                perf_txt
+                            ))
+                            .size(10.0)
+                            .color(palette::TEXT_SECONDARY),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "Space 播放/暂停 · ←/→ 逐Tick步进 (Shift×10)",
+                                "Space Play/Pause · ←/→ Step Tick (Shift×10)",
+                            ))
+                            .size(10.0)
+                            .color(palette::TEXT_MUTED),
+                        );
+                    }
+                });
             });
     }
 }
@@ -1786,6 +1812,67 @@ fn paint_replay_pane_header(
 // ============================================================================
 // 3D 第一人称视口（含 KovaaK's 场景靶室、Aimlabs 渐变轨迹与下一击杀目标连线）
 // ============================================================================
+
+/// 防止超宽扁平窗口把 3D FPV 垂直视场压扁：当画布宽高比超过 2.10 时，
+/// 在画布中央按 16:9 居中裁出有效 3D 视口，保证垂直 FOV 与目标比例正常。
+fn fit_fpv_viewport_aspect(canvas: Rect) -> Rect {
+    let w = canvas.width().max(1.0);
+    let h = canvas.height().max(1.0);
+    let max_aspect = 2.10_f32;
+    if w / h > max_aspect {
+        let target_w = (h * (16.0 / 9.0)).min(w);
+        Rect::from_center_size(canvas.center(), Vec2::new(target_w, h))
+    } else {
+        canvas
+    }
+}
+
+/// 绘制单个已安全裁剪的 3D FPV 视口（含超宽扁平保护与柔和边框）
+#[allow(clippy::too_many_arguments)]
+fn paint_fpv_fitted(
+    painter: &egui::Painter,
+    outer_rect: Rect,
+    canvas_bg: Color32,
+    seq: &ReplaySequence,
+    frame: &InterpolatedFrame,
+    trail_ms: f32,
+    hfov_deg: f32,
+    vis_cfg: FpvVisualConfig,
+    now_secs: f64,
+    lang: UiLang,
+) {
+    let fpv_rect = fit_fpv_viewport_aspect(outer_rect);
+    if fpv_rect.width() + 1.0 < outer_rect.width() {
+        painter.rect_filled(outer_rect, Rounding::ZERO, palette::BG_ROOT);
+        painter.rect_filled(fpv_rect, Rounding::ZERO, canvas_bg);
+        let clip = painter.with_clip_rect(fpv_rect);
+        paint_fpv(
+            &clip,
+            fpv_rect,
+            seq,
+            frame,
+            trail_ms,
+            hfov_deg,
+            vis_cfg,
+            now_secs,
+            lang,
+        );
+        painter.rect_stroke(fpv_rect, Rounding::ZERO, Stroke::new(1.0, palette::BORDER));
+    } else {
+        let clip = painter.with_clip_rect(outer_rect);
+        paint_fpv(
+            &clip,
+            outer_rect,
+            seq,
+            frame,
+            trail_ms,
+            hfov_deg,
+            vis_cfg,
+            now_secs,
+            lang,
+        );
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn paint_fpv(
@@ -2700,16 +2787,13 @@ impl ReplayTab {
         seq: &ReplaySequence,
         lang: UiLang,
     ) {
-        egui::TopBottomPanel::bottom("replay_2d_kill_strip")
-            .exact_height(32.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(palette::BG_PANEL)
-                    .stroke(Stroke::new(1.0, palette::BORDER))
-                    .rounding(Rounding::same(8.0))
-                    .inner_margin(Margin::symmetric(10.0, 4.0)),
-            )
-            .show_inside(ui, |ui| {
+        egui::Frame::none()
+            .fill(palette::BG_PANEL)
+            .stroke(Stroke::new(1.0, palette::BORDER))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(10.0, 4.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 let mut n_opt = 0usize;
                 let mut n_over = 0usize;
                 let mut n_under = 0usize;
@@ -4533,5 +4617,68 @@ mod tests {
             );
             assert!(!out.shapes.is_empty());
         }
+    }
+
+    #[test]
+    fn test_fit_fpv_viewport_aspect_centers_16_9_on_ultrawide_and_preserves_normal_canvas() {
+        let normal = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 540.0));
+        assert_eq!(fit_fpv_viewport_aspect(normal), normal);
+
+        let flattened = Rect::from_min_size(Pos2::new(100.0, 200.0), Vec2::new(900.0, 180.0));
+        let fitted = fit_fpv_viewport_aspect(flattened);
+        assert!((fitted.width() - 320.0).abs() < 0.01);
+        assert!((fitted.height() - 180.0).abs() < 0.01);
+        assert!((fitted.center().x - flattened.center().x).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_replay_tab_inside_scrolled_area_does_not_panic_or_leak_panels() {
+        let ctx = egui::Context::default();
+        let raw = sample_replay(triple_frames());
+        let seq = ReplaySequence::build(&raw);
+        let report = AiCoachSessionReport::default();
+        let mut tab = ReplayTab::new();
+        let mut selected_shot_id = None;
+        let mut requested_replay_shot = None;
+        let mut requested_tab = None;
+        let mut requested_session_path = None;
+        let mut ctx_state = TabSharedContext {
+            selected_shot_id: &mut selected_shot_id,
+            requested_replay_shot: &mut requested_replay_shot,
+            requested_tab: &mut requested_tab,
+            requested_session_path: &mut requested_session_path,
+            current_session_path: None,
+            all_sessions: &[],
+            lang: UiLang::Zh,
+            is_simple_mode: false,
+            insights: None,
+            requested_rating_page: &mut false,
+            requested_shot_jump: &mut None,
+            is_aggregated_view: false,
+            aggregated_run_count: 1,
+            replay: Some(&seq),
+            replay_error: None,
+            compare_report: None,
+            compare_replay: None,
+        };
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 420.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
+                    tab.set_viewport_height_hint(Some(ui.available_height()));
+                    egui::ScrollArea::vertical()
+                        .id_source("test_replay_scroll_clip")
+                        .vertical_scroll_offset(120.0)
+                        .show(ui, |ui| {
+                            tab.ui(ui, &report, &mut ctx_state);
+                        });
+                });
+            },
+        );
+        assert!(!out.shapes.is_empty());
     }
 }

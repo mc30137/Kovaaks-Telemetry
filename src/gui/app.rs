@@ -349,6 +349,8 @@ pub struct KovaaksCoachApp {
     compare_report: Option<AiCoachSessionReport>,
     compare_replay: Option<ReplaySequence>,
     show_compare_detail_table: bool,
+    /// 回放页顶部紧凑模式覆盖（`None` 时按屏幕高度自动精简，避免大字体下回放画布被压扁）
+    replay_compact_header_override: Option<bool>,
 
     active_tab: ActiveTabId,
     selected_shot_id: Option<u32>,
@@ -731,6 +733,7 @@ impl KovaaksCoachApp {
             compare_report: None,
             compare_replay: None,
             show_compare_detail_table: false,
+            replay_compact_header_override: None,
             active_tab: ActiveTabId::Heatmap,
             selected_shot_id: None,
             tab_heatmap: HeatmapTab::default(),
@@ -2103,6 +2106,11 @@ impl eframe::App for KovaaksCoachApp {
                             return;
                         }
 
+                        let replay_compact_header = self.active_tab == ActiveTabId::Replay
+                            && self
+                                .replay_compact_header_override
+                                .unwrap_or_else(|| ctx.screen_rect().height() < 920.0);
+
                         // 同项目对局对比栏（支持选择同项目任意一局，或一键选择该项目历史最高记录 PB）
                         let mut pending_compare_load: Option<PathBuf> = None;
                         let mut pending_compare_clear = false;
@@ -2120,36 +2128,38 @@ impl eframe::App for KovaaksCoachApp {
                         let dual_replay_active = self.active_tab == ActiveTabId::Replay
                             && self.tab_replay.compare_sync_enabled
                             && can_compare_replay;
-                        render_session_comparison_bar(
-                            ui,
-                            lang,
-                            !self.ui_mode.is_simple(),
-                            &scen_name,
-                            &self.sessions,
-                            self.selected_session_path.as_deref(),
-                            self.compare_session_path.as_deref(),
-                            self.compare_report.as_ref(),
-                            can_compare_replay,
-                            dual_replay_active,
-                            &mut self.show_compare_detail_table,
-                            &mut pending_compare_load,
-                            &mut pending_compare_clear,
-                            &mut pending_open_dual_replay,
-                            &mut requested_session,
-                        );
-                        if pending_compare_clear {
-                            self.clear_compare_session();
+                        if !replay_compact_header {
+                            render_session_comparison_bar(
+                                ui,
+                                lang,
+                                !self.ui_mode.is_simple(),
+                                &scen_name,
+                                &self.sessions,
+                                self.selected_session_path.as_deref(),
+                                self.compare_session_path.as_deref(),
+                                self.compare_report.as_ref(),
+                                can_compare_replay,
+                                dual_replay_active,
+                                &mut self.show_compare_detail_table,
+                                &mut pending_compare_load,
+                                &mut pending_compare_clear,
+                                &mut pending_open_dual_replay,
+                                &mut requested_session,
+                            );
+                            if pending_compare_clear {
+                                self.clear_compare_session();
+                            }
+                            if let Some(cmp_path) = pending_compare_load {
+                                self.load_compare_session(&cmp_path);
+                            }
+                            if pending_open_dual_replay {
+                                self.time_scope = ScenarioTimeScope::CurrentRun;
+                                self.aggregated_cache_key = None;
+                                self.active_tab = ActiveTabId::Replay;
+                                self.tab_replay.compare_sync_enabled = true;
+                            }
+                            ui.add_space(8.0);
                         }
-                        if let Some(cmp_path) = pending_compare_load {
-                            self.load_compare_session(&cmp_path);
-                        }
-                        if pending_open_dual_replay {
-                            self.time_scope = ScenarioTimeScope::CurrentRun;
-                            self.aggregated_cache_key = None;
-                            self.active_tab = ActiveTabId::Replay;
-                            self.tab_replay.compare_sync_enabled = true;
-                        }
-                        ui.add_space(8.0);
 
                         let active_agg = if self.time_scope != ScenarioTimeScope::CurrentRun {
                             self.aggregated_view.as_ref()
@@ -2215,84 +2225,154 @@ impl eframe::App for KovaaksCoachApp {
                                 }
                             }
                         }
-                        // 顶部核心数据：专业模式默认展开全部运动学 KPI；
-                        // 简洁模式默认只显示 4 项核心指标，并提供「展开其余指标」开关。
-                        render_global_kpi_ribbon(
-                            ui,
-                            report,
-                            cur_replay_for_kpi,
-                            lang,
-                            active_agg,
-                            self.compare_report.as_ref(),
-                            self.compare_replay.as_ref(),
-                            self.ui_mode.is_simple(),
-                        );
-                        if let Some(cmp_rep) = self.compare_report.as_ref() {
-                            let base_metrics =
-                                crate::gui::comparison_insights::CompareMetrics::from_report(
-                                    cmp_rep,
-                                );
-                            let cur_metrics =
-                                crate::gui::comparison_insights::CompareMetrics::from_report(
-                                    report,
-                                );
-                            let conclusions =
-                                crate::gui::comparison_insights::generate_preset_conclusions_i18n(
-                                    &base_metrics,
-                                    &cur_metrics,
-                                    lang,
-                                );
-                            let cur_ts =
-                                format_timestamp_short(&report.session_meta.timestamp_utc);
-                            let cmp_ts =
-                                format_timestamp_short(&cmp_rep.session_meta.timestamp_utc);
-                            let cmp_subtitle = if lang == UiLang::Zh {
-                                format!(
-                                    "{} ({}) vs 对比基准 ({})",
-                                    if active_agg.is_some() {
-                                        "当前聚合均值"
-                                    } else {
-                                        "当前对局"
-                                    },
-                                    cur_ts,
-                                    cmp_ts
-                                )
-                            } else {
-                                format!(
-                                    "{} ({}) vs Baseline ({})",
-                                    if active_agg.is_some() {
-                                        "Aggregated Mean"
-                                    } else {
-                                        "Current Run"
-                                    },
-                                    cur_ts,
-                                    cmp_ts
-                                )
-                            };
-                            ui.add_space(8.0);
-                            crate::gui::comparison_insights::render_conclusions_card(
+                        // 顶部核心数据：大字体或小屏回放时默认收起为单行紧凑摘要，腾出完整的 16:9 回放画布高度
+                        if replay_compact_header {
+                            egui::Frame::none()
+                                .fill(palette::BG_CARD)
+                                .stroke(Stroke::new(1.0, palette::BORDER))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(Margin::symmetric(10.0, 5.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Score {:.1}  ·  Acc {:.1}%  ·  Kills {}  ·  Avg {:.0}°/s",
+                                                report.session_meta.integrity_check.official_score,
+                                                report.overall_summary.accuracy_pct,
+                                                report.overall_summary.kills_total,
+                                                report.smoothness_and_mechanics.avg_angular_velocity_deg_s
+                                            ))
+                                            .size(type_scale::CAPTION)
+                                            .color(palette::TEXT_SECONDARY),
+                                        );
+                                        if let Some(cmp_rep) = self.compare_report.as_ref() {
+                                            render_mini_pill(
+                                                ui,
+                                                &format!(
+                                                    "vs {:.1}",
+                                                    cmp_rep.session_meta.integrity_check.official_score
+                                                ),
+                                                palette::GOLD,
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(tr(
+                                                        lang,
+                                                        "展开顶部指标",
+                                                        "Expand KPIs",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    self.replay_compact_header_override =
+                                                        Some(false);
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        } else {
+                            // 顶部核心数据：专业模式默认展开全部运动学 KPI；
+                            // 简洁模式默认只显示 4 项核心指标，并提供「展开其余指标」开关。
+                            render_global_kpi_ribbon(
                                 ui,
-                                &conclusions,
+                                report,
+                                cur_replay_for_kpi,
                                 lang,
-                                Some(&cmp_subtitle),
-                                "history_h2h_comparison_insights_scroll",
+                                active_agg,
+                                self.compare_report.as_ref(),
+                                self.compare_replay.as_ref(),
+                                self.ui_mode.is_simple(),
                             );
-                        }
-                        if self.show_compare_detail_table && !self.ui_mode.is_simple() {
                             if let Some(cmp_rep) = self.compare_report.as_ref() {
+                                let base_metrics =
+                                    crate::gui::comparison_insights::CompareMetrics::from_report(
+                                        cmp_rep,
+                                    );
+                                let cur_metrics =
+                                    crate::gui::comparison_insights::CompareMetrics::from_report(
+                                        report,
+                                    );
+                                let conclusions =
+                                    crate::gui::comparison_insights::generate_preset_conclusions_i18n(
+                                        &base_metrics,
+                                        &cur_metrics,
+                                        lang,
+                                    );
+                                let cur_ts =
+                                    format_timestamp_short(&report.session_meta.timestamp_utc);
+                                let cmp_ts =
+                                    format_timestamp_short(&cmp_rep.session_meta.timestamp_utc);
+                                let cmp_subtitle = if lang == UiLang::Zh {
+                                    format!(
+                                        "{} ({}) vs 对比基准 ({})",
+                                        if active_agg.is_some() {
+                                            "当前聚合均值"
+                                        } else {
+                                            "当前对局"
+                                        },
+                                        cur_ts,
+                                        cmp_ts
+                                    )
+                                } else {
+                                    format!(
+                                        "{} ({}) vs Baseline ({})",
+                                        if active_agg.is_some() {
+                                            "Aggregated Mean"
+                                        } else {
+                                            "Current Run"
+                                        },
+                                        cur_ts,
+                                        cmp_ts
+                                    )
+                                };
                                 ui.add_space(8.0);
-                                render_head_to_head_comparison_panel(
+                                crate::gui::comparison_insights::render_conclusions_card(
                                     ui,
+                                    &conclusions,
                                     lang,
-                                    report,
-                                    cur_replay_for_kpi,
-                                    cmp_rep,
-                                    self.compare_replay.as_ref(),
-                                    active_agg.is_some(),
+                                    Some(&cmp_subtitle),
+                                    "history_h2h_comparison_insights_scroll",
                                 );
                             }
+                            if self.show_compare_detail_table && !self.ui_mode.is_simple() {
+                                if let Some(cmp_rep) = self.compare_report.as_ref() {
+                                    ui.add_space(8.0);
+                                    render_head_to_head_comparison_panel(
+                                        ui,
+                                        lang,
+                                        report,
+                                        cur_replay_for_kpi,
+                                        cmp_rep,
+                                        self.compare_replay.as_ref(),
+                                        active_agg.is_some(),
+                                    );
+                                }
+                            }
+                            if self.active_tab == ActiveTabId::Replay {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button(tr(
+                                                    lang,
+                                                    "收起顶部指标以放大回放",
+                                                    "Compact Header for Replay",
+                                                ))
+                                                .clicked()
+                                            {
+                                                self.replay_compact_header_override = Some(true);
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            ui.add_space(10.0);
                         }
-                        ui.add_space(10.0);
 
                         // 功能标签栏（支持中英文瞬时切换；「回放」为最后一页）
                         // 简洁模式只保留 Heatmap / Replay 两个入口，
@@ -2373,10 +2453,17 @@ impl eframe::App for KovaaksCoachApp {
                             compare_replay: self.compare_replay.as_ref(),
                         };
 
-                        // 回放页需要独占整块可用高度（内部再用面板切分工具栏/画布/时间轴），
-                        // 因此绕开外层 `ScrollArea`；其余标签页保持原有可滚动布局。
+                        // 回放页现已全部改用普通垂直 Frame 顺序排版（不再使用 show_inside 面板），
+                        // 在大屏下自动铺满可用高度无滚动条，在窗口化/高字体缩放下可干净滚动且绝不重叠顶部栏。
                         if self.active_tab == ActiveTabId::Replay {
-                            self.tab_replay.ui(ui, report, &mut ctx_state);
+                            let replay_viewport_h = ui.available_height().max(260.0);
+                            self.tab_replay.set_viewport_height_hint(Some(replay_viewport_h));
+                            egui::ScrollArea::vertical()
+                                .id_source("replay_tab_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    self.tab_replay.ui(ui, report, &mut ctx_state);
+                                });
                             if self.tab_replay.sync_to_settings(&mut self.settings) {
                                 let _ = save_app_settings(&self.data_root, &self.settings);
                             }
