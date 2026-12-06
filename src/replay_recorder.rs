@@ -222,6 +222,7 @@ pub fn build_session_replay(
     let mut last_cam: Option<[i32; 3]> = None;
     let mut last_alive: Vec<u16> = Vec::new();
     let mut last_record_t: Option<f64> = None;
+    let mut emitted_t_ms: u32 = 0;
     let mut truncated_window = false;
     // 每个 target_uid 上一次写入 moved_deltas 的相对 anchor 偏移，实现零阶保持（Zero-Order Hold）。
     let mut last_reported_delta: HashMap<u16, [i16; 3]> = HashMap::new();
@@ -233,16 +234,19 @@ pub fn build_session_replay(
             continue;
         }
         let t_ms = frame.timestamp_ms;
+        let target_t_ms = t_ms.max(0.0).round().clamp(0.0, u32::MAX as f64) as u32;
         let dt_ms = match last_record_t {
             Some(prev_t) => {
                 if t_ms - prev_t < DEFAULT_REPLAY_INTERVAL_MS as f64 {
                     continue;
                 }
-                (t_ms - prev_t).round().clamp(0.0, u16::MAX as f64) as u16
+                // 误差扩散累计整数时间戳：确保任意中间帧相对真实 timestamp_ms 误差 ≤ 0.5 ms
+                target_t_ms.saturating_sub(emitted_t_ms).min(u16::MAX as u32) as u16
             }
             // 首帧：距本局起点的偏移（时间戳归零后通常为 0）
-            None => t_ms.max(0.0).round().clamp(0.0, u16::MAX as f64) as u16,
+            None => target_t_ms.min(u16::MAX as u32) as u16,
         };
+        emitted_t_ms = emitted_t_ms.saturating_add(dt_ms as u32);
         last_record_t = Some(t_ms);
 
         let bots = &frame.bots[..n_bots];
@@ -409,6 +413,7 @@ pub fn build_session_replay(
         .unwrap_or([0, 0, 0]);
 
     Some(SessionReplayData {
+        source_start_ms: truncated_window.then_some(trimmed_prefix_ms),
         replay_version: REPLAY_SCHEMA_VERSION.to_string(),
         scenario_name: scenario_name.to_string(),
         session_start_utc_ms,
@@ -481,6 +486,8 @@ fn build_combat_events(
                 && (e.t_offset_ms as i64 - t_kill as i64).abs() <= KILL_MERGE_WINDOW_MS
         }) {
             existing.event_kind = 2;
+            // 击杀时间不早于实际死亡帧，避免回放中击杀提示提前弹出
+            existing.t_offset_ms = existing.t_offset_ms.max(t_kill);
             continue;
         }
 
@@ -1074,6 +1081,20 @@ mod tests {
             "时长 {} 应接近末帧 {}（允许一个抽取间隔），不得累积 5s 级漂移",
             replay.duration_ms,
             last_t
+        );
+        // 校验中段帧不存在累积四舍五入漂移：第 50% 帧累计时间应与实际抽取时刻误差 <= 10ms
+        let mid_idx = replay.frames.len() / 2;
+        let mid_emitted: u32 = replay.frames[..=mid_idx]
+            .iter()
+            .map(|f| f.dt_ms() as u32)
+            .sum();
+        let expected_mid = (replay.duration_ms as f64 * (mid_idx as f64 / replay.frames.len() as f64))
+            .round() as u32;
+        assert!(
+            (mid_emitted as i64 - expected_mid as i64).abs() <= 10,
+            "中段帧累计时间 {} 与期望 {} 偏差过大，存在累积漂移",
+            mid_emitted,
+            expected_mid
         );
     }
 }

@@ -587,12 +587,12 @@ pub fn generate_preset_conclusions_i18n(
                 insight_type: InsightType::Negative,
                 text: match lang {
                     UiLang::Zh => format!(
-                        "最长不脱靶时间缩短 ({:.0}ms，{:.2}s)，锁靶续航下降，建议检查速度匹配与变向时的提前量。",
+                        "最长不脱靶时间缩短 ({:.0}ms，{:.2}s)，单段锁靶续航下降；可结合速度增益与折返反应延迟排查脱靶原因（看清目标掉头后再跟进，避免提前猜向）。",
                         -streak_diff,
                         cur_streak / 1000.0
                     ),
                     UiLang::En => format!(
-                        "Longest on-target streak shortened ({:.0} ms, {:.2}s); sustained lock degraded, check speed matching and lead on reversals.",
+                        "Longest on-target streak shortened ({:.0} ms, {:.2}s); review velocity gain and reversal latency to isolate breaks (react to visual turns rather than guessing).",
                         -streak_diff,
                         cur_streak / 1000.0
                     ),
@@ -647,7 +647,7 @@ pub fn render_conclusions_card(
     render_section_card(ui, &title, |ui| {
         egui::ScrollArea::vertical()
             .id_source(scroll_id)
-            .max_height(180.0)
+            .max_height(220.0)
             .show(ui, |ui| {
                 for (idx, conclusion) in conclusions.iter().enumerate() {
                     let (badge_text, badge_color, text_color) = match conclusion.insight_type {
@@ -685,6 +685,82 @@ pub fn render_conclusions_card(
                 }
             });
     });
+}
+
+/// 基于同场景历史对局（默认排除 0 发空局、合成演示数据与当前局自身）计算「本局 vs 同场景历史均值」智能对比结论。
+///
+/// 若同场景有效局数不足 2 局则返回 `None`，避免在首局时产出无意义的对比。
+pub(crate) fn compute_scenario_history_conclusions(
+    report: &AiCoachSessionReport,
+    all_sessions: &[SessionSummaryEntry],
+    current_session_path: Option<&std::path::Path>,
+    is_aggregated_view: bool,
+    lang: UiLang,
+) -> Option<(Vec<Conclusion>, String)> {
+    let scenario = &report.session_meta.scenario_name;
+    let base_scenario = scenario.replace("(Live Capture)", "").trim().to_string();
+
+    let matched: Vec<&SessionSummaryEntry> = all_sessions
+        .iter()
+        .filter(|s| {
+            let s_clean = s.scenario_name.replace("(Live Capture)", "");
+            let same_scen = s.scenario_name == *scenario
+                || (!base_scenario.is_empty() && s_clean.trim().eq_ignore_ascii_case(&base_scenario));
+            if !same_scen {
+                return false;
+            }
+            let is_cur = current_session_path
+                .map(|p| p == s.path.as_path())
+                .unwrap_or(false);
+            if is_cur {
+                return true;
+            }
+            !(s.is_synthetic || s.is_empty_run)
+        })
+        .take(20)
+        .collect();
+
+    if matched.len() < 2 {
+        return None;
+    }
+
+    let current_idx = if is_aggregated_view {
+        None
+    } else {
+        current_session_path.and_then(|cur| matched.iter().position(|s| s.path.as_path() == cur))
+    };
+
+    // 历史均值必须排除当前局自身，否则「较均值变化」会被本局稀释
+    let mut history_excl: Vec<&SessionSummaryEntry> = matched
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != current_idx)
+        .map(|(_, s)| *s)
+        .collect();
+    if history_excl.is_empty() {
+        history_excl = matched;
+    }
+
+    let (base_metrics, cur_metrics) =
+        CompareMetrics::pair_from_report_and_history(report, &history_excl);
+    let conclusions = generate_preset_conclusions_i18n(&base_metrics, &cur_metrics, lang);
+    let subtitle = match lang {
+        UiLang::Zh => format!(
+            "{} vs 同场景历史均值 ({} 局)",
+            if is_aggregated_view { "当前聚合均值" } else { "本局" },
+            history_excl.len()
+        ),
+        UiLang::En => format!(
+            "{} vs Scenario Avg ({} runs)",
+            if is_aggregated_view {
+                "Aggregated Mean"
+            } else {
+                "Current Run"
+            },
+            history_excl.len()
+        ),
+    };
+    Some((conclusions, subtitle))
 }
 
 // ============================================================================
@@ -1050,5 +1126,49 @@ mod tests {
         assert!(conclusions
             .iter()
             .any(|c| c.insight_type == InsightType::Positive && c.text.contains("过冲")));
+    }
+
+    #[test]
+    fn test_compute_scenario_history_conclusions_excludes_current_and_synthetic() {
+        let mut cur_rep = AiCoachSessionReport::default();
+        cur_rep.session_meta.scenario_name = "1wall 6targets small (Live Capture)".to_string();
+        cur_rep.overall_summary.accuracy_pct = 94.0;
+        cur_rep.overall_summary.kills_total = 100;
+        cur_rep.overall_summary.avg_ttk_ms = 530.0;
+
+        let mut cur_entry = sample_summary_entry(94.0, 100, 530.0, 15.0, -13.0);
+        cur_entry.path = PathBuf::from("cur.json");
+
+        // 仅 1 局有效记录 + 1 局合成数据 -> 不足 2 局有效局，应返回 None
+        let mut synth = sample_summary_entry(60.0, 40, 900.0, 40.0, -17.0);
+        synth.path = PathBuf::from("synth.json");
+        synth.is_synthetic = true;
+        assert!(compute_scenario_history_conclusions(
+            &cur_rep,
+            &[cur_entry.clone(), synth.clone()],
+            Some(cur_entry.path.as_path()),
+            false,
+            UiLang::Zh,
+        )
+        .is_none());
+
+        // 加入 2 局历史有效记录 -> 排除当前局自身与合成局，仅以 2 局历史均值作基准
+        let mut h1 = sample_summary_entry(86.0, 85, 620.0, 22.0, -14.5);
+        h1.path = PathBuf::from("h1.json");
+        let mut h2 = sample_summary_entry(88.0, 87, 600.0, 20.0, -14.2);
+        h2.path = PathBuf::from("h2.json");
+
+        let (conclusions, subtitle) = compute_scenario_history_conclusions(
+            &cur_rep,
+            &[cur_entry.clone(), synth, h1, h2],
+            Some(cur_entry.path.as_path()),
+            false,
+            UiLang::Zh,
+        )
+        .expect("should compute scenario history conclusions with 2 prior valid runs");
+        assert!(subtitle.contains("2 局"));
+        assert!(conclusions
+            .iter()
+            .any(|c| c.insight_type == InsightType::Positive && c.text.contains("命中率")));
     }
 }

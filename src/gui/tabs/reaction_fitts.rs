@@ -75,6 +75,52 @@ impl TelemetryTab for ReactionFittsTab {
             }
         }
 
+        crate::gui::review_charts::click_verdict(ui, report, lang);
+
+        // 区块 0（v1.3.4 置顶新功能）：空枪开火时机三分类独立大卡片（旧存档诚实提示，不伪造分类）
+        let b = &report.flick_kinetics.miss_timing_breakdown;
+        let ic = &report.session_meta.integrity_check;
+        let actual_misses = report
+            .shot_events
+            .iter()
+            .filter(|s| !s.is_hit)
+            .count()
+            .max(ic.official_shots_fired.saturating_sub(ic.official_shots_hit) as usize);
+        let (miss_badge, miss_badge_color) = if b.total_misses_analyzed > 0 {
+            (
+                match lang {
+                    UiLang::Zh => format!("已分类空枪 : {} 发", b.total_misses_analyzed),
+                    UiLang::En => format!("Classified Misses : {}", b.total_misses_analyzed),
+                },
+                palette::AMBER,
+            )
+        } else if actual_misses > 0 {
+            (
+                tr(lang, "旧版存档 · 未记录入靶时机", "Legacy Save · Unclassified").to_string(),
+                palette::TEXT_MUTED,
+            )
+        } else {
+            (
+                tr(lang, "0 空枪 · 完美", "0 Misses · Perfect").to_string(),
+                palette::GREEN,
+            )
+        };
+        render_section_card_with_badge(
+            ui,
+            tr(
+                lang,
+                "空枪开火时机纪律（早按抢射 / 晚按滑过 / 轨迹偏离）",
+                "Shot Timing Discipline (Early / Late / Off-Target Misses)",
+            ),
+            &miss_badge,
+            miss_badge_color,
+            |ui| {
+                crate::gui::review_charts::miss_bar(ui, report, lang);
+            },
+        );
+
+        ui.add_space(10.0);
+
         // 区块 1：TTK 四段式反应漏斗堆叠条形图 + 均值/中位/P90 卡片
         render_section_card_with_badge_help(
             ui,
@@ -433,6 +479,7 @@ impl ReactionFittsTab {
         lang: UiLang,
     ) {
         if tracking_ok {
+            crate::gui::review_charts::tracking_card(ui, report, lang);
             render_section_card(
                 ui,
                 tr(

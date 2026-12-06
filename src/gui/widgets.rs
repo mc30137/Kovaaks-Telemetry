@@ -146,6 +146,70 @@ pub(crate) fn show_tinted_notice(
     resp
 }
 
+/// 分析页首行同时呈现结论与一个可执行动作（高对比大字号置顶横幅）。
+pub(crate) fn render_tab_verdict_strip(
+    ui: &mut egui::Ui,
+    color: Color32,
+    badge: &str,
+    headline: &str,
+    advice: Option<&str>,
+) {
+    show_tinted_notice(ui, color, |ui| {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.horizontal_wrapped(|ui| {
+            render_mini_pill(ui, badge, color);
+            ui.label(
+                RichText::new(headline)
+                    .size(15.0)
+                    .bold()
+                    .color(palette::TEXT_PRIMARY),
+            );
+        });
+        if let Some(text) = advice {
+            ui.label(
+                RichText::new(format!("💡 {text}"))
+                    .size(12.5)
+                    .bold()
+                    .color(color),
+            );
+        }
+    });
+    ui.add_space(8.0);
+}
+
+pub(crate) fn render_collapsible_table_toggle(
+    ui: &mut egui::Ui,
+    expanded: &mut bool,
+    collapsed_label: &str,
+    expanded_label: &str,
+) -> bool {
+    if ui
+        .small_button(if *expanded {
+            expanded_label
+        } else {
+            collapsed_label
+        })
+        .clicked()
+    {
+        *expanded = !*expanded;
+    }
+    *expanded
+}
+
+pub(crate) fn raw_table_toggle(
+    ui: &mut egui::Ui,
+    expanded: &mut bool,
+    lang: crate::gui::i18n::UiLang,
+) -> bool {
+    use crate::gui::i18n::tr;
+    render_collapsible_table_toggle(
+        ui,
+        expanded,
+        tr(lang, "▶ 展开完整数据明细表", "▶ Show full data"),
+        tr(lang, "▼ 收起明细表", "▼ Hide full data"),
+    )
+}
+
 /// 标准 KPI 卡固定外高度（无对比行，确保同排卡片高度绝对齐平）。
 pub(crate) const KPI_CARD_HEIGHT: f32 = 96.0;
 /// 带对比差值行的 KPI 卡固定外高度（含对比行占位，确保同排卡片高度绝对齐平）。

@@ -67,7 +67,7 @@ use crate::gui::updater::{
 use crate::gui::widgets::{
     render_empty_state, render_error_banner, render_kpi_card_with_compare_row, render_mini_pill,
     render_section_card, render_segmented_pill_bar, render_segmented_tab_bar, show_inset,
-    truncate_str, EmptyStateAction, EmptyStateContext, CARD_ROUNDING, INSET_ROUNDING,
+    truncate_str, EmptyStateAction, EmptyStateContext, INSET_ROUNDING,
 };
 use crate::types::{AiCoachSessionReport, SensitivityMeta, SessionReplayData};
 
@@ -177,12 +177,21 @@ impl Default for AppSharedState {
 /// 字段仅对 `gui` 内部可见，外部 crate 无法构造，不影响公开 API 稳定性。
 pub struct TabSharedContext<'a> {
     pub(crate) selected_shot_id: &'a mut Option<u32>,
+    pub(crate) requested_replay_shot: &'a mut Option<u32>,
     pub(crate) requested_tab: &'a mut Option<ActiveTabId>,
     pub(crate) requested_session_path: &'a mut Option<PathBuf>,
     pub(crate) current_session_path: Option<&'a Path>,
     pub(crate) all_sessions: &'a [SessionSummaryEntry],
     /// 当前界面语言（支持中/英文实时切换）
     pub(crate) lang: UiLang,
+    /// 当前是否处于简洁模式（true = 简洁模式，false = 专业模式）
+    pub(crate) is_simple_mode: bool,
+    /// 当前会话或聚合视图的即时评估结论（帧不完整时为 `None`）
+    pub(crate) insights: Option<&'a crate::gui::local_insights::LocalSessionInsights>,
+    /// 请求跳转至「评分」一级页面
+    pub(crate) requested_rating_page: &'a mut bool,
+    /// 请求在专业模式「逐发时序」定位问题发号
+    pub(crate) requested_shot_jump: &'a mut Option<(u32, FocusYAxisHint)>,
     /// 当前是否处于「同练习项目多局聚合」视图（false = 单局，true = 按时间范围聚合）
     pub(crate) is_aggregated_view: bool,
     /// 聚合视图下合并的局数（单局模式下为 1）
@@ -273,6 +282,12 @@ pub struct KovaaksCoachApp {
     active_page: PrimaryNavPage,
     show_ai_coach_modal: bool,
     html_export_feedback: Option<(bool, String, Option<PathBuf>)>,
+    history_verdict: Option<(
+        UiLang,
+        String,
+        crate::gui::local_insights::LocalSessionInsights,
+    )>,
+    pending_replay_shot: Option<u32>,
     pending_shot_jump: Option<(u32, FocusYAxisHint)>,
     overview_state: OverviewUiState,
     rating_state: RatingUiState,
@@ -462,7 +477,7 @@ pub(crate) fn load_replay_sidecar(
                     data.duration_ms
                 );
             }
-            let seq = ReplaySequence::build(&data);
+            let mut seq = ReplaySequence::build(&data);
             if !seq.is_playable() {
                 return (
                     None,
@@ -476,6 +491,10 @@ pub(crate) fn load_replay_sidecar(
                     ),
                 );
             }
+            seq.performance = crate::gui::replay_math::ReplayPerformance::build(
+                &seq,
+                crate::gui::data::is_beam_tick_session(report),
+            );
             (Some(seq), None)
         }
         Err(err) => (
@@ -657,6 +676,8 @@ impl KovaaksCoachApp {
             active_page: PrimaryNavPage::History,
             show_ai_coach_modal: false,
             html_export_feedback: None,
+            history_verdict: None,
+            pending_replay_shot: None,
             pending_shot_jump: None,
             overview_state: OverviewUiState {
                 daily_goal: initial_daily_goal,
@@ -1317,6 +1338,8 @@ impl KovaaksCoachApp {
             .as_ref()
             .map(|r| normalize_scenario_key(&r.session_meta.scenario_name))
             .unwrap_or_default();
+        self.history_verdict = None;
+        self.pending_replay_shot = None;
         self.selected_session_path = Some(path.to_path_buf());
         self.selected_shot_id = None;
         self.aggregated_cache_key = None;
@@ -1347,6 +1370,7 @@ impl KovaaksCoachApp {
                     if new_scen_key != prev_scen_key {
                         self.clear_compare_session();
                     }
+                    crate::gui::data::restore_fov_grid(&mut report);
                     self.current_report = Some(report);
                     self.load_error = None;
                     // 任务包 G：按主报告的 `replay_file` 相对路径读取同目录回放侧车
@@ -1448,6 +1472,7 @@ impl KovaaksCoachApp {
             self.clear_compare_session();
             return;
         };
+        crate::gui::data::restore_fov_grid(&mut report);
         let max_shots = report
             .session_meta
             .integrity_check
@@ -1557,6 +1582,7 @@ impl KovaaksCoachApp {
             &self.custom_date_end,
         );
         let mut backfilled: Vec<(PathBuf, f32)> = Vec::new();
+        self.history_verdict = None;
         self.aggregated_view = if matched.is_empty() {
             None
         } else {
@@ -1780,12 +1806,14 @@ impl eframe::App for KovaaksCoachApp {
         // 2. 分派当前一级页面
         let mut requested_tab: Option<ActiveTabId> = None;
         let mut requested_session: Option<PathBuf> = None;
+        let mut requested_rating_page = false;
 
         match self.active_page {
             PrimaryNavPage::Overview => {
                 let pending_count = self
                     .coach_export_modal
                     .count_pending_unexported(&self.sessions);
+                let active_rx = self.coach_export_modal.active_prescription().cloned();
                 let actions = render_overview_page(
                     ctx,
                     self.lang,
@@ -1799,6 +1827,7 @@ impl eframe::App for KovaaksCoachApp {
                     &mut self.overview_state,
                     &mut self.html_export_feedback,
                     self.ui_mode,
+                    active_rx.as_ref(),
                 );
                 self.apply_page_nav_actions(actions, &mut requested_session);
             }
@@ -1812,6 +1841,7 @@ impl eframe::App for KovaaksCoachApp {
                     self.cached_sensitivity_meta.as_ref(),
                     &self.grip_style_input,
                     &self.data_save_dir,
+                    self.current_replay.as_ref(),
                     &mut self.rating_state,
                     &mut self.html_export_feedback,
                 );
@@ -2062,20 +2092,65 @@ impl eframe::App for KovaaksCoachApp {
                             None
                         };
 
-                        // 顶部核心数据：简洁模式三张大卡；专业模式保留全局 KPI 横幅。
-                        if self.ui_mode.is_simple() {
-                            render_simple_core_kpi(ui, report, cur_replay_for_kpi, lang);
-                        } else {
-                            render_global_kpi_ribbon(
-                                ui,
-                                report,
-                                cur_replay_for_kpi,
-                                lang,
-                                active_agg,
-                                self.compare_report.as_ref(),
-                                self.compare_replay.as_ref(),
+                        if !report.session_meta.integrity_check.incomplete_frames() {
+                            let key = format!(
+                                "{:?}|{:?}|{}",
+                                self.time_scope, self.aggregated_cache_key, self.grip_style_input
                             );
+                            if !self
+                                .history_verdict
+                                .as_ref()
+                                .is_some_and(|(l, k, _)| *l == lang && *k == key)
+                            {
+                                let insights =
+                                    crate::gui::local_insights::compute_local_session_insights(
+                                        report,
+                                        self.cached_sensitivity_meta.as_ref(),
+                                        &self.grip_style_input,
+                                        lang,
+                                    );
+                                self.history_verdict = Some((lang, key, insights));
+                            }
+                            if !matches!(self.active_tab, ActiveTabId::Replay)
+                            {
+                                if let Some((_, _, ins)) = &self.history_verdict {
+                                    let a = render_history_top_verdict_banner(
+                                        ui,
+                                        ins,
+                                        lang,
+                                        active_agg.is_none(),
+                                        cur_replay_for_kpi,
+                                        report,
+                                        self.ui_mode.is_simple(),
+                                    );
+                                    if a.go_rating {
+                                        self.active_page = PrimaryNavPage::Rating;
+                                        if active_agg.is_none() {
+                                            self.rating_state.scope =
+                                                crate::gui::pages::RatingTimeScope::SingleSession;
+                                        }
+                                    }
+                                    if let Some(id) = a.jump_to_replay_shot {
+                                        self.pending_replay_shot = Some(id);
+                                    }
+                                    if let Some(jump) = a.jump_to_shot {
+                                        self.pending_shot_jump = Some(jump);
+                                    }
+                                }
+                            }
                         }
+                        // 顶部核心数据：专业模式默认展开全部运动学 KPI；
+                        // 简洁模式默认只显示 4 项核心指标，并提供「展开其余指标」开关。
+                        render_global_kpi_ribbon(
+                            ui,
+                            report,
+                            cur_replay_for_kpi,
+                            lang,
+                            active_agg,
+                            self.compare_report.as_ref(),
+                            self.compare_replay.as_ref(),
+                            self.ui_mode.is_simple(),
+                        );
                         if let Some(cmp_rep) = self.compare_report.as_ref() {
                             let base_metrics =
                                 crate::gui::comparison_insights::CompareMetrics::from_report(
@@ -2159,7 +2234,7 @@ impl eframe::App for KovaaksCoachApp {
                             vec![
                                 (
                                     ActiveTabId::Heatmap,
-                                    tr(lang, "热力图 & 空间", "Heatmap & Spatial"),
+                                    tr(lang, "热力图 & 结论", "Heatmap & Insights"),
                                 ),
                                 (ActiveTabId::Replay, tr(lang, "回放", "Replay")),
                             ]
@@ -2167,7 +2242,7 @@ impl eframe::App for KovaaksCoachApp {
                             vec![
                                 (
                                     ActiveTabId::Heatmap,
-                                    tr(lang, "热力图 & 空间", "Heatmap & Spatial"),
+                                    tr(lang, "热力图 & 结论", "Heatmap & Insights"),
                                 ),
                                 (
                                     ActiveTabId::Polar8Way,
@@ -2196,13 +2271,24 @@ impl eframe::App for KovaaksCoachApp {
                         ui.add_space(10.0);
 
                         // 标签页主体
+                        let insights_for_tab =
+                            if !report.session_meta.integrity_check.incomplete_frames() {
+                                self.history_verdict.as_ref().map(|(_, _, ins)| ins)
+                            } else {
+                                None
+                            };
                         let mut ctx_state = TabSharedContext {
                             selected_shot_id: &mut self.selected_shot_id,
+                            requested_replay_shot: &mut self.pending_replay_shot,
                             requested_tab: &mut requested_tab,
                             requested_session_path: &mut requested_session,
                             current_session_path: self.selected_session_path.as_deref(),
                             all_sessions: &self.sessions,
                             lang,
+                            is_simple_mode,
+                            insights: insights_for_tab,
+                            requested_rating_page: &mut requested_rating_page,
+                            requested_shot_jump: &mut self.pending_shot_jump,
                             is_aggregated_view: active_agg.is_some(),
                             aggregated_run_count: agg_run_count,
                             replay: self.current_replay.as_ref(),
@@ -2249,11 +2335,24 @@ impl eframe::App for KovaaksCoachApp {
             }
         }
 
+        if requested_rating_page {
+            self.active_page = PrimaryNavPage::Rating;
+            if self.time_scope == ScenarioTimeScope::CurrentRun {
+                self.rating_state.scope = crate::gui::pages::RatingTimeScope::SingleSession;
+            }
+        }
         if let Some(tab) = requested_tab {
             self.active_tab = tab;
         }
         if let Some(path) = requested_session {
             self.load_session(&path);
+        }
+        if self.pending_replay_shot.is_some() {
+            self.active_page = PrimaryNavPage::History;
+            self.active_tab = ActiveTabId::Replay;
+            self.time_scope = ScenarioTimeScope::CurrentRun;
+            self.tab_replay.compare_sync_enabled = false;
+            ctx.request_repaint();
         }
         if let Some((shot_id, axis_hint)) = self.pending_shot_jump.take() {
             let active_rep = self
@@ -2263,6 +2362,7 @@ impl eframe::App for KovaaksCoachApp {
                 .map(|v| &v.report)
                 .or(self.current_report.as_ref());
             if let Some(rep) = active_rep {
+                self.ui_mode = AppUiMode::Professional;
                 self.active_tab = ActiveTabId::TimelineInspector;
                 self.selected_shot_id = Some(shot_id);
                 self.tab_timeline.focus_shot(shot_id, axis_hint, rep);
@@ -2286,6 +2386,12 @@ impl eframe::App for KovaaksCoachApp {
                     self.show_ai_coach_modal = false;
                     self.coach_export_modal.reset_transient_ui();
                     self.active_page = PrimaryNavPage::Settings;
+                }
+                CoachOverlayAction::OpenSession(path) => {
+                    self.show_ai_coach_modal = false;
+                    self.coach_export_modal.reset_transient_ui();
+                    self.active_page = PrimaryNavPage::History;
+                    self.load_session(&path);
                 }
             }
         }
@@ -2382,7 +2488,11 @@ impl KovaaksCoachApp {
             self.coach_export_modal.reload_state(&self.data_save_dir);
             self.show_ai_coach_modal = true;
         }
+        if let Some(id) = actions.jump_to_replay_shot {
+            self.pending_replay_shot = Some(id);
+        }
         if let Some((shot_id, axis_hint)) = actions.jump_to_shot {
+            self.time_scope = ScenarioTimeScope::CurrentRun;
             self.active_page = PrimaryNavPage::History;
             self.pending_shot_jump = Some((shot_id, axis_hint));
         }
@@ -6284,170 +6394,6 @@ fn render_head_to_head_comparison_panel(
     });
 }
 
-/// 全局 KPI 横幅（含准心移动速度平均/最高速度、单局/聚合口径与同项目对局对比差值）。
-/// 简洁模式顶部核心数据：命中率、总击杀，第三卡在跟枪项目下展示最长不脱靶时间，其他项目展示 TTK 中位数。
-fn render_simple_core_kpi(
-    ui: &mut egui::Ui,
-    report: &AiCoachSessionReport,
-    replay: Option<&ReplaySequence>,
-    lang: UiLang,
-) {
-    let sum = &report.overall_summary;
-    let is_tracking = kpi_metric_mode(report) == KpiMetricMode::BeamTracking;
-    let ttk_ok = sum.kills_total > 0 && ttk_sample_valid(sum.avg_ttk_ms, sum.kills_total);
-    ui.columns(3, |cols| {
-        render_simple_stat_card(
-            &mut cols[0],
-            tr(lang, "命中率", "Accuracy"),
-            &format!("{:.1}%", sum.accuracy_pct),
-            palette::accent(),
-            false,
-        );
-        render_simple_stat_card(
-            &mut cols[1],
-            tr(lang, "总击杀", "Total Kills"),
-            &format!("{}", sum.kills_total),
-            palette::GOLD,
-            false,
-        );
-        if is_tracking {
-            if let Some(ms) = crate::gui::data::resolve_max_on_target_streak_ms(report, replay) {
-                render_simple_stat_card(
-                    &mut cols[2],
-                    tr(lang, "最长不脱靶时间", "Max On-Target Streak"),
-                    &crate::gui::data::format_streak_duration(ms),
-                    palette::accent(),
-                    false,
-                );
-            } else {
-                render_simple_stat_card(
-                    &mut cols[2],
-                    tr(lang, "最长不脱靶时间", "Max On-Target Streak"),
-                    tr(lang, "暂无持续在靶数据", "No streak data"),
-                    palette::TEXT_MUTED,
-                    true,
-                );
-            }
-        } else if ttk_ok {
-            render_simple_stat_card(
-                &mut cols[2],
-                tr(lang, "TTK 中位数", "Median TTK"),
-                &format!("{:.0} ms", sum.median_ttk_ms),
-                palette::VIOLET,
-                false,
-            );
-        } else {
-            render_simple_stat_card(
-                &mut cols[2],
-                tr(lang, "TTK 中位数", "Median TTK"),
-                tr(lang, "有效击杀不足，暂无数据", "Not enough valid kills"),
-                palette::TEXT_MUTED,
-                true,
-            );
-        }
-    });
-}
-
-fn render_simple_stat_card(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &str,
-    accent: Color32,
-    value_is_message: bool,
-) {
-    let outer_h = 96.0;
-    let w = ui.available_width().max(80.0);
-    let inner_w = (w - 36.0).max(40.0);
-    let inner_h = 64.0;
-
-    ui.allocate_ui_with_layout(Vec2::new(w, outer_h), Layout::top_down(Align::LEFT), |ui| {
-        let resp = egui::Frame::none()
-            .fill(palette::BG_CARD)
-            .stroke(Stroke::new(1.0, palette::BORDER))
-            .rounding(Rounding::same(CARD_ROUNDING))
-            .inner_margin(Margin::symmetric(18.0, 16.0))
-            .show(ui, |ui| {
-                ui.set_width(inner_w);
-                ui.set_min_height(inner_h);
-                ui.spacing_mut().item_spacing.y = 4.0;
-
-                // 小标签：6px 语义色圆点 + 单行截断浅灰字
-                ui.allocate_ui_with_layout(
-                    Vec2::new(inner_w, 16.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (dot, _) =
-                            ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 3.0, accent);
-                        let label_font = egui::FontId::proportional(type_scale::CAPTION);
-                        let label_full_w = ui.fonts(|f| {
-                            f.layout_no_wrap(label.to_owned(), label_font, palette::TEXT_SECONDARY)
-                                .rect
-                                .width()
-                        });
-                        let label_resp = ui.add(
-                            egui::Label::new(
-                                RichText::new(label)
-                                    .size(type_scale::CAPTION)
-                                    .color(palette::TEXT_SECONDARY),
-                            )
-                            .truncate(),
-                        );
-                        if label_full_w > (inner_w - 12.0) + 0.5 {
-                            label_resp.on_hover_text(label);
-                        }
-                    },
-                );
-
-                // 主数字 / 状态提示：超宽时自动缩字号确保单行不折行
-                let base_size = if value_is_message {
-                    type_scale::PAGE_TITLE
-                } else {
-                    30.0
-                };
-                let value_color = if value_is_message {
-                    palette::TEXT_SECONDARY
-                } else {
-                    palette::TEXT_PRIMARY
-                };
-                let val_font = crate::gui::theme::semibold_font(ui.ctx(), base_size);
-                let full_w = ui.fonts(|f| {
-                    f.layout_no_wrap(value.to_owned(), val_font, value_color)
-                        .rect
-                        .width()
-                });
-                let fitted_size = if full_w > inner_w && full_w > 1.0 {
-                    (base_size * (inner_w / full_w)).clamp(13.0, base_size)
-                } else {
-                    base_size
-                };
-                let val_resp = ui
-                    .allocate_ui_with_layout(
-                        Vec2::new(inner_w, 40.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(value)
-                                        .size(fitted_size)
-                                        .bold()
-                                        .color(value_color),
-                                )
-                                .truncate(),
-                            )
-                        },
-                    )
-                    .inner;
-                if full_w > inner_w && fitted_size <= 13.01 {
-                    val_resp.on_hover_text(value);
-                }
-            })
-            .response;
-        crate::gui::widgets::paint_specular_top(ui, resp.rect);
-    });
-}
-
 /// 根据 KPI 卡片总数与可用宽度决定每行卡片数，避免窗口化模式下单行挤入过多窄卡导致文字拥挤。
 fn kpi_ribbon_row_splits(card_count: usize, available_width: f32) -> &'static [usize] {
     match card_count {
@@ -6473,6 +6419,268 @@ fn kpi_ribbon_row_splits(card_count: usize, available_width: f32) -> &'static [u
     }
 }
 
+fn render_history_top_verdict_banner(
+    ui: &mut egui::Ui,
+    ins: &crate::gui::local_insights::LocalSessionInsights,
+    lang: UiLang,
+    single: bool,
+    replay: Option<&ReplaySequence>,
+    report: &AiCoachSessionReport,
+    simple: bool,
+) -> PageNavActions {
+    let mut actions = PageNavActions::default();
+    let grade_color = crate::gui::pages::score_accent(ins.overall_score);
+    let banner_color = if ins.issues.first().is_some_and(|i| i.severity == "high") {
+        palette::AMBER
+    } else if !ins.issues.is_empty() {
+        palette::accent()
+    } else {
+        grade_color
+    };
+
+    crate::gui::widgets::show_tinted_notice(ui, banner_color, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+
+        // 第一行：总评徽章 + 模式胶囊 + 15.5pt 头号结论大标题 + 指标胶囊
+        ui.horizontal_wrapped(|ui| {
+            crate::gui::widgets::render_mini_pill(
+                ui,
+                &format!(
+                    "{} {} · {}/100",
+                    tr(lang, "总评", "Grade"),
+                    ins.overall_grade,
+                    ins.overall_score
+                ),
+                grade_color,
+            );
+            crate::gui::widgets::render_mini_pill(ui, &ins.mode_label, palette::accent());
+
+            if let Some(issue) = ins.issues.first() {
+                ui.label(
+                    RichText::new(format!("▲ {}", issue.title))
+                        .size(15.5)
+                        .bold()
+                        .color(palette::TEXT_PRIMARY),
+                );
+                crate::gui::widgets::render_mini_pill(ui, &issue.metric, banner_color);
+                ui.label(
+                    RichText::new(&issue.detail)
+                        .size(12.5)
+                        .color(palette::TEXT_SECONDARY),
+                );
+            } else if let Some(hi) = ins.highlights.first() {
+                ui.label(
+                    RichText::new(format!("◆ {}", hi.title))
+                        .size(15.5)
+                        .bold()
+                        .color(palette::TEXT_PRIMARY),
+                );
+                crate::gui::widgets::render_mini_pill(ui, &hi.badge, palette::GREEN);
+                ui.label(
+                    RichText::new(&hi.detail)
+                        .size(12.5)
+                        .color(palette::TEXT_SECONDARY),
+                );
+            }
+        });
+
+        // 第二行：下局唯一动作重点 + 问题发一键 0.25× 慢放按钮 + 六维评分详情
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("💡 {}", ins.next_session_goal))
+                    .size(13.0)
+                    .bold()
+                    .color(palette::accent()),
+            );
+
+            if let Some(issue) = ins.issues.first().filter(|_| single) {
+                for &id in issue.example_shots.iter().take(3) {
+                    let playable = replay.is_some_and(|s| s.shot_time_ms(id, report).is_some());
+                    let label = if playable {
+                        tr(lang, "▶ 0.25× 慢放问题枪", "▶ 0.25× Slow-mo")
+                    } else if simple {
+                        tr(lang, "专业模式 · 查看问题枪", "Pro timeline")
+                    } else {
+                        tr(lang, "查看问题枪", "Inspect shot")
+                    };
+                    if ui
+                        .button(
+                            RichText::new(format!("{label} #{id}"))
+                                .size(11.5)
+                                .bold()
+                                .color(palette::AMBER),
+                        )
+                        .clicked()
+                    {
+                        if playable {
+                            actions.jump_to_replay_shot = Some(id);
+                        } else {
+                            actions.jump_to_shot = Some((id, issue.focus_axis));
+                        }
+                    }
+                }
+            }
+            if ui
+                .button(RichText::new(tr(lang, "六维评分详情 →", "Rating details →")).size(11.5).bold())
+                .clicked()
+            {
+                actions.go_rating = true;
+            }
+        });
+
+        // 第三行：v1.3.4 高阶诊断指标置顶摘要胶囊（旧存档诚实降级展示，不伪造新指标）
+        let is_beam = crate::gui::data::is_beam_tick_session(report);
+        ui.horizontal_wrapped(|ui| {
+            if !is_beam {
+                let b = &report.flick_kinetics.miss_timing_breakdown;
+                if b.total_misses_analyzed > 0 {
+                    crate::gui::widgets::render_mini_pill(
+                        ui,
+                        &format!(
+                            "{}: {} {:.0}% · {} {:.0}% · {} {:.0}%",
+                            tr(lang, "空枪死因", "Miss Timing"),
+                            tr(lang, "早按抢射", "Early"),
+                            b.early_click_pct,
+                            tr(lang, "晚按滑过", "Late"),
+                            b.late_click_pct,
+                            tr(lang, "轨迹偏离", "Off-path"),
+                            b.trajectory_miss_pct,
+                        ),
+                        palette::AMBER,
+                    );
+                }
+                if let Some(g) = report
+                    .accuracy_heatmap
+                    .fov_zone_grid
+                    .as_ref()
+                    .filter(|g| g.cells.len() == 15)
+                {
+                    if g.center_ttfm_ms > 0.0 && g.peripheral_ttfm_ms > 0.0 {
+                        let diff = g.peripheral_ttfm_ms - g.center_ttfm_ms;
+                        crate::gui::widgets::render_mini_pill(
+                            ui,
+                            &format!(
+                                "{}: {:.0}ms vs {:.0}ms ({:+.0}ms)",
+                                tr(lang, "视野中央 vs 外缘初动", "FOV Center vs Edge TTFM"),
+                                g.center_ttfm_ms,
+                                g.peripheral_ttfm_ms,
+                                diff
+                            ),
+                            if diff >= 35.0 {
+                                palette::AMBER
+                            } else {
+                                palette::TEAL
+                            },
+                        );
+                    }
+                }
+                if let Some(sens) = report
+                    .session_meta
+                    .sensitivity
+                    .as_ref()
+                    .filter(|s| s.sensor_angle_sample_count >= 6)
+                {
+                    let grip_txt = if sens.wrist_arc_suspected {
+                        tr(lang, "握鼠轨迹: 手腕画弧", "Grip: Wrist Arc").to_string()
+                    } else if sens.empirical_sensor_angle_deg.abs() >= 1.8 {
+                        format!(
+                            "{}: {:+.1}° ({}: {:+.1}°)",
+                            tr(lang, "握鼠偏角", "Grip Tilt"),
+                            sens.empirical_sensor_angle_deg,
+                            tr(lang, "建议驱动补偿", "Driver Offset"),
+                            -sens.empirical_sensor_angle_deg
+                        )
+                    } else {
+                        tr(lang, "握鼠偏角: 端正 (<1.8°)", "Grip Tilt: Neutral").to_string()
+                    };
+                    crate::gui::widgets::render_mini_pill(ui, &grip_txt, palette::accent());
+                }
+            } else if report.tracking_analysis.applicable {
+                let t = &report.tracking_analysis;
+                if t.core_tracking_pct + t.edge_tracking_pct > 0.0 {
+                    crate::gui::widgets::render_mini_pill(
+                        ui,
+                        &format!(
+                            "{}: {:.1}% / {}: {:.1}%",
+                            tr(lang, "靶心锁定", "Core Hold"),
+                            t.core_tracking_pct,
+                            tr(lang, "靶边擦边", "Edge Hold"),
+                            t.edge_tracking_pct
+                        ),
+                        palette::GREEN,
+                    );
+                    if t.reacquisition_count > 0 {
+                        crate::gui::widgets::render_mini_pill(
+                            ui,
+                            &format!(
+                                "{}: {:.0}ms ({} {:.0}% / {} {:.0}%)",
+                                tr(lang, "脱靶追回", "Recovery"),
+                                t.avg_reacquisition_ms,
+                                tr(lang, "超前滑出", "Lead"),
+                                t.leading_exit_pct,
+                                tr(lang, "掉队", "Lag"),
+                                t.lagging_exit_pct
+                            ),
+                            if t.avg_reacquisition_ms >= 250.0 {
+                                palette::AMBER
+                            } else {
+                                palette::TEAL
+                            },
+                        );
+                    }
+                    if t.reversal_count > 0 {
+                        crate::gui::widgets::render_mini_pill(
+                            ui,
+                            &format!(
+                                "{}: {:.0}%",
+                                tr(lang, "折返预判抢拉率", "Early Turn Guess"),
+                                t.anticipation_reversal_pct
+                            ),
+                            if t.anticipation_reversal_pct >= 25.0 {
+                                palette::AMBER
+                            } else {
+                                palette::accent()
+                            },
+                        );
+                    }
+                } else if t.time_on_target_pct > 0.0 {
+                    crate::gui::widgets::render_mini_pill(
+                        ui,
+                        &format!(
+                            "{}: {:.1}%",
+                            tr(lang, "在靶率", "On-Target"),
+                            t.time_on_target_pct
+                        ),
+                        palette::GREEN,
+                    );
+                    if t.velocity_gain_mean > 0.0 {
+                        crate::gui::widgets::render_mini_pill(
+                            ui,
+                            &format!(
+                                "{}: {:.2}",
+                                tr(lang, "速度增益", "Vel Gain"),
+                                t.velocity_gain_mean
+                            ),
+                            palette::TEAL,
+                        );
+                    }
+                    crate::gui::widgets::render_mini_pill(
+                        ui,
+                        tr(
+                            lang,
+                            "旧版存档 · 需 v1.3.4 新局采集靶心/重捕明细",
+                            "Legacy save · v1.3.4 run needed for core/recovery",
+                        ),
+                        palette::TEXT_MUTED,
+                    );
+                }
+            }
+        });
+    });
+    ui.add_space(8.0);
+    actions
+}
+
 fn render_global_kpi_ribbon(
     ui: &mut egui::Ui,
     report: &AiCoachSessionReport,
@@ -6481,6 +6689,7 @@ fn render_global_kpi_ribbon(
     agg_opt: Option<&AggregatedSessionView>,
     compare_report: Option<&AiCoachSessionReport>,
     compare_replay: Option<&ReplaySequence>,
+    collapse_secondary: bool,
 ) {
     let mode = kpi_metric_mode(report);
     let ic = &report.session_meta.integrity_check;
@@ -6704,7 +6913,11 @@ fn render_global_kpi_ribbon(
                     tr(lang, "不足", "Under"),
                     ilc.undershoot
                 ),
-                ont_color,
+                if ilc.overshoot > 30.0 {
+                    palette::AMBER
+                } else {
+                    ont_color
+                },
                 cmp_d4,
                 Some(crate::gui::glossary::texts::INITIAL_ACQUISITION),
             );
@@ -6728,7 +6941,11 @@ fn render_global_kpi_ribbon(
                     tr(lang, "停火迟滞", "Stop Delay"),
                     sw.avg_overkill_stop_delay_ms
                 ),
-                palette::VIOLET,
+                if sw.avg_overkill_stop_delay_ms > 60.0 {
+                    palette::AMBER
+                } else {
+                    palette::TEXT_SECONDARY
+                },
                 cmp_d5,
                 Some(crate::gui::glossary::texts::PATH_EFFICIENCY),
             );
@@ -6736,7 +6953,8 @@ fn render_global_kpi_ribbon(
             let click_misses = sm.click_disturbance.click_tension_induced_misses_count;
             let mech_color = if sm.high_freq_tremor_8_25hz_power_ratio > 0.18 || click_misses >= 5 {
                 palette::RED
-            } else if click_misses >= 2 {
+            } else if click_misses >= 2 || sm.click_disturbance.avg_pre_click_12ms_drift_norm > 0.15
+            {
                 palette::AMBER
             } else {
                 palette::TEAL
@@ -6958,6 +7176,11 @@ fn render_global_kpi_ribbon(
     let mut cards = vec![card1, card2, card3];
     cards.extend(mid_cards);
     cards.push(card7);
+    for (_, _, _, color, _, _) in &mut cards {
+        if *color != palette::RED && *color != palette::AMBER {
+            *color = palette::TEXT_SECONDARY;
+        }
+    }
 
     let has_compare_row = compare_report.is_some();
     let render_slice =
@@ -6979,10 +7202,31 @@ fn render_global_kpi_ribbon(
             });
         };
 
-    let splits = kpi_ribbon_row_splits(cards.len(), ui.available_width());
+    let expand_id = ui.make_persistent_id("history_kpi_expand_all_7");
+    // 专业模式默认展开全部运动学指标；仅简洁模式提供「展开其余指标」折叠开关。
+    let mut show_all_kpis = ui.data(|d| d.get_temp::<bool>(expand_id).unwrap_or(false));
+    let visible_cards = if !collapse_secondary
+        || show_all_kpis
+        || has_compare_row
+        || cards.len() <= 4
+    {
+        &cards[..]
+    } else {
+        &cards[..4]
+    };
+
+    let splits = if visible_cards.len() == 4 {
+        if ui.available_width() >= 680.0 {
+            &[4][..]
+        } else {
+            &[2, 2][..]
+        }
+    } else {
+        kpi_ribbon_row_splits(visible_cards.len(), ui.available_width())
+    };
     if splits.is_empty() {
-        if !cards.is_empty() {
-            render_slice(ui, &cards);
+        if !visible_cards.is_empty() {
+            render_slice(ui, visible_cards);
         }
     } else {
         let mut offset = 0usize;
@@ -6990,12 +7234,35 @@ fn render_global_kpi_ribbon(
             if row_idx > 0 {
                 ui.add_space(8.0);
             }
-            let end = (offset + count).min(cards.len());
+            let end = (offset + count).min(visible_cards.len());
             if offset < end {
-                render_slice(ui, &cards[offset..end]);
+                render_slice(ui, &visible_cards[offset..end]);
             }
             offset = end;
         }
+    }
+    if collapse_secondary && !has_compare_row && cards.len() > 4 {
+        let hidden_cnt = cards.len() - 4;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let toggle_txt = if show_all_kpis {
+                tr(
+                    lang,
+                    "▼ 收起次要运动学卡片（仅保留 4 项核心指标）",
+                    "▼ Collapse secondary KPI cards (keep 4 core metrics)",
+                )
+                .to_string()
+            } else {
+                match lang {
+                    UiLang::Zh => format!("▶ 展开其余 {hidden_cnt} 项运动学指标（平滑度 / 准心移速等）"),
+                    UiLang::En => format!("▶ Show {hidden_cnt} more kinematics KPIs"),
+                }
+            };
+            if ui.small_button(toggle_txt).clicked() {
+                show_all_kpis = !show_all_kpis;
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(expand_id, show_all_kpis));
     }
 }
 
@@ -8160,6 +8427,7 @@ mod tests {
                 },
                 ..Default::default()
             }),
+            ..Default::default()
         };
 
         let mut t2_legacy = AiCoachSessionReport::default();
@@ -8189,6 +8457,7 @@ mod tests {
                 },
                 ..Default::default()
             }),
+            ..Default::default()
         };
         t2_legacy.shot_events.push(ShotEventRecord {
             shot_id: 1,

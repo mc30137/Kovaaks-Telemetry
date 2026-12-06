@@ -973,7 +973,29 @@ fn save_session_report_json(
             });
         }
     }
+    let pitch = kovaaks_telemetry::collector::sensitivity::estimate_empirical_pitch_from_frames(
+        effective_frames,
+        base_dpi,
+    );
+    let angle = report.session_meta.sensitivity.take();
+    if final_sens.is_none() && (angle.is_some() || pitch.is_some()) {
+        final_sens = Some(SensitivityMeta {
+            dpi: base_dpi,
+            ..Default::default()
+        });
+    }
     if let Some(ref mut m) = final_sens {
+        if let Some(a) = angle {
+            m.empirical_sensor_angle_deg = a.empirical_sensor_angle_deg;
+            m.sensor_angle_sample_count = a.sensor_angle_sample_count;
+            m.sensor_angle_east_median_deg = a.sensor_angle_east_median_deg;
+            m.sensor_angle_west_median_deg = a.sensor_angle_west_median_deg;
+            m.wrist_arc_suspected = a.wrist_arc_suspected;
+        }
+        if let Some(p) = pitch {
+            m.empirical_pitch_cm_per_360 = p.effective_cm_per_360 as f32;
+            m.empirical_pitch_r2 = p.r_squared as f32;
+        }
         m.mid_run_changed = mid_run_changed;
         if let Some(emp) = empirical {
             m.empirical_cm_per_360 = ((emp.effective_cm_per_360 * 100.0).round() / 100.0) as f32;

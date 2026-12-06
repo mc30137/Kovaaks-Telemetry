@@ -27,12 +27,16 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
+from collections import Counter
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path, PureWindowsPath
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import kinematics as km
 import perf_parser as pp
-import recorder
+import sce_parser
 import sources
 
 ROOT = sources.AC_ROOT
@@ -864,18 +868,200 @@ def build_unified_brief(
 COACH_STATE_FILE = os.path.join(BASE_DIR, "state", "coach_state.json")
 
 
-def _route3_session_dirs() -> List[str]:
+def resolve_kovaaks_playlists_dirs() -> List[str]:
+    """主目录与 Scenarios 同级，用户存档已有歌单时也同步一份。"""
+    primary = Path(pp.KOVAAK_LOCAL_SCE_DIR).parent / "Playlists"
+    dirs = [str(primary)]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        other = Path(local) / "FPSAimTrainer" / "Saved" / "SaveGames" / "Playlists"
+        if other != primary and any(p.is_file() for p in other.glob("*.json")):
+            dirs.append(str(other))
+    return dirs
+
+
+def _validate_playlist_name(name: str) -> None:
+    """歌单名必须是单个可用的 Windows 文件名，同时排除设备名与数据流。"""
+    if (not isinstance(name, str) or not name.strip() or name != name.strip()
+            or name.endswith(".") or ".." in name or PureWindowsPath(name).is_reserved()
+            or any(ch in '<>:"/\\|?*' or ord(ch) < 32 for ch in name)):
+        raise ValueError("歌单名必须是合法文件名，不能包含路径、设备名或 ..")
+
+
+def _playlist_key_pairs(directory: Path) -> List[Tuple[str, str]]:
+    pairs = [("scenario_name", "play_Count"), ("scenarioName", "playCount")]
+    for path in sorted(directory.glob("*.json")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            with path.open(encoding="utf-8-sig") as f:
+                sample = json.load(f)
+        except (OSError, ValueError):
+            continue
+        entries = sample.get("scenarioList") if isinstance(sample, dict) else None
+        if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+            found = [pair for pair in pairs if all(k in entries[0] for k in pair)]
+            if found:
+                return found
+    return pairs
+
+
+def _prescription_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not isinstance(items, list) or not 1 <= len(items) <= 8:
+        raise ValueError("每份处方需要 1 至 8 项练习")
+    index = sce_parser.index_sce_files(refresh=True)
+    normalized = []
+    for i, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"第 {i} 项练习应为对象")
+        row = {}
+        for field in ("scenario_name", "target_metric_goal", "action_cue"):
+            value = item.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"第 {i} 项缺少 {field}")
+            row[field] = value.strip()
+        runs = item.get("target_runs")
+        if type(runs) is not int or runs < 1:
+            raise ValueError(f"第 {i} 项的目标局数必须是正整数")
+        row["target_runs"] = runs
+        tag = item.get("physics_tag", "")
+        row["physics_tag"] = tag if isinstance(tag, str) else ""
+        path = index.get(row["scenario_name"].lower())
+        if path:
+            row["scenario_name"] = Path(path).stem
+            phys = sce_parser.parse_sce_file(path)
+            if phys is None:
+                raise FileNotFoundError(f"本机场景文件已移除：{path}")
+            row["physics_tag"] = sce_parser.format_physics_tag(phys)
+        normalized.append(row)
+    return normalized
+
+
+def _sibling_tmp(path: Path, cleanup: ExitStack) -> Path:
+    """在同一文件系统内暂存，以便原子替换；失败或成功均清理临时文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as f:
+        tmp = Path(f.name)
+    cleanup.callback(tmp.unlink, missing_ok=True)
+    return tmp
+
+
+def _stage_json(path: Path, data: Dict[str, Any], cleanup: ExitStack) -> Path:
+    tmp = _sibling_tmp(path, cleanup)
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    return tmp
+
+
+@contextmanager
+def _coach_state_write_lock(ledger: Path) -> Iterator[None]:
+    """串行化 Python 端对同一账本的读改写，避免处方与分析标记互相覆盖。"""
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        # 独占临时文件随句柄关闭自动删除，进程异常退出也会释放。
+        try:
+            fd = os.open(str(ledger) + ".lock.tmp", os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY)
+        except FileExistsError as exc:
+            raise OSError("教练账本正在写入，请稍后重试") from exc
+    else:
+        import fcntl
+        fd = os.open(str(ledger.parent), os.O_RDONLY)
+    try:
+        if os.name != "nt":
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def write_kovaaks_playlist_and_prescription(
+    playlist_name: str, diagnosis_focus: str, items: List[Dict[str, Any]],
+    state_path: Optional[str] = None, playlists_dirs: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """按各歌单目录的原生格式写入，最后原子提交含完整历史的处方账本。"""
+    _validate_playlist_name(playlist_name)
+    if not isinstance(diagnosis_focus, str) or not diagnosis_focus.strip():
+        raise ValueError("请填写本轮诊断焦点")
+    focus = diagnosis_focus.strip()
+    items = _prescription_items(items)
+    dirs = resolve_kovaaks_playlists_dirs() if playlists_dirs is None else playlists_dirs
+    paths = list(dict.fromkeys(Path(d).absolute() / (playlist_name + ".json") for d in dirs))
+    if not paths:
+        raise ValueError("未找到歌单目录")
+    ledger = Path(state_path or COACH_STATE_FILE).absolute()
+    for path in [ledger] + paths:
+        if path.resolve() != path:
+            raise ValueError(f"输出路径发生重定向：{path}")
+    now = datetime.now(timezone.utc)
+    created = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    prescription = {
+        "prescription_id": now.strftime("rx_%Y%m%d_%H%M%S_%f"),
+        "created_at": created, "created_at_epoch_ms": int(now.timestamp() * 1000),
+        "playlist_name": playlist_name, "playlist_file_path": str(paths[0]),
+        "diagnosis_focus": focus, "items": items,
+    }
+    with _coach_state_write_lock(ledger), ExitStack() as cleanup, ExitStack() as rollback:
+        staged = []
+        for path in paths:
+            pairs = _playlist_key_pairs(path.parent)
+            scenarios = []
+            for item in items:
+                entry = {}
+                for name_key, count_key in pairs:
+                    entry[name_key] = item["scenario_name"]
+                    entry[count_key] = item["target_runs"]
+                scenarios.append(entry)
+            payload = {
+                "playlistName": playlist_name, "playlistId": 0, "authorSteamId": "",
+                "authorName": "KovaaK's Telemetry AI Coach", "description": "Targeted prescription: " + focus,
+                "hasOfflineScenarios": False, "scenarioList": scenarios,
+            }
+            backup = None
+            if path.exists():
+                backup = _sibling_tmp(path, cleanup)
+                shutil.copyfile(path, backup)
+            staged.append((path, _stage_json(path, payload, cleanup), backup))
+
+        # 仅在账本尚不存在时初始化。解析失败时保留原文件与所有原生歌单。
+        try:
+            with ledger.open(encoding="utf-8-sig") as f:
+                state = json.load(f)
+        except FileNotFoundError:
+            state = {}
+        if not isinstance(state, dict):
+            raise ValueError("处方账本顶层必须是 JSON 对象")
+        state.setdefault("schema_version", 1)
+        state.setdefault("exported", {})
+        state.setdefault("analyzed", {})
+        state.update(active_prescription=prescription, updated_at=created)
+        pending_state = _stage_json(ledger, state, cleanup)
+        for path, pending, backup in staged:
+            os.replace(pending, path)
+            if backup is None:
+                rollback.callback(path.unlink)
+            else:
+                rollback.callback(os.replace, backup, path)
+        os.replace(pending_state, ledger)
+        rollback.pop_all()
+    return {
+        "status": "ok", "playlist_file_path": str(paths[0]), "playlist_file_paths": [str(p) for p in paths],
+        "state_path": str(ledger), "scenario_count": len(items), "active_prescription": prescription,
+    }
+
+
+def _route3_session_dirs(coach_dir: Optional[str] = None) -> List[str]:
     """按优先级动态发现 Route 3 会话 JSON 目录（无个人硬编码路径）。"""
     cands: List[str] = []
     env_dir = (os.environ.get("KOVAAKS_ROUTE3_SESSIONS_DIR") or "").strip()
     if env_dir:
         cands.append(env_dir)
-    cands.append(os.path.join(BASE_DIR, "exported_sessions"))
-    cands.append(os.path.join(os.path.dirname(BASE_DIR), "sessions"))
+    coach_dir = coach_dir or BASE_DIR
+    cands.append(os.path.join(coach_dir, "exported_sessions"))
+    cands.append(os.path.join(os.path.dirname(coach_dir), "sessions"))
     # 通用兜底：同级工作区中任意 `<工程>/output/sessions`（遥测应用默认输出目录），
     # 便于 AI Coach 工作区与遥测工程并列存放时直接读取原始会话。
     try:
-        parent = os.path.dirname(BASE_DIR)
+        parent = os.path.dirname(coach_dir)
         for name in os.listdir(parent):
             out_sessions = os.path.join(parent, name, "output", "sessions")
             if os.path.isdir(out_sessions):
@@ -925,6 +1111,11 @@ def mark_coach_state_analyzed(session_keys: List[str], summary: str = "") -> Tup
 
     返回 `(本次新增标记局数, 累计已分析总览局数)`。
     """
+    with _coach_state_write_lock(Path(COACH_STATE_FILE)):
+        return _mark_coach_state_analyzed(session_keys, summary)
+
+
+def _mark_coach_state_analyzed(session_keys: List[str], summary: str) -> Tuple[int, int]:
     cleaned = [k.strip().replace("\\", "/") for k in session_keys if k and k.strip()]
     st = read_coach_state()
     analyzed_map = st["analyzed"]
@@ -1553,12 +1744,11 @@ def _route3_is_beam_like(data: Dict[str, Any]) -> bool:
     return bool(_route3_is_continuous_tracking(data) or (tr.get("applicable") and shots >= ROUTE3_BEAM_MIN_SHOTS))
 
 
-def _collect_route3_sessions_with_paths() -> List[Tuple[int, str, Dict[str, Any]]]:
-    """只读扫描全部 Route 3 会话 JSON，返回按开始时间升序的 (毫秒时间戳, 文件路径, 数据)。"""
-    out: List[Tuple[int, str, Dict[str, Any]]] = []
+def _iter_route3_reports(session_dirs: List[str]) -> Iterator[Tuple[str, Dict[str, Any]]]:
+    """逐份读取主报告，原始对局与导出副本按同一会话键只计一次。"""
     seen_files = set()
-    for base_dir in _route3_session_dirs():
-        for fp in glob.glob(os.path.join(base_dir, "**", "*.json"), recursive=True):
+    for base_dir in session_dirs:
+        for fp in glob.iglob(os.path.join(base_dir, "**", "*.json"), recursive=True):
             fname = os.path.basename(fp)
             if fname.lower() == "manifest.json" or fname.lower().endswith(".replay.json"):
                 continue
@@ -1568,14 +1758,40 @@ def _collect_route3_sessions_with_paths() -> List[Tuple[int, str, Dict[str, Any]
             data = load_json(fp)
             if not isinstance(data, dict) or data.get("schema_version") != "1.0.0":
                 continue
-            seen_files.add(_route3_session_key(fp, data))
-            ts = _route3_ts_to_epoch_ms((data.get("session_meta") or {}).get("timestamp_utc"))
-            if ts is None:
-                try:
-                    ts = int(os.path.getmtime(fp) * 1000)
-                except OSError:
-                    ts = 0
-            out.append((ts, fp, data))
+            key = _route3_session_key(fp, data)
+            if key not in seen_files:
+                seen_files.add(key)
+                yield fp, data
+
+
+def local_scenario_catalog(
+    query: str = "", archetype: str = "", limit: int = 50, coach_dir: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """汇总真实 Route 3 局数，再与本机实际安装的 .sce 文件关联。"""
+    if archetype and archetype not in sce_parser.PHYSICS_ARCHETYPES:
+        raise ValueError("未知物理机制：" + archetype)
+    if coach_dir is None and Path(BASE_DIR).parts[-2:] == ("assets", "ai_coach_template"):
+        coach_dir = str(Path(BASE_DIR).parents[1] / "output" / "ai coach")
+    counts: Counter = Counter()
+    for _, data in _iter_route3_reports(_route3_session_dirs(coach_dir)):
+        meta = data.get("session_meta") or {}
+        name = meta.get("scenario_name")
+        if isinstance(name, str) and name.strip() and meta.get("scenario_hash") not in ROUTE3_SYNTHETIC_HASHES:
+            counts[name] += 1
+    return sce_parser.build_local_scenario_catalog(counts, query, archetype, limit)
+
+
+def _collect_route3_sessions_with_paths() -> List[Tuple[int, str, Dict[str, Any]]]:
+    """只读扫描全部 Route 3 会话 JSON，返回按开始时间升序的 (毫秒时间戳, 文件路径, 数据)。"""
+    out: List[Tuple[int, str, Dict[str, Any]]] = []
+    for fp, data in _iter_route3_reports(_route3_session_dirs()):
+        ts = _route3_ts_to_epoch_ms((data.get("session_meta") or {}).get("timestamp_utc"))
+        if ts is None:
+            try:
+                ts = int(os.path.getmtime(fp) * 1000)
+            except OSError:
+                ts = 0
+        out.append((ts, fp, data))
     out.sort(key=lambda x: x[0])
     return out
 
@@ -2324,6 +2540,8 @@ def cmd_list(runs: List[Dict[str, Any]], count: int, scenario_filter: Optional[s
 
 
 def cmd_status(runs: List[Dict[str, Any]], analyses: Dict[int, Dict[str, Any]]) -> int:
+    import recorder  # 仅状态查询需要加载 Windows 原生输入模块。
+
     rec = recorder.get_recorder_status()
     st = read_state()
     last_ts = st.get("last_analyzed_ts")
@@ -2865,6 +3083,14 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="强制重新分析（配合 --new 使用）")
     ap.add_argument("--status", action="store_true", help="查看录制器与未分析状态")
     ap.add_argument("--list", nargs="?", const=15, type=int, metavar="N", help="列出最近 N 局跨源对局")
+    playlist_cmd = ap.add_mutually_exclusive_group()
+    playlist_cmd.add_argument("--list-scenarios", nargs="?", const="", default=None, metavar="关键词",
+                              help="列出前 50 个本机场景的游玩局数与物理签名")
+    playlist_cmd.add_argument("--write-playlist", metavar="练习清单名", help="写入 KovaaK's 练习清单并同步更新练习进度账本")
+    ap.add_argument("--archetype", choices=list(sce_parser.PHYSICS_ARCHETYPES), help="按本机场景的物理机制筛选")
+    ap.add_argument("--focus", help="本轮训练重点")
+    ap.add_argument("--item", action="append", metavar="场景名|目标局数|目标指标阈值|大白话动作口诀",
+                    help="每项练习传入一次，共 1 至 8 项")
     ap.add_argument("--calibrate", action="store_true", help="用 Aiming Cookie 样本校准本地计算口径")
     ap.add_argument("--sync-memory", action="store_true", help="刷新 memory/player_profile.md 跨对话基线记忆")
     ap.add_argument("--local-only", action="store_true", help="强制使用本地运动学引擎重算（不读 AC 派生表）")
@@ -2883,6 +3109,36 @@ def main() -> int:
     ap.add_argument("--frames", help="按时间锚点抽帧（仅存在 MP4 时可用），如 13.3,28.8")
     ap.add_argument("--ffmpeg", help="ffmpeg 路径（默认自动找）")
     args = ap.parse_args()
+    if args.archetype and args.list_scenarios is None:
+        ap.error("--archetype 需要与 --list-scenarios 一起使用")
+    if args.write_playlist is None and (args.item is not None or args.focus is not None):
+        ap.error("--focus 与 --item 需要与 --write-playlist 一起使用")
+    if args.list_scenarios is not None:
+        rows = local_scenario_catalog(args.list_scenarios, args.archetype or "")
+        print("| 场景精确名称 (Scenario Name) | 历史局数 | 物理机制分类 | .sce 物理特征签名 (Physics Signature) |")
+        print("|---|---|---|---|")
+        for row in rows:
+            cells = [str(row[k]).replace("|", r"\|") for k in ("scenario_name", "played_runs", "archetype", "physics_tag")]
+            print("| " + " | ".join(cells) + " |")
+        return 0
+    if args.write_playlist is not None:
+        items = []
+        try:
+            for item in args.item or []:
+                fields = item.split("|", 3)
+                if len(fields) != 4:
+                    raise ValueError("--item 格式应为 场景名|目标局数|目标指标阈值|大白话动作口诀")
+                name, runs, goal, cue = fields
+                items.append({"scenario_name": name, "target_runs": int(runs),
+                              "target_metric_goal": goal, "action_cue": cue})
+            receipt = write_kovaaks_playlist_and_prescription(args.write_playlist, args.focus, items)
+        except (ValueError, OSError) as exc:
+            ap.error(str(exc))
+        print(f"已写入 {receipt['scenario_count']} 项练习")
+        for path in receipt["playlist_file_paths"]:
+            print(path)
+        print(receipt["state_path"])
+        return 0
     req_tier = (args.replay_tier or "").strip().upper()
     if req_tier in ("L1", "L2", "L3"):
         os.environ["KOVAAKS_REPLAY_TIER_EXPLICIT"] = req_tier

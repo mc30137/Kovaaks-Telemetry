@@ -22,6 +22,10 @@ impl LandingType {
 /// 单次拉枪的 Meyer 亚运动分割与动力学特征
 #[derive(Debug, Clone)]
 pub struct SubmovementResult {
+    /// 启动时同一目标的水平／垂直角距，用于视野分区。
+    pub onset_offset_deg: Option<[f32; 2]>,
+    pub ballistic_angle_bias_deg: Option<f32>,
+    pub is_east_horizontal: Option<bool>,
     pub segment_start_idx: usize,
     pub move_onset_idx: usize,
     pub peak_vel_idx: usize,
@@ -58,6 +62,34 @@ pub fn analyze_submovement(
     kin: &KinematicsSeries,
     segment_start_idx: usize,
     shot_idx: usize,
+    target_pos: [f32; 3],
+    target_radius_cm: f32,
+    target_dist_cm: f32,
+) -> SubmovementResult {
+    let actor_id = crate::math::projection_3d::active_bots(&frames[shot_idx])
+        .iter()
+        .find(|b| b.pos == target_pos)
+        .map(|b| b.actor_id)
+        .unwrap_or_default();
+    analyze_target_submovement(
+        frames,
+        kin,
+        segment_start_idx,
+        shot_idx,
+        actor_id,
+        target_pos,
+        target_radius_cm,
+        target_dist_cm,
+    )
+}
+
+/// 内部入口使用本发实际锁定的目标标识，保证多靶情况下采到同一目标的起动方向。
+pub(crate) fn analyze_target_submovement(
+    frames: &[WorldFrameSnapshot],
+    kin: &KinematicsSeries,
+    segment_start_idx: usize,
+    shot_idx: usize,
+    actor_id: u64,
     target_pos: [f32; 3],
     target_radius_cm: f32,
     target_dist_cm: f32,
@@ -214,7 +246,37 @@ pub fn analyze_submovement(
     let dir_angle_deg = req_dpitch.atan2(req_dyaw_eff).to_degrees();
     let direction_sector = angle_deg_to_sector_8way(dir_angle_deg).to_string();
 
+    let onset = &frames[move_onset_idx];
+    let onset_offset_deg = crate::math::projection_3d::active_bots(onset)
+        .iter()
+        .find(|b| b.actor_id == actor_id && b.health > 0.0)
+        .map(|b| {
+            let (pitch, yaw) = target_pitch_yaw_deg(onset.cam_pos, b.pos);
+            let cos_ref = ((start_pitch + pitch) * 0.5).to_radians().cos();
+            [
+                (wrap_angle_deg(yaw - start_yaw_wrapped) * cos_ref) as f32,
+                (pitch - start_pitch) as f32,
+            ]
+        });
+    let bias = onset_offset_deg.and_then(|[x, y]| {
+        let target_angle = y.atan2(x).to_degrees();
+        let cos_ref = (start_pitch + y as f64 * 0.5).to_radians().cos();
+        let dx = (kin.unwrapped_yaw_deg[peak_idx] - start_yaw) * cos_ref;
+        let dy = kin.pitch_deg[peak_idx] - start_pitch;
+        let bias = wrap_angle_deg(dy.atan2(dx).to_degrees() - target_angle as f64);
+        let horizontal = target_angle.abs() <= 15.0 || target_angle.abs() >= 165.0;
+        (x.hypot(y) >= 4.0
+            && horizontal
+            && (14.0..=95.0).contains(&(kin.timestamps_ms[peak_idx] - t_move))
+            && dx.hypot(dy) >= 1.2
+            && bias.abs() <= 35.0)
+            .then_some((bias as f32, x > 0.0))
+    });
+
     SubmovementResult {
+        onset_offset_deg,
+        ballistic_angle_bias_deg: bias.map(|b| b.0),
+        is_east_horizontal: bias.map(|b| b.1),
         segment_start_idx: seg_start,
         move_onset_idx,
         peak_vel_idx: peak_idx,

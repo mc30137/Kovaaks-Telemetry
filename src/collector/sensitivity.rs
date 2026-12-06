@@ -335,6 +335,22 @@ pub fn estimate_empirical_yaw_from_frames(
     frames: &[WorldFrameSnapshot],
     dpi: u32,
 ) -> Option<EmpiricalYawRegression> {
+    estimate_axis_from_frames(frames, dpi, false)
+}
+
+/// Windows 鼠标向下为正，与游戏俯仰角符号相反。
+pub fn estimate_empirical_pitch_from_frames(
+    frames: &[WorldFrameSnapshot],
+    dpi: u32,
+) -> Option<EmpiricalYawRegression> {
+    estimate_axis_from_frames(frames, dpi, true)
+}
+
+fn estimate_axis_from_frames(
+    frames: &[WorldFrameSnapshot],
+    dpi: u32,
+    pitch: bool,
+) -> Option<EmpiricalYawRegression> {
     if frames.len() < 40 || dpi == 0 {
         return None;
     }
@@ -350,9 +366,13 @@ pub fn estimate_empirical_yaw_from_frames(
         if dt_ms > 0.5 && dt_ms < 40.0 {
             let mut sum_dx = 0i64;
             for f in &frames[(i - stride + 1)..=i] {
-                sum_dx += f.mouse_dx as i64;
+                sum_dx += if pitch { f.mouse_dy } else { f.mouse_dx } as i64;
             }
-            let mut dyaw = (curr.cam_rot[1] - prev.cam_rot[1]) as f64;
+            let mut dyaw = if pitch {
+                prev.cam_rot[0] - curr.cam_rot[0]
+            } else {
+                curr.cam_rot[1] - prev.cam_rot[1]
+            } as f64;
             // 处理 ±180° / 0~360° 偏航角卷绕
             if dyaw > 180.0 {
                 dyaw -= 360.0;
@@ -1045,4 +1065,33 @@ pub fn detect_kovaaks_palette(game_dir: Option<&Path>) -> DetectedKovaaksPalette
     }
 
     DetectedKovaaksPalette::default()
+}
+
+#[cfg(test)]
+mod pitch_regression_tests {
+    use super::*;
+    #[test]
+    fn pitch_uses_inverted_raw_y_and_independent_gain() {
+        let frames: Vec<_> = (0..160)
+            .map(|i| WorldFrameSnapshot {
+                mouse_dx: 2,
+                mouse_dy: 4,
+                cam_rot: [-0.12 * i as f32, 0.04 * i as f32, 0.0],
+                timestamp_ms: 2.0 * i as f64,
+                ..Default::default()
+            })
+            .collect();
+        let x = estimate_empirical_yaw_from_frames(&frames, 800).unwrap();
+        let y = estimate_empirical_pitch_from_frames(&frames, 800).unwrap();
+        assert!((x.effective_cm_per_360 / y.effective_cm_per_360 - 1.5).abs() < 0.0001);
+        assert!(y.r_squared > 0.999);
+        let reversed: Vec<_> = frames
+            .into_iter()
+            .map(|mut f| {
+                f.mouse_dy = -f.mouse_dy;
+                f
+            })
+            .collect();
+        assert!(estimate_empirical_pitch_from_frames(&reversed, 800).is_none());
+    }
 }

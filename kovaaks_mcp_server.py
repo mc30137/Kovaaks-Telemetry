@@ -1,7 +1,6 @@
 """KovaaK's Telemetry 本地 MCP Server（`kovaaks_mcp_server.py`）。
 
-基于官方 `mcp` Python SDK（FastMCP）暴露两个只读工具，供本地 Agent 直接消费
-`exported_sessions/` 与 `output/sessions/` 的 Route 3 遥测以及仓库源码：
+基于官方 `mcp` Python SDK（FastMCP）提供 Route 3 遥测、仓库源码、本机场景查询与训练处方。
 
 1. `read_telemetry_data(path, include_shot_events=False, max_shot_events=20)`
    —— 解析单份 Route 3 JSON，返回场景预算/正式时长、官方对账、靶面几何
@@ -10,8 +9,9 @@
 2. `read_project_source(path, start_line=1, end_line=None)`
    —— 在仓库根目录内安全读取文本源码/文档的指定行区间，自动拒绝越界路径与二进制文件。
 
-安全边界：所有路径必须解析到 `KOVAAKS_PROJECT_ROOT`（默认本文件所在目录）之内；
-只读，不写文件、不执行任何外部进程。
+3. `list_local_scenarios(query, archetype, limit)` 查询已安装的场景、物理签名和真实游玩局数。
+4. `write_training_prescription(playlist_name, diagnosis_focus, items)` 写入 KovaaK's 练习清单目录及
+   AI Coach 的 state/coach_state.json。服务端决定写入位置。
 
 运行方式（stdio，供 Claude Desktop / Cursor / Antigravity 等 MCP 客户端；官方 `mcp` 要求 Python ≥ 3.10，
 请先准备一个 Python 3.10+ 环境并 `pip install mcp`）：
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -942,6 +943,56 @@ def read_telemetry_data(
     return result
 
 
+def _coach_module() -> Any:
+    """从服务自带模板或部署在服务旁的 Coach 工作区加载共用实现。"""
+    server_dir = Path(__file__).resolve().parent
+    for directory in (server_dir / "assets" / "ai_coach_template", server_dir, server_dir / "output" / "ai coach"):
+        if (directory / "ac_brief.py").is_file():
+            if str(directory) not in sys.path:
+                sys.path.insert(0, str(directory))
+            import ac_brief
+            return ac_brief
+    raise FileNotFoundError("服务目录中找不到 AI Coach 的 ac_brief.py")
+
+
+def _coach_workspace() -> Path:
+    root = project_root()
+    if (root / "output").is_dir() or (root / "assets" / "ai_coach_template").is_dir():
+        return root / "output" / "ai coach"
+    return Path.cwd()
+
+
+def list_local_scenarios(query: str = "", archetype: str = "", limit: int = 40) -> Dict[str, Any]:
+    """只读查询本机 .sce 的真实文件名、物理题型、物理签名与 Route 3 游玩局数。"""
+    try:
+        coach = _coach_module()
+        rows = coach.local_scenario_catalog(query, archetype, limit, coach_dir=str(_coach_workspace()))
+        return {
+            "status": "ok", "scenario_dirs": [coach.pp.KOVAAK_LOCAL_SCE_DIR, coach.pp.KOVAAK_WORKSHOP_SCE_DIR],
+            "count": len(rows), "scenarios": rows,
+        }
+    except (ImportError, OSError, ValueError) as exc:
+        return _error(str(exc))
+
+
+def write_training_prescription(
+    playlist_name: str, diagnosis_focus: str, items: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """将 1 至 8 项练习写入 KovaaK's 练习清单与当前进度账本。每项含 scenario_name、target_runs（正整数）、
+    target_metric_goal（指标阈值）和 action_cue（动作口诀）。返回实际文件路径与场景数。
+    """
+    try:
+        coach = _coach_module()
+        # 客户端仅提供练习清单名和练习内容。共用写入器在任何写入前校验文件名及路径重定向。
+        state = _coach_workspace() / "state" / "coach_state.json"
+        return coach.write_kovaaks_playlist_and_prescription(
+            playlist_name, diagnosis_focus, items, state_path=str(state),
+            playlists_dirs=coach.resolve_kovaaks_playlists_dirs(),
+        )
+    except (ImportError, OSError, ValueError) as exc:
+        return _error(str(exc))
+
+
 # ---------------------------------------------------------------------------
 # MCP 注册（官方 mcp SDK 缺失时允许纯函数自检，不阻断模块导入）
 # ---------------------------------------------------------------------------
@@ -956,8 +1007,10 @@ except Exception:  # noqa: BLE001 - SDK 未安装时降级为纯函数模式
     _ServerClass = None  # type: ignore
 
 SERVER_INSTRUCTIONS = (
-    "KovaaK's Telemetry 只读遥测服务：read_telemetry_data 读取 Route 3 单局 JSON 的客观摘要，"
-    "read_project_source 读取仓库内源码/文档行区间。所有路径以项目根目录为边界，只读不写。"
+    "read_telemetry_data 与 read_project_source 分别读取项目内的 Route 3 客观遥测与源码。"
+    "布置练习前先用 list_local_scenarios 核实已安装场景、物理特征与游玩局数。"
+    "再用 write_training_prescription 写入 KovaaK's 练习清单和 AI Coach 的 state/coach_state.json，"
+    "按返回结果报告练习清单文件名与场景数。"
 )
 
 mcp: Any = None
@@ -966,6 +1019,8 @@ if _ServerClass is not None:  # pragma: no cover - 需要安装 mcp 才能执行
     mcp = _ServerClass("kovaaks-telemetry", instructions=SERVER_INSTRUCTIONS)
     mcp.tool()(read_telemetry_data)
     mcp.tool()(read_project_source)
+    mcp.tool()(list_local_scenarios)
+    mcp.tool()(write_training_prescription)
 
 
 def main() -> int:

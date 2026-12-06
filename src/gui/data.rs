@@ -1762,7 +1762,51 @@ pub(crate) struct AggregatedSessionView {
     pub(crate) min_score: f32,
 }
 
+pub(crate) fn restore_fov_grid(report: &mut AiCoachSessionReport) {
+    use crate::analytics::heatmap::{build_fov_grid, fov_cell};
+    if report
+        .accuracy_heatmap
+        .fov_zone_grid
+        .as_ref()
+        .is_some_and(|g| g.cells.len() == 15)
+    {
+        return;
+    }
+    report.accuracy_heatmap.fov_zone_grid = None;
+    if is_beam_tick_session(report)
+        || is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system)
+    {
+        return;
+    }
+    report.accuracy_heatmap.fov_zone_grid = build_fov_grid(
+        report.shot_events.iter().filter_map(|s| {
+            let sector = ["E", "NE", "N", "NW", "W", "SW", "S", "SE"]
+                .iter()
+                .position(|d| *d == s.direction_sector)?;
+            let angle = (45.0 * sector as f32).to_radians();
+            Some((
+                fov_cell(
+                    s.flick_angle_deg * angle.cos(),
+                    s.flick_angle_deg * angle.sin(),
+                ),
+                crate::types::FovZoneCell {
+                    shots: 1,
+                    hits: s.is_hit as u32,
+                    avg_ttfm_ms: s.ttfm_ms,
+                    avg_ttfs_ms: s.ttfm_ms
+                        + s.primary_flick_ms
+                        + s.micro_corr_ms
+                        + s.trigger_delay_ms,
+                    ..Default::default()
+                },
+            ))
+        }),
+        true,
+    );
+}
+
 fn clean_report_for_aggregation(mut report: AiCoachSessionReport) -> AiCoachSessionReport {
+    restore_fov_grid(&mut report);
     let max_shots = report
         .session_meta
         .integrity_check
@@ -1779,6 +1823,33 @@ fn clean_report_for_aggregation(mut report: AiCoachSessionReport) -> AiCoachSess
         report.overall_summary.p90_ttk_ms = 0.0;
     }
     report
+}
+
+fn aggregate_miss_timing(reports: &[AiCoachSessionReport]) -> crate::types::MissTimingBreakdown {
+    let mut out = crate::types::MissTimingBreakdown::default();
+    for b in reports
+        .iter()
+        .map(|r| &r.flick_kinetics.miss_timing_breakdown)
+    {
+        let w = b.total_misses_analyzed as f32;
+        out.total_misses_analyzed += b.total_misses_analyzed;
+        out.early_click_pct += w * b.early_click_pct;
+        out.late_click_pct += w * b.late_click_pct;
+        out.trajectory_miss_pct += w * b.trajectory_miss_pct;
+        out.avg_early_lead_ms += w * b.early_click_pct * b.avg_early_lead_ms;
+        out.avg_late_lag_ms += w * b.late_click_pct * b.avg_late_lag_ms;
+    }
+    if out.early_click_pct > 0.0 {
+        out.avg_early_lead_ms /= out.early_click_pct;
+    }
+    if out.late_click_pct > 0.0 {
+        out.avg_late_lag_ms /= out.late_click_pct;
+    }
+    let n = out.total_misses_analyzed.max(1) as f32;
+    out.early_click_pct /= n;
+    out.late_click_pct /= n;
+    out.trajectory_miss_pct /= n;
+    out
 }
 
 fn aggregate_click_sector(items: &[&DirectionalSectorStats]) -> DirectionalSectorStats {
@@ -2122,6 +2193,16 @@ pub(crate) fn aggregate_same_scenario_reports(
     }
 
     let mut accuracy_heatmap = crate::types::AccuracyHeatmap::default();
+    let grids: Vec<_> = reports
+        .iter()
+        .filter_map(|r| r.accuracy_heatmap.fov_zone_grid.as_ref())
+        .collect();
+    accuracy_heatmap.fov_zone_grid = crate::analytics::heatmap::build_fov_grid(
+        grids
+            .iter()
+            .flat_map(|g| g.cells.iter().cloned().enumerate()),
+        grids.iter().any(|g| g.estimated),
+    );
     if valid_3d_runs > 0 && hm_w_sum > 0.0 {
         accuracy_heatmap.coordinate_system = "view_aligned_target_plane_normalized_uv".to_string();
         accuracy_heatmap.hit_centroid.u = (hc_u / hm_w_sum) as f32;
@@ -2272,6 +2353,7 @@ pub(crate) fn aggregate_same_scenario_reports(
     let (flick_kinetics, reaction_time_funnel_ms) = if flick_w_sum > 0.0 {
         (
             FlickKinetics {
+                miss_timing_breakdown: aggregate_miss_timing(&reports),
                 total_flicks_analyzed: flick_n_sum,
                 avg_flick_angle_deg: (fk_ang / flick_w_sum) as f32,
                 avg_peak_angular_velocity_deg_s: (fk_vel / flick_w_sum) as f32,
@@ -2309,6 +2391,7 @@ pub(crate) fn aggregate_same_scenario_reports(
     };
 
     // 6. 跟靶分析与目标运动八方向合并
+    let mut advanced = TrackingAnalysis::default();
     let mut tr_w_sum = 0.0_f64;
     let mut tr_gain_w = 0.0_f64;
     let mut tr_gain = 0.0_f64;
@@ -2329,6 +2412,20 @@ pub(crate) fn aggregate_same_scenario_reports(
         }
         let w = (r.session_meta.duration_sec as f64).max(1.0);
         tr_w_sum += w;
+        advanced.observed_ms += tr.observed_ms;
+        advanced.core_tracking_pct += tr.core_tracking_pct * tr.observed_ms;
+        advanced.edge_tracking_pct += tr.edge_tracking_pct * tr.observed_ms;
+        advanced.exit_count += tr.exit_count;
+        advanced.leading_exit_pct += tr.leading_exit_pct * tr.exit_count as f32;
+        advanced.lagging_exit_pct += tr.lagging_exit_pct * tr.exit_count as f32;
+        advanced.reacquisition_count += tr.reacquisition_count;
+        advanced.avg_reacquisition_ms += tr.avg_reacquisition_ms * tr.reacquisition_count as f32;
+        advanced.reversal_count += tr.reversal_count;
+        advanced.reactive_count += tr.reactive_count;
+        advanced.anticipation_reversal_pct +=
+            tr.anticipation_reversal_pct * tr.reversal_count as f32;
+        advanced.reversal_reaction_latency_ms_avg +=
+            tr.reversal_reaction_latency_ms_avg * tr.reactive_count as f32;
         tr_rmse_sq += (tr.steady_state_rmse_deg as f64).powi(2) * w;
         tr_tot += tr.time_on_target_pct as f64 * w;
         if tr.max_on_target_streak_ms > tr_max_streak_ms {
@@ -2352,6 +2449,12 @@ pub(crate) fn aggregate_same_scenario_reports(
         }
     }
 
+    advanced.core_tracking_pct /= advanced.observed_ms.max(1.0);
+    advanced.edge_tracking_pct /= advanced.observed_ms.max(1.0);
+    advanced.leading_exit_pct /= advanced.exit_count.max(1) as f32;
+    advanced.lagging_exit_pct /= advanced.exit_count.max(1) as f32;
+    advanced.avg_reacquisition_ms /= advanced.reacquisition_count.max(1) as f32;
+    advanced.anticipation_reversal_pct /= advanced.reversal_count.max(1) as f32;
     let tracking_analysis = if tr_w_sum > 0.0 {
         let directional_8way = if !d8_list.is_empty() {
             Some(TrackingDirectional8Way {
@@ -2379,15 +2482,26 @@ pub(crate) fn aggregate_same_scenario_reports(
             } else {
                 None
             },
-            reversal_reaction_latency_ms_avg: if tr_lat_w > 0.0 {
+            reversal_reaction_latency_ms_avg: if advanced.observed_ms > 0.0 {
+                advanced.reversal_reaction_latency_ms_avg / advanced.reactive_count.max(1) as f32
+            } else if tr_lat_w > 0.0 {
                 (tr_lat / tr_lat_w) as f32
             } else {
                 0.0
             },
             steady_state_rmse_deg: (tr_rmse_sq / tr_w_sum).sqrt() as f32,
-            time_on_target_pct: (tr_tot / tr_w_sum) as f32,
+            time_on_target_pct: if reports
+                .iter()
+                .filter(|r| r.tracking_analysis.applicable)
+                .all(|r| r.tracking_analysis.observed_ms > 0.0)
+            {
+                advanced.core_tracking_pct + advanced.edge_tracking_pct
+            } else {
+                (tr_tot / tr_w_sum) as f32
+            },
             max_on_target_streak_ms: tr_max_streak_ms,
             directional_8way,
+            ..advanced
         }
     } else {
         TrackingAnalysis::default()
@@ -2990,6 +3104,7 @@ mod tests {
             is_truncated_window: false,
             map_boxes: Vec::new(),
             room_bounds: None,
+            ..Default::default()
         };
         // 帧 0..=2 (24ms) 与帧 4..=9 (48ms)，最长应为 48ms
         let resolved = resolve_max_on_target_streak_ms(&rep, Some(&seq))
@@ -3029,5 +3144,70 @@ mod tests {
                 "本机时区转换 {ours} 应与 Windows GetLocalTime ({os_local}) 一致"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod advanced_aggregation_tests {
+    use super::*;
+    use crate::types::{FovZoneCell, MissTimingBreakdown};
+
+    fn report(shots: u32, early: u32, delay: f32) -> AiCoachSessionReport {
+        let mut r = AiCoachSessionReport::default();
+        r.accuracy_heatmap.coordinate_system = "view_aligned_target_plane_normalized_uv".into();
+        r.flick_kinetics.total_flicks_analyzed = shots;
+        r.flick_kinetics.miss_timing_breakdown = MissTimingBreakdown {
+            total_misses_analyzed: shots,
+            early_click_pct: 100.0 * early as f32 / shots as f32,
+            late_click_pct: 100.0 * (shots - early) as f32 / shots as f32,
+            avg_early_lead_ms: delay,
+            ..Default::default()
+        };
+        r.accuracy_heatmap.fov_zone_grid = crate::analytics::heatmap::build_fov_grid(
+            [(
+                7,
+                FovZoneCell {
+                    shots,
+                    hits: early,
+                    avg_ttfm_ms: delay,
+                    ..Default::default()
+                },
+            )],
+            false,
+        );
+        r
+    }
+
+    #[test]
+    fn aggregation_uses_the_denominator_for_each_measurement() {
+        let agg =
+            aggregate_same_scenario_reports(&[report(10, 5, 20.0), report(30, 3, 60.0)], "test")
+                .unwrap()
+                .report;
+        let b = &agg.flick_kinetics.miss_timing_breakdown;
+        assert_eq!(b.total_misses_analyzed, 40);
+        assert_eq!(b.early_click_pct, 20.0);
+        assert_eq!(b.avg_early_lead_ms, 35.0);
+        let grid = agg.accuracy_heatmap.fov_zone_grid.unwrap();
+        assert_eq!(grid.cells[7].acc_pct, 20.0);
+        assert_eq!(grid.center_ttfm_ms, 50.0);
+    }
+
+    #[test]
+    fn legacy_estimates_require_directional_evidence() {
+        let mut r = AiCoachSessionReport::default();
+        r.shot_events.push(crate::types::ShotEventRecord {
+            flick_angle_deg: 20.0,
+            direction_sector: "W".into(),
+            ttfm_ms: 140.0,
+            ..Default::default()
+        });
+        restore_fov_grid(&mut r);
+        let grid = r.accuracy_heatmap.fov_zone_grid.take().unwrap();
+        assert!(grid.estimated);
+        assert_eq!(grid.cells[5].shots, 1);
+        r.accuracy_heatmap.coordinate_system = "backfilled_rawinput_only_no_3d_target_pos".into();
+        restore_fov_grid(&mut r);
+        assert!(r.accuracy_heatmap.fov_zone_grid.is_none());
     }
 }

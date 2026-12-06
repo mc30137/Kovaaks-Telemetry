@@ -12,7 +12,7 @@ import glob
 import math
 import os
 from collections import Counter
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import perf_parser as pp
 
@@ -279,3 +279,125 @@ def get_scenario_physics(
     if not p:
         return None
     return parse_sce_file(p, weapon_hint=weapon_hint, bot_hint=bot_hint)
+
+
+# 中文简称与胶囊英文名称同源，命令行筛选只接受这六种机制。
+PHYSICS_ARCHETYPES = {
+    "static_micro": ("静态微调", "Static Micro"),
+    "static_wide": ("静态大角度甩枪", "Static Wide"),
+    "dynamic_clicking": ("动态点射", "Dynamic Click"),
+    "target_switching": ("多靶快速转火", "Target Switch"),
+    "reactive_tracking": ("高频折返反应跟枪", "Reactive Track"),
+    "smooth_tracking": ("平滑稳态跟枪", "Smooth Track"),
+}
+
+
+def infer_physics_archetype(phys: Dict[str, Any]) -> Tuple[str, str]:
+    """按主靶、武器射速、击杀耗时与计分机制分类；未覆盖的配置保留在目录中供查看。"""
+    target = phys.get("primary_target") or {}
+    weapon = phys.get("weapon") or {}
+    speed = target.get("max_speed")
+    radius = target.get("radius")
+    instances = target.get("instances", 0)
+    tbs = weapon.get("time_between_shots_s")
+    hits = phys.get("hits_to_kill")
+    ttk = phys.get("min_theoretical_ttk_ms")
+    scoring = phys.get("scoring_mode") or ""
+    lr = target.get("lr_change_s")
+
+    # 单靶高频光束武器（≥20 发/秒，如 VT Controlsphere 的 Track Master 100）：
+    # 即使因伤害计分把 max_health 设为 1 导致 hits_to_kill==1，本质仍为连续跟枪而非动态点射。
+    if target and tbs is not None and 0 < tbs <= 0.05 and instances == 1:
+        key = "reactive_tracking" if lr and lr[0] <= 0.45 else "smooth_tracking"
+    elif speed is not None and speed <= 1 and hits == 1 and radius is not None:
+        # 兼容小数值基准（<=3.8）与 UE4 厘米单位（1wall 6targets small R=60 vs Tile Frenzy R=100）
+        key = "static_micro" if (radius <= 3.8 or 10.0 < radius <= 75.0) else "static_wide"
+    elif speed is not None and speed > 1 and hits is not None and hits <= 2:
+        key = "dynamic_clicking"
+    elif (hits is not None and hits >= 2 and ttk is not None and 80 <= ttk <= 750
+          and instances >= 2):
+        key = "target_switching"
+    elif target and ((hits is not None and hits > 8) or scoring.startswith("伤害计分")
+                     or target.get("health_regen", 0) > 0 or (hits is None and "击杀" not in scoring)):
+        key = "reactive_tracking" if lr and lr[0] <= 0.45 else "smooth_tracking"
+    else:
+        return "unknown", "未分类"
+    return key, PHYSICS_ARCHETYPES[key][0]
+
+
+def format_physics_tag(phys: Dict[str, Any]) -> str:
+    """生成至多 65 字符的物理签名，空间不足时优先保留题型和击杀/折返信息。"""
+    key, _ = infer_physics_archetype(phys)
+    title = PHYSICS_ARCHETYPES.get(key, ("", "Unclassified"))[1]
+    target = phys.get("primary_target") or {}
+    shape = target.get("collider_shape", "").title()
+    if target.get("radius") is not None:
+        shape += f" R={target['radius']:.4g}"
+    if target.get("collider_shape") in ("capsule", "box") and target.get("height") is not None:
+        shape += f" H={target['height']:.4g}"
+    speed = f"Speed={target['max_speed']:.4g}" if target.get("max_speed") is not None else ""
+    hits = phys.get("hits_to_kill")
+    ttk = phys.get("min_theoretical_ttk_ms")
+    lr = target.get("lr_change_s")
+    mechanism = ""
+    if key in ("reactive_tracking", "smooth_tracking"):
+        mechanism = f"LR={lr[0]:.2f}-{lr[-1]:.2f}s" if lr else "Continuous"
+    elif hits is not None:
+        mechanism = f"{hits}-Hit"
+        if key == "target_switching":
+            mechanism += f" (TTK {ttk:.4g}ms)"
+    parts = [p for p in (title, shape.strip(), speed, mechanism, "AccMult" if phys.get("mult_accuracy") else "") if p]
+    tag = " | ".join(parts)
+    if len(tag) <= 65:
+        return tag
+    compact = "|".join(parts)
+    if len(compact) <= 65:
+        return compact
+    # 极端数值仍按完整字段显示，避免截断数字或单位导致误读。
+    compact = title
+    for part in (mechanism, shape.strip(), speed, "AccMult" if phys.get("mult_accuracy") else ""):
+        if part and len(compact) + 1 + len(part) <= 65:
+            compact += "|" + part
+    return compact
+
+
+def build_local_scenario_catalog(
+    played_counts: Optional[Dict[str, int]] = None, query: str = "",
+    archetype: str = "", limit: int = 50,
+) -> List[Dict[str, Any]]:
+    """按游玩局数与文件名排序，只解析满足查询所需的本机场景。"""
+    if limit <= 0:
+        return []
+    counts: Counter = Counter()
+    for name, count in (played_counts or {}).items():
+        counts[name.strip().casefold()] += count
+    query = query.strip().casefold()
+    candidates = []
+    for path in index_sce_files(refresh=True).values():
+        name = os.path.splitext(os.path.basename(path))[0]
+        if query in name.casefold():
+            candidates.append((name, path, counts[name.strip().casefold()]))
+    candidates.sort(key=lambda entry: (-entry[2], entry[0].casefold(), entry[0]))
+
+    rows = []
+    for name, path, played in candidates:
+        try:
+            phys = parse_sce_file(path)
+        except OSError:
+            continue  # Workshop 可能在建索引后移除文件。
+        if phys is None:
+            continue
+        key, label = infer_physics_archetype(phys)
+        if archetype and key != archetype:
+            continue
+        target = phys.get("primary_target") or {}
+        rows.append({
+            "scenario_name": name, "installed_sce": True, "played_runs": played,
+            "archetype": key, "archetype_label": label, "physics_tag": format_physics_tag(phys),
+            "radius": target.get("radius"), "max_speed": target.get("max_speed"),
+            "lr_change_s": target.get("lr_change_s"), "min_ttk_ms": phys.get("min_theoretical_ttk_ms"),
+            "mult_accuracy": phys["mult_accuracy"],
+        })
+        if len(rows) >= limit:
+            break
+    return rows

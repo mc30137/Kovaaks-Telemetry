@@ -34,7 +34,7 @@ use crate::gui::settings::{find_grip_preset, AppUiMode};
 use crate::gui::theme::{palette, RichTextExt};
 use crate::gui::widgets::{
     draw_dashed_line, render_mini_pill, render_section_card, render_section_card_with_badge,
-    render_segmented_pill_bar, truncate_str,
+    render_segmented_pill_bar, show_tinted_notice, truncate_str,
 };
 use crate::types::{AiCoachSessionReport, SensitivityMeta};
 
@@ -46,6 +46,7 @@ pub(crate) struct PageNavActions {
     pub go_rating: bool,
     pub go_settings: bool,
     pub open_ai_coach_modal: bool,
+    pub jump_to_replay_shot: Option<u32>,
     pub jump_to_shot: Option<(u32, FocusYAxisHint)>,
     /// 概览页训练日历的「每日目标局数」被用户改动，需要主应用落盘持久化
     pub daily_goal_changed: bool,
@@ -215,7 +216,7 @@ pub(crate) fn filter_rating_sessions<'a>(
         .collect()
 }
 
-fn score_accent(score: u8) -> Color32 {
+pub(crate) fn score_accent(score: u8) -> Color32 {
     if score >= 86 {
         palette::GREEN
     } else if score >= 74 {
@@ -612,6 +613,7 @@ pub(crate) fn render_overview_page(
     ov_state: &mut OverviewUiState,
     html_feedback: &mut Option<(bool, String, Option<PathBuf>)>,
     ui_mode: AppUiMode,
+    active_prescription: Option<&crate::gui::coach_export::AiTrainingPrescription>,
 ) -> PageNavActions {
     let mut actions = PageNavActions::default();
     let valid_sessions: Vec<&SessionSummaryEntry> = sessions
@@ -691,6 +693,96 @@ pub(crate) fn render_overview_page(
                 .id_source("overview_bento_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    // ========================================================
+                    // 顶部置顶：AI 教练今日练习清单进度条（严格位于 Bento 网格之外）
+                    // ========================================================
+                    if let Some(rx) = active_prescription.filter(|r| !r.items.is_empty()) {
+                        let progress =
+                            crate::gui::coach_export::evaluate_prescription_progress(rx, sessions);
+                        let total_runs: u32 = rx.items.iter().map(|i| i.target_runs).sum();
+                        let done_runs: u32 = progress
+                            .iter()
+                            .map(|p| p.completed_runs.min(p.target_runs))
+                            .sum();
+                        let all_done =
+                            !progress.is_empty() && progress.iter().all(|p| p.is_done);
+                        let notice_col = if all_done {
+                            palette::GREEN
+                        } else {
+                            palette::accent()
+                        };
+                        let next_item = rx
+                            .items
+                            .iter()
+                            .zip(progress.iter())
+                            .find(|(_, p)| !p.is_done)
+                            .map(|(it, _)| it);
+                        show_tinted_notice(ui, notice_col, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                render_mini_pill(
+                                    ui,
+                                    &format!(
+                                        "{}: {}",
+                                        tr(lang, "AI 练习清单", "AI Playlist"),
+                                        if rx.playlist_name.is_empty() {
+                                            "AI_Coach_Daily"
+                                        } else {
+                                            rx.playlist_name.as_str()
+                                        }
+                                    ),
+                                    notice_col,
+                                );
+                                let prog_msg = if all_done {
+                                    match lang {
+                                        UiLang::Zh => format!(
+                                            "🎉 今日练习清单已全部完成（{done_runs}/{total_runs} 局）"
+                                        ),
+                                        UiLang::En => format!(
+                                            "🎉 Daily playlist completed ({done_runs}/{total_runs} runs)"
+                                        ),
+                                    }
+                                } else {
+                                    match lang {
+                                        UiLang::Zh => format!("已完成 {done_runs} / {total_runs} 局"),
+                                        UiLang::En => format!("{done_runs} / {total_runs} runs done"),
+                                    }
+                                };
+                                ui.label(
+                                    RichText::new(prog_msg)
+                                        .size(12.0)
+                                        .bold()
+                                        .color(palette::TEXT_PRIMARY),
+                                );
+                                if let Some(item) = next_item {
+                                    let cue_text = if item.action_cue.is_empty() {
+                                        format!("▶ {}", item.scenario_name)
+                                    } else {
+                                        format!("▶ {} · 💡 {}", item.scenario_name, item.action_cue)
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(cue_text)
+                                                .size(11.5)
+                                                .color(palette::TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if ui
+                                    .small_button(tr(
+                                        lang,
+                                        "查看练习清单 →",
+                                        "View playlist →",
+                                    ))
+                                    .clicked()
+                                {
+                                    actions.open_ai_coach_modal = true;
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                    }
+
                     let mid_wide = ui.available_width() >= 680.0;
                     let top_card_h = 104.0;
                     let module_card_h = 300.0;
@@ -2497,6 +2589,7 @@ pub(crate) fn render_rating_page(
     fallback_sens: Option<&SensitivityMeta>,
     grip_key: &str,
     data_save_dir: &Path,
+    replay: Option<&crate::gui::replay_math::ReplaySequence>,
     rating_state: &mut RatingUiState,
     html_feedback: &mut Option<(bool, String, Option<PathBuf>)>,
 ) -> PageNavActions {
@@ -2899,7 +2992,10 @@ pub(crate) fn render_rating_page(
                                         .ok()
                                         .and_then(|raw| serde_json::from_str::<AiCoachSessionReport>(&raw).ok())
                                         .filter(|rep| !rep.session_meta.integrity_check.incomplete_frames())
-                                        .map(|rep| compute_local_session_insights(&rep, fallback_sens, grip_key, lang));
+                                        .map(|mut rep| {
+                                            crate::gui::data::restore_fov_grid(&mut rep);
+                                            compute_local_session_insights(&rep, fallback_sens, grip_key, lang)
+                                        });
                                     rating_state.insights_cache.insert(key.clone(), computed);
                                 }
                                 keys.push(key);
@@ -3035,7 +3131,32 @@ pub(crate) fn render_rating_page(
                         return;
                     };
 
-                    // 区块 1：综合评分圆环 + 六维雷达图
+                    // 区块 1（首屏第一顺位置顶）：教练核心结论、头号短板与下局目标（含一键 0.25× 慢放）
+                    render_section_card_with_badge(
+                        ui,
+                        tr(lang, "本局核心结论与下局唯一重点", "Core Verdict & Next Run Focus"),
+                        &format!(
+                            "{} {} · {}/100",
+                            tr(lang, "总评", "Grade"),
+                            ins.overall_grade,
+                            ins.overall_score
+                        ),
+                        score_accent(ins.overall_score),
+                        |ui| {
+                            render_takeaways_body(
+                                ui,
+                                ins,
+                                lang,
+                                &mut actions,
+                                replay
+                                    .zip(current_report)
+                                    .filter(|_| rating_state.scope == RatingTimeScope::SingleSession),
+                            );
+                        },
+                    );
+                    ui.add_space(12.0);
+
+                    // 区块 2：综合评分圆环 + 六维雷达图
                     let draw_hero = |ui: &mut egui::Ui| {
                         render_section_card_with_badge(
                             ui,
@@ -3096,7 +3217,7 @@ pub(crate) fn render_rating_page(
                     }
                     ui.add_space(12.0);
 
-                    // 区块 2：六维分项能力得分卡（宽屏 3×2，窄屏 2×3）
+                    // 区块 3：六维分项能力得分卡（宽屏 3×2，窄屏 2×3）
                     render_section_card(
                         ui,
                         tr(lang, "六维分项指标详评", "6-Dimension Breakdown"),
@@ -3163,27 +3284,7 @@ pub(crate) fn render_rating_page(
                     draw_hand_tension_card(ui, &ins.tension, lang);
                     ui.add_space(12.0);
 
-                    // 区块 4：教练诊断建议（含问题发号跳转回放） + 灵敏度 ±8% 适配区间
-                    let draw_takeaways = |ui: &mut egui::Ui, acts: &mut PageNavActions| {
-                        render_section_card(
-                            ui,
-                            tr(lang, "即时诊断与问题发数跳转", "Takeaways & Problem Shot Replay"),
-                            |ui| {
-                                render_takeaways_body(ui, ins, lang, acts);
-                            },
-                        );
-                    };
-
-                    if ui.available_width() >= 840.0 {
-                        ui.columns(2, |cols| {
-                            draw_takeaways(&mut cols[0], &mut actions);
-                            render_sensitivity_comfort_card(&mut cols[1], ins, lang, &mut actions);
-                        });
-                    } else {
-                        draw_takeaways(ui, &mut actions);
-                        ui.add_space(10.0);
-                        render_sensitivity_comfort_card(ui, ins, lang, &mut actions);
-                    }
+                    render_sensitivity_comfort_card(ui, ins, lang, &mut actions);
                 });
         });
 
@@ -3195,30 +3296,26 @@ fn render_takeaways_body(
     ins: &LocalSessionInsights,
     lang: UiLang,
     actions: &mut PageNavActions,
+    replay: Option<(
+        &crate::gui::replay_math::ReplaySequence,
+        &AiCoachSessionReport,
+    )>,
 ) {
-    for hi in &ins.highlights {
-        egui::Frame::none()
-            .fill(palette::BG_CANVAS)
-            .stroke(Stroke::new(1.0, palette::GREEN))
-            .rounding(Rounding::same(8.0))
-            .inner_margin(Margin::symmetric(10.0, 8.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(format!("◆ {}  [{}]", hi.title, hi.badge))
-                        .size(12.5)
-                        .bold()
-                        .color(palette::GREEN),
-                );
-                ui.label(
-                    RichText::new(&hi.detail)
-                        .size(11.5)
-                        .color(palette::TEXT_SECONDARY),
-                );
-            });
-        ui.add_space(6.0);
-    }
-
+    egui::Frame::none()
+        .fill(palette::BG_CARD_ALT)
+        .stroke(Stroke::new(1.0, palette::accent()))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!("💡 {}", ins.next_session_goal))
+                    .size(14.5)
+                    .bold()
+                    .color(palette::accent()),
+            );
+        });
+    ui.add_space(6.0);
     for iss in &ins.issues {
         egui::Frame::none()
             .fill(palette::BG_CANVAS)
@@ -3242,17 +3339,24 @@ fn render_takeaways_body(
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "跳转「历史 → 逐发时序」查看:",
-                                "Inspect in History Timeline:",
-                            ))
-                            .size(11.0)
-                            .color(palette::TEXT_MUTED),
+                            RichText::new(tr(lang, "查看问题枪", "Inspect shots"))
+                                .size(11.0)
+                                .color(palette::TEXT_MUTED),
                         );
                         for &shot_id in &iss.example_shots {
-                            if ui.small_button(format!("#{}", shot_id)).clicked() {
-                                actions.jump_to_shot = Some((shot_id, iss.focus_axis));
+                            let replay_available = replay
+                                .is_some_and(|(seq, r)| seq.shot_time_ms(shot_id, r).is_some());
+                            let label = if replay_available {
+                                tr(lang, "慢放", "Slow motion")
+                            } else {
+                                tr(lang, "逐发时序", "Timeline")
+                            };
+                            if ui.small_button(format!("{label} #{shot_id}")).clicked() {
+                                if replay_available {
+                                    actions.jump_to_replay_shot = Some(shot_id);
+                                } else {
+                                    actions.jump_to_shot = Some((shot_id, iss.focus_axis));
+                                }
                             }
                         }
                     });
@@ -3261,20 +3365,28 @@ fn render_takeaways_body(
         ui.add_space(6.0);
     }
 
-    egui::Frame::none()
-        .fill(palette::BG_CARD_ALT)
-        .stroke(Stroke::new(1.0, palette::accent()))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(&ins.next_session_goal)
-                    .size(12.0)
-                    .bold()
-                    .color(palette::accent()),
-            );
-        });
+    for hi in &ins.highlights {
+        egui::Frame::none()
+            .fill(palette::BG_CANVAS)
+            .stroke(Stroke::new(1.0, palette::GREEN))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!("◆ {}  [{}]", hi.title, hi.badge))
+                        .size(12.5)
+                        .bold()
+                        .color(palette::GREEN),
+                );
+                ui.label(
+                    RichText::new(&hi.detail)
+                        .size(11.5)
+                        .color(palette::TEXT_SECONDARY),
+                );
+            });
+        ui.add_space(6.0);
+    }
 }
 
 fn render_sensitivity_comfort_card(
@@ -3848,6 +3960,7 @@ mod tests {
                     st,
                     fb,
                     AppUiMode::Professional,
+                    None,
                 );
             });
             let mut heights: Vec<f32> = Vec::new();
@@ -3953,6 +4066,7 @@ mod tests {
                                 state_ref,
                                 fb_ref,
                                 AppUiMode::Professional,
+                                None,
                             );
                             assert!(!acts.go_history && !acts.daily_goal_changed);
                         });
@@ -4009,6 +4123,7 @@ mod tests {
                             state_ref,
                             fb_ref,
                             AppUiMode::Professional,
+                            None,
                         );
                     });
                 }

@@ -26,7 +26,7 @@ use serde_json::Value;
 use crate::collector::perf_watcher::format_epoch_ms_iso8601;
 use crate::gui::data::{
     collect_available_dates, is_backfill_coordinate_system, is_continuous_beam_tracking,
-    matches_session_filters, ScenarioCategory, SessionSummaryEntry,
+    matches_session_filters, normalize_scenario_key, ScenarioCategory, SessionSummaryEntry,
 };
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::settings::{
@@ -37,7 +37,10 @@ use crate::gui::replay_math::{
     angular_speed_deg_s, collider_half_extent_cm, project_ray_to_target_plane, ReplaySequence,
 };
 use crate::gui::theme::{palette, RichTextExt};
-use crate::gui::widgets::{lerp_color, paint_specular_top, render_mini_pill, render_segmented_pill_bar, truncate_str};
+use crate::gui::widgets::{
+    lerp_color, paint_specular_top, render_mini_pill, render_segmented_pill_bar, show_card,
+    show_inset, truncate_str,
+};
 use crate::types::{
     replay_collider_kind, AiCoachSessionReport, SessionReplayData, TrackingDirectionalSectorStats,
 };
@@ -89,6 +92,118 @@ pub struct AnalyzedRecord {
     pub summary: String,
 }
 
+/// AI 教练开出的单个处方训练场景条目（对应 `state/coach_state.json -> active_prescription.items[]`）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PrescribedScenarioItem {
+    #[serde(default)]
+    pub scenario_name: String,
+    #[serde(default)]
+    pub target_runs: u32,
+    #[serde(default)]
+    pub physics_tag: String,
+    #[serde(default)]
+    pub target_metric_goal: String,
+    #[serde(default)]
+    pub action_cue: String,
+}
+
+/// AI 教练生成的每日处方歌单与打卡跟踪结构
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AiTrainingPrescription {
+    #[serde(default)]
+    pub prescription_id: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub created_at_epoch_ms: u64,
+    #[serde(default)]
+    pub playlist_name: String,
+    #[serde(default)]
+    pub playlist_file_path: String,
+    #[serde(default)]
+    pub diagnosis_focus: String,
+    #[serde(default)]
+    pub items: Vec<PrescribedScenarioItem>,
+}
+
+/// 单个处方场景的实时自动核销进度
+#[derive(Debug, Clone, Default)]
+pub struct PrescribedItemProgress {
+    pub completed_runs: u32,
+    pub target_runs: u32,
+    pub is_done: bool,
+    pub best_score: Option<f32>,
+    pub avg_accuracy_pct: Option<f32>,
+    pub latest_session_path: Option<PathBuf>,
+}
+
+/// 基于处方开出时间之后的新对局，自动计算每个处方场景的打卡完成进度
+pub fn evaluate_prescription_progress(
+    rx: &AiTrainingPrescription,
+    sessions: &[SessionSummaryEntry],
+) -> Vec<PrescribedItemProgress> {
+    let fallback_day = if rx.created_at_epoch_ms == 0 && rx.created_at.len() >= 10 {
+        Some(&rx.created_at[..10])
+    } else {
+        None
+    };
+
+    rx.items
+        .iter()
+        .map(|item| {
+            let target_key = normalize_scenario_key(&item.scenario_name);
+            let mut completed_runs: u32 = 0;
+            let mut best_score: Option<f32> = None;
+            let mut acc_sum: f32 = 0.0;
+            let mut latest_epoch: u64 = 0;
+            let mut latest_path: Option<PathBuf> = None;
+
+            if !target_key.is_empty() {
+                for s in sessions {
+                    if s.is_synthetic || s.is_empty_run || s.is_backfill {
+                        continue;
+                    }
+                    if normalize_scenario_key(&s.scenario_name) != target_key {
+                        continue;
+                    }
+                    if rx.created_at_epoch_ms > 0 {
+                        if s.epoch_ms < rx.created_at_epoch_ms {
+                            continue;
+                        }
+                    } else if let Some(day) = fallback_day {
+                        if s.date_day.as_str() < day {
+                            continue;
+                        }
+                    }
+
+                    completed_runs += 1;
+                    best_score = Some(best_score.map_or(s.official_score, |b| b.max(s.official_score)));
+                    acc_sum += s.accuracy_pct;
+                    if latest_path.is_none() || s.epoch_ms >= latest_epoch {
+                        latest_epoch = s.epoch_ms;
+                        latest_path = Some(s.path.clone());
+                    }
+                }
+            }
+
+            let avg_accuracy_pct = if completed_runs > 0 {
+                Some(acc_sum / completed_runs as f32)
+            } else {
+                None
+            };
+            let is_done = item.target_runs > 0 && completed_runs >= item.target_runs;
+            PrescribedItemProgress {
+                completed_runs,
+                target_runs: item.target_runs,
+                is_done,
+                best_score,
+                avg_accuracy_pct,
+                latest_session_path: latest_path,
+            }
+        })
+        .collect()
+}
+
 /// `state/coach_state.json` 内存表示（由软件导出逻辑与本地 Agent 分析回写共同维护）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CoachStateFile {
@@ -100,6 +215,8 @@ pub struct CoachStateFile {
     pub exported: BTreeMap<String, ExportedRecord>,
     #[serde(default)]
     pub analyzed: BTreeMap<String, AnalyzedRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_prescription: Option<AiTrainingPrescription>,
 }
 
 fn default_schema_version() -> u32 {
@@ -116,11 +233,12 @@ pub struct ExportBatchResult {
 }
 
 /// 分层弹窗向主应用发送的导航事件
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CoachOverlayAction {
     None,
     Close,
     OpenSettings,
+    OpenSession(PathBuf),
 }
 
 fn now_iso8601_utc() -> String {
@@ -199,6 +317,14 @@ pub fn load_coach_state(ai_coach_dir: &Path) -> CoachStateFile {
 
             parse_analyzed_value(val.get("analyzed"), &mut state.analyzed);
             parse_analyzed_value(val.get("analyzed_files"), &mut state.analyzed);
+
+            if let Some(rx_val) = val.get("active_prescription") {
+                if let Ok(rx) = serde_json::from_value::<AiTrainingPrescription>(rx_val.clone()) {
+                    if !rx.items.is_empty() {
+                        state.active_prescription = Some(rx);
+                    }
+                }
+            }
         }
     }
 
@@ -2432,6 +2558,14 @@ impl CoachExportModal {
         }
     }
 
+    /// 获取当前已加载的 AI 今日处方歌单（若有且非空）
+    pub(crate) fn active_prescription(&self) -> Option<&AiTrainingPrescription> {
+        self.coach_state
+            .active_prescription
+            .as_ref()
+            .filter(|rx| !rx.items.is_empty())
+    }
+
     /// 清理弹窗内部的二级说明弹窗与三档确认弹窗等瞬态 UI 状态（主弹窗关闭或进入对局休眠时调用）
     pub(crate) fn reset_transient_ui(&mut self) {
         self.active_help_topic = None;
@@ -2635,6 +2769,54 @@ impl CoachExportModal {
                         });
 
                         ui.add_space(6.0);
+
+                        // ---- 今日 AI 教练练习清单与自动打卡进度（置顶显示）----
+                        if let Some(rx) = self
+                            .coach_state
+                            .active_prescription
+                            .as_ref()
+                            .filter(|rx| !rx.items.is_empty())
+                        {
+                            if let Some(open_path) =
+                                render_active_prescription_card(ui, rx, sessions, lang)
+                            {
+                                action = CoachOverlayAction::OpenSession(open_path);
+                            }
+                            ui.add_space(6.0);
+                        } else {
+                            show_inset(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "📋 AI 教练今日练习清单",
+                                            "📋 AI Coach Daily Playlist",
+                                        ))
+                                        .size(12.5)
+                                        .bold()
+                                        .color(palette::TEXT_PRIMARY),
+                                    );
+                                    render_mini_pill(
+                                        ui,
+                                        tr(lang, "尚未生成", "Not set"),
+                                        palette::TEXT_MUTED,
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(tr(
+                                                lang,
+                                                "让 AI 教练完成复盘并生成 KovaaK's 练习清单后，这里会自动同步练习项目与完成进度。",
+                                                "Once your AI Coach generates a KovaaK's playlist after review, exercises and progress will sync here automatically.",
+                                            ))
+                                            .size(11.0)
+                                            .color(palette::TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
+                        }
 
                         // ---- 全局共享：回放与 Token 档位控制条（本地 Agent 主力 + 网页端 AI 共用） ----
                         self.render_shared_tier_bar(ui, lang);
@@ -4441,6 +4623,239 @@ fn render_help_section(ui: &mut egui::Ui, heading: &str, body: &str, body_color:
     ui.add_space(10.0);
 }
 
+/// 渲染弹窗顶部的「📋 AI 教练今日处方歌单与自动打卡进度」卡片；若点击查看最新对局复盘则返还路径
+pub(crate) fn render_active_prescription_card(
+    ui: &mut egui::Ui,
+    rx: &AiTrainingPrescription,
+    sessions: &[SessionSummaryEntry],
+    lang: UiLang,
+) -> Option<PathBuf> {
+    let mut open_session_path: Option<PathBuf> = None;
+    let progress_list = evaluate_prescription_progress(rx, sessions);
+    let total_runs: u32 = rx.items.iter().map(|i| i.target_runs).sum();
+    let done_runs: u32 = progress_list
+        .iter()
+        .map(|p| p.completed_runs.min(p.target_runs))
+        .sum();
+    let all_done = !progress_list.is_empty() && progress_list.iter().all(|p| p.is_done);
+
+    show_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "📋 AI 教练今日练习清单",
+                    "📋 AI Coach Daily Playlist",
+                ))
+                .size(14.5)
+                .bold()
+                .color(palette::TEXT_PRIMARY),
+            );
+            if !rx.playlist_name.is_empty() {
+                render_mini_pill(
+                    ui,
+                    &format!("{}.json", rx.playlist_name),
+                    palette::chart_secondary(),
+                );
+            }
+            let (prog_text, prog_col) = if all_done {
+                (
+                    tr(
+                        lang,
+                        "🎉 今日练习清单已全部完成！",
+                        "🎉 Daily playlist completed!",
+                    )
+                    .to_string(),
+                    palette::GREEN,
+                )
+            } else {
+                (
+                    match lang {
+                        UiLang::Zh => format!("已完成 {done_runs} / {total_runs} 局"),
+                        UiLang::En => format!("{done_runs} / {total_runs} runs done"),
+                    },
+                    if done_runs > 0 {
+                        palette::AMBER
+                    } else {
+                        palette::accent()
+                    },
+                )
+            };
+            render_mini_pill(ui, &prog_text, prog_col);
+
+            if !rx.playlist_file_path.is_empty() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .small_button(tr(lang, "📂 打开练习清单文件", "📂 Open Playlist File"))
+                        .clicked()
+                    {
+                        let playlist_path = Path::new(&rx.playlist_file_path);
+                        let parent_dir = playlist_path.parent().unwrap_or(playlist_path);
+                        let _ = open_folder_or_select_file(parent_dir, Some(playlist_path));
+                    }
+                });
+            }
+        });
+
+        if !rx.diagnosis_focus.is_empty() {
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "🎯 {}：{}",
+                        tr(lang, "本轮训练重点", "Training Focus"),
+                        rx.diagnosis_focus
+                    ))
+                    .size(12.0)
+                    .color(palette::TEXT_SECONDARY),
+                )
+                .wrap(),
+            );
+        }
+
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .id_source("coach_modal_prescription_scroll")
+            .max_height(185.0)
+            .show(ui, |ui| {
+                for (idx, (item, prog)) in rx.items.iter().zip(progress_list.iter()).enumerate() {
+                    let status_col = if prog.is_done {
+                        palette::GREEN
+                    } else if prog.completed_runs > 0 {
+                        palette::AMBER
+                    } else {
+                        palette::accent()
+                    };
+                    let resp = show_inset(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let badge = if prog.is_done {
+                                match lang {
+                                    UiLang::Zh => {
+                                        format!("✅ {}/{} 局", prog.completed_runs, prog.target_runs)
+                                    }
+                                    UiLang::En => {
+                                        format!("✅ {}/{} runs", prog.completed_runs, prog.target_runs)
+                                    }
+                                }
+                            } else {
+                                match lang {
+                                    UiLang::Zh => {
+                                        format!("⏳ {}/{} 局", prog.completed_runs, prog.target_runs)
+                                    }
+                                    UiLang::En => {
+                                        format!("⏳ {}/{} runs", prog.completed_runs, prog.target_runs)
+                                    }
+                                }
+                            };
+                            render_mini_pill(ui, &badge, status_col);
+                            ui.label(
+                                RichText::new(&item.scenario_name)
+                                    .size(14.0)
+                                    .bold()
+                                    .color(palette::TEXT_PRIMARY),
+                            );
+                            if !item.physics_tag.is_empty() {
+                                egui::Frame::none()
+                                    .fill(palette::tint(palette::chart_secondary(), 22))
+                                    .rounding(Rounding::same(5.0))
+                                    .inner_margin(Margin::symmetric(6.0, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&item.physics_tag)
+                                                    .size(10.5)
+                                                    .color(palette::chart_secondary()),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            }
+                            if !item.target_metric_goal.is_empty() {
+                                egui::Frame::none()
+                                    .fill(palette::tint(palette::accent(), 22))
+                                    .rounding(Rounding::same(5.0))
+                                    .inner_margin(Margin::symmetric(6.0, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&item.target_metric_goal)
+                                                    .size(10.5)
+                                                    .bold()
+                                                    .color(palette::accent()),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            }
+                        });
+
+                        if !item.action_cue.is_empty()
+                            || prog.completed_runs > 0
+                            || prog.latest_session_path.is_some()
+                        {
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if !item.action_cue.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("💡 {}", item.action_cue))
+                                                .size(11.5)
+                                                .color(palette::TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if prog.completed_runs > 0 {
+                                    if let (Some(best), Some(avg_acc)) =
+                                        (prog.best_score, prog.avg_accuracy_pct)
+                                    {
+                                        let stats_txt = match lang {
+                                            UiLang::Zh => format!(
+                                                "最高分 {best:.1} · 均准 {avg_acc:.1}%"
+                                            ),
+                                            UiLang::En => format!(
+                                                "Best {best:.1} · Avg Acc {avg_acc:.1}%"
+                                            ),
+                                        };
+                                        ui.label(
+                                            RichText::new(stats_txt)
+                                                .size(11.0)
+                                                .color(palette::TEXT_MUTED),
+                                        );
+                                    }
+                                }
+                                if let Some(ref latest_p) = prog.latest_session_path {
+                                    if ui
+                                        .small_button(tr(
+                                            lang,
+                                            "查看最新对局复盘 →",
+                                            "Review latest run →",
+                                        ))
+                                        .clicked()
+                                    {
+                                        open_session_path = Some(latest_p.clone());
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    // 左侧 3px 状态色指示条
+                    let r = resp.rect;
+                    let stripe = egui::Rect::from_min_max(
+                        r.min,
+                        Pos2::new(r.min.x + 3.0, r.max.y),
+                    );
+                    ui.painter().rect_filled(stripe, Rounding::same(2.0), status_col);
+                    if idx + 1 < rx.items.len() {
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+    });
+
+    open_session_path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5155,6 +5570,7 @@ mod tests {
                 landing_ratio: 1.15,
                 path_eff: 0.91,
                 pre_click_drift_norm: 0.08,
+                ..Default::default()
             });
         }
 
@@ -5186,6 +5602,7 @@ mod tests {
             ));
         }
         let rep_data = SessionReplayData {
+            source_start_ms: None,
             replay_version: REPLAY_SCHEMA_VERSION.to_string(),
             scenario_name: "VT Pasu Novice S5".to_string(),
             session_start_utc_ms: 1_796_017_772_000,
@@ -5481,5 +5898,195 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn test_load_and_export_preserves_active_prescription() {
+        let dir = std::env::temp_dir().join(format!(
+            "kovaaks_rx_preserve_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let coach_dir = dir.join("ai coach");
+        let state_dir = coach_dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let state_json = r#"{
+  "schema_version": 1,
+  "updated_at": "2026-12-06T12:00:00Z",
+  "exported": {},
+  "analyzed": {},
+  "active_prescription": {
+    "prescription_id": "rx_20261206_120000",
+    "created_at": "2026-12-06T12:00:00Z",
+    "created_at_epoch_ms": 1796558400000,
+    "playlist_name": "AI_Coach_Daily",
+    "playlist_file_path": "D:/SteamLibrary/Playlists/AI_Coach_Daily.json",
+    "diagnosis_focus": "压制早按抢射",
+    "items": [
+      {
+        "scenario_name": "1w4ts reload",
+        "target_runs": 3,
+        "physics_tag": "Static Micro | Sphere R=3.5 | Speed=0 | 1-Hit",
+        "target_metric_goal": "早按抢射率 < 20%",
+        "action_cue": "进靶停稳再按左键"
+      }
+    ]
+  }
+}"#;
+        fs::write(state_dir.join("coach_state.json"), state_json).unwrap();
+
+        let loaded = load_coach_state(&coach_dir);
+        let rx = loaded
+            .active_prescription
+            .as_ref()
+            .expect("should parse active_prescription");
+        assert_eq!(rx.playlist_name, "AI_Coach_Daily");
+        assert_eq!(rx.items.len(), 1);
+        assert_eq!(rx.items[0].target_runs, 3);
+
+        // 创建一条空对局导出并触发 state 写回，验证不会丢弃 active_prescription
+        let session_path = dir.join("sample_session.json");
+        let sample_report = AiCoachSessionReport::default();
+        fs::write(
+            &session_path,
+            serde_json::to_string(&sample_report).unwrap(),
+        )
+        .unwrap();
+        let entry = SessionSummaryEntry {
+            path: session_path,
+            file_name: "sample_session.json".into(),
+            scenario_name: "1w4ts reload".into(),
+            scenario_hash: "h".into(),
+            timestamp_utc: "2026-12-06T12:10:00Z".into(),
+            epoch_ms: 1_796_559_000_000,
+            date_label: "2026-12-06 12:10".into(),
+            date_day: "2026-12-06".into(),
+            category: ScenarioCategory::Static,
+            coordinate_system: "view_aligned_target_plane_normalized_uv".into(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            official_score: 100.0,
+            accuracy_pct: 90.0,
+            kills_total: 80,
+            avg_ttk_ms: 600.0,
+            on_target_initial_pct: 60.0,
+            overshoot_pct: 15.0,
+            ldlj: -14.0,
+            path_eff_pct: 88.0,
+            max_on_target_streak_ms: 0.0,
+            modified_epoch_secs: 1_796_559_000,
+            duration_sec: 60.0,
+            cm_per_360: Some(35.0),
+        };
+        let _ = export_sessions_to_ai_coach_with_tier(
+            &dir,
+            &[&entry],
+            AiReplayDetailTier::Tier1Summary,
+            UiLang::Zh,
+        )
+        .unwrap();
+
+        let reloaded = load_coach_state(&coach_dir);
+        assert_eq!(reloaded.active_prescription.as_ref(), Some(rx));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_evaluate_prescription_progress_time_window_and_counts() {
+        let rx = AiTrainingPrescription {
+            prescription_id: "rx_1".into(),
+            created_at: "2026-12-06T12:00:00Z".into(),
+            created_at_epoch_ms: 1_796_558_400_000,
+            playlist_name: "AI_Coach_Daily".into(),
+            items: vec![PrescribedScenarioItem {
+                scenario_name: "1w4ts reload".into(),
+                target_runs: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let make_entry = |name: &str, scen: &str, epoch: u64, score: f32, acc: f32| SessionSummaryEntry {
+            path: PathBuf::from(name),
+            file_name: name.into(),
+            scenario_name: scen.into(),
+            scenario_hash: "h".into(),
+            timestamp_utc: "2026-12-06T12:10:00Z".into(),
+            epoch_ms: epoch,
+            date_label: "2026-12-06 12:10".into(),
+            date_day: "2026-12-06".into(),
+            category: ScenarioCategory::Static,
+            coordinate_system: "view_aligned_target_plane_normalized_uv".into(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            official_score: score,
+            accuracy_pct: acc,
+            kills_total: 80,
+            avg_ttk_ms: 600.0,
+            on_target_initial_pct: 60.0,
+            overshoot_pct: 15.0,
+            ldlj: -14.0,
+            path_eff_pct: 88.0,
+            max_on_target_streak_ms: 0.0,
+            modified_epoch_secs: epoch / 1000,
+            duration_sec: 60.0,
+            cm_per_360: Some(35.0),
+        };
+        let mut synth = make_entry("synth.json", "1w4ts reload", 1_796_560_000_000, 120.0, 99.0);
+        synth.is_synthetic = true;
+        let old_run = make_entry("old.json", "1w4ts reload", 1_796_550_000_000, 130.0, 95.0);
+        let r1 = make_entry("r1.json", "1w4ts Reload (Live Capture)", 1_796_559_000_000, 108.0, 88.0);
+        let r2 = make_entry("r2.json", "1w4ts reload", 1_796_559_600_000, 114.0, 92.0);
+
+        let prog = evaluate_prescription_progress(&rx, &[r2, r1, old_run, synth]);
+        assert_eq!(prog.len(), 1);
+        assert_eq!(prog[0].completed_runs, 2);
+        assert!(prog[0].is_done);
+        assert_eq!(prog[0].best_score, Some(114.0));
+        assert!((prog[0].avg_accuracy_pct.unwrap() - 90.0).abs() < 1e-4);
+        assert_eq!(prog[0].latest_session_path, Some(PathBuf::from("r2.json")));
+    }
+
+    #[test]
+    fn test_prescription_card_renders_without_horizontal_overflow() {
+        let rx = AiTrainingPrescription {
+            prescription_id: "rx_1".into(),
+            created_at: "2026-12-06T12:00:00Z".into(),
+            created_at_epoch_ms: 1_796_558_400_000,
+            playlist_name: "AI_Coach_Daily".into(),
+            playlist_file_path: "D:/SteamLibrary/Playlists/AI_Coach_Daily.json".into(),
+            diagnosis_focus: "压制早按抢射（准星进靶停稳再按左键）并改善右外缘视野初动".into(),
+            items: vec![PrescribedScenarioItem {
+                scenario_name: "1w4ts reload".into(),
+                target_runs: 3,
+                physics_tag: "Static Micro | Sphere R=3.5 | Speed=0 | 1-Hit | AccMult".into(),
+                target_metric_goal: "早按抢射率 < 20%".into(),
+                action_cue: "等准星确认进靶再按左键，宁慢 25ms 不抢射".into(),
+            }],
+        };
+        for (lang, width) in [(UiLang::Zh, 1180.0), (UiLang::En, 740.0)] {
+            let ctx = egui::Context::default();
+            crate::gui::theme::configure_visuals_and_fonts(&ctx);
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let viewport = ui.max_rect();
+                        let _ = render_active_prescription_card(ui, &rx, &[], lang);
+                        assert!(
+                            ui.min_rect().right() <= viewport.right() + 4.0,
+                            "prescription card overflowed at width={width}"
+                        );
+                    });
+                },
+            );
+            assert!(!out.shapes.is_empty());
+        }
     }
 }
