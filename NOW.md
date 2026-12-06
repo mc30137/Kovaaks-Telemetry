@@ -1,26 +1,27 @@
 # 当前开发状态与换窗交接单
 
-## v1.3.4 本地开发验收（2026-12-06）
+## v1.3.5 发布完成（2026-12-06 晚）
 
-- 本地功能提交 `b313cc4` 位于分支 `codex/v1.3.4-analytics`。其父提交 `1f980df` 单独保存施工前主工作树已有的五个文件改动，方便审阅本次差异。
-- 主工作树继续使用 `main`，功能源码已回写，可直接从本仓构建。当前 GitHub 发布基线为 v1.3.4（`f7d27ba`，父提交 `15bb67c`）。
-- 点击局新增空枪早按、晚按与轨迹偏离，逐发记录开火角速度。缺少同靶证据的空枪不计入分类分母。
-- 跟枪记录靶心／边缘驻留、滑出方向、稳定重捕、水平折返时序。提前折返从反应延迟均值中剔除。
-- SensLab 展示双向启动偏角、镜像腕弧和 X/Y 灵敏度。角度校准要求同局左右各至少三发；驱动补偿提示仅在 GUI 生成。
-- 历史页结论置于 KPI 上方；评分页提前展示下局目标和问题发。四个分析 Tab 增设结论，八方向、疲劳和灵敏度原始表默认折叠。
-- 5×3 视野分区可切换命中率、初动和总耗时。缺失分区且有方向证据的旧档在内存中估算并标识；纯 RawInput 回填沿用降级处理。
-- 问题发可从历史、评分、逐发时序跳至开火前 600ms，以 0.25× 播放。回放增加五秒曲线与最佳／最差窗口定位。
-- 源码入口与文件路由见 PROJECT_INDEX.md。未增新依赖；会话与侧车新字段保留 serde 缺省值。
+- 今晚新增改动已随 v1.3.5 发布：武器计数器瞬时读失败 250ms 保持兜底（`weapon_counter_valid` / `weapon_actor_id` 帧字段）、Stats.csv 击杀时间表（`csv_kill_timestamps_ms` / `wall_end_epoch_ms` / `official_kills_verified`）、长预算时长核验（`duration_unverified`）、帧窗配对双计数＋墙钟结束锚点＋切分衔接合并、命中跨帧撕裂容忍、光束 `+2` 批写 `span == 2×事件数` 边界修复、跨断档位移不误判瞬移重生、报告非有限值清洗、会话与侧车原子写盘。
+- AI 教练由模态升级为类历史双栏页面：左侧对局勾选边栏（搜索/状态/日期/类型筛选、批量勾选），右侧状态 KPI＋今日练习清单＋双通道导出工作台；全局一档省流（剥离 shot_events 与 576 格网格）／二档回放档位；支持单局/批量删除对局并同步账本，自动清理被拒绝的旧导出。
+- 界面字体缩放：预设胶囊＋步进＋松手生效滑块，持久化 `telemetry_settings.json`，`Ctrl + / - / 0` 快捷键；切页与对局休眠清理二级弹窗瞬态。
+- `ac_brief.py`、`kovaaks_mcp_server.py`、`offsets_cache.json` 同步更新；模板与工作区副本哈希一致。未增新依赖，新字段均带 serde 缺省。
 
-## 验收与待办
+## v1.3.5 GitHub 发布基线（2026-12-06）
 
-- Windows GNU 离线锁版本 Release 全量测试 262 通过，0 失败，1 项手工截图生成用例按原设定忽略；无头光栅与双语宽窄视野网格测试通过。
-- 主程序与 dump-inspector 均从主工作树构建至 target/release/。尚待真实桌面确认点击与光束各一局的显示、慢放跳点和真实握姿样本。
-- 本轮没有启动真实 GUI；临时开发 worktree 在提交、校验后移除，功能分支保留。远端发布、标签及 dist/ 打包已于 2026-12-06 执行。
-- 本地与远端 main 历史独立，发布沿用纯净树流程，不直接推送本地 main。
+- 远端 `main` 与标签 `v1.3.5` 均指向发布提交 `662a57d`（`feat(release): v1.3.5 武器计数器容错、击杀时间表对账、AI 教练双栏工作台与界面缩放`），父提交为 v1.3.4 发布提交 `335c401`；纯净树 91 文件，21 个变更文件与本地源码逐一哈希比对一致。
+- Release：<https://github.com/mc30137/Kovaaks-Telemetry/releases/tag/v1.3.5>；附件 `kovaaks-telemetry-windows-x64.zip`（14,721,849 bytes，SHA-256 `7A8F730626ED0BE48FA30DBF2ADD54739733E9C206BFFA307C4D02E88B454A17`）与 `kovaaks-telemetry.exe`（20,111,138 bytes，SHA-256 `46B2C8617FFE80997F19811566257785B085E2BB49632628F90434E727B38A33`），远端附件大小已核验一致。
+- 本地与远端 main 历史独立，发布沿用纯净树流程，不直接推送本地 main。下次发布以 `662a57d` 为父提交追加新的纯净树提交。
 
-## v1.3.4 GitHub 发布基线（2026-12-06）
+## 验收门禁（2026-12-06 晚实测）
 
-- 远端 `main` 与标签 `v1.3.4` 均指向发布提交 `f7d27ba`（`feat(release): v1.3.4 空枪归因、跟枪驻留与视野分区分析`），发布树 35 个变更文件与本地源码 SHA-256 逐一比对一致。
-- Release：<https://github.com/mc30137/Kovaaks-Telemetry/releases/tag/v1.3.4>；附件 `kovaaks-telemetry-windows-x64.zip`（14,539,269 bytes，SHA-256 `85B4AAD5C3D91D9B3BDE4AEE6163D7F9F92150218D89652D7562A3AC8E17746B`）与 `kovaaks-telemetry.exe`（19,786,789 bytes，SHA-256 `CB8844F166D4FCB582F664350D44B3FD095CE31297ADC62BC3BE6177612AD959`）。
-- 发布后若继续施工，仍从主工作树构建；下次发布以 `f7d27ba` 为父提交追加新的纯净树提交。
+- `cargo test`：**289 passed; 0 failed; 1 ignored**（246 lib 单元 + 19 main + 4 perf_reconcile + 14 stash_pairing + 6 synthetic_replay；忽略项为手工截图生成用例）。
+- `cargo build --release` 主程序与 dump-inspector 双 bin 零警告（Windows GNU 离线锁版本）；`py -m py_compile` 模板＋工作区＋MCP 脚本全部通过。
+- 发布打包走 `scripts/package_release.ps1`，dist 产物与独立 exe 附件均已刷新。
+
+## 待办与残留状态
+
+- 为覆盖构建已按 1.7.7 关闭用户运行中的 GUI（原 PID 48556），当前无 kovaaks-telemetry 进程；用户需自行重新启动。
+- 尚待真实桌面人工验收：点击与光束各一局的显示、慢放跳点、真实握姿样本（v1.3.4 遗留）；v1.3.5 新增的 AI 教练双栏页、删除对局、字体缩放与计数器兜底实机表现。
+- 功能分支 `codex/v1.3.4-analytics`（`5a3e997`）保留未删；v1.3.5 源码已提交本地 main 归档。
+- 源码入口与文件路由见 PROJECT_INDEX.md。
