@@ -384,6 +384,7 @@ pub fn analyze_session(
         apply_geometry_fallback(&mut accuracy_heatmap, frames);
     }
 
+    let mut angle_measurement = None;
     let (
         flick_kinetics,
         directional_anisotropy_8way,
@@ -422,6 +423,30 @@ pub fn analyze_session(
     } else {
         let (analyzed_flicks, flick_kinetics, directional_anisotropy_8way) =
             analyze_flicks(frames, &kin, &detected_shots);
+        angle_measurement = crate::analytics::flick_analyzer::sensor_angles(
+            analyzed_flicks
+                .iter()
+                .filter_map(|f| f.sub.is_east_horizontal.zip(f.sub.ballistic_angle_bias_deg)),
+        );
+        accuracy_heatmap.fov_zone_grid = crate::analytics::heatmap::build_fov_grid(
+            analyzed_flicks.iter().filter_map(|f| {
+                let [x, y] = f.sub.onset_offset_deg?;
+                Some((
+                    crate::analytics::heatmap::fov_cell(x, y),
+                    crate::types::FovZoneCell {
+                        shots: 1,
+                        hits: f.shot.is_hit as u32,
+                        avg_ttfm_ms: f.sub.ttfm_ms,
+                        avg_ttfs_ms: f.sub.ttfm_ms
+                            + f.sub.primary_flick_ms
+                            + f.sub.micro_corr_ms
+                            + f.sub.trigger_delay_ms,
+                        ..Default::default()
+                    },
+                ))
+            }),
+            false,
+        );
         let reaction_time_funnel_ms = compute_reaction_funnel(&analyzed_flicks);
         let (smoothness_and_mechanics, per_shot_drifts) =
             analyze_smoothness(frames, &kin, &analyzed_flicks);
@@ -434,6 +459,8 @@ pub fn analyze_session(
         for (idx, item) in analyzed_flicks.iter().enumerate() {
             let drift = per_shot_drifts.get(idx).copied().unwrap_or(0.0);
             shot_events.push(ShotEventRecord {
+                miss_timing_kind: item.miss_timing_kind.to_owned(),
+                shot_angular_speed_deg_s: kin.angular_speed_deg_s[item.shot.frame_idx] as f32,
                 shot_id: item.shot.shot_id,
                 t_ms: item.shot.timestamp_ms,
                 is_hit: item.shot.is_hit,
@@ -529,7 +556,7 @@ pub fn analyze_session(
                 opening_baseline_compensated_fired: opening_baseline.fired,
                 opening_baseline_compensated_hit: opening_baseline.hit,
             },
-            sensitivity: None,
+            sensitivity: angle_measurement,
         };
         // 击杀总数在函数入口已按「官方优先、未匹配才回退启发式」解析为 resolved_kills_total
         (meta, resolved_kills_total, acc)
@@ -559,7 +586,7 @@ pub fn analyze_session(
                 opening_baseline_compensated_fired: opening_baseline.fired,
                 opening_baseline_compensated_hit: opening_baseline.hit,
             },
-            sensitivity: None,
+            sensitivity: angle_measurement,
         };
         (meta, resolved_kills_total, acc)
     };

@@ -5155,6 +5155,7 @@ mod tests {
                 landing_ratio: 1.15,
                 path_eff: 0.91,
                 pre_click_drift_norm: 0.08,
+                ..Default::default()
             });
         }
 
@@ -5186,6 +5187,7 @@ mod tests {
             ));
         }
         let rep_data = SessionReplayData {
+            source_start_ms: None,
             replay_version: REPLAY_SCHEMA_VERSION.to_string(),
             scenario_name: "VT Pasu Novice S5".to_string(),
             session_start_utc_ms: 1_796_017_772_000,

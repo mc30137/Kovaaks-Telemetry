@@ -755,6 +755,12 @@ pub(crate) fn compute_local_session_insights(
     // ------------------------------------------------------------------------
     // 4. 应用内灵敏度参考（基于当前或全局注入的客观 SensitivityMeta）
     // ------------------------------------------------------------------------
+    let mut next_session_goal = next_session_goal;
+    let new_issues = measured_issues(report, lang);
+    if let Some((_, goal)) = new_issues.first() {
+        next_session_goal = goal.to_string();
+    }
+    issues.splice(0..0, new_issues.into_iter().map(|(issue, _)| issue));
     let effective_sens = report.session_meta.sensitivity.as_ref().or(fallback_sens);
     let sensitivity_hint = effective_sens.and_then(|s| build_sensitivity_hint(report, &tension, s, lang));
 
@@ -770,6 +776,161 @@ pub(crate) fn compute_local_session_insights(
         tension,
         sensitivity_hint,
     }
+}
+
+/// 结论及动作只在界面内生成。样本数不足时保留基础诊断。
+fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIssue, &'static str)> {
+    let mut result = Vec::new();
+    let mut add = |title: &str, metric: String, detail: String, goal, kind: &str| {
+        let examples = report
+            .shot_events
+            .iter()
+            .filter(|s| !kind.is_empty() && s.miss_timing_kind == kind)
+            .take(3)
+            .map(|s| s.shot_id)
+            .collect();
+        result.push((
+            CoachIssue {
+                title: title.into(),
+                severity: "high",
+                metric,
+                detail,
+                example_shots: examples,
+                focus_axis: FocusYAxisHint::TotalTimeMs,
+            },
+            goal,
+        ));
+    };
+    let t = &report.tracking_analysis;
+    if t.applicable && t.reversal_count > 0 && t.anticipation_reversal_pct >= 25.0 {
+        add(
+            tr(lang, "目标折返时容易抢拉", "Turning too early"),
+            format!("{:.0}%", t.anticipation_reversal_pct),
+            format!(
+                "{} {:.0}%",
+                tr(
+                    lang,
+                    "提前或在目标变向后 75 ms 内就跟着变向的占比",
+                    "Turns before or within 75 ms of the target"
+                ),
+                t.anticipation_reversal_pct
+            ),
+            tr(
+                lang,
+                "下局先看清目标掉头，再移动鼠标。",
+                "Wait until you see the target change direction.",
+            ),
+            "",
+        );
+    }
+    let b = &report.flick_kinetics.miss_timing_breakdown;
+    if b.total_misses_analyzed >= 5 {
+        for (pct, ms, kind, title, detail, goal) in [
+            (
+                b.early_click_pct,
+                b.avg_early_lead_ms,
+                "EARLY_CLICK",
+                tr(lang, "左键按早了", "Clicking too early"),
+                tr(
+                    lang,
+                    "开火后才进靶，平均早按",
+                    "crossed onto target after firing, early by",
+                ),
+                tr(
+                    lang,
+                    "下局等准星进靶再按左键。",
+                    "Wait for the crosshair to enter the target before clicking.",
+                ),
+            ),
+            (
+                b.late_click_pct,
+                b.avg_late_lag_ms,
+                "LATE_CLICK",
+                tr(lang, "划过靶面才开火", "Clicking after passing the target"),
+                tr(
+                    lang,
+                    "开火前已经滑出，平均晚按",
+                    "passed through before firing, late by",
+                ),
+                tr(
+                    lang,
+                    "下局在准星第一次进靶时扣下左键。",
+                    "Click on the first entry onto target.",
+                ),
+            ),
+        ]
+        .into_iter()
+        .filter(|v| v.0 >= 38.0)
+        {
+            add(
+                title,
+                format!("{pct:.0}%"),
+                format!("{pct:.0}% {} {ms:.0} ms", detail),
+                goal,
+                kind,
+            );
+        }
+    }
+    if t.reacquisition_count >= 3 && t.avg_reacquisition_ms >= 250.0 {
+        add(
+            tr(
+                lang,
+                "脱靶后追回较慢",
+                "Slow recovery after losing the target",
+            ),
+            format!("{:.0} ms", t.avg_reacquisition_ms),
+            format!(
+                "{} {:.0} ms",
+                tr(
+                    lang,
+                    "滑出后重新站稳靶面平均用时",
+                    "Average time to settle back on target"
+                ),
+                t.avg_reacquisition_ms
+            ),
+            tr(
+                lang,
+                "脱靶后先盯靶心，用一次小幅移动追回。",
+                "Watch the center and make one small correction.",
+            ),
+            "",
+        );
+    }
+    if let Some(g) = &report.accuracy_heatmap.fov_zone_grid {
+        let outer: u32 = g
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !matches!(*i, 6..=8))
+            .map(|(_, c)| c.shots)
+            .sum();
+        let delta = g.peripheral_ttfm_ms - g.center_ttfm_ms;
+        if g.cells.get(7).is_some_and(|c| c.shots >= 3) && outer >= 3 && delta >= 40.0 {
+            add(
+                tr(
+                    lang,
+                    "视野边缘起动较慢",
+                    "Slower starts at the edge of vision",
+                ),
+                format!("+{delta:.0} ms"),
+                format!(
+                    "{} {delta:.0} ms",
+                    tr(
+                        lang,
+                        "外围目标比中央目标多用",
+                        "Extra time to start toward peripheral targets"
+                    )
+                ),
+                tr(
+                    lang,
+                    "下局先把视线移到新目标，再带动鼠标。",
+                    "Look at the new target before starting the mouse movement.",
+                ),
+                "",
+            );
+        }
+    }
+    result
 }
 
 fn pick_example_shots_for_dimension(

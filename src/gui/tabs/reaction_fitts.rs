@@ -75,6 +75,7 @@ impl TelemetryTab for ReactionFittsTab {
             }
         }
 
+        crate::gui::review_charts::click_verdict(ui, report, lang);
         // 区块 1：TTK 四段式反应漏斗堆叠条形图 + 均值/中位/P90 卡片
         render_section_card_with_badge_help(
             ui,
@@ -111,6 +112,7 @@ impl TelemetryTab for ReactionFittsTab {
             palette::GREEN,
             |ui| {
                 draw_flick_kinetics_section(ui, report, lang);
+                crate::gui::review_charts::miss_bar(ui, report, lang);
             },
         );
 
@@ -433,6 +435,7 @@ impl ReactionFittsTab {
         lang: UiLang,
     ) {
         if tracking_ok {
+            crate::gui::review_charts::tracking_card(ui, report, lang);
             render_section_card(
                 ui,
                 tr(

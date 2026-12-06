@@ -144,6 +144,7 @@ fn tracking_direction_label(dir: &str, lang: UiLang) -> &'static str {
 // ============================================================================
 
 pub(crate) struct Polar8WayTab {
+    show_raw_table: bool,
     selected_metric: PolarMetric,
     overlay_over_under: bool,
     tracking_metric: TrackingPolarMetric,
@@ -155,6 +156,7 @@ pub(crate) struct Polar8WayTab {
 impl Default for Polar8WayTab {
     fn default() -> Self {
         Self {
+            show_raw_table: false,
             selected_metric: PolarMetric::Accuracy,
             overlay_over_under: false,
             tracking_metric: TrackingPolarMetric::TimeOnTarget,
@@ -239,107 +241,105 @@ impl TelemetryTab for Polar8WayTab {
             return;
         }
 
-        ui.columns(2, |cols| {
-            // 左侧：八方向极坐标雷达图
-            render_section_card_help(
-                &mut cols[0],
-                tr(
-                    lang,
-                    "八方向极坐标雷达图 (8-Way Polar Radar)",
-                    "8-Way Polar Radar",
-                ),
-                crate::gui::glossary::texts::POLAR_8WAY,
-                |ui| {
+        let weakest = sectors
+            .iter()
+            .filter(|(_, _, s)| s.count > 0)
+            .min_by(|a, b| a.2.acc_pct.total_cmp(&b.2.acc_pct));
+        let msg = weakest.map_or_else(
+            || tr(lang, "缺少方向样本。", "No directional samples.").into(),
+            |(dir, _, s)| {
+                format!(
+                    "{} {dir} · {:.0}% (n={})",
+                    tr(lang, "最低命中方向", "Lowest accuracy"),
+                    s.acc_pct,
+                    s.count
+                )
+            },
+        );
+        crate::gui::widgets::render_tab_verdict_strip(
+            ui,
+            palette::accent(),
+            tr(lang, "八方向", "Directions"),
+            &msg,
+            None,
+        );
+        render_section_card_help(
+            ui,
+            tr(
+                lang,
+                "八方向极坐标雷达图 (8-Way Polar Radar)",
+                "8-Way Polar Radar",
+            ),
+            crate::gui::glossary::texts::POLAR_8WAY,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut self.overlay_over_under,
+                        tr(
+                            lang,
+                            "双层叠加对比 (Overshoot% 红 vs Undershoot% 琥珀)",
+                            "Overlay Comparison (Overshoot% Red vs Undershoot% Amber)",
+                        ),
+                    );
+                });
+                ui.add_space(4.0);
+
+                if !self.overlay_over_under {
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(
-                            &mut self.overlay_over_under,
-                            tr(
-                                lang,
-                                "双层叠加对比 (Overshoot% 红 vs Undershoot% 琥珀)",
-                                "Overlay Comparison (Overshoot% Red vs Undershoot% Amber)",
-                            ),
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                        for m in [
+                            PolarMetric::Accuracy,
+                            PolarMetric::Overshoot,
+                            PolarMetric::Undershoot,
+                            PolarMetric::PeakVel,
+                            PolarMetric::PathEff,
+                            PolarMetric::SampleCount,
+                        ] {
+                            let active = self.selected_metric == m;
+                            if ui
+                                .selectable_label(
+                                    active,
+                                    RichText::new(m.label_i18n(lang)).size(11.5).color(
+                                        if active {
+                                            m.color()
+                                        } else {
+                                            palette::TEXT_SECONDARY
+                                        },
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.selected_metric = m;
+                            }
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        render_legend_dot(
+                            ui,
+                            palette::RED,
+                            tr(lang, "过冲率 Overshoot%", "Overshoot%"),
+                        );
+                        render_legend_dot(
+                            ui,
+                            palette::AMBER,
+                            tr(lang, "不足率 Undershoot%", "Undershoot%"),
                         );
                     });
-                    ui.add_space(4.0);
+                }
 
-                    if !self.overlay_over_under {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                            for m in [
-                                PolarMetric::Accuracy,
-                                PolarMetric::Overshoot,
-                                PolarMetric::Undershoot,
-                                PolarMetric::PeakVel,
-                                PolarMetric::PathEff,
-                                PolarMetric::SampleCount,
-                            ] {
-                                let active = self.selected_metric == m;
-                                if ui
-                                    .selectable_label(
-                                        active,
-                                        RichText::new(m.label_i18n(lang)).size(11.5).color(
-                                            if active {
-                                                m.color()
-                                            } else {
-                                                palette::TEXT_SECONDARY
-                                            },
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    self.selected_metric = m;
-                                }
-                            }
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            render_legend_dot(
-                                ui,
-                                palette::RED,
-                                tr(lang, "过冲率 Overshoot%", "Overshoot%"),
-                            );
-                            render_legend_dot(
-                                ui,
-                                palette::AMBER,
-                                tr(lang, "不足率 Undershoot%", "Undershoot%"),
-                            );
-                        });
-                    }
+                ui.add_space(6.0);
+                self.draw_polar_radar(ui, &sectors, lang);
+            },
+        );
 
-                    ui.add_space(6.0);
-                    self.draw_polar_radar(ui, &sectors, lang);
-                },
-            );
 
-            // 右侧：八方向全指标对比矩阵表 & 弱项诊断
-            cols[1].vertical(|ui| {
-                render_section_card(
-                    ui,
-                    tr(
-                        lang,
-                        "八方向全指标对比矩阵 (Directional Anisotropy Matrix)",
-                        "Directional Anisotropy Matrix",
-                    ),
-                    |ui| {
-                        draw_anisotropy_table(ui, &sectors, lang);
-                    },
-                );
-
-                ui.add_space(10.0);
-
-                render_section_card(
-                    ui,
-                    tr(
-                        lang,
-                        "各向异性弱项自动诊断",
-                        "Anisotropy Weakness Diagnosis",
-                    ),
-                    |ui| {
-                        draw_anisotropy_diagnosis(ui, &sectors, lang);
-                    },
-                );
+        if crate::gui::widgets::raw_table_toggle(ui, &mut self.show_raw_table, lang) {
+            crate::gui::widgets::show_card(ui, |ui| {
+                draw_anisotropy_table(ui, &sectors, lang);
+                draw_anisotropy_diagnosis(ui, &sectors, lang);
             });
-        });
+        }
     }
 }
 
@@ -746,108 +746,105 @@ impl Polar8WayTab {
             ("SE", 315.0, &tr_aniso.se),
         ];
 
-        ui.columns(2, |cols| {
-            // 左侧：跟枪八方向极坐标雷达图
-            render_section_card_help(
-                &mut cols[0],
-                tr(
-                    lang,
-                    "跟枪八方向极坐标雷达图 (按目标移动方向)",
-                    "Tracking 8-Way Polar Radar (By Target Motion)",
-                ),
-                crate::gui::glossary::texts::POLAR_8WAY,
-                |ui| {
+        let weakest = sectors
+            .iter()
+            .filter(|(_, _, s)| s.sample_frames > 0)
+            .min_by(|a, b| a.2.time_on_target_pct.total_cmp(&b.2.time_on_target_pct));
+        let msg = weakest.map_or_else(
+            || tr(lang, "缺少方向样本。", "No directional samples.").into(),
+            |(dir, _, s)| {
+                format!(
+                    "{} {dir} · {:.0}% (n={})",
+                    tr(lang, "最容易跟丢的方向", "Lowest on-target time"),
+                    s.time_on_target_pct,
+                    s.sample_frames
+                )
+            },
+        );
+        crate::gui::widgets::render_tab_verdict_strip(
+            ui,
+            palette::accent(),
+            tr(lang, "八方向", "Directions"),
+            &msg,
+            None,
+        );
+        render_section_card_help(
+            ui,
+            tr(
+                lang,
+                "跟枪八方向极坐标雷达图 (按目标移动方向)",
+                "Tracking 8-Way Polar Radar (By Target Motion)",
+            ),
+            crate::gui::glossary::texts::POLAR_8WAY,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut self.tracking_overlay_lag_lead,
+                        tr(
+                            lang,
+                            "双层叠加对比 (滞后率% 琥珀 vs 超前率% 红)",
+                            "Overlay Comparison (Lag% Amber vs Lead% Red)",
+                        ),
+                    );
+                });
+                ui.add_space(4.0);
+
+                if !self.tracking_overlay_lag_lead {
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(
-                            &mut self.tracking_overlay_lag_lead,
-                            tr(
-                                lang,
-                                "双层叠加对比 (滞后率% 琥珀 vs 超前率% 红)",
-                                "Overlay Comparison (Lag% Amber vs Lead% Red)",
-                            ),
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                        for m in [
+                            TrackingPolarMetric::TimeOnTarget,
+                            TrackingPolarMetric::VelocityGain,
+                            TrackingPolarMetric::RmseDeg,
+                            TrackingPolarMetric::LagPct,
+                            TrackingPolarMetric::LeadPct,
+                            TrackingPolarMetric::DurationSec,
+                        ] {
+                            let active = self.tracking_metric == m;
+                            if ui
+                                .selectable_label(
+                                    active,
+                                    RichText::new(m.label_i18n(lang)).size(11.5).color(
+                                        if active {
+                                            m.color()
+                                        } else {
+                                            palette::TEXT_SECONDARY
+                                        },
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.tracking_metric = m;
+                            }
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        render_legend_dot(
+                            ui,
+                            palette::AMBER,
+                            tr(lang, "滞后率 (Gain < 0.85)", "Lag % (Gain < 0.85)"),
+                        );
+                        render_legend_dot(
+                            ui,
+                            palette::RED,
+                            tr(lang, "超前率 (Gain > 1.15)", "Lead % (Gain > 1.15)"),
                         );
                     });
-                    ui.add_space(4.0);
+                }
 
-                    if !self.tracking_overlay_lag_lead {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                            for m in [
-                                TrackingPolarMetric::TimeOnTarget,
-                                TrackingPolarMetric::VelocityGain,
-                                TrackingPolarMetric::RmseDeg,
-                                TrackingPolarMetric::LagPct,
-                                TrackingPolarMetric::LeadPct,
-                                TrackingPolarMetric::DurationSec,
-                            ] {
-                                let active = self.tracking_metric == m;
-                                if ui
-                                    .selectable_label(
-                                        active,
-                                        RichText::new(m.label_i18n(lang)).size(11.5).color(
-                                            if active {
-                                                m.color()
-                                            } else {
-                                                palette::TEXT_SECONDARY
-                                            },
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    self.tracking_metric = m;
-                                }
-                            }
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            render_legend_dot(
-                                ui,
-                                palette::AMBER,
-                                tr(lang, "滞后率 (Gain < 0.85)", "Lag % (Gain < 0.85)"),
-                            );
-                            render_legend_dot(
-                                ui,
-                                palette::RED,
-                                tr(lang, "超前率 (Gain > 1.15)", "Lead % (Gain > 1.15)"),
-                            );
-                        });
-                    }
+                ui.add_space(6.0);
+                self.draw_tracking_polar_radar(ui, &sectors, lang);
+            },
+        );
 
-                    ui.add_space(6.0);
-                    self.draw_tracking_polar_radar(ui, &sectors, lang);
-                },
-            );
 
-            // 右侧：跟枪八方向动力学对比矩阵 + 自动诊断
-            cols[1].vertical(|ui| {
-                render_section_card_help(
-                    ui,
-                    tr(
-                        lang,
-                        "跟枪八方向动力学对比矩阵 (按目标运动方向)",
-                        "Tracking 8-Way Kinetics Matrix (By Target Motion)",
-                    ),
-                    crate::gui::glossary::texts::POLAR_8WAY,
-                    |ui| {
-                        draw_tracking_anisotropy_table(ui, &sectors, lang);
-                    },
-                );
-
-                ui.add_space(10.0);
-
-                render_section_card(
-                    ui,
-                    tr(
-                        lang,
-                        "跟枪方向各向异性自动诊断",
-                        "Tracking Directional Diagnosis",
-                    ),
-                    |ui| {
-                        draw_tracking_anisotropy_diagnosis(ui, &sectors, lang);
-                    },
-                );
+        if crate::gui::widgets::raw_table_toggle(ui, &mut self.show_raw_table, lang) {
+            crate::gui::widgets::show_card(ui, |ui| {
+                draw_tracking_anisotropy_table(ui, &sectors, lang);
+                draw_tracking_anisotropy_diagnosis(ui, &sectors, lang);
             });
-        });
+        }
     }
 }
 

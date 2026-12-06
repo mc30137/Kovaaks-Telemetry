@@ -413,6 +413,7 @@ pub fn build_session_replay(
         .unwrap_or([0, 0, 0]);
 
     Some(SessionReplayData {
+        source_start_ms: truncated_window.then_some(trimmed_prefix_ms),
         replay_version: REPLAY_SCHEMA_VERSION.to_string(),
         scenario_name: scenario_name.to_string(),
         session_start_utc_ms,

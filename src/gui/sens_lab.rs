@@ -464,6 +464,7 @@ pub fn fit_sensitivity_curve(
 /// 轻量缓存：单局提取后的灵敏度实验特征（避免每帧重读 JSON；兼容无 sensitivity 元数据的历史 3D 对局）
 #[derive(Debug, Clone, Default)]
 struct CachedSensRun {
+    calibration: Option<SensitivityMeta>,
     epoch_ms: u64,
     scenario_name: String,
     /// 该局记录到的物理 cm/360°；旧版未记录灵敏度的历史 3D 局为 `None`（可供静默教练参考，不进多梯度物理桶）
@@ -596,6 +597,7 @@ fn extract_sens_run_from_report(
     }
 
     Some(CachedSensRun {
+        calibration: report.session_meta.sensitivity.clone(),
         epoch_ms: entry.epoch_ms,
         scenario_name: report.session_meta.scenario_name.clone(),
         cm_per_360,
@@ -1326,6 +1328,7 @@ pub fn export_objective_sensitivity_packet_to_disk(
 
 /// 灵敏度实验室页面状态（缓存历史 JSON 解析结果，避免 UI 每帧重读磁盘）
 pub struct SensLabState {
+    show_raw_table: bool,
     pub profile: TargetGameProfile,
     pub scale: SensScale,
     pub dpi_text: String,
@@ -1342,6 +1345,7 @@ pub struct SensLabState {
 impl Default for SensLabState {
     fn default() -> Self {
         Self {
+            show_raw_table: false,
             profile: TargetGameProfile::HybridArena,
             scale: SensScale::Valorant,
             dpi_text: "800".to_string(),
@@ -1825,6 +1829,8 @@ pub(crate) fn render_sens_lab_page(
                     ui.add_space(12.0);
 
                     // ── 区块零：静默历史表现自动评估（直接判断过高/过低/合适并给修改数值建议）──
+                    render_sensor_calibration(ui,lang,&all_valid_runs);
+                    ui.add_space(8.0);
                     render_silent_diagnosis_card(
                         ui,
                         ctx,
@@ -2028,7 +2034,9 @@ pub(crate) fn render_sens_lab_page(
                     ui.add_space(12.0);
 
                     // ── 区块四：6 维客观测量对照矩阵 ─────────────────────────────────────
-                    render_bucket_comparison_table(ui, lang, &buckets, state.scale, dpi_val as f64);
+                    if crate::gui::widgets::raw_table_toggle(ui,&mut state.show_raw_table, lang) {
+                        render_bucket_comparison_table(ui, lang, &buckets, state.scale, dpi_val as f64);
+                    }
                 });
         });
 
@@ -2036,6 +2044,111 @@ pub(crate) fn render_sens_lab_page(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, runs: &[&CachedSensRun]) {
+    let (mut east, mut west, mut n) = (0.0, 0.0, 0u32);
+    let (mut horizontal, mut vertical, mut paired) = (0.0, 0.0, 0u32);
+    for s in runs
+        .iter()
+        .filter(|r| !r.mid_run_changed)
+        .filter_map(|r| r.calibration.as_ref())
+    {
+        let count = s.sensor_angle_sample_count;
+        east += s.sensor_angle_east_median_deg * count as f32;
+        west += s.sensor_angle_west_median_deg * count as f32;
+        n += count;
+        if s.empirical_cm_per_360 > 0.0 && s.empirical_pitch_cm_per_360 > 0.0 {
+            horizontal += s.empirical_cm_per_360;
+            vertical += s.empirical_pitch_cm_per_360;
+            paired += 1;
+        }
+    }
+    crate::gui::widgets::show_card(ui, |ui| {
+        ui.strong(tr(
+            lang,
+            "握姿偏角与横纵灵敏度",
+            "Grip angle and X/Y sensitivity",
+        ));
+        if n > 0 {
+            east /= n as f32;
+            west /= n as f32;
+            let bias = (east + west) * 0.5;
+            let w = ui.available_width().min(250.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 66.0), egui::Sense::hover());
+            let mid = rect.center();
+            for x in (2..w as i32 - 4).step_by(8) {
+                let p = egui::pos2(rect.left() + x as f32, mid.y);
+                ui.painter().line_segment(
+                    [p, p + Vec2::new(4.0, 0.0)],
+                    Stroke::new(1.0, palette::TEXT_MUTED),
+                );
+            }
+            for (angle, sign, color) in
+                [(east, 1.0, palette::accent()), (west, -1.0, palette::AMBER)]
+            {
+                let rad = angle.to_radians();
+                ui.painter().arrow(
+                    mid,
+                    Vec2::new(rad.cos(), -rad.sin()) * sign * (w * 0.45).min(56.0),
+                    Stroke::new(2.5, color),
+                );
+            }
+            ui.label(format!(
+                "{} {east:+.1}° · {} {west:+.1}° · n={n}",
+                tr(lang, "右拉", "East"),
+                tr(lang, "左拉", "West")
+            ));
+            if east * west < 0.0 && (east - west).abs() >= 3.0 {
+                ui.label(tr(lang,"左右横拉呈镜像弧线。先试着用手臂平移，保留当前驱动角度。","Your sweeps arc in opposite directions. Try moving from the arm and keep the current driver rotation."));
+            } else if (east - west).abs() >= 3.0
+                || (east * west <= 0.0 && east.abs().max(west.abs()) >= 1.8)
+            {
+                ui.label(tr(
+                    lang,
+                    "左右偏角差异较大，再练几组双向横拉后复查。",
+                    "The two directions disagree. Collect more sweeps in both directions.",
+                ));
+            } else if east * west > 0.0 && bias.abs() >= 1.8 {
+                ui.label(format!(
+                    "{} {bias:+.1}° · {} {:+.1}°",
+                    tr(
+                        lang,
+                        "横拉偏角（逆时针为正）",
+                        "Sweep bias (positive counterclockwise)"
+                    ),
+                    tr(lang, "可试驱动旋转补偿", "Driver rotation to try"),
+                    -bias
+                ));
+            } else {
+                ui.label(tr(
+                    lang,
+                    "横拉初段接近水平。",
+                    "The opening movement is close to horizontal.",
+                ));
+            }
+        } else {
+            ui.label(tr(
+                lang,
+                "需要同局向左、向右各至少 3 次有效横拉。",
+                "Record at least three valid sweeps in each direction in one run.",
+            ));
+        }
+        if paired > 0 {
+            ui.label(format!(
+                "X {:.1} · Y {:.1} cm/360° · X/Y {:.2}",
+                horizontal / paired as f32,
+                vertical / paired as f32,
+                horizontal / vertical
+            ));
+        } else {
+            ui.small(tr(
+                lang,
+                "横纵轴尚无成对的实测样本。",
+                "No paired X/Y measurements yet.",
+            ));
+        }
+    });
+}
+
 fn render_silent_diagnosis_card(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -3074,6 +3187,7 @@ mod tests {
 
     fn mk_cached_run(over: f64, under: f64, tremor: f64, gain: f64, tracking: bool) -> CachedSensRun {
         CachedSensRun {
+            calibration: None,
             epoch_ms: 1_795_900_000_000,
             scenario_name: "TestScenario".to_string(),
             cm_per_360: Some(66.40),

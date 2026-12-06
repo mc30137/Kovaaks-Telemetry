@@ -38,6 +38,7 @@ enum HeatmapVisualStyle {
     AimlabsSphere,
     /// 旧版：经典双层靶环 + 8 扇区脱靶玫瑰环 + 散点 / 离散网格
     ClassicTarget,
+    FovScreenZones,
 }
 
 // ============================================================================
@@ -45,6 +46,7 @@ enum HeatmapVisualStyle {
 // ============================================================================
 
 pub(crate) struct HeatmapTab {
+    fov_metric: usize,
     visual_style: HeatmapVisualStyle,
     aimlabs_show_centroid: bool,
     aimlabs_show_sigma: bool,
@@ -62,6 +64,7 @@ pub(crate) struct HeatmapTab {
 impl Default for HeatmapTab {
     fn default() -> Self {
         Self {
+            fov_metric: 0,
             visual_style: HeatmapVisualStyle::AimlabsSphere,
             aimlabs_show_centroid: false,
             aimlabs_show_sigma: false,
@@ -163,7 +166,24 @@ impl TelemetryTab for HeatmapTab {
         let density_mode = has_grid
             && (!has_shots || is_continuous_beam_tracking(report) || self.prefer_density_overlay);
 
+        let fov = self.visual_style == HeatmapVisualStyle::FovScreenZones;
+        let headline = if fov {
+            crate::gui::review_charts::fov_verdict(
+                report.accuracy_heatmap.fov_zone_grid.as_ref(),
+                lang,
+            )
+        } else {
+            build_spatial_diagnosis_text(report, lang)
+        };
+        crate::gui::widgets::render_tab_verdict_strip(
+            ui,
+            palette::accent(),
+            tr(lang, "空间分布", "Spatial pattern"),
+            &headline,
+            None,
+        );
         let left_card_title = match self.visual_style {
+            HeatmapVisualStyle::FovScreenZones => tr(lang, "屏幕视野分区", "Screen FOV zones"),
             HeatmapVisualStyle::AimlabsSphere => tr(lang, "精准度热力图", "Accuracy Heatmap"),
             HeatmapVisualStyle::ClassicTarget => {
                 if density_mode {
@@ -230,6 +250,10 @@ impl TelemetryTab for HeatmapTab {
                                     HeatmapVisualStyle::ClassicTarget,
                                     tr(lang, "经典靶面 (旧版)", "Classic Target (Legacy)"),
                                 ),
+                                (
+                                    HeatmapVisualStyle::FovScreenZones,
+                                    tr(lang, "屏幕视野分区 (FOV)", "Screen FOV zones"),
+                                ),
                             ],
                         );
                         if has_grid && has_shots && !is_continuous_beam_tracking(report) {
@@ -244,6 +268,12 @@ impl TelemetryTab for HeatmapTab {
                     ui.add_space(6.0);
 
                     match self.visual_style {
+                        HeatmapVisualStyle::FovScreenZones => crate::gui::review_charts::fov_grid(
+                            ui,
+                            report.accuracy_heatmap.fov_zone_grid.as_ref(),
+                            &mut self.fov_metric,
+                            lang,
+                        ),
                         HeatmapVisualStyle::AimlabsSphere => {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
@@ -486,6 +516,10 @@ impl TelemetryTab for HeatmapTab {
             );
         };
 
+        if fov {
+            render_left(ui);
+            return;
+        }
         let render_right = |ui: &mut egui::Ui| {
             // 右侧：五层径向环分布 + 四象限热区矩阵 + 质心偏移诊断卡
             ui.vertical(|ui| {
@@ -1545,7 +1579,6 @@ fn draw_centroid_diagnosis(ui: &mut egui::Ui, report: &AiCoachSessionReport, lan
         });
 
     ui.add_space(6.0);
-    let diag_text = build_spatial_diagnosis_text(report, lang);
     egui::Frame::none()
         .fill(palette::BG_CANVAS)
         .stroke(Stroke::NONE)
@@ -1553,15 +1586,6 @@ fn draw_centroid_diagnosis(ui: &mut egui::Ui, report: &AiCoachSessionReport, lan
         .inner_margin(Margin::symmetric(10.0, 7.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(format!(
-                    "{}: {}",
-                    tr(lang, "诊断", "Diagnosis"),
-                    diag_text
-                ))
-                .size(11.5)
-                .color(palette::TEXT_PRIMARY),
-            );
             ui.label(
                 RichText::new(format!(
                     "{}: {}",

@@ -118,6 +118,27 @@ impl IntegrityCheck {
 /// 对局使用的纯客观物理灵敏度元数据（不含任何主观评分或推荐建议）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SensitivityMeta {
+    /// 双向中位数一致时的水平旋转偏角，单位为度，逆时针为正。
+    #[serde(default)]
+    pub empirical_sensor_angle_deg: f32,
+    /// 近水平右拉的启动偏角中位数（度）。
+    #[serde(default)]
+    pub sensor_angle_east_median_deg: f32,
+    /// 近水平左拉的启动偏角中位数（度）。
+    #[serde(default)]
+    pub sensor_angle_west_median_deg: f32,
+    /// 通过双向样本门槛的近水平拉枪总数。
+    #[serde(default)]
+    pub sensor_angle_sample_count: u32,
+    /// 左右横拉偏角异号且相差至少三度。
+    #[serde(default)]
+    pub wrist_arc_suspected: bool,
+    /// 垂直轴实测厘米／整圈；零表示缺少样本。
+    #[serde(default)]
+    pub empirical_pitch_cm_per_360: f32,
+    /// 垂直轴角度与原始鼠标增量回归的决定系数。
+    #[serde(default)]
+    pub empirical_pitch_r2: f32,
     pub dpi: u32,
     pub horizontal_sens: f32,
     pub sens_scale: String,
@@ -236,8 +257,55 @@ pub struct TrackingHeatmapGrid {
     pub cells: Vec<u32>,
 }
 
+/// 单格记录有效开火数、命中数及以毫秒为单位的反应时间。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FovZoneCell {
+    #[serde(default)]
+    pub shots: u32,
+    #[serde(default)]
+    pub hits: u32,
+    #[serde(default)]
+    pub acc_pct: f32,
+    #[serde(default)]
+    pub avg_ttfm_ms: f32,
+    #[serde(default)]
+    pub avg_ttfs_ms: f32,
+}
+
+/// 视野从上至下、从左至右共十五格。旧记录按八方向估算时标记 estimated。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FovZoneHeatmapGrid {
+    #[serde(default)]
+    pub cells: Vec<FovZoneCell>,
+    #[serde(default)]
+    pub center_ttfm_ms: f32,
+    #[serde(default)]
+    pub peripheral_ttfm_ms: f32,
+    #[serde(default)]
+    pub estimated: bool,
+}
+
+/// 有同一靶标几何证据的空枪分类。占比单位为百分比，提前量与滞后量单位为毫秒。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MissTimingBreakdown {
+    #[serde(default)]
+    pub total_misses_analyzed: u32,
+    #[serde(default)]
+    pub early_click_pct: f32,
+    #[serde(default)]
+    pub late_click_pct: f32,
+    #[serde(default)]
+    pub trajectory_miss_pct: f32,
+    #[serde(default)]
+    pub avg_early_lead_ms: f32,
+    #[serde(default)]
+    pub avg_late_lag_ms: f32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AccuracyHeatmap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fov_zone_grid: Option<FovZoneHeatmapGrid>,
     pub coordinate_system: String,
     pub hit_centroid: UvPoint,
     pub miss_centroid: UvPoint,
@@ -265,6 +333,8 @@ pub struct InitialLandingClassificationPct {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FlickKinetics {
+    #[serde(default)]
+    pub miss_timing_breakdown: MissTimingBreakdown,
     pub total_flicks_analyzed: u32,
     pub avg_flick_angle_deg: f32,
     pub avg_peak_angular_velocity_deg_s: f32,
@@ -327,6 +397,39 @@ pub struct TrackingDirectional8Way {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrackingAnalysis {
+    /// 全部观测时长中，准星位于半径 0.65 以内的百分比。
+    #[serde(default)]
+    pub core_tracking_pct: f32,
+    /// 全部观测时长中，准星位于半径 (0.65, 1] 的百分比。
+    #[serde(default)]
+    pub edge_tracking_pct: f32,
+    /// 可测脱靶事件中，同向速度增益大于 1.05 的百分比。
+    #[serde(default)]
+    pub leading_exit_pct: f32,
+    /// 可测脱靶事件中，同向速度增益不超过 1.05 的百分比。
+    #[serde(default)]
+    pub lagging_exit_pct: f32,
+    /// 滑出至第一次稳定回靶的平均毫秒数（连续三帧确认）。
+    #[serde(default)]
+    pub avg_reacquisition_ms: f32,
+    /// 已配对水平折返中，准星在目标变向前 60 至后 75 毫秒内变向的百分比。
+    #[serde(default)]
+    pub anticipation_reversal_pct: f32,
+    /// 在靶率的实际观测分母（毫秒）；旧报告缺省为零。
+    #[serde(default)]
+    pub observed_ms: f32,
+    /// 有目标运动方向可供判断的脱靶次数。
+    #[serde(default)]
+    pub exit_count: u32,
+    /// 重捕延迟在 8 至 2500 毫秒内的稳定回靶次数。
+    #[serde(default)]
+    pub reacquisition_count: u32,
+    /// 成功配对的全部水平折返次数。
+    #[serde(default)]
+    pub reversal_count: u32,
+    /// 已配对水平折返中，延迟至少 75 毫秒的次数。
+    #[serde(default)]
+    pub reactive_count: u32,
     pub applicable: bool,
     pub velocity_gain_mean: f32,
     pub velocity_gain_p25_p75: Option<[f32; 2]>,
@@ -410,6 +513,11 @@ pub struct FatigueSegment {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ShotEventRecord {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub miss_timing_kind: String,
+    /// 开火帧的标量角速度（度／秒）。
+    #[serde(default)]
+    pub shot_angular_speed_deg_s: f32,
     pub shot_id: u32,
     pub t_ms: f64,
     pub is_hit: bool,
@@ -480,6 +588,9 @@ pub mod replay_collider_kind {
 ///    静止场景（KovaaK's 绝大多数场景玩家不位移）几乎零成本。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionReplayData {
+    /// 截短回放相对主报告时间轴裁掉的前缀毫秒数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_start_ms: Option<u32>,
     /// 固定为 [`REPLAY_SCHEMA_VERSION`]
     pub replay_version: String,
     pub scenario_name: String,
@@ -514,6 +625,7 @@ pub struct SessionReplayData {
 impl Default for SessionReplayData {
     fn default() -> Self {
         Self {
+            source_start_ms: None,
             replay_version: REPLAY_SCHEMA_VERSION.to_string(),
             scenario_name: String::new(),
             session_start_utc_ms: 0,

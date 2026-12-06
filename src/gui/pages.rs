@@ -46,6 +46,7 @@ pub(crate) struct PageNavActions {
     pub go_rating: bool,
     pub go_settings: bool,
     pub open_ai_coach_modal: bool,
+    pub jump_to_replay_shot: Option<u32>,
     pub jump_to_shot: Option<(u32, FocusYAxisHint)>,
     /// 概览页训练日历的「每日目标局数」被用户改动，需要主应用落盘持久化
     pub daily_goal_changed: bool,
@@ -215,7 +216,7 @@ pub(crate) fn filter_rating_sessions<'a>(
         .collect()
 }
 
-fn score_accent(score: u8) -> Color32 {
+pub(crate) fn score_accent(score: u8) -> Color32 {
     if score >= 86 {
         palette::GREEN
     } else if score >= 74 {
@@ -2497,6 +2498,7 @@ pub(crate) fn render_rating_page(
     fallback_sens: Option<&SensitivityMeta>,
     grip_key: &str,
     data_save_dir: &Path,
+    replay: Option<&crate::gui::replay_math::ReplaySequence>,
     rating_state: &mut RatingUiState,
     html_feedback: &mut Option<(bool, String, Option<PathBuf>)>,
 ) -> PageNavActions {
@@ -3096,6 +3098,11 @@ pub(crate) fn render_rating_page(
                     }
                     ui.add_space(12.0);
 
+                    render_section_card(ui, tr(lang,"教练结论与下局目标","Coach takeaways and next goal"), |ui| {
+                        render_takeaways_body(ui, ins, lang, &mut actions, replay.zip(current_report).filter(|_| rating_state.scope == RatingTimeScope::SingleSession));
+                    });
+                    ui.add_space(12.0);
+
                     // 区块 2：六维分项能力得分卡（宽屏 3×2，窄屏 2×3）
                     render_section_card(
                         ui,
@@ -3163,27 +3170,7 @@ pub(crate) fn render_rating_page(
                     draw_hand_tension_card(ui, &ins.tension, lang);
                     ui.add_space(12.0);
 
-                    // 区块 4：教练诊断建议（含问题发号跳转回放） + 灵敏度 ±8% 适配区间
-                    let draw_takeaways = |ui: &mut egui::Ui, acts: &mut PageNavActions| {
-                        render_section_card(
-                            ui,
-                            tr(lang, "即时诊断与问题发数跳转", "Takeaways & Problem Shot Replay"),
-                            |ui| {
-                                render_takeaways_body(ui, ins, lang, acts);
-                            },
-                        );
-                    };
-
-                    if ui.available_width() >= 840.0 {
-                        ui.columns(2, |cols| {
-                            draw_takeaways(&mut cols[0], &mut actions);
-                            render_sensitivity_comfort_card(&mut cols[1], ins, lang, &mut actions);
-                        });
-                    } else {
-                        draw_takeaways(ui, &mut actions);
-                        ui.add_space(10.0);
-                        render_sensitivity_comfort_card(ui, ins, lang, &mut actions);
-                    }
+                    render_sensitivity_comfort_card(ui, ins, lang, &mut actions);
                 });
         });
 
@@ -3195,30 +3182,26 @@ fn render_takeaways_body(
     ins: &LocalSessionInsights,
     lang: UiLang,
     actions: &mut PageNavActions,
+    replay: Option<(
+        &crate::gui::replay_math::ReplaySequence,
+        &AiCoachSessionReport,
+    )>,
 ) {
-    for hi in &ins.highlights {
-        egui::Frame::none()
-            .fill(palette::BG_CANVAS)
-            .stroke(Stroke::new(1.0, palette::GREEN))
-            .rounding(Rounding::same(8.0))
-            .inner_margin(Margin::symmetric(10.0, 8.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(format!("◆ {}  [{}]", hi.title, hi.badge))
-                        .size(12.5)
-                        .bold()
-                        .color(palette::GREEN),
-                );
-                ui.label(
-                    RichText::new(&hi.detail)
-                        .size(11.5)
-                        .color(palette::TEXT_SECONDARY),
-                );
-            });
-        ui.add_space(6.0);
-    }
-
+    egui::Frame::none()
+        .fill(palette::BG_CARD_ALT)
+        .stroke(Stroke::new(1.0, palette::accent()))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(&ins.next_session_goal)
+                    .size(12.0)
+                    .bold()
+                    .color(palette::accent()),
+            );
+        });
+    ui.add_space(6.0);
     for iss in &ins.issues {
         egui::Frame::none()
             .fill(palette::BG_CANVAS)
@@ -3242,17 +3225,24 @@ fn render_takeaways_body(
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "跳转「历史 → 逐发时序」查看:",
-                                "Inspect in History Timeline:",
-                            ))
-                            .size(11.0)
-                            .color(palette::TEXT_MUTED),
+                            RichText::new(tr(lang, "查看问题发", "Inspect shots"))
+                                .size(11.0)
+                                .color(palette::TEXT_MUTED),
                         );
                         for &shot_id in &iss.example_shots {
-                            if ui.small_button(format!("#{}", shot_id)).clicked() {
-                                actions.jump_to_shot = Some((shot_id, iss.focus_axis));
+                            let replay_available = replay
+                                .is_some_and(|(seq, r)| seq.shot_time_ms(shot_id, r).is_some());
+                            let label = if replay_available {
+                                tr(lang, "慢放", "Slow motion")
+                            } else {
+                                tr(lang, "逐发时序", "Timeline")
+                            };
+                            if ui.small_button(format!("{label} #{shot_id}")).clicked() {
+                                if replay_available {
+                                    actions.jump_to_replay_shot = Some(shot_id);
+                                } else {
+                                    actions.jump_to_shot = Some((shot_id, iss.focus_axis));
+                                }
                             }
                         }
                     });
@@ -3261,20 +3251,28 @@ fn render_takeaways_body(
         ui.add_space(6.0);
     }
 
-    egui::Frame::none()
-        .fill(palette::BG_CARD_ALT)
-        .stroke(Stroke::new(1.0, palette::accent()))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(&ins.next_session_goal)
-                    .size(12.0)
-                    .bold()
-                    .color(palette::accent()),
-            );
-        });
+    for hi in &ins.highlights {
+        egui::Frame::none()
+            .fill(palette::BG_CANVAS)
+            .stroke(Stroke::new(1.0, palette::GREEN))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!("◆ {}  [{}]", hi.title, hi.badge))
+                        .size(12.5)
+                        .bold()
+                        .color(palette::GREEN),
+                );
+                ui.label(
+                    RichText::new(&hi.detail)
+                        .size(11.5)
+                        .color(palette::TEXT_SECONDARY),
+                );
+            });
+        ui.add_space(6.0);
+    }
 }
 
 fn render_sensitivity_comfort_card(

@@ -362,6 +362,21 @@ impl ReplayTab {
         self.playhead_ms = self.playhead_ms.clamp(0.0, dur_ms.max(0.0));
     }
 
+    /// 定位到开火前 600 毫秒，按四分之一速度开始播放。
+    pub(crate) fn jump_to_shot_slowmo(
+        &mut self,
+        id: u32,
+        report: &AiCoachSessionReport,
+        replay: &ReplaySequence,
+    ) {
+        if let Some(t) = replay.shot_time_ms(id, report) {
+            self.trace2d_selected_kill = None;
+            self.playhead_ms = (t - 600.0).max(0.0);
+            self.speed_idx = 0;
+            self.playing = true;
+        }
+    }
+
     fn toggle_play(&mut self, dur_ms: f32) {
         if self.playing {
             self.playing = false;
@@ -544,6 +559,9 @@ impl TelemetryTab for ReplayTab {
         let step_ms = seq.base_interval_ms.max(1) as f32;
 
         self.sync_session(effective_dur_ms, ctx_state.current_session_path);
+        if let Some(id) = ctx_state.requested_replay_shot.take() {
+            self.jump_to_shot_slowmo(id, report, seq);
+        }
         self.handle_keyboard_shortcuts(ui, step_ms, effective_dur_ms);
         let selected_kill_seg = if self.mode == ReplayViewMode::Trace2D {
             self.trace2d_selected_kill
@@ -624,6 +642,11 @@ impl TelemetryTab for ReplayTab {
                         self.toggle_play(effective_dur_ms);
                     }
 
+                    for (time,speed,label) in [(seq.performance.peak,2,tr(lang,"最佳 5s","Best 5s")),(seq.performance.low,1,tr(lang,"最差 5s","Worst 5s"))] {
+                        if let Some(t)=time {
+                            if pill(ui,false,label).clicked() {self.trace2d_selected_kill=None;self.playhead_ms=t;self.speed_idx=speed;self.playing=true;}
+                        }
+                    }
                     for (i, s) in SPEED_STEPS.iter().enumerate() {
                         let text = if (*s - s.round()).abs() < 0.05 {
                             format!("{s:.1}×")
@@ -3416,6 +3439,34 @@ impl ReplayTab {
             Color32::from_rgba_unmultiplied(20, 96, 92, 155),
         );
 
+        for pair in seq.performance.samples.windows(2) {
+            if pair[1].0 - pair[0].0 > 501.0 {
+                continue;
+            }
+            let point = |(t, v): (f32, f32)| {
+                Pos2::new(
+                    track.left() + t / dur_ms * track.width(),
+                    track.bottom() - v * track.height(),
+                )
+            };
+            let a = point(pair[0]);
+            let b = point(pair[1]);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(a.x, track.bottom()),
+                    a,
+                    b,
+                    Pos2::new(b.x, track.bottom()),
+                ],
+                palette::tint(palette::accent(), 46),
+                Stroke::NONE,
+            ));
+            painter.line_segment(
+                [a, b],
+                Stroke::new(1.2, palette::tint(palette::accent(), 140)),
+            );
+        }
+
         // 2. CS2 Demo 风格底部时间刻度尺（自适应主/副秒级刻度与时间戳标签）
         let dur_sec = (dur_ms / 1000.0).ceil() as u32;
         let (major_step_s, minor_step_s) = if dur_sec <= 25 {
@@ -3842,6 +3893,7 @@ mod tests {
 
     fn sample_replay(frames: Vec<ReplayFrameTuple>) -> SessionReplayData {
         SessionReplayData {
+            source_start_ms: None,
             replay_version: crate::types::REPLAY_SCHEMA_VERSION.to_string(),
             scenario_name: "UnitTest".to_string(),
             session_start_utc_ms: 0,
@@ -3917,6 +3969,64 @@ mod tests {
         tab.playhead_ms = 12.0;
         tab.jump_to_event(&seq, KIND_MISS, true, MISS_LEAD_MS, true);
         assert_eq!(tab.playhead_ms, 12.0);
+    }
+
+    #[test]
+    fn retained_window_slow_motion_uses_the_report_shot_id() {
+        let mut seq = ReplaySequence::build(&sample_replay(triple_frames()));
+        seq.duration_ms = 10000;
+        seq.is_truncated_window = true;
+        seq.source_start_ms = Some(20000);
+        let mut report = AiCoachSessionReport::default();
+        for (id, t) in [(3, 12000.0), (14, 22000.0)] {
+            report.shot_events.push(crate::types::ShotEventRecord {
+                shot_id: id,
+                t_ms: t,
+                ..Default::default()
+            });
+        }
+        assert_eq!(seq.shot_time_ms(3, &report), None);
+        let mut tab = ReplayTab::new();
+        tab.jump_to_shot_slowmo(14, &report, &seq);
+        assert_eq!(tab.playhead_ms, 1400.0);
+        assert_eq!(tab.speed_idx, 0);
+        assert!(tab.playing);
+    }
+
+    #[test]
+    fn rolling_windows_separate_click_performance_and_target_dwell() {
+        use crate::gui::replay_math::ReplayPerformance;
+        let mut seq = ReplaySequence::build(&sample_replay(triple_frames()));
+        seq.duration_ms = 10000;
+        let mut f = seq.frames[0].clone();
+        f.yaw_deg = 0.0;
+        f.pitch_deg = 0.0;
+        seq.frames = (0..=20)
+            .map(|i| {
+                let mut f = f.clone();
+                f.t_ms = i as f32 * 500.0;
+                if i >= 10 {
+                    f.yaw_deg = 90.0;
+                }
+                f
+            })
+            .collect();
+        seq.events = (0..20)
+            .map(|i| {
+                let mut e = seq.events[0].clone();
+                e.t_offset_ms = i * 500;
+                e.event_kind = if i < 10 { KIND_HIT } else { KIND_MISS };
+                e
+            })
+            .collect();
+        for beam in [false, true] {
+            let curve = ReplayPerformance::build(&seq, beam);
+            assert_eq!(curve.samples.len(), 11);
+            assert_eq!(curve.peak, Some(0.0));
+            assert_eq!(curve.low, Some(5000.0));
+            assert_eq!(curve.samples.first().unwrap().1, 1.0);
+            assert_eq!(curve.samples.last().unwrap().1, 0.0);
+        }
     }
 
     #[test]
@@ -4013,6 +4123,7 @@ mod tests {
             tab.pip_visible = pip_vis;
             tab.playhead_ms = 6.0;
             let mut ctx_state = TabSharedContext {
+                requested_replay_shot: &mut None,
                 selected_shot_id: &mut shot,
                 requested_tab: &mut req_tab,
                 requested_session_path: &mut req_session,
@@ -4081,6 +4192,7 @@ mod tests {
             // 超过当前局 (16ms) 但仍在对比局 (32ms) 内：不得被截断到 16ms
             tab.playhead_ms = 24.0;
             let mut ctx_state = TabSharedContext {
+                requested_replay_shot: &mut None,
                 selected_shot_id: &mut shot,
                 requested_tab: &mut req_tab,
                 requested_session_path: &mut req_session,

@@ -177,6 +177,7 @@ impl Default for AppSharedState {
 /// 字段仅对 `gui` 内部可见，外部 crate 无法构造，不影响公开 API 稳定性。
 pub struct TabSharedContext<'a> {
     pub(crate) selected_shot_id: &'a mut Option<u32>,
+    pub(crate) requested_replay_shot: &'a mut Option<u32>,
     pub(crate) requested_tab: &'a mut Option<ActiveTabId>,
     pub(crate) requested_session_path: &'a mut Option<PathBuf>,
     pub(crate) current_session_path: Option<&'a Path>,
@@ -273,6 +274,12 @@ pub struct KovaaksCoachApp {
     active_page: PrimaryNavPage,
     show_ai_coach_modal: bool,
     html_export_feedback: Option<(bool, String, Option<PathBuf>)>,
+    history_verdict: Option<(
+        UiLang,
+        String,
+        crate::gui::local_insights::LocalSessionInsights,
+    )>,
+    pending_replay_shot: Option<u32>,
     pending_shot_jump: Option<(u32, FocusYAxisHint)>,
     overview_state: OverviewUiState,
     rating_state: RatingUiState,
@@ -462,7 +469,7 @@ pub(crate) fn load_replay_sidecar(
                     data.duration_ms
                 );
             }
-            let seq = ReplaySequence::build(&data);
+            let mut seq = ReplaySequence::build(&data);
             if !seq.is_playable() {
                 return (
                     None,
@@ -476,6 +483,10 @@ pub(crate) fn load_replay_sidecar(
                     ),
                 );
             }
+            seq.performance = crate::gui::replay_math::ReplayPerformance::build(
+                &seq,
+                crate::gui::data::is_beam_tick_session(report),
+            );
             (Some(seq), None)
         }
         Err(err) => (
@@ -657,6 +668,8 @@ impl KovaaksCoachApp {
             active_page: PrimaryNavPage::History,
             show_ai_coach_modal: false,
             html_export_feedback: None,
+            history_verdict: None,
+            pending_replay_shot: None,
             pending_shot_jump: None,
             overview_state: OverviewUiState {
                 daily_goal: initial_daily_goal,
@@ -1317,6 +1330,8 @@ impl KovaaksCoachApp {
             .as_ref()
             .map(|r| normalize_scenario_key(&r.session_meta.scenario_name))
             .unwrap_or_default();
+        self.history_verdict = None;
+        self.pending_replay_shot = None;
         self.selected_session_path = Some(path.to_path_buf());
         self.selected_shot_id = None;
         self.aggregated_cache_key = None;
@@ -1347,6 +1362,7 @@ impl KovaaksCoachApp {
                     if new_scen_key != prev_scen_key {
                         self.clear_compare_session();
                     }
+                    crate::gui::data::restore_fov_grid(&mut report);
                     self.current_report = Some(report);
                     self.load_error = None;
                     // 任务包 G：按主报告的 `replay_file` 相对路径读取同目录回放侧车
@@ -1557,6 +1573,7 @@ impl KovaaksCoachApp {
             &self.custom_date_end,
         );
         let mut backfilled: Vec<(PathBuf, f32)> = Vec::new();
+        self.history_verdict = None;
         self.aggregated_view = if matched.is_empty() {
             None
         } else {
@@ -1812,6 +1829,7 @@ impl eframe::App for KovaaksCoachApp {
                     self.cached_sensitivity_meta.as_ref(),
                     &self.grip_style_input,
                     &self.data_save_dir,
+                    self.current_replay.as_ref(),
                     &mut self.rating_state,
                     &mut self.html_export_feedback,
                 );
@@ -2062,6 +2080,50 @@ impl eframe::App for KovaaksCoachApp {
                             None
                         };
 
+                        if !report.session_meta.integrity_check.incomplete_frames() {
+                            let key = format!(
+                                "{:?}|{:?}|{}",
+                                self.time_scope, self.aggregated_cache_key, self.grip_style_input
+                            );
+                            if !self
+                                .history_verdict
+                                .as_ref()
+                                .is_some_and(|(l, k, _)| *l == lang && *k == key)
+                            {
+                                let insights =
+                                    crate::gui::local_insights::compute_local_session_insights(
+                                        report,
+                                        self.cached_sensitivity_meta.as_ref(),
+                                        &self.grip_style_input,
+                                        lang,
+                                    );
+                                self.history_verdict = Some((lang, key, insights));
+                            }
+                            if let Some((_, _, ins)) = &self.history_verdict {
+                                let a = render_history_top_verdict_banner(
+                                    ui,
+                                    ins,
+                                    lang,
+                                    active_agg.is_none(),
+                                    cur_replay_for_kpi,
+                                    report,
+                                    self.ui_mode.is_simple(),
+                                );
+                                if a.go_rating {
+                                    self.active_page = PrimaryNavPage::Rating;
+                                    if active_agg.is_none() {
+                                        self.rating_state.scope =
+                                            crate::gui::pages::RatingTimeScope::SingleSession;
+                                    }
+                                }
+                                if let Some(id) = a.jump_to_replay_shot {
+                                    self.pending_replay_shot = Some(id);
+                                }
+                                if let Some(jump) = a.jump_to_shot {
+                                    self.pending_shot_jump = Some(jump);
+                                }
+                            }
+                        }
                         // 顶部核心数据：简洁模式三张大卡；专业模式保留全局 KPI 横幅。
                         if self.ui_mode.is_simple() {
                             render_simple_core_kpi(ui, report, cur_replay_for_kpi, lang);
@@ -2198,6 +2260,7 @@ impl eframe::App for KovaaksCoachApp {
                         // 标签页主体
                         let mut ctx_state = TabSharedContext {
                             selected_shot_id: &mut self.selected_shot_id,
+                            requested_replay_shot: &mut self.pending_replay_shot,
                             requested_tab: &mut requested_tab,
                             requested_session_path: &mut requested_session,
                             current_session_path: self.selected_session_path.as_deref(),
@@ -2255,6 +2318,13 @@ impl eframe::App for KovaaksCoachApp {
         if let Some(path) = requested_session {
             self.load_session(&path);
         }
+        if self.pending_replay_shot.is_some() {
+            self.active_page = PrimaryNavPage::History;
+            self.active_tab = ActiveTabId::Replay;
+            self.time_scope = ScenarioTimeScope::CurrentRun;
+            self.tab_replay.compare_sync_enabled = false;
+            ctx.request_repaint();
+        }
         if let Some((shot_id, axis_hint)) = self.pending_shot_jump.take() {
             let active_rep = self
                 .aggregated_view
@@ -2263,6 +2333,7 @@ impl eframe::App for KovaaksCoachApp {
                 .map(|v| &v.report)
                 .or(self.current_report.as_ref());
             if let Some(rep) = active_rep {
+                self.ui_mode = AppUiMode::Professional;
                 self.active_tab = ActiveTabId::TimelineInspector;
                 self.selected_shot_id = Some(shot_id);
                 self.tab_timeline.focus_shot(shot_id, axis_hint, rep);
@@ -2382,7 +2453,11 @@ impl KovaaksCoachApp {
             self.coach_export_modal.reload_state(&self.data_save_dir);
             self.show_ai_coach_modal = true;
         }
+        if let Some(id) = actions.jump_to_replay_shot {
+            self.pending_replay_shot = Some(id);
+        }
         if let Some((shot_id, axis_hint)) = actions.jump_to_shot {
+            self.time_scope = ScenarioTimeScope::CurrentRun;
             self.active_page = PrimaryNavPage::History;
             self.pending_shot_jump = Some((shot_id, axis_hint));
         }
@@ -6473,6 +6548,68 @@ fn kpi_ribbon_row_splits(card_count: usize, available_width: f32) -> &'static [u
     }
 }
 
+fn render_history_top_verdict_banner(
+    ui: &mut egui::Ui,
+    ins: &crate::gui::local_insights::LocalSessionInsights,
+    lang: UiLang,
+    single: bool,
+    replay: Option<&ReplaySequence>,
+    report: &AiCoachSessionReport,
+    simple: bool,
+) -> PageNavActions {
+    let mut actions = PageNavActions::default();
+    let color = crate::gui::pages::score_accent(ins.overall_score);
+    crate::gui::widgets::show_tinted_notice(ui, color, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                color,
+                format!(
+                    "{} {} · {}/100",
+                    tr(lang, "总评", "Grade"),
+                    ins.overall_grade,
+                    ins.overall_score
+                ),
+            );
+            if let Some(issue) = ins.issues.first() {
+                ui.strong(&issue.title);
+                ui.label(&issue.detail);
+            } else if let Some(hi) = ins.highlights.first() {
+                ui.strong(&hi.title);
+            }
+        });
+        ui.label(&ins.next_session_goal);
+        ui.horizontal_wrapped(|ui| {
+            if let Some(issue) = ins.issues.first().filter(|_| single) {
+                for &id in issue.example_shots.iter().take(2) {
+                    let playable = replay.is_some_and(|s| s.shot_time_ms(id, report).is_some());
+                    let label = if playable {
+                        tr(lang, "▶ 慢放", "▶ Slow motion")
+                    } else if simple {
+                        tr(lang, "专业模式 · 查看问题发", "Pro timeline")
+                    } else {
+                        tr(lang, "查看问题发", "Inspect shot")
+                    };
+                    if ui.small_button(format!("{label} #{id}")).clicked() {
+                        if playable {
+                            actions.jump_to_replay_shot = Some(id);
+                        } else {
+                            actions.jump_to_shot = Some((id, issue.focus_axis));
+                        }
+                    }
+                }
+            }
+            if ui
+                .small_button(tr(lang, "六维详情 →", "Rating details →"))
+                .clicked()
+            {
+                actions.go_rating = true;
+            }
+        });
+    });
+    ui.add_space(6.0);
+    actions
+}
+
 fn render_global_kpi_ribbon(
     ui: &mut egui::Ui,
     report: &AiCoachSessionReport,
@@ -6704,7 +6841,11 @@ fn render_global_kpi_ribbon(
                     tr(lang, "不足", "Under"),
                     ilc.undershoot
                 ),
-                ont_color,
+                if ilc.overshoot > 30.0 {
+                    palette::AMBER
+                } else {
+                    ont_color
+                },
                 cmp_d4,
                 Some(crate::gui::glossary::texts::INITIAL_ACQUISITION),
             );
@@ -6728,7 +6869,11 @@ fn render_global_kpi_ribbon(
                     tr(lang, "停火迟滞", "Stop Delay"),
                     sw.avg_overkill_stop_delay_ms
                 ),
-                palette::VIOLET,
+                if sw.avg_overkill_stop_delay_ms > 60.0 {
+                    palette::AMBER
+                } else {
+                    palette::TEXT_SECONDARY
+                },
                 cmp_d5,
                 Some(crate::gui::glossary::texts::PATH_EFFICIENCY),
             );
@@ -6736,7 +6881,8 @@ fn render_global_kpi_ribbon(
             let click_misses = sm.click_disturbance.click_tension_induced_misses_count;
             let mech_color = if sm.high_freq_tremor_8_25hz_power_ratio > 0.18 || click_misses >= 5 {
                 palette::RED
-            } else if click_misses >= 2 {
+            } else if click_misses >= 2 || sm.click_disturbance.avg_pre_click_12ms_drift_norm > 0.15
+            {
                 palette::AMBER
             } else {
                 palette::TEAL
@@ -6958,6 +7104,11 @@ fn render_global_kpi_ribbon(
     let mut cards = vec![card1, card2, card3];
     cards.extend(mid_cards);
     cards.push(card7);
+    for (_, _, _, color, _, _) in &mut cards {
+        if *color != palette::RED && *color != palette::AMBER {
+            *color = palette::TEXT_SECONDARY;
+        }
+    }
 
     let has_compare_row = compare_report.is_some();
     let render_slice =
@@ -8160,6 +8311,7 @@ mod tests {
                 },
                 ..Default::default()
             }),
+            ..Default::default()
         };
 
         let mut t2_legacy = AiCoachSessionReport::default();
@@ -8189,6 +8341,7 @@ mod tests {
                 },
                 ..Default::default()
             }),
+            ..Default::default()
         };
         t2_legacy.shot_events.push(ShotEventRecord {
             shot_id: 1,

@@ -23,6 +23,7 @@ struct TrackedSample {
     player_vy_deg_s: f64,
     ang_err_deg: f64,
     on_target: bool,
+    local: bool,
 }
 
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
@@ -39,125 +40,137 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
-/// 在区间内寻找目标与玩家的主轴（水平优先）角速度过零点，计算变向反应延迟 (ms)
-fn compute_reversal_latencies_ms(samples: &[TrackedSample]) -> Vec<f64> {
-    if samples.len() < 10 {
-        return Vec::new();
-    }
-
-    // 选择能量更大的主轴（水平 vs 垂直）
-    let mut sum_x2 = 0.0_f64;
-    let mut sum_y2 = 0.0_f64;
+/// 提取超过噪声门限的同轴变向，零速停顿只产生一次过零。
+fn crossings(
+    samples: &[TrackedSample],
+    velocity: impl Fn(&TrackedSample) -> f64,
+    threshold: f64,
+) -> Vec<(f64, bool)> {
+    let mut out = Vec::new();
+    let mut previous: Option<(f64, f64)> = None;
     for s in samples {
-        sum_x2 += s.target_vx_deg_s * s.target_vx_deg_s;
-        sum_y2 += s.target_vy_deg_s * s.target_vy_deg_s;
+        let v = velocity(s);
+        if v.abs() <= threshold {
+            continue;
+        }
+        if let Some((last_t, last_v)) = previous {
+            if v.signum() != last_v.signum() {
+                let t = last_t + (s.t_ms - last_t) * last_v.abs() / (v - last_v).abs();
+                out.push((t, v > 0.0));
+            }
+        }
+        previous = Some((s.t_ms, v));
     }
-    let use_horizontal = sum_x2 >= sum_y2;
+    out
+}
 
-    let get_t_vel = |s: &TrackedSample| -> f64 {
-        if use_horizontal {
-            s.target_vx_deg_s
-        } else {
-            s.target_vy_deg_s
-        }
-    };
-    let get_p_vel = |s: &TrackedSample| -> f64 {
-        if use_horizontal {
-            s.player_vx_deg_s
-        } else {
-            s.player_vy_deg_s
-        }
-    };
-
-    // 1. 提取目标速度变向时刻 (t_rev_ms, sign_dir: +1 表示由负转正，-1 表示由正转负)
-    let mut target_reversals: Vec<(usize, f64, i8)> = Vec::new();
-    let mut last_rev_t = f64::NEG_INFINITY;
-
-    for i in 1..samples.len() {
-        if samples[i].actor_id != samples[i - 1].actor_id {
+/// 同一连续靶段中一对一匹配过零。提前 60ms 到滞后 75ms 的样本单列。
+fn compute_reversal_stats(samples: &[TrackedSample]) -> (u32, Vec<f64>) {
+    let targets = crossings(samples, |s| s.target_vx_deg_s, 2.0);
+    let players = crossings(samples, |s| s.player_vx_deg_s, 0.01);
+    let mut positive = players
+        .iter()
+        .filter(|(_, positive)| *positive)
+        .map(|(t, _)| *t)
+        .peekable();
+    let mut negative = players
+        .iter()
+        .filter(|(_, positive)| !*positive)
+        .map(|(t, _)| *t)
+        .peekable();
+    let mut last = f64::NEG_INFINITY;
+    let mut early = 0;
+    let mut reactive = Vec::new();
+    for (t, dir) in targets {
+        if t - last < 150.0 {
             continue;
         }
-        let v0 = get_t_vel(&samples[i - 1]);
-        let v1 = get_t_vel(&samples[i]);
-
-        let dir: i8 = if v0 > 0.0 && v1 <= 0.0 {
-            -1
-        } else if v0 < 0.0 && v1 >= 0.0 {
-            1
+        last = t;
+        fn take_match(
+            it: &mut std::iter::Peekable<impl Iterator<Item = f64>>,
+            t: f64,
+        ) -> Option<f64> {
+            while it.next_if(|p| *p < t - 60.0).is_some() {}
+            it.next_if(|p| *p <= t + 600.0).map(|p| p - t)
+        }
+        let delay = if dir {
+            take_match(&mut positive, t)
         } else {
-            0
+            take_match(&mut negative, t)
         };
-        if dir == 0 {
-            continue;
-        }
-
-        // 线性插值精确过零时刻
-        let denom = (v0 - v1).abs();
-        let frac = if denom > 1e-9 {
-            (v0.abs() / denom).clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-        let t_rev = samples[i - 1].t_ms + frac * (samples[i].t_ms - samples[i - 1].t_ms);
-
-        // 最小变向间隔防抖 150ms
-        if t_rev - last_rev_t < 150.0 {
-            continue;
-        }
-
-        // 确认变向前/后 200ms 窗口内目标具备足够角速度幅值（排除静止噪声）
-        let pre_start = i.saturating_sub(100);
-        let post_end = (i + 100).min(samples.len());
-        let pre_peak = samples[pre_start..i]
-            .iter()
-            .map(|s| get_t_vel(s).abs())
-            .fold(0.0_f64, f64::max);
-        let post_peak = samples[i..post_end]
-            .iter()
-            .map(|s| get_t_vel(s).abs())
-            .fold(0.0_f64, f64::max);
-
-        if pre_peak >= 2.0 && post_peak >= 2.0 {
-            target_reversals.push((i, t_rev, dir));
-            last_rev_t = t_rev;
+        if let Some(d) = delay {
+            if d < 75.0 {
+                early += 1;
+            } else {
+                reactive.push(d);
+            }
         }
     }
+    (early, reactive)
+}
 
-    // 2. 为每次目标变向向后匹配 20ms ~ 600ms 内的首个同向玩家角速度过零时刻
-    let mut latencies = Vec::new();
-    for (idx_start, t_rev_target, dir) in target_reversals {
-        let actor_id = samples[idx_start].actor_id;
-        for j in (idx_start + 1)..samples.len() {
-            if samples[j].actor_id != actor_id {
-                break;
-            }
-            if samples[j].t_ms - t_rev_target > 600.0 {
-                break;
-            }
-            let pv0 = get_p_vel(&samples[j - 1]);
-            let pv1 = get_p_vel(&samples[j]);
-
-            let matched = (dir < 0 && pv0 > 0.0 && pv1 <= 0.0)
-                || (dir > 0 && pv0 < 0.0 && pv1 >= 0.0);
-            if matched {
-                let denom = (pv0 - pv1).abs();
-                let frac = if denom > 1e-9 {
-                    (pv0.abs() / denom).clamp(0.0, 1.0)
-                } else {
-                    0.5
-                };
-                let t_rev_player =
-                    samples[j - 1].t_ms + frac * (samples[j].t_ms - samples[j - 1].t_ms);
-                let lat = t_rev_player - t_rev_target;
-                if (20.0..=600.0).contains(&lat) {
-                    latencies.push(lat);
+fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> TrackingAnalysis {
+    let mut out = TrackingAnalysis::default();
+    let mut i = 0;
+    while i < samples.len() {
+        let start = i;
+        i += 1;
+        while i < samples.len()
+            && samples[i].actor_id == samples[start].actor_id
+            && samples[i].t_ms - samples[i - 1].t_ms <= 5.0 * nominal_ms
+        {
+            i += 1;
+        }
+        let segment = &samples[start..i];
+        let (early, reactive) = compute_reversal_stats(segment);
+        out.reactive_count += reactive.len() as u32;
+        out.reversal_count += early + reactive.len() as u32;
+        out.reversal_reaction_latency_ms_avg += reactive.iter().sum::<f64>() as f32;
+        let mut exit = None;
+        let mut streak = 0;
+        let mut first_on = 0.0;
+        for pair in segment.windows(2) {
+            let (p, s) = (&pair[0], &pair[1]);
+            if !s.on_target {
+                if p.on_target {
+                    exit.get_or_insert(s.t_ms);
+                    let speed_sq = s.target_vx_deg_s.powi(2) + s.target_vy_deg_s.powi(2);
+                    let dot = s.player_vx_deg_s * s.target_vx_deg_s
+                        + s.player_vy_deg_s * s.target_vy_deg_s;
+                    if speed_sq > 1e-8 {
+                        out.exit_count += 1;
+                        if dot > 1.05 * speed_sq {
+                            out.leading_exit_pct += 1.0;
+                        }
+                    }
                 }
-                break;
+                streak = 0;
+            } else if let Some(t) = exit {
+                if streak == 0 {
+                    first_on = s.t_ms;
+                }
+                streak += 1;
+                if streak == 3 {
+                    let dt = first_on - t;
+                    // 回到靶面的第一帧为重捕终点，后两帧只用于确认。
+                    if (8.0..=2500.0).contains(&dt) {
+                        out.reacquisition_count += 1;
+                        out.avg_reacquisition_ms += dt as f32;
+                    }
+                    exit = None;
+                }
             }
         }
     }
-
-    latencies
+    out.anticipation_reversal_pct =
+        100.0 * (out.reversal_count - out.reactive_count) as f32 / out.reversal_count.max(1) as f32;
+    out.reversal_reaction_latency_ms_avg /= out.reactive_count.max(1) as f32;
+    out.leading_exit_pct *= 100.0 / out.exit_count.max(1) as f32;
+    if out.exit_count > 0 {
+        out.lagging_exit_pct = 100.0 - out.leading_exit_pct;
+    }
+    out.avg_reacquisition_ms /= out.reacquisition_count.max(1) as f32;
+    out
 }
 
 /// 跟靶分析（同时产出 2D 靶面停留密度网格）：速度增益、变向反应延迟、稳态 RMSE、在靶率与八方向各向异性
@@ -172,6 +185,7 @@ pub fn analyze_tracking_with_heatmap(
     let mut samples: Vec<TrackedSample> = Vec::with_capacity(frames.len());
     let mut moving_duration_ms = 0.0;
     let mut observed_ms = 0.0;
+    let mut core_ms = 0.0;
     let mut on_target_ms = 0.0;
     let nominal_ms = kin.dt_sec * 1000.0;
 
@@ -242,10 +256,9 @@ pub fn analyze_tracking_with_heatmap(
         };
         if proj.r_norm <= 1.0 && best_ang < 90.0 {
             on_target_ms += dt;
-        }
-        // 25° 门限仅限制局部跟靶动力学样本，不影响整局在靶率分母
-        if best_ang > 25.0 {
-            continue;
+            if proj.r_norm <= 0.65 {
+                core_ms += dt;
+            }
         }
 
         let ang_err_deg = ((proj.delta_yaw_deg as f64).powi(2)
@@ -262,7 +275,8 @@ pub fn analyze_tracking_with_heatmap(
             player_vx_deg_s: kin.yaw_eff_vel_deg_s[i],
             player_vy_deg_s: kin.pitch_vel_deg_s[i],
             ang_err_deg,
-            on_target: proj.r_norm <= 1.0,
+            local: best_ang <= 25.0,
+            on_target: proj.r_norm <= 1.0 && best_ang < 90.0,
         });
     }
 
@@ -279,12 +293,9 @@ pub fn analyze_tracking_with_heatmap(
     }
 
     // 1. 变向反应延迟
-    let latencies = compute_reversal_latencies_ms(&samples);
-    let reversal_reaction_latency_ms_avg = if !latencies.is_empty() {
-        (latencies.iter().sum::<f64>() / latencies.len() as f64) as f32
-    } else {
-        0.0
-    };
+    let advanced = analyze_tracking_segments(&samples, nominal_ms);
+    // 25° 门限仅限制局部跟靶动力学样本，不影响整局在靶率与重捕。
+    samples.retain(|s| s.local);
 
     // 2. 速度增益：在目标角速度足够大且同向跟靶的稳态帧上计算投影增益 (v_p · v_t) / ||v_t||^2
     let max_t_speed = samples
@@ -345,11 +356,14 @@ pub fn analyze_tracking_with_heatmap(
             applicable: true,
             velocity_gain_mean,
             velocity_gain_p25_p75,
-            reversal_reaction_latency_ms_avg,
+            observed_ms: observed_ms as f32,
+            core_tracking_pct: (100.0 * core_ms / observed_ms) as f32,
+            edge_tracking_pct: (100.0 * (on_target_ms - core_ms) / observed_ms) as f32,
             steady_state_rmse_deg,
             time_on_target_pct,
             max_on_target_streak_ms,
             directional_8way,
+            ..advanced
         },
         density_grid,
     )
@@ -513,7 +527,25 @@ mod tests {
             player_vy_deg_s: 0.0,
             ang_err_deg: 0.0,
             on_target,
+            local: true,
         }
+    }
+
+    #[test]
+    fn reacquisition_needs_three_frames_on_the_same_target() {
+        let mut samples: Vec<_> = (0..25)
+            .map(|i| mk_sample(2.0 * i as f64, 1, i < 2 || i == 4 || i >= 12))
+            .collect();
+        let result = analyze_tracking_segments(&samples, 2.0);
+        assert_eq!(result.reacquisition_count, 1);
+        assert_eq!(result.avg_reacquisition_ms, 20.0);
+        for s in &mut samples[10..] {
+            s.actor_id = 2;
+        }
+        assert_eq!(
+            analyze_tracking_segments(&samples, 2.0).reacquisition_count,
+            0
+        );
     }
 
     #[test]
@@ -545,5 +577,35 @@ mod tests {
         ];
         let s2 = compute_max_on_target_streak_ms(&broken, 2.0);
         assert!((s2 - 22.0).abs() < 1e-3, "期望 22ms，实际 {}", s2);
+    }
+}
+
+#[cfg(test)]
+mod reversal_tests {
+    use super::*;
+    #[test]
+    fn guessed_turns_are_excluded_from_reaction_mean() {
+        let samples: Vec<_> = (0..500)
+            .map(|i| {
+                let dir = |a, b| if i >= a && i < b { -6.0 } else { 6.0 };
+                TrackedSample {
+                    t_ms: i as f64 * 2.0,
+                    actor_id: 1,
+                    u_norm: 0.0,
+                    v_norm: 0.0,
+                    target_vx_deg_s: dir(100, 300),
+                    player_vx_deg_s: dir(85, 350),
+                    target_vy_deg_s: 0.0,
+                    player_vy_deg_s: 0.0,
+                    ang_err_deg: 0.0,
+                    on_target: true,
+                    local: true,
+                }
+            })
+            .collect();
+        let result = analyze_tracking_segments(&samples, 2.0);
+        assert_eq!(result.reversal_count, 2);
+        assert_eq!(result.anticipation_reversal_pct, 50.0);
+        assert_eq!(result.reversal_reaction_latency_ms_avg, 100.0);
     }
 }

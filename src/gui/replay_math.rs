@@ -266,6 +266,114 @@ pub struct ReplaySequence {
     pub trace_2d_events: Vec<TraceEventPoint2D>,
     /// 按击杀事件分段计算的 2D 轨迹形态分析结果
     pub trace_2d_kills: Vec<KillTraceSegment2D>,
+    pub(crate) performance: ReplayPerformance,
+    pub(crate) source_start_ms: Option<u32>,
+}
+
+/// 以半秒为步长统计完整五秒窗，横轴记录窗口起点（毫秒）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReplayPerformance {
+    pub samples: Vec<(f32, f32)>,
+    pub peak: Option<f32>,
+    pub low: Option<f32>,
+}
+
+impl ReplayPerformance {
+    pub fn build(seq: &ReplaySequence, beam: bool) -> Self {
+        let mut out = Self::default();
+        if seq.duration_ms < 5000 {
+            return out;
+        }
+        let mut evidence = Vec::new();
+        if beam {
+            for f in &seq.frames {
+                let Some((uid, pos)) = f.targets.iter().find(|(u, _)| *u == f.primary_uid) else {
+                    continue;
+                };
+                let Some(meta) = seq.target_meta(*uid) else {
+                    continue;
+                };
+                let (r, h) = collider_half_extent_cm(meta);
+                let on = project_ray_to_target_plane(f.cam_pos, *pos, f.pitch_deg, f.yaw_deg)
+                    .is_some_and(|off| {
+                        crate::math::projection_3d::compute_shape_normalized_radius(
+                            (off.x / r) as f64,
+                            (off.y / h) as f64,
+                            r as f64,
+                            h as f64,
+                            meta.collider_kind,
+                        ) <= 1.0
+                    });
+                evidence.push((f.t_ms, if on { 1.0 } else { 0.0 }));
+            }
+        } else {
+            // 命中和紧随其后的击杀属于同一发。只有纯击杀旧侧车才按击杀计分。
+            let has_shots = seq.events.iter().any(|e| matches!(e.event_kind, 0 | 1));
+            for e in &seq.events {
+                let value = match e.event_kind {
+                    0 => -0.5,
+                    1 => 1.0,
+                    2 if !has_shots => 1.0,
+                    _ => continue,
+                };
+                evidence.push((e.t_offset_ms as f32, value));
+            }
+        }
+        if evidence.is_empty() {
+            return out;
+        }
+        evidence.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut lo, mut hi, mut sum) = (0, 0, 0.0);
+        // 只在有回放帧的范围内取窗，避免旧档的场景预算被误作空档。
+        let end = seq.frames.last().map_or(seq.duration_ms, |f| {
+            (f.t_ms.ceil() as u32).min(seq.duration_ms)
+        });
+        let start = seq.frames.first().map_or(0, |f| f.t_ms.max(0.0) as u32);
+        if end.saturating_sub(start) < 5000 {
+            return out;
+        }
+        for a in (start..=end - 5000).step_by(500) {
+            let b = a + 5000;
+            while hi < evidence.len()
+                && (evidence[hi].0 < b as f32 || (b == end && evidence[hi].0 == b as f32))
+            {
+                sum += evidence[hi].1;
+                hi += 1;
+            }
+            while lo < hi && evidence[lo].0 < a as f32 {
+                sum -= evidence[lo].1;
+                lo += 1;
+            }
+            if !beam || hi > lo {
+                out.samples
+                    .push((a as f32, if beam { sum / (hi - lo) as f32 } else { sum }));
+            }
+        }
+        let min = out
+            .samples
+            .iter()
+            .copied()
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let max = out
+            .samples
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let (Some((low_t, low)), Some((peak_t, high))) = (min, max) {
+            if end - start >= 10000 {
+                out.low = Some(low_t);
+                out.peak = Some(peak_t);
+            }
+            for (_, v) in &mut out.samples {
+                *v = if high > low {
+                    (*v - low) / (high - low)
+                } else {
+                    0.5
+                };
+            }
+        }
+        out
+    }
 }
 
 /// 判断 `.sce` 几何块是否属于本局可玩空间。
@@ -391,6 +499,8 @@ impl ReplaySequence {
             trace_2d_bounds,
             trace_2d_events,
             trace_2d_kills,
+            performance: ReplayPerformance::default(),
+            source_start_ms: replay.source_start_ms,
         }
     }
 
@@ -492,6 +602,36 @@ impl ReplaySequence {
 
     /// 是否可用于绘制（至少有 2 帧）
     #[inline]
+    pub(crate) fn shot_time_ms(
+        &self,
+        id: u32,
+        report: &crate::types::AiCoachSessionReport,
+    ) -> Option<f32> {
+        let shot = report.shot_events.get(id.checked_sub(1)? as usize)
+            .filter(|s| s.shot_id == id)
+            .or_else(|| report.shot_events.iter().find(|s| s.shot_id == id));
+        if let Some(s) = shot {
+            // 若旧版截短侧车没有精确前缀，用报告时长与侧车时长还原保留窗口。
+            let offset = self.source_start_ms.map(|ms| ms as f64).unwrap_or_else(|| {
+                if self.is_truncated_window {
+                    (report.session_meta.duration_sec * 1000.0 - self.duration_ms as f64).max(0.0)
+                } else {
+                    0.0
+                }
+            });
+            let t = (s.t_ms - offset) as f32;
+            return (0.0..=self.duration_ms as f32).contains(&t).then_some(t);
+        }
+        if self.is_truncated_window {
+            return None;
+        }
+        self.events
+            .iter()
+            .filter(|e| matches!(e.event_kind, 0 | 1))
+            .nth(id.checked_sub(1)? as usize)
+            .map(|e| e.t_offset_ms as f32)
+    }
+
     pub fn is_playable(&self) -> bool {
         self.frames.len() >= 2 && self.duration_ms > 0
     }
@@ -1427,6 +1567,7 @@ mod tests {
 
     fn synthetic_sequence() -> ReplaySequence {
         let replay = SessionReplayData {
+            source_start_ms: None,
             replay_version: REPLAY_SCHEMA_VERSION.to_string(),
             scenario_name: "Synthetic".to_string(),
             session_start_utc_ms: 0,
@@ -1604,6 +1745,7 @@ mod tests {
     fn test_sample_at_does_not_interpolate_respawn_teleport() {
         // 目标 1 在 t=8ms 发生单帧 2000cm 池化瞬移重生；目标 2 在 8ms 内正常平滑移动 10cm
         let replay = SessionReplayData {
+            source_start_ms: None,
             replay_version: REPLAY_SCHEMA_VERSION.to_string(),
             scenario_name: "TeleportTest".to_string(),
             session_start_utc_ms: 0,
@@ -1645,6 +1787,7 @@ mod tests {
     fn test_align_events_to_frames_heals_early_kill_drift() {
         // 构造 6 帧静态多靶序列，目标在 t=240ms（第 4 帧）瞬移重生，但事件被旧版漂移记成了 t=200ms
         let replay = SessionReplayData {
+            source_start_ms: None,
             replay_version: REPLAY_SCHEMA_VERSION.to_string(),
             scenario_name: "DriftHeal".to_string(),
             session_start_utc_ms: 0,
@@ -1682,6 +1825,7 @@ mod tests {
     #[test]
     fn test_trace_2d_unwraps_yaw_across_dateline() {
         let replay = SessionReplayData {
+            source_start_ms: None,
             replay_version: REPLAY_SCHEMA_VERSION.to_string(),
             scenario_name: "Dateline".to_string(),
             session_start_utc_ms: 0,
@@ -1748,6 +1892,7 @@ mod tests {
         }
 
         let replay = SessionReplayData {
+            source_start_ms: None,
             replay_version: REPLAY_SCHEMA_VERSION.to_string(),
             scenario_name: "Classify".to_string(),
             session_start_utc_ms: 0,
