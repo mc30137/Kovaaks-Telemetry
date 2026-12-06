@@ -6,7 +6,7 @@
 
 #![allow(float_literal_f32_fallback)]
 
-use crate::collector::sensitivity::{scale_display_name, sens_from_cm_per_360};
+use crate::collector::sensitivity::scale_display_name;
 use crate::gui::data::{has_shot_events, is_beam_tick_session, is_continuous_beam_tracking};
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::settings::find_grip_preset;
@@ -393,8 +393,8 @@ pub(crate) fn compute_local_session_insights(
         } else if sc >= 66 {
             tr(
                 lang,
-                "折返反应处于正常区间，预测性降少猜向能进一步缩短换向延迟。",
-                "Healthy reversal latency; react purely to visual velocity flips rather than guessing.",
+                "目标变向后的反应延迟处于中等区间，保持纯视觉确认后再跟进（避免提前猜向）有助于稳住换向贴合。",
+                "Moderate reversal latency; react purely to visual direction changes rather than guessing.",
             )
         } else {
             tr(
@@ -690,7 +690,12 @@ pub(crate) fn compute_local_session_insights(
 
     let weakest = &ranked_asc[0];
     let next_session_goal = match weakest.key {
-        "stopping_or_rmse" if !is_tracking_cont => {
+        "stopping_or_rmse"
+            if !is_tracking_cont
+                && !is_beam_tick
+                && fk.total_flicks_analyzed >= 5
+                && fk.initial_landing_classification_pct.overshoot > 8.0 =>
+        {
             let cur = fk.initial_landing_classification_pct.overshoot;
             let target = (cur * 0.72).max(5.0);
             match lang {
@@ -704,17 +709,47 @@ pub(crate) fn compute_local_session_insights(
                 ),
             }
         }
-        "micro_or_gain" if !is_tracking_cont => match lang {
-            UiLang::Zh => format!(
-                "下局目标：保持手指轻握并停稳后再点左键，将点击前 12ms 漂移 ({:.3}R) 收紧到 0.12R 以内。",
-                sm.click_disturbance.avg_pre_click_12ms_drift_norm
-            ),
-            UiLang::En => format!(
-                "Next Goal: Keep grip relaxed on click to bring 12ms pre-click drift ({:.3}R) below 0.12R.",
-                sm.click_disturbance.avg_pre_click_12ms_drift_norm
-            ),
-        },
-        "tempo_or_reversal" if !is_tracking_cont => {
+        "micro_or_gain" if !is_tracking_cont && !is_beam_tick && has_shots => {
+            let drift = sm.click_disturbance.avg_pre_click_12ms_drift_norm;
+            let path_eff = sw.avg_path_efficiency_ratio;
+            if drift > 0.12 {
+                match lang {
+                    UiLang::Zh => format!(
+                        "下局目标：保持手指轻握并停稳后再点左键，将点击前 12ms 漂移 ({:.3}R) 收紧到 0.12R 以内。",
+                        drift
+                    ),
+                    UiLang::En => format!(
+                        "Next Goal: Keep grip relaxed on click to bring 12ms pre-click drift ({:.3}R) below 0.12R.",
+                        drift
+                    ),
+                }
+            } else if path_eff > 0.0 && path_eff < 0.88 {
+                match lang {
+                    UiLang::Zh => format!(
+                        "下局目标：起手直接对准目标连线拉枪、减少中段绕弧，将路径直度从 {:.0}% 提向 90%+。",
+                        path_eff * 100.0
+                    ),
+                    UiLang::En => format!(
+                        "Next Goal: Aim along a straighter line to reduce mid-flick arc (path straightness {:.0}% -> 90%+).",
+                        path_eff * 100.0
+                    ),
+                }
+            } else {
+                match lang {
+                    UiLang::Zh => format!(
+                        "下局目标：保持轻握与稳定节奏，冲刺综合评分 {}+ 分。",
+                        (overall_score + 4).min(98)
+                    ),
+                    UiLang::En => format!(
+                        "Next Goal: Keep grip light and steady to target {}+ overall.",
+                        (overall_score + 4).min(98)
+                    ),
+                }
+            }
+        }
+        "tempo_or_reversal"
+            if !is_tracking_cont && !is_beam_tick && has_shots && funnel.total_ttfs_avg > 275.0 =>
+        {
             let target = (funnel.total_ttfs_avg - 35.0).max(240.0);
             match lang {
                 UiLang::Zh => format!(
@@ -727,7 +762,7 @@ pub(crate) fn compute_local_session_insights(
                 ),
             }
         }
-        "accuracy_or_tot" if is_tracking_cont => {
+        "accuracy_or_tot" if is_tracking_cont && tr_data.time_on_target_pct > 0.0 => {
             let target = (tr_data.time_on_target_pct + 6.0).min(95.0);
             match lang {
                 UiLang::Zh => format!(
@@ -740,6 +775,16 @@ pub(crate) fn compute_local_session_insights(
                 ),
             }
         }
+        _ if is_beam_tick && !is_tracking_cont => match lang {
+            UiLang::Zh => format!(
+                "下局目标：稳住转火落点并保持全轮专注，冲刺综合评分 {}+ 分。",
+                (overall_score + 4).min(98)
+            ),
+            UiLang::En => format!(
+                "Next Goal: Keep target switches clean and focused to target {}+ overall.",
+                (overall_score + 4).min(98)
+            ),
+        },
         _ => match lang {
             UiLang::Zh => format!(
                 "下局目标：控制握鼠力度并保持全轮专注，冲刺综合评分 {}+ 分。",
@@ -755,6 +800,12 @@ pub(crate) fn compute_local_session_insights(
     // ------------------------------------------------------------------------
     // 4. 应用内灵敏度参考（基于当前或全局注入的客观 SensitivityMeta）
     // ------------------------------------------------------------------------
+    let mut next_session_goal = next_session_goal;
+    let new_issues = measured_issues(report, lang);
+    if let Some((_, goal)) = new_issues.first() {
+        next_session_goal = goal.to_string();
+    }
+    issues.splice(0..0, new_issues.into_iter().map(|(issue, _)| issue));
     let effective_sens = report.session_meta.sensitivity.as_ref().or(fallback_sens);
     let sensitivity_hint = effective_sens.and_then(|s| build_sensitivity_hint(report, &tension, s, lang));
 
@@ -770,6 +821,223 @@ pub(crate) fn compute_local_session_insights(
         tension,
         sensitivity_hint,
     }
+}
+
+fn wilson_lower_bound_pct(k: u32, n: u32) -> f32 {
+    if n == 0 {
+        return 0.0;
+    }
+    let nf = n as f32;
+    let p = (k as f32 / nf).clamp(0.0, 1.0);
+    let z = 1.96_f32;
+    let z2 = z * z;
+    let denom = 1.0 + z2 / nf;
+    let center = p + z2 / (2.0 * nf);
+    let margin = z * ((p * (1.0 - p) + z2 / (4.0 * nf)) / nf).sqrt();
+    (((center - margin) / denom) * 100.0).clamp(0.0, 100.0)
+}
+
+/// 结论及动作只在界面内生成。样本数不足时保留基础诊断。
+fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIssue, &'static str)> {
+    let mut result = Vec::new();
+    let mut add_sev = |title: &str,
+                       severity: &'static str,
+                       metric: String,
+                       detail: String,
+                       goal,
+                       kind: &str| {
+        let examples = report
+            .shot_events
+            .iter()
+            .filter(|s| !kind.is_empty() && s.miss_timing_kind == kind)
+            .take(3)
+            .map(|s| s.shot_id)
+            .collect();
+        result.push((
+            CoachIssue {
+                title: title.into(),
+                severity,
+                metric,
+                detail,
+                example_shots: examples,
+                focus_axis: FocusYAxisHint::TotalTimeMs,
+            },
+            goal,
+        ));
+    };
+    let t = &report.tracking_analysis;
+    if t.applicable && t.reversal_count >= 5 && t.anticipation_reversal_pct >= 25.0 {
+        let early_k = t.reversal_count.saturating_sub(t.reactive_count);
+        let sev = if wilson_lower_bound_pct(early_k, t.reversal_count) >= 25.0 {
+            "high"
+        } else {
+            "medium"
+        };
+        add_sev(
+            tr(lang, "目标折返时容易抢拉", "Turning too early"),
+            sev,
+            format!("{:.0}% (n={})", t.anticipation_reversal_pct, t.reversal_count),
+            format!(
+                "{} {:.0}%",
+                tr(
+                    lang,
+                    "提前或在目标变向后 75 ms 内就跟着变向的占比",
+                    "Turns before or within 75 ms of the target"
+                ),
+                t.anticipation_reversal_pct
+            ),
+            tr(
+                lang,
+                "下局先看清目标掉头，再移动鼠标。",
+                "Wait until you see the target change direction.",
+            ),
+            "",
+        );
+    }
+    let b = &report.flick_kinetics.miss_timing_breakdown;
+    if b.total_misses_analyzed >= 5 {
+        if b.early_click_pct >= 38.0 && b.late_click_pct >= 38.0 {
+            add_sev(
+                tr(
+                    lang,
+                    "开火时机分散（早按与晚按并存）",
+                    "Inconsistent click timing (early & late)",
+                ),
+                "high",
+                format!(
+                    "{:.0}% / {:.0}%",
+                    b.early_click_pct, b.late_click_pct
+                ),
+                match lang {
+                    UiLang::Zh => format!(
+                        "早按抢射 {:.0}% 与划过晚按 {:.0}% 均较高，出手节奏不够稳定",
+                        b.early_click_pct, b.late_click_pct
+                    ),
+                    UiLang::En => format!(
+                        "Both early clicks ({:.0}%) and late clicks ({:.0}%) are elevated",
+                        b.early_click_pct, b.late_click_pct
+                    ),
+                },
+                tr(
+                    lang,
+                    "下局放慢半拍，统一在准星稳定落入靶面后再按左键。",
+                    "Slow the tempo slightly and click consistently once settled on target.",
+                ),
+                "",
+            );
+        } else if b.early_click_pct >= 42.0 && b.early_click_pct >= b.late_click_pct + 12.0 {
+            add_sev(
+                tr(lang, "左键按早了", "Clicking too early"),
+                "high",
+                format!("{:.0}%", b.early_click_pct),
+                format!(
+                    "{:.0}% {} {:.0} ms",
+                    b.early_click_pct,
+                    tr(
+                        lang,
+                        "开火后才进靶，平均早按",
+                        "crossed onto target after firing, early by",
+                    ),
+                    b.avg_early_lead_ms
+                ),
+                tr(
+                    lang,
+                    "下局等准星进靶再按左键。",
+                    "Wait for the crosshair to enter the target before clicking.",
+                ),
+                "EARLY_CLICK",
+            );
+        } else if b.late_click_pct >= 42.0 && b.late_click_pct >= b.early_click_pct + 12.0 {
+            add_sev(
+                tr(lang, "划过靶面才开火", "Clicking after passing the target"),
+                "high",
+                format!("{:.0}%", b.late_click_pct),
+                format!(
+                    "{:.0}% {} {:.0} ms",
+                    b.late_click_pct,
+                    tr(
+                        lang,
+                        "开火前已经滑出，平均晚按",
+                        "passed through before firing, late by",
+                    ),
+                    b.avg_late_lag_ms
+                ),
+                tr(
+                    lang,
+                    "下局在准星第一次进靶时扣下左键。",
+                    "Click on the first entry onto target.",
+                ),
+                "LATE_CLICK",
+            );
+        }
+    }
+    if t.applicable && t.reacquisition_count >= 3 && t.avg_reacquisition_ms >= 250.0 {
+        add_sev(
+            tr(
+                lang,
+                "脱靶后追回较慢",
+                "Slow recovery after losing the target",
+            ),
+            "high",
+            format!("{:.0} ms", t.avg_reacquisition_ms),
+            format!(
+                "{} {:.0} ms",
+                tr(
+                    lang,
+                    "滑出后重新站稳靶面平均用时",
+                    "Average time to settle back on target"
+                ),
+                t.avg_reacquisition_ms
+            ),
+            tr(
+                lang,
+                "脱靶后先盯靶心，用一次小幅移动追回。",
+                "Watch the center and make one small correction.",
+            ),
+            "",
+        );
+    }
+    if let Some(g) = report
+        .accuracy_heatmap
+        .fov_zone_grid
+        .as_ref()
+        .filter(|g| !g.estimated)
+    {
+        let outer: u32 = g
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !matches!(*i, 6..=8))
+            .map(|(_, c)| c.shots)
+            .sum();
+        let delta = g.peripheral_ttfm_ms - g.center_ttfm_ms;
+        if g.cells.get(7).is_some_and(|c| c.shots >= 5) && outer >= 5 && delta >= 40.0 {
+            add_sev(
+                tr(
+                    lang,
+                    "视野边缘起动较慢",
+                    "Slower starts at the edge of vision",
+                ),
+                "high",
+                format!("+{delta:.0} ms"),
+                format!(
+                    "{} {delta:.0} ms",
+                    tr(
+                        lang,
+                        "外围目标比中央目标多用",
+                        "Extra time to start toward peripheral targets"
+                    )
+                ),
+                tr(
+                    lang,
+                    "下局先把视线移到新目标，再带动鼠标。",
+                    "Look at the new target before starting the mouse movement.",
+                ),
+                "",
+            );
+        }
+    }
+    result
 }
 
 fn pick_example_shots_for_dimension(
@@ -1521,64 +1789,65 @@ fn build_sensitivity_hint(
     let over = report.flick_kinetics.initial_landing_classification_pct.overshoot;
     let under = report.flick_kinetics.initial_landing_classification_pct.undershoot;
     let tremor = report.smoothness_and_mechanics.high_freq_tremor_8_25hz_power_ratio;
-    let mut delta = 0.0_f32;
-    if report.flick_kinetics.total_flicks_analyzed >= 5 {
-        if over >= 28.0 && over > under + 8.0 {
-            delta -= 6.0;
-        } else if over >= 20.0 && over > under + 5.0 {
-            delta -= 3.5;
-        } else if under >= 38.0 && over < 15.0 {
-            delta += 4.5;
-        }
-    }
-    if tremor > 0.20 || tension.index >= 72 {
-        delta -= 3.0;
-    }
+    let is_beam = is_beam_tick_session(report);
+    let min_cm = (cm * 0.92 * 10.0).round() / 10.0;
+    let max_cm = (cm * 1.08 * 10.0).round() / 10.0;
 
-    let mut delta_int = delta.clamp(-10.0, 10.0).round() as i32;
-    if delta_int.abs() <= 2 {
-        delta_int = 0;
-    }
-    let rec_cm = cm / (1.0 + delta_int as f32 / 100.0);
-    let min_cm = (rec_cm * 0.92 * 10.0).round() / 10.0;
-    let max_cm = (rec_cm * 1.08 * 10.0).round() / 10.0;
-
-    let rec_sens_str = sens_from_cm_per_360(s.dpi, rec_cm, &s.sens_scale)
-        .map(|v| format!("{:.3}", v))
-        .unwrap_or_else(|| format!("{:.3}", s.horizontal_sens));
-
-    let (direction, direction_label, summary) = if delta_int < 0 {
+    // 单局仅供观察与 ±8% 舒适区参考，不根据单局震颤/紧张或少样本直接给出调参百分比指令
+    let (direction, direction_label, summary) = if !is_beam
+        && report.flick_kinetics.total_flicks_analyzed >= 10
+        && over >= 28.0
+        && over > under + 10.0
+    {
         (
             "lower",
-            match lang {
-                UiLang::Zh => format!("参考小幅调低 {}%（约 {}）", delta_int.abs(), rec_sens_str),
-                UiLang::En => format!("Consider {}% lower (~{})", delta_int.abs(), rec_sens_str),
-            },
+            tr(lang, "单局偏过冲 · 仅供观察", "Single-Run Overshoot · Observe").to_string(),
             match lang {
                 UiLang::Zh => format!(
-                    "本局过冲或高频震颤略明显，仅作手感舒适区参考：可在 {:.1}–{:.1} cm/360°（±8%）区间内小步试测慢 3–6% 的手感。",
-                    min_cm, max_cm
+                    "本局过冲明显高于欠冲（{:.1}% vs {:.1}%），先练急停减速；若多局均如此，可去灵敏度实验室在 {:.1}–{:.1} cm/360°（±8%）内做跨局对照。",
+                    over, under, min_cm, max_cm
                 ),
                 UiLang::En => format!(
-                    "Overshoot/tremor leaned slightly high. Reference ±8% comfort band: {:.1}–{:.1} cm/360°.",
-                    min_cm, max_cm
+                    "Single-run overshoot exceeded undershoot ({:.1}% vs {:.1}%). Practice braking first; check Sensitivity Lab across runs within {:.1}–{:.1} cm/360° (±8%).",
+                    over, under, min_cm, max_cm
                 ),
             },
         )
-    } else if delta_int > 0 {
+    } else if !is_beam
+        && report.flick_kinetics.total_flicks_analyzed >= 10
+        && under >= 38.0
+        && over < 15.0
+    {
         (
             "higher",
-            match lang {
-                UiLang::Zh => format!("参考可提速 +{}%（约 {}）", delta_int, rec_sens_str),
-                UiLang::En => format!("Consider +{}% faster (~{})", delta_int, rec_sens_str),
-            },
+            tr(lang, "单局偏欠冲 · 仅供观察", "Single-Run Undershoot · Observe").to_string(),
             match lang {
                 UiLang::Zh => format!(
-                    "本局欠冲偏多且控制稳健，可在 {:.1}–{:.1} cm/360°（±8%）区间内评估微调提速。",
+                    "本局欠冲偏多（{:.1}%）且过冲很少，先看是否因初段启动保守；若多局均如此，可去灵敏度实验室在 {:.1}–{:.1} cm/360°（±8%）内对照。",
+                    under, min_cm, max_cm
+                ),
+                UiLang::En => format!(
+                    "Single-run undershoot was high ({:.1}%) with low overshoot. Check Sensitivity Lab across runs within {:.1}–{:.1} cm/360° (±8%) before changing sens.",
+                    under, min_cm, max_cm
+                ),
+            },
+        )
+    } else if tremor > 0.20 || tension.index >= 72 {
+        (
+            "keep",
+            tr(
+                lang,
+                "先排查握持与手部紧张",
+                "Check Grip & Tension First",
+            )
+            .to_string(),
+            match lang {
+                UiLang::Zh => format!(
+                    "本局高频震颤或手部紧张偏高，暂不建议仅凭单局就调低灵敏度；先放松握鼠与下压力，当前舒适参考区间为 {:.1}–{:.1} cm/360°（±8%）。",
                     min_cm, max_cm
                 ),
                 UiLang::En => format!(
-                    "High undershoot with steady control. Reference ±8% comfort band: {:.1}–{:.1} cm/360°.",
+                    "Elevated tremor/tension in this run; relax grip pressure before changing sens. Reference ±8% band: {:.1}–{:.1} cm/360°.",
                     min_cm, max_cm
                 ),
             },
@@ -1586,14 +1855,14 @@ fn build_sensitivity_hint(
     } else {
         (
             "keep",
-            tr(lang, "当前灵敏度契合度良好", "Sensitivity Balanced").to_string(),
+            tr(lang, "当前灵敏度表现平稳", "Sensitivity Balanced").to_string(),
             match lang {
                 UiLang::Zh => format!(
-                    "当前 {} ({:.1} cm/360°) 在控制与节奏间处于健康平衡，推荐稳定在 {:.1}–{:.1} cm/360°（±8%）个人适配区间内练习。",
+                    "当前 {} ({:.1} cm/360°) 在控制与节奏间处于平稳区间，参考舒适范围为 {:.1}–{:.1} cm/360°（±8%）。",
                     scale_display_name(&s.sens_scale), cm, min_cm, max_cm
                 ),
                 UiLang::En => format!(
-                    "Current {} ({:.1} cm/360°) sits well inside your {:.1}–{:.1} cm/360° (±8%) comfort band.",
+                    "Current {} ({:.1} cm/360°) sits steadily inside your {:.1}–{:.1} cm/360° (±8%) comfort band.",
                     scale_display_name(&s.sens_scale), cm, min_cm, max_cm
                 ),
             },
@@ -1608,7 +1877,7 @@ fn build_sensitivity_hint(
         band_label,
         direction,
         direction_label,
-        suggested_delta_pct: delta_int,
+        suggested_delta_pct: 0,
         range_min_cm360: min_cm,
         range_max_cm360: max_cm,
         summary,
@@ -1794,5 +2063,76 @@ mod tests {
         assert_eq!(mixed.dimensions.len(), 6);
         assert!(mixed.mode_label.contains("2 局"));
         assert_eq!(mixed.tension.signals.len(), 5);
+    }
+
+    #[test]
+    fn test_misleading_advice_gates_prevent_contradictions_and_false_goals() {
+        // 1. 光束转火局不会生成点击过冲/漂移/TTFS 虚假目标
+        let mut beam_sw = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            overall_summary: OverallSummary {
+                accuracy_pct: 68.0,
+                kills_total: 25,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        beam_sw.session_meta.duration_sec = 60.0;
+        let ins_beam = compute_local_session_insights(&beam_sw, None, "relaxed_claw", UiLang::Zh);
+        assert!(!ins_beam.next_session_goal.contains("0.0%"));
+        assert!(!ins_beam.next_session_goal.contains("0.000R"));
+        assert!(!ins_beam.next_session_goal.contains("240 ms"));
+
+        // 2. 早按与晚按同高（45% vs 45%）只报一条「分散」，不同时输出两条矛盾建议
+        let mut tied_miss = sample_click_report();
+        tied_miss.flick_kinetics.miss_timing_breakdown = MissTimingBreakdown {
+            total_misses_analyzed: 10,
+            early_click_pct: 45.0,
+            late_click_pct: 45.0,
+            trajectory_miss_pct: 10.0,
+            avg_early_lead_ms: 18.0,
+            avg_late_lag_ms: 16.0,
+        };
+        let ins_tied = compute_local_session_insights(&tied_miss, None, "relaxed_claw", UiLang::Zh);
+        let early_hit = ins_tied.issues.iter().any(|i| i.title.contains("按早"));
+        let late_hit = ins_tied.issues.iter().any(|i| i.title.contains("划过"));
+        assert!(!(early_hit && late_hit));
+        assert!(ins_tied.issues.iter().any(|i| i.title.contains("分散")));
+
+        // 3. 小样本折返（n=2）与估算 FOV 网格不触发高严重度抢拉/边缘建议
+        let mut small_track = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            tracking_analysis: TrackingAnalysis {
+                applicable: true,
+                reversal_count: 2,
+                reactive_count: 1,
+                anticipation_reversal_pct: 50.0,
+                time_on_target_pct: 72.0,
+                velocity_gain_mean: 1.0,
+                ..Default::default()
+            },
+            smoothness_and_mechanics: SmoothnessAndMechanics {
+                high_freq_tremor_8_25hz_power_ratio: 0.25,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        small_track.session_meta.sensitivity = Some(SensitivityMeta {
+            dpi: 800,
+            horizontal_sens: 1.0,
+            sens_scale: "Source".to_string(),
+            cm_per_360: 40.0,
+            ..Default::default()
+        });
+        small_track.accuracy_heatmap.fov_zone_grid = crate::analytics::heatmap::build_fov_grid(
+            [(7, FovZoneCell { shots: 5, avg_ttfm_ms: 100.0, ..Default::default() }),
+             (0, FovZoneCell { shots: 5, avg_ttfm_ms: 190.0, ..Default::default() })],
+            true,
+        );
+        let ins_small = compute_local_session_insights(&small_track, None, "relaxed_claw", UiLang::Zh);
+        assert!(!ins_small.issues.iter().any(|i| i.title.contains("抢拉")));
+        assert!(!ins_small.issues.iter().any(|i| i.title.contains("视野边缘")));
+        let sh = ins_small.sensitivity_hint.expect("应保留舒适区参考");
+        assert_eq!(sh.suggested_delta_pct, 0);
     }
 }

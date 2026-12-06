@@ -306,13 +306,18 @@ pub fn fit_sensitivity_curve(
     profile: TargetGameProfile,
 ) -> SensFitVerdict {
     if buckets.len() < 3 {
-        let suggested_next_cm = buckets.first().map(|b| {
-            // 若过冲偏高或高频震颤明显 -> 建议先测降速（cm 增大 10%）；否则测提速（cm 缩小 10%）
-            let slow_needed = b.overshoot_pct > b.undershoot_pct + 5.0
-                || b.tremor_8_25hz_ratio > 0.075
+        let suggested_next_cm = buckets.first().and_then(|b| {
+            let slow_signal = b.overshoot_pct > b.undershoot_pct + 6.0
                 || (b.tracking_runs > 0 && b.tracking_gain_mean > 1.08);
-            let factor = if slow_needed { 1.10 } else { 0.90 };
-            ((b.cm_per_360 * factor) * 100.0).round() / 100.0
+            let fast_signal = b.undershoot_pct > b.overshoot_pct + 6.0
+                || (b.tracking_runs > 0 && b.tracking_gain_mean < 0.92);
+            if slow_signal && !fast_signal {
+                Some(((b.cm_per_360 * 1.10) * 100.0).round() / 100.0)
+            } else if fast_signal && !slow_signal {
+                Some(((b.cm_per_360 * 0.90) * 100.0).round() / 100.0)
+            } else {
+                None
+            }
         });
         let (reason_zh, reason_en) = if buckets.is_empty() {
             (
@@ -324,7 +329,7 @@ pub fn fit_sensitivity_curve(
             let dir_zh = if let Some(next) = suggested_next_cm {
                 if next > cur.cm_per_360 {
                     format!(
-                        "当前 {} 档位（{:.1} cm）呈现偏过冲/高震颤倾向，建议下一档先测试降速至 {:.1} cm/360°。",
+                        "当前 {} 档位（{:.1} cm）呈现偏过冲/超前倾向，建议下一档先测试降速至 {:.1} cm/360°。",
                         buckets.len(),
                         cur.cm_per_360,
                         next
@@ -338,7 +343,11 @@ pub fn fit_sensitivity_curve(
                     )
                 }
             } else {
-                String::new()
+                format!(
+                    "当前 {} 档位（{:.1} cm）尚无明显快慢偏向，可按上方梯度任选 ±10% 档位补充对照样本（满 3 档后自动拟合）。",
+                    buckets.len(),
+                    cur.cm_per_360
+                )
             };
             let dir_en = if let Some(next) = suggested_next_cm {
                 format!(
@@ -348,7 +357,11 @@ pub fn fit_sensitivity_curve(
                     next
                 )
             } else {
-                String::new()
+                format!(
+                    "Only {} sensitivity bucket(s) observed ({:.1} cm) with no clear speed bias yet; test a ±10% step from the ladder above.",
+                    buckets.len(),
+                    cur.cm_per_360
+                )
             };
             (
                 format!("统计门禁保护：需至少 3 个不同灵敏度梯度方可拟合 U 型物理甜点区。{}", dir_zh),
@@ -464,6 +477,7 @@ pub fn fit_sensitivity_curve(
 /// 轻量缓存：单局提取后的灵敏度实验特征（避免每帧重读 JSON；兼容无 sensitivity 元数据的历史 3D 对局）
 #[derive(Debug, Clone, Default)]
 struct CachedSensRun {
+    calibration: Option<SensitivityMeta>,
     epoch_ms: u64,
     scenario_name: String,
     /// 该局记录到的物理 cm/360°；旧版未记录灵敏度的历史 3D 局为 `None`（可供静默教练参考，不进多梯度物理桶）
@@ -596,6 +610,7 @@ fn extract_sens_run_from_report(
     }
 
     Some(CachedSensRun {
+        calibration: report.session_meta.sensitivity.clone(),
         epoch_ms: entry.epoch_ms,
         scenario_name: report.session_meta.scenario_name.clone(),
         cm_per_360,
@@ -1072,7 +1087,12 @@ fn evaluate_current_sensitivity_from_history(
         evidence_en.push("Soft + Control pad adds static friction; speeding up slightly helps reduce undershoot.".to_string());
     }
 
-    if high_score >= 1.45 && high_score > low_score + 0.55 {
+    let has_directional_high = (!click_slice.is_empty() && (over - under) >= 6.0)
+        || (!track_slice.is_empty() && track_gain >= 1.09);
+    let has_directional_low = (!click_slice.is_empty() && (under - over) >= 6.0)
+        || (!track_slice.is_empty() && track_gain <= 0.91);
+
+    if has_directional_high && high_score >= 1.45 && high_score > low_score + 0.55 {
         let step_pct = (6.0 + (high_score - low_score).clamp(0.0, 3.0) * 2.5).clamp(6.0, 14.0);
         let sug_cm = ((current_cm * (1.0 + step_pct / 100.0)) * 100.0).round() / 100.0;
         SilentSensDiagnosis {
@@ -1083,8 +1103,8 @@ fn evaluate_current_sensitivity_from_history(
             current_cm_per_360: current_cm,
             suggested_cm_per_360: Some(sug_cm),
             suggested_delta_pct: (step_pct * 10.0).round() / 10.0,
-            headline_zh: "判断结论：当前灵敏度偏高（过冲 / 超前 / 抖动主导）".to_string(),
-            headline_en: "Verdict: Sensitivity Looks TOO HIGH (Overshoot / Lead / Tremor)".to_string(),
+            headline_zh: "判断结论：当前灵敏度偏高（过冲 / 超前主导）".to_string(),
+            headline_en: "Verdict: Sensitivity Looks TOO HIGH (Overshoot / Lead)".to_string(),
             action_zh: format!(
                 "建议适度放慢约 {:.0}%（增大 cm/360° 提升急停余量）：可先调整至 {:.2} cm/360° 进行 3~5 局对比验证。",
                 step_pct, sug_cm
@@ -1096,7 +1116,7 @@ fn evaluate_current_sensitivity_from_history(
             evidence_zh,
             evidence_en,
         }
-    } else if low_score >= 1.45 && low_score > high_score + 0.55 {
+    } else if has_directional_low && low_score >= 1.45 && low_score > high_score + 0.55 {
         let step_pct = (6.0 + (low_score - high_score).clamp(0.0, 3.0) * 2.5).clamp(6.0, 14.0);
         let sug_cm = ((current_cm * (1.0 - step_pct / 100.0)) * 100.0).round() / 100.0;
         SilentSensDiagnosis {
@@ -1117,6 +1137,22 @@ fn evaluate_current_sensitivity_from_history(
                 "Try speeding up ~{:.0}% (lower cm/360°): test {:.2} cm/360° for 3–5 runs.",
                 step_pct, sug_cm
             ),
+            evidence_zh,
+            evidence_en,
+        }
+    } else if (!click_slice.is_empty() && click_drift >= 0.11) || tremor >= 0.065 {
+        SilentSensDiagnosis {
+            level: SilentSensVerdictLevel::Optimal,
+            analyzed_runs: selected.len(),
+            click_runs: click_slice.len(),
+            tracking_runs: track_slice.len(),
+            current_cm_per_360: current_cm,
+            suggested_cm_per_360: None,
+            suggested_delta_pct: 0.0,
+            headline_zh: "判断结论：速度基本均衡，优先排查握持与轻点发力".to_string(),
+            headline_en: "Verdict: Speed Balanced — Check Grip Tension & Click Release".to_string(),
+            action_zh: "当前未见明显过冲或跟枪超前，暂不建议调低灵敏度；但检测到高频震颤或按键牵拉偏高，请优先排查握持紧绷与轻点发力。".to_string(),
+            action_en: "No directional overshoot or tracking lead was found, so keep sensitivity steady and address grip tension / pre-click pull first.".to_string(),
             evidence_zh,
             evidence_en,
         }
@@ -1326,6 +1362,7 @@ pub fn export_objective_sensitivity_packet_to_disk(
 
 /// 灵敏度实验室页面状态（缓存历史 JSON 解析结果，避免 UI 每帧重读磁盘）
 pub struct SensLabState {
+    show_raw_table: bool,
     pub profile: TargetGameProfile,
     pub scale: SensScale,
     pub dpi_text: String,
@@ -1342,6 +1379,7 @@ pub struct SensLabState {
 impl Default for SensLabState {
     fn default() -> Self {
         Self {
+            show_raw_table: false,
             profile: TargetGameProfile::HybridArena,
             scale: SensScale::Valorant,
             dpi_text: "800".to_string(),
@@ -1402,6 +1440,10 @@ impl SensLabState {
             let parsed = fs::read_to_string(&entry.path)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<AiCoachSessionReport>(&raw).ok())
+                .map(|mut rep| {
+                    crate::gui::data::restore_fov_grid(&mut rep);
+                    rep
+                })
                 .and_then(|rep| extract_sens_run_from_report(entry, &rep));
             self.run_cache.insert(key, parsed);
         }
@@ -1825,6 +1867,8 @@ pub(crate) fn render_sens_lab_page(
                     ui.add_space(12.0);
 
                     // ── 区块零：静默历史表现自动评估（直接判断过高/过低/合适并给修改数值建议）──
+                    render_sensor_calibration(ui,lang,&all_valid_runs);
+                    ui.add_space(8.0);
                     render_silent_diagnosis_card(
                         ui,
                         ctx,
@@ -2028,7 +2072,9 @@ pub(crate) fn render_sens_lab_page(
                     ui.add_space(12.0);
 
                     // ── 区块四：6 维客观测量对照矩阵 ─────────────────────────────────────
-                    render_bucket_comparison_table(ui, lang, &buckets, state.scale, dpi_val as f64);
+                    if crate::gui::widgets::raw_table_toggle(ui,&mut state.show_raw_table, lang) {
+                        render_bucket_comparison_table(ui, lang, &buckets, state.scale, dpi_val as f64);
+                    }
                 });
         });
 
@@ -2036,6 +2082,270 @@ pub(crate) fn render_sens_lab_page(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, runs: &[&CachedSensRun]) {
+    let (mut east, mut west, mut n) = (0.0, 0.0, 0u32);
+    let (mut horizontal, mut vertical, mut paired) = (0.0, 0.0, 0u32);
+    for s in runs
+        .iter()
+        .filter(|r| !r.mid_run_changed)
+        .filter_map(|r| r.calibration.as_ref())
+    {
+        let count = s.sensor_angle_sample_count;
+        east += s.sensor_angle_east_median_deg * count as f32;
+        west += s.sensor_angle_west_median_deg * count as f32;
+        n += count;
+        if s.empirical_cm_per_360 > 0.0 && s.empirical_pitch_cm_per_360 > 0.0 {
+            horizontal += s.empirical_cm_per_360;
+            vertical += s.empirical_pitch_cm_per_360;
+            paired += 1;
+        }
+    }
+    let calc_help = tr(
+        lang,
+        "• 握鼠偏斜怎么算：\n\
+         只统计目标在准星正左/正右（上下夹角 ≤ 15°）且拉枪距离 ≥ 4° 的水平拉枪。\
+         测量鼠标从起动到最快速度瞬间（14–95 ms）的实际发力方向与水平线的偏角（正数 = 逆时针，向右飘上/向左飘下；负数 = 顺时针）。\
+         要求同局向左、向右各至少 3 次有效横拉，分别取中位数再跨局加权平均：\
+         左右往同一方向斜且相差 < 3° 判定为握鼠偏斜；左右往相反方向弯且相差 ≥ 3° 判定为手腕画弧。\n\n\
+         • 上下左右快慢怎么算：\n\
+         每 4 帧（约 8 ms）把鼠标原始移动计数（RawInput）与游戏视角实际转角做线性回归，结合 DPI 分别算出左右与上下的真实 cm/360°（转满一圈需要划多少厘米）。\
+         数值越小越快，横/纵比值接近 1.00 说明上下左右速度一致。",
+        "• How Grip Tilt is calculated:\n\
+         Uses only near-horizontal flicks (vertical offset ≤ 15°, distance ≥ 4°). \
+         Measures the ballistic launch angle between movement onset and peak speed (14–95 ms) relative to horizontal (+ = counterclockwise: right sweeps drift up / left sweeps drift down). \
+         Requires at least 3 valid sweeps in each direction within one run, taking per-direction medians and weighting across runs: same-direction tilt within 3° indicates grip/sensor rotation; opposite-direction tilt ≥ 3° indicates wrist arcing.\n\n\
+         • How H/V Speed is calculated:\n\
+         Regresses RawInput mouse counts against actual in-game camera yaw/pitch angles every 4 frames (~8 ms) using your DPI to measure true horizontal and vertical cm/360°. Smaller cm/360° means faster sensitivity; a ratio near 1.00 means symmetric X/Y speed.",
+    );
+
+    crate::gui::widgets::show_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "握鼠偏斜与上下左右快慢",
+                    "Grip Tilt & Horizontal/Vertical Speed",
+                ))
+                .size(14.5)
+                .bold()
+                .color(palette::TEXT_PRIMARY),
+            );
+            crate::gui::glossary::help_badge_tooltip(ui, calc_help);
+        });
+        ui.add_space(6.0);
+
+        let draw_grip_block = |ui: &mut egui::Ui| {
+            crate::gui::widgets::show_inset(ui, |ui| {
+                ui.label(
+                    RichText::new(tr(lang, "握鼠有没有拿歪？", "Is your grip tilted?"))
+                        .size(12.5)
+                        .bold()
+                        .color(palette::TEXT_PRIMARY),
+                );
+                if n > 0 {
+                    let east = east / n as f32;
+                    let west = west / n as f32;
+                    let bias = (east + west) * 0.5;
+                    let w = ui.available_width().min(260.0);
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(w, 66.0), egui::Sense::hover());
+                    let mid = rect.center();
+                    for x in (2..w as i32 - 4).step_by(8) {
+                        let p = egui::pos2(rect.left() + x as f32, mid.y);
+                        ui.painter().line_segment(
+                            [p, p + Vec2::new(4.0, 0.0)],
+                            Stroke::new(1.0, palette::TEXT_MUTED),
+                        );
+                    }
+                    for (angle, sign, color) in
+                        [(east, 1.0, palette::accent()), (west, -1.0, palette::AMBER)]
+                    {
+                        let rad = angle.to_radians();
+                        ui.painter().arrow(
+                            mid,
+                            Vec2::new(rad.cos(), -rad.sin()) * sign * (w * 0.45).min(56.0),
+                            Stroke::new(2.5, color),
+                        );
+                    }
+                    let dir_e = if east > 0.3 {
+                        tr(lang, "偏上", "up")
+                    } else if east < -0.3 {
+                        tr(lang, "偏下", "down")
+                    } else {
+                        tr(lang, "平直", "flat")
+                    };
+                    let dir_w = if west > 0.3 {
+                        tr(lang, "偏下", "down")
+                    } else if west < -0.3 {
+                        tr(lang, "偏上", "up")
+                    } else {
+                        tr(lang, "平直", "flat")
+                    };
+                    ui.label(
+                        RichText::new(match lang {
+                            UiLang::Zh => format!(
+                                "向右拉：{dir_e} ({east:+.1}°) · 向左拉：{dir_w} ({west:+.1}°) · 共 {n} 次横拉"
+                            ),
+                            UiLang::En => format!(
+                                "Right: {dir_e} ({east:+.1}°) · Left: {dir_w} ({west:+.1}°) · {n} sweeps"
+                            ),
+                        })
+                        .size(12.0)
+                        .color(palette::TEXT_SECONDARY),
+                    );
+                    if east * west < 0.0 && (east - west).abs() >= 3.0 {
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "你左右横拉时像雨刮器一样带了弧度（主要是手腕在拐弯），不是鼠标拿歪了。可以先练着用小臂平推，不用改鼠标驱动里的角度补偿。",
+                                "Your left/right sweeps arc like a windshield wiper (wrist pivot), not a tilted mouse. Try sweeping with your forearm and leave driver rotation unchanged.",
+                            ))
+                            .size(12.0)
+                            .color(palette::TEXT_PRIMARY),
+                        );
+                    } else if (east - west).abs() >= 3.0
+                        || (east * west <= 0.0 && east.abs().max(west.abs()) >= 1.8)
+                    {
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "向左拉和向右拉歪的程度不太一致，目前不好下定论；再多打几局左右横拉项目后再看会更准。",
+                                "Left and right tilts don't match closely yet; play a few more horizontal runs for a clear reading.",
+                            ))
+                            .size(12.0)
+                            .color(palette::TEXT_PRIMARY),
+                        );
+                    } else if east * west > 0.0 && bias.abs() >= 1.8 {
+                        let tilt_desc = if bias > 0.0 {
+                            tr(
+                                lang,
+                                "逆时针偏斜：向右拉容易往上飘、向左拉容易往下掉",
+                                "counterclockwise tilt: right sweeps drift up, left sweeps drift down",
+                            )
+                        } else {
+                            tr(
+                                lang,
+                                "顺时针偏斜：向右拉容易往下掉、向左拉容易往上飘",
+                                "clockwise tilt: right sweeps drift down, left sweeps drift up",
+                            )
+                        };
+                        ui.label(
+                            RichText::new(match lang {
+                                UiLang::Zh => format!(
+                                    "你平时握鼠标整体略微拿歪了约 {:.1}°（{tilt_desc}）。如果觉得横拉总飘，可以调正握姿，或在鼠标驱动的「传感器角度旋转」里试试 {:+.1}°。",
+                                    bias.abs(),
+                                    -bias
+                                ),
+                                UiLang::En => format!(
+                                    "Your grip is consistently tilted by ~{:.1}° ({tilt_desc}). Adjust your grip or try {:+.1}° sensor rotation in your mouse driver.",
+                                    bias.abs(),
+                                    -bias
+                                ),
+                            })
+                            .size(12.0)
+                            .color(palette::TEXT_PRIMARY),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "横拉起步很直，握鼠角度基本端正，不用额外调驱动角度。",
+                                "Your opening horizontal sweeps are straight; your grip angle is neutral.",
+                            ))
+                            .size(12.0)
+                            .color(palette::GREEN),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "样本还不够：需要在同一局里打出至少 3 次向左、3 次向右的水平拉枪，才能测出握鼠有没有拿歪。",
+                            "Not enough samples yet: record at least 3 left and 3 right horizontal flicks in a single run.",
+                        ))
+                        .size(12.0)
+                        .color(palette::TEXT_SECONDARY),
+                    );
+                }
+            });
+        };
+
+        let draw_xy_block = |ui: &mut egui::Ui| {
+            crate::gui::widgets::show_inset(ui, |ui| {
+                ui.label(
+                    RichText::new(tr(lang, "上下左右一样快吗？", "Are X and Y speeds matched?"))
+                        .size(12.5)
+                        .bold()
+                        .color(palette::TEXT_PRIMARY),
+                );
+                if paired > 0 {
+                    let x_cm = horizontal / paired as f32;
+                    let y_cm = vertical / paired as f32;
+                    let ratio = x_cm / y_cm;
+                    ui.label(
+                        RichText::new(match lang {
+                            UiLang::Zh => format!(
+                                "左右实测 {x_cm:.1} cm/360°  ·  上下实测 {y_cm:.1} cm/360°（横纵比 {ratio:.2}）"
+                            ),
+                            UiLang::En => format!(
+                                "Horizontal {x_cm:.1} cm/360°  ·  Vertical {y_cm:.1} cm/360° (X/Y {ratio:.2})"
+                            ),
+                        })
+                        .size(12.5)
+                        .bold()
+                        .color(palette::accent()),
+                    );
+                    let verdict = if (ratio - 1.0).abs() <= 0.05 {
+                        tr(
+                            lang,
+                            "左右和上下速度基本一致，手感对称。",
+                            "Horizontal and vertical speeds match closely (symmetric feel).",
+                        )
+                    } else if ratio > 1.05 {
+                        tr(
+                            lang,
+                            "上下比左右更快（垂直更灵敏，cm/360° 数字越小代表划得越快）。",
+                            "Vertical is faster than horizontal (smaller cm/360° = faster).",
+                        )
+                    } else {
+                        tr(
+                            lang,
+                            "左右比上下更快（水平更灵敏，cm/360° 数字越小代表划得越快）。",
+                            "Horizontal is faster than vertical (smaller cm/360° = faster).",
+                        )
+                    };
+                    ui.label(
+                        RichText::new(verdict)
+                            .size(12.0)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "还没有同时测到上下和左右的完整滑鼠数据，打几局包含上下移动的场景就会自动算出来。",
+                            "No paired horizontal & vertical speed data yet; play a few runs with vertical movement to measure both.",
+                        ))
+                        .size(12.0)
+                        .color(palette::TEXT_SECONDARY),
+                    );
+                }
+            });
+        };
+
+        if ui.available_width() >= 760.0 {
+            ui.columns(2, |cols| {
+                draw_grip_block(&mut cols[0]);
+                draw_xy_block(&mut cols[1]);
+            });
+        } else {
+            draw_grip_block(ui);
+            ui.add_space(8.0);
+            draw_xy_block(ui);
+        }
+    });
+}
+
 fn render_silent_diagnosis_card(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -3074,6 +3384,7 @@ mod tests {
 
     fn mk_cached_run(over: f64, under: f64, tremor: f64, gain: f64, tracking: bool) -> CachedSensRun {
         CachedSensRun {
+            calibration: None,
             epoch_ms: 1_795_900_000_000,
             scenario_name: "TestScenario".to_string(),
             cm_per_360: Some(66.40),
@@ -3193,5 +3504,105 @@ mod tests {
         );
         assert_eq!(d_ok.level, SilentSensVerdictLevel::Optimal);
         assert!(d_ok.suggested_cm_per_360.is_none());
+    }
+
+    #[test]
+    fn test_render_sensor_calibration_plain_language_and_widths() {
+        let mut tilted = mk_cached_run(14.0, 14.0, 0.03, 1.0, false);
+        tilted.calibration = Some(crate::types::SensitivityMeta {
+            sensor_angle_east_median_deg: 3.5,
+            sensor_angle_west_median_deg: 3.1,
+            sensor_angle_sample_count: 14,
+            empirical_cm_per_360: 42.0,
+            empirical_pitch_cm_per_360: 38.0,
+            ..Default::default()
+        });
+        let mut wrist_arc = mk_cached_run(14.0, 14.0, 0.03, 1.0, false);
+        wrist_arc.calibration = Some(crate::types::SensitivityMeta {
+            sensor_angle_east_median_deg: 4.0,
+            sensor_angle_west_median_deg: -4.2,
+            sensor_angle_sample_count: 12,
+            empirical_cm_per_360: 40.0,
+            empirical_pitch_cm_per_360: 40.0,
+            ..Default::default()
+        });
+        let empty = mk_cached_run(14.0, 14.0, 0.03, 1.0, false);
+
+        for (lang, width, runs_slice) in [
+            (UiLang::Zh, 960.0, vec![&tilted]),
+            (UiLang::En, 960.0, vec![&wrist_arc]),
+            (UiLang::Zh, 520.0, vec![&empty]),
+        ] {
+            let ctx = egui::Context::default();
+            crate::gui::theme::configure_visuals_and_fonts(&ctx);
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let viewport = ui.max_rect();
+                        render_sensor_calibration(ui, lang, &runs_slice);
+                        assert!(
+                            ui.min_rect().right() <= viewport.right() + 4.0,
+                            "sensor calibration overflowed at width={width}"
+                        );
+                    });
+                },
+            );
+            assert!(!out.shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_tremor_and_drift_without_overshoot_do_not_trigger_too_high_or_biased_probe() {
+        // 1. 过冲/欠冲均衡，但高频震颤 + 按键牵拉偏高 -> 不得误报 TooHigh，保持 Optimal 并提示排查握持
+        let mut tense_runs = [
+            mk_cached_run(14.0, 14.0, 0.11, 1.00, false),
+            mk_cached_run(15.0, 15.0, 0.10, 0.99, false),
+            mk_cached_run(13.0, 14.0, 0.12, 1.01, true),
+        ];
+        for r in &mut tense_runs {
+            r.click_drift_norm = 0.16;
+        }
+        let refs: Vec<&CachedSensRun> = tense_runs.iter().collect();
+        let diag = evaluate_current_sensitivity_from_history(
+            &refs,
+            66.4,
+            TargetGameProfile::HybridArena,
+            "soft",
+            "balanced",
+        );
+        assert_eq!(diag.level, SilentSensVerdictLevel::Optimal);
+        assert!(diag.suggested_cm_per_360.is_none());
+        assert!(diag.action_zh.contains("握持"));
+
+        // 2. <3 档且过冲/欠冲均衡时，不误报「偏欠冲/滞后」
+        let balanced_bucket = vec![SensBucketMetrics {
+            cm_per_360: 40.0,
+            total_runs: 3,
+            scored_runs: 3,
+            overshoot_pct: 14.0,
+            undershoot_pct: 14.0,
+            on_target_initial_pct: 72.0,
+            tremor_8_25hz_ratio: 0.04,
+            ..Default::default()
+        }];
+        let verdict = fit_sensitivity_curve(&balanced_bucket, TargetGameProfile::HybridArena);
+        match verdict {
+            SensFitVerdict::LowConfidenceSingleOrPair {
+                suggested_next_cm,
+                reason_zh,
+                ..
+            } => {
+                assert!(suggested_next_cm.is_none());
+                assert!(!reason_zh.contains("偏欠冲"));
+            }
+            _ => panic!("expected LowConfidenceSingleOrPair"),
+        }
     }
 }

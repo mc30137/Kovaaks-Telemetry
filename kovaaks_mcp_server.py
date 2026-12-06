@@ -1,7 +1,6 @@
 """KovaaK's Telemetry 本地 MCP Server（`kovaaks_mcp_server.py`）。
 
-基于官方 `mcp` Python SDK（FastMCP）暴露两个只读工具，供本地 Agent 直接消费
-`exported_sessions/` 与 `output/sessions/` 的 Route 3 遥测以及仓库源码：
+基于官方 `mcp` Python SDK（FastMCP）提供 Route 3 遥测、仓库源码、本机场景查询与训练处方。
 
 1. `read_telemetry_data(path, include_shot_events=False, max_shot_events=20)`
    —— 解析单份 Route 3 JSON，返回场景预算/正式时长、官方对账、靶面几何
@@ -10,8 +9,9 @@
 2. `read_project_source(path, start_line=1, end_line=None)`
    —— 在仓库根目录内安全读取文本源码/文档的指定行区间，自动拒绝越界路径与二进制文件。
 
-安全边界：所有路径必须解析到 `KOVAAKS_PROJECT_ROOT`（默认本文件所在目录）之内；
-只读，不写文件、不执行任何外部进程。
+3. `list_local_scenarios(query, archetype, limit)` 查询已安装的场景、物理签名和真实游玩局数。
+4. `write_training_prescription(playlist_name, diagnosis_focus, items)` 写入 KovaaK's 练习清单目录及
+   AI Coach 的 state/coach_state.json。服务端决定写入位置。
 
 运行方式（stdio，供 Claude Desktop / Cursor / Antigravity 等 MCP 客户端；官方 `mcp` 要求 Python ≥ 3.10，
 请先准备一个 Python 3.10+ 环境并 `pip install mcp`）：
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -425,6 +426,7 @@ def _build_replay_ai_digest_py(
     start_sec: Optional[float] = None,
     end_sec: Optional[float] = None,
     max_micro_replays: int = 15,
+    is_beam: bool = False,
 ) -> Dict[str, Any]:
     """把 125Hz `.replay.json` 重建为高信息密度、低 Token 的 AI 教练时序摘要与微距回放切片。"""
     tier_u = (tier or "L2").strip().upper()
@@ -438,13 +440,13 @@ def _build_replay_ai_digest_py(
     w0 = 0
     while w0 < duration_ms and frames:
         w1 = min(w0 + step_ms, duration_ms)
+        is_last_window = w1 >= duration_ms
         w_frames = [f for f in frames if w0 <= f["t_ms"] <= w1]
         spds: List[float] = []
         on_cnt = 0
-        probe_cnt = 0
+        valid_proj_cnt = 0
         for idx in range(0, len(w_frames), max(1, len(w_frames) // 40)):
             fc = w_frames[idx]
-            probe_cnt += 1
             if idx > 0:
                 spds.append(_angular_speed_py(w_frames[idx - 1], fc))
             puid = fc["primary_uid"]
@@ -453,6 +455,7 @@ def _build_replay_ai_digest_py(
             if tpos and meta:
                 off = _project_ray_to_target_plane_py(fc["cam_pos"], tpos, fc["pitch_deg"], fc["yaw_deg"])
                 if off:
+                    valid_proj_cnt += 1
                     _, _, rn = _shape_r_norm_py(
                         off[0],
                         off[1],
@@ -462,18 +465,27 @@ def _build_replay_ai_digest_py(
                     )
                     if rn <= 1.0:
                         on_cnt += 1
-        w_evs = [e for e in events if isinstance(e, dict) and w0 <= int(e.get("t_offset_ms") or 0) < w1]
-        pacing_2s.append(
-            {
-                "window_s": f"{w0/1000:.0f}-{w1/1000:.0f}s",
-                "avg_spd_deg_s": round(sum(spds) / len(spds), 1) if spds else 0.0,
-                "peak_spd_deg_s": round(max(spds), 1) if spds else 0.0,
-                "on_target_pct": round(on_cnt * 100.0 / probe_cnt, 1) if probe_cnt > 0 else 0.0,
-                "kills": sum(1 for e in w_evs if e.get("event_kind") == 2),
-                "hits": sum(1 for e in w_evs if e.get("event_kind") == 1),
-                "misses": sum(1 for e in w_evs if e.get("event_kind") == 0),
-            }
-        )
+        w_evs = [
+            e
+            for e in events
+            if isinstance(e, dict)
+            and (
+                w0 <= int(e.get("t_offset_ms") or 0) <= w1
+                if is_last_window
+                else w0 <= int(e.get("t_offset_ms") or 0) < w1
+            )
+        ]
+        pacing_row: Dict[str, Any] = {
+            "window_s": f"{w0/1000:.0f}-{w1/1000:.0f}s",
+            "avg_spd_deg_s": round(sum(spds) / len(spds), 1) if spds else 0.0,
+            "peak_spd_deg_s": round(max(spds), 1) if spds else 0.0,
+            "on_target_pct": round(on_cnt * 100.0 / valid_proj_cnt, 1) if valid_proj_cnt > 0 else None,
+            "valid_proj_samples": valid_proj_cnt,
+            "kills": sum(1 for e in w_evs if e.get("event_kind") == 2),
+            "hits": None if is_beam else sum(1 for e in w_evs if e.get("event_kind") == 1),
+            "misses": None if is_beam else sum(1 for e in w_evs if e.get("event_kind") == 0),
+        }
+        pacing_2s.append(pacing_row)
         w0 += step_ms
 
     # 2. 空枪前 350ms 靶面微距慢动作回放（还原 -320ms -> -160ms -> -80ms -> -40ms -> -16ms -> 0ms 轨迹）
@@ -524,9 +536,12 @@ def _build_replay_ai_digest_py(
 
     out: Dict[str, Any] = {
         "tier": tier_u,
+        "is_beam_tracking_session": is_beam,
         "pacing_2s_windows": pacing_2s,
         "miss_micro_replays_350ms": micro_replays,
     }
+    if is_beam:
+        out["shot_events_note"] = "beam_tracking_use_integrity_check_totals"
 
     # 3. 若请求了 L3 或指定了 [start_sec, end_sec] 区间，附带紧凑 CSV 连续预投影轨迹流
     if (tier_u == "L3" or start_sec is not None or end_sec is not None) and frames:
@@ -577,17 +592,26 @@ def _replay_summary(
     replay_tier: str = "L2",
     replay_start_sec: Optional[float] = None,
     replay_end_sec: Optional[float] = None,
+    is_beam: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """读取回放侧车摘要，并按 replay_tier (L1/L2/L3) 提取 2s 节奏流、空枪前 350ms 微距回放或连续轨迹。"""
     if not isinstance(replay_name, str) or not replay_name.strip():
         return None
     sidecar = report_path.parent / replay_name
+    sidecar_source = "same_dir"
     if not sidecar.is_file():
         # 兼容从 exported_sessions/<date>/ 回退到 output/sessions/<date>/ 查找同文件名侧车
         alt = project_root() / "output" / "sessions" / report_path.parent.name / replay_name
         if alt.is_file():
             sidecar = alt
-    summary: Dict[str, Any] = {"file": replay_name, "exists": sidecar.is_file()}
+            sidecar_source = "fallback_sessions_dir"
+        else:
+            sidecar_source = "missing"
+    summary: Dict[str, Any] = {
+        "file": replay_name,
+        "exists": sidecar.is_file(),
+        "sidecar_source": sidecar_source,
+    }
     if not sidecar.is_file():
         return summary
     try:
@@ -609,6 +633,7 @@ def _replay_summary(
                     tier=tier_u,
                     start_sec=replay_start_sec,
                     end_sec=replay_end_sec,
+                    is_beam=is_beam,
                 )
     except (OSError, ValueError):
         summary["parse_error"] = True
@@ -808,6 +833,7 @@ def read_telemetry_data(
         replay_tier="L1" if can_reuse_embedded else effective_tier,
         replay_start_sec=replay_start_sec,
         replay_end_sec=replay_end_sec,
+        is_beam=bool(data.get("is_beam_tracking_session")),
     )
     if can_reuse_embedded:
         if replay_summary_obj is None:
@@ -942,6 +968,56 @@ def read_telemetry_data(
     return result
 
 
+def _coach_module() -> Any:
+    """从服务自带模板或部署在服务旁的 Coach 工作区加载共用实现。"""
+    server_dir = Path(__file__).resolve().parent
+    for directory in (server_dir / "assets" / "ai_coach_template", server_dir, server_dir / "output" / "ai coach"):
+        if (directory / "ac_brief.py").is_file():
+            if str(directory) not in sys.path:
+                sys.path.insert(0, str(directory))
+            import ac_brief
+            return ac_brief
+    raise FileNotFoundError("服务目录中找不到 AI Coach 的 ac_brief.py")
+
+
+def _coach_workspace() -> Path:
+    root = project_root()
+    if (root / "output").is_dir() or (root / "assets" / "ai_coach_template").is_dir():
+        return root / "output" / "ai coach"
+    return Path.cwd()
+
+
+def list_local_scenarios(query: str = "", archetype: str = "", limit: int = 40) -> Dict[str, Any]:
+    """只读查询本机 .sce 的真实文件名、物理题型、物理签名与 Route 3 游玩局数。"""
+    try:
+        coach = _coach_module()
+        rows = coach.local_scenario_catalog(query, archetype, limit, coach_dir=str(_coach_workspace()))
+        return {
+            "status": "ok", "scenario_dirs": [coach.pp.KOVAAK_LOCAL_SCE_DIR, coach.pp.KOVAAK_WORKSHOP_SCE_DIR],
+            "count": len(rows), "scenarios": rows,
+        }
+    except (ImportError, OSError, ValueError) as exc:
+        return _error(str(exc))
+
+
+def write_training_prescription(
+    playlist_name: str, diagnosis_focus: str, items: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """将 1 至 8 项练习写入 KovaaK's 练习清单与当前进度账本。每项含 scenario_name、target_runs（正整数）、
+    target_metric_goal（指标阈值）和 action_cue（动作口诀）。返回实际文件路径与场景数。
+    """
+    try:
+        coach = _coach_module()
+        # 客户端仅提供练习清单名和练习内容。共用写入器在任何写入前校验文件名及路径重定向。
+        state = _coach_workspace() / "state" / "coach_state.json"
+        return coach.write_kovaaks_playlist_and_prescription(
+            playlist_name, diagnosis_focus, items, state_path=str(state),
+            playlists_dirs=coach.resolve_kovaaks_playlists_dirs(),
+        )
+    except (ImportError, OSError, ValueError) as exc:
+        return _error(str(exc))
+
+
 # ---------------------------------------------------------------------------
 # MCP 注册（官方 mcp SDK 缺失时允许纯函数自检，不阻断模块导入）
 # ---------------------------------------------------------------------------
@@ -956,8 +1032,10 @@ except Exception:  # noqa: BLE001 - SDK 未安装时降级为纯函数模式
     _ServerClass = None  # type: ignore
 
 SERVER_INSTRUCTIONS = (
-    "KovaaK's Telemetry 只读遥测服务：read_telemetry_data 读取 Route 3 单局 JSON 的客观摘要，"
-    "read_project_source 读取仓库内源码/文档行区间。所有路径以项目根目录为边界，只读不写。"
+    "read_telemetry_data 与 read_project_source 分别读取项目内的 Route 3 客观遥测与源码。"
+    "布置练习前先用 list_local_scenarios 核实已安装场景、物理特征与游玩局数。"
+    "再用 write_training_prescription 写入 KovaaK's 练习清单和 AI Coach 的 state/coach_state.json，"
+    "按返回结果报告练习清单文件名与场景数。"
 )
 
 mcp: Any = None
@@ -966,6 +1044,8 @@ if _ServerClass is not None:  # pragma: no cover - 需要安装 mcp 才能执行
     mcp = _ServerClass("kovaaks-telemetry", instructions=SERVER_INSTRUCTIONS)
     mcp.tool()(read_telemetry_data)
     mcp.tool()(read_project_source)
+    mcp.tool()(list_local_scenarios)
+    mcp.tool()(write_training_prescription)
 
 
 def main() -> int:

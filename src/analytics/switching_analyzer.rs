@@ -12,6 +12,8 @@ pub struct KillEvent {
     pub actor_id: u64,
     pub dead_bot_snapshot: BotSnapshot,
     pub ttk_ms: Option<f32>,
+    /// 是否为明确确认的击杀（血量归零或连续采样帧中目标消失），用于区分跨缺口启发式推测
+    pub confirmed: bool,
 }
 
 /// 从帧序列中检测目标击杀事件（目标消失、血量归零或同 actor_id 瞬移重生）并估算 TTK
@@ -24,6 +26,8 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
     let mut last_kill_t_ms: Option<f64> = None;
 
     for k in 1..frames.len() {
+        let dt_ms = frames[k].timestamp_ms - frames[k - 1].timestamp_ms;
+        let has_capture_gap = frames[k].capture_gap || !dt_ms.is_finite() || dt_ms > 50.0;
         let prev_bots = active_bots(&frames[k - 1]);
         let curr_bots = active_bots(&frames[k]);
 
@@ -31,13 +35,21 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
             if prev_bot.health <= 0.0 && prev_bot.max_health > 0.0 {
                 continue;
             }
-            let killed = match curr_bots.iter().find(|b| b.actor_id == prev_bot.actor_id) {
-                None => true,
+            let (killed, confirmed) = match curr_bots.iter().find(|b| b.actor_id == prev_bot.actor_id) {
+                None => (true, !has_capture_gap),
                 Some(curr_bot) => {
                     let hp_dropped_to_zero = prev_bot.health > 0.0 && curr_bot.health <= 0.0;
-                    let respawn_jump =
-                        vec3_norm(vec3_sub(to_f64_3(curr_bot.pos), to_f64_3(prev_bot.pos))) > 50.0;
-                    hp_dropped_to_zero || respawn_jump
+                    // 仅在相邻帧连续且无采集断档时才允许通过 >50cm 位移判定同 Actor 瞬移重生
+                    let respawn_jump = !has_capture_gap
+                        && vec3_norm(vec3_sub(to_f64_3(curr_bot.pos), to_f64_3(prev_bot.pos)))
+                            > 50.0;
+                    if hp_dropped_to_zero {
+                        (true, true)
+                    } else if respawn_jump {
+                        (true, false)
+                    } else {
+                        (false, false)
+                    }
                 }
             };
 
@@ -66,6 +78,7 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
                     actor_id: prev_bot.actor_id,
                     dead_bot_snapshot: *prev_bot,
                     ttk_ms,
+                    confirmed,
                 });
             }
         }
@@ -185,5 +198,48 @@ pub fn analyze_target_switching(
         avg_path_efficiency_ratio,
         avg_overkill_stop_delay_ms,
         nearest_neighbor_selection_optimality_pct,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bot_frame(t_ms: f64, pos_y: f32, active: u8, capture_gap: bool) -> WorldFrameSnapshot {
+        let mut f = WorldFrameSnapshot {
+            timestamp_ms: t_ms,
+            capture_gap,
+            active_bots_count: active,
+            ..Default::default()
+        };
+        if active > 0 {
+            f.bots[0] = BotSnapshot {
+                actor_id: 42,
+                pos: [1000.0, pos_y, 100.0],
+                health: 100.0,
+                max_health: 100.0,
+                radius: 30.0,
+                half_height: 30.0,
+                ..Default::default()
+            };
+        }
+        f
+    }
+
+    #[test]
+    fn detect_kills_ignores_respawn_jump_across_capture_gap_and_records_final_kill_once() {
+        let frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            // 跨 80ms 缺口且发生 >50cm 位移，不得误判为一次击杀
+            bot_frame(80.0, 200.0, 1, false),
+            bot_frame(82.0, 200.0, 1, false),
+            // 最后一靶死亡并保留空靶尾帧，只应记录一次末杀
+            bot_frame(84.0, 200.0, 0, false),
+            bot_frame(86.0, 200.0, 0, false),
+        ];
+        let kills = detect_kills(&frames, &[]);
+        assert_eq!(kills.len(), 1);
+        assert_eq!(kills[0].frame_idx, 3);
+        assert!(kills[0].confirmed);
     }
 }

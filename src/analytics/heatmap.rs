@@ -60,6 +60,67 @@ where
     })
 }
 
+/// 依据启动时的目标角距归入屏幕十五格，正俯仰在上方。
+pub(crate) fn fov_cell(x: f32, y: f32) -> usize {
+    let col = if x < -18.0 {
+        0
+    } else if x < -6.0 {
+        1
+    } else if x <= 6.0 {
+        2
+    } else if x <= 18.0 {
+        3
+    } else {
+        4
+    };
+    let row = if y > 6.0 {
+        0
+    } else if y < -6.0 {
+        2
+    } else {
+        1
+    };
+    row * 5 + col
+}
+
+/// 合并逐发或逐局数据，平均耗时始终以实际发数作分母。
+pub(crate) fn build_fov_grid(
+    samples: impl IntoIterator<Item = (usize, crate::types::FovZoneCell)>,
+    estimated: bool,
+) -> Option<crate::types::FovZoneHeatmapGrid> {
+    let mut cells = vec![crate::types::FovZoneCell::default(); 15];
+    for (idx, src) in samples {
+        let dest = cells.get_mut(idx)?;
+        dest.shots += src.shots;
+        dest.hits += src.hits;
+        dest.avg_ttfm_ms += src.avg_ttfm_ms * src.shots as f32;
+        dest.avg_ttfs_ms += src.avg_ttfs_ms * src.shots as f32;
+    }
+    if cells.iter().all(|c| c.shots == 0) {
+        return None;
+    }
+    let mut outer_time = 0.0;
+    let mut outer_count = 0;
+    for (idx, c) in cells.iter_mut().enumerate() {
+        if c.shots == 0 {
+            continue;
+        }
+        if idx / 5 != 1 || idx % 5 == 0 || idx % 5 == 4 {
+            outer_time += c.avg_ttfm_ms;
+            outer_count += c.shots;
+        }
+        c.acc_pct = 100.0 * c.hits as f32 / c.shots as f32;
+        c.avg_ttfm_ms /= c.shots as f32;
+        c.avg_ttfs_ms /= c.shots as f32;
+    }
+    Some(crate::types::FovZoneHeatmapGrid {
+        center_ttfm_ms: cells[7].avg_ttfm_ms,
+        peripheral_ttfm_ms: outer_time / outer_count.max(1) as f32,
+        cells,
+        estimated,
+    })
+}
+
 /// 基于 3D 靶面归一化投影 (u_norm, v_norm, r_norm) 构建命中热力图与脱靶方向玫瑰图
 pub fn compute_accuracy_heatmap(shots: &[DetectedShot]) -> AccuracyHeatmap {
     let mut heatmap = AccuracyHeatmap {
@@ -273,5 +334,30 @@ mod tests {
         assert_eq!(grid.cells[23 * 24 + 23], 1);
         // 原点 (0.0, 0.0) 落入中心格 (row=12, col=12)
         assert_eq!(grid.cells[12 * 24 + 12], 1);
+    }
+}
+
+#[cfg(test)]
+mod fov_tests {
+    use super::*;
+    #[test]
+    fn exact_zone_edges_and_legacy_defaults() {
+        assert_eq!(fov_cell(-6.0, 6.0), 7);
+        assert_eq!(fov_cell(18.0, -6.0), 8);
+        assert_eq!(fov_cell(-18.1, 7.0), 0);
+        let mut old = serde_json::to_value(AccuracyHeatmap::default()).unwrap();
+        old.as_object_mut().unwrap().remove("fov_zone_grid");
+        assert!(serde_json::from_value::<AccuracyHeatmap>(old)
+            .unwrap()
+            .fov_zone_grid
+            .is_none());
+        let mut old = serde_json::to_value(crate::types::TrackingAnalysis::default()).unwrap();
+        old.as_object_mut().unwrap().remove("observed_ms");
+        assert_eq!(
+            serde_json::from_value::<crate::types::TrackingAnalysis>(old)
+                .unwrap()
+                .observed_ms,
+            0.0
+        );
     }
 }

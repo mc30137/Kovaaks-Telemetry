@@ -39,7 +39,67 @@ impl TelemetryTab for MechanicsFatigueTab {
         // 光束逐 tick 会话：转火效率、点击前牵拉罗盘都建立在「一次开火 = 一次点击」之上，
         // 光束 tick 口径下无物理意义，自动隐藏点击口径。
         // 其中「连续跟靶」展示跟靶同步动力学；「光束转火 / 点射」无跟靶段，只保留平滑度与疲劳。
+        let seg = &report.intra_run_fatigue_segments;
+        let first_last = seg.first().zip(seg.last()).filter(|_| seg.len() >= 2);
+        let mut msg = first_last.map_or_else(
+            || tr(lang, "分段样本不足。", "Too few intervals.").into(),
+            |(a, b)| {
+                let d = b.acc_pct - a.acc_pct;
+                format!(
+                    "{} {d:+.1} pp",
+                    tr(
+                        lang,
+                        "末段相对首段命中率",
+                        "Accuracy change from first to last interval"
+                    )
+                )
+            },
+        );
         let is_beam_tick = is_beam_tick_session(report);
+        if !is_beam_tick && !report.shot_events.is_empty() {
+            let drift = report
+                .smoothness_and_mechanics
+                .click_disturbance
+                .avg_pre_click_12ms_drift_norm;
+            msg.push_str(&format!(
+                " · {} {drift:.2} R",
+                tr(lang, "开火前 12 ms 位移", "Drift in last 12 ms")
+            ));
+        }
+        let drift = report
+            .smoothness_and_mechanics
+            .click_disturbance
+            .avg_pre_click_12ms_drift_norm;
+        let advice = if !is_beam_tick && report.shot_events.len() >= 5 && drift > 0.15 {
+            Some(tr(
+                lang,
+                "按键前准星移动较大，试着放松食指后轻按。",
+                "The crosshair moves before the click. Try a lighter press.",
+            ))
+        } else if first_last.is_some_and(|(a, b)| b.acc_pct + 5.0 < a.acc_pct) {
+            Some(if is_beam_tick {
+                tr(
+                    lang,
+                    "后半程在靶/命中有所下降，注意局末放松握持并保持视线盯紧目标。",
+                    "Late-run accuracy dipped; keep grip relaxed and eyes locked on the target through the finish.",
+                )
+            } else {
+                tr(
+                    lang,
+                    "后程命中下降，下一局后半段先放慢节奏。",
+                    "Accuracy fell late in the run. Ease the pace in the second half.",
+                )
+            })
+        } else {
+            None
+        };
+        crate::gui::widgets::render_tab_verdict_strip(
+            ui,
+            palette::accent(),
+            tr(lang, "后程与按键", "Fatigue and clicks"),
+            &msg,
+            advice,
+        );
         let tracking_ok = is_continuous_beam_tracking(report);
 
         // 任务包 E 起，光束会话在解算层就整体抑制伪甩枪事件，`shot_events` 可能为 0 条；
@@ -447,6 +507,31 @@ fn draw_fatigue_segments_section(ui: &mut egui::Ui, segments: &[FatigueSegment],
             None,
         );
     });
+    let id = ui.make_persistent_id("fatigue_raw");
+    let mut open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    if crate::gui::widgets::raw_table_toggle(ui, &mut open, lang) {
+        egui::Grid::new(id).striped(true).show(ui, |ui| {
+            for label in [
+                tr(lang, "分段", "Interval"),
+                tr(lang, "命中率", "Accuracy"),
+                "TTK",
+                "TTFM",
+                "LDLJ",
+            ] {
+                ui.strong(label);
+            }
+            ui.end_row();
+            for (label, s) in labels.iter().zip(segments) {
+                ui.label(label);
+                ui.label(format!("{:.1}%", s.acc_pct));
+                ui.label(format!("{:.0} ms", s.avg_ttk_ms));
+                ui.label(format!("{:.0} ms", s.ttfm_ms));
+                ui.label(format!("{:.2}", s.ldlj));
+                ui.end_row();
+            }
+        });
+    }
+    ui.data_mut(|d| d.insert_temp(id, open));
 }
 
 /// 非点击口径视图：跟靶同步动力学 / 口径说明 + 平滑度 + 局内分段疲劳。

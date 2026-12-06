@@ -484,10 +484,21 @@ impl TelemetryTab for TimelineInspectorTab {
                                             }),
                                     );
 
-                                    if ui.small_button(tr(lang, "定位", "Locate")).clicked() {
-                                        *ctx_state.selected_shot_id = Some(shot.shot_id);
-                                        *ctx_state.requested_tab = Some(ActiveTabId::Heatmap);
-                                    }
+                                    ui.horizontal(|ui| {
+                                        if ctx_state.replay.is_some_and(|r| {
+                                            r.shot_time_ms(shot.shot_id, report).is_some()
+                                        }) && !ctx_state.is_aggregated_view
+                                            && ui
+                                                .small_button(tr(lang, "▶ 慢放", "▶ Slow motion"))
+                                                .clicked()
+                                        {
+                                            *ctx_state.requested_replay_shot = Some(shot.shot_id);
+                                        }
+                                        if ui.small_button(tr(lang, "定位", "Locate")).clicked() {
+                                            *ctx_state.selected_shot_id = Some(shot.shot_id);
+                                            *ctx_state.requested_tab = Some(ActiveTabId::Heatmap);
+                                        }
+                                    });
                                     ui.end_row();
                                 }
                             });

@@ -298,15 +298,26 @@ pub enum CounterDropOutcome {
 /// 本状态机要求回落**持续**超过 `RESET_CONFIRM_MS` 才确认，期间恢复则判定为抖动。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CounterDropGuard {
-    /// 待确认的回落：`(回落发生帧的单调时间戳 ms, 回落前累计开火数)`
-    pending: Option<(f64, u32)>,
+    /// 待确认回落的起始毫秒数与回落前的开火、命中高水位。
+    pending: Option<(f64, (u32, u32))>,
 }
 
 impl CounterDropGuard {
     /// 推进状态机：`current` 为本帧累计开火数，`prev` 为上一帧累计开火数。
     pub fn observe(&mut self, timestamp_ms: f64, current: u32, prev: u32) -> CounterDropOutcome {
-        if let Some((reset_t_ms, prev_value)) = self.pending {
-            if current >= prev_value {
+        self.observe_counts(timestamp_ms, (current, 0), (prev, 0))
+    }
+
+    /// 两项计数均恢复至回落前的水平，才判作抖动。
+    pub fn observe_counts(
+        &mut self,
+        timestamp_ms: f64,
+        current: (u32, u32),
+        prev: (u32, u32),
+    ) -> CounterDropOutcome {
+        if let Some((reset_t_ms, baseline)) = self.pending {
+            let prev_value = baseline.0;
+            if current.0 >= baseline.0 && current.1 >= baseline.1 {
                 // 已恢复到回落前水平 => 单帧误读
                 self.pending = None;
                 return CounterDropOutcome::Recovered { prev_value };
@@ -321,7 +332,7 @@ impl CounterDropGuard {
             return CounterDropOutcome::Pending;
         }
 
-        if current < prev && prev > 0 {
+        if current.0 < prev.0 || current.1 < prev.1 {
             self.pending = Some((timestamp_ms, prev));
             return CounterDropOutcome::Pending;
         }
@@ -330,6 +341,10 @@ impl CounterDropGuard {
 
     /// 是否存在待确认的回落（供诊断用）。
     pub fn has_pending(&self) -> bool {
+        self.is_pending()
+    }
+
+    pub fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
 
@@ -375,6 +390,13 @@ pub struct CompletedRoundFrames {
     pub window_end_epoch_ms: u64,
     /// 计数器跨度（末帧 − 首帧，口径与 `span_shots` 一致）。
     pub counter_fired_span: u32,
+    pub counter_hit_span: u32,
+    pub start_cm360: Option<f32>,
+    pub first_fired: u32,
+    pub last_fired: u32,
+    pub first_hit: u32,
+    pub last_hit: u32,
+    monotone: bool,
 }
 
 impl CompletedRoundFrames {
@@ -388,13 +410,34 @@ impl CompletedRoundFrames {
         };
         let window_start_epoch_ms = frames.first().map(to_epoch).unwrap_or(daemon_start_epoch_ms);
         let window_end_epoch_ms = frames.last().map(to_epoch).unwrap_or(daemon_start_epoch_ms);
-        let counter_fired_span = span_shots(&frames);
+        let mut valid = frames.iter().filter(|f| f.weapon_counter_valid);
+        let first = valid.next();
+        let (first_fired, first_hit) = first
+            .map(|f| (f.shots_fired_total, f.shots_hit_total))
+            .unwrap_or_default();
+        let mut last = (first_fired, first_hit);
+        let mut monotone = first.is_some();
+        for f in valid {
+            let current = (f.shots_fired_total, f.shots_hit_total);
+            monotone &= current.0 >= last.0
+                && current.1 >= last.1
+                && first.is_some_and(|start| f.weapon_actor_id == start.weapon_actor_id);
+            last = current;
+        }
+        let (last_fired, last_hit) = last;
         Self {
             queued_ticks,
             frames,
             window_start_epoch_ms,
             window_end_epoch_ms,
-            counter_fired_span,
+            counter_fired_span: last_fired.saturating_sub(first_fired),
+            counter_hit_span: last_hit.saturating_sub(first_hit),
+            start_cm360: None,
+            first_fired,
+            first_hit,
+            last_fired,
+            last_hit,
+            monotone,
         }
     }
 
@@ -495,16 +538,22 @@ pub fn parse_iso8601_epoch_ms(s: &str) -> Option<u64> {
 
 /// 从官方汇总推算该回合的结束时刻（Unix epoch 毫秒）。
 ///
-/// 契约：`timestamp_utc` 为回合**开始**时刻，因此结束时刻 = 开始 + `duration_sec`。
-/// 解析失败或时长非法时返回 `None`，由调用方退化为「当前墙钟」锚点。
+/// 优先采用采集时记录的真实结束时刻。旧短局仅在没有长预算时回退到开始时间加墙钟跨度。
 pub fn perf_end_epoch_ms(perf: &OfficialPerfSummary) -> Option<u64> {
+    if let Some(end) = perf.wall_end_epoch_ms.and_then(|ms| u64::try_from(ms).ok()) {
+        return Some(end);
+    }
     let start = parse_iso8601_epoch_ms(&perf.timestamp_utc)?;
-    let dur_ms = if perf.duration_sec.is_finite() && perf.duration_sec > 0.0 {
-        (perf.duration_sec * 1000.0) as u64
+    let pause = perf.pauses.map_or(0.0, |(_, sec)| sec);
+    let active = if is_usable_csv_duration(perf.csv_wall_duration_sec) {
+        perf.csv_wall_duration_sec
+    } else if perf.duration_sec <= 300.0 && perf.scenario_budget_sec <= 300.0 {
+        perf.duration_sec
     } else {
-        0
+        return None;
     };
-    Some(start.saturating_add(dur_ms))
+    let wall = active + pause;
+    (wall.is_finite() && wall > 0.0).then(|| start.saturating_add((wall * 1000.0).round() as u64))
 }
 
 /// 淘汰过期候选（帧窗结束至今超过 `STASH_EXPIRE_MS`），返回被淘汰的数量。
@@ -526,61 +575,98 @@ pub fn insert_round_sorted(queue: &mut VecDeque<CompletedRoundFrames>, item: Com
     queue.insert(pos, item);
 }
 
-/// 为到达的 `.perf` 选择对应回合的候选索引（纯函数，便于单元测试）。
-///
-/// 决策顺序：
-/// 1. **时间邻近集合**：帧窗 `[start, end]` 与 `.perf` 结束时刻相差不超过 `PERF_WINDOW_TOLERANCE_MS`
-///    （缺少时间锚点时退化为「最近 `PERF_ANCHOR_FALLBACK_MS` 内结束」）；
-/// 2. 邻近集合内按 **开火数亲和度** `|counter_fired_span − 官方开火数|` 择优，并列取帧窗更晚者；
-/// 3. 邻近集合为空（锚点缺失或全部远离）时，退化为**全候选**按亲和度择优，并列取更晚者；
-/// 4. 候选为空返回 `None`。
-///
-/// 该顺序保证：废局孤儿 stash 的跨度与官方相差极大，绝不会被优先选中；
-/// 而同一场景连续多局跨度接近时，由「时间邻近 + 取更晚者」保证取到刚结束的那一局。
+/// 旧调用只提供开火数；实机配对同时传入官方开火和命中数。
+pub struct PairingCounts {
+    fired: u32,
+    hit: Option<u32>,
+}
+
+impl From<u32> for PairingCounts {
+    fn from(fired: u32) -> Self {
+        Self { fired, hit: None }
+    }
+}
+
+impl From<(u32, u32)> for PairingCounts {
+    fn from((fired, hit): (u32, u32)) -> Self {
+        Self {
+            fired,
+            hit: Some(hit),
+        }
+    }
+}
+
+/// 先限制墙钟邻域，再比较开火与命中跨度之差；同分时取结束时刻更近的候选。
 pub fn select_round_index_for_perf(
     candidates: &[CompletedRoundFrames],
-    official_shots_fired: u32,
-    perf_end_epoch_ms: Option<u64>,
-    now_epoch_ms: u64,
+    counts: impl Into<PairingCounts>,
+    end: Option<u64>,
+    now: u64,
 ) -> Option<usize> {
-    if candidates.is_empty() {
-        return None;
+    let counts = counts.into();
+    candidates
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, c)| c.pairing_rank(counts.fired, counts.hit, end, now))
+        .map(|(i, _)| i)
+}
+
+impl CompletedRoundFrames {
+    /// 两段同枪单调帧窗的衔接点，联合跨度须与官方两项计数吻合。
+    pub fn continuation_error(&self, live: &Self, fired: u32, hit: u32) -> Option<u64> {
+        let a = self.frames.iter().rfind(|f| f.weapon_counter_valid)?;
+        let b = live.frames.iter().find(|f| f.weapon_counter_valid)?;
+        let gap = b.timestamp_ms - a.timestamp_ms;
+        if !self.monotone
+            || !live.monotone
+            || gap <= 0.0
+            || gap > MERGE_MAX_GAP_MS
+            || a.weapon_actor_id != b.weapon_actor_id
+            || self.last_fired > live.first_fired
+            || self.last_hit > live.first_hit
+        {
+            return None;
+        }
+        let df = (live.last_fired - self.first_fired).abs_diff(fired);
+        let dh = (live.last_hit - self.first_hit).abs_diff(hit);
+        (df <= SHOT_TOLERANCE && dh <= SHOT_TOLERANCE).then_some(u64::from(df) + u64::from(dh))
     }
 
-    let is_near = |c: &CompletedRoundFrames| -> bool {
-        match perf_end_epoch_ms {
-            Some(p) => {
-                c.window_start_epoch_ms <= p.saturating_add(PERF_WINDOW_TOLERANCE_MS)
-                    && c.window_end_epoch_ms.saturating_add(PERF_WINDOW_TOLERANCE_MS) >= p
+    pub fn pairing_rank(
+        &self,
+        fired: u32,
+        hit: Option<u32>,
+        end: Option<u64>,
+        now: u64,
+    ) -> (bool, u64, u64, std::cmp::Reverse<u64>) {
+        let near = match end {
+            Some(t) => {
+                self.window_start_epoch_ms <= t.saturating_add(PERF_WINDOW_TOLERANCE_MS)
+                    && t <= self
+                        .window_end_epoch_ms
+                        .saturating_add(PERF_WINDOW_TOLERANCE_MS)
             }
-            None => c.age_ms(now_epoch_ms) <= PERF_ANCHOR_FALLBACK_MS,
-        }
-    };
-
-    let mut best: Option<(usize, u32, u64)> = None;
-    let consider = |i: usize, c: &CompletedRoundFrames, best: &mut Option<(usize, u32, u64)>| {
-        let diff = c.counter_fired_span.abs_diff(official_shots_fired);
-        let better = match *best {
-            None => true,
-            // 亲和度更小者胜；并列时取帧窗更晚者（刚结束的回合）
-            Some((_, bd, b_end)) => diff < bd || (diff == bd && c.window_end_epoch_ms > b_end),
+            None => self.age_ms(now) <= PERF_ANCHOR_FALLBACK_MS,
         };
-        if better {
-            *best = Some((i, diff, c.window_end_epoch_ms));
+        let error = |f: u32, h: u32| {
+            u64::from(f.abs_diff(fired)) + u64::from(hit.map_or(0, |v| h.abs_diff(v)))
+        };
+        // 同等误差时优先直接覆盖完整计数跨度的帧窗。
+        let mut diff = 2 * error(self.counter_fired_span, self.counter_hit_span);
+        if self.monotone
+            && self.first_fired > 0
+            && self.last_fired.abs_diff(fired) <= SHOT_TOLERANCE
+            && hit.is_none_or(|h| self.last_hit.abs_diff(h) <= SHOT_TOLERANCE)
+        {
+            diff = diff.min(2 * error(self.last_fired, self.last_hit) + 1);
         }
-    };
-
-    for (i, c) in candidates.iter().enumerate() {
-        if is_near(c) {
-            consider(i, c, &mut best);
-        }
+        (
+            !near,
+            diff,
+            self.window_end_epoch_ms.abs_diff(end.unwrap_or(now)),
+            std::cmp::Reverse(self.window_end_epoch_ms),
+        )
     }
-    if best.is_none() {
-        for (i, c) in candidates.iter().enumerate() {
-            consider(i, c, &mut best);
-        }
-    }
-    best.map(|(i, _, _)| i)
 }
 
 struct PendingPerformance {
@@ -719,8 +805,13 @@ impl PerfWatcher {
         }
 
         // ---- 1b) 为主成绩 `.perf` 等待配套 `Stats.csv`（补读暂停计数/时长），到期不阻塞后续回合 ----
-        let wait = self.csv_grace.min(COMPANION_CSV_GRACE);
         while let Some(mut pending) = self.pending_perfs.pop_front() {
+            // 长预算场景（如 1000s Air Pure）配套 Stats.csv 可能稍晚落盘，给予完整 csv_grace 宽限
+            let wait = if pending.summary.duration_sec > 300.0 {
+                self.csv_grace
+            } else {
+                self.csv_grace.min(COMPANION_CSV_GRACE)
+            };
             // enrich_from_stats_csv 可能部分修改字段后才报错，必须先在副本上尝试，保持原 summary 完整
             let mut enriched = pending.summary.clone();
             if enrich_from_stats_csv(&pending.csv_path, &mut enriched).is_ok() {
@@ -730,7 +821,9 @@ impl PerfWatcher {
                 break;
             }
             self.pending_csvs.remove(&pending.csv_path);
-            self.known_csvs.insert(pending.csv_path);
+            if pending.csv_path.is_file() {
+                self.known_csvs.insert(pending.csv_path);
+            }
             out.push((pending.round_id, pending.summary));
         }
 
@@ -783,7 +876,14 @@ impl PerfWatcher {
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0)
                     });
-                let start_ms = end_ms.saturating_sub((summary.duration_sec * 1000.0) as u64);
+                summary.wall_end_epoch_ms = i64::try_from(end_ms).ok();
+                let active_sec = if is_usable_csv_duration(summary.csv_wall_duration_sec) {
+                    summary.csv_wall_duration_sec
+                } else {
+                    summary.duration_sec
+                };
+                let wall_sec = active_sec + summary.pauses.map_or(0.0, |(_, sec)| sec);
+                let start_ms = end_ms.saturating_sub((wall_sec * 1000.0).round() as u64);
                 summary.timestamp_utc = format_epoch_ms_iso8601(start_ms);
                 self.known_csvs.insert(csv_path.clone());
                 self.pending_csvs.remove(&csv_path);
@@ -833,12 +933,12 @@ pub fn format_epoch_ms_iso8601(epoch_ms: u64) -> String {
 /// 帧窗内的遥测开火增量：末帧累计开火数减首帧累计开火数（饱和减法）。
 /// 对从 0 开始的完整回合即为总开火数；对中途截断的帧窗则为窗内增量。
 pub fn span_shots(frames: &[WorldFrameSnapshot]) -> u32 {
-    if frames.len() < 2 {
-        return 0;
-    }
-    frames[frames.len() - 1]
-        .shots_fired_total
-        .saturating_sub(frames[0].shots_fired_total)
+    let mut valid = frames.iter().filter(|f| f.weapon_counter_valid);
+    let Some(first) = valid.next() else { return 0 };
+    valid.next_back().map_or(0, |last| {
+        last.shots_fired_total
+            .saturating_sub(first.shots_fired_total)
+    })
 }
 
 /// stash 是否可直接用于本局对账：非空、年龄未超限、开火增量与官方偏差 ≤ ±1。
@@ -865,6 +965,25 @@ pub struct ReconcilePick {
     pub unused_stash: Option<Vec<WorldFrameSnapshot>>,
 }
 
+/// 结合开局盲窗基线评估帧窗的等效开火数：
+/// 若帧窗计数器单调不减且首帧开火 > 0、末帧绝对值与官方偏差 <= ±1（典型如开局盲窗基线补偿场景），
+/// 视作与官方等价，避免被旧废局 stash 抢占。
+fn effective_round_fired(frames: &[WorldFrameSnapshot], official_fired: u32) -> u32 {
+    let span = span_shots(frames);
+    if frames.len() >= 2
+        && frames[0].shots_fired_total > 0
+        && frames
+            .windows(2)
+            .all(|w| w[1].shots_fired_total >= w[0].shots_fired_total)
+    {
+        let last_fired = frames[frames.len() - 1].shots_fired_total;
+        if last_fired.abs_diff(official_fired) <= SHOT_TOLERANCE {
+            return last_fired;
+        }
+    }
+    span
+}
+
 /// 在 stash 未直接匹配时，综合 stash 与已排空的 ring 选择最优帧窗。
 ///
 /// 决策顺序：
@@ -883,39 +1002,45 @@ pub fn pick_frames_for_perf(
     official_fired: u32,
 ) -> ReconcilePick {
     let stash = stash.filter(|(age_ms, _)| *age_ms <= STASH_EXPIRE_MS);
-    let ring_span = span_shots(&ring);
+    let ring_eff = effective_round_fired(&ring, official_fired);
 
     if let Some((_age_ms, st)) = stash {
-        let st_span = span_shots(&st);
+        let st_eff = effective_round_fired(&st, official_fired);
 
-        // 1) 尝试连续合并
+        // 1) 尝试连续合并（兼容 ring 开头因武器瞬时读失败产生的短暂 0 值前缀）
         if !st.is_empty() && !ring.is_empty() {
             let a = &st[st.len() - 1];
-            let b = &ring[0];
-            let gap_ms = b.timestamp_ms - a.timestamp_ms;
-            if gap_ms > 0.0
-                && gap_ms <= MERGE_MAX_GAP_MS
-                && b.shots_fired_total >= a.shots_fired_total
-            {
-                let merged_span = ring[ring.len() - 1]
-                    .shots_fired_total
-                    .saturating_sub(st[0].shots_fired_total);
-                if merged_span.abs_diff(official_fired) <= SHOT_TOLERANCE {
-                    let mut frames = st;
-                    frames.extend(ring);
-                    return ReconcilePick {
-                        frames,
-                        ring_leftover: Vec::new(),
-                        reason: "stash+ring 连续合并后与官方开火数匹配",
-                        used_stash: true,
-                        unused_stash: None,
-                    };
+            let merge_start_idx = if ring[0].shots_fired_total >= a.shots_fired_total {
+                Some(0usize)
+            } else {
+                ring.iter()
+                    .position(|f| f.shots_fired_total >= a.shots_fired_total)
+                    .filter(|&idx| ring[..idx].iter().all(|z| z.shots_fired_total == 0))
+            };
+            if let Some(start_idx) = merge_start_idx {
+                let b = &ring[start_idx];
+                let gap_ms = b.timestamp_ms - a.timestamp_ms;
+                if gap_ms > 0.0 && gap_ms <= MERGE_MAX_GAP_MS {
+                    let merged_span = ring[ring.len() - 1]
+                        .shots_fired_total
+                        .saturating_sub(st[0].shots_fired_total);
+                    if merged_span.abs_diff(official_fired) <= SHOT_TOLERANCE {
+                        let mut frames = st;
+                        frames.extend(ring.into_iter().skip(start_idx));
+                        return ReconcilePick {
+                            frames,
+                            ring_leftover: Vec::new(),
+                            reason: "stash+ring 连续合并后与官方开火数匹配",
+                            used_stash: true,
+                            unused_stash: None,
+                        };
+                    }
                 }
             }
         }
 
         // 2) ring 精确匹配官方
-        if !ring.is_empty() && ring_span.abs_diff(official_fired) <= SHOT_TOLERANCE {
+        if !ring.is_empty() && ring_eff.abs_diff(official_fired) <= SHOT_TOLERANCE {
             return ReconcilePick {
                 frames: ring,
                 ring_leftover: Vec::new(),
@@ -926,8 +1051,8 @@ pub fn pick_frames_for_perf(
         }
 
         // 3) stash 更接近官方（或 ring 为空）
-        let st_diff = st_span.abs_diff(official_fired);
-        let rg_diff = ring_span.abs_diff(official_fired);
+        let st_diff = st_eff.abs_diff(official_fired);
+        let rg_diff = ring_eff.abs_diff(official_fired);
         if ring.is_empty() || st_diff <= rg_diff {
             return ReconcilePick {
                 frames: st,
@@ -976,7 +1101,32 @@ pub fn parse_perf_protobuf(path: &Path) -> Result<OfficialPerfSummary, String> {
     open_finished_score(path)
         .and_then(|mut f| f.read_to_end(&mut blob))
         .map_err(|e| e.to_string())?;
-    let top_fields = parse_pb_fields(&blob)?;
+    let mut summary = parse_perf_proto(&blob)?;
+    summary.wall_end_epoch_ms = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok());
+    if summary.timestamp_utc.is_empty() {
+        // 缺少开局时间时由文件落盘时刻估算，墙钟结束锚点单独保留。
+        if let Some(end) = summary
+            .wall_end_epoch_ms
+            .and_then(|ms| u64::try_from(ms).ok())
+        {
+            let duration = if summary.duration_sec <= 300.0 {
+                summary.duration_sec
+            } else {
+                0.0
+            };
+            summary.timestamp_utc =
+                format_epoch_ms_iso8601(end.saturating_sub((duration * 1000.0) as u64));
+        }
+    }
+    Ok(summary)
+}
+
+fn parse_perf_proto(blob: &[u8]) -> Result<OfficialPerfSummary, String> {
+    let top_fields = parse_pb_fields(blob)?;
 
     let mut summary = OfficialPerfSummary {
         pauses: None,
@@ -987,76 +1137,72 @@ pub fn parse_perf_protobuf(path: &Path) -> Result<OfficialPerfSummary, String> {
 
     for (fn_num, wire_type, val) in top_fields {
         if fn_num == 1 && wire_type == 2 {
-            // Header message
-            if let PbValue::Bytes(hbytes) = val {
-                if let Ok(hfields) = parse_pb_fields(hbytes) {
-                    for (hfn, hwt, hval) in hfields {
-                        match (hfn, hwt, hval) {
-                            (1, 2, PbValue::Bytes(b)) => {
-                                summary.scenario_name = String::from_utf8_lossy(b).into_owned();
+            let PbValue::Bytes(header) = val else {
+                unreachable!()
+            };
+            for (number, wire, value) in parse_pb_fields(header)? {
+                match (number, wire, value) {
+                    (1, 2, PbValue::Bytes(b)) => {
+                        summary.scenario_name = String::from_utf8_lossy(b).into_owned()
+                    }
+                    (2, 2, PbValue::Bytes(b)) => {
+                        summary.scenario_hash = String::from_utf8_lossy(b).into_owned()
+                    }
+                    (3, 0, PbValue::Varint(ts)) => {
+                        summary.timestamp_utc = format_epoch_ms_iso8601(ts)
+                    }
+                    (5, 2, PbValue::Bytes(params)) => {
+                        for field in parse_pb_fields(params)? {
+                            if let (1, 5, PbValue::Fixed32(duration)) = field {
+                                summary.duration_sec = f64::from(duration);
                             }
-                            (2, 2, PbValue::Bytes(b)) => {
-                                summary.scenario_hash = String::from_utf8_lossy(b).into_owned();
-                            }
-                            (3, 0, PbValue::Varint(ts)) => {
-                                // 契约修复（瓶颈 3）：毫秒时间戳统一转为 ISO-8601 UTC 字符串
-                                summary.timestamp_utc = format_epoch_ms_iso8601(ts);
-                            }
-                            (5, 2, PbValue::Bytes(pbytes)) => {
-                                if let Ok(pfields) = parse_pb_fields(pbytes) {
-                                    for (pfn, pwt, pval) in pfields {
-                                        if pfn == 1 && pwt == 5 {
-                                            if let PbValue::Fixed32(f) = pval {
-                                                summary.duration_sec = f as f64;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
                         }
                     }
+                    _ => {}
                 }
             }
-        } else if fn_num == 2 && wire_type == 2 {
-            // Event message
-            if let PbValue::Bytes(ebytes) = val {
-                if let Ok(efields) = parse_pb_fields(ebytes) {
-                    for (efn, ewt, eval) in efields {
-                        if ewt == 2 {
-                            if let PbValue::Bytes(sub) = eval {
-                                if let Ok(sfields) = parse_pb_fields(sub) {
-                                    if let Some((_, _, sval)) = sfields.first() {
-                                        match efn {
-                                            2 => {
-                                                if let PbValue::Varint(v) = sval {
-                                                    summary.official_shots_fired += *v as u32;
-                                                }
-                                            }
-                                            3 => {
-                                                if let PbValue::Varint(v) = sval {
-                                                    summary.official_shots_hit += *v as u32;
-                                                }
-                                            }
-                                            7 => match sval {
-                                                PbValue::Fixed32(f) => summary.official_score += *f,
-                                                PbValue::Varint(v) => {
-                                                    summary.official_score += *v as f32
-                                                }
-                                                _ => {}
-                                            },
-                                            8 => {
-                                                if let PbValue::Varint(v) = sval {
-                                                    summary.official_kills += *v as u32;
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
+        } else if fn_num == 2 {
+            let PbValue::Bytes(event) = val else {
+                return Err("事件消息类型错误".into());
+            };
+            for (kind, _, payload) in parse_pb_fields(event)? {
+                if !matches!(kind, 2 | 3 | 7 | 8) {
+                    continue;
+                }
+                let PbValue::Bytes(inner) = payload else {
+                    return Err("事件载荷类型错误".into());
+                };
+                let fields = parse_pb_fields(inner)?;
+                // 空子消息是省略默认零值的合法编码。扩展字段不能冒充数值字段。
+                let value = fields.into_iter().rev().find(|(number, _, _)| *number == 1);
+                if kind == 7 {
+                    let score = match value {
+                        Some((1, 5, PbValue::Fixed32(v))) => v,
+                        Some((1, 0, PbValue::Varint(v))) => v as f32,
+                        None if inner.is_empty() => 0.0,
+                        _ => return Err("分数事件的数值字段非法".into()),
+                    };
+                    summary.official_score += score;
+                    if !summary.official_score.is_finite() {
+                        return Err("成绩分数非有限".into());
                     }
+                } else {
+                    let count = match value {
+                        Some((1, 0, PbValue::Varint(v))) => {
+                            u32::try_from(v).map_err(|_| "事件计数越界")?
+                        }
+                        None if inner.is_empty() => 0,
+                        _ => return Err("计数事件的数值字段非法".into()),
+                    };
+                    let total = match kind {
+                        2 => &mut summary.official_shots_fired,
+                        3 => &mut summary.official_shots_hit,
+                        _ => {
+                            summary.official_kills_verified = true;
+                            &mut summary.official_kills
+                        }
+                    };
+                    *total = total.checked_add(count).ok_or("累计事件计数越界")?;
                 }
             }
         }
@@ -1065,14 +1211,6 @@ pub fn parse_perf_protobuf(path: &Path) -> Result<OfficialPerfSummary, String> {
     if summary.scenario_name.is_empty() {
         return Err("Incomplete performance header".into());
     }
-    if summary.timestamp_utc.is_empty() {
-        let now_ms = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        summary.timestamp_utc = format_epoch_ms_iso8601(now_ms);
-    }
-
     Ok(summary)
 }
 
@@ -1088,7 +1226,12 @@ fn parse_hms_to_sec_of_day(raw: &str) -> Option<f64> {
     if parts.next().is_some() || !h.is_finite() || !m.is_finite() || !s.is_finite() {
         return None;
     }
-    Some(h * 3600.0 + m * 60.0 + s)
+    (h.fract() == 0.0
+        && m.fract() == 0.0
+        && (0.0..24.0).contains(&h)
+        && (0.0..60.0).contains(&m)
+        && (0.0..60.0).contains(&s))
+    .then_some(h * 3600.0 + m * 60.0 + s)
 }
 
 /// Fight Time 在不同游戏版本里可能是 `HH:MM:SS.mmm`，也可能直接是秒数
@@ -1098,6 +1241,67 @@ fn parse_duration_seconds(raw: &str) -> Option<f64> {
         let v: f64 = raw.trim().parse().ok()?;
         (v.is_finite() && v >= 0.0 && v < 86_400.0).then_some(v)
     })
+}
+
+pub fn is_usable_csv_duration(sec: f64) -> bool {
+    sec.is_finite() && sec > 0.5
+}
+
+fn csv_count(raw: &str) -> Option<u32> {
+    let v: f64 = raw.trim().parse().ok()?;
+    (v.is_finite() && (0.0..=f64::from(u32::MAX)).contains(&v) && v.fract() == 0.0)
+        .then(|| v as u32)
+}
+
+/// 保留带引号的武器名或场景名中的逗号与双引号。
+fn csv_columns(line: &str) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                field.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => cells.push(std::mem::take(&mut field)),
+            _ => field.push(ch),
+        }
+    }
+    cells.push(field);
+    cells
+}
+
+#[derive(Clone, Copy)]
+struct WeaponColumns {
+    name: usize,
+    shots: Option<usize>,
+    hits: Option<usize>,
+    misses: Option<usize>,
+}
+
+impl WeaponColumns {
+    fn counts(self, row: &[String]) -> Option<(u32, u32)> {
+        if row.get(self.name)?.trim().is_empty() {
+            return None;
+        }
+        let read = |i: usize| csv_count(row.get(i)?.trim());
+        // 任意两列可推出第三列；存在的列须全部有效且能对账。
+        let shots = self.shots.map(read);
+        let hits = self.hits.map(read);
+        let misses = self.misses.map(read);
+        match (shots, hits, misses) {
+            (Some(Some(s)), Some(Some(h)), None) if h <= s => Some((s, h)),
+            (Some(Some(s)), None, Some(Some(m))) => Some((s, s.checked_sub(m)?)),
+            (None, Some(Some(h)), Some(Some(m))) => Some((h.checked_add(m)?, h)),
+            (Some(Some(s)), Some(Some(h)), Some(Some(m))) if h.checked_add(m) == Some(s) => {
+                Some((s, h))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// 解析 `Stats.csv` 并回填官方计数、暂停记录与实测时长。
@@ -1116,83 +1320,102 @@ fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Resu
     let mut score_seen = false;
     let mut hit_count = None;
     let mut miss_count = None;
-    let mut weapon_shots = 0u32;
-    let mut weapon_hits = 0u32;
-    let mut in_weapon_table = false;
-    let mut in_kill_table = false;
+    let mut weapon_columns: Option<WeaponColumns> = None;
+    let mut weapon_totals = Some((0u32, 0u32));
+    let mut weapon_rows = 0usize;
+    let mut kill_columns: Option<(usize, usize)> = None;
+    let mut kill_times = std::collections::BTreeMap::new();
+    let mut csv_kills = None;
     let mut challenge_start_sec: Option<f64> = None;
-    let mut first_kill_sec: Option<f64> = None;
-    let mut last_kill_sec: Option<f64> = None;
+    let mut challenge_end_sec: Option<f64> = None;
     let mut fight_time_sec: Option<f64> = None;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
-            in_weapon_table = false;
-            in_kill_table = false;
+            weapon_columns = None;
+            kill_columns = None;
             continue;
         }
-        if line.starts_with("Kill #,") {
-            in_kill_table = true;
-            in_weapon_table = false;
+        let cells = csv_columns(line);
+        let col = |name: &str| {
+            cells
+                .iter()
+                .position(|c| c.trim().eq_ignore_ascii_case(name))
+        };
+        if let (Some(id), Some(time)) = (col("Kill #"), col("Timestamp")) {
+            kill_columns = Some((id, time));
+            weapon_columns = None;
             continue;
         }
-        if line.starts_with("Weapon,") {
-            in_weapon_table = true;
-            in_kill_table = false;
+        if let Some(name) =
+            col("Weapon").filter(|_| col("Shots").or(col("Hits")).or(col("Hit Count")).is_some())
+        {
+            weapon_columns = Some(WeaponColumns {
+                name,
+                shots: col("Shots"),
+                hits: col("Hits").or(col("Hit Count")),
+                misses: col("Misses").or(col("Miss Count")),
+            });
+            kill_columns = None;
             continue;
         }
-        if in_kill_table {
-            // 击杀表每行：`序号,HH:MM:SS.mmm,...`；只取前两列的首末击杀时间。
-            let parts: Vec<&str> = line.split(',').collect();
-            if parts.len() >= 2 {
-                if let Some(t) = parse_hms_to_sec_of_day(parts[1]) {
-                    if first_kill_sec.is_none() {
-                        first_kill_sec = Some(t);
-                    }
-                    last_kill_sec = Some(t);
-                }
+        let key = cells[0].trim().trim_end_matches(':');
+        let summary_row = matches!(
+            key,
+            "Scenario"
+                | "Pause Count"
+                | "Pause Duration"
+                | "Score"
+                | "Kills"
+                | "Hit Count"
+                | "Miss Count"
+                | "Challenge Start"
+                | "Challenge End"
+                | "Fight Time"
+        );
+        if summary_row {
+            kill_columns = None;
+            weapon_columns = None;
+        } else if let Some((id, time)) = kill_columns {
+            if let (Some(n), Some(t)) = (
+                cells.get(id).and_then(|s| csv_count(s)).filter(|&n| n > 0),
+                cells.get(time).and_then(|s| parse_hms_to_sec_of_day(s)),
+            ) {
+                kill_times.entry(n).or_insert(t);
             }
             continue;
-        }
-        if in_weapon_table {
-            let parts: Vec<&str> = line.split(',').collect();
-            if parts.len() >= 3 && !parts[0].is_empty() {
-                weapon_shots += parts[1].trim().parse::<f32>().unwrap_or(0.0) as u32;
-                weapon_hits += parts[2].trim().parse::<f32>().unwrap_or(0.0) as u32;
-            }
+        } else if let Some(header) = weapon_columns {
+            weapon_rows += 1;
+            weapon_totals = weapon_totals.and_then(|(f, h)| {
+                let (fired, hit) = header.counts(&cells)?;
+                Some((f.checked_add(fired)?, h.checked_add(hit)?))
+            });
             continue;
         }
-        if let Some((k, v)) = line.split_once(',') {
-            let key = k.trim().trim_end_matches(':');
-            let val = v.trim();
+        if let Some(value) = cells.get(1) {
+            let val = value.trim();
             match key {
                 "Scenario" if summary.scenario_name.is_empty() => {
                     summary.scenario_name = val.to_string();
                 }
                 "Pause Count" => pause_count = val.parse::<usize>().ok(),
-                "Pause Duration" => pause_duration = val.parse::<f64>().ok(),
+                "Pause Duration" => {
+                    pause_duration = val
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                }
                 "Score" => {
-                    if let Ok(sc) = val.parse::<f32>() {
+                    if let Some(sc) = val.parse::<f32>().ok().filter(|v| v.is_finite()) {
                         score_seen = true;
                         summary.official_score = sc;
                     }
                 }
-                "Kills" => {
-                    if let Ok(kl) = val.parse::<f32>() {
-                        summary.official_kills = kl as u32;
-                    }
-                }
-                "Hit Count" => {
-                    if let Ok(hc) = val.parse::<f32>() {
-                        hit_count = Some(hc as u32);
-                    }
-                }
-                "Miss Count" => {
-                    if let Ok(mc) = val.parse::<f32>() {
-                        miss_count = Some(mc as u32);
-                    }
-                }
+                "Kills" => csv_kills = csv_count(val),
+                "Hit Count" => hit_count = Some(csv_count(val)),
+                "Miss Count" => miss_count = Some(csv_count(val)),
+                "Challenge End" => challenge_end_sec = parse_hms_to_sec_of_day(val),
                 "Challenge Start" => {
                     challenge_start_sec = parse_hms_to_sec_of_day(val);
                 }
@@ -1208,50 +1431,74 @@ fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Resu
     if !score_seen || summary.scenario_name.is_empty() {
         return Err("Incomplete stats summary".into());
     }
-    if let (Some(hits), Some(misses)) = (hit_count, miss_count) {
-        summary.official_shots_hit = hits;
-        summary.official_shots_fired = hits.saturating_add(misses);
-    } else if !summary.perf_file_matched && weapon_shots == 0 {
-        return Err("Incomplete stats counters".into());
-    } else if summary.official_shots_fired == 0 && weapon_shots > 0 {
-        summary.official_shots_fired = weapon_shots;
-        summary.official_shots_hit = weapon_hits;
+    let totals = hit_count
+        .flatten()
+        .zip(miss_count.flatten())
+        .and_then(|(h, m)| Some((h.checked_add(m)?, h)));
+    let table = weapon_totals.filter(|_| weapon_rows > 0);
+    if let Some((fired, hits)) = totals.or_else(|| {
+        table.filter(|_| !summary.perf_file_matched || summary.official_shots_fired == 0)
+    }) {
+        if fired == 0
+            && summary.perf_file_matched
+            && (summary.official_shots_fired > 0 || summary.official_shots_hit > 0)
+        {
+            eprintln!(
+                "成绩表零计数与官方成绩冲突，保留官方开火和命中数：{}",
+                path.display()
+            );
+        } else {
+            summary.official_shots_fired = fired;
+            summary.official_shots_hit = hits;
+        }
+    } else if !summary.perf_file_matched {
+        return Err("成绩表缺少完整有效的开火和命中数".into());
+    } else if hit_count.is_some() || miss_count.is_some() {
+        eprintln!(
+            "成绩表的命中或未命中计数缺失、非法或越界，保留官方计数：{}",
+            path.display()
+        );
     }
 
-    // Stats.csv 的实际回合时长：
-    // 1) 优先 `Challenge Start → 末次击杀`（与回放/导出帧窗同一物理回合口径）；
-    // 2) 没有击杀表时回退 `Fight Time`（至少覆盖 0 杀跟靶局）；
-    // 3) 仅在实测值可信（>5s）且与 `.perf` 偏差 >5s 时改写，避免旧格式误伤。
-    summary.csv_fight_time_sec = fight_time_sec.unwrap_or(0.0);
-    // 暂停时长必须是有限正数才参与扣减；`Pause Count = 0` 时 `Pause Duration` 可能缺失或为 0。
-    let paused_sec = pause_duration
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(0.0);
-    let wall_duration = match (challenge_start_sec, last_kill_sec) {
-        (Some(start), Some(last)) => {
-            let mut span = last - start;
-            if span < 0.0 {
-                // 跨午夜：末杀时间小于挑战开始时间，按次日累计。
-                span += 86_400.0;
-            }
-            // `Challenge Start` 与末杀时间戳都是系统墙钟时刻，当局中存在暂停时，
-            // 该跨度包含整段暂停时间；扣减后才是与帧序列折叠口径一致的有效回合时长。
-            if span > paused_sec + 1.0 {
-                span -= paused_sec;
-            }
-            if span > 0.0 {
-                Some(span)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    summary.csv_wall_duration_sec = wall_duration.unwrap_or(0.0);
+    let rows = u32::try_from(kill_times.len()).map_err(|_| "击杀行数越界")?;
+    if rows > 0 && csv_kills.is_some_and(|k| k != rows) {
+        eprintln!(
+            "击杀汇总与有效行数不一致：汇总 {:?}，有效行 {}，文件 {}",
+            csv_kills,
+            rows,
+            path.display()
+        );
+    }
+    if let Some(total) = csv_kills.or((rows > 0).then_some(summary.official_kills)) {
+        summary.official_kills = total.max(rows);
+        summary.official_kills_verified = true;
+    }
 
-    let actual = wall_duration
-        .filter(|v| v.is_finite() && *v > 5.0)
-        .or(fight_time_sec.filter(|v| v.is_finite() && *v > 5.0));
+    let since_start =
+        |time: f64| challenge_start_sec.map(|start| (time - start).rem_euclid(86_400.0));
+    summary.csv_kill_timestamps_ms = kill_times
+        .values()
+        .filter_map(|&t| since_start(t))
+        .map(|sec| (sec * 1000.0).round())
+        .collect();
+    let last_kill = summary.csv_kill_timestamps_ms.last().map(|ms| ms / 1000.0);
+    let raw_wall = challenge_end_sec.and_then(since_start).or(last_kill);
+    if summary.wall_end_epoch_ms.is_none() {
+        if let (Some(start), Some(wall)) =
+            (parse_iso8601_epoch_ms(&summary.timestamp_utc), raw_wall)
+        {
+            summary.wall_end_epoch_ms =
+                i64::try_from(start.saturating_add((wall * 1000.0).round() as u64)).ok();
+        }
+    }
+    let paused = pause_duration.unwrap_or(0.0);
+    let active = raw_wall
+        .map(|s| s - paused)
+        .filter(|s| is_usable_csv_duration(*s));
+    let fight = fight_time_sec.filter(|s| is_usable_csv_duration(*s));
+    summary.csv_wall_duration_sec = active.unwrap_or(0.0);
+    summary.csv_fight_time_sec = fight.unwrap_or(0.0);
+    let actual = active.or(fight);
     if let Some(actual) = actual {
         let old = summary.duration_sec;
         if (old - actual).abs() > 5.0 {
@@ -1277,6 +1524,9 @@ fn read_varint(buf: &[u8], mut i: usize) -> Result<(u64, usize), String> {
     while i < buf.len() {
         let b = buf[i];
         i += 1;
+        if shift == 63 && b > 1 {
+            return Err("变长整数越界".into());
+        }
         val |= ((b & 0x7F) as u64) << shift;
         if (b & 0x80) == 0 {
             return Ok((val, i));
@@ -1295,6 +1545,9 @@ fn parse_pb_fields(buf: &[u8]) -> Result<Vec<(u32, u8, PbValue<'_>)>, String> {
     while i < buf.len() {
         let (tag, next_i) = read_varint(buf, i)?;
         i = next_i;
+        if !(1..=0x1fff_ffff).contains(&(tag >> 3)) {
+            return Err("字段编号越界".into());
+        }
         let field_num = (tag >> 3) as u32;
         let wire_type = (tag & 7) as u8;
         match wire_type {
@@ -1314,7 +1567,10 @@ fn parse_pb_fields(buf: &[u8]) -> Result<Vec<(u32, u8, PbValue<'_>)>, String> {
             2 => {
                 let (len, ni) = read_varint(buf, i)?;
                 i = ni;
-                let end = i + (len as usize);
+                let end = usize::try_from(len)
+                    .ok()
+                    .and_then(|n| i.checked_add(n))
+                    .ok_or("字段长度越界")?;
                 if end > buf.len() {
                     return Err("EOF in length-delimited field".to_string());
                 }
@@ -1429,6 +1685,131 @@ mod tests {
         )
         .unwrap();
         p
+    }
+
+    #[test]
+    fn proto_uses_numbered_payload_and_rejects_malformed_known_events() {
+        let make = |kind, payload: &[u8]| {
+            let mut header = Vec::new();
+            put_bytes_field(&mut header, 1, b"demo");
+            let mut blob = Vec::new();
+            put_bytes_field(&mut blob, 1, &header);
+            let mut event = Vec::new();
+            put_bytes_field(&mut event, kind, payload);
+            put_bytes_field(&mut blob, 2, &event);
+            blob
+        };
+        let mut inner = Vec::new();
+        put_varint_field(&mut inner, 9, 99);
+        put_varint_field(&mut inner, 1, 3);
+        let parsed = parse_perf_proto(&make(2, &inner)).unwrap();
+        assert_eq!(parsed.official_shots_fired, 3);
+        assert!(!parsed.official_kills_verified);
+        assert!(
+            parse_perf_proto(&make(8, &[]))
+                .unwrap()
+                .official_kills_verified
+        );
+        assert!(parse_perf_proto(&make(99, &[0xff])).is_ok());
+        for invalid in [&[0x08, 0x80][..], &[0x0a, 1, 0], &[0x48, 42]] {
+            assert!(parse_perf_proto(&make(3, invalid)).is_err());
+        }
+        let mut overflow = Vec::new();
+        put_varint_field(&mut overflow, 1, u64::from(u32::MAX) + 1);
+        assert!(parse_perf_proto(&make(2, &overflow)).is_err());
+    }
+
+    #[test]
+    fn csv_reordered_weapon_columns_and_midnight_kill_rows() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-stats-").unwrap();
+        let path = dir.path().join("Stats.csv");
+        fs::write(
+            &path,
+            "Scenario,demo\nScore,1\nChallenge Start,23:59:58\nPause Duration,1\nPause Count,1\n\n\
+            Damage Done,Hit Count,Weapon,Miss Count\n88,3,\"a,b\",2\n9,2,b,1\n\n\
+            Kill #,Timestamp,Target\n1,23:59:59.000,a\n2,00:00:01.000,b\n2,00:00:01.000,b\n",
+        )
+        .unwrap();
+        let mut s = OfficialPerfSummary {
+            duration_sec: 1000.0,
+            timestamp_utc: "2026-01-01T23:59:58Z".into(),
+            ..Default::default()
+        };
+        enrich_from_stats_csv(&path, &mut s).unwrap();
+        assert_eq!((s.official_shots_fired, s.official_shots_hit), (8, 5));
+        assert_eq!((s.official_kills, s.official_kills_verified), (2, true));
+        assert_eq!(s.csv_kill_timestamps_ms, [1000.0, 3000.0]);
+        assert_eq!((s.duration_sec, s.scenario_budget_sec), (2.0, 1000.0));
+        assert_eq!(
+            perf_end_epoch_ms(&s),
+            parse_iso8601_epoch_ms("2026-01-02T00:00:01Z")
+        );
+    }
+
+    #[test]
+    fn csv_distinguishes_absent_invalid_placeholder_and_measured_zero() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-counts-").unwrap();
+        let path = dir.path().join("Stats.csv");
+        for value in ["", "-1", "0.8", "NaN", "inf", "4294967296", "0"] {
+            fs::write(
+                &path,
+                format!("Scenario,demo\nScore,0\nHit Count,{value}\nMiss Count,0\n"),
+            )
+            .unwrap();
+            let mut matched = OfficialPerfSummary {
+                perf_file_matched: true,
+                official_shots_fired: 10,
+                official_shots_hit: 8,
+                ..Default::default()
+            };
+            enrich_from_stats_csv(&path, &mut matched).unwrap();
+            assert_eq!(
+                (matched.official_shots_fired, matched.official_shots_hit),
+                (10, 8)
+            );
+            let mut csv_only = OfficialPerfSummary::default();
+            assert_eq!(
+                enrich_from_stats_csv(&path, &mut csv_only).is_ok(),
+                value == "0"
+            );
+            assert!(!csv_only.official_kills_verified);
+        }
+        fs::write(
+            &path,
+            "Scenario,demo\nScore,1\nWeapon,Shots,Hits\na,3,2\nb,2.5,1\n",
+        )
+        .unwrap();
+        assert!(enrich_from_stats_csv(&path, &mut OfficialPerfSummary::default()).is_err());
+        fs::write(
+            &path,
+            "Scenario,demo\nScore,0\nHit Count,0\nMiss Count,0\nKills,0\n",
+        )
+        .unwrap();
+        let mut s = OfficialPerfSummary::default();
+        enrich_from_stats_csv(&path, &mut s).unwrap();
+        assert!(s.official_kills_verified);
+    }
+
+    #[test]
+    fn missing_long_budget_csv_is_not_known_at_deadline() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-late-").unwrap();
+        let path = dir.path();
+        let mut w = PerfWatcher::with_dirs(path.into(), path.into(), CSV_PERF_GRACE);
+        let bytes = build_perf_bytes("Air", "", 1_795_900_000_000, 1000.0, 10, 9, 2.0, 0);
+        fs::write(path.join("A Performance.perf"), bytes).unwrap();
+        let now = Instant::now();
+        assert!(w.poll_new_rounds_at(now).is_empty());
+        let rounds = w.poll_new_rounds_at(now + CSV_PERF_GRACE);
+        assert_eq!(rounds.len(), 1);
+        assert!(rounds[0].1.wall_end_epoch_ms.is_some());
+        assert!(!w.known_csvs.contains(&path.join("A Stats.csv")));
+        let csv = write_csv(path, "A");
+        assert!(w.poll_new_rounds_at(now + CSV_PERF_GRACE).is_empty());
+        assert!(w.poll_new_rounds_at(now + CSV_PERF_GRACE * 2).is_empty());
+        assert!(w.known_csvs.contains(&csv));
+        assert!(!is_usable_csv_duration(0.5));
+        assert!(is_usable_csv_duration(0.51));
+        assert!(!is_usable_csv_duration(f64::INFINITY));
     }
 
     // ---- ISO-8601 时间戳换算 ----
@@ -1916,5 +2297,17 @@ Kill #,Timestamp,Target,Weapon,Distance,Fight Time\n",
         // 墙钟 10:00:00 -> 10:01:02.5 = 62.5s，扣除 Pause Duration 2.5s = 60.0s
         assert!((summary.csv_wall_duration_sec - 60.0).abs() < 1e-6);
         assert!((summary.csv_fight_time_sec - 57.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_pick_ring_with_opening_baseline_beats_old_aborted_stash() {
+        let stash: Vec<_> = (0..20).map(|i| frame(i as f64 * 2.0, (i * 500) / 19)).collect();
+        // ring 带 38 发开局盲窗基线（38 -> 6001），与官方 6001 一致
+        let ring: Vec<_> = (0..50)
+            .map(|i| frame(10_000.0 + i as f64 * 2.0, 38 + (i * (6001 - 38)) / 49))
+            .collect();
+        let pick = pick_frames_for_perf(Some((15_000.0, stash)), ring, 6001);
+        assert!(!pick.used_stash, "带开局盲窗的完整 ring 应胜过旧废局 stash");
+        assert_eq!(pick.frames.last().unwrap().shots_fired_total, 6001);
     }
 }

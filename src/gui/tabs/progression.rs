@@ -5,9 +5,6 @@
 use eframe::egui::{self, *};
 
 use crate::gui::app::{TabSharedContext, TelemetryTab};
-use crate::gui::comparison_insights::{
-    generate_preset_conclusions_i18n, render_conclusions_card, CompareMetrics,
-};
 use crate::gui::data::*;
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::theme::{palette, RichTextExt};
@@ -365,38 +362,6 @@ impl TelemetryTab for ProgressionTab {
                 },
             );
         });
-
-        if matched.len() >= 2 {
-            let (base_metrics, cur_metrics) =
-                CompareMetrics::pair_from_report_and_history(report, &history_excl);
-            let conclusions =
-                generate_preset_conclusions_i18n(&base_metrics, &cur_metrics, lang);
-            let prog_subtitle = if lang == UiLang::Zh {
-                format!(
-                    "{} vs 同场景历史均值 ({} 局)",
-                    if is_agg { "当前聚合均值" } else { "本局" },
-                    history_excl.len()
-                )
-            } else {
-                format!(
-                    "{} vs Scenario Avg ({} runs)",
-                    if is_agg {
-                        "Aggregated Mean"
-                    } else {
-                        "Current Run"
-                    },
-                    history_excl.len()
-                )
-            };
-            ui.add_space(10.0);
-            render_conclusions_card(
-                ui,
-                &conclusions,
-                lang,
-                Some(&prog_subtitle),
-                "progression_comparison_insights_scroll",
-            );
-        }
 
         if let Some(idx) = clicked_idx {
             if let Some(entry) = matched.get(idx) {

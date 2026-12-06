@@ -409,6 +409,7 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
 
     let mut shots = Vec::with_capacity(shot_indices.len());
     let mut last_hit_consumed_frame: usize = 0;
+    let mut prev_shot_idx: usize = 0;
 
     for (shot_pos, &k) in shot_indices.iter().enumerate() {
         let next_shot_idx = shot_indices
@@ -417,19 +418,35 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
             .unwrap_or(frames.len());
         let t_shot = frames[k].timestamp_ms;
 
-        // 命中判定：当帧或向后 50ms 窗口内（且在下一发开火前）shots_hit_total 增加
+        // 命中判定：
+        // 1) 优先向前最多 10ms 扫描未消费的 `shots_hit_total` 正增量，容忍 UE4 异步写内存导致的
+        //    `ShotsHitThisSession` 比 `ShotsFiredThisSession` 早 1–2 帧更新的跨帧撕裂；
+        // 2) 未命中再向后 50ms 窗口内（且在下一发开火前）扫描。
         let mut is_hit = false;
-        let search_start = k.max(last_hit_consumed_frame + 1);
-        for j in search_start..next_shot_idx {
-            if frames[j].timestamp_ms - t_shot > 50.0 {
-                break;
-            }
-            if frames[j].shots_hit_total > frames[j - 1].shots_hit_total {
+        let back_start = (prev_shot_idx.max(last_hit_consumed_frame) + 1).min(k);
+        for j in back_start..k {
+            if t_shot - frames[j].timestamp_ms <= 10.0
+                && frames[j].shots_hit_total > frames[j - 1].shots_hit_total
+            {
                 is_hit = true;
                 last_hit_consumed_frame = j;
                 break;
             }
         }
+        if !is_hit {
+            let search_start = k.max(last_hit_consumed_frame + 1);
+            for j in search_start..next_shot_idx {
+                if frames[j].timestamp_ms - t_shot > 50.0 {
+                    break;
+                }
+                if frames[j].shots_hit_total > frames[j - 1].shots_hit_total {
+                    is_hit = true;
+                    last_hit_consumed_frame = j;
+                    break;
+                }
+            }
+        }
+        prev_shot_idx = k;
 
         let bots = select_bots_with_backtrack(frames, k);
         let curr_bots = active_bots(&frames[k]);
@@ -523,5 +540,45 @@ mod tests {
                 replay_collider_kind::CAPSULE
             ) > 1.0
         );
+    }
+
+    #[test]
+    fn test_detect_shots_tolerates_hit_counter_leading_by_one_frame() {
+        let bot = BotSnapshot {
+            actor_id: 1,
+            pos: [1000.0, 0.0, 0.0],
+            radius: 30.0,
+            half_height: 30.0,
+            health: 100.0,
+            max_health: 100.0,
+            ..Default::default()
+        };
+        let mk = |t: f64, fired: u32, hit: u32| {
+            let mut f = WorldFrameSnapshot {
+                timestamp_ms: t,
+                cam_pos: [0.0, 0.0, 0.0],
+                cam_rot: [0.0, 0.0, 0.0],
+                cam_fov: 103.0,
+                shots_fired_total: fired,
+                shots_hit_total: hit,
+                active_bots_count: 1,
+                ..Default::default()
+            };
+            f.bots[0] = bot;
+            f
+        };
+        // 第 2 帧 hit 先加到 1，第 3 帧（+2ms）fired 才加到 1；第 6 帧 fired=2 但未命中
+        let frames = vec![
+            mk(0.0, 0, 0),
+            mk(2.0, 0, 0),
+            mk(4.0, 0, 1),
+            mk(6.0, 1, 1),
+            mk(100.0, 1, 1),
+            mk(102.0, 2, 1),
+        ];
+        let shots = detect_and_project_shots(&frames);
+        assert_eq!(shots.len(), 2);
+        assert!(shots[0].is_hit, "早 1 帧更新的 hit 必须归属第 1 发");
+        assert!(!shots[1].is_hit, "第 2 发未命中且不能重复消费第 1 发的 hit");
     }
 }

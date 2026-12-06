@@ -104,6 +104,28 @@ pub(crate) fn help_marker(ui: &mut egui::Ui, text: &str) {
         });
 }
 
+/// 在标题旁渲染醒目的圆角 `?` 徽标，悬停时展示最大宽度 380px 的计算说明卡片。
+pub(crate) fn help_badge_tooltip(ui: &mut egui::Ui, text: &str) {
+    let resp = egui::Frame::none()
+        .fill(palette::BG_CARD_ALT)
+        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER))
+        .rounding(egui::Rounding::same(9.0))
+        .inner_margin(egui::Margin::symmetric(6.0, 1.0))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("?")
+                    .size(11.0)
+                    .strong()
+                    .color(palette::TEXT_SECONDARY),
+            );
+        })
+        .response;
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(380.0);
+        ui.label(RichText::new(text).size(12.0).color(palette::TEXT_PRIMARY));
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::texts;
