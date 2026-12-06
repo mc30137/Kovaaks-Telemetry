@@ -2990,6 +2990,7 @@ mod tests {
             is_truncated_window: false,
             map_boxes: Vec::new(),
             room_bounds: None,
+            ..Default::default()
         };
         // 帧 0..=2 (24ms) 与帧 4..=9 (48ms)，最长应为 48ms
         let resolved = resolve_max_on_target_streak_ms(&rep, Some(&seq))

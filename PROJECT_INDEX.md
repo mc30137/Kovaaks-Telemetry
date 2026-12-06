@@ -57,7 +57,7 @@
 - `src/gui/tabs/`（History 页 7 个 Tab，顺序：`热力图 & 空间` → `八方向雷达` → `反应 & 动力学` → `平滑 & 疲劳` → `逐发时序` → `历史进化` → `回放`）：
   - `heatmap.rs` (1722) `[⚠️禁通读]` + `src/gui/aimlabs_heatmap.rs` (1020) `[⚠️禁通读]`：经典五环热力图 + Aimlabs 珠光 3D 靶面（P98/P95 稳健归一化）。
   - `polar8way.rs` (1342) `[⚠️禁通读]`、`progression.rs` (746)、`timeline.rs` (696)、`reaction_fitts.rs` (656)、`mechanics.rs` (521)。
-  - `src/gui/replay_panel.rs` (2760) `[⚠️禁通读]` + `replay_math.rs` (929)：Tab 7 2D/3D 回放与双局并排同步回放对比（标签栏最后一页）。
+  - `src/gui/replay_panel.rs` (4089) `[⚠️禁通读]` + `replay_math.rs` (1836)：Tab 7 3D 回放 / RefleK's 2D 轨迹（含右下角可拖动靶面微距悬浮窗）与双局并排同步回放对比（标签栏最后一页）。
 - 其他 GUI 模块：`comparison_insights.rs`（对局预设对比结论）、`local_insights.rs` (1388) `[⚠️禁通读]`、`widgets.rs` (1172)、`updater.rs` (1086)、`settings.rs` (1049，`AppSettings` 与 `scaffold_ai_coach_workspace`)、`glossary.rs` (138)、`html_report.rs` (576)、`theme.rs` (126)、`i18n.rs` (20，`tr(lang, 中文, English)` 中文在前)。
 
 ### AI Coach Python 模板与 MCP 服务（`assets/ai_coach_template/` → 同步至 `output/ai coach/`）
