@@ -1152,9 +1152,29 @@ fn parse_perf_proto(blob: &[u8]) -> Result<OfficialPerfSummary, String> {
                         summary.timestamp_utc = format_epoch_ms_iso8601(ts)
                     }
                     (5, 2, PbValue::Bytes(params)) => {
+                        let mut raw_duration: Option<f32> = None;
+                        let mut time_scale: Option<f32> = None;
                         for field in parse_pb_fields(params)? {
-                            if let (1, 5, PbValue::Fixed32(duration)) = field {
-                                summary.duration_sec = f64::from(duration);
+                            match field {
+                                (1, 5, PbValue::Fixed32(duration)) => {
+                                    raw_duration = Some(duration);
+                                }
+                                (10, 5, PbValue::Fixed32(ts)) => {
+                                    time_scale = Some(ts);
+                                }
+                                _ => {}
+                            }
+                        }
+                        // 变速场景（如 75% SlowMo）下 `.perf` 的 `f5.f1` 存的是时间缩放后的游戏内预算
+                        // （如 60s * 0.75 = 45.0s），需除以全局 `time_scale`（`f5.f10`）还原真实墙钟时长，
+                        // 否则裁剪器会把完整 60s 帧流截成 45s 引发对账缺帧。
+                        if let Some(dur) = raw_duration.filter(|v| v.is_finite() && *v > 0.0) {
+                            let scale = time_scale
+                                .filter(|v| v.is_finite() && (0.05..=20.0).contains(v))
+                                .unwrap_or(1.0);
+                            let wall_sec = f64::from(dur) / f64::from(scale);
+                            if wall_sec.is_finite() && wall_sec > 0.0 {
+                                summary.duration_sec = wall_sec;
                             }
                         }
                     }
@@ -1863,6 +1883,37 @@ mod tests {
         assert!((s.official_score - 896.0952).abs() < 1e-3);
         assert!((s.duration_sec - 60.0).abs() < 1e-6);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_perf_proto_scales_duration_by_time_scale_and_guards_invalid_values() {
+        let build_blob = |dur: f32, time_scale: Option<f32>| {
+            let mut params = Vec::new();
+            // field 1, wire type 5 (fixed32)
+            params.push((1 << 3) | 5);
+            params.extend_from_slice(&dur.to_le_bytes());
+            if let Some(ts) = time_scale {
+                // field 10, wire type 5 (fixed32)
+                params.push((10 << 3) | 5);
+                params.extend_from_slice(&ts.to_le_bytes());
+            }
+            let mut header = Vec::new();
+            put_bytes_field(&mut header, 1, b"SmoothBot Invincible Goated 75%");
+            put_bytes_field(&mut header, 5, &params);
+            let mut blob = Vec::new();
+            put_bytes_field(&mut blob, 1, &header);
+            blob
+        };
+
+        // 1) 75% 慢放：f5.f1 = 45.0, f5.f10 = 0.75 -> 真实墙钟时长 60.0s
+        let parsed = parse_perf_proto(&build_blob(45.0, Some(0.75))).unwrap();
+        assert!((parsed.duration_sec - 60.0).abs() < 1e-4);
+
+        // 2) 非法 time_scale（0.0 / NaN）安全回退 scale = 1.0，保留 45.0s 且无 NaN/Inf
+        let zero_scale = parse_perf_proto(&build_blob(45.0, Some(0.0))).unwrap();
+        assert!((zero_scale.duration_sec - 45.0).abs() < 1e-4);
+        let nan_scale = parse_perf_proto(&build_blob(45.0, Some(f32::NAN))).unwrap();
+        assert!((nan_scale.duration_sec - 45.0).abs() < 1e-4);
     }
 
     // ---- PerfWatcher 多 perf / CSV 宽限期 ----
