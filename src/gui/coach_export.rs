@@ -339,7 +339,14 @@ pub fn load_coach_state(ai_coach_dir: &Path) -> CoachStateFile {
 
     // 额外扫描 `exported_sessions/` 磁盘文件，确保手动拷贝或旧版本导出也能被识别为「已导出」
     let exported_root = ai_coach_dir.join("exported_sessions");
-    scan_exported_files_into_state(&exported_root, &exported_root, 0, &mut state);
+    let on_disk = scan_exported_files_into_state(&exported_root, &exported_root, 0, &mut state);
+
+    // 账本与磁盘对账：导出副本已被清理（例如存储页「清空导出与简报」只删文件、保留 state/）的
+    // 条目必须剔除，否则界面会把「文件已不存在」的对局继续显示为「已导出」，本地 Agent 也读不到文件。
+    // `analyzed` 属于分析历史记录，不参与对账——副本被清理不撤销既有的分析结论。
+    state
+        .exported
+        .retain(|key, rec| exported_record_on_disk(&on_disk, key, rec));
 
     state
 }
@@ -410,19 +417,24 @@ fn parse_analyzed_value(val: Option<&Value>, out: &mut BTreeMap<String, Analyzed
     }
 }
 
+/// 扫描 `exported_sessions/` 磁盘文件，把「账本里没有但磁盘上有」的导出补记为「已导出」。
+///
+/// 返回磁盘上真实存在的导出副本索引（同时包含 `YYYY-MM-DD/file.json` 相对键与纯文件名），
+/// 供 `load_coach_state` 反向剔除账本中副本已消失的陈旧条目。
 fn scan_exported_files_into_state(
     root: &Path,
     dir: &Path,
     depth: u8,
     state: &mut CoachStateFile,
-) {
+) -> BTreeSet<String> {
+    let mut on_disk: BTreeSet<String> = BTreeSet::new();
     let Ok(rd) = fs::read_dir(dir) else {
-        return;
+        return on_disk;
     };
     for ent in rd.flatten() {
         let p = ent.path();
         if p.is_dir() && depth < 2 {
-            scan_exported_files_into_state(root, &p, depth + 1, state);
+            on_disk.extend(scan_exported_files_into_state(root, &p, depth + 1, state));
         } else if p.is_file() {
             let file_name = p
                 .file_name()
@@ -437,6 +449,8 @@ fn scan_exported_files_into_state(
             }
             if let Ok(rel) = p.strip_prefix(root) {
                 let rel_key = normalize_key(&rel.to_string_lossy());
+                on_disk.insert(rel_key.clone());
+                on_disk.insert(file_name.clone());
                 let bare_exists = state.exported.contains_key(&file_name);
                 if !state.exported.contains_key(&rel_key) && !bare_exists {
                     state.exported.insert(
@@ -450,6 +464,25 @@ fn scan_exported_files_into_state(
             }
         }
     }
+    on_disk
+}
+
+/// 判定账本中的一条导出记录在磁盘上是否仍有对应副本。
+///
+/// 依次接受三种写法（与 `map_lookup` 的容错口径保持一致）：
+/// 规范键 `YYYY-MM-DD/file.json`、`exported_rel_path`（可带 `exported_sessions/` 前缀）、纯文件名。
+fn exported_record_on_disk(on_disk: &BTreeSet<String>, key: &str, rec: &ExportedRecord) -> bool {
+    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    candidates.push(normalize_key(key));
+    let rel = normalize_key(&rec.exported_rel_path);
+    if !rel.is_empty() {
+        let stripped = rel.strip_prefix("exported_sessions/").unwrap_or(&rel);
+        candidates.push(stripped.to_string());
+    }
+    if let Some(name) = Path::new(key).file_name().and_then(|s| s.to_str()) {
+        candidates.push(name.to_string());
+    }
+    candidates.iter().any(|c| on_disk.contains(c))
 }
 
 fn map_lookup<'a, T>(map: &'a BTreeMap<String, T>, entry: &SessionSummaryEntry) -> Option<&'a T> {
@@ -5958,6 +5991,10 @@ mod tests {
 
         let coach_dir = ai_coach_dir_for_save_dir(&save_dir);
         fs::create_dir_all(coach_dir.join("state")).unwrap();
+        // run2 的导出副本必须真实落盘：账本与磁盘对账后，无副本的条目会被剔除为「未导出」
+        let exported_day = coach_dir.join("exported_sessions").join("2026-11-28");
+        fs::create_dir_all(&exported_day).unwrap();
+        fs::write(exported_day.join("run2.json"), "{}").unwrap();
         fs::write(
             coach_dir.join("state").join("coach_state.json"),
             r#"{
@@ -5988,6 +6025,46 @@ mod tests {
     }
 
     #[test]
+    fn test_load_coach_state_drops_exported_without_file_but_keeps_analyzed() {
+        let save_dir = temp_dir_for_test("ledger_reconcile");
+        let coach_dir = ai_coach_dir_for_save_dir(&save_dir);
+        let exported_day = coach_dir.join("exported_sessions").join("2026-11-28");
+        fs::create_dir_all(coach_dir.join("state")).unwrap();
+        fs::create_dir_all(&exported_day).unwrap();
+        fs::write(exported_day.join("run2.json"), "{}").unwrap();
+        fs::write(
+            coach_dir.join("state").join("coach_state.json"),
+            r#"{
+                "schema_version": 1,
+                "exported": {
+                    "2026-11-28/run2.json": { "scenario_name": "Tile Frenzy" },
+                    "2026-11-28/run3.json": { "scenario_name": "Tile Frenzy" }
+                },
+                "analyzed": {
+                    "2026-11-28/run3.json": { "analyzed_at": "2026-11-28T18:00:00Z", "summary": "ok" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let state = load_coach_state(&coach_dir);
+        assert!(
+            state.exported.contains_key("2026-11-28/run2.json"),
+            "磁盘上仍有副本的导出记录必须保留"
+        );
+        assert!(
+            !state.exported.contains_key("2026-11-28/run3.json"),
+            "副本已被清理的导出记录必须从账本剔除，避免界面误报「已导出」"
+        );
+        assert!(
+            state.analyzed.contains_key("2026-11-28/run3.json"),
+            "已分析历史属于持久记录，不得因导出副本缺失被撤销"
+        );
+
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
     fn test_export_batch_and_one_click_unexported_skips_exported_and_analyzed() {
         let save_dir = temp_dir_for_test("export");
         let e1 = mk_entry(&save_dir, "2026-11-28", "run1.json", "1wall 6targets small");
@@ -5995,9 +6072,12 @@ mod tests {
         let e3 = mk_entry(&save_dir, "2026-11-28", "run3.json", "VT Pasu Novice S5");
         let all = vec![e1.clone(), e2.clone(), e3.clone()];
 
-        // 预先把 run3 标记为已分析
+        // 预先把 run3 标记为已分析（同时落盘其导出副本，避免被账本与磁盘对账剔除）
         let coach_dir = ai_coach_dir_for_save_dir(&save_dir);
         fs::create_dir_all(coach_dir.join("state")).unwrap();
+        let exported_day = coach_dir.join("exported_sessions").join("2026-11-28");
+        fs::create_dir_all(&exported_day).unwrap();
+        fs::write(exported_day.join("run3.json"), "{}").unwrap();
         fs::write(
             coach_dir.join("state").join("coach_state.json"),
             r#"{

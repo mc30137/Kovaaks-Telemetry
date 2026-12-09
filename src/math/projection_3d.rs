@@ -401,15 +401,23 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
 
     // 预收集所有开火帧索引
     let mut shot_indices: Vec<usize> = Vec::new();
-    for k in 1..frames.len() {
-        if frames[k].shots_fired_total > frames[k - 1].shots_fired_total {
-            shot_indices.push(k);
+    let mut hit_deltas = vec![0u32; frames.len()];
+    let mut previous: Option<&WorldFrameSnapshot> = None;
+    for (k, f) in frames.iter().enumerate().filter(|(_, f)| f.weapon_counter_valid) {
+        if let Some(prev) = previous {
+            if prev.weapon_actor_id == 0 || f.weapon_actor_id == 0
+                || prev.weapon_actor_id == f.weapon_actor_id
+            {
+                if f.shots_fired_total > prev.shots_fired_total {
+                    shot_indices.push(k);
+                }
+                hit_deltas[k] = f.shots_hit_total.saturating_sub(prev.shots_hit_total);
+            }
         }
+        previous = Some(f);
     }
 
     let mut shots = Vec::with_capacity(shot_indices.len());
-    let mut last_hit_consumed_frame: usize = 0;
-    let mut prev_shot_idx: usize = 0;
 
     for (shot_pos, &k) in shot_indices.iter().enumerate() {
         let next_shot_idx = shot_indices
@@ -417,36 +425,53 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
             .copied()
             .unwrap_or(frames.len());
         let t_shot = frames[k].timestamp_ms;
+        let shot_weapon = frames[k].weapon_actor_id;
+        let same_weapon = |a: u64, b: u64| a == 0 || b == 0 || a == b;
 
         // 命中判定：
         // 1) 优先向前最多 10ms 扫描未消费的 `shots_hit_total` 正增量，容忍 UE4 异步写内存导致的
         //    `ShotsHitThisSession` 比 `ShotsFiredThisSession` 早 1–2 帧更新的跨帧撕裂；
         // 2) 未命中再向后 50ms 窗口内（且在下一发开火前）扫描。
+        // 两次扫描均止于已知武器切换边界，防止把新武器的命中算到旧武器空枪上。
         let mut is_hit = false;
-        let back_start = (prev_shot_idx.max(last_hit_consumed_frame) + 1).min(k);
-        for j in back_start..k {
-            if t_shot - frames[j].timestamp_ms <= 10.0
-                && frames[j].shots_hit_total > frames[j - 1].shots_hit_total
+        let back_start = if shot_pos == 0 {
+            0
+        } else {
+            (shot_indices[shot_pos - 1] + 1).min(k)
+        };
+        for j in (back_start..k).rev() {
+            if t_shot - frames[j].timestamp_ms > 10.0 {
+                break;
+            }
+            if frames[j].weapon_counter_valid && !same_weapon(frames[j].weapon_actor_id, shot_weapon)
             {
+                break;
+            }
+            if hit_deltas[j] > 0 {
+                hit_deltas[j] -= 1;
                 is_hit = true;
-                last_hit_consumed_frame = j;
                 break;
             }
         }
         if !is_hit {
-            let search_start = k.max(last_hit_consumed_frame + 1);
-            for j in search_start..next_shot_idx {
+            for j in k..=next_shot_idx.min(frames.len() - 1) {
                 if frames[j].timestamp_ms - t_shot > 50.0 {
                     break;
                 }
-                if frames[j].shots_hit_total > frames[j - 1].shots_hit_total {
+                if j > k
+                    && frames[j].weapon_counter_valid
+                    && !same_weapon(frames[j].weapon_actor_id, shot_weapon)
+                {
+                    break;
+                }
+                // 与下一枪同帧时，至少为下一枪保留一次命中。
+                if hit_deltas[j] > u32::from(j == next_shot_idx) {
+                    hit_deltas[j] -= 1;
                     is_hit = true;
-                    last_hit_consumed_frame = j;
                     break;
                 }
             }
         }
-        prev_shot_idx = k;
 
         let bots = select_bots_with_backtrack(frames, k);
         let curr_bots = active_bots(&frames[k]);
@@ -493,6 +518,66 @@ pub fn angle_deg_to_sector_8way(angle_deg: f64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn counter_frame(t: f64, fired: u32, hit: u32) -> WorldFrameSnapshot {
+        let mut f = WorldFrameSnapshot {
+            timestamp_ms: t,
+            weapon_counter_valid: true,
+            weapon_actor_id: 1,
+            shots_fired_total: fired,
+            shots_hit_total: hit,
+            cam_fov: 103.0,
+            active_bots_count: 1,
+            ..Default::default()
+        };
+        f.bots[0] = BotSnapshot {
+            actor_id: 2,
+            pos: [1000.0, 0.0, 0.0],
+            radius: 30.0,
+            half_height: 30.0,
+            health: 100.0,
+            max_health: 100.0,
+            ..Default::default()
+        };
+        f
+    }
+
+    #[test]
+    fn invalid_counter_recovery_does_not_add_shot() {
+        let mut invalid = counter_frame(4.0, 0, 0);
+        invalid.weapon_counter_valid = false;
+        let frames = [counter_frame(0.0, 0, 0), counter_frame(2.0, 1, 1),
+                      invalid, counter_frame(6.0, 1, 1)];
+        let shots = detect_and_project_shots(&frames);
+        assert_eq!(shots.len(), 1);
+        assert_eq!(shots[0].frame_idx, 1);
+    }
+
+    #[test]
+    fn two_hits_on_second_shot_frame_are_both_consumed() {
+        let frames = [counter_frame(0.0, 0, 0), counter_frame(2.0, 1, 0),
+                      counter_frame(40.0, 2, 2)];
+        let shots = detect_and_project_shots(&frames);
+        assert_eq!(shots.len(), 2);
+        assert!(shots.iter().all(|shot| shot.is_hit));
+    }
+
+    #[test]
+    fn weapon_switch_blocks_cross_weapon_hit_consumption() {
+        let a0 = counter_frame(0.0, 0, 0);
+        let a1 = counter_frame(2.0, 1, 0); // 武器 A 开火未中
+        let mut b0 = counter_frame(6.0, 0, 0);
+        b0.weapon_actor_id = 2;
+        let mut b1 = counter_frame(8.0, 0, 1); // 武器 B 命中提前写内存
+        b1.weapon_actor_id = 2;
+        let mut b2 = counter_frame(10.0, 1, 1); // 武器 B 开火
+        b2.weapon_actor_id = 2;
+
+        let shots = detect_and_project_shots(&[a0, a1, b0, b1, b2]);
+        assert_eq!(shots.len(), 2);
+        assert!(!shots[0].is_hit, "武器 A 的空枪不得抢走武器 B 的命中");
+        assert!(shots[1].is_hit, "武器 B 的命中应归属武器 B");
+    }
 
     #[test]
     fn test_box_corner_norm_uses_chebyshev_boundary() {

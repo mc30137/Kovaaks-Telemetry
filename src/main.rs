@@ -193,6 +193,68 @@ fn resolve_data_root_from(cwd: &Path, exe_path: Option<&Path>) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn trim_keeps_zero_baseline_at_first_shot_camera_jump() {
+        use kovaaks_telemetry::types::WorldFrameSnapshot;
+
+        let frames: Vec<_> = (0..12).map(|i| WorldFrameSnapshot {
+            timestamp_ms: i as f64 * 2.0,
+            weapon_counter_valid: true,
+            weapon_actor_id: 1,
+            cam_pos: if i < 4 { [0.0; 3] } else { [200.0, 0.0, 0.0] },
+            active_bots_count: u8::from(i >= 4),
+            shots_fired_total: u32::from(i >= 4) + u32::from(i >= 8),
+            ..Default::default()
+        }).collect();
+        let trimmed = trim_frames_to_actual_round(&frames, None).expect("应裁去菜单帧");
+        assert_eq!(trimmed.len(), frames.len() - 3);
+        assert_eq!(trimmed[0].shots_fired_total, 0);
+        assert_eq!(span_shots(&trimmed), 2);
+    }
+
+    #[test]
+    fn prepare_ignores_invalid_menu_counter_and_keeps_round_tail() {
+        use kovaaks_telemetry::types::WorldFrameSnapshot;
+
+        let mut frames: Vec<_> = [0, 2, 4, 4998, 5000, 5500, 6000, 6248, 7000]
+            .into_iter().map(|t| WorldFrameSnapshot {
+                timestamp_ms: t as f64,
+                weapon_counter_valid: t != 2,
+                weapon_actor_id: 1,
+                shots_fired_total: if t == 2 { 0 } else { 4 + u32::from(t >= 5000) },
+                ..Default::default()
+            }).collect();
+        prepare_round_frames(&mut frames, 1.0);
+        let times: Vec<_> = frames.iter().map(|f| f.timestamp_ms).collect();
+        assert_eq!(times, vec![0.0, 2.0, 502.0, 1002.0, 1250.0]);
+        assert_eq!(span_shots(&frames), 1);
+    }
+
+    #[test]
+    fn prepare_does_not_pin_stale_menu_baseline_across_long_invalid_gap() {
+        use kovaaks_telemetry::types::WorldFrameSnapshot;
+
+        // 0ms 有一帧有效菜单基线，中间 20..4998ms 为无效计数帧，5000ms 首枪、6000ms 结束（官方 1.0s）
+        let mut frames = Vec::new();
+        for t_ms in (0..=6000).step_by(20) {
+            let valid = t_ms == 0 || t_ms >= 5000;
+            let fired = if t_ms >= 5000 { 1 } else { 0 };
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: t_ms as f64,
+                weapon_counter_valid: valid,
+                weapon_actor_id: 1,
+                shots_fired_total: fired,
+                ..Default::default()
+            });
+        }
+        prepare_round_frames(&mut frames, 1.0);
+        let dur_sec = (frames.last().unwrap().timestamp_ms - frames.first().unwrap().timestamp_ms) / 1000.0;
+        assert!(
+            dur_sec <= 1.3,
+            "隔了 5s 无效菜单段后不得把 0s 基线锁成回合头，实际跨度 {dur_sec:.2}s"
+        );
+    }
+
     fn temp_root(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "kw_root_{}_{}_{}",
@@ -375,6 +437,21 @@ fn probe_live_ini_cm360(game_dir: Option<&Path>, dpi: u32) -> Option<(f32, f32, 
     Some((cm, det.horizontal_sens, det.sens_scale))
 }
 
+/// 依次配对有效计数帧，跳过已知的武器实例切换；实例编号为零表示未知。
+fn valid_counter_pairs(
+    frames: &[kovaaks_telemetry::WorldFrameSnapshot],
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut previous: Option<usize> = None;
+    frames.iter().enumerate().filter_map(move |(i, f)| {
+        if !f.weapon_counter_valid {
+            return None;
+        }
+        let prev = previous.replace(i)?;
+        let actor = frames[prev].weapon_actor_id;
+        (actor == 0 || f.weapon_actor_id == 0 || actor == f.weapon_actor_id).then_some((prev, i))
+    })
+}
+
 /// 把帧窗收敛到真正的正式回合：
 ///
 /// 1. 首个开火出现在首帧 2.5s 之后就视为「帧窗包含赛前菜单/靶场预览」。
@@ -393,11 +470,19 @@ pub fn trim_frames_to_actual_round(
     if frames.len() < 8 {
         return None;
     }
-    let first_valid = frames.iter().find(|f| f.weapon_counter_valid)?;
-    let base_shots = first_valid.shots_fired_total;
-    let first_shot_idx = frames
-        .iter()
-        .position(|f| f.weapon_counter_valid && f.shots_fired_total > base_shots);
+    let mut first_change_idx = None;
+    let mut last_change_idx = None;
+    let mut first_shot_idx = None;
+    for (a, b) in valid_counter_pairs(frames) {
+        let fired = frames[b].shots_fired_total > frames[a].shots_fired_total;
+        if fired {
+            first_shot_idx.get_or_insert(b);
+        }
+        if fired || frames[b].shots_hit_total > frames[a].shots_hit_total {
+            first_change_idx.get_or_insert(a);
+            last_change_idx = Some(b);
+        }
+    }
     // 0 发局（纯观战/未开火）没有首枪可回溯，仍从末尾反向寻找最后一个回合断点，
     // 只保留最后一段连续活跃窗口；若找不到断点则交给 target_duration 裁剪兜底。
     let scan_limit = first_shot_idx.unwrap_or(frames.len() - 1);
@@ -462,6 +547,15 @@ pub fn trim_frames_to_actual_round(
         }
     }
 
+    if let (Some(fc), Some(shot)) = (first_change_idx, first_shot_idx) {
+        // 首枪与相机跳变同帧时，只回退到紧邻的同武器基准帧。
+        if header_cut_idx == shot && fc + 1 == shot
+            && frames[shot].timestamp_ms - frames[fc].timestamp_ms < 250.0
+        {
+            header_cut_idx = fc;
+        }
+    }
+
     // 用最终计数平台的起点和最后存活靶定位结算，命中可以晚于最后一次开火。
     let final_frame = frames.iter().rfind(|f| f.weapon_counter_valid)?;
     let final_counts = (final_frame.shots_fired_total, final_frame.shots_hit_total);
@@ -484,24 +578,6 @@ pub fn trim_frames_to_actual_round(
 
     // 头部裁剪不得越过首次开火/命中变化点；存在采集断档（如未确认暂停）时保留双侧开火上下文
     let had_gap = frames.iter().any(|f| f.capture_gap);
-    let mut first_change_idx = None;
-    let mut last_change_idx = None;
-    let mut valid = frames
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.weapon_counter_valid);
-    if let Some(mut previous) = valid.next() {
-        for current in valid {
-            if previous.1.weapon_actor_id == current.1.weapon_actor_id
-                && (previous.1.shots_fired_total != current.1.shots_fired_total
-                    || previous.1.shots_hit_total != current.1.shots_hit_total)
-            {
-                first_change_idx.get_or_insert(previous.0);
-                last_change_idx = Some(current.0);
-            }
-            previous = current;
-        }
-    }
 
     // 官方时长优先：从尾部反推起点，避免 1000s 场景预算把整段菜单都留下。
     if let Some(target_ms) = target_duration_ms.filter(|v| *v >= 500) {
@@ -790,24 +866,35 @@ fn prepare_round_frames(
     let start = first.timestamp_ms;
     let incomplete = frames.iter().any(|f| f.capture_gap);
     if duration_sec > 0.0 {
-        let changed = |pair: &[kovaaks_telemetry::WorldFrameSnapshot]| {
-            pair[0].shots_fired_total != pair[1].shots_fired_total
-                || pair[0].shots_hit_total != pair[1].shots_hit_total
-        };
-        let first_change_t = frames
-            .windows(2)
-            .position(changed)
-            .map(|idx| frames[idx].timestamp_ms)
-            .unwrap_or(start);
-        if let Some(last_change) = frames.windows(2).rposition(changed) {
+        let mut first_change_idx = None;
+        let mut last_change_idx = None;
+        for (a, b) in valid_counter_pairs(frames) {
+            if frames[a].shots_fired_total != frames[b].shots_fired_total
+                || frames[a].shots_hit_total != frames[b].shots_hit_total
+            {
+                if first_change_idx.is_none() {
+                    // 仅当基线帧紧邻首枪（<250ms）时才保护基线帧，避免中间隔了数秒无效菜单帧时
+                    // 把 0s 菜单基线锁死成回合起点导致超时长。
+                    let anchor = if frames[b].timestamp_ms - frames[a].timestamp_ms < 250.0 {
+                        a
+                    } else {
+                        b
+                    };
+                    first_change_idx = Some(anchor);
+                }
+                last_change_idx = Some(b);
+            }
+        }
+        let first_change_t = first_change_idx.map(|i| frames[i].timestamp_ms).unwrap_or(start);
+        if let Some(last_change) = last_change_idx {
             let end = (first_change_t + duration_sec * 1000.0 + 250.0)
-                .max(frames[last_change + 1].timestamp_ms + 250.0);
+                .max(frames[last_change].timestamp_ms + 250.0);
             frames.truncate(frames.partition_point(|f| f.timestamp_ms <= end));
         }
         if let Some(last) = frames.last() {
             let cutoff = last.timestamp_ms - duration_sec * 1000.0 - 250.0;
             let mut drain = frames.partition_point(|f| f.timestamp_ms < cutoff);
-            if let Some(first_change) = frames.windows(2).position(changed) {
+            if let Some(first_change) = first_change_idx {
                 drain = drain.min(first_change);
             }
             frames.drain(..drain);
