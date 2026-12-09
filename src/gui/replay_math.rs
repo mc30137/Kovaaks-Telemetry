@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use eframe::egui::{Pos2, Rect, Vec2};
 
+use crate::collector::sce_map_loader::{ScenarioMapLoad, ScenarioMapStatus};
 use crate::types::{
     replay_collider_kind, ReplayCombatEvent, ReplayMapBox, ReplayTargetMeta, SessionReplayData,
 };
@@ -256,6 +257,12 @@ pub struct ReplaySequence {
     /// 可选的 `.sce` 场景几何块列表
     #[allow(dead_code)]
     pub map_boxes: Vec<ReplayMapBox>,
+    /// `.sce` 场景几何的**显式诊断状态**（`None` = 未探测 / 侧车自带几何）。
+    ///
+    /// 生产链路（`src/gui/app.rs`）加载侧车后必须写入本字段，回放页据此提示
+    /// 「新版 JSON `[Map Data]` 不支持 → 3D 背景降级为自适应靶室」，
+    /// **禁止**把空 `map_boxes` 静默当成「没有几何」。
+    pub map_status: Option<ScenarioMapStatus>,
     /// 预计算的 3D 靶室空间包围盒（贴合本局相机与所有靶标活动范围）
     pub room_bounds: Option<RoomBoundsCm>,
     /// RefleK's 风格 2D 连续解卷绕轨迹序列（与 `frames` 等长）
@@ -679,6 +686,7 @@ impl ReplaySequence {
             events,
             is_truncated_window: replay.is_truncated_window,
             map_boxes: replay.map_boxes.clone(),
+            map_status: (!replay.map_boxes.is_empty()).then_some(ScenarioMapStatus::Parsed),
             room_bounds,
             trace_2d,
             trace_2d_bounds,
@@ -783,6 +791,26 @@ impl ReplaySequence {
             &map_boxes,
         );
         self.map_boxes = map_boxes;
+    }
+
+    /// 注入 `.sce` 场景加载结果（几何 + 显式诊断状态）。
+    ///
+    /// 几何非空时立即重算靶室包围盒；几何为空时**保留**原有自适应靶室，
+    /// 但必须把 `status` 落到 [`Self::map_status`]，由回放页显式提示降级原因
+    /// （`UnsupportedFormat` / `Empty` / `NotFound`），禁止静默降级。
+    pub fn set_map_load(&mut self, load: ScenarioMapLoad) {
+        if !load.boxes.is_empty() {
+            self.set_map_boxes(load.boxes);
+        }
+        self.map_status = Some(load.status);
+    }
+
+    /// 3D 背景几何是否处于「显式降级」状态（用于回放页提示）。
+    pub fn map_is_degraded(&self) -> bool {
+        matches!(
+            self.map_status,
+            Some(ScenarioMapStatus::UnsupportedFormat | ScenarioMapStatus::Empty)
+        )
     }
 
     /// 是否可用于绘制（至少有 2 帧）

@@ -139,7 +139,9 @@ cargo test
 - **光束会话判定（解算层 `detect_beam_tracking_session`）**：三签名任一成立即判连续光束——
   1. 高频连发签名：计数器增量事件间隔中位数 ≤ `25 ms`（≥ 40 发/秒）；
   2. 批量写入签名：中位间隔 ≤ `45 ms` 且单帧增量 ≥ 2 的事件占比 ≥ 50% 且总跨度 > 事件数 × 2；
-  3. 定频慢速/变速自动光束签名（v1.3.8）：中位间隔 ≤ `75 ms`（≥ 13.3 发/秒）且落在中位 `±10%` 窗口内的间隔占比 ≥ 80%，并叠加连续性守卫（开火首尾跨度占帧窗 ≥ 50%，且 > `max(中位×8, 250 ms)` 的停火断档累计占比 ≤ 35%，兼顾排除高射速离散点射与容忍慢放换弹/短暂停火）。
+  3. 定频慢速/变速自动光束签名（v1.3.8）：中位间隔 ≤ `75 ms`（≥ 13.3 发/秒）且落在中位 `±10%` 窗口内的间隔占比 ≥ 80%。
+
+  **三条签名统一叠加 `passes_beam_continuity_guard()` 连续性守卫**（开火首尾跨度占帧窗 ≥ 50%，且 > `max(中位×8, 250 ms)` 的停火断档累计占比 ≤ 35%，兼顾排除高射速离散点射与容忍慢放换弹/短暂停火）；签名三不得单独内联实现、也不得只给签名三加守卫（与 §2.11 及 `ai_coach_schema.rs` 实现保持一致）。
 
   实机标定：`SmoothBot` 12.1 ms、`VT Controlsphere` 10.1 ms、`Whisphere` 20.6 ms、`SmoothBot Invincible Goated 75%` 61.59 ms（`IQR = 4.6%`）、点击场景 `1wall6Targets` 563 ms。**「跨度 > 事件数 × 2」单判据在每 tick 仅 `+1` 的光束会话上永不成立，不得回退为单判据。** 签名三的节拍规律性判据用于排除 `100 ms`（10 cps）定频离散点击与 40–146 ms 抖动连点。
 
@@ -250,9 +252,11 @@ cargo test
 > 来源：QA-BUG-001 / 002 / 003 / 004 / 005 / 006 闭环修复（分支 `qa/fix-confirmed-bugs`），详细过程见 `qa/bug_queue.md` 与 `qa/BUG_PATTERNS.md`（BUG-PATTERN-16）。
 
 - **击杀必须由射击造成**：`switching_analyzer::detect_kills` 的任何击杀（目标消失 / 血量归零 / 瞬移重生）都必须在**判定帧前 `KILL_EVIDENCE_WINDOW_MS = 250 ms`**（跨采集缺口时向前扩展到上一帧时间戳）内存在开火 / 命中 / 伤害计数器正增量或 `lmb_pressed`；计数器读数下降（换武器 / 回绕）**不算**证据。`replay_recorder` 复用同一函数，回放击杀标记口径同步。**禁止**再把「目标消失」直接当击杀。
+  - **计数器证据口径必须与 `ai_coach_schema` 对齐**：仅在 `weapon_counter_valid == true` 且**同武器**（任一 `weapon_actor_id == 0` 或两者相等）时计算正增量；基线只跟随「有效读数帧」，无效帧既不产生证据也不污染基线。证据时间戳收集后必须按 `f64::total_cmp` 升序排序（`has_shot_evidence` 的 `partition_point` 依赖有序前提），窗口端点用 `(t_prev.min(t_curr) - WINDOW, t_prev.max(t_curr))` 防止乱序 / 回拨帧导致窗口反转。
 - **光束判定必须保守**：`detect_beam_tracking_session` 的**三条签名统一叠加** `passes_beam_continuity_guard()`（开火跨度覆盖帧窗 ≥ 50%；超过 `max(中位 × 8, 250 ms)` 的停火间隔累计 ≤ 35%）。光束口径会清空 `shot_events` 并归零四项逐发指标，属**不可逆降级**，新增签名必须同时配「该降级的必须降级 / 不该降级的不得降级」互为约束用例。
 - **`.sce` 几何加载禁止静默降级**：创意工坊根由 `find_workshop_root()` 按「目录真实存在」逐级回溯（最多 8 层，**不得**再用固定的 `parent().parent()` 推导 `steamapps`）；文件按 `std::fs::read` + `from_utf8_lossy` 读取（容忍二进制头）；顶点**必须乘头部 `MapScale=`**（只扫 `[Map Data]` 之前的头部，非法 / 非有限 / 越界 `[0.05, 100.0]` 回退 `1.0`）才能与遥测世界 cm 对齐。
-- **解析状态必须可诊断**：`probe_scenario_map_status()` 返回 `ScenarioMapStatus { Parsed, UnsupportedFormat, Empty, NotFound }`；新版 JSON `[Map Data]`（`materialSets` / `objects[]`）当前**不产出几何**但必须显式报 `UnsupportedFormat`，`rotation` 三分量语义与 `mesh` 基尺寸待引擎侧确认后再实现，**严禁**用空 `Vec` 表达失败。
+  - **越界必须整块 brush 丢弃**：`parse_vec3()` 只做语法与 `is_finite()` 校验；缩放后任一顶点超出 `MAX_COORD_CM = 20_000 cm` 时由 `finalize_brush()` **丢弃整块 brush**，**严禁**逐顶点截断后用残缺顶点拼 AABB（会把 757m 高的天空盒压成 0 厚度薄片并被误标为天花板）。
+- **解析状态必须可诊断且进入生产链路**：`load_scenario_map()` 单次扫盘 + 统一缓存返回 `ScenarioMapLoad { boxes, status }`；`load_scenario_map_boxes()` / `probe_scenario_map_status()` 为其薄包装（结论必然一致，不重复扫盘）。`src/gui/app.rs` 的两处回放加载入口统一走 `apply_scenario_map_to_sequence()`，把状态写入 `ReplaySequence::map_status`（`None` = 未探测 / 侧车自带几何），由回放页 `scenario_map_degradation_hint()` 显式提示。新版 JSON `[Map Data]`（`materialSets` / `objects[]`）当前**不产出几何**但必须显式报 `UnsupportedFormat`，`rotation` 三分量语义与 `mesh` 基尺寸待引擎侧确认后再实现（登记为 QA-BUG-007），**严禁**用空 `Vec` 表达失败。
 
 ---
 

@@ -406,6 +406,21 @@ fn infer_data_root_and_save_dir(
     (data_root, default_save_dir)
 }
 
+/// 生产链路：把 `.sce` 场景几何与**显式诊断状态**注入回放序列（两处加载入口共用）。
+///
+/// 侧车自带几何时直接跳过（`map_status` 已由 `ReplaySequence::build` 置为 `Parsed`）；
+/// 侧车为空时走 `sce_map_loader::load_scenario_map`（单次扫盘 + 统一缓存），
+/// 并把 `UnsupportedFormat` / `Empty` / `NotFound` 落到 [`ReplaySequence::map_status`]，
+/// 由回放页显式提示降级原因 —— **禁止**把空 `Vec` 静默当成「没有几何」。
+pub(crate) fn apply_scenario_map_to_sequence(seq: &mut ReplaySequence, game_dir: Option<&Path>) {
+    if !seq.map_boxes.is_empty() {
+        return;
+    }
+    let load =
+        crate::collector::sce_map_loader::load_scenario_map(game_dir, &seq.scenario_name);
+    seq.set_map_load(load);
+}
+
 /// 按主报告的 `replay_file`（相对同目录文件名）读取并重建回放序列。
 ///
 /// 返回 `(序列, 错误说明)`：
@@ -1469,15 +1484,7 @@ impl KovaaksCoachApp {
         let game_dir = self.effective_kovaaks_game_dir();
         let (mut replay, err) = load_replay_sidecar(session_path, report, self.lang);
         if let Some(seq) = replay.as_mut() {
-            if seq.map_boxes.is_empty() {
-                let boxes = crate::collector::sce_map_loader::load_scenario_map_boxes(
-                    game_dir.as_deref(),
-                    &seq.scenario_name,
-                );
-                if !boxes.is_empty() {
-                    seq.set_map_boxes(boxes);
-                }
-            }
+            apply_scenario_map_to_sequence(seq, game_dir.as_deref());
         }
         (replay, err)
     }
@@ -1517,16 +1524,8 @@ impl KovaaksCoachApp {
         }
         let (mut replay, _) = load_replay_sidecar(path, &report, self.lang);
         if let Some(seq) = replay.as_mut() {
-            if seq.map_boxes.is_empty() {
-                let game_dir = self.effective_kovaaks_game_dir();
-                let boxes = crate::collector::sce_map_loader::load_scenario_map_boxes(
-                    game_dir.as_deref(),
-                    &seq.scenario_name,
-                );
-                if !boxes.is_empty() {
-                    seq.set_map_boxes(boxes);
-                }
-            }
+            let game_dir = self.effective_kovaaks_game_dir();
+            apply_scenario_map_to_sequence(seq, game_dir.as_deref());
         }
         if report.smoothness_and_mechanics.avg_angular_velocity_deg_s <= 0.05 {
             if let Some((avg_spd, max_spd)) =
@@ -8884,6 +8883,91 @@ mod tests {
         assert!(err3.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 端到端回归（QA-BUG-003 返工）：生产链路 `app.rs` → `ReplaySequence` 必须把
+    /// `.sce` 解析状态显式落到 `map_status`，新版 JSON `[Map Data]` **不得静默降级**。
+    #[test]
+    fn test_apply_scenario_map_exposes_status_end_to_end() {
+        use crate::collector::sce_map_loader::ScenarioMapStatus;
+        use crate::types::ReplayMapBox;
+
+        let base = std::env::temp_dir().join(format!(
+            "kovaaks_map_status_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0)
+        ));
+        let game_dir = base.join("FPSAimTrainer");
+        let scenarios = game_dir.join("Saved").join("SaveGames").join("Scenarios");
+        std::fs::create_dir_all(&scenarios).expect("创建场景目录");
+        std::fs::write(
+            scenarios.join("E2eJsonMap.sce"),
+            "[Header]\nversion 8\n[Map Data]\n{\n  \"materialSets\": [],\n  \"objects\": []\n}\n",
+        )
+        .expect("写入新版 JSON .sce");
+        std::fs::write(
+            scenarios.join("E2eLegacyMap.sce"),
+            "[Header]\nversion 8\n[Map Data]\nbrush\nvertices\n-200 -200 0\n200 -200 0\n\
+             200 200 0\n-200 200 0\nfaces\n",
+        )
+        .expect("写入旧版 .sce");
+
+        // 新版 JSON：几何为空但必须显式标记 UnsupportedFormat（不得静默降级）
+        let mut json_seq = ReplaySequence {
+            scenario_name: "E2eJsonMap".to_string(),
+            ..Default::default()
+        };
+        apply_scenario_map_to_sequence(&mut json_seq, Some(&game_dir));
+        assert_eq!(
+            json_seq.map_status,
+            Some(ScenarioMapStatus::UnsupportedFormat),
+            "生产链路必须把新版 JSON [Map Data] 显式暴露为 UnsupportedFormat"
+        );
+        assert!(json_seq.map_boxes.is_empty());
+        assert!(
+            json_seq.map_is_degraded(),
+            "新版 JSON 场景必须被回放页判定为显式降级"
+        );
+
+        // 旧版 brush：几何与 Parsed 状态同时落地
+        let mut legacy_seq = ReplaySequence {
+            scenario_name: "E2eLegacyMap".to_string(),
+            ..Default::default()
+        };
+        apply_scenario_map_to_sequence(&mut legacy_seq, Some(&game_dir));
+        assert_eq!(legacy_seq.map_status, Some(ScenarioMapStatus::Parsed));
+        assert_eq!(legacy_seq.map_boxes.len(), 1);
+        assert!(!legacy_seq.map_is_degraded());
+
+        // 场景文件缺失：必须显式 NotFound，而不是被当成「没有几何」
+        let mut missing_seq = ReplaySequence {
+            scenario_name: "E2eNoSuchMap".to_string(),
+            ..Default::default()
+        };
+        apply_scenario_map_to_sequence(&mut missing_seq, Some(&game_dir));
+        assert_eq!(missing_seq.map_status, Some(ScenarioMapStatus::NotFound));
+
+        // 侧车自带几何时不得被场景探测覆盖
+        let mut preset = ReplaySequence {
+            scenario_name: "E2eJsonMap".to_string(),
+            map_boxes: vec![ReplayMapBox {
+                min_cm: [0, 0, 0],
+                max_cm: [10, 10, 10],
+                surface_kind: 3,
+            }],
+            ..Default::default()
+        };
+        apply_scenario_map_to_sequence(&mut preset, Some(&game_dir));
+        assert_eq!(
+            preset.map_boxes.len(),
+            1,
+            "侧车自带几何时不得重复探测 / 覆盖"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 新版报告带 `primary_target_aspect` 时，即使场景名命中 `tile`，侧车全 Sphere

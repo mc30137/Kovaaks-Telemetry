@@ -10,9 +10,9 @@
 //! 实测校验：未缩放时真实相机 / 靶标坐标全部落在房间包围盒之外（`1wall 6targets small` 98/98 点在外），
 //! 乘以 `MapScale` 后 98/98 点落在房间内，因此所有顶点必须乘以 `MapScale` 才能与遥测世界坐标对齐。
 //!
-//! 找不到场景文件、格式不认识或解析出空几何时，调用方应通过
-//! [`probe_scenario_map_status`] 取得**显式诊断状态**，不得把降级静默当成「没有几何」。
-//! 空 `Vec` 的调用方回退到
+//! 找不到场景文件、格式不认识或解析出空几何时，调用方必须通过 [`load_scenario_map`]
+//! 取得**显式诊断状态**（[`ScenarioMapStatus`]），不得把降级静默当成「没有几何」。
+//! 空 `boxes` 的调用方回退到
 //! [`crate::gui::replay_math::ReplaySequence::estimate_room_bounds`] 的自适应靶室。
 
 use std::collections::{HashMap, HashSet};
@@ -63,27 +63,46 @@ pub enum ScenarioMapStatus {
     NotFound,
 }
 
-fn cache() -> &'static Mutex<HashMap<String, Vec<ReplayMapBox>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Vec<ReplayMapBox>>>> = OnceLock::new();
+/// 单次扫盘 + 统一缓存的场景几何加载结果（几何 + 显式诊断状态）。
+///
+/// 生产链路（`src/gui/app.rs` → [`crate::gui::replay_math::ReplaySequence`]）必须同时消费
+/// `boxes` 与 `status`：几何为空时 `status` 给出降级原因，**禁止**把空 `Vec` 静默当成「没有几何」。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScenarioMapLoad {
+    /// 解析出的静态几何块（世界 cm）；为空时回放侧回退自适应靶室
+    pub boxes: Vec<ReplayMapBox>,
+    /// 显式诊断状态
+    pub status: ScenarioMapStatus,
+}
+
+impl ScenarioMapLoad {
+    fn not_found() -> Self {
+        Self {
+            boxes: Vec::new(),
+            status: ScenarioMapStatus::NotFound,
+        }
+    }
+}
+
+fn cache() -> &'static Mutex<HashMap<String, ScenarioMapLoad>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, ScenarioMapLoad>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 从本机 KovaaK's 安装目录按场景名查找 `.sce` 并解析 `[Map Data]` 静态几何块。
+/// 生产入口：从本机 KovaaK's 安装目录按场景名查找 `.sce`，**一次扫盘**同时产出几何与诊断状态。
 ///
 /// - `game_dir` 为 `None` 时自动调用 [`detect_kovaaks_game_dir`]；
-/// - 结果按 `(game_dir, scenario_name)` 缓存，历史列表反复切换对局不会重复扫盘；
-/// - 返回空 `Vec` 时**必须**用 [`probe_scenario_map_status`] 判定降级原因，不得静默当成「无几何」。
-pub fn load_scenario_map_boxes(
-    game_dir: Option<&Path>,
-    scenario_name: &str,
-) -> Vec<ReplayMapBox> {
+/// - 结果按 `(game_dir, scenario_name)` 缓存，历史列表反复切换对局不会重复扫盘 / 读盘 / 解析；
+/// - `boxes` 为空时 `status` 必须被调用方消费（`UnsupportedFormat` / `Empty` / `NotFound`），
+///   不得静默当成「没有几何」。
+pub fn load_scenario_map(game_dir: Option<&Path>, scenario_name: &str) -> ScenarioMapLoad {
     let scenario = scenario_name.trim();
     if scenario.is_empty() {
-        return Vec::new();
+        return ScenarioMapLoad::not_found();
     }
     let game_dir = match game_dir.map(Path::to_path_buf).or_else(detect_kovaaks_game_dir) {
         Some(p) => p,
-        None => return Vec::new(),
+        None => return ScenarioMapLoad::not_found(),
     };
     let key = format!(
         "{}|{}",
@@ -96,48 +115,53 @@ pub fn load_scenario_map_boxes(
         }
     }
 
-    let boxes = find_sce_file(&game_dir, scenario)
-        .and_then(|path| read_sce_text(&path))
-        .map(|text| parse_sce_map_boxes(&text))
-        .unwrap_or_default();
+    let load = match find_sce_file(&game_dir, scenario).and_then(|path| read_sce_text(&path)) {
+        None => ScenarioMapLoad::not_found(),
+        Some(text) => match classify_map_data(&text) {
+            // 新版 JSON 结构当前无法产出可信几何（单位 / 旋转 / 网格基尺寸语义未经引擎侧验证），
+            // 必须显式标记为「格式不支持」，不得与「解析出空几何」混为一谈。
+            MapDataFormat::JsonObjects => ScenarioMapLoad {
+                boxes: Vec::new(),
+                status: ScenarioMapStatus::UnsupportedFormat,
+            },
+            MapDataFormat::LegacyBrush | MapDataFormat::Missing => {
+                let boxes = parse_sce_map_boxes(&text);
+                let status = if boxes.is_empty() {
+                    ScenarioMapStatus::Empty
+                } else {
+                    ScenarioMapStatus::Parsed
+                };
+                ScenarioMapLoad { boxes, status }
+            }
+        },
+    };
 
     if let Ok(mut guard) = cache().lock() {
-        guard.insert(key, boxes.clone());
+        guard.insert(key, load.clone());
     }
-    boxes
+    load
 }
 
-/// 探测场景几何的解析状态（不读写缓存），用于把降级原因显式暴露给调用方。
+/// 从本机 KovaaK's 安装目录按场景名查找 `.sce` 并解析 `[Map Data]` 静态几何块。
 ///
-/// 与 [`load_scenario_map_boxes`] 走完全相同的查找 / 读取 / 解析路径，
-/// 因此两者结论必然一致；本函数只负责把「空 `Vec`」拆成可诊断的四态。
+/// [`load_scenario_map`] 的薄包装，仅保留几何；需要区分降级原因时必须改用 [`load_scenario_map`]
+/// 或 [`probe_scenario_map_status`]。
+pub fn load_scenario_map_boxes(
+    game_dir: Option<&Path>,
+    scenario_name: &str,
+) -> Vec<ReplayMapBox> {
+    load_scenario_map(game_dir, scenario_name).boxes
+}
+
+/// 探测场景几何的解析状态，用于把降级原因显式暴露给调用方。
+///
+/// 与 [`load_scenario_map`] 走**完全相同**的查找 / 读取 / 解析 / 缓存路径，
+/// 因此两者结论必然一致，且不会重复扫盘。
 pub fn probe_scenario_map_status(
     game_dir: Option<&Path>,
     scenario_name: &str,
 ) -> ScenarioMapStatus {
-    let scenario = scenario_name.trim();
-    if scenario.is_empty() {
-        return ScenarioMapStatus::NotFound;
-    }
-    let game_dir = match game_dir.map(Path::to_path_buf).or_else(detect_kovaaks_game_dir) {
-        Some(p) => p,
-        None => return ScenarioMapStatus::NotFound,
-    };
-    let Some(text) = find_sce_file(&game_dir, scenario).and_then(|path| read_sce_text(&path)) else {
-        return ScenarioMapStatus::NotFound;
-    };
-    match classify_map_data(&text) {
-        // 新版 JSON 结构当前无法产出可信几何（单位 / 旋转 / 网格基尺寸语义未经引擎侧验证），
-        // 必须显式标记为「格式不支持」，不得与「解析出空几何」混为一谈。
-        MapDataFormat::JsonObjects => ScenarioMapStatus::UnsupportedFormat,
-        MapDataFormat::LegacyBrush | MapDataFormat::Missing => {
-            if parse_sce_map_boxes(&text).is_empty() {
-                ScenarioMapStatus::Empty
-            } else {
-                ScenarioMapStatus::Parsed
-            }
-        }
-    }
+    load_scenario_map(game_dir, scenario_name).status
 }
 
 /// 读取 `.sce` 全文：按字节读入后做 lossy UTF-8 解码。
@@ -281,6 +305,9 @@ fn classify_map_data(text: &str) -> MapDataFormat {
 }
 
 /// 解析一行顶点并换算到世界厘米；`scale` 为 `MapScale`。
+///
+/// **只做语法与有限性校验**：越界判定必须留到 brush 级别（见 [`finalize_brush`]），
+/// 逐顶点丢弃会把「一半超界」的 brush 拼成 0 厚度残缺薄片（QA-BUG-006 返工项）。
 fn parse_vec3(line: &str, scale: f64) -> Option<[f64; 3]> {
     let mut parts = line.split_whitespace();
     let x = parts.next()?.parse::<f64>().ok()?;
@@ -293,14 +320,20 @@ fn parse_vec3(line: &str, scale: f64) -> Option<[f64; 3]> {
     if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
         return None;
     }
-    if v[0].abs() > MAX_COORD_CM || v[1].abs() > MAX_COORD_CM || v[2].abs() > MAX_COORD_CM {
-        return None;
-    }
     Some(v)
 }
 
 fn finalize_brush(verts: &[[f64; 3]]) -> Option<ReplayMapBox> {
     if verts.len() < 2 {
+        return None;
+    }
+    // **整块 brush 丢弃**：任一缩放后顶点超出 ±MAX_COORD_CM 即放弃整块，
+    // 严禁用残缺顶点拼 AABB —— 实测 `Pokeball Frenzy Auto Small`（MapScale=4.0）的天空盒柱体
+    // 与 `Cata Reflex Easy`（MapScale=10.0）的 12 块 brush 会因此被压成 0 厚度薄片并误判为天花板。
+    if verts
+        .iter()
+        .any(|v| v[0].abs() > MAX_COORD_CM || v[1].abs() > MAX_COORD_CM || v[2].abs() > MAX_COORD_CM)
+    {
         return None;
     }
     let mut min = [f64::MAX; 3];
@@ -575,6 +608,120 @@ global
             found.as_deref(),
             Some(workshop.as_path()),
             "内层数据根必须回溯到真实存在的 steamapps/workshop/content/824270"
+        );
+    }
+
+    /// QA-BUG-006 返工回归：`MapScale` 放大后任一顶点越界必须**整块 brush 丢弃**。
+    ///
+    /// 旧实现逐顶点丢弃超界坐标，会把「一半超界」的 brush 拼成 0 厚度残缺薄片
+    /// （实测 `Pokeball Frenzy Auto Small` / `Cata Reflex Easy` 共 17 块 brush 畸变）。
+    const HALF_OUT_OF_BOUNDS: &str = r#"
+[Header]
+version 8
+MapScale=10.0
+[Map Data]
+	brush
+		vertices
+			-100.000000 -100.000000 0.000000
+			100.000000 -100.000000 0.000000
+			100.000000 100.000000 0.000000
+			-100.000000 100.000000 0.000000
+			-100.000000 -100.000000 3000.000000
+			100.000000 -100.000000 3000.000000
+			100.000000 100.000000 3000.000000
+			-100.000000 100.000000 3000.000000
+		faces
+			0.000000 0.000000 1.000000 1.000000 0.000000 0 1 2 3 0x00000000
+	brush
+		vertices
+			-50.000000 -50.000000 0.000000
+			50.000000 -50.000000 0.000000
+			50.000000 50.000000 0.000000
+			-50.000000 50.000000 0.000000
+		faces
+			0.000000 0.000000 1.000000 1.000000 0.000000 0 1 2 3 0x00000000
+"#;
+
+    #[test]
+    fn test_parse_drops_whole_brush_when_any_scaled_vertex_out_of_bounds() {
+        let boxes = parse_sce_map_boxes(HALF_OUT_OF_BOUNDS);
+        assert_eq!(
+            boxes.len(),
+            1,
+            "越界 brush 必须整块丢弃，只保留界内的第二块（不得拼出残缺薄片）"
+        );
+        assert_eq!(
+            boxes[0].min_cm, [-500, -500, 0],
+            "保留的必须是第二块界内 brush"
+        );
+        assert_eq!(boxes[0].max_cm, [500, 500, 0]);
+        assert!(
+            !boxes
+                .iter()
+                .any(|b| b.min_cm == [-1000, -1000, 0] && b.max_cm == [1000, 1000, 0]),
+            "严禁出现由「被截掉上半部分」的顶点拼出的 0 厚度薄片"
+        );
+    }
+
+    /// 未缩放（`MapScale` 缺失）时越界 brush 同样整块丢弃。
+    #[test]
+    fn test_parse_drops_whole_brush_without_map_scale() {
+        let text = "[Map Data]\nbrush\nvertices\n0 0 0\n99999 0 0\n99999 99999 0\n0 99999 0\nfaces\n\
+                    brush\nvertices\n0 0 0\n10 0 0\n10 10 0\nfaces\n";
+        let boxes = parse_sce_map_boxes(text);
+        assert_eq!(boxes.len(), 1, "越界 brush 整块丢弃后只剩第二块");
+        assert_eq!(boxes[0].max_cm, [10, 10, 0]);
+    }
+
+    /// 全部顶点都在界内时不得误丢（防止把「整块丢弃」写成「一律丢弃」）。
+    #[test]
+    fn test_parse_keeps_brush_fully_inside_bounds() {
+        let text = "[Map Data]\nbrush\nvertices\n-19000 -19000 0\n19000 -19000 0\n\
+                    19000 19000 0\n-19000 19000 0\nfaces\n";
+        let boxes = parse_sce_map_boxes(text);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].min_cm, [-19000, -19000, 0]);
+        assert_eq!(boxes[0].max_cm, [19000, 19000, 0]);
+    }
+
+    /// QA-BUG-003 返工回归：`load_scenario_map` 必须一次扫盘同时产出几何与显式诊断状态，
+    /// 且 `load_scenario_map_boxes` / `probe_scenario_map_status` 与其结论完全一致。
+    #[test]
+    fn test_load_scenario_map_reports_status_through_shared_cache() {
+        let base = std::env::temp_dir().join(format!("kovaaks_map_status_{}", std::process::id()));
+        let game_dir = base.join("FPSAimTrainer");
+        let scenarios = game_dir.join("Saved").join("SaveGames").join("Scenarios");
+        std::fs::create_dir_all(&scenarios).expect("创建场景目录");
+
+        let legacy = scenarios.join("StatusLegacy.sce");
+        std::fs::write(
+            &legacy,
+            "[Header]\nversion 8\n[Map Data]\nbrush\nvertices\n0 0 0\n100 0 0\n100 100 0\n0 100 0\nfaces\n",
+        )
+        .expect("写入旧版 .sce");
+        let json = scenarios.join("StatusJson.sce");
+        std::fs::write(&json, "[Header]\nversion 8\n[Map Data]\n{\n  \"objects\": []\n}\n")
+            .expect("写入新版 JSON .sce");
+
+        let parsed = load_scenario_map(Some(&game_dir), "StatusLegacy");
+        let unsupported = load_scenario_map(Some(&game_dir), "StatusJson");
+        let missing = load_scenario_map(Some(&game_dir), "StatusMissing");
+        // 二次调用必须命中同一缓存（不重复扫盘 / 读盘 / 解析）
+        let parsed_again = load_scenario_map(Some(&game_dir), "StatusLegacy");
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(parsed.status, ScenarioMapStatus::Parsed);
+        assert_eq!(parsed.boxes.len(), 1);
+        assert_eq!(parsed_again, parsed, "缓存命中必须返回完全一致的结果");
+        assert_eq!(unsupported.status, ScenarioMapStatus::UnsupportedFormat);
+        assert!(unsupported.boxes.is_empty());
+        assert_eq!(missing.status, ScenarioMapStatus::NotFound);
+        assert!(missing.boxes.is_empty());
+
+        // 薄包装必须与生产入口结论一致
+        assert_eq!(
+            probe_scenario_map_status(Some(&game_dir), "StatusJson"),
+            ScenarioMapStatus::UnsupportedFormat
         );
     }
 }

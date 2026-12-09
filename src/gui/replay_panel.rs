@@ -16,6 +16,7 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
 };
 
+use crate::collector::sce_map_loader::ScenarioMapStatus;
 use crate::collector::sensitivity::{detect_kovaaks_palette, DetectedKovaaksPalette};
 use crate::gui::app::{TabSharedContext, TelemetryTab};
 use crate::gui::data::format_timestamp_short;
@@ -2593,6 +2594,35 @@ fn paint_target_body(
     }
 }
 
+/// `.sce` 场景几何的显式降级提示文案（QA-BUG-003 返工）。
+///
+/// 生产链路（`src/gui/app.rs` → `ReplaySequence::map_status`）已把解析状态落到序列上，
+/// 这里负责把它渲染成用户可见的提示；`Parsed` / `NotFound` 不提示。
+fn scenario_map_degradation_hint(seq: &ReplaySequence, lang: UiLang) -> Option<String> {
+    if !seq.map_is_degraded() {
+        return None;
+    }
+    match seq.map_status {
+        Some(ScenarioMapStatus::UnsupportedFormat) => Some(
+            tr(
+                lang,
+                "⚠ 场景 [Map Data] 为新版 JSON 格式（当前不支持）：3D 背景降级为自适应靶室",
+                "⚠ Scenario [Map Data] uses the unsupported new JSON format: 3D background falls back to the adaptive room",
+            )
+            .to_string(),
+        ),
+        Some(ScenarioMapStatus::Empty) => Some(
+            tr(
+                lang,
+                "⚠ 场景几何解析为空：3D 背景降级为自适应靶室",
+                "⚠ Scenario geometry parsed empty: 3D background falls back to the adaptive room",
+            )
+            .to_string(),
+        ),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_fpv_hud_and_legend(
     painter: &egui::Painter,
@@ -2648,6 +2678,17 @@ fn paint_fpv_hud_and_legend(
                 "⚠ 超长局：仅展示最近 160s 帧窗",
                 "⚠ Long run: showing the latest 160s window only",
             ),
+            FontId::proportional(10.0),
+            Color32::from_rgb(245, 158, 11),
+        );
+    }
+
+    // `.sce` 场景几何的显式降级提示（QA-BUG-003 返工）：禁止把空几何静默当成「没有几何」
+    if let Some(hint) = scenario_map_degradation_hint(seq, lang) {
+        painter.text(
+            Pos2::new(rect.left() + 12.0, rect.top() + 64.0),
+            Align2::LEFT_TOP,
+            hint,
             FontId::proportional(10.0),
             Color32::from_rgb(245, 158, 11),
         );

@@ -75,7 +75,7 @@ function Invoke-GateStep {
             status    = $status
             exit_code = $code
             seconds   = [math]::Round($sw.Elapsed.TotalSeconds, 2)
-            log       = [System.IO.Path]::GetFullPath($log)
+            log       = [System.IO.Path]::GetRelativePath($repoRoot, [System.IO.Path]::GetFullPath($log))
             detail    = $Detail
         })
     Write-Host ("[{0}] {1}（exit={2}，{3}s）" -f $status, $Name, $code, [math]::Round($sw.Elapsed.TotalSeconds, 1))
@@ -135,11 +135,14 @@ $pyFiles = @(
     'scripts\sync_playlist_scenarios.py',
     'assets\ai_coach_template\ac_brief.py',
     'output\ai coach\ac_brief.py'
-) | Where-Object { Test-Path $_ }
+)
+# 入库报告必须如实记录「被跳过的文件」，不得因 `Test-Path` 过滤而静默漏检
+$pyMissing = @($pyFiles | Where-Object { -not (Test-Path $_) })
+$pyFiles = @($pyFiles | Where-Object { Test-Path $_ })
 
 Invoke-GateStep -Name '3. 静态检查 · py_compile（QA 脚本 + ac_brief 双副本）' `
     -LogName 'gate_pycompile.log' `
-    -Detail ("files=" + ($pyFiles -join ',')) `
+    -Detail ("files=" + ($pyFiles -join ',') + "; missing=" + ($pyMissing -join ',')) `
     -Action { py -m py_compile @pyFiles } | Out-Null
 
 # ---------------------------------------------------------------------------
@@ -269,9 +272,10 @@ $steps | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 $overall = if ($script:overallFail) { 'FAIL' } else { 'PASS' }
 $report = [ordered]@{
     generated_at_utc  = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    repo              = $repoRoot
+    repo              = '.'
     branch            = "$branch"
     head              = "$head"
+    head_dirty        = [bool](git status --porcelain 2>$null)
     toolchain         = $toolchain
     overall           = $overall
     steps             = $steps

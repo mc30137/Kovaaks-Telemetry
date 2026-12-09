@@ -1,5 +1,17 @@
 # 当前开发状态与换窗交接单
 
+## 终审返工：清零 5 项阻塞缺陷（2026-12-10，分支 `qa/fix-confirmed-bugs`，基于 `371a246`）
+
+- **背景**：`371a246`（QA-BUG-001~006 初版修复）被首席终审打回 `REQUEST_CHANGES`，本轮逐条清零 5 项阻塞缺陷，**不触碰**已通过认可的 QA-BUG-001 / 002 / 005 与基线红队逻辑。
+- **阻塞项 1（伪闭环 → 真接入生产链路）**：`load_scenario_map()` 单次扫盘 + 统一缓存返回 `ScenarioMapLoad { boxes, status }`；`load_scenario_map_boxes()` / `probe_scenario_map_status()` 收敛为薄包装（不再重复扫盘）。`src/gui/app.rs` 两处回放加载入口统一走 `apply_scenario_map_to_sequence()`，状态落到 `ReplaySequence::map_status`（`set_map_load()` / `map_is_degraded()`），回放页 `scenario_map_degradation_hint()` 显式提示降级。端到端回归：`src/gui/app.rs::tests::test_apply_scenario_map_exposes_status_end_to_end`。原探针 `sce_all_map_data_files_must_yield_geometry` **原样恢复并挂 `#[ignore = "QA-BUG-007：..."]`**（不删除、不弱化）。
+- **阻塞项 2（击杀因果守卫对齐）**：`collect_shot_evidence_times` 与 `ai_coach_schema` 口径对齐——仅在 `weapon_counter_valid == true` 且**同武器**时计算正增量，基线只跟随有效读数帧；证据按 `f64::total_cmp` 排序；窗口端点改 `(t_prev.min(t_curr) - 250, t_prev.max(t_curr))` 防乱序反转。新增 3 条单测（无效读数恢复 / 换武器跳升 / 时间戳乱序）。
+- **阻塞项 3（brush 级整体丢弃）**：`parse_vec3()` 只校验语法与有限性；`finalize_brush()` 在任一缩放后顶点超出 `MAX_COORD_CM` 时**整块丢弃 brush**（禁止逐顶点截断拼 0 厚度薄片）。新增 3 条单测。
+- **阻塞项 4（无游戏环境全绿）**：3 条依赖本机 Steam 语料的用例在语料 / 游戏目录缺失时打印提示并跳过；环境无关的强断言回归由临时目录单测 + `tests/fixtures/scenarios/` 保证。
+- **阻塞项 5（文档与报告）**：`AGENTS.md` §2.3 修正为「三条光束签名统一叠加 `passes_beam_continuity_guard()`」，§2.11 同步新契约；`scripts/qa_gate.ps1` 报告 `repo` 改 `"."`、`log` 改相对路径、`py_compile` 如实记录 `missing`；`qa/sce_census.py` 报告行新增 `source`，仓库内路径相对化、仓库外只留文件名。入库报告 **0 处 `-QAFIX` 临时绝对路径**。
+- **新增登记**：QA-BUG-007（新版 JSON `[Map Data]` 几何解析待引擎侧语义确认，`CONFIRMED`，显式诊断已闭环）。
+- **门禁实测**：`pwsh -File scripts/qa_gate.ps1 -ReleaseBuild` → **总体结论 PASS**；`cargo test` **364 passed / 0 failed / 2 ignored（12 套件）**；clippy **108 = 基线 108**，QA 自有文件 **0 告警**；双 bin release **零警告**；`known_bug_probes.still_failing = [sce_all_map_data_files_must_yield_geometry]`（QA-BUG-007 登记在案，不判定失败）。
+- **待办**：本分支尚未合回 `main`；合并前需人工实机复核回放页降级提示。
+
 ## QA-BUG-001 ~ 006 闭环修复（2026-12-10，分支 `qa/fix-confirmed-bugs`）
 
 - **工作树**：独立 `git worktree` `D:\Agent Workspace\Kovaaks Telemetry-QAFIX`（分支 `qa/fix-confirmed-bugs`，基线 `55ccca4` = 主工作树未提交的 QA 底座 + 红队加固）；主工作树 `main` **未触碰**（按 AGENTS.md 1.6 禁止在主树 checkout）。

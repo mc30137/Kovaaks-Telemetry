@@ -25,22 +25,45 @@ const KILL_EVIDENCE_WINDOW_MS: f64 = 250.0;
 
 /// 预计算「射击证据」时间戳（升序）：武器计数器正增量（开火 / 命中 / 伤害）或左键按下。
 ///
-/// 计数器回绕 / 换武器导致读数下降时不算证据（负增量不参与），避免把重置当成射击。
+/// 计数器证据的口径与 `exporter::ai_coach_schema`（`compute_counter_spans` /
+/// `detect_beam_tracking_session`）**完全一致**：
+/// 1. `weapon_counter_valid == false` 的帧既不产生证据，也不更新基线（单帧无效读数回 0 后恢复
+///    不得被当成射击）；
+/// 2. 仅在**同武器**（任一 `weapon_actor_id == 0` 或两者相等）时计算正增量，换武器导致的计数跳升不算证据；
+/// 3. 计数器读数下降（回绕 / 重置）不算证据。
+///
+/// 收集完成后统一按 `f64::total_cmp` 升序排序，保证 [`has_shot_evidence`] 的二分查找前提成立
+/// （时间戳乱序 / 回拨帧是 `seed_mutation_stress_test` 明确覆盖的工况）。
 fn collect_shot_evidence_times(frames: &[WorldFrameSnapshot]) -> Vec<f64> {
     let mut out: Vec<f64> = Vec::new();
-    for k in 1..frames.len() {
-        let prev = &frames[k - 1];
-        let curr = &frames[k];
-        let counter_delta = curr.shots_fired_total > prev.shots_fired_total
-            || curr.shots_hit_total > prev.shots_hit_total
-            || curr.damage_total > prev.damage_total;
-        if counter_delta || curr.lmb_pressed {
-            let t = curr.timestamp_ms;
+
+    let mut prev_valid: Option<&WorldFrameSnapshot> = None;
+    for f in frames {
+        let mut counter_delta = false;
+        if f.weapon_counter_valid {
+            if let Some(prev) = prev_valid {
+                let same_weapon = prev.weapon_actor_id == 0
+                    || f.weapon_actor_id == 0
+                    || prev.weapon_actor_id == f.weapon_actor_id;
+                counter_delta = same_weapon
+                    && (f.shots_fired_total > prev.shots_fired_total
+                        || f.shots_hit_total > prev.shots_hit_total
+                        || f.damage_total > prev.damage_total);
+            }
+            // 基线只跟随「有效读数帧」，无效帧不参与也不污染基线
+            prev_valid = Some(f);
+        }
+
+        // 左键证据覆盖**全部帧**（含 frames[0]）：首帧按下、次帧松开并完成击杀时不能漏判
+        if counter_delta || f.lmb_pressed {
+            let t = f.timestamp_ms;
             if t.is_finite() {
                 out.push(t);
             }
         }
     }
+
+    out.sort_by(f64::total_cmp);
     out
 }
 
@@ -99,12 +122,16 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
             };
 
             if killed {
-                // 因果守卫：窗口起点取上一帧时间戳，覆盖跨采集缺口时缺失的那段时间
-                let window_start = frames[k - 1].timestamp_ms - KILL_EVIDENCE_WINDOW_MS;
-                if !has_shot_evidence(&evidence, window_start, frames[k].timestamp_ms) {
+                // 因果守卫：窗口起点取上一帧时间戳（覆盖跨采集缺口时缺失的那段时间）；
+                // 时间戳乱序 / 回拨时用 min/max 归一化，避免 `window_start > end` 窗口反转
+                let t_prev = frames[k - 1].timestamp_ms;
+                let t_curr = frames[k].timestamp_ms;
+                let window_start = t_prev.min(t_curr) - KILL_EVIDENCE_WINDOW_MS;
+                let window_end = t_prev.max(t_curr);
+                if !has_shot_evidence(&evidence, window_start, window_end) {
                     continue;
                 }
-                let t_kill = frames[k].timestamp_ms;
+                let t_kill = t_curr;
                 // 计算 TTK：优先用距上一次击杀的时间差，首杀用首枪或对局起始到击杀的时间
                 let ttk_ms = if let Some(prev_t) = last_kill_t_ms {
                     Some((t_kill - prev_t).max(0.0) as f32)
@@ -336,5 +363,79 @@ mod tests {
         let kills = detect_kills(&frames, &[]);
         assert_eq!(kills.len(), 1, "命中计数增量的击杀必须保留");
         assert_eq!(kills[0].frame_idx, 2);
+    }
+
+    /// QA-BUG-004 返工回归 ①：单帧 `weapon_counter_valid = false` 读数回 0 后恢复，
+    /// **不得**被当成射击证据（与 `ai_coach_schema` 的 `prev_valid` 口径一致）。
+    #[test]
+    fn detect_kills_ignores_counter_recovery_after_invalid_frame() {
+        let mut frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(2.0, 0.0, 1, false),
+            bot_frame(4.0, 0.0, 1, false),
+            bot_frame(6.0, 0.0, 1, false),
+            bot_frame(8.0, 0.0, 0, false),
+        ];
+        // 基线：前两帧有效且计数为 5
+        frames[0].shots_fired_total = 5;
+        frames[1].shots_fired_total = 5;
+        // 第 3 帧无效读数回 0；第 4 帧恢复为 5（无真实增量）
+        frames[2].weapon_counter_valid = false;
+        frames[2].shots_fired_total = 0;
+        frames[3].shots_fired_total = 5;
+
+        assert!(
+            detect_kills(&frames, &[]).is_empty(),
+            "无效读数回 0 后的恢复不得伪造射击证据，目标消失不得产生击杀"
+        );
+    }
+
+    /// QA-BUG-004 返工回归 ②：换武器导致的计数器跳升**不得**被当成射击证据。
+    #[test]
+    fn detect_kills_ignores_counter_jump_across_weapon_switch() {
+        let mut frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(2.0, 0.0, 1, false),
+            bot_frame(4.0, 0.0, 0, false),
+        ];
+        frames[0].weapon_actor_id = 1;
+        frames[0].shots_fired_total = 0;
+        // 换到另一把武器实例：计数从 0 跳到 500，但不是玩家在本窗口内的射击
+        frames[1].weapon_actor_id = 2;
+        frames[1].shots_fired_total = 500;
+        frames[2].weapon_actor_id = 2;
+        frames[2].shots_fired_total = 500;
+
+        assert!(
+            detect_kills(&frames, &[]).is_empty(),
+            "换武器导致的计数跳升不得伪造击杀"
+        );
+    }
+
+    /// QA-BUG-004 返工回归 ③：时间戳乱序 / 回拨帧不得破坏守卫（证据须排序、窗口不得反转）。
+    #[test]
+    fn detect_kills_survives_out_of_order_timestamps() {
+        let mut frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(2.0, 0.0, 1, false),
+            bot_frame(490.0, 0.0, 1, false),
+            // 时间轴回拨：判定帧时间戳早于上一帧
+            bot_frame(10.0, 0.0, 0, false),
+        ];
+        frames[2].shots_fired_total = 3;
+
+        let evidence = collect_shot_evidence_times(&frames);
+        assert!(
+            evidence.windows(2).all(|w| w[0] <= w[1]),
+            "证据时间戳必须升序（`has_shot_evidence` 的二分查找前提）：{evidence:?}"
+        );
+
+        let kills = detect_kills(&frames, &[]);
+        assert_eq!(
+            kills.len(),
+            1,
+            "乱序时间戳下窗口不得反转，真实射击证据支撑的击杀必须保留"
+        );
+        assert_eq!(kills[0].frame_idx, 3);
     }
 }

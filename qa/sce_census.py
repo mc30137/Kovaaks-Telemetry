@@ -220,7 +220,22 @@ MECHANISM_LABELS = OrderedDict([
 # 单文件解析 + 断言
 # ---------------------------------------------------------------------------
 
-def analyze_one(path: str, errors: List[str]) -> Optional[Dict[str, Any]]:
+def report_path(path: str) -> str:
+    """入库报告专用的路径口径。
+
+    临时 worktree（如 `...-QAFIX`）的绝对路径不得写进入库报告：仓库内文件一律相对化，
+    仓库外（本机 Steam 语料）只保留可复现的文件名。
+    """
+    try:
+        rel = os.path.relpath(os.path.abspath(path), REPO_ROOT)
+    except ValueError:
+        return os.path.basename(path)
+    if rel.startswith(".."):
+        return os.path.basename(path)
+    return rel.replace(os.sep, "/")
+
+
+def analyze_one(path: str, errors: List[str], source: str = "unknown") -> Optional[Dict[str, Any]]:
     name = os.path.basename(path)
     try:
         phys = sp.parse_sce_file(path)
@@ -294,7 +309,8 @@ def analyze_one(path: str, errors: List[str]) -> Optional[Dict[str, Any]]:
     flags = classify_mechanisms(phys, raw)
     return {
         "file": name,
-        "path": path,
+        "source": source,
+        "path": report_path(path),
         "scenario_name": phys.get("name"),
         "archetype": arch,
         "archetype_label": arch_label,
@@ -424,7 +440,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     errors: List[str] = []
     rows: List[Dict[str, Any]] = []
     for path in files:
-        row = analyze_one(path, errors)
+        source = "fixtures" if os.path.abspath(path).lower().startswith(os.path.abspath(FIXTURES_DIR).lower()) else "live"
+        row = analyze_one(path, errors, source)
         if row is not None:
             rows.append(row)
 
