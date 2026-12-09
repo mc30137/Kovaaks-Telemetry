@@ -1,122 +1,122 @@
-﻿{
-    "generated_at_utc":  "2026-12-09T18:22:01Z",
-    "repo":  ".",
-    "branch":  "main",
-    "head":  "aa317e7",
-    "head_dirty":  true,
-    "toolchain":  {
-                      "rustc":  "rustc 1.100.0 (0ef1bc386 2026-11-09)",
-                      "cargo":  "cargo 1.100.0 (3acc79c0c 2026-11-05)",
-                      "clippy":  "clippy 0.1.100 (0ef1bc3860 2026-11-09)",
-                      "rustfmt":  "rustfmt 1.11.0-stable (0ef1bc3860 2026-11-09)",
-                      "python":  "Python 3.8.2"
-                  },
-    "overall":  "PASS",
-    "steps":  [
-                  {
-                      "name":  "2. 静态检查 · rustfmt --check（QA 自有测试文件）",
-                      "blocking":  true,
-                      "status":  "PASS",
-                      "exit_code":  0,
-                      "seconds":  0.07,
-                      "log":  "qa\\logs\\gate_rustfmt.log",
-                      "detail":  "files=tests\\seed_mutation_stress_test.rs,tests\\sce_bulk_parse_test.rs,tests\\redteam_attack_test.rs,tests\\redteam_timescale_test.rs,tests\\redteam_mechanism_switch_test.rs"
-                  },
-                  {
-                      "name":  "3. 静态检查 · py_compile（QA 脚本 + ac_brief 双副本）",
-                      "blocking":  true,
-                      "status":  "PASS",
-                      "exit_code":  0,
-                      "seconds":  0.13,
-                      "log":  "qa\\logs\\gate_pycompile.log",
-                      "detail":  "files=qa\\sce_census.py,scripts\\sync_playlist_scenarios.py,assets\\ai_coach_template\\ac_brief.py,output\\ai coach\\ac_brief.py"
-                  },
-                  {
-                      "name":  "4. Linter · cargo clippy --all-targets",
-                      "blocking":  false,
-                      "status":  "PASS",
-                      "exit_code":  0,
-                      "seconds":  8.5,
-                      "log":  "qa\\logs\\gate_clippy.log",
-                      "detail":  "baseline=108 strict=False"
-                  },
-                  {
-                      "name":  "5. 全量回归 · cargo test（单测 + 集成 + 离线压测）",
-                      "blocking":  true,
-                      "status":  "PASS",
-                      "exit_code":  0,
-                      "seconds":  26.37,
-                      "log":  "qa\\logs\\gate_cargo_test.log",
-                      "detail":  ""
-                  },
-                  {
-                      "name":  "6. 离线普查回归 · py qa/sce_census.py",
-                      "blocking":  true,
-                      "status":  "PASS",
-                      "exit_code":  0,
-                      "seconds":  0.61,
-                      "log":  "qa\\logs\\gate_sce_census.log",
-                      "detail":  ""
-                  },
-                  {
-                      "name":  "7. 已知缺陷探针 · sce_bulk_parse_test -- --ignored",
-                      "blocking":  false,
-                      "status":  "WARN",
-                      "exit_code":  101,
-                      "seconds":  2.29,
-                      "log":  "qa\\logs\\gate_probes_sce_bulk_parse_test.log",
-                      "detail":  "命中真实缺陷的探针保持 #[ignore]，失败不判定门禁失败"
-                  },
-                  {
-                      "name":  "7. 已知缺陷探针 · seed_mutation_stress_test -- --ignored",
-                      "blocking":  false,
-                      "status":  "PASS",
-                      "exit_code":  0,
-                      "seconds":  0.38,
-                      "log":  "qa\\logs\\gate_probes_seed_mutation_stress_test.log",
-                      "detail":  "命中真实缺陷的探针保持 #[ignore]，失败不判定门禁失败"
-                  },
-                  {
-                      "name":  "8. release 构建 · kovaaks-telemetry（隔离 target）",
-                      "blocking":  true,
-                      "status":  "PASS",
-                      "exit_code":  0,
-                      "seconds":  19.5,
-                      "log":  "qa\\logs\\gate_release_main.log",
-                      "detail":  ""
-                  },
-                  {
-                      "name":  "8. release 构建 · dump-inspector（隔离 target）",
-                      "blocking":  true,
-                      "status":  "PASS",
-                      "exit_code":  0,
-                      "seconds":  1.74,
-                      "log":  "qa\\logs\\gate_release_inspector.log",
-                      "detail":  ""
-                  }
-              ],
-    "tests":  {
-                  "passed":  368,
-                  "failed":  0,
-                  "ignored":  2,
-                  "suites":  12
-              },
-    "clippy":  {
-                   "warnings":  108,
-                   "baseline":  108,
-                   "strict":  false,
-                   "skipped":  false
-               },
-    "known_bug_probes":  {
-                             "still_failing":  [
-                                                   "sce_bulk_parse_test::sce_all_map_data_files_must_yield_geometry"
-                                               ],
-                             "bug_ids":  [
-                                             "QA-BUG-007"
-                                         ],
-                             "probe_to_bug":  {
-                                                  "sce_all_map_data_files_must_yield_geometry":  "QA-BUG-007"
-                                              },
-                             "note":  "探针失败不判定门禁失败；对应缺陷登记在 qa/bug_queue.md"
-                         }
+{
+  "generated_at_utc": "2026-12-09T18:26:34Z",
+  "repo": ".",
+  "branch": "main",
+  "head": "9f34c61",
+  "head_dirty": true,
+  "toolchain": {
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+    "clippy": "clippy 0.1.100 (0ef1bc3860 2026-11-09)",
+    "rustfmt": "rustfmt 1.11.0-stable (0ef1bc3860 2026-11-09)",
+    "python": "Python 3.8.2"
+  },
+  "overall": "PASS",
+  "steps": [
+    {
+      "name": "2. 静态检查 · rustfmt --check（QA 自有测试文件）",
+      "blocking": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.11,
+      "log": "qa\\logs\\gate_rustfmt.log",
+      "detail": "files=tests\\seed_mutation_stress_test.rs,tests\\sce_bulk_parse_test.rs,tests\\redteam_attack_test.rs,tests\\redteam_timescale_test.rs,tests\\redteam_mechanism_switch_test.rs"
+    },
+    {
+      "name": "3. 静态检查 · py_compile（QA 脚本 + ac_brief 双副本）",
+      "blocking": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.28,
+      "log": "qa\\logs\\gate_pycompile.log",
+      "detail": "files=qa\\sce_census.py,scripts\\sync_playlist_scenarios.py,assets\\ai_coach_template\\ac_brief.py,output\\ai coach\\ac_brief.py"
+    },
+    {
+      "name": "4. Linter · cargo clippy --all-targets",
+      "blocking": false,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 13.11,
+      "log": "qa\\logs\\gate_clippy.log",
+      "detail": "baseline=108 strict=False"
+    },
+    {
+      "name": "5. 全量回归 · cargo test（单测 + 集成 + 离线压测）",
+      "blocking": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 54.36,
+      "log": "qa\\logs\\gate_cargo_test.log",
+      "detail": ""
+    },
+    {
+      "name": "6. 离线普查回归 · py qa/sce_census.py",
+      "blocking": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 1.2,
+      "log": "qa\\logs\\gate_sce_census.log",
+      "detail": ""
+    },
+    {
+      "name": "7. 已知缺陷探针 · sce_bulk_parse_test -- --ignored",
+      "blocking": false,
+      "status": "WARN",
+      "exit_code": 101,
+      "seconds": 3.19,
+      "log": "qa\\logs\\gate_probes_sce_bulk_parse_test.log",
+      "detail": "命中真实缺陷的探针保持 #[ignore]，失败不判定门禁失败"
+    },
+    {
+      "name": "7. 已知缺陷探针 · seed_mutation_stress_test -- --ignored",
+      "blocking": false,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.94,
+      "log": "qa\\logs\\gate_probes_seed_mutation_stress_test.log",
+      "detail": "命中真实缺陷的探针保持 #[ignore]，失败不判定门禁失败"
+    },
+    {
+      "name": "8. release 构建 · kovaaks-telemetry（隔离 target）",
+      "blocking": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 21.94,
+      "log": "qa\\logs\\gate_release_main.log",
+      "detail": ""
+    },
+    {
+      "name": "8. release 构建 · dump-inspector（隔离 target）",
+      "blocking": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 3.21,
+      "log": "qa\\logs\\gate_release_inspector.log",
+      "detail": ""
+    }
+  ],
+  "tests": {
+    "passed": 368,
+    "failed": 0,
+    "ignored": 2,
+    "suites": 12
+  },
+  "clippy": {
+    "warnings": 108,
+    "baseline": 108,
+    "strict": false,
+    "skipped": false
+  },
+  "known_bug_probes": {
+    "still_failing": [
+      "sce_bulk_parse_test::sce_all_map_data_files_must_yield_geometry"
+    ],
+    "bug_ids": [
+      "QA-BUG-007"
+    ],
+    "probe_to_bug": {
+      "sce_all_map_data_files_must_yield_geometry": "QA-BUG-007"
+    },
+    "note": "探针失败不判定门禁失败；对应缺陷登记在 qa/bug_queue.md"
+  }
 }
