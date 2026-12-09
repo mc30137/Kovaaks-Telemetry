@@ -1,9 +1,11 @@
 # KovaaK's Route 3 遥测与 AI Coach 引擎 —— 项目交接与多 Agent 协同开发规范（`AGENTS.md`）
 
-> **跨 Harness / 多 Agent 协同入口文档**：本文件只保留**当前基线**（v1.1.0，2026-11-30 复核）。
-> 历史阶段过程（Milestone 1–4、任务包 A–H 的封板日志、任务包 G/I/J 的详细实施过程、旧测试数、旧提交号与已废弃目录）
-> 已整节归档至 [docs/archive/AGENTS_history_2026-11.md](docs/archive/AGENTS_history_2026-11.md)，**不要再把它们当现状**。
-> 其他归档：[docs/archive/task_package_I_data_pipeline.md](docs/archive/task_package_I_data_pipeline.md)（未实施的数据管线方案）、
+> **跨 Harness / 多 Agent 协同入口文档**：本文件只保留**当前基线**（v1.3.7，2026-12-09 复核）。
+> 历史阶段过程（Milestone 1–4、任务包 A–J 的封板日志、2026-12 发布与修复记录、旧测试数、旧提交号与已废弃目录）
+> 已整节归档至 [docs/archive/AGENTS_history_2026-11.md](docs/archive/AGENTS_history_2026-11.md) 与 [docs/archive/AGENTS_history_2026-12.md](docs/archive/AGENTS_history_2026-12.md)，**不要再把它们当现状**。
+> 其他归档：[docs/archive/TASK_J_ACCEPTANCE.md](docs/archive/TASK_J_ACCEPTANCE.md)（Task J 验收记录）、
+> [docs/archive/ai_replay_tiers_acceptance.md](docs/archive/ai_replay_tiers_acceptance.md)（三档回放导出验收回执）、
+> [docs/archive/task_package_I_data_pipeline.md](docs/archive/task_package_I_data_pipeline.md)（未实施的数据管线方案）、
 > [docs/archive/open_source_release_checklist.md](docs/archive/open_source_release_checklist.md)（2026-11-28 发布前盘点）。
 > 本文件中的本机路径已脱敏为 `%USERPROFILE%` / `<WorkspaceRoot>` / `<SteamLibrary>` 占位，提交前仍请按归档清单复查。
 
@@ -16,7 +18,7 @@
   - 新开窗口或需要项目定位时，**先读根目录 `PROJECT_INDEX.md`（约 110 行）**。
   - **接续进度或排期**时才读 `NOW.md`；**改哪一层代码**才读本文件第二部分的对应小节；**无历史冲突或回归问题时，严禁读取 `docs/archive/*` 与 `.workbuddy/memory/*`**。
 - **超 500 行大文件禁通读令**：
-  - 本仓 `src/gui/app.rs` (5,565 行)、`pages.rs` (3,386 行)、`sens_lab.rs` (3,125 行)、`coach_export.rs` (3,004 行)、`data.rs` (2,368 行)、`tabs/heatmap.rs` (1,722 行)、`memory_sampler.rs` (1,565 行)、`main.rs` (1,552 行)、`ai_coach_schema.rs` (1,538 行)、`replay_panel.rs` (1,502 行)、`perf_watcher.rs` (1,487 行) 及 `ac_brief.py` (2,662 行) 均属巨型文件。
+  - 本仓代表性超大文件：`src/gui/app.rs` (8,948 行)、`coach_export.rs` (7,391 行)、`replay_panel.rs` (4,597 行)、`pages.rs` (4,116 行)、`sens_lab.rs` (3,535 行)、`data.rs` (3,083 行)、`main.rs` (2,724 行)、`perf_watcher.rs` (2,313 行)、`ai_coach_schema.rs` (2,030 行) 及 `ac_brief.py` (3,392 行) 等（完整实时行数以 `PROJECT_INDEX.md` 为单一权威来源）。
   - **操作规程**：先通过 `PROJECT_INDEX.md` 或 `grep` 查清目标函数/结构体行号，再按行号切片读取目标上下 `±50` 行；证据足以支持修改时立即停止扩读。
 
 ### 0.2 定时换窗与闭环交接
@@ -96,6 +98,9 @@ cargo test
 6. **模板双写同步**：修改 `assets/ai_coach_template/` 下的脚本或文档后，必须同步复制到 `output/ai coach/`（或提示在设置页点击「生成 / 更新 Agent 引导文件」），并跑 `py -m py_compile`。
 7. **沙盒 GUI 与覆盖构建**：严禁在 Agent 终端/隔离桌面拉起 `kovaaks-telemetry.exe`（会锁死 `Local\KovaaksRoute3TelemetryMutex`）；需要覆盖更新 `target\release\kovaaks-telemetry.exe` 时，允许直接执行 `Stop-Process -Name kovaaks-telemetry -Force -ErrorAction SilentlyContinue` 关闭用户正在运行的 GUI 以解除文件占用并重新构建（仅做无头门禁验证且无需覆盖时，也可使用 `CARGO_TARGET_DIR=target\gate-release`）。
 8. **分支隔离**：任何新任务包必须在仓库外独立 `git worktree` 中进行，禁止在主工作树 `git checkout` 抢占分支（会触发 1.6 的 autostash 卷走未跟踪会话）。
+9. **ecolor 0.28 透明度与真粗体陷阱**：`Color32::from_rgba_unmultiplied` 走线性空间预乘，低 alpha 在深色底上会被放大偏实，需要可预测半透明必须用 `palette::tint()`（gamma 空间预乘）；`RichText::strong()` 只改颜色不改字重，真粗体必须走 `RichTextExt::bold()` / `semibold_font`。
+10. **压缩包覆盖源码的 mtime 假绿陷阱**：用 zip 解压或 `cp -a` 覆盖源码若保留旧 mtime，Cargo 可能判定产物较新而跳过重编译导致测试假绿；覆盖后必须刷新改动文件时间戳再执行门禁。
+11. **无头视觉回归方式**：UI 截图回归使用 `cargo test --lib screenshot_gallery`（走 `src/gui/screenshot.rs` 软件光栅器），严禁拉起真实 GUI 窗口截屏。
 
 ---
 
@@ -106,7 +111,7 @@ cargo test
 2. **Layer 2 —— 500Hz 内存采样 + 1000Hz RawInput + 官方 `.perf` 对账采集层**（`src/collector/`）
 3. **Layer 3 —— 3D 靶面投影、运动学解算与 6 维度分析引擎**（`src/math/` + `src/analytics/` + `tests/`）
 4. **Layer 4 —— AI Coach 标准化导出与守护进程状态机**（`src/exporter/` + `src/main.rs`）
-5. **Layer 5 —— 原生 `eframe`/`egui` 桌面应用：5 个一级页面（`Overview` / `Rating` / `History` / `Settings` / `SensLab`）+ AI 教练模态；`History` 页内含 7 个 Tab（第 7 项为「回放」）**（`src/gui/`）
+5. **Layer 5 —— 原生 `eframe`/`egui` 桌面应用：6 个一级页面（`Overview` / `Rating` / `SensLab` / `History` / `AiCoach` / `Settings`）；`History` 页内含 7 个 Tab（第 7 项为「回放」）**（`src/gui/`）
 
 ### 2.2 UE4.26 只读探针基准（当前有效常量）
 - **核心文件**：`src/process/attach.rs`、`src/process/scanner.rs`、`src/process/ue4_reflection.rs`、`src/bin/dump_inspector.rs`。
@@ -131,33 +136,35 @@ cargo test
 - **采样时钟与缓冲**：`CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` + `QpcClock` 单调时钟驱动 `500 Hz` 采样（实机 `Avg Tick Read = 44.80–49.39 μs`、`Avg Jitter = 0.0284–0.0778 ms`），预分配 `60,000` 帧环形缓冲（`120 s`）。每 `500 ms` 刷新玩家/武器/Bot 句柄（优先 `MetaGameState::Characters`，回退 `ULevel::Actors`）。
 - **开局快扫**：无存活靶标时每 `50 ms` 做轻量探测（UWorld → GameInstance → LocalPlayers → PC → Pawn 与武器句柄）；发现 UWorld 切换 / Pawn 重生 / 武器挂载或换实例即开启 `50 ms` 快扫窗口并强制重扫，上限 `3 s` 后回落 `500 ms`（正常对局读取负载不变，探测 ≤ 240 次读取/秒）。
 - **靶标几何**：以 `CharacterProfileNative::CharBoundingBox (@Profile+0xE0)` 的半径/总高为权威尺寸，按 `CurrentBody`（`SphereBody` / `CubeBody` / `CylBody`）指针比对识别形态；柱体垂直半高与网格半高偏差 `> 20%` 时取网格躯干半高；几何缓存键为 `(bot_addr, root_comp_addr, bb_height_bits, bb_radius_bits)` 防止换图残留；`health <= 0.0` 的靶标在热路径中被探测复活。
-- **光束会话判定（解算层 `detect_beam_tracking_session`）**：双签名任一成立即判连续光束——
+- **光束会话判定（解算层 `detect_beam_tracking_session`）**：三签名任一成立即判连续光束——
   1. 高频连发签名：计数器增量事件间隔中位数 ≤ `25 ms`（≥ 40 发/秒）；
-  2. 批量写入签名：中位间隔 ≤ `45 ms` 且单帧增量 ≥ 2 的事件占比 ≥ 50% 且总跨度 > 事件数 × 2。
+  2. 批量写入签名：中位间隔 ≤ `45 ms` 且单帧增量 ≥ 2 的事件占比 ≥ 50% 且总跨度 > 事件数 × 2；
+  3. 定频慢速/变速自动光束签名（v1.3.8）：中位间隔 ≤ `75 ms`（≥ 13.3 发/秒）且落在中位 `±10%` 窗口内的间隔占比 ≥ 80%。
 
-  实机标定：`SmoothBot` 12.1 ms、`VT Controlsphere` 10.1 ms、`Whisphere` 20.6 ms、点击场景 `1wall6Targets` 563 ms。**「跨度 > 事件数 × 2」单判据在每 tick 仅 `+1` 的光束会话上永不成立，不得回退为单判据。**
+  实机标定：`SmoothBot` 12.1 ms、`VT Controlsphere` 10.1 ms、`Whisphere` 20.6 ms、`SmoothBot Invincible Goated 75%` 61.59 ms（`IQR = 4.6%`）、点击场景 `1wall6Targets` 563 ms。**「跨度 > 事件数 × 2」单判据在每 tick 仅 `+1` 的光束会话上永不成立，不得回退为单判据。** 签名三的节拍规律性判据用于排除 `100 ms`（10 cps）定频离散点击与 40–146 ms 抖动连点。
 - **光束会话口径**：`shot_events` 置空；`flick_kinetics` / `reaction_time_funnel_ms` / `directional_anisotropy_8way` / `click_disturbance` 归零；疲劳分段改用 `compute_beam_fatigue_segments`（全帧/计数器口径）；`tracking_analysis` 与 `accuracy_heatmap` 聚合统计保留；`target_switching` 仅在击杀总数 > 0 时保留 `avg_overkill_stop_delay_ms`，其余两项归零。
 - **开局盲窗补偿（导出层）**：补偿量 = `min(首帧计数器基线, 官方计数 − 遥测 span)`，仅在「光束会话 + 官方成绩已匹配 + 帧窗内计数器单调不减」时生效，补偿后永不超出官方计数（实机 `SmoothBot` 补 314 发、`StaticSwitchingVox` 补 28 发，均 `0` 偏差）。
 - **帧窗时间轴配对（`src/main.rs` + `src/collector/perf_watcher.rs`）**：`CompletedRoundFrames` 记录墙钟起止与 `counter_fired_span`，`main.rs` 以 `daemon_start_epoch_ms` 作墙钟锚点；`select_round_index_for_perf` 按「过期淘汰（`STASH_EXPIRE_MS`）→ 时间窗 `±5 s` 邻近优先 → 开火数亲和度兜底（并列取更晚）」择取，未采用候选经 `used_stash` / `unused_stash` 回填（上限 3）；`CounterDropGuard` 以 `RESET_CONFIRM_MS = 30 ms` 确认窗抑制单帧抖动；`split_frames_at_reset` 严格按 `f.timestamp_ms < reset_t_ms` 切分。
+- **`.perf` 变速场景时长还原（v1.3.8，`parse_perf_proto`）**：`f5.f1` 存的是时间缩放后的游戏内预算（如 60 s 预算 × 0.75 = 45.0 s），真实墙钟时长 = `f5.f1 / f5.f10`；`f5.f10`（`time_scale`）缺失或非有限值/超出 `0.05..=20.0` 时安全回退 `1.0`，避免把完整 60 s 帧流裁成 45 s 引发对账缺帧。
 - **官方口径权威性**：已匹配 `.perf` 的会话 `kills_total` 严格以 `official_kills` 为准（包括 `0`）；`kills_total == 0` 时 TTK 三项强制 `0.0`。光束武器计数器约 `50 Hz` 批量写入，`counter_fired_span > event_fired * 2` 时以计数器跨度作为 `integrity_check` 对账口径。
 - **坐标口径**：实机 3D = `view_aligned_target_plane_normalized_uv`；早期合成演示兼容 `target_centric_normalized_radius_1`；纯 RawInput 回填 = `backfilled_rawinput_only_no_3d_target_pos`（`u_norm / v_norm / r_norm` 全 `0.0`，消费端禁止视为有效 3D 落点）。
+- **暂停折叠与帧完整性**：`Stats.csv` 墙钟时长须扣除暂停时长（`pauses`）；`IntegrityCheck::incomplete_frames()` 在显式 `incomplete_frame_data` 或已匹配官方成绩且开火/命中对账不一致时返回 `true`（保留官方成绩、跳过依赖完整轨迹的评分）；开局盲窗超阈值或未确认暂停断档通过 `capture_gap` / `incomplete_frame_data` 标记，导出尾帧裁剪以首次开火而非缓冲区首帧为锚点。
+- **武器计数器容错与击杀时间表**：`WorldFrameSnapshot` 记录 `weapon_counter_valid` / `weapon_actor_id` / `raw_input_events` / `capture_gap`；`OfficialPerfSummary` 记录 `pauses` / `csv_kill_timestamps_ms` / `wall_end_epoch_ms` / `official_kills_verified`。
 
-### 2.4 桌面端结构（5 个一级页面 + History 7 Tab）
+### 2.4 桌面端结构（6 个一级页面 + History 7 Tab）
 
-最左侧 `164 px` 导航栏分派 5 个一级页面 + 1 个 AI 教练模态；**7-Tab 遥测看板（含「回放」）只属于「历史记录」页**：
+最左侧导航栏分派 6 个一级页面（`PrimaryNavPage`）；**7-Tab 遥测看板（含「回放」）只属于「历史记录」页**：
 
 | 一级页面 | 入口 | 职责 |
 | :--- | :--- | :--- |
 | `Overview` | `pages.rs::render_overview_page` | Bento 图表仪表盘（见 2.5） |
 | `Rating` | `pages.rs::render_rating_page` | 应用内六维雷达 / 分项评分 / 手部紧张度（严禁写入导出 JSON） |
-| `History` | `app.rs` + `tabs/*` | 左侧对局边栏 + 右侧 7-Tab 3D 遥测看板（第 7 项为「回放」） |
-| `Settings` | `app.rs::render_settings_page` + `settings.rs` | 数据目录 / AI Coach 工作区 / 启动方式 / 硬件档案 |
 | `SensLab` | `sens_lab.rs::render_sens_lab_page` | 灵敏度教练 / 灵敏度实验室（见 2.6） |
-| AI 教练模态 | `coach_export.rs` | 导出不含应用内评分的 JSON 给外部 AI Coach |
+| `History` | `app.rs` + `tabs/*` | 左侧对局边栏 + 右侧 7-Tab 3D 遥测看板（第 7 项为「回放」） |
+| `AiCoach` | `coach_export.rs` | 独立双栏 AI 教练工作台（左侧可勾选对局边栏 + 右侧今日练习清单与导出工作区） |
+| `Settings` | `app.rs::render_settings_page` + `settings.rs` | 数据目录 / AI Coach 工作区 / 启动方式 / 硬件档案 |
 
-`History` 页 7 个 Tab（从左到右）：`Heatmap & Spatial`、`8-Way Polar`、`Reaction & Kinetics`、`Smoothness & Fatigue`、`Shot Timeline`、`Progression`、`回放 / Replay`（`replay_panel.rs`，2D/3D 双模）。
-
-> 2026-11-30 变更：原第 8 项「AI 教练」Tab（`coach_panel.rs`）已整体移除，`coach_panel.rs` 文件删除；AI 教练能力**仅保留**左侧导航的导出模态（`coach_export.rs`）与 `output/ai coach` Python 工作区。
+`History` 页 7 个 Tab（从左到右）：`Heatmap & Spatial`、`8-Way Polar`、`Reaction & Kinetics`、`Smoothness & Fatigue`、`Shot Timeline`、`Progression`、`回放 / Replay`（`replay_panel.rs`，2D/3D 双模）。原 `History` 内嵌第 8 项「AI 教练」Tab（`coach_panel.rs`）已移除，AI 教练能力现统一承载于独立一级页 `AiCoach`（`coach_export.rs`）与 `output/ai coach` Python 工作区。
 
 - **双模 UI 可见性**：`Simple`（默认）仅渲染 `Heatmap / Replay` 两个 History Tab，**不显示逐发时序与高阶 Tab**；`Professional` 恢复完整 7 Tab。两模式都保留 `(?)` 悬浮注释；Rating 页五条张力信号（8-25Hz 震颤 / 点击瞬时牵拉 / 急停反弹张力 / 粘滞顿挫度 / 后半程紧绷累积）走 `glossary::tension_signal_help` 映射，文案以 v9 定稿为准。
 
@@ -166,6 +173,7 @@ cargo test
 - **全局 KPI 横幅**：`render_global_kpi_ribbon` 按 `KpiMetricMode`（`Click` / `BeamTracking` / `BeamSwitching`）分流第 4–6 卡，避免在光束会话下展示 `Initial On-Target 0%` 与点击牵拉空枪；第 7 卡为「准心移动速度 / Crosshair Speed」（平均 °/s 主数字 + 最高速度小字），宽度 `>= 980 px` 单行 7 列、否则 `4 + 3` 双行。顶部对局对比栏（`render_session_comparison_bar`）支持同项目任意局与一键 PB，7 卡底部显示极性着色差值，`展开全维对比` 展示 13 项 Δ/相对变化。
 - **契约注意（改 GUI 必读）**：`TabSharedContext` 出现在 `pub trait TelemetryTab` 的方法签名中，**类型本身必须保持 `pub`**，只能把字段降为 `pub(crate)`；整体降为 `pub(crate)` 会触发 E0446（private type in public interface）。
 - **构建提示**：需要覆盖更新 `target\release\kovaaks-telemetry.exe` 时，若 GUI 正在运行导致文件被占用，可直接执行 `Stop-Process -Name kovaaks-telemetry -Force -ErrorAction SilentlyContinue` 关闭程序后再构建；仅做临时门禁验证时也可使用 `CARGO_TARGET_DIR=target/gate-release`。
+- **回放页布局红线（v1.3.6）**：回放页严禁在 `ScrollArea` 内使用 `TopBottomPanel::show_inside`（须用普通垂直 Frame 顺序排版）；窗口高度 `< 920 px` 时自动折叠顶部对比栏与 KPI 横幅为单行摘要；画布宽高比 `> 2.10` 时经 `fit_fpv_viewport_aspect` 居中按 16:9 裁出 3D FPV 视口防压扁。
 
 ### 2.5 概览页 Bento 布局与日期/日历契约
 
@@ -200,9 +208,11 @@ cargo test
 - **工作区脚本**：`recorder.py` 内置 `MemorySyncScheduler`（静默防抖 `120 s` + 最小间隔 `300 s` + `.sync_memory.lock` 互斥，支持 `--no-auto-sync`）；`ac_brief.py` 的 `4b` 节区分实机 3D / RawInput 回填降级 / 最近参考会话三种模式，并将偏心象限、点击前牵拉与跟靶速度增益并入第 4 节观察项。
 - **AI Coach 工作区位置**：自 2026-11-29 起为 `<仓库>/output/ai coach`；`<WorkspaceRoot>\AI Coach` 已废弃，勿再修改。
 
-### 2.7 当前验收门禁
+### 2.7 验收门禁规范
 
-- `cargo test`：**`292 passed; 0 failed; 1 ignored`**（249 lib 单元 + 19 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 6 `synthetic_replay_test`，2026-12-08 合入 AI 教练账本对账后复跑；忽略项为手工截图生成用例）。
+> 最新门禁通过数与当前发布基线见根目录 [`NOW.md`](NOW.md)。
+
+- `cargo test`：全量单测与集成测试全部通过（含手工截图生成用例的 `#[ignore]` 项）。
 - `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector`：**零警告**。
 - `py -m py_compile ac_brief.py`（仓库模板 + `output/ai coach` 副本）退出码 `0`。
 - **无头渲染冒烟**：`egui::Context::default()` + `ctx.run(RawInput{screen_rect: Some(...)}, |ctx| render_xxx_page(...))`，再遍历 `FullOutput.shapes` 做几何断言；覆盖 3 种窗宽 × 中英 × 4 种范围 × 3 种指标、空历史 + 翻月 + 极端目标值、卡片定高守卫、日历配色对比度。**无头冒烟不能替代真实桌面人工复核**（Agent 仍禁止在沙盒桌面拉起真实 GUI，见 1.5）。
@@ -224,7 +234,7 @@ cargo test
 - **`exported` 以磁盘为准，`analyzed` 是持久历史**：`load_coach_state` 加载时用 `exported_sessions/` 实际文件反向剔除账本中副本已消失的 `exported` 条目（键 / `exported_rel_path` / 纯文件名任一命中即保留）；`analyzed` **不参与对账**——存储页「清空导出与简报」只删文件、保留 `state/`，因此已分析标记不会被撤销，受影响的局也不会被「一键导出未导出」重导（`collect_unexported_and_unanalyzed` 语义是「未导出**且**未分析」）。
 - **回写必须同时推进水位线**：任何把 Route 3 会话标记为已分析的路径，除写 `state/coach_state.json` 外还要推进 `.state.json` 的 `last_analyzed_ts`（`mark_analyzed_state`）。当前 `--exported` 流（`cmd_exported_brief`）已补齐该写回；`--status` / `--new` 的「未分析」判定完全依赖这条水位线，漏写会把早已复盘的对局成批误报为新局。
 - **侧车不可事后重建**：`.replay.json` 自 `efa7deb`（2026-11-29 21:10）起才在导出期生成，首个文件写于 11-29 22:43；此前对局的主 JSON 不含逐帧数组，**无法补造完整回放**。导出侧仅 `L3` 复制侧车，`L1` / `L2` 不复制并清理目标目录残留侧车（`coach_export.rs` 侧车策略），因此 `exported_sessions/` 默认不含侧车属预期行为，不要当成缺陷去"修"。
-- **模板双写现状**：`assets/ai_coach_template/ac_brief.py` 与 `output/ai coach/ac_brief.py` 必须同步（1.7 第 6 条）；当前工作区副本额外含 v1.3.7「官方历史」增量（`_official_history_baseline_block` / `--include-official-only`），尚未回合模板，**改任一份前先 diff，避免互相覆盖**。
+- **模板双写现状**：`assets/ai_coach_template/ac_brief.py` 与 `output/ai coach/ac_brief.py` 已在 v1.3.7 同步一致；后续修改任一份须同步双写（1.7 第 6 条）并复核哈希与 `py_compile`。
 
 ---
 
@@ -267,21 +277,31 @@ pub struct WorldFrameSnapshot {
     pub cam_fov: f32,           // 水平视场角 FOV，单位：deg
     pub mouse_dx: i32,          // 上一采样周期至本帧累计 RawInput X 计数
     pub mouse_dy: i32,          // 上一采样周期至本帧累计 RawInput Y 计数
+    #[serde(default)]
+    pub raw_input_events: u64,  // 采样时刻累计收到的鼠标 WM_INPUT 事件总数
+    #[serde(default)]
+    pub capture_gap: bool,      // 标记存在缺帧、溢写失败或未确认暂停等采集断档
     pub lmb_pressed: bool,      // 当前帧左键按下状态
     pub shots_fired_total: u32, // 武器实例累计开火次数（ShotsFiredThisSession）
     pub shots_hit_total: u32,   // 武器实例累计命中次数（ShotsHitThisSession）
     pub damage_total: f32,      // 武器实例累计伤害（DamageDoneThisSession）
     pub active_bots_count: u8,  // 当前有效 Bot 数量（<= MAX_TRACKED_BOTS）
     pub bots: [BotSnapshot; 16],// 固定容量定长数组，零堆分配
+    #[serde(default = "default_true")]
+    pub weapon_counter_valid: bool, // 本帧计数器有实测读数或同一武器的短时保持值
+    #[serde(default)]
+    pub weapon_actor_id: u64,   // 采样时的武器实例地址，旧帧缺省为零
 }
 
 /// KovaaK's 官方 .perf 与 Stats.csv 对账汇总结构
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OfficialPerfSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pauses: Option<(usize, f64)>, // Stats.csv 提供的暂停次数与总暂停秒数
     pub perf_file_matched: bool,
     pub scenario_name: String,
     pub scenario_hash: String,
-    pub timestamp_utc: String, // 目标契约：标准 ISO-8601 UTC 字符串（任务包 A 负责修齐）
+    pub timestamp_utc: String, // 标准 ISO-8601 UTC 字符串
     pub duration_sec: f64,
     /// 任务包 J 追加：Stats.csv 实际墙钟回合时长 / Fight Time；旧 JSON 缺省为 0
     #[serde(default)]
@@ -295,6 +315,12 @@ pub struct OfficialPerfSummary {
     pub official_shots_hit: u32,
     pub official_kills: u32,
     pub official_score: f32,
+    #[serde(default)]
+    pub csv_kill_timestamps_ms: Vec<f64>, // 相对挑战开始的击杀墙钟毫秒数（含暂停）
+    #[serde(default)]
+    pub wall_end_epoch_ms: Option<i64>, // 回合结束的 Unix 墙钟毫秒数
+    #[serde(default)]
+    pub official_kills_verified: bool, // 官方成绩明确给出了击杀数或有效击杀行
 }
 
 /// 导出的 JSON 顶层分析报告（Exporter -> GUI / AI Coach）
@@ -316,11 +342,15 @@ pub struct AiCoachSessionReport {
     /// 甩枪 / 反应漏斗 / 点击前牵拉均不适用，详见 2.3）
     #[serde(default)]
     pub is_beam_tracking_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_file: Option<String>, // 本局回放侧车相对文件名
 }
 
-/// 对账完整性校验（任务包 E 在原字段之后追加两个 serde 缺省字段，旧 JSON 反序列化不受影响）
+/// 对账完整性校验
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IntegrityCheck {
+    #[serde(default)]
+    pub incomplete_frame_data: bool, // 逐帧覆盖或有效训练时长无法对账时为真
     pub perf_file_matched: bool,
     pub official_shots_fired: u32,
     pub telemetry_shots_fired: u32,
@@ -333,6 +363,8 @@ pub struct IntegrityCheck {
     /// 开局挂载盲窗基线补偿：命中数补偿量（0 表示未补偿）
     #[serde(default)]
     pub opening_baseline_compensated_hit: u32,
+    #[serde(default)]
+    pub duration_unverified: bool, // 长预算场景缺少可独立核验的实测时长
 }
 ```
 
@@ -384,5 +416,10 @@ pub struct IntegrityCheck {
 | 归档文件 | 内容 |
 | :--- | :--- |
 | [docs/archive/AGENTS_history_2026-11.md](docs/archive/AGENTS_history_2026-11.md) | Milestone 1–4、第一阶段任务包 A–D、第二阶段 E/F/F2/G/H 的完整封板日志与旧门禁数 |
+| [docs/archive/AGENTS_history_2026-12.md](docs/archive/AGENTS_history_2026-12.md) | v1.3.6 回放布局修复发布记录与 2026-12-08 AI 教练账本对账归档 |
+| [docs/archive/TASK_J_ACCEPTANCE.md](docs/archive/TASK_J_ACCEPTANCE.md) | 2026-11-30 Task J 验收与真实数据实测记录 |
+| [docs/archive/ai_replay_tiers_acceptance.md](docs/archive/ai_replay_tiers_acceptance.md) | 2026-12-01 AI Coach 三档高密度回放导出本地验收回执 |
 | [docs/archive/task_package_I_data_pipeline.md](docs/archive/task_package_I_data_pipeline.md) | 未实施的 L1/L2/L3 数据管线方案（上游分析文档已移除，行号已漂移） |
 | [docs/archive/open_source_release_checklist.md](docs/archive/open_source_release_checklist.md) | 2026-11-28 开源发布前盘点（多数项已在 v1.1.0 完成；CI 与历史瘦身仍可参考） |
+
+> 另：`.workbuddy/memory/archive/` 收纳已完成的逐日 Agent 工作笔记（含 `2026-11-*`、`2026-12-01`、`2026-12-04`）。

@@ -34,6 +34,16 @@ const BEAM_BATCH_DELTA_THRESHOLD: u32 = 2;
 const BEAM_BATCH_EVENT_RATIO_MIN: f64 = 0.5;
 /// 连续光束会话判定（批量写入签名）：计数器总跨度需超过事件数的该倍数
 const BEAM_SPAN_TO_EVENT_MULTIPLIER: u32 = 2;
+/// 连续光束会话判定（定频自动/变速光束签名）：间隔中位数上限（ms）。
+///
+/// 实机标定：`SmoothBot Invincible Goated 75%`（LG 75% 慢放）中位间隔 `61.59 ms`、
+/// `IQR = 4.6%`、`±10%` 窗口内占比 `> 95%`；阈值 `75 ms`（≥ 13.3 发/秒）可覆盖
+/// 65%–100% 变速连续光束，同时配合高周期规律性判据排除 100ms（10 cps）定频离散点击。
+const BEAM_MAX_MEDIAN_AUTO_MS: f64 = 75.0;
+/// 定频自动/变速光束签名：相对中位间隔的允许抖动容差（±10%）
+const BEAM_AUTO_REGULARITY_TOL: f64 = 0.10;
+/// 定频自动/变速光束签名：落在固定射速时钟窗口内的事件间隔最小占比（80%）
+const BEAM_AUTO_REGULARITY_MIN_RATIO: f64 = 0.80;
 
 fn percentile_f32(sorted: &[f32], p: f64) -> f32 {
     if sorted.is_empty() {
@@ -188,18 +198,34 @@ pub(crate) fn detect_beam_tracking_session(
     }
 
     // 签名二：批量写入（Whisphere 型），覆盖恰好 `+2` 连续批写使 span == 2x 的边界情况
-    if median_interval_ms > BEAM_MAX_MEDIAN_BATCH_MS {
-        return false;
+    if median_interval_ms <= BEAM_MAX_MEDIAN_BATCH_MS {
+        let span_matches_batch_inc = counter_fired_span
+            >= (total_inc_events as u32).saturating_mul(BEAM_SPAN_TO_EVENT_MULTIPLIER);
+        let span_matches_batch_proj = event_fired == 0
+            || counter_fired_span >= event_fired.saturating_mul(BEAM_SPAN_TO_EVENT_MULTIPLIER);
+        let batch_ratio = batch_events as f64 / total_inc_events as f64;
+        if span_matches_batch_inc
+            && span_matches_batch_proj
+            && batch_ratio >= BEAM_BATCH_EVENT_RATIO_MIN
+        {
+            return true;
+        }
     }
-    let span_matches_batch_inc = counter_fired_span
-        >= (total_inc_events as u32).saturating_mul(BEAM_SPAN_TO_EVENT_MULTIPLIER);
-    let span_matches_batch_proj = event_fired == 0
-        || counter_fired_span >= event_fired.saturating_mul(BEAM_SPAN_TO_EVENT_MULTIPLIER);
-    if !span_matches_batch_inc || !span_matches_batch_proj {
-        return false;
+
+    // 签名三：定频慢速/变速自动光束（如 75% 慢放 LG，中位 ~62ms 且节拍极稳定）
+    if median_interval_ms > 0.0 && median_interval_ms <= BEAM_MAX_MEDIAN_AUTO_MS {
+        let tol = median_interval_ms * BEAM_AUTO_REGULARITY_TOL;
+        let regular_count = intervals_ms
+            .iter()
+            .filter(|&&dt| (dt - median_interval_ms).abs() <= tol)
+            .count();
+        let regular_ratio = regular_count as f64 / intervals_ms.len() as f64;
+        if regular_ratio >= BEAM_AUTO_REGULARITY_MIN_RATIO {
+            return true;
+        }
     }
-    let batch_ratio = batch_events as f64 / total_inc_events as f64;
-    batch_ratio >= BEAM_BATCH_EVENT_RATIO_MIN
+
+    false
 }
 
 /// 开局盲窗首帧计数器基线补偿量 `(开火, 命中)`，单位：发
@@ -2142,5 +2168,62 @@ mod tests {
         assert_eq!(f_span, 64);
         assert_eq!(h_span, 32);
         assert!(detect_beam_tracking_session(&frames, f_span, 32));
+    }
+
+    #[test]
+    fn test_slow_timescale_regular_beam_detected_and_irregular_fast_click_rejected() {
+        let bot = BotSnapshot {
+            actor_id: 1,
+            pos: [1000.0, 0.0, 0.0],
+            radius: 30.0,
+            half_height: 30.0,
+            health: 100.0,
+            max_health: 100.0,
+            ..Default::default()
+        };
+
+        // 1) 模拟 75% 慢放 LG：每 62ms 稳定 +1，共 60 发
+        let mut beam_frames = Vec::new();
+        let mut fired = 0u32;
+        let mut hit = 0u32;
+        for step in 0..=1860u32 {
+            let t_ms = step as f64 * 2.0;
+            if step > 0 && step % 31 == 0 && fired < 60 {
+                fired += 1;
+                if fired % 2 == 0 {
+                    hit += 1;
+                }
+            }
+            beam_frames.push(make_frame(t_ms, 0.0, fired, hit, bot));
+        }
+        let report = analyze_session(&beam_frames, None);
+        assert!(report.is_beam_tracking_session, "62ms 定频自动 LG 应判为光束会话");
+        assert!(report.shot_events.is_empty(), "光束会话不应产出伪离散甩枪事件");
+
+        // 2) 模拟高速不规则离散点击：40 发，中位 ~85ms，但间隔在 40ms–146ms 波动
+        let mut click_frames = Vec::new();
+        let mut t = 0.0;
+        let mut f_cnt = 0u32;
+        click_frames.push(make_frame(0.0, 0.0, 0, 0, bot));
+        let pattern_ms = [40.0, 146.0, 52.0, 128.0, 86.0];
+        for i in 0..40 {
+            t += pattern_ms[i % pattern_ms.len()];
+            f_cnt += 1;
+            click_frames.push(make_frame(t, 0.0, f_cnt, f_cnt, bot));
+        }
+        assert!(
+            !detect_beam_tracking_session(&click_frames, f_cnt, f_cnt),
+            "不规则高速离散点击不得误判为光束会话"
+        );
+
+        // 3) 模拟 100ms（10 cps）定频高速离散点击：中位 100ms > 75ms 上限，不得误判为光束
+        let mut fixed_100ms_clicks = Vec::new();
+        for i in 0..=40u32 {
+            fixed_100ms_clicks.push(make_frame(i as f64 * 100.0, 0.0, i, i, bot));
+        }
+        assert!(
+            !detect_beam_tracking_session(&fixed_100ms_clicks, 40, 40),
+            "100ms 定频高速离散点击不得误判为光束会话"
+        );
     }
 }
