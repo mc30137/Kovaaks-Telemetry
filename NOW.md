@@ -5,8 +5,8 @@
 - 本轮为「慢放场景对账 + 光束判定」专项修复，仅改 2 个源码文件 + 2 条回归测试，零新增依赖、零 schema 变更：
   - `src/collector/perf_watcher.rs`：`.perf` 变速场景（75% SlowMo）时长还原——真实墙钟时长 = `f5.f1 / f5.f10`；`time_scale` 缺失、`NaN`/`0.0` 或超出 `0.05..=20.0` 时回退 `1.0`，避免完整 60 s 帧流被裁成 45 s 引发缺帧。
   - `src/exporter/ai_coach_schema.rs`：`detect_beam_tracking_session` 新增签名三（中位间隔 ≤ `75 ms` 且落在中位 `±10%` 窗口的间隔占比 ≥ 80%），识别 75% 慢放 LG（实机中位 `61.59 ms`、`IQR 4.6%`）；配合 100 ms 定频点击（10 cps）与 40–146 ms 抖动连点的拒绝用例。
-- 发布沿用纯净树流程：远端 `origin/main` 与标签 `v1.3.8` 指向本轮纯净树提交（父提交为 v1.3.7 发布提交 `fc62dfa`），纯净树 92 文件；本地 `main` 历史保持独立，不直接推送。
-- Release：<https://github.com/mc30137/Kovaaks-Telemetry/releases/tag/v1.3.8>；附件 `kovaaks-telemetry-windows-x64.zip`（14,732,361 bytes）与 `kovaaks-telemetry.exe`（20,103,496 bytes），远端大小与 digest 已核验。
+- 发布沿用纯净树流程：远端 `origin/main` 与标签 `v1.3.8` 均指向本次纯净树提交 `dcf413c`（`feat(release): v1.3.8 变速场景时长还原与定频慢速光束判据`），父提交为 v1.3.7 发布提交 `fc62dfa`；纯净树 91 文件，本次仅 4 个变更文件（`Cargo.toml` / `Cargo.lock` / `perf_watcher.rs` / `ai_coach_schema.rs`）。本地 `main` 归档提交为 `30604d2`，历史保持独立，不直接推送。
+- Release：<https://github.com/mc30137/Kovaaks-Telemetry/releases/tag/v1.3.8>；附件 `kovaaks-telemetry-windows-x64.zip`（14,732,361 bytes，SHA-256 `BAE11D7440A9FE8D3703BF2287B08E5AFF9E106C035B4D6E3D3C5128462E1040`）与 `kovaaks-telemetry.exe`（20,103,496 bytes，SHA-256 `5010180718E15E7F482C74041860E4A45D2FB490D7C36A52F39C4D04AEA182A8`），远端 size 与 digest 已核验一致。下次发布以 `dcf413c` 为父提交追加新的纯净树提交。
 - 发布前将 `offsets_cache.json` 的纯键序抖动还原为 HEAD 内容（464 类属性集合语义完全一致），避免 1.4 万行噪声进入发布 diff。
 
 ## 当前验收门禁（2026-12-09 实测）
