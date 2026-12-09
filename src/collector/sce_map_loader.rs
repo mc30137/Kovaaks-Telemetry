@@ -306,8 +306,9 @@ fn classify_map_data(text: &str) -> MapDataFormat {
 
 /// 解析一行顶点并换算到世界厘米；`scale` 为 `MapScale`。
 ///
-/// **只做语法与有限性校验**：越界判定必须留到 brush 级别（见 [`finalize_brush`]），
-/// 逐顶点丢弃会把「一半超界」的 brush 拼成 0 厚度残缺薄片（QA-BUG-006 返工项）。
+/// **只做语法校验**：越界 / 非有限（`MapScale` 乘法溢出到 `±Inf` 或 `NaN`）判定全部留到
+/// brush 级别（见 [`finalize_brush`]），由调用方整块丢弃该 brush——逐顶点丢弃会把
+/// 「一半溢出 / 超界」的 brush 拼成 0 厚度残缺薄片（QA-BUG-006 返工项）。
 fn parse_vec3(line: &str, scale: f64) -> Option<[f64; 3]> {
     let mut parts = line.split_whitespace();
     let x = parts.next()?.parse::<f64>().ok()?;
@@ -316,23 +317,19 @@ fn parse_vec3(line: &str, scale: f64) -> Option<[f64; 3]> {
     if parts.next().is_some() {
         return None;
     }
-    let v = [x * scale, y * scale, z * scale];
-    if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
-        return None;
-    }
-    Some(v)
+    Some([x * scale, y * scale, z * scale])
 }
 
 fn finalize_brush(verts: &[[f64; 3]]) -> Option<ReplayMapBox> {
     if verts.len() < 2 {
         return None;
     }
-    // **整块 brush 丢弃**：任一缩放后顶点超出 ±MAX_COORD_CM 即放弃整块，
-    // 严禁用残缺顶点拼 AABB —— 实测 `Pokeball Frenzy Auto Small`（MapScale=4.0）的天空盒柱体
+    // **整块 brush 丢弃**：任一缩放后顶点非有限（乘法溢出到 ±Inf / NaN）或超出 ±MAX_COORD_CM
+    // 即放弃整块，严禁用残缺顶点拼 AABB —— 实测 `Pokeball Frenzy Auto Small`（MapScale=4.0）的天空盒柱体
     // 与 `Cata Reflex Easy`（MapScale=10.0）的 12 块 brush 会因此被压成 0 厚度薄片并误判为天花板。
     if verts
         .iter()
-        .any(|v| v[0].abs() > MAX_COORD_CM || v[1].abs() > MAX_COORD_CM || v[2].abs() > MAX_COORD_CM)
+        .any(|v| v.iter().any(|c| !c.is_finite() || c.abs() > MAX_COORD_CM))
     {
         return None;
     }
@@ -682,6 +679,56 @@ MapScale=10.0
         assert_eq!(boxes.len(), 1);
         assert_eq!(boxes[0].min_cm, [-19000, -19000, 0]);
         assert_eq!(boxes[0].max_cm, [19000, 19000, 0]);
+    }
+
+    /// `MapScale` 乘法溢出到 `±Inf` 的顶点必须触发**整块 brush 丢弃**（QA-BUG-006 边界补充）。
+    ///
+    /// 旧实现逐顶点丢弃非有限坐标，会把「一半溢出」的 brush 用残缺顶点拼出错误 AABB；
+    /// 修复后 `parse_vec3` 放行 `±Inf`，由 [`finalize_brush`] 统一整块拒绝，
+    /// `faces` 分支与 EOF 收尾两条路径都必须生效。
+    #[test]
+    fn test_parse_drops_whole_brush_when_scaled_vertex_overflows_to_infinity() {
+        // `faces` 收尾：首块 brush 仅一个顶点溢出（旧实现会丢掉该顶点后拼出残缺 AABB）
+        let with_faces = r#"
+[Header]
+version 8
+MapScale=10.0
+[Map Data]
+	brush
+		vertices
+			-100 -100 0
+			100 -100 0
+			100 100 0
+			-100 100 0
+			1e308 -100 0
+			100 -100 300
+			100 100 300
+			-100 100 300
+		faces
+	brush
+		vertices
+			-50 -50 0
+			50 -50 0
+			50 50 0
+			-50 50 0
+		faces
+"#;
+        let boxes = parse_sce_map_boxes(with_faces);
+        assert_eq!(
+            boxes.len(),
+            1,
+            "溢出顶点所在 brush 必须整块丢弃，相邻合法 brush 正常保留"
+        );
+        assert_eq!(boxes[0].min_cm, [-500, -500, 0]);
+        assert_eq!(boxes[0].max_cm, [500, 500, 0]);
+
+        // EOF 收尾：最后一个 brush 直接以溢出的 vertices 结束，同样必须整块丢弃
+        let eof_tail = "[Header]\nversion 8\nMapScale=10.0\n[Map Data]\nbrush\n\tvertices\n\
+                        1e308 0 0\n-1e308 0 0\n0 0 0\n";
+        assert!(
+            parse_sce_map_boxes(eof_tail).is_empty(),
+            "EOF 收尾的溢出 brush 必须整块丢弃，不得产出任何几何"
+        );
     }
 
     /// QA-BUG-003 返工回归：`load_scenario_map` 必须一次扫盘同时产出几何与显式诊断状态，

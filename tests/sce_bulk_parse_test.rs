@@ -632,6 +632,10 @@ fn sce_all_map_data_files_must_not_silently_degrade() {
         println!("[SCE] live corpus 不存在 → 跳过（无游戏环境不得判定失败）");
         return;
     }
+    if detect_kovaaks_game_dir().is_none() {
+        println!("[SCE] detect_kovaaks_game_dir() 未命中 → 跳过（无游戏环境不得判定失败）");
+        return;
+    }
 
     let mut json_files = 0usize;
     let mut parsed = 0usize;
@@ -798,6 +802,10 @@ fn sce_non_utf8_scenario_must_not_silently_lose_geometry() {
     let corpus = live_corpus_files();
     if corpus.is_empty() {
         println!("[SCE] live corpus 不存在 → 跳过（无游戏环境不得判定失败）");
+        return;
+    }
+    if detect_kovaaks_game_dir().is_none() {
+        println!("[SCE] detect_kovaaks_game_dir() 未命中 → 跳过（无游戏环境不得判定失败）");
         return;
     }
 
