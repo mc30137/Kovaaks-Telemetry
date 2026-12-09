@@ -18,7 +18,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use kovaaks_telemetry::collector::perf_watcher::detect_kovaaks_game_dir;
-use kovaaks_telemetry::collector::sce_map_loader::{load_scenario_map_boxes, parse_sce_map_boxes};
+use kovaaks_telemetry::collector::sce_map_loader::{
+    load_scenario_map_boxes, parse_sce_map_boxes, probe_scenario_map_status, ScenarioMapStatus,
+};
 use kovaaks_telemetry::types::ReplayMapBox;
 
 /// 与 `src/collector/sce_map_loader.rs` 的 `MAX_MAP_BOXES` 一致（防止解析器上限被悄悄放宽）
@@ -183,6 +185,130 @@ fn has_map_data(text: &str) -> bool {
 fn has_vertices_keyword(text: &str) -> bool {
     text.lines()
         .any(|l| l.trim().eq_ignore_ascii_case("vertices"))
+}
+
+/// `[Map Data]` 段是否为新版 JSON 结构（段内第一个非空行以 `{` 开头）。
+fn map_data_is_json(text: &str) -> bool {
+    let mut in_map_data = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if line.eq_ignore_ascii_case("[Map Data]") {
+                in_map_data = true;
+                continue;
+            }
+            if in_map_data {
+                break;
+            }
+            continue;
+        }
+        if in_map_data {
+            return line.starts_with('{');
+        }
+    }
+    false
+}
+
+/// 测试侧独立实现：按 `brush` / `vertices` / `faces` 结构抽取每个 brush 的原始顶点 AABB（地图单位）。
+///
+/// **不做任何过滤**（不判退化、不判超大、不做世界坐标越界裁剪、不去重），
+/// 保证生产解析器丢弃的盒也能在此找到对应 brush，仅用于校验 `MapScale` 放大是否正确。
+fn raw_brush_aabbs(text: &str) -> Vec<([f64; 3], [f64; 3])> {
+    fn flush(verts: &mut Vec<[f64; 3]>, out: &mut Vec<([f64; 3], [f64; 3])>) {
+        if verts.len() >= 2 {
+            let mut min = [f64::MAX; 3];
+            let mut max = [f64::MIN; 3];
+            for v in verts.iter() {
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(v[axis]);
+                    max[axis] = max[axis].max(v[axis]);
+                }
+            }
+            out.push((min, max));
+        }
+        verts.clear();
+    }
+
+    let mut out: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    let mut in_map = false;
+    let mut in_brush = false;
+    let mut in_verts = false;
+    let mut verts: Vec<[f64; 3]> = Vec::new();
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if line.eq_ignore_ascii_case("[Map Data]") {
+                in_map = true;
+                continue;
+            }
+            if in_map {
+                break;
+            }
+            continue;
+        }
+        if !in_map {
+            continue;
+        }
+        if line.eq_ignore_ascii_case("brush") {
+            if in_brush {
+                flush(&mut verts, &mut out);
+            }
+            in_brush = true;
+            in_verts = false;
+            continue;
+        }
+        if !in_brush {
+            continue;
+        }
+        if line.eq_ignore_ascii_case("vertices") {
+            in_verts = true;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("faces") {
+            flush(&mut verts, &mut out);
+            in_brush = false;
+            in_verts = false;
+            continue;
+        }
+        if in_verts {
+            let mut it = line.split_whitespace();
+            let (Some(x), Some(y), Some(z), None) = (it.next(), it.next(), it.next(), it.next())
+            else {
+                continue;
+            };
+            if let (Ok(x), Ok(y), Ok(z)) = (x.parse::<f64>(), y.parse::<f64>(), z.parse::<f64>()) {
+                verts.push([x, y, z]);
+            }
+        }
+    }
+    if in_brush {
+        flush(&mut verts, &mut out);
+    }
+    out
+}
+
+/// 读取头部 `MapScale=`（测试侧独立实现，避免与被测解析器共用逻辑）。
+fn parse_map_scale_from_text(text: &str) -> Option<f64> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.eq_ignore_ascii_case("[Map Data]") {
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("MapScale") {
+            return value.trim().parse::<f64>().ok();
+        }
+    }
+    None
 }
 
 /// 读入真实语料文本。**必须用 lossy 解码**：本机存在带 8 字节二进制头的 `.sce`
@@ -446,14 +572,13 @@ fn sce_production_lookup_resolves_local_scenarios() {
     println!("[SCE] production_local_checked={checked}");
 }
 
-/// **已知缺陷探针（QA-BUG-001）**：创意工坊场景必须能被生产查找入口命中。
+/// **回归守卫（QA-BUG-001 已修复）**：创意工坊场景必须能被生产查找入口命中。
 ///
-/// `sce_map_loader::find_sce_file` 用 `game_dir.parent().parent()` 推导 `steamapps`，
+/// `sce_map_loader::find_sce_file` 曾用 `game_dir.parent().parent()` 推导 `steamapps`，
 /// 但 `detect_kovaaks_game_dir()` 返回的是**内层数据根**（`...\common\FPSAimTrainer\FPSAimTrainer`），
 /// 于是创意工坊根被错算成 `...\steamapps\common\workshop\content\824270`（不存在），
 /// 导致全部创意工坊场景的回放几何静默降级为自适应靶室。
 #[test]
-#[ignore = "QA-BUG-001：创意工坊 .sce 在生产查找入口下永远命中不到（等待修复 Agent）"]
 fn sce_workshop_scenarios_must_be_reachable_by_production_lookup() {
     let corpus = live_corpus_files();
     assert!(!corpus.is_empty(), "本机语料不存在，无法评估生产查找行为");
@@ -491,50 +616,119 @@ fn sce_workshop_scenarios_must_be_reachable_by_production_lookup() {
     );
 }
 
-/// **已知缺陷探针（QA-BUG-003）**：含 `[Map Data]` 段的真实场景必须产出几何。
+/// **回归守卫（QA-BUG-003 已修复）**：含 `[Map Data]` 段的真实场景不得静默降级。
 ///
-/// 本机 104/215 个创意工坊 `.sce` 的 `[Map Data]` 是**新版 JSON 结构**
-/// （`materialSets` / `objects[].location|rotation|scale|mesh`），不含旧版 `brush` / `vertices` 行，
-/// 现行解析器对其静默返回空 `Vec`，回放背景降级为自适应靶室且无任何提示。
+/// 新版 JSON `[Map Data]`（`materialSets` / `objects[].location|rotation|scale|mesh`）的
+/// 单位 / 旋转 / 网格基尺寸语义未经引擎侧验证，解析器**不产出几何**；
+/// 但必须通过 `probe_scenario_map_status` 显式暴露为 `UnsupportedFormat`，
+/// 不得与「解析出空几何（`Empty`）」「找不到文件（`NotFound`）」混淆。
 #[test]
-#[ignore = "QA-BUG-003：新版 JSON 格式 [Map Data] 未被解析器支持，静默产出空几何（等待修复 Agent）"]
-fn sce_all_map_data_files_must_yield_geometry() {
+fn sce_all_map_data_files_must_not_silently_degrade() {
     let corpus = live_corpus_files();
-    assert!(!corpus.is_empty(), "本机语料不存在，无法评估解析覆盖率");
+    assert!(!corpus.is_empty(), "本机语料不存在，无法评估降级行为");
 
-    let mut checked = 0usize;
-    let mut empty: Vec<String> = Vec::new();
+    let mut json_files = 0usize;
+    let mut parsed = 0usize;
+    let mut unsupported = 0usize;
+    let mut degraded: Vec<String> = Vec::new();
+
     for (path, _is_workshop) in &corpus {
         let text = read_lossy(path);
         if !has_map_data(&text) {
             continue;
         }
-        checked += 1;
-        if parse_sce_map_boxes(&text).is_empty() {
-            empty.push(path.file_name().unwrap().to_string_lossy().to_string());
+        if map_data_is_json(&text) {
+            json_files += 1;
+        }
+        let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+        match probe_scenario_map_status(None, &stem) {
+            ScenarioMapStatus::Parsed => parsed += 1,
+            ScenarioMapStatus::UnsupportedFormat => unsupported += 1,
+            other => degraded.push(format!("{stem} ({}) -> {other:?}", path.display())),
         }
     }
 
     assert!(
-        empty.is_empty(),
-        "共 {checked} 个含 `[Map Data]` 的真实场景中有 {} 个解析出 0 个包围盒（前 10 个）：\n{}",
-        empty.len(),
-        empty
+        degraded.is_empty(),
+        "共 {} 个含 `[Map Data]` 的真实场景静默降级（前 10 个）：\n{}",
+        degraded.len(),
+        degraded
             .iter()
             .take(10)
             .cloned()
             .collect::<Vec<_>>()
             .join("\n")
     );
+    assert!(parsed > 0, "本机语料应至少有一个旧版场景解析成功");
+    if json_files > 0 {
+        assert!(
+            unsupported > 0,
+            "本机存在 {json_files} 个新版 JSON `[Map Data]` 场景，但生产探测未报告任何 \
+             `UnsupportedFormat`：诊断信号失效，几何降级将重新变成静默"
+        );
+    }
+    println!(
+        "[SCE] no_silent_degrade: parsed={parsed} unsupported={unsupported} json_files={json_files}"
+    );
 }
 
-/// **已知缺陷探针（QA-BUG-002）**：非 UTF-8（带二进制头）的 `.sce` 不得静默丢失几何。
+/// **回归守卫（QA-BUG-006）**：真实 `.sce` 的几何必须按头部 `MapScale` 放大到世界厘米。
 ///
-/// `load_scenario_map_boxes` 用 `std::fs::read_to_string` 读文件，遇到非 UTF-8 直接 `Err`，
+/// 未缩放时真实相机 / 靶标坐标全部落在房间包围盒之外（`1wall 6targets small` 实测 98/98 点在外），
+/// 乘以 `MapScale` 后 98/98 点落在房间内。
+#[test]
+fn sce_fixtures_must_apply_map_scale() {
+    let files = fixture_files();
+    assert!(
+        !files.is_empty(),
+        "归档语料为空，先运行 sync_playlist_scenarios.py"
+    );
+
+    let mut checked = 0usize;
+    for path in &files {
+        let label = path.file_name().unwrap().to_string_lossy().to_string();
+        let text = read_lossy(path);
+        let Some(scale) = parse_map_scale_from_text(&text) else {
+            continue;
+        };
+        if !scale.is_finite() || (scale - 1.0).abs() < 1e-9 {
+            continue;
+        }
+        // 测试侧独立抽取「地图单位」brush AABB（不做任何过滤），
+        // 保证生产解析器因退化 / 超大 / 世界坐标越界丢弃的盒也能在此找到对应 brush
+        let raw = raw_brush_aabbs(&text);
+        let scaled = parse_sce_map_boxes(&text);
+        assert!(
+            !scaled.is_empty(),
+            "`{label}`（MapScale={scale}）缩放后不得为空"
+        );
+        // 生产路径是「先乘 scale 再取整」，原始浮点坐标本身带 ±0.5 取整误差，放大后误差随之放大
+        let tol = scale * 0.5 + 1.0;
+        for b in &scaled {
+            let matched = raw.iter().any(|(raw_min, raw_max)| {
+                (0..3).all(|axis| {
+                    (raw_min[axis] * scale - f64::from(b.min_cm[axis])).abs() <= tol
+                        && (raw_max[axis] * scale - f64::from(b.max_cm[axis])).abs() <= tol
+                })
+            });
+            assert!(
+                matched,
+                "`{label}` 的包围盒 {:?} / {:?} 无法由原始 brush 顶点乘以 MapScale={scale} 得到",
+                b.min_cm, b.max_cm
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked > 0, "归档语料应至少有一个 MapScale != 1.0 的场景");
+    println!("[SCE] map_scale_checked={checked}");
+}
+
+/// **回归守卫（QA-BUG-002 已修复）**：非 UTF-8（带二进制头）的 `.sce` 不得静默丢失几何。
+///
+/// `load_scenario_map_boxes` 曾用 `std::fs::read_to_string` 读文件，遇到非 UTF-8 直接 `Err`，
 /// 被 `.ok()` 吞掉后 `unwrap_or_default()` 返回空 `Vec`，回放背景静默降级为自适应靶室；
 /// 而同一文件用 lossy 解码可正常解析出包围盒。
 #[test]
-#[ignore = "QA-BUG-002：非 UTF-8 .sce 被 read_to_string 静默丢弃几何（等待修复 Agent）"]
 fn sce_non_utf8_scenario_must_not_silently_lose_geometry() {
     let corpus = live_corpus_files();
     assert!(!corpus.is_empty(), "本机语料不存在，无法评估生产查找行为");

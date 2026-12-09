@@ -1,11 +1,18 @@
 //! KovaaK's `.sce` 场景 `[Map Data]` 轻量只读解析（`src/collector/sce_map_loader.rs`）。
 //!
 //! `.sce` 的 `[Map Data]` 段是 Reflex 引擎（version 8）的 brush 列表：
-//! 每个 `brush` 先给 8 个 `vertices` 世界坐标（UE4 cm），随后是 `faces` 索引。
+//! 每个 `brush` 先给 8 个 `vertices` 坐标（**地图单位**，非最终 cm），随后是 `faces` 索引。
 //! 回放只需要静态轴对齐包围盒来做 3D 靶室背景，因此这里只取每个 brush 的顶点 AABB，
 //! 忽略 faces / 材质 / 旋转体，解析成本与文件大小线性相关。
 //!
-//! 找不到场景文件或格式不认识时返回空 `Vec`，调用方回退到
+//! **单位换算**：`.sce` 头部的 `MapScale=` 是地图单位 → UE4 世界厘米的放大系数
+//! （本机语料实测 `0.99–10.0`，如 `1wall 6targets small` 为 `4.0`）。
+//! 实测校验：未缩放时真实相机 / 靶标坐标全部落在房间包围盒之外（`1wall 6targets small` 98/98 点在外），
+//! 乘以 `MapScale` 后 98/98 点落在房间内，因此所有顶点必须乘以 `MapScale` 才能与遥测世界坐标对齐。
+//!
+//! 找不到场景文件、格式不认识或解析出空几何时，调用方应通过
+//! [`probe_scenario_map_status`] 取得**显式诊断状态**，不得把降级静默当成「没有几何」。
+//! 空 `Vec` 的调用方回退到
 //! [`crate::gui::replay_math::ReplaySequence::estimate_room_bounds`] 的自适应靶室。
 
 use std::collections::{HashMap, HashSet};
@@ -24,6 +31,37 @@ const SLAB_THICKNESS_CM: f32 = 32.0;
 const WALL_THICKNESS_CM: f64 = 64.0;
 /// 坐标绝对值上限（cm）：过滤天空盒/外部巨型 brush
 const MAX_COORD_CM: f64 = 20_000.0;
+/// `MapScale` 合法区间：本机语料实测 `0.99–10.0`，越界或非有限值一律回退 `1.0`
+const MIN_MAP_SCALE: f64 = 0.05;
+const MAX_MAP_SCALE: f64 = 100.0;
+/// KovaaK's 创意工坊 AppID
+const WORKSHOP_APP_ID: &str = "824270";
+/// 向上查找创意工坊根目录时最多回溯的祖先层数（防止异常路径遍历整盘）
+const MAX_WORKSHOP_ANCESTOR_DEPTH: usize = 8;
+
+/// `[Map Data]` 段的格式分类
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapDataFormat {
+    /// 旧版 `brush` / `vertices` / `faces` 文本结构（当前解析器支持）
+    LegacyBrush,
+    /// 新版 JSON 结构（`materialSets` / `objects[]`，当前解析器**不支持**）
+    JsonObjects,
+    /// 文件中没有 `[Map Data]` 段
+    Missing,
+}
+
+/// 场景几何解析状态：用于把「解析成功」与各类降级原因显式区分，避免静默降级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScenarioMapStatus {
+    /// 成功解析出至少一个包围盒
+    Parsed,
+    /// 找到场景文件，但 `[Map Data]` 为新版 JSON 结构（当前解析器不支持，几何降级为自适应靶室）
+    UnsupportedFormat,
+    /// 找到场景文件且格式受支持，但解析出 0 个包围盒
+    Empty,
+    /// 未找到场景文件或文件不可读
+    NotFound,
+}
 
 fn cache() -> &'static Mutex<HashMap<String, Vec<ReplayMapBox>>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Vec<ReplayMapBox>>>> = OnceLock::new();
@@ -33,7 +71,8 @@ fn cache() -> &'static Mutex<HashMap<String, Vec<ReplayMapBox>>> {
 /// 从本机 KovaaK's 安装目录按场景名查找 `.sce` 并解析 `[Map Data]` 静态几何块。
 ///
 /// - `game_dir` 为 `None` 时自动调用 [`detect_kovaaks_game_dir`]；
-/// - 结果按 `(game_dir, scenario_name)` 缓存，历史列表反复切换对局不会重复扫盘。
+/// - 结果按 `(game_dir, scenario_name)` 缓存，历史列表反复切换对局不会重复扫盘；
+/// - 返回空 `Vec` 时**必须**用 [`probe_scenario_map_status`] 判定降级原因，不得静默当成「无几何」。
 pub fn load_scenario_map_boxes(
     game_dir: Option<&Path>,
     scenario_name: &str,
@@ -58,7 +97,7 @@ pub fn load_scenario_map_boxes(
     }
 
     let boxes = find_sce_file(&game_dir, scenario)
-        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|path| read_sce_text(&path))
         .map(|text| parse_sce_map_boxes(&text))
         .unwrap_or_default();
 
@@ -68,10 +107,54 @@ pub fn load_scenario_map_boxes(
     boxes
 }
 
-/// 解析 `.sce` 文本中的 `[Map Data]` 段，返回 brush 的轴对齐包围盒。
+/// 探测场景几何的解析状态（不读写缓存），用于把降级原因显式暴露给调用方。
+///
+/// 与 [`load_scenario_map_boxes`] 走完全相同的查找 / 读取 / 解析路径，
+/// 因此两者结论必然一致；本函数只负责把「空 `Vec`」拆成可诊断的四态。
+pub fn probe_scenario_map_status(
+    game_dir: Option<&Path>,
+    scenario_name: &str,
+) -> ScenarioMapStatus {
+    let scenario = scenario_name.trim();
+    if scenario.is_empty() {
+        return ScenarioMapStatus::NotFound;
+    }
+    let game_dir = match game_dir.map(Path::to_path_buf).or_else(detect_kovaaks_game_dir) {
+        Some(p) => p,
+        None => return ScenarioMapStatus::NotFound,
+    };
+    let Some(text) = find_sce_file(&game_dir, scenario).and_then(|path| read_sce_text(&path)) else {
+        return ScenarioMapStatus::NotFound;
+    };
+    match classify_map_data(&text) {
+        // 新版 JSON 结构当前无法产出可信几何（单位 / 旋转 / 网格基尺寸语义未经引擎侧验证），
+        // 必须显式标记为「格式不支持」，不得与「解析出空几何」混为一谈。
+        MapDataFormat::JsonObjects => ScenarioMapStatus::UnsupportedFormat,
+        MapDataFormat::LegacyBrush | MapDataFormat::Missing => {
+            if parse_sce_map_boxes(&text).is_empty() {
+                ScenarioMapStatus::Empty
+            } else {
+                ScenarioMapStatus::Parsed
+            }
+        }
+    }
+}
+
+/// 读取 `.sce` 全文：按字节读入后做 lossy UTF-8 解码。
+///
+/// 创意工坊存在带 8 字节二进制头的 `.sce`（如 `uv VBR Micro 2ts.sce`），
+/// `std::fs::read_to_string` 会直接失败并被上层吞成空几何，因此这里必须容忍非 UTF-8 字节。
+fn read_sce_text(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// 解析 `.sce` 文本中的 `[Map Data]` 段，返回 brush 的轴对齐包围盒（单位：UE4 世界 cm）。
 ///
 /// 纯函数，便于无文件单测。无法识别 `[Map Data]` 时返回空。
+/// 顶点坐标会乘以头部 `MapScale=`（缺失 / 非法时按 `1.0`），使包围盒与遥测世界坐标一致。
 pub fn parse_sce_map_boxes(text: &str) -> Vec<ReplayMapBox> {
+    let scale = parse_map_scale(text);
     let mut in_map_data = false;
     let mut in_brush = false;
     let mut in_vertices = false;
@@ -124,7 +207,7 @@ pub fn parse_sce_map_boxes(text: &str) -> Vec<ReplayMapBox> {
             continue;
         }
         if in_vertices {
-            if let Some(v) = parse_vec3(line) {
+            if let Some(v) = parse_vec3(line, scale) {
                 verts.push(v);
             }
         }
@@ -142,7 +225,63 @@ pub fn parse_sce_map_boxes(text: &str) -> Vec<ReplayMapBox> {
     boxes
 }
 
-fn parse_vec3(line: &str) -> Option<[f64; 3]> {
+/// 读取头部 `MapScale=`（地图单位 → 世界 cm 放大系数）。
+///
+/// 只扫描 `[Map Data]` 之前的头部，避免误取段内同名字段；缺失 / 非有限值 / 越界一律回退 `1.0`。
+fn parse_map_scale(text: &str) -> f64 {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.eq_ignore_ascii_case("[Map Data]") {
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("MapScale") {
+            continue;
+        }
+        let Ok(v) = value.trim().parse::<f64>() else {
+            return 1.0;
+        };
+        if v.is_finite() && (MIN_MAP_SCALE..=MAX_MAP_SCALE).contains(&v) {
+            return v;
+        }
+        return 1.0;
+    }
+    1.0
+}
+
+/// 判定 `[Map Data]` 段的格式（只看段内第一个非空行）。
+fn classify_map_data(text: &str) -> MapDataFormat {
+    let mut in_map_data = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if line.eq_ignore_ascii_case("[Map Data]") {
+                in_map_data = true;
+                continue;
+            }
+            if in_map_data {
+                break;
+            }
+            continue;
+        }
+        if in_map_data {
+            return if line.starts_with('{') {
+                MapDataFormat::JsonObjects
+            } else {
+                MapDataFormat::LegacyBrush
+            };
+        }
+    }
+    MapDataFormat::Missing
+}
+
+/// 解析一行顶点并换算到世界厘米；`scale` 为 `MapScale`。
+fn parse_vec3(line: &str, scale: f64) -> Option<[f64; 3]> {
     let mut parts = line.split_whitespace();
     let x = parts.next()?.parse::<f64>().ok()?;
     let y = parts.next()?.parse::<f64>().ok()?;
@@ -150,13 +289,14 @@ fn parse_vec3(line: &str) -> Option<[f64; 3]> {
     if parts.next().is_some() {
         return None;
     }
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+    let v = [x * scale, y * scale, z * scale];
+    if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
         return None;
     }
-    if x.abs() > MAX_COORD_CM || y.abs() > MAX_COORD_CM || z.abs() > MAX_COORD_CM {
+    if v[0].abs() > MAX_COORD_CM || v[1].abs() > MAX_COORD_CM || v[2].abs() > MAX_COORD_CM {
         return None;
     }
-    Some([x, y, z])
+    Some(v)
 }
 
 fn finalize_brush(verts: &[[f64; 3]]) -> Option<ReplayMapBox> {
@@ -213,8 +353,8 @@ fn find_sce_file(game_dir: &Path, scenario_name: &str) -> Option<PathBuf> {
         game_dir.join("Scenarios"),
     ];
     // Steam 创意工坊：<steamapps>/workshop/content/824270/<item_id>/*.sce
-    if let Some(steamapps) = game_dir.parent().and_then(|p| p.parent()) {
-        roots.push(steamapps.join("workshop").join("content").join("824270"));
+    if let Some(workshop) = find_workshop_root(game_dir) {
+        roots.push(workshop);
     }
 
     let mut best: Option<PathBuf> = None;
@@ -233,6 +373,25 @@ fn find_sce_file(game_dir: &Path, scenario_name: &str) -> Option<PathBuf> {
         }
     }
     best
+}
+
+/// 逐级向上查找真实存在的创意工坊根目录。
+///
+/// [`detect_kovaaks_game_dir`] 返回的是**内层数据根**（`.../steamapps/common/FPSAimTrainer/FPSAimTrainer`），
+/// 固定用 `parent().parent()` 推导 `steamapps` 会错位到 `.../steamapps/common`，
+/// 导致创意工坊根被错算成不存在的 `.../steamapps/common/workshop/content/824270`。
+/// 改为按「目录真实存在」判定，兼容内层根 / 外层根 / `KOVAAKS_GAME_DIR` 自定义路径。
+fn find_workshop_root(game_dir: &Path) -> Option<PathBuf> {
+    for ancestor in game_dir.ancestors().take(MAX_WORKSHOP_ANCESTOR_DEPTH) {
+        let candidate = ancestor
+            .join("workshop")
+            .join("content")
+            .join(WORKSHOP_APP_ID);
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn scan_dir_for_sce(dir: &Path, target: &str, depth: usize, max_depth: usize) -> Option<PathBuf> {
@@ -323,5 +482,99 @@ global
     #[test]
     fn test_normalize_name_matches_spacing_variants() {
         assert_eq!(normalize_name("1wall 6targets small"), normalize_name("1Wall6TargetsSmall"));
+    }
+
+    /// QA-BUG-006 回归：顶点必须乘以头部 `MapScale`，否则回放靶室与遥测世界坐标错位。
+    #[test]
+    fn test_parse_applies_map_scale_to_vertices() {
+        let scaled = SAMPLE.replace("version 8", "version 8\nMapScale=4.0");
+        let boxes = parse_sce_map_boxes(&scaled);
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(
+            boxes[0].min_cm,
+            [-4096, -4352, -4096],
+            "MapScale=4.0 时顶点必须放大 4 倍"
+        );
+        assert_eq!(boxes[0].max_cm, [4096, -4096, 4096]);
+        assert_eq!(boxes[1].min_cm, [-800, -800, 0]);
+        assert_eq!(boxes[1].max_cm, [800, 800, 128]);
+    }
+
+    /// 非法 / 越界 `MapScale` 必须回退 `1.0`，不得放大或压缩权威几何。
+    #[test]
+    fn test_parse_ignores_invalid_map_scale() {
+        for bad in [
+            "MapScale=0.0",
+            "MapScale=-4.0",
+            "MapScale=1e9",
+            "MapScale=NaN",
+            "MapScale=abc",
+        ] {
+            let text = SAMPLE.replace("version 8", &format!("version 8\n{bad}"));
+            let boxes = parse_sce_map_boxes(&text);
+            assert_eq!(boxes.len(), 2, "`{bad}` 不应改变 brush 数量");
+            assert_eq!(
+                boxes[0].min_cm,
+                [-1024, -1088, -1024],
+                "`{bad}` 必须回退 MapScale=1.0"
+            );
+        }
+    }
+
+    /// QA-BUG-003 回归：新版 JSON `[Map Data]` 必须被显式识别为「格式不支持」，
+    /// 不得与「解析出空几何」或「解析成功」混淆。
+    #[test]
+    fn test_classify_map_data_detects_json_and_legacy() {
+        assert_eq!(classify_map_data(SAMPLE), MapDataFormat::LegacyBrush);
+        assert_eq!(classify_map_data("no map data at all"), MapDataFormat::Missing);
+        let json = "[Map Data]\n{\n    \"objects\": []\n}\n";
+        assert_eq!(classify_map_data(json), MapDataFormat::JsonObjects);
+        // JSON 段当前不产出几何（单位 / 旋转 / 网格基尺寸语义未经引擎侧验证）
+        assert!(parse_sce_map_boxes(json).is_empty());
+    }
+
+    /// QA-BUG-002 回归：带二进制头的非 UTF-8 `.sce` 必须按 lossy 解码读出几何，不得静默丢弃。
+    ///
+    /// 头部结构取自真实工坊文件 `uv VBR Micro 2ts.sce`（12 字节二进制头后接正常 `Name=` 文本行）。
+    #[test]
+    fn test_read_sce_text_tolerates_binary_header() {
+        let mut bytes: Vec<u8> = vec![
+            0xe6, 0xac, 0x5b, 0xf5, 0x01, 0x00, 0x00, 0x00, 0x7e, 0xe9, 0x01, 0x00,
+        ];
+        bytes.extend_from_slice(
+            b"Name=uv VBR Micro 2ts\r\n[Map Data]\r\nbrush\r\nvertices\r\n0 0 0\r\n100 0 0\r\n100 100 0\r\n0 100 0\r\nfaces\r\n",
+        );
+        let path = std::env::temp_dir().join(format!("kovaaks_sce_lossy_{}.sce", std::process::id()));
+        std::fs::write(&path, &bytes).expect("写入临时 .sce");
+        let text = read_sce_text(&path).expect("lossy 读取必须成功");
+        let boxes = parse_sce_map_boxes(&text);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(boxes.len(), 1, "二进制头 + 正常文本必须解析出几何");
+        assert_eq!(boxes[0].max_cm, [100, 100, 0]);
+    }
+
+    /// QA-BUG-001 回归：创意工坊根必须按「目录真实存在」逐级向上查找，
+    /// 不得用固定的 `parent().parent()` 推导（内层数据根会错位到 `steamapps/common`）。
+    #[test]
+    fn test_find_workshop_root_walks_up_to_steamapps() {
+        let base = std::env::temp_dir().join(format!("kovaaks_ws_root_{}", std::process::id()));
+        let steamapps = base.join("steamapps");
+        let game_dir = steamapps
+            .join("common")
+            .join("FPSAimTrainer")
+            .join("FPSAimTrainer");
+        let workshop = steamapps
+            .join("workshop")
+            .join("content")
+            .join(WORKSHOP_APP_ID);
+        std::fs::create_dir_all(&game_dir).expect("创建内层数据根");
+        std::fs::create_dir_all(&workshop).expect("创建创意工坊根");
+        let found = find_workshop_root(&game_dir);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            found.as_deref(),
+            Some(workshop.as_path()),
+            "内层数据根必须回溯到真实存在的 steamapps/workshop/content/824270"
+        );
     }
 }

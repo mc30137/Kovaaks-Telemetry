@@ -1,5 +1,18 @@
 # 当前开发状态与换窗交接单
 
+## QA-BUG-001 ~ 006 闭环修复（2026-12-10，分支 `qa/fix-confirmed-bugs`）
+
+- **工作树**：独立 `git worktree` `D:\Agent Workspace\Kovaaks Telemetry-QAFIX`（分支 `qa/fix-confirmed-bugs`，基线 `55ccca4` = 主工作树未提交的 QA 底座 + 红队加固）；主工作树 `main` **未触碰**（按 AGENTS.md 1.6 禁止在主树 checkout）。
+- **裁定**：QA-BUG-001 / 002 / 003 / 004 / 005 全部 `FIXED`（无一 `REJECTED`：5 条均稳定复现且根因落在业务代码）；修复过程中交叉验证新发现并修复 **QA-BUG-006**（`.sce` 顶点未乘 `MapScale`，回放靶室整体错位 N 倍）。
+- **业务改动（3 个文件）**：
+  - `src/collector/sce_map_loader.rs`：`find_workshop_root()` 按目录存在性回溯创意工坊根（001）；`read_sce_text()` lossy 解码（002）；`ScenarioMapStatus` 四态 + `probe_scenario_map_status()` 显式诊断（003）；`parse_map_scale()` 单位换算（006）。
+  - `src/analytics/switching_analyzer.rs`：击杀因果守卫（判定帧前 250 ms 内须有开火 / 命中 / 伤害增量或左键按下）（004）。
+  - `src/exporter/ai_coach_schema.rs`：`passes_beam_continuity_guard()` 三签名统一叠加覆盖率 ≥ 50% + 断档 ≤ 35%（005）。
+- **回归固化**：`tests/sce_bulk_parse_test.rs`（4 条常驻守卫，5 条探针 `#[ignore]` 全部移除）、`tests/seed_mutation_stress_test.rs`（2 条探针转常驻）、新增单测 8 条（`sce_map_loader` 5 + `switching_analyzer` 3）。
+- **门禁实测**：`pwsh -File scripts/qa_gate.ps1` → **总体结论 PASS**；`cargo test` **356 passed / 0 failed / 1 ignored（12 套件）**；clippy **108 = 基线 108**，QA 自有文件 **0 告警**；`rustfmt` / `py_compile` / `sce_census` / 已知缺陷探针全部 PASS，`known_bug_probes.still_failing` 为空。
+- **未决（需人工 / 引擎侧确认）**：新版 JSON `[Map Data]`（112 个真实场景）**几何仍未实现**，仅由 `UnsupportedFormat` 显式诊断替代静默降级；`objects[].rotation` 三分量语义与各 `mesh` 基尺寸缺乏引擎侧规范，双格式同名地图 `boxer1spnobounds` 位置集合 0 匹配（不同修订版），无法反推。
+- **待办**：本分支尚未合回 `main`（主工作树仍有未提交改动）；合并前需按 AGENTS.md 4.4 跑 `cargo build --release --bin kovaaks-telemetry` / `--bin dump-inspector` 双 bin 零警告门禁。
+
 ## v1.3.8 GitHub 发布基线（2026-12-09）
 
 - 本轮为「慢放场景对账 + 光束判定」专项修复，仅改 2 个源码文件 + 2 条回归测试，零新增依赖、零 schema 变更：

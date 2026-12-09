@@ -25,6 +25,7 @@
 | BUG-PATTERN-13 | 对跨 JSON 往返的 `f64` 做位级相等断言 | **测试假红**（1 ULP 偏差被误报为业务缺陷） | `assert_json_roundtrip` 改用相对容差 |
 | BUG-PATTERN-14 | 启发式回退缺少因果前置条件 | 零开火局产生 304 个伪击杀与伪 TTK（QA-BUG-004） | `assert_no_kills_without_fire`（已匹配 / 未匹配双路径） |
 | BUG-PATTERN-15 | 不可逆降级判据缺少保守性守卫 | 高频 burst + 停顿被误判为光束，逐发数据被销毁（QA-BUG-005） | 探针 + 守卫互为约束用例对 |
+| BUG-PATTERN-16 | 降级与成功共用同一返回值 + 外部文件「路径 / 编码 / 单位」假设未经真实数据校验 | `.sce` 几何在四种失败下都返回空 `Vec`，回放背景无声退化且整体错位（QA-BUG-001/002/003/006） | `ScenarioMapStatus` 四态诊断 + 真实语料 / 真实遥测交叉验证用例 |
 
 ---
 
@@ -132,6 +133,13 @@
 - **根因**：`detect_beam_tracking_session` 签名一（中位 ≤ 25 ms）/ 签名二（中位 ≤ 45 ms + 批量写入）命中即刻返回，**没有任何连续性守卫**；只有签名三叠加了覆盖率与断档占比守卫。
 - **为什么常规审查漏掉**：判据在标定场景（SmoothBot / VT Controlsphere / Whisphere）上全部正确；缺陷只在「高频但有停顿」的组合工况出现，而这类对局的逐发数据**已经被销毁**，无法事后从产物反查。
 - **防线**：每条不可逆降级判据必须配一对互为约束的用例 —— 探针（该降级的必须降级 / 不该降级的不得降级）+ 守卫（真实该降级的仍必须降级），见 `probe_high_freq_burst_with_pauses_must_not_be_beam` 与 `guard_continuous_high_freq_beam_must_still_be_beam`。
+
+## BUG-PATTERN-16 —— 降级与成功共用同一返回值 + 外部文件「路径 / 编码 / 单位」假设未经真实数据校验
+
+- **症状**：`.sce` 几何加载在「找不到文件 / 字节读不了 / 格式不认识 / 单位没换算」四种失败下全部返回同一个空 `Vec`，回放 3D 靶室无声退化为自适应靶室，或整体错位 N 倍（QA-BUG-001 / 002 / 003 / 006）。
+- **根因**：① 用「空返回值」同时表达「成功但无内容」与「失败」，调用方无从区分；② 对外部文件的路径层级（内层数据根 vs `steamapps`）、编码（非 UTF-8 二进制头）、单位（头部 `MapScale`）全部按「自己写出去的格式」假设。
+- **为什么常规审查漏掉**：单测与合成语料只走 happy path；空 `Vec` 不 panic、不报错、退出码为 0，只有用**真实安装目录 + 真实遥测世界坐标**交叉验证才会暴露。
+- **防线**：解析类入口必须暴露可诊断的多态状态（`ScenarioMapStatus { Parsed, UnsupportedFormat, Empty, NotFound }`）；任何「坐标 / 单位 / 编码 / 路径层级」假设都要配一条真实语料回归用例：`sce_workshop_scenarios_must_be_reachable_by_production_lookup` / `sce_non_utf8_scenario_must_not_silently_lose_geometry` / `sce_all_map_data_files_must_not_silently_degrade` / `sce_fixtures_must_apply_map_scale`。
 
 ---
 

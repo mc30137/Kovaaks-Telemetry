@@ -245,6 +245,15 @@ cargo test
 - **撞出缺陷只登记不修**：命中真实业务缺陷的断言用例**不删除、不弱化**，仅加 `#[ignore = "QA-BUG-xxx：<摘要>（等待修复 Agent）"]`，复现命令 `cargo test --test <suite> <case> -- --ignored`；门禁把探针结果写入 `known_bug_probes` 且**不判定失败**。修复 Agent 修完须移除 `#[ignore]`、把 `qa/bug_queue.md` 状态改 `FIXED` 并让门禁重新全绿。
 - **红线**：破坏性 / 变异测试只在内存或临时隔离目录执行，**绝不触碰 `output/sessions/` 真实对局数据**；**禁止为让测试变绿而修改业务代码或迁就断言**；门禁全程不得拉起 `kovaaks-telemetry.exe`（见 1.5）。
 
+### 2.11 击杀因果守卫 / 光束连续性守卫 / `.sce` 几何加载契约（2026-12-10 起生效）
+
+> 来源：QA-BUG-001 / 002 / 003 / 004 / 005 / 006 闭环修复（分支 `qa/fix-confirmed-bugs`），详细过程见 `qa/bug_queue.md` 与 `qa/BUG_PATTERNS.md`（BUG-PATTERN-16）。
+
+- **击杀必须由射击造成**：`switching_analyzer::detect_kills` 的任何击杀（目标消失 / 血量归零 / 瞬移重生）都必须在**判定帧前 `KILL_EVIDENCE_WINDOW_MS = 250 ms`**（跨采集缺口时向前扩展到上一帧时间戳）内存在开火 / 命中 / 伤害计数器正增量或 `lmb_pressed`；计数器读数下降（换武器 / 回绕）**不算**证据。`replay_recorder` 复用同一函数，回放击杀标记口径同步。**禁止**再把「目标消失」直接当击杀。
+- **光束判定必须保守**：`detect_beam_tracking_session` 的**三条签名统一叠加** `passes_beam_continuity_guard()`（开火跨度覆盖帧窗 ≥ 50%；超过 `max(中位 × 8, 250 ms)` 的停火间隔累计 ≤ 35%）。光束口径会清空 `shot_events` 并归零四项逐发指标，属**不可逆降级**，新增签名必须同时配「该降级的必须降级 / 不该降级的不得降级」互为约束用例。
+- **`.sce` 几何加载禁止静默降级**：创意工坊根由 `find_workshop_root()` 按「目录真实存在」逐级回溯（最多 8 层，**不得**再用固定的 `parent().parent()` 推导 `steamapps`）；文件按 `std::fs::read` + `from_utf8_lossy` 读取（容忍二进制头）；顶点**必须乘头部 `MapScale=`**（只扫 `[Map Data]` 之前的头部，非法 / 非有限 / 越界 `[0.05, 100.0]` 回退 `1.0`）才能与遥测世界 cm 对齐。
+- **解析状态必须可诊断**：`probe_scenario_map_status()` 返回 `ScenarioMapStatus { Parsed, UnsupportedFormat, Empty, NotFound }`；新版 JSON `[Map Data]`（`materialSets` / `objects[]`）当前**不产出几何**但必须显式报 `UnsupportedFormat`，`rotation` 三分量语义与 `mesh` 基尺寸待引擎侧确认后再实现，**严禁**用空 `Vec` 表达失败。
+
 ---
 
 ## 第三部分：当前进度与待办事项

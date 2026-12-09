@@ -531,7 +531,7 @@
   "rows": [
     {
       "file": "Air CELESTIAL No UFO Medium.sce",
-      "path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Air CELESTIAL No UFO Medium.sce",
+      "path": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\tests\\fixtures\\scenarios\\Air CELESTIAL No UFO Medium.sce",
       "scenario_name": "Air CELESTIAL No UFO Medium",
       "archetype": "smooth_tracking",
       "archetype_label": "平滑稳态跟枪",
@@ -563,7 +563,7 @@
     },
     {
       "file": "Ascended Tracking 90 Small.sce",
-      "path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Ascended Tracking 90 Small.sce",
+      "path": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\tests\\fixtures\\scenarios\\Ascended Tracking 90 Small.sce",
       "scenario_name": "Ascended Tracking 90 Small",
       "archetype": "smooth_tracking",
       "archetype_label": "平滑稳态跟枪",
@@ -595,7 +595,7 @@
     },
     {
       "file": "Ascended Tracking 90 invincible fixed.sce",
-      "path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Ascended Tracking 90 invincible fixed.sce",
+      "path": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\tests\\fixtures\\scenarios\\Ascended Tracking 90 invincible fixed.sce",
       "scenario_name": "Ascended Tracking 90 invincible fixed",
       "archetype": "smooth_tracking",
       "archetype_label": "平滑稳态跟枪",
@@ -627,7 +627,7 @@
     },
     {
       "file": "Click and Move CS2.sce",
-      "path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Click and Move CS2.sce",
+      "path": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\tests\\fixtures\\scenarios\\Click and Move CS2.sce",
       "scenario_name": "Click and Move CS2",
       "archetype": "dynamic_clicking",
       "archetype_label": "动态点射",
@@ -659,7 +659,7 @@
     },
     {
       "file": "Close LS Easy Dodge.sce",
-      "path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Close LS Easy Dodge.sce",
+      "path": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\tests\\fixtures\\scenarios\\Close LS Easy Dodge.sce",
       "scenario_name": "Close LS Easy Dodge",
       "archetype": "smooth_tracking",
       "archetype_label": "平滑稳态跟枪",
@@ -691,7 +691,7 @@
     },
     {
       "file": "Narrow Strafe.sce",
-      "path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Narrow Strafe.sce",
+      "path": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\tests\\fixtures\\scenarios\\Narrow Strafe.sce",
       "scenario_name": "Narrow Strafe",
       "archetype": "reactive_tracking",
       "archetype_label": "高频折返反应跟枪",
@@ -723,7 +723,7 @@
     },
     {
       "file": "Smoothbot Click CRIT.sce",
-      "path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Smoothbot Click CRIT.sce",
+      "path": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\tests\\fixtures\\scenarios\\Smoothbot Click CRIT.sce",
       "scenario_name": "Smoothbot Click CRIT",
       "archetype": "unknown",
       "archetype_label": "未分类",

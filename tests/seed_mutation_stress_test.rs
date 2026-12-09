@@ -1320,12 +1320,12 @@ fn stress_d_negative_regen_unmatched_must_not_fake_kills() {
     assert_no_kills_without_fire("d/负回血未匹配", &frames, &report);
 }
 
-/// **已知缺陷探针（QA-BUG-004）**：> 16 靶槽位搅动（`MAX_TRACKED_BOTS = 16` 截断）。
+/// **回归守卫（QA-BUG-004 已修复）**：> 16 靶槽位搅动（`MAX_TRACKED_BOTS = 16` 截断）不得伪造击杀。
 ///
 /// 密集场景每帧只有前 16 个槽位被采样，Actor 在槽位间更替；`detect_kills` 找不到 `prev_bot`
-/// 时走「消失 = 击杀」分支，零开火局产生伪击杀。
+/// 时会走「消失 = 击杀」分支。修复后击杀必须具备**射击因果证据**
+/// （判定帧前 250ms 内存在开火 / 命中 / 伤害计数增量或左键按下），零开火局不再产生伪击杀。
 #[test]
-#[ignore = "QA-BUG-004：>16 靶槽位搅动在未匹配官方成绩时产生伪击杀（等待修复 Agent）"]
 fn stress_d_slot_churn_beyond_16_targets_must_not_fake_kills() {
     let seed = load_sce_seed("1wall 6targets small.sce");
     let mut frames: Vec<WorldFrameSnapshot> = Vec::new();
@@ -1557,13 +1557,13 @@ fn stress_e_truncated_sce_files_never_panic() {
 // 盲区 1 互为约束对（`QA_PLAN.md` §3 盲区 1）
 // ===========================================================================
 
-/// **已知缺陷探针（QA-BUG-005）**：高频 burst + 秒级停火不得被判为连续光束。
+/// **回归守卫（QA-BUG-005 已修复）**：高频 burst + 秒级停火不得被判为连续光束。
 ///
 /// 20ms 节拍 × 20 发 burst + 3 秒停火，重复 6 轮。间隔中位数 = 20ms ≤ 25ms，
-/// 现行 `detect_beam_tracking_session` 签名一**立即返回 true**（无任何连续性守卫），
+/// 修复前 `detect_beam_tracking_session` 签名一**立即返回 true**（无任何连续性守卫），
 /// 于是 `shot_events` 被清空、甩枪 / 反应漏斗 / 点击牵拉被归零 —— 逐发分析不可恢复地销毁。
+/// 修复后三条签名统一叠加连续性守卫（覆盖率 ≥ 50% 且断档累计 ≤ 35%）。
 #[test]
-#[ignore = "QA-BUG-005：≥40 发/秒 burst + 秒级停火被误判为连续光束（等待修复 Agent）"]
 fn probe_high_freq_burst_with_pauses_must_not_be_beam() {
     let seed = load_sce_seed("Smoothbot Click CRIT.sce");
     let mut frames: Vec<WorldFrameSnapshot> = Vec::new();

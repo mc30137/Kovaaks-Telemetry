@@ -28,11 +28,12 @@
 
 | Bug ID | 级别 | 状态 | 一句话摘要 | 触发入口 |
 | :--- | :--- | :--- | :--- | :--- |
-| QA-BUG-001 | P1 | CONFIRMED | 创意工坊 `.sce` 在生产查找入口下永远命中不到（steamapps 层级推导错位），186 个场景回放几何静默降级 | `src/collector/sce_map_loader.rs::find_sce_file` |
-| QA-BUG-002 | P2 | CONFIRMED | 非 UTF-8（带 8 字节二进制头）的 `.sce` 被 `read_to_string` 静默丢弃几何 | `src/collector/sce_map_loader.rs::load_scenario_map_boxes` |
-| QA-BUG-003 | P2 | CONFIRMED | 新版 JSON 格式 `[Map Data]` 未被解析器支持，112/215 真实场景静默产出空几何 | `src/collector/sce_map_loader.rs::parse_sce_map_boxes` |
-| QA-BUG-004 | P1 | CONFIRMED | 未匹配官方成绩时，`>16` 靶槽位更替被 `detect_kills` 当作击杀，零开火局产生 304 个伪击杀与伪 TTK | `src/analytics/switching_analyzer.rs::detect_kills` |
-| QA-BUG-005 | P1 | CONFIRMED | `detect_beam_tracking_session` 签名一/二无连续性守卫，≥40 发/秒 burst + 秒级停火被误判为连续光束，逐发数据被清空 | `src/exporter/ai_coach_schema.rs::detect_beam_tracking_session` |
+| QA-BUG-001 | P1 | FIXED | 创意工坊 `.sce` 在生产查找入口下永远命中不到（steamapps 层级推导错位），186 个场景回放几何静默降级 | `src/collector/sce_map_loader.rs::find_sce_file` |
+| QA-BUG-002 | P2 | FIXED | 非 UTF-8（带 8 字节二进制头）的 `.sce` 被 `read_to_string` 静默丢弃几何 | `src/collector/sce_map_loader.rs::load_scenario_map_boxes` |
+| QA-BUG-003 | P2 | FIXED | 新版 JSON 格式 `[Map Data]` 未被解析器支持，112/215 真实场景静默产出空几何（改为显式 `UnsupportedFormat` 诊断） | `src/collector/sce_map_loader.rs::parse_sce_map_boxes` |
+| QA-BUG-004 | P1 | FIXED | 未匹配官方成绩时，`>16` 靶槽位更替被 `detect_kills` 当作击杀，零开火局产生 304 个伪击杀与伪 TTK | `src/analytics/switching_analyzer.rs::detect_kills` |
+| QA-BUG-005 | P1 | FIXED | `detect_beam_tracking_session` 签名一/二无连续性守卫，≥40 发/秒 burst + 秒级停火被误判为连续光束，逐发数据被清空 | `src/exporter/ai_coach_schema.rs::detect_beam_tracking_session` |
+| QA-BUG-006 | P1 | FIXED | `.sce` 顶点单位未乘头部 `MapScale`，回放 3D 靶室几何整体错位 N 倍（本轮修复中交叉验证发现） | `src/collector/sce_map_loader.rs::parse_sce_map_boxes` |
 
 ---
 
@@ -41,14 +42,14 @@
 ### QA-BUG-001 —— 创意工坊 `.sce` 在生产查找入口下永远命中不到
 
 - **严重级别**：P1
-- **状态**：CONFIRMED
+- **状态**：FIXED
 - **触发入口**：`src/collector/sce_map_loader.rs::find_sce_file` ← `load_scenario_map_boxes` ← `src/gui/app.rs:1473` / `src/gui/app.rs:1522`（回放 3D 靶室背景几何）。数据来源：本机 `D:\STEAM\steamapps\workshop\content\824270\<item_id>\*.sce`（186 个）。
 - **根因（只读分析，未改代码）**：`detect_kovaaks_game_dir()`（`perf_watcher.rs::check_fps_aim_trainer_dir`）返回的是**内层数据根** `...\steamapps\common\FPSAimTrainer\FPSAimTrainer`；而 `find_sce_file` 用 `game_dir.parent().and_then(|p| p.parent())` 推导 `steamapps`，得到 `...\steamapps\common`，于是创意工坊搜索根被错算为 `...\steamapps\common\workshop\content\824270`（不存在）。
 - **复现测试命令**：
 
   ```powershell
   $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-  cargo test --test sce_bulk_parse_test sce_workshop_scenarios_must_be_reachable_by_production_lookup -- --ignored --nocapture
+  cargo test --test sce_bulk_parse_test sce_workshop_scenarios_must_be_reachable_by_production_lookup -- --nocapture
   ```
 
 - **真实报错日志**（原样；完整输出见 `qa/logs/known_bug_probes_sce.txt`）：
@@ -74,18 +75,22 @@
 - **影响面**：本机 215 个 `.sce` 中 186 个来自创意工坊（86.5%），即绝大多数对局的回放 3D 靶室背景当前都是自适应兜底。
 - **关联模式**：BUG-PATTERN-06（解析失败静默跳过）
 - **首次发现**：2026-12-09（QA 基建第 3 项 · `.sce` 批量扫雷）
-- **修复说明**：（待修复 Agent）
+- **修复说明**：
+  - **根因**：`find_sce_file` 用固定的 `game_dir.parent().parent()` 推导 `steamapps`，而 `detect_kovaaks_game_dir()` 返回的是内层数据根，层级少算一层，创意工坊根被错算到不存在的 `...\steamapps\common\workshop\content\824270`。
+  - **修改文件**：`src/collector/sce_map_loader.rs`（新增 `find_workshop_root()`：对 `game_dir.ancestors()` 最多回溯 8 层，按「目录真实存在」判定 `<steamapps>/workshop/content/824270`；兼容内层根 / 外层根 / `KOVAAKS_GAME_DIR` 自定义路径）。
+  - **回归测试**：`tests/sce_bulk_parse_test.rs::sce_workshop_scenarios_must_be_reachable_by_production_lookup`（已移除 `#[ignore]`，常驻执行）；单元测试 `src/collector/sce_map_loader.rs::tests::test_find_workshop_root_walks_up_to_steamapps`。
+  - **修复后实测**：本机 186 个工坊 `.sce` 全部可被生产查找入口命中（`[SCE] production_local_checked=21`；`sce_workshop_scenarios_must_be_reachable_by_production_lookup ... ok`）。
 
 ### QA-BUG-002 —— 非 UTF-8 `.sce`（带 8 字节二进制头）被静默丢弃几何
 
 - **严重级别**：P2
-- **状态**：CONFIRMED
+- **状态**：FIXED
 - **触发入口**：`src/collector/sce_map_loader.rs::load_scenario_map_boxes`（`std::fs::read_to_string(path).ok()` → `unwrap_or_default()`）。数据来源：本机 3 个带二进制头的工坊 `.sce`：`uv VBR Micro 2ts.sce`、`1w2ts Pasu Perfected Goated.sce`、`eth 1w4tes Micro.sce`（头部 `e6 ac 5b f5 01 00 00 00` + 长度，其后为正常文本）。
 - **复现测试命令**：
 
   ```powershell
   $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-  cargo test --test sce_bulk_parse_test sce_non_utf8_scenario_must_not_silently_lose_geometry -- --ignored --nocapture
+  cargo test --test sce_bulk_parse_test sce_non_utf8_scenario_must_not_silently_lose_geometry -- --nocapture
   ```
 
 - **真实报错日志**（原样）：
@@ -100,18 +105,22 @@
 - **预期行为**：对非 UTF-8 编码的真实场景文件，解析器应按字节 / lossy 方式读取并产出几何；若确实无法解析，也必须显式标记「几何不可用」，**不得**静默返回空 `Vec`。
 - **关联模式**：BUG-PATTERN-06（解析失败静默跳过）
 - **首次发现**：2026-12-09（QA 基建第 3 项）
-- **修复说明**：（待修复 Agent）
+- **修复说明**：
+  - **根因**：`load_scenario_map_boxes` 用 `std::fs::read_to_string(path).ok()` 读文件，非 UTF-8 直接 `Err`，被 `.ok()` 吞掉后 `unwrap_or_default()` 返回空 `Vec`，与「解析成功但无几何」完全无法区分。
+  - **修改文件**：`src/collector/sce_map_loader.rs`（新增 `read_sce_text()`：`std::fs::read` + `String::from_utf8_lossy`）。
+  - **回归测试**：`tests/sce_bulk_parse_test.rs::sce_non_utf8_scenario_must_not_silently_lose_geometry`（已移除 `#[ignore]`）；单元测试 `src/collector/sce_map_loader.rs::tests::test_read_sce_text_tolerates_binary_header`（使用真实工坊文件的 12 字节二进制头结构）。
+  - **修复后实测**：`uv VBR Micro 2ts` 生产路径与 lossy 参考解析一致，不再丢失几何。
 
 ### QA-BUG-003 —— 新版 JSON 格式 `[Map Data]` 未被解析器支持，112/215 真实场景静默产出空几何
 
 - **严重级别**：P2
-- **状态**：CONFIRMED
+- **状态**：FIXED（按「显式诊断信号」路径收敛；新版 JSON 几何仍待引擎侧语义确认）
 - **触发入口**：`src/collector/sce_map_loader.rs::parse_sce_map_boxes`（只识别旧版 `brush` / `vertices` / `faces` 文本结构）。数据来源：本机 104 个工坊 `.sce` 的 `[Map Data]` 为 JSON（顶层键 `materialSets` / `objects` / `version`，`objects[].location|rotation|scale|mesh|type`，**无 `vertices` 行**）。
 - **复现测试命令**：
 
   ```powershell
   $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-  cargo test --test sce_bulk_parse_test sce_all_map_data_files_must_yield_geometry -- --ignored --nocapture
+  cargo test --test sce_bulk_parse_test sce_all_map_data_files_must_not_silently_degrade -- --nocapture
   ```
 
 - **真实报错日志**（原样）：
@@ -128,22 +137,28 @@
   ```
 
 - **预期行为**：含 `[Map Data]` 段的真实场景必须产出几何（或显式给出「该格式不支持 / 几何降级」的诊断信号），**不得**静默返回空 `Vec` 让回放背景无声退化为自适应靶室。
-- **备注**：112 = 104（JSON 格式）+ 8（`[Map Data]` 内无可用 `vertices`，如 `1w2ts Pasu Perfected Goated.sce` / `eth 1w4tes Micro.sce`）。
+- **备注（修复后复核）**：112 个文件**全部**是新版 JSON `[Map Data]`（`map_data_is_json` 实测 `json_files=112`）；队列原备注中的「8 个 `[Map Data]` 内无可用 `vertices`」经复核同样是 JSON 格式文件（`1w2ts Pasu Perfected Goated.sce` / `eth 1w4tes Micro.sce`）。旧版 legacy 文件 103 个，修复后全部 `Parsed`。
 - **关联模式**：BUG-PATTERN-06（解析失败静默跳过）
 - **首次发现**：2026-12-09（QA 基建第 3 项）
-- **修复说明**：（待修复 Agent）
+- **修复说明**：
+  - **根因**：`parse_sce_map_boxes` 只识别旧版 `brush` / `vertices` / `faces` 文本结构；JSON 段被静默跳过并返回空 `Vec`，调用方与「解析成功但无几何」「找不到文件」完全无法区分。
+  - **处置口径（走队列预期行为中「显式给出格式不支持 / 几何降级诊断信号」分支）**：新增 `ScenarioMapStatus { Parsed, UnsupportedFormat, Empty, NotFound }` 与 `probe_scenario_map_status()`（与 `load_scenario_map_boxes` 同路径），JSON `[Map Data]` 显式报告 `UnsupportedFormat`，**不再静默降级**。
+  - **为什么不直接产出 JSON 几何**：`objects[].rotation` 三分量语义（绕 Z 的 yaw 还是绕 X 的 roll）与各 `mesh` 基尺寸缺乏引擎侧规范；用 5 种旋转约定对真实遥测做「靶标 / 相机嵌入实体 brush」判别结果相近（1–2 个），不具判别力；双格式同名地图 `boxer1spnobounds`（`.map` 10 brush vs `.json` 10 brush、尺寸集合完全对应）**位置集合 0 匹配**，说明两者是不同修订版，无法反推。强行产出几何会得到比自适应兜底更误导的错误房间几何，故保留为待人工 / 引擎侧确认的后续项。
+  - **修改文件**：`src/collector/sce_map_loader.rs`（新增 `classify_map_data()` / `MapDataFormat` / `ScenarioMapStatus` / `probe_scenario_map_status()`）；`tests/sce_bulk_parse_test.rs`。
+  - **回归测试**：`tests/sce_bulk_parse_test.rs::sce_all_map_data_files_must_not_silently_degrade`（原 `sce_all_map_data_files_must_yield_geometry` 改写为「不得静默降级」状态不变量：每个含 `[Map Data]` 的真实场景必须 `Parsed` 或 `UnsupportedFormat`，且存在 JSON 时必须至少报告一次 `UnsupportedFormat`）；单元测试 `src/collector/sce_map_loader.rs::tests::test_classify_map_data_detects_json_and_legacy`。
+  - **修复后实测**：`[SCE] no_silent_degrade: parsed=103 unsupported=112 json_files=112`。
 
 ### QA-BUG-004 —— 未匹配官方成绩时，>16 靶槽位更替被误判为击杀（零开火局 304 个伪击杀 + 伪 TTK）
 
 - **严重级别**：P1
-- **状态**：CONFIRMED
+- **状态**：FIXED
 - **触发入口**：`src/analytics/switching_analyzer.rs::detect_kills` ← `src/exporter/ai_coach_schema.rs::analyze_session`（`perf_file_matched == false && official_shots_fired == 0` 时回退启发式击杀数）。合成语料：`tests/seed_mutation_stress_test.rs::stress_d_slot_churn_beyond_16_targets_must_not_fake_kills`（16 槽位、每 500 ms 整体换一批 Actor、**全程 0 开火 / 0 命中 / 从未按开火键**、10 秒）。
 - **根因（只读分析，未改代码）**：`MAX_TRACKED_BOTS = 16`，采样层每帧只保留前 16 个槽位；密集场景中 Actor 在槽位间更替，`detect_kills` 在下一帧找不到 `prev_bot` 时走「目标消失 = 击杀」分支，**不校验该消失是否由玩家射击造成**（射击数 / 命中数全程为 0）。
 - **复现测试命令**：
 
   ```powershell
   $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-  cargo test --test seed_mutation_stress_test stress_d_slot_churn_beyond_16_targets_must_not_fake_kills -- --ignored --nocapture
+  cargo test --test seed_mutation_stress_test stress_d_slot_churn_beyond_16_targets_must_not_fake_kills -- --nocapture
   ```
 
 - **真实报错日志**（原样；完整输出见 `qa/logs/known_bug_probes_stress.txt`）：
@@ -165,18 +180,23 @@
 - **影响面**：任何 `.perf` 未匹配的对局（匹配失败 / 离线回填 / 旧存档）在密集多靶场景下会凭空产生数百击杀，直接污染六维评分、AI Coach 导出与 TTK / 转火分析。
 - **关联模式**：BUG-PATTERN-14（启发式回退缺少因果前置条件）
 - **首次发现**：2026-12-09（QA 基建第 4 项 · 离线对局压测机）
-- **修复说明**：（待修复 Agent）
+- **修复说明**：
+  - **根因**：`detect_kills` 把「下一帧找不到 `prev_bot`」直接判为击杀（`None => (true, !has_capture_gap)`），**完全不校验该消失是否由玩家射击造成**；`analyze_session` 在未匹配官方成绩时又回退到 `kills.len()`，于是槽位换批 / 回合重置 / 场景切换都能凭空产生击杀。
+  - **修改文件**：`src/analytics/switching_analyzer.rs`（新增 `KILL_EVIDENCE_WINDOW_MS = 250.0`、`collect_shot_evidence_times()`、`has_shot_evidence()`；击杀必须满足「判定帧前 250 ms（跨采集缺口时向前扩展到上一帧）内存在开火 / 命中 / 伤害计数正增量或左键按下」，否则不产生击杀事件）。
+  - **连带口径**：`src/replay_recorder.rs` 复用 `detect_kills`，回放击杀标记口径同步收紧；既有单测 `detect_kills_ignores_respawn_jump_across_capture_gap_and_records_final_kill_once` 的夹具补上开火计数增量（**断言未弱化**）。
+  - **回归测试**：`tests/seed_mutation_stress_test.rs::stress_d_slot_churn_beyond_16_targets_must_not_fake_kills`（已移除 `#[ignore]`）；新增单元测试 `src/analytics/switching_analyzer.rs::tests::{detect_kills_requires_shot_evidence, detect_kills_accepts_kill_backed_by_shot_evidence, detect_kills_accepts_kill_backed_by_counter_delta}`。
+  - **修复后实测**：`[QA-BUG-004 证据] 零开火 10s、16 槽位每 500ms 换一批 Actor → kills_total=0 avg_ttk_ms=0 accuracy_pct=0 shot_events=0 perf_matched=false`；真实光束 / 点击对局与 `test_zero_official_kills_suppresses_heuristic_false_kills` 对照组仍按预期产出击杀。
 
 ### QA-BUG-005 —— 高频 burst + 秒级停火被误判为连续光束，逐发数据被不可恢复清空
 
 - **严重级别**：P1
-- **状态**：CONFIRMED
+- **状态**：FIXED
 - **触发入口**：`src/exporter/ai_coach_schema.rs::detect_beam_tracking_session`（签名一「中位间隔 ≤ 25 ms」与签名二「中位 ≤ 45 ms + 批量写入」**均无连续性守卫**，命中即刻 `return true`）→ `analyze_session` 走光束口径（`shot_events` 置空、`flick_kinetics` / `reaction_time_funnel_ms` / `directional_anisotropy_8way` / `click_disturbance` 归零）。合成语料：`tests/seed_mutation_stress_test.rs::probe_high_freq_burst_with_pauses_must_not_be_beam`（6 段 × 20 发 20 ms burst，段间 3 秒停火）。
 - **复现测试命令**：
 
   ```powershell
   $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-  cargo test --test seed_mutation_stress_test probe_high_freq_burst_with_pauses_must_not_be_beam -- --ignored --nocapture
+  cargo test --test seed_mutation_stress_test probe_high_freq_burst_with_pauses_must_not_be_beam -- --nocapture
   ```
 
 - **真实报错日志**（原样；完整输出见 `qa/logs/known_bug_probes_stress.txt`）：
@@ -196,7 +216,36 @@
 - **影响面**：快速点射 / 高 CPS 连点 / 带换弹停顿的连发场景会被误判为光束，Shot Timeline、反应漏斗、8 方向各向异性、点击牵拉四类分析整页失效且无任何提示。
 - **关联模式**：BUG-PATTERN-15（不可逆降级判据缺少保守性守卫）
 - **首次发现**：2026-12-09（QA 基建第 4 项 · 离线对局压测机）
-- **修复说明**：（待修复 Agent）
+- **修复说明**：
+  - **根因**：签名一（中位 ≤ 25 ms）与签名二（中位 ≤ 45 ms + 批量写入）命中即 `return true`，没有任何连续性守卫；离散点射只要拿到极小中位间隔就能整片清空逐发数据。
+  - **修改文件**：`src/exporter/ai_coach_schema.rs`（抽出 `passes_beam_continuity_guard()`：覆盖率 ≥ 50% 且停火断档累计 ≤ 35%，断档阈值 `max(中位 × 8, 250 ms)`；三条签名统一叠加该守卫，签名三不再单独内联实现）。
+  - **回归测试**：`tests/seed_mutation_stress_test.rs::probe_high_freq_burst_with_pauses_must_not_be_beam`（已移除 `#[ignore]`）与互为约束的 `guard_continuous_high_freq_beam_must_still_be_beam` 守卫、`tests/redteam_attack_test.rs`、`tests/redteam_mechanism_switch_test.rs`（8 用例）、`tests/redteam_timescale_test.rs` 全部保持通过。
+  - **修复后实测**：`[QA-BUG-005 证据] 6 段×20 发 20ms burst + 段间 3s 停火 → is_beam_tracking_session=false shot_events=120 kills_total=5 accuracy_pct=100 avg_ttk_ms=3400`（逐发数据完整保留）；真实慢放光束会话 `real_slowmo_beam_timeline_must_still_be_detected_as_beam` 仍判为光束。
+
+### QA-BUG-006 —— `.sce` 顶点单位未乘头部 `MapScale`，回放 3D 靶室几何整体错位 N 倍
+
+- **严重级别**：P1
+- **状态**：FIXED（本轮修复中交叉验证发现，超出原队列 5 条范围；同函数内一并修复）
+- **触发入口**：`src/collector/sce_map_loader.rs::parse_sce_map_boxes`（顶点直接当作世界 cm 使用，未读取头部 `MapScale=`）。数据来源：本机 215 个 `.sce`（`MapScale` 实测值域 `0.99–10.0`，fixtures 为 `6.0 / 3.8125 / 4.0 / 10.0`）。
+- **发现方式（真实遥测交叉验证）**：
+  - `.sce` 内嵌 `[Map Data]` 的 brush 顶点与游戏 `FPSAimTrainer\maps\*.map` **逐字节几何一致**（`1wall 6targets small`：26 brush 全等），说明顶点是**地图单位**而非世界 cm；
+  - 用真实回放侧车（`cam_origin_cm` / `cam_keys` / `target_catalog[].anchor_pos_cm` 均为世界 cm）验证：`1wall 6targets small`（`MapScale=4.0`）不缩放时 **0/98** 个遥测点落在房间 AABB 内，×`MapScale` 后 **98/98**；`Air Pure Easier No UFO`(6.0) 0/13→9/13；`PGTI Voltaic Easy 80%`(4.0) 0/2→1/2；`Air CELESTIAL No UFO Medium`(6.0) 1/3→3/3；`Tile Frenzy`(1.0) 19/20 不变（无回归）。
+- **复现测试命令**：
+
+  ```powershell
+  $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+  cargo test --test sce_bulk_parse_test sce_fixtures_must_apply_map_scale -- --nocapture
+  ```
+
+- **预期行为**：解析出的包围盒必须与遥测世界坐标同单位（世界 cm）；任何真实对局的相机 / 靶标坐标都应落在房间包围盒内。
+- **影响面**：回放 3D 靶室背景整体错位 N 倍（`MapScale=4.0` 时房间小 4 倍、相机与靶标全部悬在房间外），直接影响回放页空间判读。
+- **关联模式**：BUG-PATTERN-06（解析失败静默跳过）/ 单位口径缺失
+- **首次发现**：2026-12-10（修复 QA-BUG-001/002 时的真实遥测交叉验证）
+- **修复说明**：
+  - **根因**：`parse_sce_map_boxes` 从未读取 `.sce` 头部 `MapScale=`，把地图单位顶点直接当作世界 cm。
+  - **修改文件**：`src/collector/sce_map_loader.rs`（新增 `parse_map_scale()`：只扫 `[Map Data]` 之前的头部，非法 / 非有限 / 越界 `[0.05, 100.0]` 一律回退 `1.0`；`parse_vec3(line, scale)` 在坐标过滤前完成换算）。
+  - **回归测试**：`tests/sce_bulk_parse_test.rs::sce_fixtures_must_apply_map_scale`（测试侧独立实现 `raw_brush_aabbs()` 抽取未过滤的原始 brush AABB，断言每个生产包围盒都能由原始顶点 × `MapScale` 得到，容差 `scale × 0.5 + 1 cm`）；单元测试 `src/collector/sce_map_loader.rs::tests::{test_parse_applies_map_scale_to_vertices, test_parse_ignores_invalid_map_scale}`。
+  - **非空性复核**：对 103 个 live 旧格式文件 + 7 个 fixtures 应用 `MapScale` 并按世界 cm 过滤后，**无一文件变为空几何**，既有非空探针仍成立。
 
 ---
 
@@ -219,6 +268,8 @@
 3. 修复 Agent 修完后：**移除 `#[ignore]`**，把本文件状态改为 `FIXED`，门禁必须重新全绿。
 
 > 红线：禁止用「改断言迁就实现」的方式让探针变绿；禁止把 `#[ignore]` 当作长期豁免（超过一个发布周期未修复需升级为 P0 并在 `NOW.md` 挂待办）。
+
+**当前状态（2026-12-10）**：QA-BUG-001 ~ QA-BUG-006 全部 `FIXED`，对应的 5 条探针已移除 `#[ignore]` 并转为**常驻回归守卫**（`cargo test` 默认执行），仓库内**不再存在**任何 `#[ignore = "QA-BUG-xxx"]` 探针；门禁第 7 步的 `known_bug_probes.still_failing` 应为空。
 
 ---
 

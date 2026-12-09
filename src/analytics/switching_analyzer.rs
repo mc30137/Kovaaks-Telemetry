@@ -16,12 +16,57 @@ pub struct KillEvent {
     pub confirmed: bool,
 }
 
-/// 从帧序列中检测目标击杀事件（目标消失、血量归零或同 actor_id 瞬移重生）并估算 TTK
+/// 击杀因果守卫窗口（ms）：击杀判定帧之前这段时间内必须存在射击证据。
+///
+/// 「目标消失 / 血量归零」本身不是击杀——零开火时的目标槽位换批、回合重置、场景切换
+/// 都会让 Bot 从快照里消失（QA-BUG-004：零开火 10s、每 500ms 换一批 Actor 可伪造 304 击杀）。
+/// 只有在窗口内观测到开火 / 命中 / 伤害计数增量或左键按下，才认定该消失由射击造成。
+const KILL_EVIDENCE_WINDOW_MS: f64 = 250.0;
+
+/// 预计算「射击证据」时间戳（升序）：武器计数器正增量（开火 / 命中 / 伤害）或左键按下。
+///
+/// 计数器回绕 / 换武器导致读数下降时不算证据（负增量不参与），避免把重置当成射击。
+fn collect_shot_evidence_times(frames: &[WorldFrameSnapshot]) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    for k in 1..frames.len() {
+        let prev = &frames[k - 1];
+        let curr = &frames[k];
+        let counter_delta = curr.shots_fired_total > prev.shots_fired_total
+            || curr.shots_hit_total > prev.shots_hit_total
+            || curr.damage_total > prev.damage_total;
+        if counter_delta || curr.lmb_pressed {
+            let t = curr.timestamp_ms;
+            if t.is_finite() {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+/// 判定 `[start_ms, end_ms]` 窗口内是否存在射击证据（`evidence` 需按时间升序）。
+fn has_shot_evidence(evidence: &[f64], start_ms: f64, end_ms: f64) -> bool {
+    // 时间轴损坏（非有限时间戳）时退化为「整局至少存在一次射击证据」
+    let (start, end) = if start_ms.is_finite() && end_ms.is_finite() {
+        (start_ms, end_ms)
+    } else {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    };
+    let idx = evidence.partition_point(|t| *t < start);
+    evidence.get(idx).is_some_and(|t| *t <= end)
+}
+
+/// 从帧序列中检测目标击杀事件（目标消失、血量归零或同 actor_id 瞬移重生）并估算 TTK。
+///
+/// **因果前置条件**：击杀必须由射击造成——判定帧前 [`KILL_EVIDENCE_WINDOW_MS`]（含跨采集缺口时
+/// 向前扩展到上一帧）内必须存在开火 / 命中 / 伤害计数增量或左键按下证据；
+/// 否则目标消失只会记为「无射击证据」，不产生击杀事件。
 pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Vec<KillEvent> {
     if frames.len() < 2 {
         return Vec::new();
     }
 
+    let evidence = collect_shot_evidence_times(frames);
     let mut kills = Vec::new();
     let mut last_kill_t_ms: Option<f64> = None;
 
@@ -54,6 +99,11 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
             };
 
             if killed {
+                // 因果守卫：窗口起点取上一帧时间戳，覆盖跨采集缺口时缺失的那段时间
+                let window_start = frames[k - 1].timestamp_ms - KILL_EVIDENCE_WINDOW_MS;
+                if !has_shot_evidence(&evidence, window_start, frames[k].timestamp_ms) {
+                    continue;
+                }
                 let t_kill = frames[k].timestamp_ms;
                 // 计算 TTK：优先用距上一次击杀的时间差，首杀用首枪或对局起始到击杀的时间
                 let ttk_ms = if let Some(prev_t) = last_kill_t_ms {
@@ -228,7 +278,7 @@ mod tests {
 
     #[test]
     fn detect_kills_ignores_respawn_jump_across_capture_gap_and_records_final_kill_once() {
-        let frames = vec![
+        let mut frames = vec![
             bot_frame(0.0, 0.0, 1, false),
             // 跨 80ms 缺口且发生 >50cm 位移，不得误判为一次击杀
             bot_frame(80.0, 200.0, 1, false),
@@ -237,9 +287,54 @@ mod tests {
             bot_frame(84.0, 200.0, 0, false),
             bot_frame(86.0, 200.0, 0, false),
         ];
+        // 末杀由一次开火造成：给判定帧补上开火计数增量（因果守卫的前置条件）
+        frames[3].shots_fired_total = 1;
         let kills = detect_kills(&frames, &[]);
         assert_eq!(kills.len(), 1);
         assert_eq!(kills[0].frame_idx, 3);
         assert!(kills[0].confirmed);
+    }
+
+    /// QA-BUG-004 回归：零射击证据时目标消失不得记为击杀。
+    #[test]
+    fn detect_kills_requires_shot_evidence() {
+        let frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(2.0, 0.0, 1, false),
+            bot_frame(4.0, 0.0, 0, false),
+            bot_frame(6.0, 0.0, 0, false),
+        ];
+        assert!(
+            detect_kills(&frames, &[]).is_empty(),
+            "零开火 / 零命中 / 零伤害且左键未按下时，目标消失不得产生击杀"
+        );
+    }
+
+    /// QA-BUG-004 回归：左键按下可作为击杀因果证据，真实对局不应被误杀。
+    #[test]
+    fn detect_kills_accepts_kill_backed_by_shot_evidence() {
+        let mut frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(2.0, 0.0, 1, false),
+            bot_frame(4.0, 0.0, 0, false),
+        ];
+        frames[2].lmb_pressed = true;
+        let kills = detect_kills(&frames, &[]);
+        assert_eq!(kills.len(), 1, "左键按下的击杀必须保留");
+        assert_eq!(kills[0].frame_idx, 2);
+    }
+
+    /// QA-BUG-004 回归：开火计数增量可作为击杀因果证据。
+    #[test]
+    fn detect_kills_accepts_kill_backed_by_counter_delta() {
+        let mut frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(2.0, 0.0, 1, false),
+            bot_frame(4.0, 0.0, 0, false),
+        ];
+        frames[2].shots_hit_total = 3;
+        let kills = detect_kills(&frames, &[]);
+        assert_eq!(kills.len(), 1, "命中计数增量的击杀必须保留");
+        assert_eq!(kills[0].frame_idx, 2);
     }
 }
