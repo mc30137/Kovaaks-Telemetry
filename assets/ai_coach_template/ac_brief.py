@@ -2439,6 +2439,9 @@ def cmd_exported_brief(
     print(("\n\n" + "=" * 72 + "\n\n").join(briefs))
     if not no_mark and done_keys:
         mark_coach_state_analyzed(done_keys)
+        # 同步推进 .state.json 复盘水位线：GUI 导出流此前只写 coach_state.json，
+        # 导致 --status / --new 长期停在最后一次统一简报，把早已复盘过的对局误报为「未分析」。
+        mark_analyzed_state(run_ts=max(ts for ts, _k, _fp, _d in candidates))
         print(f"\n[状态已回写] 已将 {len(done_keys)} 局标记为「已分析」: {COACH_STATE_FILE}")
     return 0
 

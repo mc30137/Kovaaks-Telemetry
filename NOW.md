@@ -1,5 +1,24 @@
 # 当前开发状态与换窗交接单
 
+## v1.3.7 GitHub 发布完成（2026-12-09）
+
+- 远端 `origin/main` 与标签 `v1.3.7` 均指向纯净树发布提交 `fc62dfa`（`feat(release): v1.3.7 帧完整性对账与聚合评级修复、AI 教练账本同步`），父提交为 v1.3.6 发布提交 `60936b2`；纯净树 91 文件，本次仅 9 个变更文件（`Cargo.toml` / `Cargo.lock` / `ac_brief.py` / `ai_coach_schema.rs` / `projection_3d.rs` / `main.rs` / `app.rs` / `review_charts.rs` / `coach_export.rs`）。
+- Release：<https://github.com/mc30137/Kovaaks-Telemetry/releases/tag/v1.3.7>；附件 `kovaaks-telemetry-windows-x64.zip`（14,735,235 bytes，SHA-256 `78C1DE719B269613B82948CDAEC43F7A54247570CD27B3469349722A3A1AF83D`）与 `kovaaks-telemetry.exe`（20,118,249 bytes，SHA-256 `9B0E2BB3B7D60DE0EE37F10966DAD2341F8DA590C8C16E3379B7A1F949286E80`），远端附件大小与 digest 已核验一致。
+- 门禁：`cargo test` **302 passed; 0 failed; 1 ignored**（256 lib 单元 + 22 main + 4 perf_reconcile + 14 stash_pairing + 6 synthetic_replay；忽略项为手工截图生成用例）；`cargo build --release` 双 bin 零警告；`ac_brief.py` 模板与工作区副本哈希一致且 `py_compile` 通过。
+- 本地与远端 `main` 历史独立，发布沿用纯净树流程，不直接推送本地 `main`。下次发布以 `fc62dfa` 为父提交追加新的纯净树提交。
+
+## 2026-12-08 AI 教练账本对账与复盘水位线修复（已随 v1.3.7 发布归档）
+
+- 现象：GUI 显示全部对局「已分析」，但 Agent 报 36 局未分析、`exported_sessions/` 缺 94 个副本、无回放侧车。
+- 根因：① `exported` 账本与磁盘长期脱钩——存储页「清空导出与简报」只删文件、保留 `state/`，而 `load_coach_state` 只做「磁盘补进账本」从不反向剔除；② `ac_brief.py --exported` 只写 `state/coach_state.json`，从不推进 `.state.json` 的 `last_analyzed_ts`，`--status` / `--new` 水位线停在 2026-11-29 18:05。
+- 改动（3 个文件，零新增依赖、零 schema 变更）：
+  - `src/gui/coach_export.rs`：`scan_exported_files_into_state` 改为返回磁盘副本索引；`load_coach_state` 末尾按索引 `retain` 剔除副本缺失的 `exported` 条目（`analyzed` 不参与对账）；新增 `exported_record_on_disk` 与回归测试 `test_load_coach_state_drops_exported_without_file_but_keeps_analyzed`，并给两条既有测试补上导出副本落盘。
+  - `assets/ai_coach_template/ac_brief.py` + `output/ai coach/ac_brief.py`：`cmd_exported_brief` 回写已分析后同步 `mark_analyzed_state(run_ts=...)`。
+- 门禁：`cargo test` **292 passed / 0 failed / 1 ignored**；`py -m py_compile` 模板与工作区副本退出码均 `0`；`cargo check --release --bins` 无警告。未覆盖 `target/release` 可执行文件，需用户自行重启新版。
+- 数据侧一次性愈合（已备份、可回滚）：`output/ai coach/.state.json` 水位线推进至 2026-12-06 23:02；备份 `.state.json.bak-20261208`、`state/coach_state.json.bak-20261208`、`manifest.json.bak-20261208`。
+- 残留口径：#1986（12-06 23:02 Air CELESTIAL）仍被 `--status` 标为新局——官方 CSV 窗口起点比会话 `timestamp_utc` 晚 88 ms，属两套时间锚点差异，刻意不加容差以免掩盖真实新局；11-30 09:13 / 09:16 两局 RefleK's 轨迹局此前从未被分析，现被水位线覆盖，需要时用 `--run <seq_id>` 单独复盘。
+- 刻意未改：L2 不复制侧车的省 Token 策略、存储页清空按钮保留 `state/` 的语义、`--status` 文案；契约说明见 `AGENTS.md` 2.9。
+
 ## v1.3.6 发布完成（2026-12-06 深夜）
 
 - 本次为回放页布局专项修复，仅改 `src/gui/app.rs` 与 `src/gui/replay_panel.rs`，采集／解算／导出契约零改动，未增依赖：

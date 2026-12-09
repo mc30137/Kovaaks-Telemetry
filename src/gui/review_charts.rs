@@ -676,6 +676,69 @@ pub(super) fn fov_grid(
     });
 }
 
+pub(crate) fn describe_incomplete_frame_reason(
+    report: &AiCoachSessionReport,
+    lang: UiLang,
+) -> String {
+    let ic = &report.session_meta.integrity_check;
+    if (ic.perf_file_matched || ic.official_shots_fired > 0)
+        && (ic.telemetry_shots_fired != ic.official_shots_fired
+            || ic.telemetry_shots_hit != ic.official_shots_hit)
+    {
+        if ic.telemetry_shots_fired == 0 {
+            return if lang == UiLang::Zh {
+                format!(
+                    "原因：未采集到游戏内有效开火帧（请确认游戏已挂载、未中途启动且未被安全软件拦截），官方开火 {} / 命中 {}。",
+                    ic.official_shots_fired, ic.official_shots_hit
+                )
+            } else {
+                format!(
+                    "Reason: No valid in-game shot frames captured (ensure game was attached from start and not blocked), official {}/{} (fired/hit).",
+                    ic.official_shots_fired, ic.official_shots_hit
+                )
+            };
+        }
+        return if lang == UiLang::Zh {
+            format!(
+                "原因：遥测计数与官方不一致（遥测 {}/{} vs 官方 {}/{}，可能中途开启、开局漏帧或快速重开错位）。",
+                ic.telemetry_shots_fired,
+                ic.telemetry_shots_hit,
+                ic.official_shots_fired,
+                ic.official_shots_hit
+            )
+        } else {
+            format!(
+                "Reason: Telemetry shot/hit counts mismatch official stats ({}/{} vs {}/{}, likely mid-round attach or restart misalignment).",
+                ic.telemetry_shots_fired,
+                ic.telemetry_shots_hit,
+                ic.official_shots_fired,
+                ic.official_shots_hit
+            )
+        };
+    }
+    let excessive_opening = ic.opening_baseline_compensated_fired > 0
+        && ic.opening_baseline_compensated_fired > (ic.official_shots_fired / 7).max(350);
+    if excessive_opening && ic.incomplete_frame_data {
+        return if lang == UiLang::Zh {
+            format!(
+                "原因：开局盲窗补偿过大（+{} 发），疑似对局中途才接入采集。",
+                ic.opening_baseline_compensated_fired
+            )
+        } else {
+            format!(
+                "Reason: Opening blind-window compensation too large (+{} shots), likely attached mid-round.",
+                ic.opening_baseline_compensated_fired
+            )
+        };
+    }
+    tr(
+        lang,
+        "原因：帧流存在未对齐暂停、采样断档（>2.5s）或有效时长与官方偏差过大。",
+        "Reason: Unaligned pause, capture gap (>2.5s), or session duration mismatch against official record.",
+    )
+    .to_string()
+}
+
 /// 热力图页右栏主卡：客观核心图解 + 5×3 屏幕视野热力图（头部 Hero 横幅已承担总评与头号结论）。
 pub(super) fn render_core_conclusions_card(
     ui: &mut egui::Ui,
@@ -714,16 +777,24 @@ pub(super) fn render_core_conclusions_card(
         });
 
         if ctx_state.insights.is_none() {
+            let reason = describe_incomplete_frame_reason(report, lang);
             show_tinted_notice(ui, palette::AMBER, |ui| {
-                ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "本局帧数据不完整，暂不生成综合评级；以下客观统计仍可参考。",
-                        "Incomplete frame telemetry for grading; objective stats below still apply.",
-                    ))
-                    .size(12.0)
-                    .color(palette::TEXT_PRIMARY),
-                );
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "本局帧数据不完整，暂不生成综合评级；以下客观统计仍可参考。",
+                            "Incomplete frame telemetry for grading; objective stats below still apply.",
+                        ))
+                        .size(12.0)
+                        .color(palette::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(reason)
+                            .size(11.0)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                });
             });
         }
 
@@ -1366,5 +1437,51 @@ mod tests {
             );
             assert!(!out.shapes.is_empty());
         }
+    }
+
+    #[test]
+    fn describe_incomplete_frame_reason_covers_all_causes() {
+        // 1) 未采集到有效开火帧（0 发）
+        let mut r_zero = AiCoachSessionReport::default();
+        r_zero.session_meta.integrity_check.perf_file_matched = true;
+        r_zero.session_meta.integrity_check.official_shots_fired = 120;
+        r_zero.session_meta.integrity_check.official_shots_hit = 88;
+        let zh_zero = describe_incomplete_frame_reason(&r_zero, UiLang::Zh);
+        let en_zero = describe_incomplete_frame_reason(&r_zero, UiLang::En);
+        assert!(zh_zero.contains("未采集到游戏内有效开火帧"));
+        assert!(en_zero.contains("No valid in-game shot frames"));
+
+        // 2) 遥测与官方计数不一致
+        let mut r_mismatch = AiCoachSessionReport::default();
+        r_mismatch.session_meta.integrity_check.perf_file_matched = true;
+        r_mismatch.session_meta.integrity_check.official_shots_fired = 100;
+        r_mismatch.session_meta.integrity_check.official_shots_hit = 90;
+        r_mismatch.session_meta.integrity_check.telemetry_shots_fired = 98;
+        r_mismatch.session_meta.integrity_check.telemetry_shots_hit = 89;
+        let zh_mis = describe_incomplete_frame_reason(&r_mismatch, UiLang::Zh);
+        let en_mis = describe_incomplete_frame_reason(&r_mismatch, UiLang::En);
+        assert!(zh_mis.contains("98/89") && zh_mis.contains("100/90"));
+        assert!(en_mis.contains("98/89") && en_mis.contains("100/90"));
+
+        // 3) 计数一致但因暂停/断档/时长偏差标记 incomplete_frame_data
+        let mut r_gap = AiCoachSessionReport::default();
+        r_gap.session_meta.integrity_check.perf_file_matched = true;
+        r_gap.session_meta.integrity_check.official_shots_fired = 100;
+        r_gap.session_meta.integrity_check.official_shots_hit = 90;
+        r_gap.session_meta.integrity_check.telemetry_shots_fired = 100;
+        r_gap.session_meta.integrity_check.telemetry_shots_hit = 90;
+        r_gap.session_meta.integrity_check.incomplete_frame_data = true;
+        let zh_gap = describe_incomplete_frame_reason(&r_gap, UiLang::Zh);
+        let en_gap = describe_incomplete_frame_reason(&r_gap, UiLang::En);
+        assert!(zh_gap.contains("未对齐暂停"));
+        assert!(en_gap.contains("Unaligned pause"));
+
+        // 4) 仅小幅开局补偿（+5 发，未超阈值）但因断档标不完整时，不得误报「开局盲窗补偿过大」
+        let mut r_small_comp = r_gap;
+        r_small_comp.session_meta.integrity_check.official_shots_fired = 5000;
+        r_small_comp.session_meta.integrity_check.telemetry_shots_fired = 5000;
+        r_small_comp.session_meta.integrity_check.opening_baseline_compensated_fired = 5;
+        let zh_small = describe_incomplete_frame_reason(&r_small_comp, UiLang::Zh);
+        assert!(zh_small.contains("未对齐暂停"));
     }
 }

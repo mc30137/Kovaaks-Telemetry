@@ -202,7 +202,7 @@ cargo test
 
 ### 2.7 当前验收门禁
 
-- `cargo test`：**`167 passed; 0 failed`**（140 lib 单元 + 4 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 5 `synthetic_replay_test`，2026-11-30 合入 v1.2.2 双模 UI 后复跑）。
+- `cargo test`：**`292 passed; 0 failed; 1 ignored`**（249 lib 单元 + 19 main + 4 `perf_reconcile_test` + 14 `stash_pairing_test` + 6 `synthetic_replay_test`，2026-12-08 合入 AI 教练账本对账后复跑；忽略项为手工截图生成用例）。
 - `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector`：**零警告**。
 - `py -m py_compile ac_brief.py`（仓库模板 + `output/ai coach` 副本）退出码 `0`。
 - **无头渲染冒烟**：`egui::Context::default()` + `ctx.run(RawInput{screen_rect: Some(...)}, |ctx| render_xxx_page(...))`，再遍历 `FullOutput.shapes` 做几何断言；覆盖 3 种窗宽 × 中英 × 4 种范围 × 3 种指标、空历史 + 翻月 + 极端目标值、卡片定高守卫、日历配色对比度。**无头冒烟不能替代真实桌面人工复核**（Agent 仍禁止在沙盒桌面拉起真实 GUI，见 1.5）。
@@ -217,6 +217,14 @@ cargo test
 - **回合真实时长与帧窗裁剪**：当 `Stats.csv` 实测墙钟时长（`Challenge Start → 末次击杀`）> 5s 且与 `.perf` 偏差 > 5s 时，`duration_sec` 改写为实测时长，原预算存入 `scenario_budget_sec`；`trim_frames_to_actual_round` 自动裁除赛前菜单预览与空倒计时；`data.rs` 对旧存档（旧 Air Pure 胶囊半高与 61s 赛前预览、旧 Tile 侧车形状）执行加载期内存自愈（不改磁盘原文件）。
 - **Aimlabs 热力图稳健归一化**：靶内采用 `24×24` 原始网格非零 cell 的 `P98` 作分母，靶外独立采用 `P95 × 脱靶率`（单格驻留 `>30%` 时显示琥珀色稳健归一化提示横幅），防止极端驻留热点把其余区域压成纯白或纯黑。
 - **旧侧车兼容**：catalog 全为 SPHERE 的旧侧车在 GUI 加载时按主报告 / 场景名自动升级为 BOX/CAPSULE（不改磁盘文件）；新版 `kind=0` 且 `primary_target_aspect > 0.01` 视为实测 Sphere，不被场景名覆盖。
+
+### 2.9 AI 教练账本、复盘水位线与侧车可用性契约（2026-12-08）
+
+- **两套口径不可互相断言**：GUI「AI 教练」页只统计 `output/sessions/` 下的遥测主 JSON（本机 134 局）；`ac_brief.py --status` 统计全源统一对局（`kovaak_csv` + `refleks` + `ac_run` + `native`，本机 1986 局）。前者显示「全部已分析」与后者报「N 局未分析」可以同时成立，**禁止用其中一个去否定另一个**。
+- **`exported` 以磁盘为准，`analyzed` 是持久历史**：`load_coach_state` 加载时用 `exported_sessions/` 实际文件反向剔除账本中副本已消失的 `exported` 条目（键 / `exported_rel_path` / 纯文件名任一命中即保留）；`analyzed` **不参与对账**——存储页「清空导出与简报」只删文件、保留 `state/`，因此已分析标记不会被撤销，受影响的局也不会被「一键导出未导出」重导（`collect_unexported_and_unanalyzed` 语义是「未导出**且**未分析」）。
+- **回写必须同时推进水位线**：任何把 Route 3 会话标记为已分析的路径，除写 `state/coach_state.json` 外还要推进 `.state.json` 的 `last_analyzed_ts`（`mark_analyzed_state`）。当前 `--exported` 流（`cmd_exported_brief`）已补齐该写回；`--status` / `--new` 的「未分析」判定完全依赖这条水位线，漏写会把早已复盘的对局成批误报为新局。
+- **侧车不可事后重建**：`.replay.json` 自 `efa7deb`（2026-11-29 21:10）起才在导出期生成，首个文件写于 11-29 22:43；此前对局的主 JSON 不含逐帧数组，**无法补造完整回放**。导出侧仅 `L3` 复制侧车，`L1` / `L2` 不复制并清理目标目录残留侧车（`coach_export.rs` 侧车策略），因此 `exported_sessions/` 默认不含侧车属预期行为，不要当成缺陷去"修"。
+- **模板双写现状**：`assets/ai_coach_template/ac_brief.py` 与 `output/ai coach/ac_brief.py` 必须同步（1.7 第 6 条）；当前工作区副本额外含 v1.3.7「官方历史」增量（`_official_history_baseline_block` / `--include-official-only`），尚未回合模板，**改任一份前先 diff，避免互相覆盖**。
 
 ---
 

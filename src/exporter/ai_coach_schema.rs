@@ -582,13 +582,13 @@ pub fn analyze_session(
     let compensated_fired_span = counter_fired_span.saturating_add(opening_baseline.fired);
     let compensated_hit_span = counter_hit_span.saturating_add(opening_baseline.hit);
 
-    let (telemetry_shots_fired, telemetry_shots_hit) = if is_beam_tracking_session
-        || counter_fired_span > event_fired.saturating_mul(2)
-    {
-        (compensated_fired_span, compensated_hit_span)
-    } else {
-        (event_fired, event_hit)
-    };
+    // 官方对账包含无法投影的开火与迟到的命中。
+    let (telemetry_shots_fired, telemetry_shots_hit) =
+        if compensated_fired_span == 0 && event_fired > 0 {
+            (event_fired, event_hit)
+        } else {
+            (compensated_fired_span, compensated_hit_span)
+        };
 
     // 命中热力图保持批采样投影口径与 coordinate_system 不变；跟靶分析同步生成八方向与 2D 停留密度网格
     let mut accuracy_heatmap = compute_accuracy_heatmap(&detected_shots);
@@ -966,6 +966,67 @@ mod tests {
         };
         f.bots[0] = bot;
         f
+    }
+
+    fn click_frame(i: u32, fired: u32, hit: u32) -> WorldFrameSnapshot {
+        let bot = BotSnapshot {
+            actor_id: 1,
+            pos: [1000.0, 0.0, 0.0],
+            radius: 25.0,
+            half_height: 25.0,
+            health: 100.0,
+            max_health: 100.0,
+            ..Default::default()
+        };
+        let mut f = make_frame(i as f64 * 2.0, 0.0, fired, hit, bot);
+        f.weapon_counter_valid = true;
+        f
+    }
+
+    #[test]
+    fn clicking_without_target_reconciles_all_ten_shots() {
+        let frames: Vec<_> = (0..=1050u32).map(|i| {
+            let fired = i / 100;
+            let mut f = click_frame(i, fired, fired.min(9));
+            if i >= 999 {
+                f.active_bots_count = 0;
+            }
+            f
+        }).collect();
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            official_shots_fired: 10,
+            official_shots_hit: 9,
+            duration_sec: 2.1,
+            ..Default::default()
+        };
+        let report = analyze_session(&frames, Some(&perf));
+        assert!(!report.is_beam_tracking_session);
+        assert_eq!(report.shot_events.len(), 9);
+        let check = &report.session_meta.integrity_check;
+        assert_eq!((check.telemetry_shots_fired, check.telemetry_shots_hit), (10, 9));
+        assert!(!check.incomplete_frame_data);
+        assert!(!check.incomplete_frames());
+    }
+
+    #[test]
+    fn clicking_with_delayed_projectile_hit_reconciles_counter() {
+        let frames: Vec<_> = (0..=150u32).map(|i| {
+            click_frame(i, u32::from(i >= 100), u32::from(i >= 140))
+        }).collect();
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            official_shots_fired: 1,
+            official_shots_hit: 1,
+            duration_sec: 0.3,
+            ..Default::default()
+        };
+        let report = analyze_session(&frames, Some(&perf));
+        assert_eq!(report.shot_events.len(), 1);
+        assert!(!report.shot_events[0].is_hit);
+        let check = &report.session_meta.integrity_check;
+        assert_eq!(check.telemetry_shots_hit, perf.official_shots_hit);
+        assert!(!check.incomplete_frames());
     }
 
     /// 构造简化光束帧序列：首帧计数器即为 `baseline_fired / baseline_hit`（模拟开局盲窗后首个采样帧），

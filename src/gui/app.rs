@@ -2178,7 +2178,9 @@ impl eframe::App for KovaaksCoachApp {
                             None
                         };
 
-                        if !report.session_meta.integrity_check.incomplete_frames() {
+                        let is_single_incomplete =
+                            is_single_run_incomplete(active_agg.is_some(), report);
+                        if !is_single_incomplete {
                             let key = format!(
                                 "{:?}|{:?}|{}",
                                 self.time_scope, self.aggregated_cache_key, self.grip_style_input
@@ -2427,12 +2429,11 @@ impl eframe::App for KovaaksCoachApp {
                         ui.add_space(10.0);
 
                         // 标签页主体
-                        let insights_for_tab =
-                            if !report.session_meta.integrity_check.incomplete_frames() {
-                                self.history_verdict.as_ref().map(|(_, _, ins)| ins)
-                            } else {
-                                None
-                            };
+                        let insights_for_tab = if !is_single_incomplete {
+                            self.history_verdict.as_ref().map(|(_, _, ins)| ins)
+                        } else {
+                            None
+                        };
                         let mut ctx_state = TabSharedContext {
                             selected_shot_id: &mut self.selected_shot_id,
                             requested_replay_shot: &mut self.pending_replay_shot,
@@ -5779,7 +5780,10 @@ fn render_session_header_bar(
                             "Incomplete Frames (Official Score Only)",
                         ),
                         palette::RED,
-                    );
+                    )
+                    .on_hover_text(crate::gui::review_charts::describe_incomplete_frame_reason(
+                        report, cur_lang,
+                    ));
                 }
             });
             ui.add_space(2.0);
@@ -6952,6 +6956,14 @@ fn render_history_top_verdict_banner(
     });
     ui.add_space(8.0);
     actions
+}
+
+/// 仅对单局视图检查逐帧数据完整性；`1D/7D/30D/AllTime` 聚合视图已把回填局与无 `.perf` 局的
+/// 官方计数合并到同一份报告，`official_shots_fired != telemetry_shots_fired` 属于正常聚合口径，
+/// 不能因此屏蔽综合评级或弹出「本局帧数据不完整」。
+#[inline]
+pub(crate) fn is_single_run_incomplete(is_aggregated: bool, report: &AiCoachSessionReport) -> bool {
+    !is_aggregated && report.session_meta.integrity_check.incomplete_frames()
 }
 
 fn render_global_kpi_ribbon(
@@ -9078,5 +9090,43 @@ mod tests {
         let reloaded = load_app_settings(&dir);
         assert!((effective_ui_font_scale(&reloaded) - 1.25).abs() < 1e-4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_aggregated_view_exempts_mixed_backfill_from_incomplete_grading_block() {
+        let mut r_full = AiCoachSessionReport::default();
+        r_full.session_meta.scenario_name = "1wall 6targets small".to_string();
+        r_full.session_meta.timestamp_utc = "2026-12-01T10:00:00Z".to_string();
+        r_full.session_meta.duration_sec = 60.0;
+        r_full.session_meta.integrity_check.perf_file_matched = true;
+        r_full.session_meta.integrity_check.official_shots_fired = 100;
+        r_full.session_meta.integrity_check.telemetry_shots_fired = 100;
+        r_full.session_meta.integrity_check.official_shots_hit = 95;
+        r_full.session_meta.integrity_check.telemetry_shots_hit = 95;
+        r_full.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+
+        let mut r_backfill = AiCoachSessionReport::default();
+        r_backfill.session_meta.scenario_name = "1wall 6targets small".to_string();
+        r_backfill.session_meta.timestamp_utc = "2026-12-02T10:00:00Z".to_string();
+        r_backfill.session_meta.duration_sec = 60.0;
+        r_backfill.session_meta.integrity_check.perf_file_matched = true;
+        r_backfill.session_meta.integrity_check.official_shots_fired = 105;
+        r_backfill.session_meta.integrity_check.telemetry_shots_fired = 0;
+        r_backfill.session_meta.integrity_check.official_shots_hit = 98;
+        r_backfill.session_meta.integrity_check.telemetry_shots_hit = 0;
+        r_backfill.accuracy_heatmap.coordinate_system =
+            "backfilled_rawinput_only_no_3d_target_pos".to_string();
+
+        assert!(!is_single_run_incomplete(false, &r_full));
+        assert!(is_single_run_incomplete(false, &r_backfill));
+
+        let agg = aggregate_same_scenario_reports(&[r_full, r_backfill], "1wall 6targets small")
+            .expect("含回填局的同场景聚合应成功");
+        assert!(agg.report.session_meta.integrity_check.incomplete_frames());
+        assert!(
+            !is_single_run_incomplete(true, &agg.report),
+            "聚合视图混入回填局/无perf局导致计数不等时，不得误判单局不完整而屏蔽综合评级"
+        );
     }
 }
