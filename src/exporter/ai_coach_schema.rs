@@ -44,6 +44,21 @@ const BEAM_MAX_MEDIAN_AUTO_MS: f64 = 75.0;
 const BEAM_AUTO_REGULARITY_TOL: f64 = 0.10;
 /// 定频自动/变速光束签名：落在固定射速时钟窗口内的事件间隔最小占比（80%）
 const BEAM_AUTO_REGULARITY_MIN_RATIO: f64 = 0.80;
+/// 定频自动/变速光束签名（连续性判据）：超过「中位间隔 × 该倍数」且不小于下限的间隔视为停火断档
+const BEAM_AUTO_GAP_MULTIPLIER: f64 = 8.0;
+/// 定频自动/变速光束签名（连续性判据）：停火断档的绝对下限（ms），防止极小中位数把正常抖动算成断档
+const BEAM_AUTO_GAP_FLOOR_MS: f64 = 250.0;
+/// 定频自动/变速光束签名（连续性判据）：断档累计时长占事件总跨度的最大比例（35%）。
+///
+/// 光束的物理定义是「整局持续开火」，而固定射速的**离散点射 / 转火**同样能拿到极稳定的节拍
+/// （通常断档占 50%–85%，例如 900 RPM 连射 20 发后停火 6 秒找下一个目标）。
+/// 放宽至 35% 可阻断离散点射，同时容忍 75% 慢放光束场景中的换弹（约 17%）与短暂松键停火。
+const BEAM_AUTO_MAX_SILENCE_RATIO: f64 = 0.35;
+/// 定频自动/变速光束签名（覆盖率判据）：开火事件首尾跨度占整局帧窗跨度的最小比例。
+///
+/// 排除「30 发连射 1.8 秒后整局不再开火」这类短促爆发 —— 它没有任何间隔能体现断档，
+/// 只能靠覆盖率识别。
+const BEAM_AUTO_MIN_COVERAGE_RATIO: f64 = 0.50;
 
 fn percentile_f32(sorted: &[f32], p: f64) -> f32 {
     if sorted.is_empty() {
@@ -213,6 +228,11 @@ pub(crate) fn detect_beam_tracking_session(
     }
 
     // 签名三：定频慢速/变速自动光束（如 75% 慢放 LG，中位 ~62ms 且节拍极稳定）
+    //
+    // 叠加两条连续性判据以排除固定射速离散点射 / 转火（通常断档占 50%–85%），
+    // 同时容忍真实慢放光束中的换弹或短暂松键停火：
+    //   1. 覆盖率：开火首尾跨度必须覆盖整局帧窗 ≥ 50%；
+    //   2. 断档占比：超过「中位 × 8 倍（且 ≥ 250ms）」的停火间隔累计不得超过总跨度的 35%。
     if median_interval_ms > 0.0 && median_interval_ms <= BEAM_MAX_MEDIAN_AUTO_MS {
         let tol = median_interval_ms * BEAM_AUTO_REGULARITY_TOL;
         let regular_count = intervals_ms
@@ -221,7 +241,32 @@ pub(crate) fn detect_beam_tracking_session(
             .count();
         let regular_ratio = regular_count as f64 / intervals_ms.len() as f64;
         if regular_ratio >= BEAM_AUTO_REGULARITY_MIN_RATIO {
-            return true;
+            // 判据 1：覆盖率（开火跨度 / 帧窗跨度）
+            let coverage_ok = match (inc_timestamps.first(), inc_timestamps.last(), frames.first(), frames.last()) {
+                (Some(first_t), Some(last_t), Some(first_f), Some(last_f)) => {
+                    let session_span = last_f.timestamp_ms - first_f.timestamp_ms;
+                    let fire_span = last_t - first_t;
+                    session_span > 0.0
+                        && fire_span > 0.0
+                        && fire_span / session_span >= BEAM_AUTO_MIN_COVERAGE_RATIO
+                }
+                _ => false,
+            };
+
+            // 判据 2：停火断档累计占比
+            let gap_threshold =
+                (median_interval_ms * BEAM_AUTO_GAP_MULTIPLIER).max(BEAM_AUTO_GAP_FLOOR_MS);
+            let total_ms: f64 = intervals_ms.iter().sum();
+            let silence_ms: f64 = intervals_ms
+                .iter()
+                .filter(|&&dt| dt > gap_threshold)
+                .sum();
+            let continuity_ok =
+                total_ms > 0.0 && silence_ms / total_ms <= BEAM_AUTO_MAX_SILENCE_RATIO;
+
+            if coverage_ok && continuity_ok {
+                return true;
+            }
         }
     }
 

@@ -11,9 +11,43 @@
 
 ## 当前验收门禁（2026-12-09 实测）
 
-- `cargo test`：**304 passed; 0 failed; 1 ignored**（258 lib 单元 + 22 main + 4 `perf_reconcile` + 14 `stash_pairing` + 6 `synthetic_replay`；忽略项为手工截图生成用例）。
+- `cargo test`：**316 passed; 0 failed; 1 ignored**（259 lib 单元 + 22 main + 4 `perf_reconcile` + 11 `redteam_attack` + 14 `stash_pairing` + 6 `synthetic_replay`；忽略项为手工截图生成用例）。
 - `cargo build --release` 主程序与 `dump-inspector` 双 bin 零警告；`ac_brief.py` 未改动，沿用 v1.3.7 哈希一致状态。
 - 发布打包走 `scripts/package_release.ps1`（`dist/` 已刷新）。
+
+## 红队健壮性加固与精修（2026-12-09，未提交）
+
+- 新增 `tests/redteam_attack_test.rs`（11 条不变量断言，RAII 清理临时目录）与 `replay_recorder::tests::test_uid_allocator_caps_at_u16_max_without_wrapping`。
+- 保留 5 项防御改动并消除技术债：
+  1. `gui/data.rs::parse_timestamp_utc_to_epoch_ms`：字节切片改 `str::get()`，防非 ASCII 脏 JSON 冷启动 panic；
+  2. `ai_coach_schema.rs::detect_beam_tracking_session`：签名三叠加连续性守卫（覆盖率 ≥ 50%、断档上限放宽至 35% 兼顾阻断离散点射与容忍慢放换弹/短暂停火）；
+  3. `perf_watcher.rs::parse_perf_proto`：`time_scale` 收窄至 `0.25..=4.0`（原 `0.05..=20.0`），防异常 `.perf` 将权威时长放大/压缩最多 20 倍；
+  4. `replay_recorder.rs`：`dt_ms` >65535 ms 空洞插零阶保持桥接帧（沿用空洞前最后一帧相机朝向与存活状态），对齐 `cam_keys` / `events` 时间轴；
+  5. `replay_recorder.rs::UidAllocator`：达 `u16::MAX` 上限返回 `None`，防止目录溢出回绕。
+- 回归：`cargo test` 316 passed / 0 failed / 1 ignored；release 双 bin 零警告。
+
+## QA 自动化测试底座（2026-12-09，未提交）
+
+- 按 `qa/QA_PLAN.md` 落地 4 项基建，**未修改任何业务代码**：
+  1. 协作文档 `qa/bug_queue.md`（7 字段登记规范 + 5 条 CONFIRMED 缺陷 + 探针约定）与 `qa/BUG_PATTERNS.md`（BUG-PATTERN-01..15）；
+  2. `scripts/sync_playlist_scenarios.py`（清单 3 份 / 7 条目 / 7 去重项目，本机命中 7、缺失 0；归档 7 个真实 `.sce` 到 `tests/fixtures/scenarios/` 并写 `_manifest.json`；`--probe-workshop` 实测 `Air CELESTIAL No UFO Medium`→`3712861535`、`Smoothbot Click CRIT`→`2310640227`；本机无 steamcmd → 生成 `qa/steam_console_download_commands.txt`）；
+  3. `tests/sce_bulk_parse_test.rs`（8 用例）+ `qa/sce_census.py`（扫描 222 文件 / 49 例截断变异，原型分布 `smooth_tracking=65, static_micro=48, dynamic_clicking=38, target_switching=30, reactive_tracking=22, static_wide=16, unknown=3`）；
+  4. `tests/seed_mutation_stress_test.rs`（真实 `.sce` 规则种子 + 固定种子 LCG 变异，覆盖 a–e 高危工况；统一不变量：无 Panic、无 `NaN`/`Inf`/负时长、命中 ≤ 射击、比例在合法区间、0 击杀无伪 TTK、零开火零击杀、回放 `duration_ms == Σ dt_ms` + UID 稠密）。
+- **一键门禁**：`pwsh -File scripts/qa_gate.ps1` → `总体结论：PASS`（`rustfmt`/`py_compile`/`clippy`/`cargo test`/`sce_census` 全绿；clippy 108 条为业务代码既有基线，QA 自有文件 0 告警）。
+- 门禁实测：**333 passed / 0 failed / 6 ignored**（259 lib + 22 main + 4 `perf_reconcile` + 11 `redteam_attack` + 6 `sce_bulk_parse` + 11 `seed_mutation_stress` + 14 `stash_pairing` + 6 `synthetic_replay`；忽略项 = 1 条手工截图 + 5 条已知缺陷探针）。
+- **待修复 Agent 处理（均 `CONFIRMED`，本阶段只登记）**：
+  - QA-BUG-001（P1）创意工坊 `.sce` 生产查找路径推导错位 → 186 个场景回放几何静默降级；
+  - QA-BUG-002（P2）非 UTF-8 `.sce` 静默丢几何；QA-BUG-003（P2）新版 JSON `[Map Data]` 未支持（112/215 空几何）；
+  - QA-BUG-004（P1）未匹配官方成绩时 `>16` 靶槽位更替被 `detect_kills` 判为击杀 → 零开火局 304 伪击杀 + 伪 TTK `31.25 ms`；
+  - QA-BUG-005（P1）`detect_beam_tracking_session` 签名一/二无连续性守卫 → 6 段×20 发 burst + 3 s 停火被误判光束，`shot_events` 被清空。
+- 已验证**非缺陷**的预判（见 `qa/bug_queue.md` §2.1）：负回血自动死亡 + 未匹配成绩不产生伪击杀；0 开枪 / 全空枪 / 极短局 / 200 秒超长局 / 暂停 + 时间戳乱序 / 特殊字符项目名 / 截断 `.sce` 均无 panic 与非法指标。
+
+## 红队定向对抗测试（2026-12-10，未提交）
+
+- 新增 `tests/redteam_timescale_test.rs`（1 用例）+ `tests/redteam_mechanism_switch_test.rs`（8 用例），已登记进 `scripts/qa_gate.ps1` 的 rustfmt / clippy 零告警清单；**未修改任何业务源码**，`qa/bug_queue.md` 未改动。
+- 5 个高危面全部抗住 → **0 Confirmed Bugs**：`time_scale` 收窄对真实 1989 份 `.perf` 零误伤（真实值域 `0.70–1.50`，测试解码器与生产 `parse_perf_protobuf` 逐份交叉校验一致）；签名三新增守卫不误伤真实慢放光束（`SmoothBot Invincible Goated 75%` 规律性 99.7% / 覆盖率 99.8% / 断档 0% → 仍判光束）且仍阻断高断档点射；多武器切换与同 actor 计数器回落跨度正确（各 40 发）；时间戳解析 22 个外部输入零 panic；真实历史 JSON 删 8 个后加字段仍可加载。
+- 门禁：**342 passed / 0 failed / 6 ignored**（12 套件）；clippy 基线仍 108，QA 自有文件 0 告警。
+- 4 条**不入队**的待人工确认疑点：① 签名三断档阈值边界精确落在 35.0%（停顿 ≤350ms 判光束并清空逐发数据；真实场景 `Skeet Tracking` tbs=50ms/htk=14、`Tile Frenzy 180 Strafing 200%` tbs=46ms/htk=9 的武器间隔落在该区间）；② 光束+点击武器混用局整局判光束（45 个真实多武器场景存在此类射速组合，但未验证可否局中切武器）；③ 1 局 v1.3.8 前导出的存档 `SmoothBot_Invincible_Goated_75_87280b4bcfaf44819f98_1796814703.json` 会被 GUI 按陈旧 `is_beam_tracking_session=false` 渲染成点击口径；④ `accuracy_pct=null` 的存档被静默跳过（仅外部篡改可触发）。
 
 ## 待办与残留现场状态
 

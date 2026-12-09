@@ -139,13 +139,14 @@ cargo test
 - **光束会话判定（解算层 `detect_beam_tracking_session`）**：三签名任一成立即判连续光束——
   1. 高频连发签名：计数器增量事件间隔中位数 ≤ `25 ms`（≥ 40 发/秒）；
   2. 批量写入签名：中位间隔 ≤ `45 ms` 且单帧增量 ≥ 2 的事件占比 ≥ 50% 且总跨度 > 事件数 × 2；
-  3. 定频慢速/变速自动光束签名（v1.3.8）：中位间隔 ≤ `75 ms`（≥ 13.3 发/秒）且落在中位 `±10%` 窗口内的间隔占比 ≥ 80%。
+  3. 定频慢速/变速自动光束签名（v1.3.8）：中位间隔 ≤ `75 ms`（≥ 13.3 发/秒）且落在中位 `±10%` 窗口内的间隔占比 ≥ 80%，并叠加连续性守卫（开火首尾跨度占帧窗 ≥ 50%，且 > `max(中位×8, 250 ms)` 的停火断档累计占比 ≤ 35%，兼顾排除高射速离散点射与容忍慢放换弹/短暂停火）。
 
   实机标定：`SmoothBot` 12.1 ms、`VT Controlsphere` 10.1 ms、`Whisphere` 20.6 ms、`SmoothBot Invincible Goated 75%` 61.59 ms（`IQR = 4.6%`）、点击场景 `1wall6Targets` 563 ms。**「跨度 > 事件数 × 2」单判据在每 tick 仅 `+1` 的光束会话上永不成立，不得回退为单判据。** 签名三的节拍规律性判据用于排除 `100 ms`（10 cps）定频离散点击与 40–146 ms 抖动连点。
+
 - **光束会话口径**：`shot_events` 置空；`flick_kinetics` / `reaction_time_funnel_ms` / `directional_anisotropy_8way` / `click_disturbance` 归零；疲劳分段改用 `compute_beam_fatigue_segments`（全帧/计数器口径）；`tracking_analysis` 与 `accuracy_heatmap` 聚合统计保留；`target_switching` 仅在击杀总数 > 0 时保留 `avg_overkill_stop_delay_ms`，其余两项归零。
 - **开局盲窗补偿（导出层）**：补偿量 = `min(首帧计数器基线, 官方计数 − 遥测 span)`，仅在「光束会话 + 官方成绩已匹配 + 帧窗内计数器单调不减」时生效，补偿后永不超出官方计数（实机 `SmoothBot` 补 314 发、`StaticSwitchingVox` 补 28 发，均 `0` 偏差）。
 - **帧窗时间轴配对（`src/main.rs` + `src/collector/perf_watcher.rs`）**：`CompletedRoundFrames` 记录墙钟起止与 `counter_fired_span`，`main.rs` 以 `daemon_start_epoch_ms` 作墙钟锚点；`select_round_index_for_perf` 按「过期淘汰（`STASH_EXPIRE_MS`）→ 时间窗 `±5 s` 邻近优先 → 开火数亲和度兜底（并列取更晚）」择取，未采用候选经 `used_stash` / `unused_stash` 回填（上限 3）；`CounterDropGuard` 以 `RESET_CONFIRM_MS = 30 ms` 确认窗抑制单帧抖动；`split_frames_at_reset` 严格按 `f.timestamp_ms < reset_t_ms` 切分。
-- **`.perf` 变速场景时长还原（v1.3.8，`parse_perf_proto`）**：`f5.f1` 存的是时间缩放后的游戏内预算（如 60 s 预算 × 0.75 = 45.0 s），真实墙钟时长 = `f5.f1 / f5.f10`；`f5.f10`（`time_scale`）缺失或非有限值/超出 `0.05..=20.0` 时安全回退 `1.0`，避免把完整 60 s 帧流裁成 45 s 引发对账缺帧。
+- **`.perf` 变速场景时长还原（v1.3.8，`parse_perf_proto`）**：`f5.f1` 存的是时间缩放后的游戏内预算（如 60 s 预算 × 0.75 = 45.0 s），真实墙钟时长 = `f5.f1 / f5.f10`；`f5.f10`（`time_scale`）缺失或非有限值/超出 `0.25..=4.0` 时安全回退 `1.0`，避免把完整 60 s 帧流裁成 45 s 引发对账缺帧。
 - **官方口径权威性**：已匹配 `.perf` 的会话 `kills_total` 严格以 `official_kills` 为准（包括 `0`）；`kills_total == 0` 时 TTK 三项强制 `0.0`。光束武器计数器约 `50 Hz` 批量写入，`counter_fired_span > event_fired * 2` 时以计数器跨度作为 `integrity_check` 对账口径。
 - **坐标口径**：实机 3D = `view_aligned_target_plane_normalized_uv`；早期合成演示兼容 `target_centric_normalized_radius_1`；纯 RawInput 回填 = `backfilled_rawinput_only_no_3d_target_pos`（`u_norm / v_norm / r_norm` 全 `0.0`，消费端禁止视为有效 3D 落点）。
 - **暂停折叠与帧完整性**：`Stats.csv` 墙钟时长须扣除暂停时长（`pauses`）；`IntegrityCheck::incomplete_frames()` 在显式 `incomplete_frame_data` 或已匹配官方成绩且开火/命中对账不一致时返回 `true`（保留官方成绩、跳过依赖完整轨迹的评分）；开局盲窗超阈值或未确认暂停断档通过 `capture_gap` / `incomplete_frame_data` 标记，导出尾帧裁剪以首次开火而非缓冲区首帧为锚点。
@@ -215,6 +216,7 @@ cargo test
 - `cargo test`：全量单测与集成测试全部通过（含手工截图生成用例的 `#[ignore]` 项）。
 - `cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector`：**零警告**。
 - `py -m py_compile ac_brief.py`（仓库模板 + `output/ai coach` 副本）退出码 `0`。
+- **一键门禁（推荐）**：`pwsh -File scripts/qa_gate.ps1`（含上述全部 + QA 底座回归 + 已知缺陷探针，详见 2.10）。
 - **无头渲染冒烟**：`egui::Context::default()` + `ctx.run(RawInput{screen_rect: Some(...)}, |ctx| render_xxx_page(...))`，再遍历 `FullOutput.shapes` 做几何断言；覆盖 3 种窗宽 × 中英 × 4 种范围 × 3 种指标、空历史 + 翻月 + 极端目标值、卡片定高守卫、日历配色对比度。**无头冒烟不能替代真实桌面人工复核**（Agent 仍禁止在沙盒桌面拉起真实 GUI，见 1.5）。
 - **本机配置与临时产物已入 `.gitignore`**：`telemetry_settings.json`、`.workbuddy/`、`Gemini-UI-上传包/`、`/dist/`。真实会话 `output/sessions/**` 仍按 1.6 要求尽快提交归档。
 
@@ -222,7 +224,7 @@ cargo test
 
 > 详细实施过程与历史门禁已归档至 `docs/archive/AGENTS_history_2026-11.md`，当前生效契约如下：
 
-- **回放侧车（`*.replay.json`）**：在导出期对最终裁剪帧窗做一次性 `125 Hz` 确定性抽取（**严禁在 500Hz 采样期双写**）；`ReplayFrameTuple` 首字段为相对增量 `dt_ms: u16`；`moved_deltas` 采用**相对上次上报位置的零阶保持增量**（`max(|\Delta|) > 2cm` 才写入），60s 侧车体积控制在 `90–175 KB`，主报告只追加 `#[serde(default)] replay_file`（相对文件名）。
+- **回放侧车（`*.replay.json`）**：在导出期对最终裁剪帧窗做一次性 `125 Hz` 确定性抽取（**严禁在 500Hz 采样期双写**）；`ReplayFrameTuple` 首字段为相对增量 `dt_ms: u16`；`moved_deltas` 采用**相对上次上报位置的零阶保持增量**（`max(|\Delta|) > 2cm` 才写入），60s 侧车体积控制在 `90–175 KB`，主报告只追加 `#[serde(default)] replay_file`（相对文件名）；>65535 ms 空洞插零阶保持桥接帧（沿用上一帧朝向与存活状态），`UidAllocator` 达 `u16::MAX` 上限返回 `None` 防止回绕。
 - **碰撞体三态贯通（`0=Sphere, 1=Capsule, 2=Box`）**：采样层通过 `PSphereBody/PCubeBody/PCylBody` 指针与 `CharBoundingBox` 首字节识别写入 `BotSnapshot.collider_kind`；`CylBody` 取 `CharBoundingBox` 总半高（含球帽）；`compute_shape_normalized_radius` 对 Box 采用 Chebyshev 范数 `max(|u|,|v|)`，使 `r_norm <= 1.0` 统一代表靶面真实边界内；`UidAllocator` 按 `(actor_id, kind, R*10, H*10)` 分配版本化 UID。`1wall` 系列为 `Spheroid`（归入 `Sphere`），严禁误判为 `Box`。
 - **回合真实时长与帧窗裁剪**：当 `Stats.csv` 实测墙钟时长（`Challenge Start → 末次击杀`）> 5s 且与 `.perf` 偏差 > 5s 时，`duration_sec` 改写为实测时长，原预算存入 `scenario_budget_sec`；`trim_frames_to_actual_round` 自动裁除赛前菜单预览与空倒计时；`data.rs` 对旧存档（旧 Air Pure 胶囊半高与 61s 赛前预览、旧 Tile 侧车形状）执行加载期内存自愈（不改磁盘原文件）。
 - **Aimlabs 热力图稳健归一化**：靶内采用 `24×24` 原始网格非零 cell 的 `P98` 作分母，靶外独立采用 `P95 × 脱靶率`（单格驻留 `>30%` 时显示琥珀色稳健归一化提示横幅），防止极端驻留热点把其余区域压成纯白或纯黑。
@@ -235,6 +237,13 @@ cargo test
 - **回写必须同时推进水位线**：任何把 Route 3 会话标记为已分析的路径，除写 `state/coach_state.json` 外还要推进 `.state.json` 的 `last_analyzed_ts`（`mark_analyzed_state`）。当前 `--exported` 流（`cmd_exported_brief`）已补齐该写回；`--status` / `--new` 的「未分析」判定完全依赖这条水位线，漏写会把早已复盘的对局成批误报为新局。
 - **侧车不可事后重建**：`.replay.json` 自 `efa7deb`（2026-11-29 21:10）起才在导出期生成，首个文件写于 11-29 22:43；此前对局的主 JSON 不含逐帧数组，**无法补造完整回放**。导出侧仅 `L3` 复制侧车，`L1` / `L2` 不复制并清理目标目录残留侧车（`coach_export.rs` 侧车策略），因此 `exported_sessions/` 默认不含侧车属预期行为，不要当成缺陷去"修"。
 - **模板双写现状**：`assets/ai_coach_template/ac_brief.py` 与 `output/ai coach/ac_brief.py` 已在 v1.3.7 同步一致；后续修改任一份须同步双写（1.7 第 6 条）并复核哈希与 `py_compile`。
+
+### 2.10 QA 自动化测试底座契约（2026-12-09 起生效）
+
+- **一键全量门禁**：`pwsh -File scripts/qa_gate.ps1`（静态检查 `rustfmt --check` + `py_compile` → `cargo clippy --all-targets` → `cargo test` 全量 → `py qa/sce_census.py` → 已知缺陷探针），汇总写入 `qa/last_gate_report.json`，各步原始输出在 `qa/logs/gate_*.log`。**QA 自有测试文件必须 `rustfmt` 与 `clippy` 双零告警**；业务代码既有 clippy 告警只做总数基线对比（默认 108，`-StrictClippy` 才阻断）。
+- **底座资产**：`qa/bug_queue.md`（缺陷唯一登记处）、`qa/BUG_PATTERNS.md`（历史错题本）、`scripts/sync_playlist_scenarios.py`（清单解析 + `.sce` 归档 + Workshop ID 查询，**严禁写入/打印 Steam 密码**）、`tests/sce_bulk_parse_test.rs` + `qa/sce_census.py`（全清单 `.sce` 零游玩扫雷）、`tests/seed_mutation_stress_test.rs`（真实种子 + 规则变异离线对局压测机）。
+- **撞出缺陷只登记不修**：命中真实业务缺陷的断言用例**不删除、不弱化**，仅加 `#[ignore = "QA-BUG-xxx：<摘要>（等待修复 Agent）"]`，复现命令 `cargo test --test <suite> <case> -- --ignored`；门禁把探针结果写入 `known_bug_probes` 且**不判定失败**。修复 Agent 修完须移除 `#[ignore]`、把 `qa/bug_queue.md` 状态改 `FIXED` 并让门禁重新全绿。
+- **红线**：破坏性 / 变异测试只在内存或临时隔离目录执行，**绝不触碰 `output/sessions/` 真实对局数据**；**禁止为让测试变绿而修改业务代码或迁就断言**；门禁全程不得拉起 `kovaaks-telemetry.exe`（见 1.5）。
 
 ---
 

@@ -1,0 +1,28 @@
+   Compiling kovaaks-telemetry v1.3.8 (D:\Agent Workspace\Kovaaks Telemetry)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.77s
+     Running tests\seed_mutation_stress_test.rs (target\debug\build\kovaaks-telemetry/d8f076d2a4c15a8e\out\seed_mutation_stress_test-d8f076d2a4c15a8e.exe)
+
+running 2 tests
+[QA-BUG-005 证据] 6 段×20 发 20ms burst + 段间 3s 停火 → is_beam_tracking_session=true shot_events=0 kills_total=5 accuracy_pct=100 avg_ttk_ms=3400
+
+thread 'probe_high_freq_burst_with_pauses_must_not_be_beam' (51400) panicked at tests\seed_mutation_stress_test.rs:1247:5:
+6 段 20 发 20ms burst + 段间 3s 停火的离散点射被误判为连续光束：签名一（中位间隔 ≤ 25ms）缺少连续性守卫
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test probe_high_freq_burst_with_pauses_must_not_be_beam ... FAILED
+[QA-BUG-004 证据] 零开火 10s、16 槽位每 500ms 换一批 Actor → kills_total=304 avg_ttk_ms=31.25 accuracy_pct=0 shot_events=0 perf_matched=false
+
+thread 'stress_d_slot_churn_beyond_16_targets_must_not_fake_kills' (43444) panicked at tests\seed_mutation_stress_test.rs:744:5:
+assertion `left == right` failed: [d/槽位搅动] 零开火局产生 304 个击杀（伪击杀）：目标消失 / 血量归零被当成了玩家击杀
+  left: 304
+ right: 0
+test stress_d_slot_churn_beyond_16_targets_must_not_fake_kills ... FAILED
+
+failures:
+
+failures:
+    probe_high_freq_burst_with_pauses_must_not_be_beam
+    stress_d_slot_churn_beyond_16_targets_must_not_fake_kills
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `--test seed_mutation_stress_test`

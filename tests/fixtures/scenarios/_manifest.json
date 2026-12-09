@@ -1,0 +1,61 @@
+{
+  "generated_by": "scripts/sync_playlist_scenarios.py",
+  "files": [
+    {
+      "scenario_name": "Air CELESTIAL No UFO Medium",
+      "key": "aircelestialnoufomedium",
+      "source_path": "d:\\steam\\steamapps\\workshop\\content\\824270\\3712861535\\Air CELESTIAL No UFO Medium.sce",
+      "archived_path": "tests/fixtures/scenarios/Air CELESTIAL No UFO Medium.sce",
+      "bytes": 124394,
+      "sha256": "70ce321e541b9ca0ceb1e6fd42e2d20a10e2421c28e7d80e3e20bd3b614228d0"
+    },
+    {
+      "scenario_name": "Ascended Tracking 90 invincible fixed",
+      "key": "ascendedtracking90invinciblefixed",
+      "source_path": "d:\\steam\\steamapps\\workshop\\content\\824270\\2547237042\\Ascended Tracking 90 invincible fixed.sce",
+      "archived_path": "tests/fixtures/scenarios/Ascended Tracking 90 invincible fixed.sce",
+      "bytes": 50706,
+      "sha256": "342bcd5c6b658298e30153f40de60da2a6a0583319802cd2a2d0a8ccaf704554"
+    },
+    {
+      "scenario_name": "Ascended Tracking 90 Small",
+      "key": "ascendedtracking90small",
+      "source_path": "d:\\steam\\steamapps\\workshop\\content\\824270\\1563028985\\Ascended Tracking 90 Small.sce",
+      "archived_path": "tests/fixtures/scenarios/Ascended Tracking 90 Small.sce",
+      "bytes": 84003,
+      "sha256": "79ccbdc18eb87d7dd045108aebcd25bdb8d9e7457f77ce328a2487adf25128e6"
+    },
+    {
+      "scenario_name": "Click and Move CS2",
+      "key": "clickandmovecs2",
+      "source_path": "d:/steam\\steamapps\\common\\FPSAimTrainer\\FPSAimTrainer\\Saved\\SaveGames\\Scenarios\\Click and Move CS2.sce",
+      "archived_path": "tests/fixtures/scenarios/Click and Move CS2.sce",
+      "bytes": 41104,
+      "sha256": "481a5554bcc3c4bf7f3d2bec7704cbcc8cf36ef9ad6f8a1f4530b774c90be390"
+    },
+    {
+      "scenario_name": "Close LS Easy Dodge",
+      "key": "closelseasydodge",
+      "source_path": "d:\\steam\\steamapps\\workshop\\content\\824270\\1845089024\\Close LS Easy Dodge.sce",
+      "archived_path": "tests/fixtures/scenarios/Close LS Easy Dodge.sce",
+      "bytes": 21007,
+      "sha256": "f279d389f0d154b48f42460999c270a04b6feb54bf917f701c5c708580cf6d4c"
+    },
+    {
+      "scenario_name": "Narrow Strafe",
+      "key": "narrowstrafe",
+      "source_path": "d:/steam\\steamapps\\common\\FPSAimTrainer\\FPSAimTrainer\\Saved\\SaveGames\\Scenarios\\Narrow Strafe.sce",
+      "archived_path": "tests/fixtures/scenarios/Narrow Strafe.sce",
+      "bytes": 32232,
+      "sha256": "bf9b0bae92aab752ea7cdb5473de31cb6ad994a66b95fe746e79f2ad7def8eaa"
+    },
+    {
+      "scenario_name": "Smoothbot Click CRIT",
+      "key": "smoothbotclickcrit",
+      "source_path": "d:\\steam\\steamapps\\workshop\\content\\824270\\2310640227\\Smoothbot Click CRIT.sce",
+      "archived_path": "tests/fixtures/scenarios/Smoothbot Click CRIT.sce",
+      "bytes": 42318,
+      "sha256": "391c03dc1dddfee3370c35841601071eb9bd5e78783d11236f2fafae2c303fd8"
+    }
+  ]
+}

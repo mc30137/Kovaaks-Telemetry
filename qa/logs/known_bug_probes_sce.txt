@@ -1,0 +1,49 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.93s
+     Running tests\sce_bulk_parse_test.rs (target\debug\build\kovaaks-telemetry/a948473cb1e7b36c\out\sce_bulk_parse_test-a948473cb1e7b36c.exe)
+
+running 3 tests
+
+thread 'sce_non_utf8_scenario_must_not_silently_lose_geometry' (39520) panicked at tests\sce_bulk_parse_test.rs:528:5:
+共 1 个非 UTF-8 场景在生产路径下丢失几何：
+uv VBR Micro 2ts  (lossy 可解析 81 个包围盒，生产路径返回 0)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test sce_non_utf8_scenario_must_not_silently_lose_geometry ... FAILED
+
+thread 'sce_all_map_data_files_must_yield_geometry' (52424) panicked at tests\sce_bulk_parse_test.rs:487:5:
+共 215 个含 `[Map Data]` 的真实场景中有 112 个解析出 0 个包围盒（前 10 个）：
+Aimerz+ Week #7 - Suavetrack.sce
+Cata IC Pizz Plz LighthawkFPS.sce
+Cockroach Simulator [with easter eggs].sce
+Fisher Simulator.sce
+Frog Simulator - @wa11p1per.sce
+Night Lantern - @wa11p1per.sce
+Piano Tiles I 50% SLOW.sce
+Surge Tags Training Clicking.sce
+Clicking Bounce.sce
+Clicking Dodgy.sce
+test sce_all_map_data_files_must_yield_geometry ... FAILED
+
+thread 'sce_workshop_scenarios_must_be_reachable_by_production_lookup' (54240) panicked at tests\sce_bulk_parse_test.rs:456:5:
+共 82 个创意工坊场景在生产查找入口下返回 0 个包围盒（前 10 个）：
+Tile Frenzy  (D:\STEAM\steamapps\workshop\content\824270\1352676992\Tile Frenzy.sce)
+Tile Frenzy Mini  (D:\STEAM\steamapps\workshop\content\824270\1521448699\Tile Frenzy Mini.sce)
+Ascended Tracking 90 Small  (D:\STEAM\steamapps\workshop\content\824270\1563028985\Ascended Tracking 90 Small.sce)
+Ascended Tracking v3  (D:\STEAM\steamapps\workshop\content\824270\1589530283\Ascended Tracking v3.sce)
+Pokeball Frenzy Auto Small  (D:\STEAM\steamapps\workshop\content\824270\1614233702\Pokeball Frenzy Auto Small.sce)
+Tile Frenzy 180 Strafing 200 Percent Tracking  (D:\STEAM\steamapps\workshop\content\824270\1622704051\Tile Frenzy 180 Strafing 200 Percent Tracking.sce)
+Jumbo 1wall6targets TE  (D:\STEAM\steamapps\workshop\content\824270\1644785403\Jumbo 1wall6targets TE.sce)
+1w2ts reload  (D:\STEAM\steamapps\workshop\content\824270\1779358976\1w2ts reload.sce)
+fuglaaPressure  (D:\STEAM\steamapps\workshop\content\824270\1836716316\fuglaaPressure.sce)
+Close LS Easy Dodge  (D:\STEAM\steamapps\workshop\content\824270\1845089024\Close LS Easy Dodge.sce)
+test sce_workshop_scenarios_must_be_reachable_by_production_lookup ... FAILED
+
+failures:
+
+failures:
+    sce_all_map_data_files_must_yield_geometry
+    sce_non_utf8_scenario_must_not_silently_lose_geometry
+    sce_workshop_scenarios_must_be_reachable_by_production_lookup
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 6 filtered out; finished in 1.96s
+
+error: test failed, to rerun pass `--test sce_bulk_parse_test`
