@@ -745,6 +745,7 @@ pub fn parse_timestamp_utc_to_epoch_ms(ts: &str) -> Option<u64> {
     }
 
     // 解析 YYYY-MM-DD[T ]HH:MM:SS(.sss)(Z|+HH:MM|-HH:MM)
+    // 所有按字节下标的切片均使用 `str::get()`，避免非 ASCII 脏数据在冷启动扫描时引发 panic。
     if s.len() < 16 {
         return None;
     }
@@ -752,13 +753,13 @@ pub fn parse_timestamp_utc_to_epoch_ms(ts: &str) -> Option<u64> {
     if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
-    let hour: u64 = s[11..13].parse().ok()?;
-    let minute: u64 = s[14..16].parse().ok()?;
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: u64 = s.get(11..13)?.parse().ok()?;
+    let minute: u64 = s.get(14..16)?.parse().ok()?;
     let second: u64 = if s.len() >= 19 && bytes[16] == b':' {
-        s[17..19].parse().ok()?
+        s.get(17..19)?.parse().ok()?
     } else {
         0
     };
@@ -779,15 +780,15 @@ pub fn parse_timestamp_utc_to_epoch_ms(ts: &str) -> Option<u64> {
     let mut frac_ms: u64 = 0;
     let mut tz_offset_secs: i64 = 0;
     if s.len() > 19 {
-        let tail = &s[19..];
+        let tail = s.get(19..)?;
         let mut rest = tail;
         if let Some(after_dot) = tail.strip_prefix('.') {
             let d_len = after_dot
                 .bytes()
                 .take_while(|b| b.is_ascii_digit())
                 .count();
-            let d_str = &after_dot[..d_len];
-            rest = &after_dot[d_len..];
+            let d_str = after_dot.get(..d_len)?;
+            rest = after_dot.get(d_len..)?;
             if !d_str.is_empty() {
                 let mut ms_val: u64 = 0;
                 let mut weight: u64 = 100;
@@ -801,8 +802,8 @@ pub fn parse_timestamp_utc_to_epoch_ms(ts: &str) -> Option<u64> {
         let rest = rest.trim();
         if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 6 {
             let sign: i64 = if rest.starts_with('+') { 1 } else { -1 };
-            let tz_h: i64 = rest[1..3].parse().unwrap_or(0);
-            let tz_m: i64 = rest[4..6].parse().unwrap_or(0);
+            let tz_h: i64 = rest.get(1..3)?.parse().unwrap_or(0);
+            let tz_m: i64 = rest.get(4..6)?.parse().unwrap_or(0);
             tz_offset_secs = sign * (tz_h * 3600 + tz_m * 60);
         }
     }

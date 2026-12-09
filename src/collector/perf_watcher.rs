@@ -1167,10 +1167,11 @@ fn parse_perf_proto(blob: &[u8]) -> Result<OfficialPerfSummary, String> {
                         }
                         // 变速场景（如 75% SlowMo）下 `.perf` 的 `f5.f1` 存的是时间缩放后的游戏内预算
                         // （如 60s * 0.75 = 45.0s），需除以全局 `time_scale`（`f5.f10`）还原真实墙钟时长，
-                        // 否则裁剪器会把完整 60s 帧流截成 45s 引发对账缺帧。
+                        // 否则裁剪器会把完整 60s 帧流截成 45s 引发对账缺帧；仅接受 `0.25..=4.0` 合理区间，
+                        // 越界或非有限值回退 `1.0` 以防异常 `.perf` 扭曲权威时长。
                         if let Some(dur) = raw_duration.filter(|v| v.is_finite() && *v > 0.0) {
                             let scale = time_scale
-                                .filter(|v| v.is_finite() && (0.05..=20.0).contains(v))
+                                .filter(|v| v.is_finite() && (0.25..=4.0).contains(v))
                                 .unwrap_or(1.0);
                             let wall_sec = f64::from(dur) / f64::from(scale);
                             if wall_sec.is_finite() && wall_sec > 0.0 {

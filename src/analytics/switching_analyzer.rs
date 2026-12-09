@@ -16,12 +16,97 @@ pub struct KillEvent {
     pub confirmed: bool,
 }
 
-/// 从帧序列中检测目标击杀事件（目标消失、血量归零或同 actor_id 瞬移重生）并估算 TTK
+/// 击杀因果守卫窗口（ms）：击杀判定帧之前这段时间内必须存在射击证据。
+///
+/// 「目标消失 / 血量归零」本身不是击杀——零开火时的目标槽位换批、回合重置、场景切换
+/// 都会让 Bot 从快照里消失（QA-BUG-004：零开火 10s、每 500ms 换一批 Actor 可伪造 304 击杀）。
+/// 只有在窗口内观测到开火 / 命中 / 伤害计数增量或左键按下，才认定该消失由射击造成。
+const KILL_EVIDENCE_WINDOW_MS: f64 = 250.0;
+
+/// 预计算「射击证据」=(时间戳, 帧索引)（按时间升序）：武器计数器正增量（开火 / 命中 / 伤害）或左键按下。
+///
+/// 计数器证据的口径与 `exporter::ai_coach_schema`（`compute_counter_spans` /
+/// `detect_beam_tracking_session`）**完全一致**：
+/// 1. `weapon_counter_valid == false` 的帧既不产生证据，也不更新基线（单帧无效读数回 0 后恢复
+///    不得被当成射击）；
+/// 2. 仅在**同武器**（任一 `weapon_actor_id == 0` 或两者相等）时计算正增量，换武器导致的计数跳升不算证据；
+/// 3. 计数器读数下降（回绕 / 重置）不算证据。
+///
+/// 证据同时携带**帧索引**：时间戳乱序 / 回拨时，帧 `k` 之后的帧可能带着更早的时间戳落进
+/// 判定窗口，仅按时间过滤会放行「事后证据」，因此 [`has_shot_evidence`] 必须额外校验帧索引。
+/// 收集完成后统一按 `f64::total_cmp` 升序排序，保证 `partition_point` 的二分查找前提成立
+/// （时间戳乱序 / 回拨帧是 `seed_mutation_stress_test` 明确覆盖的工况）。
+fn collect_shot_evidence_times(frames: &[WorldFrameSnapshot]) -> Vec<(f64, usize)> {
+    let mut out: Vec<(f64, usize)> = Vec::new();
+
+    let mut prev_valid: Option<&WorldFrameSnapshot> = None;
+    for (idx, f) in frames.iter().enumerate() {
+        let mut counter_delta = false;
+        if f.weapon_counter_valid {
+            if let Some(prev) = prev_valid {
+                let same_weapon = prev.weapon_actor_id == 0
+                    || f.weapon_actor_id == 0
+                    || prev.weapon_actor_id == f.weapon_actor_id;
+                counter_delta = same_weapon
+                    && (f.shots_fired_total > prev.shots_fired_total
+                        || f.shots_hit_total > prev.shots_hit_total
+                        || f.damage_total > prev.damage_total);
+            }
+            // 基线只跟随「有效读数帧」，无效帧不参与也不污染基线
+            prev_valid = Some(f);
+        }
+
+        // 左键证据覆盖**全部帧**（含 frames[0]）：首帧按下、次帧松开并完成击杀时不能漏判
+        if counter_delta || f.lmb_pressed {
+            let t = f.timestamp_ms;
+            if t.is_finite() {
+                out.push((t, idx));
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+/// 判定 `[start_ms, end_ms]` 窗口内是否存在**帧索引不晚于 `kill_frame_idx`** 的射击证据
+/// （`evidence` 需按时间升序）。
+///
+/// 帧索引约束用于禁止「帧 `k` 之后才出现的证据」为帧 `k` 的消失作证：时间戳乱序 / 回拨时，
+/// 后续帧可能带着更早的时间戳落进窗口，仅按时间过滤会把事后证据当成因果前置。
+/// 非有限窗口端点直接返回 `false`，**不得**退化为「整局至少存在一次射击证据」的放宽口径。
+fn has_shot_evidence(
+    evidence: &[(f64, usize)],
+    start_ms: f64,
+    end_ms: f64,
+    kill_frame_idx: usize,
+) -> bool {
+    if !start_ms.is_finite() || !end_ms.is_finite() {
+        return false;
+    }
+    let (start, end) = if start_ms <= end_ms {
+        (start_ms, end_ms)
+    } else {
+        (end_ms, start_ms)
+    };
+    let first = evidence.partition_point(|(t, _)| *t < start);
+    evidence[first..]
+        .iter()
+        .take_while(|(t, _)| *t <= end)
+        .any(|(_, frame_idx)| *frame_idx <= kill_frame_idx)
+}
+
+/// 从帧序列中检测目标击杀事件（目标消失、血量归零或同 actor_id 瞬移重生）并估算 TTK。
+///
+/// **因果前置条件**：击杀必须由射击造成——判定帧前 [`KILL_EVIDENCE_WINDOW_MS`]（含跨采集缺口时
+/// 向前扩展到上一帧）内必须存在开火 / 命中 / 伤害计数增量或左键按下证据；
+/// 否则目标消失只会记为「无射击证据」，不产生击杀事件。
 pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Vec<KillEvent> {
     if frames.len() < 2 {
         return Vec::new();
     }
 
+    let evidence = collect_shot_evidence_times(frames);
     let mut kills = Vec::new();
     let mut last_kill_t_ms: Option<f64> = None;
 
@@ -54,7 +139,28 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
             };
 
             if killed {
-                let t_kill = frames[k].timestamp_ms;
+                let t_prev = frames[k - 1].timestamp_ms;
+                let t_curr = frames[k].timestamp_ms;
+                // 非有限的判定帧时间戳无法定位击杀时刻，直接跳过，不得凭残缺时间轴生成击杀
+                if !t_curr.is_finite() {
+                    continue;
+                }
+                // 因果守卫：窗口起点取上一帧时间戳（覆盖跨采集缺口时缺失的那段时间）；
+                // 时间戳乱序 / 回拨时用 min/max 归一化，避免 `window_start > end` 窗口反转。
+                // 上一帧时间戳非有限（NaN / ±Inf）时不得让 min/max 把端点传播成非有限值，
+                // 只用 `[t_curr - KILL_EVIDENCE_WINDOW_MS, t_curr]` 建窗（绝不退化为整局）。
+                let (window_start, window_end) = if t_prev.is_finite() {
+                    (
+                        t_prev.min(t_curr) - KILL_EVIDENCE_WINDOW_MS,
+                        t_prev.max(t_curr),
+                    )
+                } else {
+                    (t_curr - KILL_EVIDENCE_WINDOW_MS, t_curr)
+                };
+                if !has_shot_evidence(&evidence, window_start, window_end, k) {
+                    continue;
+                }
+                let t_kill = t_curr;
                 // 计算 TTK：优先用距上一次击杀的时间差，首杀用首枪或对局起始到击杀的时间
                 let ttk_ms = if let Some(prev_t) = last_kill_t_ms {
                     Some((t_kill - prev_t).max(0.0) as f32)
@@ -228,7 +334,7 @@ mod tests {
 
     #[test]
     fn detect_kills_ignores_respawn_jump_across_capture_gap_and_records_final_kill_once() {
-        let frames = vec![
+        let mut frames = vec![
             bot_frame(0.0, 0.0, 1, false),
             // 跨 80ms 缺口且发生 >50cm 位移，不得误判为一次击杀
             bot_frame(80.0, 200.0, 1, false),
@@ -237,9 +343,206 @@ mod tests {
             bot_frame(84.0, 200.0, 0, false),
             bot_frame(86.0, 200.0, 0, false),
         ];
+        // 末杀由一次开火造成：给判定帧补上开火计数增量（因果守卫的前置条件）
+        frames[3].shots_fired_total = 1;
         let kills = detect_kills(&frames, &[]);
         assert_eq!(kills.len(), 1);
         assert_eq!(kills[0].frame_idx, 3);
         assert!(kills[0].confirmed);
+    }
+
+    /// QA-BUG-004 回归：零射击证据时目标消失不得记为击杀。
+    #[test]
+    fn detect_kills_requires_shot_evidence() {
+        let frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(2.0, 0.0, 1, false),
+            bot_frame(4.0, 0.0, 0, false),
+            bot_frame(6.0, 0.0, 0, false),
+        ];
+        assert!(
+            detect_kills(&frames, &[]).is_empty(),
+            "零开火 / 零命中 / 零伤害且左键未按下时，目标消失不得产生击杀"
+        );
+    }
+
+    /// QA-BUG-004 回归：左键按下可作为击杀因果证据，真实对局不应被误杀。
+    #[test]
+    fn detect_kills_accepts_kill_backed_by_shot_evidence() {
+        let mut frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(2.0, 0.0, 1, false),
+            bot_frame(4.0, 0.0, 0, false),
+        ];
+        frames[2].lmb_pressed = true;
+        let kills = detect_kills(&frames, &[]);
+        assert_eq!(kills.len(), 1, "左键按下的击杀必须保留");
+        assert_eq!(kills[0].frame_idx, 2);
+    }
+
+    /// QA-BUG-004 回归：开火计数增量可作为击杀因果证据。
+    #[test]
+    fn detect_kills_accepts_kill_backed_by_counter_delta() {
+        let mut frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(2.0, 0.0, 1, false),
+            bot_frame(4.0, 0.0, 0, false),
+        ];
+        frames[2].shots_hit_total = 3;
+        let kills = detect_kills(&frames, &[]);
+        assert_eq!(kills.len(), 1, "命中计数增量的击杀必须保留");
+        assert_eq!(kills[0].frame_idx, 2);
+    }
+
+    /// QA-BUG-004 返工回归 ①：单帧 `weapon_counter_valid = false` 读数回 0 后恢复，
+    /// **不得**被当成射击证据（与 `ai_coach_schema` 的 `prev_valid` 口径一致）。
+    #[test]
+    fn detect_kills_ignores_counter_recovery_after_invalid_frame() {
+        let mut frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(2.0, 0.0, 1, false),
+            bot_frame(4.0, 0.0, 1, false),
+            bot_frame(6.0, 0.0, 1, false),
+            bot_frame(8.0, 0.0, 0, false),
+        ];
+        // 基线：前两帧有效且计数为 5
+        frames[0].shots_fired_total = 5;
+        frames[1].shots_fired_total = 5;
+        // 第 3 帧无效读数回 0；第 4 帧恢复为 5（无真实增量）
+        frames[2].weapon_counter_valid = false;
+        frames[2].shots_fired_total = 0;
+        frames[3].shots_fired_total = 5;
+
+        assert!(
+            detect_kills(&frames, &[]).is_empty(),
+            "无效读数回 0 后的恢复不得伪造射击证据，目标消失不得产生击杀"
+        );
+    }
+
+    /// QA-BUG-004 返工回归 ②：换武器导致的计数器跳升**不得**被当成射击证据。
+    #[test]
+    fn detect_kills_ignores_counter_jump_across_weapon_switch() {
+        let mut frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(2.0, 0.0, 1, false),
+            bot_frame(4.0, 0.0, 0, false),
+        ];
+        frames[0].weapon_actor_id = 1;
+        frames[0].shots_fired_total = 0;
+        // 换到另一把武器实例：计数从 0 跳到 500，但不是玩家在本窗口内的射击
+        frames[1].weapon_actor_id = 2;
+        frames[1].shots_fired_total = 500;
+        frames[2].weapon_actor_id = 2;
+        frames[2].shots_fired_total = 500;
+
+        assert!(
+            detect_kills(&frames, &[]).is_empty(),
+            "换武器导致的计数跳升不得伪造击杀"
+        );
+    }
+
+    /// 帧索引绑定回归：判定帧之后才出现的射击证据不得为「更早的消失」作证。
+    #[test]
+    fn detect_kills_rejects_evidence_from_frames_after_disappearance() {
+        let mut frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(2.0, 0.0, 1, false),
+            bot_frame(4.0, 0.0, 0, false),
+            // 时间戳回拨到窗口内（3.8 < 窗口末端 4.0），但帧索引晚于判定帧 k=2
+            bot_frame(3.8, 0.0, 0, false),
+        ];
+        frames[3].lmb_pressed = true;
+
+        let evidence = collect_shot_evidence_times(&frames);
+        assert_eq!(evidence.len(), 1);
+        assert!(
+            detect_kills(&frames, &[]).is_empty(),
+            "仅消失帧之后的后续帧开火时不得判杀（禁止用帧 k 之后的帧为帧 k 的消失作证）"
+        );
+    }
+
+    /// 非有限时间戳负例：NaN / ±Inf 判定帧不得生成击杀。
+    #[test]
+    fn detect_kills_rejects_non_finite_kill_timestamp() {
+        for t_bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut frames = vec![
+                bot_frame(0.0, 0.0, 1, false),
+                bot_frame(2.0, 0.0, 1, false),
+                bot_frame(t_bad, 0.0, 0, false),
+                bot_frame(6.0, 0.0, 0, false),
+            ];
+            frames[1].lmb_pressed = true;
+            assert!(
+                !collect_shot_evidence_times(&frames).is_empty(),
+                "应采到有限前帧的左键证据"
+            );
+            assert!(
+                detect_kills(&frames, &[]).is_empty(),
+                "判定帧时间戳 {t_bad} 非有限时不得生成击杀"
+            );
+        }
+    }
+
+    /// 非有限上一帧时间戳：窗口必须收缩为 `[t_curr - WINDOW, t_curr]`，不得放宽到整局。
+    #[test]
+    fn detect_kills_with_non_finite_prev_timestamp_uses_bounded_window() {
+        for t_prev_bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut frames = vec![
+                bot_frame(0.0, 0.0, 1, false),
+                bot_frame(t_prev_bad, 0.0, 1, false),
+                bot_frame(1000.0, 0.0, 0, false),
+            ];
+            // 整局唯一的射击证据在 t=0，远在 [750, 1000] 窗口之外
+            frames[0].lmb_pressed = true;
+            assert!(
+                detect_kills(&frames, &[]).is_empty(),
+                "t_prev={t_prev_bad} 非有限时不得放宽到整局射击证据，早于窗口的射击不得作证"
+            );
+
+            // 同一场景把左键证据放到判定帧本身，窗口内证据必须正常判杀
+            frames[2].lmb_pressed = true;
+            let kills = detect_kills(&frames, &[]);
+            assert_eq!(
+                kills.len(),
+                1,
+                "t_prev={t_prev_bad} 非有限时，窗口 [t_curr - 250, t_curr] 内的判定帧证据必须正常判杀"
+            );
+            assert_eq!(kills[0].frame_idx, 2);
+        }
+    }
+
+    /// QA-BUG-004 返工回归 ③：时间戳乱序 / 回拨帧不得破坏守卫（证据须排序、窗口不得反转）。
+    ///
+    /// 证据原始收集顺序为 490 → 10 → 5（含 **2 个逆序证据点**）；删掉 `collect_shot_evidence_times`
+    /// 的排序后 `has_shot_evidence` 的 `partition_point` 前提被破坏，本用例必然失败。
+    #[test]
+    fn detect_kills_survives_out_of_order_timestamps() {
+        let mut frames = vec![
+            bot_frame(0.0, 0.0, 1, false),
+            bot_frame(490.0, 0.0, 1, false),
+            // 时间轴回拨：后续帧时间戳早于上一帧（逆序证据点 ①）
+            bot_frame(10.0, 0.0, 1, false),
+            // 再次回拨（逆序证据点 ②）
+            bot_frame(5.0, 0.0, 1, false),
+            bot_frame(12.0, 0.0, 0, false),
+        ];
+        frames[1].shots_fired_total = 1;
+        frames[2].shots_fired_total = 2;
+        frames[3].shots_fired_total = 3;
+
+        let evidence = collect_shot_evidence_times(&frames);
+        assert_eq!(evidence.len(), 3);
+        assert!(
+            evidence.windows(2).all(|w| w[0].0 <= w[1].0),
+            "证据时间戳必须升序（`has_shot_evidence` 的二分查找前提）：{evidence:?}"
+        );
+
+        let kills = detect_kills(&frames, &[]);
+        assert_eq!(
+            kills.len(),
+            1,
+            "乱序时间戳下窗口不得反转，真实射击证据支撑的击杀必须保留"
+        );
+        assert_eq!(kills[0].frame_idx, 4);
     }
 }

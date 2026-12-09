@@ -132,8 +132,11 @@ struct UidAllocator {
 }
 
 impl UidAllocator {
-    /// 登记（或复用）一个目标，返回其 UID。
-    fn uid_for(&mut self, bot: &BotSnapshot) -> u16 {
+    /// 登记（或复用）一个目标，返回其 UID；达到 `u16::MAX` 容量上限时返回 `None`。
+    ///
+    /// 目录只增不减，达到上限后必须拒绝登记新几何，避免 `(len + 1) as u16` 回绕为 0 或复用已有 UID，
+    /// 破坏 `target_uid` 唯一、非零且 `meta(uid) == catalog[uid - 1]` 的约定。
+    fn uid_for(&mut self, bot: &BotSnapshot) -> Option<u16> {
         let collider_kind = if bot.collider_kind <= replay_collider_kind::BOX {
             // 0 Sphere / 1 Capsule / 2 Box 都是采样层写入的显式契约值；
             // 不能再因 half_height 与 radius 略有偏差，把显式 Sphere 改判为 Capsule。
@@ -145,7 +148,11 @@ impl UidAllocator {
         let key = target_geom_key(bot, collider_kind);
         if let Some(&uid) = self.by_geometry.get(&key) {
             self.last_by_actor.insert(bot.actor_id, uid);
-            return uid;
+            return Some(uid);
+        }
+        if self.catalog.len() >= u16::MAX as usize {
+            // 目录已满（下一个 UID 会回绕成 0）：不登记、不写 last_by_actor
+            return None;
         }
         let uid = (self.catalog.len() + 1) as u16;
         self.by_geometry.insert(key, uid);
@@ -161,7 +168,7 @@ impl UidAllocator {
             },
             anchor_pos_cm: quantize_cm(bot.pos),
         });
-        uid
+        Some(uid)
     }
 
     /// 查询已登记目标的 UID（未登记返回 `None`）。
@@ -188,6 +195,40 @@ impl UidAllocator {
             return None;
         }
         self.catalog.get(uid as usize - 1)
+    }
+}
+
+/// 追加一帧到回放序列，并统一处理 `MAX_REPLAY_FRAMES` 环形截断。
+///
+/// 截断时必须把当前存活集合与所有目标的零阶保持位置烘焙到新队首帧（P2 修复）：
+/// 否则 `ReplaySequence::build` 从新队首重建时会丢失存活靶标或回退到初始 `anchor_pos_cm`。
+/// 不能只看被弹出帧的 `moved_deltas`：目标可能更早移动、随后静止，弹出帧本身为空。
+///
+/// 抽成独立函数的原因：>65535ms 空洞的「零阶保持桥接帧」与正常帧必须走**完全一致**的
+/// 截断语义，避免两条路径在边界上分叉。
+fn push_replay_frame(
+    out_frames: &mut VecDeque<ReplayFrameTuple>,
+    tuple: ReplayFrameTuple,
+    last_alive: &[u16],
+    last_reported_delta: &HashMap<u16, [i16; 3]>,
+    truncated_window: &mut bool,
+) {
+    out_frames.push_back(tuple);
+    if out_frames.len() > MAX_REPLAY_FRAMES && out_frames.pop_front().is_some() {
+        *truncated_window = true;
+        if let Some(new_front) = out_frames.front_mut() {
+            if new_front.4.is_empty() {
+                new_front.4 = last_alive.to_vec();
+            }
+            for (u, d) in last_reported_delta.iter() {
+                if !last_alive.contains(u) {
+                    continue;
+                }
+                if !new_front.5.iter().any(|(nu, _, _, _)| nu == u) {
+                    new_front.5.push((*u, d[0], d[1], d[2]));
+                }
+            }
+        }
     }
 }
 
@@ -226,6 +267,9 @@ pub fn build_session_replay(
     let mut truncated_window = false;
     // 每个 target_uid 上一次写入 moved_deltas 的相对 anchor 偏移，实现零阶保持（Zero-Order Hold）。
     let mut last_reported_delta: HashMap<u16, [i16; 3]> = HashMap::new();
+    // 上一次写入的主目标 UID 与相机朝向：桥接帧沿用它们以保持空洞期间的零阶保持状态
+    let mut last_primary: u16 = 0;
+    let mut last_cam_rot: Option<(i16, i16)> = None;
 
     for frame in frames {
         let n_bots = (frame.active_bots_count as usize).min(frame.bots.len());
@@ -235,31 +279,52 @@ pub fn build_session_replay(
         }
         let t_ms = frame.timestamp_ms;
         let target_t_ms = t_ms.max(0.0).round().clamp(0.0, u32::MAX as f64) as u32;
-        let dt_ms = match last_record_t {
-            Some(prev_t) => {
-                if t_ms - prev_t < DEFAULT_REPLAY_INTERVAL_MS as f64 {
-                    continue;
-                }
-                // 误差扩散累计整数时间戳：确保任意中间帧相对真实 timestamp_ms 误差 ≤ 0.5 ms
-                target_t_ms.saturating_sub(emitted_t_ms).min(u16::MAX as u32) as u16
+        if let Some(prev_t) = last_record_t {
+            if t_ms - prev_t < DEFAULT_REPLAY_INTERVAL_MS as f64 {
+                continue;
             }
-            // 首帧：距本局起点的偏移（时间戳归零后通常为 0）
-            None => target_t_ms.min(u16::MAX as u32) as u16,
-        };
+        }
+        // 误差扩散累计整数时间戳：确保任意中间帧相对真实 timestamp_ms 误差 ≤ 0.5 ms
+        let mut delta_ms = target_t_ms.saturating_sub(emitted_t_ms);
+        let cur_pitch = quantize_angle(frame.cam_rot[0], 90.0);
+        let cur_yaw = quantize_angle(frame.cam_rot[1], 180.0);
+        let (bridge_pitch, bridge_yaw) = last_cam_rot.unwrap_or((cur_pitch, cur_yaw));
+        // `dt_ms` 为 `u16`，>65535ms 空洞需先补零阶保持桥接帧走完时间轴，确保与 `cam_keys` / `events` 绝对时间对齐。
+        while delta_ms > u16::MAX as u32 {
+            push_replay_frame(
+                &mut out_frames,
+                ReplayFrameTuple(
+                    u16::MAX,
+                    bridge_pitch,
+                    bridge_yaw,
+                    last_primary,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                &last_alive,
+                &last_reported_delta,
+                &mut truncated_window,
+            );
+            emitted_t_ms = emitted_t_ms.saturating_add(u16::MAX as u32);
+            delta_ms -= u16::MAX as u32;
+        }
+        let dt_ms = delta_ms as u16;
         emitted_t_ms = emitted_t_ms.saturating_add(dt_ms as u32);
         last_record_t = Some(t_ms);
 
         let bots = &frame.bots[..n_bots];
 
         // 1) 存活集合（升序去重，便于跨帧比较）
-        let mut alive: Vec<u16> = bots.iter().map(|b| alloc.uid_for(b)).collect();
+        let mut alive: Vec<u16> = bots.iter().filter_map(|b| alloc.uid_for(b)).collect();
         alive.sort_unstable();
         alive.dedup();
 
         // 2) 相对锚点偏移的零阶保持增量：仅当相对上一次上报位置变化超过阈值时才写入。
         let mut moved: Vec<(u16, i16, i16, i16)> = Vec::new();
         for bot in bots {
-            let uid = alloc.uid_for(bot);
+            let Some(uid) = alloc.uid_for(bot) else {
+                continue;
+            };
             let Some(meta) = alloc.meta(uid) else {
                 continue;
             };
@@ -286,12 +351,15 @@ pub fn build_session_replay(
         // 3) 主目标：与准星夹角最小者（与 `lock_intended_target` 的几何口径一致）
         let mut primary: Option<(u16, f64)> = None;
         for bot in bots {
-            let uid = alloc.uid_for(bot);
+            let Some(uid) = alloc.uid_for(bot) else {
+                continue;
+            };
             let angle = sightline_angle_deg(frame.cam_pos, frame.cam_rot, bot.pos);
             if primary.map(|(_, best)| angle < best).unwrap_or(true) {
                 primary = Some((uid, angle));
             }
         }
+        last_primary = primary.map(|(uid, _)| uid).unwrap_or(0);
 
         // 4) 相机稀疏关键帧
         let cam = quantize_cm(frame.cam_pos);
@@ -317,36 +385,21 @@ pub fn build_session_replay(
             Vec::new()
         };
 
-        out_frames.push_back(ReplayFrameTuple(
-            dt_ms,
-            quantize_angle(frame.cam_rot[0], 90.0),
-            quantize_angle(frame.cam_rot[1], 180.0),
-            primary.map(|(uid, _)| uid).unwrap_or(0),
-            alive_field,
-            moved,
-        ));
-        if out_frames.len() > MAX_REPLAY_FRAMES {
-            if let Some(popped) = out_frames.pop_front() {
-                truncated_window = true;
-                // P2 修复：把当前存活集合与所有目标的零阶保持位置烘焙到新队首帧，
-                // 防止 ReplaySequence::build 从新队首重建时丢失存活靶标或回退到初始 anchor_pos_cm。
-                // 不能只看被弹出帧的 moved_deltas：目标可能更早移动、随后静止，弹出帧本身为空。
-                if let Some(new_front) = out_frames.front_mut() {
-                    if new_front.4.is_empty() {
-                        new_front.4 = last_alive.clone();
-                    }
-                    for (u, d) in last_reported_delta.iter() {
-                        if !last_alive.contains(u) {
-                            continue;
-                        }
-                        if !new_front.5.iter().any(|(nu, _, _, _)| nu == u) {
-                            new_front.5.push((*u, d[0], d[1], d[2]));
-                        }
-                    }
-                }
-                let _ = popped; // 弹出帧仅用于触发截断标记
-            }
-        }
+        push_replay_frame(
+            &mut out_frames,
+            ReplayFrameTuple(
+                dt_ms,
+                cur_pitch,
+                cur_yaw,
+                primary.map(|(uid, _)| uid).unwrap_or(0),
+                alive_field,
+                moved,
+            ),
+            &last_alive,
+            &last_reported_delta,
+            &mut truncated_window,
+        );
+        last_cam_rot = Some((cur_pitch, cur_yaw));
     }
 
     if out_frames.is_empty() {
@@ -1031,16 +1084,71 @@ mod tests {
             collider_kind: replay_collider_kind::SPHERE,
             ..Default::default()
         };
-        let u1 = alloc.uid_for(&bot);
+        let u1 = alloc
+            .uid_for(&bot)
+            .expect("容量未满时应分配 UID");
         // 同一 Actor 被复用/重生后半径变化：必须分配新 UID，不能沿用旧几何。
         bot.radius = 85.0;
         bot.half_height = 100.0;
         bot.collider_kind = replay_collider_kind::CAPSULE;
-        let u2 = alloc.uid_for(&bot);
+        let u2 = alloc
+            .uid_for(&bot)
+            .expect("容量未满时应分配 UID");
         assert_ne!(u1, u2, "几何版本变化必须分配不同 UID");
-        assert_eq!(alloc.uid_for(&bot), u2, "相同几何应复用 UID");
+        assert_eq!(
+            alloc.uid_for(&bot),
+            Some(u2),
+            "相同几何应复用 UID"
+        );
         assert_eq!(alloc.catalog.len(), 2);
         assert_eq!(alloc.uid_of_bot(&bot), Some(u2));
+    }
+
+    #[test]
+    fn test_uid_allocator_caps_at_u16_max_without_wrapping() {
+        let mut alloc = UidAllocator::default();
+        for i in 0..u64::from(u16::MAX) {
+            let bot = BotSnapshot {
+                actor_id: 1 + i,
+                radius: 30.0,
+                half_height: 30.0,
+                collider_kind: replay_collider_kind::SPHERE,
+                ..Default::default()
+            };
+            let uid = alloc
+                .uid_for(&bot)
+                .expect("容量未满时应分配 UID");
+            assert_eq!(u64::from(uid), i + 1);
+            assert_eq!(alloc.meta(uid).map(|m| m.target_uid), Some(uid));
+        }
+        assert_eq!(alloc.catalog.len(), u16::MAX as usize);
+
+        let overflow_bot = BotSnapshot {
+            actor_id: u64::from(u16::MAX) + 100,
+            radius: 30.0,
+            half_height: 30.0,
+            collider_kind: replay_collider_kind::SPHERE,
+            ..Default::default()
+        };
+        assert_eq!(
+            alloc.uid_for(&overflow_bot),
+            None,
+            "达到 u16::MAX 上限后应拒绝新几何而非回绕"
+        );
+        assert_eq!(alloc.catalog.len(), u16::MAX as usize);
+
+        let existing_bot = BotSnapshot {
+            actor_id: 1,
+            radius: 30.0,
+            half_height: 30.0,
+            collider_kind: replay_collider_kind::SPHERE,
+            ..Default::default()
+        };
+        assert_eq!(
+            alloc.uid_for(&existing_bot),
+            Some(1),
+            "目录满后已登记目标仍应正常复用 UID"
+        );
     }
 
     #[test]

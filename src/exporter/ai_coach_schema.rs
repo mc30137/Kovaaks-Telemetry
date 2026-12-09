@@ -44,6 +44,21 @@ const BEAM_MAX_MEDIAN_AUTO_MS: f64 = 75.0;
 const BEAM_AUTO_REGULARITY_TOL: f64 = 0.10;
 /// 定频自动/变速光束签名：落在固定射速时钟窗口内的事件间隔最小占比（80%）
 const BEAM_AUTO_REGULARITY_MIN_RATIO: f64 = 0.80;
+/// 定频自动/变速光束签名（连续性判据）：超过「中位间隔 × 该倍数」且不小于下限的间隔视为停火断档
+const BEAM_AUTO_GAP_MULTIPLIER: f64 = 8.0;
+/// 定频自动/变速光束签名（连续性判据）：停火断档的绝对下限（ms），防止极小中位数把正常抖动算成断档
+const BEAM_AUTO_GAP_FLOOR_MS: f64 = 250.0;
+/// 定频自动/变速光束签名（连续性判据）：断档累计时长占事件总跨度的最大比例（35%）。
+///
+/// 光束的物理定义是「整局持续开火」，而固定射速的**离散点射 / 转火**同样能拿到极稳定的节拍
+/// （通常断档占 50%–85%，例如 900 RPM 连射 20 发后停火 6 秒找下一个目标）。
+/// 放宽至 35% 可阻断离散点射，同时容忍 75% 慢放光束场景中的换弹（约 17%）与短暂松键停火。
+const BEAM_AUTO_MAX_SILENCE_RATIO: f64 = 0.35;
+/// 定频自动/变速光束签名（覆盖率判据）：开火事件首尾跨度占整局帧窗跨度的最小比例。
+///
+/// 排除「30 发连射 1.8 秒后整局不再开火」这类短促爆发 —— 它没有任何间隔能体现断档，
+/// 只能靠覆盖率识别。
+const BEAM_AUTO_MIN_COVERAGE_RATIO: f64 = 0.50;
 
 fn percentile_f32(sorted: &[f32], p: f64) -> f32 {
     if sorted.is_empty() {
@@ -128,6 +143,51 @@ fn median_f64(values: &[f64]) -> Option<f64> {
     }
 }
 
+/// 连续性守卫（签名一 / 二 / 三共用）：光束的物理定义是「整局持续开火」。
+///
+/// 1. 覆盖率：开火事件首尾跨度必须覆盖整局帧窗 ≥ [`BEAM_AUTO_MIN_COVERAGE_RATIO`]；
+/// 2. 断档占比：超过「中位 × [`BEAM_AUTO_GAP_MULTIPLIER`] 倍（且 ≥ [`BEAM_AUTO_GAP_FLOOR_MS`]）」
+///    的停火间隔累计不得超过事件总跨度的 [`BEAM_AUTO_MAX_SILENCE_RATIO`]。
+///
+/// QA-BUG-005：签名一 / 二原先只看间隔中位数，导致「高频爆发 + 长停火」的离散点射
+/// （中位间隔极小、但大部分时间是停火）被误判为连续光束并清空逐发数据；
+/// 现统一叠加本守卫，签名三不再单独内联实现。
+fn passes_beam_continuity_guard(
+    frames: &[WorldFrameSnapshot],
+    inc_timestamps: &[f64],
+    intervals_ms: &[f64],
+    median_interval_ms: f64,
+) -> bool {
+    // 判据 1：覆盖率（开火跨度 / 帧窗跨度）
+    let coverage_ok = match (
+        inc_timestamps.first(),
+        inc_timestamps.last(),
+        frames.first(),
+        frames.last(),
+    ) {
+        (Some(first_t), Some(last_t), Some(first_f), Some(last_f)) => {
+            let session_span = last_f.timestamp_ms - first_f.timestamp_ms;
+            let fire_span = last_t - first_t;
+            session_span > 0.0
+                && fire_span > 0.0
+                && fire_span / session_span >= BEAM_AUTO_MIN_COVERAGE_RATIO
+        }
+        _ => false,
+    };
+
+    // 判据 2：停火断档累计占比
+    let gap_threshold =
+        (median_interval_ms * BEAM_AUTO_GAP_MULTIPLIER).max(BEAM_AUTO_GAP_FLOOR_MS);
+    let total_ms: f64 = intervals_ms.iter().sum();
+    let silence_ms: f64 = intervals_ms
+        .iter()
+        .filter(|&&dt| dt > gap_threshold)
+        .sum();
+    let continuity_ok = total_ms > 0.0 && silence_ms / total_ms <= BEAM_AUTO_MAX_SILENCE_RATIO;
+
+    coverage_ok && continuity_ok
+}
+
 /// 基于武器计数器写入特征判定是否为「连续光束武器跟靶会话」。
 ///
 /// 实机标定（500Hz / dt ≈ 2ms 采样，`output/sessions/2026-11-22` 全部会话）：
@@ -138,11 +198,15 @@ fn median_f64(values: &[f64]) -> Option<f64> {
 /// | Whisphere Viscose（光束，`+10` 批量写） | 29730 | 2991 | 20.6 ms |
 /// | 1wall 6Targets（点击） | 102 | 102 | 563 ms |
 ///
-/// 因此采用两条互不依赖的签名，任一成立即判定为连续光束：
+/// 因此采用三条互不依赖的签名，任一成立即判定为连续光束：
 /// - **高频连发签名**：增量事件间隔中位数 ≤ 25ms。光束武器每个 tick（约 10–20ms）写入 1 发，
 ///   单帧增量恒为 1，`span == 事件数`，无法用跨度比识别；而人手点击中位间隔 ≥ 380ms；
 /// - **批量写入签名**：中位间隔 ≤ 45ms 且单帧增量 ≥ 2 的事件占比 ≥ 50%、总跨度 > 事件数 × 2，
-///   覆盖引擎按 `+N` 批量写内存的光束武器（如 Whisphere 每批约 +10）。
+///   覆盖引擎按 `+N` 批量写内存的光束武器（如 Whisphere 每批约 +10）；
+/// - **定频自动/变速光束签名**：中位间隔 ≤ 75ms 且落在中位 ±10% 窗口内的间隔占比 ≥ 80%。
+///
+/// **三条签名必须同时通过 [`passes_beam_continuity_guard`]**：高频爆发 + 长停火的离散点射
+/// 同样能拿到极小的中位间隔与极稳定的节拍（QA-BUG-005），只靠中位数会把逐发数据整片清空。
 ///
 /// 判定完全不依赖 `tracking_analysis.applicable`，避免把「移动靶 + 离散点射」（Pasu）误判为连续光束。
 pub(crate) fn detect_beam_tracking_session(
@@ -192,8 +256,12 @@ pub(crate) fn detect_beam_tracking_session(
         return false;
     };
 
+    // 连续性守卫只依赖时间轴，与具体签名无关，先算一次复用
+    let continuity_ok =
+        passes_beam_continuity_guard(frames, &inc_timestamps, &intervals_ms, median_interval_ms);
+
     // 签名一：高频连发（SmoothBot / VT Controlsphere 型）
-    if median_interval_ms <= BEAM_MAX_MEDIAN_TICK_MS {
+    if median_interval_ms <= BEAM_MAX_MEDIAN_TICK_MS && continuity_ok {
         return true;
     }
 
@@ -207,6 +275,7 @@ pub(crate) fn detect_beam_tracking_session(
         if span_matches_batch_inc
             && span_matches_batch_proj
             && batch_ratio >= BEAM_BATCH_EVENT_RATIO_MIN
+            && continuity_ok
         {
             return true;
         }
@@ -220,7 +289,7 @@ pub(crate) fn detect_beam_tracking_session(
             .filter(|&&dt| (dt - median_interval_ms).abs() <= tol)
             .count();
         let regular_ratio = regular_count as f64 / intervals_ms.len() as f64;
-        if regular_ratio >= BEAM_AUTO_REGULARITY_MIN_RATIO {
+        if regular_ratio >= BEAM_AUTO_REGULARITY_MIN_RATIO && continuity_ok {
             return true;
         }
     }
