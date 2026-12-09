@@ -928,6 +928,55 @@ pub fn parse_color_text_str(raw: &str) -> Option<[u8; 3]> {
     }
 }
 
+#[inline]
+fn linear_to_srgb_u8(c: f64) -> u8 {
+    let lin = c.clamp(0.0, 1.0);
+    let srgb = if lin <= 0.0031308 {
+        12.92 * lin
+    } else {
+        1.055 * lin.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// 解析 UE4 `vectorSettings`（`FLinearColor` 0.0..=1.0 线性空间）并转为 sRGB `[u8; 3]`。
+fn parse_linear_vector_rgb(val: &serde_json::Value) -> Option<[u8; 3]> {
+    let convert_lin = |r: f64, g: f64, b: f64| -> Option<[u8; 3]> {
+        if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+            return None;
+        }
+        if r <= 1.001 && g <= 1.001 && b <= 1.001 {
+            Some([linear_to_srgb_u8(r), linear_to_srgb_u8(g), linear_to_srgb_u8(b)])
+        } else {
+            Some([
+                r.round().clamp(0.0, 255.0) as u8,
+                g.round().clamp(0.0, 255.0) as u8,
+                b.round().clamp(0.0, 255.0) as u8,
+            ])
+        }
+    };
+    match val {
+        serde_json::Value::Object(map) => {
+            let get_num = |keys: &[&str]| -> Option<f64> {
+                for k in keys {
+                    if let Some(v) = map.get(*k).and_then(|v| v.as_f64()) {
+                        return Some(v);
+                    }
+                }
+                None
+            };
+            let r = get_num(&["R", "r", "X", "x"])?;
+            let g = get_num(&["G", "g", "Y", "y"])?;
+            let b = get_num(&["B", "b", "Z", "z"])?;
+            convert_lin(r, g, b)
+        }
+        serde_json::Value::Array(arr) if arr.len() >= 3 => {
+            convert_lin(arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?)
+        }
+        _ => parse_flexible_rgb(val),
+    }
+}
+
 fn classify_palette_key(key: &str, rgb: [u8; 3], palette: &mut DetectedKovaaksPalette) -> bool {
     let low = key.to_ascii_lowercase();
     if low.contains("wall") && !low.contains("rough") && !low.contains("metal") && !low.contains("scale") {
@@ -947,7 +996,12 @@ fn classify_palette_key(key: &str, rgb: [u8; 3], palette: &mut DetectedKovaaksPa
     {
         palette.sky_rgb = rgb;
         true
-    } else if low.contains("enemybody") && !low.contains("hit") {
+    } else if low.contains("enemybody")
+        && !low.contains("hit")
+        && !low.contains("lookat")
+        && !low.contains("glow")
+        && !low.contains("outline")
+    {
         palette.target_rgb = Some(rgb);
         true
     } else {
@@ -962,13 +1016,36 @@ pub fn parse_primary_user_settings_palette(content: &str) -> Option<DetectedKova
     let mut pal = DetectedKovaaksPalette::default();
     let mut hit_any = false;
 
+    let mut allow_enemy_body_override = true;
+    for bool_sec in ["booleanSettings", "mBooleanSettings", "BooleanSettings"] {
+        if let Some(sec) = obj.get(bool_sec).and_then(|v| v.as_object()) {
+            for (k, v) in sec {
+                if k.to_ascii_lowercase().contains("overrideenemybodycolor") {
+                    if let Some(b) = v.as_bool() {
+                        allow_enemy_body_override = b;
+                    }
+                }
+            }
+        }
+    }
+
+    // 先读 vectorSettings（FLinearColor → sRGB），再读 colorSettings（显式 sRGB SkyColor 优先于 CeilingColor）
+    for section_key in ["vectorSettings", "mVectorSettings", "VectorSettings"] {
+        if let Some(sec) = obj.get(section_key).and_then(|v| v.as_object()) {
+            for (k, v) in sec {
+                if let Some(rgb) = parse_linear_vector_rgb(v) {
+                    if classify_palette_key(k, rgb, &mut pal) {
+                        hit_any = true;
+                    }
+                }
+            }
+        }
+    }
+
     for section_key in [
         "colorSettings",
         "mColorSettings",
         "ColorSettings",
-        "vectorSettings",
-        "mVectorSettings",
-        "VectorSettings",
         "stringSettings",
     ] {
         if let Some(sec) = obj.get(section_key).and_then(|v| v.as_object()) {
@@ -980,6 +1057,10 @@ pub fn parse_primary_user_settings_palette(content: &str) -> Option<DetectedKova
                 }
             }
         }
+    }
+
+    if !allow_enemy_body_override {
+        pal.target_rgb = None;
     }
 
     if hit_any {
@@ -1093,5 +1174,50 @@ mod pitch_regression_tests {
             })
             .collect();
         assert!(estimate_empirical_pitch_from_frames(&reversed, 800).is_none());
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    #[test]
+    fn parse_palette_respects_enemy_body_over_lookat_and_converts_linear_srgb() {
+        let json = r#"{
+            "booleanSettings": {
+                "EBooleanSettingId::OverrideEnemyBodyColor": true
+            },
+            "vectorSettings": {
+                "EVectorSettingId::CeilingColor": { "x": 0.212231, "y": 0.212231, "z": 0.212231 },
+                "EVectorSettingId::EnemyBodyColor": { "x": 0.029557, "y": 0.029557, "z": 0.029557 },
+                "EVectorSettingId::EnemyBodyColorOnHit": { "x": 1, "y": 1, "z": 1 },
+                "EVectorSettingId::EnemyBodyColorOnLookAt": { "x": 1, "y": 1, "z": 0 },
+                "EVectorSettingId::FloorColor": { "x": 0.5, "y": 0.5, "z": 0.5 },
+                "EVectorSettingId::WallColor": { "x": 0.5, "y": 0.5, "z": 0.5 }
+            },
+            "colorSettings": {
+                "EColorSettingId::SkyColor": { "r": 112, "g": 146, "b": 190, "a": 255 }
+            }
+        }"#;
+        let pal = parse_primary_user_settings_palette(json).expect("应成功解析 KovaaK's 配色");
+        assert_eq!(pal.target_rgb, Some([48, 48, 48]));
+        assert_eq!(pal.sky_rgb, [112, 146, 190]);
+        assert_eq!(pal.wall_rgb, [188, 188, 188]);
+        assert_eq!(pal.floor_rgb, [188, 188, 188]);
+    }
+
+    #[test]
+    fn parse_palette_clears_target_rgb_when_override_disabled() {
+        let json = r#"{
+            "booleanSettings": {
+                "EBooleanSettingId::OverrideEnemyBodyColor": false
+            },
+            "vectorSettings": {
+                "EVectorSettingId::EnemyBodyColor": { "x": 0.8, "y": 0.1, "z": 0.1 },
+                "EVectorSettingId::WallColor": { "x": 0.2, "y": 0.2, "z": 0.2 }
+            }
+        }"#;
+        let pal = parse_primary_user_settings_palette(json).expect("应成功解析墙色并忽略靶体覆盖");
+        assert_eq!(pal.target_rgb, None);
     }
 }

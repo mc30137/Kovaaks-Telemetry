@@ -333,6 +333,9 @@ pub struct AppSettings {
     /// 回放面板：用户自定义 3D 天空/深景底色 `[R, G, B]`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_custom_sky_rgb: Option<[u8; 3]>,
+    /// 回放面板：用户自定义 3D 目标靶体颜色 `[R, G, B]`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_custom_target_rgb: Option<[u8; 3]>,
     /// 界面配色预设（纯视觉层；`#[serde(default)]` 保证旧配置无缝升级）
     #[serde(default)]
     pub accent_preset: AccentPreset,

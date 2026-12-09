@@ -275,6 +275,7 @@ pub struct ReplaySequence {
     pub trace_2d_kills: Vec<KillTraceSegment2D>,
     pub(crate) performance: ReplayPerformance,
     pub(crate) source_start_ms: Option<u32>,
+    pub(crate) spatial_overlay: crate::gui::replay_spatial_overlay::SpatialShotOverlayData,
 }
 
 /// 居中平滑表现曲线的单个采样点。
@@ -664,6 +665,13 @@ impl ReplaySequence {
 
         let mut events = replay.events.clone();
         align_events_to_frames(&frames, &mut events);
+        let spatial_overlay =
+            crate::gui::replay_spatial_overlay::build_spatial_shot_overlay(
+                &frames,
+                &replay.target_catalog,
+                &events,
+                replay.is_truncated_window,
+            );
 
         let room_bounds = Self::compute_room_bounds(
             &frames,
@@ -694,6 +702,7 @@ impl ReplaySequence {
             trace_2d_kills,
             performance: ReplayPerformance::default(),
             source_start_ms: replay.source_start_ms,
+            spatial_overlay,
         }
     }
 

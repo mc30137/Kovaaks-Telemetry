@@ -16,6 +16,7 @@ pub(crate) mod pages;
 pub mod sens_lab;
 pub(crate) mod replay_math;
 pub(crate) mod replay_panel;
+pub(crate) mod replay_spatial_overlay;
 mod review_charts;
 pub mod settings;
 #[cfg(test)]

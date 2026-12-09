@@ -25,8 +25,11 @@ use crate::gui::replay_math::{
     angular_speed_deg_s, collider_half_extent_cm, direction_from_pitch_yaw,
     project_direction_to_screen, project_ray_to_target_plane, project_world_polygon_clipped,
     project_world_segment_clipped, project_world_to_screen, sightline_angle_to_target_deg,
-    trace_fit_scale, InterpolatedFrame, KillTraceClassification, KillTraceSegment2D,
-    ReplaySequence, RoomBoundsCm, TraceBounds2D,
+    trace_fit_scale, wrap_angle_180, InterpolatedFrame, KillTraceClassification,
+    KillTraceSegment2D, ReplaySequence, RoomBoundsCm, TraceBounds2D,
+};
+use crate::gui::replay_spatial_overlay::{
+    paint_spatial_heatmap_3d, FpvViewCamera, SpatialOverlayMode,
 };
 use crate::gui::theme::{palette, RichTextExt};
 use crate::gui::widgets::{draw_dashed_circle, draw_dashed_line};
@@ -51,9 +54,10 @@ const EVENT_KILL: Color32 = Color32::from_rgb(245, 158, 11);
 const GUIDE_LINE_COLOR: Color32 = Color32::from_rgb(45, 212, 191);
 const GUIDE_KILL_LOCK_COLOR: Color32 = Color32::from_rgb(251, 191, 36);
 
-/// 目标主体默认填充（暖红）
+/// 目标主体默认填充（暖红）与自定义目标默认色
 const TARGET_FILL: Color32 = Color32::from_rgba_premultiplied(80, 29, 30, 168);
 const TARGET_STROKE: Color32 = Color32::from_rgb(248, 113, 113);
+const DEFAULT_TARGET_RGB: [u8; 3] = [248, 113, 113];
 
 const TIMELINE_HEIGHT: f32 = 88.0;
 const TIMELINE_SCRUB_AREA_H: f32 = 44.0;
@@ -137,6 +141,9 @@ struct FpvVisualConfig {
     target_override_rgb: Option<[u8; 3]>,
     trail_mode: TrailGradientMode,
     show_next_kill_line: bool,
+    spatial_overlay_mode: SpatialOverlayMode,
+    fpv_look_yaw_off: f32,
+    fpv_look_pitch_off: f32,
 }
 
 // ============================================================================
@@ -171,6 +178,14 @@ pub(crate) struct ReplayTab {
     pub(crate) custom_floor_rgb: [u8; 3],
     /// 用户单独设置的自定义天空/深景底色
     pub(crate) custom_sky_rgb: [u8; 3],
+    /// 用户单独设置的自定义目标靶体颜色
+    pub(crate) custom_target_rgb: [u8; 3],
+    /// 3D 视口全对局射击热点叠加模式（会话内瞬态状态，不写盘）
+    pub(crate) spatial_overlay_mode: SpatialOverlayMode,
+    /// 暂停态 3D 自由环顾临时偏航角偏移（度）
+    fpv_look_yaw_off: f32,
+    /// 暂停态 3D 自由环顾临时俯仰角偏移（度）
+    fpv_look_pitch_off: f32,
     /// 是否开启「当前对局 vs 对比基准」双局并排同步回放
     pub(crate) compare_sync_enabled: bool,
     /// 2D 轨迹：路径显示范围（完整 / 最近 2s / 短尾迹）
@@ -217,6 +232,10 @@ impl ReplayTab {
             custom_wall_rgb: kv_pal.wall_rgb,
             custom_floor_rgb: kv_pal.floor_rgb,
             custom_sky_rgb: kv_pal.sky_rgb,
+            custom_target_rgb: kv_pal.target_rgb.unwrap_or(DEFAULT_TARGET_RGB),
+            spatial_overlay_mode: SpatialOverlayMode::Off,
+            fpv_look_yaw_off: 0.0,
+            fpv_look_pitch_off: 0.0,
             kovaaks_palette: kv_pal,
             compare_sync_enabled: false,
             trace2d_trail_scope: Trace2DTrailScope::Last2s,
@@ -267,6 +286,10 @@ impl ReplayTab {
         self.custom_sky_rgb = settings
             .replay_custom_sky_rgb
             .unwrap_or(self.kovaaks_palette.sky_rgb);
+        self.custom_target_rgb = settings
+            .replay_custom_target_rgb
+            .or(self.kovaaks_palette.target_rgb)
+            .unwrap_or(DEFAULT_TARGET_RGB);
     }
 
     /// 将当前回放面板内的用户视觉开关同步写回 `AppSettings`（若发生变化则返回 `true` 以便落盘）
@@ -311,6 +334,10 @@ impl ReplayTab {
                 settings.replay_custom_sky_rgb = Some(self.custom_sky_rgb);
                 changed = true;
             }
+            if settings.replay_custom_target_rgb != Some(self.custom_target_rgb) {
+                settings.replay_custom_target_rgb = Some(self.custom_target_rgb);
+                changed = true;
+            }
         }
         changed
     }
@@ -328,7 +355,7 @@ impl ReplayTab {
                 self.custom_wall_rgb,
                 self.custom_floor_rgb,
                 self.custom_sky_rgb,
-                None,
+                Some(self.custom_target_rgb),
             ),
         };
         FpvVisualConfig {
@@ -339,6 +366,9 @@ impl ReplayTab {
             target_override_rgb,
             trail_mode: self.trail_mode,
             show_next_kill_line: self.show_next_kill_line,
+            spatial_overlay_mode: self.spatial_overlay_mode,
+            fpv_look_yaw_off: if self.playing { 0.0 } else { self.fpv_look_yaw_off },
+            fpv_look_pitch_off: if self.playing { 0.0 } else { self.fpv_look_pitch_off },
         }
     }
 
@@ -357,12 +387,25 @@ impl ReplayTab {
         FOV_STEPS[self.fov_idx.min(FOV_STEPS.len() - 1)]
     }
 
+    /// 复位 3D 暂停自由环顾偏移，回到玩家第一人称瞄准朝向
+    fn reset_fpv_free_look(&mut self) {
+        self.fpv_look_yaw_off = 0.0;
+        self.fpv_look_pitch_off = 0.0;
+    }
+
+    /// 统一开始播放入口：任何触发播放的路径都自动回正自由环顾视角
+    fn start_playing(&mut self) {
+        self.playing = true;
+        self.reset_fpv_free_look();
+    }
+
     /// 对局切换时复位播放状态，避免沿用上一局的播放头
     fn sync_session(&mut self, dur_ms: f32, path: Option<&std::path::Path>) {
         if self.last_session.as_deref() != path {
             self.last_session = path.map(|p| p.to_path_buf());
             self.playhead_ms = 0.0;
             self.playing = false;
+            self.reset_fpv_free_look();
             self.trace2d_zoom = 1.0;
             self.trace2d_center = None;
             self.trace2d_selected_kill = None;
@@ -381,7 +424,7 @@ impl ReplayTab {
             self.trace2d_selected_kill = None;
             self.playhead_ms = (t - 600.0).max(0.0);
             self.speed_idx = 0;
-            self.playing = true;
+            self.start_playing();
         }
     }
 
@@ -392,7 +435,7 @@ impl ReplayTab {
             if self.playhead_ms >= dur_ms - 1.0 {
                 self.playhead_ms = 0.0;
             }
-            self.playing = true;
+            self.start_playing();
         }
     }
 
@@ -426,7 +469,7 @@ impl ReplayTab {
         if force_slow {
             self.speed_idx = 0;
         }
-        self.playing = true;
+        self.start_playing();
     }
 
     fn handle_keyboard_shortcuts(&mut self, ui: &egui::Ui, step_ms: f32, dur_ms: f32) {
@@ -607,6 +650,7 @@ impl TelemetryTab for ReplayTab {
                     .clicked()
                     {
                         self.mode = ReplayViewMode::Trace2D;
+                        self.reset_fpv_free_look();
                     }
 
                     if compare_seq.is_some() {
@@ -673,7 +717,7 @@ impl TelemetryTab for ReplayTab {
                                 self.trace2d_selected_kill = None;
                                 self.playhead_ms = t;
                                 self.speed_idx = speed;
-                                self.playing = true;
+                                self.start_playing();
                             }
                         }
                     }
@@ -757,6 +801,22 @@ impl TelemetryTab for ReplayTab {
                             self.show_room_scene = !self.show_room_scene;
                         }
 
+                        // 全对局 3D 射击热点叠加开关（关 / 空枪 / 全射）
+                        if pill(
+                            ui,
+                            self.spatial_overlay_mode != SpatialOverlayMode::Off,
+                            self.spatial_overlay_mode.button_label(lang),
+                        )
+                        .on_hover_text(tr(
+                            lang,
+                            "在 3D 靶室空间内叠加本局射击热点（默认关，可切仅空枪或全部射击）",
+                            "Overlay session shot spots in 3D space (OFF / Misses / All Shots)",
+                        ))
+                        .clicked()
+                        {
+                            self.spatial_overlay_mode = self.spatial_overlay_mode.next();
+                        }
+
                         // 背景配色来源切换：默认跟随 KovaaK's 配色 vs 单独自定义颜色
                         let bg_src_label = match self.bg_source {
                             BgColorSource::KovaaksSync => {
@@ -775,8 +835,8 @@ impl TelemetryTab for ReplayTab {
                             "{} ({})",
                             tr(
                                 lang,
-                                "默认同步用户 KovaaK's 场景颜色，点击可切换为单独自定义墙/地/天空颜色",
-                                "Defaults to your KovaaK's palette; click to set custom wall/floor/sky colors"
+                                "默认同步用户 KovaaK's 墙/地/天/目标颜色，点击可切换为单独自定义颜色",
+                                "Defaults to your KovaaK's wall/floor/sky/target palette; click for custom colors"
                             ),
                             self.kovaaks_palette.source_label
                         ))
@@ -807,6 +867,12 @@ impl TelemetryTab for ReplayTab {
                                     .color(palette::TEXT_MUTED),
                             );
                             ui.color_edit_button_srgb(&mut self.custom_sky_rgb);
+                            ui.label(
+                                RichText::new(tr(lang, "目标", "Target"))
+                                    .size(10.0)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            ui.color_edit_button_srgb(&mut self.custom_target_rgb);
                             if pill(ui, false, tr(lang, "重置", "Reset"))
                                 .on_hover_text(tr(
                                     lang,
@@ -818,6 +884,8 @@ impl TelemetryTab for ReplayTab {
                                 self.custom_wall_rgb = self.kovaaks_palette.wall_rgb;
                                 self.custom_floor_rgb = self.kovaaks_palette.floor_rgb;
                                 self.custom_sky_rgb = self.kovaaks_palette.sky_rgb;
+                                self.custom_target_rgb =
+                                    self.kovaaks_palette.target_rgb.unwrap_or(DEFAULT_TARGET_RGB);
                             }
                         }
 
@@ -1299,6 +1367,28 @@ impl TelemetryTab for ReplayTab {
                             self.trace2d_zoom = 1.0;
                             self.trace2d_center = None;
                         }
+                    }
+                } else if !self.playing {
+                    // 暂停态 3D 自由环顾：仅在 3D 内容区内拖拽有效（避开双栏标题与分隔线），双击回正
+                    let pointer_in_fpv_content = ui.input(|i| i.pointer.interact_pos()).map_or(
+                        false,
+                        |pp| {
+                            if dual_active {
+                                left_view.contains(pp) || right_view.contains(pp)
+                            } else {
+                                canvas.contains(pp)
+                            }
+                        },
+                    );
+                    if pointer_in_fpv_content && main_resp.dragged() {
+                        let delta = main_resp.drag_delta();
+                        self.fpv_look_yaw_off =
+                            wrap_angle_180(self.fpv_look_yaw_off + delta.x * 0.25);
+                        self.fpv_look_pitch_off =
+                            (self.fpv_look_pitch_off - delta.y * 0.25).clamp(-160.0, 160.0);
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if pointer_in_fpv_content && main_resp.double_clicked() {
+                        self.reset_fpv_free_look();
                     }
                 }
 
@@ -1887,6 +1977,18 @@ fn paint_fpv(
     now_secs: f64,
     lang: UiLang,
 ) {
+    let view_cam = if vis_cfg.fpv_look_yaw_off.abs() > 1e-3
+        || vis_cfg.fpv_look_pitch_off.abs() > 1e-3
+    {
+        FpvViewCamera::from_frame_with_offset(
+            frame,
+            vis_cfg.fpv_look_yaw_off,
+            vis_cfg.fpv_look_pitch_off,
+        )
+    } else {
+        FpvViewCamera::from_frame(frame)
+    };
+
     // 1. 填充天空/深景底色
     let sky_col = Color32::from_rgb(vis_cfg.sky_rgb[0], vis_cfg.sky_rgb[1], vis_cfg.sky_rgb[2]);
     painter.rect_filled(rect, 0.0, sky_col);
@@ -1894,12 +1996,22 @@ fn paint_fpv(
     // 2. 绘制 KovaaK's 3D 靶室背景（地面、天花板、四壁与 100cm 标准瓷砖网格）
     if vis_cfg.show_room_scene {
         if let Some(bounds) = seq.room_bounds {
-            paint_kovaaks_3d_room(painter, rect, frame, hfov, &bounds, vis_cfg);
+            paint_kovaaks_3d_room(painter, rect, view_cam, hfov, &bounds, vis_cfg);
         }
     } else {
         // 极简天球经纬线模式
-        paint_celestial_grid(painter, rect, frame, hfov);
+        paint_celestial_grid(painter, rect, view_cam, hfov);
     }
+
+    // 2.5 全对局 3D 射击热点叠加（在房间之后、靶标之前绘制，保证靶体轮廓始终清晰）
+    paint_spatial_heatmap_3d(
+        painter,
+        rect,
+        &seq.spatial_overlay,
+        view_cam,
+        hfov,
+        vis_cfg.spatial_overlay_mode,
+    );
 
     // 3. 距离主目标的空间深度（用于把角度事件与准心轨迹锚定在目标同一深度平面）
     let guide_target = seq.resolve_guide_target(frame);
@@ -1928,7 +2040,7 @@ fn paint_fpv(
             rect,
             meta,
             pos,
-            frame,
+            view_cam,
             hfov,
             is_primary,
             is_next_kill,
@@ -1937,68 +2049,106 @@ fn paint_fpv(
         );
     }
 
-    // 5. 「准心 → 下一个被击杀目标」引导连线（用户可自主开启/关闭）
-    if vis_cfg.show_next_kill_line {
-        if let Some((target_uid, target_pos, is_next_kill)) = guide_target {
-            paint_next_kill_guide_line_3d(
-                painter,
-                rect,
-                seq,
-                frame,
-                target_uid,
-                target_pos,
-                is_next_kill,
-                hfov,
-                lang,
-            );
+    if !view_cam.is_free_look {
+        // 5. 「准心 → 下一个被击杀目标」引导连线（用户可自主开启/关闭）
+        if vis_cfg.show_next_kill_line {
+            if let Some((target_uid, target_pos, is_next_kill)) = guide_target {
+                paint_next_kill_guide_line_3d(
+                    painter,
+                    rect,
+                    seq,
+                    frame,
+                    target_uid,
+                    target_pos,
+                    is_next_kill,
+                    hfov,
+                    lang,
+                );
+            }
         }
-    }
 
-    // 6. Aimlabs 风格连续 RGB 渐变准心轨迹
-    paint_trail_3d(
-        painter,
-        rect,
-        seq,
-        frame,
-        trail_ms,
-        hfov,
-        anchor_dist,
-        vis_cfg.trail_mode,
-    );
-
-    // 7. 射击 / 击杀事件标记（限制在尾迹窗口内）
-    let t_now = frame.t_ms;
-    for e in &seq.events {
-        let t = e.t_offset_ms as f32;
-        if t > t_now || t < t_now - trail_ms.max(180.0) {
-            continue;
-        }
-        let dir = direction_from_pitch_yaw(
-            e.pitch_centi_deg as f32 / 100.0,
-            e.yaw_centi_deg as f32 / 100.0,
-        );
-        let world = [
-            frame.cam_pos[0] + dir[0] * anchor_dist,
-            frame.cam_pos[1] + dir[1] * anchor_dist,
-            frame.cam_pos[2] + dir[2] * anchor_dist,
-        ];
-        let Some((p, _, _)) = project_world_to_screen(
-            world,
-            frame.cam_pos,
-            frame.pitch_deg,
-            frame.yaw_deg,
-            hfov,
+        // 6. Aimlabs 风格连续 RGB 渐变准心轨迹
+        paint_trail_3d(
+            painter,
             rect,
-        ) else {
-            continue;
-        };
-        let age = (t_now - t) / trail_ms.max(1.0);
-        let alpha = (1.0 - age * 0.65).clamp(0.2, 1.0);
-        paint_event_marker(painter, p, e.event_kind, alpha, 1.0, lang);
-    }
+            seq,
+            frame,
+            trail_ms,
+            hfov,
+            anchor_dist,
+            vis_cfg.trail_mode,
+        );
 
-    // 8. 准星
-    paint_crosshair(painter, rect.center(), 6.0, 2.0);
+        // 7. 射击 / 击杀事件标记（开启空间热点时不重复叠加同类型事件）
+        if vis_cfg.spatial_overlay_mode != SpatialOverlayMode::AllShots {
+            let t_now = frame.t_ms;
+            for e in &seq.events {
+                if vis_cfg.spatial_overlay_mode == SpatialOverlayMode::MissesOnly
+                    && e.event_kind == KIND_MISS
+                {
+                    continue;
+                }
+                let t = e.t_offset_ms as f32;
+                if t > t_now || t < t_now - trail_ms.max(180.0) {
+                    continue;
+                }
+                let dir = direction_from_pitch_yaw(
+                    e.pitch_centi_deg as f32 / 100.0,
+                    e.yaw_centi_deg as f32 / 100.0,
+                );
+                let world = [
+                    frame.cam_pos[0] + dir[0] * anchor_dist,
+                    frame.cam_pos[1] + dir[1] * anchor_dist,
+                    frame.cam_pos[2] + dir[2] * anchor_dist,
+                ];
+                let Some((p, _, _)) = project_world_to_screen(
+                    world,
+                    frame.cam_pos,
+                    frame.pitch_deg,
+                    frame.yaw_deg,
+                    hfov,
+                    rect,
+                ) else {
+                    continue;
+                };
+                let age = (t_now - t) / trail_ms.max(1.0);
+                let alpha = (1.0 - age * 0.65).clamp(0.2, 1.0);
+                paint_event_marker(painter, p, e.event_kind, alpha, 1.0, lang);
+            }
+        }
+
+        // 8. 准星
+        paint_crosshair(painter, rect.center(), 6.0, 2.0);
+    } else {
+        // 自由环顾状态顶部居中徽章提示
+        let badge = tr(
+            lang,
+            "👁 自由环顾 · 拖拽旋转 · 双击/播放回正",
+            "👁 Free Look · Drag to orbit · Double-click/Play to reset",
+        );
+        let font = FontId::proportional(10.5);
+        let galley = painter.layout_no_wrap(badge.to_string(), font.clone(), palette::TEXT_PRIMARY);
+        let pill_w = (galley.size().x + 20.0).min((rect.width() - 24.0).max(80.0));
+        let center = Pos2::new(rect.center().x, rect.top() + 18.0);
+        let pill_rect = Rect::from_center_size(center, Vec2::new(pill_w, 22.0));
+        painter.rect_filled(
+            pill_rect,
+            Rounding::same(11.0),
+            palette::tint(Color32::from_rgb(15, 23, 42), 210),
+        );
+        painter.rect_stroke(
+            pill_rect,
+            Rounding::same(11.0),
+            Stroke::new(1.0, palette::tint(palette::accent(), 165)),
+        );
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            badge,
+            font,
+            palette::TEXT_PRIMARY,
+        );
+    }
 
     // 9. HUD 读数与 Aimlabs 渐变色标图例
     paint_fpv_hud_and_legend(painter, rect, seq, frame, trail_ms, hfov, vis_cfg, lang);
@@ -2008,7 +2158,7 @@ fn paint_fpv(
 fn paint_kovaaks_3d_room(
     painter: &egui::Painter,
     rect: Rect,
-    frame: &InterpolatedFrame,
+    view_cam: FpvViewCamera,
     hfov: f32,
     b: &RoomBoundsCm,
     vis: FpvVisualConfig,
@@ -2091,9 +2241,9 @@ fn paint_kovaaks_3d_room(
     for (quad, color) in faces {
         let poly = project_world_polygon_clipped(
             &quad,
-            frame.cam_pos,
-            frame.pitch_deg,
-            frame.yaw_deg,
+            view_cam.pos,
+            view_cam.pitch_deg,
+            view_cam.yaw_deg,
             hfov,
             rect,
         );
@@ -2107,9 +2257,9 @@ fn paint_kovaaks_3d_room(
         if let Some([pa, pb]) = project_world_segment_clipped(
             a,
             b_pt,
-            frame.cam_pos,
-            frame.pitch_deg,
-            frame.yaw_deg,
+            view_cam.pos,
+            view_cam.pitch_deg,
+            view_cam.yaw_deg,
             hfov,
             rect,
         ) {
@@ -2193,14 +2343,14 @@ fn paint_kovaaks_3d_room(
 fn paint_celestial_grid(
     painter: &egui::Painter,
     rect: Rect,
-    frame: &InterpolatedFrame,
+    view_cam: FpvViewCamera,
     hfov: f32,
 ) {
     let project_dir = |pitch: f32, yaw: f32| -> Option<Pos2> {
         project_direction_to_screen(
             direction_from_pitch_yaw(pitch, yaw),
-            frame.pitch_deg,
-            frame.yaw_deg,
+            view_cam.pitch_deg,
+            view_cam.yaw_deg,
             hfov,
             rect,
         )
@@ -2424,7 +2574,7 @@ fn paint_target_body(
     rect: Rect,
     meta: &ReplayTargetMeta,
     pos: [f32; 3],
-    frame: &InterpolatedFrame,
+    view_cam: FpvViewCamera,
     hfov: f32,
     is_primary: bool,
     is_next_kill: bool,
@@ -2432,15 +2582,26 @@ fn paint_target_body(
     now_secs: f64,
 ) {
     let project = |p: [f32; 3]| {
-        project_world_to_screen(p, frame.cam_pos, frame.pitch_deg, frame.yaw_deg, hfov, rect)
+        project_world_to_screen(p, view_cam.pos, view_cam.pitch_deg, view_cam.yaw_deg, hfov, rect)
     };
     let (half_w, half_h) = collider_half_extent_cm(meta);
 
     let (fill_col, stroke_col) = if let Some([r, g, b]) = target_override_rgb {
-        (
-            Color32::from_rgba_unmultiplied(r, g, b, 175),
-            Color32::from_rgb(r.saturating_add(45), g.saturating_add(45), b.saturating_add(45)),
-        )
+        let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+        let stroke = if luma >= 180.0 {
+            Color32::from_rgb(
+                r.saturating_sub(50),
+                g.saturating_sub(50),
+                b.saturating_sub(50),
+            )
+        } else {
+            Color32::from_rgb(
+                r.saturating_add(55),
+                g.saturating_add(55),
+                b.saturating_add(55),
+            )
+        };
+        (palette::tint(Color32::from_rgb(r, g, b), 215), stroke)
     } else {
         (TARGET_FILL, TARGET_STROKE)
     };
@@ -2535,9 +2696,9 @@ fn paint_target_body(
                 if let Some([pa, pb]) = project_world_segment_clipped(
                     world_corners[a],
                     world_corners[b],
-                    frame.cam_pos,
-                    frame.pitch_deg,
-                    frame.yaw_deg,
+                    view_cam.pos,
+                    view_cam.pitch_deg,
+                    view_cam.yaw_deg,
                     hfov,
                     rect,
                 ) {
@@ -2684,13 +2845,39 @@ fn paint_fpv_hud_and_legend(
     }
 
     // `.sce` 场景几何的显式降级提示（QA-BUG-003 返工）：禁止把空几何静默当成「没有几何」
+    let mut next_hud_y = rect.top() + 46.0;
+    if seq.is_truncated_window {
+        next_hud_y += 16.0;
+    }
     if let Some(hint) = scenario_map_degradation_hint(seq, lang) {
         painter.text(
-            Pos2::new(rect.left() + 12.0, rect.top() + 64.0),
+            Pos2::new(rect.left() + 12.0, next_hud_y),
             Align2::LEFT_TOP,
             hint,
             FontId::proportional(10.0),
             Color32::from_rgb(245, 158, 11),
+        );
+        next_hud_y += 16.0;
+    }
+    if vis_cfg.spatial_overlay_mode != SpatialOverlayMode::Off {
+        let ov = &seq.spatial_overlay;
+        let spot_tag = if ov.truncated_source {
+            tr(lang, "当前回放片段热点", "Clip Shot Spots")
+        } else {
+            tr(lang, "射击热点", "Shot Spots")
+        };
+        painter.text(
+            Pos2::new(rect.left() + 12.0, next_hud_y),
+            Align2::LEFT_TOP,
+            format!(
+                "{} · {} {}/{}",
+                spot_tag,
+                tr(lang, "可定位", "Located"),
+                ov.located_count,
+                ov.total_events
+            ),
+            FontId::proportional(10.0),
+            palette::accent(),
         );
     }
 
@@ -4721,5 +4908,121 @@ mod tests {
             },
         );
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn test_target_color_sync_custom_and_legacy_settings_compat() {
+        let legacy: crate::gui::settings::AppSettings =
+            serde_json::from_str("{}").expect("空 JSON 应兼容反序列化");
+        assert!(legacy.replay_custom_target_rgb.is_none());
+
+        let mut tab = ReplayTab::new();
+        tab.kovaaks_palette.target_rgb = Some([48, 48, 48]);
+        tab.bg_source = BgColorSource::KovaaksSync;
+        assert_eq!(tab.visual_config().target_override_rgb, Some([48, 48, 48]));
+
+        tab.bg_source = BgColorSource::CustomColor;
+        tab.custom_target_rgb = [12, 200, 140];
+        assert_eq!(tab.visual_config().target_override_rgb, Some([12, 200, 140]));
+
+        let mut settings = crate::gui::settings::AppSettings::default();
+        assert!(tab.sync_to_settings(&mut settings));
+        assert_eq!(settings.replay_custom_target_rgb, Some([12, 200, 140]));
+
+        let mut tab2 = ReplayTab::new();
+        tab2.apply_settings(&settings, None);
+        assert_eq!(tab2.custom_target_rgb, [12, 200, 140]);
+    }
+
+    #[test]
+    fn test_free_look_resets_across_all_play_and_session_switches() {
+        let seq = ReplaySequence::build(&sample_replay(triple_frames()));
+        let mut report = AiCoachSessionReport::default();
+        report.shot_events.push(crate::types::ShotEventRecord {
+            shot_id: 1,
+            t_ms: 8.0,
+            ..Default::default()
+        });
+        let mut tab = ReplayTab::new();
+
+        tab.fpv_look_yaw_off = 25.0;
+        tab.fpv_look_pitch_off = -12.0;
+        tab.toggle_play(seq.duration_ms as f32);
+        assert!(tab.playing);
+        assert_eq!(tab.fpv_look_yaw_off, 0.0);
+        assert_eq!(tab.fpv_look_pitch_off, 0.0);
+
+        tab.playing = false;
+        tab.fpv_look_yaw_off = 18.0;
+        tab.fpv_look_pitch_off = 9.0;
+        tab.jump_to_event(&seq, KIND_MISS, true, 350.0, true);
+        assert_eq!(tab.fpv_look_yaw_off, 0.0);
+        assert_eq!(tab.fpv_look_pitch_off, 0.0);
+
+        tab.playing = false;
+        tab.fpv_look_yaw_off = -33.0;
+        tab.jump_to_shot_slowmo(1, &report, &seq);
+        assert!(tab.playing);
+        assert_eq!(tab.fpv_look_yaw_off, 0.0);
+
+        tab.playing = false;
+        tab.fpv_look_yaw_off = 44.0;
+        tab.sync_session(seq.duration_ms as f32, Some(std::path::Path::new("run_a.json")));
+        assert_eq!(tab.fpv_look_yaw_off, 0.0);
+    }
+
+    #[test]
+    fn test_dual_compare_spatial_overlay_and_narrow_large_font_render_cleanly() {
+        let seq = ReplaySequence::build(&sample_replay(triple_frames()));
+        let cmp_seq = ReplaySequence::build(&sample_replay(triple_frames()));
+        let report = AiCoachSessionReport::default();
+        let mut tab = ReplayTab::new();
+        tab.compare_sync_enabled = true;
+        tab.spatial_overlay_mode = SpatialOverlayMode::AllShots;
+        tab.fpv_look_yaw_off = 15.0;
+        tab.fpv_look_pitch_off = -8.0;
+        tab.bg_source = BgColorSource::CustomColor;
+        tab.custom_target_rgb = [255, 190, 40];
+
+        for (lang, font_scale, size) in [
+            (UiLang::Zh, 1.0_f32, Vec2::new(1100.0, 820.0)),
+            (UiLang::Zh, 1.35_f32, Vec2::new(900.0, 760.0)),
+            (UiLang::En, 1.35_f32, Vec2::new(900.0, 760.0)),
+        ] {
+            let ctx = egui::Context::default();
+            crate::gui::theme::configure_visuals_and_fonts(&ctx);
+            ctx.set_pixels_per_point(font_scale);
+            let mut ctx_state = TabSharedContext {
+                selected_shot_id: &mut None,
+                requested_replay_shot: &mut None,
+                requested_tab: &mut None,
+                requested_session_path: &mut None,
+                current_session_path: Some(std::path::Path::new("run_a.json")),
+                all_sessions: &[],
+                lang,
+                is_simple_mode: false,
+                insights: None,
+                requested_rating_page: &mut false,
+                requested_shot_jump: &mut None,
+                is_aggregated_view: false,
+                aggregated_run_count: 1,
+                replay: Some(&seq),
+                replay_error: None,
+                compare_report: Some(&report),
+                compare_replay: Some(&cmp_seq),
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        tab.ui(ui, &report, &mut ctx_state);
+                    });
+                },
+            );
+            assert!(!out.shapes.is_empty());
+        }
     }
 }
