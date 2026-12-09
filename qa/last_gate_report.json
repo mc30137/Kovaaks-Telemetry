@@ -1,8 +1,9 @@
 {
-  "generated_at_utc": "2026-12-09T17:16:15Z",
-  "repo": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX",
+  "generated_at_utc": "2026-12-09T17:47:49Z",
+  "repo": ".",
   "branch": "qa/fix-confirmed-bugs",
-  "head": "55ccca4",
+  "head": "9bc3a69",
+  "head_dirty": true,
   "toolchain": {
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
     "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
@@ -17,8 +18,8 @@
       "blocking": true,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 0.11,
-      "log": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\qa\\logs\\gate_rustfmt.log",
+      "seconds": 0.12,
+      "log": "qa\\logs\\gate_rustfmt.log",
       "detail": "files=tests\\seed_mutation_stress_test.rs,tests\\sce_bulk_parse_test.rs,tests\\redteam_attack_test.rs,tests\\redteam_timescale_test.rs,tests\\redteam_mechanism_switch_test.rs"
     },
     {
@@ -26,17 +27,17 @@
       "blocking": true,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 0.31,
-      "log": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\qa\\logs\\gate_pycompile.log",
-      "detail": "files=qa\\sce_census.py,scripts\\sync_playlist_scenarios.py,assets\\ai_coach_template\\ac_brief.py"
+      "seconds": 0.24,
+      "log": "qa\\logs\\gate_pycompile.log",
+      "detail": "files=qa\\sce_census.py,scripts\\sync_playlist_scenarios.py,assets\\ai_coach_template\\ac_brief.py; missing=output\\ai coach\\ac_brief.py"
     },
     {
       "name": "4. Linter · cargo clippy --all-targets",
       "blocking": false,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 0.94,
-      "log": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\qa\\logs\\gate_clippy.log",
+      "seconds": 4.75,
+      "log": "qa\\logs\\gate_clippy.log",
       "detail": "baseline=108 strict=False"
     },
     {
@@ -44,8 +45,8 @@
       "blocking": true,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 27.3,
-      "log": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\qa\\logs\\gate_cargo_test.log",
+      "seconds": 50.13,
+      "log": "qa\\logs\\gate_cargo_test.log",
       "detail": ""
     },
     {
@@ -53,17 +54,17 @@
       "blocking": true,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 1.01,
-      "log": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\qa\\logs\\gate_sce_census.log",
+      "seconds": 1.18,
+      "log": "qa\\logs\\gate_sce_census.log",
       "detail": ""
     },
     {
       "name": "7. 已知缺陷探针 · sce_bulk_parse_test -- --ignored",
       "blocking": false,
-      "status": "PASS",
-      "exit_code": 0,
-      "seconds": 0.98,
-      "log": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\qa\\logs\\gate_probes_sce_bulk_parse_test.log",
+      "status": "WARN",
+      "exit_code": 101,
+      "seconds": 5.27,
+      "log": "qa\\logs\\gate_probes_sce_bulk_parse_test.log",
       "detail": "命中真实缺陷的探针保持 #[ignore]，失败不判定门禁失败"
     },
     {
@@ -71,15 +72,33 @@
       "blocking": false,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 0.96,
-      "log": "D:\\Agent Workspace\\Kovaaks Telemetry-QAFIX\\qa\\logs\\gate_probes_seed_mutation_stress_test.log",
+      "seconds": 0.88,
+      "log": "qa\\logs\\gate_probes_seed_mutation_stress_test.log",
       "detail": "命中真实缺陷的探针保持 #[ignore]，失败不判定门禁失败"
+    },
+    {
+      "name": "8. release 构建 · kovaaks-telemetry（隔离 target）",
+      "blocking": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 23.88,
+      "log": "qa\\logs\\gate_release_main.log",
+      "detail": ""
+    },
+    {
+      "name": "8. release 构建 · dump-inspector（隔离 target）",
+      "blocking": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 3.22,
+      "log": "qa\\logs\\gate_release_inspector.log",
+      "detail": ""
     }
   ],
   "tests": {
-    "passed": 356,
+    "passed": 364,
     "failed": 0,
-    "ignored": 1,
+    "ignored": 2,
     "suites": 12
   },
   "clippy": {
@@ -89,9 +108,15 @@
     "skipped": false
   },
   "known_bug_probes": {
-    "still_failing": [],
-    "bug_ids": [],
-    "probe_to_bug": {},
+    "still_failing": [
+      "sce_bulk_parse_test::sce_all_map_data_files_must_yield_geometry"
+    ],
+    "bug_ids": [
+      "QA-BUG-007"
+    ],
+    "probe_to_bug": {
+      "sce_all_map_data_files_must_yield_geometry": "QA-BUG-007"
+    },
     "note": "探针失败不判定门禁失败；对应缺陷登记在 qa/bug_queue.md"
   }
 }
