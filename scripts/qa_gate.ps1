@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     QA 一键全量门禁（静态检查 / Linter + 全部单元 / 集成 / 离线压测回归 + 已知缺陷探针）。
 
@@ -75,7 +75,7 @@ function Invoke-GateStep {
             status    = $status
             exit_code = $code
             seconds   = [math]::Round($sw.Elapsed.TotalSeconds, 2)
-            log       = [System.IO.Path]::GetRelativePath($repoRoot, [System.IO.Path]::GetFullPath($log))
+            log       = "qa\logs\$LogName"
             detail    = $Detail
         })
     Write-Host ("[{0}] {1}（exit={2}，{3}s）" -f $status, $Name, $code, [math]::Round($sw.Elapsed.TotalSeconds, 1))
@@ -140,9 +140,14 @@ $pyFiles = @(
 $pyMissing = @($pyFiles | Where-Object { -not (Test-Path $_) })
 $pyFiles = @($pyFiles | Where-Object { Test-Path $_ })
 
+$pyDetail = "files=" + ($pyFiles -join ',')
+if ($pyMissing.Count -gt 0) {
+    $pyDetail += "; missing=" + ($pyMissing -join ',')
+}
+
 Invoke-GateStep -Name '3. 静态检查 · py_compile（QA 脚本 + ac_brief 双副本）' `
     -LogName 'gate_pycompile.log' `
-    -Detail ("files=" + ($pyFiles -join ',') + "; missing=" + ($pyMissing -join ',')) `
+    -Detail $pyDetail `
     -Action { py -m py_compile @pyFiles } | Out-Null
 
 # ---------------------------------------------------------------------------

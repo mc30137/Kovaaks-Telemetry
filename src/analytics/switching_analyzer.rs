@@ -471,7 +471,11 @@ mod tests {
                 bot_frame(t_bad, 0.0, 0, false),
                 bot_frame(6.0, 0.0, 0, false),
             ];
-            frames[2].lmb_pressed = true;
+            frames[1].lmb_pressed = true;
+            assert!(
+                !collect_shot_evidence_times(&frames).is_empty(),
+                "应采到有限前帧的左键证据"
+            );
             assert!(
                 detect_kills(&frames, &[]).is_empty(),
                 "判定帧时间戳 {t_bad} 非有限时不得生成击杀"

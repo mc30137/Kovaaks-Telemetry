@@ -722,11 +722,17 @@ MapScale=10.0
         assert_eq!(boxes[0].min_cm, [-500, -500, 0]);
         assert_eq!(boxes[0].max_cm, [500, 500, 0]);
 
-        // EOF 收尾：最后一个 brush 直接以溢出的 vertices 结束，同样必须整块丢弃
-        let eof_tail = "[Header]\nversion 8\nMapScale=10.0\n[Map Data]\nbrush\n\tvertices\n\
-                        1e308 0 0\n-1e308 0 0\n0 0 0\n";
+        // EOF 收尾：先验证无溢出顶点时 EOF brush 可正常产盒，再追加溢出顶点验证整块丢弃
+        let eof_valid = "[Header]\nversion 8\nMapScale=10.0\n[Map Data]\nbrush\n\tvertices\n\
+                         -50 -50 0\n50 -50 0\n50 50 0\n-50 50 0\n";
+        assert_eq!(
+            parse_sce_map_boxes(eof_valid).len(),
+            1,
+            "无溢出顶点时 EOF brush 应正常产出 1 个包围盒"
+        );
+        let eof_overflow = format!("{eof_valid}1e308 0 0\n");
         assert!(
-            parse_sce_map_boxes(eof_tail).is_empty(),
+            parse_sce_map_boxes(&eof_overflow).is_empty(),
             "EOF 收尾的溢出 brush 必须整块丢弃，不得产出任何几何"
         );
     }
