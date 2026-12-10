@@ -12,6 +12,7 @@ pub(crate) mod history_shell;
 pub(crate) mod html_report;
 pub(crate) mod i18n;
 pub(crate) mod local_insights;
+pub(crate) mod nav_icons;
 pub(crate) mod official_history;
 pub(crate) mod onboarding;
 pub(crate) mod pages;

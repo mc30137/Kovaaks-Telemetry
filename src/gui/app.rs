@@ -3000,43 +3000,43 @@ impl KovaaksCoachApp {
                 }
 
                 if self.nav_collapsed {
+                    use crate::gui::nav_icons::{collapsed_nav_button, NavIcon};
                     let nav_items = [
-                        (PrimaryNavPage::History, "H", tr(lang, "历史记录", "History"), None),
-                        (PrimaryNavPage::Overview, "O", tr(lang, "概览", "Overview"), None),
-                        (PrimaryNavPage::Rating, "R", tr(lang, "评分", "Rating"), None),
-                        (PrimaryNavPage::SensLab, "S", tr(lang, "灵敏度教练", "Sens Coach"), None),
+                        (
+                            PrimaryNavPage::History,
+                            NavIcon::History,
+                            tr(lang, "历史记录", "History"),
+                            None,
+                        ),
+                        (
+                            PrimaryNavPage::Overview,
+                            NavIcon::Overview,
+                            tr(lang, "概览", "Overview"),
+                            None,
+                        ),
+                        (
+                            PrimaryNavPage::Rating,
+                            NavIcon::Rating,
+                            tr(lang, "评分", "Rating"),
+                            None,
+                        ),
+                        (
+                            PrimaryNavPage::SensLab,
+                            NavIcon::SensLab,
+                            tr(lang, "灵敏度教练", "Sens Coach"),
+                            None,
+                        ),
                         (
                             PrimaryNavPage::AiCoach,
-                            "A",
+                            NavIcon::AiCoach,
                             tr(lang, "AI 教练", "AI Coach"),
-                            (pending_count > 0).then(|| pending_count.to_string()),
+                            (pending_count > 0).then_some(pending_count),
                         ),
                     ];
-                    for (page, icon_txt, tip, badge) in nav_items {
+                    for (page, icon, tip, badge) in nav_items {
                         let active = self.active_page == page;
-                        let lbl = if let Some(ref b) = badge {
-                            format!("{icon_txt}·{b}")
-                        } else {
-                            icon_txt.to_string()
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(lbl)
-                                .size(type_scale::CAPTION)
-                                .bold()
-                                .color(if active {
-                                    palette::TEXT_DARK
-                                } else {
-                                    palette::TEXT_PRIMARY
-                                }),
-                        )
-                        .fill(if active {
-                            palette::accent()
-                        } else {
-                            palette::BG_CARD_ALT
-                        })
-                        .rounding(Rounding::same(8.0))
-                        .min_size(Vec2::new(40.0, 32.0));
-                        if ui.add(btn).on_hover_text(tip).clicked() {
+                        // 页面路由与历史状态处理保持原样，仅把字母胶囊换成线性矢量图标
+                        if collapsed_nav_button(ui, icon, active, tip, badge).clicked() {
                             if page == PrimaryNavPage::AiCoach {
                                 self.coach_export_page.reload_state(&self.data_save_dir);
                             } else {
@@ -3048,26 +3048,14 @@ impl KovaaksCoachApp {
                     }
                     let is_settings = self.active_page == PrimaryNavPage::Settings;
                     ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                        let btn = egui::Button::new(
-                            RichText::new("⚙")
-                                .size(14.0)
-                                .color(if is_settings {
-                                    palette::TEXT_DARK
-                                } else {
-                                    palette::TEXT_PRIMARY
-                                }),
+                        if collapsed_nav_button(
+                            ui,
+                            NavIcon::Settings,
+                            is_settings,
+                            tr(lang, "设置", "Settings"),
+                            None,
                         )
-                        .fill(if is_settings {
-                            palette::accent()
-                        } else {
-                            palette::BG_CARD_ALT
-                        })
-                        .rounding(Rounding::same(8.0))
-                        .min_size(Vec2::new(40.0, 32.0));
-                        if ui
-                            .add(btn)
-                            .on_hover_text(tr(lang, "设置", "Settings"))
-                            .clicked()
+                        .clicked()
                         {
                             self.coach_export_page.reset_transient_ui();
                             self.active_page = PrimaryNavPage::Settings;
@@ -3076,13 +3064,15 @@ impl KovaaksCoachApp {
                     return;
                 }
 
+                use crate::gui::nav_icons::{expanded_nav_button, NavIcon};
+
                 // 1. 历史记录（默认启动页面，放第一项）
                 let is_history = self.active_page == PrimaryNavPage::History;
-                if render_nav_menu_button(
+                if expanded_nav_button(
                     ui,
+                    NavIcon::History,
                     tr(lang, "历史记录", "History"),
                     is_history,
-                    palette::accent(),
                     None,
                 )
                 .clicked()
@@ -3094,11 +3084,11 @@ impl KovaaksCoachApp {
 
                 // 2. 概览（图表为主 Bento 仪表盘）
                 let is_overview = self.active_page == PrimaryNavPage::Overview;
-                if render_nav_menu_button(
+                if expanded_nav_button(
                     ui,
+                    NavIcon::Overview,
                     tr(lang, "概览", "Overview"),
                     is_overview,
-                    palette::accent(),
                     None,
                 )
                 .clicked()
@@ -3110,11 +3100,11 @@ impl KovaaksCoachApp {
 
                 // 3. 评分（应用内六维评分与手部紧张度）
                 let is_rating = self.active_page == PrimaryNavPage::Rating;
-                if render_nav_menu_button(
+                if expanded_nav_button(
                     ui,
+                    NavIcon::Rating,
                     tr(lang, "评分", "Rating"),
                     is_rating,
-                    palette::accent(),
                     None,
                 )
                 .clicked()
@@ -3126,11 +3116,11 @@ impl KovaaksCoachApp {
 
                 // 4. 灵敏度教练（静默历史评估 + 多梯度拟合 + 纯客观 AI 裁判包）
                 let is_sens_lab = self.active_page == PrimaryNavPage::SensLab;
-                if render_nav_menu_button(
+                if expanded_nav_button(
                     ui,
+                    NavIcon::SensLab,
                     tr(lang, "灵敏度教练", "Sens Coach"),
                     is_sens_lab,
-                    palette::accent(),
                     None,
                 )
                 .clicked()
@@ -3147,11 +3137,11 @@ impl KovaaksCoachApp {
                 } else {
                     None
                 };
-                if render_nav_menu_button(
+                if expanded_nav_button(
                     ui,
+                    NavIcon::AiCoach,
                     tr(lang, "AI 教练", "AI Coach"),
                     is_ai_coach,
-                    palette::accent(),
                     badge_text.as_deref(),
                 )
                 .clicked()
@@ -3242,8 +3232,14 @@ impl KovaaksCoachApp {
                         &[(UiLang::Zh, "中文"), (UiLang::En, "EN")],
                     );
                     ui.add_space(6.0);
-                    if render_settings_gear_button(ui, tr(lang, "设置", "Settings"), is_settings)
-                        .clicked()
+                    if expanded_nav_button(
+                        ui,
+                        NavIcon::Settings,
+                        tr(lang, "设置", "Settings"),
+                        is_settings,
+                        None,
+                    )
+                    .clicked()
                     {
                         settings_clicked = true;
                     }
@@ -5703,6 +5699,10 @@ pub(crate) fn render_nav_menu_button(
 ///
 /// 与 [`render_nav_menu_button`] 同一套 Finder 侧边栏视觉：未激活透明无框，
 /// 激活时为抬升中灰圆角条。
+///
+/// 任务包 B1 起生产导航栏的设置项改用 `nav_icons::NavIcon::Settings` 六边螺母图标，
+/// 本函数仅保留给设计系统截图画廊使用，故限定为测试期编译。
+#[cfg(test)]
 pub(crate) fn render_settings_gear_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let ctx = ui.ctx().clone();
     let anim_id = ui.make_persistent_id(("graphite_nav_gear", label));
