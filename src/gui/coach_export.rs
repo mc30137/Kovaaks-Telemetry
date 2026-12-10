@@ -3742,6 +3742,8 @@ impl CoachExportPage {
                                              color: Color32,
                                              hint: &str| {
                             show_card_compact(ui, |ui| {
+                                // 定高下限：四格 KPI 在窄窗 / 1.35x 字体缩放下保持等高，底边不参差
+                                ui.set_min_height(58.0);
                                 ui.label(
                                     RichText::new(title)
                                         .size(type_scale::CAPTION)
@@ -4006,8 +4008,25 @@ impl CoachExportPage {
                                         }
                                     });
                                 });
+                                ui.add_space(4.0);
+                                // 预览栏口径行：明确「本次导出用哪一档 + 原始数据不动」，避免勾选后对体量无预期
+                                ui.label(
+                                    RichText::new(match lang {
+                                        UiLang::Zh => format!(
+                                            "预览 · 将按 {} 导出瘦身副本（原始 output/sessions/ 完整保留）",
+                                            self.batch_replay_tier.label_i18n(lang)
+                                        ),
+                                        UiLang::En => format!(
+                                            "Preview · exports tier-compacted copies as {} (raw output/sessions/ kept intact)",
+                                            self.batch_replay_tier.label_i18n(lang)
+                                        ),
+                                    })
+                                    .size(type_scale::FOOTNOTE)
+                                    .color(palette::TEXT_MUTED),
+                                );
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                                     for entry in selected_entries.iter().take(8) {
                                         let chip_txt = format!(
                                             "{} · {} · {:.0}",
@@ -4126,7 +4145,7 @@ impl CoachExportPage {
                     .inner_margin(Margin::symmetric(3.0, 3.0))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                             for (idx, &tier) in AiReplayDetailTier::BATCH_TIERS.iter().enumerate() {
                                 let active = self.batch_replay_tier == tier;
                                 let t = ui
@@ -4161,7 +4180,7 @@ impl CoachExportPage {
                                 .fill(fill)
                                 .stroke(Stroke::NONE)
                                 .rounding(pill_rounding)
-                                .min_size(Vec2::new(0.0, 24.0));
+                                .min_size(Vec2::new(0.0, 26.0));
                                 let resp = ui.add(btn);
                                 if resp.hovered() && !active {
                                     ui.painter().rect_filled(
@@ -4189,6 +4208,7 @@ impl CoachExportPage {
                             }
                         });
                     });
+                ui.add_space(2.0);
                 ui.label(
                     RichText::new(tr(
                         lang,

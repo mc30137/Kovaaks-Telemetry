@@ -2840,6 +2840,17 @@ pub(crate) fn render_rating_page(
                             tr(lang, "仅应用内参考 · 不导出给 AI", "In-App Only · Not Exported to AI"),
                             palette::TEAL,
                         );
+                        // 评分口径标签：六维评分与张力聚合只收录完整采集局，避免把缺帧/回填局误当成低分依据
+                        render_mini_pill(
+                            ui,
+                            tr(lang, "仅完整采集局参与评估", "Complete Runs Only"),
+                            palette::chart_secondary(),
+                        )
+                        .on_hover_text(tr(
+                            lang,
+                            "评分口径：只有完整 3D 遥测局参与六维评分与手部张力聚合；缺帧、RawInput 回填与合成演示局直接跳过，官方历史（.perf / Stats.csv）不参与评分。",
+                            "Rating scope: only complete 3D telemetry runs feed the 6-axis scores and hand-tension aggregation. Incomplete, RawInput-backfilled and synthetic runs are skipped; official history (.perf / Stats.csv) never participates.",
+                        ));
                     });
                     ui.add_space(8.0);
 
@@ -3217,6 +3228,9 @@ pub(crate) fn render_rating_page(
                                 .collect();
                             aggregate_period_insights(&ins_refs, lang).map(|agg_ins| {
                                 let n = matched.len();
+                                // 实际参与六维聚合的完整采集局数（缺帧 / 回填 / 损坏局已在缓存阶段被剔除）
+                                let evaluated = ins_refs.len();
+                                let skipped = n.saturating_sub(evaluated);
                                 let avg_score = matched.iter().map(|s| s.official_score as f64).sum::<f64>()
                                     / n as f64;
                                 let best_score = matched
@@ -3257,18 +3271,37 @@ pub(crate) fn render_rating_page(
                                     .selected_scenario
                                     .clone()
                                     .unwrap_or_else(|| tr(lang, "全部训练项目 · 周期综合评估", "All Scenarios · Period Rating").to_string());
-                                let desc = match lang {
-                                    UiLang::Zh => format!(
-                                        "统计范围：{} · 聚合 {} 局完整遥测对局，绝不写入 AI 导出包。",
-                                        range_str, n
-                                    ),
-                                    UiLang::En => format!(
-                                        "Period: {} · Aggregated across {} runs; excluded from AI Coach JSON.",
-                                        range_str, n
-                                    ),
+                                let desc = if skipped > 0 {
+                                    match lang {
+                                        UiLang::Zh => format!(
+                                            "统计范围：{} · 评估 {} 局完整采集（另跳过 {} 局缺帧/回填/损坏），绝不写入 AI 导出包。",
+                                            range_str, evaluated, skipped
+                                        ),
+                                        UiLang::En => format!(
+                                            "Period: {} · {} complete runs evaluated ({} incomplete/backfilled skipped); excluded from AI Coach JSON.",
+                                            range_str, evaluated, skipped
+                                        ),
+                                    }
+                                } else {
+                                    match lang {
+                                        UiLang::Zh => format!(
+                                            "统计范围：{} · 聚合 {} 局完整遥测对局，绝不写入 AI 导出包。",
+                                            range_str, evaluated
+                                        ),
+                                        UiLang::En => format!(
+                                            "Period: {} · Aggregated across {} complete runs; excluded from AI Coach JSON.",
+                                            range_str, evaluated
+                                        ),
+                                    }
                                 };
                                 let pills = vec![
-                                    (format!("{}{}", n, run_unit), palette::accent()),
+                                    (
+                                        match lang {
+                                            UiLang::Zh => format!("评估 {}{}", evaluated, run_unit),
+                                            UiLang::En => format!("{} evaluated", evaluated),
+                                        },
+                                        palette::accent(),
+                                    ),
                                     (
                                         match lang {
                                             UiLang::Zh => format!("均分 {:.1} / 最高 {:.1}", avg_score, best_score),
@@ -3367,13 +3400,15 @@ pub(crate) fn render_rating_page(
                     );
                     ui.add_space(12.0);
 
-                    // 区块 2：综合评分圆环 + 六维雷达图
+                    // 区块 2：综合评分圆环 + 六维雷达图（双栏共用同一最小正文高度，底边严格齐平）
+                    const RATING_PAIR_BODY_HEIGHT: f32 = 246.0;
+                    let hero_title = truncate_str(&hero.title, 20);
                     let draw_hero = |ui: &mut egui::Ui| {
-                        render_section_card_with_badge(
+                        render_rating_pair_card(
                             ui,
-                            &hero.title,
-                            &ins.mode_label,
-                            palette::accent(),
+                            &hero_title,
+                            Some((ins.mode_label.as_str(), palette::accent())),
+                            RATING_PAIR_BODY_HEIGHT,
                             |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     draw_score_ring(ui, ins.overall_score, ins.overall_grade);
@@ -3407,9 +3442,11 @@ pub(crate) fn render_rating_page(
                     };
 
                     let draw_radar = |ui: &mut egui::Ui| {
-                        render_section_card(
+                        render_rating_pair_card(
                             ui,
                             tr(lang, "六维能力雷达图 (6-Axis Radar)", "6-Axis Capability Radar"),
+                            None,
+                            RATING_PAIR_BODY_HEIGHT,
                             |ui| {
                                 draw_radar_canvas(ui, ins, lang);
                             },
@@ -3817,6 +3854,51 @@ fn draw_hand_tension_card(ui: &mut egui::Ui, tension: &HandTensionInsight, lang:
     );
 }
 
+/// 评分页双栏卡片骨架：左右两枚卡片共享同一最小正文高度，保证顶/底边齐平。
+///
+/// 仅用 `set_min_height` 抬高**下限**（内容更长时卡片自然增高），
+/// 严禁改用 `Layout::bottom_up`，避免重演概览页把 104px 卡片撑到 872px 的定高事故。
+fn render_rating_pair_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    badge: Option<(&str, Color32)>,
+    min_body_height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    crate::gui::widgets::show_card(ui, |ui| {
+        ui.set_min_height(min_body_height);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(title)
+                    .size(type_scale::SECTION_TITLE)
+                    .bold()
+                    .color(palette::TEXT_PRIMARY),
+            );
+            if let Some((text, col)) = badge {
+                if !text.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::Frame::none()
+                            .fill(palette::BG_CARD_ALT)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(crate::gui::widgets::INSET_ROUNDING))
+                            .inner_margin(Margin::symmetric(9.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(text)
+                                        .size(type_scale::CAPTION)
+                                        .bold()
+                                        .color(col),
+                                );
+                            });
+                    });
+                }
+            }
+        });
+        ui.add_space(8.0);
+        add_contents(ui);
+    });
+}
+
 fn draw_score_ring(ui: &mut egui::Ui, score: u8, grade: &str) {
     let size = 104.0;
     let (resp, painter) = ui.allocate_painter(Vec2::splat(size), Sense::hover());
@@ -3856,7 +3938,7 @@ fn draw_score_ring(ui: &mut egui::Ui, score: u8, grade: &str) {
 
 fn draw_radar_canvas(ui: &mut egui::Ui, insights: &LocalSessionInsights, lang: UiLang) {
     let w = ui.available_width().max(240.0);
-    let h = 236.0;
+    let h = 218.0;
     let (resp, painter) = ui.allocate_painter(Vec2::new(w, h), Sense::hover());
     let rect = resp.rect;
     painter.rect_filled(rect, Rounding::same(10.0), palette::BG_CANVAS);
@@ -4138,6 +4220,55 @@ mod tests {
                 text_lum - bg_lum
             );
         }
+    }
+
+    /// 回归守卫（包 B6）：评分页左右双栏卡片必须等高。
+    ///
+    /// 历史问题：左侧「综合评分」卡与右侧「六维雷达」卡各自随内容自适应高度，
+    /// 底边参差；本用例断言 `render_rating_pair_card` 的定高下限让两卡高度严格一致，
+    /// 同时内容更长的一侧仍可自然增高（不裁切）。
+    #[test]
+    fn test_rating_pair_cards_share_equal_height() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1040.0, 820.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.columns(2, |cols| {
+                    render_rating_pair_card(&mut cols[0], "左卡", None, 246.0, |ui| {
+                        ui.label("短内容");
+                    });
+                    render_rating_pair_card(&mut cols[1], "右卡", None, 246.0, |ui| {
+                        for _ in 0..8 {
+                            ui.label("长内容");
+                        }
+                    });
+                });
+            });
+        });
+
+        let mut heights: Vec<f32> = Vec::new();
+        for sh in &out.shapes {
+            if let egui::epaint::Shape::Rect(r) = &sh.shape {
+                if r.fill == palette::BG_CARD && r.rect.width() > 200.0 {
+                    heights.push(r.rect.height());
+                }
+            }
+        }
+        assert_eq!(heights.len(), 2, "双栏应各渲染一张一级卡片");
+        assert!(
+            (heights[0] - heights[1]).abs() < 0.5,
+            "左右双栏卡片必须等高，实际为 {:.1} / {:.1}",
+            heights[0],
+            heights[1]
+        );
+        assert!(
+            heights[0] >= 246.0,
+            "定高下限必须生效，实际卡片高度 {:.1}",
+            heights[0]
+        );
     }
 
     /// 回归守卫：Bento 卡片必须定高。
