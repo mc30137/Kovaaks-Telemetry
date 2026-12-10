@@ -15,18 +15,18 @@ mod history_trend;
 use std::collections::BTreeMap;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense,
-    Stroke, Vec2,
+    self, Align, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke,
+    Vec2,
 };
 
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::official_history::{
-    DisplaySourceBadge, DualPbSummary, HistoryRunRow, RunId,
+    DisplaySourceBadge, DualPbSummary, FeatureUnavailableReason, HistoryRunRow, RunId,
 };
 use crate::gui::tabs::ActiveTabId;
 use crate::gui::theme::{palette, type_scale, RichTextExt};
 use crate::gui::widgets::{
-    render_mini_pill, render_segmented_pill_bar, show_card, show_inset, truncate_str,
+    render_mini_pill, render_segmented_pill_bar, show_inset, truncate_str,
 };
 
 /// 右侧控制抽屉的浏览模式。
