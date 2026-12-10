@@ -164,6 +164,45 @@ pub(crate) mod palette {
         accent_soft(115)
     }
 
+    /// 强调色实心按钮/胶囊上的高对比前景色（WCAG 对比度取高者）。
+    #[inline]
+    pub fn on_accent_text() -> Color32 {
+        contrast_text_on(accent())
+    }
+
+    #[inline]
+    fn srgb_channel_linear(v: u8) -> f32 {
+        let c = v as f32 / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    /// WCAG 2.1 相对亮度。
+    pub fn relative_luminance(c: Color32) -> f32 {
+        0.2126 * srgb_channel_linear(c.r())
+            + 0.7152 * srgb_channel_linear(c.g())
+            + 0.0722 * srgb_channel_linear(c.b())
+    }
+
+    /// 两色的 WCAG 对比度（1.0 ~ 21.0）。
+    pub fn wcag_contrast(a: Color32, b: Color32) -> f32 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// 在任意实心底色上，从纯白与深炭黑中选对比度更高者（纯函数，无全局状态）。
+    pub fn contrast_text_on(bg: Color32) -> Color32 {
+        if wcag_contrast(bg, Color32::WHITE) >= wcag_contrast(bg, TEXT_DARK) {
+            Color32::WHITE
+        } else {
+            TEXT_DARK
+        }
+    }
+
     /// 图表是否保留高对比冷暖渐变（全主题现已统一开启）。
     #[allow(dead_code)]
     #[inline]
@@ -429,4 +468,43 @@ fn install_fonts(ctx: &egui::Context) {
     );
 
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::palette;
+    use eframe::egui::Color32;
+
+    #[test]
+    fn test_contrast_text_on_picks_higher_wcag_contrast_without_global_state() {
+        let samples: [[u8; 3]; 7] = [
+            [255, 122, 26],
+            [100, 210, 255],
+            [10, 132, 255],
+            [255, 255, 255],
+            [0, 0, 0],
+            [45, 50, 160],
+            [94, 92, 230],
+        ];
+        for s in samples {
+            let bg = Color32::from_rgb(s[0], s[1], s[2]);
+            let fg = palette::contrast_text_on(bg);
+            let other = if fg == Color32::WHITE {
+                palette::TEXT_DARK
+            } else {
+                Color32::WHITE
+            };
+            let c = palette::wcag_contrast(bg, fg);
+            assert!(c >= palette::wcag_contrast(bg, other), "{s:?} 未选对比度更高者");
+            assert!(c >= 4.0, "{s:?} 最佳对比度仅 {c:.2}");
+        }
+        assert_eq!(
+            palette::contrast_text_on(Color32::from_rgb(255, 255, 255)),
+            palette::TEXT_DARK
+        );
+        assert_eq!(
+            palette::contrast_text_on(Color32::from_rgb(45, 50, 160)),
+            Color32::WHITE
+        );
+    }
 }

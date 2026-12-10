@@ -14,8 +14,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Margin, RichText, Stroke, Vec2};
 
 use crate::gui::app::{
-    category_accent_color, render_category_filter_chip, render_nav_menu_button,
-    render_session_list_row, render_settings_gear_button,
+    category_accent_color, render_category_filter_chip, render_session_list_row,
 };
 use crate::gui::data::ScenarioCategory;
 use crate::gui::i18n::UiLang;
@@ -39,11 +38,13 @@ fn setup(preset: AccentPreset) -> egui::Context {
     ctx
 }
 
-/// 左侧一级导航栏（与 `app.rs::render_primary_nav_rail` 同一套组件）。
+/// 左侧一级导航栏（与 `app.rs::render_primary_nav_rail` 同一套生产组件）。
 fn gallery_nav_rail(ctx: &egui::Context) {
+    use crate::gui::i18n::UiLang;
+    use crate::gui::nav_icons::{expanded_nav_button, nav_toggle_button, NavIcon, NAV_WIDTH_EXPANDED};
     egui::SidePanel::left("gallery_nav")
         .resizable(false)
-        .exact_width(172.0)
+        .exact_width(NAV_WIDTH_EXPANDED)
         .frame(
             egui::Frame::none()
                 .fill(palette::BG_PANEL)
@@ -51,35 +52,32 @@ fn gallery_nav_rail(ctx: &egui::Context) {
                 .inner_margin(Margin::symmetric(10.0, 12.0)),
         )
         .show(ctx, |ui| {
+            crate::gui::widgets::paint_panel_edge_hairline(ui, false, Vec2::new(10.0, 12.0));
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("KOVAAK'S")
-                        .size(type_scale::SECTION_TITLE)
+                        .size(13.0)
                         .bold()
                         .color(palette::TEXT_PRIMARY),
                 );
-                render_mini_pill(ui, "ROUTE3", palette::accent());
+                render_mini_pill(ui, "R3", palette::accent());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    nav_toggle_button(ui, UiLang::Zh);
+                });
             });
-            ui.add_space(16.0);
-            ui.label(
-                RichText::new("NAVIGATION")
-                    .size(type_scale::FOOTNOTE)
-                    .bold()
-                    .color(palette::TEXT_MUTED),
-            );
-            ui.add_space(4.0);
-            for (label, active, badge) in [
-                ("历史记录", true, None),
-                ("概览", false, None),
-                ("评分", false, None),
-                ("灵敏度教练", false, None),
-                ("AI 教练", false, Some("3")),
+            ui.add_space(12.0);
+            for (icon, label, active, badge) in [
+                (NavIcon::History, "历史记录", true, None),
+                (NavIcon::Overview, "概览", false, None),
+                (NavIcon::Rating, "评分", false, None),
+                (NavIcon::SensLab, "灵敏度教练", false, None),
+                (NavIcon::AiCoach, "AI 教练", false, Some("3")),
             ] {
-                render_nav_menu_button(ui, label, active, palette::accent(), badge);
+                expanded_nav_button(ui, icon, label, active, badge);
                 ui.add_space(2.0);
             }
             ui.add_space(24.0);
-            render_settings_gear_button(ui, "设置", false);
+            expanded_nav_button(ui, NavIcon::Settings, "设置", false, None);
         });
 }
 

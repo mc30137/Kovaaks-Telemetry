@@ -84,16 +84,19 @@ pub enum AccentPreset {
     FitnessIce,
     /// 混合高辨识度：克制钴蓝控件 + 高对比冷暖热力图（全主题现已统一高辨识度热力配色）
     HybridPro,
+    /// 石墨活力橙：深石墨卡片 + 活力橙主强调色与天蓝辅色
+    EmberOrange,
     /// 用户自定义：通过取色器自选主强调色与图表辅助色
     Custom,
 }
 
 impl AccentPreset {
     /// 全部预设（按设置页展示顺序）。
-    pub const ALL: [AccentPreset; 4] = [
+    pub const ALL: [AccentPreset; 5] = [
         AccentPreset::AppleBlue,
         AccentPreset::FitnessIce,
         AccentPreset::HybridPro,
+        AccentPreset::EmberOrange,
         AccentPreset::Custom,
     ];
 
@@ -103,6 +106,7 @@ impl AccentPreset {
             AccentPreset::AppleBlue => "apple_blue",
             AccentPreset::FitnessIce => "fitness_ice",
             AccentPreset::HybridPro => "hybrid_pro",
+            AccentPreset::EmberOrange => "ember_orange",
             AccentPreset::Custom => "custom",
         }
     }
@@ -129,6 +133,13 @@ impl AccentPreset {
                     "混合高辨识度"
                 } else {
                     "Hybrid Pro"
+                }
+            }
+            AccentPreset::EmberOrange => {
+                if zh {
+                    "原型活力橙"
+                } else {
+                    "Ember Orange"
                 }
             }
             AccentPreset::Custom => {
@@ -165,6 +176,13 @@ impl AccentPreset {
                     "Restrained cobalt controls with vivid thermal heatmap (unified across all themes)"
                 }
             }
+            AccentPreset::EmberOrange => {
+                if zh {
+                    "石墨深灰卡片 + 活力橙强调色（对齐原型视觉）"
+                } else {
+                    "Graphite dark surfaces with crisp ember orange accent"
+                }
+            }
             AccentPreset::Custom => {
                 if zh {
                     "用下方取色器自选主强调色与图表辅助色"
@@ -182,6 +200,8 @@ impl AccentPreset {
             AccentPreset::AppleBlue | AccentPreset::HybridPro => [10, 132, 255],
             // Ice Cyan
             AccentPreset::FitnessIce => [100, 210, 255],
+            // Ember Orange
+            AccentPreset::EmberOrange => [255, 122, 26],
             AccentPreset::Custom => [10, 132, 255],
         }
     }
@@ -194,6 +214,8 @@ impl AccentPreset {
             // Mint Green
             AccentPreset::FitnessIce => [48, 209, 88],
             AccentPreset::HybridPro => [94, 92, 230],
+            // Sky Blue
+            AccentPreset::EmberOrange => [88, 184, 255],
             AccentPreset::Custom => [94, 92, 230],
         }
     }
@@ -256,8 +278,24 @@ pub fn effective_ui_font_scale(settings: &AppSettings) -> f32 {
     normalize_ui_font_scale(settings.ui_font_scale)
 }
 
+/// 测试辅助：按真实界面字体缩放逻辑（与 `KovaaksCoachApp::apply_ui_font_scale` 一致）
+/// 将倍率写入 egui `zoom_factor`，返回规范化后的倍率。
+///
+/// `zoom_factor` 会在下一次 `begin_frame` 同时缩放字体与逻辑视口，
+/// 比测试里直接改 `pixels_per_point` 更贴近真实窗口行为。
+#[cfg(test)]
+pub(crate) fn apply_ui_font_scale_for_test(ctx: &eframe::egui::Context, scale: f32) -> f32 {
+    let norm = normalize_ui_font_scale(scale);
+    ctx.set_zoom_factor(norm);
+    norm
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// 软件全局配置结构
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     /// 用户选择的对局数据保存根目录（为空时回退 `<data_root>/output`）
     #[serde(default)]
@@ -333,6 +371,9 @@ pub struct AppSettings {
     /// 回放面板：用户自定义 3D 天空/深景底色 `[R, G, B]`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_custom_sky_rgb: Option<[u8; 3]>,
+    /// 回放面板：用户自定义 3D 目标靶体颜色 `[R, G, B]`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_custom_target_rgb: Option<[u8; 3]>,
     /// 界面配色预设（纯视觉层；`#[serde(default)]` 保证旧配置无缝升级）
     #[serde(default)]
     pub accent_preset: AccentPreset,
@@ -348,6 +389,51 @@ pub struct AppSettings {
     /// 界面字体与整体缩放倍率（`0.0` 表示未设置，按 `1.00` 标准缩放兜底；有效区间 `0.85..=1.50`）
     #[serde(default)]
     pub ui_font_scale: f32,
+    /// 是否在历史记录与趋势图中混排 KovaaK's 官方 `.perf` / `Stats.csv` 记录（默认开启）
+    #[serde(default = "default_true")]
+    pub include_official_history: bool,
+    /// 左侧一级导航栏是否处于折叠态（`56px` 仅图标 / `172px` 展开）
+    #[serde(default)]
+    pub nav_collapsed: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            data_save_dir: String::new(),
+            ui_lang: String::new(),
+            ui_mode: AppUiMode::default(),
+            kovaaks_game_dir: String::new(),
+            auto_start_with_windows: false,
+            mouse_dpi: 0,
+            horizontal_sens: 0.0,
+            sens_scale: String::new(),
+            grip_style: String::new(),
+            mouse_model: String::new(),
+            mouse_weight_g: 0,
+            mousepad_surface: String::new(),
+            mousepad_type: String::new(),
+            daily_goal_runs: 0,
+            installed_release_tag: String::new(),
+            installed_exe_size: 0,
+            installed_exe_sha256: String::new(),
+            replay_hide_next_kill_line: false,
+            replay_hide_room_grid: false,
+            replay_trail_color_mode: String::new(),
+            replay_bg_color_mode: String::new(),
+            replay_custom_wall_rgb: None,
+            replay_custom_floor_rgb: None,
+            replay_custom_sky_rgb: None,
+            replay_custom_target_rgb: None,
+            accent_preset: AccentPreset::default(),
+            custom_accent_rgb: None,
+            custom_secondary_rgb: None,
+            onboarding_completed: false,
+            ui_font_scale: 0.0,
+            include_official_history: true,
+            nav_collapsed: false,
+        }
+    }
 }
 
 /// 判断启动时是否应自动弹出「初次上手引导」向导（纯函数，便于单测）。
@@ -957,9 +1043,9 @@ pub fn save_app_settings(data_root: &Path, settings: &AppSettings) -> Result<(),
         .map_err(|e| format!("写入配置文件失败 ({}): {}", path.display(), e))
 }
 
-/// 根据用户配置解析生效的界面模式（旧配置缺字段时按 `Simple` 兜底）
-pub fn effective_ui_mode(settings: &AppSettings) -> AppUiMode {
-    settings.ui_mode
+/// 根据用户配置解析生效的界面模式（v2 统一使用完整专业界面，旧 `ui_mode` 字段静默兼容忽略）
+pub fn effective_ui_mode(_settings: &AppSettings) -> AppUiMode {
+    AppUiMode::Professional
 }
 
 /// 根据用户配置解析生效的「对局数据保存根目录」（为空时使用 `<data_root>/output`）
@@ -1350,13 +1436,18 @@ mod tests {
         assert_eq!(effective_daily_goal_runs(&s), 1);
         s.daily_goal_runs = 999;
         assert_eq!(effective_daily_goal_runs(&s), 200);
-        // 旧版配置文件缺失该字段时仍可正常反序列化
-        let legacy = r#"{"ui_lang":"zh","mouse_dpi":800}"#;
+        // 旧版配置文件缺失新字段或包含 `"ui_mode": "simple"` 时仍可无损兼容，且非默认值完整保留
+        let legacy = r#"{"ui_lang":"en","mouse_dpi":1600,"data_save_dir":"D:\\Aim","ui_font_scale":1.25,"ui_mode":"simple"}"#;
         let parsed: AppSettings = serde_json::from_str(legacy).expect("旧配置应兼容");
         assert_eq!(parsed.daily_goal_runs, 0);
         assert_eq!(effective_daily_goal_runs(&parsed), 20);
-        // v8：旧配置缺 ui_mode 时默认简洁模式
-        assert_eq!(parsed.ui_mode, AppUiMode::Simple);
+        assert_eq!(parsed.ui_lang, "en");
+        assert_eq!(parsed.mouse_dpi, 1600);
+        assert_eq!(parsed.data_save_dir, r"D:\Aim");
+        assert!((parsed.ui_font_scale - 1.25).abs() < 1e-4);
+        assert!(parsed.include_official_history);
+        assert!(!parsed.nav_collapsed);
+        assert_eq!(effective_ui_mode(&parsed), AppUiMode::Professional);
     }
 
     #[test]
@@ -1521,6 +1612,7 @@ mod tests {
             ("\"apple_blue\"", AccentPreset::AppleBlue),
             ("\"fitness_ice\"", AccentPreset::FitnessIce),
             ("\"hybrid_pro\"", AccentPreset::HybridPro),
+            ("\"ember_orange\"", AccentPreset::EmberOrange),
             ("\"custom\"", AccentPreset::Custom),
         ] {
             let parsed: AccentPreset = serde_json::from_str(raw).expect("旧配置 key 应可反序列化");

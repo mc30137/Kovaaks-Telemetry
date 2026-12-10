@@ -65,6 +65,40 @@ pub(crate) fn paint_specular_top(ui: &egui::Ui, rect: Rect) {
     );
 }
 
+/// 在卡片左缘绘制一道 3px 竖直强调指示条（用于结论横幅、处方卡等克制高亮）。
+pub(crate) fn paint_left_accent_bar(ui: &egui::Ui, rect: Rect, color: Color32) {
+    let h = (rect.height() - 20.0).max(14.0).min(rect.height());
+    let top = rect.center().y - h * 0.5;
+    ui.painter().rect_filled(
+        Rect::from_min_size(Pos2::new(rect.min.x + 1.0, top), Vec2::new(3.0, h)),
+        Rounding::same(1.5),
+        color,
+    );
+}
+
+/// 占用 1px 高度并绘制整行宽的 `BORDER` 横向发丝分隔线。
+pub(crate) fn hairline_h(ui: &mut egui::Ui) {
+    let sep = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
+    ui.painter().hline(
+        sep.x_range(),
+        sep.center().y,
+        Stroke::new(1.0, palette::BORDER),
+    );
+}
+
+/// 沿侧栏 / 抽屉面板缘绘制 1px 竖向发丝线；`margin` 为该面板 `Frame` 的 `inner_margin`
+/// 对应的 (水平, 垂直) 内边距，用于把 `max_rect` 外扩回面板真实边缘。
+pub(crate) fn paint_panel_edge_hairline(ui: &egui::Ui, on_left: bool, margin: Vec2) {
+    let r = ui.max_rect().expand2(margin);
+    let x = if on_left {
+        r.left() + 0.5
+    } else {
+        r.right() - 0.5
+    };
+    ui.painter()
+        .vline(x, r.y_range(), Stroke::new(1.0, palette::BORDER));
+}
+
 /// 一级卡片的紧凑变体（KPI 卡 / 列表行用，内边距更小）。
 #[allow(dead_code)]
 pub(crate) fn show_card_compact(
@@ -1962,6 +1996,53 @@ pub(crate) fn draw_smoothness_summary(
     });
 }
 
+/// 解算层未产出逐发点击事件时的说明卡（Tab 3 / Tab 4 共用）。
+pub(crate) fn draw_no_shot_events_notice(
+    ui: &mut egui::Ui,
+    report: &AiCoachSessionReport,
+    lang: UiLang,
+) {
+    let ic = &report.session_meta.integrity_check;
+    show_inset(ui, |ui| {
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "本局未产出逐发点击事件，点击口径指标不可用",
+                "No per-shot click events — click metrics unavailable",
+            ))
+            .size(type_scale::BODY)
+            .bold()
+            .color(palette::TEXT_PRIMARY),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(if lang == UiLang::Zh {
+                format!(
+                    "官方记录 {} 发 / 遥测 {} 发，但解算层输出的 shot_events 为 0 条。常见成因：① 光束武器按 tick 记火，伪甩枪事件已被解算层整体抑制；② 本局武器 / Bot 句柄未挂载或对局过短，未采到开火序列。",
+                    ic.official_shots_fired, ic.telemetry_shots_fired
+                )
+            } else {
+                format!(
+                    "Official {} / Telemetry {} shots, with 0 per-shot events (suppressed beam-tick session or brief unmounted run).",
+                    ic.official_shots_fired, ic.telemetry_shots_fired
+                )
+            })
+            .size(type_scale::CAPTION)
+            .color(palette::TEXT_SECONDARY),
+        );
+        ui.add_space(3.0);
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "反应漏斗、拉枪动力学、Fitts 散点与点击前牵拉罗盘均依赖逐发事件，故本视图不渲染这些图表；下方平滑度、震颤与局内分段疲劳仍由 RawInput 真实轨迹解算，可正常参考。",
+                "Reaction funnel, flick kinetics, Fitts scatter and click-pull compass are omitted; smoothness, tremor and fatigue below remain valid.",
+            ))
+            .size(type_scale::CAPTION)
+            .color(palette::TEXT_MUTED),
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2154,51 +2235,4 @@ mod tests {
             });
         }
     }
-}
-
-/// 解算层未产出逐发点击事件时的说明卡（Tab 3 / Tab 4 共用）。
-pub(crate) fn draw_no_shot_events_notice(
-    ui: &mut egui::Ui,
-    report: &AiCoachSessionReport,
-    lang: UiLang,
-) {
-    let ic = &report.session_meta.integrity_check;
-    show_inset(ui, |ui| {
-        ui.label(
-            RichText::new(tr(
-                lang,
-                "本局未产出逐发点击事件，点击口径指标不可用",
-                "No per-shot click events — click metrics unavailable",
-            ))
-            .size(type_scale::BODY)
-            .bold()
-            .color(palette::TEXT_PRIMARY),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(if lang == UiLang::Zh {
-                format!(
-                    "官方记录 {} 发 / 遥测 {} 发，但解算层输出的 shot_events 为 0 条。常见成因：① 光束武器按 tick 记火，伪甩枪事件已被解算层整体抑制；② 本局武器 / Bot 句柄未挂载或对局过短，未采到开火序列。",
-                    ic.official_shots_fired, ic.telemetry_shots_fired
-                )
-            } else {
-                format!(
-                    "Official {} / Telemetry {} shots, with 0 per-shot events (suppressed beam-tick session or brief unmounted run).",
-                    ic.official_shots_fired, ic.telemetry_shots_fired
-                )
-            })
-            .size(type_scale::CAPTION)
-            .color(palette::TEXT_SECONDARY),
-        );
-        ui.add_space(3.0);
-        ui.label(
-            RichText::new(tr(
-                lang,
-                "反应漏斗、拉枪动力学、Fitts 散点与点击前牵拉罗盘均依赖逐发事件，故本视图不渲染这些图表；下方平滑度、震颤与局内分段疲劳仍由 RawInput 真实轨迹解算，可正常参考。",
-                "Reaction funnel, flick kinetics, Fitts scatter and click-pull compass are omitted; smoothness, tremor and fatigue below remain valid.",
-            ))
-            .size(type_scale::CAPTION)
-            .color(palette::TEXT_MUTED),
-        );
-    });
 }

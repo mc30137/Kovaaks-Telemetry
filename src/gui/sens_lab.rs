@@ -471,6 +471,62 @@ pub fn fit_sensitivity_curve(
 }
 
 // ============================================================================
+// 二期算法扩展接口预留（ViewModel 与三大类最佳灵敏度占位，零改动现有拟合）
+// ============================================================================
+
+/// 二期大类分项最佳灵敏度占位槽（Clicking / Tracking / Switching）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CategoryBestSlot {
+    pub(crate) category_key: &'static str,
+    pub(crate) best_cm_per_360: Option<f64>,
+    pub(crate) sample_runs: usize,
+}
+
+/// 灵敏度教练页只读视图模型：将渲染层与拟合算法解耦，供二期直接替换算法提供方。
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct SensHeroViewModel {
+    pub(crate) has_sweet_spot: bool,
+    pub(crate) is_convex_u_curve: bool,
+    /// 拟合谷底物理灵敏度（`FittedSweetSpot` 专属；低置信态为 `None`）
+    pub(crate) optimal_cm: Option<f64>,
+    pub(crate) recommended_band_cm: Option<(f64, f64)>,
+    pub(crate) confidence_pct: Option<f64>,
+    pub(crate) category_slots: Vec<CategoryBestSlot>,
+}
+
+/// 从现有 `SensFitVerdict` 构造只读视图模型（严禁写入客观导出包）。
+#[allow(dead_code)]
+pub(crate) fn build_sens_hero_viewmodel(verdict: &SensFitVerdict) -> SensHeroViewModel {
+    match verdict {
+        SensFitVerdict::FittedSweetSpot {
+            optimal_cm_per_360,
+            band_min_cm,
+            band_max_cm,
+            confidence_pct,
+            is_convex_u_curve,
+            ..
+        } => SensHeroViewModel {
+            has_sweet_spot: true,
+            is_convex_u_curve: *is_convex_u_curve,
+            optimal_cm: Some(*optimal_cm_per_360),
+            recommended_band_cm: Some((*band_min_cm, *band_max_cm)),
+            confidence_pct: Some(*confidence_pct),
+            category_slots: Vec::new(),
+        },
+        _ => SensHeroViewModel {
+            has_sweet_spot: false,
+            is_convex_u_curve: false,
+            optimal_cm: None,
+            recommended_band_cm: None,
+            confidence_pct: None,
+            category_slots: Vec::new(),
+        },
+    }
+}
+
+// ============================================================================
 // 真实历史对局按物理 cm/360° 聚合（±0.35 cm 聚类 + 自动剔除首局热身）
 // ============================================================================
 
@@ -1363,6 +1419,7 @@ pub fn export_objective_sensitivity_packet_to_disk(
 /// 灵敏度实验室页面状态（缓存历史 JSON 解析结果，避免 UI 每帧重读磁盘）
 pub struct SensLabState {
     show_raw_table: bool,
+    show_detailed_charts: bool,
     pub profile: TargetGameProfile,
     pub scale: SensScale,
     pub dpi_text: String,
@@ -1380,6 +1437,7 @@ impl Default for SensLabState {
     fn default() -> Self {
         Self {
             show_raw_table: false,
+            show_detailed_charts: true,
             profile: TargetGameProfile::HybridArena,
             scale: SensScale::Valorant,
             dpi_text: "800".to_string(),
@@ -1519,6 +1577,8 @@ pub(crate) fn render_sens_lab_page(
     );
     let buckets = cluster_runs_into_buckets(&all_valid_runs);
     let verdict = fit_sensitivity_curve(&buckets, state.profile);
+    // 只读视图模型：渲染层只消费该模型，二期替换算法提供方时无需改动 Hero 卡排版
+    let hero_vm = build_sens_hero_viewmodel(&verdict);
     let weakest_octant = summarize_weakest_octant(&all_valid_runs);
     let ladder = generate_guided_ladder(base_cm, state.scale, dpi_val as f64);
 
@@ -1536,7 +1596,7 @@ pub(crate) fn render_sens_lab_page(
                     // ── 顶部标题栏与纯客观 AI 裁判包操作区 ─────────────────────────────
                     ui.horizontal_wrapped(|ui| {
                         ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(tr(
                                         lang,
@@ -1550,6 +1610,16 @@ pub(crate) fn render_sens_lab_page(
                                 crate::gui::glossary::help_marker(
                                     ui,
                                     crate::gui::glossary::texts::SENS_GATING,
+                                );
+                                ui.add_space(4.0);
+                                crate::gui::widgets::render_mini_pill(
+                                    ui,
+                                    tr(
+                                        lang,
+                                        "仅导出客观数据 · 零主观污染",
+                                        "Objective AI Export Only",
+                                    ),
+                                    palette::TEXT_SECONDARY,
                                 );
                             });
                             ui.label(
@@ -1597,7 +1667,7 @@ pub(crate) fn render_sens_lab_page(
                                 ))
                                 .size(12.0)
                                 .bold()
-                                .color(palette::TEXT_DARK),
+                                .color(palette::on_accent_text()),
                             )
                             .fill(palette::accent())
                             .rounding(Rounding::same(8.0))
@@ -1643,8 +1713,8 @@ pub(crate) fn render_sens_lab_page(
                                 .size(12.0)
                                 .color(palette::TEXT_PRIMARY),
                             )
-                            .fill(palette::BG_CARD_ALT)
-                            .stroke(Stroke::NONE)
+                            .fill(palette::BG_CARD)
+                            .stroke(Stroke::new(1.0, palette::BORDER))
                             .rounding(Rounding::same(8.0))
                             .min_size(Vec2::new(0.0, 30.0));
                             if ui.add(copy_btn).on_hover_text(tr(
@@ -1883,7 +1953,21 @@ pub(crate) fn render_sens_lab_page(
 
                     ui.add_space(12.0);
 
-                    // ── 区块一：5 档交错式实验向导（完全只读：复制数值 + 自动匹配进度）──
+                    // ── 区块一（结论前置）：拟合结论 Hero 卡 + 当前值 / 推荐值参数对比区 ──
+                    render_verdict_banner(
+                        ui,
+                        lang,
+                        &hero_vm,
+                        &verdict,
+                        &buckets,
+                        state.scale,
+                        dpi_val as f64,
+                        base_cm,
+                    );
+
+                    ui.add_space(12.0);
+
+                    // ── 区块二：5 档交错式实验向导（完全只读：复制数值 + 自动匹配进度）──
                     egui::Frame::none()
                         .fill(palette::BG_CARD)
                         .stroke(Stroke::new(1.0, palette::BORDER))
@@ -1942,8 +2026,19 @@ pub(crate) fn render_sens_lab_page(
                                     };
 
                                     let ladder_resp = egui::Frame::none()
-                                        .fill(palette::BG_CARD_ALT)
-                                        .stroke(Stroke::NONE)
+                                        .fill(if is_live_match {
+                                            palette::accent_soft(18)
+                                        } else {
+                                            palette::BG_CARD_ALT
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if is_live_match {
+                                                palette::border_accent()
+                                            } else {
+                                                palette::BORDER
+                                            },
+                                        ))
                                         .rounding(Rounding::same(10.0))
                                         .inner_margin(Margin::symmetric(10.0, 9.0))
                                         .show(col_ui, |ui| {
@@ -2061,13 +2156,45 @@ pub(crate) fn render_sens_lab_page(
 
                     ui.add_space(12.0);
 
-                    // ── 区块二：Layer 1 二次拟合甜点区结论横幅 ──────────────────────────
-                    render_verdict_banner(ui, lang, &verdict, &buckets, state.scale, dpi_val as f64);
-
-                    ui.add_space(12.0);
-
-                    // ── 区块三：多维物理灵敏度曲线图（L(S) 拟合 + 过冲/欠冲交叉 + 震颤曲线）──
-                    render_sensitivity_charts(ui, lang, &buckets, &verdict, state.profile);
+                    // ── 区块三：多维物理灵敏度曲线图（可折叠开关）────────────────────────
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "详细生物力学拟合曲线",
+                                "Detailed Biomechanical Fit Curves",
+                            ))
+                            .size(13.5)
+                            .bold()
+                            .color(palette::TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let toggle_lbl = if state.show_detailed_charts {
+                                tr(lang, "收起详细曲线 ▲", "Hide Curves ▲")
+                            } else {
+                                tr(lang, "展开详细曲线 ▼", "Show Curves ▼")
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(toggle_lbl)
+                                            .size(11.0)
+                                            .color(palette::TEXT_PRIMARY),
+                                    )
+                                    .fill(palette::BG_CARD)
+                                    .stroke(Stroke::new(1.0, palette::BORDER))
+                                    .rounding(Rounding::same(7.0)),
+                                )
+                                .clicked()
+                            {
+                                state.show_detailed_charts = !state.show_detailed_charts;
+                            }
+                        });
+                    });
+                    if state.show_detailed_charts {
+                        ui.add_space(6.0);
+                        render_sensitivity_charts(ui, lang, &buckets, &verdict, state.profile);
+                    }
 
                     ui.add_space(12.0);
 
@@ -2375,7 +2502,7 @@ fn render_silent_diagnosis_card(
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 egui::Frame::none()
-                    .fill(accent.linear_multiply(0.16))
+                    .fill(palette::tint(accent, 36))
                     .stroke(Stroke::NONE)
                     .rounding(Rounding::same(6.0))
                     .inner_margin(Margin::symmetric(8.0, 3.0))
@@ -2452,13 +2579,14 @@ fn render_silent_diagnosis_card(
                             .bold()
                             .color(accent),
                         );
+                        let btn_fg = palette::contrast_text_on(accent);
                         if ui
                             .add(
                                 egui::Button::new(
                                     RichText::new(tr(lang, "复制建议数值", "Copy Suggested"))
                                         .size(11.5)
                                         .bold()
-                                        .color(palette::TEXT_DARK),
+                                        .color(btn_fg),
                                 )
                                 .fill(accent)
                                 .rounding(Rounding::same(6.0)),
@@ -2524,17 +2652,89 @@ fn render_silent_diagnosis_card(
             );
         });
     paint_specular_top(ui, diag_resp.response.rect);
+    crate::gui::widgets::paint_left_accent_bar(ui, diag_resp.response.rect, accent);
 }
 
+/// Hero 卡头部：状态胶囊 + 一句话口径说明（结论前置，永远是用户看到的第一块信息）。
+fn render_hero_verdict_header(ui: &mut egui::Ui, lang: UiLang, state_col: Color32, state_text: &str) {
+    ui.horizontal_wrapped(|ui| {
+        egui::Frame::none()
+            .fill(palette::tint(state_col, 44))
+            .stroke(Stroke::NONE)
+            .rounding(Rounding::same(9.0))
+            .inner_margin(Margin::symmetric(8.0, 3.0))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(state_text)
+                        .size(11.5)
+                        .bold()
+                        .color(state_col),
+                );
+            });
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "本地生物力学拟合结论 · 仅应用内参考，不污染 AI 导出包",
+                "Local biomechanical verdict · In-app only, excluded from AI exports",
+            ))
+            .size(11.5)
+            .color(palette::TEXT_SECONDARY),
+        );
+    });
+}
+
+/// Hero 卡对比区单块数值：小标签 + 大数值 + 可选换算备注。
+fn render_hero_stat(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: String,
+    color: Color32,
+    note: Option<String>,
+) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new(label).size(10.5).color(palette::TEXT_MUTED));
+        ui.add_space(2.0);
+        ui.label(RichText::new(value).size(17.0).bold().color(color));
+        if let Some(note) = note {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(note)
+                    .size(10.0)
+                    .color(palette::TEXT_SECONDARY),
+            );
+        }
+    });
+}
+
+/// 把物理 cm/360° 换算成当前所选游戏比例的灵敏度文案（换算不可用时返回 `None`）。
+fn hero_sens_note(scale: SensScale, dpi: f64, cm: f64) -> Option<String> {
+    from_cm_per_360(scale, cm, dpi).map(|s| {
+        let value = if matches!(scale, SensScale::CmPer360 | SensScale::InPer360) {
+            format!("{:.2}", s)
+        } else {
+            format!("{:.4}", s)
+        };
+        format!("{} {} · {:.0} DPI", scale.as_key().to_uppercase(), value, dpi)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_verdict_banner(
     ui: &mut egui::Ui,
     lang: UiLang,
+    vm: &SensHeroViewModel,
     verdict: &SensFitVerdict,
     buckets: &[SensBucketMetrics],
     scale: SensScale,
     dpi: f64,
+    base_cm: f64,
 ) {
     let any_accel = buckets.iter().any(|b| b.any_accel_suspected);
+    // 卡片描边色跟随结论可信度：已拟合且高置信用翠绿，其余一律琥珀，绝不把门禁态伪装成结论
+    let state_col = match (vm.has_sweet_spot, vm.confidence_pct) {
+        (true, Some(c)) if c >= 75.0 => palette::GREEN,
+        _ => palette::AMBER,
+    };
     match verdict {
         SensFitVerdict::LowConfidenceSingleOrPair {
             bucket_count,
@@ -2542,42 +2742,28 @@ fn render_verdict_banner(
             reason_zh,
             reason_en,
         } => {
-            egui::Frame::none()
+            let card = egui::Frame::none()
                 .fill(palette::BG_CARD)
-                .stroke(Stroke::new(1.0, palette::AMBER))
+                .stroke(Stroke::new(1.0, palette::BORDER))
                 .rounding(Rounding::same(12.0))
                 .inner_margin(Margin::symmetric(14.0, 12.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} ({}/3)",
-                                tr(lang, "样本门禁中 · 暂不宣称最优灵敏度", "Statistical Gate Active · Need >= 3 Buckets"),
-                                bucket_count
-                            ))
-                            .size(14.0)
-                            .bold()
-                            .color(palette::AMBER),
-                        );
-                        if let Some(next_cm) = suggested_next_cm {
-                            let sens_hint = from_cm_per_360(scale, *next_cm, dpi)
-                                .map(|s| format!(" / {} {:.4}", scale.as_key().to_uppercase(), s))
-                                .unwrap_or_default();
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {:.2} cm/360°{}",
-                                    tr(lang, "→ 建议下一档试探：", "→ Next probe:"),
-                                    next_cm,
-                                    sens_hint
-                                ))
-                                .size(12.5)
-                                .bold()
-                                .color(palette::accent()),
-                            );
-                        }
-                    });
-                    ui.add_space(4.0);
+                    render_hero_verdict_header(
+                        ui,
+                        lang,
+                        state_col,
+                        &format!(
+                            "{} ({}/3)",
+                            tr(
+                                lang,
+                                "样本门禁中 · 暂不宣称最优灵敏度",
+                                "Statistical Gate Active · Need >= 3 Buckets"
+                            ),
+                            bucket_count
+                        ),
+                    );
+                    ui.add_space(6.0);
                     let reason_txt = match lang {
                         UiLang::Zh => reason_zh.as_str(),
                         UiLang::En => reason_en.as_str(),
@@ -2587,19 +2773,105 @@ fn render_verdict_banner(
                             .size(12.0)
                             .color(palette::TEXT_SECONDARY),
                     );
+
+                    // 参数对比区：当前基准 → 下一步试探档位（只给试探方向，不给最优结论）
+                    ui.add_space(8.0);
+                    crate::gui::widgets::show_inset(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "参数对比：当前基准 → 下一步试探",
+                                "Compare: Current Base → Next Probe",
+                            ))
+                            .size(10.5)
+                            .color(palette::TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.columns(3, |cols| {
+                            render_hero_stat(
+                                &mut cols[0],
+                                tr(lang, "当前基准", "Current Base"),
+                                format!("{:.2} cm/360°", base_cm),
+                                palette::TEXT_PRIMARY,
+                                hero_sens_note(scale, dpi, base_cm),
+                            );
+                            match suggested_next_cm {
+                                Some(next_cm) => {
+                                    render_hero_stat(
+                                        &mut cols[1],
+                                        tr(lang, "建议下一档", "Next Probe"),
+                                        format!("{:.2} cm/360°", *next_cm),
+                                        palette::accent(),
+                                        hero_sens_note(scale, dpi, *next_cm),
+                                    );
+                                    let delta = *next_cm - base_cm;
+                                    let pct = if base_cm.abs() > f64::EPSILON {
+                                        delta / base_cm * 100.0
+                                    } else {
+                                        0.0
+                                    };
+                                    render_hero_stat(
+                                        &mut cols[2],
+                                        tr(lang, "相对差值", "Delta"),
+                                        format!("{:+.2} cm ({:+.1}%)", delta, pct),
+                                        palette::AMBER,
+                                        Some(
+                                            tr(lang, "仅用于补足样本量", "Sample coverage only")
+                                                .to_string(),
+                                        ),
+                                    );
+                                }
+                                None => {
+                                    render_hero_stat(
+                                        &mut cols[1],
+                                        tr(lang, "建议下一档", "Next Probe"),
+                                        "—".to_string(),
+                                        palette::TEXT_MUTED,
+                                        None,
+                                    );
+                                    render_hero_stat(
+                                        &mut cols[2],
+                                        tr(lang, "相对差值", "Delta"),
+                                        "—".to_string(),
+                                        palette::TEXT_MUTED,
+                                        None,
+                                    );
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "样本门禁未通过前，本卡只提示下一步测试方向，绝不给出「最佳灵敏度」结论。",
+                                "Until the gate passes, this card only suggests the next probe — never a 'best sensitivity' verdict.",
+                            ))
+                            .size(10.5)
+                            .color(palette::TEXT_SECONDARY),
+                        );
+                    });
                 });
+            paint_specular_top(ui, card.response.rect);
+            crate::gui::widgets::paint_left_accent_bar(ui, card.response.rect, state_col);
         }
         SensFitVerdict::FittedSweetSpot {
             optimal_cm_per_360,
             band_min_cm,
             band_max_cm,
             confidence_pct,
-            is_convex_u_curve,
             pivot_fault_detected,
             pivot_fault_delta,
             ..
         } => {
-            let opt_sens = from_cm_per_360(scale, *optimal_cm_per_360, dpi);
+            // 数值统一取自只读视图模型（`vm`），二期替换算法提供方时 Hero 卡排版保持不变
+            let optimal_cm = vm.optimal_cm.unwrap_or(*optimal_cm_per_360);
+            let band = vm
+                .recommended_band_cm
+                .unwrap_or((*band_min_cm, *band_max_cm));
+            let confidence = vm.confidence_pct.unwrap_or(*confidence_pct);
+            let is_convex = vm.is_convex_u_curve;
+            let opt_sens = from_cm_per_360(scale, optimal_cm, dpi);
             let verdict_resp = egui::Frame::none()
                 .fill(palette::BG_CARD)
                 .stroke(Stroke::new(1.0, palette::BORDER))
@@ -2607,28 +2879,33 @@ fn render_verdict_banner(
                 .inner_margin(Margin::symmetric(14.0, 12.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "本地生物力学拟合甜点区（仅应用内参考，不污染 AI 导出）",
-                                "Local Biomechanical Sweet Spot (In-App Only, Excluded from AI Exports)",
-                            ))
-                            .size(12.5)
-                            .color(palette::TEXT_SECONDARY),
-                        );
-                    });
-                    ui.add_space(6.0);
+                    let hero_badge_txt = if is_convex {
+                        tr(lang, "已拟合甜点区", "Sweet Spot Fitted")
+                    } else {
+                        tr(lang, "已测最佳档（边界）", "Best Observed (Boundary)")
+                    };
+                    render_hero_verdict_header(
+                        ui,
+                        lang,
+                        state_col,
+                        hero_badge_txt,
+                    );
+                    ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(18.0, 6.0);
                         ui.vertical(|ui| {
+                            let opt_lbl = if is_convex {
+                                tr(lang, "拟合谷底灵敏度", "Fitted Optimal")
+                            } else {
+                                tr(lang, "已测最佳灵敏度", "Best Observed")
+                            };
                             ui.label(
-                                RichText::new(tr(lang, "拟合谷底灵敏度", "Fitted Optimal"))
+                                RichText::new(opt_lbl)
                                     .size(11.0)
                                     .color(palette::TEXT_MUTED),
                             );
                             ui.label(
-                                RichText::new(format!("{:.2} cm/360°", optimal_cm_per_360))
+                                RichText::new(format!("{:.2} cm/360°", optimal_cm))
                                     .size(24.0)
                                     .bold()
                                     .color(palette::accent()),
@@ -2659,12 +2936,16 @@ fn render_verdict_banner(
                         }
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(tr(lang, "推荐甜点带宽", "Sweet Spot Band"))
-                                    .size(11.0)
-                                    .color(palette::TEXT_MUTED),
+                                RichText::new(if is_convex {
+                                    tr(lang, "推荐甜点带宽", "Sweet Spot Band")
+                                } else {
+                                    tr(lang, "参考试探区间", "Reference Band")
+                                })
+                                .size(11.0)
+                                .color(palette::TEXT_MUTED),
                             );
                             ui.label(
-                                RichText::new(format!("{:.1} ~ {:.1} cm", band_min_cm, band_max_cm))
+                                RichText::new(format!("{:.1} ~ {:.1} cm", band.0, band.1))
                                     .size(18.0)
                                     .bold()
                                     .color(palette::GREEN),
@@ -2676,20 +2957,99 @@ fn render_verdict_banner(
                                     .size(11.0)
                                     .color(palette::TEXT_MUTED),
                             );
-                            let shape_txt = if *is_convex_u_curve {
+                            let shape_txt = if is_convex {
                                 tr(lang, "U 型谷底", "Convex U-Curve")
                             } else {
                                 tr(lang, "边界最优（可继续外扩）", "Boundary Min (Expand Range)")
                             };
                             ui.label(
-                                RichText::new(format!("{:.0}% · {}", confidence_pct, shape_txt))
+                                RichText::new(format!("{:.0}% · {}", confidence, shape_txt))
                                     .size(15.0)
                                     .bold()
-                                    .color(if *confidence_pct >= 75.0 {
+                                    .color(if confidence >= 75.0 {
                                         palette::GREEN
                                     } else {
                                         palette::AMBER
                                     }),
+                            );
+                        });
+                    });
+
+                    // 参数对比区：当前基准 ↔ 拟合谷底 ↔ 相对差值；已落在甜点带内直接给绿灯，不诱导改敏
+                    ui.add_space(8.0);
+                    let in_band = base_cm >= band.0 && base_cm <= band.1;
+                    let delta = optimal_cm - base_cm;
+                    let pct = if base_cm.abs() > f64::EPSILON {
+                        delta / base_cm * 100.0
+                    } else {
+                        0.0
+                    };
+                    crate::gui::widgets::show_inset(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(if is_convex {
+                                tr(
+                                    lang,
+                                    "参数对比：当前基准 ↔ 拟合谷底（仅应用内参考）",
+                                    "Compare: Current Base ↔ Fitted Valley (In-App Only)",
+                                )
+                            } else {
+                                tr(
+                                    lang,
+                                    "参数对比：当前基准 ↔ 已测最佳档（仅应用内参考）",
+                                    "Compare: Current Base ↔ Best Observed (In-App Only)",
+                                )
+                            })
+                            .size(10.5)
+                            .color(palette::TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.columns(3, |cols| {
+                            render_hero_stat(
+                                &mut cols[0],
+                                tr(lang, "当前基准", "Current Base"),
+                                format!("{:.2} cm/360°", base_cm),
+                                if in_band {
+                                    palette::GREEN
+                                } else {
+                                    palette::TEXT_PRIMARY
+                                },
+                                hero_sens_note(scale, dpi, base_cm),
+                            );
+                            render_hero_stat(
+                                &mut cols[1],
+                                if is_convex {
+                                    tr(lang, "拟合谷底", "Fitted Valley")
+                                } else {
+                                    tr(lang, "已测最佳", "Best Observed")
+                                },
+                                format!("{:.2} cm/360°", optimal_cm),
+                                palette::accent(),
+                                hero_sens_note(scale, dpi, optimal_cm),
+                            );
+                            render_hero_stat(
+                                &mut cols[2],
+                                tr(lang, "相对差值", "Delta"),
+                                format!("{:+.2} cm ({:+.1}%)", delta, pct),
+                                if in_band {
+                                    palette::GREEN
+                                } else {
+                                    palette::AMBER
+                                },
+                                Some(
+                                    if !is_convex {
+                                        if in_band {
+                                            tr(lang, "已接近边界最佳", "Near observed best")
+                                        } else {
+                                            tr(lang, "向边界方向外扩测试", "Test toward observed boundary")
+                                        }
+                                    } else if in_band {
+                                        tr(lang, "已在甜点带内", "Inside sweet-spot band")
+                                    } else {
+                                        tr(lang, "建议逐步靠拢", "Ease toward the valley")
+                                    }
+                                    .to_string(),
+                                ),
                             );
                         });
                     });
@@ -2724,6 +3084,7 @@ fn render_verdict_banner(
                     }
                 });
             paint_specular_top(ui, verdict_resp.response.rect);
+            crate::gui::widgets::paint_left_accent_bar(ui, verdict_resp.response.rect, state_col);
         }
     }
 }
@@ -3304,6 +3665,62 @@ mod tests {
                 panic!("5 档有效梯度应成功拟合 FittedSweetSpot");
             }
         }
+    }
+
+    /// B6 回归：Hero 卡只读视图模型必须如实映射三态（低置信 / 非凸边界最优 / 凸谷底），
+    /// 低置信与门禁态绝不允许带出任何「最优灵敏度」数值，防止 UI 把试探档位伪装成结论。
+    #[test]
+    fn test_sens_hero_viewmodel_mirrors_three_verdict_states() {
+        let low = SensFitVerdict::LowConfidenceSingleOrPair {
+            bucket_count: 2,
+            suggested_next_cm: Some(30.5),
+            reason_zh: "样本只有 2 档".to_string(),
+            reason_en: "Only 2 buckets".to_string(),
+        };
+        let vm_low = build_sens_hero_viewmodel(&low);
+        assert!(!vm_low.has_sweet_spot, "低置信态不得标记为已拟合");
+        assert!(vm_low.optimal_cm.is_none(), "低置信态不得携带谷底数值");
+        assert!(vm_low.recommended_band_cm.is_none());
+        assert!(vm_low.confidence_pct.is_none());
+
+        let convex = SensFitVerdict::FittedSweetSpot {
+            optimal_cm_per_360: 34.2,
+            band_min_cm: 32.8,
+            band_max_cm: 35.7,
+            confidence_pct: 88.0,
+            quad_a: 0.42,
+            quad_b: -1.1,
+            quad_c: 2.0,
+            is_convex_u_curve: true,
+            pivot_fault_detected: false,
+            pivot_fault_delta: 0.03,
+        };
+        let vm_convex = build_sens_hero_viewmodel(&convex);
+        assert!(vm_convex.has_sweet_spot);
+        assert!(vm_convex.is_convex_u_curve);
+        assert_eq!(vm_convex.optimal_cm, Some(34.2));
+        assert_eq!(vm_convex.recommended_band_cm, Some((32.8, 35.7)));
+        assert_eq!(vm_convex.confidence_pct, Some(88.0));
+
+        let boundary = SensFitVerdict::FittedSweetSpot {
+            optimal_cm_per_360: 34.2,
+            band_min_cm: 32.8,
+            band_max_cm: 35.7,
+            confidence_pct: 88.0,
+            quad_a: 0.42,
+            quad_b: -1.1,
+            quad_c: 2.0,
+            is_convex_u_curve: false,
+            pivot_fault_detected: true,
+            pivot_fault_delta: 0.21,
+        };
+        let vm_boundary = build_sens_hero_viewmodel(&boundary);
+        assert!(vm_boundary.has_sweet_spot, "边界最优仍属已拟合有效结论");
+        assert!(
+            !vm_boundary.is_convex_u_curve,
+            "非凸边界最优不得被渲染成 U 型谷底"
+        );
+        assert_eq!(vm_boundary.optimal_cm, Some(34.2));
     }
 
     #[test]

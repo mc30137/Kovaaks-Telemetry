@@ -1007,7 +1007,7 @@ pub(super) fn render_core_conclusions_card(
             }
         }
 
-        // 3. 同屏直出 5×3 屏幕视野偏心区反应与命中热力图
+        // 3. 5×3 屏幕视野偏心区（默认折叠仅保留一句话结论，点击展开 15 格表）
         if !is_fov_mode
             && report
                 .accuracy_heatmap
@@ -1017,6 +1017,8 @@ pub(super) fn render_core_conclusions_card(
         {
             show_inset(ui, |ui| {
                 let fov_headline = fov_verdict(report.accuracy_heatmap.fov_zone_grid.as_ref(), lang);
+                let expand_id = ui.make_persistent_id("home_core_card_fov_expanded");
+                let mut expanded = ui.data(|d| d.get_temp::<bool>(expand_id).unwrap_or(false));
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(tr(
@@ -1028,21 +1030,44 @@ pub(super) fn render_core_conclusions_card(
                         .bold()
                         .color(palette::TEXT_PRIMARY),
                     );
+                    let toggle_text = if expanded {
+                        tr(lang, "▾ 收起 15 格", "▾ Collapse")
+                    } else {
+                        tr(lang, "▸ 展开 15 格", "▸ Expand 5×3")
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(toggle_text)
+                                    .size(11.0)
+                                    .color(palette::TEXT_SECONDARY),
+                            )
+                            .fill(palette::BG_CARD_ALT)
+                            .stroke(egui::Stroke::new(1.0_f32, palette::BORDER))
+                            .rounding(egui::Rounding::same(5.0)),
+                        )
+                        .clicked()
+                    {
+                        expanded = !expanded;
+                        ui.data_mut(|d| d.insert_temp(expand_id, expanded));
+                    }
                 });
                 ui.label(
                     RichText::new(&fov_headline)
                         .size(11.5)
                         .color(palette::accent()),
                 );
-                let metric_id = ui.make_persistent_id("home_core_card_fov_metric");
-                let mut m_idx = ui.data(|d| d.get_temp::<usize>(metric_id).unwrap_or(1));
-                fov_grid(
-                    ui,
-                    report.accuracy_heatmap.fov_zone_grid.as_ref(),
-                    &mut m_idx,
-                    lang,
-                );
-                ui.data_mut(|d| d.insert_temp(metric_id, m_idx));
+                if expanded {
+                    let metric_id = ui.make_persistent_id("home_core_card_fov_metric");
+                    let mut m_idx = ui.data(|d| d.get_temp::<usize>(metric_id).unwrap_or(1));
+                    fov_grid(
+                        ui,
+                        report.accuracy_heatmap.fov_zone_grid.as_ref(),
+                        &mut m_idx,
+                        lang,
+                    );
+                    ui.data_mut(|d| d.insert_temp(metric_id, m_idx));
+                }
             });
         }
 
@@ -1065,9 +1090,9 @@ pub(super) fn render_core_conclusions_card(
             });
         });
 
-        // 4. 精简补充条（次要问题 + 亮点 + 专业模式手部紧张度）
+        // 4. 精简补充条（次要问题 + 亮点 + 手部紧张度）
         if let Some(ins) = ctx_state.insights {
-            let sec_limit = if ctx_state.is_simple_mode { 1 } else { 2 };
+            let sec_limit = 2;
             for iss in ins.issues.iter().skip(1).take(sec_limit) {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(palette::AMBER, format!("▲ {}", iss.title));
@@ -1101,7 +1126,7 @@ pub(super) fn render_core_conclusions_card(
                     });
                 }
             }
-            if !ctx_state.is_simple_mode {
+            {
                 let t_color = if ins.tension.index >= 70 {
                     palette::AMBER
                 } else {
@@ -1130,16 +1155,7 @@ pub(super) fn render_core_conclusions_card(
             {
                 *ctx_state.requested_rating_page = true;
             }
-            if ctx_state.is_simple_mode {
-                if !ctx_state.is_aggregated_view
-                    && ctx_state.replay.is_some_and(|r| r.is_playable())
-                    && ui
-                        .small_button(tr(lang, "▶ 进入回放 →", "▶ Open Replay →"))
-                        .clicked()
-                {
-                    *ctx_state.requested_tab = Some(ActiveTabId::Replay);
-                }
-            } else {
+            {
                 if !is_beam || is_tracking {
                     if ui
                         .small_button(tr(lang, "反应 & 动力学 →", "Reaction & Kinetics →"))
@@ -1483,5 +1499,209 @@ mod tests {
         r_small_comp.session_meta.integrity_check.opening_baseline_compensated_fired = 5;
         let zh_small = describe_incomplete_frame_reason(&r_small_comp, UiLang::Zh);
         assert!(zh_small.contains("未对齐暂停"));
+    }
+
+    #[test]
+    fn core_conclusions_fov_grid_collapses_by_default_and_expands_on_click() {
+        let mut rep = AiCoachSessionReport::default();
+        rep.session_meta.scenario_name = "1wall6Targets".into();
+        rep.overall_summary.accuracy_pct = 85.0;
+        rep.accuracy_heatmap.fov_zone_grid = crate::analytics::heatmap::build_fov_grid(
+            (0..15).map(|i| {
+                (
+                    i,
+                    crate::types::FovZoneCell {
+                        shots: 6,
+                        hits: if i == 7 { 6 } else { 4 },
+                        avg_ttfm_ms: if i == 7 { 140.0 } else { 240.0 },
+                        avg_ttfs_ms: 320.0,
+                        ..Default::default()
+                    },
+                )
+            }),
+            false,
+        );
+
+        let collect_texts = |out: &egui::FullOutput| -> Vec<String> {
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                    texts.push(t.galley.text().to_string());
+                }
+            }
+            texts
+        };
+
+        for (lang, width, font_scale) in [
+            (UiLang::Zh, 320.0, 1.0_f32),
+            // 440px 物理宽在 1.35× 缩放下仅 326pt，低于展开态 5×3 网格的最小内容宽度；
+            // 用 500px 物理宽模拟真实窄栏（≈370pt）覆盖大字体溢出回归。
+            (UiLang::Zh, 500.0, 1.35_f32),
+            (UiLang::En, 500.0, 1.35_f32),
+            (UiLang::En, 780.0, 1.0_f32),
+        ] {
+            let ctx = egui::Context::default();
+            crate::gui::theme::configure_visuals_and_fonts(&ctx);
+            // 先以 1.0 建立上一帧视口，再切真实 zoom_factor，避免首帧按默认 10000pt 视口缩放
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1400.0))),
+                    ..Default::default()
+                },
+                |_ctx| {},
+            );
+            // 走真实字体放大逻辑（zoom_factor），逻辑视口按同一物理窗口缩放，保证多帧一致
+            let applied = crate::gui::settings::apply_ui_font_scale_for_test(&ctx, font_scale);
+            let points_size = Vec2::new(width, 1400.0) / applied;
+            let mut toggle_center: Option<Pos2> = None;
+            let mut min_r = None;
+            let mut cursor_y = 0.0_f32;
+            let collapsed_y: f32;
+            let expanded_y: f32;
+
+            let render_once = |raw: egui::RawInput,
+                               is_fov_mode: bool,
+                               out_rect: &mut Option<Rect>,
+                               out_y: &mut f32| {
+                ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let viewport = ui.max_rect();
+                        let mut shot = None;
+                        let mut replay_shot = None;
+                        let mut req_tab = None;
+                        let mut req_session = None;
+                        let mut req_rating = false;
+                        let mut req_jump = None;
+                        let mut ctx_state = TabSharedContext {
+                            selected_shot_id: &mut shot,
+                            requested_replay_shot: &mut replay_shot,
+                            requested_tab: &mut req_tab,
+                            requested_session_path: &mut req_session,
+                            current_session_path: None,
+                            all_sessions: &[],
+                            lang,
+                            is_simple_mode: false,
+                            insights: None,
+                            requested_rating_page: &mut req_rating,
+                            requested_shot_jump: &mut req_jump,
+                            is_aggregated_view: false,
+                            aggregated_run_count: 1,
+                            replay: None,
+                            replay_error: None,
+                            compare_report: None,
+                            compare_replay: None,
+                        };
+                        render_core_conclusions_card(
+                            ui,
+                            &rep,
+                            &mut ctx_state,
+                            "Hit centroid centered",
+                            is_fov_mode,
+                        );
+                        *out_rect = Some(ui.min_rect());
+                        *out_y = ui.cursor().top();
+                        assert!(
+                            ui.min_rect().right() <= viewport.right() + 4.0,
+                            "overflowed at width={width}, scale={font_scale}: min_rect={:?}, viewport={:?}",
+                            ui.min_rect(),
+                            viewport
+                        );
+                    });
+                })
+            };
+
+            // 1) 默认折叠：只见标题和一句话结论，不画 15 格
+            let out1 = render_once(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points_size)),
+                    ..Default::default()
+                },
+                false,
+                &mut min_r,
+                &mut cursor_y,
+            );
+            collapsed_y = cursor_y;
+            let texts1 = collect_texts(&out1);
+            let expand_lbl = tr(lang, "▸ 展开 15 格", "▸ Expand 5×3");
+            assert!(
+                texts1.iter().any(|t| t.contains(expand_lbl)),
+                "默认折叠应显示展开按钮: {:?}",
+                texts1
+            );
+            assert!(
+                !texts1.iter().any(|t| t == tr(lang, "命中率 (%)", "Accuracy (%)")),
+                "默认折叠不应渲染 5×3 网格指标切换条"
+            );
+
+            // 从 tessellated shapes 里定位展开按钮文字中心用于模拟点击
+            for clipped in &out1.shapes {
+                if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                    if t.galley.text().contains(expand_lbl) {
+                        toggle_center = Some(t.pos + t.galley.size() * 0.5);
+                        break;
+                    }
+                }
+            }
+            let click_pos = toggle_center.expect("应找到展开按钮位置");
+
+            // 2) 点击展开按钮（PointerButton::Primary Pressed + Released）
+            let _ = render_once(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points_size)),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                false,
+                &mut min_r,
+                &mut cursor_y,
+            );
+            let out2 = render_once(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points_size)),
+                    ..Default::default()
+                },
+                false,
+                &mut min_r,
+                &mut cursor_y,
+            );
+            expanded_y = cursor_y;
+            let texts2 = collect_texts(&out2);
+            assert!(
+                texts2.iter().any(|t| t.contains(tr(lang, "▾ 收起 15 格", "▾ Collapse"))),
+                "点击后按钮应变为收起"
+            );
+            assert!(
+                texts2.iter().any(|t| t == tr(lang, "命中率 (%)", "Accuracy (%)")),
+                "展开后应渲染 5×3 网格"
+            );
+            assert!(expanded_y > collapsed_y + 60.0, "展开后卡片高度应明显增加");
+
+            // 3) 独立 FovScreenZones 模式不渲染此折叠卡片（独立视图由上层直出）
+            let out3 = render_once(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points_size)),
+                    ..Default::default()
+                },
+                true,
+                &mut min_r,
+                &mut cursor_y,
+            );
+            let texts3 = collect_texts(&out3);
+            assert!(!texts3.iter().any(|t| t.contains("5×3")));
+        }
     }
 }

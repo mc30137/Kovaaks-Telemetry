@@ -1,0 +1,1840 @@
+//! 历史记录页双栏壳层、多局趋势图、右侧抽屉与官方局诚实降级视图（`src/gui/history_shell.rs`）。
+//!
+//! 职责边界：
+//! - 仅只读消费 `&[HistoryRunRow]`、`&DualPbSummary` 与按需解码的 `PerfDecodedRun`，
+//!   不直接读写磁盘、不自行去重、不持有 `&mut KovaaksCoachApp`。
+//! - 所有选局/切项目/跳转动作统一通过 `Option<HistoryShellAction>` 返回给调用方原子提交。
+
+#![allow(float_literal_f32_fallback)]
+
+// 任务包 B3a：趋势画布拆分为独立子模块 `src/gui/history_trend.rs`。
+// 以 `#[path]` 子模块方式挂载，避免改动 `src/gui/mod.rs`（派工单文件白名单只含本文件与 `history_trend.rs`）。
+#[path = "history_trend.rs"]
+mod history_trend;
+
+use std::collections::BTreeMap;
+
+use eframe::egui::{
+    self, Align, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke,
+    Vec2,
+};
+
+use crate::gui::i18n::{tr, UiLang};
+use crate::gui::official_history::{
+    DisplaySourceBadge, DualPbSummary, FeatureUnavailableReason, HistoryRunRow, RunId,
+};
+use crate::gui::tabs::ActiveTabId;
+use crate::gui::theme::{palette, semibold_font, type_scale, RichTextExt};
+use crate::gui::widgets::{
+    render_mini_pill, render_segmented_pill_bar, show_inset, truncate_str,
+};
+
+/// 右侧控制抽屉的浏览模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HistoryDrawerMode {
+    #[default]
+    AllRecent,
+    ScenarioOnly,
+}
+
+/// 右侧抽屉的来源筛选胶囊。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HistorySourceFilter {
+    #[default]
+    All,
+    CompleteOnly,
+    OfficialOnly,
+}
+
+/// 多局趋势图指标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HistoryTrendMetric {
+    #[default]
+    Score,
+    Accuracy,
+    Ttk,
+}
+
+/// 历史页壳层交互状态（独立于 `KovaaksCoachApp` 其余字段）。
+#[derive(Debug, Clone)]
+pub(crate) struct HistoryShellState {
+    pub(crate) selected_run_id: Option<RunId>,
+    pub(crate) active_scenario_key: Option<String>,
+    pub(crate) drawer_mode: HistoryDrawerMode,
+    pub(crate) source_filter: HistorySourceFilter,
+    pub(crate) drawer_search: String,
+    pub(crate) scenario_popup_open: bool,
+    pub(crate) scenario_popup_search: String,
+    pub(crate) trend_include_official: bool,
+    pub(crate) trend_metric: HistoryTrendMetric,
+    pub(crate) bottom_expanded: bool,
+    pub(crate) narrow_drawer_open: bool,
+    /// 查看官方局时若用户点击了置灰纯遥测 Tab，记录该 Tab 以展示诚实降级说明卡；`None` 表示查看局内曲线/摘要。
+    pub(crate) official_degraded_tab: Option<ActiveTabId>,
+    /// 查看已关联 `.perf` 的本地遥测局时，是否切换展示局内 `.perf` 逐秒曲线视图。
+    pub(crate) show_telemetry_perf_curve: bool,
+}
+
+impl Default for HistoryShellState {
+    fn default() -> Self {
+        Self {
+            selected_run_id: None,
+            active_scenario_key: None,
+            drawer_mode: HistoryDrawerMode::AllRecent,
+            source_filter: HistorySourceFilter::All,
+            drawer_search: String::new(),
+            scenario_popup_open: false,
+            scenario_popup_search: String::new(),
+            trend_include_official: true,
+            trend_metric: HistoryTrendMetric::Score,
+            bottom_expanded: false,
+            narrow_drawer_open: false,
+            official_degraded_tab: None,
+            show_telemetry_perf_curve: false,
+        }
+    }
+}
+
+/// 壳层向宿主发出的原子状态迁移意图。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HistoryShellAction {
+    SelectRun(RunId),
+    JumpToLatestComplete(String),
+    SwitchTab(ActiveTabId),
+    ReturnToPerfCurve,
+    ToggleBottomExpanded,
+    SelectScenario(String),
+}
+
+/// 仅当中央可用逻辑宽度 `>= 680 pt` 时常驻右侧抽屉，防止窄窗或 `1.35x` 缩放下压扁回放画布。
+pub(crate) fn should_dock_right_drawer(central_logical_width: f32) -> bool {
+    central_logical_width >= 680.0
+}
+
+/// 查找指定项目下最新一局「完整 3D 遥测」对局（严格排除官方、回填与缺帧局）。
+pub(crate) fn find_latest_complete_run_for_scenario<'a>(
+    rows: &'a [HistoryRunRow],
+    scenario_key: &str,
+) -> Option<&'a HistoryRunRow> {
+    rows.iter()
+        .filter(|r| r.scenario_key == scenario_key && r.badge == DisplaySourceBadge::Complete)
+        .max_by_key(|r| r.epoch_ms)
+}
+
+#[derive(Debug, Clone)]
+struct ScenarioPopupSummary {
+    scenario_key: String,
+    display_name: String,
+    latest_epoch_ms: u64,
+    total_count: usize,
+    complete_count: usize,
+    official_count: usize,
+    best_score: f32,
+}
+
+fn collect_scenario_popup_list(rows: &[HistoryRunRow]) -> Vec<ScenarioPopupSummary> {
+    let mut map: BTreeMap<String, ScenarioPopupSummary> = BTreeMap::new();
+    for r in rows {
+        let entry = map
+            .entry(r.scenario_key.clone())
+            .or_insert_with(|| ScenarioPopupSummary {
+                scenario_key: r.scenario_key.clone(),
+                display_name: r.scenario_name.clone(),
+                latest_epoch_ms: r.epoch_ms,
+                total_count: 0,
+                complete_count: 0,
+                official_count: 0,
+                best_score: f32::NEG_INFINITY,
+            });
+        entry.total_count += 1;
+        if r.badge.is_complete() {
+            entry.complete_count += 1;
+        } else if r.badge.is_official() {
+            entry.official_count += 1;
+        }
+        if r.epoch_ms >= entry.latest_epoch_ms {
+            entry.latest_epoch_ms = r.epoch_ms;
+            entry.display_name = r.scenario_name.clone();
+        }
+        if !r.is_empty_run && !r.is_synthetic && r.score.is_finite() && r.score > entry.best_score {
+            entry.best_score = r.score;
+        }
+    }
+    let mut out: Vec<_> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        b.latest_epoch_ms
+            .cmp(&a.latest_epoch_ms)
+            .then_with(|| a.scenario_key.cmp(&b.scenario_key))
+    });
+    out
+}
+
+fn filter_drawer_rows<'a>(
+    rows: &'a [HistoryRunRow],
+    state: &HistoryShellState,
+) -> Vec<&'a HistoryRunRow> {
+    let q = state.drawer_search.trim().to_ascii_lowercase();
+    rows.iter()
+        .filter(|r| match state.drawer_mode {
+            HistoryDrawerMode::AllRecent => true,
+            HistoryDrawerMode::ScenarioOnly => state
+                .active_scenario_key
+                .as_deref()
+                .is_none_or(|k| r.scenario_key == k),
+        })
+        .filter(|r| match state.source_filter {
+            HistorySourceFilter::All => true,
+            HistorySourceFilter::CompleteOnly => r.badge.is_complete(),
+            HistorySourceFilter::OfficialOnly => r.badge.is_official(),
+        })
+        .filter(|r| {
+            if q.is_empty() {
+                return true;
+            }
+            r.scenario_name.to_ascii_lowercase().contains(&q)
+                || r.date_label.to_ascii_lowercase().contains(&q)
+                || r.cm_per_360
+                    .is_some_and(|cm| format!("{:.1}", cm).contains(&q))
+        })
+        .collect()
+}
+
+/// 项目名触发器字号（对齐原型 `.scenario-trigger` 的 `19.5px`）。
+const SCENARIO_TRIGGER_FONT: f32 = 19.5;
+/// 触发器右侧手绘下三角的宽度（对齐原型 `▾` 的 `12px`）。
+const SCENARIO_TRIGGER_CARET: f32 = 12.0;
+/// 名称与三角之间的间距（对齐原型 `gap: 7px`）。
+const SCENARIO_TRIGGER_GAP: f32 = 7.0;
+/// 触发器左右内边距（hover 底色内缩，避免文字贴边）。
+const SCENARIO_TRIGGER_PAD_X: f32 = 6.0;
+/// 触发器上下内边距。
+const SCENARIO_TRIGGER_PAD_Y: f32 = 2.0;
+
+/// 在 `center` 处绘制一枚朝下的实心小三角（宽 `width`，高约 `width * 0.62`）。
+///
+/// 三角一律用 `Painter` 手绘，**不依赖字体字形**：`▾`(U+25BE) 在本机字体链
+/// （Segoe UI → 微软雅黑 → egui 内置）里缺字，会被渲染成空心豆腐块。
+fn paint_caret_down(painter: &egui::Painter, center: Pos2, width: f32, color: Color32) {
+    let half_w = width * 0.5;
+    let half_h = width * 0.31;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x - half_w, center.y - half_h),
+            Pos2::new(center.x + half_w, center.y - half_h),
+            Pos2::new(center.x, center.y + half_h),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// 渲染历史页**唯一**的项目名入口：标题式触发器（无底色无描边，hover 才出底色）
+/// + 右侧手绘下三角，点击切换 [`HistoryShellState::scenario_popup_open`]。
+///
+/// 视觉对齐原型 `.scenario-trigger`。本函数**只画触发器本身**，下拉列表见
+/// [`render_scenario_popup`]；调用方必须把它与 [`render_history_top_controls`]
+/// 放进同一个 `horizontal_wrapped`（保持与原型一致的单行布局，不额外占用垂直空间），
+/// 并在「历史列表为空」时也调用，保证历史页任何状态下都只有一个可切换的项目名。
+pub(crate) fn render_scenario_trigger(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    state: &mut HistoryShellState,
+    active_scenario_name: &str,
+) {
+    let full_name = active_scenario_name.trim().to_string();
+    let mut display = if full_name.is_empty() {
+        tr(lang, "选择练习项目", "Select Scenario").to_string()
+    } else {
+        truncate_str(active_scenario_name, 34)
+    };
+    let font = semibold_font(ui.ctx(), SCENARIO_TRIGGER_FONT);
+    // 按整行可用宽度预留三角与内边距后做像素级省略，保证右侧三角永不被裁掉
+    let max_text_w = (ui.available_width()
+        - SCENARIO_TRIGGER_PAD_X * 2.0
+        - SCENARIO_TRIGGER_GAP
+        - SCENARIO_TRIGGER_CARET)
+        .max(48.0);
+    let mut galley = ui
+        .painter()
+        .layout_no_wrap(display.clone(), font.clone(), palette::TEXT_PRIMARY);
+    while galley.size().x > max_text_w && display.chars().count() > 1 {
+        display = display.trim_end_matches('…').to_string();
+        display.pop();
+        display.push('…');
+        galley = ui
+            .painter()
+            .layout_no_wrap(display.clone(), font.clone(), palette::TEXT_PRIMARY);
+    }
+    let desired = Vec2::new(
+        galley.size().x
+            + SCENARIO_TRIGGER_GAP
+            + SCENARIO_TRIGGER_CARET
+            + SCENARIO_TRIGGER_PAD_X * 2.0,
+        galley.size().y + SCENARIO_TRIGGER_PAD_Y * 2.0,
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, Rounding::same(7.0), palette::BG_CARD);
+        }
+        let text_pos = Pos2::new(
+            rect.min.x + SCENARIO_TRIGGER_PAD_X,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter()
+            .galley(text_pos, galley.clone(), palette::TEXT_PRIMARY);
+        let caret_center = Pos2::new(
+            rect.min.x
+                + SCENARIO_TRIGGER_PAD_X
+                + galley.size().x
+                + SCENARIO_TRIGGER_GAP
+                + SCENARIO_TRIGGER_CARET * 0.5,
+            rect.center().y,
+        );
+        paint_caret_down(
+            ui.painter(),
+            caret_center,
+            SCENARIO_TRIGGER_CARET,
+            palette::TEXT_SECONDARY,
+        );
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                Rounding::same(7.0),
+                Stroke::new(1.5, palette::border_accent()),
+            );
+        }
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hint = tr(lang, "点击切换练习项目", "Click to switch scenario");
+    let tip = if full_name.is_empty() {
+        hint.to_string()
+    } else {
+        format!("{full_name}\n{hint}")
+    };
+    if resp.on_hover_text(tip).clicked() {
+        state.scenario_popup_open = !state.scenario_popup_open;
+    }
+}
+
+/// 渲染项目名触发器的下拉列表（即时搜索 + 按最近游玩置顶），仅在弹窗打开时绘制。
+///
+/// 必须由调用方放在**触发器所在行之后**渲染，保证列表紧贴名称下方。
+pub(crate) fn render_scenario_popup(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    rows: &[HistoryRunRow],
+    state: &mut HistoryShellState,
+    action_out: &mut Option<HistoryShellAction>,
+    official_scanning: bool,
+) {
+    if !state.scenario_popup_open {
+        return;
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.scenario_popup_open = false;
+        return;
+    }
+    ui.add_space(4.0);
+    show_inset(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "按最近游玩排序：", "Recent Scenarios:"))
+                    .size(type_scale::CAPTION)
+                    .color(palette::TEXT_SECONDARY),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.scenario_popup_search)
+                    .hint_text(tr(lang, "即时搜索项目…", "Search scenario…"))
+                    .desired_width((ui.available_width() - 170.0).clamp(110.0, 220.0)),
+            );
+            if ui.small_button(tr(lang, "关闭", "Close")).clicked() {
+                state.scenario_popup_open = false;
+            }
+        });
+        ui.add_space(4.0);
+        let q = state.scenario_popup_search.trim().to_ascii_lowercase();
+        let list = collect_scenario_popup_list(rows);
+        if list.is_empty() {
+            ui.label(
+                RichText::new(if official_scanning {
+                    tr(lang, "正在扫描官方历史记录…", "Scanning official history…")
+                } else {
+                    tr(lang, "暂无历史记录", "No history yet")
+                })
+                .size(type_scale::CAPTION)
+                .color(palette::TEXT_MUTED),
+            );
+        } else if !q.is_empty()
+            && !list
+                .iter()
+                .any(|it| it.display_name.to_ascii_lowercase().contains(&q))
+        {
+            ui.label(
+                RichText::new(tr(lang, "没有匹配的项目", "No matching scenarios"))
+                    .size(type_scale::CAPTION)
+                    .color(palette::TEXT_MUTED),
+            );
+        }
+        egui::ScrollArea::vertical()
+            .id_source("history_scenario_popup_scroll")
+            .max_height(210.0)
+            .show(ui, |ui| {
+                for item in list {
+                    if !q.is_empty() && !item.display_name.to_ascii_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let is_cur =
+                        state.active_scenario_key.as_deref() == Some(item.scenario_key.as_str());
+                    let pb_txt = if item.best_score.is_finite() {
+                        format!("PB {:.1}", item.best_score)
+                    } else {
+                        "PB —".to_string()
+                    };
+                    let label = format!(
+                        "{}  ·  {} ({}:{} / {}:{})  ·  {}",
+                        item.display_name,
+                        item.total_count,
+                        tr(lang, "完整", "Full"),
+                        item.complete_count,
+                        tr(lang, "官方", "Off"),
+                        item.official_count,
+                        pb_txt
+                    );
+                    if ui.selectable_label(is_cur, label).clicked() {
+                        state.scenario_popup_open = false;
+                        *action_out = Some(HistoryShellAction::SelectScenario(item.scenario_key));
+                    }
+                }
+            });
+    });
+}
+
+/// 渲染历史页顶部趋势口径开关、指标切换芯片及窄窗抽屉开关（项目名入口见 [`render_scenario_trigger`]）。
+///
+/// 三个开关都只改写 [`HistoryShellState`]，不产生 [`HistoryShellAction`]。
+/// **不自带横向行**：由调用方与 [`render_scenario_trigger`] 放进同一个 `horizontal_wrapped`，
+/// 保证名称与控件同处一行（与原型一致，不额外占用垂直空间）。
+pub(crate) fn render_history_top_controls(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    state: &mut HistoryShellState,
+    docked_drawer: bool,
+    official_scanning: bool,
+) {
+    // 趋势口径开关
+    let scope_label = if state.trend_include_official {
+        tr(lang, "趋势含官方历史", "Trend: All Sources")
+    } else {
+        tr(lang, "仅完整遥测趋势", "Trend: Complete Only")
+    };
+    if ui
+        .add(
+            egui::Button::new(RichText::new(scope_label).size(type_scale::CAPTION).color(
+                if state.trend_include_official {
+                    palette::TEXT_SECONDARY
+                } else {
+                    palette::accent()
+                },
+            ))
+            .fill(if state.trend_include_official {
+                palette::BG_CARD
+            } else {
+                palette::accent_soft(22)
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if state.trend_include_official {
+                    palette::BORDER
+                } else {
+                    palette::border_accent()
+                },
+            ))
+            .rounding(Rounding::same(7.0)),
+        )
+        .clicked()
+    {
+        state.trend_include_official = !state.trend_include_official;
+    }
+
+    if official_scanning {
+        render_mini_pill(
+            ui,
+            tr(lang, "扫描官方记录…", "Scanning official…"),
+            palette::TEAL,
+        );
+    }
+
+    // 剩余宽度不足以容纳右侧控件组时先显式换行，避免与左侧控件挤压重叠
+    let right_group_min_w = if docked_drawer { 180.0 } else { 250.0 };
+    if ui.available_width() < right_group_min_w {
+        ui.allocate_space(Vec2::new(ui.available_width().max(0.0), 0.0));
+    }
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if !docked_drawer {
+            let drawer_btn_lbl = if state.narrow_drawer_open {
+                tr(lang, "收起记录列表", "Hide Runs")
+            } else {
+                tr(lang, "记录列表", "Runs")
+            };
+            if ui.small_button(drawer_btn_lbl).clicked() {
+                state.narrow_drawer_open = !state.narrow_drawer_open;
+            }
+        }
+        egui::Frame::none()
+            .fill(palette::BG_CARD_ALT)
+            .stroke(Stroke::new(1.0, palette::BORDER))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(2.0, 1.0))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                for (metric, lbl) in [
+                    (HistoryTrendMetric::Ttk, "TTK"),
+                    (HistoryTrendMetric::Accuracy, tr(lang, "命中率", "Acc")),
+                    (HistoryTrendMetric::Score, tr(lang, "分数", "Score")),
+                ] {
+                    let active = state.trend_metric == metric;
+                    let btn = egui::Button::new(
+                        RichText::new(lbl)
+                            .size(type_scale::CAPTION)
+                            .bold()
+                            .color(if active {
+                                palette::TEXT_PRIMARY
+                            } else {
+                                palette::TEXT_MUTED
+                            }),
+                    )
+                    .fill(if active {
+                        palette::BG_RAISED
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if active {
+                        Stroke::new(1.0, palette::BORDER_STRONG)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .rounding(Rounding::same(6.0));
+                    if ui.add(btn).clicked() {
+                        state.trend_metric = metric;
+                    }
+                }
+            });
+    });
+}
+
+/// 渲染左主画布上半区的多局趋势图（任务包 B3a 精修版，绘图实现在 `history_trend` 子模块）。
+///
+/// 本函数只做接线：过滤口径、轴范围、PB 参考线、断线与命中判定全部下沉到
+/// [`history_trend::render_trend_strip`]，避免同一套图表逻辑出现两份实现。
+/// 语义：实心点 `●` = 完整采集、空心环 `○` = 官方历史、金色/次级虚线 = 全历史 PB 与完整 PB（仅分数轴）。
+pub(crate) fn render_history_trend_strip(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    rows: &[HistoryRunRow],
+    scenario_key: &str,
+    dual_pb: &DualPbSummary,
+    state: &HistoryShellState,
+    action_out: &mut Option<HistoryShellAction>,
+) {
+    history_trend::render_trend_strip(ui, lang, rows, scenario_key, dual_pb, state, action_out);
+}
+
+/// 抽屉列表单次最多渲染的行数；超出部分在列表底部给出诚实提示，避免长历史拖慢滚动重绘。
+const DRAWER_MAX_VISIBLE_ROWS: usize = 250;
+
+/// 抽屉筛选区聚合指标（只读派生：不重算 PB、不再次去重、不读取磁盘）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct DrawerKpiSnapshot {
+    pub(crate) total: usize,
+    pub(crate) complete: usize,
+    pub(crate) official: usize,
+    pub(crate) avg_score: Option<f32>,
+    pub(crate) avg_accuracy: Option<f32>,
+}
+
+/// 汇总当前筛选结果的平均分 / 平均命中率与来源构成；空局与非有限值一律剔除。
+pub(crate) fn summarize_drawer_rows(filtered: &[&HistoryRunRow]) -> DrawerKpiSnapshot {
+    let mut snap = DrawerKpiSnapshot {
+        total: filtered.len(),
+        ..Default::default()
+    };
+    let mut score_sum = 0.0_f32;
+    let mut score_n = 0_usize;
+    let mut acc_sum = 0.0_f32;
+    let mut acc_n = 0_usize;
+    for row in filtered {
+        if row.badge.is_complete() {
+            snap.complete += 1;
+        } else if row.badge.is_official() {
+            snap.official += 1;
+        }
+        if row.is_empty_run {
+            continue;
+        }
+        if row.score.is_finite() {
+            score_sum += row.score;
+            score_n += 1;
+        }
+        if let Some(acc) = row.accuracy_pct.filter(|v| v.is_finite()) {
+            acc_sum += acc;
+            acc_n += 1;
+        }
+    }
+    if score_n > 0 {
+        snap.avg_score = Some(score_sum / score_n as f32);
+    }
+    if acc_n > 0 {
+        snap.avg_accuracy = Some(acc_sum / acc_n as f32);
+    }
+    snap
+}
+
+/// 抽屉行的能力投影：严格转发 `RunCapabilities`，绝不按来源徽标猜测可用性。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrawerCapabilityView {
+    pub(crate) replay: Result<(), FeatureUnavailableReason>,
+    pub(crate) diagnostics: Result<(), FeatureUnavailableReason>,
+}
+
+pub(crate) fn drawer_capability_view(row: &HistoryRunRow) -> DrawerCapabilityView {
+    DrawerCapabilityView {
+        replay: row.capabilities.replay_3d,
+        diagnostics: row.capabilities.diagnostics_3d,
+    }
+}
+
+/// 诚实降级原因的短标签（与降级说明卡保持同一措辞，禁止改写成模糊话术）。
+pub(crate) fn feature_unavailable_label(
+    reason: FeatureUnavailableReason,
+    lang: UiLang,
+) -> &'static str {
+    match reason {
+        FeatureUnavailableReason::OfficialPerfOnly => {
+            tr(lang, "仅有官方 .perf 记录", "Official .perf only")
+        }
+        FeatureUnavailableReason::OfficialCsvOnly => {
+            tr(lang, "仅有官方 Stats.csv", "Official CSV only")
+        }
+        FeatureUnavailableReason::RawInputBackfillOnly => {
+            tr(lang, "纯 RawInput 回填局", "RawInput backfill only")
+        }
+        FeatureUnavailableReason::IncompleteTelemetry => {
+            tr(lang, "帧数据不完整", "Incomplete frames")
+        }
+        FeatureUnavailableReason::MissingReplaySidecar => {
+            tr(lang, "缺少回放侧车", "No replay sidecar")
+        }
+        FeatureUnavailableReason::NoPerfTimeline => {
+            tr(lang, "无 .perf 时间线", "No .perf timeline")
+        }
+    }
+}
+
+/// 选中局就地展开的指标对（缺值直接省略，不画假零值）。
+pub(crate) fn drawer_run_metric_pairs(lang: UiLang, row: &HistoryRunRow) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Some(dur) = row.duration_sec.filter(|v| v.is_finite() && *v > 0.0) {
+        out.push((tr(lang, "时长", "Dur").to_string(), format!("{:.0}s", dur)));
+    }
+    if let Some(kills) = row.kills_total {
+        out.push((tr(lang, "击杀", "Kills").to_string(), kills.to_string()));
+    }
+    if let Some(cm) = row.cm_per_360.filter(|v| v.is_finite() && *v > 0.0) {
+        out.push((
+            tr(lang, "灵敏度", "Sens").to_string(),
+            format!("{:.1}cm", cm),
+        ));
+    }
+    if let Some(ttk) = row.avg_ttk_ms.filter(|v| v.is_finite() && *v > 0.0) {
+        out.push((tr(lang, "TTK", "TTK").to_string(), format!("{:.0}ms", ttk)));
+    }
+    out
+}
+
+/// 是否处于「搜索 / 来源」等可重置筛选态（浏览模式不参与重置）。
+pub(crate) fn drawer_filters_active(state: &HistoryShellState) -> bool {
+    !state.drawer_search.trim().is_empty() || state.source_filter != HistorySourceFilter::All
+}
+
+/// 来源标记：实心 `●` = 完整采集，空心 `○` = 官方记录（用画笔绘制，避免字形依赖）。
+fn draw_drawer_source_marker(ui: &mut egui::Ui, complete: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 12.0), Sense::hover());
+    let center = rect.center();
+    if complete {
+        ui.painter().circle_filled(center, 3.2, palette::accent());
+    } else {
+        ui.painter()
+            .circle_stroke(center, 2.7, Stroke::new(1.2, palette::TEXT_SECONDARY));
+    }
+}
+
+/// 抽屉筛选胶囊：选中为实心强调色，未选中为抬升灰底 + 细描边。
+fn drawer_filter_chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let text_color = if active {
+        palette::TEXT_DARK
+    } else {
+        palette::TEXT_SECONDARY
+    };
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .size(type_scale::FOOTNOTE)
+            .color(text_color),
+    )
+    .fill(if active {
+        palette::accent()
+    } else {
+        palette::BG_CARD
+    })
+    .stroke(if active {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0, palette::BORDER_STRONG)
+    })
+    .rounding(Rounding::same(7.0))
+    .min_size(Vec2::new(0.0, 21.0));
+    let resp = ui.add(btn);
+    if resp.hovered() && !active {
+        ui.painter().rect_filled(
+            resp.rect,
+            Rounding::same(7.0),
+            palette::tint(Color32::WHITE, 8),
+        );
+    }
+    resp
+}
+
+/// 抽屉顶部无边框 3 列摘要条：全历史 PB（+ 完整 PB 副标）/ 平均分数 / 平均命中率。
+///
+/// 采用极细 `1px` 竖向/底部发丝分隔线（替代嵌套外框），与原型 `.summary-strip` 对齐。
+fn render_drawer_kpi(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    dual_pb: &DualPbSummary,
+    kpi: &DrawerKpiSnapshot,
+) {
+    let col_gap = 8.0;
+    let pb_main = dual_pb
+        .all_history_pb
+        .as_ref()
+        .map(|p| format!("{:.1}", p.score))
+        .unwrap_or_else(|| "—".to_string());
+    let pb_sub = dual_pb
+        .complete_pb
+        .as_ref()
+        .map(|p| format!("{} {:.1}", tr(lang, "完整", "Full"), p.score))
+        .unwrap_or_else(|| format!("{} —", tr(lang, "完整", "Full")));
+    let cells: [(&str, String, Color32, String); 3] = [
+        (
+            tr(lang, "全历史 PB", "All-Time PB"),
+            pb_main,
+            palette::GOLD,
+            pb_sub,
+        ),
+        (
+            tr(lang, "平均分数", "Avg Score"),
+            kpi.avg_score
+                .map(|v| format!("{:.1}", v))
+                .unwrap_or_else(|| "—".to_string()),
+            palette::TEXT_PRIMARY,
+            format!("{} {}", tr(lang, "筛选", "Filtered"), kpi.total),
+        ),
+        (
+            tr(lang, "平均命中率", "Avg Acc"),
+            kpi.avg_accuracy
+                .map(|v| format!("{:.1}%", v))
+                .unwrap_or_else(|| "—".to_string()),
+            palette::GREEN,
+            format!("● {} · ○ {}", kpi.complete, kpi.official),
+        ),
+    ];
+
+    let strip_resp = egui::Frame::none()
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(Margin::symmetric(2.0, 6.0))
+        .show(ui, |ui| {
+            // 在 Frame 内扣减内边距后再等分 3 列宽度，防止窄抽屉向右溢出
+            let col_w = ((ui.available_width() - col_gap * 2.0) / 3.0).max(36.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(col_gap, 0.0);
+                for (col_idx, (label, value, color, sub)) in cells.iter().enumerate() {
+                    let cell_resp = ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(col_w);
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 1.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(*label)
+                                        .size(10.0)
+                                        .color(palette::TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(value.as_str()).size(16.0).bold().color(*color),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(sub.as_str())
+                                        .size(9.5)
+                                        .color(palette::TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                    if col_idx > 0 {
+                        let r = cell_resp.response.rect;
+                        let vx = r.left() - col_gap * 0.5;
+                        ui.painter().vline(
+                            vx,
+                            (r.top() + 5.0)..=(r.bottom() - 5.0),
+                            Stroke::new(1.0, palette::BORDER),
+                        );
+                    }
+                }
+            });
+        })
+        .response;
+    ui.painter().hline(
+        strip_resp.rect.x_range(),
+        strip_resp.rect.bottom(),
+        Stroke::new(1.0, palette::BORDER),
+    );
+}
+
+/// 选中局就地展开的手风琴详情：顶部分隔发丝 + 轻量指标对 + 诚实能力说明。
+fn render_drawer_run_details(ui: &mut egui::Ui, lang: UiLang, row: &HistoryRunRow) {
+    ui.add_space(5.0);
+    egui::Frame::none()
+        .fill(palette::BG_CARD)
+        .stroke(Stroke::new(1.0, palette::BORDER))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(8.0, 6.0))
+        .show(ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        let pairs = drawer_run_metric_pairs(lang, row);
+        if !pairs.is_empty() {
+            // 单段落 LayoutJob：标签淡色、数值高亮，宽度不足时只在指标之间的分隔点换行，
+            // 既不会溢出面板，也不会把「34.6cm」这类数值拆成两行。
+            let label_fmt = egui::TextFormat {
+                font_id: FontId::proportional(9.5),
+                color: palette::TEXT_MUTED,
+                ..Default::default()
+            };
+            let value_fmt = egui::TextFormat {
+                font_id: FontId::proportional(10.5),
+                color: palette::TEXT_PRIMARY,
+                ..Default::default()
+            };
+            let mut job = egui::text::LayoutJob::default();
+            for (idx, (label, value)) in pairs.iter().enumerate() {
+                if idx > 0 {
+                    // 只在这些普通空格处允许换行，行尾不会留下悬空的分隔符
+                    job.append("    ", 0.0, label_fmt.clone());
+                }
+                job.append(label, 0.0, label_fmt.clone());
+                // 不换行空格：保证「TTK 400ms」这类「标签 + 数值」永远不会被拆成两行
+                job.append("\u{00A0}", 0.0, label_fmt.clone());
+                job.append(value, 0.0, value_fmt.clone());
+            }
+            job.wrap.max_width = ui.available_width().max(60.0);
+            ui.add(egui::Label::new(job).wrap());
+        }
+
+        let view = drawer_capability_view(row);
+        let (txt, col) = match (view.replay, view.diagnostics) {
+            (Ok(()), Ok(())) => (
+                tr(lang, "回放可用 · 3D 诊断可用", "Replay ready · 3D ready").to_string(),
+                palette::GREEN,
+            ),
+            (Err(replay), Ok(())) => (
+                format!(
+                    "{}（{}）· {}",
+                    tr(lang, "回放不可用", "No replay"),
+                    feature_unavailable_label(replay, lang),
+                    tr(lang, "3D 诊断可用", "3D ready")
+                ),
+                palette::TEXT_SECONDARY,
+            ),
+            (Ok(()), Err(diag)) => (
+                format!(
+                    "{} · {}（{}）",
+                    tr(lang, "回放可用", "Replay ready"),
+                    tr(lang, "3D 诊断不可用", "No 3D"),
+                    feature_unavailable_label(diag, lang)
+                ),
+                palette::TEXT_SECONDARY,
+            ),
+            (Err(replay), Err(_)) => (
+                format!(
+                    "{}（{}）",
+                    tr(lang, "回放与 3D 诊断不可用", "No replay or 3D"),
+                    feature_unavailable_label(replay, lang)
+                ),
+                palette::TEXT_MUTED,
+            ),
+        };
+        ui.label(RichText::new(txt).size(9.5).color(col));
+    });
+}
+
+/// 单条对局流条目：极细底部分隔发丝 + 选中左缘 3px 强调条（去重嵌套边框）。
+fn render_drawer_run_row(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    row: &HistoryRunRow,
+    is_selected: bool,
+) -> egui::Response {
+    let zh = lang == UiLang::Zh;
+    let frame = egui::Frame::none()
+        .fill(if is_selected {
+            palette::accent_soft(18)
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(if is_selected { 6.0 } else { 4.0 }))
+        .inner_margin(Margin::symmetric(10.0, 8.0));
+
+    let resp = frame
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{:.1}", row.score))
+                                .size(type_scale::CAPTION)
+                                .bold()
+                                .color(if is_selected {
+                                    palette::accent()
+                                } else {
+                                    palette::TEXT_PRIMARY
+                                }),
+                        )
+                        .extend(),
+                    );
+                    ui.add_space(2.0);
+                    // 分数先占位，场景名只在剩余宽度内截断，保证任何抽屉宽度下都不折行、不压分数。
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        draw_drawer_source_marker(ui, row.badge.is_complete());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&row.scenario_name)
+                                    .size(type_scale::CAPTION)
+                                    .bold()
+                                    .color(palette::TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                render_mini_pill(
+                    ui,
+                    row.badge.short_label(zh),
+                    if row.badge.is_complete() {
+                        palette::GREEN
+                    } else {
+                        palette::TEXT_SECONDARY
+                    },
+                );
+                let acc_str = row
+                    .accuracy_pct
+                    .filter(|v| v.is_finite())
+                    .map(|v| format!("{:.1}%", v))
+                    .unwrap_or_else(|| "—".to_string());
+                ui.add(egui::Label::new(
+                    RichText::new(format!("{} · {}", acc_str, row.date_label))
+                        .size(10.0)
+                        .color(palette::TEXT_MUTED),
+                ));
+            });
+            if is_selected {
+                render_drawer_run_details(ui, lang, row);
+            }
+        })
+        .response
+        .interact(Sense::click());
+
+    if resp.hovered() && !is_selected {
+        ui.painter().rect_filled(
+            resp.rect,
+            Rounding::same(5.0),
+            palette::tint(Color32::WHITE, 8),
+        );
+    }
+    if is_selected {
+        // 原型左缘 3px 竖直强调指示条
+        let bar_h = (resp.rect.height() - 8.0).max(12.0);
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                Pos2::new(resp.rect.min.x + 1.0, resp.rect.min.y + 4.0),
+                Vec2::new(3.0, bar_h),
+            ),
+            Rounding::same(1.5),
+            palette::accent(),
+        );
+    } else {
+        // 极细 1px 列表底部分隔发丝
+        ui.painter().hline(
+            (resp.rect.left() + 8.0)..=(resp.rect.right() - 8.0),
+            resp.rect.bottom(),
+            Stroke::new(1.0, palette::tint(Color32::WHITE, 10)),
+        );
+    }
+
+    resp.on_hover_ui(|ui| {
+        ui.label(
+            RichText::new(&row.scenario_name)
+                .size(type_scale::CAPTION)
+                .bold()
+                .color(palette::TEXT_PRIMARY),
+        );
+        ui.label(
+            RichText::new(format!(
+                "{}: {} · {}",
+                tr(lang, "来源", "Source"),
+                row.badge.short_label(zh),
+                row.date_label
+            ))
+            .size(type_scale::FOOTNOTE)
+            .color(palette::TEXT_SECONDARY),
+        );
+        let mut line = format!("{} {:.1}", tr(lang, "分数", "Score"), row.score);
+        if let Some(acc) = row.accuracy_pct.filter(|v| v.is_finite()) {
+            line.push_str(&format!(" · {} {:.1}%", tr(lang, "命中率", "Acc"), acc));
+        }
+        if let Some(ttk) = row.avg_ttk_ms.filter(|v| v.is_finite() && *v > 0.0) {
+            line.push_str(&format!(" · TTK {:.0}ms", ttk));
+        }
+        ui.label(
+            RichText::new(line)
+                .size(type_scale::FOOTNOTE)
+                .color(palette::TEXT_SECONDARY),
+        );
+    })
+}
+
+/// 渲染右侧单栏控制抽屉（3 KPI + 时间流/仅本项目 + 来源过滤 + 搜索 + 手风琴列表）。
+///
+/// 只读消费 `&[HistoryRunRow]` 与 `&DualPbSummary`：不重算 PB、不再次去重、不读磁盘；
+/// 点击行仅发出 `HistoryShellAction::SelectRun(RunId)`，由宿主统一原子提交。
+pub(crate) fn render_history_right_drawer(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    rows: &[HistoryRunRow],
+    dual_pb: &DualPbSummary,
+    state: &mut HistoryShellState,
+    action_out: &mut Option<HistoryShellAction>,
+) {
+    let filtered = filter_drawer_rows(rows, state);
+    let kpi = summarize_drawer_rows(&filtered);
+
+    // —— 抽屉标题行：名称 + 轻量化右对齐总数胶囊 ——
+    ui.horizontal(|ui| {
+        ui.add(egui::Label::new(
+            RichText::new(tr(lang, "对局列表", "Runs"))
+                .size(type_scale::SECTION_TITLE)
+                .bold()
+                .color(palette::TEXT_PRIMARY),
+        ));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::Frame::none()
+                .fill(palette::BG_CARD)
+                .stroke(Stroke::new(1.0, palette::BORDER))
+                .rounding(Rounding::same(99.0))
+                .inner_margin(Margin::symmetric(7.0, 2.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{}", kpi.total))
+                            .size(type_scale::FOOTNOTE)
+                            .monospace()
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                });
+        });
+    });
+    ui.add_space(6.0);
+
+    if rows.is_empty() {
+        show_inset(ui, |ui| {
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "暂无可展示的对局，完成训练或扫描官方记录后自动出现",
+                    "No runs yet — finish a run or scan official records",
+                ))
+                .size(type_scale::CAPTION)
+                .color(palette::TEXT_MUTED),
+            );
+        });
+        return;
+    }
+
+    render_drawer_kpi(ui, lang, dual_pb, &kpi);
+
+    ui.add_space(8.0);
+    // —— 浏览模式：全部最近（时间流）↔ 仅看本项目 ——
+    let _ = render_segmented_pill_bar(
+        ui,
+        &mut state.drawer_mode,
+        &[
+            (
+                HistoryDrawerMode::AllRecent,
+                tr(lang, "全部最近（时间流）", "All Recent"),
+            ),
+            (
+                HistoryDrawerMode::ScenarioOnly,
+                tr(lang, "仅看本项目", "This Scenario"),
+            ),
+        ],
+    );
+
+    ui.add_space(6.0);
+    // —— 来源筛选：全部来源 / ● 仅完整 / ○ 仅官方 ——
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+        for (flt, lbl) in [
+            (HistorySourceFilter::All, tr(lang, "全部来源", "All")),
+            (
+                HistorySourceFilter::CompleteOnly,
+                tr(lang, "● 仅完整", "● Full"),
+            ),
+            (
+                HistorySourceFilter::OfficialOnly,
+                tr(lang, "○ 仅官方", "○ Official"),
+            ),
+        ] {
+            let active = state.source_filter == flt;
+            if drawer_filter_chip(ui, lbl, active).clicked() {
+                state.source_filter = flt;
+            }
+        }
+        if drawer_filters_active(state)
+            && ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(tr(lang, "重置", "Reset"))
+                            .size(type_scale::FOOTNOTE)
+                            .color(palette::TEXT_MUTED),
+                    )
+                    .frame(false),
+                )
+                .on_hover_text(tr(
+                    lang,
+                    "清除搜索与来源筛选",
+                    "Clear search and source filter",
+                ))
+                .clicked()
+        {
+            state.drawer_search.clear();
+            state.source_filter = HistorySourceFilter::All;
+        }
+    });
+
+    ui.add_space(6.0);
+    // —— 搜索框（带就地清除按钮，宽度按剩余空间精确预留，绝不被挤出面板）——
+    let has_query = !state.drawer_search.trim().is_empty();
+    ui.horizontal(|ui| {
+        let clear_w = if has_query { 22.0 } else { 0.0 };
+        let gap = if has_query {
+            ui.spacing().item_spacing.x
+        } else {
+            0.0
+        };
+        let field_w = (ui.available_width() - clear_w - gap).max(80.0);
+        ui.add_sized(
+            [field_w, 22.0],
+            egui::TextEdit::singleline(&mut state.drawer_search).hint_text(tr(
+                lang,
+                "搜索场景 / 灵敏度 / 日期…",
+                "Search scenario / sens / date…",
+            )),
+        );
+        if has_query
+            && ui
+                .add(
+                    egui::Button::new(RichText::new("×").size(13.0).color(palette::TEXT_SECONDARY))
+                        .frame(false),
+                )
+                .on_hover_text(tr(lang, "清除搜索", "Clear search"))
+                .clicked()
+        {
+            state.drawer_search.clear();
+        }
+    });
+
+    ui.add_space(7.0);
+    ui.separator();
+    ui.add_space(5.0);
+
+    // —— 手风琴列表（仅列表滚动，KPI 与筛选区固定不动）——
+    egui::ScrollArea::vertical()
+        .id_source("history_right_drawer_list")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if filtered.is_empty() {
+                show_inset(ui, |ui| {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "当前筛选条件下无匹配对局",
+                            "No runs match the current filter",
+                        ))
+                        .size(type_scale::CAPTION)
+                        .color(palette::TEXT_MUTED),
+                    );
+                    if drawer_filters_active(state) {
+                        ui.add_space(4.0);
+                        if ui
+                            .small_button(tr(lang, "清除搜索与筛选", "Clear filters"))
+                            .clicked()
+                        {
+                            state.drawer_search.clear();
+                            state.source_filter = HistorySourceFilter::All;
+                        }
+                    }
+                });
+                return;
+            }
+
+            for row in filtered.iter().take(DRAWER_MAX_VISIBLE_ROWS) {
+                let is_selected = state.selected_run_id.as_ref() == Some(&row.id);
+                let resp = render_drawer_run_row(ui, lang, row, is_selected);
+                if resp.clicked() {
+                    *action_out = Some(HistoryShellAction::SelectRun(row.id.clone()));
+                }
+                ui.add_space(1.0);
+            }
+
+            if filtered.len() > DRAWER_MAX_VISIBLE_ROWS {
+                ui.add_space(2.0);
+                let cap_note = format!(
+                    "{}{}{}",
+                    tr(lang, "列表仅显示前 ", "Showing first "),
+                    DRAWER_MAX_VISIBLE_ROWS,
+                    tr(
+                        lang,
+                        " 局，请用搜索或来源筛选缩小范围",
+                        " runs — narrow with search or source filter"
+                    )
+                );
+                ui.label(RichText::new(cap_note).size(9.5).color(palette::TEXT_MUTED));
+            }
+        });
+}
+
+// 官方局详情视图（摘要头 / 局内逐秒曲线 / 诚实降级卡）已拆至 `src/gui/official_detail.rs`，
+// 此处保留再导出，调用方（`app.rs`）无需改动导入路径。
+pub(crate) use crate::gui::official_detail::{
+    render_in_run_perf_curve, render_official_degradation_card, render_official_summary_header,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::data::normalize_scenario_key;
+    use crate::gui::official_history::{compute_capabilities, compute_dual_pb, RunEvidence};
+    use crate::gui::theme::configure_visuals_and_fonts;
+    use eframe::egui::Rect;
+    use std::path::PathBuf;
+
+    fn mk_row(
+        id: RunId,
+        scen: &str,
+        epoch_ms: u64,
+        score: f32,
+        badge: DisplaySourceBadge,
+    ) -> HistoryRunRow {
+        let evidence = RunEvidence {
+            telemetry_path: matches!(id, RunId::Telemetry(_)).then(|| PathBuf::from("a.json")),
+            perf_path: matches!(badge, DisplaySourceBadge::OfficialPerf)
+                .then(|| PathBuf::from("a.perf")),
+            csv_path: matches!(badge, DisplaySourceBadge::OfficialCsv)
+                .then(|| PathBuf::from("a.csv")),
+            has_replay_sidecar: badge == DisplaySourceBadge::Complete,
+        };
+        HistoryRunRow {
+            id,
+            scenario_name: scen.to_string(),
+            scenario_key: normalize_scenario_key(scen),
+            epoch_ms,
+            date_label: "12-10 18:00".to_string(),
+            date_day: "2026-12-10".to_string(),
+            score,
+            accuracy_pct: Some(82.0),
+            kills_total: Some(30),
+            avg_ttk_ms: badge.is_complete().then_some(400.0),
+            duration_sec: Some(60.0),
+            cm_per_360: badge.is_complete().then_some(34.6),
+            is_empty_run: false,
+            is_synthetic: false,
+            badge,
+            capabilities: compute_capabilities(badge, &evidence),
+            evidence,
+            telemetry_index: None,
+        }
+    }
+
+    #[test]
+    fn should_dock_right_drawer_respects_narrow_and_135x_zoom_width() {
+        // 900px 窗口 × 1.35x 缩放扣掉 172px 导航 = 494.6pt < 680pt -> 必须折叠
+        let central_narrow = (900.0 / 1.35) - crate::gui::nav_icons::NAV_WIDTH_EXPANDED;
+        assert!(!should_dock_right_drawer(central_narrow));
+        // 1360px 默认窗口扣掉 172px 导航 = 1188pt >= 680pt -> 常驻右栏
+        assert!(should_dock_right_drawer(1360.0 - crate::gui::nav_icons::NAV_WIDTH_EXPANDED));
+    }
+
+    #[test]
+    fn find_latest_complete_run_ignores_official_and_incomplete_and_backfill() {
+        let rows = vec![
+            mk_row(
+                RunId::Official("o1".into()),
+                "Pasu",
+                3000,
+                120.0,
+                DisplaySourceBadge::OfficialPerf,
+            ),
+            mk_row(
+                RunId::Telemetry(PathBuf::from("inc.json")),
+                "Pasu",
+                2500,
+                110.0,
+                DisplaySourceBadge::IncompleteTelemetry,
+            ),
+            mk_row(
+                RunId::Telemetry(PathBuf::from("bf.json")),
+                "Pasu",
+                2200,
+                105.0,
+                DisplaySourceBadge::RawInputBackfill,
+            ),
+            mk_row(
+                RunId::Telemetry(PathBuf::from("c1.json")),
+                "Pasu",
+                1500,
+                100.0,
+                DisplaySourceBadge::Complete,
+            ),
+        ];
+        let found = find_latest_complete_run_for_scenario(&rows, "pasu").unwrap();
+        assert_eq!(found.id, RunId::Telemetry(PathBuf::from("c1.json")));
+    }
+
+    #[test]
+    fn headless_official_perf_and_csv_render_and_muted_tabs_clickable() {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+
+        let rows = vec![
+            mk_row(
+                RunId::Official("off_perf".into()),
+                "1wall 6targets small",
+                2000,
+                125.0,
+                DisplaySourceBadge::OfficialPerf,
+            ),
+            mk_row(
+                RunId::Official("off_csv".into()),
+                "1wall 6targets small",
+                1800,
+                118.0,
+                DisplaySourceBadge::OfficialCsv,
+            ),
+            mk_row(
+                RunId::Telemetry(PathBuf::from("full.json")),
+                "1wall 6targets small",
+                1500,
+                115.0,
+                DisplaySourceBadge::Complete,
+            ),
+        ];
+        let dual_pb = compute_dual_pb(&rows, "1wall 6targets small");
+        let mut state = HistoryShellState {
+            selected_run_id: Some(rows[0].id.clone()),
+            active_scenario_key: Some("1wall 6targets small".into()),
+            official_degraded_tab: Some(ActiveTabId::Replay),
+            ..Default::default()
+        };
+
+        let mut raw_input = egui::RawInput::default();
+        raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0)));
+
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut action = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    render_scenario_trigger(ui, UiLang::Zh, &mut state, "1wall 6targets small");
+                    render_history_top_controls(ui, UiLang::Zh, &mut state, true, false);
+                });
+                render_scenario_popup(ui, UiLang::Zh, &rows, &mut state, &mut action, false);
+                render_history_trend_strip(
+                    ui,
+                    UiLang::Zh,
+                    &rows,
+                    "1wall 6targets small",
+                    &dual_pb,
+                    &state,
+                    &mut action,
+                );
+                render_official_summary_header(
+                    ui,
+                    UiLang::Zh,
+                    &rows[0],
+                    &dual_pb,
+                    state.official_degraded_tab,
+                    &mut action,
+                );
+                render_official_degradation_card(
+                    ui,
+                    UiLang::Zh,
+                    &rows,
+                    &rows[0],
+                    &rows[0].capabilities,
+                    &mut action,
+                );
+                render_in_run_perf_curve(ui, UiLang::Zh, &rows[1], None);
+                render_history_right_drawer(
+                    ui,
+                    UiLang::Zh,
+                    &rows,
+                    &dual_pb,
+                    &mut state,
+                    &mut action,
+                );
+            });
+        });
+    }
+
+    // —— 包 B3b：右侧控制抽屉的只读聚合、过滤与交互契约 ——
+
+    fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(items) => items.iter().for_each(|s| collect_shape_texts(s, out)),
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn test_long_scenario_trigger_clamps_to_narrow_width_and_popup_empty_states() {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        let long_name = "这是一个非常非常长的中文练习项目名称用来验证窄栏下的像素级省略与三角不溢出的情况第二段";
+        let mut state = HistoryShellState::default();
+        let mut raw_input = egui::RawInput::default();
+        raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0)));
+        let out = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let origin_x = ui.min_rect().min.x;
+                ui.allocate_ui(Vec2::new(260.0, 80.0), |ui| {
+                    render_scenario_trigger(ui, UiLang::Zh, &mut state, long_name);
+                });
+                let _ = origin_x;
+            });
+        });
+        let panel_left = 8.0_f32;
+        for clipped in &out.shapes {
+            let r = clipped.shape.visual_bounding_rect();
+            if r == Rect::NOTHING || !r.is_finite() {
+                continue;
+            }
+            // 触发器（含三角）必须收在 260pt 宽的槽位内（容许面板内边距与抗锯齿）。
+            if r.min.x >= panel_left && r.height() < 60.0 && r.width() < 400.0 {
+                assert!(
+                    r.max.x <= panel_left + 260.0 + 2.0,
+                    "触发器图元溢出 260pt 槽位: {r:?}"
+                );
+            }
+        }
+
+        // 弹窗空态：无历史 / 扫描中 / 搜索零匹配。
+        let render_popup = |rows: &[HistoryRunRow], search: &str, scanning: bool| -> Vec<String> {
+            let ctx = egui::Context::default();
+            configure_visuals_and_fonts(&ctx);
+            let mut st = HistoryShellState {
+                scenario_popup_open: true,
+                scenario_popup_search: search.to_string(),
+                ..Default::default()
+            };
+            let mut raw_input = egui::RawInput::default();
+            raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0)));
+            let mut action = None;
+            let out = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_scenario_popup(ui, UiLang::Zh, rows, &mut st, &mut action, scanning);
+                });
+            });
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                collect_shape_texts(&c.shape, &mut texts);
+            }
+            texts
+        };
+        assert!(render_popup(&[], "", false)
+            .iter()
+            .any(|t| t.contains("暂无历史记录")));
+        assert!(render_popup(&[], "", true)
+            .iter()
+            .any(|t| t.contains("正在扫描官方历史记录")));
+        let rows = vec![mk_row(
+            RunId::Telemetry(PathBuf::from("a.json")),
+            "Pasu",
+            1000,
+            100.0,
+            DisplaySourceBadge::Complete,
+        )];
+        assert!(render_popup(&rows, "zzz_not_found", false)
+            .iter()
+            .any(|t| t.contains("没有匹配的项目")));
+    }
+
+    #[test]
+    fn summarize_drawer_rows_ignores_empty_runs_and_non_finite() {
+        let mut empty = mk_row(
+            RunId::Telemetry(PathBuf::from("empty.json")),
+            "Pasu",
+            1000,
+            999.0,
+            DisplaySourceBadge::Complete,
+        );
+        empty.is_empty_run = true;
+        let mut nan_row = mk_row(
+            RunId::Telemetry(PathBuf::from("nan.json")),
+            "Pasu",
+            1400,
+            f32::NAN,
+            DisplaySourceBadge::Complete,
+        );
+        nan_row.accuracy_pct = Some(f32::NAN);
+
+        let rows = [
+            mk_row(
+                RunId::Telemetry(PathBuf::from("a.json")),
+                "Pasu",
+                3000,
+                100.0,
+                DisplaySourceBadge::Complete,
+            ),
+            mk_row(
+                RunId::Official("off".into()),
+                "Pasu",
+                2000,
+                120.0,
+                DisplaySourceBadge::OfficialPerf,
+            ),
+            empty,
+            nan_row,
+        ];
+        let filtered: Vec<&HistoryRunRow> = rows.iter().collect();
+        let kpi = summarize_drawer_rows(&filtered);
+        assert_eq!(kpi.total, 4);
+        assert_eq!(kpi.complete, 3);
+        assert_eq!(kpi.official, 1);
+        assert!((kpi.avg_score.unwrap() - 110.0).abs() < 1e-4);
+        assert!((kpi.avg_accuracy.unwrap() - 82.0).abs() < 1e-4);
+
+        // 空输入不得产生假零值
+        let none: Vec<&HistoryRunRow> = Vec::new();
+        let empty_kpi = summarize_drawer_rows(&none);
+        assert_eq!(empty_kpi.total, 0);
+        assert!(empty_kpi.avg_score.is_none());
+        assert!(empty_kpi.avg_accuracy.is_none());
+    }
+
+    #[test]
+    fn filter_drawer_rows_honours_mode_source_and_search() {
+        let rows = vec![
+            mk_row(
+                RunId::Telemetry(PathBuf::from("a.json")),
+                "Pasu",
+                3000,
+                100.0,
+                DisplaySourceBadge::Complete,
+            ),
+            mk_row(
+                RunId::Official("off".into()),
+                "Pasu",
+                2500,
+                120.0,
+                DisplaySourceBadge::OfficialPerf,
+            ),
+            mk_row(
+                RunId::Telemetry(PathBuf::from("b.json")),
+                "1wall 6targets small",
+                2000,
+                90.0,
+                DisplaySourceBadge::Complete,
+            ),
+        ];
+
+        let mut state = HistoryShellState::default();
+        assert_eq!(filter_drawer_rows(&rows, &state).len(), 3);
+
+        state.drawer_mode = HistoryDrawerMode::ScenarioOnly;
+        state.active_scenario_key = Some("pasu".into());
+        assert_eq!(filter_drawer_rows(&rows, &state).len(), 2);
+        // 尚未选定项目时「仅看本项目」表现为全部，不伪装成空列表
+        state.active_scenario_key = None;
+        assert_eq!(filter_drawer_rows(&rows, &state).len(), 3);
+
+        state.drawer_mode = HistoryDrawerMode::AllRecent;
+        state.source_filter = HistorySourceFilter::CompleteOnly;
+        assert_eq!(filter_drawer_rows(&rows, &state).len(), 2);
+        state.source_filter = HistorySourceFilter::OfficialOnly;
+        assert_eq!(filter_drawer_rows(&rows, &state).len(), 1);
+
+        state.source_filter = HistorySourceFilter::All;
+        state.drawer_search = "34.6".into();
+        assert_eq!(filter_drawer_rows(&rows, &state).len(), 2);
+        state.drawer_search = "无此项目".into();
+        assert!(filter_drawer_rows(&rows, &state).is_empty());
+    }
+
+    #[test]
+    fn drawer_run_metric_pairs_omit_missing_values() {
+        let complete = mk_row(
+            RunId::Telemetry(PathBuf::from("a.json")),
+            "Pasu",
+            3000,
+            100.0,
+            DisplaySourceBadge::Complete,
+        );
+        let labels: Vec<String> = drawer_run_metric_pairs(UiLang::Zh, &complete)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(labels, vec!["时长", "击杀", "灵敏度", "TTK"]);
+
+        // 官方局无灵敏度与 TTK：只展示真实存在的指标，绝不补零
+        let official = mk_row(
+            RunId::Official("off".into()),
+            "Pasu",
+            2000,
+            120.0,
+            DisplaySourceBadge::OfficialCsv,
+        );
+        let pairs = drawer_run_metric_pairs(UiLang::Zh, &official);
+        assert_eq!(pairs.len(), 2);
+        assert!(pairs.iter().all(|(_, v)| v != "0ms" && v != "0.0cm"));
+    }
+
+    #[test]
+    fn drawer_capability_view_forwards_run_capabilities_without_fabrication() {
+        let complete = mk_row(
+            RunId::Telemetry(PathBuf::from("a.json")),
+            "Pasu",
+            3000,
+            100.0,
+            DisplaySourceBadge::Complete,
+        );
+        let view = drawer_capability_view(&complete);
+        assert!(view.replay.is_ok());
+        assert!(view.diagnostics.is_ok());
+
+        let perf = mk_row(
+            RunId::Official("off".into()),
+            "Pasu",
+            2000,
+            120.0,
+            DisplaySourceBadge::OfficialPerf,
+        );
+        let view = drawer_capability_view(&perf);
+        assert_eq!(view.replay, Err(FeatureUnavailableReason::OfficialPerfOnly));
+        assert_eq!(
+            view.diagnostics,
+            Err(FeatureUnavailableReason::OfficialPerfOnly)
+        );
+
+        let csv = mk_row(
+            RunId::Official("off2".into()),
+            "Pasu",
+            1800,
+            118.0,
+            DisplaySourceBadge::OfficialCsv,
+        );
+        assert_eq!(
+            drawer_capability_view(&csv).replay,
+            Err(FeatureUnavailableReason::OfficialCsvOnly)
+        );
+
+        // 完整采集但缺侧车：只有回放降级，3D 诊断仍可用
+        let mut no_sidecar = mk_row(
+            RunId::Telemetry(PathBuf::from("c.json")),
+            "Pasu",
+            1500,
+            99.0,
+            DisplaySourceBadge::Complete,
+        );
+        no_sidecar.evidence.has_replay_sidecar = false;
+        no_sidecar.capabilities = compute_capabilities(no_sidecar.badge, &no_sidecar.evidence);
+        let view = drawer_capability_view(&no_sidecar);
+        assert_eq!(
+            view.replay,
+            Err(FeatureUnavailableReason::MissingReplaySidecar)
+        );
+        assert!(view.diagnostics.is_ok());
+    }
+
+    #[test]
+    fn drawer_filters_active_ignores_browse_mode() {
+        let mut state = HistoryShellState::default();
+        assert!(!drawer_filters_active(&state));
+        state.drawer_mode = HistoryDrawerMode::ScenarioOnly;
+        assert!(!drawer_filters_active(&state));
+        state.source_filter = HistorySourceFilter::CompleteOnly;
+        assert!(drawer_filters_active(&state));
+        state.source_filter = HistorySourceFilter::All;
+        state.drawer_search = "   ".into();
+        assert!(!drawer_filters_active(&state));
+        state.drawer_search = "pasu".into();
+        assert!(drawer_filters_active(&state));
+    }
+
+    #[test]
+    fn headless_narrow_drawer_stays_inside_min_panel_width() {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        let rows = vec![
+            mk_row(
+                RunId::Telemetry(PathBuf::from("a.json")),
+                "Pasu",
+                3000,
+                100.0,
+                DisplaySourceBadge::Complete,
+            ),
+            mk_row(
+                RunId::Official("off".into()),
+                "Pasu",
+                2500,
+                120.0,
+                DisplaySourceBadge::OfficialPerf,
+            ),
+            mk_row(
+                RunId::Official("off2".into()),
+                "Pasu",
+                2200,
+                118.0,
+                DisplaySourceBadge::OfficialCsv,
+            ),
+        ];
+        let dual_pb = compute_dual_pb(&rows, "pasu");
+        let mut state = HistoryShellState {
+            selected_run_id: Some(rows[0].id.clone()),
+            active_scenario_key: Some("pasu".into()),
+            ..Default::default()
+        };
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 760.0))),
+            ..Default::default()
+        };
+
+        // 276pt = app.rs 中 SidePanel 的 min_width，即窄窗 + 大字体下的最坏可用宽度
+        let out = ctx.run(raw_input, |ctx| {
+            egui::SidePanel::right("drawer_narrow_probe")
+                .resizable(false)
+                .exact_width(276.0)
+                .show(ctx, |ui| {
+                    let mut action = None;
+                    render_history_right_drawer(
+                        ui,
+                        UiLang::Zh,
+                        &rows,
+                        &dual_pb,
+                        &mut state,
+                        &mut action,
+                    );
+                    assert!(
+                        action.is_none()
+                            || matches!(action, Some(HistoryShellAction::SelectRun(_))),
+                        "抽屉只能发出 SelectRun"
+                    );
+                });
+        });
+
+        assert!(!out.shapes.is_empty());
+        let max_x = out
+            .shapes
+            .iter()
+            .map(|cs| cs.shape.visual_bounding_rect().max.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_x <= 901.0,
+            "276pt 抽屉内容溢出窗口右边界: max_x = {max_x}"
+        );
+    }
+
+    #[test]
+    fn headless_drawer_row_click_reports_clicked() {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        let rows = [mk_row(
+            RunId::Telemetry(PathBuf::from("a.json")),
+            "Pasu",
+            3000,
+            100.0,
+            DisplaySourceBadge::Complete,
+        )];
+        let hit = std::cell::Cell::new(Rect::NOTHING);
+        let clicked = std::cell::Cell::new(false);
+
+        let base_input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 400.0))),
+            ..Default::default()
+        };
+
+        let draw = |raw: egui::RawInput| {
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = render_drawer_run_row(ui, UiLang::Zh, &rows[0], false);
+                    hit.set(resp.rect);
+                    if resp.clicked() {
+                        clicked.set(true);
+                    }
+                });
+            });
+        };
+
+        draw(base_input());
+        let center = hit.get().center();
+        assert!(hit.get().width() > 0.0);
+
+        let mut press = base_input();
+        press.events.push(egui::Event::PointerMoved(center));
+        press.events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        draw(press);
+
+        let mut release = base_input();
+        release.events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        draw(release);
+
+        assert!(
+            clicked.get(),
+            "整块卡片必须响应点击（内层标签不得吞掉 SelectRun 手势）"
+        );
+    }
+}

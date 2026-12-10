@@ -44,7 +44,7 @@ impl Default for OnboardingState {
             open: false,
             step: 0,
             lang: UiLang::Zh,
-            ui_mode: AppUiMode::Simple,
+            ui_mode: AppUiMode::Professional,
             save_dir_input: String::new(),
             game_dir_input: String::new(),
             dpi_input: "800".to_string(),
@@ -375,40 +375,11 @@ fn render_step_welcome_and_mode(ui: &mut egui::Ui, state: &mut OnboardingState) 
         }
     });
 
-    ui.add_space(12.0);
-    ui.label(
-        RichText::new(tr(lang, "选择界面信息密度：", "Choose Interface Mode:"))
-            .size(type_scale::BODY)
-            .bold()
-            .color(palette::TEXT_PRIMARY),
-    );
-    ui.add_space(6.0);
-    ui.columns(2, |cols| {
-        render_mode_choice_card(
-            &mut cols[0],
-            state.ui_mode == AppUiMode::Simple,
-            tr(lang, "简洁模式（推荐新手）", "Simple Mode (Recommended)"),
-            tr(
-                lang,
-                "聚焦核心命中率、TTK/在靶率、3D 热力球与靶室回放，界面清爽直观，随时可在左下角切换。",
-                "Focuses on core accuracy, TTK/on-target, 3D heatmap & replay. Clean and easy to switch anytime.",
-            ),
-            || state.ui_mode = AppUiMode::Simple,
-        );
-        render_mode_choice_card(
-            &mut cols[1],
-            state.ui_mode == AppUiMode::Professional,
-            tr(lang, "专业模式（全维分析）", "Professional Mode (Full)"),
-            tr(
-                lang,
-                "展开 7-Tab 完整运动学看板（八方向雷达、Fitts 漏斗、LDLJ/震颤疲劳、逐发时序与跨局进化）。",
-                "Unlocks all 7 telemetry tabs: 8-way polar, Fitts funnel, LDLJ/tremor, shot timeline & progression.",
-            ),
-            || state.ui_mode = AppUiMode::Professional,
-        );
-    });
+    // v2 起全仓统一为完整专业视图，此处保留状态字段以兼容调用方，不再渲染简洁模式切换卡
+    state.ui_mode = AppUiMode::Professional;
 }
 
+#[allow(dead_code)]
 fn render_mode_choice_card(
     ui: &mut egui::Ui,
     selected: bool,
