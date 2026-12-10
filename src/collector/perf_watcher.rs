@@ -1130,6 +1130,8 @@ pub struct PerfDecodedRun {
     pub timeline: Vec<PerfSecondBucket>,
     pub time_scale: f32,
     pub has_timed_events: bool,
+    /// 实际逐秒事件到达的最大墙钟秒数（0.0 表示无带时间戳事件）。
+    pub observed_last_wall_sec: f64,
 }
 
 /// Native wire-format Protobuf parser for KovaaK's `*.perf` (`performance.proto` v1).
@@ -1286,7 +1288,7 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
                     }
                     continue;
                 }
-                if !matches!(kind, 2 | 3 | 4 | 7 | 8) {
+                if !matches!(kind, 2 | 3 | 7 | 8) && !(collect_timeline && kind == 4) {
                     continue;
                 }
                 let PbValue::Bytes(inner) = payload else {
@@ -1354,8 +1356,17 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
         return Err("Incomplete performance header".into());
     }
 
-    let timeline = if collect_timeline && has_timed_events {
-        let bucket_count = summary.duration_sec.ceil().clamp(1.0, 3600.0) as usize;
+    let mut observed_last_wall_sec = 0.0f64;
+    let timeline = if collect_timeline && has_timed_events && !raw_timed_events.is_empty() {
+        let budget_cap = summary.duration_sec.ceil().clamp(1.0, 3600.0) as usize;
+        for (raw_sec, ..) in &raw_timed_events {
+            let wall_sec = f64::from(*raw_sec) / f64::from(effective_time_scale);
+            if wall_sec.is_finite() && wall_sec >= 0.0 {
+                observed_last_wall_sec = observed_last_wall_sec.max(wall_sec);
+            }
+        }
+        let bucket_count = ((observed_last_wall_sec.floor().max(0.0) as usize) + 1)
+            .clamp(1, budget_cap);
         let mut buckets: Vec<PerfSecondBucket> = (0..bucket_count)
             .map(|sec| PerfSecondBucket {
                 sec: sec as u32,
@@ -1389,6 +1400,7 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
         timeline,
         time_scale: effective_time_scale,
         has_timed_events,
+        observed_last_wall_sec,
     })
 }
 
@@ -2599,5 +2611,43 @@ Kill #,Timestamp,Target,Weapon,Distance,Fight Time\n",
         assert_eq!(summary.official_shots_fired, 20);
         assert_eq!(summary.official_shots_hit, 18);
         assert_eq!(summary.official_kills, 18);
+    }
+
+    #[test]
+    fn perf_summary_ignores_malformed_field4_while_timeline_reports_actual_span() {
+        let mut header = Vec::new();
+        put_bytes_field(&mut header, 1, b"Air Pure");
+        let mut params = Vec::new();
+        put_fixed32_field(&mut params, 1, 100.0);
+        put_bytes_field(&mut header, 5, &params);
+
+        let mut blob_bad_f4 = Vec::new();
+        put_bytes_field(&mut blob_bad_f4, 1, &header);
+        let mut ev_bad = Vec::new();
+        put_fixed32_field(&mut ev_bad, 1, 58.5);
+        put_bytes_field(&mut ev_bad, 4, &[0x08, 0x80]); // malformed varint in shotsMissed
+        put_bytes_field(&mut blob_bad_f4, 2, &ev_bad);
+
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-perf-f4-").unwrap();
+        let bad_path = dir.path().join("bad_f4.perf");
+        fs::write(&bad_path, &blob_bad_f4).unwrap();
+        assert!(parse_perf_protobuf(&bad_path).is_ok());
+        assert!(parse_perf_protobuf_with_timeline(&bad_path).is_err());
+
+        // 预算 100s 但事件只到 58.5s：有效记录跨度应为 59s，而非 100s
+        let mut blob_span = Vec::new();
+        put_bytes_field(&mut blob_span, 1, &header);
+        let mut ev_span = Vec::new();
+        put_fixed32_field(&mut ev_span, 1, 58.5);
+        let mut p_fired = Vec::new();
+        put_varint_field(&mut p_fired, 1, 3);
+        put_bytes_field(&mut ev_span, 2, &p_fired);
+        put_bytes_field(&mut blob_span, 2, &ev_span);
+        let span_path = dir.path().join("span.perf");
+        fs::write(&span_path, &blob_span).unwrap();
+        let decoded = parse_perf_protobuf_with_timeline(&span_path).unwrap();
+        assert!((decoded.summary.duration_sec - 100.0).abs() < 1e-4);
+        assert_eq!(decoded.timeline.len(), 59);
+        assert!((decoded.observed_last_wall_sec - 58.5).abs() < 1e-4);
     }
 }

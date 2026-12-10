@@ -2816,18 +2816,28 @@ fn render_verdict_banner(
                 .inner_margin(Margin::symmetric(14.0, 12.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let hero_badge_txt = if is_convex {
+                        tr(lang, "已拟合甜点区", "Sweet Spot Fitted")
+                    } else {
+                        tr(lang, "已测最佳档（边界）", "Best Observed (Boundary)")
+                    };
                     render_hero_verdict_header(
                         ui,
                         lang,
                         state_col,
-                        tr(lang, "已拟合甜点区", "Sweet Spot Fitted"),
+                        hero_badge_txt,
                     );
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(18.0, 6.0);
                         ui.vertical(|ui| {
+                            let opt_lbl = if is_convex {
+                                tr(lang, "拟合谷底灵敏度", "Fitted Optimal")
+                            } else {
+                                tr(lang, "已测最佳灵敏度", "Best Observed")
+                            };
                             ui.label(
-                                RichText::new(tr(lang, "拟合谷底灵敏度", "Fitted Optimal"))
+                                RichText::new(opt_lbl)
                                     .size(11.0)
                                     .color(palette::TEXT_MUTED),
                             );
@@ -2910,11 +2920,19 @@ fn render_verdict_banner(
                     crate::gui::widgets::show_inset(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "参数对比：当前基准 ↔ 拟合谷底（仅应用内参考）",
-                                "Compare: Current Base ↔ Fitted Valley (In-App Only)",
-                            ))
+                            RichText::new(if is_convex {
+                                tr(
+                                    lang,
+                                    "参数对比：当前基准 ↔ 拟合谷底（仅应用内参考）",
+                                    "Compare: Current Base ↔ Fitted Valley (In-App Only)",
+                                )
+                            } else {
+                                tr(
+                                    lang,
+                                    "参数对比：当前基准 ↔ 已测最佳档（仅应用内参考）",
+                                    "Compare: Current Base ↔ Best Observed (In-App Only)",
+                                )
+                            })
                             .size(10.5)
                             .color(palette::TEXT_MUTED),
                         );
@@ -2933,7 +2951,11 @@ fn render_verdict_banner(
                             );
                             render_hero_stat(
                                 &mut cols[1],
-                                tr(lang, "拟合谷底", "Fitted Valley"),
+                                if is_convex {
+                                    tr(lang, "拟合谷底", "Fitted Valley")
+                                } else {
+                                    tr(lang, "已测最佳", "Best Observed")
+                                },
                                 format!("{:.2} cm/360°", optimal_cm),
                                 palette::accent(),
                                 hero_sens_note(scale, dpi, optimal_cm),

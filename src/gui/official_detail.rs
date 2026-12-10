@@ -366,8 +366,13 @@ fn render_degraded_tab_bar(
 // 局内逐秒曲线
 // ============================================================================
 
-/// 逐秒时间轴的真实跨度：以实际记录到的最大秒桶为准，绝不套用场景预算时长。
+/// 逐秒时间轴的真实跨度：优先使用实际事件最大墙钟秒数，绝不套用场景预算时长。
 fn perf_axis_span(decoded: &PerfDecodedRun) -> u32 {
+    if decoded.observed_last_wall_sec.is_finite() && decoded.observed_last_wall_sec > 0.0 {
+        return (decoded.observed_last_wall_sec.floor() as u32)
+            .saturating_add(1)
+            .max(1);
+    }
     decoded
         .timeline
         .iter()
@@ -1059,6 +1064,7 @@ mod tests {
             has_timed_events: !timeline.is_empty(),
             timeline,
             time_scale: scale,
+            observed_last_wall_sec: 0.0,
         }
     }
 

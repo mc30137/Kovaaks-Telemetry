@@ -1438,6 +1438,7 @@ impl KovaaksCoachApp {
     /// 原子切换当前选中的历史对局（本地遥测 vs 官方历史），切到官方局时彻底清零遥测/回放残留状态。
     fn select_history_run(&mut self, id: RunId) {
         self.history_shell.official_degraded_tab = None;
+        self.history_shell.show_telemetry_perf_curve = false;
         match id {
             RunId::Telemetry(path) => {
                 self.history_shell.selected_run_id = Some(RunId::Telemetry(path.clone()));
@@ -1765,7 +1766,7 @@ impl KovaaksCoachApp {
             if self.last_seen_exported_path.as_ref() != Some(&path) && path.exists() {
                 self.last_seen_exported_path = Some(path.clone());
                 self.refresh_sessions();
-                self.load_session(&path);
+                self.select_history_run(RunId::Telemetry(path));
             }
         }
     }
@@ -1798,7 +1799,7 @@ impl KovaaksCoachApp {
         let dual_pb = compute_dual_pb(&self.history_rows, &active_scen_key);
         let docked_drawer = should_dock_right_drawer(ctx.available_rect().width());
 
-        if docked_drawer || self.history_shell.narrow_drawer_open {
+        if docked_drawer {
             egui::SidePanel::right("history_right_drawer")
                 .resizable(true)
                 .default_width(318.0)
@@ -1820,19 +1821,70 @@ impl KovaaksCoachApp {
                         &mut shell_action,
                     );
                 });
+        } else if self.history_shell.narrow_drawer_open {
+            let avail = ctx.available_rect();
+            let overlay_w = (avail.width() - 24.0).clamp(240.0, 320.0);
+            let overlay_h = (avail.height() - 24.0).max(260.0);
+            egui::Area::new(egui::Id::new("history_narrow_drawer_overlay"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-10.0, 12.0))
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(palette::BG_PANEL)
+                        .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(10.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_width(overlay_w);
+                            ui.set_max_height(overlay_h);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(tr(lang, "对局记录列表", "Runs List"))
+                                        .size(type_scale::CAPTION)
+                                        .bold()
+                                        .color(palette::TEXT_PRIMARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        self.history_shell.narrow_drawer_open = false;
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            render_history_right_drawer(
+                                ui,
+                                lang,
+                                &self.history_rows,
+                                &dual_pb,
+                                &mut self.history_shell,
+                                &mut shell_action,
+                            );
+                        });
+                });
         }
 
-        let selected_official_row = match self.history_shell.selected_run_id {
-            Some(RunId::Official(_)) => self
-                .history_rows
-                .iter()
-                .find(|r| Some(&r.id) == self.history_shell.selected_run_id.as_ref())
-                .cloned(),
-            _ => None,
-        };
+        let selected_row = self
+            .history_shell
+            .selected_run_id
+            .as_ref()
+            .and_then(|id| self.history_rows.iter().find(|r| &r.id == id))
+            .cloned();
+        let selected_official_row = selected_row
+            .as_ref()
+            .filter(|r| matches!(r.id, RunId::Official(_)))
+            .cloned();
+        let merged_telemetry_perf_path = selected_row
+            .as_ref()
+            .filter(|r| matches!(r.id, RunId::Telemetry(_)) && r.capabilities.perf_curve.is_ok())
+            .and_then(|r| r.evidence.perf_path.clone());
         let official_perf_res = selected_official_row
             .as_ref()
             .and_then(|row| row.evidence.perf_path.as_deref())
+            .or_else(|| {
+                merged_telemetry_perf_path
+                    .as_deref()
+                    .filter(|_| self.history_shell.show_telemetry_perf_curve)
+            })
             .map(|p| self.official_history.load_perf_timeline(p));
 
         egui::CentralPanel::default()
@@ -1905,6 +1957,47 @@ impl KovaaksCoachApp {
                             }
                         });
                     return;
+                }
+
+                if let Some(ref perf_row) = selected_row
+                    .as_ref()
+                    .filter(|_| merged_telemetry_perf_path.is_some())
+                {
+                    ui.horizontal(|ui| {
+                        let btn_lbl = if self.history_shell.show_telemetry_perf_curve {
+                            tr(lang, "← 返回 7-Tab 遥测", "← Back to 7-Tab Telemetry")
+                        } else {
+                            tr(lang, "📈 查看局内 .perf 曲线", "📈 View In-Run .perf Curve")
+                        };
+                        if ui.small_button(btn_lbl).clicked() {
+                            self.history_shell.show_telemetry_perf_curve =
+                                !self.history_shell.show_telemetry_perf_curve;
+                        }
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "已关联官方 .perf 逐秒记录",
+                                "Matched official .perf per-second log",
+                            ))
+                            .size(type_scale::FOOTNOTE)
+                            .color(palette::TEXT_MUTED),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    if self.history_shell.show_telemetry_perf_curve {
+                        egui::ScrollArea::vertical()
+                            .id_source("telemetry_merged_perf_curve_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                render_in_run_perf_curve(
+                                    ui,
+                                    lang,
+                                    perf_row,
+                                    official_perf_res.as_ref(),
+                                );
+                            });
+                        return;
+                    }
                 }
 
                 if let Some(err) = &self.load_error {
@@ -2046,7 +2139,13 @@ impl KovaaksCoachApp {
                 let dual_replay_active = self.active_tab == ActiveTabId::Replay
                     && self.tab_replay.compare_sync_enabled
                     && can_compare_replay;
-                if !replay_compact_header {
+                let compare_allowed = selected_row
+                    .as_ref()
+                    .is_none_or(|r| r.capabilities.compare.is_ok());
+                if !compare_allowed && self.compare_session_path.is_some() {
+                    self.clear_compare_session();
+                }
+                if !replay_compact_header && compare_allowed {
                     render_session_comparison_bar(
                         ui,
                         lang,
@@ -2752,7 +2851,10 @@ impl eframe::App for KovaaksCoachApp {
                         self.refresh_sessions();
                         if self.selected_session_path.is_none() {
                             if let Some(first_path) = self.sessions.first().map(|s| s.path.clone()) {
-                                self.load_session(&first_path);
+                                self.select_history_run(RunId::Telemetry(first_path));
+                            } else {
+                                self.history_shell.selected_run_id = None;
+                                self.history_shell.show_telemetry_perf_curve = false;
                             }
                         }
                         self.coach_export_page.reload_state(&self.data_save_dir);
@@ -10472,5 +10574,110 @@ mod tests {
             visible.width() >= screen.x - 172.0 - 60.0 && visible.height() >= 250.0,
             "滚动到位后的回放视口尺寸不可用: {visible:?} (screen {screen:?})"
         );
+    }
+
+    #[test]
+    fn test_auto_export_while_viewing_official_switches_atomically_to_telemetry() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-p01-").unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let exported = b7_write_session(&sessions_dir, "1wall 6targets small", 91.5, false);
+
+        let mut harness = B7Harness::new(
+            sessions_dir,
+            Vec2::new(1360.0, 840.0),
+            1.0,
+            UiLang::Zh,
+            false,
+        );
+        harness
+            .app
+            .select_history_run(RunId::Official("off_perf_1".into()));
+        assert!(harness.app.current_report.is_none());
+
+        harness.app.check_auto_exported_session(Some(exported.clone()));
+        assert_eq!(
+            harness.app.history_shell.selected_run_id,
+            Some(RunId::Telemetry(exported.clone()))
+        );
+        assert!(harness.app.current_report.is_some());
+        assert_eq!(
+            harness.app.selected_session_path.as_deref(),
+            Some(exported.as_path())
+        );
+    }
+
+    #[test]
+    fn test_merged_telemetry_with_perf_exposes_and_renders_in_run_curve() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-p02-").unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let p = b7_write_session(&sessions_dir, "Pasu", 84.0, true);
+
+        let perf_path = dir.path().join("demo.perf");
+        let mut header = Vec::new();
+        header.push((1 << 3) | 2);
+        let scen = b"Pasu";
+        header.push(scen.len() as u8);
+        header.extend_from_slice(scen);
+        let mut blob = Vec::new();
+        blob.push((1 << 3) | 2);
+        blob.push(header.len() as u8);
+        blob.extend_from_slice(&header);
+        std::fs::write(&perf_path, &blob).unwrap();
+
+        let mut harness = B7Harness::new(
+            sessions_dir,
+            Vec2::new(1360.0, 840.0),
+            1.0,
+            UiLang::Zh,
+            false,
+        );
+        let mut row = b7_mk_row(RunId::Telemetry(p.clone()), "Pasu", 1_765_400_000_000, 105.0);
+        row.evidence.perf_path = Some(perf_path);
+        row.capabilities =
+            crate::gui::official_history::compute_capabilities(row.badge, &row.evidence);
+        harness.app.history_rows = vec![row];
+        harness.app.select_history_run(RunId::Telemetry(p));
+
+        let _ = harness.frame(vec![]);
+        assert!(harness.text_present("查看局内 .perf 曲线"));
+        harness.click_text("查看局内 .perf 曲线");
+        let _ = harness.frame(vec![]);
+        assert!(harness.app.history_shell.show_telemetry_perf_curve);
+        assert!(harness.text_present("返回 7-Tab 遥测"));
+    }
+
+    #[test]
+    fn test_narrow_drawer_overlay_opens_and_closes_without_crushing_canvas() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-p15-").unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let p = b7_write_session(&sessions_dir, "1wall 6targets small", 88.0, false);
+
+        let mut harness = B7Harness::new(
+            sessions_dir,
+            Vec2::new(900.0, 760.0),
+            1.35,
+            UiLang::Zh,
+            false,
+        );
+        harness.app.history_rows = vec![b7_mk_row(
+            RunId::Telemetry(p.clone()),
+            "1wall 6targets small",
+            1_765_400_000_000,
+            100.0,
+        )];
+        harness.app.select_history_run(RunId::Telemetry(p));
+
+        let _ = harness.frame(vec![]);
+        assert!(!harness.app.history_shell.narrow_drawer_open);
+        harness.click_text("记录列表");
+        let _ = harness.frame(vec![]);
+        assert!(harness.app.history_shell.narrow_drawer_open);
+        assert!(harness.text_present("对局记录列表"));
+        harness.click_text_exact("×");
+        let _ = harness.frame(vec![]);
+        assert!(!harness.app.history_shell.narrow_drawer_open);
     }
 }

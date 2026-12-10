@@ -21,8 +21,8 @@ use eframe::egui::{
 
 use crate::collector::sensitivity::scale_display_name;
 use crate::gui::data::{
-    collect_available_scenarios_by_recency, normalize_scenario_key, ScenarioCategory,
-    SessionSummaryEntry,
+    collect_available_scenarios_by_recency, is_backfill_coordinate_system,
+    is_synthetic_scenario_hash, normalize_scenario_key, ScenarioCategory, SessionSummaryEntry,
 };
 use crate::gui::html_report::export_html_report_to_dir;
 use crate::gui::i18n::{tr, UiLang};
@@ -255,7 +255,19 @@ pub(crate) fn resolve_rating_date_range(
     }
 }
 
-/// 根据周期和训练项目筛选评分候选对局（自动剔除空局）
+/// 判断单局摘要是否满足评分准入口径（仅完整 3D 遥测局，排除空局/缺帧/回填/合成演示）。
+fn is_rating_eligible_summary(s: &SessionSummaryEntry) -> bool {
+    !s.is_empty_run && !s.is_incomplete && !s.is_backfill && !s.is_synthetic
+}
+
+/// 判断单局完整报告是否满足评分准入口径。
+fn is_rating_eligible_report(rep: &AiCoachSessionReport) -> bool {
+    !rep.session_meta.integrity_check.incomplete_frames()
+        && !is_backfill_coordinate_system(&rep.accuracy_heatmap.coordinate_system)
+        && !is_synthetic_scenario_hash(&rep.session_meta.scenario_hash)
+}
+
+/// 根据周期和训练项目筛选评分候选对局（自动剔除空局、缺帧、回填与合成局）
 pub(crate) fn filter_rating_sessions<'a>(
     sessions: &'a [SessionSummaryEntry],
     scope: RatingTimeScope,
@@ -268,7 +280,7 @@ pub(crate) fn filter_rating_sessions<'a>(
     let target_scen = selected_scenario.map(str::trim).filter(|s| !s.is_empty());
     sessions
         .iter()
-        .filter(|s| !s.is_empty_run)
+        .filter(|s| is_rating_eligible_summary(s))
         .filter(|s| match target_scen {
             Some(scen) => s.scenario_name.trim() == scen,
             None => true,
@@ -3011,7 +3023,7 @@ pub(crate) fn render_rating_page(
                     // 根据评估模式准备用于展示的 Insights 与 Hero 摘要
                     let single_insights = if rating_state.scope == RatingTimeScope::SingleSession {
                         current_report
-                            .filter(|r| !r.session_meta.integrity_check.incomplete_frames())
+                            .filter(|r| is_rating_eligible_report(r))
                             .map(|rep| {
                                 compute_local_session_insights(rep, fallback_sens, grip_key, lang)
                             })
@@ -3029,6 +3041,7 @@ pub(crate) fn render_rating_page(
                             );
                             let filtered_single: Vec<&SessionSummaryEntry> = sessions
                                 .iter()
+                                .filter(|s| is_rating_eligible_summary(s))
                                 .filter(|s| {
                                     rating_state
                                         .selected_scenario
@@ -3213,7 +3226,7 @@ pub(crate) fn render_rating_page(
                                     let computed = fs::read_to_string(&entry.path)
                                         .ok()
                                         .and_then(|raw| serde_json::from_str::<AiCoachSessionReport>(&raw).ok())
-                                        .filter(|rep| !rep.session_meta.integrity_check.incomplete_frames())
+                                        .filter(|rep| is_rating_eligible_report(rep))
                                         .map(|mut rep| {
                                             crate::gui::data::restore_fov_grid(&mut rep);
                                             compute_local_session_insights(&rep, fallback_sens, grip_key, lang)

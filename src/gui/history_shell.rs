@@ -71,6 +71,8 @@ pub(crate) struct HistoryShellState {
     pub(crate) narrow_drawer_open: bool,
     /// 查看官方局时若用户点击了置灰纯遥测 Tab，记录该 Tab 以展示诚实降级说明卡；`None` 表示查看局内曲线/摘要。
     pub(crate) official_degraded_tab: Option<ActiveTabId>,
+    /// 查看已关联 `.perf` 的本地遥测局时，是否切换展示局内 `.perf` 逐秒曲线视图。
+    pub(crate) show_telemetry_perf_curve: bool,
 }
 
 impl Default for HistoryShellState {
@@ -88,6 +90,7 @@ impl Default for HistoryShellState {
             bottom_expanded: false,
             narrow_drawer_open: false,
             official_degraded_tab: None,
+            show_telemetry_perf_curve: false,
         }
     }
 }
