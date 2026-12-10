@@ -1809,9 +1809,16 @@ impl KovaaksCoachApp {
                     egui::Frame::none()
                         .fill(palette::BG_PANEL)
                         .stroke(Stroke::NONE)
-                        .inner_margin(Margin::symmetric(10.0, 12.0)),
+                        .inner_margin(Margin::symmetric(12.0, 12.0)),
                 )
                 .show(ctx, |ui| {
+                    // 抽屉左缘绘制 1px 极细发丝分隔线（与原型 .drawer 对齐）
+                    let drawer_rect = ui.max_rect().expand2(Vec2::new(12.0, 12.0));
+                    ui.painter().vline(
+                        drawer_rect.left() + 0.5,
+                        drawer_rect.y_range(),
+                        Stroke::new(1.0, palette::BORDER),
+                    );
                     render_history_right_drawer(
                         ui,
                         lang,
@@ -1891,7 +1898,7 @@ impl KovaaksCoachApp {
             .frame(
                 egui::Frame::none()
                     .fill(palette::BG_ROOT)
-                    .inner_margin(Margin::symmetric(14.0, 12.0)),
+                    .inner_margin(Margin::symmetric(14.0, 10.0)),
             )
             .show(ctx, |ui| {
                 if !self.history_rows.is_empty() {
@@ -1921,7 +1928,14 @@ impl KovaaksCoachApp {
                         &self.history_shell,
                         &mut shell_action,
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
+                    let sep_rect = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
+                    ui.painter().hline(
+                        sep_rect.x_range(),
+                        sep_rect.center().y,
+                        Stroke::new(1.0, palette::BORDER),
+                    );
+                    ui.add_space(4.0);
                 }
 
                 if let Some(ref off_row) = selected_official_row {
@@ -3037,7 +3051,7 @@ impl KovaaksCoachApp {
             .coach_export_page
             .count_pending_unexported(&self.sessions);
 
-        let nav_width = if self.nav_collapsed { 56.0 } else { 172.0 };
+        let nav_width = if self.nav_collapsed { 56.0 } else { 164.0 };
         egui::SidePanel::left("primary_nav_menu")
             .resizable(false)
             .exact_width(nav_width)
@@ -3045,33 +3059,88 @@ impl KovaaksCoachApp {
                 egui::Frame::none()
                     .fill(palette::BG_PANEL)
                     .stroke(Stroke::NONE)
-                    .inner_margin(Margin::symmetric(if self.nav_collapsed { 6.0 } else { 10.0 }, 12.0)),
+                    .inner_margin(Margin::symmetric(if self.nav_collapsed { 7.0 } else { 10.0 }, 12.0)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if !self.nav_collapsed {
-                        ui.label(
-                            RichText::new("KOVAAK'S")
-                                .size(type_scale::SECTION_TITLE)
-                                .bold()
-                                .color(palette::TEXT_PRIMARY),
-                        );
-                        render_mini_pill(ui, "ROUTE3", palette::accent());
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let toggle_lbl = if self.nav_collapsed { "»" } else { "«" };
+                // 左侧导航栏右缘绘制 1px 极细发丝分隔线（与原型视觉对齐）
+                let rail_rect = ui.max_rect().expand2(Vec2::new(
+                    if self.nav_collapsed { 7.0 } else { 10.0 },
+                    12.0,
+                ));
+                ui.painter().vline(
+                    rail_rect.right() - 0.5,
+                    rail_rect.y_range(),
+                    Stroke::new(1.0, palette::BORDER),
+                );
+
+                if self.nav_collapsed {
+                    ui.horizontal(|ui| {
+                        let pad = ((ui.available_width() - 28.0) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        let toggle_btn = egui::Button::new(
+                            RichText::new("☰")
+                                .size(13.0)
+                                .color(palette::TEXT_SECONDARY),
+                        )
+                        .fill(palette::BG_CARD)
+                        .stroke(Stroke::new(1.0, palette::BORDER))
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(28.0, 24.0));
                         if ui
-                            .small_button(toggle_lbl)
-                            .on_hover_text(tr(lang, "折叠/展开导航栏", "Collapse / Expand Navigation"))
+                            .add(toggle_btn)
+                            .on_hover_text(tr(lang, "展开导航栏", "Expand Navigation"))
                             .clicked()
                         {
-                            self.nav_collapsed = !self.nav_collapsed;
-                            self.settings.nav_collapsed = self.nav_collapsed;
+                            self.nav_collapsed = false;
+                            self.settings.nav_collapsed = false;
                             let _ = save_app_settings(&self.data_root, &self.settings);
                         }
                     });
-                });
-                ui.add_space(8.0);
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("KOVAAK'S")
+                                .size(13.0)
+                                .bold()
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                        // 紧凑型 R3 软胶囊徽标
+                        egui::Frame::none()
+                            .fill(palette::accent_soft(28))
+                            .stroke(Stroke::new(1.0, palette::border_accent()))
+                            .rounding(Rounding::same(4.0))
+                            .inner_margin(Margin::symmetric(4.0, 1.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("R3")
+                                        .size(9.5)
+                                        .bold()
+                                        .color(palette::accent()),
+                                );
+                            });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let toggle_btn = egui::Button::new(
+                                RichText::new("«")
+                                    .size(12.0)
+                                    .color(palette::TEXT_SECONDARY),
+                            )
+                            .fill(palette::BG_CARD)
+                            .stroke(Stroke::new(1.0, palette::BORDER))
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(22.0, 22.0));
+                            if ui
+                                .add(toggle_btn)
+                                .on_hover_text(tr(lang, "折叠导航栏", "Collapse Navigation"))
+                                .clicked()
+                            {
+                                self.nav_collapsed = true;
+                                self.settings.nav_collapsed = true;
+                                let _ = save_app_settings(&self.data_root, &self.settings);
+                            }
+                        });
+                    });
+                }
+                ui.add_space(10.0);
                 let (diag_opt, export_err_opt) = self
                     .shared_state
                     .lock()
@@ -3085,17 +3154,35 @@ impl KovaaksCoachApp {
                         palette::AMBER
                     } else {
                         match status {
-                            CollectorStatus::InChallenge { .. } => palette::GREEN,
-                            CollectorStatus::IdleInMenu => palette::TEAL,
+                            CollectorStatus::InChallenge { .. } => palette::accent(),
+                            CollectorStatus::IdleInMenu => palette::GREEN,
                             CollectorStatus::Exporting => palette::AMBER,
                             CollectorStatus::WaitingForGame => palette::TEXT_MUTED,
                         }
                     };
                     let tip = format!("Mem {}Hz · Raw {}Hz", mem_hz, raw_hz);
                     ui.horizontal(|ui| {
-                        let (dot_rect, dot_resp) =
-                            ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::click());
-                        ui.painter().circle_filled(dot_rect.center(), 5.0, dot_color);
+                        let pad = ((ui.available_width() - 32.0) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        let (pill_rect, dot_resp) =
+                            ui.allocate_exact_size(Vec2::new(32.0, 24.0), Sense::click());
+                        ui.painter().rect_filled(
+                            pill_rect,
+                            Rounding::same(7.0),
+                            palette::BG_CARD,
+                        );
+                        ui.painter().rect_stroke(
+                            pill_rect,
+                            Rounding::same(7.0),
+                            Stroke::new(1.0, palette::BORDER),
+                        );
+                        ui.painter().circle_filled(
+                            pill_rect.center(),
+                            6.5,
+                            palette::tint(dot_color, 44),
+                        );
+                        ui.painter()
+                            .circle_filled(pill_rect.center(), 3.6, dot_color);
                         let resp = dot_resp.on_hover_text(tip);
                         if resp.clicked() && (diag_opt.is_some() || export_err_opt.is_some()) {
                             self.coach_export_page.reset_transient_ui();
@@ -3123,17 +3210,7 @@ impl KovaaksCoachApp {
                         );
                     }
                 }
-                ui.add_space(14.0);
-
-                if !self.nav_collapsed {
-                    ui.label(
-                        RichText::new(tr(lang, "功能导航", "NAVIGATION"))
-                            .size(type_scale::FOOTNOTE)
-                            .bold()
-                            .color(palette::TEXT_MUTED),
-                    );
-                    ui.add_space(4.0);
-                }
+                ui.add_space(12.0);
 
                 if self.nav_collapsed {
                     use crate::gui::nav_icons::{collapsed_nav_button, NavIcon};
@@ -3286,53 +3363,19 @@ impl KovaaksCoachApp {
                     self.active_page = PrimaryNavPage::AiCoach;
                 }
 
-                // 底部独立工具区：与上方功能菜单分隔开；设置按钮带齿轮图标，置于语言切换按钮上方
-                let mut lang_changed = false;
+                // 底部独立工具区：与上方功能菜单分隔开；设置按钮置底
                 let is_settings = self.active_page == PrimaryNavPage::Settings;
+                // 底部独立工具区：极简置底「设置」，仅在托盘自启模式下保留低调「退出」入口
+                // （保存目录、检查更新、语言切换与完整诊断均集中于设置页）
                 let mut settings_clicked = false;
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.horizontal(|ui| {
-                        let upd_st = self.updater.status_snapshot();
-                        let shown_ver = effective_local_version_tag(&self.settings);
-                        ui.label(
-                            RichText::new(truncate_str(&shown_ver, 10))
-                                .size(10.0)
-                                .color(palette::TEXT_MUTED),
-                        );
-                        let (btn_lbl, btn_col) = match &upd_st {
-                            UpdateStatus::Checking => (
-                                tr(lang, "检查中...", "Checking...").to_string(),
-                                palette::TEXT_MUTED,
-                            ),
-                            UpdateStatus::UpdateAvailable { remote_tag, .. } => (
-                                format!("{} {}", tr(lang, "有新版", "New"), remote_tag),
-                                palette::accent(),
-                            ),
-                            UpdateStatus::Downloading { .. } => (
-                                tr(lang, "更新中...", "Updating...").to_string(),
-                                palette::AMBER,
-                            ),
-                            _ => (tr(lang, "检查更新", "Updates").to_string(), palette::chart_secondary()),
-                        };
-                        if ui
-                            .add_enabled(
-                                !self.updater.is_busy(),
-                                egui::Button::new(RichText::new(btn_lbl).size(10.0).color(btn_col))
-                                    .frame(false),
-                            )
-                            .clicked()
-                        {
-                            if !matches!(upd_st, UpdateStatus::UpdateAvailable { .. }) {
-                                self.updater.start_check(ctx.clone(), &self.settings, lang);
-                            }
-                            settings_clicked = true;
-                        }
-                        if self.auto_start_enabled
-                            && ui
+                    if self.auto_start_enabled {
+                        ui.horizontal(|ui| {
+                            if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(tr(lang, "退出", "Quit"))
-                                            .size(10.0)
+                                        RichText::new(tr(lang, "退出托盘", "Quit"))
+                                            .size(10.5)
                                             .color(palette::TEXT_MUTED),
                                     )
                                     .frame(false),
@@ -3343,31 +3386,14 @@ impl KovaaksCoachApp {
                                     "Quit application completely",
                                 ))
                                 .clicked()
-                        {
-                            self.force_quit = true;
-                            self.monitor.quit_requested.store(true, Ordering::Release);
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(truncate_str(&self.data_save_dir.to_string_lossy(), 21))
-                            .size(10.0)
-                            .color(palette::TEXT_MUTED),
-                    )
-                    .on_hover_text(self.data_save_dir.to_string_lossy().as_ref());
-                    ui.label(
-                        RichText::new(tr(lang, "当前保存目录:", "Save Root:"))
-                            .size(10.0)
-                            .color(palette::TEXT_SECONDARY),
-                    );
-                    ui.add_space(6.0);
-                    lang_changed = render_segmented_pill_bar(
-                        ui,
-                        &mut self.lang,
-                        &[(UiLang::Zh, "中文"), (UiLang::En, "EN")],
-                    );
-                    ui.add_space(6.0);
+                            {
+                                self.force_quit = true;
+                                self.monitor.quit_requested.store(true, Ordering::Release);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
                     if expanded_nav_button(
                         ui,
                         NavIcon::Settings,
@@ -3379,15 +3405,17 @@ impl KovaaksCoachApp {
                     {
                         settings_clicked = true;
                     }
-                    ui.add_space(6.0);
-                    ui.separator();
+                    ui.add_space(8.0);
+                    let sep_rect = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
+                    ui.painter().hline(
+                        sep_rect.x_range(),
+                        sep_rect.center().y,
+                        Stroke::new(1.0, palette::BORDER),
+                    );
                 });
                 if settings_clicked {
                     self.coach_export_page.reset_transient_ui();
                     self.active_page = PrimaryNavPage::Settings;
-                }
-                if lang_changed {
-                    self.persist_lang_setting();
                 }
             });
     }
@@ -5825,6 +5853,7 @@ pub(crate) fn render_session_list_row(
 /// - 未激活项**透明无框**，悬停时轻柔浮现 5% 白色圆角底；
 /// - 激活项为柔和半透明强调色圆角高亮条 + 左侧胶囊指示条，
 ///   并通过 `animate_bool_with_time` 做约 120ms 淡入淡出（收敛后不再请求重绘）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_nav_menu_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -6032,39 +6061,59 @@ fn render_collector_status_badge(
 ) {
     let (label, color) = match status {
         CollectorStatus::WaitingForGame => (
-            tr(lang, "等待 KovaaK's 启动", "Waiting for KovaaK's"),
+            tr(lang, "等待游戏", "Waiting"),
             palette::TEXT_MUTED,
         ),
         CollectorStatus::IdleInMenu => (
-            tr(lang, "游戏已连接 • 菜单待机", "Connected • In Menu"),
+            tr(lang, "已连接", "Connected"),
             palette::GREEN,
         ),
         CollectorStatus::InChallenge { .. } => {
-            (tr(lang, "对局采集中", "In Challenge"), palette::accent())
+            (tr(lang, "采集中", "Live"), palette::accent())
         }
         CollectorStatus::Exporting => (
-            tr(lang, "正在导出遥测报告...", "Exporting report..."),
+            tr(lang, "导出中", "Saving"),
             palette::AMBER,
         ),
     };
 
-    egui::Frame::none()
+    let resp = egui::Frame::none()
         .fill(palette::BG_CARD)
         .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(8.0, 5.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("●").size(10.5).color(color));
-                ui.label(RichText::new(label).size(12.0).bold().color(color));
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                ui.painter().circle_filled(
+                    dot_rect.center(),
+                    4.5,
+                    palette::tint(color, 44),
+                );
+                ui.painter().circle_filled(dot_rect.center(), 2.8, color);
+                ui.label(
+                    RichText::new(label)
+                        .size(11.5)
+                        .bold()
+                        .color(if matches!(status, CollectorStatus::WaitingForGame) {
+                            palette::TEXT_SECONDARY
+                        } else {
+                            color
+                        }),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{mem_hz}Hz"))
+                            .size(10.5)
+                            .monospace()
+                            .color(palette::TEXT_MUTED),
+                    );
+                });
             });
-            ui.label(
-                RichText::new(format!("Mem: {} Hz   •   RawInput: {} Hz", mem_hz, raw_hz))
-                    .size(10.5)
-                    .color(palette::TEXT_MUTED),
-            );
-        });
+        })
+        .response;
+    resp.on_hover_text(format!("Mem: {} Hz • RawInput: {} Hz", mem_hz, raw_hz));
 }
 
 fn collector_diagnostic_text(
@@ -10318,7 +10367,7 @@ mod tests {
 
                     // 2) 右侧抽屉常驻/折叠必须与生产阈值一致。
                     // 用抽屉内独有的「全部最近（时间流）」分段芯片判定，避免与窄窗顶部「记录列表/Runs」按钮撞名。
-                    let nav_width = if nav_collapsed { 56.0 } else { 172.0 };
+                    let nav_width = if nav_collapsed { 56.0 } else { 164.0 };
                     let central = harness.screen.x - nav_width;
                     let docked = should_dock_right_drawer(central);
                     let drawer_marker = if lang == UiLang::Zh {
@@ -10334,9 +10383,9 @@ mod tests {
 
                     // 3) 折叠态隐藏文字标签、展开态显示，且图标位始终存在。
                     let nav_label = if lang == UiLang::Zh {
-                        "功能导航"
+                        "灵敏度教练"
                     } else {
-                        "NAVIGATION"
+                        "Sens Coach"
                     };
                     assert_eq!(
                         harness.text_present(nav_label),

@@ -1,59 +1,53 @@
 //! 一级导航栏 6 枚线性矢量图标（`src/gui/nav_icons.rs`）。
 //!
-//! 全部图标只用 `egui::Painter` 绘制，**不引入任何 SVG / 字体图标依赖**，
-//! 也不触碰 `Cargo.toml` / `Cargo.lock`。所有路径先在 `24×24` 逻辑 viewBox
-//! 坐标系中描述，再按目标矩形等比映射到屏幕：`stroke_width` 随缩放按比例计算。
+//! 全部图标只用 `egui::Painter` 按 `24×24` 定稿 SVG 原稿坐标 1:1 绘制，
+//! **不引入任何 SVG / 字体图标依赖**，也不触碰 `Cargo.toml` / `Cargo.lock`。
 //!
-//! egui 0.28 的 `PathStroke` 没有 `line_cap` / `line_join` 字段，
-//! 因此这里在每条折线的端点与拐点补画半径等于半线宽的实心圆，
-//! 从而得到「圆头圆角」的线性图标语义（见 [`IconBrush::line`]）。
-//!
-//! 图标清单与 v2 规格书 §1.2 一一对应：
-//! - [`NavIcon::History`]   `1B` 历史记录（回溯曲线）
-//! - [`NavIcon::Overview`]  `2C` 概览（训练日历）
-//! - [`NavIcon::Rating`]    `3I` 评分（分项领奖柱）
-//! - [`NavIcon::SensLab`]   `4B` 灵敏度教练（鼠标 DPI）
-//! - [`NavIcon::AiCoach`]   `5A` AI 教练（双星火花）
-//! - [`NavIcon::Settings`]  `6B` 设置（六边螺母）
+//! 图标清单与定稿 SVG 原稿一一对应（`stroke-width: 1.75`，圆头圆角）：
+//! - [`NavIcon::History`]   `1B` 历史记录（回溯弧 + 箭头 + 折线趋势）
+//! - [`NavIcon::Overview`]  `2C` 概览（圆角日历 + 顶线 + 2×2 明暗圆点）
+//! - [`NavIcon::Rating`]    `3I` 能力评分（3 根空心圆角柱 + 顶实心点）
+//! - [`NavIcon::SensLab`]   `4B` 灵敏度教练（胶囊鼠标 + 滚轮 + 0.35 透明分界线）
+//! - [`NavIcon::AiCoach`]   `5A` AI 教练（大空心四角星 + 右下实心小四角星）
+//! - [`NavIcon::Settings`]  `6B` 设置（尖顶六边螺母 + 中心圆）
 
 #![allow(float_literal_f32_fallback)]
 
-use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align, Align2, Color32, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 
-use crate::gui::theme::{palette, semibold_font, type_scale};
+use crate::gui::theme::{palette, semibold_font, RichTextExt};
 
 /// 逻辑 viewBox 边长：所有图标路径坐标都在 `[0, 24]²` 内描述。
 pub(crate) const NAV_ICON_VIEWBOX: f32 = 24.0;
-/// 图标逻辑绘制区边长（折叠态 / 展开态共用的 19×19 居中矩形）。
+/// 图标逻辑绘制区边长（与 HTML 原型一致的 `19×19` 居中矩形）。
 pub(crate) const NAV_ICON_SIZE: f32 = 19.0;
-/// 线宽（viewBox 单位），绘制时按 `scale` 换算为屏幕像素。
-const ICON_STROKE_VB: f32 = 1.9;
+/// 线宽（viewBox 单位，1:1 对齐定稿 SVG `stroke-width="1.75"`）。
+const ICON_STROKE_VB: f32 = 1.75;
+/// AI 教练角标蓝（对齐原型 `--blue: #58b8ff`）。
+const BADGE_BLUE: Color32 = Color32::from_rgb(88, 184, 255);
 
 /// 6 枚一级导航图标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NavIcon {
-    /// `1B` 历史记录：回溯曲线
+    /// `1B` 历史记录：回溯弧 + 上升折线
     History,
-    /// `2C` 概览：训练日历
+    /// `2C` 概览：圆角训练日历
     Overview,
-    /// `3I` 评分：分项领奖柱
+    /// `3I` 能力评分：分项领奖柱
     Rating,
     /// `4B` 灵敏度教练：鼠标 DPI
     SensLab,
     /// `5A` AI 教练：双星火花
     AiCoach,
-    /// `6B` 设置：六边螺母
+    /// `6B` 设置：尖顶六边螺母
     Settings,
 }
 
 // ============================================================================
-// viewBox → 屏幕的坐标换算（供绘制与单元测试共用）
+// viewBox → 屏幕坐标换算
 // ============================================================================
 
 /// 把 viewBox 坐标 `(x, y)` 映射到目标矩形 `rect` 内的屏幕位置。
-///
-/// viewBox 始终保持正方形并居中于 `rect`，因此折叠态与展开态使用同一套路径坐标
-/// 即可自适应不同尺寸的按钮槽位。
 #[inline]
 pub(crate) fn map_viewbox_point(rect: Rect, x: f32, y: f32) -> Pos2 {
     let scale = rect.width().min(rect.height()) / NAV_ICON_VIEWBOX;
@@ -62,6 +56,7 @@ pub(crate) fn map_viewbox_point(rect: Rect, x: f32, y: f32) -> Pos2 {
 }
 
 /// 目标矩形对应的屏幕线宽（viewBox 线宽按缩放比例换算）。
+#[cfg(test)]
 #[inline]
 pub(crate) fn icon_stroke_width(rect: Rect) -> f32 {
     ICON_STROKE_VB * rect.width().min(rect.height()) / NAV_ICON_VIEWBOX
@@ -78,50 +73,26 @@ fn arc_points(cx: f32, cy: f32, r: f32, from_deg: f32, to_deg: f32, steps: usize
         .collect()
 }
 
-/// 以 `(tip)` 为箭头尖、沿 `dir_deg` 方向生成箭头两翼。
-fn arrow_wings(tip: (f32, f32), dir_deg: f32, len: f32, half: f32) -> [(f32, f32); 2] {
-    let a = dir_deg.to_radians();
-    let (dx, dy) = (a.cos(), a.sin());
-    let (px, py) = (-dy, dx);
-    let base = (tip.0 - dx * len, tip.1 - dy * len);
-    [
-        (base.0 + px * half, base.1 + py * half),
-        (base.0 - px * half, base.1 - py * half),
-    ]
-}
-
-/// 四角星（火花）的闭合折线点：外顶点与内凹点交替。
-fn star_points(cx: f32, cy: f32, outer: f32, inner: f32) -> Vec<(f32, f32)> {
-    vec![
-        (cx, cy - outer),
-        (cx + inner, cy - inner),
-        (cx + outer, cy),
-        (cx + inner, cy + inner),
-        (cx, cy + outer),
-        (cx - inner, cy + inner),
-        (cx - outer, cy),
-        (cx - inner, cy - inner),
-        (cx, cy - outer),
-    ]
-}
-
 // ============================================================================
-// 绘制笔画：折线 + 圆头圆角
+// 绘制笔画：圆头圆角 + 透明度支持 + 实心星形
 // ============================================================================
 
 struct IconBrush<'a> {
     painter: &'a egui::Painter,
     rect: Rect,
-    stroke: Stroke,
+    scale: f32,
+    stroke_w: f32,
     color: Color32,
 }
 
 impl<'a> IconBrush<'a> {
     fn new(painter: &'a egui::Painter, rect: Rect, color: Color32) -> Self {
+        let scale = rect.width().min(rect.height()) / NAV_ICON_VIEWBOX;
         Self {
             painter,
             rect,
-            stroke: Stroke::new(icon_stroke_width(rect), color),
+            scale,
+            stroke_w: ICON_STROKE_VB * scale,
             color,
         }
     }
@@ -131,145 +102,182 @@ impl<'a> IconBrush<'a> {
         map_viewbox_point(self.rect, x, y)
     }
 
-    /// 绘制折线，并在**每个端点与拐点补同色实心圆**。
-    ///
-    /// egui 0.28 的线段默认是平头平角，补圆后即在视觉上获得圆头圆角语义；
-    /// 圆半径取半线宽，放大到任意尺寸都保持一致比例。
-    fn line(&self, points: &[(f32, f32)]) {
+    #[inline]
+    fn color_alpha(&self, alpha: f32) -> Color32 {
+        if alpha >= 0.999 {
+            self.color
+        } else {
+            let a = (self.color.a() as f32 * alpha.clamp(0.0, 1.0)).round() as u8;
+            palette::tint(self.color, a)
+        }
+    }
+
+    /// 绘制折线，并在每个端点与拐点补同色实心圆，实现 SVG `round` 线帽/拐角语义。
+    fn line_alpha(&self, points: &[(f32, f32)], alpha: f32) {
         if points.len() < 2 {
             return;
         }
+        let col = self.color_alpha(alpha);
+        let stroke = Stroke::new(self.stroke_w, col);
         let screen: Vec<Pos2> = points.iter().map(|&(x, y)| self.pt(x, y)).collect();
         if screen.len() == 2 {
-            self.painter.line_segment([screen[0], screen[1]], self.stroke);
+            self.painter.line_segment([screen[0], screen[1]], stroke);
         } else {
-            self.painter.add(egui::Shape::line(screen.clone(), self.stroke));
+            self.painter.add(egui::Shape::line(screen.clone(), stroke));
         }
-        let cap_r = self.stroke.width * 0.5;
+        let cap_r = self.stroke_w * 0.5;
         for p in &screen {
-            self.painter.circle_filled(*p, cap_r, self.color);
+            self.painter.circle_filled(*p, cap_r, col);
         }
+    }
+
+    #[inline]
+    fn line(&self, points: &[(f32, f32)]) {
+        self.line_alpha(points, 1.0);
+    }
+
+    /// 圆角矩形描边（对齐 `<rect x y width height rx/>`）。
+    fn stroke_round_rect(&self, x: f32, y: f32, w: f32, h: f32, rx: f32, alpha: f32) {
+        let col = self.color_alpha(alpha);
+        let r = Rect::from_min_max(self.pt(x, y), self.pt(x + w, y + h));
+        self.painter.rect_stroke(
+            r,
+            Rounding::same(rx * self.scale),
+            Stroke::new(self.stroke_w, col),
+        );
     }
 
     /// 描边圆（圆心与半径均为 viewBox 坐标）。
     fn circle(&self, cx: f32, cy: f32, r: f32) {
-        let scale = self.rect.width().min(self.rect.height()) / NAV_ICON_VIEWBOX;
-        self.painter
-            .circle_stroke(self.pt(cx, cy), r * scale, self.stroke);
+        self.painter.circle_stroke(
+            self.pt(cx, cy),
+            r * self.scale,
+            Stroke::new(self.stroke_w, self.color),
+        );
     }
 
-    /// 实心圆点（viewBox 坐标）。
-    fn dot(&self, cx: f32, cy: f32, r: f32) {
-        let scale = self.rect.width().min(self.rect.height()) / NAV_ICON_VIEWBOX;
-        self.painter.circle_filled(self.pt(cx, cy), r * scale, self.color);
+    /// 实心圆点（viewBox 坐标，支持透明度）。
+    fn dot_alpha(&self, cx: f32, cy: f32, r: f32, alpha: f32) {
+        self.painter
+            .circle_filled(self.pt(cx, cy), r * self.scale, self.color_alpha(alpha));
+    }
+
+    /// 实心四角星（拆分为中心凸四边形 + 4 个外凸三角形，避免凹多边形光栅化缺角）。
+    fn fill_four_star(&self, cx: f32, cy: f32, outer: f32, inner: f32) {
+        let top = self.pt(cx, cy - outer);
+        let right = self.pt(cx + outer, cy);
+        let bottom = self.pt(cx, cy + outer);
+        let left = self.pt(cx - outer, cy);
+
+        let tr = self.pt(cx + inner, cy - inner);
+        let br = self.pt(cx + inner, cy + inner);
+        let bl = self.pt(cx - inner, cy + inner);
+        let tl = self.pt(cx - inner, cy - inner);
+
+        for poly in [
+            vec![tl, tr, br, bl],
+            vec![tl, top, tr],
+            vec![tr, right, br],
+            vec![br, bottom, bl],
+            vec![bl, left, tl],
+        ] {
+            self.painter
+                .add(egui::Shape::convex_polygon(poly, self.color, Stroke::NONE));
+        }
     }
 }
 
 // ============================================================================
-// 6 枚图标路径（24×24 viewBox）
+// 6 枚图标路径（1:1 对齐定稿 SVG 原稿）
 // ============================================================================
 
 fn draw_icon(brush: &IconBrush<'_>, icon: NavIcon) {
     match icon {
-        // 1B 历史记录：带箭头的回溯弧线
+        // 01_history_1B.svg:
+        // <path d="M4.5 9.5A8 8 0 1 1 6.3 17.5"/>
+        // <path d="M4.5 5.5V9.5H8.5"/>
+        // <path d="M8.5 13.5L11 11L13.5 13L16 9.5"/>
         NavIcon::History => {
-            let arc = arc_points(12.0, 12.0, 7.5, 300.0, 600.0, 18);
+            // 精确求解圆心 (12.102, 11.992), r = 8.0，使起止点精确落在 (4.5, 9.5) 与 (6.3, 17.5)
+            let arc = arc_points(12.102, 11.992, 8.0, 198.15, 496.49, 28);
             brush.line(&arc);
-            let tip = (8.25, 5.50);
-            let [w1, w2] = arrow_wings(tip, -30.0, 4.2, 2.4);
-            brush.line(&[w1, tip, w2]);
+            brush.line(&[(4.5, 5.5), (4.5, 9.5), (8.5, 9.5)]);
+            brush.line(&[(8.5, 13.5), (11.0, 11.0), (13.5, 13.0), (16.0, 9.5)]);
         }
-        // 2C 概览：带装订线与日期点的训练日历
+        // 02_overview_2C.svg:
+        // <rect x="4" y="5.5" width="16" height="14.5" rx="2.8"/>
+        // <path d="M8 3.5V6.5M16 3.5V6.5M4 10H20"/>
+        // 4 个 2x2 明暗圆点
         NavIcon::Overview => {
-            brush.line(&[
-                (6.0, 5.0),
-                (18.0, 5.0),
-                (20.0, 7.0),
-                (20.0, 18.0),
-                (18.0, 20.0),
-                (6.0, 20.0),
-                (4.0, 18.0),
-                (4.0, 7.0),
-                (6.0, 5.0),
-            ]);
-            brush.line(&[(8.0, 2.5), (8.0, 7.0)]);
-            brush.line(&[(16.0, 2.5), (16.0, 7.0)]);
-            for &(x, y) in &[(8.0, 12.0), (16.0, 12.0), (8.0, 16.0), (16.0, 16.0)] {
-                brush.dot(x, y, 0.9);
-            }
-            brush.dot(12.0, 12.0, 1.4);
-            brush.dot(12.0, 16.0, 1.4);
+            brush.stroke_round_rect(4.0, 5.5, 16.0, 14.5, 2.8, 1.0);
+            brush.line(&[(8.0, 3.5), (8.0, 6.5)]);
+            brush.line(&[(16.0, 3.5), (16.0, 6.5)]);
+            brush.line(&[(4.0, 10.0), (20.0, 10.0)]);
+            brush.dot_alpha(9.0, 14.0, 1.2, 1.0);
+            brush.dot_alpha(15.0, 14.0, 1.2, 0.5);
+            brush.dot_alpha(9.0, 17.2, 1.2, 0.5);
+            brush.dot_alpha(15.0, 17.2, 1.2, 1.0);
         }
-        // 3I 评分：分项领奖柱
+        // 03_rating_3I.svg:
+        // 3 根空心圆角矩形柱（左右 0.7 透明）+ 顶实心圆点
         NavIcon::Rating => {
-            brush.line(&[(4.0, 20.0), (20.0, 20.0)]);
-            brush.line(&[(7.0, 19.0), (7.0, 13.0)]);
-            brush.line(&[(12.0, 19.0), (12.0, 8.0)]);
-            brush.line(&[(17.0, 19.0), (17.0, 15.0)]);
-            brush.circle(12.0, 4.5, 1.3);
+            brush.stroke_round_rect(4.0, 12.5, 4.0, 7.0, 1.2, 0.7);
+            brush.stroke_round_rect(10.0, 6.5, 4.0, 13.0, 1.2, 1.0);
+            brush.stroke_round_rect(16.0, 10.0, 4.0, 9.5, 1.2, 0.7);
+            brush.dot_alpha(12.0, 3.8, 1.1, 1.0);
         }
-        // 4B 灵敏度教练：鼠标 DPI（鼠标轮廓 + 滚轮 + 靶心）
+        // 04_sens_4B.svg:
+        // 胶囊鼠标 + 滚轮 + 0.35 透明分界横线
         NavIcon::SensLab => {
-            brush.line(&[
-                (12.0, 3.0),
-                (15.0, 3.0),
-                (17.0, 5.5),
-                (17.0, 17.5),
-                (15.0, 21.0),
-                (9.0, 21.0),
-                (7.0, 17.5),
-                (7.0, 5.5),
-                (9.0, 3.0),
-                (12.0, 3.0),
-            ]);
-            brush.line(&[(12.0, 4.5), (12.0, 9.5)]);
-            brush.circle(12.0, 14.5, 2.3);
-            brush.dot(12.0, 14.5, 0.7);
+            brush.stroke_round_rect(6.5, 3.5, 11.0, 17.0, 5.5, 1.0);
+            brush.line(&[(12.0, 7.0), (12.0, 10.5)]);
+            brush.line_alpha(&[(6.8, 11.5), (17.2, 11.5)], 0.35);
         }
-        // 5A AI 教练：双星火花
+        // 05_coach_5A.svg:
+        // 大空心四角星 + 右下实心小四角星
         NavIcon::AiCoach => {
-            brush.line(&star_points(9.5, 9.0, 5.5, 1.5));
-            brush.line(&star_points(17.5, 16.5, 3.2, 0.9));
-            brush.dot(17.5, 6.5, 0.8);
+            brush.line(&[
+                (11.0, 3.8),
+                (12.7, 8.8),
+                (17.7, 10.5),
+                (12.7, 12.2),
+                (11.0, 17.2),
+                (9.3, 12.2),
+                (4.3, 10.5),
+                (9.3, 8.8),
+                (11.0, 3.8),
+            ]);
+            brush.fill_four_star(18.0, 17.5, 3.0, 0.8);
         }
-        // 6B 设置：六边螺母
+        // 06_settings_6B.svg:
+        // 尖顶竖放六边形 + 中心圆
         NavIcon::Settings => {
-            let mut hex: Vec<(f32, f32)> = (0..6)
-                .map(|i| {
-                    let a = (i as f32) * 60.0_f32.to_radians();
-                    (12.0 + 8.2 * a.cos(), 12.0 + 8.2 * a.sin())
-                })
-                .collect();
-            if let Some(first) = hex.first().copied() {
-                hex.push(first);
-            }
-            brush.line(&hex);
-            brush.circle(12.0, 12.0, 3.2);
+            brush.line(&[
+                (12.0, 3.4),
+                (19.4, 7.7),
+                (19.4, 16.3),
+                (12.0, 20.6),
+                (4.6, 16.3),
+                (4.6, 7.7),
+                (12.0, 3.4),
+            ]);
+            brush.circle(12.0, 12.0, 3.1);
         }
     }
 }
 
 /// 在目标矩形内绘制一枚图标。
-///
-/// `color` 由调用方按选中态解析（见 [`nav_icon_color`]），模块本身不读取全局状态。
 pub(crate) fn paint_nav_icon(painter: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
     let brush = IconBrush::new(painter, rect, color);
     draw_icon(&brush, icon);
 }
 
-/// 解析图标颜色：跟随选中态 / 未选中态与 `palette::accent()`。
-///
-/// - 选中且按钮底色为强调色（折叠态实心胶囊）：用深炭黑保证对比；
-/// - 选中但底色为半透明柔和强调色（展开态菜单行）：用强调色；
-/// - 未选中：用次级文本灰。
+/// 解析图标颜色：选中态与原型一致用纯白配实心主题色底，未选中用次级文本灰。
+#[cfg(test)]
 #[inline]
-pub(crate) fn nav_icon_color(selected: bool, on_accent_fill: bool) -> Color32 {
+pub(crate) fn nav_icon_color(selected: bool, _on_accent_fill: bool) -> Color32 {
     if selected {
-        if on_accent_fill {
-            palette::TEXT_DARK
-        } else {
-            palette::accent()
-        }
+        Color32::WHITE
     } else {
         palette::TEXT_SECONDARY
     }
@@ -290,56 +298,52 @@ pub(crate) fn badge_label(count: usize) -> Option<String> {
     }
 }
 
-/// 折叠态图标矩形：19×19 逻辑区居中于按钮；有角标时下移，给右上角胶囊留出空间。
+/// 折叠态图标矩形：19×19 逻辑区居中于按钮。
 pub(crate) fn collapsed_icon_rect(button: Rect, has_badge: bool) -> Rect {
     let mut center = button.center();
     if has_badge {
-        center.y += 5.0;
+        center.y += 4.5;
     }
     Rect::from_center_size(center, Vec2::splat(NAV_ICON_SIZE))
 }
 
-/// 折叠态右上角胶囊角标矩形。
-///
-/// 胶囊位于按钮右上角（允许略微上沿溢出），下沿不进入图标矩形，
-/// 因此 `1`~`999`（含 `999+`）任何位数都不会遮挡 5A 图标。
+/// 折叠态右上角胶囊角标矩形（蓝色底白字 + `BG_PANEL` 1.5px 描边，绝不遮挡 5A 图标）。
 pub(crate) fn collapsed_badge_rect(button: Rect, count: usize) -> Rect {
     let digits = badge_label(count)
         .map(|s| s.chars().count())
         .unwrap_or(1)
         .max(1);
-    let h = 14.0;
-    let w = 6.0 + digits as f32 * 6.5;
+    let h = 15.0;
+    let w = (6.0 + digits as f32 * 6.5).max(15.0);
     Rect::from_min_max(
         Pos2::new(button.max.x + 2.0 - w, button.min.y - 5.0),
         Pos2::new(button.max.x + 2.0, button.min.y - 5.0 + h),
     )
 }
 
-/// 绘制折叠态胶囊角标（蓝色底白字 + `BG_PANEL` 发丝描边）。
-fn paint_badge(ui: &egui::Ui, button: Rect, count: usize) {
+fn paint_collapsed_badge(ui: &egui::Ui, button: Rect, count: usize) {
     let Some(label) = badge_label(count) else {
         return;
     };
     let rect = collapsed_badge_rect(button, count);
     let rounding = Rounding::same(rect.height() * 0.5);
-    ui.painter().rect_filled(rect, rounding, palette::accent());
+    ui.painter().rect_filled(rect, rounding, BADGE_BLUE);
     ui.painter()
-        .rect_stroke(rect, rounding, Stroke::new(1.0, palette::BG_PANEL));
+        .rect_stroke(rect, rounding, Stroke::new(1.5, palette::BG_PANEL));
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         &label,
-        semibold_font(ui.ctx(), type_scale::FOOTNOTE - 1.0),
-        palette::TEXT_PRIMARY,
+        semibold_font(ui.ctx(), 9.5),
+        Color32::WHITE,
     );
 }
 
 // ============================================================================
-// 按钮组合：折叠态 / 展开态
+// 按钮组合：对齐 HTML 原型（未选透明 + 悬停 BG_CARD，选中实心 accent() + 纯白）
 // ============================================================================
 
-/// 折叠态图标按钮：实心胶囊底 + 19×19 居中图标 + 可选右上角角标。
+/// 折叠态图标按钮（`40×36`）。
 pub(crate) fn collapsed_nav_button(
     ui: &mut egui::Ui,
     icon: NavIcon,
@@ -347,25 +351,33 @@ pub(crate) fn collapsed_nav_button(
     hint: &str,
     badge: Option<usize>,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(40.0, 33.0), Sense::click());
-    let fill = if response.hovered() && !selected {
-        palette::BG_RAISED
-    } else if selected {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(40.0, 36.0), Sense::click());
+    let fill = if selected {
         palette::accent()
+    } else if response.hovered() {
+        palette::BG_CARD
     } else {
-        palette::BG_CARD_ALT
+        Color32::TRANSPARENT
     };
-    ui.painter()
-        .rect_filled(rect, Rounding::same(8.0), fill);
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
+    }
 
+    let icon_col = if selected {
+        Color32::WHITE
+    } else if response.hovered() {
+        palette::TEXT_PRIMARY
+    } else {
+        palette::TEXT_SECONDARY
+    };
     paint_nav_icon(
         ui.painter(),
         collapsed_icon_rect(rect, badge.is_some()),
         icon,
-        nav_icon_color(selected, true),
+        icon_col,
     );
     if let Some(count) = badge {
-        paint_badge(ui, rect, count);
+        paint_collapsed_badge(ui, rect, count);
     }
 
     if response.hovered() {
@@ -374,8 +386,7 @@ pub(crate) fn collapsed_nav_button(
     response.on_hover_text(hint)
 }
 
-/// 展开态图标按钮：在既有菜单行左侧放置 19×19 图标，沿用原菜单按钮的
-/// 选中动画、柔和强调色底、文字与角标样式（不复制其布局逻辑）。
+/// 展开态导航按钮（`height 36px`，左侧 19×19 图标 + 标签 + 右侧静态蓝色角标）。
 pub(crate) fn expanded_nav_button(
     ui: &mut egui::Ui,
     icon: NavIcon,
@@ -383,17 +394,74 @@ pub(crate) fn expanded_nav_button(
     selected: bool,
     badge: Option<&str>,
 ) -> egui::Response {
-    ui.horizontal(|ui| {
-        let (slot, _) = ui.allocate_exact_size(Vec2::splat(NAV_ICON_SIZE), Sense::hover());
-        paint_nav_icon(
-            ui.painter(),
-            slot,
-            icon,
-            nav_icon_color(selected, false),
-        );
-        crate::gui::app::render_nav_menu_button(ui, label, selected, palette::accent(), badge)
-    })
-    .inner
+    let w = ui.available_width().max(110.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
+    let fill = if selected {
+        palette::accent()
+    } else if response.hovered() {
+        palette::BG_CARD
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
+    }
+
+    let fg = if selected {
+        Color32::WHITE
+    } else if response.hovered() {
+        palette::TEXT_PRIMARY
+    } else {
+        palette::TEXT_SECONDARY
+    };
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.min.x + 19.5, rect.center().y),
+        Vec2::splat(NAV_ICON_SIZE),
+    );
+    paint_nav_icon(ui.painter(), icon_rect, icon, fg);
+
+    let mut content = ui.child_ui(
+        Rect::from_min_max(
+            Pos2::new(rect.min.x + 36.0, rect.min.y),
+            Pos2::new(rect.max.x - 8.0, rect.max.y),
+        ),
+        Layout::left_to_right(Align::Center),
+        None,
+    );
+    let mut text = RichText::new(label).size(12.5).color(fg);
+    if selected {
+        text = text.bold();
+    }
+    content.add(egui::Label::new(text).selectable(false));
+
+    if let Some(badge_txt) = badge {
+        content.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::Frame::none()
+                .fill(if selected {
+                    palette::tint(Color32::WHITE, 64)
+                } else {
+                    BADGE_BLUE
+                })
+                .rounding(Rounding::same(99.0))
+                .inner_margin(Margin::symmetric(6.0, 1.5))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(badge_txt)
+                                .size(10.0)
+                                .bold()
+                                .color(Color32::WHITE),
+                        )
+                        .selectable(false),
+                    );
+                });
+        });
+    }
+
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
 }
 
 #[cfg(test)]
@@ -479,7 +547,7 @@ mod tests {
 
     #[test]
     fn test_collapsed_badge_never_overlaps_icon() {
-        let button = Rect::from_min_size(Pos2::ZERO, Vec2::new(40.0, 33.0));
+        let button = Rect::from_min_size(Pos2::ZERO, Vec2::new(40.0, 36.0));
         for count in [1, 9, 12, 99, 123, 999, 1000, 9999] {
             let icon = collapsed_icon_rect(button, true);
             let badge = collapsed_badge_rect(button, count);
@@ -492,8 +560,8 @@ mod tests {
 
     #[test]
     fn test_nav_icon_color_follows_state() {
-        assert_eq!(nav_icon_color(true, false), palette::accent());
-        assert_eq!(nav_icon_color(true, true), palette::TEXT_DARK);
+        assert_eq!(nav_icon_color(true, false), Color32::WHITE);
+        assert_eq!(nav_icon_color(true, true), Color32::WHITE);
         assert_eq!(nav_icon_color(false, false), palette::TEXT_SECONDARY);
         assert_eq!(nav_icon_color(false, true), palette::TEXT_SECONDARY);
     }

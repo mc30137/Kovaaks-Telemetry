@@ -84,16 +84,19 @@ pub enum AccentPreset {
     FitnessIce,
     /// 混合高辨识度：克制钴蓝控件 + 高对比冷暖热力图（全主题现已统一高辨识度热力配色）
     HybridPro,
+    /// 石墨活力橙：深石墨卡片 + 活力橙主强调色与天蓝辅色
+    EmberOrange,
     /// 用户自定义：通过取色器自选主强调色与图表辅助色
     Custom,
 }
 
 impl AccentPreset {
     /// 全部预设（按设置页展示顺序）。
-    pub const ALL: [AccentPreset; 4] = [
+    pub const ALL: [AccentPreset; 5] = [
         AccentPreset::AppleBlue,
         AccentPreset::FitnessIce,
         AccentPreset::HybridPro,
+        AccentPreset::EmberOrange,
         AccentPreset::Custom,
     ];
 
@@ -103,6 +106,7 @@ impl AccentPreset {
             AccentPreset::AppleBlue => "apple_blue",
             AccentPreset::FitnessIce => "fitness_ice",
             AccentPreset::HybridPro => "hybrid_pro",
+            AccentPreset::EmberOrange => "ember_orange",
             AccentPreset::Custom => "custom",
         }
     }
@@ -129,6 +133,13 @@ impl AccentPreset {
                     "混合高辨识度"
                 } else {
                     "Hybrid Pro"
+                }
+            }
+            AccentPreset::EmberOrange => {
+                if zh {
+                    "原型活力橙"
+                } else {
+                    "Ember Orange"
                 }
             }
             AccentPreset::Custom => {
@@ -165,6 +176,13 @@ impl AccentPreset {
                     "Restrained cobalt controls with vivid thermal heatmap (unified across all themes)"
                 }
             }
+            AccentPreset::EmberOrange => {
+                if zh {
+                    "石墨深灰卡片 + 活力橙强调色（对齐原型视觉）"
+                } else {
+                    "Graphite dark surfaces with crisp ember orange accent"
+                }
+            }
             AccentPreset::Custom => {
                 if zh {
                     "用下方取色器自选主强调色与图表辅助色"
@@ -182,6 +200,8 @@ impl AccentPreset {
             AccentPreset::AppleBlue | AccentPreset::HybridPro => [10, 132, 255],
             // Ice Cyan
             AccentPreset::FitnessIce => [100, 210, 255],
+            // Ember Orange
+            AccentPreset::EmberOrange => [255, 122, 26],
             AccentPreset::Custom => [10, 132, 255],
         }
     }
@@ -194,6 +214,8 @@ impl AccentPreset {
             // Mint Green
             AccentPreset::FitnessIce => [48, 209, 88],
             AccentPreset::HybridPro => [94, 92, 230],
+            // Sky Blue
+            AccentPreset::EmberOrange => [88, 184, 255],
             AccentPreset::Custom => [94, 92, 230],
         }
     }
@@ -1590,6 +1612,7 @@ mod tests {
             ("\"apple_blue\"", AccentPreset::AppleBlue),
             ("\"fitness_ice\"", AccentPreset::FitnessIce),
             ("\"hybrid_pro\"", AccentPreset::HybridPro),
+            ("\"ember_orange\"", AccentPreset::EmberOrange),
             ("\"custom\"", AccentPreset::Custom),
         ] {
             let parsed: AccentPreset = serde_json::from_str(raw).expect("旧配置 key 应可反序列化");
