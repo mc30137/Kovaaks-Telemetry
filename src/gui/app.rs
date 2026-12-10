@@ -2839,8 +2839,10 @@ impl eframe::App for KovaaksCoachApp {
                         requested_session = Some(path);
                     }
                     CoachPageAction::SessionsDeleted => {
+                        let mut selected_deleted = false;
                         if let Some(ref sel) = self.selected_session_path {
                             if !sel.exists() {
+                                selected_deleted = true;
                                 self.selected_session_path = None;
                                 self.current_report = None;
                                 self.current_replay = None;
@@ -2856,7 +2858,7 @@ impl eframe::App for KovaaksCoachApp {
                         self.aggregated_view = None;
                         self.storage_panel.mark_dirty();
                         self.refresh_sessions();
-                        if self.selected_session_path.is_none() {
+                        if selected_deleted {
                             if let Some(first_path) = self.sessions.first().map(|s| s.path.clone()) {
                                 self.select_history_run(RunId::Telemetry(first_path));
                             } else {
@@ -4821,8 +4823,10 @@ impl KovaaksCoachApp {
                     .unwrap_or(false)
             });
 
+            let mut selected_deleted = false;
             if let Some(ref sel) = self.selected_session_path {
                 if !sel.exists() {
+                    selected_deleted = true;
                     self.selected_session_path = None;
                     self.current_report = None;
                     self.current_replay = None;
@@ -4845,7 +4849,7 @@ impl KovaaksCoachApp {
             self.aggregated_cache_key = None;
             self.aggregated_view = None;
             self.refresh_sessions();
-            if self.selected_session_path.is_none() {
+            if selected_deleted {
                 if let Some(first_path) = self.sessions.first().map(|s| s.path.clone()) {
                     self.select_history_run(RunId::Telemetry(first_path));
                 } else {

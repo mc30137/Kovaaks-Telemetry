@@ -1364,8 +1364,7 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
                 observed_last_wall_sec = observed_last_wall_sec.max(wall_sec);
             }
         }
-        let bucket_count = ((observed_last_wall_sec.floor().max(0.0) as usize) + 1)
-            .clamp(1, 3600);
+        let bucket_count = (observed_last_wall_sec.floor().clamp(0.0, 3599.0) as usize) + 1;
         let mut buckets: Vec<PerfSecondBucket> = (0..bucket_count)
             .map(|sec| PerfSecondBucket {
                 sec: sec as u32,
@@ -1377,7 +1376,7 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
             if !wall_sec.is_finite() {
                 continue;
             }
-            let idx = (wall_sec.floor().max(0.0) as usize).min(bucket_count - 1);
+            let idx = (wall_sec.floor().clamp(0.0, 3599.0) as usize).min(bucket_count - 1);
             let b = &mut buckets[idx];
             b.shots_fired = b.shots_fired.saturating_add(fired);
             b.shots_hit = b.shots_hit.saturating_add(hit);

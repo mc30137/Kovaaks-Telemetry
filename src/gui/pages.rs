@@ -2955,7 +2955,10 @@ pub(crate) fn render_rating_page(
                             if let Some(ref scen) = rating_state.selected_scenario {
                                 let cur_matches = selected_session_path
                                     .and_then(|sel| sessions.iter().find(|s| s.path == sel))
-                                    .is_some_and(|s| s.scenario_name.trim() == scen.trim());
+                                    .is_some_and(|s| {
+                                        is_rating_eligible_summary(s)
+                                            && s.scenario_name.trim() == scen.trim()
+                                    });
                                 if !cur_matches {
                                     if let Some(first_hit) = sessions
                                         .iter()

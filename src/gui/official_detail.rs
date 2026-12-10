@@ -369,9 +369,7 @@ fn render_degraded_tab_bar(
 /// 逐秒时间轴的真实跨度：优先使用实际事件最大墙钟秒数，绝不套用场景预算时长。
 fn perf_axis_span(decoded: &PerfDecodedRun) -> u32 {
     if decoded.observed_last_wall_sec.is_finite() && decoded.observed_last_wall_sec > 0.0 {
-        return (decoded.observed_last_wall_sec.floor() as u32)
-            .saturating_add(1)
-            .max(1);
+        return (decoded.observed_last_wall_sec.floor().clamp(0.0, 3599.0) as u32) + 1;
     }
     decoded
         .timeline
