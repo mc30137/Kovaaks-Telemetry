@@ -260,17 +260,6 @@ cargo test
 
 ---
 
-### 2.12 历史记录页双栏壳层与右侧抽屉契约（UI 重构 A3 / 包 B3b 起生效）
-
-- **职责边界（`src/gui/history_shell.rs`）**：壳层只读消费 `&[HistoryRunRow]` 与 `&DualPbSummary`，**禁止自行去重、读磁盘或计算第二套 PB**；所有选局 / 切项目 / 跳转统一以 `Option<HistoryShellAction>` 返回宿主原子提交（`SelectRun` / `JumpToLatestComplete` / `SwitchTab` / `ReturnToPerfCurve` / `ToggleBottomExpanded` / `SelectScenario`）。
-- **右侧抽屉必须保留的交互骨架**：顶部 3 列 KPI（`全历史 PB` + `完整 PB` 副标、`平均分数`、`平均命中率`）、`全部最近（时间流）` ↔ `仅看本项目` 分段条（复用 `render_segmented_pill_bar`）、`全部来源` / `● 仅完整` / `○ 仅官方` 胶囊、搜索框（含就地清除与「重置」），以及**当前选中局就地展开的手风琴详情**。点击行**只**发出 `HistoryShellAction::SelectRun(RunId)`，严禁在抽屉内直接加载报告或改选局状态。
-- **只读派生口径**：`summarize_drawer_rows` 剔除 `is_empty_run` 与非有限值后求均值，空集返回 `None`（**不得产生假零值**）；`drawer_run_metric_pairs` 对缺值指标直接省略（官方局无 TTK / 灵敏度时禁止补 0）；`drawer_capability_view` 严格转发 `RunCapabilities`，**严禁**按来源徽标猜测回放 / 3D 可用性。
-- **布局红线**：KPI 三列必须等宽（`col_w = (available − 2×gap) / 3`）+ 统一「标签 / 主值 / 副标」三层 + `horizontal_top`，否则三列主值不齐；指标行使用单个 `LayoutJob` 段落，且「标签 + 数值」之间必须是 **`U+00A0` 不换行空格**（`34.6cm` / `TTK 400ms` 不得被拆行，行尾不得留悬空分隔符）；列表单次最多渲染 `DRAWER_MAX_VISIBLE_ROWS = 250` 行并以页脚显式提示。
-- **窄窗折叠**：`should_dock_right_drawer(central_logical_width)` 以 `680 pt` 为界；抽屉在 `SidePanel::min_width = 276 pt` 下必须完整可读可点（`headless_narrow_drawer_stays_inside_min_panel_width` 断言内容 `max_x <= 901`），折叠态开关仍由顶部控制条 `窄窗记录列表` 承担。
-- **回归守卫（勿删）**：`summarize_drawer_rows_ignores_empty_runs_and_non_finite`、`filter_drawer_rows_honours_mode_source_and_search`、`drawer_run_metric_pairs_omit_missing_values`、`drawer_capability_view_forwards_run_capabilities_without_fabrication`、`drawer_filters_active_ignores_browse_mode`、`headless_narrow_drawer_stays_inside_min_panel_width`、`headless_drawer_row_click_reports_clicked`（整块卡片必须响应点击，内层标签不得吞掉 `SelectRun` 手势）。
-
----
-
 ## 第三部分：当前进度与待办事项
 
 当前开发分支状态、最新门禁基线、现场残留进程 / worktree、待清理产物与待人工实机验收清单已独立至根目录 **[NOW.md](NOW.md)**（仅在接续进度或换窗交接时按需读取）。
