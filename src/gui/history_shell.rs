@@ -246,12 +246,24 @@ pub(crate) fn render_history_top_controls(
                     RichText::new(scope_label)
                         .size(type_scale::CAPTION)
                         .color(if state.trend_include_official {
-                            palette::TEXT_PRIMARY
+                            palette::TEXT_SECONDARY
                         } else {
                             palette::accent()
                         }),
                 )
-                .fill(palette::BG_CARD_ALT)
+                .fill(if state.trend_include_official {
+                    palette::BG_CARD
+                } else {
+                    palette::accent_soft(22)
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if state.trend_include_official {
+                        palette::BORDER
+                    } else {
+                        palette::border_accent()
+                    },
+                ))
                 .rounding(Rounding::same(7.0)),
             )
             .clicked()
@@ -278,29 +290,45 @@ pub(crate) fn render_history_top_controls(
                     state.narrow_drawer_open = !state.narrow_drawer_open;
                 }
             }
-            for (metric, lbl) in [
-                (HistoryTrendMetric::Ttk, "TTK"),
-                (HistoryTrendMetric::Accuracy, tr(lang, "命中率", "Acc")),
-                (HistoryTrendMetric::Score, tr(lang, "分数", "Score")),
-            ] {
-                let active = state.trend_metric == metric;
-                let btn = egui::Button::new(RichText::new(lbl).size(type_scale::CAPTION).color(
-                    if active {
-                        palette::TEXT_DARK
-                    } else {
-                        palette::TEXT_SECONDARY
-                    },
-                ))
-                .fill(if active {
-                    palette::accent()
-                } else {
-                    palette::BG_CARD_ALT
-                })
-                .rounding(Rounding::same(7.0));
-                if ui.add(btn).clicked() {
-                    state.trend_metric = metric;
-                }
-            }
+            egui::Frame::none()
+                .fill(palette::BG_CARD_ALT)
+                .stroke(Stroke::new(1.0, palette::BORDER))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::symmetric(2.0, 1.0))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                    for (metric, lbl) in [
+                        (HistoryTrendMetric::Ttk, "TTK"),
+                        (HistoryTrendMetric::Accuracy, tr(lang, "命中率", "Acc")),
+                        (HistoryTrendMetric::Score, tr(lang, "分数", "Score")),
+                    ] {
+                        let active = state.trend_metric == metric;
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .size(type_scale::CAPTION)
+                                .bold()
+                                .color(if active {
+                                    palette::TEXT_PRIMARY
+                                } else {
+                                    palette::TEXT_MUTED
+                                }),
+                        )
+                        .fill(if active {
+                            palette::BG_RAISED
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(if active {
+                            Stroke::new(1.0, palette::BORDER_STRONG)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .rounding(Rounding::same(6.0));
+                        if ui.add(btn).clicked() {
+                            state.trend_metric = metric;
+                        }
+                    }
+                });
         });
     });
 
@@ -544,90 +572,119 @@ fn drawer_filter_chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Res
     resp
 }
 
-/// 抽屉顶部 3 列 KPI：全历史 PB（+ 完整 PB 副标）/ 平均分数 / 平均命中率。
+/// 抽屉顶部无边框 3 列摘要条：全历史 PB（+ 完整 PB 副标）/ 平均分数 / 平均命中率。
+///
+/// 采用极细 `1px` 竖向/底部发丝分隔线（替代嵌套外框），与原型 `.summary-strip` 对齐。
 fn render_drawer_kpi(
     ui: &mut egui::Ui,
     lang: UiLang,
     dual_pb: &DualPbSummary,
     kpi: &DrawerKpiSnapshot,
 ) {
-    show_inset(ui, |ui| {
-        let col_gap = 8.0;
-        let col_w = ((ui.available_width() - col_gap * 2.0) / 3.0).max(40.0);
-        let pb_main = dual_pb
-            .all_history_pb
-            .as_ref()
-            .map(|p| format!("{:.1}", p.score))
-            .unwrap_or_else(|| "—".to_string());
-        let pb_sub = dual_pb
-            .complete_pb
-            .as_ref()
-            .map(|p| format!("{} {:.1}", tr(lang, "完整", "Full"), p.score))
-            .unwrap_or_else(|| format!("{} —", tr(lang, "完整", "Full")));
-        // 三列统一「标签 / 主值 / 副标」三层，保证任意抽屉宽度下三列主值严格同高。
-        let cells: [(&str, String, Color32, String); 3] = [
-            (
-                tr(lang, "全历史 PB", "All-Time PB"),
-                pb_main,
-                palette::GOLD,
-                pb_sub,
-            ),
-            (
-                tr(lang, "平均分数", "Avg Score"),
-                kpi.avg_score
-                    .map(|v| format!("{:.1}", v))
-                    .unwrap_or_else(|| "—".to_string()),
-                palette::TEXT_PRIMARY,
-                format!("{} {}", tr(lang, "筛选", "Filtered"), kpi.total),
-            ),
-            (
-                tr(lang, "平均命中率", "Avg Acc"),
-                kpi.avg_accuracy
-                    .map(|v| format!("{:.1}%", v))
-                    .unwrap_or_else(|| "—".to_string()),
-                palette::GREEN,
-                format!("● {} · ○ {}", kpi.complete, kpi.official),
-            ),
-        ];
+    let col_gap = 8.0;
+    let pb_main = dual_pb
+        .all_history_pb
+        .as_ref()
+        .map(|p| format!("{:.1}", p.score))
+        .unwrap_or_else(|| "—".to_string());
+    let pb_sub = dual_pb
+        .complete_pb
+        .as_ref()
+        .map(|p| format!("{} {:.1}", tr(lang, "完整", "Full"), p.score))
+        .unwrap_or_else(|| format!("{} —", tr(lang, "完整", "Full")));
+    let cells: [(&str, String, Color32, String); 3] = [
+        (
+            tr(lang, "全历史 PB", "All-Time PB"),
+            pb_main,
+            palette::GOLD,
+            pb_sub,
+        ),
+        (
+            tr(lang, "平均分数", "Avg Score"),
+            kpi.avg_score
+                .map(|v| format!("{:.1}", v))
+                .unwrap_or_else(|| "—".to_string()),
+            palette::TEXT_PRIMARY,
+            format!("{} {}", tr(lang, "筛选", "Filtered"), kpi.total),
+        ),
+        (
+            tr(lang, "平均命中率", "Avg Acc"),
+            kpi.avg_accuracy
+                .map(|v| format!("{:.1}%", v))
+                .unwrap_or_else(|| "—".to_string()),
+            palette::GREEN,
+            format!("● {} · ○ {}", kpi.complete, kpi.official),
+        ),
+    ];
 
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(col_gap, 0.0);
-            for (label, value, color, sub) in cells {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(col_w, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(col_w);
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 1.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(label)
-                                    .size(type_scale::FOOTNOTE)
-                                    .color(palette::TEXT_SECONDARY),
-                            )
-                            .truncate(),
-                        );
-                        ui.add(
-                            egui::Label::new(RichText::new(value).size(15.0).bold().color(color))
+    let strip_resp = egui::Frame::none()
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(Margin::symmetric(2.0, 6.0))
+        .show(ui, |ui| {
+            // 在 Frame 内扣减内边距后再等分 3 列宽度，防止窄抽屉向右溢出
+            let col_w = ((ui.available_width() - col_gap * 2.0) / 3.0).max(36.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(col_gap, 0.0);
+                for (col_idx, (label, value, color, sub)) in cells.iter().enumerate() {
+                    let cell_resp = ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(col_w);
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 1.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(*label)
+                                        .size(10.0)
+                                        .color(palette::TEXT_MUTED),
+                                )
                                 .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(value.as_str()).size(16.0).bold().color(*color),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(sub.as_str())
+                                        .size(9.5)
+                                        .color(palette::TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                    if col_idx > 0 {
+                        let r = cell_resp.response.rect;
+                        let vx = r.left() - col_gap * 0.5;
+                        ui.painter().vline(
+                            vx,
+                            (r.top() + 5.0)..=(r.bottom() - 5.0),
+                            Stroke::new(1.0, palette::BORDER),
                         );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(sub).size(9.5).color(palette::TEXT_MUTED),
-                            )
-                            .truncate(),
-                        );
-                    },
-                );
-            }
-        });
-    });
+                    }
+                }
+            });
+        })
+        .response;
+    ui.painter().hline(
+        strip_resp.rect.x_range(),
+        strip_resp.rect.bottom(),
+        Stroke::new(1.0, palette::BORDER),
+    );
 }
 
-/// 选中局就地展开的手风琴详情：指标对 + 诚实能力说明。
+/// 选中局就地展开的手风琴详情：顶部分隔发丝 + 轻量指标对 + 诚实能力说明。
 fn render_drawer_run_details(ui: &mut egui::Ui, lang: UiLang, row: &HistoryRunRow) {
     ui.add_space(5.0);
-    show_inset(ui, |ui| {
+    egui::Frame::none()
+        .fill(palette::BG_CARD)
+        .stroke(Stroke::new(1.0, palette::BORDER))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(8.0, 6.0))
+        .show(ui, |ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         let pairs = drawer_run_metric_pairs(lang, row);
         if !pairs.is_empty() {
@@ -695,7 +752,7 @@ fn render_drawer_run_details(ui: &mut egui::Ui, lang: UiLang, row: &HistoryRunRo
     });
 }
 
-/// 单条对局卡片：来源标记 + 场景名（按抽屉宽度截断）+ 右对齐分数 + 来源/命中率/日期副行。
+/// 单条对局流条目：极细底部分隔发丝 + 选中左缘 3px 强调条（去重嵌套边框）。
 fn render_drawer_run_row(
     ui: &mut egui::Ui,
     lang: UiLang,
@@ -705,20 +762,13 @@ fn render_drawer_run_row(
     let zh = lang == UiLang::Zh;
     let frame = egui::Frame::none()
         .fill(if is_selected {
-            palette::accent_soft(26)
+            palette::accent_soft(18)
         } else {
-            palette::BG_CARD
+            Color32::TRANSPARENT
         })
-        .stroke(Stroke::new(
-            1.0,
-            if is_selected {
-                palette::accent()
-            } else {
-                palette::BORDER
-            },
-        ))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(9.0, 7.0));
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(if is_selected { 6.0 } else { 4.0 }))
+        .inner_margin(Margin::symmetric(10.0, 8.0));
 
     let resp = frame
         .show(ui, |ui| {
@@ -786,19 +836,27 @@ fn render_drawer_run_row(
     if resp.hovered() && !is_selected {
         ui.painter().rect_filled(
             resp.rect,
-            Rounding::same(8.0),
-            palette::tint(Color32::WHITE, 7),
+            Rounding::same(5.0),
+            palette::tint(Color32::WHITE, 8),
         );
     }
     if is_selected {
-        let bar_h = (resp.rect.height() - 16.0).max(10.0);
+        // 原型左缘 3px 竖直强调指示条
+        let bar_h = (resp.rect.height() - 8.0).max(12.0);
         ui.painter().rect_filled(
             Rect::from_min_size(
-                Pos2::new(resp.rect.min.x + 3.0, resp.rect.min.y + 8.0),
-                Vec2::new(2.0, bar_h),
+                Pos2::new(resp.rect.min.x + 1.0, resp.rect.min.y + 4.0),
+                Vec2::new(3.0, bar_h),
             ),
-            Rounding::same(1.0),
+            Rounding::same(1.5),
             palette::accent(),
+        );
+    } else {
+        // 极细 1px 列表底部分隔发丝
+        ui.painter().hline(
+            (resp.rect.left() + 8.0)..=(resp.rect.right() - 8.0),
+            resp.rect.bottom(),
+            Stroke::new(1.0, palette::tint(Color32::WHITE, 10)),
         );
     }
 
@@ -849,7 +907,7 @@ pub(crate) fn render_history_right_drawer(
     let filtered = filter_drawer_rows(rows, state);
     let kpi = summarize_drawer_rows(&filtered);
 
-    // —— 抽屉标题行：名称 + 当前可见局数 ——
+    // —— 抽屉标题行：名称 + 轻量化右对齐总数胶囊 ——
     ui.horizontal(|ui| {
         ui.add(egui::Label::new(
             RichText::new(tr(lang, "对局列表", "Runs"))
@@ -858,10 +916,22 @@ pub(crate) fn render_history_right_drawer(
                 .color(palette::TEXT_PRIMARY),
         ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            render_mini_pill(ui, &format!("{}", kpi.total), palette::accent());
+            egui::Frame::none()
+                .fill(palette::BG_CARD)
+                .stroke(Stroke::new(1.0, palette::BORDER))
+                .rounding(Rounding::same(99.0))
+                .inner_margin(Margin::symmetric(7.0, 2.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{}", kpi.total))
+                            .size(type_scale::FOOTNOTE)
+                            .monospace()
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                });
         });
     });
-    ui.add_space(7.0);
+    ui.add_space(6.0);
 
     if rows.is_empty() {
         show_inset(ui, |ui| {
@@ -1011,7 +1081,7 @@ pub(crate) fn render_history_right_drawer(
                 if resp.clicked() {
                     *action_out = Some(HistoryShellAction::SelectRun(row.id.clone()));
                 }
-                ui.add_space(5.0);
+                ui.add_space(1.0);
             }
 
             if filtered.len() > DRAWER_MAX_VISIBLE_ROWS {
