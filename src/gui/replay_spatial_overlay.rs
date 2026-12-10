@@ -115,7 +115,8 @@ pub(crate) struct SpatialShotPoint3D {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SpatialShotOverlayData {
     pub points: Vec<SpatialShotPoint3D>,
-    /// 实际进入 [`Self::points`] 的事件下标（已排序去重）。
+    /// 实际进入 [`Self::points`] 的事件下标（已排序去重，供测试校验）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub selected_event_indices: Vec<usize>,
     pub located_count: usize,
     pub total_events: usize,
@@ -123,13 +124,8 @@ pub(crate) struct SpatialShotOverlayData {
 }
 
 impl SpatialShotOverlayData {
-    /// 当前叠加模式下**真正会被绘制**的热点事件下标集合。
-    ///
-    /// - `Off`：空集；
-    /// - `MissesOnly`：仅空枪热点；
-    /// - `AllShots`：全部已定位热点。
-    ///
-    /// 近期事件标记只应抑制本集合中的事件，未进入热点预算的同类事件仍要正常显示。
+    /// 测试辅助：按叠加模式返回候选热点下标（未经过视口投影/裁剪）。
+    #[cfg(test)]
     pub(crate) fn painted_event_indices(&self, mode: SpatialOverlayMode) -> HashSet<usize> {
         let mut out = HashSet::new();
         if mode == SpatialOverlayMode::Off {
@@ -223,6 +219,11 @@ fn pair_event_cam_and_target(
         return None;
     }
 
+    // 精确落在有效采样帧上的事件直接采用该帧（无需插值，也不应被相邻稀疏断档误杀）
+    if (t - f0.t_ms).abs() <= 1.0 {
+        return Some((f0.cam_pos, p0, f0.pitch_deg, f0.yaw_deg));
+    }
+
     let span = f1.t_ms - f0.t_ms;
     if let Some(p1) = find_target(f1, e.target_uid) {
         if span > 0.001
@@ -284,10 +285,28 @@ fn uniform_sample_bucket(
 }
 
 /// 从解码后的回放帧与事件构建有界 3D 射击热点数据集。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_spatial_shot_overlay(
     frames: &[ResolvedFrame],
     catalog: &[ReplayTargetMeta],
     events: &[ReplayCombatEvent],
+    is_truncated_window: bool,
+) -> SpatialShotOverlayData {
+    build_spatial_shot_overlay_with_exclusions(
+        frames,
+        catalog,
+        events,
+        &[],
+        is_truncated_window,
+    )
+}
+
+/// 从解码后的回放帧与事件构建有界 3D 射击热点数据集（支持排除对齐前已越界的事件）。
+pub(crate) fn build_spatial_shot_overlay_with_exclusions(
+    frames: &[ResolvedFrame],
+    catalog: &[ReplayTargetMeta],
+    events: &[ReplayCombatEvent],
+    excluded_after_align: &[bool],
     is_truncated_window: bool,
 ) -> SpatialShotOverlayData {
     let total_events = events.len();
@@ -312,6 +331,9 @@ pub(crate) fn build_spatial_shot_overlay(
     let mut hits = Vec::new();
 
     for (event_index, e) in events.iter().enumerate() {
+        if excluded_after_align.get(event_index).copied().unwrap_or(false) {
+            continue;
+        }
         if e.target_uid == 0 || !valid_uids.contains(&e.target_uid) {
             continue;
         }
@@ -403,7 +425,8 @@ pub(crate) fn build_spatial_shot_overlay(
     }
 }
 
-/// 在 3D 视口内绘制全对局射击热点叠加层（位于 3D 房间之后、当前靶标之前）。
+/// 在 3D 视口内绘制全对局射击热点叠加层（位于 3D 房间之后、当前靶标之前），
+/// 返回**本栏本帧实际通过投影与视口裁剪并绘制**的事件下标集合（供近期标记精确去重）。
 pub(crate) fn paint_spatial_heatmap_3d(
     painter: &egui::Painter,
     rect: Rect,
@@ -411,12 +434,13 @@ pub(crate) fn paint_spatial_heatmap_3d(
     cam: FpvViewCamera,
     hfov_deg: f32,
     mode: SpatialOverlayMode,
-) {
+) -> HashSet<usize> {
+    let mut drawn = HashSet::new();
     if mode == SpatialOverlayMode::Off || data.points.is_empty() {
-        return;
+        return drawn;
     }
 
-    let draw_one = |pt: &SpatialShotPoint3D| {
+    let mut draw_one = |pt: &SpatialShotPoint3D| {
         let Some((p, depth, focal)) =
             project_world_to_screen(pt.world_pos, cam.pos, cam.pitch_deg, cam.yaw_deg, hfov_deg, rect)
         else {
@@ -457,6 +481,7 @@ pub(crate) fn paint_spatial_heatmap_3d(
                 );
             }
         }
+        drawn.insert(pt.event_index);
     };
 
     if mode == SpatialOverlayMode::AllShots {
@@ -470,6 +495,7 @@ pub(crate) fn paint_spatial_heatmap_3d(
     for pt in data.points.iter().filter(|p| p.event_kind == KIND_MISS) {
         draw_one(pt);
     }
+    drawn
 }
 
 #[cfg(test)]
@@ -837,5 +863,92 @@ mod tests {
         assert!(data
             .painted_event_indices(SpatialOverlayMode::Off)
             .is_empty());
+    }
+
+    #[test]
+    fn exact_frame_event_survives_adjacent_sparse_gap() {
+        let frames = vec![
+            mk_frame(0.0, [0.0, 0.0, 0.0], vec![(1, [500.0, 0.0, 0.0])]),
+            mk_frame(200.0, [0.0, 0.0, 0.0], vec![(1, [500.0, 0.0, 0.0])]),
+        ];
+        let events = vec![
+            ReplayCombatEvent {
+                t_offset_ms: 0,
+                event_kind: KIND_HIT,
+                target_uid: 1,
+                plane_du_mm: 0,
+                plane_dv_mm: 0,
+                pitch_centi_deg: 0,
+                yaw_centi_deg: 0,
+            },
+            ReplayCombatEvent {
+                t_offset_ms: 40,
+                event_kind: KIND_MISS,
+                target_uid: 1,
+                plane_du_mm: 0,
+                plane_dv_mm: 0,
+                pitch_centi_deg: 0,
+                yaw_centi_deg: 0,
+            },
+            ReplayCombatEvent {
+                t_offset_ms: 200,
+                event_kind: KIND_HIT,
+                target_uid: 1,
+                plane_du_mm: 0,
+                plane_dv_mm: 0,
+                pitch_centi_deg: 0,
+                yaw_centi_deg: 0,
+            },
+        ];
+        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        assert_eq!(data.located_count, 2);
+        assert_eq!(data.selected_event_indices, vec![0, 2]);
+    }
+
+    #[test]
+    fn behind_camera_hotspot_is_not_reported_as_drawn() {
+        let data = SpatialShotOverlayData {
+            points: vec![SpatialShotPoint3D {
+                world_pos: [-200.0, 0.0, 0.0], // 在相机背后（相机在原点朝 +X）
+                event_kind: KIND_MISS,
+                t_ms: 100.0,
+                event_index: 0,
+            }],
+            selected_event_indices: vec![0],
+            located_count: 1,
+            total_events: 1,
+            truncated_source: false,
+        };
+        let cam = FpvViewCamera {
+            pos: [0.0, 0.0, 0.0],
+            pitch_deg: 0.0,
+            yaw_deg: 0.0,
+            is_free_look: false,
+        };
+        let ctx = egui::Context::default();
+        let mut drawn_out = HashSet::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    drawn_out = paint_spatial_heatmap_3d(
+                        ui.painter(),
+                        rect,
+                        &data,
+                        cam,
+                        103.0,
+                        SpatialOverlayMode::MissesOnly,
+                    );
+                });
+            },
+        );
+        assert!(
+            drawn_out.is_empty(),
+            "相机背后未绘制的热点不得进入 drawn 集合，以免误抑制近期标记"
+        );
     }
 }

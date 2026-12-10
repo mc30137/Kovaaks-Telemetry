@@ -670,12 +670,13 @@ impl ReplaySequence {
         }
 
         let mut events = replay.events.clone();
-        align_events_to_frames(&frames, &mut events);
+        let out_of_range = align_events_to_frames(&frames, &mut events);
         let spatial_overlay =
-            crate::gui::replay_spatial_overlay::build_spatial_shot_overlay(
+            crate::gui::replay_spatial_overlay::build_spatial_shot_overlay_with_exclusions(
                 &frames,
                 &replay.target_catalog,
                 &events,
+                &out_of_range,
                 replay.is_truncated_window,
             );
 
@@ -1339,9 +1340,12 @@ fn angle_dist_deg(p0: f32, y0: f32, p1: f32, y1: f32) -> f32 {
 /// 导致击杀提示相对目标消失/重生帧提前（或滞后）。本函数在加载时自动：
 /// 1. 扫描相邻帧中的「目标消失」与「池化瞬移重生」时刻，将击杀事件精准吸附到真实死亡帧；
 /// 2. 由已匹配击杀估算全局线性漂移倍率，对命中/空枪事件做比例校正与视角角微调。
-fn align_events_to_frames(frames: &[ResolvedFrame], events: &mut Vec<ReplayCombatEvent>) {
+fn align_events_to_frames(
+    frames: &[ResolvedFrame],
+    events: &mut Vec<ReplayCombatEvent>,
+) -> Vec<bool> {
     if frames.len() < 4 || events.is_empty() {
-        return;
+        return vec![false; events.len()];
     }
 
     struct RespawnCandidate {
@@ -1433,16 +1437,20 @@ fn align_events_to_frames(frames: &[ResolvedFrame], events: &mut Vec<ReplayComba
         1.0
     };
 
-    let max_t = frames
-        .last()
-        .map(|f| f.t_ms.max(0.0).round() as u32)
-        .unwrap_or(0);
+    let first_t = frames.first().map(|f| f.t_ms).unwrap_or(0.0);
+    let last_t = frames.last().map(|f| f.t_ms).unwrap_or(0.0);
+    let max_t = last_t.max(0.0).round() as u32;
+    let mut out_of_range = vec![false; events.len()];
 
     for (idx, ev) in events.iter_mut().enumerate() {
         if let Some(ft) = matched_kill_times[idx] {
             ev.t_offset_ms = (ft.round() as u32).min(max_t);
         } else if (drift_scale - 1.0).abs() > 1e-6 {
-            let approx = (ev.t_offset_ms as f32 * drift_scale).clamp(0.0, max_t as f32);
+            let scaled = ev.t_offset_ms as f32 * drift_scale;
+            if scaled < first_t - 1.0 || scaled > last_t + 1.0 {
+                out_of_range[idx] = true;
+            }
+            let approx = scaled.clamp(0.0, max_t as f32);
             let mut refined = approx;
             let has_angle = ev.pitch_centi_deg != 0 || ev.yaw_centi_deg != 0;
             if has_angle {
@@ -1463,7 +1471,15 @@ fn align_events_to_frames(frames: &[ResolvedFrame], events: &mut Vec<ReplayComba
         }
     }
 
-    events.sort_by_key(|e| e.t_offset_ms);
+    let mut paired: Vec<(ReplayCombatEvent, bool)> =
+        events.drain(..).zip(out_of_range).collect();
+    paired.sort_by_key(|(e, _)| e.t_offset_ms);
+    let mut sorted_oor = Vec::with_capacity(paired.len());
+    for (e, oor) in paired {
+        events.push(e);
+        sorted_oor.push(oor);
+    }
+    sorted_oor
 }
 
 /// 从已解析帧序列构建连续解卷绕的 2D 轨迹点序列。
@@ -2069,6 +2085,79 @@ mod tests {
         );
         assert_eq!(seq.spatial_overlay.points.len(), 1);
         assert_eq!(seq.spatial_overlay.points[0].t_ms, 88.0);
+    }
+
+    #[test]
+    fn test_build_spatial_overlay_skips_out_of_range_event_even_when_drift_correction_clamps() {
+        // >= 4 帧且启用漂移校正（drift_scale ≈ 1.01）：9000ms 越界事件会被 clamp 到 6100ms，但热点仍须丢弃
+        let replay = SessionReplayData {
+            source_start_ms: None,
+            replay_version: REPLAY_SCHEMA_VERSION.to_string(),
+            scenario_name: "DriftClampBounds".to_string(),
+            session_start_utc_ms: 0,
+            duration_ms: 6100,
+            base_interval_ms: 20,
+            cam_origin_cm: [0, 0, 0],
+            cam_keys: vec![(0, [0, 0, 0])],
+            target_catalog: vec![catalog_entry(1, [500, 0, 0])],
+            frames: vec![
+                ReplayFrameTuple(0, 0, 0, 1, vec![1], vec![]),
+                ReplayFrameTuple(2000, 0, 0, 1, vec![], vec![]),
+                ReplayFrameTuple(20, 0, 0, 1, vec![], vec![(1, 1000, 0, 0)]),
+                ReplayFrameTuple(2000, 0, 0, 1, vec![], vec![(1, 1000, 0, 0)]),
+                ReplayFrameTuple(20, 0, 0, 1, vec![], vec![(1, 0, 1000, 0)]),
+                ReplayFrameTuple(2000, 0, 0, 1, vec![], vec![(1, 0, 1000, 0)]),
+                ReplayFrameTuple(20, 0, 0, 1, vec![], vec![(1, 0, 0, 1000)]),
+                ReplayFrameTuple(40, 0, 0, 1, vec![], vec![(1, 0, 0, 1000)]),
+            ],
+            events: vec![
+                ReplayCombatEvent {
+                    t_offset_ms: 2000,
+                    event_kind: 2,
+                    target_uid: 1,
+                    plane_du_mm: 0,
+                    plane_dv_mm: 0,
+                    pitch_centi_deg: 0,
+                    yaw_centi_deg: 0,
+                },
+                ReplayCombatEvent {
+                    t_offset_ms: 4000,
+                    event_kind: 2,
+                    target_uid: 1,
+                    plane_du_mm: 0,
+                    plane_dv_mm: 0,
+                    pitch_centi_deg: 0,
+                    yaw_centi_deg: 0,
+                },
+                ReplayCombatEvent {
+                    t_offset_ms: 6000,
+                    event_kind: 2,
+                    target_uid: 1,
+                    plane_du_mm: 0,
+                    plane_dv_mm: 0,
+                    pitch_centi_deg: 0,
+                    yaw_centi_deg: 0,
+                },
+                ReplayCombatEvent {
+                    t_offset_ms: 9000, // 远超末帧 6100ms
+                    event_kind: 0,
+                    target_uid: 1,
+                    plane_du_mm: 0,
+                    plane_dv_mm: 0,
+                    pitch_centi_deg: 0,
+                    yaw_centi_deg: 0,
+                },
+            ],
+            is_truncated_window: false,
+            map_boxes: vec![],
+        };
+        let seq = ReplaySequence::build(&replay);
+        assert_eq!(seq.events.len(), 4);
+        assert_eq!(seq.events[3].t_offset_ms, 6100, "漂移校正应已触发并钳位到末帧");
+        assert_eq!(
+            seq.spatial_overlay.located_count, 3,
+            "漂移校正前已越界的事件在钳位后仍不得进入空间热点"
+        );
     }
 
     #[test]

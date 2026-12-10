@@ -1981,7 +1981,8 @@ fn fpv_view_contains(
     right_view: Rect,
 ) -> bool {
     if dual_active {
-        left_view.contains(p) || right_view.contains(p)
+        fit_fpv_viewport_aspect(left_view).contains(p)
+            || fit_fpv_viewport_aspect(right_view).contains(p)
     } else {
         single_view.contains(p)
     }
@@ -2073,20 +2074,19 @@ fn paint_fpv_fitted(
 }
 
 /// 计算当前帧仍应绘制的近期事件标记下标：
-/// 仅剔除真正进入热点叠加层的事件，未入热点预算/未定位的同类事件继续显示。
+/// 仅剔除本栏本帧**实际绘制进视口**的热点事件；未入预算或被相机背向/裁剪剔除的热点仍保留近期标记。
 fn recent_event_marker_indices(
     seq: &ReplaySequence,
-    mode: SpatialOverlayMode,
+    drawn_hotspots: &std::collections::HashSet<usize>,
     t_now: f32,
     trail_ms: f32,
 ) -> Vec<usize> {
-    let painted_hotspots = seq.spatial_overlay.painted_event_indices(mode);
     let window_ms = trail_ms.max(180.0);
     seq.events
         .iter()
         .enumerate()
         .filter_map(|(event_idx, e)| {
-            if painted_hotspots.contains(&event_idx) {
+            if drawn_hotspots.contains(&event_idx) {
                 return None;
             }
             let t = e.t_offset_ms as f32;
@@ -2134,7 +2134,7 @@ fn paint_fpv(
     }
 
     // 2.5 全对局 3D 射击热点叠加（在房间之后、靶标之前绘制，保证靶体轮廓始终清晰）
-    paint_spatial_heatmap_3d(
+    let drawn_hotspots = paint_spatial_heatmap_3d(
         painter,
         rect,
         &seq.spatial_overlay,
@@ -2209,12 +2209,10 @@ fn paint_fpv(
             vis_cfg.trail_mode,
         );
 
-        // 7. 射击 / 击杀事件标记：只抑制真正进入热点绘制集合的事件，未入热点预算的同类事件仍显示
+        // 7. 射击 / 击杀事件标记：只抑制本栏本帧实际绘制出的热点事件
         {
             let t_now = frame.t_ms;
-            for event_idx in
-                recent_event_marker_indices(seq, vis_cfg.spatial_overlay_mode, t_now, trail_ms)
-            {
+            for event_idx in recent_event_marker_indices(seq, &drawn_hotspots, t_now, trail_ms) {
                 let e = &seq.events[event_idx];
                 let t = e.t_offset_ms as f32;
                 let dir = direction_from_pitch_yaw(
@@ -5405,11 +5403,44 @@ mod tests {
                 .filter(|(_, rect)| rect.center().x < screen.center().x)
                 .count();
             assert_eq!(left_count, 1, "左右两栏应各绘出一个环顾角标: {badges:?}");
+            for (text, rect) in &badges {
+                if rect.center().x < screen.center().x {
+                    assert!(
+                        rect.right() <= screen.center().x + 1.0,
+                        "左栏角标不得跨越分隔线: {text:?}, rect={rect:?}"
+                    );
+                } else {
+                    assert!(
+                        rect.left() >= screen.center().x - 1.0,
+                        "右栏角标不得跨越分隔线: {text:?}, rect={rect:?}"
+                    );
+                }
+            }
         }
     }
 
     #[test]
-    fn test_recent_markers_only_suppress_events_actually_in_hotspots() {
+    fn test_dual_pane_ultrawide_letterbox_excluded_from_fpv_hit_test() {
+        let single = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 400.0));
+        // 单栏宽 1200、高 400（宽高比 3.0 > 2.10），居中裁剪 16:9 有效视口约 [244..955]
+        let left_view = Rect::from_min_size(Pos2::new(0.0, 26.0), Vec2::new(1200.0, 400.0));
+        let right_view = Rect::from_min_size(Pos2::new(1206.0, 26.0), Vec2::new(1200.0, 400.0));
+        assert!(
+            !fpv_view_contains(Pos2::new(40.0, 200.0), true, single, left_view, right_view),
+            "左栏超宽留边区域不得触发 3D 拖拽"
+        );
+        assert!(
+            fpv_view_contains(Pos2::new(600.0, 200.0), true, single, left_view, right_view),
+            "左栏有效 16:9 视口内应允许 3D 拖拽"
+        );
+        assert!(
+            !fpv_view_contains(Pos2::new(1240.0, 200.0), true, single, left_view, right_view),
+            "右栏超宽留边区域不得触发 3D 拖拽"
+        );
+    }
+
+    #[test]
+    fn test_recent_markers_only_suppress_events_actually_drawn_in_viewport() {
         let frames: Vec<ReplayFrameTuple> = (0..=700)
             .map(|i| {
                 ReplayFrameTuple(
@@ -5458,22 +5489,67 @@ mod tests {
         assert_eq!(seq.events.len(), 700);
         assert_eq!(seq.spatial_overlay.points.len(), 600);
 
-        // 仅空枪热点模式：只抑制真正进入热点抽样的 600 条，剩余 100 条同类近期标记必须保留
-        let visible =
-            recent_event_marker_indices(&seq, SpatialOverlayMode::MissesOnly, 7000.0, 10_000.0);
+        // 1) 正向视口绘制后，仅抑制本帧实际绘出的 600 条，预算外 100 条保留
+        let ctx = egui::Context::default();
+        let mut drawn = std::collections::HashSet::new();
+        let cam_forward = FpvViewCamera {
+            pos: [0.0, 0.0, 0.0],
+            pitch_deg: 0.0,
+            yaw_deg: 0.0,
+            is_free_look: false,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    drawn = paint_spatial_heatmap_3d(
+                        ui.painter(),
+                        ui.max_rect(),
+                        &seq.spatial_overlay,
+                        cam_forward,
+                        103.0,
+                        SpatialOverlayMode::MissesOnly,
+                    );
+                });
+            },
+        );
+        assert_eq!(drawn.len(), 600);
+        let visible = recent_event_marker_indices(&seq, &drawn, 7000.0, 10_000.0);
         assert_eq!(visible.len(), 100);
-        assert!(visible
-            .iter()
-            .all(|i| !seq.spatial_overlay.selected_event_indices.contains(i)));
+        assert!(visible.iter().all(|i| !drawn.contains(i)));
 
-        // 全事件热点模式：同样只抑制已画热点的 600 条
-        let all_visible =
-            recent_event_marker_indices(&seq, SpatialOverlayMode::AllShots, 7000.0, 10_000.0);
-        assert_eq!(all_visible.len(), 100);
-
-        // 关闭热点叠加：不做任何类别一刀切，700 条近期标记全部保留
-        let off_visible =
-            recent_event_marker_indices(&seq, SpatialOverlayMode::Off, 7000.0, 10_000.0);
-        assert_eq!(off_visible.len(), 700);
+        // 2) 玩家前移到 x=600cm 后，x=500cm 的旧热点落到相机背后（paint_spatial_heatmap_3d 返回空集），
+        //    第 7 步近期标记必须全部保留，不得误吞。
+        let cam_past = FpvViewCamera {
+            pos: [600.0, 0.0, 0.0],
+            pitch_deg: 0.0,
+            yaw_deg: 0.0,
+            is_free_look: false,
+        };
+        let mut drawn_past = std::collections::HashSet::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    drawn_past = paint_spatial_heatmap_3d(
+                        ui.painter(),
+                        ui.max_rect(),
+                        &seq.spatial_overlay,
+                        cam_past,
+                        103.0,
+                        SpatialOverlayMode::MissesOnly,
+                    );
+                });
+            },
+        );
+        assert!(drawn_past.is_empty());
+        let visible_past = recent_event_marker_indices(&seq, &drawn_past, 7000.0, 10_000.0);
+        assert_eq!(visible_past.len(), 700);
     }
 }
