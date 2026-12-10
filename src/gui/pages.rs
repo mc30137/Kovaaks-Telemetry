@@ -3407,6 +3407,7 @@ pub(crate) fn render_rating_page(
                         render_rating_pair_card(
                             ui,
                             &hero_title,
+                            Some(hero.title.as_str()),
                             Some((ins.mode_label.as_str(), palette::accent())),
                             RATING_PAIR_BODY_HEIGHT,
                             |ui| {
@@ -3445,6 +3446,7 @@ pub(crate) fn render_rating_page(
                         render_rating_pair_card(
                             ui,
                             tr(lang, "六维能力雷达图 (6-Axis Radar)", "6-Axis Capability Radar"),
+                            None,
                             None,
                             RATING_PAIR_BODY_HEIGHT,
                             |ui| {
@@ -3861,6 +3863,7 @@ fn draw_hand_tension_card(ui: &mut egui::Ui, tension: &HandTensionInsight, lang:
 fn render_rating_pair_card(
     ui: &mut egui::Ui,
     title: &str,
+    title_hint: Option<&str>,
     badge: Option<(&str, Color32)>,
     min_body_height: f32,
     add_contents: impl FnOnce(&mut egui::Ui),
@@ -3868,12 +3871,15 @@ fn render_rating_pair_card(
     crate::gui::widgets::show_card(ui, |ui| {
         ui.set_min_height(min_body_height);
         ui.horizontal(|ui| {
-            ui.label(
+            let title_resp = ui.label(
                 RichText::new(title)
                     .size(type_scale::SECTION_TITLE)
                     .bold()
                     .color(palette::TEXT_PRIMARY),
             );
+            if let Some(full) = title_hint.filter(|full| *full != title) {
+                title_resp.on_hover_text(full);
+            }
             if let Some((text, col)) = badge {
                 if !text.is_empty() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4237,10 +4243,10 @@ mod tests {
         let out = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.columns(2, |cols| {
-                    render_rating_pair_card(&mut cols[0], "左卡", None, 246.0, |ui| {
+                    render_rating_pair_card(&mut cols[0], "左卡", None, None, 246.0, |ui| {
                         ui.label("短内容");
                     });
-                    render_rating_pair_card(&mut cols[1], "右卡", None, 246.0, |ui| {
+                    render_rating_pair_card(&mut cols[1], "右卡", None, None, 246.0, |ui| {
                         for _ in 0..8 {
                             ui.label("长内容");
                         }
