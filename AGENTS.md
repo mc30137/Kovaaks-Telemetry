@@ -177,6 +177,7 @@ cargo test
 - **契约注意（改 GUI 必读）**：`TabSharedContext` 出现在 `pub trait TelemetryTab` 的方法签名中，**类型本身必须保持 `pub`**，只能把字段降为 `pub(crate)`；整体降为 `pub(crate)` 会触发 E0446（private type in public interface）。
 - **构建提示**：需要覆盖更新 `target\release\kovaaks-telemetry.exe` 时，若 GUI 正在运行导致文件被占用，可直接执行 `Stop-Process -Name kovaaks-telemetry -Force -ErrorAction SilentlyContinue` 关闭程序后再构建；仅做临时门禁验证时也可使用 `CARGO_TARGET_DIR=target/gate-release`。
 - **回放页布局红线（v1.3.6）**：回放页严禁在 `ScrollArea` 内使用 `TopBottomPanel::show_inside`（须用普通垂直 Frame 顺序排版）；窗口高度 `< 920 px` 时自动折叠顶部对比栏与 KPI 横幅为单行摘要；画布宽高比 `> 2.10` 时经 `fit_fpv_viewport_aspect` 居中按 16:9 裁出 3D FPV 视口防压扁。
+- **历史页趋势图契约（B3a，`src/gui/history_trend.rs`）**：`history_shell::render_history_trend_strip` 只做接线，绘图与命中判定全部下沉到 `history_trend`（以 `#[path]` 子模块挂载，**不改 `mod.rs`**）。语义固定：实心 `●`=`Complete`、空心环 `○`=`OfficialPerf`/`OfficialCsv`、空心菱形（琥珀/紫）=缺帧/仅回填；金色虚线=`全历史 PB`、次级虚线=`完整 PB`，**只在分数轴**绘制，两值相同只画一条；缺值样本断线跳过、**严禁补零**；点击节点仅发 `SelectRun(RunId)`，**严禁**在趋势图内重新去重、读磁盘或计算第二套 PB。
 
 ### 2.5 概览页 Bento 布局与日期/日历契约
 

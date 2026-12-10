@@ -1,5 +1,13 @@
 # 当前开发状态与换窗交接单
 
+## UI 重构分支进度（`feat/ui-redesign-foundation`，2026-12-10）
+
+- **包 B3a 已完成（`feat/b3a-history-trend`，待合入）**：`src/gui/history_trend.rs`（新文件 1260 行，含 14 条单测）承接历史页多局趋势图，`history_shell.rs` 仅保留 `#[path]` 子模块挂载与 `render_history_trend_strip` 接线（**未改 `mod.rs` / `app.rs`**）。
+  - 视觉：整数 Y 轴刻度（1/2/2.5/5×10^k）、X 轴首末锚点贴边对齐、渐变面积 + Catmull-Rom 平滑折线、PB 参考线左侧带底片标签、悬停竖参考线与浮动信息卡。
+  - 语义：`●` 完整 / `○` 官方 / 菱形 缺帧·仅回填；金色=全历史 PB、次级=完整 PB（**仅分数轴**，同值只画一条）；缺值断线不补零；悬停卡显示时间/来源/分数/命中率/TTK/当前指标；点击节点只回传 `SelectRun(RunId)`。
+  - 门禁实测：`cargo test` **426 passed / 0 failed / 2 ignored**（新增 14 条全绿）；`cargo build --release` 双 bin 零警告；`clippy` 新文件 **0 告警**（`history_shell.rs` 仅 2 条既有告警，未新增）。
+  - worktree：`D:\Agent Workspace\Kovaaks-WT-ui-redesign-B3a`（合入后须 `git worktree remove --force` + `git worktree prune`）。
+
 ## 当前主线基线（2026-12-10，`main`，已发布 v1.3.9）
 
 - **发布状态**：`v1.3.9` 已推送 `origin/main` 并发布为 Latest Release：<https://github.com/mc30137/Kovaaks-Telemetry/releases/tag/v1.3.9>

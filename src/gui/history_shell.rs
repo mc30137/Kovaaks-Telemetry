@@ -7,11 +7,14 @@
 
 #![allow(float_literal_f32_fallback)]
 
+// 任务包 B3a：趋势画布拆分为独立子模块 `src/gui/history_trend.rs`。
+// 以 `#[path]` 子模块方式挂载，避免改动 `src/gui/mod.rs`（派工单文件白名单只含本文件与 `history_trend.rs`）。
+#[path = "history_trend.rs"]
+mod history_trend;
+
 use std::collections::BTreeMap;
 
-use eframe::egui::{
-    self, Align, Align2, FontId, Layout, Margin, Pos2, RichText, Rounding, Sense, Stroke, Vec2,
-};
+use eframe::egui::{self, Align, Layout, Margin, Pos2, RichText, Rounding, Sense, Stroke, Vec2};
 
 use crate::collector::perf_watcher::PerfDecodedRun;
 use crate::gui::data::normalize_scenario_key;
@@ -22,7 +25,7 @@ use crate::gui::official_history::{
 };
 use crate::gui::tabs::ActiveTabId;
 use crate::gui::theme::{palette, type_scale, RichTextExt};
-use crate::gui::widgets::{draw_dashed_line, render_mini_pill, show_card, show_inset, truncate_str};
+use crate::gui::widgets::{render_mini_pill, show_card, show_inset, truncate_str};
 
 /// 右侧控制抽屉的浏览模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -355,7 +358,11 @@ pub(crate) fn render_history_top_controls(
     }
 }
 
-/// 渲染左主画布上半区的多局趋势图：实心点 `●` = 完整采集，空心环 `○` = 官方历史。
+/// 渲染左主画布上半区的多局趋势图（任务包 B3a 精修版，绘图实现在 `history_trend` 子模块）。
+///
+/// 本函数只做接线：过滤口径、轴范围、PB 参考线、断线与命中判定全部下沉到
+/// [`history_trend::render_trend_strip`]，避免同一套图表逻辑出现两份实现。
+/// 语义：实心点 `●` = 完整采集、空心环 `○` = 官方历史、金色/次级虚线 = 全历史 PB 与完整 PB（仅分数轴）。
 pub(crate) fn render_history_trend_strip(
     ui: &mut egui::Ui,
     lang: UiLang,
@@ -365,195 +372,7 @@ pub(crate) fn render_history_trend_strip(
     state: &HistoryShellState,
     action_out: &mut Option<HistoryShellAction>,
 ) {
-    let mut series: Vec<&HistoryRunRow> = rows
-        .iter()
-        .filter(|r| r.scenario_key == scenario_key && !r.is_empty_run)
-        .filter(|r| state.trend_include_official || r.badge.is_complete())
-        .collect();
-    // 时间从左到右升序
-    series.sort_by_key(|r| r.epoch_ms);
-    if series.len() > 60 {
-        let start = series.len() - 60;
-        series = series.split_off(start);
-    }
-
-    show_card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(tr(lang, "同项目近期趋势", "Scenario Trend"))
-                    .size(type_scale::CAPTION)
-                    .bold()
-                    .color(palette::TEXT_PRIMARY),
-            );
-            ui.label(
-                RichText::new(tr(
-                    lang,
-                    "● 完整采集   ○ 官方历史（点击节点联动选中）",
-                    "● Complete   ○ Official (click node to inspect)",
-                ))
-                .size(type_scale::FOOTNOTE)
-                .color(palette::TEXT_MUTED),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let toggle_lbl = if state.bottom_expanded {
-                    tr(lang, "恢复双图视图", "Restore Split")
-                } else {
-                    tr(lang, "展开下半屏", "Expand Detail")
-                };
-                if ui.small_button(toggle_lbl).clicked() {
-                    *action_out = Some(HistoryShellAction::ToggleBottomExpanded);
-                }
-            });
-        });
-
-        if state.bottom_expanded {
-            return;
-        }
-
-        ui.add_space(6.0);
-        let desired_h = 148.0;
-        let (rect, resp) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width().max(200.0), desired_h),
-            Sense::click(),
-        );
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, Rounding::same(8.0), palette::BG_CANVAS);
-
-        let val_of = |r: &HistoryRunRow| -> Option<f32> {
-            match state.trend_metric {
-                HistoryTrendMetric::Score => r.score.is_finite().then_some(r.score),
-                HistoryTrendMetric::Accuracy => r.accuracy_pct.filter(|v| v.is_finite()),
-                HistoryTrendMetric::Ttk => r.avg_ttk_ms.filter(|v| v.is_finite() && *v > 0.0),
-            }
-        };
-
-        let pts_vals: Vec<(usize, f32)> = series
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| val_of(r).map(|v| (i, v)))
-            .collect();
-
-        if pts_vals.is_empty() {
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                tr(
-                    lang,
-                    "当前口径下暂无可绘制的趋势点",
-                    "No plottable trend points in current filter",
-                ),
-                FontId::proportional(12.0),
-                palette::TEXT_MUTED,
-            );
-            return;
-        }
-
-        let mut min_v = pts_vals.iter().map(|(_, v)| *v).fold(f32::INFINITY, f32::min);
-        let mut max_v = pts_vals
-            .iter()
-            .map(|(_, v)| *v)
-            .fold(f32::NEG_INFINITY, f32::max);
-        if state.trend_metric == HistoryTrendMetric::Score {
-            if let Some(ref pb) = dual_pb.all_history_pb {
-                max_v = max_v.max(pb.score);
-            }
-        }
-        if (max_v - min_v).abs() < 1e-3 {
-            min_v -= 1.0;
-            max_v += 1.0;
-        } else {
-            let pad = (max_v - min_v) * 0.12;
-            min_v -= pad;
-            max_v += pad;
-        }
-
-        let plot = rect.shrink2(Vec2::new(16.0, 14.0));
-        let n = series.len().max(1);
-        let map_pos = |idx: usize, val: f32| -> Pos2 {
-            let tx = if n <= 1 {
-                0.5
-            } else {
-                idx as f32 / (n - 1) as f32
-            };
-            let ty = ((val - min_v) / (max_v - min_v)).clamp(0.0, 1.0);
-            Pos2::new(
-                plot.left() + tx * plot.width(),
-                plot.bottom() - ty * plot.height(),
-            )
-        };
-
-        // 仅在分数轴绘制金色全历史 PB 参考线
-        if state.trend_metric == HistoryTrendMetric::Score {
-            if let Some(ref pb) = dual_pb.all_history_pb {
-                let y = map_pos(0, pb.score).y;
-                draw_dashed_line(
-                    &painter,
-                    Pos2::new(plot.left(), y),
-                    Pos2::new(plot.right(), y),
-                    Stroke::new(1.0, palette::GOLD),
-                    6.0,
-                    4.0,
-                );
-                painter.text(
-                    Pos2::new(plot.right() - 4.0, (y - 10.0).max(plot.top() + 2.0)),
-                    Align2::RIGHT_TOP,
-                    format!("PB {:.1}", pb.score),
-                    FontId::proportional(10.0),
-                    palette::GOLD,
-                );
-            }
-        }
-
-        // 连线（跳过缺值点，绝不编造 0）
-        let line_color = palette::ORANGE;
-        for w in pts_vals.windows(2) {
-            let p0 = map_pos(w[0].0, w[0].1);
-            let p1 = map_pos(w[1].0, w[1].1);
-            painter.line_segment([p0, p1], Stroke::new(1.8, line_color));
-        }
-
-        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-        let mut hovered_row: Option<(Pos2, &HistoryRunRow, f32)> = None;
-        for (idx, val) in pts_vals {
-            let row = series[idx];
-            let pos = map_pos(idx, val);
-            let is_selected = state.selected_run_id.as_ref() == Some(&row.id);
-            let radius = if is_selected { 5.2 } else { 3.6 };
-            if row.badge.is_complete() {
-                painter.circle_filled(pos, radius, palette::accent());
-            } else {
-                painter.circle_filled(pos, radius, palette::BG_CANVAS);
-                painter.circle_stroke(pos, radius, Stroke::new(1.6, palette::TEXT_SECONDARY));
-            }
-            if is_selected {
-                painter.circle_stroke(pos, radius + 2.5, Stroke::new(1.4, palette::TEXT_PRIMARY));
-            }
-            if let Some(hp) = pointer_pos {
-                if hp.distance(pos) <= 9.0 {
-                    hovered_row = Some((pos, row, val));
-                    if resp.clicked() {
-                        *action_out = Some(HistoryShellAction::SelectRun(row.id.clone()));
-                    }
-                }
-            }
-        }
-
-        if let Some((pos, row, val)) = hovered_row {
-            let tip = format!(
-                "{} · {} · {:.1}",
-                row.date_label,
-                row.badge.short_label(lang == UiLang::Zh),
-                val
-            );
-            painter.text(
-                Pos2::new(pos.x.clamp(plot.left() + 40.0, plot.right() - 40.0), plot.top()),
-                Align2::CENTER_TOP,
-                tip,
-                FontId::proportional(10.5),
-                palette::TEXT_PRIMARY,
-            );
-        }
-    });
+    history_trend::render_trend_strip(ui, lang, rows, scenario_key, dual_pb, state, action_out);
 }
 
 /// 渲染右侧单栏控制抽屉（3 KPI + 时间流/仅本项目 + 来源过滤 + 搜索 + 手风琴列表）。
