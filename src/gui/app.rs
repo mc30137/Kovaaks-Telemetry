@@ -2139,9 +2139,16 @@ impl KovaaksCoachApp {
                 let dual_replay_active = self.active_tab == ActiveTabId::Replay
                     && self.tab_replay.compare_sync_enabled
                     && can_compare_replay;
-                let compare_allowed = selected_row
-                    .as_ref()
-                    .is_none_or(|r| r.capabilities.compare.is_ok());
+                let compare_allowed = selected_row.as_ref().map_or_else(
+                    || {
+                        self.current_report.as_ref().is_some_and(|r| {
+                            !crate::gui::data::is_backfill_coordinate_system(
+                                &r.accuracy_heatmap.coordinate_system,
+                            )
+                        })
+                    },
+                    |r| r.capabilities.compare.is_ok(),
+                );
                 if !compare_allowed && self.compare_session_path.is_some() {
                     self.clear_compare_session();
                 }
@@ -4840,7 +4847,10 @@ impl KovaaksCoachApp {
             self.refresh_sessions();
             if self.selected_session_path.is_none() {
                 if let Some(first_path) = self.sessions.first().map(|s| s.path.clone()) {
-                    self.load_session(&first_path);
+                    self.select_history_run(RunId::Telemetry(first_path));
+                } else {
+                    self.history_shell.selected_run_id = None;
+                    self.history_shell.show_telemetry_perf_curve = false;
                 }
             }
         }

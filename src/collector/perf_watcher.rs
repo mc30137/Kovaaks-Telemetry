@@ -1358,7 +1358,6 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
 
     let mut observed_last_wall_sec = 0.0f64;
     let timeline = if collect_timeline && has_timed_events && !raw_timed_events.is_empty() {
-        let budget_cap = summary.duration_sec.ceil().clamp(1.0, 3600.0) as usize;
         for (raw_sec, ..) in &raw_timed_events {
             let wall_sec = f64::from(*raw_sec) / f64::from(effective_time_scale);
             if wall_sec.is_finite() && wall_sec >= 0.0 {
@@ -1366,7 +1365,7 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
             }
         }
         let bucket_count = ((observed_last_wall_sec.floor().max(0.0) as usize) + 1)
-            .clamp(1, budget_cap);
+            .clamp(1, 3600);
         let mut buckets: Vec<PerfSecondBucket> = (0..bucket_count)
             .map(|sec| PerfSecondBucket {
                 sec: sec as u32,

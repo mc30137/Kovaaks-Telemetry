@@ -2873,9 +2873,13 @@ fn render_verdict_banner(
                         }
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(tr(lang, "推荐甜点带宽", "Sweet Spot Band"))
-                                    .size(11.0)
-                                    .color(palette::TEXT_MUTED),
+                                RichText::new(if is_convex {
+                                    tr(lang, "推荐甜点带宽", "Sweet Spot Band")
+                                } else {
+                                    tr(lang, "参考试探区间", "Reference Band")
+                                })
+                                .size(11.0)
+                                .color(palette::TEXT_MUTED),
                             );
                             ui.label(
                                 RichText::new(format!("{:.1} ~ {:.1} cm", band.0, band.1))
@@ -2970,7 +2974,13 @@ fn render_verdict_banner(
                                     palette::AMBER
                                 },
                                 Some(
-                                    if in_band {
+                                    if !is_convex {
+                                        if in_band {
+                                            tr(lang, "已接近边界最佳", "Near observed best")
+                                        } else {
+                                            tr(lang, "向边界方向外扩测试", "Test toward observed boundary")
+                                        }
+                                    } else if in_band {
                                         tr(lang, "已在甜点带内", "Inside sweet-spot band")
                                     } else {
                                         tr(lang, "建议逐步靠拢", "Ease toward the valley")

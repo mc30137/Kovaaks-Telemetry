@@ -260,9 +260,13 @@ fn is_rating_eligible_summary(s: &SessionSummaryEntry) -> bool {
     !s.is_empty_run && !s.is_incomplete && !s.is_backfill && !s.is_synthetic
 }
 
-/// 判断单局完整报告是否满足评分准入口径。
+/// 判断单局完整报告是否满足评分准入口径（排除空局、缺帧、回填与合成局）。
 fn is_rating_eligible_report(rep: &AiCoachSessionReport) -> bool {
-    !rep.session_meta.integrity_check.incomplete_frames()
+    let ic = &rep.session_meta.integrity_check;
+    let is_empty = ic.official_shots_fired.max(ic.telemetry_shots_fired) == 0;
+    !is_empty
+        && !ic.incomplete_frame_data
+        && !ic.incomplete_frames()
         && !is_backfill_coordinate_system(&rep.accuracy_heatmap.coordinate_system)
         && !is_synthetic_scenario_hash(&rep.session_meta.scenario_hash)
 }
@@ -2955,7 +2959,7 @@ pub(crate) fn render_rating_page(
                                 if !cur_matches {
                                     if let Some(first_hit) = sessions
                                         .iter()
-                                        .find(|s| !s.is_empty_run && s.scenario_name.trim() == scen.trim())
+                                        .find(|s| is_rating_eligible_summary(s) && s.scenario_name.trim() == scen.trim())
                                     {
                                         actions.select_session_path = Some(first_hit.path.clone());
                                     }
