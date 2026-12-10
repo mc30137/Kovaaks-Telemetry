@@ -61,6 +61,8 @@ pub(crate) struct RatingUiState {
     pub custom_end: String,
     /// 按训练项目筛选（`None` = 全部项目）
     pub selected_scenario: Option<String>,
+    /// 手部紧张度全程 10 段走势展开状态（默认收起保持首屏简洁）
+    pub show_tension_segments: bool,
     /// 多局周期聚合用的单局评分缓存（避免重复读取 JSON 文件）
     insights_cache: HashMap<RatingCacheKey, Option<LocalSessionInsights>>,
 }
@@ -201,28 +203,24 @@ pub(crate) fn render_rating_page(
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(tr(lang, "能力评分 & 手部紧张度", "Ability Rating & Hand Tension"))
-                                .size(21.0)
+                                .size(20.0)
                                 .bold()
                                 .color(palette::TEXT_PRIMARY),
                         );
-                        ui.add_space(6.0);
-                        render_mini_pill(ui, tr(lang, "六维生物力学评估", "6-Axis Assessment"), palette::GREEN);
-                        render_mini_pill(
+                        crate::gui::glossary::help_marker(
                             ui,
-                            tr(lang, "仅应用内参考 · 不导出给 AI", "In-App Only · Not Exported to AI"),
-                            palette::TEAL,
+                            tr(
+                                lang,
+                                "应用内六维生物力学评估与手部张力监测：仅用于直观复盘，绝不写入导出给 AI 的 JSON 或客观裁判包。只有完整 3D 遥测局参与评估，缺帧、RawInput 回填、合成局及官方历史（.perf / Stats.csv）均自动跳过。",
+                                "In-app 6-axis biomechanical rating & hand-tension monitor: used strictly for local review and never exported to AI Coach JSON. Only complete 3D telemetry runs qualify; incomplete, RawInput-backfilled, synthetic and official (.perf / Stats.csv) runs are skipped.",
+                            ),
                         );
-                        // 评分口径标签：六维评分与张力聚合只收录完整采集局，避免把缺帧/回填局误当成低分依据
+                        ui.add_space(4.0);
                         render_mini_pill(
                             ui,
                             tr(lang, "仅完整采集局参与评估", "Complete Runs Only"),
-                            palette::chart_secondary(),
-                        )
-                        .on_hover_text(tr(
-                            lang,
-                            "评分口径：只有完整 3D 遥测局参与六维评分与手部张力聚合；缺帧、RawInput 回填与合成演示局直接跳过，官方历史（.perf / Stats.csv）不参与评分。",
-                            "Rating scope: only complete 3D telemetry runs feed the 6-axis scores and hand-tension aggregation. Incomplete, RawInput-backfilled and synthetic runs are skipped; official history (.perf / Stats.csv) never participates.",
-                        ));
+                            palette::TEXT_SECONDARY,
+                        );
                     });
                     ui.add_space(8.0);
 
@@ -854,8 +852,8 @@ pub(crate) fn render_rating_page(
                                     for (idx, dim) in chunk.iter().enumerate() {
                                         let col = score_accent(dim.score);
                                         egui::Frame::none()
-                                            .fill(palette::BG_CANVAS)
-                                            .stroke(Stroke::NONE)
+                                            .fill(palette::BG_CARD_ALT)
+                                            .stroke(Stroke::new(1.0, palette::BORDER))
                                             .rounding(Rounding::same(10.0))
                                             .inner_margin(Margin::symmetric(12.0, 10.0))
                                             .show(&mut cols[idx], |ui| {
@@ -878,7 +876,7 @@ pub(crate) fn render_rating_page(
                                                 ui.add_space(4.0);
                                                 let pw = ui.available_width().max(80.0);
                                                 let (pr, pp) = ui.allocate_painter(Vec2::new(pw, 6.0), Sense::hover());
-                                                pp.rect_filled(pr.rect, Rounding::same(3.0), palette::BG_CARD);
+                                                pp.rect_filled(pr.rect, Rounding::same(3.0), palette::BG_CANVAS);
                                                 let fw = (pr.rect.width() * (dim.score as f32 / 100.0)).max(4.0);
                                                 pp.rect_filled(
                                                     Rect::from_min_size(pr.rect.min, Vec2::new(fw, 6.0)),
@@ -906,8 +904,13 @@ pub(crate) fn render_rating_page(
                     );
                     ui.add_space(12.0);
 
-                    // 区块 3：手部紧张度 0–100 + 全程 10 段走势热力条
-                    draw_hand_tension_card(ui, &ins.tension, lang);
+                    // 区块 3：手部紧张度 0–100 + 可折叠全程 10 段走势热力条
+                    draw_hand_tension_card(
+                        ui,
+                        &ins.tension,
+                        lang,
+                        &mut rating_state.show_tension_segments,
+                    );
                     ui.add_space(12.0);
 
                     render_sensitivity_comfort_card(ui, ins, lang, &mut actions);
@@ -1061,175 +1064,223 @@ fn render_sensitivity_comfort_card(
     );
 }
 
-fn draw_hand_tension_card(ui: &mut egui::Ui, tension: &HandTensionInsight, lang: UiLang) {
+fn draw_hand_tension_card(
+    ui: &mut egui::Ui,
+    tension: &HandTensionInsight,
+    lang: UiLang,
+    show_segments: &mut bool,
+) {
     let level_col = tension_accent(tension.level);
-    render_section_card_with_badge(
-        ui,
-        tr(
-            lang,
-            "手部紧张度与过度绷紧监测 (Hand Tension 0–100)",
-            "Hand Tension & Over-Gripping Monitor (0–100)",
-        ),
-        tr(lang, "仅应用内分析", "In-App Only"),
-        palette::TEAL,
-        |ui| {
-            let draw_left = |ui: &mut egui::Ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("{}/100", tension.index))
-                            .size(30.0)
-                            .bold()
-                            .color(level_col),
-                    );
-                    ui.add_space(8.0);
-                    render_mini_pill(ui, tension.label, level_col);
-                });
-                ui.add_space(6.0);
-
-                let bar_w = ui.available_width().max(160.0);
-                let (bar_resp, painter) =
-                    ui.allocate_painter(Vec2::new(bar_w, 16.0), Sense::hover());
-                let r = bar_resp.rect;
-                let track = Rect::from_min_max(
-                    Pos2::new(r.min.x, r.center().y - 4.0),
-                    Pos2::new(r.max.x, r.center().y + 4.0),
-                );
-                painter.rect_filled(track, Rounding::same(4.0), palette::BG_CANVAS);
-                painter.rect_stroke(track, Rounding::same(4.0), Stroke::new(1.0, palette::BORDER));
-                let frac = (tension.index as f32 / 100.0).clamp(0.02, 1.0);
-                let fill_rect = Rect::from_min_max(
-                    track.min,
-                    Pos2::new(track.min.x + track.width() * frac, track.max.y),
-                );
-                painter.rect_filled(fill_rect, Rounding::same(4.0), level_col);
-                let marker_x = track.min.x + track.width() * frac;
-                painter.circle_filled(Pos2::new(marker_x, r.center().y), 6.0, palette::TEXT_PRIMARY);
-                painter.circle_stroke(
-                    Pos2::new(marker_x, r.center().y),
-                    6.0,
-                    Stroke::new(2.0, level_col),
-                );
-
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(&tension.verdict)
-                        .size(12.0)
-                        .color(palette::TEXT_SECONDARY),
-                );
-                ui.add_space(8.0);
-                for tip in &tension.relaxation_tips {
-                    egui::Frame::none()
-                        .fill(palette::BG_CANVAS)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(10.0, 6.0))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(tip)
-                                    .size(11.5)
-                                    .color(palette::TEXT_PRIMARY),
-                            );
-                        });
-                    ui.add_space(4.0);
-                }
-            };
-
-            let draw_right = |ui: &mut egui::Ui| {
-                for sig in &tension.signals {
-                    let sig_col = match sig.status {
-                        "good" => palette::GREEN,
-                        "warn" => palette::AMBER,
-                        _ => palette::RED,
-                    };
-                    ui.horizontal(|ui| {
-                        let help = crate::gui::glossary::tension_signal_help(sig.key);
-                        ui.label(
-                            RichText::new(sig.name)
-                                .size(11.5)
+    crate::gui::widgets::show_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "手部紧张度与过度绷紧监测 (Hand Tension 0–100)",
+                    "Hand Tension & Over-Gripping Monitor (0–100)",
+                ))
+                .size(type_scale::SECTION_TITLE)
+                .bold()
+                .color(palette::TEXT_PRIMARY),
+            );
+            render_mini_pill(ui, tr(lang, "仅应用内分析", "In-App Only"), palette::TEXT_SECONDARY);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let toggle_lbl = if *show_segments {
+                    tr(lang, "收起 10 段走势 ▲", "Hide 10-Seg ▲")
+                } else {
+                    tr(lang, "展开 10 段走势 ▼", "Show 10-Seg ▼")
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(toggle_lbl)
+                                .size(type_scale::CAPTION)
                                 .color(palette::TEXT_PRIMARY),
                         )
-                        .on_hover_text(help.unwrap_or(sig.detail.as_str()));
-                        if let Some(text) = help {
-                            crate::gui::glossary::help_marker(ui, text);
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            render_mini_pill(
-                                ui,
-                                &format!("{} · {}", sig.score, sig.value_text),
-                                sig_col,
-                            );
-                        });
-                    });
-                    let pw = ui.available_width().max(120.0);
-                    let (pr, pp) = ui.allocate_painter(Vec2::new(pw, 6.0), Sense::hover());
-                    pp.rect_filled(pr.rect, Rounding::same(3.0), palette::BG_CANVAS);
-                    let fw = (pr.rect.width() * (sig.score as f32 / 100.0)).max(4.0);
-                    pp.rect_filled(
-                        Rect::from_min_size(pr.rect.min, Vec2::new(fw, 6.0)),
-                        Rounding::same(3.0),
-                        sig_col,
-                    );
-                    ui.add_space(3.0);
+                        .fill(palette::BG_CARD_ALT)
+                        .stroke(Stroke::new(1.0, palette::BORDER))
+                        .rounding(Rounding::same(7.0)),
+                    )
+                    .clicked()
+                {
+                    *show_segments = !*show_segments;
                 }
+            });
+        });
+        ui.add_space(8.0);
 
-                ui.add_space(8.0);
+        let draw_left = |ui: &mut egui::Ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
                 ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "全程 10 段紧张走势 (S1 → S10)",
-                        "10-Segment Intra-Run Tension Trend (S1 → S10)",
-                    ))
-                    .size(11.5)
-                    .color(palette::TEXT_SECONDARY),
+                    RichText::new(format!("{}", tension.index))
+                        .size(28.0)
+                        .bold()
+                        .color(level_col),
                 );
-                let w = ui.available_width().max(140.0);
-                let (resp, painter) = ui.allocate_painter(Vec2::new(w, 68.0), Sense::hover());
-                let rect = resp.rect;
-                painter.rect_filled(rect, Rounding::same(8.0), palette::BG_CANVAS);
-                painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
+                ui.label(
+                    RichText::new("/100")
+                        .size(14.0)
+                        .color(palette::TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+                render_mini_pill(ui, tension.label, level_col);
+            });
+            ui.add_space(6.0);
 
-                let inner = rect.shrink2(Vec2::new(8.0, 8.0));
-                let col_w = inner.width() / 10.0;
-                for (idx, val) in tension.segment_tension.iter().enumerate() {
-                    let c = if *val <= 38 {
-                        palette::GREEN
-                    } else if *val <= 64 {
-                        palette::AMBER
-                    } else {
-                        palette::RED
-                    };
-                    let h = ((inner.height() - 14.0) * (*val as f32 / 100.0)).max(5.0);
-                    let x = inner.min.x + idx as f32 * col_w + col_w * 0.16;
-                    let bw = (col_w * 0.68).max(6.0);
-                    let y_bot = inner.max.y - 12.0;
-                    painter.rect_filled(
-                        Rect::from_min_max(Pos2::new(x, y_bot - h), Pos2::new(x + bw, y_bot)),
-                        Rounding::same(3.0),
-                        c,
-                    );
-                    painter.text(
-                        Pos2::new(x + bw * 0.5, inner.max.y - 1.0),
-                        Align2::CENTER_BOTTOM,
-                        format!("{}", idx + 1),
-                        FontId::proportional(9.5),
-                        palette::TEXT_MUTED,
-                    );
-                }
-            };
+            let bar_w = ui.available_width().max(160.0);
+            let (bar_resp, painter) =
+                ui.allocate_painter(Vec2::new(bar_w, 16.0), Sense::hover());
+            let r = bar_resp.rect;
+            let track = Rect::from_min_max(
+                Pos2::new(r.min.x, r.center().y - 4.0),
+                Pos2::new(r.max.x, r.center().y + 4.0),
+            );
+            painter.rect_filled(track, Rounding::same(4.0), palette::BG_CANVAS);
+            painter.rect_stroke(track, Rounding::same(4.0), Stroke::new(1.0, palette::BORDER));
+            let frac = (tension.index as f32 / 100.0).clamp(0.02, 1.0);
+            let fill_rect = Rect::from_min_max(
+                track.min,
+                Pos2::new(track.min.x + track.width() * frac, track.max.y),
+            );
+            painter.rect_filled(fill_rect, Rounding::same(4.0), level_col);
+            let marker_x = track.min.x + track.width() * frac;
+            painter.circle_filled(Pos2::new(marker_x, r.center().y), 6.0, palette::TEXT_PRIMARY);
+            painter.circle_stroke(
+                Pos2::new(marker_x, r.center().y),
+                6.0,
+                Stroke::new(2.0, level_col),
+            );
 
-            if ui.available_width() >= 760.0 {
-                ui.columns(2, |cols| {
-                    cols[0].vertical(draw_left);
-                    cols[1].vertical(draw_right);
-                });
-            } else {
-                draw_left(ui);
-                ui.add_space(10.0);
-                draw_right(ui);
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(&tension.verdict)
+                    .size(12.0)
+                    .color(palette::TEXT_SECONDARY),
+            );
+            ui.add_space(8.0);
+            for tip in &tension.relaxation_tips {
+                egui::Frame::none()
+                    .fill(palette::BG_CANVAS)
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(tip)
+                                .size(11.5)
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                    });
+                ui.add_space(4.0);
             }
-        },
-    );
+        };
+
+        let draw_right = |ui: &mut egui::Ui| {
+            for sig in &tension.signals {
+                let sig_col = match sig.status {
+                    "good" => palette::GREEN,
+                    "warn" => palette::AMBER,
+                    _ => palette::RED,
+                };
+                ui.horizontal(|ui| {
+                    let help = crate::gui::glossary::tension_signal_help(sig.key);
+                    ui.label(
+                        RichText::new(sig.name)
+                            .size(11.5)
+                            .color(palette::TEXT_PRIMARY),
+                    )
+                    .on_hover_text(help.unwrap_or(sig.detail.as_str()));
+                    if let Some(text) = help {
+                        crate::gui::glossary::help_marker(ui, text);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        render_mini_pill(
+                            ui,
+                            &format!("{} · {}", sig.score, sig.value_text),
+                            sig_col,
+                        );
+                    });
+                });
+                let pw = ui.available_width().max(120.0);
+                let (pr, pp) = ui.allocate_painter(Vec2::new(pw, 6.0), Sense::hover());
+                pp.rect_filled(pr.rect, Rounding::same(3.0), palette::BG_CANVAS);
+                let fw = (pr.rect.width() * (sig.score as f32 / 100.0)).max(4.0);
+                pp.rect_filled(
+                    Rect::from_min_size(pr.rect.min, Vec2::new(fw, 6.0)),
+                    Rounding::same(3.0),
+                    sig_col,
+                );
+                ui.add_space(3.0);
+            }
+        };
+
+        if ui.available_width() >= 760.0 {
+            ui.columns(2, |cols| {
+                cols[0].vertical(draw_left);
+                cols[1].vertical(draw_right);
+            });
+        } else {
+            draw_left(ui);
+            ui.add_space(10.0);
+            draw_right(ui);
+        }
+
+        if *show_segments {
+            ui.add_space(8.0);
+            let sep = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
+            ui.painter().hline(
+                sep.x_range(),
+                sep.center().y,
+                Stroke::new(1.0, palette::BORDER),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "全程 10 段紧张走势 (S1 → S10)",
+                    "10-Segment Intra-Run Tension Trend (S1 → S10)",
+                ))
+                .size(11.5)
+                .color(palette::TEXT_SECONDARY),
+            );
+            ui.add_space(4.0);
+            let w = ui.available_width().max(140.0);
+            let (resp, painter) = ui.allocate_painter(Vec2::new(w, 68.0), Sense::hover());
+            let rect = resp.rect;
+            painter.rect_filled(rect, Rounding::same(8.0), palette::BG_CANVAS);
+            painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
+
+            let inner = rect.shrink2(Vec2::new(8.0, 8.0));
+            let col_w = inner.width() / 10.0;
+            for (idx, val) in tension.segment_tension.iter().enumerate() {
+                let c = if *val <= 38 {
+                    palette::GREEN
+                } else if *val <= 64 {
+                    palette::AMBER
+                } else {
+                    palette::RED
+                };
+                let h = ((inner.height() - 14.0) * (*val as f32 / 100.0)).max(5.0);
+                let x = inner.min.x + idx as f32 * col_w + col_w * 0.16;
+                let bw = (col_w * 0.68).max(6.0);
+                let y_bot = inner.max.y - 12.0;
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(x, y_bot - h), Pos2::new(x + bw, y_bot)),
+                    Rounding::same(3.0),
+                    c,
+                );
+                painter.text(
+                    Pos2::new(x + bw * 0.5, inner.max.y - 1.0),
+                    Align2::CENTER_BOTTOM,
+                    format!("{}", idx + 1),
+                    FontId::proportional(9.5),
+                    palette::TEXT_MUTED,
+                );
+            }
+        }
+    });
 }
 
 fn draw_score_ring(ui: &mut egui::Ui, score: u8, grade: &str) {
@@ -1239,9 +1290,9 @@ fn draw_score_ring(ui: &mut egui::Ui, score: u8, grade: &str) {
     let radius = 42.0;
     let col = score_accent(score);
 
-    painter.circle_stroke(center, radius, Stroke::new(7.5, palette::BG_CANVAS));
+    painter.circle_stroke(center, radius, Stroke::new(7.5, palette::BG_CARD_ALT));
     let frac = (score as f32 / 100.0).clamp(0.03, 1.0);
-    let steps = 48usize;
+    let steps = 64usize;
     let max_step = ((steps as f32) * frac).round().max(1.0) as usize;
     let mut arc_pts = Vec::with_capacity(max_step + 1);
     for i in 0..=max_step {
@@ -1257,14 +1308,14 @@ fn draw_score_ring(ui: &mut egui::Ui, score: u8, grade: &str) {
         Pos2::new(center.x, center.y - 6.0),
         Align2::CENTER_CENTER,
         format!("{}", score),
-        FontId::proportional(26.0),
+        crate::gui::theme::semibold_font(ui.ctx(), 26.0),
         palette::TEXT_PRIMARY,
     );
     painter.text(
         Pos2::new(center.x, center.y + 16.0),
         Align2::CENTER_CENTER,
         grade,
-        FontId::proportional(13.0),
+        crate::gui::theme::semibold_font(ui.ctx(), 12.5),
         col,
     );
 }

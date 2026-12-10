@@ -3496,8 +3496,8 @@ impl KovaaksCoachApp {
                                                 .bold()
                                                 .color(palette::TEXT_PRIMARY),
                                             )
-                                            .fill(palette::BG_CARD_ALT)
-                                            .stroke(Stroke::NONE)
+                                            .fill(palette::BG_CARD)
+                                            .stroke(Stroke::new(1.0, palette::BORDER))
                                             .rounding(Rounding::same(8.0)),
                                         )
                                         .clicked()
@@ -3908,7 +3908,7 @@ impl KovaaksCoachApp {
                     painter.rect_filled(
                         rect,
                         rounding,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+                        palette::tint(Color32::WHITE, 12),
                     );
                 }
                 let sw_a = if p == AccentPreset::Custom {
@@ -3935,6 +3935,7 @@ impl KovaaksCoachApp {
                     Rounding::same(5.0),
                     Color32::from_rgb(sw_b[0], sw_b[1], sw_b[2]),
                 );
+                painter.rect_stroke(sw, Rounding::same(5.0), Stroke::new(1.0, palette::BORDER_STRONG));
                 painter.text(
                     Pos2::new(rect.min.x + 42.0, rect.min.y + 15.0),
                     Align2::LEFT_CENTER,
@@ -3953,6 +3954,25 @@ impl KovaaksCoachApp {
                     egui::FontId::proportional(type_scale::FOOTNOTE),
                     palette::TEXT_MUTED,
                 );
+                if active {
+                    let active_lbl = tr(lang, "已启用", "Active");
+                    let badge_rect = Rect::from_min_max(
+                        Pos2::new(rect.max.x - 62.0, rect.center().y - 10.0),
+                        Pos2::new(rect.max.x - 10.0, rect.center().y + 10.0),
+                    );
+                    painter.rect_filled(
+                        badge_rect,
+                        Rounding::same(99.0),
+                        palette::accent_soft(32),
+                    );
+                    painter.text(
+                        badge_rect.center(),
+                        Align2::CENTER_CENTER,
+                        active_lbl,
+                        crate::gui::theme::semibold_font(ui.ctx(), type_scale::FOOTNOTE),
+                        palette::accent(),
+                    );
+                }
                 if resp.clicked() && !active {
                     preset = p;
                     changed = true;

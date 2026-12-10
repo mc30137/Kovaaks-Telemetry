@@ -164,6 +164,18 @@ pub(crate) mod palette {
         accent_soft(115)
     }
 
+    /// 强调色实心按钮/胶囊上的高对比前景色（按亮度自动取深炭黑或纯白）。
+    #[inline]
+    pub fn on_accent_text() -> Color32 {
+        let c = accent();
+        let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+        if luma > 170.0 {
+            TEXT_DARK
+        } else {
+            Color32::WHITE
+        }
+    }
+
     /// 图表是否保留高对比冷暖渐变（全主题现已统一开启）。
     #[allow(dead_code)]
     #[inline]
@@ -429,4 +441,27 @@ fn install_fonts(ctx: &egui::Context) {
     );
 
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::palette;
+    use eframe::egui::Color32;
+
+    #[test]
+    fn test_on_accent_text_contrast_for_presets() {
+        // EmberOrange 与 AppleBlue 饱和度较高，前景应为纯白
+        palette::install([255, 122, 26], [88, 184, 255], true);
+        assert_eq!(palette::on_accent_text(), Color32::WHITE);
+
+        palette::install([10, 132, 255], [94, 92, 230], true);
+        assert_eq!(palette::on_accent_text(), Color32::WHITE);
+
+        // FitnessIce 偏浅高亮，前景应自动切为深炭黑
+        palette::install([100, 210, 255], [48, 209, 88], true);
+        assert_eq!(palette::on_accent_text(), palette::TEXT_DARK);
+
+        // 还原默认主题色以免影响同进程其他测试
+        palette::install([10, 132, 255], [94, 92, 230], true);
+    }
 }

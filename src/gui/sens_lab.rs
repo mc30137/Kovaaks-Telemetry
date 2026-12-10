@@ -1419,6 +1419,7 @@ pub fn export_objective_sensitivity_packet_to_disk(
 /// 灵敏度实验室页面状态（缓存历史 JSON 解析结果，避免 UI 每帧重读磁盘）
 pub struct SensLabState {
     show_raw_table: bool,
+    show_detailed_charts: bool,
     pub profile: TargetGameProfile,
     pub scale: SensScale,
     pub dpi_text: String,
@@ -1436,6 +1437,7 @@ impl Default for SensLabState {
     fn default() -> Self {
         Self {
             show_raw_table: false,
+            show_detailed_charts: true,
             profile: TargetGameProfile::HybridArena,
             scale: SensScale::Valorant,
             dpi_text: "800".to_string(),
@@ -1609,6 +1611,16 @@ pub(crate) fn render_sens_lab_page(
                                     ui,
                                     crate::gui::glossary::texts::SENS_GATING,
                                 );
+                                ui.add_space(4.0);
+                                crate::gui::widgets::render_mini_pill(
+                                    ui,
+                                    tr(
+                                        lang,
+                                        "仅客观数据导出给 AI · 零主观拟合污染",
+                                        "Objective AI Export Only · Zero Local Bias",
+                                    ),
+                                    palette::TEXT_SECONDARY,
+                                );
                             });
                             ui.label(
                                 RichText::new(tr(
@@ -1655,7 +1667,7 @@ pub(crate) fn render_sens_lab_page(
                                 ))
                                 .size(12.0)
                                 .bold()
-                                .color(palette::TEXT_DARK),
+                                .color(palette::on_accent_text()),
                             )
                             .fill(palette::accent())
                             .rounding(Rounding::same(8.0))
@@ -1701,8 +1713,8 @@ pub(crate) fn render_sens_lab_page(
                                 .size(12.0)
                                 .color(palette::TEXT_PRIMARY),
                             )
-                            .fill(palette::BG_CARD_ALT)
-                            .stroke(Stroke::NONE)
+                            .fill(palette::BG_CARD)
+                            .stroke(Stroke::new(1.0, palette::BORDER))
                             .rounding(Rounding::same(8.0))
                             .min_size(Vec2::new(0.0, 30.0));
                             if ui.add(copy_btn).on_hover_text(tr(
@@ -2014,8 +2026,19 @@ pub(crate) fn render_sens_lab_page(
                                     };
 
                                     let ladder_resp = egui::Frame::none()
-                                        .fill(palette::BG_CARD_ALT)
-                                        .stroke(Stroke::NONE)
+                                        .fill(if is_live_match {
+                                            palette::accent_soft(18)
+                                        } else {
+                                            palette::BG_CARD_ALT
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if is_live_match {
+                                                palette::border_accent()
+                                            } else {
+                                                palette::BORDER
+                                            },
+                                        ))
                                         .rounding(Rounding::same(10.0))
                                         .inner_margin(Margin::symmetric(10.0, 9.0))
                                         .show(col_ui, |ui| {
@@ -2133,8 +2156,45 @@ pub(crate) fn render_sens_lab_page(
 
                     ui.add_space(12.0);
 
-                    // ── 区块三：多维物理灵敏度曲线图（L(S) 拟合 + 过冲/欠冲交叉 + 震颤曲线）──
-                    render_sensitivity_charts(ui, lang, &buckets, &verdict, state.profile);
+                    // ── 区块三：多维物理灵敏度曲线图（可折叠开关）────────────────────────
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "详细生物力学拟合曲线",
+                                "Detailed Biomechanical Fit Curves",
+                            ))
+                            .size(13.5)
+                            .bold()
+                            .color(palette::TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let toggle_lbl = if state.show_detailed_charts {
+                                tr(lang, "收起详细曲线 ▲", "Hide Curves ▲")
+                            } else {
+                                tr(lang, "展开详细曲线 ▼", "Show Curves ▼")
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(toggle_lbl)
+                                            .size(11.0)
+                                            .color(palette::TEXT_PRIMARY),
+                                    )
+                                    .fill(palette::BG_CARD)
+                                    .stroke(Stroke::new(1.0, palette::BORDER))
+                                    .rounding(Rounding::same(7.0)),
+                                )
+                                .clicked()
+                            {
+                                state.show_detailed_charts = !state.show_detailed_charts;
+                            }
+                        });
+                    });
+                    if state.show_detailed_charts {
+                        ui.add_space(6.0);
+                        render_sensitivity_charts(ui, lang, &buckets, &verdict, state.profile);
+                    }
 
                     ui.add_space(12.0);
 
@@ -2442,7 +2502,7 @@ fn render_silent_diagnosis_card(
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 egui::Frame::none()
-                    .fill(accent.linear_multiply(0.16))
+                    .fill(palette::tint(accent, 36))
                     .stroke(Stroke::NONE)
                     .rounding(Rounding::same(6.0))
                     .inner_margin(Margin::symmetric(8.0, 3.0))
@@ -2519,13 +2579,21 @@ fn render_silent_diagnosis_card(
                             .bold()
                             .color(accent),
                         );
+                        let btn_luma = 0.299 * accent.r() as f32
+                            + 0.587 * accent.g() as f32
+                            + 0.114 * accent.b() as f32;
+                        let btn_fg = if btn_luma > 170.0 {
+                            palette::TEXT_DARK
+                        } else {
+                            Color32::WHITE
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
                                     RichText::new(tr(lang, "复制建议数值", "Copy Suggested"))
                                         .size(11.5)
                                         .bold()
-                                        .color(palette::TEXT_DARK),
+                                        .color(btn_fg),
                                 )
                                 .fill(accent)
                                 .rounding(Rounding::same(6.0)),
@@ -2591,6 +2659,7 @@ fn render_silent_diagnosis_card(
             );
         });
     paint_specular_top(ui, diag_resp.response.rect);
+    crate::gui::widgets::paint_left_accent_bar(ui, diag_resp.response.rect, accent);
 }
 
 /// Hero 卡头部：状态胶囊 + 一句话口径说明（结论前置，永远是用户看到的第一块信息）。
@@ -2682,7 +2751,7 @@ fn render_verdict_banner(
         } => {
             let card = egui::Frame::none()
                 .fill(palette::BG_CARD)
-                .stroke(Stroke::new(1.0, palette::AMBER.linear_multiply(0.7)))
+                .stroke(Stroke::new(1.0, palette::BORDER))
                 .rounding(Rounding::same(12.0))
                 .inner_margin(Margin::symmetric(14.0, 12.0))
                 .show(ui, |ui| {
@@ -2791,6 +2860,7 @@ fn render_verdict_banner(
                     });
                 });
             paint_specular_top(ui, card.response.rect);
+            crate::gui::widgets::paint_left_accent_bar(ui, card.response.rect, state_col);
         }
         SensFitVerdict::FittedSweetSpot {
             optimal_cm_per_360,
@@ -2811,7 +2881,7 @@ fn render_verdict_banner(
             let opt_sens = from_cm_per_360(scale, optimal_cm, dpi);
             let verdict_resp = egui::Frame::none()
                 .fill(palette::BG_CARD)
-                .stroke(Stroke::new(1.0, state_col.linear_multiply(0.7)))
+                .stroke(Stroke::new(1.0, palette::BORDER))
                 .rounding(Rounding::same(12.0))
                 .inner_margin(Margin::symmetric(14.0, 12.0))
                 .show(ui, |ui| {
@@ -3021,6 +3091,7 @@ fn render_verdict_banner(
                     }
                 });
             paint_specular_top(ui, verdict_resp.response.rect);
+            crate::gui::widgets::paint_left_accent_bar(ui, verdict_resp.response.rect, state_col);
         }
     }
 }
