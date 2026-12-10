@@ -17,7 +17,7 @@
 | BUG-PATTERN-05 | 退化数值分母为 0 静默出 0 | 零方差 / 单样本显示误导性 `0%` 而非 `N/A` | `tests/seed_mutation_stress_test.rs`（b/c 工况 + 不变量） |
 | BUG-PATTERN-06 | 解析失败静默跳过 | 脏 JSON 无声丢局，用户以为数据没了 | 压测机 JSON 往返断言（`serde_json::from_str` 必须成功） |
 | BUG-PATTERN-07 | 增量字段窄类型饱和 | `dt_ms: u16` 空洞后时间轴永久错位 | `tests/redteam_attack_test.rs::s4_*` |
-| BUG-PATTERN-08 | 定高布局只设 `min_height` | Bento 卡片被撑到 872px | `pages.rs::tests::test_overview_bento_cards_keep_fixed_heights` |
+| BUG-PATTERN-08 | 定高布局只设 `min_height` | Bento 卡片被撑到 872px | `pages::overview::tests::test_overview_bento_cards_keep_fixed_heights` |
 | BUG-PATTERN-09 | 颜色透明度走线性空间预乘 | 半透明底色在深色 UI 上偏实 | 视觉回归（人工）+ 配色对比度单测 |
 | BUG-PATTERN-10 | 覆盖源码保留旧 mtime | Cargo 判定产物较新 → **测试假绿** | 门禁第 2 步强制 `touch` 刷新 + 隔离 `CARGO_TARGET_DIR` |
 | BUG-PATTERN-11 | 序列化结构新增字段漏 `#[serde(default)]` | 读取历史存档直接崩 | 压测机「旧 JSON 缺字段」往返用例 |
