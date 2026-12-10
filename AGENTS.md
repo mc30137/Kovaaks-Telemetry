@@ -77,6 +77,8 @@ pwsh -File scripts/qa_gate.ps1                  # 一键门禁（fmt/py_compile/
 12. **PowerShell 5.1 脚本兼容**：本机默认终端为 PS 5.1（.NET 4.x），编写/修改 `.ps1` 禁写 pwsh 7+ 专属语法或属性（如 `&&`、`||`、`ProcessStartInfo.StandardInputEncoding`）；向子进程 stdin 传 UTF-8 中文须走 `BaseStream.Write(UTF-8 bytes)`。
 13. **大字体与窄窗 UI 双工况及文案自检**：修改 `src/gui/` 布局、字体缩放或回放视口时，须覆盖「默认缩放 + 最大字体缩放（1.35x）× 窗口化窄高视口（< 920px）」组合验证，防控件重叠或裁切；新增中文 UI 文案须核对自然度，禁出机翻词。
 14. **本地体验交付同步重编 exe**：面向用户实机验证的功能/修复，完工前须按 §1.5 结束占锁进程并重编 `target\release\kovaaks-telemetry.exe`，交付说明中明确注明「已重编本地 exe / 仅源码改动」。
+15. **状态单一收敛与测试不写全局态**：跨路径列表/目录/删除变动须经单一收敛入口同步关联状态（禁在各调用点零散补丁式清零）；单测**严禁**改写进程级 `static Atomic` 主题/全局状态（必须测纯函数防多线程竞态），禁留 `#[cfg(test)]` 专供的与生产分叉助手。
+16. **实心底对比色与单源常量/原语**：实心主题/语义色上的文字与图标**禁写死 `Color32::WHITE` 或复制亮度公式**，统一走 `palette::contrast_text_on` / `on_accent_text`；共用布局尺寸与 1px 发丝线走单源常量/助手（`nav_icons::NAV_WIDTH_*`、`widgets::{hairline_h, paint_panel_edge_hairline}`）；升级 UI 组件须同步更新 `screenshot_gallery.rs` 并删除旧死代码，测试模块须置于文件末尾防 `clippy::items_after_test_module`。
 
 ---
 

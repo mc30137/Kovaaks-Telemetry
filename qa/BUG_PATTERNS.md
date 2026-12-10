@@ -26,6 +26,9 @@
 | BUG-PATTERN-14 | 启发式回退缺少因果前置条件 | 零开火局产生 304 个伪击杀与伪 TTK（QA-BUG-004） | `assert_no_kills_without_fire`（已匹配 / 未匹配双路径） |
 | BUG-PATTERN-15 | 不可逆降级判据缺少保守性守卫 | 高频 burst + 停顿被误判为光束，逐发数据被销毁（QA-BUG-005） | 探针 + 守卫互为约束用例对 |
 | BUG-PATTERN-16 | 降级与成功共用同一返回值 + 外部文件「路径 / 编码 / 单位」假设未经真实数据校验 | `.sce` 几何在四种失败下都返回空 `Vec`，回放背景无声退化且整体错位（QA-BUG-001/002/003/006） | `ScenarioMapStatus` 四态诊断 + 真实语料 / 真实遥测交叉验证用例 |
+| BUG-PATTERN-17 | 多入口局部维护选中态导致唯一标题与正文错配 | 切换保存目录或删光对局后，唯一项目标题滞留旧项目而详情/报表已切走或清空 | `app.rs::reconcile_history_selection` + `test_dir_switch_and_delete_all_reconcile_history_scenario_title` |
+| BUG-PATTERN-18 | 实心主题色硬编码白字与单测改写全局原子配色引发竞态 | 活力橙/冰青底对比度不足，并行测试偶发互相覆盖全局主题色 | `theme.rs::palette::contrast_text_on` + `test_contrast_text_on_picks_higher_wcag_contrast_without_global_state` |
+| BUG-PATTERN-19 | 无像素限宽手绘文本裁切与测试/生产分叉导致无头回归假绿 | 窄窗下长项目名裁掉右侧三角、设置卡文字穿过徽章、测试断言仍绿 | `test_long_scenario_trigger_clamps_to_narrow_width_and_popup_empty_states` + 逐枚图标边界断言 + `rect.intersect(clip)` |
 
 ---
 
@@ -140,6 +143,27 @@
 - **根因**：① 用「空返回值」同时表达「成功但无内容」与「失败」，调用方无从区分；② 对外部文件的路径层级（内层数据根 vs `steamapps`）、编码（非 UTF-8 二进制头）、单位（头部 `MapScale`）全部按「自己写出去的格式」假设。
 - **为什么常规审查漏掉**：单测与合成语料只走 happy path；空 `Vec` 不 panic、不报错、退出码为 0，只有用**真实安装目录 + 真实遥测世界坐标**交叉验证才会暴露。
 - **防线**：解析类入口必须暴露可诊断的多态状态（`ScenarioMapStatus { Parsed, UnsupportedFormat, Empty, NotFound }`）；任何「坐标 / 单位 / 编码 / 路径层级」假设都要配一条真实语料回归用例：`sce_workshop_scenarios_must_be_reachable_by_production_lookup` / `sce_non_utf8_scenario_must_not_silently_lose_geometry` / `sce_all_map_data_files_must_not_silently_degrade` / `sce_fixtures_must_apply_map_scale`。
+
+## BUG-PATTERN-17 —— 多入口局部维护选中态导致唯一标题与正文错配
+
+- **症状**：目录 A 选中项目 X 后切到只含项目 Y 的目录 B，或删光全部遥测局后，历史页顶部唯一项目标题与趋势/PB 仍显示旧项目 X，而下方详情/报表已切到 Y 或空态。
+- **根因**：切目录、删对局、重载列表、点选对局各自只更新 `selected_run_id` / `active_scenario_key` / `current_report` 的子集，且 `apply_new_data_save_dir` 绕过 `select_history_run` 直接 `load_session`；移除局头重复项目名后，滞留的 `active_scenario_key` 直接成为唯一可见标题的错误来源。
+- **为什么常规审查漏掉**：单路径的「点选对局」与「初始化」逻辑均正常，只有跨「目录切换 / 全删回退」组合状态机才会暴露。
+- **防线**：所有改变 `history_rows` 的入口统一收口到 `rebuild_history_rows -> app.rs::reconcile_history_selection`，由回归测试 `test_dir_switch_and_delete_all_reconcile_history_scenario_title` 锁定目录切换与空目录清零行为。
+
+## BUG-PATTERN-18 —— 实心主题色硬编码白字与单测改写全局原子配色引发竞态
+
+- **症状**：导航选中态硬编码 `Color32::WHITE` 导致冰青/浅色自定义主题对比度极低，经验亮度阈值给活力橙分白字（对比度 2.61:1）；同时对比度单测调用 `palette::install` 改写全局原子色，导致并行 `cargo test` 偶发互相污染。
+- **根因**：前景色计算与生产绘制各写一套（`nav_icons.rs` 未接入 `on_accent_text`、`sens_lab.rs` 复制公式），且单测通过修改进程级全局状态验证纯颜色算法。
+- **为什么常规审查漏掉**：默认主题 `AppleBlue` 下白字肉眼尚可，且单线程跑单测时全局改写不会暴露竞态。
+- **防线**：统一使用纯函数 `theme.rs::palette::contrast_text_on(bg)` 与 `on_accent_text()`（按 WCAG 2.1 相对亮度选高对比前景），单测 `test_contrast_text_on_picks_higher_wcag_contrast_without_global_state` 直接传色测试，严禁触碰 `palette::install`。
+
+## BUG-PATTERN-19 —— 无像素限宽手绘文本裁切与测试/生产分叉导致无头回归假绿
+
+- **症状**：历史页长项目名按字符数截断后用 `layout_no_wrap` 仍宽过窄中央栏，将右侧下三角裁出视口；设置页预设卡说明在英文窄窗下穿过右侧「已启用」胶囊；同时 `nav_icons.rs` 测试专用函数与生产分叉、无头矩阵只用短名称 `"Pasu"` 测中心点而未校验可见性裁剪。
+- **根因**：手绘 `Painter` 文本绕过 egui 容器自动换行/裁剪；测试图元断言仅检查总数且 `screenshot_gallery.rs` 仍引用旧版导航死代码。
+- **为什么常规审查漏掉**：短名称测试、全帧总数断言和旧画廊全部通过，编译与单测均呈假绿。
+- **防线**：手绘标题/卡片必须按 `ui.available_width()` 做像素省略或 `with_clip_rect`；无头文本断言结合 `rect.intersect(clip).is_positive()`；移除测试专用分叉函数并由 `test_long_scenario_trigger_clamps_to_narrow_width_and_popup_empty_states` 与 `nav_icons::tests::test_all_six_icons_render_shapes` 逐项验证边界。
 
 ---
 

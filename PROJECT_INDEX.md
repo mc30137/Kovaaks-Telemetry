@@ -3,7 +3,7 @@
 > **Agent 首要路由守则（按需检索，禁止盲目通读）**：
 > 1. 本文件是新窗口定位入口。请根据当前任务类型，**按需选择**下方对应文件或章节读取，**严禁把所有文档或源码全读一遍**。
 > 2. 凡标注 `[⚠️大文件: 禁通读]` 的源码（>500 行），**必须先用 `grep` / 符号搜索定位函数或结构体行号，再按行号切片读取（每次 80–150 行）**。
-> 3. 本次改动模块的行数为 `v1.3.9` 工作树实测值（`Get-Content` 行数口径，2026-12-10 复核）；合入新任务包后若某文件膨胀 >200 行，顺手更新对应行。
+> 3. 本次改动模块的行数为 `v1.3.9` 工作树实测值（`Get-Content` 行数口径，2026-12-11 复核）；合入新任务包后若某文件膨胀 >200 行，顺手更新对应行。
 
 ---
 
@@ -49,19 +49,19 @@
 - `src/exporter/ai_coach_schema.rs` (2298 行) `[⚠️禁通读]`：`analyze_session` 总入口、`detect_beam_tracking_session`（双签名光束判定）、开局盲窗基线补偿、`infer_primary_geometry_from_frames`。
 
 ### Layer 5 —— `eframe`/`egui` 桌面客户端（`src/gui/`）
-- `src/gui/app.rs` (9216 行) `[🚨超大文件: 严禁通读]`：主窗口壳层、导航栏、History 侧栏、`render_session_comparison_bar`、`render_global_kpi_ribbon`（7 卡 KPI 含准心移速与对局对比差值）、`render_head_to_head_comparison_panel`、`render_settings_page`。检索词：`KovaaksCoachApp`、`render_global_kpi_ribbon`。
+- `src/gui/app.rs` (10766 行) `[🚨超大文件: 严禁通读]`：主窗口壳层、导航栏、`reconcile_history_selection`（选中/项目键单一收敛）、`render_session_comparison_bar`、`render_global_kpi_ribbon`（7 卡 KPI 含准心移速与对局对比差值）、`render_head_to_head_comparison_panel`、`render_settings_page`。检索词：`KovaaksCoachApp`、`reconcile_history_selection`、`render_global_kpi_ribbon`。
 - `src/gui/pages/`（共 3 模块，`mod.rs` 显式重导出旧 `gui::pages::*` 路径）：
   - `pages/mod.rs` (195 行)：`PageNavActions`、自然日与时长格式化基础工具及统一导出。
   - `pages/overview.rs` (2710 行) `[🚨严禁通读]`：`render_overview_page`（Bento 仪表盘、`bento_card` 定高契约、UTC 训练日历）。
-  - `pages/rating.rs` (1352 行) `[⚠️禁通读]`：`render_rating_page`（应用内六维评分、手部紧张度与 ±8% 灵敏度参考）。
-- `src/gui/sens_lab.rs` (3535 行) `[🚨严禁通读]`：SensLab 页面、`cluster_runs_into_buckets`、二次回归、`build_objective_ai_sensitivity_packet`。
-- `src/gui/coach_export.rs` (7517 行) `[🚨严禁通读]`：AI 教练双栏工作台、一键导出、`coach_state.json` 账本对账与徽章同步。
+  - `pages/rating.rs` (1553 行) `[⚠️禁通读]`：`render_rating_page`（应用内六维评分、手部紧张度与 ±8% 灵敏度参考）。
+- `src/gui/sens_lab.rs` (4025 行) `[🚨严禁通读]`：SensLab 页面、`cluster_runs_into_buckets`、二次回归、`build_objective_ai_sensitivity_packet`。
+- `src/gui/coach_export.rs` (7540 行) `[🚨严禁通读]`：AI 教练双栏工作台、一键导出、`coach_state.json` 账本对账与徽章同步。
 - `src/gui/data.rs` (3230 行) `[⚠️禁通读]`：会话加载缓存、`aggregate_same_scenario_reports`、`resolve_crosshair_angular_speed_deg_s`（三层准心移速解析）、`find_same_scenario_pb_entry`（同项目 PB 定位）、光束两层判定、旧存档自愈。
 - `src/gui/tabs/`（History 页 7 个 Tab，顺序：`热力图 & 空间` → `八方向雷达` → `反应 & 动力学` → `平滑 & 疲劳` → `逐发时序` → `历史进化` → `回放`）：
   - `heatmap.rs` (1965) `[⚠️禁通读]` + `src/gui/aimlabs_heatmap.rs` (1075) `[⚠️禁通读]`：经典五环热力图 + Aimlabs 珠光 3D 靶面（P98/P95 稳健归一化）。
   - `polar8way.rs` (1659) `[⚠️禁通读]`、`progression.rs` (834) `[⚠️禁通读]`、`timeline.rs` (702) `[⚠️禁通读]`、`reaction_fitts.rs` (730) `[⚠️禁通读]`、`mechanics.rs` (614) `[⚠️禁通读]`。
   - `src/gui/replay_panel.rs` (5028) `[🚨严禁通读]` + `replay_math.rs` (2203) `[⚠️禁通读]` + `replay_spatial_overlay.rs` (578)：Tab 7 3D 回放 / RefleK's 2D 轨迹（含全对局 3D 射击热点叠加、暂停态自由环顾、墙地天与目标配色同步/自定义、右下角靶面微距悬浮窗）与双局并排同步回放对比。
-- 其他 GUI 模块：`nav_icons.rs`（纯 `Painter` 6 枚线性导航图标）、`official_history.rs`（官方历史只读索引、tag20+弱容差去重与 `RunCapabilities`）、`history_shell.rs` + `history_trend.rs` + `official_detail.rs`（历史页双栏壳层、多局趋势图、右侧抽屉与官方局诚实降级）、`review_charts.rs` (1701 `[⚠️禁通读]`，含默认折叠的 5×3 视野分区)、`comparison_insights.rs` (1175 `[⚠️禁通读]`)、`local_insights.rs` (2118 `[⚠️禁通读]`)、`widgets.rs` (2157 `[⚠️禁通读]`)、`settings.rs` (1588 `[⚠️禁通读]`，`AppSettings` 与 `scaffold_ai_coach_workspace`)、`storage_panel.rs` (1281 `[⚠️禁通读]`)、`updater.rs` (1207 `[⚠️禁通读]`)、`onboarding.rs` (960 `[⚠️禁通读]`)、`html_report.rs` (576 `[⚠️禁通读]`)、`screenshot_gallery.rs` (513 `[⚠️禁通读]`)、`screenshot.rs` (441)、`theme.rs` (432)、`tray.rs` (427)、`glossary.rs` (166)、`i18n.rs` (16，`tr(lang, 中文, English)` 中文在前)。
+- 其他 GUI 模块：`nav_icons.rs` (628 行，纯 `Painter` 6 枚线性导航图标 + `NAV_WIDTH_EXPANDED`/`NAV_WIDTH_COLLAPSED` + `nav_toggle_button` + `badge_label`)、`official_history.rs`（官方历史只读索引、tag20+弱容差去重与 `RunCapabilities`）、`history_shell.rs` (1840 行 `[⚠️禁通读]`，`render_scenario_trigger`/`render_scenario_popup`/右栏抽屉) + `history_trend.rs` + `official_detail.rs` (1295 行 `[⚠️禁通读]`)、`review_charts.rs` (1701 `[⚠️禁通读]`，含默认折叠的 5×3 视野分区)、`comparison_insights.rs` (1175 `[⚠️禁通读]`)、`local_insights.rs` (2118 `[⚠️禁通读]`)、`widgets.rs` (2238 行 `[⚠️禁通读]`，含 `paint_left_accent_bar`/`hairline_h`/`paint_panel_edge_hairline`)、`settings.rs` (1677 行 `[⚠️禁通读]`，`AppSettings` 与 `scaffold_ai_coach_workspace`)、`storage_panel.rs` (1281 `[⚠️禁通读]`)、`updater.rs` (1207 `[⚠️禁通读]`)、`onboarding.rs` (960 `[⚠️禁通读]`)、`html_report.rs` (576 `[⚠️禁通读]`)、`screenshot_gallery.rs` (513 `[⚠️禁通读]`)、`screenshot.rs` (441)、`theme.rs` (510 行，含 `palette::contrast_text_on`/`on_accent_text`)、`tray.rs` (427)、`glossary.rs` (166)、`i18n.rs` (16，`tr(lang, 中文, English)` 中文在前)。
 
 ### 复盘诊断与视野网格入口
 
