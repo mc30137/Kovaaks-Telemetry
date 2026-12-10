@@ -1543,20 +1543,35 @@ mod tests {
 
         for (lang, width, font_scale) in [
             (UiLang::Zh, 320.0, 1.0_f32),
-            (UiLang::Zh, 320.0, 1.35_f32),
-            (UiLang::En, 320.0, 1.35_f32),
+            // 440px 物理宽在 1.35× 缩放下仅 326pt，低于展开态 5×3 网格的最小内容宽度；
+            // 用 500px 物理宽模拟真实窄栏（≈370pt）覆盖大字体溢出回归。
+            (UiLang::Zh, 500.0, 1.35_f32),
+            (UiLang::En, 500.0, 1.35_f32),
             (UiLang::En, 780.0, 1.0_f32),
         ] {
             let ctx = egui::Context::default();
             crate::gui::theme::configure_visuals_and_fonts(&ctx);
-            ctx.set_pixels_per_point(font_scale);
+            // 先以 1.0 建立上一帧视口，再切真实 zoom_factor，避免首帧按默认 10000pt 视口缩放
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1400.0))),
+                    ..Default::default()
+                },
+                |_ctx| {},
+            );
+            // 走真实字体放大逻辑（zoom_factor），逻辑视口按同一物理窗口缩放，保证多帧一致
+            let applied = crate::gui::settings::apply_ui_font_scale_for_test(&ctx, font_scale);
+            let points_size = Vec2::new(width, 1400.0) / applied;
             let mut toggle_center: Option<Pos2> = None;
             let mut min_r = None;
             let mut cursor_y = 0.0_f32;
             let collapsed_y: f32;
             let expanded_y: f32;
 
-            let render_once = |raw: egui::RawInput, is_fov_mode: bool, out_rect: &mut Option<Rect>, out_y: &mut f32| {
+            let render_once = |raw: egui::RawInput,
+                               is_fov_mode: bool,
+                               out_rect: &mut Option<Rect>,
+                               out_y: &mut f32| {
                 ctx.run(raw, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let viewport = ui.max_rect();
@@ -1607,7 +1622,7 @@ mod tests {
             // 1) 默认折叠：只见标题和一句话结论，不画 15 格
             let out1 = render_once(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1400.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points_size)),
                     ..Default::default()
                 },
                 false,
@@ -1641,7 +1656,7 @@ mod tests {
             // 2) 点击展开按钮（PointerButton::Primary Pressed + Released）
             let _ = render_once(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1400.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points_size)),
                     events: vec![
                         egui::Event::PointerMoved(click_pos),
                         egui::Event::PointerButton {
@@ -1665,7 +1680,7 @@ mod tests {
             );
             let out2 = render_once(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1400.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points_size)),
                     ..Default::default()
                 },
                 false,
@@ -1687,7 +1702,7 @@ mod tests {
             // 3) 独立 FovScreenZones 模式不渲染此折叠卡片（独立视图由上层直出）
             let out3 = render_once(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1400.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points_size)),
                     ..Default::default()
                 },
                 true,

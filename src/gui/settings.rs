@@ -256,6 +256,18 @@ pub fn effective_ui_font_scale(settings: &AppSettings) -> f32 {
     normalize_ui_font_scale(settings.ui_font_scale)
 }
 
+/// 测试辅助：按真实界面字体缩放逻辑（与 `KovaaksCoachApp::apply_ui_font_scale` 一致）
+/// 将倍率写入 egui `zoom_factor`，返回规范化后的倍率。
+///
+/// `zoom_factor` 会在下一次 `begin_frame` 同时缩放字体与逻辑视口，
+/// 比测试里直接改 `pixels_per_point` 更贴近真实窗口行为。
+#[cfg(test)]
+pub(crate) fn apply_ui_font_scale_for_test(ctx: &eframe::egui::Context, scale: f32) -> f32 {
+    let norm = normalize_ui_font_scale(scale);
+    ctx.set_zoom_factor(norm);
+    norm
+}
+
 /// 软件全局配置结构
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {

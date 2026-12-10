@@ -186,6 +186,8 @@ pub(crate) struct ReplayTab {
     fpv_look_yaw_off: f32,
     /// 暂停态 3D 自由环顾临时俯仰角偏移（度）
     fpv_look_pitch_off: f32,
+    /// 上一次渲染的对比局身份（用于检测对比基准切换并复位自由环顾）
+    last_compare_key: Option<usize>,
     /// 是否开启「当前对局 vs 对比基准」双局并排同步回放
     pub(crate) compare_sync_enabled: bool,
     /// 2D 轨迹：路径显示范围（完整 / 最近 2s / 短尾迹）
@@ -236,6 +238,7 @@ impl ReplayTab {
             spatial_overlay_mode: SpatialOverlayMode::Off,
             fpv_look_yaw_off: 0.0,
             fpv_look_pitch_off: 0.0,
+            last_compare_key: None,
             kovaaks_palette: kv_pal,
             compare_sync_enabled: false,
             trace2d_trail_scope: Trace2DTrailScope::Last2s,
@@ -413,6 +416,47 @@ impl ReplayTab {
         self.playhead_ms = self.playhead_ms.clamp(0.0, dur_ms.max(0.0));
     }
 
+    /// 对比基准切换时复位自由环顾，避免沿用上一基准的观察角度
+    fn sync_compare_session(&mut self, compare: Option<&ReplaySequence>) {
+        let key = compare.map(|s| s as *const ReplaySequence as usize);
+        if self.last_compare_key != key {
+            self.last_compare_key = key;
+            self.reset_fpv_free_look();
+        }
+    }
+
+    #[inline]
+    fn fpv_free_look_active(&self) -> bool {
+        self.fpv_look_yaw_off.abs() > 1e-3 || self.fpv_look_pitch_off.abs() > 1e-3
+    }
+
+    /// 暂停态 3D 自由环顾下，单击画布不再触发播放开关：
+    /// 该状态下单击可能只是双击回正的第一击，必须保持暂停且播放头不动。
+    #[inline]
+    fn canvas_click_toggles_play(&self) -> bool {
+        !(self.mode == ReplayViewMode::Fpv && !self.playing && self.fpv_free_look_active())
+    }
+
+    /// 切换双局同播开关，并复位自由环顾（两栏画幅变化后旧观察角度不再对应）
+    fn toggle_compare_sync(&mut self) {
+        self.compare_sync_enabled = !self.compare_sync_enabled;
+        self.reset_fpv_free_look();
+    }
+
+    /// 方向键逐帧定位：暂停播放并复位自由环顾
+    fn step_playhead(&mut self, delta_ms: f32, dur_ms: f32) {
+        self.playing = false;
+        self.playhead_ms = (self.playhead_ms + delta_ms).clamp(0.0, dur_ms.max(0.0));
+        self.reset_fpv_free_look();
+    }
+
+    /// 时间轴点击/拖动定位：暂停播放并复位自由环顾
+    fn seek_timeline(&mut self, t_ms: f32, dur_ms: f32) {
+        self.playhead_ms = t_ms.clamp(0.0, dur_ms.max(0.0));
+        self.playing = false;
+        self.reset_fpv_free_look();
+    }
+
     /// 定位到开火前 600 毫秒，按四分之一速度开始播放。
     pub(crate) fn jump_to_shot_slowmo(
         &mut self,
@@ -478,20 +522,22 @@ impl ReplayTab {
         }
         let step = step_ms.max(1.0);
         let dur = dur_ms.max(0.0);
+        let mut step_delta = None;
         ui.input(|i| {
             if i.key_pressed(egui::Key::Space) {
                 self.toggle_play(dur);
             }
             let mult = if i.modifiers.shift { 10.0 } else { 1.0 };
             if i.key_pressed(egui::Key::ArrowLeft) {
-                self.playing = false;
-                self.playhead_ms = (self.playhead_ms - step * mult).clamp(0.0, dur);
+                step_delta = Some(-step * mult);
             }
             if i.key_pressed(egui::Key::ArrowRight) {
-                self.playing = false;
-                self.playhead_ms = (self.playhead_ms + step * mult).clamp(0.0, dur);
+                step_delta = Some(step * mult);
             }
         });
+        if let Some(delta) = step_delta {
+            self.step_playhead(delta, dur);
+        }
     }
 
     fn advance(&mut self, ui: &egui::Ui, dur_ms: f32, loop_range: Option<(f32, f32)>) {
@@ -610,13 +656,18 @@ impl TelemetryTab for ReplayTab {
         let step_ms = seq.base_interval_ms.max(1) as f32;
 
         self.sync_session(effective_dur_ms, ctx_state.current_session_path);
+        self.sync_compare_session(ctx_state.compare_replay);
         if let Some(id) = ctx_state.requested_replay_shot.take() {
             self.jump_to_shot_slowmo(id, report, seq);
         }
         self.handle_keyboard_shortcuts(ui, step_ms, effective_dur_ms);
         let selected_kill_seg = if self.mode == ReplayViewMode::Trace2D {
-            self.trace2d_selected_kill
-                .and_then(|kidx| seq.trace_2d_kills.iter().find(|k| k.kill_idx == kidx).copied())
+            self.trace2d_selected_kill.and_then(|kidx| {
+                seq.trace_2d_kills
+                    .iter()
+                    .find(|k| k.kill_idx == kidx)
+                    .copied()
+            })
         } else {
             None
         };
@@ -667,7 +718,7 @@ impl TelemetryTab for ReplayTab {
                             ))
                             .clicked()
                         {
-                            self.compare_sync_enabled = !self.compare_sync_enabled;
+                            self.toggle_compare_sync();
                         }
                     } else if ctx_state.compare_report.is_some() {
                         ui.label(
@@ -1123,396 +1174,334 @@ impl TelemetryTab for ReplayTab {
 
         let vis_cfg = self.visual_config();
         let canvas_bg = match self.mode {
-            ReplayViewMode::Fpv => Color32::from_rgb(
-                vis_cfg.sky_rgb[0],
-                vis_cfg.sky_rgb[1],
-                vis_cfg.sky_rgb[2],
-            ),
+            ReplayViewMode::Fpv => {
+                Color32::from_rgb(vis_cfg.sky_rgb[0], vis_cfg.sky_rgb[1], vis_cfg.sky_rgb[2])
+            }
             ReplayViewMode::Trace2D => palette::BG_CANVAS,
         };
-        egui::Frame::none()
-            .fill(canvas_bg)
-            .show(ui, |ui| {
-                let size = Vec2::new(avail_w, canvas_h);
-                let (canvas, _) = ui.allocate_exact_size(size, Sense::hover());
-                let painter = ui.painter_at(canvas);
-                let main_resp =
-                    ui.interact(canvas, ui.id().with("replay_canvas_main"), Sense::click_and_drag());
+        egui::Frame::none().fill(canvas_bg).show(ui, |ui| {
+            let size = Vec2::new(avail_w, canvas_h);
+            let (canvas, _) = ui.allocate_exact_size(size, Sense::hover());
+            let painter = ui.painter_at(canvas);
+            let main_resp = ui.interact(
+                canvas,
+                ui.id().with("replay_canvas_main"),
+                Sense::click_and_drag(),
+            );
 
-                // 提前计算双栏视口矩形（供 2D 指针缩放定位与分屏渲染共用）
-                let divider_w = 6.0_f32;
-                let half_w = ((canvas.width() - divider_w) * 0.5).max(32.0);
-                let left_outer = Rect::from_min_max(
-                    canvas.left_top(),
-                    Pos2::new(canvas.left() + half_w, canvas.bottom()),
-                );
-                let right_outer = Rect::from_min_max(
-                    Pos2::new(canvas.left() + half_w + divider_w, canvas.top()),
-                    canvas.right_bottom(),
-                );
-                let hdr_h = 26.0_f32.min(canvas.height() * 0.25);
-                let left_hdr = Rect::from_min_max(
-                    left_outer.left_top(),
-                    Pos2::new(left_outer.right(), left_outer.top() + hdr_h),
-                );
-                let left_view = Rect::from_min_max(
-                    Pos2::new(left_outer.left(), left_hdr.bottom()),
-                    left_outer.right_bottom(),
-                );
-                let right_hdr = Rect::from_min_max(
-                    right_outer.left_top(),
-                    Pos2::new(right_outer.right(), right_outer.top() + hdr_h),
-                );
-                let right_view = Rect::from_min_max(
-                    Pos2::new(right_outer.left(), right_hdr.bottom()),
-                    right_outer.right_bottom(),
-                );
+            // 提前计算双栏视口矩形（供 2D 指针缩放定位与分屏渲染共用）
+            let divider_w = 6.0_f32;
+            let half_w = ((canvas.width() - divider_w) * 0.5).max(32.0);
+            let left_outer = Rect::from_min_max(
+                canvas.left_top(),
+                Pos2::new(canvas.left() + half_w, canvas.bottom()),
+            );
+            let right_outer = Rect::from_min_max(
+                Pos2::new(canvas.left() + half_w + divider_w, canvas.top()),
+                canvas.right_bottom(),
+            );
+            let hdr_h = 26.0_f32.min(canvas.height() * 0.25);
+            let left_hdr = Rect::from_min_max(
+                left_outer.left_top(),
+                Pos2::new(left_outer.right(), left_outer.top() + hdr_h),
+            );
+            let left_view = Rect::from_min_max(
+                Pos2::new(left_outer.left(), left_hdr.bottom()),
+                left_outer.right_bottom(),
+            );
+            let right_hdr = Rect::from_min_max(
+                right_outer.left_top(),
+                Pos2::new(right_outer.right(), right_outer.top() + hdr_h),
+            );
+            let right_view = Rect::from_min_max(
+                Pos2::new(right_outer.left(), right_hdr.bottom()),
+                right_outer.right_bottom(),
+            );
 
-                // 2D 轨迹模式下的悬浮控件交互（Z 序高于主画布，严格隔离拖拽与点击）
-                let zoom_badge_rect = Rect::from_min_size(
-                    Pos2::new(canvas.right() - 62.0, canvas.top() + 10.0),
-                    Vec2::new(52.0, 22.0),
-                );
-                let pip_header_h = 24.0_f32;
-                let pip_target_side = if self.pip_expanded { 300.0 } else { 216.0 };
-                let (pip_rect, clamped_pip_off) = compute_pip_rect(
-                    canvas,
-                    pip_target_side,
-                    pip_header_h,
-                    self.pip_offset_from_br,
-                );
-                if self.mode == ReplayViewMode::Trace2D && self.pip_visible {
-                    self.pip_offset_from_br = clamped_pip_off;
+            // 2D 轨迹模式下的悬浮控件交互（Z 序高于主画布，严格隔离拖拽与点击）
+            let zoom_badge_rect = Rect::from_min_size(
+                Pos2::new(canvas.right() - 62.0, canvas.top() + 10.0),
+                Vec2::new(52.0, 22.0),
+            );
+            let pip_header_h = 24.0_f32;
+            let pip_target_side = if self.pip_expanded { 300.0 } else { 216.0 };
+            let (pip_rect, clamped_pip_off) = compute_pip_rect(
+                canvas,
+                pip_target_side,
+                pip_header_h,
+                self.pip_offset_from_br,
+            );
+            if self.mode == ReplayViewMode::Trace2D && self.pip_visible {
+                self.pip_offset_from_br = clamped_pip_off;
+            }
+            let pip_header_rect = Rect::from_min_max(
+                pip_rect.left_top(),
+                Pos2::new(pip_rect.right(), pip_rect.top() + pip_header_h),
+            );
+            let pip_close_rect = Rect::from_min_size(
+                Pos2::new(pip_header_rect.right() - 24.0, pip_header_rect.top() + 2.0),
+                Vec2::new(20.0, 20.0),
+            );
+            let pip_size_rect = Rect::from_min_size(
+                Pos2::new(pip_close_rect.left() - 22.0, pip_header_rect.top() + 2.0),
+                Vec2::new(20.0, 20.0),
+            );
+            let restore_rect = Rect::from_min_size(
+                Pos2::new(
+                    (canvas.right() - 122.0).max(canvas.left() + 6.0),
+                    (canvas.bottom() - 38.0).max(canvas.top() + 6.0),
+                ),
+                Vec2::new(110.0, 26.0),
+            );
+
+            let mut pointer_in_overlay = false;
+            let mut pip_dragging = false;
+            let mut pip_hovered = false;
+            // 自由环顾状态下单击可能只是双击回正的第一击：本次单击不得触发播放开关。
+            let suppress_canvas_play_toggle = !self.canvas_click_toggles_play();
+
+            if self.mode == ReplayViewMode::Trace2D {
+                let pointer_pos = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+                if let Some(pp) = pointer_pos {
+                    if zoom_badge_rect.contains(pp) {
+                        pointer_in_overlay = true;
+                    }
+                    if self.pip_visible && pip_rect.contains(pp) {
+                        pointer_in_overlay = true;
+                    } else if !self.pip_visible && restore_rect.contains(pp) {
+                        pointer_in_overlay = true;
+                    }
                 }
-                let pip_header_rect = Rect::from_min_max(
-                    pip_rect.left_top(),
-                    Pos2::new(pip_rect.right(), pip_rect.top() + pip_header_h),
-                );
-                let pip_close_rect = Rect::from_min_size(
-                    Pos2::new(pip_header_rect.right() - 24.0, pip_header_rect.top() + 2.0),
-                    Vec2::new(20.0, 20.0),
-                );
-                let pip_size_rect = Rect::from_min_size(
-                    Pos2::new(pip_close_rect.left() - 22.0, pip_header_rect.top() + 2.0),
-                    Vec2::new(20.0, 20.0),
-                );
-                let restore_rect = Rect::from_min_size(
-                    Pos2::new(
-                        (canvas.right() - 122.0).max(canvas.left() + 6.0),
-                        (canvas.bottom() - 38.0).max(canvas.top() + 6.0),
-                    ),
-                    Vec2::new(110.0, 26.0),
-                );
 
-                let mut pointer_in_overlay = false;
-                let mut pip_dragging = false;
-                let mut pip_hovered = false;
+                let zoom_resp = ui.interact(
+                    zoom_badge_rect,
+                    ui.id().with("trace2d_zoom_badge"),
+                    Sense::click(),
+                );
+                if zoom_resp.clicked() {
+                    self.trace2d_zoom = 1.0;
+                    self.trace2d_center = None;
+                }
 
-                if self.mode == ReplayViewMode::Trace2D {
-                    let pointer_pos = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
-                    if let Some(pp) = pointer_pos {
-                        if zoom_badge_rect.contains(pp) {
-                            pointer_in_overlay = true;
+                if self.pip_visible {
+                    let pip_resp = ui.interact(
+                        pip_rect,
+                        ui.id().with("replay_pip_window"),
+                        Sense::click_and_drag(),
+                    );
+                    let size_resp = ui.interact(
+                        pip_size_rect,
+                        ui.id().with("replay_pip_size_btn"),
+                        Sense::click(),
+                    );
+                    let close_resp = ui.interact(
+                        pip_close_rect,
+                        ui.id().with("replay_pip_close_btn"),
+                        Sense::click(),
+                    );
+
+                    if size_resp.clicked() {
+                        self.pip_expanded = !self.pip_expanded;
+                    } else if close_resp.clicked() {
+                        self.pip_visible = false;
+                    } else if pip_resp.double_clicked()
+                        && pointer_pos
+                            .map(|p| pip_header_rect.contains(p))
+                            .unwrap_or(false)
+                    {
+                        self.pip_offset_from_br = Vec2::ZERO;
+                    }
+
+                    if pip_resp.dragged() {
+                        pip_dragging = true;
+                        let (_, new_off) = compute_pip_rect(
+                            canvas,
+                            pip_target_side,
+                            pip_header_h,
+                            self.pip_offset_from_br + pip_resp.drag_delta(),
+                        );
+                        self.pip_offset_from_br = new_off;
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if pip_resp.hovered() {
+                        pip_hovered = true;
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                } else {
+                    let restore_resp = ui.interact(
+                        restore_rect,
+                        ui.id().with("replay_pip_restore_btn"),
+                        Sense::click(),
+                    );
+                    if restore_resp.clicked() {
+                        self.pip_visible = true;
+                    }
+                }
+
+                // 主 2D 轨迹画布交互：滚轮围绕指针缩放 / 左键拖拽平移 / 双击复位
+                if !pointer_in_overlay && !pip_dragging {
+                    let active_bounds = if dual_active {
+                        compare_seq
+                            .map(|c| TraceBounds2D::merge(seq.trace_2d_bounds, c.trace_2d_bounds))
+                            .unwrap_or(seq.trace_2d_bounds)
+                    } else {
+                        seq.trace_2d_bounds
+                    };
+                    let active_view = if dual_active {
+                        if pointer_pos.map(|p| right_view.contains(p)).unwrap_or(false) {
+                            right_view
+                        } else {
+                            left_view
                         }
-                        if self.pip_visible && pip_rect.contains(pp) {
-                            pointer_in_overlay = true;
-                        } else if !self.pip_visible && restore_rect.contains(pp) {
-                            pointer_in_overlay = true;
+                    } else {
+                        canvas
+                    };
+
+                    let scroll_y = ui.input(|i| {
+                        if i.raw_scroll_delta.y.abs() > 0.01 {
+                            i.raw_scroll_delta.y
+                        } else {
+                            i.smooth_scroll_delta.y
+                        }
+                    });
+                    if scroll_y.abs() > 0.01 {
+                        if let Some(pp) = pointer_pos {
+                            if canvas.contains(pp) {
+                                let old_scale = trace_fit_scale(
+                                    active_view.width(),
+                                    active_view.height(),
+                                    active_bounds,
+                                    self.trace2d_zoom,
+                                );
+                                let new_zoom = (self.trace2d_zoom * 1.0018_f32.powf(scroll_y))
+                                    .clamp(0.2, 40.0);
+                                let new_scale = trace_fit_scale(
+                                    active_view.width(),
+                                    active_view.height(),
+                                    active_bounds,
+                                    new_zoom,
+                                );
+                                let cur_center = if self.trace2d_auto_follow {
+                                    seq.sample_trace_2d_at(self.playhead_ms)
+                                        .map(|p| [p.x, p.y])
+                                        .unwrap_or([active_bounds.cx, active_bounds.cy])
+                                } else {
+                                    self.trace2d_center
+                                        .unwrap_or([active_bounds.cx, active_bounds.cy])
+                                };
+                                let scr_c = active_view.center();
+                                let data_x = cur_center[0] + (pp.x - scr_c.x) / old_scale;
+                                let data_y = cur_center[1] + (pp.y - scr_c.y) / old_scale;
+                                self.trace2d_center = Some([
+                                    data_x - (pp.x - scr_c.x) / new_scale,
+                                    data_y - (pp.y - scr_c.y) / new_scale,
+                                ]);
+                                self.trace2d_zoom = new_zoom;
+                            }
                         }
                     }
 
-                    let zoom_resp = ui.interact(
-                        zoom_badge_rect,
-                        ui.id().with("trace2d_zoom_badge"),
-                        Sense::click(),
-                    );
-                    if zoom_resp.clicked() {
+                    if main_resp.dragged() {
+                        self.trace2d_auto_follow = false;
+                        let scale = trace_fit_scale(
+                            active_view.width(),
+                            active_view.height(),
+                            active_bounds,
+                            self.trace2d_zoom,
+                        );
+                        let mut c = self
+                            .trace2d_center
+                            .unwrap_or([active_bounds.cx, active_bounds.cy]);
+                        let delta = main_resp.drag_delta();
+                        c[0] -= delta.x / scale;
+                        c[1] -= delta.y / scale;
+                        self.trace2d_center = Some(c);
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if main_resp.double_clicked() {
                         self.trace2d_zoom = 1.0;
                         self.trace2d_center = None;
                     }
-
-                    if self.pip_visible {
-                        let pip_resp = ui.interact(
-                            pip_rect,
-                            ui.id().with("replay_pip_window"),
-                            Sense::click_and_drag(),
-                        );
-                        let size_resp = ui.interact(
-                            pip_size_rect,
-                            ui.id().with("replay_pip_size_btn"),
-                            Sense::click(),
-                        );
-                        let close_resp = ui.interact(
-                            pip_close_rect,
-                            ui.id().with("replay_pip_close_btn"),
-                            Sense::click(),
-                        );
-
-                        if size_resp.clicked() {
-                            self.pip_expanded = !self.pip_expanded;
-                        } else if close_resp.clicked() {
-                            self.pip_visible = false;
-                        } else if pip_resp.double_clicked()
-                            && pointer_pos.map(|p| pip_header_rect.contains(p)).unwrap_or(false)
-                        {
-                            self.pip_offset_from_br = Vec2::ZERO;
-                        }
-
-                        if pip_resp.dragged() {
-                            pip_dragging = true;
-                            let (_, new_off) = compute_pip_rect(
-                                canvas,
-                                pip_target_side,
-                                pip_header_h,
-                                self.pip_offset_from_br + pip_resp.drag_delta(),
-                            );
-                            self.pip_offset_from_br = new_off;
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                        } else if pip_resp.hovered() {
-                            pip_hovered = true;
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                        }
-                    } else {
-                        let restore_resp = ui.interact(
-                            restore_rect,
-                            ui.id().with("replay_pip_restore_btn"),
-                            Sense::click(),
-                        );
-                        if restore_resp.clicked() {
-                            self.pip_visible = true;
-                        }
-                    }
-
-                    // 主 2D 轨迹画布交互：滚轮围绕指针缩放 / 左键拖拽平移 / 双击复位
-                    if !pointer_in_overlay && !pip_dragging {
-                        let active_bounds = if dual_active {
-                            compare_seq
-                                .map(|c| TraceBounds2D::merge(seq.trace_2d_bounds, c.trace_2d_bounds))
-                                .unwrap_or(seq.trace_2d_bounds)
-                        } else {
-                            seq.trace_2d_bounds
-                        };
-                        let active_view = if dual_active {
-                            if pointer_pos.map(|p| right_view.contains(p)).unwrap_or(false) {
-                                right_view
-                            } else {
-                                left_view
-                            }
-                        } else {
-                            canvas
-                        };
-
-                        let scroll_y = ui.input(|i| {
-                            if i.raw_scroll_delta.y.abs() > 0.01 {
-                                i.raw_scroll_delta.y
-                            } else {
-                                i.smooth_scroll_delta.y
-                            }
-                        });
-                        if scroll_y.abs() > 0.01 {
-                            if let Some(pp) = pointer_pos {
-                                if canvas.contains(pp) {
-                                    let old_scale = trace_fit_scale(
-                                        active_view.width(),
-                                        active_view.height(),
-                                        active_bounds,
-                                        self.trace2d_zoom,
-                                    );
-                                    let new_zoom =
-                                        (self.trace2d_zoom * 1.0018_f32.powf(scroll_y))
-                                            .clamp(0.2, 40.0);
-                                    let new_scale = trace_fit_scale(
-                                        active_view.width(),
-                                        active_view.height(),
-                                        active_bounds,
-                                        new_zoom,
-                                    );
-                                    let cur_center = if self.trace2d_auto_follow {
-                                        seq.sample_trace_2d_at(self.playhead_ms)
-                                            .map(|p| [p.x, p.y])
-                                            .unwrap_or([active_bounds.cx, active_bounds.cy])
-                                    } else {
-                                        self.trace2d_center
-                                            .unwrap_or([active_bounds.cx, active_bounds.cy])
-                                    };
-                                    let scr_c = active_view.center();
-                                    let data_x = cur_center[0] + (pp.x - scr_c.x) / old_scale;
-                                    let data_y = cur_center[1] + (pp.y - scr_c.y) / old_scale;
-                                    self.trace2d_center = Some([
-                                        data_x - (pp.x - scr_c.x) / new_scale,
-                                        data_y - (pp.y - scr_c.y) / new_scale,
-                                    ]);
-                                    self.trace2d_zoom = new_zoom;
-                                }
-                            }
-                        }
-
-                        if main_resp.dragged() {
-                            self.trace2d_auto_follow = false;
-                            let scale = trace_fit_scale(
-                                active_view.width(),
-                                active_view.height(),
-                                active_bounds,
-                                self.trace2d_zoom,
-                            );
-                            let mut c = self
-                                .trace2d_center
-                                .unwrap_or([active_bounds.cx, active_bounds.cy]);
-                            let delta = main_resp.drag_delta();
-                            c[0] -= delta.x / scale;
-                            c[1] -= delta.y / scale;
-                            self.trace2d_center = Some(c);
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                        } else if main_resp.double_clicked() {
-                            self.trace2d_zoom = 1.0;
-                            self.trace2d_center = None;
-                        }
-                    }
-                } else if !self.playing {
-                    // 暂停态 3D 自由环顾：仅在 3D 内容区内拖拽有效（避开双栏标题与分隔线），双击回正
-                    let pointer_in_fpv_content = ui.input(|i| i.pointer.interact_pos()).map_or(
-                        false,
-                        |pp| {
-                            if dual_active {
-                                left_view.contains(pp) || right_view.contains(pp)
-                            } else {
-                                canvas.contains(pp)
-                            }
-                        },
-                    );
-                    if pointer_in_fpv_content && main_resp.dragged() {
-                        let delta = main_resp.drag_delta();
-                        self.fpv_look_yaw_off =
-                            wrap_angle_180(self.fpv_look_yaw_off + delta.x * 0.25);
-                        self.fpv_look_pitch_off =
-                            (self.fpv_look_pitch_off - delta.y * 0.25).clamp(-160.0, 160.0);
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                    } else if pointer_in_fpv_content && main_resp.double_clicked() {
-                        self.reset_fpv_free_look();
-                    }
                 }
+            } else if !self.playing {
+                // 暂停态 3D 自由环顾：拖拽必须在有效 3D 视口内起手（避开双栏标题、分隔线与超宽留边），双击回正
+                let fpv_rect = fit_fpv_viewport_aspect(canvas);
+                let pointer_in_fpv_content =
+                    ui.input(|i| i.pointer.interact_pos()).map_or(false, |pp| {
+                        fpv_view_contains(pp, dual_active, fpv_rect, left_view, right_view)
+                    });
+                let press_in_fpv_content =
+                    ui.input(|i| i.pointer.press_origin()).map_or(false, |p0| {
+                        fpv_view_contains(p0, dual_active, fpv_rect, left_view, right_view)
+                    });
+                if press_in_fpv_content && pointer_in_fpv_content && main_resp.dragged() {
+                    let delta = main_resp.drag_delta();
+                    self.fpv_look_yaw_off = wrap_angle_180(self.fpv_look_yaw_off + delta.x * 0.25);
+                    self.fpv_look_pitch_off =
+                        (self.fpv_look_pitch_off - delta.y * 0.25).clamp(-160.0, 160.0);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if pointer_in_fpv_content && main_resp.double_clicked() {
+                    self.reset_fpv_free_look();
+                }
+            }
 
-                // 准备 2D 绘制配置快照
-                let trace2d_cfg = Trace2DVisualConfig {
-                    trail_scope: self.trace2d_trail_scope,
-                    trail_window_ms: self.trail_ms(),
-                    auto_follow: self.trace2d_auto_follow,
-                    click_mode: self.trace2d_click_mode,
-                    show_targets: self.trace2d_show_targets,
-                    color_mode: self.trace2d_color_mode,
-                    show_next_kill_line: self.show_next_kill_line,
-                    zoom: self.trace2d_zoom,
-                    static_center: self.trace2d_center,
-                    selected_kill: selected_kill_seg,
-                };
+            // 准备 2D 绘制配置快照
+            let trace2d_cfg = Trace2DVisualConfig {
+                trail_scope: self.trace2d_trail_scope,
+                trail_window_ms: self.trail_ms(),
+                auto_follow: self.trace2d_auto_follow,
+                click_mode: self.trace2d_click_mode,
+                show_targets: self.trace2d_show_targets,
+                color_mode: self.trace2d_color_mode,
+                show_next_kill_line: self.show_next_kill_line,
+                zoom: self.trace2d_zoom,
+                static_center: self.trace2d_center,
+                selected_kill: selected_kill_seg,
+            };
 
-                if dual_active {
-                    if let Some(cmp_seq) = compare_seq {
-                        let divider_rect = Rect::from_min_max(
-                            Pos2::new(left_outer.right(), canvas.top()),
-                            Pos2::new(right_outer.left(), canvas.bottom()),
-                        );
-                        painter.rect_filled(divider_rect, 0.0, palette::BG_ROOT);
-                        painter.line_segment(
-                            [
-                                Pos2::new(divider_rect.center().x, divider_rect.top()),
-                                Pos2::new(divider_rect.center().x, divider_rect.bottom()),
-                            ],
-                            Stroke::new(1.0, palette::BORDER_STRONG),
-                        );
+            if dual_active {
+                if let Some(cmp_seq) = compare_seq {
+                    let divider_rect = Rect::from_min_max(
+                        Pos2::new(left_outer.right(), canvas.top()),
+                        Pos2::new(right_outer.left(), canvas.bottom()),
+                    );
+                    painter.rect_filled(divider_rect, 0.0, palette::BG_ROOT);
+                    painter.line_segment(
+                        [
+                            Pos2::new(divider_rect.center().x, divider_rect.top()),
+                            Pos2::new(divider_rect.center().x, divider_rect.bottom()),
+                        ],
+                        Stroke::new(1.0, palette::BORDER_STRONG),
+                    );
 
-                        paint_replay_pane_header(
-                            &painter.with_clip_rect(left_hdr),
-                            left_hdr,
-                            palette::accent(),
-                            tr(lang, "当前对局", "Current Run"),
-                            Some(report),
-                            seq,
-                            self.playhead_ms,
-                            lang,
-                        );
-                        paint_replay_pane_header(
-                            &painter.with_clip_rect(right_hdr),
-                            right_hdr,
-                            palette::GOLD,
-                            tr(lang, "对比基准", "Baseline"),
-                            ctx_state.compare_report,
-                            cmp_seq,
-                            self.playhead_ms,
-                            lang,
-                        );
+                    paint_replay_pane_header(
+                        &painter.with_clip_rect(left_hdr),
+                        left_hdr,
+                        palette::accent(),
+                        tr(lang, "当前对局", "Current Run"),
+                        Some(report),
+                        seq,
+                        self.playhead_ms,
+                        lang,
+                    );
+                    paint_replay_pane_header(
+                        &painter.with_clip_rect(right_hdr),
+                        right_hdr,
+                        palette::GOLD,
+                        tr(lang, "对比基准", "Baseline"),
+                        ctx_state.compare_report,
+                        cmp_seq,
+                        self.playhead_ms,
+                        lang,
+                    );
 
-                        let merged_2d_bounds =
-                            TraceBounds2D::merge(seq.trace_2d_bounds, cmp_seq.trace_2d_bounds);
+                    let merged_2d_bounds =
+                        TraceBounds2D::merge(seq.trace_2d_bounds, cmp_seq.trace_2d_bounds);
 
-                        let left_t = self.playhead_ms.min(seq.duration_ms as f32);
-                        if let Some(frame) = seq.sample_at(left_t) {
-                            match self.mode {
-                                ReplayViewMode::Fpv => paint_fpv_fitted(
-                                    &painter,
-                                    left_view,
-                                    canvas_bg,
-                                    seq,
-                                    &frame,
-                                    self.trail_ms(),
-                                    self.hfov(),
-                                    vis_cfg,
-                                    now_secs,
-                                    lang,
-                                ),
-                                ReplayViewMode::Trace2D => {
-                                    let left_clip = painter.with_clip_rect(left_view);
-                                    paint_refleks_2d_trace(
-                                        &left_clip,
-                                        left_view,
-                                        seq,
-                                        &frame,
-                                        merged_2d_bounds,
-                                        trace2d_cfg,
-                                        lang,
-                                    );
-                                }
-                            }
-                        }
-
-                        let right_t = self.playhead_ms.min(cmp_seq.duration_ms as f32);
-                        if let Some(frame) = cmp_seq.sample_at(right_t) {
-                            match self.mode {
-                                ReplayViewMode::Fpv => paint_fpv_fitted(
-                                    &painter,
-                                    right_view,
-                                    canvas_bg,
-                                    cmp_seq,
-                                    &frame,
-                                    self.trail_ms(),
-                                    self.hfov(),
-                                    vis_cfg,
-                                    now_secs,
-                                    lang,
-                                ),
-                                ReplayViewMode::Trace2D => {
-                                    let right_clip = painter.with_clip_rect(right_view);
-                                    let mut cmp_cfg = trace2d_cfg;
-                                    cmp_cfg.selected_kill = None;
-                                    paint_refleks_2d_trace(
-                                        &right_clip,
-                                        right_view,
-                                        cmp_seq,
-                                        &frame,
-                                        merged_2d_bounds,
-                                        cmp_cfg,
-                                        lang,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    if let Some(frame) = seq.sample_at(self.playhead_ms) {
+                    let left_t = self.playhead_ms.min(seq.duration_ms as f32);
+                    if let Some(frame) = seq.sample_at(left_t) {
                         match self.mode {
                             ReplayViewMode::Fpv => paint_fpv_fitted(
                                 &painter,
-                                canvas,
+                                left_view,
                                 canvas_bg,
                                 seq,
                                 &frame,
@@ -1523,78 +1512,144 @@ impl TelemetryTab for ReplayTab {
                                 lang,
                             ),
                             ReplayViewMode::Trace2D => {
-                                let clip = painter.with_clip_rect(canvas);
+                                let left_clip = painter.with_clip_rect(left_view);
                                 paint_refleks_2d_trace(
-                                    &clip,
-                                    canvas,
+                                    &left_clip,
+                                    left_view,
                                     seq,
                                     &frame,
-                                    seq.trace_2d_bounds,
+                                    merged_2d_bounds,
                                     trace2d_cfg,
                                     lang,
                                 );
                             }
                         }
                     }
-                }
 
-                // 2D 轨迹模式顶层悬浮元素：右上角缩放胶囊 + 右下角可拖动靶面微距小窗
-                if self.mode == ReplayViewMode::Trace2D {
-                    let zoom_fill = Color32::from_rgba_unmultiplied(24, 24, 28, 215);
-                    painter.rect_filled(zoom_badge_rect, Rounding::same(8.0), zoom_fill);
-                    painter.rect_stroke(
-                        zoom_badge_rect,
-                        Rounding::same(8.0),
-                        Stroke::new(1.0, palette::BORDER_STRONG),
-                    );
-                    painter.text(
-                        zoom_badge_rect.center(),
-                        Align2::CENTER_CENTER,
-                        format!("{:.0}%", self.trace2d_zoom * 100.0),
-                        FontId::monospace(10.5),
-                        palette::TEXT_SECONDARY,
-                    );
-
-                    if self.pip_visible {
-                        let cur_t = self.playhead_ms.min(seq.duration_ms as f32);
-                        if let Some(frame) = seq.sample_at(cur_t) {
-                            paint_pip_target_micro_window(
+                    let right_t = self.playhead_ms.min(cmp_seq.duration_ms as f32);
+                    if let Some(frame) = cmp_seq.sample_at(right_t) {
+                        match self.mode {
+                            ReplayViewMode::Fpv => paint_fpv_fitted(
                                 &painter,
-                                pip_rect,
-                                pip_header_rect,
-                                pip_size_rect,
-                                pip_close_rect,
-                                seq,
+                                right_view,
+                                canvas_bg,
+                                cmp_seq,
                                 &frame,
                                 self.trail_ms(),
+                                self.hfov(),
                                 vis_cfg,
-                                self.pip_expanded,
-                                pip_dragging || pip_hovered,
+                                now_secs,
+                                lang,
+                            ),
+                            ReplayViewMode::Trace2D => {
+                                let right_clip = painter.with_clip_rect(right_view);
+                                let mut cmp_cfg = trace2d_cfg;
+                                cmp_cfg.selected_kill = None;
+                                paint_refleks_2d_trace(
+                                    &right_clip,
+                                    right_view,
+                                    cmp_seq,
+                                    &frame,
+                                    merged_2d_bounds,
+                                    cmp_cfg,
+                                    lang,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                if let Some(frame) = seq.sample_at(self.playhead_ms) {
+                    match self.mode {
+                        ReplayViewMode::Fpv => paint_fpv_fitted(
+                            &painter,
+                            canvas,
+                            canvas_bg,
+                            seq,
+                            &frame,
+                            self.trail_ms(),
+                            self.hfov(),
+                            vis_cfg,
+                            now_secs,
+                            lang,
+                        ),
+                        ReplayViewMode::Trace2D => {
+                            let clip = painter.with_clip_rect(canvas);
+                            paint_refleks_2d_trace(
+                                &clip,
+                                canvas,
+                                seq,
+                                &frame,
+                                seq.trace_2d_bounds,
+                                trace2d_cfg,
                                 lang,
                             );
                         }
-                    } else {
-                        painter.rect_filled(restore_rect, Rounding::same(13.0), palette::BG_PANEL);
-                        painter.rect_stroke(
-                            restore_rect,
-                            Rounding::same(13.0),
-                            Stroke::new(1.0, palette::BORDER_STRONG),
-                        );
-                        painter.text(
-                            restore_rect.center(),
-                            Align2::CENTER_CENTER,
-                            tr(lang, "🎯 靶面微距", "🎯 Micro PiP"),
-                            FontId::proportional(10.5),
-                            palette::TEXT_PRIMARY,
-                        );
                     }
                 }
+            }
 
-                // 单击画布切换播放（不干扰拖拽与悬浮小窗交互）
-                if main_resp.clicked() && !pointer_in_overlay && !pip_dragging {
-                    self.toggle_play(effective_dur_ms);
+            // 2D 轨迹模式顶层悬浮元素：右上角缩放胶囊 + 右下角可拖动靶面微距小窗
+            if self.mode == ReplayViewMode::Trace2D {
+                let zoom_fill = Color32::from_rgba_unmultiplied(24, 24, 28, 215);
+                painter.rect_filled(zoom_badge_rect, Rounding::same(8.0), zoom_fill);
+                painter.rect_stroke(
+                    zoom_badge_rect,
+                    Rounding::same(8.0),
+                    Stroke::new(1.0, palette::BORDER_STRONG),
+                );
+                painter.text(
+                    zoom_badge_rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{:.0}%", self.trace2d_zoom * 100.0),
+                    FontId::monospace(10.5),
+                    palette::TEXT_SECONDARY,
+                );
+
+                if self.pip_visible {
+                    let cur_t = self.playhead_ms.min(seq.duration_ms as f32);
+                    if let Some(frame) = seq.sample_at(cur_t) {
+                        paint_pip_target_micro_window(
+                            &painter,
+                            pip_rect,
+                            pip_header_rect,
+                            pip_size_rect,
+                            pip_close_rect,
+                            seq,
+                            &frame,
+                            self.trail_ms(),
+                            vis_cfg,
+                            self.pip_expanded,
+                            pip_dragging || pip_hovered,
+                            lang,
+                        );
+                    }
+                } else {
+                    painter.rect_filled(restore_rect, Rounding::same(13.0), palette::BG_PANEL);
+                    painter.rect_stroke(
+                        restore_rect,
+                        Rounding::same(13.0),
+                        Stroke::new(1.0, palette::BORDER_STRONG),
+                    );
+                    painter.text(
+                        restore_rect.center(),
+                        Align2::CENTER_CENTER,
+                        tr(lang, "🎯 靶面微距", "🎯 Micro PiP"),
+                        FontId::proportional(10.5),
+                        palette::TEXT_PRIMARY,
+                    );
                 }
-            });
+            }
+
+            // 单击画布切换播放（不干扰拖拽、悬浮小窗交互与自由环顾双击回正）
+            if main_resp.clicked()
+                && !suppress_canvas_play_toggle
+                && !pointer_in_overlay
+                && !pip_dragging
+            {
+                self.toggle_play(effective_dur_ms);
+            }
+        });
 
         ui.add_space(4.0);
 
@@ -1628,14 +1683,13 @@ impl TelemetryTab for ReplayTab {
                     &mut hovered_time_ms,
                 );
 
-                // 拖动 / 点击定位
+                // 拖动 / 点击定位（暂停播放并复位自由环顾，避免沿用旧观察角度）
                 if scrub_resp.dragged() || scrub_resp.clicked() {
                     if let Some(pos) = scrub_resp.interact_pointer_pos() {
                         let track = timeline_track_rect(scrub_resp.rect);
                         let frac =
                             ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
-                        self.playhead_ms = frac * effective_dur_ms;
-                        self.playing = false;
+                        self.seek_timeline(frac * effective_dur_ms, effective_dur_ms);
                         if let Some((ks, ke)) = loop_range {
                             if self.playhead_ms < ks - 10.0 || self.playhead_ms > ke + 10.0 {
                                 self.trace2d_selected_kill = None;
@@ -1918,6 +1972,75 @@ fn fit_fpv_viewport_aspect(canvas: Rect) -> Rect {
     }
 }
 
+/// 判断指针/按下起点是否落在有效 3D 视口内（双栏时避开标题与中间分隔线，超宽时避开左右留边）。
+fn fpv_view_contains(
+    p: Pos2,
+    dual_active: bool,
+    single_view: Rect,
+    left_view: Rect,
+    right_view: Rect,
+) -> bool {
+    if dual_active {
+        left_view.contains(p) || right_view.contains(p)
+    } else {
+        single_view.contains(p)
+    }
+}
+
+/// 自由环顾角标文案：窄栏使用短文案，避免文字撑出胶囊或压住顶行 HUD。
+fn free_look_badge_text(lang: UiLang, compact: bool) -> &'static str {
+    if compact {
+        tr(lang, "👁 自由环顾", "👁 Free Look")
+    } else {
+        tr(
+            lang,
+            "👁 自由环顾 · 拖拽旋转 · 双击/播放回正",
+            "👁 Free Look · Drag to orbit · Double-click/Play to reset",
+        )
+    }
+}
+
+/// 绘制底部居中的自由环顾角标（自动换行并夹在视口内），返回实际胶囊矩形。
+fn paint_free_look_badge(painter: &egui::Painter, rect: Rect, lang: UiLang) -> Rect {
+    let compact = rect.width() < 420.0;
+    let text = free_look_badge_text(lang, compact);
+    let font = FontId::proportional(10.5);
+    let max_text_w = (rect.width() - 36.0).max(60.0);
+    let galley = painter.layout(text.to_string(), font, palette::TEXT_PRIMARY, max_text_w);
+    let pill_w = (galley.size().x + 18.0).min((rect.width() - 12.0).max(60.0));
+    let pill_h = (galley.size().y + 8.0).max(22.0);
+    let center = Pos2::new(rect.center().x, rect.bottom() - 30.0 - pill_h * 0.5);
+    let mut pill = Rect::from_center_size(center, Vec2::new(pill_w, pill_h));
+    let min_x = rect.left() + 6.0;
+    let max_x = rect.right() - 6.0;
+    if pill.left() < min_x {
+        pill = pill.translate(Vec2::new(min_x - pill.left(), 0.0));
+    }
+    if pill.right() > max_x {
+        pill = pill.translate(Vec2::new(max_x - pill.right(), 0.0));
+    }
+    if pill.top() < rect.top() + 6.0 {
+        pill = pill.translate(Vec2::new(0.0, rect.top() + 6.0 - pill.top()));
+    }
+    painter.rect_filled(
+        pill,
+        Rounding::same(11.0),
+        palette::tint(Color32::from_rgb(15, 23, 42), 210),
+    );
+    painter.rect_stroke(
+        pill,
+        Rounding::same(11.0),
+        Stroke::new(1.0, palette::tint(palette::accent(), 165)),
+    );
+    let clip = painter.with_clip_rect(pill.shrink(4.0));
+    clip.galley(
+        pill.center() - galley.size() * 0.5,
+        galley,
+        palette::TEXT_PRIMARY,
+    );
+    pill
+}
+
 /// 绘制单个已安全裁剪的 3D FPV 视口（含超宽扁平保护与柔和边框）
 #[allow(clippy::too_many_arguments)]
 fn paint_fpv_fitted(
@@ -1938,31 +2061,38 @@ fn paint_fpv_fitted(
         painter.rect_filled(fpv_rect, Rounding::ZERO, canvas_bg);
         let clip = painter.with_clip_rect(fpv_rect);
         paint_fpv(
-            &clip,
-            fpv_rect,
-            seq,
-            frame,
-            trail_ms,
-            hfov_deg,
-            vis_cfg,
-            now_secs,
-            lang,
+            &clip, fpv_rect, seq, frame, trail_ms, hfov_deg, vis_cfg, now_secs, lang,
         );
         painter.rect_stroke(fpv_rect, Rounding::ZERO, Stroke::new(1.0, palette::BORDER));
     } else {
         let clip = painter.with_clip_rect(outer_rect);
         paint_fpv(
-            &clip,
-            outer_rect,
-            seq,
-            frame,
-            trail_ms,
-            hfov_deg,
-            vis_cfg,
-            now_secs,
-            lang,
+            &clip, outer_rect, seq, frame, trail_ms, hfov_deg, vis_cfg, now_secs, lang,
         );
     }
+}
+
+/// 计算当前帧仍应绘制的近期事件标记下标：
+/// 仅剔除真正进入热点叠加层的事件，未入热点预算/未定位的同类事件继续显示。
+fn recent_event_marker_indices(
+    seq: &ReplaySequence,
+    mode: SpatialOverlayMode,
+    t_now: f32,
+    trail_ms: f32,
+) -> Vec<usize> {
+    let painted_hotspots = seq.spatial_overlay.painted_event_indices(mode);
+    let window_ms = trail_ms.max(180.0);
+    seq.events
+        .iter()
+        .enumerate()
+        .filter_map(|(event_idx, e)| {
+            if painted_hotspots.contains(&event_idx) {
+                return None;
+            }
+            let t = e.t_offset_ms as f32;
+            (t <= t_now && t >= t_now - window_ms).then_some(event_idx)
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2079,22 +2209,17 @@ fn paint_fpv(
             vis_cfg.trail_mode,
         );
 
-        // 7. 射击 / 击杀事件标记（开启空间热点时不重复叠加同类型事件）
-        if vis_cfg.spatial_overlay_mode != SpatialOverlayMode::AllShots {
+        // 7. 射击 / 击杀事件标记：只抑制真正进入热点绘制集合的事件，未入热点预算的同类事件仍显示
+        {
             let t_now = frame.t_ms;
-            for e in &seq.events {
-                if vis_cfg.spatial_overlay_mode == SpatialOverlayMode::MissesOnly
-                    && e.event_kind == KIND_MISS
-                {
-                    continue;
-                }
+            for event_idx in
+                recent_event_marker_indices(seq, vis_cfg.spatial_overlay_mode, t_now, trail_ms)
+            {
+                let e = &seq.events[event_idx];
                 let t = e.t_offset_ms as f32;
-                if t > t_now || t < t_now - trail_ms.max(180.0) {
-                    continue;
-                }
                 let dir = direction_from_pitch_yaw(
-                    e.pitch_centi_deg as f32 / 100.0,
-                    e.yaw_centi_deg as f32 / 100.0,
+                    e.pitch_centi_deg as f32 * 0.01,
+                    e.yaw_centi_deg as f32 * 0.01,
                 );
                 let world = [
                     frame.cam_pos[0] + dir[0] * anchor_dist,
@@ -2120,34 +2245,8 @@ fn paint_fpv(
         // 8. 准星
         paint_crosshair(painter, rect.center(), 6.0, 2.0);
     } else {
-        // 自由环顾状态顶部居中徽章提示
-        let badge = tr(
-            lang,
-            "👁 自由环顾 · 拖拽旋转 · 双击/播放回正",
-            "👁 Free Look · Drag to orbit · Double-click/Play to reset",
-        );
-        let font = FontId::proportional(10.5);
-        let galley = painter.layout_no_wrap(badge.to_string(), font.clone(), palette::TEXT_PRIMARY);
-        let pill_w = (galley.size().x + 20.0).min((rect.width() - 24.0).max(80.0));
-        let center = Pos2::new(rect.center().x, rect.top() + 18.0);
-        let pill_rect = Rect::from_center_size(center, Vec2::new(pill_w, 22.0));
-        painter.rect_filled(
-            pill_rect,
-            Rounding::same(11.0),
-            palette::tint(Color32::from_rgb(15, 23, 42), 210),
-        );
-        painter.rect_stroke(
-            pill_rect,
-            Rounding::same(11.0),
-            Stroke::new(1.0, palette::tint(palette::accent(), 165)),
-        );
-        painter.text(
-            center,
-            Align2::CENTER_CENTER,
-            badge,
-            font,
-            palette::TEXT_PRIMARY,
-        );
+        // 自由环顾角标：底部居中独立行，窄栏自动切短文案，避免遮挡顶行 HUD/场景名或越出胶囊
+        paint_free_look_badge(painter, rect, lang);
     }
 
     // 9. HUD 读数与 Aimlabs 渐变色标图例
@@ -4860,6 +4959,60 @@ mod tests {
     }
 
     #[test]
+    fn test_fpv_drag_hit_test_rejects_letterbox_header_and_divider() {
+        // 单栏超宽：左右留边不属于有效 3D 视口
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0));
+        let fitted = fit_fpv_viewport_aspect(canvas);
+        assert!(fitted.width() < canvas.width());
+        assert!(!fpv_view_contains(
+            Pos2::new(20.0, 200.0),
+            false,
+            fitted,
+            Rect::NOTHING,
+            Rect::NOTHING
+        ));
+        assert!(fpv_view_contains(
+            Pos2::new(450.0, 200.0),
+            false,
+            fitted,
+            Rect::NOTHING,
+            Rect::NOTHING
+        ));
+
+        // 双栏：标题行与中间分隔线都不允许作为拖拽起点
+        let left = Rect::from_min_max(Pos2::new(0.0, 26.0), Pos2::new(446.0, 400.0));
+        let right = Rect::from_min_max(Pos2::new(452.0, 26.0), Pos2::new(898.0, 400.0));
+        assert!(!fpv_view_contains(
+            Pos2::new(449.0, 200.0),
+            true,
+            canvas,
+            left,
+            right
+        ));
+        assert!(!fpv_view_contains(
+            Pos2::new(200.0, 10.0),
+            true,
+            canvas,
+            left,
+            right
+        ));
+        assert!(fpv_view_contains(
+            Pos2::new(200.0, 200.0),
+            true,
+            canvas,
+            left,
+            right
+        ));
+        assert!(fpv_view_contains(
+            Pos2::new(700.0, 200.0),
+            true,
+            canvas,
+            left,
+            right
+        ));
+    }
+
+    #[test]
     fn test_replay_tab_inside_scrolled_area_does_not_panic_or_leak_panels() {
         let ctx = egui::Context::default();
         let raw = sample_replay(triple_frames());
@@ -4967,8 +5120,153 @@ mod tests {
 
         tab.playing = false;
         tab.fpv_look_yaw_off = 44.0;
-        tab.sync_session(seq.duration_ms as f32, Some(std::path::Path::new("run_a.json")));
+        tab.sync_session(
+            seq.duration_ms as f32,
+            Some(std::path::Path::new("run_a.json")),
+        );
         assert_eq!(tab.fpv_look_yaw_off, 0.0);
+
+        // 方向键逐帧：暂停并复位
+        tab.playing = true;
+        tab.fpv_look_yaw_off = 12.0;
+        tab.fpv_look_pitch_off = -6.0;
+        tab.step_playhead(seq.base_interval_ms.max(1) as f32, seq.duration_ms as f32);
+        assert!(!tab.playing);
+        assert_eq!(tab.fpv_look_yaw_off, 0.0);
+        assert_eq!(tab.fpv_look_pitch_off, 0.0);
+
+        // 双局同播开关切换：复位
+        tab.fpv_look_yaw_off = 25.0;
+        tab.fpv_look_pitch_off = 10.0;
+        tab.toggle_compare_sync();
+        assert!(tab.compare_sync_enabled);
+        assert_eq!(tab.fpv_look_yaw_off, 0.0);
+        assert_eq!(tab.fpv_look_pitch_off, 0.0);
+
+        // 对比局变更：复位；同一对比局重复渲染不得反复清零
+        let cmp_a = ReplaySequence::build(&sample_replay(triple_frames()));
+        let cmp_b = ReplaySequence::build(&sample_replay(triple_frames()));
+        tab.sync_compare_session(Some(&cmp_a));
+        tab.fpv_look_yaw_off = 18.0;
+        tab.sync_compare_session(Some(&cmp_a));
+        assert_eq!(tab.fpv_look_yaw_off, 18.0);
+        tab.sync_compare_session(Some(&cmp_b));
+        assert_eq!(tab.fpv_look_yaw_off, 0.0);
+
+        // 时间轴点击/拖动：暂停并复位
+        tab.playing = true;
+        tab.fpv_look_pitch_off = 14.0;
+        tab.seek_timeline(12.0, seq.duration_ms as f32);
+        assert!(!tab.playing);
+        assert!((tab.playhead_ms - 12.0).abs() < 1e-3);
+        assert_eq!(tab.fpv_look_pitch_off, 0.0);
+    }
+
+    #[test]
+    fn test_paused_free_look_canvas_click_never_toggles_play() {
+        let mut tab = ReplayTab::new();
+        tab.playing = false;
+        tab.playhead_ms = 4321.0;
+        tab.fpv_look_yaw_off = 20.0;
+        assert!(
+            !tab.canvas_click_toggles_play(),
+            "暂停 + 自由环顾状态下单击不得触发播放开关（双击回正的第一击必须无副作用）"
+        );
+        tab.reset_fpv_free_look();
+        assert!(
+            tab.canvas_click_toggles_play(),
+            "回正后单击恢复播放切换能力"
+        );
+        assert!(!tab.playing);
+        assert!((tab.playhead_ms - 4321.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_paused_free_look_double_click_resets_without_toggling_play() {
+        let seq = ReplaySequence::build(&sample_replay(triple_frames()));
+        let report = AiCoachSessionReport::default();
+        let path = std::path::Path::new("run_a.json");
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+        let mut tab = ReplayTab::new();
+        tab.sync_session(seq.duration_ms as f32, Some(path));
+        tab.playing = false;
+        tab.playhead_ms = 12.0;
+        tab.fpv_look_yaw_off = 20.0;
+        tab.fpv_look_pitch_off = -6.0;
+
+        let click_pos = Pos2::new(550.0, 350.0);
+        let render = |tab: &mut ReplayTab, events: Vec<egui::Event>, time: f64| {
+            let mut shot = None;
+            let mut replay_shot = None;
+            let mut req_tab = None;
+            let mut req_session = None;
+            let mut req_rating = false;
+            let mut req_jump = None;
+            let mut ctx_state = TabSharedContext {
+                selected_shot_id: &mut shot,
+                requested_replay_shot: &mut replay_shot,
+                requested_tab: &mut req_tab,
+                requested_session_path: &mut req_session,
+                current_session_path: Some(path),
+                all_sessions: &[],
+                lang: UiLang::Zh,
+                is_simple_mode: false,
+                insights: None,
+                requested_rating_page: &mut req_rating,
+                requested_shot_jump: &mut req_jump,
+                is_aggregated_view: false,
+                aggregated_run_count: 1,
+                replay: Some(&seq),
+                replay_error: None,
+                compare_report: None,
+                compare_replay: None,
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 820.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        tab.ui(ui, &report, &mut ctx_state);
+                    });
+                },
+            );
+        };
+        let click_events = || {
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        render(&mut tab, vec![], 1.00);
+        render(&mut tab, click_events(), 1.10);
+        assert!(!tab.playing, "双击回正的第一击不得触发 toggle_play");
+        assert!((tab.playhead_ms - 12.0).abs() < 1e-3, "播放头不得移动");
+        assert!(tab.fpv_free_look_active(), "第一击后仍应保持自由环顾状态");
+
+        render(&mut tab, click_events(), 1.20);
+        assert!(!tab.playing, "双击回正后必须保持暂停状态");
+        assert!((tab.playhead_ms - 12.0).abs() < 1e-3);
+        assert!(
+            !tab.fpv_free_look_active(),
+            "双击必须把自由环顾偏移复位为零"
+        );
     }
 
     #[test]
@@ -4976,28 +5274,48 @@ mod tests {
         let seq = ReplaySequence::build(&sample_replay(triple_frames()));
         let cmp_seq = ReplaySequence::build(&sample_replay(triple_frames()));
         let report = AiCoachSessionReport::default();
-        let mut tab = ReplayTab::new();
-        tab.compare_sync_enabled = true;
-        tab.spatial_overlay_mode = SpatialOverlayMode::AllShots;
-        tab.fpv_look_yaw_off = 15.0;
-        tab.fpv_look_pitch_off = -8.0;
-        tab.bg_source = BgColorSource::CustomColor;
-        tab.custom_target_rgb = [255, 190, 40];
+        let path = std::path::Path::new("run_a.json");
 
-        for (lang, font_scale, size) in [
-            (UiLang::Zh, 1.0_f32, Vec2::new(1100.0, 820.0)),
-            (UiLang::Zh, 1.35_f32, Vec2::new(900.0, 760.0)),
-            (UiLang::En, 1.35_f32, Vec2::new(900.0, 760.0)),
+        for (lang, font_scale, size, expect_compact) in [
+            (UiLang::Zh, 1.0_f32, Vec2::new(1100.0, 820.0), false),
+            (UiLang::Zh, 1.35_f32, Vec2::new(900.0, 760.0), true),
+            (UiLang::En, 1.35_f32, Vec2::new(900.0, 760.0), true),
         ] {
             let ctx = egui::Context::default();
             crate::gui::theme::configure_visuals_and_fonts(&ctx);
-            ctx.set_pixels_per_point(font_scale);
+            // 先以 1.0 建立上一帧视口，再切真实 zoom_factor；否则 egui 会按默认 10000pt 视口缩放首帧
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |_ctx| {},
+            );
+            // 走真实字体放大逻辑（zoom_factor 同步缩放字体与逻辑视口），而不是只改像素密度
+            let applied = crate::gui::settings::apply_ui_font_scale_for_test(&ctx, font_scale);
+            assert!(
+                (applied - font_scale).abs() < 1e-3,
+                "字体缩放应被规范化为 {font_scale}，实际 {applied}"
+            );
+
+            let mut tab = ReplayTab::new();
+            tab.compare_sync_enabled = true;
+            tab.spatial_overlay_mode = SpatialOverlayMode::AllShots;
+            tab.bg_source = BgColorSource::CustomColor;
+            tab.custom_target_rgb = [255, 190, 40];
+            // 必须先同步会话/对比局身份，再设置环顾偏移；
+            // 否则 ui() 首次 sync_session/sync_compare_session 会清零偏移，旧测试因此假绿。
+            tab.sync_session(seq.duration_ms.max(cmp_seq.duration_ms) as f32, Some(path));
+            tab.sync_compare_session(Some(&cmp_seq));
+            tab.fpv_look_yaw_off = 15.0;
+            tab.fpv_look_pitch_off = -8.0;
+
             let mut ctx_state = TabSharedContext {
                 selected_shot_id: &mut None,
                 requested_replay_shot: &mut None,
                 requested_tab: &mut None,
                 requested_session_path: &mut None,
-                current_session_path: Some(std::path::Path::new("run_a.json")),
+                current_session_path: Some(path),
                 all_sessions: &[],
                 lang,
                 is_simple_mode: false,
@@ -5023,6 +5341,120 @@ mod tests {
                 },
             );
             assert!(!out.shapes.is_empty());
+
+            let screen = Rect::from_min_size(Pos2::ZERO, size / applied);
+            let badges: Vec<(String, Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|clipped| {
+                    let egui::epaint::Shape::Text(t) = &clipped.shape else {
+                        return None;
+                    };
+                    let text = t.galley.text();
+                    if !(text.contains("自由环顾") || text.contains("Free Look")) {
+                        return None;
+                    }
+                    Some((
+                        text.to_string(),
+                        Rect::from_min_size(t.pos, t.galley.size()),
+                    ))
+                })
+                .collect();
+            assert_eq!(
+                badges.len(),
+                2,
+                "双栏都应真实绘出自由环顾角标，实际 {:?}",
+                badges
+            );
+            for (text, rect) in &badges {
+                assert!(
+                    screen.expand(1.0).contains_rect(*rect),
+                    "环顾角标越出有效视口: text={text:?}, rect={rect:?}, screen={screen:?}"
+                );
+                assert!(
+                    rect.top() > screen.center().y,
+                    "环顾角标应位于底部独立行，避免与顶行 HUD/场景名重叠: {rect:?}"
+                );
+                let is_full = text.contains("拖拽") || text.contains("Drag");
+                assert_eq!(
+                    is_full, !expect_compact,
+                    "窄栏必须使用短文案，宽栏使用完整文案: {text:?}"
+                );
+            }
+            let left_count = badges
+                .iter()
+                .filter(|(_, rect)| rect.center().x < screen.center().x)
+                .count();
+            assert_eq!(left_count, 1, "左右两栏应各绘出一个环顾角标: {badges:?}");
         }
+    }
+
+    #[test]
+    fn test_recent_markers_only_suppress_events_actually_in_hotspots() {
+        let frames: Vec<ReplayFrameTuple> = (0..=700)
+            .map(|i| {
+                ReplayFrameTuple(
+                    if i == 0 { 0 } else { 10 },
+                    0,
+                    0,
+                    1,
+                    if i == 0 { vec![1] } else { vec![] },
+                    vec![],
+                )
+            })
+            .collect();
+        let events: Vec<ReplayCombatEvent> = (0..700)
+            .map(|i| ReplayCombatEvent {
+                t_offset_ms: i * 10,
+                event_kind: KIND_MISS,
+                target_uid: 1,
+                plane_du_mm: 0,
+                plane_dv_mm: 0,
+                pitch_centi_deg: 0,
+                yaw_centi_deg: 0,
+            })
+            .collect();
+        let raw = SessionReplayData {
+            source_start_ms: None,
+            replay_version: crate::types::REPLAY_SCHEMA_VERSION.to_string(),
+            scenario_name: "MarkerDedup".to_string(),
+            session_start_utc_ms: 0,
+            duration_ms: 7000,
+            base_interval_ms: 10,
+            cam_origin_cm: [0, 0, 0],
+            cam_keys: vec![(0, [0, 0, 0])],
+            target_catalog: vec![ReplayTargetMeta {
+                target_uid: 1,
+                collider_kind: replay_collider_kind::SPHERE,
+                radius_cm: 50.0,
+                half_height_cm: 50.0,
+                anchor_pos_cm: [500, 0, 0],
+            }],
+            frames,
+            events,
+            is_truncated_window: false,
+            map_boxes: vec![],
+        };
+        let seq = ReplaySequence::build(&raw);
+        assert_eq!(seq.events.len(), 700);
+        assert_eq!(seq.spatial_overlay.points.len(), 600);
+
+        // 仅空枪热点模式：只抑制真正进入热点抽样的 600 条，剩余 100 条同类近期标记必须保留
+        let visible =
+            recent_event_marker_indices(&seq, SpatialOverlayMode::MissesOnly, 7000.0, 10_000.0);
+        assert_eq!(visible.len(), 100);
+        assert!(visible
+            .iter()
+            .all(|i| !seq.spatial_overlay.selected_event_indices.contains(i)));
+
+        // 全事件热点模式：同样只抑制已画热点的 600 条
+        let all_visible =
+            recent_event_marker_indices(&seq, SpatialOverlayMode::AllShots, 7000.0, 10_000.0);
+        assert_eq!(all_visible.len(), 100);
+
+        // 关闭热点叠加：不做任何类别一刀切，700 条近期标记全部保留
+        let off_visible =
+            recent_event_marker_indices(&seq, SpatialOverlayMode::Off, 7000.0, 10_000.0);
+        assert_eq!(off_visible.len(), 700);
     }
 }

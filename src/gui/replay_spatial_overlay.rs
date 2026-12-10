@@ -27,6 +27,15 @@ const KIND_MISS: u8 = 0;
 const KIND_HIT: u8 = 1;
 const KIND_KILL: u8 = 2;
 
+/// 击杀事件与「消失/瞬移帧」的最大对齐误差（`align_events_to_frames` 会把 Kill 吸附到该帧）。
+const KILL_ALIGN_EPS_MS: f32 = 1.5;
+/// 帧间线性插值允许的最大时间间隔（超过视为稀疏断档，不做插值）。
+const MAX_INTERP_GAP_MS: f32 = 120.0;
+/// 帧间线性插值允许的最大相机位移（超过视为视角/出生点跳变，禁止跨越插值）。
+const MAX_INTERP_CAM_JUMP_CM: f32 = 200.0;
+/// 无法插值时允许沿用前一帧的最大时间差。
+const MAX_HOLD_FALLBACK_MS: f32 = 60.0;
+
 /// 3D 射击热点叠加模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SpatialOverlayMode {
@@ -98,15 +107,45 @@ pub(crate) struct SpatialShotPoint3D {
     pub world_pos: [f32; 3],
     pub event_kind: u8,
     pub t_ms: f32,
+    /// 对应 `ReplaySequence::events` 的下标（用于近期标记去重，仅抑制真正画进热点的标记）。
+    pub event_index: usize,
 }
 
 /// 挂在 `ReplaySequence` 上的有界只读 3D 射击热点数据集
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SpatialShotOverlayData {
     pub points: Vec<SpatialShotPoint3D>,
+    /// 实际进入 [`Self::points`] 的事件下标（已排序去重）。
+    pub selected_event_indices: Vec<usize>,
     pub located_count: usize,
     pub total_events: usize,
     pub truncated_source: bool,
+}
+
+impl SpatialShotOverlayData {
+    /// 当前叠加模式下**真正会被绘制**的热点事件下标集合。
+    ///
+    /// - `Off`：空集；
+    /// - `MissesOnly`：仅空枪热点；
+    /// - `AllShots`：全部已定位热点。
+    ///
+    /// 近期事件标记只应抑制本集合中的事件，未进入热点预算的同类事件仍要正常显示。
+    pub(crate) fn painted_event_indices(&self, mode: SpatialOverlayMode) -> HashSet<usize> {
+        let mut out = HashSet::new();
+        if mode == SpatialOverlayMode::Off {
+            return out;
+        }
+        let selected: HashSet<usize> = self.selected_event_indices.iter().copied().collect();
+        for p in &self.points {
+            if !selected.contains(&p.event_index) {
+                continue;
+            }
+            if mode == SpatialOverlayMode::AllShots || p.event_kind == KIND_MISS {
+                out.insert(p.event_index);
+            }
+        }
+        out
+    }
 }
 
 #[inline]
@@ -148,12 +187,11 @@ fn pair_event_cam_and_target(
         return None;
     }
 
-    let idx = frames
-        .partition_point(|f| f.t_ms <= t)
-        .saturating_sub(1);
+    let idx = frames.partition_point(|f| f.t_ms <= t).saturating_sub(1);
 
-    // 边界检查：align_events_to_frames 会把 Kill 对齐到消失/瞬移发生的 curr.t_ms
-    if idx > 0 && (t - frames[idx].t_ms).abs() <= 1.5 {
+    // 边界检查：align_events_to_frames 会把 Kill 对齐到消失/瞬移发生的 curr.t_ms。
+    // 仅击杀允许回退到前一帧旧靶；目标瞬移重生后 1.5 ms 内的 Hit/Miss 必须按当前帧新靶配对。
+    if e.event_kind == KIND_KILL && idx > 0 && (t - frames[idx].t_ms).abs() <= KILL_ALIGN_EPS_MS {
         let prev = &frames[idx - 1];
         let curr = &frames[idx];
         let dt = curr.t_ms - prev.t_ms;
@@ -165,10 +203,10 @@ fn pair_event_cam_and_target(
             };
             if is_discontinuity {
                 if dt > 0.0
-                    && dt <= 120.0
+                    && dt <= MAX_INTERP_GAP_MS
                     && finite3(prev.cam_pos)
                     && finite3(curr.cam_pos)
-                    && dist3(prev.cam_pos, curr.cam_pos) <= 200.0
+                    && dist3(prev.cam_pos, curr.cam_pos) <= MAX_INTERP_CAM_JUMP_CM
                     && finite3(prev_pos)
                 {
                     return Some((prev.cam_pos, prev_pos, prev.pitch_deg, prev.yaw_deg));
@@ -188,9 +226,10 @@ fn pair_event_cam_and_target(
     let span = f1.t_ms - f0.t_ms;
     if let Some(p1) = find_target(f1, e.target_uid) {
         if span > 0.001
-            && span <= 120.0
+            && span <= MAX_INTERP_GAP_MS
             && finite3(f1.cam_pos)
             && finite3(p1)
+            && dist3(f0.cam_pos, f1.cam_pos) <= MAX_INTERP_CAM_JUMP_CM
             && !is_target_respawn_teleport(p0, p1, span)
         {
             let alpha = ((t - f0.t_ms) / span).clamp(0.0, 1.0);
@@ -202,7 +241,18 @@ fn pair_event_cam_and_target(
         }
     }
 
-    if (t - f0.t_ms).abs() <= 60.0 {
+    // 稀疏断档（相邻帧距 > 120 ms）时不得用「前 60 ms 沿用旧帧」掩盖断档；
+    // 末帧场景改用与前一帧的实际间距判断。
+    let hold_span = frames
+        .get(idx + 1)
+        .map(|f1| f1.t_ms - f0.t_ms)
+        .unwrap_or_else(|| {
+            f0.t_ms
+                - frames
+                    .get(idx.saturating_sub(1))
+                    .map_or(f0.t_ms, |prev| prev.t_ms)
+        });
+    if hold_span <= MAX_INTERP_GAP_MS && (t - f0.t_ms).abs() <= MAX_HOLD_FALLBACK_MS {
         Some((f0.cam_pos, p0, f0.pitch_deg, f0.yaw_deg))
     } else {
         None
@@ -210,7 +260,11 @@ fn pair_event_cam_and_target(
 }
 
 /// 在全时间窗内按配额确定性均匀取样（保留首尾全时段分布）
-fn uniform_sample_bucket(src: &[SpatialShotPoint3D], quota: usize, out: &mut Vec<SpatialShotPoint3D>) {
+fn uniform_sample_bucket(
+    src: &[SpatialShotPoint3D],
+    quota: usize,
+    out: &mut Vec<SpatialShotPoint3D>,
+) {
     if quota == 0 || src.is_empty() {
         return;
     }
@@ -218,8 +272,13 @@ fn uniform_sample_bucket(src: &[SpatialShotPoint3D], quota: usize, out: &mut Vec
         out.extend_from_slice(src);
         return;
     }
+    if quota == 1 {
+        out.push(src[src.len() / 2]);
+        return;
+    }
+    // `i * (len - 1) / (quota - 1)`：保证首条与末条样本都被保留，避免时间窗尾部热点丢失。
     for i in 0..quota {
-        let idx = (i * src.len()) / quota;
+        let idx = i * (src.len() - 1) / (quota - 1);
         out.push(src[idx]);
     }
 }
@@ -235,6 +294,7 @@ pub(crate) fn build_spatial_shot_overlay(
     if frames.is_empty() || catalog.is_empty() || events.is_empty() {
         return SpatialShotOverlayData {
             points: Vec::new(),
+            selected_event_indices: Vec::new(),
             located_count: 0,
             total_events,
             truncated_source: is_truncated_window,
@@ -251,8 +311,12 @@ pub(crate) fn build_spatial_shot_overlay(
     let mut kills = Vec::new();
     let mut hits = Vec::new();
 
-    for e in events {
+    for (event_index, e) in events.iter().enumerate() {
         if e.target_uid == 0 || !valid_uids.contains(&e.target_uid) {
+            continue;
+        }
+        // 未知事件类别（未来新增 kind）不猜测深度，直接跳过。
+        if !matches!(e.event_kind, KIND_MISS | KIND_HIT | KIND_KILL) {
             continue;
         }
         let Some((cam_pos, target_pos, fb_pitch, fb_yaw)) = pair_event_cam_and_target(frames, e)
@@ -286,11 +350,13 @@ pub(crate) fn build_spatial_shot_overlay(
             world_pos,
             event_kind: e.event_kind,
             t_ms: e.t_offset_ms as f32,
+            event_index,
         };
         match e.event_kind {
             KIND_MISS => misses.push(pt),
             KIND_KILL => kills.push(pt),
-            _ => hits.push(pt),
+            KIND_HIT => hits.push(pt),
+            _ => unreachable!("未知 event_kind 已在入口过滤"),
         }
     }
 
@@ -324,8 +390,13 @@ pub(crate) fn build_spatial_shot_overlay(
         uniform_sample_bucket(&misses, quotas[0], &mut points);
     }
 
+    let mut selected_event_indices: Vec<usize> = points.iter().map(|p| p.event_index).collect();
+    selected_event_indices.sort_unstable();
+    selected_event_indices.dedup();
+
     SpatialShotOverlayData {
         points,
+        selected_event_indices,
         located_count,
         total_events,
         truncated_source: is_truncated_window,
@@ -574,5 +645,197 @@ mod tests {
         assert!((cam.yaw_deg - (-160.0)).abs() < 1e-4);
         assert_eq!(frame.pitch_deg, 40.0);
         assert_eq!(frame.yaw_deg, 170.0);
+    }
+
+    fn respawn_test_frames() -> Vec<ResolvedFrame> {
+        // 相机与旧靶不共线：旧靶位于左前方 (300, -100)，新靶位于右前方 (1300, 600)；
+        // 事件方向为 +X，若误用旧靶回退会落在 (316, 0, 0)，若按新靶配对则落在 (1445, 5, 0)。
+        vec![
+            mk_frame(0.0, [0.0, 0.0, 0.0], vec![(1, [300.0, -100.0, 0.0])]),
+            mk_frame(8.0, [10.0, 5.0, 0.0], vec![(1, [1300.0, 600.0, 200.0])]),
+        ]
+    }
+
+    fn respawn_event(kind: u8) -> ReplayCombatEvent {
+        ReplayCombatEvent {
+            t_offset_ms: 8,
+            event_kind: kind,
+            target_uid: 1,
+            plane_du_mm: 0,
+            plane_dv_mm: 0,
+            pitch_centi_deg: 0,
+            yaw_centi_deg: 0,
+        }
+    }
+
+    #[test]
+    fn respawn_teleport_kill_uses_old_target_while_hit_uses_new_target() {
+        let frames = respawn_test_frames();
+        // 几何前提自检：相机、旧靶、新靶不共线，避免投影点重合掩盖配对错误。
+        let cross_y: f32 = 300.0 * 600.0 - (-100.0) * 1300.0;
+        assert!(cross_y.abs() > 1.0, "测试几何必须保证相机与新旧靶不共线");
+
+        let kill = build_spatial_shot_overlay(
+            &frames,
+            &dummy_catalog(&[1]),
+            &[respawn_event(KIND_KILL)],
+            false,
+        );
+        assert_eq!(kill.located_count, 1);
+        let kill_pos = kill.points[0].world_pos;
+        assert!(
+            (kill_pos[0] - 316.227).abs() < 1.0 && kill_pos[1].abs() < 1e-3,
+            "击杀应回退到旧靶/旧相机几何: {kill_pos:?}"
+        );
+
+        let hit = build_spatial_shot_overlay(
+            &frames,
+            &dummy_catalog(&[1]),
+            &[respawn_event(KIND_HIT)],
+            false,
+        );
+        assert_eq!(hit.located_count, 1);
+        let hit_pos = hit.points[0].world_pos;
+        assert!(
+            (hit_pos[0] - 1444.6).abs() < 2.0 && (hit_pos[1] - 5.0).abs() < 1e-3,
+            "瞬移重生后的 Hit 必须按当前帧新靶配对: {hit_pos:?}"
+        );
+        assert!(
+            (hit_pos[0] - kill_pos[0]).abs() > 1000.0,
+            "Kill 与重生后 Hit 的落点必须显著不同"
+        );
+    }
+
+    #[test]
+    fn camera_jump_over_200cm_is_not_interpolated() {
+        let frames = vec![
+            mk_frame(0.0, [0.0, 0.0, 0.0], vec![(1, [1000.0, 0.0, 0.0])]),
+            mk_frame(100.0, [500.0, 0.0, 0.0], vec![(1, [1000.0, 0.0, 0.0])]),
+        ];
+        let events = vec![ReplayCombatEvent {
+            t_offset_ms: 90,
+            event_kind: KIND_MISS,
+            target_uid: 1,
+            plane_du_mm: 0,
+            plane_dv_mm: 0,
+            pitch_centi_deg: 0,
+            yaw_centi_deg: 0,
+        }];
+        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        assert_eq!(
+            data.located_count, 0,
+            "相机单帧跳变 500cm 时禁止跨帧插值，且 90ms 已超出 60ms 沿用窗口"
+        );
+    }
+
+    #[test]
+    fn sparse_gap_over_120ms_disables_hold_fallback() {
+        let frames = vec![
+            mk_frame(0.0, [0.0, 0.0, 0.0], vec![(1, [500.0, 0.0, 0.0])]),
+            mk_frame(200.0, [0.0, 0.0, 0.0], vec![(1, [500.0, 0.0, 0.0])]),
+        ];
+        let events = vec![ReplayCombatEvent {
+            t_offset_ms: 40,
+            event_kind: KIND_MISS,
+            target_uid: 1,
+            plane_du_mm: 0,
+            plane_dv_mm: 0,
+            pitch_centi_deg: 0,
+            yaw_centi_deg: 0,
+        }];
+        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        assert_eq!(
+            data.located_count, 0,
+            "帧距 200ms > 120ms 时必须放弃前 60ms 沿用旧帧的回退"
+        );
+    }
+
+    #[test]
+    fn oversubscribed_bucket_keeps_first_and_last_samples() {
+        let frames: Vec<ResolvedFrame> = (0..=700)
+            .map(|i| {
+                mk_frame(
+                    i as f32 * 10.0,
+                    [0.0, 0.0, 0.0],
+                    vec![(1, [500.0, 0.0, 0.0])],
+                )
+            })
+            .collect();
+        let events: Vec<ReplayCombatEvent> = (0..700)
+            .map(|i| ReplayCombatEvent {
+                t_offset_ms: i * 10,
+                event_kind: KIND_MISS,
+                target_uid: 1,
+                plane_du_mm: 0,
+                plane_dv_mm: 0,
+                pitch_centi_deg: 0,
+                yaw_centi_deg: 0,
+            })
+            .collect();
+        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        assert_eq!(data.located_count, 700);
+        assert_eq!(data.points.len(), MAX_SPATIAL_OVERLAY_POINTS);
+        assert_eq!(
+            data.points.first().map(|p| p.event_index),
+            Some(0),
+            "抽样必须保留时间窗首条事件"
+        );
+        assert_eq!(
+            data.points.last().map(|p| p.event_index),
+            Some(699),
+            "抽样必须保留时间窗末条事件"
+        );
+    }
+
+    #[test]
+    fn unknown_event_kind_is_skipped_instead_of_treated_as_hit() {
+        let frames = vec![
+            mk_frame(0.0, [0.0, 0.0, 0.0], vec![(1, [500.0, 0.0, 0.0])]),
+            mk_frame(8.0, [0.0, 0.0, 0.0], vec![(1, [500.0, 0.0, 0.0])]),
+        ];
+        let events = vec![ReplayCombatEvent {
+            t_offset_ms: 0,
+            event_kind: 7,
+            target_uid: 1,
+            plane_du_mm: 0,
+            plane_dv_mm: 0,
+            pitch_centi_deg: 0,
+            yaw_centi_deg: 0,
+        }];
+        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        assert_eq!(data.total_events, 1);
+        assert_eq!(data.located_count, 0);
+        assert!(data.points.is_empty());
+        assert!(data.selected_event_indices.is_empty());
+    }
+
+    #[test]
+    fn painted_event_indices_only_covers_events_actually_drawn_by_mode() {
+        let pt = |kind: u8, event_index: usize| SpatialShotPoint3D {
+            world_pos: [0.0; 3],
+            event_kind: kind,
+            t_ms: 0.0,
+            event_index,
+        };
+        let data = SpatialShotOverlayData {
+            points: vec![pt(KIND_MISS, 0), pt(KIND_HIT, 1), pt(KIND_KILL, 2)],
+            selected_event_indices: vec![0, 1, 2],
+            located_count: 3,
+            total_events: 3,
+            truncated_source: false,
+        };
+
+        let misses = data.painted_event_indices(SpatialOverlayMode::MissesOnly);
+        assert_eq!(misses.len(), 1);
+        assert!(misses.contains(&0));
+        assert!(!misses.contains(&1) && !misses.contains(&2));
+
+        let all = data.painted_event_indices(SpatialOverlayMode::AllShots);
+        assert_eq!(all.len(), 3);
+        assert!(all.contains(&0) && all.contains(&1) && all.contains(&2));
+
+        assert!(data
+            .painted_event_indices(SpatialOverlayMode::Off)
+            .is_empty());
     }
 }

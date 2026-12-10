@@ -2006,6 +2006,65 @@ mod tests {
     }
 
     #[test]
+    fn test_build_spatial_overlay_skips_out_of_range_events_at_build_entry() {
+        // 帧窗口 80..88ms：0ms（首帧前）与 500ms（末帧后）事件必须在 build 入口被丢弃
+        let replay = SessionReplayData {
+            source_start_ms: None,
+            replay_version: REPLAY_SCHEMA_VERSION.to_string(),
+            scenario_name: "OverlayBounds".to_string(),
+            session_start_utc_ms: 0,
+            duration_ms: 88,
+            base_interval_ms: 8,
+            cam_origin_cm: [0, 0, 0],
+            cam_keys: vec![(0, [0, 0, 0])],
+            target_catalog: vec![catalog_entry(1, [500, 0, 0])],
+            frames: vec![
+                ReplayFrameTuple(80, 0, 0, 1, vec![1], vec![]),
+                ReplayFrameTuple(8, 0, 0, 1, vec![], vec![]),
+            ],
+            events: vec![
+                ReplayCombatEvent {
+                    t_offset_ms: 0,
+                    event_kind: 0,
+                    target_uid: 1,
+                    plane_du_mm: 0,
+                    plane_dv_mm: 0,
+                    pitch_centi_deg: 0,
+                    yaw_centi_deg: 0,
+                },
+                ReplayCombatEvent {
+                    t_offset_ms: 88,
+                    event_kind: 0,
+                    target_uid: 1,
+                    plane_du_mm: 0,
+                    plane_dv_mm: 0,
+                    pitch_centi_deg: 0,
+                    yaw_centi_deg: 0,
+                },
+                ReplayCombatEvent {
+                    t_offset_ms: 500,
+                    event_kind: 0,
+                    target_uid: 1,
+                    plane_du_mm: 0,
+                    plane_dv_mm: 0,
+                    pitch_centi_deg: 0,
+                    yaw_centi_deg: 0,
+                },
+            ],
+            is_truncated_window: false,
+            map_boxes: vec![],
+        };
+        let seq = ReplaySequence::build(&replay);
+        assert_eq!(seq.spatial_overlay.total_events, 3);
+        assert_eq!(
+            seq.spatial_overlay.located_count, 1,
+            "越界事件不得进入空间热点数据集"
+        );
+        assert_eq!(seq.spatial_overlay.points.len(), 1);
+        assert_eq!(seq.spatial_overlay.points[0].t_ms, 88.0);
+    }
+
+    #[test]
     fn test_align_events_to_frames_heals_early_kill_drift() {
         // 构造 6 帧静态多靶序列，目标在 t=240ms（第 4 帧）瞬移重生，但事件被旧版漂移记成了 t=200ms
         let replay = SessionReplayData {
