@@ -30,8 +30,9 @@ use crate::gui::local_insights::{
     aggregate_period_insights, compute_local_session_insights, FocusYAxisHint,
     HandTensionInsight, LocalSessionInsights,
 };
+use crate::gui::official_history::HistoryRunRow;
 use crate::gui::settings::{find_grip_preset, AppUiMode};
-use crate::gui::theme::{palette, RichTextExt};
+use crate::gui::theme::{palette, type_scale, RichTextExt};
 use crate::gui::widgets::{
     draw_dashed_line, render_mini_pill, render_section_card, render_section_card_with_badge,
     render_segmented_pill_bar, show_tinted_notice, truncate_str,
@@ -94,6 +95,66 @@ pub(crate) enum OverviewTrendMetric {
     AvgScore,
 }
 
+/// 概览页只读「官方历史活跃」摘要。
+///
+/// 只统计**官方独有**记录（`.perf` / `Stats.csv` 中未与本地遥测合并的局），
+/// 仅用于概览页顶部一条只读提示，**绝不参与**概览页的分数、命中率、训练日历、
+/// 散点图与 PB 计算（v2 架构裁决 2：官方历史与遥测统计严格隔离）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct OfficialActivitySummary {
+    /// 官方独有局总数（已排除空局）
+    pub(crate) runs: usize,
+    /// 近 7 个本地自然日内的官方独有局数
+    pub(crate) runs_7d: usize,
+    /// 官方独有局涉及的项目数
+    pub(crate) scenarios: usize,
+    /// 官方独有局最高分
+    pub(crate) best_score: f32,
+    /// 最高分对应的项目名（空串表示未知）
+    pub(crate) best_scenario: String,
+    /// 最近一局的本地短时间标签
+    pub(crate) latest_label: String,
+}
+
+impl OfficialActivitySummary {
+    /// 从统一只读历史行提取官方活跃统计；无官方独有局时返回 `None`。
+    ///
+    /// `today_days` 与概览日历同为**本地自然日**口径（`today_days_local()`）。
+    pub(crate) fn from_rows(rows: &[HistoryRunRow], today_days: i64) -> Option<Self> {
+        let mut summary = Self::default();
+        let mut scenarios: BTreeSet<&str> = BTreeSet::new();
+        let mut best = f32::NEG_INFINITY;
+        for row in rows {
+            if !row.badge.is_official() || row.is_empty_run {
+                continue;
+            }
+            summary.runs += 1;
+            if summary.latest_label.is_empty() {
+                // 行已按 `epoch_ms DESC` 排序，首个官方独有行即最近一局
+                summary.latest_label = row.date_label.clone();
+            }
+            if !row.scenario_key.is_empty() {
+                scenarios.insert(row.scenario_key.as_str());
+            }
+            if let Some(day) = parse_ymd_days(&row.date_day) {
+                if day >= today_days - 6 && day <= today_days {
+                    summary.runs_7d += 1;
+                }
+            }
+            if row.score > best {
+                best = row.score;
+                summary.best_score = row.score;
+                summary.best_scenario = row.scenario_name.clone();
+            }
+        }
+        if summary.runs == 0 {
+            return None;
+        }
+        summary.scenarios = scenarios.len();
+        Some(summary)
+    }
+}
+
 /// 概览页面交互状态（由主应用持久化保留）
 #[derive(Debug, Clone)]
 pub(crate) struct OverviewUiState {
@@ -111,6 +172,8 @@ pub(crate) struct OverviewUiState {
     pub trend_custom_end: String,
     /// 训练日历当前查看的月份 `(年, 月)`；`None` 表示跟随系统当前月
     pub calendar_month: Option<(i64, u32)>,
+    /// 只读官方活跃统计（由主应用在历史行重建时注入，`None` = 未启用或无官方记录）
+    pub official_activity: Option<OfficialActivitySummary>,
 }
 
 impl Default for OverviewUiState {
@@ -125,6 +188,7 @@ impl Default for OverviewUiState {
             trend_custom_start: String::new(),
             trend_custom_end: String::new(),
             calendar_month: None,
+            official_activity: None,
         }
     }
 }
@@ -507,6 +571,10 @@ enum MicroIcon {
     Wave,
     Target,
     Gauge,
+    /// 散点分布（三个错落圆点）
+    Scatter,
+    /// 构成环（同心双环）
+    Donut,
 }
 
 fn draw_micro_icon(ui: &mut egui::Ui, icon: MicroIcon, color: Color32) {
@@ -563,7 +631,33 @@ fn draw_micro_icon(ui: &mut egui::Ui, icon: MicroIcon, color: Color32) {
                 stroke,
             );
         }
+        MicroIcon::Scatter => {
+            // 三个错落圆点暗示散点分布（填充点比描边在小尺寸下更清晰）
+            p.circle_filled(Pos2::new(c.x - 3.4, c.y + 2.6), 1.3, color);
+            p.circle_filled(Pos2::new(c.x - 0.4, c.y - 3.0), 1.3, color);
+            p.circle_filled(Pos2::new(c.x + 3.2, c.y + 0.6), 1.3, color);
+        }
+        MicroIcon::Donut => {
+            p.circle_stroke(c, 5.3, stroke);
+            p.circle_stroke(c, 2.4, stroke);
+        }
     }
+}
+
+/// 可点击 Bento 卡片的悬停强调描边与手型光标。
+///
+/// 概览页「上次训练」「表现」两张微卡整卡可点，但卡片本身是静态视觉块；
+/// 悬停时补一圈 `accent()` 描边并提供手型光标，明确「整卡可点击」的交互语义。
+fn paint_card_hover_affordance(ui: &egui::Ui, resp: &egui::Response) {
+    if !resp.hovered() {
+        return;
+    }
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    ui.painter().rect_stroke(
+        resp.rect,
+        Rounding::same(12.0),
+        Stroke::new(1.0, palette::accent()),
+    );
 }
 
 fn category_color(cat: ScenarioCategory) -> Color32 {
@@ -694,6 +788,43 @@ pub(crate) fn render_overview_page(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // ========================================================
+                    // 页头（不属于 Bento 5 段结构）：标题 + 统计口径说明 + 今日速览胶囊
+                    // ========================================================
+                    let today_runs = day_run_counts.get(&today_days).copied().unwrap_or(0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(tr(lang, "概览", "Overview"))
+                                    .size(20.0)
+                                    .bold()
+                                    .color(palette::TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(tr(
+                                    lang,
+                                    "今日训练量、最近趋势与项目构成（按本机自然日统计）",
+                                    "Today's volume, recent trends and scenario mix (local calendar days)",
+                                ))
+                                .size(11.0)
+                                .color(palette::TEXT_MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let streak_txt = match lang {
+                                UiLang::Zh => format!("连续 {streak_days} 天"),
+                                UiLang::En => format!("{streak_days}d streak"),
+                            };
+                            render_mini_pill(ui, &streak_txt, palette::ORANGE);
+                            let today_txt = match lang {
+                                UiLang::Zh => format!("今日 {today_runs} 局"),
+                                UiLang::En => format!("{today_runs} runs today"),
+                            };
+                            render_mini_pill(ui, &today_txt, palette::accent());
+                        });
+                    });
+                    ui.add_space(12.0);
+
+                    // ========================================================
                     // 顶部置顶：AI 教练今日练习清单进度条（严格位于 Bento 网格之外）
                     // ========================================================
                     if let Some(rx) = active_prescription.filter(|r| !r.items.is_empty()) {
@@ -783,6 +914,70 @@ pub(crate) fn render_overview_page(
                         ui.add_space(10.0);
                     }
 
+                    // ========================================================
+                    // 只读官方历史活跃提示（仅启用且存在官方独有局时出现）
+                    // 说明：这条提示是纯只读陈述，绝不计入下方任何遥测统计与 PB
+                    // ========================================================
+                    if let Some(act) = ov_state.official_activity.as_ref() {
+                        show_tinted_notice(ui, palette::TEAL, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                render_mini_pill(
+                                    ui,
+                                    tr(lang, "官方历史 · 只读", "Official · Read-only"),
+                                    palette::TEAL,
+                                );
+                                let best_txt = if act.best_scenario.is_empty() {
+                                    format_compact_number(act.best_score)
+                                } else {
+                                    format!(
+                                        "{}（{}）",
+                                        format_compact_number(act.best_score),
+                                        truncate_str(&act.best_scenario, 18)
+                                    )
+                                };
+                                let body = match lang {
+                                    UiLang::Zh => format!(
+                                        "近 7 天 {} 局 · 涉及 {} 个项目 · 最高 {} · 未计入遥测统计",
+                                        act.runs_7d, act.scenarios, best_txt
+                                    ),
+                                    UiLang::En => format!(
+                                        "{} runs in 7d · {} scenarios · best {} · excluded from telemetry stats",
+                                        act.runs_7d, act.scenarios, best_txt
+                                    ),
+                                };
+                                ui.label(
+                                    RichText::new(body)
+                                        .size(type_scale::FOOTNOTE)
+                                        .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .small_button(tr(
+                                            lang,
+                                            "在历史记录中查看 →",
+                                            "View in History →",
+                                        ))
+                                        .clicked()
+                                    {
+                                        actions.go_history = true;
+                                    }
+                                    if !act.latest_label.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} {}",
+                                                tr(lang, "最近", "Latest"),
+                                                act.latest_label
+                                            ))
+                                            .size(type_scale::FOOTNOTE)
+                                            .color(palette::TEXT_MUTED),
+                                        );
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(10.0);
+                    }
+
                     let mid_wide = ui.available_width() >= 680.0;
                     let top_card_h = 104.0;
                     let module_card_h = 300.0;
@@ -799,6 +994,7 @@ pub(crate) fn render_overview_page(
                                     ui.label(
                                         RichText::new(tr(lang, "连续训练与时长", "Streak & Volume"))
                                             .size(12.0)
+                                            .bold()
                                             .color(palette::TEXT_SECONDARY),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -866,6 +1062,7 @@ pub(crate) fn render_overview_page(
                                     ui.label(
                                         RichText::new(tr(lang, "上次训练", "Last Run"))
                                             .size(12.0)
+                                            .bold()
                                             .color(palette::TEXT_SECONDARY),
                                     );
                                     if let Some(e) = anchor_entry {
@@ -918,6 +1115,7 @@ pub(crate) fn render_overview_page(
                                     });
                                 });
                             });
+                            paint_card_hover_affordance(ui, &resp);
                             if resp.interact(Sense::click()).clicked() {
                                 acts.go_history = true;
                             }
@@ -930,6 +1128,7 @@ pub(crate) fn render_overview_page(
                                     ui.label(
                                         RichText::new(tr(lang, "表现", "Performance"))
                                             .size(12.0)
+                                            .bold()
                                             .color(palette::TEXT_SECONDARY),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -963,6 +1162,7 @@ pub(crate) fn render_overview_page(
                                     );
                                 });
                             });
+                            paint_card_hover_affordance(ui, &resp);
                             if resp.interact(Sense::click()).clicked() {
                                 acts.go_rating = true;
                             }
@@ -1306,9 +1506,10 @@ pub(crate) fn render_overview_page(
                     let draw_recent_scores_card = |ui: &mut egui::Ui| {
                         bento_card(ui, spline_card_h, |ui| {
                             ui.horizontal(|ui| {
+                                draw_micro_icon(ui, MicroIcon::Wave, palette::TEAL);
                                 ui.label(
                                     RichText::new(tr(lang, "最近分数", "Recent Scores"))
-                                        .size(13.0)
+                                        .size(13.5)
                                         .bold()
                                         .color(palette::TEXT_PRIMARY),
                                 );
@@ -1521,16 +1722,19 @@ pub(crate) fn render_overview_page(
 
                             ui.horizontal_wrapped(|ui| {
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(if multi_sens_mode {
-                                            tr(lang, "表现与灵敏度", "Performance vs Sensitivity")
-                                        } else {
-                                            tr(lang, "同场景表现分布", "Scenario Performance Scatter")
-                                        })
-                                        .size(13.5)
-                                        .bold()
-                                        .color(palette::TEXT_PRIMARY),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        draw_micro_icon(ui, MicroIcon::Scatter, palette::accent());
+                                        ui.label(
+                                            RichText::new(if multi_sens_mode {
+                                                tr(lang, "表现与灵敏度", "Performance vs Sensitivity")
+                                            } else {
+                                                tr(lang, "同场景表现分布", "Scenario Performance Scatter")
+                                            })
+                                            .size(13.5)
+                                            .bold()
+                                            .color(palette::TEXT_PRIMARY),
+                                        );
+                                    });
                                     let scen_title = anchor_entry
                                         .map(|e| truncate_str(&e.scenario_name, 26))
                                         .unwrap_or_else(|| "—".to_string());
@@ -1591,12 +1795,19 @@ pub(crate) fn render_overview_page(
                         bento_card(ui, big_h, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(tr(lang, "会话场景构成", "Session Composition"))
+                                    ui.horizontal(|ui| {
+                                        draw_micro_icon(ui, MicroIcon::Donut, palette::VIOLET);
+                                        ui.label(
+                                            RichText::new(tr(
+                                                lang,
+                                                "会话场景构成",
+                                                "Session Composition",
+                                            ))
                                             .size(13.5)
                                             .bold()
                                             .color(palette::TEXT_PRIMARY),
-                                    );
+                                        );
+                                    });
                                     ui.label(
                                         RichText::new(tr(
                                             lang,
@@ -4193,5 +4404,112 @@ mod tests {
         // 5. 全部时间包含全部 4 局非空对局
         let all_runs = filter_rating_sessions(&sessions, RatingTimeScope::AllTime, "", "", None, today);
         assert_eq!(all_runs.len(), 4);
+    }
+
+    /// 构造一条统一只读历史行，仅用于概览页官方活跃统计的纯逻辑断言
+    fn mk_history_row(
+        scenario: &str,
+        day: &str,
+        score: f32,
+        badge: crate::gui::official_history::DisplaySourceBadge,
+        is_empty_run: bool,
+    ) -> HistoryRunRow {
+        use crate::gui::official_history::{compute_capabilities, RunEvidence, RunId};
+        let evidence = RunEvidence {
+            telemetry_path: None,
+            perf_path: None,
+            csv_path: Some(PathBuf::from("Stats.csv")),
+            has_replay_sidecar: false,
+        };
+        HistoryRunRow {
+            id: RunId::Official(format!("{scenario}-{day}-{score}")),
+            scenario_name: scenario.to_string(),
+            scenario_key: normalize_scenario_key(scenario),
+            epoch_ms: 0,
+            date_label: "12-09 21:04".to_string(),
+            date_day: day.to_string(),
+            score,
+            accuracy_pct: None,
+            kills_total: None,
+            avg_ttk_ms: None,
+            duration_sec: None,
+            cm_per_360: None,
+            is_empty_run,
+            is_synthetic: false,
+            badge,
+            evidence: evidence.clone(),
+            capabilities: compute_capabilities(badge, &evidence),
+            telemetry_index: None,
+        }
+    }
+
+    #[test]
+    fn test_official_activity_summary_is_read_only_and_dedup_aware() {
+        use crate::gui::official_history::DisplaySourceBadge;
+        let today = parse_ymd_days("2026-12-10").unwrap();
+
+        // 空列表：无官方局时不得产出提示条
+        assert!(OfficialActivitySummary::from_rows(&[], today).is_none());
+
+        let rows = vec![
+            // 官方独有局（近 7 天）
+            mk_history_row(
+                "Tile Frenzy Flick",
+                "2026-12-09",
+                1234.5,
+                DisplaySourceBadge::OfficialPerf,
+                false,
+            ),
+            // 官方独有局（近 7 天边界：今天 - 6 天，含边界）
+            mk_history_row(
+                "Smoothbot Voltaic Easy",
+                "2026-12-04",
+                900.0,
+                DisplaySourceBadge::OfficialCsv,
+                false,
+            ),
+            // 超出 7 天窗口
+            mk_history_row(
+                "Tile Frenzy Flick",
+                "2026-11-20",
+                2000.0,
+                DisplaySourceBadge::OfficialPerf,
+                false,
+            ),
+            // 空局不计入
+            mk_history_row(
+                "Tile Frenzy Flick",
+                "2026-12-10",
+                0.0,
+                DisplaySourceBadge::OfficialCsv,
+                true,
+            ),
+            // 本地完整遥测局：即使分数更高也绝不能计入官方活跃统计
+            mk_history_row(
+                "Tile Frenzy Flick",
+                "2026-12-10",
+                9999.0,
+                DisplaySourceBadge::Complete,
+                false,
+            ),
+        ];
+
+        let act = OfficialActivitySummary::from_rows(&rows, today).expect("应产出官方活跃摘要");
+        assert_eq!(act.runs, 3, "仅统计 3 局官方独有非空局");
+        assert_eq!(act.runs_7d, 2, "近 7 天窗口含 12-04 边界日");
+        assert_eq!(act.scenarios, 2, "涉及 2 个项目");
+        assert_eq!(act.best_score, 2000.0, "最高分取自官方局而非本地遥测局");
+        assert_eq!(act.best_scenario, "Tile Frenzy Flick");
+        assert_eq!(act.latest_label, "12-09 21:04");
+
+        // 只有本地遥测局时不得产出提示条
+        let only_telemetry = vec![mk_history_row(
+            "Tile Frenzy Flick",
+            "2026-12-10",
+            9999.0,
+            DisplaySourceBadge::Complete,
+            false,
+        )];
+        assert!(OfficialActivitySummary::from_rows(&only_telemetry, today).is_none());
     }
 }

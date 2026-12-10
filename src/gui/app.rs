@@ -45,8 +45,8 @@ use crate::gui::i18n::{tr, UiLang};
 use crate::gui::local_insights::FocusYAxisHint;
 use crate::gui::pages::{
     civil_from_days, days_in_month, format_day_key, parse_ymd_days, render_overview_page,
-    render_rating_page, today_days_local, weekday_mon0, OverviewUiState, PageNavActions,
-    RatingUiState,
+    render_rating_page, today_days_local, weekday_mon0, OfficialActivitySummary, OverviewUiState,
+    PageNavActions, RatingUiState,
 };
 use crate::gui::replay_math::ReplaySequence;
 use crate::gui::replay_panel::ReplayTab;
@@ -250,14 +250,17 @@ enum PrimaryNavPage {
     Settings,
 }
 
-/// 设置页顶部分区筛选胶囊
+/// 设置页顶部分区筛选胶囊（v2：简洁模式已下线，设置项按 4 组专业分区重排）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsSection {
     All,
+    /// 常规与外观：语言、字体缩放、配色预设
     General,
-    GameLaunch,
-    GearSens,
+    /// 游戏与外设：KovaaK's 目录、启动方式、硬件/握法/灵敏度档案
+    GameGear,
+    /// 数据与存储：保存目录迁移、官方历史只读开关、存储空间清理
     DataStorage,
+    /// AI 教练与更新：AI 工作区初始化、版本检查
     AiAndUpdate,
 }
 
@@ -1422,6 +1425,9 @@ impl KovaaksCoachApp {
                 &[]
             };
         self.history_rows = merge_history_rows(&self.sessions, official);
+        // 概览页只读官方活跃统计与历史列表共用同一份去重结果，天然不会重复计数
+        self.overview_state.official_activity =
+            OfficialActivitySummary::from_rows(&self.history_rows, today_days_local());
         if self.history_shell.active_scenario_key.is_none() {
             if let Some(first) = self.history_rows.first() {
                 self.history_shell.active_scenario_key = Some(first.scenario_key.clone());
@@ -3276,9 +3282,32 @@ impl KovaaksCoachApp {
         ui.add_space(6.0);
     }
 
-    /// 软件设置页面：按「常规与外观 → 游戏与启动 → 外设与灵敏度 → 数据与存储 → AI 教练与更新」有序分组展示
+    /// 设置页内容列的最大逻辑宽度：超宽窗口下居中留白，避免设置控件被拉成超长横条
+    const SETTINGS_CONTENT_MAX_WIDTH: f32 = 760.0;
+
+    /// 在滚动区内建立居中、限宽（`SETTINGS_CONTENT_MAX_WIDTH`）的内容列
+    ///
+    /// 窗口宽度不足时自动占满可用宽度；只约束横向，纵向仍由 `ScrollArea` 自然增长。
+    fn settings_centered_column(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+        let full_w = ui.available_width();
+        let col_w = full_w.min(Self::SETTINGS_CONTENT_MAX_WIDTH);
+        let pad = ((full_w - col_w) * 0.5).max(0.0);
+        ui.horizontal_top(|ui| {
+            if pad > 0.5 {
+                ui.add_space(pad);
+            }
+            ui.vertical(|ui| {
+                // 仅设上限：卡片自身仍以 `available_width()` 填满该列
+                ui.set_max_width(col_w);
+                add_contents(ui);
+            });
+        });
+    }
+
+    /// 软件设置页面：按「常规与外观 → 游戏与外设 → 数据与存储 → AI 教练与更新」4 组居中限宽卡片展示
     fn render_settings_page(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
+        let mut reopen_guide = false;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -3290,147 +3319,219 @@ impl KovaaksCoachApp {
                     .id_source("settings_page_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(tr(lang, "软件设置", "Settings"))
-                                    .size(22.0)
-                                    .bold()
-                                    .color(palette::TEXT_PRIMARY),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(tr(
-                                                lang,
-                                                "重新运行新手引导",
-                                                "Setup Guide",
-                                            ))
-                                            .size(type_scale::CAPTION)
-                                            .bold()
-                                            .color(palette::TEXT_PRIMARY),
+                        // v2：全部设置项收进居中的 760px 限宽列
+                        Self::settings_centered_column(ui, |ui| {
+                            // ---------------- 页头 ----------------
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(tr(lang, "软件设置", "Settings"))
+                                        .size(22.0)
+                                        .bold()
+                                        .color(palette::TEXT_PRIMARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(tr(
+                                                    lang,
+                                                    "重新运行新手引导",
+                                                    "Setup Guide",
+                                                ))
+                                                .size(type_scale::CAPTION)
+                                                .bold()
+                                                .color(palette::TEXT_PRIMARY),
+                                            )
+                                            .fill(palette::BG_CARD_ALT)
+                                            .stroke(Stroke::NONE)
+                                            .rounding(Rounding::same(8.0)),
                                         )
-                                        .fill(palette::BG_CARD_ALT)
-                                        .stroke(Stroke::NONE)
-                                        .rounding(Rounding::same(8.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.open_onboarding_guide(false);
-                                }
+                                        .clicked()
+                                    {
+                                        reopen_guide = true;
+                                    }
+                                });
                             });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(tr(
+                                    lang,
+                                    "按分类管理界面偏好、KovaaK's 目录与启动、客观外设灵敏度、官方历史只读开关、本地存储清理及 AI Coach 工作区。",
+                                    "Manage UI preferences, KovaaK's paths & launch, objective gear/sens profile, read-only official history, storage cleanup, and AI Coach workspace.",
+                                ))
+                                .size(12.5)
+                                .color(palette::TEXT_SECONDARY),
+                            );
+                            ui.add_space(10.0);
+
+                            // 顶部分区筛选胶囊栏（全部 + 4 组专业分区）
+                            render_segmented_pill_bar(
+                                ui,
+                                &mut self.settings_section,
+                                &[
+                                    (SettingsSection::All, tr(lang, "全部", "All")),
+                                    (SettingsSection::General, tr(lang, "常规与外观", "General")),
+                                    (
+                                        SettingsSection::GameGear,
+                                        tr(lang, "游戏与外设", "Game & Gear"),
+                                    ),
+                                    (
+                                        SettingsSection::DataStorage,
+                                        tr(lang, "数据与存储", "Data & Storage"),
+                                    ),
+                                    (
+                                        SettingsSection::AiAndUpdate,
+                                        tr(lang, "AI 教练与更新", "AI & Update"),
+                                    ),
+                                ],
+                            );
+                            ui.add_space(14.0);
+
+                            let active_sec = self.settings_section;
+                            let show_all = active_sec == SettingsSection::All;
+                            let show_sec = |target: SettingsSection| -> bool {
+                                show_all || active_sec == target
+                            };
+
+                            // 1. 常规与外观：界面语言、字体缩放、配色预设
+                            if show_sec(SettingsSection::General) {
+                                if show_all {
+                                    Self::render_settings_group_title(
+                                        ui,
+                                        tr(lang, "常规与外观", "General & Appearance"),
+                                    );
+                                }
+                                self.render_settings_general_card(ui);
+                                ui.add_space(12.0);
+                            }
+
+                            // 2. 游戏与外设：KovaaK's 目录、启动方式、硬件/握法/灵敏度档案
+                            if show_sec(SettingsSection::GameGear) {
+                                if show_all {
+                                    Self::render_settings_group_title(
+                                        ui,
+                                        tr(lang, "游戏与外设", "Game, Gear & Launch"),
+                                    );
+                                }
+                                self.render_settings_game_dir_card(ui);
+                                ui.add_space(10.0);
+                                self.render_settings_launch_card(ui);
+                                ui.add_space(10.0);
+                                self.render_settings_gear_sens_card(ui);
+                                ui.add_space(12.0);
+                            }
+
+                            // 3. 数据与存储：保存目录迁移、官方历史只读开关、存储空间管理
+                            if show_sec(SettingsSection::DataStorage) {
+                                if show_all {
+                                    Self::render_settings_group_title(
+                                        ui,
+                                        tr(lang, "数据、历史与存储", "Data, History & Storage"),
+                                    );
+                                }
+                                self.render_settings_data_folder_card(ui);
+                                ui.add_space(10.0);
+                                self.render_settings_official_history_card(ui);
+                                ui.add_space(10.0);
+                                self.render_settings_storage_section(ui);
+                                ui.add_space(12.0);
+                            }
+
+                            // 4. AI 教练与更新
+                            if show_sec(SettingsSection::AiAndUpdate) {
+                                if show_all {
+                                    Self::render_settings_group_title(
+                                        ui,
+                                        tr(lang, "AI 教练与软件更新", "AI Coach & Updates"),
+                                    );
+                                }
+                                self.render_settings_ai_coach_card(ui);
+                                ui.add_space(10.0);
+                                self.render_settings_updater_card(ui, ctx);
+                            }
                         });
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "按分类管理界面偏好、KovaaK's 启动与目录、客观外设灵敏度、本地存储空间清理及 AI Coach 工作区。",
-                                "Manage UI preferences, KovaaK's paths & launch, objective gear/sens profile, storage cleanup, and AI Coach workspace.",
-                            ))
-                            .size(12.5)
-                            .color(palette::TEXT_SECONDARY),
-                        );
-                        ui.add_space(10.0);
-
-                        // 顶部分区筛选胶囊栏
-                        render_segmented_pill_bar(
-                            ui,
-                            &mut self.settings_section,
-                            &[
-                                (SettingsSection::All, tr(lang, "全部", "All")),
-                                (SettingsSection::General, tr(lang, "常规与外观", "General")),
-                                (
-                                    SettingsSection::GameLaunch,
-                                    tr(lang, "游戏与启动", "Game & Launch"),
-                                ),
-                                (
-                                    SettingsSection::GearSens,
-                                    tr(lang, "外设与灵敏度", "Gear & Sens"),
-                                ),
-                                (
-                                    SettingsSection::DataStorage,
-                                    tr(lang, "数据与存储", "Data & Storage"),
-                                ),
-                                (
-                                    SettingsSection::AiAndUpdate,
-                                    tr(lang, "AI 教练与更新", "AI & Update"),
-                                ),
-                            ],
-                        );
-                        ui.add_space(14.0);
-
-                        let active_sec = self.settings_section;
-                        let show_all = active_sec == SettingsSection::All;
-                        let show_sec = |target: SettingsSection| -> bool {
-                            show_all || active_sec == target
-                        };
-
-                        // 1. 常规与外观
-                        if show_sec(SettingsSection::General) {
-                            if show_all {
-                                Self::render_settings_group_title(
-                                    ui,
-                                    tr(lang, "常规与外观", "General & Appearance"),
-                                );
-                            }
-                            self.render_settings_general_card(ui);
-                            ui.add_space(12.0);
-                        }
-
-                        // 2. 游戏与启动
-                        if show_sec(SettingsSection::GameLaunch) {
-                            if show_all {
-                                Self::render_settings_group_title(
-                                    ui,
-                                    tr(lang, "游戏与启动", "Game & Launch"),
-                                );
-                            }
-                            self.render_settings_game_dir_card(ui);
-                            ui.add_space(10.0);
-                            self.render_settings_launch_card(ui);
-                            ui.add_space(12.0);
-                        }
-
-                        // 3. 外设与灵敏度
-                        if show_sec(SettingsSection::GearSens) {
-                            if show_all {
-                                Self::render_settings_group_title(
-                                    ui,
-                                    tr(lang, "外设与灵敏度", "Gear & Sensitivity"),
-                                );
-                            }
-                            self.render_settings_gear_sens_card(ui);
-                            ui.add_space(12.0);
-                        }
-
-                        // 4. 数据与存储（保存路径 + 存储空间管理）
-                        if show_sec(SettingsSection::DataStorage) {
-                            if show_all {
-                                Self::render_settings_group_title(
-                                    ui,
-                                    tr(lang, "数据与存储", "Data & Storage"),
-                                );
-                            }
-                            self.render_settings_data_folder_card(ui);
-                            ui.add_space(10.0);
-                            self.render_settings_storage_section(ui);
-                            ui.add_space(12.0);
-                        }
-
-                        // 5. AI 教练与更新
-                        if show_sec(SettingsSection::AiAndUpdate) {
-                            if show_all {
-                                Self::render_settings_group_title(
-                                    ui,
-                                    tr(lang, "AI 教练与软件更新", "AI Coach & Updates"),
-                                );
-                            }
-                            self.render_settings_ai_coach_card(ui);
-                            ui.add_space(10.0);
-                            self.render_settings_updater_card(ui, ctx);
-                        }
                     });
             });
+        if reopen_guide {
+            self.open_onboarding_guide(false);
+        }
+    }
+
+    /// 卡片：KovaaK's 官方历史（`.perf` / `Stats.csv`）只读接入开关
+    ///
+    /// 该开关只影响历史页 / 概览页的**展示**：官方记录绝不进入应用内评分、
+    /// 灵敏度拟合、AI 教练导出包与删除链（v2 架构裁决 2：类型级隔离）。
+    fn render_settings_official_history_card(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let scanning = self.official_history.is_scanning();
+        let record_count = self.official_history.records.len();
+        let mut enabled = self.settings.include_official_history;
+        let mut changed = false;
+
+        render_section_card(
+            ui,
+            tr(
+                lang,
+                "KovaaK's 官方历史记录（只读）",
+                "KovaaK's Official History (Read-only)",
+            ),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut enabled,
+                            tr(
+                                lang,
+                                "读取官方 performances / stats 目录中的 .perf 与 Stats.csv",
+                                "Read .perf & Stats.csv from official performances / stats folders",
+                            ),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    let (status_txt, status_col) = if !enabled {
+                        (tr(lang, "已关闭", "Off").to_string(), palette::TEXT_MUTED)
+                    } else if scanning {
+                        (
+                            tr(lang, "后台扫描中…", "Scanning…").to_string(),
+                            palette::AMBER,
+                        )
+                    } else if record_count == 0 {
+                        (
+                            tr(lang, "未发现官方记录", "No official runs found").to_string(),
+                            palette::TEXT_MUTED,
+                        )
+                    } else {
+                        (
+                            match lang {
+                                UiLang::Zh => format!("已索引 {record_count} 局"),
+                                UiLang::En => format!("{record_count} runs indexed"),
+                            },
+                            palette::GREEN,
+                        )
+                    };
+                    render_mini_pill(ui, &status_txt, status_col);
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "官方记录只用于历史页趋势、历史列表与概览活跃统计；不会写入应用内评分、灵敏度拟合、AI 教练导出包，也不参与导出台账与删除链。",
+                        "Official runs are used only for History trends, the run list, and Overview activity stats; they never enter in-app Rating, sensitivity fitting, AI Coach exports, the ledger, or deletion.",
+                    ))
+                    .size(type_scale::FOOTNOTE)
+                    .color(palette::TEXT_MUTED),
+                );
+            },
+        );
+
+        if changed {
+            self.settings.include_official_history = enabled;
+            let _ = save_app_settings(&self.data_root, &self.settings);
+            self.trigger_official_scan();
+            self.rebuild_history_rows();
+        }
     }
 
     /// 卡片：界面模式与语言（合并原本分散在两处的通用外观偏好）
@@ -3837,26 +3938,7 @@ impl KovaaksCoachApp {
                         self.apply_kovaaks_game_dir(None);
                     }
                 });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let mut mix_official = self.settings.include_official_history;
-                if ui
-                    .checkbox(
-                        &mut mix_official,
-                        tr(
-                            lang,
-                            "在历史记录与趋势图中混排 KovaaK's 官方记录（.perf / Stats.csv）",
-                            "Include KovaaK's official records (.perf / Stats.csv) in History & Trend",
-                        ),
-                    )
-                    .changed()
-                {
-                    self.settings.include_official_history = mix_official;
-                    let _ = save_app_settings(&self.data_root, &self.settings);
-                    self.trigger_official_scan();
-                    self.rebuild_history_rows();
-                }
+                // 官方历史开关已统一收进「数据与存储」分组的独立卡片，此处不再重复渲染
             },
         );
     }
@@ -9587,5 +9669,54 @@ mod tests {
         assert!(app.current_report.is_none());
         app.select_history_run(RunId::Telemetry(report_path));
         assert!(app.current_report.is_some());
+    }
+
+    #[test]
+    fn test_settings_page_cards_stay_centered_within_760px_column() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-app-settings-").unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let shared = Arc::new(Mutex::new(AppSharedState::default()));
+        let ctx = egui::Context::default();
+        let mut app = KovaaksCoachApp::new_with_ctx(&ctx, shared, sessions_dir);
+        app.settings_section = SettingsSection::All;
+
+        for screen_w in [1360.0_f32, 900.0] {
+            let screen = Vec2::new(screen_w, 1800.0);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                app.render_settings_page(ctx);
+            });
+
+            let mut card_widths: Vec<f32> = Vec::new();
+            for sh in &out.shapes {
+                if let egui::epaint::Shape::Rect(r) = &sh.shape {
+                    // `BG_CARD` 且有一定高度才是真正的设置卡片（排除高光/胶囊等装饰矩形）
+                    if r.fill == palette::BG_CARD && r.rect.height() > 40.0 {
+                        card_widths.push(r.rect.width());
+                        let expect_w = (screen_w - 48.0).min(760.0);
+                        assert!(
+                            (r.rect.width() - expect_w).abs() <= 1.5,
+                            "设置卡片宽度应贴合 760 限宽列: got {} expect {} (screen {screen_w})",
+                            r.rect.width(),
+                            expect_w
+                        );
+                        let offset = (r.rect.center().x - screen_w * 0.5).abs();
+                        assert!(
+                            offset <= 2.0,
+                            "设置卡片未居中: 偏移 {offset}px (screen {screen_w})"
+                        );
+                    }
+                }
+            }
+            assert!(
+                card_widths.len() >= 6,
+                "全部模式下应渲染出全部设置卡片，实际 {} 张 (screen {screen_w})",
+                card_widths.len()
+            );
+        }
     }
 }
