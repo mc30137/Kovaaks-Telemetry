@@ -1,18 +1,20 @@
 # 当前开发状态与换窗交接单
 
-## 最新闭环功能（2026-12-11，`main`，UI 重构与官方历史整合全套闭环）
+## 主线发布基线（2026-12-11，`v1.4.0`）
 
-- **功能清单**：
-  - **导航与图标**：折叠/展开双态左侧一级导航（`56px`/`172px`）+ [nav_icons.rs](src/gui/nav_icons.rs) 6 枚纯 `Painter` 线性图标，下线冗余简洁模式（旧配置静默兼容）。
-  - **官方历史只读底座**：[official_history.rs](src/gui/official_history.rs)（`HistoryRunRow` / `RunCapabilities` / `sha256(stem)[..20]` 强关联 + 唯一 1:1 弱容差去重 / 后台增量索引 / `.perf` 24 条目 LRU）+ [perf_watcher.rs](src/collector/perf_watcher.rs) 共享逐秒解码。
-  - **历史页双栏与诚实降级**：[history_shell.rs](src/gui/history_shell.rs) + [history_trend.rs](src/gui/history_trend.rs) + [official_detail.rs](src/gui/official_detail.rs)（顶部场景切换弹窗、多局趋势、`>=680pt` 响应式右侧抽屉 / 窄窗前景浮层、可点击置灰 7 Tab 降级卡、`.perf` 局内曲线与合并遥测局直达开关）。
-  - **概览 / 评分 / 灵敏度 / AI 教练 / 设置**：[pages/overview.rs](src/gui/pages/overview.rs) 只读官方活跃提示条；[pages/rating.rs](src/gui/pages/rating.rs) 等高双栏卡与完整采集准入；[sens_lab.rs](src/gui/sens_lab.rs) 结论前置 Hero 卡 + 二期 `SensHeroViewModel` 扩展接口；设置页 4 组 `760px` 居中重排。
-- **门禁与交付**：`cargo test` 全绿（仅 `QA-BUG-007` 保留 `#[ignore]`）；`cargo build --release --bin kovaaks-telemetry` 与 `--bin dump-inspector` 均 **0 警告**；本地 `target\release\kovaaks-telemetry.exe` 已重编；临时 worktree 已全部清理。
-- **二期预留（待下周额度重置）**：`Rating` 新 6 类跨场景能力模型 + `SensLab` 三大类最佳灵敏度算法（渲染层与 `SensHeroViewModel` 接口已就位）。
+- **GitHub Release**：`v1.4.0` — UI 重构与官方历史整合。`origin/main` 纯净提交 `fc036ef`（父 `6eb6306`，45 文件 / +32,832 −3,936），标签 `v1.4.0`；附件 `kovaaks-telemetry-windows-x64.zip`（15,428,535 B，`A1AB63…C706`）与 `kovaaks-telemetry.exe`（20,519,807 B，`C383A1…A4DE`）。
+- **本地 `main`**：`4474ac1`（`4e9654e` 第三步排版收敛 → `71642d2` 文档同步 → `4474ac1` 版本号 1.4.0），**仍不与 `origin/main` 同源，不直接推送**；发布走「`git archive` 纯净文件集 → 仓库外 worktree 提交 → `push HEAD:main`」流程，临时 worktree 已清理。
+- **门禁实测**：`scripts/qa_gate.ps1` → **PASS**；`cargo test` **473 passed / 0 failed / 2 ignored**（13 套件）；`clippy` 108 = 基线；release 双 bin **0 警告**。
+- **挂起在案（`CONFIRMED`）**：`QA-BUG-007`（新版 JSON `[Map Data]` 几何解析待引擎侧语义确认，探针 `sce_all_map_data_files_must_yield_geometry` 保留 `#[ignore]`）。
 
 ---
 
-## 主线发布基线（2026-12-10，`v1.3.9`）
+## 已闭环功能（第三步排版收敛，2026-12-11）
 
-- **GitHub Release**：`v1.3.9`（`origin/main` 纯净提交 `6eb6306`，父 `dcf413c`，91 文件；本地全历史归档 `3135a39`，**不直接推送本地 `main`**）。
-- **挂起在案（`CONFIRMED`）**：`QA-BUG-007`（新版 JSON `[Map Data]` 几何解析待引擎侧语义确认，原探针 `sce_all_map_data_files_must_yield_geometry` 保留 `#[ignore]`）。
+- **单源常量与对比度**：`palette::contrast_text_on` / `wcag_contrast`（WCAG 2.1 纯函数，单测不写全局主题）；`nav_icons::{NAV_WIDTH_EXPANDED(164), NAV_WIDTH_COLLAPSED(56)}`；`widgets::{hairline_h, paint_panel_edge_hairline}`。
+- **历史页单一入口**：项目名只由 [history_shell.rs](src/gui/history_shell.rs) `render_scenario_trigger` 渲染；选中态统一经 `rebuild_history_rows → reconcile_history_selection`；官方历史底座见 [official_history.rs](src/gui/official_history.rs) 与 [perf_watcher.rs](src/collector/perf_watcher.rs)。
+- **窄窗 / `1.35x` 细则**：`horizontal_wrapped` 换行、下拉三态 + `Escape`、手绘控件 `hovered()` + `has_focus()`、`☰` / `▾` 等字体缺字一律手绘。
+
+## 二期预留（待下周额度重置）
+
+- `Rating` 新 6 类跨场景能力模型 + `SensLab` 三大类最佳灵敏度算法（渲染层与 `SensHeroViewModel` 接口已就位）。
