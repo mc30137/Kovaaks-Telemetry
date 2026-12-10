@@ -10,6 +10,7 @@
 //! 全部为纯 `std` 数学，不依赖任何 3D 渲染库，便于在无头测试里直接断言数值。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use eframe::egui::{Pos2, Rect, Vec2};
 
@@ -241,9 +242,14 @@ pub struct KillTraceSegment2D {
     pub classification: KillTraceClassification,
 }
 
+/// 全局递增的回放序列身份，避免用内存地址判断会话切换（原地覆写时地址不变）。
+static NEXT_REPLAY_SEQUENCE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// 重建后的整局回放序列（GUI 只持有这一份派生数据，不再反复解码紧凑帧）。
 #[derive(Debug, Clone, Default)]
 pub struct ReplaySequence {
+    /// 运行时单调递增身份（不序列化），用于检测同一内存槽位内的对比局切换。
+    pub(crate) sequence_id: u64,
     pub scenario_name: String,
     pub duration_ms: u32,
     pub base_interval_ms: u16,
@@ -685,6 +691,7 @@ impl ReplaySequence {
         let trace_2d_kills = analyze_trace_2d_kills(&trace_2d, &events);
 
         Self {
+            sequence_id: NEXT_REPLAY_SEQUENCE_ID.fetch_add(1, Ordering::Relaxed),
             scenario_name: replay.scenario_name.clone(),
             duration_ms: replay.duration_ms,
             base_interval_ms: replay.base_interval_ms,

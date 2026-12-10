@@ -187,7 +187,7 @@ pub(crate) struct ReplayTab {
     /// 暂停态 3D 自由环顾临时俯仰角偏移（度）
     fpv_look_pitch_off: f32,
     /// 上一次渲染的对比局身份（用于检测对比基准切换并复位自由环顾）
-    last_compare_key: Option<usize>,
+    last_compare_key: Option<u64>,
     /// 是否开启「当前对局 vs 对比基准」双局并排同步回放
     pub(crate) compare_sync_enabled: bool,
     /// 2D 轨迹：路径显示范围（完整 / 最近 2s / 短尾迹）
@@ -418,7 +418,7 @@ impl ReplayTab {
 
     /// 对比基准切换时复位自由环顾，避免沿用上一基准的观察角度
     fn sync_compare_session(&mut self, compare: Option<&ReplaySequence>) {
-        let key = compare.map(|s| s as *const ReplaySequence as usize);
+        let key = compare.map(|s| s.sequence_id);
         if self.last_compare_key != key {
             self.last_compare_key = key;
             self.reset_fpv_free_look();
@@ -5152,6 +5152,25 @@ mod tests {
         assert_eq!(tab.fpv_look_yaw_off, 18.0);
         tab.sync_compare_session(Some(&cmp_b));
         assert_eq!(tab.fpv_look_yaw_off, 0.0);
+
+        // 生产路径：`compare_replay` 是结构体内联字段，切换对比基准时同一内存槽位被原地覆写；
+        // 必须依赖 `sequence_id` 而不是指针地址，否则地址不变会漏复位。
+        let mut compare_slot = Some(ReplaySequence::build(&sample_replay(triple_frames())));
+        tab.sync_compare_session(compare_slot.as_ref());
+        tab.fpv_look_yaw_off = 21.0;
+        tab.fpv_look_pitch_off = -7.0;
+        let old_id = compare_slot.as_ref().unwrap().sequence_id;
+        let old_addr = compare_slot.as_ref().unwrap() as *const ReplaySequence as usize;
+        compare_slot = Some(ReplaySequence::build(&sample_replay(triple_frames())));
+        let new_seq = compare_slot.as_ref().unwrap();
+        assert_eq!(
+            new_seq as *const ReplaySequence as usize, old_addr,
+            "测试必须模拟同一 Option 槽位原地覆写"
+        );
+        assert_ne!(new_seq.sequence_id, old_id, "新回放序列必须分配新身份");
+        tab.sync_compare_session(compare_slot.as_ref());
+        assert_eq!(tab.fpv_look_yaw_off, 0.0);
+        assert_eq!(tab.fpv_look_pitch_off, 0.0);
 
         // 时间轴点击/拖动：暂停并复位
         tab.playing = true;
