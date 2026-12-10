@@ -5406,12 +5406,12 @@ mod tests {
             for (text, rect) in &badges {
                 if rect.center().x < screen.center().x {
                     assert!(
-                        rect.right() <= screen.center().x + 1.0,
+                        rect.right() <= screen.center().x,
                         "左栏角标不得跨越分隔线: {text:?}, rect={rect:?}"
                     );
                 } else {
                     assert!(
-                        rect.left() >= screen.center().x - 1.0,
+                        rect.left() >= screen.center().x,
                         "右栏角标不得跨越分隔线: {text:?}, rect={rect:?}"
                     );
                 }

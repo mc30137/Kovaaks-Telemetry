@@ -447,10 +447,15 @@ pub(crate) fn paint_spatial_heatmap_3d(
             return;
         };
         let r_halo = ((14.0_f32 / depth) * focal).clamp(7.0, 26.0);
-        if !rect.expand(r_halo).contains(p) {
+        let r_core = (r_halo * 0.28).clamp(2.2, 5.0);
+        let vis_radius = match pt.event_kind {
+            KIND_MISS => r_halo,
+            KIND_KILL => r_halo * 0.72,
+            _ => r_core * 0.85,
+        };
+        if !rect.expand(vis_radius).contains(p) {
             return;
         }
-        let r_core = (r_halo * 0.28).clamp(2.2, 5.0);
         match pt.event_kind {
             KIND_MISS => {
                 painter.circle_filled(p, r_halo, palette::tint(Color32::from_rgb(244, 63, 94), 28));
@@ -949,6 +954,55 @@ mod tests {
         assert!(
             drawn_out.is_empty(),
             "相机背后未绘制的热点不得进入 drawn 集合，以免误抑制近期标记"
+        );
+    }
+
+    #[test]
+    fn offscreen_hit_outside_actual_dot_radius_is_not_reported_as_drawn() {
+        // rect 宽 800（中心 x=400），hfov=90° => focal=400；在 depth=500 时，world_y=508 => screen_x ≈ 806.4（视口外 6.4px）。
+        // Hit 实际圆点半径 <= 4.25px，完全落在视口外，不得因 r_halo>=7 而误入 drawn。
+        let data = SpatialShotOverlayData {
+            points: vec![SpatialShotPoint3D {
+                world_pos: [500.0, 508.0, 0.0],
+                event_kind: KIND_HIT,
+                t_ms: 100.0,
+                event_index: 0,
+            }],
+            selected_event_indices: vec![0],
+            located_count: 1,
+            total_events: 1,
+            truncated_source: false,
+        };
+        let cam = FpvViewCamera {
+            pos: [0.0, 0.0, 0.0],
+            pitch_deg: 0.0,
+            yaw_deg: 0.0,
+            is_free_look: false,
+        };
+        let ctx = egui::Context::default();
+        let mut drawn_out = HashSet::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    drawn_out = paint_spatial_heatmap_3d(
+                        ui.painter(),
+                        rect,
+                        &data,
+                        cam,
+                        90.0,
+                        SpatialOverlayMode::AllShots,
+                    );
+                });
+            },
+        );
+        assert!(
+            drawn_out.is_empty(),
+            "实际圆点完全落在视口外的 Hit 不得进入 drawn 集合"
         );
     }
 }
