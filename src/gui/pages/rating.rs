@@ -1229,12 +1229,7 @@ fn draw_hand_tension_card(
 
         if *show_segments {
             ui.add_space(8.0);
-            let sep = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
-            ui.painter().hline(
-                sep.x_range(),
-                sep.center().y,
-                Stroke::new(1.0, palette::BORDER),
-            );
+            crate::gui::widgets::hairline_h(ui);
             ui.add_space(8.0);
             ui.label(
                 RichText::new(tr(

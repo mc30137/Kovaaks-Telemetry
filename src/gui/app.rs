@@ -25,8 +25,8 @@ use crate::gui::coach_export::{CoachExportPage, CoachPageAction};
 use crate::gui::history_shell::{
     find_latest_complete_run_for_scenario, render_history_right_drawer, render_history_top_controls,
     render_history_trend_strip, render_in_run_perf_curve, render_official_degradation_card,
-    render_official_summary_header, should_dock_right_drawer, HistoryShellAction,
-    HistoryShellState,
+    render_official_summary_header, render_scenario_popup, render_scenario_trigger,
+    should_dock_right_drawer, HistoryShellAction, HistoryShellState,
 };
 use crate::gui::onboarding::{render_onboarding_modal, OnboardingAction, OnboardingState};
 use crate::gui::official_history::{
@@ -793,8 +793,10 @@ impl KovaaksCoachApp {
         };
 
         app.refresh_sessions();
-        if let Some(first_path) = app.sessions.first().map(|s| s.path.clone()) {
-            app.select_history_run(RunId::Telemetry(first_path));
+        if app.history_shell.selected_run_id.is_none() {
+            if let Some(first_path) = app.sessions.first().map(|s| s.path.clone()) {
+                app.select_history_run(RunId::Telemetry(first_path));
+            }
         }
         if should_auto_open_onboarding(&app.settings, settings_existed, app.sessions.len()) {
             app.open_onboarding_guide(true);
@@ -959,11 +961,17 @@ impl KovaaksCoachApp {
         self.selected_category_filter = None;
         self.rating_state.clear_cache();
         self.storage_panel.mark_dirty();
+        // 旧目录的选中/项目键一律作废，由 refresh_sessions 内的选中收敛统一重选
+        self.history_shell.selected_run_id = None;
+        self.history_shell.active_scenario_key = None;
+        self.history_shell.official_degraded_tab = None;
+        self.history_shell.show_telemetry_perf_curve = false;
+        self.history_shell.scenario_popup_open = false;
+        self.current_replay = None;
+        self.replay_error = None;
+        self.clear_compare_session();
 
         self.refresh_sessions();
-        if let Some(first_path) = self.sessions.first().map(|s| s.path.clone()) {
-            self.load_session(&first_path);
-        }
 
         match scaffold_res {
             Ok(rep) => {
@@ -1433,6 +1441,76 @@ impl KovaaksCoachApp {
                 self.history_shell.active_scenario_key = Some(first.scenario_key.clone());
             }
         }
+        self.reconcile_history_selection();
+    }
+
+    /// 行集合变化后统一校验「选中局 / 项目键 / 已加载报告」三者一致：
+    /// 空列表整体清零；选中失效时按「已加载局 → 同项目 → 首条」回退并原子重选。
+    fn reconcile_history_selection(&mut self) {
+        if self.history_rows.is_empty() {
+            self.history_shell.selected_run_id = None;
+            self.history_shell.active_scenario_key = None;
+            self.history_shell.official_degraded_tab = None;
+            self.history_shell.show_telemetry_perf_curve = false;
+            self.selected_session_path = None;
+            self.current_report = None;
+            self.current_replay = None;
+            self.replay_error = None;
+            self.load_error = None;
+            self.aggregated_view = None;
+            self.aggregated_cache_key = None;
+            self.history_verdict = None;
+            self.selected_shot_id = None;
+            self.clear_compare_session();
+            return;
+        }
+        if let Some(id) = self.history_shell.selected_run_id.clone() {
+            if let Some(row) = self.history_rows.iter().find(|r| r.id == id) {
+                self.history_shell.active_scenario_key = Some(row.scenario_key.clone());
+                let needs_load = match &id {
+                    RunId::Telemetry(p) => {
+                        self.selected_session_path.as_ref() != Some(p)
+                            || self.current_report.is_none()
+                    }
+                    RunId::Official(_) => false,
+                };
+                if needs_load {
+                    self.select_history_run(id);
+                }
+                return;
+            }
+        }
+        // 选中已失效：按优先级挑选回退局
+        let by_loaded = self.selected_session_path.as_ref().and_then(|p| {
+            self.history_rows
+                .iter()
+                .find(|r| matches!(&r.id, RunId::Telemetry(rp) if rp == p))
+                .map(|r| r.id.clone())
+        });
+        let by_scenario = self
+            .history_shell
+            .active_scenario_key
+            .as_ref()
+            .and_then(|key| {
+                let same: Vec<&HistoryRunRow> = self
+                    .history_rows
+                    .iter()
+                    .filter(|r| &r.scenario_key == key)
+                    .collect();
+                same.iter()
+                    .find(|r| matches!(r.id, RunId::Telemetry(_)))
+                    .or_else(|| same.first())
+                    .map(|r| r.id.clone())
+            });
+        let first_any = self
+            .history_rows
+            .iter()
+            .find(|r| matches!(r.id, RunId::Telemetry(_)))
+            .or_else(|| self.history_rows.first())
+            .map(|r| r.id.clone());
+        if let Some(fallback) = by_loaded.or(by_scenario).or(first_any) {
+            self.select_history_run(fallback);
+        }
     }
 
     /// 原子切换当前选中的历史对局（本地遥测 vs 官方历史），切到官方局时彻底清零遥测/回放残留状态。
@@ -1813,11 +1891,10 @@ impl KovaaksCoachApp {
                 )
                 .show(ctx, |ui| {
                     // 抽屉左缘绘制 1px 极细发丝分隔线（与原型 .drawer 对齐）
-                    let drawer_rect = ui.max_rect().expand2(Vec2::new(12.0, 12.0));
-                    ui.painter().vline(
-                        drawer_rect.left() + 0.5,
-                        drawer_rect.y_range(),
-                        Stroke::new(1.0, palette::BORDER),
+                    crate::gui::widgets::paint_panel_edge_hairline(
+                        ui,
+                        true,
+                        Vec2::new(12.0, 12.0),
                     );
                     render_history_right_drawer(
                         ui,
@@ -1901,23 +1978,38 @@ impl KovaaksCoachApp {
                     .inner_margin(Margin::symmetric(14.0, 10.0)),
             )
             .show(ctx, |ui| {
-                if !self.history_rows.is_empty() {
-                    let active_scen_display = self
-                        .history_rows
-                        .iter()
-                        .find(|r| r.scenario_key == active_scen_key)
-                        .map(|r| r.scenario_name.clone())
-                        .unwrap_or_else(|| active_scen_key.clone());
-                    render_history_top_controls(
-                        ui,
-                        lang,
-                        &self.history_rows,
-                        &mut self.history_shell,
-                        &active_scen_display,
-                        docked_drawer,
-                        self.official_history.is_scanning(),
-                        &mut shell_action,
-                    );
+                // 项目名唯一入口 + 趋势控件同处一行（与原型一致的单行布局，不额外占用垂直空间）；
+                // 触发器在历史列表为空时也必须渲染，保证任何状态下页面都有一个可切换的项目名。
+                let active_scen_display = self
+                    .history_rows
+                    .iter()
+                    .find(|r| r.scenario_key == active_scen_key)
+                    .map(|r| r.scenario_name.clone())
+                    .unwrap_or_else(|| active_scen_key.clone());
+                let official_scanning = self.official_history.is_scanning();
+                let has_rows = !self.history_rows.is_empty();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    render_scenario_trigger(ui, lang, &mut self.history_shell, &active_scen_display);
+                    if has_rows {
+                        render_history_top_controls(
+                            ui,
+                            lang,
+                            &mut self.history_shell,
+                            docked_drawer,
+                            official_scanning,
+                        );
+                    }
+                });
+                render_scenario_popup(
+                    ui,
+                    lang,
+                    &self.history_rows,
+                    &mut self.history_shell,
+                    &mut shell_action,
+                    official_scanning,
+                );
+                if has_rows {
                     ui.add_space(6.0);
                     render_history_trend_strip(
                         ui,
@@ -1929,12 +2021,7 @@ impl KovaaksCoachApp {
                         &mut shell_action,
                     );
                     ui.add_space(4.0);
-                    let sep_rect = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
-                    ui.painter().hline(
-                        sep_rect.x_range(),
-                        sep_rect.center().y,
-                        Stroke::new(1.0, palette::BORDER),
-                    );
+                    crate::gui::widgets::hairline_h(ui);
                     ui.add_space(4.0);
                 }
 
@@ -2873,12 +2960,8 @@ impl eframe::App for KovaaksCoachApp {
                         self.storage_panel.mark_dirty();
                         self.refresh_sessions();
                         if selected_deleted {
-                            if let Some(first_path) = self.sessions.first().map(|s| s.path.clone()) {
-                                self.select_history_run(RunId::Telemetry(first_path));
-                            } else {
-                                self.history_shell.selected_run_id = None;
-                                self.history_shell.show_telemetry_perf_curve = false;
-                            }
+                            // 回退选局由 refresh_sessions 内的选中收敛统一完成
+                            self.history_shell.show_telemetry_perf_curve = false;
                         }
                         self.coach_export_page.reload_state(&self.data_save_dir);
                     }
@@ -3051,7 +3134,11 @@ impl KovaaksCoachApp {
             .coach_export_page
             .count_pending_unexported(&self.sessions);
 
-        let nav_width = if self.nav_collapsed { 56.0 } else { 164.0 };
+        let nav_width = if self.nav_collapsed {
+            crate::gui::nav_icons::NAV_WIDTH_COLLAPSED
+        } else {
+            crate::gui::nav_icons::NAV_WIDTH_EXPANDED
+        };
         egui::SidePanel::left("primary_nav_menu")
             .resizable(false)
             .exact_width(nav_width)
@@ -3063,39 +3150,23 @@ impl KovaaksCoachApp {
             )
             .show(ctx, |ui| {
                 // 左侧导航栏右缘绘制 1px 极细发丝分隔线（与原型视觉对齐）
-                let rail_rect = ui.max_rect().expand2(Vec2::new(
-                    if self.nav_collapsed { 7.0 } else { 10.0 },
-                    12.0,
-                ));
-                ui.painter().vline(
-                    rail_rect.right() - 0.5,
-                    rail_rect.y_range(),
-                    Stroke::new(1.0, palette::BORDER),
+                crate::gui::widgets::paint_panel_edge_hairline(
+                    ui,
+                    false,
+                    Vec2::new(if self.nav_collapsed { 7.0 } else { 10.0 }, 12.0),
                 );
 
-                if self.nav_collapsed {
+                // 折叠键：展开 / 折叠两态共用同一枚手绘汉堡按钮（对齐原型 `.icon-btn`），
+                // 展开态靠品牌行右对齐、折叠态居中。
+                let toggle_resp = if self.nav_collapsed {
                     ui.horizontal(|ui| {
-                        let pad = ((ui.available_width() - 28.0) * 0.5).max(0.0);
+                        let pad = ((ui.available_width() - crate::gui::nav_icons::NAV_TOGGLE_SIZE)
+                            * 0.5)
+                            .max(0.0);
                         ui.add_space(pad);
-                        let toggle_btn = egui::Button::new(
-                            RichText::new("☰")
-                                .size(13.0)
-                                .color(palette::TEXT_SECONDARY),
-                        )
-                        .fill(palette::BG_CARD)
-                        .stroke(Stroke::new(1.0, palette::BORDER))
-                        .rounding(Rounding::same(6.0))
-                        .min_size(Vec2::new(28.0, 24.0));
-                        if ui
-                            .add(toggle_btn)
-                            .on_hover_text(tr(lang, "展开导航栏", "Expand Navigation"))
-                            .clicked()
-                        {
-                            self.nav_collapsed = false;
-                            self.settings.nav_collapsed = false;
-                            let _ = save_app_settings(&self.data_root, &self.settings);
-                        }
-                    });
+                        crate::gui::nav_icons::nav_toggle_button(ui, lang)
+                    })
+                    .inner
                 } else {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -3119,26 +3190,16 @@ impl KovaaksCoachApp {
                                 );
                             });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let toggle_btn = egui::Button::new(
-                                RichText::new("«")
-                                    .size(12.0)
-                                    .color(palette::TEXT_SECONDARY),
-                            )
-                            .fill(palette::BG_CARD)
-                            .stroke(Stroke::new(1.0, palette::BORDER))
-                            .rounding(Rounding::same(6.0))
-                            .min_size(Vec2::new(22.0, 22.0));
-                            if ui
-                                .add(toggle_btn)
-                                .on_hover_text(tr(lang, "折叠导航栏", "Collapse Navigation"))
-                                .clicked()
-                            {
-                                self.nav_collapsed = true;
-                                self.settings.nav_collapsed = true;
-                                let _ = save_app_settings(&self.data_root, &self.settings);
-                            }
-                        });
-                    });
+                            crate::gui::nav_icons::nav_toggle_button(ui, lang)
+                        })
+                        .inner
+                    })
+                    .inner
+                };
+                if toggle_resp.clicked() {
+                    self.nav_collapsed = !self.nav_collapsed;
+                    self.settings.nav_collapsed = self.nav_collapsed;
+                    let _ = save_app_settings(&self.data_root, &self.settings);
                 }
                 ui.add_space(10.0);
                 let (diag_opt, export_err_opt) = self
@@ -3160,7 +3221,24 @@ impl KovaaksCoachApp {
                             CollectorStatus::WaitingForGame => palette::TEXT_MUTED,
                         }
                     };
-                    let tip = format!("Mem {}Hz · Raw {}Hz", mem_hz, raw_hz);
+                    let state_name = match status {
+                        CollectorStatus::InChallenge { .. } => tr(lang, "采集中", "Live"),
+                        CollectorStatus::IdleInMenu => tr(lang, "已连接", "Connected"),
+                        CollectorStatus::Exporting => tr(lang, "导出中", "Saving"),
+                        CollectorStatus::WaitingForGame => tr(lang, "等待游戏", "Waiting"),
+                    };
+                    let mut tip = format!("{} · Mem {}Hz · Raw {}Hz", state_name, mem_hz, raw_hz);
+                    if diag_opt.is_some() || export_err_opt.is_some() {
+                        tip.push_str("\n");
+                        if let Some(err) = export_err_opt.as_deref() {
+                            tip.push_str(&format!(
+                                "{}: {}\n",
+                                tr(lang, "对局保存失败", "Session export failed"),
+                                err
+                            ));
+                        }
+                        tip.push_str(tr(lang, "点击前往设置查看诊断", "Click to open Settings for diagnostics"));
+                    }
                     ui.horizontal(|ui| {
                         let pad = ((ui.available_width() - 32.0) * 0.5).max(0.0);
                         ui.add_space(pad);
@@ -3345,11 +3423,7 @@ impl KovaaksCoachApp {
 
                 // 5. AI 教练（类历史记录双栏页面：左侧勾选边栏 + 右侧练习清单与导出工作台）
                 let is_ai_coach = self.active_page == PrimaryNavPage::AiCoach;
-                let badge_text = if pending_count > 0 {
-                    Some(format!("{}", pending_count))
-                } else {
-                    None
-                };
+                let badge_text = crate::gui::nav_icons::badge_label(pending_count);
                 if expanded_nav_button(
                     ui,
                     NavIcon::AiCoach,
@@ -3406,12 +3480,7 @@ impl KovaaksCoachApp {
                         settings_clicked = true;
                     }
                     ui.add_space(8.0);
-                    let sep_rect = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
-                    ui.painter().hline(
-                        sep_rect.x_range(),
-                        sep_rect.center().y,
-                        Stroke::new(1.0, palette::BORDER),
-                    );
+                    crate::gui::widgets::hairline_h(ui);
                 });
                 if settings_clicked {
                     self.coach_export_page.reset_transient_ui();
@@ -3936,7 +4005,16 @@ impl KovaaksCoachApp {
                     Color32::from_rgb(sw_b[0], sw_b[1], sw_b[2]),
                 );
                 painter.rect_stroke(sw, Rounding::same(5.0), Stroke::new(1.0, palette::BORDER_STRONG));
-                painter.text(
+                let text_right = if active {
+                    rect.max.x - 74.0
+                } else {
+                    rect.max.x - 12.0
+                };
+                let text_painter = painter.with_clip_rect(
+                    Rect::from_min_max(rect.min, Pos2::new(text_right, rect.max.y))
+                        .intersect(painter.clip_rect()),
+                );
+                text_painter.text(
                     Pos2::new(rect.min.x + 42.0, rect.min.y + 15.0),
                     Align2::LEFT_CENTER,
                     p.label_i18n(zh),
@@ -3947,13 +4025,14 @@ impl KovaaksCoachApp {
                         palette::TEXT_SECONDARY
                     },
                 );
-                painter.text(
+                text_painter.text(
                     Pos2::new(rect.min.x + 42.0, rect.min.y + 31.0),
                     Align2::LEFT_CENTER,
                     p.hint_i18n(zh),
                     egui::FontId::proportional(type_scale::FOOTNOTE),
                     palette::TEXT_MUTED,
                 );
+                let resp = resp.on_hover_text(p.hint_i18n(zh));
                 if active {
                     let active_lbl = tr(lang, "已启用", "Active");
                     let badge_rect = Rect::from_min_max(
@@ -4898,12 +4977,8 @@ impl KovaaksCoachApp {
             self.aggregated_view = None;
             self.refresh_sessions();
             if selected_deleted {
-                if let Some(first_path) = self.sessions.first().map(|s| s.path.clone()) {
-                    self.select_history_run(RunId::Telemetry(first_path));
-                } else {
-                    self.history_shell.selected_run_id = None;
-                    self.history_shell.show_telemetry_perf_curve = false;
-                }
+                // 回退选局由 refresh_sessions 内的选中收敛统一完成
+                self.history_shell.show_telemetry_perf_curve = false;
             }
         }
     }
@@ -5868,167 +5943,6 @@ pub(crate) fn render_session_list_row(
     resp
 }
 
-/// 渲染左侧一级导航菜单单项（macOS Finder / 系统设置侧边栏风格）。
-///
-/// - 未激活项**透明无框**，悬停时轻柔浮现 5% 白色圆角底；
-/// - 激活项为柔和半透明强调色圆角高亮条 + 左侧胶囊指示条，
-///   并通过 `animate_bool_with_time` 做约 120ms 淡入淡出（收敛后不再请求重绘）。
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn render_nav_menu_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    active: bool,
-    accent: Color32,
-    badge: Option<&str>,
-) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let anim_id = ui.make_persistent_id(("graphite_nav_item", label));
-    let t = ctx.animate_bool_with_time(anim_id, active, 0.12);
-
-    let row_h = 32.0;
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), row_h),
-        Sense::click(),
-    );
-    let rounding = Rounding::same(8.0);
-    let painter = ui.painter();
-
-    if resp.hovered() && !active {
-        painter.rect_filled(
-            rect,
-            rounding,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 13),
-        );
-    }
-    if t > 0.002 {
-        painter.rect_filled(
-            rect,
-            rounding,
-            Color32::from_rgba_unmultiplied(
-                accent.r(),
-                accent.g(),
-                accent.b(),
-                (44.0 * t).round().clamp(0.0, 255.0) as u8,
-            ),
-        );
-        let half = 9.0 * t;
-        let bar = Rect::from_min_max(
-            Pos2::new(rect.min.x + 4.0, rect.center().y - half),
-            Pos2::new(rect.min.x + 7.0, rect.center().y + half),
-        );
-        painter.rect_filled(bar, Rounding::same(1.5), accent);
-    }
-
-    let text_col = if active || resp.hovered() {
-        palette::TEXT_PRIMARY
-    } else {
-        Color32::from_rgb(212, 212, 218)
-    };
-    painter.text(
-        Pos2::new(rect.min.x + 14.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        crate::gui::theme::semibold_font(ui.ctx(), type_scale::BODY),
-        text_col,
-    );
-
-    if let Some(b) = badge {
-        let badge_font = crate::gui::theme::semibold_font(ui.ctx(), type_scale::FOOTNOTE);
-        let galley = painter.layout_no_wrap(b.to_owned(), badge_font, palette::TEXT_PRIMARY);
-        let bw = galley.size().x + 14.0;
-        let bh = 17.0;
-        let brect = Rect::from_min_max(
-            Pos2::new(rect.max.x - bw - 8.0, rect.center().y - bh * 0.5),
-            Pos2::new(rect.max.x - 8.0, rect.center().y + bh * 0.5),
-        );
-        painter.rect_filled(
-            brect,
-            Rounding::same(bh * 0.5),
-            palette::accent_soft(if active { 190 } else { 130 }),
-        );
-        painter.text(
-            brect.center(),
-            Align2::CENTER_CENTER,
-            b,
-            crate::gui::theme::semibold_font(ui.ctx(), type_scale::FOOTNOTE),
-            palette::TEXT_PRIMARY,
-        );
-    }
-
-    if resp.hovered() {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-/// 渲染底部独立设置按钮（左侧绘制原生 8 齿齿轮矢量图标，清晰区别于上方菜单项）。
-///
-/// 与 [`render_nav_menu_button`] 同一套 Finder 侧边栏视觉：未激活透明无框，
-/// 激活时为抬升中灰圆角条。
-///
-/// 任务包 B1 起生产导航栏的设置项改用 `nav_icons::NavIcon::Settings` 六边螺母图标，
-/// 本函数仅保留给设计系统截图画廊使用，故限定为测试期编译。
-#[cfg(test)]
-pub(crate) fn render_settings_gear_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let anim_id = ui.make_persistent_id(("graphite_nav_gear", label));
-    let t = ctx.animate_bool_with_time(anim_id, active, 0.12);
-
-    let row_h = 32.0;
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), row_h),
-        Sense::click(),
-    );
-    let rounding = Rounding::same(8.0);
-    let painter = ui.painter();
-
-    if resp.hovered() && !active {
-        painter.rect_filled(
-            rect,
-            rounding,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 13),
-        );
-    }
-    if t > 0.002 {
-        painter.rect_filled(
-            rect,
-            rounding,
-            Color32::from_rgba_unmultiplied(255, 255, 255, (30.0 * t).round() as u8),
-        );
-    }
-
-    let text_col = if active || resp.hovered() {
-        palette::TEXT_PRIMARY
-    } else {
-        palette::TEXT_SECONDARY
-    };
-
-    // 手绘矢量 8 齿齿轮图标
-    let c = Pos2::new(rect.min.x + 20.0, rect.center().y);
-    let teeth = 8usize;
-    for i in 0..teeth {
-        let ang = (i as f32) * std::f32::consts::TAU / (teeth as f32);
-        let a = Pos2::new(c.x + 4.3 * ang.cos(), c.y + 4.3 * ang.sin());
-        let b = Pos2::new(c.x + 6.9 * ang.cos(), c.y + 6.9 * ang.sin());
-        painter.line_segment([a, b], Stroke::new(2.0, text_col));
-    }
-    painter.circle_stroke(c, 4.4, Stroke::new(1.8, text_col));
-    painter.circle_stroke(c, 1.8, Stroke::new(1.2, text_col));
-
-    painter.text(
-        Pos2::new(rect.min.x + 34.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        crate::gui::theme::semibold_font(ui.ctx(), type_scale::BODY),
-        text_col,
-    );
-
-    if resp.hovered() {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
 /// 项目类型对应的主题强调色
 pub(crate) fn category_accent_color(cat: ScenarioCategory) -> Color32 {
     match cat {
@@ -6105,6 +6019,7 @@ fn render_collector_status_badge(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 ui.painter().circle_filled(
                     dot_rect.center(),
@@ -6112,15 +6027,18 @@ fn render_collector_status_badge(
                     palette::tint(color, 44),
                 );
                 ui.painter().circle_filled(dot_rect.center(), 2.8, color);
-                ui.label(
-                    RichText::new(label)
-                        .size(11.5)
-                        .bold()
-                        .color(if matches!(status, CollectorStatus::WaitingForGame) {
-                            palette::TEXT_SECONDARY
-                        } else {
-                            color
-                        }),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .size(11.5)
+                            .bold()
+                            .color(if matches!(status, CollectorStatus::WaitingForGame) {
+                                palette::TEXT_SECONDARY
+                            } else {
+                                color
+                            }),
+                    )
+                    .truncate(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -6258,6 +6176,9 @@ fn render_collector_diagnostic_banner(
     resp.clicked()
 }
 
+/// 场景元信息栏：只渲染状态徽章与时间 / 时长 / 采样率行。
+///
+/// **不得再画项目名**：历史页项目名的唯一入口是 `history_shell::render_scenario_trigger`。
 fn render_session_header_bar(
     ui: &mut egui::Ui,
     report: &AiCoachSessionReport,
@@ -6277,13 +6198,6 @@ fn render_session_header_bar(
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(&meta.scenario_name)
-                        .size(20.0)
-                        .bold()
-                        .color(palette::TEXT_PRIMARY),
-                );
-                ui.add_space(6.0);
                 if let Some(agg) = agg_opt {
                     render_mini_pill(
                         ui,
@@ -10387,7 +10301,11 @@ mod tests {
 
                     // 2) 右侧抽屉常驻/折叠必须与生产阈值一致。
                     // 用抽屉内独有的「全部最近（时间流）」分段芯片判定，避免与窄窗顶部「记录列表/Runs」按钮撞名。
-                    let nav_width = if nav_collapsed { 56.0 } else { 164.0 };
+                    let nav_width = if nav_collapsed {
+                        crate::gui::nav_icons::NAV_WIDTH_COLLAPSED
+                    } else {
+                        crate::gui::nav_icons::NAV_WIDTH_EXPANDED
+                    };
                     let central = harness.screen.x - nav_width;
                     let docked = should_dock_right_drawer(central);
                     let drawer_marker = if lang == UiLang::Zh {
@@ -10432,9 +10350,91 @@ mod tests {
                         !harness.text_present(other_lang_toggle),
                         "[{tag}] 界面上残留了另一语言的文案「{other_lang_toggle}」"
                     );
+
+                    // 5) 项目名唯一入口：中央栏（左侧导航以右、右侧抽屉以左）内，
+                    // 活动项目名只允许由顶部触发器渲染一次，局头与官方摘要卡不得再画。
+                    let central_right = if docked {
+                        harness.screen.x - 360.0
+                    } else {
+                        harness.screen.x
+                    };
+                    let name_hits = harness
+                        .find_texts("Pasu", true)
+                        .into_iter()
+                        .filter(|(_, rect, clip)| {
+                            rect.intersect(*clip).is_positive()
+                                && rect.center().x > nav_width
+                                && rect.center().x < central_right
+                        })
+                        .count();
+                    assert_eq!(
+                        name_hits, 1,
+                        "[{tag}] 中央栏项目名应只出现 1 次（顶部触发器），实际 {name_hits} 次"
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_dir_switch_and_delete_all_reconcile_history_scenario_title() {
+        let root_a = crate::temp_util::StagingTempDir::with_prefix("kw-recon-a-").unwrap();
+        let root_b = crate::temp_util::StagingTempDir::with_prefix("kw-recon-b-").unwrap();
+        let root_c = crate::temp_util::StagingTempDir::with_prefix("kw-recon-c-").unwrap();
+        let sessions_a = root_a.path().join("sessions");
+        let sessions_b = root_b.path().join("sessions");
+        std::fs::create_dir_all(&sessions_a).unwrap();
+        std::fs::create_dir_all(&sessions_b).unwrap();
+        b7_write_session(&sessions_a, "AlphaScenario", 80.0, false);
+        let beta = b7_write_session(&sessions_b, "BetaScenario", 85.0, false);
+
+        let mut harness = B7Harness::new(
+            sessions_a,
+            Vec2::new(1360.0, 840.0),
+            1.0,
+            UiLang::Zh,
+            false,
+        );
+        assert_eq!(
+            harness.app.history_shell.active_scenario_key,
+            Some(normalize_scenario_key("AlphaScenario"))
+        );
+        assert!(harness.text_present("AlphaScenario"));
+
+        // 切到只含另一项目的目录：标题键、报告、选中局必须同属新项目。
+        harness
+            .app
+            .apply_new_data_save_dir(root_b.path().to_path_buf(), false);
+        assert_eq!(
+            harness.app.history_shell.active_scenario_key,
+            Some(normalize_scenario_key("BetaScenario")),
+            "切目录后项目键不得滞留旧项目"
+        );
+        assert_eq!(
+            harness
+                .app
+                .current_report
+                .as_ref()
+                .map(|r| r.session_meta.scenario_name.as_str()),
+            Some("BetaScenario")
+        );
+        assert_eq!(
+            harness.app.history_shell.selected_run_id,
+            Some(RunId::Telemetry(beta))
+        );
+        assert!(harness.text_present("BetaScenario"));
+        assert!(!harness.text_present("AlphaScenario"));
+
+        // 切到空目录：选中/项目键/报告全部清零，标题回落占位。
+        harness
+            .app
+            .apply_new_data_save_dir(root_c.path().to_path_buf(), false);
+        assert!(harness.app.history_rows.is_empty());
+        assert!(harness.app.history_shell.active_scenario_key.is_none());
+        assert!(harness.app.history_shell.selected_run_id.is_none());
+        assert!(harness.app.current_report.is_none());
+        assert!(harness.text_present("选择练习项目"));
+        assert!(!harness.text_present("BetaScenario"));
     }
 
     #[test]
@@ -10623,7 +10623,7 @@ mod tests {
             canvas.top()
         );
         assert!(
-            canvas.width() >= screen.x - 172.0 - 60.0,
+            canvas.width() >= screen.x - crate::gui::nav_icons::NAV_WIDTH_EXPANDED - 60.0,
             "回放画布宽度未铺满中央区域: {} (screen {})",
             canvas.width(),
             screen.x
@@ -10654,7 +10654,7 @@ mod tests {
         }
         let visible = visible_canvas.expect("滚动后回放画布应完整进入窗口可视区");
         assert!(
-            visible.width() >= screen.x - 172.0 - 60.0 && visible.height() >= 250.0,
+            visible.width() >= screen.x - crate::gui::nav_icons::NAV_WIDTH_EXPANDED - 60.0 && visible.height() >= 250.0,
             "滚动到位后的回放视口尺寸不可用: {visible:?} (screen {screen:?})"
         );
     }

@@ -1596,7 +1596,7 @@ pub(crate) fn render_sens_lab_page(
                     // ── 顶部标题栏与纯客观 AI 裁判包操作区 ─────────────────────────────
                     ui.horizontal_wrapped(|ui| {
                         ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(tr(
                                         lang,
@@ -1616,8 +1616,8 @@ pub(crate) fn render_sens_lab_page(
                                     ui,
                                     tr(
                                         lang,
-                                        "仅客观数据导出给 AI · 零主观拟合污染",
-                                        "Objective AI Export Only · Zero Local Bias",
+                                        "仅导出客观数据 · 零主观污染",
+                                        "Objective AI Export Only",
                                     ),
                                     palette::TEXT_SECONDARY,
                                 );
@@ -2579,14 +2579,7 @@ fn render_silent_diagnosis_card(
                             .bold()
                             .color(accent),
                         );
-                        let btn_luma = 0.299 * accent.r() as f32
-                            + 0.587 * accent.g() as f32
-                            + 0.114 * accent.b() as f32;
-                        let btn_fg = if btn_luma > 170.0 {
-                            palette::TEXT_DARK
-                        } else {
-                            Color32::WHITE
-                        };
+                        let btn_fg = palette::contrast_text_on(accent);
                         if ui
                             .add(
                                 egui::Button::new(

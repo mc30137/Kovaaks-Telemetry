@@ -3067,12 +3067,7 @@ impl CoachExportPage {
             )
             .show(ctx, |ui| {
                 // 队列边栏右缘 1px 极细发丝分隔线
-                let side_rect = ui.max_rect().expand2(Vec2::splat(12.0));
-                ui.painter().vline(
-                    side_rect.right() - 0.5,
-                    side_rect.y_range(),
-                    Stroke::new(1.0, palette::BORDER),
-                );
+                crate::gui::widgets::paint_panel_edge_hairline(ui, false, Vec2::splat(12.0));
                 // 标题与刷新状态按钮
                 ui.horizontal(|ui| {
                     ui.label(

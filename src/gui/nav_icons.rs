@@ -10,17 +10,25 @@
 //! - [`NavIcon::SensLab`]   `4B` 灵敏度教练（胶囊鼠标 + 滚轮 + 0.35 透明分界线）
 //! - [`NavIcon::AiCoach`]   `5A` AI 教练（大空心四角星 + 右下实心小四角星）
 //! - [`NavIcon::Settings`]  `6B` 设置（尖顶六边螺母 + 中心圆）
+//!
+//! 另含导航折叠键 [`nav_toggle_button`]：手绘汉堡图标，展开 / 折叠两态**共用同一枚按钮**
+//! （对齐原型 `.icon-btn` 的 `28×28` + 1px 描边 + 圆角 7）。
 
 #![allow(float_literal_f32_fallback)]
 
 use eframe::egui::{self, Align, Align2, Color32, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 
+use crate::gui::i18n::{tr, UiLang};
 use crate::gui::theme::{palette, semibold_font, RichTextExt};
 
 /// 逻辑 viewBox 边长：所有图标路径坐标都在 `[0, 24]²` 内描述。
 pub(crate) const NAV_ICON_VIEWBOX: f32 = 24.0;
 /// 图标逻辑绘制区边长（与 HTML 原型一致的 `19×19` 居中矩形）。
 pub(crate) const NAV_ICON_SIZE: f32 = 19.0;
+/// 导航栏展开态宽度（生产、画廊与无头测试共用）。
+pub(crate) const NAV_WIDTH_EXPANDED: f32 = 164.0;
+/// 导航栏折叠态宽度。
+pub(crate) const NAV_WIDTH_COLLAPSED: f32 = 56.0;
 /// 线宽（viewBox 单位，1:1 对齐定稿 SVG `stroke-width="1.75"`）。
 const ICON_STROKE_VB: f32 = 1.75;
 /// AI 教练角标蓝（对齐原型 `--blue: #58b8ff`）。
@@ -56,7 +64,6 @@ pub(crate) fn map_viewbox_point(rect: Rect, x: f32, y: f32) -> Pos2 {
 }
 
 /// 目标矩形对应的屏幕线宽（viewBox 线宽按缩放比例换算）。
-#[cfg(test)]
 #[inline]
 pub(crate) fn icon_stroke_width(rect: Rect) -> f32 {
     ICON_STROKE_VB * rect.width().min(rect.height()) / NAV_ICON_VIEWBOX
@@ -92,7 +99,7 @@ impl<'a> IconBrush<'a> {
             painter,
             rect,
             scale,
-            stroke_w: ICON_STROKE_VB * scale,
+            stroke_w: icon_stroke_width(rect),
             color,
         }
     }
@@ -272,12 +279,13 @@ pub(crate) fn paint_nav_icon(painter: &egui::Painter, rect: Rect, icon: NavIcon,
     draw_icon(&brush, icon);
 }
 
-/// 解析图标颜色：选中态与原型一致用纯白配实心主题色底，未选中用次级文本灰。
-#[cfg(test)]
+/// 解析导航图标/文字前景色：选中态取强调色底上对比度最高的前景，悬停主文本色，其余次级灰。
 #[inline]
-pub(crate) fn nav_icon_color(selected: bool, _on_accent_fill: bool) -> Color32 {
+pub(crate) fn nav_icon_color(selected: bool, hovered: bool) -> Color32 {
     if selected {
-        Color32::WHITE
+        palette::on_accent_text()
+    } else if hovered {
+        palette::TEXT_PRIMARY
     } else {
         palette::TEXT_SECONDARY
     }
@@ -335,7 +343,7 @@ fn paint_collapsed_badge(ui: &egui::Ui, button: Rect, count: usize) {
         Align2::CENTER_CENTER,
         &label,
         semibold_font(ui.ctx(), 9.5),
-        Color32::WHITE,
+        palette::contrast_text_on(BADGE_BLUE),
     );
 }
 
@@ -363,13 +371,7 @@ pub(crate) fn collapsed_nav_button(
         ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
     }
 
-    let icon_col = if selected {
-        Color32::WHITE
-    } else if response.hovered() {
-        palette::TEXT_PRIMARY
-    } else {
-        palette::TEXT_SECONDARY
-    };
+    let icon_col = nav_icon_color(selected, response.hovered());
     paint_nav_icon(
         ui.painter(),
         collapsed_icon_rect(rect, badge.is_some()),
@@ -407,13 +409,7 @@ pub(crate) fn expanded_nav_button(
         ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
     }
 
-    let fg = if selected {
-        Color32::WHITE
-    } else if response.hovered() {
-        palette::TEXT_PRIMARY
-    } else {
-        palette::TEXT_SECONDARY
-    };
+    let fg = nav_icon_color(selected, response.hovered());
     let icon_rect = Rect::from_center_size(
         Pos2::new(rect.min.x + 19.5, rect.center().y),
         Vec2::splat(NAV_ICON_SIZE),
@@ -432,13 +428,13 @@ pub(crate) fn expanded_nav_button(
     if selected {
         text = text.bold();
     }
-    content.add(egui::Label::new(text).selectable(false));
+    content.add(egui::Label::new(text).truncate().selectable(false));
 
     if let Some(badge_txt) = badge {
         content.with_layout(Layout::right_to_left(Align::Center), |ui| {
             egui::Frame::none()
                 .fill(if selected {
-                    palette::tint(Color32::WHITE, 64)
+                    palette::tint(fg, 48)
                 } else {
                     BADGE_BLUE
                 })
@@ -450,7 +446,11 @@ pub(crate) fn expanded_nav_button(
                             RichText::new(badge_txt)
                                 .size(10.0)
                                 .bold()
-                                .color(Color32::WHITE),
+                                .color(if selected {
+                                    fg
+                                } else {
+                                    palette::contrast_text_on(BADGE_BLUE)
+                                }),
                         )
                         .selectable(false),
                     );
@@ -462,6 +462,65 @@ pub(crate) fn expanded_nav_button(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response
+}
+
+// ============================================================================
+// 导航折叠键（展开 / 折叠两态共用同一枚按钮）
+// ============================================================================
+
+/// 折叠键按钮边长（对齐原型 `.icon-btn` 的 `28×28`）。
+pub(crate) const NAV_TOGGLE_SIZE: f32 = 28.0;
+
+/// 导航折叠键：手绘汉堡图标按钮，展开态与折叠态共用同一枚。
+///
+/// 三条横线用 `Painter` 手绘（圆头），**不依赖字体字形**：`☰`(U+2630) 与 `«`
+/// 在本机字体链里都可能缺字或与原型风格不一致。
+pub(crate) fn nav_toggle_button(ui: &mut egui::Ui, lang: UiLang) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(NAV_TOGGLE_SIZE), Sense::click());
+    let hovered = response.hovered();
+    ui.painter().rect_filled(
+        rect,
+        Rounding::same(7.0),
+        if hovered {
+            palette::BG_CARD_ALT
+        } else {
+            palette::BG_CARD
+        },
+    );
+    ui.painter()
+        .rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.0, palette::BORDER));
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(7.0),
+            Stroke::new(1.5, palette::border_accent()),
+        );
+    }
+
+    let col = if hovered {
+        palette::TEXT_PRIMARY
+    } else {
+        palette::TEXT_SECONDARY
+    };
+    let stroke = Stroke::new(1.6, col);
+    let half = 6.0_f32;
+    for dy in [-4.0_f32, 0.0, 4.0] {
+        let y = rect.center().y + dy;
+        let a = Pos2::new(rect.center().x - half, y);
+        let b = Pos2::new(rect.center().x + half, y);
+        ui.painter().line_segment([a, b], stroke);
+        ui.painter().circle_filled(a, stroke.width * 0.5, col);
+        ui.painter().circle_filled(b, stroke.width * 0.5, col);
+    }
+
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(tr(
+        lang,
+        "展开 / 收起导航栏",
+        "Expand / Collapse Navigation",
+    ))
 }
 
 #[cfg(test)]
@@ -500,40 +559,41 @@ mod tests {
 
     #[test]
     fn test_all_six_icons_render_shapes() {
-        let ctx = egui::Context::default();
-        let out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(
-                    Pos2::ZERO,
-                    Vec2::new(400.0, 300.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let icons = [
-                        NavIcon::History,
-                        NavIcon::Overview,
-                        NavIcon::Rating,
-                        NavIcon::SensLab,
-                        NavIcon::AiCoach,
-                        NavIcon::Settings,
-                    ];
-                    for (i, icon) in icons.iter().enumerate() {
-                        let rect = Rect::from_min_size(
-                            Pos2::new(10.0 + i as f32 * 40.0, 10.0),
-                            Vec2::splat(NAV_ICON_SIZE),
-                        );
-                        paint_nav_icon(ui.painter(), rect, *icon, palette::accent());
-                    }
-                });
-            },
-        );
-        assert!(
-            out.shapes.len() >= 6,
-            "6 枚图标都应产生绘制图元，实际 {} 个",
-            out.shapes.len()
-        );
+        let icons = [
+            NavIcon::History,
+            NavIcon::Overview,
+            NavIcon::Rating,
+            NavIcon::SensLab,
+            NavIcon::AiCoach,
+            NavIcon::Settings,
+        ];
+        for icon in icons {
+            let ctx = egui::Context::default();
+            let target = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::splat(NAV_ICON_SIZE));
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_nav_icon(ui.painter(), target, icon, palette::accent());
+                    });
+                },
+            );
+            let mut bounds = Rect::NOTHING;
+            for s in &out.shapes {
+                let r = s.shape.visual_bounding_rect();
+                if r != Rect::NOTHING && r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x < 200.0 {
+                    bounds = bounds.union(r);
+                }
+            }
+            assert!(bounds.is_positive(), "{icon:?} 未产出可见图元");
+            assert!(
+                target.expand(2.0).contains_rect(bounds),
+                "{icon:?} 绘制超出目标矩形: {bounds:?} vs {target:?}"
+            );
+        }
     }
 
     #[test]
@@ -560,9 +620,9 @@ mod tests {
 
     #[test]
     fn test_nav_icon_color_follows_state() {
-        assert_eq!(nav_icon_color(true, false), Color32::WHITE);
-        assert_eq!(nav_icon_color(true, true), Color32::WHITE);
+        assert_eq!(nav_icon_color(true, false), palette::on_accent_text());
+        assert_eq!(nav_icon_color(true, true), palette::on_accent_text());
+        assert_eq!(nav_icon_color(false, true), palette::TEXT_PRIMARY);
         assert_eq!(nav_icon_color(false, false), palette::TEXT_SECONDARY);
-        assert_eq!(nav_icon_color(false, true), palette::TEXT_SECONDARY);
     }
 }

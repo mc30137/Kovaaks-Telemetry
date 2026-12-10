@@ -20,13 +20,28 @@
 
 `History` 页 7 个 Tab（从左到右）：`Heatmap & Spatial`、`8-Way Polar`、`Reaction & Kinetics`、`Smoothness & Fatigue`、`Shot Timeline`、`Progression`、`回放 / Replay`（`replay_panel.rs`，2D/3D 双模）。原 `History` 内嵌第 8 项「AI 教练」Tab（`coach_panel.rs`）已移除，AI 教练能力现统一承载于独立一级页 `AiCoach`（`coach_export.rs`）与 `output/ai coach` Python 工作区。
 
-- **统一专业 UI（简洁模式已下线，v2）**：全仓统一渲染完整 7-Tab 专业视图（`effective_ui_mode` 固定返回 `Professional`，旧 `telemetry_settings.json` 中的 `ui_mode` 字段静默兼容忽略），保留 `(?)` 悬浮注释；左侧一级导航支持折叠（`56px`）/展开（`172px`）及 `nav_icons.rs` 6 枚纯 `Painter` 线性图标；官方历史（`official_history.rs`）编译期与 `SessionSummaryEntry` 隔离，仅进入历史页（含可点击置灰 Tab 诚实降级与 `.perf` 局内曲线）及概览只读活跃提示条；右侧抽屉在中央逻辑宽 `< 680 pt` 时自动改为前景浮层，避免窄窗/`1.35x` 缩放下挤压画布。Rating 页五条张力信号（8-25Hz 震颤 / 点击瞬时牵拉 / 急停反弹张力 / 粘滞顿挫度 / 后半程紧绷累积）走 `glossary::tension_signal_help` 映射，文案以 v9 定稿为准。
+- **统一专业 UI（简洁模式已下线，v2）**：全仓统一渲染完整 7-Tab 专业视图（`effective_ui_mode` 固定返回 `Professional`，旧 `telemetry_settings.json` 中的 `ui_mode` 字段静默兼容忽略），保留 `(?)` 悬浮注释；左侧一级导航支持折叠（`56px`）/展开（`164px`）及 `nav_icons.rs` 6 枚纯 `Painter` 线性图标；官方历史（`official_history.rs`）编译期与 `SessionSummaryEntry` 隔离，仅进入历史页（含可点击置灰 Tab 诚实降级与 `.perf` 局内曲线）及概览只读活跃提示条；右侧抽屉在中央逻辑宽 `< 680 pt` 时自动改为前景浮层，避免窄窗/`1.35x` 缩放下挤压画布。Rating 页五条张力信号（8-25Hz 震颤 / 点击瞬时牵拉 / 急停反弹张力 / 粘滞顿挫度 / 后半程紧绷累积）走 `glossary::tension_signal_help` 映射，文案以 v9 定稿为准。
 - **i18n 参数顺序陷阱**：本仓库 `tr(lang, 中文, English)` —— **中文在前**。外部 Gemini 重构包里的 `theme.rs` 用的是相反顺序，直接套用会中英倒置。
 - **光束口径两层判定（`src/gui/data.rs`）**：`is_beam_tick_session` **优先采信** `report.is_beam_tracking_session`（`#[serde(default)]`），旧 JSON 才回退「批采样签名 或 `shot_events >= 300` 且四段中位 `< 35 ms`」；`is_continuous_beam_tracking = tracking_analysis.applicable && is_beam_tick_session`。`StaticSwitchingVox` 这类光束转火没有 >300 ms 跟靶段（`applicable == false`），必须仍按「光束逐 tick」处理，否则会渲染合计约 **17 ms** 的伪反应漏斗。
 - **全局 KPI 横幅**：`render_global_kpi_ribbon` 按 `KpiMetricMode`（`Click` / `BeamTracking` / `BeamSwitching`）分流第 4–6 卡，避免在光束会话下展示 `Initial On-Target 0%` 与点击牵拉空枪；第 7 卡为「准心移动速度 / Crosshair Speed」（平均 °/s 主数字 + 最高速度小字），宽度 `>= 980 px` 单行 7 列、否则 `4 + 3` 双行。顶部对局对比栏（`render_session_comparison_bar`）支持同项目任意局与一键 PB，7 卡底部显示极性着色差值，`展开全维对比` 展示 13 项 Δ/相对变化。
 - **契约注意（改 GUI 必读）**：`TabSharedContext` 出现在 `pub trait TelemetryTab` 的方法签名中，**类型本身必须保持 `pub`**，只能把字段降为 `pub(crate)`；整体降为 `pub(crate)` 会触发 E0446（private type in public interface）。
 - **构建提示**：需要覆盖更新 `target\release\kovaaks-telemetry.exe` 时，若 GUI 正在运行导致文件被占用，可直接执行 `Stop-Process -Name kovaaks-telemetry -Force -ErrorAction SilentlyContinue` 关闭程序后再构建；仅做临时门禁验证时也可使用 `CARGO_TARGET_DIR=target/gate-release`。
 - **回放页布局红线（v1.3.6）**：回放页严禁在 `ScrollArea` 内使用 `TopBottomPanel::show_inside`（须用普通垂直 Frame 顺序排版）；窗口高度 `< 920 px` 时自动折叠顶部对比栏与 KPI 横幅为单行摘要；画布宽高比 `> 2.10` 时经 `fit_fpv_viewport_aspect` 居中按 16:9 裁出 3D FPV 视口防压扁。
+- **历史页项目名唯一入口（2026-12-11）**：中央详情区顶部的当前项目标题**只允许**由 `history_shell.rs::render_scenario_trigger` 渲染（项目下拉列表、右侧抽屉行与 tooltip 除外，它们本就需要展示名称；标题式触发器：无底色无描边、hover 才出底色，右侧 `Painter` 手绘下三角，按行宽做像素级省略，hover 展示全名，点击展开项目列表）；`app.rs::render_session_header_bar` 与 `official_detail.rs::render_official_summary_header` 的**首行**不得再画场景名（首行只保留徽章与时间 / 时长；官方摘要下方仍保留分数与双轨 PB）。触发器调用点必须留在 `history_rows.is_empty()` 守卫**之外**，保证历史列表为空时页面仍有且只有一个项目名。左侧导航折叠键两态共用 `nav_icons.rs::nav_toggle_button`（同一枚手绘汉堡，`28×28` + 1px 描边 + 圆角 7），**禁止**再拆成「折叠 ☰ / 展开 «」两套分支。字体字形 `▾`(U+25BE) / `☰`(U+2630) 在本机字体链缺字（渲染成豆腐块），一律手绘。
+
+### 1.1 GUI 排版、对比度、状态收敛与防技术债细则（2026-12-11）
+
+1. **历史页选中态单一收敛**：任何改变 `history_rows` 的入口（`apply_new_data_save_dir`、AI 教练 / 存储清理删局、切换游戏目录、切换官方历史开关、官方扫描回包）一律经 `rebuild_history_rows -> app.rs::reconcile_history_selection` 校验「`selected_run_id` / `active_scenario_key` / `current_report` / `current_replay`」一致性；空列表整体清零，**禁止**绕过 `select_history_run` 直接 `load_session` 或各处手写局部回退。
+2. **实心底对比色与测试隔离**：禁止在 `palette::accent()` / 语义色实心底上写死 `Color32::WHITE` 或手写经验 luma；统一调用 `theme.rs::palette::contrast_text_on(bg)` / `on_accent_text()`（WCAG 2.1 相对亮度）；单测只测纯函数 `contrast_text_on`，**严禁**调 `palette::install` 引发并行测试竞态。
+3. **窄窗与 `1.35x` 缩放排版细则**：
+   - 手绘标题 / 预设卡（`render_scenario_trigger`、设置页配色卡）严禁无宽度限制的 `layout_no_wrap` / `painter.text` 溢出或压住右侧三角 / 徽章；必须按 `ui.available_width()` 预留右侧元素空间做像素省略或 `with_clip_rect` + 全文 tooltip。
+   - 含长胶囊的页头（如 SensLab）用 `horizontal_wrapped` 而非不换行 `horizontal`。
+   - `horizontal_wrapped` 内接 `Layout::right_to_left` 前须判断剩余宽度并用 `ui.allocate_space(Vec2::new(avail, 0.0))` 换行（**严禁**在非 `Grid` 场景调 `ui.end_row()`）。
+   - 下拉弹窗须区分「暂无历史 / 扫描中 / 无匹配」三态且支持 `Escape` 关闭；手绘可点击控件须同时处理 `hovered()` 与 `has_focus()`；导航两态角标统一走 `nav_icons::badge_label`（`999+` 封顶），折叠态状态点 tooltip 须带状态与诊断摘要。
+4. **单源常量、公共原语与测试/生产同源**：
+   - 导航栏宽度统一引用 `nav_icons::{NAV_WIDTH_EXPANDED, NAV_WIDTH_COLLAPSED}`（禁硬编码 `172.0` / `164.0`）。
+   - 1px 横向 / 面板边缘发丝线统一调 `widgets::{hairline_h, paint_panel_edge_hairline}`，禁手写 `max_rect().expand2(...)` 重复写死 `inner_margin`。
+   - 严禁保留 `#[cfg(test)]` 分叉助手或 `#[cfg_attr(not(test), allow(dead_code))]` 僵尸 UI 函数；升级组件须同步 `screenshot_gallery.rs`；无头文本断言须检查 `rect.intersect(clip).is_positive()` 防裁切假绿；`#[cfg(test)] mod tests` 须保持在文件末尾。
 
 ---
 

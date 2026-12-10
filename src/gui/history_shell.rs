@@ -24,7 +24,7 @@ use crate::gui::official_history::{
     DisplaySourceBadge, DualPbSummary, FeatureUnavailableReason, HistoryRunRow, RunId,
 };
 use crate::gui::tabs::ActiveTabId;
-use crate::gui::theme::{palette, type_scale, RichTextExt};
+use crate::gui::theme::{palette, semibold_font, type_scale, RichTextExt};
 use crate::gui::widgets::{
     render_mini_pill, render_segmented_pill_bar, show_inset, truncate_str,
 };
@@ -199,196 +199,331 @@ fn filter_drawer_rows<'a>(
         .collect()
 }
 
-/// 渲染历史页顶部场景切换条、趋势口径开关、指标切换芯片及窄窗抽屉开关。
-pub(crate) fn render_history_top_controls(
+/// 项目名触发器字号（对齐原型 `.scenario-trigger` 的 `19.5px`）。
+const SCENARIO_TRIGGER_FONT: f32 = 19.5;
+/// 触发器右侧手绘下三角的宽度（对齐原型 `▾` 的 `12px`）。
+const SCENARIO_TRIGGER_CARET: f32 = 12.0;
+/// 名称与三角之间的间距（对齐原型 `gap: 7px`）。
+const SCENARIO_TRIGGER_GAP: f32 = 7.0;
+/// 触发器左右内边距（hover 底色内缩，避免文字贴边）。
+const SCENARIO_TRIGGER_PAD_X: f32 = 6.0;
+/// 触发器上下内边距。
+const SCENARIO_TRIGGER_PAD_Y: f32 = 2.0;
+
+/// 在 `center` 处绘制一枚朝下的实心小三角（宽 `width`，高约 `width * 0.62`）。
+///
+/// 三角一律用 `Painter` 手绘，**不依赖字体字形**：`▾`(U+25BE) 在本机字体链
+/// （Segoe UI → 微软雅黑 → egui 内置）里缺字，会被渲染成空心豆腐块。
+fn paint_caret_down(painter: &egui::Painter, center: Pos2, width: f32, color: Color32) {
+    let half_w = width * 0.5;
+    let half_h = width * 0.31;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x - half_w, center.y - half_h),
+            Pos2::new(center.x + half_w, center.y - half_h),
+            Pos2::new(center.x, center.y + half_h),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// 渲染历史页**唯一**的项目名入口：标题式触发器（无底色无描边，hover 才出底色）
+/// + 右侧手绘下三角，点击切换 [`HistoryShellState::scenario_popup_open`]。
+///
+/// 视觉对齐原型 `.scenario-trigger`。本函数**只画触发器本身**，下拉列表见
+/// [`render_scenario_popup`]；调用方必须把它与 [`render_history_top_controls`]
+/// 放进同一个 `horizontal_wrapped`（保持与原型一致的单行布局，不额外占用垂直空间），
+/// 并在「历史列表为空」时也调用，保证历史页任何状态下都只有一个可切换的项目名。
+pub(crate) fn render_scenario_trigger(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    state: &mut HistoryShellState,
+    active_scenario_name: &str,
+) {
+    let full_name = active_scenario_name.trim().to_string();
+    let mut display = if full_name.is_empty() {
+        tr(lang, "选择练习项目", "Select Scenario").to_string()
+    } else {
+        truncate_str(active_scenario_name, 34)
+    };
+    let font = semibold_font(ui.ctx(), SCENARIO_TRIGGER_FONT);
+    // 按整行可用宽度预留三角与内边距后做像素级省略，保证右侧三角永不被裁掉
+    let max_text_w = (ui.available_width()
+        - SCENARIO_TRIGGER_PAD_X * 2.0
+        - SCENARIO_TRIGGER_GAP
+        - SCENARIO_TRIGGER_CARET)
+        .max(48.0);
+    let mut galley = ui
+        .painter()
+        .layout_no_wrap(display.clone(), font.clone(), palette::TEXT_PRIMARY);
+    while galley.size().x > max_text_w && display.chars().count() > 1 {
+        display = display.trim_end_matches('…').to_string();
+        display.pop();
+        display.push('…');
+        galley = ui
+            .painter()
+            .layout_no_wrap(display.clone(), font.clone(), palette::TEXT_PRIMARY);
+    }
+    let desired = Vec2::new(
+        galley.size().x
+            + SCENARIO_TRIGGER_GAP
+            + SCENARIO_TRIGGER_CARET
+            + SCENARIO_TRIGGER_PAD_X * 2.0,
+        galley.size().y + SCENARIO_TRIGGER_PAD_Y * 2.0,
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, Rounding::same(7.0), palette::BG_CARD);
+        }
+        let text_pos = Pos2::new(
+            rect.min.x + SCENARIO_TRIGGER_PAD_X,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter()
+            .galley(text_pos, galley.clone(), palette::TEXT_PRIMARY);
+        let caret_center = Pos2::new(
+            rect.min.x
+                + SCENARIO_TRIGGER_PAD_X
+                + galley.size().x
+                + SCENARIO_TRIGGER_GAP
+                + SCENARIO_TRIGGER_CARET * 0.5,
+            rect.center().y,
+        );
+        paint_caret_down(
+            ui.painter(),
+            caret_center,
+            SCENARIO_TRIGGER_CARET,
+            palette::TEXT_SECONDARY,
+        );
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                Rounding::same(7.0),
+                Stroke::new(1.5, palette::border_accent()),
+            );
+        }
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hint = tr(lang, "点击切换练习项目", "Click to switch scenario");
+    let tip = if full_name.is_empty() {
+        hint.to_string()
+    } else {
+        format!("{full_name}\n{hint}")
+    };
+    if resp.on_hover_text(tip).clicked() {
+        state.scenario_popup_open = !state.scenario_popup_open;
+    }
+}
+
+/// 渲染项目名触发器的下拉列表（即时搜索 + 按最近游玩置顶），仅在弹窗打开时绘制。
+///
+/// 必须由调用方放在**触发器所在行之后**渲染，保证列表紧贴名称下方。
+pub(crate) fn render_scenario_popup(
     ui: &mut egui::Ui,
     lang: UiLang,
     rows: &[HistoryRunRow],
     state: &mut HistoryShellState,
-    active_scenario_name: &str,
-    docked_drawer: bool,
-    official_scanning: bool,
     action_out: &mut Option<HistoryShellAction>,
+    official_scanning: bool,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-        let scen_btn_label = if active_scenario_name.trim().is_empty() {
-            tr(lang, "选择练习项目 ▾", "Select Scenario ▾").to_string()
-        } else {
-            format!("{} ▾", truncate_str(active_scenario_name, 34))
-        };
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new(scen_btn_label)
-                        .size(type_scale::SECTION_TITLE)
-                        .bold()
-                        .color(palette::TEXT_PRIMARY),
-                )
-                .fill(palette::BG_CARD)
-                .stroke(Stroke::new(1.0, palette::BORDER))
-                .rounding(Rounding::same(8.0)),
-            )
-            .clicked()
-        {
-            state.scenario_popup_open = !state.scenario_popup_open;
-        }
-
-        // 趋势口径开关
-        let scope_label = if state.trend_include_official {
-            tr(lang, "趋势含官方历史", "Trend: All Sources")
-        } else {
-            tr(lang, "仅完整遥测趋势", "Trend: Complete Only")
-        };
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new(scope_label)
-                        .size(type_scale::CAPTION)
-                        .color(if state.trend_include_official {
-                            palette::TEXT_SECONDARY
-                        } else {
-                            palette::accent()
-                        }),
-                )
-                .fill(if state.trend_include_official {
-                    palette::BG_CARD
+    if !state.scenario_popup_open {
+        return;
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.scenario_popup_open = false;
+        return;
+    }
+    ui.add_space(4.0);
+    show_inset(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "按最近游玩排序：", "Recent Scenarios:"))
+                    .size(type_scale::CAPTION)
+                    .color(palette::TEXT_SECONDARY),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.scenario_popup_search)
+                    .hint_text(tr(lang, "即时搜索项目…", "Search scenario…"))
+                    .desired_width((ui.available_width() - 170.0).clamp(110.0, 220.0)),
+            );
+            if ui.small_button(tr(lang, "关闭", "Close")).clicked() {
+                state.scenario_popup_open = false;
+            }
+        });
+        ui.add_space(4.0);
+        let q = state.scenario_popup_search.trim().to_ascii_lowercase();
+        let list = collect_scenario_popup_list(rows);
+        if list.is_empty() {
+            ui.label(
+                RichText::new(if official_scanning {
+                    tr(lang, "正在扫描官方历史记录…", "Scanning official history…")
                 } else {
-                    palette::accent_soft(22)
+                    tr(lang, "暂无历史记录", "No history yet")
                 })
-                .stroke(Stroke::new(
-                    1.0,
-                    if state.trend_include_official {
-                        palette::BORDER
-                    } else {
-                        palette::border_accent()
-                    },
-                ))
-                .rounding(Rounding::same(7.0)),
-            )
-            .clicked()
+                .size(type_scale::CAPTION)
+                .color(palette::TEXT_MUTED),
+            );
+        } else if !q.is_empty()
+            && !list
+                .iter()
+                .any(|it| it.display_name.to_ascii_lowercase().contains(&q))
         {
-            state.trend_include_official = !state.trend_include_official;
-        }
-
-        if official_scanning {
-            render_mini_pill(
-                ui,
-                tr(lang, "扫描官方记录…", "Scanning official…"),
-                palette::TEAL,
+            ui.label(
+                RichText::new(tr(lang, "没有匹配的项目", "No matching scenarios"))
+                    .size(type_scale::CAPTION)
+                    .color(palette::TEXT_MUTED),
             );
         }
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !docked_drawer {
-                let drawer_btn_lbl = if state.narrow_drawer_open {
-                    tr(lang, "收起记录列表", "Hide Runs")
-                } else {
-                    tr(lang, "记录列表", "Runs")
-                };
-                if ui.small_button(drawer_btn_lbl).clicked() {
-                    state.narrow_drawer_open = !state.narrow_drawer_open;
-                }
-            }
-            egui::Frame::none()
-                .fill(palette::BG_CARD_ALT)
-                .stroke(Stroke::new(1.0, palette::BORDER))
-                .rounding(Rounding::same(8.0))
-                .inner_margin(Margin::symmetric(2.0, 1.0))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
-                    for (metric, lbl) in [
-                        (HistoryTrendMetric::Ttk, "TTK"),
-                        (HistoryTrendMetric::Accuracy, tr(lang, "命中率", "Acc")),
-                        (HistoryTrendMetric::Score, tr(lang, "分数", "Score")),
-                    ] {
-                        let active = state.trend_metric == metric;
-                        let btn = egui::Button::new(
-                            RichText::new(lbl)
-                                .size(type_scale::CAPTION)
-                                .bold()
-                                .color(if active {
-                                    palette::TEXT_PRIMARY
-                                } else {
-                                    palette::TEXT_MUTED
-                                }),
-                        )
-                        .fill(if active {
-                            palette::BG_RAISED
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(if active {
-                            Stroke::new(1.0, palette::BORDER_STRONG)
-                        } else {
-                            Stroke::NONE
-                        })
-                        .rounding(Rounding::same(6.0));
-                        if ui.add(btn).clicked() {
-                            state.trend_metric = metric;
-                        }
+        egui::ScrollArea::vertical()
+            .id_source("history_scenario_popup_scroll")
+            .max_height(210.0)
+            .show(ui, |ui| {
+                for item in list {
+                    if !q.is_empty() && !item.display_name.to_ascii_lowercase().contains(&q) {
+                        continue;
                     }
-                });
-        });
-    });
-
-    if state.scenario_popup_open {
-        ui.add_space(4.0);
-        show_inset(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr(lang, "按最近游玩排序：", "Recent Scenarios:"))
-                        .size(type_scale::CAPTION)
-                        .color(palette::TEXT_SECONDARY),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.scenario_popup_search)
-                        .hint_text(tr(lang, "即时搜索项目…", "Search scenario…"))
-                        .desired_width(220.0),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button(tr(lang, "关闭", "Close")).clicked() {
+                    let is_cur =
+                        state.active_scenario_key.as_deref() == Some(item.scenario_key.as_str());
+                    let pb_txt = if item.best_score.is_finite() {
+                        format!("PB {:.1}", item.best_score)
+                    } else {
+                        "PB —".to_string()
+                    };
+                    let label = format!(
+                        "{}  ·  {} ({}:{} / {}:{})  ·  {}",
+                        item.display_name,
+                        item.total_count,
+                        tr(lang, "完整", "Full"),
+                        item.complete_count,
+                        tr(lang, "官方", "Off"),
+                        item.official_count,
+                        pb_txt
+                    );
+                    if ui.selectable_label(is_cur, label).clicked() {
                         state.scenario_popup_open = false;
+                        *action_out = Some(HistoryShellAction::SelectScenario(item.scenario_key));
                     }
-                });
+                }
             });
-            ui.add_space(4.0);
-            let q = state.scenario_popup_search.trim().to_ascii_lowercase();
-            let list = collect_scenario_popup_list(rows);
-            egui::ScrollArea::vertical()
-                .id_source("history_scenario_popup_scroll")
-                .max_height(210.0)
-                .show(ui, |ui| {
-                    for item in list {
-                        if !q.is_empty() && !item.display_name.to_ascii_lowercase().contains(&q) {
-                            continue;
-                        }
-                        let is_cur = state.active_scenario_key.as_deref()
-                            == Some(item.scenario_key.as_str());
-                        let pb_txt = if item.best_score.is_finite() {
-                            format!("PB {:.1}", item.best_score)
-                        } else {
-                            "PB —".to_string()
-                        };
-                        let label = format!(
-                            "{}  ·  {} ({}:{} / {}:{})  ·  {}",
-                            item.display_name,
-                            item.total_count,
-                            tr(lang, "完整", "Full"),
-                            item.complete_count,
-                            tr(lang, "官方", "Off"),
-                            item.official_count,
-                            pb_txt
-                        );
-                        if ui.selectable_label(is_cur, label).clicked() {
-                            state.scenario_popup_open = false;
-                            *action_out =
-                                Some(HistoryShellAction::SelectScenario(item.scenario_key));
-                        }
-                    }
-                });
-        });
+    });
+}
+
+/// 渲染历史页顶部趋势口径开关、指标切换芯片及窄窗抽屉开关（项目名入口见 [`render_scenario_trigger`]）。
+///
+/// 三个开关都只改写 [`HistoryShellState`]，不产生 [`HistoryShellAction`]。
+/// **不自带横向行**：由调用方与 [`render_scenario_trigger`] 放进同一个 `horizontal_wrapped`，
+/// 保证名称与控件同处一行（与原型一致，不额外占用垂直空间）。
+pub(crate) fn render_history_top_controls(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    state: &mut HistoryShellState,
+    docked_drawer: bool,
+    official_scanning: bool,
+) {
+    // 趋势口径开关
+    let scope_label = if state.trend_include_official {
+        tr(lang, "趋势含官方历史", "Trend: All Sources")
+    } else {
+        tr(lang, "仅完整遥测趋势", "Trend: Complete Only")
+    };
+    if ui
+        .add(
+            egui::Button::new(RichText::new(scope_label).size(type_scale::CAPTION).color(
+                if state.trend_include_official {
+                    palette::TEXT_SECONDARY
+                } else {
+                    palette::accent()
+                },
+            ))
+            .fill(if state.trend_include_official {
+                palette::BG_CARD
+            } else {
+                palette::accent_soft(22)
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if state.trend_include_official {
+                    palette::BORDER
+                } else {
+                    palette::border_accent()
+                },
+            ))
+            .rounding(Rounding::same(7.0)),
+        )
+        .clicked()
+    {
+        state.trend_include_official = !state.trend_include_official;
     }
+
+    if official_scanning {
+        render_mini_pill(
+            ui,
+            tr(lang, "扫描官方记录…", "Scanning official…"),
+            palette::TEAL,
+        );
+    }
+
+    // 剩余宽度不足以容纳右侧控件组时先显式换行，避免与左侧控件挤压重叠
+    let right_group_min_w = if docked_drawer { 180.0 } else { 250.0 };
+    if ui.available_width() < right_group_min_w {
+        ui.allocate_space(Vec2::new(ui.available_width().max(0.0), 0.0));
+    }
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if !docked_drawer {
+            let drawer_btn_lbl = if state.narrow_drawer_open {
+                tr(lang, "收起记录列表", "Hide Runs")
+            } else {
+                tr(lang, "记录列表", "Runs")
+            };
+            if ui.small_button(drawer_btn_lbl).clicked() {
+                state.narrow_drawer_open = !state.narrow_drawer_open;
+            }
+        }
+        egui::Frame::none()
+            .fill(palette::BG_CARD_ALT)
+            .stroke(Stroke::new(1.0, palette::BORDER))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(2.0, 1.0))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                for (metric, lbl) in [
+                    (HistoryTrendMetric::Ttk, "TTK"),
+                    (HistoryTrendMetric::Accuracy, tr(lang, "命中率", "Acc")),
+                    (HistoryTrendMetric::Score, tr(lang, "分数", "Score")),
+                ] {
+                    let active = state.trend_metric == metric;
+                    let btn = egui::Button::new(
+                        RichText::new(lbl)
+                            .size(type_scale::CAPTION)
+                            .bold()
+                            .color(if active {
+                                palette::TEXT_PRIMARY
+                            } else {
+                                palette::TEXT_MUTED
+                            }),
+                    )
+                    .fill(if active {
+                        palette::BG_RAISED
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if active {
+                        Stroke::new(1.0, palette::BORDER_STRONG)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .rounding(Rounding::same(6.0));
+                    if ui.add(btn).clicked() {
+                        state.trend_metric = metric;
+                    }
+                }
+            });
+    });
 }
 
 /// 渲染左主画布上半区的多局趋势图（任务包 B3a 精修版，绘图实现在 `history_trend` 子模块）。
@@ -1156,10 +1291,10 @@ mod tests {
     #[test]
     fn should_dock_right_drawer_respects_narrow_and_135x_zoom_width() {
         // 900px 窗口 × 1.35x 缩放扣掉 172px 导航 = 494.6pt < 680pt -> 必须折叠
-        let central_narrow = (900.0 / 1.35) - 172.0;
+        let central_narrow = (900.0 / 1.35) - crate::gui::nav_icons::NAV_WIDTH_EXPANDED;
         assert!(!should_dock_right_drawer(central_narrow));
         // 1360px 默认窗口扣掉 172px 导航 = 1188pt >= 680pt -> 常驻右栏
-        assert!(should_dock_right_drawer(1360.0 - 172.0));
+        assert!(should_dock_right_drawer(1360.0 - crate::gui::nav_icons::NAV_WIDTH_EXPANDED));
     }
 
     #[test]
@@ -1240,16 +1375,12 @@ mod tests {
         let _ = ctx.run(raw_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut action = None;
-                render_history_top_controls(
-                    ui,
-                    UiLang::Zh,
-                    &rows,
-                    &mut state,
-                    "1wall 6targets small",
-                    true,
-                    false,
-                    &mut action,
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    render_scenario_trigger(ui, UiLang::Zh, &mut state, "1wall 6targets small");
+                    render_history_top_controls(ui, UiLang::Zh, &mut state, true, false);
+                });
+                render_scenario_popup(ui, UiLang::Zh, &rows, &mut state, &mut action, false);
                 render_history_trend_strip(
                     ui,
                     UiLang::Zh,
@@ -1289,6 +1420,87 @@ mod tests {
     }
 
     // —— 包 B3b：右侧控制抽屉的只读聚合、过滤与交互契约 ——
+
+    fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(items) => items.iter().for_each(|s| collect_shape_texts(s, out)),
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn test_long_scenario_trigger_clamps_to_narrow_width_and_popup_empty_states() {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        let long_name = "这是一个非常非常长的中文练习项目名称用来验证窄栏下的像素级省略与三角不溢出的情况第二段";
+        let mut state = HistoryShellState::default();
+        let mut raw_input = egui::RawInput::default();
+        raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0)));
+        let out = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let origin_x = ui.min_rect().min.x;
+                ui.allocate_ui(Vec2::new(260.0, 80.0), |ui| {
+                    render_scenario_trigger(ui, UiLang::Zh, &mut state, long_name);
+                });
+                let _ = origin_x;
+            });
+        });
+        let panel_left = 8.0_f32;
+        for clipped in &out.shapes {
+            let r = clipped.shape.visual_bounding_rect();
+            if r == Rect::NOTHING || !r.is_finite() {
+                continue;
+            }
+            // 触发器（含三角）必须收在 260pt 宽的槽位内（容许面板内边距与抗锯齿）。
+            if r.min.x >= panel_left && r.height() < 60.0 && r.width() < 400.0 {
+                assert!(
+                    r.max.x <= panel_left + 260.0 + 2.0,
+                    "触发器图元溢出 260pt 槽位: {r:?}"
+                );
+            }
+        }
+
+        // 弹窗空态：无历史 / 扫描中 / 搜索零匹配。
+        let render_popup = |rows: &[HistoryRunRow], search: &str, scanning: bool| -> Vec<String> {
+            let ctx = egui::Context::default();
+            configure_visuals_and_fonts(&ctx);
+            let mut st = HistoryShellState {
+                scenario_popup_open: true,
+                scenario_popup_search: search.to_string(),
+                ..Default::default()
+            };
+            let mut raw_input = egui::RawInput::default();
+            raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0)));
+            let mut action = None;
+            let out = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_scenario_popup(ui, UiLang::Zh, rows, &mut st, &mut action, scanning);
+                });
+            });
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                collect_shape_texts(&c.shape, &mut texts);
+            }
+            texts
+        };
+        assert!(render_popup(&[], "", false)
+            .iter()
+            .any(|t| t.contains("暂无历史记录")));
+        assert!(render_popup(&[], "", true)
+            .iter()
+            .any(|t| t.contains("正在扫描官方历史记录")));
+        let rows = vec![mk_row(
+            RunId::Telemetry(PathBuf::from("a.json")),
+            "Pasu",
+            1000,
+            100.0,
+            DisplaySourceBadge::Complete,
+        )];
+        assert!(render_popup(&rows, "zzz_not_found", false)
+            .iter()
+            .any(|t| t.contains("没有匹配的项目")));
+    }
 
     #[test]
     fn summarize_drawer_rows_ignores_empty_runs_and_non_finite() {

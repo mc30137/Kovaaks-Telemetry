@@ -105,15 +105,9 @@ pub(crate) fn render_official_summary_header(
     action_out: &mut Option<HistoryShellAction>,
 ) {
     show_card(ui, |ui| {
-        // 第一行：场景名 + 来源徽章 + 时间
+        // 第一行：来源徽章 + 时间（项目名由历史页顶部触发器唯一渲染，此处不得再画）
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(
-                RichText::new(&row.scenario_name)
-                    .size(type_scale::SECTION_TITLE)
-                    .bold()
-                    .color(palette::TEXT_PRIMARY),
-            );
             let (badge_txt, badge_col) = source_badge(lang, row.badge);
             render_mini_pill(ui, badge_txt, badge_col).on_hover_text(tr(
                 lang,
