@@ -1722,6 +1722,7 @@ pub(crate) fn collect_same_scenario_comparison_candidates<'a>(
         .filter(|entry| {
             !entry.is_synthetic
                 && !entry.is_empty_run
+                && !entry.is_backfill
                 && normalize_scenario_key(&entry.scenario_name) == target_key
         })
         .collect();

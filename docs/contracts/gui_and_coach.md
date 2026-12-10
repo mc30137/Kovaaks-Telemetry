@@ -14,13 +14,13 @@
 | `Overview` | `pages/overview.rs::render_overview_page` | Bento 图表仪表盘（见第 2 节） |
 | `Rating` | `pages/rating.rs::render_rating_page` | 应用内六维雷达 / 分项评分 / 手部紧张度（严禁写入导出 JSON） |
 | `SensLab` | `sens_lab.rs::render_sens_lab_page` | 灵敏度教练 / 灵敏度实验室（见第 3 节） |
-| `History` | `app.rs` + `tabs/*` | 左侧对局边栏 + 右侧 7-Tab 3D 遥测看板（第 7 项为「回放」） |
+| `History` | `app.rs` + `history_shell.rs` + `tabs/*` | 顶部多局趋势（`history_trend.rs`）、右侧响应式控制抽屉、7-Tab 3D 遥测看板与官方局只读详情（`official_detail.rs`） |
 | `AiCoach` | `coach_export.rs` | 独立双栏 AI 教练工作台（左侧可勾选对局边栏 + 右侧今日练习清单与导出工作区） |
 | `Settings` | `app.rs::render_settings_page` + `settings.rs` | 数据目录 / AI Coach 工作区 / 启动方式 / 硬件档案 |
 
 `History` 页 7 个 Tab（从左到右）：`Heatmap & Spatial`、`8-Way Polar`、`Reaction & Kinetics`、`Smoothness & Fatigue`、`Shot Timeline`、`Progression`、`回放 / Replay`（`replay_panel.rs`，2D/3D 双模）。原 `History` 内嵌第 8 项「AI 教练」Tab（`coach_panel.rs`）已移除，AI 教练能力现统一承载于独立一级页 `AiCoach`（`coach_export.rs`）与 `output/ai coach` Python 工作区。
 
-- **双模 UI 可见性**：`Simple`（默认）仅渲染 `Heatmap / Replay` 两个 History Tab，**不显示逐发时序与高阶 Tab**；`Professional` 恢复完整 7 Tab。两模式都保留 `(?)` 悬浮注释；Rating 页五条张力信号（8-25Hz 震颤 / 点击瞬时牵拉 / 急停反弹张力 / 粘滞顿挫度 / 后半程紧绷累积）走 `glossary::tension_signal_help` 映射，文案以 v9 定稿为准。
+- **统一专业 UI（简洁模式已下线，v2）**：全仓统一渲染完整 7-Tab 专业视图（`effective_ui_mode` 固定返回 `Professional`，旧 `telemetry_settings.json` 中的 `ui_mode` 字段静默兼容忽略），保留 `(?)` 悬浮注释；左侧一级导航支持折叠（`56px`）/展开（`172px`）及 `nav_icons.rs` 6 枚纯 `Painter` 线性图标；官方历史（`official_history.rs`）编译期与 `SessionSummaryEntry` 隔离，仅进入历史页（含可点击置灰 Tab 诚实降级与 `.perf` 局内曲线）及概览只读活跃提示条；右侧抽屉在中央逻辑宽 `< 680 pt` 时自动改为前景浮层，避免窄窗/`1.35x` 缩放下挤压画布。Rating 页五条张力信号（8-25Hz 震颤 / 点击瞬时牵拉 / 急停反弹张力 / 粘滞顿挫度 / 后半程紧绷累积）走 `glossary::tension_signal_help` 映射，文案以 v9 定稿为准。
 - **i18n 参数顺序陷阱**：本仓库 `tr(lang, 中文, English)` —— **中文在前**。外部 Gemini 重构包里的 `theme.rs` 用的是相反顺序，直接套用会中英倒置。
 - **光束口径两层判定（`src/gui/data.rs`）**：`is_beam_tick_session` **优先采信** `report.is_beam_tracking_session`（`#[serde(default)]`），旧 JSON 才回退「批采样签名 或 `shot_events >= 300` 且四段中位 `< 35 ms`」；`is_continuous_beam_tracking = tracking_analysis.applicable && is_beam_tick_session`。`StaticSwitchingVox` 这类光束转火没有 >300 ms 跟靶段（`applicable == false`），必须仍按「光束逐 tick」处理，否则会渲染合计约 **17 ms** 的伪反应漏斗。
 - **全局 KPI 横幅**：`render_global_kpi_ribbon` 按 `KpiMetricMode`（`Click` / `BeamTracking` / `BeamSwitching`）分流第 4–6 卡，避免在光束会话下展示 `Initial On-Target 0%` 与点击牵拉空枪；第 7 卡为「准心移动速度 / Crosshair Speed」（平均 °/s 主数字 + 最高速度小字），宽度 `>= 980 px` 单行 7 列、否则 `4 + 3` 双行。顶部对局对比栏（`render_session_comparison_bar`）支持同项目任意局与一键 PB，7 卡底部显示极性着色差值，`展开全维对比` 展示 13 项 Δ/相对变化。
@@ -46,7 +46,7 @@
 
 - **定高卡片契约**：`bento_card(ui, height, contents)` **必须用 `allocate_ui_with_layout` 显式分配固定高度**，不能只设 `set_min_height`——`Layout::bottom_up` 会吃掉剩余高度，在 `ui.columns` 中只设 min_height 会把微卡片撑到 **872 px**（实测）。内层 Frame 再 `set_min_height(height - 24.0)`（扣除上下各 12 px `inner_margin`）；卡片内画布高度一律由 `ui.available_height()` 推导并 `clamp`，不要写死。
 - **回归守卫**：`pages::overview::tests::test_overview_bento_cards_keep_fixed_heights` 断言所有卡片高度 ≤ `320 px` 且两张模块卡等高，**不要删这条测试**。
-- **自然日键统一走 UTC**：`SessionSummaryEntry::date_day` 由 `format_epoch_ms_short_utc` 生成，日历「今天」、统计图范围、`runs_per_day` 全部用 `today_days_utc()` 的 UTC 自然日，与历史记录日期筛选、连续训练天数完全一致。副作用：UTC+8 用户凌晨（00:00–08:00）训练会归到前一 UTC 日；**不要单独把日历改成本地时区**。
+- **自然日键统一走本地时区（底层去重/排序走 UTC `epoch_ms`）**：`SessionSummaryEntry::date_day` 与 `HistoryRunRow::date_day` 均由 `format_epoch_ms_short_local` / `format_epoch_ms_date_local` 生成，日历「今天」、统计图范围、`runs_per_day` 全部用 `today_days_local()` 的本地自然日，与历史记录日期筛选、连续训练天数及 `sessions/YYYY-MM-DD/` 归档目录完全一致；跨源去重与排序底层统一走 UTC `epoch_ms`。
 - **日期工具**：`parse_ymd_days`（`"YYYY-MM-DD"` → 自 1970-01-01 连续天数）与 `civil_from_days` / `format_day_key` 严格互逆；`weekday_mon0` 以周一为 0。
 - **日历配色**：`goal_cell_color(runs, goal)` —— 无训练 `BG_CARD_ALT` 灰；`0 < ratio < 1` 由 `rgb(62,66,78)` 线性插值到 `ORANGE`；`ratio >= 1` 为 `GREEN`。今天描 `BORDER_ACCENT` 青边，未来日只留暗轮廓。日期数字随底色取 `TEXT_DARK`（ratio ≥ 0.6）/ `TEXT_PRIMARY` / `TEXT_MUTED`；当日局数走独立常量 `CALENDAR_COUNT_CHIP`（`from_rgba_premultiplied(8,9,11,175)`）+ `CALENDAR_COUNT_TEXT`（`palette::CYAN`），保证四种底上亮度差均 > 95。**`Color32::from_rgba_unmultiplied` 在锁定 egui 版本里不是 const fn**。
 - **每日目标局数持久化**：`AppSettings.daily_goal_runs: u32`（`#[serde(default)]`，`0` = 未设置），经 `effective_daily_goal_runs()` 回退 20 并钳制 `1..=200`，落盘 `telemetry_settings.json`。UI 改动置 `PageNavActions.daily_goal_changed`，由 `app.rs::apply_page_nav_actions` 写盘——**页面函数不直接碰设置文件**。

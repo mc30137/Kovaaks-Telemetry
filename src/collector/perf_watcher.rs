@@ -239,6 +239,23 @@ pub fn detect_kovaaks_game_dir() -> Option<PathBuf> {
     result
 }
 
+/// 解析用于官方历史只读扫描的 `(performances, stats)` 目录对。
+///
+/// 优先使用显式传入的 `custom_game_dir`，未提供或无效时回退 `detect_kovaaks_game_dir()`；
+/// 仅当 `performances` 或 `stats` 至少有一个存在时返回 `Some((perf_dir, stats_dir))`。
+pub fn resolve_kovaaks_score_dirs(custom_game_dir: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    let resolved = custom_game_dir
+        .and_then(check_fps_aim_trainer_dir)
+        .or_else(detect_kovaaks_game_dir)?;
+    let perf_dir = resolved.join("performances");
+    let stats_dir = resolved.join("stats");
+    if perf_dir.is_dir() || stats_dir.is_dir() {
+        Some((perf_dir, stats_dir))
+    } else {
+        None
+    }
+}
+
 /// Stats.csv 可能比同局 `.perf` 早约 1ms 落盘（见 AGENTS.md 瓶颈 1）。
 /// 发现新 CSV 后先等待该宽限期，让 `.perf` 有机会先被解析，避免提前排空环形缓冲。
 const CSV_PERF_GRACE: Duration = Duration::from_secs(3);
@@ -1094,38 +1111,103 @@ fn open_finished_score(path: &Path) -> std::io::Result<fs::File> {
     options.open(path)
 }
 
+/// `.perf` 逐秒分段统计桶（仅用于历史局内曲线按需展示，不写入 `OfficialPerfSummary` 冻结字段）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PerfSecondBucket {
+    pub sec: u32,
+    pub shots_fired: u32,
+    pub shots_hit: u32,
+    pub shots_missed: u32,
+    pub kills: u32,
+    pub score_delta: f32,
+    pub accuracy_pct: Option<f32>,
+}
+
+/// `.perf` 完整解码结果（汇总 + 逐秒事件时间轴）。
+#[derive(Debug, Clone, Default)]
+pub struct PerfDecodedRun {
+    pub summary: OfficialPerfSummary,
+    pub timeline: Vec<PerfSecondBucket>,
+    pub time_scale: f32,
+    pub has_timed_events: bool,
+    /// 实际逐秒事件到达的最大墙钟秒数（0.0 表示无带时间戳事件）。
+    pub observed_last_wall_sec: f64,
+}
+
 /// Native wire-format Protobuf parser for KovaaK's `*.perf` (`performance.proto` v1).
 pub fn parse_perf_protobuf(path: &Path) -> Result<OfficialPerfSummary, String> {
+    parse_perf_protobuf_inner(path, false).map(|r| r.summary)
+}
+
+/// 解析 `.perf` 文件并返回汇总与逐秒事件曲线（按需调用，不修改实时 `PerfWatcher` 状态）。
+pub fn parse_perf_protobuf_with_timeline(path: &Path) -> Result<PerfDecodedRun, String> {
+    parse_perf_protobuf_inner(path, true)
+}
+
+fn parse_perf_protobuf_inner(path: &Path, collect_timeline: bool) -> Result<PerfDecodedRun, String> {
     use std::io::Read;
     let mut blob = Vec::new();
     open_finished_score(path)
         .and_then(|mut f| f.read_to_end(&mut blob))
         .map_err(|e| e.to_string())?;
-    let mut summary = parse_perf_proto(&blob)?;
+    let mut decoded = parse_perf_proto_detailed(&blob, collect_timeline)?;
+    decoded.summary.wall_end_epoch_ms = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok());
+    if decoded.summary.timestamp_utc.is_empty() {
+        // 缺少开局时间时由文件落盘时刻估算，墙钟结束锚点单独保留。
+        if let Some(end) = decoded
+            .summary
+            .wall_end_epoch_ms
+            .and_then(|ms| u64::try_from(ms).ok())
+        {
+            let duration = if decoded.summary.duration_sec <= 300.0 {
+                decoded.summary.duration_sec
+            } else {
+                0.0
+            };
+            decoded.summary.timestamp_utc =
+                format_epoch_ms_iso8601(end.saturating_sub((duration * 1000.0) as u64));
+        }
+    }
+    Ok(decoded)
+}
+
+/// 只读解析独立 `Stats.csv`（用于官方历史补全，不触发实时配对）。
+pub fn parse_stats_csv_standalone(path: &Path) -> Result<OfficialPerfSummary, String> {
+    let mut summary = OfficialPerfSummary {
+        perf_file_matched: false,
+        duration_sec: 60.0,
+        ..Default::default()
+    };
+    enrich_from_stats_csv(path, &mut summary)?;
     summary.wall_end_epoch_ms = fs::metadata(path)
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_millis()).ok());
     if summary.timestamp_utc.is_empty() {
-        // 缺少开局时间时由文件落盘时刻估算，墙钟结束锚点单独保留。
         if let Some(end) = summary
             .wall_end_epoch_ms
             .and_then(|ms| u64::try_from(ms).ok())
         {
-            let duration = if summary.duration_sec <= 300.0 {
-                summary.duration_sec
-            } else {
-                0.0
-            };
+            let pause_sec = summary.pauses.map(|(_, d)| d).unwrap_or(0.0);
+            let span_sec = (summary.duration_sec + pause_sec).clamp(0.0, 300.0);
             summary.timestamp_utc =
-                format_epoch_ms_iso8601(end.saturating_sub((duration * 1000.0) as u64));
+                format_epoch_ms_iso8601(end.saturating_sub((span_sec * 1000.0) as u64));
         }
     }
     Ok(summary)
 }
 
+#[cfg(test)]
 fn parse_perf_proto(blob: &[u8]) -> Result<OfficialPerfSummary, String> {
+    parse_perf_proto_detailed(blob, false).map(|r| r.summary)
+}
+
+fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<PerfDecodedRun, String> {
     let top_fields = parse_pb_fields(blob)?;
 
     let mut summary = OfficialPerfSummary {
@@ -1134,6 +1216,9 @@ fn parse_perf_proto(blob: &[u8]) -> Result<OfficialPerfSummary, String> {
         duration_sec: 60.0,
         ..Default::default()
     };
+    let mut effective_time_scale = 1.0f32;
+    let mut raw_timed_events: Vec<(f32, u32, u32, u32, u32, f32)> = Vec::new();
+    let mut has_timed_events = false;
 
     for (fn_num, wire_type, val) in top_fields {
         if fn_num == 1 && wire_type == 2 {
@@ -1169,10 +1254,11 @@ fn parse_perf_proto(blob: &[u8]) -> Result<OfficialPerfSummary, String> {
                         // （如 60s * 0.75 = 45.0s），需除以全局 `time_scale`（`f5.f10`）还原真实墙钟时长，
                         // 否则裁剪器会把完整 60s 帧流截成 45s 引发对账缺帧；仅接受 `0.25..=4.0` 合理区间，
                         // 越界或非有限值回退 `1.0` 以防异常 `.perf` 扭曲权威时长。
+                        let scale = time_scale
+                            .filter(|v| v.is_finite() && (0.25..=4.0).contains(v))
+                            .unwrap_or(1.0);
+                        effective_time_scale = scale;
                         if let Some(dur) = raw_duration.filter(|v| v.is_finite() && *v > 0.0) {
-                            let scale = time_scale
-                                .filter(|v| v.is_finite() && (0.25..=4.0).contains(v))
-                                .unwrap_or(1.0);
                             let wall_sec = f64::from(dur) / f64::from(scale);
                             if wall_sec.is_finite() && wall_sec > 0.0 {
                                 summary.duration_sec = wall_sec;
@@ -1186,8 +1272,23 @@ fn parse_perf_proto(blob: &[u8]) -> Result<OfficialPerfSummary, String> {
             let PbValue::Bytes(event) = val else {
                 return Err("事件消息类型错误".into());
             };
-            for (kind, _, payload) in parse_pb_fields(event)? {
-                if !matches!(kind, 2 | 3 | 7 | 8) {
+            let mut rel_sec: Option<f32> = None;
+            let mut ev_fired = 0u32;
+            let mut ev_hit = 0u32;
+            let mut ev_missed = 0u32;
+            let mut ev_kills = 0u32;
+            let mut ev_score = 0.0f32;
+            for (kind, wire, payload) in parse_pb_fields(event)? {
+                if kind == 1 && wire == 5 {
+                    if let PbValue::Fixed32(sec) = payload {
+                        if sec.is_finite() && sec >= 0.0 {
+                            rel_sec = Some(sec);
+                            has_timed_events = true;
+                        }
+                    }
+                    continue;
+                }
+                if !matches!(kind, 2 | 3 | 7 | 8) && !(collect_timeline && kind == 4) {
                     continue;
                 }
                 let PbValue::Bytes(inner) = payload else {
@@ -1207,6 +1308,7 @@ fn parse_perf_proto(blob: &[u8]) -> Result<OfficialPerfSummary, String> {
                     if !summary.official_score.is_finite() {
                         return Err("成绩分数非有限".into());
                     }
+                    ev_score += score;
                 } else {
                     let count = match value {
                         Some((1, 0, PbValue::Varint(v))) => {
@@ -1215,15 +1317,36 @@ fn parse_perf_proto(blob: &[u8]) -> Result<OfficialPerfSummary, String> {
                         None if inner.is_empty() => 0,
                         _ => return Err("计数事件的数值字段非法".into()),
                     };
+                    if kind == 4 {
+                        // `shotsMissed` 仅用于逐秒曲线统计，不覆盖既有的 shots_fired / shots_hit 口径。
+                        ev_missed = ev_missed.saturating_add(count);
+                        continue;
+                    }
                     let total = match kind {
-                        2 => &mut summary.official_shots_fired,
-                        3 => &mut summary.official_shots_hit,
+                        2 => {
+                            ev_fired = ev_fired.saturating_add(count);
+                            &mut summary.official_shots_fired
+                        }
+                        3 => {
+                            ev_hit = ev_hit.saturating_add(count);
+                            &mut summary.official_shots_hit
+                        }
                         _ => {
                             summary.official_kills_verified = true;
+                            ev_kills = ev_kills.saturating_add(count);
                             &mut summary.official_kills
                         }
                     };
                     *total = total.checked_add(count).ok_or("累计事件计数越界")?;
+                }
+            }
+            if collect_timeline {
+                if let Some(sec) = rel_sec {
+                    if ev_fired > 0 || ev_hit > 0 || ev_missed > 0 || ev_kills > 0 || ev_score != 0.0
+                    {
+                        raw_timed_events
+                            .push((sec, ev_fired, ev_hit, ev_missed, ev_kills, ev_score));
+                    }
                 }
             }
         }
@@ -1232,7 +1355,51 @@ fn parse_perf_proto(blob: &[u8]) -> Result<OfficialPerfSummary, String> {
     if summary.scenario_name.is_empty() {
         return Err("Incomplete performance header".into());
     }
-    Ok(summary)
+
+    let mut observed_last_wall_sec = 0.0f64;
+    let timeline = if collect_timeline && has_timed_events && !raw_timed_events.is_empty() {
+        for (raw_sec, ..) in &raw_timed_events {
+            let wall_sec = f64::from(*raw_sec) / f64::from(effective_time_scale);
+            if wall_sec.is_finite() && wall_sec >= 0.0 {
+                observed_last_wall_sec = observed_last_wall_sec.max(wall_sec);
+            }
+        }
+        let bucket_count = (observed_last_wall_sec.floor().clamp(0.0, 3599.0) as usize) + 1;
+        let mut buckets: Vec<PerfSecondBucket> = (0..bucket_count)
+            .map(|sec| PerfSecondBucket {
+                sec: sec as u32,
+                ..Default::default()
+            })
+            .collect();
+        for (raw_sec, fired, hit, missed, kills, score) in raw_timed_events {
+            let wall_sec = raw_sec / effective_time_scale;
+            if !wall_sec.is_finite() {
+                continue;
+            }
+            let idx = (wall_sec.floor().clamp(0.0, 3599.0) as usize).min(bucket_count - 1);
+            let b = &mut buckets[idx];
+            b.shots_fired = b.shots_fired.saturating_add(fired);
+            b.shots_hit = b.shots_hit.saturating_add(hit);
+            b.shots_missed = b.shots_missed.saturating_add(missed);
+            b.kills = b.kills.saturating_add(kills);
+            b.score_delta += score;
+        }
+        for b in &mut buckets {
+            b.accuracy_pct = (b.shots_fired > 0)
+                .then_some((b.shots_hit as f32 / b.shots_fired as f32) * 100.0);
+        }
+        buckets
+    } else {
+        Vec::new()
+    };
+
+    Ok(PerfDecodedRun {
+        summary,
+        timeline,
+        time_scale: effective_time_scale,
+        has_timed_events,
+        observed_last_wall_sec,
+    })
 }
 
 /// 把 `Stats.csv` 的 `HH:MM:SS.mmm` 时间转成当日秒数。
@@ -1326,7 +1493,7 @@ impl WeaponColumns {
 }
 
 /// 解析 `Stats.csv` 并回填官方计数、暂停记录与实测时长。
-fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Result<(), String> {
+pub fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Result<(), String> {
     use std::io::Read;
     // 保留 open_finished_score 的 FILE_SHARE_READ 共享锁语义，避免读取游戏尚未写完的半成品 CSV；
     // 先读原始字节再做容错解码，防止本地化场景名中的非 UTF-8 字节触发 InvalidData 导致整局统计被拒收。
@@ -2361,5 +2528,124 @@ Kill #,Timestamp,Target,Weapon,Distance,Fight Time\n",
         let pick = pick_frames_for_perf(Some((15_000.0, stash)), ring, 6001);
         assert!(!pick.used_stash, "带开局盲窗的完整 ring 应胜过旧废局 stash");
         assert_eq!(pick.frames.last().unwrap().shots_fired_total, 6001);
+    }
+
+    fn put_fixed32_field(out: &mut Vec<u8>, field_num: u32, value: f32) {
+        let tag = (field_num << 3) | 5;
+        out.push(tag as u8);
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn parse_perf_timeline_handles_slowmo_and_zero_shot_seconds() {
+        let mut header = Vec::new();
+        put_bytes_field(&mut header, 1, b"1wall 6targets small");
+        let mut params = Vec::new();
+        put_fixed32_field(&mut params, 1, 45.0);
+        put_fixed32_field(&mut params, 10, 0.75);
+        put_bytes_field(&mut header, 5, &params);
+
+        let mut blob = Vec::new();
+        put_bytes_field(&mut blob, 1, &header);
+
+        // 事件 1：游戏内 0.75s（真实墙钟 1.0s）开火 2 命中 1 得分 10.0
+        let mut ev1 = Vec::new();
+        put_fixed32_field(&mut ev1, 1, 0.75);
+        let mut p_fired = Vec::new();
+        put_varint_field(&mut p_fired, 1, 2);
+        put_bytes_field(&mut ev1, 2, &p_fired);
+        let mut p_hit = Vec::new();
+        put_varint_field(&mut p_hit, 1, 1);
+        put_bytes_field(&mut ev1, 3, &p_hit);
+        let mut p_score = Vec::new();
+        put_fixed32_field(&mut p_score, 1, 10.0);
+        put_bytes_field(&mut ev1, 7, &p_score);
+        put_bytes_field(&mut blob, 2, &ev1);
+
+        // 事件 2：游戏内 44.5s（真实墙钟 59.33s）击杀 1
+        let mut ev2 = Vec::new();
+        put_fixed32_field(&mut ev2, 1, 44.5);
+        let mut p_kill = Vec::new();
+        put_varint_field(&mut p_kill, 1, 1);
+        put_bytes_field(&mut ev2, 8, &p_kill);
+        put_bytes_field(&mut blob, 2, &ev2);
+
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-perf-tl-").unwrap();
+        let path = dir.path().join("demo.perf");
+        fs::write(&path, &blob).unwrap();
+
+        let decoded = parse_perf_protobuf_with_timeline(&path).unwrap();
+        assert!((decoded.summary.duration_sec - 60.0).abs() < 1e-4);
+        assert_eq!(decoded.timeline.len(), 60);
+        assert!(decoded.has_timed_events);
+        assert_eq!(decoded.timeline[0].shots_fired, 0);
+        assert_eq!(decoded.timeline[0].accuracy_pct, None);
+        assert_eq!(decoded.timeline[1].shots_fired, 2);
+        assert_eq!(decoded.timeline[1].shots_hit, 1);
+        assert_eq!(decoded.timeline[1].accuracy_pct, Some(50.0));
+        assert!((decoded.timeline[1].score_delta - 10.0).abs() < 1e-4);
+        assert_eq!(decoded.timeline[59].kills, 1);
+
+        // 现有汇总接口保持一致
+        let summary = parse_perf_protobuf(&path).unwrap();
+        assert_eq!(summary.official_shots_fired, 2);
+        assert_eq!(summary.official_shots_hit, 1);
+        assert_eq!(summary.official_kills, 1);
+    }
+
+    #[test]
+    fn parse_stats_csv_standalone_works_without_perf() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-csv-only-").unwrap();
+        let path = dir.path().join("only.csv");
+        fs::write(
+            &path,
+            "Scenario,1wall 6targets small\nScore,95.0\nKills,18\nHit Count,18\nMiss Count,2\nFight Time,60.0\n",
+        )
+        .unwrap();
+        let summary = parse_stats_csv_standalone(&path).unwrap();
+        assert!(!summary.perf_file_matched);
+        assert_eq!(summary.scenario_name, "1wall 6targets small");
+        assert!((summary.official_score - 95.0).abs() < 1e-4);
+        assert_eq!(summary.official_shots_fired, 20);
+        assert_eq!(summary.official_shots_hit, 18);
+        assert_eq!(summary.official_kills, 18);
+    }
+
+    #[test]
+    fn perf_summary_ignores_malformed_field4_while_timeline_reports_actual_span() {
+        let mut header = Vec::new();
+        put_bytes_field(&mut header, 1, b"Air Pure");
+        let mut params = Vec::new();
+        put_fixed32_field(&mut params, 1, 100.0);
+        put_bytes_field(&mut header, 5, &params);
+
+        let mut blob_bad_f4 = Vec::new();
+        put_bytes_field(&mut blob_bad_f4, 1, &header);
+        let mut ev_bad = Vec::new();
+        put_fixed32_field(&mut ev_bad, 1, 58.5);
+        put_bytes_field(&mut ev_bad, 4, &[0x08, 0x80]); // malformed varint in shotsMissed
+        put_bytes_field(&mut blob_bad_f4, 2, &ev_bad);
+
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-perf-f4-").unwrap();
+        let bad_path = dir.path().join("bad_f4.perf");
+        fs::write(&bad_path, &blob_bad_f4).unwrap();
+        assert!(parse_perf_protobuf(&bad_path).is_ok());
+        assert!(parse_perf_protobuf_with_timeline(&bad_path).is_err());
+
+        // 预算 100s 但事件只到 58.5s：有效记录跨度应为 59s，而非 100s
+        let mut blob_span = Vec::new();
+        put_bytes_field(&mut blob_span, 1, &header);
+        let mut ev_span = Vec::new();
+        put_fixed32_field(&mut ev_span, 1, 58.5);
+        let mut p_fired = Vec::new();
+        put_varint_field(&mut p_fired, 1, 3);
+        put_bytes_field(&mut ev_span, 2, &p_fired);
+        put_bytes_field(&mut blob_span, 2, &ev_span);
+        let span_path = dir.path().join("span.perf");
+        fs::write(&span_path, &blob_span).unwrap();
+        let decoded = parse_perf_protobuf_with_timeline(&span_path).unwrap();
+        assert!((decoded.summary.duration_sec - 100.0).abs() < 1e-4);
+        assert_eq!(decoded.timeline.len(), 59);
+        assert!((decoded.observed_last_wall_sec - 58.5).abs() < 1e-4);
     }
 }

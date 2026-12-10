@@ -1090,9 +1090,9 @@ pub(super) fn render_core_conclusions_card(
             });
         });
 
-        // 4. 精简补充条（次要问题 + 亮点 + 专业模式手部紧张度）
+        // 4. 精简补充条（次要问题 + 亮点 + 手部紧张度）
         if let Some(ins) = ctx_state.insights {
-            let sec_limit = if ctx_state.is_simple_mode { 1 } else { 2 };
+            let sec_limit = 2;
             for iss in ins.issues.iter().skip(1).take(sec_limit) {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(palette::AMBER, format!("▲ {}", iss.title));
@@ -1126,7 +1126,7 @@ pub(super) fn render_core_conclusions_card(
                     });
                 }
             }
-            if !ctx_state.is_simple_mode {
+            {
                 let t_color = if ins.tension.index >= 70 {
                     palette::AMBER
                 } else {
@@ -1155,16 +1155,7 @@ pub(super) fn render_core_conclusions_card(
             {
                 *ctx_state.requested_rating_page = true;
             }
-            if ctx_state.is_simple_mode {
-                if !ctx_state.is_aggregated_view
-                    && ctx_state.replay.is_some_and(|r| r.is_playable())
-                    && ui
-                        .small_button(tr(lang, "▶ 进入回放 →", "▶ Open Replay →"))
-                        .clicked()
-                {
-                    *ctx_state.requested_tab = Some(ActiveTabId::Replay);
-                }
-            } else {
+            {
                 if !is_beam || is_tracking {
                     if ui
                         .small_button(tr(lang, "反应 & 动力学 →", "Reaction & Kinetics →"))

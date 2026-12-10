@@ -11,14 +11,17 @@ use eframe::egui::{
     Stroke, Vec2,
 };
 
-use crate::gui::data::{collect_available_scenarios_by_recency, SessionSummaryEntry};
+use crate::gui::data::{
+    collect_available_scenarios_by_recency, is_backfill_coordinate_system,
+    is_synthetic_scenario_hash, SessionSummaryEntry,
+};
 use crate::gui::html_report::export_html_report_to_dir;
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::local_insights::{
     aggregate_period_insights, compute_local_session_insights, HandTensionInsight,
     LocalSessionInsights,
 };
-use crate::gui::theme::{palette, RichTextExt};
+use crate::gui::theme::{palette, type_scale, RichTextExt};
 use crate::gui::widgets::{
     render_mini_pill, render_section_card, render_section_card_with_badge,
     render_segmented_pill_bar, truncate_str,
@@ -90,7 +93,23 @@ pub(crate) fn resolve_rating_date_range(
     }
 }
 
-/// 根据周期和训练项目筛选评分候选对局（自动剔除空局）
+/// 判断单局摘要是否满足评分准入口径（仅完整 3D 遥测局，排除空局/缺帧/回填/合成演示）。
+fn is_rating_eligible_summary(s: &SessionSummaryEntry) -> bool {
+    !s.is_empty_run && !s.is_incomplete && !s.is_backfill && !s.is_synthetic
+}
+
+/// 判断单局完整报告是否满足评分准入口径（排除空局、缺帧、回填与合成局）。
+fn is_rating_eligible_report(rep: &AiCoachSessionReport) -> bool {
+    let ic = &rep.session_meta.integrity_check;
+    let is_empty = ic.official_shots_fired.max(ic.telemetry_shots_fired) == 0;
+    !is_empty
+        && !ic.incomplete_frame_data
+        && !ic.incomplete_frames()
+        && !is_backfill_coordinate_system(&rep.accuracy_heatmap.coordinate_system)
+        && !is_synthetic_scenario_hash(&rep.session_meta.scenario_hash)
+}
+
+/// 根据周期和训练项目筛选评分候选对局（自动剔除空局、缺帧、回填与合成局）
 pub(crate) fn filter_rating_sessions<'a>(
     sessions: &'a [SessionSummaryEntry],
     scope: RatingTimeScope,
@@ -103,7 +122,7 @@ pub(crate) fn filter_rating_sessions<'a>(
     let target_scen = selected_scenario.map(str::trim).filter(|s| !s.is_empty());
     sessions
         .iter()
-        .filter(|s| !s.is_empty_run)
+        .filter(|s| is_rating_eligible_summary(s))
         .filter(|s| match target_scen {
             Some(scen) => s.scenario_name.trim() == scen,
             None => true,
@@ -193,6 +212,17 @@ pub(crate) fn render_rating_page(
                             tr(lang, "仅应用内参考 · 不导出给 AI", "In-App Only · Not Exported to AI"),
                             palette::TEAL,
                         );
+                        // 评分口径标签：六维评分与张力聚合只收录完整采集局，避免把缺帧/回填局误当成低分依据
+                        render_mini_pill(
+                            ui,
+                            tr(lang, "仅完整采集局参与评估", "Complete Runs Only"),
+                            palette::chart_secondary(),
+                        )
+                        .on_hover_text(tr(
+                            lang,
+                            "评分口径：只有完整 3D 遥测局参与六维评分与手部张力聚合；缺帧、RawInput 回填与合成演示局直接跳过，官方历史（.perf / Stats.csv）不参与评分。",
+                            "Rating scope: only complete 3D telemetry runs feed the 6-axis scores and hand-tension aggregation. Incomplete, RawInput-backfilled and synthetic runs are skipped; official history (.perf / Stats.csv) never participates.",
+                        ));
                     });
                     ui.add_space(8.0);
 
@@ -281,11 +311,14 @@ pub(crate) fn render_rating_page(
                             if let Some(ref scen) = rating_state.selected_scenario {
                                 let cur_matches = selected_session_path
                                     .and_then(|sel| sessions.iter().find(|s| s.path == sel))
-                                    .is_some_and(|s| s.scenario_name.trim() == scen.trim());
+                                    .is_some_and(|s| {
+                                        is_rating_eligible_summary(s)
+                                            && s.scenario_name.trim() == scen.trim()
+                                    });
                                 if !cur_matches {
                                     if let Some(first_hit) = sessions
                                         .iter()
-                                        .find(|s| !s.is_empty_run && s.scenario_name.trim() == scen.trim())
+                                        .find(|s| is_rating_eligible_summary(s) && s.scenario_name.trim() == scen.trim())
                                     {
                                         actions.select_session_path = Some(first_hit.path.clone());
                                     }
@@ -353,7 +386,7 @@ pub(crate) fn render_rating_page(
                     // 根据评估模式准备用于展示的 Insights 与 Hero 摘要
                     let single_insights = if rating_state.scope == RatingTimeScope::SingleSession {
                         current_report
-                            .filter(|r| !r.session_meta.integrity_check.incomplete_frames())
+                            .filter(|r| is_rating_eligible_report(r))
                             .map(|rep| {
                                 compute_local_session_insights(rep, fallback_sens, grip_key, lang)
                             })
@@ -371,6 +404,7 @@ pub(crate) fn render_rating_page(
                             );
                             let filtered_single: Vec<&SessionSummaryEntry> = sessions
                                 .iter()
+                                .filter(|s| is_rating_eligible_summary(s))
                                 .filter(|s| {
                                     rating_state
                                         .selected_scenario
@@ -555,7 +589,7 @@ pub(crate) fn render_rating_page(
                                     let computed = fs::read_to_string(&entry.path)
                                         .ok()
                                         .and_then(|raw| serde_json::from_str::<AiCoachSessionReport>(&raw).ok())
-                                        .filter(|rep| !rep.session_meta.integrity_check.incomplete_frames())
+                                        .filter(|rep| is_rating_eligible_report(rep))
                                         .map(|mut rep| {
                                             crate::gui::data::restore_fov_grid(&mut rep);
                                             compute_local_session_insights(&rep, fallback_sens, grip_key, lang)
@@ -570,6 +604,9 @@ pub(crate) fn render_rating_page(
                                 .collect();
                             aggregate_period_insights(&ins_refs, lang).map(|agg_ins| {
                                 let n = matched.len();
+                                // 实际参与六维聚合的完整采集局数（缺帧 / 回填 / 损坏局已在缓存阶段被剔除）
+                                let evaluated = ins_refs.len();
+                                let skipped = n.saturating_sub(evaluated);
                                 let avg_score = matched.iter().map(|s| s.official_score as f64).sum::<f64>()
                                     / n as f64;
                                 let best_score = matched
@@ -610,18 +647,37 @@ pub(crate) fn render_rating_page(
                                     .selected_scenario
                                     .clone()
                                     .unwrap_or_else(|| tr(lang, "全部训练项目 · 周期综合评估", "All Scenarios · Period Rating").to_string());
-                                let desc = match lang {
-                                    UiLang::Zh => format!(
-                                        "统计范围：{} · 聚合 {} 局完整遥测对局，绝不写入 AI 导出包。",
-                                        range_str, n
-                                    ),
-                                    UiLang::En => format!(
-                                        "Period: {} · Aggregated across {} runs; excluded from AI Coach JSON.",
-                                        range_str, n
-                                    ),
+                                let desc = if skipped > 0 {
+                                    match lang {
+                                        UiLang::Zh => format!(
+                                            "统计范围：{} · 评估 {} 局完整采集（另跳过 {} 局缺帧/回填/损坏），绝不写入 AI 导出包。",
+                                            range_str, evaluated, skipped
+                                        ),
+                                        UiLang::En => format!(
+                                            "Period: {} · {} complete runs evaluated ({} incomplete/backfilled skipped); excluded from AI Coach JSON.",
+                                            range_str, evaluated, skipped
+                                        ),
+                                    }
+                                } else {
+                                    match lang {
+                                        UiLang::Zh => format!(
+                                            "统计范围：{} · 聚合 {} 局完整遥测对局，绝不写入 AI 导出包。",
+                                            range_str, evaluated
+                                        ),
+                                        UiLang::En => format!(
+                                            "Period: {} · Aggregated across {} complete runs; excluded from AI Coach JSON.",
+                                            range_str, evaluated
+                                        ),
+                                    }
                                 };
                                 let pills = vec![
-                                    (format!("{}{}", n, run_unit), palette::accent()),
+                                    (
+                                        match lang {
+                                            UiLang::Zh => format!("评估 {}{}", evaluated, run_unit),
+                                            UiLang::En => format!("{} evaluated", evaluated),
+                                        },
+                                        palette::accent(),
+                                    ),
                                     (
                                         match lang {
                                             UiLang::Zh => format!("均分 {:.1} / 最高 {:.1}", avg_score, best_score),
@@ -720,13 +776,16 @@ pub(crate) fn render_rating_page(
                     );
                     ui.add_space(12.0);
 
-                    // 区块 2：综合评分圆环 + 六维雷达图
+                    // 区块 2：综合评分圆环 + 六维雷达图（双栏共用同一最小正文高度，底边严格齐平）
+                    const RATING_PAIR_BODY_HEIGHT: f32 = 246.0;
+                    let hero_title = truncate_str(&hero.title, 20);
                     let draw_hero = |ui: &mut egui::Ui| {
-                        render_section_card_with_badge(
+                        render_rating_pair_card(
                             ui,
-                            &hero.title,
-                            &ins.mode_label,
-                            palette::accent(),
+                            &hero_title,
+                            Some(hero.title.as_str()),
+                            Some((ins.mode_label.as_str(), palette::accent())),
+                            RATING_PAIR_BODY_HEIGHT,
                             |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     draw_score_ring(ui, ins.overall_score, ins.overall_grade);
@@ -760,9 +819,12 @@ pub(crate) fn render_rating_page(
                     };
 
                     let draw_radar = |ui: &mut egui::Ui| {
-                        render_section_card(
+                        render_rating_pair_card(
                             ui,
                             tr(lang, "六维能力雷达图 (6-Axis Radar)", "6-Axis Capability Radar"),
+                            None,
+                            None,
+                            RATING_PAIR_BODY_HEIGHT,
                             |ui| {
                                 draw_radar_canvas(ui, ins, lang);
                             },
@@ -1207,9 +1269,58 @@ fn draw_score_ring(ui: &mut egui::Ui, score: u8, grade: &str) {
     );
 }
 
+/// 评分页双栏卡片骨架：左右两枚卡片共享同一最小正文高度，保证顶/底边齐平。
+///
+/// 仅用 `set_min_height` 抬高**下限**（内容更长时卡片自然增高），
+/// 严禁改用 `Layout::bottom_up`，避免重演概览页把 104px 卡片撑到 872px 的定高事故。
+fn render_rating_pair_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    title_hint: Option<&str>,
+    badge: Option<(&str, Color32)>,
+    min_body_height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    crate::gui::widgets::show_card(ui, |ui| {
+        ui.set_min_height(min_body_height);
+        ui.horizontal(|ui| {
+            let title_resp = ui.label(
+                RichText::new(title)
+                    .size(type_scale::SECTION_TITLE)
+                    .bold()
+                    .color(palette::TEXT_PRIMARY),
+            );
+            if let Some(full) = title_hint.filter(|full| *full != title) {
+                title_resp.on_hover_text(full);
+            }
+            if let Some((text, col)) = badge {
+                if !text.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::Frame::none()
+                            .fill(palette::BG_CARD_ALT)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(crate::gui::widgets::INSET_ROUNDING))
+                            .inner_margin(Margin::symmetric(9.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(text)
+                                        .size(type_scale::CAPTION)
+                                        .bold()
+                                        .color(col),
+                                );
+                            });
+                    });
+                }
+            }
+        });
+        ui.add_space(8.0);
+        add_contents(ui);
+    });
+}
+
 fn draw_radar_canvas(ui: &mut egui::Ui, insights: &LocalSessionInsights, lang: UiLang) {
     let w = ui.available_width().max(240.0);
-    let h = 236.0;
+    let h = 218.0;
     let (resp, painter) = ui.allocate_painter(Vec2::new(w, h), Sense::hover());
     let rect = resp.rect;
     painter.rect_filled(rect, Rounding::same(10.0), palette::BG_CANVAS);
@@ -1348,5 +1459,49 @@ mod tests {
         // 5. 全部时间包含全部 4 局非空对局
         let all_runs = filter_rating_sessions(&sessions, RatingTimeScope::AllTime, "", "", None, today);
         assert_eq!(all_runs.len(), 4);
+    }
+
+    #[test]
+    fn test_rating_pair_cards_share_equal_height() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1040.0, 820.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.columns(2, |cols| {
+                    render_rating_pair_card(&mut cols[0], "左卡", None, None, 246.0, |ui| {
+                        ui.label("短内容");
+                    });
+                    render_rating_pair_card(&mut cols[1], "右卡", None, None, 246.0, |ui| {
+                        for _ in 0..8 {
+                            ui.label("长内容");
+                        }
+                    });
+                });
+            });
+        });
+
+        let mut heights: Vec<f32> = Vec::new();
+        for sh in &out.shapes {
+            if let egui::epaint::Shape::Rect(r) = &sh.shape {
+                if r.fill == palette::BG_CARD && r.rect.width() > 200.0 {
+                    heights.push(r.rect.height());
+                }
+            }
+        }
+        assert_eq!(heights.len(), 2, "双栏应各渲染一张一级卡片");
+        assert!(
+            (heights[0] - heights[1]).abs() < 0.5,
+            "左右双栏卡片必须等高，实际为 {:.1} / {:.1}",
+            heights[0],
+            heights[1]
+        );
+        assert!(
+            heights[0] >= 246.0,
+            "定高下限必须生效，实际卡片高度 {:.1}",
+            heights[0]
+        );
     }
 }

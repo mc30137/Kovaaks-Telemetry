@@ -16,8 +16,8 @@ mod rating;
 #[allow(unused_imports)]
 pub(crate) use overview::{
     compute_training_streak_days, format_compact_number, render_overview_page,
-    OverviewCompScope, OverviewScatterMetric, OverviewScatterScope, OverviewTrendMetric,
-    OverviewTrendScope, OverviewUiState,
+    OfficialActivitySummary, OverviewCompScope, OverviewScatterMetric, OverviewScatterScope,
+    OverviewTrendMetric, OverviewTrendScope, OverviewUiState,
 };
 #[allow(unused_imports)]
 pub(crate) use rating::{
