@@ -1081,4 +1081,388 @@ mod tests {
         assert_eq!(r2.len(), 2);
         assert_eq!(dec2, 0, "未变更文件的热刷新不得重复解码（含配对 Stats.csv）");
     }
+
+    // ---- 包 B2：官方历史去重、排序稳定性与解析全边界夹具 ----
+
+    /// protobuf varint 编码（仅测试夹具使用，与 `perf_watcher` 的编码口径一致）。
+    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_varint_field(out: &mut Vec<u8>, field: u32, v: u64) {
+        pb_varint(out, u64::from(field) << 3);
+        pb_varint(out, v);
+    }
+
+    fn pb_bytes_field(out: &mut Vec<u8>, field: u32, data: &[u8]) {
+        pb_varint(out, (u64::from(field) << 3) | 2);
+        pb_varint(out, data.len() as u64);
+        out.extend_from_slice(data);
+    }
+
+    fn pb_fixed32_field(out: &mut Vec<u8>, field: u32, value: f32) {
+        pb_varint(out, (u64::from(field) << 3) | 5);
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// 构造 KovaaK's `.perf` 夹具：`(场景名, 游戏内预算时长, 时间缩放, 逐事件元组)`。
+    ///
+    /// 事件元组语义为 `(游戏内相对秒, 开火, 命中, 未命中, 击杀, 得分增量)`，零值子消息按
+    /// protobuf 默认值省略规则跳过，与真实文件编码保持一致。
+    fn perf_blob(
+        scenario: &str,
+        duration_in_game_sec: f32,
+        time_scale: f32,
+        events: &[(f32, u32, u32, u32, u32, f32)],
+    ) -> Vec<u8> {
+        let mut header = Vec::new();
+        pb_bytes_field(&mut header, 1, scenario.as_bytes());
+        pb_varint_field(&mut header, 3, 1_765_360_800_000);
+        let mut params = Vec::new();
+        pb_fixed32_field(&mut params, 1, duration_in_game_sec);
+        pb_fixed32_field(&mut params, 10, time_scale);
+        pb_bytes_field(&mut header, 5, &params);
+
+        let mut blob = Vec::new();
+        pb_bytes_field(&mut blob, 1, &header);
+        for &(rel_sec, fired, hit, missed, kills, score) in events {
+            let mut ev = Vec::new();
+            pb_fixed32_field(&mut ev, 1, rel_sec);
+            if fired > 0 {
+                let mut payload = Vec::new();
+                pb_varint_field(&mut payload, 1, u64::from(fired));
+                pb_bytes_field(&mut ev, 2, &payload);
+            }
+            if hit > 0 {
+                let mut payload = Vec::new();
+                pb_varint_field(&mut payload, 1, u64::from(hit));
+                pb_bytes_field(&mut ev, 3, &payload);
+            }
+            if missed > 0 {
+                let mut payload = Vec::new();
+                pb_varint_field(&mut payload, 1, u64::from(missed));
+                pb_bytes_field(&mut ev, 4, &payload);
+            }
+            if kills > 0 {
+                let mut payload = Vec::new();
+                pb_varint_field(&mut payload, 1, u64::from(kills));
+                pb_bytes_field(&mut ev, 8, &payload);
+            }
+            if score != 0.0 {
+                let mut payload = Vec::new();
+                pb_fixed32_field(&mut payload, 1, score);
+                pb_bytes_field(&mut ev, 7, &payload);
+            }
+            pb_bytes_field(&mut blob, 2, &ev);
+        }
+        blob
+    }
+
+    #[test]
+    fn strong_match_attaches_perf_and_csv_and_preempts_weak_reuse() {
+        let stem = "Pasu - Challenge - 2026.12.10-18.00.00";
+        let tag = official_stem_tag20(stem);
+        let strong_name = format!("Pasu_{tag}_1765360800.json");
+        let strong_path = format!("D:/sessions/{strong_name}");
+        let telemetry = vec![
+            mk_telemetry(&strong_path, "Pasu", 1_765_360_800_000, 115.0, false, false),
+            // 同一项目、时间与分数都落在弱匹配容差内，但官方局已被强匹配占用
+            mk_telemetry(
+                "D:/sessions/legacy_pasu.json",
+                "Pasu",
+                1_765_360_801_000,
+                115.2,
+                false,
+                false,
+            ),
+        ];
+        let official = vec![mk_official(stem, "Pasu", 1_765_360_805_000, 115.0, true, true)];
+
+        let rows = merge_history_rows(&telemetry, &official);
+        assert_eq!(rows.len(), 2, "强匹配挂载后不得再生成重复官方行");
+
+        let strong = rows
+            .iter()
+            .find(|r| r.id == RunId::Telemetry(PathBuf::from(&strong_path)))
+            .expect("强匹配遥测行必须存在");
+        assert!(strong.evidence.perf_path.is_some());
+        assert!(strong.evidence.csv_path.is_some());
+        assert!(strong.capabilities.perf_curve.is_ok());
+
+        let legacy = rows
+            .iter()
+            .find(|r| r.id == RunId::Telemetry(PathBuf::from("D:/sessions/legacy_pasu.json")))
+            .expect("未能匹配的旧遥测行必须保留");
+        assert!(
+            legacy.evidence.perf_path.is_none(),
+            "已被强匹配占用的官方局不得再被弱匹配复用"
+        );
+        assert_eq!(legacy.badge, DisplaySourceBadge::Complete);
+    }
+
+    #[test]
+    fn strong_match_requires_scenario_key_and_filename_tag() {
+        let stem = "Pasu Pro - Challenge - 2026.12.10-18.00.00";
+        let tag = official_stem_tag20(stem);
+        let official = vec![mk_official(stem, "Pasu Pro", 1_765_360_805_000, 115.0, true, true)];
+
+        // 文件名含 tag，但归一化场景名不同 -> 不得强匹配；时间超界亦不得弱匹配
+        let wrong_scenario = vec![mk_telemetry(
+            &format!("D:/sessions/other_{tag}_1765360800.json"),
+            "Other Scen",
+            1_765_300_000_000,
+            10.0,
+            false,
+            false,
+        )];
+        let rows = merge_history_rows(&wrong_scenario, &official);
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .filter(|r| r.id != RunId::Official(stem.to_string()))
+            .all(|r| r.evidence.perf_path.is_none()));
+
+        // 场景名一致但文件名不含 `_tag_`，且时间超界 -> 保持两条独立记录
+        let no_tag = vec![mk_telemetry(
+            "D:/sessions/legacy_pasu_pro.json",
+            "Pasu Pro",
+            1_765_300_000_000,
+            10.0,
+            false,
+            false,
+        )];
+        assert_eq!(merge_history_rows(&no_tag, &official).len(), 2);
+
+        // 归一化口径：`(Live Capture)` 后缀不影响强匹配
+        let live_capture = vec![mk_telemetry(
+            &format!("D:/sessions/Pasu_Pro_{tag}_1765360800.json"),
+            "Pasu Pro (Live Capture)",
+            1_765_360_805_000,
+            115.0,
+            false,
+            false,
+        )];
+        let merged = merge_history_rows(&live_capture, &official);
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].evidence.perf_path.is_some());
+    }
+
+    #[test]
+    fn weak_match_boundaries_are_inclusive_at_exactly_15s_and_half_point() {
+        let base_epoch = 1_700_000_000_000u64;
+        let official = vec![mk_official("Pasu - bound", "Pasu", base_epoch, 90.0, true, false)];
+
+        let case = |path: &str, epoch_ms: u64, score: f32| {
+            merge_history_rows(
+                &[mk_telemetry(path, "Pasu", epoch_ms, score, false, false)],
+                &official,
+            )
+            .len()
+        };
+
+        assert_eq!(case("D:/sessions/at_15s.json", base_epoch - 15_000, 90.0), 1, "±15s 边界必须合并");
+        assert_eq!(case("D:/sessions/at_15s_plus.json", base_epoch + 15_000, 90.0), 1, "反向 ±15s 边界必须合并");
+        assert_eq!(
+            case("D:/sessions/over_15s.json", base_epoch + 15_001, 90.0),
+            2,
+            "超界 1ms 不得合并"
+        );
+        assert_eq!(case("D:/sessions/at_half.json", base_epoch, 90.5), 1, "±0.5 分边界必须合并");
+        assert_eq!(case("D:/sessions/at_half_low.json", base_epoch, 89.5), 1, "反向 ±0.5 分边界必须合并");
+        assert_eq!(case("D:/sessions/over_half.json", base_epoch, 90.6), 2, "超界 0.1 分不得合并");
+
+        // 合并后证据必须挂上官方 `.perf`，且能力矩阵随之放开逐秒曲线
+        let merged = merge_history_rows(
+            &[mk_telemetry("D:/sessions/edge.json", "Pasu", base_epoch - 15_000, 90.5, false, false)],
+            &official,
+        );
+        assert_eq!(merged[0].badge, DisplaySourceBadge::Complete);
+        assert!(merged[0].capabilities.perf_curve.is_ok());
+    }
+
+    #[test]
+    fn weak_match_keeps_out_of_bounds_and_ambiguous_pairs_independent() {
+        let base_epoch = 1_700_000_000_000u64;
+
+        // 跨项目：时间与分数都在容差内，但场景键不同 -> 不得合并
+        let cross_scenario = merge_history_rows(
+            &[mk_telemetry("D:/sessions/x.json", "Pasu Two", base_epoch, 90.0, false, false)],
+            &[mk_official("Pasu - two", "Pasu", base_epoch, 90.0, true, false)],
+        );
+        assert_eq!(cross_scenario.len(), 2);
+
+        // 合成局：即使时间与分数吻合也不得挂载官方证据
+        let mut synthetic = mk_telemetry("D:/sessions/syn.json", "Pasu", base_epoch, 90.0, false, false);
+        synthetic.is_synthetic = true;
+        let synthetic_rows = merge_history_rows(
+            &[synthetic],
+            &[mk_official("Pasu - syn", "Pasu", base_epoch, 90.0, true, false)],
+        );
+        assert_eq!(synthetic_rows.len(), 2);
+        assert!(synthetic_rows
+            .iter()
+            .find(|r| matches!(r.id, RunId::Telemetry(_)))
+            .is_some_and(|r| r.evidence.perf_path.is_none()));
+
+        // 一局遥测对应两局官方（分数相同）-> 歧义，全部保留
+        let official_pair = vec![
+            mk_official("Pasu - amb-a", "Pasu", base_epoch, 90.0, true, false),
+            mk_official("Pasu - amb-b", "Pasu", base_epoch, 90.0, true, false),
+        ];
+        let ambiguous = merge_history_rows(
+            &[mk_telemetry("D:/sessions/amb.json", "Pasu", base_epoch, 90.0, false, false)],
+            &official_pair,
+        );
+        assert_eq!(ambiguous.len(), 3, "一局遥测多局同分官方时必须保留全部记录");
+
+        // 两局遥测对应一局官方 -> 歧义，全部保留
+        let telemetry_pair = vec![
+            mk_telemetry("D:/sessions/amb_1.json", "Pasu", base_epoch, 90.0, false, false),
+            mk_telemetry("D:/sessions/amb_2.json", "Pasu", base_epoch + 1_000, 90.0, false, false),
+        ];
+        let ambiguous_rev = merge_history_rows(
+            &telemetry_pair,
+            &[mk_official("Pasu - amb-single", "Pasu", base_epoch, 90.0, true, false)],
+        );
+        assert_eq!(ambiguous_rev.len(), 3, "多局遥测争抢同一官方局时必须保留全部记录");
+    }
+
+    #[test]
+    fn merge_sort_is_input_order_invariant_and_matches_documented_contract() {
+        const E_TIE: u64 = 1_700_000_010_000;
+        const E_NEW: u64 = 1_700_000_020_000;
+        const E_OLD: u64 = 1_699_999_000_000;
+
+        let telemetry = vec![
+            mk_telemetry("D:/sessions/a.json", "Sort Alpha", E_TIE, 120.0, false, false),
+            mk_telemetry("D:/sessions/b.json", "Sort Beta", E_TIE, 120.0, false, false),
+            mk_telemetry("D:/sessions/newest.json", "Sort Alpha", E_NEW, 100.0, false, false),
+        ];
+        let official = vec![
+            mk_official("sort-gamma", "Sort Gamma", E_TIE, 120.0, true, false),
+            mk_official("sort-old", "Sort Delta", E_OLD, 999.0, true, false),
+        ];
+
+        let expected = vec![
+            RunId::Telemetry(PathBuf::from("D:/sessions/newest.json")),
+            RunId::Telemetry(PathBuf::from("D:/sessions/a.json")),
+            RunId::Telemetry(PathBuf::from("D:/sessions/b.json")),
+            RunId::Official("sort-gamma".to_string()),
+            RunId::Official("sort-old".to_string()),
+        ];
+        let ids = |rows: &[HistoryRunRow]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+
+        assert_eq!(ids(&merge_history_rows(&telemetry, &official)), expected);
+
+        // 输入顺序差异（逆序 / 旋转）必须产出完全一致的排序结果
+        let mut t_rev = telemetry.clone();
+        t_rev.reverse();
+        let mut t_rot = telemetry.clone();
+        t_rot.rotate_left(1);
+        let mut o_rev = official.clone();
+        o_rev.reverse();
+        for (t, o) in [
+            (&t_rev, &official),
+            (&t_rot, &official),
+            (&telemetry, &o_rev),
+            (&t_rev, &o_rev),
+        ] {
+            assert_eq!(ids(&merge_history_rows(t, o)), expected, "排序必须与扫描输入顺序无关");
+        }
+    }
+
+    #[test]
+    fn scan_parses_non_utf8_csv_and_hot_refresh_skips_decode() {
+        let tmp = StagingTempDir::with_prefix("kw-off-b2-scan-").unwrap();
+        let perf_dir = tmp.path().join("performances");
+        let stats_dir = tmp.path().join("stats");
+        fs::create_dir_all(&perf_dir).unwrap();
+        fs::create_dir_all(&stats_dir).unwrap();
+
+        // 配对组：`.perf` 提供场景名，伴随 `Stats.csv` 含非法 UTF-8 字节仍须回填官方计数
+        let pair_stem = "Pasu - Challenge - 2026.12.10-18.00.00";
+        let blob = perf_blob("Pasu", 60.0, 1.0, &[(1.0, 4, 3, 0, 0, 12.0), (59.0, 2, 2, 0, 1, 8.0)]);
+        fs::write(perf_dir.join(format!("{pair_stem} Performance.perf")), &blob).unwrap();
+        let mut pair_csv = Vec::new();
+        pair_csv.extend_from_slice(b"Scenario,Pasu ");
+        pair_csv.extend_from_slice(&[0xFF, 0xFE]);
+        pair_csv.extend_from_slice(
+            b"\nScore,123.0\nKills,7\nHit Count,9\nMiss Count,2\nFight Time,60.0\n",
+        );
+        fs::write(stats_dir.join(format!("{pair_stem} Stats.csv")), &pair_csv).unwrap();
+
+        // 纯 CSV 记录（无 `.perf` 伴随）：带 BOM 与非法字节，场景名须能容错解码
+        let csv_stem = "Zhen - Challenge - 2026.12.11-09.30.00";
+        let mut csv_only = Vec::new();
+        csv_only.extend_from_slice(b"\xEF\xBB\xBFScenario,Zhen ");
+        csv_only.extend_from_slice(&[0x80, 0x81]);
+        csv_only.extend_from_slice(
+            b"\nScore,88.5\nKills,4\nHit Count,6\nMiss Count,2\nFight Time,30.0\n",
+        );
+        fs::write(stats_dir.join(format!("{csv_stem} Stats.csv")), &csv_only).unwrap();
+
+        let (r1, cache1, dec1) = scan_official_dirs_incremental(&perf_dir, &stats_dir, &HashMap::new());
+        assert_eq!(r1.len(), 2);
+        // 配对组解码 `.perf` + `Stats.csv` 两次，纯 CSV 组解码一次
+        assert_eq!(dec1, 3);
+
+        let pair = r1.iter().find(|r| r.stem == pair_stem).expect("配对组必须存在");
+        assert!(pair.perf_path.is_some() && pair.csv_path.is_some());
+        assert!((pair.summary.official_score - 123.0).abs() < 1e-4);
+        assert_eq!(pair.summary.official_shots_fired, 11);
+        assert_eq!(pair.summary.official_shots_hit, 9);
+        assert_eq!(pair.summary.official_kills, 7);
+
+        let csv_record = r1.iter().find(|r| r.stem == csv_stem).expect("纯 CSV 组必须存在");
+        assert!(csv_record.perf_path.is_none());
+        assert!(csv_record.scenario_name.starts_with("Zhen "));
+        assert!((csv_record.summary.official_score - 88.5).abs() < 1e-4);
+        assert_eq!(csv_record.summary.official_shots_fired, 8);
+        assert_eq!(csv_record.summary.official_shots_hit, 6);
+
+        // 合并视图：纯 CSV 局必须诚实降级为 `OfficialCsv`，不得伪造逐秒曲线能力
+        let rows = merge_history_rows(&[], &r1);
+        assert_eq!(rows.len(), 2);
+        let csv_row = rows
+            .iter()
+            .find(|r| r.id == RunId::Official(csv_stem.to_string()))
+            .expect("纯 CSV 官方行必须存在");
+        assert_eq!(csv_row.badge, DisplaySourceBadge::OfficialCsv);
+        assert_eq!(
+            csv_row.capabilities.perf_curve,
+            Err(FeatureUnavailableReason::OfficialCsvOnly)
+        );
+        assert_eq!(csv_row.accuracy_pct, Some(75.0));
+        assert!(csv_row.kills_total.is_some());
+
+        // 热刷新：文件未变更时不得重复解码，记录内容保持一致
+        let (r2, _cache2, dec2) = scan_official_dirs_incremental(&perf_dir, &stats_dir, &cache1);
+        assert_eq!(r2.len(), 2);
+        assert_eq!(dec2, 0, "未变更文件的热刷新必须零解码");
+        let pair2 = r2.iter().find(|r| r.stem == pair_stem).expect("热刷新后配对组仍须存在");
+        assert!((pair2.summary.official_score - 123.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn load_perf_timeline_caches_corrupt_result_without_panicking() {
+        let tmp = StagingTempDir::with_prefix("kw-off-b2-lru-").unwrap();
+        let path = tmp.path().join("corrupt.perf");
+        // 声明 127 字节负载但实际只剩 1 字节 -> 必须返回 `Err` 而非越界
+        fs::write(&path, [0x0A, 0x7F, 0x01]).unwrap();
+
+        let mut manager = OfficialHistoryManager::default();
+        let first = manager.load_perf_timeline(&path).expect_err("损坏文件必须返回 Err");
+        let second = manager.load_perf_timeline(&path).expect_err("缓存命中后仍须返回 Err");
+        assert_eq!(first, second, "缓存必须保存同一 Err 文本，不得因 LRU 命中而丢失错误语义");
+    }
 }
