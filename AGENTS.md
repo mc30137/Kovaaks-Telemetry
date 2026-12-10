@@ -220,6 +220,10 @@ cargo test
 - `py -m py_compile ac_brief.py`（仓库模板 + `output/ai coach` 副本）退出码 `0`。
 - **一键门禁（推荐）**：`pwsh -File scripts/qa_gate.ps1`（含上述全部 + QA 底座回归 + 已知缺陷探针，详见 2.10）。
 - **无头渲染冒烟**：`egui::Context::default()` + `ctx.run(RawInput{screen_rect: Some(...)}, |ctx| render_xxx_page(...))`，再遍历 `FullOutput.shapes` 做几何断言；覆盖 3 种窗宽 × 中英 × 4 种范围 × 3 种指标、空历史 + 翻月 + 极端目标值、卡片定高守卫、日历配色对比度。**无头冒烟不能替代真实桌面人工复核**（Agent 仍禁止在沙盒桌面拉起真实 GUI，见 1.5）。
+- **生产入口无头回归（任务包 B7，2026-12-10 起生效）**：历史页渲染已从 `update()` 抽为生产方法 `KovaaksCoachApp::render_history_page(ctx, requested_tab, requested_session, requested_rating_page)`（`update()` 只做调用 + 统一提交 `requested_*`），测试一律走真实入口 `render_primary_nav_rail` + `render_history_page`，**禁止再用 `screenshot_gallery` 拼装假壳**。三条硬约定：
+  1. **缩放帧必须空跑**：`ctx.set_zoom_factor()` 在下一帧才生效，且 `begin_pass` 会用 `ratio × 上一帧 screen_rect` 覆盖输入；改 zoom 后先空跑一帧，再断言每帧 `ctx.input(|i| i.screen_rect())` 与实际注入的 `screen` 一致（±1.0），否则抽屉/画布几何全错。
+  2. **点击走真实命中**：解析 `FullOutput.shapes` 的 `Shape::Text`（`galley.text()` 匹配，`rect = galley.rect.translate(text.pos.to_vec2())`）后分帧发 `PointerMoved` + `PointerButton{ pressed: true }` + `{ pressed: false }`，不要直接调用内部状态机。
+  3. **可见性断言必须先滚入视口**：历史/回放内容在纵向 `ScrollArea` 内，窄窗大字体下画布合法落在折叠线以下；「可用且不重叠」的判定口径是「内容坐标中不与 Tab 栏重叠 + 尺寸达标」→「滚到首屏后完整可见」，不得用未滚动坐标断言溢出。
 - **本机配置与临时产物已入 `.gitignore`**：`telemetry_settings.json`、`.workbuddy/`、`Gemini-UI-上传包/`、`/dist/`。真实会话 `output/sessions/**` 仍按 1.6 要求尽快提交归档。
 
 ### 2.8 双模回放、碰撞体三态形状与回合生命周期基线契约（Task G / I / J 汇总）

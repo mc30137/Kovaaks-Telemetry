@@ -21,3 +21,12 @@
 - **下次发布约定**：沿用纯净树流程 —— 以 `origin/main`（当前 `6eb6306`）为父，用临时 `GIT_INDEX_FILE` 从上一版标签树 `read-tree` 后仅 `update-index` 发布文件集（保持 91 文件口径，**不含** `AGENTS.md` / `NOW.md` / `PROJECT_INDEX.md` / `docs/archive` / `output/` / `qa/` / 新增 QA 测试与 `.sce` 夹具），`commit-tree` → 推 `main` → 打标签 → `gh release create`。
 - **待人工实机复核**：回放页新版 JSON `[Map Data]` 降级提示样式，以及此前 v1.3.4–v1.3.8 桌面 UI 验收项；用户若正运行旧版 GUI 需重启以加载 v1.3.9。
 - **工作区残留**：`Gemini-官方历史决策包/` 保持未跟踪、未纳入发布。
+
+## UI 重构 B 系列（`feat/ui-redesign-foundation` 线，未进 `main`）
+
+- **基线**：`1cdcd5f fix(history): 补全 B3b/B4 合入后 history_shell 导入并清零编译告警`；B1–B5 已合入该分支，B6 在独立 worktree `Kovaaks-WT-ui-redesign-B6` 进行中（未合入）。
+- **B7（生产入口无头回归）已在 `feat/b7-headless-regression` 完成**（worktree `Kovaaks-WT-ui-redesign-B7`，唯一源码改动 `src/gui/app.rs`）：
+  - 生产代码：`update()` 的 `PrimaryNavPage::History` 分支整段抽为 `KovaaksCoachApp::render_history_page(ctx, requested_tab, requested_session, requested_rating_page)`，行为不变（654 insertions / 636 deletions，纯移动+缩进）。
+  - 测试（`mod tests` 末尾）：矩阵工况 1360×840 / 900×760 × 1.35x × 折叠/展开导航 × 中英；真实点击 `Telemetry → OfficialPerf → OfficialCsv → Telemetry` 并断言官方局切换后 `current_report` / `current_replay` 立即清零；官方局置灰 Tab 点击弹降级卡并可返回局内曲线；回放页窄窗大字体视口尺寸与滚动可见性。
+  - 门禁实测：`cargo test` 全绿（lib 369 passed / 1 ignored，12 套件 0 failed）；`cargo build --release --bin kovaaks-telemetry --bin dump-inspector` 零警告；B7 新增代码 `rustfmt` / `clippy` 零告警（仓内既有业务告警未动）。
+- **待办**：B7 分支合入 `feat/ui-redesign-foundation`；B6 合入后需重跑 B7 矩阵（历史页壳层由 B6 改动）。
