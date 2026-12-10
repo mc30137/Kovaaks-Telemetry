@@ -65,6 +65,17 @@ pub(crate) fn paint_specular_top(ui: &egui::Ui, rect: Rect) {
     );
 }
 
+/// 在卡片左缘绘制一道 3px 竖直强调指示条（用于结论横幅、处方卡等克制高亮）。
+pub(crate) fn paint_left_accent_bar(ui: &egui::Ui, rect: Rect, color: Color32) {
+    let h = (rect.height() - 20.0).max(14.0).min(rect.height());
+    let top = rect.center().y - h * 0.5;
+    ui.painter().rect_filled(
+        Rect::from_min_size(Pos2::new(rect.min.x + 1.0, top), Vec2::new(3.0, h)),
+        Rounding::same(1.5),
+        color,
+    );
+}
+
 /// 一级卡片的紧凑变体（KPI 卡 / 列表行用，内边距更小）。
 #[allow(dead_code)]
 pub(crate) fn show_card_compact(

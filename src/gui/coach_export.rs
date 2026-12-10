@@ -3056,7 +3056,7 @@ impl CoachExportPage {
         // ====================================================================
         egui::SidePanel::left("ai_coach_sessions_sidebar")
             .resizable(true)
-            .default_width(336.0)
+            .default_width(304.0)
             .min_width(276.0)
             .max_width(480.0)
             .frame(
@@ -3066,6 +3066,13 @@ impl CoachExportPage {
                     .inner_margin(Margin::symmetric(12.0, 12.0)),
             )
             .show(ctx, |ui| {
+                // 队列边栏右缘 1px 极细发丝分隔线
+                let side_rect = ui.max_rect().expand2(Vec2::splat(12.0));
+                ui.painter().vline(
+                    side_rect.right() - 0.5,
+                    side_rect.y_range(),
+                    Stroke::new(1.0, palette::BORDER),
+                );
                 // 标题与刷新状态按钮
                 ui.horizontal(|ui| {
                     ui.label(
@@ -5698,7 +5705,7 @@ pub(crate) fn render_active_prescription_card(
         .sum();
     let all_done = !progress_list.is_empty() && progress_list.iter().all(|p| p.is_done);
 
-    show_card(ui, |ui| {
+    let card_resp = show_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(tr(
@@ -5937,6 +5944,7 @@ pub(crate) fn render_active_prescription_card(
                 }
             });
     });
+    crate::gui::widgets::paint_left_accent_bar(ui, card_resp.rect, palette::accent());
 
     open_session_path
 }
