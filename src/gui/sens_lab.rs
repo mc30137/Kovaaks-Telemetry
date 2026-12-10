@@ -471,6 +471,57 @@ pub fn fit_sensitivity_curve(
 }
 
 // ============================================================================
+// 二期算法扩展接口预留（ViewModel 与三大类最佳灵敏度占位，零改动现有拟合）
+// ============================================================================
+
+/// 二期大类分项最佳灵敏度占位槽（Clicking / Tracking / Switching）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CategoryBestSlot {
+    pub(crate) category_key: &'static str,
+    pub(crate) best_cm_per_360: Option<f64>,
+    pub(crate) sample_runs: usize,
+}
+
+/// 灵敏度教练页只读视图模型：将渲染层与拟合算法解耦，供二期直接替换算法提供方。
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct SensHeroViewModel {
+    pub(crate) has_sweet_spot: bool,
+    pub(crate) is_convex_u_curve: bool,
+    pub(crate) recommended_band_cm: Option<(f64, f64)>,
+    pub(crate) confidence_pct: Option<f64>,
+    pub(crate) category_slots: Vec<CategoryBestSlot>,
+}
+
+/// 从现有 `SensFitVerdict` 构造只读视图模型（严禁写入客观导出包）。
+#[allow(dead_code)]
+pub(crate) fn build_sens_hero_viewmodel(verdict: &SensFitVerdict) -> SensHeroViewModel {
+    match verdict {
+        SensFitVerdict::FittedSweetSpot {
+            band_min_cm,
+            band_max_cm,
+            confidence_pct,
+            is_convex_u_curve,
+            ..
+        } => SensHeroViewModel {
+            has_sweet_spot: true,
+            is_convex_u_curve: *is_convex_u_curve,
+            recommended_band_cm: Some((*band_min_cm, *band_max_cm)),
+            confidence_pct: Some(*confidence_pct),
+            category_slots: Vec::new(),
+        },
+        _ => SensHeroViewModel {
+            has_sweet_spot: false,
+            is_convex_u_curve: false,
+            recommended_band_cm: None,
+            confidence_pct: None,
+            category_slots: Vec::new(),
+        },
+    }
+}
+
+// ============================================================================
 // 真实历史对局按物理 cm/360° 聚合（±0.35 cm 聚类 + 自动剔除首局热身）
 // ============================================================================
 

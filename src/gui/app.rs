@@ -22,7 +22,16 @@ use crate::collector::sensitivity::{
     DetectedKovaaksSens, SensScale,
 };
 use crate::gui::coach_export::{CoachExportPage, CoachPageAction};
+use crate::gui::history_shell::{
+    find_latest_complete_run_for_scenario, render_history_right_drawer, render_history_top_controls,
+    render_history_trend_strip, render_in_run_perf_curve, render_official_degradation_card,
+    render_official_summary_header, should_dock_right_drawer, HistoryShellAction,
+    HistoryShellState,
+};
 use crate::gui::onboarding::{render_onboarding_modal, OnboardingAction, OnboardingState};
+use crate::gui::official_history::{
+    compute_dual_pb, merge_history_rows, HistoryRunRow, OfficialHistoryManager, RunId,
+};
 use crate::gui::data::{
     collect_available_dates, collect_available_scenarios_by_recency, filter_same_scenario_entries,
     format_timestamp_short, has_shot_events, has_smoothness_metrics, is_beam_batched_session,
@@ -187,6 +196,7 @@ pub struct TabSharedContext<'a> {
     /// 当前界面语言（支持中/英文实时切换）
     pub(crate) lang: UiLang,
     /// 当前是否处于简洁模式（true = 简洁模式，false = 专业模式）
+    #[allow(dead_code)]
     pub(crate) is_simple_mode: bool,
     /// 当前会话或聚合视图的即时评估结论（帧不完整时为 `None`）
     pub(crate) insights: Option<&'a crate::gui::local_insights::LocalSessionInsights>,
@@ -364,6 +374,10 @@ pub struct KovaaksCoachApp {
     tab_replay: ReplayTab,
     settings_section: SettingsSection,
     storage_panel: crate::gui::storage_panel::StoragePanelState,
+    official_history: OfficialHistoryManager,
+    history_shell: HistoryShellState,
+    history_rows: Vec<HistoryRunRow>,
+    nav_collapsed: bool,
 }
 
 fn infer_data_root_and_save_dir(
@@ -545,7 +559,15 @@ impl KovaaksCoachApp {
         shared_state: Arc<Mutex<AppSharedState>>,
         sessions_dir: PathBuf,
     ) -> Self {
-        configure_visuals_and_fonts(&cc.egui_ctx);
+        Self::new_with_ctx(&cc.egui_ctx, shared_state, sessions_dir)
+    }
+
+    pub(crate) fn new_with_ctx(
+        egui_ctx: &egui::Context,
+        shared_state: Arc<Mutex<AppSharedState>>,
+        sessions_dir: PathBuf,
+    ) -> Self {
+        configure_visuals_and_fonts(egui_ctx);
 
         let (data_root, fallback_save_dir) =
             infer_data_root_and_save_dir(&shared_state, &sessions_dir);
@@ -553,9 +575,9 @@ impl KovaaksCoachApp {
         let mut settings = load_app_settings(&data_root);
         // 安装用户选择的配色预设到无锁动态主题色，并按新强调色刷新 egui::Visuals
         apply_accent_preset(&settings);
-        apply_visuals(&cc.egui_ctx);
+        apply_visuals(egui_ctx);
         let initial_font_scale = effective_ui_font_scale(&settings);
-        cc.egui_ctx.set_zoom_factor(initial_font_scale);
+        egui_ctx.set_zoom_factor(initial_font_scale);
         // 启动自愈：若本地 .exe 已被手动替换或重新编译导致 SHA-256 摘要与记录不符，清理残留旧版 Release 标记
         let local_exe_sha256 = current_exe_sha256();
         if !settings.installed_release_tag.trim().is_empty()
@@ -679,6 +701,7 @@ impl KovaaksCoachApp {
         let mut tab_replay = ReplayTab::new();
         tab_replay.apply_settings(&settings, effective_game_dir.as_deref());
 
+        let nav_collapsed = settings.nav_collapsed;
         let mut app = Self {
             shared_state,
             data_root,
@@ -760,11 +783,15 @@ impl KovaaksCoachApp {
             tab_replay,
             settings_section: SettingsSection::All,
             storage_panel: crate::gui::storage_panel::StoragePanelState::default(),
+            official_history: OfficialHistoryManager::default(),
+            history_shell: HistoryShellState::default(),
+            history_rows: Vec::new(),
+            nav_collapsed,
         };
 
         app.refresh_sessions();
         if let Some(first_path) = app.sessions.first().map(|s| s.path.clone()) {
-            app.load_session(&first_path);
+            app.select_history_run(RunId::Telemetry(first_path));
         }
         if should_auto_open_onboarding(&app.settings, settings_existed, app.sessions.len()) {
             app.open_onboarding_guide(true);
@@ -1022,6 +1049,8 @@ impl KovaaksCoachApp {
                 self.detected_sens.as_ref(),
             );
         }
+        self.trigger_official_scan();
+        self.rebuild_history_rows();
         self.settings_feedback = Some((
             false,
             tr(
@@ -1372,6 +1401,104 @@ impl KovaaksCoachApp {
         self.sessions = entries;
         self.aggregated_cache_key = None;
         self.coach_export_page.reload_state(&self.data_save_dir);
+        self.rebuild_history_rows();
+        self.trigger_official_scan();
+    }
+
+    fn trigger_official_scan(&mut self) {
+        if self.settings.include_official_history {
+            let game_dir = self.effective_kovaaks_game_dir();
+            self.official_history.start_scan(game_dir.as_deref());
+        } else {
+            self.official_history.clear();
+        }
+    }
+
+    fn rebuild_history_rows(&mut self) {
+        let official: &[crate::gui::official_history::OfficialRunRecord] =
+            if self.settings.include_official_history {
+                &self.official_history.records
+            } else {
+                &[]
+            };
+        self.history_rows = merge_history_rows(&self.sessions, official);
+        if self.history_shell.active_scenario_key.is_none() {
+            if let Some(first) = self.history_rows.first() {
+                self.history_shell.active_scenario_key = Some(first.scenario_key.clone());
+            }
+        }
+    }
+
+    /// 原子切换当前选中的历史对局（本地遥测 vs 官方历史），切到官方局时彻底清零遥测/回放残留状态。
+    fn select_history_run(&mut self, id: RunId) {
+        self.history_shell.official_degraded_tab = None;
+        match id {
+            RunId::Telemetry(path) => {
+                self.history_shell.selected_run_id = Some(RunId::Telemetry(path.clone()));
+                self.load_session(&path);
+                if let Some(ref rep) = self.current_report {
+                    self.history_shell.active_scenario_key =
+                        Some(normalize_scenario_key(&rep.session_meta.scenario_name));
+                }
+            }
+            RunId::Official(stem) => {
+                let target_id = RunId::Official(stem);
+                self.history_shell.selected_run_id = Some(target_id.clone());
+                if let Some(row) = self.history_rows.iter().find(|r| r.id == target_id) {
+                    self.history_shell.active_scenario_key = Some(row.scenario_key.clone());
+                }
+                self.selected_session_path = None;
+                self.current_report = None;
+                self.load_error = None;
+                self.current_replay = None;
+                self.replay_error = None;
+                self.compare_session_path = None;
+                self.compare_report = None;
+                self.compare_replay = None;
+                self.show_compare_detail_table = false;
+                self.history_verdict = None;
+                self.selected_shot_id = None;
+                self.aggregated_view = None;
+                self.aggregated_cache_key = None;
+            }
+        }
+    }
+
+    fn apply_history_shell_action(&mut self, action: HistoryShellAction) {
+        match action {
+            HistoryShellAction::SelectRun(id) => self.select_history_run(id),
+            HistoryShellAction::JumpToLatestComplete(scen_key) => {
+                if let Some(row) = find_latest_complete_run_for_scenario(&self.history_rows, &scen_key)
+                {
+                    let id = row.id.clone();
+                    self.select_history_run(id);
+                }
+            }
+            HistoryShellAction::SwitchTab(tab) => {
+                if matches!(self.history_shell.selected_run_id, Some(RunId::Official(_))) {
+                    self.history_shell.official_degraded_tab = Some(tab);
+                } else {
+                    self.active_tab = tab;
+                }
+            }
+            HistoryShellAction::ReturnToPerfCurve => {
+                self.history_shell.official_degraded_tab = None;
+            }
+            HistoryShellAction::ToggleBottomExpanded => {
+                self.history_shell.bottom_expanded = !self.history_shell.bottom_expanded;
+            }
+            HistoryShellAction::SelectScenario(scen_key) => {
+                self.history_shell.active_scenario_key = Some(scen_key.clone());
+                if let Some(latest) = self
+                    .history_rows
+                    .iter()
+                    .find(|r| r.scenario_key == scen_key)
+                    .map(|r| r.id.clone())
+                {
+                    self.select_history_run(latest);
+                }
+            }
+        }
     }
 
     fn load_session(&mut self, path: &Path) {
@@ -1827,7 +1954,10 @@ impl eframe::App for KovaaksCoachApp {
             }
         }
 
-        // 非对局状态：低频检查后台新导出报告并按需更新同项目聚合视图
+        // 非对局状态：低频检查后台新导出报告、官方历史扫描结果并按需更新同项目聚合视图
+        if self.official_history.poll_updates() {
+            self.rebuild_history_rows();
+        }
         self.check_auto_exported_session(latest_exported);
         if self.active_page == PrimaryNavPage::History {
             self.ensure_aggregated_view();
@@ -1860,7 +1990,7 @@ impl eframe::App for KovaaksCoachApp {
                     pending_count,
                     &mut self.overview_state,
                     &mut self.html_export_feedback,
-                    self.ui_mode,
+                    AppUiMode::Professional,
                     active_rx.as_ref(),
                 );
                 self.apply_page_nav_actions(actions, &mut requested_session);
@@ -1975,11 +2105,59 @@ impl eframe::App for KovaaksCoachApp {
                 }
             }
             PrimaryNavPage::History => {
-                // 历史记录页面下的二级对局列表边栏（保持原样）
-                self.render_left_sidebar(ctx);
-
                 let lang = self.lang;
                 let is_agg_mode = self.time_scope != ScenarioTimeScope::CurrentRun;
+                let mut shell_action: Option<HistoryShellAction> = None;
+                let active_scen_key = self
+                    .history_shell
+                    .active_scenario_key
+                    .clone()
+                    .or_else(|| {
+                        self.current_report
+                            .as_ref()
+                            .map(|r| normalize_scenario_key(&r.session_meta.scenario_name))
+                    })
+                    .or_else(|| self.history_rows.first().map(|r| r.scenario_key.clone()))
+                    .unwrap_or_default();
+                let dual_pb = compute_dual_pb(&self.history_rows, &active_scen_key);
+                let docked_drawer = should_dock_right_drawer(ctx.available_rect().width());
+
+                if docked_drawer || self.history_shell.narrow_drawer_open {
+                    egui::SidePanel::right("history_right_drawer")
+                        .resizable(true)
+                        .default_width(318.0)
+                        .min_width(276.0)
+                        .max_width(360.0)
+                        .frame(
+                            egui::Frame::none()
+                                .fill(palette::BG_PANEL)
+                                .stroke(Stroke::NONE)
+                                .inner_margin(Margin::symmetric(10.0, 12.0)),
+                        )
+                        .show(ctx, |ui| {
+                            render_history_right_drawer(
+                                ui,
+                                lang,
+                                &self.history_rows,
+                                &dual_pb,
+                                &mut self.history_shell,
+                                &mut shell_action,
+                            );
+                        });
+                }
+
+                let selected_official_row = match self.history_shell.selected_run_id {
+                    Some(RunId::Official(_)) => self
+                        .history_rows
+                        .iter()
+                        .find(|r| Some(&r.id) == self.history_shell.selected_run_id.as_ref())
+                        .cloned(),
+                    _ => None,
+                };
+                let official_perf_res = selected_official_row
+                    .as_ref()
+                    .and_then(|row| row.evidence.perf_path.as_deref())
+                    .map(|p| self.official_history.load_perf_timeline(p));
 
                 egui::CentralPanel::default()
                     .frame(
@@ -1988,6 +2166,71 @@ impl eframe::App for KovaaksCoachApp {
                             .inner_margin(Margin::symmetric(14.0, 12.0)),
                     )
                     .show(ctx, |ui| {
+                        if !self.history_rows.is_empty() {
+                            let active_scen_display = self
+                                .history_rows
+                                .iter()
+                                .find(|r| r.scenario_key == active_scen_key)
+                                .map(|r| r.scenario_name.clone())
+                                .unwrap_or_else(|| active_scen_key.clone());
+                            render_history_top_controls(
+                                ui,
+                                lang,
+                                &self.history_rows,
+                                &mut self.history_shell,
+                                &active_scen_display,
+                                docked_drawer,
+                                self.official_history.is_scanning(),
+                                &mut shell_action,
+                            );
+                            ui.add_space(6.0);
+                            render_history_trend_strip(
+                                ui,
+                                lang,
+                                &self.history_rows,
+                                &active_scen_key,
+                                &dual_pb,
+                                &self.history_shell,
+                                &mut shell_action,
+                            );
+                            ui.add_space(8.0);
+                        }
+
+                        if let Some(ref off_row) = selected_official_row {
+                            render_official_summary_header(
+                                ui,
+                                lang,
+                                off_row,
+                                &dual_pb,
+                                self.history_shell.official_degraded_tab,
+                                &mut shell_action,
+                            );
+                            ui.add_space(8.0);
+                            egui::ScrollArea::vertical()
+                                .id_source("official_detail_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if self.history_shell.official_degraded_tab.is_some() {
+                                        render_official_degradation_card(
+                                            ui,
+                                            lang,
+                                            &self.history_rows,
+                                            off_row,
+                                            &off_row.capabilities,
+                                            &mut shell_action,
+                                        );
+                                    } else {
+                                        render_in_run_perf_curve(
+                                            ui,
+                                            lang,
+                                            off_row,
+                                            official_perf_res.as_ref(),
+                                        );
+                                    }
+                                });
+                            return;
+                        }
+
                         if let Some(err) = &self.load_error {
                             render_error_banner(ui, err, lang);
                             return;
@@ -2495,6 +2738,9 @@ impl eframe::App for KovaaksCoachApp {
                                 });
                         }
                     });
+                if let Some(action) = shell_action {
+                    self.apply_history_shell_action(action);
+                }
             }
         }
 
@@ -2508,7 +2754,7 @@ impl eframe::App for KovaaksCoachApp {
             self.active_tab = tab;
         }
         if let Some(path) = requested_session {
-            self.load_session(&path);
+            self.select_history_run(RunId::Telemetry(path));
         }
         if self.pending_replay_shot.is_some() {
             self.active_page = PrimaryNavPage::History;
@@ -2655,60 +2901,180 @@ impl KovaaksCoachApp {
             .coach_export_page
             .count_pending_unexported(&self.sessions);
 
+        let nav_width = if self.nav_collapsed { 56.0 } else { 172.0 };
         egui::SidePanel::left("primary_nav_menu")
             .resizable(false)
-            .exact_width(172.0)
+            .exact_width(nav_width)
             .frame(
                 egui::Frame::none()
                     .fill(palette::BG_PANEL)
                     .stroke(Stroke::NONE)
-                    .inner_margin(Margin::symmetric(10.0, 12.0)),
+                    .inner_margin(Margin::symmetric(if self.nav_collapsed { 6.0 } else { 10.0 }, 12.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("KOVAAK'S")
-                            .size(type_scale::SECTION_TITLE)
-                            .bold()
-                            .color(palette::TEXT_PRIMARY),
-                    );
-                    render_mini_pill(ui, "ROUTE3", palette::accent());
+                    if !self.nav_collapsed {
+                        ui.label(
+                            RichText::new("KOVAAK'S")
+                                .size(type_scale::SECTION_TITLE)
+                                .bold()
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                        render_mini_pill(ui, "ROUTE3", palette::accent());
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let toggle_lbl = if self.nav_collapsed { "»" } else { "«" };
+                        if ui
+                            .small_button(toggle_lbl)
+                            .on_hover_text(tr(lang, "折叠/展开导航栏", "Collapse / Expand Navigation"))
+                            .clicked()
+                        {
+                            self.nav_collapsed = !self.nav_collapsed;
+                            self.settings.nav_collapsed = self.nav_collapsed;
+                            let _ = save_app_settings(&self.data_root, &self.settings);
+                        }
+                    });
                 });
                 ui.add_space(8.0);
-                render_collector_status_badge(ui, status, mem_hz, raw_hz, lang);
                 let (diag_opt, export_err_opt) = self
                     .shared_state
                     .lock()
                     .ok()
                     .map(|st| (st.collector_diagnostic.clone(), st.export_error.clone()))
                     .unwrap_or((None, None));
-                if let Some(diag) = diag_opt {
-                    ui.add_space(4.0);
-                    if render_collector_diagnostic_banner(ui, &diag, lang) {
-                        self.coach_export_page.reset_transient_ui();
-                        self.active_page = PrimaryNavPage::Settings;
+                if self.nav_collapsed {
+                    let dot_color = if export_err_opt.is_some() {
+                        palette::RED
+                    } else if diag_opt.is_some() {
+                        palette::AMBER
+                    } else {
+                        match status {
+                            CollectorStatus::InChallenge { .. } => palette::GREEN,
+                            CollectorStatus::IdleInMenu => palette::TEAL,
+                            CollectorStatus::Exporting => palette::AMBER,
+                            CollectorStatus::WaitingForGame => palette::TEXT_MUTED,
+                        }
+                    };
+                    let tip = format!("Mem {}Hz · Raw {}Hz", mem_hz, raw_hz);
+                    ui.horizontal(|ui| {
+                        let (dot_rect, dot_resp) =
+                            ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::click());
+                        ui.painter().circle_filled(dot_rect.center(), 5.0, dot_color);
+                        let resp = dot_resp.on_hover_text(tip);
+                        if resp.clicked() && (diag_opt.is_some() || export_err_opt.is_some()) {
+                            self.coach_export_page.reset_transient_ui();
+                            self.active_page = PrimaryNavPage::Settings;
+                        }
+                    });
+                } else {
+                    render_collector_status_badge(ui, status, mem_hz, raw_hz, lang);
+                    if let Some(diag) = diag_opt {
+                        ui.add_space(4.0);
+                        if render_collector_diagnostic_banner(ui, &diag, lang) {
+                            self.coach_export_page.reset_transient_ui();
+                            self.active_page = PrimaryNavPage::Settings;
+                        }
+                    }
+                    if let Some(error) = export_err_opt {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {error}",
+                                tr(lang, "对局保存失败", "Session export failed")
+                            ))
+                            .size(type_scale::FOOTNOTE)
+                            .color(palette::RED),
+                        );
                     }
                 }
-                if let Some(error) = export_err_opt {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{}: {error}",
-                            tr(lang, "对局保存失败", "Session export failed")
-                        ))
-                        .size(type_scale::FOOTNOTE)
-                        .color(palette::RED),
-                    );
-                }
-                ui.add_space(16.0);
+                ui.add_space(14.0);
 
-                ui.label(
-                    RichText::new(tr(lang, "功能导航", "NAVIGATION"))
-                        .size(type_scale::FOOTNOTE)
-                        .bold()
-                        .color(palette::TEXT_MUTED),
-                );
-                ui.add_space(4.0);
+                if !self.nav_collapsed {
+                    ui.label(
+                        RichText::new(tr(lang, "功能导航", "NAVIGATION"))
+                            .size(type_scale::FOOTNOTE)
+                            .bold()
+                            .color(palette::TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                if self.nav_collapsed {
+                    let nav_items = [
+                        (PrimaryNavPage::History, "H", tr(lang, "历史记录", "History"), None),
+                        (PrimaryNavPage::Overview, "O", tr(lang, "概览", "Overview"), None),
+                        (PrimaryNavPage::Rating, "R", tr(lang, "评分", "Rating"), None),
+                        (PrimaryNavPage::SensLab, "S", tr(lang, "灵敏度教练", "Sens Coach"), None),
+                        (
+                            PrimaryNavPage::AiCoach,
+                            "A",
+                            tr(lang, "AI 教练", "AI Coach"),
+                            (pending_count > 0).then(|| pending_count.to_string()),
+                        ),
+                    ];
+                    for (page, icon_txt, tip, badge) in nav_items {
+                        let active = self.active_page == page;
+                        let lbl = if let Some(ref b) = badge {
+                            format!("{icon_txt}·{b}")
+                        } else {
+                            icon_txt.to_string()
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .size(type_scale::CAPTION)
+                                .bold()
+                                .color(if active {
+                                    palette::TEXT_DARK
+                                } else {
+                                    palette::TEXT_PRIMARY
+                                }),
+                        )
+                        .fill(if active {
+                            palette::accent()
+                        } else {
+                            palette::BG_CARD_ALT
+                        })
+                        .rounding(Rounding::same(8.0))
+                        .min_size(Vec2::new(40.0, 32.0));
+                        if ui.add(btn).on_hover_text(tip).clicked() {
+                            if page == PrimaryNavPage::AiCoach {
+                                self.coach_export_page.reload_state(&self.data_save_dir);
+                            } else {
+                                self.coach_export_page.reset_transient_ui();
+                            }
+                            self.active_page = page;
+                        }
+                        ui.add_space(4.0);
+                    }
+                    let is_settings = self.active_page == PrimaryNavPage::Settings;
+                    ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new("⚙")
+                                .size(14.0)
+                                .color(if is_settings {
+                                    palette::TEXT_DARK
+                                } else {
+                                    palette::TEXT_PRIMARY
+                                }),
+                        )
+                        .fill(if is_settings {
+                            palette::accent()
+                        } else {
+                            palette::BG_CARD_ALT
+                        })
+                        .rounding(Rounding::same(8.0))
+                        .min_size(Vec2::new(40.0, 32.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(tr(lang, "设置", "Settings"))
+                            .clicked()
+                        {
+                            self.coach_export_page.reset_transient_ui();
+                            self.active_page = PrimaryNavPage::Settings;
+                        }
+                    });
+                    return;
+                }
 
                 // 1. 历史记录（默认启动页面，放第一项）
                 let is_history = self.active_page == PrimaryNavPage::History;
@@ -2796,7 +3162,6 @@ impl KovaaksCoachApp {
 
                 // 底部独立工具区：与上方功能菜单分隔开；设置按钮带齿轮图标，置于语言切换按钮上方
                 let mut lang_changed = false;
-                let mut ui_mode_changed = false;
                 let is_settings = self.active_page == PrimaryNavPage::Settings;
                 let mut settings_clicked = false;
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -2876,20 +3241,6 @@ impl KovaaksCoachApp {
                         &mut self.lang,
                         &[(UiLang::Zh, "中文"), (UiLang::En, "EN")],
                     );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(tr(lang, "界面模式", "UI Mode"))
-                            .size(10.0)
-                            .color(palette::TEXT_MUTED),
-                    );
-                    ui_mode_changed = render_segmented_pill_bar(
-                        ui,
-                        &mut self.ui_mode,
-                        &[
-                            (AppUiMode::Simple, tr(lang, "简洁", "Simple")),
-                            (AppUiMode::Professional, tr(lang, "专业", "Pro")),
-                        ],
-                    );
                     ui.add_space(6.0);
                     if render_settings_gear_button(ui, tr(lang, "设置", "Settings"), is_settings)
                         .clicked()
@@ -2905,9 +3256,6 @@ impl KovaaksCoachApp {
                 }
                 if lang_changed {
                     self.persist_lang_setting();
-                }
-                if ui_mode_changed {
-                    self.persist_ui_mode_setting();
                 }
             });
     }
@@ -3090,40 +3438,8 @@ impl KovaaksCoachApp {
         let lang = self.lang;
         render_section_card(
             ui,
-            tr(lang, "界面模式与语言", "UI Mode & Language"),
+            tr(lang, "界面语言与缩放", "Language & Scaling"),
             |ui| {
-                ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "简洁模式：仅保留热力图与回放入口，高阶图表与本地自动化工作流隐藏；全部指标数值与「(?)」白话注释仍然保留。专业模式：展开八方向雷达、反应动力学、平滑疲劳与历史进化等全部图表。",
-                        "Simple: keeps Heatmap and Replay only; advanced charts and local automation are hidden. All metric values and (?) tooltips stay. Professional: restores the full chart set.",
-                    ))
-                    .size(type_scale::BODY)
-                    .color(palette::TEXT_SECONDARY),
-                );
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(tr(lang, "界面信息密度:", "UI Density:"))
-                            .size(type_scale::BODY)
-                            .bold()
-                            .color(palette::TEXT_PRIMARY),
-                    );
-                    if render_segmented_pill_bar(
-                        ui,
-                        &mut self.ui_mode,
-                        &[
-                            (AppUiMode::Simple, tr(lang, "简洁", "Simple")),
-                            (AppUiMode::Professional, tr(lang, "专业", "Professional")),
-                        ],
-                    ) {
-                        self.persist_ui_mode_setting();
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(tr(lang, "界面语言:", "UI Language:"))
@@ -3521,6 +3837,26 @@ impl KovaaksCoachApp {
                         self.apply_kovaaks_game_dir(None);
                     }
                 });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                let mut mix_official = self.settings.include_official_history;
+                if ui
+                    .checkbox(
+                        &mut mix_official,
+                        tr(
+                            lang,
+                            "在历史记录与趋势图中混排 KovaaK's 官方记录（.perf / Stats.csv）",
+                            "Include KovaaK's official records (.perf / Stats.csv) in History & Trend",
+                        ),
+                    )
+                    .changed()
+                {
+                    self.settings.include_official_history = mix_official;
+                    let _ = save_app_settings(&self.data_root, &self.settings);
+                    self.trigger_official_scan();
+                    self.rebuild_history_rows();
+                }
             },
         );
     }
@@ -4697,6 +5033,7 @@ impl KovaaksCoachApp {
         );
     }
 
+    #[allow(dead_code)]
     fn render_left_sidebar(&mut self, ctx: &egui::Context) {
         let mut clicked_path: Option<PathBuf> = None;
         let lang = self.lang;
@@ -9212,5 +9549,43 @@ mod tests {
             !is_single_run_incomplete(true, &agg.report),
             "聚合视图混入回填局/无perf局导致计数不等时，不得误判单局不完整而屏蔽综合评级"
         );
+    }
+
+    #[test]
+    fn test_select_history_run_clears_telemetry_and_replay_on_official_switch() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-app-sel-").unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let report_path = sessions_dir.join("demo_session.json");
+        let mut rep = AiCoachSessionReport::default();
+        rep.session_meta.scenario_name = "1wall 6targets small".to_string();
+        rep.session_meta.timestamp_utc = "2026-12-10T10:00:00Z".to_string();
+        std::fs::write(&report_path, serde_json::to_string(&rep).unwrap()).unwrap();
+
+        let shared = Arc::new(Mutex::new(AppSharedState::default()));
+        let mut app = KovaaksCoachApp::new_with_ctx(
+            &egui::Context::default(),
+            shared,
+            sessions_dir,
+        );
+        app.select_history_run(RunId::Telemetry(report_path.clone()));
+        assert!(app.current_report.is_some());
+
+        // 切换到官方 .perf 局时必须原子清空上一局报告与回放残留
+        app.select_history_run(RunId::Official("off_perf_stem".to_string()));
+        assert!(app.current_report.is_none());
+        assert!(app.current_replay.is_none());
+        assert!(app.selected_session_path.is_none());
+        assert!(app.compare_report.is_none());
+        assert_eq!(
+            app.history_shell.selected_run_id,
+            Some(RunId::Official("off_perf_stem".to_string()))
+        );
+
+        // 再切换到官方 CSV 局后切回本地遥测局
+        app.select_history_run(RunId::Official("off_csv_stem".to_string()));
+        assert!(app.current_report.is_none());
+        app.select_history_run(RunId::Telemetry(report_path));
+        assert!(app.current_report.is_some());
     }
 }

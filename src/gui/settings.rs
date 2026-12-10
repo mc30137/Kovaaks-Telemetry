@@ -268,8 +268,12 @@ pub(crate) fn apply_ui_font_scale_for_test(ctx: &eframe::egui::Context, scale: f
     norm
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// 软件全局配置结构
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     /// 用户选择的对局数据保存根目录（为空时回退 `<data_root>/output`）
     #[serde(default)]
@@ -363,6 +367,51 @@ pub struct AppSettings {
     /// 界面字体与整体缩放倍率（`0.0` 表示未设置，按 `1.00` 标准缩放兜底；有效区间 `0.85..=1.50`）
     #[serde(default)]
     pub ui_font_scale: f32,
+    /// 是否在历史记录与趋势图中混排 KovaaK's 官方 `.perf` / `Stats.csv` 记录（默认开启）
+    #[serde(default = "default_true")]
+    pub include_official_history: bool,
+    /// 左侧一级导航栏是否处于折叠态（`56px` 仅图标 / `172px` 展开）
+    #[serde(default)]
+    pub nav_collapsed: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            data_save_dir: String::new(),
+            ui_lang: String::new(),
+            ui_mode: AppUiMode::default(),
+            kovaaks_game_dir: String::new(),
+            auto_start_with_windows: false,
+            mouse_dpi: 0,
+            horizontal_sens: 0.0,
+            sens_scale: String::new(),
+            grip_style: String::new(),
+            mouse_model: String::new(),
+            mouse_weight_g: 0,
+            mousepad_surface: String::new(),
+            mousepad_type: String::new(),
+            daily_goal_runs: 0,
+            installed_release_tag: String::new(),
+            installed_exe_size: 0,
+            installed_exe_sha256: String::new(),
+            replay_hide_next_kill_line: false,
+            replay_hide_room_grid: false,
+            replay_trail_color_mode: String::new(),
+            replay_bg_color_mode: String::new(),
+            replay_custom_wall_rgb: None,
+            replay_custom_floor_rgb: None,
+            replay_custom_sky_rgb: None,
+            replay_custom_target_rgb: None,
+            accent_preset: AccentPreset::default(),
+            custom_accent_rgb: None,
+            custom_secondary_rgb: None,
+            onboarding_completed: false,
+            ui_font_scale: 0.0,
+            include_official_history: true,
+            nav_collapsed: false,
+        }
+    }
 }
 
 /// 判断启动时是否应自动弹出「初次上手引导」向导（纯函数，便于单测）。
@@ -972,9 +1021,9 @@ pub fn save_app_settings(data_root: &Path, settings: &AppSettings) -> Result<(),
         .map_err(|e| format!("写入配置文件失败 ({}): {}", path.display(), e))
 }
 
-/// 根据用户配置解析生效的界面模式（旧配置缺字段时按 `Simple` 兜底）
-pub fn effective_ui_mode(settings: &AppSettings) -> AppUiMode {
-    settings.ui_mode
+/// 根据用户配置解析生效的界面模式（v2 统一使用完整专业界面，旧 `ui_mode` 字段静默兼容忽略）
+pub fn effective_ui_mode(_settings: &AppSettings) -> AppUiMode {
+    AppUiMode::Professional
 }
 
 /// 根据用户配置解析生效的「对局数据保存根目录」（为空时使用 `<data_root>/output`）
@@ -1365,13 +1414,18 @@ mod tests {
         assert_eq!(effective_daily_goal_runs(&s), 1);
         s.daily_goal_runs = 999;
         assert_eq!(effective_daily_goal_runs(&s), 200);
-        // 旧版配置文件缺失该字段时仍可正常反序列化
-        let legacy = r#"{"ui_lang":"zh","mouse_dpi":800}"#;
+        // 旧版配置文件缺失新字段或包含 `"ui_mode": "simple"` 时仍可无损兼容，且非默认值完整保留
+        let legacy = r#"{"ui_lang":"en","mouse_dpi":1600,"data_save_dir":"D:\\Aim","ui_font_scale":1.25,"ui_mode":"simple"}"#;
         let parsed: AppSettings = serde_json::from_str(legacy).expect("旧配置应兼容");
         assert_eq!(parsed.daily_goal_runs, 0);
         assert_eq!(effective_daily_goal_runs(&parsed), 20);
-        // v8：旧配置缺 ui_mode 时默认简洁模式
-        assert_eq!(parsed.ui_mode, AppUiMode::Simple);
+        assert_eq!(parsed.ui_lang, "en");
+        assert_eq!(parsed.mouse_dpi, 1600);
+        assert_eq!(parsed.data_save_dir, r"D:\Aim");
+        assert!((parsed.ui_font_scale - 1.25).abs() < 1e-4);
+        assert!(parsed.include_official_history);
+        assert!(!parsed.nav_collapsed);
+        assert_eq!(effective_ui_mode(&parsed), AppUiMode::Professional);
     }
 
     #[test]
