@@ -1,8 +1,8 @@
 {
-  "generated_at_utc": "2026-12-10T18:10:16Z",
+  "generated_at_utc": "2026-12-12T14:59:51Z",
   "repo": ".",
-  "branch": "main",
-  "head": "4474ac1",
+  "branch": "codex/fix-five",
+  "head": "38f726b",
   "head_dirty": true,
   "toolchain": {
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
@@ -27,7 +27,7 @@
       "blocking": true,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 0.58,
+      "seconds": 0.14,
       "log": "qa\\logs\\gate_pycompile.log",
       "detail": "files=qa\\sce_census.py,scripts\\sync_playlist_scenarios.py,assets\\ai_coach_template\\ac_brief.py,output\\ai coach\\ac_brief.py"
     },
@@ -36,7 +36,7 @@
       "blocking": false,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 22.71,
+      "seconds": 19.54,
       "log": "qa\\logs\\gate_clippy.log",
       "detail": "baseline=108 strict=False"
     },
@@ -45,7 +45,7 @@
       "blocking": true,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 54.14,
+      "seconds": 27.29,
       "log": "qa\\logs\\gate_cargo_test.log",
       "detail": ""
     },
@@ -54,7 +54,7 @@
       "blocking": true,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 1.39,
+      "seconds": 0.73,
       "log": "qa\\logs\\gate_sce_census.log",
       "detail": ""
     },
@@ -63,7 +63,7 @@
       "blocking": false,
       "status": "WARN",
       "exit_code": 101,
-      "seconds": 1.57,
+      "seconds": 1.08,
       "log": "qa\\logs\\gate_probes_sce_bulk_parse_test.log",
       "detail": "命中真实缺陷的探针保持 #[ignore]，失败不判定门禁失败"
     },
@@ -72,13 +72,31 @@
       "blocking": false,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 0.85,
+      "seconds": 0.45,
       "log": "qa\\logs\\gate_probes_seed_mutation_stress_test.log",
       "detail": "命中真实缺陷的探针保持 #[ignore]，失败不判定门禁失败"
+    },
+    {
+      "name": "8. release 构建 · kovaaks-telemetry（隔离 target）",
+      "blocking": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 38.89,
+      "log": "qa\\logs\\gate_release_main.log",
+      "detail": ""
+    },
+    {
+      "name": "8. release 构建 · dump-inspector（隔离 target）",
+      "blocking": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 1.27,
+      "log": "qa\\logs\\gate_release_inspector.log",
+      "detail": ""
     }
   ],
   "tests": {
-    "passed": 473,
+    "passed": 477,
     "failed": 0,
     "ignored": 2,
     "suites": 13

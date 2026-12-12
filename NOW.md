@@ -1,10 +1,12 @@
 # 当前开发状态与换窗交接单
 
-## 主线发布基线（2026-12-11，`v1.4.0`）
+## 本地 main（2026-12-12，v1.4.0 发布后修复）
 
-- **GitHub Release**：`v1.4.0` — UI 重构与官方历史整合。`origin/main` 纯净提交 `fc036ef`（父 `6eb6306`，45 文件 / +32,832 −3,936），标签 `v1.4.0`；附件 `kovaaks-telemetry-windows-x64.zip`（15,428,535 B，`A1AB63…C706`）与 `kovaaks-telemetry.exe`（20,519,807 B，`C383A1…A4DE`）。
-- **本地 `main`**：`4474ac1`（`4e9654e` 第三步排版收敛 → `71642d2` 文档同步 → `4474ac1` 版本号 1.4.0），**仍不与 `origin/main` 同源，不直接推送**；发布走「`git archive` 纯净文件集 → 仓库外 worktree 提交 → `push HEAD:main`」流程，临时 worktree 已清理。
-- **门禁实测**：`scripts/qa_gate.ps1` → **PASS**；`cargo test` **473 passed / 0 failed / 2 ignored**（13 套件）；`clippy` 108 = 基线；release 双 bin **0 警告**。
+- 代码 `f6e1492`。末局扫描、非阻塞提交和退出等待见 `src/round_delivery.rs`、`src/main.rs`、`src/collector/perf_watcher.rs`。退出最多等待 10 秒。
+- `src/gui/coach_export.rs` 仅清理同名侧车，L3 复制失败保留上次版本并报错。`assets/ai_coach_template/ac_brief.py` 按局判断复盘状态，保留升级前水位。分域契约、索引已同步。
+- `scripts/qa_gate.ps1 -ReleaseBuild` 通过。Rust 477 通过、0 失败、2 忽略，两个 release 程序零警告。Clippy 122，与 38f726b 相同，高于脚本基线 108。`py -B qa/test_coach_progress.py` 6 项通过。
+- 待实机验证快速退出后的末局落盘、连续结算时采样稳定性。无常驻测试进程，临时 worktree 在交付时清理。
+- 已发布版本仍为 v1.4.0。本地 main 与 origin/main 不同源，不直接推送。发布走仓库外独立工作树流程。
 - **挂起在案（`CONFIRMED`）**：`QA-BUG-007`（新版 JSON `[Map Data]` 几何解析待引擎侧语义确认，探针 `sce_all_map_data_files_must_yield_geometry` 保留 `#[ignore]`）。
 
 ---
