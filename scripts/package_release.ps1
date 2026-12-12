@@ -48,20 +48,18 @@ if (Test-Path $offsetsCache) {
     Write-Warning "offsets_cache.json 缺失：发布包将退化为首次启动实时反射扫描"
 }
 
-# 生成纯中文+英文快速上手说明，方便解压后直接按照 Steam 启动项方式使用
+# 快速上手说明与设置页的独立跟随建议保持一致
 $quickStart = @"
 KovaaK's Route 3 Telemetry & AI Coach (Windows x64)
 ===================================================
 
-1. 推荐启动方式（跟随 KovaaK's 启动，无需后台常驻）
-   在 Steam 中右键 KovaaK's -> 属性 -> 启动选项，填入：
-   "<你的解压路径>\kovaaks-telemetry.exe" --launch %command%
+1. 首次使用
+   双击 kovaaks-telemetry.exe，在设置中确认保存目录、游戏安装路径和鼠标 DPI。
 
-2. 独立启动
-   直接双击 kovaaks-telemetry.exe，进入左侧「软件设置」：
-   - 选择你的对局数据保存目录（系统将自动在该目录下创建 sessions/ 与 AI Coach/ 工作区）
-   - 确认 KovaaK's 游戏安装路径及鼠标 DPI / 握法
-   - 如需开机静默启动，可在「软件设置」中手动勾选可选开关
+2. 独立跟随游戏（推荐）
+   在设置中开启「跟随 KovaaK's 自动启动」。登录 Windows 后软件会在托盘待机。
+   如果之前配置过 Steam 启动选项，请移除遥测启动命令，保留其他游戏参数。
+   关闭窗口会收起到托盘，右键托盘图标可完全退出。
 
 3. 安全与只读声明
    本工具严格只读 OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION) + ReadProcessMemory，
