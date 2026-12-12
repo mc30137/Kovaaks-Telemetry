@@ -1379,8 +1379,10 @@ fn reconcile_log(data_root: &Path, msg: &str) {
 }
 
 fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: PathBuf) -> Collector {
+    let shutdown = shared_state.lock().unwrap_or_else(|e| e.into_inner()).monitor.shutdown.clone();
     Collector::spawn(
         data_root.clone(),
+        shutdown,
         move |stop| {
             let raw_acc = Arc::new(RawInputAccumulator::default());
             let _raw_thread = spawn_raw_input_thread(raw_acc.clone());
@@ -1417,7 +1419,8 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
             // 同一游戏进程生命周期内最多触发 1 次看门狗强制重反射，防止更新后引发 60MB/96MB 反射风暴（R3/R17）
             let mut force_rebuild_for_pid: Option<u32> = None;
 
-            while !stop.load(Ordering::Acquire) {
+            let mut scanner_failed = false;
+            while !stop.requested() && !scanner_failed {
                 if let Ok(mut st) = shared_state.lock() {
                     st.status = CollectorStatus::WaitingForGame;
                     st.memory_hz = 0;
@@ -1563,9 +1566,15 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                 let mut pending_job = None;
                 let mut rebuild = false;
                 loop {
-                    if !finishing && (stop.load(Ordering::Acquire) || rebuild || !proc.is_alive()) {
+                    if !finishing && (stop.requested() || rebuild || !proc.is_alive()) {
                         finishing = true;
-                        if scan_tx.send(Scan::Finish).is_err() {
+                        // 已结算且无未配对帧窗时只做最后一次扫描；监控器内待配套的成绩仍须等满宽限期。
+                        let allow_late = challenge_start_ticks.is_some()
+                            || !pending_completed_frames.is_empty()
+                            || counters.guard.is_pending()
+                            || counters.trusted.0 > 0;
+                        if scan_tx.send(Scan::Finish { allow_late }).is_err() {
+                            scanner_failed = true;
                             reconcile_log(&data_root, "扫描线程异常退出，无法完成末局扫描");
                             scanned = true;
                         }
@@ -1841,7 +1850,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             Err(std::sync::mpsc::TryRecvError::Empty) => break,
                             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                                 reconcile_log(&data_root, "扫描线程已断开，停止采集并提交已配对任务");
-                                stop.store(true, Ordering::Release);
+                                scanner_failed = true;
                                 scanned = true;
                             }
                         }
@@ -2129,7 +2138,7 @@ fn spawn_window_show_enforcer(
                     if wait != 0 {
                         break;
                     }
-                    if monitor.quit_requested.load(Ordering::Acquire) {
+                    if monitor.shutdown.requested() {
                         break;
                     }
                     if monitor.show_window_request.load(Ordering::Acquire) == 0 {
@@ -2165,7 +2174,7 @@ fn wait_in_monitor_standby(monitor: &MonitorControl) -> bool {
     let mut activate_on_start = false;
 
     loop {
-        if monitor.quit_requested.load(Ordering::Acquire) {
+        if monitor.shutdown.requested() {
             break;
         }
         let req = monitor.show_window_request.swap(0, Ordering::AcqRel);
@@ -2176,7 +2185,7 @@ fn wait_in_monitor_standby(monitor: &MonitorControl) -> bool {
         if show_ev != 0 {
             let wait = unsafe { WaitForSingleObject(show_ev, 200) };
             if wait == 0 {
-                if monitor.quit_requested.load(Ordering::Acquire) {
+                if monitor.shutdown.requested() {
                     break;
                 }
                 activate_on_start = true;
@@ -2212,7 +2221,7 @@ fn spawn_kovaaks_process_watcher(monitor: Arc<MonitorControl>) {
             let title: Vec<u16> = MAIN_WINDOW_TITLE.encode_utf16().collect();
             loop {
                 thread::sleep(Duration::from_secs(3));
-                if monitor.quit_requested.load(Ordering::Acquire) {
+                if monitor.shutdown.requested() {
                     break;
                 }
                 let cur_running = ProcessHandle::is_kovaaks_running();
@@ -2333,6 +2342,10 @@ fn main() {
                 .lock()
                 .map(|g| g.monitor.clone())
                 .unwrap_or_default();
+            // 兼容启动时若用户在设置里开启跟随，关闭窗口仍需有托盘入口可恢复。
+            let tray = kovaaks_telemetry::gui::tray::spawn_system_tray(
+                monitor.clone(), SHOW_WINDOW_EVENT_NAME,
+            );
             spawn_window_show_enforcer(true, start_minimized, monitor);
             if let Err(e) = launch_gui_with_options(shared_state, sessions_dir, true) {
                 eprintln!("[GUI Error] {}", e);
@@ -2342,6 +2355,7 @@ fn main() {
             //    child.wait() 停止泵消息会导致 Windows/UIA 判定假死未响应，且锁死单实例互斥锁；
             // 2. drop(child) 仅关闭进程句柄，不会影响正在运行的 KovaaK's 游戏进程。
             drop(child);
+            tray.shutdown();
             collector.finish();
             drop(_guard);
             std::process::exit(0);
@@ -2409,7 +2423,7 @@ fn main() {
     let enter_standby = start_monitor && app_settings.auto_start_with_windows;
     let activate_on_start = if enter_standby {
         let activate = wait_in_monitor_standby(&monitor);
-        if monitor.quit_requested.load(Ordering::Acquire) {
+        if monitor.shutdown.requested() {
             tray.shutdown();
             collector.finish();
             drop(_guard);

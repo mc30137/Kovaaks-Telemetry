@@ -29,6 +29,11 @@
 - **回放页布局红线（v1.3.6）**：回放页严禁在 `ScrollArea` 内使用 `TopBottomPanel::show_inside`（须用普通垂直 Frame 顺序排版）；窗口高度 `< 920 px` 时自动折叠顶部对比栏与 KPI 横幅为单行摘要；画布宽高比 `> 2.10` 时经 `fit_fpv_viewport_aspect` 居中按 16:9 裁出 3D FPV 视口防压扁。
 - **历史页项目名唯一入口（2026-12-11）**：中央详情区顶部的当前项目标题**只允许**由 `history_shell.rs::render_scenario_trigger` 渲染（项目下拉列表、右侧抽屉行与 tooltip 除外，它们本就需要展示名称；标题式触发器：无底色无描边、hover 才出底色，右侧 `Painter` 手绘下三角，按行宽做像素级省略，hover 展示全名，点击展开项目列表）；`app.rs::render_session_header_bar` 与 `official_detail.rs::render_official_summary_header` 的**首行**不得再画场景名（首行只保留徽章与时间 / 时长；官方摘要下方仍保留分数与双轨 PB）。触发器调用点必须留在 `history_rows.is_empty()` 守卫**之外**，保证历史列表为空时页面仍有且只有一个项目名。左侧导航折叠键两态共用 `nav_icons.rs::nav_toggle_button`（同一枚手绘汉堡，`28×28` + 1px 描边 + 圆角 7），**禁止**再拆成「折叠 ☰ / 展开 «」两套分支。字体字形 `▾`(U+25BE) / `☰`(U+2630) 在本机字体链缺字（渲染成豆腐块），一律手绘。
 
+### 退出与独立跟随
+
+- Windows 登录启动的 `--monitor` 独立监听游戏，× 仅隐藏到托盘。Steam 的 `--launch %command%` 保留兼容，可能让 Steam 持续显示游戏正在运行。
+- 完全退出、非跟随模式关窗和更新重启共用 `Shutdown`。先通知采集线程收尾，窗口保持响应，500 ms 后仍未完成时才在可见窗口提示。10 秒总上限从第一次请求起算，重复关窗不延长。无待配对帧窗时仍做最后一次扫描，已发现的成绩仍等待配套文件。
+
 ### 1.1 GUI 排版、对比度、状态收敛与防技术债细则（2026-12-11）
 
 1. **历史页选中态单一收敛**：任何改变 `history_rows` 的入口（`apply_new_data_save_dir`、AI 教练 / 存储清理删局、切换游戏目录、切换官方历史开关、官方扫描回包）一律经 `rebuild_history_rows -> app.rs::reconcile_history_selection` 校验「`selected_run_id` / `active_scenario_key` / `current_report` / `current_replay`」一致性；空列表整体清零，**禁止**绕过 `select_history_run` 直接 `load_session` 或各处手写局部回退。

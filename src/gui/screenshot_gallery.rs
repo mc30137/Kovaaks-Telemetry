@@ -437,6 +437,34 @@ fn gallery_components(ctx: &egui::Context) {
 }
 
 #[test]
+fn exit_prompt_fits_narrow_viewport() {
+    for lang in [UiLang::Zh, UiLang::En] {
+        for zoom in [1.0, 1.35] {
+            let ctx = egui::Context::default();
+            configure_visuals_and_fonts(&ctx);
+            ctx.set_zoom_factor(zoom);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 620.0) / zoom);
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    let rect = super::exit::saving_panel(ctx, lang);
+                    assert!(ctx.screen_rect().contains_rect(rect), "{rect:?}");
+                    assert!(rect.width() > 200.0 && rect.height() > 60.0);
+                    assert!(
+                        rect.center().distance(ctx.screen_rect().center()) < 3.0,
+                        "{rect:?} vs {:?}", ctx.screen_rect()
+                    );
+                    assert!(rect.width() <= 370.0 && rect.height() < 240.0, "{rect:?}");
+                });
+            }
+        }
+    }
+}
+
+#[test]
 fn headless_rasterizer_smoke_test() {
     // 默认单测仅在临时目录做一次轻量无头光栅化校验，不切换全局非默认配色、不覆写 docs/screenshots/
     let ctx = egui::Context::default();

@@ -731,8 +731,8 @@ fn render_step_autostart_and_pin(
         ui.label(
             RichText::new(tr(
                 lang,
-                "开启后会写入 Windows 开机自启（无需修改任何 Steam 启动项）：平时在系统托盘以零显卡占用待机；检测到 KovaaK's 打开即自动弹出主界面，关掉窗口则缩回托盘；右键托盘图标可「完全退出」。",
-                "Enables Windows startup for this user (no Steam launch options needed): stays idle in the system tray with zero GPU usage, pops up when KovaaK's starts, and hides back to tray on close (right-click tray to Quit).",
+                "登录 Windows 后在托盘待机，游戏启动时自动显示。点 × 收到托盘，右键托盘图标可完全退出。若用过 Steam 启动项，请移除其中的遥测命令，保留其他游戏参数。",
+                "Starts in the tray at Windows sign-in and opens with the game. Close hides to tray. Right-click the tray icon to quit. Remove any telemetry command from Steam launch options, keeping other game arguments.",
             ))
             .size(type_scale::CAPTION)
             .color(palette::TEXT_SECONDARY),
