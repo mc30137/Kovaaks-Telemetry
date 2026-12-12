@@ -26,6 +26,7 @@
 ### Layer 0 —— 跨模块冻结契约与入口
 - `src/types.rs` (673 行) `[⚠️禁通读 | 先查 struct 名]`：`BotSnapshot`、`WorldFrameSnapshot`、`OfficialPerfSummary`、`AiCoachSessionReport`、`SessionReplayData`、`ReplayMapBox`。**铁律：新增字段必加 `#[serde(default)]`**。
 - `src/main.rs` (2845 行) `[🚨超大文件: 严禁通读]`：守护进程主循环、`CompletedRoundFrames`、`select_round_index_for_perf`（时间窗配对）、`trim_frames_to_actual_round`（赛前/尾帧裁剪）、`save_session_report_json`。
+- `src/round_delivery.rs`：末局成绩扫描、单槽非阻塞投递与限时退出。
 - `src/replay_recorder.rs` (1208 行) `[⚠️禁通读]`：导出期 125Hz 确定性抽取、`UidAllocator`、零阶保持增量 `moved_deltas`、`build_replay_json_with_target_duration`。
 - `src/temp_util.rs` (272 行)：临时文件原子写入与目录辅助；`src/lib.rs` (12 行)：crate 根，模块导出。
 
@@ -70,7 +71,7 @@
 - `src/gui/replay_math.rs` 的 `ReplayPerformance` 生成五秒窗口曲线，`shot_time_ms` 对齐截短回放。灵敏度页的 `render_sensor_calibration` 绘制双向偏角与横纵轴对照。
 
 ### AI Coach Python 模板与 MCP 服务（`assets/ai_coach_template/` → 同步至 `output/ai coach/`）
-- `ac_brief.py` (3392 行) `[🚨超大文件: 严禁通读]`：全源运动学简报生成器（`--new` / `--exported` / `--sync-memory` / `--sens-audit` / `--mark-analyzed`）。**修改后必须同步两处**。
+- `ac_brief.py` (3392 行) `[🚨超大文件: 严禁通读]`：全源运动学简报生成器（`--new` / `--exported` / `--sync-memory` / `--sens-audit` / `--mark-analyzed`）。**修改后必须同步两处**。复盘进度回归见 `qa/test_coach_progress.py`。
 - `kinematics.py` (1205) `[⚠️禁通读]`、`recorder.py` (1155 `[⚠️禁通读]`，含 `MemorySyncScheduler`)、`perf_parser.py` (690 `[⚠️禁通读]`)、`sources.py` (592 `[⚠️禁通读]`)、`sce_parser.py` (403)。
 - `kovaaks_mcp_server.py` (1065 行) `[⚠️禁通读]`：stdio MCP 服务（`read_telemetry_data` / `read_project_source`，路径限制在项目根目录内）。
 
