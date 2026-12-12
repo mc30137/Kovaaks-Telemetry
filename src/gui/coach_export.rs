@@ -596,19 +596,10 @@ pub fn delete_sessions_from_ai_coach(
         if seen_paths.insert(entry.path.clone()) {
             paths_to_delete.push(entry.path.clone());
         }
-        if let Some((rep_path, _)) = resolve_companion_replay_path(&entry.path) {
-            if seen_paths.insert(rep_path.clone()) {
-                paths_to_delete.push(rep_path);
-            }
-        }
-        if let (Some(parent), Some(stem)) = (
-            entry.path.parent(),
-            entry.path.file_stem().and_then(|s| s.to_str()),
-        ) {
-            let fallback_rep = parent.join(format!("{}.replay.json", stem));
-            if fallback_rep.is_file() && seen_paths.insert(fallback_rep.clone()) {
-                paths_to_delete.push(fallback_rep);
-            }
+        // 仅删除采集器为本局生成的同名侧车，不信任报告或账本中的外部引用。
+        let replay = entry.path.with_extension("replay.json");
+        if replay.symlink_metadata().is_ok_and(|m| m.is_file()) && seen_paths.insert(replay.clone()) {
+            paths_to_delete.push(replay);
         }
     }
 
@@ -628,7 +619,7 @@ pub fn delete_sessions_from_ai_coach(
         let key = canonical_session_key(entry);
         let had_exported = state.exported.contains_key(&key) || dst_path.is_file();
         let had_analyzed = state.analyzed.remove(&key).is_some();
-        invalidate_rejected_exported_session(&dst_path, &dst_dir, &entry.path, &key, &mut state);
+        invalidate_rejected_exported_session(&dst_path, &key, &mut state);
         if had_exported || had_analyzed {
             state_dirty = true;
         }
@@ -722,7 +713,7 @@ pub fn resolve_companion_replay_path(session_json_path: &Path) -> Option<(PathBu
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             if let Some(rep_name) = val.get("replay_file").and_then(|x| x.as_str()) {
                 let trimmed = rep_name.trim();
-                if !trimmed.is_empty() && !trimmed.contains('/') && !trimmed.contains('\\') {
+                if trimmed.ends_with(".replay.json") && !trimmed.contains('/') && !trimmed.contains('\\') {
                     let candidate = parent.join(trimmed);
                     if candidate.is_file() {
                         return Some((candidate, trimmed.to_string()));
@@ -744,36 +735,27 @@ pub fn resolve_companion_replay_path(session_json_path: &Path) -> Option<(PathBu
 /// 清理被当前导出规则拒绝的旧导出文件与侧车，并从 manifest/导出账本中移除失效条目
 fn invalidate_rejected_exported_session(
     dst_path: &Path,
-    dst_dir: &Path,
-    src_path: &Path,
     key: &str,
     state: &mut CoachStateFile,
 ) {
     if dst_path.is_file() {
         let _ = fs::remove_file(dst_path);
     }
-    if let Some((_, rep_name)) = resolve_companion_replay_path(src_path) {
-        let rep_file = dst_dir.join(&rep_name);
-        if rep_file.is_file() {
-            let _ = fs::remove_file(&rep_file);
-        }
-    }
-    if let Some(stem) = src_path.file_stem().and_then(|s| s.to_str()) {
-        let fallback_rep = dst_dir.join(format!("{}.replay.json", stem));
-        if fallback_rep.is_file() {
-            let _ = fs::remove_file(&fallback_rep);
-        }
-    }
-    if let Some(prev_rec) = state.exported.remove(key) {
-        if let Some(ref prev_rel) = prev_rec.replay_rel_path {
-            if let Some(prev_name) = Path::new(prev_rel).file_name() {
-                let prev_file = dst_dir.join(prev_name);
-                if prev_file.is_file() {
-                    let _ = fs::remove_file(&prev_file);
-                }
-            }
-        }
-    }
+    remove_exported_replay(dst_path);
+    state.exported.remove(key);
+}
+
+/// 只能清理与导出主报告同名的侧车，旧账本可能引用其他对局。
+fn remove_exported_replay(dst_path: &Path) {
+    let _ = fs::remove_file(dst_path.with_extension("replay.json"));
+}
+
+/// 先在同目录写完侧车再原子替换，复制失败时保留上次成功的版本。
+fn copy_replay_atomic(source: &Path, dir: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut src = fs::File::open(source)?;
+    let mut tmp = crate::temp_util::AtomicTempFile::new_in(dir)?;
+    std::io::copy(&mut src, tmp.file_mut())?;
+    tmp.persist_overwrite(dest)
 }
 
 /// 将指定对局 JSON 按选定档位（`AiReplayDetailTier`）瘦身导出至 `<save_dir>/ai coach/exported_sessions/`，
@@ -802,6 +784,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
     let mut skipped_count = 0usize;
     let mut incomplete_or_corrupt_skipped = 0usize;
     let mut state_dirty = false;
+    let mut replay_errors = Vec::new();
 
     for entry in entries {
         if !entry.path.is_file() {
@@ -822,14 +805,14 @@ pub fn export_sessions_to_ai_coach_with_tier(
         let raw_str = match fs::read_to_string(&entry.path) {
             Ok(s) => s,
             Err(_) => {
-                invalidate_rejected_exported_session(&dst_path, &dst_dir, &entry.path, &key, &mut state);
+                invalidate_rejected_exported_session(&dst_path, &key, &mut state);
                 state_dirty = true;
                 skipped_count += 1;
                 continue;
             }
         };
         let Some(parsed_report) = serde_json::from_str::<AiCoachSessionReport>(&raw_str).ok() else {
-            invalidate_rejected_exported_session(&dst_path, &dst_dir, &entry.path, &key, &mut state);
+            invalidate_rejected_exported_session(&dst_path, &key, &mut state);
             state_dirty = true;
             skipped_count += 1;
             incomplete_or_corrupt_skipped += 1;
@@ -838,7 +821,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
         if parsed_report.session_meta.integrity_check.incomplete_frames()
             && !is_backfill_coordinate_system(&parsed_report.accuracy_heatmap.coordinate_system)
         {
-            invalidate_rejected_exported_session(&dst_path, &dst_dir, &entry.path, &key, &mut state);
+            invalidate_rejected_exported_session(&dst_path, &key, &mut state);
             state_dirty = true;
             skipped_count += 1;
             incomplete_or_corrupt_skipped += 1;
@@ -849,7 +832,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
         } else {
             None
         };
-        let tiered_val = build_tiered_objective_json_value(
+        let mut tiered_val = build_tiered_objective_json_value(
             entry,
             &raw_str,
             Some(&parsed_report),
@@ -857,6 +840,25 @@ pub fn export_sessions_to_ai_coach_with_tier(
             tier,
             lang,
         );
+        // 先交付 L3 侧车，失败时跳过本局，继续提交本批其他局及其账本。
+        let mut replay_rel_path = None;
+        if tier == AiReplayDetailTier::Tier3FullTrajectory {
+            if let Some((source, _)) = resolve_companion_replay_path(&entry.path) {
+                let dest = dst_path.with_extension("replay.json");
+                if let Err(err) = copy_replay_atomic(&source, &dst_dir, &dest) {
+                    replay_errors.push(format!("{} ({err})", entry.file_name));
+                    continue;
+                }
+                let name = dest.file_name().ok_or("无效的回放文件名")?.to_string_lossy();
+                if replay_loaded.is_some() {
+                    tiered_val["replay_file"] = Value::String(name.to_string());
+                }
+                replay_rel_path = Some(format!("exported_sessions/{sub_folder}/{name}"));
+            } else if replay_loaded.is_some() {
+                replay_errors.push(entry.file_name.clone());
+                continue;
+            }
+        }
         let tiered_json = serde_json::to_string_pretty(&tiered_val)
             .map_err(|e| format!("序列化按档位瘦身 JSON 失败 ({}): {}", entry.file_name, e))?;
         crate::temp_util::write_bytes_atomic(&dst_path, tiered_json.as_bytes()).map_err(|e| {
@@ -868,44 +870,9 @@ pub fn export_sessions_to_ai_coach_with_tier(
             )
         })?;
 
-        let companion = resolve_companion_replay_path(&entry.path);
-        // 侧车策略：仅 L3 同步拷贝数百 KB 的 125Hz .replay.json；L1/L2 不拷贝，且清理目标目录可能残留的旧侧车
-        let replay_rel_path = if tier == AiReplayDetailTier::Tier3FullTrajectory {
-            if let Some((rep_src, rep_name)) = companion {
-                let rep_dst = dst_dir.join(&rep_name);
-                if fs::copy(&rep_src, &rep_dst).is_ok() {
-                    Some(format!("exported_sessions/{}/{}", sub_folder, rep_name))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            if let Some((_, rep_name)) = companion {
-                let stale = dst_dir.join(&rep_name);
-                if stale.is_file() {
-                    let _ = fs::remove_file(&stale);
-                }
-            }
-            if let Some(stem) = entry.path.file_stem().and_then(|s| s.to_str()) {
-                let fallback_stale = dst_dir.join(format!("{}.replay.json", stem));
-                if fallback_stale.is_file() {
-                    let _ = fs::remove_file(&fallback_stale);
-                }
-            }
-            if let Some(prev_rec) = state.exported.get(&key) {
-                if let Some(ref prev_rel) = prev_rec.replay_rel_path {
-                    if let Some(prev_name) = Path::new(prev_rel).file_name() {
-                        let prev_file = dst_dir.join(prev_name);
-                        if prev_file.is_file() {
-                            let _ = fs::remove_file(&prev_file);
-                        }
-                    }
-                }
-            }
-            None
-        };
+        if replay_rel_path.is_none() {
+            remove_exported_replay(&dst_path);
+        }
 
         let rel_path = format!("exported_sessions/{}/{}", sub_folder, entry.file_name);
         state.exported.insert(
@@ -923,7 +890,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
         exported_count += 1;
     }
 
-    if exported_count == 0 && !entries.is_empty() {
+    if exported_count == 0 && !entries.is_empty() && replay_errors.is_empty() {
         if state_dirty {
             state.schema_version = 1;
             state.updated_at = now_iso.clone();
@@ -1042,6 +1009,10 @@ pub fn export_sessions_to_ai_coach_with_tier(
     crate::temp_util::write_bytes_atomic(&manifest_path, manifest_json.as_bytes())
         .map_err(|e| format!("写入 {} 失败: {}", manifest_path.display(), e))?;
 
+    if !replay_errors.is_empty() {
+        let msg = tr(lang, "L3 回放复制失败，请重试。已成功导出的局数", "L3 replay copy failed. Retry the affected sessions. Successful exports");
+        return Err(format!("{msg}: {exported_count}. {}", replay_errors.join(", ")));
+    }
     Ok(ExportBatchResult {
         exported_count,
         skipped_count,
@@ -4399,6 +4370,7 @@ impl CoachExportPage {
                             ));
                         }
                         Err(err) => {
+                            self.reload_state(save_dir);
                             self.feedback = Some((true, err));
                         }
                     }
@@ -4476,6 +4448,7 @@ impl CoachExportPage {
                             ));
                         }
                         Err(err) => {
+                            self.reload_state(save_dir);
                             self.feedback = Some((true, err));
                         }
                     }
@@ -5544,6 +5517,7 @@ impl CoachExportPage {
                                 ));
                             }
                             Err(err) => {
+                                self.reload_state(save_dir);
                                 self.feedback = Some((true, err));
                             }
                         }
@@ -6832,6 +6806,16 @@ mod tests {
         assert!(dig_a2.contains("Miss#1"));
         assert!(!dig_a2.contains("t_s,pitch_deg,yaw_deg,aim_spd_deg_s"));
 
+        // 用同名目录模拟目的文件不可替换，不能覆盖已成功导出的 L2。
+        fs::create_dir(&copied_sidecar).unwrap();
+        let failure = export_sessions_to_ai_coach_with_tier(
+            &save_dir, &[&entry], AiReplayDetailTier::Tier3FullTrajectory, UiLang::Zh,
+        );
+        assert!(matches!(failure, Err(msg) if msg.contains("L3 回放复制失败")));
+        assert_eq!(fs::read_to_string(&exported_json_path).unwrap(), raw_a2);
+        assert!(fs::read_to_string(&manifest_path).unwrap().contains("\"replay_tier\": \"L2\""));
+        fs::remove_dir(&copied_sidecar).unwrap();
+
         // 1c. 本地 Agent L3：嵌入 10Hz 全程轨迹并同步拷贝 .replay.json，且不把 .replay.json 误识别为第二局
         let res_a3 = export_sessions_to_ai_coach_with_tier(
             &save_dir,
@@ -7490,6 +7474,22 @@ mod tests {
         assert!(!manifest_raw.contains("air_beam.json"), "manifest 应移除已失效的旧导出");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_ignores_foreign_report_and_replay_references() {
+        let dir = temp_dir_for_test("foreign_replay");
+        let keep = mk_entry(&dir, "2026-12-06", "keep.json", "Keep");
+        let replay = keep.path.with_extension("replay.json");
+        fs::write(&replay, "{}").unwrap();
+        for name in ["keep.json", "keep.replay.json"] {
+            let entry = mk_entry(&dir, "2026-12-06", "delete.json", "Delete");
+            fs::write(&entry.path, serde_json::json!({"replay_file": name}).to_string()).unwrap();
+            delete_sessions_from_ai_coach(&dir, &[&entry]).unwrap();
+            assert!(keep.path.is_file() && replay.is_file());
+            assert!(!entry.path.exists());
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

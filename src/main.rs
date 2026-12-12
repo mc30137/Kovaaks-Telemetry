@@ -27,6 +27,8 @@ use kovaaks_telemetry::process::ue4_reflection::{
 };
 use kovaaks_telemetry::replay_recorder::build_replay_json_with_target_duration;
 use kovaaks_telemetry::types::{OfficialPerfSummary, SensitivityMeta};
+mod round_delivery;
+use round_delivery::{Collector, Scan};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs;
@@ -1376,10 +1378,10 @@ fn reconcile_log(data_root: &Path, msg: &str) {
     }
 }
 
-fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: PathBuf) {
-    thread::Builder::new()
-        .name("kovaaks-collector-500hz".to_string())
-        .spawn(move || {
+fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: PathBuf) -> Collector {
+    Collector::spawn(
+        data_root.clone(),
+        move |stop| {
             let raw_acc = Arc::new(RawInputAccumulator::default());
             let _raw_thread = spawn_raw_input_thread(raw_acc.clone());
             let auto_detected_game_dir = detect_kovaaks_game_dir();
@@ -1396,29 +1398,13 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
             }
             // 监控目录由后台扫描线程独占持有，并通过 `scan_rx` 接收设置页热更新后的目标路径，
             // 否则用户在设置页改完游戏目录后必须重启软件才能扫到新的 `.perf`。
-            let mut watched_game_dir = initial_game_dir;
-            let mut perf_watcher = PerfWatcher::from_game_dir(watched_game_dir.as_deref());
-            let (scan_tx, scan_rx) = std::sync::mpsc::sync_channel::<Option<PathBuf>>(1);
-            let (round_tx, round_rx) = std::sync::mpsc::channel();
-            thread::spawn(move || {
-                while let Ok(desired_dir) = scan_rx.recv() {
-                    if watched_game_dir != desired_dir {
-                        watched_game_dir = desired_dir;
-                        perf_watcher = PerfWatcher::from_game_dir(watched_game_dir.as_deref());
-                    }
-                    for round in perf_watcher.poll_new_rounds() {
-                        if round_tx.send(round).is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
+            let (scan_tx, round_rx) = round_delivery::scanner(initial_game_dir);
 
-            // 有界单槽通道提供背压保护：按回合顺序后台分析与写盘，不阻塞 500Hz 采样且不丢已完赛局
+            // 单槽通道加一个待重试帧窗，采样期间不阻塞等待写盘。
             let (export_tx, export_rx) = std::sync::mpsc::sync_channel::<RoundExport>(1);
             let export_state = shared_state.clone();
             let export_root = data_root.clone();
-            thread::spawn(move || export_rounds(export_rx, export_state, export_root));
+            let writer = thread::spawn(move || export_rounds(export_rx, export_state, export_root));
 
             let timer = unsafe {
                 CreateWaitableTimerExW(
@@ -1431,7 +1417,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
             // 同一游戏进程生命周期内最多触发 1 次看门狗强制重反射，防止更新后引发 60MB/96MB 反射风暴（R3/R17）
             let mut force_rebuild_for_pid: Option<u32> = None;
 
-            loop {
+            while !stop.load(Ordering::Acquire) {
                 if let Ok(mut st) = shared_state.lock() {
                     st.status = CollectorStatus::WaitingForGame;
                     st.memory_hz = 0;
@@ -1445,7 +1431,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                         if let Ok(mut st) = shared_state.lock() {
                             st.collector_diagnostic = None;
                         }
-                        thread::sleep(Duration::from_secs(2));
+                        thread::park_timeout(Duration::from_secs(2));
                         continue;
                     }
                     Err(AttachError::AccessDenied { pid }) => {
@@ -1453,14 +1439,14 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             st.collector_diagnostic =
                                 Some(CollectorDiagnostic::AttachAccessDenied { pid });
                         }
-                        thread::sleep(Duration::from_secs(2));
+                        thread::park_timeout(Duration::from_secs(2));
                         continue;
                     }
                     Err(AttachError::Other(msg)) => {
                         if let Ok(mut st) = shared_state.lock() {
                             st.collector_diagnostic = Some(CollectorDiagnostic::AttachFailed(msg));
                         }
-                        thread::sleep(Duration::from_secs(2));
+                        thread::park_timeout(Duration::from_secs(2));
                         continue;
                     }
                 };
@@ -1477,7 +1463,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                         if let Ok(mut st) = shared_state.lock() {
                             st.collector_diagnostic = Some(CollectorDiagnostic::AobScanFailed(err));
                         }
-                        thread::sleep(Duration::from_secs(2));
+                        thread::park_timeout(Duration::from_secs(2));
                         continue;
                     }
                 };
@@ -1503,7 +1489,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             st.collector_diagnostic =
                                 Some(CollectorDiagnostic::ReflectionFailed(err));
                         }
-                        thread::sleep(Duration::from_secs(2));
+                        thread::park_timeout(Duration::from_secs(2));
                         continue;
                     }
                 };
@@ -1561,7 +1547,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     .map(|g| g.kovaaks_game_dir.clone())
                     .filter(|p| !p.as_os_str().is_empty());
                 let mut active_game_dir = resolve_effective_dir(initial_custom.as_ref());
-                let _ = scan_tx.try_send(active_game_dir.clone());
+                let _ = scan_tx.try_send(Scan::Poll(active_game_dir.clone()));
                 if let Ok(mut st) = shared_state.lock() {
                     st.resolved_game_dir = active_game_dir.clone();
                     st.collector_diagnostic = if active_game_dir.is_none() {
@@ -1571,12 +1557,19 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     };
                 }
 
-                // 进程重新挂载：上一生命周期可能残留未消费的回合消息，先排空避免错配到新对局
-                while round_rx.try_recv().is_ok() {}
-
-                let mut consecutive_none_frames: u32 = 0;
-
-                while proc.is_alive() {
+                let mut consecutive_none_frames = 0u32;
+                let mut finishing = false;
+                let mut scanned = false;
+                let mut pending_job = None;
+                let mut rebuild = false;
+                loop {
+                    if !finishing && (stop.load(Ordering::Acquire) || rebuild || !proc.is_alive()) {
+                        finishing = true;
+                        if scan_tx.send(Scan::Finish).is_err() {
+                            reconcile_log(&data_root, "扫描线程异常退出，无法完成末局扫描");
+                            scanned = true;
+                        }
+                    }
                     let now_ticks = sampler.clock.now_ticks();
                     let mono_ms = sampler.clock.ticks_to_ms(now_ticks - daemon_start_ticks);
 
@@ -1584,9 +1577,12 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     let mut cur_shots_fired = 0u32;
                     let mut cur_shots_hit = 0u32;
 
-                    if let Some(mut frame) =
+                    let sample = if finishing {
+                        None
+                    } else {
                         sampler.sample_single_frame(&proc, &mut reflector, &raw_acc, mono_ms)
-                    {
+                    };
+                    if let Some(mut frame) = sample {
                         if consecutive_none_frames > 0 {
                             consecutive_none_frames = 0;
                             if let Ok(mut st) = shared_state.lock() {
@@ -1745,7 +1741,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             }
                             sampler.ring_buffer.push(frame);
                         }
-                    } else {
+                    } else if !finishing {
                         // 仅在 UWorld 非空（非切图/启动过场）时累计断流计数，达到 ~3s 时触发看门狗重反射
                         let uworld_ptr: u64 = proc.read_val(globals.gworld_addr).unwrap_or(0);
                         if uworld_ptr != 0 {
@@ -1766,14 +1762,14 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                             proc.pid, consecutive_none_frames
                                         ),
                                     );
-                                    break;
+                                    rebuild = true;
                                 }
                             }
                         }
                     }
 
                     // Update UI status every ~250ms (wake UI immediately when challenge pauses/ends or Alt-Tabbed)
-                    if sampler.clock.ticks_to_ms(now_ticks - last_ui_sync_ticks) >= 250.0 {
+                    if !finishing && sampler.clock.ticks_to_ms(now_ticks - last_ui_sync_ticks) >= 250.0 {
                         let window_s =
                             sampler.clock.ticks_to_ms(now_ticks - last_ui_sync_ticks) / 1000.0;
                         let raw_now = raw_acc.total_events.load(Ordering::Relaxed);
@@ -1807,7 +1803,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     }
 
                     // Poll for newly completed .perf / Stats.csv every ~250ms on background scanner thread
-                    if sampler.clock.ticks_to_ms(now_ticks - last_perf_poll_ticks) >= 250.0 {
+                    if !finishing && sampler.clock.ticks_to_ms(now_ticks - last_perf_poll_ticks) >= 250.0 {
                         last_perf_poll_ticks = now_ticks;
                         // 设置页修改游戏目录后即时下发，扫描线程据此重建 watcher
                         let custom_dir = shared_state
@@ -1835,11 +1831,32 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                 };
                             }
                         }
-                        let _ = scan_tx.try_send(latest_dir);
+                        let _ = scan_tx.try_send(Scan::Poll(latest_dir));
                     }
 
-                    waiting_perfs.extend(round_rx.try_iter().map(|round| (mono_ms, round)));
-                    while let Some((arrival, _)) = waiting_perfs.front() {
+                    while !scanned {
+                        match round_rx.try_recv() {
+                            Ok(Some(round)) => waiting_perfs.push_back((mono_ms, round)),
+                            Ok(None) => scanned = true,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                reconcile_log(&data_root, "扫描线程已断开，停止采集并提交已配对任务");
+                                stop.store(true, Ordering::Release);
+                                scanned = true;
+                            }
+                        }
+                    }
+                    loop {
+                        match round_delivery::offer(&export_tx, &mut pending_job) {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(()) => {
+                                reconcile_log(&data_root, "导出线程意外退出");
+                                return;
+                            }
+                        }
+                        let Some((arrival, _)) = waiting_perfs.front() else { break };
+
                         if defer_perf(&counters.guard, mono_ms - *arrival) { break; }
                         let (_, (round_id, perf_summary)) = waiting_perfs.pop_front().unwrap();
                         if let Ok(mut st) = shared_state.lock() {
@@ -1908,10 +1925,10 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             game_dir: active_game_dir.clone(),
                             start_cm: run_start_cm,
                         };
-                        if export_tx.send(job).is_err() {
-                            reconcile_log(&data_root, "导出线程意外退出");
-                            return;
-                        }
+                        pending_job = Some(job);
+                    }
+                    if scanned && pending_job.is_none() && waiting_perfs.is_empty() {
+                        break;
                     }
 
                     // 2.0ms (500Hz) high-resolution wait
@@ -1926,8 +1943,12 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     }
                 }
             }
-        })
-        .expect("Failed to spawn collector daemon");
+            drop(export_tx);
+            if writer.join().is_err() {
+                reconcile_log(&data_root, "写盘线程异常退出");
+            }
+        },
+    )
 }
 
 fn run_500hz_timer_benchmark() {
@@ -2300,11 +2321,12 @@ fn main() {
             sensitivity_meta,
             ..Default::default()
         }));
-        spawn_collector_daemon(shared_state.clone(), data_root.clone());
+        let collector = spawn_collector_daemon(shared_state.clone(), data_root.clone());
 
         if headless {
             println!("=== KovaaK's Route 3 Telemetry Daemon running (--launch --headless) ===");
             let code = child.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
+            collector.finish();
             std::process::exit(code);
         } else {
             let monitor = shared_state
@@ -2315,11 +2337,12 @@ fn main() {
             if let Err(e) = launch_gui_with_options(shared_state, sessions_dir, true) {
                 eprintln!("[GUI Error] {}", e);
             }
-            // 用户主动关闭 GUI 窗口后必须立即释放互斥锁并退出进程，绝不阻塞在 child.wait()：
+            // 用户主动关闭 GUI 后仅限时等待遥测收尾，绝不阻塞在 child.wait()：
             // 1. eframe 默认 run_and_return 会在主线程保留 winit 隐藏消息窗口，主线程阻塞在
             //    child.wait() 停止泵消息会导致 Windows/UIA 判定假死未响应，且锁死单实例互斥锁；
             // 2. drop(child) 仅关闭进程句柄，不会影响正在运行的 KovaaK's 游戏进程。
             drop(child);
+            collector.finish();
             drop(_guard);
             std::process::exit(0);
         }
@@ -2368,7 +2391,7 @@ fn main() {
         monitor: monitor.clone(),
         ..Default::default()
     }));
-    spawn_collector_daemon(shared_state.clone(), data_root);
+    let collector = spawn_collector_daemon(shared_state.clone(), data_root);
 
     if headless {
         println!("=== KovaaK's Route 3 Telemetry Daemon running in Headless Mode ===");
@@ -2388,6 +2411,7 @@ fn main() {
         let activate = wait_in_monitor_standby(&monitor);
         if monitor.quit_requested.load(Ordering::Acquire) {
             tray.shutdown();
+            collector.finish();
             drop(_guard);
             std::process::exit(0);
         }
@@ -2402,6 +2426,7 @@ fn main() {
         eprintln!("[GUI Error] {}", e);
     }
     tray.shutdown();
+    collector.finish();
     drop(_guard);
     std::process::exit(0);
 }

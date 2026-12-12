@@ -86,6 +86,6 @@
 
 - **两套口径不可互相断言**：GUI「AI 教练」页只统计 `output/sessions/` 下的遥测主 JSON（本机 134 局）；`ac_brief.py --status` 统计全源统一对局（`kovaak_csv` + `refleks` + `ac_run` + `native`，本机 1986 局）。前者显示「全部已分析」与后者报「N 局未分析」可以同时成立，**禁止用其中一个去否定另一个**。
 - **`exported` 以磁盘为准，`analyzed` 是持久历史**：`load_coach_state` 加载时用 `exported_sessions/` 实际文件反向剔除账本中副本已消失的 `exported` 条目（键 / `exported_rel_path` / 纯文件名任一命中即保留）；`analyzed` **不参与对账**——存储页「清空导出与简报」只删文件、保留 `state/`，因此已分析标记不会被撤销，受影响的局也不会被「一键导出未导出」重导（`collect_unexported_and_unanalyzed` 语义是「未导出**且**未分析」）。
-- **回写必须同时推进水位线**：任何把 Route 3 会话标记为已分析的路径，除写 `state/coach_state.json` 外还要推进 `.state.json` 的 `last_analyzed_ts`（`mark_analyzed_state`）。当前 `--exported` 流（`cmd_exported_brief`）已补齐该写回；`--status` / `--new` 的「未分析」判定完全依赖这条水位线，漏写会把早已复盘的对局成批误报为新局。
+- **回写必须同时推进水位线**：任何把 Route 3 会话标记为已分析的路径，除写 `state/coach_state.json` 外还要推进 `.state.json` 的 `last_analyzed_ts`（`mark_analyzed_state`）。首次写入时把升级前水位冻结为 `legacy_analyzed_through_ms`；此后 `--status` / `--new` 共用 `pending_runs`，依据完整 `history_keys` 和 `route3_reviewed_starts`（同场景 ±4 秒内唯一候选）排除已复盘局，禁止按最新时间跳过中间未分析局。
 - **侧车不可事后重建**：`.replay.json` 自 `efa7deb`（2026-11-29 21:10）起才在导出期生成，首个文件写于 11-29 22:43；此前对局的主 JSON 不含逐帧数组，**无法补造完整回放**。导出侧仅 `L3` 复制侧车，`L1` / `L2` 不复制并清理目标目录残留侧车（`coach_export.rs` 侧车策略），因此 `exported_sessions/` 默认不含侧车属预期行为，不要当成缺陷去"修"。
 - **模板双写现状**：`assets/ai_coach_template/ac_brief.py` 与 `output/ai coach/ac_brief.py` 已在 v1.3.7 同步一致；后续修改任一份须同步双写（`AGENTS.md` §1.7 第 6 条）并复核哈希与 `py_compile`。
