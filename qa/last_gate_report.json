@@ -1,8 +1,8 @@
 {
-  "generated_at_utc": "2026-12-12T14:59:51Z",
+  "generated_at_utc": "2026-12-12T15:30:00Z",
   "repo": ".",
-  "branch": "codex/fix-five",
-  "head": "38f726b",
+  "branch": "codex/exit-follow",
+  "head": "dc7fbc0",
   "head_dirty": true,
   "toolchain": {
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
@@ -18,7 +18,7 @@
       "blocking": true,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 0.11,
+      "seconds": 0.09,
       "log": "qa\\logs\\gate_rustfmt.log",
       "detail": "files=tests\\seed_mutation_stress_test.rs,tests\\sce_bulk_parse_test.rs,tests\\redteam_attack_test.rs,tests\\redteam_timescale_test.rs,tests\\redteam_mechanism_switch_test.rs"
     },
@@ -36,7 +36,7 @@
       "blocking": false,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 19.54,
+      "seconds": 20.11,
       "log": "qa\\logs\\gate_clippy.log",
       "detail": "baseline=108 strict=False"
     },
@@ -45,7 +45,7 @@
       "blocking": true,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 27.29,
+      "seconds": 22.37,
       "log": "qa\\logs\\gate_cargo_test.log",
       "detail": ""
     },
@@ -54,7 +54,7 @@
       "blocking": true,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 0.73,
+      "seconds": 0.65,
       "log": "qa\\logs\\gate_sce_census.log",
       "detail": ""
     },
@@ -63,7 +63,7 @@
       "blocking": false,
       "status": "WARN",
       "exit_code": 101,
-      "seconds": 1.08,
+      "seconds": 1.02,
       "log": "qa\\logs\\gate_probes_sce_bulk_parse_test.log",
       "detail": "命中真实缺陷的探针保持 #[ignore]，失败不判定门禁失败"
     },
@@ -72,7 +72,7 @@
       "blocking": false,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 0.45,
+      "seconds": 0.41,
       "log": "qa\\logs\\gate_probes_seed_mutation_stress_test.log",
       "detail": "命中真实缺陷的探针保持 #[ignore]，失败不判定门禁失败"
     },
@@ -81,7 +81,7 @@
       "blocking": true,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 38.89,
+      "seconds": 37.94,
       "log": "qa\\logs\\gate_release_main.log",
       "detail": ""
     },
@@ -90,13 +90,13 @@
       "blocking": true,
       "status": "PASS",
       "exit_code": 0,
-      "seconds": 1.27,
+      "seconds": 1.31,
       "log": "qa\\logs\\gate_release_inspector.log",
       "detail": ""
     }
   ],
   "tests": {
-    "passed": 477,
+    "passed": 481,
     "failed": 0,
     "ignored": 2,
     "suites": 13
