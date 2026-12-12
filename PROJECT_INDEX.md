@@ -26,7 +26,7 @@
 ### Layer 0 —— 跨模块冻结契约与入口
 - `src/types.rs` (673 行) `[⚠️禁通读 | 先查 struct 名]`：`BotSnapshot`、`WorldFrameSnapshot`、`OfficialPerfSummary`、`AiCoachSessionReport`、`SessionReplayData`、`ReplayMapBox`。**铁律：新增字段必加 `#[serde(default)]`**。
 - `src/main.rs` (2845 行) `[🚨超大文件: 严禁通读]`：守护进程主循环、`CompletedRoundFrames`、`select_round_index_for_perf`（时间窗配对）、`trim_frames_to_actual_round`（赛前/尾帧裁剪）、`save_session_report_json`。
-- `src/round_delivery.rs`：末局成绩扫描、单槽非阻塞投递与限时退出。
+- `src/round_delivery.rs`：末局成绩扫描、单槽非阻塞投递与限时退出。共享退出请求、托盘关闭分流与延迟保存提示见 `src/gui/exit.rs`。
 - `src/replay_recorder.rs` (1208 行) `[⚠️禁通读]`：导出期 125Hz 确定性抽取、`UidAllocator`、零阶保持增量 `moved_deltas`、`build_replay_json_with_target_duration`。
 - `src/temp_util.rs` (272 行)：临时文件原子写入与目录辅助；`src/lib.rs` (12 行)：crate 根，模块导出。
 
