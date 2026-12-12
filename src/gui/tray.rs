@@ -233,7 +233,7 @@ mod win_impl {
                         signal_show_event(state.show_event_name);
                         handled = true;
                     } else if cmd_id == MENU_CMD_QUIT {
-                        state.monitor.quit_requested.store(true, Ordering::Release);
+                        state.monitor.shutdown.request();
                         signal_show_event(state.show_event_name);
                         handled = true;
                     }

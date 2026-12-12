@@ -142,35 +142,61 @@ def read_state() -> Dict[str, Any]:
 
 
 def save_state(state: Dict[str, Any]) -> None:
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, STATE_FILE)
+
+
+def pending_runs(runs, st, last_ts):
+    """迁移时保留旧版截止点，此后按逐局记录筛选，允许倒序或跨场景复盘。"""
+    floor = st.get("legacy_analyzed_through_ms", last_ts) or 0
+    done = set(st.get("history_keys", []))
+    # Route 3 与全源列表的起始时间可能有秒级差异，沿用 sources 的同场景合并容差。
+    by_scenario = {}
+    for run in runs:
+        by_scenario.setdefault((run.get("scenario") or "").strip().lower(), []).append(run)
+    for scenario, starts in st.get("route3_reviewed_starts", {}).items():
+        group = by_scenario.get(scenario, [])
+        for start in starts:
+            matches = [r for r in group if abs(r["window_start_epoch_ms"] - start) <= 4000]
+            if len(matches) == 1:
+                done.add(matches[0]["run_key"])
+    return [r for r in runs if r["window_start_epoch_ms"] > floor and r["run_key"] not in done]
 
 
 def mark_analyzed_state(
     run_keys: Optional[List[str]] = None,
     run_ts: Optional[int] = None,
     ac_ids: Optional[List[int]] = None,
+    route3_starts: Optional[List[Tuple[str, int]]] = None,
 ) -> None:
-    st = read_state()
-    if ac_ids:
-        st["last_analyzed_id"] = max(ac_ids)
-        hist = set(st.get("history", []))
-        hist.update(ac_ids)
-        st["history"] = sorted(hist)
-    if run_keys:
-        st["last_analyzed_key"] = run_keys[-1]
-        hkeys = list(st.get("history_keys", []))
-        for k in run_keys:
-            if k not in hkeys:
-                hkeys.append(k)
-        st["history_keys"] = hkeys[-200:]
-    if run_ts is not None:
-        st["last_analyzed_ts"] = max(int(st.get("last_analyzed_ts") or 0), int(run_ts))
-    st["last_analyzed_at"] = datetime.now(CST).isoformat()
-    save_state(st)
+    with _coach_state_write_lock(Path(STATE_FILE)):
+        st = read_state()
+        # 保留向后兼容的最大时间戳，但只在首次升级时冻结旧版覆盖范围。
+        st.setdefault("legacy_analyzed_through_ms", st.get("last_analyzed_ts") or 0)
+        if route3_starts:
+            reviewed = st.setdefault("route3_reviewed_starts", {})
+            for scenario, start in route3_starts:
+                starts = reviewed.setdefault(scenario.strip().lower(), [])
+                if start not in starts:
+                    starts.append(start)
+        if ac_ids:
+            st["last_analyzed_id"] = max(ac_ids)
+            hist = set(st.get("history", []))
+            hist.update(ac_ids)
+            st["history"] = sorted(hist)
+        if run_keys:
+            st["last_analyzed_key"] = run_keys[-1]
+            hkeys = list(st.get("history_keys", []))
+            for k in run_keys:
+                if k not in hkeys:
+                    hkeys.append(k)
+            st["history_keys"] = hkeys
+        if run_ts is not None:
+            st["last_analyzed_ts"] = max(int(st.get("last_analyzed_ts") or 0), int(run_ts))
+        st["last_analyzed_at"] = datetime.now(CST).isoformat()
+        save_state(st)
 
 
 def fmt_num(v: Any, unit: str = "") -> str:
@@ -1106,13 +1132,31 @@ def read_coach_state() -> Dict[str, Any]:
     return st
 
 
-def mark_coach_state_analyzed(session_keys: List[str], summary: str = "") -> Tuple[int, int]:
+def mark_coach_state_analyzed(session_keys: List[str], summary: str = "", *, sync_runs: bool = True) -> Tuple[int, int]:
     """将已分析对局的 session_key 回写至 state/coach_state.json 与 manifest.json，供 GUI 点亮「已分析」。
 
     返回 `(本次新增标记局数, 累计已分析总览局数)`。
     """
     with _coach_state_write_lock(Path(COACH_STATE_FILE)):
-        return _mark_coach_state_analyzed(session_keys, summary)
+        result = _mark_coach_state_analyzed(session_keys, summary)
+    if sync_runs and session_keys:
+        # 手动标记也按实际报告时间回写，不能把复制文件的时间当成对局时间。
+        wanted = {key.strip().replace("\\", "/") for key in session_keys}
+        starts = []
+        for root in _route3_session_dirs():
+            for fp in glob.iglob(os.path.join(root, "**", "*.json"), recursive=True):
+                if os.path.basename(fp) not in wanted and _route3_session_key(fp, {}) not in wanted:
+                    continue
+                data = load_json(fp)
+                if not isinstance(data, dict) or not isinstance(data.get("session_meta"), dict):
+                    continue
+                meta = data["session_meta"]
+                ts = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
+                if ts and meta.get("scenario_name"):
+                    starts.append((meta["scenario_name"], ts))
+        if starts:
+            mark_analyzed_state(run_ts=max(ts for _, ts in starts), route3_starts=starts)
+    return result
 
 
 def _mark_coach_state_analyzed(session_keys: List[str], summary: str) -> Tuple[int, int]:
@@ -2438,10 +2482,15 @@ def cmd_exported_brief(
 
     print(("\n\n" + "=" * 72 + "\n\n").join(briefs))
     if not no_mark and done_keys:
-        mark_coach_state_analyzed(done_keys)
-        # 同步推进 .state.json 复盘水位线：GUI 导出流此前只写 coach_state.json，
-        # 导致 --status / --new 长期停在最后一次统一简报，把早已复盘过的对局误报为「未分析」。
-        mark_analyzed_state(run_ts=max(ts for ts, _k, _fp, _d in candidates))
+        mark_coach_state_analyzed(done_keys, sync_runs=False)
+        starts = []
+        for _, _, _, data in candidates:
+            meta = data.get("session_meta") or {}
+            ts = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
+            if ts and meta.get("scenario_name"):
+                starts.append((meta["scenario_name"], ts))
+        if starts:
+            mark_analyzed_state(run_ts=max(ts for _, ts in starts), route3_starts=starts)
         print(f"\n[状态已回写] 已将 {len(done_keys)} 局标记为「已分析」: {COACH_STATE_FILE}")
     return 0
 
@@ -2613,13 +2662,13 @@ def cmd_status(runs: List[Dict[str, Any]], analyses: Dict[int, Dict[str, Any]]) 
         latest = runs[-1]
         print(f"最新对局: #{latest['seq_id']} [{latest['domain']}] {latest['scenario']} ({latest['completed_at_local']} · {latest['source']})")
         if last_ts is not None:
-            new_runs = [r for r in runs if r["window_start_epoch_ms"] > last_ts]
+            new_runs = pending_runs(runs, st, last_ts)
             new_traced = [r for r in new_runs if r.get("has_trace")]
             print(f"上次已复盘时间戳: {sources.format_epoch_local(last_ts)} ({st.get('last_analyzed_key') or 'AC#' + str(st.get('last_analyzed_id'))})")
             if new_runs:
                 print(f"🔔 发现新对局！共 {len(new_runs)} 局未分析（其中 {len(new_traced)} 局带鼠标轨迹）。")
             else:
-                print("✅ 当前所有对局均已复盘，暂无新数据。")
+                print("✅ 当前没有待复盘的对局。")
         else:
             print("尚未记录已复盘状态。")
     return 0
@@ -3317,7 +3366,7 @@ def main() -> int:
                 if last_ts is None and st.get("last_analyzed_id") in analyses:
                     last_ts = analyses[st["last_analyzed_id"]].get("window_start_epoch_ms")
                 if last_ts is not None and not args.force:
-                    new_pool = [r for r in pool if r["window_start_epoch_ms"] > last_ts]
+                    new_pool = pending_runs(pool, st, last_ts)
                     if not new_pool:
                         print("[提示] 没有新的已完成对局需要分析。")
                         print(f"- 上次已分析时间: {sources.format_epoch_local(last_ts)}")
@@ -3364,7 +3413,7 @@ def main() -> int:
                 )
                 r3_keys = [r["_matched_route3_key"] for r in targets if r.get("_matched_route3_key")]
                 if r3_keys:
-                    mark_coach_state_analyzed(r3_keys)
+                    mark_coach_state_analyzed(r3_keys, sync_runs=False)
 
         if args.out:
             with open(args.out, "w", encoding="utf-8") as f:

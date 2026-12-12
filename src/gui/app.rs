@@ -137,7 +137,7 @@ pub struct MonitorControl {
     /// 待处理的窗口唤醒请求：`SHOW_REQ_NONE` / `SHOW_REQ_NO_ACTIVATE` / `SHOW_REQ_FOREGROUND`
     pub show_window_request: AtomicU8,
     /// 用户通过托盘右键「完全退出」或设置页按钮请求彻底退出程序
-    pub quit_requested: AtomicBool,
+    pub shutdown: Arc<super::Shutdown>,
 }
 
 #[derive(Debug, Clone)]
@@ -316,7 +316,6 @@ pub struct KovaaksCoachApp {
     settings_feedback: Option<(bool, String)>,
     onboarding: OnboardingState,
     hidden_in_tray: bool,
-    force_quit: bool,
     monitor: Arc<MonitorControl>,
 
     /// 全局界面语言（默认中文）
@@ -746,7 +745,6 @@ impl KovaaksCoachApp {
             settings_feedback: None,
             onboarding: OnboardingState::default(),
             hidden_in_tray: false,
-            force_quit: false,
             monitor,
             lang,
             ui_mode: initial_ui_mode,
@@ -2629,19 +2627,13 @@ impl KovaaksCoachApp {
 
 impl eframe::App for KovaaksCoachApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 0. 托盘「完全退出」或窗口关闭拦截：开启跟随 KovaaK's 模式时，点右上角 × 缩回托盘并停止渲染（零 GPU 占用）
-        if self.monitor.quit_requested.load(Ordering::Acquire) {
-            self.force_quit = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        if !self.force_quit
-            && ctx.input(|i| i.viewport().close_requested())
-            && self.monitor.follow_kovaaks_enabled.load(Ordering::Acquire)
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.hidden_in_tray = true;
+        if super::exit::handle(
+            ctx,
+            &self.monitor.shutdown,
+            self.monitor.follow_kovaaks_enabled.load(Ordering::Acquire),
+            &mut self.hidden_in_tray,
+            self.lang,
+        ) {
             return;
         }
         let wake_req = self
@@ -2769,7 +2761,8 @@ impl eframe::App for KovaaksCoachApp {
             self.settings = new_settings;
         }
         if self.updater.take_restart_request() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.monitor.shutdown.request();
+            ctx.request_repaint();
             return;
         }
         if self.updater.is_busy() {
@@ -3461,9 +3454,8 @@ impl KovaaksCoachApp {
                                 ))
                                 .clicked()
                             {
-                                self.force_quit = true;
-                                self.monitor.quit_requested.store(true, Ordering::Release);
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                self.monitor.shutdown.request();
+                                ctx.request_repaint();
                             }
                         });
                         ui.add_space(4.0);
@@ -4253,9 +4245,8 @@ impl KovaaksCoachApp {
                             )
                             .clicked()
                         {
-                            self.force_quit = true;
-                            self.monitor.quit_requested.store(true, Ordering::Release);
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.monitor.shutdown.request();
+                            ui.ctx().request_repaint();
                         }
                     }
                 });
@@ -4263,8 +4254,8 @@ impl KovaaksCoachApp {
                 ui.label(
                     RichText::new(tr(
                         lang,
-                        "开启后会写入当前用户的 Windows 开机自启（无需修改 Steam 启动项）：登录系统时以零显卡占用常驻系统托盘，检测到 KovaaK's 启动即自动弹出主界面；点右上角 × 会缩回托盘，右键托盘图标或点上方「完全退出软件」可彻底关闭。",
-                        "Enables Windows startup for this user (no Steam launch options needed): idles in the Windows tray with zero GPU usage, opens automatically when KovaaK's starts, and hides to tray on close. Right-click the tray icon to Quit completely.",
+                        "登录 Windows 后在托盘待机，启动 KovaaK's 时自动显示。点 × 收到托盘，选择「完全退出软件」可结束监听。若曾配置 Steam 启动项，请移除其中的遥测命令，保留其他游戏参数。",
+                        "Starts in the tray at Windows sign-in and opens with KovaaK's. Close hides to tray. Choose Quit to stop monitoring. Remove the telemetry command from Steam launch options, keeping other game arguments.",
                     ))
                     .size(11.0)
                     .color(palette::TEXT_MUTED),
@@ -4326,8 +4317,8 @@ impl KovaaksCoachApp {
                     ui.label(
                         RichText::new(tr(
                             lang,
-                            "仅在不想常驻托盘时使用：Steam 库右键 KovaaK's → 属性 → 启动选项粘贴上方命令。若已开启上方「跟随 KovaaK's 自动启动」，无需再配置此项。",
-                            "Optional alternative if you prefer no tray icon: paste into Steam -> KovaaK's -> Properties -> Launch Options.",
+                            "兼容模式。将命令粘贴到 Steam 的游戏启动选项后，只要遥测软件还开着，Steam 就可能继续显示游戏正在运行。想在游戏退出后继续复盘，建议使用上方独立跟随模式。",
+                            "Legacy mode. Steam may show the game as running while telemetry remains open. Use independent auto-launch above to review sessions after closing the game.",
                         ))
                         .size(11.0)
                         .color(palette::TEXT_MUTED),

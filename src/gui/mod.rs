@@ -7,6 +7,8 @@ pub mod app;
 pub(crate) mod coach_export;
 pub mod comparison_insights;
 pub mod data;
+mod exit;
+pub use exit::Shutdown;
 pub(crate) mod glossary;
 pub(crate) mod history_shell;
 pub(crate) mod html_report;

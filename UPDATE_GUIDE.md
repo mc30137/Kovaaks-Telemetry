@@ -39,7 +39,7 @@
    - 如果下载的是 `.zip` 压缩包，先右键解压，把里面的 `kovaaks-telemetry.exe`（以及可选的 `dump-inspector.exe`）复制并**覆盖**到你原本存放旧版 `kovaaks-telemetry.exe` 的文件夹中；
    - **不要删除**原本文件夹里的 `output/`、`telemetry_settings.json` 或你自己配置的保存目录。
 4. **打开新版程序（使用本地 AI Coach 的用户额外顺手做一步）**：
-   - 双击新版 `kovaaks-telemetry.exe` 即可打开（如使用 Steam `--launch %command%` 启动，路径不变则无需改任何 Steam 设置）；
+   - 双击新版 `kovaaks-telemetry.exe` 即可打开。若改用设置中的「跟随 KovaaK's 自动启动」，请移除 Steam 启动选项中的遥测命令，保留其他游戏参数；
    - 如果你平时配合本地 AI Agent（如 Claude Code / Codex / Cursor）分析对局，建议升级后进入左下角 **「⚙️ 设置」**，点击一次 **「生成 / 更新 Agent 引导文件」**，把工作区里的 `AGENTS.md` 和 `ac_brief.py` 一并升级到最新模板（你原本的 `memory/` 记忆和 `coach_state.json` 已分析状态会完整保留）。
 
 ---

@@ -785,6 +785,11 @@ impl PerfWatcher {
         self.poll_new_rounds_at(Instant::now())
     }
 
+    /// 退出收尾时继续等待尚未超过配套文件宽限期的成绩。
+    pub fn has_pending_results(&self) -> bool {
+        !self.pending_perfs.is_empty() || !self.pending_csvs.is_empty()
+    }
+
     fn poll_new_rounds_at(&mut self, now: Instant) -> Vec<(String, OfficialPerfSummary)> {
         let mut out = Vec::new();
 

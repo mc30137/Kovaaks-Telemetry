@@ -311,7 +311,7 @@ pub struct AppSettings {
     /// 可选手动覆盖 KovaaK's (`FPSAimTrainer`) 游戏目录（为空时自动遍历 Steam 库探测）
     #[serde(default)]
     pub kovaaks_game_dir: String,
-    /// 是否启用 Windows 登录开机自启（默认 `false`，仅为可选项；推荐通过 Steam 启动项跟随游戏启动）
+    /// 是否启用 Windows 登录开机自启（默认 `false`，仅为可选项；推荐独立托盘监听，避免 Steam 持续追踪遥测进程）
     #[serde(default)]
     pub auto_start_with_windows: bool,
     /// 鼠标 DPI（`0` 表示尚未设置，界面展示与换算时按 800 DPI 作为参考输入）
@@ -671,7 +671,7 @@ pub fn resolve_effective_sensitivity_meta(
     })
 }
 
-/// 生成 Steam 启动选项字符串（首选推荐：跟随 KovaaK's 启动与自动关闭）
+/// 生成 Steam 启动选项字符串（兼容模式，Steam 可能持续追踪遥测进程）
 pub fn build_steam_launch_option(exe_path: &Path) -> String {
     format!("\"{}\" --launch %command%", exe_path.display())
 }
