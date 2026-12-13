@@ -1761,31 +1761,35 @@ impl TelemetryTab for ReplayTab {
                         self.jump_to_event(seq, KIND_KILL, true, MISS_LEAD_MS, false);
                         ui.ctx().request_repaint();
                     }
+                });
 
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {} · {} {} · {} {}",
-                            tr(lang, "命中", "Hit"),
-                            seq.events.iter().filter(|e| e.event_kind == KIND_HIT).count(),
-                            tr(lang, "空枪", "Miss"),
-                            seq.events
-                                .iter()
-                                .filter(|e| e.event_kind == KIND_MISS)
-                                .count(),
-                            tr(lang, "击杀", "Kill"),
-                            seq.events
-                                .iter()
-                                .filter(|e| e.event_kind == KIND_KILL)
-                                .count()
-                                .max(report.overall_summary.kills_total as usize),
-                        ))
-                        .size(10.0)
-                        .color(palette::TEXT_MUTED),
-                    );
-
-                    if !seq.performance.segments.is_empty() {
-                        ui.add_space(4.0);
+                ui.add_space(3.0);
+                let counts = |ui: &mut egui::Ui| {
+                    let text = RichText::new(format!(
+                        "{} {} · {} {} · {} {}",
+                        tr(lang, "命中", "Hit"),
+                        seq.events.iter().filter(|e| e.event_kind == KIND_HIT).count(),
+                        tr(lang, "空枪", "Miss"),
+                        seq.events
+                            .iter()
+                            .filter(|e| e.event_kind == KIND_MISS)
+                            .count(),
+                        tr(lang, "击杀", "Kill"),
+                        seq.events
+                            .iter()
+                            .filter(|e| e.event_kind == KIND_KILL)
+                            .count()
+                            .max(report.overall_summary.kills_total as usize),
+                    ))
+                    .size(10.0)
+                    .color(palette::TEXT_MUTED);
+                    ui.add(egui::Label::new(text).extend());
+                };
+                let legend = |ui: &mut egui::Ui| {
+                    if seq.performance.segments.is_empty() {
+                        return;
+                    }
+                    ui.horizontal(|ui| {
                         let (swatch_rect, _) =
                             ui.allocate_exact_size(Vec2::new(10.0, 7.0), Sense::hover());
                         ui.painter().rect_filled(
@@ -1810,29 +1814,25 @@ impl TelemetryTab for ReplayTab {
                                 "Perf curve (Clicking): Centered ±1.5s (3s wide) triangular-weighted net score rate (Hit +1, Miss -0.5). Scaled relative to this run with the midline at 0/s (above = positive, below = negative), boundary-normalized across the full timeline.\nToolbar 'Best 5s / Worst 5s' still locates full 5-second windows.",
                             )
                         };
-                        ui.label(
-                            RichText::new(tr(lang, "表现曲线", "Perf curve"))
-                                .size(10.0)
-                                .color(palette::TEXT_SECONDARY),
-                        )
-                        .on_hover_text(perf_help);
+                        let label = RichText::new(tr(lang, "表现曲线", "Perf curve"))
+                            .size(10.0)
+                            .color(palette::TEXT_SECONDARY);
+                        ui.add(egui::Label::new(label).extend())
+                            .on_hover_text(perf_help);
                         crate::gui::glossary::help_badge_tooltip(ui, perf_help);
-                    }
-
-                    if let Some(idx) = hovered_event {
-                        if let Some(e) = seq.events.get(idx) {
-                            ui.label(
-                                RichText::new(format!(
-                                    "● {} @ {} (Tick #{})",
-                                    event_kind_label(e.event_kind, lang),
-                                    format_cs2_time_ms(e.t_offset_ms as f32),
-                                    seq.tick_at_ms(e.t_offset_ms as f32)
-                                ))
-                                .size(10.0)
-                                .bold()
-                                .color(event_kind_color(e.event_kind)),
-                            );
-                        }
+                    });
+                };
+                let hint = |ui: &mut egui::Ui, wrap: bool| {
+                    let text = if let Some(e) = hovered_event.and_then(|idx| seq.events.get(idx)) {
+                        RichText::new(format!(
+                            "● {} @ {} (Tick #{})",
+                            event_kind_label(e.event_kind, lang),
+                            format_cs2_time_ms(e.t_offset_ms as f32),
+                            seq.tick_at_ms(e.t_offset_ms as f32)
+                        ))
+                        .size(10.0)
+                        .bold()
+                        .color(event_kind_color(e.event_kind))
                     } else if let Some(ht) = hovered_time_ms {
                         let perf_txt = match seq.performance.value_at_ms(ht) {
                             Some(v) if seq.performance.is_beam => format!(
@@ -1847,29 +1847,42 @@ impl TelemetryTab for ReplayTab {
                             ),
                             None => String::new(),
                         };
-                        ui.label(
-                            RichText::new(format!(
-                                "{} {} · Tick #{}{}",
-                                tr(lang, "预览时刻", "Preview"),
-                                format_cs2_time_ms(ht),
-                                seq.tick_at_ms(ht),
-                                perf_txt
-                            ))
-                            .size(10.0)
-                            .color(palette::TEXT_SECONDARY),
-                        );
+                        RichText::new(format!(
+                            "{} {} · Tick #{}{}",
+                            tr(lang, "预览时刻", "Preview"),
+                            format_cs2_time_ms(ht),
+                            seq.tick_at_ms(ht),
+                            perf_txt
+                        ))
+                        .size(10.0)
+                        .color(palette::TEXT_SECONDARY)
                     } else {
-                        ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "Space 播放/暂停 · ←/→ 逐Tick步进 (Shift×10)",
-                                "Space Play/Pause · ←/→ Step Tick (Shift×10)",
-                            ))
-                            .size(10.0)
-                            .color(palette::TEXT_MUTED),
-                        );
+                        RichText::new(tr(
+                            lang,
+                            "Space 播放/暂停 · ←/→ 逐Tick步进 (Shift×10)",
+                            "Space Play/Pause · ←/→ Step Tick (Shift×10)",
+                        ))
+                        .size(10.0)
+                        .color(palette::TEXT_MUTED)
+                    };
+                    let label = egui::Label::new(text);
+                    ui.add(if wrap { label.wrap() } else { label.extend() });
+                };
+
+                // 高按钮与说明文字分排，窄窗下提示独占整行，按实际宽度折行。
+                let wide = ui.available_width() >= 560.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                    counts(ui);
+                    legend(ui);
+                    if wide {
+                        hint(ui, false);
                     }
                 });
+                if !wide {
+                    ui.add_space(2.0);
+                    hint(ui, true);
+                }
             });
     }
 }
@@ -4442,6 +4455,84 @@ mod tests {
     use super::*;
     use crate::gui::replay_math::ReplaySequence;
     use crate::types::{ReplayCombatEvent, ReplayFrameTuple, SessionReplayData};
+
+    #[test]
+    fn test_replay_timeline_controls_never_overlap_at_max_font_narrow_width() {
+        let mut seq = ReplaySequence::build(&sample_replay(triple_frames()));
+        seq.performance = crate::gui::replay_math::ReplayPerformance::build(&seq, false);
+        assert!(!seq.performance.segments.is_empty());
+        let report = AiCoachSessionReport::default();
+
+        for (width, scale) in [(397.0, 1.50), (320.0, 1.50), (320.0, 1.0), (800.0, 1.0)] {
+            for lang in [UiLang::Zh, UiLang::En] {
+                let texts = crate::gui::history_shell::tests::visible_texts(width, scale, |ui| {
+                    let mut tab = ReplayTab::new();
+                    // 按窗口高度布局画布，保留足够的裁剪高度以检查滚动区底部。
+                    tab.set_viewport_height_hint(Some(560.0));
+                    let mut state = TabSharedContext {
+                        selected_shot_id: &mut None,
+                        requested_replay_shot: &mut None,
+                        requested_tab: &mut None,
+                        requested_session_path: &mut None,
+                        current_session_path: None,
+                        all_sessions: &[],
+                        lang,
+                        is_simple_mode: false,
+                        insights: None,
+                        requested_rating_page: &mut false,
+                        requested_shot_jump: &mut None,
+                        is_aggregated_view: false,
+                        aggregated_run_count: 1,
+                        replay: Some(&seq),
+                        replay_error: None,
+                        compare_report: None,
+                        compare_replay: None,
+                    };
+                    tab.ui(ui, &report, &mut state);
+                });
+                for (text, rect, _) in &texts {
+                    assert!(
+                        rect.right() <= width + 2.0,
+                        "{width} / {lang:?}：{text} {rect:?}"
+                    );
+                }
+                let legend = tr(lang, "表现曲线", "Perf curve");
+                let legends: Vec<_> = texts.iter().filter(|(s, _, _)| s == legend).collect();
+                assert_eq!(legends.len(), 1, "{texts:?}");
+                assert_eq!(legends[0].2, 1, "图例被拆行：{texts:?}");
+                let hint = tr(lang, "Space 播放/暂停", "Space Play/Pause");
+                let hint_rect = texts
+                    .iter()
+                    .find(|(s, _, _)| s.starts_with(hint))
+                    .unwrap_or_else(|| panic!("缺少快捷键提示：{texts:?}"))
+                    .1;
+                // 顶部也有播放按钮，只检查时间轴时钟之后的控件。
+                let clock = texts
+                    .iter()
+                    .rposition(|(s, _, _)| s.starts_with("Tick "))
+                    .unwrap_or_else(|| panic!("缺少时间轴时钟：{texts:?}"));
+                for label in [
+                    tr(lang, "◀ 上一空枪", "◀ Prev Miss"),
+                    tr(lang, "▶ 播放", "▶ Play"),
+                    tr(lang, "下一空枪 ▶", "Next Miss ▶"),
+                    tr(lang, "◀ 上次击杀", "◀ Prev Kill"),
+                    tr(lang, "下次击杀 ▶", "Next Kill ▶"),
+                    tr(lang, "命中 ", "Hit "),
+                    legend,
+                ] {
+                    let rect = texts[clock + 1..]
+                        .iter()
+                        .find(|(s, _, _)| s.starts_with(label))
+                        .unwrap_or_else(|| panic!("时间轴缺少 {label}：{texts:?}"))
+                        .1;
+                    assert!(
+                        !hint_rect.intersects(rect),
+                        "{width} / {lang:?}：{label} {rect:?} 与 {hint_rect:?} 重叠"
+                    );
+                }
+            }
+        }
+    }
 
     fn sample_replay(frames: Vec<ReplayFrameTuple>) -> SessionReplayData {
         SessionReplayData {

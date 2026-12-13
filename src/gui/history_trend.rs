@@ -350,43 +350,55 @@ fn render_header(
         }
         if !plottable.is_empty() {
             let mean = plottable.iter().sum::<f32>() / plottable.len() as f32;
-            ui.label(
-                RichText::new(format!(
-                    "{} {}  ·  {} {}",
-                    tr(lang, "均值", "Avg"),
-                    format_metric_value(metric, mean),
-                    plottable.len(),
-                    tr(lang, "局可绘", "plotted"),
-                ))
-                .size(type_scale::FOOTNOTE)
-                .color(palette::TEXT_MUTED),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{} {}  ·  {} {}",
+                        tr(lang, "均值", "Avg"),
+                        format_metric_value(metric, mean),
+                        plottable.len(),
+                        tr(lang, "局可绘", "plotted"),
+                    ))
+                    .size(type_scale::FOOTNOTE)
+                    .color(palette::TEXT_MUTED),
+                )
+                .extend(),
             );
         }
         if missing > 0 {
-            ui.label(
-                RichText::new(format!(
-                    "{} {}",
-                    missing,
-                    tr(
-                        lang,
-                        "局缺该指标（断线不补零）",
-                        "runs lack this metric (line breaks)"
-                    )
-                ))
-                .size(type_scale::FOOTNOTE)
-                .color(palette::AMBER),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{} {}",
+                        missing,
+                        tr(
+                            lang,
+                            "局缺该指标（断线不补零）",
+                            "runs lack this metric (line breaks)"
+                        )
+                    ))
+                    .size(type_scale::FOOTNOTE)
+                    .color(palette::AMBER),
+                )
+                .extend(),
             );
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let toggle_lbl = if state.bottom_expanded {
-                tr(lang, "恢复双图视图", "Restore Split")
-            } else {
-                tr(lang, "展开下半屏", "Expand Detail")
-            };
-            if ui.small_button(toggle_lbl).clicked() {
-                *action_out = Some(HistoryShellAction::ToggleBottomExpanded);
-            }
-        });
+        let toggle_lbl = if state.bottom_expanded {
+            tr(lang, "恢复双图视图", "Restore Split")
+        } else {
+            tr(lang, "展开下半屏", "Expand Detail")
+        };
+        let toggle = if ui.available_size_before_wrap().x >= 110.0 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.small_button(toggle_lbl)
+            })
+            .inner
+        } else {
+            ui.small_button(toggle_lbl)
+        };
+        if toggle.clicked() {
+            *action_out = Some(HistoryShellAction::ToggleBottomExpanded);
+        }
     });
 }
 
@@ -856,6 +868,48 @@ mod tests {
     use crate::gui::theme::configure_visuals_and_fonts;
     use eframe::egui::Rect;
     use std::path::PathBuf;
+
+    #[test]
+    fn headless_trend_header_toggle_never_overlaps_on_narrow_width() {
+        let rows = mixed_rows();
+        let dual_pb = compute_dual_pb(&rows, scen());
+        // 混合来源的 TTK 同时显示均值与缺值说明，挤压按钮所在行的剩余空间。
+        let state = HistoryShellState {
+            trend_metric: HistoryTrendMetric::Ttk,
+            ..Default::default()
+        };
+        for scale in [1.0, 1.50] {
+            for lang in [UiLang::Zh, UiLang::En] {
+                let texts = super::super::tests::visible_texts(350.0, scale, |ui| {
+                    render_trend_strip(ui, lang, &rows, scen(), &dual_pb, &state, &mut None);
+                });
+                let label = tr(lang, "展开下半屏", "Expand Detail");
+                let toggle = texts
+                    .iter()
+                    .find(|(s, _, _)| s == label)
+                    .unwrap_or_else(|| panic!("缺少展开按钮：{texts:?}"))
+                    .1;
+                for expected in [
+                    tr(lang, "完整采集", "Complete"),
+                    tr(lang, "官方历史", "Official"),
+                    tr(lang, "均值", "Avg"),
+                ] {
+                    assert!(
+                        texts.iter().any(|(s, _, _)| s.starts_with(expected)),
+                        "缺少 {expected}：{texts:?}"
+                    );
+                }
+                for (text, rect, _) in &texts {
+                    if text != label {
+                        assert!(
+                            !toggle.intersects(*rect),
+                            "{lang:?}：{text} {rect:?} 与 {toggle:?} 重叠"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn mk_row(
         id: RunId,

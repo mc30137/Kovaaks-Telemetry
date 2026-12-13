@@ -41,7 +41,7 @@
 3. **窄窗与 `1.35x` 缩放排版细则**：
    - 手绘标题 / 预设卡（`render_scenario_trigger`、设置页配色卡）严禁无宽度限制的 `layout_no_wrap` / `painter.text` 溢出或压住右侧三角 / 徽章；必须按 `ui.available_width()` 预留右侧元素空间做像素省略或 `with_clip_rect` + 全文 tooltip。
    - 含长胶囊的页头（如 SensLab）用 `horizontal_wrapped` 而非不换行 `horizontal`。
-   - `horizontal_wrapped` 内接 `Layout::right_to_left` 前须判断剩余宽度并用 `ui.allocate_space(Vec2::new(avail, 0.0))` 换行（**严禁**在非 `Grid` 场景调 `ui.end_row()`）。
+   - egui 0.28 的 `horizontal_wrapped` 中，`ui.available_width()` 返回整行宽度，当前行剩余宽度须读 `ui.available_size_before_wrap().x`。空间充足时才用 `Layout::right_to_left`；不足时**严禁**用 `ui.allocate_space(Vec2::new(avail, 0.0))` 后接 `Layout::right_to_left`，前者不会换行，后者会反向画回当前行覆盖左侧控件。应退回普通从左到右的控件，让父布局按控件或整组所需宽度自然换行（亦严禁在非 `Grid` 场景调 `ui.end_row()`）。
    - 下拉弹窗须区分「暂无历史 / 扫描中 / 无匹配」三态且支持 `Escape` 关闭；手绘可点击控件须同时处理 `hovered()` 与 `has_focus()`；导航两态角标统一走 `nav_icons::badge_label`（`999+` 封顶），折叠态状态点 tooltip 须带状态与诊断摘要。
 4. **单源常量、公共原语与测试/生产同源**：
    - 导航栏宽度统一引用 `nav_icons::{NAV_WIDTH_EXPANDED, NAV_WIDTH_COLLAPSED}`（禁硬编码 `172.0` / `164.0`）。

@@ -468,62 +468,106 @@ pub(crate) fn render_history_top_controls(
         );
     }
 
-    // 剩余宽度不足以容纳右侧控件组时先显式换行，避免与左侧控件挤压重叠
-    let right_group_min_w = if docked_drawer { 180.0 } else { 250.0 };
-    if ui.available_width() < right_group_min_w {
-        ui.allocate_space(Vec2::new(ui.available_width().max(0.0), 0.0));
-    }
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let runs = |ui: &mut egui::Ui, open: &mut bool| {
         if !docked_drawer {
-            let drawer_btn_lbl = if state.narrow_drawer_open {
+            let label = if *open {
                 tr(lang, "收起记录列表", "Hide Runs")
             } else {
                 tr(lang, "记录列表", "Runs")
             };
-            if ui.small_button(drawer_btn_lbl).clicked() {
-                state.narrow_drawer_open = !state.narrow_drawer_open;
+            if ui.small_button(label).clicked() {
+                *open = !*open;
             }
         }
-        egui::Frame::none()
-            .fill(palette::BG_CARD_ALT)
-            .stroke(Stroke::new(1.0, palette::BORDER))
-            .rounding(Rounding::same(8.0))
-            .inner_margin(Margin::symmetric(2.0, 1.0))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
-                for (metric, lbl) in [
-                    (HistoryTrendMetric::Ttk, "TTK"),
-                    (HistoryTrendMetric::Accuracy, tr(lang, "命中率", "Acc")),
-                    (HistoryTrendMetric::Score, tr(lang, "分数", "Score")),
-                ] {
-                    let active = state.trend_metric == metric;
-                    let btn = egui::Button::new(
-                        RichText::new(lbl)
-                            .size(type_scale::CAPTION)
-                            .bold()
-                            .color(if active {
-                                palette::TEXT_PRIMARY
-                            } else {
-                                palette::TEXT_MUTED
-                            }),
-                    )
-                    .fill(if active {
-                        palette::BG_RAISED
+    };
+    // 自动换行布局的 available_width 返回整行宽度，这里只看本行剩余空间。
+    let right_group_min_w = if docked_drawer { 190.0 } else { 275.0 };
+    if ui.available_size_before_wrap().x >= right_group_min_w {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            runs(ui, &mut state.narrow_drawer_open);
+            render_trend_metric_switcher(ui, lang, &mut state.trend_metric);
+        });
+    } else {
+        // horizontal 默认按剩余宽度申请空间，须先让父布局按整组宽度决定换行。
+        ui.allocate_ui_with_layout(
+            Vec2::new(right_group_min_w, ui.spacing().interact_size.y),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.horizontal(|ui| {
+                    render_trend_metric_switcher(ui, lang, &mut state.trend_metric);
+                    runs(ui, &mut state.narrow_drawer_open);
+                });
+            },
+        );
+    }
+}
+
+fn render_trend_metric_switcher(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    selected: &mut HistoryTrendMetric,
+) {
+    egui::Frame::none()
+        .fill(palette::BG_CARD_ALT)
+        .stroke(Stroke::new(1.0, palette::BORDER))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(2.0, 1.0))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+            // horizontal 会继承父级方向。按实际按钮宽度右靠后，内部始终从左到右排列。
+            let labels = [
+                (HistoryTrendMetric::Score, tr(lang, "分数", "Score")),
+                (HistoryTrendMetric::Accuracy, tr(lang, "命中率", "Acc")),
+                (HistoryTrendMetric::Ttk, "TTK"),
+            ]
+            .map(|(metric, label)| {
+                let text = RichText::new(label).size(type_scale::CAPTION).bold().color(
+                    if *selected == metric {
+                        palette::TEXT_PRIMARY
                     } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(if active {
-                        Stroke::new(1.0, palette::BORDER_STRONG)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .rounding(Rounding::same(6.0));
-                    if ui.add(btn).clicked() {
-                        state.trend_metric = metric;
-                    }
-                }
+                        palette::TEXT_MUTED
+                    },
+                );
+                let galley = egui::WidgetText::from(text).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Button,
+                );
+                (metric, galley)
             });
-    });
+            let width = labels
+                .iter()
+                .map(|(_, g)| g.size().x + 2.0 * ui.spacing().button_padding.x)
+                .sum::<f32>()
+                + (labels.len() - 1) as f32 * ui.spacing().item_spacing.x;
+            ui.allocate_ui_with_layout(
+                Vec2::new(width, ui.spacing().interact_size.y),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        for (metric, label) in labels {
+                            let active = *selected == metric;
+                            let btn = egui::Button::new(label)
+                                .fill(if active {
+                                    palette::BG_RAISED
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(if active {
+                                    Stroke::new(1.0, palette::BORDER_STRONG)
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .rounding(Rounding::same(6.0));
+                            if ui.add(btn).clicked() {
+                                *selected = metric;
+                            }
+                        }
+                    });
+                },
+            );
+        });
 }
 
 /// 渲染左主画布上半区的多局趋势图（任务包 B3a 精修版，绘图实现在 `history_trend` 子模块）。
@@ -1243,13 +1287,109 @@ pub(crate) use crate::gui::official_detail::{
 };
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gui::data::normalize_scenario_key;
     use crate::gui::official_history::{compute_capabilities, compute_dual_pb, RunEvidence};
     use crate::gui::theme::configure_visuals_and_fonts;
     use eframe::egui::Rect;
     use std::path::PathBuf;
+
+    /// 先按物理尺寸预热，再切换缩放，保证测到的是指定的逻辑宽度。
+    pub(crate) fn visible_texts(
+        width: f32,
+        scale: f32,
+        render: impl FnOnce(&mut egui::Ui),
+    ) -> Vec<(String, Rect, usize)> {
+        fn collect(shape: &egui::Shape, clip: Rect, texts: &mut Vec<(String, Rect, usize)>) {
+            match shape {
+                egui::Shape::Vec(items) => {
+                    for item in items {
+                        collect(item, clip, texts);
+                    }
+                }
+                egui::Shape::Text(t) => {
+                    let rect = t.galley.rect.translate(t.pos.to_vec2()).intersect(clip);
+                    if rect.is_positive() {
+                        texts.push((t.galley.text().to_owned(), rect, t.galley.rows.len()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        let size = Vec2::new(width, 1200.0);
+        let input = |size| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let _ = ctx.run(input(size * scale), |_| {});
+        assert_eq!(
+            crate::gui::settings::apply_ui_font_scale_for_test(&ctx, scale),
+            scale
+        );
+        let out = ctx.run(input(size), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(ctx, |ui| {
+                    assert!((ui.available_width() - width).abs() < 0.01);
+                    render(ui);
+                });
+        });
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect(&clipped.shape, clipped.clip_rect, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn test_history_top_controls_never_overlap_at_max_font_narrow_width() {
+        for (width, scale) in [(397.0, 1.50), (320.0, 1.50), (320.0, 1.0), (800.0, 1.0)] {
+            for docked in [true, false] {
+                for lang in [UiLang::Zh, UiLang::En] {
+                    let name = "1wall 6targets";
+                    let texts = visible_texts(width, scale, |ui| {
+                        let mut state = HistoryShellState::default();
+                        ui.horizontal_wrapped(|ui| {
+                            render_scenario_trigger(ui, lang, &mut state, name);
+                            render_history_top_controls(ui, lang, &mut state, docked, false);
+                        });
+                    });
+                    let rect = |label: &str| {
+                        texts
+                            .iter()
+                            .find(|(s, _, _)| s == label)
+                            .unwrap_or_else(|| {
+                                panic!("{width} / {lang:?} 未显示 {label}：{texts:?}")
+                            })
+                            .1
+                    };
+                    let scope = rect(tr(lang, "趋势含官方历史", "Trend: All Sources"));
+                    assert!(!rect(name).intersects(scope), "{texts:?}");
+                    let metrics =
+                        [tr(lang, "分数", "Score"), tr(lang, "命中率", "Acc"), "TTK"].map(rect);
+                    for metric in metrics {
+                        assert!(!scope.intersects(metric), "{texts:?}");
+                    }
+                    assert!(
+                        metrics
+                            .windows(2)
+                            .all(|pair| pair[0].right() < pair[1].left()),
+                        "{texts:?}"
+                    );
+                    if !docked {
+                        assert!(
+                            !scope.intersects(rect(tr(lang, "记录列表", "Runs"))),
+                            "{texts:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn mk_row(
         id: RunId,
