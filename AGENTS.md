@@ -110,6 +110,9 @@ pwsh -File scripts/qa_gate.ps1                  # 一键门禁（fmt/py_compile/
 
 ## 第三部分：多 Agent Git 协同、进度与归档
 
+- **按需分工**：[派单规则与可复制提示词](docs/contracts/agent_routing.md)。反重力 Gemini Neon 主控规划、集成与验收。后端交 Codex Sol，关键改动交独立只读的 Codex Astra 审查。前端由用户在豆包或 WorkBuddy 自选模型（暂定 MiniMax M4），低风险整理、测试设计与初筛优先用 DeepSeek。简单任务单人闭环，禁止每单轮询所有模型。
+- **调用边界**：仅主控按需通过本机 `codex-collab` 显式指定 `-Model`，版本映射只维护在上述手册。国模由用户手动转交，主控输出填好的独立任务文本。接单者不递归派单。未收到回执不得声称已执行。用户直接指定角色或任务时按当次指令执行。
+
 - **Git 协议**：并行任务基于 `main` 建专属分支 + 仓库外 `git worktree`；禁在非所属模块顺手改契约；Commit 格式 `<type>(<scope>): <中文简要描述>`；合入前必跑 `cargo build --release --bin kovaaks-telemetry`、`--bin dump-inspector` 零警告及 `cargo test` 全绿（并注明纯单测/实机状态）。
 - **动态进度**：[NOW.md](NOW.md)（≤ 60 行）。
 - **历史归档（仅追溯，禁作施工依据）**：[docs/archive/AGENTS_history_2026-11.md](docs/archive/AGENTS_history_2026-11.md)、[docs/archive/AGENTS_history_2026-12.md](docs/archive/AGENTS_history_2026-12.md)、[docs/archive/TASK_J_ACCEPTANCE.md](docs/archive/TASK_J_ACCEPTANCE.md)、[docs/archive/ai_replay_tiers_acceptance.md](docs/archive/ai_replay_tiers_acceptance.md)、[docs/archive/task_package_I_data_pipeline.md](docs/archive/task_package_I_data_pipeline.md)、[docs/archive/open_source_release_checklist.md](docs/archive/open_source_release_checklist.md)，以及 `.workbuddy/memory/archive/`。

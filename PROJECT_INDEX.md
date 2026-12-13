@@ -11,6 +11,7 @@
 
 | 当前任务类型 | 应读取的最小上下文入口 | 严禁默认读取的内容 |
 | :--- | :--- | :--- |
+| **反重力派单 / Codex 选模 / 前端与 DeepSeek 提示词** | [协作手册](docs/contracts/agent_routing.md)（按角色复制） | 单角色接单无需读取其他角色的任务或历史会话 |
 | **接续开发进度 / 换窗交接 / 查待办** | `NOW.md`（全文，≤60 行） | 禁读 `docs/archive/*`、禁通读 `AGENTS.md` |
 | **修改采集 / 解算 / 导出 / 内存探针 / QA** | `AGENTS.md` §1 + `docs/contracts/telemetry_and_qa.md` | 禁读 `src/gui/*`、禁读 `output/sessions/*` |
 | **修改 egui 界面 / 图表 / 双模回放 / SensLab** | `AGENTS.md` §1 + `docs/contracts/gui_and_coach.md` | 禁读 `src/process/*`、禁通读 `app.rs` / `pages/overview.rs` |
