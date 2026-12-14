@@ -1567,8 +1567,11 @@ impl KovaaksCoachApp {
             HistoryShellAction::ReturnToPerfCurve => {
                 self.history_shell.official_degraded_tab = None;
             }
-            HistoryShellAction::ToggleBottomExpanded => {
-                self.history_shell.bottom_expanded = !self.history_shell.bottom_expanded;
+            HistoryShellAction::SetTrendDateRange(range) => {
+                self.history_shell.trend_date_range = range;
+            }
+            HistoryShellAction::ToggleTrendMa => {
+                self.history_shell.trend_show_ma = !self.history_shell.trend_show_ma;
             }
             HistoryShellAction::SelectScenario(scen_key) => {
                 self.history_shell.active_scenario_key = Some(scen_key.clone());

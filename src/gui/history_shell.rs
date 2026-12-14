@@ -55,6 +55,16 @@ pub(crate) enum HistoryTrendMetric {
     Ttk,
 }
 
+/// 同项目趋势图的日期范围筛选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HistoryTrendDateRange {
+    /// 近 30 天（含今日，共 30 个本地自然日：`today - 29 ..= today`）
+    Last30Days,
+    /// 全部日期（不按日期与 60 局上限截断）
+    #[default]
+    All,
+}
+
 /// 历史页壳层交互状态（独立于 `KovaaksCoachApp` 其余字段）。
 #[derive(Debug, Clone)]
 pub(crate) struct HistoryShellState {
@@ -67,7 +77,8 @@ pub(crate) struct HistoryShellState {
     pub(crate) scenario_popup_search: String,
     pub(crate) trend_include_official: bool,
     pub(crate) trend_metric: HistoryTrendMetric,
-    pub(crate) bottom_expanded: bool,
+    pub(crate) trend_date_range: HistoryTrendDateRange,
+    pub(crate) trend_show_ma: bool,
     pub(crate) narrow_drawer_open: bool,
     /// 查看官方局时若用户点击了置灰纯遥测 Tab，记录该 Tab 以展示诚实降级说明卡；`None` 表示查看局内曲线/摘要。
     pub(crate) official_degraded_tab: Option<ActiveTabId>,
@@ -87,7 +98,8 @@ impl Default for HistoryShellState {
             scenario_popup_search: String::new(),
             trend_include_official: true,
             trend_metric: HistoryTrendMetric::Score,
-            bottom_expanded: false,
+            trend_date_range: HistoryTrendDateRange::All,
+            trend_show_ma: true,
             narrow_drawer_open: false,
             official_degraded_tab: None,
             show_telemetry_perf_curve: false,
@@ -102,7 +114,8 @@ pub(crate) enum HistoryShellAction {
     JumpToLatestComplete(String),
     SwitchTab(ActiveTabId),
     ReturnToPerfCurve,
-    ToggleBottomExpanded,
+    SetTrendDateRange(HistoryTrendDateRange),
+    ToggleTrendMa,
     SelectScenario(String),
 }
 

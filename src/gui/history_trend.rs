@@ -12,18 +12,17 @@
 //! 因而无需改动 `src/gui/mod.rs`（派工单 B3a 的文件白名单只含本文件与 `history_shell.rs`）。
 
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Layout, Mesh, Pos2, Rect, RichText, Rounding, Sense,
-    Stroke, Vec2,
+    self, Align, Align2, Color32, FontId, Layout, Margin, Mesh, Pos2, Rect, RichText, Rounding,
+    Sense, Stroke, Vec2,
 };
 
-use super::{HistoryShellAction, HistoryShellState, HistoryTrendMetric};
+use super::{HistoryShellAction, HistoryShellState, HistoryTrendDateRange, HistoryTrendMetric};
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::official_history::{DisplaySourceBadge, DualPbSummary, HistoryRunRow};
+use crate::gui::pages::{parse_ymd_days, today_days_local};
 use crate::gui::theme::{palette, semibold_font, type_scale, RichTextExt};
 use crate::gui::widgets::{draw_dashed_line, show_card};
 
-/// 趋势图最多绘制的局数（超出只保留最近 60 局，避免 60 个节点以上挤成一片）。
-const MAX_TREND_POINTS: usize = 60;
 /// 趋势画布固定高度（含 X 轴日期标签行）。
 const CANVAS_HEIGHT: f32 = 176.0;
 /// 节点命中半径（pt）：比视觉半径大，便于点击与悬停。
@@ -42,26 +41,165 @@ pub(crate) enum PbLineKind {
     Complete,
 }
 
+/// 趋势图横向密度分档（按单点平均逻辑像素间距划分）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrendDensityTier {
+    /// 单点像素间距 >= 10.0 pt：稀疏态，保留完整节点样式
+    Sparse,
+    /// 4.0 pt <= 间距 < 10.0 pt：中等密度，官方节点轻量化
+    Medium,
+    /// 间距 < 4.0 pt：高密度，常态隐藏官方黑心圆
+    Dense,
+}
+
+/// 单个可绘节点的 PB 高亮标记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PbMarkerFlags {
+    pub(crate) is_all_time_pb: bool,
+    pub(crate) is_running_pb: bool,
+}
+
 // ---------------------------------------------------------------------------
 // 纯函数层（无 `Ui` 依赖，全部可单测）
 // ---------------------------------------------------------------------------
 
-/// 过滤出「同项目 + 当前口径」的对局序列，按时间升序并只保留最近 `MAX_TREND_POINTS` 局。
+/// 根据绘图区宽度与点数判定密度分档。
+pub(crate) fn density_tier(plot_width: f32, point_count: usize) -> TrendDensityTier {
+    if point_count <= 1 || !plot_width.is_finite() || plot_width <= 0.0 {
+        return TrendDensityTier::Sparse;
+    }
+    let px_per_pt = plot_width / (point_count - 1) as f32;
+    if px_per_pt < 4.0 {
+        TrendDensityTier::Dense
+    } else if px_per_pt < 10.0 {
+        TrendDensityTier::Medium
+    } else {
+        TrendDensityTier::Sparse
+    }
+}
+
+/// 「全部」范围且进入高密度（`Dense`）后，常态仅保留 PB 节点（隐藏其余常态散点，
+/// 选中与悬停态仍强制显现完整来源形态）。
+pub(crate) fn is_dense_all_pb_only(
+    date_range: HistoryTrendDateRange,
+    tier: TrendDensityTier,
+) -> bool {
+    date_range == HistoryTrendDateRange::All && tier == TrendDensityTier::Dense
+}
+
+/// 为居中滚动均值辅助线选择高对比度配色：
+/// 默认及冷色强调主题下使用亮橙 `palette::ORANGE`（与主蓝线、深色底和金色 PB 均拉开色相与亮度差）；
+/// 若用户主强调色本身偏暖橙/黄，则自动切换亮青 `palette::TEAL`，确保任意主题下清晰可辨。
+pub(crate) fn ma_guide_color(accent: Color32) -> Color32 {
+    let is_warm_orange = accent.r() >= 200 && accent.g() >= 90 && accent.b() <= 110;
+    if is_warm_orange {
+        palette::TEAL
+    } else {
+        palette::ORANGE
+    }
+}
+
+/// 居中滚动均值：利用 `f64` 前缀和在 O(n) 时间内计算每个样本 `[i - half_win, i + half_win]` 闭区间的算术平均。
+pub(crate) fn rolling_mean(values: &[f32], half_win: usize) -> Vec<f32> {
+    let n = values.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut prefix_sum = Vec::with_capacity(n + 1);
+    let mut prefix_cnt = Vec::with_capacity(n + 1);
+    prefix_sum.push(0.0_f64);
+    prefix_cnt.push(0_usize);
+    let mut acc_sum = 0.0_f64;
+    let mut acc_cnt = 0_usize;
+    for &v in values {
+        if v.is_finite() {
+            acc_sum += f64::from(v);
+            acc_cnt += 1;
+        }
+        prefix_sum.push(acc_sum);
+        prefix_cnt.push(acc_cnt);
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for (i, &orig) in values.iter().enumerate() {
+        let lo = i.saturating_sub(half_win);
+        let hi_excl = (i + half_win).min(n - 1) + 1;
+        let cnt = prefix_cnt[hi_excl] - prefix_cnt[lo];
+        if cnt > 0 {
+            out.push(((prefix_sum[hi_excl] - prefix_sum[lo]) / cnt as f64) as f32);
+        } else {
+            out.push(orig);
+        }
+    }
+    out
+}
+
+/// 判定每个可绘样本是否为「全历史 PB」或「历次破纪录 PB」节点。
+///
+/// 约定：
+/// - 仅分数轴标记 PB 金点，避免命中率/TTK 轴出现语义混淆。
+/// - 全历史 PB 严格按 `dual_pb.all_history_pb.run_id` 精确匹配，绝不做近似分差回退或空值封顶。
+/// - 历次破纪录仅在 `All` 视图且总可绘局数 `> 25` 时启用，排除 `is_synthetic` 合成局，并跳过前 15 局热身期。
+pub(crate) fn compute_pb_markers(
+    series: &[&HistoryRunRow],
+    samples: &[(usize, f32)],
+    metric: HistoryTrendMetric,
+    date_range: HistoryTrendDateRange,
+    dual_pb: &DualPbSummary,
+) -> Vec<PbMarkerFlags> {
+    let mut flags = vec![PbMarkerFlags::default(); samples.len()];
+    if metric != HistoryTrendMetric::Score || samples.is_empty() {
+        return flags;
+    }
+
+    let track_running_pb = date_range == HistoryTrendDateRange::All && samples.len() > 25;
+    let mut best_so_far = f32::NEG_INFINITY;
+
+    for (si, &(series_idx, val)) in samples.iter().enumerate() {
+        if series.get(series_idx).is_some_and(|r| r.is_synthetic) {
+            continue;
+        }
+        if val > best_so_far + 1e-4 {
+            best_so_far = val;
+            if track_running_pb && si >= 15 {
+                flags[si].is_running_pb = true;
+            }
+        }
+    }
+
+    if let Some(pb) = dual_pb.all_history_pb.as_ref() {
+        if let Some(pos) = samples
+            .iter()
+            .position(|&(series_idx, _)| series.get(series_idx).is_some_and(|r| r.id == pb.run_id))
+        {
+            flags[pos].is_all_time_pb = true;
+        }
+    }
+
+    flags
+}
+
+/// 过滤出「同项目 + 当前口径 + 日期范围」的对局序列，按时间升序排列。
 pub(crate) fn trend_series<'a>(
     rows: &'a [HistoryRunRow],
     scenario_key: &str,
     include_official: bool,
+    date_range: HistoryTrendDateRange,
+    today_days: i64,
 ) -> Vec<&'a HistoryRunRow> {
+    let cutoff_days = today_days - 29;
     let mut series: Vec<&HistoryRunRow> = rows
         .iter()
         .filter(|r| r.scenario_key == scenario_key && !r.is_empty_run)
         .filter(|r| include_official || r.badge.is_complete())
+        .filter(|r| match date_range {
+            HistoryTrendDateRange::All => true,
+            HistoryTrendDateRange::Last30Days => {
+                parse_ymd_days(&r.date_day).is_some_and(|d| d >= cutoff_days && d <= today_days)
+            }
+        })
         .collect();
     series.sort_by(|a, b| a.epoch_ms.cmp(&b.epoch_ms).then_with(|| a.id.cmp(&b.id)));
-    if series.len() > MAX_TREND_POINTS {
-        let overflow = series.len() - MAX_TREND_POINTS;
-        series.drain(0..overflow);
-    }
     series
 }
 
@@ -228,6 +366,62 @@ pub(crate) fn nearest_node(pointer: Pos2, nodes: &[Pos2], radius: f32) -> Option
     best.map(|(i, _)| i)
 }
 
+/// 高密度横向拾取兜底：在 `max_dx` 内取横向距离指针最近的节点，确保隐藏官方点仍可顺滑悬停。
+fn nearest_node_by_x(px: f32, nodes: &[Pos2], max_dx: f32) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, p) in nodes.iter().enumerate() {
+        let dx = (p.x - px).abs();
+        if dx > max_dx {
+            continue;
+        }
+        if best.is_none_or(|(_, bd)| dx < bd) {
+            best = Some((i, dx));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// 跨多段折线连续累计虚线相位，防止高密度短折线段把虚线画成实线。
+fn draw_dashed_polyline(
+    painter: &egui::Painter,
+    points: &[Pos2],
+    stroke: Stroke,
+    dash_len: f32,
+    gap_len: f32,
+) {
+    let period = dash_len + gap_len;
+    if points.len() < 2 || period <= 1e-3 {
+        return;
+    }
+    let mut phase = 0.0_f32;
+    for seg in points.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        let delta = b - a;
+        let len = delta.length();
+        if len < 1e-4 {
+            continue;
+        }
+        let dir = delta / len;
+        let mut pos = 0.0_f32;
+        while pos < len {
+            let phase_mod = phase.rem_euclid(period);
+            if phase_mod < dash_len {
+                let take = (dash_len - phase_mod).min(len - pos);
+                let p0 = a + dir * pos;
+                let p1 = a + dir * (pos + take);
+                painter.line_segment([p0, p1], stroke);
+                pos += take;
+                phase += take;
+            } else {
+                let skip = (period - phase_mod).min(len - pos);
+                pos += skip;
+                phase += skip;
+            }
+        }
+    }
+}
+
 /// 点击 → 选局意图；未命中任何节点时返回 `None`（绝不误选别的局）。
 pub(crate) fn resolve_click_action(
     clicked: bool,
@@ -295,18 +489,21 @@ pub(crate) fn render_trend_strip(
     state: &HistoryShellState,
     action_out: &mut Option<HistoryShellAction>,
 ) {
-    let series = trend_series(rows, scenario_key, state.trend_include_official);
+    let series = trend_series(
+        rows,
+        scenario_key,
+        state.trend_include_official,
+        state.trend_date_range,
+        today_days_local(),
+    );
     show_card(ui, |ui| {
         render_header(ui, lang, &series, state, action_out);
-        if state.bottom_expanded {
-            return;
-        }
         ui.add_space(6.0);
         render_canvas(ui, lang, &series, dual_pb, state, action_out);
     });
 }
 
-/// 卡片头部：标题、诚实来源图例、统计摘要与「展开下半屏」开关。
+/// 卡片头部：标题、日期范围、均值辅助线开关、诚实来源图例与统计摘要。
 fn render_header(
     ui: &mut egui::Ui,
     lang: UiLang,
@@ -335,13 +532,46 @@ fn render_header(
                 .bold()
                 .color(palette::TEXT_PRIMARY),
         );
-        legend_item(ui, "●", palette::accent(), tr(lang, "完整采集", "Complete"));
-        legend_item(
+        render_date_range_switcher(ui, lang, state.trend_date_range, action_out);
+        render_ma_toggle_chip(ui, lang, state.trend_show_ma, action_out);
+        legend_item_with_tip(
+            ui,
+            "●",
+            palette::accent(),
+            tr(lang, "完整采集", "Complete"),
+            tr(
+                lang,
+                "「全部」视图进入高密度后常态仅显示 PB 节点，悬停或选中时显现完整来源点",
+                "In dense All view, only PB nodes show at rest; hover or select to reveal full source markers",
+            ),
+        );
+        legend_item_with_tip(
             ui,
             "○",
             palette::TEXT_SECONDARY,
             tr(lang, "官方历史", "Official"),
+            tr(
+                lang,
+                "高密度视图下常态隐藏（全部高密仅显示 PB），悬停或选中时即时显现",
+                "Hidden at rest in dense view (dense All shows PB only); revealed on hover or selection",
+            ),
         );
+        if metric == HistoryTrendMetric::Score {
+            legend_item(
+                ui,
+                "●",
+                palette::GOLD,
+                tr(lang, "PB 节点", "PB Peak"),
+            );
+        }
+        if state.trend_show_ma {
+            legend_item(
+                ui,
+                "--",
+                ma_guide_color(palette::accent()),
+                tr(lang, "滚动均值", "Avg Line"),
+            );
+        }
         if has_partial {
             legend_item(ui, "◆", palette::AMBER, tr(lang, "缺帧", "Partial"));
         }
@@ -383,36 +613,177 @@ fn render_header(
                 .extend(),
             );
         }
-        let toggle_lbl = if state.bottom_expanded {
-            tr(lang, "恢复双图视图", "Restore Split")
-        } else {
-            tr(lang, "展开下半屏", "Expand Detail")
-        };
-        let toggle = if ui.available_size_before_wrap().x >= 110.0 {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.small_button(toggle_lbl)
-            })
-            .inner
-        } else {
-            ui.small_button(toggle_lbl)
-        };
-        if toggle.clicked() {
-            *action_out = Some(HistoryShellAction::ToggleBottomExpanded);
-        }
     });
 }
 
-/// 单条图例：彩色字形 + 灰色说明（比一整串彩色文本更易扫读）。
+/// 渲染趋势图两段日期范围切换器（「30天」/「全部」），按文本实际宽度定宽以防折行挤压或重叠。
+fn render_date_range_switcher(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    selected: HistoryTrendDateRange,
+    action_out: &mut Option<HistoryShellAction>,
+) {
+    egui::Frame::none()
+        .fill(palette::BG_CARD_ALT)
+        .stroke(Stroke::new(1.0, palette::BORDER))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(2.0, 1.0))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+            let items = [
+                (
+                    HistoryTrendDateRange::Last30Days,
+                    tr(lang, "30天", "30D"),
+                    tr(
+                        lang,
+                        "仅显示最近 30 天（含今日）的同项目趋势",
+                        "Show runs from the last 30 days (including today)",
+                    ),
+                ),
+                (
+                    HistoryTrendDateRange::All,
+                    tr(lang, "全部", "All"),
+                    tr(
+                        lang,
+                        "显示全部历史日期的同项目趋势",
+                        "Show all historical runs for this scenario",
+                    ),
+                ),
+            ]
+            .map(|(range, label, tip)| {
+                let text = RichText::new(label)
+                    .size(type_scale::CAPTION)
+                    .bold()
+                    .color(if selected == range {
+                        palette::TEXT_PRIMARY
+                    } else {
+                        palette::TEXT_MUTED
+                    });
+                let galley = egui::WidgetText::from(text).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Button,
+                );
+                (range, galley, tip)
+            });
+            let width = items
+                .iter()
+                .map(|(_, g, _)| g.size().x + 2.0 * ui.spacing().button_padding.x)
+                .sum::<f32>()
+                + (items.len() - 1) as f32 * ui.spacing().item_spacing.x;
+            ui.allocate_ui_with_layout(
+                Vec2::new(width, ui.spacing().interact_size.y),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        for (range, label, tip) in items {
+                            let active = selected == range;
+                            let btn = egui::Button::new(label)
+                                .fill(if active {
+                                    palette::BG_RAISED
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(if active {
+                                    Stroke::new(1.0, palette::BORDER_STRONG)
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .rounding(Rounding::same(6.0));
+                            if ui.add(btn).on_hover_text(tip).clicked() && !active {
+                                *action_out = Some(HistoryShellAction::SetTrendDateRange(range));
+                            }
+                        }
+                    });
+                },
+            );
+        });
+}
+
+/// 均值辅助线切换胶囊（默认开启，位于日期范围切换器右侧）。
+fn render_ma_toggle_chip(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    active: bool,
+    action_out: &mut Option<HistoryShellAction>,
+) {
+    let label = tr(lang, "均值辅助线", "Avg Line");
+    let tip = tr(
+        lang,
+        "开关居中滚动均值虚线（仅作底盘参考，不遮挡逐局真实折线）",
+        "Toggle centered rolling mean dashed line (subtle baseline reference)",
+    );
+    let ma_color = ma_guide_color(palette::accent());
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .size(type_scale::CAPTION)
+            .bold()
+            .color(if active {
+                palette::TEXT_PRIMARY
+            } else {
+                palette::TEXT_MUTED
+            }),
+    )
+    .fill(if active {
+        palette::tint(ma_color, 36)
+    } else {
+        palette::BG_CARD_ALT
+    })
+    .stroke(Stroke::new(
+        1.0,
+        if active {
+            palette::tint(ma_color, 165)
+        } else {
+            palette::BORDER
+        },
+    ))
+    .rounding(Rounding::same(8.0));
+    if ui.add(btn).on_hover_text(tip).clicked() {
+        *action_out = Some(HistoryShellAction::ToggleTrendMa);
+    }
+}
+
+/// 单条图例：用 `LayoutJob` 将彩色字形与灰色说明合为单个原子 `Label`，
+/// 配合 `.extend()` 禁止内部折行，整项参与父级 `horizontal_wrapped` 换行（不溢出右边界）。
 fn legend_item(ui: &mut egui::Ui, glyph: &str, color: Color32, text: &str) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        ui.label(RichText::new(glyph).size(type_scale::CAPTION).color(color));
-        ui.label(
-            RichText::new(text)
-                .size(type_scale::FOOTNOTE)
-                .color(palette::TEXT_MUTED),
-        );
-    });
+    let job = build_legend_job(glyph, color, text);
+    ui.add(egui::Label::new(job).extend());
+}
+
+/// 带悬停说明的单条图例。
+fn legend_item_with_tip(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    color: Color32,
+    text: &str,
+    tip: &str,
+) {
+    let job = build_legend_job(glyph, color, text);
+    ui.add(egui::Label::new(job).extend()).on_hover_text(tip);
+}
+
+fn build_legend_job(glyph: &str, color: Color32, text: &str) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        glyph,
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(type_scale::CAPTION),
+            color,
+            ..Default::default()
+        },
+    );
+    job.append(
+        text,
+        3.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(type_scale::FOOTNOTE),
+            color: palette::TEXT_MUTED,
+            ..Default::default()
+        },
+    );
+    job
 }
 
 /// 精修画布：网格 + 刻度 + PB 参考线 + 渐变面积 + 平滑折线 + 节点 + 悬停卡 + 点击选局。
@@ -461,14 +832,31 @@ fn render_canvas(
             FontId::proportional(12.0),
             palette::TEXT_MUTED,
         );
-        painter.text(
-            plot.center() + Vec2::new(0.0, 10.0),
-            Align2::CENTER_CENTER,
+        let empty_hint = if state.trend_date_range == HistoryTrendDateRange::Last30Days {
+            if series.is_empty() {
+                tr(
+                    lang,
+                    "近 30 天内暂无记录，可切换「全部」或放宽来源口径",
+                    "No runs in last 30 days; switch to All or widen source scope",
+                )
+            } else {
+                tr(
+                    lang,
+                    "近 30 天的记录缺少当前指标，可切换指标或放宽来源口径",
+                    "Last 30 days' runs lack this metric; switch metric or widen source scope",
+                )
+            }
+        } else {
             tr(
                 lang,
                 "可切换指标或放宽「趋势含官方历史」口径",
                 "Switch metric or widen the trend scope",
-            ),
+            )
+        };
+        painter.text(
+            plot.center() + Vec2::new(0.0, 10.0),
+            Align2::CENTER_CENTER,
+            empty_hint,
             FontId::proportional(10.0),
             palette::TEXT_MUTED,
         );
@@ -638,18 +1026,27 @@ fn render_canvas(
         );
     }
 
-    // ---- 节点坐标 --------------------------------------------------------
+    // ---- 节点坐标与密度分档 ----------------------------------------------
+    let tier = density_tier(plot.width(), n);
+    let pb_markers = compute_pb_markers(series, &samples, metric, state.trend_date_range, dual_pb);
     let mut pos_of: Vec<Option<Pos2>> = vec![None; n];
+    let mut val_of: Vec<Option<f32>> = vec![None; n];
     let mut nodes: Vec<Pos2> = Vec::with_capacity(samples.len());
     for (idx, val) in &samples {
         let p = Pos2::new(x_of(*idx), y_of(*val));
         pos_of[*idx] = Some(p);
+        val_of[*idx] = Some(*val);
         nodes.push(p);
     }
 
-    // ---- 渐变面积 + 平滑折线（按连续区段绘制，缺值处断线） ----------------
+    // ---- 第 2–3 层：柔和面积渐变 + 主折线（逐局真实走势） ----------------
+    let line_stroke = match tier {
+        TrendDensityTier::Dense => Stroke::new(1.45, palette::tint(palette::accent(), 230)),
+        TrendDensityTier::Medium | TrendDensityTier::Sparse => Stroke::new(2.0, palette::accent()),
+    };
     let indices: Vec<usize> = samples.iter().map(|(i, _)| *i).collect();
-    for (start, end) in contiguous_segments(&indices) {
+    let segments = contiguous_segments(&indices);
+    for &(start, end) in &segments {
         let seg: Vec<Pos2> = (start..=end).filter_map(|i| pos_of[i]).collect();
         if seg.len() < 2 {
             continue;
@@ -660,7 +1057,6 @@ fn render_canvas(
         let mut mesh = Mesh::default();
         let mut strip: Vec<(u32, u32)> = Vec::with_capacity(seg.len());
         for p in &seg {
-            // `Mesh::colored_vertex` 返回 `()`，索引需自行按当前顶点数计算
             let top = mesh.vertices.len() as u32;
             mesh.colored_vertex(*p, top_color);
             let bottom = mesh.vertices.len() as u32;
@@ -675,88 +1071,276 @@ fn render_canvas(
         }
         painter.add(egui::Shape::mesh(mesh));
 
-        let line = smooth_polyline(&seg, 6, plot.top(), plot.bottom());
-        painter.add(egui::Shape::line(line, Stroke::new(2.0, palette::accent())));
+        let line = match tier {
+            TrendDensityTier::Dense => seg,
+            TrendDensityTier::Medium => smooth_polyline(&seg, 2, plot.top(), plot.bottom()),
+            TrendDensityTier::Sparse => smooth_polyline(&seg, 6, plot.top(), plot.bottom()),
+        };
+        painter.add(egui::Shape::line(line, line_stroke));
     }
 
-    // ---- 悬停命中 --------------------------------------------------------
-    let pointer = resp.hover_pos().filter(|p| plot.expand(6.0).contains(*p));
-    let hovered = pointer.and_then(|p| nearest_node(p, &nodes, HIT_RADIUS));
-
-    // ---- 节点 ------------------------------------------------------------
-    for (i, (idx, _)) in samples.iter().enumerate() {
-        let row = series[*idx];
-        let pos = nodes[i];
-        let is_selected = state.selected_run_id.as_ref() == Some(&row.id);
-        let is_hovered = hovered == Some(i);
-        let radius = if is_selected {
-            5.2
-        } else if is_hovered {
-            4.8
-        } else {
-            3.6
-        };
-        paint_node(&painter, pos, radius, row.badge);
-        if is_hovered || is_selected {
-            painter.circle_stroke(pos, radius + 3.0, Stroke::new(1.4, palette::TEXT_PRIMARY));
+    // ---- 第 4 层：辅助层（居中滚动均值虚线，缺值处严格断线） --------------
+    if state.trend_show_ma {
+        let ma_stroke = Stroke::new(1.8, palette::tint(ma_guide_color(palette::accent()), 235));
+        for &(start, end) in &segments {
+            let seg_indices: Vec<usize> = (start..=end).filter(|&i| val_of[i].is_some()).collect();
+            if seg_indices.len() < 6 {
+                continue;
+            }
+            let seg_vals: Vec<f32> = seg_indices.iter().filter_map(|&i| val_of[i]).collect();
+            let half_win = match tier {
+                TrendDensityTier::Dense => (seg_vals.len() / 28).max(5),
+                TrendDensityTier::Medium | TrendDensityTier::Sparse => 3,
+            };
+            let ma_vals = rolling_mean(&seg_vals, half_win);
+            let ma_pts: Vec<Pos2> = seg_indices
+                .iter()
+                .zip(ma_vals.iter())
+                .map(|(&idx, &v)| Pos2::new(x_of(idx), y_of(v)))
+                .collect();
+            draw_dashed_polyline(&painter, &ma_pts, ma_stroke, 6.0, 4.0);
         }
     }
 
-    // ---- 悬停：竖参考线 + 信息卡（时间/来源/分数/命中率/TTK） -------------
+    // ---- 悬停命中（高密度下隐藏官方点仍可精确拾取） ----------------------
+    let pointer = resp.hover_pos().filter(|p| plot.expand(6.0).contains(*p));
+    let hovered = pointer.and_then(|p| {
+        nearest_node(p, &nodes, HIT_RADIUS).or_else(|| {
+            if tier == TrendDensityTier::Dense && plot.contains(p) {
+                nearest_node_by_x(p.x, &nodes, HIT_RADIUS)
+            } else {
+                None
+            }
+        })
+    });
+
+    // ---- 第 5 层：节点分层绘制（5a 官方 -> 5b 缺帧/回填 -> 5c 完整 -> 5d PB 金点） ----
+    let pb_only_nodes = is_dense_all_pb_only(state.trend_date_range, tier);
+
+    // 5a: 官方历史节点（Dense 态常态跳过，Medium 态轻量化，Sparse 态完整空心环）
+    if tier != TrendDensityTier::Dense {
+        for (i, (idx, _)) in samples.iter().enumerate() {
+            if pb_markers[i].is_all_time_pb {
+                continue;
+            }
+            let row = series[*idx];
+            if !matches!(
+                row.badge,
+                DisplaySourceBadge::OfficialPerf | DisplaySourceBadge::OfficialCsv
+            ) {
+                continue;
+            }
+            let pos = nodes[i];
+            match tier {
+                TrendDensityTier::Medium => {
+                    painter.circle_filled(pos, 1.7, palette::tint(palette::TEXT_SECONDARY, 130));
+                }
+                TrendDensityTier::Sparse => {
+                    painter.circle_filled(pos, 3.3, palette::BG_CANVAS);
+                    painter.circle_stroke(pos, 3.3, Stroke::new(1.5, palette::TEXT_SECONDARY));
+                }
+                TrendDensityTier::Dense => {}
+            }
+        }
+    }
+
+    if !pb_only_nodes {
+        // 5b: 缺帧 / 回填菱形
+        for (i, (idx, _)) in samples.iter().enumerate() {
+            if pb_markers[i].is_all_time_pb {
+                continue;
+            }
+            let row = series[*idx];
+            if !matches!(
+                row.badge,
+                DisplaySourceBadge::IncompleteTelemetry | DisplaySourceBadge::RawInputBackfill
+            ) {
+                continue;
+            }
+            let r = match tier {
+                TrendDensityTier::Dense => 2.8,
+                TrendDensityTier::Medium => 3.2,
+                TrendDensityTier::Sparse => 3.6,
+            };
+            paint_diamond(&painter, nodes[i], r, row.badge);
+        }
+
+        // 5c: 完整采集实心点置顶
+        for (i, (idx, _)) in samples.iter().enumerate() {
+            if pb_markers[i].is_all_time_pb {
+                continue;
+            }
+            let row = series[*idx];
+            if row.badge != DisplaySourceBadge::Complete {
+                continue;
+            }
+            let pos = nodes[i];
+            match tier {
+                TrendDensityTier::Dense => {
+                    painter.circle_filled(pos, 2.5, palette::accent());
+                    painter.circle_stroke(pos, 2.5, Stroke::new(0.9, palette::BG_CANVAS));
+                }
+                TrendDensityTier::Medium => {
+                    painter.circle_filled(pos, 3.0, palette::accent());
+                    painter.circle_stroke(pos, 3.0, Stroke::new(0.8, palette::BG_CANVAS));
+                }
+                TrendDensityTier::Sparse => {
+                    painter.circle_filled(pos, 3.5, palette::accent());
+                }
+            }
+        }
+    }
+
+    if tier == TrendDensityTier::Dense {
+        // P2-01 / P2-06：Dense 模式下被缺值隔开的孤立单点无折线相连，
+        // 若其常态节点被隐藏（All+Dense 下所有非 PB 点；30天+Dense 下官方点），补绘轻量小点以免隐身。
+        let mut idx_to_sample = vec![None; n];
+        for (si, &(idx, _)) in samples.iter().enumerate() {
+            idx_to_sample[idx] = Some(si);
+        }
+        for &(start, end) in &segments {
+            if start != end {
+                continue;
+            }
+            let Some(si) = idx_to_sample[start] else {
+                continue;
+            };
+            if pb_markers[si].is_all_time_pb || pb_markers[si].is_running_pb {
+                continue;
+            }
+            let is_official = matches!(
+                series[start].badge,
+                DisplaySourceBadge::OfficialPerf | DisplaySourceBadge::OfficialCsv
+            );
+            if pb_only_nodes {
+                painter.circle_filled(nodes[si], 2.2, palette::tint(palette::accent(), 185));
+            } else if is_official {
+                painter.circle_filled(
+                    nodes[si],
+                    2.2,
+                    palette::tint(palette::TEXT_SECONDARY, 165),
+                );
+            }
+        }
+    }
+
+    // 5d: PB 金点置顶（历次破纪录小金点 + 全历史 PB 光晕金点）
+    for (i, _) in samples.iter().enumerate() {
+        let m = pb_markers[i];
+        let pos = nodes[i];
+        if m.is_running_pb && !m.is_all_time_pb {
+            painter.circle_filled(pos, 3.0, palette::GOLD);
+            painter.circle_stroke(pos, 3.0, Stroke::new(1.0, palette::BG_CANVAS));
+        }
+    }
+    for (i, _) in samples.iter().enumerate() {
+        if pb_markers[i].is_all_time_pb {
+            let pos = nodes[i];
+            painter.circle_filled(pos, 7.5, palette::tint(palette::GOLD, 56));
+            painter.circle_filled(pos, 4.2, palette::GOLD);
+            painter.circle_stroke(pos, 4.2, Stroke::new(1.3, palette::BG_CANVAS));
+        }
+    }
+
+    // ---- 第 6 层：选中态与悬停聚焦高亮 + 信息卡 ---------------------------
+    for (i, (idx, _)) in samples.iter().enumerate() {
+        let row = series[*idx];
+        let is_selected = state.selected_run_id.as_ref() == Some(&row.id);
+        if is_selected && hovered != Some(i) {
+            paint_focus_node(&painter, nodes[i], 4.6, row.badge, pb_markers[i].is_all_time_pb);
+            painter.circle_stroke(nodes[i], 7.6, Stroke::new(1.4, palette::TEXT_PRIMARY));
+        }
+    }
+
     if let Some(i) = hovered {
         let pos = nodes[i];
         let row = series[samples[i].0];
         let val = samples[i].1;
+        let pb = pb_markers[i];
         draw_dashed_line(
             &painter,
             Pos2::new(pos.x, plot.top()),
             Pos2::new(pos.x, plot.bottom()),
-            Stroke::new(1.0, palette::tint(palette::accent(), 90)),
+            Stroke::new(1.0, palette::tint(palette::accent(), 115)),
             3.0,
             3.0,
         );
-        paint_hover_card(&painter, rect, pos, row, metric, val, lang);
+        paint_focus_node(&painter, pos, 4.6, row.badge, pb.is_all_time_pb);
+        painter.circle_stroke(
+            pos,
+            7.8,
+            Stroke::new(1.4, palette::tint(palette::TEXT_PRIMARY, 218)),
+        );
+        paint_hover_card(&painter, rect, pos, row, metric, val, pb, lang);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    if let Some(action) = resolve_click_action(resp.clicked(), hovered, series) {
+    let hovered_series_idx = hovered.and_then(|i| samples.get(i).map(|(idx, _)| *idx));
+    if let Some(action) = resolve_click_action(resp.clicked(), hovered_series_idx, series) {
         *action_out = Some(action);
     }
 }
 
-/// 按来源语义绘制节点：`●` 完整采集、`○` 官方、`◆` 缺帧 / 仅回填（诚实区分）。
-fn paint_node(painter: &egui::Painter, pos: Pos2, radius: f32, badge: DisplaySourceBadge) {
+/// 绘制缺帧 / 仅回填菱形节点。
+fn paint_diamond(
+    painter: &egui::Painter,
+    pos: Pos2,
+    radius: f32,
+    badge: DisplaySourceBadge,
+) {
+    let color = if badge == DisplaySourceBadge::IncompleteTelemetry {
+        palette::AMBER
+    } else {
+        palette::VIOLET
+    };
+    let r = radius + 0.6;
+    let diamond = [
+        Pos2::new(pos.x, pos.y - r),
+        Pos2::new(pos.x + r, pos.y),
+        Pos2::new(pos.x, pos.y + r),
+        Pos2::new(pos.x - r, pos.y),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        diamond.to_vec(),
+        palette::BG_CANVAS,
+        Stroke::new(1.4, color),
+    ));
+}
+
+/// 悬停或选中时强制绘制完整节点形态（高密度下常态隐藏的官方空心环在此即时显现）。
+fn paint_focus_node(
+    painter: &egui::Painter,
+    pos: Pos2,
+    radius: f32,
+    badge: DisplaySourceBadge,
+    is_all_time_pb: bool,
+) {
+    if is_all_time_pb {
+        painter.circle_filled(pos, radius + 3.4, palette::tint(palette::GOLD, 72));
+    }
     match badge {
         DisplaySourceBadge::Complete => {
             painter.circle_filled(pos, radius, palette::accent());
+            if is_all_time_pb {
+                painter.circle_stroke(pos, radius, Stroke::new(1.5, palette::GOLD));
+            }
         }
         DisplaySourceBadge::OfficialPerf | DisplaySourceBadge::OfficialCsv => {
             painter.circle_filled(pos, radius, palette::BG_CANVAS);
-            painter.circle_stroke(pos, radius, Stroke::new(1.6, palette::TEXT_SECONDARY));
+            let ring_color = if is_all_time_pb {
+                palette::GOLD
+            } else {
+                palette::TEXT_PRIMARY
+            };
+            painter.circle_stroke(pos, radius, Stroke::new(1.8, ring_color));
         }
         DisplaySourceBadge::IncompleteTelemetry | DisplaySourceBadge::RawInputBackfill => {
-            let color = if badge == DisplaySourceBadge::IncompleteTelemetry {
-                palette::AMBER
-            } else {
-                palette::VIOLET
-            };
-            let r = radius + 0.6;
-            let diamond = [
-                Pos2::new(pos.x, pos.y - r),
-                Pos2::new(pos.x + r, pos.y),
-                Pos2::new(pos.x, pos.y + r),
-                Pos2::new(pos.x - r, pos.y),
-            ];
-            painter.add(egui::Shape::convex_polygon(
-                diamond.to_vec(),
-                palette::BG_CANVAS,
-                Stroke::new(1.4, color),
-            ));
+            paint_diamond(painter, pos, radius, badge);
         }
     }
 }
 
-/// 悬停信息卡：固定画布内浮动，包含时间、来源、分数、命中率、TTK 与当前指标值。
+/// 悬停信息卡：固定画布内浮动，包含时间、来源、PB 标记、分数、命中率、TTK 与当前指标值。
 fn paint_hover_card(
     painter: &egui::Painter,
     bounds: Rect,
@@ -764,12 +1348,25 @@ fn paint_hover_card(
     row: &HistoryRunRow,
     metric: HistoryTrendMetric,
     value: f32,
+    pb: PbMarkerFlags,
     lang: UiLang,
 ) {
     let title_font = semibold_font(painter.ctx(), 10.5);
     let body_font = FontId::proportional(10.5);
 
-    let line1 = format!("{}  ·  {}", row.date_label, source_title(row.badge, lang));
+    let pb_suffix = if pb.is_all_time_pb {
+        tr(lang, "  ·  全历史 PB", "  ·  All-Time PB")
+    } else if pb.is_running_pb {
+        tr(lang, "  ·  当时新高", "  ·  New PB")
+    } else {
+        ""
+    };
+    let line1 = format!(
+        "{}  ·  {}{}",
+        row.date_label,
+        source_title(row.badge, lang),
+        pb_suffix
+    );
     let acc = row
         .accuracy_pct
         .map(|v| format!("{:.1}%", v))
@@ -793,7 +1390,12 @@ fn paint_hover_card(
         format_metric_value(metric, value)
     );
 
-    let g1 = painter.layout_no_wrap(line1, title_font, palette::TEXT_PRIMARY);
+    let title_color = if pb.is_all_time_pb {
+        palette::GOLD
+    } else {
+        palette::TEXT_PRIMARY
+    };
+    let g1 = painter.layout_no_wrap(line1, title_font, title_color);
     let g2 = painter.layout_no_wrap(line2, body_font.clone(), palette::TEXT_SECONDARY);
     let g3 = painter.layout_no_wrap(line3, body_font.clone(), palette::TEXT_SECONDARY);
     let g4 = painter.layout_no_wrap(line4, body_font, palette::accent());
@@ -825,12 +1427,13 @@ fn paint_hover_card(
     );
 
     let card = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(box_w, box_h));
+    let border_color = if pb.is_all_time_pb {
+        palette::tint(palette::GOLD, 165)
+    } else {
+        palette::tint(palette::accent(), 120)
+    };
     painter.rect_filled(card, Rounding::same(8.0), palette::BG_CARD_ALT);
-    painter.rect_stroke(
-        card,
-        Rounding::same(8.0),
-        Stroke::new(1.0, palette::tint(palette::accent(), 120)),
-    );
+    painter.rect_stroke(card, Rounding::same(8.0), Stroke::new(1.0, border_color));
     // 节点到信息卡的短引导线
     let anchor_x = if x0 > node.x {
         card.left()
@@ -870,43 +1473,71 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn headless_trend_header_toggle_never_overlaps_on_narrow_width() {
+    fn headless_trend_header_never_overlaps_or_splits_legends_on_narrow_width() {
         let rows = mixed_rows();
         let dual_pb = compute_dual_pb(&rows, scen());
-        // 混合来源的 TTK 同时显示均值与缺值说明，挤压按钮所在行的剩余空间。
+        // 混合来源的 TTK 同时显示均值与缺值说明，挤压头部剩余空间。
         let state = HistoryShellState {
             trend_metric: HistoryTrendMetric::Ttk,
             ..Default::default()
         };
-        for scale in [1.0, 1.50] {
+        for scale in [1.0, 1.35, 1.50] {
             for lang in [UiLang::Zh, UiLang::En] {
                 let texts = super::super::tests::visible_texts(350.0, scale, |ui| {
                     render_trend_strip(ui, lang, &rows, scen(), &dual_pb, &state, &mut None);
                 });
-                let label = tr(lang, "展开下半屏", "Expand Detail");
-                let toggle = texts
-                    .iter()
-                    .find(|(s, _, _)| s == label)
-                    .unwrap_or_else(|| panic!("缺少展开按钮：{texts:?}"))
-                    .1;
+                for removed in [
+                    tr(lang, "展开下半屏", "Expand Detail"),
+                    tr(lang, "恢复双图视图", "Restore Split"),
+                ] {
+                    assert!(
+                        texts.iter().all(|(s, _, _)| s != removed),
+                        "已删除的按钮 {removed} 不应再出现：{texts:?}"
+                    );
+                }
                 for expected in [
+                    tr(lang, "30天", "30D"),
+                    tr(lang, "全部", "All"),
+                    tr(lang, "均值辅助线", "Avg Line"),
                     tr(lang, "完整采集", "Complete"),
                     tr(lang, "官方历史", "Official"),
+                    tr(lang, "滚动均值", "Avg Line"),
                     tr(lang, "均值", "Avg"),
                 ] {
                     assert!(
-                        texts.iter().any(|(s, _, _)| s.starts_with(expected)),
-                        "缺少 {expected}：{texts:?}"
+                        texts.iter().any(|(s, _, _)| s.contains(expected)),
+                        "缺少 {expected}（scale={scale}, lang={lang:?}）：{texts:?}"
                     );
                 }
-                for (text, rect, _) in &texts {
-                    if text != label {
-                        assert!(
-                            !toggle.intersects(*rect),
-                            "{lang:?}：{text} {rect:?} 与 {toggle:?} 重叠"
-                        );
-                    }
+                // P2-03：图例项内部严禁拆行
+                for legend_key in [
+                    tr(lang, "完整采集", "Complete"),
+                    tr(lang, "官方历史", "Official"),
+                    tr(lang, "滚动均值", "Avg Line"),
+                ] {
+                    let (_, _, rows_cnt) = texts
+                        .iter()
+                        .rfind(|(s, _, _)| s.contains(legend_key))
+                        .unwrap();
+                    assert_eq!(*rows_cnt, 1, "图例 {legend_key} 不应内部折行");
                 }
+                let r_30d = texts
+                    .iter()
+                    .find(|(s, _, _)| s == tr(lang, "30天", "30D"))
+                    .unwrap()
+                    .1;
+                let r_all = texts
+                    .iter()
+                    .find(|(s, _, _)| s == tr(lang, "全部", "All"))
+                    .unwrap()
+                    .1;
+                let r_ma = texts
+                    .iter()
+                    .find(|(s, _, _)| s == tr(lang, "均值辅助线", "Avg Line"))
+                    .unwrap()
+                    .1;
+                assert!(!r_30d.intersects(r_all), "{lang:?}：30天与全部按钮重叠");
+                assert!(!r_all.intersects(r_ma), "{lang:?}：全部与均值辅助线按钮重叠");
             }
         }
     }
@@ -1002,18 +1633,20 @@ mod tests {
     #[test]
     fn trend_series_filters_scope_and_scenario_in_chronological_order() {
         let rows = mixed_rows();
-        let all = trend_series(&rows, scen(), true);
+        let today = parse_ymd_days("2026-12-10").unwrap();
+        let all = trend_series(&rows, scen(), true, HistoryTrendDateRange::All, today);
         assert_eq!(all.len(), 5, "同项目 5 局（排除其它项目）");
         let epochs: Vec<u64> = all.iter().map(|r| r.epoch_ms).collect();
         assert_eq!(epochs, vec![1500, 1900, 2200, 2600, 3000], "必须按时间升序");
 
-        let complete_only = trend_series(&rows, scen(), false);
+        let complete_only =
+            trend_series(&rows, scen(), false, HistoryTrendDateRange::All, today);
         assert_eq!(complete_only.len(), 2, "仅完整口径只留 2 局");
         assert!(complete_only.iter().all(|r| r.badge.is_complete()));
     }
 
     #[test]
-    fn trend_series_truncates_to_last_sixty_points() {
+    fn trend_series_all_preserves_more_than_sixty_points() {
         let rows: Vec<HistoryRunRow> = (0..70)
             .map(|i| {
                 mk_row(
@@ -1025,14 +1658,86 @@ mod tests {
                 )
             })
             .collect();
-        let series = trend_series(&rows, scen(), true);
-        assert_eq!(series.len(), MAX_TREND_POINTS);
-        assert_eq!(
-            series.first().unwrap().epoch_ms,
-            1000 + 10,
-            "保留最近 60 局"
-        );
+        let today = parse_ymd_days("2026-12-10").unwrap();
+        let series = trend_series(&rows, scen(), true, HistoryTrendDateRange::All, today);
+        assert_eq!(series.len(), 70, "全部日期应保留所有 70 局，不再 60 局硬截断");
+        assert_eq!(series.first().unwrap().epoch_ms, 1000);
         assert_eq!(series.last().unwrap().epoch_ms, 1069);
+    }
+
+    #[test]
+    fn trend_series_last_30_days_respects_inclusive_local_day_window() {
+        let today = parse_ymd_days("2026-12-14").unwrap();
+        let day_key = |offset: i64| crate::gui::pages::format_day_key(today + offset);
+
+        let mut rows = vec![
+            mk_row(
+                RunId::Telemetry(PathBuf::from("today.json")),
+                scen(),
+                5000,
+                130.0,
+                DisplaySourceBadge::Complete,
+            ),
+            mk_row(
+                RunId::Official("day29.perf".into()),
+                scen(),
+                4000,
+                125.0,
+                DisplaySourceBadge::OfficialPerf,
+            ),
+            mk_row(
+                RunId::Telemetry(PathBuf::from("day30_out.json")),
+                scen(),
+                3000,
+                120.0,
+                DisplaySourceBadge::Complete,
+            ),
+            mk_row(
+                RunId::Telemetry(PathBuf::from("future.json")),
+                scen(),
+                6000,
+                135.0,
+                DisplaySourceBadge::Complete,
+            ),
+            mk_row(
+                RunId::Telemetry(PathBuf::from("empty_day.json")),
+                scen(),
+                2000,
+                110.0,
+                DisplaySourceBadge::Complete,
+            ),
+            mk_row(
+                RunId::Telemetry(PathBuf::from("other_scen.json")),
+                "Pasu Voltaic",
+                5500,
+                999.0,
+                DisplaySourceBadge::Complete,
+            ),
+        ];
+        rows[0].date_day = day_key(0); // 今日（第 1 天）
+        rows[1].date_day = day_key(-29); // 第 30 天边界（含）
+        rows[2].date_day = day_key(-30); // 第 31 天（剔除）
+        rows[3].date_day = day_key(1); // 未来日（剔除）
+        rows[4].date_day.clear(); // 缺日期（剔除）
+        rows[5].date_day = day_key(0);
+
+        let last30_all =
+            trend_series(&rows, scen(), true, HistoryTrendDateRange::Last30Days, today);
+        let epochs: Vec<u64> = last30_all.iter().map(|r| r.epoch_ms).collect();
+        assert_eq!(epochs, vec![4000, 5000], "30天应包含 [today-29, today]");
+
+        let last30_complete = trend_series(
+            &rows,
+            scen(),
+            false,
+            HistoryTrendDateRange::Last30Days,
+            today,
+        );
+        assert_eq!(last30_complete.len(), 1);
+        assert_eq!(last30_complete[0].epoch_ms, 5000);
+
+        let all_dates = trend_series(&rows, scen(), true, HistoryTrendDateRange::All, today);
+        assert_eq!(all_dates.len(), 5, "All 口径保留全部同项目对局");
     }
 
     #[test]
@@ -1182,7 +1887,8 @@ mod tests {
     #[test]
     fn resolve_click_action_only_when_node_hovered() {
         let rows = mixed_rows();
-        let series = trend_series(&rows, scen(), true);
+        let today = parse_ymd_days("2026-12-10").unwrap();
+        let series = trend_series(&rows, scen(), true, HistoryTrendDateRange::All, today);
 
         assert_eq!(resolve_click_action(false, Some(0), &series), None);
         assert_eq!(resolve_click_action(true, None, &series), None);
@@ -1244,31 +1950,6 @@ mod tests {
     }
 
     #[test]
-    fn headless_trend_strip_collapses_when_bottom_expanded() {
-        let ctx = egui::Context::default();
-        configure_visuals_and_fonts(&ctx);
-        let rows = mixed_rows();
-        let dual_pb = compute_dual_pb(&rows, scen());
-        let state = HistoryShellState {
-            bottom_expanded: true,
-            ..Default::default()
-        };
-        let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
-            ..Default::default()
-        };
-        let output = ctx.run(raw, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let mut action = None;
-                render_trend_strip(ui, UiLang::Zh, &rows, scen(), &dual_pb, &state, &mut action);
-                assert!(action.is_none());
-            });
-        });
-        // 折叠态只保留标题行（无画布），但卡片本身仍必须有几何
-        assert!(!output.shapes.is_empty());
-    }
-
-    #[test]
     fn headless_trend_strip_shows_empty_state_without_plottable_points() {
         let ctx = egui::Context::default();
         configure_visuals_and_fonts(&ctx);
@@ -1310,5 +1991,701 @@ mod tests {
         assert!(smooth.len() > anchors.len());
         assert!(smooth.iter().all(|p| p.y >= 12.0 && p.y <= 58.0));
         assert_eq!(smooth_polyline(&anchors[..2], 4, 0.0, 100.0).len(), 2);
+    }
+
+    #[test]
+    fn headless_date_range_switcher_emits_expected_actions() {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        let rows = mixed_rows();
+        let dual_pb = compute_dual_pb(&rows, scen());
+
+        let click_label = |selected: HistoryTrendDateRange, target_label: &str| {
+            let state = HistoryShellState {
+                trend_date_range: selected,
+                ..Default::default()
+            };
+            let base = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(base(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut action = None;
+                    render_trend_strip(ui, UiLang::Zh, &rows, scen(), &dual_pb, &state, &mut action);
+                });
+            });
+            let mut target_pos = None;
+            for clipped in &out.shapes {
+                if let egui::Shape::Text(t) = &clipped.shape {
+                    if t.galley.text() == target_label {
+                        target_pos = Some(t.galley.rect.translate(t.pos.to_vec2()).center());
+                        break;
+                    }
+                }
+            }
+            let pos = target_pos.unwrap_or_else(|| panic!("未找到按钮文案 {target_label}"));
+
+            let mut press = base();
+            press.events.push(egui::Event::PointerMoved(pos));
+            press.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            });
+            let _ = ctx.run(press, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut action = None;
+                    render_trend_strip(ui, UiLang::Zh, &rows, scen(), &dual_pb, &state, &mut action);
+                });
+            });
+
+            let mut release = base();
+            release.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            });
+            let mut emitted = None;
+            let _ = ctx.run(release, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_trend_strip(ui, UiLang::Zh, &rows, scen(), &dual_pb, &state, &mut emitted);
+                });
+            });
+            emitted
+        };
+
+        assert_eq!(
+            click_label(HistoryTrendDateRange::All, "30天"),
+            Some(HistoryShellAction::SetTrendDateRange(
+                HistoryTrendDateRange::Last30Days
+            ))
+        );
+        assert_eq!(
+            click_label(HistoryTrendDateRange::Last30Days, "全部"),
+            Some(HistoryShellAction::SetTrendDateRange(
+                HistoryTrendDateRange::All
+            ))
+        );
+        assert_eq!(
+            click_label(HistoryTrendDateRange::All, "均值辅助线"),
+            Some(HistoryShellAction::ToggleTrendMa)
+        );
+    }
+
+    #[test]
+    fn density_tier_classifies_sparse_medium_dense_by_pixel_spacing() {
+        assert_eq!(density_tier(600.0, 0), TrendDensityTier::Sparse);
+        assert_eq!(density_tier(600.0, 1), TrendDensityTier::Sparse);
+        assert_eq!(density_tier(-10.0, 50), TrendDensityTier::Sparse);
+        assert_eq!(density_tier(f32::NAN, 50), TrendDensityTier::Sparse);
+
+        // 600 / 29 ≈ 20.69 >= 10 -> Sparse
+        assert_eq!(density_tier(600.0, 30), TrendDensityTier::Sparse);
+        // 600 / 99 ≈ 6.06 in [4, 10) -> Medium
+        assert_eq!(density_tier(600.0, 100), TrendDensityTier::Medium);
+        // 600 / 259 ≈ 2.32 < 4 -> Dense
+        assert_eq!(density_tier(600.0, 260), TrendDensityTier::Dense);
+    }
+
+    #[test]
+    fn rolling_mean_preserves_length_and_smooths_edge_windows() {
+        assert!(rolling_mean(&[], 3).is_empty());
+        assert_eq!(rolling_mean(&[42.0], 3), vec![42.0]);
+
+        let out = rolling_mean(&[10.0, 20.0, 30.0, 40.0], 1);
+        assert_eq!(out.len(), 4);
+        assert!((out[0] - 15.0).abs() < 1e-4); // [10, 20]
+        assert!((out[1] - 20.0).abs() < 1e-4); // [10, 20, 30]
+        assert!((out[2] - 30.0).abs() < 1e-4); // [20, 30, 40]
+        assert!((out[3] - 35.0).abs() < 1e-4); // [30, 40]
+    }
+
+    #[test]
+    fn pb_markers_skip_warmup_and_pin_all_time_pb() {
+        // 30 局：前 15 局有递增高分（热身期不标），第 20 局突破 130，第 25 局全历史最高 140
+        let rows: Vec<HistoryRunRow> = (0..30)
+            .map(|i| {
+                let score = if i < 15 {
+                    100.0 + i as f32
+                } else if i == 20 {
+                    130.0
+                } else if i == 25 {
+                    140.0
+                } else {
+                    110.0
+                };
+                mk_row(
+                    RunId::Official(format!("r_{i}")),
+                    scen(),
+                    1000 + i as u64,
+                    score,
+                    DisplaySourceBadge::OfficialPerf,
+                )
+            })
+            .collect();
+        let today = parse_ymd_days("2026-12-10").unwrap();
+        let series = trend_series(&rows, scen(), true, HistoryTrendDateRange::All, today);
+        let samples: Vec<(usize, f32)> = series
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| metric_value(r, HistoryTrendMetric::Score).map(|v| (i, v)))
+            .collect();
+        let dual_pb = compute_dual_pb(&rows, scen());
+
+        let markers = compute_pb_markers(
+            &series,
+            &samples,
+            HistoryTrendMetric::Score,
+            HistoryTrendDateRange::All,
+            &dual_pb,
+        );
+        assert_eq!(markers.len(), 30);
+        // 前 15 局热身期不得标 is_running_pb
+        assert!(markers[..15].iter().all(|m| !m.is_running_pb));
+        assert!(markers[20].is_running_pb);
+        assert!(markers[25].is_running_pb);
+        assert!(markers[25].is_all_time_pb);
+        assert_eq!(markers.iter().filter(|m| m.is_all_time_pb).count(), 1);
+
+        // 非分数轴（Accuracy / Ttk）严禁标出任何 PB 金点
+        let acc_markers = compute_pb_markers(
+            &series,
+            &samples,
+            HistoryTrendMetric::Accuracy,
+            HistoryTrendDateRange::All,
+            &dual_pb,
+        );
+        assert!(acc_markers
+            .iter()
+            .all(|m| !m.is_all_time_pb && !m.is_running_pb));
+
+        // 30 天视图中若全历史 PB（140.0）不在窗口内，即使窗口内次高分接近（139.97，差 0.03 <= 0.05），
+        // 也严禁误标为全历史 PB（P1-01）
+        let mut rows_near = rows.clone();
+        rows_near[19].score = 139.97;
+        let series_near = trend_series(&rows_near, scen(), true, HistoryTrendDateRange::All, today);
+        let dual_near = compute_dual_pb(&rows_near, scen());
+        let recent_only = &series_near[..20];
+        let recent_samples: Vec<(usize, f32)> = recent_only
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| metric_value(r, HistoryTrendMetric::Score).map(|v| (i, v)))
+            .collect();
+        let recent_markers = compute_pb_markers(
+            recent_only,
+            &recent_samples,
+            HistoryTrendMetric::Score,
+            HistoryTrendDateRange::Last30Days,
+            &dual_near,
+        );
+        assert!(recent_markers
+            .iter()
+            .all(|m| !m.is_all_time_pb && !m.is_running_pb));
+
+        // 来源过滤掉官方 PB 后，完整采集次高分即使在 0.02 内也不得误标全历史 PB
+        let mut rows_src = rows.clone();
+        rows_src[24] = mk_row(
+            RunId::Telemetry(PathBuf::from("comp_near.json")),
+            scen(),
+            1024,
+            139.98,
+            DisplaySourceBadge::Complete,
+        );
+        let dual_src = compute_dual_pb(&rows_src, scen());
+        let complete_series =
+            trend_series(&rows_src, scen(), false, HistoryTrendDateRange::All, today);
+        let complete_samples: Vec<(usize, f32)> = complete_series
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| metric_value(r, HistoryTrendMetric::Score).map(|v| (i, v)))
+            .collect();
+        let complete_markers = compute_pb_markers(
+            &complete_series,
+            &complete_samples,
+            HistoryTrendMetric::Score,
+            HistoryTrendDateRange::All,
+            &dual_src,
+        );
+        assert!(complete_markers.iter().all(|m| !m.is_all_time_pb));
+
+        // 全合成数据（dual_pb.all_history_pb == None）：零全历史 PB 且零历次破纪录
+        let mut synth_rows = rows.clone();
+        for r in &mut synth_rows {
+            r.is_synthetic = true;
+        }
+        let synth_dual = compute_dual_pb(&synth_rows, scen());
+        assert!(synth_dual.all_history_pb.is_none());
+        let synth_series: Vec<&HistoryRunRow> = synth_rows.iter().collect();
+        let synth_samples: Vec<(usize, f32)> = synth_series
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| metric_value(r, HistoryTrendMetric::Score).map(|v| (i, v)))
+            .collect();
+        let synth_markers = compute_pb_markers(
+            &synth_series,
+            &synth_samples,
+            HistoryTrendMetric::Score,
+            HistoryTrendDateRange::All,
+            &synth_dual,
+        );
+        assert!(synth_markers
+            .iter()
+            .all(|m| !m.is_all_time_pb && !m.is_running_pb));
+
+        // 小幅真实破纪录（130.00 -> 130.02，> 1e-4）应被标记
+        let mut small_inc = rows.clone();
+        small_inc[21].score = 130.02;
+        let small_series =
+            trend_series(&small_inc, scen(), true, HistoryTrendDateRange::All, today);
+        let small_samples: Vec<(usize, f32)> = small_series
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| metric_value(r, HistoryTrendMetric::Score).map(|v| (i, v)))
+            .collect();
+        let small_markers = compute_pb_markers(
+            &small_series,
+            &small_samples,
+            HistoryTrendMetric::Score,
+            HistoryTrendDateRange::All,
+            &compute_dual_pb(&small_inc, scen()),
+        );
+        assert!(small_markers[21].is_running_pb);
+    }
+
+    #[test]
+    fn hover_hits_hidden_official_node_in_dense_mode() {
+        let rows: Vec<HistoryRunRow> = (0..260)
+            .map(|i| {
+                mk_row(
+                    RunId::Official(format!("off_{i}")),
+                    scen(),
+                    1000 + i as u64,
+                    90.0 + (i % 17) as f32,
+                    DisplaySourceBadge::OfficialPerf,
+                )
+            })
+            .collect();
+        let today = parse_ymd_days("2026-12-10").unwrap();
+        let series = trend_series(&rows, scen(), true, HistoryTrendDateRange::All, today);
+        let plot_w = 600.0_f32;
+        assert_eq!(density_tier(plot_w, series.len()), TrendDensityTier::Dense);
+
+        let nodes: Vec<Pos2> = (0..series.len())
+            .map(|i| Pos2::new((i as f32 / (series.len() - 1) as f32) * plot_w, 80.0))
+            .collect();
+        let target_idx = 123usize;
+        let pointer = Pos2::new(nodes[target_idx].x + 0.4, 140.0);
+        // 2D 距离超出 12pt，但横向距离 < 12pt，Dense 兜底仍能精确拾取并触发选局
+        assert_eq!(nearest_node(pointer, &nodes, HIT_RADIUS), None);
+        let hit = nearest_node_by_x(pointer.x, &nodes, HIT_RADIUS);
+        assert_eq!(hit, Some(target_idx));
+        assert_eq!(
+            resolve_click_action(true, hit, &series),
+            Some(HistoryShellAction::SelectRun(series[target_idx].id.clone()))
+        );
+    }
+
+    #[test]
+    fn headless_trend_strip_renders_last_30_days_empty_and_dense_all_series() {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+
+        // 仅有 40 天前的记录，在 30 天口径下应正常渲染空态提示
+        let mut old_row = mk_row(
+            RunId::Telemetry(PathBuf::from("old.json")),
+            scen(),
+            1000,
+            110.0,
+            DisplaySourceBadge::Complete,
+        );
+        old_row.date_day = crate::gui::pages::format_day_key(today_days_local() - 40);
+        let old_rows = vec![old_row];
+        let old_pb = compute_dual_pb(&old_rows, scen());
+        let state_30d = HistoryShellState {
+            trend_date_range: HistoryTrendDateRange::Last30Days,
+            ..Default::default()
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0))),
+            ..Default::default()
+        };
+        let out_empty = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut action = None;
+                render_trend_strip(
+                    ui,
+                    UiLang::Zh,
+                    &old_rows,
+                    scen(),
+                    &old_pb,
+                    &state_30d,
+                    &mut action,
+                );
+            });
+        });
+        assert!(!out_empty.shapes.is_empty());
+
+        // 180 局密集 All 序列，无截断也可正常渲染
+        let dense_rows: Vec<HistoryRunRow> = (0..180)
+            .map(|i| {
+                mk_row(
+                    RunId::Telemetry(PathBuf::from(format!("d{}.json", i))),
+                    scen(),
+                    1000 + i as u64,
+                    80.0 + (i as f32 * 0.2),
+                    DisplaySourceBadge::Complete,
+                )
+            })
+            .collect();
+        let dense_pb = compute_dual_pb(&dense_rows, scen());
+        let state_all = HistoryShellState::default();
+        let out_dense = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut action = None;
+                render_trend_strip(
+                    ui,
+                    UiLang::Zh,
+                    &dense_rows,
+                    scen(),
+                    &dense_pb,
+                    &state_all,
+                    &mut action,
+                );
+            });
+        });
+        assert!(!out_dense.shapes.is_empty());
+    }
+
+    #[test]
+    fn dense_all_pb_only_predicate_matches_only_all_and_dense() {
+        assert!(is_dense_all_pb_only(
+            HistoryTrendDateRange::All,
+            TrendDensityTier::Dense
+        ));
+        assert!(!is_dense_all_pb_only(
+            HistoryTrendDateRange::All,
+            TrendDensityTier::Medium
+        ));
+        assert!(!is_dense_all_pb_only(
+            HistoryTrendDateRange::All,
+            TrendDensityTier::Sparse
+        ));
+        for tier in [
+            TrendDensityTier::Sparse,
+            TrendDensityTier::Medium,
+            TrendDensityTier::Dense,
+        ] {
+            assert!(!is_dense_all_pb_only(
+                HistoryTrendDateRange::Last30Days,
+                tier
+            ));
+        }
+    }
+
+    #[test]
+    fn headless_dense_all_hides_non_pb_nodes_and_keeps_pb_markers() {
+        fn count_shapes(
+            shape: &egui::Shape,
+            accent_circles: &mut usize,
+            gold_circles: &mut usize,
+            diamonds: &mut usize,
+        ) {
+            match shape {
+                egui::Shape::Vec(items) => items
+                    .iter()
+                    .for_each(|s| count_shapes(s, accent_circles, gold_circles, diamonds)),
+                egui::Shape::Circle(c) => {
+                    if c.fill == palette::accent() {
+                        *accent_circles += 1;
+                    } else if c.fill == palette::GOLD {
+                        *gold_circles += 1;
+                    }
+                }
+                egui::Shape::Path(p)
+                    if p.closed
+                        && (p.stroke.color == eframe::epaint::ColorMode::Solid(palette::AMBER)
+                            || p.stroke.color
+                                == eframe::epaint::ColorMode::Solid(palette::VIOLET)) =>
+                {
+                    *diamonds += 1;
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        let today = today_days_local();
+        let day_today = crate::gui::pages::format_day_key(today);
+        // 260 局全部落在今日，包含完整采集、官方、缺帧与仅回填，确保 660pt 宽下为 Dense
+        let rows: Vec<HistoryRunRow> = (0..260)
+            .map(|i| {
+                let badge = match i % 4 {
+                    0 => DisplaySourceBadge::Complete,
+                    1 => DisplaySourceBadge::OfficialPerf,
+                    2 => DisplaySourceBadge::IncompleteTelemetry,
+                    _ => DisplaySourceBadge::RawInputBackfill,
+                };
+                let mut r = mk_row(
+                    RunId::Telemetry(PathBuf::from(format!("mix_{i}.json"))),
+                    scen(),
+                    1000 + i as u64,
+                    80.0 + if i == 200 { 60.0 } else { (i % 20) as f32 },
+                    badge,
+                );
+                r.date_day = day_today.clone();
+                r
+            })
+            .collect();
+        let dual_pb = compute_dual_pb(&rows, scen());
+
+        let run_and_count = |state: &HistoryShellState| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(660.0, 400.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut action = None;
+                    render_trend_strip(ui, UiLang::Zh, &rows, scen(), &dual_pb, state, &mut action);
+                });
+            });
+            let (mut accent_c, mut gold_c, mut diamonds) = (0, 0, 0);
+            for cs in &out.shapes {
+                count_shapes(&cs.shape, &mut accent_c, &mut gold_c, &mut diamonds);
+            }
+            (accent_c, gold_c, diamonds)
+        };
+
+        // 1) All + Dense + 无选中态：只显示 PB 金点，隐藏其余完整采集圆点与菱形
+        let state_all = HistoryShellState::default();
+        let (accent_all, gold_all, diamonds_all) = run_and_count(&state_all);
+        assert!(gold_all >= 1, "All + Dense 必须保留金色 PB 节点");
+        assert_eq!(accent_all, 0, "All + Dense 常态应隐藏非 PB 完整采集点");
+        assert_eq!(diamonds_all, 0, "All + Dense 常态应隐藏缺帧/回填菱形");
+
+        // 2) 选中第 0 局（Complete）时，选中态仍必须显现完整采集聚焦圆
+        let state_selected = HistoryShellState {
+            selected_run_id: Some(rows[0].id.clone()),
+            ..Default::default()
+        };
+        let (accent_sel, _, _) = run_and_count(&state_selected);
+        assert_eq!(accent_sel, 1, "选中态仍应显现该局完整来源节点");
+
+        // 3) 切换到 Last30Days（虽同为 Dense，但非 All 口径）：完整采集与菱形仍照常绘制
+        let state_30d = HistoryShellState {
+            trend_date_range: HistoryTrendDateRange::Last30Days,
+            ..Default::default()
+        };
+        let (accent_30d, _, diamonds_30d) = run_and_count(&state_30d);
+        assert!(accent_30d > 0 && diamonds_30d > 0, "30天视图仍保留完整采集与菱形");
+    }
+
+    #[test]
+    fn ma_guide_color_maintains_high_contrast_across_cool_and_warm_accents() {
+        let cool = ma_guide_color(Color32::from_rgb(10, 132, 255));
+        assert_eq!(cool, palette::ORANGE);
+        assert!(palette::wcag_contrast(cool, palette::BG_CANVAS) >= 5.0);
+
+        let warm = ma_guide_color(palette::ORANGE);
+        assert_eq!(warm, palette::TEAL);
+        assert!(palette::wcag_contrast(warm, palette::BG_CANVAS) >= 5.0);
+    }
+
+    #[test]
+    fn rolling_mean_prefix_sum_handles_non_finite_and_large_dense_series() {
+        let vals = vec![10.0, f32::NAN, 20.0, 30.0, f32::INFINITY, 40.0];
+        let out = rolling_mean(&vals, 1);
+        assert!((out[0] - 10.0).abs() < 1e-4);
+        assert!((out[1] - 15.0).abs() < 1e-4); // (10 + 20) / 2
+        assert!((out[2] - 25.0).abs() < 1e-4); // (20 + 30) / 2
+        assert!((out[3] - 25.0).abs() < 1e-4); // (20 + 30) / 2
+        assert!((out[4] - 35.0).abs() < 1e-4); // (30 + 40) / 2
+        assert!((out[5] - 40.0).abs() < 1e-4);
+
+        let large: Vec<f32> = (0..1000).map(|i| 100.0 + (i % 13) as f32).collect();
+        let res = rolling_mean(&large, 35);
+        assert_eq!(res.len(), 1000);
+        let expected_mid = large[465..=535].iter().sum::<f32>() / 71.0;
+        assert!((res[500] - expected_mid).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hover_click_maps_sample_index_to_series_index_with_missing_ttk() {
+        // 混合来源：官方局无 TTK，故 samples 下标与 series 下标不同
+        let rows = mixed_rows();
+        let today = parse_ymd_days("2026-12-10").unwrap();
+        let series = trend_series(&rows, scen(), true, HistoryTrendDateRange::All, today);
+        let samples: Vec<(usize, f32)> = series
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| metric_value(r, HistoryTrendMetric::Ttk).map(|v| (i, v)))
+            .collect();
+        assert_eq!(samples.len(), 2);
+        // series[0]=c1(Complete), series[1]=inc(IncompleteTelemetry), series[2]=off_csv, series[3]=c3(Complete)
+        assert_eq!(samples[1].0, 3);
+        let mapped_series_idx = samples.get(1).map(|(idx, _)| *idx);
+        assert_eq!(
+            resolve_click_action(true, mapped_series_idx, &series),
+            Some(HistoryShellAction::SelectRun(series[3].id.clone()))
+        );
+    }
+
+    #[test]
+    fn headless_dense_all_isolated_ttk_sample_remains_visible() {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        // 220 局，奇数局有 TTK（全是孤立单点区段），偶数局官方缺 TTK
+        let rows: Vec<HistoryRunRow> = (0..220)
+            .map(|i| {
+                let badge = if i % 2 == 0 {
+                    DisplaySourceBadge::OfficialPerf
+                } else {
+                    DisplaySourceBadge::Complete
+                };
+                mk_row(
+                    RunId::Telemetry(PathBuf::from(format!("iso_{i}.json"))),
+                    scen(),
+                    1000 + i as u64,
+                    100.0,
+                    badge,
+                )
+            })
+            .collect();
+        let dual_pb = compute_dual_pb(&rows, scen());
+        let state = HistoryShellState {
+            trend_metric: HistoryTrendMetric::Ttk,
+            trend_date_range: HistoryTrendDateRange::All,
+            ..Default::default()
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(660.0, 400.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut action = None;
+                render_trend_strip(ui, UiLang::Zh, &rows, scen(), &dual_pb, &state, &mut action);
+            });
+        });
+        let isolated_dot = palette::tint(palette::accent(), 185);
+        let mut count = 0usize;
+        fn walk(shape: &egui::Shape, target: Color32, count: &mut usize) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, target, count)),
+                egui::Shape::Circle(c) if c.fill == target => *count += 1,
+                _ => {}
+            }
+        }
+        out.shapes
+            .iter()
+            .for_each(|cs| walk(&cs.shape, isolated_dot, &mut count));
+        assert_eq!(count, 110, "孤立单点在 All + Dense 非分数轴必须保留轻量小点");
+
+        // P2-06：Last30Days + Dense + Accuracy 下，孤立官方样本也必须保留轻量小点
+        let day_today = crate::gui::pages::format_day_key(today_days_local());
+        let off_rows: Vec<HistoryRunRow> = (0..220)
+            .map(|i| {
+                let mut r = mk_row(
+                    RunId::Official(format!("off_iso_{i}")),
+                    scen(),
+                    2000 + i as u64,
+                    100.0,
+                    DisplaySourceBadge::OfficialPerf,
+                );
+                r.date_day = day_today.clone();
+                r.accuracy_pct = if i % 2 == 0 { Some(85.0) } else { None };
+                r
+            })
+            .collect();
+        let off_pb = compute_dual_pb(&off_rows, scen());
+        let off_state = HistoryShellState {
+            trend_metric: HistoryTrendMetric::Accuracy,
+            trend_date_range: HistoryTrendDateRange::Last30Days,
+            ..Default::default()
+        };
+        let off_raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(660.0, 400.0))),
+            ..Default::default()
+        };
+        let off_out = ctx.run(off_raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut action = None;
+                render_trend_strip(
+                    ui,
+                    UiLang::Zh,
+                    &off_rows,
+                    scen(),
+                    &off_pb,
+                    &off_state,
+                    &mut action,
+                );
+            });
+        });
+        let off_dot = palette::tint(palette::TEXT_SECONDARY, 165);
+        let mut off_count = 0usize;
+        off_out
+            .shapes
+            .iter()
+            .for_each(|cs| walk(&cs.shape, off_dot, &mut off_count));
+        assert_eq!(
+            off_count, 110,
+            "Last30Days + Dense 下孤立官方样本必须保留轻量小点"
+        );
+    }
+
+    #[test]
+    fn headless_last_30_days_distinguishes_no_runs_vs_missing_metric_hint() {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        let today = today_days_local();
+
+        // 情况 A：30 天内真无记录（仅有 40 天前）
+        let mut old = mk_row(
+            RunId::Official("old".into()),
+            scen(),
+            1000,
+            100.0,
+            DisplaySourceBadge::OfficialPerf,
+        );
+        old.date_day = crate::gui::pages::format_day_key(today - 40);
+        let rows_a = vec![old];
+        let pb_a = compute_dual_pb(&rows_a, scen());
+        let texts_a = super::super::tests::visible_texts(700.0, 1.0, |ui| {
+            let state = HistoryShellState {
+                trend_date_range: HistoryTrendDateRange::Last30Days,
+                ..Default::default()
+            };
+            render_trend_strip(ui, UiLang::Zh, &rows_a, scen(), &pb_a, &state, &mut None);
+        });
+        assert!(texts_a
+            .iter()
+            .any(|(s, _, _)| s.contains("近 30 天内暂无记录")));
+
+        // 情况 B：30 天内有官方记录，但全缺 TTK
+        let mut recent_off = mk_row(
+            RunId::Official("rec_off".into()),
+            scen(),
+            2000,
+            110.0,
+            DisplaySourceBadge::OfficialPerf,
+        );
+        recent_off.date_day = crate::gui::pages::format_day_key(today);
+        let rows_b = vec![recent_off];
+        let pb_b = compute_dual_pb(&rows_b, scen());
+        let texts_b = super::super::tests::visible_texts(700.0, 1.0, |ui| {
+            let state = HistoryShellState {
+                trend_metric: HistoryTrendMetric::Ttk,
+                trend_date_range: HistoryTrendDateRange::Last30Days,
+                ..Default::default()
+            };
+            render_trend_strip(ui, UiLang::Zh, &rows_b, scen(), &pb_b, &state, &mut None);
+        });
+        assert!(texts_b
+            .iter()
+            .any(|(s, _, _)| s.contains("近 30 天的记录缺少当前指标")));
     }
 }
