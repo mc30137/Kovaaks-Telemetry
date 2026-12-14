@@ -48,6 +48,17 @@
    - 1px 横向 / 面板边缘发丝线统一调 `widgets::{hairline_h, paint_panel_edge_hairline}`，禁手写 `max_rect().expand2(...)` 重复写死 `inner_margin`。
    - 严禁保留 `#[cfg(test)]` 分叉助手或 `#[cfg_attr(not(test), allow(dead_code))]` 僵尸 UI 函数；升级组件须同步 `screenshot_gallery.rs`；无头文本断言须检查 `rect.intersect(clip).is_positive()` 防裁切假绿；`#[cfg(test)] mod tests` 须保持在文件末尾。
 
+### 1.2 历史页同项目多局趋势图契约（2026-12-15）
+
+入口：`History` 页顶部常驻趋势卡（`history_trend.rs::render_trend_strip`），X 轴按对局时间升序、Y 轴 `分数 / 命中率 / TTK` 三选一，叠两条 PB 虚线参考，节点可点选跳局详情。
+
+- **日期范围两段**：`30天 / 全部`，默认 `All`（`HistoryTrendDateRange`）。30 天口径为**本地自然日闭区间** `[today-29, today]`，日期换算只走 `pages::{parse_ymd_days, today_days_local}`。**严禁恢复 `MAX_TREND_POINTS = 60` 硬截断**——`All` 口径下同项目全部历史必须进场。
+- **密度分档**：`density_tier(plot_width, point_count)` 按单点平均间距判定 `Sparse(≥10pt) / Medium(4–10pt) / Dense(<4pt)`；`is_dense_all_pb_only`（仅 `All` + `Dense`）下常态只保留 PB 节点，选中与悬停态仍须强制显现完整来源形态。改动阈值须同步 `density_tier` 单测。
+- **滚动均值辅助线**：`rolling_mean` 用 `f64` 前缀和 O(n)，半窗 `Dense = max(len/28, 5)`、`Medium/Sparse = 3`。颜色由 `ma_guide_color(accent)` 决定：默认亮橙，用户主强调色偏暖橙/黄时自动切亮青，**禁止写死单色**。
+- **PB 金点**：`compute_pb_markers` 仅作用于分数轴；全历史 PB 严格按 `dual_pb.all_history_pb.run_id` 精确匹配（禁近似分差回退、禁空值封顶）；历次新高仅在 `All` 且可绘局数 `> 25` 时启用，排除 `is_synthetic`，跳过前 15 局热身期。
+- **空态分流**：30 天无记录 → 「近 30 天内暂无记录，可切换「全部」…」；有局但缺当前指标 → 「近 30 天的记录缺少当前指标…」，两态不得合并成同一句话。
+- **回归**：`history_trend.rs` 文件末尾 `#[cfg(test)] mod tests` 覆盖日期窗口、密度分档、PB 打点、均值边界、悬停命中与无头渲染；窄宽页头图例不得重叠或断行。
+
 ---
 
 ## 2. 概览页 Bento 布局与日期/日历契约（原 `AGENTS.md` §2.5）

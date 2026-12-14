@@ -1,13 +1,13 @@
 # 当前开发状态与换窗交接单
 
-## 发布状态（2026-12-13，v1.4.2）
+## 发布状态（2026-12-15，v1.5.0）
 
-- 已发布 **v1.4.2**（标签 `v1.4.2`，GitHub Release 附件 `kovaaks-telemetry-windows-x64.zip` + `kovaaks-telemetry.exe`）。发布说明 `dist/release_notes_v1.4.2.md`，`dist/` 不入库。
-- 与远端历史的关系：`origin/main` 为压缩后的 27 条独立历史，本地 `main` 为 165 条完整历史，二者无共同祖先。本次以 `git merge --allow-unrelated-histories origin/main -X ours` 合并，代码侧保留本地实现，文档取远端 v1.4.1 版（README / UPDATE_GUIDE / `scripts/package_release.ps1` 的独立跟随文案）。
-- 版本号 `Cargo.toml` / `Cargo.lock` 已升至 `1.4.2`（`updater.rs` 经 `env!("CARGO_PKG_VERSION")` 读取）。
-- 本地门禁：`cargo test` **486 passed / 0 failed / 2 ignored**；`target\rel-v142` 下 release 双 bin 零警告。本次未跑 clippy 与 `qa_gate.ps1 -ReleaseBuild`（用户机器 `target\release` 被运行中的托盘程序占用）。
-- 待实机验收：独立跟随、游戏退出后 Steam 状态、慢保存提示、最大字体窄窗回放与历史页布局。
-- 发布包组装方式：`target\rel-v142` 编译 → `dist` 手工组装（脚本临时版在 Agent 工作区 `pack_v142.ps1`，未入库）。`Gemini-官方历史决策包/` 作为外部参考保留未跟踪。
+- 已发布 **v1.5.0**（标签 `v1.5.0`，GitHub Release 附件 `kovaaks-telemetry-windows-x64.zip` + `kovaaks-telemetry.exe`）。发布说明 `dist/release_notes_v1.5.0.md`，`dist/` 不入库。
+- 本版主体：历史页同项目趋势卡重构。`30天 / 全部` 日期范围切换（默认 `All`，30 天为本地自然日闭区间）、取消 60 局硬截断、按单点间距的 `Sparse/Medium/Dense` 自适应、`All + Dense` 只留 PB 节点、居中滚动均值辅助线（暖色主题自动换亮青）、分数轴 PB 金点（全历史 PB 精确匹配 `run_id`，历次新高仅 `All` 且 >25 局时启用、跳前 15 局）、空态文案分流。契约见 `docs/contracts/gui_and_coach.md` §1.2。
+- 版本号 `Cargo.toml` / `Cargo.lock` 升至 `1.5.0`（`updater.rs` 经 `env!("CARGO_PKG_VERSION")` 读取）。
+- 本地门禁：`cargo test` **499 passed / 0 failed / 2 ignored**（14 个套件）；`target\rel-v150` 下 release 双 bin 零警告。未跑 clippy 与 `qa_gate.ps1 -ReleaseBuild`（用户机器 `target\release` 被运行中的托盘程序占用）。
+- 待实机验收：趋势卡 30 天/全部切换、均值线配色、PB 金点、极窄窗与 `1.35x` 下页头图例；以及 v1.4.2 遗留的独立跟随、Steam 退出状态、慢保存提示。
+- 发布包组装方式：`target\rel-v150` 编译 → `dist` 手工组装（脚本 `pack_v150.ps1` 在 Agent 工作区，未入库）。`Gemini-官方历史决策包/`、`Gemini-趋势图表包/` 作为外部参考保留未跟踪。
 - **挂起在案（`CONFIRMED`）**：`QA-BUG-007`（新版 JSON `[Map Data]` 几何解析待引擎侧语义确认，探针 `sce_all_map_data_files_must_yield_geometry` 保留 `#[ignore]`）。
 
 ---
