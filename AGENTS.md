@@ -52,17 +52,22 @@ pwsh -File scripts/qa_gate.ps1                  # 一键门禁（fmt/py_compile/
 - `kovaaks-telemetry.exe` 启用 `#![windows_subsystem = "windows"]` 无控制台输出；实时内存诊断请用 `.\target\release\dump-inspector.exe --once`（500Hz 基准）或 `--dump-sdk`（重生成 `offsets_cache.json`）。
 - Python 模板改动后跑 `py -m py_compile`（模板与 `output/ai coach` 副本）；UI 无头回归跑 `cargo test --lib screenshot_gallery`。
 
-### 1.5 单实例互斥锁与沙盒 GUI 禁令
+### 1.5 版本号与发布约定
+- 版本号单调递增，**严禁在未确认无人使用的情况下复用已发布过的号**：更新器 `evaluate_release_status` 先做 tag 全等判定（相等即 `UpToDate`，不比对摘要），同号不同内容会让老用户永久收不到更新。
+- 三档口径：**patch**（`1.4.x`）= 修 bug、局部增强、文案与性能调整；**minor**（`1.5.0`）= 成批可见新功能或界面重构（如二期 Rating / SensLab 算法）；**major**（`2.0.0`）= 导出 JSON 或采集口径不兼容。小改进**禁止**顺手跳 minor。
+- 发布前须同步 `Cargo.toml` / `Cargo.lock` 版本号（`updater.rs` 经 `env!("CARGO_PKG_VERSION")` 读取），并确认 `/releases/latest` 指向预期标签。
+
+### 1.6 单实例互斥锁与沙盒 GUI 禁令
 - 主程序创建互斥锁 `Local\KovaaksRoute3TelemetryMutex`。**严禁在 Agent 沙盒桌面（`exebox-...`）常驻拉起 GUI**，否则会锁死真实桌面启动。
 - 需要覆盖更新 `target\release\kovaaks-telemetry.exe` 时，可执行 `Stop-Process -Name kovaaks-telemetry -Force -ErrorAction SilentlyContinue` 关闭占用进程后构建；仅做无头门禁验证可用 `CARGO_TARGET_DIR=target\gate-release`。
 
-### 1.6 自动 autostash 陷阱与并行 worktree 强制隔离
+### 1.7 自动 autostash 陷阱与并行 worktree 强制隔离
 - 本仓 Harness 切换分支会触发 `[Checkout-autostash]`，**会把 `output/sessions/**`、新源码等未跟踪文件一并卷走**（`git status` 会假装干净）。若误触发，严禁直接 `git stash apply`，须分步恢复：
   1. 已跟踪：`git checkout stash@{n} -- <path>`
   2. 未跟踪（在第三父提交）：`git archive --format=tar stash@{n}^3 -o backup.tar` 后 `tar -xf backup.tar <path>`。
 - **强制隔离**：任何新任务包必须在仓库外 `git worktree add <仓库外目录> <分支>` 中构建与测试，**严禁在主工作树 `git checkout` 抢占分支**；不同 worktree 会将各自采集写入自身 `output/sessions/`，交接前须核对路径、回迁证据并 `git worktree remove --force` + `git worktree prune`。
 
-### 1.7 历史蒸馏高频错题红线（Agent 必避坑）
+### 1.8 历史蒸馏高频错题红线（Agent 必避坑）
 1. **i18n 参数顺序**：`tr(lang, 中文, English)` **固定中文在前**，严禁中英倒置。
 2. **JSON 向后兼容**：修改 `src/types.rs` 任何导出/侧车结构体，新增字段**必须加 `#[serde(default)]`**。
 3. **Bento 卡片定高**：概览页卡片必调 `bento_card(ui, height, ...)`（`allocate_ui_with_layout`），严禁只设 `set_min_height`。
@@ -70,7 +75,7 @@ pwsh -File scripts/qa_gate.ps1                  # 一键门禁（fmt/py_compile/
 5. **双层客观隔离**：应用内六维评分（`Rating`）、手部紧张度与甜点（`FittedSweetSpot`）**严禁写入导出 JSON 或 `build_objective_ai_sensitivity_packet`**。
 6. **模板双写同步**：改 `assets/ai_coach_template/` 后须同步到 `output/ai coach/` 并跑 `py -m py_compile`。
 7. **沙盒 GUI 与覆盖构建**：禁止沙盒拉起 GUI 占锁；覆盖构建前按 §1.5 结束占锁进程。
-8. **分支隔离**：新任务包必用仓库外独立 `git worktree`（见 §1.6）。
+8. **分支隔离**：新任务包必用仓库外独立 `git worktree`（见 §1.7）。
 9. **ecolor 0.28 透明度与真粗体**：`Color32::from_rgba_unmultiplied` 在深色底偏实（且锁定版本非 const fn），半透明须用 `palette::tint()`；真粗体须用 `RichTextExt::bold()` / `semibold_font`，`strong()` 只改色。
 10. **压缩包覆盖 mtime 假绿**：解压/复制源码后须刷新文件时间戳再跑门禁，防 Cargo 跳过重编译。
 11. **无头视觉回归**：UI 截图回归走 `cargo test --lib screenshot_gallery`，严禁拉起真实窗口截屏。
