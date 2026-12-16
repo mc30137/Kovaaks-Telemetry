@@ -180,6 +180,12 @@ mod win_impl {
         static TRAY_STATE: std::cell::RefCell<Option<TrayThreadState>> = const { std::cell::RefCell::new(None) };
     }
 
+    enum DeferredTrayAction {
+        None,
+        ShowMenu,
+        Destroy,
+    }
+
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -188,9 +194,12 @@ mod win_impl {
     ) -> LRESULT {
         let mut handled = false;
         let mut result: LRESULT = 0;
+        let mut deferred = DeferredTrayAction::None;
 
         TRAY_STATE.with(|cell| {
-            let mut borrow = cell.borrow_mut();
+            let Ok(mut borrow) = cell.try_borrow_mut() else {
+                return;
+            };
             let Some(state) = borrow.as_mut() else {
                 return;
             };
@@ -219,7 +228,7 @@ mod win_impl {
                         signal_show_event(state.show_event_name);
                         handled = true;
                     } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
-                        show_context_menu(hwnd);
+                        deferred = DeferredTrayAction::ShowMenu;
                         handled = true;
                     }
                 }
@@ -240,7 +249,7 @@ mod win_impl {
                 }
                 WM_CLOSE => {
                     sync_tray_icon(state, hwnd, false);
-                    DestroyWindow(hwnd);
+                    deferred = DeferredTrayAction::Destroy;
                     handled = true;
                 }
                 WM_DESTROY => {
@@ -251,6 +260,16 @@ mod win_impl {
                 _ => {}
             }
         });
+
+        // 释放 TRAY_STATE 的 RefMut 借用后再执行会同步/模态派发窗口消息的 Win32 API，
+        // 避免重入 tray_wnd_proc 时触发 RefCell panic 导致 extern "system" 进程中止。
+        match deferred {
+            DeferredTrayAction::None => {}
+            DeferredTrayAction::ShowMenu => show_context_menu(hwnd),
+            DeferredTrayAction::Destroy => {
+                DestroyWindow(hwnd);
+            }
+        }
 
         if handled {
             return result;

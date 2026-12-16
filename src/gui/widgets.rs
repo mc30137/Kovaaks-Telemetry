@@ -86,6 +86,36 @@ pub(crate) fn hairline_h(ui: &mut egui::Ui) {
     );
 }
 
+/// 在 `center` 处绘制一枚朝下的实心小三角（宽 `width`，高约 `width * 0.62`）。
+pub(crate) fn paint_caret_down(painter: &egui::Painter, center: Pos2, width: f32, color: Color32) {
+    let half_w = width * 0.5;
+    let half_h = width * 0.31;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x - half_w, center.y - half_h),
+            Pos2::new(center.x + half_w, center.y - half_h),
+            Pos2::new(center.x, center.y + half_h),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// 在 `center` 处绘制一枚朝右的实心小三角（高 `height`，宽约 `height * 0.62`）。
+pub(crate) fn paint_caret_right(painter: &egui::Painter, center: Pos2, height: f32, color: Color32) {
+    let half_h = height * 0.5;
+    let half_w = height * 0.31;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x - half_w, center.y - half_h),
+            Pos2::new(center.x + half_w, center.y),
+            Pos2::new(center.x - half_w, center.y + half_h),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
 /// 沿侧栏 / 抽屉面板缘绘制 1px 竖向发丝线；`margin` 为该面板 `Frame` 的 `inner_margin`
 /// 对应的 (水平, 垂直) 内边距，用于把 `max_rect` 外扩回面板真实边缘。
 pub(crate) fn paint_panel_edge_hairline(ui: &egui::Ui, on_left: bool, margin: Vec2) {
@@ -594,7 +624,7 @@ fn render_segmented_control<T: Copy + PartialEq>(
                         ui.painter().rect_filled(
                             resp.rect,
                             pill_rounding,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                            palette::tint(Color32::WHITE, 10),
                         );
                     }
                     if t > 0.05 && resp.rect.width() > 20.0 {
@@ -1636,7 +1666,7 @@ pub(crate) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
             .round()
             .clamp(0.0, 255.0) as u8
     };
-    Color32::from_rgba_unmultiplied(
+    Color32::from_rgba_premultiplied(
         lerp_u8(a.r(), b.r()),
         lerp_u8(a.g(), b.g()),
         lerp_u8(a.b(), b.b()),

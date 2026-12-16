@@ -1198,10 +1198,20 @@ pub fn parse_stats_csv_standalone(path: &Path) -> Result<OfficialPerfSummary, St
             .wall_end_epoch_ms
             .and_then(|ms| u64::try_from(ms).ok())
         {
-            let pause_sec = summary.pauses.map(|(_, d)| d).unwrap_or(0.0);
-            let span_sec = (summary.duration_sec + pause_sec).clamp(0.0, 300.0);
+            let active_sec = if is_usable_csv_duration(summary.csv_wall_duration_sec) {
+                summary.csv_wall_duration_sec
+            } else {
+                summary.duration_sec
+            };
+            let pause_sec = summary.pauses.map_or(0.0, |(_, d)| d);
+            let raw_span_sec = active_sec + pause_sec;
+            let span_sec = if raw_span_sec.is_finite() {
+                raw_span_sec.max(0.0)
+            } else {
+                0.0
+            };
             summary.timestamp_utc =
-                format_epoch_ms_iso8601(end.saturating_sub((span_sec * 1000.0) as u64));
+                format_epoch_ms_iso8601(end.saturating_sub((span_sec * 1000.0).round() as u64));
         }
     }
     Ok(summary)

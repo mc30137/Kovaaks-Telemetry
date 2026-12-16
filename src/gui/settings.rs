@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::collector::perf_watcher::format_epoch_ms_iso8601;
 use crate::collector::sensitivity::{
-    compute_cm_per_360, normalize_sens_scale, scale_display_name, DetectedKovaaksSens,
+    compute_cm_per_360_with_fov, normalize_sens_scale, scale_display_name, DetectedKovaaksSens,
+    SensScale,
 };
 use crate::types::SensitivityMeta;
 
@@ -317,12 +318,18 @@ pub struct AppSettings {
     /// 鼠标 DPI（`0` 表示尚未设置，界面展示与换算时按 800 DPI 作为参考输入）
     #[serde(default)]
     pub mouse_dpi: u32,
-    /// 手动填写的水平灵敏度（`0.0` 表示优先采用自动读取的 KovaaK's `weaponsettings.ini`）
+    /// 手动填写的水平灵敏度（`0.0` 且未显式开启 `manual_sens_is_zero` 时默认采用自动读取的 KovaaK's 配置）
     #[serde(default)]
     pub horizontal_sens: f32,
-    /// 灵敏度比例模板（`"valorant"` / `"cs2"` / `"ow2"` / `"r6"` / `"cm360"`）
+    /// 用户是否显式手动设定了合法的 `0.0` 灵敏度（仅对允许零灵敏度的仿射/指数比例如 GTA 5 / BFV / BF6 / PUBG 生效）
+    #[serde(default)]
+    pub manual_sens_is_zero: bool,
+    /// 灵敏度比例模板（`"valorant"` / `"cs2"` / `"ow2"` / `"r6"` / `"cm360"` 等）
     #[serde(default)]
     pub sens_scale: String,
+    /// FOV 联动游戏（PUBG / Splitgate / Paladins）使用的水平 FOV（°）；`0.0` 表示按游戏默认 FOV
+    #[serde(default)]
+    pub fov_deg: f32,
     /// 玩家惯用鼠标握法 key（8 种预设之一，空默认 `"relaxed_claw"`）
     #[serde(default)]
     pub grip_style: String,
@@ -407,7 +414,9 @@ impl Default for AppSettings {
             auto_start_with_windows: false,
             mouse_dpi: 0,
             horizontal_sens: 0.0,
+            manual_sens_is_zero: false,
             sens_scale: String::new(),
+            fov_deg: 0.0,
             grip_style: String::new(),
             mouse_model: String::new(),
             mouse_weight_g: 0,
@@ -615,6 +624,25 @@ pub fn find_grip_preset(key: &str) -> &'static GripPreset {
         .unwrap_or(&GRIP_PRESETS[1])
 }
 
+/// 判断当前配置是否代表「用户手动设定了合法的 `0.0` 灵敏度」（GTA 5 / BFV / BF6 / PUBG 等），
+/// 用于区分「手动 0.0 灵敏度」与「`horizontal_sens == 0.0` 自动跟踪 KovaaK's 配置」哨兵。
+pub fn is_manual_zero_sens(
+    settings: &AppSettings,
+    _detected: Option<&DetectedKovaaksSens>,
+) -> bool {
+    if !settings.manual_sens_is_zero
+        || !settings.horizontal_sens.is_finite()
+        || settings.horizontal_sens != 0.0
+    {
+        return false;
+    }
+    let scale_trimmed = settings.sens_scale.trim();
+    if scale_trimmed.is_empty() {
+        return false;
+    }
+    SensScale::from_config_str(scale_trimmed).allows_zero_sens()
+}
+
 /// 合成当前生效的纯客观灵敏度元数据（不含任何主观评价或调参建议）。
 pub fn resolve_effective_sensitivity_meta(
     settings: &AppSettings,
@@ -631,8 +659,9 @@ pub fn resolve_effective_sensitivity_meta(
         800
     };
 
-    let (sens, scale, source) =
-        if settings.horizontal_sens > 0.0 && settings.horizontal_sens.is_finite() {
+    let is_manual_sens = (settings.horizontal_sens > 0.0 && settings.horizontal_sens.is_finite())
+        || is_manual_zero_sens(settings, detected);
+    let (sens, scale, source) = if is_manual_sens {
             let sc = if settings.sens_scale.trim().is_empty() {
                 detected
                     .map(|d| d.sens_scale.as_str())
@@ -660,7 +689,13 @@ pub fn resolve_effective_sensitivity_meta(
             return None;
         };
 
-    let cm_per_360 = compute_cm_per_360(dpi, sens, &scale)?;
+    let sc_enum = SensScale::from_config_str(&scale);
+    let eff_fov = if settings.fov_deg.is_finite() && (60.0..=140.0).contains(&settings.fov_deg) {
+        settings.fov_deg
+    } else {
+        sc_enum.default_fov().unwrap_or(103.0) as f32
+    };
+    let cm_per_360 = compute_cm_per_360_with_fov(dpi, sens, &scale, eff_fov)?;
     Some(SensitivityMeta {
         dpi,
         horizontal_sens: (sens * 10000.0).round() / 10000.0,

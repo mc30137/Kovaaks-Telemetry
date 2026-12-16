@@ -216,10 +216,24 @@ pub fn project_aim_onto_bot(
         let v = vec3_dot(delta, plane.up) / h_eff;
         (u, v)
     } else {
-        // 视线背离目标平面时使用角度投影兜底，避免除零或无穷大
-        let u = vec3_dot(u_aim, plane.right) * plane.distance / r_eff;
-        let v = vec3_dot(u_aim, plane.up) * plane.distance / h_eff;
-        (u, v)
+        // 视线背离目标平面（θ >= 90°）时，sin(180°) -> 0 会使正交投影退化到 (0, 0)。
+        // 改用实际张角弧长 angle_rad * distance 沿切面方向展开（正背向 180° 时取水平方向兜底），
+        // 并保证背向脱靶半径严格 > 1.5，绝不误判为靶心。
+        let du = vec3_dot(u_aim, plane.right);
+        let dv = vec3_dot(u_aim, plane.up);
+        let planar_len = (du * du + dv * dv).sqrt();
+        let (dir_u, dir_v) = if planar_len > 1e-6 {
+            (du / planar_len, dv / planar_len)
+        } else {
+            (-1.0, 0.0)
+        };
+        let angle_rad = cos_theta.clamp(-1.0, 1.0).acos();
+        let arc_dist = angle_rad * plane.distance;
+        let max_dir = dir_u.abs().max(dir_v.abs()).max(1e-6);
+        let min_back_norm = (2.0 - cos_theta).max(2.0) / max_dir;
+        let u_mag = (arc_dist / r_eff).max(min_back_norm);
+        let v_mag = (arc_dist / h_eff).max(min_back_norm);
+        (dir_u * u_mag, dir_v * v_mag)
     };
 
     // 旧版 JSON / 合成数据缺省 kind=0：若半径与半高明显不等，仍按胶囊解算，保持历史口径。
@@ -329,8 +343,14 @@ pub fn lock_intended_target(
     let mut angles: Vec<(usize, f64)> = candidates
         .iter()
         .enumerate()
-        .map(|(i, b)| (i, sightline_angle_deg(frame.cam_pos, frame.cam_rot, b.pos)))
+        .filter_map(|(i, b)| {
+            let ang = sightline_angle_deg(frame.cam_pos, frame.cam_rot, b.pos);
+            ang.is_finite().then_some((i, ang))
+        })
         .collect();
+    if angles.is_empty() {
+        return None;
+    }
     angles.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
     let min_angle = angles[0].1;
@@ -338,9 +358,12 @@ pub fn lock_intended_target(
     let close_candidates: Vec<(usize, f64)> = angles
         .iter()
         .copied()
-        .filter(|&(_, ang)| (ang - min_angle) <= CLOSE_ANGLE_TIE_DEG)
+        .filter(|&(_, ang)| ang.is_finite() && (ang - min_angle) <= CLOSE_ANGLE_TIE_DEG)
         .collect();
 
+    if close_candidates.is_empty() {
+        return None;
+    }
     if close_candidates.len() == 1 || k == 0 {
         return Some(candidates[close_candidates[0].0]);
     }
@@ -369,7 +392,11 @@ pub fn lock_intended_target(
             .unwrap_or(bot.pos);
         let past_ang = sightline_angle_deg(past_frame.cam_pos, past_frame.cam_rot, past_pos);
         // 逼近量 = past_ang - curr_ang（正值表示视线正在向该目标靠拢）
-        let approach_gain = past_ang - curr_ang;
+        let approach_gain = if past_ang.is_finite() {
+            past_ang - curr_ang
+        } else {
+            0.0
+        };
         // 综合评分：在角度相近的候选中优先逼近速度更快、当前更近的目标
         let score = approach_gain - 0.25 * (curr_ang - min_angle);
         if score > best_score {

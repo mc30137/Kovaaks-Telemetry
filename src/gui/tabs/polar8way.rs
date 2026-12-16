@@ -1031,7 +1031,7 @@ fn draw_radar_polygon(
     }
 
     // 用扇形三角剖分绘制半透明填充，避免凹多边形渲染异常
-    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 46);
+    let fill = palette::tint(color, 46);
     for i in 0..8 {
         let next = (i + 1) % 8;
         painter.add(Shape::convex_polygon(

@@ -782,9 +782,14 @@ pub fn analyze_session(
         let reaction_time_funnel_ms = compute_reaction_funnel(&analyzed_flicks);
         let (smoothness_and_mechanics, per_shot_drifts) =
             analyze_smoothness(frames, &kin, &analyzed_flicks);
-        let target_switching = analyze_target_switching(frames, &analyzed_flicks, &kills);
+        let effective_kills = if resolved_kills_total > 0 {
+            kills.as_slice()
+        } else {
+            &[]
+        };
+        let target_switching = analyze_target_switching(frames, &analyzed_flicks, effective_kills);
         let intra_run_fatigue_segments =
-            compute_fatigue_segments(frames, &analyzed_flicks, &kills);
+            compute_fatigue_segments(frames, &analyzed_flicks, effective_kills);
 
         // 汇总每发开火明细记录
         let mut shot_events = Vec::with_capacity(analyzed_flicks.len());

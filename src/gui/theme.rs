@@ -416,6 +416,14 @@ fn install_fonts(ctx: &egui::Context) {
             "/System/Library/Fonts/PingFang.ttc",
         ],
     );
+    let has_symbol = register(
+        "graphite_symbol",
+        &[
+            "C:\\Windows\\Fonts\\seguisym.ttf",
+            "/System/Library/Fonts/Apple Symbols.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ],
+    );
 
     let default_proportional = fonts
         .families
@@ -436,6 +444,9 @@ fn install_fonts(ctx: &egui::Context) {
     if has_cjk {
         proportional.push("graphite_cjk".to_owned());
     }
+    if has_symbol {
+        proportional.push("graphite_symbol".to_owned());
+    }
     proportional.extend(default_proportional.iter().cloned());
     fonts
         .families
@@ -444,6 +455,9 @@ fn install_fonts(ctx: &egui::Context) {
     let mut monospace = default_monospace.clone();
     if has_cjk {
         monospace.push("graphite_cjk".to_owned());
+    }
+    if has_symbol {
+        monospace.push("graphite_symbol".to_owned());
     }
     fonts.families.insert(FontFamily::Monospace, monospace);
 
@@ -460,6 +474,9 @@ fn install_fonts(ctx: &egui::Context) {
     }
     if has_regular {
         semibold.push("graphite_regular".to_owned());
+    }
+    if has_symbol {
+        semibold.push("graphite_symbol".to_owned());
     }
     semibold.extend(default_proportional.iter().cloned());
     fonts.families.insert(
@@ -506,5 +523,24 @@ mod tests {
             palette::contrast_text_on(Color32::from_rgb(45, 50, 160)),
             Color32::WHITE
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_qa_probes {
+    use super::*;
+
+    /// QA-BUG-022：本机应用字体链缺字 U+25BE '▾' / U+25B8 '▸' / U+2713 '✓'，
+    /// 但侧栏日期筛选按钮、review_charts 折叠按钮及多处状态文案仍把缺字字形直接写入 UI 文本。
+    #[test]
+    fn qa_bug_022_ui_text_glyphs_must_exist_in_app_font_chain() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        for c in ['▾', '▸', '✓'] {
+            let ok = ctx.fonts(|f| f.has_glyph(&egui::FontId::proportional(11.0), c));
+            println!("[QA-BUG-022] glyph {c:?} U+{:04X} has_glyph={ok}", c as u32);
+            assert!(ok, "应用字体链缺字 {c:?}（U+{:04X}），直接写入 UI 文本会渲染为豆腐块", c as u32);
+        }
     }
 }

@@ -82,8 +82,9 @@ impl TelemetryTab for ProgressionTab {
         });
         ui.add_space(6.0);
 
-        // 筛选同场景对局（ctx_state.all_sessions 已按 epoch_ms 降序，取最近 N 局后按 epoch_ms 升序排列）
-        let mut matched: Vec<&SessionSummaryEntry> = ctx_state
+        // 筛选同场景对局（ctx_state.all_sessions 已按 epoch_ms 降序，取最近 N 局后按 epoch_ms 升序排列；
+        // 若当前选中局较早被窗口截断，则用其替换窗口最旧一条，确保图中始终可定位并高亮当前局）
+        let all_matched: Vec<&SessionSummaryEntry> = ctx_state
             .all_sessions
             .iter()
             .filter(|s| {
@@ -109,8 +110,28 @@ impl TelemetryTab for ProgressionTab {
                 }
                 true
             })
+            .collect();
+        let mut matched: Vec<&SessionSummaryEntry> = all_matched
+            .iter()
+            .copied()
             .take(self.max_history_runs)
             .collect();
+        if !is_agg {
+            if let Some(cur_path) = ctx_state.current_session_path {
+                let has_cur = matched.iter().any(|s| s.path.as_path() == cur_path);
+                if !has_cur {
+                    if let Some(&cur_entry) = all_matched
+                        .iter()
+                        .find(|s| s.path.as_path() == cur_path)
+                    {
+                        if matched.len() >= self.max_history_runs && !matched.is_empty() {
+                            matched.pop();
+                        }
+                        matched.push(cur_entry);
+                    }
+                }
+            }
+        }
         matched.sort_by(|a, b| {
             a.epoch_ms
                 .cmp(&b.epoch_ms)
@@ -147,16 +168,14 @@ impl TelemetryTab for ProgressionTab {
         };
 
         // 顶部：本局 vs 同场景历史均值 vs 历史最佳 (PB) 对比表
-        // 均值 / PB 必须排除当前局自身，否则「较均值变化」会被本局稀释
-        let mut history_excl: Vec<&SessionSummaryEntry> = matched
+        // 均值 / PB 必须排除当前局自身，否则「较均值变化」会被本局稀释；
+        // 若同场景仅有当前局 1 局，保持 history_excl 为空（历史 0 局），由对比表展示 "—"。
+        let history_excl: Vec<&SessionSummaryEntry> = matched
             .iter()
             .enumerate()
             .filter(|(i, _)| Some(*i) != current_idx)
             .map(|(_, s)| *s)
             .collect();
-        if history_excl.is_empty() {
-            history_excl = matched.clone();
-        }
         let table_title = match (lang, is_agg) {
             (UiLang::Zh, true) => format!(
                 "当前聚合均值 ({} 局) vs 同场景历史均值 vs 历史最佳 (PB)  —  {} (历史 {} 局)",
@@ -378,14 +397,23 @@ fn draw_progression_comparison_table(
     lang: UiLang,
     is_agg: bool,
 ) {
+    let has_hist = !history.is_empty();
     let n = history.len() as f32;
-    let avg_score = history.iter().map(|s| s.official_score).sum::<f32>() / n;
+    let avg_score = if has_hist {
+        history.iter().map(|s| s.official_score).sum::<f32>() / n
+    } else {
+        f32::NAN
+    };
     let pb_score = history
         .iter()
         .map(|s| s.official_score)
         .fold(f32::NEG_INFINITY, f32::max);
 
-    let avg_acc = history.iter().map(|s| s.accuracy_pct).sum::<f32>() / n;
+    let avg_acc = if has_hist {
+        history.iter().map(|s| s.accuracy_pct).sum::<f32>() / n
+    } else {
+        f32::NAN
+    };
     let pb_acc = history
         .iter()
         .map(|s| s.accuracy_pct)
@@ -400,25 +428,41 @@ fn draw_progression_comparison_table(
     };
     let pb_ttk = ttk_hist.iter().copied().fold(f32::INFINITY, f32::min);
 
-    let avg_over = history.iter().map(|s| s.overshoot_pct).sum::<f32>() / n;
+    let avg_over = if has_hist {
+        history.iter().map(|s| s.overshoot_pct).sum::<f32>() / n
+    } else {
+        f32::NAN
+    };
     let pb_over = history
         .iter()
         .map(|s| s.overshoot_pct)
         .fold(f32::INFINITY, f32::min);
 
-    let avg_ont = history.iter().map(|s| s.on_target_initial_pct).sum::<f32>() / n;
+    let avg_ont = if has_hist {
+        history.iter().map(|s| s.on_target_initial_pct).sum::<f32>() / n
+    } else {
+        f32::NAN
+    };
     let pb_ont = history
         .iter()
         .map(|s| s.on_target_initial_pct)
         .fold(f32::NEG_INFINITY, f32::max);
 
-    let avg_ldlj = history.iter().map(|s| s.ldlj).sum::<f32>() / n;
+    let avg_ldlj = if has_hist {
+        history.iter().map(|s| s.ldlj).sum::<f32>() / n
+    } else {
+        f32::NAN
+    };
     let pb_ldlj = history
         .iter()
         .map(|s| s.ldlj)
         .fold(f32::NEG_INFINITY, f32::max);
 
-    let avg_eff = history.iter().map(|s| s.path_eff_pct).sum::<f32>() / n;
+    let avg_eff = if has_hist {
+        history.iter().map(|s| s.path_eff_pct).sum::<f32>() / n
+    } else {
+        f32::NAN
+    };
     let pb_eff = history
         .iter()
         .map(|s| s.path_eff_pct)
@@ -457,10 +501,10 @@ fn draw_progression_comparison_table(
     let pb_streak_sec = streak_hist.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let cur_streak_sec = report.tracking_analysis.max_on_target_streak_ms.max(0.0) / 1000.0;
 
-    // (指标名, 本局, 均值, PB, 单位, 越高越好, 是否有有效样本)
-    let mut rows: Vec<(&str, f32, f32, f32, &str, bool, bool)> = vec![
-        ("Official Score", cur_score, avg_score, pb_score, "", true, true),
-        ("Accuracy", cur_acc, avg_acc, pb_acc, "%", true, true),
+    // (指标名, 本局, 均值, PB, 单位, 越高越好, 本局是否有效, 历史是否有效)
+    let mut rows: Vec<(&str, f32, f32, f32, &str, bool, bool, bool)> = vec![
+        ("Official Score", cur_score, avg_score, pb_score, "", true, true, has_hist),
+        ("Accuracy", cur_acc, avg_acc, pb_acc, "%", true, true, has_hist),
     ];
     if is_tracking {
         rows.push((
@@ -470,7 +514,8 @@ fn draw_progression_comparison_table(
             pb_streak_sec,
             " s",
             true,
-            cur_streak_sec > 0.0 && !streak_hist.is_empty(),
+            cur_streak_sec > 0.0,
+            !streak_hist.is_empty(),
         ));
     } else {
         rows.push((
@@ -480,12 +525,13 @@ fn draw_progression_comparison_table(
             pb_ttk,
             " ms",
             false,
-            cur_ttk_ok && !ttk_hist.is_empty(),
+            cur_ttk_ok,
+            !ttk_hist.is_empty(),
         ));
     }
     if !is_tracking {
-        rows.push(("Overshoot", cur_over, avg_over, pb_over, "%", false, true));
-        rows.push(("On-Target Initial", cur_ont, avg_ont, pb_ont, "%", true, true));
+        rows.push(("Overshoot", cur_over, avg_over, pb_over, "%", false, true, has_hist));
+        rows.push(("On-Target Initial", cur_ont, avg_ont, pb_ont, "%", true, true, has_hist));
     }
     rows.push((
         tr(lang, "LDLJ (平滑度)", "LDLJ (Smoothness)"),
@@ -495,9 +541,10 @@ fn draw_progression_comparison_table(
         "",
         true,
         true,
+        has_hist,
     ));
     if !is_tracking {
-        rows.push(("Path Efficiency", cur_eff, avg_eff, pb_eff, "%", true, true));
+        rows.push(("Path Efficiency", cur_eff, avg_eff, pb_eff, "%", true, true, has_hist));
     }
 
     let cur_col_hdr = if is_agg {
@@ -521,8 +568,26 @@ fn draw_progression_comparison_table(
             }
             ui.end_row();
 
-            for (name, cur, avg, pb, unit, higher_is_better, available) in rows {
-                if !available {
+            for (name, cur, avg, pb, unit, higher_is_better, cur_ok, hist_ok) in rows {
+                if !has_hist {
+                    // 历史 0 局：仅展示本局表现，历史均值 / 较均值变化 / PB 优雅显示 "—"
+                    ui.label(RichText::new(name).bold().color(palette::TEXT_PRIMARY));
+                    if cur_ok {
+                        ui.label(
+                            RichText::new(format!("{:.2}{}", cur, unit))
+                                .bold()
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                    } else {
+                        ui.label(RichText::new("—").bold().color(palette::TEXT_MUTED));
+                    }
+                    ui.label(RichText::new("—").color(palette::TEXT_MUTED));
+                    ui.label(RichText::new("—").color(palette::TEXT_MUTED));
+                    ui.label(RichText::new("—").bold().color(palette::TEXT_MUTED));
+                    ui.end_row();
+                    continue;
+                }
+                if !(cur_ok && hist_ok) {
                     // 无有效样本：全部显示「—」，既不参与均值，也不参与 PB 判定
                     ui.label(RichText::new(name).bold().color(palette::TEXT_PRIMARY));
                     ui.label(RichText::new("—").bold().color(palette::TEXT_MUTED));
@@ -712,7 +777,7 @@ fn draw_progression_chart(
     );
 
     // 曲线 A 下方柔和面积填充
-    let area_a = Color32::from_rgba_unmultiplied(color_a.r(), color_a.g(), color_a.b(), 26);
+    let area_a = palette::tint(color_a, 26);
     for i in 0..series_a.len().saturating_sub(1) {
         let p0 = map_pt(i, series_a[i]);
         let p1 = map_pt(i + 1, series_a[i + 1]);
@@ -831,4 +896,183 @@ fn draw_progression_chart(
     }
 
     None
+}
+
+#[cfg(test)]
+mod audit_qa_probes {
+    use super::*;
+    use crate::gui::app::TabSharedContext;
+    use crate::gui::data::ScenarioCategory;
+    use std::path::{Path, PathBuf};
+
+    fn entry(path: &str, score: f32, epoch_ms: u64) -> SessionSummaryEntry {
+        SessionSummaryEntry {
+            path: PathBuf::from(path),
+            file_name: format!("run_{epoch_ms}.json"),
+            scenario_name: "Solo Scenario".to_string(),
+            scenario_hash: "hash".to_string(),
+            timestamp_utc: "2026-12-10T10:00:00Z".to_string(),
+            epoch_ms,
+            date_label: "2026-12-10 10:00".to_string(),
+            date_day: "2026-12-10".to_string(),
+            category: ScenarioCategory::Static,
+            coordinate_system: "view_aligned_target_plane_normalized_uv".to_string(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            is_incomplete: false,
+            official_score: score,
+            accuracy_pct: 80.0,
+            kills_total: 10,
+            avg_ttk_ms: 500.0,
+            on_target_initial_pct: 70.0,
+            overshoot_pct: 10.0,
+            ldlj: -4.0,
+            path_eff_pct: 90.0,
+            max_on_target_streak_ms: 0.0,
+            modified_epoch_secs: epoch_ms / 1000,
+            duration_sec: 60.0,
+            cm_per_360: None,
+        }
+    }
+
+    /// QA-BUG-018：同场景仅 1 局（当前局自身）时，历史均值/PB 回退为 matched.clone()，
+    /// 用本局与自身比较：标题「历史 1 局」、较均值 +0.00、★PB。
+    #[test]
+    fn qa_bug_018_single_run_progression_must_not_compare_with_self() {
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = "Solo Scenario".to_string();
+        report.session_meta.timestamp_utc = "2026-12-10T10:00:00Z".to_string();
+        report.session_meta.duration_sec = 60.0;
+        report.session_meta.integrity_check.official_score = 100.0;
+        report.overall_summary.accuracy_pct = 80.0;
+        report.overall_summary.kills_total = 10;
+        report.overall_summary.avg_ttk_ms = 500.0;
+
+        let sessions = vec![entry("C:/tmp/solo_run.json", 100.0, 1_765_400_000_000)];
+        let texts = crate::gui::history_shell::tests::visible_texts(900.0, 1.0, |ui| {
+            let mut selected_shot_id = None;
+            let mut requested_replay_shot = None;
+            let mut requested_tab = None;
+            let mut requested_session_path = None;
+            let mut requested_rating_page = false;
+            let mut requested_shot_jump = None;
+            let mut ctx_state = TabSharedContext {
+                selected_shot_id: &mut selected_shot_id,
+                requested_replay_shot: &mut requested_replay_shot,
+                requested_tab: &mut requested_tab,
+                requested_session_path: &mut requested_session_path,
+                current_session_path: Some(Path::new("C:/tmp/solo_run.json")),
+                all_sessions: &sessions,
+                lang: UiLang::Zh,
+                is_simple_mode: false,
+                insights: None,
+                requested_rating_page: &mut requested_rating_page,
+                requested_shot_jump: &mut requested_shot_jump,
+                is_aggregated_view: false,
+                aggregated_run_count: 1,
+                replay: None,
+                replay_error: None,
+                compare_report: None,
+                compare_replay: None,
+            };
+            let mut tab = ProgressionTab::default();
+            tab.ui(ui, &report, &mut ctx_state);
+        });
+        let joined: Vec<String> = texts.into_iter().map(|(s, _, _)| s).collect();
+        println!("[QA-BUG-018] texts={joined:?}");
+        let has_fake_delta = joined.iter().any(|s| s.contains("+0.00"));
+        let has_fake_pb = joined.iter().any(|s| s.contains("★PB"));
+        let title_counts_self = joined.iter().any(|s| s.contains("(历史 1 局)"));
+        assert!(
+            !title_counts_self && !has_fake_delta && !has_fake_pb,
+            "同场景仅当前局 1 局时不得把本局自身计入历史样本（历史1局={title_counts_self}, +0.00={has_fake_delta}, ★PB={has_fake_pb}）：{joined:?}"
+        );
+    }
+
+    fn collect_gold_circles(shape: &egui::Shape, out: &mut usize) {
+        match shape {
+            egui::Shape::Vec(items) => {
+                for item in items {
+                    collect_gold_circles(item, out);
+                }
+            }
+            egui::Shape::Circle(c) => {
+                if c.fill == palette::GOLD && (c.radius - 5.5).abs() < 0.01 {
+                    *out += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// QA-BUG-019：`.filter(...).take(max_history_runs)` 先截断再定位当前局，
+    /// 选中较早一局（超过窗口局数）时当前局被丢弃，current_idx=None，图中无当前局金色高亮。
+    #[test]
+    fn qa_bug_019_progression_window_must_keep_current_run() {
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = "Solo Scenario".to_string();
+        report.session_meta.timestamp_utc = "2026-12-10T10:00:00Z".to_string();
+        report.session_meta.duration_sec = 60.0;
+        report.session_meta.integrity_check.official_score = 100.0;
+        report.overall_summary.accuracy_pct = 80.0;
+        report.overall_summary.kills_total = 10;
+        report.overall_summary.avg_ttk_ms = 500.0;
+
+        // all_sessions 按 epoch_ms 降序（与生产一致）；当前局为最早一局（排第 21 位）
+        let sessions: Vec<SessionSummaryEntry> = (0..21u64)
+            .rev()
+            .map(|i| entry(&format!("C:/tmp/run_{i}.json"), 100.0 + i as f32, 1_765_400_000_000 + i * 60_000))
+            .collect();
+        let current_path = PathBuf::from("C:/tmp/run_0.json");
+
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 1800.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(ctx, |ui| {
+                    let mut selected_shot_id = None;
+                    let mut requested_replay_shot = None;
+                    let mut requested_tab = None;
+                    let mut requested_session_path = None;
+                    let mut requested_rating_page = false;
+                    let mut requested_shot_jump = None;
+                    let mut ctx_state = TabSharedContext {
+                        selected_shot_id: &mut selected_shot_id,
+                        requested_replay_shot: &mut requested_replay_shot,
+                        requested_tab: &mut requested_tab,
+                        requested_session_path: &mut requested_session_path,
+                        current_session_path: Some(current_path.as_path()),
+                        all_sessions: &sessions,
+                        lang: UiLang::Zh,
+                        is_simple_mode: false,
+                        insights: None,
+                        requested_rating_page: &mut requested_rating_page,
+                        requested_shot_jump: &mut requested_shot_jump,
+                        is_aggregated_view: false,
+                        aggregated_run_count: 1,
+                        replay: None,
+                        replay_error: None,
+                        compare_report: None,
+                        compare_replay: None,
+                    };
+                    let mut tab = ProgressionTab::default();
+                    tab.ui(ui, &report, &mut ctx_state);
+                });
+        });
+        let mut gold_circles = 0usize;
+        for clipped in &out.shapes {
+            collect_gold_circles(&clipped.shape, &mut gold_circles);
+        }
+        println!("[QA-BUG-019] current_highlight_circles={gold_circles}");
+        assert!(
+            gold_circles >= 4,
+            "当前选中局（第 21 早）被 take(20) 截断，4 张走势图均无金色当前局高亮（current_highlight_circles={gold_circles}）"
+        );
+    }
 }

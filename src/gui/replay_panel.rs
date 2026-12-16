@@ -509,6 +509,7 @@ impl ReplayTab {
         let Some(t) = best else {
             return;
         };
+        self.trace2d_selected_kill = None;
         self.playhead_ms = (t as f32 - lead_ms).max(0.0);
         if force_slow {
             self.speed_idx = 0;
@@ -1591,7 +1592,7 @@ impl TelemetryTab for ReplayTab {
 
             // 2D 轨迹模式顶层悬浮元素：右上角缩放胶囊 + 右下角可拖动靶面微距小窗
             if self.mode == ReplayViewMode::Trace2D {
-                let zoom_fill = Color32::from_rgba_unmultiplied(24, 24, 28, 215);
+                let zoom_fill = palette::tint(Color32::from_rgb(24, 24, 28), 215);
                 painter.rect_filled(zoom_badge_rect, Rounding::same(8.0), zoom_fill);
                 painter.rect_stroke(
                     zoom_badge_rect,
@@ -1891,6 +1892,48 @@ impl TelemetryTab for ReplayTab {
 // 双局并排分屏页眉栏 & 3D 第一人称视口
 // ============================================================================
 
+/// 单行像素级省略：若整串宽度不超过 `max_w` 直接返回；否则按字符边界二分查找
+/// 能容纳 `prefix + "…"` 的最长前缀（保底保留 1 个字符）。
+fn layout_single_line_ellipsized(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    if max_w <= 0.0 || text.is_empty() {
+        return painter.layout_no_wrap(String::new(), font, color);
+    }
+    let full = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+    if full.size().x <= max_w {
+        return full;
+    }
+    let ellipsis = painter.layout_no_wrap("…".to_string(), font.clone(), color);
+    if ellipsis.size().x > max_w {
+        return painter.layout_no_wrap(String::new(), font, color);
+    }
+    if text.chars().count() <= 1 {
+        return ellipsis;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        let g = painter.layout_no_wrap(candidate, font.clone(), color);
+        if g.size().x <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('…');
+    painter.layout_no_wrap(out, font, color)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_replay_pane_header(
     painter: &egui::Painter,
@@ -1929,14 +1972,6 @@ fn paint_replay_pane_header(
         role_tag.to_string()
     };
 
-    painter.text(
-        Pos2::new(rect.left() + 10.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        left_text,
-        FontId::proportional(11.0),
-        accent,
-    );
-
     let seq_dur = seq.duration_ms as f32;
     let clamped_t = playhead_ms.clamp(0.0, seq_dur);
     let ended = playhead_ms > seq_dur + 1.0;
@@ -1954,16 +1989,37 @@ fn paint_replay_pane_header(
             format_cs2_time_ms(seq_dur)
         )
     };
-    painter.text(
-        Pos2::new(rect.right() - 10.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        right_text,
-        FontId::monospace(10.5),
-        if ended {
-            palette::AMBER
-        } else {
-            palette::TEXT_SECONDARY
-        },
+    let right_color = if ended {
+        palette::AMBER
+    } else {
+        palette::TEXT_SECONDARY
+    };
+    let right_galley =
+        painter.layout_no_wrap(right_text, FontId::monospace(10.5), right_color);
+    let clock_w = right_galley.size().x;
+    let avail_w = (rect.width() - clock_w - 28.0).max(0.0);
+    let left_galley = layout_single_line_ellipsized(
+        painter,
+        &left_text,
+        FontId::proportional(11.0),
+        accent,
+        avail_w,
+    );
+
+    if !left_galley.is_empty() {
+        painter.galley(
+            Pos2::new(rect.left() + 10.0, rect.center().y - left_galley.size().y * 0.5),
+            left_galley,
+            accent,
+        );
+    }
+    painter.galley(
+        Pos2::new(
+            rect.right() - 10.0 - right_galley.size().x,
+            rect.center().y - right_galley.size().y * 0.5,
+        ),
+        right_galley,
+        right_color,
     );
 }
 
@@ -2377,24 +2433,30 @@ fn paint_kovaaks_3d_room(
         }
     };
 
-    let wall_grid_col = Color32::from_rgba_unmultiplied(
-        vis.wall_rgb[0].saturating_add(28),
-        vis.wall_rgb[1].saturating_add(32),
-        vis.wall_rgb[2].saturating_add(40),
+    let wall_grid_col = palette::tint(
+        Color32::from_rgb(
+            vis.wall_rgb[0].saturating_add(28),
+            vis.wall_rgb[1].saturating_add(32),
+            vis.wall_rgb[2].saturating_add(40),
+        ),
         115,
     );
-    let floor_grid_col = Color32::from_rgba_unmultiplied(
-        vis.floor_rgb[0].saturating_add(26),
-        vis.floor_rgb[1].saturating_add(30),
-        vis.floor_rgb[2].saturating_add(38),
+    let floor_grid_col = palette::tint(
+        Color32::from_rgb(
+            vis.floor_rgb[0].saturating_add(26),
+            vis.floor_rgb[1].saturating_add(30),
+            vis.floor_rgb[2].saturating_add(38),
+        ),
         125,
     );
     let corner_seam_stroke = Stroke::new(
         1.5,
-        Color32::from_rgba_unmultiplied(
-            vis.wall_rgb[0].saturating_div(2),
-            vis.wall_rgb[1].saturating_div(2),
-            vis.wall_rgb[2].saturating_div(2),
+        palette::tint(
+            Color32::from_rgb(
+                vis.wall_rgb[0].saturating_div(2),
+                vis.wall_rgb[1].saturating_div(2),
+                vis.wall_rgb[2].saturating_div(2),
+            ),
             210,
         ),
     );
@@ -2469,9 +2531,9 @@ fn paint_celestial_grid(
 
     for pitch in (-60..=60).step_by(15) {
         let stroke = if pitch == 0 {
-            Stroke::new(1.3, Color32::from_rgba_unmultiplied(40, 78, 78, 150))
+            Stroke::new(1.3, palette::tint(Color32::from_rgb(40, 78, 78), 150))
         } else {
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(30, 58, 78, 96))
+            Stroke::new(1.0, palette::tint(Color32::from_rgb(30, 58, 78), 96))
         };
         let mut prev: Option<Pos2> = None;
         for yaw in (-180..=180).step_by(10) {
@@ -2484,7 +2546,7 @@ fn paint_celestial_grid(
     }
 
     for yaw in (-180..=180).step_by(15) {
-        let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(30, 58, 78, 92));
+        let stroke = Stroke::new(1.0, palette::tint(Color32::from_rgb(30, 58, 78), 92));
         let mut prev: Option<Pos2> = None;
         for pitch in (-70..=70).step_by(5) {
             let p = project_dir(pitch as f32, yaw as f32);
@@ -2850,7 +2912,7 @@ fn paint_target_body(
             painter.circle_filled(
                 Pos2::new(c.x - r_px * 0.34, c.y - r_px * 0.36),
                 (r_px * 0.34).max(0.8),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                palette::tint(Color32::WHITE, 36),
             );
             if is_primary || is_next_kill {
                 let pulse = 3.0 + 2.0 * ((now_secs as f32) * 3.0).sin();
@@ -2905,14 +2967,13 @@ fn paint_fpv_hud_and_legend(
     vis_cfg: FpvVisualConfig,
     lang: UiLang,
 ) {
+    let mut left_row1_w = 0.0_f32;
     if let Some(meta) = seq.target_meta(frame.primary_uid) {
         if let Some(pos) = frame.target_pos(frame.primary_uid) {
             let dist = dist3(pos, frame.cam_pos) / 100.0;
             let (hw, hh) = collider_half_extent_cm(meta);
             let kind_label = collider_label(meta.collider_kind, lang);
-            painter.text(
-                Pos2::new(rect.left() + 12.0, rect.top() + 10.0),
-                Align2::LEFT_TOP,
+            let row1_galley = painter.layout_no_wrap(
                 format!(
                     "{}  {:.2} m   R {:.0}cm / H {:.0}cm",
                     kind_label,
@@ -2923,12 +2984,16 @@ fn paint_fpv_hud_and_legend(
                 FontId::proportional(11.0),
                 palette::TEXT_SECONDARY,
             );
+            left_row1_w = row1_galley.size().x;
+            painter.galley(
+                Pos2::new(rect.left() + 12.0, rect.top() + 10.0),
+                row1_galley,
+                palette::TEXT_SECONDARY,
+            );
         }
     }
 
-    painter.text(
-        Pos2::new(rect.left() + 12.0, rect.top() + 28.0),
-        Align2::LEFT_TOP,
+    let row2_galley = painter.layout_no_wrap(
         format!(
             "{}  {} {:.0}°  trail {}ms",
             tr(lang, "第一人称", "FPV"),
@@ -2937,6 +3002,12 @@ fn paint_fpv_hud_and_legend(
             trail_ms as i32
         ),
         FontId::proportional(10.0),
+        palette::TEXT_MUTED,
+    );
+    let left_row2_w = row2_galley.size().x;
+    painter.galley(
+        Pos2::new(rect.left() + 12.0, rect.top() + 28.0),
+        row2_galley,
         palette::TEXT_MUTED,
     );
 
@@ -2991,29 +3062,43 @@ fn paint_fpv_hud_and_legend(
         );
     }
 
-    let mut scen: String = seq.scenario_name.chars().take(42).collect();
-    if seq.scenario_name.chars().count() > 42 {
-        scen.push('…');
-    }
-    painter.text(
-        Pos2::new(rect.right() - 12.0, rect.top() + 10.0),
-        Align2::RIGHT_TOP,
-        scen,
+    let right_row1_avail = (rect.width() - 24.0 - left_row1_w - if left_row1_w > 0.0 { 12.0 } else { 0.0 }).max(0.0);
+    let scen_galley = layout_single_line_ellipsized(
+        painter,
+        &seq.scenario_name,
         FontId::proportional(11.0),
         palette::TEXT_SECONDARY,
+        right_row1_avail,
     );
-    painter.text(
-        Pos2::new(rect.right() - 12.0, rect.top() + 28.0),
-        Align2::RIGHT_TOP,
-        format!(
-            "{:.0} Hz · {} {}",
-            seq.sample_rate_hz(),
-            seq.cam_keys.len(),
-            tr(lang, "相机关键帧", "cam keys")
-        ),
+    if !scen_galley.is_empty() {
+        painter.galley(
+            Pos2::new(rect.right() - 12.0 - scen_galley.size().x, rect.top() + 10.0),
+            scen_galley,
+            palette::TEXT_SECONDARY,
+        );
+    }
+
+    let right_row2_avail = (rect.width() - 24.0 - left_row2_w - 12.0).max(0.0);
+    let right_row2_text = format!(
+        "{:.0} Hz · {} {}",
+        seq.sample_rate_hz(),
+        seq.cam_keys.len(),
+        tr(lang, "相机关键帧", "cam keys")
+    );
+    let right_row2_galley = layout_single_line_ellipsized(
+        painter,
+        &right_row2_text,
         FontId::proportional(10.0),
         palette::TEXT_MUTED,
+        right_row2_avail,
     );
+    if !right_row2_galley.is_empty() {
+        painter.galley(
+            Pos2::new(rect.right() - 12.0 - right_row2_galley.size().x, rect.top() + 28.0),
+            right_row2_galley,
+            palette::TEXT_MUTED,
+        );
+    }
 
     // 左下角连续渐变图例条（Aimlabs 风格）
     let legend_y = rect.bottom() - 16.0;
@@ -3036,25 +3121,53 @@ fn paint_fpv_hud_and_legend(
         painter.rect_filled(r_seg, 0.0, col);
     }
     x += bar_w + 8.0;
-    let legend_text = match vis_cfg.trail_mode {
-        TrailGradientMode::VelocityGradient => tr(
-            lang,
-            "慢速跟枪 → 微调 → 高速甩枪 → 极限爆发 (连续速度渐变)",
-            "Slow Track → Micro → Fast Flick → Peak Burst (Velocity Gradient)",
+    let (legend_long, legend_short) = match vis_cfg.trail_mode {
+        TrailGradientMode::VelocityGradient => (
+            tr(
+                lang,
+                "慢速跟枪 → 微调 → 高速甩枪 → 极限爆发 (连续速度渐变)",
+                "Slow Track → Micro → Fast Flick → Peak Burst (Velocity Gradient)",
+            ),
+            tr(
+                lang,
+                "慢速 → 微调 → 甩枪 → 爆发",
+                "Slow → Micro → Flick → Burst",
+            ),
         ),
-        TrailGradientMode::TimeRainbow => tr(
-            lang,
-            "历史尾迹 → 当前准星 (Aimlabs 时间彩虹渐变)",
-            "Older Trail → Current Crosshair (Aimlabs Time Gradient)",
+        TrailGradientMode::TimeRainbow => (
+            tr(
+                lang,
+                "历史尾迹 → 当前准星 (Aimlabs 时间彩虹渐变)",
+                "Older Trail → Current Crosshair (Aimlabs Time Gradient)",
+            ),
+            tr(lang, "旧尾迹 → 当前准星", "Older → Current"),
         ),
     };
-    painter.text(
-        Pos2::new(x, legend_y),
-        Align2::LEFT_CENTER,
-        legend_text,
-        FontId::proportional(9.5),
+    let legend_avail = (rect.right() - 12.0 - x).max(0.0);
+    let legend_font = FontId::proportional(9.5);
+    let full_legend = painter.layout_no_wrap(
+        legend_long.to_string(),
+        legend_font.clone(),
         palette::TEXT_SECONDARY,
     );
+    let legend_galley = if full_legend.size().x <= legend_avail {
+        full_legend
+    } else {
+        layout_single_line_ellipsized(
+            painter,
+            legend_short,
+            legend_font,
+            palette::TEXT_SECONDARY,
+            legend_avail,
+        )
+    };
+    if !legend_galley.is_empty() {
+        painter.galley(
+            Pos2::new(x, legend_y - legend_galley.size().y * 0.5),
+            legend_galley,
+            palette::TEXT_SECONDARY,
+        );
+    }
 }
 
 // ============================================================================
@@ -3313,12 +3426,12 @@ fn paint_refleks_2d_trace(
     painter.rect_filled(
         box_rect,
         Rounding::same(4.0),
-        Color32::from_rgba_unmultiplied(34, 36, 42, 115),
+        palette::tint(Color32::from_rgb(34, 36, 42), 115),
     );
     painter.rect_stroke(
         box_rect,
         Rounding::same(4.0),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(105, 110, 122, 115)),
+        Stroke::new(1.0, palette::tint(Color32::from_rgb(105, 110, 122), 115)),
     );
 
     let box_clip_rect = box_rect.intersect(rect);
@@ -3328,7 +3441,7 @@ fn paint_refleks_2d_trace(
             .into_iter()
             .find(|&s| s * scale >= 34.0)
             .unwrap_or(30.0);
-        let grid_col = Color32::from_rgba_unmultiplied(255, 255, 255, 11);
+        let grid_col = palette::tint(Color32::WHITE, 22);
         let mut gx = (bounds.min_x / grid_step_deg).floor() * grid_step_deg;
         while gx <= bounds.min_x + bounds.w {
             let sx = scr_cx + (gx - center[0]) * scale;
@@ -3349,7 +3462,7 @@ fn paint_refleks_2d_trace(
         }
         // 零点微弱十字线
         let origin_p = to_pos(0.0, 0.0);
-        let axis_col = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
+        let axis_col = palette::tint(Color32::WHITE, 38);
         box_clip.line_segment(
             [
                 Pos2::new(box_rect.left(), origin_p.y),
@@ -3456,7 +3569,7 @@ fn paint_refleks_2d_trace(
             [p_prev, p_cur],
             Stroke::new(
                 1.6,
-                Color32::from_rgba_unmultiplied(last_col.r(), last_col.g(), last_col.b(), 235),
+                palette::tint(last_col, 235),
             ),
         );
     }
@@ -3480,14 +3593,14 @@ fn paint_refleks_2d_trace(
             let ry_px = (ang_ry * scale).max(4.0);
             let is_focus = uid == frame.primary_uid || next_kill_uid == Some(uid);
             let fill = if is_focus {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 44)
+                palette::tint(Color32::WHITE, 44)
             } else {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                palette::tint(Color32::WHITE, 18)
             };
             let stroke_col = if is_focus {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+                palette::tint(Color32::WHITE, 215)
             } else {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 90)
+                palette::tint(Color32::WHITE, 90)
             };
             match meta.collider_kind {
                 replay_collider_kind::CAPSULE => {
@@ -3523,7 +3636,7 @@ fn paint_refleks_2d_trace(
             let h_col = kill_class_color(k.classification);
             let h_stroke = Stroke::new(
                 4.5,
-                Color32::from_rgba_unmultiplied(h_col.r(), h_col.g(), h_col.b(), 105),
+                palette::tint(h_col, 105),
             );
             for i in (k.start_idx + 1)..=k.end_idx {
                 let p1 = to_pos(seq.trace_2d[i - 1].x, seq.trace_2d[i - 1].y);
@@ -3537,7 +3650,7 @@ fn paint_refleks_2d_trace(
             painter.circle_stroke(
                 ep,
                 5.5,
-                Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
+                Stroke::new(1.5, palette::tint(Color32::WHITE, 200)),
             );
         }
     }
@@ -3645,7 +3758,7 @@ fn paint_refleks_2d_trace(
     painter.circle_stroke(
         cur_screen,
         3.2,
-        Stroke::new(1.3, Color32::from_rgba_unmultiplied(255, 255, 255, 225)),
+        Stroke::new(1.3, palette::tint(Color32::WHITE, 225)),
     );
 
     // 7. 左上角精简 HUD
@@ -3800,7 +3913,7 @@ fn paint_target_plane(
             painter,
             center,
             r_px * k as f32,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(45, 212, 191, 40)),
+            Stroke::new(1.0, palette::tint(Color32::from_rgb(45, 212, 191), 40)),
             28,
         );
     }
@@ -3808,7 +3921,7 @@ fn paint_target_plane(
         painter,
         Pos2::new(rect.left(), center.y),
         Pos2::new(rect.right(), center.y),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 34)),
+        Stroke::new(1.0, palette::tint(Color32::from_rgb(56, 189, 248), 34)),
         6.0,
         6.0,
     );
@@ -3816,7 +3929,7 @@ fn paint_target_plane(
         painter,
         Pos2::new(center.x, rect.top()),
         Pos2::new(center.x, rect.bottom()),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 34)),
+        Stroke::new(1.0, palette::tint(Color32::from_rgb(56, 189, 248), 34)),
         6.0,
         6.0,
     );
@@ -3994,14 +4107,14 @@ impl ReplayTab {
         painter.rect_filled(
             filled,
             3.0,
-            Color32::from_rgba_unmultiplied(20, 96, 92, 155),
+            palette::tint(Color32::from_rgb(20, 96, 92), 155),
         );
 
         if !seq.performance.segments.is_empty() && !seq.performance.is_beam {
             let mid_y = track.center().y;
             painter.line_segment(
                 [Pos2::new(track.left(), mid_y), Pos2::new(track.right(), mid_y)],
-                Stroke::new(0.8, Color32::from_rgba_unmultiplied(148, 163, 184, 55)),
+                Stroke::new(0.8, palette::tint(Color32::from_rgb(148, 163, 184), 55)),
             );
         }
 
@@ -4057,7 +4170,7 @@ impl ReplayTab {
                             Pos2::new(x, track.bottom()),
                             Pos2::new(x, track.bottom() + 5.0),
                         ],
-                        Stroke::new(1.1, Color32::from_rgba_unmultiplied(148, 163, 184, 150)),
+                        Stroke::new(1.1, palette::tint(Color32::from_rgb(148, 163, 184), 150)),
                     );
                     let align = if s == 0 {
                         Align2::LEFT_TOP
@@ -4079,7 +4192,7 @@ impl ReplayTab {
                             Pos2::new(x, track.bottom()),
                             Pos2::new(x, track.bottom() + 3.0),
                         ],
-                        Stroke::new(0.8, Color32::from_rgba_unmultiplied(100, 116, 139, 95)),
+                        Stroke::new(0.8, palette::tint(Color32::from_rgb(100, 116, 139), 95)),
                     );
                 }
             }
@@ -4145,7 +4258,7 @@ impl ReplayTab {
                         Pos2::new(hx, track.top() - 4.0),
                         Pos2::new(hx, track.bottom() + 4.0),
                     ],
-                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(241, 245, 249, 170)),
+                    Stroke::new(1.2, palette::tint(Color32::from_rgb(241, 245, 249), 170)),
                 );
 
                 let tip_text = if let Some(ev_idx) = *hovered_event {
@@ -4261,7 +4374,7 @@ pub fn aimlabs_time_gradient_color(recency: f32) -> Color32 {
 }
 
 fn paint_crosshair(painter: &egui::Painter, c: Pos2, arm: f32, gap: f32) {
-    let stroke = Stroke::new(1.4, Color32::from_rgba_unmultiplied(226, 232, 240, 210));
+    let stroke = Stroke::new(1.4, palette::tint(Color32::from_rgb(226, 232, 240), 210));
     for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
         painter.line_segment(
             [
@@ -4271,7 +4384,7 @@ fn paint_crosshair(painter: &egui::Painter, c: Pos2, arm: f32, gap: f32) {
             stroke,
         );
     }
-    painter.circle_filled(c, 1.6, Color32::from_rgba_unmultiplied(226, 232, 240, 230));
+    painter.circle_filled(c, 1.6, palette::tint(Color32::from_rgb(226, 232, 240), 230));
 }
 
 fn paint_event_marker(
@@ -4283,12 +4396,7 @@ fn paint_event_marker(
     lang: UiLang,
 ) {
     let a = |c: Color32| -> Color32 {
-        Color32::from_rgba_unmultiplied(
-            (c.r() as f32 * alpha) as u8,
-            (c.g() as f32 * alpha) as u8,
-            (c.b() as f32 * alpha) as u8,
-            (255.0 * alpha) as u8,
-        )
+        palette::tint(c, (255.0 * alpha.clamp(0.0, 1.0)).round() as u8)
     };
     match kind {
         KIND_KILL => {
@@ -5642,5 +5750,232 @@ mod tests {
         assert!(drawn_past.is_empty());
         let visible_past = recent_event_marker_indices(&seq, &drawn_past, 7000.0, 10_000.0);
         assert_eq!(visible_past.len(), 700);
+    }
+
+    /// QA-BUG-020：底部「上一/下一空枪、上/下次击杀」走 `jump_to_event`，未清空
+    /// `trace2d_selected_kill`；2D 轨迹模式下残留的选中击杀区间循环会把播放头拉回击杀起点，
+    /// 使跳转按钮失效（其它导航入口均已显式清空）。
+    #[test]
+    fn qa_bug_020_jump_to_event_must_clear_trace2d_selected_kill() {
+        let mut replay = sample_replay(triple_frames());
+        replay.events.push(ReplayCombatEvent {
+            t_offset_ms: 5000,
+            event_kind: KIND_KILL,
+            target_uid: 1,
+            plane_du_mm: 0,
+            plane_dv_mm: 0,
+            pitch_centi_deg: 0,
+            yaw_centi_deg: 0,
+        });
+        let seq = ReplaySequence::build(&replay);
+        let mut tab = ReplayTab::new();
+        tab.trace2d_selected_kill = Some(7);
+        tab.playhead_ms = 1000.0;
+        tab.jump_to_event(&seq, KIND_KILL, true, MISS_LEAD_MS, true);
+        println!(
+            "[QA-BUG-020] playhead={} selected_kill={:?}",
+            tab.playhead_ms, tab.trace2d_selected_kill
+        );
+        assert!(
+            tab.trace2d_selected_kill.is_none(),
+            "jump_to_event 后 trace2d_selected_kill 仍为 {:?}，2D 模式会继续按选中击杀区间循环并覆盖跳转结果",
+            tab.trace2d_selected_kill
+        );
+    }
+
+    /// QA-BUG-021：双局并排回放 900×760@1.35x 下，两栏各自约 330pt 宽，
+    /// 页眉左文本（角色 + Score + Acc + 时间戳）无像素省略，右时钟右对齐压住左文本。
+    #[test]
+    fn qa_bug_021_dual_replay_header_texts_must_not_overlap_narrow_large_font() {
+        let seq = ReplaySequence::build(&sample_replay(triple_frames()));
+        let cmp_seq = ReplaySequence::build(&sample_replay(triple_frames()));
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.timestamp_utc = "2026-12-15T12:00:00Z".to_string();
+        report.session_meta.integrity_check.official_score = 1234.5;
+        report.overall_summary.accuracy_pct = 85.2;
+        let path = std::path::Path::new("run_a.json");
+        let size = Vec2::new(900.0, 760.0);
+
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |_ctx| {},
+        );
+        let applied = crate::gui::settings::apply_ui_font_scale_for_test(&ctx, 1.35);
+        assert!((applied - 1.35).abs() < 1e-3);
+        let mut tab = ReplayTab::new();
+        tab.compare_sync_enabled = true;
+        tab.sync_session(seq.duration_ms.max(cmp_seq.duration_ms) as f32, Some(path));
+        tab.sync_compare_session(Some(&cmp_seq));
+        let mut ctx_state = TabSharedContext {
+            selected_shot_id: &mut None,
+            requested_replay_shot: &mut None,
+            requested_tab: &mut None,
+            requested_session_path: &mut None,
+            current_session_path: Some(path),
+            all_sessions: &[],
+            lang: UiLang::Zh,
+            is_simple_mode: false,
+            insights: None,
+            requested_rating_page: &mut false,
+            requested_shot_jump: &mut None,
+            is_aggregated_view: false,
+            aggregated_run_count: 1,
+            replay: Some(&seq),
+            replay_error: None,
+            compare_report: Some(&report),
+            compare_replay: Some(&cmp_seq),
+        };
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tab.ui(ui, &report, &mut ctx_state);
+                });
+            },
+        );
+        let mut header_rects: Vec<(String, Rect)> = Vec::new();
+        let mut clock_rects: Vec<(String, Rect)> = Vec::new();
+        fn walk(
+            shape: &egui::Shape,
+            headers: &mut Vec<(String, Rect)>,
+            clocks: &mut Vec<(String, Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Vec(items) => {
+                    for item in items {
+                        walk(item, headers, clocks);
+                    }
+                }
+                egui::Shape::Text(t) => {
+                    let text = t.galley.text().to_string();
+                    let rect = Rect::from_min_size(
+                        t.pos,
+                        t.galley.size(),
+                    );
+                    if text.contains("当前对局") || text.contains("对比基准") {
+                        headers.push((text, rect));
+                    } else if text.starts_with("00:") && text.contains('/') {
+                        clocks.push((text, rect));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut header_rects, &mut clock_rects);
+        }
+        println!(
+            "[QA-BUG-021] headers={:?} clocks={:?}",
+            header_rects, clock_rects
+        );
+        assert!(!header_rects.is_empty() && !clock_rects.is_empty());
+        for (h_text, h_rect) in &header_rects {
+            for (c_text, c_rect) in &clock_rects {
+                if (h_rect.center().y - c_rect.center().y).abs() < 8.0 {
+                    assert!(
+                        !h_rect.intersects(*c_rect),
+                        "双栏回放页眉在 900×760@1.35x 重叠：header={h_text:?} {h_rect:?} vs clock={c_text:?} {c_rect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qa_bug_021_fpv_hud_and_legend_must_fit_narrow_large_font() {
+        let mut replay = sample_replay(triple_frames());
+        replay.scenario_name = "Very Long Scenario Name With Many Characters For Narrow Dual Replay Pane".to_string();
+        let seq = ReplaySequence::build(&replay);
+        let frame = seq.sample_at(0.0).expect("应能采样首帧");
+
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+        let size = Vec2::new(320.0, 260.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let applied = crate::gui::settings::apply_ui_font_scale_for_test(&ctx, 1.35);
+        assert!((applied - 1.35).abs() < 1e-3);
+
+        let hud_rect = Rect::from_min_size(Pos2::ZERO, size);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(hud_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_fpv_hud_and_legend(
+                        ui.painter(),
+                        hud_rect,
+                        &seq,
+                        &frame,
+                        250.0,
+                        103.0,
+                        FpvVisualConfig {
+                            show_room_scene: true,
+                            wall_rgb: [40, 44, 52],
+                            floor_rgb: [30, 34, 40],
+                            sky_rgb: [18, 20, 26],
+                            target_override_rgb: None,
+                            trail_mode: TrailGradientMode::VelocityGradient,
+                            show_next_kill_line: true,
+                            spatial_overlay_mode: SpatialOverlayMode::Off,
+                            fpv_look_yaw_off: 0.0,
+                            fpv_look_pitch_off: 0.0,
+                        },
+                        UiLang::Zh,
+                    );
+                });
+            },
+        );
+        let mut texts: Vec<(String, Rect)> = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_string(), Rect::from_min_size(t.pos, t.galley.size())));
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        assert!(texts.len() >= 4, "应绘制 HUD 与图例文本: {texts:?}");
+        for (txt, r) in &texts {
+            assert!(
+                r.right() <= hud_rect.right() + 0.5 && r.left() >= hud_rect.left() - 0.5,
+                "FPV HUD/图例越界: {txt:?} {r:?} vs {hud_rect:?}"
+            );
+        }
+        for i in 0..texts.len() {
+            for j in (i + 1)..texts.len() {
+                if (texts[i].1.center().y - texts[j].1.center().y).abs() < 8.0 {
+                    assert!(
+                        !texts[i].1.intersects(texts[j].1),
+                        "FPV HUD 同行文本重叠: {:?} vs {:?}",
+                        texts[i],
+                        texts[j]
+                    );
+                }
+            }
+        }
     }
 }

@@ -186,33 +186,51 @@ pub fn compute_beam_fatigue_segments(
 
         let mut fired_span = 0u32;
         let mut hit_span = 0u32;
+        let mut cur_weapon: Option<u64> = None;
+        let mut prev_fired = 0u32;
+        let mut prev_hit = 0u32;
         let mut first_idx: Option<usize> = None;
         let mut last_idx: Option<usize> = None;
 
-        for k in 0..frames.len() {
-            let t_s = frames[k].timestamp_ms * 1e-3;
+        for (k, f) in frames.iter().enumerate() {
+            let t_s = f.timestamp_ms * 1e-3;
             let in_window = if seg_i + 1 == num_segments {
                 t_s >= w_start && t_s <= w_end
             } else {
                 t_s >= w_start && t_s < w_end
             };
-            if in_window {
-                if first_idx.is_none() {
-                    first_idx = Some(k);
+            if !in_window {
+                continue;
+            }
+            if first_idx.is_none() {
+                first_idx = Some(k);
+            }
+            last_idx = Some(k);
+            if !f.weapon_counter_valid {
+                continue;
+            }
+            if let Some(prev_w) = cur_weapon {
+                if f.weapon_actor_id != 0 && prev_w != 0 && f.weapon_actor_id != prev_w {
+                    cur_weapon = Some(f.weapon_actor_id);
+                    prev_fired = f.shots_fired_total;
+                    prev_hit = f.shots_hit_total;
+                    continue;
                 }
-                last_idx = Some(k);
-                if k > 0 {
-                    if frames[k].shots_fired_total > frames[k - 1].shots_fired_total {
-                        fired_span = fired_span.saturating_add(
-                            frames[k].shots_fired_total - frames[k - 1].shots_fired_total,
-                        );
-                    }
-                    if frames[k].shots_hit_total > frames[k - 1].shots_hit_total {
-                        hit_span = hit_span.saturating_add(
-                            frames[k].shots_hit_total - frames[k - 1].shots_hit_total,
-                        );
-                    }
+                if f.shots_fired_total > prev_fired {
+                    fired_span = fired_span.saturating_add(f.shots_fired_total - prev_fired);
                 }
+                if f.shots_hit_total > prev_hit {
+                    hit_span = hit_span.saturating_add(f.shots_hit_total - prev_hit);
+                }
+                prev_fired = f.shots_fired_total;
+                prev_hit = f.shots_hit_total;
+                if prev_w == 0 && f.weapon_actor_id != 0 {
+                    cur_weapon = Some(f.weapon_actor_id);
+                }
+            } else {
+                cur_weapon = Some(f.weapon_actor_id);
+                prev_fired = f.shots_fired_total;
+                prev_hit = f.shots_hit_total;
             }
         }
 
@@ -240,7 +258,7 @@ pub fn compute_beam_fatigue_segments(
         segments.push(FatigueSegment {
             window_sec: [w_start - t_start_s, w_end - t_start_s],
             acc_pct: if fired_span > 0 {
-                (hit_span as f64 * 100.0 / fired_span as f64) as f32
+                ((hit_span as f64 * 100.0 / fired_span as f64) as f32).clamp(0.0, 100.0)
             } else {
                 0.0
             },

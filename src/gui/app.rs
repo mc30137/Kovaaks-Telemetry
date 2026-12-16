@@ -18,8 +18,9 @@ use eframe::egui::{
 
 use crate::collector::perf_watcher::{detect_kovaaks_game_dir, is_valid_kovaaks_game_dir};
 use crate::collector::sensitivity::{
-    compute_cm_per_360, detect_kovaaks_sensitivity, normalize_sens_scale, scale_display_name,
-    DetectedKovaaksSens, SensScale,
+    compute_cm_per_360_with_fov, detect_kovaaks_sensitivity, format_sens_for_scale,
+    from_cm_per_360_with_fov, max_cm_per_360_for_scale, normalize_sens_scale, scale_display_name,
+    to_cm_per_360_with_fov, DetectedKovaaksSens, SensScale,
 };
 use crate::gui::coach_export::{CoachExportPage, CoachPageAction};
 use crate::gui::history_shell::{
@@ -50,11 +51,11 @@ use crate::gui::pages::{
 };
 use crate::gui::replay_math::ReplaySequence;
 use crate::gui::replay_panel::ReplayTab;
-use crate::gui::sens_lab::{render_sens_lab_page, SensLabState};
+use crate::gui::sens_lab::{render_sens_lab_page, SensLabState, SensProfileSync};
 use crate::gui::settings::{
     ai_coach_dir_for_save_dir, apply_accent_preset, build_steam_launch_option,
     effective_daily_goal_runs, effective_ui_font_scale, effective_ui_mode, format_mouse_summary,
-    format_mousepad_summary, inspect_ai_coach_workspace, load_app_settings,
+    format_mousepad_summary, inspect_ai_coach_workspace, is_manual_zero_sens, load_app_settings,
     normalize_mousepad_glide, normalize_mousepad_surface, normalize_ui_font_scale,
     open_folder_in_explorer, open_folder_or_select_file, query_windows_autostart_enabled,
     query_windows_start_menu_pinned, resolve_data_save_dir, resolve_effective_sensitivity_meta,
@@ -155,6 +156,8 @@ pub struct AppSharedState {
     pub kovaaks_game_dir: PathBuf,
     /// 当前生效的纯客观物理灵敏度元数据（随设置更新并注入新采集的 `session_meta.sensitivity`）
     pub sensitivity_meta: Option<SensitivityMeta>,
+    /// 用户设置的水平 FOV（°；`0.0` 表示按游戏比例默认 FOV），供后台 live ini 探测与结算换算保持同口径
+    pub fov_deg: f32,
     /// 后台托盘与 KovaaK's 进程监控无锁控制句柄
     pub monitor: Arc<MonitorControl>,
     /// 后台采集器的最新运行期诊断提示（无故障时为 `None`）
@@ -175,6 +178,7 @@ impl Default for AppSharedState {
             active_sessions_dir: PathBuf::new(),
             kovaaks_game_dir: PathBuf::new(),
             sensitivity_meta: None,
+            fov_deg: 0.0,
             monitor: Arc::new(MonitorControl::default()),
             collector_diagnostic: None,
             resolved_game_dir: None,
@@ -285,6 +289,9 @@ pub struct KovaaksCoachApp {
     dpi_input: String,
     sens_input: String,
     sens_scale_input: String,
+    fov_input: String,
+    settings_base_cm: Option<f64>,
+    settings_sens_warning: Option<String>,
     grip_style_input: String,
     mouse_model_input: String,
     mouse_weight_input: String,
@@ -639,7 +646,9 @@ impl KovaaksCoachApp {
         } else {
             "800".to_string()
         };
-        let sens_input = if settings.horizontal_sens > 0.0 {
+        let sens_input = if (settings.horizontal_sens > 0.0 && settings.horizontal_sens.is_finite())
+            || is_manual_zero_sens(&settings, detected_sens.as_ref())
+        {
             format!("{:.4}", settings.horizontal_sens)
         } else if let Some(ref d) = detected_sens {
             format!("{:.4}", d.horizontal_sens)
@@ -653,6 +662,20 @@ impl KovaaksCoachApp {
         } else {
             "valorant".to_string()
         };
+        let fov_input = if settings.fov_deg.is_finite()
+            && (60.0..=140.0).contains(&settings.fov_deg)
+        {
+            format!("{:.0}", settings.fov_deg)
+        } else {
+            SensScale::from_config_str(&sens_scale_input)
+                .default_fov()
+                .map(|f| format!("{:.0}", f))
+                .unwrap_or_else(|| "103".to_string())
+        };
+        let settings_base_cm = cached_sensitivity_meta
+            .as_ref()
+            .map(|m| m.cm_per_360 as f64)
+            .filter(|&c| c.is_finite() && c > 0.0);
         let grip_style_input = if settings.grip_style.trim().is_empty() {
             "relaxed_claw".to_string()
         } else {
@@ -696,6 +719,9 @@ impl KovaaksCoachApp {
             if guard.sensitivity_meta.is_none() {
                 guard.sensitivity_meta = cached_sensitivity_meta.clone();
             }
+            if guard.fov_deg <= 0.0 && settings.fov_deg.is_finite() && settings.fov_deg > 0.0 {
+                guard.fov_deg = settings.fov_deg;
+            }
         }
         let mut coach_export_page = CoachExportPage::default();
         coach_export_page.reload_state(&data_save_dir);
@@ -716,6 +742,9 @@ impl KovaaksCoachApp {
             dpi_input,
             sens_input,
             sens_scale_input,
+            fov_input,
+            settings_base_cm,
+            settings_sens_warning: None,
             grip_style_input,
             mouse_model_input,
             mouse_weight_input,
@@ -822,6 +851,7 @@ impl KovaaksCoachApp {
             } else {
                 "800".to_string()
             },
+            fov_deg: self.settings.fov_deg,
             grip_style: if self.grip_style_input.trim().is_empty() {
                 "relaxed_claw".to_string()
             } else {
@@ -1045,11 +1075,37 @@ impl KovaaksCoachApp {
         self.cached_sensitivity_meta =
             resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
         if let Some(ref meta) = self.cached_sensitivity_meta {
-            self.sens_lab_state.apply_live_sensitivity(meta);
+            if meta.source != "manual_settings" {
+                self.sens_input = format!("{:.4}", meta.horizontal_sens);
+                self.sens_scale_input = meta.sens_scale.clone();
+                if !(self.settings.fov_deg.is_finite()
+                    && (60.0..=140.0).contains(&self.settings.fov_deg))
+                {
+                    let sc_enum = SensScale::from_config_str(&meta.sens_scale);
+                    self.fov_input = sc_enum
+                        .default_fov()
+                        .map(|f| format!("{:.0}", f))
+                        .unwrap_or_else(|| "103".to_string());
+                }
+            }
+        }
+        self.settings_base_cm = self
+            .cached_sensitivity_meta
+            .as_ref()
+            .map(|m| m.cm_per_360 as f64)
+            .filter(|&c| c.is_finite() && c > 0.0);
+        self.settings_sens_warning = None;
+        if let Some(ref meta) = self.cached_sensitivity_meta {
+            self.sens_lab_state.apply_live_sensitivity(
+                meta,
+                self.settings.fov_deg,
+                self.settings_base_cm,
+            );
         }
         if let Ok(mut guard) = self.shared_state.lock() {
             guard.kovaaks_game_dir = custom_dir.clone().unwrap_or_default();
             guard.sensitivity_meta = self.cached_sensitivity_meta.clone();
+            guard.fov_deg = self.settings.fov_deg;
         }
         if ai_coach_dir_for_save_dir(&self.data_save_dir).is_dir() {
             let _ = sync_hardware_profile_to_ai_coach(
@@ -1078,7 +1134,17 @@ impl KovaaksCoachApp {
             self.sens_input = format!("{:.4}", d.horizontal_sens);
             self.sens_scale_input = d.sens_scale.clone();
             self.settings.horizontal_sens = 0.0;
+            self.settings.manual_sens_is_zero = false;
             self.settings.sens_scale = d.sens_scale.clone();
+            if !(self.settings.fov_deg.is_finite()
+                && (60.0..=140.0).contains(&self.settings.fov_deg))
+            {
+                let sc_enum = SensScale::from_config_str(&d.sens_scale);
+                self.fov_input = sc_enum
+                    .default_fov()
+                    .map(|f| format!("{:.0}", f))
+                    .unwrap_or_else(|| "103".to_string());
+            }
             if let Some(k_dpi) = d.dpi.filter(|&v| (100..=32000).contains(&v)) {
                 self.dpi_input = k_dpi.to_string();
                 self.settings.mouse_dpi = k_dpi;
@@ -1086,11 +1152,22 @@ impl KovaaksCoachApp {
             let _ = save_app_settings(&self.data_root, &self.settings);
             self.cached_sensitivity_meta =
                 resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
+            self.settings_base_cm = self
+                .cached_sensitivity_meta
+                .as_ref()
+                .map(|m| m.cm_per_360 as f64)
+                .filter(|&c| c.is_finite() && c > 0.0);
+            self.settings_sens_warning = None;
             if let Some(ref meta) = self.cached_sensitivity_meta {
-                self.sens_lab_state.apply_live_sensitivity(meta);
+                self.sens_lab_state.apply_live_sensitivity(
+                    meta,
+                    self.settings.fov_deg,
+                    self.settings_base_cm,
+                );
             }
             if let Ok(mut g) = self.shared_state.lock() {
                 g.sensitivity_meta = self.cached_sensitivity_meta.clone();
+                g.fov_deg = self.settings.fov_deg;
             }
             let extra = self
                 .cached_sensitivity_meta
@@ -1137,17 +1214,28 @@ impl KovaaksCoachApp {
                 self.settings.mouse_dpi = parsed_dpi;
             }
         }
+        let cur_scale = SensScale::from_config_str(&self.sens_scale_input);
         if sens_edited {
-            let parsed_sens = self
+            let parsed_sens_opt = self
                 .sens_input
                 .trim()
                 .parse::<f32>()
                 .ok()
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(0.0);
-            self.settings.horizontal_sens = parsed_sens;
+                .filter(|v| {
+                    v.is_finite() && (*v > 0.0 || (cur_scale.allows_zero_sens() && *v == 0.0))
+                });
+            self.settings.horizontal_sens = parsed_sens_opt.unwrap_or(0.0);
+            self.settings.manual_sens_is_zero =
+                matches!(parsed_sens_opt, Some(v) if v == 0.0 && cur_scale.allows_zero_sens());
+        } else if !cur_scale.allows_zero_sens() {
+            self.settings.manual_sens_is_zero = false;
         }
         self.settings.sens_scale = normalize_sens_scale(&self.sens_scale_input).to_string();
+        if let Ok(fov) = self.fov_input.trim().parse::<f32>() {
+            if fov.is_finite() && (60.0..=140.0).contains(&fov) {
+                self.settings.fov_deg = fov;
+            }
+        }
         self.settings.grip_style = self.grip_style_input.clone();
         self.settings.mouse_model = self.mouse_model_input.trim().to_string();
         if self.mouse_weight_input.trim().is_empty() {
@@ -1172,10 +1260,15 @@ impl KovaaksCoachApp {
             self.cached_sensitivity_meta =
                 resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
             if let Some(ref meta) = self.cached_sensitivity_meta {
-                self.sens_lab_state.apply_live_sensitivity(meta);
+                self.sens_lab_state.apply_live_sensitivity(
+                    meta,
+                    self.settings.fov_deg,
+                    self.settings_base_cm,
+                );
             }
             if let Ok(mut g) = self.shared_state.lock() {
                 g.sensitivity_meta = self.cached_sensitivity_meta.clone();
+                g.fov_deg = self.settings.fov_deg;
             }
             if ai_coach_dir_for_save_dir(&self.data_save_dir).is_dir() {
                 let _ = sync_hardware_profile_to_ai_coach(
@@ -1185,7 +1278,7 @@ impl KovaaksCoachApp {
                 );
             }
             self.hw_autosave_notice =
-                Some(tr(self.lang, "✓ 已自动保存", "✓ Auto-saved").to_string());
+                Some(tr(self.lang, "已自动保存", "Auto-saved").to_string());
         }
     }
 
@@ -1196,18 +1289,28 @@ impl KovaaksCoachApp {
             .parse::<u32>()
             .unwrap_or(800)
             .clamp(100, 32000);
-        let parsed_sens = self
+        let cur_scale = SensScale::from_config_str(&self.sens_scale_input);
+        let parsed_sens_opt = self
             .sens_input
             .trim()
             .parse::<f32>()
             .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(0.0);
+            .filter(|v| {
+                v.is_finite() && (*v > 0.0 || (cur_scale.allows_zero_sens() && *v == 0.0))
+            });
+        let parsed_sens = parsed_sens_opt.unwrap_or(0.0);
 
         self.settings.mouse_dpi = parsed_dpi;
         self.dpi_input = parsed_dpi.to_string();
         self.settings.horizontal_sens = parsed_sens;
+        self.settings.manual_sens_is_zero =
+            matches!(parsed_sens_opt, Some(v) if v == 0.0 && cur_scale.allows_zero_sens());
         self.settings.sens_scale = normalize_sens_scale(&self.sens_scale_input).to_string();
+        if let Ok(fov) = self.fov_input.trim().parse::<f32>() {
+            if fov.is_finite() && (60.0..=140.0).contains(&fov) {
+                self.settings.fov_deg = fov;
+            }
+        }
         self.settings.grip_style = self.grip_style_input.clone();
         self.settings.mouse_model = self.mouse_model_input.trim().to_string();
         self.settings.mouse_weight_g = self
@@ -1235,13 +1338,18 @@ impl KovaaksCoachApp {
         self.cached_sensitivity_meta =
             resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
         if let Some(ref meta) = self.cached_sensitivity_meta {
-            self.sens_lab_state.apply_live_sensitivity(meta);
+            self.sens_lab_state.apply_live_sensitivity(
+                meta,
+                self.settings.fov_deg,
+                self.settings_base_cm,
+            );
         }
         if let Ok(mut g) = self.shared_state.lock() {
             g.sensitivity_meta = self.cached_sensitivity_meta.clone();
+            g.fov_deg = self.settings.fov_deg;
         }
         self.hw_autosave_notice =
-            Some(tr(self.lang, "✓ 已保存并同步", "✓ Saved & Synced").to_string());
+            Some(tr(self.lang, "已保存并同步", "Saved & Synced").to_string());
         match sync_hardware_profile_to_ai_coach(
             &self.data_save_dir,
             &self.settings,
@@ -1268,6 +1376,52 @@ impl KovaaksCoachApp {
                 ));
             }
             Err(err) => self.settings_feedback = Some((true, err)),
+        }
+    }
+
+    /// 消费灵敏度教练页回传的同步状态，统一更新设置页字段、落盘配置与全局缓存（不回写覆写 `sens_lab_state` 文本缓冲）。
+    fn apply_sens_profile_from_lab(&mut self, sync: SensProfileSync) {
+        let Some(s) = sync.horizontal_sens else {
+            // 换算失败（例如新比例最慢上限低于当前物理基准）：
+            // 绝不把新比例写入设置页输入框或落盘，避免后续无关硬件字段自动保存形成错配组合。
+            self.settings_sens_warning = self.sens_lab_state.conversion_warning.clone();
+            return;
+        };
+
+        self.dpi_input = sync.dpi.to_string();
+        self.sens_scale_input = sync.scale.as_key().to_string();
+        self.fov_input = format!("{:.0}", sync.fov_deg);
+        self.settings_base_cm = Some(sync.base_cm);
+
+        self.settings.mouse_dpi = sync.dpi;
+        self.settings.sens_scale = sync.scale.as_key().to_string();
+        if sync.scale.requires_fov()
+            && sync.fov_deg.is_finite()
+            && (60.0..=140.0).contains(&sync.fov_deg)
+        {
+            self.settings.fov_deg = sync.fov_deg;
+        }
+        self.sens_input = format_sens_for_scale(sync.scale, s as f64);
+        self.settings.horizontal_sens = s;
+        self.settings.manual_sens_is_zero = s == 0.0 && sync.scale.allows_zero_sens();
+        self.settings_sens_warning = None;
+
+        if save_app_settings(&self.data_root, &self.settings).is_ok() {
+            self.cached_sensitivity_meta =
+                resolve_effective_sensitivity_meta(&self.settings, self.detected_sens.as_ref());
+            if let Ok(mut g) = self.shared_state.lock() {
+                g.sensitivity_meta = self.cached_sensitivity_meta.clone();
+                g.fov_deg = self.settings.fov_deg;
+            }
+            if ai_coach_dir_for_save_dir(&self.data_save_dir).is_dir() {
+                let _ = sync_hardware_profile_to_ai_coach(
+                    &self.data_save_dir,
+                    &self.settings,
+                    self.detected_sens.as_ref(),
+                );
+            }
+            self.hw_autosave_notice =
+                Some(tr(self.lang, "已自动保存", "Auto-saved").to_string());
         }
     }
 
@@ -2890,6 +3044,7 @@ impl eframe::App for KovaaksCoachApp {
                     self.cached_sensitivity_meta.as_ref(),
                     cur_dpi,
                     &self.sens_scale_input,
+                    self.settings.fov_deg,
                     &self.grip_style_input,
                     &mouse_sum,
                     &pad_sum,
@@ -2897,9 +3052,8 @@ impl eframe::App for KovaaksCoachApp {
                     &self.mousepad_glide_input,
                     &mut self.sens_lab_state,
                 );
-                if let Some(new_dpi) = sens_actions.updated_dpi {
-                    self.dpi_input = new_dpi.to_string();
-                    self.auto_save_hardware_settings(false);
+                if let Some(sync) = sens_actions.synced_profile {
+                    self.apply_sens_profile_from_lab(sync);
                 }
             }
             PrimaryNavPage::Settings => {
@@ -4479,6 +4633,26 @@ impl KovaaksCoachApp {
                 let mut hw_changed = false;
                 let mut sens_edited = false;
 
+                let cur_scale_enum = SensScale::from_config_str(&self.sens_scale_input);
+                let cur_dpi_val = self
+                    .dpi_input
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&d| (100..=32000).contains(&d))
+                    .unwrap_or(800);
+                let cur_fov_val = self
+                    .fov_input
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|&f| f.is_finite() && (60.0..=140.0).contains(&f))
+                    .unwrap_or_else(|| cur_scale_enum.default_fov().unwrap_or(103.0));
+                let anchor_cm = self.settings_base_cm.or_else(|| {
+                    let s_val = self.sens_input.trim().parse::<f64>().ok()?;
+                    to_cm_per_360_with_fov(cur_scale_enum, s_val, cur_dpi_val as f64, cur_fov_val)
+                });
+
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("DPI:").size(12.0).color(palette::TEXT_PRIMARY));
                     let dpi_resp = ui.add(
@@ -4487,9 +4661,41 @@ impl KovaaksCoachApp {
                             .desired_width(68.0),
                     );
                     if dpi_resp.changed() {
-                        if let Ok(d) = self.dpi_input.trim().parse::<u32>() {
-                            if (100..=32000).contains(&d) {
+                        if let Ok(new_dpi) = self.dpi_input.trim().parse::<u32>() {
+                            if (100..=32000).contains(&new_dpi) {
                                 hw_changed = true;
+                                if let Some(cm) = anchor_cm {
+                                    self.settings_base_cm = Some(cm);
+                                    if let Some(new_s) = from_cm_per_360_with_fov(
+                                        cur_scale_enum,
+                                        cm,
+                                        new_dpi as f64,
+                                        cur_fov_val,
+                                    ) {
+                                        self.sens_input =
+                                            format_sens_for_scale(cur_scale_enum, new_s);
+                                        self.settings_sens_warning = None;
+                                    } else {
+                                        self.sens_input.clear();
+                                        self.settings_sens_warning = Some(
+                                            max_cm_per_360_for_scale(
+                                                cur_scale_enum,
+                                                new_dpi as f64,
+                                                cur_fov_val,
+                                            )
+                                            .map(|m| {
+                                                format!(
+                                                    "{} 在 {} DPI 下最慢仅支持 {:.2} cm/360°",
+                                                    cur_scale_enum.display_name(),
+                                                    new_dpi,
+                                                    m
+                                                )
+                                            })
+                                            .unwrap_or_default(),
+                                        );
+                                    }
+                                    sens_edited = true;
+                                }
                             }
                         }
                     }
@@ -4507,12 +4713,24 @@ impl KovaaksCoachApp {
                     if sens_resp.changed() {
                         hw_changed = true;
                         sens_edited = true;
+                        if let Ok(v) = self.sens_input.trim().parse::<f64>() {
+                            if let Some(cm) = to_cm_per_360_with_fov(
+                                cur_scale_enum,
+                                v,
+                                cur_dpi_val as f64,
+                                cur_fov_val,
+                            ) {
+                                self.settings_base_cm = Some(cm);
+                                self.settings_sens_warning = None;
+                            }
+                        }
                     }
                     ui.add_space(6.0);
                     let prev_scale = self.sens_scale_input.clone();
                     egui::ComboBox::from_id_source("settings_sens_scale_combo")
                         .selected_text(scale_display_name(&self.sens_scale_input))
-                        .width(205.0)
+                        .width(215.0)
+                        .height(320.0)
                         .show_ui(ui, |ui| {
                             for sc in SensScale::ALL_SELECTABLE {
                                 ui.selectable_value(
@@ -4524,14 +4742,112 @@ impl KovaaksCoachApp {
                         });
                     if self.sens_scale_input != prev_scale {
                         hw_changed = true;
+                        let new_scale = SensScale::from_config_str(&self.sens_scale_input);
+                        let new_fov = if new_scale.requires_fov() && !cur_scale_enum.requires_fov() {
+                            let df = new_scale.default_fov().unwrap_or(103.0);
+                            self.fov_input = format!("{:.0}", df);
+                            df
+                        } else {
+                            self.fov_input
+                                .trim()
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|&f| f.is_finite() && (60.0..=140.0).contains(&f))
+                                .unwrap_or_else(|| {
+                                    let df = new_scale.default_fov().unwrap_or(103.0);
+                                    if new_scale.requires_fov() {
+                                        self.fov_input = format!("{:.0}", df);
+                                    }
+                                    df
+                                })
+                        };
+                        if let Some(cm) = anchor_cm {
+                            self.settings_base_cm = Some(cm);
+                            if let Some(new_s) = from_cm_per_360_with_fov(
+                                new_scale,
+                                cm,
+                                cur_dpi_val as f64,
+                                new_fov,
+                            ) {
+                                self.sens_input = format_sens_for_scale(new_scale, new_s);
+                                self.settings_sens_warning = None;
+                            } else {
+                                self.sens_input.clear();
+                                self.settings_sens_warning = max_cm_per_360_for_scale(
+                                    new_scale,
+                                    cur_dpi_val as f64,
+                                    new_fov,
+                                )
+                                .map(|m| {
+                                    format!(
+                                        "{} 在 {} DPI 下最慢仅支持 {:.2} cm/360°（当前 {:.2} cm 超出范围）",
+                                        new_scale.display_name(),
+                                        cur_dpi_val,
+                                        m,
+                                        cm
+                                    )
+                                });
+                            }
+                            sens_edited = true;
+                        }
+                    }
+
+                    let eff_scale = SensScale::from_config_str(&self.sens_scale_input);
+                    if eff_scale.requires_fov() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("FOV:")
+                                .size(12.0)
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                        let fov_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.fov_input)
+                                .hint_text("103")
+                                .desired_width(48.0),
+                        );
+                        ui.label(RichText::new("°").size(12.0).color(palette::TEXT_MUTED));
+                        if fov_resp.changed() {
+                            if let Ok(new_fov) = self.fov_input.trim().parse::<f64>() {
+                                if new_fov.is_finite() && (60.0..=140.0).contains(&new_fov) {
+                                    hw_changed = true;
+                                    if let Some(cm) = anchor_cm {
+                                        self.settings_base_cm = Some(cm);
+                                        if let Some(new_s) = from_cm_per_360_with_fov(
+                                            eff_scale,
+                                            cm,
+                                            cur_dpi_val as f64,
+                                            new_fov,
+                                        ) {
+                                            self.sens_input =
+                                                format_sens_for_scale(eff_scale, new_s);
+                                            self.settings_sens_warning = None;
+                                        } else {
+                                            self.sens_input.clear();
+                                        }
+                                        sens_edited = true;
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     let live_dpi = self.dpi_input.trim().parse::<u32>().unwrap_or(800);
-                    let live_sens = self.sens_input.trim().parse::<f32>().unwrap_or(0.0);
-                    if let Some(cm) = compute_cm_per_360(live_dpi, live_sens, &self.sens_scale_input) {
+                    let live_sens = self.sens_input.trim().parse::<f32>().unwrap_or(-1.0);
+                    let live_fov = self
+                        .fov_input
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|f| f.is_finite() && (60.0..=140.0).contains(f))
+                        .unwrap_or_else(|| eff_scale.default_fov().unwrap_or(103.0) as f32);
+                    if let Some(cm) = compute_cm_per_360_with_fov(
+                        live_dpi,
+                        live_sens,
+                        &self.sens_scale_input,
+                        live_fov,
+                    ) {
                         render_mini_pill(ui, &format!("≈ {:.2} cm/360°", cm), palette::accent());
-                        let norm_sc = normalize_sens_scale(&self.sens_scale_input);
-                        if norm_sc != "cm360" && norm_sc != "in360" && live_dpi > 0 {
+                        if !eff_scale.is_physical_unit() && live_dpi > 0 && live_sens > 0.0 {
                             render_mini_pill(
                                 ui,
                                 &format!("eDPI {:.0}", live_dpi as f32 * live_sens),
@@ -4540,6 +4856,10 @@ impl KovaaksCoachApp {
                         }
                     }
                 });
+                if let Some(ref warn) = self.settings_sens_warning {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(warn).size(11.0).color(palette::AMBER));
+                }
 
                 ui.add_space(4.0);
                 egui::CollapsingHeader::new(
@@ -4984,7 +5304,15 @@ impl KovaaksCoachApp {
                         for (idx, (name, exists)) in checks.into_iter().enumerate() {
                             render_mini_pill(
                                 ui,
-                                &format!("{} {}", if exists { "✓" } else { "○" }, name),
+                                &format!(
+                                    "{} · {}",
+                                    if exists {
+                                        tr(lang, "就绪", "OK")
+                                    } else {
+                                        tr(lang, "缺失", "Missing")
+                                    },
+                                    name
+                                ),
                                 if exists {
                                     palette::GREEN
                                 } else {
@@ -5179,11 +5507,11 @@ impl KovaaksCoachApp {
                         ui.label(
                             RichText::new(match lang {
                                 UiLang::Zh => format!(
-                                    "✓ 当前已是最新版本（本地 {} / GitHub 最新 {}）",
+                                    "当前已是最新版本（本地 {} / GitHub 最新 {}）",
                                     local_tag, remote_tag
                                 ),
                                 UiLang::En => format!(
-                                    "✓ Up to date (Local {} / GitHub {})",
+                                    "Up to date (Local {} / GitHub {})",
                                     local_tag, remote_tag
                                 ),
                             })
@@ -5423,10 +5751,10 @@ impl KovaaksCoachApp {
                             .find(|(d, _)| d == day)
                             .map(|(_, c)| *c)
                             .unwrap_or(0);
-                        format!("{} ({}{}) ▾", day, cnt, run_unit)
+                        format!("{} ({}{})", day, cnt, run_unit)
                     }
                     None => format!(
-                        "{} ({}{}) ▾",
+                        "{} ({}{})",
                         tr(lang, "全部日期", "All Dates"),
                         self.sessions.len(),
                         run_unit
@@ -5447,24 +5775,54 @@ impl KovaaksCoachApp {
                     };
                     let btn_w = (ui.available_width() - clear_reserve).max(90.0);
                     let is_filtered = self.selected_date_filter.is_some();
-                    let btn = egui::Button::new(
-                        RichText::new(&selected_date_text)
-                            .size(type_scale::CAPTION)
-                            .color(if is_filtered {
-                                palette::accent()
-                            } else {
-                                palette::TEXT_PRIMARY
-                            }),
-                    )
-                    .fill(if is_filtered {
-                        palette::accent_soft(38)
-                    } else {
-                        palette::BG_CARD_ALT
-                    })
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(7.0))
-                    .min_size(Vec2::new(btn_w, 24.0));
-                    let resp = ui.add(btn);
+                    let (btn_rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(btn_w, 24.0), egui::Sense::click());
+                    if ui.is_rect_visible(btn_rect) {
+                        let bg = if is_filtered {
+                            palette::accent_soft(if resp.hovered() { 54 } else { 38 })
+                        } else if resp.hovered() {
+                            palette::BG_RAISED
+                        } else {
+                            palette::BG_CARD_ALT
+                        };
+                        let fg = if is_filtered {
+                            palette::accent()
+                        } else {
+                            palette::TEXT_PRIMARY
+                        };
+                        ui.painter().rect_filled(btn_rect, Rounding::same(7.0), bg);
+                        if resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                btn_rect,
+                                Rounding::same(7.0),
+                                Stroke::new(1.0, palette::border_accent()),
+                            );
+                        }
+                        let font = egui::FontId::proportional(type_scale::CAPTION);
+                        let max_lbl_w = (btn_rect.width() - 26.0).max(24.0);
+                        let mut lbl = selected_date_text.clone();
+                        let mut g = ui.painter().layout_no_wrap(lbl.clone(), font.clone(), fg);
+                        while g.size().x > max_lbl_w && lbl.chars().count() > 1 {
+                            lbl = lbl.trim_end_matches('…').to_string();
+                            lbl.pop();
+                            lbl.push('…');
+                            g = ui.painter().layout_no_wrap(lbl.clone(), font.clone(), fg);
+                        }
+                        ui.painter().galley(
+                            Pos2::new(
+                                btn_rect.left() + 8.0,
+                                btn_rect.center().y - g.size().y * 0.5,
+                            ),
+                            g,
+                            fg,
+                        );
+                        crate::gui::widgets::paint_caret_down(
+                            ui.painter(),
+                            Pos2::new(btn_rect.right() - 11.0, btn_rect.center().y),
+                            7.5,
+                            fg,
+                        );
+                    }
                     if resp.clicked() {
                         if self.sidebar_calendar_month.is_none() {
                             let seed_day = self
@@ -5856,7 +6214,7 @@ pub(crate) fn render_session_list_row(
         painter.rect_filled(
             rect,
             rounding,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+            palette::tint(Color32::WHITE, 12),
         );
     }
     if t > 0.002 {
@@ -6717,12 +7075,7 @@ fn render_session_comparison_bar(
                     .fill(if is_pb_selected {
                         palette::GOLD
                     } else {
-                        Color32::from_rgba_unmultiplied(
-                            palette::GOLD.r(),
-                            palette::GOLD.g(),
-                            palette::GOLD.b(),
-                            22,
-                        )
+                        palette::tint(palette::GOLD, 22)
                     })
                     .stroke(Stroke::new(1.0, palette::GOLD))
                     .rounding(Rounding::same(12.0));
@@ -6771,12 +7124,7 @@ fn render_session_comparison_bar(
                     .fill(if dual_replay_active && can_compare_replay {
                         palette::accent()
                     } else {
-                        Color32::from_rgba_unmultiplied(
-                            palette::accent().r(),
-                            palette::accent().g(),
-                            palette::accent().b(),
-                            if can_compare_replay { 22 } else { 8 },
-                        )
+                        palette::accent_soft(if can_compare_replay { 22 } else { 8 })
                     })
                     .stroke(Stroke::new(
                         1.0,
@@ -8246,7 +8594,7 @@ fn render_sidebar_calendar_popup(
         } else {
             (
                 palette::BG_CANVAS,
-                Stroke::new(0.6, Color32::from_rgba_unmultiplied(148, 159, 178, 25)),
+                Stroke::new(0.6, palette::tint(Color32::from_rgb(148, 159, 178), 25)),
                 palette::TEXT_MUTED,
             )
         };
@@ -10895,5 +11243,111 @@ mod tests {
         harness.click_text_exact("×");
         let _ = harness.frame(vec![]);
         assert!(!harness.app.history_shell.narrow_drawer_open);
+    }
+
+    /// QA-BUG-012：SensLab 换算失败（新比例最慢上限低于当前物理基准）时回传 `horizontal_sens=None`，
+    /// 但 `apply_sens_profile_from_lab` 仍落盘新 `sens_scale` 且保留旧 `settings.horizontal_sens`，
+    /// 产生「旧灵敏度套新比例」的错误 manual meta 推送给 shared_state / AI Coach 同步。
+    #[test]
+    fn qa_bug_012_sens_lab_failed_conversion_must_not_persist_stale_sens() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-qa-sens-").unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let mut settings = AppSettings::default();
+        settings.mouse_dpi = 800;
+        settings.horizontal_sens = 0.35;
+        settings.sens_scale = "valorant".to_string();
+        save_app_settings(dir.path(), &settings).unwrap();
+        let shared = Arc::new(Mutex::new(AppSharedState::default()));
+        let mut app = KovaaksCoachApp::new_with_ctx(
+            &egui::Context::default(),
+            shared,
+            sessions_dir,
+        );
+        app.detected_sens = None;
+        assert_eq!(app.settings.horizontal_sens, 0.35);
+
+        let mut lab = SensLabState::default();
+        lab.dpi_text = "800".to_string();
+        lab.scale = SensScale::Valorant;
+        lab.base_cm = 35.0;
+        let sync = lab
+            .on_scale_changed(SensScale::Gta5, 800)
+            .expect("应返回同步包");
+        println!(
+            "[QA-BUG-012] lab warning={:?} sync={:?}",
+            lab.conversion_warning, sync
+        );
+        assert!(sync.horizontal_sens.is_none(), "35cm 超出 GTA5@800DPI 最慢 34.84cm");
+        app.sens_lab_state = lab;
+        app.apply_sens_profile_from_lab(sync);
+        // 换算失败后修改无关外设字段并自动保存，不得把失败目标比例写回磁盘
+        app.grip_style_input = "palm".to_string();
+        app.auto_save_hardware_settings(false);
+
+        let reloaded = load_app_settings(dir.path());
+        println!(
+            "[QA-BUG-012] persisted scale={} sens={} sens_input={:?} meta={:?}",
+            reloaded.sens_scale,
+            reloaded.horizontal_sens,
+            app.sens_input,
+            app.cached_sensitivity_meta
+                .as_ref()
+                .map(|m| (m.source.clone(), m.sens_scale.clone(), m.horizontal_sens, m.cm_per_360))
+        );
+        assert_eq!(reloaded.sens_scale, "valorant");
+        assert!((reloaded.horizontal_sens - 0.35).abs() < 1e-6);
+        assert!(
+            app.cached_sensitivity_meta
+                .as_ref()
+                .is_none_or(|m| m.sens_scale == "valorant"),
+            "换算失败却产出旧灵敏度套新比例的错误 manual meta: {:?}",
+            app.cached_sensitivity_meta
+                .as_ref()
+                .map(|m| (m.source.as_str(), m.sens_scale.as_str(), m.horizontal_sens, m.cm_per_360))
+        );
+    }
+
+    /// QA-BUG-014：自动读取 KovaaK's（或更换游戏目录）把比例切为 FOV 联动游戏后，
+    /// `fov_input` 仍显示旧比例的默认值（如 103），与实际生效 meta 使用的默认 FOV（PUBG=90）不一致；
+    /// 后续任意硬件字段改动会把错误 FOV 静默落盘并改变换算结果。
+    #[test]
+    fn qa_bug_014_auto_detect_fov_input_must_match_effective_fov() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-qa-fov-").unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let fake_game = dir.path().join("FPSAimTrainer");
+        let sg = fake_game.join("Saved").join("SaveGames");
+        std::fs::create_dir_all(&sg).unwrap();
+        std::fs::write(
+            sg.join("PrimaryUserSettings.json"),
+            r#"{"floatSettings":{"EFloatSettingId::XSens":40.0},"stringSettings":{"EStringSettingId::SensScaleString":"PUBG"},"integerSettings":{"EIntegerSettingId::DPI":800}}"#,
+        )
+        .unwrap();
+
+        let shared = Arc::new(Mutex::new(AppSharedState::default()));
+        let mut app = KovaaksCoachApp::new_with_ctx(
+            &egui::Context::default(),
+            shared,
+            sessions_dir,
+        );
+        app.detected_sens = None;
+        // 初始为 Valorant（非 FOV 联动），fov_input 初始化为默认 103
+        println!("[QA-BUG-014] before: scale_input={} fov_input={}", app.sens_scale_input, app.fov_input);
+        app.settings.kovaaks_game_dir = fake_game.to_string_lossy().into_owned();
+        app.refresh_detected_sensitivity();
+        println!(
+            "[QA-BUG-014] after: scale_input={} fov_input={} meta={:?}",
+            app.sens_scale_input,
+            app.fov_input,
+            app.cached_sensitivity_meta
+                .as_ref()
+                .map(|m| (m.sens_scale.clone(), m.cm_per_360))
+        );
+        assert_eq!(app.sens_scale_input, "pubg", "应读取到 PUBG 比例");
+        assert_eq!(
+            app.fov_input, "90",
+            "自动读取切到 PUBG 后 FOV 输入框仍为过期的 103，而生效 meta 用 PUBG 默认 90 计算"
+        );
     }
 }

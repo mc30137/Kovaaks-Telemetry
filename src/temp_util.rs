@@ -109,14 +109,8 @@ impl AtomicTempFile {
                 Ok(())
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                if dest.exists() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "destination already exists",
-                    ));
-                }
-                fs::rename(&self.path, dest)?;
+            Err(e) if is_hard_link_unsupported(&e) => {
+                move_file_noclobber(&self.path, dest)?;
                 self.persisted = true;
                 Ok(())
             }
@@ -132,6 +126,64 @@ impl AtomicTempFile {
         fs::rename(&self.path, dest)?;
         self.persisted = true;
         Ok(())
+    }
+}
+
+fn is_hard_link_unsupported(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // FAT32 / exFAT / 部分网络共享对 CreateHardLinkW 返回
+        // ERROR_INVALID_FUNCTION (1) 或 ERROR_NOT_SUPPORTED (50)，
+        // 在 Windows stdlib 中未必映射为 ErrorKind::Unsupported。
+        if matches!(err.raw_os_error(), Some(1) | Some(50)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 不覆盖既有目标文件的原子移动回退（Windows 使用不带 `MOVEFILE_REPLACE_EXISTING` 的 `MoveFileExW`）。
+fn move_file_noclobber(src: &Path, dest: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let mut s_w: Vec<u16> = src.as_os_str().encode_wide().collect();
+        s_w.push(0);
+        let mut d_w: Vec<u16> = dest.as_os_str().encode_wide().collect();
+        d_w.push(0);
+        let ok = unsafe { MoveFileExW(s_w.as_ptr(), d_w.as_ptr(), 0) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(80) | Some(183)) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            ));
+        }
+        return Err(err);
+    }
+    #[cfg(not(windows))]
+    {
+        if dest.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            ));
+        }
+        fs::rename(src, dest)
     }
 }
 
@@ -268,5 +320,19 @@ mod tests {
         let kept_path = kept.keep();
         assert!(kept_path.is_dir());
         let _ = fs::remove_dir_all(&kept_path);
+    }
+
+    #[test]
+    fn move_file_noclobber_never_overwrites_existing() {
+        let dir = StagingTempDir::with_prefix("kw-noclobber-mv-").unwrap();
+        let dest = dir.path().join("target.json");
+        fs::write(&dest, b"original").unwrap();
+
+        let src = dir.path().join("incoming.tmp");
+        fs::write(&src, b"overwrite_attempt").unwrap();
+        let err = move_file_noclobber(&src, &dest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "original");
+        assert!(src.exists());
     }
 }

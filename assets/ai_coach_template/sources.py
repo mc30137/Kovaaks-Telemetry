@@ -15,6 +15,8 @@ from __future__ import annotations
 import glob
 import json
 import os
+import sys
+import zlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -206,44 +208,74 @@ def _scan_native_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
     if not os.path.isdir(NATIVE_RUNS_DIR):
         return entries
     for p in glob.glob(os.path.join(NATIVE_RUNS_DIR, "**", "*.krun.gz"), recursive=True):
-        cached = cache.get(p)
-        if cached:
-            e = dict(cached)
-            e["source_path"] = p
-            e["trace_path"] = p
+        try:
+            cached = cache.get(p)
+            if isinstance(cached, dict):
+                e = dict(cached)
+                w0_c = e.get("window_start_epoch_ms")
+                if not isinstance(w0_c, (int, float)) or isinstance(w0_c, bool) or not math.isfinite(w0_c):
+                    e["window_start_epoch_ms"] = 0
+                dur_c = e.get("duration_ms")
+                if not isinstance(dur_c, (int, float)) or isinstance(dur_c, bool) or not math.isfinite(dur_c):
+                    e["duration_ms"] = 60000
+                if not isinstance(e.get("scenario"), str):
+                    e["scenario"] = "?"
+                e["source_path"] = p
+                e["trace_path"] = p
+                entries.append(e)
+                continue
+            data = pp.parse_krun_gz(p)
+            if not isinstance(data, dict) or not data:
+                continue
+            st = data.get("stats")
+            if not isinstance(st, dict):
+                st = {}
+            pf = data.get("perf")
+            if pf is not None and not isinstance(pf, dict):
+                pf = None
+            sc = data.get("scenario") or st.get("scenario") or "?"
+            if not isinstance(sc, str):
+                sc = str(sc)
+            w0 = data.get("window_start_epoch_ms") or st.get("window_start_epoch_ms")
+            if not isinstance(w0, (int, float)) or isinstance(w0, bool) or not math.isfinite(w0):
+                w0 = 0
+            dur = data.get("duration_ms") or st.get("duration_ms") or 60000
+            if not isinstance(dur, (int, float)) or isinstance(dur, bool) or not math.isfinite(dur):
+                dur = 60000
+            dom = km.classify_domain(sc, st, pf)
+            records = data.get("records")
+            has_tr = isinstance(records, list) and len(records) >= 10
+            raw_facts = st.get("facts")
+            raw_summary = st.get("summary")
+            facts_dict = raw_facts if isinstance(raw_facts, dict) else {}
+            summary_dict = raw_summary if isinstance(raw_summary, dict) else {}
+            e = {
+                "source": "native",
+                "has_trace": has_tr,
+                "scenario": sc,
+                "domain": dom,
+                "window_start_epoch_ms": w0,
+                "duration_ms": dur,
+                "facts": facts_dict,
+                "summary": {
+                    k: summary_dict.get(k)
+                    for k in ("Horiz Sens", "Vert Sens", "Sens Scale", "DPI", "FOV", "FOVScale", "Resolution")
+                    if summary_dict.get(k)
+                },
+                "metrics": None,
+                "source_path": p,
+                "trace_path": p,
+                "csv_path": data.get("csv_path"),
+                "perf_path": data.get("perf_path"),
+            }
+            cache.put(p, {k: v for k, v in e.items() if k not in ("source_path", "trace_path")})
             entries.append(e)
+        except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, AttributeError, zlib.error) as exc:
+            print(f"[sources] 跳过损坏的 native run ({p}): {exc}", file=sys.stderr)
             continue
-        data = pp.parse_krun_gz(p)
-        if not data:
+        except Exception as exc:
+            print(f"[sources] 跳过解析失败的 native run ({p}): {exc}", file=sys.stderr)
             continue
-        st = data.get("stats") or {}
-        pf = data.get("perf")
-        sc = data.get("scenario") or st.get("scenario") or "?"
-        w0 = data.get("window_start_epoch_ms") or st.get("window_start_epoch_ms")
-        dur = data.get("duration_ms") or st.get("duration_ms") or 60000
-        dom = km.classify_domain(sc, st, pf)
-        has_tr = len(data.get("records") or []) >= 10
-        e = {
-            "source": "native",
-            "has_trace": has_tr,
-            "scenario": sc,
-            "domain": dom,
-            "window_start_epoch_ms": w0,
-            "duration_ms": dur,
-            "facts": st.get("facts") or {},
-            "summary": {
-                k: (st.get("summary") or {}).get(k)
-                for k in ("Horiz Sens", "Vert Sens", "Sens Scale", "DPI", "FOV", "FOVScale", "Resolution")
-                if (st.get("summary") or {}).get(k)
-            },
-            "metrics": None,
-            "source_path": p,
-            "trace_path": p,
-            "csv_path": data.get("csv_path"),
-            "perf_path": data.get("perf_path"),
-        }
-        cache.put(p, {k: v for k, v in e.items() if k not in ("source_path", "trace_path")})
-        entries.append(e)
     return entries
 
 
@@ -266,7 +298,7 @@ def _scan_ac_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
             continue
 
         meta = _load_json(mp)
-        if not meta:
+        if not isinstance(meta, dict) or not meta:
             continue
         w0 = meta.get("window_start_epoch_ms")
         sc = meta.get("scenario") or "?"
@@ -276,7 +308,7 @@ def _scan_ac_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
         has_vid = meta.get("video_state") == "attached" and bool(v_path) and os.path.exists(v_path)
 
         csv_p = meta.get("stats_path")
-        ss_obj = meta.get("stats_summary") or {}
+        ss_obj = meta.get("stats_summary") if isinstance(meta.get("stats_summary"), dict) else {}
         if not (csv_p and os.path.exists(csv_p)) and ss_obj.get("file_name"):
             cand = os.path.join(KOVAAK_STATS_DIR, ss_obj["file_name"])
             if os.path.exists(cand):
@@ -287,8 +319,8 @@ def _scan_ac_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
             if os.path.exists(cand):
                 perf_p = cand
 
-        ss = (meta.get("stats_summary") or {}).get("summary") or {}
-        cfg = (meta.get("stats_summary") or {}).get("config") or {}
+        ss = ss_obj.get("summary") if isinstance(ss_obj.get("summary"), dict) else {}
+        cfg = ss_obj.get("config") if isinstance(ss_obj.get("config"), dict) else {}
         facts = {
             "kills": pp._safe_int(ss.get("Kills"), 0),
             "deaths": pp._safe_int(ss.get("Deaths"), 0),
@@ -300,7 +332,8 @@ def _scan_ac_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
             "overshots": pp._safe_int(ss.get("Total Overshots"), 0),
             "damage_done": pp._safe_float(ss.get("Damage Done")),
         }
-        dur = (meta.get("alignment_summary") or {}).get("duration_ms") or 60000
+        align_obj = meta.get("alignment_summary") if isinstance(meta.get("alignment_summary"), dict) else {}
+        dur = align_obj.get("duration_ms") or 60000
         st_stub = {"facts": facts, "kills_rows": []}
         dom = km.classify_domain(sc, st_stub, None)
         e = {
@@ -455,15 +488,30 @@ def load_full_run(entry: Dict[str, Any], cache: Optional[CacheIndex] = None) -> 
     trace_meta: Dict[str, Any] = {}
 
     if src == "native":
-        kdata = pp.parse_krun_gz(entry["trace_path"])
-        if kdata:
-            stats_data = kdata.get("stats")
-            perf_data = kdata.get("perf")
-            records = kdata.get("records") or []
-            trace_meta = kdata.get("trace_meta") or {}
+        try:
+            kdata = pp.parse_krun_gz(entry["trace_path"])
+        except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, zlib.error) as exc:
+            print(f"[sources] 读取 native run 失败 ({entry.get('trace_path')}): {exc}", file=sys.stderr)
+            kdata = None
+        except Exception as exc:
+            print(f"[sources] 读取 native run 异常 ({entry.get('trace_path')}): {exc}", file=sys.stderr)
+            kdata = None
+        if isinstance(kdata, dict) and kdata:
+            raw_stats = kdata.get("stats")
+            stats_data = raw_stats if isinstance(raw_stats, dict) else None
+            raw_perf = kdata.get("perf")
+            perf_data = raw_perf if isinstance(raw_perf, dict) else None
+            raw_records = kdata.get("records")
+            records = raw_records if isinstance(raw_records, list) else []
+            raw_tmeta = kdata.get("trace_meta")
+            trace_meta = raw_tmeta if isinstance(raw_tmeta, dict) else {}
     elif src == "refleks":
-        rf = pp.parse_refleks_file(entry["trace_path"])
-        if rf:
+        try:
+            rf = pp.parse_refleks_file(entry["trace_path"])
+        except Exception as exc:
+            print(f"[sources] 读取 refleks run 失败 ({entry.get('trace_path')}): {exc}", file=sys.stderr)
+            rf = None
+        if isinstance(rf, dict) and rf:
             stats_data = rf.get("stats")
             perf_data = rf.get("perf")
             records = rf.get("records") or []

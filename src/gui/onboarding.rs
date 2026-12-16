@@ -14,7 +14,8 @@ use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Rounding, Str
 
 use crate::collector::perf_watcher::is_valid_kovaaks_game_dir;
 use crate::collector::sensitivity::{
-    compute_cm_per_360, normalize_sens_scale, scale_display_name, DetectedKovaaksSens,
+    compute_cm_per_360_with_fov, normalize_sens_scale, scale_display_name, DetectedKovaaksSens,
+    SensScale,
 };
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::settings::{find_grip_preset, AppUiMode, GRIP_PRESETS};
@@ -32,6 +33,7 @@ pub(crate) struct OnboardingState {
     pub save_dir_input: String,
     pub game_dir_input: String,
     pub dpi_input: String,
+    pub fov_deg: f32,
     pub grip_style: String,
     pub follow_kovaaks: bool,
     pub pin_start_menu_done: bool,
@@ -48,6 +50,7 @@ impl Default for OnboardingState {
             save_dir_input: String::new(),
             game_dir_input: String::new(),
             dpi_input: "800".to_string(),
+            fov_deg: 0.0,
             grip_style: "relaxed_claw".to_string(),
             follow_kovaaks: true,
             pin_start_menu_done: false,
@@ -93,7 +96,7 @@ pub(crate) fn render_onboarding_modal(
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
             ui.painter()
-                .rect_filled(rect, Rounding::ZERO, Color32::from_rgba_unmultiplied(6, 6, 8, 196));
+                .rect_filled(rect, Rounding::ZERO, palette::tint(Color32::from_rgb(6, 6, 8), 196));
         });
 
     let modal_w = (screen_rect.width() - 48.0).clamp(520.0, 690.0);
@@ -613,7 +616,13 @@ fn render_step_dpi_and_grip(
         let sens_summary = if let Some(d) = detected_sens {
             let eff_dpi = if parsed_dpi > 0 { parsed_dpi } else { 800 };
             let scale = normalize_sens_scale(&d.sens_scale);
-            let cm = compute_cm_per_360(eff_dpi, d.horizontal_sens, &scale)
+            let sc_enum = SensScale::from_config_str(scale);
+            let eff_fov = if state.fov_deg.is_finite() && (60.0..=140.0).contains(&state.fov_deg) {
+                state.fov_deg
+            } else {
+                sc_enum.default_fov().unwrap_or(103.0) as f32
+            };
+            let cm = compute_cm_per_360_with_fov(eff_dpi, d.horizontal_sens, scale, eff_fov)
                 .map(|v| format!("{:.2} cm/360°", v))
                 .unwrap_or_else(|| "—".to_string());
             format!(

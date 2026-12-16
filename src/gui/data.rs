@@ -1611,10 +1611,7 @@ pub(crate) fn normalize_scenario_key(name: &str) -> String {
 /// 解析合法的 `YYYY-MM-DD` 前缀（需满 10 字节且第 4/7 位为 `-`，其余为数字）
 fn parse_valid_day_str(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if s.len() < 10 {
-        return None;
-    }
-    let prefix = &s[..10];
+    let prefix = s.get(..10)?;
     let b = prefix.as_bytes();
     let valid = b[0..4].iter().all(|c| c.is_ascii_digit())
         && b[4] == b'-'
@@ -3227,5 +3224,28 @@ mod advanced_aggregation_tests {
         r.accuracy_heatmap.coordinate_system = "backfilled_rawinput_only_no_3d_target_pos".into();
         restore_fov_grid(&mut r);
         assert!(r.accuracy_heatmap.fov_zone_grid.is_none());
+    }
+}
+
+#[cfg(test)]
+mod audit_qa_probes {
+    use super::*;
+
+    /// QA-BUG-009：History 时间范围自定义输入框的非 ASCII 文本触发 `&s[..10]` 字节边界 panic。
+    #[test]
+    fn qa_bug_009_custom_date_filter_must_reject_non_ascii_without_panic() {
+        assert!(parse_valid_day_str("2026-11-中").is_none());
+        assert_eq!(
+            filter_same_scenario_entries(
+                &[],
+                "Scenario",
+                ScenarioTimeScope::CustomDateRange,
+                0,
+                "2026年11月",
+                "2026-12-01",
+            )
+            .len(),
+            0
+        );
     }
 }

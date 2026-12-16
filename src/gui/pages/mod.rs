@@ -57,13 +57,14 @@ pub(super) fn format_duration_compact(sec: f64) -> String {
 
 /// 将 `"YYYY-MM-DD"` 转为自公元 0 年起的连续天数，用于准确计算连续训练天数（Streak）
 pub(crate) fn parse_ymd_days(day: &str) -> Option<i64> {
-    let b = day.trim().as_bytes();
-    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+    let s = day.trim();
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' || !b[..10].is_ascii() {
         return None;
     }
-    let y: i64 = day[0..4].parse().ok()?;
-    let m: i64 = day[5..7].parse().ok()?;
-    let d: i64 = day[8..10].parse().ok()?;
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
@@ -192,4 +193,16 @@ mod tests {
         assert_eq!(days_in_month(2026, 12), 31);
     }
 
+}
+
+#[cfg(test)]
+mod audit_qa_probes {
+    use super::*;
+
+    /// QA-BUG-008：Overview / Rating 自定义日期输入框中的非 ASCII 文本触发 UTF-8 字节边界 panic。
+    #[test]
+    fn qa_bug_008_parse_ymd_days_must_reject_non_ascii_without_panic() {
+        assert_eq!(parse_ymd_days("2026-11-中"), None);
+        assert_eq!(parse_ymd_days("2026年11月"), None);
+    }
 }

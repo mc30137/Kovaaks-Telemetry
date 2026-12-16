@@ -209,23 +209,22 @@ impl UidAllocator {
 fn push_replay_frame(
     out_frames: &mut VecDeque<ReplayFrameTuple>,
     tuple: ReplayFrameTuple,
-    last_alive: &[u16],
-    last_reported_delta: &HashMap<u16, [i16; 3]>,
+    front_alive: &mut Vec<u16>,
+    front_delta: &mut HashMap<u16, [i16; 3]>,
     truncated_window: &mut bool,
 ) {
     out_frames.push_back(tuple);
-    if out_frames.len() > MAX_REPLAY_FRAMES && out_frames.pop_front().is_some() {
-        *truncated_window = true;
-        if let Some(new_front) = out_frames.front_mut() {
-            if new_front.4.is_empty() {
-                new_front.4 = last_alive.to_vec();
+    if out_frames.len() > MAX_REPLAY_FRAMES {
+        if let Some(popped) = out_frames.pop_front() {
+            *truncated_window = true;
+            if !popped.4.is_empty() {
+                *front_alive = popped.4;
             }
-            for (u, d) in last_reported_delta.iter() {
-                if !last_alive.contains(u) {
-                    continue;
-                }
-                if !new_front.5.iter().any(|(nu, _, _, _)| nu == u) {
-                    new_front.5.push((*u, d[0], d[1], d[2]));
+            for (uid, dx, dy, dz) in popped.5 {
+                if dx == 0 && dy == 0 && dz == 0 {
+                    front_delta.remove(&uid);
+                } else {
+                    front_delta.insert(uid, [dx, dy, dz]);
                 }
             }
         }
@@ -267,6 +266,10 @@ pub fn build_session_replay(
     let mut truncated_window = false;
     // 每个 target_uid 上一次写入 moved_deltas 的相对 anchor 偏移，实现零阶保持（Zero-Order Hold）。
     let mut last_reported_delta: HashMap<u16, [i16; 3]> = HashMap::new();
+    // 与队首同步推进的零阶保持状态：环形截断弹出旧队首时用它烘焙新队首，
+    // 确保新队首解码后严格等价于源窗口起点时刻，而非混入队尾的未来状态。
+    let mut front_alive: Vec<u16> = Vec::new();
+    let mut front_delta: HashMap<u16, [i16; 3]> = HashMap::new();
     // 上一次写入的主目标 UID 与相机朝向：桥接帧沿用它们以保持空洞期间的零阶保持状态
     let mut last_primary: u16 = 0;
     let mut last_cam_rot: Option<(i16, i16)> = None;
@@ -301,8 +304,8 @@ pub fn build_session_replay(
                     Vec::new(),
                     Vec::new(),
                 ),
-                &last_alive,
-                &last_reported_delta,
+                &mut front_alive,
+                &mut front_delta,
                 &mut truncated_window,
             );
             emitted_t_ms = emitted_t_ms.saturating_add(u16::MAX as u32);
@@ -395,8 +398,8 @@ pub fn build_session_replay(
                 alive_field,
                 moved,
             ),
-            &last_alive,
-            &last_reported_delta,
+            &mut front_alive,
+            &mut front_delta,
             &mut truncated_window,
         );
         last_cam_rot = Some((cur_pitch, cur_yaw));
@@ -411,6 +414,16 @@ pub fn build_session_replay(
     if truncated_window {
         if let Some(front) = out_frames.front_mut() {
             front.0 = 0;
+            if front.4.is_empty() {
+                front.4 = front_alive;
+            }
+            let existing_uids: std::collections::HashSet<u16> =
+                front.5.iter().map(|(nu, _, _, _)| *nu).collect();
+            for (u, d) in front_delta {
+                if !existing_uids.contains(&u) {
+                    front.5.push((u, d[0], d[1], d[2]));
+                }
+            }
         }
         let retained_sum: u32 = out_frames.iter().map(|f| f.dt_ms() as u32).sum();
         if let Some(last_t) = last_record_t {

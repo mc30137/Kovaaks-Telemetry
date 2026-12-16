@@ -28,7 +28,8 @@ from __future__ import annotations
 import json
 import os
 import sys
-from pathlib import Path
+import math
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
@@ -41,6 +42,11 @@ MAX_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_SOURCE_LINES = 4000
 #: 二进制探测：前 4KB 内出现 NUL 字节即视为非文本
 BINARY_SNIFF_BYTES = 4096
+#: 回放 2s 窗口最大数量（1800 * 2s = 1 小时，防止异常 duration_ms 导致挂死）
+MAX_REPLAY_2S_WINDOWS = 1800
+MAX_REPLAY_DURATION_MS = MAX_REPLAY_2S_WINDOWS * 2000
+#: L3 / 切片连续轨迹最大输出行数（防止极端参数导致循环挂死）
+MAX_REPLAY_L3_ROWS = 36000
 
 COLLIDER_KIND_LABELS: Dict[int, str] = {
     0: "Sphere（球体）",
@@ -84,7 +90,8 @@ def _resolve_inside_project(user_path: str) -> Tuple[Optional[Path], Optional[st
 
 def _is_binary(path: Path) -> bool:
     try:
-        chunk = path.read_bytes()[:BINARY_SNIFF_BYTES]
+        with path.open("rb") as f:
+            chunk = f.read(BINARY_SNIFF_BYTES)
     except OSError:
         return True
     return b"\x00" in chunk
@@ -94,13 +101,67 @@ def _error(message: str) -> Dict[str, Any]:
     return {"status": "error", "error": message}
 
 
-def _num(value: Any, digits: int = 4) -> Optional[float]:
-    """把 JSON 里的数值安全转成 float（None/字符串/NaN 均返回 None）。"""
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float(value: Any, default: Optional[float] = None) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return default
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if math.isnan(out) or math.isinf(out):
+        return default
+    return out
+
+
+def _safe_float_or(value: Any, default: float = 0.0) -> float:
+    out = _safe_float(value, None)
+    return out if out is not None else default
+
+
+def _is_safe_replay_filename(name: str) -> bool:
+    """仅允许纯文件名：拒绝路径分隔符、上级目录、驱动器前缀、NUL 字节或绝对路径。"""
+    if not name or name in (".", ".."):
+        return False
+    if any(ch in name for ch in ("/", "\\", ":", "\x00")):
+        return False
+    if ".." in name:
+        return False
+    if os.path.isabs(name) or Path(name).is_absolute():
+        return False
+    if PureWindowsPath(name).drive or PureWindowsPath(name).is_absolute():
+        return False
+    if Path(name).name != name:
+        return False
+    return True
+
+
+def _resolve_within_root(candidate: Path, root: Path) -> Optional[Path]:
+    """解析 candidate 并确认其位于 root 目录内（含防符号链接逃逸）。"""
+    try:
+        resolved = candidate.resolve()
+        root_resolved = root.resolve()
+    except OSError:
         return None
-    if out != out:  # NaN
+    if resolved == root_resolved or root_resolved in resolved.parents:
+        return resolved
+    return None
+
+
+def _num(value: Any, digits: int = 4) -> Optional[float]:
+    """把 JSON 里的数值安全转成 float（None/字符串/NaN/Inf 均返回 None）。"""
+    out = _safe_float(value, None)
+    if out is None:
         return None
     return round(out, digits)
 
@@ -134,17 +195,22 @@ def read_project_source(
         return out
     assert resolved is not None
 
+    try:
+        size = resolved.stat().st_size
+    except OSError as exc:
+        return {"status": "error", "error": f"读取失败：{exc}", "resolved_path": str(resolved)}
+
+    if size > MAX_SOURCE_BYTES:
+        return {
+            "status": "error",
+            "error": f"文件过大（{size} B > {MAX_SOURCE_BYTES} B），请改用指定行区间或分段工具",
+            "resolved_path": str(resolved),
+        }
+
     if _is_binary(resolved):
         return {"status": "error", "error": f"二进制文件不支持读取：{resolved}", "resolved_path": str(resolved)}
 
     try:
-        size = resolved.stat().st_size
-        if size > MAX_SOURCE_BYTES:
-            return {
-                "status": "error",
-                "error": f"文件过大（{size} B > {MAX_SOURCE_BYTES} B），请改用指定行区间或分段工具",
-                "resolved_path": str(resolved),
-            }
         text = resolved.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         return {"status": "error", "error": f"读取失败：{exc}", "resolved_path": str(resolved)}
@@ -154,14 +220,14 @@ def read_project_source(
 
     try:
         start = max(1, int(start_line))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return {"status": "error", "error": "start_line 必须是整数"}
     if end_line is None:
         end = total_lines
     else:
         try:
             end = min(total_lines, max(start, int(end_line)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return {"status": "error", "error": "end_line 必须是整数或 null"}
 
     if total_lines == 0:
@@ -212,28 +278,31 @@ def _grid_peak_summary(grid: Any) -> Optional[Dict[str, Any]]:
     cells = grid.get("cells")
     if not isinstance(cells, list) or not cells:
         return None
-    try:
-        grid_size = int(grid.get("grid_size") or 0)
-        extent_r = float(grid.get("extent_r") or 0.0)
-    except (TypeError, ValueError):
-        return None
+    grid_size = _safe_int(grid.get("grid_size"), 0)
+    extent_r = _safe_float_or(grid.get("extent_r"), 0.0)
     if grid_size <= 0 or len(cells) < grid_size * grid_size:
         return None
 
-    peak_idx = max(range(grid_size * grid_size), key=lambda i: int(cells[i] or 0))
+    peak_idx = max(range(grid_size * grid_size), key=lambda i: _safe_int(cells[i], 0))
     row, col = divmod(peak_idx, grid_size)
     peak_u = (col + 0.5) / grid_size * 2.0 * extent_r - extent_r
     peak_v = extent_r - (row + 0.5) / grid_size * 2.0 * extent_r
-    total = sum(int(v or 0) for v in cells)
-    peak_count = int(cells[peak_idx] or 0)
+    total = sum(max(0, _safe_int(v, 0)) for v in cells)
+    peak_count = max(0, _safe_int(cells[peak_idx], 0))
+    peak_share = ((peak_count * 10000) // total) / 100.0 if total > 0 else 0.0
     return {
         "grid_size": grid_size,
         "extent_r": round(extent_r, 2),
-        "total_samples": int(grid.get("total_samples") or 0),
-        "in_bounds_samples": int(grid.get("in_bounds_samples") or 0),
-        "peak_cell": {"row": row, "col": col, "u_r": round(peak_u, 2), "v_r": round(peak_v, 2)},
+        "total_samples": _safe_int(grid.get("total_samples"), 0),
+        "in_bounds_samples": _safe_int(grid.get("in_bounds_samples"), 0),
+        "peak_cell": {
+            "row": row,
+            "col": col,
+            "u_r": round(peak_u, 2) if math.isfinite(peak_u) else 0.0,
+            "v_r": round(peak_v, 2) if math.isfinite(peak_v) else 0.0,
+        },
         "peak_count": peak_count,
-        "peak_share_pct": round(100.0 * peak_count / total, 2) if total > 0 else 0.0,
+        "peak_share_pct": peak_share,
     }
 
 
@@ -244,28 +313,34 @@ def _directional_8way_summary(directional: Any, min_frames: int = 20) -> Optiona
     valid: List[Tuple[str, Dict[str, Any]]] = [
         (name, stat)
         for name, stat in directional.items()
-        if isinstance(stat, dict) and int(stat.get("sample_frames") or 0) >= min_frames
+        if isinstance(stat, dict) and _safe_int(stat.get("sample_frames"), 0) >= min_frames
     ]
     if not valid:
         return None
-    weakest = min(valid, key=lambda kv: float(kv[1].get("time_on_target_pct") or 100.0))
-    strongest = max(valid, key=lambda kv: float(kv[1].get("time_on_target_pct") or 0.0))
+    weakest = min(
+        valid,
+        key=lambda kv: (lambda v: v if v is not None else 100.0)(
+            _safe_float(kv[1].get("time_on_target_pct"), None)
+        ),
+    )
+    strongest = max(
+        valid,
+        key=lambda kv: (lambda v: v if v is not None else 0.0)(
+            _safe_float(kv[1].get("time_on_target_pct"), None)
+        ),
+    )
 
     def _one(item: Tuple[str, Dict[str, Any]]) -> Dict[str, Any]:
         name, stat = item
         return {
             "sector": name,
-            "sample_frames": int(stat.get("sample_frames") or 0),
+            "sample_frames": _safe_int(stat.get("sample_frames"), 0),
             "time_on_target_pct": _fmt_metric(stat.get("time_on_target_pct")),
             "velocity_gain_mean": _fmt_metric(stat.get("velocity_gain_mean")),
             "rmse_deg": _fmt_metric(stat.get("rmse_deg")),
         }
 
     return {"weakest": _one(weakest), "strongest": _one(strongest)}
-
-
-
-import math
 
 
 def _camera_basis_ue4(pitch_deg: float, yaw_deg: float) -> Tuple[List[float], List[float], List[float]]:
@@ -348,58 +423,90 @@ def _angular_speed_py(f_prev: Dict[str, Any], f_curr: Dict[str, Any]) -> float:
 
 def _rebuild_replay_frames_py(data: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[int, Dict[str, Any]]]:
     catalog: Dict[int, Dict[str, Any]] = {}
-    for m in data.get("target_catalog") or []:
-        if isinstance(m, dict) and m.get("target_uid") is not None:
-            catalog[int(m["target_uid"])] = m
-    cam_keys = sorted(
-        [
-            (int(k[0]), [float(k[1][0]), float(k[1][1]), float(k[1][2])])
-            for k in (data.get("cam_keys") or [])
-            if isinstance(k, list) and len(k) == 2 and isinstance(k[1], list) and len(k[1]) >= 3
-        ],
-        key=lambda x: x[0],
-    )
+    raw_catalog = data.get("target_catalog")
+    if isinstance(raw_catalog, list):
+        for m in raw_catalog:
+            if isinstance(m, dict) and m.get("target_uid") is not None:
+                try:
+                    catalog[int(m["target_uid"])] = m
+                except (TypeError, ValueError, OverflowError):
+                    continue
+    cam_keys: List[Tuple[int, List[float]]] = []
+    raw_cam_keys = data.get("cam_keys")
+    if isinstance(raw_cam_keys, list):
+        for k in raw_cam_keys:
+            if isinstance(k, list) and len(k) == 2 and isinstance(k[1], list) and len(k[1]) >= 3:
+                t_k = _safe_int(k[0], -1)
+                c0 = _safe_float(k[1][0], None)
+                c1 = _safe_float(k[1][1], None)
+                c2 = _safe_float(k[1][2], None)
+                if t_k >= 0 and c0 is not None and c1 is not None and c2 is not None:
+                    cam_keys.append((t_k, [c0, c1, c2]))
+    cam_keys.sort(key=lambda x: x[0])
     if not cam_keys:
-        orig = data.get("cam_origin_cm") or [0, 0, 0]
-        cam_keys = [(0, [float(orig[0]), float(orig[1]), float(orig[2])])]
+        orig = data.get("cam_origin_cm")
+        if isinstance(orig, list) and len(orig) >= 3:
+            cam_keys = [(0, [_safe_float_or(orig[0], 0.0), _safe_float_or(orig[1], 0.0), _safe_float_or(orig[2], 0.0)])]
+        else:
+            cam_keys = [(0, [0.0, 0.0, 0.0])]
 
     frames: List[Dict[str, Any]] = []
     alive: List[int] = []
     last_t = 0
     cam_idx = 0
     last_deltas: Dict[int, List[int]] = {}
-    for row in data.get("frames") or []:
+    raw_frames = data.get("frames")
+    if not isinstance(raw_frames, list):
+        return frames, catalog
+    for row in raw_frames:
         if not isinstance(row, list) or len(row) < 6:
             continue
-        dt_ms, pitch_cd, yaw_cd, primary_uid, alive_uids, moved_deltas = (
-            int(row[0]),
-            int(row[1]),
-            int(row[2]),
-            int(row[3]),
-            row[4],
-            row[5],
-        )
+        try:
+            dt_ms = int(row[0])
+            pitch_cd = int(row[1])
+            yaw_cd = int(row[2])
+            primary_uid = int(row[3])
+        except (TypeError, ValueError, OverflowError):
+            continue
+        alive_uids = row[4]
+        moved_deltas = row[5]
         last_t += max(0, dt_ms)
         if isinstance(alive_uids, list) and alive_uids:
-            alive = sorted(set(int(u) for u in alive_uids))
+            parsed_alive: List[int] = []
+            for u in alive_uids:
+                try:
+                    parsed_alive.append(int(u))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+            if parsed_alive:
+                alive = sorted(set(parsed_alive))
         if isinstance(moved_deltas, list):
             for md in moved_deltas:
                 if isinstance(md, list) and len(md) >= 4:
-                    last_deltas[int(md[0])] = [int(md[1]), int(md[2]), int(md[3])]
+                    try:
+                        last_deltas[int(md[0])] = [int(md[1]), int(md[2]), int(md[3])]
+                    except (TypeError, ValueError, OverflowError):
+                        continue
         while cam_idx + 1 < len(cam_keys) and cam_keys[cam_idx + 1][0] <= last_t:
             cam_idx += 1
         cam_pos = cam_keys[cam_idx][1]
         targets: Dict[int, List[float]] = {}
         for uid in alive:
-            anc = (catalog.get(uid) or {}).get("anchor_pos_cm") or [0, 0, 0]
+            anc = (catalog.get(uid) or {}).get("anchor_pos_cm")
+            if not isinstance(anc, list) or len(anc) < 3:
+                anc = [0.0, 0.0, 0.0]
             d = last_deltas.get(uid) or [0, 0, 0]
-            targets[uid] = [float(anc[0] + d[0]), float(anc[1] + d[1]), float(anc[2] + d[2])]
+            targets[uid] = [
+                _safe_float_or(_safe_float_or(anc[0], 0.0) + _safe_float_or(d[0], 0.0), 0.0),
+                _safe_float_or(_safe_float_or(anc[1], 0.0) + _safe_float_or(d[1], 0.0), 0.0),
+                _safe_float_or(_safe_float_or(anc[2], 0.0) + _safe_float_or(d[2], 0.0), 0.0),
+            ]
         frames.append(
             {
                 "t_ms": last_t,
                 "cam_pos": cam_pos,
-                "pitch_deg": round(pitch_cd * 0.01, 2),
-                "yaw_deg": round(yaw_cd * 0.01, 2),
+                "pitch_deg": round(_safe_float_or(pitch_cd, 0.0) * 0.01, 2),
+                "yaw_deg": round(_safe_float_or(yaw_cd, 0.0) * 0.01, 2),
                 "primary_uid": primary_uid,
                 "targets": targets,
             }
@@ -431,14 +538,24 @@ def _build_replay_ai_digest_py(
     """把 125Hz `.replay.json` 重建为高信息密度、低 Token 的 AI 教练时序摘要与微距回放切片。"""
     tier_u = (tier or "L2").strip().upper()
     frames, catalog = _rebuild_replay_frames_py(replay_data)
-    duration_ms = int(replay_data.get("duration_ms") or (frames[-1]["t_ms"] if frames else 0))
-    events = replay_data.get("events") or []
+    step_ms = 2000
+    max_frame_t = max((int(f["t_ms"]) for f in frames), default=0)
+    raw_duration_ms = _safe_int(replay_data.get("duration_ms"), 0)
+    if raw_duration_ms <= 0:
+        duration_ms = max_frame_t
+    elif max_frame_t > 0:
+        # 用 frames 实际最大时间戳（允许末尾最后一个窗口余量）钳制异常偏大的 duration_ms
+        duration_ms = min(raw_duration_ms, max_frame_t + step_ms)
+    else:
+        duration_ms = raw_duration_ms
+    duration_ms = max(0, min(duration_ms, MAX_REPLAY_DURATION_MS))
+    raw_events = replay_data.get("events")
+    events = raw_events if isinstance(raw_events, list) else []
 
     # 1. 2秒级节奏时间轴
     pacing_2s: List[Dict[str, Any]] = []
-    step_ms = 2000
     w0 = 0
-    while w0 < duration_ms and frames:
+    while w0 < duration_ms and frames and len(pacing_2s) < MAX_REPLAY_2S_WINDOWS:
         w1 = min(w0 + step_ms, duration_ms)
         is_last_window = w1 >= duration_ms
         w_frames = [f for f in frames if w0 <= f["t_ms"] <= w1]
@@ -456,25 +573,26 @@ def _build_replay_ai_digest_py(
                 off = _project_ray_to_target_plane_py(fc["cam_pos"], tpos, fc["pitch_deg"], fc["yaw_deg"])
                 if off:
                     valid_proj_cnt += 1
+                    r_val = _safe_float_or(meta.get("radius_cm"), 45.0)
+                    h_val = _safe_float_or(meta.get("half_height_cm"), r_val)
                     _, _, rn = _shape_r_norm_py(
                         off[0],
                         off[1],
-                        float(meta.get("radius_cm") or 45.0),
-                        float(meta.get("half_height_cm") or meta.get("radius_cm") or 45.0),
-                        int(meta.get("collider_kind") or 0),
+                        r_val,
+                        h_val,
+                        _safe_int(meta.get("collider_kind"), 0),
                     )
                     if rn <= 1.0:
                         on_cnt += 1
-        w_evs = [
-            e
-            for e in events
-            if isinstance(e, dict)
-            and (
-                w0 <= int(e.get("t_offset_ms") or 0) <= w1
-                if is_last_window
-                else w0 <= int(e.get("t_offset_ms") or 0) < w1
-            )
-        ]
+        w_evs = []
+        for e in events:
+            if not isinstance(e, dict):
+                continue
+            ev_t = _safe_int(e.get("t_offset_ms"), -1)
+            if ev_t < 0:
+                continue
+            if (w0 <= ev_t <= w1) if is_last_window else (w0 <= ev_t < w1):
+                w_evs.append(e)
         pacing_row: Dict[str, Any] = {
             "window_s": f"{w0/1000:.0f}-{w1/1000:.0f}s",
             "avg_spd_deg_s": round(sum(spds) / len(spds), 1) if spds else 0.0,
@@ -492,15 +610,15 @@ def _build_replay_ai_digest_py(
     misses = [e for e in events if isinstance(e, dict) and e.get("event_kind") == 0]
     micro_replays: List[Dict[str, Any]] = []
     if misses and frames and tier_u in ("L2", "L3"):
-        limit = max(1, min(int(max_micro_replays or 15), 40))
+        limit = max(1, min(_safe_int(max_micro_replays, 15), 40))
         stride = max(1, len(misses) // limit)
         for ev in misses[::stride][:limit]:
-            t0 = float(ev.get("t_offset_ms") or 0.0)
-            uid = int(ev.get("target_uid") or 0)
+            t0 = _safe_float_or(ev.get("t_offset_ms"), 0.0)
+            uid = _safe_int(ev.get("target_uid"), 0)
             meta = catalog.get(uid) or {}
-            r_cm = float(meta.get("radius_cm") or 45.0)
-            h_cm = float(meta.get("half_height_cm") or r_cm)
-            ckind = int(meta.get("collider_kind") or 0)
+            r_cm = _safe_float_or(meta.get("radius_cm"), 45.0)
+            h_cm = _safe_float_or(meta.get("half_height_cm"), r_cm)
+            ckind = _safe_int(meta.get("collider_kind"), 0)
 
             fa = _find_frame_at_ms_py(frames, max(0.0, t0 - 160.0))
             fb = _find_frame_at_ms_py(frames, t0)
@@ -545,8 +663,10 @@ def _build_replay_ai_digest_py(
 
     # 3. 若请求了 L3 或指定了 [start_sec, end_sec] 区间，附带紧凑 CSV 连续预投影轨迹流
     if (tier_u == "L3" or start_sec is not None or end_sec is not None) and frames:
-        s_ms = max(0.0, float(start_sec or 0.0) * 1000.0)
-        e_ms = min(float(duration_ms), float(end_sec * 1000.0) if end_sec is not None else float(duration_ms))
+        s_sec_val = _safe_float(start_sec, 0.0) if start_sec is not None else 0.0
+        e_sec_val = _safe_float(end_sec, None) if end_sec is not None else None
+        s_ms = max(0.0, min(float(duration_ms), (s_sec_val if s_sec_val is not None else 0.0) * 1000.0))
+        e_ms = max(0.0, min(float(duration_ms), e_sec_val * 1000.0 if e_sec_val is not None else float(duration_ms)))
         if s_ms > e_ms:
             s_ms, e_ms = e_ms, s_ms
         # 指定短窗口(<=10s)时提供 125Hz 逐帧精度；整局 L3 提供 10Hz(100ms) 连续采样以节省 Token
@@ -554,7 +674,8 @@ def _build_replay_ai_digest_py(
         csv_lines = ["t_s,pitch_deg,yaw_deg,aim_spd_deg_s,primary_uid,u_r,v_r,r_norm,on_target,alive_cnt"]
         t_cur = s_ms
         prev_f = _find_frame_at_ms_py(frames, s_ms)
-        while t_cur <= e_ms + 1e-3:
+        l3_rows = 0
+        while t_cur <= e_ms + 1e-3 and l3_rows < MAX_REPLAY_L3_ROWS:
             fc = _find_frame_at_ms_py(frames, t_cur)
             if fc:
                 aspd = _angular_speed_py(prev_f, fc) if prev_f else 0.0
@@ -564,12 +685,14 @@ def _build_replay_ai_digest_py(
                 if tpos and meta:
                     off = _project_ray_to_target_plane_py(fc["cam_pos"], tpos, fc["pitch_deg"], fc["yaw_deg"])
                     if off:
+                        r_val = _safe_float_or(meta.get("radius_cm"), 45.0)
+                        h_val = _safe_float_or(meta.get("half_height_cm"), r_val)
                         ur, vr, rn = _shape_r_norm_py(
                             off[0],
                             off[1],
-                            float(meta.get("radius_cm") or 45.0),
-                            float(meta.get("half_height_cm") or meta.get("radius_cm") or 45.0),
-                            int(meta.get("collider_kind") or 0),
+                            r_val,
+                            h_val,
+                            _safe_int(meta.get("collider_kind"), 0),
                         )
                         u_s, v_s, r_s, on_s = f"{ur:+.2f}", f"{vr:+.2f}", f"{rn:.2f}", ("1" if rn <= 1.0 else "0")
                     else:
@@ -580,6 +703,7 @@ def _build_replay_ai_digest_py(
                     f"{t_cur/1000.0:.2f},{fc['pitch_deg']:+.2f},{fc['yaw_deg']:+.2f},{aspd:.1f},{puid},{u_s},{v_s},{r_s},{on_s},{len(fc['targets'])}"
                 )
                 prev_f = fc
+            l3_rows += 1
             t_cur += step
         out["continuous_trajectory_csv"] = "\n".join(csv_lines)
 
@@ -597,34 +721,68 @@ def _replay_summary(
     """读取回放侧车摘要，并按 replay_tier (L1/L2/L3) 提取 2s 节奏流、空枪前 350ms 微距回放或连续轨迹。"""
     if not isinstance(replay_name, str) or not replay_name.strip():
         return None
-    sidecar = report_path.parent / replay_name
-    sidecar_source = "same_dir"
-    if not sidecar.is_file():
+    clean_name = replay_name.strip()
+    if not _is_safe_replay_filename(clean_name):
+        return {
+            "file": replay_name,
+            "exists": False,
+            "sidecar_source": "rejected",
+            "error": "非法 replay_file：仅允许纯文件名，拒绝路径分隔符、上级目录、驱动器前缀或绝对路径",
+        }
+
+    root = project_root()
+    cand_same = report_path.parent / clean_name
+    resolved_same = _resolve_within_root(cand_same, root)
+    if resolved_same is None:
+        return {
+            "file": replay_name,
+            "exists": False,
+            "sidecar_source": "rejected",
+            "error": f"replay_file 路径越界：不在项目根目录 {root} 内",
+        }
+
+    sidecar: Optional[Path] = None
+    sidecar_source = "missing"
+    if resolved_same.is_file():
+        sidecar = resolved_same
+        sidecar_source = "same_dir"
+    else:
         # 兼容从 exported_sessions/<date>/ 回退到 output/sessions/<date>/ 查找同文件名侧车
-        alt = project_root() / "output" / "sessions" / report_path.parent.name / replay_name
-        if alt.is_file():
-            sidecar = alt
-            sidecar_source = "fallback_sessions_dir"
-        else:
-            sidecar_source = "missing"
+        parent_name = report_path.parent.name
+        if _is_safe_replay_filename(parent_name):
+            cand_alt = root / "output" / "sessions" / parent_name / clean_name
+            resolved_alt = _resolve_within_root(cand_alt, root)
+            if resolved_alt is None:
+                return {
+                    "file": replay_name,
+                    "exists": False,
+                    "sidecar_source": "rejected",
+                    "error": f"replay_file 路径越界：不在项目根目录 {root} 内",
+                }
+            if resolved_alt.is_file():
+                sidecar = resolved_alt
+                sidecar_source = "fallback_sessions_dir"
+
     summary: Dict[str, Any] = {
-        "file": replay_name,
-        "exists": sidecar.is_file(),
+        "file": clean_name,
+        "exists": sidecar is not None and sidecar.is_file(),
         "sidecar_source": sidecar_source,
     }
-    if not sidecar.is_file():
+    if sidecar is None or not sidecar.is_file():
         return summary
     try:
         summary["size_kb"] = round(sidecar.stat().st_size / 1024.0, 1)
         data = _load_json(sidecar)
         if isinstance(data, dict):
+            frames_raw = data.get("frames")
+            events_raw = data.get("events")
+            catalog_raw = data.get("target_catalog")
             summary["replay_version"] = data.get("replay_version")
             summary["duration_ms"] = data.get("duration_ms")
             summary["base_interval_ms"] = data.get("base_interval_ms")
-            summary["frame_count"] = len(data.get("frames") or [])
-            summary["event_count"] = len(data.get("events") or [])
-            catalog = data.get("target_catalog") or []
-            summary["target_catalog_size"] = len(catalog) if isinstance(catalog, list) else 0
+            summary["frame_count"] = len(frames_raw) if isinstance(frames_raw, list) else 0
+            summary["event_count"] = len(events_raw) if isinstance(events_raw, list) else 0
+            summary["target_catalog_size"] = len(catalog_raw) if isinstance(catalog_raw, list) else 0
             summary["is_truncated_window"] = bool(data.get("is_truncated_window"))
             tier_u = (replay_tier or "L2").strip().upper()
             if tier_u in ("L2", "L3") or replay_start_sec is not None or replay_end_sec is not None:
@@ -635,21 +793,17 @@ def _replay_summary(
                     end_sec=replay_end_sec,
                     is_beam=is_beam,
                 )
-    except (OSError, ValueError):
+        else:
+            summary["parse_error"] = True
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
         summary["parse_error"] = True
     return summary
 
 
 def _geometry_summary(heatmap: Dict[str, Any]) -> Dict[str, Any]:
     """主目标几何：碰撞体三态 + 纵横比 + 旧存档胶囊自愈值。"""
-    try:
-        kind = int(heatmap.get("primary_collider_kind") or 0)
-    except (TypeError, ValueError):
-        kind = 0
-    try:
-        aspect = float(heatmap.get("primary_target_aspect") or 0.0)
-    except (TypeError, ValueError):
-        aspect = 0.0
+    kind = _safe_int(heatmap.get("primary_collider_kind"), 0)
+    aspect = _safe_float_or(heatmap.get("primary_target_aspect"), 0.0)
 
     # 与 src/exporter/ai_coach_schema.rs 的 apply_geometry_fallback 保持同一口径：
     # 胶囊体 aspect < 1.0 属旧存档未自愈，UI/简报按 1.0 + aspect 修正。
@@ -731,32 +885,38 @@ def read_telemetry_data(
 
     # 支持直接传入 `*.replay.json` 侧车文件返回结构化侧车摘要与预投影回放剧本
     if "replay_version" in data and "frames" in data and "session_meta" not in data:
-        catalog = data.get("target_catalog") or []
-        tier_u = (replay_tier or "L2").strip().upper()
-        return {
-            "status": "ok",
-            "file_kind": "replay_sidecar",
-            "resolved_path": str(resolved),
-            "relative_path": str(resolved.relative_to(project_root())).replace("\\", "/"),
-            "replay_version": data.get("replay_version"),
-            "scenario_name": data.get("scenario_name"),
-            "session_start_utc_ms": data.get("session_start_utc_ms"),
-            "duration_ms": data.get("duration_ms"),
-            "base_interval_ms": data.get("base_interval_ms"),
-            "frame_count": len(data.get("frames") or []),
-            "event_count": len(data.get("events") or []),
-            "target_catalog_size": len(catalog) if isinstance(catalog, list) else 0,
-            "map_box_count": len(data.get("map_boxes") or []),
-            "is_truncated_window": bool(data.get("is_truncated_window")),
-            "ai_digest": _build_replay_ai_digest_py(
-                data,
-                tier=tier_u,
-                start_sec=replay_start_sec,
-                end_sec=replay_end_sec,
-            )
-            if (tier_u in ("L2", "L3") or replay_start_sec is not None or replay_end_sec is not None)
-            else None,
-        }
+        try:
+            catalog = data.get("target_catalog")
+            frames_raw = data.get("frames")
+            events_raw = data.get("events")
+            map_boxes_raw = data.get("map_boxes")
+            tier_u = (replay_tier or "L2").strip().upper()
+            return {
+                "status": "ok",
+                "file_kind": "replay_sidecar",
+                "resolved_path": str(resolved),
+                "relative_path": str(resolved.relative_to(project_root())).replace("\\", "/"),
+                "replay_version": data.get("replay_version"),
+                "scenario_name": data.get("scenario_name"),
+                "session_start_utc_ms": data.get("session_start_utc_ms"),
+                "duration_ms": data.get("duration_ms"),
+                "base_interval_ms": data.get("base_interval_ms"),
+                "frame_count": len(frames_raw) if isinstance(frames_raw, list) else 0,
+                "event_count": len(events_raw) if isinstance(events_raw, list) else 0,
+                "target_catalog_size": len(catalog) if isinstance(catalog, list) else 0,
+                "map_box_count": len(map_boxes_raw) if isinstance(map_boxes_raw, list) else 0,
+                "is_truncated_window": bool(data.get("is_truncated_window")),
+                "ai_digest": _build_replay_ai_digest_py(
+                    data,
+                    tier=tier_u,
+                    start_sec=replay_start_sec,
+                    end_sec=replay_end_sec,
+                )
+                if (tier_u in ("L2", "L3") or replay_start_sec is not None or replay_end_sec is not None)
+                else None,
+            }
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            return {"status": "error", "error": f"回放侧车解析失败：{exc}", "resolved_path": str(resolved)}
 
     meta = data.get("session_meta") or {}
     if not isinstance(meta, dict):
@@ -808,7 +968,7 @@ def read_telemetry_data(
     shot_count = len(shot_events) if shot_events else _count_compact_csv_shots(compact_csv)
     sampled_shots: Optional[List[Dict[str, Any]]] = None
     if include_shot_events and shot_events:
-        limit = max(1, min(int(max_shot_events or 20), 200))
+        limit = max(1, min(_safe_int(max_shot_events, 20), 200))
         sampled_shots = [s for s in shot_events[:limit] if isinstance(s, dict)]
 
     explicit_tier = (replay_tier or "").strip().upper()
@@ -840,131 +1000,134 @@ def read_telemetry_data(
             replay_summary_obj = {"file": data.get("replay_file"), "exists": False}
         replay_summary_obj["embedded_ai_digest"] = embedded_digest
 
-    result: Dict[str, Any] = {
-        "status": "ok",
-        "resolved_path": str(resolved),
-        "relative_path": str(resolved.relative_to(project_root())).replace("\\", "/"),
-        "schema_version": data.get("schema_version"),
-        "export_replay_tier": data.get("export_replay_tier"),
-        "effective_replay_tier": effective_tier,
-        "scenario_name": meta.get("scenario_name"),
-        "timestamp_utc": meta.get("timestamp_utc"),
-        "duration_sec": _num(meta.get("duration_sec"), 2),
-        "scenario_budget_sec": _num(meta.get("scenario_budget_sec"), 2),
-        "sampling_rate_hz": _num(meta.get("sampling_rate_hz"), 2),
-        "raw_input_rate_hz": _num(meta.get("raw_input_rate_hz"), 2),
-        "fov_horizontal": _num(meta.get("fov_horizontal"), 1),
-        "is_beam_tracking_session": bool(data.get("is_beam_tracking_session")),
-        "integrity_check": {
-            "incomplete_frame_data": bool(integrity.get("incomplete_frame_data")),
-            "perf_file_matched": bool(integrity.get("perf_file_matched")),
-            "official_shots_hit": integrity.get("official_shots_hit"),
-            "official_shots_fired": integrity.get("official_shots_fired"),
-            "telemetry_shots_hit": integrity.get("telemetry_shots_hit"),
-            "telemetry_shots_fired": integrity.get("telemetry_shots_fired"),
-            "official_score": _num(integrity.get("official_score"), 2),
-            "opening_baseline_compensated_fired": int(
-                integrity.get("opening_baseline_compensated_fired") or 0
-            ),
-            "opening_baseline_compensated_hit": int(
-                integrity.get("opening_baseline_compensated_hit") or 0
-            ),
-        },
-        "overall_summary": {
-            "accuracy_pct": _fmt_metric(overall.get("accuracy_pct")),
-            "kills_total": overall.get("kills_total"),
-            "avg_ttk_ms": _fmt_metric(overall.get("avg_ttk_ms")),
-            "median_ttk_ms": _fmt_metric(overall.get("median_ttk_ms")),
-            "p90_ttk_ms": _fmt_metric(overall.get("p90_ttk_ms")),
-        },
-        "target_geometry_3d": geometry,
-        "coordinate_system": heatmap.get("coordinate_system"),
-        "hit_centroid": heatmap.get("hit_centroid"),
-        "miss_centroid": heatmap.get("miss_centroid"),
-        "radial_zone_pct": heatmap.get("radial_zone_pct"),
-        "tracking_density_grid": _grid_peak_summary(heatmap.get("tracking_density_grid")),
-        "flick_kinetics": {
-            "total_flicks_analyzed": int(flick.get("total_flicks_analyzed") or 0),
-            "avg_flick_angle_deg": _fmt_metric(flick.get("avg_flick_angle_deg")),
-            "avg_peak_angular_velocity_deg_s": _fmt_metric(
-                flick.get("avg_peak_angular_velocity_deg_s")
-            ),
-            "initial_landing_classification_pct": {
-                "on_target_initial": _fmt_metric(landing.get("on_target_initial")),
-                "overshoot": _fmt_metric(landing.get("overshoot")),
-                "undershoot": _fmt_metric(landing.get("undershoot")),
-            },
-            "avg_overshoot_magnitude_deg": _fmt_metric(flick.get("avg_overshoot_magnitude_deg")),
-            "avg_undershoot_magnitude_deg": _fmt_metric(flick.get("avg_undershoot_magnitude_deg")),
-            "avg_micro_correction_duration_ms": _fmt_metric(
-                flick.get("avg_micro_correction_duration_ms")
-            ),
-        },
-        "reaction_time_funnel_ms": {
-            "ttfm_visual_confirmation_avg": _fmt_metric(
-                funnel.get("ttfm_visual_confirmation_avg")
-            ),
-            "primary_flick_transit_avg": _fmt_metric(funnel.get("primary_flick_transit_avg")),
-            "micro_correction_avg": _fmt_metric(funnel.get("micro_correction_avg")),
-            "trigger_confirmation_delay_avg": _fmt_metric(
-                funnel.get("trigger_confirmation_delay_avg")
-            ),
-            "total_ttfs_avg": _fmt_metric(funnel.get("total_ttfs_avg")),
-        },
-        "tracking_analysis": {
-            "applicable": bool(tracking.get("applicable")),
-            "velocity_gain_mean": _fmt_metric(tracking.get("velocity_gain_mean")),
-            "steady_state_rmse_deg": _fmt_metric(tracking.get("steady_state_rmse_deg")),
-            "time_on_target_pct": _fmt_metric(tracking.get("time_on_target_pct")),
-            "max_on_target_streak_ms": _fmt_metric(
-                tracking.get("max_on_target_streak_ms")
-            ),
-            "reversal_reaction_latency_ms_avg": _fmt_metric(
-                tracking.get("reversal_reaction_latency_ms_avg")
-            ),
-            "directional_8way": _directional_8way_summary(tracking.get("directional_8way")),
-        },
-        "smoothness_and_mechanics": {
-            "log_dimensionless_jerk_avg": _fmt_metric(
-                smoothness.get("log_dimensionless_jerk_avg")
-            ),
-            "velocity_cv_steady": _fmt_metric(smoothness.get("velocity_cv_steady"), 3),
-            "high_freq_tremor_8_25hz_power_ratio": _fmt_metric(
-                smoothness.get("high_freq_tremor_8_25hz_power_ratio"), 3
-            ),
-            "avg_angular_velocity_deg_s": _fmt_metric(
-                smoothness.get("avg_angular_velocity_deg_s")
-            ),
-            "max_angular_velocity_deg_s": _fmt_metric(
-                smoothness.get("max_angular_velocity_deg_s")
-            ),
-            "click_disturbance": {
-                "avg_pre_click_12ms_drift_norm": _fmt_metric(
-                    click_dist.get("avg_pre_click_12ms_drift_norm"), 3
+    try:
+        result: Dict[str, Any] = {
+            "status": "ok",
+            "resolved_path": str(resolved),
+            "relative_path": str(resolved.relative_to(project_root())).replace("\\", "/"),
+            "schema_version": data.get("schema_version"),
+            "export_replay_tier": data.get("export_replay_tier"),
+            "effective_replay_tier": effective_tier,
+            "scenario_name": meta.get("scenario_name"),
+            "timestamp_utc": meta.get("timestamp_utc"),
+            "duration_sec": _num(meta.get("duration_sec"), 2),
+            "scenario_budget_sec": _num(meta.get("scenario_budget_sec"), 2),
+            "sampling_rate_hz": _num(meta.get("sampling_rate_hz"), 2),
+            "raw_input_rate_hz": _num(meta.get("raw_input_rate_hz"), 2),
+            "fov_horizontal": _num(meta.get("fov_horizontal"), 1),
+            "is_beam_tracking_session": bool(data.get("is_beam_tracking_session")),
+            "integrity_check": {
+                "incomplete_frame_data": bool(integrity.get("incomplete_frame_data")),
+                "perf_file_matched": bool(integrity.get("perf_file_matched")),
+                "official_shots_hit": integrity.get("official_shots_hit"),
+                "official_shots_fired": integrity.get("official_shots_fired"),
+                "telemetry_shots_hit": integrity.get("telemetry_shots_hit"),
+                "telemetry_shots_fired": integrity.get("telemetry_shots_fired"),
+                "official_score": _num(integrity.get("official_score"), 2),
+                "opening_baseline_compensated_fired": _safe_int(
+                    integrity.get("opening_baseline_compensated_fired"), 0
                 ),
-                "click_tension_induced_misses_count": int(
-                    click_dist.get("click_tension_induced_misses_count") or 0
+                "opening_baseline_compensated_hit": _safe_int(
+                    integrity.get("opening_baseline_compensated_hit"), 0
                 ),
-                "dominant_pull_direction": click_dist.get("dominant_pull_direction"),
             },
-        },
-        "target_switching": {
-            "avg_path_efficiency_ratio": _fmt_metric(
-                switching.get("avg_path_efficiency_ratio"), 3
-            ),
-            "avg_overkill_stop_delay_ms": _fmt_metric(
-                switching.get("avg_overkill_stop_delay_ms")
-            ),
-            "nearest_neighbor_selection_optimality_pct": _fmt_metric(
-                switching.get("nearest_neighbor_selection_optimality_pct")
-            ),
-        },
-        "shot_event_count": shot_count,
-        "shot_events": sampled_shots,
-        "shot_events_compact_csv": compact_csv if (include_shot_events and not shot_events and isinstance(compact_csv, str)) else None,
-        "replay_file": replay_summary_obj,
-        "warnings": warnings,
-    }
+            "overall_summary": {
+                "accuracy_pct": _fmt_metric(overall.get("accuracy_pct")),
+                "kills_total": overall.get("kills_total"),
+                "avg_ttk_ms": _fmt_metric(overall.get("avg_ttk_ms")),
+                "median_ttk_ms": _fmt_metric(overall.get("median_ttk_ms")),
+                "p90_ttk_ms": _fmt_metric(overall.get("p90_ttk_ms")),
+            },
+            "target_geometry_3d": geometry,
+            "coordinate_system": heatmap.get("coordinate_system"),
+            "hit_centroid": heatmap.get("hit_centroid"),
+            "miss_centroid": heatmap.get("miss_centroid"),
+            "radial_zone_pct": heatmap.get("radial_zone_pct"),
+            "tracking_density_grid": _grid_peak_summary(heatmap.get("tracking_density_grid")),
+            "flick_kinetics": {
+                "total_flicks_analyzed": _safe_int(flick.get("total_flicks_analyzed"), 0),
+                "avg_flick_angle_deg": _fmt_metric(flick.get("avg_flick_angle_deg")),
+                "avg_peak_angular_velocity_deg_s": _fmt_metric(
+                    flick.get("avg_peak_angular_velocity_deg_s")
+                ),
+                "initial_landing_classification_pct": {
+                    "on_target_initial": _fmt_metric(landing.get("on_target_initial")),
+                    "overshoot": _fmt_metric(landing.get("overshoot")),
+                    "undershoot": _fmt_metric(landing.get("undershoot")),
+                },
+                "avg_overshoot_magnitude_deg": _fmt_metric(flick.get("avg_overshoot_magnitude_deg")),
+                "avg_undershoot_magnitude_deg": _fmt_metric(flick.get("avg_undershoot_magnitude_deg")),
+                "avg_micro_correction_duration_ms": _fmt_metric(
+                    flick.get("avg_micro_correction_duration_ms")
+                ),
+            },
+            "reaction_time_funnel_ms": {
+                "ttfm_visual_confirmation_avg": _fmt_metric(
+                    funnel.get("ttfm_visual_confirmation_avg")
+                ),
+                "primary_flick_transit_avg": _fmt_metric(funnel.get("primary_flick_transit_avg")),
+                "micro_correction_avg": _fmt_metric(funnel.get("micro_correction_avg")),
+                "trigger_confirmation_delay_avg": _fmt_metric(
+                    funnel.get("trigger_confirmation_delay_avg")
+                ),
+                "total_ttfs_avg": _fmt_metric(funnel.get("total_ttfs_avg")),
+            },
+            "tracking_analysis": {
+                "applicable": bool(tracking.get("applicable")),
+                "velocity_gain_mean": _fmt_metric(tracking.get("velocity_gain_mean")),
+                "steady_state_rmse_deg": _fmt_metric(tracking.get("steady_state_rmse_deg")),
+                "time_on_target_pct": _fmt_metric(tracking.get("time_on_target_pct")),
+                "max_on_target_streak_ms": _fmt_metric(
+                    tracking.get("max_on_target_streak_ms")
+                ),
+                "reversal_reaction_latency_ms_avg": _fmt_metric(
+                    tracking.get("reversal_reaction_latency_ms_avg")
+                ),
+                "directional_8way": _directional_8way_summary(tracking.get("directional_8way")),
+            },
+            "smoothness_and_mechanics": {
+                "log_dimensionless_jerk_avg": _fmt_metric(
+                    smoothness.get("log_dimensionless_jerk_avg")
+                ),
+                "velocity_cv_steady": _fmt_metric(smoothness.get("velocity_cv_steady"), 3),
+                "high_freq_tremor_8_25hz_power_ratio": _fmt_metric(
+                    smoothness.get("high_freq_tremor_8_25hz_power_ratio"), 3
+                ),
+                "avg_angular_velocity_deg_s": _fmt_metric(
+                    smoothness.get("avg_angular_velocity_deg_s")
+                ),
+                "max_angular_velocity_deg_s": _fmt_metric(
+                    smoothness.get("max_angular_velocity_deg_s")
+                ),
+                "click_disturbance": {
+                    "avg_pre_click_12ms_drift_norm": _fmt_metric(
+                        click_dist.get("avg_pre_click_12ms_drift_norm"), 3
+                    ),
+                    "click_tension_induced_misses_count": _safe_int(
+                        click_dist.get("click_tension_induced_misses_count"), 0
+                    ),
+                    "dominant_pull_direction": click_dist.get("dominant_pull_direction"),
+                },
+            },
+            "target_switching": {
+                "avg_path_efficiency_ratio": _fmt_metric(
+                    switching.get("avg_path_efficiency_ratio"), 3
+                ),
+                "avg_overkill_stop_delay_ms": _fmt_metric(
+                    switching.get("avg_overkill_stop_delay_ms")
+                ),
+                "nearest_neighbor_selection_optimality_pct": _fmt_metric(
+                    switching.get("nearest_neighbor_selection_optimality_pct")
+                ),
+            },
+            "shot_event_count": shot_count,
+            "shot_events": sampled_shots,
+            "shot_events_compact_csv": compact_csv if (include_shot_events and not shot_events and isinstance(compact_csv, str)) else None,
+            "replay_file": replay_summary_obj,
+            "warnings": warnings,
+        }
+    except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+        return {"status": "error", "error": f"遥测摘要解析失败：{exc}", "resolved_path": str(resolved)}
     return result
 
 

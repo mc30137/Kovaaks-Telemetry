@@ -9,7 +9,8 @@ use kovaaks_telemetry::collector::perf_watcher::{
 };
 use kovaaks_telemetry::collector::raw_input::{spawn_raw_input_thread, RawInputAccumulator};
 use kovaaks_telemetry::collector::sensitivity::{
-    compute_cm_per_360, detect_kovaaks_sensitivity, estimate_empirical_yaw_from_frames,
+    compute_cm_per_360_with_fov, detect_kovaaks_sensitivity, estimate_empirical_yaw_from_frames,
+    SensScale,
 };
 use kovaaks_telemetry::exporter;
 use exporter::ai_coach_schema::analyze_session;
@@ -432,11 +433,27 @@ fn sanitize_filename(s: &str) -> String {
     }
 }
 
-/// 只读探测当前 `weaponsettings.ini` 对应的物理 `cm/360°`（供开局/终局变更比对使用，绝不写盘）。
-fn probe_live_ini_cm360(game_dir: Option<&Path>, dpi: u32) -> Option<(f32, f32, String)> {
+/// 只读探测当前 `PrimaryUserSettings.json` / `weaponsettings.ini` 对应的物理 `cm/360°`
+/// （供开局/终局变更比对与 auto 模式结算使用，绝不写盘）。
+/// `fov_deg` 在 `60..=140` 内时按用户设置 FOV 换算 FOV 联动比例，否则回退目标比例默认 FOV。
+fn probe_live_ini_cm360_with_fov(
+    game_dir: Option<&Path>,
+    dpi: u32,
+    fov_deg: Option<f32>,
+) -> Option<(f32, f32, String)> {
     let det = detect_kovaaks_sensitivity(game_dir)?;
-    let cm = compute_cm_per_360(dpi, det.horizontal_sens, &det.sens_scale)?;
+    let sc = SensScale::from_config_str(&det.sens_scale);
+    let eff_fov = fov_deg
+        .filter(|f| f.is_finite() && (60.0..=140.0).contains(f))
+        .unwrap_or_else(|| sc.default_fov().unwrap_or(103.0) as f32);
+    let cm = compute_cm_per_360_with_fov(dpi, det.horizontal_sens, &det.sens_scale, eff_fov)?;
     Some((cm, det.horizontal_sens, det.sens_scale))
+}
+
+/// 兼容旧签名：未显式提供 FOV 时按比例默认 FOV 探测。
+#[allow(dead_code)]
+fn probe_live_ini_cm360(game_dir: Option<&Path>, dpi: u32) -> Option<(f32, f32, String)> {
+    probe_live_ini_cm360_with_fov(game_dir, dpi, None)
 }
 
 /// 依次配对有效计数帧，跳过已知的武器实例切换；实例编号为零表示未知。
@@ -1097,7 +1114,12 @@ fn export_rounds(
             .map(|s| s.dpi)
             .filter(|&d| (100..=32000).contains(&d))
             .unwrap_or(800);
-        let end_ini = probe_live_ini_cm360(job.game_dir.as_deref(), base_dpi);
+        let cur_fov = state
+            .lock()
+            .ok()
+            .map(|st| st.fov_deg)
+            .filter(|f| f.is_finite() && (60.0..=140.0).contains(f));
+        let end_ini = probe_live_ini_cm360_with_fov(job.game_dir.as_deref(), base_dpi, cur_fov);
         let result = save_session_report_json(
             &job.dir,
             &job.frames,
@@ -1692,14 +1714,26 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                 counters.pending_samples.clear();
                                 challenge_start_ticks = next_started.then_some(now_ticks);
                                 last_progress_ms = frame.timestamp_ms;
-                                let cur_dpi = shared_state
+                                let (cur_dpi, cur_fov) = shared_state
                                     .lock()
                                     .ok()
-                                    .and_then(|st| st.sensitivity_meta.as_ref().map(|s| s.dpi))
-                                    .unwrap_or(800);
+                                    .map(|st| {
+                                        let dpi = st
+                                            .sensitivity_meta
+                                            .as_ref()
+                                            .map(|s| s.dpi)
+                                            .unwrap_or(800);
+                                        let fov = (st.fov_deg.is_finite()
+                                            && (60.0..=140.0).contains(&st.fov_deg))
+                                            .then_some(st.fov_deg);
+                                        (dpi, fov)
+                                    })
+                                    .unwrap_or((800, None));
                                 challenge_start_cm360 = active_game_dir
                                     .as_deref()
-                                    .and_then(|dir| probe_live_ini_cm360(Some(dir), cur_dpi))
+                                    .and_then(|dir| {
+                                        probe_live_ini_cm360_with_fov(Some(dir), cur_dpi, cur_fov)
+                                    })
                                     .map(|x| x.0);
                             }
                         }
@@ -1738,14 +1772,26 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                         if keep_round_frame(&frame, challenge_start_ticks.is_some(), shots_changed, &mut last_progress_ms) {
                             if challenge_start_ticks.is_none() {
                                 challenge_start_ticks = Some(now_ticks);
-                                let cur_dpi = shared_state
+                                let (cur_dpi, cur_fov) = shared_state
                                     .lock()
                                     .ok()
-                                    .and_then(|st| st.sensitivity_meta.as_ref().map(|s| s.dpi))
-                                    .unwrap_or(800);
+                                    .map(|st| {
+                                        let dpi = st
+                                            .sensitivity_meta
+                                            .as_ref()
+                                            .map(|s| s.dpi)
+                                            .unwrap_or(800);
+                                        let fov = (st.fov_deg.is_finite()
+                                            && (60.0..=140.0).contains(&st.fov_deg))
+                                            .then_some(st.fov_deg);
+                                        (dpi, fov)
+                                    })
+                                    .unwrap_or((800, None));
                                 challenge_start_cm360 = active_game_dir
                                     .as_deref()
-                                    .and_then(|dir| probe_live_ini_cm360(Some(dir), cur_dpi))
+                                    .and_then(|dir| {
+                                        probe_live_ini_cm360_with_fov(Some(dir), cur_dpi, cur_fov)
+                                    })
                                     .map(|x| x.0);
                             }
                             sampler.ring_buffer.push(frame);
@@ -2070,12 +2116,16 @@ fn run_live_capture_and_export_test(data_root: &Path, seconds: f64) {
     };
 
     let live_sessions_dir = data_root.join("output").join("sessions");
+    let live_fov = {
+        let s = load_app_settings(&data_root);
+        (s.fov_deg.is_finite() && (60.0..=140.0).contains(&s.fov_deg)).then_some(s.fov_deg)
+    };
     match save_session_report_json(
         &live_sessions_dir,
         &frames,
         Some(&perf),
         None,
-        probe_live_ini_cm360(None, 800),
+        probe_live_ini_cm360_with_fov(None, 800, live_fov),
         None,
         None,
         false,
@@ -2328,6 +2378,7 @@ fn main() {
             active_sessions_dir: sessions_dir.clone(),
             kovaaks_game_dir,
             sensitivity_meta,
+            fov_deg: app_settings.fov_deg,
             ..Default::default()
         }));
         let collector = spawn_collector_daemon(shared_state.clone(), data_root.clone());
@@ -2402,6 +2453,7 @@ fn main() {
         active_sessions_dir: sessions_dir.clone(),
         kovaaks_game_dir,
         sensitivity_meta,
+        fov_deg: app_settings.fov_deg,
         monitor: monitor.clone(),
         ..Default::default()
     }));
@@ -2880,5 +2932,45 @@ mod round_export_tests {
             guard.observe(reset_t + 30.0, 0, 0),
             CounterDropOutcome::Confirmed { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod audit_qa_probes {
+    use super::*;
+
+    /// QA-BUG-013：`probe_live_ini_cm360` 固定使用比例默认 FOV，不读取 `settings.fov_deg`；
+    /// auto 模式结算时 `save_session_report_json` 会用该值覆盖 `final_sens.cm_per_360`，
+    /// 与 `resolve_effective_sensitivity_meta`（使用用户设置 FOV）产出的 cm 不一致。
+    #[test]
+    fn qa_bug_013_live_ini_cm360_must_use_effective_fov() {
+        let dir = std::env::temp_dir().join(format!("kw_qa_fov_{}", std::process::id()));
+        let sg = dir.join("Saved").join("SaveGames");
+        std::fs::create_dir_all(&sg).unwrap();
+        std::fs::write(
+            sg.join("weaponsettings.ini"),
+            "[WeaponSettings]\nHorizontalSens=40.000000\nSensScale=PUBG\n",
+        )
+        .unwrap();
+        let mut s = kovaaks_telemetry::gui::settings::AppSettings::default();
+        s.mouse_dpi = 800;
+        s.horizontal_sens = 0.0;
+        s.sens_scale = "pubg".to_string();
+        s.fov_deg = 100.0;
+        let detected = detect_kovaaks_sensitivity(Some(&dir));
+        println!("[QA-BUG-013] detected={:?}", detected);
+        let meta = resolve_effective_sensitivity_meta(&s, detected.as_ref()).unwrap();
+        let probe = probe_live_ini_cm360_with_fov(Some(&dir), 800, Some(s.fov_deg)).expect("应探测到 ini");
+        println!(
+            "[QA-BUG-013] resolve cm(fov=100)={} vs probe_live_ini_cm360 cm(default fov)={}",
+            meta.cm_per_360, probe.0
+        );
+        assert!(
+            (meta.cm_per_360 - probe.0).abs() < 0.05,
+            "auto 模式落盘会用 probe cm={} 覆盖 resolve cm={}（FOV 口径不一致）",
+            probe.0,
+            meta.cm_per_360
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

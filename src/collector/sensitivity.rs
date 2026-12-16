@@ -17,7 +17,9 @@ pub enum SensScale {
     CmPer360,
     /// 通用物理距离：英寸 / 360°
     InPer360,
-    /// Valorant (`0.07` deg/count，线性等效 0.06996~0.07)
+    /// 通用物理计数：每旋转 360° 所需鼠标原始 counts
+    CountsPer360,
+    /// Valorant (`0.07` deg/count)
     Valorant,
     /// Counter-Strike 2 / CS:GO (`0.022` deg/count)
     CounterStrike,
@@ -25,6 +27,8 @@ pub enum SensScale {
     ApexLegends,
     /// Quake / Source 引擎 (`0.022` deg/count)
     QuakeSource,
+    /// Quake Champions (`0.022` deg/count)
+    QuakeChampions,
     /// Overwatch 2 (`0.0066` deg/count)
     Overwatch,
     /// Call of Duty (`0.0066` deg/count)
@@ -33,6 +37,8 @@ pub enum SensScale {
     Destiny2,
     /// Rainbow Six Siege (`0.018 / π ≈ 0.00572957795` deg/count)
     RainbowSix,
+    /// Reflex Arena (`0.018 / π ≈ 0.00572957795` deg/count)
+    ReflexArena,
     /// 卡拉彼丘 Strinova (`0.01388194363` deg/count，来自 KovaaK's 官方 `FovSensConfig.json`)
     Strinova,
     /// 三角洲行动 Delta Force (`0.03` deg/count，来自 `FovSensConfig.json`)
@@ -55,12 +61,34 @@ pub enum SensScale {
     HuntShowdown,
     /// Diabotical (`1/60` deg/count，来自 `FovSensConfig.json`)
     Diabotical,
+    /// Battalion 1944 (`0.017501` deg/count，来自 `FovSensConfig.json`)
+    Battalion,
+    /// Unreal Engine 4 默认比例 (`0.07` deg/count，来自 `FovSensConfig.json`)
+    Ue4,
+    /// Gundam Evolution (`0.0003888500001` deg/count，来自 `FovSensConfig.json`)
+    GundamEvolution,
+    /// Roblox (`1.01061008` deg/count，来自 `FovSensConfig.json`)
+    Roblox,
+    /// Roblox Arsenal (`0.375` deg/count，来自 `FovSensConfig.json`)
+    RobloxArsenal,
+    /// Battlefield V / 1 / Hardline（仿射：`deg/count = sens * 0.0034377486 + 0.011459162`）
+    BattlefieldV,
+    /// Battlefield 6（仿射：`deg/count = sens * 0.0017362342283 + 0.002314981532`）
+    Battlefield6,
+    /// GTA 5（仿射：`deg/count = sens * 0.005446 + 0.032809`）
+    Gta5,
+    /// PUBG（FOV 联动：`deg/count = 0.00005555 * 10^(sens / 50) * FOV`）
+    Pubg,
+    /// Splitgate（FOV 联动：`deg/count = sens * 0.104156 * FOV * 0.001`）
+    Splitgate,
+    /// Paladins（FOV 联动：`deg/count = sens * 0.091176 * FOV * 0.001`）
+    Paladins,
     Unknown,
 }
 
 impl SensScale {
-    /// 全部独立可选比例列表（不含任何多游戏合并项；含 FOV 非线性缩放的游戏不列入，改引导换算 cm/360°）
-    pub const ALL_SELECTABLE: [SensScale; 21] = [
+    /// 全部 35 项独立可选比例列表（严格对齐 KovaaK's 官方 `FovSensConfig.json` 含 `Sens` 字段的全部比例）
+    pub const ALL_SELECTABLE: [SensScale; 35] = [
         SensScale::CmPer360,
         SensScale::Valorant,
         SensScale::CounterStrike,
@@ -75,13 +103,27 @@ impl SensScale {
         SensScale::Deadlock,
         SensScale::FragPunk,
         SensScale::Fortnite,
+        SensScale::Pubg,
+        SensScale::Battlefield6,
+        SensScale::BattlefieldV,
         SensScale::QuakeSource,
+        SensScale::QuakeChampions,
         SensScale::Destiny2,
         SensScale::Halo,
         SensScale::Rust,
         SensScale::HuntShowdown,
         SensScale::Diabotical,
+        SensScale::ReflexArena,
+        SensScale::Splitgate,
+        SensScale::Paladins,
+        SensScale::Battalion,
+        SensScale::Ue4,
+        SensScale::GundamEvolution,
+        SensScale::Gta5,
+        SensScale::Roblox,
+        SensScale::RobloxArsenal,
         SensScale::InPer360,
+        SensScale::CountsPer360,
     ];
 
     /// 从配置或 `PrimaryUserSettings.json` / `weaponsettings.ini` 文本解析标准比例枚举
@@ -92,10 +134,14 @@ impl SensScale {
             Self::CmPer360
         } else if s == "in360" || (s.contains("in") && s.contains("360")) {
             Self::InPer360
-        } else if s.contains("val") {
+        } else if s == "counts360" || (s.contains("count") && s.contains("360")) {
+            Self::CountsPer360
+        } else if s.contains("valorant") || s == "val" {
             Self::Valorant
         } else if s.contains("apex") {
             Self::ApexLegends
+        } else if s == "quake_champions" || (s.contains("quake") && s.contains("champion")) {
+            Self::QuakeChampions
         } else if s.contains("quake") || s == "source" {
             Self::QuakeSource
         } else if s.contains("overwatch") || s == "ow" || s == "ow2" {
@@ -106,6 +152,8 @@ impl SensScale {
             Self::Destiny2
         } else if s.contains("rainbow") || s == "r6" || s.contains("siege") {
             Self::RainbowSix
+        } else if s.contains("reflex") {
+            Self::ReflexArena
         } else if s.contains("strinova") || s.contains("calabi") || trimmed.contains("卡拉彼丘") {
             Self::Strinova
         } else if s.contains("delta") || trimmed.contains("三角洲") {
@@ -128,7 +176,29 @@ impl SensScale {
             Self::HuntShowdown
         } else if s.contains("diabotical") {
             Self::Diabotical
-        } else if s.contains("counter") || s.starts_with("cs") || s.contains("reflex") {
+        } else if s.contains("batallion") || s.contains("battalion") {
+            Self::Battalion
+        } else if s == "ue4" || s.contains("unreal") {
+            Self::Ue4
+        } else if s.contains("gundam") {
+            Self::GundamEvolution
+        } else if s == "roblox_arsenal" || s.contains("arsenal") {
+            Self::RobloxArsenal
+        } else if s.contains("roblox") {
+            Self::Roblox
+        } else if s == "bf6" || s.contains("battlefield 6") {
+            Self::Battlefield6
+        } else if s == "bfv" || s.contains("battlefield") {
+            Self::BattlefieldV
+        } else if s.contains("gta") {
+            Self::Gta5
+        } else if s.contains("pubg") {
+            Self::Pubg
+        } else if s.contains("splitgate") {
+            Self::Splitgate
+        } else if s.contains("paladins") {
+            Self::Paladins
+        } else if s.contains("counter") || s.starts_with("cs") {
             Self::CounterStrike
         } else {
             Self::Unknown
@@ -140,14 +210,17 @@ impl SensScale {
         match self {
             Self::CmPer360 => "cm360",
             Self::InPer360 => "in360",
+            Self::CountsPer360 => "counts360",
             Self::Valorant => "valorant",
             Self::CounterStrike => "cs2",
             Self::ApexLegends => "apex",
             Self::QuakeSource => "quake",
+            Self::QuakeChampions => "quake_champions",
             Self::Overwatch => "ow2",
             Self::CallOfDuty => "cod",
             Self::Destiny2 => "destiny2",
             Self::RainbowSix => "r6",
+            Self::ReflexArena => "reflex",
             Self::Strinova => "strinova",
             Self::DeltaForce => "delta_force",
             Self::TheFinals => "the_finals",
@@ -159,6 +232,17 @@ impl SensScale {
             Self::Rust => "rust",
             Self::HuntShowdown => "hunt",
             Self::Diabotical => "diabotical",
+            Self::Battalion => "battalion",
+            Self::Ue4 => "ue4",
+            Self::GundamEvolution => "gundam",
+            Self::Roblox => "roblox",
+            Self::RobloxArsenal => "roblox_arsenal",
+            Self::BattlefieldV => "bfv",
+            Self::Battlefield6 => "bf6",
+            Self::Gta5 => "gta5",
+            Self::Pubg => "pubg",
+            Self::Splitgate => "splitgate",
+            Self::Paladins => "paladins",
             Self::Unknown => "cs2",
         }
     }
@@ -168,14 +252,17 @@ impl SensScale {
         match self {
             Self::CmPer360 => "cm/360°（通用物理灵敏度）",
             Self::InPer360 => "in/360°",
+            Self::CountsPer360 => "counts/360°",
             Self::Valorant => "Valorant",
             Self::CounterStrike => "Counter-Strike 2 / CS:GO",
             Self::ApexLegends => "Apex Legends",
             Self::QuakeSource => "Quake / Source",
+            Self::QuakeChampions => "Quake Champions",
             Self::Overwatch => "Overwatch 2",
             Self::CallOfDuty => "Call of Duty",
             Self::Destiny2 => "Destiny 2",
             Self::RainbowSix => "Rainbow Six Siege",
+            Self::ReflexArena => "Reflex Arena",
             Self::Strinova => "Strinova (卡拉彼丘)",
             Self::DeltaForce => "Delta Force (三角洲行动)",
             Self::TheFinals => "THE FINALS",
@@ -187,17 +274,58 @@ impl SensScale {
             Self::Rust => "Rust",
             Self::HuntShowdown => "Hunt: Showdown",
             Self::Diabotical => "Diabotical",
+            Self::Battalion => "Battalion 1944",
+            Self::Ue4 => "UE4 (Unreal Engine 4)",
+            Self::GundamEvolution => "Gundam Evolution",
+            Self::Roblox => "Roblox",
+            Self::RobloxArsenal => "Roblox Arsenal",
+            Self::BattlefieldV => "Battlefield V / 1 / Hardline",
+            Self::Battlefield6 => "Battlefield 6",
+            Self::Gta5 => "GTA 5",
+            Self::Pubg => "PUBG",
+            Self::Splitgate => "Splitgate",
+            Self::Paladins => "Paladins",
             Self::Unknown => "Counter-Strike 2 / CS:GO",
         }
     }
 
-    /// 每 count 偏航角系数（单位：度 / count，仅适用于线性视角引擎；严格对应 KovaaK's 官方 `FovSensConfig.json`）
+    /// 是否需要水平 FOV（16:9）参与灵敏度换算
+    pub fn requires_fov(self) -> bool {
+        matches!(self, Self::Pubg | Self::Splitgate | Self::Paladins)
+    }
+
+    /// 需要 FOV 联动的比例对应的默认 16:9 水平 FOV（°）
+    pub fn default_fov(self) -> Option<f64> {
+        match self {
+            Self::Pubg => Some(90.0),
+            Self::Splitgate => Some(103.0),
+            Self::Paladins => Some(100.0),
+            _ => None,
+        }
+    }
+
+    /// 是否允许 `0.0` 作为合法游戏内灵敏度（仿射截距项非零或指数映射）
+    pub fn allows_zero_sens(self) -> bool {
+        matches!(
+            self,
+            Self::BattlefieldV | Self::Battlefield6 | Self::Gta5 | Self::Pubg
+        )
+    }
+
+    /// 是否为通用物理距离/计数单位（而非游戏内滑块数字）
+    pub fn is_physical_unit(self) -> bool {
+        matches!(self, Self::CmPer360 | Self::InPer360 | Self::CountsPer360)
+    }
+
+    /// 每 count 偏航角系数（单位：度 / count，仅适用于纯线性视角引擎；严格对应 KovaaK's 官方 `FovSensConfig.json`）
     pub fn yaw_deg_per_count(self) -> Option<f64> {
         match self {
-            Self::Valorant => Some(0.07),
-            Self::CounterStrike | Self::ApexLegends | Self::QuakeSource => Some(0.022),
+            Self::Valorant | Self::Ue4 => Some(0.07),
+            Self::CounterStrike | Self::ApexLegends | Self::QuakeSource | Self::QuakeChampions => {
+                Some(0.022)
+            }
             Self::Overwatch | Self::CallOfDuty | Self::Destiny2 => Some(0.0066),
-            Self::RainbowSix => Some(0.018 / std::f64::consts::PI),
+            Self::RainbowSix | Self::ReflexArena => Some(0.018 / std::f64::consts::PI),
             Self::Strinova => Some(0.01388194363),
             Self::DeltaForce => Some(0.03),
             Self::TheFinals => Some(0.001),
@@ -209,57 +337,183 @@ impl SensScale {
             Self::Rust => Some(0.1125),
             Self::HuntShowdown => Some(0.0429718162181364),
             Self::Diabotical => Some(1.0 / 60.0),
-            Self::CmPer360 | Self::InPer360 | Self::Unknown => None,
+            Self::Battalion => Some(0.017501),
+            Self::GundamEvolution => Some(0.0003888500001),
+            Self::Roblox => Some(1.01061008),
+            Self::RobloxArsenal => Some(0.375),
+            Self::CmPer360
+            | Self::InPer360
+            | Self::CountsPer360
+            | Self::BattlefieldV
+            | Self::Battlefield6
+            | Self::Gta5
+            | Self::Pubg
+            | Self::Splitgate
+            | Self::Paladins
+            | Self::Unknown => None,
+        }
+    }
+
+    /// 仿射线性引擎的 `(斜率 a, 截距 b)`，满足 `deg_per_count = sens * a + b`
+    pub fn affine_yaw(self) -> Option<(f64, f64)> {
+        match self {
+            Self::BattlefieldV => Some((0.0034377486, 0.011459162)),
+            Self::Battlefield6 => Some((0.0017362342283, 0.002314981532)),
+            Self::Gta5 => Some((0.005446, 0.032809)),
+            _ => None,
         }
     }
 }
 
-/// 将游戏内灵敏度与 DPI 转换为物理 `cm/360°`（高精度 `f64` 版本，供灵敏度实验室与测试使用）
-pub fn to_cm_per_360(scale: SensScale, sens: f64, dpi: f64) -> Option<f64> {
-    if !sens.is_finite() || sens <= 0.0 {
+/// 将游戏内灵敏度、DPI 与 FOV 转换为物理 `cm/360°`（高精度 `f64` 版本，覆盖线性、仿射与 FOV 联动游戏）
+pub fn to_cm_per_360_with_fov(scale: SensScale, sens: f64, dpi: f64, fov: f64) -> Option<f64> {
+    if !sens.is_finite() || sens < 0.0 || (!scale.allows_zero_sens() && sens == 0.0) {
         return None;
     }
     match scale {
         SensScale::CmPer360 => Some(sens),
         SensScale::InPer360 => Some(sens * 2.54),
+        SensScale::CountsPer360 => {
+            if !dpi.is_finite() || dpi <= 0.0 {
+                return None;
+            }
+            let cm = (sens / dpi) * 2.54;
+            (cm.is_finite() && cm > 0.0).then_some(cm)
+        }
         _ => {
             if !dpi.is_finite() || dpi <= 0.0 {
                 return None;
             }
-            let yaw = scale.yaw_deg_per_count()?;
-            let counts_per_360 = 360.0 / (sens * yaw);
-            let inches = counts_per_360 / dpi;
-            let cm = inches * 2.54;
-            if cm.is_finite() && cm > 0.0 {
-                Some(cm)
+            let deg_per_count = if let Some(yaw) = scale.yaw_deg_per_count() {
+                sens * yaw
+            } else if let Some((a, b)) = scale.affine_yaw() {
+                sens * a + b
             } else {
-                None
+                let eff_fov = if fov.is_finite() && fov > 0.0 {
+                    fov
+                } else {
+                    scale.default_fov()?
+                };
+                match scale {
+                    SensScale::Splitgate => sens * 0.104156 * eff_fov * 0.001,
+                    SensScale::Paladins => sens * 0.091176 * eff_fov * 0.001,
+                    SensScale::Pubg => 0.00005555 * 10.0_f64.powf(sens / 50.0) * eff_fov,
+                    _ => return None,
+                }
+            };
+            if !deg_per_count.is_finite() || deg_per_count <= 0.0 {
+                return None;
             }
+            let counts_per_360 = 360.0 / deg_per_count;
+            let cm = (counts_per_360 / dpi) * 2.54;
+            (cm.is_finite() && cm > 0.0).then_some(cm)
         }
     }
 }
 
-/// 将目标物理 `cm/360°` 与 DPI 反算回目标游戏内灵敏度（高精度 `f64` 版本）
-pub fn from_cm_per_360(scale: SensScale, cm_per_360: f64, dpi: f64) -> Option<f64> {
+/// 将目标物理 `cm/360°`、DPI 与 FOV 反算回目标游戏内灵敏度（高精度 `f64` 版本）
+pub fn from_cm_per_360_with_fov(
+    scale: SensScale,
+    cm_per_360: f64,
+    dpi: f64,
+    fov: f64,
+) -> Option<f64> {
     if !cm_per_360.is_finite() || cm_per_360 <= 0.0 {
         return None;
     }
     match scale {
         SensScale::CmPer360 => Some(cm_per_360),
         SensScale::InPer360 => Some(cm_per_360 / 2.54),
+        SensScale::CountsPer360 => {
+            if !dpi.is_finite() || dpi <= 0.0 {
+                return None;
+            }
+            let counts = (cm_per_360 / 2.54) * dpi;
+            (counts.is_finite() && counts > 0.0).then_some(counts)
+        }
         _ => {
             if !dpi.is_finite() || dpi <= 0.0 {
                 return None;
             }
-            let yaw = scale.yaw_deg_per_count()?;
             let counts_per_360 = (cm_per_360 / 2.54) * dpi;
-            let sens = 360.0 / (counts_per_360 * yaw);
-            if sens.is_finite() && sens > 0.0 {
-                Some(sens)
+            if !counts_per_360.is_finite() || counts_per_360 <= 0.0 {
+                return None;
+            }
+            let deg_per_count = 360.0 / counts_per_360;
+            if let Some(yaw) = scale.yaw_deg_per_count() {
+                let sens = deg_per_count / yaw;
+                return (sens.is_finite() && sens > 0.0).then_some(sens);
+            }
+            if let Some((a, b)) = scale.affine_yaw() {
+                let raw = (deg_per_count - b) / a;
+                if !raw.is_finite() {
+                    return None;
+                }
+                if raw < -1e-6 {
+                    return None;
+                }
+                return Some(raw.max(0.0));
+            }
+            let eff_fov = if fov.is_finite() && fov > 0.0 {
+                fov
             } else {
-                None
+                scale.default_fov()?
+            };
+            match scale {
+                SensScale::Splitgate => {
+                    let sens = deg_per_count / (0.104156 * eff_fov * 0.001);
+                    (sens.is_finite() && sens > 0.0).then_some(sens)
+                }
+                SensScale::Paladins => {
+                    let sens = deg_per_count / (0.091176 * eff_fov * 0.001);
+                    (sens.is_finite() && sens > 0.0).then_some(sens)
+                }
+                SensScale::Pubg => {
+                    let ratio = deg_per_count / (0.00005555 * eff_fov);
+                    if !ratio.is_finite() || ratio <= 0.0 {
+                        return None;
+                    }
+                    let raw = 50.0 * ratio.log10();
+                    if !raw.is_finite() || raw < -1e-6 {
+                        return None;
+                    }
+                    Some(raw.max(0.0))
+                }
+                _ => None,
             }
         }
+    }
+}
+
+/// 将游戏内灵敏度与 DPI 转换为物理 `cm/360°`（高精度 `f64` 版本，供灵敏度实验室与测试使用）
+pub fn to_cm_per_360(scale: SensScale, sens: f64, dpi: f64) -> Option<f64> {
+    let default_fov = scale.default_fov().unwrap_or(103.0);
+    to_cm_per_360_with_fov(scale, sens, dpi, default_fov)
+}
+
+/// 将目标物理 `cm/360°` 与 DPI 反算回目标游戏内灵敏度（高精度 `f64` 版本）
+pub fn from_cm_per_360(scale: SensScale, cm_per_360: f64, dpi: f64) -> Option<f64> {
+    let default_fov = scale.default_fov().unwrap_or(103.0);
+    from_cm_per_360_with_fov(scale, cm_per_360, dpi, default_fov)
+}
+
+/// 对于存在最慢可达上限（`sens = 0.0`）的仿射/指数游戏，返回其最慢可达 `cm/360°`；其余游戏返回 `None`。
+pub fn max_cm_per_360_for_scale(scale: SensScale, dpi: f64, fov: f64) -> Option<f64> {
+    if !scale.allows_zero_sens() {
+        return None;
+    }
+    to_cm_per_360_with_fov(scale, 0.0, dpi, fov)
+}
+
+/// 按比例特性格式化游戏内灵敏度展示文本（计数取整，物理/极低倍率保留 2 位，其余 4 位）。
+pub fn format_sens_for_scale(scale: SensScale, sens: f64) -> String {
+    match scale {
+        SensScale::CountsPer360 => format!("{:.0}", sens),
+        SensScale::CmPer360
+        | SensScale::InPer360
+        | SensScale::TheFinals
+        | SensScale::GundamEvolution => format!("{:.2}", sens),
+        _ => format!("{:.4}", sens),
     }
 }
 
@@ -420,29 +674,46 @@ pub fn yaw_deg_per_count(scale: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// 根据 DPI、灵敏度数值与比例模板换算 `cm/360°`（无效输入返回 `None`）。
-pub fn compute_cm_per_360(dpi: u32, sens: f32, scale: &str) -> Option<f32> {
-    if !sens.is_finite() || sens <= 0.0 {
+/// 根据 DPI、灵敏度数值、比例模板与 FOV 换算 `cm/360°`（无效输入返回 `None`）。
+pub fn compute_cm_per_360_with_fov(dpi: u32, sens: f32, scale: &str, fov: f32) -> Option<f32> {
+    if !sens.is_finite() || sens < 0.0 {
         return None;
     }
     let sc = SensScale::from_config_str(scale);
-    let cm = to_cm_per_360(sc, sens as f64, dpi as f64)?;
+    let cm = to_cm_per_360_with_fov(sc, sens as f64, dpi as f64, fov as f64)?;
     Some(((cm * 100.0).round() / 100.0) as f32)
 }
 
-/// 由目标 `cm/360°` 与 DPI 反算对应游戏内灵敏度（无效输入返回 `None`）。
-pub fn sens_from_cm_per_360(dpi: u32, cm360: f32, scale: &str) -> Option<f32> {
+/// 根据 DPI、灵敏度数值与比例模板换算 `cm/360°`（无效输入返回 `None`）。
+pub fn compute_cm_per_360(dpi: u32, sens: f32, scale: &str) -> Option<f32> {
+    let sc = SensScale::from_config_str(scale);
+    let default_fov = sc.default_fov().unwrap_or(103.0) as f32;
+    compute_cm_per_360_with_fov(dpi, sens, scale, default_fov)
+}
+
+/// 由目标 `cm/360°`、DPI 与 FOV 反算对应游戏内灵敏度（无效输入返回 `None`）。
+pub fn sens_from_cm_per_360_with_fov(dpi: u32, cm360: f32, scale: &str, fov: f32) -> Option<f32> {
     if !cm360.is_finite() || cm360 <= 0.0 {
         return None;
     }
     let sc = SensScale::from_config_str(scale);
-    let sens = from_cm_per_360(sc, cm360 as f64, dpi as f64)?;
-    let decimals = if matches!(sc, SensScale::CmPer360 | SensScale::InPer360) {
-        100.0
-    } else {
-        10000.0
+    let sens = from_cm_per_360_with_fov(sc, cm360 as f64, dpi as f64, fov as f64)?;
+    let decimals = match sc {
+        SensScale::CountsPer360 => 1.0,
+        SensScale::CmPer360
+        | SensScale::InPer360
+        | SensScale::TheFinals
+        | SensScale::GundamEvolution => 100.0,
+        _ => 10000.0,
     };
     Some(((sens * decimals).round() / decimals) as f32)
+}
+
+/// 由目标 `cm/360°` 与 DPI 反算对应游戏内灵敏度（无效输入返回 `None`）。
+pub fn sens_from_cm_per_360(dpi: u32, cm360: f32, scale: &str) -> Option<f32> {
+    let sc = SensScale::from_config_str(scale);
+    let default_fov = sc.default_fov().unwrap_or(103.0) as f32;
+    sens_from_cm_per_360_with_fov(dpi, cm360, scale, default_fov)
 }
 
 /// 从 KovaaK's `PrimaryUserSettings.json`（主设置）解析 `(XSens, normalized_SensScaleString, optional_DPI)`。
@@ -454,7 +725,7 @@ pub fn parse_primary_user_settings_json_full(content: &str) -> Option<(f32, Stri
         .get("floatSettings")?
         .get("EFloatSettingId::XSens")?
         .as_f64()?;
-    if !xsens_f64.is_finite() || xsens_f64 <= 0.0 {
+    if !xsens_f64.is_finite() || xsens_f64 < 0.0 {
         return None;
     }
     let rounded_sens = ((xsens_f64 * 10000.0).round() / 10000.0) as f32;
@@ -468,6 +739,9 @@ pub fn parse_primary_user_settings_json_full(content: &str) -> Option<(f32, Stri
     } else {
         normalize_sens_scale(scale_raw).to_string()
     };
+    if rounded_sens == 0.0 && !SensScale::from_config_str(&scale).allows_zero_sens() {
+        return None;
+    }
     let dpi = val
         .get("integerSettings")
         .and_then(|m| m.get("EIntegerSettingId::DPI"))
@@ -500,7 +774,7 @@ pub fn parse_weaponsettings_ini(content: &str) -> Option<(f32, String)> {
             let val = v.trim().trim_matches('"');
             if key.eq_ignore_ascii_case("HorizontalSens") {
                 if let Ok(parsed) = val.parse::<f32>() {
-                    if parsed.is_finite() && parsed > 0.0 && horizontal_sens.is_none() {
+                    if parsed.is_finite() && parsed >= 0.0 && horizontal_sens.is_none() {
                         horizontal_sens = Some(parsed);
                     }
                 }
@@ -516,12 +790,14 @@ pub fn parse_weaponsettings_ini(content: &str) -> Option<(f32, String)> {
         }
     }
 
-    horizontal_sens.map(|s| {
-        let scale = override_sens_scale
-            .or(sens_scale)
-            .unwrap_or_else(|| "valorant".to_string());
-        (s, scale)
-    })
+    let s = horizontal_sens?;
+    let scale = override_sens_scale
+        .or(sens_scale)
+        .unwrap_or_else(|| "valorant".to_string());
+    if s == 0.0 && !SensScale::from_config_str(&scale).allows_zero_sens() {
+        return None;
+    }
+    Some((s, scale))
 }
 
 fn push_candidate_dir(candidates: &mut Vec<PathBuf>, p: PathBuf) {
@@ -708,6 +984,71 @@ SensScale=Valorant
         assert_eq!(SensScale::from_config_str("Call of Duty"), SensScale::CallOfDuty);
         assert!((to_cm_per_360(SensScale::CallOfDuty, 4.0, 800.0).unwrap() - 43.29545).abs() < 0.01);
         assert!((to_cm_per_360(SensScale::InPer360, 15.0, 800.0).unwrap() - 38.10).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_all_35_kovaaks_scales_roundtrip_and_official_formulas() {
+        assert_eq!(SensScale::ALL_SELECTABLE.len(), 35);
+        for sc in SensScale::ALL_SELECTABLE {
+            assert_eq!(SensScale::from_config_str(sc.as_key()), sc, "key={}", sc.as_key());
+            assert_eq!(
+                SensScale::from_config_str(sc.display_name()),
+                sc,
+                "name={}",
+                sc.display_name()
+            );
+            // 在足够快的 15 cm/360° 下，所有 35 项游戏（含仿射与 PUBG）均须可往返
+            for dpi in [800.0, 1600.0] {
+                let fov = sc.default_fov().unwrap_or(103.0);
+                let sens = from_cm_per_360_with_fov(sc, 15.0, dpi, fov)
+                    .unwrap_or_else(|| panic!("{sc:?} @ {dpi} DPI 15cm 反算失败"));
+                let cm_back = to_cm_per_360_with_fov(sc, sens, dpi, fov)
+                    .unwrap_or_else(|| panic!("{sc:?} @ {dpi} DPI 正算失败"));
+                assert!(
+                    (cm_back - 15.0).abs() < 1e-4,
+                    "{sc:?} @ {dpi} DPI 往返误差过大: {cm_back}"
+                );
+            }
+        }
+
+        // Reflex Arena 修正为 0.018/π，不再与 CS2 0.022 混淆
+        assert_eq!(SensScale::from_config_str("Reflex Arena"), SensScale::ReflexArena);
+        let reflex_cm = to_cm_per_360(SensScale::ReflexArena, 2.0, 800.0).unwrap();
+        let r6_cm = to_cm_per_360(SensScale::RainbowSix, 2.0, 800.0).unwrap();
+        assert!((reflex_cm - r6_cm).abs() < 1e-6);
+
+        // Battalion 兼容原拼写 Batallion
+        assert_eq!(SensScale::from_config_str("Batallion"), SensScale::Battalion);
+        assert_eq!(SensScale::from_config_str("Battalion 1944"), SensScale::Battalion);
+
+        // counts/360°
+        let counts_cm = to_cm_per_360(SensScale::CountsPer360, 12000.0, 800.0).unwrap();
+        assert!((counts_cm - 38.10).abs() < 1e-4);
+
+        // 仿射游戏 GTA 5: sens=0 时 deg_per_count=0.032809 -> @800 DPI ≈ 34.838 cm/360°
+        let gta_max = max_cm_per_360_for_scale(SensScale::Gta5, 800.0, 103.0).unwrap();
+        assert!((gta_max - 34.838).abs() < 0.02, "gta_max={gta_max}");
+        assert!(from_cm_per_360(SensScale::Gta5, 45.0, 800.0).is_none());
+        let gta_cm = to_cm_per_360(SensScale::Gta5, 5.0, 800.0).unwrap();
+        let gta_back = from_cm_per_360(SensScale::Gta5, gta_cm, 800.0).unwrap();
+        assert!((gta_back - 5.0).abs() < 1e-4);
+
+        // Battlefield V/1/Hardline & Battlefield 6
+        let bfv_cm = to_cm_per_360(SensScale::BattlefieldV, 12.0, 800.0).unwrap();
+        assert!((from_cm_per_360(SensScale::BattlefieldV, bfv_cm, 800.0).unwrap() - 12.0).abs() < 1e-4);
+        let bf6_cm = to_cm_per_360(SensScale::Battlefield6, 20.0, 800.0).unwrap();
+        assert!((from_cm_per_360(SensScale::Battlefield6, bf6_cm, 800.0).unwrap() - 20.0).abs() < 1e-4);
+
+        // FOV 联动游戏：PUBG / Splitgate / Paladins
+        let pubg_90 = to_cm_per_360_with_fov(SensScale::Pubg, 40.0, 800.0, 90.0).unwrap();
+        let pubg_103 = to_cm_per_360_with_fov(SensScale::Pubg, 40.0, 800.0, 103.0).unwrap();
+        assert!(pubg_103 < pubg_90, "PUBG 增大 FOV 应加快灵敏度（减小 cm/360°）");
+        assert!((from_cm_per_360_with_fov(SensScale::Pubg, pubg_103, 800.0, 103.0).unwrap() - 40.0).abs() < 1e-4);
+
+        let sg_cm = to_cm_per_360_with_fov(SensScale::Splitgate, 4.0, 800.0, 103.0).unwrap();
+        assert!((from_cm_per_360_with_fov(SensScale::Splitgate, sg_cm, 800.0, 103.0).unwrap() - 4.0).abs() < 1e-4);
+        let pal_cm = to_cm_per_360_with_fov(SensScale::Paladins, 4.0, 800.0, 100.0).unwrap();
+        assert!((from_cm_per_360_with_fov(SensScale::Paladins, pal_cm, 800.0, 100.0).unwrap() - 4.0).abs() < 1e-4);
     }
 
     #[test]

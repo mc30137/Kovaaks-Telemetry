@@ -382,7 +382,9 @@ def write_reports(rows: List[Dict[str, Any]], meta: Dict[str, Any], json_out: st
         "mechanism_scenarios": {k: sorted(v) for k, v in mech_names.items()},
         "rows": rows,
     }
-    os.makedirs(os.path.dirname(json_out), exist_ok=True)
+    parent_json = os.path.dirname(json_out)
+    if parent_json:
+        os.makedirs(parent_json, exist_ok=True)
     with open(json_out, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
@@ -417,7 +419,9 @@ def write_reports(rows: List[Dict[str, Any]], meta: Dict[str, Any], json_out: st
         for e in meta["errors"][:200]:
             lines.append("- %s" % e)
 
-    os.makedirs(os.path.dirname(md_out), exist_ok=True)
+    parent_md = os.path.dirname(md_out)
+    if parent_md:
+        os.makedirs(parent_md, exist_ok=True)
     with open(md_out, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 

@@ -1845,21 +1845,50 @@ def _collect_route3_sessions() -> List[Tuple[int, Dict[str, Any]]]:
     return [(ts, data) for ts, _fp, data in _collect_route3_sessions_with_paths()]
 
 
+def _is_safe_replay_sidecar_name(name: str) -> bool:
+    if not name or name in (".", ".."):
+        return False
+    if any(ch in name for ch in ("/", "\\", ":", "\x00")):
+        return False
+    if ".." in name:
+        return False
+    if os.path.isabs(name) or os.path.basename(name) != name:
+        return False
+    return True
+
+
+def _resolve_file_within_dir(cand_path: str, base_dir: str) -> Optional[str]:
+    try:
+        base_real = os.path.realpath(base_dir)
+        cand_real = os.path.realpath(cand_path)
+        if os.path.commonpath([base_real, cand_real]) != base_real:
+            return None
+    except (OSError, ValueError):
+        return None
+    if os.path.isfile(cand_real):
+        return cand_real
+    return None
+
+
 def _resolve_route3_replay_sidecar_path(report_fp: str, replay_name: Any) -> Optional[str]:
     if not isinstance(replay_name, str) or not replay_name.strip():
         return None
     clean = replay_name.strip()
-    cand1 = os.path.join(os.path.dirname(report_fp), clean)
-    if os.path.isfile(cand1):
+    if not _is_safe_replay_sidecar_name(clean):
+        return None
+    report_dir = os.path.dirname(os.path.abspath(report_fp))
+    cand1 = _resolve_file_within_dir(os.path.join(report_dir, clean), report_dir)
+    if cand1:
         return cand1
     # 回退到 ../sessions/<date>/ 同名侧车（兼容旧版导出未复制侧车的情形）
-    parent_day = os.path.basename(os.path.dirname(report_fp))
+    parent_day = os.path.basename(report_dir)
     for sdir in _route3_session_dirs():
-        cand2 = os.path.join(sdir, parent_day, clean)
-        if os.path.isfile(cand2):
-            return cand2
-        cand3 = os.path.join(sdir, clean)
-        if os.path.isfile(cand3):
+        if _is_safe_replay_sidecar_name(parent_day):
+            cand2 = _resolve_file_within_dir(os.path.join(sdir, parent_day, clean), sdir)
+            if cand2:
+                return cand2
+        cand3 = _resolve_file_within_dir(os.path.join(sdir, clean), sdir)
+        if cand3:
             return cand3
     return None
 

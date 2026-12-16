@@ -1748,8 +1748,8 @@ fn draw_sparkline_ribbon(
     // 垂直渐变 Mesh 填充（避免凸多边形在波谷处产生斜切伪影）
     if curve_pts.len() >= 2 {
         let mut mesh = egui::epaint::Mesh::default();
-        let top_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 72);
-        let bot_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 4);
+        let top_col = palette::tint(color, 72);
+        let bot_col = palette::tint(color, 4);
         for pt in &curve_pts {
             mesh.vertices.push(egui::epaint::Vertex {
                 pos: *pt,
@@ -1783,7 +1783,7 @@ fn draw_sparkline_ribbon(
             painter.circle_filled(
                 *pt,
                 5.0,
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 45),
+                palette::tint(color, 45),
             );
             painter.circle_filled(*pt, 2.8, palette::ORANGE);
             painter.circle_stroke(*pt, 2.8, Stroke::new(1.3, color));
@@ -1804,7 +1804,7 @@ fn draw_sparkline_ribbon(
                     [Pos2::new(h_pt.x, top_y - 2.0), Pos2::new(h_pt.x, base_y)],
                     Stroke::new(
                         1.0,
-                        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95),
+                        palette::tint(color, 95),
                     ),
                 );
                 painter.circle_filled(*h_pt, 3.6, palette::TEXT_PRIMARY);

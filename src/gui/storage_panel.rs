@@ -563,7 +563,7 @@ pub(crate) fn render_storage_management_card(
             let mut cancel_confirm = false;
             if let Some((ref label, ref target_paths, bytes)) = state.pending_confirm {
                 egui::Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(248, 113, 113, 22))
+                    .fill(palette::tint(Color32::from_rgb(248, 113, 113), 22))
                     .stroke(Stroke::new(1.0, palette::RED))
                     .rounding(Rounding::same(8.0))
                     .inner_margin(Margin::symmetric(12.0, 8.0))
@@ -623,10 +623,10 @@ pub(crate) fn render_storage_management_card(
                     false,
                     match lang {
                         UiLang::Zh => {
-                            format!("✓ 已删除 {} 个文件，释放 {}。", cnt, format_bytes_human(freed))
+                            format!("已删除 {} 个文件，释放 {}。", cnt, format_bytes_human(freed))
                         }
                         UiLang::En => {
-                            format!("✓ Deleted {} files, freed {}.", cnt, format_bytes_human(freed))
+                            format!("Deleted {} files, freed {}.", cnt, format_bytes_human(freed))
                         }
                     },
                 ));

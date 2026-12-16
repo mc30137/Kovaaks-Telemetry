@@ -661,8 +661,18 @@ def parse_refleks_file(
     abs_recs = [struct.unpack_from("<qiiI", b3, 4 + i * 20) for i in range(max_cnt)]
 
     csv_path, perf_path = find_matching_kovaak_files(run_name, stats_dir=stats_dir, perf_dir=perf_dir)
-    perf_data = parse_perf_file(perf_path) if perf_path else None
-    stats_data = parse_stats_csv(csv_path, perf=perf_data) if csv_path else None
+    perf_data = None
+    if perf_path:
+        try:
+            perf_data = parse_perf_file(perf_path)
+        except Exception:
+            perf_data = None
+    stats_data = None
+    if csv_path:
+        try:
+            stats_data = parse_stats_csv(csv_path, perf=perf_data)
+        except Exception:
+            stats_data = None
 
     w0 = None
     if stats_data and stats_data.get("window_start_epoch_ms"):

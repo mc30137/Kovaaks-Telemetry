@@ -1351,6 +1351,12 @@ impl MemorySampler {
             f32::from_le_bytes(pov_buf[20..24].try_into().unwrap()),
         ];
         let cam_fov = f32::from_le_bytes(pov_buf[24..28].try_into().unwrap());
+        if !cam_pos.iter().all(|v| v.is_finite())
+            || !cam_rot.iter().all(|v| v.is_finite())
+            || !cam_fov.is_finite()
+        {
+            return None;
+        }
 
         // 2. 原子消费 RawInput 鼠标增量（< 10 ns）
         let (mouse_dx, mouse_dy, lmb_pressed) = raw_input.consume_frame_delta();
@@ -1391,7 +1397,9 @@ impl MemorySampler {
                 if idx == check_idx || self.cached_bots[idx].health <= 0.0 {
                     let b_addr = self.cached_bots[idx].actor_addr;
                     if let Some(hp) = proc.read_val::<f32>(b_addr + self.pawn_health_off as u64) {
-                        self.cached_bots[idx].health = hp;
+                        if hp.is_finite() {
+                            self.cached_bots[idx].health = hp;
+                        }
                     }
                 }
             }
@@ -1415,6 +1423,9 @@ impl MemorySampler {
                     f32::from_le_bytes(comp_buf[v_idx + 4..v_idx + 8].try_into().unwrap()),
                     f32::from_le_bytes(comp_buf[v_idx + 8..v_idx + 12].try_into().unwrap()),
                 ];
+                if !pos.iter().all(|v| v.is_finite()) || !vel.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
                 bots[active_bots_count] = BotSnapshot {
                     actor_id: bh.actor_addr,
                     pos,

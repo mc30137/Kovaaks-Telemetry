@@ -144,8 +144,8 @@ pub fn evaluate_prescription_progress(
     rx: &AiTrainingPrescription,
     sessions: &[SessionSummaryEntry],
 ) -> Vec<PrescribedItemProgress> {
-    let fallback_day = if rx.created_at_epoch_ms == 0 && rx.created_at.len() >= 10 {
-        Some(&rx.created_at[..10])
+    let fallback_day = if rx.created_at_epoch_ms == 0 {
+        rx.created_at.get(..10).filter(|s| s.is_ascii())
     } else {
         None
     };
@@ -4159,7 +4159,7 @@ impl CoachExportPage {
                                     ui.painter().rect_filled(
                                         resp.rect,
                                         pill_rounding,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                                        palette::tint(Color32::WHITE, 10),
                                     );
                                 }
                                 if t > 0.05 && resp.rect.width() > 20.0 {
@@ -7536,5 +7536,27 @@ mod tests {
         assert!(!save_dir.join("sessions").join("2026-12-06").exists());
 
         let _ = fs::remove_dir_all(&save_dir);
+    }
+}
+
+#[cfg(test)]
+mod audit_qa_probes {
+    use super::*;
+
+    /// QA-BUG-031：外部/本地 Agent 写入的 coach_state.json 中 active_prescription.created_at
+    /// 为含多字节 UTF-8 的本地化日期且 created_at_epoch_ms 缺省 0 时，`&rx.created_at[..10]` 字节切片 panic。
+    #[test]
+    fn qa_bug_031_prescription_progress_must_not_slice_created_at_by_bytes() {
+        let rx = AiTrainingPrescription {
+            created_at: "2026年12月16日 10:00".to_string(),
+            created_at_epoch_ms: 0,
+            ..Default::default()
+        };
+        let res = std::panic::catch_unwind(|| evaluate_prescription_progress(&rx, &[]));
+        println!("[QA-BUG-031] catch_unwind is_ok={}", res.is_ok());
+        assert!(
+            res.is_ok(),
+            "非 ASCII created_at 触发 &created_at[..10] panic，Overview / AI Coach 页面帧更新崩溃"
+        );
     }
 }

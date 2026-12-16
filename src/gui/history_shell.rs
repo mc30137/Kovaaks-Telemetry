@@ -223,23 +223,7 @@ const SCENARIO_TRIGGER_PAD_X: f32 = 6.0;
 /// 触发器上下内边距。
 const SCENARIO_TRIGGER_PAD_Y: f32 = 2.0;
 
-/// 在 `center` 处绘制一枚朝下的实心小三角（宽 `width`，高约 `width * 0.62`）。
-///
-/// 三角一律用 `Painter` 手绘，**不依赖字体字形**：`▾`(U+25BE) 在本机字体链
-/// （Segoe UI → 微软雅黑 → egui 内置）里缺字，会被渲染成空心豆腐块。
-fn paint_caret_down(painter: &egui::Painter, center: Pos2, width: f32, color: Color32) {
-    let half_w = width * 0.5;
-    let half_h = width * 0.31;
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(center.x - half_w, center.y - half_h),
-            Pos2::new(center.x + half_w, center.y - half_h),
-            Pos2::new(center.x, center.y + half_h),
-        ],
-        color,
-        Stroke::NONE,
-    ));
-}
+/// 在 `center` 处绘制一枚朝下的实心小三角（复用 [`crate::gui::widgets::paint_caret_down`]）。
 
 /// 渲染历史页**唯一**的项目名入口：标题式触发器（无底色无描边，hover 才出底色）
 /// + 右侧手绘下三角，点击切换 [`HistoryShellState::scenario_popup_open`]。
@@ -305,7 +289,7 @@ pub(crate) fn render_scenario_trigger(
                 + SCENARIO_TRIGGER_CARET * 0.5,
             rect.center().y,
         );
-        paint_caret_down(
+        crate::gui::widgets::paint_caret_down(
             ui.painter(),
             caret_center,
             SCENARIO_TRIGGER_CARET,

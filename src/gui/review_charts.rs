@@ -1031,23 +1031,67 @@ pub(super) fn render_core_conclusions_card(
                         .color(palette::TEXT_PRIMARY),
                     );
                     let toggle_text = if expanded {
-                        tr(lang, "▾ 收起 15 格", "▾ Collapse")
+                        tr(lang, "收起 15 格", "Collapse")
                     } else {
-                        tr(lang, "▸ 展开 15 格", "▸ Expand 5×3")
+                        tr(lang, "展开 15 格", "Expand 5×3")
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(toggle_text)
-                                    .size(11.0)
-                                    .color(palette::TEXT_SECONDARY),
-                            )
-                            .fill(palette::BG_CARD_ALT)
-                            .stroke(egui::Stroke::new(1.0_f32, palette::BORDER))
-                            .rounding(egui::Rounding::same(5.0)),
-                        )
-                        .clicked()
-                    {
+                    let toggle_font = egui::FontId::proportional(11.0);
+                    let toggle_galley = ui.painter().layout_no_wrap(
+                        toggle_text.to_string(),
+                        toggle_font,
+                        palette::TEXT_SECONDARY,
+                    );
+                    let toggle_size = egui::Vec2::new(toggle_galley.size().x + 26.0, 22.0);
+                    let (t_rect, t_resp) =
+                        ui.allocate_exact_size(toggle_size, egui::Sense::click());
+                    if ui.is_rect_visible(t_rect) {
+                        ui.painter().rect_filled(
+                            t_rect,
+                            egui::Rounding::same(5.0),
+                            if t_resp.hovered() {
+                                palette::BG_RAISED
+                            } else {
+                                palette::BG_CARD_ALT
+                            },
+                        );
+                        ui.painter().rect_stroke(
+                            t_rect,
+                            egui::Rounding::same(5.0),
+                            egui::Stroke::new(
+                                1.0_f32,
+                                if t_resp.has_focus() {
+                                    palette::border_accent()
+                                } else {
+                                    palette::BORDER
+                                },
+                            ),
+                        );
+                        let caret_center = egui::Pos2::new(t_rect.left() + 10.0, t_rect.center().y);
+                        if expanded {
+                            crate::gui::widgets::paint_caret_down(
+                                ui.painter(),
+                                caret_center,
+                                7.0,
+                                palette::TEXT_SECONDARY,
+                            );
+                        } else {
+                            crate::gui::widgets::paint_caret_right(
+                                ui.painter(),
+                                caret_center,
+                                7.0,
+                                palette::TEXT_SECONDARY,
+                            );
+                        }
+                        ui.painter().galley(
+                            egui::Pos2::new(
+                                t_rect.left() + 18.0,
+                                t_rect.center().y - toggle_galley.size().y * 0.5,
+                            ),
+                            toggle_galley,
+                            palette::TEXT_SECONDARY,
+                        );
+                    }
+                    if t_resp.clicked() {
                         expanded = !expanded;
                         ui.data_mut(|d| d.insert_temp(expand_id, expanded));
                     }
@@ -1622,7 +1666,7 @@ mod tests {
             );
             collapsed_y = cursor_y;
             let texts1 = collect_texts(&out1);
-            let expand_lbl = tr(lang, "▸ 展开 15 格", "▸ Expand 5×3");
+            let expand_lbl = tr(lang, "展开 15 格", "Expand 5×3");
             assert!(
                 texts1.iter().any(|t| t.contains(expand_lbl)),
                 "默认折叠应显示展开按钮: {:?}",
@@ -1681,7 +1725,7 @@ mod tests {
             expanded_y = cursor_y;
             let texts2 = collect_texts(&out2);
             assert!(
-                texts2.iter().any(|t| t.contains(tr(lang, "▾ 收起 15 格", "▾ Collapse"))),
+                texts2.iter().any(|t| t.contains(tr(lang, "收起 15 格", "Collapse"))),
                 "点击后按钮应变为收起"
             );
             assert!(

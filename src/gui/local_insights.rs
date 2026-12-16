@@ -518,7 +518,9 @@ pub(crate) fn compute_local_session_insights(
                 .fold(100.0_f32, f32::min);
         let drop_pen = (-acc_drift).max(0.0) * 1.6;
         let sc = clamp_score(95.0 - spread * 0.9 - drop_pen, 32.0, 99.0);
-        let metric = if acc_drift >= -1.0 {
+        let metric = if acc_drift.abs() < 0.05 {
+            "0.0%".to_string()
+        } else if acc_drift > 0.0 {
             format!("+{:.1}%", acc_drift)
         } else {
             format!("{:.1}%", acc_drift)
@@ -635,7 +637,7 @@ pub(crate) fn compute_local_session_insights(
     ranked_desc.sort_by(|a, b| b.score.cmp(&a.score));
     let mut highlights = Vec::new();
     for best in ranked_desc.iter().take(2) {
-        if best.score < 70 && !highlights.is_empty() {
+        if best.score < 70 {
             break;
         }
         highlights.push(CoachHighlight {
@@ -664,7 +666,7 @@ pub(crate) fn compute_local_session_insights(
     ranked_asc.sort_by(|a, b| a.score.cmp(&b.score));
     let mut issues = Vec::new();
     for weak in ranked_asc.iter().take(2) {
-        if weak.score >= 88 && !issues.is_empty() {
+        if weak.score >= 88 {
             break;
         }
         let (example_shots, focus_axis) =
@@ -1666,7 +1668,7 @@ pub(crate) fn aggregate_period_insights(
     ranked_desc.sort_by(|a, b| b.score.cmp(&a.score));
     let mut highlights = Vec::new();
     for best in ranked_desc.iter().take(2) {
-        if best.score < 70 && !highlights.is_empty() {
+        if best.score < 70 {
             break;
         }
         highlights.push(CoachHighlight {
@@ -1683,11 +1685,11 @@ pub(crate) fn aggregate_period_insights(
     ranked_asc.sort_by(|a, b| a.score.cmp(&b.score));
     let mut issues = Vec::new();
     for weak in ranked_asc.iter().take(2) {
-        if weak.score >= 78 && !issues.is_empty() {
+        if weak.score >= 82 {
             break;
         }
-        if weak.score >= 82 {
-            continue;
+        if weak.score >= 78 && !issues.is_empty() {
+            break;
         }
         issues.push(CoachIssue {
             title: match lang {
@@ -2134,5 +2136,58 @@ mod tests {
         assert!(!ins_small.issues.iter().any(|i| i.title.contains("视野边缘")));
         let sh = ins_small.sensitivity_hint.expect("应保留舒适区参考");
         assert_eq!(sh.suggested_delta_pct, 0);
+    }
+
+    /// QA-BUG-032：六维全低分时首项因 `!highlights.is_empty()` 恒假绕过 <70 门禁，
+    /// 最高分维度（如 32 分）仍被标成「表现突出」；中性兜底不可达；全强时短板门禁同构失效。
+    #[test]
+    fn qa_bug_032_all_low_dimensions_must_not_claim_stands_out() {
+        let mut rep = AiCoachSessionReport::default();
+        rep.session_meta.duration_sec = 60.0;
+        rep.overall_summary.accuracy_pct = 0.0;
+        rep.overall_summary.kills_total = 10;
+        rep.overall_summary.avg_ttk_ms = 500.0;
+        rep.flick_kinetics.total_flicks_analyzed = 100;
+        rep.flick_kinetics.initial_landing_classification_pct.overshoot = 100.0;
+        rep.flick_kinetics.avg_overshoot_magnitude_deg = 10.0;
+        rep.smoothness_and_mechanics.log_dimensionless_jerk_avg = -20.0;
+        rep.smoothness_and_mechanics.high_freq_tremor_8_25hz_power_ratio = 1.0;
+        rep.smoothness_and_mechanics.velocity_cv_steady = 1.0;
+        rep.smoothness_and_mechanics.click_disturbance.avg_pre_click_12ms_drift_norm = 1.0;
+        rep.target_switching.avg_path_efficiency_ratio = 0.0;
+        rep.reaction_time_funnel_ms.total_ttfs_avg = 2000.0;
+        rep.intra_run_fatigue_segments = vec![
+            crate::types::FatigueSegment { acc_pct: 80.0, ..Default::default() },
+            crate::types::FatigueSegment { acc_pct: 0.0, ..Default::default() },
+        ];
+        rep.shot_events.push(crate::types::ShotEventRecord::default());
+        let ins = compute_local_session_insights(&rep, None, "relaxed_claw", UiLang::Zh);
+        let dims: Vec<(&str, u8)> = ins.dimensions.iter().map(|d| (d.name, d.score)).collect();
+        let titles: Vec<String> = ins.highlights.iter().map(|h| h.title.clone()).collect();
+        println!("[QA-BUG-032] dims={dims:?} highlights={titles:?}");
+        let max_score = ins.dimensions.iter().map(|d| d.score).max().unwrap_or(0);
+        assert!(
+            !(max_score < 70 && titles.iter().any(|t| t.contains("表现突出"))),
+            "六维全低分仍产出「表现突出」亮点：max_score={max_score}, highlights={titles:?}"
+        );
+    }
+
+    /// QA-BUG-033：acc_drift ∈ [-1.0, 0) 时 `format!("+{:.1}%", acc_drift)` 产生 "+-0.5%"。
+    #[test]
+    fn qa_bug_033_negative_acc_drift_must_not_render_plus_minus() {
+        let mut rep = sample_click_report();
+        rep.intra_run_fatigue_segments = vec![
+            crate::types::FatigueSegment { acc_pct: 80.0, ..Default::default() },
+            crate::types::FatigueSegment { acc_pct: 79.5, ..Default::default() },
+        ];
+        let ins = compute_local_session_insights(&rep, None, "relaxed_claw", UiLang::Zh);
+        let metric = ins
+            .dimensions
+            .iter()
+            .find(|d| d.key == "consistency")
+            .map(|d| d.metric_value.clone())
+            .unwrap_or_default();
+        println!("[QA-BUG-033] consistency metric_value={metric:?}");
+        assert!(!metric.contains("+-"), "负向小漂移显示为非法符号 {metric:?}");
     }
 }

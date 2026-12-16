@@ -116,7 +116,7 @@ fn heat_ramp_color(t: f32) -> Color32 {
         )
     };
     let alpha = (65.0 + 155.0 * t).round().clamp(40.0, 225.0) as u8;
-    Color32::from_rgba_unmultiplied(r.round() as u8, g.round() as u8, b.round() as u8, alpha)
+    palette::tint(Color32::from_rgb(r.round() as u8, g.round() as u8, b.round() as u8), alpha)
 }
 
 /// 单格驻留峰占靶内样本比例（>0.30 时触发双层稳健归一化提示）。
