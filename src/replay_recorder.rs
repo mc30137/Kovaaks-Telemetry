@@ -669,6 +669,32 @@ pub fn build_replay_json_with_target_duration(
         is_beam_tracking_session,
     )?;
 
+    finish_replay_json(&mut replay, target_duration_ms)
+}
+
+/// 生产导出入口：在序列化前按同局报告核对击杀，避免新侧车重复记录。
+pub fn build_replay_json_for_report(
+    frames: &[WorldFrameSnapshot],
+    report: &crate::types::AiCoachSessionReport,
+    session_start_utc_ms: i64,
+) -> Option<(String, usize)> {
+    let mut replay = build_session_replay(
+        frames,
+        &report.session_meta.scenario_name,
+        session_start_utc_ms,
+        report.is_beam_tracking_session,
+    )?;
+    crate::replay_events::reconcile(&mut replay, report);
+    finish_replay_json(
+        &mut replay,
+        Some((report.session_meta.duration_sec * 1000.0).round() as u32),
+    )
+}
+
+fn finish_replay_json(
+    replay: &mut SessionReplayData,
+    target_duration_ms: Option<u32>,
+) -> Option<(String, usize)> {
     if let Some(target) = target_duration_ms.filter(|d| *d >= 500) {
         let current: u32 = replay.frames.iter().map(|f| f.dt_ms() as u32).sum();
         if current < target && target - current <= 2_000 {
@@ -682,7 +708,7 @@ pub fn build_replay_json_with_target_duration(
         }
     }
 
-    let json = to_compact_json(&replay)?;
+    let json = to_compact_json(replay)?;
     Some((json.clone(), json.len()))
 }
 

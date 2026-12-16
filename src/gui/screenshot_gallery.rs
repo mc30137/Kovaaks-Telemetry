@@ -466,6 +466,20 @@ fn exit_prompt_fits_narrow_viewport() {
 }
 
 #[test]
+fn replay_labels_contrast_over_bright_and_dark_maps() {
+    let (bg, ink) = crate::gui::replay_panel::replay_label_colors();
+    // 预乘底板叠加到黑、白两种地图，复用主题的 WCAG 计算。
+    for remainder in [0, 255 - bg.a()] {
+        let surface = egui::Color32::from_rgb(
+            bg.r().saturating_add(remainder),
+            bg.g().saturating_add(remainder),
+            bg.b().saturating_add(remainder),
+        );
+        assert!(palette::wcag_contrast(surface, ink) >= 4.5);
+    }
+}
+
+#[test]
 fn headless_rasterizer_smoke_test() {
     // 默认单测仅在临时目录做一次轻量无头光栅化校验，不切换全局非默认配色、不覆写 docs/screenshots/
     let ctx = egui::Context::default();

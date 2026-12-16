@@ -524,6 +524,7 @@ pub(crate) fn load_replay_sidecar(
                     data.duration_ms
                 );
             }
+            crate::replay_events::reconcile(&mut data, report);
             let mut seq = ReplaySequence::build(&data);
             if !seq.is_playable() {
                 return (

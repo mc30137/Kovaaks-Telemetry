@@ -26,7 +26,7 @@ use kovaaks_telemetry::process::scanner::scan_ue4_globals;
 use kovaaks_telemetry::process::ue4_reflection::{
     load_or_rebuild_offset_registry, OffsetRegistry, Ue4Reflector,
 };
-use kovaaks_telemetry::replay_recorder::build_replay_json_with_target_duration;
+use kovaaks_telemetry::replay_recorder::build_replay_json_for_report;
 use kovaaks_telemetry::types::{OfficialPerfSummary, SensitivityMeta};
 mod round_delivery;
 use round_delivery::{Collector, Scan};
@@ -1323,13 +1323,7 @@ fn save_session_report_json(
                 (epoch as i64)
                     .saturating_sub((report.session_meta.duration_sec * 1000.0) as i64)
             });
-        build_replay_json_with_target_duration(
-            effective_frames,
-            &report.session_meta.scenario_name,
-            start_utc_ms,
-            report.is_beam_tracking_session,
-            Some((report.session_meta.duration_sec * 1000.0).round() as u32),
-        )
+        build_replay_json_for_report(effective_frames, &report, start_utc_ms)
     } else {
         None
     };

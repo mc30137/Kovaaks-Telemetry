@@ -754,7 +754,7 @@ impl TelemetryTab for ReplayTab {
                         (
                             seq.performance.low,
                             1,
-                            tr(lang, "⚠️ 最差 5s", "⚠️ Worst 5s"),
+                            tr(lang, "⚠ 最差 5s", "⚠ Worst 5s"),
                             palette::AMBER,
                         ),
                     ] {
@@ -1769,25 +1769,29 @@ impl TelemetryTab for ReplayTab {
 
                 ui.add_space(3.0);
                 let counts = |ui: &mut egui::Ui| {
+                    let ic = &report.session_meta.integrity_check;
+                    // 合并成击杀的命中不再有独立刻度。整局统计始终从主报告取值。
+                    let (hits, fired) = if ic.official_shots_fired > 0 || ic.perf_file_matched {
+                        (ic.official_shots_hit, ic.official_shots_fired)
+                    } else {
+                        (ic.telemetry_shots_hit, ic.telemetry_shots_fired)
+                    };
                     let text = RichText::new(format!(
                         "{} {} · {} {} · {} {}",
                         tr(lang, "命中", "Hit"),
-                        seq.events.iter().filter(|e| e.event_kind == KIND_HIT).count(),
+                        hits,
                         tr(lang, "空枪", "Miss"),
-                        seq.events
-                            .iter()
-                            .filter(|e| e.event_kind == KIND_MISS)
-                            .count(),
+                        fired.saturating_sub(hits),
                         tr(lang, "击杀", "Kill"),
-                        seq.events
-                            .iter()
-                            .filter(|e| e.event_kind == KIND_KILL)
-                            .count()
-                            .max(report.overall_summary.kills_total as usize),
+                        report.overall_summary.kills_total,
                     ))
                     .size(10.0)
-                    .color(palette::TEXT_MUTED);
-                    ui.add(egui::Label::new(text).extend());
+                    .color(palette::TEXT_PRIMARY);
+                    ui.add(egui::Label::new(text).extend()).on_hover_text(tr(
+                        lang,
+                        "统计覆盖整局，回放仅标出可定位的事件。",
+                        "Totals cover the entire run. Only locatable events appear on the timeline.",
+                    ));
                 };
                 let legend = |ui: &mut egui::Ui| {
                     if seq.performance.segments.is_empty() {
@@ -2631,13 +2635,15 @@ fn paint_next_kill_guide_line_3d(
             } else {
                 format!("Δ {:.1}°", ang_deg)
             };
-            painter.text(
+            let bg = painter.add(egui::Shape::Noop);
+            let bounds = painter.text(
                 mid,
                 Align2::CENTER_BOTTOM,
                 tag,
                 FontId::proportional(9.5),
                 line_col,
             );
+            painter.set(bg, label_backdrop(bounds, 1.0));
         }
     } else {
         // 目标在视野背面或 >90° 侧方：利用近平面裁剪从准心前方锚点向目标真实 3D 坐标投射方向指示线
@@ -2959,6 +2965,21 @@ fn scenario_map_degradation_hint(seq: &ReplaySequence, lang: UiLang) -> Option<S
     }
 }
 
+// 背板仅覆盖标注，避免自定义浅色地图冲淡文字，事件淡出时同步降低不透明度。
+pub(crate) fn replay_label_colors() -> (Color32, Color32) {
+    let bg = palette::BG_CANVAS;
+    (palette::tint(bg, 225), palette::contrast_text_on(bg))
+}
+
+fn label_backdrop(bounds: Rect, opacity: f32) -> egui::Shape {
+    let (bg, _) = replay_label_colors();
+    egui::Shape::rect_filled(
+        bounds.expand2(Vec2::new(4.0, 2.0)),
+        3.0,
+        bg.linear_multiply(opacity.clamp(0.0, 1.0)),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_fpv_hud_and_legend(
     painter: &egui::Painter,
@@ -2970,6 +2991,11 @@ fn paint_fpv_hud_and_legend(
     vis_cfg: FpvVisualConfig,
     lang: UiLang,
 ) {
+    let (_, ink) = replay_label_colors();
+    let backdrop = |bounds| label_backdrop(bounds, 1.0);
+    let left = Pos2::new(rect.left() + 12.0, rect.top() + 10.0);
+    let mut left_bounds = Rect::NOTHING;
+    let left_bg = painter.add(egui::Shape::Noop);
     let mut left_row1_w = 0.0_f32;
     if let Some(meta) = seq.target_meta(frame.primary_uid) {
         if let Some(pos) = frame.target_pos(frame.primary_uid) {
@@ -2985,13 +3011,14 @@ fn paint_fpv_hud_and_legend(
                     hh * 2.0
                 ),
                 FontId::proportional(11.0),
-                palette::TEXT_SECONDARY,
+                ink,
             );
             left_row1_w = row1_galley.size().x;
+            left_bounds = Rect::from_min_size(left, row1_galley.size());
             painter.galley(
                 Pos2::new(rect.left() + 12.0, rect.top() + 10.0),
                 row1_galley,
-                palette::TEXT_SECONDARY,
+                ink,
             );
         }
     }
@@ -3005,17 +3032,20 @@ fn paint_fpv_hud_and_legend(
             trail_ms as i32
         ),
         FontId::proportional(10.0),
-        palette::TEXT_MUTED,
+        ink,
     );
     let left_row2_w = row2_galley.size().x;
+    left_bounds = left_bounds.union(Rect::from_min_size(left + Vec2::new(0.0, 18.0), row2_galley.size()));
+    painter.set(left_bg, backdrop(left_bounds));
     painter.galley(
         Pos2::new(rect.left() + 12.0, rect.top() + 28.0),
         row2_galley,
-        palette::TEXT_MUTED,
+        ink,
     );
 
     if seq.is_truncated_window {
-        painter.text(
+        let hint_bg = painter.add(egui::Shape::Noop);
+        let bounds = painter.text(
             Pos2::new(rect.left() + 12.0, rect.top() + 46.0),
             Align2::LEFT_TOP,
             tr(
@@ -3026,6 +3056,7 @@ fn paint_fpv_hud_and_legend(
             FontId::proportional(10.0),
             Color32::from_rgb(245, 158, 11),
         );
+        painter.set(hint_bg, backdrop(bounds));
     }
 
     // `.sce` 场景几何的显式降级提示（QA-BUG-003 返工）：禁止把空几何静默当成「没有几何」
@@ -3034,13 +3065,15 @@ fn paint_fpv_hud_and_legend(
         next_hud_y += 16.0;
     }
     if let Some(hint) = scenario_map_degradation_hint(seq, lang) {
-        painter.text(
+        let hint_bg = painter.add(egui::Shape::Noop);
+        let bounds = painter.text(
             Pos2::new(rect.left() + 12.0, next_hud_y),
             Align2::LEFT_TOP,
             hint,
             FontId::proportional(10.0),
             Color32::from_rgb(245, 158, 11),
         );
+        painter.set(hint_bg, backdrop(bounds));
         next_hud_y += 16.0;
     }
     if vis_cfg.spatial_overlay_mode != SpatialOverlayMode::Off {
@@ -3050,7 +3083,8 @@ fn paint_fpv_hud_and_legend(
         } else {
             tr(lang, "射击热点", "Shot Spots")
         };
-        painter.text(
+        let hint_bg = painter.add(egui::Shape::Noop);
+        let bounds = painter.text(
             Pos2::new(rect.left() + 12.0, next_hud_y),
             Align2::LEFT_TOP,
             format!(
@@ -3061,27 +3095,31 @@ fn paint_fpv_hud_and_legend(
                 ov.total_events
             ),
             FontId::proportional(10.0),
-            palette::accent(),
+            ink,
         );
+        painter.set(hint_bg, backdrop(bounds));
     }
 
-    let right_row1_avail = (rect.width() - 24.0 - left_row1_w - if left_row1_w > 0.0 { 12.0 } else { 0.0 }).max(0.0);
+    let right_avail = (rect.width() - 36.0 - left_row1_w.max(left_row2_w)).max(0.0);
+    let right_bg = painter.add(egui::Shape::Noop);
+    let mut right_bounds = Rect::NOTHING;
     let scen_galley = layout_single_line_ellipsized(
         painter,
         &seq.scenario_name,
         FontId::proportional(11.0),
-        palette::TEXT_SECONDARY,
-        right_row1_avail,
+        ink,
+        right_avail,
     );
     if !scen_galley.is_empty() {
+        let pos = Pos2::new(rect.right() - 12.0 - scen_galley.size().x, rect.top() + 10.0);
+        right_bounds = right_bounds.union(Rect::from_min_size(pos, scen_galley.size()));
         painter.galley(
-            Pos2::new(rect.right() - 12.0 - scen_galley.size().x, rect.top() + 10.0),
+            pos,
             scen_galley,
-            palette::TEXT_SECONDARY,
+            ink,
         );
     }
 
-    let right_row2_avail = (rect.width() - 24.0 - left_row2_w - 12.0).max(0.0);
     let right_row2_text = format!(
         "{:.0} Hz · {} {}",
         seq.sample_rate_hz(),
@@ -3092,17 +3130,24 @@ fn paint_fpv_hud_and_legend(
         painter,
         &right_row2_text,
         FontId::proportional(10.0),
-        palette::TEXT_MUTED,
-        right_row2_avail,
+        ink,
+        right_avail,
     );
     if !right_row2_galley.is_empty() {
+        let pos = Pos2::new(rect.right() - 12.0 - right_row2_galley.size().x, rect.top() + 28.0);
+        right_bounds = right_bounds.union(Rect::from_min_size(pos, right_row2_galley.size()));
         painter.galley(
-            Pos2::new(rect.right() - 12.0 - right_row2_galley.size().x, rect.top() + 28.0),
+            pos,
             right_row2_galley,
-            palette::TEXT_MUTED,
+            ink,
         );
     }
 
+    if right_bounds.is_positive() {
+        painter.set(right_bg, backdrop(right_bounds));
+    }
+
+    let legend_bg = painter.add(egui::Shape::Noop);
     // 左下角连续渐变图例条（Aimlabs 风格）
     let legend_y = rect.bottom() - 16.0;
     let mut x = rect.left() + 12.0;
@@ -3151,7 +3196,7 @@ fn paint_fpv_hud_and_legend(
     let full_legend = painter.layout_no_wrap(
         legend_long.to_string(),
         legend_font.clone(),
-        palette::TEXT_SECONDARY,
+        ink,
     );
     let legend_galley = if full_legend.size().x <= legend_avail {
         full_legend
@@ -3160,15 +3205,17 @@ fn paint_fpv_hud_and_legend(
             painter,
             legend_short,
             legend_font,
-            palette::TEXT_SECONDARY,
+            ink,
             legend_avail,
         )
     };
+    let label_pos = Pos2::new(x, legend_y - legend_galley.size().y * 0.5);
+    painter.set(legend_bg, backdrop(bar_rect.union(Rect::from_min_size(label_pos, legend_galley.size()))));
     if !legend_galley.is_empty() {
         painter.galley(
-            Pos2::new(x, legend_y - legend_galley.size().y * 0.5),
+            label_pos,
             legend_galley,
-            palette::TEXT_SECONDARY,
+            ink,
         );
     }
 }
@@ -4414,13 +4461,15 @@ fn paint_event_marker(
                 Color32::TRANSPARENT,
                 Stroke::new(1.6, a(EVENT_KILL)),
             ));
-            painter.text(
+            let bg = painter.add(egui::Shape::Noop);
+            let bounds = painter.text(
                 Pos2::new(p.x, p.y - r - 2.0),
                 Align2::CENTER_BOTTOM,
                 tr(lang, "击杀", "Kill"),
                 FontId::proportional(9.0),
                 a(EVENT_KILL),
             );
+            painter.set(bg, label_backdrop(bounds, alpha));
         }
         KIND_MISS => {
             let r = 5.0 * scale;

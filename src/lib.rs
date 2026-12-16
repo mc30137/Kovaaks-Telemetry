@@ -4,6 +4,7 @@ pub mod exporter;
 pub mod gui;
 pub mod math;
 pub mod process;
+mod replay_events;
 pub mod replay_recorder;
 pub mod temp_util;
 pub mod types;
