@@ -1,13 +1,13 @@
 {
   "meta": {
-    "files": 222,
+    "files": 223,
     "fixture_files": 7,
-    "live_files": 215,
+    "live_files": 216,
     "fuzz_cases": 49,
     "errors": []
   },
   "archetype_distribution": {
-    "smooth_tracking": 65,
+    "smooth_tracking": 66,
     "dynamic_clicking": 38,
     "reactive_tracking": 22,
     "unknown": 3,
@@ -23,7 +23,7 @@
     "negative_regen": 1,
     "auto_fast_regen": 5,
     "multi_weapon": 47,
-    "time_limited": 222,
+    "time_limited": 223,
     "one_life": 2,
     "slowmo": 43
   },
@@ -375,6 +375,7 @@
       "Smoothbot Click CRIT.sce",
       "Smoothbot Click CRIT.sce",
       "Smoothbot Voltaic Easy.sce",
+      "Smoothbot Voltaic.sce",
       "Smoothness Training 60.sce",
       "Smoothsphere Viscose Easier.sce",
       "Smoothsphere Viscose Hard.sce",
@@ -2771,6 +2772,39 @@
         "time_limited": true,
         "one_life": false,
         "slowmo": true
+      }
+    },
+    {
+      "file": "Smoothbot Voltaic.sce",
+      "source": "live",
+      "path": "Smoothbot Voltaic.sce",
+      "scenario_name": "Smoothbot Voltaic",
+      "archetype": "smooth_tracking",
+      "archetype_label": "平滑稳态跟枪",
+      "physics_tag": "Smooth Track | Capsule R=80 H=400 | Speed=6600 | LR=1.20-2.20s",
+      "timelimit_s": 60.0,
+      "targets": 1,
+      "primary_radius": 80.0,
+      "primary_max_speed": 6600.0,
+      "primary_health_regen": 0.0,
+      "hits_to_kill": 300,
+      "min_ttk_ms": 2990.0,
+      "weapon_tbs_s": 0.01,
+      "weapon_profile_sections": 1,
+      "timescale": "1.0",
+      "invincible_bots": "false",
+      "player_max_lives": "0",
+      "mechanisms": {
+        "static_click": false,
+        "dynamic_click": false,
+        "target_switching": false,
+        "invincible_tracking": false,
+        "negative_regen": false,
+        "auto_fast_regen": false,
+        "multi_weapon": false,
+        "time_limited": true,
+        "one_life": false,
+        "slowmo": false
       }
     },
     {

@@ -34,7 +34,7 @@
 | QA-BUG-004 | P1 | FIXED | 未匹配官方成绩时，`>16` 靶槽位更替被 `detect_kills` 当作击杀，零开火局产生 304 个伪击杀与伪 TTK | `src/analytics/switching_analyzer.rs::detect_kills` |
 | QA-BUG-005 | P1 | FIXED | `detect_beam_tracking_session` 签名一/二无连续性守卫，≥40 发/秒 burst + 秒级停火被误判为连续光束，逐发数据被清空 | `src/exporter/ai_coach_schema.rs::detect_beam_tracking_session` |
 | QA-BUG-006 | P1 | FIXED | `.sce` 顶点单位未乘头部 `MapScale`，回放 3D 靶室几何整体错位 N 倍（本轮修复中交叉验证发现） | `src/collector/sce_map_loader.rs::parse_sce_map_boxes` |
-| QA-BUG-007 | P2 | DEFERRED | 新版 JSON `[Map Data]` 的几何解析待引擎侧语义确认（显式诊断已闭环，几何仍降级） | `src/collector/sce_map_loader.rs::parse_sce_map_boxes` |
+| QA-BUG-007 | P2 | FIXED | 新版 JSON `[Map Data]` 缺少回放背景几何（已支持常用静态对象） | `src/collector/sce_map_loader.rs::parse_sce_map_boxes` |
 | QA-BUG-008 | P0 | FIXED | Overview / Rating 自定义日期输入非 ASCII 文本按字节切片 panic | `src/gui/pages/mod.rs::parse_ymd_days` |
 | QA-BUG-009 | P0 | FIXED | History 自定义时间范围输入非 ASCII 文本按字节切片 panic | `src/gui/data.rs::parse_valid_day_str` |
 | QA-BUG-010 | P0 | FIXED | 托盘右键菜单期间 WM_TIMER 重入 `tray_wnd_proc` 触发 RefCell 重借 panic → 进程 abort | `src/gui/tray.rs::tray_wnd_proc` |
@@ -145,7 +145,7 @@
 ### QA-BUG-003 —— 新版 JSON 格式 `[Map Data]` 未被解析器支持，112/215 真实场景静默产出空几何
 
 - **严重级别**：P2
-- **状态**：FIXED（按「显式诊断信号」路径收敛；新版 JSON 几何仍待引擎侧语义确认）
+- **状态**：FIXED（按「显式诊断信号」路径收敛；几何解析见 QA-BUG-007）
 - **触发入口**：`src/collector/sce_map_loader.rs::parse_sce_map_boxes`（只识别旧版 `brush` / `vertices` / `faces` 文本结构）。数据来源：本机 104 个工坊 `.sce` 的 `[Map Data]` 为 JSON（顶层键 `materialSets` / `objects` / `version`，`objects[].location|rotation|scale|mesh|type`，**无 `vertices` 行**）。
 - **复现测试命令**：
 
@@ -279,20 +279,20 @@
   - **回归测试**：`tests/sce_bulk_parse_test.rs::sce_fixtures_must_apply_map_scale`（测试侧独立实现 `raw_brush_aabbs()` 抽取未过滤的原始 brush AABB，断言每个生产包围盒都能由原始顶点 × `MapScale` 得到，容差 `scale × 0.5 + 1 cm`）；单元测试 `src/collector/sce_map_loader.rs::tests::{test_parse_applies_map_scale_to_vertices, test_parse_ignores_invalid_map_scale}`。
   - **非空性复核**：对 103 个 live 旧格式文件 + 7 个 fixtures 应用 `MapScale` 并按世界 cm 过滤后，**无一文件变为空几何**，既有非空探针仍成立。
 
-### QA-BUG-007 —— 新版 JSON `[Map Data]` 的几何解析待引擎侧语义确认（显式诊断已闭环）
+### QA-BUG-007 —— 新版 JSON `[Map Data]` 的静态对象未生成回放几何
 
 - **严重级别**：P2
-- **状态**：DEFERRED（转 Feature Backlog / 外部规范阻塞，豁免超一周期升 P0）
-- **触发入口**：`src/collector/sce_map_loader.rs::parse_sce_map_boxes`（只识别旧版 `brush` / `vertices` / `faces` 文本结构）。数据来源：本机 112 个工坊 `.sce` 的 `[Map Data]` 为 JSON（顶层键 `materialSets` / `objects` / `version`）。
-- **与 QA-BUG-003 的边界**：QA-BUG-003 的**显式诊断**已闭环（`load_scenario_map` → `app.rs` → `ReplaySequence::map_status` → 回放页提示）；本条只登记**几何解析本身**仍待后续，不允许用「改断言迁就实现」把它伪装成已修复。
+- **状态**：FIXED（2026-12-17，`4096edd`）
+- **触发入口**：`src/collector/sce_map_loader.rs::parse_sce_map_boxes`（修复前只识别旧版 `brush` / `vertices` / `faces` 文本结构）。数据来源：本机 112 个 JSON `.sce` 的 `[Map Data]` 为 JSON（顶层键 `materialSets` / `objects` / `version`）。
+- **与 QA-BUG-003 的边界**：QA-BUG-003 的**显式诊断**已闭环（`load_scenario_map` → `app.rs` → `ReplaySequence::map_status` → 回放页提示）；本条处理**几何解析本身**，不允许用「改断言迁就实现」把它伪装成已修复。
 - **复现测试命令**：
 
   ```powershell
   $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-  cargo test --test sce_bulk_parse_test sce_all_map_data_files_must_yield_geometry -- --ignored --nocapture
+  cargo test --test sce_bulk_parse_test sce_all_map_data_files_must_yield_geometry -- --nocapture
   ```
 
-- **真实报错日志**（原样；探针保留原始断言，仅挂 `#[ignore]`）：
+- **真实报错日志**（修复前记录，原断言现已常驻）：
 
   ```
   thread 'sce_all_map_data_files_must_yield_geometry' (52424) panicked at tests\sce_bulk_parse_test.rs:487:5:
@@ -306,8 +306,10 @@
   ```
 
 - **预期行为**：含 `[Map Data]` 段的真实场景必须全部产出几何。
-- **阻塞原因**：`objects[].rotation` 三分量语义与各 `mesh` 基尺寸缺乏引擎侧规范；双格式同名地图位置集合 0 匹配，无法反推。强行产出几何会得到比自适应兜底更误导的错误房间几何。
+- **原阻塞原因**：`objects[].rotation` 三分量语义与各 `mesh` 基尺寸缺乏引擎侧规范；双格式同名地图位置集合 0 匹配，无法反推。强行产出几何会得到比自适应兜底更误导的错误房间几何。
 - **关联模式**：BUG-PATTERN-06（解析失败静默跳过）
+- **修复说明**：`4096edd` 引入 `src/collector/sce_map_loader/json_map.rs`。通过相邻墙板和地面接缝验证角点、缩放与旋转，另识别两份完整 JSON 后的 NUL 二进制尾段。仅输出已支持对象的轴对齐背景盒，覆盖范围见采集契约 §5。
+- **回归证据**：同机 216 份含地图段的场景全部产出几何，含 112 份 JSON。生产入口 `parsed=216 unsupported=0 json_files=112`。无实机目录时使用仓库内真实归档继续执行非空断言。缺少版本和对象的 JSON 仍由缓存状态单测验证 `UnsupportedFormat`。
 - **首次发现**：2026-12-09（QA 基建第 3 项 · `.sce` 批量扫雷；2026-12-10 终审复核时从 QA-BUG-003 中拆分登记）
 
 ---
@@ -1197,7 +1199,7 @@
 
 > 红线：禁止用「改断言迁就实现」的方式让探针变绿；禁止把 `#[ignore]` 当作长期豁免（超过一个发布周期未修复需升级为 P0 并在 `NOW.md` 挂待办）。
 
-**当前状态（2026-12-16 修复闭环后）**：QA-BUG-001 ~ QA-BUG-006 与 **QA-BUG-008 ~ QA-BUG-037** 已全部 `FIXED`，所有对应 Rust 探针均已移除 `#[ignore]` 转为常驻回归守卫并全绿通过；**QA-BUG-007 为 `DEFERRED`**（转 Feature Backlog / 外部规范阻塞，探针 `sce_all_map_data_files_must_yield_geometry` 仍挂 `#[ignore]`）。
+**当前状态（2026-12-17）**：QA-BUG-001 至 QA-BUG-037 均为 `FIXED`。QA-BUG-007 已移除 `#[ignore]`，全语料几何检查纳入常驻回归。
 
 > 补充（2026-12-10 返工）：依赖**本机 Steam 语料**的 3 条常驻用例（`sce_workshop_scenarios_must_be_reachable_by_production_lookup` / `sce_all_map_data_files_must_not_silently_degrade` / `sce_non_utf8_scenario_must_not_silently_lose_geometry`）在语料或游戏目录缺失时**打印提示并跳过**，保证无游戏环境的 `cargo test` 全绿；环境无关的强断言回归由 `src/collector/sce_map_loader.rs` 临时目录单测与 `tests/fixtures/scenarios/` 归档用例保证。
 

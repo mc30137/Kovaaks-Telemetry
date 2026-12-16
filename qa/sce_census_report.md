@@ -2,8 +2,8 @@
 
 > 由 `qa/sce_census.py` 生成（调用项目真实解析器 `assets/ai_coach_template/sce_parser.py`）。
 
-- 扫描文件数：222
-- 归档语料：7 / 本机语料：215
+- 扫描文件数：223
+- 归档语料：7 / 本机语料：216
 - 截断变异用例：49
 - 断言失败：0
 
@@ -16,7 +16,7 @@
 | `dynamic_clicking` | 动态点射 | 38 |
 | `target_switching` | 多靶快速转火 | 30 |
 | `reactive_tracking` | 高频折返反应跟枪 | 22 |
-| `smooth_tracking` | 平滑稳态跟枪 | 65 |
+| `smooth_tracking` | 平滑稳态跟枪 | 66 |
 | `unknown` | 未分类 | 3 |
 
 ## 机制标记分布
@@ -30,6 +30,6 @@
 | 负回血切换 (`negative_regen`) | 1 | AntiCentering Valorant.sce |
 | 全自动快回血 (`auto_fast_regen`) | 5 | Amare GarfMicroTS.sce、Pokeball 5 Sphere Hipfire Extra Small.sce、Pokeball Frenzy Auto Small.sce… |
 | 多武器 (`multi_weapon`) | 47 | 1w2ts reload smallflicks larger.sce、1w2ts reload.sce、1w4ts Voltaic.sce… |
-| 限时 (`time_limited`) | 222 | 1w2ts Pasu Perfected Goated.sce、1w2ts reload smallflicks larger.sce、1w2ts reload.sce… |
+| 限时 (`time_limited`) | 223 | 1w2ts Pasu Perfected Goated.sce、1w2ts reload smallflicks larger.sce、1w2ts reload.sce… |
 | 一错即死 (`one_life`) | 2 | Pretty Mid Tracking apex.sce、eth FP OGG Micro 60.sce |
 | 慢放 / 变速 (`slowmo`) | 43 | 1w3ts Pasu Perfected Micro Goated Larger 80%.sce、Aimerz+ Week #7 - Suavetrack.sce、Air Angelic 4 Voltaic Easy 70%.sce… |

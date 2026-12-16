@@ -1,11 +1,11 @@
 # 当前开发状态与换窗交接单
 
-## 本地 main 整合（2026-12-17，未发布）
+## 本地 main 修复（2026-12-17，未发布）
 
-- 合入远端 v1.4.4（`9083e8f`）与本地 QA 修复（`84ea39d`）。`src/gui/settings.rs` 的 `manual_sens_is_zero` 区分手动零值与自动读取，`src/collector/sensitivity.rs` 和 `tests/qa_probe_audit.rs` 覆盖配置解析及显式零值。
-- `codex/v1.3.4-analytics` 的采集、分析与导出实现已在 v1.3.4 发布版中核对，保留后续 UI 演进，仅补齐分支合并关系。
-- 隔离门禁通过。全量测试 525 通过、0 失败、2 忽略（手工截图、QA-BUG-007），无头画廊 2 通过、1 忽略。release 双程序零警告。Clippy 128 条告警，超过非阻断基线 108。报告留在本机 `target/qa-integration-20261217/`。
-- QA-BUG-007 单独探针仍失败，实机验收项沿用下文。三个 Gemini 参考包仅本地保留。此次未启动 GUI、未推送、未改发布标签。
+- 已整合远端 v1.4.4 与本地 QA 修复。提交 `4096edd` 修复 QA-BUG-007 并清零 Clippy 告警。
+- `src/collector/sce_map_loader/json_map.rs` 负责 JSON 对象变换。生产入口实测 216/216 份地图有几何，含 112 份 JSON。未支持网格跳过，曲面和斜面仅取轴对齐外接盒。仍需实机目视复核箱体、曲面与斜墙。
+- 严格门禁通过，531 通过、0 失败、1 忽略（手工截图）。Clippy 全目标 0 告警，基线改为 0。两个 release 程序零警告，已同步本地 `target/release`。报告见 `qa/last_gate_report.json`。
+- 临时工作树已清理，无本轮启动的 GUI 或后台采集进程。三个 Gemini 参考包仅本地保留。未推送或重新发布，版本和已有标签不变。
 
 ## 发布状态（2026-12-16，v1.4.4）
 
@@ -16,7 +16,6 @@
 - 本地门禁：`cargo test --no-fail-fast` **518 passed / 0 failed / 2 ignored**（16 个套件；含本地 16 个临时审计探针，仓库内正式测试 502 passed / 0 failed / 2 ignored）；`target\rel-v144` 下 release 双 bin 零警告。未跑 clippy 与 `qa_gate.ps1 -ReleaseBuild`。
 - 待实机验收：SensLab 35 项比例选择与 FOV 联动换算、设置页 FOV 输入同步、趋势卡 30 天/全部切换、独立跟随与慢保存提示（v1.4.2 遗留）。
 - 发布包组装方式：`target\rel-v144` 编译 → `dist` 手工组装（脚本 `pack_v144.ps1` 在 Agent 工作区，未入库）。`Gemini-官方历史决策包/`、`Gemini-趋势图表包/`、`tests/audit_probe_w3.rs`、`tests/audit_probe_w10.rs`、`tests/audit_verify.rs` 为未跟踪参考/临时探针，不入库。
-- **挂起在案（`CONFIRMED`）**：`QA-BUG-007`（新版 JSON `[Map Data]` 几何解析待引擎侧语义确认，探针 `sce_all_map_data_files_must_yield_geometry` 保留 `#[ignore]`）。
 
 ---
 
@@ -28,7 +27,6 @@
 - 本地门禁：`cargo test` **499 passed / 0 failed / 2 ignored**（13 个套件）；`target\rel-v143` 下 release 双 bin 零警告。未跑 clippy 与 `qa_gate.ps1 -ReleaseBuild`（用户机器 `target\release` 被运行中的托盘程序占用）。
 - 待实机验收：趋势卡 30 天/全部切换、均值线配色、PB 金点、极窄窗与 `1.35x` 下页头图例；以及 v1.4.2 遗留的独立跟随、Steam 退出状态、慢保存提示。
 - 发布包组装方式：`target\rel-v143` 编译 → `dist` 手工组装（脚本 `pack_v143.ps1` 在 Agent 工作区，未入库）。`Gemini-官方历史决策包/`、`Gemini-趋势图表包/` 作为外部参考保留未跟踪。
-- **挂起在案（`CONFIRMED`）**：`QA-BUG-007`（新版 JSON `[Map Data]` 几何解析待引擎侧语义确认，探针 `sce_all_map_data_files_must_yield_geometry` 保留 `#[ignore]`）。
 
 ---
 
