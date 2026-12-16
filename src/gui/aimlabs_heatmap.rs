@@ -849,7 +849,7 @@ mod tests {
             "view_aligned_target_plane_normalized_uv".to_string();
         track_report.tracking_analysis.applicable = true;
         track_report.is_beam_tracking_session = true;
-        let samples = std::iter::repeat((0.0_f32, 0.0_f32)).take(200);
+        let samples = std::iter::repeat_n((0.0_f32, 0.0_f32), 200);
         track_report.accuracy_heatmap.tracking_density_grid = build_uv_density_grid(
             samples,
             DEFAULT_DENSITY_GRID_SIZE,

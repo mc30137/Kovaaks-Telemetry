@@ -1243,8 +1243,7 @@ pub(crate) fn render_overview_page(
                             if let Some(day) = draw_calendar_grid(
                                 &resp,
                                 &painter,
-                                view_y,
-                                view_m,
+                                (view_y, view_m),
                                 today_days,
                                 state.daily_goal,
                                 &day_run_counts,
@@ -2125,8 +2124,7 @@ fn draw_scenario_bar_chart(
 fn draw_calendar_grid(
     resp: &egui::Response,
     painter: &egui::Painter,
-    year: i64,
-    month: u32,
+    (year, month): (i64, u32),
     today: i64,
     goal: usize,
     day_counts: &BTreeMap<i64, usize>,
@@ -2802,7 +2800,7 @@ mod tests {
                 out.push(e);
             }
         }
-        out.sort_by(|a, b| b.epoch_ms.cmp(&a.epoch_ms));
+        out.sort_by_key(|entry| std::cmp::Reverse(entry.epoch_ms));
         out
     }
 

@@ -173,7 +173,7 @@ fn move_file_noclobber(src: &Path, dest: &Path) -> io::Result<()> {
                 "destination already exists",
             ));
         }
-        return Err(err);
+        Err(err)
     }
     #[cfg(not(windows))]
     {

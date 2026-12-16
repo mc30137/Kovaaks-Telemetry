@@ -98,7 +98,7 @@ fn enable_dark_title_bar(hwnd: isize) {
     if hmod == 0 {
         return;
     }
-    let proc_addr = unsafe { GetProcAddress(hmod, b"DwmSetWindowAttribute\0".as_ptr()) };
+    let proc_addr = unsafe { GetProcAddress(hmod, c"DwmSetWindowAttribute".as_ptr().cast()) };
     if proc_addr != 0 {
         let func: DwmSetWindowAttributeFn =
             unsafe { std::mem::transmute::<usize, DwmSetWindowAttributeFn>(proc_addr as usize) };
@@ -359,7 +359,7 @@ mod tests {
                 shots_fired_total: 0,
                 ..Default::default()
             };
-            if i >= 500 && i < 27_500 {
+            if (500..27_500).contains(&i) {
                 f.shots_fired_total = (i - 500) as u32 / 100 + 1;
             } else if i >= 27_500 {
                 f.shots_fired_total = 270;
@@ -687,10 +687,9 @@ fn select_matching_pause_spans(
     fn walk(
         from: usize,
         chosen: &mut Vec<usize>,
-        count: usize,
+        (count, target_ms): (usize, f64),
         candidates: &[usize],
         span_ms: &[f64],
-        target_ms: f64,
         best: &mut Option<(f64, Vec<usize>)>,
         budget: &mut usize,
     ) {
@@ -716,10 +715,9 @@ fn select_matching_pause_spans(
             walk(
                 c + 1,
                 chosen,
-                count,
+                (count, target_ms),
                 candidates,
                 span_ms,
-                target_ms,
                 best,
                 budget,
             );
@@ -735,10 +733,9 @@ fn select_matching_pause_spans(
     walk(
         0,
         &mut Vec::new(),
-        count,
+        (count, target_ms),
         &candidates,
         span_ms,
-        target_ms,
         &mut best,
         &mut budget,
     );
@@ -1124,9 +1121,11 @@ fn export_rounds(
             &job.dir,
             &job.frames,
             Some(&job.summary),
-            job.sensitivity.as_ref(),
-            end_ini,
-            job.start_cm,
+            RoundSensitivity {
+                sensitivity_meta: job.sensitivity.as_ref(),
+                end_ini,
+                challenge_start_cm360: job.start_cm,
+            },
             Some(&job.round_id),
             true,
         );
@@ -1154,16 +1153,27 @@ fn export_rounds(
     }
 }
 
+/// 同一局的设置快照与首尾读数，避免在不同导出入口混用。
+#[derive(Default)]
+struct RoundSensitivity<'a> {
+    sensitivity_meta: Option<&'a SensitivityMeta>,
+    end_ini: Option<(f32, f32, String)>,
+    challenge_start_cm360: Option<f32>,
+}
+
 fn save_session_report_json(
     sessions_dir: &Path,
     frames: &[kovaaks_telemetry::types::WorldFrameSnapshot],
     perf: Option<&OfficialPerfSummary>,
-    sensitivity_meta: Option<&SensitivityMeta>,
-    end_ini: Option<(f32, f32, String)>,
-    challenge_start_cm360: Option<f32>,
+    sensitivity: RoundSensitivity<'_>,
     round_id: Option<&str>,
     record_replay: bool,
 ) -> io::Result<PathBuf> {
+    let RoundSensitivity {
+        sensitivity_meta,
+        end_ini,
+        challenge_start_cm360,
+    } = sensitivity;
     let t0 = Instant::now();
     // 任务包 J：先把菜单预览/结算尾帧裁掉，再做分析与回放导出。
     // `Stats.csv` 的实际回合时长已在 watcher 层写回 `perf.duration_sec`，
@@ -2117,16 +2127,17 @@ fn run_live_capture_and_export_test(data_root: &Path, seconds: f64) {
 
     let live_sessions_dir = data_root.join("output").join("sessions");
     let live_fov = {
-        let s = load_app_settings(&data_root);
+        let s = load_app_settings(data_root);
         (s.fov_deg.is_finite() && (60.0..=140.0).contains(&s.fov_deg)).then_some(s.fov_deg)
     };
     match save_session_report_json(
         &live_sessions_dir,
         &frames,
         Some(&perf),
-        None,
-        probe_live_ini_cm360_with_fov(None, 800, live_fov),
-        None,
+        RoundSensitivity {
+            end_ini: probe_live_ini_cm360_with_fov(None, 800, live_fov),
+            ..Default::default()
+        },
         None,
         false,
     ) {
@@ -2558,9 +2569,7 @@ mod round_export_tests {
                 dir.path(),
                 &[],
                 Some(&perf),
-                None,
-                None,
-                None,
+                RoundSensitivity::default(),
                 Some(id),
                 false,
             )
@@ -2952,11 +2961,13 @@ mod audit_qa_probes {
             "[WeaponSettings]\nHorizontalSens=40.000000\nSensScale=PUBG\n",
         )
         .unwrap();
-        let mut s = kovaaks_telemetry::gui::settings::AppSettings::default();
-        s.mouse_dpi = 800;
-        s.horizontal_sens = 0.0;
-        s.sens_scale = "pubg".to_string();
-        s.fov_deg = 100.0;
+        let s = kovaaks_telemetry::gui::settings::AppSettings {
+            mouse_dpi: 800,
+            horizontal_sens: 0.0,
+            sens_scale: "pubg".to_string(),
+            fov_deg: 100.0,
+            ..Default::default()
+        };
         let detected = detect_kovaaks_sensitivity(Some(&dir));
         println!("[QA-BUG-013] detected={:?}", detected);
         let meta = resolve_effective_sensitivity_meta(&s, detected.as_ref()).unwrap();

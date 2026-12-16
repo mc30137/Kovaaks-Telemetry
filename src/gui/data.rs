@@ -658,8 +658,7 @@ pub fn trim_legacy_replay_pre_roll(
     let base_pos = data
         .cam_keys
         .iter()
-        .filter(|(t, _)| *t <= prefix)
-        .last()
+        .rfind(|(t, _)| *t <= prefix)
         .map(|(_, p)| *p)
         .unwrap_or(data.cam_origin_cm);
     let mut cam_keys: Vec<(u32, [i32; 3])> = vec![(0, base_pos)];
@@ -2314,7 +2313,7 @@ pub(crate) fn aggregate_same_scenario_reports(
                 .iter()
                 .map(|s| s.t_ms)
                 .fold(0.0_f64, f64::max);
-            let run_ms = (r.session_meta.duration_sec as f64 * 1000.0).max(max_ev_t + 500.0);
+            let run_ms = (r.session_meta.duration_sec * 1000.0).max(max_ev_t + 500.0);
             t_offset_ms += run_ms;
         }
     }
@@ -2423,7 +2422,7 @@ pub(crate) fn aggregate_same_scenario_reports(
         if !tr.applicable {
             continue;
         }
-        let w = (r.session_meta.duration_sec as f64).max(1.0);
+        let w = r.session_meta.duration_sec.max(1.0);
         tr_w_sum += w;
         advanced.observed_ms += tr.observed_ms;
         advanced.core_tracking_pct += tr.core_tracking_pct * tr.observed_ms;
@@ -2541,7 +2540,7 @@ pub(crate) fn aggregate_same_scenario_reports(
     let mut sw_over = 0.0_f64;
 
     for r in &reports {
-        let w = (r.session_meta.duration_sec as f64).max(1.0);
+        let w = r.session_meta.duration_sec.max(1.0);
         if has_smoothness_metrics(r) {
             let sm = &r.smoothness_and_mechanics;
             sm_w += w;

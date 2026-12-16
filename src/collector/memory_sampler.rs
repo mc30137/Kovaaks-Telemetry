@@ -212,18 +212,13 @@ pub struct SamplerTelemetryStats {
 }
 
 /// 碰撞体几何类型（用于将非胶囊碰撞体归一化映射至 `BotSnapshot.radius` 与 `half_height`）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColliderShapeKind {
+    #[default]
     Capsule,
     Sphere,
     Box,
     MeshOrUnknown,
-}
-
-impl Default for ColliderShapeKind {
-    fn default() -> Self {
-        Self::Capsule
-    }
 }
 
 impl ColliderShapeKind {
@@ -298,6 +293,12 @@ impl QpcClock {
     #[inline]
     pub fn ticks_to_us(&self, delta_ticks: i64) -> f64 {
         (delta_ticks as f64) * 1_000_000.0 / (self.freq as f64)
+    }
+}
+
+impl Default for QpcClock {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -684,27 +685,24 @@ impl MemorySampler {
         }
 
         // 2. 若 BodyBB/ProjBB 是裸 SceneComponent 锚点，则定位 CurrentBody（或非隐藏的 SphereBody / CubeBody / CylBody）
-        if chosen_addr == root_comp_addr {
-            if cur_body_ptr != 0 && cur_body_ptr >= 0x10000 {
-                let (c_name, c_kind) =
-                    self.classify_collider_component(proc, reflector, cur_body_ptr);
-                if !c_name.is_empty() && !c_name.starts_with("FName_") {
-                    chosen_addr = cur_body_ptr;
-                    chosen_class = c_name;
-                    // 通过 CurrentBody 与 SphereBody / CubeBody / CylBody（含带物理材质的 P*Body）指针比对识别真实几何形态
-                    if cur_body_ptr == sphere_body_ptr || cur_body_ptr == psphere_body_ptr {
-                        chosen_source = "CurrentBody(SphereBody)".to_string();
-                        chosen_kind = ColliderShapeKind::Sphere;
-                    } else if cur_body_ptr == cube_body_ptr || cur_body_ptr == pcube_body_ptr {
-                        chosen_source = "CurrentBody(CubeBody)".to_string();
-                        chosen_kind = ColliderShapeKind::Box;
-                    } else if cur_body_ptr == cyl_body_ptr || cur_body_ptr == pcyl_body_ptr {
-                        chosen_source = "CurrentBody(CylBody)".to_string();
-                        chosen_kind = ColliderShapeKind::Capsule;
-                    } else {
-                        chosen_source = "CurrentBody".to_string();
-                        chosen_kind = c_kind;
-                    }
+        if chosen_addr == root_comp_addr && cur_body_ptr != 0 && cur_body_ptr >= 0x10000 {
+            let (c_name, c_kind) = self.classify_collider_component(proc, reflector, cur_body_ptr);
+            if !c_name.is_empty() && !c_name.starts_with("FName_") {
+                chosen_addr = cur_body_ptr;
+                chosen_class = c_name;
+                // 通过 CurrentBody 与 SphereBody / CubeBody / CylBody（含带物理材质的 P*Body）指针比对识别真实几何形态
+                if cur_body_ptr == sphere_body_ptr || cur_body_ptr == psphere_body_ptr {
+                    chosen_source = "CurrentBody(SphereBody)".to_string();
+                    chosen_kind = ColliderShapeKind::Sphere;
+                } else if cur_body_ptr == cube_body_ptr || cur_body_ptr == pcube_body_ptr {
+                    chosen_source = "CurrentBody(CubeBody)".to_string();
+                    chosen_kind = ColliderShapeKind::Box;
+                } else if cur_body_ptr == cyl_body_ptr || cur_body_ptr == pcyl_body_ptr {
+                    chosen_source = "CurrentBody(CylBody)".to_string();
+                    chosen_kind = ColliderShapeKind::Capsule;
+                } else {
+                    chosen_source = "CurrentBody".to_string();
+                    chosen_kind = c_kind;
                 }
             }
         }
@@ -1705,14 +1703,16 @@ mod tests {
     #[test]
     fn test_startup_window_bounds_are_sane() {
         assert_eq!(STARTUP_FAST_SCAN_MAX_WINDOW_MS, 3000.0);
-        assert!(
-            STARTUP_FAST_SCAN_MAX_WINDOW_MS >= REGULAR_ACTOR_SCAN_INTERVAL_MS,
-            "快扫窗口必须覆盖至少一个常规重扫周期"
-        );
-        assert!(
-            STARTUP_FAST_SCAN_INTERVAL_MS < REGULAR_ACTOR_SCAN_INTERVAL_MS,
-            "快扫周期必须严格短于常规周期"
-        );
+        const {
+            assert!(
+                STARTUP_FAST_SCAN_MAX_WINDOW_MS >= REGULAR_ACTOR_SCAN_INTERVAL_MS,
+                "快扫窗口必须覆盖至少一个常规重扫周期"
+            );
+            assert!(
+                STARTUP_FAST_SCAN_INTERVAL_MS < REGULAR_ACTOR_SCAN_INTERVAL_MS,
+                "快扫周期必须严格短于常规周期"
+            );
+        }
     }
 
     #[test]

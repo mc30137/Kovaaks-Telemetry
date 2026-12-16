@@ -559,10 +559,12 @@ mod tests {
 
     #[test]
     fn test_generate_standalone_html_report_structure_and_escaping() {
-        let mut rep = AiCoachSessionReport::default();
-        rep.session_meta = SessionMeta {
-            scenario_name: "1wall <script>alert(1)</script>".to_string(),
-            duration_sec: 60.0,
+        let rep = AiCoachSessionReport {
+            session_meta: SessionMeta {
+                scenario_name: "1wall <script>alert(1)</script>".to_string(),
+                duration_sec: 60.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let ins = compute_local_session_insights(&rep, None, "relaxed_claw", UiLang::Zh);

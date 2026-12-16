@@ -32,20 +32,15 @@ use super::overview::{resolve_trend_range, OverviewTrendScope};
 use super::{format_day_key, format_duration_compact, parse_ymd_days, today_days_local, PageNavActions};
 
 /// 评分页评估周期（单局 / 一天 / 一周 / 一个月 / 自定义 / 全部时间）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum RatingTimeScope {
+    #[default]
     SingleSession,
     Day,
     Week,
     Month,
     Custom,
     AllTime,
-}
-
-impl Default for RatingTimeScope {
-    fn default() -> Self {
-        Self::SingleSession
-    }
 }
 
 /// 单局评分缓存键：`(文件路径, 修改时间戳, 语言索引, 握法, 备用cm360*100)`
@@ -587,7 +582,7 @@ pub(crate) fn render_rating_page(
                                     let computed = fs::read_to_string(&entry.path)
                                         .ok()
                                         .and_then(|raw| serde_json::from_str::<AiCoachSessionReport>(&raw).ok())
-                                        .filter(|rep| is_rating_eligible_report(rep))
+                                        .filter(is_rating_eligible_report)
                                         .map(|mut rep| {
                                             crate::gui::data::restore_fov_grid(&mut rep);
                                             compute_local_session_insights(&rep, fallback_sens, grip_key, lang)

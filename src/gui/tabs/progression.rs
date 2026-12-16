@@ -502,7 +502,8 @@ fn draw_progression_comparison_table(
     let cur_streak_sec = report.tracking_analysis.max_on_target_streak_ms.max(0.0) / 1000.0;
 
     // (指标名, 本局, 均值, PB, 单位, 越高越好, 本局是否有效, 历史是否有效)
-    let mut rows: Vec<(&str, f32, f32, f32, &str, bool, bool, bool)> = vec![
+    type ProgressionRow<'a> = (&'a str, f32, f32, f32, &'a str, bool, bool, bool);
+    let mut rows: Vec<ProgressionRow<'_>> = vec![
         ("Official Score", cur_score, avg_score, pb_score, "", true, true, has_hist),
         ("Accuracy", cur_acc, avg_acc, pb_acc, "%", true, true, has_hist),
     ];
@@ -997,10 +998,8 @@ mod audit_qa_probes {
                     collect_gold_circles(item, out);
                 }
             }
-            egui::Shape::Circle(c) => {
-                if c.fill == palette::GOLD && (c.radius - 5.5).abs() < 0.01 {
-                    *out += 1;
-                }
+            egui::Shape::Circle(c) if c.fill == palette::GOLD && (c.radius - 5.5).abs() < 0.01 => {
+                *out += 1;
             }
             _ => {}
         }

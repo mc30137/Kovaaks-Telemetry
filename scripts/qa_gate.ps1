@@ -9,8 +9,8 @@
       3. 静态检查 B：QA 自有 Python + `ac_brief.py` 双副本 `py_compile`（阻断）
       4. Linter：`cargo clippy --all-targets`（**默认不阻断**）：
          - **QA 自有测试文件必须零告警**（阻断）；
-         - 业务代码既有告警只做总数基线对比（默认 108，2026-12-09 实测），超基线标 WARN，
-           `-StrictClippy` 时才判定失败。强制 `-D warnings` 会让门禁永远红（业务代码含百余条既有告警）。
+         - 业务代码既有告警只做总数基线对比（默认 0，2026-12-17 复核），超基线标 WARN，
+           `-StrictClippy` 时超基线或 Clippy 执行失败均阻断门禁。
       5. 全量回归：`cargo test`（lib 单测 + 全部集成套件，含 `.sce` 扫雷与离线对局压测机）（阻断）
       6. 离线普查回归：`py qa/sce_census.py`（阻断）
       7. 已知缺陷探针：`-- --ignored`（**不阻断**，结果写入 `known_bug_probes`）
@@ -29,7 +29,7 @@ param(
     [switch]$SkipClippy,
     [switch]$StrictClippy,
     [switch]$ReleaseBuild,
-    [int]$ClippyBaseline = 108
+    [int]$ClippyBaseline = 0
 )
 
 $ErrorActionPreference = 'Continue'
@@ -119,7 +119,9 @@ $qaRustFiles = @(
     'tests\sce_bulk_parse_test.rs',
     'tests\redteam_attack_test.rs',
     'tests\redteam_timescale_test.rs',
-    'tests\redteam_mechanism_switch_test.rs'
+    'tests\redteam_mechanism_switch_test.rs',
+    'tests\qa_probe_audit.rs',
+    'tests\qa_probe_tray_reentrancy.rs'
 ) | Where-Object { Test-Path $_ }
 
 Invoke-GateStep -Name '2. 静态检查 · rustfmt --check（QA 自有测试文件）' `
@@ -160,7 +162,7 @@ if ($SkipClippy) {
     $env:CARGO_TARGET_DIR = 'target\gate-clippy'
     $null = Invoke-GateStep -Name '4. Linter · cargo clippy --all-targets' `
         -LogName 'gate_clippy.log' `
-        -Blocking $false `
+        -Blocking ([bool]$StrictClippy) `
         -Detail "baseline=$ClippyBaseline strict=$StrictClippy" `
         -Action { cargo clippy --all-targets --message-format=short }
     $env:CARGO_TARGET_DIR = $null
@@ -169,7 +171,7 @@ if ($SkipClippy) {
     if (Test-Path $clippyLog) {
         $clippyWarnings = (Select-String -Path $clippyLog -Pattern ': warning: ').Count
         # QA 自有文件必须零告警（阻断）；业务代码既有告警只做基线对比（默认不阻断）
-        $qaWarnings = (Select-String -Path $clippyLog -Pattern '^tests\\(seed_mutation_stress_test|sce_bulk_parse_test|redteam_attack_test|redteam_timescale_test|redteam_mechanism_switch_test)\.rs:.*: warning: ').Count
+        $qaWarnings = (Select-String -Path $clippyLog -Pattern '^tests\\(seed_mutation_stress_test|sce_bulk_parse_test|redteam_attack_test|redteam_timescale_test|redteam_mechanism_switch_test|qa_probe_audit|qa_probe_tray_reentrancy)\.rs:.*: warning: ').Count
         Write-Host ("  clippy 告警数 = {0}（基线 {1}）；其中 QA 自有测试文件 = {2}" -f $clippyWarnings, $ClippyBaseline, $qaWarnings)
         if ($qaWarnings -gt 0) {
             Write-Host '  [FAIL] QA 自有测试文件存在 clippy 告警（必须清零）'

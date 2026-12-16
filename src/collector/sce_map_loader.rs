@@ -1,6 +1,6 @@
 //! KovaaK's `.sce` 场景 `[Map Data]` 轻量只读解析（`src/collector/sce_map_loader.rs`）。
 //!
-//! `.sce` 的 `[Map Data]` 段是 Reflex 引擎（version 8）的 brush 列表：
+//! 新版地图由 `json_map` 解析对象变换。旧版 `.sce` 的 `[Map Data]` 段是 Reflex 引擎（version 8）的 brush 列表：
 //! 每个 `brush` 先给 8 个 `vertices` 坐标（**地图单位**，非最终 cm），随后是 `faces` 索引。
 //! 回放只需要静态轴对齐包围盒来做 3D 靶室背景，因此这里只取每个 brush 的顶点 AABB，
 //! 忽略 faces / 材质 / 旋转体，解析成本与文件大小线性相关。
@@ -14,6 +14,8 @@
 //! 取得**显式诊断状态**（[`ScenarioMapStatus`]），不得把降级静默当成「没有几何」。
 //! 空 `boxes` 的调用方回退到
 //! [`crate::gui::replay_math::ReplaySequence::estimate_room_bounds`] 的自适应靶室。
+
+mod json_map;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,11 +43,11 @@ const MAX_WORKSHOP_ANCESTOR_DEPTH: usize = 8;
 
 /// `[Map Data]` 段的格式分类
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MapDataFormat {
+enum MapDataFormat<'a> {
     /// 旧版 `brush` / `vertices` / `faces` 文本结构（当前解析器支持）
     LegacyBrush,
-    /// 新版 JSON 结构（`materialSets` / `objects[]`，当前解析器**不支持**）
-    JsonObjects,
+    /// 新版 JSON 结构（`materialSets` / `objects[]`）
+    JsonObjects(&'a str),
     /// 文件中没有 `[Map Data]` 段
     Missing,
 }
@@ -55,7 +57,7 @@ enum MapDataFormat {
 pub enum ScenarioMapStatus {
     /// 成功解析出至少一个包围盒
     Parsed,
-    /// 找到场景文件，但 `[Map Data]` 为新版 JSON 结构（当前解析器不支持，几何降级为自适应靶室）
+    /// JSON 版本、结构或对象不受支持，无法获得可用的背景几何
     UnsupportedFormat,
     /// 找到场景文件且格式受支持，但解析出 0 个包围盒
     Empty,
@@ -117,23 +119,7 @@ pub fn load_scenario_map(game_dir: Option<&Path>, scenario_name: &str) -> Scenar
 
     let load = match find_sce_file(&game_dir, scenario).and_then(|path| read_sce_text(&path)) {
         None => ScenarioMapLoad::not_found(),
-        Some(text) => match classify_map_data(&text) {
-            // 新版 JSON 结构当前无法产出可信几何（单位 / 旋转 / 网格基尺寸语义未经引擎侧验证），
-            // 必须显式标记为「格式不支持」，不得与「解析出空几何」混为一谈。
-            MapDataFormat::JsonObjects => ScenarioMapLoad {
-                boxes: Vec::new(),
-                status: ScenarioMapStatus::UnsupportedFormat,
-            },
-            MapDataFormat::LegacyBrush | MapDataFormat::Missing => {
-                let boxes = parse_sce_map_boxes(&text);
-                let status = if boxes.is_empty() {
-                    ScenarioMapStatus::Empty
-                } else {
-                    ScenarioMapStatus::Parsed
-                };
-                ScenarioMapLoad { boxes, status }
-            }
-        },
+        Some(text) => parse_scenario_map(&text),
     };
 
     if let Ok(mut guard) = cache().lock() {
@@ -178,7 +164,28 @@ fn read_sce_text(path: &Path) -> Option<String> {
 /// 纯函数，便于无文件单测。无法识别 `[Map Data]` 时返回空。
 /// 顶点坐标会乘以头部 `MapScale=`（缺失 / 非法时按 `1.0`），使包围盒与遥测世界坐标一致。
 pub fn parse_sce_map_boxes(text: &str) -> Vec<ReplayMapBox> {
+    parse_scenario_map(text).boxes
+}
+
+fn parse_scenario_map(text: &str) -> ScenarioMapLoad {
     let scale = parse_map_scale(text);
+    let format = classify_map_data(text);
+    let boxes = match format {
+        MapDataFormat::JsonObjects(data) => json_map::parse(data, scale),
+        MapDataFormat::LegacyBrush => parse_legacy_boxes(text, scale),
+        MapDataFormat::Missing => Vec::new(),
+    };
+    let status = if !boxes.is_empty() {
+        ScenarioMapStatus::Parsed
+    } else if matches!(format, MapDataFormat::JsonObjects(_)) {
+        ScenarioMapStatus::UnsupportedFormat
+    } else {
+        ScenarioMapStatus::Empty
+    };
+    ScenarioMapLoad { boxes, status }
+}
+
+fn parse_legacy_boxes(text: &str, scale: f64) -> Vec<ReplayMapBox> {
     let mut in_map_data = false;
     let mut in_brush = false;
     let mut in_vertices = false;
@@ -276,28 +283,15 @@ fn parse_map_scale(text: &str) -> f64 {
 }
 
 /// 判定 `[Map Data]` 段的格式（只看段内第一个非空行）。
-fn classify_map_data(text: &str) -> MapDataFormat {
-    let mut in_map_data = false;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') {
-            if line.eq_ignore_ascii_case("[Map Data]") {
-                in_map_data = true;
-                continue;
-            }
-            if in_map_data {
-                break;
-            }
-            continue;
-        }
-        if in_map_data {
-            return if line.starts_with('{') {
-                MapDataFormat::JsonObjects
-            } else {
-                MapDataFormat::LegacyBrush
+fn classify_map_data(mut text: &str) -> MapDataFormat<'_> {
+    while let Some((header, rest)) = text.split_once('\n') {
+        text = rest;
+        if header.trim().eq_ignore_ascii_case("[Map Data]") {
+            let body = rest.trim_start();
+            return match body.as_bytes().first() {
+                Some(b'{') => MapDataFormat::JsonObjects(body),
+                Some(b'[') | None => MapDataFormat::Missing,
+                _ => MapDataFormat::LegacyBrush,
             };
         }
     }
@@ -551,15 +545,18 @@ global
         }
     }
 
-    /// QA-BUG-003 回归：新版 JSON `[Map Data]` 必须被显式识别为「格式不支持」，
+    /// QA-BUG-003 回归：缺少版本的 JSON 必须被显式识别为「格式不支持」，
     /// 不得与「解析出空几何」或「解析成功」混淆。
     #[test]
     fn test_classify_map_data_detects_json_and_legacy() {
         assert_eq!(classify_map_data(SAMPLE), MapDataFormat::LegacyBrush);
         assert_eq!(classify_map_data("no map data at all"), MapDataFormat::Missing);
         let json = "[Map Data]\n{\n    \"objects\": []\n}\n";
-        assert_eq!(classify_map_data(json), MapDataFormat::JsonObjects);
-        // JSON 段当前不产出几何（单位 / 旋转 / 网格基尺寸语义未经引擎侧验证）
+        assert!(matches!(
+            classify_map_data(json),
+            MapDataFormat::JsonObjects(_)
+        ));
+        // 缺少版本且对象为空的 JSON 不能产出几何
         assert!(parse_sce_map_boxes(json).is_empty());
     }
 

@@ -348,7 +348,7 @@ pub(crate) fn render_to_png(
             Pos2::new(prim.clip_rect.min.x * ppp, prim.clip_rect.min.y * ppp),
             Pos2::new(prim.clip_rect.max.x * ppp, prim.clip_rect.max.y * ppp),
         );
-        for tri in mesh.indices.chunks_exact(3) {
+        for tri in mesh.indices.as_chunks::<3>().0 {
             let v0 = &mesh.vertices[tri[0] as usize];
             let v1 = &mesh.vertices[tri[1] as usize];
             let v2 = &mesh.vertices[tri[2] as usize];

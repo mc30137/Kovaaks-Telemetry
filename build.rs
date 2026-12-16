@@ -51,7 +51,7 @@ fn push_u32(buf: &mut Vec<u8>, v: u32) {
 
 #[inline]
 fn pad8(buf: &mut Vec<u8>) {
-    while buf.len() % 8 != 0 {
+    while !buf.len().is_multiple_of(8) {
         buf.push(0);
     }
 }

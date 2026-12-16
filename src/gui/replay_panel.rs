@@ -1267,9 +1267,12 @@ impl TelemetryTab for ReplayTab {
                     if zoom_badge_rect.contains(pp) {
                         pointer_in_overlay = true;
                     }
-                    if self.pip_visible && pip_rect.contains(pp) {
-                        pointer_in_overlay = true;
-                    } else if !self.pip_visible && restore_rect.contains(pp) {
+                    let overlay = if self.pip_visible {
+                        pip_rect
+                    } else {
+                        restore_rect
+                    };
+                    if overlay.contains(pp) {
                         pointer_in_overlay = true;
                     }
                 }
@@ -1426,11 +1429,11 @@ impl TelemetryTab for ReplayTab {
                 // 暂停态 3D 自由环顾：拖拽必须在有效 3D 视口内起手（避开双栏标题、分隔线与超宽留边），双击回正
                 let fpv_rect = fit_fpv_viewport_aspect(canvas);
                 let pointer_in_fpv_content =
-                    ui.input(|i| i.pointer.interact_pos()).map_or(false, |pp| {
+                    ui.input(|i| i.pointer.interact_pos()).is_some_and(|pp| {
                         fpv_view_contains(pp, dual_active, fpv_rect, left_view, right_view)
                     });
                 let press_in_fpv_content =
-                    ui.input(|i| i.pointer.press_origin()).map_or(false, |p0| {
+                    ui.input(|i| i.pointer.press_origin()).is_some_and(|p0| {
                         fpv_view_contains(p0, dual_active, fpv_rect, left_view, right_view)
                     });
                 if press_in_fpv_content && pointer_in_fpv_content && main_resp.dragged() {
@@ -1919,7 +1922,7 @@ fn layout_single_line_ellipsized(
     let mut lo = 0usize;
     let mut hi = chars.len();
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         let mut candidate: String = chars[..mid].iter().collect();
         candidate.push('…');
         let g = painter.layout_no_wrap(candidate, font.clone(), color);
@@ -2939,8 +2942,8 @@ fn scenario_map_degradation_hint(seq: &ReplaySequence, lang: UiLang) -> Option<S
         Some(ScenarioMapStatus::UnsupportedFormat) => Some(
             tr(
                 lang,
-                "⚠ 场景 [Map Data] 为新版 JSON 格式（当前不支持）：3D 背景降级为自适应靶室",
-                "⚠ Scenario [Map Data] uses the unsupported new JSON format: 3D background falls back to the adaptive room",
+                "无法读取场景几何，已使用自适应靶室",
+                "No supported map geometry was found. Using the adaptive room.",
             )
             .to_string(),
         ),
@@ -3736,7 +3739,7 @@ fn paint_refleks_2d_trace(
                 }
                 _ => {
                     hit_seen += 1;
-                    if hit_seen % hit_stride == 0 {
+                    if hit_seen.is_multiple_of(hit_stride) {
                         painter.circle_filled(
                             ep,
                             2.2,
@@ -4163,7 +4166,7 @@ impl ReplayTab {
             if t_ms <= dur_ms + 50.0 {
                 let ratio = (t_ms / dur_ms).clamp(0.0, 1.0);
                 let x = track.left() + track.width() * ratio;
-                let is_major = s % major_step_s == 0;
+                let is_major = s.is_multiple_of(major_step_s);
                 if is_major {
                     painter.line_segment(
                         [
@@ -4186,7 +4189,7 @@ impl ReplayTab {
                         FontId::monospace(9.0),
                         palette::TEXT_MUTED,
                     );
-                } else if s % minor_step_s == 0 {
+                } else if s.is_multiple_of(minor_step_s) {
                     painter.line_segment(
                         [
                             Pos2::new(x, track.bottom()),
@@ -4764,7 +4767,7 @@ mod tests {
             .collect();
         seq.events = (0..20)
             .map(|i| {
-                let mut e = seq.events[0].clone();
+                let mut e = seq.events[0];
                 e.t_offset_ms = i * 500;
                 e.event_kind = if i < 10 { KIND_HIT } else { KIND_MISS };
                 e
@@ -4796,7 +4799,7 @@ mod tests {
         use crate::gui::replay_math::ReplayPerformance;
         let mut base = ReplaySequence::build(&sample_replay(triple_frames()));
         let f0 = base.frames[0].clone();
-        let ev0 = base.events[0].clone();
+        let ev0 = base.events[0];
 
         // 1. 全零事件点击局：恒居中线 0.5，且覆盖到非 250ms 整倍数的末尾端点
         base.duration_ms = 6100;
@@ -4818,7 +4821,7 @@ mod tests {
         // 2. 全程正收益点击局：最低点也应 >= 0.5（零速率固定中线）
         base.events = (0..=12)
             .map(|i| {
-                let mut e = ev0.clone();
+                let mut e = ev0;
                 e.t_offset_ms = (i * 500).min(6100);
                 e.event_kind = KIND_HIT;
                 e

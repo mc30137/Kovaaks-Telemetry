@@ -34,7 +34,7 @@ pub fn analyze_smoothness(
         .angular_speed_deg_s
         .iter()
         .copied()
-        .filter(|&v| v >= 5.0 && v <= 400.0)
+        .filter(|&v| (5.0..=400.0).contains(&v))
         .collect();
     let velocity_cv_steady = if steady_speeds.len() >= 5 {
         let n = steady_speeds.len() as f64;

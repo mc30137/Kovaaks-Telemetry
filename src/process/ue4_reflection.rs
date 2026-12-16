@@ -341,7 +341,7 @@ impl Ue4Reflector {
                     .read_val(ffield_addr + FPROPERTY_ELEMENT_SIZE_OFFSET)
                     .unwrap_or(0);
 
-                if !prop_name.is_empty() && offset >= 0 && offset < 0x20000 {
+                if !prop_name.is_empty() && (0..0x20000).contains(&offset) {
                     props.push(PropertyInfo {
                         name: prop_name,
                         field_class,
@@ -439,7 +439,7 @@ impl Ue4Reflector {
             class_properties: HashMap::new(),
         };
 
-        let num_chunks = ((num_elements as usize) + 65535) / 65536;
+        let num_chunks = (num_elements as usize).div_ceil(65536);
         let mut chunk_ptrs = vec![0u64; num_chunks.min(256)];
         let chunk_bytes = unsafe {
             std::slice::from_raw_parts_mut(

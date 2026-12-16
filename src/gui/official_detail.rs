@@ -425,17 +425,11 @@ fn perf_totals(decoded: &PerfDecodedRun) -> PerfTotals {
 }
 
 /// 在逐秒桶序列中定位与目标秒最近的一桶（用于悬停十字线）。
-fn nearest_bucket_by_sec<'a>(
-    decoded: &'a PerfDecodedRun,
-    target_sec: u32,
-) -> Option<&'a PerfSecondBucket> {
-    decoded.timeline.iter().min_by_key(|b| {
-        if b.sec >= target_sec {
-            b.sec - target_sec
-        } else {
-            target_sec - b.sec
-        }
-    })
+fn nearest_bucket_by_sec(decoded: &PerfDecodedRun, target_sec: u32) -> Option<&PerfSecondBucket> {
+    decoded
+        .timeline
+        .iter()
+        .min_by_key(|b| b.sec.abs_diff(target_sec))
 }
 
 /// 悬停卡文案：时间 / 开火 / 命中 / 命中率 / 击杀 / 分数增量（零开火秒命中率显示 `—`）。
@@ -1220,8 +1214,10 @@ mod tests {
         let no_event = Ok(decoded_with(Vec::new(), 60.0, 1.0));
         let broken: Result<PerfDecodedRun, String> = Err("corrupt".into());
 
-        let mut raw_input = egui::RawInput::default();
-        raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0)));
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0))),
+            ..Default::default()
+        };
 
         for degraded in [None, Some(ActiveTabId::Replay)] {
             let _ = ctx.run(raw_input.clone(), |ctx| {

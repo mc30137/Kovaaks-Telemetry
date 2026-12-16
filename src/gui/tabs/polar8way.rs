@@ -1569,29 +1569,33 @@ mod tests {
     }
 
     fn sample_tracking_report() -> AiCoachSessionReport {
-        let mut rep = AiCoachSessionReport::default();
-        rep.is_beam_tracking_session = true;
-        rep.tracking_analysis.applicable = true;
-        let mut dir_8way = TrackingDirectional8Way::default();
-        dir_8way.e = TrackingDirectionalSectorStats {
-            sample_frames: 240,
-            duration_sec: 4.8,
-            time_on_target_pct: 52.0,
-            velocity_gain_mean: 0.98,
-            rmse_deg: 2.1,
-            lag_pct: 18.0,
-            lead_pct: 14.0,
-            avg_target_speed_deg_s: 28.0,
+        let mut rep = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            ..Default::default()
         };
-        dir_8way.n = TrackingDirectionalSectorStats {
-            sample_frames: 90,
-            duration_sec: 1.8,
-            time_on_target_pct: 31.0,
-            velocity_gain_mean: 0.72,
-            rmse_deg: 3.4,
-            lag_pct: 52.0,
-            lead_pct: 8.0,
-            avg_target_speed_deg_s: 24.0,
+        rep.tracking_analysis.applicable = true;
+        let dir_8way = TrackingDirectional8Way {
+            e: TrackingDirectionalSectorStats {
+                sample_frames: 240,
+                duration_sec: 4.8,
+                time_on_target_pct: 52.0,
+                velocity_gain_mean: 0.98,
+                rmse_deg: 2.1,
+                lag_pct: 18.0,
+                lead_pct: 14.0,
+                avg_target_speed_deg_s: 28.0,
+            },
+            n: TrackingDirectionalSectorStats {
+                sample_frames: 90,
+                duration_sec: 1.8,
+                time_on_target_pct: 31.0,
+                velocity_gain_mean: 0.72,
+                rmse_deg: 3.4,
+                lag_pct: 52.0,
+                lead_pct: 8.0,
+                avg_target_speed_deg_s: 24.0,
+            },
+            ..Default::default()
         };
         rep.tracking_analysis.directional_8way = Some(dir_8way);
         rep

@@ -1690,7 +1690,7 @@ pub fn format_token_count(tokens: usize) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(b as char);
@@ -4079,10 +4079,10 @@ impl CoachExportPage {
         if self.pending_tier3_confirm.is_some() {
             self.render_tier3_confirm_modal(ctx, lang, save_dir, sessions);
         }
-        if self.pending_delete_confirm.is_some() {
-            if self.render_delete_confirm_modal(ctx, lang, save_dir, sessions) {
-                action = CoachPageAction::SessionsDeleted;
-            }
+        if self.pending_delete_confirm.is_some()
+            && self.render_delete_confirm_modal(ctx, lang, save_dir, sessions)
+        {
+            action = CoachPageAction::SessionsDeleted;
         }
 
         if action != CoachPageAction::None {
@@ -5940,8 +5940,10 @@ mod tests {
         let day_dir = dir.join("sessions").join(day);
         fs::create_dir_all(&day_dir).unwrap();
         let file_path = day_dir.join(file_name);
-        let mut rep = AiCoachSessionReport::default();
-        rep.schema_version = "1.0.0".to_string();
+        let mut rep = AiCoachSessionReport {
+            schema_version: "1.0.0".to_string(),
+            ..Default::default()
+        };
         rep.session_meta.scenario_name = scenario.to_string();
         rep.session_meta.timestamp_utc = format!("{}T12:00:00Z", day);
         rep.session_meta.duration_sec = 60.0;
@@ -6478,8 +6480,10 @@ mod tests {
     fn help_modal_backdrop_stays_between_main_dialog_and_help_window() {
         let ctx = egui::Context::default();
         let save_dir = temp_dir_for_test("help_modal_layer_order");
-        let mut page = CoachExportPage::default();
-        page.active_help_topic = Some(CoachHelpTopic::LocalAgent);
+        let mut page = CoachExportPage {
+            active_help_topic: Some(CoachHelpTopic::LocalAgent),
+            ..Default::default()
+        };
         let sessions: Vec<SessionSummaryEntry> = Vec::new();
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 840.0));
 
@@ -6557,22 +6561,24 @@ mod tests {
     fn tier3_confirm_backdrop_sits_above_main_overlay_and_only_closes_itself() {
         let ctx = egui::Context::default();
         let save_dir = temp_dir_for_test("tier3_confirm_layer");
-        let mut page = CoachExportPage::default();
-        page.pending_tier3_confirm = Some(Tier3ConfirmState {
-            session_key: "2026-11-30/VT_Pasu_Novice_S5_1796017833.json".to_string(),
-            scenario_name: "VT Pasu Novice S5".to_string(),
-            date_label: "2026-11-30 18:02".to_string(),
-            duration_sec: 60.0,
-            is_beam_or_tracking: false,
-            has_replay_sidecar: true,
-            replay_frame_count: 6757,
-            target_count: 12,
-            shot_event_count: 113,
-            est_tier1_tokens: 1050,
-            est_tier2_tokens: 5436,
-            est_tier3_tokens: 12936,
-            est_raw_125hz_tokens: 212498,
-        });
+        let mut page = CoachExportPage {
+            pending_tier3_confirm: Some(Tier3ConfirmState {
+                session_key: "2026-11-30/VT_Pasu_Novice_S5_1796017833.json".to_string(),
+                scenario_name: "VT Pasu Novice S5".to_string(),
+                date_label: "2026-11-30 18:02".to_string(),
+                duration_sec: 60.0,
+                is_beam_or_tracking: false,
+                has_replay_sidecar: true,
+                replay_frame_count: 6757,
+                target_count: 12,
+                shot_event_count: 113,
+                est_tier1_tokens: 1050,
+                est_tier2_tokens: 5436,
+                est_tier3_tokens: 12936,
+                est_raw_125hz_tokens: 212498,
+            }),
+            ..Default::default()
+        };
         let sessions: Vec<SessionSummaryEntry> = Vec::new();
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1360.0, 840.0));
 
@@ -7232,8 +7238,10 @@ mod tests {
         fs::create_dir_all(&sessions_dir).unwrap();
 
         let mk_report = |incomplete: bool| {
-            let mut r = AiCoachSessionReport::default();
-            r.schema_version = "1.0.0".into();
+            let mut r = AiCoachSessionReport {
+                schema_version: "1.0.0".into(),
+                ..Default::default()
+            };
             r.session_meta.scenario_name = "1wall 6targets small".into();
             r.session_meta.timestamp_utc = "2026-12-06T12:00:00Z".into();
             r.session_meta.duration_sec = 60.0;
@@ -7347,8 +7355,10 @@ mod tests {
         let sessions_dir = dir.join("sessions").join("2026-12-06");
         fs::create_dir_all(&sessions_dir).unwrap();
 
-        let mut rep = AiCoachSessionReport::default();
-        rep.schema_version = "1.0.0".to_string();
+        let mut rep = AiCoachSessionReport {
+            schema_version: "1.0.0".to_string(),
+            ..Default::default()
+        };
         rep.session_meta.scenario_name = "Air CELESTIAL No UFO Medium".to_string();
         rep.session_meta.timestamp_utc = "2026-12-06T14:31:19Z".to_string();
         rep.session_meta.duration_sec = 4.0;

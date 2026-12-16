@@ -73,8 +73,8 @@ use crate::gui::tabs::{
 use crate::gui::theme::{apply_visuals, configure_visuals_and_fonts, palette, type_scale, RichTextExt};
 use crate::gui::updater::{
     current_exe_sha256, current_pkg_version_tag, effective_local_version_tag,
-    open_releases_page_in_browser, valid_installed_release_tag, AppUpdater, UpdateStatus,
-    RELEASES_PAGE_URL,
+    open_releases_page_in_browser, valid_installed_release_tag, AppUpdater, UpdateDownload,
+    UpdateStatus, RELEASES_PAGE_URL,
 };
 use crate::gui::widgets::{
     render_empty_state, render_error_banner, render_kpi_card_with_compare_row, render_mini_pill,
@@ -268,13 +268,11 @@ enum SettingsSection {
     AiAndUpdate,
 }
 
-type FolderPickerSlot = Arc<Mutex<Option<Result<Option<PathBuf>, String>>>>;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FolderPickerTarget {
-    SettingsSaveDir,
-    OnboardingSaveDir,
-    OnboardingGameDir,
+    SettingsSave,
+    OnboardingSave,
+    OnboardingGame,
 }
 
 pub struct KovaaksCoachApp {
@@ -317,7 +315,7 @@ pub struct KovaaksCoachApp {
     sens_lab_state: SensLabState,
     coach_export_page: CoachExportPage,
     updater: AppUpdater,
-    folder_picker_result: FolderPickerSlot,
+    folder_picker_result: crate::gui::settings::FolderPickerSlot,
     folder_picker_busy: bool,
     folder_picker_target: FolderPickerTarget,
     settings_feedback: Option<(bool, String)>,
@@ -770,7 +768,7 @@ impl KovaaksCoachApp {
             updater: AppUpdater::default(),
             folder_picker_result: Arc::new(Mutex::new(None)),
             folder_picker_busy: false,
-            folder_picker_target: FolderPickerTarget::SettingsSaveDir,
+            folder_picker_target: FolderPickerTarget::SettingsSave,
             settings_feedback: None,
             onboarding: OnboardingState::default(),
             hidden_in_tray: false,
@@ -2219,7 +2217,7 @@ impl KovaaksCoachApp {
                             return;
                         }
 
-                        if let Some(ref perf_row) = selected_row
+                        if let Some(perf_row) = selected_row
                             .as_ref()
                             .filter(|_| merged_telemetry_perf_path.is_some())
                         {
@@ -2564,8 +2562,7 @@ impl KovaaksCoachApp {
                                 cur_replay_for_kpi,
                                 lang,
                                 active_agg,
-                                self.compare_report.as_ref(),
-                                self.compare_replay.as_ref(),
+                                (self.compare_report.as_ref(), self.compare_replay.as_ref()),
                                 self.ui_mode.is_simple(),
                             );
                             if let Some(cmp_rep) = self.compare_report.as_ref() {
@@ -2716,14 +2713,14 @@ impl KovaaksCoachApp {
                         let mut ctx_state = TabSharedContext {
                             selected_shot_id: &mut self.selected_shot_id,
                             requested_replay_shot: &mut self.pending_replay_shot,
-                            requested_tab: requested_tab,
+                            requested_tab,
                             requested_session_path: requested_session,
                             current_session_path: self.selected_session_path.as_deref(),
                             all_sessions: &self.sessions,
                             lang,
                             is_simple_mode,
                             insights: insights_for_tab,
-                            requested_rating_page: requested_rating_page,
+                            requested_rating_page,
                             requested_shot_jump: &mut self.pending_shot_jump,
                             is_aggregated_view: active_agg.is_some(),
                             aggregated_run_count: agg_run_count,
@@ -2924,18 +2921,18 @@ impl eframe::App for KovaaksCoachApp {
             if let Some(res) = picked {
                 self.folder_picker_busy = false;
                 let target = self.folder_picker_target;
-                self.folder_picker_target = FolderPickerTarget::SettingsSaveDir;
+                self.folder_picker_target = FolderPickerTarget::SettingsSave;
                 match res {
                     Ok(Some(chosen)) => match target {
-                        FolderPickerTarget::SettingsSaveDir => {
+                        FolderPickerTarget::SettingsSave => {
                             self.apply_new_data_save_dir(chosen, false);
                         }
-                        FolderPickerTarget::OnboardingSaveDir => {
+                        FolderPickerTarget::OnboardingSave => {
                             self.onboarding.save_dir_input =
                                 chosen.to_string_lossy().into_owned();
                             self.onboarding.feedback = None;
                         }
-                        FolderPickerTarget::OnboardingGameDir => {
+                        FolderPickerTarget::OnboardingGame => {
                             self.onboarding.game_dir_input =
                                 chosen.to_string_lossy().into_owned();
                             self.onboarding.feedback = None;
@@ -3017,7 +3014,7 @@ impl eframe::App for KovaaksCoachApp {
                     .parse::<u32>()
                     .ok()
                     .filter(|&d| (100..=32000).contains(&d))
-                    .unwrap_or_else(|| {
+                    .unwrap_or({
                         if self.settings.mouse_dpi > 0 {
                             self.settings.mouse_dpi
                         } else {
@@ -3166,7 +3163,7 @@ impl eframe::App for KovaaksCoachApp {
                 OnboardingAction::BrowseSaveDir => {
                     if !self.folder_picker_busy {
                         self.folder_picker_busy = true;
-                        self.folder_picker_target = FolderPickerTarget::OnboardingSaveDir;
+                        self.folder_picker_target = FolderPickerTarget::OnboardingSave;
                         if let Ok(mut g) = self.folder_picker_result.lock() {
                             *g = None;
                         }
@@ -3182,7 +3179,7 @@ impl eframe::App for KovaaksCoachApp {
                 OnboardingAction::BrowseGameDir => {
                     if !self.folder_picker_busy {
                         self.folder_picker_busy = true;
-                        self.folder_picker_target = FolderPickerTarget::OnboardingGameDir;
+                        self.folder_picker_target = FolderPickerTarget::OnboardingGame;
                         if let Ok(mut g) = self.folder_picker_result.lock() {
                             *g = None;
                         }
@@ -3366,7 +3363,7 @@ impl KovaaksCoachApp {
                     };
                     let mut tip = format!("{} · Mem {}Hz · Raw {}Hz", state_name, mem_hz, raw_hz);
                     if diag_opt.is_some() || export_err_opt.is_some() {
-                        tip.push_str("\n");
+                        tip.push('\n');
                         if let Some(err) = export_err_opt.as_deref() {
                             tip.push_str(&format!(
                                 "{}: {}\n",
@@ -5571,10 +5568,12 @@ impl KovaaksCoachApp {
                                             ctx.clone(),
                                             self.data_root.clone(),
                                             &self.settings,
-                                            remote_tag,
-                                            asset_name,
-                                            download_url,
-                                            is_zip,
+                                            UpdateDownload {
+                                                remote_tag,
+                                                asset_name,
+                                                download_url,
+                                                is_zip,
+                                            },
                                             lang,
                                         );
                                     }
@@ -5619,10 +5618,7 @@ impl KovaaksCoachApp {
                                     ctx.clone(),
                                     self.data_root.clone(),
                                     &self.settings,
-                                    remote_tag,
-                                    asset_name,
-                                    download_url,
-                                    is_zip,
+                                    UpdateDownload { remote_tag, asset_name, download_url, is_zip },
                                     lang,
                                 );
                             }
@@ -7295,7 +7291,8 @@ fn render_head_to_head_comparison_panel(
             crate::gui::data::resolve_max_on_target_streak_ms(cmp_report, cmp_replay);
 
         // (指标名, 当前值, 对比值, 单位, 精度, Some(true)=越高越好 / Some(false)=越低越好 / None=中性, 是否有效)
-        let rows: Vec<(&str, f32, f32, &str, usize, Option<bool>, bool)> = vec![
+        type ComparisonRow<'a> = (&'a str, f32, f32, &'a str, usize, Option<bool>, bool);
+        let rows: Vec<ComparisonRow<'_>> = vec![
             (
                 tr(lang, "官方分数 (Score)", "Official Score"),
                 cur_report.session_meta.integrity_check.official_score,
@@ -7837,8 +7834,7 @@ fn render_global_kpi_ribbon(
     replay: Option<&ReplaySequence>,
     lang: UiLang,
     agg_opt: Option<&AggregatedSessionView>,
-    compare_report: Option<&AiCoachSessionReport>,
-    compare_replay: Option<&ReplaySequence>,
+    (compare_report, compare_replay): (Option<&AiCoachSessionReport>, Option<&ReplaySequence>),
     collapse_secondary: bool,
 ) {
     let mode = kpi_metric_mode(report);
@@ -8333,24 +8329,29 @@ fn render_global_kpi_ribbon(
     }
 
     let has_compare_row = compare_report.is_some();
-    let render_slice =
-        |ui: &mut egui::Ui,
-         slice: &[(&str, String, String, Color32, Option<(String, Color32)>, Option<&'static str>)]| {
-            ui.columns(slice.len(), |cols| {
-                for (idx, (title, val, sub, color, delta, help)) in slice.iter().enumerate() {
-                    render_kpi_card_with_compare_row(
-                        &mut cols[idx],
-                        title,
-                        val,
-                        sub,
-                        *color,
-                        delta.as_ref().map(|(s, c)| (s.as_str(), *c)),
-                        *help,
-                        has_compare_row,
-                    );
-                }
-            });
-        };
+    type KpiRow<'a> = (
+        &'a str,
+        String,
+        String,
+        Color32,
+        Option<(String, Color32)>,
+        Option<&'static str>,
+    );
+    let render_slice = |ui: &mut egui::Ui, slice: &[KpiRow<'_>]| {
+        ui.columns(slice.len(), |cols| {
+            for (idx, (title, val, sub, color, delta, help)) in slice.iter().enumerate() {
+                render_kpi_card_with_compare_row(
+                    &mut cols[idx],
+                    title,
+                    (val, sub),
+                    *color,
+                    delta.as_ref().map(|(s, c)| (s.as_str(), *c)),
+                    *help,
+                    has_compare_row,
+                );
+            }
+        });
+    };
 
     let expand_id = ui.make_persistent_id("history_kpi_expand_all_7");
     // 专业模式默认展开全部运动学指标；仅简洁模式提供「展开其余指标」折叠开关。
@@ -11253,10 +11254,12 @@ mod tests {
         let dir = crate::temp_util::StagingTempDir::with_prefix("kw-qa-sens-").unwrap();
         let sessions_dir = dir.path().join("sessions");
         std::fs::create_dir_all(&sessions_dir).unwrap();
-        let mut settings = AppSettings::default();
-        settings.mouse_dpi = 800;
-        settings.horizontal_sens = 0.35;
-        settings.sens_scale = "valorant".to_string();
+        let settings = AppSettings {
+            mouse_dpi: 800,
+            horizontal_sens: 0.35,
+            sens_scale: "valorant".to_string(),
+            ..Default::default()
+        };
         save_app_settings(dir.path(), &settings).unwrap();
         let shared = Arc::new(Mutex::new(AppSharedState::default()));
         let mut app = KovaaksCoachApp::new_with_ctx(

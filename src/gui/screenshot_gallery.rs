@@ -31,8 +31,10 @@ use crate::gui::widgets::{
 
 fn setup(preset: AccentPreset) -> egui::Context {
     let ctx = egui::Context::default();
-    let mut s = AppSettings::default();
-    s.accent_preset = preset;
+    let s = AppSettings {
+        accent_preset: preset,
+        ..Default::default()
+    };
     apply_accent_preset(&s);
     configure_visuals_and_fonts(&ctx);
     ctx
@@ -274,9 +276,8 @@ fn gallery_main_area(ctx: &egui::Context) {
                     draw_mini_line_chart(
                         ui,
                         "近 7 局命中率",
-                        &["12-01", "12-02", "12-03", "12-04"]
-                            .map(str::to_string)
-                            .to_vec(),
+                        ["12-01", "12-02", "12-03", "12-04"]
+                            .map(str::to_string).as_ref(),
                         &[61.2, 66.8, 69.1, 71.4],
                         palette::accent(),
                         "%",
@@ -424,9 +425,9 @@ fn gallery_components(ctx: &egui::Context) {
                 draw_mini_line_chart(
                     ui,
                     "极淡网格 + 柔和面积渐变",
-                    &["W1", "W2", "W3", "W4", "W5", "W6"]
+                    ["W1", "W2", "W3", "W4", "W5", "W6"]
                         .map(str::to_string)
-                        .to_vec(),
+                        .as_ref(),
                     &[58.0, 62.5, 61.0, 66.8, 69.1, 71.4],
                     palette::accent(),
                     "%",

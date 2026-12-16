@@ -147,7 +147,7 @@ impl ProcessHandle {
 
     #[inline]
     pub fn read_bytes(&self, address: u64, buf: &mut [u8]) -> bool {
-        if address < 0x10000 || address > 0x0000_7FFF_FFFF_0000 || buf.is_empty() {
+        if !(0x10000..=0x0000_7FFF_FFFF_0000).contains(&address) || buf.is_empty() {
             return false;
         }
         let mut bytes_read: usize = 0;
@@ -165,7 +165,7 @@ impl ProcessHandle {
 
     #[inline]
     pub fn read_val<T: Copy>(&self, address: u64) -> Option<T> {
-        if address < 0x10000 || address > 0x0000_7FFF_FFFF_0000 {
+        if !(0x10000..=0x0000_7FFF_FFFF_0000).contains(&address) {
             return None;
         }
         let mut val: T = unsafe { zeroed() };

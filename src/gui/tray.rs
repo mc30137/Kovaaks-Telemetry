@@ -318,7 +318,7 @@ mod win_impl {
                 let shell_dll: Vec<u16> = "shell32.dll\0".encode_utf16().collect();
                 let hshell = LoadLibraryW(shell_dll.as_ptr());
                 let shell_notify = if hshell != 0 {
-                    let proc_addr = GetProcAddress(hshell, b"Shell_NotifyIconW\0".as_ptr());
+                    let proc_addr = GetProcAddress(hshell, c"Shell_NotifyIconW".as_ptr().cast());
                     if proc_addr != 0 {
                         Some(std::mem::transmute::<usize, ShellNotifyIconWFn>(
                             proc_addr as usize,
@@ -332,7 +332,7 @@ mod win_impl {
 
                 let hinstance = GetModuleHandleW(null());
                 // 优先加载 build.rs 嵌入的 RT_GROUP_ICON(ID=1) D1 图标，回退系统默认图标
-                let mut hicon = LoadIconW(hinstance, 1usize as *const u16);
+                let mut hicon = LoadIconW(hinstance, std::ptr::without_provenance::<u16>(1));
                 if hicon == 0 {
                     hicon = LoadIconW(0, IDI_APPLICATION);
                 }

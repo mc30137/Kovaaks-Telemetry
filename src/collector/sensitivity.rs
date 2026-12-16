@@ -849,7 +849,7 @@ pub fn detect_kovaaks_sensitivity(game_dir: Option<&Path>) -> Option<DetectedKov
             }
         }
     }
-    primary_ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    primary_ranked.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     for (_, path) in primary_ranked {
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Some((horizontal_sens, sens_scale, dpi)) =
@@ -876,7 +876,7 @@ pub fn detect_kovaaks_sensitivity(game_dir: Option<&Path>) -> Option<DetectedKov
             }
         }
     }
-    ini_ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ini_ranked.sort_by_key(|entry| std::cmp::Reverse(entry.0));
 
     for (_, path) in ini_ranked {
         if let Ok(raw) = fs::read_to_string(&path) {

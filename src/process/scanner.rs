@@ -58,7 +58,7 @@ where
         return None;
     }
     let e_lfanew = u32::from_le_bytes(header[0x3C..0x40].try_into().ok()?) as usize;
-    if e_lfanew < 0x40 || e_lfanew > MAX_E_LFANEW {
+    if !(0x40..=MAX_E_LFANEW).contains(&e_lfanew) {
         return None;
     }
     if module_size > 0 && e_lfanew.saturating_add(0x58) > module_size {
@@ -82,7 +82,7 @@ pub fn read_pe_fingerprint(proc: &ProcessHandle) -> Option<PeBuildFingerprint> {
     read_pe_fingerprint_with(proc.module_size, |rva, buf| {
         proc.base_address
             .checked_add(rva)
-            .map_or(false, |addr| proc.read_bytes(addr, buf))
+            .is_some_and(|addr| proc.read_bytes(addr, buf))
     })
 }
 

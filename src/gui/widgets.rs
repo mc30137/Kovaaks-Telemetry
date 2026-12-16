@@ -286,7 +286,7 @@ pub(crate) fn render_kpi_card(
     sub_text: &str,
     accent: Color32,
 ) {
-    render_kpi_card_impl(ui, title, big_value, sub_text, accent, None, None, false);
+    render_kpi_card_with_compare_row(ui, title, (big_value, sub_text), accent, None, None, false);
 }
 
 /// 带 `(?)` 白话注释的 KPI 卡（注释不会替代原有副标题，两者并存）。
@@ -298,7 +298,15 @@ pub(crate) fn render_kpi_card_help(
     accent: Color32,
     help: &str,
 ) {
-    render_kpi_card_impl(ui, title, big_value, sub_text, accent, None, Some(help), false);
+    render_kpi_card_with_compare_row(
+        ui,
+        title,
+        (big_value, sub_text),
+        accent,
+        None,
+        Some(help),
+        false,
+    );
 }
 
 #[allow(dead_code)]
@@ -311,11 +319,10 @@ pub(crate) fn render_kpi_card_with_compare(
     compare_delta: Option<(&str, Color32)>,
     help: Option<&str>,
 ) {
-    render_kpi_card_impl(
+    render_kpi_card_with_compare_row(
         ui,
         title,
-        big_value,
-        sub_text,
+        (big_value, sub_text),
         accent,
         compare_delta,
         help,
@@ -328,30 +335,7 @@ pub(crate) fn render_kpi_card_with_compare(
 pub(crate) fn render_kpi_card_with_compare_row(
     ui: &mut egui::Ui,
     title: &str,
-    big_value: &str,
-    sub_text: &str,
-    accent: Color32,
-    compare_delta: Option<(&str, Color32)>,
-    help: Option<&str>,
-    reserve_compare_row: bool,
-) -> egui::Response {
-    render_kpi_card_impl(
-        ui,
-        title,
-        big_value,
-        sub_text,
-        accent,
-        compare_delta,
-        help,
-        reserve_compare_row,
-    )
-}
-
-fn render_kpi_card_impl(
-    ui: &mut egui::Ui,
-    title: &str,
-    big_value: &str,
-    sub_text: &str,
+    (big_value, sub_text): (&str, &str),
     accent: Color32,
     compare_delta: Option<(&str, Color32)>,
     help: Option<&str>,
@@ -772,8 +756,8 @@ pub(crate) fn draw_mini_line_chart(
             }
 
             // 点、数值与 X 轴分段标签
-            for i in 0..n {
-                let p = map_p(i, values[i]);
+            for (i, &value) in values.iter().take(n).enumerate() {
+                let p = map_p(i, value);
                 let is_hi = highlight_idx == Some(i);
                 painter.circle_filled(
                     p,
@@ -792,7 +776,7 @@ pub(crate) fn draw_mini_line_chart(
                 painter.text(
                     Pos2::new(p.x, p.y - 7.0),
                     Align2::CENTER_BOTTOM,
-                    format!("{:.1}{}", values[i], unit),
+                    format!("{:.1}{}", value, unit),
                     FontId::proportional(type_scale::FOOTNOTE),
                     palette::TEXT_PRIMARY,
                 );
@@ -2096,8 +2080,7 @@ mod tests {
                         render_kpi_card_with_compare_row(
                             &mut cols[0],
                             "官方分数 (Score)",
-                            "7446.0",
-                            "Kills: 0  •  官方命中 2482/6001",
+                            ("7446.0", "Kills: 0  •  官方命中 2482/6001"),
                             palette::GOLD,
                             None,
                             None,
@@ -2109,8 +2092,7 @@ mod tests {
                         render_kpi_card_with_compare_row(
                             &mut cols[1],
                             "命中率 (Accuracy)",
-                            "41.4%",
-                            "遥测 2482/6001",
+                            ("41.4%", "遥测 2482/6001"),
                             palette::AMBER,
                             None,
                             None,
@@ -2122,8 +2104,7 @@ mod tests {
                         render_kpi_card_with_compare_row(
                             &mut cols[2],
                             "最长不脱靶时间",
-                            "858 ms",
-                            "单次连续锁靶最久时长",
+                            ("858 ms", "单次连续锁靶最久时长"),
                             palette::accent(),
                             None,
                             Some("连续在靶说明"),
@@ -2135,8 +2116,7 @@ mod tests {
                         render_kpi_card_with_compare_row(
                             &mut cols[3],
                             "在靶保持率 / 增益",
-                            "42.1%",
-                            "Gain 1.101  [0.58~1.46]",
+                            ("42.1%", "Gain 1.101  [0.58~1.46]"),
                             palette::AMBER,
                             None,
                             Some("在靶说明"),
@@ -2148,8 +2128,7 @@ mod tests {
                         render_kpi_card_with_compare_row(
                             &mut cols[4],
                             "平滑度 (LDLJ)",
-                            "LDLJ -15.20",
-                            "8-25Hz 震颤 0.131",
+                            ("LDLJ -15.20", "8-25Hz 震颤 0.131"),
                             palette::AMBER,
                             None,
                             Some("平滑度说明"),
@@ -2161,8 +2140,7 @@ mod tests {
                         render_kpi_card_with_compare_row(
                             &mut cols[5],
                             "准心移动速度",
-                            "9 °/s",
-                            "最高速度 46 °/s",
+                            ("9 °/s", "最高速度 46 °/s"),
                             palette::chart_secondary(),
                             None,
                             None,
@@ -2174,7 +2152,7 @@ mod tests {
 
                 ui.add_space(12.0);
                 ui.columns(6, |cols| {
-                    for idx in 0..6 {
+                    for (idx, col) in cols.iter_mut().enumerate() {
                         let delta = if idx % 2 == 0 {
                             Some(("对比 +12.5 (+3.2%)", palette::GREEN))
                         } else {
@@ -2182,10 +2160,9 @@ mod tests {
                         };
                         compare_rects.push(
                             render_kpi_card_with_compare_row(
-                                &mut cols[idx],
+                                col,
                                 "对比测试指标标题超长截断",
-                                "1234.5 ms",
-                                "超长副标题内容测试截断与等高",
+                                ("1234.5 ms", "超长副标题内容测试截断与等高"),
                                 palette::accent(),
                                 delta,
                                 Some("注释"),

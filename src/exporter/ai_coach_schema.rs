@@ -1399,7 +1399,7 @@ mod tests {
             if i > 0 && i % 6 == 0 {
                 fired += 1;
                 tick += 1;
-                if tick % 3 == 0 {
+                if tick.is_multiple_of(3) {
                     hit += 1;
                 }
             }
@@ -2029,7 +2029,7 @@ mod tests {
                 fired += 1;
                 hit += 1;
             }
-            if i >= 80 && i < 150 {
+            if (80..150).contains(&i) {
                 bot.pos = [1000.0, 400.0, 0.0]; // 单帧位移 400cm (> 50cm)
             } else if i >= 150 {
                 bot.pos = [1000.0, -400.0, 0.0]; // 再次单帧位移 800cm (> 50cm)
@@ -2124,9 +2124,11 @@ mod tests {
     /// 兜底逻辑将其原地自愈为 `1.0 + aspect`（还原 `CylBody` 总半高比例）。
     #[test]
     fn test_capsule_geometry_fallback_heals_in_place_without_frames() {
-        let mut heatmap = AccuracyHeatmap::default();
-        heatmap.primary_collider_kind = 1;
-        heatmap.primary_target_aspect = 0.62;
+        let mut heatmap = AccuracyHeatmap {
+            primary_collider_kind: 1,
+            primary_target_aspect: 0.62,
+            ..Default::default()
+        };
 
         // 空帧切片：`infer_primary_geometry_from_frames` 返回 None
         apply_geometry_fallback(&mut heatmap, &[]);
@@ -2142,16 +2144,20 @@ mod tests {
     /// 球体（`kind == 0`）与盒体（`kind == 2`）不得被原地自愈改写。
     #[test]
     fn test_geometry_fallback_keeps_sphere_and_box_unmodified() {
-        let mut sphere = AccuracyHeatmap::default();
-        sphere.primary_collider_kind = 0;
-        sphere.primary_target_aspect = 0.0;
+        let mut sphere = AccuracyHeatmap {
+            primary_collider_kind: 0,
+            primary_target_aspect: 0.0,
+            ..Default::default()
+        };
         apply_geometry_fallback(&mut sphere, &[]);
         assert_eq!(sphere.primary_collider_kind, 0);
         assert_eq!(sphere.primary_target_aspect, 0.0);
 
-        let mut box_hm = AccuracyHeatmap::default();
-        box_hm.primary_collider_kind = 2;
-        box_hm.primary_target_aspect = 1.0;
+        let mut box_hm = AccuracyHeatmap {
+            primary_collider_kind: 2,
+            primary_target_aspect: 1.0,
+            ..Default::default()
+        };
         apply_geometry_fallback(&mut box_hm, &[]);
         assert_eq!(box_hm.primary_collider_kind, 2);
         assert_eq!(box_hm.primary_target_aspect, 1.0);
@@ -2264,7 +2270,7 @@ mod tests {
             let t_ms = step as f64 * 2.0;
             if step > 0 && step % 31 == 0 && fired < 60 {
                 fired += 1;
-                if fired % 2 == 0 {
+                if fired.is_multiple_of(2) {
                     hit += 1;
                 }
             }

@@ -57,19 +57,19 @@ impl TimelineYAxis {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShotSort {
-    ByIdAsc,
-    ByTotalTimeDesc,
-    ByRadialErrorDesc,
-    ByFlickAngleDesc,
+    IdAsc,
+    TotalTimeDesc,
+    RadialErrorDesc,
+    FlickAngleDesc,
 }
 
 impl ShotSort {
     fn label_i18n(self, lang: UiLang) -> &'static str {
         match self {
-            Self::ByIdAsc => tr(lang, "按序号", "By #"),
-            Self::ByTotalTimeDesc => tr(lang, "按总耗时降序", "Total Time ↓"),
-            Self::ByRadialErrorDesc => tr(lang, "按脱靶误差降序", "Radial Err ↓"),
-            Self::ByFlickAngleDesc => tr(lang, "按拉枪角度降序", "Flick Angle ↓"),
+            Self::IdAsc => tr(lang, "按序号", "By #"),
+            Self::TotalTimeDesc => tr(lang, "按总耗时降序", "Total Time ↓"),
+            Self::RadialErrorDesc => tr(lang, "按脱靶误差降序", "Radial Err ↓"),
+            Self::FlickAngleDesc => tr(lang, "按拉枪角度降序", "Flick Angle ↓"),
         }
     }
 }
@@ -91,7 +91,7 @@ impl Default for TimelineInspectorTab {
         Self {
             y_axis: TimelineYAxis::TotalTimeMs,
             filter: ShotFilter::All,
-            sort: ShotSort::ByIdAsc,
+            sort: ShotSort::IdAsc,
             time_window_sec: [0.0, 60.0],
             decimate_waveform: true,
         }
@@ -107,7 +107,7 @@ impl TimelineInspectorTab {
         report: &AiCoachSessionReport,
     ) {
         self.filter = ShotFilter::All;
-        self.sort = ShotSort::ByIdAsc;
+        self.sort = ShotSort::IdAsc;
         self.y_axis = match axis_hint {
             FocusYAxisHint::TotalTimeMs => TimelineYAxis::TotalTimeMs,
             FocusYAxisHint::RadialError => TimelineYAxis::RadialError,
@@ -328,10 +328,10 @@ impl TelemetryTab for TimelineInspectorTab {
                             .color(palette::TEXT_SECONDARY),
                     );
                     for s in [
-                        ShotSort::ByIdAsc,
-                        ShotSort::ByTotalTimeDesc,
-                        ShotSort::ByRadialErrorDesc,
-                        ShotSort::ByFlickAngleDesc,
+                        ShotSort::IdAsc,
+                        ShotSort::TotalTimeDesc,
+                        ShotSort::RadialErrorDesc,
+                        ShotSort::FlickAngleDesc,
                     ] {
                         ui.selectable_value(&mut self.sort, s, s.label_i18n(lang));
                     }
@@ -345,18 +345,16 @@ impl TelemetryTab for TimelineInspectorTab {
                     .collect();
 
                 match self.sort {
-                    ShotSort::ByIdAsc => rows.sort_by_key(|s| s.shot_id),
-                    ShotSort::ByTotalTimeDesc => rows.sort_by(|a, b| {
+                    ShotSort::IdAsc => rows.sort_by_key(|s| s.shot_id),
+                    ShotSort::TotalTimeDesc => rows.sort_by(|a, b| {
                         let ta =
                             a.ttfm_ms + a.primary_flick_ms + a.micro_corr_ms + a.trigger_delay_ms;
                         let tb =
                             b.ttfm_ms + b.primary_flick_ms + b.micro_corr_ms + b.trigger_delay_ms;
                         tb.total_cmp(&ta)
                     }),
-                    ShotSort::ByRadialErrorDesc => {
-                        rows.sort_by(|a, b| b.r_norm.total_cmp(&a.r_norm))
-                    }
-                    ShotSort::ByFlickAngleDesc => {
+                    ShotSort::RadialErrorDesc => rows.sort_by(|a, b| b.r_norm.total_cmp(&a.r_norm)),
+                    ShotSort::FlickAngleDesc => {
                         rows.sort_by(|a, b| b.flick_angle_deg.total_cmp(&a.flick_angle_deg))
                     }
                 }

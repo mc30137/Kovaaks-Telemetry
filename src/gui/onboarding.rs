@@ -628,7 +628,7 @@ fn render_step_dpi_and_grip(
             format!(
                 "{}: {} {:.4}  →  {} ({} DPI)",
                 tr(lang, "已读取 KovaaK's 灵敏度", "Detected KovaaK's Sens"),
-                scale_display_name(&scale),
+                scale_display_name(scale),
                 d.horizontal_sens,
                 cm,
                 eff_dpi

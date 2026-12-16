@@ -650,44 +650,41 @@ pub fn resolve_effective_sensitivity_meta(
 ) -> Option<SensitivityMeta> {
     let dpi = if (100..=32000).contains(&settings.mouse_dpi) {
         settings.mouse_dpi
-    } else if let Some(d_dpi) = detected
-        .and_then(|d| d.dpi)
-        .filter(|&v| (100..=32000).contains(&v))
-    {
-        d_dpi
     } else {
-        800
+        detected
+            .and_then(|d| d.dpi)
+            .filter(|&v| (100..=32000).contains(&v))
+            .unwrap_or(800)
     };
 
     let is_manual_sens = (settings.horizontal_sens > 0.0 && settings.horizontal_sens.is_finite())
         || is_manual_zero_sens(settings, detected);
     let (sens, scale, source) = if is_manual_sens {
-            let sc = if settings.sens_scale.trim().is_empty() {
-                detected
-                    .map(|d| d.sens_scale.as_str())
-                    .unwrap_or("valorant")
-            } else {
-                settings.sens_scale.as_str()
-            };
-            (
-                settings.horizontal_sens,
-                normalize_sens_scale(sc).to_string(),
-                "manual_settings".to_string(),
-            )
-        } else if let Some(d) = detected {
-            let sc = if settings.sens_scale.trim().is_empty() {
-                d.sens_scale.as_str()
-            } else {
-                settings.sens_scale.as_str()
-            };
-            (
-                d.horizontal_sens,
-                normalize_sens_scale(sc).to_string(),
-                "auto_weaponsettings_ini".to_string(),
-            )
+        let sc = if settings.sens_scale.trim().is_empty() {
+            detected
+                .map(|d| d.sens_scale.as_str())
+                .unwrap_or("valorant")
         } else {
-            return None;
+            settings.sens_scale.as_str()
         };
+        (
+            settings.horizontal_sens,
+            normalize_sens_scale(sc).to_string(),
+            "manual_settings".to_string(),
+        )
+    } else {
+        let d = detected?;
+        let sc = if settings.sens_scale.trim().is_empty() {
+            d.sens_scale.as_str()
+        } else {
+            settings.sens_scale.as_str()
+        };
+        (
+            d.horizontal_sens,
+            normalize_sens_scale(sc).to_string(),
+            "auto_weaponsettings_ini".to_string(),
+        )
+    };
 
     let sc_enum = SensScale::from_config_str(&scale);
     let eff_fov = if settings.fov_deg.is_finite() && (60.0..=140.0).contains(&settings.fov_deg) {
@@ -1257,14 +1254,13 @@ pub fn inspect_ai_coach_workspace(save_dir: &Path) -> Vec<(&'static str, bool)> 
     ]
 }
 
+pub type FolderPickerSlot = Arc<Mutex<Option<Result<Option<PathBuf>, String>>>>;
+
 /// 启动后台线程弹出原生 Windows 文件夹选择框，选定后将结果写入 `result_slot`。
 ///
 /// 通过 `powershell.exe -STA` 调用 `System.Windows.Forms.FolderBrowserDialog`，
 /// 不引入任何额外 Cargo 依赖，兼容 `x86_64-pc-windows-gnu` 工具链。
-pub fn spawn_windows_folder_picker(
-    initial_dir: Option<PathBuf>,
-    result_slot: Arc<Mutex<Option<Result<Option<PathBuf>, String>>>>,
-) {
+pub fn spawn_windows_folder_picker(initial_dir: Option<PathBuf>, result_slot: FolderPickerSlot) {
     thread::Builder::new()
         .name("kw-folder-picker".to_string())
         .spawn(move || {
@@ -1702,8 +1698,10 @@ mod tests {
 
         let root = std::env::temp_dir().join("kovaaks_font_scale_roundtrip_test");
         let _ = fs::remove_dir_all(&root);
-        let mut s = AppSettings::default();
-        s.ui_font_scale = 1.25;
+        let s = AppSettings {
+            ui_font_scale: 1.25,
+            ..Default::default()
+        };
         save_app_settings(&root, &s).unwrap();
         let loaded = load_app_settings(&root);
         assert!((effective_ui_font_scale(&loaded) - 1.25).abs() < 1e-4);

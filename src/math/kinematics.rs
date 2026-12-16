@@ -224,9 +224,14 @@ pub fn compute_ldlj(kin: &KinematicsSeries, start_idx: usize, end_idx: usize) ->
     }
 
     let mut v_peak = 0.0_f64;
-    for i in start_idx..=end_idx {
-        if kin.angular_speed_deg_s[i] > v_peak {
-            v_peak = kin.angular_speed_deg_s[i];
+    for &speed in kin
+        .angular_speed_deg_s
+        .iter()
+        .take(end_idx + 1)
+        .skip(start_idx)
+    {
+        if speed > v_peak {
+            v_peak = speed;
         }
     }
     if v_peak <= 1e-3 {
@@ -306,13 +311,13 @@ pub fn compute_tremor_power_ratio(signal: &[f64], sampling_rate_hz: f64) -> f32 
     let mut power_8_25 = 0.0_f64;
     let mut power_0_5_25 = 0.0_f64;
 
-    for k in 1..=nyquist_bin {
+    for (k, bin) in buffer.iter().enumerate().take(nyquist_bin + 1).skip(1) {
         let freq = (k as f64) * df;
         if freq > 25.0 {
             break;
         }
         if freq >= 0.5 {
-            let p = buffer[k].norm_sqr();
+            let p = bin.norm_sqr();
             power_0_5_25 += p;
             if freq >= 8.0 {
                 power_8_25 += p;

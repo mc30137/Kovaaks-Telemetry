@@ -65,7 +65,7 @@
 
 ## 4. QA 自动化测试底座契约（原 `AGENTS.md` §2.10）
 
-- **一键全量门禁**：`pwsh -File scripts/qa_gate.ps1`（静态检查 `rustfmt --check` + `py_compile` → `cargo clippy --all-targets` → `cargo test` 全量 → `py qa/sce_census.py` → 已知缺陷探针），汇总写入 `qa/last_gate_report.json`，各步原始输出在 `qa/logs/gate_*.log`。**QA 自有测试文件必须 `rustfmt` 与 `clippy` 双零告警**；业务代码既有 clippy 告警只做总数基线对比（默认 108，`-StrictClippy` 才阻断）。
+- **一键全量门禁**：`pwsh -File scripts/qa_gate.ps1`（静态检查 `rustfmt --check` + `py_compile` → `cargo clippy --all-targets` → `cargo test` 全量 → `py qa/sce_census.py` → 已知缺陷探针），汇总写入 `qa/last_gate_report.json`，各步原始输出在 `qa/logs/gate_*.log`。**QA 自有测试文件必须 `rustfmt` 与 `clippy` 双零告警**；业务代码既有 clippy 告警只做总数基线对比（默认 0，`-StrictClippy` 在超基线或执行失败时阻断）。
 - **底座资产**：`qa/bug_queue.md`（缺陷唯一登记处）、`qa/BUG_PATTERNS.md`（历史错题本）、`scripts/sync_playlist_scenarios.py`（清单解析 + `.sce` 归档 + Workshop ID 查询，**严禁写入/打印 Steam 密码**）、`tests/sce_bulk_parse_test.rs` + `qa/sce_census.py`（全清单 `.sce` 零游玩扫雷）、`tests/seed_mutation_stress_test.rs`（真实种子 + 规则变异离线对局压测机）。
 - **撞出缺陷只登记不修**：命中真实业务缺陷的断言用例**不删除、不弱化**，仅加 `#[ignore = "QA-BUG-xxx：<摘要>（等待修复 Agent）"]`，复现命令 `cargo test --test <suite> <case> -- --ignored`；门禁把探针结果写入 `known_bug_probes` 且**不判定失败**。修复 Agent 修完须移除 `#[ignore]`、把 `qa/bug_queue.md` 状态改 `FIXED` 并让门禁重新全绿。
 - **红线**：破坏性 / 变异测试只在内存或临时隔离目录执行，**绝不触碰 `output/sessions/` 真实对局数据**；**禁止为让测试变绿而修改业务代码或迁就断言**；门禁全程不得拉起 `kovaaks-telemetry.exe`（见 `AGENTS.md` §1.5）。
@@ -81,7 +81,9 @@
 - **光束判定必须保守**：`detect_beam_tracking_session` 的**三条签名统一叠加** `passes_beam_continuity_guard()`（开火跨度覆盖帧窗 ≥ 50%；超过 `max(中位 × 8, 250 ms)` 的停火间隔累计 ≤ 35%）。光束口径会清空 `shot_events` 并归零四项逐发指标，属**不可逆降级**，新增签名必须同时配「该降级的必须降级 / 不该降级的不得降级」互为约束用例。
 - **`.sce` 几何加载禁止静默降级**：创意工坊根由 `find_workshop_root()` 按「目录真实存在」逐级回溯（最多 8 层，**不得**再用固定的 `parent().parent()` 推导 `steamapps`）；文件按 `std::fs::read` + `from_utf8_lossy` 读取（容忍二进制头）；顶点**必须乘头部 `MapScale=`**（只扫 `[Map Data]` 之前的头部，非法 / 非有限 / 越界 `[0.05, 100.0]` 回退 `1.0`）才能与遥测世界 cm 对齐。
   - **越界必须整块 brush 丢弃**：`parse_vec3()` 只做语法与 `is_finite()` 校验；缩放后任一顶点超出 `MAX_COORD_CM = 20_000 cm` 时由 `finalize_brush()` **丢弃整块 brush**，**严禁**逐顶点截断后用残缺顶点拼 AABB（会把 757m 高的天空盒压成 0 厚度薄片并被误标为天花板）。
-- **解析状态必须可诊断且进入生产链路**：`load_scenario_map()` 单次扫盘 + 统一缓存返回 `ScenarioMapLoad { boxes, status }`；`load_scenario_map_boxes()` / `probe_scenario_map_status()` 为其薄包装（结论必然一致，不重复扫盘）。`src/gui/app.rs` 的两处回放加载入口统一走 `apply_scenario_map_to_sequence()`，把状态写入 `ReplaySequence::map_status`（`None` = 未探测 / 侧车自带几何），由回放页 `scenario_map_degradation_hint()` 显式提示。新版 JSON `[Map Data]`（`materialSets` / `objects[]`）当前**不产出几何**但必须显式报 `UnsupportedFormat`，`rotation` 三分量语义与 `mesh` 基尺寸待引擎侧确认后再实现（登记为 QA-BUG-007），**严禁**用空 `Vec` 表达失败。
+- **解析状态必须可诊断且进入生产链路**：`load_scenario_map()` 单次扫盘 + 统一缓存返回 `ScenarioMapLoad { boxes, status }`；`load_scenario_map_boxes()` / `probe_scenario_map_status()` 为其薄包装（结论必然一致，不重复扫盘）。`src/gui/app.rs` 的两处回放加载入口统一走 `apply_scenario_map_to_sequence()`，把状态写入 `ReplaySequence::map_status`（`None` = 未探测 / 侧车自带几何），由回放页 `scenario_map_degradation_hint()` 显式提示。新版 JSON 有可用几何时返回 `Parsed`，未知版本、损坏数据或无可用网格返回 `UnsupportedFormat`。**严禁**用空 `Vec` 表达生产加载失败。
+- **KMC 对象边界（QA-BUG-007）**：`sce_map_loader/json_map.rs` 读取 `0.0.7` 与 `1.0.0` 的完整对象，允许后续场景段与 NUL 分隔的二进制尾段。单个对象的三个向量均须为有限三元组。按文件中 Roll / Pitch / Yaw 的顺序读取角度，先处理局部缩放、旋转和平移，再统一乘 `MapScale`。复用旧版越界整块丢弃规则，厘米取整后去重，最多 1024 盒。
+- **近似范围**：依据本机编辑器导出的墙板接缝与轴心布局，`Cube` 以角点为原点，`Cylinder` 和 `TruncatedPyramid` 取底面中心，`Sphere` 取中心，基准尺寸按 100 地图单位。`TimmyCrate` 取底面中心，实测相邻板间距 1760 / 8.8 与 1728 / 8.64 均为 200。回放仅用世界轴对齐外接盒，跳过未知网格、隐藏碰撞体和出生点。不得以这些背景近似替代采集碰撞体。
 
 ---
 

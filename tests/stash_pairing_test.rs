@@ -306,11 +306,8 @@ fn test_split_frames_at_reset_excludes_drop_frame_from_completed() {
     let mut confirmed_reset_t = None;
 
     for (t, shots) in seq {
-        match guard.observe(t, shots, prev) {
-            CounterDropOutcome::Confirmed { reset_t_ms, .. } => {
-                confirmed_reset_t = Some(reset_t_ms);
-            }
-            _ => {}
+        if let CounterDropOutcome::Confirmed { reset_t_ms, .. } = guard.observe(t, shots, prev) {
+            confirmed_reset_t = Some(reset_t_ms);
         }
         prev = shots;
         ring.push(frame(t, shots));

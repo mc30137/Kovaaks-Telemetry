@@ -25,9 +25,7 @@ fn make_frame(t_ms: f64, pitch: f32, yaw: f32, bots: &[BotSnapshot]) -> WorldFra
     };
     let count = bots.len().min(16);
     frame.active_bots_count = count as u8;
-    for i in 0..count {
-        frame.bots[i] = bots[i];
-    }
+    frame.bots[..count].copy_from_slice(&bots[..count]);
     frame
 }
 
@@ -320,7 +318,7 @@ fn test_box_corner_shot_counts_as_hit() {
         0.0,
         "方块四角不得进入 near-miss 统计"
     );
-    assert_eq!(report.is_beam_tracking_session, false);
+    assert!(!report.is_beam_tracking_session);
 }
 
 /// 单元测试 ④：跟枪靶面停留密度网格 + 按目标瞬时运动方向划分的八方向雷达统计 + JSON 向后兼容

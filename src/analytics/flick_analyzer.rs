@@ -122,11 +122,8 @@ fn find_segment_start(
 
     // 若目标在 [min_idx, shot_idx] 期间才首次出现，则以目标出现帧作为视觉刺激起点 t_0
     let mut first_seen = min_idx;
-    for i in min_idx..=shot_idx {
-        if active_bots(&frames[i])
-            .iter()
-            .any(|b| b.actor_id == target_id)
-        {
+    for (i, frame) in frames.iter().enumerate().take(shot_idx + 1).skip(min_idx) {
+        if active_bots(frame).iter().any(|b| b.actor_id == target_id) {
             first_seen = i;
             break;
         }
@@ -201,8 +198,7 @@ pub fn analyze_flicks(
         let sub = analyze_target_submovement(
             frames,
             kin,
-            seg_start,
-            shot.frame_idx,
+            (seg_start, shot.frame_idx),
             shot.projection.actor_id,
             shot.projection.target_pos,
             shot.projection.target_radius_cm,

@@ -634,7 +634,7 @@ pub(crate) fn compute_local_session_insights(
     // 3. 即时教练速览（先鼓励 -> 再短板与问题发号跳转 -> 下局可量化目标）
     // ------------------------------------------------------------------------
     let mut ranked_desc = dimensions.clone();
-    ranked_desc.sort_by(|a, b| b.score.cmp(&a.score));
+    ranked_desc.sort_by_key(|entry| std::cmp::Reverse(entry.score));
     let mut highlights = Vec::new();
     for best in ranked_desc.iter().take(2) {
         if best.score < 70 {
@@ -663,7 +663,7 @@ pub(crate) fn compute_local_session_insights(
     }
 
     let mut ranked_asc = dimensions.clone();
-    ranked_asc.sort_by(|a, b| a.score.cmp(&b.score));
+    ranked_asc.sort_by_key(|a| a.score);
     let mut issues = Vec::new();
     for weak in ranked_asc.iter().take(2) {
         if weak.score >= 88 {
@@ -1665,7 +1665,7 @@ pub(crate) fn aggregate_period_insights(
 
     // 周期亮点与瓶颈诊断
     let mut ranked_desc = dimensions.clone();
-    ranked_desc.sort_by(|a, b| b.score.cmp(&a.score));
+    ranked_desc.sort_by_key(|entry| std::cmp::Reverse(entry.score));
     let mut highlights = Vec::new();
     for best in ranked_desc.iter().take(2) {
         if best.score < 70 {
@@ -1682,7 +1682,7 @@ pub(crate) fn aggregate_period_insights(
     }
 
     let mut ranked_asc = dimensions.clone();
-    ranked_asc.sort_by(|a, b| a.score.cmp(&b.score));
+    ranked_asc.sort_by_key(|a| a.score);
     let mut issues = Vec::new();
     for weak in ranked_asc.iter().take(2) {
         if weak.score >= 82 {

@@ -40,7 +40,7 @@
 ### Layer 2 —— 500Hz 内存采样、RawInput 与官方 `.perf` 对账（`src/collector/`）
 - `src/collector/memory_sampler.rs` (1828 行) `[⚠️禁通读]`：500Hz 采样、`resolve_bot_collider_geometry`（Sphere/Capsule/Box 识别）、50ms 开局快扫。
 - `src/collector/perf_watcher.rs` (2313 行) `[⚠️禁通读]`：`.perf` 与 `Stats.csv` 解析、`parse_hms_to_sec_of_day`（实际墙钟 vs 场景预算）。
-- `src/collector/sce_map_loader.rs` (780 行) `[⚠️禁通读]`：`.sce` `[Map Data]` brush AABB 解析（3D 回放靶室背景几何）。
+- `src/collector/sce_map_loader.rs` (777 行) `[⚠️禁通读]`：`.sce` 查找、缓存、旧版 brush 与 `parse_scenario_map` 统一诊断。新版对象变换、网格轴心与边界用例见 `src/collector/sce_map_loader/json_map.rs` 的 `object_bounds`。
 - `src/collector/sensitivity.rs` (1836 行) `[⚠️禁通读]`：KovaaK's 灵敏度与主题配色只读解析（`detect_kovaaks_palette` 含线性 sRGB 转换与 `EnemyBodyColor` 同步）及 35 项 `SensScale` 换算（含仿射与 FOV 联动）。
 - `src/collector/raw_input.rs` (192 行) / `ring_buffer.rs` (239 行)：1000Hz 鼠标增量消息泵与 60,000 帧环形缓冲。
 

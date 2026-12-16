@@ -70,7 +70,7 @@ pub fn quantize_angle(deg: f32, half_range_deg: f32) -> i16 {
     if !deg.is_finite() {
         return 0;
     }
-    let limit = (half_range_deg * 100.0).round() as f32;
+    let limit = (half_range_deg * 100.0).round();
     (deg * 100.0).round().clamp(-limit, limit) as i16
 }
 
@@ -703,9 +703,9 @@ mod tests {
         for i in 0..n {
             let t = i as f64 * 2.0;
             let mut bots = [BotSnapshot::default(); 16];
-            for b in 0..bot_count {
+            for (b, bot) in bots.iter_mut().take(bot_count).enumerate() {
                 let phase = i as f32 * 0.02 + b as f32 * 1.2;
-                bots[b] = BotSnapshot {
+                *bot = BotSnapshot {
                     actor_id: 9000 + b as u64,
                     pos: if animate {
                         [
@@ -904,7 +904,7 @@ mod tests {
             let t = i as f64 * 2.0;
             let mut bots = [BotSnapshot::default(); 16];
             let cycle = i / respawn_every;
-            for b in 0..bot_count {
+            for (b, bot) in bots.iter_mut().take(bot_count).enumerate() {
                 // 每 120ms 只有 1 个靶标被击杀并换位重生（6 靶轮流），更贴近 1wall 的击杀节奏；
                 // 位移 40cm < 50cm 击杀跳变阈值，避免无开火合成数据被 detect_kills 误判成 3000 个击杀。
                 let teleports = if cycle >= b {
@@ -913,7 +913,7 @@ mod tests {
                     0
                 };
                 let jitter = if i % 7 == 0 { 0.8_f32 } else { -0.6_f32 };
-                bots[b] = BotSnapshot {
+                *bot = BotSnapshot {
                     actor_id: 9000 + b as u64,
                     pos: [
                         1200.0 + jitter,

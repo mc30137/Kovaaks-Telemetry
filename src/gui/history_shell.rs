@@ -223,7 +223,7 @@ const SCENARIO_TRIGGER_PAD_X: f32 = 6.0;
 /// 触发器上下内边距。
 const SCENARIO_TRIGGER_PAD_Y: f32 = 2.0;
 
-/// 在 `center` 处绘制一枚朝下的实心小三角（复用 [`crate::gui::widgets::paint_caret_down`]）。
+// 在 `center` 处绘制一枚朝下的实心小三角（复用 [`crate::gui::widgets::paint_caret_down`]）。
 
 /// 渲染历史页**唯一**的项目名入口：标题式触发器（无底色无描边，hover 才出底色）
 /// + 右侧手绘下三角，点击切换 [`HistoryShellState::scenario_popup_open`]。
@@ -1506,8 +1506,10 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        let mut raw_input = egui::RawInput::default();
-        raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0)));
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0))),
+            ..Default::default()
+        };
 
         let _ = ctx.run(raw_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -1572,8 +1574,10 @@ pub(crate) mod tests {
         configure_visuals_and_fonts(&ctx);
         let long_name = "这是一个非常非常长的中文练习项目名称用来验证窄栏下的像素级省略与三角不溢出的情况第二段";
         let mut state = HistoryShellState::default();
-        let mut raw_input = egui::RawInput::default();
-        raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0)));
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+            ..Default::default()
+        };
         let out = ctx.run(raw_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let origin_x = ui.min_rect().min.x;
@@ -1607,8 +1611,10 @@ pub(crate) mod tests {
                 scenario_popup_search: search.to_string(),
                 ..Default::default()
             };
-            let mut raw_input = egui::RawInput::default();
-            raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0)));
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+                ..Default::default()
+            };
             let mut action = None;
             let out = ctx.run(raw_input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {

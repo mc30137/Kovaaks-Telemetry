@@ -1271,7 +1271,7 @@ fn render_canvas(
             7.8,
             Stroke::new(1.4, palette::tint(palette::TEXT_PRIMARY, 218)),
         );
-        paint_hover_card(&painter, rect, pos, row, metric, val, pb, lang);
+        paint_hover_card(&painter, rect, pos, row, (metric, val), pb, lang);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
@@ -1346,8 +1346,7 @@ fn paint_hover_card(
     bounds: Rect,
     node: Pos2,
     row: &HistoryRunRow,
-    metric: HistoryTrendMetric,
-    value: f32,
+    (metric, value): (HistoryTrendMetric, f32),
     pb: PbMarkerFlags,
     lang: UiLang,
 ) {

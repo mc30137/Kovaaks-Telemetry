@@ -1162,7 +1162,7 @@ pub(super) fn render_core_conclusions_card(
                     }
                 });
             }
-            if ins.issues.first().is_some() {
+            if !ins.issues.is_empty() {
                 if let Some(hi) = ins.highlights.first() {
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(palette::GREEN, format!("◆ {}", hi.title));
@@ -1200,13 +1200,12 @@ pub(super) fn render_core_conclusions_card(
                 *ctx_state.requested_rating_page = true;
             }
             {
-                if !is_beam || is_tracking {
-                    if ui
+                if (!is_beam || is_tracking)
+                    && ui
                         .small_button(tr(lang, "反应 & 动力学 →", "Reaction & Kinetics →"))
                         .clicked()
-                    {
-                        *ctx_state.requested_tab = Some(ActiveTabId::ReactionFitts);
-                    }
+                {
+                    *ctx_state.requested_tab = Some(ActiveTabId::ReactionFitts);
                 }
                 if ui
                     .small_button(tr(lang, "平滑 & 疲劳 →", "Smoothness & Fatigue →"))
@@ -1600,8 +1599,6 @@ mod tests {
             let mut toggle_center: Option<Pos2> = None;
             let mut min_r = None;
             let mut cursor_y = 0.0_f32;
-            let collapsed_y: f32;
-            let expanded_y: f32;
 
             let render_once = |raw: egui::RawInput,
                                is_fov_mode: bool,
@@ -1664,7 +1661,7 @@ mod tests {
                 &mut min_r,
                 &mut cursor_y,
             );
-            collapsed_y = cursor_y;
+            let collapsed_y: f32 = cursor_y;
             let texts1 = collect_texts(&out1);
             let expand_lbl = tr(lang, "展开 15 格", "Expand 5×3");
             assert!(
@@ -1722,7 +1719,7 @@ mod tests {
                 &mut min_r,
                 &mut cursor_y,
             );
-            expanded_y = cursor_y;
+            let expanded_y: f32 = cursor_y;
             let texts2 = collect_texts(&out2);
             assert!(
                 texts2.iter().any(|t| t.contains(tr(lang, "收起 15 格", "Collapse"))),

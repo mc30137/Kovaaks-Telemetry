@@ -274,9 +274,9 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
         // 列主元选取防止病态除法
         let mut pivot_row = col;
         let mut max_val = a[col][col].abs();
-        for r in (col + 1)..3 {
-            if a[r][col].abs() > max_val {
-                max_val = a[r][col].abs();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            if row[col].abs() > max_val {
+                max_val = row[col].abs();
                 pivot_row = r;
             }
         }
@@ -2124,8 +2124,8 @@ pub(crate) fn render_sens_lab_page(
                                     pending_edit = Some(PendingCalcEdit::BaseCm);
                                 }
                                 if let Some(cur) = current_sens {
-                                    if cur.cm_per_360 > 1.0 {
-                                        if ui
+                                    if cur.cm_per_360 > 1.0
+                                        && ui
                                             .small_button(format!(
                                                 "{} ({:.1}cm)",
                                                 tr(lang, "填入当前", "Use Live"),
@@ -2135,7 +2135,6 @@ pub(crate) fn render_sens_lab_page(
                                         {
                                             pending_edit = Some(PendingCalcEdit::UseLive);
                                         }
-                                    }
                                 }
 
                                 ui.label(
@@ -2224,11 +2223,13 @@ pub(crate) fn render_sens_lab_page(
                         ctx,
                         lang,
                         &silent_diag,
-                        state.scale,
-                        dpi_val as f64,
-                        fov_val,
-                        mouse_summary,
-                        mousepad_summary,
+                        DiagnosisInputs {
+                            scale: state.scale,
+                            dpi: dpi_val as f64,
+                            fov: fov_val,
+                            mouse_summary,
+                            mousepad_summary,
+                        },
                         &mut state.feedback,
                     );
 
@@ -2765,18 +2766,29 @@ fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, runs: &[&CachedSen
     });
 }
 
+struct DiagnosisInputs<'a> {
+    scale: SensScale,
+    dpi: f64,
+    fov: f64,
+    mouse_summary: &'a str,
+    mousepad_summary: &'a str,
+}
+
 fn render_silent_diagnosis_card(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     lang: UiLang,
     diag: &SilentSensDiagnosis,
-    scale: SensScale,
-    dpi: f64,
-    fov: f64,
-    mouse_summary: &str,
-    mousepad_summary: &str,
+    inputs: DiagnosisInputs<'_>,
     feedback: &mut Option<(bool, String, Option<PathBuf>)>,
 ) {
+    let DiagnosisInputs {
+        scale,
+        dpi,
+        fov,
+        mouse_summary,
+        mousepad_summary,
+    } = inputs;
     let (accent, badge_txt) = match diag.level {
         SilentSensVerdictLevel::TooHigh => (palette::RED, tr(lang, "偏高 · 建议放慢", "Too High · Slow Down")),
         SilentSensVerdictLevel::TooLow => (palette::chart_secondary(), tr(lang, "偏低 · 建议加快", "Too Low · Speed Up")),
@@ -4053,16 +4065,20 @@ mod tests {
     #[test]
     fn test_weakest_octant_summary_requires_volume_and_picks_min_accuracy() {
         // 样本不足（< 30 发）时不输出任何象限结论，避免误导 AI 裁判
-        let mut sparse = CachedSensRun::default();
-        sparse.octant_counts = [0, 0, 5, 0, 0, 0, 0, 0];
-        sparse.octant_hits = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let sparse = CachedSensRun {
+            octant_counts: [0, 0, 5, 0, 0, 0, 0, 0],
+            octant_hits: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
         let sparse_refs: Vec<&CachedSensRun> = vec![&sparse];
         assert!(summarize_weakest_octant(&sparse_refs).is_empty());
 
         // 足量样本：E 扇区命中率最低，应被判定为最弱象限
-        let mut run = CachedSensRun::default();
-        run.octant_counts = [100, 100, 100, 100, 100, 100, 100, 100];
-        run.octant_hits = [35.0, 60.0, 66.0, 71.0, 78.0, 64.0, 59.0, 52.0];
+        let run = CachedSensRun {
+            octant_counts: [100, 100, 100, 100, 100, 100, 100, 100],
+            octant_hits: [35.0, 60.0, 66.0, 71.0, 78.0, 64.0, 59.0, 52.0],
+            ..Default::default()
+        };
         let refs: Vec<&CachedSensRun> = vec![&run];
         let summary = summarize_weakest_octant(&refs);
         assert!(summary.contains("`E`"), "实际摘要: {}", summary);
@@ -4296,10 +4312,12 @@ mod tests {
 
     #[test]
     fn sens_lab_calculator_roundtrips_without_drift_and_keeps_cm_on_dpi_and_fov_changes() {
-        let mut st = SensLabState::default();
-        st.dpi_text = "800".into();
-        st.scale = SensScale::Valorant;
-        st.in_game_sens_text = "0.35".into();
+        let mut st = SensLabState {
+            dpi_text: "800".into(),
+            scale: SensScale::Valorant,
+            in_game_sens_text: "0.35".into(),
+            ..Default::default()
+        };
         let sync1 = st.on_in_game_sens_text_changed(800).unwrap();
         let expected_cm = to_cm_per_360_with_fov(SensScale::Valorant, 0.35, 800.0, 103.0).unwrap();
         assert!((st.base_cm - expected_cm).abs() < 1e-6);

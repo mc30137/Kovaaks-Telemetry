@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-static DETECTED_GAME_DIR_CACHE: OnceLock<Mutex<Option<(Instant, Option<PathBuf>)>>> =
-    OnceLock::new();
+type GameDirLookup = Option<(Instant, Option<PathBuf>)>;
+static DETECTED_GAME_DIR_CACHE: OnceLock<Mutex<GameDirLookup>> = OnceLock::new();
 const GAME_DIR_MISS_RETRY_TTL: Duration = Duration::from_secs(15);
 
 pub const DEFAULT_KOVAAK_PERF_DIR: &str =
@@ -918,6 +918,12 @@ impl PerfWatcher {
     }
 }
 
+impl Default for PerfWatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 将 Unix 毫秒时间戳格式化为标准 ISO-8601 UTC 字符串（`YYYY-MM-DDTHH:MM:SSZ`）。
 ///
 /// 防御性约定：若传入数值小于 `1e11`（秒级时间戳到公元 5138 年仍小于该值，
@@ -1442,7 +1448,7 @@ fn parse_hms_to_sec_of_day(raw: &str) -> Option<f64> {
 fn parse_duration_seconds(raw: &str) -> Option<f64> {
     parse_hms_to_sec_of_day(raw).or_else(|| {
         let v: f64 = raw.trim().parse().ok()?;
-        (v.is_finite() && v >= 0.0 && v < 86_400.0).then_some(v)
+        (v.is_finite() && (0.0..86_400.0).contains(&v)).then_some(v)
     })
 }
 
@@ -1453,7 +1459,7 @@ pub fn is_usable_csv_duration(sec: f64) -> bool {
 fn csv_count(raw: &str) -> Option<u32> {
     let v: f64 = raw.trim().parse().ok()?;
     (v.is_finite() && (0.0..=f64::from(u32::MAX)).contains(&v) && v.fract() == 0.0)
-        .then(|| v as u32)
+        .then_some(v as u32)
 }
 
 /// 保留带引号的武器名或场景名中的逗号与双引号。
@@ -1839,7 +1845,15 @@ mod tests {
     }
 
     /// 构造与 KovaaK's performance.proto v1 线格式一致的合成 `.perf` 字节流。
-    fn build_perf_bytes(scenario: &str, hash: &str, ts_ms: u64, duration: f32, fired: u64, hit: u64, score: f32, kills: u64) -> Vec<u8> {
+    fn build_perf_bytes(
+        scenario: &str,
+        hash: &str,
+        ts_ms: u64,
+        duration: f32,
+        (fired, hit): (u64, u64),
+        score: f32,
+        kills: u64,
+    ) -> Vec<u8> {
         let mut header = Vec::new();
         put_bytes_field(&mut header, 1, scenario.as_bytes());
         put_bytes_field(&mut header, 2, hash.as_bytes());
@@ -1875,7 +1889,15 @@ mod tests {
 
     fn write_perf(dir: &Path, stem: &str, ts_ms: u64, fired: u64, hit: u64) -> PathBuf {
         let p = dir.join(format!("{} Performance.perf", stem));
-        let bytes = build_perf_bytes("1wall 6targets small", "7378a811", ts_ms, 60.0, fired, hit, 896.0952, hit);
+        let bytes = build_perf_bytes(
+            "1wall 6targets small",
+            "7378a811",
+            ts_ms,
+            60.0,
+            (fired, hit),
+            896.0952,
+            hit,
+        );
         fs::write(&p, bytes).unwrap();
         p
     }
@@ -1998,7 +2020,7 @@ mod tests {
         let dir = crate::temp_util::StagingTempDir::with_prefix("kw-late-").unwrap();
         let path = dir.path();
         let mut w = PerfWatcher::with_dirs(path.into(), path.into(), CSV_PERF_GRACE);
-        let bytes = build_perf_bytes("Air", "", 1_795_900_000_000, 1000.0, 10, 9, 2.0, 0);
+        let bytes = build_perf_bytes("Air", "", 1_795_900_000_000, 1000.0, (10, 9), 2.0, 0);
         fs::write(path.join("A Performance.perf"), bytes).unwrap();
         let now = Instant::now();
         assert!(w.poll_new_rounds_at(now).is_empty());

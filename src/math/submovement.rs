@@ -74,8 +74,7 @@ pub fn analyze_submovement(
     analyze_target_submovement(
         frames,
         kin,
-        segment_start_idx,
-        shot_idx,
+        (segment_start_idx, shot_idx),
         actor_id,
         target_pos,
         target_radius_cm,
@@ -87,8 +86,7 @@ pub fn analyze_submovement(
 pub(crate) fn analyze_target_submovement(
     frames: &[WorldFrameSnapshot],
     kin: &KinematicsSeries,
-    segment_start_idx: usize,
-    shot_idx: usize,
+    (segment_start_idx, shot_idx): (usize, usize),
     actor_id: u64,
     target_pos: [f32; 3],
     target_radius_cm: f32,
@@ -99,9 +97,15 @@ pub(crate) fn analyze_target_submovement(
     // 1. 寻找区间 [seg_start, shot_idx] 内的峰值角速度 ω_peak
     let mut peak_idx = seg_start;
     let mut peak_vel = 0.0_f64;
-    for i in seg_start..=shot_idx {
-        if kin.angular_speed_deg_s[i] > peak_vel {
-            peak_vel = kin.angular_speed_deg_s[i];
+    for (i, &speed) in kin
+        .angular_speed_deg_s
+        .iter()
+        .enumerate()
+        .take(shot_idx + 1)
+        .skip(seg_start)
+    {
+        if speed > peak_vel {
+            peak_vel = speed;
             peak_idx = i;
         }
     }

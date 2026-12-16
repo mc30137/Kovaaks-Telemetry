@@ -49,10 +49,19 @@ pub struct ReleaseAssetInfo {
     pub download_url: String,
 }
 
+/// 用户选中的发布附件及其来源版本，下载时作为一组传递。
+pub(crate) struct UpdateDownload {
+    pub remote_tag: String,
+    pub asset_name: String,
+    pub download_url: String,
+    pub is_zip: bool,
+}
+
 /// GitHub 最新版本检查或更新执行的当前状态
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateStatus {
     /// 尚未检查
+    #[default]
     Idle,
     /// 正在后台检查最新版本
     Checking,
@@ -90,11 +99,6 @@ pub enum UpdateStatus {
     Error(String),
 }
 
-impl Default for UpdateStatus {
-    fn default() -> Self {
-        Self::Idle
-    }
-}
 
 #[derive(Debug, Default)]
 struct UpdaterSharedState {
@@ -177,12 +181,15 @@ impl AppUpdater {
         ctx: egui::Context,
         data_root: PathBuf,
         settings: &AppSettings,
-        remote_tag: String,
-        asset_name: String,
-        download_url: String,
-        is_zip: bool,
+        download: UpdateDownload,
         lang: UiLang,
     ) {
+        let UpdateDownload {
+            remote_tag,
+            asset_name,
+            download_url,
+            is_zip,
+        } = download;
         if self.is_busy() {
             return;
         }
@@ -665,7 +672,7 @@ pub fn encode_powershell_utf16le_base64(script: &str) -> String {
     for unit in script.encode_utf16() {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
-    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as usize;
         let b1 = *chunk.get(1).unwrap_or(&0) as usize;

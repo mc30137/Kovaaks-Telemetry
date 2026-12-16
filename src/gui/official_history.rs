@@ -532,14 +532,11 @@ fn stem_from_official_file(path: &Path) -> Option<(String, bool)> {
         .or_else(|| name.strip_suffix(".perf"))
     {
         Some((stem.to_string(), true))
-    } else if let Some(stem) = name
-        .strip_suffix(" Stats.csv")
-        .or_else(|| name.strip_suffix(" - Stats.csv"))
-        .or_else(|| name.strip_suffix(".csv"))
-    {
-        Some((stem.to_string(), false))
     } else {
-        None
+        name.strip_suffix(" Stats.csv")
+            .or_else(|| name.strip_suffix(" - Stats.csv"))
+            .or_else(|| name.strip_suffix(".csv"))
+            .map(|stem| (stem.to_string(), false))
     }
 }
 

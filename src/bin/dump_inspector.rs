@@ -247,8 +247,12 @@ fn main() {
                     frame.damage_total,
                     frame.active_bots_count
                 );
-                for b_idx in 0..(frame.active_bots_count as usize) {
-                    let b = &frame.bots[b_idx];
+                for (b_idx, b) in frame
+                    .bots
+                    .iter()
+                    .take(frame.active_bots_count as usize)
+                    .enumerate()
+                {
                     println!(
                         "  Bot[{}] id=0x{:X} Pos=({:7.1}, {:7.1}, {:7.1}) Vel=({:6.1}, {:6.1}, {:6.1}) R={:.1}cm H={:.1}cm HP={:.1}/{:.1}",
                         b_idx,

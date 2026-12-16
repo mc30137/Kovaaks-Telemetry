@@ -623,8 +623,7 @@ fn sce_workshop_scenarios_must_be_reachable_by_production_lookup() {
 /// **回归守卫（QA-BUG-003 显式诊断已闭环）**：含 `[Map Data]` 段的真实场景不得静默降级。
 ///
 /// 生产入口 `load_scenario_map`（`app.rs` → `ReplaySequence::map_status` 消费）必须把
-/// 新版 JSON `[Map Data]`（`materialSets` / `objects[].location|rotation|scale|mesh`）显式报为
-/// `UnsupportedFormat`，不得与「解析出空几何（`Empty`）」「找不到文件（`NotFound`）」混淆。
+/// 可解析的对象场景返回 Parsed，未知或损坏的 JSON 必须明确报告 UnsupportedFormat。
 #[test]
 fn sce_all_map_data_files_must_not_silently_degrade() {
     let corpus = live_corpus_files();
@@ -639,6 +638,7 @@ fn sce_all_map_data_files_must_not_silently_degrade() {
 
     let mut json_files = 0usize;
     let mut parsed = 0usize;
+    let mut parsed_json = 0usize;
     let mut unsupported = 0usize;
     let mut degraded: Vec<String> = Vec::new();
 
@@ -654,7 +654,12 @@ fn sce_all_map_data_files_must_not_silently_degrade() {
         // 走**生产入口**（与 `app.rs` 加载回放侧车时完全相同的调用），而非孤立诊断函数
         let load = load_scenario_map(None, &stem);
         match load.status {
-            ScenarioMapStatus::Parsed => parsed += 1,
+            ScenarioMapStatus::Parsed => {
+                parsed += 1;
+                if map_data_is_json(&text) {
+                    parsed_json += 1;
+                }
+            }
             ScenarioMapStatus::UnsupportedFormat => unsupported += 1,
             other => degraded.push(format!("{stem} ({}) -> {other:?}", path.display())),
         }
@@ -691,28 +696,24 @@ fn sce_all_map_data_files_must_not_silently_degrade() {
             .join("\n")
     );
     assert!(parsed > 0, "本机语料应至少有一个旧版场景解析成功");
-    if json_files > 0 {
-        assert!(
-            unsupported > 0,
-            "本机存在 {json_files} 个新版 JSON `[Map Data]` 场景，但生产探测未报告任何 \
-             `UnsupportedFormat`：诊断信号失效，几何降级将重新变成静默"
-        );
-    }
+    assert_eq!(
+        parsed_json, json_files,
+        "已安装的 JSON 场景必须经生产入口返回几何"
+    );
+    assert_eq!(unsupported, 0, "已安装语料中出现无法识别的格式");
     println!(
         "[SCE] no_silent_degrade: parsed={parsed} unsupported={unsupported} json_files={json_files}"
     );
 }
 
-/// **已知缺陷探针（QA-BUG-007）**：含 `[Map Data]` 段的真实场景必须全部产出几何。
-///
-/// 新版 JSON `[Map Data]` 的 `objects[].rotation` 三分量语义与各 `mesh` 基尺寸缺乏引擎侧规范，
-/// 解析器当前**不产出几何**（显式诊断已闭环，见 `sce_all_map_data_files_must_not_silently_degrade`）。
-/// 本用例**保留原始断言、不删除、不弱化**，按 `qa/bug_queue.md` §3 约定挂 `#[ignore]`，
-/// 复现命令：`cargo test --test sce_bulk_parse_test sce_all_map_data_files_must_yield_geometry -- --ignored`。
+/// QA-BUG-007 回归：两种格式的真实场景均须产出几何，保留原有零空盒断言。
 #[test]
-#[ignore = "QA-BUG-007：新版 JSON [Map Data] 几何解析待引擎侧语义确认（显式诊断已闭环）"]
 fn sce_all_map_data_files_must_yield_geometry() {
-    let corpus = live_corpus_files();
+    let mut corpus = live_corpus_files();
+    // 无 Steam 的构建机仍检查归档的真实场景，不因缺少外部目录而跳过断言。
+    if corpus.is_empty() {
+        corpus.extend(fixture_files().into_iter().map(|path| (path, false)));
+    }
     assert!(!corpus.is_empty(), "本机语料不存在，无法评估解析覆盖率");
 
     let mut checked = 0usize;
@@ -728,6 +729,7 @@ fn sce_all_map_data_files_must_yield_geometry() {
         }
     }
 
+    assert!(checked > 0, "语料中没有含地图段的场景");
     assert!(
         empty.is_empty(),
         "共 {checked} 个含 `[Map Data]` 的真实场景中有 {} 个解析出 0 个包围盒（前 10 个）：\n{}",
