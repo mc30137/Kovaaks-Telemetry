@@ -9,7 +9,7 @@
 //!   与历史 JSON 的 `#[serde(default)]` 向后兼容（BUG-PATTERN-01 / 06 / 11）。
 //!
 //! **真实数据锚定**（不凭空造数）：
-//! - 真实会话 `output/sessions/2026-12-09/SmoothBot_Invincible_Goated_75_*`：
+//! - 真实会话 `KOVAAKS_SLOWMO_FIXTURE`：
 //!   其 `shot_events[].t_ms` 由与 `detect_beam_tracking_session` **完全相同**的计数器增量
 //!   检测逻辑产出（`projection_3d.rs::detect_and_project_shots` 与 `ai_coach_schema.rs`
 //!   的 `inc_timestamps` 采集逐条同构），因此可无损还原该局的真实开火事件时间轴。
@@ -33,13 +33,12 @@ use kovaaks_telemetry::types::{
 // 真实会话定位（只读）
 // ---------------------------------------------------------------------------
 
-/// 本机真实慢放光束会话（`SmoothBot Invincible Goated 75%`，2026-12-09）。
+/// 本机真实慢放光束会话（`SmoothBot Invincible Goated 75%`）。
 /// 该局由 v1.3.8 之前的二进制导出（`duration_sec = 45.0` 未做 time_scale 还原、
 /// `is_beam_tracking_session = false`），其 `shot_events` 保留了完整的真实开火事件时间轴。
 fn real_slowmo_beam_session_path() -> Option<PathBuf> {
-    let rel = "output/sessions/2026-12-09/SmoothBot_Invincible_Goated_75_87280b4bcfaf44819f98_1796814703.json";
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let path = manifest_dir.join(rel);
+    // 按需提供未公开的慢放样本；不在代码中固化训练时间和文件名。
+    let path = PathBuf::from(std::env::var_os("KOVAAKS_SLOWMO_FIXTURE")?);
     path.is_file().then_some(path)
 }
 
@@ -468,7 +467,6 @@ fn cold_start_timestamp_parser_must_never_panic_on_external_input() {
 
     // 合法值必须仍能正确解析（`str::get()` 改造不得误伤正常路径）
     // 期望值由 `DateTimeOffset.Parse("2026-12-09T11:11:43Z")` 独立换算：1796814703000
-    // （与真实会话文件名中的 epoch 后缀 `1796814703` 一致）
     let valid = "2026-12-09T11:11:43Z";
     assert_eq!(
         parse_timestamp_utc_to_epoch_ms(valid),
@@ -487,20 +485,10 @@ fn cold_start_timestamp_parser_must_never_panic_on_external_input() {
 
 #[test]
 fn legacy_session_json_missing_later_added_fields_must_still_load() {
-    // 真实入口：拿本机**真实历史会话 JSON**，逐个删除「后加字段」（AGENTS.md §4.1 标注
-    // `#[serde(default)]` 的那些），断言仍能反序列化 —— 这是 BUG-PATTERN-11 的真实回归守卫。
-    // 不使用凭空构造的空对象：`IntegrityCheck` 的 `perf_file_matched` / `official_*` 是**原始字段**，
-    // 真实导出永远带全，凭空删掉它们属于「不可能出现的非法状态」。
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let rel = "output/sessions/2026-11-22/1wall_6targets_small_1795372743.json";
-    let path = manifest_dir.join(rel);
-    if !path.is_file() {
-        println!("[SKIP] 未找到真实历史会话 {rel}，跳过");
-        return;
-    }
-    let text = fs::read_to_string(&path).expect("读取真实会话 JSON");
+    // 合成旧版结构快照；不读取或提交个人对局，夹具缺失时直接编译失败。
+    let text = include_str!("fixtures/synthetic_legacy_session.json");
     let mut v: serde_json::Value =
-        serde_json::from_str(&text).expect("真实会话 JSON 必须是合法 JSON");
+        serde_json::from_str(text).expect("旧版合成会话必须是合法 JSON");
 
     // 顶层后加字段
     for key in ["is_beam_tracking_session", "replay_file"] {
@@ -537,11 +525,11 @@ fn legacy_session_json_missing_later_added_fields_must_still_load() {
         "删掉后加字段的历史 JSON 反序列化失败（读取历史存档会整局丢失）：{:?}",
         parsed.err()
     );
-    println!("[历史 JSON] 真实会话删掉 8 个后加字段后仍成功加载");
+    println!("[历史 JSON] 合成会话移除后加字段后仍成功加载");
 
     // 数值字段为 null（serde 对 NaN 的序列化产物）时的行为：只要求不 panic，
     // 并把实际结果打印出来供人工判断是否属于「静默丢局」。
-    let mut v2: serde_json::Value = serde_json::from_str(&text).expect("真实会话 JSON");
+    let mut v2: serde_json::Value = serde_json::from_str(text).expect("合成会话 JSON");
     if let Some(sum) = v2
         .get_mut("overall_summary")
         .and_then(|s| s.as_object_mut())

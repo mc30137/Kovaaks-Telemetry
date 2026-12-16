@@ -1,23 +1,40 @@
 ﻿# 一键构建并打包开源纯净 Release 压缩包（Windows x64 GNU）
 # 用法：powershell -ExecutionPolicy Bypass -File .\scripts\package_release.ps1
+param([ValidateSet("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc")][string]$Target = "x86_64-pc-windows-gnu")
+
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "release_privacy.ps1")
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $repoRoot
 
-if ($env:USERPROFILE) {
-    $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
-    if (Test-Path $cargoBin) {
-        $env:PATH = "$cargoBin;$env:PATH"
-    }
-}
+if (-not $env:USERPROFILE) { throw "USERPROFILE is required to sanitize Windows release paths." }
+$userHome = [IO.Path]::GetFullPath($env:USERPROFILE)
+$cargoHome = Join-Path $userHome ".cargo"
+if ($env:CARGO_HOME) { $cargoHome = [IO.Path]::GetFullPath($env:CARGO_HOME) }
+$cargoBin = Join-Path $cargoHome "bin"
+if (Test-Path -LiteralPath $cargoBin) { $env:PATH = "$cargoBin;$env:PATH" }
 
 Write-Host "[1/4] 编译 Release 主程序与内存诊断工具..." -ForegroundColor Cyan
-cargo build --release --bin kovaaks-telemetry
-if ($LASTEXITCODE -ne 0) { throw "kovaaks-telemetry 编译失败 ($LASTEXITCODE)" }
+$targetDir = Join-Path $repoRoot "target\\release-privacy"
+$originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$baseFlags = @()
+if ($null -ne $originalFlags) {
+    $baseFlags = $originalFlags -split [char]31
+} elseif ($env:RUSTFLAGS) {
+    $baseFlags = $env:RUSTFLAGS -split '\s+'
+}
+try {
+    $env:CARGO_ENCODED_RUSTFLAGS = New-ReleaseRustFlags -BaseFlags $baseFlags -RepoRoot $repoRoot -CargoHome $cargoHome -UserHome $userHome
+    cargo build --locked --release --target $Target --target-dir $targetDir --bin kovaaks-telemetry --bin dump-inspector
+    if ($LASTEXITCODE -ne 0) { throw "Release compilation failed ($LASTEXITCODE)" }
+} finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $originalFlags
+}
 
-cargo build --release --bin dump-inspector
-if ($LASTEXITCODE -ne 0) { throw "dump-inspector 编译失败 ($LASTEXITCODE)" }
+$buildDir = Join-Path (Join-Path $targetDir $Target) "release"
+$releaseBins = @("kovaaks-telemetry.exe", "dump-inspector.exe") | ForEach-Object { Join-Path $buildDir $_ }
+Assert-ReleasePrivacy -Files $releaseBins -LocalRoots @($userHome, $cargoHome, $repoRoot)
 
 Write-Host "[2/4] 组装纯净分发目录（绝不包含个人 output/、日志；附带 UE4 偏移缓存）..." -ForegroundColor Cyan
 $distRoot = Join-Path $repoRoot "dist"
@@ -28,8 +45,7 @@ if (Test-Path $pkgDir) { Remove-Item -Recurse -Force $pkgDir }
 if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
 New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
 
-Copy-Item (Join-Path $repoRoot "target\release\kovaaks-telemetry.exe") $pkgDir
-Copy-Item (Join-Path $repoRoot "target\release\dump-inspector.exe") $pkgDir
+Copy-Item -LiteralPath $releaseBins -Destination $pkgDir
 if (Test-Path (Join-Path $repoRoot "README.md")) {
     Copy-Item (Join-Path $repoRoot "README.md") $pkgDir
 }
@@ -68,6 +84,8 @@ KovaaK's Route 3 Telemetry & AI Coach (Windows x64)
 Set-Content -Path (Join-Path $pkgDir "QUICKSTART.txt") -Value $quickStart -Encoding UTF8
 
 Write-Host "[3/4] 压缩归档发布包..." -ForegroundColor Cyan
+$stagedFiles = @(Get-ChildItem -LiteralPath $pkgDir -File | ForEach-Object { $_.FullName })
+Assert-ReleasePrivacy -Files $stagedFiles -LocalRoots @($userHome, $cargoHome, $repoRoot)
 Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
 
 Write-Host "[4/4] 完成！发布产物位于: $zipPath" -ForegroundColor Green

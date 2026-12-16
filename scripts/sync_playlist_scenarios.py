@@ -69,11 +69,15 @@ def normalize_name(raw: str) -> str:
 
 
 def rel_to_repo(path: str) -> str:
-    """尽量给出相对仓库根的 POSIX 路径；跨盘符（如临时目录在 C: 而仓库在 D:）时回退绝对路径。"""
+    """公共索引只存仓库内相对路径；仓库外或跨盘路径仅保留文件名。"""
+    fallback = os.path.basename(os.path.normpath(path))
     try:
-        return os.path.relpath(path, REPO_ROOT).replace("\\", "/")
+        rel = os.path.relpath(path, REPO_ROOT)
     except ValueError:
-        return os.path.abspath(path).replace("\\", "/")
+        return fallback
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        return fallback
+    return rel.replace(chr(92), "/")
 
 
 def sha256_of(path: str) -> str:
@@ -269,7 +273,7 @@ def build_playlist_index(files: List[str]) -> Tuple[Dict[str, Dict[str, Any]], L
     for path in files:
         entries, err = parse_playlist_file(path)
         if err:
-            errors.append("%s: %s" % (path, err))
+            errors.append("%s: 清单读取失败" % os.path.basename(path))
             continue
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
@@ -282,7 +286,7 @@ def build_playlist_index(files: List[str]) -> Tuple[Dict[str, Dict[str, Any]], L
             name = e["scenario_name"]
             key = normalize_name(name)
             if not key:
-                errors.append("%s: 项目名归一化后为空 -> %r" % (path, name))
+                errors.append("%s: 项目名归一化后为空" % os.path.basename(path))
                 continue
             rec = index.setdefault(key, {
                 "key": key,
@@ -577,18 +581,18 @@ def run_sync(args: argparse.Namespace) -> int:
         }
         src = local.get(key)
         if src:
-            row["local_sce"] = src
+            row["local_sce"] = os.path.basename(src)
             target, err = archive(src, args.dest, args.dry_run)
             if err:
                 row["status"] = "COPY_FAILED"
                 row["note"] = err
             else:
-                row["archived_path"] = target
+                row["archived_path"] = rel_to_repo(target)
                 row["status"] = "DRY_RUN_HIT" if args.dry_run else "ARCHIVED"
                 manifest.append({
                     "scenario_name": rec["name"],
                     "key": key,
-                    "source_path": src,
+                    "source_path": os.path.basename(src),
                     "archived_path": rel_to_repo(target),
                     "bytes": os.path.getsize(src),
                     "sha256": sha256_of(src),
@@ -613,12 +617,12 @@ def run_sync(args: argparse.Namespace) -> int:
                                 row["status"] = "COPY_FAILED"
                                 row["note"] += " | 归档失败: %s" % err
                             else:
-                                row["archived_path"] = target
+                                row["archived_path"] = rel_to_repo(target)
                                 row["status"] = "DOWNLOADED"
                                 manifest.append({
                                     "scenario_name": rec["name"],
                                     "key": key,
-                                    "source_path": sce,
+                                    "source_path": os.path.basename(sce),
                                     "archived_path": rel_to_repo(target),
                                     "bytes": os.path.getsize(sce),
                                     "sha256": sha256_of(sce),
@@ -642,10 +646,10 @@ def run_sync(args: argparse.Namespace) -> int:
         "local_hits": local_hits,
         "missing": missing,
         "dest": rel_to_repo(args.dest),
-        "game_dir": game_dir,
-        "sce_roots": roots,
-        "steamcmd": steamcmd_path,
-        "steamcmd_cached_account": bool(account),
+        "game_dir": None,
+        "sce_roots": [],
+        "steamcmd": None,
+        "steamcmd_cached_account": None,
         "errors": errors,
     }
 
@@ -653,7 +657,9 @@ def run_sync(args: argparse.Namespace) -> int:
         write_index_md(args.index_md, rows, meta)
         os.makedirs(os.path.dirname(args.index_json), exist_ok=True)
         with open(args.index_json, "w", encoding="utf-8") as f:
-            json.dump({"meta": meta, "rows": rows}, f, ensure_ascii=False, indent=2)
+            # 路径和第三方错误文本仅在本机控制台展示。
+            public_rows = [dict(r, note="") for r in rows]
+            json.dump({"meta": meta, "rows": public_rows}, f, ensure_ascii=False, indent=2)
         if manifest:
             os.makedirs(args.dest, exist_ok=True)
             with open(os.path.join(args.dest, "_manifest.json"), "w", encoding="utf-8") as f:
@@ -761,6 +767,11 @@ def _selftest() -> int:
             failures.append("畸形 JSON 未被记录为告警")
         if os.path.exists(os.path.join(dest, "_manifest.json")) is False:
             failures.append("未生成 _manifest.json")
+        for artifact in (args.index_md, args.index_json, os.path.join(dest, "_manifest.json")):
+            with open(artifact, encoding="utf-8") as public_file:
+                text = public_file.read().replace(chr(92), "/")
+            if os.path.basename(tmp) in text or os.path.abspath(tmp).replace(chr(92), "/") in text:
+                failures.append("公开索引含临时目录：" + os.path.basename(artifact))
         # 脱敏自检
         redacted = redact_secrets("ok\nEnter password: hunter2\ndone")
         if "hunter2" in redacted or "REDACTED" not in redacted:

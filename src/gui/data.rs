@@ -681,7 +681,7 @@ pub fn is_synthetic_scenario_hash(hash: &str) -> bool {
 }
 
 /// 判定是否为历史落盘 JSON 中高射速光束跟靶局误触发的启发式伪击杀样本
-/// （如 `VT_Controlsphere_Viscose_Easier_1795379377.json` 与 `1795379592.json`，
+/// （如 `VT_Controlsphere_Viscose_Easier_EXAMPLE_EPOCH.json` 与 `EXAMPLE_EPOCH.json`，
 /// 其开火数 > 5000，但旧导出器因单帧位移 >50cm 误写入 `kills_total = 1..2, avg_ttk_ms ≈ 250ms`）。
 pub fn is_legacy_beam_false_kill_sample(
     shots_fired: u32,

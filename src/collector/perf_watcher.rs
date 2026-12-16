@@ -2042,7 +2042,7 @@ mod tests {
     #[test]
     fn test_iso8601_known_anchors() {
         assert_eq!(format_epoch_ms_iso8601(0), "1970-01-01T00:00:00Z");
-        // 实机问题会话 1795373050.json 的 perf 头时间戳
+        // 实机问题会话 EXAMPLE_EPOCH.json 的 perf 头时间戳
         assert_eq!(
             format_epoch_ms_iso8601(1795372990000),
             "2026-11-22T18:43:10Z"

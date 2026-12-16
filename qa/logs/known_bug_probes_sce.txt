@@ -25,16 +25,16 @@ test sce_all_map_data_files_must_yield_geometry ... FAILED
 
 thread 'sce_workshop_scenarios_must_be_reachable_by_production_lookup' (54240) panicked at tests\sce_bulk_parse_test.rs:456:5:
 共 82 个创意工坊场景在生产查找入口下返回 0 个包围盒（前 10 个）：
-Tile Frenzy  (D:\STEAM\steamapps\workshop\content\824270\1352676992\Tile Frenzy.sce)
-Tile Frenzy Mini  (D:\STEAM\steamapps\workshop\content\824270\1521448699\Tile Frenzy Mini.sce)
-Ascended Tracking 90 Small  (D:\STEAM\steamapps\workshop\content\824270\1563028985\Ascended Tracking 90 Small.sce)
-Ascended Tracking v3  (D:\STEAM\steamapps\workshop\content\824270\1589530283\Ascended Tracking v3.sce)
-Pokeball Frenzy Auto Small  (D:\STEAM\steamapps\workshop\content\824270\1614233702\Pokeball Frenzy Auto Small.sce)
-Tile Frenzy 180 Strafing 200 Percent Tracking  (D:\STEAM\steamapps\workshop\content\824270\1622704051\Tile Frenzy 180 Strafing 200 Percent Tracking.sce)
-Jumbo 1wall6targets TE  (D:\STEAM\steamapps\workshop\content\824270\1644785403\Jumbo 1wall6targets TE.sce)
-1w2ts reload  (D:\STEAM\steamapps\workshop\content\824270\1779358976\1w2ts reload.sce)
-fuglaaPressure  (D:\STEAM\steamapps\workshop\content\824270\1836716316\fuglaaPressure.sce)
-Close LS Easy Dodge  (D:\STEAM\steamapps\workshop\content\824270\1845089024\Close LS Easy Dodge.sce)
+Tile Frenzy  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1352676992\Tile Frenzy.sce)
+Tile Frenzy Mini  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1521448699\Tile Frenzy Mini.sce)
+Ascended Tracking 90 Small  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1563028985\Ascended Tracking 90 Small.sce)
+Ascended Tracking v3  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1589530283\Ascended Tracking v3.sce)
+Pokeball Frenzy Auto Small  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1614233702\Pokeball Frenzy Auto Small.sce)
+Tile Frenzy 180 Strafing 200 Percent Tracking  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1622704051\Tile Frenzy 180 Strafing 200 Percent Tracking.sce)
+Jumbo 1wall6targets TE  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1644785403\Jumbo 1wall6targets TE.sce)
+1w2ts reload  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1779358976\1w2ts reload.sce)
+fuglaaPressure  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1836716316\fuglaaPressure.sce)
+Close LS Easy Dodge  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1845089024\Close LS Easy Dodge.sce)
 test sce_workshop_scenarios_must_be_reachable_by_production_lookup ... FAILED
 
 failures:

@@ -49,11 +49,11 @@
 
 共 8 处，全部集中在 `AGENTS.md`（`docs/` 与源码里干净）：
 
-- `AGENTS.md:22` —— `C:\Users\30603\.cargo\bin\cargo.exe`（**泄露 Windows 用户名**）
-- `AGENTS.md:61`、`:124`、`:145`、`:220` —— `D:\Agent Workspace\Kovaaks Telemetry-E`、`D:\Agent Workspace\AI Coach`（暴露本地目录结构与合作方目录）
-- `AGENTS.md:83`、`:103` —— `D:\STEAM\steamapps\...\FPSAimTrainer-Win64-Shipping.exe`（暴露 Steam 安装位置；这条本身不敏感，但应改成 `<SteamLibrary>` 占位）
+- `AGENTS.md:22` —— `%USERPROFILE%\.cargo\bin\cargo.exe`（**泄露 Windows 用户名**）
+- `AGENTS.md:61`、`:124`、`:145`、`:220` —— `%WORKSPACE%\Kovaaks Telemetry-E`、`%WORKSPACE%\AI Coach`（暴露本地目录结构与合作方目录）
+- `AGENTS.md:83`、`:103` —— `%STEAM_LIBRARY%\steamapps\...\FPSAimTrainer-Win64-Shipping.exe`（暴露 Steam 安装位置；这条本身不敏感，但应改成 `<SteamLibrary>` 占位）
 
-处理建议：把 `AGENTS.md` 从仓库根移到 `docs/internal/AGENTS.dev.md` 并脱敏，或干脆不进公开仓库（它是给本地 Agent 的工作规范，对使用者价值低、对维护者是内部约定）。**若保留，务必先跑一遍 `grep -rn "30603\|D:\\\\" --include=*.md .` 确认无残留。**
+处理建议：把 `AGENTS.md` 从仓库根移到 `docs/internal/AGENTS.dev.md` 并脱敏，或干脆不进公开仓库（它是给本地 Agent 的工作规范，对使用者价值低、对维护者是内部约定）。**若保留，务必先跑一遍 `grep -rn "<LOCAL_PROFILE>\|D:\\\\" --include=*.md .` 确认无残留。**
 
 ### 1.3 停止跟踪 `output/`（个人对局数据）
 
@@ -175,7 +175,7 @@ rust-version = "1.75"                 # 按实际最低可编译版本填
 git clone --mirror . ..\kovaaks-backup.git
 
 # 1) 脱敏：手工改 AGENTS.md 的 8 处路径；或直接移出仓库
-#    grep -rn "30603\|D:\\\\" --include=*.md .   # 复查
+#    grep -rn "<LOCAL_PROFILE>\|D:\\\\" --include=*.md .   # 复查
 
 # 2) 停止跟踪个人数据
 git rm -r --cached output

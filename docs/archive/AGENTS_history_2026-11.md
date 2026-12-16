@@ -3,7 +3,7 @@
 > **归档日期：2026-11-30**。以下内容从 `AGENTS.md` 原「2.2 – 2.7」整节移出，保持原文与当时的章节编号。
 > 记录的是 **2026-11-22 至 2026-11-29** 的开发过程：Milestone 1–4 验证记录、第一阶段任务包 A–D、第二阶段任务包 E / F / F2 / G / H 的封板日志与旧门禁基线。
 >
-> **本文只作追溯用途，不得作为施工依据**：其中的提交号、测试通过数、文件行数、目录路径（如 `D:\Agent Workspace\AI Coach`）与「7-Tab 单页应用」等描述均已被后续第三、四阶段取代。当前事实以 `AGENTS.md` 第二部分为准。
+> **本文只作追溯用途，不得作为施工依据**：其中的提交号、测试通过数、文件行数、目录路径（如 `%WORKSPACE%\AI Coach`）与「7-Tab 单页应用」等描述均已被后续第三、四阶段取代。当前事实以 `AGENTS.md` 第二部分为准。
 
 ---
 
@@ -15,7 +15,7 @@
   - `.text` 段 RIP 相对寻址 AOB 扫描 + 静态 PE 离线自检（实机扫描约 `30.8–37.1 ms`）。
   - `FNamePool` 字符串解码、分块 `GUObjectArray` 扫描、`UStruct::ChildProperties` -> `FField` 属性链遍历（索引 380 个类并缓存至 `offsets_cache.json`）。
 - **已验证目标二进制与 UE4.26 偏移基准**：
-  - 游戏可执行文件：`D:\STEAM\steamapps\common\FPSAimTrainer\FPSAimTrainer\Binaries\Win64\FPSAimTrainer-Win64-Shipping.exe`
+  - 游戏可执行文件：`%STEAM_LIBRARY%\steamapps\common\FPSAimTrainer\FPSAimTrainer\Binaries\Win64\FPSAimTrainer-Win64-Shipping.exe`
   - 引擎版本：`++UE4+Release-4.26`
   - Struct/FField 内部偏移：`USTRUCT_SUPER_OFFSET = 0x40`、`USTRUCT_CHILD_PROPERTIES_OFFSET = 0x50`、`FFIELD_NEXT_OFFSET = 0x20`、`FFIELD_NAME_OFFSET = 0x28`、`FPROPERTY_OFFSET_INTERNAL = 0x4C`
   - 全局 RVA 与 AOB 特征码：
@@ -35,7 +35,7 @@
   - `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` + `QpcClock` 单调时钟驱动 500Hz 采样；每 `500 ms`（通过 `last_actor_scan_ticks`）自动刷新玩家/武器/Bot 句柄（优先 `MetaGameState::Characters`，回退 `ULevel::Actors`）。
   - 实机 1 秒 500Hz 基准：`Avg Tick Read = 44.80–49.39 μs`，`Avg Jitter = 0.0284–0.0778 ms`。
   - 预分配 `60,000` 帧环形缓冲（对应 500Hz 下 `120s` 连续记录）。
-  - 原生 Protobuf Wire 解析器读取 `D:\STEAM\steamapps\common\FPSAimTrainer\FPSAimTrainer\performances\*.perf`，并与 `stats\* Stats.csv` 对账。
+  - 原生 Protobuf Wire 解析器读取 `%STEAM_LIBRARY%\steamapps\common\FPSAimTrainer\FPSAimTrainer\performances\*.perf`，并与 `stats\* Stats.csv` 对账。
 
 #### Milestone 3：3D 靶面投影与 6 维度分析引擎（已完成 & 单元测试通过）
 - **核心文件**：`src/types.rs`、`src/math/projection_3d.rs`、`src/math/kinematics.rs`、`src/math/submovement.rs`、`src/analytics/{heatmap.rs, flick_analyzer.rs, tracking_analyzer.rs, smoothness_analyzer.rs, reaction_analyzer.rs, switching_analyzer.rs}`、`src/exporter/ai_coach_schema.rs`、`tests/synthetic_replay_test.rs`。
@@ -56,7 +56,7 @@
     - `output/sessions/2026-11-23/`：从外部 RawInput 历史录制 `.krun.gz` + `Stats.csv` + `.perf` 回填的 7 局样本（`coordinate_system = "backfilled_rawinput_only_no_3d_target_pos"`，因无 3D 靶点坐标，其 `u_norm / v_norm / r_norm` 均为 `0.0`）。
     - `output/sessions/2026-11-24/`：实机 23 局（20 MB），全部为 `view_aligned_target_plane_normalized_uv` 完整 3D 遥测：`SmoothBot` ×6、`Whisphere` ×3、`VT Controlsphere` ×1、`StaticSwitchingVox` ×3、`1wall 6targets small` ×3、`Pasu Voltaic Reload` ×3、`eth Pasu Micro` ×4。**首次覆盖光束转火（`StaticSwitchingVox`）与 `Pasu` 动态点射题型**。
     - `output/sessions/2026-11-24-e/`：任务包 E 阶段实机 7 局（`Smoothbot Voltaic Easy` ×3、`StaticSwitchingVox` ×2、`VT Pasu Novice S5` ×2），携带 `is_beam_tracking_session` 与 `opening_baseline_compensated_*` 新字段。
-  - **外部集成位置（位于独立目录 `D:\Agent Workspace\AI Coach`，不在本 Git 仓库内）**：
+  - **外部集成位置（位于独立目录 `%WORKSPACE%\AI Coach`，不在本 Git 仓库内）**：
     - `recorder.py`：配合 Steam 启动项 `--launch %command%`，通过 `_ensure_route3_telemetry_running()`（`STARTUPINFO` `SW_SHOWNORMAL = 1`）自动启动 `kovaaks-telemetry.exe`。
     - `ac_brief.py`：通过 `_load_route3_telemetry_section()` 检索 `output/sessions/**/*.json`，向 AI Coach 简报自动注入 `4b. 3D 靶面空间遥测与生物力学诊断` 小节。
 
@@ -77,7 +77,7 @@
   - 7-Tab 原生 GUI：原 6 个分析 Tab + `7. AI Coach 简报 & 画像`（`src/gui/coach_panel.rs`，后台子进程调用 `ac_brief.py`，`--sync-memory` 完成后自动重载画像）。
   - `timestamp_utc` 混合格式统一解析为 Unix 毫秒排序；`coordinate_system == "backfilled_rawinput_only_no_3d_target_pos"` 的回填会话显示降级横幅；`kills_total == 0` 或 `avg_ttk_ms <= 0.0` 的 TTK 显示 `—` 且不参与跨局均值与 PB；跨局均值不含当前局；Tab 5 对连续跟靶光束会话给出提示；已落盘的历史伪击杀局（`shots_fired >= 2000 && kills_total <= 2 && avg_ttk_ms < 500.0`）在加载时清洗。
 - **任务包 D（AI Coach 外部仓库）已完成**：
-  - `D:\Agent Workspace\AI Coach\ac_brief.py` 的 `4b` 节区分三种模式（实机 3D / RawInput 回填降级 / 最近参考会话）；对连续光束跟靶会话只输出跟靶同步动力学与平滑度，不输出光束 tick 伪造的反应漏斗与点击牵拉。
+  - `%WORKSPACE%\AI Coach\ac_brief.py` 的 `4b` 节区分三种模式（实机 3D / RawInput 回填降级 / 最近参考会话）；对连续光束跟靶会话只输出跟靶同步动力学与平滑度，不输出光束 tick 伪造的反应漏斗与点击牵拉。
   - `--sync-memory` 将 `memory/player_profile.md` 的 `AUTO-ROUTE3` 块拆为「甩枪着陆力学与平滑度」与「跟靶 3D 同步动力学与平滑度」两张表。
 - **`accuracy_heatmap.coordinate_system` 的实测取值（以此为准，覆盖早期描述）**：
   - 实机 3D：`"view_aligned_target_plane_normalized_uv"`（早期合成演示数据兼容 `"target_centric_normalized_radius_1"`）；
@@ -122,7 +122,7 @@
   - `is_continuous_beam_tracking` = `applicable && (光束逐 tick || 无逐发事件)`；
   - 零事件时 Tab 3 / Tab 4 走「零事件说明卡」或跟靶同步动力学，元信息栏显示「解算层未产出逐发事件」徽章。
   - **E 分支 7 局实测**（2026-11-24 22:03–22:12，已归档至 `output/sessions/2026-11-24-e/`）：`Smoothbot Voltaic Easy` ×3 与 `StaticSwitchingVox` ×1 → 跟靶视图；`StaticSwitchingVox` ×1（`applicable=false`）与 `VT Pasu Novice S5` ×1 → 零事件说明卡；`VT Pasu Novice S5` ×1（正常）→ 点击口径。
-- **~~待任务包 E 排查的整局漏采~~（已澄清并由 H 修复）**：`VT_Pasu_Novice_S5_1795529539.json` 的 `telemetry_shots_fired = 0` **不是**武器句柄未挂载，而是 `.perf` 到达时 stash 队列已被错配腾空、ring 仅剩 45 帧残帧，已由任务包 H（见 2.7）根治。
+- **~~待任务包 E 排查的整局漏采~~（已澄清并由 H 修复）**：`VT_Pasu_Novice_S5_EXAMPLE_EPOCH.json` 的 `telemetry_shots_fired = 0` **不是**武器句柄未挂载，而是 `.perf` 到达时 stash 队列已被错配腾空、ring 仅剩 45 帧残帧，已由任务包 H（见 2.7）根治。
 - **F2 新增（接入 E 权威字段 + 全局 KPI 横幅自适应，仅改 `src/gui/{app,data,widgets}.rs`）**：
   - `is_beam_tick_session` 优先采信 `report.is_beam_tracking_session`（`#[serde(default)]`），同时保留旧 JSON 启发式兜底；
   - 新增 `opening_baseline_compensation`，存在开局盲窗补偿时在会话元信息栏渲染琥珀色徽章与说明 Tooltip；
@@ -152,7 +152,7 @@
 - **仍待实机取证**：盒体 `CubeBody` 场景执行 `dump-inspector.exe --once`（`Kind=Box` + 四角分布）。
 
 ### 2.7 第二阶段任务包 G（外部 AI Coach）与任务包 H（帧窗时间轴配对）—— 已完成并合入/验收
-- **任务包 G（`D:\Agent Workspace\AI Coach\{ac_brief.py, recorder.py}`）已完成并验收**：
+- **任务包 G（`%WORKSPACE%\AI Coach\{ac_brief.py, recorder.py}`）已完成并验收**：
   - `recorder.py`：新增 `MemorySyncScheduler`（静默防抖 `120s` + 最小间隔 `300s` + `.sync_memory.lock` 互斥锁 + 退出前 `flush()`），接入 `run_daemon` / `cmd_launch` / `cmd_session`，支持 `--no-auto-sync`。
   - `ac_brief.py`：新增 `_route3_peer_stats` / `_route3_spatial_obs`，将 3D 偏心象限（含抽样噪声门控、居中 12pp 守卫、擦边脱靶括注）、点击前牵拉（静态 OR / 动态 AND / `_route3_is_beam_like` 跳过）与跟靶速度增益（`0.90~1.12` + `p25/p75/IQR` 伪稳定分支 + `min_valid=0.20` 退化守卫）融入第 4 节观察项；`AUTO-ROUTE3` 表追加「点击牵拉」「增益四分位距」列；`cmd_sync_memory` 改用临时文件 + `os.replace` 原子写入。
   - **验收补修**：接入任务包 E 的 `is_beam_tracking_session` 字段（`StaticSwitchingVox` 等光束转火不再把 0.000R 归零值当成稳定点击牵拉，4b 节为光束转火单独输出平滑度与 `avg_overkill_stop_delay`，并展示开局盲窗基线补偿量）。

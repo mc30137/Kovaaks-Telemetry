@@ -95,7 +95,7 @@
     Checking num-complex v0.4.6
     Checking yoke v0.8.4
     Checking static_assertions v1.1.0
-   Compiling kovaaks-telemetry v1.3.8 (D:\Agent Workspace\Kovaaks Telemetry)
+   Compiling kovaaks-telemetry v1.3.8 (%WORKSPACE%\Kovaaks Telemetry)
     Checking cpufeatures v0.2.17
     Checking itoa v1.0.19
     Checking memchr v2.8.3

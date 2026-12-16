@@ -33,9 +33,9 @@ pub(crate) enum StorageCategory {
     ReplaySidecars,
     /// AI Coach 导出与简报（`AI Coach/exported_sessions/**`、`briefs/**`）
     AiExportsAndBriefs,
-    /// 便携 HTML 离线战报（`*.html` / `*.htm`）
+    /// 由本应用导出的 reports/<场景>_<时间戳>.html
     HtmlReports,
-    /// 运行与对账日志（`*.log`）
+    /// 数据根目录内本应用的 telemetry_reconcile.log
     DiagnosticLogs,
     /// 受保护核心工作区（`AI Coach/memory/`、`AI Coach/state/`、脚本模板等，绝不纳入批量清理）
     ProtectedWorkspace,
@@ -86,8 +86,8 @@ impl StorageCategory {
             ),
             Self::DiagnosticLogs => tr(
                 lang,
-                "对账与运行诊断日志 (*.log)",
-                "Telemetry reconciliation and runtime diagnostic logs",
+                "本应用的对账日志 (telemetry_reconcile.log)",
+                "Telemetry reconciliation log (telemetry_reconcile.log)",
             ),
             Self::ProtectedWorkspace => tr(
                 lang,
@@ -218,55 +218,62 @@ fn is_protected_subpath(parts: &[String]) -> bool {
     parts.iter().any(|p| p == "memory" || p == "state")
 }
 
-/// 按路径约定与扩展名归类单个文件
-fn classify_storage_file(rel_path: &Path) -> StorageCategory {
+/// reports/ 也可能与其他程序共用。核对导出器的文件名和双语标题，
+/// 最多读 4 KiB；识别不了的旧战报或改名文件宁可交由用户手动管理。
+fn is_exported_html(path: &Path, name: &str) -> bool {
+    use std::io::Read;
+    let Some((scenario, epoch)) = name.strip_suffix(".html").and_then(|s| s.rsplit_once('_')) else {
+        return false;
+    };
+    if scenario.is_empty() || epoch.parse::<u64>().is_err() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if fs::File::open(path)
+        .and_then(|file| file.take(4096).read_to_end(&mut bytes))
+        .is_err()
+    {
+        return false;
+    }
+    let header = String::from_utf8_lossy(&bytes);
+    header.starts_with("<!doctype html>")
+        && (header.contains(" · 3D 遥测战报</title>")
+            || header.contains(" · 3D Telemetry Report</title>"))
+}
+
+/// 扫描和删除共用同一套产物归属规则。目录可能是用户选择的共享位置。
+fn classify_storage_file(rel_path: &Path, path: &Path) -> StorageCategory {
+    use StorageCategory::*;
     let parts = lowercase_rel_parts(rel_path);
-    let file_name = parts.last().map(String::as_str).unwrap_or("");
-
-    if parts.first().map(String::as_str) == Some("sessions") {
-        if file_name.ends_with(".replay.json") {
-            return StorageCategory::ReplaySidecars;
-        }
-        if file_name.ends_with(".json") {
-            return StorageCategory::SessionReports;
-        }
-        return StorageCategory::ProtectedWorkspace;
+    if is_protected_subpath(&parts) {
+        return ProtectedWorkspace;
     }
-
-    if parts.first().map(String::as_str) == Some("ai coach") {
-        if is_protected_subpath(&parts) {
-            return StorageCategory::ProtectedWorkspace;
-        }
-        if parts
-            .get(1)
-            .map(|p| p == "exported_sessions" || p == "briefs")
-            .unwrap_or(false)
-        {
-            return StorageCategory::AiExportsAndBriefs;
-        }
-        if file_name.ends_with(".html") || file_name.ends_with(".htm") {
-            return StorageCategory::HtmlReports;
-        }
-        if file_name.ends_with(".log") {
-            return StorageCategory::DiagnosticLogs;
-        }
-        return StorageCategory::ProtectedWorkspace;
+    let name = parts.last().map(String::as_str).unwrap_or("");
+    match parts.as_slice() {
+        [log] if log == "telemetry_reconcile.log" => DiagnosticLogs,
+        [dir, _] if dir == "reports" && is_exported_html(path, name) => HtmlReports,
+        [dir, ..] if dir == "sessions" && name.ends_with(".replay.json") => ReplaySidecars,
+        [dir, ..] if dir == "sessions" && name.ends_with(".json") => SessionReports,
+        [dir, sub, ..] if dir == "ai coach" => match sub.as_str() {
+            "exported_sessions" if name.ends_with(".json") => AiExportsAndBriefs,
+            "briefs" if name.ends_with(".md") || name.ends_with(".txt") => AiExportsAndBriefs,
+            _ => ProtectedWorkspace,
+        },
+        _ => ProtectedWorkspace,
     }
+}
 
-    if parts.first().map(String::as_str) == Some("briefs") {
-        return StorageCategory::AiExportsAndBriefs;
+fn is_storage_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
-
-    if !is_protected_subpath(&parts) {
-        if file_name.ends_with(".html") || file_name.ends_with(".htm") {
-            return StorageCategory::HtmlReports;
-        }
-        if file_name.ends_with(".log") {
-            return StorageCategory::DiagnosticLogs;
-        }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
     }
-
-    StorageCategory::ProtectedWorkspace
 }
 
 fn collect_files_recursive(
@@ -281,22 +288,36 @@ fn collect_files_recursive(
     for ent in entries.flatten() {
         let path = ent.path();
         let name = ent.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        if is_storage_link(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
             if name == ".git" || name.eq_ignore_ascii_case("__pycache__") {
+                continue;
+            }
+            // 不深入共享数据根目录里其他应用的子目录。
+            if dir == root
+                && !["sessions", "reports", "ai coach"]
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known))
+            {
                 continue;
             }
             collect_files_recursive(root, &path, empty_or_synth_paths, out);
             continue;
         }
-        if !path.is_file() {
+        if !meta.is_file() {
             continue;
         }
-        let Ok(meta) = ent.metadata() else {
-            continue;
-        };
         let rel_path = path.strip_prefix(root).unwrap_or(&path);
         let rel_display = rel_path.to_string_lossy().replace('\\', "/");
-        let category = classify_storage_file(rel_path);
+        let category = classify_storage_file(rel_path, &path);
+        if category == StorageCategory::ProtectedWorkspace && dir == root {
+            continue;
+        }
         let modified_epoch_secs = meta
             .modified()
             .ok()
@@ -318,7 +339,7 @@ fn collect_files_recursive(
     }
 }
 
-/// 扫描数据保存目录下的全部分类文件体积与分布（跳过 `.git` 与 `__pycache__`）
+/// 仅扫描已知产物目录和根目录对账日志，跳过链接与无关目录。
 pub(crate) fn scan_storage_inventory(
     data_save_dir: &Path,
     sessions: &[SessionSummaryEntry],
@@ -409,6 +430,29 @@ pub(crate) fn scan_storage_inventory(
     }
 }
 
+/// 删除前重新核对原路径的每一层与规范路径，拒绝链接、受保护文件和非应用产物。
+fn cleanup_candidate(root: &Path, canon_root: &Path, path: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut cursor = root.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        cursor.push(name);
+        if is_storage_link(&fs::symlink_metadata(&cursor).ok()?) {
+            return None;
+        }
+    }
+    let canon = fs::canonicalize(path).ok()?;
+    let canonical_rel = canon.strip_prefix(canon_root).ok()?;
+    if !canon.is_file()
+        || classify_storage_file(canonical_rel, &canon) == StorageCategory::ProtectedWorkspace
+    {
+        return None;
+    }
+    Some(canon)
+}
+
 /// 安全删除指定文件列表：
 /// - 严格校验所有目标均位于 `root_dir` 内部；
 /// - 硬拒绝任何位于 `memory/` 或 `state/` 下的路径；
@@ -428,19 +472,9 @@ pub(crate) fn delete_storage_paths_safely(
     let mut deleted_paths = Vec::new();
 
     for p in paths {
-        let Ok(canon_p) = fs::canonicalize(p) else {
+        let Some(canon_p) = cleanup_candidate(root_dir, &canon_root, p) else {
             continue;
         };
-        if !canon_p.starts_with(&canon_root) || !canon_p.is_file() {
-            continue;
-        }
-        let Ok(rel) = canon_p.strip_prefix(&canon_root) else {
-            continue;
-        };
-        let parts = lowercase_rel_parts(rel);
-        if is_protected_subpath(&parts) {
-            continue;
-        }
         let sz = fs::metadata(&canon_p).map(|m| m.len()).unwrap_or(0);
         if fs::remove_file(&canon_p).is_ok() {
             deleted_count += 1;
@@ -449,17 +483,12 @@ pub(crate) fn delete_storage_paths_safely(
         }
     }
 
-    // 清理 `sessions/` 下因删除变空的日期子目录
-    let sessions_dir = canon_root.join("sessions");
-    if let Ok(entries) = fs::read_dir(&sessions_dir) {
-        for ent in entries.flatten() {
-            let sub = ent.path();
-            if sub.is_dir() {
-                if let Ok(mut inner) = fs::read_dir(&sub) {
-                    if inner.next().is_none() {
-                        let _ = fs::remove_dir(&sub);
-                    }
-                }
+    // 仅清理由本次操作腾空的会话日期目录，不碰其他空目录。
+    let sessions_dir = root_dir.join("sessions");
+    for file in &deleted_paths {
+        if let Some(parent) = file.parent() {
+            if parent.parent() == Some(sessions_dir.as_path()) {
+                let _ = fs::remove_dir(parent); // 非空时自动失败
             }
         }
     }
@@ -1050,12 +1079,12 @@ pub(crate) fn render_storage_management_card(
                 ui.label(
                     RichText::new(match lang {
                         UiLang::Zh => format!(
-                            "🛡 受保护核心工作区（AI Coach 长期记忆 / 已分析状态 / 脚本模板）：{} 个文件 · {}（批量清理绝不触碰）",
+                            "🛡 受保护文件（AI Coach 记忆 / 状态 / 模板及未识别的文件）：{} 个文件 · {}（批量清理绝不触碰）",
                             prot.file_count,
                             format_bytes_human(prot.total_bytes)
                         ),
                         UiLang::En => format!(
-                            "🛡 Protected core workspace (AI Coach memory / state / templates): {} files · {} (never batch-deleted)",
+                            "🛡 Protected files (AI Coach memory / state / templates and unrecognized files): {} files · {} (never batch-deleted)",
                             prot.file_count,
                             format_bytes_human(prot.total_bytes)
                         ),
@@ -1196,6 +1225,43 @@ mod tests {
     }
 
     #[test]
+    fn shared_folder_candidates_require_telemetry_ownership() {
+        let root = mk_temp_root("shared");
+        let canon = fs::canonicalize(&root).unwrap();
+        let unrelated = [
+            "index.html",
+            "some.log",
+            "reports/other_1700000000.html",
+            "reports/other.htm",
+            "reports/telemetry_reconcile.log",
+            "AI Coach/template.html",
+            "AI Coach/exported_sessions/manual.log",
+            "briefs/customer.txt",
+            "other/telemetry_reconcile.log",
+            "sessions/state/notes.json",
+        ];
+        for rel in unrelated {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "<!doctype html><title>Personal</title>").unwrap();
+            assert!(cleanup_candidate(&root, &canon, &path).is_none(), "{rel}");
+        }
+        let report = root.join("reports/test_1700000001.html");
+        let log = root.join("telemetry_reconcile.log");
+        fs::write(&report, "<!doctype html><title>test · 3D 遥测战报</title>").unwrap();
+        fs::write(&log, "test").unwrap();
+        let inv = scan_storage_inventory(&root, &[]);
+        assert_eq!(inv.summary(StorageCategory::HtmlReports).unwrap().file_count, 1);
+        assert_eq!(inv.summary(StorageCategory::DiagnosticLogs).unwrap().file_count, 1);
+        assert_eq!(inv.summary(StorageCategory::AiExportsAndBriefs).unwrap().file_count, 0);
+        assert!(cleanup_candidate(&root, &canon, &report).is_some());
+        assert!(cleanup_candidate(&root, &canon, &log).is_some());
+        fs::write(&report, "<!doctype html><title>Personal</title>").unwrap();
+        assert!(cleanup_candidate(&root, &canon, &report).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn test_scan_classification_and_safe_deletion_protects_memory() {
         let root = mk_temp_root("scan");
         let ses_dir = root.join("sessions").join("2026-11-30");
@@ -1211,7 +1277,9 @@ mod tests {
         let empty_report = ses_dir.join("empty_run.json");
         let replay_file = ses_dir.join("real_run.replay.json");
         let ai_export = exp_dir.join("batch_01.json");
-        let html_file = root.join("report.html");
+        let reports = root.join("reports");
+        fs::create_dir_all(&reports).unwrap();
+        let html_file = reports.join("session_1700000000.html");
         let log_file = root.join("telemetry_reconcile.log");
         let mem_file = mem_dir.join("profile.md");
         let state_file = state_dir.join("coach_state.json");
@@ -1220,7 +1288,9 @@ mod tests {
         fs::write(&empty_report, vec![b'b'; 40]).unwrap();
         fs::write(&replay_file, vec![b'c'; 250]).unwrap();
         fs::write(&ai_export, vec![b'd'; 80]).unwrap();
-        fs::write(&html_file, vec![b'e'; 60]).unwrap();
+        let mut html = "<!doctype html><title>test · 3D Telemetry Report</title>".as_bytes().to_vec();
+        html.resize(60, b' ');
+        fs::write(&html_file, html).unwrap();
         fs::write(&log_file, vec![b'f'; 30]).unwrap();
         fs::write(&mem_file, vec![b'm'; 50]).unwrap();
         fs::write(&state_file, vec![b's'; 70]).unwrap();

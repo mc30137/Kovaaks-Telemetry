@@ -278,60 +278,117 @@ pub fn canonical_session_key(entry: &SessionSummaryEntry) -> String {
 /// - `analyzed` 为字符串值对象 `{ "<key>": "summary" }` 或布尔标记 `{ "<key>": true }`；
 /// - `analyzed` 或 `analyzed_files` 为字符串数组 `["2026-11-28/foo.json", "foo.json"]`。
 pub fn load_coach_state(ai_coach_dir: &Path) -> CoachStateFile {
+    // 浏览时保留磁盘扫描兜底，但写入必须经过严格读取，不能把损坏的账本当作空账本。
+    coach_state_from_ledger(ai_coach_dir, read_coach_ledger(ai_coach_dir).ok().flatten())
+}
+
+fn read_coach_ledger(ai_coach_dir: &Path) -> Result<Option<Value>, String> {
+    let path = ai_coach_dir.join("state").join("coach_state.json");
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("读取教练账本失败，已停止写入: {e}")),
+    };
+    let value = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("教练账本解析失败，已停止写入: {e}"))?;
+    if !value.is_object() {
+        return Err("教练账本顶层必须是 JSON 对象，已停止写入。".into());
+    }
+    Ok(Some(value))
+}
+
+/// 与 ac_brief.py 的 _coach_state_write_lock 使用同一协议。持有句柄覆盖整个读改写，
+/// 包括清单更新；失败时不等待 GUI 线程，也不继续覆盖账本。
+fn lock_coach_ledger(ai_coach_dir: &Path) -> Result<fs::File, String> {
+    let dir = ai_coach_dir.join("state");
+    fs::create_dir_all(&dir).map_err(|e| format!("创建教练账本目录失败: {e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(0x0400_0000) // FILE_FLAG_DELETE_ON_CLOSE
+            .open(dir.join("coach_state.json.lock.tmp"))
+            .map_err(|e| format!("无法独占教练账本，请稍后重试: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let file = fs::File::open(dir).map_err(|e| format!("打开教练账本目录失败: {e}"))?;
+        file.try_lock().map_err(|e| format!("无法独占教练账本，请稍后重试: {e}"))?;
+        Ok(file)
+    }
+}
+
+fn coach_state_for_write(ai_coach_dir: &Path) -> Result<CoachStateFile, String> {
+    let value = read_coach_ledger(ai_coach_dir)?;
+    if let Some(ledger) = &value {
+        for key in ["analyzed", "analyzed_files", "exported"] {
+            if ledger.get(key).is_some_and(|v| !v.is_object() && !v.is_array()) {
+                return Err(format!("教练账本 {key} 字段不是对象或数组，已停止写入。"));
+            }
+        }
+        if let Some(rx) = ledger.get("active_prescription").filter(|v| !v.is_null()) {
+            serde_json::from_value::<AiTrainingPrescription>(rx.clone())
+                .map_err(|e| format!("教练处方解析失败，已停止写入: {e}"))?;
+        }
+    }
+    Ok(coach_state_from_ledger(ai_coach_dir, value))
+}
+
+fn coach_state_from_ledger(ai_coach_dir: &Path, value: Option<Value>) -> CoachStateFile {
     let mut state = CoachStateFile {
         schema_version: 1,
         ..Default::default()
     };
 
-    let state_path = ai_coach_dir.join("state").join("coach_state.json");
-    if let Ok(raw) = fs::read_to_string(&state_path) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(v) = val.get("schema_version").and_then(|x| x.as_u64()) {
-                state.schema_version = v as u32;
-            }
-            if let Some(u) = val.get("updated_at").and_then(|x| x.as_str()) {
-                state.updated_at = u.to_string();
-            }
+    if let Some(val) = value {
+        if let Some(v) = val.get("schema_version").and_then(|x| x.as_u64()) {
+            state.schema_version = v as u32;
+        }
+        if let Some(u) = val.get("updated_at").and_then(|x| x.as_str()) {
+            state.updated_at = u.to_string();
+        }
 
-            if let Some(exp) = val.get("exported") {
-                match exp {
-                    Value::Object(map) => {
-                        for (k, v) in map {
-                            let norm_k = normalize_key(k);
-                            let rec = serde_json::from_value::<ExportedRecord>(v.clone())
-                                .unwrap_or_else(|_| ExportedRecord {
-                                    exported_rel_path: v.as_str().unwrap_or(k).to_string(),
-                                    ..Default::default()
-                                });
-                            state.exported.insert(norm_k, rec);
-                        }
+        if let Some(exp) = val.get("exported") {
+            match exp {
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        let norm_k = normalize_key(k);
+                        let rec = serde_json::from_value::<ExportedRecord>(v.clone())
+                            .unwrap_or_else(|_| ExportedRecord {
+                                exported_rel_path: v.as_str().unwrap_or(k).to_string(),
+                                ..Default::default()
+                            });
+                        state.exported.insert(norm_k, rec);
                     }
-                    Value::Array(arr) => {
-                        for item in arr {
-                            if let Some(k) = item.as_str() {
-                                let norm_k = normalize_key(k);
-                                state.exported.insert(
-                                    norm_k.clone(),
-                                    ExportedRecord {
-                                        exported_rel_path: norm_k,
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    _ => {}
                 }
-            }
-
-            parse_analyzed_value(val.get("analyzed"), &mut state.analyzed);
-            parse_analyzed_value(val.get("analyzed_files"), &mut state.analyzed);
-
-            if let Some(rx_val) = val.get("active_prescription") {
-                if let Ok(rx) = serde_json::from_value::<AiTrainingPrescription>(rx_val.clone()) {
-                    if !rx.items.is_empty() {
-                        state.active_prescription = Some(rx);
+                Value::Array(arr) => {
+                    for item in arr {
+                        if let Some(k) = item.as_str() {
+                            let norm_k = normalize_key(k);
+                            state.exported.insert(
+                                norm_k.clone(),
+                                ExportedRecord {
+                                    exported_rel_path: norm_k,
+                                    ..Default::default()
+                                },
+                            );
+                        }
                     }
+                }
+                _ => {}
+            }
+        }
+
+        parse_analyzed_value(val.get("analyzed"), &mut state.analyzed);
+        parse_analyzed_value(val.get("analyzed_files"), &mut state.analyzed);
+
+        if let Some(rx_val) = val.get("active_prescription") {
+            if let Ok(rx) = serde_json::from_value::<AiTrainingPrescription>(rx_val.clone()) {
+                if !rx.items.is_empty() {
+                    state.active_prescription = Some(rx);
                 }
             }
         }
@@ -605,7 +662,8 @@ pub fn delete_sessions_from_ai_coach(
 
     let ai_coach_dir = ai_coach_dir_for_save_dir(save_dir);
     let exported_root = ai_coach_dir.join("exported_sessions");
-    let mut state = load_coach_state(&ai_coach_dir);
+    let _ledger_lock = lock_coach_ledger(&ai_coach_dir)?;
+    let mut state = coach_state_for_write(&ai_coach_dir)?;
     let mut state_dirty = false;
 
     for entry in entries {
@@ -772,11 +830,12 @@ pub fn export_sessions_to_ai_coach_with_tier(
     tier: AiReplayDetailTier,
     lang: UiLang,
 ) -> Result<ExportBatchResult, String> {
-    let scaffold = scaffold_ai_coach_workspace(save_dir)?;
-    let ai_coach_dir = scaffold.ai_coach_dir;
+    let ai_coach_dir = ai_coach_dir_for_save_dir(save_dir);
+    let _ledger_lock = lock_coach_ledger(&ai_coach_dir)?;
+    scaffold_ai_coach_workspace(save_dir)?;
     let exported_root = ai_coach_dir.join("exported_sessions");
 
-    let mut state = load_coach_state(&ai_coach_dir);
+    let mut state = coach_state_for_write(&ai_coach_dir)?;
     let now_iso = now_iso8601_utc();
     let tier_tag = tier.short_tag();
 
@@ -6020,6 +6079,34 @@ mod tests {
             CoachSessionStatus::Analyzed
         );
 
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn test_coach_ledger_lock_excludes_other_writers_and_releases_on_drop() {
+        let dir = temp_dir_for_test("ledger_lock");
+        let guard = lock_coach_ledger(&dir).unwrap();
+        assert!(lock_coach_ledger(&dir).is_err());
+        drop(guard);
+        drop(lock_coach_ledger(&dir).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_coach_ledger_corruption_blocks_export_without_replacing_history() {
+        let save_dir = temp_dir_for_test("ledger_invalid");
+        let coach_dir = ai_coach_dir_for_save_dir(&save_dir);
+        fs::create_dir_all(coach_dir.join("state")).unwrap();
+        let ledger = coach_dir.join("state").join("coach_state.json");
+        for raw in ["{", "[]", r#"{"analyzed":"bad"}"#, r#"{"active_prescription":"bad"}"#] {
+            fs::write(&ledger, raw).unwrap();
+            assert!(export_sessions_to_ai_coach_with_tier(
+                &save_dir, &[], AiReplayDetailTier::Tier1Summary, UiLang::Zh,
+            ).is_err());
+            assert_eq!(fs::read_to_string(&ledger).unwrap(), raw);
+        }
+        fs::write(&ledger, "\u{feff}{\"analyzed\":[\"old.json\"]}").unwrap();
+        assert!(coach_state_for_write(&coach_dir).unwrap().analyzed.contains_key("old.json"));
         let _ = fs::remove_dir_all(&save_dir);
     }
 
