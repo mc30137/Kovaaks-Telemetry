@@ -1,13 +1,14 @@
 # 当前开发状态与换窗交接单
 
-## 本地 main 修复（2026-12-17，未发布）
+## 发布状态（2026-12-17，v1.4.5）
 
-- 已整合远端 v1.4.4 与本地 QA 修复。提交 `4096edd` 修复 QA-BUG-007 并清零 Clippy 告警。
-- `src/collector/sce_map_loader/json_map.rs` 负责 JSON 对象变换。生产入口实测 216/216 份地图有几何，含 112 份 JSON。未支持网格跳过，曲面和斜面仅取轴对齐外接盒。仍需实机目视复核箱体、曲面与斜墙。
-- 回放击杀对账统一在 `src/replay_events.rs`。主报告负责整局命中、空枪、击杀，时间轴和跳转只保留可定位事件。历史文件不回写。FPV 文字和图例加深色底板。
-- 真实数据离线验收 146 份报告、36 局回放，56 组渲染。7 局虚高已消除，VT Pasu 181 → 90；两局 Tile Frenzy 各少一个定位点，Air Pure 仅有总数 4，缺少逐枪证据。未做新局实时录制。
-- 严格门禁通过，534 通过、0 失败、1 忽略（手工截图）。Clippy 全目标 0 告警。两个 release 程序零警告，已同步本地 `target/release`。本机证据见 `target/replay-fix-1217/`。
-- 临时工作树已清理，无本轮启动的 GUI 或后台采集进程。三个 Gemini 参考包仅本地保留。未推送或重新发布，版本和已有标签不变。
+- 已发布 **v1.4.5**（标签 `v1.4.5`，GitHub Release 附件 `kovaaks-telemetry-windows-x64.zip` 15,533,169 bytes + `kovaaks-telemetry.exe` 20,672,848 bytes）。发布说明 `dist/release_notes_v1.4.5.md`，`dist/` 不入库。
+- 本版主体：整合远端 v1.4.4（35 项灵敏度比例、FOV 联动、仿射比例、合法 0 灵敏度）与本地 9 个提交——QA-BUG-007 新版 JSON 地图几何（`src/collector/sce_map_loader/json_map.rs`，生产入口实测 216/216 份地图有几何，含 112 份 JSON；未支持网格跳过，曲面和斜面仅取轴对齐外接盒）；QA-BUG-008～037 共 30 项审计缺陷修复并固化 `tests/qa_probe_audit.rs` / `tests/qa_probe_tray_reentrancy.rs` 回归探针；回放击杀/命中/空枪统一在 `src/replay_events.rs` 按主报告对账（历史文件不回写，FPV 文字与图例加深色底板，7 局虚高消除，VT Pasu 181 → 90）；Clippy 全目标 0 告警，`scripts/qa_gate.ps1` 告警基线降为 0。
+- 版本号 `Cargo.toml` / `Cargo.lock` 升至 `1.4.5`（`updater.rs` 经 `env!("CARGO_PKG_VERSION")` 读取）。
+- 本地门禁（本次发布实测）：`cargo test --no-fail-fast` **534 passed / 0 failed / 1 ignored**（15 个套件，1 项忽略为手工截图）；`cargo clippy --all-targets` 0 告警；`target\rel-v145` 下 release 双 bin 零警告。未跑 `scripts/qa_gate.ps1`（分项已逐一实测）。
+- 真实数据离线验收 146 份报告、36 局回放，56 组渲染；两局 Tile Frenzy 各少一个定位点，Air Pure 仅有总数 4 缺少逐枪证据。未做新局实时录制；临时工作树已清理，无本轮启动的 GUI 或后台采集进程。
+- 待实机验收：新版 JSON 地图箱体/曲面/斜墙目视复核；v1.4.4 遗留的 SensLab 35 项比例选择与 FOV 联动换算、设置页 FOV 输入同步、趋势卡 30 天/全部切换、独立跟随与慢保存提示。
+- 发布包组装方式：`target\rel-v145` 编译 → `dist` 手工组装（未入库）。三个 Gemini 参考包仅本地保留未跟踪。
 
 ## 发布状态（2026-12-16，v1.4.4）
 
