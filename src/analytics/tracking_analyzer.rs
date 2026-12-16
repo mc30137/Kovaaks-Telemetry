@@ -4,7 +4,7 @@ use crate::analytics::heatmap::{
 use crate::math::kinematics::KinematicsSeries;
 use crate::math::projection_3d::{
     active_bots, project_aim_onto_bot, sightline_angle_deg, target_pitch_yaw_deg, to_f64_3,
-    vec3_dot, vec3_norm, wrap_angle_deg, ViewAlignedPlane,
+    vec3_dot, vec3_norm, vec3_scale, vec3_sub, wrap_angle_deg, ViewAlignedPlane,
 };
 use crate::types::{
     BotSnapshot, TrackingAnalysis, TrackingDirectional8Way, TrackingDirectionalSectorStats,
@@ -173,6 +173,29 @@ fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> Trac
     out
 }
 
+/// 世界速度必须减去相机平移速度后才能投影到视线切平面。用一小段连续采样做
+/// 中心差分（500 Hz 时最多 16 ms），降低连续读取同一画面造成的跳变；不跨采集缺口。
+fn camera_velocity(frames: &[WorldFrameSnapshot], i: usize, nominal_ms: f64) -> [f64; 3] {
+    let continuous = |a: usize, b: usize| {
+        let dt = frames[b].timestamp_ms - frames[a].timestamp_ms;
+        !frames[b].capture_gap && dt > 0.0 && dt <= 5.0 * nominal_ms
+    };
+    let mut left = i;
+    let mut right = i;
+    while left > i.saturating_sub(4) && continuous(left - 1, left) {
+        left -= 1;
+    }
+    while right + 1 < frames.len() && right - i < 4 && continuous(right, right + 1) {
+        right += 1;
+    }
+    let dt_ms = frames[right].timestamp_ms - frames[left].timestamp_ms;
+    if dt_ms <= 1e-6 || !dt_ms.is_finite() {
+        return [0.0; 3];
+    }
+    let displacement = vec3_sub(to_f64_3(frames[right].cam_pos), to_f64_3(frames[left].cam_pos));
+    vec3_scale(displacement, 1000.0 / dt_ms)
+}
+
 /// 跟靶分析（同时产出 2D 靶面停留密度网格）：速度增益、变向反应延迟、稳态 RMSE、在靶率与八方向各向异性
 pub fn analyze_tracking_with_heatmap(
     frames: &[WorldFrameSnapshot],
@@ -217,8 +240,9 @@ pub fn analyze_tracking_with_heatmap(
         // 计算目标相对相机的角速度 (deg/s)：优先使用世界速度投影，若速度字段为 0 则用位置差分兜底
         let vel_world = to_f64_3(bot.vel);
         let (target_vx, target_vy) = if vec3_norm(vel_world) > 1e-3 {
-            let v_right = vec3_dot(vel_world, plane.right);
-            let v_up = vec3_dot(vel_world, plane.up);
+            let relative = vec3_sub(vel_world, camera_velocity(frames, i, nominal_ms));
+            let v_right = vec3_dot(relative, plane.right);
+            let v_up = vec3_dot(relative, plane.up);
             (
                 (v_right / plane.distance).to_degrees(),
                 (v_up / plane.distance).to_degrees(),
@@ -294,7 +318,8 @@ pub fn analyze_tracking_with_heatmap(
 
     // 1. 变向反应延迟
     let advanced = analyze_tracking_segments(&samples, nominal_ms);
-    // 25° 门限仅限制局部跟靶动力学样本，不影响整局在靶率与重捕。
+    let max_on_target_streak_ms = compute_max_on_target_streak_ms(&samples, nominal_ms);
+    // 25° 门限仅限制局部动力学样本；先处理脱靶帧，避免拼接两段在靶时间。
     samples.retain(|s| s.local);
 
     // 2. 速度增益：在目标角速度足够大且同向跟靶的稳态帧上计算投影增益 (v_p · v_t) / ||v_t||^2
@@ -328,7 +353,7 @@ pub fn analyze_tracking_with_heatmap(
         (0.0, None)
     };
 
-    // 3. 稳态 RMSE、在靶时间占比与最长连续不脱靶时长
+    // 3. 稳态 RMSE 与在靶时间占比
     let n = samples.len().max(1) as f64;
     let rmse_sq_sum: f64 = samples.iter().map(|s| s.ang_err_deg * s.ang_err_deg).sum();
     let steady_state_rmse_deg = (rmse_sq_sum / n).sqrt() as f32;
@@ -337,7 +362,6 @@ pub fn analyze_tracking_with_heatmap(
     } else {
         0.0
     };
-    let max_on_target_streak_ms = compute_max_on_target_streak_ms(&samples, nominal_ms);
 
     // 4. 按目标瞬时屏幕运动方向划分八方向跟靶动力学，并构建 2D 靶面停留密度网格
     let directional_8way = Some(compute_tracking_directional_8way(
@@ -514,6 +538,63 @@ fn compute_tracking_directional_8way(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn moving_frames(camera_speed: f32) -> Vec<WorldFrameSnapshot> {
+        (0..400)
+            .map(|i| {
+                let t = i as f32 * 0.002;
+                let mut f = WorldFrameSnapshot {
+                    timestamp_ms: f64::from(i) * 2.0,
+                    cam_pos: [0.0, camera_speed * t, 0.0],
+                    active_bots_count: 1,
+                    ..Default::default()
+                };
+                f.bots[0] = BotSnapshot {
+                    actor_id: 1,
+                    pos: [800.0, 200.0 * t, 0.0],
+                    vel: [0.0, 200.0, 0.0],
+                    radius: 20.0,
+                    half_height: 20.0,
+                    health: 100.0,
+                    max_health: 100.0,
+                    ..Default::default()
+                };
+                f.cam_rot[1] = target_pitch_yaw_deg(f.cam_pos, f.bots[0].pos).1 as f32;
+                f
+            })
+            .collect()
+    }
+
+    #[test]
+    fn centered_tracking_gain_is_invariant_to_camera_translation() {
+        for speed in [0.0, 100.0, -100.0] {
+            let frames = moving_frames(speed);
+            let kin = crate::math::kinematics::compute_kinematics(&frames);
+            let result = analyze_tracking(&frames, &kin);
+            assert!(result.applicable);
+            assert_eq!(result.time_on_target_pct, 100.0);
+            assert!(
+                (result.velocity_gain_mean - 1.0).abs() < 0.01,
+                "camera={speed}, gain={}",
+                result.velocity_gain_mean
+            );
+        }
+        let frames = moving_frames(200.0);
+        let kin = crate::math::kinematics::compute_kinematics(&frames);
+        assert!(!analyze_tracking(&frames, &kin).applicable);
+    }
+
+    #[test]
+    fn short_off_target_excursion_outside_local_window_breaks_streak() {
+        let mut frames = moving_frames(0.0);
+        for frame in &mut frames[190..210] {
+            frame.cam_rot[1] += 30.0;
+        }
+        let kin = crate::math::kinematics::compute_kinematics(&frames);
+        let result = analyze_tracking(&frames, &kin);
+        assert_eq!(result.time_on_target_pct, 95.0);
+        assert_eq!(result.max_on_target_streak_ms, 380.0);
+    }
 
     fn mk_sample(t_ms: f64, actor_id: u64, on_target: bool) -> TrackedSample {
         TrackedSample {

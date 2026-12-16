@@ -6,14 +6,10 @@
     "local_hits": 7,
     "missing": 0,
     "dest": "tests/fixtures/scenarios",
-    "game_dir": "d:/steam\\steamapps\\common\\FPSAimTrainer",
-    "sce_roots": [
-      "d:/steam\\steamapps\\common\\FPSAimTrainer\\FPSAimTrainer\\Saved\\SaveGames\\Scenarios",
-      "d:/steam\\steamapps\\common\\FPSAimTrainer\\Scenarios",
-      "d:\\steam\\steamapps\\workshop\\content\\824270"
-    ],
+    "game_dir": null,
+    "sce_roots": [],
     "steamcmd": null,
-    "steamcmd_cached_account": false,
+    "steamcmd_cached_account": null,
     "errors": []
   },
   "rows": [
@@ -28,8 +24,8 @@
       ],
       "entries": 1,
       "play_count_total": 2,
-      "local_sce": "d:\\steam\\steamapps\\workshop\\content\\824270\\3712861535\\Air CELESTIAL No UFO Medium.sce",
-      "archived_path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Air CELESTIAL No UFO Medium.sce",
+      "local_sce": "Air CELESTIAL No UFO Medium.sce",
+      "archived_path": "tests/fixtures/scenarios/Air CELESTIAL No UFO Medium.sce",
       "status": "ARCHIVED",
       "workshop_id": null,
       "note": ""
@@ -45,8 +41,8 @@
       ],
       "entries": 1,
       "play_count_total": 1,
-      "local_sce": "d:\\steam\\steamapps\\workshop\\content\\824270\\2547237042\\Ascended Tracking 90 invincible fixed.sce",
-      "archived_path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Ascended Tracking 90 invincible fixed.sce",
+      "local_sce": "Ascended Tracking 90 invincible fixed.sce",
+      "archived_path": "tests/fixtures/scenarios/Ascended Tracking 90 invincible fixed.sce",
       "status": "ARCHIVED",
       "workshop_id": null,
       "note": ""
@@ -62,8 +58,8 @@
       ],
       "entries": 1,
       "play_count_total": 1,
-      "local_sce": "d:\\steam\\steamapps\\workshop\\content\\824270\\1563028985\\Ascended Tracking 90 Small.sce",
-      "archived_path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Ascended Tracking 90 Small.sce",
+      "local_sce": "Ascended Tracking 90 Small.sce",
+      "archived_path": "tests/fixtures/scenarios/Ascended Tracking 90 Small.sce",
       "status": "ARCHIVED",
       "workshop_id": null,
       "note": ""
@@ -79,8 +75,8 @@
       ],
       "entries": 1,
       "play_count_total": 1,
-      "local_sce": "d:/steam\\steamapps\\common\\FPSAimTrainer\\FPSAimTrainer\\Saved\\SaveGames\\Scenarios\\Click and Move CS2.sce",
-      "archived_path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Click and Move CS2.sce",
+      "local_sce": "Click and Move CS2.sce",
+      "archived_path": "tests/fixtures/scenarios/Click and Move CS2.sce",
       "status": "ARCHIVED",
       "workshop_id": null,
       "note": ""
@@ -96,8 +92,8 @@
       ],
       "entries": 1,
       "play_count_total": 1,
-      "local_sce": "d:\\steam\\steamapps\\workshop\\content\\824270\\1845089024\\Close LS Easy Dodge.sce",
-      "archived_path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Close LS Easy Dodge.sce",
+      "local_sce": "Close LS Easy Dodge.sce",
+      "archived_path": "tests/fixtures/scenarios/Close LS Easy Dodge.sce",
       "status": "ARCHIVED",
       "workshop_id": null,
       "note": ""
@@ -113,8 +109,8 @@
       ],
       "entries": 1,
       "play_count_total": 1,
-      "local_sce": "d:/steam\\steamapps\\common\\FPSAimTrainer\\FPSAimTrainer\\Saved\\SaveGames\\Scenarios\\Narrow Strafe.sce",
-      "archived_path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Narrow Strafe.sce",
+      "local_sce": "Narrow Strafe.sce",
+      "archived_path": "tests/fixtures/scenarios/Narrow Strafe.sce",
       "status": "ARCHIVED",
       "workshop_id": null,
       "note": ""
@@ -130,8 +126,8 @@
       ],
       "entries": 1,
       "play_count_total": 1,
-      "local_sce": "d:\\steam\\steamapps\\workshop\\content\\824270\\2310640227\\Smoothbot Click CRIT.sce",
-      "archived_path": "D:\\Agent Workspace\\Kovaaks Telemetry\\tests\\fixtures\\scenarios\\Smoothbot Click CRIT.sce",
+      "local_sce": "Smoothbot Click CRIT.sce",
+      "archived_path": "tests/fixtures/scenarios/Smoothbot Click CRIT.sce",
       "status": "ARCHIVED",
       "workshop_id": null,
       "note": ""

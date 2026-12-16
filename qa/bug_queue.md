@@ -74,7 +74,7 @@
 
 - **严重级别**：P1
 - **状态**：FIXED
-- **触发入口**：`src/collector/sce_map_loader.rs::find_sce_file` ← `load_scenario_map_boxes` ← `src/gui/app.rs:1473` / `src/gui/app.rs:1522`（回放 3D 靶室背景几何）。数据来源：本机 `D:\STEAM\steamapps\workshop\content\824270\<item_id>\*.sce`（186 个）。
+- **触发入口**：`src/collector/sce_map_loader.rs::find_sce_file` ← `load_scenario_map_boxes` ← `src/gui/app.rs:1473` / `src/gui/app.rs:1522`（回放 3D 靶室背景几何）。数据来源：本机 `%STEAM_LIBRARY%\steamapps\workshop\content\824270\<item_id>\*.sce`（186 个）。
 - **根因（只读分析，未改代码）**：`detect_kovaaks_game_dir()`（`perf_watcher.rs::check_fps_aim_trainer_dir`）返回的是**内层数据根** `...\steamapps\common\FPSAimTrainer\FPSAimTrainer`；而 `find_sce_file` 用 `game_dir.parent().and_then(|p| p.parent())` 推导 `steamapps`，得到 `...\steamapps\common`，于是创意工坊搜索根被错算为 `...\steamapps\common\workshop\content\824270`（不存在）。
 - **复现测试命令**：
 
@@ -88,16 +88,16 @@
   ```
   thread 'sce_workshop_scenarios_must_be_reachable_by_production_lookup' (54240) panicked at tests\sce_bulk_parse_test.rs:456:5:
   共 82 个创意工坊场景在生产查找入口下返回 0 个包围盒（前 10 个）：
-  Tile Frenzy  (D:\STEAM\steamapps\workshop\content\824270\1352676992\Tile Frenzy.sce)
-  Tile Frenzy Mini  (D:\STEAM\steamapps\workshop\content\824270\1521448699\Tile Frenzy Mini.sce)
-  Ascended Tracking 90 Small  (D:\STEAM\steamapps\workshop\content\824270\1563028985\Ascended Tracking 90 Small.sce)
-  Ascended Tracking v3  (D:\STEAM\steamapps\workshop\content\824270\1589530283\Ascended Tracking v3.sce)
-  Pokeball Frenzy Auto Small  (D:\STEAM\steamapps\workshop\content\824270\1614233702\Pokeball Frenzy Auto Small.sce)
-  Tile Frenzy 180 Strafing 200 Percent Tracking  (D:\STEAM\steamapps\workshop\content\824270\1622704051\Tile Frenzy 180 Strafing 200 Percent Tracking.sce)
-  Jumbo 1wall6targets TE  (D:\STEAM\steamapps\workshop\content\824270\1644785403\Jumbo 1wall6targets TE.sce)
-  1w2ts reload  (D:\STEAM\steamapps\workshop\content\824270\1779358976\1w2ts reload.sce)
-  fuglaaPressure  (D:\STEAM\steamapps\workshop\content\824270\1836716316\fuglaaPressure.sce)
-  Close LS Easy Dodge  (D:\STEAM\steamapps\workshop\content\824270\1845089024\Close LS Easy Dodge.sce)
+  Tile Frenzy  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1352676992\Tile Frenzy.sce)
+  Tile Frenzy Mini  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1521448699\Tile Frenzy Mini.sce)
+  Ascended Tracking 90 Small  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1563028985\Ascended Tracking 90 Small.sce)
+  Ascended Tracking v3  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1589530283\Ascended Tracking v3.sce)
+  Pokeball Frenzy Auto Small  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1614233702\Pokeball Frenzy Auto Small.sce)
+  Tile Frenzy 180 Strafing 200 Percent Tracking  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1622704051\Tile Frenzy 180 Strafing 200 Percent Tracking.sce)
+  Jumbo 1wall6targets TE  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1644785403\Jumbo 1wall6targets TE.sce)
+  1w2ts reload  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1779358976\1w2ts reload.sce)
+  fuglaaPressure  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1836716316\fuglaaPressure.sce)
+  Close LS Easy Dodge  (%STEAM_LIBRARY%\steamapps\workshop\content\824270\1845089024\Close LS Easy Dodge.sce)
   test sce_workshop_scenarios_must_be_reachable_by_production_lookup ... FAILED
   ```
 
@@ -481,7 +481,7 @@
 - **真实报错日志**（原样；完整输出见 `/tmp/qa_bug_013.log`）：
 
   ```
-  test audit_qa_probes::qa_bug_013_live_ini_cm360_must_use_effective_fov ... [QA-BUG-013] detected=Some(DetectedKovaaksSens { horizontal_sens: 40.0, sens_scale: "pubg", source_path: "C:\\Users\\30603\\AppData\\Local\\Temp\\kw_qa_fov_25072\\Saved\\SaveGames\\weaponsettings.ini", dpi: None })
+  test audit_qa_probes::qa_bug_013_live_ini_cm360_must_use_effective_fov ... [QA-BUG-013] detected=Some(DetectedKovaaksSens { horizontal_sens: 40.0, sens_scale: "pubg", source_path: "%USERPROFILE%\\AppData\\Local\\Temp\\kw_qa_fov_25072\\Saved\\SaveGames\\weaponsettings.ini", dpi: None })
   [QA-BUG-013] resolve cm(fov=100)=32.61 vs probe_live_ini_cm360 cm(default fov)=36.23
 
   thread 'audit_qa_probes::qa_bug_013_live_ini_cm360_must_use_effective_fov' (6984) panicked at src\main.rs:2917:9:
@@ -831,7 +831,7 @@
   rc= 1
   stderr tail:     while data := self.read(sys.maxsize):
                     ~~~~~~~~~^^^^^^^^^^^^^^
-    File "C:\Users\30603\.workbuddy\binaries\python\versions\3.13.12\Lib\gzip.py", line 568, in read
+    File "%USERPROFILE%\.workbuddy\binaries\python\versions\3.13.12\Lib\gzip.py", line 568, in read
       raise EOFError("Compressed file ended before the "
   EOFError: Compressed file ended before the end-of-stream marker was reached
   stdout len 0
@@ -913,11 +913,11 @@
 
   ```
   Traceback (most recent call last):
-    File "D:\Agent Workspace\Kovaaks Telemetry\qa\sce_census.py", line 482, in <module>
+    File "%WORKSPACE%\Kovaaks Telemetry\qa\sce_census.py", line 482, in <module>
       sys.exit(main())
-    File "D:\Agent Workspace\Kovaaks Telemetry\qa\sce_census.py", line 457, in main
+    File "%WORKSPACE%\Kovaaks Telemetry\qa\sce_census.py", line 457, in main
       write_reports(rows, meta, args.json_out, args.md_out)
-    File "D:\Agent Workspace\Kovaaks Telemetry\qa\sce_census.py", line 385, in write_reports
+    File "%WORKSPACE%\Kovaaks Telemetry\qa\sce_census.py", line 385, in write_reports
       os.makedirs(os.path.dirname(json_out), exist_ok=True)
   FileNotFoundError: [WinError 3] 系统找不到指定的路径。: ''
   ```

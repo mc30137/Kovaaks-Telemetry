@@ -37,7 +37,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | UE4 进程内存（实时） | `FPSAimTrainer-Win64-Shipping.exe`（UE4.26） | `process/attach+scanner+ue4_reflection` → `collector/memory_sampler` | 严格只读 `VM_READ`；AOB 扫描失败回退 `offsets_cache.json`；开局 50ms 快扫 ≤3s |
 | 2 | RawInput 鼠标（实时 1000Hz） | 隐藏窗口 `WM_INPUT`（`RIDEV_INPUTSINK`） | `collector/raw_input` → `ring_buffer`（60,000 帧） | 增量并入 500Hz 帧；`raw_input_events` 累计计数 |
-| 3 | `.perf` 官方成绩（protobuf） | `D:\STEAM\steamapps\common\FPSAimTrainer\FPSAimTrainer\performances\`（**1989 份**） | `collector/perf_watcher::parse_perf_proto` | `time_scale` 钳制 `0.25..=4.0`（未提交加固）；畸形 blob → `Err` 不 panic（红队 S3） |
+| 3 | `.perf` 官方成绩（protobuf） | `%STEAM_LIBRARY%\steamapps\common\FPSAimTrainer\FPSAimTrainer\performances\`（**1989 份**） | `collector/perf_watcher::parse_perf_proto` | `time_scale` 钳制 `0.25..=4.0`（未提交加固）；畸形 blob → `Err` 不 panic（红队 S3） |
 | 4 | `Stats.csv` | 同上 `stats\`（**1989 份**） | `perf_watcher::parse_stats_csv` | 暂停扣除 / 击杀时间表 / 实测墙钟；CSV 早到宽限期 + 迟到 `.perf` 不二次导出 |
 | 5 | `.sce` 场景文件 | `Saved\SaveGames\Scenarios\`（29）+ `steamapps\workshop\content\824270\`（186） | `collector/sce_map_loader`（回放几何）；`ai_coach_template/sce_parser.py`（物理目录） | 缺失 → 自适应靶室回退；`MAX_MAP_BOXES=1024`；坐标 ±20,000cm 过滤 |
 | 6 | 灵敏度配置 | `Saved\SaveGames\PrimaryUserSettings.json` + `weaponsettings.ini` | `collector/sensitivity`（21 游戏比例换算） | 结算前重探测；局初/末偏差 >0.05 → `mid_run_changed` 剔除拟合 |
@@ -47,7 +47,7 @@
 | 10 | AI Coach 账本 | `output/ai coach/state/coach_state.json` + `.state.json` | `gui/coach_export` + `ac_brief.py` | `exported` 以磁盘对账；`analyzed` 持久历史；水位线 `last_analyzed_ts` |
 | 11 | 清单 JSON | 游戏 `Saved\SaveGames\Playlists\*.json` + `PlaylistInProgress.json` | `ac_brief.py --write-playlist`（**写**）；GUI 进度展示读 brief review 的 `playlist_name/playlist_file_path` | 软件**不直接解析游戏清单作为解算输入**；清单是 AI Coach 的输出物 + 进度展示依据 |
 | 12 | AI Coach review JSON | `output/ai coach/reports/` | `gui/coach_export`（rx 结构，L122-124） | `playlist_name`/`progress` 字段驱动「今日练习」徽章 |
-| 13 | RefleK's / ac_run 历史源 | `C:\Users\30603\.refleks\runs\` 等 | `ac_brief.py sources.py` | 全源 1986 局口径（与 GUI 137 局口径**不可互相断言**） |
+| 13 | RefleK's / ac_run 历史源 | `%USERPROFILE%\.refleks\runs\` 等 | `ac_brief.py sources.py` | 全源 1986 局口径（与 GUI 137 局口径**不可互相断言**） |
 
 ### 1.3 核心计算 / 分类 / 导出 / 界面模块地图
 
@@ -65,7 +65,7 @@
 ### 2.1 目录定位结果（重要差异说明）
 
 用户消息中「批量下载目录」与「KovaaK's 目录」两个占位符**均未填写**。已实际搜索：
-`C:\Users\30603\Downloads`、`D:\Download`（含 BaiduNetdiskDownload）、桌面/文档、项目全目录、游戏目录按内容特征（`playlistName`/`scenarioList`）扫描。
+`%USERPROFILE%\Downloads`、`%DOWNLOADS%`（含 BaiduNetdiskDownload）、桌面/文档、项目全目录、游戏目录按内容特征（`playlistName`/`scenarioList`）扫描。
 
 **全机仅命中 3 份清单 JSON**（均在游戏目录内）：
 
@@ -75,7 +75,7 @@
 | `Saved\SaveGames\Playlists\test.json` | 337 B | 本地测试清单 |
 | `Saved\SaveGames\PlaylistInProgress.json` | 738 B | **官方在线清单**「Apex - Crylix」（`playlistId 48623`，作者 DrUninstall，`shareCode KovaaKsPeakingFraggedFinisher`） |
 
-KovaaK's 安装目录已自行定位：`D:\STEAM\steamapps\common\FPSAimTrainer`（注册表 `HKCU\Software\Valve\Steam` → `D:/steam`，仅一个库）。
+KovaaK's 安装目录已自行定位：`%STEAM_LIBRARY%\steamapps\common\FPSAimTrainer`（注册表 `HKCU\Software\Valve\Steam` → `%STEAM_LIBRARY%`，仅一个库）。
 **若另有「批量官网清单下载目录」，请补充路径；§2.3 统计管线可原样重跑。**
 
 ### 2.2 清单 JSON 实测字段结构（非猜测）

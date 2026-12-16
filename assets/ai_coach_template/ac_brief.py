@@ -1119,16 +1119,54 @@ def _route3_session_key(file_path: str, data: Dict[str, Any]) -> str:
     return fname
 
 
+def _analyzed_records(value: Any) -> Dict[str, Any]:
+    """读取 GUI 也接受的历史格式；无法识别时绝不把原账本当空文件写回。"""
+    records: Dict[str, Any] = {}
+
+    def add(key: str, record: Any) -> None:
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("教练账本含无效的对局标识")
+        key = key.strip().replace("\\", "/")
+        if isinstance(record, dict):
+            records[key] = record
+        elif isinstance(record, str):
+            records[key] = {"summary": record}
+        elif record is True:
+            records.setdefault(key, {})
+        elif record is not False:
+            raise ValueError("教练账本含无法识别的分析记录")
+
+    if isinstance(value, dict):
+        for key, record in value.items():
+            add(key, record)
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                add(item, True)
+            elif isinstance(item, dict):
+                add(item.get("session_key") or item.get("key") or item.get("file_name"), item)
+            else:
+                raise ValueError("教练账本含无法识别的分析记录")
+    else:
+        raise ValueError("教练账本分析记录必须是对象或数组")
+    return records
+
+
 def read_coach_state() -> Dict[str, Any]:
-    st = load_json(COACH_STATE_FILE, None)
-    if not isinstance(st, dict):
+    try:
+        with open(COACH_STATE_FILE, encoding="utf-8-sig") as f:
+            st = json.load(f)
+    except FileNotFoundError:
         st = {}
+    if not isinstance(st, dict):
+        raise ValueError("教练账本顶层必须是 JSON 对象")
     st.setdefault("schema_version", 1)
     st.setdefault("updated_at", "")
-    if not isinstance(st.get("exported"), dict):
-        st["exported"] = {}
-    if not isinstance(st.get("analyzed"), dict):
-        st["analyzed"] = {}
+    st.setdefault("exported", {})
+    analyzed = _analyzed_records(st.get("analyzed", {}))
+    for key, record in _analyzed_records(st.pop("analyzed_files", {})).items():
+        analyzed.setdefault(key, record)
+    st["analyzed"] = analyzed
     return st
 
 
@@ -1173,6 +1211,7 @@ def _mark_coach_state_analyzed(session_keys: List[str], summary: str) -> Tuple[i
             newly_marked += 1
         prev_dict = prev if prev is not None else {}
         analyzed_map[key] = {
+            **prev_dict,
             "analyzed_at": now_iso,
             "summary": summary.strip() if summary and summary.strip() else prev_dict.get("summary", ""),
         }

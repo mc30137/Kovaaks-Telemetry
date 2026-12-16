@@ -2899,10 +2899,7 @@ impl eframe::App for KovaaksCoachApp {
         }
 
         // 轮询 GitHub 自动更新后台结果与重启请求
-        if let Some(new_settings) = self.updater.take_updated_settings() {
-            self.settings = new_settings;
-        }
-        if self.updater.take_restart_request() {
+        if self.updater.schedule_pending_restart(&self.data_root, &mut self.settings) {
             self.monitor.shutdown.request();
             ctx.request_repaint();
             return;
@@ -4580,6 +4577,44 @@ impl KovaaksCoachApp {
         );
     }
 
+    /// 下拉框先修改候选值，只有换算成功后才提交比例、FOV 和灵敏度。
+    /// 超出对应游戏的可用范围时，保留旧输入，防止后续外设自动保存覆写有效配置。
+    fn try_settings_scale_change(
+        &mut self,
+        new_scale: SensScale,
+        dpi: u32,
+        anchor_cm: Option<f64>,
+    ) -> bool {
+        let prev = SensScale::from_config_str(&self.sens_scale_input);
+        let current_fov = self.fov_input.trim().parse::<f64>().ok()
+            .filter(|f| f.is_finite() && (60.0..=140.0).contains(f));
+        let reset_fov = new_scale.requires_fov() && (!prev.requires_fov() || current_fov.is_none());
+        let fallback = new_scale.default_fov().unwrap_or(103.0);
+        let fov = if reset_fov { fallback } else { current_fov.unwrap_or(fallback) };
+        if let Some(cm) = anchor_cm {
+            let Some(sens) = from_cm_per_360_with_fov(new_scale, cm, dpi as f64, fov) else {
+                let limit = max_cm_per_360_for_scale(new_scale, dpi as f64, fov)
+                    .map(|max| format!(" (max {max:.2} cm/360°)"))
+                    .unwrap_or_default();
+                self.settings_sens_warning = Some(format!(
+                    "{} @ {dpi} DPI: {cm:.2} cm/360°{} — {}",
+                    new_scale.display_name(),
+                    limit,
+                    tr(self.lang, "超出范围，已保留原设置", "Out of range; previous settings kept"),
+                ));
+                return false;
+            };
+            self.sens_input = format_sens_for_scale(new_scale, sens);
+            self.settings_base_cm = Some(cm);
+        }
+        if reset_fov {
+            self.fov_input = format!("{fov:.0}");
+        }
+        self.sens_scale_input = new_scale.as_key().to_string();
+        self.settings_sens_warning = None;
+        true
+    }
+
     /// 卡片：鼠标灵敏度（自动读取 KovaaK's）、8 种握法与客观外设档案
     fn render_settings_gear_sens_card(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
@@ -4724,70 +4759,21 @@ impl KovaaksCoachApp {
                         }
                     }
                     ui.add_space(6.0);
-                    let prev_scale = self.sens_scale_input.clone();
+                    let mut candidate = cur_scale_enum;
                     egui::ComboBox::from_id_source("settings_sens_scale_combo")
                         .selected_text(scale_display_name(&self.sens_scale_input))
                         .width(215.0)
                         .height(320.0)
                         .show_ui(ui, |ui| {
                             for sc in SensScale::ALL_SELECTABLE {
-                                ui.selectable_value(
-                                    &mut self.sens_scale_input,
-                                    sc.as_key().to_string(),
-                                    sc.display_name(),
-                                );
+                                ui.selectable_value(&mut candidate, sc, sc.display_name());
                             }
                         });
-                    if self.sens_scale_input != prev_scale {
+                    if candidate != cur_scale_enum
+                        && self.try_settings_scale_change(candidate, cur_dpi_val, anchor_cm)
+                    {
                         hw_changed = true;
-                        let new_scale = SensScale::from_config_str(&self.sens_scale_input);
-                        let new_fov = if new_scale.requires_fov() && !cur_scale_enum.requires_fov() {
-                            let df = new_scale.default_fov().unwrap_or(103.0);
-                            self.fov_input = format!("{:.0}", df);
-                            df
-                        } else {
-                            self.fov_input
-                                .trim()
-                                .parse::<f64>()
-                                .ok()
-                                .filter(|&f| f.is_finite() && (60.0..=140.0).contains(&f))
-                                .unwrap_or_else(|| {
-                                    let df = new_scale.default_fov().unwrap_or(103.0);
-                                    if new_scale.requires_fov() {
-                                        self.fov_input = format!("{:.0}", df);
-                                    }
-                                    df
-                                })
-                        };
-                        if let Some(cm) = anchor_cm {
-                            self.settings_base_cm = Some(cm);
-                            if let Some(new_s) = from_cm_per_360_with_fov(
-                                new_scale,
-                                cm,
-                                cur_dpi_val as f64,
-                                new_fov,
-                            ) {
-                                self.sens_input = format_sens_for_scale(new_scale, new_s);
-                                self.settings_sens_warning = None;
-                            } else {
-                                self.sens_input.clear();
-                                self.settings_sens_warning = max_cm_per_360_for_scale(
-                                    new_scale,
-                                    cur_dpi_val as f64,
-                                    new_fov,
-                                )
-                                .map(|m| {
-                                    format!(
-                                        "{} 在 {} DPI 下最慢仅支持 {:.2} cm/360°（当前 {:.2} cm 超出范围）",
-                                        new_scale.display_name(),
-                                        cur_dpi_val,
-                                        m,
-                                        cm
-                                    )
-                                });
-                            }
-                            sens_edited = true;
-                        }
+                        sens_edited |= anchor_cm.is_some();
                     }
 
                     let eff_scale = SensScale::from_config_str(&self.sens_scale_input);
@@ -5567,8 +5553,6 @@ impl KovaaksCoachApp {
                                     if ui.add(upd_btn).clicked() {
                                         self.updater.start_one_click_update(
                                             ctx.clone(),
-                                            self.data_root.clone(),
-                                            &self.settings,
                                             UpdateDownload {
                                                 remote_tag,
                                                 asset_name,
@@ -5617,8 +5601,6 @@ impl KovaaksCoachApp {
                             {
                                 self.updater.start_one_click_update(
                                     ctx.clone(),
-                                    self.data_root.clone(),
-                                    &self.settings,
                                     UpdateDownload { remote_tag, asset_name, download_url, is_zip },
                                     lang,
                                 );
@@ -8728,7 +8710,7 @@ mod tests {
 
     #[test]
     fn test_parse_mixed_timestamps_and_chronological_sort() {
-        // 1. 旧数字毫秒字符串（A 修复前导出，如 1wall_6targets_small_1795372743.json）
+        // 1. 旧数字毫秒字符串（A 修复前导出，如 1wall_6targets_small_EXAMPLE_EPOCH.json）
         let ts_legacy_ms = "1795372990000";
         let ms1 = parse_timestamp_utc_to_epoch_ms(ts_legacy_ms).expect("应解析旧毫秒数字串");
         assert_eq!(ms1, 1_795_372_990_000);
@@ -11245,6 +11227,38 @@ mod tests {
         harness.click_text_exact("×");
         let _ = harness.frame(vec![]);
         assert!(!harness.app.history_shell.narrow_drawer_open);
+    }
+
+    #[test]
+    fn settings_rejects_impossible_scale_before_it_can_be_saved() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("settings-scale-").unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        save_app_settings(dir.path(), &AppSettings {
+            mouse_dpi: 800,
+            horizontal_sens: 35.0,
+            sens_scale: SensScale::CmPer360.as_key().to_string(),
+            ..Default::default()
+        }).unwrap();
+        let mut app = KovaaksCoachApp::new_with_ctx(
+            &egui::Context::default(),
+            Arc::new(Mutex::new(AppSharedState::default())),
+            sessions_dir,
+        );
+        let old_sens = app.sens_input.clone();
+        let old_fov = app.fov_input.clone();
+        assert!(!app.try_settings_scale_change(SensScale::Gta5, 800, Some(35.0)));
+        assert!(app.settings_sens_warning.is_some());
+        assert_eq!(app.sens_scale_input, SensScale::CmPer360.as_key());
+        assert_eq!(app.sens_input, old_sens);
+        assert_eq!(app.fov_input, old_fov);
+        app.auto_save_hardware_settings(false);
+        let reloaded = load_app_settings(dir.path());
+        assert_eq!(reloaded.sens_scale, SensScale::CmPer360.as_key());
+        assert_eq!(reloaded.horizontal_sens, 35.0);
+        assert!(app.try_settings_scale_change(SensScale::Pubg, 800, Some(35.0)));
+        assert_eq!(app.fov_input, "90");
+        assert!(app.settings_sens_warning.is_none());
     }
 
     /// QA-BUG-012：SensLab 换算失败（新比例最慢上限低于当前物理基准）时回传 `horizontal_sens=None`，

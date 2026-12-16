@@ -2,7 +2,7 @@
 
 基于 **500Hz 只读外部进程内存采样 + 1000Hz Windows RawInput 鼠标增量监听** 的 KovaaK's（`FPSAimTrainer-Win64-Shipping.exe`）3D 靶面空间投影、瞄准生物力学可视化与本地 AI Coach 数据导出桌面工具（Rust + `eframe` / `egui`）。
 
-![KovaaK's Telemetry GUI](docs/screenshots/overview_heatmap.png)
+![KovaaK’s Telemetry 界面设计稿（模拟数据）](docs/screenshots/apple_ui_shell.png)
 
 ---
 
@@ -52,13 +52,11 @@
 
 ## 界面预览
 
-| 概览仪表盘（Bento 布局与训练日历） | 六维能力雷达与手部紧张度 |
-| :---: | :---: |
-| ![概览仪表盘](docs/screenshots/dashboard_overview.png) | ![六维能力雷达与手部紧张度](docs/screenshots/rating_radar.png) |
+以下为模拟数据的设计稿，非个人训练记录，实际界面以发布版为准。
 
-| 灵敏度教练（物理 cm/360° 多梯度对比） |
-| :---: |
-| ![灵敏度教练](docs/screenshots/sens_lab.png) |
+| 主题示例 | 组件示例 |
+| :---: | :---: |
+| ![主题示例](docs/screenshots/apple_ui_shell_fitness_ice.png) | ![组件示例](docs/screenshots/apple_ui_components.png) |
 
 ---
 
@@ -107,7 +105,7 @@ cargo test
 2. 在左侧底部点击 **设置**：
    - 选择 **对局数据保存目录**，程序会在该目录下自动创建 `sessions/` 与 `AI Coach/` 工作区（内含给本地 AI Agent 使用的脚手架文件与分析脚本）；
    - 确认 KovaaK's 安装目录、鼠标 DPI 与握姿设置。
-3. 使用 `scripts/package_release.ps1` 可一键构建并打包纯净的 Windows x64 分发压缩包。
+3. 使用 `scripts/package_release.ps1` 可一键构建并打包纯净的 Windows x64 分发压缩包。 发布前脚本会重映射本机编译路径并检查两个 EXE 和归档文件；手工发布独立 EXE 时，请取同一次构建在 `dist/kovaaks-telemetry-windows-x64/` 中的已检查副本。
 
 ---
 

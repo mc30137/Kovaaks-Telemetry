@@ -1,4 +1,4 @@
-   Compiling kovaaks-telemetry v1.3.8 (D:\Agent Workspace\Kovaaks Telemetry)
+   Compiling kovaaks-telemetry v1.3.8 (%WORKSPACE%\Kovaaks Telemetry)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 8.77s
      Running tests\seed_mutation_stress_test.rs (target\debug\build\kovaaks-telemetry/d8f076d2a4c15a8e\out\seed_mutation_stress_test-d8f076d2a4c15a8e.exe)
 

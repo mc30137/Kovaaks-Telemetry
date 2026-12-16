@@ -635,7 +635,9 @@ fn extract_sens_run_from_report(
     let mut g_micro = Vec::new();
     let mut g_wrist = Vec::new();
     let mut g_arm = Vec::new();
-    if !report.is_beam_tracking_session {
+    // 与其余 GUI 共用含旧版时序回退的分类，不能把长局或快速点击仅凭发数判作光束。
+    let is_beam_tracking = crate::gui::data::is_beam_tick_session(report);
+    if !is_beam_tracking {
         for ev in &report.shot_events {
             if !ev.landing_ratio.is_finite() || ev.landing_ratio <= 0.1 || ev.landing_ratio > 3.0 {
                 continue;
@@ -684,7 +686,7 @@ fn extract_sens_run_from_report(
         epoch_ms: entry.epoch_ms,
         scenario_name: report.session_meta.scenario_name.clone(),
         cm_per_360,
-        is_beam_tracking: report.is_beam_tracking_session || report.shot_events.len() >= 300,
+        is_beam_tracking,
         accuracy_pct: report.overall_summary.accuracy_pct as f64,
         official_score: report.session_meta.integrity_check.official_score as f64,
         on_target_initial_pct: landing.on_target_initial as f64,
@@ -946,24 +948,6 @@ fn evaluate_current_sensitivity_from_history(
     selected.sort_by_key(|r| std::cmp::Reverse(r.epoch_ms));
     selected.truncate(30);
 
-    if selected.len() < 3 {
-        return SilentSensDiagnosis {
-            level: SilentSensVerdictLevel::InsufficientData,
-            analyzed_runs: selected.len(),
-            click_runs: 0,
-            tracking_runs: 0,
-            current_cm_per_360: current_cm,
-            suggested_cm_per_360: None,
-            suggested_delta_pct: 0.0,
-            headline_zh: format!("当前灵敏度的有效 3D 样本不足（{}/3 局）", selected.len()),
-            headline_en: format!("Insufficient 3D history at this sensitivity ({}/3 runs)", selected.len()),
-            action_zh: "再完成几局有效 3D 训练后，灵敏度教练将自动静默评估你当前的灵敏度是偏高、偏低还是合适。".to_string(),
-            action_en: "Complete at least 3 valid 3D runs for silent automatic sensitivity evaluation.".to_string(),
-            evidence_zh: Vec::new(),
-            evidence_en: Vec::new(),
-        };
-    }
-
     let click_slice: Vec<&CachedSensRun> = selected
         .iter()
         .copied()
@@ -974,6 +958,33 @@ fn evaluate_current_sensitivity_from_history(
         .copied()
         .filter(|r| r.tracking_applicable && r.tracking_gain_mean > 0.15)
         .collect();
+
+    let no_evidence = click_slice.is_empty() && track_slice.is_empty();
+    if selected.len() < 3 || no_evidence {
+        return SilentSensDiagnosis {
+            level: SilentSensVerdictLevel::InsufficientData,
+            analyzed_runs: selected.len(),
+            click_runs: 0,
+            tracking_runs: 0,
+            current_cm_per_360: current_cm,
+            suggested_cm_per_360: None,
+            suggested_delta_pct: 0.0,
+            headline_zh: if no_evidence && selected.len() >= 3 {
+                "当前灵敏度缺少可用的定位或跟枪数据".to_string()
+            } else {
+                format!("当前灵敏度的有效 3D 样本不足（{}/3 局）", selected.len())
+            },
+            headline_en: if no_evidence && selected.len() >= 3 {
+                "No usable clicking or tracking evidence at this sensitivity".to_string()
+            } else {
+                format!("Insufficient 3D history at this sensitivity ({}/3 runs)", selected.len())
+            },
+            action_zh: "再完成几局有效 3D 训练后，灵敏度教练将自动静默评估你当前的灵敏度是偏高、偏低还是合适。".to_string(),
+            action_en: "Complete at least 3 valid 3D runs for silent automatic sensitivity evaluation.".to_string(),
+            evidence_zh: Vec::new(),
+            evidence_en: Vec::new(),
+        };
+    }
 
     let mut over_v: Vec<f64> = click_slice.iter().map(|r| r.overshoot_pct).collect();
     let mut under_v: Vec<f64> = click_slice.iter().map(|r| r.undershoot_pct).collect();
@@ -4115,6 +4126,47 @@ mod tests {
             mid_run_changed: false,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn fast_clicking_keeps_click_evidence_and_legacy_beams_stay_excluded() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("sens-history-").unwrap();
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.integrity_check.telemetry_shots_fired = 300;
+        report.session_meta.integrity_check.official_shots_fired = 300;
+        report.session_meta.duration_sec = 60.0;
+        report.shot_events = (0..300)
+            .map(|i| crate::types::ShotEventRecord {
+                t_ms: f64::from(i) * 200.0,
+                primary_flick_ms: 150.0,
+                landing_ratio: 1.1,
+                ..Default::default()
+            })
+            .collect();
+        fs::write(dir.path().join("clicking.json"), serde_json::to_vec(&report).unwrap()).unwrap();
+        let mut entries = Vec::new();
+        crate::gui::data::scan_sessions_recursive_one_level(dir.path(), &mut entries);
+        let entry = entries.first().unwrap();
+        let click_run = extract_sens_run_from_report(entry, &report).unwrap();
+        assert!(!click_run.is_beam_tracking);
+        assert!(click_run.gain_micro_under_3deg.is_some());
+        for ev in &mut report.shot_events {
+            ev.primary_flick_ms = 15.0;
+        }
+        let beam_run = extract_sens_run_from_report(entry, &report).unwrap();
+        assert!(beam_run.is_beam_tracking);
+        assert!(beam_run.gain_micro_under_3deg.is_none());
+    }
+
+    #[test]
+    fn no_eligible_click_or_tracking_sample_cannot_produce_optimal() {
+        let no_gain = mk_cached_run(0.0, 0.0, 0.0, 0.0, true);
+        let d = evaluate_current_sensitivity_from_history(
+            &[&no_gain; 3], 66.4, TargetGameProfile::HybridArena, "", "",
+        );
+        assert_eq!(d.level, SilentSensVerdictLevel::InsufficientData);
+        assert_eq!((d.click_runs, d.tracking_runs), (0, 0));
+        assert!(d.suggested_cm_per_360.is_none());
     }
 
     #[test]

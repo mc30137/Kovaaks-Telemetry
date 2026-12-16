@@ -52,6 +52,47 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(self.pending(), ["B"])
             self.assertIn("2026-12-12/c.json", coach.read_coach_state()["analyzed"])
 
+    def test_legacy_ledger_survives_marking_and_keeps_summary(self):
+        root = Path(coach.STATE_FILE).parent
+        ledger = root / "coach_state.json"
+        old = {
+            "analyzed": [" a\\run.json ", {"file_name": "b.json", "summary": "old"}],
+            "analyzed_files": ["a/run.json", "c.json"],
+            "active_prescription": {"playlist_name": "original"},
+            "exported": ["a/run.json"],
+        }
+        ledger.write_text(json.dumps(old), encoding="utf-8-sig")
+        with patch.object(coach, "BASE_DIR", str(root)), patch.object(coach, "COACH_STATE_FILE", str(ledger)):
+            self.assertEqual(coach.mark_coach_state_analyzed(["b.json", "d.json"], sync_runs=False), (1, 4))
+        saved = json.loads(ledger.read_text(encoding="utf-8"))
+        self.assertEqual(set(saved["analyzed"]), {"a/run.json", "b.json", "c.json", "d.json"})
+        self.assertEqual(saved["analyzed"]["b.json"]["summary"], "old")
+        self.assertEqual(saved["active_prescription"], old["active_prescription"])
+        self.assertEqual(saved["exported"], old["exported"])
+
+    def test_ledger_legacy_string_and_boolean_records(self):
+        root = Path(coach.STATE_FILE).parent
+        ledger = root / "coach_state.json"
+        old = {"analyzed": {"a": "keep", "b": False, "c": True, "d": {"note": "extra"}}}
+        ledger.write_text(json.dumps(old), encoding="utf-8")
+        with patch.object(coach, "BASE_DIR", str(root)), patch.object(coach, "COACH_STATE_FILE", str(ledger)):
+            self.assertEqual(coach.mark_coach_state_analyzed(["a", "d"], sync_runs=False), (0, 3))
+        saved = json.loads(ledger.read_text(encoding="utf-8"))
+        self.assertEqual(saved["analyzed"]["a"]["summary"], "keep")
+        self.assertEqual(saved["analyzed"]["d"]["note"], "extra")
+        self.assertEqual(set(saved["analyzed"]), {"a", "c", "d"})
+
+    def test_unreadable_ledger_is_not_replaced(self):
+        root = Path(coach.STATE_FILE).parent
+        ledger = root / "coach_state.json"
+        with patch.object(coach, "BASE_DIR", str(root)), patch.object(coach, "COACH_STATE_FILE", str(ledger)):
+            for raw in (b"{", b"[]", b'{"analyzed": [1]}', b'{"analyzed": "broken"}', b"\xff"):
+                with self.subTest(raw=raw):
+                    ledger.write_bytes(raw)
+                    with self.assertRaises(ValueError):
+                        coach.mark_coach_state_analyzed(["d.json"], sync_runs=False)
+                    self.assertEqual(ledger.read_bytes(), raw)
+
     def test_out_of_order(self):
         coach.mark_analyzed_state(["C"], 3000)
         self.assertEqual(self.pending(), ["B"])

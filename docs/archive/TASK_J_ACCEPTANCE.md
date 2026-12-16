@@ -45,7 +45,7 @@
 ## 4. Aimlabs 热力图
 
 旧报告：`tracking_density_grid` 单格 `(row=14, col=9) = 10237`，`in_bounds_samples=25889`（39.5%）。
-修复后输出：`C:\Users\30603\AppData\Local\Temp\air_pure_heatmap_taskj.png`。
+修复后输出：`%USERPROFILE%\AppData\Local\Temp\air_pure_heatmap_taskj.png`。
 
 目视结论：热点仍在左下象限，但其余靶内区域与靶外蓝色脱靶光晕均保持可见；已不再出现“整球白 + 几乎不可见小点”。
 

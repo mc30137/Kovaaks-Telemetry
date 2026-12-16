@@ -93,7 +93,7 @@ pub enum UpdateStatus {
         remote_tag: String,
         asset_name: String,
     },
-    /// 更新包已校验并启动后台替换脚本，准备关闭当前窗口以完成重启
+    /// 更新包已校验；GUI 能安全退出时才启动后台替换脚本
     ReadyToRestart { remote_tag: String },
     /// 检查或下载失败（附带可读提示与浏览器兜底链接）
     Error(String),
@@ -103,8 +103,46 @@ pub enum UpdateStatus {
 #[derive(Debug, Default)]
 struct UpdaterSharedState {
     status: UpdateStatus,
-    should_close_for_restart: bool,
-    updated_settings: Option<AppSettings>,
+    pending: Option<PendingSwap>,
+}
+
+struct PendingSwap {
+    staging: crate::temp_util::StagingTempDir,
+    script: String,
+    tag: String,
+    sha256: String,
+    size: u64,
+}
+
+impl std::fmt::Debug for PendingSwap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingSwap").field("tag", &self.tag).finish_non_exhaustive()
+    }
+}
+
+impl PendingSwap {
+    fn schedule(
+        self,
+        data_root: &Path,
+        settings: &mut AppSettings,
+        launch: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        // Only update installation metadata, never a snapshot taken before the download.
+        let mut candidate = settings.clone();
+        candidate.installed_release_tag = self.tag;
+        candidate.installed_exe_sha256 = self.sha256;
+        candidate.installed_exe_size = self.size;
+        save_app_settings(data_root, &candidate)?;
+        if let Err(err) = launch(&self.script) {
+            save_app_settings(data_root, settings)
+                .map_err(|restore| format!("{err}; {restore}"))?;
+            return Err(err);
+        }
+        *settings = candidate;
+        // The child takes ownership only after a successful spawn.
+        let _ = self.staging.keep();
+        Ok(())
+    }
 }
 
 /// 异步更新控制器，挂载在 `KovaaksCoachApp` 上驱动 UI 与后台线程交互
@@ -130,23 +168,20 @@ impl AppUpdater {
         )
     }
 
-    /// 消费「已完成下载校验并拉起替换脚本，需要立即关闭当前窗口」信号
-    pub fn take_restart_request(&self) -> bool {
-        if let Ok(mut g) = self.shared.lock() {
-            if g.should_close_for_restart {
-                g.should_close_for_restart = false;
-                return true;
+    /// Called only from the interactive GUI, after tray and in-game early returns.
+    /// This keeps the replacement process's deadline out of the download wait.
+    pub fn schedule_pending_restart(&self, data_root: &Path, settings: &mut AppSettings) -> bool {
+        let pending = self.shared.lock().ok().and_then(|mut g| g.pending.take());
+        let Some(pending) = pending else { return false };
+        match pending.schedule(data_root, settings, launch_swap) {
+            Ok(()) => true,
+            Err(err) => {
+                if let Ok(mut g) = self.shared.lock() {
+                    g.status = UpdateStatus::Error(err);
+                }
+                false
             }
         }
-        false
-    }
-
-    /// 消费已更新的 `AppSettings`（含新记录的 `installed_release_tag` 与 `installed_exe_size`）
-    pub fn take_updated_settings(&self) -> Option<AppSettings> {
-        self.shared
-            .lock()
-            .ok()
-            .and_then(|mut g| g.updated_settings.take())
     }
 
     /// 异步检查 GitHub 最新 Release
@@ -179,8 +214,6 @@ impl AppUpdater {
     pub fn start_one_click_update(
         &self,
         ctx: egui::Context,
-        data_root: PathBuf,
-        settings: &AppSettings,
         download: UpdateDownload,
         lang: UiLang,
     ) {
@@ -200,24 +233,20 @@ impl AppUpdater {
             };
         }
         let shared = self.shared.clone();
-        let mut settings_clone = settings.clone();
 
         thread::Builder::new()
             .name("github-one-click-updater".to_string())
             .spawn(move || {
-                match perform_download_and_schedule_swap(
-                    &data_root,
-                    &mut settings_clone,
+                match prepare_download(
                     &remote_tag,
                     &asset_name,
                     &download_url,
                     is_zip,
                     lang,
                 ) {
-                    Ok(()) => {
+                    Ok(swap) => {
                         if let Ok(mut g) = shared.lock() {
-                            g.updated_settings = Some(settings_clone);
-                            g.should_close_for_restart = true;
+                            g.pending = Some(swap);
                             g.status = UpdateStatus::ReadyToRestart { remote_tag };
                         }
                     }
@@ -695,24 +724,34 @@ pub fn encode_powershell_utf16le_base64(script: &str) -> String {
 }
 
 /// 生成安全原子替换并自动重启的隐藏 PowerShell 脚本（支持回滚保护与可选 `dump-inspector.exe` 同步替换）
-pub fn build_updater_powershell_script(
+fn build_updater_powershell_script(
     pid_to_wait: u32,
     staged_exe: &Path,
     target_exe: &Path,
     staged_dump_exe: Option<&Path>,
     target_dump_exe: Option<&Path>,
     staging_root: &Path,
+    expected_sha256: &str,
 ) -> String {
     let target_dir = target_exe
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_string_lossy()
         .into_owned();
-    let backup_exe = format!("{}.bak", target_exe.display());
-
     let dump_block = match (staged_dump_exe, target_dump_exe) {
         (Some(sd), Some(td)) => format!(
-            "\nif (Test-Path -LiteralPath '{td}') {{ Copy-Item -LiteralPath '{sd}' -Destination '{td}' -Force -ErrorAction SilentlyContinue }}",
+            r#"
+# Keep the optional inspector if it is in use or cannot be updated.
+if ([IO.File]::Exists('{td}')) {{
+    $helper = '{td}.' + [guid]::NewGuid().ToString('N') + '.new'
+    try {{
+        [IO.File]::Copy('{sd}', $helper, $false)
+        $priorHelper = $helper + '.previous'
+        [IO.File]::Replace($helper, '{td}', $priorHelper)
+        Remove-Item -LiteralPath $priorHelper -Force -ErrorAction SilentlyContinue
+    }} catch {{ Write-Warning 'Inspector update skipped.' }}
+    finally {{ Remove-Item -LiteralPath $helper -Force -ErrorAction SilentlyContinue }}
+}}"#,
             sd = ps_single_quote(&sd.to_string_lossy()),
             td = ps_single_quote(&td.to_string_lossy()),
         ),
@@ -722,48 +761,55 @@ pub fn build_updater_powershell_script(
     format!(
         r#"$ErrorActionPreference = 'Stop'
 $pidToWait = {pid}
-for ($i = 0; $i -lt 60; $i++) {{
-    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}
-    Start-Sleep -Milliseconds 250
-}}
-Start-Sleep -Milliseconds 350
-
 $staged = '{staged}'
 $target = '{target}'
-$backup = '{backup}'
 $workDir = '{work_dir}'
 $tmpRoot = '{tmp_root}'
-
-if (Test-Path -LiteralPath $target) {{
-    Copy-Item -LiteralPath $target -Destination $backup -Force -ErrorAction SilentlyContinue
-}}
-
-$copied = $false
-for ($try = 0; $try -lt 8; $try++) {{
-    try {{
-        Copy-Item -LiteralPath $staged -Destination $target -Force
-        $copied = $true
-        break
-    }} catch {{
-        Start-Sleep -Milliseconds 300
+$expected = '{expected}'
+$base = $target + '.' + [guid]::NewGuid().ToString('N')
+$candidate = $base + '.new'
+$backup = $base + '.bak'
+$oldHash = $null
+function Digest([string]$file) {{ (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash }}
+try {{
+    $oldProcess = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
+    if ($oldProcess -and -not $oldProcess.WaitForExit(60000)) {{ exit 1 }}
+    $oldHash = Digest $target
+    # Copy to the installation volume before replacing. Never copy over a live EXE.
+    [IO.File]::Copy($staged, $candidate, $false)
+    if ((Digest $candidate) -ne $expected) {{ throw 'Candidate verification failed.' }}
+    [IO.File]::Replace($candidate, $target, $backup)
+    if ((Digest $backup) -ne $oldHash -or (Digest $target) -ne $expected) {{
+        throw 'Replacement verification failed.'
     }}
-}}
-
-if (-not $copied) {{
-    if (Test-Path -LiteralPath $backup) {{
-        Copy-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
+    $child = Start-Process -FilePath $target -WorkingDirectory $workDir -PassThru
+    if ($child.WaitForExit(3000) -and $child.ExitCode -ne 0) {{ throw 'Restart failed.' }}
+}} catch {{
+    # Only restore a verified backup generated by THIS transaction.
+    if ($oldHash -and [IO.File]::Exists($backup) -and (Digest $backup) -eq $oldHash) {{
+        if ([IO.File]::Exists($target)) {{
+            $failed = $base + '.failed'
+            [IO.File]::Replace($backup, $target, $failed)
+            Remove-Item -LiteralPath $failed -Force -ErrorAction SilentlyContinue
+        }} else {{
+            [IO.File]::Move($backup, $target)
+        }}
+    }}
+    if ($oldHash -and [IO.File]::Exists($target) -and (Digest $target) -eq $oldHash) {{
+        Start-Process -FilePath $target -WorkingDirectory $workDir
     }}
     exit 1
+}} finally {{
+    Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
 }}
-
-Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue{dump_block}
-Start-Process -FilePath $target -WorkingDirectory $workDir
+# Retain the validated previous binary for manual recovery after a later failure.
+{dump_block}
 Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 "#,
         pid = pid_to_wait,
         staged = ps_single_quote(&staged_exe.to_string_lossy()),
         target = ps_single_quote(&target_exe.to_string_lossy()),
-        backup = ps_single_quote(&backup_exe),
+        expected = ps_single_quote(expected_sha256),
         work_dir = ps_single_quote(&target_dir),
         tmp_root = ps_single_quote(&staging_root.to_string_lossy()),
         dump_block = dump_block,
@@ -806,15 +852,13 @@ fn verify_asset(reader: &mut impl std::io::Read, expected: &str) -> Result<(), S
     Ok(())
 }
 
-fn perform_download_and_schedule_swap(
-    data_root: &Path,
-    settings: &mut AppSettings,
+fn prepare_download(
     remote_tag: &str,
     asset_name: &str,
     download_url: &str,
     is_zip: bool,
     lang: UiLang,
-) -> Result<(), String> {
+) -> Result<PendingSwap, String> {
     let target_exe = std::env::current_exe()
         .map_err(|e| format!("无法定位当前程序路径: {}", e))?;
     let target_dir = target_exe
@@ -971,14 +1015,8 @@ fn perform_download_and_schedule_swap(
 
     let new_exe_len = validate_pe_exe(&staged_exe)?;
 
-    // 4. 在退出替换前记录目标 Release Tag、新 exe SHA-256 与字节数，防止重启后重复提示同一版本
-    settings.installed_exe_sha256 =
-        file_digest(&mut fs::File::open(&staged_exe).map_err(|e| e.to_string())?)?;
-    settings.installed_release_tag = remote_tag.to_string();
-    settings.installed_exe_size = new_exe_len;
-    save_app_settings(data_root, settings)?;
-
-    // 5. 生成隐藏 PowerShell 原子替换脚本并拉起
+    // 4. Retain the verified candidate until the GUI can request a clean shutdown.
+    let sha256 = file_digest(&mut fs::File::open(&staged_exe).map_err(|e| e.to_string())?)?;
     let target_dump_exe = staged_dump_exe
         .as_ref()
         .map(|_| target_dir.join("dump-inspector.exe"));
@@ -989,40 +1027,93 @@ fn perform_download_and_schedule_swap(
         staged_dump_exe.as_deref(),
         target_dump_exe.as_deref(),
         tag_dir,
+        &sha256,
     );
-    let encoded = encode_powershell_utf16le_base64(&script);
+    Ok(PendingSwap {
+        staging,
+        script,
+        tag: remote_tag.to_string(),
+        sha256,
+        size: new_exe_len,
+    })
+}
 
-    #[cfg(windows)]
-    {
-        Command::new("powershell.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-EncodedCommand",
-                &encoded,
-            ])
-            .spawn()
-            .map_err(|e| format!("启动后台更新替换脚本失败: {}", e))?;
-        // 替换脚本会在主进程退出后负责清理该临时目录
-        let _ = staging.keep();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = encoded;
-        return Err("仅在 Windows 平台支持一键自动更新覆盖。".to_string());
-    }
-
+#[cfg(windows)]
+fn launch_swap(script: &str) -> Result<(), String> {
+    let encoded = encode_powershell_utf16le_base64(script);
+    Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .spawn()
+        .map_err(|e| format!("启动后台更新替换脚本失败: {}", e))?;
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn launch_swap(_script: &str) -> Result<(), String> {
+    Err("仅在 Windows 平台支持一键自动更新覆盖。".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_pending() -> PendingSwap {
+        PendingSwap {
+            staging: crate::temp_util::StagingTempDir::with_prefix("kw-update-test-").unwrap(),
+            script: "test".into(),
+            tag: "v9.9.9".into(),
+            sha256: "a".repeat(64),
+            size: 42,
+        }
+    }
+
+    #[test]
+    fn failed_launch_restores_latest_settings_and_discards_staging() {
+        let root = crate::temp_util::StagingTempDir::with_prefix("kw-update-test-root-").unwrap();
+        let pending = fake_pending();
+        let stage_path = pending.staging.path().to_owned();
+        let mut settings = AppSettings {
+            data_save_dir: "changed-during-download".into(),
+            installed_release_tag: "v1.0.0".into(),
+            ..Default::default()
+        };
+        let result = pending.schedule(root.path(), &mut settings, |_| Err("launch failure".into()));
+        assert!(result.is_err());
+        assert!(!stage_path.exists());
+        let saved = crate::gui::settings::load_app_settings(root.path());
+        assert_eq!(settings.installed_release_tag, "v1.0.0");
+        assert_eq!(saved.installed_release_tag, "v1.0.0");
+        assert_eq!(saved.data_save_dir, "changed-during-download");
+    }
+
+    #[test]
+    fn scheduled_restart_preserves_edits_made_while_downloading() {
+        let root = crate::temp_util::StagingTempDir::with_prefix("kw-update-test-root-").unwrap();
+        let pending = fake_pending();
+        let stage_path = pending.staging.path().to_owned();
+        let mut settings = AppSettings {
+            data_save_dir: "my-new-location".into(),
+            ..Default::default()
+        };
+        pending.schedule(root.path(), &mut settings, |_| Ok(())).unwrap();
+        assert!(stage_path.exists());
+        fs::remove_dir(stage_path).unwrap();
+        let saved = crate::gui::settings::load_app_settings(root.path());
+        assert_eq!(saved.data_save_dir, "my-new-location");
+        assert_eq!(saved.installed_release_tag, "v9.9.9");
+        assert_eq!(saved.installed_exe_size, 42);
+        assert_eq!(settings.installed_exe_sha256, "a".repeat(64));
+    }
 
     #[test]
     fn test_parse_semver_and_location_headers() {
@@ -1181,9 +1272,16 @@ mod tests {
             None,
             None,
             Path::new(r"C:\Temp\KovaaksTelemetryUpdate"),
+            &"a".repeat(64),
         );
         assert!(script.contains("Get-Process -Id $pidToWait"));
         assert!(script.contains(".bak"));
+        assert!(script.contains("[IO.File]::Replace($candidate, $target, $backup)"));
+        assert!(script.contains("(Digest $candidate) -ne $expected"));
+        assert!(script.contains("(Digest $backup) -eq $oldHash"));
+        assert!(script.contains("[IO.File]::Replace($backup, $target, $failed)"));
+        assert!(!script.contains("Copy-Item -LiteralPath $staged -Destination $target"));
+        assert!(!script.contains("Remove-Item -LiteralPath $backup"));
         assert!(script.contains("Start-Process"));
         assert!(script.contains("KovaaK''s Telemetry"));
         let b64 = encode_powershell_utf16le_base64(&script);
