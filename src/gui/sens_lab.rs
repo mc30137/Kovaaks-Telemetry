@@ -19,7 +19,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use eframe::egui::{self, *};
 use serde::{Deserialize, Serialize};
 
-use crate::collector::sensitivity::{from_cm_per_360, SensScale};
+use crate::collector::sensitivity::{
+    format_sens_for_scale, from_cm_per_360_with_fov, max_cm_per_360_for_scale,
+    to_cm_per_360_with_fov, SensScale,
+};
 use crate::gui::data::{
     is_backfill_coordinate_system, is_synthetic_scenario_hash, SessionSummaryEntry,
 };
@@ -196,6 +199,17 @@ pub fn generate_guided_ladder(
     scale: SensScale,
     dpi: f64,
 ) -> Vec<GuidedSensStep> {
+    let fov = scale.default_fov().unwrap_or(103.0);
+    generate_guided_ladder_with_fov(base_cm, scale, dpi, fov)
+}
+
+/// 带 FOV 参数的 5 档交错对数梯度生成
+pub fn generate_guided_ladder_with_fov(
+    base_cm: f64,
+    scale: SensScale,
+    dpi: f64,
+    fov: f64,
+) -> Vec<GuidedSensStep> {
     let base = base_cm.clamp(8.0, 120.0);
     // 速度倍率 = 1 + pct_delta；物理 cm/360° 与速度成反比
     let specs: [(&str, &str, f64); 5] = [
@@ -211,7 +225,7 @@ pub fn generate_guided_ladder(
         .enumerate()
         .map(|(idx, &(lz, le, pct))| {
             let cm = ((base / (1.0 + pct)) * 100.0).round() / 100.0;
-            let game_sens = from_cm_per_360(scale, cm, dpi);
+            let game_sens = from_cm_per_360_with_fov(scale, cm, dpi, fov);
             GuidedSensStep {
                 step_index: idx + 1,
                 label_zh: lz,
@@ -1423,7 +1437,11 @@ pub struct SensLabState {
     pub profile: TargetGameProfile,
     pub scale: SensScale,
     pub dpi_text: String,
+    pub base_cm: f64,
     pub base_cm_text: String,
+    pub in_game_sens_text: String,
+    pub fov_text: String,
+    pub conversion_warning: Option<String>,
     pub scenario_filter: String,
     /// 是否已经从全局设置/自动检测初始化过默认基准值
     initialized_from_settings: bool,
@@ -1435,13 +1453,22 @@ pub struct SensLabState {
 
 impl Default for SensLabState {
     fn default() -> Self {
+        let default_scale = SensScale::Valorant;
+        let default_cm = 35.0;
+        let init_sens = from_cm_per_360_with_fov(default_scale, default_cm, 800.0, 103.0)
+            .map(|s| format_sens_for_scale(default_scale, s))
+            .unwrap_or_default();
         Self {
             show_raw_table: false,
             show_detailed_charts: true,
             profile: TargetGameProfile::HybridArena,
-            scale: SensScale::Valorant,
+            scale: default_scale,
             dpi_text: "800".to_string(),
-            base_cm_text: "35.0".to_string(),
+            base_cm: default_cm,
+            base_cm_text: "35.00".to_string(),
+            in_game_sens_text: init_sens,
+            fov_text: "103".to_string(),
+            conversion_warning: None,
             scenario_filter: String::new(),
             initialized_from_settings: false,
             run_cache: HashMap::new(),
@@ -1451,37 +1478,239 @@ impl Default for SensLabState {
 }
 
 impl SensLabState {
-    /// 当设置页触发「自动读取 KovaaK's 灵敏度」时，同步刷新灵敏度实验室的比例、DPI 与基准值
-    pub(crate) fn apply_live_sensitivity(&mut self, s: &SensitivityMeta) {
+    fn effective_dpi(&self, fallback: u32) -> u32 {
+        self.dpi_text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&d| (100..=32000).contains(&d))
+            .unwrap_or_else(|| fallback.clamp(100, 32000))
+    }
+
+    fn effective_fov(&self) -> f64 {
+        self.fov_text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|&f| f.is_finite() && (60.0..=140.0).contains(&f))
+            .unwrap_or_else(|| self.scale.default_fov().unwrap_or(103.0))
+    }
+
+    /// 保持物理 `base_cm` 不变，重算 `in_game_sens_text` 并更新超限警告。
+    fn sync_in_game_sens_from_base_cm(&mut self, dpi: u32) -> Option<f32> {
+        let fov = self.effective_fov();
+        if let Some(gs) = from_cm_per_360_with_fov(self.scale, self.base_cm, dpi as f64, fov) {
+            self.in_game_sens_text = format_sens_for_scale(self.scale, gs);
+            self.conversion_warning = None;
+            Some(gs as f32)
+        } else {
+            self.in_game_sens_text.clear();
+            let max_cm = max_cm_per_360_for_scale(self.scale, dpi as f64, fov);
+            self.conversion_warning = Some(match max_cm {
+                Some(m) => format!(
+                    "{} 在 {} DPI 下最慢仅支持 {:.2} cm/360°（当前基准 {:.2} cm 已超出范围，物理基准保持不变）",
+                    self.scale.display_name(),
+                    dpi,
+                    m,
+                    self.base_cm
+                ),
+                None => format!(
+                    "{} 无法换算当前 {:.2} cm/360°（物理基准保持不变）",
+                    self.scale.display_name(),
+                    self.base_cm
+                ),
+            });
+            None
+        }
+    }
+
+    fn build_sync(&self, dpi: u32, horizontal_sens: Option<f32>) -> SensProfileSync {
+        SensProfileSync {
+            dpi,
+            scale: self.scale,
+            horizontal_sens,
+            base_cm: self.base_cm,
+            fov_deg: self.effective_fov() as f32,
+        }
+    }
+
+    /// 切换游戏比例：严格保持物理 `base_cm` 不变，自动换算目标游戏内灵敏度。
+    pub(crate) fn on_scale_changed(
+        &mut self,
+        new_scale: SensScale,
+        fallback_dpi: u32,
+    ) -> Option<SensProfileSync> {
+        if new_scale == SensScale::Unknown {
+            return None;
+        }
+        let prev_requires_fov = self.scale.requires_fov();
+        self.scale = new_scale;
+        if self.scale.requires_fov()
+            && (!prev_requires_fov
+                || self
+                    .fov_text
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite() && (60.0..=140.0).contains(f))
+                    .is_none())
+        {
+            if let Some(df) = self.scale.default_fov() {
+                self.fov_text = format!("{:.0}", df);
+            }
+        }
+        let dpi = self.effective_dpi(fallback_dpi);
+        let sens = self.sync_in_game_sens_from_base_cm(dpi);
+        Some(self.build_sync(dpi, sens))
+    }
+
+    /// 修改 DPI：严格保持物理 `base_cm` 不变，自动缩放游戏内灵敏度。
+    pub(crate) fn on_dpi_text_changed(&mut self) -> Option<SensProfileSync> {
+        let new_dpi = self
+            .dpi_text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&d| (100..=32000).contains(&d))?;
+        let sens = self.sync_in_game_sens_from_base_cm(new_dpi);
+        Some(self.build_sync(new_dpi, sens))
+    }
+
+    /// 修改游戏内灵敏度：正算更新 `base_cm` 与 `base_cm_text`。
+    pub(crate) fn on_in_game_sens_text_changed(
+        &mut self,
+        fallback_dpi: u32,
+    ) -> Option<SensProfileSync> {
+        let val = self.in_game_sens_text.trim().parse::<f64>().ok()?;
+        let dpi = self.effective_dpi(fallback_dpi);
+        let fov = self.effective_fov();
+        let cm = to_cm_per_360_with_fov(self.scale, val, dpi as f64, fov)?;
+        if !(1.0..=300.0).contains(&cm) {
+            return None;
+        }
+        self.base_cm = cm;
+        self.base_cm_text = format!("{:.2}", cm);
+        self.conversion_warning = None;
+        Some(self.build_sync(dpi, Some(val as f32)))
+    }
+
+    /// 修改基准 `cm/360°`：更新 `base_cm` 并反算 `in_game_sens_text`。
+    pub(crate) fn on_base_cm_text_changed(
+        &mut self,
+        fallback_dpi: u32,
+    ) -> Option<SensProfileSync> {
+        let cm = self
+            .base_cm_text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|&c| c.is_finite() && (1.0..=300.0).contains(&c))?;
+        self.base_cm = cm;
+        let dpi = self.effective_dpi(fallback_dpi);
+        let sens = self.sync_in_game_sens_from_base_cm(dpi);
+        Some(self.build_sync(dpi, sens))
+    }
+
+    /// 修改 FOV（仅 FOV 联动游戏）：保持物理 `base_cm` 不变，重算游戏内灵敏度。
+    pub(crate) fn on_fov_text_changed(
+        &mut self,
+        fallback_dpi: u32,
+    ) -> Option<SensProfileSync> {
+        let _fov = self
+            .fov_text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|&f| f.is_finite() && (60.0..=140.0).contains(&f))?;
+        let dpi = self.effective_dpi(fallback_dpi);
+        let sens = self.sync_in_game_sens_from_base_cm(dpi);
+        Some(self.build_sync(dpi, sens))
+    }
+
+    /// 点击「填入当前」按钮：把实机/设置中的 `SensitivityMeta` 同步到换算状态。
+    pub(crate) fn apply_current_live_meta(&mut self, s: &SensitivityMeta) -> Option<SensProfileSync> {
+        let fov = self.effective_fov() as f32;
+        self.apply_live_sensitivity(s, fov, None);
+        let dpi = self.effective_dpi(s.dpi);
+        let sens = self
+            .in_game_sens_text
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        Some(self.build_sync(dpi, sens))
+    }
+
+    /// 当设置页或全局探测刷新灵敏度时，同步刷新灵敏度实验室的比例、DPI、FOV、基准值与游戏内灵敏度。
+    pub(crate) fn apply_live_sensitivity(
+        &mut self,
+        s: &SensitivityMeta,
+        fov_deg: f32,
+        exact_cm: Option<f64>,
+    ) {
         self.initialized_from_settings = true;
-        if s.dpi >= 100 && s.dpi <= 32000 {
+        if (100..=32000).contains(&s.dpi) {
             self.dpi_text = s.dpi.to_string();
         }
         let sc = SensScale::from_config_str(&s.sens_scale);
         if sc != SensScale::Unknown {
             self.scale = sc;
         }
-        if s.cm_per_360.is_finite() && s.cm_per_360 > 5.0 && s.cm_per_360 < 200.0 {
-            self.base_cm_text = format!("{:.2}", s.cm_per_360);
+        if fov_deg.is_finite() && (60.0..=140.0).contains(&fov_deg) {
+            self.fov_text = format!("{:.0}", fov_deg);
+        } else if let Some(df) = self.scale.default_fov() {
+            self.fov_text = format!("{:.0}", df);
+        }
+        let target_cm = exact_cm
+            .filter(|&c| c.is_finite() && (1.0..=300.0).contains(&c))
+            .or_else(|| {
+                let c = s.cm_per_360 as f64;
+                (c.is_finite() && (1.0..=300.0).contains(&c)).then_some(c)
+            });
+        if let Some(cm) = target_cm {
+            self.base_cm = cm;
+            self.base_cm_text = format!("{:.2}", cm);
+        }
+        let eff_dpi = self.effective_dpi(s.dpi);
+        if s.horizontal_sens.is_finite()
+            && (s.horizontal_sens > 0.0 || (self.scale.allows_zero_sens() && s.horizontal_sens == 0.0))
+        {
+            self.in_game_sens_text = format_sens_for_scale(self.scale, s.horizontal_sens as f64);
+            self.conversion_warning = None;
+        } else {
+            let _ = self.sync_in_game_sens_from_base_cm(eff_dpi);
         }
     }
 
-    /// 首次进入页面时自动同步全局设置/检测到的 DPI、比例与基准 `cm/360°`
-    fn ensure_initialized(&mut self, current_sens: Option<&SensitivityMeta>, default_dpi: u32, default_scale: &str) {
+    /// 首次进入页面时自动同步全局设置/检测到的 DPI、比例、FOV 与基准 `cm/360°`
+    fn ensure_initialized(
+        &mut self,
+        current_sens: Option<&SensitivityMeta>,
+        default_dpi: u32,
+        default_scale: &str,
+        default_fov: f32,
+    ) {
         if self.initialized_from_settings {
             return;
         }
         self.initialized_from_settings = true;
         if let Some(s) = current_sens {
-            self.apply_live_sensitivity(s);
+            self.apply_live_sensitivity(s, default_fov, None);
         } else {
-            if default_dpi >= 100 && default_dpi <= 32000 {
+            if (100..=32000).contains(&default_dpi) {
                 self.dpi_text = default_dpi.to_string();
             }
             let sc = SensScale::from_config_str(default_scale);
             if sc != SensScale::Unknown {
                 self.scale = sc;
             }
+            if default_fov.is_finite() && (60.0..=140.0).contains(&default_fov) {
+                self.fov_text = format!("{:.0}", default_fov);
+            } else if let Some(df) = self.scale.default_fov() {
+                self.fov_text = format!("{:.0}", df);
+            }
+            let eff_dpi = self.effective_dpi(default_dpi);
+            let _ = self.sync_in_game_sens_from_base_cm(eff_dpi);
         }
     }
 
@@ -1508,10 +1737,20 @@ impl SensLabState {
     }
 }
 
-/// 灵敏度教练页面向主应用回传的用户改动（用于即时自动保存 DPI）
-#[derive(Debug, Default, Clone, Copy)]
+/// 灵敏度教练页面向主应用回传的完整灵敏度同步包（保持设置页与教练页单一真源同步）
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SensProfileSync {
+    pub dpi: u32,
+    pub scale: SensScale,
+    pub horizontal_sens: Option<f32>,
+    pub base_cm: f64,
+    pub fov_deg: f32,
+}
+
+/// 灵敏度教练页面向主应用回传的用户改动
+#[derive(Debug, Default, Clone)]
 pub(crate) struct SensLabUiActions {
-    pub updated_dpi: Option<u32>,
+    pub synced_profile: Option<SensProfileSync>,
 }
 
 /// 渲染「灵敏度教练」主页面（左侧导航栏独立一级入口）
@@ -1524,6 +1763,7 @@ pub(crate) fn render_sens_lab_page(
     current_sens: Option<&SensitivityMeta>,
     default_dpi: u32,
     default_scale: &str,
+    default_fov: f32,
     grip_key: &str,
     mouse_summary: &str,
     mousepad_summary: &str,
@@ -1532,28 +1772,23 @@ pub(crate) fn render_sens_lab_page(
     state: &mut SensLabState,
 ) -> SensLabUiActions {
     let mut actions = SensLabUiActions::default();
-    state.ensure_initialized(current_sens, default_dpi, default_scale);
+    state.ensure_initialized(current_sens, default_dpi, default_scale, default_fov);
     state.refresh_cache(sessions);
 
-    let dpi_val: u32 = state
-        .dpi_text
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|&d| (100..=32000).contains(&d))
-        .unwrap_or(default_dpi.clamp(100, 32000));
-    let base_cm: f64 = state
-        .base_cm_text
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|&c| c.is_finite() && c >= 5.0 && c <= 200.0)
-        .unwrap_or_else(|| {
-            current_sens
-                .map(|s| s.cm_per_360 as f64)
-                .filter(|&c| c >= 5.0 && c <= 200.0)
-                .unwrap_or(35.0)
-        });
+    #[derive(Clone, Copy)]
+    enum PendingCalcEdit {
+        Scale(SensScale, SensScale),
+        InGameSens,
+        Fov,
+        Dpi,
+        BaseCm,
+        UseLive,
+    }
+    let mut pending_edit: Option<PendingCalcEdit> = None;
+
+    let dpi_val: u32 = state.effective_dpi(default_dpi);
+    let fov_val: f64 = state.effective_fov();
+    let base_cm: f64 = state.base_cm.clamp(1.0, 300.0);
 
     // 收集全部有效 3D 历史对局并按场景过滤；其中带 cm/360° 的对局额外参与多梯度分桶
     let mut all_valid_runs: Vec<&CachedSensRun> = Vec::new();
@@ -1580,7 +1815,7 @@ pub(crate) fn render_sens_lab_page(
     // 只读视图模型：渲染层只消费该模型，二期替换算法提供方时无需改动 Hero 卡排版
     let hero_vm = build_sens_hero_viewmodel(&verdict);
     let weakest_octant = summarize_weakest_octant(&all_valid_runs);
-    let ladder = generate_guided_ladder(base_cm, state.scale, dpi_val as f64);
+    let ladder = generate_guided_ladder_with_fov(base_cm, state.scale, dpi_val as f64, fov_val);
 
     egui::CentralPanel::default()
         .frame(
@@ -1647,14 +1882,22 @@ pub(crate) fn render_sens_lab_page(
                                 } else {
                                     state.scenario_filter.clone()
                                 },
-                                current_in_game_sens: current_sens
-                                    .map(|s| s.horizontal_sens as f64)
-                                    .filter(|v| *v > 0.0)
+                                current_in_game_sens: state
+                                    .in_game_sens_text
+                                    .trim()
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|v| v.is_finite() && *v >= 0.0)
+                                    .or_else(|| {
+                                        from_cm_per_360_with_fov(
+                                            state.scale,
+                                            base_cm,
+                                            dpi_val as f64,
+                                            fov_val,
+                                        )
+                                    })
                                     .unwrap_or(0.0),
-                                current_cm_per_360: current_sens
-                                    .map(|s| s.cm_per_360 as f64)
-                                    .filter(|c| *c > 1.0)
-                                    .unwrap_or(base_cm),
+                                current_cm_per_360: base_cm,
                                 weakest_octant_summary: weakest_octant.clone(),
                             };
 
@@ -1802,9 +2045,11 @@ pub(crate) fn render_sens_lab_page(
                                         .size(11.5)
                                         .color(palette::TEXT_SECONDARY),
                                 );
+                                let prev_scale = state.scale;
                                 egui::ComboBox::from_id_source("sens_lab_scale_combo")
                                     .selected_text(state.scale.display_name())
-                                    .width(195.0)
+                                    .width(205.0)
+                                    .height(320.0)
                                     .show_ui(ui, |ui| {
                                         for sc in SensScale::ALL_SELECTABLE {
                                             ui.selectable_value(
@@ -1814,6 +2059,44 @@ pub(crate) fn render_sens_lab_page(
                                             );
                                         }
                                     });
+                                if state.scale != prev_scale {
+                                    pending_edit = Some(PendingCalcEdit::Scale(prev_scale, state.scale));
+                                }
+
+                                ui.label(
+                                    RichText::new(tr(lang, "游戏内灵敏度:", "In-Game Sens:"))
+                                        .size(11.5)
+                                        .color(palette::TEXT_SECONDARY),
+                                );
+                                let sens_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut state.in_game_sens_text)
+                                        .hint_text("0.35")
+                                        .desired_width(72.0),
+                                );
+                                if sens_resp.changed() {
+                                    pending_edit = Some(PendingCalcEdit::InGameSens);
+                                }
+
+                                if state.scale.requires_fov() {
+                                    ui.label(
+                                        RichText::new("FOV:")
+                                            .size(11.5)
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                    let fov_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut state.fov_text)
+                                            .hint_text("103")
+                                            .desired_width(46.0),
+                                    );
+                                    ui.label(
+                                        RichText::new("°")
+                                            .size(11.5)
+                                            .color(palette::TEXT_MUTED),
+                                    );
+                                    if fov_resp.changed() {
+                                        pending_edit = Some(PendingCalcEdit::Fov);
+                                    }
+                                }
 
                                 ui.label(
                                     RichText::new("DPI:")
@@ -1825,22 +2108,7 @@ pub(crate) fn render_sens_lab_page(
                                         .desired_width(54.0),
                                 );
                                 if dpi_resp.changed() {
-                                    if let Ok(new_dpi) = state.dpi_text.trim().parse::<u32>() {
-                                        if (100..=32000).contains(&new_dpi) && new_dpi != default_dpi {
-                                            actions.updated_dpi = Some(new_dpi);
-                                            if let Some(cur) = current_sens {
-                                                if cur.horizontal_sens > 0.0 {
-                                                    if let Some(new_cm) = crate::collector::sensitivity::compute_cm_per_360(
-                                                        new_dpi,
-                                                        cur.horizontal_sens,
-                                                        &cur.sens_scale,
-                                                    ) {
-                                                        state.base_cm_text = format!("{:.2}", new_cm);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                    pending_edit = Some(PendingCalcEdit::Dpi);
                                 }
 
                                 ui.label(
@@ -1848,12 +2116,15 @@ pub(crate) fn render_sens_lab_page(
                                         .size(11.5)
                                         .color(palette::TEXT_SECONDARY),
                                 );
-                                ui.add(
+                                let cm_resp = ui.add(
                                     egui::TextEdit::singleline(&mut state.base_cm_text)
                                         .desired_width(58.0),
                                 );
+                                if cm_resp.changed() {
+                                    pending_edit = Some(PendingCalcEdit::BaseCm);
+                                }
                                 if let Some(cur) = current_sens {
-                                    if cur.cm_per_360 > 5.0 {
+                                    if cur.cm_per_360 > 1.0 {
                                         if ui
                                             .small_button(format!(
                                                 "{} ({:.1}cm)",
@@ -1862,7 +2133,7 @@ pub(crate) fn render_sens_lab_page(
                                             ))
                                             .clicked()
                                         {
-                                            state.base_cm_text = format!("{:.2}", cur.cm_per_360);
+                                            pending_edit = Some(PendingCalcEdit::UseLive);
                                         }
                                     }
                                 }
@@ -1899,6 +2170,15 @@ pub(crate) fn render_sens_lab_page(
                                         }
                                     });
                             });
+
+                            if let Some(ref warn) = state.conversion_warning {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(warn)
+                                        .size(11.0)
+                                        .color(palette::AMBER),
+                                );
+                            }
 
                             ui.add_space(4.0);
                             egui::CollapsingHeader::new(
@@ -1946,6 +2226,7 @@ pub(crate) fn render_sens_lab_page(
                         &silent_diag,
                         state.scale,
                         dpi_val as f64,
+                        fov_val,
                         mouse_summary,
                         mousepad_summary,
                         &mut state.feedback,
@@ -1962,6 +2243,7 @@ pub(crate) fn render_sens_lab_page(
                         &buckets,
                         state.scale,
                         dpi_val as f64,
+                        fov_val,
                         base_cm,
                     );
 
@@ -2070,11 +2352,7 @@ pub(crate) fn render_sens_lab_page(
                                                     .color(palette::accent()),
                                             );
                                             if let Some(gs) = step.target_game_sens {
-                                                let gs_text = if matches!(state.scale, SensScale::CmPer360 | SensScale::InPer360) {
-                                                    format!("{:.2}", gs)
-                                                } else {
-                                                    format!("{:.4}", gs)
-                                                };
+                                                let gs_text = format_sens_for_scale(state.scale, gs);
                                                 ui.add_space(2.0);
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.label(
@@ -2200,10 +2478,24 @@ pub(crate) fn render_sens_lab_page(
 
                     // ── 区块四：6 维客观测量对照矩阵 ─────────────────────────────────────
                     if crate::gui::widgets::raw_table_toggle(ui,&mut state.show_raw_table, lang) {
-                        render_bucket_comparison_table(ui, lang, &buckets, state.scale, dpi_val as f64);
+                        render_bucket_comparison_table(ui, lang, &buckets, state.scale, dpi_val as f64, fov_val);
                     }
                 });
         });
+
+    if let Some(edit) = pending_edit {
+        actions.synced_profile = match edit {
+            PendingCalcEdit::Scale(prev, sc) => {
+                state.scale = prev;
+                state.on_scale_changed(sc, dpi_val)
+            }
+            PendingCalcEdit::InGameSens => state.on_in_game_sens_text_changed(dpi_val),
+            PendingCalcEdit::Fov => state.on_fov_text_changed(dpi_val),
+            PendingCalcEdit::Dpi => state.on_dpi_text_changed(),
+            PendingCalcEdit::BaseCm => state.on_base_cm_text_changed(dpi_val),
+            PendingCalcEdit::UseLive => current_sens.and_then(|c| state.apply_current_live_meta(c)),
+        };
+    }
 
     actions
 }
@@ -2480,6 +2772,7 @@ fn render_silent_diagnosis_card(
     diag: &SilentSensDiagnosis,
     scale: SensScale,
     dpi: f64,
+    fov: f64,
     mouse_summary: &str,
     mousepad_summary: &str,
     feedback: &mut Option<(bool, String, Option<PathBuf>)>,
@@ -2539,14 +2832,8 @@ fn render_silent_diagnosis_card(
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(14.0, 6.0);
-                let cur_sens_str = from_cm_per_360(scale, diag.current_cm_per_360, dpi)
-                    .map(|v| {
-                        if matches!(scale, SensScale::CmPer360 | SensScale::InPer360) {
-                            format!("{:.2}", v)
-                        } else {
-                            format!("{:.4}", v)
-                        }
-                    })
+                let cur_sens_str = from_cm_per_360_with_fov(scale, diag.current_cm_per_360, dpi, fov)
+                    .map(|v| format_sens_for_scale(scale, v))
                     .unwrap_or_else(|| "—".to_string());
                 ui.label(
                     RichText::new(format!(
@@ -2561,12 +2848,8 @@ fn render_silent_diagnosis_card(
                 );
 
                 if let Some(sug_cm) = diag.suggested_cm_per_360 {
-                    if let Some(sug_gs) = from_cm_per_360(scale, sug_cm, dpi) {
-                        let sug_gs_txt = if matches!(scale, SensScale::CmPer360 | SensScale::InPer360) {
-                            format!("{:.2}", sug_gs)
-                        } else {
-                            format!("{:.4}", sug_gs)
-                        };
+                    if let Some(sug_gs) = from_cm_per_360_with_fov(scale, sug_cm, dpi, fov) {
+                        let sug_gs_txt = format_sens_for_scale(scale, sug_gs);
                         ui.label(
                             RichText::new(format!(
                                 "→ {}: {:.2} cm/360° ({} {})",
@@ -2707,13 +2990,9 @@ fn render_hero_stat(
 }
 
 /// 把物理 cm/360° 换算成当前所选游戏比例的灵敏度文案（换算不可用时返回 `None`）。
-fn hero_sens_note(scale: SensScale, dpi: f64, cm: f64) -> Option<String> {
-    from_cm_per_360(scale, cm, dpi).map(|s| {
-        let value = if matches!(scale, SensScale::CmPer360 | SensScale::InPer360) {
-            format!("{:.2}", s)
-        } else {
-            format!("{:.4}", s)
-        };
+fn hero_sens_note(scale: SensScale, dpi: f64, fov: f64, cm: f64) -> Option<String> {
+    from_cm_per_360_with_fov(scale, cm, dpi, fov).map(|s| {
+        let value = format_sens_for_scale(scale, s);
         format!("{} {} · {:.0} DPI", scale.as_key().to_uppercase(), value, dpi)
     })
 }
@@ -2727,6 +3006,7 @@ fn render_verdict_banner(
     buckets: &[SensBucketMetrics],
     scale: SensScale,
     dpi: f64,
+    fov: f64,
     base_cm: f64,
 ) {
     let any_accel = buckets.iter().any(|b| b.any_accel_suspected);
@@ -2794,7 +3074,7 @@ fn render_verdict_banner(
                                 tr(lang, "当前基准", "Current Base"),
                                 format!("{:.2} cm/360°", base_cm),
                                 palette::TEXT_PRIMARY,
-                                hero_sens_note(scale, dpi, base_cm),
+                                hero_sens_note(scale, dpi, fov, base_cm),
                             );
                             match suggested_next_cm {
                                 Some(next_cm) => {
@@ -2803,7 +3083,7 @@ fn render_verdict_banner(
                                         tr(lang, "建议下一档", "Next Probe"),
                                         format!("{:.2} cm/360°", *next_cm),
                                         palette::accent(),
-                                        hero_sens_note(scale, dpi, *next_cm),
+                                        hero_sens_note(scale, dpi, fov, *next_cm),
                                     );
                                     let delta = *next_cm - base_cm;
                                     let pct = if base_cm.abs() > f64::EPSILON {
@@ -2871,7 +3151,7 @@ fn render_verdict_banner(
                 .unwrap_or((*band_min_cm, *band_max_cm));
             let confidence = vm.confidence_pct.unwrap_or(*confidence_pct);
             let is_convex = vm.is_convex_u_curve;
-            let opt_sens = from_cm_per_360(scale, optimal_cm, dpi);
+            let opt_sens = from_cm_per_360_with_fov(scale, optimal_cm, dpi, fov);
             let verdict_resp = egui::Frame::none()
                 .fill(palette::BG_CARD)
                 .stroke(Stroke::new(1.0, palette::BORDER))
@@ -2923,11 +3203,7 @@ fn render_verdict_banner(
                                     .color(palette::TEXT_MUTED),
                                 );
                                 ui.label(
-                                    RichText::new(if scale == SensScale::CmPer360 {
-                                        format!("{:.2}", gs)
-                                    } else {
-                                        format!("{:.4}", gs)
-                                    })
+                                    RichText::new(format_sens_for_scale(scale, gs))
                                     .size(24.0)
                                     .bold()
                                     .color(palette::TEXT_PRIMARY),
@@ -3014,7 +3290,7 @@ fn render_verdict_banner(
                                 } else {
                                     palette::TEXT_PRIMARY
                                 },
-                                hero_sens_note(scale, dpi, base_cm),
+                                hero_sens_note(scale, dpi, fov, base_cm),
                             );
                             render_hero_stat(
                                 &mut cols[1],
@@ -3025,7 +3301,7 @@ fn render_verdict_banner(
                                 },
                                 format!("{:.2} cm/360°", optimal_cm),
                                 palette::accent(),
-                                hero_sens_note(scale, dpi, optimal_cm),
+                                hero_sens_note(scale, dpi, fov, optimal_cm),
                             );
                             render_hero_stat(
                                 &mut cols[2],
@@ -3407,6 +3683,7 @@ fn render_bucket_comparison_table(
     buckets: &[SensBucketMetrics],
     scale: SensScale,
     dpi: f64,
+    fov: f64,
 ) {
     egui::Frame::none()
         .fill(palette::BG_CARD)
@@ -3471,14 +3748,8 @@ fn render_bucket_comparison_table(
                             ui.end_row();
 
                             for b in buckets {
-                                let gs_txt = from_cm_per_360(scale, b.cm_per_360, dpi)
-                                    .map(|v| {
-                                        if matches!(scale, SensScale::CmPer360 | SensScale::InPer360) {
-                                            format!("{:.2}", v)
-                                        } else {
-                                            format!("{:.4}", v)
-                                        }
-                                    })
+                                let gs_txt = from_cm_per_360_with_fov(scale, b.cm_per_360, dpi, fov)
+                                    .map(|v| format_sens_for_scale(scale, v))
                                     .unwrap_or_else(|| "—".to_string());
                                 ui.label(
                                     RichText::new(format!("{:.2} cm", b.cm_per_360))
@@ -4021,5 +4292,59 @@ mod tests {
             }
             _ => panic!("expected LowConfidenceSingleOrPair"),
         }
+    }
+
+    #[test]
+    fn sens_lab_calculator_roundtrips_without_drift_and_keeps_cm_on_dpi_and_fov_changes() {
+        let mut st = SensLabState::default();
+        st.dpi_text = "800".into();
+        st.scale = SensScale::Valorant;
+        st.in_game_sens_text = "0.35".into();
+        let sync1 = st.on_in_game_sens_text_changed(800).unwrap();
+        let expected_cm = to_cm_per_360_with_fov(SensScale::Valorant, 0.35, 800.0, 103.0).unwrap();
+        assert!((st.base_cm - expected_cm).abs() < 1e-6);
+        assert!((sync1.base_cm - expected_cm).abs() < 1e-6);
+
+        // 连续跨 7 款游戏（含仿射 BF6 与 FOV Splitgate）切换再切回 Valorant，base_cm 零漂移
+        for sc in [
+            SensScale::CounterStrike,
+            SensScale::Overwatch,
+            SensScale::Strinova,
+            SensScale::Battlefield6,
+            SensScale::Splitgate,
+            SensScale::TheFinals,
+            SensScale::Valorant,
+        ] {
+            let sync = st.on_scale_changed(sc, 800).unwrap();
+            assert!((sync.base_cm - expected_cm).abs() < 1e-6);
+        }
+        let back_val: f64 = st.in_game_sens_text.parse().unwrap();
+        assert!((back_val - 0.35).abs() < 1e-4, "back_val={back_val}");
+
+        // 改 DPI 800 -> 1600：保持 base_cm 不变，游戏内灵敏度精确减半
+        st.dpi_text = "1600".into();
+        let dpi_sync = st.on_dpi_text_changed().unwrap();
+        assert!((dpi_sync.base_cm - expected_cm).abs() < 1e-6);
+        let half_val: f64 = st.in_game_sens_text.parse().unwrap();
+        assert!((half_val - 0.175).abs() < 1e-4, "half_val={half_val}");
+
+        // 切到 GTA 5（@1600 DPI 最慢约 17.42cm），46.65cm 超出范围：诚实警告且不破坏 base_cm
+        let gta_sync = st.on_scale_changed(SensScale::Gta5, 1600).unwrap();
+        assert!(gta_sync.horizontal_sens.is_none());
+        assert!(st.conversion_warning.is_some());
+        assert!((st.base_cm - expected_cm).abs() < 1e-6);
+        // 切回 Valorant 立即恢复
+        let rec_sync = st.on_scale_changed(SensScale::Valorant, 1600).unwrap();
+        assert!(st.conversion_warning.is_none());
+        assert!(rec_sync.horizontal_sens.is_some());
+
+        // PUBG 改 FOV (90 -> 103)：保持 base_cm 不变，游戏内灵敏度同步更新
+        st.on_scale_changed(SensScale::Pubg, 1600);
+        let pubg_90: f64 = st.in_game_sens_text.parse().unwrap();
+        st.fov_text = "103".into();
+        let fov_sync = st.on_fov_text_changed(1600).unwrap();
+        assert!((fov_sync.base_cm - expected_cm).abs() < 1e-6);
+        let pubg_103: f64 = st.in_game_sens_text.parse().unwrap();
+        assert!(pubg_103 < pubg_90, "增大 FOV 应降低 PUBG 灵敏度滑块以维持同 cm/360°");
     }
 }

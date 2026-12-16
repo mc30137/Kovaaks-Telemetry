@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::collector::perf_watcher::format_epoch_ms_iso8601;
 use crate::collector::sensitivity::{
-    compute_cm_per_360, normalize_sens_scale, scale_display_name, DetectedKovaaksSens,
+    compute_cm_per_360_with_fov, normalize_sens_scale, scale_display_name, DetectedKovaaksSens,
+    SensScale,
 };
 use crate::types::SensitivityMeta;
 
@@ -320,9 +321,12 @@ pub struct AppSettings {
     /// 手动填写的水平灵敏度（`0.0` 表示优先采用自动读取的 KovaaK's `weaponsettings.ini`）
     #[serde(default)]
     pub horizontal_sens: f32,
-    /// 灵敏度比例模板（`"valorant"` / `"cs2"` / `"ow2"` / `"r6"` / `"cm360"`）
+    /// 灵敏度比例模板（`"valorant"` / `"cs2"` / `"ow2"` / `"r6"` / `"cm360"` 等）
     #[serde(default)]
     pub sens_scale: String,
+    /// FOV 联动游戏（PUBG / Splitgate / Paladins）使用的水平 FOV（°）；`0.0` 表示按游戏默认 FOV
+    #[serde(default)]
+    pub fov_deg: f32,
     /// 玩家惯用鼠标握法 key（8 种预设之一，空默认 `"relaxed_claw"`）
     #[serde(default)]
     pub grip_style: String,
@@ -408,6 +412,7 @@ impl Default for AppSettings {
             mouse_dpi: 0,
             horizontal_sens: 0.0,
             sens_scale: String::new(),
+            fov_deg: 0.0,
             grip_style: String::new(),
             mouse_model: String::new(),
             mouse_weight_g: 0,
@@ -631,21 +636,26 @@ pub fn resolve_effective_sensitivity_meta(
         800
     };
 
-    let (sens, scale, source) =
-        if settings.horizontal_sens > 0.0 && settings.horizontal_sens.is_finite() {
-            let sc = if settings.sens_scale.trim().is_empty() {
-                detected
-                    .map(|d| d.sens_scale.as_str())
-                    .unwrap_or("valorant")
-            } else {
-                settings.sens_scale.as_str()
-            };
-            (
-                settings.horizontal_sens,
-                normalize_sens_scale(sc).to_string(),
-                "manual_settings".to_string(),
-            )
-        } else if let Some(d) = detected {
+    let manual_scale = normalize_sens_scale(if settings.sens_scale.trim().is_empty() {
+        detected
+            .map(|d| d.sens_scale.as_str())
+            .unwrap_or("valorant")
+    } else {
+        settings.sens_scale.as_str()
+    })
+    .to_string();
+    // 仿射截距非零或指数映射的游戏（GTA5 / Battlefield / PUBG）允许手动填 0
+    let manual_sens_valid = settings.horizontal_sens.is_finite()
+        && (settings.horizontal_sens > 0.0
+            || (settings.horizontal_sens == 0.0
+                && SensScale::from_config_str(&manual_scale).allows_zero_sens()));
+    let (sens, scale, source) = if manual_sens_valid {
+        (
+            settings.horizontal_sens,
+            manual_scale,
+            "manual_settings".to_string(),
+        )
+    } else if let Some(d) = detected {
             let sc = if settings.sens_scale.trim().is_empty() {
                 d.sens_scale.as_str()
             } else {
@@ -660,7 +670,13 @@ pub fn resolve_effective_sensitivity_meta(
             return None;
         };
 
-    let cm_per_360 = compute_cm_per_360(dpi, sens, &scale)?;
+    let sc_enum = SensScale::from_config_str(&scale);
+    let eff_fov = if settings.fov_deg.is_finite() && (60.0..=140.0).contains(&settings.fov_deg) {
+        settings.fov_deg
+    } else {
+        sc_enum.default_fov().unwrap_or(103.0) as f32
+    };
+    let cm_per_360 = compute_cm_per_360_with_fov(dpi, sens, &scale, eff_fov)?;
     Some(SensitivityMeta {
         dpi,
         horizontal_sens: (sens * 10000.0).round() / 10000.0,

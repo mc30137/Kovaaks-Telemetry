@@ -41,7 +41,7 @@
 - `src/collector/memory_sampler.rs` (1828 行) `[⚠️禁通读]`：500Hz 采样、`resolve_bot_collider_geometry`（Sphere/Capsule/Box 识别）、50ms 开局快扫。
 - `src/collector/perf_watcher.rs` (2313 行) `[⚠️禁通读]`：`.perf` 与 `Stats.csv` 解析、`parse_hms_to_sec_of_day`（实际墙钟 vs 场景预算）。
 - `src/collector/sce_map_loader.rs` (780 行) `[⚠️禁通读]`：`.sce` `[Map Data]` brush AABB 解析（3D 回放靶室背景几何）。
-- `src/collector/sensitivity.rs` (1223 行) `[⚠️禁通读]`：KovaaK's 灵敏度与主题配色只读解析（`detect_kovaaks_palette` 含线性 sRGB 转换与 `EnemyBodyColor` 同步）及 21 款游戏 `SensScale` 换算。
+- `src/collector/sensitivity.rs` (1836 行) `[⚠️禁通读]`：KovaaK's 灵敏度与主题配色只读解析（`detect_kovaaks_palette` 含线性 sRGB 转换与 `EnemyBodyColor` 同步）及 35 项 `SensScale` 换算（含仿射与 FOV 联动）。
 - `src/collector/raw_input.rs` (192 行) / `ring_buffer.rs` (239 行)：1000Hz 鼠标增量消息泵与 60,000 帧环形缓冲。
 
 ### Layer 3 & 4 —— 3D 靶面投影、6 维解算与报告导出（`src/math/` + `src/analytics/` + `src/exporter/`）
