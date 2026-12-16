@@ -1,7 +1,9 @@
 //! 审计确认缺陷的复现探针（均走公开 API / 真实文件入口；写队列时挂 `#[ignore]`，修复后移除忽略）。
 use std::path::PathBuf;
 
-use kovaaks_telemetry::collector::perf_watcher::{parse_iso8601_epoch_ms, parse_stats_csv_standalone};
+use kovaaks_telemetry::collector::perf_watcher::{
+    parse_iso8601_epoch_ms, parse_stats_csv_standalone,
+};
 use kovaaks_telemetry::collector::sensitivity::{
     compute_cm_per_360_with_fov, parse_weaponsettings_ini, DetectedKovaaksSens,
 };
@@ -16,12 +18,14 @@ use kovaaks_telemetry::types::{BotSnapshot, WorldFrameSnapshot};
 
 #[test]
 fn qa_bug_011_zero_sens_must_not_be_treated_as_unset() {
-    let mut s = AppSettings::default();
-    s.mouse_dpi = 800;
-    s.horizontal_sens = 0.0;
-    s.manual_sens_is_zero = true;
-    s.sens_scale = "gta5".to_string();
-    s.fov_deg = 103.0;
+    let s = AppSettings {
+        mouse_dpi: 800,
+        horizontal_sens: 0.0,
+        manual_sens_is_zero: true,
+        sens_scale: "gta5".to_string(),
+        fov_deg: 103.0,
+        ..Default::default()
+    };
 
     let expected_cm = compute_cm_per_360_with_fov(800, 0.0, "gta5", 103.0).unwrap();
     println!("[QA-BUG-011] 设置页预览 pill 用 0 灵敏度算得 {expected_cm} cm/360");
@@ -56,18 +60,23 @@ fn qa_bug_011_zero_sens_must_not_be_treated_as_unset() {
 
     // 自动读取 weaponsettings.ini 同样把 0 灵敏度丢弃
     let ini = "[WeaponSettings]\nHorizontalSens=0.000000\nSensScale=GTA 5\n";
-    println!("[QA-BUG-011] parse_weaponsettings_ini = {:?}", parse_weaponsettings_ini(ini));
+    println!(
+        "[QA-BUG-011] parse_weaponsettings_ini = {:?}",
+        parse_weaponsettings_ini(ini)
+    );
     assert!(
         parse_weaponsettings_ini(ini).is_some(),
         "自动读取 weaponsettings.ini 时 GTA5 的合法 0 灵敏度被丢弃"
     );
 
     // 显式 manual_sens_is_zero=false（自动跟踪态）不得在探测丢失或比例变化时误升为 manual_settings
-    let mut auto_s = AppSettings::default();
-    auto_s.mouse_dpi = 800;
-    auto_s.horizontal_sens = 0.0;
-    auto_s.manual_sens_is_zero = false;
-    auto_s.sens_scale = "pubg".to_string();
+    let auto_s = AppSettings {
+        mouse_dpi: 800,
+        horizontal_sens: 0.0,
+        manual_sens_is_zero: false,
+        sens_scale: "pubg".to_string(),
+        ..Default::default()
+    };
     assert!(resolve_effective_sensitivity_meta(&auto_s, None).is_none());
     let auto_meta = resolve_effective_sensitivity_meta(&auto_s, Some(&detected)).unwrap();
     assert_eq!(auto_meta.source, "auto_weaponsettings_ini");
@@ -117,7 +126,7 @@ fn qa_bug_015_truncated_replay_front_state_must_match_source_time() {
     // 截断后新队首位于第 1000 帧（源时刻 8000ms），该时刻真实存活集合 = 单靶。
     let total = MAX_REPLAY_FRAMES + 1000;
     let frames: Vec<WorldFrameSnapshot> = (0..total)
-        .map(|i| replay_frame(i as f64 * 8.0, i < 500 || i >= 20000))
+        .map(|i| replay_frame(i as f64 * 8.0, !(500..20000).contains(&i)))
         .collect();
     let replay = build_session_replay(&frames, "Long Run", 0, false).expect("应能生成回放");
     assert!(replay.is_truncated_window, "应触发环形截断");
@@ -199,8 +208,14 @@ fn qa_bug_029_non_finite_camera_frame_must_not_panic_export() {
     let result = std::panic::catch_unwind(|| {
         let _ = kovaaks_telemetry::analyze_session(&frames, None);
     });
-    println!("[QA-BUG-029] cam_rot NaN + shot frame: catch_unwind is_ok={}", result.is_ok());
-    assert!(result.is_ok(), "非有限相机旋转导致 analyze_session panic（导出线程崩溃）");
+    println!(
+        "[QA-BUG-029] cam_rot NaN + shot frame: catch_unwind is_ok={}",
+        result.is_ok()
+    );
+    assert!(
+        result.is_ok(),
+        "非有限相机旋转导致 analyze_session panic（导出线程崩溃）"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -229,7 +244,7 @@ fn qa_bug_034_zero_official_kills_must_not_leak_into_overkill_and_fatigue_ttk() 
             fired += 1;
             hit += 1;
         }
-        if i >= 80 && i < 150 {
+        if (80..150).contains(&i) {
             bot.pos = [1000.0, 400.0, 0.0];
         } else if i >= 150 {
             bot.pos = [1000.0, -400.0, 0.0];
@@ -331,11 +346,26 @@ fn qa_bug_035_backward_shot_must_not_project_to_bullseye() {
         shot.r_norm,
         report.accuracy_heatmap.radial_zone_pct.bullseye_0_to_0_33
     );
-    assert_eq!(report.accuracy_heatmap.radial_zone_pct.bullseye_0_to_0_33, 0.0);
-    assert_eq!(report.accuracy_heatmap.radial_zone_pct.far_miss_gt_1_5, 100.0);
+    assert_eq!(
+        report.accuracy_heatmap.radial_zone_pct.bullseye_0_to_0_33,
+        0.0
+    );
+    assert_eq!(
+        report.accuracy_heatmap.radial_zone_pct.far_miss_gt_1_5,
+        100.0
+    );
     assert_eq!(report.accuracy_heatmap.miss_direction_rose_deg.w_180, 0.0);
-    assert_eq!(report.accuracy_heatmap.quadrant_distribution_pct.top_left, 0.0);
-    assert_eq!(report.accuracy_heatmap.quadrant_distribution_pct.bottom_left, 0.0);
+    assert_eq!(
+        report.accuracy_heatmap.quadrant_distribution_pct.top_left,
+        0.0
+    );
+    assert_eq!(
+        report
+            .accuracy_heatmap
+            .quadrant_distribution_pct
+            .bottom_left,
+        0.0
+    );
     assert_eq!(report.accuracy_heatmap.miss_centroid.u, 0.0);
 }
 
@@ -394,7 +424,8 @@ fn qa_bug_036_beam_fatigue_segment_acc_must_stay_within_100() {
     assert!(report.is_beam_tracking_session, "应判为光束");
     assert_eq!(segs.len(), 3, "应产出 3 个疲劳分段：{segs:?}");
     assert!(
-        segs.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 100.0),
+        segs.iter()
+            .all(|v| v.is_finite() && *v >= 0.0 && *v <= 100.0),
         "疲劳分段 acc_pct 越界（>100%）：{:?}",
         segs
     );

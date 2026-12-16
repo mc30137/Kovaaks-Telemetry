@@ -51,7 +51,9 @@ fn find_own_tray_hwnd() -> isize {
 #[test]
 fn qa_bug_010_tray_context_menu_reentrancy_aborts() {
     let monitor = MonitorControl::default();
-    monitor.follow_kovaaks_enabled.store(true, Ordering::Release);
+    monitor
+        .follow_kovaaks_enabled
+        .store(true, Ordering::Release);
     let tray = spawn_system_tray(std::sync::Arc::new(monitor), "KovaaK_QA_Tray_Show_Event");
     let mut hwnd = 0isize;
     for _ in 0..100 {

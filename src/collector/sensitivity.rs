@@ -739,6 +739,7 @@ pub fn parse_primary_user_settings_json_full(content: &str) -> Option<(f32, Stri
     } else {
         normalize_sens_scale(scale_raw).to_string()
     };
+    // 仿射截距非零或指数映射的游戏（GTA5 / Battlefield / PUBG）允许 0 灵敏度作为合法值
     if rounded_sens == 0.0 && !SensScale::from_config_str(&scale).allows_zero_sens() {
         return None;
     }
@@ -790,14 +791,16 @@ pub fn parse_weaponsettings_ini(content: &str) -> Option<(f32, String)> {
         }
     }
 
-    let s = horizontal_sens?;
-    let scale = override_sens_scale
-        .or(sens_scale)
-        .unwrap_or_else(|| "valorant".to_string());
-    if s == 0.0 && !SensScale::from_config_str(&scale).allows_zero_sens() {
-        return None;
-    }
-    Some((s, scale))
+    horizontal_sens.and_then(|s| {
+        let scale = override_sens_scale
+            .or(sens_scale)
+            .unwrap_or_else(|| "valorant".to_string());
+        // 仿射截距非零或指数映射的游戏（GTA5 / Battlefield / PUBG）允许 0 灵敏度作为合法值
+        if s == 0.0 && !SensScale::from_config_str(&scale).allows_zero_sens() {
+            return None;
+        }
+        Some((s, scale))
+    })
 }
 
 fn push_candidate_dir(candidates: &mut Vec<PathBuf>, p: PathBuf) {
@@ -927,6 +930,44 @@ SensScale=Valorant
         // 直接 cm/360° 模式保持原值往返
         assert_eq!(compute_cm_per_360(800, 38.5, "cm360"), Some(38.5));
         assert_eq!(sens_from_cm_per_360(800, 38.5, "cm360"), Some(38.5));
+    }
+
+    #[test]
+    fn test_zero_sens_allowed_only_for_affine_or_exponential_scales() {
+        // GTA5 仿射截距非零，0 灵敏度是合法值
+        let gta_ini = "[WeaponSettings]\nHorizontalSens=0.000000\nSensScale=GTA 5\n";
+        let parsed = parse_weaponsettings_ini(gta_ini).expect("GTA5 的 0 灵敏度应被解析");
+        assert_eq!(parsed.0, 0.0);
+        assert_eq!(parsed.1, "gta5");
+        // Hero 中手动填 0 也必须走 manual_settings，不得回退自动探测
+        let settings = crate::gui::settings::AppSettings {
+            mouse_dpi: 800,
+            horizontal_sens: 0.0,
+            manual_sens_is_zero: true,
+            sens_scale: "gta5".to_string(),
+            ..Default::default()
+        };
+        let meta = crate::gui::settings::resolve_effective_sensitivity_meta(&settings, None)
+            .expect("手动 0 灵敏度不应被当作未设置");
+        assert_eq!(meta.source, "manual_settings");
+
+        // 线性游戏 0 灵敏度非法，仍视为未填写
+        let val_ini = "[WeaponSettings]\nHorizontalSens=0.000000\nSensScale=Valorant\n";
+        assert!(parse_weaponsettings_ini(val_ini).is_none());
+
+        // PrimaryUserSettings.json 同样尊重 allows_zero_sens
+        let gta_json = r#"{
+            "floatSettings": { "EFloatSettingId::XSens": 0.0 },
+            "stringSettings": { "EStringSettingId::SensScaleString": "GTA 5" },
+            "integerSettings": { "EIntegerSettingId::DPI": 1600 }
+        }"#;
+        assert!(parse_primary_user_settings_json(gta_json).is_some());
+        let val_json = r#"{
+            "floatSettings": { "EFloatSettingId::XSens": 0.0 },
+            "stringSettings": { "EStringSettingId::SensScaleString": "Valorant" },
+            "integerSettings": { "EIntegerSettingId::DPI": 1600 }
+        }"#;
+        assert!(parse_primary_user_settings_json(val_json).is_none());
     }
 
     #[test]
