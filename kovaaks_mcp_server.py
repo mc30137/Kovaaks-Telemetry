@@ -708,7 +708,7 @@ def _build_replay_ai_digest_py(
 
 
 _ISO_TS_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})?$"
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})?$"
 )
 
 
@@ -731,7 +731,9 @@ def _report_start_ms(ts: Any) -> Optional[int]:
     if tz == "Z":
         iso += "+00:00"
     elif tz is not None:
-        iso += tz
+        if int(tz[1:3]) > 23 or int(tz[-2:]) > 59:
+            return None
+        iso += f"{tz[:3]}:{tz[-2:]}"
     try:
         stamp = datetime.fromisoformat(iso)
     except ValueError:

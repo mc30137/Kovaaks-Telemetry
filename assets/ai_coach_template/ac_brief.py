@@ -233,7 +233,7 @@ def _fmt_streak_ms(v: Any) -> str:
 
 
 _ISO_TS_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})?$"
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})?$"
 )
 
 
@@ -246,6 +246,10 @@ def _parse_iso_to_utc_datetime(s: str) -> Optional[datetime]:
     millis = (frac + "000")[:3]
     if offset == "Z":
         offset = "+00:00"
+    elif offset:
+        if int(offset[1:3]) > 23 or int(offset[-2:]) > 59:
+            return None
+        offset = f"{offset[:3]}:{offset[-2:]}"
     try:
         dt = datetime.fromisoformat(f"{base}:{seconds or '00'}.{millis}{offset}")
         if dt.tzinfo is None:

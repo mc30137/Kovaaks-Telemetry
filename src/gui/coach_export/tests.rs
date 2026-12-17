@@ -765,6 +765,49 @@
     }
 
     #[test]
+    fn load_companion_replay_matches_identity_contract() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/contracts/replay_identity_v1.json"
+        ))
+        .unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-replay-id-").unwrap();
+            let dir = tmp.path().join("sessions");
+            fs::create_dir(&dir).unwrap();
+            let name = case["replay_file"].as_str().unwrap();
+            let mut report = AiCoachSessionReport {
+                replay_file: Some(name.to_owned()),
+                ..Default::default()
+            };
+            report.session_meta.scenario_name = case["scenario_name"].as_str().unwrap().to_owned();
+            report.session_meta.timestamp_utc = case["timestamp_utc"].as_str().unwrap().to_owned();
+
+            // 保留原始 JSON 类型，让生产反序列化逻辑检查布尔值和浮点数。
+            let mut sidecar = serde_json::to_value(SessionReplayData::default()).unwrap();
+            let mut fields = case["sidecar"].as_object().unwrap().clone();
+            let count = fields.remove("frame_count").unwrap().as_u64().unwrap();
+            sidecar.as_object_mut().unwrap().extend(fields);
+            sidecar["frames"] = Value::Array(
+                (0..count)
+                    .map(|i| serde_json::json!([i * 8, 0, 0, 0, [], []]))
+                    .collect(),
+            );
+            let path = dir.join(name);
+            let parent = path.parent().unwrap().canonicalize().unwrap();
+            assert!(parent.starts_with(tmp.path().canonicalize().unwrap()));
+            fs::write(path, serde_json::to_vec(&sidecar).unwrap()).unwrap();
+
+            let loaded = load_companion_replay(&dir.join("run.json"), &report);
+            assert_eq!(
+                loaded.is_some(),
+                case["accepted"].as_bool().unwrap(),
+                "{}",
+                case["id"]
+            );
+        }
+    }
+
+    #[test]
     fn tier3_exports_only_validated_replay_fields_from_the_same_session() {
         use crate::types::ReplayFrameTuple;
         let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-replay-conflict-").unwrap();

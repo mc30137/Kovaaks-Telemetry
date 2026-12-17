@@ -39,7 +39,7 @@ class TimestampContractTests(unittest.TestCase):
         self.assertEqual(fixture["version"], 1)
         cases = fixture["cases"]
         self.assertGreaterEqual(len(cases), 40)
-        self.assertLessEqual(len(cases), 50)
+        self.assertLessEqual(len(cases), 64)
         for case in cases:
             with self.subTest(case_id=case["id"]):
                 res = mcp._report_start_ms(case["input"])

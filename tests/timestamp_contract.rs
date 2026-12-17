@@ -26,8 +26,8 @@ fn timestamp_contract_matches_fixture() {
             .expect("timestamps_v1.json must be valid JSON");
     assert_eq!(fixture.version, 1);
     assert!(
-        (40..=50).contains(&fixture.cases.len()),
-        "expected 40-50 contract cases, got {}",
+        (40..=64).contains(&fixture.cases.len()),
+        "expected 40-64 contract cases, got {}",
         fixture.cases.len()
     );
 

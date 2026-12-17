@@ -296,6 +296,18 @@
       "report_ms": null
     },
     {
+      "id": "invalid_offset_minute_60",
+      "input": "2023-11-14T22:13:20-00:60",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "invalid_offset_hour_24",
+      "input": "2023-11-14T22:13:20+24:00",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
       "id": "invalid_after_z",
       "input": "2023-11-14T22:13:20Zgarbage",
       "perf_ms": null,
