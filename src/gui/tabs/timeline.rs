@@ -78,6 +78,15 @@ impl ShotSort {
 // Tab 5: 局内 60s 逐发时序波形图与全字段详情表 (Timeline & Shot Inspector)
 // ============================================================================
 
+/// 官方时长可能略短于末发。显示上界按滑杆的 0.1 秒精度向上取整，避免拖到头仍漏掉末发。
+fn timeline_end_sec(report: &AiCoachSessionReport) -> f32 {
+    let end = std::iter::once(report.session_meta.duration_sec)
+        .chain(report.shot_events.iter().map(|shot| shot.t_ms / 1000.0))
+        .filter(|&t| (t as f32).is_finite())
+        .fold(10.0, f64::max);
+    ((end * 10.0).ceil() / 10.0) as f32
+}
+
 pub(crate) struct TimelineInspectorTab {
     y_axis: TimelineYAxis,
     filter: ShotFilter,
@@ -117,9 +126,10 @@ impl TimelineInspectorTab {
         };
         if let Some(shot) = report.shot_events.iter().find(|s| s.shot_id == shot_id) {
             let t_sec = (shot.t_ms / 1000.0) as f32;
-            let max_dur = (report.session_meta.duration_sec as f32)
-                .max(t_sec + 1.0)
-                .max(10.0);
+            if !t_sec.is_finite() {
+                return;
+            }
+            let max_dur = timeline_end_sec(report);
             let mut start = (t_sec - 4.0).max(0.0);
             let mut end = (t_sec + 4.0).min(max_dur);
             if end - start < 2.0 {
@@ -144,13 +154,13 @@ impl TelemetryTab for TimelineInspectorTab {
     ) {
         let lang = ctx_state.lang;
 
+        let max_dur = timeline_end_sec(report);
         // 若从即时诊断卡片点击跳转或选中了某发，在顶部高亮展示该发焦点检查条
         if let Some(sel_id) = *ctx_state.selected_shot_id {
             if let Some(idx) = report.shot_events.iter().position(|s| s.shot_id == sel_id) {
                 let s = &report.shot_events[idx];
                 let total_ms =
                     s.ttfm_ms + s.primary_flick_ms + s.micro_corr_ms + s.trigger_delay_ms;
-                let max_dur = (report.session_meta.duration_sec as f32).max(10.0);
                 egui::Frame::none()
                     .fill(palette::BG_CARD_ALT)
                     .stroke(Stroke::new(1.2, palette::GOLD))
@@ -250,7 +260,6 @@ impl TelemetryTab for TimelineInspectorTab {
                     }
                 });
                 ui.add_space(4.0);
-                let max_dur = (report.session_meta.duration_sec as f32).max(10.0);
                 if self.time_window_sec[1] > max_dur + 5.0
                     || self.time_window_sec[1] <= self.time_window_sec[0]
                 {
@@ -290,7 +299,7 @@ impl TelemetryTab for TimelineInspectorTab {
                     }
                 });
                 ui.add_space(6.0);
-                self.draw_timeline_chart(ui, report, ctx_state);
+                self.draw_timeline_chart(ui, report, max_dur, ctx_state);
             },
         );
 
@@ -511,6 +520,7 @@ impl TimelineInspectorTab {
         &self,
         ui: &mut egui::Ui,
         report: &AiCoachSessionReport,
+        full_dur: f32,
         ctx_state: &mut TabSharedContext<'_>,
     ) {
         let lang = ctx_state.lang;
@@ -538,15 +548,6 @@ impl TimelineInspectorTab {
             return;
         }
 
-        let full_dur = (report.session_meta.duration_sec as f32)
-            .max(
-                report
-                    .shot_events
-                    .iter()
-                    .map(|s| (s.t_ms / 1000.0) as f32)
-                    .fold(10.0_f32, f32::max),
-            )
-            .max(1.0);
         let x_min = self.time_window_sec[0].clamp(0.0, full_dur - 0.5);
         let x_max = self.time_window_sec[1].clamp(x_min + 0.5, full_dur);
 
@@ -701,5 +702,30 @@ impl TimelineInspectorTab {
                 render_shot_tooltip(ui, shot, lang);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_window_and_focus_include_recorded_shots_after_the_official_end() {
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.duration_sec = 60.0;
+        report.shot_events.push(ShotEventRecord {
+            shot_id: 3,
+            t_ms: 60_200.0,
+            ..Default::default()
+        });
+        let mut tab = TimelineInspectorTab::default();
+        assert_eq!(timeline_end_sec(&report), 60.2);
+        tab.focus_shot(3, FocusYAxisHint::TotalTimeMs, &report);
+        assert_eq!(tab.time_window_sec[1], 60.2);
+        report.shot_events[0].t_ms = 60_201.0;
+        assert_eq!(timeline_end_sec(&report), 60.3);
+        report.shot_events[0].t_ms = f64::INFINITY;
+        assert_eq!(timeline_end_sec(&report), 60.0);
+        assert_eq!(report.session_meta.duration_sec, 60.0);
     }
 }
