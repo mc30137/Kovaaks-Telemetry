@@ -214,6 +214,40 @@ pub(crate) fn metric_value(row: &HistoryRunRow, metric: HistoryTrendMetric) -> O
     }
 }
 
+const GOAL_WINDOW: usize = 20;
+const MAX_GOAL_CHARS: usize = 24;
+
+#[derive(Debug, PartialEq)]
+struct GoalProgress {
+    hits: usize,
+    runs: usize,
+    previous_hits: Option<usize>,
+}
+
+/// 复用已合并来源、筛选并按时间升序的趋势序列。先选有效实测局再分组，不能按分数去重。
+fn score_goal_progress(series: &[&HistoryRunRow], target: f32) -> Option<GoalProgress> {
+    let mut scores = series
+        .iter()
+        .rev()
+        .filter(|row| !row.is_synthetic)
+        .filter_map(|row| metric_value(row, HistoryTrendMetric::Score));
+    let mut window = || {
+        scores
+            .by_ref()
+            .take(GOAL_WINDOW)
+            .fold((0, 0), |(hits, runs), score| {
+                (hits + usize::from(score >= target), runs + 1)
+            })
+    };
+    let (hits, runs) = window();
+    let (previous_hits, previous_runs) = window();
+    (runs > 0).then_some(GoalProgress {
+        hits,
+        runs,
+        previous_hits: (previous_runs == GOAL_WINDOW).then_some(previous_hits),
+    })
+}
+
 /// 把升序样本下标切成「连续区段」（闭区间）；缺值处自然断线，绝不跨缺值连直线。
 pub(crate) fn contiguous_segments(indices: &[usize]) -> Vec<(usize, usize)> {
     let mut out: Vec<(usize, usize)> = Vec::new();
@@ -498,8 +532,72 @@ pub(crate) fn render_trend_strip(
     );
     show_card(ui, |ui| {
         render_header(ui, lang, &series, state, action_out);
+        render_score_goal(ui, lang, scenario_key, &series, state.trend_metric);
         ui.add_space(6.0);
         render_canvas(ui, lang, &series, dual_pb, state, action_out);
+    });
+}
+
+/// 只保留当前项目的一份临时输入。即使切项目时在看命中率或 TTK，也要清掉上一项目的目标。
+fn render_score_goal(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    scenario_key: &str,
+    series: &[&HistoryRunRow],
+    metric: HistoryTrendMetric,
+) {
+    let slot = egui::Id::new("history_score_goal");
+    let editor = slot.with(scenario_key);
+    let mut input = ui.data_mut(|data| {
+        let (active, text) = data.get_temp_mut_or_insert_with(slot, || (editor, String::new()));
+        if *active != editor {
+            *active = editor;
+            text.clear();
+        }
+        text.clone()
+    });
+    if metric != HistoryTrendMetric::Score {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr(lang, "目标分 ≥", "Score goal ≥")).on_hover_text(tr(
+            lang,
+            "按当前趋势范围，每组最多 20 局，不计模拟局、空局和无效成绩。切换项目或退出后清空。",
+            "Up to 20 valid runs per group in this trend, excluding simulated and empty runs. Resets on scenario change or exit.",
+        ));
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut input)
+                .id(editor)
+                .desired_width(80.0)
+                // 多留一位判定超长，避免把粘贴内容截断后的数字前缀误当成目标。
+                .char_limit(MAX_GOAL_CHARS + 1)
+                .hint_text(tr(lang, "可选", "Optional")),
+        );
+        if response.changed() {
+            ui.data_mut(|data| data.insert_temp(slot, (editor, input.clone())));
+        }
+        if input.chars().count() > MAX_GOAL_CHARS {
+            ui.colored_label(palette::AMBER, tr(lang, "输入过长", "Input too long"));
+            return;
+        }
+        let text = input.trim();
+        if text.is_empty() {
+            return;
+        }
+        let Some(target) = text.parse::<f32>().ok().filter(|x| x.is_finite() && *x > 0.0) else {
+            ui.colored_label(palette::AMBER, tr(lang, "请输入正数", "Enter a positive score"));
+            return;
+        };
+        let Some(goal) = score_goal_progress(series, target) else {
+            ui.weak(tr(lang, "暂无有效成绩", "No valid scores"));
+            return;
+        };
+        let recent = format!("{} {}/{}", tr(lang, "近期达标", "Recent"), goal.hits, goal.runs);
+        ui.add(egui::Label::new(RichText::new(recent).color(palette::accent())).extend());
+        if let Some(previous) = goal.previous_hits {
+            let prior = format!("{} {previous}/{GOAL_WINDOW}", tr(lang, "此前", "Prior"));
+            ui.add(egui::Label::new(RichText::new(prior).weak()).extend());
+        }
     });
 }
 
@@ -1627,6 +1725,149 @@ mod tests {
                 DisplaySourceBadge::Complete,
             ),
         ]
+    }
+
+    fn goal_rows() -> Vec<HistoryRunRow> {
+        // 最近 20 局达标 7 局，之前 20 局 3 局，更早的高分不应计入。前两局同分同时间但 ID 不同。
+        (0..41)
+            .map(|age| {
+                let score = match age {
+                    0..=6 | 20..=22 => 900.5,
+                    40 => 950.0,
+                    _ => 900.49,
+                };
+                mk_row(
+                    RunId::Telemetry(format!("{age}.json").into()),
+                    scen(),
+                    100 - age.max(1),
+                    score,
+                    DisplaySourceBadge::Complete,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn goal_uses_exact_recent_denominator_and_only_compares_two_full_windows() {
+        let rows = goal_rows();
+        for (count, previous_hits) in [
+            (19, None),
+            (20, None),
+            (39, None),
+            (40, Some(3)),
+            (41, Some(3)),
+        ] {
+            let series = trend_series(&rows[..count], scen(), true, HistoryTrendDateRange::All, 0);
+            assert_eq!(
+                score_goal_progress(&series, 900.5),
+                Some(GoalProgress {
+                    hits: 7,
+                    runs: count.min(20),
+                    previous_hits,
+                }),
+                "{count} 局",
+            );
+        }
+    }
+
+    #[test]
+    fn goal_inherits_trend_scope_and_skips_invalid_runs_before_counting() {
+        let mut rows = mixed_rows();
+        rows[0].date_day = "2026-11-10".into();
+        // 已合并的遥测 + 官方证据是一局，不应按文件数重复统计。
+        rows[1].evidence.perf_path = Some(PathBuf::from("attached.perf"));
+        let today = parse_ymd_days("2026-12-10").unwrap();
+        for (all_sources, range, hits, runs) in [
+            (true, HistoryTrendDateRange::All, 2, 5),
+            (true, HistoryTrendDateRange::Last30Days, 1, 4),
+            (false, HistoryTrendDateRange::All, 1, 2),
+        ] {
+            let series = trend_series(&rows, scen(), all_sources, range, today);
+            assert_eq!(
+                score_goal_progress(&series, 121.0),
+                Some(GoalProgress {
+                    hits,
+                    runs,
+                    previous_hits: None
+                }),
+            );
+        }
+        rows[0].is_synthetic = true;
+        rows[1].is_empty_run = true;
+        rows[2].score = f32::INFINITY;
+        rows[3].score = f32::NAN;
+        rows[4].score = f32::NEG_INFINITY;
+        let all = |rows: &[HistoryRunRow]| {
+            score_goal_progress(
+                &trend_series(rows, scen(), true, HistoryTrendDateRange::All, today),
+                900.5,
+            )
+        };
+        assert_eq!(all(&rows), None);
+        rows.extend(goal_rows());
+        assert_eq!(
+            all(&rows),
+            Some(GoalProgress {
+                hits: 7,
+                runs: 20,
+                previous_hits: Some(3)
+            })
+        );
+    }
+
+    #[test]
+    fn headless_score_goal_rejects_invalid_or_truncated_paste() {
+        let rows = goal_rows();
+        let series = trend_series(&rows, scen(), true, HistoryTrendDateRange::All, 0);
+        let valid = format!("900.5{}", "0".repeat(MAX_GOAL_CHARS - 5));
+        for (paste, expected) in [
+            (format!("{valid}{}", "1".repeat(4096)), "输入过长"),
+            (valid, "近期达标 7/20"),
+            ("NaN".into(), "请输入正数"),
+            ("0".into(), "请输入正数"),
+        ] {
+            let texts = super::super::tests::visible_texts(320.0, 1.35, |ui| {
+                let editor = egui::Id::new("history_score_goal").with(scen());
+                ui.memory_mut(|m| m.request_focus(editor));
+                ui.input_mut(|i| i.events.push(egui::Event::Paste(paste)));
+                render_score_goal(ui, UiLang::Zh, scen(), &series, HistoryTrendMetric::Score);
+            });
+            assert!(texts.iter().any(|(s, _, _)| s == expected), "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn headless_score_goal_is_visible_and_resets_across_scenarios() {
+        let rows = goal_rows();
+        let pb = compute_dual_pb(&rows, scen());
+        let state = HistoryShellState::default();
+        for lang in [UiLang::Zh, UiLang::En] {
+            let texts = super::super::tests::visible_texts(320.0, 1.35, |ui| {
+                let slot = egui::Id::new("history_score_goal");
+                ui.memory_mut(|m| m.request_focus(slot.with(scen())));
+                ui.input_mut(|i| i.events.push(egui::Event::Text("900.5".into())));
+                render_trend_strip(ui, lang, &rows, scen(), &pb, &state, &mut None);
+                render_score_goal(ui, lang, "other", &[], HistoryTrendMetric::Ttk);
+                let (_, input) = ui.data(|d| d.get_temp::<(egui::Id, String)>(slot)).unwrap();
+                assert!(input.is_empty(), "切项目必须清空旧目标");
+            });
+            let mut rects = Vec::new();
+            for label in [
+                tr(lang, "目标分 ≥", "Score goal ≥"),
+                "900.5",
+                tr(lang, "近期达标 7/20", "Recent 7/20"),
+                tr(lang, "此前 3/20", "Prior 3/20"),
+            ] {
+                let (_, rect, lines) = texts
+                    .iter()
+                    .find(|(s, _, _)| s == label)
+                    .unwrap_or_else(|| panic!("缺少 {label}：{texts:?}"));
+                assert_eq!(*lines, 1, "{label} 不应折行");
+                assert!(rect.right() < 320.0, "{label} 越界");
+                assert!(rects.iter().all(|r| !rect.intersects(*r)), "{label} 重叠");
+                rects.push(*rect);
+            }
+        }
     }
 
     #[test]

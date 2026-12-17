@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,7 +25,8 @@ use crate::collector::sensitivity::{
     to_cm_per_360_with_fov, SensScale,
 };
 use crate::gui::data::{
-    has_tracking_gain, is_backfill_coordinate_system, is_synthetic_scenario_hash, SessionSummaryEntry,
+    format_epoch_ms_short_local, has_tracking_gain, is_backfill_coordinate_system,
+    is_synthetic_scenario_hash, parse_timestamp_utc_to_epoch_ms, SessionSummaryEntry,
 };
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::settings::{
@@ -606,7 +608,9 @@ pub(crate) fn build_sens_hero_viewmodel(verdict: &SensFitVerdict) -> SensHeroVie
 #[derive(Debug, Clone, Default)]
 struct CachedSensRun {
     calibration: Option<SensitivityMeta>,
+    /// 仅全部历史允许用文件时间兜底排序；本轮实验必须有报告记录的开局时间。
     epoch_ms: u64,
+    has_recorded_start: bool,
     scenario_name: String,
     /// 该局记录到的物理 cm/360°；旧版未记录灵敏度的历史 3D 局为 `None`（可供静默教练参考，不进多梯度物理桶）
     cm_per_360: Option<f64>,
@@ -746,9 +750,11 @@ fn extract_sens_run_from_report(
         }
     }
 
+    let start_ms = parse_timestamp_utc_to_epoch_ms(&report.session_meta.timestamp_utc);
     Some(CachedSensRun {
         calibration: report.session_meta.sensitivity.clone(),
-        epoch_ms: entry.epoch_ms,
+        epoch_ms: start_ms.unwrap_or(entry.epoch_ms),
+        has_recorded_start: start_ms.is_some(),
         scenario_name: report.session_meta.scenario_name.clone(),
         cm_per_360,
         is_beam_tracking,
@@ -1532,6 +1538,8 @@ pub struct SensLabState {
     pub fov_text: String,
     pub conversion_warning: Option<String>,
     pub scenario_filter: String,
+    /// 只在本次启动期间有效；恢复全部历史只撤销时间筛选，不改场景或对局。
+    round_started_ms: Option<u64>,
     /// 是否已经从全局设置/自动检测初始化过默认基准值
     initialized_from_settings: bool,
     /// 按 `(文件路径, 修改时间)` 缓存的单局灵敏度遥测摘要
@@ -1559,6 +1567,7 @@ impl Default for SensLabState {
             fov_text: "103".to_string(),
             conversion_warning: None,
             scenario_filter: String::new(),
+            round_started_ms: None,
             initialized_from_settings: false,
             run_cache: HashMap::new(),
             feedback: None,
@@ -1827,6 +1836,91 @@ pub(crate) struct SensLabUiActions {
     pub synced_profile: Option<SensProfileSync>,
 }
 
+/// 先限定时间再累计场景局数；诊断、分桶、向导、拟合和客观导出共用这一批样本。
+fn select_sens_runs<'a>(
+    sessions: &[SessionSummaryEntry],
+    cache: &'a HashMap<(PathBuf, u64), Option<CachedSensRun>>,
+    scenario: &str,
+    round: Option<RangeInclusive<u64>>,
+) -> (Vec<&'a CachedSensRun>, BTreeMap<String, usize>) {
+    let mut all_valid_runs: Vec<&CachedSensRun> = Vec::new();
+    let mut scenario_names: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in sessions {
+        let key = (entry.path.clone(), entry.modified_epoch_secs);
+        if let Some(Some(run)) = cache.get(&key) {
+            // 允许先开始实验，再从练过的场景中挑选；未开局的场景显示 0。
+            let count = scenario_names.entry(run.scenario_name.clone()).or_default();
+            if round
+                .as_ref()
+                .is_some_and(|window| !run.has_recorded_start || !window.contains(&run.epoch_ms))
+            {
+                continue;
+            }
+            *count += 1;
+            if scenario.is_empty() || run.scenario_name == scenario {
+                all_valid_runs.push(run);
+            }
+        }
+    }
+    (all_valid_runs, scenario_names)
+}
+
+/// 时间范围在读取样本前切换，避免操作当帧的导出或进度沿用上个范围。
+fn render_round_scope(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    state: &mut SensLabState,
+) -> Option<RangeInclusive<u64>> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    // 让提示只在按钮右侧折行，避免第二行回到最左边覆盖较高的按钮。
+    ui.horizontal(|ui| {
+        let active = state.round_started_ms.is_some();
+        let label = if active {
+            tr(lang, "恢复全部历史", "Show All History")
+        } else {
+            tr(lang, "开始本轮实验", "Start New Round")
+        };
+        if ui
+            .add_enabled(active || now_ms > 0, Button::new(label))
+            .clicked()
+        {
+            state.round_started_ms = (!active).then_some(now_ms);
+            state.feedback = None;
+        }
+        let status = if let Some(start) = state.round_started_ms {
+            let since = format_epoch_ms_short_local(start);
+            format!(
+                "{} {since}:{:02} · {}",
+                tr(lang, "只看本轮实验 · 开始于", "This round only · Started"),
+                start / 1000 % 60,
+                tr(
+                    lang,
+                    "等 1 秒再开第一局，重启恢复全部历史",
+                    "Wait 1 s before the first run. Restart shows all history.",
+                ),
+            )
+        } else {
+            tr(
+                lang,
+                "全部历史 · 开始实验后，等 1 秒再开第一局",
+                "All history · Start a round, then wait 1 s before playing.",
+            )
+            .to_owned()
+        };
+        let hint = RichText::new(status).size(11.5).color(palette::TEXT_SECONDARY);
+        ui.add(Label::new(hint).wrap())
+            .on_hover_text(tr(
+                lang,
+                "本轮仅统计有开局时间的对局，诊断、向导、拟合和 AI 导出共用此范围。恢复全部历史会结束本轮筛选，不删除对局。",
+                "Diagnosis, ladder, fit and AI export use recorded start times. Unknown times are excluded. Showing all history ends this round without deleting runs.",
+            ));
+    });
+    state.round_started_ms.map(|start| start..=now_ms)
+}
+
 /// 渲染「灵敏度教练」主页面（左侧导航栏独立一级入口）
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_sens_lab_page(
@@ -1866,31 +1960,6 @@ pub(crate) fn render_sens_lab_page(
     let fov_val: f64 = state.effective_fov();
     let base_cm = state.base_cm;
 
-    // 收集全部有效 3D 历史对局并按场景过滤；其中带 cm/360° 的对局额外参与多梯度分桶
-    let mut all_valid_runs: Vec<&CachedSensRun> = Vec::new();
-    let mut scenario_names: BTreeMap<String, usize> = BTreeMap::new();
-    for entry in sessions {
-        let key = (entry.path.clone(), entry.modified_epoch_secs);
-        if let Some(Some(run)) = state.run_cache.get(&key) {
-            *scenario_names.entry(run.scenario_name.clone()).or_insert(0) += 1;
-            if state.scenario_filter.is_empty() || run.scenario_name == state.scenario_filter {
-                all_valid_runs.push(run);
-            }
-        }
-    }
-
-    let silent_diag = evaluate_current_sensitivity_from_history(
-        &all_valid_runs,
-        base_cm,
-        state.profile,
-        mousepad_surface,
-        mousepad_glide,
-    );
-    let buckets = cluster_runs_into_buckets(&all_valid_runs);
-    let verdict = fit_sensitivity_curve_at(&buckets, state.profile, Some(base_cm));
-    // 只读视图模型：渲染层只消费该模型，二期替换算法提供方时无需改动 Hero 卡排版
-    let hero_vm = build_sens_hero_viewmodel(&verdict);
-    let weakest_octant = summarize_weakest_octant(&all_valid_runs);
     let ladder = generate_guided_ladder_with_fov(base_cm, state.scale, dpi_val as f64, fov_val);
 
     egui::CentralPanel::default()
@@ -1905,156 +1974,168 @@ pub(crate) fn render_sens_lab_page(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // ── 顶部标题栏与纯客观 AI 裁判包操作区 ─────────────────────────────
-                    ui.vertical(|ui| {
-                        ui.vertical(|ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(tr(
-                                        lang,
-                                        "灵敏度教练 · Sensitivity Coach",
-                                        "Sensitivity Coach",
-                                    ))
-                                    .size(21.0)
-                                    .bold()
-                                    .color(palette::TEXT_PRIMARY),
-                                );
-                                crate::gui::glossary::help_marker(
-                                    ui,
-                                    crate::gui::glossary::texts::SENS_GATING,
-                                );
-                                ui.add_space(4.0);
-                                crate::gui::widgets::render_mini_pill(
-                                    ui,
-                                    tr(
-                                        lang,
-                                        "仅导出客观数据 · 零主观污染",
-                                        "Objective AI Export Only",
-                                    ),
-                                    palette::TEXT_SECONDARY,
-                                );
-                            });
-                            ui.label(
-                                RichText::new(tr(
-                                    lang,
-                                    "根据历史 3D 遥测静默诊断当前灵敏度 + 多梯度拟合；导出给外部 AI 的数据包严格去偏、不含任何本地主观判断。",
-                                    "Silent historical sensitivity coach + multi-step fit; AI exports remain strictly objective with zero local bias.",
-                                ))
-                                .size(11.5)
-                                .color(palette::TEXT_SECONDARY),
-                            );
-                        });
-
-                        ui.horizontal_wrapped(|ui| {
-                            let grip_preset = find_grip_preset(grip_key);
-                            let hw_ctx = HardwareContextExport {
-                                target_game_profile: state.profile.objective_tag().to_string(),
-                                sens_scale_name: state.scale.display_name().to_string(),
-                                dpi: dpi_val,
-                                grip_style: grip_preset.zh_name.to_string(),
-                                mouse_model: mouse_summary.to_string(),
-                                mousepad: mousepad_summary.to_string(),
-                                scenario_scope: if state.scenario_filter.is_empty() {
-                                    "全部有效 3D 场景".to_string()
-                                } else {
-                                    state.scenario_filter.clone()
-                                },
-                                current_in_game_sens: state
-                                    .in_game_sens_text
-                                    .trim()
-                                    .parse::<f64>()
-                                    .ok()
-                                    .filter(|v| v.is_finite() && (*v > 0.0 || (*v == 0.0 && state.scale.allows_zero_sens())))
-                                    .or_else(|| {
-                                        from_cm_per_360_with_fov(
-                                            state.scale,
-                                            base_cm,
-                                            dpi_val as f64,
-                                            fov_val,
-                                        )
-                                    }),
-                                effective_fov_deg: state.scale.requires_fov().then_some(fov_val),
-                                current_cm_per_360: base_cm,
-                                weakest_octant_summary: weakest_octant.clone(),
-                            };
-
-                            // 导出客观包到磁盘并定位文件（给网页端 AI / 本地 Agent）
-                            let export_btn = egui::Button::new(
-                                RichText::new(tr(
-                                    lang,
-                                    "导出客观 AI 裁判包 (.md)",
-                                    "Export Objective AI Packet (.md)",
-                                ))
-                                .size(12.0)
-                                .bold()
-                                .color(palette::on_accent_text()),
-                            )
-                            .fill(palette::accent())
-                            .rounding(Rounding::same(8.0))
-                            .min_size(Vec2::new(0.0, 30.0));
-                            if ui.add(export_btn).on_hover_text(tr(
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(tr(
                                 lang,
-                                "【给玩家与 AI 教练用】把各档灵敏度的纯客观 3D 力学数据导出为 .md 文件并复制到剪贴板，方便发给网页端 Gemini / ChatGPT / Claude 或本地 AI 教练当你的灵敏度裁判。",
-                                "For players: export pure objective 3D sensitivity data as .md and copy to clipboard for Web AI (Gemini/ChatGPT/Claude) or local AI Coach.",
-                            )).clicked() {
-                                let md = build_objective_ai_sensitivity_packet(&hw_ctx, &buckets);
-                                match export_objective_sensitivity_packet_to_disk(save_dir, &md) {
-                                    Ok(path) => {
-                                        ctx.copy_text(md);
-                                        state.feedback = Some((
-                                            true,
-                                            format!(
-                                                "{} ({})",
-                                                tr(
-                                                    lang,
-                                                    "已导出纯客观灵敏度包并复制到剪贴板",
-                                                    "Objective packet exported & copied to clipboard",
-                                                ),
-                                                path.file_name()
-                                                    .and_then(|s| s.to_str())
-                                                    .unwrap_or("sens_audit.md")
+                                "灵敏度教练 · Sensitivity Coach",
+                                "Sensitivity Coach",
+                            ))
+                            .size(21.0)
+                            .bold()
+                            .color(palette::TEXT_PRIMARY),
+                        );
+                        crate::gui::glossary::help_marker(
+                            ui,
+                            crate::gui::glossary::texts::SENS_GATING,
+                        );
+                        ui.add_space(4.0);
+                        crate::gui::widgets::render_mini_pill(
+                            ui,
+                            tr(
+                                lang,
+                                "仅导出客观数据 · 零主观污染",
+                                "Objective AI Export Only",
+                            ),
+                            palette::TEXT_SECONDARY,
+                        );
+                    });
+                    let round = render_round_scope(ui, lang, state);
+                    let (all_valid_runs, scenario_names) = select_sens_runs(
+                        sessions,
+                        &state.run_cache,
+                        &state.scenario_filter,
+                        round,
+                    );
+                    let silent_diag = evaluate_current_sensitivity_from_history(
+                        &all_valid_runs,
+                        base_cm,
+                        state.profile,
+                        mousepad_surface,
+                        mousepad_glide,
+                    );
+                    let buckets = cluster_runs_into_buckets(&all_valid_runs);
+                    let verdict = fit_sensitivity_curve_at(&buckets, state.profile, Some(base_cm));
+                    // 只读视图模型：渲染层只消费该模型，二期替换算法提供方时无需改动 Hero 卡排版
+                    let hero_vm = build_sens_hero_viewmodel(&verdict);
+                    let weakest_octant = summarize_weakest_octant(&all_valid_runs);
+
+                    ui.horizontal_wrapped(|ui| {
+                        let grip_preset = find_grip_preset(grip_key);
+                        let scenario = if state.scenario_filter.is_empty() {
+                            "全部有效 3D 场景"
+                        } else {
+                            &state.scenario_filter
+                        };
+                        let hw_ctx = HardwareContextExport {
+                            target_game_profile: state.profile.objective_tag().to_string(),
+                            sens_scale_name: state.scale.display_name().to_string(),
+                            dpi: dpi_val,
+                            grip_style: grip_preset.zh_name.to_string(),
+                            mouse_model: mouse_summary.to_string(),
+                            mousepad: mousepad_summary.to_string(),
+                            scenario_scope: if state.round_started_ms.is_some() {
+                                let total: usize = buckets.iter().map(|b| b.total_runs).sum();
+                                format!("{scenario} · 仅本轮实验 · 有效 {total} 局")
+                            } else {
+                                scenario.to_owned()
+                            },
+                            current_in_game_sens: state
+                                .in_game_sens_text
+                                .trim()
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|v| v.is_finite() && (*v > 0.0 || (*v == 0.0 && state.scale.allows_zero_sens())))
+                                .or_else(|| {
+                                    from_cm_per_360_with_fov(
+                                        state.scale,
+                                        base_cm,
+                                        dpi_val as f64,
+                                        fov_val,
+                                    )
+                                }),
+                            effective_fov_deg: state.scale.requires_fov().then_some(fov_val),
+                            current_cm_per_360: base_cm,
+                            weakest_octant_summary: weakest_octant.clone(),
+                        };
+
+                        // 导出客观包到磁盘并定位文件（给网页端 AI / 本地 Agent）
+                        let export_btn = egui::Button::new(
+                            RichText::new(tr(
+                                lang,
+                                "导出客观 AI 裁判包 (.md)",
+                                "Export Objective AI Packet (.md)",
+                            ))
+                            .size(12.0)
+                            .bold()
+                            .color(palette::on_accent_text()),
+                        )
+                        .fill(palette::accent())
+                        .rounding(Rounding::same(8.0))
+                        .min_size(Vec2::new(0.0, 30.0));
+                        if ui.add(export_btn).on_hover_text(tr(
+                            lang,
+                            "【给玩家与 AI 教练用】把各档灵敏度的纯客观 3D 力学数据导出为 .md 文件并复制到剪贴板，方便发给网页端 Gemini / ChatGPT / Claude 或本地 AI 教练当你的灵敏度裁判。",
+                            "For players: export pure objective 3D sensitivity data as .md and copy to clipboard for Web AI (Gemini/ChatGPT/Claude) or local AI Coach.",
+                        )).clicked() {
+                            let md = build_objective_ai_sensitivity_packet(&hw_ctx, &buckets);
+                            match export_objective_sensitivity_packet_to_disk(save_dir, &md) {
+                                Ok(path) => {
+                                    ctx.copy_text(md);
+                                    state.feedback = Some((
+                                        true,
+                                        format!(
+                                            "{} ({})",
+                                            tr(
+                                                lang,
+                                                "已导出纯客观灵敏度包并复制到剪贴板",
+                                                "Objective packet exported & copied to clipboard",
                                             ),
-                                            Some(path),
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        state.feedback = Some((false, e, None));
-                                    }
+                                            path.file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("sens_audit.md")
+                                        ),
+                                        Some(path),
+                                    ));
+                                }
+                                Err(e) => {
+                                    state.feedback = Some((false, e, None));
                                 }
                             }
+                        }
 
-                            // 仅复制纯客观 Markdown 到剪贴板
-                            let copy_btn = egui::Button::new(
-                                RichText::new(tr(
-                                    lang,
-                                    "复制客观包给网页 AI",
-                                    "Copy Packet for Web AI",
-                                ))
-                                .size(12.0)
-                                .color(palette::TEXT_PRIMARY),
-                            )
-                            .fill(palette::BG_CARD)
-                            .stroke(Stroke::new(1.0, palette::BORDER))
-                            .rounding(Rounding::same(8.0))
-                            .min_size(Vec2::new(0.0, 30.0));
-                            if ui.add(copy_btn).on_hover_text(tr(
+                        // 仅复制纯客观 Markdown 到剪贴板
+                        let copy_btn = egui::Button::new(
+                            RichText::new(tr(
                                 lang,
-                                "【给玩家与网页 AI 用】一键复制纯客观灵敏度数据表格，直接粘贴到网页版 Gemini / ChatGPT / Claude 里，让外部大模型帮你做深度灵敏度复盘（不含本地主观推荐）。",
-                                "For players: copy pure objective sensitivity table and paste directly into Web Gemini / ChatGPT / Claude for unbiased AI review.",
-                            )).clicked() {
-                                let md = build_objective_ai_sensitivity_packet(&hw_ctx, &buckets);
-                                ctx.copy_text(md);
-                                state.feedback = Some((
-                                    true,
-                                    tr(
-                                        lang,
-                                        "已复制纯客观灵敏度裁判数据包，可直接粘贴给网页端 Gemini / ChatGPT / Claude！",
-                                        "Copied strictly objective sensitivity packet — paste directly into Web Gemini / ChatGPT / Claude!",
-                                    )
-                                    .to_string(),
-                                    None,
-                                ));
-                            }
-                        });
+                                "复制客观包给网页 AI",
+                                "Copy Packet for Web AI",
+                            ))
+                            .size(12.0)
+                            .color(palette::TEXT_PRIMARY),
+                        )
+                        .fill(palette::BG_CARD)
+                        .stroke(Stroke::new(1.0, palette::BORDER))
+                        .rounding(Rounding::same(8.0))
+                        .min_size(Vec2::new(0.0, 30.0));
+                        if ui.add(copy_btn).on_hover_text(tr(
+                            lang,
+                            "【给玩家与网页 AI 用】一键复制纯客观灵敏度数据表格，直接粘贴到网页版 Gemini / ChatGPT / Claude 里，让外部大模型帮你做深度灵敏度复盘（不含本地主观推荐）。",
+                            "For players: copy pure objective sensitivity table and paste directly into Web Gemini / ChatGPT / Claude for unbiased AI review.",
+                        )).clicked() {
+                            let md = build_objective_ai_sensitivity_packet(&hw_ctx, &buckets);
+                            ctx.copy_text(md);
+                            state.feedback = Some((
+                                true,
+                                tr(
+                                    lang,
+                                    "已复制纯客观灵敏度裁判数据包，可直接粘贴给网页端 Gemini / ChatGPT / Claude！",
+                                    "Copied strictly objective sensitivity packet — paste directly into Web Gemini / ChatGPT / Claude!",
+                                )
+                                .to_string(),
+                                None,
+                            ));
+                        }
                     });
 
                     // 操作反馈条（带一键定位导出文件）
@@ -4584,15 +4665,209 @@ mod tests {
         }
     }
 
+    fn click_sens_control(
+        frame: &mut impl FnMut(Vec<Event>) -> FullOutput,
+        label: &str,
+    ) -> FullOutput {
+        frame(vec![]);
+        let pos = frame(vec![])
+            .shapes
+            .into_iter()
+            .find_map(|c| match c.shape {
+                Shape::Text(t) if t.galley.text().contains(label) => {
+                    let pos = t.galley.rect.translate(t.pos.to_vec2()).center();
+                    assert!(c.clip_rect.contains(pos), "{label} 裁切");
+                    Some(pos)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("未找到 {label}"));
+        let click = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::default(),
+        };
+        frame(vec![Event::PointerMoved(pos)]);
+        frame(vec![click(true)]);
+        frame(vec![click(false)])
+    }
+
+    fn round_sessions(dir: &Path) -> Vec<SessionSummaryEntry> {
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.duration_sec = 60.0;
+        report.session_meta.integrity_check.telemetry_shots_fired = 100;
+        report.session_meta.integrity_check.official_shots_fired = 100;
+        report.session_meta.sensitivity = Some(SensitivityMeta {
+            cm_per_360: 35.0,
+            ..Default::default()
+        });
+        report
+            .flick_kinetics
+            .initial_landing_classification_pct
+            .on_target_initial = 75.0;
+        for (i, (scene, stamp, acc)) in [
+            ("Test", "2023-01-01T23:55:00Z", 10.0),
+            ("Test", "2023-01-01T23:59:59Z", 20.0), // 同秒截断，无法证明在点击之后
+            ("Test", "2023-01-01T23:59:59.500Z", 30.0), // 精确起点，本轮热身
+            ("Test", "2023-01-02T00:00:00Z", 80.0), // 下一整秒
+            ("Test", "2023-01-02T08:00:01+08:00", 100.0),
+            ("Test", "", 40.0),
+            ("Test", "invalid", 50.0),
+            ("Test", "2099-01-01T00:00:00Z", 60.0),
+            ("Other", "2023-01-02T00:00:00Z", 70.0),
+            ("Old", "2023-01-01T23:55:00Z", 10.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            report.session_meta.scenario_name = scene.into();
+            report.session_meta.timestamp_utc = stamp.into();
+            report.overall_summary.accuracy_pct = acc;
+            fs::write(
+                dir.join(format!("{i}.json")),
+                serde_json::to_vec(&report).unwrap(),
+            )
+            .unwrap();
+        }
+        let mut sessions = vec![];
+        crate::gui::data::scan_sessions_recursive_one_level(dir, &mut sessions);
+        sessions
+    }
+
+    #[test]
+    fn round_uses_recorded_starts_across_midnight_before_warmup_and_scenario_counts() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("sens-round-").unwrap();
+        let mut sessions = round_sessions(dir.path());
+        let start = parse_timestamp_utc_to_epoch_ms("2023-01-01T23:59:59.500Z").unwrap();
+        // 模拟历史报告全在本轮复制过，且缺少时间戳的列表行已回退至新的文件时间。
+        for entry in &mut sessions {
+            entry.modified_epoch_secs = start / 1000 + 1;
+            if parse_timestamp_utc_to_epoch_ms(&entry.timestamp_utc).is_none() {
+                entry.epoch_ms = entry.modified_epoch_secs * 1000;
+            }
+        }
+        let mut state = SensLabState::default();
+        assert_eq!(state.round_started_ms, None);
+        state.refresh_cache(&sessions);
+        let (runs, counts) = select_sens_runs(
+            &sessions,
+            &state.run_cache,
+            "Test",
+            Some(start..=start + 1500),
+        );
+        assert_eq!((counts["Test"], counts["Other"], counts["Old"]), (3, 1, 0));
+        let buckets = cluster_runs_into_buckets(&runs);
+        assert_eq!((runs.len(), buckets.len()), (3, 1));
+        assert_eq!(buckets[0].scored_runs, 2);
+        assert_eq!(buckets[0].accuracy_median_pct, 90.0);
+        assert_eq!(
+            select_sens_runs(&sessions, &state.run_cache, "", None)
+                .0
+                .len(),
+            10
+        );
+    }
+
+    #[test]
+    fn round_controls_filter_real_ladder_and_packet_then_restore_history() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("sens-round-ui-").unwrap();
+        let sessions = round_sessions(dir.path());
+        for zoom in [1.0, 1.35] {
+            let ctx = egui::Context::default();
+            crate::gui::theme::configure_visuals_and_fonts(&ctx);
+            let mut state = SensLabState {
+                scenario_filter: "Test".into(),
+                round_started_ms: parse_timestamp_utc_to_epoch_ms("2023-01-01T23:59:59.500Z"),
+                ..Default::default()
+            };
+            let mut frame = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(720.0, 3000.0) / zoom,
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    let actions = render_sens_lab_page(
+                        ctx,
+                        UiLang::En,
+                        dir.path(),
+                        &sessions,
+                        None,
+                        800,
+                        "cm360",
+                        103.0,
+                        "",
+                        "",
+                        "",
+                        "",
+                        "",
+                        &mut state,
+                    );
+                    assert!(actions.synced_profile.is_none());
+                })
+            };
+            let copy = "Copy Packet for Web AI";
+            let ladder_done = |out: &FullOutput| {
+                out.shapes.iter().any(|c| {
+                    matches!(&c.shape, Shape::Text(t) if t.galley.text().contains("Scored 2/2 · Done"))
+                })
+            };
+            let scoped = click_sens_control(&mut frame, copy);
+            assert!(ladder_done(&scoped));
+            let bounds = |prefix: &str| {
+                scoped
+                    .shapes
+                    .iter()
+                    .find_map(|c| match &c.shape {
+                        Shape::Text(t) if t.galley.text().starts_with(prefix) => {
+                            Some(t.galley.rect.translate(t.pos.to_vec2()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert!(!bounds("Show All History").intersects(bounds("This round only")));
+            let md = scoped.platform_output.copied_text;
+            assert!(md.contains("Test · 仅本轮实验 · 有效 3 局"));
+            assert!(md.contains("| 35.00 | 2 (3) | 90.0%"));
+            assert!(!md.contains("2023-01"));
+            click_sens_control(&mut frame, "Show All History");
+            let all = click_sens_control(&mut frame, copy)
+                .platform_output
+                .copied_text;
+            assert!(all.contains("| 35.00 | 7 (8) |"));
+            assert!(!all.contains("仅本轮实验"));
+            click_sens_control(&mut frame, "Start New Round");
+            let fresh = click_sens_control(&mut frame, copy);
+            assert!(fresh
+                .platform_output
+                .copied_text
+                .contains("Test · 仅本轮实验 · 有效 0 局"));
+            assert!(!ladder_done(&fresh));
+            click_sens_control(&mut frame, "Show All History");
+            assert_eq!(
+                click_sens_control(&mut frame, copy)
+                    .platform_output
+                    .copied_text,
+                all
+            );
+            assert_eq!(state.round_started_ms, None);
+            assert_eq!(state.scenario_filter, "Test");
+        }
+    }
+
     #[test]
     fn objective_export_buttons_fit_narrow_viewports() {
         for lang in [UiLang::Zh, UiLang::En] {
-            for (width, scale) in [(1360.0, 1.0), (520.0, 1.35), (480.0, 1.5)] {
+            for (width, scale) in [(1360.0, 1.0), (640.0, 1.5), (520.0, 1.35), (480.0, 1.5)] {
                 let ctx = egui::Context::default();
                 crate::gui::theme::configure_visuals_and_fonts(&ctx);
                 crate::gui::settings::apply_ui_font_scale_for_test(&ctx, scale);
-                let mut state = SensLabState::default();
-                let mut frame = || {
+                let frame = |state: &mut SensLabState| {
                     let input = RawInput {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 620.0))),
                         ..Default::default()
@@ -4600,23 +4875,26 @@ mod tests {
                     ctx.run(input, |ctx| {
                         render_sens_lab_page(
                             ctx, lang, Path::new("."), &[], None, 1600, "Quake",
-                            100.0, "", "", "", "", "", &mut state,
+                            100.0, "", "", "", "", "", state,
                         );
                     })
                 };
-                frame();
-                let out = frame();
-                for label in [
-                    tr(lang, "导出客观 AI 裁判包 (.md)", "Export Objective AI Packet (.md)"),
-                    tr(lang, "复制客观包给网页 AI", "Copy Packet for Web AI"),
-                ] {
-                    let visible = out.shapes.iter().any(|s| match &s.shape {
-                        Shape::Text(t) if t.galley.text() == label => s.clip_rect
-                            .expand(1.0)
-                            .contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
-                        _ => false,
-                    });
-                    assert!(visible, "{lang:?} {width}pt {scale}x 按钮 {label} 缺失或被裁切");
+                for round_started_ms in [None, Some(1_705_869_523_512)] {
+                    let mut state = SensLabState { round_started_ms, ..Default::default() };
+                    frame(&mut state);
+                    let out = frame(&mut state);
+                    for label in [
+                        tr(lang, "导出客观 AI 裁判包 (.md)", "Export Objective AI Packet (.md)"),
+                        tr(lang, "复制客观包给网页 AI", "Copy Packet for Web AI"),
+                    ] {
+                        let visible = out.shapes.iter().any(|s| match &s.shape {
+                            Shape::Text(t) if t.galley.text() == label => s.clip_rect
+                                .expand(1.0)
+                                .contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
+                            _ => false,
+                        });
+                        assert!(visible, "{lang:?} {width}pt {scale}x 按钮 {label} 缺失或被裁切");
+                    }
                 }
             }
         }
@@ -4653,19 +4931,7 @@ mod tests {
                     assert!(actions.synced_profile.is_none());
                 })
             };
-            frame(vec![]);
-            let pos = frame(vec![]).shapes.into_iter().find_map(|c| match c.shape {
-                Shape::Text(t) if t.galley.text().contains("Use Live") => {
-                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
-                }
-                _ => None,
-            }).unwrap();
-            frame(vec![Event::PointerMoved(pos)]);
-            for pressed in [true, false] {
-                frame(vec![Event::PointerButton {
-                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::default(),
-                }]);
-            }
+            click_sens_control(&mut frame, "Use Live");
             assert_eq!(state.base_cm, 35.5);
             assert_eq!(state.effective_fov(), 90.25);
         }

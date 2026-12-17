@@ -5,6 +5,7 @@
 use eframe::egui::{self, *};
 
 use crate::gui::app::{TabSharedContext, TelemetryTab};
+use crate::gui::data::is_beam_tick_session;
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::local_insights::FocusYAxisHint;
 use crate::gui::tabs::*;
@@ -78,6 +79,18 @@ impl ShotSort {
 // Tab 5: 局内 60s 逐发时序波形图与全字段详情表 (Timeline & Shot Inspector)
 // ============================================================================
 
+// 只读取逐发报告的扇区。3D 局记录起点到主拉枪结束时目标的方向，不是准心实际轨迹。
+const FLICK_DIRECTIONS: [(&str, &str, &str); 8] = [
+    ("E", "右 E", "Right E"),
+    ("NE", "右上 NE", "Up-right NE"),
+    ("N", "上 N", "Up N"),
+    ("NW", "左上 NW", "Up-left NW"),
+    ("W", "左 W", "Left W"),
+    ("SW", "左下 SW", "Down-left SW"),
+    ("S", "下 S", "Down S"),
+    ("SE", "右下 SE", "Down-right SE"),
+];
+
 /// 官方时长可能略短于末发。显示上界按滑杆的 0.1 秒精度向上取整，避免拖到头仍漏掉末发。
 fn timeline_end_sec(report: &AiCoachSessionReport) -> f32 {
     let end = std::iter::once(report.session_meta.duration_sec)
@@ -90,6 +103,7 @@ fn timeline_end_sec(report: &AiCoachSessionReport) -> f32 {
 pub(crate) struct TimelineInspectorTab {
     y_axis: TimelineYAxis,
     filter: ShotFilter,
+    direction: Option<&'static str>,
     sort: ShotSort,
     time_window_sec: [f32; 2],
     decimate_waveform: bool,
@@ -100,6 +114,7 @@ impl Default for TimelineInspectorTab {
         Self {
             y_axis: TimelineYAxis::TotalTimeMs,
             filter: ShotFilter::All,
+            direction: None,
             sort: ShotSort::IdAsc,
             time_window_sec: [0.0, 60.0],
             decimate_waveform: true,
@@ -108,6 +123,69 @@ impl Default for TimelineInspectorTab {
 }
 
 impl TimelineInspectorTab {
+    fn reset_filters(&mut self) {
+        self.filter = ShotFilter::All;
+        self.direction = None;
+    }
+
+    fn matches(&self, shot: &ShotEventRecord) -> bool {
+        self.filter.matches(shot) && self.direction.is_none_or(|d| shot.direction_sector == d)
+    }
+
+    fn render_filters(&mut self, ui: &mut Ui, report: &AiCoachSessionReport, lang: UiLang) {
+        let click = !is_beam_tick_session(report);
+        let has_sector =
+            |d: &str| click && report.shot_events.iter().any(|s| s.direction_sector == d);
+        // 切到无此扇区的报告时，不能留下不可撤销的隐藏条件。
+        if self.direction.is_some_and(|d| !has_sector(d)) {
+            self.direction = None;
+        }
+        ui.horizontal_wrapped(|ui| {
+            // ComboBox 内部使用不换行的横排容器，置首让后面的单项按钮自然换行。
+            let mut choices = FLICK_DIRECTIONS
+                .into_iter()
+                .filter(|(d, _, _)| has_sector(d))
+                .peekable();
+            if choices.peek().is_some() {
+                let label = tr(lang, "拉枪方向", "Flick");
+                let value = self.direction.unwrap_or(tr(lang, "全部", "All"));
+                egui::ComboBox::from_id_source("timeline_flick_direction")
+                    .selected_text(format!("{label}: {value}"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.direction,
+                            None,
+                            tr(lang, "全部方向", "All directions"),
+                        );
+                        for (d, zh, en) in choices {
+                            ui.selectable_value(&mut self.direction, Some(d), tr(lang, zh, en));
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr(
+                        lang,
+                        "按报告记录的扇区筛选。3D 局从拉枪起点指向主拉枪结束时的目标，不是目标运动或脱靶偏移方向。",
+                        "Uses the recorded sector. In 3D runs it points from the starting aim to the target at the end of the primary flick, not the target’s motion or miss offset.",
+                    ));
+            }
+            ui.label(
+                RichText::new(tr(lang, "筛选:", "Filter:"))
+                    .size(12.0)
+                    .color(palette::TEXT_SECONDARY),
+            );
+            for f in [
+                ShotFilter::All,
+                ShotFilter::HitsOnly,
+                ShotFilter::MissesOnly,
+                ShotFilter::OvershootOnly,
+                ShotFilter::UndershootOnly,
+                ShotFilter::HighClickDrift,
+            ] {
+                ui.selectable_value(&mut self.filter, f, f.label_i18n(lang));
+            }
+        });
+    }
+
     /// 外部卡片点击问题发号时调用：自动切换到对应诊断纵轴，并将时间窗口聚焦到该发前后 ±4 秒。
     pub(crate) fn focus_shot(
         &mut self,
@@ -115,7 +193,7 @@ impl TimelineInspectorTab {
         axis_hint: FocusYAxisHint,
         report: &AiCoachSessionReport,
     ) {
-        self.filter = ShotFilter::All;
+        self.reset_filters();
         self.sort = ShotSort::IdAsc;
         self.y_axis = match axis_hint {
             FocusYAxisHint::TotalTimeMs => TimelineYAxis::TotalTimeMs,
@@ -154,11 +232,31 @@ impl TelemetryTab for TimelineInspectorTab {
     ) {
         let lang = ctx_state.lang;
 
+        // 其他页也能直接选中某发。先让外部选中项可见，再响应本页新的筛选。
+        if let Some(id) = *ctx_state.selected_shot_id {
+            if report
+                .shot_events
+                .iter()
+                .find(|s| s.shot_id == id)
+                .is_some_and(|s| !self.matches(s))
+            {
+                self.reset_filters();
+            }
+        }
+        self.render_filters(ui, report, lang);
+        ui.add_space(6.0);
         let max_dur = timeline_end_sec(report);
+        // 图表、前后跳转、详情表共用同一批事件。图表再按时间窗裁剪，仅详情表按列排序。
+        let mut rows: Vec<_> = report
+            .shot_events
+            .iter()
+            .filter(|s| self.matches(s))
+            .collect();
+
         // 若从即时诊断卡片点击跳转或选中了某发，在顶部高亮展示该发焦点检查条
         if let Some(sel_id) = *ctx_state.selected_shot_id {
-            if let Some(idx) = report.shot_events.iter().position(|s| s.shot_id == sel_id) {
-                let s = &report.shot_events[idx];
+            if let Some(idx) = rows.iter().position(|s| s.shot_id == sel_id) {
+                let s = rows[idx];
                 let total_ms =
                     s.ttfm_ms + s.primary_flick_ms + s.micro_corr_ms + s.trigger_delay_ms;
                 egui::Frame::none()
@@ -206,14 +304,12 @@ impl TelemetryTab for TimelineInspectorTab {
                             if idx > 0
                                 && ui.small_button(tr(lang, "← 上一发", "← Prev")).clicked()
                             {
-                                *ctx_state.selected_shot_id =
-                                    Some(report.shot_events[idx - 1].shot_id);
+                                *ctx_state.selected_shot_id = Some(rows[idx - 1].shot_id);
                             }
-                            if idx + 1 < report.shot_events.len()
+                            if idx + 1 < rows.len()
                                 && ui.small_button(tr(lang, "下一发 →", "Next →")).clicked()
                             {
-                                *ctx_state.selected_shot_id =
-                                    Some(report.shot_events[idx + 1].shot_id);
+                                *ctx_state.selected_shot_id = Some(rows[idx + 1].shot_id);
                             }
                             if ui.small_button(tr(lang, "查看全时段", "Full Run")).clicked() {
                                 self.time_window_sec = [0.0, max_dur];
@@ -224,6 +320,8 @@ impl TelemetryTab for TimelineInspectorTab {
                         });
                     });
                 ui.add_space(8.0);
+            } else {
+                *ctx_state.selected_shot_id = None;
             }
         }
 
@@ -315,7 +413,7 @@ impl TelemetryTab for TimelineInspectorTab {
                     }
                 });
                 ui.add_space(6.0);
-                self.draw_timeline_chart(ui, report, max_dur, ctx_state);
+                self.draw_timeline_chart(ui, report, &rows, max_dur, ctx_state);
             },
         );
 
@@ -332,22 +430,6 @@ impl TelemetryTab for TimelineInspectorTab {
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(tr(lang, "筛选:", "Filter:"))
-                            .size(12.0)
-                            .color(palette::TEXT_SECONDARY),
-                    );
-                    for f in [
-                        ShotFilter::All,
-                        ShotFilter::HitsOnly,
-                        ShotFilter::MissesOnly,
-                        ShotFilter::OvershootOnly,
-                        ShotFilter::UndershootOnly,
-                        ShotFilter::HighClickDrift,
-                    ] {
-                        ui.selectable_value(&mut self.filter, f, f.label_i18n(lang));
-                    }
-                    ui.add_space(14.0);
-                    ui.label(
                         RichText::new(tr(lang, "排序:", "Sort:"))
                             .size(12.0)
                             .color(palette::TEXT_SECONDARY),
@@ -362,12 +444,6 @@ impl TelemetryTab for TimelineInspectorTab {
                     }
                 });
                 ui.add_space(6.0);
-
-                let mut rows: Vec<&ShotEventRecord> = report
-                    .shot_events
-                    .iter()
-                    .filter(|s| self.filter.matches(s))
-                    .collect();
 
                 match self.sort {
                     ShotSort::IdAsc => rows.sort_by_key(|s| s.shot_id),
@@ -536,6 +612,7 @@ impl TimelineInspectorTab {
         &self,
         ui: &mut egui::Ui,
         report: &AiCoachSessionReport,
+        rows: &[&ShotEventRecord],
         full_dur: f32,
         ctx_state: &mut TabSharedContext<'_>,
     ) {
@@ -553,29 +630,43 @@ impl TimelineInspectorTab {
             Pos2::new(rect.max.x - 18.0, rect.max.y - 32.0),
         );
 
-        if report.shot_events.is_empty() {
+        let x_min = self.time_window_sec[0].clamp(0.0, full_dur - 0.5);
+        let x_max = self.time_window_sec[1].clamp(x_min + 0.5, full_dur);
+
+        // 仅收集当前时间窗口且符合筛选条件的事件
+        let mut window_shots: Vec<&ShotEventRecord> = rows
+            .iter()
+            .copied()
+            .filter(|s| {
+                let ts = (s.t_ms / 1000.0) as f32;
+                ts >= x_min && ts <= x_max
+            })
+            .collect();
+        if window_shots.is_empty() {
+            let message = if report.shot_events.is_empty() {
+                tr(lang, "暂无逐发事件数据", "No shot event data")
+            } else if rows.is_empty() {
+                tr(
+                    lang,
+                    "没有符合筛选条件的记录",
+                    "No shots match these filters",
+                )
+            } else {
+                tr(
+                    lang,
+                    "当前时间窗内无匹配记录，可查看全时段",
+                    "No matches in this window. Try Full.",
+                )
+            };
             painter.text(
                 plot_rect.center(),
                 Align2::CENTER_CENTER,
-                tr(lang, "暂无逐发事件数据", "No shot event data"),
+                message,
                 FontId::proportional(13.0),
                 palette::TEXT_MUTED,
             );
             return;
         }
-
-        let x_min = self.time_window_sec[0].clamp(0.0, full_dur - 0.5);
-        let x_max = self.time_window_sec[1].clamp(x_min + 0.5, full_dur);
-
-        // 仅收集当前时间窗口且符合筛选条件的事件
-        let mut window_shots: Vec<&ShotEventRecord> = report
-            .shot_events
-            .iter()
-            .filter(|s| {
-                let ts = (s.t_ms / 1000.0) as f32;
-                ts >= x_min && ts <= x_max && self.filter.matches(s)
-            })
-            .collect();
         window_shots.sort_by(|a, b| a.t_ms.total_cmp(&b.t_ms));
 
         let mut y_max = window_shots
@@ -609,7 +700,7 @@ impl TimelineInspectorTab {
         );
 
         // 连续跟靶 / 无击杀场景（光束武器逐 tick 间隔 ~10ms/20ms 或低耗时）自动提示：避免被误读为单发点击反应耗时
-        if matches!(self.y_axis, TimelineYAxis::TotalTimeMs) && !window_shots.is_empty() {
+        if matches!(self.y_axis, TimelineYAxis::TotalTimeMs) {
             let mut totals: Vec<f32> = window_shots.iter().map(|s| self.y_axis.extract(s)).collect();
             totals.sort_by(|a, b| a.total_cmp(b));
             let med = totals[totals.len() / 2];
@@ -726,11 +817,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flick_direction_intersects_result_without_guessing_missing_sectors() {
+        let mut tab = TimelineInspectorTab {
+            filter: ShotFilter::MissesOnly,
+            ..Default::default()
+        };
+        for (d, _, _) in FLICK_DIRECTIONS {
+            tab.direction = Some(d);
+            let mut shot = ShotEventRecord {
+                direction_sector: d.into(),
+                ..Default::default()
+            };
+            assert!(tab.matches(&shot));
+            shot.is_hit = true;
+            assert!(!tab.matches(&shot));
+            shot.is_hit = false;
+            for other in ["E", "NE", "UNKNOWN", ""] {
+                shot.direction_sector = other.into();
+                assert_eq!(tab.matches(&shot), d == other);
+            }
+        }
+        tab.direction = None;
+        assert!(tab.matches(&ShotEventRecord::default()));
+    }
+
+    #[test]
+    fn external_focus_restores_both_filters_and_time_window() {
+        let mut tab = TimelineInspectorTab {
+            direction: Some("NW"),
+            filter: ShotFilter::OvershootOnly,
+            ..Default::default()
+        };
+        let report = AiCoachSessionReport {
+            shot_events: vec![ShotEventRecord {
+                shot_id: 42,
+                t_ms: 5000.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        tab.focus_shot(42, FocusYAxisHint::RadialError, &report);
+        assert!(tab.matches(&report.shot_events[0]));
+        assert_eq!(tab.filter, ShotFilter::All);
+        assert_eq!(tab.direction, None);
+        assert_eq!(tab.time_window_sec, [1.0, 9.0]);
+    }
+
+    #[test]
     fn full_window_and_focus_include_recorded_shots_after_the_official_end() {
         let mut report = AiCoachSessionReport::default();
         report.session_meta.duration_sec = 60.0;
         report.shot_events.push(ShotEventRecord {
             shot_id: 3,
+            direction_sector: "NE".into(),
             t_ms: 60_200.0,
             ..Default::default()
         });
@@ -743,5 +882,57 @@ mod tests {
         report.shot_events[0].t_ms = f64::INFINITY;
         assert_eq!(timeline_end_sec(&report), 60.0);
         assert_eq!(report.session_meta.duration_sec, 60.0);
+    }
+
+    #[test]
+    fn narrow_filter_bar_resets_absent_and_beam_directions() {
+        for lang in [UiLang::Zh, UiLang::En] {
+            for zoom in [1.0, 1.35] {
+                let ctx = egui::Context::default();
+                crate::gui::theme::configure_visuals_and_fonts(&ctx);
+                ctx.set_zoom_factor(zoom);
+                let _ = ctx.run(Default::default(), |_| {});
+                for (d, beam, expected) in [
+                    ("NW", false, Some("NW")),
+                    ("NE", false, None),
+                    ("UNKNOWN", false, None),
+                    ("NW", true, None),
+                ] {
+                    let mut tab = TimelineInspectorTab {
+                        direction: Some("NW"),
+                        filter: ShotFilter::UndershootOnly,
+                        ..Default::default()
+                    };
+                    let report = AiCoachSessionReport {
+                        shot_events: vec![ShotEventRecord {
+                            direction_sector: d.into(),
+                            ..Default::default()
+                        }],
+                        is_beam_tracking_session: beam,
+                        ..Default::default()
+                    };
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            vec2(720.0, 840.0) / zoom,
+                        )),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let right = ui.max_rect().right();
+                            tab.render_filters(ui, &report, lang);
+                            assert!(
+                                ui.min_rect().right() <= right + 1.0,
+                                "{lang:?} {zoom} {d} {beam} {:?} > {right}",
+                                ui.min_rect()
+                            );
+                        });
+                    });
+                    assert_eq!(tab.direction, expected);
+                    assert_eq!(tab.filter, ShotFilter::UndershootOnly);
+                }
+            }
+        }
     }
 }
