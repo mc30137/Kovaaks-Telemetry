@@ -188,3 +188,66 @@ class EvidenceTests(unittest.TestCase):
         tr = {"applicable": True, "velocity_gain_mean": 1.1, "reversal_reaction_latency_ms_avg": 122}
         self.assertEqual(coach._tracking_gain(tr), 1.1)
         self.assertEqual(coach._reversal_latency(tr), 122)
+
+    def test_mcp_replay_requires_matching_scenario_and_start(self):
+        data = report(ts="2023-11-14T22:13:20.000Z", beam=True)
+        data["replay_file"] = "test.replay.json"
+        folder = self.exports / "2023-11-14"
+        folder.mkdir()
+        path = folder / "test.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        fallback = self.root / "output" / "sessions" / folder.name
+        fallback.mkdir(parents=True)
+        replay = {
+            "replay_version": "1.0.0", "scenario_name": "Pasu",
+            "session_start_utc_ms": START, "duration_ms": 8,
+            "frames": [[0, 0, 0, 0, [], []], [8, 0, 0, 0, [], []]],
+            "events": [{"event_kind": 2, "t_offset_ms": 8, "target_uid": 1}],
+        }
+        with patch.object(mcp, "project_root", return_value=self.root):
+            for target in (folder, fallback):
+                companion = target / data["replay_file"]
+                for change in ({}, {"scenario_name": "Pasu Small"},
+                               {"session_start_utc_ms": START + 60_000},
+                               {"replay_version": "0.5.1"}, {"frames": []}):
+                    with self.subTest(source=target.parent.name, change=change):
+                        companion.write_text(json.dumps({**replay, **change}), encoding="utf-8")
+                        result = mcp.read_telemetry_data(str(path), replay_tier="L2")
+                        self.assertEqual(result["status"], "ok")
+                        self.assertEqual(result["replay_file"]["exists"], not change)
+                        if change:
+                            self.assertNotIn("ai_digest", result["replay_file"])
+                            self.assertTrue(result["warnings"])
+                        else:
+                            pacing = result["replay_file"]["ai_digest"]["pacing_2s_windows"]
+                            self.assertEqual(pacing[0]["kills"], 1)
+                companion.unlink()
+
+    def test_mcp_and_web_brief_distinguish_missing_and_zero_tracking(self):
+        data = report(beam=True)
+        tracking = data["tracking_analysis"]
+        tracking["directional_8way"] = {
+            "E": {"sample_frames": 100, "time_on_target_pct": 70,
+                  "velocity_gain_mean": 0.0, "lag_pct": 100.0},
+            "W": {"sample_frames": 100, "time_on_target_pct": 90,
+                  "velocity_gain_mean": 0.0, "lag_pct": 0.0},
+        }
+        with patch.object(mcp, "project_root", return_value=self.root):
+            for quartiles, gain, reversal in ((None, None, 0), ([0, 0], 0, 0), (None, 1.1, 122)):
+                with self.subTest(gain=gain, reversal=reversal):
+                    tracking.update(velocity_gain_p25_p75=quartiles, velocity_gain_mean=gain or 0,
+                                    reversal_reaction_latency_ms_avg=reversal)
+                    self.write(data)
+                    result = mcp.read_telemetry_data("exported_sessions/test.json")
+                    metrics = result["tracking_analysis"]
+                    self.assertEqual(metrics["velocity_gain_mean"], gain)
+                    self.assertEqual(metrics["reversal_reaction_latency_ms_avg"], reversal or None)
+                    sectors = metrics["directional_8way"]
+                    self.assertEqual(sectors["weakest"]["velocity_gain_mean"], 0)
+                    self.assertIsNone(sectors["strongest"]["velocity_gain_mean"])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(coach.cmd_exported_brief(no_mark=True), 0)
+        line = next(line for line in out.getvalue().splitlines() if "跟枪八方向扇区" in line)
+        self.assertIn("Gain 0.00x", line)
+        self.assertIn("Gain —", line)

@@ -1,4 +1,4 @@
-//! 真实种子 + 规则变异 离线对局压测机（QA 基建 · `qa/QA_PLAN.md` §4.2 C 套件）。
+//! 离线对局压测：从归档场景提取种子，按固定规则变异。
 //!
 //! 语料来源：
 //! - **真实种子**：`tests/fixtures/scenarios/` 中的真实 `.sce`（由 `scripts/sync_playlist_scenarios.py` 归档），
@@ -858,7 +858,7 @@ fn assert_json_roundtrip(label: &str, report: &AiCoachSessionReport) {
     );
     // 注意：`serde_json` 未启用 `float_roundtrip` 特性时，反序列化 f64 允许出现 1 ULP 偏差
     // （`Cargo.toml: serde_json = "1.0"` 无 `features`），因此**禁止对 f64 做位级相等断言**，
-    // 改用相对容差；整数 / 布尔 / 长度字段仍做严格相等。详见 `qa/BUG_PATTERNS.md` BUG-PATTERN-13。
+    // 改用相对容差；整数 / 布尔 / 长度字段仍做严格相等（BUG-PATTERN-13）。
     let back_dur = back.session_meta.duration_sec;
     let orig_dur = report.session_meta.duration_sec;
     let tol = 1e-9 * orig_dur.abs().max(1.0);
@@ -1554,7 +1554,7 @@ fn stress_e_truncated_sce_files_never_panic() {
 }
 
 // ===========================================================================
-// 盲区 1 互为约束对（`QA_PLAN.md` §3 盲区 1）
+// 成对验证：间歇高频点射不误判为光束，连续高频光束不漏判。
 // ===========================================================================
 
 /// **回归守卫（QA-BUG-005 已修复）**：高频 burst + 秒级停火不得被判为连续光束。

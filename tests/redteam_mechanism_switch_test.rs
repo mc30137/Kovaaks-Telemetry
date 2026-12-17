@@ -21,7 +21,7 @@
 
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use kovaaks_telemetry::analyze_session;
 use kovaaks_telemetry::gui::data::parse_timestamp_utc_to_epoch_ms;
@@ -36,15 +36,15 @@ use kovaaks_telemetry::types::{
 /// 本机真实慢放光束会话（`SmoothBot Invincible Goated 75%`）。
 /// 该局由 v1.3.8 之前的二进制导出（`duration_sec = 45.0` 未做 time_scale 还原、
 /// `is_beam_tracking_session = false`），其 `shot_events` 保留了完整的真实开火事件时间轴。
-fn real_slowmo_beam_session_path() -> Option<PathBuf> {
-    // 按需提供未公开的慢放样本；不在代码中固化训练时间和文件名。
+fn load_slowmo_beam_report() -> Option<AiCoachSessionReport> {
+    // 未配置时允许公开仓独立测试；已配置的样本不可用时，不能把跳过计作通过。
     let path = PathBuf::from(std::env::var_os("KOVAAKS_SLOWMO_FIXTURE")?);
-    path.is_file().then_some(path)
-}
-
-fn load_real_report(path: &Path) -> Option<AiCoachSessionReport> {
-    let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<AiCoachSessionReport>(&text).ok()
+    assert!(
+        path.is_file(),
+        "KOVAAKS_SLOWMO_FIXTURE 已设置，但未指向有效文件"
+    );
+    let text = fs::read_to_string(path).expect("无法读取 KOVAAKS_SLOWMO_FIXTURE");
+    Some(serde_json::from_str(&text).expect("KOVAAKS_SLOWMO_FIXTURE 不是有效的会话报告"))
 }
 
 // ---------------------------------------------------------------------------
@@ -155,12 +155,9 @@ fn build_burst_fire_times(
 
 #[test]
 fn real_slowmo_beam_timeline_must_still_be_detected_as_beam() {
-    let Some(path) = real_slowmo_beam_session_path() else {
-        println!("[SKIP] 未找到真实慢放光束会话，跳过");
+    let Some(report) = load_slowmo_beam_report() else {
+        println!("[SKIP] 未设置 KOVAAKS_SLOWMO_FIXTURE，跳过慢放样本回归");
         return;
-    };
-    let Some(report) = load_real_report(&path) else {
-        panic!("真实会话 JSON 反序列化失败：{}", path.display());
     };
 
     let fire_times: Vec<f64> = report.shot_events.iter().map(|s| s.t_ms).collect();
@@ -487,8 +484,7 @@ fn cold_start_timestamp_parser_must_never_panic_on_external_input() {
 fn legacy_session_json_missing_later_added_fields_must_still_load() {
     // 合成旧版结构快照；不读取或提交个人对局，夹具缺失时直接编译失败。
     let text = include_str!("fixtures/synthetic_legacy_session.json");
-    let mut v: serde_json::Value =
-        serde_json::from_str(text).expect("旧版合成会话必须是合法 JSON");
+    let mut v: serde_json::Value = serde_json::from_str(text).expect("旧版合成会话必须是合法 JSON");
 
     // 顶层后加字段
     for key in ["is_beam_tracking_session", "replay_file"] {

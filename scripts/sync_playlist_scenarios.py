@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """游玩清单解析 + `.sce` 自动归档脚本（QA 基建，零第三方依赖，Python 3.8+）。
 
-职责（对应 `qa/QA_PLAN.md` §2 / §4.2 A 套件的语料准备）：
+为 `qa/sce_census.py` 和 `tests/sce_bulk_parse_test.rs` 准备场景语料：
 
 1. 读取本机 KovaaK's 游玩清单目录中的**全部**清单 JSON（含 `PlaylistInProgress.json`），
    容忍字段缺失，提取并按项目同款归一化规则（仅 ASCII 字母数字转小写）去重全部项目名，

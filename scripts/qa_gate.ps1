@@ -297,7 +297,7 @@ $report = [ordered]@{
         still_failing = $probeFailures
         bug_ids       = $probeBugIds
         probe_to_bug  = $probeToBug
-        note          = '探针失败不判定门禁失败；对应缺陷登记在 qa/bug_queue.md'
+        note          = '探针失败不判定门禁失败；详细输出见 qa/logs/gate_probes_*.log'
     }
 }
 $reportPath = Join-Path $repoRoot 'qa\last_gate_report.json'
@@ -307,7 +307,7 @@ Write-Host ("总体结论：{0}" -f $overall)
 Write-Host ("报告：{0}" -f $reportPath)
 if ($probeFailures.Count -gt 0) {
     Write-Host ''
-    Write-Host '仍未修复的已知缺陷探针（详见 qa/bug_queue.md）：'
+    Write-Host '仍未修复的已知缺陷探针（详见 qa/logs/gate_probes_*.log）：'
     $probeFailures | ForEach-Object { Write-Host "  - $_" }
 }
 exit $(if ($script:overallFail) { 1 } else { 0 })
