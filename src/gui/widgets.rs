@@ -14,7 +14,7 @@ use std::path::Path;
 
 use eframe::egui::{self, *};
 
-use crate::gui::data::is_continuous_beam_tracking;
+use crate::gui::data::{has_tracking_gain, is_continuous_beam_tracking};
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::theme::{palette, type_scale, RichTextExt};
 use crate::types::*;
@@ -1662,6 +1662,22 @@ pub(crate) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 // 跟靶同步动力学共用视图（Tab 3 / Tab 4 在连续光束跟靶会话下复用）
 // ============================================================================
 
+pub(crate) fn tracking_gain_text(t: &TrackingAnalysis) -> String {
+    if has_tracking_gain(t) {
+        format!("{:.3}x", t.velocity_gain_mean)
+    } else {
+        "—".to_string()
+    }
+}
+
+pub(crate) fn tracking_reversal_text(t: &TrackingAnalysis) -> String {
+    if t.reversal_reaction_latency_ms_avg > 0.0 {
+        format!("{:.1} ms", t.reversal_reaction_latency_ms_avg)
+    } else {
+        "—".to_string()
+    }
+}
+
 pub(crate) fn draw_tracking_analysis_section(
     ui: &mut egui::Ui,
     report: &AiCoachSessionReport,
@@ -1687,9 +1703,9 @@ pub(crate) fn draw_tracking_analysis_section(
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!(
-                "{}: {:.3}  {}",
+                "{}: {}  {}",
                 tr(lang, "速度增益 (Velocity Gain Mean)", "Velocity Gain Mean"),
-                tr_data.velocity_gain_mean,
+                tracking_gain_text(tr_data),
                 match tr_data.velocity_gain_p25_p75 {
                     Some([p25, p75]) => format!("[P25–P75: {:.3} ~ {:.3}]", p25, p75),
                     None => String::new(),
@@ -1742,13 +1758,15 @@ pub(crate) fn draw_tracking_analysis_section(
     );
 
     // Mean 指针
-    let x_mean = map_gain(tr_data.velocity_gain_mean);
-    painter.circle_filled(Pos2::new(x_mean, bar_rect.center().y), 5.0, palette::GOLD);
-    painter.circle_stroke(
-        Pos2::new(x_mean, bar_rect.center().y),
-        5.0,
-        Stroke::new(1.5, palette::BG_CANVAS),
-    );
+    if has_tracking_gain(tr_data) {
+        let x_mean = map_gain(tr_data.velocity_gain_mean);
+        painter.circle_filled(Pos2::new(x_mean, bar_rect.center().y), 5.0, palette::GOLD);
+        painter.circle_stroke(
+            Pos2::new(x_mean, bar_rect.center().y),
+            5.0,
+            Stroke::new(1.5, palette::BG_CANVAS),
+        );
+    }
     painter.text(
         Pos2::new(bar_rect.min.x + 8.0, bar_rect.center().y),
         Align2::LEFT_CENTER,
@@ -1769,7 +1787,7 @@ pub(crate) fn draw_tracking_analysis_section(
         render_kpi_card(
             &mut cols[0],
             tr(lang, "折返反应延迟", "Reversal Latency"),
-            &format!("{:.1} ms", tr_data.reversal_reaction_latency_ms_avg),
+            &tracking_reversal_text(tr_data),
             tr(
                 lang,
                 "目标变向后的平均反应时间",
@@ -1841,19 +1859,19 @@ pub(crate) fn render_tracking_view_switch(
             ),
             if lang == UiLang::Zh {
                 format!(
-                    "光束武器逐 tick 记火（{} 条事件）会把每次 tick 误算成一次甩枪。本视图改展示速度增益 Gain {:.3}、折返延迟 {:.1} ms、稳态 RMSE {:.3}°、在靶率 {:.1}%。",
+                    "光束武器逐 tick 记火（{} 条事件）会把每次 tick 误算成一次甩枪。本视图改展示速度增益 Gain {}、折返延迟 {}、稳态 RMSE {:.3}°、在靶率 {:.1}%。",
                     report.shot_events.len(),
-                    tr_data.velocity_gain_mean,
-                    tr_data.reversal_reaction_latency_ms_avg,
+                    tracking_gain_text(tr_data),
+                    tracking_reversal_text(tr_data),
                     tr_data.steady_state_rmse_deg,
                     tr_data.time_on_target_pct
                 )
             } else {
                 format!(
-                    "Beam per-tick logging ({} events) cannot be segmented as flicks. Showing Gain {:.3}, Reversal {:.1} ms, RMSE {:.3}°, On-Target {:.1}%.",
+                    "Beam per-tick logging ({} events) cannot be segmented as flicks. Showing Gain {}, Reversal {}, RMSE {:.3}°, On-Target {:.1}%.",
                     report.shot_events.len(),
-                    tr_data.velocity_gain_mean,
-                    tr_data.reversal_reaction_latency_ms_avg,
+                    tracking_gain_text(tr_data),
+                    tracking_reversal_text(tr_data),
                     tr_data.steady_state_rmse_deg,
                     tr_data.time_on_target_pct
                 )
@@ -2060,6 +2078,20 @@ pub(crate) fn draw_no_shot_events_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracking_text_distinguishes_missing_from_measured_zero() {
+        let mut t = TrackingAnalysis {
+            applicable: true,
+            ..Default::default()
+        };
+        assert_eq!(tracking_gain_text(&t), "—");
+        assert_eq!(tracking_reversal_text(&t), "—");
+        t.velocity_gain_p25_p75 = Some([0.0, 0.0]);
+        t.reversal_reaction_latency_ms_avg = 152.0;
+        assert_eq!(tracking_gain_text(&t), "0.000x");
+        assert_eq!(tracking_reversal_text(&t), "152.0 ms");
+    }
 
     #[test]
     fn test_kpi_cards_have_uniform_height_and_width_in_narrow_columns() {

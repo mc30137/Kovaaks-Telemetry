@@ -104,40 +104,6 @@ pub(crate) fn sensor_angles(
     })
 }
 
-/// 确定单发开火对应的拉枪起始帧索引 t_0
-fn find_segment_start(
-    frames: &[WorldFrameSnapshot],
-    shots: &[DetectedShot],
-    shot_pos: usize,
-) -> usize {
-    let shot = &shots[shot_pos];
-    let shot_idx = shot.frame_idx;
-    let target_id = shot.projection.actor_id;
-
-    let min_idx = if shot_pos == 0 {
-        0
-    } else {
-        shots[shot_pos - 1].frame_idx
-    };
-
-    // 若目标在 [min_idx, shot_idx] 期间才首次出现，则以目标出现帧作为视觉刺激起点 t_0
-    let mut first_seen = min_idx;
-    for (i, frame) in frames.iter().enumerate().take(shot_idx + 1).skip(min_idx) {
-        if active_bots(frame).iter().any(|b| b.actor_id == target_id) {
-            first_seen = i;
-            break;
-        }
-    }
-
-    // 上限回溯窗口 2000ms，避免超长空闲期拉偏起始点
-    let t_shot = frames[shot_idx].timestamp_ms;
-    let mut start_idx = first_seen;
-    while start_idx < shot_idx && (t_shot - frames[start_idx].timestamp_ms) > 2000.0 {
-        start_idx += 1;
-    }
-    start_idx
-}
-
 #[derive(Default)]
 struct SectorAccum {
     count: u32,
@@ -146,6 +112,7 @@ struct SectorAccum {
     undershoots: u32,
     peak_vel_sum: f64,
     path_eff_sum: f64,
+    path_count: u32,
 }
 
 impl SectorAccum {
@@ -160,7 +127,10 @@ impl SectorAccum {
             LandingType::OnTarget => {}
         }
         self.peak_vel_sum += item.sub.peak_angular_velocity_deg_s as f64;
-        self.path_eff_sum += item.sub.path_eff as f64;
+        if item.sub.has_path {
+            self.path_eff_sum += item.sub.path_eff as f64;
+            self.path_count += 1;
+        }
     }
 
     fn finalize(&self) -> DirectionalSectorStats {
@@ -174,7 +144,7 @@ impl SectorAccum {
             overshoot_pct: (self.overshoots as f64 * 100.0 / c) as f32,
             undershoot_pct: (self.undershoots as f64 * 100.0 / c) as f32,
             avg_peak_vel: (self.peak_vel_sum / c) as f32,
-            path_eff: (self.path_eff_sum / c) as f32,
+            path_eff: (self.path_eff_sum / self.path_count.max(1) as f64) as f32,
         }
     }
 }
@@ -193,17 +163,15 @@ pub fn analyze_flicks(
 
     let mut breakdown = crate::types::MissTimingBreakdown::default();
     let (mut early, mut late) = (0u32, 0u32);
+    let mut seg_start = 0;
     for (idx, shot) in shots.iter().enumerate() {
-        let seg_start = find_segment_start(frames, shots, idx);
         let sub = analyze_target_submovement(
             frames,
             kin,
             (seg_start, shot.frame_idx),
-            shot.projection.actor_id,
-            shot.projection.target_pos,
-            shot.projection.target_radius_cm,
-            shot.projection.target_dist_cm,
+            shot.projection.geometry(),
         );
+        seg_start = shot.frame_idx;
         let ldlj = compute_ldlj(kin, sub.move_onset_idx, sub.shot_idx);
         let next = shots.get(idx + 1).map_or(frames.len(), |s| s.frame_idx);
         let (kind, delay) = classify_timing(frames, shot, sub.move_onset_idx, next);

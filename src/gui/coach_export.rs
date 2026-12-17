@@ -27,8 +27,8 @@ use serde_json::Value;
 use crate::collector::perf_watcher::format_epoch_ms_iso8601;
 use crate::gui::app::category_accent_color;
 use crate::gui::data::{
-    collect_available_dates, is_backfill_coordinate_system, is_continuous_beam_tracking,
-    matches_session_filters, normalize_scenario_key, ScenarioCategory, SessionSummaryEntry,
+    collect_available_dates, has_tracking_gain, is_backfill_coordinate_system, kpi_metric_mode,
+    matches_session_filters, normalize_scenario_key, KpiMetricMode, ScenarioCategory, SessionSummaryEntry,
 };
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::settings::{
@@ -150,58 +150,57 @@ pub fn evaluate_prescription_progress(
         None
     };
 
+    // 同一场景可以分几段练习。按实际开局顺序分配，同一局不能重复打卡；
+    // 最后一段保留超额练习，兼容原有单项统计。目标文本只作提示，不解析为判分规则。
+    let keys: Vec<_> = rx
+        .items
+        .iter()
+        .map(|item| normalize_scenario_key(&item.scenario_name))
+        .collect();
+    let mut by_scenario: BTreeMap<String, Vec<&SessionSummaryEntry>> = BTreeMap::new();
+    for s in sessions {
+        if s.is_synthetic
+            || s.is_empty_run
+            || s.is_backfill
+            || s.is_incomplete
+            || s.epoch_ms < rx.created_at_epoch_ms
+            || fallback_day.is_some_and(|day| s.date_day.as_str() < day)
+        {
+            continue;
+        }
+        let key = normalize_scenario_key(&s.scenario_name);
+        if !key.is_empty() && keys.contains(&key) {
+            by_scenario.entry(key).or_default().push(s);
+        }
+    }
+    for runs in by_scenario.values_mut() {
+        runs.sort_by_key(|s| s.epoch_ms);
+    }
+
     rx.items
         .iter()
-        .map(|item| {
-            let target_key = normalize_scenario_key(&item.scenario_name);
-            let mut completed_runs: u32 = 0;
-            let mut best_score: Option<f32> = None;
-            let mut acc_sum: f32 = 0.0;
-            let mut latest_epoch: u64 = 0;
-            let mut latest_path: Option<PathBuf> = None;
-
-            if !target_key.is_empty() {
-                for s in sessions {
-                    if s.is_synthetic || s.is_empty_run || s.is_backfill {
-                        continue;
-                    }
-                    if normalize_scenario_key(&s.scenario_name) != target_key {
-                        continue;
-                    }
-                    if rx.created_at_epoch_ms > 0 {
-                        if s.epoch_ms < rx.created_at_epoch_ms {
-                            continue;
-                        }
-                    } else if let Some(day) = fallback_day {
-                        if s.date_day.as_str() < day {
-                            continue;
-                        }
-                    }
-
-                    completed_runs += 1;
-                    best_score = Some(best_score.map_or(s.official_score, |b| b.max(s.official_score)));
-                    acc_sum += s.accuracy_pct;
-                    if latest_path.is_none() || s.epoch_ms >= latest_epoch {
-                        latest_epoch = s.epoch_ms;
-                        latest_path = Some(s.path.clone());
-                    }
-                }
-            }
-
-            let avg_accuracy_pct = if completed_runs > 0 {
-                Some(acc_sum / completed_runs as f32)
+        .enumerate()
+        .map(|(i, item)| {
+            let key = &keys[i];
+            let runs = by_scenario.entry(key.clone()).or_default();
+            let count = if keys[i + 1..].contains(key) {
+                runs.len().min(item.target_runs as usize)
             } else {
-                None
+                runs.len()
             };
-            let is_done = item.target_runs > 0 && completed_runs >= item.target_runs;
-            PrescribedItemProgress {
+            let assigned = &runs[..count];
+            let completed_runs = count as u32;
+            let progress = PrescribedItemProgress {
                 completed_runs,
                 target_runs: item.target_runs,
-                is_done,
-                best_score,
-                avg_accuracy_pct,
-                latest_session_path: latest_path,
-            }
+                is_done: item.target_runs > 0 && completed_runs >= item.target_runs,
+                best_score: assigned.iter().map(|s| s.official_score).reduce(f32::max),
+                avg_accuracy_pct: (count > 0)
+                    .then(|| assigned.iter().map(|s| s.accuracy_pct).sum::<f32>() / count as f32),
+                latest_session_path: assigned.last().map(|s| s.path.clone()),
+            };
+            runs.drain(..count);
+            progress
         })
         .collect()
 }
@@ -647,26 +646,25 @@ pub fn delete_sessions_from_ai_coach(
         return Ok(DeleteSessionsResult::default());
     }
 
-    let mut paths_to_delete: Vec<PathBuf> = Vec::new();
-    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    for entry in entries {
-        if seen_paths.insert(entry.path.clone()) {
-            paths_to_delete.push(entry.path.clone());
-        }
-        // 仅删除采集器为本局生成的同名侧车，不信任报告或账本中的外部引用。
-        let replay = entry.path.with_extension("replay.json");
-        if replay.symlink_metadata().is_ok_and(|m| m.is_file()) && seen_paths.insert(replay.clone()) {
-            paths_to_delete.push(replay);
-        }
-    }
-
     let ai_coach_dir = ai_coach_dir_for_save_dir(save_dir);
     let exported_root = ai_coach_dir.join("exported_sessions");
     let _ledger_lock = lock_coach_ledger(&ai_coach_dir)?;
     let mut state = coach_state_for_write(&ai_coach_dir)?;
     let mut state_dirty = false;
 
-    for entry in entries {
+    // 先确认主报告实际删除成功。文件被替换、改名或占用时，不动它的侧车、导出和账本。
+    let sources: Vec<_> = entries.iter().map(|e| e.path.clone()).collect();
+    let (deleted_sessions, source_bytes, deleted) =
+        crate::gui::storage_panel::delete_storage_paths_safely(save_dir, &sources);
+    if deleted_sessions == 0 {
+        return Err("未删除任何文件（目标文件可能已被移除、占用或不属于当前数据目录）。".to_string());
+    }
+    // 仅删除采集器为本局生成的同名侧车，不信任报告或账本中的外部引用。
+    let replays: Vec<_> = deleted.iter().map(|p| p.with_extension("replay.json")).collect();
+    let (deleted_replays, replay_bytes, _) =
+        crate::gui::storage_panel::delete_storage_paths_safely(save_dir, &replays);
+    let deleted: BTreeSet<_> = deleted.into_iter().collect();
+    for entry in entries.iter().filter(|e| deleted.contains(&e.path)) {
         let sub_folder = if entry.date_day.is_empty() {
             "misc"
         } else {
@@ -689,11 +687,6 @@ pub fn delete_sessions_from_ai_coach(
             }
         }
     }
-
-    let (deleted_files, freed_bytes, _) =
-        crate::gui::storage_panel::delete_storage_paths_safely(save_dir, &paths_to_delete);
-
-    let deleted_sessions = entries.iter().filter(|e| !e.path.exists()).count();
 
     if state_dirty && ai_coach_dir.is_dir() {
         let now_iso = now_iso8601_utc();
@@ -753,41 +746,43 @@ pub fn delete_sessions_from_ai_coach(
         }
     }
 
-    if deleted_files == 0 && deleted_sessions == 0 {
-        return Err("未删除任何文件（目标文件可能已被移除或不在当前数据目录下）。".to_string());
-    }
-
     Ok(DeleteSessionsResult {
         deleted_sessions,
-        deleted_files,
-        freed_bytes,
+        deleted_files: deleted_sessions + deleted_replays,
+        freed_bytes: source_bytes.saturating_add(replay_bytes),
     })
 }
 
-/// 探测单局主报告同目录下的 `.replay.json` 回放侧车路径与文件名
-pub fn resolve_companion_replay_path(session_json_path: &Path) -> Option<(PathBuf, String)> {
-    let parent = session_json_path.parent()?;
-    if let Ok(raw) = fs::read_to_string(session_json_path) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(rep_name) = val.get("replay_file").and_then(|x| x.as_str()) {
-                let trimmed = rep_name.trim();
-                if trimmed.ends_with(".replay.json") && !trimmed.contains('/') && !trimmed.contains('\\') {
-                    let candidate = parent.join(trimmed);
-                    if candidate.is_file() {
-                        return Some((candidate, trimmed.to_string()));
-                    }
-                }
-            }
+/// 旧报告可按同名查找，但路径匹配不代表文件属于本局。摘要、预估、L3 共用同一校验。
+fn load_companion_replay(
+    session_path: &Path,
+    report: &AiCoachSessionReport,
+) -> Option<(SessionReplayData, usize)> {
+    let path = match report.replay_file.as_deref().map(str::trim) {
+        Some(name) if name.ends_with(".replay.json") && !name.contains(['/', '\\', ':']) => {
+            session_path.parent()?.join(name)
         }
+        Some(_) => return None,
+        None => session_path.with_extension("replay.json"),
+    };
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
     }
-    let stem = session_json_path.file_stem()?.to_string_lossy();
-    let fallback_name = format!("{}.replay.json", stem);
-    let fallback_path = parent.join(&fallback_name);
-    if fallback_path.is_file() {
-        Some((fallback_path, fallback_name))
-    } else {
-        None
+    let raw = fs::read(path).ok()?;
+    let data: SessionReplayData = serde_json::from_slice(&raw).ok()?;
+    let meta = &report.session_meta;
+    // 录制器用主报告同一时间戳生成起点，即使 ISO 文本只有秒精度，也不加容差。
+    let start = crate::gui::data::parse_timestamp_utc_to_epoch_ms(&meta.timestamp_utc)?;
+    if data.replay_version != crate::types::REPLAY_SCHEMA_VERSION
+        || meta.scenario_name.is_empty()
+        || data.scenario_name != meta.scenario_name
+        || u64::try_from(data.session_start_utc_ms).ok()? != start
+        || data.frames.len() < 2
+        || data.duration_ms == 0
+    {
+        return None;
     }
+    Some((data, raw.len()))
 }
 
 /// 清理被当前导出规则拒绝的旧导出文件与侧车，并从 manifest/导出账本中移除失效条目
@@ -808,12 +803,9 @@ fn remove_exported_replay(dst_path: &Path) {
     let _ = fs::remove_file(dst_path.with_extension("replay.json"));
 }
 
-/// 先在同目录写完侧车再原子替换，复制失败时保留上次成功的版本。
-fn copy_replay_atomic(source: &Path, dir: &Path, dest: &Path) -> std::io::Result<()> {
-    let mut src = fs::File::open(source)?;
-    let mut tmp = crate::temp_util::AtomicTempFile::new_in(dir)?;
-    std::io::copy(&mut src, tmp.file_mut())?;
-    tmp.persist_overwrite(dest)
+/// 只写入刚用于摘要的已知回放字段，不再二次打开源路径或转发额外字段。
+fn write_replay_atomic(data: &SessionReplayData, dest: &Path) -> std::io::Result<()> {
+    crate::temp_util::write_bytes_atomic(dest, &serde_json::to_vec(data)?)
 }
 
 /// 将指定对局 JSON 按选定档位（`AiReplayDetailTier`）瘦身导出至 `<save_dir>/ai coach/exported_sessions/`，
@@ -887,7 +879,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
             continue;
         }
         let replay_loaded = if tier != AiReplayDetailTier::Tier1Summary {
-            load_replay_sequence_for_session(&entry.path)
+            load_replay_sequence_for_session(&entry.path, &parsed_report)
         } else {
             None
         };
@@ -901,22 +893,15 @@ pub fn export_sessions_to_ai_coach_with_tier(
         );
         // 先交付 L3 侧车，失败时跳过本局，继续提交本批其他局及其账本。
         let mut replay_rel_path = None;
-        if tier == AiReplayDetailTier::Tier3FullTrajectory {
-            if let Some((source, _)) = resolve_companion_replay_path(&entry.path) {
-                let dest = dst_path.with_extension("replay.json");
-                if let Err(err) = copy_replay_atomic(&source, &dst_dir, &dest) {
-                    replay_errors.push(format!("{} ({err})", entry.file_name));
-                    continue;
-                }
-                let name = dest.file_name().ok_or("无效的回放文件名")?.to_string_lossy();
-                if replay_loaded.is_some() {
-                    tiered_val["replay_file"] = Value::String(name.to_string());
-                }
-                replay_rel_path = Some(format!("exported_sessions/{sub_folder}/{name}"));
-            } else if replay_loaded.is_some() {
-                replay_errors.push(entry.file_name.clone());
+        if let (AiReplayDetailTier::Tier3FullTrajectory, Some((data, _))) = (tier, &replay_loaded) {
+            let dest = dst_path.with_extension("replay.json");
+            if let Err(err) = write_replay_atomic(data, &dest) {
+                replay_errors.push(format!("{} ({err})", entry.file_name));
                 continue;
             }
+            let name = dest.file_name().ok_or("无效的回放文件名")?.to_string_lossy();
+            tiered_val["replay_file"] = Value::String(name.to_string());
+            replay_rel_path = Some(format!("exported_sessions/{sub_folder}/{name}"));
         }
         let tiered_json = serde_json::to_string_pretty(&tiered_val)
             .map_err(|e| format!("序列化按档位瘦身 JSON 失败 ({}): {}", entry.file_name, e))?;
@@ -1306,16 +1291,16 @@ fn web_ai_coach_prompt_text(lang: UiLang) -> &'static str {
         UiLang::Zh => concat!(
             "请担任我的 KovaaK's 瞄准生物力学教练，严格只依据下方导出文件中的客观物理遥测指标与官方成绩进行分析（缺失数据请直说无法判断，严禁编造数值）。\n",
             "分析规则：\n",
-            "1. 区分题型与口径：若 `tracking_applicable = true` 或为连续光束跟靶（`is_beam_tracking_session = true`），请重点解读在靶率（On-Target %）、速度增益（Velocity Gain，<1.0 为滞后，>1.0 为超前）、折返反应延迟、稳态 RMSE、跟靶八方向最弱扇区与 LDLJ/震颤，切勿将空的甩枪数据或 0 击杀 TTK 当作缺陷。\n",
-            "2. 点击/动态点射/转火模式：请重点分析反应时间四段漏斗（TTFM / 主拉枪 / 微调 / 扳机确认）、首落点一步到位率/过冲率/不足率、点击前 12ms 牵拉方向与幅度、路径效率与五环/四象限落点重心。\n",
+            "1. 跟靶分析适用时看在靶率、速度增益、折返延迟、稳态 RMSE 与平滑度。增益是同向角速度比，不能判断超前或滞后。增益为 0 且无四分位、折返延迟为 0 均表示缺少样本。光束局不看点击指标；光束转火看停火迟滞与平滑度，不把 0 击杀 TTK 当作缺陷。\n",
+            "2. 非光束点击、动态点射或转火，即使有跟靶段，仍应分析反应时间四段漏斗（TTFM / 主拉枪 / 微调 / 扳机确认）、首落点一步到位率/过冲率/不足率、点击前 12ms 牵拉方向与幅度、路径效率与五环/四象限落点重心。\n",
             "3. 坐标系与字段口径防护：若 `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`，说明无 3D 靶点坐标，请勿解读五环、四象限或质心；`raw_input_rate_hz = 0` 仅表示 RawInput 静止或未计数，连续光束跟靶局中 `shot_events` 为空属正常协议口径，均不代表数据损坏。\n",
             "4. 请按「核心优势 → 主要动作瓶颈（附物理因果链）→ 可量化训练任务与禁忌」三部分输出具体可执行的复盘建议。"
         ),
         UiLang::En => concat!(
             "Act as my KovaaK's aim biomechanics coach. Base your diagnosis strictly on the objective telemetry metrics and official scores below (never invent missing numbers).\n",
             "Rules:\n",
-            "1. Distinguish scenario mechanics: if `tracking_applicable = true` or `is_beam_tracking_session = true`, analyze On-Target %, Velocity Gain (<1.0 = lag, >1.0 = lead), Reversal Reaction Latency, Steady-State RMSE, weakest 8-way tracking sectors, LDLJ, and 8-25Hz tremor; do not treat empty flick fields or 0-kill TTK as flaws.\n",
-            "2. Clicking / Dynamic Clicking / Switching: analyze the 4-stage reaction funnel (TTFM / Primary Flick / Micro-Correction / Trigger Delay), initial landing (On-Target / Overshoot / Undershoot), pre-click 12ms pull drift & direction, path efficiency, and 5-ring / quadrant / centroid distributions.\n",
+            "1. Where tracking applies, analyze On-Target %, Velocity Gain (speed ratio, not lag or lead), Reversal Latency, RMSE and smoothness. Zero gain without quartiles and zero reversal latency mean no sample. Ignore click fields on beams; use stop delay and smoothness for beam switching. Do not treat zero-kill TTK as a flaw.\n",
+            "2. On non-beam clicks or switches, even with tracking segments, analyze the 4-stage reaction funnel (TTFM / Primary Flick / Micro-Correction / Trigger Delay), initial landing (On-Target / Overshoot / Undershoot), pre-click 12ms pull drift & direction, path efficiency, and 5-ring / quadrant / centroid distributions.\n",
             "3. Coordinate & field guard: if `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`, ignore 3D rings, quadrants, and centroids; `raw_input_rate_hz = 0` only means RawInput was idle/uncounted, and empty `shot_events` on continuous beam runs is expected by schema (not file corruption).\n",
             "4. Output: Strengths -> Primary Mechanical Bottlenecks (with causal evidence) -> Quantified Drills & Guardrails."
         ),
@@ -1365,7 +1350,7 @@ struct ObjectiveSessionRow {
     coordinate_system: String,
     is_backfill: bool,
     tracking_applicable: bool,
-    is_beam: bool,
+    mode: KpiMetricMode,
     duration_sec: f64,
     fov_horizontal: f32,
     dpi: Option<u32>,
@@ -1380,9 +1365,9 @@ struct ObjectiveSessionRow {
     avg_ttk_ms: f32,
     p90_ttk_ms: f32,
     on_target_pct: f32,
-    velocity_gain_mean: f32,
+    velocity_gain_mean: Option<f32>,
     velocity_gain_p25_p75: Option<[f32; 2]>,
-    reversal_latency_ms: f32,
+    reversal_latency_ms: Option<f32>,
     steady_rmse_deg: f32,
     weakest_8way_summary: String,
     on_target_initial_pct: f32,
@@ -1427,17 +1412,26 @@ fn find_weakest_tracking_sector(report: &AiCoachSessionReport) -> String {
         ("S", d8.s),
         ("SE", d8.se),
     ];
-    let weakest = sectors
-        .iter()
-        .filter(|(_, s)| s.sample_frames >= 20)
+    let mut valid = sectors.iter().filter(|(_, s)| s.sample_frames >= 20);
+    let weakest = valid
+        .clone()
         .min_by(|a, b| a.1.time_on_target_pct.total_cmp(&b.1.time_on_target_pct));
-    match weakest {
-        Some((name, s)) => format!(
-            "{} (On-Target {:.1}%, Gain {:.2}x, RMSE {:.2}°)",
-            name, s.time_on_target_pct, s.velocity_gain_mean, s.rmse_deg
-        ),
-        None => String::new(),
+    // 只有一个有效方向，或所有方向相同，都不存在可比较的薄弱方向。
+    let Some((name, s)) = weakest else {
+        return String::new();
+    };
+    if !valid.any(|(_, other)| other.time_on_target_pct > s.time_on_target_pct) {
+        return String::new();
     }
+    let gain = if crate::gui::data::has_sector_gain(s) {
+        format!(", Gain {:.2}x", s.velocity_gain_mean)
+    } else {
+        String::new()
+    };
+    format!(
+        "{} (On-Target {:.1}%{}, RMSE {:.2}°)",
+        name, s.time_on_target_pct, gain, s.rmse_deg
+    )
 }
 
 fn build_objective_row(
@@ -1447,16 +1441,15 @@ fn build_objective_row(
     lang: UiLang,
 ) -> ObjectiveSessionRow {
     if let Some(r) = report_opt {
-        let is_beam = is_continuous_beam_tracking(r);
+        let mode = kpi_metric_mode(r);
         let tracking_app = r.tracking_analysis.applicable;
         let is_backfill = is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system);
-        let mode_tag = if is_beam {
-            tr(lang, "连续光束跟靶", "Continuous Beam Tracking").to_string()
-        } else if tracking_app {
-            tr(lang, "跟靶分析", "Tracking").to_string()
-        } else {
-            tr(lang, "点击 / 甩枪 / 转火", "Clicking / Flick / Switching").to_string()
-        };
+        let mode_tag = match mode {
+            KpiMetricMode::BeamTracking => tr(lang, "连续光束跟靶", "Continuous Beam Tracking"),
+            KpiMetricMode::BeamSwitching => tr(lang, "光束转火", "Beam Switching"),
+            KpiMetricMode::Click if tracking_app => tr(lang, "点击与跟靶", "Clicking with Tracking"),
+            KpiMetricMode::Click => tr(lang, "点击 / 甩枪 / 转火", "Clicking / Flick / Switching"),
+        }.to_string();
         let ic = &r.session_meta.integrity_check;
         let sens = r.session_meta.sensitivity.as_ref();
         let rz = &r.accuracy_heatmap.radial_zone_pct;
@@ -1488,7 +1481,7 @@ fn build_objective_row(
             coordinate_system: r.accuracy_heatmap.coordinate_system.clone(),
             is_backfill,
             tracking_applicable: tracking_app,
-            is_beam,
+            mode,
             duration_sec: if r.session_meta.duration_sec > 0.0 {
                 r.session_meta.duration_sec
             } else {
@@ -1511,11 +1504,17 @@ fn build_objective_row(
             avg_ttk_ms: r.overall_summary.avg_ttk_ms,
             p90_ttk_ms: r.overall_summary.p90_ttk_ms,
             on_target_pct: r.tracking_analysis.time_on_target_pct,
-            velocity_gain_mean: r.tracking_analysis.velocity_gain_mean,
+            velocity_gain_mean: has_tracking_gain(&r.tracking_analysis)
+                .then_some(r.tracking_analysis.velocity_gain_mean),
             velocity_gain_p25_p75: r.tracking_analysis.velocity_gain_p25_p75,
-            reversal_latency_ms: r.tracking_analysis.reversal_reaction_latency_ms_avg,
+            reversal_latency_ms: (tracking_app && r.tracking_analysis.reversal_reaction_latency_ms_avg > 0.0)
+                .then_some(r.tracking_analysis.reversal_reaction_latency_ms_avg),
             steady_rmse_deg: r.tracking_analysis.steady_state_rmse_deg,
-            weakest_8way_summary: find_weakest_tracking_sector(r),
+            weakest_8way_summary: if tracking_app {
+                find_weakest_tracking_sector(r)
+            } else {
+                String::new()
+            },
             on_target_initial_pct: r
                 .flick_kinetics
                 .initial_landing_classification_pct
@@ -1565,7 +1564,7 @@ fn build_objective_row(
             coordinate_system: entry.coordinate_system.clone(),
             is_backfill: entry.is_backfill,
             tracking_applicable: false,
-            is_beam: false,
+            mode: KpiMetricMode::Click,
             duration_sec: entry.duration_sec,
             fov_horizontal: 0.0,
             dpi: None,
@@ -1580,9 +1579,9 @@ fn build_objective_row(
             avg_ttk_ms: entry.avg_ttk_ms,
             p90_ttk_ms: 0.0,
             on_target_pct: 0.0,
-            velocity_gain_mean: 0.0,
+            velocity_gain_mean: None,
             velocity_gain_p25_p75: None,
-            reversal_latency_ms: 0.0,
+            reversal_latency_ms: None,
             steady_rmse_deg: 0.0,
             weakest_8way_summary: String::new(),
             on_target_initial_pct: entry.on_target_initial_pct,
@@ -1654,10 +1653,11 @@ impl SaturatingSubF32 for f32 {
 }
 
 /// 从同目录 `.replay.json` 加载并构建 [`ReplaySequence`]（无侧车或解析失败时返回 `None`）
-pub fn load_replay_sequence_for_session(session_json_path: &Path) -> Option<(SessionReplayData, ReplaySequence)> {
-    let (rep_path, _) = resolve_companion_replay_path(session_json_path)?;
-    let raw = fs::read_to_string(&rep_path).ok()?;
-    let data = serde_json::from_str::<SessionReplayData>(&raw).ok()?;
+fn load_replay_sequence_for_session(
+    session_path: &Path,
+    report: &AiCoachSessionReport,
+) -> Option<(SessionReplayData, ReplaySequence)> {
+    let (data, _) = load_companion_replay(session_path, report)?;
     let seq = ReplaySequence::build(&data);
     if seq.is_playable() {
         Some((data, seq))
@@ -1690,26 +1690,11 @@ pub fn estimate_session_tier_tokens(entry: &SessionSummaryEntry) -> Tier3Confirm
         .unwrap_or(entry.duration_sec)
         .max(1.0);
 
-    let (has_replay, frame_count, target_count, raw_rep_bytes) =
-        if let Some((rep_path, _)) = resolve_companion_replay_path(&entry.path) {
-            let bytes = fs::metadata(&rep_path).map(|m| m.len() as usize).unwrap_or(0);
-            if let Ok(rep_str) = fs::read_to_string(&rep_path) {
-                if let Ok(rep_data) = serde_json::from_str::<SessionReplayData>(&rep_str) {
-                    (
-                        true,
-                        rep_data.frames.len(),
-                        rep_data.target_catalog.len(),
-                        bytes,
-                    )
-                } else {
-                    (false, 0, 0, bytes)
-                }
-            } else {
-                (false, 0, 0, 0)
-            }
-        } else {
-            (false, 0, 0, 0)
-        };
+    let (has_replay, frame_count, target_count, raw_rep_bytes) = parsed_report
+        .as_ref()
+        .and_then(|report| load_companion_replay(&entry.path, report))
+        .map(|(data, bytes)| (true, data.frames.len(), data.target_catalog.len(), bytes))
+        .unwrap_or_default();
 
     // 一档：全局统计表 + 3D 靶面指标摘要 ≈ 1,050 tokens
     let est_tier1_tokens = 1_050usize;
@@ -1897,9 +1882,7 @@ fn format_replay_digest_for_ai(
         seq.catalog.len()
     );
 
-    let is_beam = report_opt
-        .map(|r| r.is_beam_tracking_session)
-        .unwrap_or(false);
+    let is_beam = report_opt.is_some_and(|r| kpi_metric_mode(r) != KpiMetricMode::Click);
     // 2) 整局 2 秒级节奏时间轴（让 AI 看清整局哪几秒连杀、哪几秒断档或掉在靶率）
     let _ = writeln!(
         out,
@@ -2369,16 +2352,19 @@ fn format_web_ai_markdown_or_txt(
         );
         let _ = writeln!(out, "|---|---|---|---|---:|---:|---:|---:|---:|---|");
         for r in rows {
-            let mech = if r.tracking_applicable || r.is_beam {
-                format!(
-                    "OnTarget {:.1}%, Gain {:.2}x, Lag {:.0}ms, RMSE {:.2}°",
-                    r.on_target_pct, r.velocity_gain_mean, r.reversal_latency_ms, r.steady_rmse_deg
-                )
-            } else {
-                format!(
+            let mech = match r.mode {
+                KpiMetricMode::BeamTracking => format!(
+                    "OnTarget {:.1}%, Gain {}, Reversal {}, RMSE {:.2}°",
+                    r.on_target_pct,
+                    r.velocity_gain_mean.map_or_else(|| "—".into(), |g| format!("{g:.2}x")),
+                    r.reversal_latency_ms.map_or_else(|| "—".into(), |ms| format!("{ms:.0}ms")),
+                    r.steady_rmse_deg
+                ),
+                KpiMetricMode::BeamSwitching => format!("Stop Delay {:.1}ms", r.overkill_stop_delay_ms),
+                KpiMetricMode::Click => format!(
                     "OnTarget1st {:.1}%, Overshoot {:.1}%, TTFS {:.0}ms, Drift {:.3}R",
                     r.on_target_initial_pct, r.overshoot_pct, r.total_ttfs_ms, r.pre_click_drift_norm
-                )
+                ),
             };
             let ttk_s = if r.kills_total > 0 && r.avg_ttk_ms > 0.0 {
                 format!("{:.1}", r.avg_ttk_ms)
@@ -2456,20 +2442,27 @@ fn format_web_ai_markdown_or_txt(
             r.avg_ttk_ms,
             r.p90_ttk_ms
         );
-        if r.tracking_applicable || r.is_beam {
+        if r.tracking_applicable {
             let iq = match r.velocity_gain_p25_p75 {
                 Some([p25, p75]) => format!("[{:.2}, {:.2}]", p25, p75),
                 None => "—".to_string(),
             };
             let _ = writeln!(
                 out,
-                "- Tracking: On-Target {:.1}% | Velocity Gain {:.3} (IQR {}) | Reversal Latency {:.1}ms | Steady RMSE {:.2}°",
-                r.on_target_pct, r.velocity_gain_mean, iq, r.reversal_latency_ms, r.steady_rmse_deg
+                "- Tracking: On-Target {:.1}% | Velocity Gain {} (IQR {}) | Reversal Latency {} | Steady RMSE {:.2}°",
+                r.on_target_pct,
+                r.velocity_gain_mean.map_or_else(|| "—".into(), |g| format!("{g:.3}")),
+                iq,
+                r.reversal_latency_ms.map_or_else(|| "—".into(), |ms| format!("{ms:.1}ms")),
+                r.steady_rmse_deg
             );
             if !r.weakest_8way_summary.is_empty() {
                 let _ = writeln!(out, "- Weakest 8-Way Sector: {}", r.weakest_8way_summary);
             }
-        } else {
+        }
+        if r.mode == KpiMetricMode::BeamSwitching {
+            let _ = writeln!(out, "- Switching: Overkill Stop Delay {:.1}ms", r.overkill_stop_delay_ms);
+        } else if r.mode == KpiMetricMode::Click {
             let _ = writeln!(
                 out,
                 "- Flick & Reaction: Initial On-Target {:.1}% / Overshoot {:.1}% (avg {:.2}°) / Undershoot {:.1}% | Micro-Corr {:.1}ms | TTFM {:.1}ms | Total TTFS {:.1}ms",
@@ -2544,6 +2537,14 @@ fn format_web_ai_csv(rows: &[ObjectiveSessionRow]) -> String {
         "index,scenario_name,timestamp,category,mode,coordinate_system,duration_sec,fov_deg,dpi,cm_per_360,official_score,accuracy_pct,shots_hit,shots_fired,kills_total,avg_ttk_ms,p90_ttk_ms,on_target_pct,velocity_gain_mean,reversal_latency_ms,steady_rmse_deg,weakest_8way,on_target_initial_pct,overshoot_pct,undershoot_pct,avg_micro_corr_ms,ttfm_ms,total_ttfs_ms,path_efficiency_ratio,overkill_stop_delay_ms,ldlj,velocity_cv,tremor_8_25hz_ratio,pre_click_12ms_drift_norm,pre_click_dir,hit_centroid_u,hit_centroid_v,miss_centroid_u,miss_centroid_v,bullseye_pct,far_miss_gt_1_5_pct,source_file\n",
     );
     for r in rows {
+        let click = r.mode == KpiMetricMode::Click;
+        let cell = |valid: bool, value: f32, decimals: usize| {
+            if valid {
+                format!("{value:.decimals$}")
+            } else {
+                String::new()
+            }
+        };
         let fields = [
             r.entry_index.to_string(),
             csv_escape(&r.scenario_name),
@@ -2554,7 +2555,9 @@ fn format_web_ai_csv(rows: &[ObjectiveSessionRow]) -> String {
             format!("{:.1}", r.duration_sec),
             format!("{:.1}", r.fov_horizontal),
             r.dpi.map(|d| d.to_string()).unwrap_or_default(),
-            r.cm_per_360.map(|c| format!("{:.2}", c)).unwrap_or_default(),
+            r.cm_per_360
+                .map(|c| format!("{:.2}", c))
+                .unwrap_or_default(),
             format!("{:.2}", r.official_score),
             format!("{:.2}", r.accuracy_pct),
             r.shots_hit.to_string(),
@@ -2562,24 +2565,36 @@ fn format_web_ai_csv(rows: &[ObjectiveSessionRow]) -> String {
             r.kills_total.to_string(),
             format!("{:.2}", r.avg_ttk_ms),
             format!("{:.2}", r.p90_ttk_ms),
-            format!("{:.2}", r.on_target_pct),
-            format!("{:.3}", r.velocity_gain_mean),
-            format!("{:.2}", r.reversal_latency_ms),
-            format!("{:.3}", r.steady_rmse_deg),
+            cell(r.tracking_applicable, r.on_target_pct, 2),
+            r.velocity_gain_mean
+                .map(|g| format!("{g:.3}"))
+                .unwrap_or_default(),
+            r.reversal_latency_ms
+                .map(|ms| format!("{ms:.2}"))
+                .unwrap_or_default(),
+            cell(r.tracking_applicable, r.steady_rmse_deg, 3),
             csv_escape(&r.weakest_8way_summary),
-            format!("{:.2}", r.on_target_initial_pct),
-            format!("{:.2}", r.overshoot_pct),
-            format!("{:.2}", r.undershoot_pct),
-            format!("{:.2}", r.avg_micro_corr_ms),
-            format!("{:.2}", r.ttfm_ms),
-            format!("{:.2}", r.total_ttfs_ms),
-            format!("{:.3}", r.path_eff_ratio),
-            format!("{:.2}", r.overkill_stop_delay_ms),
+            cell(click, r.on_target_initial_pct, 2),
+            cell(click, r.overshoot_pct, 2),
+            cell(click, r.undershoot_pct, 2),
+            cell(click, r.avg_micro_corr_ms, 2),
+            cell(click, r.ttfm_ms, 2),
+            cell(click, r.total_ttfs_ms, 2),
+            cell(click, r.path_eff_ratio, 3),
+            cell(
+                r.mode != KpiMetricMode::BeamTracking,
+                r.overkill_stop_delay_ms,
+                2,
+            ),
             format!("{:.3}", r.ldlj),
             format!("{:.3}", r.velocity_cv),
             format!("{:.4}", r.tremor_8_25hz),
-            format!("{:.4}", r.pre_click_drift_norm),
-            csv_escape(&r.pre_click_dir),
+            cell(click, r.pre_click_drift_norm, 4),
+            if click {
+                csv_escape(&r.pre_click_dir)
+            } else {
+                String::new()
+            },
             format!("{:.4}", r.hit_centroid_u),
             format!("{:.4}", r.hit_centroid_v),
             format!("{:.4}", r.miss_centroid_u),
@@ -2646,6 +2661,16 @@ fn build_tiered_objective_json_value(
             "export_replay_tier".to_string(),
             Value::String(tier.short_tag().to_string()),
         );
+        // 旧报告需要在删去逐发证据前完成判型，保证三档本地简报口径相同。
+        let is_beam = parsed_report.is_some_and(|r| kpi_metric_mode(r) != KpiMetricMode::Click);
+        if parsed_report.is_some() {
+            map.insert("is_beam_tracking_session".to_string(), Value::Bool(is_beam));
+        }
+        if is_beam {
+            // 历史版本的逐 tick 事件不是点击，不能再包装成逐发样本。
+            map.insert("shot_events".to_string(), Value::Array(Vec::new()));
+            map.remove("shot_events_compact_csv");
+        }
         match tier {
             AiReplayDetailTier::Tier1Summary => {
                 // 一档省流模式：剥离占 93% 体积的 shot_events 与 576 格密度网格，同时移除未随包交付的悬空侧车引用
@@ -2662,7 +2687,7 @@ fn build_tiered_objective_json_value(
             AiReplayDetailTier::Tier2KeyReplay | AiReplayDetailTier::Tier3FullTrajectory => {
                 // 二档/三档：将冗长重复键名的 shot_events JSON 对象数组替换为紧凑 CSV 表 + 预投影回放摘要
                 if let Some(rep) = parsed_report {
-                    if !rep.shot_events.is_empty() {
+                    if !is_beam && !rep.shot_events.is_empty() {
                         map.remove("shot_events");
                         map.insert(
                             "shot_events_compact_csv".to_string(),
@@ -2770,10 +2795,11 @@ pub fn export_sessions_for_web_ai_with_tier(
             continue;
         }
         let row = build_objective_row(rows.len(), entry, Some(&parsed_report), lang);
+        let mode = row.mode;
         rows.push(row);
 
         let replay_loaded = if tier != AiReplayDetailTier::Tier1Summary {
-            load_replay_sequence_for_session(&entry.path)
+            load_replay_sequence_for_session(&entry.path, &parsed_report)
         } else {
             None
         };
@@ -2781,7 +2807,9 @@ pub fn export_sessions_for_web_ai_with_tier(
         // 构建二档/三档的高信息密度紧凑逐发表 + 预投影回放切片
         let mut extra_text = String::new();
         if tier != AiReplayDetailTier::Tier1Summary {
-            extra_text.push_str(&format_compact_shot_events_block(&parsed_report, lang));
+            if mode == KpiMetricMode::Click {
+                extra_text.push_str(&format_compact_shot_events_block(&parsed_report, lang));
+            }
             if let Some((_, ref seq)) = replay_loaded {
                 extra_text.push_str(&format_replay_digest_for_ai(
                     seq,
@@ -5756,8 +5784,8 @@ pub(crate) fn render_active_prescription_card(
                 (
                     tr(
                         lang,
-                        "🎉 今日练习清单已全部完成！",
-                        "🎉 Daily playlist completed!",
+                        "🎉 今日练习局数已完成！",
+                        "🎉 Daily run count reached!",
                     )
                     .to_string(),
                     palette::GREEN,
@@ -6746,6 +6774,60 @@ mod tests {
     }
 
     #[test]
+    fn tier3_exports_only_validated_replay_fields_from_the_same_session() {
+        use crate::types::ReplayFrameTuple;
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-replay-conflict-").unwrap();
+        let entry = mk_entry(tmp.path(), "2026-11-28", "run.json", "Demo");
+        let source = entry.path.with_extension("replay.json");
+        let export = || {
+            export_sessions_to_ai_coach_with_tier(
+                tmp.path(),
+                &[&entry],
+                AiReplayDetailTier::Tier3FullTrajectory,
+                UiLang::Zh,
+            )
+            .unwrap()
+            .target_dir
+        };
+        // 旧报告未声明 replay_file，仍可识别同局的合法同名回放。
+        let replay = SessionReplayData {
+            scenario_name: entry.scenario_name.clone(),
+            session_start_utc_ms: crate::gui::data::parse_timestamp_utc_to_epoch_ms(&entry.timestamp_utc)
+                .unwrap() as i64,
+            duration_ms: 60_000,
+            frames: vec![
+                ReplayFrameTuple(0, 0, 0, 0, vec![], vec![]),
+                ReplayFrameTuple(60_000, 0, 0, 0, vec![], vec![]),
+            ],
+            ..Default::default()
+        };
+        let mut data = serde_json::to_value(&replay).unwrap();
+        data["personal_notes"] = Value::from("not part of the replay");
+        fs::write(&source, serde_json::to_vec(&data).unwrap()).unwrap();
+        let exported = export().join(canonical_session_key(&entry));
+        let sidecar = exported.with_extension("replay.json");
+        let read = |path: &Path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(read(&sidecar), serde_json::to_value(&replay).unwrap());
+        assert_eq!(read(&exported)["replay_file"], "run.replay.json");
+
+        // 主报告旁有同名文件不代表它属于该局。重导出也必须清掉旧副本和账本引用。
+        let mut other = data.clone();
+        other["session_start_utc_ms"] = Value::from(replay.session_start_utc_ms + 60_000);
+        data["scenario_name"] = Value::from("Other");
+        for conflict in [serde_json::json!({"my_notes":"private"}), other, data] {
+            fs::write(&source, serde_json::to_vec(&conflict).unwrap()).unwrap();
+            assert!(!estimate_session_tier_tokens(&entry).has_replay_sidecar);
+            let root = export();
+            assert!(!sidecar.exists());
+            assert!(read(&exported).get("replay_file").is_none());
+            assert!(!fs::read_to_string(root.join("manifest.json"))
+                .unwrap()
+                .contains("run.replay.json"));
+            assert_eq!(read(&source), conflict);
+        }
+    }
+
+    #[test]
     fn test_export_copies_companion_replay_sidecar_and_generates_three_tiers() {
         use crate::types::{
             ReplayCombatEvent, ReplayFrameTuple, ReplayTargetMeta, SessionReplayData,
@@ -6820,7 +6902,9 @@ mod tests {
             source_start_ms: None,
             replay_version: REPLAY_SCHEMA_VERSION.to_string(),
             scenario_name: "VT Pasu Novice S5".to_string(),
-            session_start_utc_ms: 1_796_017_772_000,
+            session_start_utc_ms: crate::gui::data::parse_timestamp_utc_to_epoch_ms(
+                &report.session_meta.timestamp_utc,
+            ).unwrap() as i64,
             duration_ms: 10_000,
             base_interval_ms: 8,
             cam_origin_cm: [0, 0, 100],
@@ -7221,6 +7305,101 @@ mod tests {
     }
 
     #[test]
+    fn web_export_keeps_discrete_clicks_and_distinguishes_beam_switching() {
+        let dir = temp_dir_for_test("mixed");
+        let entry = mk_entry(&dir, "2026-12-01", "pasu.json", "Pasu");
+        let mut report: AiCoachSessionReport =
+            serde_json::from_slice(&fs::read(&entry.path).unwrap()).unwrap();
+        report.tracking_analysis.applicable = true;
+        report.tracking_analysis.time_on_target_pct = 64.0;
+        report.shot_events.push(Default::default());
+        report.flick_kinetics.total_flicks_analyzed = 1;
+        report
+            .flick_kinetics
+            .initial_landing_classification_pct
+            .on_target_initial = 73.0;
+        report.reaction_time_funnel_ms.total_ttfs_avg = 412.0;
+        let export = |r: &AiCoachSessionReport, fmt| {
+            fs::write(&entry.path, serde_json::to_vec(r).unwrap()).unwrap();
+            let result = export_sessions_for_web_ai(&dir, &[&entry], fmt, UiLang::En).unwrap();
+            fs::read_to_string(result.output_file).unwrap()
+        };
+        let click = export(&report, WebAiExportFormat::MarkdownPrompt);
+        assert!(click.contains("Initial On-Target 73.0%"));
+        assert!(click.contains("TTFS 412ms"));
+        assert!(click.contains("On-Target 64.0%"));
+        assert!(!click.contains("Velocity Gain 0.000"));
+        assert!(!click.contains("Reversal Latency 0.0ms"));
+        report.is_beam_tracking_session = true;
+        report.shot_events.clear();
+        report.tracking_analysis.applicable = false;
+        let beam = export(&report, WebAiExportFormat::TxtSummary);
+        assert!(beam.contains("Beam Switching"));
+        assert!(!beam.contains("- Flick & Reaction:"));
+        assert!(!beam.contains("- Tracking:"));
+        let csv = export(&report, WebAiExportFormat::CsvSummary);
+        let mut rows = csv.lines();
+        let fields: BTreeMap<_, _> = rows
+            .next()
+            .unwrap()
+            .split(',')
+            .zip(rows.next().unwrap().split(','))
+            .collect();
+        for field in [
+            "ttfm_ms",
+            "on_target_initial_pct",
+            "velocity_gain_mean",
+            "pre_click_12ms_drift_norm",
+        ] {
+            assert_eq!(fields[field], "");
+        }
+        // 旧版光束转火没有显式标记，只能在瘦身前凭逐 tick 证据判型。
+        report.is_beam_tracking_session = false;
+        report.shot_events = vec![
+            crate::types::ShotEventRecord {
+                ttfm_ms: 17.0,
+                ..Default::default()
+            };
+            300
+        ];
+        let json = export(&report, WebAiExportFormat::CombinedJson);
+        assert!(!json.contains("shot_events_compact_csv"));
+        let summary: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(summary["sessions"][0]["is_beam_tracking_session"], true);
+        assert!(!export(&report, WebAiExportFormat::MarkdownPrompt).contains("id,t_s,"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prescription_counts_each_complete_run_once_in_chronological_order() {
+        let dir = temp_dir_for_test("rx_repeat");
+        let item = PrescribedScenarioItem {
+            scenario_name: "Pasu".into(),
+            target_runs: 2,
+            ..Default::default()
+        };
+        let rx = AiTrainingPrescription {
+            items: vec![item.clone(), item],
+            ..Default::default()
+        };
+        let mut sessions = Vec::new();
+        for i in (0..4).rev() {
+            let mut s = mk_entry(&dir, "2026-12-01", &format!("{i}.json"), "PASU");
+            s.epoch_ms += i;
+            s.official_score = i as f32;
+            s.is_incomplete = i == 1;
+            sessions.push(s);
+        }
+        let progress = evaluate_prescription_progress(&rx, &sessions);
+        assert_eq!(progress[0].completed_runs, 2);
+        assert_eq!(progress[0].best_score, Some(2.0));
+        assert_eq!(progress[1].completed_runs, 1);
+        assert_eq!(progress[1].best_score, Some(3.0));
+        assert!(!progress[1].is_done);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn test_evaluate_prescription_progress_time_window_and_counts() {
         let rx = AiTrainingPrescription {
             prescription_id: "rx_1".into(),
@@ -7574,6 +7753,22 @@ mod tests {
     }
 
     #[test]
+    fn refused_source_delete_preserves_replay_export_and_ledger() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-delete-guard-").unwrap();
+        let entry = mk_entry(dir.path(), "2026-12-06", "changed.json", "Demo");
+        let replay = entry.path.with_extension("replay.json");
+        fs::write(&replay, serde_json::to_vec(&SessionReplayData::default()).unwrap()).unwrap();
+        let export = export_sessions_to_ai_coach(dir.path(), &[&entry]).unwrap();
+        let exported = export.target_dir.join(canonical_session_key(&entry));
+        let state = ai_coach_dir_for_save_dir(dir.path()).join("state/coach_state.json");
+        let previous = fs::read(&state).unwrap();
+        fs::write(&entry.path, r#"{"notes":"keep"}"#).unwrap();
+        assert!(delete_sessions_from_ai_coach(dir.path(), &[&entry]).is_err());
+        assert!(entry.path.is_file() && replay.is_file() && exported.is_file());
+        assert_eq!(fs::read(state).unwrap(), previous);
+    }
+
+    #[test]
     fn delete_ignores_foreign_report_and_replay_references() {
         let dir = temp_dir_for_test("foreign_replay");
         let keep = mk_entry(&dir, "2026-12-06", "keep.json", "Keep");
@@ -7581,7 +7776,10 @@ mod tests {
         fs::write(&replay, "{}").unwrap();
         for name in ["keep.json", "keep.replay.json"] {
             let entry = mk_entry(&dir, "2026-12-06", "delete.json", "Delete");
-            fs::write(&entry.path, serde_json::json!({"replay_file": name}).to_string()).unwrap();
+            let mut report: AiCoachSessionReport =
+                serde_json::from_slice(&fs::read(&entry.path).unwrap()).unwrap();
+            report.replay_file = Some(name.to_owned());
+            fs::write(&entry.path, serde_json::to_vec(&report).unwrap()).unwrap();
             delete_sessions_from_ai_coach(&dir, &[&entry]).unwrap();
             assert!(keep.path.is_file() && replay.is_file());
             assert!(!entry.path.exists());
@@ -7597,7 +7795,7 @@ mod tests {
 
         // 为 del_run_1 补充回放侧车，并先导出两局使 exported_sessions 与 manifest.json 均存在记录
         let sidecar1 = e1.path.parent().unwrap().join("del_run_1.replay.json");
-        fs::write(&sidecar1, "{\"frames\":[]}").unwrap();
+        fs::write(&sidecar1, serde_json::to_vec(&SessionReplayData::default()).unwrap()).unwrap();
         let res_exp = export_sessions_to_ai_coach_with_tier(
             &save_dir,
             &[&e1, &e2],

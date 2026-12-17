@@ -1,21 +1,21 @@
 //! 成绩扫描收尾、采样线程非阻塞投递与退出等待。
-use super::{reconcile_log, OfficialPerfSummary, PerfWatcher};
+use super::{reconcile_log, AppSharedState, OfficialPerfSummary, PerfWatcher};
 use kovaaks_telemetry::gui::Shutdown;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) struct Collector {
     stop: Arc<Shutdown>,
     worker: thread::JoinHandle<()>,
-    root: PathBuf,
+    state: Arc<Mutex<AppSharedState>>,
 }
 
 impl Collector {
     pub fn spawn(
-        root: PathBuf,
+        state: Arc<Mutex<AppSharedState>>,
         stop: Arc<Shutdown>,
         run: impl FnOnce(Arc<Shutdown>) + Send + 'static,
     ) -> Self {
@@ -35,21 +35,21 @@ impl Collector {
             })
             .expect("无法启动采集线程");
         stop.register(worker.thread().clone());
-        Self { stop, worker, root }
+        Self { stop, worker, state }
     }
 
     pub fn finish(self) {
         self.stop.request();
         while !self.worker.is_finished() {
             if self.stop.timed_out() {
-                reconcile_log(&self.root, "退出收尾超过 10 秒，仍有扫描或导出工作未完成");
+                reconcile_log(&self.state, "退出收尾超过 10 秒，仍有扫描或导出工作未完成");
                 return;
             }
             thread::sleep(Duration::from_millis(10));
         }
         if self.stop.elapsed() >= Duration::from_millis(500) {
             reconcile_log(
-                &self.root,
+                &self.state,
                 &format!(
                     "退出收尾耗时 {} ms（含窗口关闭）",
                     self.stop.elapsed().as_millis()
@@ -57,7 +57,7 @@ impl Collector {
             );
         }
         if self.worker.join().is_err() {
-            reconcile_log(&self.root, "采集线程异常退出，末局可能未保存");
+            reconcile_log(&self.state, "采集线程异常退出，末局可能未保存");
         }
     }
 }
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn finish_waits_for_worker_cleanup() {
         let (tx, rx) = mpsc::channel();
-        let collector = Collector::spawn(PathBuf::new(), Arc::default(), move |stop| {
+        let collector = Collector::spawn(Arc::default(), Arc::default(), move |stop| {
             while !stop.requested() {
                 thread::park();
             }

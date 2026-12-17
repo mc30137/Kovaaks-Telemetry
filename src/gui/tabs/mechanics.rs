@@ -49,8 +49,8 @@ impl TelemetryTab for MechanicsFatigueTab {
                     "{} {d:+.1} pp",
                     tr(
                         lang,
-                        "末段相对首段命中率",
-                        "Accuracy change from first to last interval"
+                        "首末有效段命中率变化",
+                        "Accuracy change (first → last observed)"
                     )
                 )
             },

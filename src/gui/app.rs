@@ -664,7 +664,7 @@ impl KovaaksCoachApp {
         let fov_input = if settings.fov_deg.is_finite()
             && (60.0..=140.0).contains(&settings.fov_deg)
         {
-            format!("{:.0}", settings.fov_deg)
+            settings.fov_deg.to_string()
         } else {
             SensScale::from_config_str(&sens_scale_input)
                 .default_fov()
@@ -959,24 +959,26 @@ impl KovaaksCoachApp {
             return;
         }
 
-        let scaffold_res = scaffold_ai_coach_workspace(&new_save_dir);
-        self.data_save_dir = new_save_dir.clone();
-        self.sessions_dir = new_sessions_dir.clone();
-        self.settings.data_save_dir = if is_reset_default {
+        // 持久化成功后再同步界面与采集器；写入失败时，沿用原目录和原有设置。
+        let mut next = self.settings.clone();
+        next.data_save_dir = if is_reset_default {
             String::new()
         } else {
             new_save_dir.to_string_lossy().into_owned()
         };
-        self.settings_path_input = new_save_dir.to_string_lossy().into_owned();
-
-        if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
+        if let Err(err) = save_app_settings(&self.data_root, &next) {
             self.settings_feedback = Some((true, err));
             return;
         }
 
+        self.settings = next;
+        self.data_save_dir = new_save_dir.clone();
+        self.sessions_dir = new_sessions_dir.clone();
+        self.settings_path_input = new_save_dir.to_string_lossy().into_owned();
         if let Ok(mut guard) = self.shared_state.lock() {
             guard.active_sessions_dir = new_sessions_dir;
         }
+        let scaffold_res = scaffold_ai_coach_workspace(&new_save_dir);
         self.selected_session_path = None;
         self.current_report = None;
         self.load_error = None;
@@ -1282,54 +1284,8 @@ impl KovaaksCoachApp {
     }
 
     fn apply_hardware_profile_and_sync(&mut self) {
-        let parsed_dpi = self
-            .dpi_input
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(800)
-            .clamp(100, 32000);
-        let cur_scale = SensScale::from_config_str(&self.sens_scale_input);
-        let parsed_sens_opt = self
-            .sens_input
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| {
-                v.is_finite() && (*v > 0.0 || (cur_scale.allows_zero_sens() && *v == 0.0))
-            });
-        let parsed_sens = parsed_sens_opt.unwrap_or(0.0);
-
-        self.settings.mouse_dpi = parsed_dpi;
-        self.dpi_input = parsed_dpi.to_string();
-        self.settings.horizontal_sens = parsed_sens;
-        self.settings.manual_sens_is_zero =
-            matches!(parsed_sens_opt, Some(v) if v == 0.0 && cur_scale.allows_zero_sens());
-        self.settings.sens_scale = normalize_sens_scale(&self.sens_scale_input).to_string();
-        if let Ok(fov) = self.fov_input.trim().parse::<f32>() {
-            if fov.is_finite() && (60.0..=140.0).contains(&fov) {
-                self.settings.fov_deg = fov;
-            }
-        }
-        self.settings.grip_style = self.grip_style_input.clone();
-        self.settings.mouse_model = self.mouse_model_input.trim().to_string();
-        self.settings.mouse_weight_g = self
-            .mouse_weight_input
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|w| (10..=500).contains(w))
-            .unwrap_or(0);
-        self.settings.mousepad_surface =
-            normalize_mousepad_surface(&self.mousepad_surface_input).to_string();
-        self.settings.mousepad_type = {
-            let norm = normalize_mousepad_glide(&self.mousepad_glide_input);
-            if !norm.is_empty() {
-                norm.to_string()
-            } else {
-                self.mousepad_glide_input.trim().to_string()
-            }
-        };
-
+        // 控件实际修改时已由 auto_save_hardware_settings 解析。同步只使用已确认的设置，
+        // 不能把自动读取后用于展示的灵敏度（含合法的 0）再解析成手动覆盖。
         if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
             self.settings_feedback = Some((true, err));
             return;
@@ -1347,14 +1303,14 @@ impl KovaaksCoachApp {
             g.sensitivity_meta = self.cached_sensitivity_meta.clone();
             g.fov_deg = self.settings.fov_deg;
         }
-        self.hw_autosave_notice =
-            Some(tr(self.lang, "已保存并同步", "Saved & Synced").to_string());
         match sync_hardware_profile_to_ai_coach(
             &self.data_save_dir,
             &self.settings,
             self.detected_sens.as_ref(),
         ) {
             Ok(()) => {
+                self.hw_autosave_notice =
+                    Some(tr(self.lang, "已保存并同步", "Saved & Synced").to_string());
                 let cm_note = self
                     .cached_sensitivity_meta
                     .as_ref()
@@ -1389,7 +1345,7 @@ impl KovaaksCoachApp {
 
         self.dpi_input = sync.dpi.to_string();
         self.sens_scale_input = sync.scale.as_key().to_string();
-        self.fov_input = format!("{:.0}", sync.fov_deg);
+        self.fov_input = sync.fov_deg.to_string();
         self.settings_base_cm = Some(sync.base_cm);
 
         self.settings.mouse_dpi = sync.dpi;
@@ -3365,7 +3321,7 @@ impl KovaaksCoachApp {
                         if let Some(err) = export_err_opt.as_deref() {
                             tip.push_str(&format!(
                                 "{}: {}\n",
-                                tr(lang, "对局保存失败", "Session export failed"),
+                                tr(lang, "对局保存异常", "Session export issue"),
                                 err
                             ));
                         }
@@ -3413,7 +3369,7 @@ impl KovaaksCoachApp {
                         ui.label(
                             RichText::new(format!(
                                 "{}: {error}",
-                                tr(lang, "对局保存失败", "Session export failed")
+                                tr(lang, "对局保存异常", "Session export issue")
                             ))
                             .size(type_scale::FOOTNOTE)
                             .color(palette::RED),
@@ -7775,7 +7731,7 @@ fn render_history_top_verdict_banner(
                         ),
                         palette::GREEN,
                     );
-                    if t.velocity_gain_mean > 0.0 {
+                    if crate::gui::data::has_tracking_gain(t) {
                         crate::gui::widgets::render_mini_pill(
                             ui,
                             &format!(
@@ -7888,7 +7844,14 @@ fn render_global_kpi_ribbon(
     } else {
         palette::AMBER
     };
-    let acc_sub = if is_beam_batched_session(report)
+    let acc_sub = if let Some(agg) = agg_opt.filter(|agg| agg.accuracy_shots > 0) {
+        format!(
+            "{} {}/{}",
+            tr(lang, "累计命中", "Total Hits"),
+            agg.accuracy_hits,
+            agg.accuracy_shots
+        )
+    } else if is_beam_batched_session(report)
         && ic.telemetry_shots_fired < ic.official_shots_fired / 2
     {
         format!(
@@ -7896,13 +7859,6 @@ fn render_global_kpi_ribbon(
             tr(lang, "光束批采样", "Beam Batch"),
             ic.telemetry_shots_hit,
             ic.telemetry_shots_fired
-        )
-    } else if agg_opt.is_some() && ic.official_shots_fired > 0 {
-        format!(
-            "{} {}/{}",
-            tr(lang, "累计官方", "Total Hits"),
-            ic.official_shots_hit,
-            ic.official_shots_fired
         )
     } else {
         format!(
@@ -8126,9 +8082,9 @@ fn render_global_kpi_ribbon(
                     tr_data.velocity_gain_mean, p25, p75
                 ),
                 None => format!(
-                    "{} {:.3}",
+                    "{} {}",
                     tr(lang, "速度增益", "Gain"),
-                    tr_data.velocity_gain_mean
+                    crate::gui::widgets::tracking_gain_text(tr_data)
                 ),
             };
             let cmp_d4 = compare_report.map(|cmp| {
@@ -10690,6 +10646,26 @@ mod tests {
     }
 
     #[test]
+    fn failed_save_does_not_switch_the_gui_away_from_the_collector() {
+        let root = crate::temp_util::StagingTempDir::with_prefix("kw-dir-fail-").unwrap();
+        let dir = root.path().join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let mut harness = B7Harness::new(dir.clone(), Vec2::new(1360.0, 840.0), 1.0, UiLang::Zh, false);
+        let app = &mut harness.app;
+        let before = app.settings.data_save_dir.clone();
+        let old_save_dir = app.data_save_dir.clone();
+        // 非目录不能存放设置文件，跨平台稳定模拟持久化失败。
+        app.data_root = root.path().join("blocked");
+        fs::write(&app.data_root, b"not a directory").unwrap();
+        app.apply_new_data_save_dir(root.path().join("other"), false);
+        assert!(matches!(app.settings_feedback, Some((true, _))));
+        assert_eq!(app.settings.data_save_dir, before);
+        assert_eq!(app.data_save_dir, old_save_dir);
+        assert_eq!(app.sessions_dir, dir);
+        assert_eq!(app.shared_state.lock().unwrap().active_sessions_dir, dir);
+    }
+
+    #[test]
     fn test_dir_switch_and_delete_all_reconcile_history_scenario_title() {
         let root_a = crate::temp_util::StagingTempDir::with_prefix("kw-recon-a-").unwrap();
         let root_b = crate::temp_util::StagingTempDir::with_prefix("kw-recon-b-").unwrap();
@@ -11367,5 +11343,12 @@ mod tests {
             app.fov_input, "90",
             "自动读取切到 PUBG 后 FOV 输入框仍为过期的 103，而生效 meta 用 PUBG 默认 90 计算"
         );
+
+        // 同步档案不能把自动读取展示的 40.0 固化成手动采集值，否则跨档训练仍会落进同一档。
+        app.apply_hardware_profile_and_sync();
+        let reloaded = load_app_settings(dir.path());
+        assert_eq!(reloaded.horizontal_sens, 0.0);
+        assert!(!reloaded.manual_sens_is_zero);
+        assert_eq!(app.cached_sensitivity_meta.as_ref().unwrap().source, "auto_weaponsettings_ini");
     }
 }

@@ -218,24 +218,55 @@ fn is_protected_subpath(parts: &[String]) -> bool {
     parts.iter().any(|p| p == "memory" || p == "state")
 }
 
+/// 仅读取文件头，避免在设置页扫描数千份完整轨迹和回放。
+fn storage_header(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    fs::File::open(path).ok()?.take(4096).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// 自选目录中的 JSON 不一定属于本应用。只认采集器写出的报告头或回放头，
+/// 识别不了的旧格式、损坏文件和改名副本宁可留给用户手动管理。
+fn classify_session_json(path: &Path, name: &str) -> StorageCategory {
+    use StorageCategory::*;
+    let Some(header) = storage_header(path) else {
+        return ProtectedWorkspace;
+    };
+    let Some(body) = header.trim_start().strip_prefix('{').map(str::trim_start) else {
+        return ProtectedWorkspace;
+    };
+    if name.ends_with(".replay.json") {
+        if (body.starts_with(r#""replay_version":"#) || body.starts_with(r#""source_start_ms":"#))
+            && body.contains(r#""replay_version":"#)
+            && body.contains(r#""session_start_utc_ms":"#)
+            && body.contains(r#""cam_origin_cm":"#)
+        {
+            return ReplaySidecars;
+        }
+    } else if body.starts_with(r#""schema_version":"#)
+        && body.contains(r#""session_meta":"#)
+        && body.contains(r#""integrity_check":"#)
+        && body.contains(r#""telemetry_shots_fired":"#)
+    {
+        return SessionReports;
+    }
+    ProtectedWorkspace
+}
+
 /// reports/ 也可能与其他程序共用。核对导出器的文件名和双语标题，
 /// 最多读 4 KiB；识别不了的旧战报或改名文件宁可交由用户手动管理。
 fn is_exported_html(path: &Path, name: &str) -> bool {
-    use std::io::Read;
     let Some((scenario, epoch)) = name.strip_suffix(".html").and_then(|s| s.rsplit_once('_')) else {
         return false;
     };
     if scenario.is_empty() || epoch.parse::<u64>().is_err() {
         return false;
     }
-    let mut bytes = Vec::new();
-    if fs::File::open(path)
-        .and_then(|file| file.take(4096).read_to_end(&mut bytes))
-        .is_err()
-    {
+    let Some(header) = storage_header(path) else {
         return false;
-    }
-    let header = String::from_utf8_lossy(&bytes);
+    };
     header.starts_with("<!doctype html>")
         && (header.contains(" · 3D 遥测战报</title>")
             || header.contains(" · 3D Telemetry Report</title>"))
@@ -252,8 +283,7 @@ fn classify_storage_file(rel_path: &Path, path: &Path) -> StorageCategory {
     match parts.as_slice() {
         [log] if log == "telemetry_reconcile.log" => DiagnosticLogs,
         [dir, _] if dir == "reports" && is_exported_html(path, name) => HtmlReports,
-        [dir, ..] if dir == "sessions" && name.ends_with(".replay.json") => ReplaySidecars,
-        [dir, ..] if dir == "sessions" && name.ends_with(".json") => SessionReports,
+        [dir, ..] if dir == "sessions" && name.ends_with(".json") => classify_session_json(path, name),
         [dir, sub, ..] if dir == "ai coach" => match sub.as_str() {
             "exported_sessions" if name.ends_with(".json") => AiExportsAndBriefs,
             "briefs" if name.ends_with(".md") || name.ends_with(".txt") => AiExportsAndBriefs,
@@ -1262,6 +1292,26 @@ mod tests {
     }
 
     #[test]
+    fn stale_personal_json_is_not_a_session_or_replay() {
+        let root = crate::temp_util::StagingTempDir::with_prefix("kw-shared-json-").unwrap();
+        let dir = root.path().join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let paths = [dir.join("notes.json"), dir.join("notes.replay.json")];
+        for path in &paths {
+            fs::write(path, r#"{"notes":"keep"}"#).unwrap();
+            fs::File::options().write(true).open(path).unwrap()
+                .set_modified(SystemTime::now() - std::time::Duration::from_secs(31 * 86_400))
+                .unwrap();
+        }
+        let inv = scan_storage_inventory(root.path(), &[]);
+        for kind in [StorageCategory::SessionReports, StorageCategory::ReplaySidecars] {
+            assert_eq!(inv.summary(kind).unwrap().older_30d_count, 0);
+        }
+        assert_eq!(delete_storage_paths_safely(root.path(), &paths).0, 0);
+        assert!(paths.iter().all(|path| path.is_file()));
+    }
+
+    #[test]
     fn test_scan_classification_and_safe_deletion_protects_memory() {
         let root = mk_temp_root("scan");
         let ses_dir = root.join("sessions").join("2026-11-30");
@@ -1284,9 +1334,15 @@ mod tests {
         let mem_file = mem_dir.join("profile.md");
         let state_file = state_dir.join("coach_state.json");
 
-        fs::write(&real_report, vec![b'a'; 100]).unwrap();
-        fs::write(&empty_report, vec![b'b'; 40]).unwrap();
-        fs::write(&replay_file, vec![b'c'; 250]).unwrap();
+        let report = crate::types::AiCoachSessionReport::default();
+        let real = serde_json::to_vec_pretty(&report).unwrap();
+        let empty = serde_json::to_vec(&report).unwrap();
+        let replay = serde_json::to_vec(&crate::types::SessionReplayData::default()).unwrap();
+        let reports_size = (real.len() + empty.len()) as u64;
+        let sessions_size = reports_size + replay.len() as u64;
+        fs::write(&real_report, &real).unwrap();
+        fs::write(&empty_report, &empty).unwrap();
+        fs::write(&replay_file, &replay).unwrap();
         fs::write(&ai_export, vec![b'd'; 80]).unwrap();
         let mut html = "<!doctype html><title>test · 3D Telemetry Report</title>".as_bytes().to_vec();
         html.resize(60, b' ');
@@ -1302,17 +1358,17 @@ mod tests {
 
         let inv = scan_storage_inventory(&root, &summaries);
         assert_eq!(inv.total_files, 8);
-        assert_eq!(inv.total_bytes, 680);
+        assert_eq!(inv.total_bytes, sessions_size + 290);
 
         let rep_sum = inv.summary(StorageCategory::SessionReports).unwrap();
         assert_eq!(rep_sum.file_count, 2);
-        assert_eq!(rep_sum.total_bytes, 140);
+        assert_eq!(rep_sum.total_bytes, reports_size);
         assert_eq!(rep_sum.empty_or_synthetic_count, 1);
-        assert_eq!(rep_sum.empty_or_synthetic_bytes, 40);
+        assert_eq!(rep_sum.empty_or_synthetic_bytes, empty.len() as u64);
 
         let rpl_sum = inv.summary(StorageCategory::ReplaySidecars).unwrap();
         assert_eq!(rpl_sum.file_count, 1);
-        assert_eq!(rpl_sum.total_bytes, 250);
+        assert_eq!(rpl_sum.total_bytes, replay.len() as u64);
 
         let exp_sum = inv.summary(StorageCategory::AiExportsAndBriefs).unwrap();
         assert_eq!(exp_sum.file_count, 1);
@@ -1337,7 +1393,7 @@ mod tests {
             ],
         );
         assert_eq!(cnt, 3);
-        assert_eq!(freed, 390);
+        assert_eq!(freed, sessions_size);
         assert!(!empty_report.exists());
         assert!(!real_report.exists());
         assert!(!replay_file.exists());

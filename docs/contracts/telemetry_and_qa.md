@@ -42,9 +42,11 @@
 
 - **光束会话口径**：`shot_events` 置空；`flick_kinetics` / `reaction_time_funnel_ms` / `directional_anisotropy_8way` / `click_disturbance` 归零；疲劳分段改用 `compute_beam_fatigue_segments`（全帧/计数器口径）；`tracking_analysis` 与 `accuracy_heatmap` 聚合统计保留；`target_switching` 仅在击杀总数 > 0 时保留 `avg_overkill_stop_delay_ms`，其余两项归零。
 - **开局盲窗补偿（导出层）**：补偿量 = `min(首帧计数器基线, 官方计数 − 遥测 span)`，仅在「光束会话 + 官方成绩已匹配 + 帧窗内计数器单调不减」时生效，补偿后永不超出官方计数（实机 `SmoothBot` 补 314 发、`StaticSwitchingVox` 补 28 发，均 `0` 偏差）。
-- **帧窗时间轴配对（`src/main.rs` + `src/collector/perf_watcher.rs`）**：`CompletedRoundFrames` 记录墙钟起止与 `counter_fired_span`，`main.rs` 以 `daemon_start_epoch_ms` 作墙钟锚点；`select_round_index_for_perf` 按「过期淘汰（`STASH_EXPIRE_MS`）→ 时间窗 `±5 s` 邻近优先 → 开火数亲和度兜底（并列取更晚）」择取，未采用候选经 `used_stash` / `unused_stash` 回填（上限 3）；`CounterDropGuard` 以 `RESET_CONFIRM_MS = 30 ms` 确认窗抑制单帧抖动；`split_frames_at_reset` 严格按 `f.timestamp_ms < reset_t_ms` 切分。
+- **帧窗时间轴配对（`src/main.rs` + `src/collector/perf_watcher.rs`）**：`CompletedRoundFrames` 记录墙钟起止与 `counter_fired_span`，`main.rs` 以 `daemon_start_epoch_ms` 作墙钟锚点；`select_round_index_for_perf` 按「过期淘汰（`STASH_EXPIRE_MS`）→ 官方结束已知时排除开局晚于结束超过 5 s 的候选（包括衔接帧窗）→ 时间窗 `±5 s` 邻近优先 → 开火数亲和度兜底（并列取更晚）」择取，未采用候选经 `used_stash` / `unused_stash` 回填（上限 3）；`CounterDropGuard` 以 `RESET_CONFIRM_MS = 30 ms` 确认窗抑制单帧抖动；`split_frames_at_reset` 严格按 `f.timestamp_ms < reset_t_ms` 切分。
 - **`.perf` 变速场景时长还原（v1.3.8，`parse_perf_proto`）**：`f5.f1` 存的是时间缩放后的游戏内预算（如 60 s 预算 × 0.75 = 45.0 s），真实墙钟时长 = `f5.f1 / f5.f10`；`f5.f10`（`time_scale`）缺失或非有限值/超出 `0.25..=4.0` 时安全回退 `1.0`，避免把完整 60 s 帧流裁成 45 s 引发对账缺帧。
+- **CSV 缺少结束事件**：有明确 Challenge End 时用起止墙钟减暂停；否则用 Fight Time 和末次击杀给出的较长活动时间。缺 Fight Time 时，普通已匹配 .perf 保留正常时长，末杀不可单独截断之后的开火；长预算场景仍可用末杀估算实际结束。已有文件结束锚点不被估算覆盖。
 - **官方口径权威性**：已匹配 `.perf` 的会话 `kills_total` 严格以 `official_kills` 为准（包括 `0`）；`kills_total == 0` 时 TTK 三项强制 `0.0`。光束武器计数器约 `50 Hz` 批量写入，`counter_fired_span > event_fired * 2` 时以计数器跨度作为 `integrity_check` 对账口径。
+- **跟枪和点击物理量**：跟靶误差取两条真实视线的夹角，观测时长不跨采样断档。同向速度增益只在目标速度达到门槛且区间有效时计算；实测停住或反向的同向分量为 0，未测为缺样本，增益不能用来判断相位超前/滞后。震颤分轴求频谱再加总功率；点击牵拉取可观察相对漂移中与相机转向一致的部分。
 - **坐标口径**：实机 3D = `view_aligned_target_plane_normalized_uv`；早期合成演示兼容 `target_centric_normalized_radius_1`；纯 RawInput 回填 = `backfilled_rawinput_only_no_3d_target_pos`（`u_norm / v_norm / r_norm` 全 `0.0`，消费端禁止视为有效 3D 落点）。
 - **暂停折叠与帧完整性**：`Stats.csv` 墙钟时长须扣除暂停时长（`pauses`）；`IntegrityCheck::incomplete_frames()` 在显式 `incomplete_frame_data` 或已匹配官方成绩且开火/命中对账不一致时返回 `true`（保留官方成绩、跳过依赖完整轨迹的评分）；开局盲窗超阈值或未确认暂停断档通过 `capture_gap` / `incomplete_frame_data` 标记，导出尾帧裁剪以首次开火而非缓冲区首帧为锚点。
 - **武器计数器容错与击杀时间表**：`WorldFrameSnapshot` 记录 `weapon_counter_valid` / `weapon_actor_id` / `raw_input_events` / `capture_gap`；`OfficialPerfSummary` 记录 `pauses` / `csv_kill_timestamps_ms` / `wall_end_epoch_ms` / `official_kills_verified`。
@@ -57,7 +59,7 @@
 
 - **回放侧车（`*.replay.json`）**：在导出期对最终裁剪帧窗做一次性 `125 Hz` 确定性抽取（**严禁在 500Hz 采样期双写**）；`ReplayFrameTuple` 首字段为相对增量 `dt_ms: u16`；`moved_deltas` 采用**相对上次上报位置的零阶保持增量**（`max(|\Delta|) > 2cm` 才写入），60s 侧车体积控制在 `90–175 KB`，主报告只追加 `#[serde(default)] replay_file`（相对文件名）；>65535 ms 空洞插零阶保持桥接帧（沿用上一帧朝向与存活状态），`UidAllocator` 达 `u16::MAX` 上限返回 `None` 防止回绕。
 - **碰撞体三态贯通（`0=Sphere, 1=Capsule, 2=Box`）**：采样层通过 `PSphereBody/PCubeBody/PCylBody` 指针与 `CharBoundingBox` 首字节识别写入 `BotSnapshot.collider_kind`；`CylBody` 取 `CharBoundingBox` 总半高（含球帽）；`compute_shape_normalized_radius` 对 Box 采用 Chebyshev 范数 `max(|u|,|v|)`，使 `r_norm <= 1.0` 统一代表靶面真实边界内；`UidAllocator` 按 `(actor_id, kind, R*10, H*10)` 分配版本化 UID。`1wall` 系列为 `Spheroid`（归入 `Sphere`），严禁误判为 `Box`。
-- **回合真实时长与帧窗裁剪**：当 `Stats.csv` 实测墙钟时长（`Challenge Start → 末次击杀`）> 5s 且与 `.perf` 偏差 > 5s 时，`duration_sec` 改写为实测时长，原预算存入 `scenario_budget_sec`；`trim_frames_to_actual_round` 自动裁除赛前菜单预览与空倒计时；`data.rs` 对旧存档（旧 Air Pure 胶囊半高与 61s 赛前预览、旧 Tile 侧车形状）执行加载期内存自愈（不改磁盘原文件）。
+- **回合真实时长与帧窗裁剪**：CSV 活动时长与 `.perf` 预算按上一节规则取舍；实测覆盖预算时原预算存入 `scenario_budget_sec`；`trim_frames_to_actual_round` 自动裁除赛前菜单预览与空倒计时；`data.rs` 对旧存档（旧 Air Pure 胶囊半高与 61s 赛前预览、旧 Tile 侧车形状）执行加载期内存自愈（不改磁盘原文件）。
 - **Aimlabs 热力图稳健归一化**：靶内采用 `24×24` 原始网格非零 cell 的 `P98` 作分母，靶外独立采用 `P95 × 脱靶率`（单格驻留 `>30%` 时显示琥珀色稳健归一化提示横幅），防止极端驻留热点把其余区域压成纯白或纯黑。
 - **旧侧车兼容**：catalog 全为 SPHERE 的旧侧车在 GUI 加载时按主报告 / 场景名自动升级为 BOX/CAPSULE（不改磁盘文件）；新版 `kind=0` 且 `primary_target_aspect > 0.01` 视为实测 Sphere，不被场景名覆盖。
 

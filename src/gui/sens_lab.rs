@@ -24,7 +24,7 @@ use crate::collector::sensitivity::{
     to_cm_per_360_with_fov, SensScale,
 };
 use crate::gui::data::{
-    is_backfill_coordinate_system, is_synthetic_scenario_hash, SessionSummaryEntry,
+    has_tracking_gain, is_backfill_coordinate_system, is_synthetic_scenario_hash, SessionSummaryEntry,
 };
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::settings::{
@@ -77,6 +77,14 @@ impl TargetGameProfile {
         }
     }
 
+    fn has_evidence(self, clicking: bool, tracking: bool) -> bool {
+        match self {
+            Self::TacticalFlick => clicking,
+            Self::PureTracking => tracking,
+            Self::HybridArena => clicking || tracking,
+        }
+    }
+
     pub fn objective_tag(self) -> &'static str {
         match self {
             Self::TacticalFlick => "Short TTK (Clicking / Precision-Focused)",
@@ -98,6 +106,9 @@ pub struct SensBucketMetrics {
     pub accuracy_median_pct: f64,
     /// 官方分数中位数
     pub score_median: f64,
+    /// 有实际着陆分类的非光束计分局数；无样本时不展示点击指标。
+    #[serde(default)]
+    pub clicking_runs: usize,
     /// 甩枪一步到位率（%）
     pub on_target_initial_pct: f64,
     /// 过冲占比（%）
@@ -112,8 +123,10 @@ pub struct SensBucketMetrics {
     pub ldlj_smoothness: f64,
     /// 点击前 12ms 牵拉漂移（归一化靶半径 R）
     pub click_drift_norm: f64,
-    /// 有效跟枪对局数
+    /// 适用跟枪分析的计分局数；低速跟枪可能有 RMSE、折返观测但无可用增益。
     pub tracking_runs: usize,
+    #[serde(default)]
+    pub tracking_gain_runs: usize,
     /// 稳态跟靶速度增益均值（1.0 = 同步）
     pub tracking_gain_mean: f64,
     /// 稳态角度误差 RMSE（°）
@@ -136,6 +149,33 @@ pub struct SensBucketMetrics {
     pub scenarios: Vec<String>,
 }
 
+impl SensBucketMetrics {
+    fn has_tracking_gain(&self) -> bool {
+        self.tracking_gain_runs > 0
+    }
+
+    /// 均衡型至少有一类达到计分局要求，不把同一局的两类证据算作两局。
+    fn eligible_runs(&self, profile: TargetGameProfile) -> usize {
+        match profile {
+            TargetGameProfile::TacticalFlick => self.clicking_runs,
+            TargetGameProfile::PureTracking => self.tracking_gain_runs,
+            TargetGameProfile::HybridArena => self.clicking_runs.max(self.tracking_gain_runs),
+        }
+    }
+
+    fn tracking_summary(&self) -> String {
+        if self.tracking_runs == 0 {
+            return "—".to_string();
+        }
+        let gain = if self.has_tracking_gain() {
+            format!("{:.2}", self.tracking_gain_mean)
+        } else {
+            "—".to_string()
+        };
+        format!("{gain} / {:.2}°", self.tracking_rmse_deg)
+    }
+}
+
 /// 应用内复合生物力学损失函数 `L(S)`（越低代表该灵敏度下控制代价越小；仅限 Layer 1 展示）
 pub fn compute_kinematic_loss(m: &SensBucketMetrics, profile: TargetGameProfile) -> f64 {
     // 1. 甩枪失准率：过冲在实操中比欠冲更难二次修正，赋 1.15x 惩罚系数
@@ -146,18 +186,17 @@ pub fn compute_kinematic_loss(m: &SensBucketMetrics, profile: TargetGameProfile)
     let tremor_cost = (m.tremor_8_25hz_ratio / 0.12).clamp(0.0, 2.5);
 
     // 4-6. 跟枪维度（无跟枪样本时取中性常量，避免惩罚纯静态测试桶）
-    let has_tracking = m.tracking_runs > 0 || m.tracking_gain_mean > 0.05;
-    let gain_err = if has_tracking {
+    let gain_err = if m.has_tracking_gain() {
         ((m.tracking_gain_mean - 1.0).abs() / 0.25).clamp(0.0, 2.5)
     } else {
         0.35
     };
-    let rmse_cost = if has_tracking && m.tracking_rmse_deg > 0.0 {
+    let rmse_cost = if m.tracking_runs > 0 {
         (m.tracking_rmse_deg / 3.5).clamp(0.0, 2.5)
     } else {
         0.35
     };
-    let rev_cost = if has_tracking && m.tracking_reversal_ms > 0.0 {
+    let rev_cost = if m.tracking_reversal_ms > 0.0 {
         ((m.tracking_reversal_ms - 140.0).max(0.0) / 140.0).clamp(0.0, 2.5)
     } else {
         0.35
@@ -210,7 +249,10 @@ pub fn generate_guided_ladder_with_fov(
     dpi: f64,
     fov: f64,
 ) -> Vec<GuidedSensStep> {
-    let base = base_cm.clamp(8.0, 120.0);
+    // 试算与导出保留真实基准；超出向导的工作区间时不能捏造 8 或 120 cm 的基准档。
+    if !(8.0..=120.0).contains(&base_cm) {
+        return Vec::new();
+    }
     // 速度倍率 = 1 + pct_delta；物理 cm/360° 与速度成反比
     let specs: [(&str, &str, f64); 5] = [
         ("① 基准 (0%)", "① Base (0%)", 0.00),
@@ -224,7 +266,7 @@ pub fn generate_guided_ladder_with_fov(
         .iter()
         .enumerate()
         .map(|(idx, &(lz, le, pct))| {
-            let cm = ((base / (1.0 + pct)) * 100.0).round() / 100.0;
+            let cm = ((base_cm / (1.0 + pct)) * 100.0).round() / 100.0;
             let game_sens = from_cm_per_360_with_fov(scale, cm, dpi, fov);
             GuidedSensStep {
                 step_index: idx + 1,
@@ -243,25 +285,24 @@ pub fn generate_guided_ladder_with_fov(
 /// Layer 1 二次拟合结论（带严格统计门禁）
 #[derive(Debug, Clone)]
 pub enum SensFitVerdict {
-    /// 有效梯度不足 3 档：禁止声称找到最优灵敏度，仅给出下一步测试方向建议
-    LowConfidenceSingleOrPair {
+    /// 档位、证据或谷底形态不足：仅给出复测提示。
+    ProbeOnly {
         bucket_count: usize,
         suggested_next_cm: Option<f64>,
         reason_zh: String,
         reason_en: String,
     },
-    /// 有效梯度 >= 3 档：完成对数空间加权二次拟合，产出物理甜点区与置信度
+    /// 实测支持单一谷底，给出拟合估计及其两侧的实测档位，供复测。
     FittedSweetSpot {
+        fitted_buckets: usize,
+        scored_runs: usize,
         optimal_cm_per_360: f64,
         band_min_cm: f64,
         band_max_cm: f64,
-        confidence_pct: f64,
         /// `y = a*x^2 + b*x + c`，其中 `x = ln(cm_per_360)`
         quad_a: f64,
         quad_b: f64,
         quad_c: f64,
-        /// 是否为开口向上 U 型谷底（true）；false 表示单调边界最优点
-        is_convex_u_curve: bool,
         /// 是否检测到手腕区（3–18°）与手臂区（>18°）增益断层（|Δgain| >= 0.12）
         pivot_fault_detected: bool,
         pivot_fault_delta: f64,
@@ -314,80 +355,129 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
-/// 在 `x = ln(cm_per_360)` 对数空间执行样本量加权二次回归，输出甜点区或门禁提示
+const CLUSTER_TOL_CM: f64 = 0.35;
+
+/// 未提供当前试算基准时，不能将排序首档猜作当前档。
 pub fn fit_sensitivity_curve(
     buckets: &[SensBucketMetrics],
     profile: TargetGameProfile,
 ) -> SensFitVerdict {
+    let base = match buckets {
+        [only] => Some(only.cm_per_360),
+        _ => None,
+    };
+    fit_sensitivity_curve_at(buckets, profile, base)
+}
+
+/// 试探方向只参考当前档，且只能给出与实际基准同向、尚未覆盖的下一档。
+fn next_probe(buckets: &[SensBucketMetrics], profile: TargetGameProfile, base: f64) -> Option<f64> {
+    let b = buckets.iter().min_by(|a, b| {
+        (a.cm_per_360 - base).abs().total_cmp(&(b.cm_per_360 - base).abs())
+    })?;
+    let clicking = b.clicking_runs > 0;
+    let tracking = b.has_tracking_gain();
+    if (b.cm_per_360 - base).abs() > CLUSTER_TOL_CM || !profile.has_evidence(clicking, tracking) {
+        return None;
+    }
+    let slow = (clicking && b.overshoot_pct > b.undershoot_pct + 6.0)
+        || (tracking && b.tracking_gain_mean > 1.08);
+    let fast = (clicking && b.undershoot_pct > b.overshoot_pct + 6.0)
+        || (tracking && b.tracking_gain_mean < 0.92);
+    let factor = match (slow, fast) {
+        (true, false) => 1.10,
+        (false, true) => 0.90,
+        _ => return None,
+    };
+    let next = (base * factor * 100.0).round() / 100.0;
+    (next > 1.0 && next < 250.0 && buckets.iter().all(|x| (x.cm_per_360 - next).abs() > CLUSTER_TOL_CM))
+        .then_some(next)
+}
+
+/// 在 `x = ln(cm_per_360)` 空间加权拟合；不外推，不拿样本数充当统计置信度。
+fn fit_sensitivity_curve_at(
+    buckets: &[SensBucketMetrics],
+    profile: TargetGameProfile,
+    base: Option<f64>,
+) -> SensFitVerdict {
+    let probe = |suggested_next_cm, zh: &str, en: &str| SensFitVerdict::ProbeOnly {
+        bucket_count: buckets.len(),
+        suggested_next_cm,
+        reason_zh: zh.to_string(),
+        reason_en: en.to_string(),
+    };
     if buckets.len() < 3 {
-        let suggested_next_cm = buckets.first().and_then(|b| {
-            let slow_signal = b.overshoot_pct > b.undershoot_pct + 6.0
-                || (b.tracking_runs > 0 && b.tracking_gain_mean > 1.08);
-            let fast_signal = b.undershoot_pct > b.overshoot_pct + 6.0
-                || (b.tracking_runs > 0 && b.tracking_gain_mean < 0.92);
-            if slow_signal && !fast_signal {
-                Some(((b.cm_per_360 * 1.10) * 100.0).round() / 100.0)
-            } else if fast_signal && !slow_signal {
-                Some(((b.cm_per_360 * 0.90) * 100.0).round() / 100.0)
-            } else {
-                None
-            }
-        });
-        let (reason_zh, reason_en) = if buckets.is_empty() {
-            (
-                "尚未发现携带有效物理 cm/360° 的对局样本。请先按上方梯度完成至少 3 档灵敏度测试（每档建议 1 局热身 + 2 局计分）。".to_string(),
-                "No sessions with valid cm/360° metadata found yet. Run at least 3 sensitivity steps above (1 warmup + 2 scored runs each).".to_string(),
-            )
-        } else {
-            let cur = &buckets[0];
-            let dir_zh = if let Some(next) = suggested_next_cm {
-                if next > cur.cm_per_360 {
-                    format!(
-                        "当前 {} 档位（{:.1} cm）呈现偏过冲/超前倾向，建议下一档先测试降速至 {:.1} cm/360°。",
-                        buckets.len(),
-                        cur.cm_per_360,
-                        next
-                    )
-                } else {
-                    format!(
-                        "当前 {} 档位（{:.1} cm）呈现偏欠冲/滞后倾向，建议下一档先测试提速至 {:.1} cm/360°。",
-                        buckets.len(),
-                        cur.cm_per_360,
-                        next
-                    )
-                }
-            } else {
-                format!(
-                    "当前 {} 档位（{:.1} cm）尚无明显快慢偏向，可按上方梯度任选 ±10% 档位补充对照样本（满 3 档后自动拟合）。",
-                    buckets.len(),
-                    cur.cm_per_360
-                )
-            };
-            let dir_en = if let Some(next) = suggested_next_cm {
-                format!(
-                    "Only {} sensitivity bucket(s) observed (e.g. {:.1} cm). Recommended next probe: {:.1} cm/360°.",
-                    buckets.len(),
-                    cur.cm_per_360,
-                    next
-                )
-            } else {
-                format!(
-                    "Only {} sensitivity bucket(s) observed ({:.1} cm) with no clear speed bias yet; test a ±10% step from the ladder above.",
-                    buckets.len(),
-                    cur.cm_per_360
-                )
-            };
-            (
-                format!("统计门禁保护：需至少 3 个不同灵敏度梯度方可拟合 U 型物理甜点区。{}", dir_zh),
-                format!("Statistical gate: >= 3 distinct sensitivity buckets are required to fit a sweet spot. {}", dir_en),
-            )
-        };
-        return SensFitVerdict::LowConfidenceSingleOrPair {
-            bucket_count: buckets.len(),
-            suggested_next_cm,
-            reason_zh,
-            reason_en,
-        };
+        return probe(
+            base.and_then(|cm| next_probe(buckets, profile, cm)),
+            "至少需要 3 个不同档位。请在同一场景下，每档完成 1 局热身和至少 2 局计分。",
+            "Test at least 3 steps on the same scenario, with 1 warmup and 2 scored runs each.",
+        );
+    }
+
+    // 单局试用或缺少当前类型证据的档位仍保留在原始表中，不干扰已完成的实验。
+    let mut points: Vec<_> = buckets
+        .iter()
+        .filter(|b| b.eligible_runs(profile) >= 2)
+        .map(|b| (b, compute_kinematic_loss(b, profile)))
+        .collect();
+    if points.len() < 3 {
+        return probe(
+            None,
+            "符合训练侧重的档位不足 3 个。请在同一场景下为每档补足至少 2 局有效计分。",
+            "Use at least 3 steps with 2 scored runs each for this profile on the same scenario.",
+        );
+    }
+    // 不能把场景本身的难度差异归因于灵敏度。
+    let scenarios = &points[0].0.scenarios;
+    if scenarios.len() != 1
+        || scenarios[0].trim().is_empty()
+        || points.iter().any(|(b, _)| b.scenarios != *scenarios)
+    {
+        return probe(
+            None,
+            "请将「分析场景」限定为同一个场景。不同任务的难度差异会干扰灵敏度对比。",
+            "Filter to one scenario so task difficulty does not bias the comparison.",
+        );
+    }
+    // 不同档混用有/无跟枪或点击的占位值，会人为制造谷底。
+    let coverage = |b: &SensBucketMetrics| {
+        (
+            b.clicking_runs > 0,
+            b.tracking_runs > 0,
+            b.has_tracking_gain(),
+            b.tracking_reversal_ms > 0.0,
+        )
+    };
+    if points.iter().any(|(b, _)| coverage(b) != coverage(points[0].0)) {
+        return probe(
+            None,
+            "各档的定位、跟枪或折返数据不齐。请在相同训练条件下补测。",
+            "Clicking, tracking or reversal coverage differs. Retest under the same conditions.",
+        );
+    }
+
+    // 观察值本身应当先降后升。平坦、单调、锯齿或多谷曲线即使能解出正二次项，也不作推荐。
+    points.sort_by(|a, b| a.0.cm_per_360.total_cmp(&b.0.cm_per_360));
+    let best = (0..points.len())
+        .min_by(|&i, &j| points[i].1.total_cmp(&points[j].1))
+        .unwrap();
+    let last = points.len() - 1;
+    if best == 0 || best == last {
+        return probe(
+            None,
+            "目前没有两侧都更差的实测低点。请复测边缘档位，并在相邻档补充对照。",
+            "No observed minimum with higher loss on both sides. Retest the edges and adjacent steps.",
+        );
+    }
+    let unstable = || probe(
+        None,
+        "实测曲线没有稳定的单一谷底。请在同一场景复测，不要据此直接改灵敏度。",
+        "No stable single minimum. Repeat the same scenario before changing sensitivity.",
+    );
+    if points[best].1 == points[best + 1].1
+        || !points[..=best].is_sorted_by(|a, b| a.1 >= b.1)
+        || !points[best..].is_sorted_by(|a, b| a.1 <= b.1)
+    {
+        return unstable();
     }
 
     // 正规方程加权最小二乘：minimize Σ w_i * (a*x_i^2 + b*x_i + c - y_i)^2
@@ -400,27 +490,11 @@ pub fn fit_sensitivity_curve(
     let mut sy1 = 0.0_f64;
     let mut sy2 = 0.0_f64;
 
-    let mut min_cm = f64::INFINITY;
-    let mut max_cm = 0.0_f64;
-    let mut best_obs_cm = buckets[0].cm_per_360;
-    let mut best_obs_loss = f64::INFINITY;
-    let mut total_scored = 0usize;
-
     let mut pivot_fault_detected = false;
     let mut pivot_fault_delta = 0.0_f64;
-
-    for b in buckets {
-        let cm = b.cm_per_360.max(1.0);
-        min_cm = min_cm.min(cm);
-        max_cm = max_cm.max(cm);
-        let x = cm.ln();
-        let y = compute_kinematic_loss(b, profile);
-        if y < best_obs_loss {
-            best_obs_loss = y;
-            best_obs_cm = cm;
-        }
-        let n = b.scored_runs.max(1);
-        total_scored += n;
+    for &(b, y) in &points {
+        let x = b.cm_per_360.ln();
+        let n = b.scored_runs;
         let w = (n as f64).sqrt();
         let x2 = x * x;
         let x3 = x2 * x;
@@ -448,37 +522,29 @@ pub fn fit_sensitivity_curve(
 
     let mat = [[s4, s3, s2], [s3, s2, s1], [s2, s1, s0]];
     let rhs = [sy2, sy1, sy0];
-    let [quad_a, quad_b, quad_c] = solve_3x3(mat, rhs).unwrap_or([0.0, 0.0, best_obs_loss]);
-
-    let is_convex_u_curve = quad_a > 1e-4;
-    let optimal_cm_per_360 = if is_convex_u_curve {
-        let x_star = -quad_b / (2.0 * quad_a);
-        x_star.exp().clamp(min_cm * 0.88, max_cm * 1.12)
-    } else {
-        best_obs_cm
+    let Some([quad_a, quad_b, quad_c]) = solve_3x3(mat, rhs) else {
+        return unstable();
     };
-
-    // 置信度评估（0 ~ 98%）：综合梯度数量、计分局数、对数覆盖跨度与 U 型凸性
-    let bucket_score = ((buckets.len() as f64) / 5.0).clamp(0.0, 1.0) * 35.0;
-    let sample_score = ((total_scored as f64) / 10.0).clamp(0.0, 1.0) * 30.0;
-    let span_ratio = if min_cm > 0.0 { max_cm / min_cm } else { 1.0 };
-    let span_score = (((span_ratio - 1.0) / 0.30).clamp(0.0, 1.0)) * 20.0;
-    let convex_score = if is_convex_u_curve { 13.0 } else { 4.0 };
-    let confidence_pct = (bucket_score + sample_score + span_score + convex_score).clamp(25.0, 98.0);
-
-    let band_half_pct = if confidence_pct >= 75.0 { 0.045 } else { 0.075 };
-    let band_min_cm = ((optimal_cm_per_360 * (1.0 - band_half_pct)) * 100.0).round() / 100.0;
-    let band_max_cm = ((optimal_cm_per_360 * (1.0 + band_half_pct)) * 100.0).round() / 100.0;
+    if quad_a <= 1e-4 {
+        return unstable();
+    }
+    // 仅在实测最低档的相邻两档间插值。复测范围取这两档，不虚构固定误差带。
+    let band_min_cm = points[best - 1].0.cm_per_360;
+    let band_max_cm = points[best + 1].0.cm_per_360;
+    let optimal_cm_per_360 = ((-quad_b / (2.0 * quad_a)).exp() * 100.0).round() / 100.0;
+    if !(band_min_cm < optimal_cm_per_360 && optimal_cm_per_360 < band_max_cm) {
+        return unstable();
+    }
 
     SensFitVerdict::FittedSweetSpot {
-        optimal_cm_per_360: (optimal_cm_per_360 * 100.0).round() / 100.0,
+        fitted_buckets: points.len(),
+        scored_runs: points.iter().map(|(b, _)| b.scored_runs).sum(),
+        optimal_cm_per_360,
         band_min_cm,
         band_max_cm,
-        confidence_pct: (confidence_pct * 10.0).round() / 10.0,
         quad_a,
         quad_b,
         quad_c,
-        is_convex_u_curve,
         pivot_fault_detected,
         pivot_fault_delta,
     }
@@ -502,11 +568,9 @@ pub(crate) struct CategoryBestSlot {
 #[derive(Debug, Clone)]
 pub(crate) struct SensHeroViewModel {
     pub(crate) has_sweet_spot: bool,
-    pub(crate) is_convex_u_curve: bool,
     /// 拟合谷底物理灵敏度（`FittedSweetSpot` 专属；低置信态为 `None`）
     pub(crate) optimal_cm: Option<f64>,
     pub(crate) recommended_band_cm: Option<(f64, f64)>,
-    pub(crate) confidence_pct: Option<f64>,
     pub(crate) category_slots: Vec<CategoryBestSlot>,
 }
 
@@ -518,23 +582,17 @@ pub(crate) fn build_sens_hero_viewmodel(verdict: &SensFitVerdict) -> SensHeroVie
             optimal_cm_per_360,
             band_min_cm,
             band_max_cm,
-            confidence_pct,
-            is_convex_u_curve,
             ..
         } => SensHeroViewModel {
             has_sweet_spot: true,
-            is_convex_u_curve: *is_convex_u_curve,
             optimal_cm: Some(*optimal_cm_per_360),
             recommended_band_cm: Some((*band_min_cm, *band_max_cm)),
-            confidence_pct: Some(*confidence_pct),
             category_slots: Vec::new(),
         },
         _ => SensHeroViewModel {
             has_sweet_spot: false,
-            is_convex_u_curve: false,
             optimal_cm: None,
             recommended_band_cm: None,
-            confidence_pct: None,
             category_slots: Vec::new(),
         },
     }
@@ -563,7 +621,7 @@ struct CachedSensRun {
     ldlj: f64,
     click_drift_norm: f64,
     tracking_applicable: bool,
-    tracking_gain_mean: f64,
+    tracking_gain_mean: Option<f64>,
     tracking_rmse_deg: f64,
     tracking_reversal_ms: f64,
     gain_micro_under_3deg: Option<f64>,
@@ -577,6 +635,13 @@ struct CachedSensRun {
     octant_counts: [u32; 8],
     /// 八方向扇区累计命中数（`count * acc_pct / 100`），用于跨局加权汇总 weakest octant
     octant_hits: [f32; 8],
+}
+
+impl CachedSensRun {
+    fn has_click_data(&self) -> bool {
+        !self.is_beam_tracking
+            && (self.overshoot_pct > 0.5 || self.undershoot_pct > 0.5 || self.on_target_initial_pct > 0.5)
+    }
 }
 
 fn median_f64(vals: &mut [f64]) -> f64 {
@@ -702,7 +767,8 @@ fn extract_sens_run_from_report(
             .click_disturbance
             .avg_pre_click_12ms_drift_norm as f64,
         tracking_applicable: report.tracking_analysis.applicable,
-        tracking_gain_mean: report.tracking_analysis.velocity_gain_mean as f64,
+        tracking_gain_mean: has_tracking_gain(&report.tracking_analysis)
+            .then_some(report.tracking_analysis.velocity_gain_mean as f64),
         tracking_rmse_deg: report.tracking_analysis.steady_state_rmse_deg as f64,
         tracking_reversal_ms: report.tracking_analysis.reversal_reaction_latency_ms_avg as f64,
         gain_micro_under_3deg: (!g_micro.is_empty()).then(|| median_f64(&mut g_micro)),
@@ -719,7 +785,6 @@ fn extract_sens_run_from_report(
 
 /// 将若干含有效 `cm/360°` 的对局按 `±0.35 cm/360°` 聚类为物理灵敏度桶（同一桶 >= 2 局时自动丢弃第 1 局冷启动热身）
 fn cluster_runs_into_buckets(runs: &[&CachedSensRun]) -> Vec<SensBucketMetrics> {
-    const CLUSTER_TOL_CM: f64 = 0.35;
     let mut sorted_by_cm: Vec<(&CachedSensRun, f64)> = runs
         .iter()
         .copied()
@@ -756,25 +821,29 @@ fn cluster_runs_into_buckets(runs: &[&CachedSensRun]) -> Vec<SensBucketMetrics> 
 
         let mut accs: Vec<f64> = scored_slice.iter().map(|r| r.accuracy_pct).collect();
         let mut scores: Vec<f64> = scored_slice.iter().map(|r| r.official_score).collect();
-        let mut on_t: Vec<f64> = scored_slice.iter().map(|r| r.on_target_initial_pct).collect();
-        let mut over: Vec<f64> = scored_slice.iter().map(|r| r.overshoot_pct).collect();
-        let mut under: Vec<f64> = scored_slice.iter().map(|r| r.undershoot_pct).collect();
-        let mut micro: Vec<f64> = scored_slice.iter().map(|r| r.micro_corr_ms).collect();
+        // 光束或无有效着陆分类的对局没有点击证据，其占位零不能拉低定位局中位数。
+        let clicks: Vec<_> = scored_slice.iter().filter(|r| r.has_click_data()).collect();
+        let mut on_t: Vec<f64> = clicks.iter().map(|r| r.on_target_initial_pct).collect();
+        let mut over: Vec<f64> = clicks.iter().map(|r| r.overshoot_pct).collect();
+        let mut under: Vec<f64> = clicks.iter().map(|r| r.undershoot_pct).collect();
+        let mut micro: Vec<f64> = clicks.iter().map(|r| r.micro_corr_ms).collect();
         let mut tremor: Vec<f64> = scored_slice.iter().map(|r| r.tremor_8_25hz_ratio).collect();
         let mut ldljs: Vec<f64> = scored_slice
             .iter()
             .filter(|r| r.ldlj.abs() > 1e-4)
             .map(|r| r.ldlj)
             .collect();
-        let mut drifts: Vec<f64> = scored_slice.iter().map(|r| r.click_drift_norm).collect();
+        let mut drifts: Vec<f64> = clicks.iter().map(|r| r.click_drift_norm).collect();
 
-        let tr_runs: Vec<&&CachedSensRun> = scored_slice
-            .iter()
-            .filter(|r| r.tracking_applicable && r.tracking_gain_mean > 0.05)
-            .collect();
-        let mut tr_gains: Vec<f64> = tr_runs.iter().map(|r| r.tracking_gain_mean).collect();
+        // 低速段可能没有达到速度增益的测量条件，但仍有真实的角误差或折返反应。
+        let tr_runs: Vec<_> = scored_slice.iter().filter(|r| r.tracking_applicable).collect();
+        let mut tr_gains: Vec<_> = tr_runs.iter().filter_map(|r| r.tracking_gain_mean).collect();
         let mut tr_rmses: Vec<f64> = tr_runs.iter().map(|r| r.tracking_rmse_deg).collect();
-        let mut tr_revs: Vec<f64> = tr_runs.iter().map(|r| r.tracking_reversal_ms).collect();
+        let mut tr_revs: Vec<_> = tr_runs
+            .iter()
+            .map(|r| r.tracking_reversal_ms)
+            .filter(|&ms| ms > 0.0)
+            .collect();
 
         let mut g_micro: Vec<f64> = scored_slice
             .iter()
@@ -810,6 +879,7 @@ fn cluster_runs_into_buckets(runs: &[&CachedSensRun]) -> Vec<SensBucketMetrics> 
             scored_runs,
             accuracy_median_pct: median_f64(&mut accs),
             score_median: median_f64(&mut scores),
+            clicking_runs: clicks.len(),
             on_target_initial_pct: median_f64(&mut on_t),
             overshoot_pct: median_f64(&mut over),
             undershoot_pct: median_f64(&mut under),
@@ -818,6 +888,7 @@ fn cluster_runs_into_buckets(runs: &[&CachedSensRun]) -> Vec<SensBucketMetrics> 
             ldlj_smoothness: median_f64(&mut ldljs),
             click_drift_norm: median_f64(&mut drifts),
             tracking_runs: tr_runs.len(),
+            tracking_gain_runs: tr_gains.len(),
             tracking_gain_mean: median_f64(&mut tr_gains),
             tracking_rmse_deg: median_f64(&mut tr_rmses),
             tracking_reversal_ms: median_f64(&mut tr_revs),
@@ -868,6 +939,9 @@ fn summarize_weakest_octant(runs: &[&CachedSensRun]) -> String {
         return String::new();
     }
     let min_samples = (total / 40).max(5);
+    if counts.iter().filter(|&&n| n >= min_samples).count() < 2 {
+        return String::new();
+    }
 
     let mut weakest_idx: Option<usize> = None;
     let mut weakest_acc = f64::INFINITY;
@@ -889,7 +963,7 @@ fn summarize_weakest_octant(runs: &[&CachedSensRun]) -> String {
     };
     let (letter, dir_zh) = LABELS[idx];
     format!(
-        "`{}` 扇区（{}）命中率 `{:.1}%`（样本 {} 发，占八方向发展 {} 发中的 {:.1}%）为最弱象限",
+        "`{}` 扇区（{}）命中率 `{:.1}%`（样本 {} 发，占八方向共计 {} 发中的 {:.1}%）为最弱象限",
         letter,
         dir_zh,
         weakest_acc,
@@ -941,6 +1015,7 @@ fn evaluate_current_sensitivity_from_history(
         .copied()
         .filter(|r| {
             !r.mid_run_changed
+                && profile.has_evidence(r.has_click_data(), r.tracking_gain_mean.is_some())
                 && r.cm_per_360
                     .is_some_and(|cm| (cm - current_cm).abs() <= 1.0)
         })
@@ -951,36 +1026,27 @@ fn evaluate_current_sensitivity_from_history(
     let click_slice: Vec<&CachedSensRun> = selected
         .iter()
         .copied()
-        .filter(|r| !r.is_beam_tracking && (r.overshoot_pct > 0.5 || r.undershoot_pct > 0.5 || r.on_target_initial_pct > 0.5))
+        .filter(|r| r.has_click_data())
         .collect();
     let track_slice: Vec<&CachedSensRun> = selected
         .iter()
         .copied()
-        .filter(|r| r.tracking_applicable && r.tracking_gain_mean > 0.15)
+        .filter(|r| r.tracking_gain_mean.is_some())
         .collect();
 
-    let no_evidence = click_slice.is_empty() && track_slice.is_empty();
-    if selected.len() < 3 || no_evidence {
+    if selected.len() < 3 {
         return SilentSensDiagnosis {
             level: SilentSensVerdictLevel::InsufficientData,
             analyzed_runs: selected.len(),
-            click_runs: 0,
-            tracking_runs: 0,
+            click_runs: click_slice.len(),
+            tracking_runs: track_slice.len(),
             current_cm_per_360: current_cm,
             suggested_cm_per_360: None,
             suggested_delta_pct: 0.0,
-            headline_zh: if no_evidence && selected.len() >= 3 {
-                "当前灵敏度缺少可用的定位或跟枪数据".to_string()
-            } else {
-                format!("当前灵敏度的有效 3D 样本不足（{}/3 局）", selected.len())
-            },
-            headline_en: if no_evidence && selected.len() >= 3 {
-                "No usable clicking or tracking evidence at this sensitivity".to_string()
-            } else {
-                format!("Insufficient 3D history at this sensitivity ({}/3 runs)", selected.len())
-            },
-            action_zh: "再完成几局有效 3D 训练后，灵敏度教练将自动静默评估你当前的灵敏度是偏高、偏低还是合适。".to_string(),
-            action_en: "Complete at least 3 valid 3D runs for silent automatic sensitivity evaluation.".to_string(),
+            headline_zh: format!("当前基准下符合训练侧重的样本不足（{}/3 局）", selected.len()),
+            headline_en: format!("Not enough runs for this profile at the current setting ({}/3)", selected.len()),
+            action_zh: "请补充与训练侧重匹配的定位或跟枪对局。缺少可用数据的对局不计入样本。".to_string(),
+            action_en: "Complete more runs with measured clicking or tracking data for this profile.".to_string(),
             evidence_zh: Vec::new(),
             evidence_en: Vec::new(),
         };
@@ -992,7 +1058,7 @@ fn evaluate_current_sensitivity_from_history(
     let mut drift_v: Vec<f64> = click_slice.iter().map(|r| r.click_drift_norm).collect();
     let mut arm_v: Vec<f64> = click_slice.iter().filter_map(|r| r.gain_arm_over_18deg).collect();
     let mut tremor_v: Vec<f64> = selected.iter().map(|r| r.tremor_8_25hz_ratio).collect();
-    let mut t_gain_v: Vec<f64> = track_slice.iter().map(|r| r.tracking_gain_mean).collect();
+    let mut t_gain_v: Vec<f64> = track_slice.iter().filter_map(|r| r.tracking_gain_mean).collect();
     let mut t_rmse_v: Vec<f64> = track_slice.iter().map(|r| r.tracking_rmse_deg).collect();
 
     let over = median_f64(&mut over_v);
@@ -1088,7 +1154,7 @@ fn evaluate_current_sensitivity_from_history(
         if arm_gain > 0.2 && arm_gain < 0.88 && under >= over {
             low_score += 0.65 * w_click;
             evidence_zh.push(format!(
-                "大角度(>18°)手臂区间平均着陆增益仅 {:.2}（略短），大跨度转火偏吃力",
+                "大角度(>18°)手臂区间着陆增益中位数仅 {:.2}（略短），大跨度转火偏吃力",
                 arm_gain
             ));
             evidence_en.push(format!(
@@ -1102,11 +1168,11 @@ fn evaluate_current_sensitivity_from_history(
         let pts = if tremor >= 0.09 { 1.1 } else { 0.7 };
         high_score += pts;
         evidence_zh.push(format!(
-            "8–25Hz 高频微抖动占比 {:.3} 偏高，停枪瞬间有轻度控不住的震颤迹象",
+            "8–25Hz 高频运动能量占比 {:.3} 偏高",
             tremor
         ));
         evidence_en.push(format!(
-            "8–25Hz physiological tremor ratio is elevated ({:.3})",
+            "8–25Hz motion energy ratio is elevated ({:.3})",
             tremor
         ));
     }
@@ -1116,13 +1182,13 @@ fn evaluate_current_sensitivity_from_history(
             let pts = if track_gain >= 1.16 { 1.5 } else { 1.0 };
             high_score += pts * w_track;
             evidence_zh.push(format!(
-                "跟枪局（{} 局）速度增益中位数 {:.2}（>1.09 超前），手速容易追过目标（RMSE {:.2}°）",
+                "跟枪局（{} 局）速度增益中位数 {:.2}，跟枪速度偏高（RMSE {:.2}°）",
                 track_slice.len(),
                 track_gain,
                 track_rmse
             ));
             evidence_en.push(format!(
-                "Tracking ({} runs): velocity gain {:.2} (>1.09 overshoot, RMSE {:.2}°)",
+                "Tracking ({} runs): velocity gain {:.2} (high speed gain, RMSE {:.2}°)",
                 track_slice.len(),
                 track_gain,
                 track_rmse
@@ -1131,26 +1197,26 @@ fn evaluate_current_sensitivity_from_history(
             let pts = if track_gain <= 0.84 { 1.5 } else { 1.0 };
             low_score += pts * w_track;
             evidence_zh.push(format!(
-                "跟枪局（{} 局）速度增益中位数 {:.2}（<0.91 滞后），追高速变向目标明显跟不上（RMSE {:.2}°）",
+                "跟枪局（{} 局）速度增益中位数 {:.2}，跟枪速度偏低（RMSE {:.2}°）",
                 track_slice.len(),
                 track_gain,
                 track_rmse
             ));
             evidence_en.push(format!(
-                "Tracking ({} runs): velocity gain {:.2} (<0.91 lagging, RMSE {:.2}°)",
+                "Tracking ({} runs): velocity gain {:.2} (low speed gain, RMSE {:.2}°)",
                 track_slice.len(),
                 track_gain,
                 track_rmse
             ));
         } else {
             evidence_zh.push(format!(
-                "跟枪局（{} 局）速度增益 {:.2} 贴近 1.00 同步区（稳态误差 {:.2}°）",
+                "跟枪局（{} 局）速度增益 {:.2} 接近 1.00（稳态误差 {:.2}°）",
                 track_slice.len(),
                 track_gain,
                 track_rmse
             ));
             evidence_en.push(format!(
-                "Tracking ({} runs): velocity gain {:.2} near 1.00 sync (RMSE {:.2}°)",
+                "Tracking ({} runs): velocity gain {:.2} near 1.00 (RMSE {:.2}°)",
                 track_slice.len(),
                 track_gain,
                 track_rmse
@@ -1184,8 +1250,8 @@ fn evaluate_current_sensitivity_from_history(
             current_cm_per_360: current_cm,
             suggested_cm_per_360: Some(sug_cm),
             suggested_delta_pct: (step_pct * 10.0).round() / 10.0,
-            headline_zh: "判断结论：当前灵敏度偏高（过冲 / 超前主导）".to_string(),
-            headline_en: "Verdict: Sensitivity Looks TOO HIGH (Overshoot / Lead)".to_string(),
+            headline_zh: "建议对照测试较低灵敏度（过冲或速度增益偏高）".to_string(),
+            headline_en: "Try lower sensitivity (overshoot or high speed gain)".to_string(),
             action_zh: format!(
                 "建议适度放慢约 {:.0}%（增大 cm/360° 提升急停余量）：可先调整至 {:.2} cm/360° 进行 3~5 局对比验证。",
                 step_pct, sug_cm
@@ -1208,8 +1274,8 @@ fn evaluate_current_sensitivity_from_history(
             current_cm_per_360: current_cm,
             suggested_cm_per_360: Some(sug_cm),
             suggested_delta_pct: -((step_pct * 10.0).round() / 10.0),
-            headline_zh: "判断结论：当前灵敏度偏低（欠冲 / 追靶滞后主导）".to_string(),
-            headline_en: "Verdict: Sensitivity Looks TOO LOW (Undershoot / Lag)".to_string(),
+            headline_zh: "建议对照测试较高灵敏度（欠冲或速度增益偏低）".to_string(),
+            headline_en: "Try higher sensitivity (undershoot or low speed gain)".to_string(),
             action_zh: format!(
                 "建议适度加快约 {:.0}%（缩小 cm/360° 降低拉枪拖尾）：可先调整至 {:.2} cm/360° 进行 3~5 局对比验证。",
                 step_pct, sug_cm
@@ -1232,8 +1298,8 @@ fn evaluate_current_sensitivity_from_history(
             suggested_delta_pct: 0.0,
             headline_zh: "判断结论：速度基本均衡，优先排查握持与轻点发力".to_string(),
             headline_en: "Verdict: Speed Balanced — Check Grip Tension & Click Release".to_string(),
-            action_zh: "当前未见明显过冲或跟枪超前，暂不建议调低灵敏度；但检测到高频震颤或按键牵拉偏高，请优先排查握持紧绷与轻点发力。".to_string(),
-            action_en: "No directional overshoot or tracking lead was found, so keep sensitivity steady and address grip tension / pre-click pull first.".to_string(),
+            action_zh: "当前没有明确的降敏信号，暂不建议调低灵敏度；但检测到高频震颤或按键牵拉偏高，请优先排查握持紧绷与轻点发力。".to_string(),
+            action_en: "No clear signal to reduce sensitivity was found, so keep sensitivity steady and address grip tension / pre-click pull first.".to_string(),
             evidence_zh,
             evidence_en,
         }
@@ -1246,8 +1312,8 @@ fn evaluate_current_sensitivity_from_history(
             current_cm_per_360: current_cm,
             suggested_cm_per_360: None,
             suggested_delta_pct: 0.0,
-            headline_zh: "判断结论：当前灵敏度区间合适（过冲/欠冲与跟靶同步基本平衡）".to_string(),
-            headline_en: "Verdict: Current Sensitivity Looks WELL-BALANCED".to_string(),
+            headline_zh: "当前没有明确的调敏信号".to_string(),
+            headline_en: "No clear signal to change sensitivity".to_string(),
             action_zh: "暂不建议大幅改动灵敏度！建议保持当前设置巩固肌肉记忆；如需进一步精雕，可在下方用 ±8% 极小步进做对照验证或导出数据包请 AI 裁判复核。".to_string(),
             action_en: "Keep your current sensitivity steady! Use the ±8% ladder below only for fine verification or AI Coach cross-check.".to_string(),
             evidence_zh,
@@ -1270,8 +1336,10 @@ pub struct HardwareContextExport {
     pub mouse_model: String,
     pub mousepad: String,
     pub scenario_scope: String,
-    /// 当前游戏内水平灵敏度数值（`0` 表示未检测到，改用 `current_cm_per_360` 作为基准说明）
-    pub current_in_game_sens: f64,
+    /// 试算的游戏内水平灵敏度；部分比例允许 0，只有 None 表示缺失。
+    pub current_in_game_sens: Option<f64>,
+    /// 仅 FOV 联动比例导出参与计算的有效视场角。
+    pub effective_fov_deg: Option<f64>,
     /// 当前物理基准灵敏度（cm/360°）
     pub current_cm_per_360: f64,
     /// 八方向极坐标最弱象限客观摘要（空字符串表示样本不足）
@@ -1302,10 +1370,13 @@ pub fn build_objective_ai_sensitivity_packet(
         "- **灵敏度换算比例**: {} | **鼠标 DPI**: {}\n",
         hw.sens_scale_name, hw.dpi
     ));
-    if hw.current_in_game_sens > 0.0 {
+    if let Some(fov) = hw.effective_fov_deg {
+        md.push_str(&format!("- **换算 FOV**: {fov}°\n"));
+    }
+    if let Some(sens) = hw.current_in_game_sens {
         md.push_str(&format!(
             "- **当前基准灵敏度**: `{:.4}`（`{}` @ `{}` DPI）→ 物理 **`{:.2} cm/360°`**\n",
-            hw.current_in_game_sens, hw.sens_scale_name, hw.dpi, hw.current_cm_per_360
+            sens, hw.sens_scale_name, hw.dpi, hw.current_cm_per_360
         ));
     } else if hw.current_cm_per_360 > 1.0 {
         md.push_str(&format!(
@@ -1323,7 +1394,7 @@ pub fn build_objective_ai_sensitivity_packet(
     md.push_str(&format!(
         "- **八方向极坐标薄弱象限**: {}\n",
         if hw.weakest_octant_summary.trim().is_empty() {
-            "样本不足（八方向扇区有效样本 < 30 发）".to_string()
+            "样本不足（共需至少 30 发，且至少两个方向达到样本要求）".to_string()
         } else {
             hw.weakest_octant_summary.trim().to_string()
         }
@@ -1340,13 +1411,26 @@ pub fn build_objective_ai_sensitivity_packet(
         md.push_str("| 物理 cm/360° | 计分局数 (总) | 命中率中位 | 一步到位% | 过冲% | 欠冲% | 微调 ms | 8-25Hz 震颤 | LDLJ 平滑度 | 点击牵拉 R | 跟枪 Gain / RMSE / 折返ms | 局内疲劳ΔAcc |\n");
         md.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|\n");
         for b in buckets {
-            let track_col = if b.tracking_runs > 0 || b.tracking_gain_mean > 0.05 {
-                format!(
-                    "{:.2} / {:.2}° / {:.0}ms",
-                    b.tracking_gain_mean, b.tracking_rmse_deg, b.tracking_reversal_ms
-                )
+            let track_col = if b.tracking_runs > 0 {
+                let reversal = if b.tracking_reversal_ms > 0.0 {
+                    format!("{:.0}ms", b.tracking_reversal_ms)
+                } else {
+                    "—".to_string()
+                };
+                format!("{} / {reversal}", b.tracking_summary())
             } else {
                 "—".to_string()
+            };
+            let (click_cols, drift) = if b.clicking_runs > 0 {
+                (
+                    format!(
+                        "{:.1}% | {:.1}% | {:.1}% | {:.1}",
+                        b.on_target_initial_pct, b.overshoot_pct, b.undershoot_pct, b.micro_corr_ms,
+                    ),
+                    format!("{:.3}", b.click_drift_norm),
+                )
+            } else {
+                ("— | — | — | —".to_string(), "—".to_string())
             };
             let ldlj_col = if b.ldlj_smoothness.abs() > 1e-4 {
                 format!("{:.2}", b.ldlj_smoothness)
@@ -1354,25 +1438,19 @@ pub fn build_objective_ai_sensitivity_packet(
                 "—".to_string()
             };
             md.push_str(&format!(
-                "| {:.2} | {} ({}) | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1} | {:.4} | {} | {:.3} | {} | {:+.1}pp |\n",
+                "| {:.2} | {} ({}) | {:.1}% | {click_cols} | {:.4} | {ldlj_col} | {drift} | {track_col} | {:+.1}pp |\n",
                 b.cm_per_360,
                 b.scored_runs,
                 b.total_runs,
                 b.accuracy_median_pct,
-                b.on_target_initial_pct,
-                b.overshoot_pct,
-                b.undershoot_pct,
-                b.micro_corr_ms,
                 b.tremor_8_25hz_ratio,
-                ldlj_col,
-                b.click_drift_norm,
-                track_col,
                 b.fatigue_acc_drift_pp
             ));
         }
         md.push('\n');
 
         md.push_str("## 3. 分角度段着陆增益（手指/手腕/手臂力学解耦）与线性度审计\n\n");
+        md.push_str("分角度增益先取每局中位数，再取各局中位数，各局等权。— 表示无样本。\n\n");
         md.push_str("| 物理 cm/360° | <3° 微调增益 | 3–18° 手腕增益 | >18° 手臂增益 | 实测 Yaw R² | 鼠标加速告警 | 覆盖场景 |\n");
         md.push_str("|---:|---:|---:|---:|---:|---|---|\n");
         for b in buckets {
@@ -1412,12 +1490,12 @@ pub fn build_objective_ai_sensitivity_packet(
         md.push('\n');
     }
 
-    md.push_str("## 4. 请 AI 教练执行的独立审计任务（五条强制因果排查）\n");
-    md.push_str("1. **因果剥离（改灵敏度 vs 改发力技术）**：对比各档位过冲/欠冲与分角度段增益。若 `<18°` 手腕桶接近 `1.00x`，仅在 `>18°` 手臂桶出现 `<0.90x` 欠冲或明显过冲，请判定为「手腕→手臂支点切换断层」而非全局灵敏度错误，不要直接建议大幅改敏破坏微调。\n");
-    md.push_str("2. **肌张力与高频失控守门**：观察提敏（`cm/360°` 变小）后 `8–25Hz 震颤`、`点击前 12ms 牵拉` 与「局内疲劳ΔAcc」是否出现非线性陡增。若有，即使该档得分略好，也应判定为高敏肌张力代偿失控并予以否决。\n");
-    md.push_str("3. **折返延迟与跟靶增益解耦**：若 `跟枪 Gain` 处于 `0.97–1.03x` 但 `稳态 RMSE` 偏高且 `折返延迟 > 220ms`，请判定为视觉确认变向滞后，禁止以提敏作为解决方案。\n");
-    md.push_str("4. **支点断层与尾段疲劳复核**：结合八方向薄弱象限摘要与手腕/手臂增益差值，判断是否存在握姿、鼠标垫阻力或支点衔接问题；若尾段疲劳劣化明显，先给动作层面修正再谈数值调整。\n");
-    md.push_str("5. **最终定量处方**：给出针对玩家目标游戏的物理 `cm/360°` 推荐区间，并换算为该游戏内数值 @ 指定 DPI；若存在大小角度撕裂，明确说明是否保留较高练枪敏用于发力突破，或是否值得引入轻度动态加速曲线。\n");
+    md.push_str("## 4. 请 AI 教练执行的独立审计任务\n");
+    md.push_str("1. **分角度比较**：仅比较同一场景下有重复测量的档位。对照过冲、欠冲与分角度增益，区分普遍偏差和特定角度差异。角度分组不代表实际发力部位。\n");
+    md.push_str("2. **高频运动与点击偏移**：比较各档的 `8–25Hz` 分量与点击前偏移，说明变化能否复现，不据此推断肌张力。\n");
+    md.push_str("3. **跟枪表现**：分别分析速度增益、稳态 RMSE 和折返延迟。速度比不代表相位延迟，缺失值不当作零。\n");
+    md.push_str("4. **方向与局内变化**：结合方向样本量及局内命中率变化，列出值得复测的差异。仅凭这些数据不能确定握姿、阻力或疲劳。\n");
+    md.push_str("5. **最终定量处方**：仅在同场景多档复测支持时，在实测范围内给出 `cm/360°` 建议区间；确认游戏、比例和 DPI 后再换算。否则注明「证据不足」，给出复测步骤，不推荐数值。\n");
     md
 }
 
@@ -1596,7 +1674,7 @@ impl SensLabState {
         let dpi = self.effective_dpi(fallback_dpi);
         let fov = self.effective_fov();
         let cm = to_cm_per_360_with_fov(self.scale, val, dpi as f64, fov)?;
-        if !(1.0..=300.0).contains(&cm) {
+        if !(cm as f32).is_finite() || !(val as f32).is_finite() {
             return None;
         }
         self.base_cm = cm;
@@ -1615,7 +1693,7 @@ impl SensLabState {
             .trim()
             .parse::<f64>()
             .ok()
-            .filter(|&c| c.is_finite() && (1.0..=300.0).contains(&c))?;
+            .filter(|&c| (1.0..=f32::MAX as f64).contains(&c))?;
         self.base_cm = cm;
         let dpi = self.effective_dpi(fallback_dpi);
         let sens = self.sync_in_game_sens_from_base_cm(dpi);
@@ -1638,20 +1716,6 @@ impl SensLabState {
         Some(self.build_sync(dpi, sens))
     }
 
-    /// 点击「填入当前」按钮：把实机/设置中的 `SensitivityMeta` 同步到换算状态。
-    pub(crate) fn apply_current_live_meta(&mut self, s: &SensitivityMeta) -> Option<SensProfileSync> {
-        let fov = self.effective_fov() as f32;
-        self.apply_live_sensitivity(s, fov, None);
-        let dpi = self.effective_dpi(s.dpi);
-        let sens = self
-            .in_game_sens_text
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite() && *v >= 0.0);
-        Some(self.build_sync(dpi, sens))
-    }
-
     /// 当设置页或全局探测刷新灵敏度时，同步刷新灵敏度实验室的比例、DPI、FOV、基准值与游戏内灵敏度。
     pub(crate) fn apply_live_sensitivity(
         &mut self,
@@ -1668,16 +1732,15 @@ impl SensLabState {
             self.scale = sc;
         }
         if fov_deg.is_finite() && (60.0..=140.0).contains(&fov_deg) {
-            self.fov_text = format!("{:.0}", fov_deg);
+            self.fov_text = fov_deg.to_string();
         } else if let Some(df) = self.scale.default_fov() {
             self.fov_text = format!("{:.0}", df);
         }
-        let target_cm = exact_cm
-            .filter(|&c| c.is_finite() && (1.0..=300.0).contains(&c))
-            .or_else(|| {
-                let c = s.cm_per_360 as f64;
-                (c.is_finite() && (1.0..=300.0).contains(&c)).then_some(c)
-            });
+        // 游戏内合法的 0 在低 DPI 下可能超过 300 cm。物理基准不受向导和拟合区间限制。
+        let target_cm = [exact_cm, Some(s.cm_per_360 as f64)]
+            .into_iter()
+            .flatten()
+            .find(|&c| c.is_finite() && c > 0.0);
         if let Some(cm) = target_cm {
             self.base_cm = cm;
             self.base_cm_text = format!("{:.2}", cm);
@@ -1716,7 +1779,7 @@ impl SensLabState {
                 self.scale = sc;
             }
             if default_fov.is_finite() && (60.0..=140.0).contains(&default_fov) {
-                self.fov_text = format!("{:.0}", default_fov);
+                self.fov_text = default_fov.to_string();
             } else if let Some(df) = self.scale.default_fov() {
                 self.fov_text = format!("{:.0}", df);
             }
@@ -1782,6 +1845,8 @@ pub(crate) fn render_sens_lab_page(
     mousepad_glide: &str,
     state: &mut SensLabState,
 ) -> SensLabUiActions {
+    // 只有已经显式选择手动采集的用户才回写设置；自动读取时，实验基准仅用于换算与对照。
+    let manual_capture = current_sens.is_some_and(|s| s.source == "manual_settings");
     let mut actions = SensLabUiActions::default();
     state.ensure_initialized(current_sens, default_dpi, default_scale, default_fov);
     state.refresh_cache(sessions);
@@ -1799,7 +1864,7 @@ pub(crate) fn render_sens_lab_page(
 
     let dpi_val: u32 = state.effective_dpi(default_dpi);
     let fov_val: f64 = state.effective_fov();
-    let base_cm: f64 = state.base_cm.clamp(1.0, 300.0);
+    let base_cm = state.base_cm;
 
     // 收集全部有效 3D 历史对局并按场景过滤；其中带 cm/360° 的对局额外参与多梯度分桶
     let mut all_valid_runs: Vec<&CachedSensRun> = Vec::new();
@@ -1822,7 +1887,7 @@ pub(crate) fn render_sens_lab_page(
         mousepad_glide,
     );
     let buckets = cluster_runs_into_buckets(&all_valid_runs);
-    let verdict = fit_sensitivity_curve(&buckets, state.profile);
+    let verdict = fit_sensitivity_curve_at(&buckets, state.profile, Some(base_cm));
     // 只读视图模型：渲染层只消费该模型，二期替换算法提供方时无需改动 Hero 卡排版
     let hero_vm = build_sens_hero_viewmodel(&verdict);
     let weakest_octant = summarize_weakest_octant(&all_valid_runs);
@@ -1898,7 +1963,7 @@ pub(crate) fn render_sens_lab_page(
                                     .trim()
                                     .parse::<f64>()
                                     .ok()
-                                    .filter(|v| v.is_finite() && *v >= 0.0)
+                                    .filter(|v| v.is_finite() && (*v > 0.0 || (*v == 0.0 && state.scale.allows_zero_sens())))
                                     .or_else(|| {
                                         from_cm_per_360_with_fov(
                                             state.scale,
@@ -1906,8 +1971,8 @@ pub(crate) fn render_sens_lab_page(
                                             dpi_val as f64,
                                             fov_val,
                                         )
-                                    })
-                                    .unwrap_or(0.0),
+                                    }),
+                                effective_fov_deg: state.scale.requires_fov().then_some(fov_val),
                                 current_cm_per_360: base_cm,
                                 weakest_octant_summary: weakest_octant.clone(),
                             };
@@ -2181,6 +2246,27 @@ pub(crate) fn render_sens_lab_page(
                                     });
                             });
 
+                            let capture_note = if manual_capture {
+                                tr(
+                                    lang,
+                                    "手动采集：修改基准会同步到设置。测多档前，请在「设置」中点「自动读取 KovaaK's 灵敏度」。",
+                                    "Manual capture: edits update Settings. Use Auto-Detect Sens in Settings before testing multiple steps.",
+                                )
+                            } else if current_sens.is_some() {
+                                tr(
+                                    lang,
+                                    "自动采集：这里只做换算。请复制到游戏中生效，软件按实际读取的灵敏度归档。",
+                                    "Auto capture: paste each step into the game. Calculator edits do not override the detected sensitivity.",
+                                )
+                            } else {
+                                tr(
+                                    lang,
+                                    "暂未读取到灵敏度。这里只做换算，请先在「设置」中配置采集。",
+                                    "Sensitivity not detected. Configure capture in Settings before testing.",
+                                )
+                            };
+                            ui.label(RichText::new(capture_note).size(11.0).color(palette::TEXT_MUTED));
+
                             if let Some(ref warn) = state.conversion_warning {
                                 ui.add_space(4.0);
                                 ui.label(
@@ -2280,35 +2366,34 @@ pub(crate) fn render_sens_lab_page(
                                     .bold()
                                     .color(palette::TEXT_PRIMARY),
                                 );
-                                ui.label(
-                                    RichText::new(tr(
-                                        lang,
-                                        "· 为遵守只读反作弊红线，请点击「复制」后在 KovaaK's 粘贴生效，软件会自动监测 PrimaryUserSettings.json / weaponsettings.ini 并归桶",
-                                        "· Read-only safety: click Copy, paste into KovaaK's, and runs auto-bucket via PrimaryUserSettings.json / weaponsettings.ini",
-                                    ))
-                                    .size(11.0)
-                                    .color(palette::TEXT_MUTED),
-                                );
                             });
                             ui.add_space(8.0);
 
+                            if ladder.is_empty() {
+                                ui.label(tr(
+                                    lang,
+                                    "基准超出向导范围（8–120 cm/360°）。换算和导出仍使用实际基准。",
+                                    "Outside the 8–120 cm/360° ladder range. Conversion and export keep the actual base.",
+                                ));
+                                return;
+                            }
                             // 使用 columns(5) 保证每张档位卡内部垂直排布且五档等宽完整铺满容器
-                            let n_cols = ladder.len().max(1);
-                            ui.columns(n_cols, |cols| {
+                            ui.columns(ladder.len(), |cols| {
                                 for (idx, step) in ladder.iter().enumerate() {
                                     let col_ui = &mut cols[idx];
-                                    // 匹配该梯度附近（±0.45 cm）的已有历史局数
+                                    // 与分桶、拟合使用同一物理范围及有效样本口径。
                                     let matched_bucket = buckets
                                         .iter()
-                                        .find(|b| (b.cm_per_360 - step.target_cm_per_360).abs() <= 0.45);
+                                        .find(|b| (b.cm_per_360 - step.target_cm_per_360).abs() <= CLUSTER_TOL_CM);
                                     let total = matched_bucket.map(|b| b.total_runs).unwrap_or(0);
                                     let warmup_done = total.min(step.warmup_runs_required);
                                     let scored_done = total
                                         .saturating_sub(step.warmup_runs_required)
+                                        .min(matched_bucket.map_or(0, |b| b.eligible_runs(state.profile)))
                                         .min(step.scored_runs_required);
                                     let is_complete = scored_done >= step.scored_runs_required;
                                     let is_live_match = current_sens
-                                        .map(|s| (s.cm_per_360 as f64 - step.target_cm_per_360).abs() <= 0.35)
+                                        .map(|s| (s.cm_per_360 as f64 - step.target_cm_per_360).abs() <= CLUSTER_TOL_CM)
                                         .unwrap_or(false);
 
                                     let status_bar_col = if is_complete {
@@ -2496,7 +2581,7 @@ pub(crate) fn render_sens_lab_page(
         });
 
     if let Some(edit) = pending_edit {
-        actions.synced_profile = match edit {
+        let sync = match edit {
             PendingCalcEdit::Scale(prev, sc) => {
                 state.scale = prev;
                 state.on_scale_changed(sc, dpi_val)
@@ -2505,8 +2590,16 @@ pub(crate) fn render_sens_lab_page(
             PendingCalcEdit::Fov => state.on_fov_text_changed(dpi_val),
             PendingCalcEdit::Dpi => state.on_dpi_text_changed(),
             PendingCalcEdit::BaseCm => state.on_base_cm_text_changed(dpi_val),
-            PendingCalcEdit::UseLive => current_sens.and_then(|c| state.apply_current_live_meta(c)),
+            PendingCalcEdit::UseLive => {
+                if let Some(live) = current_sens {
+                    state.apply_live_sensitivity(live, default_fov, None);
+                }
+                None
+            }
         };
+        if manual_capture {
+            actions.synced_profile = sync;
+        }
     }
 
     actions
@@ -2803,7 +2896,7 @@ fn render_silent_diagnosis_card(
     let (accent, badge_txt) = match diag.level {
         SilentSensVerdictLevel::TooHigh => (palette::RED, tr(lang, "偏高 · 建议放慢", "Too High · Slow Down")),
         SilentSensVerdictLevel::TooLow => (palette::chart_secondary(), tr(lang, "偏低 · 建议加快", "Too Low · Speed Up")),
-        SilentSensVerdictLevel::Optimal => (palette::GREEN, tr(lang, "合适 · 保持巩固", "Optimal · Keep Steady")),
+        SilentSensVerdictLevel::Optimal => (palette::GREEN, tr(lang, "暂时保持", "Keep Steady")),
         SilentSensVerdictLevel::InsufficientData => {
             (palette::AMBER, tr(lang, "样本积累中", "Gathering Data"))
         }
@@ -3033,13 +3126,9 @@ fn render_verdict_banner(
     base_cm: f64,
 ) {
     let any_accel = buckets.iter().any(|b| b.any_accel_suspected);
-    // 卡片描边色跟随结论可信度：已拟合且高置信用翠绿，其余一律琥珀，绝不把门禁态伪装成结论
-    let state_col = match (vm.has_sweet_spot, vm.confidence_pct) {
-        (true, Some(c)) if c >= 75.0 => palette::GREEN,
-        _ => palette::AMBER,
-    };
+    let state_col = if vm.has_sweet_spot { palette::GREEN } else { palette::AMBER };
     match verdict {
-        SensFitVerdict::LowConfidenceSingleOrPair {
+        SensFitVerdict::ProbeOnly {
             bucket_count,
             suggested_next_cm,
             reason_zh,
@@ -3057,11 +3146,11 @@ fn render_verdict_banner(
                         lang,
                         state_col,
                         &format!(
-                            "{} ({}/3)",
+                            "{} ({})",
                             tr(
                                 lang,
-                                "样本门禁中 · 暂不宣称最优灵敏度",
-                                "Statistical Gate Active · Need >= 3 Buckets"
+                                "暂不推荐灵敏度 · 已测档数",
+                                "More testing needed · Steps tested"
                             ),
                             bucket_count
                         ),
@@ -3159,10 +3248,11 @@ fn render_verdict_banner(
             crate::gui::widgets::paint_left_accent_bar(ui, card.response.rect, state_col);
         }
         SensFitVerdict::FittedSweetSpot {
+            fitted_buckets,
+            scored_runs,
             optimal_cm_per_360,
             band_min_cm,
             band_max_cm,
-            confidence_pct,
             pivot_fault_detected,
             pivot_fault_delta,
             ..
@@ -3172,8 +3262,6 @@ fn render_verdict_banner(
             let band = vm
                 .recommended_band_cm
                 .unwrap_or((*band_min_cm, *band_max_cm));
-            let confidence = vm.confidence_pct.unwrap_or(*confidence_pct);
-            let is_convex = vm.is_convex_u_curve;
             let opt_sens = from_cm_per_360_with_fov(scale, optimal_cm, dpi, fov);
             let verdict_resp = egui::Frame::none()
                 .fill(palette::BG_CARD)
@@ -3182,11 +3270,7 @@ fn render_verdict_banner(
                 .inner_margin(Margin::symmetric(14.0, 12.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let hero_badge_txt = if is_convex {
-                        tr(lang, "已拟合甜点区", "Sweet Spot Fitted")
-                    } else {
-                        tr(lang, "已测最佳档（边界）", "Best Observed (Boundary)")
-                    };
+                    let hero_badge_txt = tr(lang, "拟合结果 · 建议复测", "Fit ready · Retest to confirm");
                     render_hero_verdict_header(
                         ui,
                         lang,
@@ -3197,11 +3281,7 @@ fn render_verdict_banner(
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(18.0, 6.0);
                         ui.vertical(|ui| {
-                            let opt_lbl = if is_convex {
-                                tr(lang, "拟合谷底灵敏度", "Fitted Optimal")
-                            } else {
-                                tr(lang, "已测最佳灵敏度", "Best Observed")
-                            };
+                            let opt_lbl = tr(lang, "拟合谷底灵敏度", "Fitted Valley");
                             ui.label(
                                 RichText::new(opt_lbl)
                                     .size(11.0)
@@ -3235,16 +3315,12 @@ fn render_verdict_banner(
                         }
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(if is_convex {
-                                    tr(lang, "推荐甜点带宽", "Sweet Spot Band")
-                                } else {
-                                    tr(lang, "参考试探区间", "Reference Band")
-                                })
-                                .size(11.0)
-                                .color(palette::TEXT_MUTED),
+                                RichText::new(tr(lang, "相邻实测档位", "Adjacent Tested Steps"))
+                                    .size(11.0)
+                                    .color(palette::TEXT_MUTED),
                             );
                             ui.label(
-                                RichText::new(format!("{:.1} ~ {:.1} cm", band.0, band.1))
+                                RichText::new(format!("{:.2} ~ {:.2} cm", band.0, band.1))
                                     .size(18.0)
                                     .bold()
                                     .color(palette::GREEN),
@@ -3252,29 +3328,19 @@ fn render_verdict_banner(
                         });
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(tr(lang, "拟合置信度 / 形态", "Confidence / Shape"))
+                                RichText::new(tr(lang, "参与拟合", "Fit Coverage"))
                                     .size(11.0)
                                     .color(palette::TEXT_MUTED),
                             );
-                            let shape_txt = if is_convex {
-                                tr(lang, "U 型谷底", "Convex U-Curve")
-                            } else {
-                                tr(lang, "边界最优（可继续外扩）", "Boundary Min (Expand Range)")
+                            let coverage = match lang {
+                                UiLang::Zh => format!("{fitted_buckets} 档 · {scored_runs} 局计分"),
+                                UiLang::En => format!("{fitted_buckets} steps · {scored_runs} scored runs"),
                             };
-                            ui.label(
-                                RichText::new(format!("{:.0}% · {}", confidence, shape_txt))
-                                    .size(15.0)
-                                    .bold()
-                                    .color(if confidence >= 75.0 {
-                                        palette::GREEN
-                                    } else {
-                                        palette::AMBER
-                                    }),
-                            );
+                            ui.label(RichText::new(coverage).size(15.0).bold().color(palette::TEXT_PRIMARY));
                         });
                     });
 
-                    // 参数对比区：当前基准 ↔ 拟合谷底 ↔ 相对差值；已落在甜点带内直接给绿灯，不诱导改敏
+                    // 参数对比区：仅提示复测范围，不把相邻档位解释为统计置信区间。
                     ui.add_space(8.0);
                     let in_band = base_cm >= band.0 && base_cm <= band.1;
                     let delta = optimal_cm - base_cm;
@@ -3286,19 +3352,11 @@ fn render_verdict_banner(
                     crate::gui::widgets::show_inset(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new(if is_convex {
-                                tr(
-                                    lang,
-                                    "参数对比：当前基准 ↔ 拟合谷底（仅应用内参考）",
-                                    "Compare: Current Base ↔ Fitted Valley (In-App Only)",
-                                )
-                            } else {
-                                tr(
-                                    lang,
-                                    "参数对比：当前基准 ↔ 已测最佳档（仅应用内参考）",
-                                    "Compare: Current Base ↔ Best Observed (In-App Only)",
-                                )
-                            })
+                            RichText::new(tr(
+                                lang,
+                                "参数对比：当前基准 ↔ 拟合谷底（仅供复测）",
+                                "Compare: Current Base ↔ Fitted Valley (Retest Only)",
+                            ))
                             .size(10.5)
                             .color(palette::TEXT_MUTED),
                         );
@@ -3317,11 +3375,7 @@ fn render_verdict_banner(
                             );
                             render_hero_stat(
                                 &mut cols[1],
-                                if is_convex {
-                                    tr(lang, "拟合谷底", "Fitted Valley")
-                                } else {
-                                    tr(lang, "已测最佳", "Best Observed")
-                                },
+                                tr(lang, "拟合谷底", "Fitted Valley"),
                                 format!("{:.2} cm/360°", optimal_cm),
                                 palette::accent(),
                                 hero_sens_note(scale, dpi, fov, optimal_cm),
@@ -3336,16 +3390,10 @@ fn render_verdict_banner(
                                     palette::AMBER
                                 },
                                 Some(
-                                    if !is_convex {
-                                        if in_band {
-                                            tr(lang, "已接近边界最佳", "Near observed best")
-                                        } else {
-                                            tr(lang, "向边界方向外扩测试", "Test toward observed boundary")
-                                        }
-                                    } else if in_band {
-                                        tr(lang, "已在甜点带内", "Inside sweet-spot band")
+                                    if in_band {
+                                        tr(lang, "位于复测范围内", "Within retest range")
                                     } else {
-                                        tr(lang, "建议逐步靠拢", "Ease toward the valley")
+                                        tr(lang, "建议复测后再调整", "Retest before adjusting")
                                     }
                                     .to_string(),
                                 ),
@@ -3388,7 +3436,7 @@ fn render_verdict_banner(
     }
 }
 
-/// 绘制双联 2D 物理曲线图：左图为综合损失 `L(S)` + 二次抛物线 + 甜点带；右图为过冲/欠冲交叉与 8-25Hz 震颤曲线
+/// 绘制双联 2D 物理曲线图：左图为综合损失 `L(S)` + 二次抛物线 + 相邻实测档范围；右图为过冲/欠冲交叉与 8-25Hz 震颤曲线
 fn render_sensitivity_charts(
     ui: &mut egui::Ui,
     lang: UiLang,
@@ -3431,7 +3479,12 @@ fn render_sensitivity_charts(
                 painter.rect_filled(rect, Rounding::same(8.0), palette::BG_CANVAS);
                 painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
 
-                if buckets.is_empty() {
+                let pts: Vec<_> = buckets
+                    .iter()
+                    .filter(|b| b.eligible_runs(profile) >= 2)
+                    .map(|b| (b.cm_per_360, compute_kinematic_loss(b, profile)))
+                    .collect();
+                if pts.is_empty() {
                     painter.text(
                         rect.center(),
                         Align2::CENTER_CENTER,
@@ -3451,10 +3504,6 @@ fn render_sensitivity_charts(
                     Pos2::new(rect.max.x - pad_r, rect.max.y - pad_b),
                 );
 
-                let pts: Vec<(f64, f64)> = buckets
-                    .iter()
-                    .map(|b| (b.cm_per_360, compute_kinematic_loss(b, profile)))
-                    .collect();
                 let mut x_min = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
                 let mut x_max = pts.iter().map(|p| p.0).fold(0.0_f64, f64::max);
                 if (x_max - x_min).abs() < 2.0 {
@@ -3498,7 +3547,7 @@ fn render_sensitivity_charts(
                     );
                 }
 
-                // 若完成拟合：绘制甜点区半透明带 + 拟合抛物线 + 谷底竖线
+                // 若完成拟合：绘制实测复测范围半透明带 + 拟合抛物线 + 谷底竖线
                 if let SensFitVerdict::FittedSweetSpot {
                     optimal_cm_per_360,
                     band_min_cm,
@@ -3519,7 +3568,7 @@ fn render_sensitivity_charts(
 
                     let mut curve_pts = Vec::with_capacity(48);
                     for i in 0..48 {
-                        let cm = x_min + (x_max - x_min) * (i as f64 / 47.0);
+                        let cm = *band_min_cm + (*band_max_cm - *band_min_cm) * (i as f64 / 47.0);
                         let lx = cm.max(1.0).ln();
                         let ly = quad_a * lx * lx + quad_b * lx + quad_c;
                         if ly.is_finite() {
@@ -3670,8 +3719,10 @@ fn render_sensitivity_charts(
                 let mut trem_pts = Vec::with_capacity(buckets.len());
                 for b in buckets {
                     let x = map_x(b.cm_per_360);
-                    over_pts.push(Pos2::new(x, map_y(b.overshoot_pct)));
-                    under_pts.push(Pos2::new(x, map_y(b.undershoot_pct)));
+                    if b.clicking_runs > 0 {
+                        over_pts.push(Pos2::new(x, map_y(b.overshoot_pct)));
+                        under_pts.push(Pos2::new(x, map_y(b.undershoot_pct)));
+                    }
                     trem_pts.push(Pos2::new(x, map_y(b.tremor_8_25hz_ratio * 200.0)));
                     painter.text(
                         Pos2::new(x, plot.max.y + 12.0),
@@ -3685,6 +3736,8 @@ fn render_sensitivity_charts(
                 if over_pts.len() >= 2 {
                     painter.add(Shape::line(over_pts.clone(), Stroke::new(1.8, palette::RED)));
                     painter.add(Shape::line(under_pts.clone(), Stroke::new(1.8, palette::chart_secondary())));
+                }
+                if trem_pts.len() >= 2 {
                     painter.add(Shape::line(trem_pts.clone(), Stroke::new(1.6, palette::AMBER)));
                 }
                 for p in over_pts {
@@ -3791,16 +3844,19 @@ fn render_bucket_comparison_table(
                                         .size(11.5)
                                         .color(palette::TEXT_PRIMARY),
                                 );
+                                let click_text = |value: String| {
+                                    if b.clicking_runs > 0 { value } else { "—".to_string() }
+                                };
                                 ui.label(
-                                    RichText::new(format!("{:.1}%", b.on_target_initial_pct))
+                                    RichText::new(click_text(format!("{:.1}%", b.on_target_initial_pct)))
                                         .size(11.5)
                                         .color(palette::GREEN),
                                 );
                                 ui.label(
-                                    RichText::new(format!(
+                                    RichText::new(click_text(format!(
                                         "{:.1}% / {:.1}%",
                                         b.overshoot_pct, b.undershoot_pct
-                                    ))
+                                    )))
                                     .size(11.5)
                                     .color(if b.overshoot_pct > b.undershoot_pct + 8.0 {
                                         palette::RED
@@ -3811,7 +3867,7 @@ fn render_bucket_comparison_table(
                                     }),
                                 );
                                 ui.label(
-                                    RichText::new(format!("{:.1} ms", b.micro_corr_ms))
+                                    RichText::new(click_text(format!("{:.1} ms", b.micro_corr_ms)))
                                         .size(11.5)
                                         .color(palette::TEXT_PRIMARY),
                                 );
@@ -3824,14 +3880,7 @@ fn render_bucket_comparison_table(
                                             palette::TEXT_PRIMARY
                                         }),
                                 );
-                                let tr_txt = if b.tracking_runs > 0 || b.tracking_gain_mean > 0.05 {
-                                    format!(
-                                        "{:.2} / {:.2}°",
-                                        b.tracking_gain_mean, b.tracking_rmse_deg
-                                    )
-                                } else {
-                                    "—".to_string()
-                                };
+                                let tr_txt = b.tracking_summary();
                                 ui.label(RichText::new(tr_txt).size(11.5).color(palette::TEXT_SECONDARY));
                                 let fmt_g = |v: f64| {
                                     if v > 0.05 {
@@ -3883,6 +3932,7 @@ mod tests {
             cm_per_360: cm,
             total_runs: 3,
             scored_runs: 2,
+            clicking_runs: 2,
             accuracy_median_pct: 90.0,
             score_median: 100.0,
             on_target_initial_pct: (100.0 - over - under).max(0.0),
@@ -3893,6 +3943,7 @@ mod tests {
             ldlj_smoothness: -14.2,
             click_drift_norm: 0.04,
             tracking_runs: 2,
+            tracking_gain_runs: 2,
             tracking_gain_mean: gain,
             tracking_rmse_deg: 2.0 + (cm - 34.0).abs() * 0.12,
             tracking_reversal_ms: 165.0 + (cm - 34.0).abs() * 3.0,
@@ -3914,7 +3965,7 @@ mod tests {
             mk_bucket(38.0, 10.0, 25.0, 115.0, 0.03, 0.92),
         ];
         match fit_sensitivity_curve(&two_buckets, TargetGameProfile::HybridArena) {
-            SensFitVerdict::LowConfidenceSingleOrPair { bucket_count, .. } => {
+            SensFitVerdict::ProbeOnly { bucket_count, .. } => {
                 assert_eq!(bucket_count, 2);
             }
             SensFitVerdict::FittedSweetSpot { .. } => {
@@ -3945,27 +3996,113 @@ mod tests {
         match fit_sensitivity_curve(&five_buckets, TargetGameProfile::HybridArena) {
             SensFitVerdict::FittedSweetSpot {
                 optimal_cm_per_360,
-                is_convex_u_curve,
+                quad_a,
                 ..
             } => {
-                assert!(is_convex_u_curve, "对称 U 型分布应拟合出凸抛物线");
+                assert!(quad_a > 0.0, "对称 U 型分布应拟合出凸抛物线");
                 assert!(
                     (33.5..=34.5).contains(&optimal_cm_per_360),
                     "拟合谷底应落在 [33.5, 34.5]，实际为 {:.3}",
                     optimal_cm_per_360
                 );
             }
-            SensFitVerdict::LowConfidenceSingleOrPair { .. } => {
+            SensFitVerdict::ProbeOnly { .. } => {
                 panic!("5 档有效梯度应成功拟合 FittedSweetSpot");
             }
         }
     }
 
-    /// B6 回归：Hero 卡只读视图模型必须如实映射三态（低置信 / 非凸边界最优 / 凸谷底），
-    /// 低置信与门禁态绝不允许带出任何「最优灵敏度」数值，防止 UI 把试探档位伪装成结论。
     #[test]
-    fn test_sens_hero_viewmodel_mirrors_three_verdict_states() {
-        let low = SensFitVerdict::LowConfidenceSingleOrPair {
+    fn fit_requires_a_single_observed_valley_and_profile_evidence() {
+        let steps = |errors: [f64; 5]| {
+            [30.60, 32.87, 35.50, 38.59, 42.26]
+                .into_iter()
+                .zip(errors)
+                .map(|(cm, over)| SensBucketMetrics {
+                    cm_per_360: cm,
+                    scored_runs: 2,
+                    clicking_runs: 2,
+                    overshoot_pct: over,
+                    undershoot_pct: 10.0,
+                    on_target_initial_pct: 90.0 - over,
+                    scenarios: vec!["Static".into()],
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let profile = TargetGameProfile::TacticalFlick;
+        for errors in [
+            [39.0, 32.0, 27.0, 23.0, 20.0], // 边界
+            [25.0; 5],                       // 平坦
+            [37.0, 18.0, 35.0, 21.0, 36.0], // 双谷
+            [37.0, 18.0, 18.0, 22.0, 36.0], // 并列
+        ] {
+            let verdict = fit_sensitivity_curve(&steps(errors), profile);
+            assert!(matches!(verdict, SensFitVerdict::ProbeOnly { .. }), "{verdict:?}");
+        }
+        let mut u = steps([42.0, 23.0, 14.0, 23.0, 42.0]);
+        u.reverse(); // 不能依赖调用方的档位排序
+        let SensFitVerdict::FittedSweetSpot {
+            optimal_cm_per_360, band_min_cm, band_max_cm, ..
+        } = fit_sensitivity_curve(&u, profile) else {
+            panic!("有实测支持的单谷曲线应允许插值");
+        };
+        assert_eq!((band_min_cm, band_max_cm), (32.87, 38.59));
+        assert!(band_min_cm < optimal_cm_per_360 && optimal_cm_per_360 < band_max_cm);
+        assert!(matches!(
+            fit_sensitivity_curve(&u, TargetGameProfile::PureTracking),
+            SensFitVerdict::ProbeOnly { .. }
+        ));
+        // 一档偶然试用不应毁掉其他四档已经完成的实验，也不应虚增展示的样本量。
+        u[0].clicking_runs = 1;
+        assert!(matches!(
+            fit_sensitivity_curve(&u, profile),
+            SensFitVerdict::FittedSweetSpot { fitted_buckets: 4, scored_runs: 8, .. }
+        ));
+        assert!(matches!(fit_sensitivity_curve(&u[..3], profile), SensFitVerdict::ProbeOnly { .. }));
+    }
+
+    #[test]
+    fn switching_scenario_or_losing_reversals_cannot_create_a_valley() {
+        let mut buckets = [32.0, 35.0, 38.0].map(|cm| {
+            let mut b = mk_bucket(cm, 10.0, 10.0, 40.0, 0.02, 1.0);
+            b.tracking_rmse_deg = 1.0;
+            b.tracking_reversal_ms = 230.0;
+            b
+        });
+        let profile = TargetGameProfile::PureTracking;
+        buckets[1].tracking_reversal_ms = 0.0;
+        assert!(matches!(fit_sensitivity_curve(&buckets, profile), SensFitVerdict::ProbeOnly { .. }));
+        buckets[1].tracking_reversal_ms = 150.0;
+        assert!(matches!(fit_sensitivity_curve(&buckets, profile), SensFitVerdict::FittedSweetSpot { .. }));
+        buckets[1].scenarios = vec!["Easier Task".into()];
+        assert!(matches!(fit_sensitivity_curve(&buckets, profile), SensFitVerdict::ProbeOnly { .. }));
+    }
+
+    #[test]
+    fn probe_direction_follows_current_base_not_fastest_bucket() {
+        let mut pair = [
+            mk_bucket(30.60, 35.0, 10.0, 80.0, 0.03, 1.0),
+            mk_bucket(35.50, 35.0, 10.0, 80.0, 0.03, 1.0),
+        ];
+        let probe = |buckets: &[SensBucketMetrics], base| {
+            let result = fit_sensitivity_curve_at(buckets, TargetGameProfile::TacticalFlick, Some(base));
+            let SensFitVerdict::ProbeOnly { suggested_next_cm, .. } = result else {
+                panic!("两档不能拟合");
+            };
+            suggested_next_cm
+        };
+        assert_eq!(probe(&pair, 35.5), Some(39.05));
+        assert_eq!(probe(&pair, 32.0), None);
+        pair[1].overshoot_pct = 5.0;
+        pair[1].undershoot_pct = 30.0;
+        assert_eq!(probe(&pair, 35.5), Some(31.95));
+    }
+
+    /// Hero 卡仅在有实测支持的谷底下展示估计；其他情况不把试探档位伪装成结论。
+    #[test]
+    fn test_sens_hero_viewmodel_separates_probe_from_fit() {
+        let low = SensFitVerdict::ProbeOnly {
             bucket_count: 2,
             suggested_next_cm: Some(30.5),
             reason_zh: "样本只有 2 档".to_string(),
@@ -3975,46 +4112,23 @@ mod tests {
         assert!(!vm_low.has_sweet_spot, "低置信态不得标记为已拟合");
         assert!(vm_low.optimal_cm.is_none(), "低置信态不得携带谷底数值");
         assert!(vm_low.recommended_band_cm.is_none());
-        assert!(vm_low.confidence_pct.is_none());
 
         let convex = SensFitVerdict::FittedSweetSpot {
+            fitted_buckets: 5,
+            scored_runs: 10,
             optimal_cm_per_360: 34.2,
             band_min_cm: 32.8,
             band_max_cm: 35.7,
-            confidence_pct: 88.0,
             quad_a: 0.42,
             quad_b: -1.1,
             quad_c: 2.0,
-            is_convex_u_curve: true,
             pivot_fault_detected: false,
             pivot_fault_delta: 0.03,
         };
         let vm_convex = build_sens_hero_viewmodel(&convex);
         assert!(vm_convex.has_sweet_spot);
-        assert!(vm_convex.is_convex_u_curve);
         assert_eq!(vm_convex.optimal_cm, Some(34.2));
         assert_eq!(vm_convex.recommended_band_cm, Some((32.8, 35.7)));
-        assert_eq!(vm_convex.confidence_pct, Some(88.0));
-
-        let boundary = SensFitVerdict::FittedSweetSpot {
-            optimal_cm_per_360: 34.2,
-            band_min_cm: 32.8,
-            band_max_cm: 35.7,
-            confidence_pct: 88.0,
-            quad_a: 0.42,
-            quad_b: -1.1,
-            quad_c: 2.0,
-            is_convex_u_curve: false,
-            pivot_fault_detected: true,
-            pivot_fault_delta: 0.21,
-        };
-        let vm_boundary = build_sens_hero_viewmodel(&boundary);
-        assert!(vm_boundary.has_sweet_spot, "边界最优仍属已拟合有效结论");
-        assert!(
-            !vm_boundary.is_convex_u_curve,
-            "非凸边界最优不得被渲染成 U 型谷底"
-        );
-        assert_eq!(vm_boundary.optimal_cm, Some(34.2));
     }
 
     #[test]
@@ -4027,7 +4141,8 @@ mod tests {
             mouse_model: "GPX2".to_string(),
             mousepad: "Artisan Zero Soft".to_string(),
             scenario_scope: "1wall 6targets small".to_string(),
-            current_in_game_sens: 1.24,
+            current_in_game_sens: Some(1.24),
+            effective_fov_deg: None,
             current_cm_per_360: 29.51,
             weakest_octant_summary:
                 "`E` 扇区（正右/东）命中率 `42.1%`（样本 120 发）为最弱象限".to_string(),
@@ -4040,17 +4155,33 @@ mod tests {
 
         let md = build_objective_ai_sensitivity_packet(&hw, &buckets);
 
+        // 有效 0 与缺失值必须可区分，换算时用到的 FOV 要随基准一并导出。
+        let mut pubg = HardwareContextExport {
+            sens_scale_name: SensScale::Pubg.display_name().to_string(),
+            current_in_game_sens: Some(0.0),
+            effective_fov_deg: Some(90.25),
+            current_cm_per_360: to_cm_per_360_with_fov(SensScale::Pubg, 0.0, 800.0, 90.25).unwrap(),
+            ..hw
+        };
+        let zero = build_objective_ai_sensitivity_packet(&pubg, &[]);
+        assert!(zero.contains("`0.0000`") && zero.contains("90.25°"));
+        assert!(!zero.contains("未检测到游戏内数值"));
+        pubg.current_in_game_sens = None;
+        assert!(build_objective_ai_sensitivity_packet(&pubg, &[]).contains("未检测到游戏内数值"));
+
         // 确认包含客观物理数据
         assert!(md.contains("28.00"));
         assert!(md.contains("34.00"));
         assert!(md.contains("42.00"));
         assert!(md.contains("Strinova"));
 
-        // 客观上下文补全：当前基准灵敏度、八方向薄弱象限与五条强制排查指令
+        // 客观上下文补全：当前基准灵敏度、八方向薄弱象限与五条审核问题
         assert!(md.contains("当前基准灵敏度"), "缺少当前基准灵敏度上下文");
         assert!(md.contains("八方向极坐标薄弱象限"), "缺少八方向薄弱象限上下文");
         assert!(md.contains("42.1%"), "应包含八方向最弱象限的具体命中率");
-        assert!(md.contains("5. **最终定量处方**"), "应包含五条强制因果排查指令");
+        assert!(md.contains("5. **最终定量处方**"), "应包含第五项定量问题");
+        assert!(md.contains("证据不足"));
+        assert!(!md.contains("请判定为"));
 
         // 严格防污染红线断言：禁止出现任何本地拟合值、损失值或主观推荐词
         for forbidden in [
@@ -4084,6 +4215,12 @@ mod tests {
         let sparse_refs: Vec<&CachedSensRun> = vec![&sparse];
         assert!(summarize_weakest_octant(&sparse_refs).is_empty());
 
+        let one_direction = CachedSensRun {
+            octant_counts: [100, 0, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(summarize_weakest_octant(&[&one_direction]).is_empty());
+
         // 足量样本：E 扇区命中率最低，应被判定为最弱象限
         let run = CachedSensRun {
             octant_counts: [100, 100, 100, 100, 100, 100, 100, 100],
@@ -4114,7 +4251,7 @@ mod tests {
             ldlj: -14.0,
             click_drift_norm: if over > 25.0 { 0.13 } else { 0.04 },
             tracking_applicable: tracking,
-            tracking_gain_mean: gain,
+            tracking_gain_mean: (tracking && gain > 0.0).then_some(gain),
             tracking_rmse_deg: 2.1,
             tracking_reversal_ms: 170.0,
             gain_micro_under_3deg: Some(1.0),
@@ -4156,6 +4293,77 @@ mod tests {
         let beam_run = extract_sens_run_from_report(entry, &report).unwrap();
         assert!(beam_run.is_beam_tracking);
         assert!(beam_run.gain_micro_under_3deg.is_none());
+
+        // 合格速度下准星静止有实测零值，低速无观测则不能把占位零当证据。
+        report.tracking_analysis.applicable = true;
+        report.tracking_analysis.velocity_gain_mean = 0.0;
+        for (quartiles, measured) in [(None, false), (Some([0.0, 0.0]), true)] {
+            report.tracking_analysis.velocity_gain_p25_p75 = quartiles;
+            let mut run = extract_sens_run_from_report(entry, &report).unwrap();
+            run.cm_per_360 = Some(35.5);
+            let b = &cluster_runs_into_buckets(&[&run])[0];
+            assert_eq!(b.has_tracking_gain(), measured);
+            assert!(b.tracking_summary().starts_with(if measured { "0.00 /" } else { "— /" }));
+            let d = evaluate_current_sensitivity_from_history(
+                &[&run; 3], 35.5, TargetGameProfile::PureTracking, "", "",
+            );
+            assert_eq!(d.tracking_runs, if measured { 3 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn beam_placeholders_do_not_dilute_click_medians() {
+        let click = mk_cached_run(15.0, 5.0, 0.03, 0.0, false);
+        let mut beam = mk_cached_run(0.0, 0.0, 0.02, 1.05, true);
+        beam.on_target_initial_pct = 0.0;
+        beam.micro_corr_ms = 0.0;
+        beam.tracking_reversal_ms = 0.0;
+        let mut reversal = beam.clone();
+        reversal.tracking_reversal_ms = 180.0;
+
+        let buckets = cluster_runs_into_buckets(&[&click, &click, &beam, &reversal]);
+        let b = &buckets[0];
+        assert_eq!((b.scored_runs, b.clicking_runs, b.tracking_runs), (3, 1, 2));
+        assert_eq!((b.on_target_initial_pct, b.micro_corr_ms), (80.0, 110.0));
+        assert_eq!(b.tracking_reversal_ms, 180.0);
+    }
+
+    #[test]
+    fn tracking_metrics_have_independent_denominators() {
+        let mut slow = mk_cached_run(0.0, 0.0, 0.03, 0.0, true);
+        slow.tracking_rmse_deg = 1.8;
+        slow.tracking_reversal_ms = 160.0;
+        let mut fast = slow.clone();
+        fast.tracking_gain_mean = Some(1.05);
+        fast.tracking_rmse_deg = 2.2;
+        fast.tracking_reversal_ms = 0.0;
+        let buckets = cluster_runs_into_buckets(&[&slow, &slow, &fast]);
+        let b = &buckets[0];
+        assert_eq!((b.tracking_runs, b.tracking_gain_runs), (2, 1));
+        assert_eq!(b.tracking_gain_mean, 1.05);
+        assert_eq!(b.tracking_reversal_ms, 160.0);
+        assert_eq!(b.tracking_rmse_deg, 2.0);
+        assert_eq!(b.eligible_runs(TargetGameProfile::PureTracking), 1);
+        assert_eq!(cluster_runs_into_buckets(&[&slow])[0].tracking_summary(), "— / 1.80°");
+    }
+
+    #[test]
+    fn low_dpi_legal_zero_keeps_real_base_outside_ladder_range() {
+        let live = SensitivityMeta {
+            dpi: 400,
+            horizontal_sens: 0.0,
+            sens_scale: "pubg".into(),
+            cm_per_360: 455.98,
+            source: "manual_settings".into(),
+            ..Default::default()
+        };
+        let mut state = SensLabState::default();
+        state.apply_live_sensitivity(&live, 90.25, None);
+        assert_eq!(state.base_cm_text, "455.98");
+        assert!(generate_guided_ladder(state.base_cm, state.scale, 400.0).is_empty());
+        let edit = state.on_in_game_sens_text_changed(400).unwrap();
+        assert_eq!(edit.horizontal_sens, Some(0.0));
+        assert!((edit.base_cm - 455.98).abs() < 0.005);
     }
 
     #[test]
@@ -4167,6 +4375,20 @@ mod tests {
         assert_eq!(d.level, SilentSensVerdictLevel::InsufficientData);
         assert_eq!((d.click_runs, d.tracking_runs), (0, 0));
         assert!(d.suggested_cm_per_360.is_none());
+    }
+
+    #[test]
+    fn history_needs_actual_evidence_for_the_selected_profile() {
+        let click = mk_cached_run(36.0, 9.0, 0.03, 0.0, false);
+        let empty = mk_cached_run(0.0, 0.0, 0.0, 0.0, true);
+        for (runs, profile) in [
+            ([&click, &empty, &empty], TargetGameProfile::HybridArena),
+            ([&click; 3], TargetGameProfile::PureTracking),
+        ] {
+            let d = evaluate_current_sensitivity_from_history(&runs, 66.4, profile, "", "");
+            assert_eq!(d.level, SilentSensVerdictLevel::InsufficientData);
+            assert!(d.suggested_cm_per_360.is_none());
+        }
     }
 
     #[test]
@@ -4350,7 +4572,7 @@ mod tests {
         }];
         let verdict = fit_sensitivity_curve(&balanced_bucket, TargetGameProfile::HybridArena);
         match verdict {
-            SensFitVerdict::LowConfidenceSingleOrPair {
+            SensFitVerdict::ProbeOnly {
                 suggested_next_cm,
                 reason_zh,
                 ..
@@ -4358,7 +4580,56 @@ mod tests {
                 assert!(suggested_next_cm.is_none());
                 assert!(!reason_zh.contains("偏欠冲"));
             }
-            _ => panic!("expected LowConfidenceSingleOrPair"),
+            _ => panic!("expected ProbeOnly"),
+        }
+    }
+
+    #[test]
+    fn use_live_fills_the_calculator_without_writing_a_manual_override() {
+        let live = SensitivityMeta {
+            dpi: 1600,
+            horizontal_sens: 35.5,
+            sens_scale: "cm360".into(),
+            cm_per_360: 35.5,
+            source: "auto_weaponsettings_ini".into(),
+            ..Default::default()
+        };
+        for zoom in [1.0, 1.35] {
+            let ctx = egui::Context::default();
+            crate::gui::theme::configure_visuals_and_fonts(&ctx);
+            let mut state = SensLabState {
+                initialized_from_settings: true,
+                ..Default::default()
+            };
+            let mut frame = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 850.0) / zoom)),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    let actions = render_sens_lab_page(
+                        ctx, UiLang::En, Path::new("."), &[], Some(&live), live.dpi, "cm360",
+                        90.25, "", "", "", "", "", &mut state,
+                    );
+                    assert!(actions.synced_profile.is_none());
+                })
+            };
+            frame(vec![]);
+            let pos = frame(vec![]).shapes.into_iter().find_map(|c| match c.shape {
+                Shape::Text(t) if t.galley.text().contains("Use Live") => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                _ => None,
+            }).unwrap();
+            frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(vec![Event::PointerButton {
+                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::default(),
+                }]);
+            }
+            assert_eq!(state.base_cm, 35.5);
+            assert_eq!(state.effective_fov(), 90.25);
         }
     }
 

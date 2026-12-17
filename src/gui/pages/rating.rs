@@ -814,7 +814,11 @@ pub(crate) fn render_rating_page(
                     let draw_radar = |ui: &mut egui::Ui| {
                         render_rating_pair_card(
                             ui,
-                            tr(lang, "六维能力雷达图 (6-Axis Radar)", "6-Axis Capability Radar"),
+                            &format!(
+                                "{} · {}/6",
+                                tr(lang, "能力雷达图 · 有效分项", "Radar · Measured Axes"),
+                                ins.dimensions.len()
+                            ),
                             None,
                             None,
                             RATING_PAIR_BODY_HEIGHT,
@@ -839,7 +843,7 @@ pub(crate) fn render_rating_page(
                     // 区块 3：六维分项能力得分卡（宽屏 3×2，窄屏 2×3）
                     render_section_card(
                         ui,
-                        tr(lang, "六维分项指标详评", "6-Dimension Breakdown"),
+                        tr(lang, "分项指标详评", "Measured Dimensions"),
                         |ui| {
                             let n_cols = if ui.available_width() >= 820.0 { 3 } else { 2 };
                             for chunk in ins.dimensions.chunks(n_cols) {
@@ -1369,7 +1373,21 @@ fn draw_radar_canvas(ui: &mut egui::Ui, insights: &LocalSessionInsights, lang: U
 
     let center = rect.center();
     let r_max = (h * 0.34).min(w * 0.28);
-    let n = insights.dimensions.len().max(3);
+    let n = insights.dimensions.len();
+    if n < 3 {
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            tr(
+                lang,
+                "有效分项不足三项，详见下方。",
+                "Fewer than 3 axes. See details below.",
+            ),
+            FontId::proportional(12.0),
+            palette::TEXT_SECONDARY,
+        );
+        return;
+    }
 
     for ring in [0.25_f32, 0.50, 0.75, 1.0] {
         let pts: Vec<Pos2> = (0..n)
@@ -1427,7 +1445,7 @@ fn draw_radar_canvas(ui: &mut egui::Ui, insights: &LocalSessionInsights, lang: U
     painter.text(
         Pos2::new(rect.min.x + 10.0, rect.min.y + 8.0),
         Align2::LEFT_TOP,
-        tr(lang, "六维雷达（仅应用内展示）", "6-Axis Radar (In-App Only)"),
+        tr(lang, "无样本分项不计分", "Unmeasured axes excluded"),
         FontId::proportional(10.5),
         palette::TEXT_MUTED,
     );

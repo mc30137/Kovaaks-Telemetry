@@ -624,11 +624,17 @@ pub fn select_round_index_for_perf(
     candidates
         .iter()
         .enumerate()
+        .filter(|(_, c)| !c.starts_after_perf(end))
         .min_by_key(|(_, c)| c.pairing_rank(counts.fired, counts.hit, end, now))
         .map(|(i, _)| i)
 }
 
 impl CompletedRoundFrames {
+    /// 成绩可以迟到，整段帧窗却不可能在本局结束的容差之外才开始。
+    pub fn starts_after_perf(&self, end: Option<u64>) -> bool {
+        end.is_some_and(|t| self.window_start_epoch_ms > t.saturating_add(PERF_WINDOW_TOLERANCE_MS))
+    }
+
     /// 两段同枪单调帧窗的衔接点，联合跨度须与官方两项计数吻合。
     pub fn continuation_error(&self, live: &Self, fired: u32, hit: u32) -> Option<u64> {
         let a = self.frames.iter().rfind(|f| f.weapon_counter_valid)?;
@@ -658,7 +664,7 @@ impl CompletedRoundFrames {
     ) -> (bool, u64, u64, std::cmp::Reverse<u64>) {
         let near = match end {
             Some(t) => {
-                self.window_start_epoch_ms <= t.saturating_add(PERF_WINDOW_TOLERANCE_MS)
+                !self.starts_after_perf(end)
                     && t <= self
                         .window_end_epoch_ms
                         .saturating_add(PERF_WINDOW_TOLERANCE_MS)
@@ -899,12 +905,7 @@ impl PerfWatcher {
                             .unwrap_or(0)
                     });
                 summary.wall_end_epoch_ms = i64::try_from(end_ms).ok();
-                let active_sec = if is_usable_csv_duration(summary.csv_wall_duration_sec) {
-                    summary.csv_wall_duration_sec
-                } else {
-                    summary.duration_sec
-                };
-                let wall_sec = active_sec + summary.pauses.map_or(0.0, |(_, sec)| sec);
+                let wall_sec = summary.duration_sec + summary.pauses.map_or(0.0, |(_, sec)| sec);
                 let start_ms = end_ms.saturating_sub((wall_sec * 1000.0).round() as u64);
                 summary.timestamp_utc = format_epoch_ms_iso8601(start_ms);
                 self.known_csvs.insert(csv_path.clone());
@@ -1204,13 +1205,8 @@ pub fn parse_stats_csv_standalone(path: &Path) -> Result<OfficialPerfSummary, St
             .wall_end_epoch_ms
             .and_then(|ms| u64::try_from(ms).ok())
         {
-            let active_sec = if is_usable_csv_duration(summary.csv_wall_duration_sec) {
-                summary.csv_wall_duration_sec
-            } else {
-                summary.duration_sec
-            };
             let pause_sec = summary.pauses.map_or(0.0, |(_, d)| d);
-            let raw_span_sec = active_sec + pause_sec;
+            let raw_span_sec = summary.duration_sec + pause_sec;
             let span_sec = if raw_span_sec.is_finite() {
                 raw_span_sec.max(0.0)
             } else {
@@ -1690,27 +1686,36 @@ pub fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> 
         .filter_map(|&t| since_start(t))
         .map(|sec| (sec * 1000.0).round())
         .collect();
-    let last_kill = summary.csv_kill_timestamps_ms.last().map(|ms| ms / 1000.0);
-    let raw_wall = challenge_end_sec.and_then(since_start).or(last_kill);
-    if summary.wall_end_epoch_ms.is_none() {
-        if let (Some(start), Some(wall)) =
-            (parse_iso8601_epoch_ms(&summary.timestamp_utc), raw_wall)
-        {
-            summary.wall_end_epoch_ms =
-                i64::try_from(start.saturating_add((wall * 1000.0).round() as u64)).ok();
-        }
-    }
     let paused = pause_duration.unwrap_or(0.0);
-    let active = raw_wall
+    let fight = fight_time_sec.filter(|s| is_usable_csv_duration(*s));
+    let end = challenge_end_sec.and_then(since_start);
+    let last_kill = summary.csv_kill_timestamps_ms.last().map(|ms| ms / 1000.0);
+    let active = end
+        .or(last_kill)
         .map(|s| s - paused)
         .filter(|s| is_usable_csv_duration(*s));
-    let fight = fight_time_sec.filter(|s| is_usable_csv_duration(*s));
     summary.csv_wall_duration_sec = active.unwrap_or(0.0);
     summary.csv_fight_time_sec = fight.unwrap_or(0.0);
-    let actual = active.or(fight);
+
+    // 有明确结束时间就按墙钟扣暂停；否则末杀只提供下界，不能截掉后续开火。
+    // 没有 Fight Time 时保留普通计时局的 .perf，长预算局仍允许按末杀估算。
+    let actual = match (end, active, fight) {
+        (None, Some(kill), Some(fight)) => Some(kill.max(fight)),
+        (None, Some(kill), None) if summary.perf_file_matched && summary.duration_sec <= 300.0 => {
+            Some(kill.max(summary.duration_sec))
+        }
+        _ => active.or(fight),
+    };
     if let Some(actual) = actual {
+        if summary.wall_end_epoch_ms.is_none() {
+            if let Some(start) = parse_iso8601_epoch_ms(&summary.timestamp_utc) {
+                let wall_ms = ((actual + paused) * 1000.0).round() as u64;
+                summary.wall_end_epoch_ms = i64::try_from(start.saturating_add(wall_ms)).ok();
+            }
+        }
         let old = summary.duration_sec;
-        if (old - actual).abs() > 5.0 {
+        // CSV 兜底的默认 60s 并非实测，不参与 .perf 的 5s 容差判断。
+        if !summary.perf_file_matched || (old - actual).abs() > 5.0 {
             summary.scenario_budget_sec = if old > actual + 5.0 { old } else { 0.0 };
             summary.duration_sec = actual;
         }
@@ -1969,6 +1974,40 @@ mod tests {
             perf_end_epoch_ms(&s),
             parse_iso8601_epoch_ms("2026-01-02T00:00:01Z")
         );
+    }
+
+    #[test]
+    fn last_kill_does_not_cut_off_the_rest_of_the_round() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-nonkill-").unwrap();
+        let csv = dir.path().join("Stats.csv");
+        for (budget, kill, extra, expected) in [
+            (60.0, 48, "Fight Time,60\n", 60.0),
+            (60.0, 56, "Fight Time,60\n", 60.0),
+            (60.0, 48, "", 60.0),
+            (1000.0, 48, "Fight Time,60\n", 60.0),
+            (1000.0, 48, "Fight Time,50\n", 50.0),
+            (60.0, 48, "Challenge End,12:00:49\nFight Time,60\n", 49.0),
+        ] {
+            fs::write(
+                &csv,
+                format!(
+                    "Scenario,Demo\nScore,1\nChallenge Start,12:00:00\n{extra}\
+                     Kills,1\nHit Count,1\nMiss Count,59\n\nKill #,Timestamp,Target\n1,12:00:{kill},A\n"
+                ),
+            )
+            .unwrap();
+            let mut summary = OfficialPerfSummary {
+                perf_file_matched: true,
+                duration_sec: budget,
+                timestamp_utc: "2026-01-01T12:00:00Z".to_owned(),
+                ..Default::default()
+            };
+            enrich_from_stats_csv(&csv, &mut summary).unwrap();
+            assert_eq!(summary.csv_kill_timestamps_ms, [kill as f64 * 1000.0]);
+            assert_eq!(summary.duration_sec, expected, "budget={budget}, {extra}");
+            let start = parse_iso8601_epoch_ms(&summary.timestamp_utc).unwrap();
+            assert_eq!(perf_end_epoch_ms(&summary), Some(start + (expected * 1000.0) as u64));
+        }
     }
 
     #[test]

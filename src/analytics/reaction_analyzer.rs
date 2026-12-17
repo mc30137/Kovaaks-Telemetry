@@ -101,6 +101,11 @@ pub fn compute_fatigue_segments(
             }
         }
 
+        // 无开火不等于全未命中；保留原时间窗，不向后挪动其余样本。
+        if shots_cnt == 0 {
+            continue;
+        }
+
         let mut ttk_sum = 0.0_f64;
         let mut ttk_cnt = 0_usize;
         for k in kills {
@@ -120,11 +125,7 @@ pub fn compute_fatigue_segments(
 
         segments.push(FatigueSegment {
             window_sec: [w_start - t_start_s, w_end - t_start_s],
-            acc_pct: if shots_cnt > 0 {
-                (hits_cnt as f64 * 100.0 / shots_cnt as f64) as f32
-            } else {
-                0.0
-            },
+            acc_pct: (hits_cnt as f64 * 100.0 / shots_cnt as f64) as f32,
             avg_ttk_ms: if ttk_cnt > 0 {
                 (ttk_sum / ttk_cnt as f64) as f32
             } else {
@@ -135,11 +136,7 @@ pub fn compute_fatigue_segments(
             } else {
                 0.0
             },
-            ttfm_ms: if shots_cnt > 0 {
-                (ttfm_sum / shots_cnt as f64) as f32
-            } else {
-                0.0
-            },
+            ttfm_ms: (ttfm_sum / shots_cnt as f64) as f32,
         });
     }
 
@@ -176,6 +173,10 @@ pub fn compute_beam_fatigue_segments(
     let seg_len = duration_s / (num_segments as f64);
     let mut segments = Vec::with_capacity(num_segments);
 
+    // 只重置每窗的增量，保留计数基线，否则恰在边界发生的首次变化会丢失。
+    let mut cur_weapon: Option<u64> = None;
+    let mut prev_fired = 0u32;
+    let mut prev_hit = 0u32;
     for seg_i in 0..num_segments {
         let w_start = t_start_s + (seg_i as f64) * seg_len;
         let w_end = if seg_i + 1 == num_segments {
@@ -186,9 +187,6 @@ pub fn compute_beam_fatigue_segments(
 
         let mut fired_span = 0u32;
         let mut hit_span = 0u32;
-        let mut cur_weapon: Option<u64> = None;
-        let mut prev_fired = 0u32;
-        let mut prev_hit = 0u32;
         let mut first_idx: Option<usize> = None;
         let mut last_idx: Option<usize> = None;
 
@@ -234,6 +232,10 @@ pub fn compute_beam_fatigue_segments(
             }
         }
 
+        if fired_span == 0 {
+            continue;
+        }
+
         // 在当前分段内按 ~500ms（250 帧）子窗计算 LDLJ 均值，复用平滑度分析的整局切窗口径
         let mut ldlj_sum = 0.0_f64;
         let mut ldlj_cnt = 0_usize;
@@ -257,11 +259,7 @@ pub fn compute_beam_fatigue_segments(
 
         segments.push(FatigueSegment {
             window_sec: [w_start - t_start_s, w_end - t_start_s],
-            acc_pct: if fired_span > 0 {
-                ((hit_span as f64 * 100.0 / fired_span as f64) as f32).clamp(0.0, 100.0)
-            } else {
-                0.0
-            },
+            acc_pct: ((hit_span as f64 * 100.0 / fired_span as f64) as f32).clamp(0.0, 100.0),
             avg_ttk_ms: 0.0,
             ldlj: if ldlj_cnt > 0 {
                 (ldlj_sum / ldlj_cnt as f64) as f32
@@ -273,4 +271,29 @@ pub fn compute_beam_fatigue_segments(
     }
 
     segments
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beam_fatigue_includes_boundary_miss_but_skips_idle_window() {
+        let mut frames = [0, 1, 2, 2, 2, 2, 2].map(|shots| WorldFrameSnapshot {
+            weapon_counter_valid: true,
+            weapon_actor_id: 1,
+            shots_fired_total: shots,
+            shots_hit_total: shots.min(1),
+            ..Default::default()
+        });
+        for (i, frame) in frames.iter_mut().enumerate() {
+            frame.timestamp_ms = i as f64 * 1000.0;
+        }
+        let kin = crate::math::kinematics::compute_kinematics(&frames);
+        let segs = compute_beam_fatigue_segments(&frames, &kin);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].acc_pct, 100.0);
+        assert_eq!(segs[1].window_sec, [2.0, 4.0]);
+        assert_eq!(segs[1].acc_pct, 0.0);
+    }
 }

@@ -7,7 +7,10 @@
 #![allow(float_literal_f32_fallback)]
 
 use crate::collector::sensitivity::scale_display_name;
-use crate::gui::data::{has_shot_events, is_beam_tick_session, is_continuous_beam_tracking};
+use crate::gui::comparison_insights::compute_smoothness_score;
+use crate::gui::data::{
+    has_shot_events, has_tracking_gain, is_beam_tick_session, kpi_metric_mode, KpiMetricMode,
+};
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::settings::find_grip_preset;
 use crate::types::{AiCoachSessionReport, SensitivityMeta, ShotEventRecord};
@@ -101,7 +104,8 @@ pub(crate) struct InAppSensitivityHint {
 #[allow(dead_code)]
 pub(crate) struct LocalSessionInsights {
     pub mode_label: String,
-    pub is_tracking_mode: bool,
+    /// 单局和同模式周期共用 KPI 口径；混合周期为 None。
+    mode: Option<KpiMetricMode>,
     pub overall_score: u8,
     pub overall_grade: &'static str,
     pub dimensions: Vec<DimensionScore>,
@@ -132,6 +136,92 @@ fn clamp_score(v: f32, min_v: f32, max_v: f32) -> u8 {
     v.clamp(min_v, max_v).round() as u8
 }
 
+/// 单局与周期共用同一套分项和权重。转火沿用光束权重，仅保留实际观测到的项目。
+fn dimension_specs(
+    mode: Option<KpiMetricMode>,
+    lang: UiLang,
+) -> [(&'static str, &'static str, f32); 6] {
+    let smooth = tr(lang, "动作平滑", "Smoothness");
+    let stable = tr(lang, "全程稳定", "Consistency");
+    match mode {
+        Some(KpiMetricMode::BeamTracking | KpiMetricMode::BeamSwitching) => [
+            (
+                "accuracy_or_tot",
+                if mode == Some(KpiMetricMode::BeamTracking) {
+                    tr(lang, "在靶保持", "On-Target")
+                } else {
+                    tr(lang, "命中精度", "Accuracy")
+                },
+                0.26,
+            ),
+            (
+                "stopping_or_rmse",
+                tr(lang, "跟靶贴合", "Steady Lock"),
+                0.20,
+            ),
+            ("micro_or_gain", tr(lang, "速度同步", "Velocity Sync"), 0.16),
+            (
+                "tempo_or_reversal",
+                tr(lang, "折返响应", "Reversal Lag"),
+                0.12,
+            ),
+            ("smoothness", smooth, 0.16),
+            ("consistency", stable, 0.10),
+        ],
+        Some(KpiMetricMode::Click) => [
+            ("accuracy_or_tot", tr(lang, "命中精度", "Accuracy"), 0.22),
+            (
+                "stopping_or_rmse",
+                tr(lang, "急停控枪", "Stop Control"),
+                0.22,
+            ),
+            (
+                "micro_or_gain",
+                tr(lang, "直度与微调", "Path & Micro"),
+                0.18,
+            ),
+            (
+                "tempo_or_reversal",
+                tr(lang, "反应与节奏", "Reaction Tempo"),
+                0.16,
+            ),
+            ("smoothness", smooth, 0.12),
+            ("consistency", stable, 0.10),
+        ],
+        None => [
+            (
+                "accuracy_or_tot",
+                tr(lang, "精准 / 在靶", "Acc / On-Target"),
+                0.24,
+            ),
+            (
+                "stopping_or_rmse",
+                tr(lang, "急停 / 跟靶", "Stop / Lock"),
+                0.21,
+            ),
+            (
+                "micro_or_gain",
+                tr(lang, "微调 / 同步", "Micro / Sync"),
+                0.17,
+            ),
+            (
+                "tempo_or_reversal",
+                tr(lang, "节奏 / 变向", "Tempo / Reversal"),
+                0.14,
+            ),
+            ("smoothness", smooth, 0.14),
+            ("consistency", stable, 0.10),
+        ],
+    }
+}
+
+/// 缺样本的分项不入榜，也不参与短板、目标或总分。至少有命中率或在靶率。
+fn weighted_score(dimensions: &[DimensionScore]) -> u8 {
+    let weighted: f32 = dimensions.iter().map(|d| d.score as f32 * d.weight).sum();
+    let weights: f32 = dimensions.iter().map(|d| d.weight).sum();
+    clamp_score(weighted / weights, 0.0, 100.0)
+}
+
 /// 计算单局应用内即时评分、手部紧张度、教练速览与灵敏度参考。
 pub(crate) fn compute_local_session_insights(
     report: &AiCoachSessionReport,
@@ -139,10 +229,10 @@ pub(crate) fn compute_local_session_insights(
     grip_key: &str,
     lang: UiLang,
 ) -> LocalSessionInsights {
-    let is_beam_tick = is_beam_tick_session(report);
-    let is_tracking_cont = is_continuous_beam_tracking(report);
-    let has_shots = has_shot_events(report);
-    let is_tracking_mode = is_tracking_cont || (is_beam_tick && !has_shots);
+    let mode = kpi_metric_mode(report);
+    let is_beam_tick = mode != KpiMetricMode::Click;
+    let is_tracking_cont = mode == KpiMetricMode::BeamTracking;
+    let has_shots = !is_beam_tick && has_shot_events(report);
 
     let mode_label = if is_tracking_cont {
         tr(lang, "连续跟靶 · Tracking", "Continuous Tracking").to_string()
@@ -168,7 +258,20 @@ pub(crate) fn compute_local_session_insights(
     // ------------------------------------------------------------------------
     // 1. 六维能力评分
     // ------------------------------------------------------------------------
-    let (acc_or_tot_score, acc_metric, acc_summary, acc_name) = if is_tracking_cont {
+    let [accuracy, stop, micro, tempo, smooth, consistency] = dimension_specs(Some(mode), lang);
+    let mut dimensions = Vec::with_capacity(6);
+    let mut add = |(key, name, weight), score, metric_value, summary: &str| {
+        dimensions.push(DimensionScore {
+            key,
+            name,
+            weight,
+            score,
+            grade: grade_of(score),
+            metric_value,
+            summary: summary.to_string(),
+        });
+    };
+    if is_tracking_cont {
         let tot = tr_data.time_on_target_pct;
         let sc = clamp_score(25.0 + tot * 0.95, 25.0, 99.0);
         let summary = if sc >= 82 {
@@ -190,16 +293,17 @@ pub(crate) fn compute_local_session_insights(
                 "Low time-on-target; focus visual attention on target body edges rather than your crosshair.",
             )
         };
-        (
-            sc,
-            format!("{:.1}%", tot),
-            summary.to_string(),
-            tr(lang, "在靶保持", "On-Target"),
-        )
+        add(accuracy, sc, format!("{:.1}%", tot), summary);
     } else {
         let acc = sum.accuracy_pct;
         let sc = clamp_score(30.0 + (acc - 35.0) * 1.15, 25.0, 99.0);
-        let summary = if sc >= 85 {
+        let summary = if is_beam_tick {
+            tr(
+                lang,
+                "按光束命中次数与开火次数计算，不计作逐发点击。",
+                "Beam hits divided by firing ticks, not discrete clicks.",
+            )
+        } else if sc >= 85 {
             tr(
                 lang,
                 "命中率非常扎实，整体落点集中在靶内有效区，废枪率极低。",
@@ -218,21 +322,13 @@ pub(crate) fn compute_local_session_insights(
                 "Accuracy needs tightening; slow down trigger confirmation until settled on target.",
             )
         };
-        (
-            sc,
-            format!("{:.1}%", acc),
-            summary.to_string(),
-            tr(lang, "命中控制", "Accuracy"),
-        )
-    };
+        add(accuracy, sc, format!("{:.1}%", acc), summary);
+    }
 
-    let (stop_score, stop_metric, stop_summary, stop_name) = if is_tracking_cont {
+    if is_tracking_cont && (tr_data.steady_state_rmse_deg > 0.0 || tr_data.time_on_target_pct > 0.0)
+    {
         let rmse = tr_data.steady_state_rmse_deg;
-        let sc = if rmse > 0.0 {
-            clamp_score(98.0 - rmse * 16.0, 28.0, 99.0)
-        } else {
-            70
-        };
+        let sc = clamp_score(98.0 - rmse * 16.0, 28.0, 99.0);
         let summary = if sc >= 82 {
             tr(
                 lang,
@@ -252,13 +348,8 @@ pub(crate) fn compute_local_session_insights(
                 "Elevated tracking RMSE; work on matching target velocity rather than oscillating across it.",
             )
         };
-        (
-            sc,
-            format!("{:.2}°", rmse),
-            summary.to_string(),
-            tr(lang, "贴合稳度", "Track RMSE"),
-        )
-    } else if fk.total_flicks_analyzed >= 5 {
+        add(stop, sc, format!("{:.2}°", rmse), summary);
+    } else if !is_beam_tick && fk.total_flicks_analyzed >= 5 {
         let over = fk.initial_landing_classification_pct.overshoot;
         let mag = fk.avg_overshoot_magnitude_deg;
         let sc = clamp_score(97.0 - over * 1.18 - mag * 4.5, 28.0, 99.0);
@@ -281,27 +372,10 @@ pub(crate) fn compute_local_session_insights(
                 "High overshoot rate; brake earlier at ~95% distance and finish with a light micro-step.",
             )
         };
-        (
-            sc,
-            format!("{:.1}% / {:.2}°", over, mag),
-            summary.to_string(),
-            tr(lang, "急停控枪", "Stop Control"),
-        )
-    } else {
-        (
-            72,
-            "—".to_string(),
-            tr(
-                lang,
-                "本局无离散急停样本，保持参考基线分。",
-                "No discrete flick braking samples in this session.",
-            )
-            .to_string(),
-            tr(lang, "急停控枪", "Stop Control"),
-        )
-    };
+        add(stop, sc, format!("{:.1}% / {:.2}°", over, mag), summary);
+    }
 
-    let (micro_score, micro_metric, micro_summary, micro_name) = if is_tracking_cont {
+    if is_tracking_cont && has_tracking_gain(tr_data) {
         let gain_err = (tr_data.velocity_gain_mean - 1.0).abs();
         let sc = clamp_score(96.0 - gain_err * 95.0, 30.0, 99.0);
         let summary = if sc >= 82 {
@@ -313,22 +387,22 @@ pub(crate) fn compute_local_session_insights(
         } else if tr_data.velocity_gain_mean < 1.0 {
             tr(
                 lang,
-                "速度增益整体偏滞后（< 1.0），手臂/手腕移动略慢于目标角速度。",
-                "Velocity gain lags (< 1.0); your sweep speed trails behind the target slightly.",
+                "同向速度增益低于 1.0，准星同向速度低于目标角速度。",
+                "Velocity gain < 1.0: the crosshair moves more slowly than the target in its direction.",
             )
         } else {
             tr(
                 lang,
-                "速度增益偏超前（> 1.0），容易追过目标后再急刹顿挫。",
-                "Velocity gain leads (> 1.0), causing over-pacing followed by sudden stops.",
+                "同向速度增益高于 1.0，准星同向速度高于目标角速度。",
+                "Velocity gain > 1.0: the crosshair moves faster than the target in its direction.",
             )
         };
-        (
+        add(
+            micro,
             sc,
             format!("Gain {:.2}", tr_data.velocity_gain_mean),
-            summary.to_string(),
-            tr(lang, "速度同步", "Vel Sync"),
-        )
+            summary,
+        );
     } else if has_shots {
         let drift = sm.click_disturbance.avg_pre_click_12ms_drift_norm;
         let path_eff = sw.avg_path_efficiency_ratio;
@@ -338,7 +412,13 @@ pub(crate) fn compute_local_session_insights(
             88.0 - (drift - 0.05).max(0.0) * 140.0
         };
         let sc = clamp_score(raw, 30.0, 99.0);
-        let summary = if sc >= 84 {
+        let summary = if path_eff <= 0.0 {
+            tr(
+                lang,
+                "没有有效转火路径，仅按开火前 12ms 漂移评分。",
+                "No measured switch paths. Scored on 12ms pre-click drift only.",
+            )
+        } else if sc >= 84 {
             tr(
                 lang,
                 "路径直度与开火前 12ms 静稳度俱佳，点击动作很少拽偏准星。",
@@ -357,33 +437,12 @@ pub(crate) fn compute_local_session_insights(
                 "Noticeable curvature or pre-click tension pull; isolate index clicking after stopping.",
             )
         };
-        (
-            sc,
-            format!("{:.3}R", drift),
-            summary.to_string(),
-            tr(lang, "直度与微调", "Path & Micro"),
-        )
-    } else {
-        (
-            74,
-            "—".to_string(),
-            tr(
-                lang,
-                "无逐发点击微调事件，参考平滑度表现。",
-                "No discrete click micro-adjustment events.",
-            )
-            .to_string(),
-            tr(lang, "直度与微调", "Path & Micro"),
-        )
-    };
+        add(micro, sc, format!("{:.3}R", drift), summary);
+    }
 
-    let (tempo_score, tempo_metric, tempo_summary, tempo_name) = if is_tracking_cont {
+    if is_tracking_cont && tr_data.reversal_reaction_latency_ms_avg > 0.0 {
         let lat = tr_data.reversal_reaction_latency_ms_avg;
-        let sc = if lat > 0.0 {
-            clamp_score(98.0 - (lat - 140.0).max(0.0) * 0.25, 32.0, 99.0)
-        } else {
-            72
-        };
+        let sc = clamp_score(98.0 - (lat - 140.0).max(0.0) * 0.25, 32.0, 99.0);
         let summary = if sc >= 82 {
             tr(
                 lang,
@@ -403,12 +462,7 @@ pub(crate) fn compute_local_session_insights(
                 "Slow reversal latency; reduce arm momentum so direction flips respond cleanly.",
             )
         };
-        (
-            sc,
-            format!("{:.0} ms", lat),
-            summary.to_string(),
-            tr(lang, "折返反应", "Reversal Lag"),
-        )
+        add(tempo, sc, format!("{:.0} ms", lat), summary);
     } else if funnel.total_ttfs_avg > 0.0 && has_shots {
         let ttfs = funnel.total_ttfs_avg;
         let sc = if ttfs <= 280.0 {
@@ -437,39 +491,17 @@ pub(crate) fn compute_local_session_insights(
                 "Slow total reaction time; watch for hesitation during visual lock or micro-settling.",
             )
         };
-        (
-            sc,
-            format!("{:.0} ms", ttfs),
-            summary.to_string(),
-            tr(lang, "反应与节奏", "Reaction Tempo"),
-        )
-    } else {
-        (
-            72,
-            "—".to_string(),
-            tr(
-                lang,
-                "无离散反应漏斗样本。",
-                "No discrete reaction funnel samples.",
-            )
-            .to_string(),
-            tr(lang, "反应与节奏", "Reaction Tempo"),
-        )
-    };
+        add(tempo, sc, format!("{:.0} ms", ttfs), summary);
+    }
 
     // (5) 平滑度与防震颤（点击与跟靶共用）
-    let ldlj_abs = sm.log_dimensionless_jerk_avg.abs();
-    let tremor = sm.high_freq_tremor_8_25hz_power_ratio;
-    let smooth_valid =
-        sm.log_dimensionless_jerk_avg != 0.0 || sm.velocity_cv_steady != 0.0 || tremor > 0.0;
-    let (smooth_score, smooth_metric, smooth_summary) = if smooth_valid {
-        let sc = clamp_score(
-            98.0 - (ldlj_abs - 4.0).max(0.0) * 3.8
-                - tremor * 105.0
-                - (sm.velocity_cv_steady - 0.20).max(0.0) * 30.0,
-            28.0,
-            99.0,
-        );
+    let score = compute_smoothness_score(
+        sm.log_dimensionless_jerk_avg,
+        sm.high_freq_tremor_8_25hz_power_ratio,
+        sm.velocity_cv_steady,
+    );
+    if score > 0.0 {
+        let sc = score as u8;
         let summary = if sc >= 84 {
             tr(
                 lang,
@@ -489,22 +521,16 @@ pub(crate) fn compute_local_session_insights(
                 "Elevated jerk/tremor detected, often tied to excess grip tension or downward mouse pressure.",
             )
         };
-        (sc, format!("LDLJ {:.2}", sm.log_dimensionless_jerk_avg), summary.to_string())
-    } else {
-        (
-            74,
-            "—".to_string(),
-            tr(
-                lang,
-                "本局未采集到完整平滑度样本。",
-                "Smoothness telemetry unavailable for this session.",
-            )
-            .to_string(),
-        )
-    };
+        add(
+            smooth,
+            sc,
+            format!("LDLJ {:.2}", sm.log_dimensionless_jerk_avg),
+            summary,
+        );
+    }
 
     // (6) 动作稳定与抗疲劳（结合分段 ACC / LDLJ 漂移）
-    let (consist_score, consist_metric, consist_summary) = if segs.len() >= 2 {
+    if segs.len() >= 2 {
         let first_acc = segs.first().map(|s| s.acc_pct).unwrap_or(0.0);
         let last_acc = segs.last().map(|s| s.acc_pct).unwrap_or(0.0);
         let acc_drift = last_acc - first_acc;
@@ -528,8 +554,8 @@ pub(crate) fn compute_local_session_insights(
         let summary = if sc >= 84 {
             tr(
                 lang,
-                "整局前后段状态非常一致，没有明显的后半程耐力滑坡。",
-                "Consistent execution from start to finish without late-run drop-off.",
+                "各有效时段命中率稳定，未见明显下降。",
+                "Accuracy stayed consistent across measured intervals.",
             )
         } else if sc >= 68 {
             tr(
@@ -540,95 +566,20 @@ pub(crate) fn compute_local_session_insights(
         } else {
             tr(
                 lang,
-                "后半程稳定性波动偏大，建议每打 2–3 轮短暂松手抖腕 15 秒。",
-                "Significant late-run consistency dip; pause briefly between runs to shake out wrist tension.",
+                "各有效时段命中率波动偏大，建议每打 2–3 轮短暂松手抖腕 15 秒。",
+                "Large variation across measured intervals; pause briefly between runs to shake out wrist tension.",
             )
         };
-        (sc, metric, summary.to_string())
-    } else {
-        (
-            74,
-            "—".to_string(),
-            tr(
-                lang,
-                "时段分段不足，建议完成完整 60s 回合评估耐力稳定度。",
-                "Too few fatigue segments; complete a full 60s run for consistency scoring.",
-            )
-            .to_string(),
-        )
-    };
+        add(consistency, sc, metric, summary);
+    }
 
-    let (w1, w2, w3, w4, w5, w6) = if is_tracking_mode {
-        (0.26, 0.20, 0.16, 0.12, 0.16, 0.10)
-    } else {
-        (0.22, 0.22, 0.18, 0.16, 0.12, 0.10)
-    };
-
-    let dimensions = vec![
-        DimensionScore {
-            key: "accuracy_or_tot",
-            name: acc_name,
-            score: acc_or_tot_score,
-            grade: grade_of(acc_or_tot_score),
-            metric_value: acc_metric,
-            summary: acc_summary,
-            weight: w1,
-        },
-        DimensionScore {
-            key: "stopping_or_rmse",
-            name: stop_name,
-            score: stop_score,
-            grade: grade_of(stop_score),
-            metric_value: stop_metric,
-            summary: stop_summary,
-            weight: w2,
-        },
-        DimensionScore {
-            key: "micro_or_gain",
-            name: micro_name,
-            score: micro_score,
-            grade: grade_of(micro_score),
-            metric_value: micro_metric,
-            summary: micro_summary,
-            weight: w3,
-        },
-        DimensionScore {
-            key: "tempo_or_reversal",
-            name: tempo_name,
-            score: tempo_score,
-            grade: grade_of(tempo_score),
-            metric_value: tempo_metric,
-            summary: tempo_summary,
-            weight: w4,
-        },
-        DimensionScore {
-            key: "smoothness",
-            name: tr(lang, "动作平滑", "Smoothness"),
-            score: smooth_score,
-            grade: grade_of(smooth_score),
-            metric_value: smooth_metric,
-            summary: smooth_summary,
-            weight: w5,
-        },
-        DimensionScore {
-            key: "consistency",
-            name: tr(lang, "全程稳定", "Consistency"),
-            score: consist_score,
-            grade: grade_of(consist_score),
-            metric_value: consist_metric,
-            summary: consist_summary,
-            weight: w6,
-        },
-    ];
-
-    let weighted_sum: f32 = dimensions.iter().map(|d| d.score as f32 * d.weight).sum();
-    let overall_score = clamp_score(weighted_sum, 0.0, 100.0);
+    let overall_score = weighted_score(&dimensions);
     let overall_grade = grade_of(overall_score);
 
     // ------------------------------------------------------------------------
     // 2. 0–100 手部紧张度模型 & 10 段走势
     // ------------------------------------------------------------------------
-    let tension = build_hand_tension_insight(report, grip_key, lang);
+    let tension = build_hand_tension_insight(report, mode, grip_key, lang);
 
     // ------------------------------------------------------------------------
     // 3. 即时教练速览（先鼓励 -> 再短板与问题发号跳转 -> 下局可量化目标）
@@ -813,7 +764,7 @@ pub(crate) fn compute_local_session_insights(
 
     LocalSessionInsights {
         mode_label,
-        is_tracking_mode,
+        mode: Some(mode),
         overall_score,
         overall_grade,
         dimensions,
@@ -897,7 +848,7 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
         );
     }
     let b = &report.flick_kinetics.miss_timing_breakdown;
-    if b.total_misses_analyzed >= 5 {
+    if !is_beam_tick_session(report) && b.total_misses_analyzed >= 5 {
         if b.early_click_pct >= 38.0 && b.late_click_pct >= 38.0 {
             add_sev(
                 tr(
@@ -1115,13 +1066,18 @@ fn pick_example_shots_for_dimension(
 
 fn build_hand_tension_insight(
     report: &AiCoachSessionReport,
+    mode: KpiMetricMode,
     grip_key: &str,
     lang: UiLang,
 ) -> HandTensionInsight {
     let sm = &report.smoothness_and_mechanics;
     let fk = &report.flick_kinetics;
     let segs = &report.intra_run_fatigue_segments;
-    let shots = &report.shot_events;
+    let shots = if mode == KpiMetricMode::Click {
+        report.shot_events.as_slice()
+    } else {
+        &[]
+    };
 
     // 1. 8–25Hz 高频震颤信号 (threshold 0.18 -> ~60)
     let tremor = sm.high_freq_tremor_8_25hz_power_ratio;
@@ -1130,20 +1086,24 @@ fn build_hand_tension_insight(
     // 2. 点击瞬间 12ms 牵拉信号
     let drift = sm.click_disturbance.avg_pre_click_12ms_drift_norm;
     let pull_misses = sm.click_disturbance.click_tension_induced_misses_count;
-    let s_twitch = if !shots.is_empty() || drift > 0.0 || pull_misses > 0 {
-        clamp_score(drift * 340.0 + (pull_misses as f32) * 3.5, 5.0, 98.0)
+    // 以每百发牵拉次数计分，避免历史视图拼接多局后把累计次数当成单局强度。
+    let s_twitch = if shots.is_empty() {
+        0
     } else {
-        18
+        let pull_pct = 100.0 * pull_misses as f32 / shots.len() as f32;
+        clamp_score(drift * 340.0 + pull_pct * 3.5, 5.0, 98.0)
     };
 
     // 3. 急停僵硬反弹 / 过冲张力
     let overshoot = fk.initial_landing_classification_pct.overshoot;
-    let s_brake = if fk.total_flicks_analyzed >= 5 {
+    let s_brake = if mode == KpiMetricMode::Click && fk.total_flicks_analyzed >= 5 {
         clamp_score(overshoot * 2.2 + fk.avg_overshoot_magnitude_deg * 8.0, 5.0, 98.0)
-    } else {
+    } else if mode == KpiMetricMode::BeamTracking && has_tracking_gain(&report.tracking_analysis) {
         // 跟枪场景以稳态速度增益超前与 RMSE 估算紧绷刹车
         let lead_excess = (report.tracking_analysis.velocity_gain_mean - 1.0).max(0.0);
         clamp_score(lead_excess * 140.0 + report.tracking_analysis.steady_state_rmse_deg * 9.0, 10.0, 92.0)
+    } else {
+        0
     };
 
     // 4. 速度波动与平滑失衡 (LDLJ / CV)
@@ -1175,15 +1135,25 @@ fn build_hand_tension_insight(
         let sc = clamp_score(16.0 + acc_drop * 2.8 + ldlj_worsen * 14.0, 6.0, 98.0);
         (delta_pct, sc)
     } else {
-        (0.0, 20)
+        (0.0, 0)
     };
 
-    let weighted_tension = (s_tremor as f32) * 0.28
-        + (s_twitch as f32) * 0.24
-        + (s_brake as f32) * 0.20
-        + (s_stiction as f32) * 0.16
-        + (s_creep as f32) * 0.12;
-    let index = clamp_score(weighted_tension, 5.0, 98.0);
+    // 各有效分项的分数下限大于零。缺失的点击/急停数据不抵扣也不抬高总分。
+    let mut weighted = 0.0;
+    let mut weights = 0.0;
+    for (score, weight) in [
+        (s_tremor, 0.28),
+        (s_twitch, 0.24),
+        (s_brake, 0.20),
+        (s_stiction, 0.16),
+        (s_creep, 0.12),
+    ] {
+        if score > 0 {
+            weighted += score as f32 * weight;
+            weights += weight;
+        }
+    }
+    let index = clamp_score(weighted / weights, 5.0, 98.0);
 
     let (level, label, verdict) = tension_level_meta(index, lang);
 
@@ -1210,7 +1180,7 @@ fn build_hand_tension_insight(
                 segment_tension[i] = clamp_score(local_sc, 8.0, 98.0);
             }
         }
-    } else if !segs.is_empty() {
+    } else if segs.len() >= 2 {
         for (i, slot) in segment_tension.iter_mut().enumerate() {
             let seg_idx = (i * segs.len() / 10).min(segs.len() - 1);
             let seg = &segs[seg_idx];
@@ -1221,7 +1191,7 @@ fn build_hand_tension_insight(
         }
     }
 
-    let signals = vec![
+    let mut signals = vec![
         TensionSignalItem {
             key: "tremor",
             name: tr(lang, "8-25Hz 震颤", "8-25Hz Tremor"),
@@ -1239,12 +1209,12 @@ fn build_hand_tension_insight(
             key: "twitch",
             name: tr(lang, "点击瞬时牵拉", "Click Pull"),
             score: s_twitch,
-            value_text: format!("{:.3}R ({}次)", drift, pull_misses),
+            value_text: format!("{:.3}R ({}/{})", drift, pull_misses, shots.len()),
             status: status_of(s_twitch),
             detail: tr(
                 lang,
-                "开火前 12ms 漂移与因按键肌肉牵拉导致的空枪次数。",
-                "Pre-click 12ms drift & tension-induced misses.",
+                "开火前 12ms 漂移程度与牵拉空枪占全部实测点击的比例。",
+                "Pre-click 12ms drift and pull misses as a share of measured clicks.",
             )
             .to_string(),
         },
@@ -1252,12 +1222,20 @@ fn build_hand_tension_insight(
             key: "brake",
             name: tr(lang, "急停反弹张力", "Stiff Braking"),
             score: s_brake,
-            value_text: format!("{:.1}%", overshoot),
+            value_text: if mode == KpiMetricMode::BeamTracking {
+                let t = &report.tracking_analysis;
+                format!(
+                    "Gain {:.2} / {:.2}°",
+                    t.velocity_gain_mean, t.steady_state_rmse_deg
+                )
+            } else {
+                format!("{:.1}%", overshoot)
+            },
             status: status_of(s_brake),
             detail: tr(
                 lang,
-                "高速定位末端手腕锁死反弹带来的过冲倾向。",
-                "Tendency for stiff wrist lock to bounce past targets.",
+                "点射参考过冲比例与幅度，跟靶参考同向速度增益和稳态误差。",
+                "Based on click overshoot or tracking gain and steady-state error.",
             )
             .to_string(),
         },
@@ -1282,12 +1260,14 @@ fn build_hand_tension_insight(
             status: status_of(s_creep),
             detail: tr(
                 lang,
-                "对比前/后半程命中与平滑度退化幅度的累积疲劳指标。",
-                "Fatigue/tension creep across first vs second half.",
+                "对比有效时段中前后两组命中率和平滑度的变化。",
+                "Change in accuracy and smoothness across measured intervals.",
             )
             .to_string(),
         },
     ];
+
+    signals.retain(|signal| signal.score > 0);
 
     let mut relaxation_tips = Vec::new();
     let grip = find_grip_preset(grip_key);
@@ -1401,60 +1381,33 @@ pub(crate) fn aggregate_period_insights(
         return None;
     }
     let n = runs.len();
-    let tracking_cnt = runs.iter().filter(|r| r.is_tracking_mode).count();
-    let click_cnt = n - tracking_cnt;
-    let all_tracking = tracking_cnt == n;
-    let all_click = click_cnt == n;
-    let is_tracking_mode = tracking_cnt > click_cnt;
-
-    let mode_label = if all_tracking {
-        match lang {
-            UiLang::Zh => format!("连续跟靶周期 · {} 局", n),
-            UiLang::En => format!("Tracking Period · {} runs", n),
-        }
-    } else if all_click {
-        match lang {
-            UiLang::Zh => format!("定位点射周期 · {} 局", n),
-            UiLang::En => format!("Clicking Period · {} runs", n),
-        }
+    let mode = runs[0]
+        .mode
+        .filter(|&m| runs.iter().all(|r| r.mode == Some(m)));
+    let mode_label = if let Some(mode) = mode {
+        let label = match mode {
+            KpiMetricMode::Click => tr(lang, "定位点射周期", "Clicking Period"),
+            KpiMetricMode::BeamTracking => tr(lang, "连续跟靶周期", "Tracking Period"),
+            KpiMetricMode::BeamSwitching => tr(lang, "光束转火周期", "Beam Switching Period"),
+        };
+        format!("{label} · {n} {}", tr(lang, "局", "runs"))
     } else {
+        let count = |m| runs.iter().filter(|r| r.mode == Some(m)).count();
+        let clicks = count(KpiMetricMode::Click);
+        let tracking = count(KpiMetricMode::BeamTracking);
+        let switching = count(KpiMetricMode::BeamSwitching);
         match lang {
-            UiLang::Zh => format!("综合周期评分 · {} 局 ({} 定位 / {} 跟枪)", n, click_cnt, tracking_cnt),
-            UiLang::En => format!("Mixed Period · {} runs ({} Click / {} Track)", n, click_cnt, tracking_cnt),
+            UiLang::Zh => {
+                format!("综合周期 · {n} 局 ({clicks} 定位 / {tracking} 跟枪 / {switching} 转火)")
+            }
+            UiLang::En => {
+                format!("Mixed · {n} runs ({clicks} Click / {tracking} Track / {switching} Switch)")
+            }
         }
-    };
-
-    let dim_specs: [(&str, &str, f32); 6] = if all_tracking {
-        [
-            ("accuracy_or_tot", tr(lang, "在靶保持", "On-Target"), 0.26),
-            ("stopping_or_rmse", tr(lang, "跟靶贴合", "Steady Lock"), 0.20),
-            ("micro_or_gain", tr(lang, "速度同步", "Velocity Sync"), 0.16),
-            ("tempo_or_reversal", tr(lang, "折返响应", "Reversal Lag"), 0.12),
-            ("smoothness", tr(lang, "动作平滑", "Smoothness"), 0.16),
-            ("consistency", tr(lang, "全程稳定", "Consistency"), 0.10),
-        ]
-    } else if all_click {
-        [
-            ("accuracy_or_tot", tr(lang, "命中精度", "Accuracy"), 0.22),
-            ("stopping_or_rmse", tr(lang, "急停控枪", "Stopping Ctrl"), 0.22),
-            ("micro_or_gain", tr(lang, "微调稳度", "Micro-Stability"), 0.18),
-            ("tempo_or_reversal", tr(lang, "反应节奏", "Tempo & TTFS"), 0.16),
-            ("smoothness", tr(lang, "动作平滑", "Smoothness"), 0.12),
-            ("consistency", tr(lang, "全程稳定", "Consistency"), 0.10),
-        ]
-    } else {
-        [
-            ("accuracy_or_tot", tr(lang, "精准 / 在靶", "Acc / On-Target"), 0.24),
-            ("stopping_or_rmse", tr(lang, "急停 / 跟靶", "Stop / Lock"), 0.21),
-            ("micro_or_gain", tr(lang, "微调 / 同步", "Micro / Sync"), 0.17),
-            ("tempo_or_reversal", tr(lang, "节奏 / 变向", "Tempo / Reversal"), 0.14),
-            ("smoothness", tr(lang, "动作平滑", "Smoothness"), 0.14),
-            ("consistency", tr(lang, "全程稳定", "Consistency"), 0.10),
-        ]
     };
 
     let mut dimensions = Vec::with_capacity(6);
-    for (key, name, weight) in dim_specs {
+    for (key, name, weight) in dimension_specs(mode, lang) {
         let mut sum = 0.0_f32;
         let mut min_s = u8::MAX;
         let mut max_s = 0_u8;
@@ -1471,21 +1424,16 @@ pub(crate) fn aggregate_period_insights(
                 cnt += 1;
             }
         }
-        let avg_score = if cnt > 0 {
-            clamp_score(sum / cnt as f32, 0.0, 100.0)
-        } else {
-            70
-        };
         if cnt == 0 {
-            min_s = avg_score;
-            max_s = avg_score;
+            continue;
         }
-        let metric_value = if n == 1 && !single_metric.is_empty() {
+        let avg_score = clamp_score(sum / cnt as f32, 0.0, 100.0);
+        let metric_value = if n == 1 {
             single_metric
         } else {
             match lang {
-                UiLang::Zh => format!("均值 {} · 区间 {}-{}", avg_score, min_s, max_s),
-                UiLang::En => format!("Avg {} · Range {}-{}", avg_score, min_s, max_s),
+                UiLang::Zh => format!("均值 {avg_score} · 区间 {min_s}-{max_s} · {cnt}/{n} 局"),
+                UiLang::En => format!("Avg {avg_score} · Range {min_s}-{max_s} · {cnt}/{n} runs"),
             }
         };
         let summary = if avg_score >= 84 {
@@ -1515,8 +1463,7 @@ pub(crate) fn aggregate_period_insights(
         });
     }
 
-    let weighted_sum: f32 = dimensions.iter().map(|d| d.score as f32 * d.weight).sum();
-    let overall_score = clamp_score(weighted_sum, 0.0, 100.0);
+    let overall_score = weighted_score(&dimensions);
     let overall_grade = grade_of(overall_score);
 
     // 聚合手部紧张度与 10 段全程走势
@@ -1594,11 +1541,10 @@ pub(crate) fn aggregate_period_insights(
                 scnt += 1;
             }
         }
-        let sc = if scnt > 0 {
-            clamp_score(ssum / scnt as f32, 5.0, 98.0)
-        } else {
-            20
-        };
+        if scnt == 0 {
+            continue;
+        }
+        let sc = clamp_score(ssum / scnt as f32, 5.0, 98.0);
         match skey {
             "tremor" => s_tremor_avg = sc,
             "twitch" => s_twitch_avg = sc,
@@ -1719,11 +1665,11 @@ pub(crate) fn aggregate_period_insights(
     } else {
         match lang {
             UiLang::Zh => format!(
-                "下一阶段量化目标：六维均衡优秀（{} 分），可适度提高目标移动速度或缩小靶径进阶。",
+                "下一阶段量化目标：已测分项表现优秀（{} 分），可适度提高目标移动速度或缩小靶径进阶。",
                 overall_score
             ),
             UiLang::En => format!(
-                "Next Period Goal: Well-rounded ({}); step up target speed or smaller target variants.",
+                "Next Period Goal: Strong measured scores ({}); step up target speed or smaller target variants.",
                 overall_score
             ),
         }
@@ -1744,7 +1690,7 @@ pub(crate) fn aggregate_period_insights(
 
     Some(LocalSessionInsights {
         mode_label,
-        is_tracking_mode,
+        mode,
         overall_score,
         overall_grade,
         dimensions,
@@ -1984,6 +1930,52 @@ mod tests {
     }
 
     #[test]
+    fn fatigue_compares_observed_windows_not_idle_time() {
+        // 6 s × 500 Hz：停手与继续点击但全错，前两个窗口的命中完全相同。
+        let analyze = |shots: u32| {
+            let frames: Vec<_> = (0..=3000_u32)
+                .map(|i| {
+                    let fired = (i / 100).min(shots);
+                    let mut frame = WorldFrameSnapshot {
+                        timestamp_ms: i as f64 * 2.0,
+                        active_bots_count: 1,
+                        shots_fired_total: fired,
+                        shots_hit_total: fired.min(19),
+                        lmb_pressed: i > 0 && i % 100 == 0 && i / 100 <= shots,
+                        weapon_counter_valid: true,
+                        weapon_actor_id: 8,
+                        ..Default::default()
+                    };
+                    frame.bots[0] = BotSnapshot {
+                        actor_id: 1,
+                        pos: [1000.0, 0.0, 0.0],
+                        radius: 10.0,
+                        half_height: 10.0,
+                        health: 100.0,
+                        max_health: 100.0,
+                        ..Default::default()
+                    };
+                    if fired > 19 {
+                        frame.cam_rot[1] = 2.0;
+                    }
+                    frame
+                })
+                .collect();
+            let report = crate::analyze_session(&frames, None);
+            assert_eq!(report.shot_events.len(), shots as usize);
+            let ins = compute_local_session_insights(&report, None, "palm", UiLang::Zh);
+            let consistency = ins.dimensions.iter().find(|d| d.key == "consistency");
+            let creep = ins.tension.signals.iter().find(|s| s.key == "creep");
+            (consistency.map(|d| d.score), creep.map(|s| s.score))
+        };
+        assert_eq!(analyze(9), (None, None));
+        let idle = analyze(19);
+        let miss = analyze(30);
+        assert!(idle.0.unwrap() > miss.0.unwrap());
+        assert!(idle.1.unwrap() < miss.1.unwrap());
+    }
+
+    #[test]
     fn test_compute_local_insights_clicking_and_sensitivity_band() {
         let rep = sample_click_report();
         let ins_zh = compute_local_session_insights(&rep, None, "relaxed_claw", UiLang::Zh);
@@ -1997,6 +1989,131 @@ mod tests {
 
         let ins_en = compute_local_session_insights(&rep, None, "fingertip", UiLang::En);
         assert_ne!(ins_en.mode_label, ins_zh.mode_label);
+    }
+
+    #[test]
+    fn tracking_scores_only_measured_axes_and_preserves_legacy_gain() {
+        let mut r = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            tracking_analysis: TrackingAnalysis {
+                applicable: true,
+                time_on_target_pct: 100.0,
+                steady_state_rmse_deg: 0.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rate = |rep: &AiCoachSessionReport| {
+            compute_local_session_insights(rep, None, "palm", UiLang::Zh)
+        };
+        let missing = rate(&r);
+        assert_eq!(missing.dimensions.len(), 2);
+        assert_eq!(missing.overall_score, 95); // (99 × 26 + 90 × 20) / 46
+        assert!(missing.issues.is_empty());
+
+        r.tracking_analysis.velocity_gain_mean = 1.0;
+        let legacy = rate(&r);
+        let period = aggregate_period_insights(&[&missing, &legacy], UiLang::Zh).unwrap();
+        assert_eq!(period.dimensions.len(), 3);
+        let gain = period
+            .dimensions
+            .iter()
+            .find(|d| d.key == "micro_or_gain")
+            .unwrap();
+        assert_eq!(gain.score, 96);
+        assert!(gain.metric_value.contains("1/2"));
+
+        r.tracking_analysis.velocity_gain_mean = 0.0;
+        r.tracking_analysis.velocity_gain_p25_p75 = Some([0.0, 0.0]);
+        r.tracking_analysis.reversal_reaction_latency_ms_avg = 180.0;
+        let measured = rate(&r);
+        assert!(measured
+            .dimensions
+            .iter()
+            .any(|d| d.key == "micro_or_gain" && d.score == 30));
+        assert!(measured
+            .dimensions
+            .iter()
+            .any(|d| d.metric_value == "180 ms"));
+    }
+
+    #[test]
+    fn switching_period_does_not_invent_tracking_or_click_measurements() {
+        let mut r = sample_click_report();
+        // 旧版光束报告可能带有逐 tick 事件和伪甩枪数据。
+        r.is_beam_tracking_session = true;
+        let switching = compute_local_session_insights(&r, None, "palm", UiLang::Zh);
+        let period = aggregate_period_insights(&[&switching], UiLang::Zh).unwrap();
+        assert!(period.mode_label.contains("光束转火"));
+        assert_eq!(period.dimensions.len(), 3);
+        assert!(period
+            .tension
+            .signals
+            .iter()
+            .all(|s| !matches!(s.key, "brake" | "twitch")));
+        assert_eq!(period.overall_score, switching.overall_score);
+        assert!(period
+            .dimensions
+            .iter()
+            .all(|d| matches!(d.key, "accuracy_or_tot" | "smoothness" | "consistency")));
+        assert!(!period.next_session_goal.contains("跟靶"));
+        r.is_beam_tracking_session = false;
+        let click = compute_local_session_insights(&r, None, "palm", UiLang::Zh);
+        let mixed = aggregate_period_insights(&[&switching, &click], UiLang::Zh).unwrap();
+        assert!(mixed.mode_label.contains("1 转火"));
+        assert_eq!(mixed.dimensions.len(), 6);
+    }
+
+    #[test]
+    fn comparison_and_rating_use_the_same_smoothness_scale() {
+        use crate::gui::comparison_insights::CompareMetrics;
+        let mut r = sample_click_report();
+        for (ldlj, ratio, expected) in [(-13.0, 0.02, 62), (-7.0, 0.25, 60)] {
+            let sm = &mut r.smoothness_and_mechanics;
+            sm.log_dimensionless_jerk_avg = ldlj;
+            sm.high_freq_tremor_8_25hz_power_ratio = ratio;
+            sm.velocity_cv_steady = 0.20;
+            let ins = compute_local_session_insights(&r, None, "palm", UiLang::Zh);
+            let axis = ins
+                .dimensions
+                .iter()
+                .find(|d| d.key == "smoothness")
+                .unwrap();
+            assert_eq!(axis.score, expected);
+            assert_eq!(
+                CompareMetrics::from_report(&r).smoothness_score,
+                expected as f32
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_runs_do_not_inflate_click_pull() {
+        let mut r = sample_click_report();
+        r.shot_events = vec![
+            ShotEventRecord {
+                ttfm_ms: 100.0,
+                ..Default::default()
+            };
+            100
+        ];
+        let disturbance = &mut r.smoothness_and_mechanics.click_disturbance;
+        disturbance.avg_pre_click_12ms_drift_norm = 0.1;
+        disturbance.click_tension_induced_misses_count = 2;
+        let one = compute_local_session_insights(&r, None, "palm", UiLang::Zh);
+        let merged =
+            crate::gui::data::aggregate_same_scenario_reports(&vec![r; 10], "test").unwrap();
+        let many = compute_local_session_insights(&merged.report, None, "palm", UiLang::Zh);
+        let pull = |ins: &LocalSessionInsights| {
+            ins.tension
+                .signals
+                .iter()
+                .find(|s| s.key == "twitch")
+                .unwrap()
+                .score
+        };
+        assert_eq!(pull(&one), 41);
+        assert_eq!(pull(&many), pull(&one));
     }
 
     #[test]
@@ -2021,7 +2138,7 @@ mod tests {
         };
         rep.session_meta.duration_sec = 60.0;
         let ins = compute_local_session_insights(&rep, None, "palm", UiLang::Zh);
-        assert!(ins.is_tracking_mode);
+        assert_eq!(ins.mode, Some(KpiMetricMode::BeamTracking));
         assert!(ins.overall_score >= 60);
         assert!(ins.tension.relaxation_tips[0].contains("标准趴握"));
     }
@@ -2056,7 +2173,7 @@ mod tests {
 
         let click_only = aggregate_period_insights(&[&click_ins, &click_ins], UiLang::Zh)
             .expect("纯定位周期应返回聚合评分");
-        assert!(!click_only.is_tracking_mode);
+        assert_eq!(click_only.mode, Some(KpiMetricMode::Click));
         assert_eq!(click_only.dimensions.len(), 6);
         assert_eq!(click_only.overall_score, click_ins.overall_score);
 

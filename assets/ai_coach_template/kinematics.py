@@ -1096,10 +1096,11 @@ def generate_observations(
                 "refs": ["reverse_ratio", "corrective_count"],
                 "anchors_ms": anchors,
             })
-        if domain == "dynamic_clicking" and (metrics.get("click_on_move_ratio") or 0) < 0.35:
+        on_move = metrics.get("click_on_move_ratio")
+        if domain == "dynamic_clicking" and on_move is not None and on_move < 0.35:
             obs.append({
                 "severity": "info",
-                "meaning": "多数点击前鼠标几乎刹停，动态跟靶过渡到开火的衔接较弱",
+                "meaning": "点击前鼠标速度超过 300 counts/s 的比例低于 35%，可结合命中率检查停稳节奏",
                 "signal": "click_on_move_ratio low",
                 "refs": ["click_on_move_ratio", "pre_click_speed_80ms"],
                 "anchors_ms": (events_summary.get("miss_times_ms") or [])[:3],
@@ -1129,7 +1130,7 @@ def generate_observations(
         if (metrics.get("post_reversal_speed_ratio") or 1.0) > 1.35:
             obs.append({
                 "severity": "info",
-                "meaning": "目标折返后 150ms 内拉枪峰值明显高于均速，存在折返猛拉过冲倾向",
+                "meaning": "鼠标换向后 150ms 内峰值速度相对活跃时段中位速度较高；仅凭鼠标轨迹无法判断目标何时换向或是否过冲",
                 "signal": "post_reversal_speed_ratio elevated",
                 "refs": ["post_reversal_speed_ratio", "turnaround_dwell_ms"],
                 "anchors_ms": anchors,

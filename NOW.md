@@ -1,6 +1,15 @@
 # 当前开发状态与换窗交接单
 
-## 发布状态（2026-12-17，v1.4.5）
+## v1.4.6 后续修复（源码）
+- 基线 `3005f84`。覆盖采集与回放、首次落点/跟靶/平滑度、评分与历史、SensLab 和 AI Coach。复现后修复，独立限界和正常对照见新增回归；规则见两个分域契约。
+- 不升级版本、不更改现有标签或 Release、不迁移旧会话。实机待验：自动灵敏度多档归桶，Steam live 采集、暂停后继续开火与回放。 Windows 的工具链和本机测试命令沿用 `AGENTS.md`。
+- 数据/评分职责仍在原模块：采集与日志按有效目录保存，评估只聚合观测值；折返、平滑度、局型各复用现有判断。没有把 UI 评级写入对局 JSON。
+
+## 最近发布：v1.4.6
+
+- GitHub Release 及其 Windows 附件仍对应标签 `v1.4.6`（`3005f84`），不包含上述后续源码修复。
+
+## v1.4.5 发布记录
 
 - 已发布 **v1.4.5**（标签 `v1.4.5`，GitHub Release 附件 `kovaaks-telemetry-windows-x64.zip` 15,533,169 bytes + `kovaaks-telemetry.exe` 20,672,848 bytes）。发布说明 `dist/release_notes_v1.4.5.md`，`dist/` 不入库。
 - 本版主体：整合远端 v1.4.4（35 项灵敏度比例、FOV 联动、仿射比例、合法 0 灵敏度）与本地 9 个提交——QA-BUG-007 新版 JSON 地图几何（`src/collector/sce_map_loader/json_map.rs`，生产入口实测 216/216 份地图有几何，含 112 份 JSON；未支持网格跳过，曲面和斜面仅取轴对齐外接盒）；QA-BUG-008～037 共 30 项审计缺陷修复并固化 `tests/qa_probe_audit.rs` / `tests/qa_probe_tray_reentrancy.rs` 回归探针；回放击杀/命中/空枪统一在 `src/replay_events.rs` 按主报告对账（历史文件不回写，FPV 文字与图例加深色底板，7 局虚高消除，VT Pasu 181 → 90）；Clippy 全目标 0 告警，`scripts/qa_gate.ps1` 告警基线降为 0。

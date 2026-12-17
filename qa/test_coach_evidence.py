@@ -1,0 +1,190 @@
+"""AI 教练证据归属与口径回归；只在临时工作区创建合成数据。"""
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "assets" / "ai_coach_template"), str(ROOT)]
+import ac_brief as coach
+import kovaaks_mcp_server as mcp
+
+START = 1_700_000_000_000
+
+
+def report(name="Pasu", ts=START, shots=500, beam=False):
+    return {
+        "schema_version": "1.0.0",
+        "session_meta": {
+            "scenario_name": name, "timestamp_utc": ts,
+            "integrity_check": {"telemetry_shots_fired": shots},
+            "sampling_rate_hz": 480, "raw_input_rate_hz": 2150,
+            "sensitivity": {"cm_per_360": 35.5},
+        },
+        "is_beam_tracking_session": beam,
+        "tracking_analysis": {"applicable": True, "velocity_gain_mean": 0.0,
+                              "reversal_reaction_latency_ms_avg": 0.0},
+        "accuracy_heatmap": {"coordinate_system": "view_aligned_target_plane_normalized_uv"},
+        "flick_kinetics": {
+            "total_flicks_analyzed": 0 if beam else shots,
+            "initial_landing_classification_pct": {"on_target_initial": 0 if beam else 80},
+        },
+        "reaction_time_funnel_ms": {"micro_correction_avg": 0 if beam else 45},
+    }
+
+
+class EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.exports = self.root / "exported_sessions"
+        self.exports.mkdir()
+        env = patch.multiple(coach, BASE_DIR=temp.name, ROOT=temp.name,
+                             STATE_FILE=str(self.root / ".state.json"),
+                             COACH_STATE_FILE=str(self.root / "state/coach_state.json"))
+        env.start()
+        self.addCleanup(env.stop)
+        dirs = patch.object(coach, "_route3_session_dirs", return_value=[str(self.exports)])
+        dirs.start()
+        self.addCleanup(dirs.stop)
+
+    def write(self, data, name="test.json"):
+        (self.exports / name).write_text(json.dumps(data), encoding="utf-8")
+
+    def test_only_unique_same_run_contributes_evidence_and_writeback_key(self):
+        match = coach._load_route3_telemetry_section_with_key
+        for scenario, ts in [("Pasu Small", START - 65000), ("Pasu Small", START),
+                             ("Pasu", START - 86400000), ("Pasu", None), ("", START)]:
+            with self.subTest(scenario=scenario, ts=ts):
+                self.write(report(scenario, ts))
+                self.assertEqual(match("Pasu", START), (None, [], None))
+        self.write(report(" PASU ", START + 3000))
+        self.assertTrue(match("Pasu", START)[2].endswith("/test.json"))
+        nearby = [dict(scenario="Pasu", window_start_epoch_ms=START + t) for t in [0, 6000]]
+        self.assertEqual(match("Pasu", START, nearby), (None, [], None))
+        self.write(report("Pasu", START - 2000), "ambiguous.json")
+        self.assertEqual(match("Pasu", START), (None, [], None))
+
+    def test_csv_only_cli_does_not_borrow_spatial_evidence_or_mark_another_run(self):
+        self.write(report("Pasu Small", START - 65000))
+        run = dict(run_key="run1", scenario="Pasu", source="csv", duration_ms=60000,
+                   window_start_epoch_ms=START, completed_at_local="", seq_id=1, date_str="")
+        out = io.StringIO()
+        with patch.object(coach.sources, "CacheIndex"), \
+             patch.object(coach.sources, "index_ac_analyses", return_value={}), \
+             patch.object(coach.sources, "discover_unified_runs", return_value=[run]), \
+             patch.object(coach.sce_parser, "get_scenario_physics", return_value=None), \
+             patch.object(sys, "argv", ["ac_brief.py", "--run", "1"]), redirect_stdout(out):
+            self.assertEqual(coach.main(), 0)
+        self.assertNotIn("## 4b. 3D", out.getvalue())
+        self.assertNotIn("click_on_move_ratio low", out.getvalue())
+        self.assertNotIn("逐次移动 0 次", out.getvalue())
+        self.assertFalse(coach.read_coach_state()["analyzed"])
+        self.assertIn("run1", coach.read_state()["history_keys"])
+
+    def test_matching_excludes_incomplete_and_conflicting_reports(self):
+        d = report()
+        for conflict in [{"incomplete_frame_data": True}, {"official_shots_fired": 333}]:
+            d["session_meta"]["integrity_check"] = dict(telemetry_shots_fired=500, **conflict)
+            self.write(d)
+            self.assertEqual(coach._load_route3_telemetry_section_with_key("Pasu", START), (None, [], None))
+
+    def test_guessed_csv_start_does_not_link_a_nearby_run(self):
+        self.write(report())
+        run = dict(run_key="run1", scenario="Pasu", source="kovaak_csv", duration_ms=30000,
+                   window_start_epoch_ms=START, completed_at_local="", seq_id=1, date_str="")
+        with patch.object(coach.sce_parser, "get_scenario_physics", return_value=None):
+            brief = coach.build_unified_brief(run, [run], None, {})
+        self.assertNotIn("## 4b. 3D", brief)
+        self.assertNotIn("_matched_route3_key", run)
+
+    def test_missing_is_not_zero_and_mouse_turn_is_not_target_turn(self):
+        for metrics in [{}, {"click_on_move_ratio": None}]:
+            self.assertFalse(coach.km.generate_observations("dynamic_clicking", metrics, {}, {}))
+        obs = coach.km.generate_observations("dynamic_clicking", {"click_on_move_ratio": 0}, {}, {})
+        self.assertTrue(obs)
+        obs = coach.km.generate_observations("continuous_tracking", {"post_reversal_speed_ratio": 2}, {}, {})
+        self.assertIn("鼠标", obs[0]["meaning"])
+        self.assertNotIn("目标折返", obs[0]["meaning"])
+
+    def test_exported_clicks_with_tracking_keep_clicks_and_real_sampling_rates(self):
+        for n in (249, 250, 500):
+            self.write(report(shots=n))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(coach.cmd_exported_brief(no_mark=True), 0)
+            text = out.getvalue()
+            self.assertIn("一步到位 80", text)
+            self.assertIn("跟靶同步动力学", text)
+            self.assertIn("480Hz", text)
+            self.assertIn("2150Hz", text)
+            self.assertNotIn("变向反应延迟=0", text)
+            self.assertNotIn("增益(Gain)=0", text)
+
+    def test_beam_and_legacy_tick_controls(self):
+        d = report(beam=True)
+        self.assertTrue(coach._route3_is_continuous_tracking(d))
+        d["tracking_analysis"]["applicable"] = False
+        self.assertTrue(coach._route3_is_beam_like(d))
+        self.assertFalse(coach._route3_is_continuous_tracking(d))
+        del d["is_beam_tracking_session"]
+        d["shot_events"] = [{"ttfm_ms": 5, "primary_flick_ms": 5, "micro_corr_ms": 3,
+                              "trigger_delay_ms": 4}] * 300
+        d["reaction_time_funnel_ms"]["total_ttfs_avg"] = 17
+        self.assertTrue(coach._route3_is_beam_like(d))
+        d["reaction_time_funnel_ms"]["total_ttfs_avg"] = 180
+        d["shot_events"][0]["ttfm_ms"] = 160
+        self.assertFalse(coach._route3_is_beam_like(d))
+
+    def test_comparison_requires_more_than_one_valid_direction(self):
+        d = report(beam=True)
+        sectors = {"e": {"sample_frames": 20, "time_on_target_pct": 88}}
+        d["tracking_analysis"]["directional_8way"] = sectors
+        self.write(d)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            coach.cmd_exported_brief(no_mark=True)
+        self.assertNotIn("最弱", out.getvalue())
+        self.assertIsNone(mcp._directional_8way_summary(sectors))
+        sectors["w"] = {"sample_frames": 21, "time_on_target_pct": 74}
+        self.assertEqual(mcp._directional_8way_summary(sectors)["weakest"]["sector"], "w")
+
+    def test_bucket_excludes_beam_zeros_and_weights_runs_equally(self):
+        sessions = [(0, report())]  # 热身
+        for n, ratio in [(20, .8), (20, .8), (60, 1.2)]:
+            d = report(shots=n)
+            d["shot_events"] = [{"landing_ratio": ratio, "flick_angle_deg": 5}] * n
+            sessions.append((len(sessions), d))
+        sessions.extend((i, report("SmoothBot", beam=True)) for i in range(4, 8))
+        text = coach._build_sensitivity_bucket_comparison_markdown(sessions)
+        self.assertIn("| 80.0% |", text)
+        self.assertIn("| 45.0 |", text)
+        self.assertIn("| — / 0.80 / — |", text)
+
+    def test_empty_profile_has_no_measured_polling_rate(self):
+        with redirect_stdout(io.StringIO()):
+            coach.cmd_sync_memory([], None)
+        profile = (self.root / "memory/player_profile.md").read_text(encoding="utf-8")
+        self.assertNotIn("125Hz", profile)
+
+    def test_angle_bands_match_compact_and_raw_reports(self):
+        pairs = [(-2, .7), (3, .8), (-18, 1.2), (19, 1.3), (2, .1), (9, 4)]
+        raw = {"shot_events": [dict(flick_angle_deg=a, landing_ratio=g) for a, g in pairs]}
+        compact = {"shot_events_compact_csv": "```csv\n" + "\n".join(
+            f"1,0,1,0,0,0,{a},SE,1,1,1,1,ON,{g},1,0" for a, g in pairs) + "\n```"}
+        for data in (raw, compact):
+            self.assertEqual(coach._landing_gain_medians(data), [.7, 1.0, 1.3])
+
+    def test_tracking_preserves_measured_zero_and_legacy_nonzero(self):
+        tr = {"applicable": True, "velocity_gain_mean": 0.0}
+        self.assertIsNone(coach._tracking_gain(tr))
+        tr["velocity_gain_p25_p75"] = [0, 0]
+        self.assertEqual(coach._tracking_gain(tr), 0.0)
+        tr = {"applicable": True, "velocity_gain_mean": 1.1, "reversal_reaction_latency_ms_avg": 122}
+        self.assertEqual(coach._tracking_gain(tr), 1.1)
+        self.assertEqual(coach._reversal_latency(tr), 122)

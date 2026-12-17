@@ -583,6 +583,9 @@ pub struct AiCoachSessionReport {
     /// 缺失表示该局没有回放数据（离线回填、旧版本会话或采集时回放被禁用）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_file: Option<String>,
+    /// 多局合并时已按各局证据判定光束口径，禁止再用跨局计数猜测；不写入单局 JSON。
+    #[serde(default, skip)]
+    pub beam_mode_resolved: bool,
 }
 
 // ============================================================================

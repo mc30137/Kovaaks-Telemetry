@@ -51,10 +51,7 @@ pub fn savgol_5pt_smooth(data: &[f64]) -> Vec<f64> {
     }
     let mut out = data.to_vec();
     for i in 2..(n - 2) {
-        out[i] = (-3.0 * data[i - 2]
-            + 12.0 * data[i - 1]
-            + 17.0 * data[i]
-            + 12.0 * data[i + 1]
+        out[i] = (-3.0 * data[i - 2] + 12.0 * data[i - 1] + 17.0 * data[i] + 12.0 * data[i + 1]
             - 3.0 * data[i + 2])
             / 35.0;
     }
@@ -117,9 +114,9 @@ pub fn savgol_5pt_deriv2(data: &[f64], dt: f64) -> Vec<f64> {
 
     let denom = 7.0 * dt2;
     for i in 2..(n - 2) {
-        out[i] =
-            (2.0 * data[i - 2] - data[i - 1] - 2.0 * data[i] - data[i + 1] + 2.0 * data[i + 2])
-                / denom;
+        out[i] = (2.0 * data[i - 2] - data[i - 1] - 2.0 * data[i] - data[i + 1]
+            + 2.0 * data[i + 2])
+            / denom;
     }
     out[1] = (data[0] - 2.0 * data[1] + data[2]) / dt2;
     out[0] = out[1];
@@ -145,6 +142,16 @@ pub fn estimate_dt_sec(frames: &[WorldFrameSnapshot]) -> f64 {
     dts[dts.len() / 2]
 }
 
+/// 跟靶、运动学和点击前窗口共用的采样连续性判据；不跨断档、回拨或超长间隔。
+pub(crate) fn continuous_interval_ms(
+    prev: &WorldFrameSnapshot,
+    next: &WorldFrameSnapshot,
+    nominal_ms: f64,
+) -> Option<f64> {
+    let dt = next.timestamp_ms - prev.timestamp_ms;
+    (!next.capture_gap && dt > 0.0 && dt <= 5.0 * nominal_ms).then_some(dt)
+}
+
 /// 完整计算对局逐帧运动学（解缠绕 + 5点 SG 平滑求导：角速度、角加速度、Jerk）
 pub fn compute_kinematics(frames: &[WorldFrameSnapshot]) -> KinematicsSeries {
     let n = frames.len();
@@ -155,11 +162,30 @@ pub fn compute_kinematics(frames: &[WorldFrameSnapshot]) -> KinematicsSeries {
     let raw_pitch: Vec<f64> = frames.iter().map(|f| f.cam_rot[0] as f64).collect();
     let raw_yaw = unwrap_yaw_angles(frames);
 
-    let pitch_smooth = savgol_5pt_smooth(&raw_pitch);
-    let yaw_smooth = savgol_5pt_smooth(&raw_yaw);
-
-    let pitch_vel = savgol_5pt_deriv1(&pitch_smooth, dt_sec);
-    let yaw_vel = savgol_5pt_deriv1(&yaw_smooth, dt_sec);
+    // 先按真实采样时间切段。SG 的平滑及各阶差分都不得将缺口间的位移压成一帧。
+    let mut boundaries = vec![0];
+    for (i, pair) in frames.windows(2).enumerate() {
+        if continuous_interval_ms(&pair[0], &pair[1], dt_sec * 1000.).is_none() {
+            boundaries.push(i + 1);
+        }
+    }
+    boundaries.push(n);
+    let per_segment = |values: &[f64], pass: &dyn Fn(&[f64]) -> Vec<f64>| {
+        if boundaries.len() == 2 {
+            return pass(values);
+        }
+        let mut output = Vec::with_capacity(n);
+        for range in boundaries.windows(2) {
+            output.extend(pass(&values[range[0]..range[1]]));
+        }
+        output
+    };
+    let deriv1 = |v: &[f64]| savgol_5pt_deriv1(v, dt_sec);
+    let deriv2 = |v: &[f64]| savgol_5pt_deriv2(v, dt_sec);
+    let pitch_smooth = per_segment(&raw_pitch, &savgol_5pt_smooth);
+    let yaw_smooth = per_segment(&raw_yaw, &savgol_5pt_smooth);
+    let pitch_vel = per_segment(&pitch_smooth, &deriv1);
+    let yaw_vel = per_segment(&yaw_smooth, &deriv1);
 
     let mut yaw_eff_vel = Vec::with_capacity(n);
     let mut angular_speed = Vec::with_capacity(n);
@@ -171,8 +197,8 @@ pub fn compute_kinematics(frames: &[WorldFrameSnapshot]) -> KinematicsSeries {
         angular_speed.push((vy_eff * vy_eff + vp * vp).sqrt());
     }
 
-    let pitch_acc = savgol_5pt_deriv2(&pitch_smooth, dt_sec);
-    let yaw_acc_raw = savgol_5pt_deriv2(&yaw_smooth, dt_sec);
+    let pitch_acc = per_segment(&pitch_smooth, &deriv2);
+    let yaw_acc_raw = per_segment(&yaw_smooth, &deriv2);
     let mut yaw_eff_acc = Vec::with_capacity(n);
     let mut angular_acc = Vec::with_capacity(n);
     for i in 0..n {
@@ -184,13 +210,12 @@ pub fn compute_kinematics(frames: &[WorldFrameSnapshot]) -> KinematicsSeries {
     }
 
     // 对平滑后的角加速度施加 5 点 SG 一阶导数，抑制三阶差分高频放大
-    let pitch_jerk = savgol_5pt_deriv1(&pitch_acc, dt_sec);
-    let yaw_eff_jerk = savgol_5pt_deriv1(&yaw_eff_acc, dt_sec);
+    let pitch_jerk = per_segment(&pitch_acc, &deriv1);
+    let yaw_eff_jerk = per_segment(&yaw_eff_acc, &deriv1);
     let mut angular_jerk = Vec::with_capacity(n);
     for i in 0..n {
-        angular_jerk.push(
-            (yaw_eff_jerk[i] * yaw_eff_jerk[i] + pitch_jerk[i] * pitch_jerk[i]).sqrt(),
-        );
+        angular_jerk
+            .push((yaw_eff_jerk[i] * yaw_eff_jerk[i] + pitch_jerk[i] * pitch_jerk[i]).sqrt());
     }
 
     KinematicsSeries {
@@ -286,41 +311,46 @@ pub fn linear_detrend(signal: &[f64]) -> Vec<f64> {
 
 /// 线性去趋势 + 汉宁窗 + rustfft 计算 8~25 Hz 与 0.5~25 Hz 震颤功率比 R_tremor
 pub fn compute_tremor_power_ratio(signal: &[f64], sampling_rate_hz: f64) -> f32 {
-    let n = signal.len();
-    if n < 16 || sampling_rate_hz <= 50.0 {
+    tremor_ratio_for_axes(&[(signal, 0.)], sampling_rate_hz)
+}
+
+/// 分轴计算有符号速度频谱再累加功率。先取速度模会把单轴往返的基频翻倍。
+/// 每轴同时提供速度平方和的分辨下限；不从低于输入精度的残差推断频率。
+pub(crate) fn tremor_ratio_for_axes(axes: &[(&[f64], f64)], sampling_rate_hz: f64) -> f32 {
+    let n = axes.first().map_or(0, |(axis, _)| axis.len());
+    if n < 16 || sampling_rate_hz <= 50.0 || axes.iter().any(|(axis, _)| axis.len() != n) {
         return 0.0;
     }
 
-    let detrended = linear_detrend(signal);
     let n_fft = n.next_power_of_two();
-    let mut buffer: Vec<Complex<f64>> = vec![Complex::new(0.0, 0.0); n_fft];
+    let mut buffer = vec![Complex::default(); n_fft];
+    let fft = FftPlanner::<f64>::new().plan_fft_forward(n_fft);
+    let df = sampling_rate_hz / n_fft as f64;
+    let mut power_8_25 = 0.0;
+    let mut power_0_5_25 = 0.0;
 
-    let denom_w = (n - 1) as f64;
-    for i in 0..n {
-        let hann = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * (i as f64) / denom_w).cos());
-        buffer[i] = Complex::new(detrended[i] * hann, 0.0);
-    }
-
-    let mut planner = FftPlanner::<f64>::new();
-    let fft = planner.plan_fft_forward(n_fft);
-    fft.process(&mut buffer);
-
-    let df = sampling_rate_hz / (n_fft as f64);
-    let nyquist_bin = n_fft / 2;
-
-    let mut power_8_25 = 0.0_f64;
-    let mut power_0_5_25 = 0.0_f64;
-
-    for (k, bin) in buffer.iter().enumerate().take(nyquist_bin + 1).skip(1) {
-        let freq = (k as f64) * df;
-        if freq > 25.0 {
-            break;
+    for &(signal, resolution_sq) in axes {
+        let detrended = linear_detrend(signal);
+        if detrended.iter().map(|v| v * v).sum::<f64>() <= resolution_sq {
+            continue;
         }
-        if freq >= 0.5 {
-            let p = bin.norm_sqr();
-            power_0_5_25 += p;
-            if freq >= 8.0 {
-                power_8_25 += p;
+        for (i, y) in detrended.into_iter().enumerate() {
+            let hann = 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / (n - 1) as f64).cos());
+            buffer[i] = Complex::new(y * hann, 0.0);
+        }
+        buffer[n..].fill(Complex::default());
+        fft.process(&mut buffer);
+        for (k, bin) in buffer.iter().enumerate().take(n_fft / 2 + 1).skip(1) {
+            let freq = k as f64 * df;
+            if freq > 25.0 {
+                break;
+            }
+            if freq >= 0.5 {
+                let p = bin.norm_sqr();
+                power_0_5_25 += p;
+                if freq >= 8.0 {
+                    power_8_25 += p;
+                }
             }
         }
     }

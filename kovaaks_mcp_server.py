@@ -310,25 +310,18 @@ def _directional_8way_summary(directional: Any, min_frames: int = 20) -> Optiona
     """汇总跟枪八方向最弱/最强扇区（过滤样本不足的扇区）。"""
     if not isinstance(directional, dict):
         return None
-    valid: List[Tuple[str, Dict[str, Any]]] = [
+    valid = [
         (name, stat)
         for name, stat in directional.items()
         if isinstance(stat, dict) and _safe_int(stat.get("sample_frames"), 0) >= min_frames
+        and _safe_float(stat.get("time_on_target_pct")) is not None
     ]
-    if not valid:
+    if len(valid) < 2:
         return None
-    weakest = min(
-        valid,
-        key=lambda kv: (lambda v: v if v is not None else 100.0)(
-            _safe_float(kv[1].get("time_on_target_pct"), None)
-        ),
-    )
-    strongest = max(
-        valid,
-        key=lambda kv: (lambda v: v if v is not None else 0.0)(
-            _safe_float(kv[1].get("time_on_target_pct"), None)
-        ),
-    )
+    valid.sort(key=lambda item: float(item[1]["time_on_target_pct"]))
+    weakest, strongest = valid[0], valid[-1]
+    if float(weakest[1]["time_on_target_pct"]) == float(strongest[1]["time_on_target_pct"]):
+        return None
 
     def _one(item: Tuple[str, Dict[str, Any]]) -> Dict[str, Any]:
         name, stat = item

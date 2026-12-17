@@ -125,6 +125,17 @@ impl TrackingPolarMetric {
     }
 }
 
+fn sector_gain_labels(s: &TrackingDirectionalSectorStats) -> [String; 3] {
+    if !has_sector_gain(s) {
+        return std::array::from_fn(|_| "—".into());
+    }
+    [
+        format!("{:.2}x", s.velocity_gain_mean),
+        format!("{:.1}%", s.lag_pct),
+        format!("{:.1}%", s.lead_pct),
+    ]
+}
+
 fn tracking_direction_label(dir: &str, lang: UiLang) -> &'static str {
     match dir {
         "E" => tr(lang, "目标右移", "Target Right"),
@@ -714,22 +725,17 @@ impl Polar8WayTab {
                         tr(lang, "在靶率", "On-Target"),
                         st.time_on_target_pct
                     ));
-                    ui.label(format!(
-                        "{}: {:.2}x",
-                        tr(lang, "速度增益", "Vel Gain"),
-                        st.velocity_gain_mean
-                    ));
+                    let [gain, lag, lead] = sector_gain_labels(st);
+                    ui.label(format!("{}: {gain}", tr(lang, "速度增益", "Vel Gain")));
                     ui.label(format!(
                         "{}: {:.2}°",
                         tr(lang, "稳态 RMSE", "Steady RMSE"),
                         st.rmse_deg
                     ));
                     ui.label(format!(
-                        "{}: {:.1}%  |  {}: {:.1}%",
+                        "{}: {lag}  |  {}: {lead}",
                         tr(lang, "滞后率", "Lag"),
-                        st.lag_pct,
-                        tr(lang, "超前率", "Lead"),
-                        st.lead_pct
+                        tr(lang, "超前率", "Lead")
                     ));
                     ui.label(format!(
                         "{}: {:.1} °/s",
@@ -780,7 +786,7 @@ impl Polar8WayTab {
                             render_kpi_card(
                                 &mut cols[1],
                                 tr(lang, "速度增益均值", "Mean Vel Gain"),
-                                &format!("{:.3}x", tr_data.velocity_gain_mean),
+                                &tracking_gain_text(tr_data),
                                 tr(lang, "1.0x 为完全同步", "1.0x = exact match"),
                                 palette::accent(),
                             );
@@ -794,7 +800,7 @@ impl Polar8WayTab {
                             render_kpi_card_help(
                                 &mut cols[3],
                                 tr(lang, "变向反应延迟", "Reversal Latency"),
-                                &format!("{:.1} ms", tr_data.reversal_reaction_latency_ms_avg),
+                                &tracking_reversal_text(tr_data),
                                 tr(lang, "目标折返响应耗时", "Direction-reversal lag"),
                                 palette::AMBER,
                                 crate::gui::glossary::texts::DIRECTION_LAG,
@@ -1360,7 +1366,8 @@ fn draw_tracking_anisotropy_table(
                         .color(tot_color),
                 );
 
-                let gain_color = if st.velocity_gain_mean == 0.0 {
+                let [gain, lag, lead] = sector_gain_labels(st);
+                let gain_color = if !has_sector_gain(st) {
                     palette::TEXT_MUTED
                 } else if (st.velocity_gain_mean - 1.0).abs() <= 0.10 {
                     palette::GREEN
@@ -1371,11 +1378,7 @@ fn draw_tracking_anisotropy_table(
                 } else {
                     palette::accent()
                 };
-                ui.label(
-                    RichText::new(format!("{:.2}x", st.velocity_gain_mean))
-                        .bold()
-                        .color(gain_color),
-                );
+                ui.label(RichText::new(gain).bold().color(gain_color));
 
                 ui.label(
                     RichText::new(format!("{:.2}°", st.rmse_deg)).color(if is_worst_rmse {
@@ -1384,14 +1387,14 @@ fn draw_tracking_anisotropy_table(
                         palette::TEXT_PRIMARY
                     }),
                 );
-                ui.label(RichText::new(format!("{:.1}%", st.lag_pct)).color(
+                ui.label(RichText::new(lag).color(
                     if st.lag_pct >= 45.0 {
                         palette::AMBER
                     } else {
                         palette::TEXT_SECONDARY
                     },
                 ));
-                ui.label(RichText::new(format!("{:.1}%", st.lead_pct)).color(
+                ui.label(RichText::new(lead).color(
                     if st.lead_pct >= 45.0 {
                         palette::RED
                     } else {
@@ -1465,7 +1468,7 @@ fn draw_tracking_anisotropy_diagnosis(
     let gain_valid: Vec<_> = valid
         .iter()
         .copied()
-        .filter(|(_, _, s)| s.velocity_gain_mean > 0.0)
+        .filter(|(_, _, s)| has_sector_gain(s))
         .collect();
     if let (Some(slowest), Some(fastest)) = (
         gain_valid
@@ -1479,11 +1482,11 @@ fn draw_tracking_anisotropy_diagnosis(
         if slowest.2.velocity_gain_mean < 0.90 {
             notes.push(match lang {
                 UiLang::Zh => format!(
-                    "{} 偏滞后 (增益 {:.2}x，滞后帧 {:.1}%)",
+                    "{} 同向速度偏低 (增益 {:.2}x，低于 0.85x 的帧 {:.1}%)",
                     slowest.0, slowest.2.velocity_gain_mean, slowest.2.lag_pct
                 ),
                 UiLang::En => format!(
-                    "{} lags ({:.2}x gain, {:.1}% lag)",
+                    "{} is slower ({:.2}x gain, {:.1}% below 0.85x)",
                     slowest.0, slowest.2.velocity_gain_mean, slowest.2.lag_pct
                 ),
             });
@@ -1491,11 +1494,11 @@ fn draw_tracking_anisotropy_diagnosis(
         if fastest.2.velocity_gain_mean > 1.10 {
             notes.push(match lang {
                 UiLang::Zh => format!(
-                    "{} 偏超前 (增益 {:.2}x，超前帧 {:.1}%)",
+                    "{} 同向速度偏高 (增益 {:.2}x，高于 1.15x 的帧 {:.1}%)",
                     fastest.0, fastest.2.velocity_gain_mean, fastest.2.lead_pct
                 ),
                 UiLang::En => format!(
-                    "{} leads ({:.2}x gain, {:.1}% lead)",
+                    "{} is faster ({:.2}x gain, {:.1}% above 1.15x)",
                     fastest.0, fastest.2.velocity_gain_mean, fastest.2.lead_pct
                 ),
             });
@@ -1546,6 +1549,17 @@ fn draw_tracking_anisotropy_diagnosis(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sector_labels_distinguish_zero_from_missing_gain() {
+        let mut s = TrackingDirectionalSectorStats {
+            sample_frames: 400,
+            ..Default::default()
+        };
+        assert_eq!(sector_gain_labels(&s), ["—", "—", "—"]);
+        s.lag_pct = 100.0;
+        assert_eq!(sector_gain_labels(&s), ["0.00x", "100.0%", "0.0%"]);
+    }
 
     fn sample_click_report() -> AiCoachSessionReport {
         let mut rep = AiCoachSessionReport::default();

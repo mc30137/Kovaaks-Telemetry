@@ -1,7 +1,7 @@
 use crate::analytics::heatmap::{
     build_uv_density_grid, DEFAULT_DENSITY_GRID_EXTENT_R, DEFAULT_DENSITY_GRID_SIZE,
 };
-use crate::math::kinematics::KinematicsSeries;
+use crate::math::kinematics::{continuous_interval_ms, KinematicsSeries};
 use crate::math::projection_3d::{
     active_bots, project_aim_onto_bot, sightline_angle_deg, target_pitch_yaw_deg, to_f64_3,
     vec3_dot, vec3_norm, vec3_scale, vec3_sub, wrap_angle_deg, ViewAlignedPlane,
@@ -13,6 +13,10 @@ use crate::types::{
 
 #[derive(Debug, Clone, Copy)]
 struct TrackedSample {
+    frame_idx: usize,
+    target_pos: [f32; 3],
+    break_before: bool,
+    dt_ms: f64,
     t_ms: f64,
     actor_id: u64,
     u_norm: f32,
@@ -24,6 +28,17 @@ struct TrackedSample {
     ang_err_deg: f64,
     on_target: bool,
     local: bool,
+}
+
+/// 目标达到测量门槛时，准星静止、正交或者反向移动都构成已观测的零同向增益。
+/// “增益不足”描述速度而非相位延迟；低速和非有限样本保持缺测。
+fn qualified_velocity_gain(s: &TrackedSample, min_speed: f64) -> Option<f64> {
+    let speed_sq = s.target_vx_deg_s.powi(2) + s.target_vy_deg_s.powi(2);
+    if !speed_sq.is_finite() || speed_sq < min_speed * min_speed {
+        return None;
+    }
+    let dot = s.player_vx_deg_s * s.target_vx_deg_s + s.player_vy_deg_s * s.target_vy_deg_s;
+    dot.is_finite().then(|| (dot / speed_sq).clamp(0.0, 3.0))
 }
 
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
@@ -116,6 +131,7 @@ fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> Trac
         let start = i;
         i += 1;
         while i < samples.len()
+            && !samples[i].break_before
             && samples[i].actor_id == samples[start].actor_id
             && samples[i].t_ms - samples[i - 1].t_ms <= 5.0 * nominal_ms
         {
@@ -177,8 +193,7 @@ fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> Trac
 /// 中心差分（500 Hz 时最多 16 ms），降低连续读取同一画面造成的跳变；不跨采集缺口。
 fn camera_velocity(frames: &[WorldFrameSnapshot], i: usize, nominal_ms: f64) -> [f64; 3] {
     let continuous = |a: usize, b: usize| {
-        let dt = frames[b].timestamp_ms - frames[a].timestamp_ms;
-        !frames[b].capture_gap && dt > 0.0 && dt <= 5.0 * nominal_ms
+        continuous_interval_ms(&frames[a], &frames[b], nominal_ms).is_some()
     };
     let mut left = i;
     let mut right = i;
@@ -196,6 +211,61 @@ fn camera_velocity(frames: &[WorldFrameSnapshot], i: usize, nominal_ms: f64) -> 
     vec3_scale(displacement, 1000.0 / dt_ms)
 }
 
+fn angular_velocity((p0, y0): (f64, f64), (p1, y1): (f64, f64), dt: f64) -> (f64, f64) {
+    let cp = ((p0 + p1) * 0.5).to_radians().cos();
+    (wrap_angle_deg(y1 - y0) * cp / dt, (p1 - p0) / dt)
+}
+
+/// 同一渲染画面可能被读到多次。若逐帧对阶梯求导再只取正向样本，
+/// 平台被丢弃、跳变被放大。仅当相机与目标均重复时，按同一画面更新间隔
+/// 计算准星与目标两者的角速度，不改变单独静止瞄准或正常连续采样的定义。
+fn resolve_held_velocities(frames: &[WorldFrameSnapshot], samples: &mut [TrackedSample]) {
+    let mut start = 0;
+    while start < samples.len() {
+        let first = &samples[start];
+        let a = &frames[first.frame_idx];
+        let mut end = start + 1;
+        while end < samples.len() {
+            let next = &samples[end];
+            let b = &frames[next.frame_idx];
+            if next.break_before || next.actor_id != first.actor_id
+                || b.cam_rot != a.cam_rot || b.cam_pos != a.cam_pos
+                || next.target_pos != first.target_pos
+            {
+                break;
+            }
+            end += 1;
+        }
+        // 超过 50 ms 的不变画面按停顿处理，不能把停顿后的起步均摊到整段。
+        if end - start > 1 && samples[end - 1].t_ms - first.t_ms < 50. {
+            let mut aim = (0., 0.);
+            // 保留最后一次读到的世界速度，而非平台首帧上被压缩的差分尖峰。
+            let last = &samples[end - 1];
+            let mut target = (last.target_vx_deg_s, last.target_vy_deg_s);
+            if let Some(next) = samples.get(end).filter(|s| {
+                !s.break_before && s.actor_id == first.actor_id && s.t_ms - first.t_ms <= 50.
+            }) {
+                let b = &frames[next.frame_idx];
+                let dt = (next.t_ms - first.t_ms) * 1e-3;
+                let rotation = |f: &WorldFrameSnapshot| (f64::from(f.cam_rot[0]), f64::from(f.cam_rot[1]));
+                if a.cam_pos != b.cam_pos || first.target_pos != next.target_pos {
+                    aim = angular_velocity(rotation(a), rotation(b), dt);
+                    target = angular_velocity(
+                        target_pitch_yaw_deg(a.cam_pos, first.target_pos),
+                        target_pitch_yaw_deg(b.cam_pos, next.target_pos),
+                        dt,
+                    );
+                }
+            }
+            for s in &mut samples[start..end] {
+                (s.target_vx_deg_s, s.target_vy_deg_s) = target;
+                (s.player_vx_deg_s, s.player_vy_deg_s) = aim;
+            }
+        }
+        start = end;
+    }
+}
+
 /// 跟靶分析（同时产出 2D 靶面停留密度网格）：速度增益、变向反应延迟、稳态 RMSE、在靶率与八方向各向异性
 pub fn analyze_tracking_with_heatmap(
     frames: &[WorldFrameSnapshot],
@@ -206,7 +276,6 @@ pub fn analyze_tracking_with_heatmap(
     }
 
     let mut samples: Vec<TrackedSample> = Vec::with_capacity(frames.len());
-    let mut moving_duration_ms = 0.0;
     let mut observed_ms = 0.0;
     let mut core_ms = 0.0;
     let mut on_target_ms = 0.0;
@@ -247,16 +316,17 @@ pub fn analyze_tracking_with_heatmap(
                 (v_right / plane.distance).to_degrees(),
                 (v_up / plane.distance).to_degrees(),
             )
-        } else if i > 0 {
+        } else if i > 0 && continuous_interval_ms(&frames[i - 1], &frames[i], nominal_ms).is_some() {
             if let Some(prev_bot) = active_bots(&frames[i - 1])
                 .iter()
                 .find(|b| b.actor_id == bot.actor_id)
             {
                 let dt = ((frames[i].timestamp_ms - frames[i - 1].timestamp_ms) * 1e-3).max(1e-6);
-                let (p0, y0) = target_pitch_yaw_deg(frames[i - 1].cam_pos, prev_bot.pos);
-                let (p1, y1) = target_pitch_yaw_deg(frames[i].cam_pos, bot.pos);
-                let cp = ((p0 + p1) * 0.5).to_radians().cos();
-                (wrap_angle_deg(y1 - y0) * cp / dt, (p1 - p0) / dt)
+                angular_velocity(
+                    target_pitch_yaw_deg(frames[i - 1].cam_pos, prev_bot.pos),
+                    target_pitch_yaw_deg(frames[i].cam_pos, bot.pos),
+                    dt,
+                )
             } else {
                 (0.0, 0.0)
             }
@@ -264,17 +334,12 @@ pub fn analyze_tracking_with_heatmap(
             (0.0, 0.0)
         };
 
-        let target_speed_deg_s = (target_vx * target_vx + target_vy * target_vy).sqrt();
         // 按每帧自身观测时间步长累计整局可观测时长；采样断档期间不计入瞄准证据
         let dt = frames
             .get(i + 1)
-            .map(|f| f.timestamp_ms - frames[i].timestamp_ms)
-            .filter(|dt| *dt > 0.0 && *dt <= 5.0 * nominal_ms)
+            .and_then(|f| continuous_interval_ms(&frames[i], f, nominal_ms))
             .unwrap_or(nominal_ms);
         observed_ms += dt;
-        if target_speed_deg_s >= 3.0 {
-            moving_duration_ms += dt;
-        }
         let Some(proj) = project_aim_onto_bot(frames[i].cam_pos, frames[i].cam_rot, bot) else {
             continue;
         };
@@ -285,11 +350,15 @@ pub fn analyze_tracking_with_heatmap(
             }
         }
 
-        let ang_err_deg = ((proj.delta_yaw_deg as f64).powi(2)
-            + (proj.delta_pitch_deg as f64).powi(2))
-        .sqrt();
-
+        let break_before = samples.last().is_none_or(|prev| {
+            prev.frame_idx + 1 != i
+                || continuous_interval_ms(&frames[prev.frame_idx], &frames[i], nominal_ms).is_none()
+        });
         samples.push(TrackedSample {
+            frame_idx: i,
+            target_pos: bot.pos,
+            break_before,
+            dt_ms: dt,
             t_ms: frames[i].timestamp_ms,
             actor_id: bot.actor_id,
             u_norm: proj.u_norm,
@@ -298,13 +367,18 @@ pub fn analyze_tracking_with_heatmap(
             target_vy_deg_s: target_vy,
             player_vx_deg_s: kin.yaw_eff_vel_deg_s[i],
             player_vy_deg_s: kin.pitch_vel_deg_s[i],
-            ang_err_deg,
+            ang_err_deg: best_ang,
             local: best_ang <= 25.0,
             on_target: proj.r_norm <= 1.0 && best_ang < 90.0,
         });
     }
 
     // 判定场景是否适用跟靶分析：存在至少 300ms 以上的移动目标跟踪帧
+    resolve_held_velocities(frames, &mut samples);
+    let moving_duration_ms: f64 = samples.iter()
+        .filter(|s| s.target_vx_deg_s.hypot(s.target_vy_deg_s) >= 3.)
+        .map(|s| s.dt_ms)
+        .sum();
     let applicable = moving_duration_ms >= 300.0;
     if !applicable {
         return (
@@ -318,30 +392,21 @@ pub fn analyze_tracking_with_heatmap(
 
     // 1. 变向反应延迟
     let advanced = analyze_tracking_segments(&samples, nominal_ms);
-    let max_on_target_streak_ms = compute_max_on_target_streak_ms(&samples, nominal_ms);
+    let max_on_target_streak_ms = compute_max_on_target_streak_ms(&samples);
     // 25° 门限仅限制局部动力学样本；先处理脱靶帧，避免拼接两段在靶时间。
     samples.retain(|s| s.local);
 
-    // 2. 速度增益：在目标角速度足够大且同向跟靶的稳态帧上计算投影增益 (v_p · v_t) / ||v_t||^2
+    // 2. 目标角速度足够时计算同向投影增益；不丢弃其中的真实零值。
     let max_t_speed = samples
         .iter()
         .map(|s| (s.target_vx_deg_s * s.target_vx_deg_s + s.target_vy_deg_s * s.target_vy_deg_s).sqrt())
         .fold(0.0_f64, f64::max);
     let vel_thresh = (0.25 * max_t_speed).max(5.0);
 
-    let mut gains: Vec<f64> = Vec::new();
-    for s in &samples {
-        let vt_sq = s.target_vx_deg_s * s.target_vx_deg_s + s.target_vy_deg_s * s.target_vy_deg_s;
-        let vt_mag = vt_sq.sqrt();
-        if vt_mag < vel_thresh {
-            continue;
-        }
-        let dot = s.player_vx_deg_s * s.target_vx_deg_s + s.player_vy_deg_s * s.target_vy_deg_s;
-        if dot > 0.0 {
-            let g = (dot / vt_sq).clamp(0.0, 3.0);
-            gains.push(g);
-        }
-    }
+    let mut gains: Vec<_> = samples
+        .iter()
+        .filter_map(|s| qualified_velocity_gain(s, vel_thresh))
+        .collect();
 
     let (velocity_gain_mean, velocity_gain_p25_p75) = if !gains.is_empty() {
         let mean = gains.iter().sum::<f64>() / gains.len() as f64;
@@ -393,39 +458,22 @@ pub fn analyze_tracking_with_heatmap(
     )
 }
 
-/// 计算单次连续在靶（不脱靶）的最长持续时间（ms）。
-///
-/// 要求相邻在靶帧属于同一目标 `actor_id` 且时间间隔 `<= 100 ms`，
-/// 遇到脱靶帧、目标切换或采样断档时重新计数；每次连续段补齐一帧采样步长 `frame_dt_ms`。
-fn compute_max_on_target_streak_ms(samples: &[TrackedSample], frame_dt_ms: f64) -> f32 {
-    let dt_pad = frame_dt_ms.max(0.0);
-    let mut streak_start_ms: Option<f64> = None;
-    let mut streak_last_ms = 0.0_f64;
-    let mut streak_actor: Option<u64> = None;
-    let mut max_streak_ms = 0.0_f64;
-
+/// 累计同一目标的可观测时长，遇到缺靶、采样断档或显式脱靶即断开。
+fn compute_max_on_target_streak_ms(samples: &[TrackedSample]) -> f32 {
+    let mut streak = 0.;
+    let mut best = 0.0_f64;
+    let mut actor_id = None;
     for s in samples {
-        if s.on_target {
-            let cont = streak_start_ms.is_some()
-                && streak_actor == Some(s.actor_id)
-                && s.t_ms >= streak_last_ms
-                && (s.t_ms - streak_last_ms) <= 100.0;
-            if !cont {
-                streak_start_ms = Some(s.t_ms);
-                streak_actor = Some(s.actor_id);
-            }
-            streak_last_ms = s.t_ms;
-            let dur = (streak_last_ms - streak_start_ms.unwrap_or(s.t_ms)) + dt_pad;
-            if dur > max_streak_ms {
-                max_streak_ms = dur;
-            }
-        } else {
-            streak_start_ms = None;
-            streak_actor = None;
+        if s.break_before || actor_id != Some(s.actor_id) || !s.on_target {
+            streak = 0.;
         }
+        if s.on_target {
+            streak += s.dt_ms;
+            best = best.max(streak);
+        }
+        actor_id = Some(s.actor_id);
     }
-
-    max_streak_ms as f32
+    best as f32
 }
 
 /// 兼容既有签名：只返回 `TrackingAnalysis`（内部复用 [`analyze_tracking_with_heatmap`]）
@@ -507,18 +555,13 @@ fn compute_tracking_directional_8way(
         slot.err_sq_sum += s.ang_err_deg * s.ang_err_deg;
         slot.target_speed_sum += vt_mag;
 
-        if vt_mag >= vel_thresh {
-            let dot =
-                s.player_vx_deg_s * s.target_vx_deg_s + s.player_vy_deg_s * s.target_vy_deg_s;
-            if dot > 0.0 {
-                let g = (dot / vt_sq).clamp(0.0, 3.0);
-                slot.gain_count = slot.gain_count.saturating_add(1);
-                slot.gain_sum += g;
-                if g < 0.85 {
-                    slot.lag_count = slot.lag_count.saturating_add(1);
-                } else if g > 1.15 {
-                    slot.lead_count = slot.lead_count.saturating_add(1);
-                }
+        if let Some(g) = qualified_velocity_gain(s, vel_thresh) {
+            slot.gain_count = slot.gain_count.saturating_add(1);
+            slot.gain_sum += g;
+            if g < 0.85 {
+                slot.lag_count = slot.lag_count.saturating_add(1);
+            } else if g > 1.15 {
+                slot.lead_count = slot.lead_count.saturating_add(1);
             }
         }
     }
@@ -566,6 +609,108 @@ mod tests {
     }
 
     #[test]
+    fn observation_gaps_split_streaks_and_do_not_generate_velocity_spikes() {
+        for remove in [true, false] {
+            let mut frames = moving_frames(0.);
+            if remove {
+                frames.drain(190..210);
+            } else {
+                for f in &mut frames[190..210] {
+                    f.active_bots_count = 0;
+                }
+            }
+            let kin = crate::math::kinematics::compute_kinematics(&frames);
+            let result = analyze_tracking(&frames, &kin);
+            assert_eq!(result.observed_ms, 760.);
+            assert_eq!(result.max_on_target_streak_ms, 380.);
+            assert!(kin.angular_speed_deg_s.iter().all(|&s| s < 15.));
+        }
+    }
+
+    #[test]
+    fn flagged_and_single_frame_gaps_also_split_streaks() {
+        for flagged in [false, true] {
+            let mut frames = moving_frames(0.);
+            if flagged {
+                frames[200].capture_gap = true;
+            } else {
+                frames[200].active_bots_count = 0;
+            }
+            let kin = crate::math::kinematics::compute_kinematics(&frames);
+            let result = analyze_tracking(&frames, &kin);
+            assert_eq!(result.max_on_target_streak_ms, 400.);
+        }
+    }
+
+    #[test]
+    fn tracking_error_uses_sightline_angle_at_elevation() {
+        let mut frames = moving_frames(0.);
+        for f in &mut frames {
+            f.bots[0].pos[2] = f.bots[0].pos[0].hypot(f.bots[0].pos[1]) * 3_f32.sqrt();
+            f.cam_rot[0] = 60.;
+            f.cam_rot[1] += 2.;
+        }
+        let kin = crate::math::kinematics::compute_kinematics(&frames);
+        let result = analyze_tracking(&frames, &kin);
+        assert!((result.steady_state_rmse_deg - 1.).abs() < 0.01);
+        assert!((result.directional_8way.unwrap().e.rmse_deg - 1.).abs() < 0.01);
+    }
+
+    #[test]
+    fn repeated_reads_of_a_render_frame_do_not_inflate_gain() {
+        for (speed, use_world) in [(0., true), (100., true), (-100., false)] {
+            for hold in [1, 4, 8, 10] {
+                let mut frames = moving_frames(speed);
+                for i in 0..frames.len() {
+                    let original = frames[i / hold * hold];
+                    frames[i].bots = original.bots;
+                    frames[i].cam_pos = original.cam_pos;
+                    frames[i].cam_rot = original.cam_rot;
+                    if !use_world {
+                        frames[i].bots[0].vel = [0.; 3];
+                    }
+                }
+                let kin = crate::math::kinematics::compute_kinematics(&frames);
+                let result = analyze_tracking(&frames, &kin);
+                assert!((result.velocity_gain_mean - 1.).abs() < 0.05, "hold={hold}, speed={speed}");
+            }
+        }
+    }
+
+    #[test]
+    fn measured_zero_and_half_run_without_pursuit_are_not_discarded() {
+        for (stops_at, expected) in [(0, 0.), (200, 0.5), (400, 1.)] {
+            let mut frames = moving_frames(0.);
+            if stops_at < frames.len() {
+                let yaw = frames[stops_at].cam_rot[1];
+                for f in &mut frames[stops_at..] {
+                    f.cam_rot[1] = yaw;
+                }
+            }
+            let kin = crate::math::kinematics::compute_kinematics(&frames);
+            let result = analyze_tracking(&frames, &kin);
+            assert!(result.applicable);
+            assert!((result.velocity_gain_mean - expected).abs() < 0.02);
+            let quartiles = result.velocity_gain_p25_p75.unwrap();
+            let east = result.directional_8way.unwrap().e;
+            assert!((east.lag_pct - 100. * (1. - expected)).abs() < 2.);
+            if stops_at == 0 {
+                assert_eq!(quartiles, [0., 0.]);
+            }
+        }
+    }
+
+    #[test]
+    fn slow_tracking_has_coverage_but_no_gain_estimate() {
+        let frames = moving_frames(145.);
+        let kin = crate::math::kinematics::compute_kinematics(&frames);
+        let result = analyze_tracking(&frames, &kin);
+        assert!(result.applicable);
+        assert_eq!(result.time_on_target_pct, 100.);
+        assert_eq!(result.velocity_gain_p25_p75, None);
+    }
+
+    #[test]
     fn centered_tracking_gain_is_invariant_to_camera_translation() {
         for speed in [0.0, 100.0, -100.0] {
             let frames = moving_frames(speed);
@@ -598,6 +743,10 @@ mod tests {
 
     fn mk_sample(t_ms: f64, actor_id: u64, on_target: bool) -> TrackedSample {
         TrackedSample {
+            frame_idx: 0,
+            target_pos: [0.; 3],
+            break_before: false,
+            dt_ms: 2.,
             t_ms,
             actor_id,
             u_norm: 0.0,
@@ -633,7 +782,7 @@ mod tests {
     fn test_compute_max_on_target_streak_ms() {
         // 全部脱靶应返回 0.0
         let none_hit = vec![mk_sample(0.0, 1, false), mk_sample(2.0, 1, false)];
-        assert_eq!(compute_max_on_target_streak_ms(&none_hit, 2.0), 0.0);
+        assert_eq!(compute_max_on_target_streak_ms(&none_hit), 0.0);
 
         // 两段连续在靶（中间脱靶断开），取较长段：1000..=1498 + 2 = 500ms
         let mut split = Vec::new();
@@ -644,11 +793,11 @@ mod tests {
         for i in 0..250 {
             split.push(mk_sample(1000.0 + i as f64 * 2.0, 1, true));
         }
-        let s1 = compute_max_on_target_streak_ms(&split, 2.0);
+        let s1 = compute_max_on_target_streak_ms(&split);
         assert!((s1 - 500.0).abs() < 1e-3, "期望 500ms，实际 {}", s1);
 
         // 目标切换（actor_id 变化）与超过 100ms 断档均应打断连续段
-        let broken = vec![
+        let mut broken = vec![
             mk_sample(0.0, 1, true),
             mk_sample(20.0, 1, true),
             mk_sample(40.0, 2, true),  // 切换目标
@@ -656,7 +805,11 @@ mod tests {
             mk_sample(200.0, 2, true), // >100ms 断档
             mk_sample(220.0, 2, true),
         ];
-        let s2 = compute_max_on_target_streak_ms(&broken, 2.0);
+        broken[4].break_before = true;
+        for i in [0, 2, 4] {
+            broken[i].dt_ms = 20.;
+        }
+        let s2 = compute_max_on_target_streak_ms(&broken);
         assert!((s2 - 22.0).abs() < 1e-3, "期望 22ms，实际 {}", s2);
     }
 }
@@ -670,6 +823,10 @@ mod reversal_tests {
             .map(|i| {
                 let dir = |a, b| if i >= a && i < b { -6.0 } else { 6.0 };
                 TrackedSample {
+                    frame_idx: i,
+                    target_pos: [0.; 3],
+                    break_before: false,
+                    dt_ms: 2.,
                     t_ms: i as f64 * 2.0,
                     actor_id: 1,
                     u_norm: 0.0,

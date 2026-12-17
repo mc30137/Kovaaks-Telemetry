@@ -1,6 +1,6 @@
 use crate::analytics::flick_analyzer::AnalyzedShotFlick;
 use crate::math::projection_3d::{
-    active_bots, project_aim_onto_bot, sightline_angle_deg, to_f64_3, vec3_norm, vec3_sub,
+    active_bots, project_aim_onto_bot, respawn_jump, sightline_angle_deg,
     DetectedShot,
 };
 use crate::types::{BotSnapshot, TargetSwitching, WorldFrameSnapshot};
@@ -125,9 +125,7 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
                 Some(curr_bot) => {
                     let hp_dropped_to_zero = prev_bot.health > 0.0 && curr_bot.health <= 0.0;
                     // 仅在相邻帧连续且无采集断档时才允许通过 >50cm 位移判定同 Actor 瞬移重生
-                    let respawn_jump = !has_capture_gap
-                        && vec3_norm(vec3_sub(to_f64_3(curr_bot.pos), to_f64_3(prev_bot.pos)))
-                            > 50.0;
+                    let respawn_jump = !has_capture_gap && respawn_jump(prev_bot, curr_bot);
                     if hp_dropped_to_zero {
                         (true, true)
                     } else if respawn_jump {
@@ -199,13 +197,30 @@ pub fn analyze_target_switching(
     flicks: &[AnalyzedShotFlick],
     kills: &[KillEvent],
 ) -> TargetSwitching {
-    // 1. 平均路径效率
-    let avg_path_efficiency_ratio = if !flicks.is_empty() {
-        let sum: f64 = flicks.iter().map(|f| f.sub.path_eff as f64).sum();
-        (sum / flicks.len() as f64) as f32
-    } else {
-        0.0
-    };
+    // 1. 只统计实际转火路径。首发、同一靶的补枪、零长度路径不参与平均。
+    // 同一 actor_id 可能在上一发击杀后被新靶复用。击杀按帧号升序生成。
+    let mut path_count = 0_u32;
+    let mut path_sum = 0.0;
+    for pair in flicks.windows(2) {
+        let (prev, curr) = (&pair[0], &pair[1]);
+        if !curr.sub.has_path {
+            continue;
+        }
+        let id = curr.shot.projection.actor_id;
+        if prev.shot.projection.actor_id == id {
+            let first = kills.partition_point(|k| k.frame_idx < prev.shot.frame_idx);
+            let reused = kills[first..]
+                .iter()
+                .take_while(|k| k.frame_idx < curr.shot.frame_idx)
+                .any(|k| k.actor_id == id);
+            if !reused {
+                continue;
+            }
+        }
+        path_sum += f64::from(curr.sub.path_eff);
+        path_count += 1;
+    }
+    let avg_path_efficiency_ratio = (path_sum / f64::from(path_count.max(1))) as f32;
 
     // 2. 过杀停火延迟 (Overkill Stop Delay)：
     //    在击杀发生后，若玩家仍按住 LMB 且瞄准点仍停留在已死亡目标位置上，
@@ -330,6 +345,48 @@ mod tests {
             };
         }
         f
+    }
+
+    #[test]
+    fn only_switch_paths_contribute_to_switch_efficiency() {
+        let frames: Vec<_> = (0..=300)
+            .map(|i| {
+                let mut f = bot_frame(i as f64 * 2., 0., 2, false);
+                f.cam_pos[2] = 100.;
+                f.bots[1] = BotSnapshot { actor_id: 43, pos: [1000., 180., 100.], ..f.bots[0] };
+                let t = ((i as f32 - 210.) / 80.).clamp(0., 1.);
+                f.cam_rot[1] = 10. * t;
+                f.cam_rot[0] = 5. * (t * std::f32::consts::PI).sin();
+                f.shots_fired_total = i / 100;
+                f.shots_hit_total = f.shots_fired_total;
+                f
+            })
+            .collect();
+        let report = crate::analyze_session(&frames, None);
+        let switching = report.shot_events[2].path_eff;
+        assert!((0.6..0.8).contains(&switching));
+        assert_eq!(report.target_switching.avg_path_efficiency_ratio, switching);
+        let same = crate::analyze_session(&frames[..=200], None);
+        assert_eq!(same.target_switching.avg_path_efficiency_ratio, 0.);
+    }
+
+    #[test]
+    fn switching_to_a_reused_actor_after_a_kill_counts_but_followup_shots_do_not() {
+        let mut frames: Vec<_> = (0..=200)
+            .map(|i| {
+                let mut f = bot_frame(i as f64 * 2., if i < 100 { 0. } else { 180. }, 1, false);
+                f.cam_pos[2] = 100.;
+                f.cam_rot[1] = ((i as f32 - 110.) / 8.).clamp(0., 10.);
+                f.shots_fired_total = i / 100;
+                f.shots_hit_total = f.shots_fired_total;
+                f
+            })
+            .collect();
+        assert!(crate::analyze_session(&frames, None).target_switching.avg_path_efficiency_ratio > 0.95);
+        for f in &mut frames {
+            f.bots[0].pos[1] = 0.;
+        }
+        assert_eq!(crate::analyze_session(&frames, None).target_switching.avg_path_efficiency_ratio, 0.);
     }
 
     #[test]

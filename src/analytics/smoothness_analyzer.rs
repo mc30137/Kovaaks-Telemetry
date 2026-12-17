@@ -1,5 +1,7 @@
 use crate::analytics::flick_analyzer::AnalyzedShotFlick;
-use crate::math::kinematics::{compute_ldlj, compute_tremor_power_ratio, KinematicsSeries};
+use crate::math::kinematics::{
+    compute_ldlj, continuous_interval_ms, tremor_ratio_for_axes, KinematicsSeries,
+};
 use crate::math::projection_3d::{active_bots, angle_deg_to_sector_8way, project_aim_onto_bot};
 use crate::types::{ClickDisturbance, SmoothnessAndMechanics, WorldFrameSnapshot};
 
@@ -79,12 +81,27 @@ pub fn analyze_smoothness(
         .max(avg_angular_velocity_deg_s as f64) as f32;
 
     // 3. 8~25 Hz 震颤功率比 R_tremor（基于平滑角速度序列）
-    let high_freq_tremor_8_25hz_power_ratio =
-        compute_tremor_power_ratio(&kin.angular_speed_deg_s, kin.sampling_rate_hz);
+    // f32 角度量化误差经差分约放大 1/dt 倍。若整轴去趋势后仅剩这个量级的
+    // 数值噪声，近零分母会把匀速运动误报成接近 100% 高频震颤。
+    let resolution_sq = |axis: usize| {
+        let scale = f64::from(f32::EPSILON) * kin.sampling_rate_hz;
+        frames
+            .iter()
+            .map(|f| (f64::from(f.cam_rot[axis]) * scale).powi(2))
+            .sum()
+    };
+    let high_freq_tremor_8_25hz_power_ratio = tremor_ratio_for_axes(
+        &[
+            (&kin.yaw_eff_vel_deg_s, resolution_sq(1)),
+            (&kin.pitch_vel_deg_s, resolution_sq(0)),
+        ],
+        kin.sampling_rate_hz,
+    );
 
     // 4. 点击前 12ms 扰动（Click Disturbance）
     let mut per_shot_drifts: Vec<f32> = Vec::with_capacity(flicks.len());
     let mut drift_sum = 0.0_f64;
+    let mut drift_count = 0_usize;
     let mut tension_misses = 0_u32;
     let mut pull_du_sum = 0.0_f64;
     let mut pull_dv_sum = 0.0_f64;
@@ -95,47 +112,50 @@ pub fn analyze_smoothness(
         let t_shot = frames[k].timestamp_ms;
         let target_id = f.shot.projection.actor_id;
 
-        // 寻找最接近 t_shot - 12ms 的前置帧
+        // 固定开火时的靶面和相机位置，只比较两次朝向，排除靶子移动和玩家平移。
+        // 若冻结朝向时也会脱靶，不能把这次脱靶归因于点击牵拉。
+        let projection = &f.shot.projection;
         let mut pre_idx = k;
-        for j in (0..k).rev() {
-            pre_idx = j;
-            if t_shot - frames[j].timestamp_ms >= 12.0 {
+        while pre_idx > 0 && t_shot - frames[pre_idx].timestamp_ms < 12.0 {
+            if continuous_interval_ms(&frames[pre_idx - 1], &frames[pre_idx], kin.dt_sec * 1000.)
+                .is_none()
+            {
                 break;
             }
+            pre_idx -= 1;
         }
-
-        let pre_bot = active_bots(&frames[pre_idx])
+        let pre = &frames[pre_idx];
+        let frozen = if t_shot - pre.timestamp_ms >= 12.0 {
+            project_aim_onto_bot(frames[k].cam_pos, pre.cam_rot, &projection.geometry())
+        } else {
+            None
+        };
+        let before = active_bots(pre)
             .iter()
             .find(|b| b.actor_id == target_id)
-            .copied()
-            .unwrap_or(crate::types::BotSnapshot {
-                actor_id: target_id,
-                pos: f.shot.projection.target_pos,
-                vel: f.shot.projection.target_vel,
-                radius: f.shot.projection.target_radius_cm,
-                half_height: f.shot.projection.target_half_height_cm,
-                collider_kind: 0,
-                health: 100.0,
-                max_health: 100.0,
-            });
-
-        let (drift_norm, was_on_target_pre, du, dv) = if pre_idx < k {
-            if let Some(pre_proj) =
-                project_aim_onto_bot(frames[pre_idx].cam_pos, frames[pre_idx].cam_rot, &pre_bot)
-            {
-                let du = f.shot.projection.u_norm as f64 - pre_proj.u_norm as f64;
-                let dv = f.shot.projection.v_norm as f64 - pre_proj.v_norm as f64;
-                let d = (du * du + dv * dv).sqrt();
-                (d, pre_proj.r_norm <= 1.0, du, dv)
-            } else {
-                (0.0, false, 0.0, 0.0)
-            }
-        } else {
-            (0.0, false, 0.0, 0.0)
+            .and_then(|b| project_aim_onto_bot(pre.cam_pos, pre.cam_rot, b));
+        let (Some(frozen), Some(before)) = (frozen, before) else {
+            per_shot_drifts.push(0.0);
+            continue;
         };
 
+        // 准星相对靶心的实际位移，沿纯转向位移投影，并以纯转向幅度为上限。
+        // 完美跟随时实际位移为零；靶子单独移动时纯转向位移为零。
+        let ax = f64::from(projection.u_norm - frozen.u_norm);
+        let ay = f64::from(projection.v_norm - frozen.v_norm);
+        let dx = f64::from(projection.u_norm - before.u_norm);
+        let dy = f64::from(projection.v_norm - before.v_norm);
+        let norm_sq = ax * ax + ay * ay;
+        let fraction = if norm_sq > 1e-12 {
+            ((dx * ax + dy * ay) / norm_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (du, dv) = (ax * fraction, ay * fraction);
+        let drift_norm = du.hypot(dv);
         per_shot_drifts.push(drift_norm as f32);
         drift_sum += drift_norm;
+        drift_count += 1;
 
         if drift_norm > 1e-4 {
             pull_du_sum += du;
@@ -143,14 +163,18 @@ pub fn analyze_smoothness(
             pull_count += 1;
         }
 
-        // 点击前 12ms 在靶内，但开火瞬间漂移出靶外导致脱靶
-        if was_on_target_pre && !f.shot.is_hit && f.shot.projection.r_norm > 1.0 {
+        if !f.shot.is_hit
+            && projection.r_norm > 1.0
+            && frozen.r_norm <= 1.0
+            && before.r_norm <= 1.0
+            && drift_norm > 1e-4
+        {
             tension_misses += 1;
         }
     }
 
-    let avg_pre_click_12ms_drift_norm = if !per_shot_drifts.is_empty() {
-        (drift_sum / per_shot_drifts.len() as f64) as f32
+    let avg_pre_click_12ms_drift_norm = if drift_count > 0 {
+        (drift_sum / drift_count as f64) as f32
     } else {
         0.0
     };
@@ -176,4 +200,122 @@ pub fn analyze_smoothness(
     };
 
     (result, per_shot_drifts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::kinematics::compute_kinematics;
+
+    #[test]
+    fn tremor_uses_signed_motion_and_weights_axes_by_power() {
+        // 水平 5 Hz 往返；叠加垂直 10 Hz，振幅减半时两轴速度功率相等。
+        for (height, expected) in [(0., 0.), (0.5, 0.5), (1., 0.8)] {
+            let frames: Vec<_> = (0..1000)
+                .map(|i| {
+                    let t = i as f32 * std::f32::consts::TAU / 100.;
+                    WorldFrameSnapshot {
+                        timestamp_ms: i as f64 * 2.,
+                        cam_rot: [height * (2. * t).sin(), t.sin(), 0.],
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let kin = compute_kinematics(&frames);
+            let ratio = analyze_smoothness(&frames, &kin, &[])
+                .0
+                .high_freq_tremor_8_25hz_power_ratio;
+            assert!((ratio - expected).abs() < 0.01, "ratio={ratio}");
+        }
+    }
+
+    #[test]
+    fn float32_roundoff_on_constant_velocity_is_not_tremor() {
+        for amplitude in [0., 0.001] {
+            let frames: Vec<_> = (0..2000)
+                .map(|i| {
+                    let t = i as f32 * 0.002;
+                    let yaw = 6. * t + amplitude * (std::f32::consts::TAU * 10. * t).sin();
+                    WorldFrameSnapshot {
+                        timestamp_ms: i as f64 * 2.,
+                        cam_rot: [0., yaw, 0.],
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let kin = compute_kinematics(&frames);
+            let ratio = analyze_smoothness(&frames, &kin, &[])
+                .0
+                .high_freq_tremor_8_25hz_power_ratio;
+            if amplitude == 0. {
+                assert_eq!(ratio, 0.);
+            } else {
+                assert!(ratio > 0.99, "ratio={ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn following_a_moving_target_perfectly_is_not_click_pull() {
+        for speed in [-40., -20., 20., 40.] {
+            let mut frames = vec![WorldFrameSnapshot::default(); 51];
+            for (i, f) in frames.iter_mut().enumerate() {
+                let yaw = i as f32 * 0.002 * speed;
+                f.timestamp_ms = i as f64 * 2.;
+                f.cam_rot[1] = yaw;
+                f.active_bots_count = 1;
+                f.bots[0] = crate::types::BotSnapshot {
+                    actor_id: 1,
+                    pos: [1000., 1000. * yaw.to_radians().tan(), 0.],
+                    radius: 10.,
+                    ..Default::default()
+                };
+            }
+            frames[50].shots_fired_total = 1;
+            frames[50].shots_hit_total = 1;
+            let report = crate::analyze_session(&frames, None);
+            assert!(report.shot_events[0].pre_click_drift_norm < 1e-4);
+            assert_eq!(
+                report
+                    .smoothness_and_mechanics
+                    .click_disturbance
+                    .dominant_pull_direction,
+                "NONE"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_click_pull_requires_camera_rotation_not_target_or_camera_translation() {
+        for (target_dy, camera_dy, yaw) in [(12., 0., 0.), (0., 12., 0.), (0., 0., 0.7)] {
+            let mut frames = vec![WorldFrameSnapshot::default(); 11];
+            for (i, f) in frames.iter_mut().enumerate() {
+                f.timestamp_ms = i as f64 * 2.;
+                f.active_bots_count = 1;
+                f.bots[0] = crate::types::BotSnapshot {
+                    actor_id: 1,
+                    pos: [1000., 0., 0.],
+                    radius: 10.,
+                    health: 100.,
+                    ..Default::default()
+                };
+            }
+            let shot = &mut frames[10];
+            shot.shots_fired_total = 1;
+            shot.bots[0].pos[1] = target_dy;
+            shot.cam_pos[1] = camera_dy;
+            shot.cam_rot[1] = yaw;
+            let report = crate::analyze_session(&frames, None);
+            let drift = report.smoothness_and_mechanics.click_disturbance;
+            assert_eq!(
+                drift.click_tension_induced_misses_count,
+                u32::from(yaw > 0.)
+            );
+            assert_eq!(drift.avg_pre_click_12ms_drift_norm > 1., yaw > 0.);
+            assert_eq!(
+                report.shot_events[0].pre_click_drift_norm,
+                drift.avg_pre_click_12ms_drift_norm
+            );
+        }
+    }
 }

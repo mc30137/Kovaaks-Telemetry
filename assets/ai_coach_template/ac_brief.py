@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import shutil
 import statistics
@@ -116,7 +117,7 @@ METRIC_META_TRACKING = [
     ("micro_jitter_ratio", "高频微抖动比", "加速度符号高频反转占比，越低手越稳"),
     ("x_reversals_per_min", "每分钟横向折返", "确认换向次数/分钟"),
     ("turnaround_dwell_ms", "折返停滞耗时(ms)", "变向前后低速停顿时间"),
-    ("post_reversal_speed_ratio", "折返后150ms拉速比", "变向后峰值/全局长速，>1.35 易拉过头"),
+    ("post_reversal_speed_ratio", "折返后150ms拉速比", "鼠标横向换向后峰值速度 / 活跃速度中位数"),
     ("lr_speed_ratio", "左右跟靶对称比", "左向均速/右向均速，越接近 1.00 越对称"),
     ("overshot_ratio", "过射占比", "OverShots / 总射击（如有击杀）"),
 ]
@@ -148,6 +149,10 @@ def save_state(state: Dict[str, Any]) -> None:
     os.replace(tmp, STATE_FILE)
 
 
+# 与 sources.discover_unified_runs 的起始时间容差一致。
+RUN_MATCH_MS = 4000
+
+
 def pending_runs(runs, st, last_ts):
     """迁移时保留旧版截止点，此后按逐局记录筛选，允许倒序或跨场景复盘。"""
     floor = st.get("legacy_analyzed_through_ms", last_ts) or 0
@@ -159,7 +164,7 @@ def pending_runs(runs, st, last_ts):
     for scenario, starts in st.get("route3_reviewed_starts", {}).items():
         group = by_scenario.get(scenario, [])
         for start in starts:
-            matches = [r for r in group if abs(r["window_start_epoch_ms"] - start) <= 4000]
+            matches = [r for r in group if abs(r["window_start_epoch_ms"] - start) <= RUN_MATCH_MS]
             if len(matches) == 1:
                 done.add(matches[0]["run_key"])
     return [r for r in runs if r["window_start_epoch_ms"] > floor and r["run_key"] not in done]
@@ -271,7 +276,7 @@ def _coach_prompt_header(domain: str) -> List[str]:
         "你是 KovaaK's 瞄准教练。下面是从本机遥测/Raw Input 算出的确定性证据，"
         "**只能使用其中的数字与结论，不许推测、不许编造任何未出现的数值或场景名**。"
         "术语用中文社群说法：甩枪(flick)、停稳(settle)、转火(target switching)、跟靶(tracking)，不要写英文原词。"
-        "输出格式固定四段：① 一句话结论（含最关键的 1 个数字）；② 2-3 条问题，每条必须引用本简报里的数字，"
+        "输出格式固定四段：① 一句话结论（含最关键的 1 个数字）；② 最多 3 条问题，没有证据就不列，每条必须引用本简报里的数字，"
         "并说明它和命中/空枪/得失分的关系；③ 下次练什么：给具体场景名与剂量（几局/几分钟/盯哪个指标/允许退多少）；"
         "④ 一条“这次不要做什么”。证据不足的地方直接说“这局看不出来”，不要补全。",
         "",
@@ -507,8 +512,10 @@ def _build_domain_clues(
             out.append(line)
             if o.get("anchors_ms"):
                 out.append("  - 关注时刻：" + "，".join(f"{t/1000:.1f}s" for t in o["anchors_ms"][:3]) + "（阈值未校准，作受控实验假设）")
+    elif ev:
+        out.append("- 本局未触发显著异常规则")
     else:
-        out.append("- 本局未触发显著异常规则（指标处于常规波动范围）")
+        out.append("- 没有可用的鼠标轨迹事件，不评价动作")
 
     if r3_data:
         spatial = _route3_spatial_obs(r3_data)
@@ -518,7 +525,9 @@ def _build_domain_clues(
             for o in spatial:
                 out.append(f"- [{o['severity']}] {o['meaning']}（信号 {o['signal']}；指标 {', '.join(o['refs'])}）")
 
-    out.extend(["", "## 4b. 事件级线索", ""])
+    if not ev:
+        return out
+    out.extend(["", "### 事件级线索", ""])
     if domain in ("flicking", "dynamic_clicking"):
         fc = ev.get("flick_count", 0)
         med = ev.get("median_duration_ms", 0.0)
@@ -839,7 +848,12 @@ def build_unified_brief(
 
     # 先把 Route 3 会话配对出来：第 4 节观察项要融合 3D 空间证据，
     # 4b 节再复用同一份配对结果，避免两次扫描得到不同会话。
-    r3_data, r3_lines, r3_match_key = _load_route3_telemetry_section_with_key(scenario, target_w0)
+    run_entry.pop("_matched_route3_key", None)
+    # 旧 CSV 可能只有文件名，列表上的“保存前 60 秒”不能作为配对证据。
+    estimated = run_entry["source"] == "kovaak_csv" and stats.get("stats_time_of_day_ms") is None
+    r3_data, r3_lines, r3_match_key = _load_route3_telemetry_section_with_key(
+        scenario, None if estimated else target_w0, all_runs,
+    )
     if r3_match_key:
         run_entry["_matched_route3_key"] = r3_match_key
 
@@ -852,8 +866,8 @@ def build_unified_brief(
 
     out.extend(["", "## 5. 证据边界", ""])
     if r3_data and _route3_is_valid_3d(r3_data):
-        lims = ["route3_3d_telemetry_available（已接入 500Hz UE4 3D 靶面空间坐标与 1000Hz RawInput 遥测）"]
-    elif r3_data:
+        lims = ["route3_3d_telemetry_available（已接入本局 3D 靶面空间坐标）"]
+    elif r3_data and (r3_data.get("accuracy_heatmap") or {}).get("coordinate_system") == ROUTE3_BACKFILL_COORD:
         lims = ["route3_rawinput_backfill_only（RawInput 回填会话：无 3D 靶点坐标，落点分布不可用；甩枪/平滑度指标仍有效）"]
     else:
         lims = ["target_relative_facts_unavailable（无3D靶子空间坐标，不推测准星偏离像素）"]
@@ -1291,7 +1305,7 @@ def _route3_ts_to_epoch_ms(ts: Any) -> Optional[int]:
 
     兼容三种历史格式：ISO-8601 UTC 字符串（新契约）、纯数字毫秒字符串
     （旧 .perf 直写）、数字+Z 的秒级兜底字符串；小于 1e11 的数值按秒解释。
-    解析失败返回 None，由调用方回退到文件 mtime。
+    解析失败返回 None；文件 mtime 可用于列表排序，不能用于配对或回写。
     """
     if ts is None:
         return None
@@ -1314,6 +1328,16 @@ def _route3_ts_to_epoch_ms(ts: Any) -> Optional[int]:
         return None
 
 
+def _route3_integrity_conflict(ic: Dict[str, Any]) -> bool:
+    """逐发对账失败或采集不完整时不纳入教练分析。"""
+    if ic.get("incomplete_frame_data"):
+        return True
+    if not (ic.get("perf_file_matched") or ic.get("official_shots_fired")):
+        return False
+    return any((ic.get("telemetry_shots_" + field) or 0) != (ic.get("official_shots_" + field) or 0)
+               for field in ("fired", "hit"))
+
+
 def _route3_is_valid_3d(data: Dict[str, Any]) -> bool:
     """判定 Route 3 会话是否具备有效 3D 靶面落点数据。
 
@@ -1327,12 +1351,7 @@ def _route3_is_valid_3d(data: Dict[str, Any]) -> bool:
     if (hm.get("coordinate_system") or "") not in ROUTE3_VALID_3D_COORDS:
         return False
     ic = meta.get("integrity_check") or {}
-    if ic.get("incomplete_frame_data"):
-        return False
-    if (ic.get("perf_file_matched") or ic.get("official_shots_fired")) and any(
-        ic.get("telemetry_shots_" + field, 0) != ic.get("official_shots_" + field, 0)
-        for field in ("fired", "hit")
-    ):
+    if _route3_integrity_conflict(ic):
         return False
     if not (ic.get("telemetry_shots_fired") or 0) > 0:
         return False
@@ -1345,23 +1364,8 @@ def _route3_is_valid_3d(data: Dict[str, Any]) -> bool:
 
 
 def _route3_is_continuous_tracking(data: Dict[str, Any]) -> bool:
-    """判定 Route 3 会话是否为连续光束跟靶会话。
-
-    同时兼容两代导出：
-    - 任务包 E 起显式携带 `is_beam_tracking_session=true`（`shot_events` 被置空）；
-    - 历史 JSON 通过 `telemetry_shots_fired >= 500` 或 `shot_events >= 500` 判定。
-    仅当 `tracking_analysis.applicable` 为真时返回 True，以便区分连续跟靶与光束转火。
-    """
-    if not isinstance(data, dict):
-        return False
-    if not (data.get("tracking_analysis") or {}).get("applicable"):
-        return False
-    if data.get("is_beam_tracking_session"):
-        return True
-    ic = ((data.get("session_meta") or {}).get("integrity_check") or {})
-    shots_fired = ic.get("telemetry_shots_fired", 0) or 0
-    shot_events = data.get("shot_events") or []
-    return bool(shots_fired >= 500 or len(shot_events) >= 500)
+    """光束转火没有持续跟靶段，不能仅凭光束标记解读同步动力学。"""
+    return _route3_is_beam_like(data) and bool((data.get("tracking_analysis") or {}).get("applicable"))
 
 
 # ---------------------------------------------------------------------------
@@ -1372,9 +1376,8 @@ def _route3_is_continuous_tracking(data: Dict[str, Any]) -> bool:
 #   若命中质心几乎居中（< 0.05R）却出现单象限堆量，提高到 12pp 才算偏置，避免自相矛盾。
 # - 点击前牵拉：静态点击用「或」（漂移 >= 0.10R 或 诱发空枪 >= 3）；
 #   动态点射/行进开火改用「且」（幅度 + 诱发空枪 + 存在单一主导方向），剥离合法行进位移；
-#   连续跟靶（含 250 发以上的点射跟靶）的 tick 不是真实点击，直接跳过。
-# - 跟靶速度增益：0.90~1.12 视为均值匹配，另用 p25/p75 四分位判据识别
-#   “靠过冲与掉速正负抵消凑出正常均值”的伪稳定局。
+#   光束武器的 tick 不是真实点击，直接跳过。
+# - 跟靶速度增益：0.90~1.12 视为均值匹配，另用 p25/p75 四分位描述波动。
 # ---------------------------------------------------------------------------
 ROUTE3_QUAD_MIN_SHOTS = 80
 ROUTE3_QUAD_GAP_PCT = 10.0
@@ -1384,14 +1387,12 @@ ROUTE3_MISS_CLUE_MIN = 8             # 擦边脱靶质心提示所需最少脱�
 ROUTE3_PULL_FLAG_R = 0.10
 ROUTE3_PULL_FLAG_COUNT = 3
 ROUTE3_PULL_STABLE_R = 0.05
-ROUTE3_BEAM_MIN_SHOTS = 250          # applicable 且开火 >= 250 视为光束/点射跟靶，跳过牵拉
 ROUTE3_DYNAMIC_SPREAD_STD = 0.65     # 落点横向/纵向标准差 >= 0.65 视为动态点射（实测：静态甩枪 ≤0.57，动态点射 ≥0.78）
 ROUTE3_DYNAMIC_NAME_HINTS = ("pasu", "bounce", "popcorn", "floating", "arc")
 ROUTE3_GAIN_LOW = 0.90
 ROUTE3_GAIN_HIGH = 1.12
-ROUTE3_GAIN_MIN_VALID = 0.20         # 增益低于此值说明本局没有持续跟靶段（解算退化，不作欠跟解读）
-ROUTE3_GAIN_P25_DROP = 0.65          # p25 低于此值说明折返/加减速段存在间歇掉速
-ROUTE3_GAIN_P75_SURGE = 1.25         # p75 高于此值说明过冲代偿明显
+ROUTE3_GAIN_P25_DROP = 0.65          # 速度比下四分位参考线
+ROUTE3_GAIN_P75_SURGE = 1.25         # 速度比上四分位参考线
 ROUTE3_GAIN_IQR_WIDE = 0.45          # 四分位距过宽 = 忽快忽慢，均值不可信
 
 # 象限英文键到中文展示名（与 accuracy_heatmap.quadrant_distribution_pct 对齐）
@@ -1423,6 +1424,19 @@ def _route3_gain_quartiles(tr: Dict[str, Any]) -> Tuple[Optional[float], Optiona
         return None, None, None
     return float(p25), float(p75), float(p75) - float(p25)
 
+
+
+def _tracking_gain(tr: Dict[str, Any]) -> Optional[float]:
+    """跟靶适用不代表有速度样本。旧报告缺四分位时保留非零值。"""
+    gain = tr.get("velocity_gain_mean")
+    if not tr.get("applicable") or not isinstance(gain, (int, float)):
+        return None
+    return gain if gain != 0 or _route3_gain_quartiles(tr)[0] is not None else None
+
+
+def _reversal_latency(tr: Dict[str, Any]) -> Optional[float]:
+    ms = tr.get("reversal_reaction_latency_ms_avg")
+    return ms if tr.get("applicable") and isinstance(ms, (int, float)) and ms > 0 else None
 
 
 def _route3_peer_stats(target: Dict[str, Any]) -> Dict[str, Any]:
@@ -1460,7 +1474,7 @@ def _route3_peer_stats(target: Dict[str, Any]) -> Dict[str, Any]:
         "hit_u": med([(h.get("hit_centroid") or {}).get("u") for h in hms]),
         "hit_v": med([(h.get("hit_centroid") or {}).get("v") for h in hms]),
         "drift": med([c.get("avg_pre_click_12ms_drift_norm") for c in cds]),
-        "gain": med([t.get("velocity_gain_mean") for t in trs if t.get("applicable")]),
+        "gain": med([_tracking_gain(t) for t in trs]),
     }
 
 
@@ -1481,7 +1495,7 @@ def _route3_spatial_obs(data: Dict[str, Any]) -> List[Dict[str, Any]]:
       （< 0.05R）时阈值抬到 12pp，避免“质心在中心却单象限堆量”的自相矛盾；
     - 擦边脱靶质心只作为规则 1 的尾部括注线索，不参与主触发（脱靶里混有换靶/瞬移伪影）；
     - 牵拉：静态点击用「或」，动态点射/行进开火用「且」（幅度 + 诱发空枪 + 单一主导方向）；
-    - 增益：均值区间之外再看 p25/p75 四分位，识别正负抵消的伪稳定局。
+    - 增益：均值区间之外再看 p25/p75 四分位，描述速度比分散程度。
     """
     if not isinstance(data, dict) or data.get("schema_version") != "1.0.0":
         return []
@@ -1702,77 +1716,23 @@ def _route3_spatial_obs(data: Dict[str, Any]) -> List[Dict[str, Any]]:
                     "refs": ["smoothness_and_mechanics.click_disturbance.avg_pre_click_12ms_drift_norm"],
                 })
 
-    # --- 规则 3：跟靶速度增益（只要 tracking_analysis 适用就成立，回填会话通常不适用）---
-    gain = tr.get("velocity_gain_mean")
-    if tr.get("applicable") and isinstance(gain, (int, float)) and 0 < gain < ROUTE3_GAIN_MIN_VALID:
-        # 增益接近 0 说明本局几乎没有持续跟靶段（常见于点射/转火场景被标 applicable），
-        # 这不是“严重欠跟”，按解算退化处理，避免输出 0.001 覆盖目标速度 0.1% 这种伪结论。
-        obs.append({
-            "severity": "info",
-            "meaning": (
-                f"跟靶速度增益：本局增益仅 {fmt_num(gain)}（< {fmt_num(ROUTE3_GAIN_MIN_VALID)}），"
-                "说明整局没有可用的持续跟靶段（点射/转火场景的解算退化），"
-                "不作欠跟解读；跟靶能力请看专门的光束跟靶场景"
-            ),
-            "signal": f"velocity_gain_mean={fmt_num(gain)}, applicable=True（退化）",
-            "refs": ["tracking_analysis.velocity_gain_mean"],
-        })
-    elif tr.get("applicable") and isinstance(gain, (int, float)) and gain > 0:
-        rev = tr.get("reversal_reaction_latency_ms_avg")
-        rmse = tr.get("steady_state_rmse_deg")
-        tot = tr.get("time_on_target_pct")
+    # 速度增益是同向角速度投影比，不能从其大小推出相位、过冲或目标换向时间。
+    gain = _tracking_gain(tr)
+    if gain is not None:
         p25, p75, iqr = _route3_gain_quartiles(tr)
-        peer_gain = peer.get("gain")
-        peer_txt = f"，同场景中位 {fmt_num(peer_gain)}" if isinstance(peer_gain, (int, float)) else ""
-        q_txt = (
-            f"，四分位 {fmt_num(p25)}~{fmt_num(p75)}（IQR {fmt_num(iqr)}）"
-            if iqr is not None else ""
-        )
-        dyn = f"折返延迟 {fmt_num(rev)}ms、稳态 RMSE {fmt_num(rmse)}°、在靶 {fmt_num(tot)}%、最长不脱靶 {_fmt_streak_ms(tr.get('max_on_target_streak_ms'))}"
-
-        if gain < ROUTE3_GAIN_LOW:
-            drop_txt = (
-                f"；p25={fmt_num(p25)} 说明折返/加减速段存在间歇掉速"
-                if (p25 is not None and p25 < ROUTE3_GAIN_P25_DROP) else ""
-            )
-            meaning = (
-                f"跟靶速度增益：{fmt_num(gain)} 偏低（仅覆盖目标速度 {fmt_num(gain * 100.0)}%），"
-                f"{dyn}{q_txt}{peer_txt}{drop_txt}；后段追赶略滞后，可做一次“降速保平滑”受控实验"
-            )
-            sig = f"velocity_gain_mean={fmt_num(gain)}, p25={fmt_num(p25)}, reversal_latency={fmt_num(rev)}ms"
-        elif gain > ROUTE3_GAIN_HIGH:
-            surge_txt = (
-                f"；p75={fmt_num(p75)} 说明过冲代偿明显"
-                if (p75 is not None and p75 > ROUTE3_GAIN_P75_SURGE) else ""
-            )
-            meaning = (
-                f"跟靶速度增益：{fmt_num(gain)} 偏高（准星速度超出目标 {fmt_num((gain - 1.0) * 100.0)}%），"
-                f"{dyn}{q_txt}{peer_txt}{surge_txt}；来回过冲风险高，可试把前馈压回 1.0 观察 RMSE 与在靶率"
-            )
-            sig = f"velocity_gain_mean={fmt_num(gain)}, p75={fmt_num(p75)}, rmse={fmt_num(rmse)}°"
-        elif iqr is not None and (
-            iqr >= ROUTE3_GAIN_IQR_WIDE
-            or (p25 is not None and p25 < ROUTE3_GAIN_P25_DROP)
-            or (p75 is not None and p75 > ROUTE3_GAIN_P75_SURGE)
-        ):
-            # 均值正常但离散过宽：典型“掉速 + 过冲”正负抵消，均值不可单独采信。
-            meaning = (
-                f"跟靶速度增益：均值 {fmt_num(gain)} 落在 0.90~1.12，但{q_txt.lstrip('，')}，"
-                f"属于掉速与过冲正负抵消的伪稳定{dyn}{peer_txt}；看趋势应以四分位为准，"
-                "可专门练折返段的加减速一致性"
-            )
-            sig = f"velocity_gain_mean={fmt_num(gain)}, p25={fmt_num(p25)}, p75={fmt_num(p75)}, iqr={fmt_num(iqr)}"
-        else:
-            meaning = (
-                f"跟靶速度增益：{fmt_num(gain)} 落在 0.90~1.12 匹配区间（稳定特征）{dyn}{q_txt}{peer_txt}"
-            )
-            sig = f"velocity_gain_mean={fmt_num(gain)}, iqr={fmt_num(iqr)}"
-
+        level = "偏低" if gain < ROUTE3_GAIN_LOW else "偏高" if gain > ROUTE3_GAIN_HIGH else "在参考区间内"
+        meaning = f"跟靶速度增益：均值 {fmt_num(gain)} {level}"
+        if peer.get("gain") is not None:
+            meaning += f"，同场景中位 {fmt_num(peer['gain'])}"
+        if iqr is not None:
+            meaning += f"，四分位 {fmt_num(p25)}~{fmt_num(p75)}（IQR {fmt_num(iqr)}）"
+            if iqr >= ROUTE3_GAIN_IQR_WIDE or p25 < ROUTE3_GAIN_P25_DROP or p75 > ROUTE3_GAIN_P75_SURGE:
+                meaning += "，速度比波动较大"
         obs.append({
             "severity": "info",
-            "meaning": meaning,
-            "signal": sig,
-            "refs": ["tracking_analysis.velocity_gain_mean", "tracking_analysis.steady_state_rmse_deg"],
+            "meaning": meaning + "；速度比不能单独判断准星落后或超前",
+            "signal": f"velocity_gain_mean={fmt_num(gain)}, iqr={fmt_num(iqr)}",
+            "refs": ["tracking_analysis.velocity_gain_mean", "tracking_analysis.velocity_gain_p25_p75"],
         })
     return obs
 
@@ -1802,29 +1762,22 @@ def _compact_shot_csv_rows(data: Dict[str, Any]) -> List[List[str]]:
 
 
 def _route3_is_beam_like(data: Dict[str, Any]) -> bool:
-    """判定会话是否为“光束/点射跟靶”（非单发点击，牵拉指标不可采信）。
-
-    覆盖：
-    1. 任务包 E 权威字段 `is_beam_tracking_session=true`（含连续跟靶与 `StaticSwitchingVox` 光束转火）；
-    2. 连续光束跟靶（`_route3_is_continuous_tracking`）；
-    3. `tracking_analysis.applicable` 为真且开火 >= 250 发；
-    4. 历史光束逐 tick 会话（`shot_events >= 300` 或紧凑 CSV >= 300 行且四段耗时 `total_ttfs_avg < 35ms`）。
-    第 4 节牵拉规则、4b 诊断口径与长期画像“点击牵拉”列共用此判定，避免两处口径分裂。
-    """
+    """显式标记优先；仅旧文件按批采样或密集 tick 推断，不用总发数猜题型。"""
     if not isinstance(data, dict):
         return False
-    if data.get("is_beam_tracking_session"):
+    marker = data.get("is_beam_tracking_session")
+    if isinstance(marker, bool):
+        return marker
+    ic = (data.get("session_meta") or {}).get("integrity_check") or {}
+    events = data.get("shot_events") or []
+    count = len(events) if events else len(_compact_shot_csv_rows(data))
+    if ((data.get("tracking_analysis") or {}).get("applicable") and count > 100
+            and (ic.get("official_shots_fired") or 0) > 2 * count):
         return True
-    tr = data.get("tracking_analysis") or {}
-    ic = ((data.get("session_meta") or {}).get("integrity_check") or {})
-    shots = ic.get("telemetry_shots_fired") or 0
-    shot_events = data.get("shot_events") or []
-    shot_cnt = len(shot_events) if shot_events else len(_compact_shot_csv_rows(data))
-    rf = data.get("reaction_time_funnel_ms") or {}
-    ttfs_avg = rf.get("total_ttfs_avg")
-    if shot_cnt >= 300 and isinstance(ttfs_avg, (int, float)) and ttfs_avg < 35.0:
-        return True
-    return bool(_route3_is_continuous_tracking(data) or (tr.get("applicable") and shots >= ROUTE3_BEAM_MIN_SHOTS))
+    ttfs = (data.get("reaction_time_funnel_ms") or {}).get("total_ttfs_avg")
+    if not count and data.get("export_replay_tier") == "L1":
+        count = ic.get("telemetry_shots_fired") or 0
+    return count >= 300 and isinstance(ttfs, (int, float)) and 0 < ttfs < 35
 
 
 def _iter_route3_reports(session_dirs: List[str]) -> Iterator[Tuple[str, Dict[str, Any]]]:
@@ -1941,7 +1894,6 @@ def _format_route3_replay_digest_lines(rep_path: str, tier: str = "L2", is_beam:
     if not isinstance(rep_data, dict) or not isinstance(rep_data.get("frames"), list):
         return []
 
-    import math
     catalog: Dict[int, Dict[str, Any]] = {}
     for m in rep_data.get("target_catalog") or []:
         if isinstance(m, dict) and m.get("target_uid") is not None:
@@ -2112,9 +2064,6 @@ def _format_route3_replay_digest_lines(rep_path: str, tier: str = "L2", is_beam:
 def _render_route3_telemetry_section(
     best_fp: str,
     best_data: Dict[str, Any],
-    target_w0_ms: Optional[int] = None,
-    best_in_tol: bool = True,
-    best_anchor_ms: Optional[int] = None,
 ) -> List[str]:
     """将单份 Route 3 会话 JSON 渲染为 `## 4b.` 3D 靶面与回放微距诊断段落。"""
     meta = best_data.get("session_meta") or {}
@@ -2136,9 +2085,16 @@ def _render_route3_telemetry_section(
     valid_3d = _route3_is_valid_3d(best_data)
     coord = hm.get("coordinate_system") or "unknown"
     lines = [
-        "## 4b. 3D 靶面空间遥测与生物力学诊断（Route 3: 500Hz Memory + 1000Hz RawInput）",
+        "## 4b. 3D 靶面空间遥测与生物力学诊断（Route 3）",
         "",
     ]
+    rates = []
+    for key, label in (("sampling_rate_hz", "内存"), ("raw_input_rate_hz", "RawInput")):
+        hz = meta.get(key)
+        if isinstance(hz, (int, float)) and hz > 0:
+            rates.append(f"{label} ≈ {hz:.0f}Hz")
+    if rates:
+        lines.append("- 本局采样率：" + " · ".join(rates))
     if valid_3d:
         lines.append(f"- 数据模式：实机 3D 遥测（{coord}）")
     elif coord == "backfilled_rawinput_only_no_3d_target_pos":
@@ -2240,7 +2196,7 @@ def _render_route3_telemetry_section(
                 _format_route3_replay_digest_lines(
                     rep_path,
                     tier=effective_tier,
-                    is_beam=bool(best_data.get("is_beam_tracking_session")),
+                    is_beam=_route3_is_beam_like(best_data),
                 )
             )
         else:
@@ -2269,7 +2225,6 @@ def _render_route3_telemetry_section(
         )
     if _route3_is_continuous_tracking(best_data):
         lines.extend([
-            f"- 跟靶同步动力学：速度匹配增益(Gain)={fmt_num(tr.get('velocity_gain_mean'))} · 变向反应延迟={fmt_num(tr.get('reversal_reaction_latency_ms_avg'))}ms · 稳态误差RMSE={fmt_num(tr.get('steady_state_rmse_deg'))}° · 在靶时长占比={fmt_num(tr.get('time_on_target_pct'))}% · 最长不脱靶={_fmt_streak_ms(tr.get('max_on_target_streak_ms'))}",
             f"- 平滑度与稳定性：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz生理震颤比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))}",
             "- 采样说明：连续光束跟靶场景（按住左键持续射击），不适用单发点击反应漏斗与点击前牵拉指标",
         ])
@@ -2286,18 +2241,21 @@ def _render_route3_telemetry_section(
             f"- 平滑度与点击手部扰动：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz生理震颤比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))} · 点击前12ms牵拉偏移={fmt_num(cd.get('avg_pre_click_12ms_drift_norm'))}R（牵拉诱发空枪 {cd.get('click_tension_induced_misses_count', 0)} 次，主导方向 {cd.get('dominant_pull_direction', 'none')}）",
             f"- 转火效率：路径直度 {fmt_num(sw.get('avg_path_efficiency_ratio'))} · 停火迟滞 {fmt_num(sw.get('avg_overkill_stop_delay_ms'))}ms · 最近邻目标选择最优率 {fmt_num(sw.get('nearest_neighbor_selection_optimality_pct'))}%",
         ])
-        if tr.get("applicable"):
-            lines.append(
-                f"- 跟靶同步动力学：速度匹配增益(Gain)={fmt_num(tr.get('velocity_gain_mean'))} · 变向反应延迟={fmt_num(tr.get('reversal_reaction_latency_ms_avg'))}ms · 稳态误差RMSE={fmt_num(tr.get('steady_state_rmse_deg'))}° · 在靶时长占比={fmt_num(tr.get('time_on_target_pct'))}% · 最长不脱靶={_fmt_streak_ms(tr.get('max_on_target_streak_ms'))}"
-            )
+    if tr.get("applicable"):
+        lines.append(
+            f"- 跟靶同步动力学：速度匹配增益(Gain)={fmt_num(_tracking_gain(tr))} · "
+            f"变向反应延迟={fmt_num(_reversal_latency(tr), 'ms')} · 稳态误差RMSE={fmt_num(tr.get('steady_state_rmse_deg'), '°')} · "
+            f"在靶时长占比={fmt_num(tr.get('time_on_target_pct'), '%')} · 最长不脱靶={_fmt_streak_ms(tr.get('max_on_target_streak_ms'))}"
+        )
     # Task I/J 新增契约：跟枪八方向最弱扇区与 2D 靶面停留密度峰值格
     dir8 = tr.get("directional_8way") if isinstance(tr.get("directional_8way"), dict) else {}
     valid_sectors = [
         (name, stat)
         for name, stat in dir8.items()
         if isinstance(stat, dict) and (stat.get("sample_frames") or 0) >= 20
+        and isinstance(stat.get("time_on_target_pct"), (int, float))
     ]
-    if tr.get("applicable") and valid_sectors:
+    if tr.get("applicable") and len({s["time_on_target_pct"] for _, s in valid_sectors}) > 1:
         weakest = min(
             valid_sectors, key=lambda kv: kv[1].get("time_on_target_pct", 100.0)
         )
@@ -2349,87 +2307,43 @@ def _render_route3_telemetry_section(
             for s in segs
         ]
         lines.append("- 局内分段疲劳走势：" + " → ".join(seg_parts))
-    # 诚实标注：本局开始时间 ±300s 内没有配对 3D 会话时，上面展示的是
-    # 按 mtime 选出的最近参考会话，不得被当成本局数据引用。
-    if target_w0_ms and not best_in_tol and best_anchor_ms is not None:
-        gap_s = abs(best_anchor_ms - target_w0_ms) / 1000.0
-        lines.append(
-            f"- 匹配说明：未找到与本局开始时间 ±300s 内配对的 3D 会话，以上为最近参考会话（开始时间差 {gap_s:.0f}s），非本局数据"
-        )
     return lines
 
 
 def _load_route3_telemetry_section_with_key(
-    scenario: str, target_w0_ms: Optional[int]
+    scenario: str, target_w0_ms: Optional[int], all_runs: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], List[str], Optional[str]]:
-    dirs = _route3_session_dirs()
-    if not dirs:
-        return None, [], None
-    files: List[str] = []
-    seen_names = set()
-    for d in dirs:
-        for fp in glob.glob(os.path.join(d, "**", "*.json"), recursive=True):
-            fname = os.path.basename(fp)
-            if fname.lower() == "manifest.json" or fname.lower().endswith(".replay.json"):
-                continue
-            norm_k = _route3_session_key(fp, {})
-            if norm_k not in seen_names:
-                seen_names.add(norm_k)
-                files.append(fp)
-    if not files:
+    """只合并同名、起始时间接近且双向唯一的会话。歧义或缺失时不引用、不标记。"""
+    key = (scenario or "").strip().lower()
+    if not key or not target_w0_ms:
         return None, [], None
 
-    sc_norm = (scenario or "").strip().lower()
-    best_data: Optional[Dict[str, Any]] = None
-    best_fp: Optional[str] = None
-    best_score = -1e18
-    best_in_tol = False
-    best_anchor_ms: Optional[int] = None
-
-    for fp in files:
-        data = load_json(fp)
-        if not isinstance(data, dict) or data.get("schema_version") != "1.0.0":
-            continue
+    match = None
+    for fp, data in _iter_route3_reports(_route3_session_dirs()):
         meta = data.get("session_meta") or {}
-        r_scen = (meta.get("scenario_name") or "").strip().lower()
-        if sc_norm and r_scen and (sc_norm not in r_scen and r_scen not in sc_norm):
+        if (meta.get("scenario_name") or "").strip().lower() != key:
             continue
-        try:
-            mtime_ms = int(os.path.getmtime(fp) * 1000)
-        except OSError:
-            mtime_ms = 0
-        # 优先用会话开始时间戳匹配（新 ISO-8601 与旧毫秒字符串均可解析），
-        # 缺失时回退“文件 mtime ≈ 回合结束”，兼容混合历史格式。
-        start_ms = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
-        anchor_ms = start_ms if start_ms is not None else mtime_ms - 60_000
-        if target_w0_ms:
-            diff_ms = abs(anchor_ms - target_w0_ms)
-            if diff_ms <= 300_000:
-                score = 1e15 - diff_ms
-            else:
-                score = float(mtime_ms)
-        else:
-            diff_ms = None
-            score = float(start_ms if start_ms is not None else mtime_ms)
-        if score > best_score:
-            best_score = score
-            best_data = data
-            best_fp = fp
-            best_in_tol = diff_ms is not None and diff_ms <= 300_000
-            best_anchor_ms = anchor_ms
-
-    if not best_data or not best_fp:
+        start = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
+        if not start or abs(start - target_w0_ms) > RUN_MATCH_MS:
+            continue
+        coord = (data.get("accuracy_heatmap") or {}).get("coordinate_system")
+        if meta.get("scenario_hash") in ROUTE3_SYNTHETIC_HASHES:
+            continue
+        if coord != ROUTE3_BACKFILL_COORD and _route3_integrity_conflict(meta.get("integrity_check") or {}):
+            continue
+        if match is not None:
+            return None, [], None
+        if all_runs is not None:
+            candidates = [r for r in all_runs if (r.get("scenario") or "").strip().lower() == key
+                          and abs(r["window_start_epoch_ms"] - start) <= RUN_MATCH_MS]
+            if len(candidates) != 1:
+                return None, [], None
+        match = fp, data
+    if match is None:
         return None, [], None
 
-    lines = _render_route3_telemetry_section(
-        best_fp,
-        best_data,
-        target_w0_ms=target_w0_ms,
-        best_in_tol=best_in_tol,
-        best_anchor_ms=best_anchor_ms,
-    )
-    matched_key = _route3_session_key(best_fp, best_data) if (best_in_tol or not target_w0_ms) else None
-    return best_data, lines, matched_key
+    fp, data = match
+    return data, _render_route3_telemetry_section(fp, data), _route3_session_key(fp, data)
 
 
 def _load_route3_telemetry_section(
@@ -2480,15 +2394,7 @@ def cmd_exported_brief(
         hm = data.get("accuracy_heatmap") or {}
         ic = meta.get("integrity_check") or {}
         coord = str(hm.get("coordinate_system") or "")
-        is_backfill = coord == "backfilled_rawinput_only_no_3d_target_pos"
-        has_shot_mismatch = bool(
-            (ic.get("perf_file_matched") or (ic.get("official_shots_fired") or 0) > 0)
-            and (
-                (ic.get("telemetry_shots_fired") or 0) != (ic.get("official_shots_fired") or 0)
-                or (ic.get("telemetry_shots_hit") or 0) != (ic.get("official_shots_hit") or 0)
-            )
-        )
-        if not is_backfill and (ic.get("incomplete_frame_data") or has_shot_mismatch):
+        if coord != ROUTE3_BACKFILL_COORD and _route3_integrity_conflict(ic):
             continue
         scen = (meta.get("scenario_name") or "").strip()
         if scenario_filter and scenario_filter.lower() not in scen.lower():
@@ -2512,12 +2418,6 @@ def cmd_exported_brief(
         meta = d.get("session_meta") or {}
         ic = meta.get("integrity_check") or {}
         os_sum = d.get("overall_summary") or {}
-        hm = d.get("accuracy_heatmap") or {}
-        fk = d.get("flick_kinetics") or {}
-        rf = d.get("reaction_time_funnel_ms") or {}
-        tr = d.get("tracking_analysis") or {}
-        sm = d.get("smoothness_and_mechanics") or {}
-        sw = d.get("target_switching") or {}
         scen = meta.get("scenario_name") or "Unknown"
 
         sec_lines = [
@@ -2526,25 +2426,7 @@ def cmd_exported_brief(
             f"- 官方成绩: 分数 `{fmt_num(ic.get('official_score'))}` · 命中 `{ic.get('official_shots_hit', 0)}/{ic.get('official_shots_fired', 0)}` ({fmt_num(os_sum.get('accuracy_pct'))}%) · 击杀 `{os_sum.get('kills_total', 0)}`",
             "",
         ]
-        r3_sec = _render_route3_telemetry_section(fp, d)
-        if r3_sec:
-            sec_lines.extend(r3_sec)
-        else:
-            sec_lines.extend([
-                f"- 坐标系: `{hm.get('coordinate_system', '')}`",
-                f"- 甩枪样本: `{fk.get('total_flicks_analyzed', 0)}` · 反应总计: `{fmt_num(rf.get('total_ttfs_avg'))}ms` · LDLJ: `{fmt_num(sm.get('log_dimensionless_jerk_avg'))}` · 路径效率: `{fmt_num(sw.get('avg_path_efficiency_ratio'))}`",
-            ])
-        if tr.get("applicable") and isinstance(tr.get("directional_8way"), dict):
-            dir8 = tr["directional_8way"]
-            weak = min(
-                ((k, v) for k, v in dir8.items() if isinstance(v, dict) and (v.get("sample_frames") or 0) >= 20),
-                key=lambda kv: kv[1].get("time_on_target_pct", 100.0),
-                default=None,
-            )
-            if weak:
-                sec_lines.append(
-                    f"- 跟枪八方向最弱扇区: `{weak[0]}` (在靶率 {fmt_num(weak[1].get('time_on_target_pct'))}%, 增益 {fmt_num(weak[1].get('velocity_gain_mean'))}x, RMSE {fmt_num(weak[1].get('rmse_deg'))}°)"
-                )
+        sec_lines.extend(_render_route3_telemetry_section(fp, d))
         briefs.append("\n".join(sec_lines))
         done_keys.append(skey)
 
@@ -2794,7 +2676,7 @@ def _build_route3_profile_block(runs: List[Dict[str, Any]]) -> str:
     lines = [
         "<!-- AUTO-ROUTE3:START -->",
         "",
-        "## Route 3 3D 靶面生物力学画像（500Hz 内存遥测自动聚合）",
+        "## Route 3 3D 靶面生物力学画像（内存遥测自动聚合）",
         "",
         f"_有效 3D 会话共 {len(valid)} 局（另排除 RawInput 回填 {backfilled} 局与零射击/合成标记）；"
         "下表按场景取最近 ≤20 局有效会话中位数，落点坐标为归一化半径 R=1.0_",
@@ -2864,7 +2746,7 @@ def _build_route3_profile_block(runs: List[Dict[str, Any]]) -> str:
             fks = [
                 (d.get("flick_kinetics") or {})
                 for _ts, d in recent
-                if not d.get("is_beam_tracking_session")
+                if not _route3_is_beam_like(d)
             ]
             sms = [(d.get("smoothness_and_mechanics") or {}) for _ts, d in recent]
             lc = [(f.get("initial_landing_classification_pct") or {}) for f in fks]
@@ -2906,10 +2788,10 @@ def _build_route3_profile_block(runs: List[Dict[str, Any]]) -> str:
         ])
         for name, lst in tracking_ordered:
             recent = lst[-20:]
-            trs = [(d.get("tracking_analysis") or {}) for _ts, d in recent]
+            trs = [d["tracking_analysis"] for _ts, d in recent if (d.get("tracking_analysis") or {}).get("applicable")]
             sms = [(d.get("smoothness_and_mechanics") or {}) for _ts, d in recent]
-            gain = med([t.get("velocity_gain_mean") for t in trs])
-            rev_lat = med([t.get("reversal_reaction_latency_ms_avg") for t in trs])
+            gain = med([_tracking_gain(t) for t in trs])
+            rev_lat = med([_reversal_latency(t) for t in trs])
             rmse = med([t.get("steady_state_rmse_deg") for t in trs])
             tot = med([t.get("time_on_target_pct") for t in trs])
             ldlj = med([s.get("log_dimensionless_jerk_avg") for s in sms])
@@ -2985,8 +2867,7 @@ def cmd_sync_memory(runs: List[Dict[str, Any]], cache: sources.CacheIndex) -> in
     ]
     if isinstance(cm360, (int, float)):
         cfg_parts.append(f"cm/360≈{cm360:.2f}")
-    cfg_parts.append("鼠标回报率实测≈125Hz (8ms)")
-    lines.append("- " + " · ".join(cfg_parts))
+    lines.append("- " + " · ".join(cfg_parts) if cfg_parts else "- 暂无设备配置")
     lines.extend([
         "",
         "## 主力场景 20 局动态基线（按 4 题型自动统计）",
@@ -3074,6 +2955,24 @@ def _extract_session_cm_per_360(data: Dict[str, Any]) -> Optional[float]:
     return None
 
 
+def _landing_gain_medians(data: Dict[str, Any]) -> List[Optional[float]]:
+    """与桌面 SensLab 一致：原始 JSON 与紧凑 CSV 均先算单局各角度段的中位数。"""
+    events = data.get("shot_events") or []
+    if events:
+        pairs = ((ev.get("flick_angle_deg"), ev.get("landing_ratio")) for ev in events)
+    else:
+        pairs = ((cols[6], cols[13]) for cols in _compact_shot_csv_rows(data) if len(cols) >= 14)
+    bands: List[List[float]] = [[], [], []]
+    for angle, ratio in pairs:
+        try:
+            angle, ratio = abs(float(angle)), float(ratio)
+        except (TypeError, ValueError):
+            continue
+        if 0.1 < ratio <= 3.0 and math.isfinite(angle):
+            bands[0 if angle < 3 else 1 if angle <= 18 else 2].append(ratio)
+    return [statistics.median(band) if band else None for band in bands]
+
+
 def _build_sensitivity_bucket_comparison_markdown(
     sessions: List[Tuple[int, Dict[str, Any]]],
     scenario_filter: Optional[str] = None,
@@ -3120,7 +3019,7 @@ def _build_sensitivity_bucket_comparison_markdown(
     lines = [
         "# AI 灵敏度生物力学客观对比表（`ac_brief.py --sens-audit`）",
         "",
-        "> 严格去偏协议：仅聚合 500Hz 3D 遥测与 1000Hz RawInput 的客观统计（同档位 >= 2 局自动剔除第 1 局冷启动热身），不包含任何本地主观评分或推荐灵敏度。",
+        "> 同档位 ≥ 2 局剔除第 1 局热身；各列只统计适用且有样本的局。分角度着陆增益先取单局中位数，再按局取中位数；不计光束局。",
         f"- 筛选范围: `{scenario_filter or '全部有效 3D 场景'}` | 有效对局: `{len(valid_runs)}` 局 | 物理档位: `{len(groups)}` 档",
         "",
         "| 物理 cm/360° | 计分(总) | 命中率中位 | 一步到位% | 过冲% | 欠冲% | 微调 ms | 8-25Hz 震颤 | LDLJ 平滑度 | 跟枪 Gain/RMSE/折返 | <3° / 3-18° / >18° 增益 | 实测 R² |",
@@ -3151,61 +3050,32 @@ def _build_sensitivity_bucket_comparison_markdown(
             if isinstance(ov.get("accuracy_pct"), (int, float)):
                 accs.append(float(ov["accuracy_pct"]))
             fk = d.get("flick_kinetics") or {}
-            il = fk.get("initial_landing_classification_pct") or {}
-            if isinstance(il.get("on_target_initial"), (int, float)):
-                on_t.append(float(il["on_target_initial"]))
-            if isinstance(il.get("overshoot"), (int, float)):
-                over.append(float(il["overshoot"]))
-            if isinstance(il.get("undershoot"), (int, float)):
-                under.append(float(il["undershoot"]))
-            rtf = d.get("reaction_time_funnel_ms") or {}
-            if isinstance(rtf.get("micro_correction_avg"), (int, float)):
-                micros.append(float(rtf["micro_correction_avg"]))
+            if not _route3_is_beam_like(d):
+                if fk.get("total_flicks_analyzed") != 0:
+                    il = fk.get("initial_landing_classification_pct") or {}
+                    for key, values in (("on_target_initial", on_t), ("overshoot", over), ("undershoot", under)):
+                        if isinstance(il.get(key), (int, float)):
+                            values.append(float(il[key]))
+                    micro = (d.get("reaction_time_funnel_ms") or {}).get("micro_correction_avg")
+                    if isinstance(micro, (int, float)):
+                        micros.append(float(micro))
+                for bucket, value in zip((g_micro, g_wrist, g_arm), _landing_gain_medians(d)):
+                    if value is not None:
+                        bucket.append(value)
             sm = d.get("smoothness_and_mechanics") or {}
             if isinstance(sm.get("high_freq_tremor_8_25hz_power_ratio"), (int, float)):
                 tremors.append(float(sm["high_freq_tremor_8_25hz_power_ratio"]))
             if isinstance(sm.get("log_dimensionless_jerk_avg"), (int, float)) and abs(float(sm["log_dimensionless_jerk_avg"])) > 1e-4:
                 ldljs.append(float(sm["log_dimensionless_jerk_avg"]))
             tr = d.get("tracking_analysis") or {}
-            if tr.get("applicable") and isinstance(tr.get("velocity_gain_mean"), (int, float)) and float(tr["velocity_gain_mean"]) > 0.05:
-                tr_gains.append(float(tr["velocity_gain_mean"]))
-                if isinstance(tr.get("steady_state_rmse_deg"), (int, float)):
-                    tr_rmses.append(float(tr["steady_state_rmse_deg"]))
-                if isinstance(tr.get("reversal_reaction_latency_ms_avg"), (int, float)):
-                    tr_revs.append(float(tr["reversal_reaction_latency_ms_avg"]))
-            if not d.get("is_beam_tracking_session"):
-                shot_evs = d.get("shot_events") or []
-                if shot_evs:
-                    for ev in shot_evs:
-                        lr = ev.get("landing_ratio")
-                        ang = ev.get("flick_angle_deg")
-                        if not isinstance(lr, (int, float)) or not isinstance(ang, (int, float)):
-                            continue
-                        lr_f = float(lr)
-                        ang_f = abs(float(ang))
-                        if 0.1 < lr_f <= 3.0:
-                            if ang_f < 3.0:
-                                g_micro.append(lr_f)
-                            elif ang_f <= 18.0:
-                                g_wrist.append(lr_f)
-                            else:
-                                g_arm.append(lr_f)
-                else:
-                    for cols in _compact_shot_csv_rows(d):
-                        if len(cols) < 14:
-                            continue
-                        try:
-                            ang_f = abs(float(cols[6]))
-                            lr_f = float(cols[13])
-                        except ValueError:
-                            continue
-                        if 0.1 < lr_f <= 3.0:
-                            if ang_f < 3.0:
-                                g_micro.append(lr_f)
-                            elif ang_f <= 18.0:
-                                g_wrist.append(lr_f)
-                            else:
-                                g_arm.append(lr_f)
+            gain = _tracking_gain(tr)
+            if gain is not None:
+                tr_gains.append(gain)
+            if tr.get("applicable") and isinstance(tr.get("steady_state_rmse_deg"), (int, float)):
+                tr_rmses.append(float(tr["steady_state_rmse_deg"]))
+            rev = _reversal_latency(tr)
+            if rev is not None:
+                tr_revs.append(rev)
             sens = ((d.get("session_meta") or {}).get("sensitivity") or {})
             r2 = sens.get("empirical_yaw_r2")
             if isinstance(r2, (int, float)) and float(r2) > 0.01:
@@ -3216,7 +3086,7 @@ def _build_sensitivity_bucket_comparison_markdown(
 
         tr_col = (
             f"{_f(_med(tr_gains), '{:.2f}')} / {_f(_med(tr_rmses), '{:.2f}°')} / {_f(_med(tr_revs), '{:.0f}ms')}"
-            if tr_gains
+            if tr_gains or tr_rmses or tr_revs
             else "—"
         )
         ang_col = f"{_f(_med(g_micro), '{:.2f}')} / {_f(_med(g_wrist), '{:.2f}')} / {_f(_med(g_arm), '{:.2f}')}"

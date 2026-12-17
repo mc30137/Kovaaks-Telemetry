@@ -1,6 +1,9 @@
-use crate::math::kinematics::KinematicsSeries;
-use crate::math::projection_3d::{angle_deg_to_sector_8way, target_pitch_yaw_deg, wrap_angle_deg};
-use crate::types::WorldFrameSnapshot;
+use crate::math::kinematics::{continuous_interval_ms, KinematicsSeries};
+use crate::math::projection_3d::{
+    active_bots, angle_deg_to_sector_8way, project_aim_onto_bot, respawn_jump,
+    target_pitch_yaw_deg, wrap_angle_deg,
+};
+use crate::types::{BotSnapshot, WorldFrameSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LandingType {
@@ -46,6 +49,8 @@ pub struct SubmovementResult {
     pub landing_ratio: f32,
     pub overshoot_magnitude_deg: f32,
     pub undershoot_magnitude_deg: f32,
+    /// 零路径没有可度量的效率；区分「未移动」和真正绕回起点的零效率。
+    pub has_path: bool,
     pub path_eff: f32,
 }
 
@@ -64,35 +69,56 @@ pub fn analyze_submovement(
     shot_idx: usize,
     target_pos: [f32; 3],
     target_radius_cm: f32,
-    target_dist_cm: f32,
+    _target_dist_cm: f32, // 保留旧接口，距离由落点时刻的实际投影决定
 ) -> SubmovementResult {
-    let actor_id = crate::math::projection_3d::active_bots(&frames[shot_idx])
+    let target = active_bots(&frames[shot_idx])
         .iter()
         .find(|b| b.pos == target_pos)
-        .map(|b| b.actor_id)
-        .unwrap_or_default();
-    analyze_target_submovement(
-        frames,
-        kin,
-        (segment_start_idx, shot_idx),
-        actor_id,
-        target_pos,
-        target_radius_cm,
-        target_dist_cm,
-    )
+        .copied()
+        .unwrap_or(BotSnapshot {
+            pos: target_pos,
+            radius: target_radius_cm,
+            ..Default::default()
+        });
+    analyze_target_submovement(frames, kin, (segment_start_idx, shot_idx), target)
 }
 
-/// 内部入口使用本发实际锁定的目标标识，保证多靶情况下采到同一目标的起动方向。
+/// 内部入口保留本发的实际目标标识和击杀回溯后的碰撞体。
 pub(crate) fn analyze_target_submovement(
     frames: &[WorldFrameSnapshot],
     kin: &KinematicsSeries,
     (segment_start_idx, shot_idx): (usize, usize),
-    actor_id: u64,
-    target_pos: [f32; 3],
-    target_radius_cm: f32,
-    target_dist_cm: f32,
+    target: BotSnapshot,
 ) -> SubmovementResult {
-    let seg_start = segment_start_idx.min(shot_idx);
+    let actor_id = target.actor_id;
+    // 从已回溯的开火靶面倒序收集同一目标。不得跨缺靶、采样断档或重生向前猜位置。
+    // 仅旧接口提供的无 ID 静态几何可复用，不把射击时的位置填进历史帧。
+    let static_anchor = actor_id == 0
+        && !active_bots(&frames[shot_idx])
+            .iter()
+            .any(|b| b.pos == target.pos);
+    let mut history = vec![&target];
+    let mut current = &target;
+    for i in (segment_start_idx..shot_idx).rev() {
+        let frame = &frames[i];
+        if frames[shot_idx].timestamp_ms - frame.timestamp_ms > 2000.0
+            || continuous_interval_ms(frame, &frames[i + 1], kin.dt_sec * 1000.).is_none()
+        {
+            break;
+        }
+        if !static_anchor {
+            let Some(bot) = active_bots(frame).iter().find(|b| b.actor_id == actor_id) else {
+                break;
+            };
+            if respawn_jump(bot, current) || (bot.max_health > 0. && bot.health <= 0.) {
+                break;
+            }
+            current = bot;
+        }
+        history.push(current);
+    }
+    let seg_start = shot_idx + 1 - history.len();
+    let target_at = |i: usize| history[shot_idx - i];
 
     // 1. 寻找区间 [seg_start, shot_idx] 内的峰值角速度 ω_peak
     let mut peak_idx = seg_start;
@@ -125,31 +151,9 @@ pub(crate) fn analyze_target_submovement(
         move_onset_idx = found;
     }
 
-    // 主拉枪方向向量（使用峰值时刻角速度方向；若峰值极低则用起点到目标方向）
-    let (target_pitch, target_yaw_wrapped) = target_pitch_yaw_deg(frames[shot_idx].cam_pos, target_pos);
-    let start_pitch = kin.pitch_deg[move_onset_idx];
-    let start_yaw = kin.unwrapped_yaw_deg[move_onset_idx];
-    let cos_p_ref = ((start_pitch + target_pitch) * 0.5).to_radians().cos();
-
-    // 将目标 yaw 展开到与 start_yaw 最近的连续分支
-    let start_yaw_wrapped = frames[move_onset_idx].cam_rot[1] as f64;
-    let req_dyaw_raw = wrap_angle_deg(target_yaw_wrapped - start_yaw_wrapped);
-    let req_dyaw_eff = req_dyaw_raw * cos_p_ref;
-    let req_dpitch = target_pitch - start_pitch;
-    let flick_angle_deg = (req_dyaw_eff * req_dyaw_eff + req_dpitch * req_dpitch).sqrt();
-
-    let (dir_x, dir_y) = {
-        let vx = kin.yaw_eff_vel_deg_s[peak_idx];
-        let vy = kin.pitch_vel_deg_s[peak_idx];
-        let vm = (vx * vx + vy * vy).sqrt();
-        if vm > 1e-6 {
-            (vx / vm, vy / vm)
-        } else if flick_angle_deg > 1e-6 {
-            (req_dyaw_eff / flick_angle_deg, req_dpitch / flick_angle_deg)
-        } else {
-            (1.0, 0.0)
-        }
-    };
+    // 仅判断点积符号，无需归一化；峰速近零时下方的停速条件总会先命中。
+    let dir_x = kin.yaw_eff_vel_deg_s[peak_idx];
+    let dir_y = kin.pitch_vel_deg_s[peak_idx];
 
     // 3. Meyer 主拉枪结束点 t_primary_end：
     //    t > t_peak 后首个满足 ω(t) < max(0.08 * ω_peak, 15.0 deg/s) 或 v(t)·d_primary < 0 的时刻
@@ -167,6 +171,21 @@ pub(crate) fn analyze_target_submovement(
     }
 
     // 4. 落点比例 η_land 与初始落点分类
+    // 不能用开火时的位置倒推初落点：期间目标和相机都可能已经移动。
+    let projected_radius = |i: usize| {
+        let f = &frames[i];
+        project_aim_onto_bot(f.cam_pos, f.cam_rot, target_at(i)).map(|p| p.r_norm)
+    };
+    let (target_pitch, target_yaw) = target_pitch_yaw_deg(
+        frames[primary_end_idx].cam_pos,
+        target_at(primary_end_idx).pos,
+    );
+    let start_pitch = kin.pitch_deg[move_onset_idx];
+    let start_yaw = kin.unwrapped_yaw_deg[move_onset_idx];
+    let cos_p_ref = ((start_pitch + target_pitch) * 0.5).to_radians().cos();
+    let req_dyaw_eff = wrap_angle_deg(target_yaw - start_yaw) * cos_p_ref;
+    let req_dpitch = target_pitch - start_pitch;
+    let flick_angle_deg = req_dyaw_eff.hypot(req_dpitch);
     let land_dyaw_eff = (kin.unwrapped_yaw_deg[primary_end_idx] - start_yaw) * cos_p_ref;
     let land_dpitch = kin.pitch_deg[primary_end_idx] - start_pitch;
 
@@ -177,20 +196,8 @@ pub(crate) fn analyze_target_submovement(
         1.0
     };
 
-    // 落点与目标中心的角度误差及目标角半径
-    let err_yaw = land_dyaw_eff - req_dyaw_eff;
-    let err_pitch = land_dpitch - req_dpitch;
-    let land_err_deg = (err_yaw * err_yaw + err_pitch * err_pitch).sqrt();
-    let target_angular_radius_deg = if target_dist_cm > 1e-3 {
-        ((target_radius_cm as f64) / (target_dist_cm as f64))
-            .atan()
-            .to_degrees()
-    } else {
-        0.5
-    };
-
     let (landing_type, overshoot_mag, undershoot_mag) =
-        if land_err_deg <= target_angular_radius_deg || flick_angle_deg <= 0.25 {
+        if projected_radius(primary_end_idx).is_some_and(|r| r <= 1.) {
             (LandingType::OnTarget, 0.0_f64, 0.0_f64)
         } else if landing_ratio > 1.0 {
             let mag = (landing_ratio - 1.0) * flick_angle_deg;
@@ -205,11 +212,14 @@ pub(crate) fn analyze_target_submovement(
     let mut settle_idx = primary_end_idx;
     if primary_end_idx < shot_idx {
         let mut last_active_corr = primary_end_idx;
-        for i in primary_end_idx..=shot_idx {
-            let dy_t = (kin.unwrapped_yaw_deg[i] - start_yaw) * cos_p_ref - req_dyaw_eff;
-            let dp_t = kin.pitch_deg[i] - start_pitch - req_dpitch;
-            let dist_t = (dy_t * dy_t + dp_t * dp_t).sqrt();
-            if kin.angular_speed_deg_s[i] >= 15.0 && dist_t > target_angular_radius_deg * 0.5 {
+        for (i, &speed) in kin
+            .angular_speed_deg_s
+            .iter()
+            .enumerate()
+            .take(shot_idx + 1)
+            .skip(primary_end_idx)
+        {
+            if speed >= 15.0 && projected_radius(i).is_some_and(|r| r > 0.5) {
                 last_active_corr = i;
             }
         }
@@ -237,13 +247,17 @@ pub(crate) fn analyze_target_submovement(
         let dp = kin.pitch_deg[i + 1] - kin.pitch_deg[i];
         actual_path_deg += (dy * dy + dp * dp).sqrt();
     }
-    let straight_dy = (kin.unwrapped_yaw_deg[shot_idx] - start_yaw) * cos_p_ref;
+    let straight_dy = (kin.unwrapped_yaw_deg[shot_idx] - start_yaw)
+        * ((start_pitch + kin.pitch_deg[shot_idx]) * 0.5)
+            .to_radians()
+            .cos();
     let straight_dp = kin.pitch_deg[shot_idx] - start_pitch;
     let straight_deg = (straight_dy * straight_dy + straight_dp * straight_dp).sqrt();
-    let path_eff = if actual_path_deg > 1e-6 {
+    let has_path = actual_path_deg > 1e-6;
+    let path_eff = if has_path {
         (straight_deg / actual_path_deg).clamp(0.0, 1.0) as f32
     } else {
-        1.0
+        0.0
     };
 
     // 8 方向拉枪扇区（屏幕坐标系：+Yaw 向右为 E=0°, +Pitch 向上为 N=90°）
@@ -251,14 +265,14 @@ pub(crate) fn analyze_target_submovement(
     let direction_sector = angle_deg_to_sector_8way(dir_angle_deg).to_string();
 
     let onset = &frames[move_onset_idx];
-    let onset_offset_deg = crate::math::projection_3d::active_bots(onset)
+    let onset_offset_deg = active_bots(onset)
         .iter()
         .find(|b| b.actor_id == actor_id && b.health > 0.0)
         .map(|b| {
             let (pitch, yaw) = target_pitch_yaw_deg(onset.cam_pos, b.pos);
             let cos_ref = ((start_pitch + pitch) * 0.5).to_radians().cos();
             [
-                (wrap_angle_deg(yaw - start_yaw_wrapped) * cos_ref) as f32,
+                (wrap_angle_deg(yaw - start_yaw) * cos_ref) as f32,
                 (pitch - start_pitch) as f32,
             ]
         });
@@ -298,6 +312,69 @@ pub(crate) fn analyze_target_submovement(
         landing_ratio: landing_ratio as f32,
         overshoot_magnitude_deg: overshoot_mag as f32,
         undershoot_magnitude_deg: undershoot_mag as f32,
+        has_path,
         path_eff,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landing_does_not_use_history_across_missing_reused_or_gapped_targets() {
+        let target = BotSnapshot {
+            actor_id: 7,
+            pos: [1000., 0., 0.],
+            radius: 10.,
+            ..Default::default()
+        };
+        for case in 0..3 {
+            let mut frames = vec![WorldFrameSnapshot::default(); 10];
+            for (i, f) in frames.iter_mut().enumerate() {
+                f.timestamp_ms = i as f64 * 2.;
+                f.active_bots_count = 1;
+                f.bots[0] = target;
+            }
+            match case {
+                0 => frames[4].active_bots_count = 0,
+                1 => frames[4].bots[0].pos[1] += 80.,
+                _ => frames[5].capture_gap = true,
+            }
+            let kin = crate::math::kinematics::compute_kinematics(&frames);
+            let sub = analyze_target_submovement(&frames, &kin, (0, 9), target);
+            assert_eq!(sub.segment_start_idx, 5);
+            assert!(sub.primary_end_idx >= 5);
+        }
+    }
+
+    #[test]
+    fn first_landing_uses_contemporaneous_collider_not_shot_position_or_spherical_radius() {
+        for moving in [true, false] {
+            let mut frames = vec![WorldFrameSnapshot::default(); 100];
+            for (i, f) in frames.iter_mut().enumerate() {
+                let shift = if moving { (i as f32 - 60.).max(0.) } else { 0. };
+                f.timestamp_ms = i as f64 * 2.;
+                f.active_bots_count = 1;
+                f.bots[0] = crate::types::BotSnapshot {
+                    actor_id: 1,
+                    pos: [1000., shift, 0.],
+                    radius: 10.,
+                    half_height: if moving { 10. } else { 40. },
+                    health: 100.,
+                    ..Default::default()
+                };
+                f.cam_rot[1] = (i as f32 * 0.2 - 10.).min(0.) + shift.atan2(1000.).to_degrees();
+                f.cam_rot[0] = if moving { 0. } else { 1.5 };
+            }
+            frames[99].shots_fired_total = 1;
+            frames[99].shots_hit_total = 1;
+            let report = crate::analyze_session(&frames, None);
+            let shot = &report.shot_events[0];
+            assert_eq!(shot.landing_type, "ON_TARGET");
+            // 胶囊样本沿目标上方 1.5° 横移：投影比例为 10² / (10² + 1.5²)。
+            let expected = if moving { 1. } else { 100. / 102.25 };
+            assert!((shot.landing_ratio - expected).abs() < 0.01);
+        }
     }
 }

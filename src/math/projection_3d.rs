@@ -150,6 +150,21 @@ pub struct TargetProjection {
     pub angle_to_center_deg: f32,
 }
 
+impl TargetProjection {
+    /// 恢复投影时的几何形态，包括同帧击杀时已回溯的形态；不含血量等游戏状态。
+    pub(crate) fn geometry(&self) -> BotSnapshot {
+        BotSnapshot {
+            actor_id: self.actor_id,
+            pos: self.target_pos,
+            vel: self.target_vel,
+            radius: self.target_radius_cm,
+            half_height: self.target_half_height_cm,
+            collider_kind: self.collider_kind,
+            ..Default::default()
+        }
+    }
+}
+
 /// 依据碰撞体几何类型计算靶面边界归一化半径 `r_norm`：
 /// 靶面真实物理外边界恒对应 `r_norm == 1.0`，因此下游所有 `r_norm <= 1.0` 判定自动获得形状语义。
 ///
@@ -273,20 +288,23 @@ pub fn active_bots(frame: &WorldFrameSnapshot) -> &[BotSnapshot] {
     &frame.bots[..count]
 }
 
+/// 相邻采样间复用同一 actor_id 的重生跳变，投影与亚运动回溯共用。
+pub(crate) fn respawn_jump(prev: &BotSnapshot, curr: &BotSnapshot) -> bool {
+    vec3_norm(vec3_sub(to_f64_3(curr.pos), to_f64_3(prev.pos))) > 50.0
+}
+
 /// 防击杀消失与同帧瞬移回溯：
 /// 若帧 k 中目标列表相比 k-1 帧有目标消失，或某相同 actor_id 目标位置跳变 > 50.0 cm，
 /// 统一使用 k-1 帧的 bots 列表进行投影。
 pub fn select_bots_with_backtrack(frames: &[WorldFrameSnapshot], k: usize) -> &[BotSnapshot] {
     let curr = active_bots(&frames[k]);
-    if k == 0 {
+    if k == 0 || frames[k].capture_gap {
         return curr;
     }
     let prev = active_bots(&frames[k - 1]);
     if prev.is_empty() {
         return curr;
     }
-
-    const TELEPORT_THRESHOLD_CM: f64 = 50.0;
 
     let mut need_backtrack = false;
     for prev_bot in prev {
@@ -297,8 +315,7 @@ pub fn select_bots_with_backtrack(frames: &[WorldFrameSnapshot], k: usize) -> &[
                 break;
             }
             Some(curr_bot) => {
-                let jump = vec3_norm(vec3_sub(to_f64_3(curr_bot.pos), to_f64_3(prev_bot.pos)));
-                if jump > TELEPORT_THRESHOLD_CM {
+                if respawn_jump(prev_bot, curr_bot) {
                     // 同帧瞬移（重生复用 actor_id）
                     need_backtrack = true;
                     break;
@@ -420,6 +437,44 @@ pub struct DetectedShot {
     pub used_backtrack: bool,
 }
 
+/// 命中计数是比「过去 50 ms 正在逼近哪个目标」更强的证据。
+/// 优先选择确实覆盖射线的碰撞体；重叠时优先唯一受伤或消失的目标。
+/// 未命中或异步采样没有任何靶面与射线相交时，保留原有的意图估计。
+fn lock_shot_target(
+    frames: &[WorldFrameSnapshot],
+    k: usize,
+    candidates: &[BotSnapshot],
+    hit: bool,
+) -> Option<BotSnapshot> {
+    if !hit || candidates.len() < 2 {
+        return lock_intended_target(frames, k, candidates);
+    }
+    let frame = &frames[k];
+    let intersected: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|b| project_aim_onto_bot(frame.cam_pos, frame.cam_rot, b).is_some_and(|p| p.r_norm <= 1.))
+        .collect();
+    if intersected.is_empty() {
+        return lock_intended_target(frames, k, candidates);
+    }
+    if intersected.len() > 1 && k > 0 && !frame.capture_gap {
+        let previous = active_bots(&frames[k - 1]);
+        let current = active_bots(frame);
+        let mut damaged = intersected.iter().filter(|bot| {
+            let before = previous.iter().find(|b| b.actor_id == bot.actor_id);
+            let after = current.iter().find(|b| b.actor_id == bot.actor_id);
+            before.is_some_and(|old| after.is_none_or(|new| new.health < old.health))
+        });
+        if let Some(only) = damaged.next() {
+            if damaged.next().is_none() {
+                return Some(*only);
+            }
+        }
+    }
+    lock_intended_target(frames, k, &intersected)
+}
+
 /// 扫描全部帧，识别开火帧、命中状态（当帧或向后 50ms 窗口）及 3D 靶面投影
 pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedShot> {
     if frames.len() < 2 {
@@ -504,7 +559,7 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
         let curr_bots = active_bots(&frames[k]);
         let used_backtrack = !std::ptr::eq(bots.as_ptr(), curr_bots.as_ptr());
 
-        if let Some(target) = lock_intended_target(frames, k, bots) {
+        if let Some(target) = lock_shot_target(frames, k, bots, is_hit) {
             if let Some(proj) = project_aim_onto_bot(frames[k].cam_pos, frames[k].cam_rot, &target)
             {
                 shots.push(DetectedShot {
@@ -570,6 +625,34 @@ mod tests {
     }
 
     #[test]
+    fn hit_on_disappearing_bot_wins_over_nearby_approaching_survivor() {
+        let mut frames = vec![counter_frame(0., 0, 0), counter_frame(2., 1, 1)];
+        let victim = BotSnapshot {
+            actor_id: 1,
+            pos: [1000., -10., 0.],
+            radius: 17.,
+            half_height: 17.,
+            health: 100.,
+            ..Default::default()
+        };
+        let survivor = BotSnapshot { actor_id: 2, pos: [1000., 25., 0.], ..victim };
+        frames[0].cam_rot[1] = -10.;
+        frames[0].active_bots_count = 2;
+        frames[0].bots[..2].copy_from_slice(&[victim, survivor]);
+        frames[1].bots[0] = survivor;
+        let shots = detect_and_project_shots(&frames);
+        assert_eq!(shots[0].projection.actor_id, victim.actor_id);
+        assert!(shots[0].projection.r_norm <= 1.);
+
+        // 即使存活靶也和射线相交，唯一的受击证据仍优先。
+        frames[0].bots[1].pos[1] = 15.;
+        frames[1].bots[0] = frames[0].bots[1];
+        assert_eq!(detect_and_project_shots(&frames)[0].projection.actor_id, victim.actor_id);
+        frames[1].shots_hit_total = 0;
+        assert_eq!(detect_and_project_shots(&frames)[0].projection.actor_id, survivor.actor_id);
+    }
+
+    #[test]
     fn invalid_counter_recovery_does_not_add_shot() {
         let mut invalid = counter_frame(4.0, 0, 0);
         invalid.weapon_counter_valid = false;
@@ -587,6 +670,20 @@ mod tests {
         let shots = detect_and_project_shots(&frames);
         assert_eq!(shots.len(), 2);
         assert!(shots.iter().all(|shot| shot.is_hit));
+    }
+
+    #[test]
+    fn uniquely_damaged_target_wins_when_two_colliders_overlap() {
+        let mut frames = vec![counter_frame(0., 0, 0), counter_frame(2., 1, 1)];
+        for f in &mut frames {
+            f.active_bots_count = 2;
+            f.bots[0].actor_id = 1;
+            f.bots[1] = BotSnapshot { actor_id: 2, ..f.bots[0] };
+            f.bots[1].pos[1] += 1.;
+        }
+        assert_eq!(detect_and_project_shots(&frames)[0].projection.actor_id, 1);
+        frames[1].bots[1].health -= 1.;
+        assert_eq!(detect_and_project_shots(&frames)[0].projection.actor_id, 2);
     }
 
     #[test]

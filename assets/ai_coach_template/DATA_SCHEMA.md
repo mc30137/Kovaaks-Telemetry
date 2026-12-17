@@ -17,7 +17,7 @@
   - `sensitivity`（可选，纯客观物理测量参数）：`{ dpi, horizontal_sens, sens_scale, cm_per_360, source, empirical_cm_per_360, empirical_yaw_r2, accel_suspected, mid_run_changed }` —— `empirical_cm_per_360` 为 1000Hz RawInput ΔX 与 500Hz ΔYaw 实测回归反推值（`0` = 样本不足），`empirical_yaw_r2` 为回归 R²，`accel_suspected` 为疑似鼠标加速/非线性（样本充分且 R² < 0.94），`mid_run_changed` 为局中改敏（灵敏度分桶时应剔除此局）。仅记录硬件/游戏换算参数，**不包含**任何应用内评分、评级或调参建议
 - `overall_summary`: `{ accuracy_pct, kills_total, avg_ttk_ms, median_ttk_ms, p90_ttk_ms }`
   - 注意：`kills_total == 0` 时 `avg_ttk_ms` 等均为 `0.0`（表示无击杀样本）。
-- `is_beam_tracking_session`: 布尔值。为 `true` 时表示连续光束武器跟靶（已抑制逐 tick 伪甩枪事件，`shot_events` 为空）。
+- `is_beam_tracking_session`: 布尔值。为 `true` 时表示光束武器跟靶或转火（已抑制逐 tick 伪甩枪事件，`shot_events` 为空）。
 - `replay_file`（可选，Task G）：本局回放侧车文件名（相对主报告同目录，如 `SmoothBot_1795372990.replay.json`）；缺失表示该局没有回放数据（离线回填、旧版本会话或采集时回放被禁用）。
 
 > **数据纯净性声明**：导出至 `exported_sessions/` 的遥测 JSON 与 `manifest.json` **严格不包含任何应用内主观评分（如能力总分、评级、手部紧张度评分或教练总结）**，确保本地 AI Agent 独立基于客观 3D 与运动学测量值进行诊断。
@@ -72,12 +72,12 @@
 ## 5. 跟靶动力学 `tracking_analysis`（跟枪场景重点）
 
 - `applicable`: 是否触发连续跟靶同步分析。
-- `velocity_gain_mean` & `velocity_gain_p25_p75`: 速度增益（`1.0` 为完全同步，`<1.0` 偏滞后，`>1.0` 偏超前）。
-- `reversal_reaction_latency_ms_avg`: 目标变向折返的平均反应延迟（ms）。
+- `velocity_gain_mean` & `velocity_gain_p25_p75`: 沿目标运动方向的角速度比；`1.0` 表示速度匹配，不代表位置重合，也不能据此判断超前或滞后。均值为 0 且四分位缺失时无有效样本。
+- `reversal_reaction_latency_ms_avg`: 目标变向折返的平均反应延迟（ms）；0 表示无可用样本。
 - `steady_state_rmse_deg`: 稳态角误差 RMSE（°）。
 - `time_on_target_pct`: 在靶率（%）。
 - `max_on_target_streak_ms`: 单次最长连续不脱靶（锁靶）时长（ms）。旧存档（`v1.2.2` 及更早）缺省为 `0.0`，读取端应结合 `.replay.json` 侧车补算，且不得把 `0.0` 读成「锁靶 0 秒」。
-- `directional_8way`（可选）: 按目标瞬时屏幕运动方向切分的 8 方向统计 `{ sample_frames, duration_sec, time_on_target_pct, velocity_gain_mean, rmse_deg, avg_target_speed_deg_s, lag_pct, lead_pct }`；读取端过滤 `sample_frames < 20` 的扇区后再比较强弱。
+- `directional_8way`（可选）: 按目标瞬时屏幕运动方向切分的 8 方向统计 `{ sample_frames, duration_sec, time_on_target_pct, velocity_gain_mean, rmse_deg, avg_target_speed_deg_s, lag_pct, lead_pct }`；读取端过滤 `sample_frames < 20` 的扇区后，至少两个有效方向且在靶率有差异才比较强弱。
 
 ## 6. 平滑度、震颤与局内疲劳
 

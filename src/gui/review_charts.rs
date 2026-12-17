@@ -1,7 +1,7 @@
 ﻿//! 复盘页的客观测量图与结论条。缺少采样的区域保留空值。
 use crate::gui::{
     app::TabSharedContext,
-    data::{is_beam_tick_session, is_continuous_beam_tracking},
+    data::{has_tracking_gain, is_beam_tick_session, is_continuous_beam_tracking},
     i18n::{tr, UiLang},
     tabs::ActiveTabId,
     theme::{palette, RichTextExt},
@@ -319,7 +319,7 @@ pub(super) fn tracking_card(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: U
                     palette::GREEN,
                     format!("{} {:.1}%", tr(lang, "在靶率", "On-Target"), on_pct),
                 );
-                if t.velocity_gain_mean > 0.0 {
+                if has_tracking_gain(t) {
                     ui.label(format!(
                         "{} {:.2}",
                         tr(lang, "速度增益", "Vel Gain"),
@@ -518,7 +518,7 @@ pub(super) fn fov_grid(
         ui.label(tr(lang, "没有视野分区数据。", "No FOV data."));
         return;
     };
-    ui.horizontal_wrapped(|ui| {
+    let render_controls = |ui: &mut egui::Ui| {
         for (i, label) in [
             tr(lang, "命中率 (%)", "Accuracy (%)"),
             tr(lang, "初动 (ms)", "TTFM (ms)"),
@@ -537,7 +537,12 @@ pub(super) fn fov_grid(
                 "The screen is split into 5 columns × 3 rows (15 zones) to show where targets are easiest / hardest for you.\n\nZones: columns by horizontal angle from crosshair (Far Left <-18°, Left -18~-6°, Center ±6°, Right +6~+18°, Far Right >+18°); rows are top / middle / bottom. Each cell shows the zone average and shot count n.\n\nMetrics: Accuracy = hit share in that zone; TTFM = time from seeing the target to starting the flick; TTFS = total time from target spawn to firing.\n\nColors: green = good (accuracy >62%, or time below 38% of the slowest zone); amber = fair (accuracy 32-62%, or 38-68% of slowest); red = weak (accuracy <=32%, or >=68% of slowest; deeper = weaker); cyan border = center zone; grey '—' = no samples.",
             ),
         );
-    });
+    };
+    if ui.available_width() < 320.0 {
+        ui.vertical(render_controls);
+    } else {
+        ui.horizontal_wrapped(render_controls);
+    }
     if g.estimated {
         ui.small(tr(
             lang,
@@ -762,7 +767,7 @@ pub(super) fn render_core_conclusions_card(
         ui.spacing_mut().item_spacing.y = 10.0;
 
         // 1. 顶栏：主标题 + 局型胶囊（不与顶部 Hero 横幅重复总评/首条短板）
-        ui.horizontal_wrapped(|ui| {
+        let render_heading = |ui: &mut egui::Ui| {
             ui.label(
                 RichText::new(tr(lang, "核心图解与视野热力", "Visual Diagnostics & FOV"))
                     .size(16.0)
@@ -774,7 +779,13 @@ pub(super) fn render_core_conclusions_card(
                 .map(|ins| ins.mode_label.as_str())
                 .unwrap_or(fallback_mode);
             render_mini_pill(ui, mode_text, palette::accent());
-        });
+        };
+        // 胶囊不拆字，窄栏分行以免英文标题和胶囊合计宽度撑开卡片。
+        if ui.available_width() < 420.0 {
+            ui.vertical(render_heading);
+        } else {
+            ui.horizontal_wrapped(render_heading);
+        }
 
         if ctx_state.insights.is_none() {
             let reason = describe_incomplete_frame_reason(report, lang);
@@ -961,7 +972,7 @@ pub(super) fn render_core_conclusions_card(
                             palette::GREEN,
                             format!("{} {:.1}%", tr(lang, "在靶率", "On-Target"), on_pct),
                         );
-                        if t.velocity_gain_mean > 0.0 {
+                        if has_tracking_gain(t) {
                             ui.label(
                                 RichText::new(format!(
                                     "{} {:.2}",
@@ -996,8 +1007,8 @@ pub(super) fn render_core_conclusions_card(
                             "{}: {d:+.1} pp",
                             tr(
                                 lang,
-                                "末段相对首段命中率",
-                                "Accuracy change (first → last)"
+                                "首末有效段命中率变化",
+                                "Accuracy change (first → last observed)"
                             )
                         ))
                         .size(12.0)
@@ -1222,6 +1233,27 @@ pub(super) fn render_core_conclusions_card(
 mod tests {
     use super::*;
     /// 以两种语言和两种宽度走实际绘图入口，并验证文字与网格均在面板内。
+    #[test]
+    fn tracking_card_distinguishes_zero_gain_from_no_gain_sample() {
+        let mut report = AiCoachSessionReport::default();
+        report.tracking_analysis.applicable = true;
+        report.tracking_analysis.time_on_target_pct = 67.0;
+        for quartiles in [None, Some([0.0, 0.0])] {
+            report.tracking_analysis.velocity_gain_p25_p75 = quartiles;
+            let ctx = egui::Context::default();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tracking_card(ui, &report, UiLang::En);
+                });
+            });
+            let displays_zero = out.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::epaint::Shape::Text(t)
+                    if t.galley.text() == "Vel Gain 0.00")
+            });
+            assert_eq!(displays_zero, quartiles.is_some());
+        }
+    }
+
     #[test]
     fn fov_grid_fits_the_review_panel() {
         let grid = crate::analytics::heatmap::build_fov_grid(

@@ -7,7 +7,7 @@
 use eframe::egui::{self, RichText, Ui};
 
 use crate::gui::data::{
-    has_smoothness_metrics, is_beam_tick_session, ttk_sample_valid, SessionSummaryEntry,
+    is_beam_tick_session, ttk_sample_valid, SessionSummaryEntry,
 };
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::theme::palette;
@@ -99,7 +99,7 @@ impl Conclusion {
     }
 }
 
-/// 将实机 `LDLJ`、8–25Hz 高频震颤占比与稳态速度 CV 映射为 1–99 综合平滑度评分（越高越稳）。
+/// 将实机 `LDLJ`、8–25Hz 高频震颤占比与稳态速度 CV 映射为评分页同口径的 28–99 综合平滑度评分（越高越稳）。
 ///
 /// 若三项指标全部为 0（无有效运动学样本），返回 `0.0` 作为缺失哨兵值。
 pub fn compute_smoothness_score(ldlj: f32, tremor_ratio: f32, velocity_cv: f32) -> f32 {
@@ -108,9 +108,10 @@ pub fn compute_smoothness_score(ldlj: f32, tremor_ratio: f32, velocity_cv: f32) 
     }
     (98.0
         - (ldlj.abs() - 4.0).max(0.0) * 3.8
-        - tremor_ratio.clamp(0.0, 0.50) * 70.0
-        - (velocity_cv - 0.20).max(0.0) * 25.0)
-        .clamp(1.0, 99.0)
+        - tremor_ratio * 105.0
+        - (velocity_cv - 0.20).max(0.0) * 30.0)
+        .clamp(28.0, 99.0)
+        .round()
 }
 
 /// 仅基于 `LDLJ` 计算平滑度评分（1–99 分），供历史摘要条目与单局同口径横向比对使用。
@@ -156,19 +157,11 @@ impl CompareMetrics {
             };
 
         let sm = &report.smoothness_and_mechanics;
-        let smoothness_score = if has_smoothness_metrics(report)
-            && (sm.log_dimensionless_jerk_avg != 0.0
-                || sm.velocity_cv_steady != 0.0
-                || sm.high_freq_tremor_8_25hz_power_ratio > 0.0)
-        {
-            compute_smoothness_score(
-                sm.log_dimensionless_jerk_avg,
-                sm.high_freq_tremor_8_25hz_power_ratio,
-                sm.velocity_cv_steady,
-            )
-        } else {
-            0.0
-        };
+        let smoothness_score = compute_smoothness_score(
+            sm.log_dimensionless_jerk_avg,
+            sm.high_freq_tremor_8_25hz_power_ratio,
+            sm.velocity_cv_steady,
+        );
 
         let overflick_unavailable = is_beam || report.flick_kinetics.total_flicks_analyzed == 0;
         let overflick_rate = if overflick_unavailable {
@@ -375,9 +368,12 @@ pub fn generate_preset_conclusions_i18n(
     }
 
     // 2. 反应时间 (点击场景为 TTFM 起手反应，跟靶场景为折返反应延迟)
-    if base.reaction_time_ms > 0.0 && current.reaction_time_ms > 0.0 {
+    if base.reaction_is_reversal == current.reaction_is_reversal
+        && base.reaction_time_ms > 0.0
+        && current.reaction_time_ms > 0.0
+    {
         let rt_diff = base.reaction_time_ms - current.reaction_time_ms;
-        let is_reversal = base.reaction_is_reversal || current.reaction_is_reversal;
+        let is_reversal = base.reaction_is_reversal;
         if rt_diff >= RT_THRESHOLD_MS {
             insights.push(Conclusion {
                 insight_type: InsightType::Positive,
@@ -467,11 +463,11 @@ pub fn generate_preset_conclusions_i18n(
                 insight_type: InsightType::Positive,
                 text: match lang {
                     UiLang::Zh => format!(
-                        "平滑度评分提高 (+{:.1})，轨迹抖动减少，跟枪与拉枪过程更加线性。",
+                        "平滑度评分提高 (+{:.1})。",
                         smooth_diff
                     ),
                     UiLang::En => format!(
-                        "Smoothness score rose (+{:.1}), with less trajectory jitter and more linear mouse motion.",
+                        "Smoothness score rose (+{:.1}).",
                         smooth_diff
                     ),
                 },
@@ -481,11 +477,11 @@ pub fn generate_preset_conclusions_i18n(
                 insight_type: InsightType::Negative,
                 text: match lang {
                     UiLang::Zh => format!(
-                        "平滑度下降 ({:.1})，微调修正动作或高频抖动增多，建议注意手腕与手臂放松，避免僵硬。",
+                        "平滑度下降 ({:.1})。",
                         smooth_diff
                     ),
                     UiLang::En => format!(
-                        "Smoothness score dropped ({:.1}), with more micro-jitter or corrections; relax wrist/arm grip tension.",
+                        "Smoothness score dropped ({:.1}).",
                         smooth_diff
                     ),
                 },
@@ -943,6 +939,23 @@ mod tests {
         let en = generate_preset_conclusions_i18n(&base, &current, UiLang::En);
         assert_eq!(en.len(), 1);
         assert!(en[0].text.contains("Reversal reaction got faster"));
+    }
+
+    #[test]
+    fn missing_click_reaction_does_not_compare_reversal_with_visual_start() {
+        let mut report = AiCoachSessionReport::default();
+        report.shot_events.push(crate::types::ShotEventRecord::default());
+        report.tracking_analysis.applicable = true;
+        report.tracking_analysis.reversal_reaction_latency_ms_avg = 157.0;
+        report.reaction_time_funnel_ms.ttfm_visual_confirmation_avg = 250.0;
+        let start = CompareMetrics::from_report(&report);
+        report.reaction_time_funnel_ms.ttfm_visual_confirmation_avg = 0.0;
+        let reversal = CompareMetrics::from_report(&report);
+        assert!(!start.reaction_is_reversal && reversal.reaction_is_reversal);
+        for (a, b) in [(&start, &reversal), (&reversal, &start)] {
+            let conclusions = generate_preset_conclusions(a, b);
+            assert!(conclusions.iter().all(|c| c.insight_type == InsightType::Neutral));
+        }
     }
 
     #[test]

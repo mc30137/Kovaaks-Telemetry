@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -288,15 +288,13 @@ fn official_epoch_ms(summary: &OfficialPerfSummary, fallback_mtime_secs: u64) ->
         .unwrap_or_else(|| fallback_mtime_secs.saturating_mul(1000))
 }
 
-fn file_len_and_mtime(path: &Path) -> Option<(u64, u64)> {
+/// 扫描与曲线缓存共用同一份文件指纹；写入同一秒内完成也要使旧的解析失败失效。
+type OfficialFileKey = (PathBuf, u64, Duration);
+
+fn official_file_key(path: &Path) -> Option<OfficialFileKey> {
     let meta = fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    Some((meta.len(), mtime))
+    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Some((path.to_path_buf(), meta.len(), mtime))
 }
 
 /// 将本地遥测列表与官方记录按「强关联优先、弱容差唯一 1:1 兜底」合并为统一只读列表。
@@ -511,8 +509,8 @@ pub(crate) fn compute_dual_pb(rows: &[HistoryRunRow], scenario_key: &str) -> Dua
 
 #[derive(Debug, Clone)]
 struct CachedOfficialPair {
-    perf_meta: Option<(PathBuf, u64, u64)>,
-    csv_meta: Option<(PathBuf, u64, u64)>,
+    perf_meta: Option<OfficialFileKey>,
+    csv_meta: Option<OfficialFileKey>,
     summary: Option<OfficialPerfSummary>,
     fallback_mtime: u64,
 }
@@ -573,12 +571,8 @@ fn scan_official_dirs_incremental(
     let mut decoded_files = 0usize;
 
     for (stem, (perf_opt, csv_opt)) in grouped {
-        let perf_meta = perf_opt
-            .as_deref()
-            .and_then(|p| file_len_and_mtime(p).map(|(l, m)| (p.to_path_buf(), l, m)));
-        let csv_meta = csv_opt
-            .as_deref()
-            .and_then(|p| file_len_and_mtime(p).map(|(l, m)| (p.to_path_buf(), l, m)));
+        let perf_meta = perf_opt.as_deref().and_then(official_file_key);
+        let csv_meta = csv_opt.as_deref().and_then(official_file_key);
 
         let (combined_summary, fallback_mtime) = if let Some(hit) = prev_cache
             .get(&stem)
@@ -592,7 +586,7 @@ fn scan_official_dirs_incremental(
                 if let Some(ref perf_path) = perf_opt {
                     decoded_files += 1;
                     if let Ok(mut summary) = parse_perf_protobuf(perf_path) {
-                        mtime_anchor = mtime;
+                        mtime_anchor = mtime.as_secs();
                         if let Some(ref csv_path) = csv_opt {
                             decoded_files += 1;
                             let _ = enrich_from_stats_csv(csv_path, &mut summary);
@@ -606,7 +600,7 @@ fn scan_official_dirs_incremental(
                     if let Some(ref csv_path) = csv_opt {
                         decoded_files += 1;
                         if let Ok(summary) = parse_stats_csv_standalone(csv_path) {
-                            mtime_anchor = mtime;
+                            mtime_anchor = mtime.as_secs();
                             summary_opt = Some(summary);
                         }
                     }
@@ -636,8 +630,9 @@ fn scan_official_dirs_incremental(
                 scenario_name,
                 scenario_key,
                 epoch_ms,
+                // 仅 CSV 解析成功时，不能因同名 .perf 恰好存在就宣称有曲线。
+                perf_path: perf_opt.filter(|_| summary.perf_file_matched),
                 summary,
-                perf_path: perf_opt,
                 csv_path: csv_opt,
             });
         }
@@ -654,7 +649,7 @@ pub(crate) struct OfficialHistoryManager {
     pending_rx: Option<Receiver<OfficialScanFinished>>,
     file_cache: HashMap<String, CachedOfficialPair>,
     pub(crate) records: Vec<OfficialRunRecord>,
-    timeline_lru: VecDeque<((PathBuf, u64), Result<PerfDecodedRun, String>)>,
+    timeline_lru: VecDeque<(OfficialFileKey, Result<PerfDecodedRun, String>)>,
     last_dirs: Option<(PathBuf, PathBuf)>,
     #[cfg(test)]
     last_decoded_files: usize,
@@ -741,8 +736,9 @@ impl OfficialHistoryManager {
 
     /// 按需读取并缓存单局 `.perf` 的逐秒曲线（最多缓存 24 局）。
     pub(crate) fn load_perf_timeline(&mut self, path: &Path) -> Result<PerfDecodedRun, String> {
-        let mtime = file_len_and_mtime(path).map(|(_, m)| m).unwrap_or(0);
-        let key = (path.to_path_buf(), mtime);
+        let Some(key) = official_file_key(path) else {
+            return parse_perf_protobuf_with_timeline(path);
+        };
         if let Some(pos) = self.timeline_lru.iter().position(|(k, _)| k == &key) {
             let entry = self.timeline_lru.remove(pos).expect("valid index");
             let res = entry.1.clone();
@@ -1448,6 +1444,33 @@ mod tests {
         assert_eq!(dec2, 0, "未变更文件的热刷新必须零解码");
         let pair2 = r2.iter().find(|r| r.stem == pair_stem).expect("热刷新后配对组仍须存在");
         assert!((pair2.summary.official_score - 123.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn csv_fallback_gains_a_curve_only_when_perf_is_complete() {
+        let tmp = StagingTempDir::with_prefix("kw-off-retry-").unwrap();
+        let perf_dir = tmp.path().join("performances");
+        let stats_dir = tmp.path().join("stats");
+        fs::create_dir_all(&perf_dir).unwrap();
+        fs::create_dir_all(&stats_dir).unwrap();
+        let perf = perf_dir.join("Demo Performance.perf");
+        fs::write(&perf, [0x0A, 0x7F, 0x01]).unwrap();
+        let stamp = fs::metadata(&perf).unwrap().modified().unwrap();
+        fs::write(
+            stats_dir.join("Demo Stats.csv"),
+            "Scenario,Demo\nScore,1\nHit Count,1\nMiss Count,0\n",
+        )
+        .unwrap();
+        let (runs, cache, _) = scan_official_dirs_incremental(&perf_dir, &stats_dir, &HashMap::new());
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].perf_path.is_none());
+        let mut manager = OfficialHistoryManager::default();
+        assert!(manager.load_perf_timeline(&perf).is_err());
+        fs::write(&perf, perf_blob("Demo", 60.0, 1.0, &[(1.0, 1, 1, 0, 1, 1.0)])).unwrap();
+        fs::File::options().write(true).open(&perf).unwrap().set_modified(stamp).unwrap();
+        let (runs, _, _) = scan_official_dirs_incremental(&perf_dir, &stats_dir, &cache);
+        assert_eq!(runs[0].perf_path.as_deref(), Some(perf.as_path()));
+        assert!(manager.load_perf_timeline(&perf).is_ok());
     }
 
     #[test]

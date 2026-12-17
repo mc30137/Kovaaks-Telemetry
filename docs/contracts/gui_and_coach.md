@@ -84,16 +84,22 @@
 
 ---
 
+### 2.1 本地评分与跨局统计
+
+- 使用同一个点射、连续跟靶、光束转火分类；全周期跨多类时单独标识混合。无样本的维度不参与加权，页面明示有效维度，不把缺测当作 0 分或短板。评分为内部启发式，不是玩家百分位。
+- 同场景汇总按各指标的有效样本加权，命中率每局优先使用该局的官方成对计数，否则使用可用的遥测成对计数。实时评分和对比卡共用平滑度定义；点击牵拉频率按有效点击归一化，不因累计局数上涨。历史原始指标不回写。
+
 ## 3. 灵敏度教练与灵敏度实验室（原 `AGENTS.md` §2.6）
 
 - **页面与状态**：`SensLab` 为第 5 个一级页面；`app.rs` 只持有 `SensLabState` 与设置同步（`apply_live_sensitivity` 在设置自动读取、会话切换、页面切换时刷新 DPI/比例/基准值），全部渲染与算法在 `src/gui/sens_lab.rs`（约 3100 行）。**零新增第三方依赖**，拟合/矩阵求解全部纯 `std`。
+- **采集来源**：自动读取时，「填入当前」和计算器只更新实验基准；复制数值后由玩家在游戏内应用，下局继续按实测档位归桶。已有显式手动覆盖时，编辑可同步到设置；做多档实验前请在设置页恢复自动读取。同步 AI Coach 档案不得把只读实测值写回为手动采集值。
 - **快照字段**：`SensitivityMeta`（`session_meta.sensitivity`）含 `empirical_cm_per_360` / `empirical_yaw_r2` / `accel_suspected` / `mid_run_changed`（均 `#[serde(default)]`，旧 JSON 零破坏）。`main.rs::save_session_report_json` 结算前重新只读探测 `PrimaryUserSettings.json` / `weaponsettings.ini`；局初/局末 `cm/360°` 偏差 `> 0.05` 即 `mid_run_changed = true`，该局从分桶拟合剔除。
 - **Yaw 回归**：`estimate_empirical_yaw_from_frames` 用 4 帧（约 8 ms）窗口聚合 1000 Hz `mouse_dx` 与 500 Hz `ΔYaw`，仅保留同号样本；`R² < 0.94` 且样本 ≥ 80 对时置 `accel_suspected`（提示 RawAccel / 指针精度干扰）。
 - **比例换算**：`SensScale::ALL_SELECTABLE` 共 35 个独立比例（严格对齐 KovaaK's 官方 `FovSensConfig.json` 含 `Sens` 字段的全部比例，含 `CountsPer360` 与 `Quake Champions` / `Reflex Arena` / `Battalion 1944` / `UE4` / `Gundam Evolution` / `Roblox` / `Roblox Arsenal` 等），`to_cm_per_360` / `from_cm_per_360` 双向误差 < `1e-4`。仿射比例（`BattlefieldV` / `Battlefield6` / `Gta5`）与 FOV 联动比例（`Pubg` / `Splitgate` / `Paladins`）走 `compute_cm_per_360_with_fov` 与 `SensScale::default_fov`（PUBG 90 / Splitgate 103 / Paladins 100），`AppSettings::fov_deg`（`#[serde(default)]`，`60..=140`）为用户 FOV 覆盖；`allows_zero_sens` 的比例（`BattlefieldV` / `Battlefield6` / `Gta5` / `Pubg`）允许 0 灵敏度，`resolve_effective_sensitivity_meta` 与 `weaponsettings.ini` / `PrimaryUserSettings.json` 解析均须保留合法的 0。手动设置以 `AppSettings::manual_sens_is_zero`（`#[serde(default)]`）区分显式填 0 与自动读取。旧设置缺少该标记且水平灵敏度为 0 时，保持自动读取。
-- **分桶与拟合门禁**：`cluster_runs_into_buckets` 按物理 `cm/360°` `±0.35` 聚类，同桶 ≥ 2 局时按时间剔除最早 1 局热身，仅 `scored_runs` 参与中位数；有效档位 `< 3` 一律返回 `LowConfidenceSingleOrPair`（只给下一档试探方向，禁止宣称最优）；`≥ 3` 档在 `x = ln(cm/360°)` 空间做样本量加权二次回归（3×3 高斯消元），仅 `a > 0` 输出谷底并钳制在 `[0.88*min_cm, 1.12*max_cm]` 防外推。`pivot_fault`：同桶 `|gain(3–18°) − gain(>18°)| >= 0.12` 判手腕—手臂支点断层，UI 橙色告警。
-- **双层隔离铁律**：Layer 1（应用内）可展示 `L(S)` 曲线、甜点区、置信度与分角度增益，**永不进入导出 JSON**；Layer 2（`build_objective_ai_sensitivity_packet`）只输出分档 6 维客观中位数、分角度段增益、实测 `R²`、硬件档案、当前基准 `cm/360°`、八方向最弱象限与 5 条强制因果排查指令。`test_objective_ai_packet_contains_zero_subjective_recommendations` 断言禁止出现 `FittedSweetSpot` / `optimal_cm_per_360` / `kinematic_loss` / `overall_score` 等字样。导出落盘 `<ai_coach_dir>/web_exports/sens_audit_<ts>.md` 并复制到剪贴板。
+- **分桶与拟合门禁**：按物理 `cm/360°` 在 `±0.35` 内聚类，同桶有多局时剔除最早一局热身。至少 3 个来自同一场景、有相同类型证据的档位（每档至少 2 局有效计分）、实测数据存在唯一内部谷底，才在 `ln(cm/360°)` 做加权二次回归。拟合谷底必须位于实测最低档的左右相邻档之间，不得外推。绿色区为实测邻档之间的复测范围，不是统计置信区间。证据不足只给复测方向；不是最优档。分角度增益按有观测的局等权汇总。
+- **双层隔离铁律**：Layer 1（应用内）可展示 `L(S)` 曲线、拟合参考、实测档位覆盖与分角度增益，**永不进入导出 JSON**；Layer 2（`build_objective_ai_sensitivity_packet`）只输出分档 6 维客观中位数、分角度段增益、实测 `R²`、硬件档案、当前基准 `cm/360°`、八方向最弱象限与 5 条强制因果排查指令。`test_objective_ai_packet_contains_zero_subjective_recommendations` 断言禁止出现 `FittedSweetSpot` / `optimal_cm_per_360` / `kinematic_loss` / `overall_score` 等字样。导出落盘 `<ai_coach_dir>/web_exports/sens_audit_<ts>.md` 并复制到剪贴板。
 - **外部 AI Coach**：`ac_brief.py --sens-audit`（Python 3.8 兼容）按 `cm/360° ±0.35` 聚类输出纯客观对照表，跳过 `mid_run_changed` 局，同档 ≥ 2 局剔除首局热身。`assets/ai_coach_template/ac_brief.py` 为随包模板，需与工作区副本保持同步。
-- **工作区脚本**：`recorder.py` 内置 `MemorySyncScheduler`（静默防抖 `120 s` + 最小间隔 `300 s` + `.sync_memory.lock` 互斥，支持 `--no-auto-sync`）；`ac_brief.py` 的 `4b` 节区分实机 3D / RawInput 回填降级 / 最近参考会话三种模式，并将偏心象限、点击前牵拉与跟靶速度增益并入第 4 节观察项。
+- **工作区脚本**：`recorder.py` 内置 `MemorySyncScheduler`（静默防抖 `120 s` + 最小间隔 `300 s` + `.sync_memory.lock` 互斥，支持 `--no-auto-sync`）；`ac_brief.py` 的 `4b` 节区分本局实机 3D、RawInput 回填降级和无可用的本局空间数据，并将偏心象限、点击前牵拉与跟靶速度增益并入第 4 节观察项。
 - **AI Coach 工作区位置**：自 2026-11-29 起为 `<仓库>/output/ai coach`；`<WorkspaceRoot>\AI Coach` 已废弃，勿再修改。
 
 ---
@@ -102,6 +108,8 @@
 
 - **两套口径不可互相断言**：GUI「AI 教练」页只统计 `output/sessions/` 下的遥测主 JSON（本机 134 局）；`ac_brief.py --status` 统计全源统一对局（`kovaak_csv` + `refleks` + `ac_run` + `native`，本机 1986 局）。前者显示「全部已分析」与后者报「N 局未分析」可以同时成立，**禁止用其中一个去否定另一个**。
 - **`exported` 以磁盘为准，`analyzed` 是持久历史**：`load_coach_state` 加载时用 `exported_sessions/` 实际文件反向剔除账本中副本已消失的 `exported` 条目（键 / `exported_rel_path` / 纯文件名任一命中即保留）；`analyzed` **不参与对账**——存储页「清空导出与简报」只删文件、保留 `state/`，因此已分析标记不会被撤销，受影响的局也不会被「一键导出未导出」重导（`collect_unexported_and_unanalyzed` 语义是「未导出**且**未分析」）。
+- **删除顺序**：只清理可识别的遥测报告/回放；在教练页逐局删除时，主报告没有成功删除，不得移除关联回放、导出副本或该局账本。
 - **回写必须同时推进水位线**：任何把 Route 3 会话标记为已分析的路径，除写 `state/coach_state.json` 外还要推进 `.state.json` 的 `last_analyzed_ts`（`mark_analyzed_state`）。首次写入时把升级前水位冻结为 `legacy_analyzed_through_ms`；此后 `--status` / `--new` 共用 `pending_runs`，依据完整 `history_keys` 和 `route3_reviewed_starts`（同场景 ±4 秒内唯一候选）排除已复盘局，禁止按最新时间跳过中间未分析局。
-- **侧车不可事后重建**：`.replay.json` 自 `efa7deb`（2026-11-29 21:10）起才在导出期生成，首个文件写于 11-29 22:43；此前对局的主 JSON 不含逐帧数组，**无法补造完整回放**。导出侧仅 `L3` 复制侧车，`L1` / `L2` 不复制并清理目标目录残留侧车（`coach_export.rs` 侧车策略），因此 `exported_sessions/` 默认不含侧车属预期行为，不要当成缺陷去"修"。
+- **统一简报的数据归属**：仅将规范化场景名完全一致、开始时间相差不超过 4 秒且双向唯一的遥测归入本局；不以相似名称或文件修改时间代替局标识。不确定时不借用其他对局，也不把相应遥测写成已分析。
+- **侧车不可事后重建**：`.replay.json` 自 `efa7deb`（2026-11-29 21:10）起才在导出期生成，首个文件写于 11-29 22:43；此前对局的主 JSON 不含逐帧数组，**无法补造完整回放**。导出侧仅 `L3` 复制侧车，`L1` / `L2` 不复制并清理目标目录残留侧车（`coach_export.rs` 侧车策略），因此 `exported_sessions/` 默认不含侧车属预期行为，不要当成缺陷去"修"。L3 只导出可播放、版本有效且场景和归一化起点均等于本局的回放，只写已知回放字段；同名不等于同局。
 - **模板双写现状**：`assets/ai_coach_template/ac_brief.py` 与 `output/ai coach/ac_brief.py` 已在 v1.3.7 同步一致；后续修改任一份须同步双写（`AGENTS.md` §1.8 第 6 条）并复核哈希与 `py_compile`。

@@ -1030,13 +1030,17 @@ fn take_round_for_perf(
     let hit = perf.official_shots_hit;
     let end = perf_end_epoch_ms(perf);
     let live_idx = queue.len();
-    let has_live = !live.frames.is_empty();
-    if has_live {
+    // 尚未开始的下一局既不能参加本次配对，也不能被当作上一局的续段合并。
+    let has_live = !live.frames.is_empty() && !live.starts_after_perf(end);
+    let spare = if has_live {
         queue.push_back(live);
-    }
+        Vec::new()
+    } else {
+        live.frames
+    };
     let Some(best) = select_round_index_for_perf(queue.make_contiguous(), (fired, hit), end, now)
     else {
-        return (None, Vec::new(), false);
+        return (None, spare, false);
     };
     if has_live {
         let live = &queue[live_idx];
@@ -1070,7 +1074,7 @@ fn take_round_for_perf(
         let unused = queue.pop_back().unwrap().frames;
         return (queue.remove(best), unused, false);
     }
-    (queue.remove(best), Vec::new(), false)
+    (queue.remove(best), spare, false)
 }
 
 fn defer_perf(guard: &CounterDropGuard, elapsed_ms: f64) -> bool {
@@ -1090,15 +1094,14 @@ struct RoundExport {
 fn export_rounds(
     rx: std::sync::mpsc::Receiver<RoundExport>,
     state: Arc<Mutex<AppSharedState>>,
-    root: PathBuf,
 ) {
     for mut job in rx {
         remove_confirmed_pauses(&mut job.frames, job.summary.pauses);
         prepare_round_frames(&mut job.frames, job.summary.duration_sec);
         let span = span_shots(&job.frames);
         if span.abs_diff(job.summary.official_shots_fired) > 1 {
-            reconcile_log(
-                &root,
+            append_reconcile_log(
+                &job.dir,
                 &format!(
                     "对账偏差告警：遥测 span={} vs 官方 {}（{}）",
                     span, job.summary.official_shots_fired, job.summary.scenario_name
@@ -1130,18 +1133,23 @@ fn export_rounds(
             true,
         );
         match result {
-            Ok(path) => {
-                reconcile_log(&root, &format!("导出完成：{}", path.display()));
+            Ok((path, replay_error)) => {
+                let warning = replay_error.map(|err| format!("主报告已保存，回放写入失败：{err}"));
+                let relative = path.strip_prefix(&job.dir).unwrap_or(&path);
+                append_reconcile_log(
+                    &job.dir,
+                    &format!("{}：{}", warning.as_deref().unwrap_or("导出完成"), relative.display()),
+                );
                 if let Ok(mut st) = state.lock() {
                     st.latest_exported_session = Some(path);
-                    st.export_error = None;
+                    st.export_error = warning;
                     if matches!(st.status, CollectorStatus::Exporting) {
                         st.status = CollectorStatus::IdleInMenu;
                     }
                 }
             }
             Err(err) => {
-                reconcile_log(&root, &format!("导出失败：{err}"));
+                append_reconcile_log(&job.dir, &format!("导出失败：{err}"));
                 if let Ok(mut st) = state.lock() {
                     st.export_error = Some(err.to_string());
                     if matches!(st.status, CollectorStatus::Exporting) {
@@ -1161,6 +1169,7 @@ struct RoundSensitivity<'a> {
     challenge_start_cm360: Option<f32>,
 }
 
+/// 主报告写入失败才返回 Err；回放失败单独告警，不丢弃已经生成的分析。
 fn save_session_report_json(
     sessions_dir: &Path,
     frames: &[kovaaks_telemetry::types::WorldFrameSnapshot],
@@ -1168,7 +1177,7 @@ fn save_session_report_json(
     sensitivity: RoundSensitivity<'_>,
     round_id: Option<&str>,
     record_replay: bool,
-) -> io::Result<PathBuf> {
+) -> io::Result<(PathBuf, Option<io::Error>)> {
     let RoundSensitivity {
         sensitivity_meta,
         end_ini,
@@ -1310,7 +1319,7 @@ fn save_session_report_json(
     let file_stem = format!("{}_{}_{}", scen, tag, epoch);
     let out_path = dir.join(format!("{}.json", file_stem));
     if round_id.is_some() && out_path.exists() {
-        return Ok(out_path);
+        return Ok((out_path, None));
     }
     let replay_name = format!("{}.replay.json", file_stem);
 
@@ -1329,21 +1338,22 @@ fn save_session_report_json(
     };
 
     let mut replay_size_kb = 0.0;
+    let mut replay_error = None;
     if let Some((replay_json, replay_bytes)) = replay_payload {
         let replay_path = dir.join(&replay_name);
         let write_replay = (|| -> io::Result<()> {
             let mut rtmp = kovaaks_telemetry::temp_util::AtomicTempFile::new_in(&dir)?;
             rtmp.file_mut().write_all(replay_json.as_bytes())?;
             rtmp.file_mut().flush()?;
-            match rtmp.persist_noclobber(&replay_path) {
-                Ok(()) => Ok(()),
-                Err(e) if round_id.is_some() && e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-                Err(e) => Err(e),
-            }
+            // 同名文件可能是其他内容；不能在写入失败时把它记为本局回放。
+            rtmp.persist_noclobber(&replay_path)
         })();
-        if write_replay.is_ok() {
-            report.replay_file = Some(replay_name);
-            replay_size_kb = replay_bytes as f64 / 1024.0;
+        match write_replay {
+            Ok(()) => {
+                report.replay_file = Some(replay_name);
+                replay_size_kb = replay_bytes as f64 / 1024.0;
+            }
+            Err(err) => replay_error = Some(err),
         }
     }
 
@@ -1367,7 +1377,7 @@ fn save_session_report_json(
         replay_size_kb,
         t0.elapsed().as_secs_f64() * 1000.0
     );
-    Ok(out_path)
+    Ok((out_path, replay_error))
 }
 
 /// 读取当前生效的会话保存目录（随软件设置页更改动态生效，避免重启采集线程）
@@ -1383,17 +1393,24 @@ fn resolve_active_sessions_dir(
     data_root.join("output").join("sessions")
 }
 
-/// 对账诊断日志（任务包 A / 瓶颈 1）：追加写入 output/telemetry_reconcile.log。
+/// 采集和退出日志跟随当前保存目录。采样线程不为日志等待界面释放锁。
+fn reconcile_log(state: &Mutex<AppSharedState>, msg: &str) {
+    if let Some(dir) = state.try_lock().ok().map(|st| st.active_sessions_dir.clone()) {
+        append_reconcile_log(&dir, msg);
+    }
+}
+
+/// 导出任务使用入队时的目录快照，避免切换目录后把上一局日志写入新目录。
 /// windows_subsystem 下 println 输出不可见，关键边界事件落盘便于实机快速重开复盘。
 /// 仅在状态跳变时写入（计数器重置、Bot 断流/恢复、perf 到达、帧窗决策、偏差告警），
 /// 不做每帧写入，避免影响 500Hz 采样循环。
-fn reconcile_log(data_root: &Path, msg: &str) {
+fn append_reconcile_log(sessions_dir: &Path, msg: &str) {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let dir = data_root.join("output");
-    let _ = fs::create_dir_all(&dir);
+    let Some(dir) = sessions_dir.parent() else { return };
+    let _ = fs::create_dir_all(dir);
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1407,7 +1424,7 @@ fn reconcile_log(data_root: &Path, msg: &str) {
 fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: PathBuf) -> Collector {
     let shutdown = shared_state.lock().unwrap_or_else(|e| e.into_inner()).monitor.shutdown.clone();
     Collector::spawn(
-        data_root.clone(),
+        shared_state.clone(),
         shutdown,
         move |stop| {
             let raw_acc = Arc::new(RawInputAccumulator::default());
@@ -1431,8 +1448,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
             // 单槽通道加一个待重试帧窗，采样期间不阻塞等待写盘。
             let (export_tx, export_rx) = std::sync::mpsc::sync_channel::<RoundExport>(1);
             let export_state = shared_state.clone();
-            let export_root = data_root.clone();
-            let writer = thread::spawn(move || export_rounds(export_rx, export_state, export_root));
+            let writer = thread::spawn(move || export_rounds(export_rx, export_state));
 
             let timer = unsafe {
                 CreateWaitableTimerExW(
@@ -1488,7 +1504,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                 let globals = match scan_ue4_globals(&proc) {
                     Ok(g) => g,
                     Err(err) => {
-                        reconcile_log(&data_root, &format!("AOB 扫描失败：{}", err));
+                        reconcile_log(&shared_state, &format!("AOB 扫描失败：{}", err));
                         if let Ok(mut st) = shared_state.lock() {
                             st.collector_diagnostic = Some(CollectorDiagnostic::AobScanFailed(err));
                         }
@@ -1508,12 +1524,12 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                 ) {
                     Ok((r, _rebuilt, write_warn)) => {
                         if let Some(warn) = write_warn {
-                            reconcile_log(&data_root, &warn);
+                            reconcile_log(&shared_state, &warn);
                         }
                         r
                     }
                     Err(err) => {
-                        reconcile_log(&data_root, &format!("UE4 反射未就绪：{}", err));
+                        reconcile_log(&shared_state, &format!("UE4 反射未就绪：{}", err));
                         if let Ok(mut st) = shared_state.lock() {
                             st.collector_diagnostic =
                                 Some(CollectorDiagnostic::ReflectionFailed(err));
@@ -1601,7 +1617,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             || counters.trusted.0 > 0;
                         if scan_tx.send(Scan::Finish { allow_late }).is_err() {
                             scanner_failed = true;
-                            reconcile_log(&data_root, "扫描线程异常退出，无法完成末局扫描");
+                            reconcile_log(&shared_state, "扫描线程异常退出，无法完成末局扫描");
                             scanned = true;
                         }
                     }
@@ -1649,7 +1665,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             CounterDropOutcome::Idle | CounterDropOutcome::Pending => {}
                             CounterDropOutcome::Recovered { prev_value } => {
                                 reconcile_log(
-                                    &data_root,
+                                    &shared_state,
                                     &format!(
                                         "计数器抖动（疑似误读）：{}→{} 已恢复，忽略本次回落，不切分回合",
                                         prev_value, frame.shots_fired_total
@@ -1685,7 +1701,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                         let candidate_frames = candidate.frames.len();
                                         let candidate_span = candidate.counter_fired_span;
                                         reconcile_log(
-                                            &data_root,
+                                            &shared_state,
                                             &format!(
                                                 "计数器重置 {}→{}：暂存 {} 帧 / 新回合回填 {} 帧（span={}，队列长度 {}）",
                                                 prev_value,
@@ -1703,11 +1719,11 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                         // 队列上限 3：超出时丢弃窗口最早的暂存，防止无界增长
                                         while pending_completed_frames.len() > 3 {
                                             pending_completed_frames.pop_front();
-                                            reconcile_log(&data_root, "暂存队列超过上限 3，丢弃最旧回合");
+                                            reconcile_log(&shared_state, "暂存队列超过上限 3，丢弃最旧回合");
                                         }
                                     } else {
                                         reconcile_log(
-                                            &data_root,
+                                            &shared_state,
                                             &format!(
                                                 "计数器重置 {}→{}：无有效帧可暂存（回填新回合 {} 帧）",
                                                 prev_value, frame.shots_fired_total, next_round_len
@@ -1745,7 +1761,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                         // 记录靶标消失与重生，保留中段空靶帧及末次计数更新。
                         if prev_bots_count > 0 && cur_bots_count == 0 {
                             reconcile_log(
-                                &data_root,
+                                &shared_state,
                                 &format!(
                                     "Bot 断流：{}→0（当前累计开火 {}，ring {} 帧）",
                                     prev_bots_count,
@@ -1755,7 +1771,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             );
                         } else if prev_bots_count == 0 && cur_bots_count > 0 {
                             reconcile_log(
-                                &data_root,
+                                &shared_state,
                                 &format!(
                                     "Bot 恢复：0→{}（当前累计开火 {}）",
                                     cur_bots_count, cur_shots_fired
@@ -1815,7 +1831,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                                 if force_rebuild_for_pid != Some(proc.pid) {
                                     force_rebuild_for_pid = Some(proc.pid);
                                     reconcile_log(
-                                        &data_root,
+                                        &shared_state,
                                         &format!(
                                             "采样断流看门狗触发：PID {} 连续 {} 次未读到有效帧，强制实时重建偏移缓存",
                                             proc.pid, consecutive_none_frames
@@ -1899,7 +1915,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             Ok(None) => scanned = true,
                             Err(std::sync::mpsc::TryRecvError::Empty) => break,
                             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                reconcile_log(&data_root, "扫描线程已断开，停止采集并提交已配对任务");
+                                reconcile_log(&shared_state, "扫描线程已断开，停止采集并提交已配对任务");
                                 scanner_failed = true;
                                 scanned = true;
                             }
@@ -1910,7 +1926,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             Ok(true) => {}
                             Ok(false) => break,
                             Err(()) => {
-                                reconcile_log(&data_root, "导出线程意外退出");
+                                reconcile_log(&shared_state, "导出线程意外退出");
                                 return;
                             }
                         }
@@ -1922,7 +1938,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             st.status = CollectorStatus::Exporting;
                         }
                         reconcile_log(
-                            &data_root,
+                            &shared_state,
                             &format!(
                                 "perf 到达：{} 官方 {}/{} ts={}（暂存队列 {}）",
                                 perf_summary.scenario_name,
@@ -1942,7 +1958,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                             prune_expired_rounds(&mut pending_completed_frames, now_epoch_ms);
                         if pruned > 0 {
                             reconcile_log(
-                                &data_root,
+                                &shared_state,
                                 &format!(
                                     "暂存队列淘汰过期回合 {} 个（剩余 {}）",
                                     pruned,
@@ -2004,7 +2020,7 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
             }
             drop(export_tx);
             if writer.join().is_err() {
-                reconcile_log(&data_root, "写盘线程异常退出");
+                reconcile_log(&shared_state, "写盘线程异常退出");
             }
         },
     )
@@ -2135,7 +2151,7 @@ fn run_live_capture_and_export_test(data_root: &Path, seconds: f64) {
         None,
         false,
     ) {
-        Ok(path) => {
+        Ok((path, _)) => {
             println!(
                 "[OK] Live session exported to: {}\n  Frames: {}, Avg Tick Read: {:.2} μs, Avg Jitter: {:.4} ms",
                 path.display(),
@@ -2549,6 +2565,67 @@ mod round_export_tests {
     }
 
     #[test]
+    fn export_job_keeps_report_and_reports_a_replay_conflict_in_its_save_root() {
+        let root = kovaaks_telemetry::temp_util::StagingTempDir::with_prefix("kw-replay-").unwrap();
+        let dir = root.path().join("custom/sessions");
+        let summary = OfficialPerfSummary {
+            scenario_name: "Demo".into(),
+            timestamp_utc: "2026-11-20T00:00:00Z".into(),
+            duration_sec: 1.0,
+            official_shots_fired: 1,
+            ..Default::default()
+        };
+        let (path, _) = save_session_report_json(
+            &dir,
+            &[],
+            Some(&summary),
+            RoundSensitivity::default(),
+            Some("demo"),
+            false,
+        )
+        .unwrap();
+        // 模拟同名侧车已被其他内容占用，主报告尚未写入。测试仅使用私有临时目录。
+        fs::remove_file(&path).unwrap();
+        let replay = path.with_extension("replay.json");
+        fs::write(&replay, "keep").unwrap();
+        let state = Arc::new(Mutex::new(AppSharedState {
+            active_sessions_dir: root.path().join("other/sessions"),
+            ..Default::default()
+        }));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(RoundExport {
+            dir,
+            frames: (0..=500)
+                .map(|i| WorldFrameSnapshot {
+                    cam_pos: [1.0; 3],
+                    active_bots_count: 1,
+                    ..sample(i as f64 * 2.0, 1, u32::from(i >= 100), 0)
+                })
+                .collect(),
+            summary,
+            round_id: "demo".into(),
+            sensitivity: None,
+            game_dir: Some(root.path().to_path_buf()),
+            start_cm: None,
+        })
+        .unwrap();
+        drop(tx);
+        export_rounds(rx, state.clone());
+        reconcile_log(&state, "退出");
+        let saved = state.lock().unwrap();
+        assert_eq!(saved.latest_exported_session.as_ref(), Some(&path));
+        let report: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(replay).unwrap(), "keep");
+        assert!(report["replay_file"].is_null());
+        assert!(saved.export_error.is_some());
+        let log = fs::read_to_string(root.path().join("custom/telemetry_reconcile.log")).unwrap();
+        assert!(log.contains("回放") && !log.contains(root.path().to_str().unwrap()));
+        let current = fs::read_to_string(root.path().join("other/telemetry_reconcile.log")).unwrap();
+        assert!(current.contains("退出") && !current.contains("回放"));
+        assert!(!root.path().join("output/telemetry_reconcile.log").exists());
+    }
+
+    #[test]
     fn same_second_exports_are_distinct_and_retry_is_idempotent() {
         let dir = kovaaks_telemetry::temp_util::StagingTempDir::with_prefix("kw-export-test-")
             .unwrap();
@@ -2568,6 +2645,7 @@ mod round_export_tests {
                 false,
             )
             .unwrap()
+            .0
         };
         let first = save("round-a");
         let second = save("round-b");
@@ -2808,6 +2886,41 @@ mod round_export_tests {
         assert!(keep_round_frame(&kill, true, true, &mut last));
         kill.timestamp_ms = 10_201.0;
         assert!(!keep_round_frame(&kill, true, false, &mut last));
+    }
+
+    #[test]
+    fn delayed_result_cannot_take_a_future_round() {
+        let future = |actor| {
+            CompletedRoundFrames::new(
+                0,
+                vec![sample(17_000.0, actor, 0, 0), sample(21_000.0, actor, 4, 1)],
+                0,
+            )
+        };
+        let perf = OfficialPerfSummary {
+            official_shots_fired: 60,
+            official_shots_hit: 50,
+            wall_end_epoch_ms: Some(10_000),
+            ..Default::default()
+        };
+        for mut queue in [VecDeque::new(), VecDeque::from([future(1)])] {
+            let count = queue.len();
+            let (picked, spare, used_live) =
+                take_round_for_perf(&mut queue, future(2), &perf, 21_000);
+            assert!(picked.is_none() && !used_live);
+            assert_eq!(queue.len(), count);
+            assert_eq!(span_shots(&spare), 4);
+        }
+        let old = CompletedRoundFrames::new(
+            0,
+            vec![sample(0.0, 1, 0, 0), sample(10_000.0, 1, 60, 50)],
+            0,
+        );
+        let mut queue = VecDeque::from([old]);
+        let (picked, spare, used_live) = take_round_for_perf(&mut queue, future(2), &perf, 21_000);
+        assert_eq!(picked.unwrap().counter_fired_span, 60);
+        assert!(!used_live && queue.is_empty());
+        assert_eq!(span_shots(&spare), 4);
     }
 
     #[test]
