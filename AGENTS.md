@@ -5,7 +5,7 @@
 本仓库为**公开源码仓库**，只维护源码、构建配置、测试套件、开源工具链脚本与开源展示文档；内部开发文档、项目路由（`PROJECT_INDEX.md`）、交接进度（`NOW.md`）、完整工程宪法、分域契约（`docs/contracts/`）、历史归档（`docs/archive/`）、QA 缺陷记录（`qa/`）及脱敏慢放样本统一单一维护在同级独立私有资料仓：
 
 - 私有仓库地址：`https://github.com/mc30137/Kovaaks-Telemetry-Private.git`
-- 推荐同级目录：`../Kovaaks-Telemetry-Private`（不使用双远端，不在私有仓重复存放源码）
+- 推荐同级目录：同一普通父目录 `Kovaaks/` 下并列存放 `Kovaaks/Kovaaks-Telemetry`（本公开源码仓）与 `Kovaaks/Kovaaks-Telemetry-Private`（即 `../Kovaaks-Telemetry-Private`，不使用双远端，不在私有仓重复存放源码；父目录 `Kovaaks/` 不初始化 Git）。
 
 授权的云端 / 本地 Agent 请先检出或读取 `../Kovaaks-Telemetry-Private/DUAL_REPO_WORKFLOW.md`、`PROJECT_INDEX.md` 与 `NOW.md`。
 
