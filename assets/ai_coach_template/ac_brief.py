@@ -24,6 +24,7 @@ import glob
 import json
 import math
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -231,13 +232,40 @@ def _fmt_streak_ms(v: Any) -> str:
     return f"{v / 1000.0:.2f}s"
 
 
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})?$"
+)
+
+
+def _parse_iso_to_utc_datetime(s: str) -> Optional[datetime]:
+    match = _ISO_TS_RE.fullmatch(s)
+    if not match:
+        return None
+    base, seconds, frac, offset = match.groups(default="")
+    # Python 3.8–3.10 仅接受 3 位或 6 位小数秒，统一截断到毫秒。
+    millis = (frac + "000")[:3]
+    if offset == "Z":
+        offset = "+00:00"
+    try:
+        dt = datetime.fromisoformat(f"{base}:{seconds or '00'}.{millis}{offset}")
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
 def local_time_iso(iso: Optional[str]) -> str:
     if not iso:
         return "—"
+    if not isinstance(iso, str):
+        return iso
+    dt = _parse_iso_to_utc_datetime(iso.strip())
+    if dt is None:
+        return iso
     try:
-        dt = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(CST)
-        return dt.strftime("%Y-%m-%d %H:%M")
-    except Exception:
+        return dt.astimezone(CST).strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OverflowError):
         return iso
 
 
@@ -1307,25 +1335,28 @@ def _route3_ts_to_epoch_ms(ts: Any) -> Optional[int]:
     （旧 .perf 直写）、数字+Z 的秒级兜底字符串；小于 1e11 的数值按秒解释。
     解析失败返回 None；文件 mtime 可用于列表排序，不能用于配对或回写。
     """
-    if ts is None:
+    if ts is None or isinstance(ts, bool):
         return None
     if isinstance(ts, (int, float)):
-        v = int(ts)
-        return v if v >= 100_000_000_000 else v * 1000
-    s = str(ts).strip()
-    if not s:
+        if ts < 0 or (isinstance(ts, float) and not math.isfinite(ts)):
+            return None
+        return int(ts * 1000 if ts < 100_000_000_000 else ts)
+    if not isinstance(ts, str):
         return None
+    s = ts.strip()
     core = s[:-1] if s.endswith("Z") else s
-    if core.isdigit():
-        v = int(core)
+    if core and core.isascii() and core.isdigit():
+        try:
+            v = int(core)
+        except ValueError:
+            return None
         return v if v >= 100_000_000_000 else v * 1000
-    try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return int(dt.timestamp() * 1000)
-    except ValueError:
+    dt = _parse_iso_to_utc_datetime(s)
+    if dt is None:
         return None
+    delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    ms = (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
+    return ms if ms >= 0 else None
 
 
 def _route3_integrity_conflict(ic: Dict[str, Any]) -> bool:

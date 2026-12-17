@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "assets" / "ai_coach_template"), str(ROOT)]
+import ac_brief
 import kovaaks_mcp_server as mcp
 
 CONTRACTS_DIR = ROOT / "tests" / "fixtures" / "contracts"
@@ -44,6 +45,28 @@ class TimestampContractTests(unittest.TestCase):
                 res = mcp._report_start_ms(case["input"])
                 normalized = res if res is not None and res >= 0 else None
                 self.assertEqual(normalized, case["report_ms"])
+
+    def test_ac_brief_timestamp_matches_fixture(self):
+        for case in load_fixture("timestamps_v1.json")["cases"]:
+            with self.subTest(case_id=case["id"]):
+                self.assertEqual(
+                    ac_brief._route3_ts_to_epoch_ms(case["input"]), case["report_ms"]
+                )
+
+    def test_ac_brief_timestamp_rejects_bool(self):
+        for value in (True, False):
+            with self.subTest(value=value):
+                self.assertIsNone(ac_brief._route3_ts_to_epoch_ms(value))
+
+    def test_ac_brief_local_time_iso(self):
+        for iso, expected in (
+            ("2023-11-14T22:13:20.5Z", "2023-11-15 06:13"),
+            ("2023-11-14T22:13:20", "2023-11-15 06:13"),
+            (" invalid ", " invalid "),
+            ("", "—"),
+        ):
+            with self.subTest(iso=iso):
+                self.assertEqual(ac_brief.local_time_iso(iso), expected)
 
     def test_replay_identity_matches_fixture(self):
         fixture = load_fixture("replay_identity_v1.json")
