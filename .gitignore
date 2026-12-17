@@ -18,7 +18,17 @@ telemetry_settings.json
 
 # Agent 本地记忆与临时交付包
 .workbuddy/
-Gemini-UI-上传包/
+/Gemini-*/
+
+# 运行时图形驱动空目录 / 日志与 QA 脚本生成产物
+/NVIDIA Corporation/
+/qa/last_gate_report.json
+/qa/sce_census_report.json
+/qa/sce_census_report.md
+/qa/playlist_scenario_index.json
+/qa/playlist_scenario_index.md
+/qa/steam_console_download_commands.txt
+/qa/logs/
 
 # Python bytecode cache
 __pycache__/
