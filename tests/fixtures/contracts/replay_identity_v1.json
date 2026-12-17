@@ -1,0 +1,215 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "accept_exact_match",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "test.replay.json",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": 1700000000000,
+        "duration_ms": 8,
+        "frame_count": 2
+      },
+      "accepted": true,
+      "expected_source": "same_dir"
+    },
+    {
+      "id": "accept_offset_timestamp",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.5+08:00",
+      "replay_file": "offset.replay.json",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": 1699971200500,
+        "duration_ms": 8,
+        "frame_count": 2
+      },
+      "accepted": true,
+      "expected_source": "same_dir"
+    },
+    {
+      "id": "reject_start_plus_1ms",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "plus1.replay.json",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": 1700000000001,
+        "duration_ms": 8,
+        "frame_count": 2
+      },
+      "accepted": false,
+      "expected_source": "rejected"
+    },
+    {
+      "id": "reject_start_plus_1000ms",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "plus1000.replay.json",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": 1700000001000,
+        "duration_ms": 8,
+        "frame_count": 2
+      },
+      "accepted": false,
+      "expected_source": "rejected"
+    },
+    {
+      "id": "reject_scenario_mismatch",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "scenario.replay.json",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu Small",
+        "session_start_utc_ms": 1700000000000,
+        "duration_ms": 8,
+        "frame_count": 2
+      },
+      "accepted": false,
+      "expected_source": "rejected"
+    },
+    {
+      "id": "reject_wrong_version",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "version.replay.json",
+      "sidecar": {
+        "replay_version": "0.5.1",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": 1700000000000,
+        "duration_ms": 8,
+        "frame_count": 2
+      },
+      "accepted": false,
+      "expected_source": "rejected"
+    },
+    {
+      "id": "reject_frames_zero",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "frames0.replay.json",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": 1700000000000,
+        "duration_ms": 8,
+        "frame_count": 0
+      },
+      "accepted": false,
+      "expected_source": "rejected"
+    },
+    {
+      "id": "reject_frames_one",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "frames1.replay.json",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": 1700000000000,
+        "duration_ms": 8,
+        "frame_count": 1
+      },
+      "accepted": false,
+      "expected_source": "rejected"
+    },
+    {
+      "id": "reject_duration_zero",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "duration0.replay.json",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": 1700000000000,
+        "duration_ms": 0,
+        "frame_count": 2
+      },
+      "accepted": false,
+      "expected_source": "rejected"
+    },
+    {
+      "id": "reject_illegal_suffix",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "notes.txt",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": 1700000000000,
+        "duration_ms": 8,
+        "frame_count": 2
+      },
+      "accepted": false,
+      "expected_source": "rejected"
+    },
+    {
+      "id": "reject_path_traversal",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "../a.replay.json",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": 1700000000000,
+        "duration_ms": 8,
+        "frame_count": 2
+      },
+      "accepted": false,
+      "expected_source": "rejected"
+    },
+    {
+      "id": "reject_start_bool_true",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "booltrue.replay.json",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": true,
+        "duration_ms": 8,
+        "frame_count": 2
+      },
+      "accepted": false,
+      "expected_source": "rejected"
+    },
+    {
+      "id": "reject_start_bool_false",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "boolfalse.replay.json",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": false,
+        "duration_ms": 8,
+        "frame_count": 2
+      },
+      "accepted": false,
+      "expected_source": "rejected"
+    },
+    {
+      "id": "reject_start_float",
+      "scenario_name": "Pasu",
+      "timestamp_utc": "2023-11-14T22:13:20.000Z",
+      "replay_file": "float.replay.json",
+      "sidecar": {
+        "replay_version": "1.0.0",
+        "scenario_name": "Pasu",
+        "session_start_utc_ms": 1700000000000.0,
+        "duration_ms": 8,
+        "frame_count": 2
+      },
+      "accepted": false,
+      "expected_source": "rejected"
+    }
+  ]
+}

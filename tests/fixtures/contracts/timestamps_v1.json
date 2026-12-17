@@ -1,0 +1,293 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "iso_utc_z",
+      "input": "2023-11-14T22:13:20Z",
+      "perf_ms": 1700000000000,
+      "report_ms": 1700000000000
+    },
+    {
+      "id": "iso_utc_plus_zero",
+      "input": "2023-11-14T22:13:20+00:00",
+      "perf_ms": 1700000000000,
+      "report_ms": 1700000000000
+    },
+    {
+      "id": "iso_utc_minus_zero",
+      "input": "2023-11-14T22:13:20-00:00",
+      "perf_ms": 1700000000000,
+      "report_ms": 1700000000000
+    },
+    {
+      "id": "iso_utc_no_timezone",
+      "input": "2023-11-14T22:13:20",
+      "perf_ms": 1700000000000,
+      "report_ms": 1700000000000
+    },
+    {
+      "id": "iso_space_separator_z",
+      "input": "2023-11-14 22:13:20Z",
+      "perf_ms": 1700000000000,
+      "report_ms": 1700000000000
+    },
+    {
+      "id": "iso_epoch_zero",
+      "input": "1970-01-01T00:00:00Z",
+      "perf_ms": 0,
+      "report_ms": 0
+    },
+    {
+      "id": "iso_y2k",
+      "input": "2000-01-01T00:00:00Z",
+      "perf_ms": 946684800000,
+      "report_ms": 946684800000
+    },
+    {
+      "id": "iso_leap_day_2024",
+      "input": "2024-02-29T00:00:00Z",
+      "perf_ms": 1709164800000,
+      "report_ms": 1709164800000
+    },
+    {
+      "id": "iso_year_end_2023",
+      "input": "2023-12-31T23:59:59Z",
+      "perf_ms": 1704067199000,
+      "report_ms": 1704067199000
+    },
+    {
+      "id": "iso_year_end_1999",
+      "input": "1999-12-31T23:59:59Z",
+      "perf_ms": 946684799000,
+      "report_ms": 946684799000
+    },
+    {
+      "id": "iso_year_start_2023",
+      "input": "2023-01-01T00:00:00Z",
+      "perf_ms": 1672531200000,
+      "report_ms": 1672531200000
+    },
+    {
+      "id": "frac_0_digits",
+      "input": "2023-11-14 22:13:20",
+      "perf_ms": 1700000000000,
+      "report_ms": 1700000000000
+    },
+    {
+      "id": "frac_1_digit",
+      "input": "2023-11-14T22:13:20.5Z",
+      "perf_ms": 1700000000500,
+      "report_ms": 1700000000500
+    },
+    {
+      "id": "frac_2_digits",
+      "input": "2023-11-14T22:13:20.12Z",
+      "perf_ms": 1700000000120,
+      "report_ms": 1700000000120
+    },
+    {
+      "id": "frac_3_digits",
+      "input": "2023-11-14T22:13:20.123Z",
+      "perf_ms": 1700000000123,
+      "report_ms": 1700000000123
+    },
+    {
+      "id": "frac_4_digits",
+      "input": "2023-11-14T22:13:20.1234Z",
+      "perf_ms": 1700000000123,
+      "report_ms": 1700000000123
+    },
+    {
+      "id": "frac_6_digits",
+      "input": "2023-11-14T22:13:20.123456Z",
+      "perf_ms": 1700000000123,
+      "report_ms": 1700000000123
+    },
+    {
+      "id": "frac_7_digits",
+      "input": "2023-11-14T22:13:20.1234567Z",
+      "perf_ms": 1700000000123,
+      "report_ms": 1700000000123
+    },
+    {
+      "id": "frac_9_digits",
+      "input": "2023-11-14T22:13:20.123456789Z",
+      "perf_ms": 1700000000123,
+      "report_ms": 1700000000123
+    },
+    {
+      "id": "frac_no_timezone",
+      "input": "2023-11-14T22:13:20.5",
+      "perf_ms": 1700000000500,
+      "report_ms": 1700000000500
+    },
+    {
+      "id": "frac_plus_zero",
+      "input": "2023-11-14T22:13:20.123+00:00",
+      "perf_ms": 1700000000123,
+      "report_ms": 1700000000123
+    },
+    {
+      "id": "frac_space_separator_z",
+      "input": "2023-11-14 22:13:20.5Z",
+      "perf_ms": 1700000000500,
+      "report_ms": 1700000000500
+    },
+    {
+      "id": "tz_plus_08",
+      "input": "2023-11-14T22:13:20+08:00",
+      "perf_ms": null,
+      "report_ms": 1699971200000
+    },
+    {
+      "id": "tz_minus_05",
+      "input": "2023-11-14T22:13:20-05:00",
+      "perf_ms": null,
+      "report_ms": 1700018000000
+    },
+    {
+      "id": "tz_plus_08_cross_day",
+      "input": "2023-11-14T02:30:00+08:00",
+      "perf_ms": null,
+      "report_ms": 1699900200000
+    },
+    {
+      "id": "tz_minus_05_cross_day",
+      "input": "2023-11-14T23:30:00-05:00",
+      "perf_ms": null,
+      "report_ms": 1700022600000
+    },
+    {
+      "id": "tz_plus_05_30",
+      "input": "2023-11-14T22:13:20+05:30",
+      "perf_ms": null,
+      "report_ms": 1699980200000
+    },
+    {
+      "id": "tz_minus_03_30",
+      "input": "2023-11-14T22:13:20-03:30",
+      "perf_ms": null,
+      "report_ms": 1700012600000
+    },
+    {
+      "id": "tz_plus_14",
+      "input": "2023-11-14T23:59:59+14:00",
+      "perf_ms": null,
+      "report_ms": 1699955999000
+    },
+    {
+      "id": "tz_minus_12",
+      "input": "2023-11-14T22:13:20-12:00",
+      "perf_ms": null,
+      "report_ms": 1700043200000
+    },
+    {
+      "id": "tz_fractional_plus_08",
+      "input": "2023-11-14T22:13:20.5+08:00",
+      "perf_ms": null,
+      "report_ms": 1699971200500
+    },
+    {
+      "id": "numeric_seconds",
+      "input": "1700000000",
+      "perf_ms": null,
+      "report_ms": 1700000000000
+    },
+    {
+      "id": "numeric_milliseconds",
+      "input": "1700000000000",
+      "perf_ms": null,
+      "report_ms": 1700000000000
+    },
+    {
+      "id": "numeric_seconds_z",
+      "input": "1700000000Z",
+      "perf_ms": null,
+      "report_ms": 1700000000000
+    },
+    {
+      "id": "numeric_below_millis_threshold",
+      "input": "99999999999",
+      "perf_ms": null,
+      "report_ms": 99999999999000
+    },
+    {
+      "id": "numeric_at_millis_threshold",
+      "input": "100000000000",
+      "perf_ms": null,
+      "report_ms": 100000000000
+    },
+    {
+      "id": "numeric_zero",
+      "input": "0",
+      "perf_ms": null,
+      "report_ms": 0
+    },
+    {
+      "id": "numeric_one",
+      "input": "1",
+      "perf_ms": null,
+      "report_ms": 1000
+    },
+    {
+      "id": "invalid_empty",
+      "input": "",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "invalid_spaces",
+      "input": "   ",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "invalid_word",
+      "input": "invalid",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "invalid_not_a_date_timestamp",
+      "input": "not-a-date TimeStamp",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "invalid_month_13",
+      "input": "2023-13-01T00:00:00Z",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "invalid_hour_25",
+      "input": "2023-01-01T25:00:00Z",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "invalid_minute_60",
+      "input": "2023-01-01T00:60:00Z",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "invalid_pre_epoch",
+      "input": "1969-12-31T23:59:59Z",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "invalid_non_ascii",
+      "input": "2023年11月14日T22:13:20Z",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "invalid_slash_date",
+      "input": "2023/11/14 22:13:20",
+      "perf_ms": null,
+      "report_ms": null
+    }
+  ]
+}
