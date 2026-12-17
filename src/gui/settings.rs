@@ -1559,50 +1559,67 @@ mod tests {
         let coach_dir = ai_coach_dir_for_save_dir(&save_dir);
         assert_eq!(coach_dir.file_name().unwrap().to_str().unwrap(), "AI Coach");
         assert_eq!(rep1.ai_coach_dir, coach_dir);
-        for req in [
-            "AGENTS.md",
-            "CLAUDE.md",
-            "DATA_SCHEMA.md",
-            "ac_brief.py",
-            "kinematics.py",
-            "perf_parser.py",
-            "sce_parser.py",
-            "sources.py",
-            "recorder.py",
-            "make-brief.bat",
-            "recorder_ctl.bat",
+        let assert_template = |name: &str, template: &str| {
+            let path = coach_dir.join(name);
+            assert!(path.is_file(), "缺少 {name}");
+            let actual = fs::read_to_string(path).unwrap();
+            assert_eq!(
+                actual.replace("\r\n", "\n"),
+                template.replace("\r\n", "\n"),
+                "{name} 与内嵌模板不一致"
+            );
+        };
+        for (name, template) in [
+            ("AGENTS.md", TPL_AGENTS_MD),
+            ("CLAUDE.md", TPL_CLAUDE_MD),
+            ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
+            ("ac_brief.py", TPL_AC_BRIEF_PY),
+            ("kinematics.py", TPL_KINEMATICS_PY),
+            ("perf_parser.py", TPL_PERF_PARSER_PY),
+            ("sce_parser.py", TPL_SCE_PARSER_PY),
+            ("sources.py", TPL_SOURCES_PY),
+            ("recorder.py", TPL_RECORDER_PY),
+            ("make-brief.bat", TPL_MAKE_BRIEF_BAT),
+            ("recorder_ctl.bat", TPL_RECORDER_CTL_BAT),
         ] {
-            assert!(coach_dir.join(req).is_file(), "缺少 {}", req);
+            assert_template(name, template);
         }
-        assert!(coach_dir.join("state").join("coach_state.json").is_file());
-        assert!(coach_dir
-            .join("exported_sessions")
-            .join("manifest.json")
-            .is_file());
-        assert!(coach_dir.join("memory").join("player_profile.md").is_file());
-        assert!(coach_dir.join("memory").join("coaching_log.md").is_file());
 
-        // 模拟本地 Agent 或用户迁入已有分析状态与记忆日志，再次生成不得覆盖
-        let state_path = coach_dir.join("state").join("coach_state.json");
-        let log_path = coach_dir.join("memory").join("coaching_log.md");
-        fs::write(
-            &state_path,
-            r#"{"schema_version":1,"analyzed":{"a.json":{}}}"#,
-        )
-        .unwrap();
-        fs::write(&log_path, "# 历史教练记录\n- kept").unwrap();
+        // 二次生成应修复漂移的托管脚本，并原样保留用户状态与记忆。
+        fs::write(coach_dir.join("ac_brief.py"), "# drifted runtime copy\n").unwrap();
+        let user_files = [
+            (
+                "state/coach_state.json",
+                r#"{"schema_version":1,"analyzed":{"a.json":{}}}"#,
+            ),
+            (
+                "exported_sessions/manifest.json",
+                r#"{"sessions":["a.json"]}"#,
+            ),
+            ("memory/coaching_log.md", "# 历史教练记录\n- kept"),
+            ("memory/player_profile.md", "# 玩家档案\r\n- 纯指握\r\n"),
+        ];
+        for (name, content) in user_files {
+            let path = coach_dir.join(name);
+            assert!(path.is_file(), "缺少 {name}");
+            fs::write(path, content).unwrap();
+        }
 
         let rep2 = scaffold_ai_coach_workspace(&save_dir).expect("二次生成应成功");
         assert!(rep2.updated_files.contains(&"AGENTS.md".to_string()));
         assert!(rep2.updated_files.contains(&"ac_brief.py".to_string()));
-        assert!(rep2
-            .preserved_files
-            .contains(&"state/coach_state.json".to_string()));
-        assert!(rep2
-            .preserved_files
-            .contains(&"memory/coaching_log.md".to_string()));
-        assert!(fs::read_to_string(&state_path).unwrap().contains("a.json"));
-        assert!(fs::read_to_string(&log_path).unwrap().contains("kept"));
+        assert_template("ac_brief.py", TPL_AC_BRIEF_PY);
+        for (name, content) in user_files {
+            assert!(
+                rep2.preserved_files.iter().any(|file| file == name),
+                "{name}"
+            );
+            assert_eq!(
+                fs::read_to_string(coach_dir.join(name)).unwrap(),
+                content,
+                "{name}"
+            );
+        }
 
         let checks = inspect_ai_coach_workspace(&save_dir);
         assert!(checks.iter().all(|(_, ok)| *ok));

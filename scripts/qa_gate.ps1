@@ -158,7 +158,7 @@ if ($missingTools.Count -gt 0) {
 # ---------------------------------------------------------------------------
 # 2. 静态检查 A：QA 自有 Rust 测试文件格式
 # ---------------------------------------------------------------------------
-$qaRustFiles = @(
+$qaRustExpected = @(
     'tests\seed_mutation_stress_test.rs',
     'tests\sce_bulk_parse_test.rs',
     'tests\redteam_attack_test.rs',
@@ -166,12 +166,23 @@ $qaRustFiles = @(
     'tests\redteam_mechanism_switch_test.rs',
     'tests\qa_probe_audit.rs',
     'tests\qa_probe_tray_reentrancy.rs'
-) | Where-Object { Test-Path $_ }
+)
+$qaRustMissing = @($qaRustExpected | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+$qaRustFiles = @($qaRustExpected | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+$rustDetail = "files=" + ($qaRustFiles -join ',')
+if ($qaRustMissing.Count -gt 0) {
+    $rustDetail += "; missing=" + ($qaRustMissing -join ',')
+    Write-Host ("  [FAIL] 必检 QA Rust 测试文件缺失：{0}" -f ($qaRustMissing -join ', '))
+    $script:overallFail = $true
+}
 
 Invoke-GateStep -Name '2. 静态检查 · rustfmt --check（QA 自有测试文件）' `
     -LogName 'gate_rustfmt.log' `
-    -Detail ("files=" + ($qaRustFiles -join ',')) `
-    -Action { rustfmt --check --edition 2021 @qaRustFiles } | Out-Null
+    -Detail $rustDetail `
+    -Action {
+        if ($qaRustFiles.Count -eq 0) { throw '必检 QA Rust 测试文件全部缺失' }
+        rustfmt --check --edition 2021 @qaRustFiles
+    } | Out-Null
 
 # ---------------------------------------------------------------------------
 # 3. 静态检查 B：Python 字节码编译（全量必检 .py）
@@ -272,6 +283,13 @@ Invoke-GateStep -Name '3. 静态检查 · py_compile（全量必检 Python 脚�
 Invoke-GateStep -Name '4. Python 单元测试 · py -m unittest discover -s qa' `
     -LogName 'gate_py_unittest.log' `
     -Action { py -m unittest discover -s qa -p "test_*.py" -v } | Out-Null
+
+# ---------------------------------------------------------------------------
+# 4b. Coach 模板与运行目录内容同步检查（阻断；无运行时目录时跳过）
+# ---------------------------------------------------------------------------
+Invoke-GateStep -Name '4b. 模板同步检查 · check_coach_template_sync.ps1' `
+    -LogName 'gate_template_sync.log' `
+    -Action { powershell -NoProfile -ExecutionPolicy Bypass -File 'scripts\check_coach_template_sync.ps1' -AllowMissingRuntime } | Out-Null
 
 # ---------------------------------------------------------------------------
 # 5. Linter：clippy（默认不阻断）
