@@ -2,7 +2,9 @@
 
 基于 **500Hz 只读外部进程内存采样 + 1000Hz Windows RawInput 鼠标增量监听** 的 KovaaK's（`FPSAimTrainer-Win64-Shipping.exe`）3D 靶面空间投影、瞄准生物力学可视化与本地 AI Coach 数据导出桌面工具（Rust + `eframe` / `egui`）。
 
-![KovaaK’s Telemetry 界面设计稿（模拟数据）](docs/screenshots/apple_ui_shell.png)
+![v1.4.7 概览：最近训练项目、训练日历和分数趋势](docs/screenshots/v1.4.7-overview.png)
+
+*v1.4.7 概览页。截图由该版本的界面代码离屏渲染，使用合成训练记录，未连接游戏。*
 
 ---
 
@@ -52,11 +54,21 @@
 
 ## 界面预览
 
-以下为模拟数据的设计稿，非个人训练记录，实际界面以发布版为准。
+展开可查看 v1.4.7 的历史记录和评分页面。两图与上方概览使用同一组示例对局。
 
-| 主题示例 | 组件示例 |
-| :---: | :---: |
-| ![主题示例](docs/screenshots/apple_ui_shell_fitness_ice.png) | ![组件示例](docs/screenshots/apple_ui_components.png) |
+<details>
+<summary>历史记录：查看单局详情，对照同项目的近期趋势</summary>
+
+![v1.4.7 历史记录：同项目近期趋势、所选对局的指标与右侧对局列表](docs/screenshots/v1.4.7-history.png)
+
+</details>
+
+<details>
+<summary>评分：查看本局的训练重点和能力雷达图</summary>
+
+![v1.4.7 评分：当前对局的训练重点、综合评分与能力雷达图](docs/screenshots/v1.4.7-rating.png)
+
+</details>
 
 ---
 
