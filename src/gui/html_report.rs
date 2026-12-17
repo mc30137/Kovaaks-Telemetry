@@ -48,12 +48,20 @@ fn sanitize_report_filename(s: &str) -> String {
     }
 }
 
-fn build_radar_svg(insights: &LocalSessionInsights) -> String {
+fn build_radar_svg(insights: &LocalSessionInsights, lang: UiLang) -> String {
     let cx = 150.0_f32;
     let cy = 135.0_f32;
     let r_max = 88.0_f32;
-    let n = insights.dimensions.len().max(3);
+    let n = insights.dimensions.len();
     let mut svg = String::from(r#"<svg viewBox="0 0 300 270" class="radar-svg">"#);
+    if n < 3 {
+        let _ = write!(
+            svg,
+            r#"<text x="150" y="135" text-anchor="middle" fill="currentColor" font-size="12">{}</text></svg>"#,
+            tr(lang, "有效分项不足三项，详见下方。", "Fewer than 3 axes. See details below.")
+        );
+        return svg;
+    }
 
     for ring in [0.25_f32, 0.50, 0.75, 1.0] {
         let mut pts = String::new();
@@ -216,7 +224,7 @@ pub(crate) fn generate_standalone_html_report(
         meta.scenario_name,
         tr(lang, "3D 遥测战报", "3D Telemetry Report")
     );
-    let radar_svg = build_radar_svg(insights);
+    let radar_svg = build_radar_svg(insights, lang);
     let target_svg = build_target_plane_svg(report);
 
     let sens_chip = match meta.sensitivity.as_ref() {
@@ -490,7 +498,11 @@ function filterShots(mode) {{
         theme_btn = tr(lang, "切换明暗主题", "Toggle Theme"),
         overall_score = insights.overall_score,
         overall_grade = escape_html(insights.overall_grade),
-        score_title = tr(lang, "应用内六维综合表现", "In-App 6-Axis Summary"),
+        score_title = format_args!(
+            "{} · {}/6",
+            tr(lang, "综合表现 · 有效分项", "Summary · Measured Axes"),
+            insights.dimensions.len()
+        ),
         score_note = tr(
             lang,
             "提示：该评分仅用于便携离线战报展示，导出给本地 AI Agent 的 JSON 不含主观评分。",
@@ -556,6 +568,28 @@ mod tests {
     use super::*;
     use crate::gui::local_insights::compute_local_session_insights;
     use crate::types::SessionMeta;
+
+    #[test]
+    fn radar_requires_three_measured_axes() {
+        let mut rep = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            ..Default::default()
+        };
+        rep.session_meta.integrity_check.telemetry_shots_fired = 50;
+        rep.tracking_analysis.applicable = true;
+        rep.tracking_analysis.time_on_target_pct = 100.0;
+        rep.tracking_analysis.steady_state_rmse_deg = 0.5;
+        for lang in [UiLang::Zh, UiLang::En] {
+            for (gain, axes) in [(0.0, 2), (1.0, 3)] {
+                rep.tracking_analysis.velocity_gain_mean = gain;
+                let ins = compute_local_session_insights(&rep, None, "palm", lang);
+                let html = generate_standalone_html_report(&rep, &ins, lang);
+                assert!(html.contains(&format!("{axes}/6")));
+                assert_eq!(html.matches(r#"class="dim-card""#).count(), axes);
+                assert_eq!(build_radar_svg(&ins, lang).contains("<polygon"), axes >= 3);
+            }
+        }
+    }
 
     #[test]
     fn test_generate_standalone_html_report_structure_and_escaping() {
