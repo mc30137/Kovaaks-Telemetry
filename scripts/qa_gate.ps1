@@ -61,8 +61,14 @@ function Invoke-GateStep {
     Write-Banner $Name
     $log = Join-Path $logDir $LogName
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $null = & $Action 2>&1 | Tee-Object -FilePath $log
-    $code = $LASTEXITCODE
+    $global:LASTEXITCODE = 0
+    try {
+        $null = & $Action 2>&1 | Tee-Object -FilePath $log
+        $code = $LASTEXITCODE
+    } catch {
+        $_ | Out-File -FilePath $log -Append -Encoding UTF8
+        $code = 1
+    }
     $sw.Stop()
 
     $status = if ($code -eq 0) { 'PASS' } else { 'FAIL' }
@@ -95,19 +101,56 @@ foreach ($tool in @(
     )) {
     $key = $tool.key
     try {
-        $v = (& $tool.exe @($tool.args) 2>&1 | Select-Object -First 1)
-        $toolchain[$key] = "$v"
-        Write-Host ("  {0,-8} {1}" -f $key, $v)
+        $global:LASTEXITCODE = 0
+        $toolOut = (& $tool.exe @($tool.args) 2>&1)
+        $toolExit = $LASTEXITCODE
+        $v = ($toolOut | Select-Object -First 1)
+        if ($toolExit -ne 0 -or [string]::IsNullOrWhiteSpace("$v")) {
+            $toolchain[$key] = 'MISSING'
+            Write-Host ("  {0,-8} MISSING" -f $key)
+        } else {
+            $toolchain[$key] = "$v"
+            Write-Host ("  {0,-8} {1}" -f $key, $v)
+        }
     } catch {
         $toolchain[$key] = 'MISSING'
         Write-Host ("  {0,-8} MISSING" -f $key)
     }
 }
+$rustcHostOk = $false
+if ($toolchain['rustc'] -ne 'MISSING') {
+    try {
+        $global:LASTEXITCODE = 0
+        $rustcVv = (& rustc -Vv 2>&1)
+        $rustcVvText = ($rustcVv | Out-String)
+        $rustcHostLine = @($rustcVv | ForEach-Object { "$_" } | Where-Object { $_ -match '^host:\s*' } | Select-Object -First 1)
+        $rustcHostOk = ($rustcVvText -match 'x86_64-pc-windows-gnu')
+        if ($rustcHostLine.Count -gt 0) {
+            $toolchain['rustc_host'] = $rustcHostLine[0].Trim()
+        } else {
+            $toolchain['rustc_host'] = 'UNKNOWN'
+        }
+        $toolchain['rustc_target_ok'] = $rustcHostOk
+        Write-Host ("  rustc -Vv {0}（x86_64-pc-windows-gnu={1}）" -f $toolchain['rustc_host'], $rustcHostOk)
+        if (-not $rustcHostOk) {
+            Write-Host '  [WARN] rustc -Vv 未包含 x86_64-pc-windows-gnu，请确认锁定的 GNU 工具链'
+        }
+    } catch {
+        $toolchain['rustc_host'] = 'UNAVAILABLE'
+        $toolchain['rustc_target_ok'] = $false
+        Write-Host '  rustc -Vv 获取失败'
+    }
+}
 $branch = (git rev-parse --abbrev-ref HEAD 2>$null)
 $head = (git rev-parse --short HEAD 2>$null)
 Write-Host ("  branch   {0} @ {1}" -f $branch, $head)
-if ($toolchain['cargo'] -eq 'MISSING') {
-    Write-Error 'cargo 不可用：门禁无法继续（请确认 %USERPROFILE%\.cargo\bin 存在）'
+$missingTools = New-Object System.Collections.Generic.List[string]
+foreach ($requiredTool in @('cargo', 'rustc', 'rustfmt', 'python')) {
+    if ($toolchain[$requiredTool] -eq 'MISSING') { $missingTools.Add($requiredTool) }
+}
+if (-not $SkipClippy -and $toolchain['clippy'] -eq 'MISSING') { $missingTools.Add('clippy') }
+if ($missingTools.Count -gt 0) {
+    Write-Error ("工具链缺失：{0}；门禁无法继续" -f ($missingTools -join ', '))
     exit 2
 }
 
@@ -132,19 +175,27 @@ Invoke-GateStep -Name '2. 静态检查 · rustfmt --check（QA 自有测试文�
 # ---------------------------------------------------------------------------
 # 3. 静态检查 B：Python 字节码编译
 # ---------------------------------------------------------------------------
-$pyFiles = @(
+$pyRequired = @(
     'qa\sce_census.py',
     'scripts\sync_playlist_scenarios.py',
-    'assets\ai_coach_template\ac_brief.py',
+    'assets\ai_coach_template\ac_brief.py'
+)
+$pyOptional = @(
     'output\ai coach\ac_brief.py'
 )
 # 入库报告必须如实记录「被跳过的文件」，不得因 `Test-Path` 过滤而静默漏检
-$pyMissing = @($pyFiles | Where-Object { -not (Test-Path $_) })
-$pyFiles = @($pyFiles | Where-Object { Test-Path $_ })
+$pyRequiredMissing = @($pyRequired | Where-Object { -not (Test-Path $_) })
+$pyOptionalMissing = @($pyOptional | Where-Object { -not (Test-Path $_) })
+$pyFiles = @(@($pyRequired + $pyOptional) | Where-Object { Test-Path $_ })
 
 $pyDetail = "files=" + ($pyFiles -join ',')
-if ($pyMissing.Count -gt 0) {
-    $pyDetail += "; missing=" + ($pyMissing -join ',')
+if ($pyRequiredMissing.Count -gt 0) {
+    $pyDetail += "; required_missing=" + ($pyRequiredMissing -join ',')
+    Write-Host ("  [FAIL] 必检 Python 文件缺失：{0}" -f ($pyRequiredMissing -join ', '))
+    $script:overallFail = $true
+}
+if ($pyOptionalMissing.Count -gt 0) {
+    $pyDetail += "; optional_missing=" + ($pyOptionalMissing -join ',')
 }
 
 Invoke-GateStep -Name '3. 静态检查 · py_compile（QA 脚本 + ac_brief 双副本）' `
@@ -159,13 +210,17 @@ $clippyWarnings = -1
 if ($SkipClippy) {
     Write-Banner '4. Linter · clippy（已按 -SkipClippy 跳过）'
 } else {
-    $env:CARGO_TARGET_DIR = 'target\gate-clippy'
-    $null = Invoke-GateStep -Name '4. Linter · cargo clippy --all-targets' `
-        -LogName 'gate_clippy.log' `
-        -Blocking ([bool]$StrictClippy) `
-        -Detail "baseline=$ClippyBaseline strict=$StrictClippy" `
-        -Action { cargo clippy --all-targets --message-format=short }
-    $env:CARGO_TARGET_DIR = $null
+    $prevTargetDir = $env:CARGO_TARGET_DIR
+    try {
+        $env:CARGO_TARGET_DIR = 'target\gate-clippy'
+        $null = Invoke-GateStep -Name '4. Linter · cargo clippy --locked --all-targets' `
+            -LogName 'gate_clippy.log' `
+            -Blocking ([bool]$StrictClippy) `
+            -Detail "baseline=$ClippyBaseline strict=$StrictClippy" `
+            -Action { cargo clippy --locked --all-targets --message-format=short }
+    } finally {
+        $env:CARGO_TARGET_DIR = $prevTargetDir
+    }
 
     $clippyLog = Join-Path $logDir 'gate_clippy.log'
     if (Test-Path $clippyLog) {
@@ -192,7 +247,7 @@ if ($SkipClippy) {
 # ---------------------------------------------------------------------------
 Invoke-GateStep -Name '5. 全量回归 · cargo test（单测 + 集成 + 离线压测）' `
     -LogName 'gate_cargo_test.log' `
-    -Action { cargo test } | Out-Null
+    -Action { cargo test --locked } | Out-Null
 
 $testTotals = [ordered]@{ passed = 0; failed = 0; ignored = 0; suites = 0 }
 $testLog = Join-Path $logDir 'gate_cargo_test.log'
@@ -241,7 +296,7 @@ foreach ($suite in @('sce_bulk_parse_test', 'seed_mutation_stress_test')) {
         -LogName "gate_probes_$suite.log" `
         -Blocking $false `
         -Detail '命中真实缺陷的探针保持 #[ignore]，失败不判定门禁失败' `
-        -Action { cargo test --test $suite -- --ignored --nocapture }
+        -Action { cargo test --locked --test $suite -- --ignored --nocapture }
 
     $probeLog = Join-Path $logDir "gate_probes_$suite.log"
     if (Test-Path $probeLog) {
@@ -260,14 +315,18 @@ foreach ($suite in @('sce_bulk_parse_test', 'seed_mutation_stress_test')) {
 # 8. 可选：隔离 target 下的 release 构建（零警告门禁）
 # ---------------------------------------------------------------------------
 if ($ReleaseBuild) {
-    $env:CARGO_TARGET_DIR = 'target\gate-release'
-    Invoke-GateStep -Name '8. release 构建 · kovaaks-telemetry（隔离 target）' `
-        -LogName 'gate_release_main.log' `
-        -Action { cargo build --release --bin kovaaks-telemetry } | Out-Null
-    Invoke-GateStep -Name '8. release 构建 · dump-inspector（隔离 target）' `
-        -LogName 'gate_release_inspector.log' `
-        -Action { cargo build --release --bin dump-inspector } | Out-Null
-    $env:CARGO_TARGET_DIR = $null
+    $prevTargetDir = $env:CARGO_TARGET_DIR
+    try {
+        $env:CARGO_TARGET_DIR = 'target\gate-release'
+        Invoke-GateStep -Name '8. release 构建 · kovaaks-telemetry（隔离 target）' `
+            -LogName 'gate_release_main.log' `
+            -Action { cargo build --locked --release --bin kovaaks-telemetry } | Out-Null
+        Invoke-GateStep -Name '8. release 构建 · dump-inspector（隔离 target）' `
+            -LogName 'gate_release_inspector.log' `
+            -Action { cargo build --locked --release --bin dump-inspector } | Out-Null
+    } finally {
+        $env:CARGO_TARGET_DIR = $prevTargetDir
+    }
 }
 
 # ---------------------------------------------------------------------------
