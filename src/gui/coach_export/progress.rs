@@ -85,72 +85,65 @@ pub fn canonical_session_key(entry: &SessionSummaryEntry) -> String {
     }
 }
 
-fn map_lookup<'a, T>(map: &'a BTreeMap<String, T>, entry: &SessionSummaryEntry) -> Option<&'a T> {
-    let canon = canonical_session_key(entry);
-    if let Some(v) = map.get(&canon) {
-        return Some(v);
+/// Build a basename index once per pass instead of scanning both ledgers for every pending run.
+struct LedgerLookup<'a, T> {
+    exact: &'a BTreeMap<String, T>,
+    by_basename: BTreeMap<&'a str, &'a T>,
+}
+
+impl<'a, T> LedgerLookup<'a, T> {
+    fn new(exact: &'a BTreeMap<String, T>) -> Self {
+        let mut by_basename = BTreeMap::new();
+        for (key, value) in exact {
+            // Same fallback as the old ordered scan: trim, treat both separators alike,
+            // and use the first matching key if several legacy paths share a basename.
+            let name = key.trim().rsplit(['/', '\\']).next().unwrap_or_default();
+            by_basename.entry(name).or_insert(value);
+        }
+        Self { exact, by_basename }
     }
-    if let Some(v) = map.get(&entry.file_name) {
-        return Some(v);
+
+    fn get(&self, canonical: &str, file_name: &str) -> Option<&'a T> {
+        self.exact
+            .get(canonical)
+            .or_else(|| self.exact.get(file_name))
+            .or_else(|| self.by_basename.get(file_name).copied())
     }
-    // 容错：兼容 Agent 写入相对路径（如 `exported_sessions/2026-11-28/foo.json`）或仅带文件尾缀的键
-    let suffix = format!("/{}", entry.file_name);
-    for (k, v) in map {
-        let nk = normalize_key(k);
-        if nk == canon || nk == entry.file_name || nk.ends_with(&suffix) {
-            return Some(v);
+}
+
+pub(super) struct CoachSessionIndex<'a> {
+    analyzed: LedgerLookup<'a, AnalyzedRecord>,
+    exported: LedgerLookup<'a, ExportedRecord>,
+}
+
+impl<'a> CoachSessionIndex<'a> {
+    pub(super) fn new(state: &'a CoachStateFile) -> Self {
+        Self {
+            analyzed: LedgerLookup::new(&state.analyzed),
+            exported: LedgerLookup::new(&state.exported),
         }
     }
-    None
-}
 
-/// 查询某局当前的分析记录（若已被本地 Agent 标记分析）
-pub fn lookup_analyzed_record<'a>(
-    state: &'a CoachStateFile,
-    entry: &SessionSummaryEntry,
-) -> Option<&'a AnalyzedRecord> {
-    map_lookup(&state.analyzed, entry)
-}
-
-/// 查询某局的导出记录
-#[allow(dead_code)]
-pub fn lookup_exported_record<'a>(
-    state: &'a CoachStateFile,
-    entry: &SessionSummaryEntry,
-) -> Option<&'a ExportedRecord> {
-    map_lookup(&state.exported, entry)
-}
-
-/// 判定单局在「未导出 / 已导出 / 已分析」三态中的当前状态
-pub fn resolve_session_status(
-    state: &CoachStateFile,
-    entry: &SessionSummaryEntry,
-) -> CoachSessionStatus {
-    if lookup_analyzed_record(state, entry).is_some() {
-        CoachSessionStatus::Analyzed
-    } else if map_lookup(&state.exported, entry).is_some() {
-        CoachSessionStatus::Exported
-    } else {
-        CoachSessionStatus::NotExported
+    /// Analyzed outranks exported; return the same record for the row's note.
+    pub(super) fn status_and_note(
+        &self,
+        entry: &SessionSummaryEntry,
+    ) -> (CoachSessionStatus, Option<&'a AnalyzedRecord>) {
+        let key = canonical_session_key(entry);
+        if let Some(record) = self.analyzed.get(&key, &entry.file_name) {
+            (CoachSessionStatus::Analyzed, Some(record))
+        } else if self.exported.get(&key, &entry.file_name).is_some() {
+            (CoachSessionStatus::Exported, None)
+        } else {
+            (CoachSessionStatus::NotExported, None)
+        }
     }
-}
 
-/// 收集全部「未被导出且未被本地 Agent 分析过」的对局列表（自动排除逐帧不完整残局）
-pub fn collect_unexported_and_unanalyzed<'a>(
-    sessions: &'a [SessionSummaryEntry],
-    state: &CoachStateFile,
-    exclude_synthetic_empty: bool,
-) -> Vec<&'a SessionSummaryEntry> {
-    sessions
-        .iter()
-        .filter(|entry| {
-            if entry.is_incomplete {
-                return false;
-            }
-            if exclude_synthetic_empty && (entry.is_synthetic || entry.is_empty_run) {
-                return false;
-            }
-            resolve_session_status(state, entry) == CoachSessionStatus::NotExported
-        })
-        .collect()
+    pub(super) fn status(&self, entry: &SessionSummaryEntry) -> CoachSessionStatus {
+        self.status_and_note(entry).0
+    }
+
+    pub(super) fn is_pending(&self, entry: &SessionSummaryEntry) -> bool {
+        !entry.is_incomplete && self.status(entry) == CoachSessionStatus::NotExported
+    }
 }

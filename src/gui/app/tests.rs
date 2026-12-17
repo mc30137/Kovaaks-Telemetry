@@ -1714,7 +1714,8 @@ impl B7Harness {
             ..Default::default()
         };
         ctx.run(input, |ctx| {
-            app.render_primary_nav_rail(ctx, &CollectorStatus::WaitingForGame, 0, 0);
+            let pending_count = app.coach_export_page.count_pending_unexported(&app.sessions);
+            app.render_primary_nav_rail(ctx, &CollectorStatus::WaitingForGame, 0, 0, pending_count);
             let mut requested_tab: Option<ActiveTabId> = None;
             let mut requested_session: Option<PathBuf> = None;
             let mut requested_rating_page = false;

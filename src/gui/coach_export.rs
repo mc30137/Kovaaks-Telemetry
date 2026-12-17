@@ -76,13 +76,8 @@ use objective::{
 use objective::{
     find_weakest_tracking_sector, strip_subjective_fields_from_json_value, ObjectiveSessionRow,
 };
-#[allow(unused_imports)]
-pub use progress::lookup_exported_record;
-use progress::normalize_key;
-pub use progress::{
-    canonical_session_key, collect_unexported_and_unanalyzed, evaluate_prescription_progress,
-    lookup_analyzed_record, resolve_session_status,
-};
+use progress::{normalize_key, CoachSessionIndex};
+pub use progress::{canonical_session_key, evaluate_prescription_progress};
 #[allow(unused_imports)]
 use token_estimate::estimate_single_entry_tokens_fast;
 use token_estimate::{compute_replay_shape_r_norm, load_replay_sequence_for_session};
@@ -212,7 +207,14 @@ impl CoachExportPage {
 
     /// 获取当前所有有效对局中「未被导出且未被分析」的数量（用于侧边栏徽章显示）
     pub(crate) fn count_pending_unexported(&self, sessions: &[SessionSummaryEntry]) -> usize {
-        collect_unexported_and_unanalyzed(sessions, &self.coach_state, true).len()
+        if sessions.is_empty() {
+            return 0;
+        }
+        let ledger = CoachSessionIndex::new(&self.coach_state);
+        sessions
+            .iter()
+            .filter(|entry| !entry.is_synthetic && !entry.is_empty_run && ledger.is_pending(entry))
+            .count()
     }
 
     /// 若此前尚未为当前 `save_dir` 加载过状态，则懒加载一次
@@ -265,6 +267,8 @@ impl CoachExportPage {
         }
 
         // ---- 预先统计三态数量、未导出列表、已选集合与过滤后列表 ----
+        let ledger = CoachSessionIndex::new(&self.coach_state);
+        let mut unexported_targets = Vec::new();
         let mut count_unexported = 0usize;
         let mut count_exported = 0usize;
         let mut count_analyzed = 0usize;
@@ -274,18 +278,18 @@ impl CoachExportPage {
                 continue;
             }
             total_pool += 1;
-            match resolve_session_status(&self.coach_state, entry) {
-                CoachSessionStatus::NotExported => count_unexported += 1,
+            match ledger.status(entry) {
+                CoachSessionStatus::NotExported => {
+                    count_unexported += 1;
+                    if !entry.is_incomplete {
+                        unexported_targets.push(entry);
+                    }
+                }
                 CoachSessionStatus::Exported => count_exported += 1,
                 CoachSessionStatus::Analyzed => count_analyzed += 1,
             }
         }
 
-        let unexported_targets = collect_unexported_and_unanalyzed(
-            sessions,
-            &self.coach_state,
-            self.exclude_synthetic_empty,
-        );
         let selected_entries: Vec<&SessionSummaryEntry> = sessions
             .iter()
             .filter(|e| self.selected_keys.contains(&canonical_session_key(e)))
@@ -309,7 +313,7 @@ impl CoachExportPage {
                     return false;
                 }
                 if let Some(target_st) = self.status_filter {
-                    if resolve_session_status(&self.coach_state, e) != target_st {
+                    if ledger.status(e) != target_st {
                         return false;
                     }
                 }
@@ -325,6 +329,7 @@ impl CoachExportPage {
         // ====================================================================
         // 1. 左侧二级边栏：对局筛选、批量勾选与状态清单（与 History 侧栏同源风格）
         // ====================================================================
+        let mut refresh_requested = false;
         egui::SidePanel::left("ai_coach_sessions_sidebar")
             .resizable(true)
             .default_width(304.0)
@@ -355,7 +360,7 @@ impl CoachExportPage {
                             )
                             .clicked()
                         {
-                            self.reload_state(save_dir);
+                            refresh_requested = true;
                             self.feedback = Some((
                                 false,
                                 tr(
@@ -555,10 +560,7 @@ impl CoachExportPage {
                                 .clicked()
                             {
                                 for e in &filtered_entries {
-                                    if !e.is_incomplete
-                                        && resolve_session_status(&self.coach_state, e)
-                                            == CoachSessionStatus::NotExported
-                                    {
+                                    if ledger.is_pending(e) {
                                         self.selected_keys.insert(canonical_session_key(e));
                                     }
                                 }
@@ -640,8 +642,7 @@ impl CoachExportPage {
 
                         for entry in &filtered_entries {
                             let key = canonical_session_key(entry);
-                            let status = resolve_session_status(&self.coach_state, entry);
-                            let analyzed_rec = lookup_analyzed_record(&self.coach_state, entry);
+                            let (status, analyzed_rec) = ledger.status_and_note(entry);
                             let mut checked = self.selected_keys.contains(&key);
 
                             let (bg, border, stripe_col, title_color) = match status {
@@ -926,6 +927,12 @@ impl CoachExportPage {
                         }
                     });
             });
+
+        // Finish this frame's sidebar with one ledger snapshot; refresh for the next repaint.
+        if refresh_requested {
+            self.reload_state(save_dir);
+            ctx.request_repaint();
+        }
 
         // ====================================================================
         // 2. 右侧主工作区：页头、状态 KPI、今日练习清单与双通道导出工作台

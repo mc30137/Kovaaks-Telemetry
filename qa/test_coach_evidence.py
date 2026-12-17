@@ -41,7 +41,8 @@ class EvidenceTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        # Match project_root(): Windows temp paths may use an alias.
+        self.root = Path(temp.name).resolve()
         self.exports = self.root / "exported_sessions"
         self.exports.mkdir()
         env = patch.multiple(coach, BASE_DIR=temp.name, ROOT=temp.name,

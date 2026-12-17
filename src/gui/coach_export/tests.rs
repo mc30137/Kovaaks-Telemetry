@@ -86,18 +86,73 @@
 
         let state = load_coach_state(&coach_dir);
         assert_eq!(
-            resolve_session_status(&state, &e1),
+            CoachSessionIndex::new(&state).status(&e1),
             CoachSessionStatus::NotExported
         );
         assert_eq!(
-            resolve_session_status(&state, &e2),
+            CoachSessionIndex::new(&state).status(&e2),
             CoachSessionStatus::Exported
         );
         assert_eq!(
-            resolve_session_status(&state, &e3),
+            CoachSessionIndex::new(&state).status(&e3),
             CoachSessionStatus::Analyzed
         );
 
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn coach_index_preserves_legacy_names_and_analyzed_precedence() {
+        let save_dir = temp_dir_for_test("ledger_index");
+        let dated = mk_entry(
+            &save_dir,
+            "2026-11-28",
+            "exact.json",
+            "1wall 6targets small",
+        );
+        let bare = mk_entry(&save_dir, "2026-11-28", "bare.json", "VT Pasu Novice S5");
+        let alias = mk_entry(&save_dir, "2026-11-28", "alias.json", "VT Pasu Novice S5");
+        let exported = mk_entry(&save_dir, "2026-11-28", "export.json", "VT Pasu Novice S5");
+        let missing = mk_entry(&save_dir, "2026-11-28", "missing.json", "VT Pasu Novice S5");
+        let mut state = CoachStateFile::default();
+        for (key, summary) in [
+            ("2026-11-28/exact.json", "dated"),
+            ("exact.json", "bare fallback"),
+            ("exported_sessions/exact.json", "path fallback"),
+            ("bare.json", "bare"),
+            (r"  legacy\2026-11-27\alias.json  ", "first legacy key"),
+            (
+                "exported_sessions/2026-11-28/alias.json",
+                "second legacy key",
+            ),
+        ] {
+            state.analyzed.insert(
+                key.into(),
+                AnalyzedRecord {
+                    summary: summary.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        state
+            .exported
+            .insert(canonical_session_key(&alias), ExportedRecord::default());
+        state.exported.insert(
+            r"  exported_sessions\export.json  ".into(),
+            ExportedRecord::default(),
+        );
+        let ledger = CoachSessionIndex::new(&state);
+        for (entry, summary) in [
+            (&dated, "dated"),
+            (&bare, "bare"),
+            (&alias, "first legacy key"),
+        ] {
+            let (status, record) = ledger.status_and_note(entry);
+            assert_eq!(status, CoachSessionStatus::Analyzed);
+            assert_eq!(record.unwrap().summary, summary);
+        }
+        assert_eq!(ledger.status(&exported), CoachSessionStatus::Exported);
+        assert!(ledger.is_pending(&missing));
         let _ = fs::remove_dir_all(&save_dir);
     }
 
@@ -175,7 +230,7 @@
         let e1 = mk_entry(&save_dir, "2026-11-28", "run1.json", "1wall 6targets small");
         let e2 = mk_entry(&save_dir, "2026-11-28", "run2.json", "Smoothbot Voltaic Easy");
         let e3 = mk_entry(&save_dir, "2026-11-28", "run3.json", "VT Pasu Novice S5");
-        let all = vec![e1.clone(), e2.clone(), e3.clone()];
+        let all = [e1.clone(), e2.clone(), e3.clone()];
 
         // 预先把 run3 标记为已分析（同时落盘其导出副本，避免被账本与磁盘对账剔除）
         let coach_dir = ai_coach_dir_for_save_dir(&save_dir);
@@ -209,14 +264,15 @@
         // 此时未导出且未分析只剩下 e2（e1=已导出, e3=已分析）
         let state_after_1 = load_coach_state(&coach_dir);
         assert_eq!(
-            resolve_session_status(&state_after_1, &e1),
+            CoachSessionIndex::new(&state_after_1).status(&e1),
             CoachSessionStatus::Exported
         );
         assert_eq!(
-            resolve_session_status(&state_after_1, &e3),
+            CoachSessionIndex::new(&state_after_1).status(&e3),
             CoachSessionStatus::Analyzed
         );
-        let pending = collect_unexported_and_unanalyzed(&all, &state_after_1, true);
+        let ledger = CoachSessionIndex::new(&state_after_1);
+        let pending: Vec<_> = all.iter().filter(|entry| ledger.is_pending(entry)).collect();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].file_name, "run2.json");
 
@@ -225,11 +281,11 @@
         assert_eq!(res2.exported_count, 1);
         let state_final = load_coach_state(&coach_dir);
         assert_eq!(
-            resolve_session_status(&state_final, &e2),
+            CoachSessionIndex::new(&state_final).status(&e2),
             CoachSessionStatus::Exported
         );
         assert_eq!(
-            resolve_session_status(&state_final, &e3),
+            CoachSessionIndex::new(&state_final).status(&e3),
             CoachSessionStatus::Analyzed
         );
 
@@ -1162,6 +1218,76 @@
                 .contains("推荐")
         );
 
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn long_clicking_runs_render_default_coach_page_at_400_401_and_600_kills() {
+        let save_dir = temp_dir_for_test("coach_large_kill_count");
+        for kills in [400, 401, 600] {
+            let entry = mk_entry(
+                &save_dir,
+                "2026-11-30",
+                &format!("high_kills_{kills}.json"),
+                "1wall 6targets small",
+            );
+            let mut report: AiCoachSessionReport =
+                serde_json::from_slice(&fs::read(&entry.path).unwrap()).unwrap();
+            report.session_meta.duration_sec = 300.0;
+            report.session_meta.integrity_check.official_shots_fired = kills * 5 / 4;
+            report.session_meta.integrity_check.telemetry_shots_fired = kills * 5 / 4;
+            report.session_meta.integrity_check.official_shots_hit = kills;
+            report.session_meta.integrity_check.telemetry_shots_hit = kills;
+            report.overall_summary.kills_total = kills;
+            report.overall_summary.avg_ttk_ms = 480.0;
+            report.overall_summary.accuracy_pct = 80.0;
+            fs::write(&entry.path, serde_json::to_vec(&report).unwrap()).unwrap();
+        }
+
+        let mut sessions = Vec::new();
+        crate::gui::data::scan_sessions_recursive_one_level(
+            &save_dir.join("sessions"),
+            &mut sessions,
+        );
+        sessions.sort_by_key(|entry| entry.kills_total);
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|entry| entry.kills_total)
+                .collect::<Vec<_>>(),
+            [400, 401, 600]
+        );
+        assert!(sessions
+            .iter()
+            .all(|entry| entry.category == ScenarioCategory::Static
+                && !entry.is_empty_run
+                && !entry.is_incomplete));
+        for entry in &sessions {
+            assert_eq!(
+                estimate_batch_export_tokens(&[entry], AiReplayDetailTier::Tier2KeyReplay, None),
+                8_670
+            );
+        }
+        let mut page = CoachExportPage::default();
+        assert_eq!(page.batch_replay_tier, AiReplayDetailTier::Tier2KeyReplay);
+        for width in [520.0, 1360.0] {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 840.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    assert_eq!(
+                        page.render_page(ctx, UiLang::Zh, &save_dir, &sessions),
+                        CoachPageAction::None
+                    )
+                },
+            );
+        }
         let _ = fs::remove_dir_all(&save_dir);
     }
 
