@@ -55,6 +55,8 @@ jobs:
 
       - name: Scenario census (fixtures only)
         shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
         run: python qa/sce_census.py --fixtures-only
 
       - name: Release privacy self-test
