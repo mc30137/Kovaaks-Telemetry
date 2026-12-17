@@ -53,6 +53,49 @@ fn timestamp_contract_matches_fixture() {
     }
 }
 
+#[test]
+fn timestamp_source_specific_formats() {
+    let epoch = Some(1_700_000_000_000);
+    for (input, perf, report) in [
+        (
+            "2023-01-01T00:00:00Z",
+            Some(1_672_531_200_000),
+            Some(1_672_531_200_000),
+        ),
+        ("2023-11-14 22:13:20", epoch, epoch),
+        ("1", None, Some(1000)),
+        ("2023-11-14T22:13:20+0000", epoch, None),
+        ("2023-11-14T22:13:20-00", epoch, None),
+        ("2023-11-14T22:13z", None, Some(1_699_999_980_000)),
+        ("2023-11-14T23:13+01:00", None, Some(1_699_999_980_000)),
+        (
+            "2016-12-31T23:59:60Z",
+            Some(1_483_228_800_000),
+            Some(1_483_228_800_000),
+        ),
+    ] {
+        assert_eq!(parse_iso8601_epoch_ms(input), perf, "{input}");
+        assert_eq!(parse_timestamp_utc_to_epoch_ms(input), report, "{input}");
+    }
+}
+
+#[test]
+fn timestamp_rejects_malformed_fields_and_negative_utc() {
+    for input in [
+        "2023-11-14T22:13.5Z",
+        "2023-11-14T22:13:20.Z",
+        "2023-11-14T22:13:20+24:00",
+        "2023-11-14T22:13:20-00:60",
+        "2023-11-14T22:13:20+00x00",
+        "2023-11-14T22:13:20+0:00",
+        "2023-11-14T22:13:20+00:00Z",
+        "1970-01-01T00:00:00+00:01",
+    ] {
+        assert_eq!(parse_iso8601_epoch_ms(input), None, "{input}");
+        assert_eq!(parse_timestamp_utc_to_epoch_ms(input), None, "{input}");
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ReplayFixture {
     version: u32,

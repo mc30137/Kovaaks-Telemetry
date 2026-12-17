@@ -7,6 +7,7 @@ pub mod process;
 mod replay_events;
 pub mod replay_recorder;
 pub mod temp_util;
+mod timestamp;
 pub mod types;
 
 pub use exporter::ai_coach_schema::analyze_session;
