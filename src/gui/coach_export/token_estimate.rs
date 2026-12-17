@@ -1,0 +1,193 @@
+use std::fs;
+use std::path::Path;
+
+use super::{
+    canonical_session_key, load_companion_replay, AiReplayDetailTier, Tier3ConfirmState,
+    WebAiExportFormat,
+};
+use crate::gui::data::{ScenarioCategory, SessionSummaryEntry};
+use crate::gui::replay_math::ReplaySequence;
+use crate::types::{replay_collider_kind, AiCoachSessionReport, SessionReplayData};
+
+/// 将归一化切平面坐标 `(u_r, v_r)` 按目标碰撞体形状（球体/胶囊体/盒体）计算归一化半径 `r_norm <= 1.0` 为在靶
+pub(super) fn compute_replay_shape_r_norm(
+    du_cm: f32,
+    dv_cm: f32,
+    r_cm: f32,
+    h_cm: f32,
+    collider_kind: u8,
+) -> (f32, f32, f32) {
+    let r_safe = r_cm.max(0.5);
+    let h_safe = h_cm.max(0.5);
+    let u_r = du_cm / r_safe;
+    let v_r = dv_cm / r_safe;
+    let r_norm = match collider_kind {
+        replay_collider_kind::BOX => (du_cm.abs() / r_safe).max(dv_cm.abs() / h_safe),
+        replay_collider_kind::CAPSULE => {
+            let spine = (h_safe - r_safe).max(0.0);
+            let dy_clamped = dv_cm.abs().saturating_sub_f32(spine);
+            ((du_cm * du_cm + dy_clamped * dy_clamped).sqrt()) / r_safe
+        }
+        _ => ((du_cm * du_cm + dv_cm * dv_cm).sqrt()) / r_safe,
+    };
+    (u_r, v_r, r_norm)
+}
+
+trait SaturatingSubF32 {
+    fn saturating_sub_f32(self, other: f32) -> f32;
+}
+impl SaturatingSubF32 for f32 {
+    #[inline]
+    fn saturating_sub_f32(self, other: f32) -> f32 {
+        if self > other {
+            self - other
+        } else {
+            0.0
+        }
+    }
+}
+
+/// 从同目录 `.replay.json` 加载并构建 [`ReplaySequence`]（无侧车或解析失败时返回 `None`）
+pub(super) fn load_replay_sequence_for_session(
+    session_path: &Path,
+    report: &AiCoachSessionReport,
+) -> Option<(SessionReplayData, ReplaySequence)> {
+    let (data, _) = load_companion_replay(session_path, report)?;
+    let seq = ReplaySequence::build(&data);
+    if seq.is_playable() {
+        Some((data, seq))
+    } else {
+        None
+    }
+}
+
+/// 估算单局在三档导出下的 Token 开销，供单局列表行上的「导出完整回放」确认弹窗实时展示
+pub fn estimate_session_tier_tokens(entry: &SessionSummaryEntry) -> Tier3ConfirmState {
+    let raw_main = fs::read_to_string(&entry.path).unwrap_or_default();
+    let parsed_report = serde_json::from_str::<AiCoachSessionReport>(&raw_main).ok();
+    let shot_count = parsed_report
+        .as_ref()
+        .map(|r| r.shot_events.len())
+        .unwrap_or(0);
+    let is_beam_or_tracking = parsed_report
+        .as_ref()
+        .map(|r| r.is_beam_tracking_session || r.tracking_analysis.applicable)
+        .unwrap_or(entry.category == ScenarioCategory::Tracking);
+    let duration_sec = parsed_report
+        .as_ref()
+        .map(|r| {
+            if r.session_meta.duration_sec > 0.0 {
+                r.session_meta.duration_sec
+            } else {
+                entry.duration_sec
+            }
+        })
+        .unwrap_or(entry.duration_sec)
+        .max(1.0);
+
+    let (has_replay, frame_count, target_count, raw_rep_bytes) = parsed_report
+        .as_ref()
+        .and_then(|report| load_companion_replay(&entry.path, report))
+        .map(|(data, bytes)| (true, data.frames.len(), data.target_catalog.len(), bytes))
+        .unwrap_or_default();
+
+    // 一档：全局统计表 + 3D 靶面指标摘要 ≈ 1,050 tokens
+    let est_tier1_tokens = 1_050usize;
+    // 二档：一档 + 紧凑 CSV 逐发表（每发 ~22 tokens，省去 87% JSON 键名）+ 2s 时间轴 + 关键失误前 350ms 微回放
+    let compact_shots_tokens = shot_count * 22;
+    let micro_replay_tokens = if has_replay { 1_450 } else { 0 };
+    let est_tier2_tokens = est_tier1_tokens + compact_shots_tokens + micro_replay_tokens + 450;
+    // 三档：二档 + 全程 10Hz（每 100ms 一点）预投影连续靶面轨迹与目标运动流（每秒约 125 tokens）
+    let full_10hz_tokens = if has_replay {
+        (duration_sec * 125.0).round() as usize
+    } else {
+        0
+    };
+    let est_tier3_tokens = est_tier2_tokens + full_10hz_tokens;
+    let est_raw_125hz_tokens = (raw_main.len() + raw_rep_bytes) / 3;
+
+    Tier3ConfirmState {
+        session_key: canonical_session_key(entry),
+        scenario_name: entry.scenario_name.clone(),
+        date_label: entry.date_label.clone(),
+        duration_sec,
+        is_beam_or_tracking,
+        has_replay_sidecar: has_replay,
+        replay_frame_count: frame_count,
+        target_count,
+        shot_event_count: shot_count,
+        est_tier1_tokens,
+        est_tier2_tokens,
+        est_tier3_tokens,
+        est_raw_125hz_tokens,
+    }
+}
+
+/// 将 Token 数格式化为带千分位逗号的字符串（如 `1050` -> `"1,050"`）
+pub fn format_token_count(tokens: usize) -> String {
+    let s = tokens.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// 基于内存中的 `SessionSummaryEntry` 快速估算单局导出交给 AI 分析的约估 Token（零磁盘 I/O，用于 GUI 实时渲染）
+pub(super) fn estimate_single_entry_tokens_fast(
+    entry: &SessionSummaryEntry,
+    tier: AiReplayDetailTier,
+) -> usize {
+    let base_l1 = 1_050usize;
+    if tier == AiReplayDetailTier::Tier1Summary {
+        return base_l1;
+    }
+
+    let est_shots = if entry.category == ScenarioCategory::Tracking || entry.is_backfill {
+        0usize
+    } else if entry.accuracy_pct > 5.0 && entry.kills_total > 0 {
+        ((entry.kills_total as f64) / ((entry.accuracy_pct as f64) / 100.0))
+            .round()
+            .clamp(entry.kills_total as f64, 400.0) as usize
+    } else {
+        (entry.duration_sec.max(1.0) * 1.5).round() as usize
+    };
+    let compact_shots_tokens = est_shots.min(260) * 22;
+    let micro_replay_tokens = if !entry.is_backfill { 1_450 } else { 0 };
+    let tier2 = base_l1 + compact_shots_tokens + micro_replay_tokens + 450;
+
+    if tier == AiReplayDetailTier::Tier2KeyReplay {
+        return tier2;
+    }
+
+    let full_10hz_tokens = if !entry.is_backfill {
+        (entry.duration_sec.max(1.0) * 125.0).round() as usize
+    } else {
+        0
+    };
+    tier2 + full_10hz_tokens
+}
+
+/// 批量估算一次导出交给 AI 分析所需的约估 Token（`web_format == None` 为本地 Agent；`Some(...)` 为网页端打包）
+pub fn estimate_batch_export_tokens(
+    entries: &[&SessionSummaryEntry],
+    tier: AiReplayDetailTier,
+    web_format: Option<WebAiExportFormat>,
+) -> usize {
+    if entries.is_empty() {
+        return 0;
+    }
+    if web_format == Some(WebAiExportFormat::CsvSummary) {
+        return 200 + entries.len() * 120;
+    }
+    let sum: usize = entries
+        .iter()
+        .map(|e| estimate_single_entry_tokens_fast(e, tier))
+        .sum();
+    let prompt_overhead = if web_format.is_some() { 450 } else { 0 };
+    sum + prompt_overhead
+}
