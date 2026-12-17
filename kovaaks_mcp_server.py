@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import math
 from datetime import datetime, timezone
@@ -706,16 +707,35 @@ def _build_replay_ai_digest_py(
     return out
 
 
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})?$"
+)
+
+
 def _report_start_ms(ts: Any) -> Optional[int]:
     """与 Rust 录制起点一致；独立使用 MCP 时不加载本机游戏目录或 Coach 工作区。"""
     value = str(ts).strip()
     digits = value[:-1] if value.endswith("Z") else value
-    if digits.isascii() and digits.isdigit():
+    if digits and digits.isascii() and digits.isdigit():
         epoch = int(digits)
         return epoch * 1000 if epoch < 100_000_000_000 else epoch
-    if len(value) < 16 or value[10] not in ("T", " "):
+    m = _ISO_TS_RE.match(value)
+    if not m:
         return None
-    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    ymd_hm, sec, frac, tz = m.groups()
+    iso = ymd_hm
+    if sec is not None:
+        iso += f":{sec}"
+        if frac is not None:
+            iso += "." + (frac + "000")[:3]
+    if tz == "Z":
+        iso += "+00:00"
+    elif tz is not None:
+        iso += tz
+    try:
+        stamp = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
     delta = stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -741,6 +761,13 @@ def _replay_summary(
             "exists": False,
             "sidecar_source": "rejected",
             "error": "非法 replay_file：仅允许纯文件名，拒绝路径分隔符、上级目录、驱动器前缀或绝对路径",
+        }
+    if not clean_name.endswith(".replay.json"):
+        return {
+            "file": clean_name,
+            "exists": False,
+            "sidecar_source": "rejected",
+            "error": "回放与本局的场景或起点不匹配，或回放格式无效",
         }
 
     root = project_root()
@@ -789,9 +816,11 @@ def _replay_summary(
         if isinstance(data, dict):
             frames_raw = data.get("frames")
             start = _report_start_ms(meta.get("timestamp_utc"))
-            if (not clean_name.endswith(".replay.json") or data.get("replay_version") != "1.0.0"
+            start_raw = data.get("session_start_utc_ms")
+            if (data.get("replay_version") != "1.0.0"
                     or not meta.get("scenario_name") or data.get("scenario_name") != meta["scenario_name"]
-                    or start is None or start < 0 or data.get("session_start_utc_ms") != start
+                    or start is None or start < 0
+                    or isinstance(start_raw, bool) or not isinstance(start_raw, int) or start_raw != start
                     or not isinstance(frames_raw, list) or len(frames_raw) < 2
                     or _safe_int(data.get("duration_ms")) <= 0):
                 return {"file": clean_name, "exists": False, "sidecar_source": "rejected",

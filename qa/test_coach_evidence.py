@@ -251,3 +251,65 @@ class EvidenceTests(unittest.TestCase):
         line = next(line for line in out.getvalue().splitlines() if "跟枪八方向扇区" in line)
         self.assertIn("Gain 0.00x", line)
         self.assertIn("Gain —", line)
+
+    def test_mcp_replay_suffix_and_timestamp_edge_cases(self):
+        folder = self.exports / "2023-11-14"
+        folder.mkdir()
+        (folder / "notes.txt").write_text("not json", encoding="utf-8")
+        replay_base = {
+            "replay_version": "1.0.0", "scenario_name": "Pasu",
+            "duration_ms": 8,
+            "frames": [[0, 0, 0, 0, [], []], [8, 0, 0, 0, [], []]],
+            "events": [{"event_kind": 2, "t_offset_ms": 8, "target_uid": 1}],
+        }
+        with patch.object(mcp, "project_root", return_value=self.root):
+            txt_report = report(ts="2023-11-14T22:13:20.000Z", beam=True)
+            txt_report["replay_file"] = "notes.txt"
+            txt_path = folder / "txt.json"
+            txt_path.write_text(json.dumps(txt_report), encoding="utf-8")
+            res_txt = mcp.read_telemetry_data(str(txt_path), replay_tier="L2")
+            self.assertEqual(res_txt["status"], "ok")
+            self.assertFalse(res_txt["replay_file"]["exists"])
+            self.assertEqual(res_txt["replay_file"]["sidecar_source"], "rejected")
+            self.assertNotIn("parse_error", res_txt["replay_file"])
+            self.assertTrue(res_txt["warnings"])
+
+            for bad_ts in ("2023-99-99T00:00:00Z", "not-a-date TimeStamp", "2023-11-14T22:13.5Z"):
+                with self.subTest(bad_ts=bad_ts):
+                    self.assertIsNone(mcp._report_start_ms(bad_ts))
+                    (folder / "bad.replay.json").write_text(
+                        json.dumps({**replay_base, "session_start_utc_ms": START}),
+                        encoding="utf-8",
+                    )
+                    bad_rep = report(ts=bad_ts, beam=True)
+                    bad_rep["replay_file"] = "bad.replay.json"
+                    bad_path = folder / "bad.json"
+                    bad_path.write_text(json.dumps(bad_rep), encoding="utf-8")
+                    res_bad = mcp.read_telemetry_data(str(bad_path), replay_tier="L2")
+                    self.assertEqual(res_bad["status"], "ok")
+                    self.assertFalse(res_bad["replay_file"]["exists"])
+                    self.assertEqual(res_bad["replay_file"]["sidecar_source"], "rejected")
+                    self.assertNotIn("parse_error", res_bad["replay_file"])
+                    self.assertTrue(res_bad["warnings"])
+
+            for ts, expected_ms in (
+                ("2023-11-14T22:13:20.5Z", 1700000000500),
+                ("2023-11-14T22:13:20.123456789Z", 1700000000123),
+                ("2023-11-14T22:13:20.5+08:00", 1699971200500),
+            ):
+                with self.subTest(ts=ts):
+                    self.assertEqual(mcp._report_start_ms(ts), expected_ms)
+                    (folder / "good.replay.json").write_text(
+                        json.dumps({**replay_base, "session_start_utc_ms": expected_ms}),
+                        encoding="utf-8",
+                    )
+                    good_rep = report(ts=ts, beam=True)
+                    good_rep["replay_file"] = "good.replay.json"
+                    good_path = folder / "good.json"
+                    good_path.write_text(json.dumps(good_rep), encoding="utf-8")
+                    res_good = mcp.read_telemetry_data(str(good_path), replay_tier="L2")
+                    self.assertEqual(res_good["status"], "ok")
+                    self.assertTrue(res_good["replay_file"]["exists"])
+                    self.assertNotIn("parse_error", res_good["replay_file"])
+                    self.assertIn("ai_digest", res_good["replay_file"])
+                    self.assertEqual(res_good["warnings"], [])
