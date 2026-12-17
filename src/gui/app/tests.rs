@@ -1,0 +1,2702 @@
+use super::*;
+use crate::gui::data::{
+    aggregate_same_scenario_reports, classify_scenario_category, collect_available_dates,
+    collect_available_scenarios_by_recency, extract_date_day, filter_same_scenario_entries,
+    has_shot_events, has_smoothness_metrics, history_ttk_values, is_beam_tick_session,
+    is_continuous_beam_tracking, kpi_metric_mode, matches_session_filters,
+    matches_session_filters_with_scenario, opening_baseline_compensation,
+    ttk_sample_valid_with_shots, KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
+};
+use crate::gui::tabs::ShotFilter;
+use crate::types::{
+    OverallSummary, ShotEventRecord, TrackingAnalysis, TrackingDirectional8Way,
+    TrackingDirectionalSectorStats, TrackingHeatmapGrid,
+};
+
+#[test]
+fn test_parse_mixed_timestamps_and_chronological_sort() {
+    // 1. 旧数字毫秒字符串（A 修复前导出，如 1wall_6targets_small_EXAMPLE_EPOCH.json）
+    let ts_legacy_ms = "1795372990000";
+    let ms1 = parse_timestamp_utc_to_epoch_ms(ts_legacy_ms).expect("应解析旧毫秒数字串");
+    assert_eq!(ms1, 1_795_372_990_000);
+    assert_eq!(format_epoch_ms_short_utc(ms1), "2026-11-22 18:43");
+
+    // 2. 新 ISO-8601 UTC 字符串（A 修复后导出）
+    let ts_iso = "2026-11-22T18:43:10Z";
+    let ms2 = parse_timestamp_utc_to_epoch_ms(ts_iso).expect("应解析 ISO-8601 UTC");
+    assert_eq!(ms2, 1_795_372_990_000);
+
+    // 3. 回填会话 ISO-8601（2026-11-22T18:23:34Z，早于 18:43:10Z）
+    let ts_backfill = "2026-11-22T18:23:34Z";
+    let ms_bf = parse_timestamp_utc_to_epoch_ms(ts_backfill).expect("应解析回填 ISO");
+    assert!(
+        ms_bf < ms1,
+        "18:23:34Z ({}) 必须在 1795372990000 / 18:43:10Z ({}) 之前",
+        ms_bf,
+        ms1
+    );
+
+    // 4. 秒级数字兜底（< 1e11）
+    let ms_sec = parse_timestamp_utc_to_epoch_ms("1795372990").expect("应解析秒级数字串");
+    assert_eq!(ms_sec, 1_795_372_990_000);
+}
+
+#[test]
+fn test_coordinate_system_and_synthetic_detection() {
+    assert!(is_valid_3d_coordinate_system(
+        "view_aligned_target_plane_normalized_uv"
+    ));
+    assert!(is_valid_3d_coordinate_system(
+        "target_centric_normalized_radius_1"
+    ));
+    assert!(!is_valid_3d_coordinate_system(
+        "backfilled_rawinput_only_no_3d_target_pos"
+    ));
+    assert!(is_backfill_coordinate_system(
+        "backfilled_rawinput_only_no_3d_target_pos"
+    ));
+    assert!(is_synthetic_scenario_hash("live_telemetry_verify"));
+    assert!(is_synthetic_scenario_hash("a8f9d2c1e4b5"));
+    assert!(!is_synthetic_scenario_hash(
+        "7378a811f430b6072d052a75896afb98"
+    ));
+}
+
+#[test]
+fn test_ttk_sample_valid_rejects_zero_kill_runs() {
+    // 连续跟靶 / 无击杀场景整局 0 击杀：即使历史值 250ms 也不得视为有效 TTK 样本
+    assert!(!ttk_sample_valid(0.0, 0));
+    assert!(!ttk_sample_valid(250.19, 0));
+    assert!(!ttk_sample_valid(0.0, 5));
+    // 正常击杀局
+    assert!(ttk_sample_valid(250.19, 5));
+    assert!(ttk_sample_valid(80.0, 3));
+    // 历史高射速光束跟靶伪击杀局（shots_fired >= 2000 && kills_total <= 2 && avg_ttk_ms < 500.0）
+    assert!(is_legacy_beam_false_kill_sample(5400, 1, 249.7));
+    assert!(is_legacy_beam_false_kill_sample(5200, 2, 250.19));
+    assert!(!ttk_sample_valid_with_shots(249.7, 1, 5400));
+    assert!(!ttk_sample_valid_with_shots(250.19, 2, 5200));
+    // 常规点射或真击杀跟靶局（如 SmoothBot 12 杀 TTK ~2600ms，或点射 105 发 97 杀）不受影响
+    assert!(ttk_sample_valid_with_shots(2600.0, 12, 4788));
+    assert!(ttk_sample_valid_with_shots(249.7, 2, 120));
+}
+
+#[test]
+fn test_history_ttk_values_skips_zero_samples() {
+    let mk = |ttk: f32, kills: u32| SessionSummaryEntry {
+        path: PathBuf::new(),
+        file_name: String::new(),
+        scenario_name: "VT Controlsphere Viscose Easier".to_string(),
+        scenario_hash: String::new(),
+        timestamp_utc: String::new(),
+        epoch_ms: 0,
+        date_label: String::new(),
+        date_day: String::new(),
+        category: ScenarioCategory::Tracking,
+        coordinate_system: String::new(),
+        is_backfill: false,
+        is_synthetic: false,
+        is_empty_run: false,
+        is_incomplete: false,
+        official_score: 0.0,
+        accuracy_pct: 0.0,
+        kills_total: kills,
+        avg_ttk_ms: ttk,
+        on_target_initial_pct: 0.0,
+        overshoot_pct: 0.0,
+        ldlj: 0.0,
+        path_eff_pct: 0.0,
+        max_on_target_streak_ms: 0.0,
+        modified_epoch_secs: 0,
+        duration_sec: 60.0,
+        cm_per_360: None,
+    };
+    let a = mk(250.19, 2);
+    let b = mk(0.0, 0);
+    let c = mk(80.0, 3);
+    let hist: Vec<&SessionSummaryEntry> = vec![&a, &b, &c];
+    // 0 击杀局（b）被剔除，仅保留 250.19 与 80.0
+    assert_eq!(history_ttk_values(&hist), vec![250.19, 80.0]);
+    let vals = history_ttk_values(&hist);
+    let avg = vals.iter().sum::<f32>() / vals.len() as f32;
+    assert!(
+        (avg - 165.095).abs() < 1e-3,
+        "均值应为 165.095，实际 {}",
+        avg
+    );
+    let pb = vals.iter().copied().fold(f32::INFINITY, f32::min);
+    assert!((pb - 80.0).abs() < 1e-6, "PB 应为 80.0，实际 {}", pb);
+}
+
+/// 构造用于「连续光束跟靶视图自适应」判定测试的合成报告。
+fn make_tracking_report(
+    applicable: bool,
+    official_shots: u32,
+    event_count: usize,
+    per_event_total_ms: f32,
+) -> AiCoachSessionReport {
+    let mut report = AiCoachSessionReport::default();
+    report.tracking_analysis.applicable = applicable;
+    report.session_meta.integrity_check.official_shots_fired = official_shots;
+    report.shot_events = (0..event_count)
+        .map(|i| ShotEventRecord {
+            shot_id: i as u32,
+            ttfm_ms: per_event_total_ms * 0.4,
+            primary_flick_ms: per_event_total_ms * 0.3,
+            micro_corr_ms: per_event_total_ms * 0.2,
+            trigger_delay_ms: per_event_total_ms * 0.1,
+            ..Default::default()
+        })
+        .collect();
+    report
+}
+
+#[test]
+fn test_beam_tick_and_continuous_tracking_view_switch() {
+    // 非光束的普通点击 / 甩枪场景：事件量大也不得判为光束 tick，更不得切换视图
+    let click_run = make_tracking_report(false, 5000, 1200, 20.0);
+    assert!(is_beam_tick_session(&click_run));
+    assert!(!is_continuous_beam_tracking(&click_run));
+
+    // 光束转火 / 点射（如 StaticSwitchingVox）：逐 tick 伪造事件但无持续跟靶段，
+    // 应隐藏点击口径，但不得声称可展示跟靶同步动力学
+    let beam_switching = make_tracking_report(false, 3533, 3531, 10.2);
+    assert!(is_beam_tick_session(&beam_switching));
+    assert!(!is_continuous_beam_tracking(&beam_switching));
+
+    // 权威信号：跟靶可分析 + 光束批采样（事件数远小于官方 tick 数）
+    let beam_batched = make_tracking_report(true, 5400, 120, 20.0);
+    assert!(is_beam_tick_session(&beam_batched));
+    assert!(is_continuous_beam_tracking(&beam_batched));
+
+    // 无官方 .perf 匹配时退化启发式：样本充足且逐 tick 间隔中位数 < 35ms
+    let no_perf_beam = make_tracking_report(true, 0, 400, 20.0);
+    assert!(is_continuous_beam_tracking(&no_perf_beam));
+
+    // 真实点击式跟靶（如 SmoothBot 真实点击局 / Pasu 点射）：单发耗时远大于 35ms
+    let real_click_tracking = make_tracking_report(true, 0, 400, 260.0);
+    assert!(!is_beam_tick_session(&real_click_tracking));
+    assert!(!is_continuous_beam_tracking(&real_click_tracking));
+
+    // 样本不足时不做判定，避免误判
+    let sparse = make_tracking_report(true, 0, 50, 20.0);
+    assert!(!is_beam_tick_session(&sparse));
+    assert!(!is_continuous_beam_tracking(&sparse));
+}
+
+/// 任务包 E 起，光束会话在解算层就不产出逐发事件，`shot_events` 为空数组。
+/// 此时逐 tick 判据必然失效，必须由 `has_shot_events` 兜底，否则 Tab 3 会退回点击口径
+/// 渲染一张全零反应漏斗（2026-11-24 实机截图即为此现象）。
+#[test]
+fn test_suppressed_shot_events_fall_back_to_non_click_view() {
+    // 光束跟靶局：事件被解算层抑制，但 tracking.applicable 仍为真 -> 仍展示跟靶同步动力学
+    let suppressed_tracking = make_tracking_report(true, 3597, 0, 0.0);
+    assert!(!is_beam_tick_session(&suppressed_tracking));
+    assert!(is_continuous_beam_tracking(&suppressed_tracking));
+    assert!(!has_shot_events(&suppressed_tracking));
+    // 解算层抑制逐发事件时仍可能保留平滑度；默认报告全 0 视为不可用
+    assert!(!has_smoothness_metrics(&suppressed_tracking));
+
+    let mut with_smoothness = make_tracking_report(true, 3597, 0, 0.0);
+    with_smoothness
+        .smoothness_and_mechanics
+        .log_dimensionless_jerk_avg = -14.686;
+    assert!(has_smoothness_metrics(&with_smoothness));
+
+    // 零事件且无跟靶段（武器句柄未挂载 / 光束转火）：不得声称可展示跟靶动力学
+    let suppressed_switching = make_tracking_report(false, 121, 0, 0.0);
+    assert!(!is_continuous_beam_tracking(&suppressed_switching));
+    assert!(!has_shot_events(&suppressed_switching));
+
+    // 有逐发事件的常规会话不受影响
+    let normal = make_tracking_report(false, 102, 102, 560.0);
+    assert!(has_shot_events(&normal));
+    assert!(!is_continuous_beam_tracking(&normal));
+}
+
+/// 任务包 F2：权威字段 `is_beam_tracking_session`（`#[serde(default)]`）的接入与旧 JSON 兼容。
+///
+/// 用「序列化 -> 删除字段 -> 反序列化」模拟两代格式，避免测试依赖具体的 `output/sessions` 文件。
+#[test]
+fn test_beam_flag_serde_compat_and_kpi_mode() {
+    let mut report = AiCoachSessionReport::default();
+    report.tracking_analysis.applicable = true;
+    report.tracking_analysis.velocity_gain_mean = 0.971;
+    report.tracking_analysis.time_on_target_pct = 23.7;
+    report.is_beam_tracking_session = true;
+    report
+        .session_meta
+        .integrity_check
+        .opening_baseline_compensated_fired = 314;
+    report
+        .session_meta
+        .integrity_check
+        .opening_baseline_compensated_hit = 60;
+
+    // —— 新格式（任务包 E）：显式携带权威字段 ——
+    let json = serde_json::to_string(&report).expect("报告应可序列化");
+    let parsed: AiCoachSessionReport = serde_json::from_str(&json).expect("新格式应可反序列化");
+    assert!(parsed.is_beam_tracking_session);
+    // 0 条逐发事件时逐 tick 启发式必然失效，必须靠权威字段判为光束口径
+    assert!(!has_shot_events(&parsed));
+    assert!(is_beam_tick_session(&parsed));
+    assert!(is_continuous_beam_tracking(&parsed));
+    assert_eq!(kpi_metric_mode(&parsed), KpiMetricMode::BeamTracking);
+    assert_eq!(opening_baseline_compensation(&parsed), Some((314, 60)));
+
+    // —— 旧格式（2026-11-22 / 2026-11-24 之前导出）：字段缺失，反序列化为 false ——
+    let legacy_json = json.replace(",\"is_beam_tracking_session\":true", "");
+    assert!(!legacy_json.contains("is_beam_tracking_session"));
+    let legacy: AiCoachSessionReport =
+        serde_json::from_str(&legacy_json).expect("旧格式应可反序列化");
+    assert!(!legacy.is_beam_tracking_session);
+    // 无逐发事件 + applicable，仍按既有兜底落到跟靶口径（历史样本行为不退化）
+    assert!(is_continuous_beam_tracking(&legacy));
+    assert_eq!(kpi_metric_mode(&legacy), KpiMetricMode::BeamTracking);
+    // 补偿字段同样兼容旧格式
+    assert_eq!(opening_baseline_compensation(&legacy), Some((314, 60)));
+}
+
+/// 任务包 F2：三种 KPI 横幅口径的解析。
+#[test]
+fn test_kpi_metric_mode_resolution() {
+    // 真实点击 / 甩枪局：保持原始 6 卡点击口径
+    let click = make_tracking_report(false, 102, 102, 560.0);
+    assert!(!click.is_beam_tracking_session);
+    assert_eq!(kpi_metric_mode(&click), KpiMetricMode::Click);
+    // 无开局补偿时不显示补偿徽章
+    assert_eq!(opening_baseline_compensation(&click), None);
+
+    // 旧格式光束转火（无权威字段）：靠逐 tick 启发式判为光束转火口径
+    let switching = make_tracking_report(false, 3533, 3531, 10.2);
+    assert!(!switching.is_beam_tracking_session);
+    assert_eq!(kpi_metric_mode(&switching), KpiMetricMode::BeamSwitching);
+
+    // 新格式光束转火（权威字段 true，但无持续跟靶段）：同为光束转火口径
+    let mut declared_switching = make_tracking_report(false, 3597, 0, 0.0);
+    declared_switching.is_beam_tracking_session = true;
+    assert_eq!(
+        kpi_metric_mode(&declared_switching),
+        KpiMetricMode::BeamSwitching
+    );
+
+    // 新格式连续跟靶（权威字段 true + applicable）：跟靶口径
+    let mut declared_tracking = make_tracking_report(true, 5601, 0, 0.0);
+    declared_tracking.is_beam_tracking_session = true;
+    assert_eq!(
+        kpi_metric_mode(&declared_tracking),
+        KpiMetricMode::BeamTracking
+    );
+}
+
+#[test]
+fn test_classify_scenario_category_all_four_buckets() {
+    // 1. 跟枪（Tracking）
+    assert_eq!(
+        classify_scenario_category("SmoothBot Perfected Easier", true, true, 12, 5300, 2600.0),
+        ScenarioCategory::Tracking
+    );
+    assert_eq!(
+        classify_scenario_category("VT Controlsphere Viscose Easier", true, true, 0, 5949, 0.0),
+        ScenarioCategory::Tracking
+    );
+    assert_eq!(
+        classify_scenario_category("Whisphere Viscose Easier", true, true, 0, 29730, 0.0),
+        ScenarioCategory::Tracking
+    );
+    assert_eq!(
+        classify_scenario_category("Air Angelic 4 Voltaic", true, true, 0, 4000, 0.0),
+        ScenarioCategory::Tracking
+    );
+
+    // 2. 静态（Static）
+    assert_eq!(
+        classify_scenario_category("1wall 6targets small", false, false, 95, 102, 580.0),
+        ScenarioCategory::Static
+    );
+    assert_eq!(
+        classify_scenario_category(
+            "ww5t Voltaic Slightly Larger",
+            false,
+            false,
+            127,
+            142,
+            420.0
+        ),
+        ScenarioCategory::Static
+    );
+    assert_eq!(
+        classify_scenario_category("Tile Frenzy", false, false, 93, 95, 310.0),
+        ScenarioCategory::Static
+    );
+    assert_eq!(
+        classify_scenario_category("Tile Frenzy Mini", false, false, 110, 115, 290.0),
+        ScenarioCategory::Static
+    );
+    // 6sphere 固定球不得被误判为跟枪
+    assert_eq!(
+        classify_scenario_category("1w6sphere Extra Small", false, false, 80, 95, 650.0),
+        ScenarioCategory::Static
+    );
+
+    // 3. 目标选择（Target Switching）—— 优先于 Static（StaticSwitchingVox 同时含 static 与 switch）
+    assert_eq!(
+        classify_scenario_category("StaticSwitchingVox", false, true, 108, 3533, 280.0),
+        ScenarioCategory::TargetSwitching
+    );
+    assert_eq!(
+        classify_scenario_category("voxTargetSwitch 30%", false, true, 90, 3200, 320.0),
+        ScenarioCategory::TargetSwitching
+    );
+    assert_eq!(
+        classify_scenario_category("kinTS Voltaic", false, true, 85, 2900, 340.0),
+        ScenarioCategory::TargetSwitching
+    );
+    assert_eq!(
+        classify_scenario_category("Pokeball Frenzy Auto 1w4ts", false, true, 95, 2800, 350.0),
+        ScenarioCategory::TargetSwitching
+    );
+
+    // 4. 其他（动态点射如 Pasu、Bounce、Popcorn 及未知自定义场景）
+    assert_eq!(
+        classify_scenario_category("Pasu Voltaic Reload Easier", true, false, 70, 100, 520.0),
+        ScenarioCategory::Other
+    );
+    assert_eq!(
+        classify_scenario_category("VT Pasu Novice S5", true, false, 90, 120, 480.0),
+        ScenarioCategory::Other
+    );
+    assert_eq!(
+        classify_scenario_category("eth Pasu Micro Easier", false, false, 107, 121, 450.0),
+        ScenarioCategory::Other
+    );
+    assert_eq!(
+        classify_scenario_category("My Custom Warmup", false, false, 10, 12, 900.0),
+        ScenarioCategory::Other
+    );
+
+    // 5. 未知场景名按遥测特征兜底
+    assert_eq!(
+        classify_scenario_category("Unknown Scenario X", true, true, 0, 5000, 0.0),
+        ScenarioCategory::Tracking
+    );
+    assert_eq!(
+        classify_scenario_category("Unknown Scenario Y", false, true, 80, 3000, 310.0),
+        ScenarioCategory::TargetSwitching
+    );
+}
+
+#[test]
+fn test_session_date_and_category_filtering() {
+    let mk = |name: &str, date_label: &str, cat: ScenarioCategory| SessionSummaryEntry {
+        path: PathBuf::from(format!("{}.json", name)),
+        file_name: format!("{}.json", name),
+        scenario_name: name.to_string(),
+        scenario_hash: String::new(),
+        timestamp_utc: String::new(),
+        epoch_ms: 0,
+        date_label: date_label.to_string(),
+        date_day: extract_date_day(date_label),
+        category: cat,
+        coordinate_system: String::new(),
+        is_backfill: false,
+        is_synthetic: false,
+        is_empty_run: false,
+        is_incomplete: false,
+        official_score: 0.0,
+        accuracy_pct: 0.0,
+        kills_total: 0,
+        avg_ttk_ms: 0.0,
+        on_target_initial_pct: 0.0,
+        overshoot_pct: 0.0,
+        ldlj: 0.0,
+        path_eff_pct: 0.0,
+        max_on_target_streak_ms: 0.0,
+        modified_epoch_secs: 0,
+        duration_sec: 60.0,
+        cm_per_360: None,
+    };
+
+    let sessions = vec![
+        mk("Tile Frenzy", "2026-11-28 07:30", ScenarioCategory::Static),
+        mk(
+            "Whisphere Viscose Easier",
+            "2026-11-28 07:45",
+            ScenarioCategory::Tracking,
+        ),
+        mk(
+            "StaticSwitchingVox",
+            "2026-11-24 14:20",
+            ScenarioCategory::TargetSwitching,
+        ),
+        mk(
+            "VT Pasu Novice S5",
+            "2026-11-24 15:00",
+            ScenarioCategory::Other,
+        ),
+        mk(
+            "1wall 6targets small",
+            "2026-11-22 18:43",
+            ScenarioCategory::Static,
+        ),
+    ];
+
+    // 日期列表按降序聚合
+    let dates = collect_available_dates(&sessions);
+    assert_eq!(
+        dates,
+        vec![
+            ("2026-11-28".to_string(), 2),
+            ("2026-11-24".to_string(), 2),
+            ("2026-11-22".to_string(), 1),
+        ]
+    );
+
+    // 仅按日期筛选
+    let day28: Vec<&str> = sessions
+        .iter()
+        .filter(|s| matches_session_filters(s, "", Some("2026-11-28"), None))
+        .map(|s| s.scenario_name.as_str())
+        .collect();
+    assert_eq!(day28, vec!["Tile Frenzy", "Whisphere Viscose Easier"]);
+
+    // 仅按项目类型筛选
+    let static_runs: Vec<&str> = sessions
+        .iter()
+        .filter(|s| matches_session_filters(s, "", None, Some(ScenarioCategory::Static)))
+        .map(|s| s.scenario_name.as_str())
+        .collect();
+    assert_eq!(static_runs, vec!["Tile Frenzy", "1wall 6targets small"]);
+
+    // 日期 + 项目类型 + 关键词组合筛选
+    let combo: Vec<&str> = sessions
+        .iter()
+        .filter(|s| {
+            matches_session_filters(
+                s,
+                "vox",
+                Some("2026-11-24"),
+                Some(ScenarioCategory::TargetSwitching),
+            )
+        })
+        .map(|s| s.scenario_name.as_str())
+        .collect();
+    assert_eq!(combo, vec!["StaticSwitchingVox"]);
+
+    // 不匹配组合返回空
+    assert!(
+        sessions
+            .iter()
+            .filter(|s| {
+                matches_session_filters(
+                    s,
+                    "",
+                    Some("2026-11-22"),
+                    Some(ScenarioCategory::Tracking),
+                )
+            })
+            .count()
+            == 0
+    );
+}
+
+#[test]
+fn test_scenario_filter_orders_by_most_recent_and_matches_exact() {
+    let mk_timed = |name: &str, epoch_ms: u64, date_label: &str, cat: ScenarioCategory| {
+        SessionSummaryEntry {
+            path: PathBuf::from(format!("{}_{}.json", name, epoch_ms)),
+            file_name: format!("{}_{}.json", name, epoch_ms),
+            scenario_name: name.to_string(),
+            scenario_hash: String::new(),
+            timestamp_utc: String::new(),
+            epoch_ms,
+            date_label: date_label.to_string(),
+            date_day: extract_date_day(date_label),
+            category: cat,
+            coordinate_system: String::new(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            is_incomplete: false,
+            official_score: 0.0,
+            accuracy_pct: 0.0,
+            kills_total: 0,
+            avg_ttk_ms: 0.0,
+            on_target_initial_pct: 0.0,
+            overshoot_pct: 0.0,
+            ldlj: 0.0,
+            path_eff_pct: 0.0,
+            max_on_target_streak_ms: 0.0,
+            modified_epoch_secs: 0,
+            duration_sec: 60.0,
+            cm_per_360: None,
+        }
+    };
+
+    let sessions = vec![
+        // 最新打过（只有 1 局，但时间最新 -> 必须排在最上方 index 0）
+        mk_timed(
+            "Tile Frenzy Mini",
+            1_795_900_900_000,
+            "2026-11-29 00:40",
+            ScenarioCategory::Static,
+        ),
+        // 其次最近（2 局）
+        mk_timed(
+            "Whisphere Viscose Easier",
+            1_795_900_500_000,
+            "2026-11-28 23:10",
+            ScenarioCategory::Tracking,
+        ),
+        mk_timed(
+            "Whisphere Viscose Easier",
+            1_795_800_100_000,
+            "2026-11-27 18:00",
+            ScenarioCategory::Tracking,
+        ),
+        // 较早项目，即使名字更通用也必须精确区分 Tile Frenzy vs Tile Frenzy Mini
+        mk_timed(
+            "Tile Frenzy",
+            1_795_850_000_000,
+            "2026-11-28 10:00",
+            ScenarioCategory::Static,
+        ),
+        mk_timed(
+            "Tile Frenzy",
+            1_795_700_000_000,
+            "2026-11-26 12:00",
+            ScenarioCategory::Static,
+        ),
+    ];
+
+    // 1. 下拉列表必须按“最近一局时间”降序排列：Tile Frenzy Mini -> Whisphere -> Tile Frenzy
+    let ordered = collect_available_scenarios_by_recency(&sessions);
+    assert_eq!(
+        ordered,
+        vec![
+            ("Tile Frenzy Mini".to_string(), 1),
+            ("Whisphere Viscose Easier".to_string(), 2),
+            ("Tile Frenzy".to_string(), 2),
+        ]
+    );
+
+    // 2. 项目筛选必须精确匹配，不把 "Tile Frenzy Mini" 混入 "Tile Frenzy"
+    let exact_tf: Vec<u64> = sessions
+        .iter()
+        .filter(|s| {
+            matches_session_filters_with_scenario(s, "", None, Some("Tile Frenzy"), None)
+        })
+        .map(|s| s.epoch_ms)
+        .collect();
+    assert_eq!(exact_tf, vec![1_795_850_000_000, 1_795_700_000_000]);
+
+    // 3. 项目 + 日期 + 类型 + 关键词组合筛选
+    let combo: Vec<&str> = sessions
+        .iter()
+        .filter(|s| {
+            matches_session_filters_with_scenario(
+                s,
+                "whisphere",
+                Some("2026-11-28"),
+                Some("Whisphere Viscose Easier"),
+                Some(ScenarioCategory::Tracking),
+            )
+        })
+        .map(|s| s.date_label.as_str())
+        .collect();
+    assert_eq!(combo, vec!["2026-11-28 23:10"]);
+}
+
+#[test]
+fn test_filter_same_scenario_time_scopes_and_custom_range() {
+    const DAY_MS: u64 = 86_400_000;
+    let anchor_ms = 1_795_891_200_000_u64; // 锚点参考时间
+    let mk_entry =
+        |name: &str, day: &str, offset_days: u64, is_synthetic: bool, is_empty_run: bool| {
+            SessionSummaryEntry {
+                path: PathBuf::from(format!("{}_{}_{}.json", name, day, offset_days)),
+                file_name: format!("{}_{}.json", day, offset_days),
+                scenario_name: name.to_string(),
+                scenario_hash: "abc123".to_string(),
+                timestamp_utc: format!("{}T12:00:00Z", day),
+                epoch_ms: anchor_ms.saturating_sub(offset_days * DAY_MS),
+                date_label: format!("{} 12:00", day),
+                date_day: day.to_string(),
+                category: ScenarioCategory::Static,
+                coordinate_system: "view_aligned_target_plane_normalized_uv".to_string(),
+                is_backfill: false,
+                is_synthetic,
+                is_empty_run,
+                is_incomplete: false,
+                official_score: 100.0,
+                accuracy_pct: 90.0,
+                kills_total: 80,
+                avg_ttk_ms: 400.0,
+                on_target_initial_pct: 70.0,
+                overshoot_pct: 15.0,
+                ldlj: -4.0,
+                path_eff_pct: 92.0,
+                max_on_target_streak_ms: 0.0,
+                modified_epoch_secs: 0,
+                duration_sec: 60.0,
+                cm_per_360: None,
+            }
+        };
+
+    let entries = vec![
+        mk_entry("1wall 6targets small", "2026-11-28", 0, false, false),
+        mk_entry(
+            "1wall 6targets small (Live Capture)",
+            "2026-11-24",
+            4,
+            false,
+            false,
+        ),
+        mk_entry("1wall 6targets small", "2026-11-10", 18, false, false),
+        mk_entry("1wall 6targets small", "2026-08-01", 119, false, false),
+        mk_entry("1wall 6targets small", "2025-05-01", 576, false, false),
+        // 合成局 / 0发空局 / 其他项目必须被剔除
+        mk_entry("1wall 6targets small", "2026-11-28", 0, true, false),
+        mk_entry("1wall 6targets small", "2026-11-28", 0, false, true),
+        mk_entry("Smoothbot Voltaic Easy", "2026-11-28", 0, false, false),
+    ];
+
+    assert_eq!(
+        filter_same_scenario_entries(
+            &entries,
+            "1wall 6targets small",
+            ScenarioTimeScope::Last1Day,
+            anchor_ms,
+            "",
+            "",
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        filter_same_scenario_entries(
+            &entries,
+            "1wall 6targets small",
+            ScenarioTimeScope::Last1Week,
+            anchor_ms,
+            "",
+            "",
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        filter_same_scenario_entries(
+            &entries,
+            "1wall 6targets small",
+            ScenarioTimeScope::Last1Month,
+            anchor_ms,
+            "",
+            "",
+        )
+        .len(),
+        3
+    );
+    assert_eq!(
+        filter_same_scenario_entries(
+            &entries,
+            "1wall 6targets small",
+            ScenarioTimeScope::Last1Year,
+            anchor_ms,
+            "",
+            "",
+        )
+        .len(),
+        4
+    );
+    assert_eq!(
+        filter_same_scenario_entries(
+            &entries,
+            "1wall 6targets small",
+            ScenarioTimeScope::AllTime,
+            anchor_ms,
+            "",
+            "",
+        )
+        .len(),
+        5
+    );
+
+    // 自定义区间支持起止日期反写自动交换，以及单边开区间
+    let swapped = filter_same_scenario_entries(
+        &entries,
+        "1wall 6targets small",
+        ScenarioTimeScope::CustomDateRange,
+        anchor_ms,
+        "2026-11-28",
+        "2026-11-10",
+    );
+    assert_eq!(swapped.len(), 3);
+    assert_eq!(swapped[0].date_day, "2026-11-10");
+    assert_eq!(swapped[2].date_day, "2026-11-28");
+
+    let open_start = filter_same_scenario_entries(
+        &entries,
+        "1wall 6targets small",
+        ScenarioTimeScope::CustomDateRange,
+        anchor_ms,
+        "",
+        "2026-11-10",
+    );
+    assert_eq!(open_start.len(), 3);
+}
+
+#[test]
+fn test_aggregate_same_scenario_click_and_tracking_reports() {
+    // 1) 点击类报告 + 离线回填报告：回填报告不得污染 3D 靶面落点与射弹事件
+    let mut r_click_1 = AiCoachSessionReport::default();
+    r_click_1.session_meta.scenario_name = "1wall 6targets small".to_string();
+    r_click_1.session_meta.timestamp_utc = "2026-11-22T18:00:00Z".to_string();
+    r_click_1.session_meta.duration_sec = 60.0;
+    r_click_1.session_meta.integrity_check.perf_file_matched = true;
+    r_click_1.session_meta.integrity_check.official_score = 100.0;
+    r_click_1.session_meta.integrity_check.official_shots_fired = 10;
+    r_click_1.session_meta.integrity_check.telemetry_shots_fired = 10;
+    r_click_1.session_meta.integrity_check.official_shots_hit = 9;
+    r_click_1.session_meta.integrity_check.telemetry_shots_hit = 9;
+    r_click_1.overall_summary = OverallSummary {
+        accuracy_pct: 90.0,
+        kills_total: 9,
+        avg_ttk_ms: 420.0,
+        median_ttk_ms: 410.0,
+        p90_ttk_ms: 480.0,
+    };
+    r_click_1.accuracy_heatmap.coordinate_system =
+        "view_aligned_target_plane_normalized_uv".to_string();
+    r_click_1
+        .accuracy_heatmap
+        .radial_zone_pct
+        .bullseye_0_to_0_33 = 60.0;
+    r_click_1.flick_kinetics.total_flicks_analyzed = 1;
+    r_click_1.shot_events.push(ShotEventRecord {
+        shot_id: 1,
+        t_ms: 1200.0,
+        is_hit: true,
+        u_norm: 0.2,
+        v_norm: -0.1,
+        r_norm: 0.2236,
+        landing_type: "ON_TARGET_INITIAL".to_string(),
+        ..Default::default()
+    });
+
+    let mut r_backfill = AiCoachSessionReport::default();
+    r_backfill.session_meta.scenario_name = "1wall 6targets small".to_string();
+    r_backfill.session_meta.timestamp_utc = "2026-11-23T12:00:00Z".to_string();
+    r_backfill.session_meta.duration_sec = 60.0;
+    r_backfill.session_meta.integrity_check.perf_file_matched = true;
+    r_backfill.session_meta.integrity_check.official_score = 120.0;
+    r_backfill.session_meta.integrity_check.official_shots_fired = 10;
+    r_backfill.session_meta.integrity_check.official_shots_hit = 8;
+    r_backfill.overall_summary.accuracy_pct = 80.0;
+    r_backfill.overall_summary.kills_total = 8;
+    r_backfill.accuracy_heatmap.coordinate_system =
+        "backfilled_rawinput_only_no_3d_target_pos".to_string();
+    r_backfill
+        .accuracy_heatmap
+        .radial_zone_pct
+        .bullseye_0_to_0_33 = 100.0;
+    r_backfill.shot_events.push(ShotEventRecord {
+        shot_id: 1,
+        t_ms: 800.0,
+        is_hit: true,
+        u_norm: 0.0,
+        v_norm: 0.0,
+        r_norm: 0.0,
+        ..Default::default()
+    });
+
+    let mut r_incomplete = r_click_1.clone();
+    r_incomplete.session_meta.integrity_check.incomplete_frame_data = true;
+    let click_agg = aggregate_same_scenario_reports(
+        &[r_click_1, r_backfill, r_incomplete],
+        "1wall 6targets small",
+    )
+    .expect("点击类聚合应成功");
+    assert_eq!(click_agg.run_count, 2);
+    assert_eq!(click_agg.valid_3d_runs, 1);
+    assert!((click_agg.best_score - 120.0).abs() < 1e-4);
+    assert!((click_agg.min_score - 100.0).abs() < 1e-4);
+    assert!(
+        (click_agg
+            .report
+            .accuracy_heatmap
+            .radial_zone_pct
+            .bullseye_0_to_0_33
+            - 60.0)
+            .abs()
+            < 1e-3,
+        "回填局不应污染 3D 五环靶心率"
+    );
+    assert_eq!(click_agg.report.shot_events.len(), 1);
+
+    // 2) 跟枪类报告：新版 24x24 密度网格 + 旧版带 shot_events 跟枪合并 + 八方向加权
+    let mut t1 = AiCoachSessionReport::default();
+    t1.session_meta.scenario_name = "Smoothbot Voltaic Easy".to_string();
+    t1.session_meta.timestamp_utc = "2026-11-28T10:00:00Z".to_string();
+    t1.session_meta.duration_sec = 60.0;
+    t1.is_beam_tracking_session = true;
+    t1.accuracy_heatmap.coordinate_system =
+        "view_aligned_target_plane_normalized_uv".to_string();
+    t1.accuracy_heatmap.tracking_density_grid = Some(TrackingHeatmapGrid {
+        grid_size: 24,
+        extent_r: 2.5,
+        total_samples: 100,
+        in_bounds_samples: 100,
+        cells: vec![1; 24 * 24],
+    });
+    t1.tracking_analysis = TrackingAnalysis {
+        applicable: true,
+        velocity_gain_mean: 1.0,
+        velocity_gain_p25_p75: Some([0.9, 1.1]),
+        reversal_reaction_latency_ms_avg: 180.0,
+        steady_state_rmse_deg: 1.2,
+        time_on_target_pct: 60.0,
+        max_on_target_streak_ms: 0.0,
+        directional_8way: Some(TrackingDirectional8Way {
+            e: TrackingDirectionalSectorStats {
+                sample_frames: 50,
+                duration_sec: 5.0,
+                time_on_target_pct: 80.0,
+                velocity_gain_mean: 1.0,
+                rmse_deg: 1.0,
+                avg_target_speed_deg_s: 20.0,
+                lag_pct: 10.0,
+                lead_pct: 10.0,
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let mut t2_legacy = AiCoachSessionReport::default();
+    t2_legacy.session_meta.scenario_name = "Smoothbot Voltaic Easy".to_string();
+    t2_legacy.session_meta.timestamp_utc = "2026-11-24T10:00:00Z".to_string();
+    t2_legacy.session_meta.duration_sec = 60.0;
+    t2_legacy.accuracy_heatmap.coordinate_system =
+        "view_aligned_target_plane_normalized_uv".to_string();
+    t2_legacy.tracking_analysis = TrackingAnalysis {
+        applicable: true,
+        velocity_gain_mean: 0.9,
+        velocity_gain_p25_p75: None,
+        reversal_reaction_latency_ms_avg: 200.0,
+        steady_state_rmse_deg: 1.6,
+        time_on_target_pct: 40.0,
+        max_on_target_streak_ms: 0.0,
+        directional_8way: Some(TrackingDirectional8Way {
+            e: TrackingDirectionalSectorStats {
+                sample_frames: 50,
+                duration_sec: 5.0,
+                time_on_target_pct: 40.0,
+                velocity_gain_mean: 0.8,
+                rmse_deg: 2.0,
+                avg_target_speed_deg_s: 20.0,
+                lag_pct: 40.0,
+                lead_pct: 5.0,
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    t2_legacy.shot_events.push(ShotEventRecord {
+        shot_id: 1,
+        t_ms: 500.0,
+        is_hit: true,
+        u_norm: 0.0,
+        v_norm: 0.0,
+        r_norm: 0.0,
+        ..Default::default()
+    });
+
+    let track_agg = aggregate_same_scenario_reports(&[t2_legacy, t1], "Smoothbot Voltaic Easy")
+        .expect("跟枪类聚合应成功");
+    assert!(track_agg.report.is_beam_tracking_session);
+    assert!(
+        track_agg.report.shot_events.is_empty(),
+        "跟枪聚合不保留 tick shot_events"
+    );
+    let grid = track_agg
+        .report
+        .accuracy_heatmap
+        .tracking_density_grid
+        .as_ref()
+        .expect("应合并并栅格化 24x24 密度网格");
+    assert_eq!(grid.total_samples, 101);
+    let dir8 = track_agg
+        .report
+        .tracking_analysis
+        .directional_8way
+        .as_ref()
+        .expect("应聚合跟枪八方向数据");
+    assert!((dir8.e.time_on_target_pct - 60.0).abs() < 1e-3);
+    assert!((dir8.e.velocity_gain_mean - 0.9).abs() < 1e-3);
+}
+
+#[test]
+fn test_i18n_tr_switches_cleanly() {
+    assert_eq!(tr(UiLang::Zh, "中文标题", "English Title"), "中文标题");
+    assert_eq!(tr(UiLang::En, "中文标题", "English Title"), "English Title");
+    assert_eq!(ScenarioCategory::Tracking.label_i18n(UiLang::Zh), "跟枪");
+    assert_eq!(
+        ScenarioCategory::Tracking.label_i18n(UiLang::En),
+        "Tracking"
+    );
+    assert_eq!(
+        ScenarioTimeScope::CurrentRun.label_i18n(UiLang::Zh),
+        "当前对局"
+    );
+    assert_eq!(
+        ScenarioTimeScope::CurrentRun.label_i18n(UiLang::En),
+        "Current Run"
+    );
+    assert_eq!(
+        ScenarioTimeScope::CustomDateRange.label_i18n(UiLang::En),
+        "Custom"
+    );
+    assert_eq!(ShotFilter::HitsOnly.label_i18n(UiLang::En), "Hits");
+}
+
+/// 侧车相对路径解析、缺失报错与「无侧车」三态必须稳定（GUI 回放加载链路的硬约束）。
+#[test]
+fn test_load_replay_sidecar_resolves_relative_file() {
+    use crate::types::{BotSnapshot, WorldFrameSnapshot};
+
+    let dir = std::env::temp_dir().join(format!(
+        "kovaaks_replay_link_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+
+    let mut frames = Vec::new();
+    for i in 0..12u32 {
+        let mut bots = [BotSnapshot::default(); 16];
+        bots[0] = BotSnapshot {
+            actor_id: 1,
+            pos: [1200.0, 0.0, 90.0],
+            vel: [0.0; 3],
+            radius: 40.0,
+            half_height: 40.0,
+            collider_kind: 0,
+            health: 100.0,
+            max_health: 100.0,
+        };
+        frames.push(WorldFrameSnapshot {
+            timestamp_ms: i as f64 * 2.0,
+            cam_pos: [0.0, 0.0, 100.0],
+            cam_rot: [0.0, 90.0, 0.0],
+            cam_fov: 103.0,
+            mouse_dx: 0,
+            mouse_dy: 0,
+            lmb_pressed: false,
+            shots_fired_total: 0,
+            shots_hit_total: 0,
+            damage_total: 0.0,
+            active_bots_count: 1,
+            bots,
+            ..Default::default()
+        });
+    }
+
+    let (sidecar_json, _) =
+        crate::replay_recorder::build_replay_json(&frames, "ReplayLink", 0, false)
+            .expect("应生成侧车 JSON");
+
+    let mut report = AiCoachSessionReport::default();
+    report.session_meta.scenario_name = "ReplayLink".to_string();
+    report.replay_file = Some("ReplayLink_1.replay.json".to_string());
+
+    let main_path = dir.join("ReplayLink_1.json");
+    std::fs::write(&main_path, serde_json::to_string(&report).unwrap()).expect("写主报告");
+    std::fs::write(dir.join("ReplayLink_1.replay.json"), &sidecar_json).expect("写侧车");
+
+    let (seq, err) = load_replay_sidecar(&main_path, &report, UiLang::Zh);
+    let seq = seq.expect("应加载回放序列");
+    assert!(err.is_none(), "{err:?}");
+    assert!(seq.is_playable());
+    assert_eq!(seq.scenario_name, "ReplayLink");
+    assert!(seq.frames.len() >= 2);
+
+    // 侧车被删除 → 明确报错、不 panic
+    std::fs::remove_file(dir.join("ReplayLink_1.replay.json")).unwrap();
+    let (seq2, err2) = load_replay_sidecar(&main_path, &report, UiLang::Zh);
+    assert!(seq2.is_none());
+    assert!(err2.is_some(), "侧车缺失应给出可读错误");
+
+    // 主报告没有 replay_file → 正常「无回放」，不报错
+    report.replay_file = None;
+    let (seq3, err3) = load_replay_sidecar(&main_path, &report, UiLang::Zh);
+    assert!(seq3.is_none());
+    assert!(err3.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 端到端回归（QA-BUG-003 返工）：生产链路 `app.rs` → `ReplaySequence` 必须把
+/// `.sce` 解析状态显式落到 `map_status`，新版 JSON `[Map Data]` **不得静默降级**。
+#[test]
+fn test_apply_scenario_map_exposes_status_end_to_end() {
+    use crate::collector::sce_map_loader::ScenarioMapStatus;
+    use crate::types::ReplayMapBox;
+
+    let base = std::env::temp_dir().join(format!(
+        "kovaaks_map_status_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(0)
+    ));
+    let game_dir = base.join("FPSAimTrainer");
+    let scenarios = game_dir.join("Saved").join("SaveGames").join("Scenarios");
+    std::fs::create_dir_all(&scenarios).expect("创建场景目录");
+    std::fs::write(
+        scenarios.join("E2eJsonMap.sce"),
+        "[Header]\nversion 8\n[Map Data]\n{\n  \"materialSets\": [],\n  \"objects\": []\n}\n",
+    )
+    .expect("写入新版 JSON .sce");
+    std::fs::write(
+        scenarios.join("E2eLegacyMap.sce"),
+        "[Header]\nversion 8\n[Map Data]\nbrush\nvertices\n-200 -200 0\n200 -200 0\n\
+         200 200 0\n-200 200 0\nfaces\n",
+    )
+    .expect("写入旧版 .sce");
+
+    // 新版 JSON：几何为空但必须显式标记 UnsupportedFormat（不得静默降级）
+    let mut json_seq = ReplaySequence {
+        scenario_name: "E2eJsonMap".to_string(),
+        ..Default::default()
+    };
+    apply_scenario_map_to_sequence(&mut json_seq, Some(&game_dir));
+    assert_eq!(
+        json_seq.map_status,
+        Some(ScenarioMapStatus::UnsupportedFormat),
+        "生产链路必须把新版 JSON [Map Data] 显式暴露为 UnsupportedFormat"
+    );
+    assert!(json_seq.map_boxes.is_empty());
+    assert!(
+        json_seq.map_is_degraded(),
+        "新版 JSON 场景必须被回放页判定为显式降级"
+    );
+
+    // 旧版 brush：几何与 Parsed 状态同时落地
+    let mut legacy_seq = ReplaySequence {
+        scenario_name: "E2eLegacyMap".to_string(),
+        ..Default::default()
+    };
+    apply_scenario_map_to_sequence(&mut legacy_seq, Some(&game_dir));
+    assert_eq!(legacy_seq.map_status, Some(ScenarioMapStatus::Parsed));
+    assert_eq!(legacy_seq.map_boxes.len(), 1);
+    assert!(!legacy_seq.map_is_degraded());
+
+    // 场景文件缺失：必须显式 NotFound，而不是被当成「没有几何」
+    let mut missing_seq = ReplaySequence {
+        scenario_name: "E2eNoSuchMap".to_string(),
+        ..Default::default()
+    };
+    apply_scenario_map_to_sequence(&mut missing_seq, Some(&game_dir));
+    assert_eq!(missing_seq.map_status, Some(ScenarioMapStatus::NotFound));
+
+    // 侧车自带几何时不得被场景探测覆盖
+    let mut preset = ReplaySequence {
+        scenario_name: "E2eJsonMap".to_string(),
+        map_boxes: vec![ReplayMapBox {
+            min_cm: [0, 0, 0],
+            max_cm: [10, 10, 10],
+            surface_kind: 3,
+        }],
+        ..Default::default()
+    };
+    apply_scenario_map_to_sequence(&mut preset, Some(&game_dir));
+    assert_eq!(
+        preset.map_boxes.len(),
+        1,
+        "侧车自带几何时不得重复探测 / 覆盖"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 新版报告带 `primary_target_aspect` 时，即使场景名命中 `tile`，侧车全 Sphere
+/// 也必须保持实测 Sphere，不能被旧档场景名启发式误升级为 BOX。
+#[test]
+fn test_new_sphere_report_is_not_upgraded_to_box() {
+    use crate::types::{replay_collider_kind, BotSnapshot, WorldFrameSnapshot};
+
+    let dir = std::env::temp_dir().join(format!(
+        "kovaaks_new_sphere_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+
+    let mut frames = Vec::new();
+    for i in 0..24u32 {
+        let mut bots = [BotSnapshot::default(); 16];
+        bots[0] = BotSnapshot {
+            actor_id: 7002,
+            pos: [1200.0, 0.0, 90.0],
+            vel: [0.0; 3],
+            radius: 60.0,
+            half_height: 64.0,
+            collider_kind: replay_collider_kind::SPHERE,
+            health: 1.0,
+            max_health: 1.0,
+        };
+        frames.push(WorldFrameSnapshot {
+            timestamp_ms: i as f64 * 2.0,
+            cam_pos: [0.0, 0.0, 100.0],
+            cam_rot: [0.0, 90.0, 0.0],
+            cam_fov: 103.0,
+            mouse_dx: 0,
+            mouse_dy: 0,
+            lmb_pressed: false,
+            shots_fired_total: 0,
+            shots_hit_total: 0,
+            damage_total: 0.0,
+            active_bots_count: 1,
+            bots,
+            ..Default::default()
+        });
+    }
+    let (sidecar_json, _) =
+        crate::replay_recorder::build_replay_json(&frames, "Tile Frenzy", 0, false)
+            .expect("应生成侧车");
+    let main_path = dir.join("Tile_Frenzy_new.json");
+    let sidecar_path = dir.join("Tile_Frenzy_new.replay.json");
+
+    let mut report = AiCoachSessionReport::default();
+    report.session_meta.scenario_name = "Tile Frenzy".to_string();
+    report.accuracy_heatmap.primary_collider_kind = replay_collider_kind::SPHERE;
+    report.accuracy_heatmap.primary_target_aspect = 1.0;
+    report.replay_file = Some("Tile_Frenzy_new.replay.json".to_string());
+    std::fs::write(&main_path, serde_json::to_string(&report).unwrap()).unwrap();
+    std::fs::write(&sidecar_path, sidecar_json).unwrap();
+
+    let (seq, err) = load_replay_sidecar(&main_path, &report, UiLang::Zh);
+    let seq = seq.expect("新版球体侧车应可加载");
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(
+        seq.catalog[0].collider_kind,
+        replay_collider_kind::SPHERE,
+        "新版实测 Sphere 不得被场景名误升级为 BOX"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 旧 `Tile Frenzy` 存档的侧车 catalog 全是 SPHERE(0)，加载时必须按场景名自动升级为 BOX(2)。
+#[test]
+fn test_legacy_tile_frenzy_sidecar_auto_upgrades_to_box() {
+    use crate::types::{replay_collider_kind, BotSnapshot, WorldFrameSnapshot};
+
+    let dir = std::env::temp_dir().join(format!(
+        "kovaaks_tile_upgrade_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+
+    let mut frames = Vec::new();
+    for i in 0..24u32 {
+        let mut bots = [BotSnapshot::default(); 16];
+        // 旧采集器缺省 collider_kind=0：模拟 2026-11-29 实机 Tile Frenzy 侧车。
+        bots[0] = BotSnapshot {
+            actor_id: 7001,
+            pos: [1200.0, 0.0, 90.0],
+            vel: [0.0; 3],
+            radius: 100.0,
+            half_height: 100.0,
+            collider_kind: replay_collider_kind::SPHERE,
+            health: 100.0,
+            max_health: 100.0,
+        };
+        frames.push(WorldFrameSnapshot {
+            timestamp_ms: i as f64 * 2.0,
+            cam_pos: [0.0, 0.0, 100.0],
+            cam_rot: [0.0, 90.0, 0.0],
+            cam_fov: 103.0,
+            mouse_dx: 0,
+            mouse_dy: 0,
+            lmb_pressed: false,
+            shots_fired_total: 0,
+            shots_hit_total: 0,
+            damage_total: 0.0,
+            active_bots_count: 1,
+            bots,
+            ..Default::default()
+        });
+    }
+    let (sidecar_json, _) =
+        crate::replay_recorder::build_replay_json(&frames, "Tile Frenzy", 0, false)
+            .expect("应生成侧车");
+    let main_path = dir.join("Tile_Frenzy_legacy.json");
+    let sidecar_path = dir.join("Tile_Frenzy_legacy.replay.json");
+
+    let mut report = AiCoachSessionReport::default();
+    report.session_meta.scenario_name = "Tile Frenzy".to_string();
+    report.replay_file = Some("Tile_Frenzy_legacy.replay.json".to_string());
+    std::fs::write(&main_path, serde_json::to_string(&report).unwrap()).unwrap();
+    std::fs::write(&sidecar_path, sidecar_json).unwrap();
+
+    let (seq, err) = load_replay_sidecar(&main_path, &report, UiLang::Zh);
+    let seq = seq.expect("旧侧车应可加载");
+    assert!(err.is_none(), "{err:?}");
+    assert!(seq.is_playable());
+    assert_eq!(seq.catalog.len(), 1);
+    assert_eq!(
+        seq.catalog[0].collider_kind,
+        replay_collider_kind::BOX,
+        "Tile Frenzy 旧侧车必须自动升级为 BOX"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_kpi_ribbon_row_splits_responsive() {
+    assert_eq!(kpi_ribbon_row_splits(6, 1470.0), &[6]);
+    assert_eq!(kpi_ribbon_row_splits(6, 910.0), &[3, 3]);
+    assert_eq!(kpi_ribbon_row_splits(6, 510.0), &[2, 2, 2]);
+
+    assert_eq!(kpi_ribbon_row_splits(7, 1470.0), &[7]);
+    assert_eq!(kpi_ribbon_row_splits(7, 910.0), &[4, 3]);
+    assert_eq!(kpi_ribbon_row_splits(7, 510.0), &[3, 2, 2]);
+}
+
+#[test]
+fn test_ui_font_scale_apply_updates_zoom_and_persists_settings() {
+    let dir = std::env::temp_dir().join("kovaaks_app_font_scale_ui_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ctx = egui::Context::default();
+    configure_visuals_and_fonts(&ctx);
+    let mut applied = DEFAULT_UI_FONT_SCALE;
+    let mut slider_val = DEFAULT_UI_FONT_SCALE;
+    let mut settings = AppSettings::default();
+
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            let norm = normalize_ui_font_scale(1.25);
+            ctx.set_zoom_factor(norm);
+            applied = norm;
+            slider_val = norm;
+            settings.ui_font_scale = norm;
+            let _ = save_app_settings(&dir, &settings);
+
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    render_mini_pill(ui, &format!("{}%", (applied * 100.0).round() as i32), palette::accent());
+                    ui.add(
+                        egui::Slider::new(&mut slider_val, MIN_UI_FONT_SCALE..=MAX_UI_FONT_SCALE)
+                            .step_by(UI_FONT_SCALE_STEP as f64),
+                    );
+                });
+            });
+        },
+    );
+    assert!(!out.shapes.is_empty());
+    // egui::Context::set_zoom_factor 在下一帧 begin_frame 时生效到 ctx.zoom_factor()
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    assert!((ctx.zoom_factor() - 1.25).abs() < 1e-4);
+    let reloaded = load_app_settings(&dir);
+    assert!((effective_ui_font_scale(&reloaded) - 1.25).abs() < 1e-4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_aggregated_view_exempts_mixed_backfill_from_incomplete_grading_block() {
+    let mut r_full = AiCoachSessionReport::default();
+    r_full.session_meta.scenario_name = "1wall 6targets small".to_string();
+    r_full.session_meta.timestamp_utc = "2026-12-01T10:00:00Z".to_string();
+    r_full.session_meta.duration_sec = 60.0;
+    r_full.session_meta.integrity_check.perf_file_matched = true;
+    r_full.session_meta.integrity_check.official_shots_fired = 100;
+    r_full.session_meta.integrity_check.telemetry_shots_fired = 100;
+    r_full.session_meta.integrity_check.official_shots_hit = 95;
+    r_full.session_meta.integrity_check.telemetry_shots_hit = 95;
+    r_full.accuracy_heatmap.coordinate_system =
+        "view_aligned_target_plane_normalized_uv".to_string();
+
+    let mut r_backfill = AiCoachSessionReport::default();
+    r_backfill.session_meta.scenario_name = "1wall 6targets small".to_string();
+    r_backfill.session_meta.timestamp_utc = "2026-12-02T10:00:00Z".to_string();
+    r_backfill.session_meta.duration_sec = 60.0;
+    r_backfill.session_meta.integrity_check.perf_file_matched = true;
+    r_backfill.session_meta.integrity_check.official_shots_fired = 105;
+    r_backfill.session_meta.integrity_check.telemetry_shots_fired = 0;
+    r_backfill.session_meta.integrity_check.official_shots_hit = 98;
+    r_backfill.session_meta.integrity_check.telemetry_shots_hit = 0;
+    r_backfill.accuracy_heatmap.coordinate_system =
+        "backfilled_rawinput_only_no_3d_target_pos".to_string();
+
+    assert!(!is_single_run_incomplete(false, &r_full));
+    assert!(is_single_run_incomplete(false, &r_backfill));
+
+    let agg = aggregate_same_scenario_reports(&[r_full, r_backfill], "1wall 6targets small")
+        .expect("含回填局的同场景聚合应成功");
+    assert!(agg.report.session_meta.integrity_check.incomplete_frames());
+    assert!(
+        !is_single_run_incomplete(true, &agg.report),
+        "聚合视图混入回填局/无perf局导致计数不等时，不得误判单局不完整而屏蔽综合评级"
+    );
+}
+
+#[test]
+fn test_select_history_run_clears_telemetry_and_replay_on_official_switch() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-app-sel-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let report_path = sessions_dir.join("demo_session.json");
+    let mut rep = AiCoachSessionReport::default();
+    rep.session_meta.scenario_name = "1wall 6targets small".to_string();
+    rep.session_meta.timestamp_utc = "2026-12-10T10:00:00Z".to_string();
+    std::fs::write(&report_path, serde_json::to_string(&rep).unwrap()).unwrap();
+
+    let shared = Arc::new(Mutex::new(AppSharedState::default()));
+    let mut app = KovaaksCoachApp::new_with_ctx(
+        &egui::Context::default(),
+        shared,
+        sessions_dir,
+    );
+    app.select_history_run(RunId::Telemetry(report_path.clone()));
+    assert!(app.current_report.is_some());
+
+    // 切换到官方 .perf 局时必须原子清空上一局报告与回放残留
+    app.select_history_run(RunId::Official("off_perf_stem".to_string()));
+    assert!(app.current_report.is_none());
+    assert!(app.current_replay.is_none());
+    assert!(app.selected_session_path.is_none());
+    assert!(app.compare_report.is_none());
+    assert_eq!(
+        app.history_shell.selected_run_id,
+        Some(RunId::Official("off_perf_stem".to_string()))
+    );
+
+    // 再切换到官方 CSV 局后切回本地遥测局
+    app.select_history_run(RunId::Official("off_csv_stem".to_string()));
+    assert!(app.current_report.is_none());
+    app.select_history_run(RunId::Telemetry(report_path));
+    assert!(app.current_report.is_some());
+}
+
+#[test]
+fn test_settings_page_cards_stay_centered_within_760px_column() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-app-settings-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let shared = Arc::new(Mutex::new(AppSharedState::default()));
+    let ctx = egui::Context::default();
+    let mut app = KovaaksCoachApp::new_with_ctx(&ctx, shared, sessions_dir);
+    app.settings_section = SettingsSection::All;
+
+    for screen_w in [1360.0_f32, 900.0] {
+        let screen = Vec2::new(screen_w, 1800.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            app.render_settings_page(ctx);
+        });
+
+        let mut card_widths: Vec<f32> = Vec::new();
+        for sh in &out.shapes {
+            if let egui::epaint::Shape::Rect(r) = &sh.shape {
+                // `BG_CARD` 且有一定高度才是真正的设置卡片（排除高光/胶囊等装饰矩形）
+                if r.fill == palette::BG_CARD && r.rect.height() > 40.0 {
+                    card_widths.push(r.rect.width());
+                    let expect_w = (screen_w - 48.0).min(760.0);
+                    assert!(
+                        (r.rect.width() - expect_w).abs() <= 1.5,
+                        "设置卡片宽度应贴合 760 限宽列: got {} expect {} (screen {screen_w})",
+                        r.rect.width(),
+                        expect_w
+                    );
+                    let offset = (r.rect.center().x - screen_w * 0.5).abs();
+                    assert!(
+                        offset <= 2.0,
+                        "设置卡片未居中: 偏移 {offset}px (screen {screen_w})"
+                    );
+                }
+            }
+        }
+        assert!(
+            card_widths.len() >= 6,
+            "全部模式下应渲染出全部设置卡片，实际 {} 张 (screen {screen_w})",
+            card_widths.len()
+        );
+    }
+}
+
+// ========================================================================
+// 包 B7：生产入口无头回归（`render_primary_nav_rail` + `render_history_page`）
+//
+// 与 `screenshot_gallery` 的拼装假壳不同，这里直接驱动 `update()` 实际调用的
+// 两个方法：左侧一级导航栏与历史记录一级页面，并在每帧结束后按 `update()` 末尾
+// 的同一语义提交页面请求，从而覆盖「真实布局 + 真实交互 + 真实状态迁移」。
+// ========================================================================
+
+/// 画布中一处命中的文本：`(中心点, 文本包围盒, 该文本所属裁剪矩形)`。
+type TextHit = (Pos2, Rect, Rect);
+
+fn b7_walk_text(
+    shape: &egui::Shape,
+    needle: &str,
+    exact: bool,
+    clip: Rect,
+    out: &mut Vec<TextHit>,
+) {
+    match shape {
+        egui::Shape::Vec(items) => {
+            for item in items {
+                b7_walk_text(item, needle, exact, clip, out);
+            }
+        }
+        egui::Shape::Text(text) => {
+            let hay = text.galley.text();
+            let hit = if exact {
+                hay == needle
+            } else {
+                hay.contains(needle)
+            };
+            if hit {
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                out.push((rect.center(), rect, clip));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 递归收集 `FullOutput` 中命中 `needle` 的所有文本位置（`exact` 控制全等/包含匹配）。
+fn b7_collect_text(
+    shapes: &[egui::epaint::ClippedShape],
+    needle: &str,
+    exact: bool,
+    out: &mut Vec<TextHit>,
+) {
+    for clipped in shapes {
+        b7_walk_text(&clipped.shape, needle, exact, clipped.clip_rect, out);
+    }
+}
+
+/// 递归收集所有非透明填充矩形：`(矩形, 填充色)`。
+fn b7_collect_filled_rects(shape: &egui::Shape, out: &mut Vec<(Rect, Color32)>) {
+    match shape {
+        egui::Shape::Vec(items) => {
+            for item in items {
+                b7_collect_filled_rects(item, out);
+            }
+        }
+        egui::Shape::Rect(r)
+            if r.fill.a() > 0 && r.rect.width() > 0.0 && r.rect.height() > 0.0 =>
+        {
+            out.push((r.rect, r.fill));
+        }
+        _ => {}
+    }
+}
+
+/// 零内容形状判定：egui 对空文本、空网格、空路径会产出 `[[inf, inf] - [NaN, NaN]]`
+/// 的包围盒，它们不参与任何布局，不能当成真实绘制内容。
+fn b7_is_empty_shape(shape: &egui::Shape) -> bool {
+    match shape {
+        egui::Shape::Vec(items) => items.iter().all(b7_is_empty_shape),
+        egui::Shape::Mesh(mesh) => mesh.vertices.is_empty(),
+        egui::Shape::Text(text) => {
+            // 空字符串文本的 `galley.mesh_bounds` 为 `Rect::NOTHING`，属正常占位。
+            text.galley.text().is_empty()
+                || text.galley.mesh_bounds == Rect::NOTHING
+                || text.galley.mesh_bounds.width() <= 0.0
+        }
+        egui::Shape::Path(path) => path.points.len() < 2,
+        egui::Shape::Noop => true,
+        _ => false,
+    }
+}
+
+/// 写一局最小可渲染的合成遥测报告；`with_replay` 为真时同时落盘可播放的回放侧车。
+fn b7_write_session(dir: &Path, scenario: &str, accuracy: f32, with_replay: bool) -> PathBuf {
+    let mut report = AiCoachSessionReport::default();
+    report.session_meta.scenario_name = scenario.to_string();
+    report.session_meta.timestamp_utc = "2026-12-10T10:00:00Z".to_string();
+    report.session_meta.duration_sec = 60.0;
+    report.session_meta.integrity_check.perf_file_matched = true;
+    report.session_meta.integrity_check.official_shots_fired = 100;
+    report.session_meta.integrity_check.telemetry_shots_fired = 100;
+    report.session_meta.integrity_check.official_shots_hit = 82;
+    report.session_meta.integrity_check.telemetry_shots_hit = 82;
+    report.overall_summary.accuracy_pct = accuracy;
+    report.overall_summary.kills_total = 30;
+    report.overall_summary.avg_ttk_ms = 400.0;
+    report.accuracy_heatmap.coordinate_system =
+        "view_aligned_target_plane_normalized_uv".to_string();
+
+    let file_name = format!("{}_b7.json", scenario.replace(' ', "_"));
+    let main_path = dir.join(&file_name);
+    if with_replay {
+        use crate::types::{BotSnapshot, WorldFrameSnapshot};
+        let mut frames = Vec::new();
+        for i in 0..24u32 {
+            let mut bots = [BotSnapshot::default(); 16];
+            bots[0] = BotSnapshot {
+                actor_id: 1,
+                pos: [1200.0, 0.0, 90.0],
+                vel: [0.0; 3],
+                radius: 40.0,
+                half_height: 40.0,
+                collider_kind: 0,
+                health: 100.0,
+                max_health: 100.0,
+            };
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: i as f64 * 16.0,
+                cam_pos: [0.0, 0.0, 100.0],
+                cam_rot: [0.0, 90.0, 0.0],
+                cam_fov: 103.0,
+                lmb_pressed: i % 4 == 0,
+                shots_fired_total: i / 4,
+                active_bots_count: 1,
+                bots,
+                ..Default::default()
+            });
+        }
+        let (sidecar_json, _) =
+            crate::replay_recorder::build_replay_json(&frames, scenario, 0, false)
+                .expect("应生成回放侧车 JSON");
+        let sidecar_name = format!("{file_name}.replay.json");
+        std::fs::write(dir.join(&sidecar_name), sidecar_json).expect("写回放侧车");
+        report.replay_file = Some(format!(
+            "{}.replay.json",
+            main_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+        ));
+    }
+    std::fs::write(&main_path, serde_json::to_string(&report).unwrap()).expect("写主报告");
+    main_path
+}
+
+/// 构造一行历史列表数据（与 `history_shell` 单测同一口径，能力矩阵走生产 `compute_capabilities`）。
+fn b7_mk_row(id: RunId, scenario_name: &str, epoch_ms: u64, score: f32) -> HistoryRunRow {
+    use crate::gui::official_history::{compute_capabilities, DisplaySourceBadge, RunEvidence};
+    let badge = match &id {
+        RunId::Telemetry(_) => DisplaySourceBadge::Complete,
+        RunId::Official(stem) => {
+            if stem.ends_with("csv") {
+                DisplaySourceBadge::OfficialCsv
+            } else {
+                DisplaySourceBadge::OfficialPerf
+            }
+        }
+    };
+    let evidence = RunEvidence {
+        telemetry_path: match &id {
+            RunId::Telemetry(path) => Some(path.clone()),
+            _ => None,
+        },
+        perf_path: match &id {
+            RunId::Official(_) if badge == DisplaySourceBadge::OfficialPerf => {
+                Some(PathBuf::from("off.perf"))
+            }
+            _ => None,
+        },
+        csv_path: match &id {
+            RunId::Official(_) if badge == DisplaySourceBadge::OfficialCsv => {
+                Some(PathBuf::from("off.csv"))
+            }
+            _ => None,
+        },
+        has_replay_sidecar: matches!(&id, RunId::Telemetry(_)),
+    };
+    HistoryRunRow {
+        id,
+        scenario_name: scenario_name.to_string(),
+        scenario_key: normalize_scenario_key(scenario_name),
+        epoch_ms,
+        date_label: "12-10 18:00".to_string(),
+        date_day: "2026-12-10".to_string(),
+        score,
+        accuracy_pct: Some(82.0),
+        kills_total: Some(30),
+        avg_ttk_ms: badge.is_complete().then_some(400.0),
+        duration_sec: Some(60.0),
+        cm_per_360: badge.is_complete().then_some(34.6),
+        is_empty_run: false,
+        is_synthetic: false,
+        badge,
+        capabilities: compute_capabilities(badge, &evidence),
+        evidence,
+        telemetry_index: None,
+    }
+}
+
+/// 生产入口无头壳：真实的 `egui::Context` + 真实的 `KovaaksCoachApp`。
+struct B7Harness {
+    ctx: egui::Context,
+    app: Box<KovaaksCoachApp>,
+    /// 逻辑屏幕尺寸（物理像素 ÷ 字体缩放），与生产 `RawInput::screen_rect` 口径一致。
+    screen: Vec2,
+}
+
+impl B7Harness {
+    fn new(
+        sessions_dir: PathBuf,
+        screen_px: Vec2,
+        zoom: f32,
+        lang: UiLang,
+        nav_collapsed: bool,
+    ) -> Self {
+        let ctx = egui::Context::default();
+        let shared = Arc::new(Mutex::new(AppSharedState::default()));
+        let mut app = KovaaksCoachApp::new_with_ctx(&ctx, shared, sessions_dir);
+        // 官方历史扫描线程一律不消费，避免测试期间读到本机真实官方记录。
+        app.official_history.clear();
+        app.settings.include_official_history = false;
+        app.lang = lang;
+        app.nav_collapsed = nav_collapsed;
+        // `new_with_ctx` 会按设置把 zoom 重置回 1.0，缩放必须在建壳之后再设置。
+        ctx.set_zoom_factor(zoom);
+        let mut harness = Self {
+            ctx,
+            app: Box::new(app),
+            screen: Vec2::new(screen_px.x / zoom, screen_px.y / zoom),
+        };
+        // egui 的缩放切换帧会用「上一帧 screen_rect × 比例」覆盖首帧输入，
+        // 先空跑一帧把该帧消耗掉，后续帧才是真实窗口尺寸。
+        harness.frame(Vec::new());
+        harness
+    }
+
+    /// 切换字体缩放后必须先过一帧，避免 egui 缩放切换帧把 screen_rect 放大。
+    fn set_zoom(&mut self, zoom: f32, screen_px: Vec2) {
+        self.ctx.set_zoom_factor(zoom);
+        self.screen = Vec2::new(screen_px.x / zoom, screen_px.y / zoom);
+        self.frame(Vec::new());
+    }
+
+    /// 渲染一帧生产链路：左侧一级导航栏 → 历史记录一级页面 → 提交页面请求。
+    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        let ctx = self.ctx.clone();
+        let app = &mut self.app;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            app.render_primary_nav_rail(ctx, &CollectorStatus::WaitingForGame, 0, 0);
+            let mut requested_tab: Option<ActiveTabId> = None;
+            let mut requested_session: Option<PathBuf> = None;
+            let mut requested_rating_page = false;
+            app.render_history_page(
+                ctx,
+                &mut requested_tab,
+                &mut requested_session,
+                &mut requested_rating_page,
+            );
+            // 与 `update()` 末尾完全一致：页面请求在绘制结束后统一原子提交。
+            if let Some(tab) = requested_tab {
+                app.active_tab = tab;
+            }
+            if let Some(path) = requested_session {
+                app.select_history_run(RunId::Telemetry(path));
+            }
+            if requested_rating_page {
+                app.active_page = PrimaryNavPage::Rating;
+            }
+        })
+    }
+
+    fn texts(&mut self, needle: &str) -> Vec<TextHit> {
+        self.find_texts(needle, false)
+    }
+
+    fn find_texts(&mut self, needle: &str, exact: bool) -> Vec<TextHit> {
+        let out = self.frame(Vec::new());
+        let mut hits = Vec::new();
+        b7_collect_text(&out.shapes, needle, exact, &mut hits);
+        hits
+    }
+
+    fn text_present(&mut self, needle: &str) -> bool {
+        !self.texts(needle).is_empty()
+    }
+
+    /// 生产点击：先聚焦定位唯一文本，再发指针按下与释放两帧，走 egui 真实命中测试。
+    fn click_text(&mut self, needle: &str) -> Pos2 {
+        self.click_text_where(needle, false, |_| true, "")
+    }
+
+    /// 全等文本点击：避免「回放」被抽屉能力说明里的「3D 回放」等长文本抢先命中。
+    fn click_text_exact(&mut self, needle: &str) -> Pos2 {
+        self.click_text_where(needle, true, |_| true, "")
+    }
+
+    /// 按「全等文本 + 区域约束」定位并点击：用于抽屉列表里的行分数
+    /// （同一分数也会出现在抽屉顶部 KPI 的 PB 大数字里，必须按位置区分）。
+    fn click_row_score(&mut self, needle: &str) -> Pos2 {
+        let min_x = self.screen.x - 380.0;
+        let min_y = 160.0;
+        self.click_text_where(
+            needle,
+            true,
+            |r| r.center().x >= min_x && r.center().y >= min_y,
+            &format!("(x >= {min_x}, y >= {min_y})"),
+        )
+    }
+
+    fn click_text_where(
+        &mut self,
+        needle: &str,
+        exact: bool,
+        keep: impl Fn(&Rect) -> bool,
+        region_tag: &str,
+    ) -> Pos2 {
+        let mut hits = self.find_texts(needle, exact);
+        hits.retain(|(_, rect, _)| keep(rect));
+        assert_eq!(
+            hits.len(),
+            1,
+            "文本「{needle}」{region_tag} 应唯一命中 1 处，实际 {} 处：{:?}",
+            hits.len(),
+            hits.iter().map(|(c, r, _)| (*c, *r)).collect::<Vec<_>>()
+        );
+        let (center, _, clip) = hits[0];
+        assert!(
+            clip.contains(center),
+            "文本「{needle}」被裁剪到可视区外，无法点击：center={center:?} clip={clip:?}"
+        );
+        self.frame(vec![egui::Event::PointerMoved(center)]);
+        self.frame(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        self.frame(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        center
+    }
+}
+
+/// 组装一份同时含「完整遥测 / 官方 .perf / 官方 CSV / 另一局完整遥测」的历史列表。
+fn b7_seed_history(app: &mut KovaaksCoachApp, first: &Path, second: &Path) {
+    app.history_rows = vec![
+        b7_mk_row(RunId::Telemetry(first.to_path_buf()), "Pasu", 4_000, 524.0),
+        b7_mk_row(
+            RunId::Official("pasu_off_perf".to_string()),
+            "Pasu",
+            3_000,
+            262.0,
+        ),
+        b7_mk_row(
+            RunId::Official("pasu_off_csv".to_string()),
+            "Pasu",
+            2_000,
+            393.0,
+        ),
+        b7_mk_row(RunId::Telemetry(second.to_path_buf()), "Pasu", 1_000, 131.0),
+    ];
+    app.history_shell.active_scenario_key = Some(normalize_scenario_key("Pasu"));
+    app.history_shell.selected_run_id = Some(RunId::Telemetry(first.to_path_buf()));
+    app.active_page = PrimaryNavPage::History;
+    app.active_tab = ActiveTabId::Heatmap;
+    app.time_scope = ScenarioTimeScope::CurrentRun;
+    app.select_history_run(RunId::Telemetry(first.to_path_buf()));
+}
+
+#[test]
+fn test_history_page_headless_window_zoom_nav_lang_matrix() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-b7-matrix-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let first = b7_write_session(&sessions_dir, "Pasu", 82.0, true);
+    let second = b7_write_session(&sessions_dir, "Pasu 2", 80.0, false);
+
+    let mut harness = B7Harness::new(
+        sessions_dir.clone(),
+        Vec2::new(1360.0, 840.0),
+        1.0,
+        UiLang::Zh,
+        false,
+    );
+    b7_seed_history(&mut harness.app, &first, &second);
+
+    // 生产 `should_dock_right_drawer` 阈值：中央可用逻辑宽度 >= 680pt 才常驻右栏。
+    let combos = [
+        (Vec2::new(1360.0, 840.0), 1.0),
+        (Vec2::new(900.0, 760.0), 1.0),
+        (Vec2::new(1360.0, 840.0), 1.35),
+        (Vec2::new(900.0, 760.0), 1.35),
+    ];
+
+    for &(screen_px, zoom) in &combos {
+        for &nav_collapsed in &[false, true] {
+            for &lang in &[UiLang::Zh, UiLang::En] {
+                harness.app.lang = lang;
+                harness.app.nav_collapsed = nav_collapsed;
+                harness.set_zoom(zoom, screen_px);
+
+                let out = harness.frame(Vec::new());
+                let tag = format!(
+                    "{}×{} zoom={zoom} nav_collapsed={nav_collapsed} lang={lang:?}",
+                    screen_px.x, screen_px.y
+                );
+                // 0) 无头壳的屏幕尺寸必须与真实窗口一致，否则后面的几何断言都会失真。
+                let runtime_screen = harness.ctx.input(|i| i.screen_rect());
+                assert!(
+                    (runtime_screen.width() - harness.screen.x).abs() <= 1.0
+                        && (runtime_screen.height() - harness.screen.y).abs() <= 1.0,
+                    "[{tag}] egui 实际 screen_rect 与注入窗口不符: {runtime_screen:?} vs {:?}",
+                    harness.screen
+                );
+
+                // 1) 几何健全性：不允许出现 NaN 矩形，也不允许**可见内容**横向溢出窗口。
+                // 以「形状包围盒 ∩ 所属裁剪矩形」作为可见范围：滚动区/截断标签被裁掉的部分不算溢出。
+                for clipped in &out.shapes {
+                    let rect = clipped.shape.visual_bounding_rect();
+                    // 空 `Shape::Vec` / 空网格 / 空文本会返回 `Rect::NOTHING`，属正常占位，跳过。
+                    if rect == Rect::NOTHING {
+                        continue;
+                    }
+                    if !rect.min.x.is_finite() || !rect.max.x.is_finite() {
+                        assert!(
+                            b7_is_empty_shape(&clipped.shape),
+                            "[{tag}] 非空形状出现 NaN/inf 包围盒: {rect:?}"
+                        );
+                        continue;
+                    }
+                    let visible = rect.intersect(clipped.clip_rect);
+                    if !visible.is_positive() {
+                        continue;
+                    }
+                    assert!(
+                        visible.max.x <= harness.screen.x + 2.0,
+                        "[{tag}] 可见内容横向溢出窗口右边界: max_x={} screen={}",
+                        visible.max.x,
+                        harness.screen.x
+                    );
+                    assert!(
+                        visible.min.x >= -2.0,
+                        "[{tag}] 可见内容横向溢出窗口左边界: min_x={}",
+                        visible.min.x
+                    );
+                }
+
+                // 2) 右侧抽屉常驻/折叠必须与生产阈值一致。
+                // 用抽屉内独有的「全部最近（时间流）」分段芯片判定，避免与窄窗顶部「记录列表/Runs」按钮撞名。
+                let nav_width = if nav_collapsed {
+                    crate::gui::nav_icons::NAV_WIDTH_COLLAPSED
+                } else {
+                    crate::gui::nav_icons::NAV_WIDTH_EXPANDED
+                };
+                let central = harness.screen.x - nav_width;
+                let docked = should_dock_right_drawer(central);
+                let drawer_marker = if lang == UiLang::Zh {
+                    "全部最近（时间流）"
+                } else {
+                    "All Recent"
+                };
+                assert_eq!(
+                    harness.text_present(drawer_marker),
+                    docked,
+                    "[{tag}] 右侧抽屉常驻状态与阈值不符（central={central}）"
+                );
+
+                // 3) 折叠态隐藏文字标签、展开态显示，且图标位始终存在。
+                let nav_label = if lang == UiLang::Zh {
+                    "灵敏度教练"
+                } else {
+                    "Sens Coach"
+                };
+                assert_eq!(
+                    harness.text_present(nav_label),
+                    !nav_collapsed,
+                    "[{tag}] 折叠/展开左侧导航的文字标签状态错误"
+                );
+
+                // 4) 中英文实时切换：顶部趋势口径开关按语言渲染（始终位于页面顶部，不受滚动裁剪影响）。
+                let trend_toggle = if lang == UiLang::Zh {
+                    "趋势含官方历史"
+                } else {
+                    "Trend: All Sources"
+                };
+                assert!(
+                    harness.text_present(trend_toggle),
+                    "[{tag}] 未渲染出对应语言的活动文案「{trend_toggle}」"
+                );
+                let other_lang_toggle = if lang == UiLang::Zh {
+                    "Trend: All Sources"
+                } else {
+                    "趋势含官方历史"
+                };
+                assert!(
+                    !harness.text_present(other_lang_toggle),
+                    "[{tag}] 界面上残留了另一语言的文案「{other_lang_toggle}」"
+                );
+
+                // 5) 项目名唯一入口：中央栏（左侧导航以右、右侧抽屉以左）内，
+                // 活动项目名只允许由顶部触发器渲染一次，局头与官方摘要卡不得再画。
+                let central_right = if docked {
+                    harness.screen.x - 360.0
+                } else {
+                    harness.screen.x
+                };
+                let name_hits = harness
+                    .find_texts("Pasu", true)
+                    .into_iter()
+                    .filter(|(_, rect, clip)| {
+                        rect.intersect(*clip).is_positive()
+                            && rect.center().x > nav_width
+                            && rect.center().x < central_right
+                    })
+                    .count();
+                assert_eq!(
+                    name_hits, 1,
+                    "[{tag}] 中央栏项目名应只出现 1 次（顶部触发器），实际 {name_hits} 次"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_save_does_not_switch_the_gui_away_from_the_collector() {
+    let root = crate::temp_util::StagingTempDir::with_prefix("kw-dir-fail-").unwrap();
+    let dir = root.path().join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let mut harness = B7Harness::new(dir.clone(), Vec2::new(1360.0, 840.0), 1.0, UiLang::Zh, false);
+    let app = &mut harness.app;
+    let before = app.settings.data_save_dir.clone();
+    let old_save_dir = app.data_save_dir.clone();
+    // 非目录不能存放设置文件，跨平台稳定模拟持久化失败。
+    app.data_root = root.path().join("blocked");
+    fs::write(&app.data_root, b"not a directory").unwrap();
+    app.apply_new_data_save_dir(root.path().join("other"), false);
+    assert!(matches!(app.settings_feedback, Some((true, _))));
+    assert_eq!(app.settings.data_save_dir, before);
+    assert_eq!(app.data_save_dir, old_save_dir);
+    assert_eq!(app.sessions_dir, dir);
+    assert_eq!(app.shared_state.lock().unwrap().active_sessions_dir, dir);
+}
+
+#[test]
+fn test_dir_switch_and_delete_all_reconcile_history_scenario_title() {
+    let root_a = crate::temp_util::StagingTempDir::with_prefix("kw-recon-a-").unwrap();
+    let root_b = crate::temp_util::StagingTempDir::with_prefix("kw-recon-b-").unwrap();
+    let root_c = crate::temp_util::StagingTempDir::with_prefix("kw-recon-c-").unwrap();
+    let sessions_a = root_a.path().join("sessions");
+    let sessions_b = root_b.path().join("sessions");
+    std::fs::create_dir_all(&sessions_a).unwrap();
+    std::fs::create_dir_all(&sessions_b).unwrap();
+    b7_write_session(&sessions_a, "AlphaScenario", 80.0, false);
+    let beta = b7_write_session(&sessions_b, "BetaScenario", 85.0, false);
+
+    let mut harness = B7Harness::new(
+        sessions_a,
+        Vec2::new(1360.0, 840.0),
+        1.0,
+        UiLang::Zh,
+        false,
+    );
+    assert_eq!(
+        harness.app.history_shell.active_scenario_key,
+        Some(normalize_scenario_key("AlphaScenario"))
+    );
+    assert!(harness.text_present("AlphaScenario"));
+
+    // 切到只含另一项目的目录：标题键、报告、选中局必须同属新项目。
+    harness
+        .app
+        .apply_new_data_save_dir(root_b.path().to_path_buf(), false);
+    assert_eq!(
+        harness.app.history_shell.active_scenario_key,
+        Some(normalize_scenario_key("BetaScenario")),
+        "切目录后项目键不得滞留旧项目"
+    );
+    assert_eq!(
+        harness
+            .app
+            .current_report
+            .as_ref()
+            .map(|r| r.session_meta.scenario_name.as_str()),
+        Some("BetaScenario")
+    );
+    assert_eq!(
+        harness.app.history_shell.selected_run_id,
+        Some(RunId::Telemetry(beta))
+    );
+    assert!(harness.text_present("BetaScenario"));
+    assert!(!harness.text_present("AlphaScenario"));
+
+    // 切到空目录：选中/项目键/报告全部清零，标题回落占位。
+    harness
+        .app
+        .apply_new_data_save_dir(root_c.path().to_path_buf(), false);
+    assert!(harness.app.history_rows.is_empty());
+    assert!(harness.app.history_shell.active_scenario_key.is_none());
+    assert!(harness.app.history_shell.selected_run_id.is_none());
+    assert!(harness.app.current_report.is_none());
+    assert!(harness.text_present("选择练习项目"));
+    assert!(!harness.text_present("BetaScenario"));
+}
+
+#[test]
+fn test_history_page_click_path_clears_telemetry_on_official_switch() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-b7-click-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let first = b7_write_session(&sessions_dir, "Pasu", 82.0, true);
+    let second = b7_write_session(&sessions_dir, "Pasu 2", 80.0, false);
+
+    let mut harness = B7Harness::new(
+        sessions_dir,
+        Vec2::new(1360.0, 840.0),
+        1.0,
+        UiLang::Zh,
+        false,
+    );
+    b7_seed_history(&mut harness.app, &first, &second);
+    assert!(harness.app.current_report.is_some());
+    assert!(
+        harness.app.current_replay.is_some(),
+        "带侧车的完整局应加载出回放序列"
+    );
+
+    // ① 真实点击官方 .perf 局：遥测报告与回放必须当场清零。
+    harness.click_row_score("262.0");
+    assert_eq!(
+        harness.app.history_shell.selected_run_id,
+        Some(RunId::Official("pasu_off_perf".to_string())),
+        "点击官方 .perf 行后未原子切到该局"
+    );
+    assert!(
+        harness.app.current_report.is_none(),
+        "切到官方 .perf 局后 current_report 必须立即清零"
+    );
+    assert!(
+        harness.app.current_replay.is_none(),
+        "切到官方 .perf 局后 current_replay 必须立即清零"
+    );
+    assert!(harness.app.selected_session_path.is_none());
+
+    // ② 再点官方 CSV 局：仍不得残留任何遥测状态。
+    harness.click_row_score("393.0");
+    assert_eq!(
+        harness.app.history_shell.selected_run_id,
+        Some(RunId::Official("pasu_off_csv".to_string()))
+    );
+    assert!(harness.app.current_report.is_none());
+    assert!(harness.app.current_replay.is_none());
+
+    // ③ 点回完整遥测局：报告与回放必须恢复。
+    harness.click_row_score("524.0");
+    assert_eq!(
+        harness.app.history_shell.selected_run_id,
+        Some(RunId::Telemetry(first.clone()))
+    );
+    assert!(harness.app.current_report.is_some());
+    assert!(harness.app.current_replay.is_some());
+    assert_eq!(
+        harness.app.selected_session_path.as_deref(),
+        Some(first.as_path())
+    );
+}
+
+#[test]
+fn test_official_run_muted_tab_click_opens_degradation_card() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-b7-degrade-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let first = b7_write_session(&sessions_dir, "Pasu", 82.0, true);
+    let second = b7_write_session(&sessions_dir, "Pasu 2", 80.0, false);
+
+    let mut harness = B7Harness::new(
+        sessions_dir,
+        Vec2::new(1360.0, 840.0),
+        1.0,
+        UiLang::Zh,
+        false,
+    );
+    b7_seed_history(&mut harness.app, &first, &second);
+
+    // 先进入官方 .perf 局。
+    harness.click_row_score("262.0");
+    assert!(matches!(
+        harness.app.history_shell.selected_run_id,
+        Some(RunId::Official(_))
+    ));
+    assert!(harness.app.history_shell.official_degraded_tab.is_none());
+
+    // 置灰页签严禁 `add_enabled(false)`：必须保持可点击并打开诚实降级说明。
+    harness.click_text_exact("回放");
+    assert_eq!(
+        harness.app.history_shell.official_degraded_tab,
+        Some(ActiveTabId::Replay),
+        "点击置灰「回放」页签必须落到降级说明卡，而不是切换真实 Tab"
+    );
+    assert_eq!(harness.app.active_tab, ActiveTabId::Heatmap);
+    assert!(
+        harness.text_present("该页签在官方记录下不可用"),
+        "降级说明卡未渲染"
+    );
+    assert!(
+        harness.text_present("返回局内曲线"),
+        "降级说明卡应提供「返回局内曲线」（该官方局具备逐秒曲线能力位）"
+    );
+    assert!(
+        harness.text_present("跳到本项目最近完整局"),
+        "同项目存在完整采集局时应提供跳入口"
+    );
+
+    // 再点「返回局内曲线」：回到局内曲线/摘要视图。
+    harness.click_text("返回局内曲线");
+    assert!(harness.app.history_shell.official_degraded_tab.is_none());
+    assert!(
+        !harness.text_present("该页签在官方记录下不可用"),
+        "返回曲线后不应残留降级说明卡"
+    );
+}
+
+/// 保留每个填充矩形所属的裁剪区，避免把屏外画布算作可见内容。
+fn b7_filled_rects(out: &egui::FullOutput) -> impl Iterator<Item = (Rect, Color32, Rect)> + '_ {
+    out.shapes.iter().flat_map(|clipped| {
+        let mut rects = Vec::new();
+        b7_collect_filled_rects(&clipped.shape, &mut rects);
+        rects
+            .into_iter()
+            .map(move |(rect, color)| (rect, color, clipped.clip_rect))
+    })
+}
+
+fn b7_visible_text(out: &egui::FullOutput, label: &str) -> Option<Rect> {
+    let mut hits = Vec::new();
+    b7_collect_text(&out.shapes, label, true, &mut hits);
+    hits.into_iter()
+        .map(|(_, rect, clip)| rect.intersect(clip))
+        .filter(|r| r.is_positive() && r.left() > crate::gui::nav_icons::NAV_WIDTH_EXPANDED)
+        .min_by(|a, b| a.left().total_cmp(&b.left()))
+}
+
+fn b7_scroll_upper_half(harness: &mut B7Harness) -> egui::FullOutput {
+    let screen = harness.screen;
+    harness.frame(vec![
+        egui::Event::PointerMoved(Pos2::new(screen.x * 0.45, screen.y * 0.35)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -160.0),
+            modifiers: egui::Modifiers::default(),
+        },
+    ])
+}
+
+#[test]
+fn test_history_page_upper_half_scrolls_under_large_font() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-b7-scroll-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let first = b7_write_session(&sessions_dir, "Pasu", 82.0, true);
+    let second = b7_write_session(&sessions_dir, "Pasu 2", 80.0, false);
+
+    // 趋势标题较早滚出裁剪区，用仍可见的趋势画布下沿测量位移。
+    let trend_bottom = |out: &egui::FullOutput| {
+        b7_filled_rects(out)
+            .find(|(r, color, _)| {
+                *color == palette::BG_CANVAS && (r.height() - 176.0).abs() < 1.0
+            })
+            .map(|(r, _, clip)| r.intersect(clip))
+            .filter(|r| r.is_positive())
+            .map(|r| r.bottom())
+    };
+    // 热力球画布为正方形，趋势图与抽屉中的条带不会命中。
+    let heatmap_height = |out: &egui::FullOutput| {
+        b7_filled_rects(out)
+            .filter(|(r, color, _)| {
+                *color == palette::BG_CANVAS
+                    && r.width() >= 240.0
+                    && (r.width() - r.height()).abs() < 1.0
+            })
+            .map(|(r, _, clip)| r.intersect(clip))
+            .filter(|r| r.is_positive())
+            .map(|r| r.height())
+            .fold(0.0, f32::max)
+    };
+    for (size, zoom) in [
+        (Vec2::new(1360.0, 840.0), 1.25),
+        (Vec2::new(1360.0, 840.0), 1.35),
+        (Vec2::new(900.0, 760.0), 1.35),
+    ] {
+        let mut harness = B7Harness::new(sessions_dir.clone(), size, zoom, UiLang::Zh, false);
+        b7_seed_history(&mut harness.app, &first, &second);
+        let before = harness.frame(Vec::new());
+        let trigger = b7_visible_text(&before, "Pasu").expect("顶部应显示项目触发器");
+        let trend = b7_visible_text(&before, "同项目近期趋势").expect("首屏应显示趋势标题");
+        let initial_bottom = trend_bottom(&before).expect("首屏应显示趋势画布");
+        assert!(trigger.top() < 60.0 && trigger.bottom() < trend.top());
+        assert!(heatmap_height(&before) < 100.0);
+
+        let mut moved_up = false;
+        let mut best = 0.0_f32;
+        for _ in 0..24 {
+            let out = b7_scroll_upper_half(&mut harness);
+            moved_up |= trend_bottom(&out).is_some_and(|y| initial_bottom - y > 60.0);
+            best = best.max(heatmap_height(&out));
+            if best >= 250.0 {
+                let pinned = b7_visible_text(&out, "Pasu").expect("滚动后项目触发器应吸顶");
+                assert!((pinned.top() - trigger.top()).abs() < 1.0);
+                assert!(b7_visible_text(&out, "同项目近期趋势").is_none());
+                break;
+            }
+        }
+        assert!(moved_up, "{size:?} × {zoom} 趋势画布未明显上移");
+        assert!(
+            best >= 250.0,
+            "{size:?} × {zoom} 上半区滚动后热力图仅露出 {best} 点"
+        );
+    }
+}
+
+#[test]
+fn test_history_official_run_scrolls_from_upper_half_under_large_font() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-b7-off-scroll-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let first = b7_write_session(&sessions_dir, "Pasu", 82.0, true);
+    let second = b7_write_session(&sessions_dir, "Pasu 2", 80.0, false);
+    let mut harness = B7Harness::new(
+        sessions_dir,
+        Vec2::new(1360.0, 840.0),
+        1.35,
+        UiLang::Zh,
+        false,
+    );
+    b7_seed_history(&mut harness.app, &first, &second);
+
+    // 合成项目头与带时间戳的开火、命中事件，确保走真实曲线分支而非缺文件提示。
+    let path = dir.path().join("pasu_off_perf.perf");
+    let mut blob = b"\x0a\x0d\x0a\x04Pasu\x2a\x05\x0d".to_vec();
+    blob.extend_from_slice(&60.0_f32.to_le_bytes());
+    for t in [0.5_f32, 10.5] {
+        blob.extend_from_slice(b"\x12\x0d\x0d");
+        blob.extend_from_slice(&t.to_le_bytes());
+        blob.extend_from_slice(b"\x12\x02\x08\x02\x1a\x02\x08\x01");
+    }
+    std::fs::write(&path, blob).unwrap();
+    harness.app.history_rows[1].evidence.perf_path = Some(path);
+    harness.click_row_score("262.0");
+    assert_eq!(
+        harness.app.history_shell.selected_run_id,
+        Some(RunId::Official("pasu_off_perf".into()))
+    );
+
+    // 局内曲线高 188 点，排除上方高 176 点的趋势图。
+    let curve_height = |out: &egui::FullOutput| {
+        b7_filled_rects(out)
+            .find(|(r, color, _)| {
+                *color == palette::BG_CANVAS && (r.height() - 188.0).abs() < 1.0
+            })
+            .map_or(0.0, |(r, _, clip)| r.intersect(clip).height().max(0.0))
+    };
+    let before = harness.frame(Vec::new());
+    let trend = b7_visible_text(&before, "同项目近期趋势").expect("官方局应显示趋势");
+    let badge = b7_visible_text(&before, "官方 .perf 记录").expect("首屏应显示官方摘要头");
+    assert!(trend.bottom() < badge.top());
+    assert!(curve_height(&before) < 100.0);
+    let mut out = before;
+    for _ in 0..12 {
+        out = b7_scroll_upper_half(&mut harness);
+    }
+    assert!(b7_visible_text(&out, "同项目近期趋势").is_none());
+    assert!(
+        b7_visible_text(&out, "官方 .perf 记录").is_none(),
+        "官方摘要头应滚出视口"
+    );
+    assert!(curve_height(&out) >= 180.0, "局内曲线应进入可见区");
+}
+
+#[test]
+fn test_replay_viewport_usable_in_narrow_window_with_large_font() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-b7-replay-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let first = b7_write_session(&sessions_dir, "Pasu", 82.0, true);
+    let second = b7_write_session(&sessions_dir, "Pasu 2", 80.0, false);
+
+    // 窄窗 + 1.35x 字体缩放：900×760 物理像素 → 666×563 逻辑点。
+    let mut harness = B7Harness::new(
+        sessions_dir,
+        Vec2::new(900.0, 760.0),
+        1.35,
+        UiLang::Zh,
+        false,
+    );
+    b7_seed_history(&mut harness.app, &first, &second);
+
+    // 真实切到回放页（Tab 点击链已由历史页壳层单测与 B3 覆盖，这里聚焦回放视口几何）。
+    harness.app.active_tab = ActiveTabId::Replay;
+    assert_eq!(
+        harness.app.active_tab,
+        ActiveTabId::Replay,
+        "点击 Tab 栏「回放」应切到回放页"
+    );
+
+    // 页签随正文滚动，窄窗首屏可能还看不到它；在页签可见的同一帧检查画布位置。
+    let mut out = harness.frame(Vec::new());
+    let screen = harness.screen;
+    for _ in 0..12 {
+        if b7_visible_text(&out, "回放").is_some() {
+            break;
+        }
+        out = b7_scroll_upper_half(&mut harness);
+    }
+    let tab_bottom = b7_visible_text(&out, "回放")
+        .expect("窄窗大字体下应能滚动到回放页签")
+        .bottom();
+
+    let canvas_of = |out: &egui::FullOutput| {
+        b7_filled_rects(out)
+            .filter(|(r, color, _)| {
+                // 排除趋势卡片背景、整页背景与页签窄条。
+                *color != palette::BG_CARD
+                    && r.width() >= screen.x * 0.5
+                    && r.width() <= screen.x + 1.0
+                    && r.height() >= 200.0
+                    && r.height() <= screen.y * 0.85
+            })
+            .max_by(|a, b| {
+                (a.0.width() * a.0.height()).total_cmp(&(b.0.width() * b.0.height()))
+            })
+            .map(|(r, _, clip)| (r, clip))
+    };
+
+    let (canvas, _) = canvas_of(&out).expect("窄窗大字体下应渲染出回放画布");
+    assert!(
+        canvas.top() >= tab_bottom - 0.5,
+        "回放画布与 Tab 栏重叠: canvas_top={} tab_bottom={tab_bottom}",
+        canvas.top()
+    );
+    assert!(
+        canvas.width() >= screen.x - crate::gui::nav_icons::NAV_WIDTH_EXPANDED - 60.0,
+        "回放画布宽度未铺满中央区域: {} (screen {})",
+        canvas.width(),
+        screen.x
+    );
+    assert!(
+        canvas.height() >= 250.0,
+        "回放画布高度过小: {}",
+        canvas.height()
+    );
+
+    // 页面是纵向滚动容器：把画布滚动到首屏内，验证「高度/宽度可用且完整可见」。
+    let mut visible_canvas = None;
+    for _ in 0..120 {
+        let out = harness.frame(vec![
+            egui::Event::PointerMoved(Pos2::new(screen.x * 0.5, screen.y - 12.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -160.0),
+                modifiers: egui::Modifiers::default(),
+            },
+        ]);
+        if let Some((rect, clip_rect)) = canvas_of(&out) {
+            let visible = rect.intersect(clip_rect);
+            if rect.top() >= 0.0 && rect.bottom() <= screen.y + 1.0 && visible.height() >= 250.0
+            {
+                visible_canvas = Some(visible);
+                break;
+            }
+        }
+    }
+    let visible = visible_canvas.expect("滚动后回放画布应完整进入窗口可视区");
+    assert!(
+        visible.width() >= screen.x - crate::gui::nav_icons::NAV_WIDTH_EXPANDED - 60.0
+            && visible.height() >= 250.0,
+        "滚动到位后的回放视口尺寸不可用: {visible:?} (screen {screen:?})"
+    );
+}
+
+#[test]
+fn test_auto_export_while_viewing_official_switches_atomically_to_telemetry() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-p01-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let exported = b7_write_session(&sessions_dir, "1wall 6targets small", 91.5, false);
+
+    let mut harness = B7Harness::new(
+        sessions_dir,
+        Vec2::new(1360.0, 840.0),
+        1.0,
+        UiLang::Zh,
+        false,
+    );
+    harness
+        .app
+        .select_history_run(RunId::Official("off_perf_1".into()));
+    assert!(harness.app.current_report.is_none());
+
+    harness.app.check_auto_exported_session(Some(exported.clone()));
+    assert_eq!(
+        harness.app.history_shell.selected_run_id,
+        Some(RunId::Telemetry(exported.clone()))
+    );
+    assert!(harness.app.current_report.is_some());
+    assert_eq!(
+        harness.app.selected_session_path.as_deref(),
+        Some(exported.as_path())
+    );
+}
+
+#[test]
+fn test_merged_telemetry_with_perf_exposes_and_renders_in_run_curve() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-p02-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let p = b7_write_session(&sessions_dir, "Pasu", 84.0, true);
+
+    let perf_path = dir.path().join("demo.perf");
+    let mut header = Vec::new();
+    header.push((1 << 3) | 2);
+    let scen = b"Pasu";
+    header.push(scen.len() as u8);
+    header.extend_from_slice(scen);
+    let mut blob = Vec::new();
+    blob.push((1 << 3) | 2);
+    blob.push(header.len() as u8);
+    blob.extend_from_slice(&header);
+    std::fs::write(&perf_path, &blob).unwrap();
+
+    let mut harness = B7Harness::new(
+        sessions_dir,
+        Vec2::new(1360.0, 840.0),
+        1.0,
+        UiLang::Zh,
+        false,
+    );
+    let mut row = b7_mk_row(RunId::Telemetry(p.clone()), "Pasu", 1_765_400_000_000, 105.0);
+    row.evidence.perf_path = Some(perf_path);
+    row.capabilities =
+        crate::gui::official_history::compute_capabilities(row.badge, &row.evidence);
+    harness.app.history_rows = vec![row];
+    harness.app.select_history_run(RunId::Telemetry(p));
+
+    let _ = harness.frame(vec![]);
+    assert!(harness.text_present("查看局内 .perf 曲线"));
+    harness.click_text("查看局内 .perf 曲线");
+    let _ = harness.frame(vec![]);
+    assert!(harness.app.history_shell.show_telemetry_perf_curve);
+    assert!(harness.text_present("返回 7-Tab 遥测"));
+}
+
+#[test]
+fn test_narrow_drawer_overlay_opens_and_closes_without_crushing_canvas() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-p15-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let p = b7_write_session(&sessions_dir, "1wall 6targets small", 88.0, false);
+
+    let mut harness = B7Harness::new(
+        sessions_dir,
+        Vec2::new(900.0, 760.0),
+        1.35,
+        UiLang::Zh,
+        false,
+    );
+    harness.app.history_rows = vec![b7_mk_row(
+        RunId::Telemetry(p.clone()),
+        "1wall 6targets small",
+        1_765_400_000_000,
+        100.0,
+    )];
+    harness.app.select_history_run(RunId::Telemetry(p));
+
+    let _ = harness.frame(vec![]);
+    assert!(!harness.app.history_shell.narrow_drawer_open);
+    harness.click_text("记录列表");
+    let _ = harness.frame(vec![]);
+    assert!(harness.app.history_shell.narrow_drawer_open);
+    assert!(harness.text_present("对局记录列表"));
+    harness.click_text_exact("×");
+    let _ = harness.frame(vec![]);
+    assert!(!harness.app.history_shell.narrow_drawer_open);
+}
+
+#[test]
+fn settings_rejects_impossible_scale_before_it_can_be_saved() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("settings-scale-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    save_app_settings(dir.path(), &AppSettings {
+        mouse_dpi: 800,
+        horizontal_sens: 35.0,
+        sens_scale: SensScale::CmPer360.as_key().to_string(),
+        ..Default::default()
+    }).unwrap();
+    let mut app = KovaaksCoachApp::new_with_ctx(
+        &egui::Context::default(),
+        Arc::new(Mutex::new(AppSharedState::default())),
+        sessions_dir,
+    );
+    let old_sens = app.sens_input.clone();
+    let old_fov = app.fov_input.clone();
+    assert!(!app.try_settings_scale_change(SensScale::Gta5, 800, Some(35.0)));
+    assert!(app.settings_sens_warning.is_some());
+    assert_eq!(app.sens_scale_input, SensScale::CmPer360.as_key());
+    assert_eq!(app.sens_input, old_sens);
+    assert_eq!(app.fov_input, old_fov);
+    app.auto_save_hardware_settings(false);
+    let reloaded = load_app_settings(dir.path());
+    assert_eq!(reloaded.sens_scale, SensScale::CmPer360.as_key());
+    assert_eq!(reloaded.horizontal_sens, 35.0);
+    assert!(app.try_settings_scale_change(SensScale::Pubg, 800, Some(35.0)));
+    assert_eq!(app.fov_input, "90");
+    assert!(app.settings_sens_warning.is_none());
+}
+
+/// QA-BUG-012：SensLab 换算失败（新比例最慢上限低于当前物理基准）时回传 `horizontal_sens=None`，
+/// 但 `apply_sens_profile_from_lab` 仍落盘新 `sens_scale` 且保留旧 `settings.horizontal_sens`，
+/// 产生「旧灵敏度套新比例」的错误 manual meta 推送给 shared_state / AI Coach 同步。
+#[test]
+fn qa_bug_012_sens_lab_failed_conversion_must_not_persist_stale_sens() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-qa-sens-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let settings = AppSettings {
+        mouse_dpi: 800,
+        horizontal_sens: 0.35,
+        sens_scale: "valorant".to_string(),
+        ..Default::default()
+    };
+    save_app_settings(dir.path(), &settings).unwrap();
+    let shared = Arc::new(Mutex::new(AppSharedState::default()));
+    let mut app = KovaaksCoachApp::new_with_ctx(
+        &egui::Context::default(),
+        shared,
+        sessions_dir,
+    );
+    app.detected_sens = None;
+    assert_eq!(app.settings.horizontal_sens, 0.35);
+
+    let mut lab = SensLabState::default();
+    lab.dpi_text = "800".to_string();
+    lab.scale = SensScale::Valorant;
+    lab.base_cm = 35.0;
+    let sync = lab
+        .on_scale_changed(SensScale::Gta5, 800)
+        .expect("应返回同步包");
+    println!(
+        "[QA-BUG-012] lab warning={:?} sync={:?}",
+        lab.conversion_warning, sync
+    );
+    assert!(sync.horizontal_sens.is_none(), "35cm 超出 GTA5@800DPI 最慢 34.84cm");
+    app.sens_lab_state = lab;
+    app.apply_sens_profile_from_lab(sync);
+    // 换算失败后修改无关外设字段并自动保存，不得把失败目标比例写回磁盘
+    app.grip_style_input = "palm".to_string();
+    app.auto_save_hardware_settings(false);
+
+    let reloaded = load_app_settings(dir.path());
+    println!(
+        "[QA-BUG-012] persisted scale={} sens={} sens_input={:?} meta={:?}",
+        reloaded.sens_scale,
+        reloaded.horizontal_sens,
+        app.sens_input,
+        app.cached_sensitivity_meta
+            .as_ref()
+            .map(|m| (m.source.clone(), m.sens_scale.clone(), m.horizontal_sens, m.cm_per_360))
+    );
+    assert_eq!(reloaded.sens_scale, "valorant");
+    assert!((reloaded.horizontal_sens - 0.35).abs() < 1e-6);
+    assert!(
+        app.cached_sensitivity_meta
+            .as_ref()
+            .is_none_or(|m| m.sens_scale == "valorant"),
+        "换算失败却产出旧灵敏度套新比例的错误 manual meta: {:?}",
+        app.cached_sensitivity_meta
+            .as_ref()
+            .map(|m| (m.source.as_str(), m.sens_scale.as_str(), m.horizontal_sens, m.cm_per_360))
+    );
+}
+
+/// QA-BUG-014：自动读取 KovaaK's（或更换游戏目录）把比例切为 FOV 联动游戏后，
+/// `fov_input` 仍显示旧比例的默认值（如 103），与实际生效 meta 使用的默认 FOV（PUBG=90）不一致；
+/// 后续任意硬件字段改动会把错误 FOV 静默落盘并改变换算结果。
+#[test]
+fn qa_bug_014_auto_detect_fov_input_must_match_effective_fov() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-qa-fov-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let fake_game = dir.path().join("FPSAimTrainer");
+    let sg = fake_game.join("Saved").join("SaveGames");
+    std::fs::create_dir_all(&sg).unwrap();
+    std::fs::write(
+        sg.join("PrimaryUserSettings.json"),
+        r#"{"floatSettings":{"EFloatSettingId::XSens":40.0},"stringSettings":{"EStringSettingId::SensScaleString":"PUBG"},"integerSettings":{"EIntegerSettingId::DPI":800}}"#,
+    )
+    .unwrap();
+
+    let shared = Arc::new(Mutex::new(AppSharedState::default()));
+    let mut app = KovaaksCoachApp::new_with_ctx(
+        &egui::Context::default(),
+        shared,
+        sessions_dir,
+    );
+    app.detected_sens = None;
+    // 初始为 Valorant（非 FOV 联动），fov_input 初始化为默认 103
+    println!("[QA-BUG-014] before: scale_input={} fov_input={}", app.sens_scale_input, app.fov_input);
+    app.settings.kovaaks_game_dir = fake_game.to_string_lossy().into_owned();
+    app.refresh_detected_sensitivity();
+    println!(
+        "[QA-BUG-014] after: scale_input={} fov_input={} meta={:?}",
+        app.sens_scale_input,
+        app.fov_input,
+        app.cached_sensitivity_meta
+            .as_ref()
+            .map(|m| (m.sens_scale.clone(), m.cm_per_360))
+    );
+    assert_eq!(app.sens_scale_input, "pubg", "应读取到 PUBG 比例");
+    assert_eq!(
+        app.fov_input, "90",
+        "自动读取切到 PUBG 后 FOV 输入框仍为过期的 103，而生效 meta 用 PUBG 默认 90 计算"
+    );
+
+    // 同步档案不能把自动读取展示的 40.0 固化成手动采集值，否则跨档训练仍会落进同一档。
+    app.apply_hardware_profile_and_sync();
+    let reloaded = load_app_settings(dir.path());
+    assert_eq!(reloaded.horizontal_sens, 0.0);
+    assert!(!reloaded.manual_sens_is_zero);
+    assert_eq!(app.cached_sensitivity_meta.as_ref().unwrap().source, "auto_weaponsettings_ini");
+}
