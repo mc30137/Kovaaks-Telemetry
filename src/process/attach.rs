@@ -53,7 +53,9 @@ pub struct ProcessHandle {
     pub module_size: usize,
 }
 
+// SAFETY: Process handles are process-wide. Moving the sole owner transfers the duty to close in Drop.
 unsafe impl Send for ProcessHandle {}
+// SAFETY: Concurrent queries use separate outputs. The raw handle must stay open until exclusive Drop.
 unsafe impl Sync for ProcessHandle {}
 
 impl ProcessHandle {
@@ -77,8 +79,10 @@ impl ProcessHandle {
 
         for pid in pids {
             let handle =
+                // SAFETY: Win32 validates the PID. A successful read-only handle goes to Self or is closed on module lookup failure.
                 unsafe { OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if handle == 0 || handle == INVALID_HANDLE_VALUE {
+                // SAFETY: Read this thread's error immediately after OpenProcess fails.
                 let err = unsafe { GetLastError() };
                 if err == ERROR_ACCESS_DENIED {
                     access_denied_err.get_or_insert(AttachError::AccessDenied { pid });
@@ -101,6 +105,7 @@ impl ProcessHandle {
                     });
                 }
                 Err(err) => {
+                    // SAFETY: Module lookup failed before ownership transferred to Self. Close this valid handle once.
                     unsafe { CloseHandle(handle) };
                     match err {
                         AttachError::AccessDenied { .. } => {
@@ -129,6 +134,8 @@ impl ProcessHandle {
         for cap in [1024_usize, 4096_usize] {
             let mut buf = vec![0u16; cap];
             let mut len = buf.len() as u32;
+            // SAFETY: Borrowed handle stays open. len counts writable u16s including room for NUL.
+            // SAFETY: Only success yields a path length excluding the terminator.
             let ok = unsafe {
                 QueryFullProcessImageNameW(self.handle, 0, buf.as_mut_ptr(), &mut len)
             };
@@ -141,6 +148,7 @@ impl ProcessHandle {
 
     pub fn is_alive(&self) -> bool {
         let mut exit_code: u32 = 0;
+        // SAFETY: The borrowed handle stays open and the aligned u32 output is used only on success.
         let ok = unsafe { GetExitCodeProcess(self.handle, &mut exit_code) };
         ok != 0 && exit_code == STILL_ACTIVE
     }
@@ -151,6 +159,8 @@ impl ProcessHandle {
             return false;
         }
         let mut bytes_read: usize = 0;
+        // SAFETY: Win32 checks the remote range. The exclusive slice covers exactly buf.len() bytes
+        // SAFETY: and the aligned count lives through the call. Only a full read succeeds.
         let ok = unsafe {
             ReadProcessMemory(
                 self.handle,
@@ -168,8 +178,11 @@ impl ProcessHandle {
         if !(0x10000..=0x0000_7FFF_FFFF_0000).contains(&address) {
             return None;
         }
+        // SAFETY: T must admit all-zero initialization. Copy alone does not enforce this.
         let mut val: T = unsafe { zeroed() };
         let mut bytes_read: usize = 0;
+        // SAFETY: The borrowed handle and aligned T and usize outputs live through the synchronous read.
+        // SAFETY: Only full reads are returned. Remote bytes must form a valid T, which Copy does not guarantee.
         let ok = unsafe {
             ReadProcessMemory(
                 self.handle,
@@ -187,33 +200,40 @@ impl ProcessHandle {
     }
 
     fn find_pids(target_lower: &str) -> Vec<u32> {
+        // SAFETY: No pointers are passed. Reject failure sentinels and close the owned snapshot after enumeration.
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap == 0 || snap == INVALID_HANDLE_VALUE {
             return Vec::new();
         }
+        // SAFETY: All fields accept zero. dwSize is set to the full structure size before enumeration.
         let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
 
         let mut found = Vec::new();
+        // SAFETY: The local snapshot is live and entry is aligned, exclusively writable and sized by dwSize.
         if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
             loop {
                 let name = wchar_to_string(&entry.szExeFile).to_ascii_lowercase();
                 if name == target_lower {
                     found.push(entry.th32ProcessID);
                 }
+                // SAFETY: Reuse the same sized entry while the snapshot is open. Stop before reading failed output.
                 if unsafe { Process32NextW(snap, &mut entry) } == 0 {
                     break;
                 }
             }
         }
+        // SAFETY: Enumeration has ended even if the first call failed. This scope owns the only snapshot handle.
         unsafe { CloseHandle(snap) };
         found
     }
 
     fn find_main_module(pid: u32, target_lower: &str) -> Result<(u64, usize), AttachError> {
         let snap =
+            // SAFETY: Win32 validates the PID. Only a successful snapshot needs closing after enumeration.
             unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
         if snap == 0 || snap == INVALID_HANDLE_VALUE {
+            // SAFETY: Capture the snapshot failure on this thread before any other Win32 call.
             let err = unsafe { GetLastError() };
             if err == ERROR_ACCESS_DENIED {
                 return Err(AttachError::AccessDenied { pid });
@@ -223,10 +243,12 @@ impl ProcessHandle {
                 pid, err
             )));
         }
+        // SAFETY: Zero is valid for the scalar, raw pointer and array fields. Set dwSize before use.
         let mut entry: MODULEENTRY32W = unsafe { zeroed() };
         entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
 
         let mut result = None;
+        // SAFETY: The live snapshot writes a full, aligned entry. Its remote base is never dereferenced locally.
         if unsafe { Module32FirstW(snap, &mut entry) } != 0 {
             loop {
                 let name = wchar_to_string(&entry.szModule).to_ascii_lowercase();
@@ -234,11 +256,13 @@ impl ProcessHandle {
                     result = Some((entry.modBaseAddr as u64, entry.modBaseSize as usize));
                     break;
                 }
+                // SAFETY: The same exclusive entry retains its size. Stop on failure before consuming its fields.
                 if unsafe { Module32NextW(snap, &mut entry) } == 0 {
                     break;
                 }
             }
         }
+        // SAFETY: Match, exhaustion and enumeration failure all reach this single close of the owned snapshot.
         unsafe { CloseHandle(snap) };
         result.ok_or_else(|| {
             AttachError::Other(format!("Failed to locate main module for PID {}", pid))
@@ -249,6 +273,7 @@ impl ProcessHandle {
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
         if self.handle != 0 && self.handle != INVALID_HANDLE_VALUE {
+            // SAFETY: Exclusive Drop ends all borrows. The raw handle must remain solely owned and open until here.
             unsafe { CloseHandle(self.handle) };
         }
     }

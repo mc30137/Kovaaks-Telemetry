@@ -85,6 +85,7 @@ const SW_SHOWMINNOACTIVE: i32 = 7;
 const SW_RESTORE: i32 = 9;
 const MAIN_WINDOW_TITLE: &str = "KovaaK's Aim Telemetry Coach\0";
 
+// SAFETY: The system ABI uses pointer-sized HWND, DWORD attributes and sizes, and a pointer to BOOL data.
 type DwmSetWindowAttributeFn = unsafe extern "system" fn(isize, u32, *const i32, u32) -> i32;
 
 /// 动态加载 `dwmapi.dll` 为主窗口启用 Windows 10/11 原生深色标题栏，
@@ -94,21 +95,27 @@ fn enable_dark_title_bar(hwnd: isize) {
         return;
     }
     let dll_name: Vec<u16> = "dwmapi.dll\0".encode_utf16().collect();
+    // SAFETY: The UTF-16 DLL name includes NUL and lives through loading. A successful reference is freed below.
     let hmod = unsafe { LoadLibraryW(dll_name.as_ptr()) };
     if hmod == 0 {
         return;
     }
+    // SAFETY: The module remains loaded and the static export name is NUL-terminated. Check for null before use.
     let proc_addr = unsafe { GetProcAddress(hmod, c"DwmSetWindowAttribute".as_ptr().cast()) };
     if proc_addr != 0 {
         let func: DwmSetWindowAttributeFn =
+            // SAFETY: The nonzero DWM export has the declared system ABI on x64 and is called only before FreeLibrary.
             unsafe { std::mem::transmute::<usize, DwmSetWindowAttributeFn>(proc_addr as usize) };
         let use_dark: i32 = 1;
         // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11), 19 = 旧版 Win10
+        // SAFETY: The borrowed HWND and aligned BOOL-sized i32 are passed synchronously with the exact byte count.
         let hr = unsafe { func(hwnd, 20, &use_dark, std::mem::size_of::<i32>() as u32) };
         if hr != 0 {
+            // SAFETY: The legacy attribute uses the same live BOOL buffer and size. The module is still loaded.
             let _ = unsafe { func(hwnd, 19, &use_dark, std::mem::size_of::<i32>() as u32) };
         }
     }
+    // SAFETY: Release the single load reference after the last possible call, including lookup failure.
     unsafe {
         FreeLibrary(hmod);
     }
@@ -117,16 +124,20 @@ fn enable_dark_title_bar(hwnd: isize) {
 /// 当单实例已存在且用户再次打开程序时，向后台实例发送唤醒信号并将其窗口还原至前台。
 fn signal_existing_instance_to_show() {
     let ev_name: Vec<u16> = SHOW_WINDOW_EVENT_NAME.encode_utf16().collect();
+    // SAFETY: The NUL-terminated UTF-16 name lives through lookup. Only success yields an owned event handle.
     let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, ev_name.as_ptr()) };
     if ev != 0 {
+        // SAFETY: This handle has modify access and is closed once even if signaling fails.
         unsafe {
             SetEvent(ev);
             CloseHandle(ev);
         }
     }
     let title: Vec<u16> = MAIN_WINDOW_TITLE.encode_utf16().collect();
+    // SAFETY: Null class matches any class. The NUL-terminated UTF-16 title lives through lookup. The HWND is borrowed.
     let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
     if hwnd != 0 {
+        // SAFETY: The nonzero HWND is borrowed across threads. These calls pass no Rust pointers and may race window teardown.
         unsafe {
             ShowWindow(hwnd, SW_RESTORE);
             ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -140,6 +151,7 @@ struct SingleInstanceGuard(HANDLE);
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         if self.0 != 0 {
+            // SAFETY: The guard exclusively owns this nonzero mutex handle and closes it once without acquiring the mutex.
             unsafe { CloseHandle(self.0) };
         }
     }
@@ -147,8 +159,11 @@ impl Drop for SingleInstanceGuard {
 
 fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     let name: Vec<u16> = TELEMETRY_MUTEX_NAME.encode_utf16().collect();
+    // SAFETY: Null selects default security. The UTF-16 name includes NUL. A new handle goes to the guard for Drop.
     let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+    // SAFETY: Check this thread's last error immediately after a successful CreateMutexW.
     if handle != 0 && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // SAFETY: Opening an existing mutex still yields a separate handle. Close it before returning without a guard.
         unsafe { CloseHandle(handle) };
         return None;
     }
@@ -1517,6 +1532,8 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
             let export_state = shared_state.clone();
             let writer = thread::spawn(move || export_rounds(export_rx, export_state));
 
+            // SAFETY: Null security and name are optional. Failure selects sleep. The worker owns the timer
+            // SAFETY: but never explicitly closes it, so Windows reclaims it at process exit.
             let timer = unsafe {
                 CreateWaitableTimerExW(
                     null(),
@@ -2076,6 +2093,8 @@ fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: P
                     // 2.0ms (500Hz) high-resolution wait
                     if timer != 0 {
                         let wait_100ns: i64 = -19_000; // 1.9ms
+                        // SAFETY: The worker keeps the timer open. The aligned i64 is copied synchronously, no callback
+                        // SAFETY: is registered and the wait is bounded even if arming fails.
                         unsafe {
                             SetWaitableTimer(timer, &wait_100ns, 0, None, null(), 0);
                             WaitForSingleObject(timer, 3);
@@ -2104,6 +2123,7 @@ fn run_500hz_timer_benchmark() {
     );
 
     let clock = QpcClock::new();
+    // SAFETY: Null requests default security and no name. The benchmark skips a null timer and closes a valid one below.
     let timer = unsafe {
         CreateWaitableTimerExW(
             null(),
@@ -2142,6 +2162,8 @@ fn run_500hz_timer_benchmark() {
             if rem_ms > 0.45 && timer != 0 {
                 let wait_100ns = -(((rem_ms - 0.30) * 10_000.0) as i64);
                 if wait_100ns < 0 {
+                    // SAFETY: The local timer stays open. Win32 reads the aligned i64 synchronously with no callback
+                    // SAFETY: and the bounded wait returns control to the clock check even on failure.
                     unsafe {
                         SetWaitableTimer(timer, &wait_100ns, 0, None, null(), 0);
                         WaitForSingleObject(timer, 2);
@@ -2154,6 +2176,7 @@ fn run_500hz_timer_benchmark() {
     }
 
     if timer != 0 {
+        // SAFETY: Only this thread uses the valid timer and all waits have returned before this single close.
         unsafe { CloseHandle(timer) };
     }
     let total_ms = clock.ticks_to_ms(clock.now_ticks() - start_ticks);
@@ -2248,14 +2271,18 @@ fn spawn_window_show_enforcer(
         .name("kovaaks-window-show".to_string())
         .spawn(move || {
             let ev_name: Vec<u16> = SHOW_WINDOW_EVENT_NAME.encode_utf16().collect();
+            // SAFETY: Null selects default security. The NUL-terminated UTF-16 name lives through creation.
+            // SAFETY: Only a nonzero handle is waited on and closed after the loop.
             let show_ev = unsafe { CreateEventW(null(), 0, 0, ev_name.as_ptr()) };
             let title: Vec<u16> = MAIN_WINDOW_TITLE.encode_utf16().collect();
 
             for _ in 0..35 {
                 thread::sleep(Duration::from_millis(100));
+                // SAFETY: Null class matches any class. The NUL-terminated UTF-16 title lives through lookup. The HWND is borrowed.
                 let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
                 if hwnd != 0 {
                     enable_dark_title_bar(hwnd);
+                    // SAFETY: The nonzero HWND is borrowed across threads. These calls pass no Rust pointers and may race window teardown.
                     unsafe {
                         if start_minimized {
                             ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
@@ -2272,6 +2299,7 @@ fn spawn_window_show_enforcer(
 
             if show_ev != 0 {
                 loop {
+                    // SAFETY: Only this worker owns this handle. It closes it after waiting ends, including on wait failure.
                     let wait = unsafe { WaitForSingleObject(show_ev, INFINITE_WAIT) };
                     if wait != 0 {
                         break;
@@ -2284,9 +2312,11 @@ fn spawn_window_show_enforcer(
                             .show_window_request
                             .store(SHOW_REQ_FOREGROUND, Ordering::Release);
                     }
+                    // SAFETY: Null class matches any class. The NUL-terminated UTF-16 title lives through lookup. The HWND is borrowed.
                     let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
                     if hwnd != 0 {
                         enable_dark_title_bar(hwnd);
+                        // SAFETY: The nonzero HWND is borrowed across threads. These calls pass no Rust pointers and may race window teardown.
                         unsafe {
                             ShowWindow(hwnd, SW_RESTORE);
                             ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -2294,6 +2324,7 @@ fn spawn_window_show_enforcer(
                         }
                     }
                 }
+                // SAFETY: The worker has left the wait loop and can release its event handle once.
                 unsafe {
                     CloseHandle(show_ev);
                 }
@@ -2307,6 +2338,8 @@ fn spawn_window_show_enforcer(
 /// 返回 `true` 表示用户主动点击托盘/双击唤醒（需前台激活），`false` 表示检测到 KovaaK's 启动（不抢焦点显示）。
 fn wait_in_monitor_standby(monitor: &MonitorControl) -> bool {
     let ev_name: Vec<u16> = SHOW_WINDOW_EVENT_NAME.encode_utf16().collect();
+    // SAFETY: Null selects default security. The NUL-terminated UTF-16 name lives through creation.
+    // SAFETY: Only a nonzero handle is waited on and closed after the loop.
     let show_ev = unsafe { CreateEventW(null(), 0, 0, ev_name.as_ptr()) };
     let mut last_probe = Instant::now() - Duration::from_secs(3);
     let mut activate_on_start = false;
@@ -2321,6 +2354,7 @@ fn wait_in_monitor_standby(monitor: &MonitorControl) -> bool {
             break;
         }
         if show_ev != 0 {
+            // SAFETY: The local handle stays open throughout the timed wait. Only a signaled result triggers activation.
             let wait = unsafe { WaitForSingleObject(show_ev, 200) };
             if wait == 0 {
                 if monitor.shutdown.requested() {
@@ -2342,6 +2376,7 @@ fn wait_in_monitor_standby(monitor: &MonitorControl) -> bool {
     }
 
     if show_ev != 0 {
+        // SAFETY: All loop exits converge here with no pending wait. Close the local event handle once.
         unsafe {
             CloseHandle(show_ev);
         }
@@ -2369,8 +2404,10 @@ fn spawn_kovaaks_process_watcher(monitor: Arc<MonitorControl>) {
                     monitor
                         .show_window_request
                         .store(SHOW_REQ_NO_ACTIVATE, Ordering::Release);
+                    // SAFETY: Null class matches any class. The NUL-terminated UTF-16 title lives through lookup. The HWND is borrowed.
                     let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
                     if hwnd != 0 {
+                        // SAFETY: The nonzero HWND is borrowed across threads. These calls pass no Rust pointers and may race window teardown.
                         unsafe {
                             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         }

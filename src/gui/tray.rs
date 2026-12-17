@@ -67,6 +67,7 @@ mod win_impl {
         h_balloon_icon: HICON,
     }
 
+    // SAFETY: The system ABI takes a DWORD and a pointer to a C-layout notification record and returns BOOL.
     type ShellNotifyIconWFn = unsafe extern "system" fn(u32, *const NotifyIconDataW) -> i32;
 
     #[link(name = "kernel32")]
@@ -107,8 +108,10 @@ mod win_impl {
 
     fn signal_show_event(show_event_name: &str) {
         let ev_name: Vec<u16> = show_event_name.encode_utf16().collect();
+        // SAFETY: The caller must supply a trailing NUL as SHOW_WINDOW_EVENT_NAME does. The UTF-16 buffer lives through lookup.
         let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, ev_name.as_ptr()) };
         if ev != 0 {
+            // SAFETY: The owned event has modify access. Close it once even if signaling fails.
             unsafe {
                 SetEvent(ev);
                 CloseHandle(ev);
@@ -117,6 +120,7 @@ mod win_impl {
     }
 
     fn make_nid(hwnd: HWND, hicon: HICON) -> NotifyIconDataW {
+        // SAFETY: All fields accept zero. Writing at most 127 UTF-16 units leaves the last tip slot NUL.
         let mut nid: NotifyIconDataW = unsafe { zeroed() };
         nid.cb_size = size_of::<NotifyIconDataW>() as u32;
         nid.h_wnd = hwnd;
@@ -137,11 +141,14 @@ mod win_impl {
         };
         if want_visible && !state.icon_added {
             let nid = make_nid(hwnd, state.hicon);
+            // SAFETY: The DLL stays loaded. The aligned C record carries its exact size and NUL-terminated tip
+            // SAFETY: through the synchronous call. Only success marks the icon added.
             if unsafe { notify(NIM_ADD, &nid) } != 0 {
                 state.icon_added = true;
             }
         } else if !want_visible && state.icon_added {
             let nid = make_nid(hwnd, state.hicon);
+            // SAFETY: The loaded export borrows the sized, aligned record for this call. Deletion transfers no handle ownership.
             unsafe {
                 notify(NIM_DELETE, &nid);
             }
@@ -150,6 +157,9 @@ mod win_impl {
     }
 
     fn show_context_menu(hwnd: HWND) {
+        // SAFETY: The tray thread borrows hwnd and destroys its menu after tracking even on API failure.
+        // SAFETY: Both UTF-16 labels include NUL and outlive tracking. The aligned POINT starts at zero
+        // SAFETY: in case cursor lookup fails, and the optional rectangle is null.
         unsafe {
             let hmenu = CreatePopupMenu();
             if hmenu == 0 {
@@ -186,6 +196,8 @@ mod win_impl {
         Destroy,
     }
 
+    // SAFETY: Win32 dispatches this system callback on the window owner thread. Forward unhandled arguments intact.
+    // SAFETY: Reentrant calls use try_borrow_mut. Menu tracking and window destruction run after releasing the borrow.
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -288,6 +300,8 @@ mod win_impl {
             if !self.closed.swap(true, Ordering::AcqRel) {
                 let h = self.hwnd.load(Ordering::Acquire);
                 if h != 0 {
+                    // SAFETY: The atomic HWND is borrowed and may be stale. WM_CLOSE posts no pointers and leaves destruction
+                    // SAFETY: to the owner thread. Drop shares this best-effort shutdown path.
                     unsafe {
                         PostMessageW(h as HWND, WM_CLOSE, 0, 0);
                     }
@@ -314,6 +328,11 @@ mod win_impl {
 
         let _ = thread::Builder::new()
             .name("kovaaks-tray".to_string())
+            // SAFETY: This thread owns the window and timer until destruction or thread exit. Only the HWND is published atomically.
+            // SAFETY: UTF-16 names and the byte export name include NUL and outlive their calls. Icon IDs are integer resources.
+            // SAFETY: The executable module and shared icons are borrowed. Only a nonnull shell export with the system ABI is used.
+            // SAFETY: Zero is valid for WNDCLASSEXW and MSG. Both are aligned, cbSize is exact and only positive reads dispatch.
+            // SAFETY: TLS is installed before callbacks and removed before releasing the DLL reference even if window creation fails.
             .spawn(move || unsafe {
                 let shell_dll: Vec<u16> = "shell32.dll\0".encode_utf16().collect();
                 let hshell = LoadLibraryW(shell_dll.as_ptr());
