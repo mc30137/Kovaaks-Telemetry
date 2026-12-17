@@ -1,4 +1,4 @@
-//! 全清单 `.sce` 零游玩批量扫雷（QA 基建 · 对应 `qa/QA_PLAN.md` §4.2 A 套件）。
+//! 离线批量验证 `.sce` 解析和场景查找；对应 Python 分类普查见 `qa/sce_census.py`。
 //!
 //! 覆盖目标：
 //! 1. `tests/fixtures/scenarios/` 中由 `scripts/sync_playlist_scenarios.py` 归档的**真实** `.sce`
@@ -9,7 +9,7 @@
 //! 3. **残缺文件**（末尾截断 / 空文件 / 随机字节）在解析器上不得 panic（压测工况 4e）；
 //! 4. 本机 KovaaK's 目录中的全量真实 `.sce`（只读，缺失时跳过）同样必须零崩溃；
 //! 5. 生产查找入口 `load_scenario_map_boxes` 必须能命中本机真实场景文件
-//!    （本地 `Scenarios` 为回归守卫；创意工坊 / 非 UTF-8 两条已确认缺陷见 `qa/bug_queue.md`）。
+//!    （覆盖本地 `Scenarios`、创意工坊和带非 UTF-8 文件头的场景）。
 //!
 //! 红线：全程**只读**，不写任何磁盘文件（截断变异在内存中完成），不触碰 `output/sessions/`。
 
@@ -313,7 +313,7 @@ fn parse_map_scale_from_text(text: &str) -> Option<f64> {
 }
 
 /// 读入真实语料文本。**必须用 lossy 解码**：本机存在带 8 字节二进制头的 `.sce`
-/// （见 `qa/bug_queue.md` QA-BUG-002），`read_to_string` 会直接失败并掩盖解析器行为。
+/// （QA-BUG-002），`read_to_string` 会直接失败并掩盖解析器行为。
 fn read_lossy(path: &Path) -> String {
     let bytes = std::fs::read(path)
         .unwrap_or_else(|e| panic!("无法读取真实 `.sce` 语料 {}：{e}", path.display()));
@@ -489,7 +489,7 @@ fn sce_garbage_inputs_never_panic() {
 // ---------------------------------------------------------------------------
 
 /// 本机 KovaaK's 官方 `Scenarios` + 创意工坊 `content/824270` 中的全部真实 `.sce`
-/// 必须零崩溃解析（对应 `QA_PLAN.md` §2.3 的 215 文件 / 209 去重名语料）。
+/// 必须零崩溃解析；文件数与去重名称数以本次扫描为准。
 ///
 /// 语料缺失（换机器 / 无游戏安装）时**跳过**，不算失败；语料存在时任何 panic / 非法几何即失败。
 #[test]

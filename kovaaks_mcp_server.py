@@ -20,7 +20,7 @@
 
 调试自检（不依赖 MCP 客户端；纯函数在 Python 3.8 下同样可用）：
 
-    py -c "import kovaaks_mcp_server as s; print(s.read_project_source('NOW.md'))"
+    py -c "import kovaaks_mcp_server as s; print(s.read_project_source('README.md', 1, 5))"
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import json
 import os
 import sys
 import math
+from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -183,7 +184,7 @@ def read_project_source(
     """读取项目内文本文件（源码 / Markdown / JSON / 脚本）的指定行区间。
 
     Args:
-        path: 相对项目根目录的路径（也接受根目录内的绝对路径），如 `NOW.md`、
+        path: 相对项目根目录的路径（也接受根目录内的绝对路径），如 `README.md`、
             `src/exporter/ai_coach_schema.rs`。
         start_line: 起始行号（1-based，包含）。
         end_line: 结束行号（1-based，包含；`None` 表示读到文件末尾或行数上限）。
@@ -329,7 +330,9 @@ def _directional_8way_summary(directional: Any, min_frames: int = 20) -> Optiona
             "sector": name,
             "sample_frames": _safe_int(stat.get("sample_frames"), 0),
             "time_on_target_pct": _fmt_metric(stat.get("time_on_target_pct")),
-            "velocity_gain_mean": _fmt_metric(stat.get("velocity_gain_mean")),
+            "velocity_gain_mean": _fmt_metric(stat.get("velocity_gain_mean"))
+            if _safe_float_or(stat.get("velocity_gain_mean")) > 0 or _safe_float_or(stat.get("lag_pct")) > 0
+            else None,
             "rmse_deg": _fmt_metric(stat.get("rmse_deg")),
         }
 
@@ -703,9 +706,26 @@ def _build_replay_ai_digest_py(
     return out
 
 
+def _report_start_ms(ts: Any) -> Optional[int]:
+    """与 Rust 录制起点一致；独立使用 MCP 时不加载本机游戏目录或 Coach 工作区。"""
+    value = str(ts).strip()
+    digits = value[:-1] if value.endswith("Z") else value
+    if digits.isascii() and digits.isdigit():
+        epoch = int(digits)
+        return epoch * 1000 if epoch < 100_000_000_000 else epoch
+    if len(value) < 16 or value[10] not in ("T", " "):
+        return None
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    delta = stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
+
+
 def _replay_summary(
     report_path: Path,
     replay_name: Any,
+    meta: Dict[str, Any],
     replay_tier: str = "L2",
     replay_start_sec: Optional[float] = None,
     replay_end_sec: Optional[float] = None,
@@ -768,6 +788,14 @@ def _replay_summary(
         data = _load_json(sidecar)
         if isinstance(data, dict):
             frames_raw = data.get("frames")
+            start = _report_start_ms(meta.get("timestamp_utc"))
+            if (not clean_name.endswith(".replay.json") or data.get("replay_version") != "1.0.0"
+                    or not meta.get("scenario_name") or data.get("scenario_name") != meta["scenario_name"]
+                    or start is None or start < 0 or data.get("session_start_utc_ms") != start
+                    or not isinstance(frames_raw, list) or len(frames_raw) < 2
+                    or _safe_int(data.get("duration_ms")) <= 0):
+                return {"file": clean_name, "exists": False, "sidecar_source": "rejected",
+                        "error": "回放与本局的场景或起点不匹配，或回放格式无效"}
             events_raw = data.get("events")
             catalog_raw = data.get("target_catalog")
             summary["replay_version"] = data.get("replay_version")
@@ -920,6 +948,14 @@ def read_telemetry_data(
     tracking = data.get("tracking_analysis") or {}
     if not isinstance(tracking, dict):
         tracking = {}
+    # 低速无增益/未折返是占位零；有四分位时均值零才是观测。
+    gain = _safe_float(tracking.get("velocity_gain_mean"))
+    quartiles = tracking.get("velocity_gain_p25_p75")
+    observed = (isinstance(quartiles, list) and len(quartiles) == 2
+                and all(_safe_float(v) is not None for v in quartiles))
+    if not tracking.get("applicable") or (gain == 0 and not observed):
+        gain = None
+    reversal = _safe_float_or(tracking.get("reversal_reaction_latency_ms_avg"))
     integrity = meta.get("integrity_check") or {}
     if not isinstance(integrity, dict):
         integrity = {}
@@ -983,11 +1019,14 @@ def read_telemetry_data(
     replay_summary_obj = _replay_summary(
         resolved,
         data.get("replay_file"),
+        meta,
         replay_tier="L1" if can_reuse_embedded else effective_tier,
         replay_start_sec=replay_start_sec,
         replay_end_sec=replay_end_sec,
         is_beam=bool(data.get("is_beam_tracking_session")),
     )
+    if replay_summary_obj and replay_summary_obj.get("error"):
+        warnings.append(replay_summary_obj["error"])
     if can_reuse_embedded:
         if replay_summary_obj is None:
             replay_summary_obj = {"file": data.get("replay_file"), "exists": False}
@@ -1067,15 +1106,14 @@ def read_telemetry_data(
             },
             "tracking_analysis": {
                 "applicable": bool(tracking.get("applicable")),
-                "velocity_gain_mean": _fmt_metric(tracking.get("velocity_gain_mean")),
+                "velocity_gain_mean": _fmt_metric(gain),
                 "steady_state_rmse_deg": _fmt_metric(tracking.get("steady_state_rmse_deg")),
                 "time_on_target_pct": _fmt_metric(tracking.get("time_on_target_pct")),
                 "max_on_target_streak_ms": _fmt_metric(
                     tracking.get("max_on_target_streak_ms")
                 ),
-                "reversal_reaction_latency_ms_avg": _fmt_metric(
-                    tracking.get("reversal_reaction_latency_ms_avg")
-                ),
+                "reversal_reaction_latency_ms_avg": _fmt_metric(reversal)
+                if tracking.get("applicable") and reversal > 0 else None,
                 "directional_8way": _directional_8way_summary(tracking.get("directional_8way")),
             },
             "smoothness_and_mechanics": {

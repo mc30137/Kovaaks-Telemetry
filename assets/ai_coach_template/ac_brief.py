@@ -2265,10 +2265,11 @@ def _render_route3_telemetry_section(
 
         def _gain_text(stat: Dict[str, Any]) -> str:
             try:
-                gain = float(stat.get("velocity_gain_mean") or 0.0)
+                gain = float(stat.get("velocity_gain_mean"))
+                lag = float(stat.get("lag_pct") or 0.0)
             except (TypeError, ValueError):
-                gain = 0.0
-            return f"{gain:.2f}x" if gain > 0.0 else "—"
+                return "—"
+            return f"{gain:.2f}x" if gain > 0.0 or (gain == 0.0 and lag > 0.0) else "—"
 
         lines.append(
             f"- 跟枪八方向扇区：最弱 {weakest[0]}（在靶 {fmt_num(weakest[1].get('time_on_target_pct'))}% · "

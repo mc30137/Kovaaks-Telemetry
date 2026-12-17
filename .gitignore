@@ -30,6 +30,27 @@ telemetry_settings.json
 /qa/steam_console_download_commands.txt
 /qa/logs/
 
+# 已迁出的项目记忆与内部资料；保留公开 qa/*.py、docs/screenshots/、tests/fixtures/
+/Kovaaks-Telemetry-Private/
+/DUAL_REPO_WORKFLOW.md
+/PROJECT_INDEX.md
+/NOW.md
+/docs/DISTILLATION_SOP.md
+/docs/archive/
+/docs/contracts/
+/docs/plans/
+/fixtures/
+/qa/QA_PLAN.md
+/qa/BUG_PATTERNS.md
+/qa/bug_queue.md
+/qa/clippy_probe.txt
+
+# 本机环境配置（仅保留示例）
+.env
+.env.*
+!.env.example
+!.env.sample
+
 # Python bytecode cache
 __pycache__/
 *.py[cod]

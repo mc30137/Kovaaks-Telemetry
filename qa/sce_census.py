@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""全清单 `.sce` 零游玩批量扫雷 —— 机制分类普查（QA 基建 · `qa/QA_PLAN.md` §4.2 A 套件）。
+"""离线普查 `.sce` 机制分类；与 `tests/sce_bulk_parse_test.rs` 共用归档场景。
 
 把本机 / 归档目录中的**全部真实 `.sce`** 批量送入项目自带的场景解析器与机制分类模块：
 

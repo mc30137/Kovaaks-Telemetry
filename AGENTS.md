@@ -1,15 +1,12 @@
 # KovaaK's Route 3 Telemetry — 开源协作与双仓入口（`AGENTS.md`）
 
-## 1. 双仓库协作规范（方案 C）
+## 1. 公开源码与项目记忆
 
-本仓库为**公开源码仓库**，只维护源码、构建配置、测试套件、开源工具链脚本与开源展示文档；内部开发文档、项目路由（`PROJECT_INDEX.md`）、交接进度（`NOW.md`）、完整工程宪法、分域契约（`docs/contracts/`）、历史归档（`docs/archive/`）、QA 缺陷记录（`qa/`）及脱敏慢放样本统一单一维护在同级独立私有资料仓：
+本仓库可独立构建和测试，无需私有资料。使用与构建见 [README.md](README.md)，升级见 [UPDATE_GUIDE.md](UPDATE_GUIDE.md)。已发布版本以 [GitHub Releases](https://github.com/mc30137/Kovaaks-Telemetry/releases) 的标签和附件为准，`main` 可能包含未发布的修复。
 
-- 私有仓库地址：`https://github.com/mc30137/Kovaaks-Telemetry-Private.git`
-- 推荐同级目录：同一普通父目录 `Kovaaks/` 下并列存放 `Kovaaks/Kovaaks-Telemetry`（本公开源码仓）与 `Kovaaks/Kovaaks-Telemetry-Private`（即 `../Kovaaks-Telemetry-Private`，不使用双远端，不在私有仓重复存放源码；父目录 `Kovaaks/` 不初始化 Git）。
-
-授权的云端 / 本地 Agent 请先检出或读取 `../Kovaaks-Telemetry-Private/DUAL_REPO_WORKFLOW.md`、`PROJECT_INDEX.md` 与 `NOW.md`。
-
-**「同步 / 推送 GitHub」默认准则**：当用户要求同步或推送 GitHub 时，默认分别检查并处理两个独立仓库；严禁将私有文档、脱敏样本、全量个人对局（`output/`）、个人配置（`telemetry_settings.json`）、本地记忆（`.workbuddy/`）、密钥、编译缓存或运行日志提交到公开 `main`。
+- **公开仓**：代码、测试、`qa/*.py`、`tests/fixtures/` 中的公共回归样本及展示文档。门禁输出留在本地。`assets/ai_coach_template/AGENTS.md` 是交付给用户的教练模板，不是开发交接单。
+- **授权维护者**：两个独立仓库同级放在普通目录 `Kovaaks/` 下，不嵌套、不共用远端，父目录不初始化 Git。授权访问私有资料时，从 `../Kovaaks-Telemetry-Private/` 依次读取 `DUAL_REPO_WORKFLOW.md`、`PROJECT_INDEX.md` 和 `NOW.md`；契约、交接、内部 QA 记录及脱敏慢放样本只在那里维护。
+- **同步前**：分别核对目标仓库、分支和暂存差异，只向用户授权的仓库推送。私有资料、真实对局、个人设置、本地记忆、密钥、日志及编译产物不得提交到公开仓。
 
 ## 2. 开源开发与构建底线
 
@@ -18,9 +15,10 @@
 - **常用构建与门禁**：
   ```powershell
   $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-  cargo build --release --bin kovaaks-telemetry
-  cargo build --release --bin dump-inspector
-  cargo test
+  cargo build --locked --release --bin kovaaks-telemetry
+  cargo build --locked --release --bin dump-inspector
+  cargo test --locked
+  py -m unittest discover -s qa -p "test_*.py"
   pwsh -File scripts/qa_gate.ps1
   powershell -ExecutionPolicy Bypass -File scripts/test_release_privacy.ps1
   ```
