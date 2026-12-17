@@ -197,6 +197,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_prefers_report_while_archive_uses_perf() {
+        let times = resolve_archive_and_replay_timestamps(
+            Some("2023-11-14T22:13:20.123Z"),
+            "2023-11-14T22:13:21.456Z",
+            60.0,
+            1_700_000_060_789,
+        );
+        assert_eq!(times, (1_700_000_000, 1_700_000_001_456));
+    }
+
+    #[test]
+    fn replay_uses_perf_start_without_subtracting_duration() {
+        let times = resolve_archive_and_replay_timestamps(
+            Some("2023-11-14T22:13:20.123Z"),
+            "invalid",
+            60.0,
+            1_700_000_060_789,
+        );
+        assert_eq!(times, (1_700_000_000, 1_700_000_000_123));
+    }
+
+    #[test]
+    fn replay_fallback_keeps_wall_clock_in_milliseconds() {
+        let now_ms = 1_700_000_060_789;
+        for (duration_sec, expected_ms) in [
+            (60.0, 1_700_000_000_789),
+            (0.0016, 1_700_000_060_787),
+            (f64::NAN, 1_700_000_060_789),
+            (f64::INFINITY, 1_700_000_060_789),
+            (-5.0, 1_700_000_060_789),
+            (0.0, 1_700_000_060_789),
+        ] {
+            let (archive_sec, start_ms) =
+                resolve_archive_and_replay_timestamps(None, "", duration_sec, now_ms);
+            assert_eq!(archive_sec, 1_700_000_060);
+            assert!((1_700_000_000_000..1_701_000_000_000).contains(&start_ms));
+            assert_eq!(start_ms, expected_ms, "duration_sec={duration_sec}");
+        }
+    }
+
+    #[test]
+    fn replay_fallback_clamps_start_at_epoch() {
+        assert_eq!(
+            resolve_archive_and_replay_timestamps(Some("invalid"), "invalid", 60.0, 2_500),
+            (2, 0)
+        );
+    }
+
+    #[test]
     fn trim_keeps_zero_baseline_at_first_shot_camera_jump() {
         use kovaaks_telemetry::types::WorldFrameSnapshot;
 
@@ -1169,6 +1218,29 @@ struct RoundSensitivity<'a> {
     challenge_start_cm360: Option<f32>,
 }
 
+fn resolve_archive_and_replay_timestamps(
+    perf_ts: Option<&str>,
+    report_ts: &str,
+    duration_sec: f64,
+    now_ms: u64,
+) -> (u64, i64) {
+    let perf_start_ms = perf_ts.and_then(parse_iso8601_epoch_ms);
+    let archive_epoch_sec = perf_start_ms.unwrap_or(now_ms) / 1000;
+    // 报告和 .perf 都记录开局时间，只有用结束墙钟兜底时才需减去局长。
+    let replay_start_utc_ms = parse_iso8601_epoch_ms(report_ts)
+        .or(perf_start_ms)
+        .map(|v| v as i64)
+        .unwrap_or_else(|| {
+            let dur_ms = if duration_sec.is_finite() && duration_sec > 0.0 {
+                (duration_sec * 1000.0).round() as i64
+            } else {
+                0
+            };
+            (now_ms as i64).saturating_sub(dur_ms).max(0)
+        });
+    (archive_epoch_sec, replay_start_utc_ms)
+}
+
 /// 主报告写入失败才返回 Err；回放失败单独告警，不丢弃已经生成的分析。
 fn save_session_report_json(
     sessions_dir: &Path,
@@ -1291,18 +1363,19 @@ fn save_session_report_json(
         report.session_meta.sensitivity = Some(sens);
     }
 
-    let epoch = perf
-        .and_then(|p| parse_iso8601_epoch_ms(&p.timestamp_utc))
-        .map(|ms| ms / 1000)
-        .unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-        });
+    let (archive_epoch_sec, replay_start_utc_ms) = resolve_archive_and_replay_timestamps(
+        perf.map(|p| p.timestamp_utc.as_str()),
+        &report.session_meta.timestamp_utc,
+        report.session_meta.duration_sec,
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+    );
     // 按本机系统时区自然日归档到 `sessions/YYYY-MM-DD/`
-    let date_folder =
-        kovaaks_telemetry::gui::data::format_epoch_ms_date_local(epoch.saturating_mul(1000));
+    let date_folder = kovaaks_telemetry::gui::data::format_epoch_ms_date_local(
+        archive_epoch_sec.saturating_mul(1000),
+    );
     let dir = sessions_dir.join(date_folder);
     fs::create_dir_all(&dir)?;
 
@@ -1316,7 +1389,7 @@ fn save_session_report_json(
             .unwrap_or_else(|| "session".to_string()),
     };
     let scen = sanitize_filename(&report.session_meta.scenario_name);
-    let file_stem = format!("{}_{}_{}", scen, tag, epoch);
+    let file_stem = format!("{scen}_{tag}_{archive_epoch_sec}");
     let out_path = dir.join(format!("{}.json", file_stem));
     if round_id.is_some() && out_path.exists() {
         return Ok((out_path, None));
@@ -1326,13 +1399,7 @@ fn save_session_report_json(
     // 任务包 G：回放侧车与主报告同目录、同 stem；主报告只存相对文件名，保持 <50 KB 与
     // `schema_version = "1.0.0"` 兼容（旧消费端忽略未知字段）。
     let replay_payload: Option<(String, usize)> = if record_replay && !effective_frames.is_empty() {
-        let start_utc_ms = parse_iso8601_epoch_ms(&report.session_meta.timestamp_utc)
-            .map(|v| v as i64)
-            .unwrap_or_else(|| {
-                (epoch as i64)
-                    .saturating_sub((report.session_meta.duration_sec * 1000.0) as i64)
-            });
-        build_replay_json_for_report(effective_frames, &report, start_utc_ms)
+        build_replay_json_for_report(effective_frames, &report, replay_start_utc_ms)
     } else {
         None
     };
