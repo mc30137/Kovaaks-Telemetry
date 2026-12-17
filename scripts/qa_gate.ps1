@@ -6,15 +6,16 @@
     步骤：
       1. 工具链自检（rustc / cargo / clippy / rustfmt / Python）
       2. 静态检查 A：QA 自有 Rust 测试文件 `rustfmt --check`（阻断）
-      3. 静态检查 B：QA 自有 Python + `ac_brief.py` 双副本 `py_compile`（阻断）
-      4. Linter：`cargo clippy --all-targets`（**默认不阻断**）：
+      3. 静态检查 B：Python 全量必检 `py_compile`（根目录 + 模板 + qa + scripts 全量 `.py`，保留 `ac_brief.py` 运行副本为可选）（阻断）
+      4. Python 单元测试：`py -m unittest discover -s qa -p "test_*.py" -v`（阻断）
+      5. Linter：`cargo clippy --all-targets`（**默认不阻断**）：
          - **QA 自有测试文件必须零告警**（阻断）；
          - 业务代码既有告警只做总数基线对比（默认 0，2026-12-17 复核），超基线标 WARN，
            `-StrictClippy` 时超基线或 Clippy 执行失败均阻断门禁。
-      5. 全量回归：`cargo test`（lib 单测 + 全部集成套件，含 `.sce` 扫雷与离线对局压测机）（阻断）
-      6. 离线普查回归：`py qa/sce_census.py`（阻断）
-      7. 已知缺陷探针：`-- --ignored`（**不阻断**，结果写入 `known_bug_probes`）
-      8. 可选：`-ReleaseBuild` 在隔离 `CARGO_TARGET_DIR` 下做 release 双 bin 构建（阻断）
+      6. 全量回归：`cargo test`（lib 单测 + 全部集成套件，含 `.sce` 扫雷与离线对局压测机）（阻断）
+      7. 离线普查回归：`py qa/sce_census.py`（阻断）
+      8. 已知缺陷探针：`-- --ignored`（**不阻断**，结果写入 `known_bug_probes`）
+      9. 可选：`-ReleaseBuild` 在隔离 `CARGO_TARGET_DIR` 下做 release 双 bin 构建（阻断）
 
     红线：绝不拉起 `kovaaks-telemetry.exe`；绝不写入 `output/sessions/`；破坏性变异全部在内存或临时目录完成。
     结果汇总写入 `qa/last_gate_report.json`，每步原始输出写入 `qa/logs/gate_*.log`。
@@ -173,47 +174,116 @@ Invoke-GateStep -Name '2. 静态检查 · rustfmt --check（QA 自有测试文�
     -Action { rustfmt --check --edition 2021 @qaRustFiles } | Out-Null
 
 # ---------------------------------------------------------------------------
-# 3. 静态检查 B：Python 字节码编译
+# 3. 静态检查 B：Python 字节码编译（全量必检 .py）
 # ---------------------------------------------------------------------------
-$pyRequired = @(
+$pyRequiredFiles = @(
+    'kovaaks_mcp_server.py',
     'qa\sce_census.py',
     'scripts\sync_playlist_scenarios.py',
     'assets\ai_coach_template\ac_brief.py'
 )
+$pyRequiredDirs = @(
+    'assets\ai_coach_template',
+    'qa',
+    'scripts'
+)
 $pyOptional = @(
     'output\ai coach\ac_brief.py'
 )
-# 入库报告必须如实记录「被跳过的文件」，不得因 `Test-Path` 过滤而静默漏检
-$pyRequiredMissing = @($pyRequired | Where-Object { -not (Test-Path $_) })
-$pyOptionalMissing = @($pyOptional | Where-Object { -not (Test-Path $_) })
-$pyFiles = @(@($pyRequired + $pyOptional) | Where-Object { Test-Path $_ })
+
+$pyRequiredMissing = New-Object System.Collections.Generic.List[string]
+$pyEmptyDirs = New-Object System.Collections.Generic.List[string]
+$pyDirFiles = New-Object System.Collections.Generic.List[string]
+
+foreach ($f in $pyRequiredFiles) {
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { $null = $pyRequiredMissing.Add($f) }
+}
+foreach ($d in $pyRequiredDirs) {
+    if (-not (Test-Path -LiteralPath $d -PathType Container)) {
+        $null = $pyRequiredMissing.Add("$d\")
+        continue
+    }
+    $expanded = @(Get-ChildItem -LiteralPath $d -File -Filter '*.py' -ErrorAction SilentlyContinue | Sort-Object Name)
+    if ($expanded.Count -eq 0) {
+        $null = $pyEmptyDirs.Add("$d\*.py")
+        continue
+    }
+    foreach ($item in $expanded) { $null = $pyDirFiles.Add($item.FullName) }
+}
+
+# 入库报告必须如实记录「被跳过的文件」，并对缺失清单一并阻断
+$pySeen = @{}
+$pyFiles = New-Object System.Collections.Generic.List[string]
+foreach ($f in $pyRequiredFiles) {
+    if (Test-Path -LiteralPath $f -PathType Leaf) {
+        $full = (Resolve-Path -LiteralPath $f).Path
+        if (-not $pySeen.ContainsKey($full.ToLowerInvariant())) {
+            $pySeen[$full.ToLowerInvariant()] = $true
+            $null = $pyFiles.Add($f)
+        }
+    }
+}
+foreach ($full in $pyDirFiles) {
+    if (-not $pySeen.ContainsKey($full.ToLowerInvariant())) {
+        $pySeen[$full.ToLowerInvariant()] = $true
+        $null = $pyFiles.Add($full)
+    }
+}
+$pyOptionalMissing = @()
+foreach ($f in $pyOptional) {
+    if (Test-Path -LiteralPath $f -PathType Leaf) {
+        $full = (Resolve-Path -LiteralPath $f).Path
+        if (-not $pySeen.ContainsKey($full.ToLowerInvariant())) {
+            $pySeen[$full.ToLowerInvariant()] = $true
+            $null = $pyFiles.Add($f)
+        }
+    } else {
+        $pyOptionalMissing += $f
+    }
+}
 
 $pyDetail = "files=" + ($pyFiles -join ',')
 if ($pyRequiredMissing.Count -gt 0) {
     $pyDetail += "; required_missing=" + ($pyRequiredMissing -join ',')
-    Write-Host ("  [FAIL] 必检 Python 文件缺失：{0}" -f ($pyRequiredMissing -join ', '))
+    Write-Host ("  [FAIL] 必检 Python 文件/目录缺失：{0}" -f ($pyRequiredMissing -join ', '))
+    $script:overallFail = $true
+}
+if ($pyEmptyDirs.Count -gt 0) {
+    $pyDetail += "; empty_dirs=" + ($pyEmptyDirs -join ',')
+    Write-Host ("  [FAIL] 必检 Python 目录展开为空：{0}" -f ($pyEmptyDirs -join ', '))
+    $script:overallFail = $true
+}
+if ($pyFiles.Count -eq 0) {
+    Write-Host '  [FAIL] 未展开到任何必检 Python 文件'
     $script:overallFail = $true
 }
 if ($pyOptionalMissing.Count -gt 0) {
     $pyDetail += "; optional_missing=" + ($pyOptionalMissing -join ',')
 }
 
-Invoke-GateStep -Name '3. 静态检查 · py_compile（QA 脚本 + ac_brief 双副本）' `
+Invoke-GateStep -Name '3. 静态检查 · py_compile（全量必检 Python 脚本）' `
     -LogName 'gate_pycompile.log' `
     -Detail $pyDetail `
     -Action { py -m py_compile @pyFiles } | Out-Null
 
 # ---------------------------------------------------------------------------
-# 4. Linter：clippy（默认不阻断）
+# 4. Python 单元测试（阻断）
+# ---------------------------------------------------------------------------
+Invoke-GateStep -Name '4. Python 单元测试 · py -m unittest discover -s qa' `
+    -LogName 'gate_py_unittest.log' `
+    -Action { py -m unittest discover -s qa -p "test_*.py" -v } | Out-Null
+
+# ---------------------------------------------------------------------------
+# 5. Linter：clippy（默认不阻断）
 # ---------------------------------------------------------------------------
 $clippyWarnings = -1
 if ($SkipClippy) {
-    Write-Banner '4. Linter · clippy（已按 -SkipClippy 跳过）'
+    Write-Banner '5. Linter · clippy（已按 -SkipClippy 跳过）'
 } else {
     $prevTargetDir = $env:CARGO_TARGET_DIR
     try {
         $env:CARGO_TARGET_DIR = 'target\gate-clippy'
-        $null = Invoke-GateStep -Name '4. Linter · cargo clippy --locked --all-targets' `
+        $null = Invoke-GateStep -Name '5. Linter · cargo clippy --locked --all-targets' `
             -LogName 'gate_clippy.log' `
             -Blocking ([bool]$StrictClippy) `
             -Detail "baseline=$ClippyBaseline strict=$StrictClippy" `
@@ -243,9 +313,9 @@ if ($SkipClippy) {
 }
 
 # ---------------------------------------------------------------------------
-# 5. 全量回归：cargo test
+# 6. 全量回归：cargo test
 # ---------------------------------------------------------------------------
-Invoke-GateStep -Name '5. 全量回归 · cargo test（单测 + 集成 + 离线压测）' `
+Invoke-GateStep -Name '6. 全量回归 · cargo test（单测 + 集成 + 离线压测）' `
     -LogName 'gate_cargo_test.log' `
     -Action { cargo test --locked } | Out-Null
 
@@ -263,16 +333,16 @@ if (Test-Path $testLog) {
 }
 
 # ---------------------------------------------------------------------------
-# 6. 离线普查回归：真实语料 .sce 机制普查
+# 7. 离线普查回归：真实语料 .sce 机制普查
 # ---------------------------------------------------------------------------
 if (Test-Path 'qa\sce_census.py') {
-    Invoke-GateStep -Name '6. 离线普查回归 · py qa/sce_census.py' `
+    Invoke-GateStep -Name '7. 离线普查回归 · py qa/sce_census.py' `
         -LogName 'gate_sce_census.log' `
         -Action { py qa\sce_census.py } | Out-Null
 }
 
 # ---------------------------------------------------------------------------
-# 7. 已知缺陷探针（不阻断）
+# 8. 已知缺陷探针（不阻断）
 # ---------------------------------------------------------------------------
 $probeFailures = New-Object System.Collections.Generic.List[string]
 $probeBugIds = New-Object System.Collections.Generic.List[string]
@@ -292,7 +362,7 @@ foreach ($src in @('tests\sce_bulk_parse_test.rs', 'tests\seed_mutation_stress_t
 }
 foreach ($suite in @('sce_bulk_parse_test', 'seed_mutation_stress_test')) {
     if (-not (Test-Path "tests\$suite.rs")) { continue }
-    $null = Invoke-GateStep -Name "7. 已知缺陷探针 · $suite -- --ignored" `
+    $null = Invoke-GateStep -Name "8. 已知缺陷探针 · $suite -- --ignored" `
         -LogName "gate_probes_$suite.log" `
         -Blocking $false `
         -Detail '命中真实缺陷的探针保持 #[ignore]，失败不判定门禁失败' `
@@ -312,16 +382,16 @@ foreach ($suite in @('sce_bulk_parse_test', 'seed_mutation_stress_test')) {
 }
 
 # ---------------------------------------------------------------------------
-# 8. 可选：隔离 target 下的 release 构建（零警告门禁）
+# 9. 可选：隔离 target 下的 release 构建（零警告门禁）
 # ---------------------------------------------------------------------------
 if ($ReleaseBuild) {
     $prevTargetDir = $env:CARGO_TARGET_DIR
     try {
         $env:CARGO_TARGET_DIR = 'target\gate-release'
-        Invoke-GateStep -Name '8. release 构建 · kovaaks-telemetry（隔离 target）' `
+        Invoke-GateStep -Name '9. release 构建 · kovaaks-telemetry（隔离 target）' `
             -LogName 'gate_release_main.log' `
             -Action { cargo build --locked --release --bin kovaaks-telemetry } | Out-Null
-        Invoke-GateStep -Name '8. release 构建 · dump-inspector（隔离 target）' `
+        Invoke-GateStep -Name '9. release 构建 · dump-inspector（隔离 target）' `
             -LogName 'gate_release_inspector.log' `
             -Action { cargo build --locked --release --bin dump-inspector } | Out-Null
     } finally {

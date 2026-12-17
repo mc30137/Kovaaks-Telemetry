@@ -1,0 +1,62 @@
+name: Windows QA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-qa:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.0 (x86_64-pc-windows-gnu)
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0-x86_64-pc-windows-gnu --profile minimal --component clippy --component rustfmt
+          rustup default 1.100.0-x86_64-pc-windows-gnu
+          if (Test-Path 'C:\msys64\mingw64\bin\gcc.exe') {
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\msys64\mingw64\bin'
+          }
+          rustc -Vv
+          cargo --version
+          rustfmt --version
+          cargo clippy --version
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Check Rust formatting (QA test files)
+        shell: pwsh
+        run: |
+          rustfmt --check --edition 2021 tests/seed_mutation_stress_test.rs tests/sce_bulk_parse_test.rs tests/redteam_attack_test.rs tests/redteam_timescale_test.rs tests/redteam_mechanism_switch_test.rs tests/qa_probe_audit.rs tests/qa_probe_tray_reentrancy.rs
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --message-format=short
+
+      - name: Cargo test
+        run: cargo test --locked
+
+      - name: Python compile check
+        shell: bash
+        run: python -m py_compile kovaaks_mcp_server.py assets/ai_coach_template/*.py qa/*.py scripts/*.py
+
+      - name: Python unit tests
+        shell: bash
+        run: python -m unittest discover -s qa -p "test_*.py" -v
+
+      - name: Scenario census (fixtures only)
+        shell: bash
+        run: python qa/sce_census.py --fixtures-only
+
+      - name: Release privacy self-test
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/test_release_privacy.ps1
