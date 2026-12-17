@@ -1905,7 +1905,7 @@ pub(crate) fn render_sens_lab_page(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // ── 顶部标题栏与纯客观 AI 裁判包操作区 ─────────────────────────────
-                    ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
                         ui.vertical(|ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
@@ -1944,7 +1944,7 @@ pub(crate) fn render_sens_lab_page(
                             );
                         });
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let grip_preset = find_grip_preset(grip_key);
                             let hw_ctx = HardwareContextExport {
                                 target_game_profile: state.profile.objective_tag().to_string(),
@@ -4581,6 +4581,44 @@ mod tests {
                 assert!(!reason_zh.contains("偏欠冲"));
             }
             _ => panic!("expected ProbeOnly"),
+        }
+    }
+
+    #[test]
+    fn objective_export_buttons_fit_narrow_viewports() {
+        for lang in [UiLang::Zh, UiLang::En] {
+            for (width, scale) in [(1360.0, 1.0), (520.0, 1.35), (480.0, 1.5)] {
+                let ctx = egui::Context::default();
+                crate::gui::theme::configure_visuals_and_fonts(&ctx);
+                crate::gui::settings::apply_ui_font_scale_for_test(&ctx, scale);
+                let mut state = SensLabState::default();
+                let mut frame = || {
+                    let input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 620.0))),
+                        ..Default::default()
+                    };
+                    ctx.run(input, |ctx| {
+                        render_sens_lab_page(
+                            ctx, lang, Path::new("."), &[], None, 1600, "Quake",
+                            100.0, "", "", "", "", "", &mut state,
+                        );
+                    })
+                };
+                frame();
+                let out = frame();
+                for label in [
+                    tr(lang, "导出客观 AI 裁判包 (.md)", "Export Objective AI Packet (.md)"),
+                    tr(lang, "复制客观包给网页 AI", "Copy Packet for Web AI"),
+                ] {
+                    let visible = out.shapes.iter().any(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == label => s.clip_rect
+                            .expand(1.0)
+                            .contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
+                        _ => false,
+                    });
+                    assert!(visible, "{lang:?} {width}pt {scale}x 按钮 {label} 缺失或被裁切");
+                }
+            }
         }
     }
 
