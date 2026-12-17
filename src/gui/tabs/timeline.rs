@@ -200,27 +200,27 @@ impl TelemetryTab for TimelineInspectorTab {
                                 .size(11.5)
                                 .color(palette::TEXT_PRIMARY),
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button(tr(lang, "取消聚焦", "Clear")).clicked() {
-                                    *ctx_state.selected_shot_id = None;
-                                }
-                                if ui.small_button(tr(lang, "查看全时段", "Full Run")).clicked()
-                                {
-                                    self.time_window_sec = [0.0, max_dur];
-                                }
-                                if idx + 1 < report.shot_events.len()
-                                    && ui.small_button(tr(lang, "下一发 →", "Next →")).clicked()
-                                {
-                                    let next_id = report.shot_events[idx + 1].shot_id;
-                                    *ctx_state.selected_shot_id = Some(next_id);
-                                }
-                                if idx > 0
-                                    && ui.small_button(tr(lang, "← 上一发", "← Prev")).clicked()
-                                {
-                                    let prev_id = report.shot_events[idx - 1].shot_id;
-                                    *ctx_state.selected_shot_id = Some(prev_id);
-                                }
-                            });
+                        });
+                        // 详情文字可能跨行，导航独占一行，避免覆盖末行。
+                        ui.horizontal_wrapped(|ui| {
+                            if idx > 0
+                                && ui.small_button(tr(lang, "← 上一发", "← Prev")).clicked()
+                            {
+                                *ctx_state.selected_shot_id =
+                                    Some(report.shot_events[idx - 1].shot_id);
+                            }
+                            if idx + 1 < report.shot_events.len()
+                                && ui.small_button(tr(lang, "下一发 →", "Next →")).clicked()
+                            {
+                                *ctx_state.selected_shot_id =
+                                    Some(report.shot_events[idx + 1].shot_id);
+                            }
+                            if ui.small_button(tr(lang, "查看全时段", "Full Run")).clicked() {
+                                self.time_window_sec = [0.0, max_dur];
+                            }
+                            if ui.small_button(tr(lang, "取消聚焦", "Clear")).clicked() {
+                                *ctx_state.selected_shot_id = None;
+                            }
                         });
                     });
                 ui.add_space(8.0);
@@ -273,16 +273,32 @@ impl TelemetryTab for TimelineInspectorTab {
                             .size(11.5)
                             .color(palette::TEXT_SECONDARY),
                     );
-                    ui.add(
-                        egui::Slider::new(&mut self.time_window_sec[0], 0.0..=(max_dur - 2.0).max(1.0))
-                            .text(tr(lang, "起点", "Start"))
-                            .fixed_decimals(1),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.time_window_sec[1], end_min..=max_dur)
-                            .text(tr(lang, "终点", "End"))
-                            .fixed_decimals(1),
-                    );
+                    let [start, end] = &mut self.time_window_sec;
+                    for (value, range, label) in [
+                        (
+                            start,
+                            0.0..=(max_dur - 2.0).max(1.0),
+                            tr(lang, "起点", "Start"),
+                        ),
+                        (end, end_min..=max_dur, tr(lang, "终点", "End")),
+                    ] {
+                        // 让滑杆、数值与标签作为一个整体自然换行，避免撑宽下方波形。
+                        let size = vec2(
+                            ui.spacing().slider_width + 120.0,
+                            ui.spacing().interact_size.y,
+                        );
+                        ui.allocate_ui_with_layout(
+                            size,
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Slider::new(value, range)
+                                        .text(label)
+                                        .fixed_decimals(1),
+                                );
+                            },
+                        );
+                    }
                     if ui.small_button(tr(lang, "全时段", "Full")).clicked() {
                         self.time_window_sec = [0.0, max_dur];
                     }
