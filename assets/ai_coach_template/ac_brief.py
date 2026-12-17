@@ -1901,7 +1901,7 @@ def _resolve_route3_replay_sidecar_path(report_fp: str, replay_name: Any) -> Opt
     if not isinstance(replay_name, str) or not replay_name.strip():
         return None
     clean = replay_name.strip()
-    if not _is_safe_replay_sidecar_name(clean):
+    if not clean.endswith(".replay.json") or not _is_safe_replay_sidecar_name(clean):
         return None
     report_dir = os.path.dirname(os.path.abspath(report_fp))
     cand1 = _resolve_file_within_dir(os.path.join(report_dir, clean), report_dir)
@@ -1920,13 +1920,32 @@ def _resolve_route3_replay_sidecar_path(report_fp: str, replay_name: Any) -> Opt
     return None
 
 
-def _format_route3_replay_digest_lines(rep_path: str, tier: str = "L2", is_beam: bool = False) -> List[str]:
-    """从 `.replay.json` 提取紧凑 2s 节奏时间轴与空枪前 350ms 靶面微距回放，供本地 AI 教练直接阅读。"""
+def _load_matching_route3_replay(rep_path: str, meta: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """旧导出未嵌入摘要时，按与 Rust/MCP 相同的本局身份核对侧车。"""
+    data = load_json(rep_path)
+    if not isinstance(data, dict):
+        return None
+    start = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
+    replay_start = data.get("session_start_utc_ms")
+    scenario = meta.get("scenario_name")
+    frames = data.get("frames")
+    duration = data.get("duration_ms")
+    if (data.get("replay_version") != "1.0.0"
+            or not isinstance(scenario, str) or not scenario.strip()
+            or data.get("scenario_name") != scenario
+            or start is None or type(replay_start) is not int or replay_start != start
+            or not isinstance(frames, list) or len(frames) < 2
+            or type(duration) is not int or duration <= 0):
+        return None
+    return data
+
+
+def _format_route3_replay_digest_lines(
+    rep_data: Dict[str, Any], tier: str = "L2", is_beam: bool = False
+) -> List[str]:
+    """从已核对身份的回放数据提取节奏时间轴与空枪前 350ms 微距回放。"""
     tier_u = (tier or "L2").strip().upper()
     if tier_u == "L1":
-        return []
-    rep_data = load_json(rep_path)
-    if not isinstance(rep_data, dict) or not isinstance(rep_data.get("frames"), list):
         return []
 
     catalog: Dict[int, Dict[str, Any]] = {}
@@ -2222,20 +2241,20 @@ def _render_route3_telemetry_section(
             lines.append(f"  {dl}" if dl else "")
     elif replay_name:
         rep_path = _resolve_route3_replay_sidecar_path(best_fp, replay_name)
-        if rep_path and os.path.isfile(rep_path):
-            rep_kb = os.path.getsize(rep_path) / 1024.0
+        replay = _load_matching_route3_replay(rep_path, meta) if rep_path else None
+        if replay is not None:
             lines.append(
-                f"- 回放侧车：`{replay_name}`（{rep_kb:.1f} KB，125Hz 2D/3D 双模，按 `{effective_tier}` 提取关键微回放）"
+                f"- 回放侧车：`{replay_name}`（按 `{effective_tier}` 提取关键微回放）"
             )
             lines.extend(
                 _format_route3_replay_digest_lines(
-                    rep_path,
+                    replay,
                     tier=effective_tier,
                     is_beam=_route3_is_beam_like(best_data),
                 )
             )
         else:
-            lines.append(f"- 回放侧车：`{replay_name}`（记录存在但同目录文件缺失）")
+            lines.append(f"- 回放侧车：`{replay_name}`（缺失、格式无效或与本局不匹配，已忽略）")
     else:
         lines.append("- 回放侧车：无（离线回填 / 旧版本会话 / 采集时禁用回放）")
 

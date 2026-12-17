@@ -1,6 +1,7 @@
 """AI 教练证据归属与口径回归；只在临时工作区创建合成数据。"""
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -41,10 +42,11 @@ class EvidenceTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        # Match project_root(): Windows temp paths may use an alias.
+        self.root = Path(temp.name).resolve()
         self.exports = self.root / "exported_sessions"
         self.exports.mkdir()
-        env = patch.multiple(coach, BASE_DIR=temp.name, ROOT=temp.name,
+        env = patch.multiple(coach, BASE_DIR=str(self.root), ROOT=str(self.root),
                              STATE_FILE=str(self.root / ".state.json"),
                              COACH_STATE_FILE=str(self.root / "state/coach_state.json"))
         env.start()
@@ -55,6 +57,49 @@ class EvidenceTests(unittest.TestCase):
 
     def write(self, data, name="test.json"):
         (self.exports / name).write_text(json.dumps(data), encoding="utf-8")
+
+    def test_mcp_reads_aliases_only_under_the_resolved_project(self):
+        self.write(report())
+        other = self.root / "other"
+        other.mkdir()
+        alias = other / "reports"
+        if os.name == "nt":
+            # A junction works without the Windows symlink privilege. Arguments are fixture names.
+            import subprocess
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "reports",
+                            r"..\exported_sessions"], cwd=other, check=True,
+                           stdout=subprocess.DEVNULL)
+        else:
+            alias.symlink_to(self.exports, target_is_directory=True)
+
+        for root in (self.exports, alias):
+            with patch.dict(os.environ, KOVAAKS_PROJECT_ROOT=str(root)):
+                for path in ("test.json", str(alias / "test.json"), str(self.exports / "test.json")):
+                    with self.subTest(root=root, path=path):
+                        result = mcp.read_telemetry_data(path)
+                        self.assertEqual(result["status"], "ok", result.get("error"))
+                        self.assertEqual(result["relative_path"], "test.json")
+        with patch.dict(os.environ, KOVAAKS_PROJECT_ROOT=str(other)):
+            result = mcp.read_telemetry_data("reports/test.json")
+            self.assertEqual(result["status"], "error")
+            self.assertIn("路径越界", result["error"])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows short filenames")
+    def test_mcp_reads_windows_short_path_when_available(self):
+        import ctypes
+        name = "Long telemetry filename.json"
+        self.write(report(), name)
+        report_path = self.exports / name
+        buf = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(report_path), buf, len(buf))
+        self.assertTrue(0 < size < len(buf), "GetShortPathNameW failed for the test report")
+        short = Path(buf.value)
+        if short == report_path:
+            self.skipTest("test volume supplied no distinct 8.3 path")
+        with patch.dict(os.environ, KOVAAKS_PROJECT_ROOT=str(short.parent)):
+            result = mcp.read_telemetry_data(str(short))
+            self.assertEqual(result["status"], "ok", result.get("error"))
+            self.assertEqual(result["relative_path"], name)
 
     def test_only_unique_same_run_contributes_evidence_and_writeback_key(self):
         match = coach._load_route3_telemetry_section_with_key

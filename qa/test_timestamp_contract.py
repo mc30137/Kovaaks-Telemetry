@@ -1,5 +1,6 @@
 """跨语言黄金契约：Python 端时间戳解析与回放身份校验回归。"""
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -123,6 +124,51 @@ class TimestampContractTests(unittest.TestCase):
                             self.assertNotIn("error", replay)
                         else:
                             self.assertTrue(result.get("warnings"))
+
+
+    def test_local_coach_legacy_replay_identity_matches_fixture(self):
+        cases = load_fixture("replay_identity_v1.json")["cases"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sessions = root / "output" / "sessions"
+            with patch.object(ac_brief, "_route3_session_dirs", return_value=[str(sessions)]), \
+                 patch.dict(os.environ, KOVAAKS_REPLAY_TIER_EXPLICIT="L2"):
+                for source in ("same_dir", "fallback"):
+                    for index, case in enumerate(cases):
+                        with self.subTest(source=source, case_id=case["id"]):
+                            folder = root / "exported_sessions" / f"{source}_{index}"
+                            replay_dir = folder if source == "same_dir" else sessions / folder.name
+                            replay_dir.mkdir(parents=True)
+                            name = case["replay_file"]
+                            if "/" not in name and "\\" not in name:
+                                replay = build_sidecar(case["sidecar"])
+                                replay["events"] = [{"event_kind": 0, "t_offset_ms": 8, "target_uid": 1}]
+                                (replay_dir / name).write_text(json.dumps(replay), encoding="utf-8")
+                            report = {
+                                "session_meta": {
+                                    "scenario_name": case["scenario_name"],
+                                    "timestamp_utc": case["timestamp_utc"],
+                                },
+                                "replay_file": name,
+                            }
+                            brief = "\n".join(ac_brief._render_route3_telemetry_section(
+                                str(folder / "main.json"), report
+                            ))
+                            self.assertEqual("Miss#1" in brief, case["accepted"])
+                            self.assertEqual("已忽略" in brief, not case["accepted"])
+
+    def test_local_coach_uses_embedded_digest_without_loading_sidecar(self):
+        report = {
+            "session_meta": {"scenario_name": "Pasu", "timestamp_utc": "2023-11-14T22:13:20Z"},
+            "replay_file": "unused.replay.json",
+            "export_replay_tier": "L3",
+            "replay_ai_digest": "already verified replay",
+        }
+        with patch.object(ac_brief, "_resolve_route3_replay_sidecar_path") as resolve, \
+             patch.dict(os.environ, KOVAAKS_REPLAY_TIER_EXPLICIT="L3"):
+            lines = ac_brief._render_route3_telemetry_section("main.json", report)
+        resolve.assert_not_called()
+        self.assertIn("  already verified replay", lines)
 
 
 if __name__ == "__main__":

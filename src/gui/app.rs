@@ -2924,7 +2924,10 @@ impl eframe::App for KovaaksCoachApp {
         ctx.request_repaint_after(Duration::from_millis(1000));
 
         // 1. 最左侧：一级导航菜单（概览 / 评分 / 历史记录 / AI 教练 + 底部齿轮设置 & 语言切换）
-        self.render_primary_nav_rail(ctx, &status, mem_hz, raw_hz);
+        let pending_count = self
+            .coach_export_page
+            .count_pending_unexported(&self.sessions);
+        self.render_primary_nav_rail(ctx, &status, mem_hz, raw_hz, pending_count);
 
         // 2. 分派当前一级页面
         let mut requested_tab: Option<ActiveTabId> = None;
@@ -2933,9 +2936,6 @@ impl eframe::App for KovaaksCoachApp {
 
         match self.active_page {
             PrimaryNavPage::Overview => {
-                let pending_count = self
-                    .coach_export_page
-                    .count_pending_unexported(&self.sessions);
                 let active_rx = self.coach_export_page.active_prescription().cloned();
                 let actions = render_overview_page(
                     ctx,
@@ -3225,11 +3225,9 @@ impl KovaaksCoachApp {
         status: &CollectorStatus,
         mem_hz: u32,
         raw_hz: u32,
+        pending_count: usize,
     ) {
         let lang = self.lang;
-        let pending_count = self
-            .coach_export_page
-            .count_pending_unexported(&self.sessions);
 
         let nav_width = if self.nav_collapsed {
             crate::gui::nav_icons::NAV_WIDTH_COLLAPSED

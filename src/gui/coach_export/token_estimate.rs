@@ -152,7 +152,9 @@ pub(super) fn estimate_single_entry_tokens_fast(
     } else if entry.accuracy_pct > 5.0 && entry.kills_total > 0 {
         ((entry.kills_total as f64) / ((entry.accuracy_pct as f64) / 100.0))
             .round()
-            .clamp(entry.kills_total as f64, 400.0) as usize
+            .max(entry.kills_total as f64)
+            // The upper cap still applies when a long run has more than 400 kills.
+            .min(400.0) as usize
     } else {
         (entry.duration_sec.max(1.0) * 1.5).round() as usize
     };
