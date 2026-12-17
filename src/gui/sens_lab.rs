@@ -1865,60 +1865,115 @@ fn select_sens_runs<'a>(
     (all_valid_runs, scenario_names)
 }
 
-/// 时间范围在读取样本前切换，避免操作当帧的导出或进度沿用上个范围。
-fn render_round_scope(
-    ui: &mut egui::Ui,
-    lang: UiLang,
-    state: &mut SensLabState,
-) -> Option<RangeInclusive<u64>> {
+/// 读取当前本轮实验的时间窗口，供样本筛选与导出使用。
+fn current_round_window(state: &SensLabState) -> Option<RangeInclusive<u64>> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
+    state.round_started_ms.map(|start| start..=now_ms)
+}
+
+/// 在配置控制条内渲染样本范围开关，返回本帧是否切换了轮次状态。
+fn render_round_scope(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    round_started_ms: &mut Option<u64>,
+    feedback: &mut Option<(bool, String, Option<PathBuf>)>,
+) -> bool {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let mut changed = false;
     // 让提示只在按钮右侧折行，避免第二行回到最左边覆盖较高的按钮。
     ui.horizontal(|ui| {
-        let active = state.round_started_ms.is_some();
+        ui.label(
+            RichText::new(tr(lang, "样本范围:", "Sample Scope:"))
+                .size(11.5)
+                .color(palette::TEXT_SECONDARY),
+        );
+        let active = round_started_ms.is_some();
         let label = if active {
             tr(lang, "恢复全部历史", "Show All History")
         } else {
             tr(lang, "开始本轮实验", "Start New Round")
         };
-        if ui
-            .add_enabled(active || now_ms > 0, Button::new(label))
-            .clicked()
-        {
-            state.round_started_ms = (!active).then_some(now_ms);
-            state.feedback = None;
-        }
-        let status = if let Some(start) = state.round_started_ms {
-            let since = format_epoch_ms_short_local(start);
-            format!(
-                "{} {since}:{:02} · {}",
-                tr(lang, "只看本轮实验 · 开始于", "This round only · Started"),
-                start / 1000 % 60,
-                tr(
-                    lang,
-                    "等 1 秒再开第一局，重启恢复全部历史",
-                    "Wait 1 s before the first run. Restart shows all history.",
-                ),
+        let button_tooltip = if active {
+            tr(
+                lang,
+                "结束本轮实验筛选，重新纳入全部历史有效对局（不会删除本轮已采集的数据）。",
+                "End this round filter and include all valid historical runs again (no runs from this round are deleted).",
             )
         } else {
             tr(
                 lang,
-                "全部历史 · 开始实验后，等 1 秒再开第一局",
-                "All history · Start a round, then wait 1 s before playing.",
+                "开启新一轮灵敏度对比实验：点击后仅统计此刻之后新开的对局（需含有效开局时间），同步作用于静默诊断、拟合结论、5 档测试向导与客观 AI 导出。\n• 建议点击后等 1 秒再开第一局。\n• 不会删除任何历史对局，随时可点「恢复全部历史」或重启恢复。",
+                "Start a fresh sensitivity test round: only new runs started after clicking (with recorded start times) are counted across diagnosis, fit, 5-rung ladder, and objective AI export.\n• Wait 1 s before starting the first run.\n• History is never deleted; click 'Show All History' or restart anytime.",
             )
-            .to_owned()
         };
-        let hint = RichText::new(status).size(11.5).color(palette::TEXT_SECONDARY);
+        let btn = if active {
+            egui::Button::new(
+                RichText::new(label)
+                    .size(11.5)
+                    .bold()
+                    .color(palette::accent()),
+            )
+            .fill(palette::accent_soft(22))
+            .stroke(Stroke::new(1.0, palette::border_accent()))
+            .rounding(Rounding::same(8.0))
+            .min_size(Vec2::new(0.0, 26.0))
+        } else {
+            egui::Button::new(
+                RichText::new(label)
+                    .size(11.5)
+                    .color(palette::TEXT_PRIMARY),
+            )
+            .fill(palette::BG_CARD_ALT)
+            .stroke(Stroke::new(1.0, palette::BORDER))
+            .rounding(Rounding::same(8.0))
+            .min_size(Vec2::new(0.0, 26.0))
+        };
+        if ui
+            .add_enabled(active || now_ms > 0, btn)
+            .on_hover_text(button_tooltip)
+            .clicked()
+        {
+            *round_started_ms = (!active).then_some(now_ms);
+            *feedback = None;
+            changed = true;
+        }
+        let (status, status_color) = if let Some(start) = *round_started_ms {
+            let since = format_epoch_ms_short_local(start);
+            (
+                format!(
+                    "{} {since}:{:02} · {}",
+                    tr(lang, "只看本轮实验 · 开始于", "This round only · Started"),
+                    start / 1000 % 60,
+                    tr(
+                        lang,
+                        "等 1 秒再开第一局，重启恢复全部历史",
+                        "Wait 1 s before the first run. Restart shows all history.",
+                    ),
+                ),
+                palette::accent(),
+            )
+        } else {
+            (
+                tr(
+                    lang,
+                    "全部历史 · 点击后仅统计新开对局",
+                    "All history · Counts only new runs after starting",
+                )
+                .to_owned(),
+                palette::TEXT_SECONDARY,
+            )
+        };
+        let hint = RichText::new(status).size(11.5).color(status_color);
         ui.add(Label::new(hint).wrap())
-            .on_hover_text(tr(
-                lang,
-                "本轮仅统计有开局时间的对局，诊断、向导、拟合和 AI 导出共用此范围。恢复全部历史会结束本轮筛选，不删除对局。",
-                "Diagnosis, ladder, fit and AI export use recorded start times. Unknown times are excluded. Showing all history ends this round without deleting runs.",
-            ));
+            .on_hover_text(button_tooltip);
     });
-    state.round_started_ms.map(|start| start..=now_ms)
+    changed
 }
 
 /// 渲染「灵敏度教练」主页面（左侧导航栏独立一级入口）
@@ -2000,7 +2055,7 @@ pub(crate) fn render_sens_lab_page(
                             palette::TEXT_SECONDARY,
                         );
                     });
-                    let round = render_round_scope(ui, lang, state);
+                    let round = current_round_window(state);
                     let (all_valid_runs, scenario_names) = select_sens_runs(
                         sessions,
                         &state.run_cache,
@@ -2326,6 +2381,14 @@ pub(crate) fn render_sens_lab_page(
                                         }
                                     });
                             });
+
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(2.0);
+                            if render_round_scope(ui, lang, &mut state.round_started_ms, &mut state.feedback) {
+                                ctx.request_repaint();
+                            }
+                            ui.add_space(2.0);
 
                             let capture_note = if manual_capture {
                                 tr(
@@ -4857,6 +4920,85 @@ mod tests {
             );
             assert_eq!(state.round_started_ms, None);
             assert_eq!(state.scenario_filter, "Test");
+        }
+    }
+
+    #[test]
+    fn round_button_sits_in_control_bar_and_shows_hover_tooltip() {
+        for lang in [UiLang::Zh, UiLang::En] {
+            for (round_started_ms, btn_label, expected_tip) in [
+                (
+                    None,
+                    tr(lang, "开始本轮实验", "Start New Round"),
+                    tr(
+                        lang,
+                        "开启新一轮灵敏度对比实验",
+                        "Start a fresh sensitivity test round",
+                    ),
+                ),
+                (
+                    Some(1_705_869_523_512),
+                    tr(lang, "恢复全部历史", "Show All History"),
+                    tr(lang, "结束本轮实验筛选", "End this round filter"),
+                ),
+            ] {
+                let ctx = egui::Context::default();
+                crate::gui::theme::configure_visuals_and_fonts(&ctx);
+                ctx.style_mut(|s| s.interaction.tooltip_delay = 0.0);
+                let mut state = SensLabState {
+                    round_started_ms,
+                    ..Default::default()
+                };
+                let mut t = 0.0_f64;
+                let mut frame = |events| {
+                    t += 0.1;
+                    let input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))),
+                        time: Some(t),
+                        events,
+                        ..Default::default()
+                    };
+                    ctx.run(input, |ctx| {
+                        render_sens_lab_page(
+                            ctx, lang, Path::new("."), &[], None, 1600, "Quake",
+                            100.0, "", "", "", "", "", &mut state,
+                        );
+                    })
+                };
+                frame(vec![]);
+                let out = frame(vec![]);
+                let find_text = |label: &str| {
+                    out.shapes
+                        .iter()
+                        .find_map(|c| match &c.shape {
+                            Shape::Text(t) if t.galley.text() == label => {
+                                Some(t.galley.rect.translate(t.pos.to_vec2()))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("未找到 {label}"))
+                };
+                let export_rect = find_text(tr(
+                    lang,
+                    "导出客观 AI 裁判包 (.md)",
+                    "Export Objective AI Packet (.md)",
+                ));
+                let btn_rect = find_text(btn_label);
+                assert!(
+                    btn_rect.top() > export_rect.bottom(),
+                    "{lang:?} {btn_label} 应位于导出按钮下方：{btn_rect:?} vs {export_rect:?}"
+                );
+                frame(vec![Event::PointerMoved(btn_rect.center())]);
+                let hovered = frame(vec![]);
+                let tip_visible = hovered.shapes.iter().any(|c| match &c.shape {
+                    Shape::Text(t) => t.galley.text().contains(expected_tip),
+                    _ => false,
+                });
+                assert!(
+                    tip_visible,
+                    "{lang:?} 悬停 {btn_label} 未显示预期注释：{expected_tip}"
+                );
+            }
         }
     }
 
