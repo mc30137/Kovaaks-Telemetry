@@ -1,7 +1,6 @@
 //! 指标「大白话」词典与 `(?)` 悬浮注释组件（`src/gui/glossary.rs`）。
 //!
-//! 文案来源：《UI双模改造与理解降级任务书_v8_最终定稿版》阶段 4 定稿词条。
-//! **铁律：以下字符串为最终定稿，注入 UI 时必须字字对应，禁止机翻、改写或缩短。**
+//! 文案来源：基础定稿词条 + P0 审校版（去除了无法直接测量的握力/下压力/肌肉状态断定）。
 //! Simple / Professional 两种模式都必须保留全部 `(?)` 注释。
 
 use eframe::egui::{self, RichText};
@@ -37,11 +36,11 @@ pub(crate) mod texts {
     /// 首发落点在靶 (Initial Acquisition)
     pub const INITIAL_ACQUISITION: &str =
         "第一手甩枪直接锁定目标的概率。反映你能不能一步到位，而不是靠后续慢慢挪。";
-    /// 急停反弹张力 (Stopping Rebound Tension)
-    pub const STOP_REBOUND: &str = "刹车回弹。拉枪到位后手腕没刹住，导致准星往回抽搐的那一下。";
-    /// 点击瞬时牵拉 (Instantaneous Flick)
+    /// 过冲 / 速度与跟靶误差 (Overshoot / Tracking Error)
+    pub const STOP_REBOUND: &str = "点射参考第一下甩过头的比例与幅度；跟靶参考移动速度比和稳态误差。";
+    /// 开火前 12ms 偏移 (Pre-Click 12ms Drift)
     pub const INSTANT_FLICK: &str =
-        "开枪瞬间的那一小段极限拉枪。用来评估你是真的瞄准了才开枪，还是瞎甩过去靠运气『摸奖』。";
+        "开火前约 12 毫秒准星还在目标内、开火瞬间偏出目标的幅度与占比。仅反映轨迹偏移，无法直接断定是否攥紧鼠标；可轻按左键或换键盘键开火做对照。";
     /// 离散点击节拍 (Discrete Click Rhythm)
     pub const CLICK_RHYTHM: &str = "点射时的节奏稳定性。看你是稳定规律开火，还是慌乱中一顿狂点。";
     /// 菲茨指数 (Fitts' ID)
@@ -53,15 +52,15 @@ pub(crate) mod texts {
         "从目标出现到你鼠标开始产生位移的纯粹神经反射时间（不是到开火的时间）。";
 
     // ---- 4.3 连续跟枪与转火指标 ----
-    /// 加加速度/抽搐度 (Jerk)
-    pub const JERK: &str = "手抖程度。发力不均匀导致的准星卡顿，轨迹像锯齿一样。";
-    /// 黏滞顿挫度 (Viscous Jerkiness)
+    /// 加加速度/急动度 (Jerk)
+    pub const JERK: &str = "轨迹平滑程度。加减速越突然、修正越频繁，数值越差；高频率变向场景也会自然偏高。";
+    /// 轨迹急动与速度波动 (Jerk & Speed Variation)
     pub const VISCOUS_JERK: &str =
-        "跟枪卡顿感。跟枪时像鼠标垫上有灰导致摩擦力突变一样，一卡一卡的掉速感。";
-    /// 后半程紧绷累计 (Late-stage Tension Accumulation)
-    pub const LATE_TENSION: &str = "长距离跟枪末端，手腕扭曲到极限导致的肌肉僵硬和掉速现象。";
-    /// 震颤 / 8-25Hz 震颤 (Tremor)
-    pub const TREMOR: &str = "高频手抖。准星轨迹中 8 到 25 赫兹的无意义发抖，通常是因为手太冷、精神过度紧张或鼠标垫摩擦力不均匀导致的。";
+        "反映移动速度的起伏与轨迹平滑度。快速变向或连续修正也会推高该值，不代表一定用力往下压鼠标。";
+    /// 后半程表现变化 (Late-Run Change)
+    pub const LATE_TENSION: &str = "对比一局中前后有效时段的命中率与平滑度变化，可能受节奏、目标刷新或状态波动影响。";
+    /// 8-25Hz 高频准星波动 (Crosshair Fluctuation)
+    pub const TREMOR: &str = "准星轨迹中 8 到 25 赫兹的小幅快速波动占比。快速变向、频繁修正或握持用力都可能推高该值，单凭数值无法判定具体原因。";
     /// 变向追踪滞后 (Direction-Change Tracking Lag)
     pub const DIRECTION_LAG: &str =
         "神经枪延迟。目标突然反转方向时，你的准星重新跟上所需的反应时间。";

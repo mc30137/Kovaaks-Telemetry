@@ -505,8 +505,8 @@ pub(crate) fn compute_local_session_insights(
         let summary = if sc >= 84 {
             tr(
                 lang,
-                "轨迹加减速曲线平顺，8–25Hz 高频震颤极低，握鼠发力松弛协调。",
-                "Fluid acceleration profile with very low 8–25Hz tremor.",
+                "轨迹加减速曲线平顺，8–25Hz 高频准星波动很低，动作衔接干净。",
+                "Fluid acceleration profile with very low 8–25Hz crosshair fluctuation.",
             )
         } else if sc >= 68 {
             tr(
@@ -517,8 +517,8 @@ pub(crate) fn compute_local_session_insights(
         } else {
             tr(
                 lang,
-                "检测到明显高频抖动或速度突变，通常与手部捏鼠过紧或垂直下压力过大有关。",
-                "Elevated jerk/tremor detected, often tied to excess grip tension or downward mouse pressure.",
+                "检测到较多高频准星波动或速度突变，可能与连续快速变向、频繁修正或握持用力偏大有关。",
+                "Elevated high-frequency crosshair fluctuation or speed spikes detected; may reflect rapid changes, frequent corrections, or excess grip force.",
             )
         };
         add(
@@ -790,6 +790,14 @@ fn wilson_lower_bound_pct(k: u32, n: u32) -> f32 {
     (((center - margin) / denom) * 100.0).clamp(0.0, 100.0)
 }
 
+fn format_mmss_tenths(ms: f32) -> String {
+    let total_tenths = (ms.max(0.0) / 100.0).round() as u64;
+    let mins = total_tenths / 600;
+    let secs = (total_tenths % 600) / 10;
+    let tenths = total_tenths % 10;
+    format!("{mins:02}:{secs:02}.{tenths}")
+}
+
 /// 结论及动作只在界面内生成。样本数不足时保留基础诊断。
 fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIssue, &'static str)> {
     let mut result = Vec::new();
@@ -819,6 +827,166 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
         ));
     };
     let t = &report.tracking_analysis;
+    if t.applicable && t.steady_tracking_sec >= 6.0 && t.unprompted_reversal_count >= 3 {
+        let rate_per_min = t.unprompted_reversal_count as f32 * 60.0 / t.steady_tracking_sec;
+        if rate_per_min >= 5.0 {
+            let sev = if rate_per_min >= 10.0 { "high" } else { "medium" };
+            let off_sec = t.unprompted_reversal_off_target_ms / 1000.0;
+            let replay_hint = if t.unprompted_reversal_timestamps_ms.is_empty() {
+                String::new()
+            } else {
+                let stamps: Vec<String> = t
+                    .unprompted_reversal_timestamps_ms
+                    .iter()
+                    .take(3)
+                    .map(|&ms| format_mmss_tenths(ms))
+                    .collect();
+                match lang {
+                    UiLang::Zh => format!(" · 回放参考 {}", stamps.join(" / ")),
+                    UiLang::En => format!(" · Replay {}", stamps.join(" / ")),
+                }
+            };
+            add_sev(
+                tr(
+                    lang,
+                    "目标还没掉头，准星就往回拉了",
+                    "Crosshair reversed before target turned",
+                ),
+                sev,
+                match lang {
+                    UiLang::Zh => format!(
+                        "{} 次 ({:.1}/分 · 稳态 {:.0}s)",
+                        t.unprompted_reversal_count, rate_per_min, t.steady_tracking_sec
+                    ),
+                    UiLang::En => format!(
+                        "{}x ({:.1}/min · {:.0}s steady)",
+                        t.unprompted_reversal_count, rate_per_min, t.steady_tracking_sec
+                    ),
+                },
+                match lang {
+                    UiLang::Zh => format!(
+                        "在目标保持同向移动的 {:.0} 秒里，准星提前反向拉动 {} 次并拉大误差（伴随脱靶约 {:.1} 秒）；可能是在猜目标何时掉头，也可能是修正幅度偏大{replay_hint}",
+                        t.steady_tracking_sec, t.unprompted_reversal_count, off_sec
+                    ),
+                    UiLang::En => format!(
+                        "During {:.0}s of steady same-direction travel, crosshair reversed {} times and widened error (~{:.1}s off target); may reflect guessing turns or oversized corrections{replay_hint}",
+                        t.steady_tracking_sec, t.unprompted_reversal_count, off_sec
+                    ),
+                },
+                tr(
+                    lang,
+                    "目标还在往前走就继续顺着跟，看到它真的掉头再跟着转。",
+                    "Keep following the target's current direction until you clearly see it turn.",
+                ),
+                "",
+            );
+        }
+    }
+    if t.applicable && t.steady_tracking_sec >= 8.0 && t.steady_center_crossings >= 8 {
+        let crossing_per_min = t.steady_center_crossings as f32 * 60.0 / t.steady_tracking_sec;
+        if crossing_per_min >= 18.0 && t.time_on_target_pct < 82.0 {
+            add_sev(
+                tr(
+                    lang,
+                    "跟枪时在目标前后反复拉锯",
+                    "Back-and-forth speed sawtooth on target",
+                ),
+                "medium",
+                match lang {
+                    UiLang::Zh => format!(
+                        "{} 次 ({:.0}/分 · 稳态 {:.0}s)",
+                        t.steady_center_crossings, crossing_per_min, t.steady_tracking_sec
+                    ),
+                    UiLang::En => format!(
+                        "{}x ({:.0}/min · {:.0}s steady)",
+                        t.steady_center_crossings, crossing_per_min, t.steady_tracking_sec
+                    ),
+                },
+                match lang {
+                    UiLang::Zh => format!(
+                        "目标稳定移动 {:.0} 秒内，准星沿运动方向反复穿越靶心 {} 次，容易在落后与追过头之间来回摆动",
+                        t.steady_tracking_sec, t.steady_center_crossings
+                    ),
+                    UiLang::En => format!(
+                        "During {:.0}s of steady motion, crosshair crossed target center {} times along the travel axis",
+                        t.steady_tracking_sec, t.steady_center_crossings
+                    ),
+                },
+                tr(
+                    lang,
+                    "下局尽量让鼠标和目标保持相近的移动速度，减少猛追急停。",
+                    "Match your crosshair speed to the target to reduce lagging and surging.",
+                ),
+                "",
+            );
+        }
+    }
+    if t.applicable
+        && t.reacquisition_count >= 4
+        && t.recovery_overshoot_count >= 3
+        && (t.recovery_overshoot_count as f32 / t.reacquisition_count as f32) >= 0.35
+    {
+        let ratio_pct = 100.0 * t.recovery_overshoot_count as f32 / t.reacquisition_count as f32;
+        add_sev(
+            tr(
+                lang,
+                "追回目标后容易从另一侧滑出",
+                "Overshooting past target on recovery",
+            ),
+            "medium",
+            format!(
+                "{}/{} ({:.0}%)",
+                t.recovery_overshoot_count, t.reacquisition_count, ratio_pct
+            ),
+            match lang {
+                UiLang::Zh => format!(
+                    "{} 次脱靶追回中，有 {} 次（{:.0}%）在 350 ms 内从另一侧再次滑出",
+                    t.reacquisition_count, t.recovery_overshoot_count, ratio_pct
+                ),
+                UiLang::En => format!(
+                    "In {} reacquisitions, {} ({:.0}%) exited from the opposite side within 350 ms",
+                    t.reacquisition_count, t.recovery_overshoot_count, ratio_pct
+                ),
+            },
+            tr(
+                lang,
+                "追回目标快到位前早点收一点劲，再顺着目标速度接上。",
+                "Ease off slightly before re-entering the target, then match its speed.",
+            ),
+            "",
+        );
+    }
+    if t.applicable
+        && t.steady_tracking_sec >= 8.0
+        && t.cross_track_rmse_r >= 0.85
+        && t.time_on_target_pct < 75.0
+    {
+        add_sev(
+            tr(
+                lang,
+                "跟枪时无关方向偏移偏大",
+                "Elevated off-axis tracking drift",
+            ),
+            "medium",
+            format!("{:.2} R (稳态 {:.0}s)", t.cross_track_rmse_r, t.steady_tracking_sec),
+            match lang {
+                UiLang::Zh => format!(
+                    "稳态跟枪时垂直于目标运动方向的均方根偏移为 {:.2} R（例如左右跟枪时上下飘移偏多）",
+                    t.cross_track_rmse_r
+                ),
+                UiLang::En => format!(
+                    "Perpendicular drift RMSE during steady tracking is {:.2} R",
+                    t.cross_track_rmse_r
+                ),
+            },
+            tr(
+                lang,
+                "跟枪时留意稳住垂直于移动的方向（如左右跟枪时减少上下飘移）。",
+                "Keep the axis perpendicular to target motion steady (e.g. less vertical drift on horizontal strafes).",
+            ),
+            "",
+        );
+    }
     if t.applicable && t.reversal_count >= 5 && t.anticipation_reversal_pct >= 25.0 {
         let early_k = t.reversal_count.saturating_sub(t.reactive_count);
         let sev = if wilson_lower_bound_pct(early_k, t.reversal_count) >= 25.0 {
@@ -827,28 +995,39 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
             "medium"
         };
         add_sev(
-            tr(lang, "目标折返时容易抢拉", "Turning too early"),
-            sev,
-            format!("{:.0}% (n={})", t.anticipation_reversal_pct, t.reversal_count),
-            format!(
-                "{} {:.0}%",
-                tr(
-                    lang,
-                    "提前或在目标变向后 75 ms 内就跟着变向的占比",
-                    "Turns before or within 75 ms of the target"
-                ),
-                t.anticipation_reversal_pct
-            ),
             tr(
                 lang,
-                "下局先看清目标掉头，再移动鼠标。",
-                "Wait until you see the target change direction.",
+                "目标掉头前后容易提前转向",
+                "Turning early around target reversals",
+            ),
+            sev,
+            format!(
+                "{:.0}% ({} n={})",
+                t.anticipation_reversal_pct,
+                tr(lang, "已配对", "matched"),
+                t.reversal_count
+            ),
+            match lang {
+                UiLang::Zh => format!(
+                    "目标变向前 60 ms 至后 75 ms 内就跟着转向的已配对占比 {:.0}%（可能是在猜方向，也可能是短折返节奏重合）",
+                    t.anticipation_reversal_pct
+                ),
+                UiLang::En => format!(
+                    "Matched turns from 60 ms before to 75 ms after target reversal: {:.0}% (may reflect guessing or tight strafe overlap)",
+                    t.anticipation_reversal_pct
+                ),
+            },
+            tr(
+                lang,
+                "目标还在往前走时继续顺着跟，看到它真的掉头再跟着调整方向。",
+                "Keep following the target's current direction until you clearly see it reverse.",
             ),
             "",
         );
     }
     let b = &report.flick_kinetics.miss_timing_breakdown;
     if !is_beam_tick_session(report) && b.total_misses_analyzed >= 5 {
+        let total_shots = report.shot_events.len();
         if b.early_click_pct >= 38.0 && b.late_click_pct >= 38.0 {
             add_sev(
                 tr(
@@ -858,18 +1037,39 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
                 ),
                 "high",
                 format!(
-                    "{:.0}% / {:.0}%",
-                    b.early_click_pct, b.late_click_pct
+                    "{:.0}% / {:.0}% ({} n={})",
+                    b.early_click_pct,
+                    b.late_click_pct,
+                    tr(lang, "空枪", "misses"),
+                    b.total_misses_analyzed
                 ),
                 match lang {
-                    UiLang::Zh => format!(
-                        "早按抢射 {:.0}% 与划过晚按 {:.0}% 均较高，出手节奏不够稳定",
-                        b.early_click_pct, b.late_click_pct
-                    ),
-                    UiLang::En => format!(
-                        "Both early clicks ({:.0}%) and late clicks ({:.0}%) are elevated",
-                        b.early_click_pct, b.late_click_pct
-                    ),
+                    UiLang::Zh => {
+                        if total_shots > 0 {
+                            format!(
+                                "被分析空枪 {} 次（本局 {} 枪）中，早按 {:.0}% 与晚按 {:.0}% 均较高，出手节奏不够稳定",
+                                b.total_misses_analyzed, total_shots, b.early_click_pct, b.late_click_pct
+                            )
+                        } else {
+                            format!(
+                                "被分析空枪 {} 次中，早按 {:.0}% 与晚按 {:.0}% 均较高，出手节奏不够稳定",
+                                b.total_misses_analyzed, b.early_click_pct, b.late_click_pct
+                            )
+                        }
+                    }
+                    UiLang::En => {
+                        if total_shots > 0 {
+                            format!(
+                                "Across {} analyzed misses ({} shots total), both early ({:.0}%) and late ({:.0}%) clicks are elevated",
+                                b.total_misses_analyzed, total_shots, b.early_click_pct, b.late_click_pct
+                            )
+                        } else {
+                            format!(
+                                "Across {} analyzed misses, both early ({:.0}%) and late ({:.0}%) clicks are elevated",
+                                b.total_misses_analyzed, b.early_click_pct, b.late_click_pct
+                            )
+                        }
+                    }
                 },
                 tr(
                     lang,
@@ -880,45 +1080,91 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
             );
         } else if b.early_click_pct >= 42.0 && b.early_click_pct >= b.late_click_pct + 12.0 {
             add_sev(
-                tr(lang, "左键按早了", "Clicking too early"),
+                tr(lang, "还没瞄到就开枪", "Clicking before entering target"),
                 "high",
-                format!("{:.0}%", b.early_click_pct),
                 format!(
-                    "{:.0}% {} {:.0} ms",
+                    "{:.0}% ({} n={})",
                     b.early_click_pct,
-                    tr(
-                        lang,
-                        "开火后才进靶，平均早按",
-                        "crossed onto target after firing, early by",
-                    ),
-                    b.avg_early_lead_ms
+                    tr(lang, "空枪", "misses"),
+                    b.total_misses_analyzed
                 ),
+                match lang {
+                    UiLang::Zh => {
+                        if total_shots > 0 {
+                            format!(
+                                "被分析空枪 {} 次（本局 {} 枪）中，{:.0}% 开火后才进靶，平均早按 {:.0} ms",
+                                b.total_misses_analyzed, total_shots, b.early_click_pct, b.avg_early_lead_ms
+                            )
+                        } else {
+                            format!(
+                                "被分析空枪 {} 次中，{:.0}% 开火后才进靶，平均早按 {:.0} ms",
+                                b.total_misses_analyzed, b.early_click_pct, b.avg_early_lead_ms
+                            )
+                        }
+                    }
+                    UiLang::En => {
+                        if total_shots > 0 {
+                            format!(
+                                "Across {} analyzed misses ({} shots total), {:.0}% crossed onto target after firing (avg {:.0} ms early)",
+                                b.total_misses_analyzed, total_shots, b.early_click_pct, b.avg_early_lead_ms
+                            )
+                        } else {
+                            format!(
+                                "Across {} analyzed misses, {:.0}% crossed onto target after firing (avg {:.0} ms early)",
+                                b.total_misses_analyzed, b.early_click_pct, b.avg_early_lead_ms
+                            )
+                        }
+                    }
+                },
                 tr(
                     lang,
-                    "下局等准星进靶再按左键。",
-                    "Wait for the crosshair to enter the target before clicking.",
+                    "下局等准星确实进入目标后再按左键。",
+                    "Wait until the crosshair is clearly inside the target before clicking.",
                 ),
                 "EARLY_CLICK",
             );
         } else if b.late_click_pct >= 42.0 && b.late_click_pct >= b.early_click_pct + 12.0 {
             add_sev(
-                tr(lang, "划过靶面才开火", "Clicking after passing the target"),
+                tr(lang, "划过目标才开枪", "Clicking after passing target"),
                 "high",
-                format!("{:.0}%", b.late_click_pct),
                 format!(
-                    "{:.0}% {} {:.0} ms",
+                    "{:.0}% ({} n={})",
                     b.late_click_pct,
-                    tr(
-                        lang,
-                        "开火前已经滑出，平均晚按",
-                        "passed through before firing, late by",
-                    ),
-                    b.avg_late_lag_ms
+                    tr(lang, "空枪", "misses"),
+                    b.total_misses_analyzed
                 ),
+                match lang {
+                    UiLang::Zh => {
+                        if total_shots > 0 {
+                            format!(
+                                "被分析空枪 {} 次（本局 {} 枪）中，{:.0}% 开火前已经滑出，平均晚按 {:.0} ms",
+                                b.total_misses_analyzed, total_shots, b.late_click_pct, b.avg_late_lag_ms
+                            )
+                        } else {
+                            format!(
+                                "被分析空枪 {} 次中，{:.0}% 开火前已经滑出，平均晚按 {:.0} ms",
+                                b.total_misses_analyzed, b.late_click_pct, b.avg_late_lag_ms
+                            )
+                        }
+                    }
+                    UiLang::En => {
+                        if total_shots > 0 {
+                            format!(
+                                "Across {} analyzed misses ({} shots total), {:.0}% passed through before firing (avg {:.0} ms late)",
+                                b.total_misses_analyzed, total_shots, b.late_click_pct, b.avg_late_lag_ms
+                            )
+                        } else {
+                            format!(
+                                "Across {} analyzed misses, {:.0}% passed through before firing (avg {:.0} ms late)",
+                                b.total_misses_analyzed, b.late_click_pct, b.avg_late_lag_ms
+                            )
+                        }
+                    }
+                },
                 tr(
                     lang,
-                    "下局在准星第一次进靶时扣下左键。",
-                    "Click on the first entry onto target.",
+                    "下局试着在准星仍留在目标内时开枪，别等划出再按。",
+                    "Try clicking while the crosshair is still inside the target rather than after sliding off.",
                 ),
                 "LATE_CLICK",
             );
@@ -928,24 +1174,25 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
         add_sev(
             tr(
                 lang,
-                "脱靶后追回较慢",
-                "Slow recovery after losing the target",
+                "跟丢后重新追上较慢",
+                "Slow reacquisition after losing target",
             ),
             "high",
-            format!("{:.0} ms", t.avg_reacquisition_ms),
-            format!(
-                "{} {:.0} ms",
-                tr(
-                    lang,
-                    "滑出后重新站稳靶面平均用时",
-                    "Average time to settle back on target"
+            format!("{:.0} ms (n={})", t.avg_reacquisition_ms, t.reacquisition_count),
+            match lang {
+                UiLang::Zh => format!(
+                    "脱靶后重新站稳目标平均用时 {:.0} ms（不同目标速度与大小差异较大，建议优先对比自己同项目历史）",
+                    t.avg_reacquisition_ms
                 ),
-                t.avg_reacquisition_ms
-            ),
+                UiLang::En => format!(
+                    "Average time to settle back on target: {:.0} ms (varies widely by target speed and size; compare against your own history)",
+                    t.avg_reacquisition_ms
+                ),
+            },
             tr(
                 lang,
-                "脱靶后先盯靶心，用一次小幅移动追回。",
-                "Watch the center and make one small correction.",
+                "跟丢后按实际距离追回目标，尽量避免连续修正过头。",
+                "Recover proportionally to the gap and avoid repeated over-corrections.",
             ),
             "",
         );
@@ -973,18 +1220,18 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
                 ),
                 "high",
                 format!("+{delta:.0} ms"),
-                format!(
-                    "{} {delta:.0} ms",
-                    tr(
-                        lang,
-                        "外围目标比中央目标多用",
-                        "Extra time to start toward peripheral targets"
-                    )
-                ),
+                match lang {
+                    UiLang::Zh => format!(
+                        "外围目标比中央目标起动平均慢 +{delta:.0} ms（也可能受目标距离与刷新条件影响）"
+                    ),
+                    UiLang::En => format!(
+                        "Peripheral targets started +{delta:.0} ms slower on average than center (may also reflect distance and spawn conditions)"
+                    ),
+                },
                 tr(
                     lang,
-                    "下局先把视线移到新目标，再带动鼠标。",
-                    "Look at the new target before starting the mouse movement.",
+                    "可以试着先把视线移到新目标，再带动鼠标起步。",
+                    "Try shifting your focus to the new target before launching the mouse.",
                 ),
                 "",
             );
@@ -1194,33 +1441,33 @@ fn build_hand_tension_insight(
     let mut signals = vec![
         TensionSignalItem {
             key: "tremor",
-            name: tr(lang, "8-25Hz 震颤", "8-25Hz Tremor"),
+            name: tr(lang, "8-25Hz 高频准星波动", "8-25Hz Crosshair Fluctuation"),
             score: s_tremor,
             value_text: format!("{:.3}", tremor),
             status: status_of(s_tremor),
             detail: tr(
                 lang,
-                "衡量高频肌肉震颤占移动能量比（>0.18 预警）。",
-                "High-frequency physiological tremor power ratio (>0.18 alert).",
+                "准星运动中较快的小幅波动占比。快速变向、频繁修正或握持用力都可能推高该值，仅供参考。",
+                "Share of fast, small fluctuations in crosshair velocity. Rapid direction changes, frequent corrections, or grip force may all raise it.",
             )
             .to_string(),
         },
         TensionSignalItem {
             key: "twitch",
-            name: tr(lang, "点击瞬时牵拉", "Click Pull"),
+            name: tr(lang, "开火前 12ms 偏移", "Pre-Click 12ms Drift"),
             score: s_twitch,
             value_text: format!("{:.3}R ({}/{})", drift, pull_misses, shots.len()),
             status: status_of(s_twitch),
             detail: tr(
                 lang,
-                "开火前 12ms 漂移程度与牵拉空枪占全部实测点击的比例。",
-                "Pre-click 12ms drift and pull misses as a share of measured clicks.",
+                "统计开火前约 12ms 仍在目标内、开火瞬间偏出目标的空枪占比与平均偏移；仅反映轨迹偏移，无法直接断定攥鼠。",
+                "Tracks misses that were on target ~12 ms before firing and drifted off at click; reflects trajectory shift only, not proven grip squeezing.",
             )
             .to_string(),
         },
         TensionSignalItem {
             key: "brake",
-            name: tr(lang, "急停反弹张力", "Stiff Braking"),
+            name: tr(lang, "过冲 / 跟靶误差", "Overshoot / Tracking Error"),
             score: s_brake,
             value_text: if mode == KpiMetricMode::BeamTracking {
                 let t = &report.tracking_analysis;
@@ -1234,34 +1481,34 @@ fn build_hand_tension_insight(
             status: status_of(s_brake),
             detail: tr(
                 lang,
-                "点射参考过冲比例与幅度，跟靶参考同向速度增益和稳态误差。",
-                "Based on click overshoot or tracking gain and steady-state error.",
+                "点射参考过冲比例与幅度，跟靶参考同向速度比和稳态误差。",
+                "Based on click overshoot or tracking velocity gain and steady-state error.",
             )
             .to_string(),
         },
         TensionSignalItem {
             key: "stiction",
-            name: tr(lang, "粘滞顿挫度", "Friction Jerk"),
+            name: tr(lang, "轨迹急动与速度波动", "Jerk & Speed Variation"),
             score: s_stiction,
             value_text: format!("CV {:.2}", sm.velocity_cv_steady),
             status: status_of(s_stiction),
             detail: tr(
                 lang,
-                "垂直下按垫面增大静摩擦引起的微调顿挫与加速尖峰。",
-                "Downward pad pressure causing micro-stiction and jerk.",
+                "衡量轨迹平滑度（LDLJ）与移动速度波动（快速变向场景也会自然拉高该值，不代表一定用力下压）。",
+                "Measures trajectory smoothness (LDLJ) and speed variation (fast direction-change scenarios naturally raise it; does not prove downward pressure).",
             )
             .to_string(),
         },
         TensionSignalItem {
             key: "creep",
-            name: tr(lang, "后半程紧绷累积", "Late Creep"),
+            name: tr(lang, "后半程表现变化", "Late-Run Change"),
             score: s_creep,
             value_text: format!("{:+.1}% ACC", late_creep_val),
             status: status_of(s_creep),
             detail: tr(
                 lang,
-                "对比有效时段中前后两组命中率和平滑度的变化。",
-                "Change in accuracy and smoothness across measured intervals.",
+                "对比有效时段中前后两组命中率和平滑度的变化（可能受节奏、目标刷新或状态波动影响）。",
+                "Change in accuracy and smoothness between early and late intervals (may reflect pacing, target spawns, or state shifts).",
             )
             .to_string(),
         },
@@ -1279,8 +1526,8 @@ fn build_hand_tension_insight(
         relaxation_tips.push(
             tr(
                 lang,
-                "【食指独立轻点】刻意让拇指和无名指保持“刚好不滑脱”的轻触，防止按下左键瞬间整手一起攥紧。",
-                "[Isolated Click] Keep thumb and ring finger barely resting so pressing LMB does not squeeze the shell.",
+                "【开火稳定性自查】开火前 12ms 偏移偏高：试着轻一点按左键、减少其他手指顺带发力，或临时改用键盘键开火打 1 局对照，看偏移是否明显下降。",
+                "[Fire Stability Check] Pre-click 12 ms drift is elevated: try pressing LMB lighter with less extra finger force, or test 1 run with a keyboard fire key to compare.",
             )
             .to_string(),
         );
@@ -1289,8 +1536,8 @@ fn build_hand_tension_insight(
         relaxation_tips.push(
             tr(
                 lang,
-                "【减少垂直下压力】想象鼠标浮在垫面上滑行，避免为了稳住准星把鼠标往垫子里按导致微调粘滞。",
-                "[Zero Downward Force] Let the mouse glide across the pad instead of pressing down to brake.",
+                "【发力与收劲自查（张力管理）】快速移动和追变向时可以短暂发力，但快到位前试着早点收一点劲，追上目标后别一直绷着，给最后微调留出余力。",
+                "[Effort & Release Check] Brief force is fine for fast flicks or sudden turns, but ease off slightly before landing and stop staying tense once settled so micro-adjustments stay fluid.",
             )
             .to_string(),
         );
@@ -1299,8 +1546,8 @@ fn build_hand_tension_insight(
         relaxation_tips.push(
             tr(
                 lang,
-                "【局间 15 秒松腕】每打完 2–3 轮松开鼠标甩腕呼气，防止隐性紧绷悄悄累积。",
-                "[15s Reset] Release the mouse and shake out your wrist every 2–3 runs to prevent creeping tension.",
+                "【节奏与恢复】不必强求整只手完全松垮，重点是“该发力时发力，用完及时泄力”；每打 2–3 局可松手活动几秒。",
+                "[Pacing & Reset] No need to stay completely limp—use brief effort when moving fast, then release it; shake out your hand for a few seconds every 2–3 runs.",
             )
             .to_string(),
         );
@@ -1327,46 +1574,46 @@ fn status_of(score: u8) -> &'static str {
     }
 }
 
-/// 根据 0–100 手部紧张度指数返回 `(等级键, 状态标签, 总结评语)`
+/// 根据 0–100 动作波动指数返回 `(等级键, 状态标签, 总结评语)`
 fn tension_level_meta(index: u8, lang: UiLang) -> (&'static str, &'static str, &'static str) {
     if index < 32 {
         (
             "relaxed",
-            tr(lang, "松弛流畅", "Relaxed & Fluid"),
+            tr(lang, "平稳流畅", "Steady & Fluid"),
             tr(
                 lang,
-                "握鼠力度控制非常理想，高频微颤与点击瞬间牵拉都保持在低位。",
-                "Healthy grip relaxation with minimal tremor and click pull.",
+                "本局轨迹波动、开火前偏移与后程变化都保持在较低水平，动作衔接顺畅。",
+                "Trajectory fluctuation, pre-click drift, and late-run variance all stayed low.",
             ),
         )
     } else if index < 54 {
         (
             "mild",
-            tr(lang, "轻度紧绷", "Mild Tension"),
+            tr(lang, "轻微波动", "Mild Fluctuation"),
             tr(
                 lang,
-                "整体发力尚可，但在连续定位或局末阶段出现轻度握力上升，建议每轮间歇松手。",
-                "Manageable tension overall with slight late-run stiffening; shake out fingers between runs.",
+                "整体比较稳定，部分阶段出现小幅速度或偏移波动，可结合回放留意收劲时机。",
+                "Generally steady with minor speed or drift variation; notice when you ease off after fast moves.",
             ),
         )
     } else if index < 74 {
         (
             "high",
-            tr(lang, "明显绷紧", "Elevated Tension"),
+            tr(lang, "波动偏高", "Elevated Fluctuation"),
             tr(
                 lang,
-                "手腕或手指抓握张力明显偏高，容易同时推高震颤与过冲反弹，建议刻意降低 30% 握力。",
-                "Noticeably elevated grip tension amplifying tremor and braking rebounds; lighten grip by ~30%.",
+                "高频波动、过冲或开火前偏移偏高；可能与高难度快速变向有关，也可自查是否在快到位后仍持续绷紧。",
+                "Higher fluctuation, overshoot, or pre-click drift; may reflect fast targets, or staying tense after landing.",
             ),
         )
     } else {
         (
             "severe",
-            tr(lang, "过度绷紧预警", "Over-Gripping Alert"),
+            tr(lang, "波动显著（建议自查）", "High Fluctuation (Self-Check)"),
             tr(
                 lang,
-                "检测到强捏鼠与僵硬代偿信号（高震颤 / 强点击牵拉 / 后程下滑），急需把注意力放回放松手腕与桌面轻滑。",
-                "Strong over-gripping signatures detected; prioritize loose wrist glide and gentle index clicks.",
+                "多项轨迹波动指标偏高（仅反映动作数据，不直接测握力）；建议对照回放检查发力收劲与开火稳定性。",
+                "Multiple trajectory fluctuation indicators are elevated (data only, not direct grip force); review replay for pacing and click stability.",
             ),
         )
     }
@@ -1483,47 +1730,47 @@ pub(crate) fn aggregate_period_insights(
     let signal_specs: [(&str, &str, &str); 5] = [
         (
             "tremor",
-            tr(lang, "8-25Hz 震颤", "8-25Hz Tremor"),
+            tr(lang, "8-25Hz 高频准星波动", "8-25Hz Crosshair Fluctuation"),
             tr(
                 lang,
-                "周期平均高频肌肉震颤强度（越低越稳）。",
-                "Period average high-frequency tremor intensity (lower is steadier).",
+                "周期平均高频准星波动占比（快速变向、频繁修正或握持用力都可能推高该值）。",
+                "Period average high-frequency crosshair fluctuation (rapid changes, corrections, or grip force may raise it).",
             ),
         ),
         (
             "twitch",
-            tr(lang, "点击瞬时牵拉", "Click Pull"),
+            tr(lang, "开火前 12ms 偏移", "Pre-Click 12ms Drift"),
             tr(
                 lang,
-                "周期平均开火瞬间肌肉牵拉偏移强度。",
-                "Period average pre-click tension pull intensity.",
+                "周期平均开火前约 12ms 的准星偏移强度（仅反映轨迹偏移）。",
+                "Period average pre-click 12 ms trajectory drift intensity.",
             ),
         ),
         (
             "brake",
-            tr(lang, "急停反弹张力", "Stiff Braking"),
+            tr(lang, "过冲 / 跟靶误差", "Overshoot / Tracking Error"),
             tr(
                 lang,
-                "周期平均定位末端刹车僵硬与过冲反弹倾向。",
-                "Period average stiff braking & rebound tendency.",
+                "周期平均过冲比例与跟靶速度比、稳态误差。",
+                "Period average overshoot and tracking gain / steady-state error.",
             ),
         ),
         (
             "stiction",
-            tr(lang, "粘滞顿挫度", "Friction Jerk"),
+            tr(lang, "轨迹急动与速度波动", "Jerk & Speed Variation"),
             tr(
                 lang,
-                "周期平均下按垫面静摩擦引起的微调顿挫。",
-                "Period average downward-pressure micro-stiction.",
+                "周期平均轨迹平滑度（LDLJ）与移动速度波动（仅供参考）。",
+                "Period average trajectory smoothness (LDLJ) and speed variation (reference only).",
             ),
         ),
         (
             "creep",
-            tr(lang, "后半程紧绷累积", "Late Creep"),
+            tr(lang, "后半程表现变化", "Late-Run Change"),
             tr(
                 lang,
-                "周期平均单局后半程疲劳与紧绷上升幅度。",
-                "Period average late-run fatigue & tension creep.",
+                "周期平均前后有效时段的命中率与平滑度变化。",
+                "Period average change in accuracy and smoothness between early and late intervals.",
             ),
         ),
     ];
@@ -1572,8 +1819,8 @@ pub(crate) fn aggregate_period_insights(
         relaxation_tips.push(
             tr(
                 lang,
-                "【周期重点 · 食指独立轻点】统计期内点击瞬时牵拉偏高，开火瞬间注意保持拇指与无名指轻触壳体。",
-                "[Period Focus · Isolated Click] Elevated average click pull; keep thumb and ring finger relaxed during shots.",
+                "【周期重点 · 开火稳定性自查】统计期内开火前 12ms 偏移偏高，可尝试轻按左键或用键盘开火对照 1 局。",
+                "[Period Focus · Fire Stability] Elevated average pre-click 12 ms drift; try lighter LMB presses or test a keyboard fire key for 1 run.",
             )
             .to_string(),
         );
@@ -1582,8 +1829,8 @@ pub(crate) fn aggregate_period_insights(
         relaxation_tips.push(
             tr(
                 lang,
-                "【周期重点 · 减轻垂直下压】统计期内震颤或粘滞偏高，练习时刻意让鼠标轻滑过垫面而非下压刹车。",
-                "[Period Focus · Light Glide] Elevated tremor/stiction across runs; avoid pressing down into the pad to brake.",
+                "【周期重点 · 发力与收劲】统计期内轨迹波动偏高；快到位前早点收劲，追上目标后别一直绷着，给微调留余力。",
+                "[Period Focus · Effort & Release] Elevated trajectory fluctuation across runs; ease off before landing and avoid staying tense once settled.",
             )
             .to_string(),
         );
@@ -1592,8 +1839,8 @@ pub(crate) fn aggregate_period_insights(
         relaxation_tips.push(
             tr(
                 lang,
-                "【保持周期节奏】当前统计周期整体握持放松度稳定，继续维持局间 15 秒松腕恢复习惯。",
-                "[Steady Rhythm] Grip tension stayed controlled across this period; maintain 15s wrist resets between runs.",
+                "【保持周期节奏】当前统计周期整体轨迹平稳度稳定，继续保持“该发力时发力、用完及时泄力”的节奏。",
+                "[Steady Rhythm] Trajectory stability stayed solid across this period; keep cycling brief effort with timely release.",
             )
             .to_string(),
         );
@@ -1785,17 +2032,17 @@ fn build_sensitivity_hint(
             "keep",
             tr(
                 lang,
-                "先排查握持与手部紧张",
-                "Check Grip & Tension First",
+                "先排查动作波动与发力",
+                "Check Motion Stability First",
             )
             .to_string(),
             match lang {
                 UiLang::Zh => format!(
-                    "本局高频震颤或手部紧张偏高，暂不建议仅凭单局就调低灵敏度；先放松握鼠与下压力，当前舒适参考区间为 {:.1}–{:.1} cm/360°（±8%）。",
+                    "本局高频波动或波动指数偏高，暂不建议仅凭单局就调低灵敏度；先结合回放自查发力收劲与点击稳定性，当前舒适参考区间为 {:.1}–{:.1} cm/360°（±8%）。",
                     min_cm, max_cm
                 ),
                 UiLang::En => format!(
-                    "Elevated tremor/tension in this run; relax grip pressure before changing sens. Reference ±8% band: {:.1}–{:.1} cm/360°.",
+                    "Elevated motion fluctuation in this run; check replay for pacing and click stability before changing sens. Reference ±8% band: {:.1}–{:.1} cm/360°.",
                     min_cm, max_cm
                 ),
             },
@@ -2213,8 +2460,8 @@ mod tests {
             avg_late_lag_ms: 16.0,
         };
         let ins_tied = compute_local_session_insights(&tied_miss, None, "relaxed_claw", UiLang::Zh);
-        let early_hit = ins_tied.issues.iter().any(|i| i.title.contains("按早"));
-        let late_hit = ins_tied.issues.iter().any(|i| i.title.contains("划过"));
+        let early_hit = ins_tied.issues.iter().any(|i| i.title.contains("还没瞄到"));
+        let late_hit = ins_tied.issues.iter().any(|i| i.title.contains("划过目标"));
         assert!(!(early_hit && late_hit));
         assert!(ins_tied.issues.iter().any(|i| i.title.contains("分散")));
 
@@ -2249,10 +2496,98 @@ mod tests {
             true,
         );
         let ins_small = compute_local_session_insights(&small_track, None, "relaxed_claw", UiLang::Zh);
-        assert!(!ins_small.issues.iter().any(|i| i.title.contains("抢拉")));
+        assert!(!ins_small.issues.iter().any(|i| i.title.contains("提前转向")));
         assert!(!ins_small.issues.iter().any(|i| i.title.contains("视野边缘")));
         let sh = ins_small.sensitivity_hint.expect("应保留舒适区参考");
         assert_eq!(sh.suggested_delta_pct, 0);
+    }
+
+    #[test]
+    fn p0_advice_copy_removes_unmeasured_pressure_and_early_entry_claims() {
+        let mut rep = sample_click_report();
+        rep.smoothness_and_mechanics.high_freq_tremor_8_25hz_power_ratio = 0.28;
+        rep.smoothness_and_mechanics.click_disturbance.avg_pre_click_12ms_drift_norm = 0.22;
+        rep.flick_kinetics.miss_timing_breakdown = MissTimingBreakdown {
+            total_misses_analyzed: 12,
+            early_click_pct: 10.0,
+            late_click_pct: 70.0,
+            trajectory_miss_pct: 20.0,
+            avg_early_lead_ms: 8.0,
+            avg_late_lag_ms: 21.0,
+        };
+        let ins = compute_local_session_insights(&rep, None, "relaxed_claw", UiLang::Zh);
+        let mut all_text = String::new();
+        all_text.push_str(&ins.tension.verdict);
+        for s in &ins.tension.signals {
+            all_text.push_str(s.name);
+            all_text.push_str(&s.detail);
+        }
+        for t in &ins.tension.relaxation_tips {
+            all_text.push_str(t);
+        }
+        for d in &ins.dimensions {
+            all_text.push_str(&d.summary);
+        }
+        assert!(!all_text.contains("垂直下压"));
+        assert!(!all_text.contains("静摩擦"));
+        assert!(!all_text.contains("肌肉震颤"));
+        assert!(!ins.next_session_goal.contains("第一次进靶"));
+        let late_issue = ins
+            .issues
+            .iter()
+            .find(|i| i.title.contains("划过目标"))
+            .expect("应生成晚按提示");
+        assert!(late_issue.metric.contains("n=12"));
+
+        let mut rev = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            tracking_analysis: TrackingAnalysis {
+                applicable: true,
+                reversal_count: 10,
+                reactive_count: 4,
+                anticipation_reversal_pct: 60.0,
+                time_on_target_pct: 65.0,
+                velocity_gain_mean: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        rev.session_meta.duration_sec = 45.0;
+        let rev_ins = compute_local_session_insights(&rev, None, "relaxed_claw", UiLang::Zh);
+        assert!(!rev_ins.next_session_goal.contains("先看清目标掉头，再移动鼠标"));
+        assert!(rev_ins.next_session_goal.contains("继续顺着跟"));
+    }
+
+    #[test]
+    fn p1_unprompted_reversal_issue_triggers_with_timestamps_and_gates_small_samples() {
+        let mut rep = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            tracking_analysis: TrackingAnalysis {
+                applicable: true,
+                steady_tracking_sec: 20.0,
+                unprompted_reversal_count: 5,
+                unprompted_reversal_off_target_ms: 1400.0,
+                unprompted_reversal_timestamps_ms: vec![12_400.0, 26_800.0],
+                time_on_target_pct: 62.0,
+                velocity_gain_mean: 0.95,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        rep.session_meta.duration_sec = 45.0;
+        let ins = compute_local_session_insights(&rep, None, "relaxed_claw", UiLang::Zh);
+        let issue = ins
+            .issues
+            .iter()
+            .find(|i| i.title.contains("目标还没掉头"))
+            .expect("达标时应产出 P1-1 诊断");
+        assert!(issue.detail.contains("00:12.4"));
+        assert!(issue.detail.contains("00:26.8"));
+
+        // 低稳态时长或低次数不应误报
+        rep.tracking_analysis.steady_tracking_sec = 4.0;
+        let low = compute_local_session_insights(&rep, None, "relaxed_claw", UiLang::Zh);
+        assert!(!low.issues.iter().any(|i| i.title.contains("目标还没掉头")));
     }
 
     /// QA-BUG-032：六维全低分时首项因 `!highlights.is_empty()` 恒假绕过 <70 门禁，

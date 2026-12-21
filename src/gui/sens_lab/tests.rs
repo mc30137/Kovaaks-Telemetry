@@ -1064,3 +1064,130 @@ fn sens_lab_calculator_roundtrips_without_drift_and_keeps_cm_on_dpi_and_fov_chan
     let pubg_103: f64 = st.in_game_sens_text.parse().unwrap();
     assert!(pubg_103 < pubg_90, "增大 FOV 应降低 PUBG 灵敏度滑块以维持同 cm/360°");
 }
+
+#[test]
+fn top_config_bar_has_no_overlap_or_clipping_across_widths() {
+    let live = SensitivityMeta {
+        dpi: 800,
+        horizontal_sens: 35.0,
+        sens_scale: "Pubg".into(),
+        cm_per_360: 42.5,
+        ..Default::default()
+    };
+    let widths = [480.0, 560.0, 640.0, 760.0, 840.0, 900.0, 1020.0, 1123.0, 1200.0, 1378.0];
+    for lang in [UiLang::Zh, UiLang::En] {
+        for scale in [1.0_f32, 1.35_f32] {
+            for &width in &widths {
+                let ctx = egui::Context::default();
+                crate::gui::theme::configure_visuals_and_fonts(&ctx);
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 900.0))),
+                        ..Default::default()
+                    },
+                    |_| {},
+                );
+                let applied = crate::gui::settings::apply_ui_font_scale_for_test(&ctx, scale);
+                let points = vec2(width, 900.0) / applied;
+                let mut state = SensLabState {
+                    scale: SensScale::Pubg,
+                    dpi_text: "800".into(),
+                    fov_text: "103".into(),
+                    in_game_sens_text: "35".into(),
+                    base_cm_text: "42.5".into(),
+                    base_cm: 42.5,
+                    ..Default::default()
+                };
+                let mut run = || {
+                    ctx.run(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points)),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            render_sens_lab_page(
+                                ctx,
+                                lang,
+                                Path::new("."),
+                                &[],
+                                Some(&live),
+                                800,
+                                "Pubg",
+                                42.5,
+                                "",
+                                "",
+                                "",
+                                "",
+                                "",
+                                &mut state,
+                            );
+                        },
+                    )
+                };
+                let _ = run();
+                let out = run();
+
+                // 只检查顶部配置区域内的文字（以「游戏侧重 / Profile」到「样本范围 / Sample Scope」附近为止）
+                let anchor_top = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text().contains(tr(lang, "游戏侧重", "Profile:")) => {
+                        Some(t.pos.y - 8.0)
+                    }
+                    _ => None,
+                }).unwrap_or(0.0);
+                let anchor_bottom = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text().contains(tr(lang, "样本范围", "Sample Scope:")) => {
+                        Some(t.pos.y + 40.0)
+                    }
+                    _ => None,
+                }).unwrap_or(anchor_top + 220.0);
+
+                let rects: Vec<(String, Rect, Rect)> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) => {
+                            let r = t.galley.rect.translate(t.pos.to_vec2());
+                            if r.top() >= anchor_top && r.bottom() <= anchor_bottom && !t.galley.text().trim().is_empty() {
+                                Some((t.galley.text().to_string(), r, s.clip_rect))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect();
+
+                for label in [
+                    tr(lang, "游戏侧重:", "Profile:"),
+                    tr(lang, "换算比例:", "Scale:"),
+                    tr(lang, "游戏内灵敏度:", "In-Game Sens:"),
+                    "DPI:",
+                    tr(lang, "基准 cm/360°:", "Base cm/360°:"),
+                    tr(lang, "分析场景:", "Scenario:"),
+                ] {
+                    let hit = rects.iter().find(|(txt, _, _)| txt == label);
+                    let (_, r, clip) = hit.unwrap_or_else(|| {
+                        panic!("missing label {label} at lang={lang:?} width={width} scale={scale}")
+                    });
+                    assert!(
+                        r.right() <= points.x + 2.0 && clip.expand(1.5).contains_rect(*r),
+                        "clipped/overflowed label {label:?} at lang={lang:?} width={width} scale={scale}: rect={r:?}, clip={clip:?}, viewport={points:?}"
+                    );
+                }
+
+                for i in 0..rects.len() {
+                    for j in (i + 1)..rects.len() {
+                        let (ta, ra, _) = &rects[i];
+                        let (tb, rb, _) = &rects[j];
+                        let inter = ra.intersect(*rb);
+                        if inter.width() > 1.5 && inter.height() > 1.5 {
+                            panic!(
+                                "text overlap at lang={lang:?} width={width} scale={scale}: {ta:?} {ra:?} vs {tb:?} {rb:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

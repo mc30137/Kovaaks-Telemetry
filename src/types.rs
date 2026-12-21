@@ -427,10 +427,10 @@ pub struct TrackingAnalysis {
     /// 全部观测时长中，准星位于半径 (0.65, 1] 的百分比。
     #[serde(default)]
     pub edge_tracking_pct: f32,
-    /// 可测脱靶事件中，同向速度增益大于 1.05 的百分比。
+    /// 可测脱靶事件中，准星沿目标运动方向位于靶心前方的百分比（位置投影 > 0）。
     #[serde(default)]
     pub leading_exit_pct: f32,
-    /// 可测脱靶事件中，同向速度增益不超过 1.05 的百分比。
+    /// 可测脱靶事件中，准星沿目标运动方向位于靶心后方或重合的百分比（位置投影 <= 0）。
     #[serde(default)]
     pub lagging_exit_pct: f32,
     /// 滑出至第一次稳定回靶的平均毫秒数（连续三帧确认）。
@@ -466,6 +466,27 @@ pub struct TrackingAnalysis {
     /// 按目标瞬时运动方向划分的八方向跟枪动力学统计（旧 JSON 缺失时反序列化为 `None`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directional_8way: Option<TrackingDirectional8Way>,
+    /// 目标保持同向稳定移动的有效观测时长（秒）；作为额外反向与中心穿越的统计分母。
+    #[serde(default)]
+    pub steady_tracking_sec: f32,
+    /// 目标未变向的稳定移动期间，准星主动反向且使误差变大、随后又拉回原方向的次数。
+    #[serde(default)]
+    pub unprompted_reversal_count: u32,
+    /// 稳定期额外反向伴随的累计脱靶/重新追赶时长（毫秒）。
+    #[serde(default)]
+    pub unprompted_reversal_off_target_ms: f32,
+    /// 代表性额外反向事件发生时刻（相对本局首帧毫秒，最多保留 5 个用于回放核对）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprompted_reversal_timestamps_ms: Vec<f32>,
+    /// 目标稳定移动期间，准星沿目标运动方向反复穿越靶心的次数（含 ±0.25R 滞回防抖）。
+    #[serde(default)]
+    pub steady_center_crossings: u32,
+    /// 目标稳定移动期间，垂直于目标运动方向的均方根偏移（单位：归一化靶半径 R）。
+    #[serde(default)]
+    pub cross_track_rmse_r: f32,
+    /// 脱靶追回并确认回靶后，350ms 内从另一侧再次滑出目标的二次过冲次数。
+    #[serde(default)]
+    pub recovery_overshoot_count: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -394,31 +394,17 @@ fn render_round_scope(
         .unwrap_or_default()
         .as_millis() as u64;
     let mut changed = false;
-    // 让提示只在按钮右侧折行，避免第二行回到最左边覆盖较高的按钮。
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(tr(lang, "样本范围:", "Sample Scope:"))
-                .size(11.5)
-                .color(palette::TEXT_SECONDARY),
-        );
+    let wide = ui.available_width() >= 540.0;
+    let render_toggle = |ui: &mut egui::Ui,
+                         round_started_ms: &mut Option<u64>,
+                         feedback: &mut Option<(bool, String, Option<PathBuf>)>,
+                         button_tooltip: &str|
+     -> bool {
         let active = round_started_ms.is_some();
         let label = if active {
             tr(lang, "恢复全部历史", "Show All History")
         } else {
             tr(lang, "开始本轮实验", "Start New Round")
-        };
-        let button_tooltip = if active {
-            tr(
-                lang,
-                "结束本轮实验筛选，重新纳入全部历史有效对局（不会删除本轮已采集的数据）。",
-                "End this round filter and include all valid historical runs again (no runs from this round are deleted).",
-            )
-        } else {
-            tr(
-                lang,
-                "开启新一轮灵敏度对比实验：点击后仅统计此刻之后新开的对局（需含有效开局时间），同步作用于静默诊断、拟合结论、5 档测试向导与客观 AI 导出。\n• 建议点击后等 1 秒再开第一局。\n• 不会删除任何历史对局，随时可点「恢复全部历史」或重启恢复。",
-                "Start a fresh sensitivity test round: only new runs started after clicking (with recorded start times) are counted across diagnosis, fit, 5-rung ladder, and objective AI export.\n• Wait 1 s before starting the first run.\n• History is never deleted; click 'Show All History' or restart anytime.",
-            )
         };
         let btn = if active {
             egui::Button::new(
@@ -449,38 +435,79 @@ fn render_round_scope(
         {
             *round_started_ms = (!active).then_some(now_ms);
             *feedback = None;
-            changed = true;
-        }
-        let (status, status_color) = if let Some(start) = *round_started_ms {
-            let since = format_epoch_ms_short_local(start);
-            (
-                format!(
-                    "{} {since}:{:02} · {}",
-                    tr(lang, "只看本轮实验 · 开始于", "This round only · Started"),
-                    start / 1000 % 60,
-                    tr(
-                        lang,
-                        "等 1 秒再开第一局，重启恢复全部历史",
-                        "Wait 1 s before the first run. Restart shows all history.",
-                    ),
-                ),
-                palette::accent(),
-            )
+            true
         } else {
-            (
+            false
+        }
+    };
+    let active = round_started_ms.is_some();
+    let button_tooltip = if active {
+        tr(
+            lang,
+            "结束本轮实验筛选，重新纳入全部历史有效对局（不会删除本轮已采集的数据）。",
+            "End this round filter and include all valid historical runs again (no runs from this round are deleted).",
+        )
+    } else {
+        tr(
+            lang,
+            "开启新一轮灵敏度对比实验：点击后仅统计此刻之后新开的对局（需含有效开局时间），同步作用于静默诊断、拟合结论、5 档测试向导与客观 AI 导出。\n• 建议点击后等 1 秒再开第一局。\n• 不会删除任何历史对局，随时可点「恢复全部历史」或重启恢复。",
+            "Start a fresh sensitivity test round: only new runs started after clicking (with recorded start times) are counted across diagnosis, fit, 5-rung ladder, and objective AI export.\n• Wait 1 s before starting the first run.\n• History is never deleted; click 'Show All History' or restart anytime.",
+        )
+    };
+    let (status, status_color) = if let Some(start) = *round_started_ms {
+        let since = format_epoch_ms_short_local(start);
+        (
+            format!(
+                "{} {since}:{:02} · {}",
+                tr(lang, "只看本轮实验 · 开始于", "This round only · Started"),
+                start / 1000 % 60,
                 tr(
                     lang,
-                    "全部历史 · 点击后仅统计新开对局",
-                    "All history · Counts only new runs after starting",
-                )
-                .to_owned(),
-                palette::TEXT_SECONDARY,
+                    "等 1 秒再开第一局，重启恢复全部历史",
+                    "Wait 1 s before the first run. Restart shows all history.",
+                ),
+            ),
+            palette::accent(),
+        )
+    } else {
+        (
+            tr(
+                lang,
+                "全部历史 · 点击后仅统计新开对局",
+                "All history · Counts only new runs after starting",
             )
-        };
-        let hint = RichText::new(status).size(11.5).color(status_color);
+            .to_owned(),
+            palette::TEXT_SECONDARY,
+        )
+    };
+    let render_hint = |ui: &mut egui::Ui| {
+        let hint = RichText::new(status.clone()).size(11.5).color(status_color);
         ui.add(Label::new(hint).wrap())
             .on_hover_text(button_tooltip);
-    });
+    };
+    if wide {
+        // 宽屏下让提示只在按钮右侧折行，避免第二行回到最左边覆盖较高的按钮。
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "样本范围:", "Sample Scope:"))
+                    .size(11.5)
+                    .color(palette::TEXT_SECONDARY),
+            );
+            changed |= render_toggle(ui, round_started_ms, feedback, button_tooltip);
+            render_hint(ui);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "样本范围:", "Sample Scope:"))
+                    .size(11.5)
+                    .color(palette::TEXT_SECONDARY),
+            );
+            changed |= render_toggle(ui, round_started_ms, feedback, button_tooltip);
+        });
+        ui.add_space(2.0);
+        render_hint(ui);
+    }
     changed
 }
 
@@ -733,78 +760,160 @@ pub(crate) fn render_sens_lab_page(
                     ui.add_space(10.0);
 
                     // ── 配置控制条（目标游戏侧重 / 游戏比例含卡拉彼丘 / DPI / 基准 cm / 场景筛选）──
+                    let all_valid_len = all_valid_runs.len();
+                    let cfg_profile = &mut state.profile;
+                    let cfg_scale = &mut state.scale;
+                    let cfg_scenario = &mut state.scenario_filter;
+                    let cfg_sens_text = &mut state.in_game_sens_text;
+                    let cfg_fov_text = &mut state.fov_text;
+                    let cfg_dpi_text = &mut state.dpi_text;
+                    let cfg_base_cm_text = &mut state.base_cm_text;
+                    let cfg_round_started_ms = &mut state.round_started_ms;
+                    let cfg_feedback = &mut state.feedback;
+                    let cfg_conversion_warning = &mut state.conversion_warning;
+                    let need_fov = cfg_scale.requires_fov();
                     egui::Frame::none()
                         .fill(palette::BG_CARD)
                         .stroke(Stroke::new(1.0, palette::BORDER))
                         .rounding(Rounding::same(12.0))
                         .inner_margin(Margin::symmetric(14.0, 10.0))
                         .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
-
+                            // 显式响应式行排布：避免 egui horizontal_wrapped 在折行边界造成 ComboBox/TextEdit 重叠或裁切
+                            let avail_w = ui.available_width();
+                            let combo_max_w = (avail_w - 110.0).clamp(110.0, 210.0);
+                            let sc_label = if cfg_scenario.is_empty() {
+                                format!(
+                                    "{} ({})",
+                                    tr(lang, "全部有效场景", "All Scenarios"),
+                                    all_valid_len
+                                )
+                            } else {
+                                cfg_scenario.clone()
+                            };
+                            let draw_profile = |ui: &mut egui::Ui, profile: &mut TargetGameProfile, w: f32| {
                                 ui.label(
                                     RichText::new(tr(lang, "游戏侧重:", "Profile:"))
                                         .size(11.5)
                                         .color(palette::TEXT_SECONDARY),
                                 );
                                 egui::ComboBox::from_id_source("sens_lab_profile_combo")
-                                    .selected_text(state.profile.label(lang))
-                                    .width(210.0)
+                                    .selected_text(profile.label(lang))
+                                    .width(w)
                                     .show_ui(ui, |ui| {
                                         for p in TargetGameProfile::ALL {
-                                            ui.selectable_value(
-                                                &mut state.profile,
-                                                p,
-                                                p.label(lang),
-                                            );
+                                            ui.selectable_value(profile, p, p.label(lang));
                                         }
                                     });
-
+                            };
+                            let draw_scale = |ui: &mut egui::Ui,
+                                              scale: &mut SensScale,
+                                              pending: &mut Option<PendingCalcEdit>,
+                                              w: f32| {
                                 ui.label(
                                     RichText::new(tr(lang, "换算比例:", "Scale:"))
                                         .size(11.5)
                                         .color(palette::TEXT_SECONDARY),
                                 );
-                                let prev_scale = state.scale;
+                                let prev_scale = *scale;
                                 egui::ComboBox::from_id_source("sens_lab_scale_combo")
-                                    .selected_text(state.scale.display_name())
-                                    .width(205.0)
+                                    .selected_text(scale.display_name())
+                                    .width(w)
                                     .height(320.0)
                                     .show_ui(ui, |ui| {
                                         for sc in SensScale::ALL_SELECTABLE {
+                                            ui.selectable_value(scale, sc, sc.display_name());
+                                        }
+                                    });
+                                if *scale != prev_scale {
+                                    *pending = Some(PendingCalcEdit::Scale(prev_scale, *scale));
+                                }
+                            };
+                            let draw_scenario = |ui: &mut egui::Ui, scenario_filter: &mut String, w: f32| {
+                                ui.label(
+                                    RichText::new(tr(lang, "分析场景:", "Scenario:"))
+                                        .size(11.5)
+                                        .color(palette::TEXT_SECONDARY),
+                                );
+                                egui::ComboBox::from_id_source("sens_lab_scenario_combo")
+                                    .selected_text(sc_label.clone())
+                                    .width(w)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            scenario_filter,
+                                            String::new(),
+                                            tr(lang, "全部有效场景", "All Scenarios"),
+                                        );
+                                        for (sc, cnt) in &scenario_names {
                                             ui.selectable_value(
-                                                &mut state.scale,
-                                                sc,
-                                                sc.display_name(),
+                                                scenario_filter,
+                                                sc.clone(),
+                                                format!("{} ({})", sc, cnt),
                                             );
                                         }
                                     });
-                                if state.scale != prev_scale {
-                                    pending_edit = Some(PendingCalcEdit::Scale(prev_scale, state.scale));
-                                }
+                            };
 
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            if avail_w >= 920.0 {
+                                let w = ((avail_w - 280.0) / 3.0).clamp(150.0, 210.0);
+                                ui.horizontal(|ui| {
+                                    draw_profile(ui, cfg_profile, w);
+                                    ui.add_space(6.0);
+                                    draw_scale(ui, cfg_scale, &mut pending_edit, w);
+                                    ui.add_space(6.0);
+                                    draw_scenario(ui, cfg_scenario, w);
+                                });
+                            } else if avail_w >= 580.0 {
+                                let w2 = ((avail_w - 190.0) / 2.0).clamp(140.0, 210.0);
+                                ui.horizontal(|ui| {
+                                    draw_profile(ui, cfg_profile, w2);
+                                    ui.add_space(6.0);
+                                    draw_scale(ui, cfg_scale, &mut pending_edit, w2);
+                                });
+                                ui.horizontal(|ui| {
+                                    draw_scenario(ui, cfg_scenario, w2.min(combo_max_w));
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    draw_profile(ui, cfg_profile, combo_max_w);
+                                });
+                                ui.horizontal(|ui| {
+                                    draw_scale(ui, cfg_scale, &mut pending_edit, combo_max_w);
+                                });
+                                ui.horizontal(|ui| {
+                                    draw_scenario(ui, cfg_scenario, combo_max_w);
+                                });
+                            }
+
+                            let live_cm = current_sens
+                                .filter(|c| c.cm_per_360 > 1.0)
+                                .map(|c| c.cm_per_360);
+                            let draw_sens = |ui: &mut egui::Ui,
+                                             sens_text: &mut String,
+                                             fov_text: &mut String,
+                                             pending: &mut Option<PendingCalcEdit>| {
                                 ui.label(
                                     RichText::new(tr(lang, "游戏内灵敏度:", "In-Game Sens:"))
                                         .size(11.5)
                                         .color(palette::TEXT_SECONDARY),
                                 );
                                 let sens_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut state.in_game_sens_text)
+                                    egui::TextEdit::singleline(sens_text)
                                         .hint_text("0.35")
                                         .desired_width(72.0),
                                 );
                                 if sens_resp.changed() {
-                                    pending_edit = Some(PendingCalcEdit::InGameSens);
+                                    *pending = Some(PendingCalcEdit::InGameSens);
                                 }
-
-                                if state.scale.requires_fov() {
+                                if need_fov {
+                                    ui.add_space(6.0);
                                     ui.label(
                                         RichText::new("FOV:")
                                             .size(11.5)
                                             .color(palette::TEXT_SECONDARY),
                                     );
                                     let fov_resp = ui.add(
-                                        egui::TextEdit::singleline(&mut state.fov_text)
+                                        egui::TextEdit::singleline(fov_text)
                                             .hint_text("103")
                                             .desired_width(46.0),
                                     );
@@ -814,86 +923,111 @@ pub(crate) fn render_sens_lab_page(
                                             .color(palette::TEXT_MUTED),
                                     );
                                     if fov_resp.changed() {
-                                        pending_edit = Some(PendingCalcEdit::Fov);
+                                        *pending = Some(PendingCalcEdit::Fov);
                                     }
                                 }
-
+                            };
+                            let draw_dpi = |ui: &mut egui::Ui,
+                                            dpi_text: &mut String,
+                                            pending: &mut Option<PendingCalcEdit>| {
                                 ui.label(
                                     RichText::new("DPI:")
                                         .size(11.5)
                                         .color(palette::TEXT_SECONDARY),
                                 );
                                 let dpi_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut state.dpi_text)
+                                    egui::TextEdit::singleline(dpi_text)
                                         .desired_width(54.0),
                                 );
                                 if dpi_resp.changed() {
-                                    pending_edit = Some(PendingCalcEdit::Dpi);
+                                    *pending = Some(PendingCalcEdit::Dpi);
                                 }
-
+                            };
+                            let draw_base_cm = |ui: &mut egui::Ui,
+                                                base_cm_text: &mut String,
+                                                pending: &mut Option<PendingCalcEdit>,
+                                                inline_use_live: bool| {
                                 ui.label(
                                     RichText::new(tr(lang, "基准 cm/360°:", "Base cm/360°:"))
                                         .size(11.5)
                                         .color(palette::TEXT_SECONDARY),
                                 );
                                 let cm_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut state.base_cm_text)
+                                    egui::TextEdit::singleline(base_cm_text)
                                         .desired_width(58.0),
                                 );
                                 if cm_resp.changed() {
-                                    pending_edit = Some(PendingCalcEdit::BaseCm);
+                                    *pending = Some(PendingCalcEdit::BaseCm);
                                 }
-                                if let Some(cur) = current_sens {
-                                    if cur.cm_per_360 > 1.0
-                                        && ui
+                                if inline_use_live {
+                                    if let Some(cm) = live_cm {
+                                        if ui
                                             .small_button(format!(
                                                 "{} ({:.1}cm)",
                                                 tr(lang, "填入当前", "Use Live"),
-                                                cur.cm_per_360
+                                                cm
                                             ))
                                             .clicked()
                                         {
-                                            pending_edit = Some(PendingCalcEdit::UseLive);
+                                            *pending = Some(PendingCalcEdit::UseLive);
                                         }
+                                    }
                                 }
+                            };
 
-                                ui.label(
-                                    RichText::new(tr(lang, "分析场景:", "Scenario:"))
-                                        .size(11.5)
-                                        .color(palette::TEXT_SECONDARY),
-                                );
-                                let sc_label = if state.scenario_filter.is_empty() {
-                                    format!(
-                                        "{} ({})",
-                                        tr(lang, "全部有效场景", "All Scenarios"),
-                                        all_valid_runs.len()
-                                    )
-                                } else {
-                                    state.scenario_filter.clone()
-                                };
-                                egui::ComboBox::from_id_source("sens_lab_scenario_combo")
-                                    .selected_text(sc_label)
-                                    .width(200.0)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut state.scenario_filter,
-                                            String::new(),
-                                            tr(lang, "全部有效场景", "All Scenarios"),
-                                        );
-                                        for (sc, cnt) in &scenario_names {
-                                            ui.selectable_value(
-                                                &mut state.scenario_filter,
-                                                sc.clone(),
-                                                format!("{} ({})", sc, cnt),
-                                            );
-                                        }
-                                    });
-                            });
+                            let one_row_need = 480.0
+                                + if need_fov { 120.0 } else { 0.0 }
+                                + if live_cm.is_some() { 150.0 } else { 0.0 };
+                            if avail_w >= one_row_need {
+                                ui.horizontal(|ui| {
+                                    draw_sens(ui, cfg_sens_text, cfg_fov_text, &mut pending_edit);
+                                    ui.add_space(6.0);
+                                    draw_dpi(ui, cfg_dpi_text, &mut pending_edit);
+                                    ui.add_space(6.0);
+                                    draw_base_cm(ui, cfg_base_cm_text, &mut pending_edit, true);
+                                });
+                            } else if avail_w >= 460.0 {
+                                ui.horizontal(|ui| {
+                                    draw_sens(ui, cfg_sens_text, cfg_fov_text, &mut pending_edit);
+                                    ui.add_space(6.0);
+                                    draw_dpi(ui, cfg_dpi_text, &mut pending_edit);
+                                });
+                                ui.horizontal(|ui| {
+                                    draw_base_cm(ui, cfg_base_cm_text, &mut pending_edit, true);
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    draw_sens(ui, cfg_sens_text, cfg_fov_text, &mut pending_edit);
+                                });
+                                ui.horizontal(|ui| {
+                                    draw_dpi(ui, cfg_dpi_text, &mut pending_edit);
+                                });
+                                let inline_btn = avail_w >= 340.0;
+                                ui.horizontal(|ui| {
+                                    draw_base_cm(ui, cfg_base_cm_text, &mut pending_edit, inline_btn);
+                                });
+                                if !inline_btn {
+                                    if let Some(cm) = live_cm {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .small_button(format!(
+                                                    "{} ({:.1}cm)",
+                                                    tr(lang, "填入当前", "Use Live"),
+                                                    cm
+                                                ))
+                                                .clicked()
+                                            {
+                                                pending_edit = Some(PendingCalcEdit::UseLive);
+                                            }
+                                        });
+                                    }
+                                }
+                            }
 
                             ui.add_space(4.0);
                             ui.separator();
                             ui.add_space(2.0);
-                            if render_round_scope(ui, lang, &mut state.round_started_ms, &mut state.feedback) {
+                            if render_round_scope(ui, lang, cfg_round_started_ms, cfg_feedback) {
                                 ctx.request_repaint();
                             }
                             ui.add_space(2.0);
@@ -919,7 +1053,7 @@ pub(crate) fn render_sens_lab_page(
                             };
                             ui.label(RichText::new(capture_note).size(11.0).color(palette::TEXT_MUTED));
 
-                            if let Some(ref warn) = state.conversion_warning {
+                            if let Some(ref warn) = *cfg_conversion_warning {
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(warn)

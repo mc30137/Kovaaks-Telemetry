@@ -56,8 +56,10 @@ pub(crate) struct RatingUiState {
     pub custom_end: String,
     /// 按训练项目筛选（`None` = 全部项目）
     pub selected_scenario: Option<String>,
-    /// 手部紧张度全程 10 段走势展开状态（默认收起保持首屏简洁）
+    /// 动作波动全程 10 段走势展开状态（默认收起保持首屏简洁）
     pub show_tension_segments: bool,
+    /// 瞄准常识白话速览卡片展开状态（默认收起保持首屏简洁）
+    pub show_aim_guide: bool,
     /// 多局周期聚合用的单局评分缓存（避免重复读取 JSON 文件）
     insights_cache: HashMap<RatingCacheKey, Option<LocalSessionInsights>>,
 }
@@ -197,7 +199,11 @@ pub(crate) fn render_rating_page(
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(tr(lang, "能力评分 & 手部紧张度", "Ability Rating & Hand Tension"))
+                            RichText::new(tr(
+                                lang,
+                                "能力评分 & 动作平稳度",
+                                "Ability Rating & Motion Stability",
+                            ))
                                 .size(20.0)
                                 .bold()
                                 .color(palette::TEXT_PRIMARY),
@@ -206,8 +212,8 @@ pub(crate) fn render_rating_page(
                             ui,
                             tr(
                                 lang,
-                                "应用内六维生物力学评估与手部张力监测：仅用于直观复盘，绝不写入导出给 AI 的 JSON 或客观裁判包。只有完整 3D 遥测局参与评估，缺帧、RawInput 回填、合成局及官方历史（.perf / Stats.csv）均自动跳过。",
-                                "In-app 6-axis biomechanical rating & hand-tension monitor: used strictly for local review and never exported to AI Coach JSON. Only complete 3D telemetry runs qualify; incomplete, RawInput-backfilled, synthetic and official (.perf / Stats.csv) runs are skipped.",
+                                "应用内六维评估与动作平稳度自查参考：仅用于直观复盘，绝不写入导出给 AI 的 JSON 或客观裁判包。只有完整 3D 遥测局参与评估，缺帧、RawInput 回填、合成局及官方历史（.perf / Stats.csv）均自动跳过。",
+                                "In-app 6-axis rating & motion stability self-check: used strictly for local review and never exported to AI Coach JSON. Only complete 3D telemetry runs qualify; incomplete, RawInput-backfilled, synthetic and official (.perf / Stats.csv) runs are skipped.",
                             ),
                         );
                         ui.add_space(4.0);
@@ -913,6 +919,9 @@ pub(crate) fn render_rating_page(
                     ui.add_space(12.0);
 
                     render_sensitivity_comfort_card(ui, ins, lang, &mut actions);
+                    ui.add_space(12.0);
+
+                    draw_aim_basics_card(ui, lang, &mut rating_state.show_aim_guide);
                 });
         });
 
@@ -1072,40 +1081,50 @@ fn draw_hand_tension_card(
     let level_col = tension_accent(tension.level);
     crate::gui::widgets::show_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(tr(
-                    lang,
-                    "手部紧张度与过度绷紧监测 (Hand Tension 0–100)",
-                    "Hand Tension & Over-Gripping Monitor (0–100)",
-                ))
-                .size(type_scale::SECTION_TITLE)
-                .bold()
-                .color(palette::TEXT_PRIMARY),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr(
+                        lang,
+                        "动作平稳度与用力自查",
+                        "Motion Stability & Self-Check",
+                    ))
+                    .size(type_scale::SECTION_TITLE)
+                    .bold()
+                    .color(palette::TEXT_PRIMARY),
+                )
+                .wrap(),
             );
             render_mini_pill(ui, tr(lang, "仅应用内分析", "In-App Only"), palette::TEXT_SECONDARY);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let toggle_lbl = if *show_segments {
-                    tr(lang, "收起 10 段走势 ▲", "Hide 10-Seg ▲")
-                } else {
-                    tr(lang, "展开 10 段走势 ▼", "Show 10-Seg ▼")
-                };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(toggle_lbl)
-                                .size(type_scale::CAPTION)
-                                .color(palette::TEXT_PRIMARY),
-                        )
-                        .fill(palette::BG_CARD_ALT)
-                        .stroke(Stroke::new(1.0, palette::BORDER))
-                        .rounding(Rounding::same(7.0)),
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(if *show_segments {
+                            tr(lang, "收起 10 段走势 ▲", "Hide 10-Seg ▲")
+                        } else {
+                            tr(lang, "展开 10 段走势 ▼", "Show 10-Seg ▼")
+                        })
+                        .size(type_scale::CAPTION)
+                        .color(palette::TEXT_PRIMARY),
                     )
-                    .clicked()
-                {
-                    *show_segments = !*show_segments;
-                }
-            });
+                    .fill(palette::BG_CARD_ALT)
+                    .stroke(Stroke::new(1.0, palette::BORDER))
+                    .rounding(Rounding::same(7.0)),
+                )
+                .clicked()
+            {
+                *show_segments = !*show_segments;
+            }
         });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "免责声明：该分数仅根据准星轨迹波动、开火前偏移与后程变化综合估算（越低越平稳），软件无法直接测量握力、下压力或肌肉紧张度，仅供横向参考与动作自查。",
+                "Disclaimer: This score estimates motion fluctuation from trajectory, pre-click drift, and late-run change (lower = steadier). Telemetry cannot directly measure grip force, downward pressure, or muscle tension — use for reference and self-check only.",
+            ))
+            .size(11.0)
+            .color(palette::TEXT_MUTED),
+        );
         ui.add_space(8.0);
 
         let draw_left = |ui: &mut egui::Ui| {
@@ -1233,8 +1252,8 @@ fn draw_hand_tension_card(
             ui.label(
                 RichText::new(tr(
                     lang,
-                    "全程 10 段紧张走势 (S1 → S10)",
-                    "10-Segment Intra-Run Tension Trend (S1 → S10)",
+                    "全程 10 段波动走势 (S1 → S10)",
+                    "10-Segment Intra-Run Fluctuation Trend (S1 → S10)",
                 ))
                 .size(11.5)
                 .color(palette::TEXT_SECONDARY),
@@ -1273,6 +1292,136 @@ fn draw_hand_tension_card(
                     palette::TEXT_MUTED,
                 );
             }
+        }
+    });
+}
+
+fn draw_aim_basics_card(ui: &mut egui::Ui, lang: UiLang, expanded: &mut bool) {
+    crate::gui::widgets::show_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr(
+                        lang,
+                        "瞄准常识白话速览（社区参考）",
+                        "Plain-Language Aiming Basics",
+                    ))
+                    .size(type_scale::SECTION_TITLE)
+                    .bold()
+                    .color(palette::TEXT_PRIMARY),
+                )
+                .wrap(),
+            );
+            render_mini_pill(
+                ui,
+                tr(lang, "仅供训练参考", "Reference Only"),
+                palette::TEXT_SECONDARY,
+            );
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(if *expanded {
+                            tr(lang, "收起 ▲", "Collapse ▲")
+                        } else {
+                            tr(lang, "展开白话速览 ▼", "Expand Basics ▼")
+                        })
+                        .size(type_scale::CAPTION)
+                        .color(palette::TEXT_PRIMARY),
+                    )
+                    .fill(palette::BG_CARD_ALT)
+                    .stroke(Stroke::new(1.0, palette::BORDER))
+                    .rounding(Rounding::same(7.0)),
+                )
+                .clicked()
+            {
+                *expanded = !*expanded;
+            }
+        });
+        if !*expanded {
+            return;
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "整理自 Voltaic / Viscose / Matty 等主流社区较高共识经验，不作为软件扣分标准。",
+                "Distilled from broadly aligned guidance across Voltaic, Viscose, and Matty; not used to penalize scores.",
+            ))
+            .size(11.0)
+            .color(palette::TEXT_MUTED),
+        );
+        ui.add_space(8.0);
+        let items: [(&str, &str); 6] = [
+            (
+                tr(lang, "1. 发力与放松", "1. Effort & Release"),
+                tr(
+                    lang,
+                    "快速移动或追突然掉头时可以短暂发力；快到位前早点收一点劲，追上目标后别一直绷着，给最后微调留出余力。",
+                    "Brief force is fine for fast flicks or sudden turns; ease off slightly before landing and stop staying tense once settled.",
+                ),
+            ),
+            (
+                tr(lang, "2. 速度匹配", "2. Speed Matching"),
+                tr(
+                    lang,
+                    "跟枪时尽量让准星和目标移动得一样快，减少“落后→猛追→冲过头”的拉锯。",
+                    "Match your crosshair speed to the target to reduce the lag-snap-overshoot cycle.",
+                ),
+            ),
+            (
+                tr(lang, "3. 反应跟枪", "3. Reactive Tracking"),
+                tr(
+                    lang,
+                    "目标还在往右走就继续往右跟，别总猜它快掉头了提前反拉；等看到它真的变向再跟着转。",
+                    "Keep following the target's current direction until you clearly see it turn, instead of guessing early reversals.",
+                ),
+            ),
+            (
+                tr(lang, "4. 甩枪与微调", "4. Flick & Micro"),
+                tr(
+                    lang,
+                    "静态点射先快速移到目标附近，差一点就轻轻补一下；一次已经瞄准就直接开枪。",
+                    "Move quickly near the target, make a light micro-adjustment if needed, and click immediately if already on target.",
+                ),
+            ),
+            (
+                tr(lang, "5. 灵敏度与控鼠", "5. Sensitivity & Control"),
+                tr(
+                    lang,
+                    "换灵敏度不会让之前的练习全部白费，适应一下就能继续用；但也无需为了进步刻意天天换。",
+                    "Changing sensitivity does not erase prior mouse control, though adapting takes time and frequent changes are unnecessary.",
+                ),
+            ),
+            (
+                tr(lang, "6. 速度与准确", "6. Speed & Accuracy"),
+                tr(
+                    lang,
+                    "改动作期间分数暂时下降很正常；稳住命中率后也要敢于逐步提速，别只盯着某一局高分。",
+                    "Temporary score dips while cleaning up technique are normal; once accurate, gradually push speed again.",
+                ),
+            ),
+        ];
+        for (title, body) in items {
+            egui::Frame::none()
+                .fill(palette::BG_CANVAS)
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::symmetric(10.0, 6.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(title)
+                            .size(12.0)
+                            .bold()
+                            .color(palette::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(body)
+                            .size(11.5)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                });
+            ui.add_space(4.0);
         }
     });
 }
@@ -1562,5 +1711,61 @@ mod tests {
             "定高下限必须生效，实际卡片高度 {:.1}",
             heights[0]
         );
+    }
+
+    #[test]
+    fn p0_stability_disclaimer_and_aim_basics_fit_narrow_scaled_viewport() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+        let width = 500.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1400.0))),
+                ..Default::default()
+            },
+            |_ctx| {},
+        );
+        let applied = crate::gui::settings::apply_ui_font_scale_for_test(&ctx, 1.35);
+        let points_size = Vec2::new(width, 1400.0) / applied;
+        let tension = HandTensionInsight {
+            index: 42,
+            level: "mild",
+            label: "轻微波动",
+            verdict: "整体比较稳定".to_string(),
+            segment_tension: [42; 10],
+            signals: Vec::new(),
+            relaxation_tips: vec!["【发力与收劲自查（张力管理）】示例提示".to_string()],
+        };
+        let mut show_seg = false;
+        let mut show_guide = true;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points_size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let viewport = ui.max_rect();
+                    draw_hand_tension_card(ui, &tension, UiLang::Zh, &mut show_seg);
+                    ui.add_space(8.0);
+                    draw_aim_basics_card(ui, UiLang::Zh, &mut show_guide);
+                    assert!(
+                        ui.min_rect().right() <= viewport.right() + 4.0,
+                        "窄窗大字体下越界: min_rect={:?}, viewport={:?}",
+                        ui.min_rect(),
+                        viewport
+                    );
+                });
+            },
+        );
+        let mut joined = String::new();
+        for clipped in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                joined.push_str(t.galley.text());
+                joined.push('\n');
+            }
+        }
+        assert!(joined.contains("免责声明"));
+        assert!(joined.contains("发力与放松"));
     }
 }

@@ -194,13 +194,13 @@ impl TelemetryTab for MechanicsFatigueTab {
 
         ui.add_space(10.0);
 
-        // 区块 2：平滑度、生理震颤与点击瞬间肌肉牵拉罗盘
+        // 区块 2：平滑度、高频波动与点击前 12ms 偏移罗盘
         render_section_card_help(
             ui,
             tr(
                 lang,
-                "平滑度、高频震颤与点击前 12ms 肌肉牵拉罗盘",
-                "Smoothness, Tremor & Pre-Click 12ms Pull Compass",
+                "平滑度、高频波动与点击前 12ms 偏移罗盘",
+                "Smoothness, Fluctuation & Pre-Click 12ms Drift Compass",
             ),
             crate::gui::glossary::texts::JERK,
             |ui| {
@@ -229,8 +229,8 @@ impl TelemetryTab for MechanicsFatigueTab {
                             &format!("{:.3}", sm.velocity_cv_steady),
                             tr(
                                 lang,
-                                "越低表示匀速段速度控制越稳定",
-                                "Lower means steadier tracking/flick speed",
+                                "越低表示移动速度越稳（高频变向场景会自然偏高）",
+                                "Lower means steadier speed (naturally higher in fast strafe scenarios)",
                             ),
                             palette::TEAL,
                             crate::gui::glossary::texts::VISCOUS_JERK,
@@ -240,21 +240,21 @@ impl TelemetryTab for MechanicsFatigueTab {
                             ui,
                             tr(
                                 lang,
-                                "8-25Hz 高频生理震颤功率比",
-                                "8-25Hz Tremor Power Ratio",
+                                "8-25Hz 高频准星波动占比",
+                                "8-25Hz Crosshair Fluctuation Ratio",
                             ),
                             &format!("{:.3}", sm.high_freq_tremor_8_25hz_power_ratio),
                             if tremor_alert {
                                 tr(
                                     lang,
-                                    "⚠ 超过 0.18 预警阈值！建议检查握鼠张力或垫面摩擦",
-                                    "⚠ Above 0.18 alert! Check grip tension or mousepad friction",
+                                    "高于 0.18 参考线（快速变向、频繁修正或握持用力都可能推高，建议结合回放自查）",
+                                    "Above 0.18 reference (rapid changes, corrections, or grip force may raise it; review replay)",
                                 )
                             } else {
                                 tr(
                                     lang,
-                                    "处于正常范围 (≤ 0.18)",
-                                    "Within normal range (≤ 0.18)",
+                                    "低于 0.18 参考线",
+                                    "At or below 0.18 reference",
                                 )
                             },
                             if tremor_alert {
@@ -388,7 +388,7 @@ fn draw_click_pull_compass(
         ui.add_space(10.0);
         ui.vertical(|ui| {
             ui.label(
-                RichText::new(tr(lang, "点击前 12ms 牵拉诊断", "Pre-Click 12ms Pull Diagnosis"))
+                RichText::new(tr(lang, "点击前 12ms 偏移观察", "Pre-Click 12ms Drift Check"))
                     .size(13.0)
                     .bold()
                     .color(palette::TEXT_PRIMARY),
@@ -397,7 +397,7 @@ fn draw_click_pull_compass(
             ui.label(
                 RichText::new(format!(
                     "{}: {}",
-                    tr(lang, "主导牵拉方向", "Dominant Pull"),
+                    tr(lang, "主导偏移方向", "Dominant Drift"),
                     dominant_dir
                 ))
                 .size(12.0)
@@ -408,7 +408,7 @@ fn draw_click_pull_compass(
             ui.label(
                 RichText::new(format!(
                     "{}: {:.3} R",
-                    tr(lang, "平均点击漂移", "Avg Pre-Click Drift"),
+                    tr(lang, "平均点击偏移", "Avg Pre-Click Drift"),
                     avg_drift_norm
                 ))
                 .size(12.0)
@@ -421,8 +421,8 @@ fn draw_click_pull_compass(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(match lang {
-                    UiLang::Zh => format!("牵拉致空枪次数: {} 次", tension_misses),
-                    UiLang::En => format!("Tension-Induced Misses: {}", tension_misses),
+                    UiLang::Zh => format!("开火前移出目标空枪: {} 次", tension_misses),
+                    UiLang::En => format!("Moved-Off-Target Misses: {}", tension_misses),
                 })
                 .size(12.5)
                 .bold()
@@ -436,8 +436,8 @@ fn draw_click_pull_compass(
             ui.label(
                 RichText::new(tr(
                     lang,
-                    "提示：点击瞬间手掌或食指发力易导致准星偏离靶心，虚线圆代表 0.15R 警戒线。",
-                    "Tip: Clicking tension can pull crosshair off target; dashed circle marks 0.15R threshold.",
+                    "说明：统计开火前约 12ms 在目标内、开火瞬间偏出目标的情况（虚线圆为 0.15R 参考线）；可轻按左键或换键盘键开火打 1 局对照。",
+                    "Note: Tracks shots on target ~12 ms before firing that drifted off at click (dashed circle = 0.15R reference). Try lighter clicks or a keyboard fire key to compare.",
                 ))
                 .size(10.5)
                 .color(palette::TEXT_MUTED),
@@ -587,8 +587,8 @@ fn render_non_click_view(
             ui,
             tr(
                 lang,
-                "区块 2：平滑度与高频震颤 (Smoothness & Tremor)",
-                "Section 2: Smoothness & Tremor",
+                "区块 2：平滑度与高频波动 (Smoothness & Fluctuation)",
+                "Section 2: Smoothness & Fluctuation",
             ),
             |ui| {
                 draw_smoothness_summary(ui, report, lang);

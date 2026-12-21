@@ -2394,6 +2394,8 @@ pub(crate) fn aggregate_same_scenario_reports(
     let mut tr_rmse_sq = 0.0_f64;
     let mut tr_tot = 0.0_f64;
     let mut tr_max_streak_ms = 0.0_f32;
+    let mut tr_cross_sq_sum = 0.0_f64;
+    let mut tr_cross_w_sum = 0.0_f64;
     let mut d8_list: Vec<&TrackingDirectional8Way> = Vec::new();
 
     for r in &reports {
@@ -2417,6 +2419,16 @@ pub(crate) fn aggregate_same_scenario_reports(
             tr.anticipation_reversal_pct * tr.reversal_count as f32;
         advanced.reversal_reaction_latency_ms_avg +=
             tr.reversal_reaction_latency_ms_avg * tr.reactive_count as f32;
+        advanced.steady_tracking_sec += tr.steady_tracking_sec;
+        advanced.unprompted_reversal_count += tr.unprompted_reversal_count;
+        advanced.unprompted_reversal_off_target_ms += tr.unprompted_reversal_off_target_ms;
+        advanced.steady_center_crossings += tr.steady_center_crossings;
+        advanced.recovery_overshoot_count += tr.recovery_overshoot_count;
+        if tr.steady_tracking_sec > 0.0 {
+            let sw = f64::from(tr.steady_tracking_sec);
+            tr_cross_sq_sum += f64::from(tr.cross_track_rmse_r).powi(2) * sw;
+            tr_cross_w_sum += sw;
+        }
         tr_rmse_sq += (tr.steady_state_rmse_deg as f64).powi(2) * w;
         tr_tot += tr.time_on_target_pct as f64 * w;
         if tr.max_on_target_streak_ms > tr_max_streak_ms {
@@ -2446,6 +2458,12 @@ pub(crate) fn aggregate_same_scenario_reports(
     advanced.lagging_exit_pct /= advanced.exit_count.max(1) as f32;
     advanced.avg_reacquisition_ms /= advanced.reacquisition_count.max(1) as f32;
     advanced.anticipation_reversal_pct /= advanced.reversal_count.max(1) as f32;
+    advanced.cross_track_rmse_r = if tr_cross_w_sum > 0.0 {
+        (tr_cross_sq_sum / tr_cross_w_sum).sqrt() as f32
+    } else {
+        0.0
+    };
+    advanced.unprompted_reversal_timestamps_ms.clear();
     let tracking_analysis = if tr_w_sum > 0.0 {
         let directional_8way = if !d8_list.is_empty() {
             Some(TrackingDirectional8Way {

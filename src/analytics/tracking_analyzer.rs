@@ -82,7 +82,7 @@ fn crossings(
 /// 同一连续靶段中一对一匹配过零。提前 60ms 到滞后 75ms 的样本单列。
 fn compute_reversal_stats(samples: &[TrackedSample]) -> (u32, Vec<f64>) {
     let targets = crossings(samples, |s| s.target_vx_deg_s, 2.0);
-    let players = crossings(samples, |s| s.player_vx_deg_s, 0.01);
+    let players = crossings(samples, |s| s.player_vx_deg_s, 1.0);
     let mut positive = players
         .iter()
         .filter(|(_, positive)| *positive)
@@ -124,8 +124,270 @@ fn compute_reversal_stats(samples: &[TrackedSample]) -> (u32, Vec<f64>) {
     (early, reactive)
 }
 
+fn collect_target_turn_times(segment: &[TrackedSample]) -> Vec<f64> {
+    let mut turns: Vec<f64> = crossings(segment, |s| s.target_vx_deg_s, 2.0)
+        .into_iter()
+        .chain(crossings(segment, |s| s.target_vy_deg_s, 2.0))
+        .map(|(t, _)| t)
+        .collect();
+    // 补充约 100ms 跨度内单位速度向量转向超过 45°（点积 < 0.7）的拐点
+    let mut left = 0_usize;
+    for right in 1..segment.len() {
+        while left < right && segment[right].t_ms - segment[left].t_ms > 120.0 {
+            left += 1;
+        }
+        if segment[right].t_ms - segment[left].t_ms < 80.0 {
+            continue;
+        }
+        let s0 = &segment[left];
+        let s1 = &segment[right];
+        let v0 = s0.target_vx_deg_s.hypot(s0.target_vy_deg_s);
+        let v1 = s1.target_vx_deg_s.hypot(s1.target_vy_deg_s);
+        if v0 >= 5.0 && v1 >= 5.0 {
+            let dot = (s0.target_vx_deg_s * s1.target_vx_deg_s
+                + s0.target_vy_deg_s * s1.target_vy_deg_s)
+                / (v0 * v1);
+            if dot < 0.7 {
+                turns.push(0.5 * (s0.t_ms + s1.t_ms));
+            }
+        }
+    }
+    turns.sort_by(|a, b| a.total_cmp(b));
+    turns
+}
+
+fn in_turn_guard_window(turns: &[f64], t_ms: f64) -> bool {
+    let idx = turns.partition_point(|&turn| turn < t_ms - 320.0);
+    for &turn in &turns[idx..] {
+        if turn > t_ms + 120.0 {
+            break;
+        }
+        if t_ms >= turn - 120.0 && t_ms <= turn + 320.0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 在目标同向稳定移动子段内统计：额外反向（疑似提前反拉）、中心穿越拉锯与垂直偏移。
+fn analyze_steady_tracking_habits(
+    segment: &[TrackedSample],
+    first_frame_t_ms: f64,
+    out: &mut TrackingAnalysis,
+    steady_ms_acc: &mut f64,
+    cross_sq_sum: &mut f64,
+    cross_ms_acc: &mut f64,
+) {
+    if segment.is_empty() {
+        return;
+    }
+    let turns = collect_target_turn_times(segment);
+    let seg_start_t = segment[0].t_ms;
+    let is_steady: Vec<bool> = segment
+        .iter()
+        .map(|s| {
+            let t_speed = s.target_vx_deg_s.hypot(s.target_vy_deg_s);
+            s.local
+                && s.t_ms - seg_start_t >= 200.0
+                && t_speed >= 5.0
+                && !in_turn_guard_window(&turns, s.t_ms)
+        })
+        .collect();
+
+    let next_turn_after = |t_ms: f64| -> f64 {
+        let idx = turns.partition_point(|&turn| turn <= t_ms);
+        turns.get(idx).copied().unwrap_or(f64::INFINITY)
+    };
+
+    let mut last_event_end_t = f64::NEG_INFINITY;
+    let mut r_start = 0_usize;
+    while r_start < segment.len() {
+        if !is_steady[r_start] {
+            r_start += 1;
+            continue;
+        }
+        let mut r_end = r_start + 1;
+        while r_end < segment.len() && is_steady[r_end] {
+            r_end += 1;
+        }
+        let run = &segment[r_start..r_end];
+        let run_dur = run.last().unwrap().t_ms - run[0].t_ms + run.last().unwrap().dt_ms;
+        if run_dur >= 350.0 {
+            *steady_ms_acc += run_dur;
+
+            let mut along_pos = Vec::with_capacity(run.len());
+            let mut along_p_vel = Vec::with_capacity(run.len());
+            let mut cross_side = 0_i8;
+
+            for s in run {
+                let speed = s.target_vx_deg_s.hypot(s.target_vy_deg_s).max(1e-6);
+                let dx = s.target_vx_deg_s / speed;
+                let dy = s.target_vy_deg_s / speed;
+                let u = f64::from(s.u_norm);
+                let v = f64::from(s.v_norm);
+                let ap = u * dx + v * dy;
+                let cp = -u * dy + v * dx;
+                let apv = s.player_vx_deg_s * dx + s.player_vy_deg_s * dy;
+                along_pos.push(ap);
+                along_p_vel.push(apv);
+
+                if u.hypot(v) <= 3.0 {
+                    *cross_sq_sum += cp * cp * s.dt_ms;
+                    *cross_ms_acc += s.dt_ms;
+                }
+
+                // 前后拉锯（中心穿越）：±0.25R 滞回状态机
+                if ap <= -0.25 {
+                    if cross_side == 1 {
+                        out.steady_center_crossings += 1;
+                    }
+                    cross_side = -1;
+                } else if ap >= 0.25 {
+                    if cross_side == -1 {
+                        out.steady_center_crossings += 1;
+                    }
+                    cross_side = 1;
+                }
+            }
+
+            // 稳定期额外反向（Unprompted Reversals）
+            let mut k = 0_usize;
+            while k < run.len() {
+                if along_p_vel[k] >= -3.0 {
+                    k += 1;
+                    continue;
+                }
+                let a = k;
+                let mut b = k;
+                let mut j = k + 1;
+                while j < run.len() {
+                    if along_p_vel[j] < -3.0 {
+                        b = j;
+                        j += 1;
+                    } else if j + 1 < run.len()
+                        && run[j].dt_ms < 16.0
+                        && along_p_vel[j + 1] < -3.0
+                    {
+                        b = j + 1;
+                        j += 2;
+                    } else {
+                        break;
+                    }
+                }
+                k = b + 1;
+
+                // 冷却防重复
+                if run[a].t_ms - last_event_end_t < 250.0 {
+                    continue;
+                }
+                // 门禁 1：持续时长 >= 20ms 且反向累计角位移 >= 0.25°
+                let rev_dur = run[b].t_ms - run[a].t_ms;
+                let rev_deg: f64 = (a..=b)
+                    .map(|idx| (-along_p_vel[idx]).max(0.0) * run[idx].dt_ms * 1e-3)
+                    .sum();
+                if rev_dur < 20.0 || rev_deg < 0.25 {
+                    continue;
+                }
+                // 门禁 2：原本基本在跟（a 前 80ms 内曾 <= 1.5R，且 a 本身 <= 2.0R）
+                let r_at_a = f64::from(run[a].u_norm).hypot(f64::from(run[a].v_norm));
+                if r_at_a > 2.0 {
+                    continue;
+                }
+                let had_close_before = (0..=a).rev().take_while(|&idx| run[a].t_ms - run[idx].t_ms <= 80.0).any(|idx| {
+                    f64::from(run[idx].u_norm).hypot(f64::from(run[idx].v_norm)) <= 1.5
+                });
+                if !had_close_before {
+                    continue;
+                }
+                // 门禁 3：排除“冲过头后合理回拉”，必须确实导致落后加剧
+                let start_along = along_pos[a];
+                let mut min_along = along_pos[a];
+                for (idx, &ap) in along_pos.iter().enumerate().skip(a) {
+                    if idx > b && run[idx].t_ms - run[b].t_ms > 20.0 {
+                        break;
+                    }
+                    min_along = min_along.min(ap);
+                }
+                if start_along > 0.35 && min_along >= -0.35 {
+                    continue;
+                }
+                let worsened = (min_along < -0.35 && min_along < start_along - 0.15)
+                    || (min_along < 0.0 && min_along.abs() > start_along.abs() + 0.15);
+                if !worsened {
+                    continue;
+                }
+                // 门禁 4：b 后 600ms 内（且在下一真实目标变向之前）重新出现正向追回 >= 20ms
+                let seg_a = r_start + a;
+                let seg_b = r_start + b;
+                let t_end = segment[seg_b].t_ms;
+                let t_limit = (t_end + 600.0).min(next_turn_after(t_end));
+                let mut recovered = false;
+                let mut rec_start = None;
+                for s in &segment[(seg_b + 1)..] {
+                    if s.t_ms > t_limit {
+                        break;
+                    }
+                    let speed = s.target_vx_deg_s.hypot(s.target_vy_deg_s).max(1e-6);
+                    let dx = s.target_vx_deg_s / speed;
+                    let dy = s.target_vy_deg_s / speed;
+                    let apv = s.player_vx_deg_s * dx + s.player_vy_deg_s * dy;
+                    if apv > 3.0 {
+                        let st = *rec_start.get_or_insert(s.t_ms);
+                        if s.t_ms - st >= 20.0 {
+                            recovered = true;
+                            break;
+                        }
+                    } else {
+                        rec_start = None;
+                    }
+                }
+                if !recovered {
+                    continue;
+                }
+
+                // 统计从 a 起直到脱离后再连续 3 帧 on_target（上限 b 后 600ms）内的脱靶时长
+                let mut off_ms = 0.0;
+                let mut on_streak = 0_u32;
+                let mut saw_off = false;
+                let off_limit = t_end + 600.0;
+                for s in &segment[seg_a..] {
+                    if s.t_ms > off_limit {
+                        break;
+                    }
+                    if s.on_target {
+                        if saw_off {
+                            on_streak += 1;
+                            if on_streak >= 3 {
+                                break;
+                            }
+                        } else if s.t_ms > t_end {
+                            break;
+                        }
+                    } else {
+                        saw_off = true;
+                        on_streak = 0;
+                        off_ms += s.dt_ms;
+                    }
+                }
+                out.unprompted_reversal_count += 1;
+                out.unprompted_reversal_off_target_ms += off_ms as f32;
+                if out.unprompted_reversal_timestamps_ms.len() < 5 {
+                    out.unprompted_reversal_timestamps_ms
+                        .push((segment[seg_a].t_ms - first_frame_t_ms).max(0.0) as f32);
+                }
+                last_event_end_t = t_end;
+            }
+        }
+        r_start = r_end;
+    }
+}
+
 fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> TrackingAnalysis {
     let mut out = TrackingAnalysis::default();
+    let first_frame_t_ms = samples.first().map(|s| s.t_ms).unwrap_or(0.0);
+    let mut steady_ms_acc = 0.0_f64;
+    let mut cross_sq_sum = 0.0_f64;
+    let mut cross_ms_acc = 0.0_f64;
     let mut i = 0;
     while i < samples.len() {
         let start = i;
@@ -134,6 +396,10 @@ fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> Trac
             && !samples[i].break_before
             && samples[i].actor_id == samples[start].actor_id
             && samples[i].t_ms - samples[i - 1].t_ms <= 5.0 * nominal_ms
+            && vec3_norm(vec3_sub(
+                to_f64_3(samples[i].target_pos),
+                to_f64_3(samples[i - 1].target_pos),
+            )) <= 200.0
         {
             i += 1;
         }
@@ -142,26 +408,37 @@ fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> Trac
         out.reactive_count += reactive.len() as u32;
         out.reversal_count += early + reactive.len() as u32;
         out.reversal_reaction_latency_ms_avg += reactive.iter().sum::<f64>() as f32;
-        let mut exit = None;
+        let mut exit: Option<(f64, f64)> = None;
+        let mut last_reacq: Option<(f64, f64)> = None;
         let mut streak = 0;
         let mut first_on = 0.0;
         for pair in segment.windows(2) {
             let (p, s) = (&pair[0], &pair[1]);
             if !s.on_target {
                 if p.on_target {
-                    exit.get_or_insert(s.t_ms);
-                    let speed_sq = s.target_vx_deg_s.powi(2) + s.target_vy_deg_s.powi(2);
-                    let dot = s.player_vx_deg_s * s.target_vx_deg_s
-                        + s.player_vy_deg_s * s.target_vy_deg_s;
-                    if speed_sq > 1e-8 {
+                    let speed = s.target_vx_deg_s.hypot(s.target_vy_deg_s);
+                    let mut exit_side = 0.0;
+                    if speed > 2.0 {
+                        let (dx, dy) = (s.target_vx_deg_s / speed, s.target_vy_deg_s / speed);
+                        let along_pos = f64::from(s.u_norm) * dx + f64::from(s.v_norm) * dy;
                         out.exit_count += 1;
-                        if dot > 1.05 * speed_sq {
+                        exit_side = if along_pos > 0.0 {
                             out.leading_exit_pct += 1.0;
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        if let Some((reacq_t, prev_side)) = last_reacq {
+                            if s.t_ms - reacq_t <= 350.0 && exit_side * prev_side < 0.0 {
+                                out.recovery_overshoot_count += 1;
+                                last_reacq = None;
+                            }
                         }
                     }
+                    exit.get_or_insert((s.t_ms, exit_side));
                 }
                 streak = 0;
-            } else if let Some(t) = exit {
+            } else if let Some((t, exit_side)) = exit {
                 if streak == 0 {
                     first_on = s.t_ms;
                 }
@@ -172,11 +449,22 @@ fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> Trac
                     if (8.0..=2500.0).contains(&dt) {
                         out.reacquisition_count += 1;
                         out.avg_reacquisition_ms += dt as f32;
+                        if exit_side != 0.0 {
+                            last_reacq = Some((first_on, exit_side));
+                        }
                     }
                     exit = None;
                 }
             }
         }
+        analyze_steady_tracking_habits(
+            segment,
+            first_frame_t_ms,
+            &mut out,
+            &mut steady_ms_acc,
+            &mut cross_sq_sum,
+            &mut cross_ms_acc,
+        );
     }
     out.anticipation_reversal_pct =
         100.0 * (out.reversal_count - out.reactive_count) as f32 / out.reversal_count.max(1) as f32;
@@ -186,6 +474,12 @@ fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> Trac
         out.lagging_exit_pct = 100.0 - out.leading_exit_pct;
     }
     out.avg_reacquisition_ms /= out.reacquisition_count.max(1) as f32;
+    out.steady_tracking_sec = (steady_ms_acc / 1000.0) as f32;
+    out.cross_track_rmse_r = if cross_ms_acc > 0.0 {
+        (cross_sq_sum / cross_ms_acc).sqrt() as f32
+    } else {
+        0.0
+    };
     out
 }
 
@@ -845,5 +1139,208 @@ mod reversal_tests {
         assert_eq!(result.reversal_count, 2);
         assert_eq!(result.anticipation_reversal_pct, 50.0);
         assert_eq!(result.reversal_reaction_latency_ms_avg, 100.0);
+    }
+
+    #[test]
+    fn tiny_player_noise_crossings_are_ignored() {
+        let samples: Vec<_> = (0..500)
+            .map(|i| {
+                let target_vx = if (100..300).contains(&i) { -6.0 } else { 6.0 };
+                let player_vx = if i % 2 == 0 { 0.3 } else { -0.3 };
+                TrackedSample {
+                    frame_idx: i,
+                    target_pos: [0.; 3],
+                    break_before: false,
+                    dt_ms: 2.,
+                    t_ms: i as f64 * 2.0,
+                    actor_id: 1,
+                    u_norm: 0.0,
+                    v_norm: 0.0,
+                    target_vx_deg_s: target_vx,
+                    player_vx_deg_s: player_vx,
+                    target_vy_deg_s: 0.0,
+                    player_vy_deg_s: 0.0,
+                    ang_err_deg: 0.0,
+                    on_target: true,
+                    local: true,
+                }
+            })
+            .collect();
+        let result = analyze_tracking_segments(&samples, 2.0);
+        assert_eq!(result.reversal_count, 0);
+    }
+
+    fn mk_steady_sample(
+        i: usize,
+        u_norm: f32,
+        v_norm: f32,
+        target_vx: f64,
+        player_vx: f64,
+    ) -> TrackedSample {
+        TrackedSample {
+            frame_idx: i,
+            target_pos: [0.; 3],
+            break_before: false,
+            dt_ms: 2.,
+            t_ms: i as f64 * 2.0,
+            actor_id: 1,
+            u_norm,
+            v_norm,
+            target_vx_deg_s: target_vx,
+            target_vy_deg_s: 0.0,
+            player_vx_deg_s: player_vx,
+            player_vy_deg_s: 0.0,
+            ang_err_deg: u_norm.hypot(v_norm) as f64,
+            on_target: u_norm.hypot(v_norm) <= 1.0,
+            local: true,
+        }
+    }
+
+    #[test]
+    fn p1_perfect_steady_tracking_triggers_zero_habits() {
+        let samples: Vec<_> = (0..1000)
+            .map(|i| mk_steady_sample(i, 0.0, 0.0, 20.0, 20.0))
+            .collect();
+        let res = analyze_tracking_segments(&samples, 2.0);
+        assert!(res.steady_tracking_sec > 1.5);
+        assert_eq!(res.unprompted_reversal_count, 0);
+        assert_eq!(res.steady_center_crossings, 0);
+        assert_eq!(res.recovery_overshoot_count, 0);
+        assert!(res.cross_track_rmse_r < 1e-4);
+    }
+
+    #[test]
+    fn p1_normal_reactive_delay_on_random_turns_is_not_unprompted() {
+        let samples: Vec<_> = (0..1500)
+            .map(|i| {
+                let t = i as f64 * 2.0;
+                let target_vx = if (800.0..1800.0).contains(&t) { -20.0 } else { 20.0 };
+                let player_vx = if (950.0..1950.0).contains(&t) { -20.0 } else { 20.0 };
+                mk_steady_sample(i, 0.0, 0.0, target_vx, player_vx)
+            })
+            .collect();
+        let res = analyze_tracking_segments(&samples, 2.0);
+        assert_eq!(res.anticipation_reversal_pct, 0.0);
+        assert_eq!(res.unprompted_reversal_count, 0);
+    }
+
+    #[test]
+    fn p1_short_ad_strafe_does_not_trigger_unprompted_reversals() {
+        let samples: Vec<_> = (0..1500)
+            .map(|i| {
+                let t = i as f64 * 2.0;
+                let t_phase = (t / 140.0).floor() as i32;
+                let p_phase = ((t - 80.0).max(0.0) / 140.0).floor() as i32;
+                let target_vx = if t_phase % 2 == 0 { 25.0 } else { -25.0 };
+                let player_vx = if p_phase % 2 == 0 { 25.0 } else { -25.0 };
+                mk_steady_sample(i, 0.0, 0.0, target_vx, player_vx)
+            })
+            .collect();
+        let res = analyze_tracking_segments(&samples, 2.0);
+        assert_eq!(res.unprompted_reversal_count, 0);
+    }
+
+    #[test]
+    fn p1_unprompted_reverse_during_steady_travel_is_detected_with_timestamp() {
+        let samples: Vec<_> = (0..1500)
+            .map(|i| {
+                let t = i as f64 * 2.0;
+                let (u, pv) = if (1000.0..1120.0).contains(&t) {
+                    let frac = (t - 1000.0) / 120.0;
+                    (-(frac * 1.4) as f32, -18.0)
+                } else if (1120.0..1300.0).contains(&t) {
+                    let frac = (t - 1120.0) / 180.0;
+                    ((-1.4 + frac * 1.4) as f32, 30.0)
+                } else {
+                    (0.0, 20.0)
+                };
+                mk_steady_sample(i, u, 0.0, 20.0, pv)
+            })
+            .collect();
+        let res = analyze_tracking_segments(&samples, 2.0);
+        assert_eq!(res.unprompted_reversal_count, 1);
+        assert!(res.unprompted_reversal_off_target_ms > 0.0);
+        assert_eq!(res.unprompted_reversal_timestamps_ms.len(), 1);
+        assert!((res.unprompted_reversal_timestamps_ms[0] - 1000.0).abs() < 20.0);
+    }
+
+    #[test]
+    fn p1_overshoot_correction_pullback_is_not_unprompted_reversal() {
+        let samples: Vec<_> = (0..1000)
+            .map(|i| {
+                let t = i as f64 * 2.0;
+                let (u, pv) = if (900.0..1000.0).contains(&t) {
+                    let frac = (t - 900.0) / 100.0;
+                    ((1.1 - frac * 1.1) as f32, -15.0)
+                } else if t < 900.0 {
+                    (1.1, 20.0)
+                } else {
+                    (0.0, 20.0)
+                };
+                mk_steady_sample(i, u, 0.0, 20.0, pv)
+            })
+            .collect();
+        let res = analyze_tracking_segments(&samples, 2.0);
+        assert_eq!(res.unprompted_reversal_count, 0);
+    }
+
+    #[test]
+    fn p1_leading_vs_lagging_exit_uses_position_not_speed() {
+        let mut samples = Vec::new();
+        for i in 0..40 {
+            let t = i as f64 * 2.0;
+            let (u, pv) = if i == 10 {
+                (-1.1_f32, 35.0) // 后方加速追赶脱靶 -> lagging_exit
+            } else if i == 25 {
+                (1.1_f32, 5.0) // 前方减速脱靶 -> leading_exit
+            } else {
+                (0.0_f32, 20.0)
+            };
+            let mut s = mk_steady_sample(i, u, 0.0, 20.0, pv);
+            s.t_ms = t;
+            samples.push(s);
+        }
+        let res = analyze_tracking_segments(&samples, 2.0);
+        assert_eq!(res.exit_count, 2);
+        assert!((res.leading_exit_pct - 50.0).abs() < 1e-3);
+        assert!((res.lagging_exit_pct - 50.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn p1_recovery_overshoot_detects_opposite_side_reexit() {
+        let samples: Vec<_> = (0..200)
+            .map(|i| {
+                let u = if (10..30).contains(&i) {
+                    1.2_f32 // 右侧滑出
+                } else if (30..100).contains(&i) {
+                    0.0_f32 // 追回并确认 3 帧
+                } else if (100..120).contains(&i) {
+                    -1.2_f32 // 140ms 后从左侧再次滑出
+                } else {
+                    0.0_f32
+                };
+                mk_steady_sample(i, u, 0.0, 20.0, 20.0)
+            })
+            .collect();
+        let res = analyze_tracking_segments(&samples, 2.0);
+        assert_eq!(res.recovery_overshoot_count, 1);
+    }
+
+    #[test]
+    fn p1_horizontal_tracking_vertical_drift_and_center_crossings_detected() {
+        let samples: Vec<_> = (0..1000)
+            .map(|i| {
+                let t = i as f64 * 2.0;
+                let u = (t * std::f64::consts::TAU / 400.0).sin() as f32 * 0.8;
+                mk_steady_sample(i, u, 1.1, 20.0, 20.0)
+            })
+            .collect();
+        let res = analyze_tracking_segments(&samples, 2.0);
+        assert!(res.cross_track_rmse_r > 0.8, "cross_track_rmse_r={}", res.cross_track_rmse_r);
+        assert!(
+            res.steady_center_crossings >= 4,
+            "steady_center_crossings={}",
+            res.steady_center_crossings
+        );
     }
 }

@@ -524,7 +524,7 @@ function filterShots(mode) {{
         goal = escape_html(&insights.next_session_goal),
         target_title = tr(lang, "3D 靶面落点 / 密度图 (R=1.0)", "3D Target Plane (R=1.0)"),
         target_svg = target_svg,
-        tension_title = tr(lang, "手部紧张度监测", "Hand Tension Monitor"),
+        tension_title = tr(lang, "动作平稳度与用力自查", "Motion Stability & Tension Self-Check"),
         t_idx = insights.tension.index,
         t_lbl = escape_html(insights.tension.label),
         t_verdict = escape_html(&insights.tension.verdict),

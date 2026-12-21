@@ -79,8 +79,8 @@ pub(super) fn click_verdict(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: U
                 tr(lang, "划过才按", "late clicks"),
                 tr(
                     lang,
-                    "准星第一次进靶时就按键。",
-                    "Click on the first entry.",
+                    "试着在准星仍留在目标内时开枪。",
+                    "Try clicking while the crosshair is still inside the target.",
                 ),
             ),
             (
@@ -99,12 +99,13 @@ pub(super) fn click_verdict(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: U
         let has_dominant = top_pct >= 42.0 && (top_pct - second_pct) >= 12.0;
         if has_dominant {
             msg.push_str(&format!(
-                " · {} {top_label} {top_pct:.0}%",
-                tr(lang, "空枪主因", "Most common miss")
+                " · {} {top_label} {top_pct:.0}% (n={})",
+                tr(lang, "空枪主因", "Most common miss"),
+                b.total_misses_analyzed
             ));
         } else {
             msg.push_str(&format!(
-                " · {} ({} {:.0}% / {} {:.0}% / {} {:.0}%)",
+                " · {} ({} {:.0}% / {} {:.0}% / {} {:.0}%, n={})",
                 tr(lang, "空枪原因较分散", "Mixed miss causes"),
                 tr(lang, "早按", "Early"),
                 b.early_click_pct,
@@ -112,6 +113,7 @@ pub(super) fn click_verdict(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: U
                 b.late_click_pct,
                 tr(lang, "偏离", "Path"),
                 b.trajectory_miss_pct,
+                b.total_misses_analyzed
             ));
         }
         if b.total_misses_analyzed >= 5 {
@@ -346,17 +348,38 @@ pub(super) fn tracking_card(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: U
         return;
     }
     let total_on = t.core_tracking_pct + t.edge_tracking_pct;
-    let (msg, goal) = if t.reversal_count >= 5 && t.anticipation_reversal_pct >= 25.0 {
+    let steady_rate = if t.steady_tracking_sec >= 6.0 {
+        t.unprompted_reversal_count as f32 * 60.0 / t.steady_tracking_sec
+    } else {
+        0.0
+    };
+    let (msg, goal) = if t.steady_tracking_sec >= 6.0
+        && t.unprompted_reversal_count >= 3
+        && steady_rate >= 5.0
+    {
         (
             tr(
                 lang,
-                "多次在目标掉头前后就跟着变向。",
-                "Several turns occurred close to or before the target turn.",
+                "目标还没掉头时，准星多次提前往回拉并拉大误差。",
+                "Crosshair repeatedly reversed before the target turned.",
             ),
             tr(
                 lang,
-                "看清折返再跟。",
-                "Wait for the turn before following.",
+                "目标还在往前走就继续顺着跟，看到它真的掉头再跟着转。",
+                "Keep following the current direction until you clearly see the turn.",
+            ),
+        )
+    } else if t.reversal_count >= 5 && t.anticipation_reversal_pct >= 25.0 {
+        (
+            tr(
+                lang,
+                "多次在目标掉头前后极短时间内转向。",
+                "Several turns occurred right around or before target reversals.",
+            ),
+            tr(
+                lang,
+                "目标还在往前走时继续顺着跟，看到真掉头再转。",
+                "Keep following the current direction until you see the actual turn.",
             ),
         )
     } else if total_on <= 0.0 {
@@ -389,10 +412,14 @@ pub(super) fn tracking_card(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: U
         (
             tr(
                 lang,
-                "准星在靶边的时间比靶心长。",
-                "More time at the edge than at the center.",
+                "本局在靶时间中，准星停在目标边缘的比例高于靶心。",
+                "On-target time spent near the target edge exceeded the center.",
             ),
-            tr(lang, "把视线移到靶心。", "Keep your eyes on the center."),
+            tr(
+                lang,
+                "贴后沿跟枪在反应跟枪中属常见技巧；若同时脱靶较多，再尝试往靶心靠拢。",
+                "Tracking the trailing edge can be intentional in reactive scenarios; shift closer to center if you are slipping off often.",
+            ),
         )
     } else {
         (
@@ -450,10 +477,42 @@ pub(super) fn tracking_card(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: U
         if t.reversal_count > 0 {
             ui.label(format!(
                 "{} {:.0}%  (n={})",
-                tr(lang, "提前折返", "Early reversals"),
+                tr(lang, "掉头前后转向", "Turns near reversal"),
                 t.anticipation_reversal_pct,
                 t.reversal_count
             ));
+        }
+        if t.steady_tracking_sec >= 1.0 && t.unprompted_reversal_count > 0 {
+            let stamps = if t.unprompted_reversal_timestamps_ms.is_empty() {
+                String::new()
+            } else {
+                let items: Vec<String> = t
+                    .unprompted_reversal_timestamps_ms
+                    .iter()
+                    .take(3)
+                    .map(|&ms| {
+                        let tenths = (ms.max(0.0) / 100.0).round() as u64;
+                        format!("{:02}:{:02}.{}", tenths / 600, (tenths % 600) / 10, tenths % 10)
+                    })
+                    .collect();
+                format!("  ({})", items.join(" / "))
+            };
+            ui.label(match lang {
+                UiLang::Zh => format!(
+                    "稳态额外反向 {} 次（稳态 {:.0}s）{stamps}",
+                    t.unprompted_reversal_count, t.steady_tracking_sec
+                ),
+                UiLang::En => format!(
+                    "Steady unprompted reversals {} ({:.0}s steady){stamps}",
+                    t.unprompted_reversal_count, t.steady_tracking_sec
+                ),
+            });
+        }
+        if t.recovery_overshoot_count > 0 {
+            ui.label(match lang {
+                UiLang::Zh => format!("追回二次滑出 {} 次", t.recovery_overshoot_count),
+                UiLang::En => format!("Recovery opposite exits {}", t.recovery_overshoot_count),
+            });
         }
     });
 }
@@ -937,7 +996,7 @@ pub(super) fn render_core_conclusions_card(
                             ui.label(
                                 RichText::new(format!(
                                     "{} {:.0}%",
-                                    tr(lang, "提前折返", "Early turn"),
+                                    tr(lang, "掉头前后转向", "Turns near reversal"),
                                     t.anticipation_reversal_pct
                                 ))
                                 .size(11.5)
@@ -1189,7 +1248,7 @@ pub(super) fn render_core_conclusions_card(
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(tr(lang, "手部紧张度", "Hand Tension"))
+                        RichText::new(tr(lang, "动作平稳度", "Motion Stability"))
                             .size(11.5)
                             .color(palette::TEXT_SECONDARY),
                     );
@@ -1776,5 +1835,73 @@ mod tests {
             let texts3 = collect_texts(&out3);
             assert!(!texts3.iter().any(|t| t.contains("5×3")));
         }
+    }
+
+    #[test]
+    fn p0_edge_tracking_is_neutral_and_late_click_avoids_first_entry_cue() {
+        let mut click_rep = AiCoachSessionReport::default();
+        click_rep.flick_kinetics.total_flicks_analyzed = 20;
+        click_rep.flick_kinetics.miss_timing_breakdown = crate::types::MissTimingBreakdown {
+            total_misses_analyzed: 10,
+            early_click_pct: 10.0,
+            late_click_pct: 70.0,
+            trajectory_miss_pct: 20.0,
+            avg_early_lead_ms: 5.0,
+            avg_late_lag_ms: 19.0,
+        };
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+        let click_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    click_verdict(ui, &click_rep, UiLang::Zh);
+                });
+            },
+        );
+        let mut click_joined = String::new();
+        for clipped in &click_out.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                click_joined.push_str(t.galley.text());
+                click_joined.push('\n');
+            }
+        }
+        assert!(click_joined.contains("n=10"));
+        assert!(!click_joined.contains("第一次进靶"));
+
+        let mut track_rep = AiCoachSessionReport::default();
+        track_rep.is_beam_tracking_session = true;
+        track_rep.tracking_analysis = crate::types::TrackingAnalysis {
+            applicable: true,
+            observed_ms: 30_000.0,
+            core_tracking_pct: 28.0,
+            edge_tracking_pct: 42.0,
+            reversal_count: 8,
+            anticipation_reversal_pct: 10.0,
+            ..Default::default()
+        };
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tracking_card(ui, &track_rep, UiLang::Zh);
+                });
+            },
+        );
+        let mut joined = String::new();
+        for clipped in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                joined.push_str(t.galley.text());
+                joined.push('\n');
+            }
+        }
+        assert!(!joined.contains("把视线移到靶心"));
+        assert!(joined.contains("贴后沿"));
     }
 }
