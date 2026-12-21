@@ -1,3 +1,4 @@
+use super::progress::{ledger_key_parts, LedgerLookup};
 use super::{
     ai_coach_dir_for_save_dir, canonical_session_key, format_epoch_ms_iso8601, fs,
     invalidate_rejected_exported_session, normalize_key, AiTrainingPrescription, AnalyzedRecord,
@@ -103,7 +104,13 @@ pub(super) fn coach_state_from_ledger(ai_coach_dir: &Path, value: Option<Value>)
                                 exported_rel_path: v.as_str().unwrap_or(k).to_string(),
                                 ..Default::default()
                             });
-                        state.exported.insert(norm_k, rec);
+                        // 旧账本可能用纯文件名做键，但副本路径仍然记录了实际日期。
+                        let (day, name) = ledger_key_parts(&rec.exported_rel_path);
+                        if !day.is_empty() && norm_k == name {
+                            state.exported.entry(format!("{day}/{name}")).or_insert(rec);
+                        } else {
+                            state.exported.insert(norm_k, rec);
+                        }
                     }
                 }
                 Value::Array(arr) => {
@@ -266,22 +273,56 @@ pub(super) fn scan_exported_files_into_state(
     on_disk
 }
 
-/// 判定账本中的一条导出记录在磁盘上是否仍有对应副本。
-///
-/// 依次接受三种写法（与 `map_lookup` 的容错口径保持一致）：
-/// 规范键 `YYYY-MM-DD/file.json`、`exported_rel_path`（可带 `exported_sessions/` 前缀）、纯文件名。
+/// 有日期的键以该日的实际副本为准，不能用另一天的同名文件补位。
 fn exported_record_on_disk(on_disk: &BTreeSet<String>, key: &str, rec: &ExportedRecord) -> bool {
-    let mut candidates: Vec<String> = Vec::with_capacity(3);
-    candidates.push(normalize_key(key));
-    let rel = normalize_key(&rec.exported_rel_path);
-    if !rel.is_empty() {
-        let stripped = rel.strip_prefix("exported_sessions/").unwrap_or(&rel);
-        candidates.push(stripped.to_string());
+    for candidate in [key, &rec.exported_rel_path] {
+        let (day, name) = ledger_key_parts(candidate);
+        if !day.is_empty() {
+            return on_disk.contains(&format!("{day}/{name}"));
+        }
     }
-    if let Some(name) = Path::new(key).file_name().and_then(|s| s.to_str()) {
-        candidates.push(name.to_string());
-    }
-    candidates.iter().any(|c| on_disk.contains(c))
+    on_disk.contains(ledger_key_parts(key).1)
+        || on_disk.contains(ledger_key_parts(&rec.exported_rel_path).1)
+}
+
+/// 导出、拒绝旧副本和删除对局后，均使用与侧栏相同的分析记录匹配规则。
+pub(super) fn write_manifest(
+    root: &Path,
+    state: &CoachStateFile,
+    default_replay_tier: Option<&str>,
+) -> Result<(), String> {
+    let analyzed = LedgerLookup::new(&state.analyzed);
+    let sessions = state
+        .exported
+        .iter()
+        .rev()
+        .map(|(key, exp)| {
+            let record = analyzed.get(key);
+            ManifestEntry {
+                session_key: key,
+                scenario_name: &exp.scenario_name,
+                date_day: &exp.date_day,
+                exported_rel_path: &exp.exported_rel_path,
+                replay_rel_path: exp.replay_rel_path.as_deref(),
+                replay_tier: exp.replay_tier.as_deref(),
+                exported_at: &exp.exported_at,
+                analyzed: record.is_some(),
+                analyzed_at: record.map_or("", |r| r.analyzed_at.as_str()),
+                summary: record.map_or("", |r| r.summary.as_str()),
+            }
+        })
+        .collect();
+    let manifest = ManifestFile {
+        schema_version: 1,
+        updated_at: &state.updated_at,
+        default_replay_tier,
+        sessions,
+    };
+    let path = root.join("manifest.json");
+    let json = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("序列化 manifest.json 失败: {e}"))?;
+    crate::temp_util::write_bytes_atomic(&path, &json)
+        .map_err(|e| format!("写入 {} 失败: {e}", path.display()))
 }
 
 /// 从 `save_dir` 中永久删除指定的对局原始 JSON、配套 `.replay.json` 侧车，
@@ -350,47 +391,7 @@ pub fn delete_sessions_from_ai_coach(
             .map_err(|e| format!("写入 {} 失败: {}", state_path.display(), e))?;
 
         if exported_root.is_dir() {
-            let mut manifest_items: Vec<ManifestEntry<'_>> = state
-                .exported
-                .iter()
-                .map(|(key, exp)| {
-                    let analyzed_rec = state.analyzed.get(key).or_else(|| {
-                        let fname = key.rsplit('/').next().unwrap_or(key);
-                        state.analyzed.iter().find_map(|(ak, av)| {
-                            let ank = normalize_key(ak);
-                            if ank == *key || ank == fname || ank.ends_with(&format!("/{}", fname)) {
-                                Some(av)
-                            } else {
-                                None
-                            }
-                        })
-                    });
-                    ManifestEntry {
-                        session_key: key.as_str(),
-                        scenario_name: exp.scenario_name.as_str(),
-                        date_day: exp.date_day.as_str(),
-                        exported_rel_path: exp.exported_rel_path.as_str(),
-                        replay_rel_path: exp.replay_rel_path.as_deref(),
-                        replay_tier: exp.replay_tier.as_deref(),
-                        exported_at: exp.exported_at.as_str(),
-                        analyzed: analyzed_rec.is_some(),
-                        analyzed_at: analyzed_rec.map(|r| r.analyzed_at.as_str()).unwrap_or(""),
-                        summary: analyzed_rec.map(|r| r.summary.as_str()).unwrap_or(""),
-                    }
-                })
-                .collect();
-            manifest_items.sort_by(|a, b| b.session_key.cmp(a.session_key));
-            let manifest = ManifestFile {
-                schema_version: 1,
-                updated_at: &now_iso,
-                default_replay_tier: None,
-                sessions: manifest_items,
-            };
-            let manifest_path = exported_root.join("manifest.json");
-            let manifest_json = serde_json::to_string_pretty(&manifest)
-                .map_err(|e| format!("序列化 manifest.json 失败: {}", e))?;
-            crate::temp_util::write_bytes_atomic(&manifest_path, manifest_json.as_bytes())
-                .map_err(|e| format!("写入 {} 失败: {}", manifest_path.display(), e))?;
+            write_manifest(&exported_root, &state, None)?;
         }
     }
 

@@ -1764,8 +1764,7 @@ impl KovaaksCoachApp {
                         .button(tr(lang, "前往 AI 教练导出页面", "Open AI Coach Export"))
                         .clicked()
                     {
-                        self.coach_export_page.reload_state(&self.data_save_dir);
-                        self.active_page = PrimaryNavPage::AiCoach;
+                        self.open_ai_coach_page();
                     }
                 });
             },

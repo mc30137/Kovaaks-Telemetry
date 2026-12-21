@@ -217,6 +217,44 @@ impl CoachExportPage {
             .count()
     }
 
+    /// 按已读水位统计导航角标未读待导出局数（`seen_before_ms == 0` 时返回全部待导出数）。
+    pub(crate) fn count_nav_badge_pending(
+        &self,
+        sessions: &[SessionSummaryEntry],
+        seen_before_ms: u64,
+    ) -> usize {
+        if sessions.is_empty() {
+            return 0;
+        }
+        if seen_before_ms == 0 {
+            return self.count_pending_unexported(sessions);
+        }
+        let ledger = CoachSessionIndex::new(&self.coach_state);
+        sessions
+            .iter()
+            .filter(|entry| {
+                !entry.is_synthetic
+                    && !entry.is_empty_run
+                    && ledger.is_pending(entry)
+                    && entry.epoch_ms > seen_before_ms
+            })
+            .count()
+    }
+
+    /// 返回当前有效待导出对局中的最大 `epoch_ms`（无则 `0`），用于计算消除角标水位。
+    pub(crate) fn latest_pending_epoch_ms(&self, sessions: &[SessionSummaryEntry]) -> u64 {
+        if sessions.is_empty() {
+            return 0;
+        }
+        let ledger = CoachSessionIndex::new(&self.coach_state);
+        sessions
+            .iter()
+            .filter(|entry| !entry.is_synthetic && !entry.is_empty_run && ledger.is_pending(entry))
+            .map(|entry| entry.epoch_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// 若此前尚未为当前 `save_dir` 加载过状态，则懒加载一次
     pub(crate) fn ensure_loaded(&mut self, save_dir: &Path) {
         if self.loaded_for_dir.as_deref() != Some(save_dir) {
@@ -269,18 +307,14 @@ impl CoachExportPage {
         // ---- 预先统计三态数量、未导出列表、已选集合与过滤后列表 ----
         let ledger = CoachSessionIndex::new(&self.coach_state);
         let mut unexported_targets = Vec::new();
-        let mut count_unexported = 0usize;
         let mut count_exported = 0usize;
         let mut count_analyzed = 0usize;
-        let mut total_pool = 0usize;
         for entry in sessions {
             if self.exclude_synthetic_empty && (entry.is_synthetic || entry.is_empty_run) {
                 continue;
             }
-            total_pool += 1;
             match ledger.status(entry) {
                 CoachSessionStatus::NotExported => {
-                    count_unexported += 1;
                     if !entry.is_incomplete {
                         unexported_targets.push(entry);
                     }
@@ -290,6 +324,9 @@ impl CoachExportPage {
             }
         }
 
+        // 待导出卡片和一键导出按钮必须统计同一批完整对局。
+        let count_unexported = unexported_targets.len();
+        let total_pool = count_unexported + count_exported + count_analyzed;
         let selected_entries: Vec<&SessionSummaryEntry> = sessions
             .iter()
             .filter(|e| self.selected_keys.contains(&canonical_session_key(e)))
@@ -313,9 +350,10 @@ impl CoachExportPage {
                     return false;
                 }
                 if let Some(target_st) = self.status_filter {
-                    if ledger.status(e) != target_st {
-                        return false;
-                    }
+                    return match target_st {
+                        CoachSessionStatus::NotExported => ledger.is_pending(e),
+                        _ => ledger.status(e) == target_st,
+                    };
                 }
                 true
             })
@@ -416,7 +454,7 @@ impl CoachExportPage {
                     &mut status_opt,
                     &[
                         (0, tr(lang, "全部", "All")),
-                        (1, tr(lang, "未导出", "Pending")),
+                        (1, tr(lang, "待导出", "Pending")),
                         (2, tr(lang, "已导出", "Exported")),
                         (3, tr(lang, "已分析", "Analyzed")),
                     ],
@@ -2628,8 +2666,8 @@ impl CoachExportPage {
                                         } else {
                                             tr(
                                                 lang,
-                                                "注意：本局缺少同目录 .replay.json 侧车文件，仅能导出紧凑逐发开火表。",
-                                                "Note: No companion .replay.json sidecar found; only compact shot table is available.",
+                                                "本局回放文件缺失、损坏或与对局不匹配。将导出可用的报告数据，不含回放轨迹。",
+                                                "The replay is missing, damaged, or belongs to another session. The export will include available report data without a replay trajectory.",
                                             )
                                             .to_string()
                                         }

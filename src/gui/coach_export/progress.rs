@@ -85,29 +85,40 @@ pub fn canonical_session_key(entry: &SessionSummaryEntry) -> String {
     }
 }
 
-/// Build a basename index once per pass instead of scanning both ledgers for every pending run.
-struct LedgerLookup<'a, T> {
+/// 带日期的历史路径只能匹配同一天。只有未记录日期的旧键可以按文件名回退。
+pub(super) fn ledger_key_parts(key: &str) -> (&str, &str) {
+    let mut parts = key.trim().rsplit(['/', '\\']);
+    let name = parts.next().unwrap_or_default();
+    let day = parts.next().unwrap_or_default();
+    let dated = day.len() == 10
+        && day.bytes().enumerate().all(|(i, c)| match i {
+            4 | 7 => c == b'-',
+            _ => c.is_ascii_digit(),
+        });
+    (if dated { day } else { "" }, name)
+}
+
+pub(super) struct LedgerLookup<'a, T> {
     exact: &'a BTreeMap<String, T>,
-    by_basename: BTreeMap<&'a str, &'a T>,
+    by_session: BTreeMap<(&'a str, &'a str), &'a T>,
 }
 
 impl<'a, T> LedgerLookup<'a, T> {
-    fn new(exact: &'a BTreeMap<String, T>) -> Self {
-        let mut by_basename = BTreeMap::new();
+    pub(super) fn new(exact: &'a BTreeMap<String, T>) -> Self {
+        let mut by_session = BTreeMap::new();
         for (key, value) in exact {
-            // Same fallback as the old ordered scan: trim, treat both separators alike,
-            // and use the first matching key if several legacy paths share a basename.
-            let name = key.trim().rsplit(['/', '\\']).next().unwrap_or_default();
-            by_basename.entry(name).or_insert(value);
+            by_session.entry(ledger_key_parts(key)).or_insert(value);
         }
-        Self { exact, by_basename }
+        Self { exact, by_session }
     }
 
-    fn get(&self, canonical: &str, file_name: &str) -> Option<&'a T> {
+    pub(super) fn get(&self, canonical: &str) -> Option<&'a T> {
+        let (day, name) = ledger_key_parts(canonical);
         self.exact
             .get(canonical)
-            .or_else(|| self.exact.get(file_name))
-            .or_else(|| self.by_basename.get(file_name).copied())
+            .or_else(|| self.by_session.get(&(day, name)).copied())
+            .or_else(|| self.exact.get(name))
+            .or_else(|| self.by_session.get(&("", name)).copied())
     }
 }
 
@@ -130,9 +141,9 @@ impl<'a> CoachSessionIndex<'a> {
         entry: &SessionSummaryEntry,
     ) -> (CoachSessionStatus, Option<&'a AnalyzedRecord>) {
         let key = canonical_session_key(entry);
-        if let Some(record) = self.analyzed.get(&key, &entry.file_name) {
+        if let Some(record) = self.analyzed.get(&key) {
             (CoachSessionStatus::Analyzed, Some(record))
-        } else if self.exported.get(&key, &entry.file_name).is_some() {
+        } else if self.exported.get(&key).is_some() {
             (CoachSessionStatus::Exported, None)
         } else {
             (CoachSessionStatus::NotExported, None)

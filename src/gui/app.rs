@@ -18,7 +18,7 @@ pub(crate) use sidebar::{category_accent_color, render_category_filter_chip, ren
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align, Align2, Color32, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke,
@@ -63,14 +63,14 @@ use crate::gui::replay_panel::ReplayTab;
 use crate::gui::sens_lab::{render_sens_lab_page, SensLabState, SensProfileSync};
 use crate::gui::settings::{
     ai_coach_dir_for_save_dir, apply_accent_preset, build_steam_launch_option,
-    effective_daily_goal_runs, effective_ui_font_scale, effective_ui_mode, format_mouse_summary,
-    format_mousepad_summary, inspect_ai_coach_workspace, is_manual_zero_sens, load_app_settings,
-    normalize_mousepad_glide, normalize_mousepad_surface, normalize_ui_font_scale,
-    open_folder_in_explorer, open_folder_or_select_file, query_windows_autostart_enabled,
-    query_windows_start_menu_pinned, resolve_data_save_dir, resolve_effective_sensitivity_meta,
-    save_app_settings, scaffold_ai_coach_workspace, sessions_dir_for_save_dir,
-    set_windows_autostart, set_windows_start_menu_shortcut, should_auto_open_onboarding,
-    spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach,
+    compute_badge_clear_watermark_ms, effective_daily_goal_runs, effective_ui_font_scale,
+    effective_ui_mode, format_mouse_summary, format_mousepad_summary, inspect_ai_coach_workspace,
+    is_manual_zero_sens, load_app_settings, normalize_mousepad_glide, normalize_mousepad_surface,
+    normalize_ui_font_scale, open_folder_in_explorer, open_folder_or_select_file,
+    query_windows_autostart_enabled, query_windows_start_menu_pinned, resolve_data_save_dir,
+    resolve_effective_sensitivity_meta, save_app_settings, scaffold_ai_coach_workspace,
+    sessions_dir_for_save_dir, set_windows_autostart, set_windows_start_menu_shortcut,
+    should_auto_open_onboarding, spawn_windows_folder_picker, sync_hardware_profile_to_ai_coach,
     windows_start_menu_programs_dir, windows_start_menu_shortcut_path, AccentPreset, AppSettings,
     AppUiMode, DEFAULT_UI_FONT_SCALE, GRIP_PRESETS, MAX_UI_FONT_SCALE, MIN_UI_FONT_SCALE,
     SETTINGS_FILE_NAME, UI_FONT_SCALE_PRESETS, UI_FONT_SCALE_STEP,
@@ -2927,6 +2927,11 @@ impl eframe::App for KovaaksCoachApp {
         let pending_count = self
             .coach_export_page
             .count_pending_unexported(&self.sessions);
+        if self.active_page == PrimaryNavPage::AiCoach
+            && self.nav_ai_coach_badge_count(pending_count) > 0
+        {
+            self.mark_ai_coach_badge_seen();
+        }
         self.render_primary_nav_rail(ctx, &status, mem_hz, raw_hz, pending_count);
 
         // 2. 分派当前一级页面
@@ -3178,6 +3183,39 @@ impl eframe::App for KovaaksCoachApp {
 // ============================================================================
 
 impl KovaaksCoachApp {
+    /// 计算左侧一级导航栏「AI 教练」图标实际显示的未读角标局数。
+    fn nav_ai_coach_badge_count(&self, raw_pending_count: usize) -> usize {
+        if self.settings.ai_coach_badge_seen_ms > 0 {
+            self.coach_export_page
+                .count_nav_badge_pending(&self.sessions, self.settings.ai_coach_badge_seen_ms)
+        } else {
+            raw_pending_count
+        }
+    }
+
+    /// 将当前待导出对局标记为已读（点进 AI 教练页时调用，更新水位时间戳，不删除任何对局）。
+    fn mark_ai_coach_badge_seen(&mut self) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let latest_pending_ms = self
+            .coach_export_page
+            .latest_pending_epoch_ms(&self.sessions);
+        let watermark = compute_badge_clear_watermark_ms(now_ms, latest_pending_ms);
+        if self.settings.ai_coach_badge_seen_ms != watermark {
+            self.settings.ai_coach_badge_seen_ms = watermark;
+            let _ = save_app_settings(&self.data_root, &self.settings);
+        }
+    }
+
+    /// 打开 AI 教练页面：刷新账本并立即将左上角未读蓝点数字清零。
+    pub(super) fn open_ai_coach_page(&mut self) {
+        self.coach_export_page.reload_state(&self.data_save_dir);
+        self.mark_ai_coach_badge_seen();
+        self.active_page = PrimaryNavPage::AiCoach;
+    }
+
     /// 处理「概览」或「评分」页回传的跨页跳转与发号回放定位请求
     fn apply_page_nav_actions(
         &mut self,
@@ -3197,8 +3235,7 @@ impl KovaaksCoachApp {
             self.active_page = PrimaryNavPage::Settings;
         }
         if actions.go_ai_coach {
-            self.coach_export_page.reload_state(&self.data_save_dir);
-            self.active_page = PrimaryNavPage::AiCoach;
+            self.open_ai_coach_page();
         }
         if let Some(id) = actions.jump_to_replay_shot {
             self.pending_replay_shot = Some(id);
@@ -3228,6 +3265,7 @@ impl KovaaksCoachApp {
         pending_count: usize,
     ) {
         let lang = self.lang;
+        let nav_badge_count = self.nav_ai_coach_badge_count(pending_count);
 
         let nav_width = if self.nav_collapsed {
             crate::gui::nav_icons::NAV_WIDTH_COLLAPSED
@@ -3416,7 +3454,7 @@ impl KovaaksCoachApp {
                             PrimaryNavPage::AiCoach,
                             NavIcon::AiCoach,
                             tr(lang, "AI 教练", "AI Coach"),
-                            (pending_count > 0).then_some(pending_count),
+                            (nav_badge_count > 0).then_some(nav_badge_count),
                         ),
                     ];
                     for (page, icon, tip, badge) in nav_items {
@@ -3424,11 +3462,11 @@ impl KovaaksCoachApp {
                         // 页面路由与历史状态处理保持原样，仅把字母胶囊换成线性矢量图标
                         if collapsed_nav_button(ui, icon, active, tip, badge).clicked() {
                             if page == PrimaryNavPage::AiCoach {
-                                self.coach_export_page.reload_state(&self.data_save_dir);
+                                self.open_ai_coach_page();
                             } else {
                                 self.coach_export_page.reset_transient_ui();
+                                self.active_page = page;
                             }
-                            self.active_page = page;
                         }
                         ui.add_space(4.0);
                     }
@@ -3518,7 +3556,7 @@ impl KovaaksCoachApp {
 
                 // 5. AI 教练（类历史记录双栏页面：左侧勾选边栏 + 右侧练习清单与导出工作台）
                 let is_ai_coach = self.active_page == PrimaryNavPage::AiCoach;
-                let badge_text = crate::gui::nav_icons::badge_label(pending_count);
+                let badge_text = crate::gui::nav_icons::badge_label(nav_badge_count);
                 if expanded_nav_button(
                     ui,
                     NavIcon::AiCoach,
@@ -3528,8 +3566,7 @@ impl KovaaksCoachApp {
                 )
                 .clicked()
                 {
-                    self.coach_export_page.reload_state(&self.data_save_dir);
-                    self.active_page = PrimaryNavPage::AiCoach;
+                    self.open_ai_coach_page();
                 }
 
                 // 底部独立工具区：与上方功能菜单分隔开；设置按钮置底

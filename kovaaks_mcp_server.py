@@ -744,6 +744,22 @@ def _report_start_ms(ts: Any) -> Optional[int]:
     return (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
 
 
+def _valid_replay_timing(frames: Any, duration: Any) -> bool:
+    """与桌面导出和本地简报一致，拒绝损坏的帧和没有帧证据的超长时间轴。"""
+    if (type(duration) is not int or not 0 < duration <= MAX_REPLAY_DURATION_MS
+            or not isinstance(frames, list) or len(frames) < 2):
+        return False
+    elapsed = 0
+    for row in frames:
+        if (not isinstance(row, list) or len(row) != 6
+                or not all(type(x) is int for x in row[:4])
+                or not 0 <= row[0] <= 65535
+                or not isinstance(row[4], list) or not isinstance(row[5], list)):
+            return False
+        elapsed += row[0]
+    return duration <= elapsed + 2000
+
+
 def _replay_summary(
     report_path: Path,
     replay_name: Any,
@@ -820,11 +836,11 @@ def _replay_summary(
             start = _report_start_ms(meta.get("timestamp_utc"))
             start_raw = data.get("session_start_utc_ms")
             if (data.get("replay_version") != "1.0.0"
-                    or not meta.get("scenario_name") or data.get("scenario_name") != meta["scenario_name"]
+                    or not isinstance(meta.get("scenario_name"), str) or not meta["scenario_name"].strip()
+                    or data.get("scenario_name") != meta["scenario_name"]
                     or start is None or start < 0
                     or isinstance(start_raw, bool) or not isinstance(start_raw, int) or start_raw != start
-                    or not isinstance(frames_raw, list) or len(frames_raw) < 2
-                    or _safe_int(data.get("duration_ms")) <= 0):
+                    or not _valid_replay_timing(frames_raw, data.get("duration_ms"))):
                 return {"file": clean_name, "exists": False, "sidecar_source": "rejected",
                         "error": "回放与本局的场景或起点不匹配，或回放格式无效"}
             events_raw = data.get("events")
@@ -846,9 +862,10 @@ def _replay_summary(
                     is_beam=is_beam,
                 )
         else:
-            summary["parse_error"] = True
-    except (OSError, ValueError, TypeError, KeyError, OverflowError):
-        summary["parse_error"] = True
+            raise ValueError("回放顶层应为对象")
+    except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
+        return {"file": clean_name, "exists": False, "sidecar_source": "rejected",
+                "parse_error": True, "error": "回放文件读取或解析失败，已忽略"}
     return summary
 
 
@@ -1018,8 +1035,6 @@ def read_telemetry_data(
         warnings.append(f"未知 primary_collider_kind={geometry['collider_kind']}，按 Sphere 处理")
     if geometry["legacy_capsule_healed"]:
         warnings.append("旧存档胶囊纵横比 < 1.0，已按 1.0 + aspect 自愈，建议重新导出")
-    if data.get("replay_file") is None:
-        warnings.append("无回放侧车（replay_file 缺失）")
 
     shot_events = data.get("shot_events") or []
     if not isinstance(shot_events, list):
@@ -1040,11 +1055,21 @@ def read_telemetry_data(
     )
     has_slice = replay_start_sec is not None or replay_end_sec is not None
     embedded_digest = data.get("replay_ai_digest")
+    digest_status = data.get("replay_digest_status")
+    if digest_status in ("omitted_tier1", "unavailable_sidecar_missing_or_corrupt"):
+        embedded_digest = None
+    has_embedded = isinstance(embedded_digest, str) and bool(embedded_digest.strip())
+    if (not has_slice and effective_tier == "L3" and exported_tier == "L2"
+            and not data.get("replay_file") and has_embedded):
+        effective_tier = "L2"
+        warnings.append("本次导出仅含 L2 摘要。查看 L3 轨迹需从原始对局重新导出。")
+    if (not data.get("replay_file") and digest_status != "omitted_tier1"
+            and (not has_embedded or has_slice)):
+        warnings.append("无回放侧车（replay_file 缺失）")
     can_reuse_embedded = (
         not has_slice
         and effective_tier != "L1"
-        and isinstance(embedded_digest, str)
-        and bool(embedded_digest.strip())
+        and has_embedded
         and (effective_tier == "L2" or exported_tier == "L3")
     )
     replay_summary_obj = _replay_summary(
@@ -1061,6 +1086,11 @@ def read_telemetry_data(
     if can_reuse_embedded:
         if replay_summary_obj is None:
             replay_summary_obj = {"file": data.get("replay_file"), "exists": False}
+        if effective_tier == "L2":
+            # L3 的最后一节是整段轨迹，显式降档不能原样返回。
+            embedded_digest = re.split(
+                r"(?m)^[ \t]*- (?:三档专属|Tier 3 Exclusive) ·", embedded_digest, maxsplit=1
+            )[0].rstrip()
         replay_summary_obj["embedded_ai_digest"] = embedded_digest
 
     try:

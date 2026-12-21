@@ -5,7 +5,7 @@ use super::{
     canonical_session_key, load_companion_replay, AiReplayDetailTier, Tier3ConfirmState,
     WebAiExportFormat,
 };
-use crate::gui::data::{ScenarioCategory, SessionSummaryEntry};
+use crate::gui::data::{kpi_metric_mode, KpiMetricMode, ScenarioCategory, SessionSummaryEntry};
 use crate::gui::replay_math::ReplaySequence;
 use crate::types::{replay_collider_kind, AiCoachSessionReport, SessionReplayData};
 
@@ -65,14 +65,15 @@ pub(super) fn load_replay_sequence_for_session(
 pub fn estimate_session_tier_tokens(entry: &SessionSummaryEntry) -> Tier3ConfirmState {
     let raw_main = fs::read_to_string(&entry.path).unwrap_or_default();
     let parsed_report = serde_json::from_str::<AiCoachSessionReport>(&raw_main).ok();
-    let shot_count = parsed_report
-        .as_ref()
-        .map(|r| r.shot_events.len())
-        .unwrap_or(0);
     let is_beam_or_tracking = parsed_report
         .as_ref()
-        .map(|r| r.is_beam_tracking_session || r.tracking_analysis.applicable)
+        .map(|r| kpi_metric_mode(r) != KpiMetricMode::Click)
         .unwrap_or(entry.category == ScenarioCategory::Tracking);
+    // 旧光束局的逐 tick 事件会在导出时移除，不计入离散点击。
+    let shot_count = parsed_report
+        .as_ref()
+        .filter(|_| !is_beam_or_tracking)
+        .map_or(0, |r| r.shot_events.len());
     let duration_sec = parsed_report
         .as_ref()
         .map(|r| {
@@ -85,11 +86,19 @@ pub fn estimate_session_tier_tokens(entry: &SessionSummaryEntry) -> Tier3Confirm
         .unwrap_or(entry.duration_sec)
         .max(1.0);
 
-    let (has_replay, frame_count, target_count, raw_rep_bytes) = parsed_report
+    let (replay_ms, frame_count, target_count, raw_rep_bytes) = parsed_report
         .as_ref()
         .and_then(|report| load_companion_replay(&entry.path, report))
-        .map(|(data, bytes)| (true, data.frames.len(), data.target_catalog.len(), bytes))
+        .map(|(data, bytes)| {
+            (
+                data.duration_ms,
+                data.frames.len(),
+                data.target_catalog.len(),
+                bytes,
+            )
+        })
         .unwrap_or_default();
+    let has_replay = replay_ms > 0;
 
     // 一档：全局统计表 + 3D 靶面指标摘要 ≈ 1,050 tokens
     let est_tier1_tokens = 1_050usize;
@@ -98,11 +107,8 @@ pub fn estimate_session_tier_tokens(entry: &SessionSummaryEntry) -> Tier3Confirm
     let micro_replay_tokens = if has_replay { 1_450 } else { 0 };
     let est_tier2_tokens = est_tier1_tokens + compact_shots_tokens + micro_replay_tokens + 450;
     // 三档：二档 + 全程 10Hz（每 100ms 一点）预投影连续靶面轨迹与目标运动流（每秒约 125 tokens）
-    let full_10hz_tokens = if has_replay {
-        (duration_sec * 125.0).round() as usize
-    } else {
-        0
-    };
+    // 超长局只导出保留的回放窗口。旧报告的时长还可能是场景预算。
+    let full_10hz_tokens = (f64::from(replay_ms) * 0.125).round() as usize;
     let est_tier3_tokens = est_tier2_tokens + full_10hz_tokens;
     let est_raw_125hz_tokens = (raw_main.len() + raw_rep_bytes) / 3;
 
@@ -171,7 +177,7 @@ pub(super) fn estimate_single_entry_tokens_fast(
     } else {
         0
     };
-    tier2 + full_10hz_tokens
+    tier2.saturating_add(full_10hz_tokens)
 }
 
 /// 批量估算一次导出交给 AI 分析所需的约估 Token（`web_format == None` 为本地 Agent；`Some(...)` 为网页端打包）
@@ -189,7 +195,7 @@ pub fn estimate_batch_export_tokens(
     let sum: usize = entries
         .iter()
         .map(|e| estimate_single_entry_tokens_fast(e, tier))
-        .sum();
+        .fold(0, usize::saturating_add);
     let prompt_overhead = if web_format.is_some() { 450 } else { 0 };
-    sum + prompt_overhead
+    sum.saturating_add(prompt_overhead)
 }

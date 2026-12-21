@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -57,6 +58,23 @@ class EvidenceTests(unittest.TestCase):
 
     def write(self, data, name="test.json"):
         (self.exports / name).write_text(json.dumps(data), encoding="utf-8")
+
+    def test_flat_session_key_uses_gui_local_day_and_handles_invalid_time(self):
+        day = datetime.fromtimestamp(START / 1000).strftime("%Y-%m-%d")
+        self.assertEqual(coach._route3_session_key("run.json", report()), f"{day}/run.json")
+        self.assertEqual(coach._route3_session_key("run.json", report(ts=10**100)), "run.json")
+
+    def test_mark_analyzed_does_not_mark_another_day_with_the_same_filename(self):
+        days = ["2026-11-27", "2026-11-28"]
+        self.write({"sessions": [
+            {"session_key": f"{day}/run.json", "exported_rel_path": f"exported_sessions/{day}/run.json"}
+            for day in days
+        ]}, "manifest.json")
+        coach.mark_coach_state_analyzed([r"2026-11-28\run.json"], "today", sync_runs=False)
+        rows = coach.load_json(str(self.exports / "manifest.json"))["sessions"]
+        self.assertFalse(rows[0].get("analyzed"))
+        self.assertTrue(rows[1]["analyzed"])
+        self.assertEqual(rows[1]["summary"], "today")
 
     def test_mcp_reads_aliases_only_under_the_resolved_project(self):
         self.write(report())
@@ -254,7 +272,9 @@ class EvidenceTests(unittest.TestCase):
                 companion = target / data["replay_file"]
                 for change in ({}, {"scenario_name": "Pasu Small"},
                                {"session_start_utc_ms": START + 60_000},
-                               {"replay_version": "0.5.1"}, {"frames": []}):
+                               {"replay_version": "0.5.1"}, {"frames": []},
+                               {"duration_ms": True}, {"duration_ms": "8"},
+                               {"duration_ms": 60000}, {"frames": [None, None]}):
                     with self.subTest(source=target.parent.name, change=change):
                         companion.write_text(json.dumps({**replay, **change}), encoding="utf-8")
                         result = mcp.read_telemetry_data(str(path), replay_tier="L2")
@@ -267,6 +287,56 @@ class EvidenceTests(unittest.TestCase):
                             pacing = result["replay_file"]["ai_digest"]["pacing_2s_windows"]
                             self.assertEqual(pacing[0]["kills"], 1)
                 companion.unlink()
+
+    def test_mcp_rejects_unreadable_sidecar_and_preserves_main_report(self):
+        data = report(ts="2023-11-14T22:13:20Z")
+        data["replay_file"] = "run.replay.json"
+        self.write(data)
+        with patch.object(mcp, "project_root", return_value=self.root):
+            for raw in ("[1,2]", "{"):
+                with self.subTest(raw=raw):
+                    (self.exports / "run.replay.json").write_text(raw, encoding="utf-8")
+                    result = mcp.read_telemetry_data("exported_sessions/test.json")
+                    self.assertEqual(result["status"], "ok")
+                    self.assertFalse(result["replay_file"]["exists"])
+                    self.assertEqual(result["replay_file"]["sidecar_source"], "rejected")
+                    self.assertTrue(result["warnings"])
+
+    def test_mcp_obeys_embedded_replay_tier_and_status(self):
+        data = report()
+        key = "exported_sessions/test.json"
+        data.update(export_replay_tier="L3", replay_digest_status="embedded",
+                    replay_ai_digest="Miss#1\n- Tier 3 Exclusive · Full-Run 10Hz:\n0.0,0,0,0,1")
+        with patch.object(mcp, "project_root", return_value=self.root):
+            self.write(data)
+            full = mcp.read_telemetry_data(key)
+            self.assertIn("10Hz", full["replay_file"]["embedded_ai_digest"])
+            self.assertFalse(any("replay_file" in w for w in full["warnings"]))
+            reduced = mcp.read_telemetry_data(key, replay_tier="L2")
+            self.assertEqual(reduced["replay_file"]["embedded_ai_digest"], "Miss#1")
+            data["replay_digest_status"] = "unavailable_sidecar_missing_or_corrupt"
+            self.write(data)
+            rejected = mcp.read_telemetry_data(key)
+            self.assertNotIn("embedded_ai_digest", rejected["replay_file"] or {})
+            self.assertTrue(rejected["warnings"])
+
+    def test_l3_request_without_sidecar_keeps_l2_evidence_and_explains_limit(self):
+        data = report()
+        data.update(export_replay_tier="L2", replay_digest_status="embedded", replay_ai_digest="Miss#1")
+        self.write(data)
+        with patch.object(mcp, "project_root", return_value=self.root), \
+             patch.dict(os.environ, KOVAAKS_REPLAY_TIER_EXPLICIT="L3"):
+            result = mcp.read_telemetry_data("exported_sessions/test.json", replay_tier="L3")
+            self.assertEqual(result["effective_replay_tier"], "L2")
+            self.assertEqual(result["replay_file"]["embedded_ai_digest"], "Miss#1")
+            self.assertTrue(any("仅含 L2" in w for w in result["warnings"]))
+            text = "\n".join(coach._render_route3_telemetry_section("run.json", data))
+            self.assertIn("仅含 L2", text)
+            self.assertIn("Miss#1", text)
+            data["replay_digest_status"] = "unavailable_sidecar_missing_or_corrupt"
+            text = "\n".join(coach._render_route3_telemetry_section("run.json", data))
+            self.assertNotIn("Miss#1", text)
+            self.assertIn("已忽略", text)
 
     def test_mcp_and_web_brief_distinguish_missing_and_zero_tracking(self):
         data = report(beam=True)

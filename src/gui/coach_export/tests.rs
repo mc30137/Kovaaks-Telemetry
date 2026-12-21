@@ -145,7 +145,7 @@
         for (entry, summary) in [
             (&dated, "dated"),
             (&bare, "bare"),
-            (&alias, "first legacy key"),
+            (&alias, "second legacy key"),
         ] {
             let (status, record) = ledger.status_and_note(entry);
             assert_eq!(status, CoachSessionStatus::Analyzed);
@@ -154,6 +154,48 @@
         assert_eq!(ledger.status(&exported), CoachSessionStatus::Exported);
         assert!(ledger.is_pending(&missing));
         let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn dated_runs_do_not_share_status_or_manifest_notes_across_days() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-ledger-days-").unwrap();
+        let first = mk_entry(tmp.path(), "2026-11-27", "run.json", "Pasu");
+        let second = mk_entry(tmp.path(), "2026-11-28", "run.json", "Pasu");
+        let coach = ai_coach_dir_for_save_dir(tmp.path());
+        fs::create_dir_all(coach.join("state")).unwrap();
+        fs::write(
+            coach.join("state/coach_state.json"),
+            r#"{"analyzed":{"2026-11-27/run.json":"yesterday"}}"#,
+        ).unwrap();
+        let state = load_coach_state(&coach);
+        let index = CoachSessionIndex::new(&state);
+        assert_eq!(index.status(&first), CoachSessionStatus::Analyzed);
+        assert!(index.is_pending(&second));
+
+        let dir = export_sessions_to_ai_coach_with_tier(
+            tmp.path(), &[&first, &second], AiReplayDetailTier::Tier1Summary, UiLang::Zh,
+        ).unwrap().target_dir;
+        let manifest: Value = serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        let rows = manifest["sessions"].as_array().unwrap();
+        assert_eq!(rows[0]["session_key"], canonical_session_key(&second));
+        assert_eq!(rows[0]["analyzed"], false);
+        assert_eq!(rows[0]["summary"], "");
+        assert_eq!(rows[1]["summary"], "yesterday");
+        fs::remove_file(dir.join(canonical_session_key(&second))).unwrap();
+        let state = load_coach_state(&coach);
+        assert!(!state.exported.contains_key(&canonical_session_key(&second)));
+        assert!(CoachSessionIndex::new(&state).is_pending(&second));
+
+        // 旧账本只有文件名作为键，日期仍保存在副本路径中。
+        fs::write(
+            coach.join("state/coach_state.json"),
+            r#"{"exported":{"run.json":"exported_sessions/2026-11-27/run.json"}}"#,
+        )
+        .unwrap();
+        let state = load_coach_state(&coach);
+        let index = CoachSessionIndex::new(&state);
+        assert_eq!(index.status(&first), CoachSessionStatus::Exported);
+        assert!(index.is_pending(&second));
     }
 
     #[test]
@@ -892,24 +934,51 @@
             ..Default::default()
         };
         let mut data = serde_json::to_value(&replay).unwrap();
+        data["is_truncated_window"] = Value::Bool(true);
+        data["source_start_ms"] = Value::from(240_000);
         data["personal_notes"] = Value::from("not part of the replay");
         fs::write(&source, serde_json::to_vec(&data).unwrap()).unwrap();
         let exported = export().join(canonical_session_key(&entry));
         let sidecar = exported.with_extension("replay.json");
         let read = |path: &Path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(read(&sidecar), serde_json::to_value(&replay).unwrap());
+        let mut expected = data.clone();
+        expected.as_object_mut().unwrap().remove("personal_notes");
+        assert_eq!(read(&sidecar), expected);
+        assert!(read(&exported)["replay_ai_digest"].as_str().unwrap().contains("仅保留"));
         assert_eq!(read(&exported)["replay_file"], "run.replay.json");
+        assert_eq!(read(&exported)["replay_digest_status"], "embedded_with_sidecar");
+
+        let mut report = read(&entry.path);
+        report["replay_file"] = Value::from("run.replay.json");
+        report["session_meta"]["duration_sec"] = Value::from(1_000.0);
+        report["replay_ai_digest"] = Value::from("stale");
+        fs::write(&entry.path, serde_json::to_vec(&report).unwrap()).unwrap();
+        let estimate = estimate_session_tier_tokens(&entry);
+        assert_eq!(estimate.est_tier3_tokens - estimate.est_tier2_tokens, 60 * 125);
+        let web = export_sessions_for_web_ai_with_tier(
+            tmp.path(), &[&entry], WebAiExportFormat::CombinedJson,
+            AiReplayDetailTier::Tier3FullTrajectory, UiLang::En,
+        ).unwrap();
+        let bundle = read(&web.output_file);
+        let web_session = &bundle["sessions"][0];
+        assert_eq!(web_session["replay_digest_status"], "embedded");
+        assert!(web_session.get("replay_file").is_none());
+        assert!(web_session["replay_ai_digest"].as_str().unwrap().contains("10Hz"));
+        assert!(web_session["replay_ai_digest"].as_str().unwrap().contains("Truncated"));
 
         // 主报告旁有同名文件不代表它属于该局。重导出也必须清掉旧副本和账本引用。
         let mut other = data.clone();
         other["session_start_utc_ms"] = Value::from(replay.session_start_utc_ms + 60_000);
+        let mut bad_duration = data.clone();
+        bad_duration["duration_ms"] = Value::from(u32::MAX);
         data["scenario_name"] = Value::from("Other");
-        for conflict in [serde_json::json!({"my_notes":"private"}), other, data] {
+        for conflict in [serde_json::json!({"my_notes":"private"}), other, data, bad_duration] {
             fs::write(&source, serde_json::to_vec(&conflict).unwrap()).unwrap();
             assert!(!estimate_session_tier_tokens(&entry).has_replay_sidecar);
             let root = export();
             assert!(!sidecar.exists());
             assert!(read(&exported).get("replay_file").is_none());
+            assert!(read(&exported).get("replay_ai_digest").is_none());
             assert!(!fs::read_to_string(root.join("manifest.json"))
                 .unwrap()
                 .contains("run.replay.json"));
@@ -1222,6 +1291,17 @@
     }
 
     #[test]
+    fn tier3_estimates_do_not_wrap_on_extreme_report_duration() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-estimate-").unwrap();
+        let mut entry = mk_entry(tmp.path(), "2026-11-28", "run.json", "Pasu");
+        let tier = AiReplayDetailTier::Tier3FullTrajectory;
+        entry.duration_sec = 1e30;
+        let single = estimate_single_entry_tokens_fast(&entry, tier);
+        assert!(single > estimate_single_entry_tokens_fast(&entry, AiReplayDetailTier::Tier2KeyReplay));
+        assert!(estimate_batch_export_tokens(&[&entry, &entry], tier, None) >= single);
+    }
+
+    #[test]
     fn long_clicking_runs_render_default_coach_page_at_400_401_and_600_kills() {
         let save_dir = temp_dir_for_test("coach_large_kill_count");
         for kills in [400, 401, 600] {
@@ -1485,6 +1565,9 @@
             fs::read_to_string(result.output_file).unwrap()
         };
         let click = export(&report, WebAiExportFormat::MarkdownPrompt);
+        let estimate = estimate_session_tier_tokens(&entry);
+        assert_eq!(estimate.shot_event_count, 1);
+        assert!(!estimate.is_beam_or_tracking);
         assert!(click.contains("Initial On-Target 73.0%"));
         assert!(click.contains("TTFS 412ms"));
         assert!(click.contains("On-Target 64.0%"));
@@ -1523,6 +1606,9 @@
             300
         ];
         let json = export(&report, WebAiExportFormat::CombinedJson);
+        let estimate = estimate_session_tier_tokens(&entry);
+        assert_eq!(estimate.shot_event_count, 0);
+        assert!(estimate.is_beam_or_tracking);
         assert!(!json.contains("shot_events_compact_csv"));
         let summary: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(summary["sessions"][0]["is_beam_tracking_session"], true);
@@ -1989,6 +2075,34 @@
         assert_eq!(del_res2.deleted_sessions, 1);
         assert!(!e2.path.exists());
         assert!(!save_dir.join("sessions").join("2026-12-06").exists());
+
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn test_nav_badge_pending_count_watermark() {
+        let save_dir = temp_dir_for_test("nav_badge_count");
+        let mut e_old = mk_entry(&save_dir, "2026-12-06", "old.json", "Tile Frenzy");
+        e_old.epoch_ms = 1_000;
+        let mut e_new = mk_entry(&save_dir, "2026-12-06", "new.json", "Tile Frenzy");
+        e_new.epoch_ms = 2_000;
+        let mut e_inc = mk_entry(&save_dir, "2026-12-06", "inc.json", "Tile Frenzy");
+        e_inc.epoch_ms = 5_000;
+        e_inc.is_incomplete = true;
+        let mut e_syn = mk_entry(&save_dir, "2026-12-06", "syn.json", "Tile Frenzy");
+        e_syn.epoch_ms = 6_000;
+        e_syn.is_synthetic = true;
+        let mut e_empty = mk_entry(&save_dir, "2026-12-06", "empty.json", "Tile Frenzy");
+        e_empty.epoch_ms = 7_000;
+        e_empty.is_empty_run = true;
+
+        let sessions = vec![e_old, e_new, e_inc, e_syn, e_empty];
+        let page = CoachExportPage::default();
+        assert_eq!(page.count_pending_unexported(&sessions), 2);
+        assert_eq!(page.latest_pending_epoch_ms(&sessions), 2_000);
+        assert_eq!(page.count_nav_badge_pending(&sessions, 0), 2);
+        assert_eq!(page.count_nav_badge_pending(&sessions, 1_500), 1);
+        assert_eq!(page.count_nav_badge_pending(&sessions, 2_000), 0);
 
         let _ = fs::remove_dir_all(&save_dir);
     }

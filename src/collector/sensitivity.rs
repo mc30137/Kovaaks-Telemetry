@@ -87,41 +87,41 @@ pub enum SensScale {
 }
 
 impl SensScale {
-    /// 全部 35 项独立可选比例列表（严格对齐 KovaaK's 官方 `FovSensConfig.json` 含 `Sens` 字段的全部比例）
+    /// 全部 35 项独立可选比例列表（通用物理单位置顶/置底，中间 32 款游戏按英文显示名首字母 A–Z 排序；严格对齐 KovaaK's 官方 `FovSensConfig.json`）
     pub const ALL_SELECTABLE: [SensScale; 35] = [
         SensScale::CmPer360,
-        SensScale::Valorant,
-        SensScale::CounterStrike,
         SensScale::ApexLegends,
-        SensScale::Overwatch,
-        SensScale::Strinova,
-        SensScale::DeltaForce,
-        SensScale::MarvelRivals,
-        SensScale::TheFinals,
-        SensScale::RainbowSix,
-        SensScale::CallOfDuty,
-        SensScale::Deadlock,
-        SensScale::FragPunk,
-        SensScale::Fortnite,
-        SensScale::Pubg,
+        SensScale::Battalion,
         SensScale::Battlefield6,
         SensScale::BattlefieldV,
+        SensScale::CallOfDuty,
+        SensScale::CounterStrike,
+        SensScale::Deadlock,
+        SensScale::DeltaForce,
+        SensScale::Destiny2,
+        SensScale::Diabotical,
+        SensScale::Fortnite,
+        SensScale::FragPunk,
+        SensScale::Gta5,
+        SensScale::GundamEvolution,
+        SensScale::Halo,
+        SensScale::HuntShowdown,
+        SensScale::MarvelRivals,
+        SensScale::Overwatch,
+        SensScale::Paladins,
+        SensScale::Pubg,
         SensScale::QuakeSource,
         SensScale::QuakeChampions,
-        SensScale::Destiny2,
-        SensScale::Halo,
-        SensScale::Rust,
-        SensScale::HuntShowdown,
-        SensScale::Diabotical,
+        SensScale::RainbowSix,
         SensScale::ReflexArena,
-        SensScale::Splitgate,
-        SensScale::Paladins,
-        SensScale::Battalion,
-        SensScale::Ue4,
-        SensScale::GundamEvolution,
-        SensScale::Gta5,
         SensScale::Roblox,
         SensScale::RobloxArsenal,
+        SensScale::Rust,
+        SensScale::Splitgate,
+        SensScale::Strinova,
+        SensScale::TheFinals,
+        SensScale::Ue4,
+        SensScale::Valorant,
         SensScale::InPer360,
         SensScale::CountsPer360,
     ];
@@ -1030,6 +1030,26 @@ SensScale=Valorant
     #[test]
     fn test_all_35_kovaaks_scales_roundtrip_and_official_formulas() {
         assert_eq!(SensScale::ALL_SELECTABLE.len(), 35);
+        assert_eq!(SensScale::ALL_SELECTABLE[0], SensScale::CmPer360);
+        assert_eq!(
+            &SensScale::ALL_SELECTABLE[33..],
+            &[SensScale::InPer360, SensScale::CountsPer360]
+        );
+        let unique: std::collections::HashSet<SensScale> =
+            SensScale::ALL_SELECTABLE.iter().copied().collect();
+        assert_eq!(unique.len(), 35, "ALL_SELECTABLE 不得含重复项");
+        for pair in SensScale::ALL_SELECTABLE[1..33].windows(2) {
+            let a = pair[0].display_name().to_ascii_lowercase();
+            let b = pair[1].display_name().to_ascii_lowercase();
+            assert!(
+                a < b,
+                "游戏列表应按显示名首字母升序排列: {:?} ({}) >= {:?} ({})",
+                pair[0],
+                pair[0].display_name(),
+                pair[1],
+                pair[1].display_name()
+            );
+        }
         for sc in SensScale::ALL_SELECTABLE {
             assert_eq!(SensScale::from_config_str(sc.as_key()), sc, "key={}", sc.as_key());
             assert_eq!(

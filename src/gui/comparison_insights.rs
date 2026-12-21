@@ -10,8 +10,8 @@ use crate::gui::data::{
     is_beam_tick_session, ttk_sample_valid, SessionSummaryEntry,
 };
 use crate::gui::i18n::{tr, UiLang};
-use crate::gui::theme::palette;
-use crate::gui::widgets::{render_mini_pill, render_section_card};
+use crate::gui::theme::{palette, RichTextExt};
+use crate::gui::widgets::render_mini_pill;
 use crate::types::AiCoachSessionReport;
 
 // ============================================================================
@@ -634,16 +634,44 @@ pub fn render_conclusions_card(
     subtitle: Option<&str>,
     scroll_id: &str,
 ) {
+    render_conclusions_card_aligned(ui, conclusions, lang, subtitle, scroll_id, None);
+}
+
+/// 支持指定目标外框高度的对比结论卡片（用于双栏底边对齐，滚动区自适应剩余高度）。
+pub fn render_conclusions_card_aligned(
+    ui: &mut Ui,
+    conclusions: &[Conclusion],
+    lang: UiLang,
+    subtitle: Option<&str>,
+    scroll_id: &str,
+    target_outer_height: Option<f32>,
+) -> (egui::Response, f32) {
     let base_title = tr(lang, "智能对比结论", "Comparison Insights");
     let title = match subtitle {
         Some(sub) if !sub.trim().is_empty() => format!("{base_title}  —  {sub}"),
         _ => base_title.to_string(),
     };
 
-    render_section_card(ui, &title, |ui| {
+    crate::gui::widgets::show_card_aligned(ui, target_outer_height, |ui| {
+        let card_content_top = ui.cursor().top();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&title)
+                    .size(crate::gui::theme::type_scale::SECTION_TITLE)
+                    .bold()
+                    .color(palette::TEXT_PRIMARY),
+            );
+        });
+        ui.add_space(8.0);
+        let header_used = (ui.cursor().top() - card_content_top).max(0.0);
+        let scroll_max_h = target_outer_height
+            .map(|h| (h - 28.0 - header_used).max(48.0))
+            .unwrap_or(220.0);
+
         egui::ScrollArea::vertical()
             .id_source(scroll_id)
-            .max_height(220.0)
+            .min_scrolled_height(scroll_max_h)
+            .max_height(scroll_max_h)
             .show(ui, |ui| {
                 for (idx, conclusion) in conclusions.iter().enumerate() {
                     let (badge_text, badge_color, text_color) = match conclusion.insight_type {
@@ -680,7 +708,7 @@ pub fn render_conclusions_card(
                     }
                 }
             });
-    });
+    })
 }
 
 /// 基于同场景历史对局（默认排除 0 发空局、合成演示数据与当前局自身）计算「本局 vs 同场景历史均值」智能对比结论。

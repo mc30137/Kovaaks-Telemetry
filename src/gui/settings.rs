@@ -402,6 +402,9 @@ pub struct AppSettings {
     /// 左侧一级导航栏是否处于折叠态（`56px` 仅图标 / `172px` 展开）
     #[serde(default)]
     pub nav_collapsed: bool,
+    /// 「AI 教练」导航角标已读水位（epoch ms；`0` 表示尚未进入过，点进页面时自动清零，仅 `epoch_ms` 大于该值的新对局重新计数）
+    #[serde(default)]
+    pub ai_coach_badge_seen_ms: u64,
 }
 
 impl Default for AppSettings {
@@ -441,8 +444,17 @@ impl Default for AppSettings {
             ui_font_scale: 0.0,
             include_official_history: true,
             nav_collapsed: false,
+            ai_coach_badge_seen_ms: 0,
         }
     }
+}
+
+/// 计算「消除当前 AI 教练导航角标」时的水位时间戳（epoch ms）。
+///
+/// 取当前时间与当前待导出对局中最大时间戳的较大值（至少为 `1`），确保所有当前
+/// 待导出对局（包括 `epoch_ms == 0` 或时钟微偏的新对局）立即满足 `<= watermark`。
+pub fn compute_badge_clear_watermark_ms(now_epoch_ms: u64, latest_pending_epoch_ms: u64) -> u64 {
+    now_epoch_ms.max(latest_pending_epoch_ms).max(1)
 }
 
 /// 判断启动时是否应自动弹出「初次上手引导」向导（纯函数，便于单测）。
@@ -1722,6 +1734,26 @@ mod tests {
         save_app_settings(&root, &s).unwrap();
         let loaded = load_app_settings(&root);
         assert!((effective_ui_font_scale(&loaded) - 1.25).abs() < 1e-4);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_ai_coach_badge_settings_legacy_roundtrip_and_watermark() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"mouse_dpi":800}"#).unwrap();
+        assert_eq!(legacy.ai_coach_badge_seen_ms, 0);
+
+        assert_eq!(compute_badge_clear_watermark_ms(0, 0), 1);
+        assert_eq!(compute_badge_clear_watermark_ms(1000, 2000), 2000);
+        assert_eq!(compute_badge_clear_watermark_ms(3000, 2000), 3000);
+
+        let root = temp_dir_for_test("ai_coach_badge");
+        let s = AppSettings {
+            ai_coach_badge_seen_ms: 1_795_891_200_000,
+            ..Default::default()
+        };
+        save_app_settings(&root, &s).unwrap();
+        let loaded = load_app_settings(&root);
+        assert_eq!(loaded.ai_coach_badge_seen_ms, 1_795_891_200_000);
         let _ = fs::remove_dir_all(&root);
     }
 }

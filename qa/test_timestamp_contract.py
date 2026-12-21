@@ -157,6 +157,38 @@ class TimestampContractTests(unittest.TestCase):
                             self.assertEqual("Miss#1" in brief, case["accepted"])
                             self.assertEqual("已忽略" in brief, not case["accepted"])
 
+    def test_malformed_legacy_replay_does_not_abort_the_report(self):
+        case = load_fixture("replay_identity_v1.json")["cases"][0]
+        report = {
+            "session_meta": {"scenario_name": case["scenario_name"], "timestamp_utc": case["timestamp_utc"]},
+            "replay_file": case["replay_file"],
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, KOVAAKS_REPLAY_TIER_EXPLICIT="L3"):
+            path = Path(tmp) / case["replay_file"]
+            for bad in ({"frames": [None, []]}, {"frames": [[None, 0, 0, 0, [], []]] * 2},
+                        {"cam_keys": [], "cam_origin_cm": [1]}, {"events": 7},
+                        {"duration_ms": 60000}, {"duration_ms": True}):
+                with self.subTest(bad=bad):
+                    path.write_text(json.dumps({**build_sidecar(case["sidecar"]), **bad}), encoding="utf-8")
+                    text = "\n".join(ac_brief._render_route3_telemetry_section(str(path.parent / "run.json"), report))
+                    self.assertIn("已忽略", text)
+                    self.assertIn("对账校验", text)
+                    self.assertNotIn("t_s,pitch_deg", text)
+
+    def test_explicit_l2_omits_embedded_l3_trajectory(self):
+        for title in ("三档专属 · 全程 10Hz", "Tier 3 Exclusive · Full-Run 10Hz"):
+            report = {
+                "export_replay_tier": "L3", "replay_file": "test.replay.json",
+                "replay_ai_digest": f"Miss#1\n- {title}:\n```csv\nt_s,pitch_deg,yaw_deg,aim_spd_deg_s,guide_uid\n0.0,0,0,0,1\n```",
+            }
+            with self.subTest(title=title), patch.dict(os.environ, KOVAAKS_REPLAY_TIER_EXPLICIT="L2"), \
+                 patch.object(ac_brief, "_resolve_route3_replay_sidecar_path") as resolve:
+                text = "\n".join(ac_brief._render_route3_telemetry_section("run.json", report))
+                resolve.assert_not_called()
+                self.assertIn("Miss#1", text)
+                self.assertNotIn("10Hz", text)
+                self.assertNotIn("0.0,0,0,0,1", text)
+
     def test_local_coach_uses_embedded_digest_without_loading_sidecar(self):
         report = {
             "session_meta": {"scenario_name": "Pasu", "timestamp_utc": "2023-11-14T22:13:20Z"},

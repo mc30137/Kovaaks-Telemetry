@@ -220,14 +220,19 @@ impl TelemetryTab for HeatmapTab {
             palette::accent()
         };
 
-        let render_left = |tab: &mut Self, ui: &mut egui::Ui, ctx_state: &mut TabSharedContext<'_>| {
+        let render_left = |tab: &mut Self,
+                           ui: &mut egui::Ui,
+                           ctx_state: &mut TabSharedContext<'_>,
+                           min_outer_height: Option<f32>|
+         -> (egui::Response, f32) {
             // 左侧：Aimlabs 3D 热力球 (新版) / 经典靶面玫瑰环 (旧版)，支持随时切换
-            render_section_card_with_badge_help(
+            render_section_card_with_badge_help_aligned(
                 ui,
                 left_card_title,
                 crate::gui::glossary::texts::HEATMAP,
                 &acc_badge,
                 acc_badge_color,
+                min_outer_height,
                 |ui| {
                     // 顶部风格切换胶囊栏 + 辅助开关
                     ui.horizontal_wrapped(|ui| {
@@ -506,75 +511,104 @@ impl TelemetryTab for HeatmapTab {
                         }
                     }
                 },
-            );
+            )
         };
 
         let render_spatial_details_cards = |ui: &mut egui::Ui| {
-            let draw_rings = |ui: &mut egui::Ui| {
-                render_section_card(
+            let draw_rings = |ui: &mut egui::Ui, min_h: Option<f32>| -> (egui::Response, f32) {
+                render_section_card_aligned(
                     ui,
                     tr(
                         lang,
                         "五层径向环分布 (Radial Zone Distribution)",
                         "Radial Zone Distribution (5 Rings)",
                     ),
+                    min_h,
                     |ui| {
                         draw_radial_zone_bars(ui, report, lang);
                     },
-                );
+                )
             };
-            let draw_quads = |ui: &mut egui::Ui| {
-                render_section_card(
+            let draw_quads = |ui: &mut egui::Ui, min_h: Option<f32>| -> (egui::Response, f32) {
+                render_section_card_aligned(
                     ui,
                     tr(
                         lang,
                         "四象限落点热区矩阵 (Quadrant Distribution)",
                         "Quadrant Distribution Matrix",
                     ),
+                    min_h,
                     |ui| {
                         draw_quadrant_matrix(ui, report, lang);
                     },
-                );
+                )
             };
-            let draw_centroid = |ui: &mut egui::Ui| {
-                render_section_card(
+            let draw_centroid = |ui: &mut egui::Ui, min_h: Option<f32>| -> (egui::Response, f32) {
+                render_section_card_aligned(
                     ui,
                     tr(
                         lang,
                         "质心偏移与散布诊断 (Centroid & Spread)",
                         "Centroid Offset & Spread Diagnosis",
                     ),
+                    min_h,
                     |ui| {
                         draw_centroid_diagnosis(ui, report, lang);
                     },
-                );
+                )
             };
 
-            if ui.available_width() >= 980.0 {
+            let avail_row_w = ui.available_width();
+            if avail_row_w >= 980.0 {
+                let row_id = ui
+                    .id()
+                    .with(("heatmap_spatial_row_h", 3usize, (avail_row_w / 16.0).round() as i32));
+                let prev_h: f32 = ui.ctx().data(|d| d.get_temp::<f32>(row_id).unwrap_or(0.0));
+                let min_h = (prev_h > 0.0).then_some(prev_h);
+                let mut max_nat = 0.0_f32;
                 ui.columns(3, |cols| {
-                    draw_rings(&mut cols[0]);
-                    draw_quads(&mut cols[1]);
-                    draw_centroid(&mut cols[2]);
+                    max_nat = max_nat.max(draw_rings(&mut cols[0], min_h).1);
+                    max_nat = max_nat.max(draw_quads(&mut cols[1], min_h).1);
+                    max_nat = max_nat.max(draw_centroid(&mut cols[2], min_h).1);
                 });
-            } else if ui.available_width() >= 640.0 {
+                ui.ctx().data_mut(|d| d.insert_temp(row_id, max_nat));
+                if (max_nat - prev_h).abs() > 0.5 {
+                    ui.ctx().request_repaint();
+                }
+            } else if avail_row_w >= 640.0 {
+                let row_id = ui
+                    .id()
+                    .with(("heatmap_spatial_row_h", 2usize, (avail_row_w / 16.0).round() as i32));
+                let prev_h: f32 = ui.ctx().data(|d| d.get_temp::<f32>(row_id).unwrap_or(0.0));
+                let min_h = (prev_h > 0.0).then_some(prev_h);
+                let mut max_nat = 0.0_f32;
                 ui.columns(2, |cols| {
-                    draw_rings(&mut cols[0]);
-                    draw_quads(&mut cols[1]);
+                    max_nat = max_nat.max(draw_rings(&mut cols[0], min_h).1);
+                    max_nat = max_nat.max(draw_quads(&mut cols[1], min_h).1);
                 });
+                ui.ctx().data_mut(|d| d.insert_temp(row_id, max_nat));
+                if (max_nat - prev_h).abs() > 0.5 {
+                    ui.ctx().request_repaint();
+                }
                 ui.add_space(10.0);
-                draw_centroid(ui);
+                draw_centroid(ui, None);
             } else {
                 ui.vertical(|ui| {
-                    draw_rings(ui);
+                    draw_rings(ui, None);
                     ui.add_space(10.0);
-                    draw_quads(ui);
+                    draw_quads(ui, None);
                     ui.add_space(10.0);
-                    draw_centroid(ui);
+                    draw_centroid(ui, None);
                 });
             }
         };
 
-        let render_right = |ui: &mut egui::Ui, ctx_state: &mut TabSharedContext<'_>| {
+        let render_right = |ui: &mut egui::Ui,
+                            ctx_state: &mut TabSharedContext<'_>,
+                            left_outer_h: Option<f32>,
+                            left_natural_h: Option<f32>|
+         -> f32 {
+            let right_top_y = ui.cursor().top();
             crate::gui::review_charts::render_core_conclusions_card(
                 ui,
                 report,
@@ -583,7 +617,14 @@ impl TelemetryTab for HeatmapTab {
                 fov,
             );
             ui.add_space(10.0);
-            if let Some((conclusions, subtitle)) =
+            let used_above_bot = (ui.cursor().top() - right_top_y).max(0.0);
+            let bot_target_h = match (left_outer_h, left_natural_h) {
+                (Some(l_outer), Some(l_nat)) if l_nat - used_above_bot >= 110.0 => {
+                    Some((l_outer - used_above_bot).max(110.0))
+                }
+                _ => None,
+            };
+            let bot_resp = if let Some((conclusions, subtitle)) =
                 crate::gui::comparison_insights::compute_scenario_history_conclusions(
                     report,
                     ctx_state.all_sessions,
@@ -592,17 +633,20 @@ impl TelemetryTab for HeatmapTab {
                     lang,
                 )
             {
-                crate::gui::comparison_insights::render_conclusions_card(
+                crate::gui::comparison_insights::render_conclusions_card_aligned(
                     ui,
                     &conclusions,
                     lang,
                     Some(&subtitle),
                     "heatmap_scenario_comparison_insights_scroll",
-                );
+                    bot_target_h,
+                )
+                .0
             } else {
-                render_section_card(
+                render_section_card_aligned(
                     ui,
                     tr(lang, "智能对比结论", "Comparison Insights"),
+                    bot_target_h,
                     |ui| {
                         ui.add(
                             egui::Label::new(
@@ -617,8 +661,10 @@ impl TelemetryTab for HeatmapTab {
                             .wrap(),
                         );
                     },
-                );
-            }
+                )
+                .0
+            };
+            (bot_resp.rect.bottom() - right_top_y).max(0.0)
         };
 
         let avail_w = ui.available_width();
@@ -626,6 +672,15 @@ impl TelemetryTab for HeatmapTab {
             let gap = 12.0;
             let left_w = (avail_w * 0.42).clamp(380.0, 520.0);
             let right_w = (avail_w - left_w - gap).max(380.0);
+            let pair_id = ui.id().with((
+                "heatmap_top_pair_left_h",
+                (avail_w / 16.0).round() as i32,
+                self.visual_style as u8,
+            ));
+            let prev_left_min_h: f32 = ui.ctx().data(|d| d.get_temp::<f32>(pair_id).unwrap_or(0.0));
+            let mut left_outer_h = 0.0_f32;
+            let mut left_natural_h = 0.0_f32;
+            let mut right_outer_h = 0.0_f32;
 
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -634,7 +689,14 @@ impl TelemetryTab for HeatmapTab {
                     Layout::top_down(Align::LEFT),
                     |ui| {
                         ui.set_width(left_w);
-                        render_left(self, ui, ctx_state);
+                        let (l_resp, l_nat) = render_left(
+                            self,
+                            ui,
+                            ctx_state,
+                            (prev_left_min_h > 0.0).then_some(prev_left_min_h),
+                        );
+                        left_outer_h = l_resp.rect.height();
+                        left_natural_h = l_nat;
                     },
                 );
                 ui.allocate_ui_with_layout(
@@ -642,14 +704,28 @@ impl TelemetryTab for HeatmapTab {
                     Layout::top_down(Align::LEFT),
                     |ui| {
                         ui.set_width(right_w);
-                        render_right(ui, ctx_state);
+                        right_outer_h = render_right(
+                            ui,
+                            ctx_state,
+                            Some(left_outer_h),
+                            Some(left_natural_h),
+                        );
                     },
                 );
             });
+            let next_left_min_h = if right_outer_h > left_natural_h + 0.5 {
+                right_outer_h
+            } else {
+                0.0
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(pair_id, next_left_min_h));
+            if (next_left_min_h - prev_left_min_h).abs() > 0.5 {
+                ui.ctx().request_repaint();
+            }
         } else {
-            render_right(ui, ctx_state);
+            render_right(ui, ctx_state, None, None);
             ui.add_space(10.0);
-            render_left(self, ui, ctx_state);
+            render_left(self, ui, ctx_state, None);
         }
 
         if !fov {
@@ -1501,7 +1577,7 @@ fn draw_radial_zone_bars(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang:
         ),
     ];
 
-    for (label, pct, color) in zones {
+    for (idx, (label, pct, color)) in zones.into_iter().enumerate() {
         ui.horizontal(|ui| {
             let label_w = (ui.available_width() * 0.43).clamp(108.0, 140.0);
             ui.add_sized(
@@ -1523,7 +1599,9 @@ fn draw_radial_zone_bars(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang:
                     .color(color),
             );
         });
-        ui.add_space(4.0);
+        if idx + 1 < zones.len() {
+            ui.add_space(4.0);
+        }
     }
 }
 
@@ -1573,7 +1651,7 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: 
         ]
     };
 
-    for row in cells {
+    for (row_idx, row) in cells.iter().enumerate() {
         ui.columns(2, |cols| {
             for (idx, (name, pct)) in row.iter().enumerate() {
                 let intensity = (*pct / max_q).clamp(0.0, 1.0);
@@ -1588,7 +1666,7 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: 
                     .fill(bg)
                     .stroke(Stroke::NONE)
                     .rounding(Rounding::same(9.0))
-                    .inner_margin(Margin::symmetric(8.0, 6.0))
+                    .inner_margin(Margin::symmetric(10.0, 10.0))
                     .show(&mut cols[idx], |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -1625,7 +1703,9 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: 
                 }
             }
         });
-        ui.add_space(6.0);
+        if row_idx + 1 < cells.len() {
+            ui.add_space(8.0);
+        }
     }
 }
 
@@ -1991,6 +2071,218 @@ mod tests {
                 },
             );
             assert!(!out.shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_heatmap_tab_cards_align_bottom_edges_in_wide_and_medium_layouts() {
+        fn collect_card_rects(out: &egui::FullOutput) -> Vec<Rect> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<Rect>) {
+                match shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == palette::BG_CARD
+                            && (r.rounding.nw - crate::gui::widgets::CARD_ROUNDING).abs() < 0.1
+                            && r.rect.width() >= 180.0
+                            && r.rect.height() >= 80.0 =>
+                    {
+                        acc.push(r.rect);
+                    }
+                    egui::Shape::Vec(vs) => {
+                        for s in vs {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rects = Vec::new();
+            for cs in &out.shapes {
+                walk(&cs.shape, &mut rects);
+            }
+            rects
+        }
+
+        let mut rep = AiCoachSessionReport::default();
+        rep.session_meta.scenario_name = "1wall6Targets".into();
+        rep.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+        rep.overall_summary.accuracy_pct = 83.96;
+        rep.flick_kinetics.total_flicks_analyzed = 50;
+        rep.flick_kinetics.miss_timing_breakdown = MissTimingBreakdown {
+            total_misses_analyzed: 17,
+            early_click_pct: 29.0,
+            late_click_pct: 12.0,
+            trajectory_miss_pct: 59.0,
+            avg_early_lead_ms: 29.0,
+            avg_late_lag_ms: 31.0,
+        };
+        rep.shot_events.push(ShotEventRecord {
+            shot_id: 1,
+            is_hit: true,
+            u_norm: 0.1,
+            v_norm: -0.05,
+            r_norm: 0.11,
+            ..Default::default()
+        });
+
+        let mut cur_entry = SessionSummaryEntry {
+            path: std::path::PathBuf::from("cur.json"),
+            file_name: "cur.json".into(),
+            scenario_name: "1wall6Targets".into(),
+            scenario_hash: "real".into(),
+            timestamp_utc: "2026-12-06T10:00:00Z".into(),
+            epoch_ms: 1_796_500_000_000,
+            date_label: "2026-12-06 10:00".into(),
+            date_day: "2026-12-06".into(),
+            category: ScenarioCategory::Static,
+            coordinate_system: "view_aligned_target_plane_normalized_uv".into(),
+            is_backfill: false,
+            is_synthetic: false,
+            is_empty_run: false,
+            is_incomplete: false,
+            official_score: 105.0,
+            accuracy_pct: 83.96,
+            kills_total: 90,
+            avg_ttk_ms: 580.0,
+            on_target_initial_pct: 52.0,
+            overshoot_pct: 20.0,
+            ldlj: -14.2,
+            path_eff_pct: 84.0,
+            max_on_target_streak_ms: 0.0,
+            modified_epoch_secs: 1_796_500_000,
+            duration_sec: 60.0,
+            cm_per_360: Some(35.0),
+        };
+        let mut prev_entry = cur_entry.clone();
+        prev_entry.path = std::path::PathBuf::from("prev.json");
+        prev_entry.file_name = "prev.json".into();
+        prev_entry.accuracy_pct = 91.0;
+        prev_entry.avg_ttk_ms = 549.0;
+        prev_entry.overshoot_pct = 27.2;
+        prev_entry.epoch_ms = 1_796_400_000_000;
+        cur_entry.accuracy_pct = 83.96;
+        let all_sessions = [cur_entry.clone(), prev_entry];
+
+        for (lang, width, zoom) in [
+            (UiLang::Zh, 1800.0, 1.0),
+            (UiLang::Zh, 1460.0, 1.0),
+            (UiLang::En, 1460.0, 1.0),
+            (UiLang::Zh, 1200.0, 1.0),
+            (UiLang::Zh, 1460.0, 1.35),
+            (UiLang::Zh, 920.0, 1.0),
+        ] {
+            let ins = crate::gui::local_insights::compute_local_session_insights(
+                &rep,
+                None,
+                "relaxed_claw",
+                lang,
+            );
+            let ctx = egui::Context::default();
+            crate::gui::theme::configure_visuals_and_fonts(&ctx);
+            ctx.set_zoom_factor(zoom);
+            let mut tab = HeatmapTab::default();
+            let logical_w = width / zoom;
+            let mut last_out = None;
+            // 运行 3 帧让跨帧等高测量稳定收敛
+            for _ in 0..3 {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(logical_w, 1200.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let mut shot = None;
+                            let mut replay_shot = None;
+                            let mut req_tab = None;
+                            let mut req_session = None;
+                            let mut req_rating = false;
+                            let mut req_jump = None;
+                            let mut ctx_state = TabSharedContext {
+                                selected_shot_id: &mut shot,
+                                requested_replay_shot: &mut replay_shot,
+                                requested_tab: &mut req_tab,
+                                requested_session_path: &mut req_session,
+                                current_session_path: Some(cur_entry.path.as_path()),
+                                all_sessions: &all_sessions,
+                                lang,
+                                is_simple_mode: false,
+                                insights: Some(&ins),
+                                requested_rating_page: &mut req_rating,
+                                requested_shot_jump: &mut req_jump,
+                                is_aggregated_view: false,
+                                aggregated_run_count: 1,
+                                replay: None,
+                                replay_error: None,
+                                compare_report: None,
+                                compare_replay: None,
+                            };
+                            tab.ui(ui, &rep, &mut ctx_state);
+                        });
+                    },
+                );
+                last_out = Some(out);
+            }
+
+            let rects = collect_card_rects(last_out.as_ref().unwrap());
+            assert!(
+                rects.len() >= 6,
+                "应至少绘制 6 张主卡片 (w={width} zoom={zoom} lang={lang:?}), 实际={}",
+                rects.len()
+            );
+            let avail_w = logical_w - 16.0;
+            if avail_w >= 860.0 {
+                // 顶行：左列 1 张卡 + 右列 2 张卡（底边应齐平）
+                let min_top = rects.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+                let top_left = rects
+                    .iter()
+                    .filter(|r| (r.top() - min_top).abs() < 2.0)
+                    .min_by(|a, b| a.left().total_cmp(&b.left()))
+                    .unwrap();
+                let right_cards: Vec<&Rect> = rects
+                    .iter()
+                    .filter(|r| r.left() > top_left.right() && r.top() < top_left.bottom() + 20.0)
+                    .collect();
+                let right_bottom = right_cards
+                    .iter()
+                    .map(|r| r.bottom())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    (top_left.bottom() - right_bottom).abs() <= 1.5,
+                    "顶行左右底边未对齐 (w={width} zoom={zoom} lang={lang:?}): left={} right={}",
+                    top_left.bottom(),
+                    right_bottom
+                );
+
+                // 底行：空间分布明细（宽屏 3 列齐平，中屏 2 列齐平）
+                let spatial_top = rects
+                    .iter()
+                    .filter(|r| r.top() > top_left.bottom() + 10.0)
+                    .map(|r| r.top())
+                    .fold(f32::INFINITY, f32::min);
+                let row_cards: Vec<&Rect> = rects
+                    .iter()
+                    .filter(|r| (r.top() - spatial_top).abs() < 2.0)
+                    .collect();
+                let expected = if avail_w >= 980.0 { 3 } else { 2 };
+                assert!(
+                    row_cards.len() >= expected,
+                    "空间分布明细同行卡片数不足 (w={width} zoom={zoom}): got={} expected={expected}",
+                    row_cards.len()
+                );
+                let max_b = row_cards.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
+                let min_b = row_cards
+                    .iter()
+                    .map(|r| r.bottom())
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    (max_b - min_b).abs() <= 1.5,
+                    "空间分布明细底边未对齐 (w={width} zoom={zoom} lang={lang:?}): min={min_b} max={max_b}"
+                );
+            }
         }
     }
 }

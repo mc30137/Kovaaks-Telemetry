@@ -1160,9 +1160,21 @@ def _route3_session_key(file_path: str, data: Dict[str, Any]) -> str:
         return f"{parent_name}/{fname}"
     ts_ms = _route3_ts_to_epoch_ms((data.get("session_meta") or {}).get("timestamp_utc"))
     if ts_ms:
-        day = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+        # 无日期目录的旧报告也按 GUI 的本机自然日归档。
+        try:
+            day = datetime.fromtimestamp(ts_ms / 1000.0).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            return fname
         return f"{day}/{fname}"
     return fname
+
+
+def _ledger_key(key: str) -> str:
+    """与 GUI 一致，保留历史相对路径中紧邻文件名的日期。"""
+    parts = key.strip().replace("\\", "/").rsplit("/", 2)
+    if len(parts) >= 2 and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", parts[-2]):
+        return "/".join(parts[-2:])
+    return parts[-1]
 
 
 def _analyzed_records(value: Any) -> Dict[str, Any]:
@@ -1225,7 +1237,7 @@ def mark_coach_state_analyzed(session_keys: List[str], summary: str = "", *, syn
         result = _mark_coach_state_analyzed(session_keys, summary)
     if sync_runs and session_keys:
         # 手动标记也按实际报告时间回写，不能把复制文件的时间当成对局时间。
-        wanted = {key.strip().replace("\\", "/") for key in session_keys}
+        wanted = {_ledger_key(key) for key in session_keys}
         starts = []
         for root in _route3_session_dirs():
             for fp in glob.iglob(os.path.join(root, "**", "*.json"), recursive=True):
@@ -1272,22 +1284,20 @@ def _mark_coach_state_analyzed(session_keys: List[str], summary: str) -> Tuple[i
     manifest_path = os.path.join(BASE_DIR, "exported_sessions", "manifest.json")
     manifest = load_json(manifest_path, None)
     if isinstance(manifest, dict) and isinstance(manifest.get("sessions"), list):
-        key_set = set(cleaned)
-        base_set = {os.path.basename(k) for k in cleaned}
+        updates = {_ledger_key(k): analyzed_map[k] for k in cleaned}
         changed = False
         for item in manifest["sessions"]:
             if not isinstance(item, dict):
                 continue
             sk = str(item.get("session_key") or "").strip().replace("\\", "/")
             rel = str(item.get("exported_rel_path") or "").strip().replace("\\", "/")
-            bname = os.path.basename(sk or rel)
-            if sk in key_set or rel in key_set or (bname and bname in base_set):
-                if not item.get("analyzed"):
-                    item["analyzed"] = True
-                    changed = True
-                if not item.get("analyzed_at"):
-                    item["analyzed_at"] = now_iso
-                    changed = True
+            key = _ledger_key(sk)
+            if "/" not in key and rel:
+                key = _ledger_key(rel)
+            record = updates.get(key) or updates.get(os.path.basename(key))
+            if record:
+                item.update(analyzed=True, analyzed_at=now_iso, summary=record["summary"])
+                changed = True
         if changed:
             manifest["updated_at"] = now_iso
             m_tmp = manifest_path + ".tmp"
@@ -1935,7 +1945,7 @@ def _load_matching_route3_replay(rep_path: str, meta: Dict[str, Any]) -> Optiona
             or data.get("scenario_name") != scenario
             or start is None or type(replay_start) is not int or replay_start != start
             or not isinstance(frames, list) or len(frames) < 2
-            or type(duration) is not int or duration <= 0):
+            or type(duration) is not int or not 0 < duration <= 3_600_000):
         return None
     return data
 
@@ -1971,8 +1981,11 @@ def _format_route3_replay_digest_lines(
     cam_idx = 0
     last_deltas: Dict[int, List[int]] = {}
     for row in rep_data.get("frames") or []:
-        if not isinstance(row, list) or len(row) < 6:
-            continue
+        if (not isinstance(row, list) or len(row) != 6
+                or not all(type(x) is int for x in row[:4])
+                or not 0 <= row[0] <= 65535
+                or not isinstance(row[4], list) or not isinstance(row[5], list)):
+            raise ValueError("无效的回放帧")
         dt_ms, pitch_cd, yaw_cd, puid, alive_uids, moved = (
             int(row[0]),
             int(row[1]),
@@ -2006,8 +2019,9 @@ def _format_route3_replay_digest_lines(
                 "targets": tgts,
             }
         )
-    if not frames:
-        return []
+    # 与 MCP 的 2 秒窗口对齐，避免用末帧填充异常过长的时间轴。
+    if len(frames) < 2 or rep_data["duration_ms"] > last_t + 2000:
+        raise ValueError("回放帧与声明时长不符")
 
     def _proj(cpos: List[float], tpos: List[float], p_deg: float, y_deg: float, meta: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
         rx, ry, rz = tpos[0] - cpos[0], tpos[1] - cpos[1], tpos[2] - cpos[2]
@@ -2067,6 +2081,8 @@ def _format_route3_replay_digest_lines(
     events = rep_data.get("events") or []
     misses = [e for e in events if isinstance(e, dict) and e.get("event_kind") == 0]
     out_lines: List[str] = []
+    if rep_data.get("is_truncated_window"):
+        out_lines.append("  - 回放已截断，仅保留对局末段。以下时间从保留片段起点算起。")
     if is_beam:
         out_lines.append("  - 连续光束跟靶会话：逐发事件不记录，权威总命中/总开火请以 session_meta.integrity_check 为准。")
     elif misses:
@@ -2093,7 +2109,7 @@ def _format_route3_replay_digest_lines(
 
     if tier_u == "L3":
         dur_ms = int(rep_data.get("duration_ms") or frames[-1]["t_ms"])
-        out_lines.append("  - 三档专属 · 全程 10Hz (每 100ms) 连续预投影靶面轨迹流 (CSV):")
+        out_lines.append("  - 三档专属 · 10Hz (每 100ms) 连续预投影靶面轨迹流 (CSV):")
         out_lines.append("    ```csv")
         out_lines.append("    t_s,pitch_deg,yaw_deg,aim_spd_deg_s,primary_uid,u_r,v_r,r_norm,on_target")
         t_c = 0.0
@@ -2215,7 +2231,7 @@ def _render_route3_telemetry_section(
         )
 
     explicit_tier = (os.environ.get("KOVAAKS_REPLAY_TIER_EXPLICIT") or "").strip().upper()
-    exported_tier = (best_data.get("export_replay_tier") or "").strip().upper()
+    exported_tier = str(best_data.get("export_replay_tier") or "").strip().upper()
     effective_tier = (
         explicit_tier
         if explicit_tier in ("L1", "L2", "L3")
@@ -2229,6 +2245,13 @@ def _render_route3_telemetry_section(
 
     replay_name = best_data.get("replay_file")
     embedded_digest = best_data.get("replay_ai_digest")
+    digest_status = best_data.get("replay_digest_status")
+    if digest_status in ("omitted_tier1", "unavailable_sidecar_missing_or_corrupt"):
+        embedded_digest = None
+    if (effective_tier == "L3" and exported_tier == "L2" and not replay_name
+            and isinstance(embedded_digest, str) and embedded_digest.strip()):
+        lines.append("- 本次导出仅含 L2 摘要。查看 L3 轨迹需从原始对局重新导出。")
+        effective_tier = "L2"
     if effective_tier == "L1":
         lines.append("- 回放侧车：已按一档（L1 省流）省略逐发与微回放")
     elif isinstance(embedded_digest, str) and embedded_digest.strip() and (
@@ -2238,23 +2261,31 @@ def _render_route3_telemetry_section(
             f"- 回放微距摘要（已按 `{effective_tier}` 预投影嵌入，零额外侧车读取开销）："
         )
         for dl in embedded_digest.strip().splitlines():
+            # Rust 导出的中英文 L3 摘要均以全程轨迹收尾。显式降档时保留前面的 L2 内容。
+            if effective_tier == "L2" and dl.lstrip().startswith(("- 三档专属 ·", "- Tier 3 Exclusive ·")):
+                break
             lines.append(f"  {dl}" if dl else "")
     elif replay_name:
         rep_path = _resolve_route3_replay_sidecar_path(best_fp, replay_name)
         replay = _load_matching_route3_replay(rep_path, meta) if rep_path else None
+        digest = None
         if replay is not None:
+            try:
+                digest = _format_route3_replay_digest_lines(
+                    replay, tier=effective_tier, is_beam=_route3_is_beam_like(best_data)
+                )
+            except (TypeError, ValueError, OverflowError, IndexError, KeyError):
+                # 可选的旧侧车局部损坏时，仍然保留主报告与同批其他对局。
+                pass
+        if digest is not None:
             lines.append(
                 f"- 回放侧车：`{replay_name}`（按 `{effective_tier}` 提取关键微回放）"
             )
-            lines.extend(
-                _format_route3_replay_digest_lines(
-                    replay,
-                    tier=effective_tier,
-                    is_beam=_route3_is_beam_like(best_data),
-                )
-            )
+            lines.extend(digest)
         else:
             lines.append(f"- 回放侧车：`{replay_name}`（缺失、格式无效或与本局不匹配，已忽略）")
+    elif digest_status == "unavailable_sidecar_missing_or_corrupt":
+        lines.append("- 回放侧车：导出时缺失、损坏或与本局不匹配，已忽略")
     else:
         lines.append("- 回放侧车：无（离线回填 / 旧版本会话 / 采集时禁用回放）")
 
@@ -2421,7 +2452,7 @@ def cmd_exported_brief(
         return 0
 
     state = read_coach_state()
-    analyzed_set = set(state.get("analyzed", {}).keys())
+    analyzed_set = {_ledger_key(key) for key in state.get("analyzed", {})}
 
     manifest_path = os.path.join(exp_dir, "manifest.json")
     manifest_allowed_files: Optional[set] = None

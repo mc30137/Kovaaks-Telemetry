@@ -1,11 +1,12 @@
+use super::ledger::write_manifest;
 use super::{
     ai_coach_dir_for_save_dir, build_objective_row, build_tiered_objective_json_value,
     canonical_session_key, coach_state_for_write, format_compact_shot_events_block,
     format_replay_digest_for_ai, format_web_ai_csv, format_web_ai_markdown_or_txt, fs,
     is_backfill_coordinate_system, load_replay_sequence_for_session, lock_coach_ledger,
-    normalize_key, now_iso8601_utc, scaffold_ai_coach_workspace, tr, web_ai_coach_prompt_text,
+    now_iso8601_utc, scaffold_ai_coach_workspace, tr, web_ai_coach_prompt_text,
     web_ai_exports_dir_for_save_dir, AiCoachSessionReport, AiReplayDetailTier, CoachStateFile,
-    ExportBatchResult, ExportedRecord, KpiMetricMode, ManifestEntry, ManifestFile, Path,
+    ExportBatchResult, ExportedRecord, KpiMetricMode, Path,
     SessionReplayData, SessionSummaryEntry, UiLang, Value, WebAiExportFormat, WebAiExportResult,
 };
 
@@ -15,7 +16,8 @@ pub(super) fn load_companion_replay(
     report: &AiCoachSessionReport,
 ) -> Option<(SessionReplayData, usize)> {
     let path = match report.replay_file.as_deref().map(str::trim) {
-        Some(name) if name.ends_with(".replay.json") && !name.contains(['/', '\\', ':']) => {
+        Some(name) if name.ends_with(".replay.json")
+            && !name.contains("..") && !name.contains(['/', '\\', ':']) => {
             session_path.parent()?.join(name)
         }
         Some(_) => return None,
@@ -30,11 +32,15 @@ pub(super) fn load_companion_replay(
     // 录制器用主报告同一时间戳生成起点，即使 ISO 文本只有秒精度，也不加容差。
     let start = crate::gui::data::parse_timestamp_utc_to_epoch_ms(&meta.timestamp_utc)?;
     if data.replay_version != crate::types::REPLAY_SCHEMA_VERSION
-        || meta.scenario_name.is_empty()
+        || meta.scenario_name.trim().is_empty()
         || data.scenario_name != meta.scenario_name
         || u64::try_from(data.session_start_utc_ms).ok()? != start
         || data.frames.len() < 2
         || data.duration_ms == 0
+        // 与 MCP 的摘要预算对齐，允许旧侧车尾部有一个 2 秒窗口的偏差。
+        || data.duration_ms > 3_600_000
+        || u64::from(data.duration_ms)
+            > data.frames.iter().map(|f| u64::from(f.dt_ms())).sum::<u64>() + 2_000
     {
         return None;
     }
@@ -157,6 +163,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
             }
             let name = dest.file_name().ok_or("无效的回放文件名")?.to_string_lossy();
             tiered_val["replay_file"] = Value::String(name.to_string());
+            tiered_val["replay_digest_status"] = Value::from("embedded_with_sidecar");
             replay_rel_path = Some(format!("exported_sessions/{sub_folder}/{name}"));
         }
         let tiered_json = serde_json::to_string_pretty(&tiered_val)
@@ -190,55 +197,18 @@ pub fn export_sessions_to_ai_coach_with_tier(
         exported_count += 1;
     }
 
-    if exported_count == 0 && !entries.is_empty() && replay_errors.is_empty() {
-        if state_dirty {
-            state.schema_version = 1;
-            state.updated_at = now_iso.clone();
-            let state_path = ai_coach_dir.join("state").join("coach_state.json");
-            if let Ok(state_json) = serde_json::to_string_pretty(&state) {
-                let _ = crate::temp_util::write_bytes_atomic(&state_path, state_json.as_bytes());
-            }
-            let mut manifest_items: Vec<ManifestEntry<'_>> = state
-                .exported
-                .iter()
-                .map(|(key, exp)| {
-                    let analyzed_rec = state.analyzed.get(key).or_else(|| {
-                        let fname = key.rsplit('/').next().unwrap_or(key);
-                        state.analyzed.iter().find_map(|(ak, av)| {
-                            let ank = normalize_key(ak);
-                            if ank == *key || ank == fname || ank.ends_with(&format!("/{}", fname)) {
-                                Some(av)
-                            } else {
-                                None
-                            }
-                        })
-                    });
-                    ManifestEntry {
-                        session_key: key.as_str(),
-                        scenario_name: exp.scenario_name.as_str(),
-                        date_day: exp.date_day.as_str(),
-                        exported_rel_path: exp.exported_rel_path.as_str(),
-                        replay_rel_path: exp.replay_rel_path.as_deref(),
-                        replay_tier: exp.replay_tier.as_deref(),
-                        exported_at: exp.exported_at.as_str(),
-                        analyzed: analyzed_rec.is_some(),
-                        analyzed_at: analyzed_rec.map(|r| r.analyzed_at.as_str()).unwrap_or(""),
-                        summary: analyzed_rec.map(|r| r.summary.as_str()).unwrap_or(""),
-                    }
-                })
-                .collect();
-            manifest_items.sort_by(|a, b| b.session_key.cmp(a.session_key));
-            let manifest = ManifestFile {
-                schema_version: 1,
-                updated_at: &now_iso,
-                default_replay_tier: Some(tier_tag),
-                sessions: manifest_items,
-            };
-            let manifest_path = exported_root.join("manifest.json");
-            if let Ok(manifest_json) = serde_json::to_string_pretty(&manifest) {
-                let _ = crate::temp_util::write_bytes_atomic(&manifest_path, manifest_json.as_bytes());
-            }
-        }
+    let none_exported = exported_count == 0 && !entries.is_empty() && replay_errors.is_empty();
+    if !none_exported || state_dirty {
+        state.schema_version = 1;
+        state.updated_at = now_iso;
+        let state_path = ai_coach_dir.join("state").join("coach_state.json");
+        let state_json = serde_json::to_vec_pretty(&state)
+            .map_err(|e| format!("序列化 coach_state.json 失败: {e}"))?;
+        crate::temp_util::write_bytes_atomic(&state_path, &state_json)
+            .map_err(|e| format!("写入 {} 失败: {e}", state_path.display()))?;
+        write_manifest(&exported_root, &state, Some(tier_tag))?;
+    }
+    if none_exported {
         return Err(if incomplete_or_corrupt_skipped > 0 {
             tr(
                 lang,
@@ -255,59 +225,6 @@ pub fn export_sessions_to_ai_coach_with_tier(
             .to_string()
         });
     }
-
-    state.schema_version = 1;
-    state.updated_at = now_iso.clone();
-
-    let state_path = ai_coach_dir.join("state").join("coach_state.json");
-    let state_json = serde_json::to_string_pretty(&state)
-        .map_err(|e| format!("序列化 coach_state.json 失败: {}", e))?;
-    crate::temp_util::write_bytes_atomic(&state_path, state_json.as_bytes())
-        .map_err(|e| format!("写入 {} 失败: {}", state_path.display(), e))?;
-
-    // 重建 exported_sessions/manifest.json（按导出键降序排列，便于本地 Agent 优先处理最新局）
-    let mut manifest_items: Vec<ManifestEntry<'_>> = state
-        .exported
-        .iter()
-        .map(|(key, exp)| {
-            let analyzed_rec = state.analyzed.get(key).or_else(|| {
-                let fname = key.rsplit('/').next().unwrap_or(key);
-                state.analyzed.iter().find_map(|(ak, av)| {
-                    let ank = normalize_key(ak);
-                    if ank == *key || ank == fname || ank.ends_with(&format!("/{}", fname)) {
-                        Some(av)
-                    } else {
-                        None
-                    }
-                })
-            });
-            ManifestEntry {
-                session_key: key.as_str(),
-                scenario_name: exp.scenario_name.as_str(),
-                date_day: exp.date_day.as_str(),
-                exported_rel_path: exp.exported_rel_path.as_str(),
-                replay_rel_path: exp.replay_rel_path.as_deref(),
-                replay_tier: exp.replay_tier.as_deref(),
-                exported_at: exp.exported_at.as_str(),
-                analyzed: analyzed_rec.is_some(),
-                analyzed_at: analyzed_rec.map(|r| r.analyzed_at.as_str()).unwrap_or(""),
-                summary: analyzed_rec.map(|r| r.summary.as_str()).unwrap_or(""),
-            }
-        })
-        .collect();
-    manifest_items.sort_by(|a, b| b.session_key.cmp(a.session_key));
-
-    let manifest = ManifestFile {
-        schema_version: 1,
-        updated_at: &now_iso,
-        default_replay_tier: Some(tier_tag),
-        sessions: manifest_items,
-    };
-    let manifest_path = exported_root.join("manifest.json");
-    let manifest_json = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| format!("序列化 manifest.json 失败: {}", e))?;
-    crate::temp_util::write_bytes_atomic(&manifest_path, manifest_json.as_bytes())
-        .map_err(|e| format!("写入 {} 失败: {}", manifest_path.display(), e))?;
 
     if !replay_errors.is_empty() {
         let msg = tr(lang, "L3 回放复制失败，请重试。已成功导出的局数", "L3 replay copy failed. Retry the affected sessions. Successful exports");
@@ -424,6 +341,10 @@ pub fn export_sessions_for_web_ai_with_tier(
         let mode = row.mode;
         rows.push(row);
 
+        // CSV 只导出统计，JSON 在下方单独构建摘要，避免重复解码和投影。
+        if format == WebAiExportFormat::CsvSummary {
+            continue;
+        }
         let replay_loaded = if tier != AiReplayDetailTier::Tier1Summary {
             load_replay_sequence_for_session(&entry.path, &parsed_report)
         } else {
@@ -432,7 +353,7 @@ pub fn export_sessions_for_web_ai_with_tier(
 
         // 构建二档/三档的高信息密度紧凑逐发表 + 预投影回放切片
         let mut extra_text = String::new();
-        if tier != AiReplayDetailTier::Tier1Summary {
+        if tier != AiReplayDetailTier::Tier1Summary && format != WebAiExportFormat::CombinedJson {
             if mode == KpiMetricMode::Click {
                 extra_text.push_str(&format_compact_shot_events_block(&parsed_report, lang));
             }

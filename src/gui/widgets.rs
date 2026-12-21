@@ -36,18 +36,40 @@ pub(crate) fn show_card(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
-    let resp = egui::Frame::none()
+    show_card_aligned(ui, None, add_contents).0
+}
+
+/// 一级卡片的等高对齐变体：测量正文自然高度，并在需要时仅用 `expand_to_include_y`
+/// 将卡片外框底边对齐至 `min_outer_height`（返回 `(response, natural_outer_height)`）。
+///
+/// 严禁在正文末尾调用 `ui.set_min_height`（在 `egui 0.28` 中会从当前游标位置额外叠加高度），
+/// 也严禁改用 `Layout::bottom_up`（会在 `ui.columns` 中撑满整列视口）。
+pub(crate) fn show_card_aligned(
+    ui: &mut egui::Ui,
+    min_outer_height: Option<f32>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> (egui::Response, f32) {
+    const VERT_MARGIN: f32 = 28.0; // Margin::symmetric(16.0, 14.0) -> 14.0 * 2
+    let out = egui::Frame::none()
         .fill(palette::BG_CARD)
         .stroke(Stroke::new(1.0, palette::BORDER))
         .rounding(Rounding::same(CARD_ROUNDING))
         .inner_margin(Margin::symmetric(16.0, 14.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let content_top = ui.cursor().top();
             add_contents(ui);
-        })
-        .response;
-    paint_specular_top(ui, resp.rect);
-    resp
+            let natural_inner_h = (ui.min_rect().bottom() - content_top).max(0.0);
+            if let Some(target_outer_h) = min_outer_height {
+                let target_inner_h = (target_outer_h - VERT_MARGIN).max(0.0);
+                if target_inner_h > natural_inner_h {
+                    ui.expand_to_include_y(content_top + target_inner_h);
+                }
+            }
+            natural_inner_h + VERT_MARGIN
+        });
+    paint_specular_top(ui, out.response.rect);
+    (out.response, out.inner)
 }
 
 /// 在卡片上边缘补一道 1px 反光高光（两端内缩，避开圆角）。
@@ -1024,7 +1046,17 @@ pub(crate) fn render_section_card(
     title: &str,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    render_section_card_impl(ui, title, None, add_contents);
+    render_section_card_impl(ui, title, None, None, add_contents);
+}
+
+/// 等高对齐版区块卡片：返回 `(response, natural_outer_height)` 供同行多卡齐底。
+pub(crate) fn render_section_card_aligned(
+    ui: &mut egui::Ui,
+    title: &str,
+    min_outer_height: Option<f32>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> (egui::Response, f32) {
+    render_section_card_impl(ui, title, None, min_outer_height, add_contents)
 }
 
 /// 带 `(?)` 白话注释的区块卡片。
@@ -1034,16 +1066,17 @@ pub(crate) fn render_section_card_help(
     help: &str,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    render_section_card_impl(ui, title, Some(help), add_contents);
+    render_section_card_impl(ui, title, Some(help), None, add_contents);
 }
 
 fn render_section_card_impl(
     ui: &mut egui::Ui,
     title: &str,
     help: Option<&str>,
+    min_outer_height: Option<f32>,
     add_contents: impl FnOnce(&mut egui::Ui),
-) {
-    show_card(ui, |ui| {
+) -> (egui::Response, f32) {
+    show_card_aligned(ui, min_outer_height, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(title)
@@ -1057,7 +1090,7 @@ fn render_section_card_impl(
         });
         ui.add_space(8.0);
         add_contents(ui);
-    });
+    })
 }
 
 /// Aimlabs 风格卡片骨架：左上角标题 + 右上角紧凑数值胶囊
@@ -1068,7 +1101,15 @@ pub(crate) fn render_section_card_with_badge(
     badge_color: Color32,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    render_section_card_with_badge_impl(ui, title, None, badge_text, badge_color, add_contents);
+    render_section_card_with_badge_impl(
+        ui,
+        title,
+        None,
+        badge_text,
+        badge_color,
+        None,
+        add_contents,
+    );
 }
 
 /// 带 `(?)` 白话注释 + 右上角数值胶囊的区块卡片。
@@ -1086,8 +1127,31 @@ pub(crate) fn render_section_card_with_badge_help(
         Some(help),
         badge_text,
         badge_color,
+        None,
         add_contents,
     );
+}
+
+/// 等高对齐版（带 `(?)` 注释 + 右上角数值胶囊）的区块卡片。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_section_card_with_badge_help_aligned(
+    ui: &mut egui::Ui,
+    title: &str,
+    help: &str,
+    badge_text: &str,
+    badge_color: Color32,
+    min_outer_height: Option<f32>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> (egui::Response, f32) {
+    render_section_card_with_badge_impl(
+        ui,
+        title,
+        Some(help),
+        badge_text,
+        badge_color,
+        min_outer_height,
+        add_contents,
+    )
 }
 
 fn render_section_card_with_badge_impl(
@@ -1096,9 +1160,10 @@ fn render_section_card_with_badge_impl(
     help: Option<&str>,
     badge_text: &str,
     badge_color: Color32,
+    min_outer_height: Option<f32>,
     add_contents: impl FnOnce(&mut egui::Ui),
-) {
-    show_card(ui, |ui| {
+) -> (egui::Response, f32) {
+    show_card_aligned(ui, min_outer_height, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(title)
@@ -1130,7 +1195,7 @@ fn render_section_card_with_badge_impl(
         });
         ui.add_space(8.0);
         add_contents(ui);
-    });
+    })
 }
 
 /// 渲染一枚小徽章，返回其 [`egui::Response`] 以便调用方追加 `on_hover_text` 说明。

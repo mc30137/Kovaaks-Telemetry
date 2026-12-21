@@ -2725,3 +2725,76 @@ fn qa_bug_014_auto_detect_fov_input_must_match_effective_fov() {
     assert!(!reloaded.manual_sens_is_zero);
     assert_eq!(app.cached_sensitivity_meta.as_ref().unwrap().source, "auto_weaponsettings_ini");
 }
+
+#[test]
+fn test_ai_coach_nav_badge_clears_on_open_and_recounts_new_runs() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-badge-nav-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let mk = |name: &str, epoch_ms: u64| SessionSummaryEntry {
+        path: sessions_dir.join(name),
+        file_name: name.to_string(),
+        scenario_name: "Tile Frenzy".to_string(),
+        scenario_hash: "h1".to_string(),
+        timestamp_utc: "2026-12-06T12:00:00Z".to_string(),
+        epoch_ms,
+        date_label: "2026-12-06 12:00".to_string(),
+        date_day: "2026-12-06".to_string(),
+        category: ScenarioCategory::Static,
+        coordinate_system: "view_aligned_target_plane_normalized_uv".to_string(),
+        is_backfill: false,
+        is_synthetic: false,
+        is_empty_run: false,
+        is_incomplete: false,
+        official_score: 100.0,
+        accuracy_pct: 90.0,
+        kills_total: 80,
+        avg_ttk_ms: 400.0,
+        on_target_initial_pct: 70.0,
+        overshoot_pct: 10.0,
+        ldlj: -4.0,
+        path_eff_pct: 94.0,
+        max_on_target_streak_ms: 0.0,
+        modified_epoch_secs: 0,
+        duration_sec: 60.0,
+        cm_per_360: None,
+    };
+
+    let mut h = B7Harness::new(
+        sessions_dir.clone(),
+        Vec2::new(1360.0, 840.0),
+        1.0,
+        UiLang::Zh,
+        false,
+    );
+    h.app.sessions = vec![mk("r1.json", 10_000), mk("r2.json", 20_000)];
+
+    // 展开态与折叠态初始均显示待导出数量 "2"
+    h.app.nav_collapsed = false;
+    assert!(!h.find_texts("2", true).is_empty(), "展开态应显示角标 2");
+    h.app.nav_collapsed = true;
+    assert!(!h.find_texts("2", true).is_empty(), "折叠态应显示角标 2");
+
+    // 点进 AI 教练页后蓝点数字立即清零并落盘水位，且不删除任何对局
+    h.app.open_ai_coach_page();
+    assert_eq!(h.app.active_page, PrimaryNavPage::AiCoach);
+    assert_eq!(h.app.sessions.len(), 2);
+    assert!(h.find_texts("2", true).is_empty(), "点进后折叠态不应再显示角标 2");
+    h.app.nav_collapsed = false;
+    assert!(h.find_texts("2", true).is_empty(), "点进后展开态不应再显示角标 2");
+    let reloaded = load_app_settings(&h.app.data_root);
+    assert!(reloaded.ai_coach_badge_seen_ms >= 20_000);
+
+    // 切回历史页后角标仍保持清零
+    h.app.active_page = PrimaryNavPage::History;
+    assert_eq!(h.app.nav_ai_coach_badge_count(2), 0);
+
+    // 新增更晚时间戳的对局后角标重新计数为 "1"，再次点进后又清零
+    let newer = mk("r3.json", h.app.settings.ai_coach_badge_seen_ms + 1_000);
+    h.app.sessions.push(newer);
+    assert_eq!(h.app.nav_ai_coach_badge_count(3), 1);
+    assert!(!h.find_texts("1", true).is_empty(), "新对局后应重新显示角标 1");
+
+    h.app.open_ai_coach_page();
+    assert_eq!(h.app.nav_ai_coach_badge_count(3), 0);
+}

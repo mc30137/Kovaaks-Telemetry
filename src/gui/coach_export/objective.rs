@@ -434,6 +434,17 @@ pub(super) fn format_replay_digest_for_ai(
         seq.catalog.len()
     );
 
+    if seq.is_truncated_window {
+        let _ = writeln!(
+            out,
+            "- {}",
+            tr(
+                lang,
+                "回放已截断，仅保留对局末段。以下时间从保留片段起点算起。",
+                "Truncated replay. Only the final segment is available. Times below start at the retained segment."
+            )
+        );
+    }
     let is_beam = report_opt.is_some_and(|r| kpi_metric_mode(r) != KpiMetricMode::Click);
     // 2) 整局 2 秒级节奏时间轴（让 AI 看清整局哪几秒连杀、哪几秒断档或掉在靶率）
     let _ = writeln!(
@@ -441,8 +452,8 @@ pub(super) fn format_replay_digest_for_ai(
         "- {}:",
         tr(
             lang,
-            "整局 2 秒级回放节奏时间轴 (2s Window Pacing)",
-            "Full-Run 2-Second Pacing Timeline"
+            "回放节奏时间轴 (2s Window Pacing)",
+            "2-Second Replay Pacing Timeline"
         )
     );
     if is_beam {
@@ -778,8 +789,8 @@ pub(super) fn format_replay_digest_for_ai(
             "- {}:",
             tr(
                 lang,
-                "三档专属 · 全程 10Hz (每 100ms) 连续预投影靶面轨迹流 (Full-Run 10Hz Continuous Trajectory)",
-                "Tier 3 Exclusive · Full-Run 10Hz (100ms) Pre-Projected Target-Plane Trajectory"
+                "三档专属 · 10Hz (每 100ms) 连续预投影靶面轨迹流 (10Hz Continuous Trajectory)",
+                "Tier 3 Exclusive · 10Hz (100ms) Pre-Projected Target-Plane Trajectory"
             )
         );
         out.push_str("```csv
@@ -1186,6 +1197,9 @@ pub(super) fn build_tiered_objective_json_value(
     strip_subjective_fields_from_json_value(&mut val);
 
     if let Value::Object(ref mut map) = val {
+        // 重新导出只使用本次通过校验的回放。独立文件写入成功后再补回引用。
+        map.remove("replay_ai_digest");
+        map.remove("replay_file");
         map.insert(
             "export_replay_tier".to_string(),
             Value::String(tier.short_tag().to_string()),
@@ -1204,7 +1218,7 @@ pub(super) fn build_tiered_objective_json_value(
             AiReplayDetailTier::Tier1Summary => {
                 // 一档省流模式：剥离占 93% 体积的 shot_events 与 576 格密度网格，同时移除未随包交付的悬空侧车引用
                 map.remove("shot_events");
-                map.remove("replay_file");
+                map.remove("shot_events_compact_csv");
                 map.insert(
                     "replay_digest_status".to_string(),
                     Value::String("omitted_tier1".to_string()),
@@ -1234,21 +1248,11 @@ pub(super) fn build_tiered_objective_json_value(
                             lang,
                         )),
                     );
-                    if tier == AiReplayDetailTier::Tier2KeyReplay {
-                        // 二档不交付独立 .replay.json 侧车，移除悬空文件名引用
-                        map.remove("replay_file");
-                        map.insert(
-                            "replay_digest_status".to_string(),
-                            Value::String("embedded".to_string()),
-                        );
-                    } else {
-                        map.insert(
-                            "replay_digest_status".to_string(),
-                            Value::String("embedded_with_sidecar".to_string()),
-                        );
-                    }
+                    map.insert(
+                        "replay_digest_status".to_string(),
+                        Value::String("embedded".to_string()),
+                    );
                 } else {
-                    map.remove("replay_file");
                     map.insert(
                         "replay_digest_status".to_string(),
                         Value::String("unavailable_sidecar_missing_or_corrupt".to_string()),
