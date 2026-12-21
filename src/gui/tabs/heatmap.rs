@@ -289,6 +289,9 @@ impl TelemetryTab for HeatmapTab {
                                 {
                                     tab.zoom_level = 1.0;
                                 }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(
                                     &mut tab.aimlabs_show_centroid,
                                     tr(lang, "显示质心", "Show Centroid"),
@@ -1661,12 +1664,12 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: 
                     palette::accent_soft(42),
                     intensity,
                 );
-                // 内嵌象限格去框线：靠纯色块明暗 + 左侧薄色条表达强度。
+                // 内嵌象限格去框线：靠纯色块明暗 + 左侧薄色条 + 底部比例条表达强度。
                 let cell_resp = egui::Frame::none()
                     .fill(bg)
                     .stroke(Stroke::NONE)
                     .rounding(Rounding::same(9.0))
-                    .inner_margin(Margin::symmetric(10.0, 10.0))
+                    .inner_margin(Margin::symmetric(10.0, 9.0))
                     .show(&mut cols[idx], |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -1690,6 +1693,24 @@ fn draw_quadrant_matrix(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: 
                                 );
                             });
                         });
+                        ui.add_space(5.0);
+                        let bar_w = ui.available_width().max(24.0);
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(bar_w, 4.0), Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(bar_rect, Rounding::same(2.0), palette::BG_ROOT);
+                        let frac = (*pct / 100.0).clamp(0.0, 1.0);
+                        if frac > 0.0 {
+                            let fill_rect = Rect::from_min_size(
+                                bar_rect.min,
+                                Vec2::new(bar_rect.width() * frac, bar_rect.height()),
+                            );
+                            painter.rect_filled(
+                                fill_rect,
+                                Rounding::same(2.0),
+                                lerp_color(palette::TEXT_MUTED, acc, intensity),
+                            );
+                        }
                     });
                 if intensity > 0.85 {
                     let rect = cell_resp.response.rect;

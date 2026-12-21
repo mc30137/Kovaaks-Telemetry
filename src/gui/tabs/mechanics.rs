@@ -209,6 +209,7 @@ impl TelemetryTab for MechanicsFatigueTab {
                 let tremor_alert = sm.high_freq_tremor_8_25hz_power_ratio > 0.18;
 
                 ui.columns(2, |cols| {
+                    let left_top = cols[0].cursor().top();
                     cols[0].vertical(|ui| {
                         render_kpi_card_help(
                             ui,
@@ -265,16 +266,19 @@ impl TelemetryTab for MechanicsFatigueTab {
                             crate::gui::glossary::texts::TREMOR,
                         );
                     });
+                    let left_h = (cols[0].min_rect().bottom() - left_top).max(0.0);
 
-                    // 右侧：自绘「点击前 12ms 肌肉牵拉矢量罗盘」
+                    // 右侧：自绘「点击前 12ms 肌肉牵拉矢量罗盘」，内嵌块底边与左侧 3 联 KPI 对齐
                     cols[1].vertical(|ui| {
-                        draw_click_pull_compass(
-                            ui,
-                            &cd.dominant_pull_direction,
-                            cd.avg_pre_click_12ms_drift_norm,
-                            cd.click_tension_induced_misses_count,
-                            lang,
-                        );
+                        crate::gui::widgets::show_inset_aligned(ui, Some(left_h), |ui| {
+                            draw_click_pull_compass(
+                                ui,
+                                &cd.dominant_pull_direction,
+                                cd.avg_pre_click_12ms_drift_norm,
+                                cd.click_tension_induced_misses_count,
+                                lang,
+                            );
+                        });
                     });
                 });
             },

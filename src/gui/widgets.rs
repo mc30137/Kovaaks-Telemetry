@@ -176,16 +176,55 @@ pub(crate) fn show_inset(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
-    egui::Frame::none()
+    show_inset_aligned(ui, None, add_contents).0
+}
+
+/// 次级内嵌块的等高对齐变体：与 [`show_card_aligned`] 一致，使用 `expand_to_include_y` 补齐底边。
+pub(crate) fn show_inset_aligned(
+    ui: &mut egui::Ui,
+    min_outer_height: Option<f32>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> (egui::Response, f32) {
+    const VERT_MARGIN: f32 = 24.0; // Margin::symmetric(14.0, 12.0) -> 12.0 * 2
+    let out = egui::Frame::none()
         .fill(palette::BG_CARD_ALT)
         .stroke(Stroke::NONE)
         .rounding(Rounding::same(INSET_ROUNDING))
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let content_top = ui.cursor().top();
             add_contents(ui);
-        })
-        .response
+            let natural_inner_h = (ui.min_rect().bottom() - content_top).max(0.0);
+            if let Some(target_outer_h) = min_outer_height {
+                let target_inner_h = (target_outer_h - VERT_MARGIN).max(0.0);
+                if target_inner_h > natural_inner_h {
+                    ui.expand_to_include_y(content_top + target_inner_h);
+                }
+            }
+            natural_inner_h + VERT_MARGIN
+        });
+    (out.response, out.inner)
+}
+
+/// 读取跨帧缓存的同行最小外框高度（未缓存或为 0 时返回 `None`）。
+pub(crate) fn cached_row_min_height(ui: &egui::Ui, row_id: egui::Id) -> Option<f32> {
+    let h = ui.ctx().data(|d| d.get_temp::<f32>(row_id).unwrap_or(0.0));
+    (h > 0.0).then_some(h)
+}
+
+/// 写入同行测量得到的目标外框高度；变化超过 `0.5px` 时请求重绘以立即收敛对齐。
+pub(crate) fn commit_row_natural_height(
+    ui: &egui::Ui,
+    row_id: egui::Id,
+    prev_min_h: Option<f32>,
+    target_h: f32,
+) {
+    let prev = prev_min_h.unwrap_or(0.0);
+    ui.ctx().data_mut(|d| d.insert_temp(row_id, target_h));
+    if (target_h - prev).abs() > 0.5 {
+        ui.ctx().request_repaint();
+    }
 }
 
 /// 图表画布：比卡片更暗的内凹纯色块，无描边。
@@ -1067,6 +1106,17 @@ pub(crate) fn render_section_card_help(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     render_section_card_impl(ui, title, Some(help), None, add_contents);
+}
+
+/// 等高对齐版（带 `(?)` 白话注释）区块卡片。
+pub(crate) fn render_section_card_help_aligned(
+    ui: &mut egui::Ui,
+    title: &str,
+    help: &str,
+    min_outer_height: Option<f32>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> (egui::Response, f32) {
+    render_section_card_impl(ui, title, Some(help), min_outer_height, add_contents)
 }
 
 fn render_section_card_impl(

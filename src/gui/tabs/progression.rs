@@ -226,14 +226,21 @@ impl TelemetryTab for ProgressionTab {
 
         let mut clicked_idx: Option<usize> = None;
 
+        let avail_w = ui.available_width();
+        let row1_id = ui
+            .id()
+            .with(("progression_row1_h", (avail_w / 16.0).round() as i32));
+        let row1_min_h = cached_row_min_height(ui, row1_id);
+        let mut row1_max_nat = 0.0_f32;
         ui.columns(2, |cols| {
-            render_section_card(
+            let (_, nat0) = render_section_card_aligned(
                 &mut cols[0],
                 tr(
                     lang,
                     "① 官方分数 (Official Score) 进化走势",
                     "1. Official Score Progression",
                 ),
+                row1_min_h,
                 |ui| {
                     if let Some(i) = draw_progression_chart(
                         ui,
@@ -251,13 +258,14 @@ impl TelemetryTab for ProgressionTab {
                     }
                 },
             );
-            render_section_card(
+            let (_, nat1) = render_section_card_aligned(
                 &mut cols[1],
                 tr(
                     lang,
                     "② 命中率 (Accuracy %) 进化走势",
                     "2. Accuracy (%) Progression",
                 ),
+                row1_min_h,
                 |ui| {
                     if let Some(i) = draw_progression_chart(
                         ui,
@@ -275,19 +283,27 @@ impl TelemetryTab for ProgressionTab {
                     }
                 },
             );
+            row1_max_nat = nat0.max(nat1);
         });
+        commit_row_natural_height(ui, row1_id, row1_min_h, row1_max_nat);
 
         ui.add_space(10.0);
 
+        let row2_id = ui
+            .id()
+            .with(("progression_row2_h", (avail_w / 16.0).round() as i32));
+        let row2_min_h = cached_row_min_height(ui, row2_id);
+        let mut row2_max_nat = 0.0_f32;
         ui.columns(2, |cols| {
-            if is_tracking {
-                render_section_card(
+            let (_, nat0) = if is_tracking {
+                render_section_card_aligned(
                     &mut cols[0],
                     tr(
                         lang,
                         "③ 最长不脱靶时间 (s) 进化走势",
                         "3. Max On-Target Streak (s) Progression",
                     ),
+                    row2_min_h,
                     |ui| {
                         if let Some(i) = draw_progression_chart(
                             ui,
@@ -315,15 +331,16 @@ impl TelemetryTab for ProgressionTab {
                             );
                         }
                     },
-                );
+                )
             } else {
-                render_section_card(
+                render_section_card_aligned(
                     &mut cols[0],
                     tr(
                         lang,
                         "③ 平均 TTK (Avg TTK ms) 进化走势",
                         "3. Avg TTK (ms) Progression",
                     ),
+                    row2_min_h,
                     |ui| {
                         if let Some(i) = draw_progression_chart(
                             ui,
@@ -354,15 +371,16 @@ impl TelemetryTab for ProgressionTab {
                             );
                         }
                     },
-                );
-            }
-            render_section_card(
+                )
+            };
+            let (_, nat1) = render_section_card_aligned(
                 &mut cols[1],
                 tr(
                     lang,
                     "④ 一步到位率 (绿) vs 过冲率 (红) 进化走势",
                     "4. On-Target % (Green) vs Overshoot % (Red)",
                 ),
+                row2_min_h,
                 |ui| {
                     if let Some(i) = draw_progression_chart(
                         ui,
@@ -380,7 +398,9 @@ impl TelemetryTab for ProgressionTab {
                     }
                 },
             );
+            row2_max_nat = nat0.max(nat1);
         });
+        commit_row_natural_height(ui, row2_id, row2_min_h, row2_max_nat);
 
         if let Some(idx) = clicked_idx {
             if let Some(entry) = matched.get(idx) {

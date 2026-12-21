@@ -63,8 +63,8 @@ pub(super) fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, runs: &
         });
         ui.add_space(6.0);
 
-        let draw_grip_block = |ui: &mut egui::Ui| {
-            crate::gui::widgets::show_inset(ui, |ui| {
+        let draw_grip_block = |ui: &mut egui::Ui, min_h: Option<f32>| -> (egui::Response, f32) {
+            crate::gui::widgets::show_inset_aligned(ui, min_h, |ui| {
                 ui.label(
                     RichText::new(tr(lang, "握鼠有没有拿歪？", "Is your grip tilted?"))
                         .size(12.5)
@@ -196,11 +196,11 @@ pub(super) fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, runs: &
                         .color(palette::TEXT_SECONDARY),
                     );
                 }
-            });
+            })
         };
 
-        let draw_xy_block = |ui: &mut egui::Ui| {
-            crate::gui::widgets::show_inset(ui, |ui| {
+        let draw_xy_block = |ui: &mut egui::Ui, min_h: Option<f32>| -> (egui::Response, f32) {
+            crate::gui::widgets::show_inset_aligned(ui, min_h, |ui| {
                 ui.label(
                     RichText::new(tr(lang, "上下左右一样快吗？", "Are X and Y speeds matched?"))
                         .size(12.5)
@@ -259,18 +259,25 @@ pub(super) fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, runs: &
                         .color(palette::TEXT_SECONDARY),
                     );
                 }
-            });
+            })
         };
 
-        if ui.available_width() >= 760.0 {
+        let avail_w = ui.available_width();
+        if avail_w >= 760.0 {
+            let row_id = ui
+                .id()
+                .with(("sens_lab_grip_xy_row_h", (avail_w / 16.0).round() as i32));
+            let prev_min_h = crate::gui::widgets::cached_row_min_height(ui, row_id);
+            let mut max_nat = 0.0_f32;
             ui.columns(2, |cols| {
-                draw_grip_block(&mut cols[0]);
-                draw_xy_block(&mut cols[1]);
+                max_nat = max_nat.max(draw_grip_block(&mut cols[0], prev_min_h).1);
+                max_nat = max_nat.max(draw_xy_block(&mut cols[1], prev_min_h).1);
             });
+            crate::gui::widgets::commit_row_natural_height(ui, row_id, prev_min_h, max_nat);
         } else {
-            draw_grip_block(ui);
+            draw_grip_block(ui, None);
             ui.add_space(8.0);
-            draw_xy_block(ui);
+            draw_xy_block(ui, None);
         }
     });
 }

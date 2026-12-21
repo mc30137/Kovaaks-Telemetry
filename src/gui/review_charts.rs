@@ -1261,28 +1261,36 @@ pub(super) fn render_core_conclusions_card(
             }
         }
 
-        // 6. 底部快捷操作栏
+        // 6. 底部快捷操作栏（分隔线 + 统一样式紧凑胶囊按钮）
+        ui.add_space(6.0);
+        crate::gui::widgets::hairline_h(ui);
+        ui.add_space(6.0);
+        let pill_btn = |text: &str| {
+            egui::Button::new(RichText::new(text).size(11.5).color(palette::TEXT_PRIMARY))
+                .fill(palette::BG_CARD_ALT)
+                .stroke(egui::Stroke::NONE)
+                .rounding(egui::Rounding::same(6.0))
+        };
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if ui
-                .small_button(tr(lang, "六维评分详情 →", "Rating details →"))
+                .add(pill_btn(tr(lang, "六维评分详情 →", "Rating details →")))
                 .clicked()
             {
                 *ctx_state.requested_rating_page = true;
             }
-            {
-                if (!is_beam || is_tracking)
-                    && ui
-                        .small_button(tr(lang, "反应 & 动力学 →", "Reaction & Kinetics →"))
-                        .clicked()
-                {
-                    *ctx_state.requested_tab = Some(ActiveTabId::ReactionFitts);
-                }
-                if ui
-                    .small_button(tr(lang, "平滑 & 疲劳 →", "Smoothness & Fatigue →"))
+            if (!is_beam || is_tracking)
+                && ui
+                    .add(pill_btn(tr(lang, "反应 & 动力学 →", "Reaction & Kinetics →")))
                     .clicked()
-                {
-                    *ctx_state.requested_tab = Some(ActiveTabId::MechanicsFatigue);
-                }
+            {
+                *ctx_state.requested_tab = Some(ActiveTabId::ReactionFitts);
+            }
+            if ui
+                .add(pill_btn(tr(lang, "平滑 & 疲劳 →", "Smoothness & Fatigue →")))
+                .clicked()
+            {
+                *ctx_state.requested_tab = Some(ActiveTabId::MechanicsFatigue);
             }
         });
     });
