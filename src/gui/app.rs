@@ -393,6 +393,7 @@ pub struct KovaaksCoachApp {
     official_history: OfficialHistoryManager,
     history_shell: HistoryShellState,
     history_rows: Vec<HistoryRunRow>,
+    sector_bests: std::collections::HashMap<RunId, super::sector_best::Highlight>,
     nav_collapsed: bool,
 }
 
@@ -824,6 +825,7 @@ impl KovaaksCoachApp {
             official_history: OfficialHistoryManager::default(),
             history_shell: HistoryShellState::default(),
             history_rows: Vec::new(),
+            sector_bests: Default::default(),
             nav_collapsed,
         };
 
@@ -1549,6 +1551,8 @@ impl KovaaksCoachApp {
                 &[]
             };
         self.history_rows = merge_history_rows(&self.sessions, official);
+        self.sector_bests =
+            super::sector_best::for_history(&self.history_rows, &self.sessions, official);
         // 概览页只读官方活跃统计与历史列表共用同一份去重结果，天然不会重复计数
         self.overview_state.official_activity =
             OfficialActivitySummary::from_rows(&self.history_rows, today_days_local());
@@ -2187,6 +2191,10 @@ impl KovaaksCoachApp {
                             .as_ref()
                             .filter(|_| merged_telemetry_perf_path.is_some())
                         {
+                            if let Some(record) = self.sector_bests.get(&perf_row.id).filter(|_| !is_agg_mode)
+                            {
+                                record.show(ui, lang);
+                            }
                             ui.horizontal(|ui| {
                                 let btn_lbl = if self.history_shell.show_telemetry_perf_curve {
                                     tr(lang, "← 返回 7-Tab 遥测", "← Back to 7-Tab Telemetry")

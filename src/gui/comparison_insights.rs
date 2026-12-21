@@ -804,6 +804,7 @@ mod tests {
             ldlj,
             path_eff_pct: 85.0,
             max_on_target_streak_ms: 0.0,
+            sector_settings: None,
             modified_epoch_secs: 1_796_000_000,
             duration_sec: 60.0,
             cm_per_360: Some(35.0),

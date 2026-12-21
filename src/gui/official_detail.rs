@@ -1049,6 +1049,7 @@ mod tests {
             },
             has_timed_events: !timeline.is_empty(),
             timeline,
+            minute_clock: Default::default(),
             time_scale: scale,
             observed_last_wall_sec: 0.0,
         }
