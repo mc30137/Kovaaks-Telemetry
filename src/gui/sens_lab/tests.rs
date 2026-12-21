@@ -1074,6 +1074,8 @@ fn top_config_bar_has_no_overlap_or_clipping_across_widths() {
         cm_per_360: 42.5,
         ..Default::default()
     };
+    // 场景名来自用户的训练记录，不能用默认短选项代替长名称边界。
+    let long_scenario = "VT Smoothbot Advanced Tracking - ".repeat(8);
     let widths = [480.0, 560.0, 640.0, 760.0, 840.0, 900.0, 1020.0, 1123.0, 1200.0, 1378.0];
     for lang in [UiLang::Zh, UiLang::En] {
         for scale in [1.0_f32, 1.35_f32] {
@@ -1090,6 +1092,7 @@ fn top_config_bar_has_no_overlap_or_clipping_across_widths() {
                 let applied = crate::gui::settings::apply_ui_font_scale_for_test(&ctx, scale);
                 let points = vec2(width, 900.0) / applied;
                 let mut state = SensLabState {
+                    scenario_filter: long_scenario.clone(),
                     scale: SensScale::Pubg,
                     dpi_text: "800".into(),
                     fov_text: "103".into(),
@@ -1164,6 +1167,7 @@ fn top_config_bar_has_no_overlap_or_clipping_across_widths() {
                     "DPI:",
                     tr(lang, "基准 cm/360°:", "Base cm/360°:"),
                     tr(lang, "分析场景:", "Scenario:"),
+                    long_scenario.as_str(),
                 ] {
                     let hit = rects.iter().find(|(txt, _, _)| txt == label);
                     let (_, r, clip) = hit.unwrap_or_else(|| {

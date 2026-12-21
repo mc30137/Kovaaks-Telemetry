@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      package_release:
+        description: Build and upload the verified Windows release ZIP
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -62,3 +68,17 @@ jobs:
       - name: Release privacy self-test
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/test_release_privacy.ps1
+
+      - name: Package Windows x64 release
+        if: github.event_name == 'workflow_dispatch' && inputs.package_release
+        shell: pwsh
+        run: .\scripts\package_release.ps1
+
+      - name: Upload Windows x64 release ZIP
+        if: github.event_name == 'workflow_dispatch' && inputs.package_release
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-${{ github.sha }}
+          path: dist/kovaaks-telemetry-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 7

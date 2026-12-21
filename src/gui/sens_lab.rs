@@ -835,8 +835,9 @@ pub(crate) fn render_sens_lab_page(
                                         .color(palette::TEXT_SECONDARY),
                                 );
                                 egui::ComboBox::from_id_source("sens_lab_scenario_combo")
-                                    .selected_text(sc_label.clone())
+                                    .selected_text(sc_label.as_str())
                                     .width(w)
+                                    .truncate()
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
                                             scenario_filter,
@@ -850,7 +851,9 @@ pub(crate) fn render_sens_lab_page(
                                                 format!("{} ({})", sc, cnt),
                                             );
                                         }
-                                    });
+                                    })
+                                    .response
+                                    .on_hover_text(sc_label.as_str());
                             };
 
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);

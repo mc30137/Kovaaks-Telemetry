@@ -2408,9 +2408,12 @@ pub(crate) fn aggregate_same_scenario_reports(
         advanced.observed_ms += tr.observed_ms;
         advanced.core_tracking_pct += tr.core_tracking_pct * tr.observed_ms;
         advanced.edge_tracking_pct += tr.edge_tracking_pct * tr.observed_ms;
-        advanced.exit_count += tr.exit_count;
-        advanced.leading_exit_pct += tr.leading_exit_pct * tr.exit_count as f32;
-        advanced.lagging_exit_pct += tr.lagging_exit_pct * tr.exit_count as f32;
+        if tr.exits_by_position {
+            advanced.exits_by_position = true;
+            advanced.exit_count += tr.exit_count;
+            advanced.leading_exit_pct += tr.leading_exit_pct * tr.exit_count as f32;
+            advanced.lagging_exit_pct += tr.lagging_exit_pct * tr.exit_count as f32;
+        }
         advanced.reacquisition_count += tr.reacquisition_count;
         advanced.avg_reacquisition_ms += tr.avg_reacquisition_ms * tr.reacquisition_count as f32;
         advanced.reversal_count += tr.reversal_count;
@@ -2423,9 +2426,12 @@ pub(crate) fn aggregate_same_scenario_reports(
         advanced.unprompted_reversal_count += tr.unprompted_reversal_count;
         advanced.unprompted_reversal_off_target_ms += tr.unprompted_reversal_off_target_ms;
         advanced.steady_center_crossings += tr.steady_center_crossings;
-        advanced.recovery_overshoot_count += tr.recovery_overshoot_count;
-        if tr.steady_tracking_sec > 0.0 {
-            let sw = f64::from(tr.steady_tracking_sec);
+        if tr.directional_reacquisition_count > 0 {
+            advanced.directional_reacquisition_count += tr.directional_reacquisition_count;
+            advanced.recovery_overshoot_count += tr.recovery_overshoot_count;
+        }
+        if tr.cross_track_observed_sec > 0.0 {
+            let sw = f64::from(tr.cross_track_observed_sec);
             tr_cross_sq_sum += f64::from(tr.cross_track_rmse_r).powi(2) * sw;
             tr_cross_w_sum += sw;
         }
@@ -2458,12 +2464,12 @@ pub(crate) fn aggregate_same_scenario_reports(
     advanced.lagging_exit_pct /= advanced.exit_count.max(1) as f32;
     advanced.avg_reacquisition_ms /= advanced.reacquisition_count.max(1) as f32;
     advanced.anticipation_reversal_pct /= advanced.reversal_count.max(1) as f32;
+    advanced.cross_track_observed_sec = tr_cross_w_sum as f32;
     advanced.cross_track_rmse_r = if tr_cross_w_sum > 0.0 {
         (tr_cross_sq_sum / tr_cross_w_sum).sqrt() as f32
     } else {
         0.0
     };
-    advanced.unprompted_reversal_timestamps_ms.clear();
     let tracking_analysis = if tr_w_sum > 0.0 {
         let directional_8way = if !d8_list.is_empty() {
             Some(TrackingDirectional8Way {

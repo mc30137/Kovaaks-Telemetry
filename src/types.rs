@@ -427,6 +427,9 @@ pub struct TrackingAnalysis {
     /// 全部观测时长中，准星位于半径 (0.65, 1] 的百分比。
     #[serde(default)]
     pub edge_tracking_pct: f32,
+    /// 新报告明确标注脱靶方位以位置而非速度分类；未标注的报告不能混入位置统计。
+    #[serde(default)]
+    pub exits_by_position: bool,
     /// 可测脱靶事件中，准星沿目标运动方向位于靶心前方的百分比（位置投影 > 0）。
     #[serde(default)]
     pub leading_exit_pct: f32,
@@ -481,9 +484,15 @@ pub struct TrackingAnalysis {
     /// 目标稳定移动期间，准星沿目标运动方向反复穿越靶心的次数（含 ±0.25R 滞回防抖）。
     #[serde(default)]
     pub steady_center_crossings: u32,
+    /// 实际纳入垂向偏移的有效观测秒数；排除 3R 之外的样本。
+    #[serde(default)]
+    pub cross_track_observed_sec: f32,
     /// 目标稳定移动期间，垂直于目标运动方向的均方根偏移（单位：归一化靶半径 R）。
     #[serde(default)]
     pub cross_track_rmse_r: f32,
+    /// 已知首次滑出方位且完成稳定回靶的次数，作为二次过冲诊断分母。
+    #[serde(default)]
+    pub directional_reacquisition_count: u32,
     /// 脱靶追回并确认回靶后，350ms 内从另一侧再次滑出目标的二次过冲次数。
     #[serde(default)]
     pub recovery_overshoot_count: u32,

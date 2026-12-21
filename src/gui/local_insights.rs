@@ -842,8 +842,8 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
                     .map(|&ms| format_mmss_tenths(ms))
                     .collect();
                 match lang {
-                    UiLang::Zh => format!(" · 回放参考 {}", stamps.join(" / ")),
-                    UiLang::En => format!(" · Replay {}", stamps.join(" / ")),
+                    UiLang::Zh => format!(" · 局内时间 {}", stamps.join(" / ")),
+                    UiLang::En => format!(" · Session time {}", stamps.join(" / ")),
                 }
             };
             add_sev(
@@ -922,11 +922,11 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
         }
     }
     if t.applicable
-        && t.reacquisition_count >= 4
+        && t.directional_reacquisition_count >= 4
         && t.recovery_overshoot_count >= 3
-        && (t.recovery_overshoot_count as f32 / t.reacquisition_count as f32) >= 0.35
+        && (t.recovery_overshoot_count as f32 / t.directional_reacquisition_count as f32) >= 0.35
     {
-        let ratio_pct = 100.0 * t.recovery_overshoot_count as f32 / t.reacquisition_count as f32;
+        let ratio_pct = 100.0 * t.recovery_overshoot_count as f32 / t.directional_reacquisition_count as f32;
         add_sev(
             tr(
                 lang,
@@ -936,16 +936,16 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
             "medium",
             format!(
                 "{}/{} ({:.0}%)",
-                t.recovery_overshoot_count, t.reacquisition_count, ratio_pct
+                t.recovery_overshoot_count, t.directional_reacquisition_count, ratio_pct
             ),
             match lang {
                 UiLang::Zh => format!(
                     "{} 次脱靶追回中，有 {} 次（{:.0}%）在 350 ms 内从另一侧再次滑出",
-                    t.reacquisition_count, t.recovery_overshoot_count, ratio_pct
+                    t.directional_reacquisition_count, t.recovery_overshoot_count, ratio_pct
                 ),
                 UiLang::En => format!(
                     "In {} reacquisitions, {} ({:.0}%) exited from the opposite side within 350 ms",
-                    t.reacquisition_count, t.recovery_overshoot_count, ratio_pct
+                    t.directional_reacquisition_count, t.recovery_overshoot_count, ratio_pct
                 ),
             },
             tr(
@@ -957,7 +957,7 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
         );
     }
     if t.applicable
-        && t.steady_tracking_sec >= 8.0
+        && t.cross_track_observed_sec >= 8.0
         && t.cross_track_rmse_r >= 0.85
         && t.time_on_target_pct < 75.0
     {
@@ -968,7 +968,7 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
                 "Elevated off-axis tracking drift",
             ),
             "medium",
-            format!("{:.2} R (稳态 {:.0}s)", t.cross_track_rmse_r, t.steady_tracking_sec),
+            format!("{:.2} R (n={:.0}s)", t.cross_track_rmse_r, t.cross_track_observed_sec),
             match lang {
                 UiLang::Zh => format!(
                     "稳态跟枪时垂直于目标运动方向的均方根偏移为 {:.2} R（例如左右跟枪时上下飘移偏多）",
@@ -1027,7 +1027,7 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
     }
     let b = &report.flick_kinetics.miss_timing_breakdown;
     if !is_beam_tick_session(report) && b.total_misses_analyzed >= 5 {
-        let total_shots = report.shot_events.len();
+        let total_shots = report.session_meta.integrity_check.official_shots_fired;
         if b.early_click_pct >= 38.0 && b.late_click_pct >= 38.0 {
             add_sev(
                 tr(

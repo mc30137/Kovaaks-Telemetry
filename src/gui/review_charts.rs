@@ -458,7 +458,7 @@ pub(super) fn tracking_card(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: U
             tr(lang, "靶边", "Edge"),
             t.edge_tracking_pct
         ));
-        if t.exit_count > 0 {
+        if t.exits_by_position && t.exit_count > 0 {
             ui.label(format!(
                 "{} {:.0}%   {} {:.0}%",
                 tr(lang, "超前滑出", "Leading exits"),
@@ -508,7 +508,7 @@ pub(super) fn tracking_card(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: U
                 ),
             });
         }
-        if t.recovery_overshoot_count > 0 {
+        if t.directional_reacquisition_count > 0 && t.recovery_overshoot_count > 0 {
             ui.label(match lang {
                 UiLang::Zh => format!("追回二次滑出 {} 次", t.recovery_overshoot_count),
                 UiLang::En => format!("Recovery opposite exits {}", t.recovery_overshoot_count),
@@ -968,7 +968,7 @@ pub(super) fn render_core_conclusions_card(
                             palette::AMBER,
                             format!("{} {:.1}%", tr(lang, "靶边", "Edge"), t.edge_tracking_pct),
                         );
-                        if t.exit_count > 0 {
+                        if t.exits_by_position && t.exit_count > 0 {
                             ui.label(
                                 RichText::new(format!(
                                     "{} {:.0}% / {} {:.0}%",
@@ -1393,6 +1393,7 @@ mod tests {
             observed_ms: 45_000.0,
             core_tracking_pct: 32.0,
             edge_tracking_pct: 41.0,
+            exits_by_position: true,
             exit_count: 8,
             leading_exit_pct: 62.5,
             lagging_exit_pct: 37.5,

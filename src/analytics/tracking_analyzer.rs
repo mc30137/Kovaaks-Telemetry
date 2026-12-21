@@ -21,6 +21,7 @@ struct TrackedSample {
     actor_id: u64,
     u_norm: f32,
     v_norm: f32,
+    height_over_radius: f64,
     target_vx_deg_s: f64,
     target_vy_deg_s: f64,
     player_vx_deg_s: f64,
@@ -172,7 +173,6 @@ fn in_turn_guard_window(turns: &[f64], t_ms: f64) -> bool {
 /// 在目标同向稳定移动子段内统计：额外反向（疑似提前反拉）、中心穿越拉锯与垂直偏移。
 fn analyze_steady_tracking_habits(
     segment: &[TrackedSample],
-    first_frame_t_ms: f64,
     out: &mut TrackingAnalysis,
     steady_ms_acc: &mut f64,
     cross_sq_sum: &mut f64,
@@ -224,7 +224,8 @@ fn analyze_steady_tracking_habits(
                 let dx = s.target_vx_deg_s / speed;
                 let dy = s.target_vy_deg_s / speed;
                 let u = f64::from(s.u_norm);
-                let v = f64::from(s.v_norm);
+                // 与角速度投影使用同一坐标度量：两轴均以水平靶半径为单位。
+                let v = f64::from(s.v_norm) * s.height_over_radius;
                 let ap = u * dx + v * dy;
                 let cp = -u * dy + v * dx;
                 let apv = s.player_vx_deg_s * dx + s.player_vy_deg_s * dy;
@@ -349,7 +350,7 @@ fn analyze_steady_tracking_habits(
                 let mut off_ms = 0.0;
                 let mut on_streak = 0_u32;
                 let mut saw_off = false;
-                let off_limit = t_end + 600.0;
+                let off_limit = t_limit;
                 for s in &segment[seg_a..] {
                     if s.t_ms > off_limit {
                         break;
@@ -372,8 +373,9 @@ fn analyze_steady_tracking_habits(
                 out.unprompted_reversal_count += 1;
                 out.unprompted_reversal_off_target_ms += off_ms as f32;
                 if out.unprompted_reversal_timestamps_ms.len() < 5 {
+                    // 与完整回放共享源帧时钟，晚出靶时也不能把第一个有效目标当作零点。
                     out.unprompted_reversal_timestamps_ms
-                        .push((segment[seg_a].t_ms - first_frame_t_ms).max(0.0) as f32);
+                        .push(segment[seg_a].t_ms.max(0.0) as f32);
                 }
                 last_event_end_t = t_end;
             }
@@ -383,8 +385,7 @@ fn analyze_steady_tracking_habits(
 }
 
 fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> TrackingAnalysis {
-    let mut out = TrackingAnalysis::default();
-    let first_frame_t_ms = samples.first().map(|s| s.t_ms).unwrap_or(0.0);
+    let mut out = TrackingAnalysis { exits_by_position: true, ..Default::default() };
     let mut steady_ms_acc = 0.0_f64;
     let mut cross_sq_sum = 0.0_f64;
     let mut cross_ms_acc = 0.0_f64;
@@ -416,11 +417,13 @@ fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> Trac
             let (p, s) = (&pair[0], &pair[1]);
             if !s.on_target {
                 if p.on_target {
+                    // 一次确认回靶只能与紧接着的第一次滑出配对。
+                    let prior_reacq = last_reacq.take();
                     let speed = s.target_vx_deg_s.hypot(s.target_vy_deg_s);
                     let mut exit_side = 0.0;
                     if speed > 2.0 {
                         let (dx, dy) = (s.target_vx_deg_s / speed, s.target_vy_deg_s / speed);
-                        let along_pos = f64::from(s.u_norm) * dx + f64::from(s.v_norm) * dy;
+                        let along_pos = f64::from(s.u_norm) * dx + f64::from(s.v_norm) * s.height_over_radius * dy;
                         out.exit_count += 1;
                         exit_side = if along_pos > 0.0 {
                             out.leading_exit_pct += 1.0;
@@ -428,10 +431,9 @@ fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> Trac
                         } else {
                             -1.0
                         };
-                        if let Some((reacq_t, prev_side)) = last_reacq {
+                        if let Some((reacq_t, prev_side)) = prior_reacq {
                             if s.t_ms - reacq_t <= 350.0 && exit_side * prev_side < 0.0 {
                                 out.recovery_overshoot_count += 1;
-                                last_reacq = None;
                             }
                         }
                     }
@@ -449,9 +451,8 @@ fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> Trac
                     if (8.0..=2500.0).contains(&dt) {
                         out.reacquisition_count += 1;
                         out.avg_reacquisition_ms += dt as f32;
-                        if exit_side != 0.0 {
-                            last_reacq = Some((first_on, exit_side));
-                        }
+                        last_reacq = (exit_side != 0.0).then_some((first_on, exit_side));
+                        out.directional_reacquisition_count += u32::from(exit_side != 0.0);
                     }
                     exit = None;
                 }
@@ -459,7 +460,6 @@ fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> Trac
         }
         analyze_steady_tracking_habits(
             segment,
-            first_frame_t_ms,
             &mut out,
             &mut steady_ms_acc,
             &mut cross_sq_sum,
@@ -475,6 +475,7 @@ fn analyze_tracking_segments(samples: &[TrackedSample], nominal_ms: f64) -> Trac
     }
     out.avg_reacquisition_ms /= out.reacquisition_count.max(1) as f32;
     out.steady_tracking_sec = (steady_ms_acc / 1000.0) as f32;
+    out.cross_track_observed_sec = (cross_ms_acc / 1000.0) as f32;
     out.cross_track_rmse_r = if cross_ms_acc > 0.0 {
         (cross_sq_sum / cross_ms_acc).sqrt() as f32
     } else {
@@ -657,6 +658,7 @@ pub fn analyze_tracking_with_heatmap(
             actor_id: bot.actor_id,
             u_norm: proj.u_norm,
             v_norm: proj.v_norm,
+            height_over_radius: f64::from(proj.target_half_height_cm) / f64::from(proj.target_radius_cm).max(1e-3),
             target_vx_deg_s: target_vx,
             target_vy_deg_s: target_vy,
             player_vx_deg_s: kin.yaw_eff_vel_deg_s[i],
@@ -1045,6 +1047,7 @@ mod tests {
             actor_id,
             u_norm: 0.0,
             v_norm: 0.0,
+            height_over_radius: 1.0,
             target_vx_deg_s: 0.0,
             target_vy_deg_s: 0.0,
             player_vx_deg_s: 0.0,
@@ -1125,6 +1128,7 @@ mod reversal_tests {
                     actor_id: 1,
                     u_norm: 0.0,
                     v_norm: 0.0,
+                    height_over_radius: 1.0,
                     target_vx_deg_s: dir(100, 300),
                     player_vx_deg_s: dir(85, 350),
                     target_vy_deg_s: 0.0,
@@ -1156,6 +1160,7 @@ mod reversal_tests {
                     actor_id: 1,
                     u_norm: 0.0,
                     v_norm: 0.0,
+                    height_over_radius: 1.0,
                     target_vx_deg_s: target_vx,
                     player_vx_deg_s: player_vx,
                     target_vy_deg_s: 0.0,
@@ -1186,6 +1191,7 @@ mod reversal_tests {
             actor_id: 1,
             u_norm,
             v_norm,
+            height_over_radius: 1.0,
             target_vx_deg_s: target_vx,
             target_vy_deg_s: 0.0,
             player_vx_deg_s: player_vx,
@@ -1257,7 +1263,7 @@ mod reversal_tests {
                 mk_steady_sample(i, u, 0.0, 20.0, pv)
             })
             .collect();
-        let res = analyze_tracking_segments(&samples, 2.0);
+        let res = analyze_tracking_segments(&samples[100..], 2.0);
         assert_eq!(res.unprompted_reversal_count, 1);
         assert!(res.unprompted_reversal_off_target_ms > 0.0);
         assert_eq!(res.unprompted_reversal_timestamps_ms.len(), 1);
@@ -1324,6 +1330,32 @@ mod reversal_tests {
             .collect();
         let res = analyze_tracking_segments(&samples, 2.0);
         assert_eq!(res.recovery_overshoot_count, 1);
+        assert_eq!(res.directional_reacquisition_count, 2);
+    }
+
+    #[test]
+    fn diagonal_tracking_uses_the_same_units_on_a_tall_target() {
+        // At 45 degrees, (1R right, 1R up) is on the motion axis, even on a 4:1 target.
+        let samples: Vec<_> = (0..600).map(|i| {
+            let mut s = mk_steady_sample(i, 1.0, 0.25, 20.0, 20.0);
+            s.height_over_radius = 4.0;
+            s.target_vy_deg_s = 20.0;
+            s.player_vy_deg_s = 20.0;
+            s
+        }).collect();
+        let result = analyze_tracking_segments(&samples, 2.0);
+        assert!(result.cross_track_observed_sec >= 1.0);
+        assert!(result.cross_track_rmse_r < 1e-5);
+    }
+
+    #[test]
+    fn off_axis_error_requires_qualified_samples_not_just_steady_time() {
+        let samples: Vec<_> = (0..1000)
+            .map(|i| mk_steady_sample(i, 0.0, 4.0, 20.0, 20.0))
+            .collect();
+        let result = analyze_tracking_segments(&samples, 2.0);
+        assert!(result.steady_tracking_sec > 1.5);
+        assert_eq!(result.cross_track_observed_sec, 0.0);
     }
 
     #[test]

@@ -554,6 +554,11 @@ pub fn sanitize_report_non_finite(report: &mut AiCoachSessionReport) {
     zero_if_non_finite_f32(&mut rf.total_ttfs_avg);
 
     let tr = &mut report.tracking_analysis;
+    zero_if_non_finite_f32(&mut tr.steady_tracking_sec);
+    zero_if_non_finite_f32(&mut tr.cross_track_observed_sec);
+    zero_if_non_finite_f32(&mut tr.cross_track_rmse_r);
+    zero_if_non_finite_f32(&mut tr.unprompted_reversal_off_target_ms);
+    tr.unprompted_reversal_timestamps_ms.retain(|ms| ms.is_finite() && *ms >= 0.0);
     zero_if_non_finite_f32(&mut tr.core_tracking_pct);
     zero_if_non_finite_f32(&mut tr.edge_tracking_pct);
     zero_if_non_finite_f32(&mut tr.leading_exit_pct);
@@ -1708,6 +1713,10 @@ mod tests {
             obj.remove("is_beam_tracking_session").is_some(),
             "新报告应包含 is_beam_tracking_session 字段"
         );
+        let tracking = obj.get_mut("tracking_analysis").unwrap().as_object_mut().unwrap();
+        for key in ["exits_by_position", "cross_track_observed_sec", "directional_reacquisition_count"] {
+            tracking.remove(key);
+        }
         let ic = obj
             .get_mut("session_meta")
             .and_then(|m| m.get_mut("integrity_check"))
@@ -1725,6 +1734,9 @@ mod tests {
         let legacy_json = serde_json::to_string(&val).expect("移除新字段后应可序列化");
         let decoded: AiCoachSessionReport =
             serde_json::from_str(&legacy_json).expect("缺少新字段的旧 JSON 必须能成功反序列化");
+        assert!(!decoded.tracking_analysis.exits_by_position);
+        assert_eq!(decoded.tracking_analysis.cross_track_observed_sec, 0.0);
+        assert_eq!(decoded.tracking_analysis.directional_reacquisition_count, 0);
         assert!(
             !decoded.is_beam_tracking_session,
             "旧 JSON 缺省反序列化 is_beam_tracking_session 应为 false"

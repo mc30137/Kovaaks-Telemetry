@@ -1433,17 +1433,15 @@ pub(super) fn render_history_top_verdict_banner(
                         palette::GREEN,
                     );
                     if t.reacquisition_count > 0 {
+                        let mut recovery = format!("{}: {:.0}ms", tr(lang, "脱靶追回", "Recovery"), t.avg_reacquisition_ms);
+                        if t.exits_by_position && t.exit_count > 0 {
+                            recovery.push_str(&format!(" ({} {:.0}% / {} {:.0}%)",
+                                tr(lang, "超前滑出", "Lead"), t.leading_exit_pct,
+                                tr(lang, "掉队", "Lag"), t.lagging_exit_pct));
+                        }
                         crate::gui::widgets::render_mini_pill(
                             ui,
-                            &format!(
-                                "{}: {:.0}ms ({} {:.0}% / {} {:.0}%)",
-                                tr(lang, "脱靶追回", "Recovery"),
-                                t.avg_reacquisition_ms,
-                                tr(lang, "超前滑出", "Lead"),
-                                t.leading_exit_pct,
-                                tr(lang, "掉队", "Lag"),
-                                t.lagging_exit_pct
-                            ),
+                            &recovery,
                             if t.avg_reacquisition_ms >= 250.0 {
                                 palette::AMBER
                             } else {

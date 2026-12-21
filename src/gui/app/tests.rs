@@ -851,6 +851,10 @@ fn test_aggregate_same_scenario_click_and_tracking_reports() {
     });
     t1.tracking_analysis = TrackingAnalysis {
         applicable: true,
+        exits_by_position: true, exit_count: 4,
+        directional_reacquisition_count: 4, recovery_overshoot_count: 1,
+        leading_exit_pct: 75.0, lagging_exit_pct: 25.0,
+        steady_tracking_sec: 10.0, cross_track_observed_sec: 2.0, cross_track_rmse_r: 1.5,
         velocity_gain_mean: 1.0,
         velocity_gain_p25_p75: Some([0.9, 1.1]),
         reversal_reaction_latency_ms_avg: 180.0,
@@ -881,6 +885,9 @@ fn test_aggregate_same_scenario_click_and_tracking_reports() {
         "view_aligned_target_plane_normalized_uv".to_string();
     t2_legacy.tracking_analysis = TrackingAnalysis {
         applicable: true,
+        // Velocity-based exit values from an untagged, older report.
+        exit_count: 12, leading_exit_pct: 0.0, lagging_exit_pct: 100.0,
+        recovery_overshoot_count: 9, // Some intermediate builds have no matching denominator.
         velocity_gain_mean: 0.9,
         velocity_gain_p25_p75: None,
         reversal_reaction_latency_ms_avg: 200.0,
@@ -911,6 +918,23 @@ fn test_aggregate_same_scenario_click_and_tracking_reports() {
         r_norm: 0.0,
         ..Default::default()
     });
+
+    // A third, current report: 40s steady, but only 2s inside the 3R gate.
+    let mut t3 = t1.clone();
+    t3.tracking_analysis = TrackingAnalysis {
+        applicable: true, exits_by_position: true,
+        steady_tracking_sec: 40.0, cross_track_observed_sec: 2.0, cross_track_rmse_r: 0.5,
+        ..Default::default()
+    };
+    t3.session_meta.timestamp_utc = "2026-11-29T10:00:00Z".into();
+    // Use a separate aggregate so the existing legacy heatmap + direction test remains exact.
+    let mixed = aggregate_same_scenario_reports(&[t1.clone(), t2_legacy.clone(), t3], "Smoothbot Voltaic Easy").unwrap();
+    let tr = &mixed.report.tracking_analysis;
+    assert_eq!(tr.exit_count, 4);
+    assert_eq!((tr.recovery_overshoot_count, tr.directional_reacquisition_count), (1, 4));
+    assert!(tr.exits_by_position && (tr.leading_exit_pct - 75.0).abs() < 1e-4);
+    assert!((tr.cross_track_observed_sec - 4.0).abs() < 1e-4);
+    assert!((tr.cross_track_rmse_r - 1.25_f32.sqrt()).abs() < 1e-4);
 
     let track_agg = aggregate_same_scenario_reports(&[t2_legacy, t1], "Smoothbot Voltaic Easy")
         .expect("跟枪类聚合应成功");
