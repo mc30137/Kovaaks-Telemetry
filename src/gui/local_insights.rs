@@ -112,6 +112,8 @@ pub(crate) struct LocalSessionInsights {
     pub highlights: Vec<CoachHighlight>,
     pub issues: Vec<CoachIssue>,
     pub next_session_goal: String,
+    /// 本局实测触发的 P0/P1 动作习惯 `(问题标题, 白话动作建议)`，供周期汇总统计高频反复习惯
+    measured_habit_goals: Vec<(String, String)>,
     pub tension: HandTensionInsight,
     pub sensitivity_hint: Option<InAppSensitivityHint>,
 }
@@ -642,7 +644,7 @@ pub(crate) fn compute_local_session_insights(
     }
 
     let weakest = &ranked_asc[0];
-    let next_session_goal = match weakest.key {
+    let fallback_goal = match weakest.key {
         "stopping_or_rmse"
             if !is_tracking_cont
                 && !is_beam_tick
@@ -650,15 +652,14 @@ pub(crate) fn compute_local_session_insights(
                 && fk.initial_landing_classification_pct.overshoot > 8.0 =>
         {
             let cur = fk.initial_landing_classification_pct.overshoot;
-            let target = (cur * 0.72).max(5.0);
             match lang {
                 UiLang::Zh => format!(
-                    "下局目标：尝试初段在目标前 ~95% 提前减速，将过冲占比从 {:.1}% 压低到 {:.0}% 以内。",
-                    cur, target
+                    "下局试试：甩枪快到位前早点收一点劲，减少甩过头再往回拉（本局过冲 {:.1}%）。",
+                    cur
                 ),
                 UiLang::En => format!(
-                    "Next Goal: Decelerate at ~95% transit to bring overshoot from {:.1}% under {:.0}%.",
-                    cur, target
+                    "Try next run: Ease off slightly before arriving on target to reduce overshooting ({:.1}% this run).",
+                    cur
                 ),
             }
         }
@@ -668,96 +669,125 @@ pub(crate) fn compute_local_session_insights(
             if drift > 0.12 {
                 match lang {
                     UiLang::Zh => format!(
-                        "下局目标：保持手指轻握并停稳后再点左键，将点击前 12ms 漂移 ({:.3}R) 收紧到 0.12R 以内。",
+                        "下局试试：开枪时轻一点按左键、减少其他手指顺带发力，或换键盘键开火打 1 局对照（本局 12ms 偏移 {:.3}R）。",
                         drift
                     ),
                     UiLang::En => format!(
-                        "Next Goal: Keep grip relaxed on click to bring 12ms pre-click drift ({:.3}R) below 0.12R.",
+                        "Try next run: Press LMB lighter with less extra finger force, or test 1 run with a keyboard fire key (12 ms drift {:.3}R).",
                         drift
                     ),
                 }
             } else if path_eff > 0.0 && path_eff < 0.88 {
                 match lang {
                     UiLang::Zh => format!(
-                        "下局目标：起手直接对准目标连线拉枪、减少中段绕弧，将路径直度从 {:.0}% 提向 90%+。",
+                        "下局试试：起手直接对准目标连线拉枪，减少中段绕远路（本局路径直度 {:.0}%）。",
                         path_eff * 100.0
                     ),
                     UiLang::En => format!(
-                        "Next Goal: Aim along a straighter line to reduce mid-flick arc (path straightness {:.0}% -> 90%+).",
+                        "Try next run: Launch straighter toward the target to cut mid-flick arc (straightness {:.0}%).",
                         path_eff * 100.0
                     ),
                 }
+            } else if weakest.score >= 84 || overall_score >= 84 {
+                tr(
+                    lang,
+                    "这局动作很干净，没有测到明显坏习惯；下局可以在稳住命中率的前提下，试着稍微提一点速度。",
+                    "Clean run with no clear bad habits measured; try nudging speed up slightly while keeping accuracy steady.",
+                )
+                .to_string()
             } else {
-                match lang {
-                    UiLang::Zh => format!(
-                        "下局目标：保持轻握与稳定节奏，冲刺综合评分 {}+ 分。",
-                        (overall_score + 4).min(98)
-                    ),
-                    UiLang::En => format!(
-                        "Next Goal: Keep grip light and steady to target {}+ overall.",
-                        (overall_score + 4).min(98)
-                    ),
-                }
+                tr(
+                    lang,
+                    "下局试试：快速移动时可以短暂发力，快到位前早点收一点劲，给最后小微调留出余力。",
+                    "Try next run: Use brief force on fast moves, then ease off slightly before landing so micro-adjustments stay fluid.",
+                )
+                .to_string()
             }
         }
         "tempo_or_reversal"
-            if !is_tracking_cont && !is_beam_tick && has_shots && funnel.total_ttfs_avg > 275.0 =>
+            if !is_tracking_cont
+                && !is_beam_tick
+                && has_shots
+                && funnel.total_ttfs_avg > 275.0
+                && weakest.score < 84 =>
         {
-            let target = (funnel.total_ttfs_avg - 35.0).max(240.0);
-            match lang {
-                UiLang::Zh => format!(
-                    "下局目标：稳住命中率前提下加快初段启动，把四段总耗时压近 {:.0} ms。",
-                    target
-                ),
-                UiLang::En => format!(
-                    "Next Goal: Speed up primary flick launch while preserving accuracy toward {:.0} ms TTFS.",
-                    target
-                ),
+            tr(
+                lang,
+                "下局试试：稳住命中率的前提下稍微加快第一下起手速度，瞄准后别停太久再开枪。",
+                "Try next run: Launch the initial flick a bit quicker while keeping accuracy steady, and avoid lingering after settling.",
+            )
+            .to_string()
+        }
+        _ if is_tracking_cont => {
+            if weakest.score < 84 {
+                tr(
+                    lang,
+                    "下局试试：跟枪时尽量让准星和目标移动得一样快，减少“落后→猛追→冲过头”的拉锯。",
+                    "Try next run: Match your crosshair speed to the target to reduce the lag-snap-overshoot cycle.",
+                )
+                .to_string()
+            } else {
+                tr(
+                    lang,
+                    "这局跟枪动作很干净，没有测到明显坏习惯；下局可以保持节奏，或尝试更快、更小的目标进阶。",
+                    "Clean tracking run with no clear bad habits measured; keep this rhythm or step up to faster/smaller targets.",
+                )
+                .to_string()
             }
         }
-        "accuracy_or_tot" if is_tracking_cont && tr_data.time_on_target_pct > 0.0 => {
-            let target = (tr_data.time_on_target_pct + 6.0).min(95.0);
-            match lang {
-                UiLang::Zh => format!(
-                    "下局目标：死盯目标轮廓中心，把在靶保持率从 {:.1}% 提升至 {:.0}%+。",
-                    tr_data.time_on_target_pct, target
-                ),
-                UiLang::En => format!(
-                    "Next Goal: Track target center visually to lift Time-on-Target from {:.1}% to {:.0}%+.",
-                    tr_data.time_on_target_pct, target
-                ),
+        _ if is_beam_tick && !is_tracking_cont => {
+            if weakest.score < 84 {
+                tr(
+                    lang,
+                    "下局试试：击杀当前目标后立刻顺势移向下一个，切换快到位前早点收一点劲。",
+                    "Try next run: Transition smoothly to the next target right after elimination, easing off slightly before landing.",
+                )
+                .to_string()
+            } else {
+                tr(
+                    lang,
+                    "这局转火衔接很干净，没有测到明显坏习惯；下局可以在稳住命中率的前提下，试着再提一点切换节奏。",
+                    "Clean target switching run with no clear bad habits measured; try pushing transition pace slightly while staying accurate.",
+                )
+                .to_string()
             }
         }
-        _ if is_beam_tick && !is_tracking_cont => match lang {
-            UiLang::Zh => format!(
-                "下局目标：稳住转火落点并保持全轮专注，冲刺综合评分 {}+ 分。",
-                (overall_score + 4).min(98)
-            ),
-            UiLang::En => format!(
-                "Next Goal: Keep target switches clean and focused to target {}+ overall.",
-                (overall_score + 4).min(98)
-            ),
-        },
-        _ => match lang {
-            UiLang::Zh => format!(
-                "下局目标：控制握鼠力度并保持全轮专注，冲刺综合评分 {}+ 分。",
-                (overall_score + 4).min(98)
-            ),
-            UiLang::En => format!(
-                "Next Goal: Keep grip pressure light throughout the run and target {}+ overall.",
-                (overall_score + 4).min(98)
-            ),
-        },
+        _ if weakest.score >= 84 || overall_score >= 84 => tr(
+            lang,
+            "这局动作很干净，没有测到明显坏习惯；下局可以在稳住命中率的前提下，试着稍微提一点速度。",
+            "Clean run with no clear bad habits measured; try nudging speed up slightly while keeping accuracy steady.",
+        )
+        .to_string(),
+        _ => tr(
+            lang,
+            "下局试试：快速移动时可以短暂发力，快到位前早点收一点劲，给最后小微调留出余力。",
+            "Try next run: Use brief force on fast moves, then ease off slightly before landing so micro-adjustments stay fluid.",
+        )
+        .to_string(),
     };
 
     // ------------------------------------------------------------------------
     // 4. 应用内灵敏度参考（基于当前或全局注入的客观 SensitivityMeta）
     // ------------------------------------------------------------------------
-    let mut next_session_goal = next_session_goal;
     let new_issues = measured_issues(report, lang);
-    if let Some((_, goal)) = new_issues.first() {
-        next_session_goal = goal.to_string();
-    }
+    let measured_habit_goals: Vec<(String, String)> = new_issues
+        .iter()
+        .map(|(issue, goal)| (issue.title.clone(), (*goal).to_string()))
+        .collect();
+    let next_session_goal = if let Some((_, goal)) = new_issues.first() {
+        match lang {
+            UiLang::Zh => {
+                let body = goal
+                    .strip_prefix("下局")
+                    .map(str::trim_start)
+                    .unwrap_or(*goal);
+                format!("下局试试：{body}")
+            }
+            UiLang::En => format!("Try next run: {goal}"),
+        }
+    } else {
+        fallback_goal
+    };
     issues.splice(0..0, new_issues.into_iter().map(|(issue, _)| issue));
     let effective_sens = report.session_meta.sensitivity.as_ref().or(fallback_sens);
     let sensitivity_hint = effective_sens.and_then(|s| build_sensitivity_hint(report, &tension, s, lang));
@@ -771,6 +801,7 @@ pub(crate) fn compute_local_session_insights(
         highlights,
         issues,
         next_session_goal,
+        measured_habit_goals,
         tension,
         sensitivity_hint,
     }
@@ -1897,28 +1928,102 @@ pub(crate) fn aggregate_period_insights(
         });
     }
 
-    let next_session_goal = if let Some(top_weak) = issues.first() {
-        let target_sc = (ranked_asc.first().map(|d| d.score).unwrap_or(70) + 5).min(95);
-        match lang {
-            UiLang::Zh => format!(
-                "下一阶段量化目标：保持强势项的同时，将「{}」周期均分提升至 {} 分以上。",
-                top_weak.title, target_sc
-            ),
-            UiLang::En => format!(
-                "Next Period Goal: Raise {} average above {} while preserving your strengths.",
-                top_weak.title, target_sc
-            ),
+    // 统计跨局反复出现的 P0/P1 实测动作习惯（每局按标题去重）
+    let mut habit_counts: Vec<(String, String, usize)> = Vec::new();
+    for r in runs {
+        let mut seen_this_run: Vec<&str> = Vec::new();
+        for (title, goal) in &r.measured_habit_goals {
+            if seen_this_run.contains(&title.as_str()) {
+                continue;
+            }
+            seen_this_run.push(title.as_str());
+            if let Some(entry) = habit_counts.iter_mut().find(|(t, _, _)| t == title) {
+                entry.2 += 1;
+            } else {
+                habit_counts.push((title.clone(), goal.clone(), 1));
+            }
         }
-    } else {
+    }
+    habit_counts.sort_by_key(|entry| std::cmp::Reverse(entry.2));
+
+    let mut period_habit_goals = Vec::new();
+    let next_session_goal = if n == 1 {
+        period_habit_goals = runs[0].measured_habit_goals.clone();
+        runs[0].next_session_goal.clone()
+    } else if let Some((top_title, top_goal, hit_count)) = habit_counts.first().filter(|e| e.2 >= 2)
+    {
+        let hit_count = *hit_count;
+        issues.insert(
+            0,
+            CoachIssue {
+                title: match lang {
+                    UiLang::Zh => format!("{top_title}（{hit_count}/{n} 局重复出现）"),
+                    UiLang::En => format!("{top_title} ({hit_count}/{n} runs)"),
+                },
+                severity: if hit_count * 2 >= n {
+                    "high"
+                } else {
+                    "medium"
+                },
+                metric: format!("{hit_count}/{n} {}", tr(lang, "局", "runs")),
+                detail: match lang {
+                    UiLang::Zh => format!(
+                        "统计周期内 {n} 局中有 {hit_count} 局反复出现该现象，比单局偶发更值得优先调整。"
+                    ),
+                    UiLang::En => format!(
+                        "Observed repeatedly in {hit_count} of {n} runs in this period — higher priority than a single-run dip."
+                    ),
+                },
+                example_shots: Vec::new(),
+                focus_axis: FocusYAxisHint::TotalTimeMs,
+            },
+        );
+        period_habit_goals.push((top_title.clone(), top_goal.clone()));
         match lang {
-            UiLang::Zh => format!(
-                "下一阶段量化目标：已测分项表现优秀（{} 分），可适度提高目标移动速度或缩小靶径进阶。",
-                overall_score
-            ),
-            UiLang::En => format!(
-                "Next Period Goal: Strong measured scores ({}); step up target speed or smaller target variants.",
-                overall_score
-            ),
+            UiLang::Zh => {
+                let body = top_goal
+                    .strip_prefix("下局")
+                    .map(str::trim_start)
+                    .unwrap_or(top_goal.as_str());
+                format!("阶段试试（{hit_count}/{n} 局出现「{top_title}」）：{body}")
+            }
+            UiLang::En => {
+                format!("Period focus ({hit_count}/{n} runs: {top_title}): {top_goal}")
+            }
+        }
+    } else if overall_score >= 84 || issues.is_empty() {
+        tr(
+            lang,
+            "这阶段动作整体很稳，没有反复出现的明显坏习惯；可以在稳住命中率的前提下，逐步提速或尝试更高难度场景。",
+            "Solid consistency this period with no recurring bad habits; gradually push speed or step up scenario difficulty.",
+        )
+        .to_string()
+    } else {
+        match mode {
+            Some(KpiMetricMode::BeamTracking) => tr(
+                lang,
+                "阶段试试：这阶段跟枪没有高频固定坏习惯；可重点把移动速度与目标对上，减少反复追赶。",
+                "Period focus: No recurring tracking habit stood out; focus on matching target speed smoothly to reduce chasing.",
+            )
+            .to_string(),
+            Some(KpiMetricMode::BeamSwitching) => tr(
+                lang,
+                "阶段试试：击杀后立刻顺势切向下一目标，切换快到位前早点收劲，保持节奏连贯。",
+                "Period focus: Transition right after each kill and ease off slightly before landing to keep switches flowing.",
+            )
+            .to_string(),
+            Some(KpiMetricMode::Click) => tr(
+                lang,
+                "阶段试试：保持“快甩靠近 + 早点收劲 + 轻按微调”的节奏，准了以后再逐步提速。",
+                "Period focus: Keep cycling fast launch, early ease-off, and light micro-adjustments; push speed once accuracy holds.",
+            )
+            .to_string(),
+            None => tr(
+                lang,
+                "阶段试试：这阶段未见固定高频坏习惯；快速移动后记得早点收劲，并在稳住命中率后逐步提速。",
+                "Period focus: No single recurring habit stood out; ease off after fast moves and push speed once accuracy holds.",
+            )
+            .to_string(),
         }
     };
 
@@ -1944,6 +2049,7 @@ pub(crate) fn aggregate_period_insights(
         highlights,
         issues,
         next_session_goal,
+        measured_habit_goals: period_habit_goals,
         tension,
         sensitivity_hint,
     })
@@ -2588,6 +2694,57 @@ mod tests {
         rep.tracking_analysis.steady_tracking_sec = 4.0;
         let low = compute_local_session_insights(&rep, None, "relaxed_claw", UiLang::Zh);
         assert!(!low.issues.iter().any(|i| i.title.contains("目标还没掉头")));
+    }
+
+    #[test]
+    fn p1_next_session_goal_uses_plain_action_cues_and_positive_feedback() {
+        // 1. 高分无坏习惯单局：产出正向反馈，不含旧版凑分/盯靶心/握力文案
+        let mut clean = sample_click_report();
+        clean.overall_summary.accuracy_pct = 96.0;
+        clean.overall_summary.avg_ttk_ms = 220.0;
+        clean.flick_kinetics.initial_landing_classification_pct.overshoot = 2.0;
+        clean.flick_kinetics.avg_overshoot_magnitude_deg = 0.2;
+        clean.reaction_time_funnel_ms.micro_correction_avg = 70.0;
+        clean.reaction_time_funnel_ms.total_ttfs_avg = 230.0;
+        clean.smoothness_and_mechanics.log_dimensionless_jerk_avg = -3.8;
+        clean.smoothness_and_mechanics.high_freq_tremor_8_25hz_power_ratio = 0.04;
+        clean.smoothness_and_mechanics.velocity_cv_steady = 0.15;
+        clean.smoothness_and_mechanics.click_disturbance.avg_pre_click_12ms_drift_norm = 0.03;
+        clean.target_switching.avg_path_efficiency_ratio = 0.96;
+        clean.flick_kinetics.miss_timing_breakdown = MissTimingBreakdown::default();
+        let clean_ins = compute_local_session_insights(&clean, None, "relaxed_claw", UiLang::Zh);
+        assert!(clean_ins.next_session_goal.contains("动作很干净"));
+        assert!(clean_ins.next_session_goal.contains("提一点速度"));
+        assert!(!clean_ins.next_session_goal.contains("冲刺综合评分"));
+        assert!(!clean_ins.next_session_goal.contains("死盯目标轮廓中心"));
+        assert!(!clean_ins.next_session_goal.contains("控制握鼠力度"));
+
+        // 2. 周期汇总：3 局里有 2 局出现 P1-1，应置顶提示并直接给出白话建议
+        let mut bad_track = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            tracking_analysis: TrackingAnalysis {
+                applicable: true,
+                steady_tracking_sec: 20.0,
+                unprompted_reversal_count: 5,
+                unprompted_reversal_off_target_ms: 1200.0,
+                time_on_target_pct: 60.0,
+                velocity_gain_mean: 0.95,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        bad_track.session_meta.duration_sec = 45.0;
+        let mut good_track = bad_track.clone();
+        good_track.tracking_analysis.unprompted_reversal_count = 0;
+
+        let r1 = compute_local_session_insights(&bad_track, None, "relaxed_claw", UiLang::Zh);
+        let r2 = compute_local_session_insights(&bad_track, None, "relaxed_claw", UiLang::Zh);
+        let r3 = compute_local_session_insights(&good_track, None, "relaxed_claw", UiLang::Zh);
+        let period = aggregate_period_insights(&[&r1, &r2, &r3], UiLang::Zh)
+            .expect("周期汇总应返回结果");
+        assert!(period.issues[0].title.contains("2/3 局重复出现"));
+        assert!(period.next_session_goal.contains("2/3 局出现"));
+        assert!(period.next_session_goal.contains("继续顺着跟"));
     }
 
     /// QA-BUG-032：六维全低分时首项因 `!highlights.is_empty()` 恒假绕过 <70 门禁，
