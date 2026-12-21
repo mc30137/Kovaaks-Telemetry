@@ -1179,6 +1179,14 @@ fn top_config_bar_has_no_overlap_or_clipping_across_widths() {
                     );
                 }
 
+                assert!(
+                    out.shapes.iter().any(|s| matches!(
+                        &s.shape,
+                        Shape::Text(t) if t.galley.text() == long_scenario && t.galley.elided
+                    )),
+                    "long scenario name should use ellipsis at lang={lang:?} width={width} scale={scale}"
+                );
+
                 for i in 0..rects.len() {
                     for j in (i + 1)..rects.len() {
                         let (ta, ra, _) = &rects[i];

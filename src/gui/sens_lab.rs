@@ -834,10 +834,23 @@ pub(crate) fn render_sens_lab_page(
                                         .size(11.5)
                                         .color(palette::TEXT_SECONDARY),
                                 );
+                                // ComboBox::width 只保证最小宽度；先按当行实际宽度截断长场景名。
+                                let w = w.min(ui.available_width());
+                                let spacing = ui.spacing();
+                                let text_width = (w
+                                    - 2.0 * spacing.button_padding.x
+                                    - spacing.icon_width
+                                    - spacing.icon_spacing)
+                                    .max(0.0);
+                                let selected = egui::WidgetText::from(sc_label.as_str()).into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Truncate),
+                                    text_width,
+                                    egui::TextStyle::Button,
+                                );
                                 egui::ComboBox::from_id_source("sens_lab_scenario_combo")
-                                    .selected_text(sc_label.as_str())
+                                    .selected_text(selected)
                                     .width(w)
-                                    .truncate()
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
                                             scenario_filter,
