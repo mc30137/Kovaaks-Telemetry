@@ -23,13 +23,18 @@ use crate::gui::i18n::{tr, UiLang};
 use crate::gui::official_history::{
     DisplaySourceBadge, DualPbSummary, FeatureUnavailableReason, HistoryRunRow, RunCapabilities,
 };
-use crate::gui::score_sectors::{Pace, Review};
+use crate::gui::celebration::CelebrationFrame;
+use crate::gui::motion::{self, MotionTokens};
+use crate::gui::score_sectors::{local_pace::LocalPaceReason, Highlight, Pace, Review};
 mod score_feedback;
 use crate::gui::sector_best::{RunHighlights, WindowHighlight, DEFAULT_WINDOW_SEC, WINDOW_SIZES};
-use crate::gui::settings::AppSettings;
+use crate::gui::settings::{AppSettings, ScoreCurveMode};
 use crate::gui::tabs::ActiveTabId;
 use crate::gui::theme::{palette, type_scale, RichTextExt};
-use crate::gui::widgets::{draw_dashed_line, render_mini_pill, show_card, show_tinted_notice};
+use crate::gui::widgets::{
+    draw_dashed_line, lerp_color, render_mini_pill, render_segmented_pill_bar, show_card,
+    show_tinted_notice,
+};
 
 /// 局内双轴曲线画布高度（逻辑像素，对齐原型 215px）。
 const CURVE_HEIGHT: f32 = 215.0;
@@ -45,6 +50,7 @@ const CURVE_AXIS_TOP: f32 = 26.0;
 /// 局内得分与命中率走势图交互状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PerfCurveUiState {
+    pub(crate) mode: ScoreCurveMode,
     pub(crate) show_score: bool,
     pub(crate) show_acc: bool,
     pub(crate) show_best: bool,
@@ -57,6 +63,7 @@ pub(crate) struct PerfCurveUiState {
 impl Default for PerfCurveUiState {
     fn default() -> Self {
         Self {
+            mode: ScoreCurveMode::default(),
             show_score: true,
             show_acc: true,
             show_best: true,
@@ -76,7 +83,8 @@ impl PerfCurveUiState {
             DEFAULT_WINDOW_SEC
         };
         Self {
-            show_score: !settings.score_curve_hide_score,
+            mode: settings.score_curve_mode,
+            show_score: true,
             show_acc: !settings.score_curve_hide_acc,
             show_best: !settings.score_curve_hide_best,
             collapsed: settings.score_curve_collapsed,
@@ -87,8 +95,9 @@ impl PerfCurveUiState {
     }
 
     pub(crate) fn apply_to_settings(&self, settings: &mut AppSettings) {
+        settings.score_curve_mode = self.mode;
         settings.score_curve_collapsed = self.collapsed;
-        settings.score_curve_hide_score = !self.show_score;
+        settings.score_curve_hide_score = false;
         settings.score_curve_hide_acc = !self.show_acc;
         settings.score_curve_hide_best = !self.show_best;
     }
@@ -689,6 +698,24 @@ pub(crate) fn render_in_run_perf_curve(
     can_replay: bool,
     is_official_only: bool,
 ) -> PerfCurveAction {
+    render_in_run_perf_curve_with_frame(
+        ui, lang, row, perf_result, ui_state, highlights, review, can_replay, is_official_only, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_in_run_perf_curve_with_frame(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    row: &HistoryRunRow,
+    perf_result: Option<&Result<PerfDecodedRun, String>>,
+    ui_state: &mut PerfCurveUiState,
+    highlights: Option<&RunHighlights>,
+    review: Option<&Review>,
+    can_replay: bool,
+    is_official_only: bool,
+    celebration: Option<&CelebrationFrame>,
+) -> PerfCurveAction {
     let mut action = PerfCurveAction::default();
     // The ranked score feed is the only automatic celebration. Existing kill-based
     // diagnostics (and their replay controls) remain available on explicit request.
@@ -900,6 +927,12 @@ pub(crate) fn render_in_run_perf_curve(
         });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            if render_segmented_pill_bar(ui, &mut ui_state.mode, &[
+                (ScoreCurveMode::Record, tr(lang, "纪录模式", "Record")),
+                (ScoreCurveMode::Performance, tr(lang, "表现模式", "Performance")),
+            ]) {
+                action.settings_changed = true;
+            }
             let collapse_lbl = if ui_state.collapsed {
                 tr(lang, "展开", "Expand")
             } else {
@@ -966,7 +999,7 @@ pub(crate) fn render_in_run_perf_curve(
             if render_legend_pill(
                 ui,
                 ui_state.show_acc,
-                palette::TEAL,
+                palette::ACC_CYAN,
                 false,
                 tr(lang, "近 3 秒命中率（右轴）", "3s accuracy (R)"),
                 false,
@@ -974,20 +1007,6 @@ pub(crate) fn render_in_run_perf_curve(
             .clicked()
             {
                 ui_state.show_acc = !ui_state.show_acc;
-                action.settings_changed = true;
-            }
-
-            if render_legend_pill(
-                ui,
-                ui_state.show_score,
-                palette::accent(),
-                false,
-                tr(lang, "得分（左轴）", "Score (L)"),
-                false,
-            )
-            .clicked()
-            {
-                ui_state.show_score = !ui_state.show_score;
                 action.settings_changed = true;
             }
         });
@@ -1029,9 +1048,12 @@ pub(crate) fn render_in_run_perf_curve(
             ui.weak(tr(lang, "正在比较同条件的历史对局…", "Comparing matching historical runs…"));
             None
         } else {
-            score_feedback::render(ui, lang, row, review)
+            score_feedback::render(ui, lang, row, review, celebration)
         };
         let (series, has_score_series, score_min, score_max) = build_cumulative_series(decoded);
+        if has_score_series && ui_state.show_score {
+            score_legend(ui, lang, ui_state.mode);
+        }
         paint_perf_curve_canvas(
             ui,
             lang,
@@ -1044,6 +1066,8 @@ pub(crate) fn render_in_run_perf_curve(
             active_hl,
             review,
             if opt_in_kills && active_hl.is_some() { None } else { focus },
+            egui::Id::new(&row.id),
+            celebration,
         );
 
         // 有效记录跨度与官方局时长不一致时如实说明（不拉伸坐标、不补零）
@@ -1260,10 +1284,187 @@ pub(crate) fn render_in_run_perf_curve(
 
 fn pace_label(lang: UiLang, pace: Pace) -> (&'static str, Color32) {
     match pace {
-        Pace::Below => (tr(lang, "低于平均", "Below average"), palette::GOLD),
-        Pace::Near => (tr(lang, "接近平均", "Near average"), palette::GREEN),
-        Pace::Above => (tr(lang, "高于平均", "Above average"), palette::VIOLET),
+        Pace::Below => (tr(lang, "低于平均", "Below average"), palette::PACE_YELLOW),
+        Pace::Near => (tr(lang, "接近平均", "Near average"), palette::PACE_GREEN),
+        Pace::Above => (tr(lang, "高于平均", "Above average"), palette::RECORD_PURPLE),
     }
+}
+
+const BRIGHT_PURPLE: Color32 = Color32::from_rgb(196, 108, 255);
+const BLUE_VIOLET: Color32 = Color32::from_rgb(104, 102, 255);
+
+#[derive(Clone, Copy)]
+struct RecordBand {
+    x0: f32,
+    x1: f32,
+    edge: f32,
+}
+
+impl RecordBand {
+    fn new(x0: f32, x1: f32) -> Self {
+        let w = (x1 - x0).max(1.0);
+        let edge = (w * 0.18).clamp(4.0, 36.0).min(w * 0.21);
+        // Map the minimum 1 pt design width back to a subpixel bucket without
+        // widening it or allowing the two ordered ramps to cross.
+        let edge = edge * ((x1 - x0) / w);
+        Self { x0, x1, edge }
+    }
+
+    fn color(self, x: f32) -> Color32 {
+        let t = (x - self.x0).min(self.x1 - x) / self.edge;
+        if t < 0.5 {
+            lerp_color(palette::accent(), BLUE_VIOLET, t * 2.)
+        } else {
+            lerp_color(BLUE_VIOLET, BRIGHT_PURPLE, t * 2. - 1.)
+        }
+    }
+
+    fn markers(self, painter: &egui::Painter, plot: Rect, h: &Highlight, y: f32) {
+        for x in [self.x0, self.x1] {
+            draw_dashed_line(
+                painter,
+                Pos2::new(x, plot.top()),
+                Pos2::new(x, plot.bottom()),
+                Stroke::new(1., palette::tint(BRIGHT_PURPLE, 160)),
+                3.,
+                3.,
+            );
+        }
+        let label = |s: String| painter.layout_no_wrap(s, FontId::proportional(10.), BRIGHT_PURPLE);
+        let a = label(format!("{}s", h.start));
+        let b = label(format!("{}s", h.end));
+        let left =
+            |x: f32, w: f32| (x - w * 0.5).clamp(plot.left(), (plot.right() - w).max(plot.left()));
+        let xa = left(self.x0, a.size().x);
+        let xb = left(self.x1, b.size().x);
+        if xa + a.size().x + 6. <= xb {
+            painter.galley(Pos2::new(xa, y), a, BRIGHT_PURPLE);
+            painter.galley(Pos2::new(xb, y), b, BRIGHT_PURPLE);
+        } else {
+            let both = label(format!("{}–{}s", h.start, h.end));
+            if both.size().x <= plot.width() {
+                let x = left((self.x0 + self.x1) * 0.5, both.size().x);
+                painter.galley(Pos2::new(x, y), both, BRIGHT_PURPLE);
+            }
+        }
+    }
+
+    // Interpolate on the original polyline. Subdivide just the two ramps, even
+    // when a whole ramp falls between two consecutive bucket centres.
+    fn paint(self, painter: &egui::Painter, pts: &[(Pos2, Color32)], bottom: f32) {
+        let mut clip = painter.clip_rect();
+        clip.min.x = clip.min.x.max(self.x0);
+        clip.max.x = clip.max.x.min(self.x1);
+        if clip.width() <= 0. {
+            return;
+        }
+        let painter = painter.with_clip_rect(clip);
+        let glow = Stroke::new(5.5, palette::tint(BRIGHT_PURPLE, 44));
+        if let [(p, _)] = pts {
+            if (self.x0..=self.x1).contains(&p.x) {
+                painter.circle_filled(*p, 4., palette::tint(BRIGHT_PURPLE, 44));
+                painter.circle_filled(*p, 2.8, BRIGHT_PURPLE);
+            }
+            return;
+        }
+        let mut mesh = Mesh::default();
+        let mut strokes = Vec::new();
+        for pair in pts.windows(2) {
+            let (a, b) = (pair[0].0, pair[1].0);
+            let start = a.x.max(self.x0);
+            let end = b.x.min(self.x1);
+            if start >= end {
+                continue;
+            }
+            let mut x = start;
+            let at = |x| Pos2::new(x, egui::lerp(a.y..=b.y, (x - a.x) / (b.x - a.x)));
+            painter.line_segment([at(x), at(end)], glow);
+            let mut segment = |next: f32| {
+                let (p, q) = (at(x), at(next));
+                let base = mesh.vertices.len() as u32;
+                for v in [p, q] {
+                    mesh.colored_vertex(v, palette::tint(self.color(v.x), 46));
+                }
+                for v in [q, p] {
+                    mesh.colored_vertex(Pos2::new(v.x, bottom), palette::tint(self.color(v.x), 2));
+                }
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base, base + 2, base + 3);
+                strokes.push(egui::Shape::line_segment(
+                    [p, q],
+                    Stroke::new(2.8, self.color((x + next) * 0.5)),
+                ));
+                x = next;
+            };
+            if start < self.x0 + self.edge || end > self.x1 - self.edge {
+                for i in 1..=12 {
+                    let stop = self.x0 + self.edge * (i as f32 / 12.);
+                    if start < stop && stop < end {
+                        segment(stop);
+                    }
+                }
+                for i in (1..=12).rev() {
+                    let stop = self.x1 - self.edge * (i as f32 / 12.);
+                    if start < stop && stop < end {
+                        segment(stop);
+                    }
+                }
+            }
+            segment(end);
+        }
+        if !mesh.vertices.is_empty() {
+            painter.add(egui::Shape::mesh(mesh));
+            painter.extend(strokes);
+        }
+    }
+}
+
+fn score_legend(ui: &mut egui::Ui, lang: UiLang, mode: ScoreCurveMode) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(12., 2.);
+        let mut item = |label: &str, color: Option<Color32>| {
+            let text = ui.painter().layout_no_wrap(
+                label.into(),
+                FontId::proportional(type_scale::FOOTNOTE),
+                palette::TEXT_SECONDARY,
+            );
+            let (rect, _) =
+                ui.allocate_exact_size(text.size() + Vec2::new(29., 0.), Sense::hover());
+            let from = rect.left_center();
+            let to = from + Vec2::new(24., 0.);
+            if let Some(c) = color {
+                ui.painter().line_segment([from, to], Stroke::new(2.5, c));
+            } else {
+                let band = RecordBand::new(from.x, to.x);
+                for i in 0..24 {
+                    let p = from + Vec2::new(i as f32, 0.);
+                    ui.painter()
+                        .line_segment([p, p + Vec2::X], Stroke::new(3., band.color(p.x + 0.5)));
+                }
+            }
+            ui.painter()
+                .galley(rect.min + Vec2::new(29., 0.), text, palette::TEXT_SECONDARY);
+        };
+        match mode {
+            ScoreCurveMode::Record => {
+                item(
+                    tr(lang, "累计得分", "Cumulative score"),
+                    Some(palette::accent()),
+                );
+                item(tr(lang, "历史同期最佳区间", "All-time best interval"), None);
+            }
+            ScoreCurveMode::Performance => {
+                for pace in [Pace::Below, Pace::Near, Pace::Above] {
+                    let (label, color) = pace_label(lang, pace);
+                    item(label, Some(color));
+                }
+                item(
+                    tr(lang, "样本不足", "Insufficient data"),
+                    Some(palette::TEXT_MUTED),
+                );
+            }
+        }
+    });
 }
 
 /// 绘制双轴得分 + 命中率折线图与金色最佳赛段高亮带。
@@ -1280,9 +1481,30 @@ fn paint_perf_curve_canvas(
     active_hl: Option<&WindowHighlight>,
     review: Option<&Review>,
     focus: Option<(usize, usize)>,
+    run_id: egui::Id,
+    celebration: Option<&CelebrationFrame>,
 ) {
+    let is_perf = ui_state.mode == ScoreCurveMode::Performance;
+    let mix = motion::animate_bool(
+        ui.ctx(),
+        ui.make_persistent_id("score-curve-mode"),
+        is_perf,
+        MotionTokens::CARD_UPDATE_SEC,
+    );
+    let regular = 1. - celebration.map_or(0., |f| f.score_purple);
+    let record = review.and_then(|r| r.record_stint.as_ref()).filter(|h| {
+        h.kind == crate::gui::score_sectors::HighlightKind::AllTime
+            && h.start < h.end
+            && h.end <= span_sec as usize
+    });
+    // Keep the plot geometry stable across modes, including the kill badge lane.
+    let extra = if record.is_some() && ui_state.show_best && active_hl.is_some() {
+        18.
+    } else {
+        0.
+    };
     let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(0.0), CURVE_HEIGHT),
+        Vec2::new(ui.available_width().max(0.0), CURVE_HEIGHT + extra),
         Sense::hover(),
     );
     let painter = ui.painter_at(rect);
@@ -1292,7 +1514,7 @@ fn paint_perf_curve_canvas(
         return;
     }
     let plot = Rect::from_min_max(
-        Pos2::new(rect.left() + CURVE_AXIS_LEFT, rect.top() + CURVE_AXIS_TOP),
+        Pos2::new(rect.left() + CURVE_AXIS_LEFT, rect.top() + CURVE_AXIS_TOP + extra),
         Pos2::new(
             rect.right() - CURVE_AXIS_RIGHT,
             rect.bottom() - CURVE_AXIS_BOTTOM,
@@ -1315,8 +1537,31 @@ fn paint_perf_curve_canvas(
     };
 
     let accent = palette::accent();
-    let teal = palette::TEAL;
+    let teal = palette::ACC_CYAN;
     let gold = palette::GOLD;
+    let half = plot.width() / (2. * last_sec.max(1) as f32);
+    let boundary = |sec: usize| {
+        if sec >= span_sec as usize {
+            plot.right()
+        } else {
+            (x_of(sec as u32) - half).max(plot.left())
+        }
+    };
+    let band = record
+        .map(|h| RecordBand::new(boundary(h.start), boundary(h.end)))
+        .filter(|b| b.x1 > b.x0);
+    let local = |sec: usize| {
+        review
+            .and_then(|r| r.local_pace.get(sec))
+            .filter(|p| p.sec == sec)
+    };
+    let color_for = |sec| {
+        let pace = local(sec)
+            .and_then(|p| p.pace)
+            .map_or(palette::TEXT_MUTED, |p| pace_label(lang, p).1);
+        lerp_color(accent, pace, mix * regular)
+    };
+    let record_alpha = (1. - mix) * regular;
 
     // ---- 参考网格与双侧纵轴刻度 ----
     for i in 0..=4 {
@@ -1389,15 +1634,49 @@ fn paint_perf_curve_canvas(
         Stroke::new(1.0, palette::AXIS_LINE),
     );
 
+    if ui_state.show_score && has_score_series {
+        if let Some(r) = review {
+            for (i, sector) in r.sectors.iter().enumerate() {
+                let (left, right) = (boundary(sector.start), boundary(sector.end));
+                if i > 0 && left < plot.right() {
+                    draw_dashed_line(
+                        &painter,
+                        Pos2::new(left, plot.top()),
+                        Pos2::new(left, plot.bottom()),
+                        Stroke::new(1., palette::tint(palette::TEXT_PRIMARY, 26)),
+                        4.,
+                        4.,
+                    );
+                }
+                if right - left > 25. {
+                    let y = if record.is_some() || (ui_state.show_best && active_hl.is_some()) {
+                        plot.top() + 10.
+                    } else {
+                        plot.top() - 11.
+                    };
+                    painter.text(
+                        Pos2::new((left + right) * 0.5, y),
+                        Align2::CENTER_CENTER,
+                        format!("S{}", i + 1),
+                        FontId::proportional(type_scale::MICRO),
+                        palette::TEXT_MUTED,
+                    );
+                }
+            }
+        }
+    }
+
     // Neutral bracket + light backdrop, drawn underneath both data series.
     // Edges straddle bucket centers; even a single last-second record stays visible.
     if ui_state.show_score && has_score_series {
         if let Some((a, b)) = focus.filter(|(a,b)| a < b && *b <= span_sec as usize) {
-            let half = if last_sec == 0 { plot.width() * 0.5 } else { plot.width() / (2. * last_sec as f32) };
-            let x0 = (x_of(a as u32)-half).max(plot.left());
-            let x1 = (x_of((b-1) as u32)+half).min(plot.right());
+            let (x0, x1) = (boundary(a), boundary(b));
             let band = Rect::from_min_max(Pos2::new(x0,plot.top()),Pos2::new(x1,plot.bottom()));
-            painter.rect_filled(band, Rounding::ZERO,palette::tint(palette::TEXT_PRIMARY,16));
+            let entry = motion::ease_out_cubic(motion::reveal_progress(
+                ui.ctx(), ui.make_persistent_id("focus-entry"), run_id, MotionTokens::RUN_SWITCH_SEC,
+            ));
+            painter.rect_filled(band, Rounding::ZERO,
+                palette::tint(palette::TEXT_PRIMARY, (16. * entry) as u8));
             let line = Stroke::new(1.5,palette::TEXT_SECONDARY);
             painter.line_segment([band.left_top(),band.right_top()],line);
             for x in [x0,x1] {
@@ -1494,35 +1773,48 @@ fn paint_perf_curve_canvas(
 
     // ---- 左轴：累计得分（2.2px 主强调色折线 + 顶部柔和渐变填充，无开火秒弱虚线诚实桥接）----
     if ui_state.show_score && has_score_series {
-        let color_for = |sec| review.and_then(|r| r.for_second(sec)).and_then(|s|s.pace)
-            .map_or(accent, |p| pace_label(lang,p).1);
-        let top_fill = palette::accent_soft(56);
-        let bot_fill = palette::accent_soft(3);
+        let reveal = motion::ease_out_quart(motion::reveal_progress(
+            ui.ctx(),
+            ui.make_persistent_id("score-curve-reveal"),
+            run_id,
+            MotionTokens::CURVE_REVEAL_SEC,
+        ));
+        let clip = |t: f32| {
+            Rect::from_min_max(
+                rect.min,
+                Pos2::new(
+                    if t >= 1. {
+                        rect.right()
+                    } else {
+                        plot.left() + plot.width() * t
+                    },
+                    rect.bottom(),
+                ),
+            )
+        };
+        let painter = painter.with_clip_rect(clip(reveal));
+        // Markers use the whole canvas so partial reveal never cuts a timestamp in half.
+        let mut record_painter = ui.painter_at(rect);
+        record_painter.multiply_opacity(record_alpha);
+        if let Some((band, h)) = band.zip(record).filter(|_| record_alpha > 0. && reveal >= 1.) {
+            band.markers(&record_painter, plot, h, rect.top() + 5.);
+        }
+        let record_painter = record_painter.with_clip_rect(clip(reveal));
+        let top_fill = palette::tint(accent, (56. * (1. - mix)) as u8);
+        let bot_fill = palette::tint(accent, (3. * (1. - mix)) as u8);
         let mut seg: Vec<(Pos2, Color32)> = Vec::new();
         let mut last_active: Option<(u32, Pos2)> = None;
 
         let flush_score_seg = |p: &egui::Painter, pts: &mut Vec<(Pos2, Color32)>| {
             if pts.len() >= 2 {
                 let mut mesh = Mesh::default();
-                for pair in pts.windows(2) {
+                for pair in pts.windows(2).filter(|_| mix < 1.) {
                     let a = pair[0].0;
                     let b = pair[1].0;
                     let base = mesh.vertices.len() as u32;
                     let t_a = ((a.y - plot.top()) / plot.height().max(1.0)).clamp(0.0, 1.0);
                     let t_b = ((b.y - plot.top()) / plot.height().max(1.0)).clamp(0.0, 1.0);
-                    let lerp_col = |t: f32| {
-                        let k = 1.0 - t;
-                        Color32::from_rgba_premultiplied(
-                            (bot_fill.r() as f32 + (top_fill.r() as f32 - bot_fill.r() as f32) * k)
-                                .round() as u8,
-                            (bot_fill.g() as f32 + (top_fill.g() as f32 - bot_fill.g() as f32) * k)
-                                .round() as u8,
-                            (bot_fill.b() as f32 + (top_fill.b() as f32 - bot_fill.b() as f32) * k)
-                                .round() as u8,
-                            (bot_fill.a() as f32 + (top_fill.a() as f32 - bot_fill.a() as f32) * k)
-                                .round() as u8,
-                        )
-                    };
+                    let lerp_col = |t| crate::gui::widgets::lerp_color(top_fill, bot_fill, t);
                     mesh.colored_vertex(a, lerp_col(t_a));
                     mesh.colored_vertex(b, lerp_col(t_b));
                     mesh.colored_vertex(Pos2::new(b.x, plot.bottom()), bot_fill);
@@ -1530,12 +1822,24 @@ fn paint_perf_curve_canvas(
                     mesh.add_triangle(base, base + 1, base + 2);
                     mesh.add_triangle(base, base + 2, base + 3);
                 }
-                p.add(egui::Shape::mesh(mesh));
+                if !mesh.vertices.is_empty() {
+                    p.add(egui::Shape::mesh(mesh));
+                }
                 for pair in pts.windows(2) {
-                    p.line_segment([pair[0].0,pair[1].0], Stroke::new(2.2,pair[1].1));
+                    let [(a, ca), (b, cb)] = [pair[0], pair[1]];
+                    if ca == cb {
+                        p.line_segment([a, b], Stroke::new(2.2, ca));
+                    } else {
+                        let mid = a.lerp(b, 0.5);
+                        p.line_segment([a, mid], Stroke::new(2.2, ca));
+                        p.line_segment([mid, b], Stroke::new(2.2, cb));
+                    }
                 }
             } else if let Some(&(only,color)) = pts.first() {
                 p.circle_filled(only, 2.2, color);
+            }
+            if let Some(band) = band.filter(|_| record_alpha > 0.) {
+                band.paint(&record_painter, pts, plot.bottom());
             }
             pts.clear();
         };
@@ -1553,7 +1857,7 @@ fn paint_perf_curve_canvas(
                         &painter,
                         prev_pos,
                         pos,
-                        Stroke::new(1.2, palette::tint(Color32::WHITE, 66)),
+                        Stroke::new(1.2, palette::tint(palette::TEXT_MUTED, 96)),
                         2.5,
                         3.0,
                     );
@@ -1564,46 +1868,67 @@ fn paint_perf_curve_canvas(
         }
         flush_score_seg(&painter, &mut seg);
 
-        // 金色加粗高亮最佳赛段得分折线 + 端点圆点（严格半开区间 [start, end)，遇静默秒断开不画实线）
-        if ui_state.show_best && !review.is_some_and(|r| r.sectors[0].pace.is_some()) {
-            if let Some(hl) = active_hl {
-                let mut hi_seg: Vec<Pos2> = Vec::new();
-                let mut prev_hi_sec: Option<u32> = None;
-                let mut first_ep: Option<Pos2> = None;
-                let mut last_ep: Option<Pos2> = None;
-                let hi_stroke = Stroke::new(3.2, gold);
-                let flush_hi = |p: &egui::Painter, pts: &mut Vec<Pos2>| {
-                    if pts.len() >= 2 {
-                        p.add(egui::Shape::line(pts.clone(), hi_stroke));
-                    }
-                    pts.clear();
-                };
-                for pt in series {
-                    let s = pt.bucket.sec as usize;
-                    if s < hl.start_sec || s >= hl.end_sec {
-                        continue;
-                    }
-                    if !pt.active {
-                        flush_hi(&painter, &mut hi_seg);
-                        prev_hi_sec = None;
-                        continue;
-                    }
-                    let pos = Pos2::new(x_of(pt.bucket.sec), y_score(pt.cum_score));
-                    if prev_hi_sec.is_some_and(|ps| ps.saturating_add(1) != pt.bucket.sec) {
-                        flush_hi(&painter, &mut hi_seg);
-                    }
-                    hi_seg.push(pos);
-                    if first_ep.is_none() {
-                        first_ep = Some(pos);
-                    }
-                    last_ep = Some(pos);
-                    prev_hi_sec = Some(pt.bucket.sec);
+        // Kill highlights keep their own gold band and badge above. The score
+        // stroke always follows the selected mode, even without a verified review.
+
+        // Reuse the same bucket coordinates and gaps. Clipping interpolates
+        // the moving leading edge even in a long, sparsely sampled chart.
+        if let Some(f) = celebration.filter(|f| f.curve_overlay_alpha > 0.) {
+            let sweep = f.curve_sweep.min(reveal);
+            let front = plot.left() + plot.width() * sweep;
+            let overlay = painter.with_clip_rect(clip(sweep));
+            let purple = |alpha: f32| {
+                palette::tint(
+                    palette::RECORD_PURPLE,
+                    (alpha * f.curve_overlay_alpha).round() as u8,
+                )
+            };
+            let mut prev: Option<(u32, Pos2)> = None;
+            let mut fill = Mesh::default();
+            let mut stroke = Vec::new();
+            for pt in series {
+                if !pt.active {
+                    prev = None;
+                    continue;
                 }
-                flush_hi(&painter, &mut hi_seg);
-                for ep in [first_ep, last_ep].into_iter().flatten() {
-                    painter.circle_filled(ep, 3.6, gold);
-                    painter.circle_stroke(ep, 3.6, Stroke::new(1.3, palette::BG_CANVAS));
+                let sec = pt.bucket.sec;
+                let pos = Pos2::new(x_of(sec), y_score(pt.cum_score));
+                if let Some((_, a)) = prev.filter(|(s, _)| s.saturating_add(1) == sec) {
+                    let base = fill.vertices.len() as u32;
+                    for vertex in [
+                        a,
+                        pos,
+                        Pos2::new(pos.x, plot.bottom()),
+                        Pos2::new(a.x, plot.bottom()),
+                    ] {
+                        fill.colored_vertex(vertex, purple(42.));
+                    }
+                    fill.add_triangle(base, base + 1, base + 2);
+                    fill.add_triangle(base, base + 2, base + 3);
+                    stroke.push(egui::Shape::line_segment(
+                        [a, pos],
+                        Stroke::new(2.8, purple(255.)),
+                    ));
+                } else {
+                    stroke.push(egui::Shape::circle_filled(pos, 1.4, purple(255.)));
                 }
+                if pos.x > front {
+                    break;
+                }
+                prev = Some((sec, pos));
+            }
+            if !fill.vertices.is_empty() {
+                overlay.add(egui::Shape::mesh(fill));
+            }
+            overlay.extend(stroke);
+            if sweep < 1. {
+                painter.line_segment(
+                    [
+                        Pos2::new(front, plot.top()),
+                        Pos2::new(front, plot.bottom()),
+                    ],
+                    Stroke::new(2., purple(210.)),
+                );
             }
         }
     }
@@ -1641,9 +1966,16 @@ fn paint_perf_curve_canvas(
     // ---- 悬停联动（画布鼠标悬停 或 下方秒数 chip 悬停）----
     let canvas_hover_sec = resp.hover_pos().filter(|p| plot.contains(*p)).map(|hover| {
         let ratio = ((hover.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0);
-        (ratio * last_sec.max(1) as f32).round() as u32
+        (ratio * last_sec as f32).round() as u32
     });
-    let Some(target_sec) = canvas_hover_sec.or(ui_state.chip_hover_sec) else {
+    let target = canvas_hover_sec.or(ui_state.chip_hover_sec);
+    let alpha = motion::ease_out_cubic(motion::animate_bool(
+        ui.ctx(),
+        resp.id.with(("hud", run_id)),
+        target.is_some(),
+        MotionTokens::OVERLAY_SEC,
+    ));
+    let Some(target_sec) = target else {
         return;
     };
     let Some(pt) = point_at_second(series, target_sec) else {
@@ -1665,7 +1997,7 @@ fn paint_perf_curve_canvas(
             if in_best {
                 palette::tint(gold, 165)
             } else {
-                palette::tint(Color32::WHITE, 78)
+                palette::tint(palette::TEXT_PRIMARY, 78)
             },
         ),
         3.0,
@@ -1674,8 +2006,10 @@ fn paint_perf_curve_canvas(
 
     if ui_state.show_score && has_score_series && pt.active {
         let cy = y_score(pt.cum_score);
-        let color=review.and_then(|r|r.for_second(pt.bucket.sec as usize)).and_then(|s|s.pace)
-            .map_or(if in_best {gold} else {accent}, |p|pace_label(lang,p).1);
+        let mut color = color_for(pt.bucket.sec as usize);
+        if let Some(band) = band.filter(|b| (b.x0..=b.x1).contains(&cx)) {
+            color = lerp_color(color, band.color(cx), record_alpha);
+        }
         painter.circle_filled(Pos2::new(cx, cy), 4.0, color);
     }
     if ui_state.show_acc {
@@ -1695,24 +2029,79 @@ fn paint_perf_curve_canvas(
         }
     }
     let mut lines = hover_lines(pt, header, has_score_series, lang);
-    if target_sec == pt.bucket.sec {
-        if let Some((s,mean,pace))=review.and_then(|r|{
-            let s=r.for_second(target_sec as usize)?; Some((s,s.mean?,s.pace?))
-        }) {
-            lines.push(format!("{}–{}s · {}",s.start,s.end,pace_label(lang,pace).0));
-            lines.push(match lang {
-                UiLang::Zh=>format!("段分 {:.1} / 均值 {:.1} ±{:.2}",s.current,mean,s.margin),
-                UiLang::En=>format!("Pts {:.1} / {:.1} ±{:.2}",s.current,mean,s.margin)
-            });
-            lines.push(match lang {
-                UiLang::Zh=>format!("相差 {:+.1} · 历史 {} 局",s.current-mean,s.prior_n),
-                UiLang::En=>format!("Delta {:+.1} · {} prior",s.current-mean,s.prior_n)
-            });
+    if has_score_series && ui_state.show_score {
+        let sec = target_sec as usize;
+        if is_perf {
+            if let Some(p) = local(sec) {
+                let label = p
+                    .pace
+                    .map_or(tr(lang, "样本不足", "Insufficient data"), |pace| {
+                        pace_label(lang, pace).0
+                    });
+                lines.push(format!("{}–{}s · {label}", p.win_start, p.win_end));
+                if let Some(v) = p.current {
+                    lines.push(format!("{} {v:.2}", tr(lang, "局部得分", "Window score")));
+                }
+                if let Some(avg) = p.mean {
+                    lines.push(format!(
+                        "{} {avg:.3} ±{:.3}",
+                        tr(lang, "同期均值", "Aligned mean"),
+                        p.margin
+                    ));
+                }
+                lines.push(match lang {
+                    UiLang::Zh => format!("同期样本 {} 局", p.prior_n),
+                    UiLang::En => format!("{} prior runs", p.prior_n),
+                });
+                if let Some(reason) = p.insufficient {
+                    lines.push(
+                        match reason {
+                            LocalPaceReason::CurrentUncovered => {
+                                tr(lang, "本局未完整覆盖", "Incomplete current window")
+                            }
+                            LocalPaceReason::InsufficientHistory => {
+                                tr(lang, "历史同期不足 3 局", "Fewer than 3 aligned runs")
+                            }
+                        }
+                        .into(),
+                    );
+                }
+            } else {
+                lines.push(
+                    if ui_state.score_review_pending {
+                        tr(lang, "正在比较历史对局…", "Comparing prior runs…")
+                    } else {
+                        tr(lang, "缺少可核验的同期数据", "No verified aligned data")
+                    }
+                    .into(),
+                );
+            }
+        } else if let Some(h) = record.filter(|h| h.start <= sec && sec < h.end) {
+            lines.push(format!(
+                "{} · {}–{}s ({}s)",
+                tr(lang, "历史同期最佳", "All-time best"),
+                h.start,
+                h.end,
+                h.end - h.start
+            ));
+            lines.push(format!(
+                "{} {:.2} · {} {:.2}",
+                tr(lang, "区间得分", "Points"),
+                h.score,
+                tr(lang, "原纪录", "Prior best"),
+                h.reference
+            ));
+            lines.push(format!(
+                "{} {:+.2}",
+                tr(lang, "提升", "Gain"),
+                h.score - h.reference
+            ));
         }
     }
 
-
-    paint_hover_card(&painter, cx, &lines, rect, plot, in_best);
+    let mut hud = painter.clone();
+    hud.set_opacity(alpha);
+    paint_hover_card(&hud, cx, &lines, rect, plot, in_best);
 }
 
 fn point_at_second<'a, 'b>(series: &'a [DerivedPerfPoint<'b>], sec: u32) -> Option<&'a DerivedPerfPoint<'b>> {
@@ -1772,7 +2161,17 @@ fn paint_hover_card(
     plot: Rect,
     in_best: bool,
 ) {
-    let width = 180.0_f32;
+    let font = FontId::proportional(10.5);
+    let text_width = lines
+        .iter()
+        .map(|line| {
+            painter
+                .layout_no_wrap(line.clone(), font.clone(), palette::TEXT_PRIMARY)
+                .size()
+                .x
+        })
+        .fold(152., f32::max);
+    let width = (text_width + 18.).min(bounds.width() - 8.);
     let line_h = 15.0_f32;
     let height = 10.0 + line_h * lines.len() as f32;
     let mut left = anchor_x + 12.0;
@@ -1784,10 +2183,10 @@ fn paint_hover_card(
         .min(bounds.bottom() - height - 4.0)
         .max(bounds.top() + 2.0);
     let card = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height));
-    painter.rect_filled(card, Rounding::same(6.0), Color32::from_rgba_unmultiplied(28, 28, 30, 242));
+    painter.rect_filled(card, Rounding::same(4.0), palette::tint(palette::BG_PANEL, 246));
     painter.rect_stroke(
         card,
-        Rounding::same(6.0),
+        Rounding::same(4.0),
         Stroke::new(
             1.0,
             if in_best {
@@ -1814,7 +2213,7 @@ fn paint_hover_card(
             Pos2::new(card.left() + 9.0, card.top() + 6.0 + line_h * i as f32),
             Align2::LEFT_TOP,
             line,
-            FontId::proportional(10.5),
+            FontId::proportional((10.5 * (width - 18.) / text_width).min(10.5)),
             color,
         );
     }
@@ -2430,8 +2829,8 @@ mod tests {
             });
         });
         let text_tel = collect_text(&out_tel);
-        assert!(text_tel.contains("得分（左轴）"));
-        assert!(text_tel.contains("命中率（右轴）"));
+        assert!(!text_tel.contains("得分（左轴）"));
+        assert!(text_tel.contains("近 3 秒命中率（右轴）"));
         assert!(text_tel.contains("个人最佳 3 秒"));
         assert!(text_tel.contains("慢放 0:10–0:13"));
 
@@ -2501,10 +2900,150 @@ mod tests {
         );
     }
 
+    #[test]
+    fn score_mode_round_trips_and_old_settings_keep_the_score_visible() {
+        let mut old = serde_json::to_value(AppSettings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("score_curve_mode");
+        old["score_curve_hide_score"] = true.into();
+        let mut settings: AppSettings = serde_json::from_value(old).unwrap();
+        let mut state = PerfCurveUiState::from_settings(&settings);
+        assert!(state.show_score);
+        assert_eq!(state.mode, ScoreCurveMode::Record);
+        state.mode = ScoreCurveMode::Performance;
+        state.show_acc = false;
+        state.apply_to_settings(&mut settings);
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["score_curve_mode"], "performance");
+        assert_eq!(saved["score_curve_hide_score"], false);
+        let restored = serde_json::from_value(saved).unwrap();
+        assert_eq!(PerfCurveUiState::from_settings(&restored), state);
+    }
+
+    #[test]
+    fn record_ramps_stay_inside_even_a_single_bucket() {
+        for width in [0.1, 1., 2., 6., 20., 180., 480.] {
+            let b = RecordBand::new(0., width);
+            assert!(width - 2. * b.edge >= 0.58 * width - 1e-5);
+            assert!(b.edge <= 36.);
+            assert_eq!(b.color(0.), palette::accent());
+            assert_eq!(b.color(b.edge * 0.5), BLUE_VIOLET);
+            assert_eq!(b.color(width * 0.5), BRIGHT_PURPLE);
+            assert_eq!(b.color(width - b.edge * 0.5), BLUE_VIOLET);
+            assert_eq!(b.color(width), palette::accent());
+        }
+    }
+
+    #[test]
+    fn mode_specific_hover_and_strokes_share_bucket_boundaries() {
+        use crate::gui::score_sectors::local_pace::LocalPaceReason::*;
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        motion::sync_context_config(&ctx, false);
+        let decoded = decoded_with((0..60).map(|i| bucket(i, 1, 1, 0, 1.)).collect(), 60., 1.);
+        let (series, has, min, max) = build_cumulative_series(&decoded);
+        let mut review = sample_score_review();
+        let h = review.record_stint.as_mut().unwrap();
+        h.start = 59;
+        for (sec, reason) in [(2, InsufficientHistory), (3, CurrentUncovered)] {
+            let p = &mut review.local_pace[sec];
+            p.insufficient = Some(reason);
+            p.pace = None;
+            if sec == 2 {
+                p.mean = None;
+                p.prior_n = 2;
+            } else {
+                p.current = None;
+            }
+        }
+        let frame = |mode, sec, review: &Review| {
+            let state = PerfCurveUiState {
+                mode,
+                chip_hover_sec: Some(sec),
+                ..Default::default()
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(370., 320.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_perf_curve_canvas(
+                            ui,
+                            UiLang::En,
+                            &series,
+                            has,
+                            min,
+                            max,
+                            60,
+                            &state,
+                            None,
+                            Some(review),
+                            None,
+                            egui::Id::new("test"),
+                            None,
+                        );
+                    });
+                },
+            );
+            let mut labels = String::new();
+            let mut glow = false;
+            let mut gray = false;
+            for shape in out.shapes {
+                match shape.shape {
+                    egui::Shape::Text(t) => labels.push_str(t.galley.text()),
+                    egui::Shape::LineSegment { points, stroke } if stroke.width == 5.5 => {
+                        glow = true;
+                        assert!(points
+                            .iter()
+                            .all(|p| shape.clip_rect.expand(0.01).contains(*p)));
+                        assert!(shape.clip_rect.width() < 3.);
+                    }
+                    egui::Shape::LineSegment { stroke, .. } if stroke.width == 2.2 => {
+                        gray |= matches!(stroke.color, egui::epaint::ColorMode::Solid(c) if c == palette::TEXT_MUTED);
+                    }
+                    _ => {}
+                }
+            }
+            (labels, glow, gray)
+        };
+        use ScoreCurveMode::*;
+        let (labels, glow, gray) = frame(Record, 59, &review);
+        assert!(glow && !gray && labels.contains("Prior best") && labels.contains("59–60s"));
+        assert!(!frame(Record, 58, &review).0.contains("Prior best"));
+        let (labels, glow, gray) = frame(Performance, 20, &review);
+        assert!(!glow && gray && labels.contains("18–23s") && labels.contains("Aligned mean"));
+        assert!(frame(Performance, 2, &review)
+            .0
+            .contains("Fewer than 3 aligned runs"));
+        assert!(frame(Performance, 3, &review)
+            .0
+            .contains("Incomplete current window"));
+        review.record_stint = None;
+        let (labels, glow, gray) = frame(Record, 59, &review);
+        assert!(!glow && !gray && !labels.contains("Prior best"));
+    }
+
     fn sample_score_review() -> Review {
         use crate::gui::score_sectors::{Highlight, HighlightKind, Pace, Record, Review, Sector, Stint};
+        use crate::gui::score_sectors::local_pace::LocalPacePoint;
+        let record = Highlight {
+            kind: HighlightKind::AllTime, start: 40, end: 60, score: 20., reference: 10., at: 5000,
+            source: Some(Record { at: 1000, attempts: 2, previous: 10. }), n: 3,
+        };
         Review {
+            record_stint: Some(record.clone()),
+            local_pace: (0usize..60).map(|sec| LocalPacePoint {
+                sec, win_start: sec.saturating_sub(2), win_end: (sec + 3).min(60),
+                current: Some(5.), mean: Some([4., 6., 5.][sec / 5 % 3]), margin: 0.5,
+                prior_n: 3, pace: Some([Pace::Above, Pace::Below, Pace::Near][sec / 5 % 3]),
+                insufficient: None,
+            }).collect(),
+            overall_pb: None,
+            winning_sector: None,
+            all_purple: false,
             sectors: std::array::from_fn(|i| Sector {
+                is_pb: false,
                 start: 20 * i,
                 end: 20 * (i + 1),
                 current: 20.,
@@ -2523,10 +3062,7 @@ mod tests {
             calibration: crate::gui::score_sectors::Calibration::Insufficient,
             recent_n: 3,
             progress: Default::default(),
-            highlights: vec![Highlight {
-                kind: HighlightKind::AllTime, start: 40, end: 60, score: 20., reference: 10., at: 5000,
-                source: Some(Record { at: 1000, attempts: 2, previous: 10. }), n: 3,
-            }],
+            highlights: vec![record],
             longest: Some(Stint {
                 start: 40,
                 end: 60,
@@ -2537,10 +3073,174 @@ mod tests {
         }
     }
 
+    fn synthetic_pb() -> Review {
+        use crate::gui::score_sectors::{OverallPbSummary, WinningSector};
+        let mut r = sample_score_review();
+        r.prior = 10;
+        r.all_purple = true;
+        for s in &mut r.sectors {
+            s.is_pb = true;
+            s.best = s.current;
+            s.mean = Some(15.);
+            s.pace = Some(Pace::Above);
+        }
+        r.overall_pb = Some(OverallPbSummary {
+            score: 60.,
+            previous: 54.,
+            margin: 6.,
+            record: r.highlights[0].source,
+            prior_n: 10,
+        });
+        r.winning_sector = Some(WinningSector {
+            start: 12,
+            end: 17,
+            current_pts: 5.,
+            prior_pb_pts: 1.,
+            advantage: 4.,
+            total_pb_margin: 6.,
+            share: 4. / 6.,
+        });
+        r
+    }
+
+    #[test]
+    fn live_only_once_with_delayed_review_and_cancellation() {
+        use crate::gui::celebration::{CelebrationController, CelebrationMode};
+        let r = synthetic_pb();
+        let id = RunId::Telemetry("new.json".into());
+        let other = RunId::Official("other".into());
+        let mut c = CelebrationController::default();
+        assert!(c.frame(Some(&id), Some(&r), true, 1.).is_none());
+        c.live_export(other.clone());
+        assert!(c.frame(Some(&other), Some(&r), true, 2.).is_none());
+        c.live_export(id.clone());
+        assert!(c.frame(Some(&id), None, true, 3.).is_none());
+        let start = c.frame(Some(&id), Some(&r), true, 5.).unwrap();
+        assert_eq!(
+            (start.mode, start.elapsed),
+            (CelebrationMode::AllPurple, 0.)
+        );
+        c.live_export(id.clone());
+        assert_eq!(c.frame(Some(&id), Some(&r), true, 6.).unwrap().elapsed, 1.);
+        assert!(c.frame(Some(&id), Some(&r), true, 8.3).is_none());
+        c.live_export(id.clone());
+        assert!(c.frame(Some(&id), Some(&r), true, 9.).is_none());
+        for pending in [false, true] {
+            for (selected, enabled) in [(Some(&other), true), (None, true), (Some(&id), false)] {
+                let mut c = CelebrationController::default();
+                c.live_export(id.clone());
+                if !pending {
+                    assert!(c.frame(Some(&id), Some(&r), true, 0.).is_some());
+                }
+                assert!(c.frame(selected, Some(&r), enabled, 0.1).is_none());
+                assert!(c.frame(Some(&id), Some(&r), true, 0.2).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn celebration_layout_sweep_and_static_evidence_at_narrow_zoom() {
+        use crate::gui::celebration::{CelebrationMode, CelebrationPlayback};
+        let review = synthetic_pb();
+        let perf = Ok(decoded_with(
+            (0..60).map(|s| bucket(s, 2, 1, 1, 1.)).collect(),
+            60.,
+            1.,
+        ));
+        let row = mk_row(
+            RunId::Telemetry("new.json".into()),
+            "QA",
+            5000,
+            60.,
+            DisplaySourceBadge::OfficialPerf,
+        );
+        let p = CelebrationPlayback::start_at(row.id.clone(), CelebrationMode::AllPurple, 0.);
+        for lang in [UiLang::Zh, UiLang::En] {
+            for (width, zoom) in [(370., 1.), (570., 1.), (900., 1.35), (500., 1.35)] {
+                let ctx = egui::Context::default();
+                configure_visuals_and_fonts(&ctx);
+                ctx.set_zoom_factor(zoom);
+                let mut state = PerfCurveUiState::default();
+                for time in [0., 0.75, 1.5, 3.5] {
+                    let frame = p.sample(time);
+                    motion::sync_context_config(&ctx, frame.active);
+                    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width / zoom, 2000.));
+                    let out = ctx.run(
+                        egui::RawInput {
+                            time: Some(time),
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                render_in_run_perf_curve_with_frame(
+                                    ui,
+                                    lang,
+                                    &row,
+                                    Some(&perf),
+                                    &mut state,
+                                    None,
+                                    Some(&review),
+                                    false,
+                                    false,
+                                    frame.active.then_some(&frame),
+                                );
+                            });
+                        },
+                    );
+                    let mut labels = String::new();
+                    let mut overlay = 0;
+                    let mut local_glow = 0;
+                    for shape in out.shapes {
+                        match shape.shape {
+                            egui::Shape::Text(t) => {
+                                let rect = t.galley.rect.translate(t.pos.to_vec2());
+                                let clip = shape.clip_rect.expand(2.);
+                                assert!(
+                                    rect.left() >= clip.left() && rect.right() <= clip.right(),
+                                    "{lang:?} {width}/{zoom} clipped {:?} {rect:?} {clip:?}",
+                                    t.galley.text()
+                                );
+                                labels.push_str(t.galley.text());
+                            }
+                            egui::Shape::LineSegment { stroke, .. }
+                                if (stroke.width - 5.5).abs() < 0.01 => local_glow += 1,
+                            egui::Shape::LineSegment { stroke, .. }
+                                if (stroke.width - 2.8).abs() < 0.01
+                                    && matches!(stroke.color, egui::epaint::ColorMode::Solid(c)
+                                        if c == palette::RECORD_PURPLE) =>
+                            {
+                                overlay += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if time >= 1.5 {
+                        assert!(labels.contains("ALL PURPLE"));
+                        assert!(labels.contains(tr(lang, "制胜赛段", "Winning sector")));
+                        assert!(labels.contains("66.7%"));
+                    }
+                    if time == 0.75 {
+                        assert!((28..=31).contains(&overlay), "{overlay}");
+                    }
+                    if time == 1.5 {
+                        assert_eq!(overlay, 59);
+                        assert_eq!(local_glow, 0);
+                    }
+                    if !frame.active {
+                        assert_eq!(overlay, 0);
+                        assert!(local_glow > 0);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn incomplete_sector_never_paints_placeholder_points_or_source_date() {
         let mut r=sample_score_review();
         r.highlights.clear();
+        r.record_stint = None;
         r.sectors[0].observed=false;
         r.sectors[0].prior_n=2;
         r.sectors[0].current=9666.25;
@@ -2557,7 +3257,7 @@ mod tests {
             ctx.memory_mut(|m| m.set_everything_is_visible(true));
             for _ in 0..2 {
                 let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(370.,1500.))),..Default::default()},|ctx|{
-                    egui::CentralPanel::default().show(ctx,|ui|{ score_feedback::render(ui,lang,&row,Some(&r)); });
+                    egui::CentralPanel::default().show(ctx,|ui|{ score_feedback::render(ui,lang,&row,Some(&r),None); });
                 });
                 let mut text=String::new();
                 for shape in out.shapes { if let egui::Shape::Text(t)=shape.shape {text.push_str(t.galley.text());text.push('\n');} }
@@ -2592,7 +3292,7 @@ mod tests {
                 let mut focus=None;
                 let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(370.,1700.))),events,..Default::default()},|ctx|{
                     egui::CentralPanel::default().show(ctx,|ui|{
-                        focus=score_feedback::render(ui,lang,row,Some(&r));
+                        focus=score_feedback::render(ui,lang,row,Some(&r),None);
                     });
                 });
                 let labels=out.shapes.iter().filter_map(|s|match &s.shape{
@@ -2629,7 +3329,7 @@ mod tests {
         fn read_shape(shape: &Shape, colored: &mut [usize; 3], text: &mut Vec<(String, Rect)>) {
             let mut accept_line = |a: Pos2, b: Pos2, color: Color32| {
                 if (a.x - b.x).abs() > 0.5 && (a.y - b.y).abs() > 0.25 {
-                    for (i, expected) in [palette::GOLD, palette::GREEN, palette::VIOLET]
+                    for (i, expected) in [palette::PACE_YELLOW, palette::PACE_GREEN, palette::RECORD_PURPLE]
                         .iter()
                         .enumerate()
                     {
@@ -2674,12 +3374,14 @@ mod tests {
         assert_eq!(review.theoretical(), 70.);
         for lang in [UiLang::Zh, UiLang::En] {
             for width in [370., 800.] {
-                let size = Vec2::new(width, 890.);
+                let size = Vec2::new(width, 1500.);
                 let viewport = Rect::from_min_size(Pos2::ZERO, size);
                 let ctx = egui::Context::default();
                 configure_visuals_and_fonts(&ctx);
+                motion::sync_context_config(&ctx, false);
                 for show_score in [true, false] {
                     let mut state = PerfCurveUiState {
+                        mode: ScoreCurveMode::Performance,
                         show_score,
                         ..Default::default()
                     };

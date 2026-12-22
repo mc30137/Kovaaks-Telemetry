@@ -298,6 +298,25 @@ impl KovaaksCoachApp {
                 ui.separator();
                 ui.add_space(8.0);
                 self.render_settings_font_scale_controls(ui);
+                ui.add_space(8.);
+                ui.separator();
+                if ui.checkbox(
+                    &mut self.settings.enable_animations,
+                    tr(lang, "界面动效与破纪录庆祝", "Interface motion and record celebrations"),
+                ).changed() {
+                    crate::gui::motion::sync_context_config(ui.ctx(), self.settings.enable_animations);
+                    if !self.settings.enable_animations {
+                        self.celebration.cancel();
+                    }
+                    if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
+                        self.settings_feedback = Some((true, err));
+                    }
+                }
+                ui.weak(tr(
+                    lang,
+                    "关闭后将停用微动效与 PB / 三段全紫庆祝动画，保留全部静态纪录信息。",
+                    "Turn off transitions and PB / ALL PURPLE animations. All record details remain visible.",
+                ));
             },
         );
 

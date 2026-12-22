@@ -402,6 +402,25 @@ pub(crate) fn render_kpi_card_with_compare_row(
     help: Option<&str>,
     reserve_compare_row: bool,
 ) -> egui::Response {
+    render_kpi_card_emphasized(
+        ui, title, (big_value, sub_text), accent, compare_delta, help, reserve_compare_row, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_kpi_card_emphasized(
+    ui: &mut egui::Ui,
+    title: &str,
+    (big_value, sub_text): (&str, &str),
+    accent: Color32,
+    compare_delta: Option<(&str, Color32)>,
+    help: Option<&str>,
+    reserve_compare_row: bool,
+    celebration: Option<(&super::celebration::CelebrationFrame, f64)>,
+) -> egui::Response {
+    let hero_color = celebration.map_or(palette::TEXT_PRIMARY, |(f, _)| {
+        lerp_color(palette::TEXT_PRIMARY, palette::RECORD_PURPLE, f.score_purple)
+    });
     let has_compare = reserve_compare_row || compare_delta.is_some();
     let outer_h = if has_compare {
         KPI_CARD_HEIGHT_COMPARE
@@ -436,7 +455,15 @@ pub(crate) fn render_kpi_card_with_compare_row(
                         ui.painter().circle_filled(dot_rect.center(), 3.0, accent);
 
                         let help_reserve = if help.is_some() { 24.0 } else { 0.0 };
-                        let max_title_w = (inner_w - 12.0 - help_reserve).max(24.0);
+                        let badge = celebration.map(|(frame, delta)| {
+                            let font = crate::gui::theme::semibold_font(ui.ctx(), type_scale::MICRO);
+                            let alpha = frame.pb_badge_alpha * frame.score_purple;
+                            let text = format!("PB +{delta:.2}");
+                            let color = palette::tint(palette::RECORD_PURPLE, (alpha * 255.) as u8);
+                            (ui.painter().layout_no_wrap(text, font, color), alpha)
+                        });
+                        let badge_w = badge.as_ref().map_or(0., |(g, _)| g.size().x + 14.);
+                        let max_title_w = (inner_w - 12.0 - help_reserve - badge_w).max(12.0);
                         let title_font = FontId::proportional(type_scale::CAPTION);
                         let title_full_w = ui
                             .fonts(|f| {
@@ -470,6 +497,12 @@ pub(crate) fn render_kpi_card_with_compare_row(
                         if let Some(text) = help {
                             crate::gui::glossary::help_marker(ui, text);
                         }
+                        if let Some((g, alpha)) = badge {
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 8., 16.), Sense::hover());
+                            ui.painter().rect_filled(rect, Rounding::same(4.),
+                                palette::tint(palette::RECORD_PURPLE, (alpha * 38.) as u8));
+                            ui.painter().galley(rect.center() - g.size() * 0.5, g, palette::RECORD_PURPLE);
+                        }
                     },
                 );
 
@@ -495,7 +528,7 @@ pub(crate) fn render_kpi_card_with_compare_row(
                                     RichText::new(big_value)
                                         .size(hero_size)
                                         .bold()
-                                        .color(palette::TEXT_PRIMARY),
+                                        .color(hero_color),
                                 )
                                 .truncate(),
                             )
@@ -649,9 +682,9 @@ fn render_segmented_control<T: Copy + PartialEq>(
                 ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
                 for (idx, &(opt, label)) in options.iter().enumerate() {
                     let active = *value == opt;
-                    let t = ui
-                        .ctx()
-                        .animate_bool_with_time(anim_id.with(idx), active, 0.14);
+                    let t = super::motion::animate_bool(
+                        ui.ctx(), anim_id.with(idx), active, super::motion::MotionTokens::TAB_SWITCH_SEC,
+                    );
                     let fill = lerp_color(Color32::TRANSPARENT, palette::BG_RAISED, t);
                     let text_col = lerp_color(palette::TEXT_SECONDARY, palette::TEXT_PRIMARY, t);
                     let btn = egui::Button::new(
@@ -2206,6 +2239,54 @@ mod tests {
         t.reversal_reaction_latency_ms_avg = 152.0;
         assert_eq!(tracking_gain_text(&t), "0.000x");
         assert_eq!(tracking_reversal_text(&t), "152.0 ms");
+    }
+
+    #[test]
+    fn test_kpi_pb_preserves_compare_row_and_card_bounds() {
+        use crate::gui::celebration::{CelebrationMode, CelebrationPlayback};
+        use crate::gui::official_history::RunId;
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+        let playback = CelebrationPlayback::start_at(
+            RunId::Telemetry("live.json".into()), CelebrationMode::PersonalBest, 0.,
+        );
+        let frame = playback.sample(1.);
+        for title in ["官方分数 (Score)", "Official Score"] {
+            let mut bounds = [Rect::NOTHING; 2];
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(330.);
+                    ui.columns(2, |cols| {
+                        for (i, col) in cols.iter_mut().enumerate() {
+                            bounds[i] = render_kpi_card_emphasized(
+                                col, title, ("11372.5", "Kills 299"), palette::GOLD,
+                                Some(("vs +52.5", palette::PACE_GREEN)), None, true,
+                                (i == 0).then_some((&frame, 1234.5)),
+                            ).rect;
+                        }
+                    });
+                });
+            });
+            assert_eq!(bounds[0].size(), bounds[1].size());
+            assert!(bounds[0].right() < bounds[1].left());
+            let (mut badges, mut comparisons, mut scores) = (0, 0, 0);
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    let rect = t.galley.rect.translate(t.pos.to_vec2());
+                    assert!(bounds.iter().any(|b| b.expand(1.).contains_rect(rect)));
+                    match t.galley.text() {
+                        "PB +1234.50" => {
+                            assert!(bounds[0].contains_rect(rect));
+                            badges += 1;
+                        }
+                        "vs +52.5" => comparisons += 1,
+                        "11372.5" => scores += 1,
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!((badges, comparisons, scores), (1, 2, 2));
+        }
     }
 
     #[test]

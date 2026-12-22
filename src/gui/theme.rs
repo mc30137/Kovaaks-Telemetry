@@ -89,6 +89,11 @@ pub(crate) mod palette {
     pub const GOLD: Color32 = Color32::from_rgb(255, 214, 10);
     /// 第三序列色
     pub const ORANGE: Color32 = Color32::from_rgb(255, 159, 10);
+    /// 计时板与得分曲线共用的纪录、节奏与命中率色。
+    pub const RECORD_PURPLE: Color32 = Color32::from_rgb(184, 92, 255);
+    pub const PACE_YELLOW: Color32 = Color32::from_rgb(245, 196, 40);
+    pub const PACE_GREEN: Color32 = Color32::from_rgb(48, 209, 88);
+    pub const ACC_CYAN: Color32 = Color32::from_rgb(56, 198, 232);
     /// 第四序列色
     pub const VIOLET: Color32 = Color32::from_rgb(191, 90, 242);
     /// 第五序列色
@@ -224,6 +229,8 @@ pub(crate) mod palette {
 /// 全库散落的 `9.5 / 10.5 / 11.5 / 11.8 / 13.5` 等随意字号统一收口到这里，
 /// 拉开「浅灰小标签」与「紧凑粗体 KPI 大数字」的视觉对比。
 pub(crate) mod type_scale {
+    pub const MICRO: f32 = 9.5;
+    pub const HERO_SCORE: f32 = 28.0;
     /// KPI 大数字 / 空态主标题
     pub const HERO: f32 = 24.0;
     /// 页面标题

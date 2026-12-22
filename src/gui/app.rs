@@ -86,7 +86,7 @@ use crate::gui::updater::{
     UpdateStatus, RELEASES_PAGE_URL,
 };
 use crate::gui::widgets::{
-    render_empty_state, render_error_banner, render_kpi_card_with_compare_row, render_mini_pill,
+    render_empty_state, render_error_banner, render_mini_pill,
     render_section_card, render_segmented_pill_bar, render_segmented_tab_bar, show_inset,
     truncate_str, EmptyStateAction, EmptyStateContext, INSET_ROUNDING,
 };
@@ -364,6 +364,7 @@ pub struct KovaaksCoachApp {
     selected_category_filter: Option<ScenarioCategory>,
     selected_session_path: Option<PathBuf>,
     last_seen_exported_path: Option<PathBuf>,
+    refresh_after_challenge: bool,
 
     current_report: Option<AiCoachSessionReport>,
     load_error: Option<String>,
@@ -398,6 +399,7 @@ pub struct KovaaksCoachApp {
     sector_bests: std::collections::HashMap<RunId, super::sector_best::RunHighlights>,
     score_sectors: std::collections::HashMap<RunId, super::score_sectors::Selection>,
     score_review: super::score_sectors::Cache,
+    celebration: super::celebration::CelebrationController,
     nav_collapsed: bool,
 }
 
@@ -745,6 +747,9 @@ impl KovaaksCoachApp {
         let nav_collapsed = settings.nav_collapsed;
         let initial_perf_curve =
             crate::gui::official_detail::PerfCurveUiState::from_settings(&settings);
+        // An export already present at construction belongs to history.
+        let last_seen_exported_path = shared_state.lock().ok()
+            .and_then(|state| state.latest_exported_session.clone());
         let mut app = Self {
             shared_state,
             data_root,
@@ -808,7 +813,8 @@ impl KovaaksCoachApp {
             selected_scenario_filter: None,
             selected_category_filter: None,
             selected_session_path: None,
-            last_seen_exported_path: None,
+            last_seen_exported_path,
+            refresh_after_challenge: false,
             current_report: None,
             load_error: None,
             current_replay: None,
@@ -838,6 +844,7 @@ impl KovaaksCoachApp {
             sector_bests: Default::default(),
             score_sectors: Default::default(),
             score_review: Default::default(),
+            celebration: Default::default(),
             nav_collapsed,
         };
 
@@ -1650,6 +1657,9 @@ impl KovaaksCoachApp {
 
     /// 原子切换当前选中的历史对局（本地遥测 vs 官方历史），切到官方局时彻底清零遥测/回放残留状态。
     fn select_history_run(&mut self, id: RunId) {
+        if self.history_shell.selected_run_id.as_ref() != Some(&id) {
+            self.celebration.cancel();
+        }
         self.history_shell.official_degraded_tab = None;
         self.history_shell.perf_curve.chip_hover_sec = None;
         self.pending_replay_window = None;
@@ -2000,8 +2010,14 @@ impl KovaaksCoachApp {
         if let Some(path) = latest_exported {
             if self.last_seen_exported_path.as_ref() != Some(&path) && path.exists() {
                 self.last_seen_exported_path = Some(path.clone());
+                let fresh = !self.sessions.iter().any(|s| s.path == path);
+                self.refresh_after_challenge = false;
                 self.refresh_sessions();
-                self.select_history_run(RunId::Telemetry(path));
+                let id = RunId::Telemetry(path);
+                self.select_history_run(id.clone());
+                if fresh && self.active_page == PrimaryNavPage::History && self.settings.enable_animations {
+                    self.celebration.live_export(id);
+                }
             }
         }
     }
@@ -2117,6 +2133,25 @@ impl KovaaksCoachApp {
             .filter(|_| !is_agg_mode)
             .and_then(|r| Some((&r.id, self.score_sectors.get(&r.id)?)));
         let review = self.score_review.selected(score_selection);
+        let replay_compact_header = self.active_tab == ActiveTabId::Replay
+            && self.replay_compact_header_override
+                .unwrap_or_else(|| ctx.screen_rect().height() < 920.0);
+        // The live selection may await its paired .perf scan before a review exists.
+        let celebration = if replay_compact_header || is_agg_mode || self.current_report.is_none() {
+            self.celebration.cancel();
+            None
+        } else {
+            self.celebration.frame(
+                selected_row.as_ref().map(|r| &r.id),
+                review.as_deref(),
+                super::motion::animations_enabled(ctx),
+                ctx.input(|i| i.time),
+            )
+        };
+        if let Some(frame) = celebration {
+            let remaining = Duration::from_secs_f32(frame.duration - frame.elapsed);
+            ctx.request_repaint_after(Duration::from_millis(16).min(remaining));
+        }
         self.history_shell.perf_curve.score_review_pending = self.score_review.pending();
         if self.history_shell.perf_curve.score_review_pending {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -2379,11 +2414,6 @@ impl KovaaksCoachApp {
                             return;
                         }
 
-                        let replay_compact_header = self.active_tab == ActiveTabId::Replay
-                            && self
-                                .replay_compact_header_override
-                                .unwrap_or_else(|| ctx.screen_rect().height() < 920.0);
-
                         // 同项目对局对比栏（支持选择同项目任意一局，或一键选择该项目历史最高记录 PB）
                         let mut pending_compare_load: Option<PathBuf> = None;
                         let mut pending_compare_clear = false;
@@ -2580,6 +2610,7 @@ impl KovaaksCoachApp {
                                 active_agg,
                                 (self.compare_report.as_ref(), self.compare_replay.as_ref()),
                                 self.ui_mode.is_simple(),
+                                celebration.as_ref().zip(review.as_ref().and_then(|r| r.overall_pb.map(|p| p.margin))),
                             );
                             if let Some(cmp_rep) = self.compare_report.as_ref() {
                                 let base_metrics =
@@ -2694,7 +2725,7 @@ impl KovaaksCoachApp {
                                                 .is_some()
                                             })
                                     });
-                                let curve_action = render_in_run_perf_curve(
+                                let curve_action = super::official_detail::render_in_run_perf_curve_with_frame(
                                     ui,
                                     lang,
                                     perf_row,
@@ -2704,6 +2735,7 @@ impl KovaaksCoachApp {
                                     review.as_deref(),
                                     can_replay_win,
                                     false,
+                                    celebration.as_ref(),
                                 );
                                 if let Some(win) = curve_action.replay_window {
                                     self.pending_replay_window = Some(win);
@@ -2842,6 +2874,7 @@ impl KovaaksCoachApp {
 
 impl eframe::App for KovaaksCoachApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        super::motion::sync_context_config(ctx, self.settings.enable_animations);
         if super::exit::handle(
             ctx,
             &self.monitor.shutdown,
@@ -2898,6 +2931,12 @@ impl eframe::App for KovaaksCoachApp {
             hits,
         } = status
         {
+            self.celebration.cancel();
+            // Consume the previous run's delayed export without disk work or live playback.
+            if latest_exported.is_some() && latest_exported != self.last_seen_exported_path {
+                self.last_seen_exported_path = latest_exported;
+                self.refresh_after_challenge = true;
+            }
             // 进入对局休眠模式时清理 AI 教练页的二级说明/确认子弹窗状态，
             // 避免对局结束后子弹窗带着旧状态重新出现。
             self.coach_export_page.reset_transient_ui();
@@ -3026,6 +3065,9 @@ impl eframe::App for KovaaksCoachApp {
             self.rebuild_history_rows();
         }
         self.check_auto_exported_session(latest_exported);
+        if std::mem::take(&mut self.refresh_after_challenge) {
+            self.refresh_sessions();
+        }
         if self.active_page == PrimaryNavPage::History {
             self.ensure_aggregated_view();
         }
@@ -3041,6 +3083,9 @@ impl eframe::App for KovaaksCoachApp {
             self.mark_ai_coach_badge_seen();
         }
         self.render_primary_nav_rail(ctx, &status, mem_hz, raw_hz, pending_count);
+        if self.active_page != PrimaryNavPage::History {
+            self.celebration.cancel();
+        }
 
         // 2. 分派当前一级页面
         let mut requested_tab: Option<ActiveTabId> = None;
@@ -3219,6 +3264,10 @@ impl eframe::App for KovaaksCoachApp {
                 self.selected_shot_id = Some(shot_id);
                 self.tab_timeline.focus_shot(shot_id, axis_hint, rep);
             }
+        }
+
+        if self.active_page != PrimaryNavPage::History {
+            self.celebration.cancel();
         }
 
         // 3. 初次上手引导向导弹窗

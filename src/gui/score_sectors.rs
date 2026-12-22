@@ -12,6 +12,7 @@ use super::{official_history::RunId, sector_best::MIN_PRIOR};
 use crate::collector::perf_watcher::{HistoryCsvProof, PerfDecodedRun};
 
 mod competitive;
+pub(crate) mod local_pace;
 pub(super) use competitive::Calibration;
 #[cfg(test)]
 mod oracle_tests;
@@ -27,6 +28,8 @@ fn greater(a: f64, b: f64) -> bool {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ScoreTrace {
+    // Reconciled increments can still differ from settlement by f32 rounding.
+    official_score: f64,
     prefix: Arc<[f64]>,
     covered: Arc<[bool]>,
     recorded_score: bool,
@@ -102,6 +105,7 @@ impl ScoreTrace {
             return None;
         }
         Some(Self {
+            official_score: f64::from(final_score),
             gap_prefix: Default::default(),
             prefix: prefix.into(),
             covered: covered.as_slice().into(),
@@ -157,6 +161,7 @@ pub(crate) enum Pace {
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sector {
+    pub is_pb: bool,
     pub observed: bool,
     pub prior_n: usize,
     pub start: usize,
@@ -204,8 +209,33 @@ pub(crate) struct Highlight {
     pub source: Option<Record>,
     pub n: usize,
 }
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OverallPbSummary {
+    pub score: f64,
+    pub previous: f64,
+    pub margin: f64,
+    pub record: Option<Record>,
+    pub prior_n: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WinningSector {
+    pub start: usize,
+    pub end: usize,
+    pub current_pts: f64,
+    pub prior_pb_pts: f64,
+    pub advantage: f64,
+    pub total_pb_margin: f64,
+    pub share: f64,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Review {
+    pub record_stint: Option<Highlight>,
+    pub local_pace: Vec<local_pace::LocalPacePoint>,
+    pub overall_pb: Option<OverallPbSummary>,
+    pub all_purple: bool,
+    pub winning_sector: Option<WinningSector>,
     pub sectors: [Sector; 3],
     pub actual: f64,
     pub theory_before: Option<f64>,
@@ -239,9 +269,6 @@ impl Review {
     }
     pub fn theoretical(&self) -> f64 {
         self.sectors.iter().map(|s| s.best).sum()
-    }
-    pub fn for_second(&self, sec: usize) -> Option<&Sector> {
-        self.sectors.iter().find(|s| s.start <= sec && sec < s.end)
     }
 }
 
@@ -290,21 +317,19 @@ fn thirds(runs: &[(u64, ScoreTrace)]) -> [Sector; 3] {
                 Pace::Near
             }
         });
-        let record = competitive::record(
+        let previous = competitive::record(
             runs[..prior]
                 .iter()
                 .filter(|(_, r)| r.covers(a, b))
                 .map(|(at, r)| (*at, r.delta(a, b))),
             true,
-        )
-        .and_then(|(v, record)| {
-            if observed && prior_n >= MIN_PRIOR && greater(current, v) {
-                record
-            } else {
-                None
-            }
-        });
+        );
+        let is_pb = observed && previous.is_some_and(|(v, _)| greater(current, v));
+        let record = previous
+            .filter(|_| is_pb && prior_n >= MIN_PRIOR)
+            .and_then(|(_, r)| r);
         Sector {
+            is_pb,
             observed,
             prior_n,
             record,
@@ -320,6 +345,7 @@ fn thirds(runs: &[(u64, ScoreTrace)]) -> [Sector; 3] {
     })
 }
 struct Events {
+    overall_pb: Option<OverallPbSummary>,
     sectors: [Sector; 3],
     candidates: Vec<Highlight>,
     theory_before: Option<f64>,
@@ -340,23 +366,31 @@ fn events(runs: &[(u64, ScoreTrace)], recent: usize, cancel: &AtomicBool) -> Opt
                 .reduce(f64::max)
         })
         .sum::<Option<f64>>();
-    let (mut out, calibration) = competitive::local_highlights(runs, recent, cancel)?;
+    let score = cur.official_score;
+    let overall_pb =
+        competitive::record(runs[..prior].iter().map(|(t, r)| (*t, r.official_score)), true)
+            .filter(|(old, _)| greater(score, *old))
+            .map(|(previous, record)| OverallPbSummary {
+                score,
+                previous,
+                margin: score - previous,
+                record,
+                prior_n: prior,
+            });
+    let (mut out, calibration) =
+        competitive::local_highlights(runs, recent, cancel, overall_pb.is_some())?;
     if prior >= MIN_PRIOR {
-        if let Some((old, source)) =
-            competitive::record(runs[..prior].iter().map(|(t, r)| (*t, r.delta(0, d))), true)
-        {
-            if greater(cur.delta(0, d), old) {
-                out.push(Highlight {
-                    kind: HighlightKind::Overall,
-                    start: 0,
-                    end: d,
-                    score: cur.delta(0, d),
-                    reference: old,
-                    at: *ts,
-                    source,
-                    n: prior,
-                });
-            }
+        if let Some(pb) = overall_pb {
+            out.push(Highlight {
+                kind: HighlightKind::Overall,
+                start: 0,
+                end: d,
+                score,
+                reference: pb.previous,
+                at: *ts,
+                source: pb.record,
+                n: prior,
+            });
         }
         for (i, s) in sectors.iter().enumerate() {
             if let Some(source) = s.record {
@@ -374,6 +408,7 @@ fn events(runs: &[(u64, ScoreTrace)], recent: usize, cancel: &AtomicBool) -> Opt
         }
     }
     Some(Events {
+        overall_pb,
         sectors,
         candidates: out,
         theory_before,
@@ -390,11 +425,17 @@ fn review(runs: &[(u64, ScoreTrace)], cancel: &AtomicBool) -> Option<Review> {
     let d = cur.seconds();
     let recent = progress::recent_start(runs);
     let Events {
+        overall_pb,
         sectors,
         mut candidates,
         theory_before,
         calibration,
     } = events(runs, recent, cancel)?;
+    // Keep the aligned winner before display ranking can merge overlapping events.
+    let record_stint = candidates
+        .iter()
+        .find(|h| h.kind == HighlightKind::AllTime && (h.start, h.end) != (0, d))
+        .cloned();
     let longest = competitive::champion(runs, cancel);
     // Only ask whether earlier runs were quiet when a low-frequency plateau prompt
     // could actually show. No recursion into old reviews or ever-growing event ledger.
@@ -452,10 +493,21 @@ fn review(runs: &[(u64, ScoreTrace)], cancel: &AtomicBool) -> Option<Review> {
     if stop() {
         return None;
     }
+    // 'record' keeps the first strict winner on ties. Use that exact run, even
+    // if a later tied trace would have better coverage.
+    let winning_sector = overall_pb.and_then(|pb| {
+        let origin = prior.checked_sub(pb.record?.attempts + 1)?;
+        competitive::winning_sector(cur, &runs[origin].1)
+    });
     Some(Review {
+        record_stint,
+        local_pace: local_pace::compute(runs, cancel)?,
+        overall_pb,
+        all_purple: sectors.iter().all(|s| s.is_pb),
+        winning_sector,
         sectors,
         prior,
-        actual: cur.delta(0, d),
+        actual: cur.official_score,
         theory_before,
         recent_n: prior - recent,
         longest,
@@ -522,6 +574,7 @@ pub(super) fn test_trace(v: &[f64]) -> ScoreTrace {
         p.push(p.last().unwrap() + x);
     }
     ScoreTrace {
+        official_score: *p.last().unwrap(),
         prefix: p.into(),
         covered: vec![true; v.len()].into(),
         recorded_score: true,
@@ -535,6 +588,45 @@ pub(super) fn test_trace(v: &[f64]) -> ScoreTrace {
 mod tests {
     use super::test_trace as t;
     use super::*;
+    #[test]
+    fn equal_settlements_ignore_bucket_rounding_and_keep_first_origin() {
+        use crate::collector::perf_watcher::PerfSecondBucket;
+        let trace = |points: [f32; 3], score: f32| {
+            let mut decoded = PerfDecodedRun {
+                score_budget: Some(3),
+                score_coverage: vec![true; 3],
+                recorded_score: true,
+                timeline: points.into_iter().enumerate().map(|(i, score_delta)| {
+                    PerfSecondBucket { sec: i as u32, score_delta, ..Default::default() }
+                }).collect(),
+                ..Default::default()
+            };
+            decoded.summary.official_score = score;
+            let csv = HistoryCsvProof {
+                has_score_clock: true, end_seconds: Some(3.), ..Default::default()
+            };
+            ScoreTrace::verified(&decoded, &csv, score).unwrap()
+        };
+        let a = trace([0.1, 0.9, 1.], 2.);
+        let b = trace([0.5, 0.5, 1.], 2.);
+        assert!(a.delta(0, 3) < b.delta(0, 3));
+        let stop = AtomicBool::new(false);
+        for n in [1, MIN_PRIOR] {
+            let mut runs: Vec<_> = (1..=n).map(|i| (i as u64, a.clone())).collect();
+            runs.push((10, b.clone()));
+            let r = review(&runs, &stop).unwrap();
+            assert!(r.overall_pb.is_none() && r.winning_sector.is_none());
+            assert!(!r.highlights.iter().any(|h| h.kind == HighlightKind::Overall
+                || (h.kind == HighlightKind::AllTime && (h.start, h.end) == (0, 3))));
+            runs.push((11, trace([0.1, 0.9, 2.], 3.)));
+            let r = review(&runs, &stop).unwrap();
+            let pb = r.overall_pb.unwrap();
+            assert_eq!((pb.score, pb.previous, pb.margin), (3., 2., 1.));
+            assert_eq!(pb.record.unwrap().at, 1);
+            assert_eq!(r.winning_sector.unwrap().total_pb_margin, 1.);
+        }
+    }
+
     #[test]
     fn zero_remaining_is_neutral_and_conflicting_explicit_end_wins() {
         use crate::collector::perf_watcher::PerfSecondBucket;

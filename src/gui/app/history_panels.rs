@@ -1340,7 +1340,7 @@ pub(super) fn render_history_top_verdict_banner(
         grade_color
     };
 
-    crate::gui::widgets::show_tinted_notice(ui, banner_color, |ui| {
+    let banner = crate::gui::widgets::show_card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
 
         // 第一行：总评徽章 + 模式胶囊 + 15.5pt 头号结论大标题 + 指标胶囊
@@ -1611,6 +1611,7 @@ pub(super) fn render_history_top_verdict_banner(
             }
         });
     });
+    crate::gui::widgets::paint_left_accent_bar(ui, banner.rect, banner_color);
     ui.add_space(8.0);
     actions
 }
@@ -1623,6 +1624,7 @@ pub(crate) fn is_single_run_incomplete(is_aggregated: bool, report: &AiCoachSess
     !is_aggregated && report.session_meta.integrity_check.incomplete_frames()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_global_kpi_ribbon(
     ui: &mut egui::Ui,
     report: &AiCoachSessionReport,
@@ -1631,6 +1633,7 @@ pub(super) fn render_global_kpi_ribbon(
     agg_opt: Option<&AggregatedSessionView>,
     (compare_report, compare_replay): (Option<&AiCoachSessionReport>, Option<&ReplaySequence>),
     collapse_secondary: bool,
+    celebration: Option<(&crate::gui::celebration::CelebrationFrame, f64)>,
 ) {
     let mode = kpi_metric_mode(report);
     let ic = &report.session_meta.integrity_check;
@@ -2132,10 +2135,10 @@ pub(super) fn render_global_kpi_ribbon(
         Option<(String, Color32)>,
         Option<&'static str>,
     );
-    let render_slice = |ui: &mut egui::Ui, slice: &[KpiRow<'_>]| {
+    let render_slice = |ui: &mut egui::Ui, slice: &[KpiRow<'_>], offset: usize| {
         ui.columns(slice.len(), |cols| {
             for (idx, (title, val, sub, color, delta, help)) in slice.iter().enumerate() {
-                render_kpi_card_with_compare_row(
+                crate::gui::widgets::render_kpi_card_emphasized(
                     &mut cols[idx],
                     title,
                     (val, sub),
@@ -2143,6 +2146,7 @@ pub(super) fn render_global_kpi_ribbon(
                     delta.as_ref().map(|(s, c)| (s.as_str(), *c)),
                     *help,
                     has_compare_row,
+                    celebration.filter(|_| offset + idx == 0 && agg_opt.is_none()),
                 );
             }
         });
@@ -2161,7 +2165,9 @@ pub(super) fn render_global_kpi_ribbon(
         &cards[..4]
     };
 
-    let splits = if visible_cards.len() == 4 {
+    let splits = if visible_cards.len() == 7 && ui.available_width() < 520. {
+        &[2, 2, 2, 1][..]
+    } else if visible_cards.len() == 4 {
         if ui.available_width() >= 680.0 {
             &[4][..]
         } else {
@@ -2170,9 +2176,13 @@ pub(super) fn render_global_kpi_ribbon(
     } else {
         kpi_ribbon_row_splits(visible_cards.len(), ui.available_width())
     };
-    if splits.is_empty() {
+    if ui.available_width() < 330. {
+        for (idx, card) in visible_cards.iter().enumerate() {
+            render_slice(ui, std::slice::from_ref(card), idx);
+        }
+    } else if splits.is_empty() {
         if !visible_cards.is_empty() {
-            render_slice(ui, visible_cards);
+            render_slice(ui, visible_cards, 0);
         }
     } else {
         let mut offset = 0usize;
@@ -2182,7 +2192,7 @@ pub(super) fn render_global_kpi_ribbon(
             }
             let end = (offset + count).min(visible_cards.len());
             if offset < end {
-                render_slice(ui, &visible_cards[offset..end]);
+                render_slice(ui, &visible_cards[offset..end], offset);
             }
             offset = end;
         }

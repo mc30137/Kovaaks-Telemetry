@@ -208,6 +208,14 @@ pub(super) fn record(
     })
 }
 
+fn aligned_score(trace: &ScoreTrace, a: usize, b: usize) -> f64 {
+    if a == 0 && b == trace.seconds() {
+        trace.official_score
+    } else {
+        trace.delta(a, b)
+    }
+}
+
 fn group_candidate(
     cur: &Run,
     past: &[Run],
@@ -222,13 +230,13 @@ fn group_candidate(
             continue;
         }
         n += 1;
-        let score = r.delta(a, b);
+        let score = aligned_score(r, a, b);
         if old.is_none_or(|(v, _, _)| score > v) {
             old = Some((score, *at, n))
         }
     }
     let (previous, at, origin) = old?;
-    let current = cur.1.delta(a, b);
+    let current = aligned_score(&cur.1, a, b);
     if n < MIN_PRIOR || !greater(current, previous) {
         return None;
     }
@@ -260,6 +268,7 @@ pub(super) fn local_highlights(
     runs: &[Run],
     recent_start: usize,
     stop: &AtomicBool,
+    overall_pb: bool,
 ) -> Option<(Vec<Highlight>, Calibration)> {
     let (cur, prior) = runs.split_last()?;
     let d = cur.1.seconds();
@@ -283,7 +292,9 @@ pub(super) fn local_highlights(
                 continue;
             }
 
-            if winners[0].is_none() {
+            // Overall already owns this exact result. Continue searching all
+            // shorter aligned spans, leaving recent and P95 searches untouched.
+            if winners[0].is_none() && !(overall_pb && len == d) {
                 if let Some(h) = group_candidate(cur, prior, HighlightKind::AllTime, a, b) {
                     pick(&mut picks[0], h)
                 }
@@ -327,6 +338,49 @@ pub(super) fn local_highlights(
     Some((winners.into_iter().flatten().collect(), cal.mode))
 }
 
+/// A lower prefix can fail the length-dependent share gate. Test every proper
+/// interval before maximizing excess, using O(1) prefix differences per pair.
+pub(super) fn winning_sector(cur: &ScoreTrace, old: &ScoreTrace) -> Option<WinningSector> {
+    let d = cur.seconds();
+    if d < 2 || old.seconds() != d || !cur.covers(0, d) || !old.covers(0, d) {
+        return None;
+    }
+    let score = cur.official_score;
+    let previous = old.official_score;
+    if !greater(score, previous) {
+        return None;
+    }
+    let total_pb_margin = score - previous;
+    let mut best_excess = 0.;
+    let mut best = None;
+    for start in 0..d {
+        for end in start + 1..=d {
+            let len = end - start;
+            if len == d {
+                continue;
+            }
+            let current_pts = cur.delta(start, end);
+            let prior_pb_pts = old.delta(start, end);
+            let advantage = current_pts - prior_pb_pts;
+            let excess = advantage - len as f64 * total_pb_margin / d as f64;
+            let share = advantage / total_pb_margin;
+            if excess > best_excess && share >= (1.5 * len as f64 / d as f64).max(0.35) {
+                best_excess = excess;
+                best = Some(WinningSector {
+                    start,
+                    end,
+                    current_pts,
+                    prior_pb_pts,
+                    advantage,
+                    total_pb_margin,
+                    share,
+                });
+            }
+        }
+    }
+    best
+}
+
 /// As-of champion: champion and runner-up use the *same* [a,b).
 pub(super) fn champion(runs: &[Run], stop: &AtomicBool) -> Option<Stint> {
     let d = runs.first()?.1.seconds();
@@ -348,7 +402,7 @@ pub(super) fn champion(runs: &[Run], stop: &AtomicBool) -> Option<Stint> {
                     continue;
                 }
                 n += 1;
-                let x = r.delta(a, b);
+                let x = aligned_score(r, a, b);
                 if x > best {
                     second = best;
                     best = x;
@@ -429,6 +483,57 @@ pub(super) fn select(mut candidates: Vec<Highlight>) -> Vec<Highlight> {
 #[cfg(test)]
 mod partial_tests {
     use super::*;
+    #[test]
+    fn winning_sector_filters_before_maximizing_excess() {
+        let old = test_trace(&[0.; 4]);
+        let win = winning_sector(&test_trace(&[6., 8., 3., 3.]), &old).unwrap();
+        assert_eq!((win.start, win.end, win.advantage), (1, 2, 8.));
+        assert!(winning_sector(&test_trace(&[1.; 4]), &old).is_none());
+        let mut gap = test_trace(&[6., 8., 3., 3.]);
+        Arc::make_mut(&mut gap.covered)[3] = false;
+        assert!(winning_sector(&gap, &old).is_none());
+        let negative = test_trace(&[-1.; 4]);
+        let small = test_trace(&[-1., -0.999999, -1., -1.]);
+        let win = winning_sector(&small, &negative).unwrap();
+        assert_eq!((win.start, win.end), (1, 2));
+        assert!((win.total_pb_margin - 1e-6).abs() < 1e-12);
+    }
+
+    #[test]
+    fn winning_sector_matches_direct_signed_interval_sums() {
+        // Five signed advantage levels over five seconds. Compare scaled
+        // integers so the oracle uses neither trace prefixes nor float ratios.
+        let old = test_trace(&[-2.; 5]);
+        for mut code in 0..5_i32.pow(5) {
+            let adv: [i32; 5] = std::array::from_fn(|_| {
+                let x = code % 5 - 2;
+                code /= 5;
+                x
+            });
+            let margin = adv.iter().sum::<i32>();
+            let mut expected = None;
+            let mut best = 0;
+            if margin > 0 {
+                for a in 0..5 {
+                    for b in a + 1..=5 {
+                        let len = (b - a) as i32;
+                        let gain = adv[a..b].iter().sum::<i32>();
+                        let excess = 5 * gain - len * margin;
+                        if len < 5 && excess > best
+                            && 10 * gain >= 3 * len * margin && 20 * gain >= 7 * margin
+                        {
+                            best = excess;
+                            expected = Some((a, b));
+                        }
+                    }
+                }
+            }
+            let cur = test_trace(&adv.map(|x| f64::from(x - 2)));
+            let actual = winning_sector(&cur, &old).map(|w| (w.start, w.end));
+            assert_eq!(actual, expected, "advantages={adv:?}");
+        }
+    }
+
     #[test]
     fn partial_challenges_contribute_their_real_aligned_points_to_p95() {
         let mut runs: Vec<_> = (0..40).map(|i| (i, test_trace(&[1., 1., 1.]))).collect();

@@ -3,7 +3,13 @@ use super::{pace_label, palette, tr, HistoryRunRow, Review, UiLang};
 use crate::gui::data::format_epoch_ms_short_local as when;
 use crate::gui::score_sectors::{
     progress::{GapPattern, Metric, MetricKind},
-    Calibration, Highlight, HighlightKind, Record,
+    Calibration, Highlight, HighlightKind, Record, Sector,
+};
+use crate::gui::{
+    celebration::{CelebrationFrame, CelebrationMode, CelebrationThresholds, CelebrationTier},
+    motion::{self, MotionTokens},
+    theme::{semibold_font, type_scale, RichTextExt},
+    widgets::{lerp_color, paint_left_accent_bar, show_inset},
 };
 use eframe::egui;
 
@@ -187,6 +193,403 @@ fn inspect_progress(ui: &mut egui::Ui, lang: UiLang, r: &Review) {
     }
 }
 
+fn badge(ui: &mut egui::Ui, label: &str, color: egui::Color32, alpha: f32, double_line: bool) {
+    let font = semibold_font(ui.ctx(), type_scale::FOOTNOTE);
+    let fg = palette::tint(color, (255. * alpha) as u8);
+    let galley = ui.painter().layout_no_wrap(label.into(), font, fg);
+    let padding = if double_line { egui::vec2(8., 4.) } else { egui::vec2(5., 1.) };
+    let size = galley.size() + padding * 2.;
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let fill = if double_line { 57. } else { 36. };
+    ui.painter()
+        .rect_filled(rect, 4., palette::tint(color, (fill * alpha) as u8));
+    if double_line {
+        let stroke = egui::Stroke::new(1., palette::tint(color, (185. * alpha) as u8));
+        ui.painter().rect_stroke(rect.shrink(0.5), 4., stroke);
+        ui.painter().rect_stroke(rect.shrink(2.5), 2., stroke);
+    }
+    ui.painter().galley(rect.min + padding, galley, fg);
+}
+
+fn summary(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    row: &HistoryRunRow,
+    r: &Review,
+    frame: Option<&CelebrationFrame>,
+) {
+    let purple = palette::RECORD_PURPLE;
+    let actual = lerp_color(
+        palette::TEXT_PRIMARY,
+        purple,
+        frame.map_or(0., |f| f.score_purple),
+    );
+    let gap = r.theory_before.map(|t| r.actual - t);
+    let gap_color = match gap {
+        Some(v) if v > 0. => palette::PACE_GREEN,
+        Some(v) if v < 0. => palette::PACE_YELLOW,
+        _ => palette::TEXT_SECONDARY,
+    };
+    let readings = [
+        (
+            tr(lang, "本局实际得分", "Actual score"),
+            format!("{:.2}", r.actual),
+            actual,
+        ),
+        (
+            tr(lang, "赛前理论最佳", "Pre-run theoretical best"),
+            r.theory_before
+                .map_or_else(|| "—".into(), |v| format!("{v:.2}")),
+            purple,
+        ),
+        (
+            tr(lang, "与理论差距", "Gap to theoretical"),
+            gap.map_or_else(|| "—".into(), |v| format!("{v:+.2}")),
+            gap_color,
+        ),
+    ];
+    let reading = |ui: &mut egui::Ui, i: usize| {
+        let (title, value, color) = &readings[i];
+        egui::Frame::none()
+            .fill(palette::BG_CARD_ALT)
+            .rounding(6.)
+            .inner_margin(egui::Margin::symmetric(10., 5.))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 1.;
+                ui.label(
+                    egui::RichText::new(*title)
+                        .size(type_scale::CAPTION)
+                        .color(palette::TEXT_SECONDARY),
+                );
+                ui.label(
+                    egui::RichText::new(value)
+                        .color(*color)
+                        .font(semibold_font(ui.ctx(), type_scale::HERO_SCORE)),
+                );
+            });
+    };
+    let min_width = readings
+        .iter()
+        .map(|(title, value, color)| {
+            let measure = |text: &str, font| {
+                ui.painter()
+                    .layout_no_wrap(text.to_owned(), font, *color)
+                    .size()
+                    .x
+            };
+            measure(title, egui::FontId::proportional(type_scale::CAPTION)).max(measure(
+                value,
+                semibold_font(ui.ctx(), type_scale::HERO_SCORE),
+            )) + 24.
+        })
+        .fold(144., f32::max);
+    if ui.available_width() >= 3. * min_width + 2. * ui.spacing().item_spacing.x {
+        ui.columns(3, |cols| {
+            for (i, col) in cols.iter_mut().enumerate() {
+                reading(col, i);
+            }
+        });
+    } else {
+        for i in 0..3 {
+            reading(ui, i);
+        }
+    }
+    if r.overall_pb.is_some() || r.all_purple {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(pb) = r.overall_pb {
+                badge(
+                    ui,
+                    &format!("PB  +{:.2}", pb.margin),
+                    purple,
+                    frame.map_or(1., |f| f.pb_badge_alpha),
+                    false,
+                );
+            }
+            if r.all_purple {
+                let alpha = frame
+                    .filter(|f| f.mode == CelebrationMode::AllPurple)
+                    .map_or(1., |f| f.all_purple_badge_alpha);
+                badge(
+                    ui,
+                    tr(lang, "ALL PURPLE · 三段全紫", "ALL PURPLE"),
+                    purple,
+                    alpha,
+                    true,
+                );
+            }
+        });
+    }
+    if let Some(theory) = r.composite_after() {
+        ui.weak(match lang {
+            UiLang::Zh => format!("三段组合成绩 {theory:.2} · 各段最佳之和，非单局纪录"),
+            UiLang::En => format!("Composite {theory:.2} · sum of sector bests, not a run PB"),
+        });
+    } else {
+        ui.weak(tr(
+            lang,
+            "有赛段缺少已核验得分，暂不计算组合成绩。",
+            "Missing verified sector points; no three-sector composite yet.",
+        ));
+    }
+    if let Some(pb) = r.overall_pb {
+        let alpha = frame.map_or(1., |f| f.record_meta_alpha);
+        let mut info = match lang {
+            UiLang::Zh => format!(
+                "原纪录 {:.2} → 新纪录 {:.2} · 提升 {:.2} 分 · {} 局可比",
+                pb.previous, pb.score, pb.margin, pb.prior_n
+            ),
+            UiLang::En => format!(
+                "PB {:.2} → {:.2} · +{:.2} pts · {} prior runs",
+                pb.previous, pb.score, pb.margin, pb.prior_n
+            ),
+        };
+        if let Some(note) = pb
+            .record
+            .and_then(|old| record_note(lang, &old, row.epoch_ms, pb.score))
+        {
+            info.push_str("  ·  ");
+            info.push_str(&note);
+        }
+        ui.label(
+            egui::RichText::new(info)
+                .size(type_scale::CAPTION)
+                .color(palette::tint(palette::TEXT_SECONDARY, (255. * alpha) as u8)),
+        );
+    }
+    match CelebrationThresholds::tier(r.prior) {
+        CelebrationTier::Baseline => {
+            ui.weak(tr(lang, "已建立个人基准", "Personal baseline established"));
+        }
+        CelebrationTier::Subtle => {
+            ui.weak(tr(
+                lang,
+                "样本积累中，正常记录成绩",
+                "Building history · scores are recorded",
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn sector_card(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    index: usize,
+    s: &Sector,
+    frame: Option<&CelebrationFrame>,
+) {
+    let glow = frame.map_or(0., |f| f.sector_glow[index]);
+    let (pace, pace_color) = s
+        .pace
+        .map(|p| pace_label(lang, p))
+        .unwrap_or((tr(lang, "待比较", "Not rated"), palette::TEXT_SECONDARY));
+    let record = s.observed && s.is_pb;
+    let color = if record {
+        palette::RECORD_PURPLE
+    } else if !s.observed || s.pace.is_none() {
+        palette::BORDER_STRONG
+    } else {
+        pace_color
+    };
+    let bar_color = match frame {
+        Some(f) if record && f.mode == CelebrationMode::AllPurple => lerp_color(
+            palette::RECORD_PURPLE,
+            palette::BG_CARD_ALT,
+            0.55 * (1. - glow) * (1. - f.all_purple_badge_alpha),
+        ),
+        _ => color,
+    };
+    let id = ui.make_persistent_id(("sector-update", index));
+    let hover = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+    let emphasis = motion::animate_value(
+        ui.ctx(),
+        id,
+        if hover { 1. } else { 0. },
+        MotionTokens::CARD_UPDATE_SEC,
+    );
+    let base = lerp_color(palette::BG_CARD_ALT, palette::BG_RAISED, 0.55 * emphasis);
+    let bg = lerp_color(base, palette::RECORD_PURPLE, 0.19 * glow);
+    let bar_height = 3. + ((glow - 0.01) / 0.99).clamp(0., 1.);
+    let rect = egui::Frame::none()
+        .fill(bg)
+        .rounding(3.)
+        .inner_margin(egui::Margin {
+            left: 8.,
+            right: 8.,
+            top: 5.,
+            bottom: 3.,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(5., 1.);
+            let title = format!("S{} · {}–{}s", index + 1, s.start, s.end);
+            let status = if record {
+                tr(lang, "段纪录 · PB", "Sector PB")
+            } else {
+                pace
+            };
+            let status_color = if record {
+                palette::RECORD_PURPLE
+            } else {
+                pace_color
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(type_scale::FOOTNOTE)
+                        .bold()
+                        .color(palette::TEXT_PRIMARY),
+                );
+                if s.observed {
+                    let font = semibold_font(ui.ctx(), type_scale::FOOTNOTE);
+                    let width = ui
+                        .painter()
+                        .layout_no_wrap(status.into(), font, status_color)
+                        .size()
+                        .x
+                        + 11.;
+                    ui.add_space((ui.available_size_before_wrap().x - width - 6.).max(0.));
+                    badge(ui, status, status_color, 1., false);
+                }
+            });
+            if !s.observed {
+                if s.prior_n == 0 {
+                    ui.weak(tr(
+                        lang,
+                        "本局和历史均缺该段记录",
+                        "no verified current or prior segment",
+                    ));
+                } else {
+                    ui.weak(format!(
+                        "{} {:.2}",
+                        tr(
+                            lang,
+                            "本局未完整记录 · 已知历史最佳",
+                            "Incomplete this run · known prior best"
+                        ),
+                        s.best
+                    ));
+                }
+                return;
+            }
+            let font = semibold_font(ui.ctx(), 18.);
+            let height = ui.fonts(|fonts| fonts.row_height(&font));
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), height),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{:.2}", s.current))
+                            .font(font)
+                            .color(palette::TEXT_PRIMARY),
+                    );
+                    if let Some(avg) = s.mean {
+                        let delta = format!("{} {:+.2}", tr(lang, "较均值", "vs avg"), s.current - avg);
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(delta).size(type_scale::FOOTNOTE).color(pace_color),
+                        ).wrap_mode(egui::TextWrapMode::Extend));
+                    }
+                },
+            );
+            ui.label(
+                egui::RichText::new(format!("{} {:.2}", tr(lang, "历史最佳", "Best"), s.best))
+                    .size(type_scale::FOOTNOTE)
+                    .color(palette::TEXT_SECONDARY),
+            );
+        })
+        .response
+        .rect;
+    ui.interact(rect, id, egui::Sense::hover());
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), bar_height)),
+        1.,
+        bar_color,
+    );
+}
+
+fn locate_button(ui: &mut egui::Ui, lang: UiLang, selected: bool) -> bool {
+    let (fill, border, text) = if selected {
+        (palette::accent_soft(46), palette::accent_soft(130), palette::TEXT_PRIMARY)
+    } else {
+        (palette::BG_PANEL, palette::BORDER, palette::TEXT_SECONDARY)
+    };
+    let label = tr(lang, "在曲线上定位", "Locate on curve");
+    let font = semibold_font(ui.ctx(), type_scale::FOOTNOTE);
+    let galley = ui.painter().layout_no_wrap(label.into(), font, text);
+    let size = egui::vec2(galley.size().x + 16., 22.);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    ui.painter().rect(rect.shrink(0.5), 6., fill, egui::Stroke::new(1., border));
+    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, text);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn event_card(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    text: &str,
+    note: Option<String>,
+    color: egui::Color32,
+    locate: Option<bool>,
+    record: bool,
+) -> bool {
+    let mut clicked = false;
+    let frame = if record {
+        egui::Frame::none()
+            .fill(palette::tint(palette::RECORD_PURPLE, 22))
+            .stroke(egui::Stroke::new(
+                1.,
+                palette::tint(palette::RECORD_PURPLE, 110),
+            ))
+            .inner_margin(egui::Margin::symmetric(12., 8.))
+    } else {
+        egui::Frame::none()
+            .fill(palette::BG_CARD_ALT)
+            .inner_margin(egui::Margin {
+                left: 16.,
+                right: 10.,
+                top: 3.,
+                bottom: 3.,
+            })
+    };
+    let rect = frame
+        .rounding(7.)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 1.;
+            let (title, body) = text.split_once('\n').unwrap_or((text, ""));
+            let size = if record {
+                type_scale::SECTION_TITLE
+            } else {
+                type_scale::BODY
+            };
+            ui.label(egui::RichText::new(title).size(size).bold().color(color));
+            if !body.is_empty() {
+                let body = egui::RichText::new(body);
+                ui.label(if record { body.size(16.).bold() } else { body });
+            }
+            ui.horizontal_wrapped(|ui| {
+                if let Some(selected) = locate {
+                    clicked = locate_button(ui, lang, selected);
+                }
+                if let Some(note) = note {
+                    ui.weak(note);
+                }
+            });
+        })
+        .response
+        .rect;
+    if record {
+        let start = rect.left_top() + egui::vec2(2., 6.);
+        let end = rect.left_bottom() + egui::vec2(2., -6.);
+        ui.painter()
+            .line_segment([start, end], egui::Stroke::new(3.5, super::BRIGHT_PURPLE));
+    } else {
+        paint_left_accent_bar(ui, rect, color);
+    }
+    clicked
+}
+
 // One focus across the currently presented events; a record sourced from another run
 // is never drawn on this trace. The key follows the run, not the row's list position.
 pub(super) fn render(
@@ -194,6 +597,7 @@ pub(super) fn render(
     lang: UiLang,
     row: &HistoryRunRow,
     r: Option<&Review>,
+    frame: Option<&CelebrationFrame>,
 ) -> Option<(usize, usize)> {
     let Some(r) = r else {
         ui.weak(tr(
@@ -203,73 +607,17 @@ pub(super) fn render(
         ));
         return None;
     };
-    ui.strong(match (lang, r.theory_before) {
-        (UiLang::Zh, Some(t)) => format!("赛前理论最佳 {t:.2} · 本局 {:.2}", r.actual),
-        (UiLang::En, Some(t)) => {
-            format!("Pre-run theoretical best {t:.2} · actual {:.2}", r.actual)
+    summary(ui, lang, row, r, frame);
+    if ui.available_width() < 520. {
+        for (i, s) in r.sectors.iter().enumerate() {
+            sector_card(ui, lang, i, s, frame);
         }
-        (UiLang::Zh, None) => format!("本局 {:.2} · 暂无赛前理论分", r.actual),
-        (UiLang::En, None) => format!("Actual {:.2} · no pre-run theoretical yet", r.actual),
-    });
-    if let Some(t) = r.theory_before {
-        let gap = r.actual - t;
-        ui.label(match lang {
-            UiLang::Zh => format!("本局 − 赛前理论：{gap:+.2} 分。"),
-            UiLang::En => format!("Actual minus pre-run theory: {gap:+.2} pts."),
-        });
-    }
-    if let Some(theory) = r.composite_after() {
-        ui.weak(match lang{
-            UiLang::Zh=>format!("截至本局，三段各自最佳合计 {theory:.2}；这是组合成绩，不是单局纪录。"),
-            UiLang::En=>format!("Through this run: {theory:.2} from three sector bests. This is a composite, not a single-run record."),
-        });
     } else {
-        ui.weak(tr(
-            lang,
-            "有赛段缺少已核验得分，暂不计算组合成绩。",
-            "Missing verified sector points; no three-sector composite yet.",
-        ));
-    }
-    for (i, s) in r.sectors.iter().enumerate() {
-        if !s.observed && s.prior_n == 0 {
-            ui.weak(match lang {
-                UiLang::Zh => format!("S{} 本局和历史均缺该段记录", i + 1),
-                UiLang::En => format!("S{} no verified current or prior segment", i + 1),
-            });
-            continue;
-        }
-        if !s.observed {
-            ui.weak(match lang {
-                UiLang::Zh => format!("S{} 本局未完整记录 · 已知历史最佳 {:.2}", i + 1, s.best),
-                UiLang::En => format!(
-                    "S{} incomplete this run · known prior best {:.2}",
-                    i + 1,
-                    s.best
-                ),
-            });
-            continue;
-        }
-        let (label, color) = s
-            .pace
-            .map(|p| pace_label(lang, p))
-            .unwrap_or((tr(lang, "待比较", "Not rated"), palette::TEXT_MUTED));
-        ui.colored_label(
-            color,
-            match lang {
-                UiLang::Zh => format!(
-                    "S{} 本局 {:.2}（{label}）· 最佳 {:.2}",
-                    i + 1,
-                    s.current,
-                    s.best
-                ),
-                UiLang::En => format!(
-                    "S{} now {:.2} ({label}) · best {:.2}",
-                    i + 1,
-                    s.current,
-                    s.best
-                ),
-            },
-        );
+        ui.columns(3, |cols| {
+            for (i, s) in r.sectors.iter().enumerate() {
+                sector_card(&mut cols[i], lang, i, s, frame);
+            }
+        });
     }
     if r.prior < 3 {
         ui.weak(match lang {
@@ -281,41 +629,95 @@ pub(super) fn render(
     let is_drawable = |h: &Highlight| {
         h.at == row.epoch_ms && h.start < h.end && !matches!(h.kind, HighlightKind::Progress(_))
     };
-    let events = &r.highlights[..r.highlights.len().min(3)];
-    let default = events.iter().position(is_drawable);
+    // A long aligned record can be absent from the overlap-filtered event list.
+    let record = r
+        .record_stint
+        .as_ref()
+        .filter(|h| h.kind == HighlightKind::AllTime && is_drawable(h));
+    let events: Vec<_> = record
+        .into_iter()
+        .chain(r.highlights.iter().filter(|h| {
+            h.kind != HighlightKind::AllTime
+                && (h.kind != HighlightKind::Overall || r.overall_pb.is_none())
+        }))
+        .take(3 - usize::from(r.winning_sector.is_some()))
+        .collect();
+    let win = r.winning_sector.map(|w| (w.start, w.end));
+    let ranges: Vec<_> = events
+        .iter()
+        .map(|h| is_drawable(h).then_some((h.start, h.end)))
+        .chain(win.map(Some))
+        .collect();
     let mut selected = ui
         .ctx()
-        .data(|d| d.get_temp::<usize>(key))
-        .filter(|&i| events.get(i).is_some_and(&is_drawable))
-        .or(default);
-    let selectable = events.iter().filter(|x| is_drawable(x)).count() > 1;
-    for (i, h) in events.iter().enumerate() {
+        .data(|d| d.get_temp::<(usize, usize)>(key))
+        .filter(|range| {
+            ranges.contains(&Some(*range))
+                || r.highlights.iter().any(|h| {
+                    h.kind == HighlightKind::Overall && is_drawable(h) && (h.start, h.end) == *range
+                })
+        })
+        .or_else(|| record.map(|h| (h.start, h.end)))
+        .or(win)
+        .or_else(|| ranges.iter().flatten().next().copied());
+    let mut locate = |ui: &mut egui::Ui, text: &str, note, color, range: Option<(usize, usize)>, record| {
+        if event_card(
+            ui,
+            lang,
+            text,
+            note,
+            color,
+            range.map(|v| Some(v) == selected),
+            record,
+        ) {
+            selected = range;
+            if let Some(range) = range {
+                ui.ctx().data_mut(|d| d.insert_temp(key, range));
+            }
+        }
+    };
+    let previous_spacing = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 4.;
+    for (h, range) in events.iter().zip(&ranges) {
         let Some(text) = event_text(lang, r, h) else {
             continue;
         };
-        ui.label(text);
-        if let Some(note) = h
+        let note = h
             .source
             .as_ref()
-            .and_then(|s| record_note(lang, s, h.at, h.score))
-        {
-            ui.weak(note);
-        }
-        if is_drawable(h) && selectable {
-            if ui
-                .selectable_label(
-                    selected == Some(i),
-                    tr(lang, "在曲线上定位", "Locate on curve"),
-                )
-                .clicked()
-            {
-                selected = Some(i);
-                ui.ctx().data_mut(|d| d.insert_temp(key, i));
+            .and_then(|s| record_note(lang, s, h.at, h.score));
+        let color = match h.kind {
+            HighlightKind::AllTime | HighlightKind::Fixed(_) => palette::RECORD_PURPLE,
+            HighlightKind::Exceptional | HighlightKind::Bottleneck => palette::PACE_YELLOW,
+            _ => palette::PACE_GREEN,
+        };
+        locate(ui, &text, note, color, *range, h.kind == HighlightKind::AllTime);
+    }
+    if let Some(w) = r.winning_sector {
+        let text = match lang {
+            UiLang::Zh => format!("制胜赛段 · 相对原 PB  {}–{} 秒\n本局 {:.2} · 原 PB {:.2} · 净胜 {:+.2} 分，占总优势 {:+.2} 分的 {:.1}%",
+                w.start,w.end,w.current_pts,w.prior_pb_pts,w.advantage,w.total_pb_margin,w.share*100.),
+            UiLang::En => format!("Winning sector · vs previous PB  {}–{}s\nNow {:.2} · previous PB {:.2} · {:+.2} pts, {:.1}% of the total gain ({:+.2} pts)",
+                w.start,w.end,w.current_pts,w.prior_pb_pts,w.advantage,w.share*100.,w.total_pb_margin),
+        };
+        locate(ui, &text, None, palette::ACC_CYAN, win, false);
+    }
+    ui.spacing_mut().item_spacing.y = previous_spacing;
+    egui::CollapsingHeader::new(tr(lang,"纪录来源与长期趋势","Record sources and long-term trends"))
+        .id_source(("score-feedback-evidence",&row.id)).show(ui,|ui| show_inset(ui, |ui|{
+        if let Some(overall) = r.highlights.iter().find(|h| h.kind == HighlightKind::Overall) {
+            if let Some(text) = event_text(lang, r, overall) {
+                ui.label(text);
+            }
+            if is_drawable(overall) && ui.selectable_label(
+                selected == Some((overall.start, overall.end)),
+                tr(lang, "定位整局", "Locate full run"),
+            ).clicked() {
+                let range = (overall.start, overall.end);
+                ui.ctx().data_mut(|d| d.insert_temp(key, range));
+                selected = Some(range);
             }
         }
-    }
-    egui::CollapsingHeader::new(tr(lang,"查看纪录来源与长期趋势","Record sources and long-term trends"))
-        .id_source(("score-feedback-evidence",&row.id)).show(ui,|ui|{
         ui.weak(match lang{
             UiLang::Zh=>format!("以下为截至本局的三项纪录来源（含本局，共 {} 局）。",r.prior+1),
             UiLang::En=>format!("Sources of the three sector bests through this run ({} runs, including this one).",r.prior+1),
@@ -358,10 +760,8 @@ pub(super) fn render(
             Calibration::Bonferroni=>tr(lang,"卓越赛段：采用按搜索区间数校正的秩检验；样本不能区分时不提示。","Exceptional stints: rank test adjusted for the number of candidate intervals; no result if sample resolution is insufficient."),
         });
         inspect_progress(ui,lang,r);
-    });
+    }));
     selected
-        .and_then(|i| events.get(i))
-        .map(|h| (h.start, h.end))
 }
 
 #[cfg(test)]

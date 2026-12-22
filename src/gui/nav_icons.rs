@@ -16,7 +16,7 @@
 
 #![allow(float_literal_f32_fallback)]
 
-use eframe::egui::{self, Align, Align2, Color32, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align, Align2, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::theme::{palette, semibold_font, RichTextExt};
@@ -279,12 +279,10 @@ pub(crate) fn paint_nav_icon(painter: &egui::Painter, rect: Rect, icon: NavIcon,
     draw_icon(&brush, icon);
 }
 
-/// 解析导航图标/文字前景色：选中态取强调色底上对比度最高的前景，悬停主文本色，其余次级灰。
+/// 解析导航图标/文字前景色：柔和底上的选中项与悬停项使用主文本色。
 #[inline]
 pub(crate) fn nav_icon_color(selected: bool, hovered: bool) -> Color32 {
-    if selected {
-        palette::on_accent_text()
-    } else if hovered {
+    if selected || hovered {
         palette::TEXT_PRIMARY
     } else {
         palette::TEXT_SECONDARY
@@ -348,8 +346,29 @@ fn paint_collapsed_badge(ui: &egui::Ui, button: Rect, count: usize) {
 }
 
 // ============================================================================
-// 按钮组合：对齐 HTML 原型（未选透明 + 悬停 BG_CARD，选中实心 accent() + 纯白）
+// 展开与折叠导航共用状态底色和强调条
 // ============================================================================
+
+fn paint_nav_background(ui: &egui::Ui, rect: Rect, response: &egui::Response, selected: bool) {
+    use super::motion::{animate_bool, ease_out_cubic, MotionTokens};
+    let tween = |key, value, duration| {
+        ease_out_cubic(animate_bool(ui.ctx(), response.id.with(key), value, duration))
+    };
+    let hover = tween("hover", response.hovered(), MotionTokens::HOVER_SEC);
+    let press = tween("press", response.is_pointer_button_down_on(), MotionTokens::PRESS_SEC);
+    let selection = tween("selected", selected, MotionTokens::SELECTION_SEC);
+    let alpha = (34. * selection + 16. * hover + 18. * press).round() as u8;
+    if alpha > 0 {
+        ui.painter().rect_filled(rect.shrink(press), Rounding::same(4.), palette::accent_soft(alpha));
+    }
+    if selection > 0. {
+        let bar = Rect::from_center_size(
+            Pos2::new(rect.left() + 1.5, rect.center().y),
+            Vec2::new(3., (rect.height() - 10.) * selection),
+        );
+        ui.painter().rect_filled(bar, Rounding::same(1.), palette::accent_soft((255. * selection) as u8));
+    }
+}
 
 /// 折叠态图标按钮（`40×36`）。
 pub(crate) fn collapsed_nav_button(
@@ -360,16 +379,7 @@ pub(crate) fn collapsed_nav_button(
     badge: Option<usize>,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(40.0, 36.0), Sense::click());
-    let fill = if selected {
-        palette::accent()
-    } else if response.hovered() {
-        palette::BG_CARD
-    } else {
-        Color32::TRANSPARENT
-    };
-    if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
-    }
+    paint_nav_background(ui, rect, &response, selected);
 
     let icon_col = nav_icon_color(selected, response.hovered());
     paint_nav_icon(
@@ -398,16 +408,7 @@ pub(crate) fn expanded_nav_button(
 ) -> egui::Response {
     let w = ui.available_width().max(110.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
-    let fill = if selected {
-        palette::accent()
-    } else if response.hovered() {
-        palette::BG_CARD
-    } else {
-        Color32::TRANSPARENT
-    };
-    if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
-    }
+    paint_nav_background(ui, rect, &response, selected);
 
     let fg = nav_icon_color(selected, response.hovered());
     let icon_rect = Rect::from_center_size(
@@ -416,10 +417,21 @@ pub(crate) fn expanded_nav_button(
     );
     paint_nav_icon(ui.painter(), icon_rect, icon, fg);
 
+    let badge_width = badge.map_or(0., |s| {
+        let font = semibold_font(ui.ctx(), 10.);
+        let color = palette::contrast_text_on(BADGE_BLUE);
+        let text = ui.painter().layout_no_wrap(s.into(), font, color);
+        let width = (text.size().x + 10.).max(18.);
+        let center = Pos2::new(rect.right() - 8. - width * 0.5, rect.center().y);
+        let pill = Rect::from_center_size(center, Vec2::new(width, 18.));
+        ui.painter().rect_filled(pill, 9., BADGE_BLUE);
+        ui.painter().galley(center - text.size() * 0.5, text, color);
+        width + 5.
+    });
     let mut content = ui.child_ui(
         Rect::from_min_max(
             Pos2::new(rect.min.x + 36.0, rect.min.y),
-            Pos2::new(rect.max.x - 8.0, rect.max.y),
+            Pos2::new(rect.max.x - 8.0 - badge_width, rect.max.y),
         ),
         Layout::left_to_right(Align::Center),
         None,
@@ -429,34 +441,6 @@ pub(crate) fn expanded_nav_button(
         text = text.bold();
     }
     content.add(egui::Label::new(text).truncate().selectable(false));
-
-    if let Some(badge_txt) = badge {
-        content.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            egui::Frame::none()
-                .fill(if selected {
-                    palette::tint(fg, 48)
-                } else {
-                    BADGE_BLUE
-                })
-                .rounding(Rounding::same(99.0))
-                .inner_margin(Margin::symmetric(6.0, 1.5))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(badge_txt)
-                                .size(10.0)
-                                .bold()
-                                .color(if selected {
-                                    fg
-                                } else {
-                                    palette::contrast_text_on(BADGE_BLUE)
-                                }),
-                        )
-                        .selectable(false),
-                    );
-                });
-        });
-    }
 
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -620,8 +604,8 @@ mod tests {
 
     #[test]
     fn test_nav_icon_color_follows_state() {
-        assert_eq!(nav_icon_color(true, false), palette::on_accent_text());
-        assert_eq!(nav_icon_color(true, true), palette::on_accent_text());
+        assert_eq!(nav_icon_color(true, false), palette::TEXT_PRIMARY);
+        assert_eq!(nav_icon_color(true, true), palette::TEXT_PRIMARY);
         assert_eq!(nav_icon_color(false, true), palette::TEXT_PRIMARY);
         assert_eq!(nav_icon_color(false, false), palette::TEXT_SECONDARY);
     }

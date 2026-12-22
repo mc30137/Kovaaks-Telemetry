@@ -1,6 +1,6 @@
 //! Differential same-clock oracle. Never use an optimized prefix or a historical
 //! maximum at another position to construct the expected result.
-use super::{competitive::local_highlights, test_trace, HighlightKind};
+use super::{competitive, test_trace, HighlightKind};
 use std::sync::atomic::AtomicBool;
 
 fn next(rng: &mut u64) -> u64 {
@@ -41,13 +41,14 @@ fn literal(past: &[Vec<f64>], current: &[f64]) -> Option<Range> {
     }
     None
 }
+// Exercise the unfiltered same-clock search here. Production Overall dedup is checked separately.
 fn got(rows: &[Vec<f64>], recent: usize) -> Vec<super::Highlight> {
     let runs: Vec<_> = rows
         .iter()
         .enumerate()
         .map(|(i, r)| (i as u64, test_trace(r)))
         .collect();
-    local_highlights(&runs, recent, &AtomicBool::new(false))
+    competitive::local_highlights(&runs, recent, &AtomicBool::new(false), false)
         .unwrap()
         .0
 }
@@ -107,14 +108,16 @@ fn strict_local_reference_excludes_current_and_gaps_never_fabricate_zeros() {
     let mut now = test_trace(&cur);
     std::sync::Arc::make_mut(&mut now.covered)[5] = false;
     tr.push((6, now));
-    let h = local_highlights(&tr, 3, &AtomicBool::new(false)).unwrap().0;
+    let h = competitive::local_highlights(&tr, 3, &AtomicBool::new(false), false)
+        .unwrap()
+        .0;
     assert!(
         h.iter().all(|v| v.end <= 5),
         "current missing tick in winning interval: {h:?}"
     );
     assert_eq!(ranges(&h, HighlightKind::AllTime), Some((4, 5, 7., 1.)));
     let cancel = AtomicBool::new(true);
-    assert!(local_highlights(&tr, 3, &cancel).is_none());
+    assert!(competitive::local_highlights(&tr, 3, &cancel, false).is_none());
 }
 
 #[test]
@@ -167,7 +170,9 @@ fn signed_and_gap_aware_aligned_records_match_brute_force_in_800_random_games() 
                 (i as u64, tr)
             })
             .collect();
-        let result = local_highlights(&tr, 4, &AtomicBool::new(false)).unwrap().0;
+        let result = competitive::local_highlights(&tr, 4, &AtomicBool::new(false), false)
+            .unwrap()
+            .0;
         for (kind, first) in [(HighlightKind::AllTime, 0), (HighlightKind::Recent, 4)] {
             let mut expected = None;
             for len in (1..=d).rev() {
@@ -281,6 +286,220 @@ fn aligned_p95_matches_a_literal_split_family_oracle_on_160_cohorts() {
         wins > 20 && wins < 140,
         "nontrivial differential expected: {wins}"
     );
+}
+
+#[test]
+fn overall_owns_full_distance_and_shorter_records_survive() {
+    let mut runs: Vec<_> = (0..4).map(|i| (i, test_trace(&[1.; 9]))).collect();
+    runs.push((5, test_trace(&[2.; 9])));
+    let stop = AtomicBool::new(false);
+    let h = competitive::local_highlights(&runs, 0, &stop, true)
+        .unwrap()
+        .0;
+    assert_eq!(ranges(&h, HighlightKind::AllTime), Some((0, 8, 16., 8.)));
+    let r = super::review(&runs, &stop).unwrap();
+    assert!(r
+        .highlights
+        .iter()
+        .any(|h| h.kind == HighlightKind::Overall));
+    assert!(!r
+        .highlights
+        .iter()
+        .any(|h| h.kind == HighlightKind::AllTime && h.end - h.start == 9));
+    assert!(r.winning_sector.is_none());
+    assert_eq!(r.longest.unwrap().end, 9);
+    let local = r.record_stint.unwrap();
+    assert_eq!((local.kind, local.start, local.end), (HighlightKind::AllTime, 0, 8));
+    // A two-second local breakthrough survives the established overlap limit.
+    runs[0].1 = test_trace(&[-3., 0., 0., 0., 12., 0., 0., 0., 0.]);
+    runs[1].1 = test_trace(&[0., 0., 0., 0., 12., 0., 0., 0., -3.]);
+    // These references cover every proper span through the center. Add a
+    // one-second gain away from the center for a separate local record.
+    runs[4].1 = test_trace(&[3., 0., 0., 0., 7., 0., 0., 0., 0.]);
+    let r = super::review(&runs, &stop).unwrap();
+    assert_eq!(
+        ranges(&r.highlights, HighlightKind::AllTime),
+        Some((0, 2, 3., 2.))
+    );
+    // A total PB need not beat the other runs over any shorter span.
+    runs[0].1 = test_trace(&[-10., 0., 0., 0., 19., 0., 0., 0., 0.]);
+    runs[1].1 = test_trace(&[0., 0., 0., 0., 19., 0., 0., 0., -10.]);
+    runs[4].1 = test_trace(&[0., 0., 0., 0., 10., 0., 0., 0., 0.]);
+    let r = super::review(&runs, &stop).unwrap();
+    assert!(r.overall_pb.is_some());
+    assert!(r.record_stint.is_none());
+    assert!(!r
+        .highlights
+        .iter()
+        .any(|h| h.kind == HighlightKind::AllTime));
+}
+
+#[test]
+fn record_stint_requires_all_time_even_with_recent_or_overall_success() {
+    let stop = AtomicBool::new(false);
+    let now = 70 * 86_400_000;
+    let mut runs = vec![(1, test_trace(&[10.; 9]))];
+    runs.extend((1..=4).map(|i| (now + i, test_trace(&[1.; 9]))));
+    runs.push((now + 5, test_trace(&[2.; 9])));
+    let r = super::review(&runs, &stop).unwrap();
+    assert!(ranges(&r.highlights, HighlightKind::Recent).is_some());
+    assert!(r.record_stint.is_none());
+    runs.last_mut().unwrap().1 = test_trace(&[0., 0., 0., 0., 0., 0., 0., 0., 11.]);
+    let h = super::review(&runs, &stop).unwrap().record_stint.unwrap();
+    assert_eq!((h.kind, h.start, h.end), (HighlightKind::AllTime, 8, 9));
+    let single = (1..=4)
+        .map(|i| (i, test_trace(&[i as f64])))
+        .collect::<Vec<_>>();
+    let r = super::review(&single, &stop).unwrap();
+    assert!(r.overall_pb.is_some() && r.record_stint.is_none());
+}
+
+#[test]
+fn local_pace_uses_only_covered_aligned_gains_and_clips_edges() {
+    use super::{local_pace::LocalPaceReason::*, Pace};
+    let mut runs = (0..5)
+        .map(|i| (i, test_trace(&[1.; 9])))
+        .collect::<Vec<_>>();
+    runs[0].1 = test_trace(&[40.; 9]);
+    std::sync::Arc::make_mut(&mut runs[0].1.covered)[4] = false;
+    runs[4].1 = test_trace(&[100., 1., 1., 1., -1., 1., 1., 1., 1.]);
+    let stop = AtomicBool::new(false);
+    let p = super::review(&runs, &stop).unwrap().local_pace;
+    assert_eq!((p[0].win_start, p[0].win_end), (0, 3));
+    assert_eq!((p[8].win_start, p[8].win_end), (6, 9));
+    let mid = p[4];
+    assert_eq!(
+        (mid.sec, mid.win_start, mid.win_end, mid.prior_n),
+        (4, 2, 7, 3)
+    );
+    assert_eq!(
+        (mid.current, mid.mean, mid.margin),
+        (Some(3.), Some(5.), 0.5)
+    );
+    assert_eq!(mid.pace, Some(Pace::Below));
+    runs.remove(1);
+    runs.last_mut().unwrap().1 = test_trace(&[1.; 9]);
+    std::sync::Arc::make_mut(&mut runs.last_mut().unwrap().1.covered)[0] = false;
+    let p = super::review(&runs, &stop).unwrap().local_pace;
+    assert_eq!(
+        (p[0].insufficient, p[0].current),
+        (Some(CurrentUncovered), None)
+    );
+    assert_eq!(
+        (p[4].insufficient, p[4].pace),
+        (Some(InsufficientHistory), None)
+    );
+    assert_eq!(p[4].prior_n, 2);
+}
+
+#[test]
+fn local_pace_mad_sample_sd_and_floors() {
+    use super::Pace::*;
+    let point = |v: &[f64]| {
+        let runs = v
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (i as u64, test_trace(&[*x])))
+            .collect::<Vec<_>>();
+        super::local_pace::compute(&runs, &AtomicBool::new(false)).unwrap()[0]
+    };
+    let p = point(&[1., 2., 3., 4., 3.]);
+    assert_eq!((p.win_start, p.win_end), (0, 1));
+    assert!((p.margin - 0.7413).abs() < 1e-10);
+    assert!((point(&[1., 1., 4., 3.]).margin - 3f64.sqrt() / 2.).abs() < 1e-10);
+    assert_eq!(point(&[-100.; 4]).margin, 5.);
+    assert_eq!(point(&[0.01; 4]).margin, 0.005);
+    assert_eq!(point(&[1., 1., 1., 1.5000000001]).pace, Some(Near));
+    assert_eq!(point(&[1., 1., 1., 1.50001]).pace, Some(Above));
+    assert_eq!(point(&[1., 1., 1., 0.49]).pace, Some(Below));
+}
+
+#[test]
+fn local_pace_smooths_only_mild_isolated_valid_flips() {
+    use super::{local_pace, Pace::*};
+    let runs = (0..4)
+        .map(|i| (i, test_trace(&[1.; 11])))
+        .collect::<Vec<_>>();
+    let mut p = local_pace::compute(&runs, &AtomicBool::new(false)).unwrap();
+    for i in [1, 3, 5, 6, 9] {
+        p[i].pace = Some(Above);
+        p[i].current = Some(p[i].mean.unwrap() + p[i].margin * if i == 3 { 1.36 } else { 1.3 });
+    }
+    p[8].pace = None;
+    local_pace::smooth(&mut p);
+    assert_eq!(p[1].pace, Some(Near));
+    assert_eq!(p[8].pace, None);
+    for i in [3, 5, 6, 9] {
+        assert_eq!(p[i].pace, Some(Above));
+    }
+}
+
+#[test]
+fn winning_sector_follows_real_original_pb_and_requires_coverage() {
+    let stop = AtomicBool::new(false);
+    let mut runs = vec![
+        (1, test_trace(&[2.; 10])),
+        (2, test_trace(&[1.; 10])),
+        (3, test_trace(&[20., 0., 0., 0., 0., 0., 0., 0., 0., 0.])),
+        (4, test_trace(&[2., 2., 2., 6., 5., 2., 2., 2., 2., 1.])),
+    ];
+    let r = super::review(&runs, &stop).unwrap();
+    let w = r.winning_sector.unwrap();
+    assert_eq!((w.start, w.end), (3, 5));
+    assert_eq!(
+        (
+            w.current_pts,
+            w.prior_pb_pts,
+            w.advantage,
+            w.total_pb_margin
+        ),
+        (11., 4., 7., 6.)
+    );
+    assert_eq!(w.share, 7. / 6.);
+    assert_eq!(r.overall_pb.unwrap().record.unwrap().attempts, 2);
+    for i in [0, 3] {
+        let mut partial = runs.clone();
+        partial[i].1.gap_prefix = Default::default();
+        std::sync::Arc::make_mut(&mut partial[i].1.covered)[8] = false;
+        assert!(super::review(&partial, &stop)
+            .unwrap()
+            .winning_sector
+            .is_none());
+    }
+    runs[3].1 = test_trace(&[2.; 10]);
+    let tie = super::review(&runs, &stop).unwrap();
+    assert!(tie.overall_pb.is_none() && tie.winning_sector.is_none());
+    assert!(competitive::winning_sector(&test_trace(&[4.]), &test_trace(&[1.])).is_none());
+}
+
+#[test]
+fn all_purple_needs_three_observed_strict_records_even_before_min_prior() {
+    let stop = AtomicBool::new(false);
+    let mut runs = vec![
+        (1, test_trace(&[1., 1., 1.])),
+        (2, test_trace(&[2., 2., 2.])),
+    ];
+    let first = super::review(&runs[..1], &stop).unwrap();
+    assert!(!first.all_purple && first.overall_pb.is_none());
+    let r = super::review(&runs, &stop).unwrap();
+    assert!(r.all_purple && r.highlights.is_empty());
+    assert_eq!(r.overall_pb.unwrap().prior_n, 1);
+    assert!(r.sectors.iter().all(|s| s.is_pb && s.record.is_none()));
+    for i in 0..3 {
+        let mut values = [2.; 3];
+        values[i] = 1.;
+        runs[1].1 = test_trace(&values);
+        let tie = super::review(&runs, &stop).unwrap();
+        assert!(!tie.all_purple && !tie.sectors[i].is_pb);
+        runs[1].1 = test_trace(&[2.; 3]);
+        for j in [0, 1] {
+            let mut gap = runs.clone();
+            gap[j].1.gap_prefix = Default::default();
+            std::sync::Arc::make_mut(&mut gap[j].1.covered)[i] = false;
+            let r = super::review(&gap, &stop).unwrap();
+            assert!(!r.all_purple && !r.sectors[i].is_pb);
+        }
+    }
 }
 
 /// Optional end-to-end model diagnostic on synthetic chronological games (no disk or UI).

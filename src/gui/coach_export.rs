@@ -1466,9 +1466,12 @@ impl CoachExportPage {
                             ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                             for (idx, &tier) in AiReplayDetailTier::BATCH_TIERS.iter().enumerate() {
                                 let active = self.batch_replay_tier == tier;
-                                let t = ui
-                                    .ctx()
-                                    .animate_bool_with_time(tier_bar_id.with(idx), active, 0.14);
+                                let t = crate::gui::motion::animate_bool(
+                                    ui.ctx(),
+                                    tier_bar_id.with(idx),
+                                    active,
+                                    crate::gui::motion::MotionTokens::TAB_SWITCH_SEC,
+                                );
                                 let fill = lerp_color(
                                     Color32::TRANSPARENT,
                                     palette::BG_RAISED,

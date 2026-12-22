@@ -291,8 +291,20 @@ pub(crate) fn apply_ui_font_scale_for_test(ctx: &eframe::egui::Context, scale: f
     norm
 }
 
+fn default_enable_animations() -> bool {
+    true
+}
+
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScoreCurveMode {
+    #[default]
+    Record,
+    Performance,
 }
 
 /// 软件全局配置结构
@@ -396,6 +408,9 @@ pub struct AppSettings {
     /// 界面字体与整体缩放倍率（`0.0` 表示未设置，按 `1.00` 标准缩放兜底；有效区间 `0.85..=1.50`）
     #[serde(default)]
     pub ui_font_scale: f32,
+    /// 界面微动效与实时破纪录庆祝，静态成绩始终保留。
+    #[serde(default = "default_enable_animations")]
+    pub enable_animations: bool,
     /// 是否在历史记录与趋势图中混排 KovaaK's 官方 `.perf` / `Stats.csv` 记录（默认开启）
     #[serde(default = "default_true")]
     pub include_official_history: bool,
@@ -408,6 +423,8 @@ pub struct AppSettings {
     /// 局内得分与命中率走势图是否收起（`#[serde(default)]` 兼容旧配置）
     #[serde(default)]
     pub score_curve_collapsed: bool,
+    #[serde(default)]
+    pub score_curve_mode: ScoreCurveMode,
     /// 局内得分与命中率走势图是否隐藏得分曲线
     #[serde(default)]
     pub score_curve_hide_score: bool,
@@ -457,10 +474,12 @@ impl Default for AppSettings {
             custom_secondary_rgb: None,
             onboarding_completed: false,
             ui_font_scale: 0.0,
+            enable_animations: default_enable_animations(),
             include_official_history: true,
             nav_collapsed: false,
             ai_coach_badge_seen_ms: 0,
             score_curve_collapsed: false,
+            score_curve_mode: ScoreCurveMode::default(),
             score_curve_hide_score: false,
             score_curve_hide_acc: false,
             score_curve_hide_best: false,
@@ -1734,6 +1753,15 @@ mod tests {
         assert_eq!(legacy.mouse_dpi, 1600);
         assert!(!legacy.onboarding_completed);
         assert_eq!(effective_ui_font_scale(&legacy), DEFAULT_UI_FONT_SCALE);
+    }
+
+    #[test]
+    fn legacy_animations_default_and_explicit_opt_out() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"mouse_dpi":800}"#).unwrap();
+        assert!(legacy.enable_animations && AppSettings::default().enable_animations);
+        let off = AppSettings { enable_animations: false, ..legacy };
+        let saved = serde_json::to_string(&off).unwrap();
+        assert!(!serde_json::from_str::<AppSettings>(&saved).unwrap().enable_animations);
     }
 
     #[test]
