@@ -155,6 +155,7 @@ pub(super) fn mk_day_entry(day: &str) -> crate::gui::data::SessionSummaryEntry {
             ldlj: -4.0,
             path_eff_pct: 90.0,
             max_on_target_streak_ms: 0.0,
+            sector_settings: None,
             modified_epoch_secs: 0,
             duration_sec: 60.0,
             cm_per_360: None,

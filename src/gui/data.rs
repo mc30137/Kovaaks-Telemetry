@@ -233,10 +233,7 @@ pub fn classify_scenario_category(
     }
 
     // 3. 显式动态点射护栏：归入「其他」，避免被后续静态/遥测兜底误分类
-    const DYNAMIC_OTHER_KW: &[&str] = &[
-        "pasu", "bounce", "popcorn", "floating", "skyclick", "arcshot", "b180",
-    ];
-    if DYNAMIC_OTHER_KW.iter().any(|kw| sc.contains(kw)) {
+    if is_known_dynamic_click(&sc) {
         return ScenarioCategory::Other;
     }
 
@@ -332,6 +329,7 @@ pub(crate) struct SessionSummaryEntry {
     pub(crate) path_eff_pct: f32,
     /// 跟枪单次连续在靶（不脱靶）最长持续时间（ms；未缓存/非跟枪为 0.0）
     pub(crate) max_on_target_streak_ms: f32,
+    pub(super) sector_settings: Option<super::sector_best::Settings>,
     pub(crate) modified_epoch_secs: u64,
     pub(crate) duration_sec: f64,
     pub(crate) cm_per_360: Option<f32>,
@@ -342,7 +340,7 @@ struct LightReportHeader {
     session_meta: LightSessionMeta,
     overall_summary: LightOverallSummary,
     #[serde(default)]
-    is_beam_tracking_session: bool,
+    is_beam_tracking_session: Option<bool>,
     #[serde(default)]
     tracking_analysis: Option<LightTrackingAnalysis>,
     #[serde(default)]
@@ -369,14 +367,25 @@ struct LightAccuracyHeatmap {
     coordinate_system: String,
 }
 
+/// Category::Other also includes unclassified runs; only these names identify dynamic clicks.
+fn is_known_dynamic_click(lower_name: &str) -> bool {
+    ["pasu", "bounce", "popcorn", "floating", "skyclick", "arcshot", "b180"]
+        .iter().any(|kw| lower_name.contains(kw))
+}
+
 #[derive(Deserialize)]
 struct LightSensitivityMeta {
+    #[serde(default)]
+    dpi: u32,
+    mid_run_changed: Option<bool>,
     #[serde(default)]
     cm_per_360: f32,
 }
 
 #[derive(Deserialize)]
 struct LightSessionMeta {
+    #[serde(default)]
+    fov_horizontal: f32,
     scenario_name: String,
     #[serde(default)]
     scenario_hash: String,
@@ -926,13 +935,25 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
     let category = classify_scenario_category(
         &hdr.session_meta.scenario_name,
         tracking_applicable,
-        hdr.is_beam_tracking_session,
+        hdr.is_beam_tracking_session.unwrap_or(false),
         kills_total,
         max_shots_fired,
         avg_ttk_ms,
     );
 
+    // The PB cohort requires measured stable sensitivity, FOV and a complete minute;
+    // the ordinary history view intentionally accepts older, less complete reports.
+    // Moving click targets (Pasu) also have tracking analysis; only beam mode excludes them.
+    let eligible_click = hdr.is_beam_tracking_session == Some(false)
+        && hdr.session_meta.integrity_check.perf_file_matched
+        && (hdr.session_meta.duration_sec - 60.0).abs() <= 0.15
+        && (category == ScenarioCategory::Static || (category == ScenarioCategory::Other
+            && is_known_dynamic_click(&hdr.session_meta.scenario_name.to_lowercase())));
+    let sector_settings = hdr.session_meta.sensitivity.as_ref().filter(|_| eligible_click)
+        .and_then(|s| super::sector_best::Settings::measured(s.cm_per_360, s.dpi,
+            hdr.session_meta.fov_horizontal, s.mid_run_changed));
     Some(SessionSummaryEntry {
+        sector_settings,
         path: path.to_path_buf(),
         file_name,
         scenario_name: hdr.session_meta.scenario_name,
@@ -3053,6 +3074,7 @@ mod tests {
                 ldlj: -5.0,
                 path_eff_pct: 85.0,
                 max_on_target_streak_ms: 0.0,
+                sector_settings: None,
                 modified_epoch_secs: 0,
                 duration_sec: 60.0,
                 cm_per_360: None,

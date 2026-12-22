@@ -951,6 +951,7 @@ mod audit_qa_probes {
             ldlj: -4.0,
             path_eff_pct: 90.0,
             max_on_target_streak_ms: 0.0,
+            sector_settings: None,
             modified_epoch_secs: epoch_ms / 1000,
             duration_sec: 60.0,
             cm_per_360: None,

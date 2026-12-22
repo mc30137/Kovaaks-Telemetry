@@ -17,7 +17,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use crate::collector::perf_watcher::{
-    enrich_from_stats_csv, parse_perf_protobuf, parse_perf_protobuf_with_timeline,
+    enrich_for_history, parse_perf_protobuf_inner, parse_perf_protobuf_with_timeline,
     parse_stats_csv_standalone, resolve_kovaaks_score_dirs, PerfDecodedRun,
 };
 use crate::gui::data::{
@@ -237,6 +237,7 @@ pub(crate) struct DualPbSummary {
 /// 官方文件解析后的中间记录（按文件 stem 配对 `.perf` 与 `Stats.csv`）。
 #[derive(Debug, Clone)]
 pub(crate) struct OfficialRunRecord {
+    pub(crate) verified_sectors: u8,
     pub(crate) stem: String,
     pub(crate) stem_tag20: String,
     pub(crate) scenario_name: String,
@@ -512,6 +513,7 @@ struct CachedOfficialPair {
     perf_meta: Option<OfficialFileKey>,
     csv_meta: Option<OfficialFileKey>,
     summary: Option<OfficialPerfSummary>,
+    verified_sectors: u8,
     fallback_mtime: u64,
 }
 
@@ -574,22 +576,26 @@ fn scan_official_dirs_incremental(
         let perf_meta = perf_opt.as_deref().and_then(official_file_key);
         let csv_meta = csv_opt.as_deref().and_then(official_file_key);
 
-        let (combined_summary, fallback_mtime) = if let Some(hit) = prev_cache
+        let (combined_summary, fallback_mtime, verified_sectors) = if let Some(hit) = prev_cache
             .get(&stem)
             .filter(|c| c.perf_meta == perf_meta && c.csv_meta == csv_meta)
         {
-            (hit.summary.clone(), hit.fallback_mtime)
+            (hit.summary.clone(), hit.fallback_mtime, hit.verified_sectors)
         } else {
             let mut summary_opt: Option<OfficialPerfSummary> = None;
+            let mut verified_sectors = 0;
             let mut mtime_anchor = 0u64;
             if let Some((_, _, mtime)) = perf_meta {
                 if let Some(ref perf_path) = perf_opt {
                     decoded_files += 1;
-                    if let Ok(mut summary) = parse_perf_protobuf(perf_path) {
+                    if let Ok(decoded) = parse_perf_protobuf_inner(perf_path, false) {
+                        let mut summary = decoded.summary;
                         mtime_anchor = mtime.as_secs();
                         if let Some(ref csv_path) = csv_opt {
                             decoded_files += 1;
-                            let _ = enrich_from_stats_csv(csv_path, &mut summary);
+                            verified_sectors =
+                                enrich_for_history(csv_path, &mut summary, decoded.minute_clock)
+                                    .unwrap_or(0);
                         }
                         summary_opt = Some(summary);
                     }
@@ -606,7 +612,7 @@ fn scan_official_dirs_incremental(
                     }
                 }
             }
-            (summary_opt, mtime_anchor)
+            (summary_opt, mtime_anchor, verified_sectors)
         };
 
         next_cache.insert(
@@ -615,6 +621,7 @@ fn scan_official_dirs_incremental(
                 perf_meta,
                 csv_meta,
                 summary: combined_summary.clone(),
+                verified_sectors,
                 fallback_mtime,
             },
         );
@@ -625,6 +632,7 @@ fn scan_official_dirs_incremental(
             let epoch_ms = official_epoch_ms(&summary, fallback_mtime);
             let stem_tag20 = official_stem_tag20(&stem);
             records.push(OfficialRunRecord {
+                verified_sectors,
                 stem,
                 stem_tag20,
                 scenario_name,
@@ -817,6 +825,7 @@ mod tests {
             ldlj: -6.5,
             path_eff_pct: 90.0,
             max_on_target_streak_ms: 0.0,
+            sector_settings: None,
             modified_epoch_secs: epoch_ms / 1000,
             duration_sec: 60.0,
             cm_per_360: Some(34.6),
@@ -832,6 +841,7 @@ mod tests {
         has_csv: bool,
     ) -> OfficialRunRecord {
         OfficialRunRecord {
+            verified_sectors: 0,
             stem: stem.to_string(),
             stem_tag20: official_stem_tag20(stem),
             scenario_name: scenario.to_string(),

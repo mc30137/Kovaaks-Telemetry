@@ -1058,11 +1058,22 @@ pub struct PerfSecondBucket {
     pub accuracy_pct: Option<f32>,
 }
 
+/// Only real budget/clock metadata qualifies; legacy defaults remain display-only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum MinuteClock {
+    #[default]
+    Unknown,
+    Declared,
+    ReachedLastTick,
+}
+
 /// `.perf` 完整解码结果（汇总 + 逐秒事件时间轴）。
 #[derive(Debug, Clone, Default)]
 pub struct PerfDecodedRun {
     pub summary: OfficialPerfSummary,
     pub timeline: Vec<PerfSecondBucket>,
+    /// A real 60-second normal-speed budget, never the legacy duration fallback.
+    pub(crate) minute_clock: MinuteClock,
     pub time_scale: f32,
     pub has_timed_events: bool,
     /// 实际逐秒事件到达的最大墙钟秒数（0.0 表示无带时间戳事件）。
@@ -1079,7 +1090,10 @@ pub fn parse_perf_protobuf_with_timeline(path: &Path) -> Result<PerfDecodedRun, 
     parse_perf_protobuf_inner(path, true)
 }
 
-fn parse_perf_protobuf_inner(path: &Path, collect_timeline: bool) -> Result<PerfDecodedRun, String> {
+pub(crate) fn parse_perf_protobuf_inner(
+    path: &Path,
+    collect_timeline: bool,
+) -> Result<PerfDecodedRun, String> {
     use std::io::Read;
     let mut blob = Vec::new();
     open_finished_score(path)
@@ -1156,6 +1170,9 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
         duration_sec: 60.0,
         ..Default::default()
     };
+    let mut standard_minute = false;
+    let mut alternate_mode = false;
+    let mut last_tick = 0.0f32;
     let mut effective_time_scale = 1.0f32;
     let mut raw_timed_events: Vec<(f32, u32, u32, u32, u32, f32)> = Vec::new();
     let mut has_timed_events = false;
@@ -1167,6 +1184,7 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
             };
             for (number, wire, value) in parse_pb_fields(header)? {
                 match (number, wire, value) {
+                    (4, 0, PbValue::Varint(v)) => alternate_mode |= v != 1,
                     (1, 2, PbValue::Bytes(b)) => {
                         summary.scenario_name = String::from_utf8_lossy(b).into_owned()
                     }
@@ -1184,6 +1202,10 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
                                 (1, 5, PbValue::Fixed32(duration)) => {
                                     raw_duration = Some(duration);
                                 }
+                                // PerformanceFile v1 / ChallengeProfileSnapshot:
+                                // max lives, end-after-kills and end-after-damage can finish early.
+                                (4, 0, PbValue::Varint(n)) => alternate_mode |= n != 0,
+                                (11 | 12, 5, PbValue::Fixed32(n)) => alternate_mode |= n != 0.0,
                                 (10, 5, PbValue::Fixed32(ts)) => {
                                     time_scale = Some(ts);
                                 }
@@ -1198,6 +1220,8 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
                             .filter(|v| v.is_finite() && (0.25..=4.0).contains(v))
                             .unwrap_or(1.0);
                         effective_time_scale = scale;
+                        standard_minute =
+                            raw_duration == Some(60.0) && time_scale.unwrap_or(1.0) == 1.0;
                         if let Some(dur) = raw_duration.filter(|v| v.is_finite() && *v > 0.0) {
                             let wall_sec = f64::from(dur) / f64::from(scale);
                             if wall_sec.is_finite() && wall_sec > 0.0 {
@@ -1222,12 +1246,15 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
                 if kind == 1 && wire == 5 {
                     if let PbValue::Fixed32(sec) = payload {
                         if sec.is_finite() && sec >= 0.0 {
+                            last_tick = last_tick.max(sec);
                             rel_sec = Some(sec);
                             has_timed_events = true;
                         }
                     }
                     continue;
                 }
+                // Normal-speed comparisons exclude pauses, adaptive target changes and random sensitivity.
+                alternate_mode |= matches!(kind, 13 | 16 | 17 | 18);
                 if !matches!(kind, 2 | 3 | 7 | 8) && !(collect_timeline && kind == 4) {
                     continue;
                 }
@@ -1336,6 +1363,13 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
     Ok(PerfDecodedRun {
         summary,
         timeline,
+        minute_clock: if !standard_minute || alternate_mode || last_tick > 60.1 {
+            MinuteClock::Unknown
+        } else if last_tick >= 59.9 {
+            MinuteClock::ReachedLastTick
+        } else {
+            MinuteClock::Declared
+        },
         time_scale: effective_time_scale,
         has_timed_events,
         observed_last_wall_sec,
@@ -1434,6 +1468,16 @@ impl WeaponColumns {
 
 /// 解析 `Stats.csv` 并回填官方计数、暂停记录与实测时长。
 pub fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> Result<(), String> {
+    enrich_for_history(path, summary, MinuteClock::Unknown).map(|_| ())
+}
+
+/// Normal scoring remains tolerant of partial rows. A sector record may only use the
+/// stricter, independently reconciled clock returned here; nothing new is serialized.
+pub(crate) fn enrich_for_history(
+    path: &Path,
+    summary: &mut OfficialPerfSummary,
+    minute: MinuteClock,
+) -> Result<u8, String> {
     use std::io::Read;
     // 保留 open_finished_score 的 FILE_SHARE_READ 共享锁语义，避免读取游戏尚未写完的半成品 CSV；
     // 先读原始字节再做容错解码，防止本地化场景名中的非 UTF-8 字节触发 InvalidData 导致整局统计被拒收。
@@ -1452,6 +1496,10 @@ pub fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> 
     let mut weapon_totals = Some((0u32, 0u32));
     let mut weapon_rows = 0usize;
     let mut kill_columns: Option<(usize, usize)> = None;
+    let perf_kills = summary
+        .official_kills_verified
+        .then_some(summary.official_kills);
+    let mut sector_input_valid = true;
     let mut kill_times = std::collections::BTreeMap::new();
     let mut csv_kills = None;
     let mut challenge_start_sec: Option<f64> = None;
@@ -1503,6 +1551,7 @@ pub fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> 
                 | "Fight Time"
         );
         if summary_row {
+            sector_input_valid &= cells.get(1).is_some_and(|value| !value.trim().is_empty());
             kill_columns = None;
             weapon_columns = None;
         } else if let Some((id, time)) = kill_columns {
@@ -1510,7 +1559,10 @@ pub fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> 
                 cells.get(id).and_then(|s| csv_count(s)).filter(|&n| n > 0),
                 cells.get(time).and_then(|s| parse_hms_to_sec_of_day(s)),
             ) {
+                sector_input_valid &= !kill_times.contains_key(&n);
                 kill_times.entry(n).or_insert(t);
+            } else {
+                sector_input_valid = false;
             }
             continue;
         } else if let Some(header) = weapon_columns {
@@ -1527,12 +1579,16 @@ pub fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> 
                 "Scenario" if summary.scenario_name.is_empty() => {
                     summary.scenario_name = val.to_string();
                 }
-                "Pause Count" => pause_count = val.parse::<usize>().ok(),
+                "Pause Count" => {
+                    pause_count = val.parse::<usize>().ok();
+                    sector_input_valid &= pause_count == Some(0);
+                }
                 "Pause Duration" => {
                     pause_duration = val
                         .parse::<f64>()
                         .ok()
-                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .filter(|v| v.is_finite() && *v >= 0.0);
+                    sector_input_valid &= pause_duration == Some(0.0);
                 }
                 "Score" => {
                     if let Some(sc) = val.parse::<f32>().ok().filter(|v| v.is_finite()) {
@@ -1540,10 +1596,16 @@ pub fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> 
                         summary.official_score = sc;
                     }
                 }
-                "Kills" => csv_kills = csv_count(val),
+                "Kills" => {
+                    csv_kills = csv_count(val);
+                    sector_input_valid &= csv_kills.is_some();
+                }
                 "Hit Count" => hit_count = Some(csv_count(val)),
                 "Miss Count" => miss_count = Some(csv_count(val)),
-                "Challenge End" => challenge_end_sec = parse_hms_to_sec_of_day(val),
+                "Challenge End" => {
+                    challenge_end_sec = parse_hms_to_sec_of_day(val);
+                    sector_input_valid &= challenge_end_sec.is_some();
+                }
                 "Challenge Start" => {
                     challenge_start_sec = parse_hms_to_sec_of_day(val);
                 }
@@ -1644,7 +1706,18 @@ pub fn enrich_from_stats_csv(path: &Path, summary: &mut OfficialPerfSummary) -> 
         }
     }
 
-    Ok(())
+    // Normal exports often omit Challenge End. A genuine late .perf sample and
+    // explicit zero pauses prove the first 50 s, not silence after the last tick.
+    if minute == MinuteClock::Unknown || !sector_input_valid || rows == 0
+        || perf_kills != Some(rows) || csv_kills.is_some_and(|n| n != rows)
+        || !kill_times.keys().copied().eq(1..=rows) { return Ok(0); }
+    let no_pauses = pause_count == Some(0) && pause_duration == Some(0.0);
+    Ok(match end {
+        Some(elapsed) if (59.999..=60.1).contains(&elapsed)
+            && (no_pauses || fight.is_some_and(|active| (elapsed - active).abs() < 0.002)) => 6,
+        None if minute == MinuteClock::ReachedLastTick && no_pauses => 5,
+        _ => 0,
+    })
 }
 
 #[allow(dead_code)]
@@ -1729,10 +1802,89 @@ fn parse_pb_fields(buf: &[u8]) -> Result<Vec<(u32, u8, PbValue<'_>)>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // ---- 测试辅助：临时目录与 protobuf 编码 ----
+
+    #[test]
+    fn personal_sector_clock_needs_an_independent_complete_unpaused_round() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-sector-clock-").unwrap();
+        let path = dir.path().join("trial Stats.csv");
+        let verify = |extra: &str, rows: &str, raw: u32| {
+            let csv = format!("Scenario,Pasu\nScore,2\nChallenge Start,23:59:30.000\n{extra}\n\nKill #,Timestamp\n{rows}\n");
+            fs::write(&path, csv).unwrap();
+            let mut s = OfficialPerfSummary {
+                perf_file_matched: true,
+                official_kills_verified: true,
+                official_kills: raw,
+                ..Default::default()
+            };
+            enrich_for_history(&path, &mut s, MinuteClock::Declared).unwrap() == 6
+        };
+        let rows = "1,23:59:39.999\n2,23:59:40.000";
+        let closed = "Challenge End,00:00:30.000\nPause Count,0\nPause Duration,0";
+        assert!(verify(closed, rows, 2));
+        assert!(verify(&format!("{closed}\nFight Time,3.883"), rows, 2));
+        assert!(!verify(
+            "Fight Time,60\nPause Count,0\nPause Duration,0",
+            rows,
+            2
+        ));
+        assert!(!verify(
+            "Challenge End,00:00:28.000\nFight Time,60",
+            rows,
+            2
+        ));
+        assert!(!verify(
+            "Challenge End,00:00:30.020\nFight Time,60.02\nPause Count,1\nPause Duration,0.02",
+            rows,
+            2
+        ));
+        assert!(!verify(
+            "Challenge End,00:00:30.000\nFight Time,60\nPause Count,bad",
+            rows,
+            2
+        ));
+        assert!(!verify(&format!("{closed}\nKills,1"), rows, 2));
+        assert!(!verify(closed, rows, 1));
+        assert!(!verify(closed, "1,23:59:39.999\n3,23:59:40.000", 2));
+        assert!(!verify(closed, "1,23:59:35\n1,23:59:36\n2,23:59:55", 2));
+    }
+
+    #[test]
+    fn sector_budget_never_confuses_fallbacks_or_paused_and_scaled_sessions_with_an_observed_minute() {
+        fn sample(dur: Option<f32>, scale: Option<f32>, timed: f32, alt: bool) -> MinuteClock {
+            let mut params = vec![];
+            for (tag, v) in [(1, dur), (10, scale)] {
+                if let Some(v) = v {
+                    params.push(tag * 8 + 5);
+                    params.extend(v.to_le_bytes());
+                }
+            }
+            let mut header = vec![];
+            put_bytes_field(&mut header, 1, b"Pasu");
+            put_bytes_field(&mut header, 5, &params);
+            let mut blob = vec![];
+            put_bytes_field(&mut blob, 1, &header);
+            let mut event = vec![0x0d];
+            event.extend(timed.to_le_bytes());
+            if alt {
+                put_bytes_field(&mut event, 18, &[]);
+            }
+            put_bytes_field(&mut blob, 2, &event);
+            parse_perf_proto_detailed(&blob, false)
+                .unwrap()
+                .minute_clock
+        }
+        use MinuteClock::*;
+        assert_eq!(sample(None, None, 59.99, false), Unknown);
+        assert_eq!(sample(Some(60.), Some(0.75), 59.99, false), Unknown);
+        assert_eq!(sample(Some(60.), None, 58., false), Declared);
+        assert_eq!(sample(Some(60.), None, 60.5, false), Unknown);
+        assert_eq!(sample(Some(60.), None, 59.99, true), Unknown);
+        assert_eq!(sample(Some(60.), None, 59.99, false), ReachedLastTick);
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1773,7 +1925,7 @@ mod tests {
     }
 
     /// 构造与 KovaaK's performance.proto v1 线格式一致的合成 `.perf` 字节流。
-    fn build_perf_bytes(
+    pub(crate) fn build_perf_bytes(
         scenario: &str,
         hash: &str,
         ts_ms: u64,

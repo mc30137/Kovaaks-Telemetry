@@ -107,6 +107,7 @@ fn test_history_ttk_values_skips_zero_samples() {
         ldlj: 0.0,
         path_eff_pct: 0.0,
         max_on_target_streak_ms: 0.0,
+        sector_settings: None,
         modified_epoch_secs: 0,
         duration_sec: 60.0,
         cm_per_360: None,
@@ -412,6 +413,7 @@ fn test_session_date_and_category_filtering() {
         ldlj: 0.0,
         path_eff_pct: 0.0,
         max_on_target_streak_ms: 0.0,
+        sector_settings: None,
         modified_epoch_secs: 0,
         duration_sec: 60.0,
         cm_per_360: None,
@@ -527,6 +529,7 @@ fn test_scenario_filter_orders_by_most_recent_and_matches_exact() {
             ldlj: 0.0,
             path_eff_pct: 0.0,
             max_on_target_streak_ms: 0.0,
+            sector_settings: None,
             modified_epoch_secs: 0,
             duration_sec: 60.0,
             cm_per_360: None,
@@ -637,6 +640,7 @@ fn test_filter_same_scenario_time_scopes_and_custom_range() {
                 ldlj: -4.0,
                 path_eff_pct: 92.0,
                 max_on_target_streak_ms: 0.0,
+                sector_settings: None,
                 modified_epoch_secs: 0,
                 duration_sec: 60.0,
                 cm_per_360: None,
@@ -2755,6 +2759,7 @@ fn test_ai_coach_nav_badge_clears_on_open_and_recounts_new_runs() {
         ldlj: -4.0,
         path_eff_pct: 94.0,
         max_on_target_streak_ms: 0.0,
+        sector_settings: None,
         modified_epoch_secs: 0,
         duration_sec: 60.0,
         cm_per_360: None,
@@ -2797,4 +2802,106 @@ fn test_ai_coach_nav_badge_clears_on_open_and_recounts_new_runs() {
 
     h.app.open_ai_coach_page();
     assert_eq!(h.app.nav_ai_coach_badge_count(3), 0);
+}
+
+/// Synthetic exports through both real file readers, history merge and real egui
+/// page. Different FOV, a short official finish, a future run and a tie cannot
+/// steal or manufacture a record for the selected round.
+#[test]
+fn sector_best_from_paired_files_reaches_selected_history_page() {
+    use crate::collector::perf_watcher::{format_epoch_ms_iso8601, tests::build_perf_bytes};
+    use crate::gui::official_history::official_stem_tag20;
+    use std::time::{Duration, Instant};
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-sector-").unwrap();
+    let root = dir.path();
+    let sessions = root.join("sessions");
+    let stats = root.join("stats");
+    let perf = root.join("performances");
+    for p in [&stats, &perf, &sessions] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let mut paths = Vec::new();
+    // Earlier qualifying counts 1,1,1. Indices 3 and 4 contain invalid competitors.
+    for (i, kills) in [1u32, 1, 1, 9, 9, 3, 3, 10].into_iter().enumerate() {
+        let stem = format!("Pasu - Challenge - 2026.12.10-18.{i:02}.00");
+        let ts = 1_765_400_000_000 + i as u64 * 60_000;
+        let tag = official_stem_tag20(&stem);
+        let path = sessions.join(format!("Pasu_{tag}_{ts}.json"));
+        let score = if i == 5 { 10.0 } else { 100.0 };
+        let mut report = AiCoachSessionReport::default();
+        let m = &mut report.session_meta;
+        m.scenario_name = "Pasu".into();
+        m.scenario_hash = "v1".into();
+        m.timestamp_utc = format_epoch_ms_iso8601(ts);
+        m.duration_sec = 60.0;
+        m.fov_horizontal = if i == 3 { 95.0 } else { 90.0 };
+        m.sensitivity = Some(SensitivityMeta {
+            dpi: 800,
+            cm_per_360: 35.0,
+            ..Default::default()
+        });
+        let ic = &mut m.integrity_check;
+        ic.perf_file_matched = true;
+        ic.official_score = score;
+        ic.official_shots_fired = kills + 5;
+        ic.telemetry_shots_fired = kills + 5;
+        ic.official_shots_hit = kills;
+        ic.telemetry_shots_hit = kills;
+        report.tracking_analysis.applicable = true; // Pasu targets move; the weapon still clicks.
+        report.overall_summary.kills_total = kills;
+        report.overall_summary.avg_ttk_ms = 400.;
+        std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
+        let mut blob = build_perf_bytes(
+            "Pasu",
+            "v1",
+            ts,
+            60.,
+            ((kills + 5).into(), kills.into()),
+            score,
+            kills.into(),
+        );
+        blob.extend([0x12, 0x05, 0x0D]);
+        blob.extend(59.99f32.to_le_bytes());
+        std::fs::write(perf.join(format!("{stem} Performance.perf")), blob).unwrap();
+        let clocks = match i {
+            4 => "Challenge End,12:00:58.000\nFight Time,60",
+            // Typical modern file: no Challenge End. Fight Time is not round time.
+            0 | 2 | 5 => "Pause Count,0\nPause Duration,0\nFight Time,18.732",
+            _ => "Challenge End,12:01:00.000\nFight Time,60",
+        };
+        let mut csv = format!("Scenario,Pasu\nScore,{score}\nKills,{kills}\nHit Count,{kills}\nMiss Count,5\nChallenge Start,12:00:00.000\n{clocks}\n\nKill #,Timestamp,Target\n");
+        for k in 1..=kills {
+            csv.push_str(&format!("{k},12:00:{:02}.000,Bot\n", 19 + k));
+        }
+        std::fs::write(stats.join(format!("{stem} Stats.csv")), csv).unwrap();
+        paths.push(path);
+    }
+    let mut h = B7Harness::new(
+        sessions.clone(),
+        Vec2::new(1440., 1080.),
+        1.,
+        UiLang::Zh,
+        false,
+    );
+    h.app.settings.include_official_history = true;
+    h.app.official_history.start_scan(Some(root));
+    let start = Instant::now();
+    while !h.app.official_history.poll_updates() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.app.sessions.clear();
+    crate::gui::data::scan_sessions_recursive_one_level(&sessions, &mut h.app.sessions);
+    h.app.rebuild_history_rows();
+    let id = |i: usize| RunId::Telemetry(paths[i].clone());
+    assert!(h.app.sector_bests.contains_key(&id(5)));
+    assert!(!h.app.sector_bests.contains_key(&id(6)));
+    h.app.active_page = PrimaryNavPage::History;
+    h.app.select_history_run(id(5));
+    assert!(h.text_present("20–30 秒：3 杀（此前 1 杀）"));
+    h.click_text("个人最佳赛段");
+    assert!(h.text_present("对比此前 3 局"));
+    assert!(h.text_present("每秒击杀：1 · 1 · 1 · 0"));
+    h.app.time_scope = ScenarioTimeScope::AllTime;
+    assert!(!h.text_present("个人最佳赛段"));
 }
