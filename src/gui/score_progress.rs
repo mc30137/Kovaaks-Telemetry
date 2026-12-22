@@ -156,7 +156,7 @@ fn anchors(calibration: &[Run]) -> Anchors {
     for (_, r) in calibration {
         let d = r.seconds();
         pb = pb.max(r.delta(0, d));
-        if d < 3 || !r.covers(0, d) {
+        if d < 3 || !r.fully_sampled() {
             continue;
         }
         full += 1;
@@ -274,7 +274,7 @@ fn describe(prior: &[Run], now: u64, start: usize) -> ProgressReport {
     if ref_.pace_by_start.iter().any(Option::is_some) {
         // Partial samples artificially shorten runs, a biased comparison. Other
         // metrics may still use these verified *whole-game totals*.
-        if windows.iter().all(|(_, r)| r.covers(0, r.seconds())) {
+        if windows.iter().all(|(_, r)| r.fully_sampled()) {
             let h: Vec<_> = windows
                 .iter()
                 .map(|(_, r)| hold(r, &ref_.pace_by_start))
@@ -301,15 +301,15 @@ fn bottleneck(recent: &[Run], current: &ScoreTrace) -> Option<Bottleneck> {
     // Hold out five prior games for the repetition check so they cannot alter the
     // P90/median landmarks against which their own deficits are measured.
     let (ref_rows, probe) = recent.split_at(recent.len().checked_sub(5)?);
-    if ref_rows.len() < MIN_N || current.seconds() < 3 || !current.covers(0, current.seconds()) {
+    if ref_rows.len() < MIN_N || current.seconds() < 3 || !current.fully_sampled() {
         return None;
     }
     let full: Vec<_> = ref_rows
         .iter()
         .map(|r| &r.1)
-        .filter(|r| r.covers(0, r.seconds()))
+        .filter(|r| r.fully_sampled())
         .collect();
-    if full.len() < MIN_N || probe.iter().any(|(_, r)| !r.covers(0, r.seconds())) {
+    if full.len() < MIN_N || probe.iter().any(|(_, r)| !r.fully_sampled()) {
         return None;
     }
     let mut target = [0.; 3];

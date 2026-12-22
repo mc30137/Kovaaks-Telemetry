@@ -4,8 +4,8 @@
 
 打开「历史记录 → 当前对局」，选择一场，查看 KPI 下方的得分走势图。跨局比较需要开启「混排官方历史」，并有可核验的同条件记录。
 
-- **先看本局**：黄＝该段得分低于此前平均，绿＝接近平均，紫＝高于平均。三段可以同色；文字也标明结果，不必靠辨色。青色线是最近 3 秒命中率（右轴），不是分数。把鼠标移到真实记录的一秒，可看累计分数、命中和该段与历史的差值。
-- **再看突破**：每局自动展示最多三项，不保证每局都有。看区间起止、时长、净得分和原纪录或 P95；有多个区间可点「在曲线上定位」。中性的区间标记只标在本局曲线上，不替换彩色得分线。点击专项原有的击杀纪录与慢放在「查看击杀赛段详情」；没有可核验积分时，仍可单独显示已验证的击杀高光。
+- **先看本局**：上方 S1/S2/S3 展示固定三分段。下方「纪录模式」以蓝色累计线和渐变标出历史同期最佳区间；切到「表现模式」时，黄＝局部得分低于此前同期平均，绿＝接近平均，紫＝高于平均。青色线是最近 3 秒命中率（右轴），不是分数。把鼠标移到真实记录的一秒，可看累计分数、命中和该段与历史的差值。
+- **再看突破**：每局自动展示最多三项，不保证每局都有。看区间起止、时长、净得分和原纪录或 P95；有多个区间可点「在曲线上定位」。区间高亮不替代上方固定赛段数据。点击专项原有的击杀纪录与慢放在「查看击杀赛段详情」；没有可核验积分时，仍可单独显示已验证的击杀高光。
 - **想核对数据**：展开「查看纪录来源与长期趋势」，可看各段成绩的来源日期、平均分与比较范围、历史最长纪录以及各项长期指标的样本和依据。没采到的数据不会按零分、零命中或没有进步处理。
 
 ## 三段理论与对比色
@@ -20,7 +20,7 @@
 
 **候选窗口可以自由找，历史对手不能换位置。** 比如选中局 23–37 秒，只和较早每局的 23–37 秒比较。对手在 0–14 秒或 39–53 秒得再高，也不计入这个窗口的纪录。每局对这个精确区间仅贡献一次净增量；扫描多个候选时，同一局的其他区间不会混入当前区间的分布。满足条件时优先选最长窗口；同长度优先提升更大者。仅打平不算刷新。
 
-当前来源为逐秒分桶，只展示数据能证实的整秒半开区间。若想核对 23.5–37.8 秒，在没有足够精细且可比的原生计分证据时不插值、不四舍五入冒充该区间、不报告小数秒纪录。时间轴有缺口时不能声称跨越其间的连续表现。
+当前来源为逐秒分桶，只展示数据能证实的整秒半开区间。若想核对 23.5–37.8 秒，在没有足够精细且可比的原生计分证据时不插值、不四舍五入冒充该区间、不报告小数秒纪录。时间轴有缺口时不能声称跨越其间的逐秒持续表现。个别官方记录把两秒并进一个桶：仅对已完成、明确无暂停、官方分数和发数/命中数双来源对账、结束时钟可核验的秒末采样，允许用两端已知的累计分相减。例如开局第一桶在 1.97 秒时，可算 0–20 秒总分，但绝不会拆算 0–1 秒或 1–2 秒。一旦固定分段边界落在合并桶内，涉及该边界的两段都保持未知。连续缺多个桶、时间来源不明或对账失败不启用此补全。
 
 | 显示 | 实际含义 |
 | --- | --- |
@@ -52,14 +52,14 @@
 
 ## 数据边界
 
-同场景及版本哈希、DPI/厘米每圈/FOV、点击或跟踪类型、固定倍速和时长预算必须可比。缺一个固定段的逐秒证据时，不显示它的本局值或颜色，不牵连其他已核验分段；三段来源凑不齐就不计算组合分。完整遥测须和官方 Stats.csv、.perf 强匹配；原生积分、逐秒增量之和和结算分要能对账。未知设置、重复时间戳、暂停、矛盾的结束证据或缺少计分源时不建立不可靠的纪录。官方历史本身仍可画有证据的趋势；只有击杀/命中并不等于已取得同样多的积分。历史最长、卓越、巅峰维持等带时间要求的指标还要核验逐秒覆盖。弱数据不妨碍继续看已有的真实成绩。
+同场景及版本哈希、DPI/厘米每圈/FOV、点击或跟踪类型、固定倍速和时长预算必须可比。缺一个固定段的区间积分证据时，不显示它的本局值或颜色，不牵连其他已核验分段；三段来源凑不齐就不计算组合分。完整遥测须和官方 Stats.csv、.perf 强匹配；原生积分、逐秒增量之和和结算分要能对账。未知设置、重复时间戳、暂停、矛盾的结束证据或缺少计分源时不建立不可靠的纪录。官方历史本身仍可画有证据的趋势；只有击杀/命中并不等于已取得同样多的积分。历史最长、卓越、巅峰维持等带时间要求的指标还要核验逐秒覆盖。弱数据不妨碍继续看已有的真实成绩。
 
 本地计算，不上传对局。选择旧对局，基准停在那一刻；随后导入的更晚对局不会变成它的过去。完整历史的统计取决于实际采集质量，缺少某类反馈不等于这项能力没有改善。
 
 ## English quick guide
 
-In **History → Current run**, open a matched run and find its score chart under the KPIs. Enable the official-history overlay to include eligible linked records. The left axis is cumulative score; the right axis is rolling three-second accuracy. Yellow, green and purple indicate below, near and above the prior average **for the same fixed third**. They are not three quantiles of the current score. Hover over an observed second to inspect it.
+In **History → Current run**, open a matched run and find its score chart under the KPIs. Enable the official-history overlay to include eligible linked records. The left axis is cumulative score; the right axis is rolling three-second accuracy. Record mode highlights a verified best aligned stint on the cumulative curve. Performance mode uses yellow, green and purple for below, near and above the prior average **over the same local time window**. The S1/S2/S3 cards remain fixed thirds. They are not three quantiles of the current score. Hover over an observed second to inspect it.
 
 **Pre-run theoretical best** uses three earlier sector records; the updated composite including the viewed run is separate. Neither is a guaranteed single-run score. Candidate stints can start anywhere, but every earlier run contributes its net points only between the **identical start and end**. A 14-second burst elsewhere is not a comparison for seconds 23–37. Second-bucket recordings cannot establish a 23.5–37.8s result; the UI never interpolates fractional boundaries. A run missing its opening seconds can still contribute to a fully observed later interval’s P95. The separate multiple-window calibration needs at least 40 fully observed historical runs. Up to three distinct results can appear, including genuine recent records or exceptional stints. **Locate on curve** switches the marked interval; **Record sources and long-term trends** shows sources, sample sizes and frozen references. **Inspect kill-sector details** opens the independent legacy click view when available.
 
-Missing timing, settings, official scoring events or sufficient peers can rule out a comparison. A blank result is not a zero or a decline. Turn to the five long-term measures for supported changes in sustained peak pace, score floor, stability, repeatability and theoretical conversion.
+Missing timing, settings, official scoring events or sufficient peers can rule out a comparison. For a reconciled sparse export, a whole sector can be known even when one native tick covers two seconds; no score is invented for a boundary inside that tick. A blank result is not a zero or a decline. Turn to the five long-term measures for supported changes in sustained peak pace, score floor, stability, repeatability and theoretical conversion.

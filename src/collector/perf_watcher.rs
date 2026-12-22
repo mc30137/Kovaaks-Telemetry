@@ -1067,6 +1067,30 @@ pub(crate) enum MinuteClock {
     ReachedLastTick,
 }
 
+/// Coverage of observation windows. Reconciled snapshots may straddle a missing
+/// tick; their sum is known only between observed endpoints, not inside them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TickCoverage {
+    #[default]
+    Independent,
+    Unverified,
+    Reconciled,
+}
+
+impl TickCoverage {
+    pub(crate) fn covers(self, ticks: &[bool], a: usize, b: usize, contiguous: impl FnOnce() -> bool) -> bool {
+        if self != Self::Independent {
+            if a >= b || b > ticks.len() || (a > 0 && !ticks[a - 1]) {
+                return false;
+            }
+            if self == Self::Reconciled {
+                return ticks[b - 1];
+            }
+        }
+        contiguous()
+    }
+}
+
 /// `.perf` 完整解码结果（汇总 + 逐秒事件时间轴）。
 #[derive(Debug, Clone, Default)]
 pub struct PerfDecodedRun {
@@ -1082,6 +1106,8 @@ pub struct PerfDecodedRun {
     pub(crate) score_last_tick: f32,
     pub(crate) recorded_score: bool,
     pub(crate) score_coverage: Vec<bool>,
+    /// Observed near-end-of-second snapshots; not an assertion that absent buckets scored zero.
+    pub(crate) tick_coverage: TickCoverage,
     pub time_scale: f32,
     pub has_timed_events: bool,
     /// 实际逐秒事件到达的最大墙钟秒数（0.0 表示无带时间戳事件）。
@@ -1355,6 +1381,7 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
     let mut observed_last_wall_sec = 0.0f64;
     let mut score_coverage=Vec::new();
     let mut complete_score_ticks=false;
+    let mut sparse_end_ticks = false;
     let mut normalized_last_tick=0.;
     let timeline = if collect_timeline && has_timed_events && !raw_timed_events.is_empty() {
         // Modern exports report wall-clock events even when the header budget is scaled.
@@ -1405,11 +1432,21 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
         if let Some(d) = score_budget.filter(|_| score_clock_valid && !alternate_mode) {
             score_coverage.resize(d,false);
             let mut last_wall=0.0_f32;
+            // The sparse v1 exporter can combine one missing tick into the next.
+            // Only trust an observed end-of-second grid, not arbitrary shot timestamps
+            // or ambiguous older scaled clocks. The official raw timeline stays intact.
+            let grid = !game_clock && raw_ticks.windows(2).all(|w| w[0] <= w[1])
+                && raw_ticks.iter().all(|&tick| {
+                    let end = bucket_index(tick) as f32 + 1.0;
+                    (tick - end).abs() <= 0.10 && (tick < end || tick_ends)
+                });
             for tick in raw_ticks {
                 let t=wall_time(tick);
                 last_wall=last_wall.max(t);
                 if let Some(covered)=score_coverage.get_mut(bucket_index(tick)){*covered=true;}
             }
+            sparse_end_ticks = grid && score_coverage.iter().filter(|&&v| v).take(3).count() == 3
+                && score_coverage.contains(&false);
             normalized_last_tick=last_wall;
             complete_score_ticks=score_coverage.iter().all(|b|*b) && (last_wall-d as f32).abs()<=0.1;
         }
@@ -1444,6 +1481,7 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
             (summary.official_shots_fired > 0 && summary.official_shots_hit == 0 && summary.official_kills == 0 && summary.official_score == 0.)) &&
             normalized_last_tick <= d as f32 + 0.10),
         complete_score_ticks, score_coverage, recorded_score:scored, summary,
+        tick_coverage: if sparse_end_ticks { TickCoverage::Unverified } else { TickCoverage::Independent },
         score_last_tick: normalized_last_tick,
         minute_clock: if !standard_minute || alternate_mode || last_tick > 60.1 {
             MinuteClock::Unknown
@@ -1570,6 +1608,8 @@ pub(crate) struct HistoryCsvProof {
     pub(crate) end_seconds: Option<f64>,
     pub(crate) time_remaining: Option<f64>,
     pub(crate) file_elapsed: Option<f64>,
+    /// Independent CSV shot/hit totals agree with the original .perf and explicitly report no pauses.
+    pub(crate) reconciled_counts_no_pause: bool,
 }
 
 pub(crate) fn read_history_csv(
@@ -1590,6 +1630,7 @@ pub(crate) fn read_history_csv(
     let mut time_remaining=None;
     let mut unique_clock_fields = std::collections::HashSet::new();
     let mut score_clock_valid = true;
+    let mut count_rows_unique = true;
     let mut hit_count = None;
     let mut miss_count = None;
     let mut weapon_columns: Option<WeaponColumns> = None;
@@ -1714,8 +1755,12 @@ pub(crate) fn read_history_csv(
                     csv_kills = csv_count(val);
                     sector_input_valid &= csv_kills.is_some();
                 }
-                "Hit Count" => hit_count = Some(csv_count(val)),
-                "Miss Count" => miss_count = Some(csv_count(val)),
+                "Hit Count" => {
+                    count_rows_unique &= hit_count.replace(csv_count(val)).is_none();
+                }
+                "Miss Count" => {
+                    count_rows_unique &= miss_count.replace(csv_count(val)).is_none();
+                }
                 "Challenge End" => {
                     challenge_end_sec = parse_hms_to_sec_of_day(val);
                     sector_input_valid &= challenge_end_sec.is_some();
@@ -1740,6 +1785,13 @@ pub(crate) fn read_history_csv(
         .zip(miss_count.flatten())
         .and_then(|(h, m)| Some((h.checked_add(m)?, h)));
     let table = weapon_totals.filter(|_| weapon_rows > 0);
+    // Snapshot before the display summary is enriched/overwritten with CSV counts.
+    let expected = (summary.official_shots_fired, summary.official_shots_hit);
+    let has_summary_counts = hit_count.is_some() || miss_count.is_some();
+    let counts_agree = summary.perf_file_matched && expected.0 > 0 && count_rows_unique
+        && (has_summary_counts || weapon_rows > 0)
+        && (!has_summary_counts || totals == Some(expected))
+        && (weapon_rows == 0 || table == Some(expected));
     if let Some((fired, hits)) = totals.or_else(|| {
         table.filter(|_| !summary.perf_file_matched || summary.official_shots_fired == 0)
     }) {
@@ -1839,6 +1891,7 @@ pub(crate) fn read_history_csv(
             && challenge_start_sec.is_some() && (no_pauses || aligned_end)
             && (!unique_clock_fields.contains("Challenge End") || end.is_some()),
         end_seconds: end, time_remaining, file_elapsed,
+        reconciled_counts_no_pause: counts_agree && no_pauses,
     };
     if minute == MinuteClock::Unknown || !sector_input_valid || rows == 0
         || perf_kills != Some(rows) || csv_kills.is_some_and(|n| n != rows)

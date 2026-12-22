@@ -113,13 +113,19 @@ pub(super) fn compute(
 }
 
 pub(super) fn smooth(points: &mut [LocalPacePoint]) {
-    // Read original neighbours throughout, so one edit cannot trigger another.
+    // Only damp a marginal isolated deviation back to neutral. Neighbours must
+    // never promote an at-average (or opposite-direction) window to a result
+    // unsupported by its own aligned score. Always use the original neighbours.
     let mut left = None;
     for i in 0..points.len().saturating_sub(1) {
         let p = points[i];
-        if let (Some(side), Some(mid), Some(v), Some(mean)) = (left, p.pace, p.current, p.mean) {
-            if mid != side && points[i + 1].pace == left && (v - mean).abs() <= 1.35 * p.margin {
-                points[i].pace = left;
+        if left == Some(Pace::Near) && points[i + 1].pace == Some(Pace::Near) {
+            if let (Some(Pace::Above | Pace::Below), Some(v), Some(mean)) =
+                (p.pace, p.current, p.mean)
+            {
+                if (v - mean).abs() <= 1.35 * p.margin {
+                    points[i].pace = Some(Pace::Near);
+                }
             }
         }
         left = p.pace;

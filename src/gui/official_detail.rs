@@ -17,7 +17,7 @@ use eframe::egui::{
     Sense, Stroke, Vec2,
 };
 
-use crate::collector::perf_watcher::{PerfDecodedRun, PerfSecondBucket};
+use crate::collector::perf_watcher::PerfDecodedRun;
 use crate::gui::history_shell::{find_latest_complete_run_for_scenario, HistoryShellAction};
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::official_history::{
@@ -26,7 +26,9 @@ use crate::gui::official_history::{
 use crate::gui::celebration::CelebrationFrame;
 use crate::gui::motion::{self, MotionTokens};
 use crate::gui::score_sectors::{local_pace::LocalPaceReason, Highlight, Pace, Review};
+mod curve_data;
 mod score_feedback;
+use curve_data::{build_cumulative_series, perf_axis_span, perf_totals, window_score_gain, DerivedPerfPoint, SampleKind};
 use crate::gui::sector_best::{RunHighlights, WindowHighlight, DEFAULT_WINDOW_SEC, WINDOW_SIZES};
 use crate::gui::settings::{AppSettings, ScoreCurveMode};
 use crate::gui::tabs::ActiveTabId;
@@ -442,155 +444,31 @@ fn render_degraded_tab_bar(
 // 局内逐秒曲线
 // ============================================================================
 
-/// 逐秒时间轴的真实跨度：使用实际分桶的最后一秒，绝不套用场景预算时长。
-fn perf_axis_span(decoded: &PerfDecodedRun) -> u32 {
-    decoded
-        .timeline
-        .iter()
-        .map(|b| b.sec.saturating_add(1))
-        .max()
-        .unwrap_or(0)
-        .max(1)
-}
-
-/// 整局汇总口径（优先官方汇总，缺失时才由逐秒桶求和，两者皆空则保持 0）。
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct PerfTotals {
-    fired: u32,
-    hit: u32,
-    kills: u32,
-    score: f32,
-    accuracy_pct: Option<f32>,
-}
-
-fn perf_totals(decoded: &PerfDecodedRun) -> PerfTotals {
-    let s = &decoded.summary;
-    let sum_fired: u32 = decoded.timeline.iter().map(|b| b.shots_fired).sum();
-    let sum_hit: u32 = decoded.timeline.iter().map(|b| b.shots_hit).sum();
-    let sum_kills: u32 = decoded.timeline.iter().map(|b| b.kills).sum();
-    let sum_score: f32 = decoded.timeline.iter().map(|b| b.score_delta).sum();
-
-    let fired = if s.official_shots_fired > 0 {
-        s.official_shots_fired
-    } else {
-        sum_fired
-    };
-    let hit = if s.official_shots_hit > 0 {
-        s.official_shots_hit
-    } else {
-        sum_hit
-    };
-    let kills = if s.official_kills > 0 {
-        s.official_kills
-    } else {
-        sum_kills
-    };
-    let score = if s.official_score.abs() > 1e-6 {
-        s.official_score
-    } else {
-        sum_score
-    };
-    PerfTotals {
-        fired,
-        hit,
-        kills,
-        score,
-        accuracy_pct: if fired > 0 {
-            Some(hit as f32 / fired as f32 * 100.0)
-        } else {
-            None
-        },
-    }
-}
-
-/// 单秒派生点（严格忠实于 `.perf` 桶，无开火秒不补 0% 命中率）。
-#[derive(Debug, Clone, Copy)]
-struct DerivedPerfPoint<'a> {
-    bucket: &'a PerfSecondBucket,
-    cum_score: f32,
-    active: bool,
-    recent_accuracy_pct: Option<f32>,
-}
-
-/// 按秒升序构建累计得分序列（过滤非有限值）。
-fn build_cumulative_series(decoded: &PerfDecodedRun) -> (Vec<DerivedPerfPoint<'_>>, bool, f32, f32) {
-    let mut ordered: Vec<&PerfSecondBucket> = decoded.timeline.iter().collect();
-    ordered.sort_by_key(|b| b.sec);
-
-    let mut running = 0.0_f32;
-    let mut has_score = false;
-    let mut min_score = 0.0_f32;
-    let mut max_score = 0.0_f32;
-    let mut points = Vec::with_capacity(ordered.len());
-
-    for (i, &b) in ordered.iter().enumerate() {
-        // Shot-weighted trailing three seconds; the current second must have shots.
-        let recent_accuracy_pct = (b.shots_fired > 0).then(|| {
-            let (hits, fired) = ordered[..=i].iter().rev()
-                .take_while(|prior| b.sec - prior.sec < 3)
-                .filter(|prior| prior.shots_fired > 0)
-                .fold((0u64, 0u64), |(h, f), prior|
-                    (h + u64::from(prior.shots_hit), f + u64::from(prior.shots_fired)));
-            (100.0 * hits as f64 / fired as f64) as f32
-        });
-        let delta = if b.score_delta.is_finite() {
-            b.score_delta
-        } else {
-            0.0
-        };
-        if delta.abs() > 1e-6 {
-            has_score = true;
-        }
-        running += delta;
-        min_score = min_score.min(running);
-        max_score = max_score.max(running);
-        let active = b.shots_fired > 0 || delta.abs() > 1e-6;
-        points.push(DerivedPerfPoint {
-            bucket: b,
-            cum_score: running,
-            active,
-            recent_accuracy_pct,
-        });
-    }
-
-    let (nice_min, nice_max) = nice_score_bounds(min_score, max_score);
-    (points, has_score, nice_min, nice_max)
-}
-
-/// 计算清爽的整数左轴上限（保证 0 / 25% / 50% / 75% / 100% 刻度整洁）。
-fn nice_score_bounds(min_v: f32, max_v: f32) -> (f32, f32) {
-    let lo = if min_v < -1e-3 {
-        let step = ((min_v.abs() / 4.0) / 10.0).ceil().max(1.0) * 10.0;
-        -(step * 4.0)
-    } else {
-        0.0
-    };
-    let span = (max_v - lo).max(1.0);
-    let raw_hi = if max_v <= 0.0 {
-        10.0
-    } else {
-        span * 1.07
-    };
-    let mag = 10.0_f32.powf((raw_hi.max(1.0).log10().floor() - 1.0).max(0.0));
-    let candidates = [1.0_f32, 2.0, 2.5, 4.0, 5.0, 8.0, 10.0];
-    let step = candidates
-        .iter()
-        .map(|c| c * mag)
-        .find(|&s| s >= raw_hi / 4.0)
-        .unwrap_or((raw_hi / 4.0).ceil().max(1.0));
-    let nice_span = (step * 4.0).max(4.0);
-    (lo, lo + nice_span)
-}
-
-/// 计算某时间段 `[start_sec, end_sec)` 内真实 `.perf` 桶的得分增益（缺失或全零则返回 `None`）。
-fn window_score_gain(decoded: &PerfDecodedRun, start_sec: usize, end_sec: usize) -> Option<f32> {
-    let sum: f32 = decoded
-        .timeline
-        .iter()
-        .filter(|b| (start_sec..end_sec).contains(&(b.sec as usize)) && b.score_delta.is_finite())
-        .map(|b| b.score_delta)
-        .sum();
-    (sum > 0.05).then_some(sum)
+fn paint_official_perf_totals(ui: &mut egui::Ui, lang: UiLang, decoded: &PerfDecodedRun) {
+    let totals = perf_totals(decoded);
+    let agg = vec![
+        (
+            tr(lang, "开火", "Shots").to_string(),
+            totals.fired.to_string(),
+        ),
+        (tr(lang, "命中", "Hits").to_string(), totals.hit.to_string()),
+        (
+            tr(lang, "命中率", "Accuracy").to_string(),
+            totals
+                .accuracy_pct
+                .map(|a| format!("{:.1}%", a))
+                .unwrap_or_else(|| "—".to_string()),
+        ),
+        (
+            tr(lang, "击杀", "Kills").to_string(),
+            totals.kills.to_string(),
+        ),
+        (
+            tr(lang, "总分", "Score").to_string(),
+            format!("{:.1}", totals.score),
+        ),
+    ];
+    paint_metric_strip(ui, &agg);
 }
 
 /// 图例开关胶囊（对齐原型 `.lg-pill`）。
@@ -808,30 +686,7 @@ pub(crate) fn render_in_run_perf_curve_with_frame(
 
         if !decoded.has_timed_events || decoded.timeline.is_empty() {
             if is_official_only {
-                let totals = perf_totals(decoded);
-                let agg = vec![
-                    (
-                        tr(lang, "开火", "Shots").to_string(),
-                        totals.fired.to_string(),
-                    ),
-                    (tr(lang, "命中", "Hits").to_string(), totals.hit.to_string()),
-                    (
-                        tr(lang, "命中率", "Accuracy").to_string(),
-                        totals
-                            .accuracy_pct
-                            .map(|a| format!("{:.1}%", a))
-                            .unwrap_or_else(|| "—".to_string()),
-                    ),
-                    (
-                        tr(lang, "击杀", "Kills").to_string(),
-                        totals.kills.to_string(),
-                    ),
-                    (
-                        tr(lang, "总分", "Score").to_string(),
-                        format!("{:.1}", totals.score),
-                    ),
-                ];
-                paint_metric_strip(ui, &agg);
+                paint_official_perf_totals(ui, lang, decoded);
                 ui.add_space(6.0);
             }
             ui.horizontal_wrapped(|ui| {
@@ -903,10 +758,16 @@ pub(crate) fn render_in_run_perf_curve_with_frame(
             ui.spacing_mut().item_spacing = Vec2::new(7.0, 5.0);
             render_mini_pill(
                 ui,
-                &match lang {
-                    UiLang::Zh => format!("官方 .perf 逐秒 · 有效 {active_secs}s / {span_sec}s"),
-                    UiLang::En => {
-                        format!("Official .perf · {active_secs}s / {span_sec}s active")
+                &if decoded.tick_coverage != crate::collector::perf_watcher::TickCoverage::Independent {
+                    let n = decoded.score_coverage.iter().take(span_sec as usize).filter(|&&v| v).count();
+                    match lang {
+                        UiLang::Zh => format!("官方 .perf · {span_sec}s 内有 {n} 个采样点"),
+                        UiLang::En => format!("Official .perf · {n} samples in {span_sec}s"),
+                    }
+                } else {
+                    match lang {
+                        UiLang::Zh => format!("官方 .perf 逐秒 · 有效 {active_secs}s / {span_sec}s"),
+                        UiLang::En => format!("Official .perf · {active_secs}s / {span_sec}s active"),
                     }
                 },
                 palette::TEXT_SECONDARY,
@@ -1017,30 +878,7 @@ pub(crate) fn render_in_run_perf_curve_with_frame(
 
         if is_official_only {
             ui.add_space(6.0);
-            let totals = perf_totals(decoded);
-            let agg = vec![
-                (
-                    tr(lang, "开火", "Shots").to_string(),
-                    totals.fired.to_string(),
-                ),
-                (tr(lang, "命中", "Hits").to_string(), totals.hit.to_string()),
-                (
-                    tr(lang, "命中率", "Accuracy").to_string(),
-                    totals
-                        .accuracy_pct
-                        .map(|a| format!("{:.1}%", a))
-                        .unwrap_or_else(|| "—".to_string()),
-                ),
-                (
-                    tr(lang, "击杀", "Kills").to_string(),
-                    totals.kills.to_string(),
-                ),
-                (
-                    tr(lang, "总分", "Score").to_string(),
-                    format!("{:.1}", totals.score),
-                ),
-            ];
-            paint_metric_strip(ui, &agg);
+            paint_official_perf_totals(ui, lang, decoded);
         }
 
         ui.add_space(6.0);
@@ -1938,11 +1776,11 @@ fn paint_perf_curve_canvas(
         painter.text(
             plot.center(),
             Align2::CENTER_CENTER,
-            tr(
-                lang,
-                "本局每秒均无开火记录，无命中率可绘制",
-                "No shots were fired in any second — nothing to plot",
-            ),
+            if series.iter().any(|p| p.sample != SampleKind::Second) {
+                tr(lang, "没有可核验的命中率窗口", "No verified accuracy windows")
+            } else {
+                tr(lang, "本局每秒均无开火记录，无命中率可绘制", "No shots were fired in any second — nothing to plot")
+            },
             FontId::proportional(11.5),
             palette::TEXT_MUTED,
         );
@@ -2109,7 +1947,10 @@ fn point_at_second<'a, 'b>(series: &'a [DerivedPerfPoint<'b>], sec: u32) -> Opti
 }
 
 fn hover_lines(pt: &DerivedPerfPoint<'_>, header: String, has_score_series: bool, lang: UiLang) -> Vec<String> {
-    if !pt.active {
+    if pt.sample == SampleKind::Missing {
+        return vec![header, tr(lang, "本秒没有独立采样", "No separate sample for this second").into()];
+    }
+    if !pt.active && pt.sample == SampleKind::Second {
         vec![
             header,
             tr(
@@ -2125,22 +1966,21 @@ fn hover_lines(pt: &DerivedPerfPoint<'_>, header: String, has_score_series: bool
             .accuracy_pct
             .map(|a| format!("{a:.0}%"))
             .unwrap_or_else(|| "—".to_string());
-        let line1 = if has_score_series {
-            match lang {
-                UiLang::Zh => format!("得分 {:.1} · 本秒 {acc_txt}", pt.cum_score),
-                UiLang::En => format!("Score {:.1} · This sec {acc_txt}", pt.cum_score),
-            }
+        let label = if pt.sample == SampleKind::AfterGap {
+            tr(lang, "采样合计", "Sample total")
         } else {
-            match lang {
-                UiLang::Zh => format!("本秒命中率 {acc_txt}"),
-                UiLang::En => format!("This sec {acc_txt}"),
-            }
+            tr(lang, "本秒", "This sec")
+        };
+        let line1 = if has_score_series {
+            format!("{} {:.1} · {label} {acc_txt}", tr(lang, "得分", "Score"), pt.cum_score)
+        } else {
+            format!("{label} {acc_txt}")
         };
         let window_txt = pt.recent_accuracy_pct.map(|a| format!("{a:.1}%")).unwrap_or_else(|| "—".into());
         let window_label = format!("{} {window_txt}", tr(lang, "近 3 秒命中率", "3s accuracy"));
         let line2 = match lang {
             UiLang::Zh => format!(
-                "本秒击杀 {} · {}/{}",
+                "{label}击杀 {} · {}/{}",
                 pt.bucket.kills, pt.bucket.shots_hit, pt.bucket.shots_fired
             ),
             UiLang::En => format!(
@@ -2148,7 +1988,11 @@ fn hover_lines(pt: &DerivedPerfPoint<'_>, header: String, has_score_series: bool
                 pt.bucket.kills, pt.bucket.shots_hit, pt.bucket.shots_fired
             ),
         };
-        vec![header, line1, window_label, line2]
+        let mut lines = vec![header, line1, window_label, line2];
+        if pt.sample == SampleKind::AfterGap {
+            lines.push(tr(lang, "前一秒未采样，不能拆分为逐秒计数", "Prior sample missing; cannot split counts by second").into());
+        }
+        lines
     }
 }
 
@@ -2412,40 +2256,9 @@ mod tests {
         compute_capabilities, compute_dual_pb, RunEvidence, RunId,
     };
     use crate::gui::theme::configure_visuals_and_fonts;
-    use crate::types::OfficialPerfSummary;
+    use super::curve_data::fixtures::{bucket, decoded_with};
     use eframe::egui::Rect;
     use std::path::PathBuf;
-
-    fn bucket(sec: u32, fired: u32, hit: u32, kills: u32, delta: f32) -> PerfSecondBucket {
-        PerfSecondBucket {
-            sec,
-            shots_fired: fired,
-            shots_hit: hit,
-            shots_missed: fired.saturating_sub(hit),
-            kills,
-            score_delta: delta,
-            accuracy_pct: (fired > 0).then(|| hit as f32 / fired as f32 * 100.0),
-        }
-    }
-
-    fn decoded_with(timeline: Vec<PerfSecondBucket>, duration: f64, scale: f32) -> PerfDecodedRun {
-        PerfDecodedRun {
-            summary: OfficialPerfSummary {
-                duration_sec: duration,
-                ..Default::default()
-            },
-            has_timed_events: !timeline.is_empty(),
-            timeline,
-            minute_clock: Default::default(),
-            score_budget: None,
-            complete_score_ticks: false,
-            score_last_tick: 0.,
-            recorded_score: true,
-            score_coverage: vec![],
-            time_scale: scale,
-            observed_last_wall_sec: 0.0,
-        }
-    }
 
     fn mk_row(
         id: RunId,
@@ -2485,52 +2298,6 @@ mod tests {
     }
 
     #[test]
-    fn axis_span_follows_recorded_seconds_not_declared_duration() {
-        // 0.75x SlowMo 局：官方 declaration 是 100s，但实际只记录到 59 秒桶
-        let timeline: Vec<_> = (0..60).map(|s| bucket(s, 2, 1, 0, 1.0)).collect();
-        let mut decoded = decoded_with(timeline, 100.0, 0.75);
-        decoded.observed_last_wall_sec = 60.006; // end-of-second export jitter
-        assert_eq!(perf_axis_span(&decoded), 60);
-
-        // 中间存在空洞（第 10~19 秒无记录）时，跨度仍按最后记录到的秒数
-        let gapped: Vec<_> = (0..10)
-            .chain(20..30)
-            .map(|s| bucket(s, 1, 1, 0, 0.5))
-            .collect();
-        let decoded = decoded_with(gapped, 30.0, 1.0);
-        assert_eq!(perf_axis_span(&decoded), 30);
-
-        // 空时间轴必须退化为 1，绝不出现 0 或除零
-        let decoded = decoded_with(Vec::new(), 60.0, 1.0);
-        assert_eq!(perf_axis_span(&decoded), 1);
-    }
-
-    #[test]
-    fn totals_prefer_official_summary_then_fall_back_to_timeline() {
-        let timeline = vec![bucket(0, 3, 2, 1, 10.0), bucket(1, 5, 1, 0, 4.0)];
-        let mut decoded = decoded_with(timeline, 60.0, 1.0);
-        // 官方汇总缺失时由逐秒桶求和
-        let t = perf_totals(&decoded);
-        assert_eq!((t.fired, t.hit, t.kills), (8, 3, 1));
-        assert!((t.score - 14.0).abs() < 1e-4);
-        assert!((t.accuracy_pct.unwrap() - 37.5).abs() < 1e-4);
-
-        // 官方汇总存在时以官方为准，不被逐秒桶覆盖
-        decoded.summary.official_shots_fired = 10;
-        decoded.summary.official_shots_hit = 5;
-        decoded.summary.official_kills = 2;
-        decoded.summary.official_score = 66.5;
-        let t = perf_totals(&decoded);
-        assert_eq!((t.fired, t.hit, t.kills), (10, 5, 2));
-        assert!((t.score - 66.5).abs() < 1e-4);
-        assert!((t.accuracy_pct.unwrap() - 50.0).abs() < 1e-4);
-
-        // 零开火局绝不编造 0% 命中率
-        let empty = decoded_with(vec![bucket(0, 0, 0, 0, 0.0)], 60.0, 1.0);
-        assert!(perf_totals(&empty).accuracy_pct.is_none());
-    }
-
-    #[test]
     fn hover_reports_raw_and_weighted_accuracy_without_snapping_over_gaps() {
         let decoded = decoded_with(vec![
             bucket(0, 2, 2, 0, 3.0), bucket(1, 0, 0, 0, 0.0), bucket(2, 4, 3, 1, 7.5),
@@ -2546,6 +2313,47 @@ mod tests {
         let en = hover_lines(point, format_mmss(2), has_score, UiLang::En);
         assert!(en.iter().any(|s| s.contains("This sec 75%")));
         assert!(en.iter().any(|s| s.contains("3s accuracy 83.3%")));
+    }
+
+    #[test]
+    fn sparse_chart_preserves_raw_counts_without_calling_them_single_second_events() {
+        use crate::collector::perf_watcher::TickCoverage;
+        let mut d = decoded_with(vec![
+            bucket(0, 0, 0, 0, 0.), bucket(1, 4, 2, 1, 6.), bucket(2, 2, 1, 0, 3.),
+            bucket(3, 2, 2, 0, 3.), bucket(4, 1, 1, 0, 3.), bucket(5, 0, 0, 0, 0.),
+        ], 6., 1.);
+        // The first actual native sample spans two seconds. Compare only what
+        // can be known at *both* endpoints, even when the whole round reconciles.
+        d.score_coverage = vec![false, true, true, true, true, true];
+        d.tick_coverage = TickCoverage::Reconciled;
+        let (series, _, _, _) = build_cumulative_series(&d);
+        let text = |sec: usize, lang| hover_lines(&series[sec], String::new(), true, lang).join(" ");
+        let missing = text(0, UiLang::Zh);
+        assert!(missing.contains("没有独立采样") && !missing.contains("无开火"));
+        let combined = text(1, UiLang::Zh);
+        assert!(combined.contains("采样合计 50%") && combined.contains("2/4"));
+        assert!(!combined.contains("本秒"));
+        assert!(text(1, UiLang::En).contains("cannot split counts by second"));
+        assert_eq!(series[1].cum_score, 6.0);
+        assert_eq!(series[2].recent_accuracy_pct, Some(50.)); // [0,3)
+        assert_eq!(series[3].recent_accuracy_pct, None);     // [1,4) cuts the first sample
+        assert_eq!(series[4].recent_accuracy_pct, Some(80.)); // [2,5)
+        assert!(text(5, UiLang::Zh).contains("无开火"));    // observed, genuinely quiet
+        assert_eq!(window_score_gain(&d, 0, 3), Some(9.));
+        assert_eq!(window_score_gain(&d, 1, 4), None);
+
+        d.tick_coverage = TickCoverage::Unverified;
+        let (points, _, _, _) = build_cumulative_series(&d);
+        assert_eq!(points[2].recent_accuracy_pct, None); // no independent pair proof
+        assert_eq!(points[4].recent_accuracy_pct, Some(80.));
+        assert_eq!(window_score_gain(&d, 0, 3), None);
+        assert_eq!(window_score_gain(&d, 2, 5), Some(9.));
+        // Irregular point events aren't native snapshots. Gaps do not imply merged counts.
+        d.tick_coverage = TickCoverage::Independent;
+        let (points, _, _, _) = build_cumulative_series(&d);
+        let raw = hover_lines(&points[1], String::new(), true, UiLang::En).join(" ");
+        assert!(raw.contains("This sec 50%") && !raw.contains("Sample total"));
+        assert_eq!(points[3].recent_accuracy_pct, Some(62.5)); // 5 hits / 8 observed shots
     }
 
     #[test]
@@ -2704,59 +2512,6 @@ mod tests {
         ));
         let target = find_latest_complete_run_for_scenario(&rows, "pasu").unwrap();
         assert_eq!(target.id, RunId::Telemetry(PathBuf::from("c2.json")));
-    }
-
-    #[test]
-    fn build_cumulative_series_accumulates_score_and_preserves_silent_gaps() {
-        let timeline = vec![
-            bucket(2, 2, 2, 1, 10.0),
-            bucket(0, 3, 2, 1, 12.5),
-            bucket(1, 0, 0, 0, 0.0),
-        ];
-        let decoded = decoded_with(timeline, 3.0, 1.0);
-        let (series, has_score, min_s, max_s) = build_cumulative_series(&decoded);
-        assert!(has_score);
-        assert_eq!(series.len(), 3);
-        assert_eq!(series[0].bucket.sec, 0);
-        assert!(series[0].active);
-        assert!((series[0].cum_score - 12.5).abs() < 1e-4);
-        assert_eq!(series[1].bucket.sec, 1);
-        assert!(!series[1].active, "零开火且零增分秒必须标记为非活跃");
-        assert!(
-            (series[1].cum_score - 12.5).abs() < 1e-4,
-            "静默秒累计得分保持延续，绝不归零"
-        );
-        assert_eq!(series[2].bucket.sec, 2);
-        assert!(series[2].active);
-        assert!((series[2].cum_score - 22.5).abs() < 1e-4);
-        assert!(min_s <= 0.0 && max_s >= 22.5);
-    }
-
-    #[test]
-    fn trailing_accuracy_weights_shots_not_percentages_and_keeps_gaps_empty() {
-        let decoded = decoded_with(vec![
-            bucket(0, 1, 0, 0, 0.), bucket(1, 9, 9, 0, 0.),
-            bucket(2, 0, 0, 0, 0.), bucket(3, 1, 0, 0, 0.),
-            bucket(7, 2, 1, 0, 0.)], 8., 1.);
-        let (points, _, _, _) = build_cumulative_series(&decoded);
-        assert_eq!(points.iter().map(|p| p.recent_accuracy_pct).collect::<Vec<_>>(),
-            [Some(0.), Some(90.), None, Some(90.), Some(50.)]);
-        assert_eq!(points[1].bucket.accuracy_pct, Some(100.)); // hover keeps raw data
-    }
-
-    #[test]
-    fn window_score_gain_returns_none_when_zero_and_sums_range_honestly() {
-        let timeline = vec![
-            bucket(0, 2, 2, 1, 5.0),
-            bucket(1, 0, 0, 0, 0.0),
-            bucket(2, 3, 2, 2, 12.25),
-            bucket(3, 1, 1, 1, 4.0),
-        ];
-        let decoded = decoded_with(timeline, 4.0, 1.0);
-        assert_eq!(window_score_gain(&decoded, 1, 2), None);
-        assert_eq!(window_score_gain(&decoded, 10, 13), None);
-        let sum = window_score_gain(&decoded, 0, 3).expect("range gain");
-        assert!((sum - 17.25).abs() < 1e-4);
     }
 
     #[test]
@@ -3468,4 +3223,63 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn overlapping_winning_evidence_shares_a_card_and_retains_exact_localized_focus() {
+        use crate::gui::score_sectors::HighlightKind;
+        let row = mk_row(RunId::Official("shared-stint".into()), "QA", 5000, 60., DisplaySourceBadge::OfficialPerf);
+        for lang in [UiLang::Zh, UiLang::En] {
+            // The all-time record is 40–60. Test identical, exactly 75%, below 75%, and disjoint.
+            for (win, merged, separate_link) in [
+                ((40, 60), true, false), ((45, 60), true, true),
+                ((46, 60), false, false), ((11, 18), false, false),
+            ] {
+                let mut r = synthetic_pb();
+                let w = r.winning_sector.as_mut().unwrap();
+                (w.start, w.end) = win;
+                for (kind,start,end) in [(HighlightKind::Recent, 1, 3), (HighlightKind::Exceptional, 4, 6)] {
+                    let mut h = r.record_stint.as_ref().unwrap().clone();
+                    h.kind = kind;
+                    (h.start, h.end) = (start, end);
+                    r.highlights.push(h);
+                }
+                let ctx = egui::Context::default();
+                configure_visuals_and_fonts(&ctx);
+                let draw = |events| {
+                    let mut focus = None;
+                    let frame = ctx.run(egui::RawInput { events,
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(820., 1800.))),
+                        ..Default::default()
+                    }, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            focus = score_feedback::render(ui, lang, &row, Some(&r), None);
+                        });
+                    });
+                    let labels: Vec<_> = frame.shapes.into_iter().filter_map(|s| match s.shape {
+                        egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.galley.rect.translate(t.pos.to_vec2()).center())),
+                        _ => None,
+                    }).collect();
+                    (focus, labels)
+                };
+                draw(vec![]);
+                let (focus, labels) = draw(vec![]);
+                assert_eq!(focus, Some((40, 60)));
+                let all = labels.iter().map(|(s,_)| s.as_str()).collect::<Vec<_>>().join("\n");
+                assert!(all.contains(tr(lang,"历史赛段新纪录","New all-time stint")));
+                assert!(all.contains(tr(lang,"制胜赛段","Winning sector")) && all.contains("66.7%"));
+                assert!(all.contains(tr(lang,"近期赛段新纪录","New recent stint")));
+                assert_eq!(all.contains(tr(lang,"卓越赛段","Exceptional stint")), merged,
+                    "a separate winning sector takes a slot; a merged one leaves room");
+                assert_eq!(labels.iter().filter(|(s,_)| s == tr(lang,"在曲线上定位","Locate on curve")).count(), 3);
+                let distinct = labels.iter().find(|(s,_)| s == tr(lang,"定位制胜赛段","Locate winning sector"));
+                assert_eq!(distinct.is_some(), separate_link);
+                if let Some((_,pos)) = distinct {
+                    let click = |pressed| egui::Event::PointerButton { pos: *pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                    draw(vec![egui::Event::PointerMoved(*pos),click(true)]);
+                    assert_eq!(draw(vec![click(false)]).0, Some(win));
+                    assert_eq!(draw(vec![]).0, Some(win));
+                }
+            }
+        }
+    }
+
 }

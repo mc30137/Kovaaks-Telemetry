@@ -753,18 +753,29 @@ impl OfficialHistoryManager {
         let Some(key) = official_file_key(path) else {
             return parse_perf_protobuf_with_timeline(path);
         };
-        if let Some(pos) = self.timeline_lru.iter().position(|(k, _)| k == &key) {
+        let mut decoded = if let Some(pos) = self.timeline_lru.iter().position(|(k, _)| k == &key) {
             let entry = self.timeline_lru.remove(pos).expect("valid index");
             let res = entry.1.clone();
             self.timeline_lru.push_front(entry);
-            return res;
+            res
+        } else {
+            let res = parse_perf_protobuf_with_timeline(path);
+            self.timeline_lru.push_front((key.clone(), res.clone()));
+            self.timeline_lru.truncate(PERF_TIMELINE_LRU_CAP);
+            res
+        }?;
+        // Bind the chart to this decoded file and the latest indexed CSV pair.
+        // Never cache the pairing certificate with the .perf alone.
+        use crate::collector::perf_watcher::TickCoverage;
+        if decoded.tick_coverage == TickCoverage::Unverified {
+            let pair = stem_from_official_file(path).and_then(|(stem, _)| self.file_cache.get(&stem));
+            if pair.is_some_and(|p| p.perf_meta.as_ref() == Some(&key)
+                && p.score_trace.as_ref().is_some_and(|t| t.reconciled_ticks()))
+            {
+                decoded.tick_coverage = TickCoverage::Reconciled;
+            }
         }
-        let decoded = parse_perf_protobuf_with_timeline(path);
-        self.timeline_lru.push_front((key, decoded.clone()));
-        while self.timeline_lru.len() > PERF_TIMELINE_LRU_CAP {
-            self.timeline_lru.pop_back();
-        }
-        decoded
+        Ok(decoded)
     }
 
     /// 返回当前已缓存路径集合，供测试验证热刷新不重复解码。
@@ -1461,6 +1472,92 @@ mod tests {
         assert_eq!(dec2, 0, "未变更文件的热刷新必须零解码");
         let pair2 = r2.iter().find(|r| r.stem == pair_stem).expect("热刷新后配对组仍须存在");
         assert!((pair2.summary.official_score - 123.0).abs() < 1e-4);
+    }
+
+    /// Exercise the same paired-file scan/cached trace used by History → Current run.
+    /// Each missing native tick is either quiet or included in the following total.
+    #[test]
+    fn sparse_end_ticks_recover_whole_sectors_without_inventing_interior_scores() {
+        let tmp = StagingTempDir::with_prefix("kw-sparse-sectors-").unwrap();
+        let perf = tmp.path().join("performance");
+        let stats = tmp.path().join("stats");
+        fs::create_dir_all(&perf).unwrap();
+        fs::create_dir_all(&stats).unwrap();
+        let scan = |missing: &[usize], jitter: f32, counts: &str, pauses: &str, score: u32| {
+            let mut events = vec![];
+            let mut pending = 0u32;
+            for i in 0..60 {
+                pending += 1;
+                if !missing.contains(&i) {
+                    // A single off-grid tick elsewhere disqualifies interval recovery,
+                    // but must not make a possibly merged opening bucket independent.
+                    let phase = if i == 10 { jitter } else { 0.972 };
+                    events.push((i as f32 + phase, pending, pending, 0, pending, pending as f32 * 5.0));
+                    pending = 0;
+                }
+            }
+            fs::write(perf.join("Sparse Performance.perf"), perf_blob("Sparse", 60., 1., &events)).unwrap();
+            fs::write(stats.join("Sparse Stats.csv"), format!(
+                "Scenario,Sparse\nScore,{score}\nChallenge Start,12:00:00.000\nChallenge End,12:01:00.000\n{counts}{pauses}"
+            )).unwrap();
+            scan_official_dirs_incremental(&perf, &stats, &HashMap::new()).0.pop().unwrap().score_trace
+        };
+        let counts = "Hit Count,60\nMiss Count,0\n";
+        let no_pause = "Pause Count,0\nPause Duration,0\n";
+        let r = scan(&[0, 24], 0.972, counts, no_pause, 300).unwrap();
+        for (a, b) in [(0, 20), (20, 40), (40, 60), (0, 2), (24, 26), (2, 24)] {
+            assert!(r.covers(a, b), "both endpoints are certified: {a}..{b}");
+            assert_eq!(r.delta(a, b), (b - a) as f64 * 5.0);
+        }
+        for (a, b) in [(0, 1), (1, 2), (24, 25), (25, 26), (1, 20)] {
+            assert!(!r.covers(a, b), "never split a merged bucket: {a}..{b}");
+        }
+        assert!(!r.fully_sampled(), "a known total does not certify peak hold or all-second calibration");
+        // Missing sector boundary: neither adjacent third may borrow points from the other.
+        let r = scan(&[19], 0.972, counts, no_pause, 300).unwrap();
+        assert!(!r.covers(0, 20) && !r.covers(20, 40));
+        assert!(r.covers(0, 40) && r.covers(40, 60));
+        // Unknown or contradictory evidence: never upgrade the original partial record.
+        for (missing, jitter, bad_counts) in [
+            (vec![0], 0.972, "Hit Count,59\nMiss Count,0\n"),
+            (vec![0], 0.972, "Hit Count,60\nHit Count,60\nMiss Count,0\n"),
+            (vec![0], 0.972, ""),
+            (vec![0, 1], 0.972, counts),
+            (vec![0], 0.30, counts),
+        ] {
+            let r = scan(&missing, jitter, bad_counts, no_pause, 300).unwrap();
+            assert!(!r.covers(0, 20));
+            assert!(!r.covers(1, 2), "second alone may contain both opening seconds");
+            assert!(r.covers(40, 60), "unrelated observed sector remains usable");
+        }
+        assert!(scan(&[0], 0.972, counts, "Pause Count,1\nPause Duration,2\n", 300).is_none());
+        assert!(scan(&[0], 0.972, counts, no_pause, 299).is_none());
+    }
+
+    #[test]
+    fn chart_refresh_reuses_raw_timeline_but_not_a_stale_pair_certificate() {
+        use crate::collector::perf_watcher::TickCoverage;
+        let tmp = StagingTempDir::with_prefix("kw-chart-proof-").unwrap();
+        let perf_dir = tmp.path().join("perf");
+        let stats_dir = tmp.path().join("stats");
+        fs::create_dir_all(&perf_dir).unwrap();
+        fs::create_dir_all(&stats_dir).unwrap();
+        let perf = perf_dir.join("Sparse Performance.perf");
+        let csv = stats_dir.join("Sparse Stats.csv");
+        let events: Vec<_> = (1..60).map(|i| {
+            let n = if i == 1 { 2 } else { 1 };
+            (i as f32 + 0.972, n, n, 0, n, n as f32 * 5.)
+        }).collect();
+        fs::write(&perf, perf_blob("Sparse", 60., 1., &events)).unwrap();
+        let mut m = OfficialHistoryManager::default();
+        assert_eq!(m.load_perf_timeline(&perf).unwrap().tick_coverage, TickCoverage::Unverified);
+        fs::write(&csv, "Scenario,Sparse\nScore,300\nChallenge Start,12:00:00.000\nChallenge End,12:01:00.000\nHit Count,60\nMiss Count,0\nPause Count,0\nPause Duration,0\n").unwrap();
+        m.file_cache = scan_official_dirs_incremental(&perf_dir, &stats_dir, &m.file_cache).1;
+        assert_eq!(m.load_perf_timeline(&perf).unwrap().tick_coverage, TickCoverage::Reconciled);
+        fs::remove_file(csv).unwrap();
+        m.file_cache = scan_official_dirs_incremental(&perf_dir, &stats_dir, &m.file_cache).1;
+        assert_eq!(m.load_perf_timeline(&perf).unwrap().tick_coverage, TickCoverage::Unverified);
+        assert_eq!(m.timeline_lru.len(), 1);
     }
 
     #[test]

@@ -1,4 +1,6 @@
 //! Presentation only: qualifying, ordering, deduplication and cooldowns belong to the model.
+mod cards;
+
 use super::{pace_label, palette, tr, HistoryRunRow, Review, UiLang};
 use crate::gui::data::format_epoch_ms_short_local as when;
 use crate::gui::score_sectors::{
@@ -9,7 +11,7 @@ use crate::gui::{
     celebration::{CelebrationFrame, CelebrationMode, CelebrationThresholds, CelebrationTier},
     motion::{self, MotionTokens},
     theme::{semibold_font, type_scale, RichTextExt},
-    widgets::{lerp_color, paint_left_accent_bar, show_inset},
+    widgets::{lerp_color, show_inset},
 };
 use eframe::egui;
 
@@ -508,88 +510,6 @@ fn sector_card(
     );
 }
 
-fn locate_button(ui: &mut egui::Ui, lang: UiLang, selected: bool) -> bool {
-    let (fill, border, text) = if selected {
-        (palette::accent_soft(46), palette::accent_soft(130), palette::TEXT_PRIMARY)
-    } else {
-        (palette::BG_PANEL, palette::BORDER, palette::TEXT_SECONDARY)
-    };
-    let label = tr(lang, "在曲线上定位", "Locate on curve");
-    let font = semibold_font(ui.ctx(), type_scale::FOOTNOTE);
-    let galley = ui.painter().layout_no_wrap(label.into(), font, text);
-    let size = egui::vec2(galley.size().x + 16., 22.);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    ui.painter().rect(rect.shrink(0.5), 6., fill, egui::Stroke::new(1., border));
-    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, text);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-}
-
-fn event_card(
-    ui: &mut egui::Ui,
-    lang: UiLang,
-    text: &str,
-    note: Option<String>,
-    color: egui::Color32,
-    locate: Option<bool>,
-    record: bool,
-) -> bool {
-    let mut clicked = false;
-    let frame = if record {
-        egui::Frame::none()
-            .fill(palette::tint(palette::RECORD_PURPLE, 22))
-            .stroke(egui::Stroke::new(
-                1.,
-                palette::tint(palette::RECORD_PURPLE, 110),
-            ))
-            .inner_margin(egui::Margin::symmetric(12., 8.))
-    } else {
-        egui::Frame::none()
-            .fill(palette::BG_CARD_ALT)
-            .inner_margin(egui::Margin {
-                left: 16.,
-                right: 10.,
-                top: 3.,
-                bottom: 3.,
-            })
-    };
-    let rect = frame
-        .rounding(7.)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 1.;
-            let (title, body) = text.split_once('\n').unwrap_or((text, ""));
-            let size = if record {
-                type_scale::SECTION_TITLE
-            } else {
-                type_scale::BODY
-            };
-            ui.label(egui::RichText::new(title).size(size).bold().color(color));
-            if !body.is_empty() {
-                let body = egui::RichText::new(body);
-                ui.label(if record { body.size(16.).bold() } else { body });
-            }
-            ui.horizontal_wrapped(|ui| {
-                if let Some(selected) = locate {
-                    clicked = locate_button(ui, lang, selected);
-                }
-                if let Some(note) = note {
-                    ui.weak(note);
-                }
-            });
-        })
-        .response
-        .rect;
-    if record {
-        let start = rect.left_top() + egui::vec2(2., 6.);
-        let end = rect.left_bottom() + egui::vec2(2., -6.);
-        ui.painter()
-            .line_segment([start, end], egui::Stroke::new(3.5, super::BRIGHT_PURPLE));
-    } else {
-        paint_left_accent_bar(ui, rect, color);
-    }
-    clicked
-}
-
 // One focus across the currently presented events; a record sourced from another run
 // is never drawn on this trace. The key follows the run, not the row's list position.
 pub(super) fn render(
@@ -626,90 +546,14 @@ pub(super) fn render(
         });
     }
     let key = ui.make_persistent_id(("score-stint-focus", &row.id));
-    let is_drawable = |h: &Highlight| {
-        h.at == row.epoch_ms && h.start < h.end && !matches!(h.kind, HighlightKind::Progress(_))
-    };
-    // A long aligned record can be absent from the overlap-filtered event list.
-    let record = r
-        .record_stint
-        .as_ref()
-        .filter(|h| h.kind == HighlightKind::AllTime && is_drawable(h));
-    let events: Vec<_> = record
-        .into_iter()
-        .chain(r.highlights.iter().filter(|h| {
-            h.kind != HighlightKind::AllTime
-                && (h.kind != HighlightKind::Overall || r.overall_pb.is_none())
-        }))
-        .take(3 - usize::from(r.winning_sector.is_some()))
-        .collect();
-    let win = r.winning_sector.map(|w| (w.start, w.end));
-    let ranges: Vec<_> = events
-        .iter()
-        .map(|h| is_drawable(h).then_some((h.start, h.end)))
-        .chain(win.map(Some))
-        .collect();
-    let mut selected = ui
-        .ctx()
-        .data(|d| d.get_temp::<(usize, usize)>(key))
-        .filter(|range| {
-            ranges.contains(&Some(*range))
-                || r.highlights.iter().any(|h| {
-                    h.kind == HighlightKind::Overall && is_drawable(h) && (h.start, h.end) == *range
-                })
-        })
-        .or_else(|| record.map(|h| (h.start, h.end)))
-        .or(win)
-        .or_else(|| ranges.iter().flatten().next().copied());
-    let mut locate = |ui: &mut egui::Ui, text: &str, note, color, range: Option<(usize, usize)>, record| {
-        if event_card(
-            ui,
-            lang,
-            text,
-            note,
-            color,
-            range.map(|v| Some(v) == selected),
-            record,
-        ) {
-            selected = range;
-            if let Some(range) = range {
-                ui.ctx().data_mut(|d| d.insert_temp(key, range));
-            }
-        }
-    };
-    let previous_spacing = ui.spacing().item_spacing.y;
-    ui.spacing_mut().item_spacing.y = 4.;
-    for (h, range) in events.iter().zip(&ranges) {
-        let Some(text) = event_text(lang, r, h) else {
-            continue;
-        };
-        let note = h
-            .source
-            .as_ref()
-            .and_then(|s| record_note(lang, s, h.at, h.score));
-        let color = match h.kind {
-            HighlightKind::AllTime | HighlightKind::Fixed(_) => palette::RECORD_PURPLE,
-            HighlightKind::Exceptional | HighlightKind::Bottleneck => palette::PACE_YELLOW,
-            _ => palette::PACE_GREEN,
-        };
-        locate(ui, &text, note, color, *range, h.kind == HighlightKind::AllTime);
-    }
-    if let Some(w) = r.winning_sector {
-        let text = match lang {
-            UiLang::Zh => format!("制胜赛段 · 相对原 PB  {}–{} 秒\n本局 {:.2} · 原 PB {:.2} · 净胜 {:+.2} 分，占总优势 {:+.2} 分的 {:.1}%",
-                w.start,w.end,w.current_pts,w.prior_pb_pts,w.advantage,w.total_pb_margin,w.share*100.),
-            UiLang::En => format!("Winning sector · vs previous PB  {}–{}s\nNow {:.2} · previous PB {:.2} · {:+.2} pts, {:.1}% of the total gain ({:+.2} pts)",
-                w.start,w.end,w.current_pts,w.prior_pb_pts,w.advantage,w.share*100.,w.total_pb_margin),
-        };
-        locate(ui, &text, None, palette::ACC_CYAN, win, false);
-    }
-    ui.spacing_mut().item_spacing.y = previous_spacing;
+    let mut selected = cards::render(ui, lang, r, row.epoch_ms, key);
     egui::CollapsingHeader::new(tr(lang,"纪录来源与长期趋势","Record sources and long-term trends"))
         .id_source(("score-feedback-evidence",&row.id)).show(ui,|ui| show_inset(ui, |ui|{
         if let Some(overall) = r.highlights.iter().find(|h| h.kind == HighlightKind::Overall) {
             if let Some(text) = event_text(lang, r, overall) {
                 ui.label(text);
             }
-            if is_drawable(overall) && ui.selectable_label(
+            if cards::drawable_range(overall, row.epoch_ms).is_some() && ui.selectable_label(
                 selected == Some((overall.start, overall.end)),
                 tr(lang, "定位整局", "Locate full run"),
             ).clicked() {

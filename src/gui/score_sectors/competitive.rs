@@ -59,7 +59,7 @@ impl Support {
                         sum += r.delta(a, j)
                     }
                 }
-                if n < MIN_PRIOR || !greater(cur.delta(a, j), sum / n as f64) {
+                if !cur.covers(a, j) || n < MIN_PRIOR || !greater(cur.delta(a, j), sum / n as f64) {
                     limit[a] = j - 1
                 }
             }
@@ -97,7 +97,7 @@ impl<'a> Exceptional<'a> {
     }
     fn new(past: &'a [Run], d: usize, stop: &AtomicBool) -> Option<Self> {
         let (full, partial): (Vec<_>, Vec<_>) =
-            past.iter().map(|(_, r)| r).partition(|r| r.covers(0, d));
+            past.iter().map(|(_, r)| r).partition(|r| r.fully_sampled());
         let n = full.len();
         let m = d * (d + 1) / 2;
         let mode = if n < 40 {
@@ -342,7 +342,7 @@ pub(super) fn local_highlights(
 /// interval before maximizing excess, using O(1) prefix differences per pair.
 pub(super) fn winning_sector(cur: &ScoreTrace, old: &ScoreTrace) -> Option<WinningSector> {
     let d = cur.seconds();
-    if d < 2 || old.seconds() != d || !cur.covers(0, d) || !old.covers(0, d) {
+    if d < 2 || old.seconds() != d || !cur.fully_sampled() || !old.fully_sampled() {
         return None;
     }
     let score = cur.official_score;
@@ -466,9 +466,7 @@ pub(super) fn select(mut candidates: Vec<Highlight>) -> Vec<Highlight> {
                 return matches!(h.kind, HighlightKind::Progress(_))
                     && matches!(s.kind, HighlightKind::Progress(_));
             }
-            let common = s.end.min(h.end).saturating_sub(s.start.max(h.start));
-            let union = h.end.max(s.end) - h.start.min(s.start);
-            4 * common >= 3 * union
+            same_stint((s.start, s.end), (h.start, h.end))
         }) {
             continue;
         }

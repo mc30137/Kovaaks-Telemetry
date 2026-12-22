@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::{official_history::RunId, sector_best::MIN_PRIOR};
-use crate::collector::perf_watcher::{HistoryCsvProof, PerfDecodedRun};
+use crate::collector::perf_watcher::{HistoryCsvProof, PerfDecodedRun, TickCoverage};
 
 mod competitive;
 pub(crate) mod local_pace;
@@ -22,6 +22,13 @@ pub(crate) mod progress;
 pub(super) fn scores_match(a: f64, b: f64) -> bool {
     (a - b).abs() <= 0.0001_f64.max(a.abs().max(b.abs()) * 1e-5)
 }
+/// Shared by ranked highlights and their final presentation. Both intervals are [start,end).
+pub(super) fn same_stint(a: (usize, usize), b: (usize, usize)) -> bool {
+    let common = a.1.min(b.1).saturating_sub(a.0.max(b.0));
+    let union = a.1.max(b.1).saturating_sub(a.0.min(b.0));
+    common > 0 && 4 * common >= 3 * union
+}
+
 fn greater(a: f64, b: f64) -> bool {
     a > b && (a - b) > 16. * f64::EPSILON * a.abs().max(b.abs()).max(1.)
 }
@@ -32,6 +39,7 @@ pub(crate) struct ScoreTrace {
     official_score: f64,
     prefix: Arc<[f64]>,
     covered: Arc<[bool]>,
+    sparse: TickCoverage,
     recorded_score: bool,
     gap_prefix: Arc<OnceLock<Box<[u32]>>>,
     integer_points: bool,
@@ -45,8 +53,22 @@ impl ScoreTrace {
     pub(super) fn delta(&self, a: usize, b: usize) -> f64 {
         self.prefix[b] - self.prefix[a]
     }
+    // A reconciled pair of merged native ticks can prove a total, not how its
+    // points were split inside. Continuous-pace consumers require every tick.
+    pub(super) fn fully_sampled(&self) -> bool {
+        self.gaps()[self.seconds()] == 0
+    }
     pub(super) fn covers(&self, a: usize, b: usize) -> bool {
-        let gaps = self.gap_prefix.get_or_init(|| {
+        self.sparse.covers(&self.covered, a, b, || {
+            let gaps = self.gaps();
+            gaps[a] == gaps[b]
+        })
+    }
+    pub(super) fn reconciled_ticks(&self) -> bool {
+        self.sparse == TickCoverage::Reconciled
+    }
+    fn gaps(&self) -> &[u32] {
+        self.gap_prefix.get_or_init(|| {
             let mut gaps = Vec::with_capacity(self.covered.len() + 1);
             let mut n = 0;
             gaps.push(n);
@@ -55,8 +77,7 @@ impl ScoreTrace {
                 gaps.push(n);
             }
             gaps.into_boxed_slice()
-        });
-        gaps[a] == gaps[b]
+        })
     }
     pub(super) fn verified(
         decoded: &PerfDecodedRun,
@@ -109,6 +130,20 @@ impl ScoreTrace {
             gap_prefix: Default::default(),
             prefix: prefix.into(),
             covered: covered.as_slice().into(),
+            sparse: if !covered.contains(&false) {
+                TickCoverage::Independent
+            } else if decoded.tick_coverage != TickCoverage::Independent && csv.reconciled_counts_no_pause
+                && near_finish && covered.last() == Some(&true)
+                && !covered.windows(2).any(|v| v == [false, false])
+                && decoded.timeline.iter().map(|v| u64::from(v.shots_fired)).sum::<u64>()
+                    == u64::from(decoded.summary.official_shots_fired)
+                && decoded.timeline.iter().map(|v| u64::from(v.shots_hit)).sum::<u64>()
+                    == u64::from(decoded.summary.official_shots_hit)
+            {
+                TickCoverage::Reconciled
+            } else {
+                TickCoverage::Unverified
+            },
             recorded_score: decoded.recorded_score,
             integer_points,
             saw_unit,
@@ -577,6 +612,7 @@ pub(super) fn test_trace(v: &[f64]) -> ScoreTrace {
         official_score: *p.last().unwrap(),
         prefix: p.into(),
         covered: vec![true; v.len()].into(),
+        sparse: TickCoverage::Independent,
         recorded_score: true,
         gap_prefix: Default::default(),
         integer_points: v.iter().all(|v| v.fract() == 0.),

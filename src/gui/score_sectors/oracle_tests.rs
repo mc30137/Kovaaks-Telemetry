@@ -435,6 +435,23 @@ fn local_pace_smooths_only_mild_isolated_valid_flips() {
 }
 
 #[test]
+fn neutral_window_between_two_fast_or_two_slow_windows_stays_neutral() {
+    use super::{local_pace, Pace::*};
+    for (side_score, expected_side) in [(2., Above), (0., Below)] {
+        let mut runs: Vec<_> = (0..3).map(|i| (i, test_trace(&[1.; 10]))).collect();
+        let mut current = [1.; 10];
+        current[1] = side_score;
+        current[7] = side_score;
+        runs.push((3, test_trace(&current)));
+        let p = local_pace::compute(&runs, &AtomicBool::new(false)).unwrap();
+        assert_eq!((p[4].win_start, p[4].win_end), (2, 7));
+        assert_eq!((p[4].current, p[4].mean), (Some(5.), Some(5.)));
+        assert_eq!((p[3].pace, p[4].pace, p[5].pace),
+                   (Some(expected_side), Some(Near), Some(expected_side)));
+    }
+}
+
+#[test]
 fn winning_sector_follows_real_original_pb_and_requires_coverage() {
     let stop = AtomicBool::new(false);
     let mut runs = vec![
@@ -611,4 +628,20 @@ fn chronological_feedback_budget() {
             result.highlights.len()
         );
     }
+}
+
+#[test]
+fn winning_sector_and_all_time_stint_can_share_the_exact_59_second_span() {
+    let mut old = vec![10.; 60];
+    old[59] = 100.;
+    let mut new = vec![11.; 60];
+    new[59] = 50.;
+    let runs = vec![(1, test_trace(&old)), (2, test_trace(&old)),
+                    (3, test_trace(&old)), (4, test_trace(&new))];
+    let r = super::review(&runs, &AtomicBool::new(false)).unwrap();
+    let record = r.record_stint.unwrap();
+    let win = r.winning_sector.unwrap();
+    assert_eq!((record.start, record.end), (0, 59));
+    assert_eq!((win.start, win.end), (record.start, record.end));
+    assert_eq!((win.advantage, win.total_pb_margin), (59., 9.));
 }
