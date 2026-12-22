@@ -982,6 +982,7 @@ mod audit_qa_probes {
             let mut ctx_state = TabSharedContext {
                 selected_shot_id: &mut selected_shot_id,
                 requested_replay_shot: &mut requested_replay_shot,
+                requested_replay_window: &mut None,
                 requested_tab: &mut requested_tab,
                 requested_session_path: &mut requested_session_path,
                 current_session_path: Some(Path::new("C:/tmp/solo_run.json")),
@@ -1065,6 +1066,7 @@ mod audit_qa_probes {
                     let mut ctx_state = TabSharedContext {
                         selected_shot_id: &mut selected_shot_id,
                         requested_replay_shot: &mut requested_replay_shot,
+                        requested_replay_window: &mut None,
                         requested_tab: &mut requested_tab,
                         requested_session_path: &mut requested_session_path,
                         current_session_path: Some(current_path.as_path()),

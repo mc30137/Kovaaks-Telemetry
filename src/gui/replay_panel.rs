@@ -219,6 +219,8 @@ pub(crate) struct ReplayTab {
     trace2d_center: Option<[f32; 2]>,
     /// 2D 轨迹：当前选中的击杀编号（`kill_idx`，用于高亮段与区间循环播放）
     trace2d_selected_kill: Option<usize>,
+    /// 最佳赛段慢放区间（秒转毫秒，会话内瞬态状态，不写盘）
+    window_loop_range: Option<(f32, f32)>,
     /// 右下角「靶面微距」悬浮小窗是否展开显示
     pip_visible: bool,
     /// 右下角「靶面微距」悬浮小窗是否放大尺寸（`216px <-> 300px`）
@@ -262,6 +264,7 @@ impl ReplayTab {
             trace2d_zoom: 1.0,
             trace2d_center: None,
             trace2d_selected_kill: None,
+            window_loop_range: None,
             pip_visible: true,
             pip_expanded: false,
             pip_offset_from_br: Vec2::ZERO,
@@ -415,16 +418,23 @@ impl ReplayTab {
         self.reset_fpv_free_look();
     }
 
+    /// 显式复位回放会话状态（跨官方局返回原局或切换目录/清空选局时必须调用）。
+    pub(crate) fn reset_session(&mut self) {
+        self.last_session = None;
+        self.playhead_ms = 0.0;
+        self.playing = false;
+        self.reset_fpv_free_look();
+        self.trace2d_zoom = 1.0;
+        self.trace2d_center = None;
+        self.trace2d_selected_kill = None;
+        self.window_loop_range = None;
+    }
+
     /// 对局切换时复位播放状态，避免沿用上一局的播放头
     fn sync_session(&mut self, dur_ms: f32, path: Option<&std::path::Path>) {
         if self.last_session.as_deref() != path {
+            self.reset_session();
             self.last_session = path.map(|p| p.to_path_buf());
-            self.playhead_ms = 0.0;
-            self.playing = false;
-            self.reset_fpv_free_look();
-            self.trace2d_zoom = 1.0;
-            self.trace2d_center = None;
-            self.trace2d_selected_kill = None;
         }
         self.playhead_ms = self.playhead_ms.clamp(0.0, dur_ms.max(0.0));
     }
@@ -459,6 +469,7 @@ impl ReplayTab {
     /// 方向键逐帧定位：暂停播放并复位自由环顾
     fn step_playhead(&mut self, delta_ms: f32, dur_ms: f32) {
         self.playing = false;
+        self.window_loop_range = None;
         self.playhead_ms = (self.playhead_ms + delta_ms).clamp(0.0, dur_ms.max(0.0));
         self.reset_fpv_free_look();
     }
@@ -467,6 +478,7 @@ impl ReplayTab {
     fn seek_timeline(&mut self, t_ms: f32, dur_ms: f32) {
         self.playhead_ms = t_ms.clamp(0.0, dur_ms.max(0.0));
         self.playing = false;
+        self.window_loop_range = None;
         self.reset_fpv_free_look();
     }
 
@@ -479,8 +491,26 @@ impl ReplayTab {
     ) {
         if let Some(t) = replay.shot_time_ms(id, report) {
             self.trace2d_selected_kill = None;
+            self.window_loop_range = None;
             self.playhead_ms = (t - 600.0).max(0.0);
             self.speed_idx = 0;
+            self.start_playing();
+        }
+    }
+
+    /// 定位到指定时间窗口 `[start_sec, end_sec]`，按四分之一速度循环慢放（自动处理截短侧车偏移）。
+    pub(crate) fn jump_to_window_slowmo(
+        &mut self,
+        start_sec: u32,
+        end_sec: u32,
+        report: &AiCoachSessionReport,
+        replay: &ReplaySequence,
+    ) {
+        if let Some((s_ms, e_ms)) = replay.window_time_ms(start_sec, end_sec, report) {
+            self.trace2d_selected_kill = None;
+            self.playhead_ms = s_ms;
+            self.speed_idx = 0;
+            self.window_loop_range = Some((s_ms, e_ms));
             self.start_playing();
         }
     }
@@ -523,6 +553,7 @@ impl ReplayTab {
             return;
         };
         self.trace2d_selected_kill = None;
+        self.window_loop_range = None;
         self.playhead_ms = (t as f32 - lead_ms).max(0.0);
         if force_slow {
             self.speed_idx = 0;
@@ -674,6 +705,9 @@ impl TelemetryTab for ReplayTab {
         if let Some(id) = ctx_state.requested_replay_shot.take() {
             self.jump_to_shot_slowmo(id, report, seq);
         }
+        if let Some((start_sec, end_sec)) = ctx_state.requested_replay_window.take() {
+            self.jump_to_window_slowmo(start_sec, end_sec, report, seq);
+        }
         self.handle_keyboard_shortcuts(ui, step_ms, effective_dur_ms);
         let selected_kill_seg = if self.mode == ReplayViewMode::Trace2D {
             self.trace2d_selected_kill.and_then(|kidx| {
@@ -685,7 +719,12 @@ impl TelemetryTab for ReplayTab {
         } else {
             None
         };
-        let loop_range = selected_kill_seg.map(|k| (k.start_ms, k.end_ms));
+        if selected_kill_seg.is_some() {
+            self.window_loop_range = None;
+        }
+        let loop_range = selected_kill_seg
+            .map(|k| (k.start_ms, k.end_ms))
+            .or(self.window_loop_range);
         self.advance(ui, effective_dur_ms, loop_range);
 
         let now_secs = ui.input(|i| i.time);
@@ -780,6 +819,7 @@ impl TelemetryTab for ReplayTab {
                             .rounding(Rounding::same(6.0));
                             if ui.add(btn).clicked() {
                                 self.trace2d_selected_kill = None;
+                                self.window_loop_range = None;
                                 self.playhead_ms = t;
                                 self.speed_idx = speed;
                                 self.start_playing();

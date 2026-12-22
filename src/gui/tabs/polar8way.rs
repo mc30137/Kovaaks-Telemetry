@@ -1700,6 +1700,7 @@ mod tests {
                             let mut ctx_state = TabSharedContext {
                                 selected_shot_id: &mut shot,
                                 requested_replay_shot: &mut replay_shot,
+                                requested_replay_window: &mut None,
                                 requested_tab: &mut req_tab,
                                 requested_session_path: &mut req_session,
                                 current_session_path: None,
@@ -1788,6 +1789,7 @@ mod tests {
                                 let mut ctx_state = TabSharedContext {
                                     selected_shot_id: &mut shot,
                                     requested_replay_shot: &mut replay_shot,
+                                    requested_replay_window: &mut None,
                                     requested_tab: &mut req_tab,
                                     requested_session_path: &mut req_session,
                                     current_session_path: None,

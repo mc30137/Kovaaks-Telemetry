@@ -18,6 +18,7 @@ fn test_replay_timeline_controls_never_overlap_at_max_font_narrow_width() {
                 let mut state = TabSharedContext {
                     selected_shot_id: &mut None,
                     requested_replay_shot: &mut None,
+                    requested_replay_window: &mut None,
                     requested_tab: &mut None,
                     requested_session_path: &mut None,
                     current_session_path: None,
@@ -400,6 +401,7 @@ fn test_replay_panel_headless_render_both_modes() {
         tab.playhead_ms = 6.0;
         let mut ctx_state = TabSharedContext {
             requested_replay_shot: &mut None,
+            requested_replay_window: &mut None,
             selected_shot_id: &mut shot,
             requested_tab: &mut req_tab,
             requested_session_path: &mut req_session,
@@ -473,6 +475,7 @@ fn test_replay_panel_dual_compare_sync_render() {
         tab.playhead_ms = 24.0;
         let mut ctx_state = TabSharedContext {
             requested_replay_shot: &mut None,
+            requested_replay_window: &mut None,
             selected_shot_id: &mut shot,
             requested_tab: &mut req_tab,
             requested_session_path: &mut req_session,
@@ -544,6 +547,7 @@ fn test_replay_panel_shows_problem_shot_slowmo_strip() {
         let cur_path = std::path::Path::new("problem_shot.json");
         let mut ctx_state = TabSharedContext {
             requested_replay_shot: &mut None,
+            requested_replay_window: &mut None,
             selected_shot_id: &mut shot,
             requested_tab: &mut req_tab,
             requested_session_path: &mut req_session,
@@ -661,6 +665,7 @@ fn test_replay_tab_inside_scrolled_area_does_not_panic_or_leak_panels() {
     let mut ctx_state = TabSharedContext {
         selected_shot_id: &mut selected_shot_id,
         requested_replay_shot: &mut requested_replay_shot,
+        requested_replay_window: &mut None,
         requested_tab: &mut requested_tab,
         requested_session_path: &mut requested_session_path,
         current_session_path: None,
@@ -860,6 +865,7 @@ fn test_paused_free_look_double_click_resets_without_toggling_play() {
         let mut ctx_state = TabSharedContext {
             selected_shot_id: &mut shot,
             requested_replay_shot: &mut replay_shot,
+            requested_replay_window: &mut None,
             requested_tab: &mut req_tab,
             requested_session_path: &mut req_session,
             current_session_path: Some(path),
@@ -967,6 +973,7 @@ fn test_dual_compare_spatial_overlay_and_narrow_large_font_render_cleanly() {
         let mut ctx_state = TabSharedContext {
             selected_shot_id: &mut None,
             requested_replay_shot: &mut None,
+            requested_replay_window: &mut None,
             requested_tab: &mut None,
             requested_session_path: &mut None,
             current_session_path: Some(path),
@@ -1252,6 +1259,7 @@ fn qa_bug_021_dual_replay_header_texts_must_not_overlap_narrow_large_font() {
     let mut ctx_state = TabSharedContext {
         selected_shot_id: &mut None,
         requested_replay_shot: &mut None,
+        requested_replay_window: &mut None,
         requested_tab: &mut None,
         requested_session_path: &mut None,
         current_session_path: Some(path),

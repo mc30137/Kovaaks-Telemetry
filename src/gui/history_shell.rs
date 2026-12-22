@@ -82,8 +82,8 @@ pub(crate) struct HistoryShellState {
     pub(crate) narrow_drawer_open: bool,
     /// 查看官方局时若用户点击了置灰纯遥测 Tab，记录该 Tab 以展示诚实降级说明卡；`None` 表示查看局内曲线/摘要。
     pub(crate) official_degraded_tab: Option<ActiveTabId>,
-    /// 查看已关联 `.perf` 的本地遥测局时，是否切换展示局内 `.perf` 逐秒曲线视图。
-    pub(crate) show_telemetry_perf_curve: bool,
+    /// 局内得分与命中率走势图交互状态（图例开关 / 折叠 / 最佳赛段窗口 / 芯片悬停联动）。
+    pub(crate) perf_curve: crate::gui::official_detail::PerfCurveUiState,
 }
 
 impl Default for HistoryShellState {
@@ -102,7 +102,7 @@ impl Default for HistoryShellState {
             trend_show_ma: true,
             narrow_drawer_open: false,
             official_degraded_tab: None,
-            show_telemetry_perf_curve: false,
+            perf_curve: crate::gui::official_detail::PerfCurveUiState::default(),
         }
     }
 }
@@ -934,6 +934,7 @@ fn render_drawer_run_row(
     lang: UiLang,
     row: &HistoryRunRow,
     is_selected: bool,
+    best_window_sec: Option<usize>,
 ) -> egui::Response {
     let zh = lang == UiLang::Zh;
     let frame = egui::Frame::none()
@@ -991,6 +992,13 @@ fn render_drawer_run_row(
                         palette::TEXT_SECONDARY
                     },
                 );
+                if let Some(w) = best_window_sec {
+                    let lbl = match lang {
+                        UiLang::Zh => format!("★ 最佳 {w}s"),
+                        UiLang::En => format!("★ Best {w}s"),
+                    };
+                    render_mini_pill(ui, &lbl, palette::GOLD);
+                }
                 let acc_str = row
                     .accuracy_pct
                     .filter(|v| v.is_finite())
@@ -1078,6 +1086,7 @@ pub(crate) fn render_history_right_drawer(
     rows: &[HistoryRunRow],
     dual_pb: &DualPbSummary,
     state: &mut HistoryShellState,
+    sector_bests: &std::collections::HashMap<RunId, crate::gui::sector_best::RunHighlights>,
     action_out: &mut Option<HistoryShellAction>,
 ) {
     let filtered = filter_drawer_rows(rows, state);
@@ -1253,7 +1262,15 @@ pub(crate) fn render_history_right_drawer(
 
             for row in filtered.iter().take(DRAWER_MAX_VISIBLE_ROWS) {
                 let is_selected = state.selected_run_id.as_ref() == Some(&row.id);
-                let resp = render_drawer_run_row(ui, lang, row, is_selected);
+                let best_win = sector_bests.get(&row.id).and_then(|hls| {
+                    let hl = if is_selected {
+                        hls.get(state.perf_curve.window_sec)
+                    } else {
+                        hls.best_or_preferred(state.perf_curve.window_sec)
+                    };
+                    hl.map(|h| h.window_sec)
+                });
+                let resp = render_drawer_run_row(ui, lang, row, is_selected, best_win);
                 if resp.clicked() {
                     *action_out = Some(HistoryShellAction::SelectRun(row.id.clone()));
                 }
@@ -1545,13 +1562,25 @@ pub(crate) mod tests {
                     &rows[0].capabilities,
                     &mut action,
                 );
-                render_in_run_perf_curve(ui, UiLang::Zh, &rows[1], None);
+                let mut curve_state = crate::gui::official_detail::PerfCurveUiState::default();
+                render_in_run_perf_curve(
+                    ui,
+                    UiLang::Zh,
+                    &rows[1],
+                    None,
+                    &mut curve_state,
+                    None,
+                    false,
+                    true,
+                );
+                let empty_bests = std::collections::HashMap::new();
                 render_history_right_drawer(
                     ui,
                     UiLang::Zh,
                     &rows,
                     &dual_pb,
                     &mut state,
+                    &empty_bests,
                     &mut action,
                 );
             });
@@ -1893,12 +1922,14 @@ pub(crate) mod tests {
                 .exact_width(276.0)
                 .show(ctx, |ui| {
                     let mut action = None;
+                    let empty_bests = std::collections::HashMap::new();
                     render_history_right_drawer(
                         ui,
                         UiLang::Zh,
                         &rows,
                         &dual_pb,
                         &mut state,
+                        &empty_bests,
                         &mut action,
                     );
                     assert!(
@@ -1943,7 +1974,7 @@ pub(crate) mod tests {
         let draw = |raw: egui::RawInput| {
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let resp = render_drawer_run_row(ui, UiLang::Zh, &rows[0], false);
+                    let resp = render_drawer_run_row(ui, UiLang::Zh, &rows[0], false, None);
                     hit.set(resp.rect);
                     if resp.clicked() {
                         clicked.set(true);

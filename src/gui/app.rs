@@ -202,6 +202,7 @@ impl Default for AppSharedState {
 pub struct TabSharedContext<'a> {
     pub(crate) selected_shot_id: &'a mut Option<u32>,
     pub(crate) requested_replay_shot: &'a mut Option<u32>,
+    pub(crate) requested_replay_window: &'a mut Option<(u32, u32)>,
     pub(crate) requested_tab: &'a mut Option<ActiveTabId>,
     pub(crate) requested_session_path: &'a mut Option<PathBuf>,
     pub(crate) current_session_path: Option<&'a Path>,
@@ -318,6 +319,7 @@ pub struct KovaaksCoachApp {
         crate::gui::local_insights::LocalSessionInsights,
     )>,
     pending_replay_shot: Option<u32>,
+    pending_replay_window: Option<(u32, u32)>,
     pending_shot_jump: Option<(u32, FocusYAxisHint)>,
     overview_state: OverviewUiState,
     rating_state: RatingUiState,
@@ -393,7 +395,7 @@ pub struct KovaaksCoachApp {
     official_history: OfficialHistoryManager,
     history_shell: HistoryShellState,
     history_rows: Vec<HistoryRunRow>,
-    sector_bests: std::collections::HashMap<RunId, super::sector_best::Highlight>,
+    sector_bests: std::collections::HashMap<RunId, super::sector_best::RunHighlights>,
     nav_collapsed: bool,
 }
 
@@ -739,6 +741,8 @@ impl KovaaksCoachApp {
         tab_replay.apply_settings(&settings, effective_game_dir.as_deref());
 
         let nav_collapsed = settings.nav_collapsed;
+        let initial_perf_curve =
+            crate::gui::official_detail::PerfCurveUiState::from_settings(&settings);
         let mut app = Self {
             shared_state,
             data_root,
@@ -768,6 +772,7 @@ impl KovaaksCoachApp {
             html_export_feedback: None,
             history_verdict: None,
             pending_replay_shot: None,
+            pending_replay_window: None,
             pending_shot_jump: None,
             overview_state: OverviewUiState {
                 daily_goal: initial_daily_goal,
@@ -823,7 +828,10 @@ impl KovaaksCoachApp {
             settings_section: SettingsSection::All,
             storage_panel: crate::gui::storage_panel::StoragePanelState::default(),
             official_history: OfficialHistoryManager::default(),
-            history_shell: HistoryShellState::default(),
+            history_shell: HistoryShellState {
+                perf_curve: initial_perf_curve,
+                ..HistoryShellState::default()
+            },
             history_rows: Vec::new(),
             sector_bests: Default::default(),
             nav_collapsed,
@@ -1005,8 +1013,9 @@ impl KovaaksCoachApp {
         self.history_shell.selected_run_id = None;
         self.history_shell.active_scenario_key = None;
         self.history_shell.official_degraded_tab = None;
-        self.history_shell.show_telemetry_perf_curve = false;
+        self.history_shell.perf_curve.chip_hover_sec = None;
         self.history_shell.scenario_popup_open = false;
+        self.tab_replay.reset_session();
         self.current_replay = None;
         self.replay_error = None;
         self.clear_compare_session();
@@ -1571,7 +1580,8 @@ impl KovaaksCoachApp {
             self.history_shell.selected_run_id = None;
             self.history_shell.active_scenario_key = None;
             self.history_shell.official_degraded_tab = None;
-            self.history_shell.show_telemetry_perf_curve = false;
+            self.history_shell.perf_curve.chip_hover_sec = None;
+            self.tab_replay.reset_session();
             self.selected_session_path = None;
             self.current_report = None;
             self.current_replay = None;
@@ -1636,7 +1646,25 @@ impl KovaaksCoachApp {
     /// 原子切换当前选中的历史对局（本地遥测 vs 官方历史），切到官方局时彻底清零遥测/回放残留状态。
     fn select_history_run(&mut self, id: RunId) {
         self.history_shell.official_degraded_tab = None;
-        self.history_shell.show_telemetry_perf_curve = false;
+        self.history_shell.perf_curve.chip_hover_sec = None;
+        self.pending_replay_window = None;
+        self.tab_replay.reset_session();
+        let preferred_win = if super::sector_best::WINDOW_SIZES
+            .contains(&(self.settings.sector_best_window_sec as usize))
+        {
+            self.settings.sector_best_window_sec as usize
+        } else {
+            super::sector_best::DEFAULT_WINDOW_SEC
+        };
+        if let Some(hl) = self
+            .sector_bests
+            .get(&id)
+            .and_then(|h| h.best_or_preferred(preferred_win))
+        {
+            self.history_shell.perf_curve.window_sec = hl.window_sec;
+        } else {
+            self.history_shell.perf_curve.window_sec = preferred_win;
+        }
         match id {
             RunId::Telemetry(path) => {
                 self.history_shell.selected_run_id = Some(RunId::Telemetry(path.clone()));
@@ -1717,6 +1745,7 @@ impl KovaaksCoachApp {
             .unwrap_or_default();
         self.history_verdict = None;
         self.pending_replay_shot = None;
+        self.pending_replay_window = None;
         self.selected_session_path = Some(path.to_path_buf());
         self.selected_shot_id = None;
         self.aggregated_cache_key = None;
@@ -2025,6 +2054,7 @@ impl KovaaksCoachApp {
                         &self.history_rows,
                         &dual_pb,
                         &mut self.history_shell,
+                        &self.sector_bests,
                         &mut shell_action,
                     );
                 });
@@ -2064,6 +2094,7 @@ impl KovaaksCoachApp {
                                 &self.history_rows,
                                 &dual_pb,
                                 &mut self.history_shell,
+                                &self.sector_bests,
                                 &mut shell_action,
                             );
                         });
@@ -2087,11 +2118,7 @@ impl KovaaksCoachApp {
         let official_perf_res = selected_official_row
             .as_ref()
             .and_then(|row| row.evidence.perf_path.as_deref())
-            .or_else(|| {
-                merged_telemetry_perf_path
-                    .as_deref()
-                    .filter(|_| self.history_shell.show_telemetry_perf_curve)
-            })
+            .or_else(|| merged_telemetry_perf_path.as_deref().filter(|_| !is_agg_mode))
             .map(|p| self.official_history.load_perf_timeline(p));
 
         egui::CentralPanel::default()
@@ -2177,54 +2204,31 @@ impl KovaaksCoachApp {
                                     &mut shell_action,
                                 );
                             } else {
-                                render_in_run_perf_curve(
+                                let curve_action = render_in_run_perf_curve(
                                     ui,
                                     lang,
                                     off_row,
                                     official_perf_res.as_ref(),
+                                    &mut self.history_shell.perf_curve,
+                                    None,
+                                    false,
+                                    true,
                                 );
+                                if curve_action.settings_changed || curve_action.window_changed {
+                                    if curve_action.settings_changed {
+                                        self.history_shell
+                                            .perf_curve
+                                            .apply_to_settings(&mut self.settings);
+                                    }
+                                    if curve_action.window_changed {
+                                        self.history_shell
+                                            .perf_curve
+                                            .apply_window_to_settings(&mut self.settings);
+                                    }
+                                    let _ = save_app_settings(&self.data_root, &self.settings);
+                                }
                             }
                             return;
-                        }
-
-                        if let Some(perf_row) = selected_row
-                            .as_ref()
-                            .filter(|_| merged_telemetry_perf_path.is_some())
-                        {
-                            if let Some(record) = self.sector_bests.get(&perf_row.id).filter(|_| !is_agg_mode)
-                            {
-                                record.show(ui, lang);
-                            }
-                            ui.horizontal(|ui| {
-                                let btn_lbl = if self.history_shell.show_telemetry_perf_curve {
-                                    tr(lang, "← 返回 7-Tab 遥测", "← Back to 7-Tab Telemetry")
-                                } else {
-                                    tr(lang, "📈 查看局内 .perf 曲线", "📈 View In-Run .perf Curve")
-                                };
-                                if ui.small_button(btn_lbl).clicked() {
-                                    self.history_shell.show_telemetry_perf_curve =
-                                        !self.history_shell.show_telemetry_perf_curve;
-                                }
-                                ui.label(
-                                    RichText::new(tr(
-                                        lang,
-                                        "已关联官方 .perf 逐秒记录",
-                                        "Matched official .perf per-second log",
-                                    ))
-                                    .size(type_scale::FOOTNOTE)
-                                    .color(palette::TEXT_MUTED),
-                                );
-                            });
-                            ui.add_space(4.0);
-                            if self.history_shell.show_telemetry_perf_curve {
-                                render_in_run_perf_curve(
-                                    ui,
-                                    lang,
-                                    perf_row,
-                                    official_perf_res.as_ref(),
-                                );
-                                return;
-                            }
                         }
 
                         if let Some(err) = &self.load_error {
@@ -2278,6 +2282,14 @@ impl KovaaksCoachApp {
                         };
 
                         // 场景元信息栏
+                        let current_run_highlights = if !is_agg_mode {
+                            selected_row
+                                .as_ref()
+                                .and_then(|r| self.sector_bests.get(&r.id))
+                                .cloned()
+                        } else {
+                            None
+                        };
                         if let Some(base_report) = self.current_report.as_ref() {
                             let header_report = self
                                 .aggregated_view
@@ -2285,7 +2297,7 @@ impl KovaaksCoachApp {
                                 .filter(|_| is_agg_mode)
                                 .map(|v| &v.report)
                                 .unwrap_or(base_report);
-                            render_session_header_bar(
+                            if render_session_header_bar(
                                 ui,
                                 header_report,
                                 lang,
@@ -2294,7 +2306,15 @@ impl KovaaksCoachApp {
                                 } else {
                                     None
                                 },
-                            );
+                                current_run_highlights.as_ref(),
+                                &mut self.history_shell.perf_curve.window_sec,
+                            ) {
+                                self.history_shell.perf_curve.chip_hover_sec = None;
+                                self.history_shell
+                                    .perf_curve
+                                    .apply_window_to_settings(&mut self.settings);
+                                let _ = save_app_settings(&self.data_root, &self.settings);
+                            }
                         }
                         ui.add_space(6.0);
 
@@ -2453,6 +2473,9 @@ impl KovaaksCoachApp {
                             if !matches!(self.active_tab, ActiveTabId::Replay)
                             {
                                 if let Some((_, _, ins)) = &self.history_verdict {
+                                    let active_best_hl = current_run_highlights.as_ref().and_then(|h| {
+                                        h.get(self.history_shell.perf_curve.window_sec)
+                                    });
                                     let a = render_history_top_verdict_banner(
                                         ui,
                                         ins,
@@ -2461,6 +2484,7 @@ impl KovaaksCoachApp {
                                         cur_replay_for_kpi,
                                         report,
                                         self.ui_mode.is_simple(),
+                                        active_best_hl,
                                     );
                                     if a.go_rating {
                                         self.active_page = PrimaryNavPage::Rating;
@@ -2471,6 +2495,9 @@ impl KovaaksCoachApp {
                                     }
                                     if let Some(id) = a.jump_to_replay_shot {
                                         self.pending_replay_shot = Some(id);
+                                    }
+                                    if let Some(win) = a.jump_to_replay_window {
+                                        self.pending_replay_window = Some(win);
                                     }
                                     if let Some(jump) = a.jump_to_shot {
                                         self.pending_shot_jump = Some(jump);
@@ -2626,6 +2653,62 @@ impl KovaaksCoachApp {
                             ui.add_space(10.0);
                         }
 
+                        // 局内得分与命中率走势图 + 个人最佳赛段高光条（固定嵌于 7 格 KPI 下方、7 个 Tab 上方）
+                        if !is_agg_mode && !replay_compact_header {
+                            if let Some(perf_row) = selected_row
+                                .as_ref()
+                                .filter(|_| merged_telemetry_perf_path.is_some())
+                            {
+                                let can_replay_win = self
+                                    .current_replay
+                                    .as_ref()
+                                    .filter(|r| r.is_playable())
+                                    .zip(self.current_report.as_ref())
+                                    .is_some_and(|(r, rep)| {
+                                        current_run_highlights
+                                            .as_ref()
+                                            .and_then(|h| {
+                                                h.get(self.history_shell.perf_curve.window_sec)
+                                            })
+                                            .is_some_and(|hl| {
+                                                r.window_time_ms(
+                                                    hl.start_sec as u32,
+                                                    hl.end_sec as u32,
+                                                    rep,
+                                                )
+                                                .is_some()
+                                            })
+                                    });
+                                let curve_action = render_in_run_perf_curve(
+                                    ui,
+                                    lang,
+                                    perf_row,
+                                    official_perf_res.as_ref(),
+                                    &mut self.history_shell.perf_curve,
+                                    current_run_highlights.as_ref(),
+                                    can_replay_win,
+                                    false,
+                                );
+                                if let Some(win) = curve_action.replay_window {
+                                    self.pending_replay_window = Some(win);
+                                }
+                                if curve_action.settings_changed || curve_action.window_changed {
+                                    if curve_action.settings_changed {
+                                        self.history_shell
+                                            .perf_curve
+                                            .apply_to_settings(&mut self.settings);
+                                    }
+                                    if curve_action.window_changed {
+                                        self.history_shell
+                                            .perf_curve
+                                            .apply_window_to_settings(&mut self.settings);
+                                    }
+                                    let _ = save_app_settings(&self.data_root, &self.settings);
+                                }
+                                ui.add_space(10.0);
+                            }
+                        }
+
                         // 功能标签栏（支持中英文瞬时切换；「回放」为最后一页）
                         // 简洁模式只保留 Heatmap / Replay 两个入口，
                         // 逐发时序与高阶图表入口（Polar8Way / ReactionFitts / MechanicsFatigue）仅在专业模式显示。
@@ -2687,6 +2770,7 @@ impl KovaaksCoachApp {
                         let mut ctx_state = TabSharedContext {
                             selected_shot_id: &mut self.selected_shot_id,
                             requested_replay_shot: &mut self.pending_replay_shot,
+                            requested_replay_window: &mut self.pending_replay_window,
                             requested_tab,
                             requested_session_path: requested_session,
                             current_session_path: self.selected_session_path.as_deref(),
@@ -3071,7 +3155,7 @@ impl eframe::App for KovaaksCoachApp {
                         self.refresh_sessions();
                         if selected_deleted {
                             // 回退选局由 refresh_sessions 内的选中收敛统一完成
-                            self.history_shell.show_telemetry_perf_curve = false;
+                            self.history_shell.perf_curve.chip_hover_sec = None;
                         }
                         self.coach_export_page.reload_state(&self.data_save_dir);
                     }
@@ -3099,7 +3183,7 @@ impl eframe::App for KovaaksCoachApp {
         if let Some(path) = requested_session {
             self.select_history_run(RunId::Telemetry(path));
         }
-        if self.pending_replay_shot.is_some() {
+        if self.pending_replay_shot.is_some() || self.pending_replay_window.is_some() {
             self.active_page = PrimaryNavPage::History;
             self.active_tab = ActiveTabId::Replay;
             self.time_scope = ScenarioTimeScope::CurrentRun;

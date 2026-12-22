@@ -1450,6 +1450,7 @@ mod tests {
                         let viewport = ui.max_rect();
                         let mut shot = None;
                         let mut replay_shot = None;
+                        let mut replay_window = None;
                         let mut req_tab = None;
                         let mut req_session = None;
                         let mut req_rating = false;
@@ -1457,6 +1458,7 @@ mod tests {
                         let mut ctx_state = TabSharedContext {
                             selected_shot_id: &mut shot,
                             requested_replay_shot: &mut replay_shot,
+                            requested_replay_window: &mut replay_window,
                             requested_tab: &mut req_tab,
                             requested_session_path: &mut req_session,
                             current_session_path: None,
@@ -1555,6 +1557,7 @@ mod tests {
                         tracking_card(ui, &legacy_track, lang);
                         let mut shot = None;
                         let mut replay_shot = None;
+                        let mut replay_window = None;
                         let mut req_tab = None;
                         let mut req_session = None;
                         let mut req_rating = false;
@@ -1562,6 +1565,7 @@ mod tests {
                         let mut ctx_state = TabSharedContext {
                             selected_shot_id: &mut shot,
                             requested_replay_shot: &mut replay_shot,
+                            requested_replay_window: &mut replay_window,
                             requested_tab: &mut req_tab,
                             requested_session_path: &mut req_session,
                             current_session_path: None,
@@ -1709,6 +1713,7 @@ mod tests {
                         let viewport = ui.max_rect();
                         let mut shot = None;
                         let mut replay_shot = None;
+                        let mut replay_window = None;
                         let mut req_tab = None;
                         let mut req_session = None;
                         let mut req_rating = false;
@@ -1716,6 +1721,7 @@ mod tests {
                         let mut ctx_state = TabSharedContext {
                             selected_shot_id: &mut shot,
                             requested_replay_shot: &mut replay_shot,
+                            requested_replay_window: &mut replay_window,
                             requested_tab: &mut req_tab,
                             requested_session_path: &mut req_session,
                             current_session_path: None,

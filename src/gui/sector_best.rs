@@ -1,18 +1,19 @@
-//! Real, fixed 10 s click sectors. Only compare strictly earlier, matched runs;
-//! do not combine sectors into an imaginary round. Rebuilt with the history index.
+//! Compare sliding windows only against strictly earlier matched runs at the same offset.
 use super::data::{parse_timestamp_utc_to_epoch_ms, SessionSummaryEntry};
-use super::i18n::UiLang;
 use super::official_history::{HistoryRunRow, OfficialRunRecord, RunId};
-use eframe::egui;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
-const SECTOR: usize = 10;
-const N: usize = 6;
+pub(crate) const WINDOW_SIZES: [usize; 4] = [2, 3, 5, 10];
+pub(crate) const DEFAULT_WINDOW_SEC: usize = 3;
+
 const MIN_PRIOR: usize = 3;
-type Seconds = [u32; SECTOR * N];
+const TOTAL_SECS: usize = 60;
+type Seconds = [u32; TOTAL_SECS];
+
 /// Exact recorded values (float bits avoid grouping subtly different trials).
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     cm_per_360: u32,
     dpi: u32,
     fov: u32,
@@ -36,7 +37,7 @@ impl Settings {
 }
 
 fn count_seconds(stamps: &[f64]) -> Option<Seconds> {
-    let mut counts = [0u32; SECTOR * N];
+    let mut counts = [0u32; TOTAL_SECS];
     let mut last = 0.0;
     for &ms in stamps {
         if !(0.0..60_000.0).contains(&ms) || ms < last || ms.fract() != 0.0 {
@@ -49,80 +50,122 @@ fn count_seconds(stamps: &[f64]) -> Option<Seconds> {
     (!stamps.is_empty()).then_some(counts)
 }
 
-#[derive(Debug, PartialEq)]
-pub(super) struct Highlight {
-    sector: usize,
-    kills: u32,
-    previous: u32,
-    compared: usize,
-    seconds: [u32; SECTOR],
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowHighlight {
+    pub(crate) window_sec: usize,
+    pub(crate) start_sec: usize,
+    pub(crate) end_sec: usize,
+    pub(crate) kills: u32,
+    pub(crate) previous: u32,
+    pub(crate) compared: usize,
+    /// Per-second kill counts for `start_sec..end_sec` (`seconds.len() == window_sec`).
+    pub(crate) seconds: Vec<u32>,
 }
 
-impl Highlight {
-    pub(super) fn show(&self, ui: &mut egui::Ui, lang: UiLang) {
-        let start = self.sector * SECTOR;
-        let end = start + SECTOR;
-        let (now, old, count) = (self.kills, self.previous, self.compared);
-        let title = match lang {
-            UiLang::Zh => format!("个人最佳赛段 · {start}–{end} 秒：{now} 杀（此前 {old} 杀）"),
-            UiLang::En => {
-                format!("Personal best sector · {start}–{end}s: {now} kills (previously {old})")
-            }
-        };
-        egui::CollapsingHeader::new(title).show(ui, |ui| {
-            ui.label(match lang {
-                UiLang::Zh => format!("对比此前 {count} 局可核实的同一赛段：场景版本、记录的 DPI、水平灵敏度和视野均相同。"),
-                UiLang::En => format!("Compared with {count} earlier verified same-index sectors at the same scenario revision, recorded DPI, horizontal sensitivity and FOV."),
-            });
-            let series = self.seconds.map(|n| n.to_string()).join(" · ");
-            ui.label(match lang {
-                UiLang::Zh => format!("从第 {start} 秒起，每秒击杀：{series}"),
-                UiLang::En => format!("Kills per second from {start}s: {series}"),
-            });
-        });
+impl WindowHighlight {
+    pub(crate) fn gain(&self) -> u32 {
+        self.kills.saturating_sub(self.previous)
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RunHighlights {
+    windows: [Option<WindowHighlight>; 4],
+}
+
+impl RunHighlights {
+    pub(crate) fn get(&self, window_sec: usize) -> Option<&WindowHighlight> {
+        let idx = WINDOW_SIZES.iter().position(|&w| w == window_sec)?;
+        self.windows[idx].as_ref()
+    }
+
+    /// Tries `preferred_sec`, then falls back in order `[3, 5, 10, 2]`.
+    pub(crate) fn best_or_preferred(&self, preferred_sec: usize) -> Option<&WindowHighlight> {
+        self.get(preferred_sec)
+            .or_else(|| [3usize, 5, 10, 2].into_iter().find_map(|w| self.get(w)))
+    }
+
+    pub(crate) fn available_windows(&self) -> Vec<usize> {
+        WINDOW_SIZES
+            .iter()
+            .copied()
+            .filter(|&w| self.get(w).is_some())
+            .collect()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.windows.iter().all(Option::is_none)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&mut self, hl: WindowHighlight) {
+        if let Some(idx) = WINDOW_SIZES.iter().position(|&w| w == hl.window_sec) {
+            self.windows[idx] = Some(hl);
+        }
+    }
+}
+
 struct Baseline {
-    n: [usize; N],
-    best: [u32; N],
+    n: [[usize; TOTAL_SECS]; 4],
+    best: [[u32; TOTAL_SECS]; 4],
+}
+
+impl Default for Baseline {
+    fn default() -> Self {
+        Self {
+            n: [[0; TOTAL_SECS]; 4],
+            best: [[0; TOTAL_SECS]; 4],
+        }
+    }
 }
 
 impl Baseline {
-    fn observe(&mut self, seconds: &Seconds, covered: u8) -> Option<Highlight> {
-        let mut winner = None;
-        let mut best_gain = 0;
-        for (i, slice) in seconds
-            .chunks_exact(SECTOR)
-            .take(usize::from(covered))
-            .enumerate()
-        {
-            // Total across all bins cannot exceed the independently verified u32 kill count.
-            let kills: u32 = slice.iter().sum();
-            let gain = kills.saturating_sub(self.best[i]);
-            if self.n[i] >= MIN_PRIOR && gain > best_gain {
-                best_gain = gain;
-                winner = Some(Highlight {
-                    sector: i,
+    fn observe(&mut self, seconds: &Seconds, covered: u8) -> RunHighlights {
+        let covered_secs = (usize::from(covered) * 10).min(TOTAL_SECS);
+        let mut record = RunHighlights::default();
+        for (wi, &w) in WINDOW_SIZES.iter().enumerate() {
+            if covered_secs < w {
+                continue;
+            }
+            let mut winner = None;
+            for start in 0..=covered_secs - w {
+                let slice = &seconds[start..start + w];
+                // The independently verified u32 kill total bounds every window.
+                let kills: u32 = slice.iter().sum();
+                let prev_best = self.best[wi][start];
+                let prev_n = self.n[wi][start];
+                let gain = kills.saturating_sub(prev_best);
+                if prev_n >= MIN_PRIOR && gain > 0 {
+                    let leading_zeros = slice.iter().take_while(|&&k| k == 0).count();
+                    let key = (gain, kills, Reverse(leading_zeros), Reverse(start));
+                    if winner.is_none_or(|(best_key, _, _)| key > best_key) {
+                        winner = Some((key, prev_best, prev_n));
+                    }
+                }
+                self.best[wi][start] = prev_best.max(kills);
+                self.n[wi][start] = prev_n + 1;
+            }
+            if let Some(((_, kills, _, Reverse(start)), previous, compared)) = winner {
+                record.windows[wi] = Some(WindowHighlight {
+                    window_sec: w,
+                    start_sec: start,
+                    end_sec: start + w,
                     kills,
-                    previous: self.best[i],
-                    compared: self.n[i],
-                    seconds: slice.try_into().unwrap(),
+                    previous,
+                    compared,
+                    seconds: seconds[start..start + w].to_vec(),
                 });
             }
-            self.best[i] = self.best[i].max(kills);
-            self.n[i] += 1;
         }
-        winner
+        record
     }
 }
 
-pub(super) fn for_history(
+pub(crate) fn for_history(
     rows: &[HistoryRunRow],
     sessions: &[SessionSummaryEntry],
     official: &[OfficialRunRecord],
-) -> HashMap<RunId, Highlight> {
+) -> HashMap<RunId, RunHighlights> {
     let by_csv: HashMap<_, _> = official
         .iter()
         .filter(|o| o.verified_sectors > 0)
@@ -162,19 +205,27 @@ pub(super) fn for_history(
             .push((row.epoch_ms, &row.id, seconds, official.verified_sectors));
     }
     let mut highlights = HashMap::new();
-    for (_, mut group) in cohorts {
-        group.sort_unstable_by_key(|r| r.0);
-        let mut prior = Baseline::default();
-        for batch in group.chunk_by(|a, b| a.0 == b.0) {
-            // Ambiguous ordering, potentially duplicate imports. Neither count nor promote.
-            if let [(_, id, seconds, covered)] = batch {
-                if let Some(record) = prior.observe(seconds, *covered) {
-                    highlights.insert((*id).clone(), record);
-                }
+    for (_, group) in cohorts {
+        collect_cohort(group, &mut highlights);
+    }
+    highlights
+}
+
+fn collect_cohort(
+    mut group: Vec<(u64, &RunId, Seconds, u8)>,
+    highlights: &mut HashMap<RunId, RunHighlights>,
+) {
+    group.sort_unstable_by_key(|r| r.0);
+    let mut prior = Baseline::default();
+    for batch in group.chunk_by(|a, b| a.0 == b.0) {
+        // Ambiguous ordering, potentially duplicate imports. Neither count nor promote.
+        if let [(_, id, seconds, covered)] = batch {
+            let record = prior.observe(seconds, *covered);
+            if !record.is_empty() {
+                highlights.insert((*id).clone(), record);
             }
         }
     }
-    highlights
 }
 
 #[cfg(test)]
@@ -185,6 +236,14 @@ mod tests {
         let valid = Settings::measured(30., 800, 90., Some(false)).unwrap();
         assert_ne!(Some(valid), Settings::measured(30., 1600, 90., Some(false)));
         assert_ne!(Some(valid), Settings::measured(31., 800, 90., Some(false)));
+        assert_ne!(
+            Some(valid),
+            Settings::measured(30.0_f32.next_up(), 800, 90., Some(false))
+        );
+        assert_ne!(
+            Some(valid),
+            Settings::measured(30., 800, 90.0_f32.next_up(), Some(false))
+        );
         for (cm, dpi, fov, changed) in [
             (0., 800, 90., Some(false)),
             (30., 0, 90., Some(false)),
@@ -200,6 +259,7 @@ mod tests {
     fn exact_boundaries_and_a_dry_finish() {
         let s = count_seconds(&[0., 9999., 10000., 10000., 49999.]).unwrap();
         assert_eq!((s[0], s[9], s[10], s[49], s[59]), (1, 1, 2, 1, 0));
+        assert_eq!(count_seconds(&[59999.]).unwrap()[59], 1);
         for bad in [
             vec![],
             vec![60000.],
@@ -211,49 +271,118 @@ mod tests {
             assert!(count_seconds(&bad).is_none());
         }
     }
+
     #[test]
-    fn uncertain_final_seconds_neither_set_nor_lower_the_last_sector_record() {
+    fn uncertain_final_seconds_neither_set_nor_lower_windows_touching_last_10s() {
         let mut prior = Baseline::default();
-        let mut old = [0; 60];
-        old[59] = 50;
+        let mut uncertain = [0; TOTAL_SECS];
+        uncertain[50] = 50;
+        uncertain[59] = 50;
         for _ in 0..4 {
-            assert!(prior.observe(&old, 5).is_none());
+            assert!(prior.observe(&uncertain, 5).is_empty());
         }
-        let mut full = [0; 60];
-        full[55] = 2;
+        for (wi, w) in WINDOW_SIZES.into_iter().enumerate() {
+            assert_eq!(prior.n[wi][50 - w], 4);
+            for start in 51 - w..=60 - w {
+                assert_eq!((prior.n[wi][start], prior.best[wi][start]), (0, 0));
+            }
+        }
+
+        let mut full = [0; TOTAL_SECS];
+        full[59] = 2;
         for _ in 0..3 {
-            assert!(prior.observe(&full, 6).is_none());
+            assert!(prior.observe(&full, 6).is_empty());
         }
-        full[55] = 3;
-        assert!(prior.observe(&full, 5).is_none());
-        let win = prior.observe(&full, 6).unwrap();
-        assert_eq!(
-            (win.sector, win.previous, win.kills, win.compared),
-            (5, 2, 3, 3)
-        );
+        assert!(prior.observe(&[0; TOTAL_SECS], 5).is_empty());
+        assert!(prior.observe(&uncertain, 5).is_empty());
+        full[59] = 3;
+        let record = prior.observe(&full, 6);
+        for w in WINDOW_SIZES {
+            let win = record.get(w).unwrap();
+            assert_eq!((win.start_sec, win.end_sec), (60 - w, 60));
+            assert_eq!((win.previous, win.kills, win.compared), (2, 3, 3));
+        }
     }
 
     #[test]
-    fn only_show_a_real_positive_record_against_the_same_sector() {
-        let mut baseline = Baseline::default();
-        let mut old = [0; 60];
-        old[0] = 15;
-        old[20] = 10;
-        old[30] = 12;
+    fn sliding_windows_detect_cross_boundary_burst_and_anchor_without_leading_zeros() {
+        let mut prior = Baseline::default();
+        let mut old = [0; TOTAL_SECS];
         old[45] = 40;
         for _ in 0..3 {
-            assert!(baseline.observe(&old, 6).is_none());
+            assert!(prior.observe(&old, 6).is_empty());
         }
-        assert!(baseline.observe(&old, 6).is_none());
-        let mut new = [0; 60];
-        new[0] = 16;
-        new[20] = 8;
-        new[29] = 5;
-        new[30] = 15;
-        let r = baseline.observe(&new, 6).unwrap();
-        assert_eq!((r.sector, r.kills, r.previous, r.compared), (2, 13, 10, 4));
-        // Same gain in segment 3: deterministic first tie. Lower whole-round score still celebrates.
-        assert_eq!(r.seconds.iter().sum::<u32>(), 13);
-        assert!(baseline.observe(&new, 6).is_none());
+        let mut burst = [0; TOTAL_SECS];
+        burst[20..23].copy_from_slice(&[2, 1, 2]);
+        let record = prior.observe(&burst, 6);
+        for w in WINDOW_SIZES {
+            let win = record.get(w).unwrap();
+            assert_eq!((win.start_sec, win.end_sec), (20, 20 + w));
+            assert_eq!(win.seconds, burst[20..20 + w]);
+            assert_eq!(win.gain(), if w == 2 { 3 } else { 5 });
+        }
+
+        let mut crossing = [0; TOTAL_SECS];
+        crossing[9..12].copy_from_slice(&[3, 2, 1]);
+        let record = prior.observe(&crossing, 6);
+        for w in WINDOW_SIZES {
+            let win = record.get(w).unwrap();
+            assert_eq!((win.start_sec, win.end_sec), (9, 9 + w));
+            assert_eq!(win.kills, if w == 2 { 5 } else { 6 });
+        }
+    }
+
+    #[test]
+    fn only_positive_gain_celebrates_and_same_timestamp_ties_skipped() {
+        let ids = (0..9)
+            .map(|i| RunId::Official(i.to_string()))
+            .collect::<Vec<_>>();
+        let run = |i: usize, time, kills| {
+            let mut seconds = [0; TOTAL_SECS];
+            seconds[0] = kills;
+            (time, &ids[i], seconds, 6)
+        };
+        let mut highlights = HashMap::new();
+        collect_cohort(
+            vec![
+                run(8, 8, 4),
+                run(0, 1, 1),
+                run(1, 2, 1),
+                run(2, 3, 1),
+                run(3, 4, 50),
+                run(4, 4, 60),
+                run(5, 5, 3),
+                run(6, 6, 3),
+                run(7, 7, 2),
+            ],
+            &mut highlights,
+        );
+        assert_eq!(highlights.len(), 2);
+        for w in WINDOW_SIZES {
+            let first = highlights[&ids[5]].get(w).unwrap();
+            assert_eq!((first.previous, first.gain(), first.compared), (1, 2, 3));
+            let last = highlights[&ids[8]].get(w).unwrap();
+            assert_eq!((last.previous, last.gain(), last.compared), (3, 1, 6));
+        }
+    }
+
+    #[test]
+    fn best_or_preferred_and_available_windows_behave_deterministically() {
+        let mut prior = Baseline::default();
+        for _ in 0..3 {
+            prior.observe(&[0; TOTAL_SECS], 6);
+        }
+        let mut record = prior.observe(&[1; TOTAL_SECS], 6);
+        assert_eq!(record.available_windows(), vec![2, 3, 5, 10]);
+        assert_eq!(record.best_or_preferred(10).unwrap().window_sec, 10);
+        assert!(record.get(4).is_none());
+        for w in [DEFAULT_WINDOW_SEC, 5, 10, 2] {
+            assert_eq!(record.best_or_preferred(4).unwrap().window_sec, w);
+            let idx = WINDOW_SIZES.iter().position(|&size| size == w).unwrap();
+            record.windows[idx] = None;
+        }
+        assert!(record.is_empty());
+        assert!(record.available_windows().is_empty());
+        assert!(record.best_or_preferred(DEFAULT_WINDOW_SEC).is_none());
     }
 }

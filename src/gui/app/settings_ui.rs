@@ -1646,7 +1646,7 @@ impl KovaaksCoachApp {
             self.refresh_sessions();
             if selected_deleted {
                 // 回退选局由 refresh_sessions 内的选中收敛统一完成
-                self.history_shell.show_telemetry_perf_curve = false;
+                self.history_shell.perf_curve.chip_hover_sec = None;
             }
         }
     }

@@ -34,6 +34,7 @@ pub(crate) struct PageNavActions {
     pub go_settings: bool,
     pub go_ai_coach: bool,
     pub jump_to_replay_shot: Option<u32>,
+    pub jump_to_replay_window: Option<(u32, u32)>,
     pub jump_to_shot: Option<(u32, FocusYAxisHint)>,
     /// 概览页训练日历的「每日目标局数」被用户改动，需要主应用落盘持久化
     pub daily_goal_changed: bool,

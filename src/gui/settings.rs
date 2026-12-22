@@ -405,6 +405,21 @@ pub struct AppSettings {
     /// 「AI 教练」导航角标已读水位（epoch ms；`0` 表示尚未进入过，点进页面时自动清零，仅 `epoch_ms` 大于该值的新对局重新计数）
     #[serde(default)]
     pub ai_coach_badge_seen_ms: u64,
+    /// 局内得分与命中率走势图是否收起（`#[serde(default)]` 兼容旧配置）
+    #[serde(default)]
+    pub score_curve_collapsed: bool,
+    /// 局内得分与命中率走势图是否隐藏得分曲线
+    #[serde(default)]
+    pub score_curve_hide_score: bool,
+    /// 局内得分与命中率走势图是否隐藏命中率曲线
+    #[serde(default)]
+    pub score_curve_hide_acc: bool,
+    /// 局内得分与命中率走势图是否隐藏最佳赛段高亮
+    #[serde(default)]
+    pub score_curve_hide_best: bool,
+    /// 个人最佳赛段默认窗口秒数（`0` 表示默认 `3`；有效值为 `2 / 3 / 5 / 10`）
+    #[serde(default)]
+    pub sector_best_window_sec: u8,
 }
 
 impl Default for AppSettings {
@@ -445,6 +460,11 @@ impl Default for AppSettings {
             include_official_history: true,
             nav_collapsed: false,
             ai_coach_badge_seen_ms: 0,
+            score_curve_collapsed: false,
+            score_curve_hide_score: false,
+            score_curve_hide_acc: false,
+            score_curve_hide_best: false,
+            sector_best_window_sec: 0,
         }
     }
 }

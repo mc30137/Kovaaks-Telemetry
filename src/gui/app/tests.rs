@@ -2114,7 +2114,7 @@ fn test_history_page_click_path_clears_telemetry_on_official_switch() {
 
     let mut harness = B7Harness::new(
         sessions_dir,
-        Vec2::new(1360.0, 840.0),
+        Vec2::new(1440.0, 1200.0),
         1.0,
         UiLang::Zh,
         false,
@@ -2176,7 +2176,7 @@ fn test_official_run_muted_tab_click_opens_degradation_card() {
 
     let mut harness = B7Harness::new(
         sessions_dir,
-        Vec2::new(1360.0, 840.0),
+        Vec2::new(1440.0, 1200.0),
         1.0,
         UiLang::Zh,
         false,
@@ -2352,11 +2352,11 @@ fn test_history_official_run_scrolls_from_upper_half_under_large_font() {
         Some(RunId::Official("pasu_off_perf".into()))
     );
 
-    // 局内曲线高 188 点，排除上方高 176 点的趋势图。
+    // 局内双轴曲线高 215 点，排除上方高 176 点的趋势图。
     let curve_height = |out: &egui::FullOutput| {
         b7_filled_rects(out)
             .find(|(r, color, _)| {
-                *color == palette::BG_CANVAS && (r.height() - 188.0).abs() < 1.0
+                *color == palette::BG_CANVAS && (r.height() - 215.0).abs() < 1.0
             })
             .map_or(0.0, |(r, _, clip)| r.intersect(clip).height().max(0.0))
     };
@@ -2487,7 +2487,7 @@ fn test_auto_export_while_viewing_official_switches_atomically_to_telemetry() {
 
     let mut harness = B7Harness::new(
         sessions_dir,
-        Vec2::new(1360.0, 840.0),
+        Vec2::new(1440.0, 1200.0),
         1.0,
         UiLang::Zh,
         false,
@@ -2530,7 +2530,7 @@ fn test_merged_telemetry_with_perf_exposes_and_renders_in_run_curve() {
 
     let mut harness = B7Harness::new(
         sessions_dir,
-        Vec2::new(1360.0, 840.0),
+        Vec2::new(1440.0, 1200.0),
         1.0,
         UiLang::Zh,
         false,
@@ -2543,11 +2543,17 @@ fn test_merged_telemetry_with_perf_exposes_and_renders_in_run_curve() {
     harness.app.select_history_run(RunId::Telemetry(p));
 
     let _ = harness.frame(vec![]);
-    assert!(harness.text_present("查看局内 .perf 曲线"));
-    harness.click_text("查看局内 .perf 曲线");
+    assert!(!harness.text_present("查看局内 .perf 曲线"));
+    assert!(harness.text_present("本局得分与命中率走势"));
+    assert!(harness.text_present("热力图 & 结论"));
+    assert!(!harness.app.history_shell.perf_curve.collapsed);
+    harness.click_text("收起");
     let _ = harness.frame(vec![]);
-    assert!(harness.app.history_shell.show_telemetry_perf_curve);
-    assert!(harness.text_present("返回 7-Tab 遥测"));
+    assert!(harness.app.history_shell.perf_curve.collapsed);
+    assert!(harness.text_present("展开"));
+    harness.click_text("展开");
+    let _ = harness.frame(vec![]);
+    assert!(!harness.app.history_shell.perf_curve.collapsed);
 }
 
 #[test]
@@ -2896,12 +2902,31 @@ fn sector_best_from_paired_files_reaches_selected_history_page() {
     let id = |i: usize| RunId::Telemetry(paths[i].clone());
     assert!(h.app.sector_bests.contains_key(&id(5)));
     assert!(!h.app.sector_bests.contains_key(&id(6)));
+    let hl10 = h.app.sector_bests[&id(5)].get(10).expect("10s highlight");
+    assert_eq!((hl10.start_sec, hl10.end_sec, hl10.kills, hl10.previous), (20, 30, 3, 1));
     h.app.active_page = PrimaryNavPage::History;
     h.app.select_history_run(id(5));
-    assert!(h.text_present("20–30 秒：3 杀（此前 1 杀）"));
-    h.click_text("个人最佳赛段");
-    assert!(h.text_present("对比此前 3 局"));
-    assert!(h.text_present("每秒击杀：1 · 1 · 1 · 0"));
+    assert!(h.text_present("本局得分与命中率走势"));
+    assert!(h.text_present("★ 本局最佳 3s"));
+    h.click_text("最佳 10s");
+    let _ = h.frame(vec![]);
+    assert_eq!(h.app.history_shell.perf_curve.window_sec, 10);
+    assert!(h.text_present("★ 本局最佳 10s"));
+    assert!(h.text_present("20–30") || h.text_present("0:20–0:30"));
     h.app.time_scope = ScenarioTimeScope::AllTime;
-    assert!(!h.text_present("个人最佳赛段"));
+    assert!(!h.text_present("★ 本局最佳 10s"));
+}
+
+#[test]
+fn legacy_settings_json_deserializes_score_curve_defaults() {
+    let raw = r#"{"mouse_dpi":800,"horizontal_sens":0.35,"sens_scale":"valorant"}"#;
+    let parsed: AppSettings = serde_json::from_str(raw).expect("legacy json should parse");
+    assert!(!parsed.score_curve_collapsed);
+    assert!(!parsed.score_curve_hide_score);
+    assert!(!parsed.score_curve_hide_acc);
+    assert!(!parsed.score_curve_hide_best);
+    assert_eq!(parsed.sector_best_window_sec, 0);
+    let ui = crate::gui::official_detail::PerfCurveUiState::from_settings(&parsed);
+    assert!(ui.show_score && ui.show_acc && ui.show_best && !ui.collapsed);
+    assert_eq!(ui.window_sec, 3);
 }

@@ -203,8 +203,11 @@ pub(super) fn render_session_header_bar(
     report: &AiCoachSessionReport,
     lang: UiLang,
     agg_opt: Option<&AggregatedSessionView>,
-) {
+    run_highlights: Option<&crate::gui::sector_best::RunHighlights>,
+    selected_window_sec: &mut usize,
+) -> bool {
     let cur_lang = lang;
+    let mut window_changed = false;
     let meta = &report.session_meta;
     let ic = &meta.integrity_check;
     let coord = &report.accuracy_heatmap.coordinate_system;
@@ -340,6 +343,21 @@ pub(super) fn render_session_header_bar(
                         report, cur_lang,
                     ));
                 }
+                if agg_opt.is_none() {
+                    if let Some(hl) = run_highlights.and_then(|h| h.get(*selected_window_sec)) {
+                        let start_s = format!("{}:{:02}", hl.start_sec / 60, hl.start_sec % 60);
+                        let end_s = format!("{}:{:02}", hl.end_sec / 60, hl.end_sec % 60);
+                        let pill_txt = match cur_lang {
+                            UiLang::Zh => {
+                                format!("★ 本局最佳 {}s · {}–{}", hl.window_sec, start_s, end_s)
+                            }
+                            UiLang::En => {
+                                format!("★ Best {}s · {}–{}", hl.window_sec, start_s, end_s)
+                            }
+                        };
+                        render_mini_pill(ui, &pill_txt, palette::GOLD);
+                    }
+                }
             });
             ui.add_space(2.0);
             let time_span_text = if let Some(agg) = agg_opt {
@@ -392,7 +410,69 @@ pub(super) fn render_session_header_bar(
                 .color(palette::TEXT_MUTED),
             );
         });
+        if agg_opt.is_none() {
+            if let Some(hls) = run_highlights.filter(|h| !h.is_empty()) {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::Frame::none()
+                        .fill(palette::BG_PANEL)
+                        .stroke(Stroke::new(1.0, palette::BORDER))
+                        .rounding(Rounding::same(7.0))
+                        .inner_margin(Margin::symmetric(2.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                            // right_to_left 内从右往左添加，使最终视觉顺序保持 2s | 3s | 5s | 10s
+                            for &w in crate::gui::sector_best::WINDOW_SIZES.iter().rev() {
+                                let has_hl = hls.get(w).is_some();
+                                let active = *selected_window_sec == w;
+                                let label = match cur_lang {
+                                    UiLang::Zh => {
+                                        if has_hl && !active {
+                                            format!("最佳 {w}s•")
+                                        } else {
+                                            format!("最佳 {w}s")
+                                        }
+                                    }
+                                    UiLang::En => {
+                                        if has_hl && !active {
+                                            format!("Best {w}s•")
+                                        } else {
+                                            format!("Best {w}s")
+                                        }
+                                    }
+                                };
+                                let color = if active {
+                                    palette::GOLD
+                                } else if has_hl {
+                                    palette::tint(palette::GOLD, 190)
+                                } else {
+                                    palette::TEXT_MUTED
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(label).size(type_scale::FOOTNOTE).color(color),
+                                )
+                                .fill(if active {
+                                    palette::tint(palette::GOLD, 50)
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(if active {
+                                    Stroke::new(1.0, palette::tint(palette::GOLD, 110))
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .rounding(Rounding::same(5.0))
+                                .min_size(Vec2::new(0.0, 20.0));
+                                if ui.add(btn).clicked() && *selected_window_sec != w {
+                                    *selected_window_sec = w;
+                                    window_changed = true;
+                                }
+                            }
+                        });
+                });
+            }
+        }
     });
+    window_changed
 }
 
 /// 同练习项目数据范围切换栏（默认当前对局，可选 1天 / 1周 / 1月 / 1年 / 全部时间 / 自定义）
@@ -1250,6 +1330,7 @@ pub(super) fn render_history_top_verdict_banner(
     replay: Option<&ReplaySequence>,
     report: &AiCoachSessionReport,
     simple: bool,
+    best_highlight: Option<&crate::gui::sector_best::WindowHighlight>,
 ) -> PageNavActions {
     let mut actions = PageNavActions::default();
     let grade_color = crate::gui::pages::score_accent(ins.overall_score);
@@ -1277,6 +1358,13 @@ pub(super) fn render_history_top_verdict_banner(
                 grade_color,
             );
             crate::gui::widgets::render_mini_pill(ui, &ins.mode_label, palette::accent());
+            if let Some(hl) = best_highlight.filter(|_| single) {
+                let badge_txt = match lang {
+                    UiLang::Zh => format!("★ 最佳 {}s", hl.window_sec),
+                    UiLang::En => format!("★ Best {}s", hl.window_sec),
+                };
+                crate::gui::widgets::render_mini_pill(ui, &badge_txt, palette::GOLD);
+            }
 
             if let Some(issue) = ins.issues.first() {
                 ui.label(
@@ -1315,6 +1403,33 @@ pub(super) fn render_history_top_verdict_banner(
                     .bold()
                     .color(palette::accent()),
             );
+
+            if let Some(hl) = best_highlight.filter(|hl| {
+                single
+                    && replay
+                        .filter(|r| r.is_playable())
+                        .is_some_and(|r| {
+                            r.window_time_ms(hl.start_sec as u32, hl.end_sec as u32, report)
+                                .is_some()
+                        })
+            }) {
+                let lbl = match lang {
+                    UiLang::Zh => format!("▶ 0.25× 慢放最佳 {}s", hl.window_sec),
+                    UiLang::En => format!("▶ 0.25× Best {}s", hl.window_sec),
+                };
+                let btn = egui::Button::new(
+                    RichText::new(lbl)
+                        .size(11.5)
+                        .bold()
+                        .color(palette::GOLD),
+                )
+                .fill(palette::tint(palette::GOLD, 30))
+                .stroke(Stroke::new(1.0, palette::tint(palette::GOLD, 95)))
+                .rounding(Rounding::same(5.0));
+                if ui.add(btn).clicked() {
+                    actions.jump_to_replay_window = Some((hl.start_sec as u32, hl.end_sec as u32));
+                }
+            }
 
             if let Some(issue) = ins.issues.first().filter(|_| single) {
                 for &id in issue.example_shots.iter().take(3) {

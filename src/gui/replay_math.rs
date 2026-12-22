@@ -862,6 +862,37 @@ impl ReplaySequence {
             .map(|e| e.t_offset_ms as f32)
     }
 
+/// 将整局秒级窗口 `[start_sec, end_sec]` 映射到当前回放侧车的局部毫秒区间。
+    ///
+    /// 与 [`Self::shot_time_ms`] 共用 `source_start_ms` / 旧版截短侧车偏移规则。
+    /// 若窗口完全落在侧车保留范围之外（或有效长度不足 50ms），返回 `None`。
+    pub(crate) fn window_time_ms(
+        &self,
+        start_sec: u32,
+        end_sec: u32,
+        report: &crate::types::AiCoachSessionReport,
+    ) -> Option<(f32, f32)> {
+        if end_sec <= start_sec {
+            return None;
+        }
+        let offset = self.source_start_ms.map(|ms| ms as f64).unwrap_or_else(|| {
+            if self.is_truncated_window {
+                (report.session_meta.duration_sec * 1000.0 - self.duration_ms as f64).max(0.0)
+            } else {
+                0.0
+            }
+        });
+        let raw_start = start_sec as f64 * 1000.0 - offset;
+        let raw_end = end_sec as f64 * 1000.0 - offset;
+        let dur = self.duration_ms as f64;
+        if raw_end <= 0.0 || raw_start >= dur {
+            return None;
+        }
+        let s = raw_start.clamp(0.0, dur) as f32;
+        let e = raw_end.clamp(s as f64, dur) as f32;
+        (e > s + 50.0).then_some((s, e))
+    }
+
     pub fn is_playable(&self) -> bool {
         self.frames.len() >= 2 && self.duration_ms > 0
     }
