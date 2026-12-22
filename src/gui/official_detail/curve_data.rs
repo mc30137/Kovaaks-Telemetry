@@ -80,6 +80,31 @@ fn covers_raw_window(decoded: &PerfDecodedRun, a: usize, b: usize) -> bool {
     })
 }
 
+/// Width of the causal, shot-weighted accuracy trend in both chart and tooltip.
+pub(super) const ACCURACY_WINDOW_SECS: usize = 5;
+
+fn trailing_accuracy(decoded: &PerfDecodedRun, ordered: &[&PerfSecondBucket]) -> Option<f32> {
+    let point = ordered.last()?;
+    let end = point.sec as usize + 1;
+    let start = end.saturating_sub(ACCURACY_WINDOW_SECS);
+    let n = end - start;
+    if point.shots_fired == 0 || !covers_raw_window(decoded, start, end) {
+        return None;
+    }
+    // Native decoding emits one row per second (including genuinely quiet rows).
+    // A missing row is not a quiet row. Never pull an older row across a hole.
+    let window = ordered.get(ordered.len().checked_sub(n)?..)?;
+    if !window.iter().enumerate().all(|(i, p)| p.sec as usize == start + i) {
+        return None;
+    }
+    let (hit, fired) = window.iter().fold((0_u64, 0_u64), |(h, f), p| {
+        (h + u64::from(p.shots_hit), f + u64::from(p.shots_fired))
+    });
+    // Delayed hit counters may land in a different bucket from the shot. Do not
+    // present an impossible percentage or clamp it to a fictitious 100%.
+    (hit <= fired).then(|| (100. * hit as f64 / fired as f64) as f32)
+}
+
 /// 单秒派生点（严格忠实于 `.perf` 桶，无开火秒不补 0% 命中率）。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DerivedPerfPoint<'a> {
@@ -102,7 +127,6 @@ pub(super) fn build_cumulative_series(decoded: &PerfDecodedRun) -> (Vec<DerivedP
     let mut points = Vec::with_capacity(ordered.len());
 
     for (i, &b) in ordered.iter().enumerate() {
-        // Shot-weighted trailing three seconds; the current second must have shots.
         let sec = b.sec as usize;
         let sample = if decoded.tick_coverage == TickCoverage::Independent {
             SampleKind::Second
@@ -113,15 +137,7 @@ pub(super) fn build_cumulative_series(decoded: &PerfDecodedRun) -> (Vec<DerivedP
         } else {
             SampleKind::Second
         };
-        let recent_accuracy_pct = (b.shots_fired > 0
-            && covers_raw_window(decoded, (sec + 1).saturating_sub(3), sec + 1)).then(|| {
-            let (hits, fired) = ordered[..=i].iter().rev()
-                .take_while(|prior| b.sec - prior.sec < 3)
-                .filter(|prior| prior.shots_fired > 0)
-                .fold((0u64, 0u64), |(h, f), prior|
-                    (h + u64::from(prior.shots_hit), f + u64::from(prior.shots_fired)));
-            (100.0 * hits as f64 / fired as f64) as f32
-        });
+        let recent_accuracy_pct = trailing_accuracy(decoded, &ordered[..=i]);
         let delta = if b.score_delta.is_finite() {
             b.score_delta
         } else {
@@ -305,8 +321,35 @@ mod tests {
             bucket(7, 2, 1, 0, 0.)], 8., 1.);
         let (points, _, _, _) = build_cumulative_series(&decoded);
         assert_eq!(points.iter().map(|p| p.recent_accuracy_pct).collect::<Vec<_>>(),
-            [Some(0.), Some(90.), None, Some(90.), Some(50.)]);
+            [Some(0.), Some(90.), None, Some(900./11.), None]);
         assert_eq!(points[1].bucket.accuracy_pct, Some(100.)); // hover keeps raw data
+    }
+
+    #[test]
+    fn delayed_hits_are_counted_only_in_reconcilable_accuracy_windows() {
+        let d = decoded_with(vec![
+            bucket(0, 1, 0, 0, 0.), bucket(1, 0, 2, 0, 0.),
+            bucket(2, 1, 1, 0, 0.), bucket(3, 1, 0, 0, 0.),
+        ], 4., 1.);
+        let (p, _, _, _) = build_cumulative_series(&d);
+        assert_eq!(p[1].recent_accuracy_pct, None); // no shots at the plotted second
+        assert_eq!(p[2].recent_accuracy_pct, None); // 3 hits for 2 shots: unknown, not 150%
+        assert_eq!(p[3].recent_accuracy_pct, Some(100.)); // 3 hits, 3 shots across the window
+    }
+
+    #[test]
+    fn five_second_accuracy_has_no_lookahead_and_expires_old_shots() {
+        let mut d = decoded_with((0..10).map(|sec| {
+            bucket(sec, 1, u32::from(sec >= 5), 0, 2.)
+        }).collect(), 10., 1.);
+        let line = |d: &PerfDecodedRun| build_cumulative_series(d).0.into_iter()
+            .map(|p| p.recent_accuracy_pct).collect::<Vec<_>>();
+        let full = line(&d);
+        // A switch from all misses to all hits reaches 60% on the third new shot.
+        assert_eq!(full, [0.,0.,0.,0.,0.,20.,40.,60.,80.,100.].map(Some));
+        d.timeline.truncate(7);
+        assert_eq!(line(&d), full[..7]);
+        assert!((perf_totals(&d).accuracy_pct.unwrap() - 200./7.).abs() < 1e-4);
     }
 
     #[test]

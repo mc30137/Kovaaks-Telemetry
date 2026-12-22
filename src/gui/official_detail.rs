@@ -28,7 +28,7 @@ use crate::gui::motion::{self, MotionTokens};
 use crate::gui::score_sectors::{local_pace::LocalPaceReason, Highlight, Pace, Review};
 mod curve_data;
 mod score_feedback;
-use curve_data::{build_cumulative_series, perf_axis_span, perf_totals, window_score_gain, DerivedPerfPoint, SampleKind};
+use curve_data::{build_cumulative_series, perf_axis_span, perf_totals, window_score_gain, DerivedPerfPoint, SampleKind, ACCURACY_WINDOW_SECS};
 use crate::gui::sector_best::{RunHighlights, WindowHighlight, DEFAULT_WINDOW_SEC, WINDOW_SIZES};
 use crate::gui::settings::{AppSettings, ScoreCurveMode};
 use crate::gui::tabs::ActiveTabId;
@@ -862,7 +862,7 @@ pub(crate) fn render_in_run_perf_curve_with_frame(
                 ui_state.show_acc,
                 palette::ACC_CYAN,
                 false,
-                tr(lang, "近 3 秒命中率（右轴）", "3s accuracy (R)"),
+                &accuracy_window_label(lang, true),
                 false,
             )
             .clicked()
@@ -1586,7 +1586,7 @@ fn paint_perf_curve_canvas(
         }
     }
 
-    // ---- 右轴：近 3 秒合计命中率（1.5px 青蓝折线，缺口/零开火秒严格断开）----
+    // ---- 右轴：近 5 秒合计命中率（1.5px 青蓝折线，缺口/零开火秒严格断开）----
     if ui_state.show_acc {
         let acc_stroke = Stroke::new(1.5, palette::tint(teal, 217));
         let mut prev: Option<(u32, Pos2)> = None;
@@ -1776,7 +1776,7 @@ fn paint_perf_curve_canvas(
         painter.text(
             plot.center(),
             Align2::CENTER_CENTER,
-            if series.iter().any(|p| p.sample != SampleKind::Second) {
+            if series.iter().any(|p| p.bucket.shots_fired > 0 || p.sample != SampleKind::Second) {
                 tr(lang, "没有可核验的命中率窗口", "No verified accuracy windows")
             } else {
                 tr(lang, "本局每秒均无开火记录，无命中率可绘制", "No shots were fired in any second — nothing to plot")
@@ -1946,6 +1946,14 @@ fn point_at_second<'a, 'b>(series: &'a [DerivedPerfPoint<'b>], sec: u32) -> Opti
     series.binary_search_by_key(&sec, |p| p.bucket.sec).ok().map(|i| &series[i])
 }
 
+fn accuracy_window_label(lang: UiLang, right_axis: bool) -> String {
+    let axis = if right_axis { tr(lang, "（右轴）", " (R)") } else { "" };
+    match lang {
+        UiLang::Zh => format!("近 {ACCURACY_WINDOW_SECS} 秒命中率{axis}"),
+        UiLang::En => format!("{ACCURACY_WINDOW_SECS}s accuracy{axis}"),
+    }
+}
+
 fn hover_lines(pt: &DerivedPerfPoint<'_>, header: String, has_score_series: bool, lang: UiLang) -> Vec<String> {
     if pt.sample == SampleKind::Missing {
         return vec![header, tr(lang, "本秒没有独立采样", "No separate sample for this second").into()];
@@ -1977,7 +1985,7 @@ fn hover_lines(pt: &DerivedPerfPoint<'_>, header: String, has_score_series: bool
             format!("{label} {acc_txt}")
         };
         let window_txt = pt.recent_accuracy_pct.map(|a| format!("{a:.1}%")).unwrap_or_else(|| "—".into());
-        let window_label = format!("{} {window_txt}", tr(lang, "近 3 秒命中率", "3s accuracy"));
+        let window_label = format!("{} {window_txt}", accuracy_window_label(lang, false));
         let line2 = match lang {
             UiLang::Zh => format!(
                 "{label}击杀 {} · {}/{}",
@@ -2312,7 +2320,7 @@ mod tests {
         let point = point_at_second(&series, 2).unwrap();
         let en = hover_lines(point, format_mmss(2), has_score, UiLang::En);
         assert!(en.iter().any(|s| s.contains("This sec 75%")));
-        assert!(en.iter().any(|s| s.contains("3s accuracy 83.3%")));
+        assert!(en.iter().any(|s| s.contains("5s accuracy 83.3%")));
     }
 
     #[test]
@@ -2320,11 +2328,12 @@ mod tests {
         use crate::collector::perf_watcher::TickCoverage;
         let mut d = decoded_with(vec![
             bucket(0, 0, 0, 0, 0.), bucket(1, 4, 2, 1, 6.), bucket(2, 2, 1, 0, 3.),
-            bucket(3, 2, 2, 0, 3.), bucket(4, 1, 1, 0, 3.), bucket(5, 0, 0, 0, 0.),
-        ], 6., 1.);
+            bucket(3, 2, 2, 0, 3.), bucket(4, 1, 1, 0, 3.), bucket(5, 2, 1, 0, 3.),
+            bucket(6, 1, 0, 0, 3.), bucket(7, 0, 0, 0, 0.),
+        ], 8., 1.);
         // The first actual native sample spans two seconds. Compare only what
         // can be known at *both* endpoints, even when the whole round reconciles.
-        d.score_coverage = vec![false, true, true, true, true, true];
+        d.score_coverage = vec![false, true, true, true, true, true, true, true];
         d.tick_coverage = TickCoverage::Reconciled;
         let (series, _, _, _) = build_cumulative_series(&d);
         let text = |sec: usize, lang| hover_lines(&series[sec], String::new(), true, lang).join(" ");
@@ -2336,16 +2345,19 @@ mod tests {
         assert!(text(1, UiLang::En).contains("cannot split counts by second"));
         assert_eq!(series[1].cum_score, 6.0);
         assert_eq!(series[2].recent_accuracy_pct, Some(50.)); // [0,3)
-        assert_eq!(series[3].recent_accuracy_pct, None);     // [1,4) cuts the first sample
-        assert_eq!(series[4].recent_accuracy_pct, Some(80.)); // [2,5)
-        assert!(text(5, UiLang::Zh).contains("无开火"));    // observed, genuinely quiet
+        assert_eq!(series[3].recent_accuracy_pct, Some(62.5)); // start of run: [0,4)
+        assert_eq!(series[4].recent_accuracy_pct, Some(600./9.)); // [0,5)
+        assert_eq!(series[5].recent_accuracy_pct, None); // [1,6) splits the merged tick
+        assert_eq!(series[6].recent_accuracy_pct, Some(62.5)); // [2,7)
+        assert!(text(7, UiLang::Zh).contains("无开火"));    // observed, genuinely quiet
         assert_eq!(window_score_gain(&d, 0, 3), Some(9.));
         assert_eq!(window_score_gain(&d, 1, 4), None);
 
         d.tick_coverage = TickCoverage::Unverified;
         let (points, _, _, _) = build_cumulative_series(&d);
         assert_eq!(points[2].recent_accuracy_pct, None); // no independent pair proof
-        assert_eq!(points[4].recent_accuracy_pct, Some(80.));
+        assert_eq!(points[4].recent_accuracy_pct, None);
+        assert_eq!(points[6].recent_accuracy_pct, Some(62.5));
         assert_eq!(window_score_gain(&d, 0, 3), None);
         assert_eq!(window_score_gain(&d, 2, 5), Some(9.));
         // Irregular point events aren't native snapshots. Gaps do not imply merged counts.
@@ -2585,9 +2597,22 @@ mod tests {
         });
         let text_tel = collect_text(&out_tel);
         assert!(!text_tel.contains("得分（左轴）"));
-        assert!(text_tel.contains("近 3 秒命中率（右轴）"));
+        assert!(text_tel.contains("近 5 秒命中率（右轴）"));
         assert!(text_tel.contains("个人最佳 3 秒"));
         assert!(text_tel.contains("慢放 0:10–0:13"));
+
+        // "No shots" and "no trustworthy trend" are not interchangeable.
+        for (shots, expected) in [(0, "无开火记录"), (2, "没有可核验的命中率窗口")] {
+            let disjoint = Ok(decoded_with(vec![bucket(7, shots, u32::from(shots > 0), 0, 0.)], 8., 1.));
+            let mut acc_only = PerfCurveUiState { show_score: false, ..Default::default() };
+            let out = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_in_run_perf_curve(ui, UiLang::Zh, &row, Some(&disjoint),
+                        &mut acc_only, None, None, true, false);
+                });
+            });
+            assert!(collect_text(&out).contains(expected));
+        }
 
         // The CSV record is independent of the per-second official timeline.
         let no_ticks = Ok(decoded_with(vec![], 60., 1.));
@@ -2613,7 +2638,7 @@ mod tests {
             let text = collect_text(&out);
             assert!(text.contains(tr(lang, "个人最佳 10 秒", "Personal Best 10s")));
             assert!(text.contains(tr(lang, "19s:1杀", "19s:1k")), "last chip must be visible");
-            assert!(!text.contains(tr(lang, "近 3 秒命中率（右轴）", "3s accuracy (R)")));
+            assert!(!text.contains(tr(lang, "近 5 秒命中率（右轴）", "5s accuracy (R)")));
             assert!(!text.contains("+0.0"));
             for shape in &out.shapes {
                 if let egui::Shape::Text(t) = &shape.shape {

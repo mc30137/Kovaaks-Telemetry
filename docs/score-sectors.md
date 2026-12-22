@@ -4,7 +4,7 @@
 
 打开「历史记录 → 当前对局」，选择一场，查看 KPI 下方的得分走势图。跨局比较需要开启「混排官方历史」，并有可核验的同条件记录。
 
-- **先看本局**：上方 S1/S2/S3 展示固定三分段。下方「纪录模式」以蓝色累计线和渐变标出历史同期最佳区间；切到「表现模式」时，黄＝局部得分低于此前同期平均，绿＝接近平均，紫＝高于平均。青色线是最近 3 秒命中率（右轴），不是分数。把鼠标移到真实记录的一秒，可看累计分数、命中和该段与历史的差值。
+- **先看本局**：上方 S1/S2/S3 展示固定三分段。下方「纪录模式」以蓝色累计线和渐变标出历史同期最佳区间；切到「表现模式」时，黄＝局部得分低于此前同期平均，绿＝接近平均，紫＝高于平均。青色线是最近 5 秒的平滑命中率（右轴）：用这段的总命中数除以总开火数，不是每秒百分比的平均，也不取未来数据。开局不足 5 秒时用已有秒数；当前秒无开火、窗口边界不可核验、或窗口内命中数大于开火数时不画该点。悬浮仍显示原始本秒值；原生合并采样只标合计。把鼠标移到真实记录的一秒，可看累计分数、命中和该段与历史的差值。
 - **再看突破**：每局自动展示最多三项，不保证每局都有。看区间起止、时长、净得分和原纪录或 P95；有多个区间可点「在曲线上定位」。区间高亮不替代上方固定赛段数据。点击专项原有的击杀纪录与慢放在「查看击杀赛段详情」；没有可核验积分时，仍可单独显示已验证的击杀高光。
 - **想核对数据**：展开「查看纪录来源与长期趋势」，可看各段成绩的来源日期、平均分与比较范围、历史最长纪录以及各项长期指标的样本和依据。没采到的数据不会按零分、零命中或没有进步处理。
 
@@ -58,7 +58,7 @@
 
 ## English quick guide
 
-In **History → Current run**, open a matched run and find its score chart under the KPIs. Enable the official-history overlay to include eligible linked records. The left axis is cumulative score; the right axis is rolling three-second accuracy. Record mode highlights a verified best aligned stint on the cumulative curve. Performance mode uses yellow, green and purple for below, near and above the prior average **over the same local time window**. The S1/S2/S3 cards remain fixed thirds. They are not three quantiles of the current score. Hover over an observed second to inspect it.
+In **History → Current run**, open a matched run and find its score chart under the KPIs. Enable the official-history overlay to include eligible linked records. The left axis is cumulative score; the right axis shows hits divided by shots over the trailing five seconds (only the elapsed seconds at the start). It does not average percentages or look ahead. No point is drawn when the current second has no shots, a boundary cannot be verified, or the window has more hits than shots. Hover still shows the underlying second or merged-sample total. Record mode highlights a verified best aligned stint on the cumulative curve. Performance mode uses yellow, green and purple for below, near and above the prior average **over the same local time window**. The S1/S2/S3 cards remain fixed thirds. They are not three quantiles of the current score. Hover over an observed second to inspect it.
 
 **Pre-run theoretical best** uses three earlier sector records; the updated composite including the viewed run is separate. Neither is a guaranteed single-run score. Candidate stints can start anywhere, but every earlier run contributes its net points only between the **identical start and end**. A 14-second burst elsewhere is not a comparison for seconds 23–37. Second-bucket recordings cannot establish a 23.5–37.8s result; the UI never interpolates fractional boundaries. A run missing its opening seconds can still contribute to a fully observed later interval’s P95. The separate multiple-window calibration needs at least 40 fully observed historical runs. Up to three distinct results can appear, including genuine recent records or exceptional stints. **Locate on curve** switches the marked interval; **Record sources and long-term trends** shows sources, sample sizes and frozen references. **Inspect kill-sector details** opens the independent legacy click view when available.
 
