@@ -82,12 +82,12 @@ pub(super) fn collector_diagnostic_text(
             tr(lang, "读取权限被拒绝", "Process Access Denied"),
             if lang == UiLang::Zh {
                 format!(
-                    "无法读取游戏进程 (PID {})：请检查 KovaaK's/Steam 是否以管理员身份运行，或被安全软件拦截。",
+                    "已找到游戏进程 (PID {})，但无法实时采集。两种启动方式见「设置 → 游戏与外设 → 启动方式」；无需关闭安全软件。",
                     pid
                 )
             } else {
                 format!(
-                    "Cannot read game (PID {}): check if KovaaK's/Steam runs as Admin or is blocked by AV.",
+                    "Game found (PID {}), but live capture is unavailable. See Settings → Game & Gear → Launch Mode for both startup options. Keep security software on.",
                     pid
                 )
             },

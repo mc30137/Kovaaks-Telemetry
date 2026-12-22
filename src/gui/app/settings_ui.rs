@@ -789,8 +789,8 @@ impl KovaaksCoachApp {
                 egui::CollapsingHeader::new(
                     RichText::new(tr(
                         lang,
-                        "高级 / 备选：通过 Steam 启动项跟随启动 (--launch %command%)",
-                        "Advanced / Legacy: Steam Launch Option (--launch %command%)",
+                        "用 Steam 启动（兼容模式）",
+                        "Launch through Steam (compatibility mode)",
                     ))
                     .size(type_scale::CAPTION)
                     .color(palette::TEXT_SECONDARY),
@@ -828,8 +828,8 @@ impl KovaaksCoachApp {
                                 false,
                                 tr(
                                     lang,
-                                    "已复制 Steam 启动选项！请在 Steam 库右键 KovaaK's → 属性 → 通用 → 启动选项中粘贴。",
-                                    "Copied Steam launch option! Paste it into Steam -> KovaaK's Properties -> Launch Options.",
+                                    "已复制。在 Steam 库右键 KovaaK's → 属性 → 通用 → 启动选项中粘贴。已有游戏参数请保留在 %command% 后面。",
+                                    "Copied. Paste it in Steam Library → KovaaK's → Properties → General → Launch Options. Keep existing game arguments after %command%.",
                                 )
                                 .to_string(),
                             ));
