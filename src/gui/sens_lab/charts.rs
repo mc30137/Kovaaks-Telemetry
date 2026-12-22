@@ -14,15 +14,15 @@ pub(super) fn render_sensitivity_charts(
     verdict: &SensFitVerdict,
     profile: TargetGameProfile,
 ) {
+    let avail_w = ui.available_width();
+    let row_id = ui
+        .id()
+        .with(("sens_lab_dual_charts_row_h", (avail_w / 16.0).round() as i32));
+    let prev_min_h = crate::gui::widgets::cached_row_min_height(ui, row_id);
+    let mut max_nat = 0.0_f32;
     ui.columns(2, |cols| {
         // 左图：综合生物力学损失 L(S) 与拟合抛物线
-        egui::Frame::none()
-            .fill(palette::BG_CARD)
-            .stroke(Stroke::new(1.0, palette::BORDER))
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::symmetric(12.0, 10.0))
-            .show(&mut cols[0], |ui| {
-                ui.set_width(ui.available_width());
+        let (_, nat0) = crate::gui::widgets::show_card_aligned(&mut cols[0], prev_min_h, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(tr(
@@ -182,13 +182,7 @@ pub(super) fn render_sensitivity_charts(
             });
 
         // 右图：过冲 % (红) vs 欠冲 % (天蓝) + 8-25Hz 震颤×200 (琥珀)
-        egui::Frame::none()
-            .fill(palette::BG_CARD)
-            .stroke(Stroke::new(1.0, palette::BORDER))
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::symmetric(12.0, 10.0))
-            .show(&mut cols[1], |ui| {
-                ui.set_width(ui.available_width());
+        let (_, nat1) = crate::gui::widgets::show_card_aligned(&mut cols[1], prev_min_h, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(tr(
@@ -320,7 +314,9 @@ pub(super) fn render_sensitivity_charts(
                     painter.circle_filled(p, 3.0, palette::AMBER);
                 }
             });
+        max_nat = nat0.max(nat1);
     });
+    crate::gui::widgets::commit_row_natural_height(ui, row_id, prev_min_h, max_nat);
 }
 
 pub(super) fn render_bucket_comparison_table(

@@ -281,8 +281,11 @@ impl TelemetryTab for Polar8WayTab {
         );
         ui.add_space(8.0);
 
-        let render_radar = |tab: &mut Self, ui: &mut egui::Ui| {
-            render_section_card_help(
+        let render_radar = |tab: &mut Self,
+                            ui: &mut egui::Ui,
+                            min_outer_h: Option<f32>|
+         -> (egui::Response, f32) {
+            render_section_card_help_aligned(
                 ui,
                 tr(
                     lang,
@@ -290,6 +293,7 @@ impl TelemetryTab for Polar8WayTab {
                     "8-Way Polar Radar",
                 ),
                 crate::gui::glossary::texts::POLAR_8WAY,
+                min_outer_h,
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(
@@ -350,7 +354,7 @@ impl TelemetryTab for Polar8WayTab {
                     ui.add_space(6.0);
                     tab.draw_polar_radar(ui, &sectors, lang);
                 },
-            );
+            )
         };
 
         let render_matrix = |ui: &mut egui::Ui| {
@@ -371,18 +375,19 @@ impl TelemetryTab for Polar8WayTab {
             );
         };
 
-        let render_diagnosis = |ui: &mut egui::Ui| {
-            render_section_card(
+        let render_diagnosis = |ui: &mut egui::Ui, min_outer_h: Option<f32>| -> (egui::Response, f32) {
+            render_section_card_aligned(
                 ui,
                 tr(
                     lang,
                     "方向性肌群与手腕诊断",
                     "Directional Muscle & Wrist Diagnosis",
                 ),
+                min_outer_h,
                 |ui| {
                     draw_anisotropy_diagnosis(ui, &sectors, lang);
                 },
-            );
+            )
         };
 
         let avail_w = ui.available_width();
@@ -390,6 +395,13 @@ impl TelemetryTab for Polar8WayTab {
             let gap = 12.0;
             let left_w = (avail_w * 0.43).clamp(360.0, 520.0);
             let right_w = (avail_w - left_w - gap).max(400.0);
+            let pair_id = ui
+                .id()
+                .with(("polar_click_pair_left_h", (avail_w / 16.0).round() as i32));
+            let prev_left_min_h = cached_row_min_height(ui, pair_id);
+            let mut left_outer_h = 0.0_f32;
+            let mut left_natural_h = 0.0_f32;
+            let mut right_outer_h = 0.0_f32;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 ui.allocate_ui_with_layout(
@@ -397,7 +409,9 @@ impl TelemetryTab for Polar8WayTab {
                     Layout::top_down(Align::LEFT),
                     |ui| {
                         ui.set_width(left_w);
-                        render_radar(self, ui);
+                        let (l_resp, l_nat) = render_radar(self, ui, prev_left_min_h);
+                        left_outer_h = l_resp.rect.height();
+                        left_natural_h = l_nat;
                     },
                 );
                 ui.allocate_ui_with_layout(
@@ -405,18 +419,29 @@ impl TelemetryTab for Polar8WayTab {
                     Layout::top_down(Align::LEFT),
                     |ui| {
                         ui.set_width(right_w);
+                        let right_top_y = ui.cursor().top();
                         render_matrix(ui);
                         ui.add_space(10.0);
-                        render_diagnosis(ui);
+                        let used_above_bot = (ui.cursor().top() - right_top_y).max(0.0);
+                        let diag_target = (left_natural_h - used_above_bot >= 80.0)
+                            .then(|| (left_outer_h - used_above_bot).max(80.0));
+                        let (diag_resp, _) = render_diagnosis(ui, diag_target);
+                        right_outer_h = (diag_resp.rect.bottom() - right_top_y).max(0.0);
                     },
                 );
             });
+            let next_left_min_h = if right_outer_h > left_natural_h + 0.5 {
+                right_outer_h
+            } else {
+                0.0
+            };
+            commit_row_natural_height(ui, pair_id, prev_left_min_h, next_left_min_h);
         } else {
-            render_radar(self, ui);
+            render_radar(self, ui, None);
             ui.add_space(10.0);
             render_matrix(ui);
             ui.add_space(10.0);
-            render_diagnosis(ui);
+            render_diagnosis(ui, None);
         }
     }
 }
@@ -855,8 +880,11 @@ impl Polar8WayTab {
         );
         ui.add_space(8.0);
 
-        let render_radar = |tab: &mut Self, ui: &mut egui::Ui| {
-            render_section_card_help(
+        let render_radar = |tab: &mut Self,
+                            ui: &mut egui::Ui,
+                            min_outer_h: Option<f32>|
+         -> (egui::Response, f32) {
+            render_section_card_help_aligned(
                 ui,
                 tr(
                     lang,
@@ -864,6 +892,7 @@ impl Polar8WayTab {
                     "Tracking 8-Way Polar Radar (By Target Motion)",
                 ),
                 crate::gui::glossary::texts::POLAR_8WAY,
+                min_outer_h,
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(
@@ -924,7 +953,7 @@ impl Polar8WayTab {
                     ui.add_space(6.0);
                     tab.draw_tracking_polar_radar(ui, &sectors, lang);
                 },
-            );
+            )
         };
 
         let render_matrix = |ui: &mut egui::Ui| {
@@ -945,14 +974,15 @@ impl Polar8WayTab {
             );
         };
 
-        let render_diagnosis = |ui: &mut egui::Ui| {
-            render_section_card(
+        let render_diagnosis = |ui: &mut egui::Ui, min_outer_h: Option<f32>| -> (egui::Response, f32) {
+            render_section_card_aligned(
                 ui,
                 tr(lang, "跟枪方向性诊断", "Tracking Directional Diagnosis"),
+                min_outer_h,
                 |ui| {
                     draw_tracking_anisotropy_diagnosis(ui, &sectors, lang);
                 },
-            );
+            )
         };
 
         let avail_w = ui.available_width();
@@ -960,6 +990,13 @@ impl Polar8WayTab {
             let gap = 12.0;
             let left_w = (avail_w * 0.43).clamp(360.0, 520.0);
             let right_w = (avail_w - left_w - gap).max(400.0);
+            let pair_id = ui
+                .id()
+                .with(("polar_track_pair_left_h", (avail_w / 16.0).round() as i32));
+            let prev_left_min_h = cached_row_min_height(ui, pair_id);
+            let mut left_outer_h = 0.0_f32;
+            let mut left_natural_h = 0.0_f32;
+            let mut right_outer_h = 0.0_f32;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 ui.allocate_ui_with_layout(
@@ -967,7 +1004,9 @@ impl Polar8WayTab {
                     Layout::top_down(Align::LEFT),
                     |ui| {
                         ui.set_width(left_w);
-                        render_radar(self, ui);
+                        let (l_resp, l_nat) = render_radar(self, ui, prev_left_min_h);
+                        left_outer_h = l_resp.rect.height();
+                        left_natural_h = l_nat;
                     },
                 );
                 ui.allocate_ui_with_layout(
@@ -975,18 +1014,29 @@ impl Polar8WayTab {
                     Layout::top_down(Align::LEFT),
                     |ui| {
                         ui.set_width(right_w);
+                        let right_top_y = ui.cursor().top();
                         render_matrix(ui);
                         ui.add_space(10.0);
-                        render_diagnosis(ui);
+                        let used_above_bot = (ui.cursor().top() - right_top_y).max(0.0);
+                        let diag_target = (left_natural_h - used_above_bot >= 80.0)
+                            .then(|| (left_outer_h - used_above_bot).max(80.0));
+                        let (diag_resp, _) = render_diagnosis(ui, diag_target);
+                        right_outer_h = (diag_resp.rect.bottom() - right_top_y).max(0.0);
                     },
                 );
             });
+            let next_left_min_h = if right_outer_h > left_natural_h + 0.5 {
+                right_outer_h
+            } else {
+                0.0
+            };
+            commit_row_natural_height(ui, pair_id, prev_left_min_h, next_left_min_h);
         } else {
-            render_radar(self, ui);
+            render_radar(self, ui, None);
             ui.add_space(10.0);
             render_matrix(ui);
             ui.add_space(10.0);
-            render_diagnosis(ui);
+            render_diagnosis(ui, None);
         }
     }
 }
@@ -1677,6 +1727,109 @@ mod tests {
                     },
                 );
                 assert!(!out.shapes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn test_polar8way_tab_wide_columns_align_bottom_edges() {
+        fn collect_card_rects(out: &egui::FullOutput) -> Vec<Rect> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<Rect>) {
+                match shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == palette::BG_CARD
+                            && (r.rounding.nw - crate::gui::widgets::CARD_ROUNDING).abs() < 0.1
+                            && r.rect.width() >= 180.0
+                            && r.rect.height() >= 80.0 =>
+                    {
+                        acc.push(r.rect);
+                    }
+                    egui::Shape::Vec(vs) => {
+                        for s in vs {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rects = Vec::new();
+            for cs in &out.shapes {
+                walk(&cs.shape, &mut rects);
+            }
+            rects
+        }
+
+        for (name, rep) in [
+            ("click", sample_click_report()),
+            ("tracking", sample_tracking_report()),
+        ] {
+            for width in [1460.0, 1200.0] {
+                let ctx = egui::Context::default();
+                crate::gui::theme::configure_visuals_and_fonts(&ctx);
+                let mut tab = Polar8WayTab::default();
+                let mut last_out = None;
+                for _ in 0..3 {
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(width, 1100.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                let mut shot = None;
+                                let mut replay_shot = None;
+                                let mut req_tab = None;
+                                let mut req_session = None;
+                                let mut req_rating = false;
+                                let mut req_jump = None;
+                                let mut ctx_state = TabSharedContext {
+                                    selected_shot_id: &mut shot,
+                                    requested_replay_shot: &mut replay_shot,
+                                    requested_tab: &mut req_tab,
+                                    requested_session_path: &mut req_session,
+                                    current_session_path: None,
+                                    all_sessions: &[],
+                                    lang: UiLang::Zh,
+                                    is_simple_mode: false,
+                                    insights: None,
+                                    requested_rating_page: &mut req_rating,
+                                    requested_shot_jump: &mut req_jump,
+                                    is_aggregated_view: false,
+                                    aggregated_run_count: 1,
+                                    replay: None,
+                                    replay_error: None,
+                                    compare_report: None,
+                                    compare_replay: None,
+                                };
+                                tab.ui(ui, &rep, &mut ctx_state);
+                            });
+                        },
+                    );
+                    last_out = Some(out);
+                }
+                let rects = collect_card_rects(last_out.as_ref().unwrap());
+                assert!(
+                    rects.len() >= 3,
+                    "polar8way {name} 应至少绘制 3 张卡片 (w={width}), 实际={}",
+                    rects.len()
+                );
+                let left = rects
+                    .iter()
+                    .min_by(|a, b| a.left().total_cmp(&b.left()))
+                    .unwrap();
+                let right_bottom = rects
+                    .iter()
+                    .filter(|r| r.left() > left.right())
+                    .map(|r| r.bottom())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    (left.bottom() - right_bottom).abs() <= 1.5,
+                    "polar8way {name} 左右底边未对齐 (w={width}): left={} right={right_bottom}",
+                    left.bottom()
+                );
             }
         }
     }
