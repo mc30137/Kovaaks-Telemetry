@@ -329,7 +329,7 @@ pub(crate) struct SessionSummaryEntry {
     pub(crate) path_eff_pct: f32,
     /// 跟枪单次连续在靶（不脱靶）最长持续时间（ms；未缓存/非跟枪为 0.0）
     pub(crate) max_on_target_streak_ms: f32,
-    pub(super) sector_settings: Option<super::sector_best::Settings>,
+    pub(super) sector_settings: Option<super::sector_best::SectorContext>,
     pub(crate) modified_epoch_secs: u64,
     pub(crate) duration_sec: f64,
     pub(crate) cm_per_360: Option<f32>,
@@ -949,9 +949,17 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         && (hdr.session_meta.duration_sec - 60.0).abs() <= 0.15
         && (category == ScenarioCategory::Static || (category == ScenarioCategory::Other
             && is_known_dynamic_click(&hdr.session_meta.scenario_name.to_lowercase())));
-    let sector_settings = hdr.session_meta.sensitivity.as_ref().filter(|_| eligible_click)
-        .and_then(|s| super::sector_best::Settings::measured(s.cm_per_360, s.dpi,
-            hdr.session_meta.fov_horizontal, s.mid_run_changed));
+    // Native score points work for tracking, non-minute durations and clicks.
+    // Keep the narrower legacy kill-window eligibility on that path only.
+    let sector_settings = hdr.session_meta.sensitivity.as_ref()
+        .filter(|_| hdr.session_meta.integrity_check.perf_file_matched)
+        .and_then(|s| Some(super::sector_best::SectorContext {
+            settings: super::sector_best::Settings::measured(
+                s.cm_per_360, s.dpi, hdr.session_meta.fov_horizontal, s.mid_run_changed,
+            )?,
+            beam: hdr.is_beam_tracking_session?,
+            click_minute: eligible_click,
+        }));
     Some(SessionSummaryEntry {
         sector_settings,
         path: path.to_path_buf(),

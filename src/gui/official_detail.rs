@@ -13,7 +13,7 @@
 #![allow(float_literal_f32_fallback)]
 
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Layout, Margin, Mesh, Pos2, Rect, RichText, Rounding,
+    self, Align2, Color32, FontId, Margin, Mesh, Pos2, Rect, RichText, Rounding,
     Sense, Stroke, Vec2,
 };
 
@@ -23,6 +23,8 @@ use crate::gui::i18n::{tr, UiLang};
 use crate::gui::official_history::{
     DisplaySourceBadge, DualPbSummary, FeatureUnavailableReason, HistoryRunRow, RunCapabilities,
 };
+use crate::gui::score_sectors::{Pace, Review};
+mod score_feedback;
 use crate::gui::sector_best::{RunHighlights, WindowHighlight, DEFAULT_WINDOW_SEC, WINDOW_SIZES};
 use crate::gui::settings::AppSettings;
 use crate::gui::tabs::ActiveTabId;
@@ -49,6 +51,7 @@ pub(crate) struct PerfCurveUiState {
     pub(crate) collapsed: bool,
     pub(crate) window_sec: usize,
     pub(crate) chip_hover_sec: Option<u32>,
+    pub(crate) score_review_pending: bool,
 }
 
 impl Default for PerfCurveUiState {
@@ -60,6 +63,7 @@ impl Default for PerfCurveUiState {
             collapsed: false,
             window_sec: DEFAULT_WINDOW_SEC,
             chip_hover_sec: None,
+            score_review_pending: false,
         }
     }
 }
@@ -78,6 +82,7 @@ impl PerfCurveUiState {
             collapsed: settings.score_curve_collapsed,
             window_sec: win,
             chip_hover_sec: None,
+            score_review_pending: false,
         }
     }
 
@@ -428,11 +433,8 @@ fn render_degraded_tab_bar(
 // 局内逐秒曲线
 // ============================================================================
 
-/// 逐秒时间轴的真实跨度：优先使用实际事件最大墙钟秒数，绝不套用场景预算时长。
+/// 逐秒时间轴的真实跨度：使用实际分桶的最后一秒，绝不套用场景预算时长。
 fn perf_axis_span(decoded: &PerfDecodedRun) -> u32 {
-    if decoded.observed_last_wall_sec.is_finite() && decoded.observed_last_wall_sec > 0.0 {
-        return (decoded.observed_last_wall_sec.floor().clamp(0.0, 3599.0) as u32) + 1;
-    }
     decoded
         .timeline
         .iter()
@@ -492,51 +494,13 @@ fn perf_totals(decoded: &PerfDecodedRun) -> PerfTotals {
     }
 }
 
-/// 在逐秒桶序列中定位与目标秒最近的一桶（用于悬停十字线）。
-#[cfg(test)]
-fn nearest_bucket_by_sec(decoded: &PerfDecodedRun, target_sec: u32) -> Option<&PerfSecondBucket> {
-    decoded
-        .timeline
-        .iter()
-        .min_by_key(|b| b.sec.abs_diff(target_sec))
-}
-
-/// 悬停卡文案：时间 / 开火 / 命中 / 命中率 / 击杀 / 分数增量（零开火秒命中率显示 `—`）。
-#[cfg(test)]
-fn bucket_detail_lines(bucket: &PerfSecondBucket, lang: UiLang) -> Vec<String> {
-    vec![
-        format_mmss(bucket.sec),
-        format!(
-            "{} {} · {} {}",
-            tr(lang, "开火", "Shots"),
-            bucket.shots_fired,
-            tr(lang, "命中", "Hits"),
-            bucket.shots_hit
-        ),
-        format!(
-            "{} {}",
-            tr(lang, "命中率", "Accuracy"),
-            bucket
-                .accuracy_pct
-                .map(|a| format!("{:.1}%", a))
-                .unwrap_or_else(|| "—".to_string())
-        ),
-        format!(
-            "{} {} · {} {:+.1}",
-            tr(lang, "击杀", "Kills"),
-            bucket.kills,
-            tr(lang, "分数", "Score"),
-            bucket.score_delta
-        ),
-    ]
-}
-
 /// 单秒派生点（严格忠实于 `.perf` 桶，无开火秒不补 0% 命中率）。
 #[derive(Debug, Clone, Copy)]
 struct DerivedPerfPoint<'a> {
     bucket: &'a PerfSecondBucket,
     cum_score: f32,
     active: bool,
+    recent_accuracy_pct: Option<f32>,
 }
 
 /// 按秒升序构建累计得分序列（过滤非有限值）。
@@ -550,7 +514,16 @@ fn build_cumulative_series(decoded: &PerfDecodedRun) -> (Vec<DerivedPerfPoint<'_
     let mut max_score = 0.0_f32;
     let mut points = Vec::with_capacity(ordered.len());
 
-    for b in ordered {
+    for (i, &b) in ordered.iter().enumerate() {
+        // Shot-weighted trailing three seconds; the current second must have shots.
+        let recent_accuracy_pct = (b.shots_fired > 0).then(|| {
+            let (hits, fired) = ordered[..=i].iter().rev()
+                .take_while(|prior| b.sec - prior.sec < 3)
+                .filter(|prior| prior.shots_fired > 0)
+                .fold((0u64, 0u64), |(h, f), prior|
+                    (h + u64::from(prior.shots_hit), f + u64::from(prior.shots_fired)));
+            (100.0 * hits as f64 / fired as f64) as f32
+        });
         let delta = if b.score_delta.is_finite() {
             b.score_delta
         } else {
@@ -567,6 +540,7 @@ fn build_cumulative_series(decoded: &PerfDecodedRun) -> (Vec<DerivedPerfPoint<'_
             bucket: b,
             cum_score: running,
             active,
+            recent_accuracy_pct,
         });
     }
 
@@ -711,10 +685,17 @@ pub(crate) fn render_in_run_perf_curve(
     perf_result: Option<&Result<PerfDecodedRun, String>>,
     ui_state: &mut PerfCurveUiState,
     highlights: Option<&RunHighlights>,
+    review: Option<&Review>,
     can_replay: bool,
     is_official_only: bool,
 ) -> PerfCurveAction {
     let mut action = PerfCurveAction::default();
+    // The ranked score feed is the only automatic celebration. Existing kill-based
+    // diagnostics (and their replay controls) remain available on explicit request.
+    let kill_toggle_id = ui.make_persistent_id(("view-kill-sector-detail", &row.id));
+    let has_kill_detail = highlights.is_some_and(|h| !h.is_empty());
+    let opt_in_kills = ui.ctx().data(|d| d.get_temp::<bool>(kill_toggle_id)).unwrap_or(false);
+    let highlights = highlights.filter(|_| !ui_state.score_review_pending && (review.is_none() || opt_in_kills));
     let active_hl = highlights.and_then(|h| h.get(ui_state.window_sec));
     let mut chip_hovered_this_frame: Option<u32> = None;
 
@@ -773,9 +754,9 @@ pub(crate) fn render_in_run_perf_curve(
                     .color(palette::TEXT_PRIMARY),
                 );
                 let c_lbl = if ui_state.collapsed {
-                    tr(lang, "▸ 展开", "▸ Expand")
+                    tr(lang, "展开", "Expand")
                 } else {
-                    tr(lang, "▾ 收起", "▾ Collapse")
+                    tr(lang, "收起", "Collapse")
                 };
                 if ui.small_button(c_lbl).clicked() {
                     ui_state.collapsed = !ui_state.collapsed;
@@ -839,9 +820,9 @@ pub(crate) fn render_in_run_perf_curve(
                     .color(palette::TEXT_PRIMARY),
                 );
                 let c_lbl = if ui_state.collapsed {
-                    tr(lang, "▸ 展开", "▸ Expand")
+                    tr(lang, "展开", "Expand")
                 } else {
-                    tr(lang, "▾ 收起", "▾ Collapse")
+                    tr(lang, "收起", "Collapse")
                 };
                 if ui.small_button(c_lbl).clicked() {
                     ui_state.collapsed = !ui_state.collapsed;
@@ -867,8 +848,8 @@ pub(crate) fn render_in_run_perf_curve(
                 ui.label(
                     RichText::new(tr(
                         lang,
-                        "仅可查看上方单局汇总数据；本软件不会用平均值拉平出虚假的逐秒曲线。",
-                        "Only the summary above is available; no synthetic flat curve is drawn from averages.",
+                        "保留官方汇总，不用平均值推算缺失的逐秒曲线。",
+                        "The official summary is retained; no curve is estimated from averages.",
                     ))
                     .size(type_scale::BODY)
                     .color(palette::TEXT_SECONDARY),
@@ -884,19 +865,15 @@ pub(crate) fn render_in_run_perf_curve(
             .filter(|b| b.shots_fired > 0 || b.score_delta.abs() > 1e-6)
             .count();
 
-        // 卡片标题行：标题 + 有效秒数胶囊 | 右侧图例胶囊开关 + 收起/展开
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(7.0, 5.0);
-            ui.label(
-                RichText::new(tr(
-                    lang,
-                    "本局得分与命中率走势",
-                    "In-Run Score & Accuracy",
-                ))
+        // Keep overflowing English labels off the title row at narrow scale factors.
+        ui.label(
+            RichText::new(tr(lang, "本局得分与命中率走势", "In-Run Score & Accuracy"))
                 .size(type_scale::SECTION_TITLE)
                 .bold()
                 .color(palette::TEXT_PRIMARY),
-            );
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(7.0, 5.0);
             render_mini_pill(
                 ui,
                 &match lang {
@@ -915,81 +892,104 @@ pub(crate) fn render_in_run_perf_curve(
                 )
                 .on_hover_text(tr(
                     lang,
-                    "游戏内减速倍率；横轴按实际记录到的秒数标轴，不做墙钟换算。",
-                    "In-game slowdown factor; the x-axis follows actually recorded seconds, not wall-clock.",
+                    "游戏时间倍率；横轴为已记录事件的实际秒数。",
+                    "Game time scale; the x-axis shows recorded elapsed seconds.",
                 ));
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                let collapse_lbl = if ui_state.collapsed {
-                    tr(lang, "▸ 展开", "▸ Expand")
-                } else {
-                    tr(lang, "▾ 收起", "▾ Collapse")
-                };
-                let c_btn = egui::Button::new(
-                    RichText::new(collapse_lbl)
-                        .size(type_scale::CAPTION)
-                        .color(palette::TEXT_SECONDARY),
-                )
-                .fill(palette::BG_PANEL)
-                .stroke(Stroke::new(1.0, palette::BORDER))
-                .rounding(Rounding::same(6.0))
-                .min_size(Vec2::new(0.0, 22.0));
-                if ui.add(c_btn).clicked() {
-                    ui_state.collapsed = !ui_state.collapsed;
-                    ui_state.chip_hover_sec = None;
-                    action.settings_changed = true;
-                }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            let collapse_lbl = if ui_state.collapsed {
+                tr(lang, "展开", "Expand")
+            } else {
+                tr(lang, "收起", "Collapse")
+            };
+            let c_btn = egui::Button::new(
+                RichText::new(collapse_lbl)
+                    .size(type_scale::CAPTION)
+                    .color(palette::TEXT_SECONDARY),
+            )
+            .fill(palette::BG_PANEL)
+            .stroke(Stroke::new(1.0, palette::BORDER))
+            .rounding(Rounding::same(6.0))
+            .min_size(Vec2::new(0.0, 22.0));
+            if ui.add(c_btn).clicked() {
+                ui_state.collapsed = !ui_state.collapsed;
+                ui_state.chip_hover_sec = None;
+                action.settings_changed = true;
+            }
 
-                if let Some(hl) = active_hl {
-                    let best_lbl = match lang {
-                        UiLang::Zh => format!("最佳 {}s", hl.window_sec),
-                        UiLang::En => format!("Best {}s", hl.window_sec),
-                    };
-                    if render_legend_pill(
-                        ui,
-                        ui_state.show_best,
-                        palette::GOLD,
-                        true,
-                        &best_lbl,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        ui_state.show_best = !ui_state.show_best;
-                        action.settings_changed = true;
+            if !ui_state.collapsed && review.is_some() && has_kill_detail && !ui_state.score_review_pending {
+                let label=if opt_in_kills { tr(lang, "收起击杀赛段详情", "Hide kill-sector details") }
+                    else { tr(lang, "查看击杀赛段详情", "Inspect kill-sector details") };
+                if ui.small_button(label).clicked() {
+                    ui.ctx().data_mut(|d| d.insert_temp(kill_toggle_id, !opt_in_kills));
+                    ui.ctx().request_repaint();
+                }
+                // The independent, optional kill analysis still needs a window selector even
+                // when the old header is suppressed to avoid a fourth automatic achievement.
+                if let Some(hls)=highlights {
+                    for w in hls.available_windows() {
+                        let label=match lang {
+                            UiLang::Zh=>format!("击杀窗口 {w}s"),
+                            UiLang::En=>format!("Kill window {w}s"),
+                        };
+                        if ui.selectable_label(ui_state.window_sec==w,label).clicked() && ui_state.window_sec!=w {
+                            ui_state.window_sec=w; ui_state.chip_hover_sec=None;
+                            action.window_changed=true;
+                        }
                     }
                 }
+            }
 
+            if let Some(hl) = active_hl {
+                let best_lbl = match lang {
+                    UiLang::Zh => format!("最佳 {}s", hl.window_sec),
+                    UiLang::En => format!("Best {}s", hl.window_sec),
+                };
                 if render_legend_pill(
                     ui,
-                    ui_state.show_acc,
-                    palette::TEAL,
-                    false,
-                    tr(lang, "命中率（右轴）", "Accuracy (R)"),
-                    false,
+                    ui_state.show_best,
+                    palette::GOLD,
+                    true,
+                    &best_lbl,
+                    true,
                 )
                 .clicked()
                 {
-                    ui_state.show_acc = !ui_state.show_acc;
+                    ui_state.show_best = !ui_state.show_best;
                     action.settings_changed = true;
                 }
+            }
 
-                if render_legend_pill(
-                    ui,
-                    ui_state.show_score,
-                    palette::accent(),
-                    false,
-                    tr(lang, "得分（左轴）", "Score (L)"),
-                    false,
-                )
-                .clicked()
-                {
-                    ui_state.show_score = !ui_state.show_score;
-                    action.settings_changed = true;
-                }
-            });
+            if render_legend_pill(
+                ui,
+                ui_state.show_acc,
+                palette::TEAL,
+                false,
+                tr(lang, "近 3 秒命中率（右轴）", "3s accuracy (R)"),
+                false,
+            )
+            .clicked()
+            {
+                ui_state.show_acc = !ui_state.show_acc;
+                action.settings_changed = true;
+            }
+
+            if render_legend_pill(
+                ui,
+                ui_state.show_score,
+                palette::accent(),
+                false,
+                tr(lang, "得分（左轴）", "Score (L)"),
+                false,
+            )
+            .clicked()
+            {
+                ui_state.show_score = !ui_state.show_score;
+                action.settings_changed = true;
+            }
         });
 
         if ui_state.collapsed {
@@ -1025,11 +1025,16 @@ pub(crate) fn render_in_run_perf_curve(
         }
 
         ui.add_space(6.0);
+        let focus = if ui_state.score_review_pending {
+            ui.weak(tr(lang, "正在比较同条件的历史对局…", "Comparing matching historical runs…"));
+            None
+        } else {
+            score_feedback::render(ui, lang, row, review)
+        };
         let (series, has_score_series, score_min, score_max) = build_cumulative_series(decoded);
         paint_perf_curve_canvas(
             ui,
             lang,
-            decoded,
             &series,
             has_score_series,
             score_min,
@@ -1037,12 +1042,41 @@ pub(crate) fn render_in_run_perf_curve(
             span_sec,
             ui_state,
             active_hl,
+            review,
+            if opt_in_kills && active_hl.is_some() { None } else { focus },
         );
 
+        // 有效记录跨度与官方局时长不一致时如实说明（不拉伸坐标、不补零）
+        let declared = decoded.summary.duration_sec;
+        if declared > 1.0 && (declared - span_sec as f64).abs() > 1.5 {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}: {}s · {}: {:.0}s（{}）",
+                    tr(lang, "有效记录", "Recorded"),
+                    span_sec,
+                    tr(lang, "官方局时长", "official run length"),
+                    declared,
+                    tr(
+                        lang,
+                        "未记录的秒不绘制，绝不补零",
+                        "unrecorded seconds are skipped, never zero-filled"
+                    )
+                ))
+                .size(type_scale::FOOTNOTE)
+                .color(palette::TEXT_MUTED),
+            );
+        }
+    });
+
+    if !ui_state.collapsed {
         // 金色个人最佳高光条（仅在命中当前窗口纪录，或存在其他已刷新窗口时渲染）
         if let Some(hl) = active_hl {
             ui.add_space(8.0);
-            let score_gain = window_score_gain(decoded, hl.start_sec, hl.end_sec);
+            let score_gain = perf_result.and_then(|r| r.as_ref().ok())
+                .and_then(|d| window_score_gain(d, hl.start_sec, hl.end_sec));
+            let start_s = format_mmss(hl.start_sec as u32);
+            let end_s = format_mmss(hl.end_sec as u32);
             let frame_fill = palette::tint(
                 palette::GOLD,
                 if ui_state.show_best { 24 } else { 10 },
@@ -1059,8 +1093,6 @@ pub(crate) fn render_in_run_perf_curve(
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(7.0, 4.0);
-                        let start_s = format_mmss(hl.start_sec as u32);
-                        let end_s = format_mmss(hl.end_sec as u32);
                         let title = match lang {
                             UiLang::Zh => format!(
                                 "★ 本局高光 · {start_s}–{end_s} 个人最佳 {} 秒",
@@ -1111,63 +1143,62 @@ pub(crate) fn render_in_run_perf_curve(
                                 }),
                         );
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-                            if can_replay && !is_official_only {
-                                let replay_lbl = match lang {
-                                    UiLang::Zh => format!("▶ 慢放 {start_s}–{end_s}"),
-                                    UiLang::En => format!("▶ Slow-mo {start_s}–{end_s}"),
-                                };
-                                let rbtn = egui::Button::new(
-                                    RichText::new(replay_lbl)
-                                        .size(type_scale::CAPTION)
-                                        .bold()
-                                        .color(palette::GOLD),
-                                )
-                                .fill(palette::tint(palette::GOLD, 40))
-                                .stroke(Stroke::new(1.0, palette::tint(palette::GOLD, 102)))
-                                .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(0.0, 22.0));
-                                if ui.add(rbtn).clicked() {
-                                    action.replay_window =
-                                        Some((hl.start_sec as u32, hl.end_sec as u32));
-                                }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                        if can_replay && !is_official_only {
+                            let replay_lbl = match lang {
+                                UiLang::Zh => format!("▶ 慢放 {start_s}–{end_s}"),
+                                UiLang::En => format!("▶ Slow-mo {start_s}–{end_s}"),
+                            };
+                            let rbtn = egui::Button::new(
+                                RichText::new(replay_lbl)
+                                    .size(type_scale::CAPTION)
+                                    .bold()
+                                    .color(palette::GOLD),
+                            )
+                            .fill(palette::tint(palette::GOLD, 40))
+                            .stroke(Stroke::new(1.0, palette::tint(palette::GOLD, 102)))
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(0.0, 22.0));
+                            if ui.add(rbtn).clicked() {
+                                action.replay_window =
+                                    Some((hl.start_sec as u32, hl.end_sec as u32));
                             }
+                        }
 
-                            // right_to_left 内逆序添加，使视觉顺序保持从左到右升序秒数
-                            for (offset, &k) in hl.seconds.iter().enumerate().rev() {
-                                let sec = (hl.start_sec + offset) as u32;
-                                let is_hov = ui_state.chip_hover_sec == Some(sec);
-                                let chip_txt = match lang {
-                                    UiLang::Zh => format!("{sec}s:{k}杀"),
-                                    UiLang::En => format!("{sec}s:{k}k"),
-                                };
-                                let chip_btn = egui::Button::new(
-                                    RichText::new(chip_txt).size(type_scale::FOOTNOTE).color(
-                                        if is_hov {
-                                            palette::GOLD
-                                        } else {
-                                            palette::TEXT_SECONDARY
-                                        },
-                                    ),
-                                )
-                                .fill(if is_hov {
-                                    palette::tint(palette::GOLD, 58)
-                                } else {
-                                    palette::BG_PANEL
-                                })
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(4.0))
-                                .min_size(Vec2::new(0.0, 20.0));
-                                let resp = ui.add(chip_btn);
-                                if resp.hovered() {
-                                    chip_hovered_this_frame = Some(sec);
-                                }
-                                if resp.clicked() && can_replay && !is_official_only {
-                                    action.replay_window = Some((sec, sec + 1));
-                                }
+                        for (offset, &k) in hl.seconds.iter().enumerate() {
+                            let sec = (hl.start_sec + offset) as u32;
+                            let is_hov = ui_state.chip_hover_sec == Some(sec);
+                            let chip_txt = match lang {
+                                UiLang::Zh => format!("{sec}s:{k}杀"),
+                                UiLang::En => format!("{sec}s:{k}k"),
+                            };
+                            let chip_btn = egui::Button::new(
+                                RichText::new(chip_txt).size(type_scale::FOOTNOTE).color(
+                                    if is_hov {
+                                        palette::GOLD
+                                    } else {
+                                        palette::TEXT_SECONDARY
+                                    },
+                                ),
+                            )
+                            .fill(if is_hov {
+                                palette::tint(palette::GOLD, 58)
+                            } else {
+                                palette::BG_PANEL
+                            })
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(4.0))
+                            .min_size(Vec2::new(0.0, 20.0));
+                            let resp = ui.add(chip_btn);
+                            if resp.hovered() {
+                                chip_hovered_this_frame = Some(sec);
                             }
-                        });
+                            if resp.clicked() && can_replay && !is_official_only {
+                                action.replay_window = Some((sec, sec + 1));
+                            }
+                        }
                     });
                 });
         } else if let Some(hls) = highlights.filter(|h| !h.is_empty()) {
@@ -1216,29 +1247,7 @@ pub(crate) fn render_in_run_perf_curve(
                     });
                 });
         }
-
-        // 有效记录跨度与官方局时长不一致时如实说明（不拉伸坐标、不补零）
-        let declared = decoded.summary.duration_sec;
-        if declared > 1.0 && (declared - span_sec as f64).abs() > 1.5 {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
-                    "{}: {}s · {}: {:.0}s（{}）",
-                    tr(lang, "有效记录", "Recorded"),
-                    span_sec,
-                    tr(lang, "官方局时长", "official run length"),
-                    declared,
-                    tr(
-                        lang,
-                        "未记录的秒不绘制，绝不补零",
-                        "unrecorded seconds are skipped, never zero-filled"
-                    )
-                ))
-                .size(type_scale::FOOTNOTE)
-                .color(palette::TEXT_MUTED),
-            );
-        }
-    });
+    }
 
     // 统一在卡片外层收尾芯片悬停态，避免提前返回分支残留旧十字线
     if ui_state.chip_hover_sec != chip_hovered_this_frame {
@@ -1249,12 +1258,19 @@ pub(crate) fn render_in_run_perf_curve(
     action
 }
 
+fn pace_label(lang: UiLang, pace: Pace) -> (&'static str, Color32) {
+    match pace {
+        Pace::Below => (tr(lang, "低于平均", "Below average"), palette::GOLD),
+        Pace::Near => (tr(lang, "接近平均", "Near average"), palette::GREEN),
+        Pace::Above => (tr(lang, "高于平均", "Above average"), palette::VIOLET),
+    }
+}
+
 /// 绘制双轴得分 + 命中率折线图与金色最佳赛段高亮带。
 #[allow(clippy::too_many_arguments)]
 fn paint_perf_curve_canvas(
     ui: &mut egui::Ui,
     lang: UiLang,
-    decoded: &PerfDecodedRun,
     series: &[DerivedPerfPoint<'_>],
     has_score_series: bool,
     score_min: f32,
@@ -1262,14 +1278,19 @@ fn paint_perf_curve_canvas(
     span_sec: u32,
     ui_state: &PerfCurveUiState,
     active_hl: Option<&WindowHighlight>,
+    review: Option<&Review>,
+    focus: Option<(usize, usize)>,
 ) {
     let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(260.0), CURVE_HEIGHT),
+        Vec2::new(ui.available_width().max(0.0), CURVE_HEIGHT),
         Sense::hover(),
     );
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, Rounding::same(9.0), palette::BG_CANVAS);
 
+    if rect.width() <= CURVE_AXIS_LEFT + CURVE_AXIS_RIGHT + 2.0 {
+        return;
+    }
     let plot = Rect::from_min_max(
         Pos2::new(rect.left() + CURVE_AXIS_LEFT, rect.top() + CURVE_AXIS_TOP),
         Pos2::new(
@@ -1339,33 +1360,27 @@ fn paint_perf_curve_canvas(
             t.push(cur);
             cur += step;
         }
-        if t.last().copied() != Some(last_sec) {
-            if let Some(prev) = t.last().copied() {
-                if last_sec.saturating_sub(prev) < 4 {
-                    t.pop();
-                }
-            }
-            t.push(last_sec);
-        }
+        t.push(last_sec);
         t
     };
+    // Endpoints sit inside the plot, unlike centered ticks. Reserve the actual
+    // final label width so narrow views never read as e.g. "0:500:59".
+    let tick = |sec| painter.layout_no_wrap(format_mmss(sec), FontId::proportional(10.0), palette::TEXT_MUTED);
+    let end_tick = tick(last_sec);
+    let end_left = plot.right() - end_tick.size().x;
+    let y = plot.bottom() + 5.;
+    let mut prev_right = f32::NEG_INFINITY;
     for &sec in &x_ticks {
-        let x = x_of(sec);
-        let anchor = if sec == 0 {
-            Align2::LEFT_TOP
-        } else if sec == last_sec {
-            Align2::RIGHT_TOP
-        } else {
-            Align2::CENTER_TOP
-        };
-        painter.text(
-            Pos2::new(x, plot.bottom() + 5.0),
-            anchor,
-            format_mmss(sec),
-            FontId::proportional(10.0),
-            palette::TEXT_MUTED,
-        );
+        if sec == last_sec { continue }
+        let galley = tick(sec);
+        let left = if sec == 0 { plot.left() } else { x_of(sec) - galley.size().x * 0.5 };
+        let right = left + galley.size().x;
+        if left < prev_right + 8. || right + 8. > end_left { continue }
+        painter.galley(Pos2::new(left,y),galley,palette::TEXT_MUTED);
+        prev_right = right;
     }
+    let left = if last_sec == 0 { plot.center().x - end_tick.size().x * 0.5 } else { end_left };
+    painter.galley(Pos2::new(left.max(plot.left()),y),end_tick,palette::TEXT_MUTED);
     painter.line_segment(
         [
             Pos2::new(plot.left(), plot.bottom()),
@@ -1373,6 +1388,23 @@ fn paint_perf_curve_canvas(
         ],
         Stroke::new(1.0, palette::AXIS_LINE),
     );
+
+    // Neutral bracket + light backdrop, drawn underneath both data series.
+    // Edges straddle bucket centers; even a single last-second record stays visible.
+    if ui_state.show_score && has_score_series {
+        if let Some((a, b)) = focus.filter(|(a,b)| a < b && *b <= span_sec as usize) {
+            let half = if last_sec == 0 { plot.width() * 0.5 } else { plot.width() / (2. * last_sec as f32) };
+            let x0 = (x_of(a as u32)-half).max(plot.left());
+            let x1 = (x_of((b-1) as u32)+half).min(plot.right());
+            let band = Rect::from_min_max(Pos2::new(x0,plot.top()),Pos2::new(x1,plot.bottom()));
+            painter.rect_filled(band, Rounding::ZERO,palette::tint(palette::TEXT_PRIMARY,16));
+            let line = Stroke::new(1.5,palette::TEXT_SECONDARY);
+            painter.line_segment([band.left_top(),band.right_top()],line);
+            for x in [x0,x1] {
+                painter.line_segment([Pos2::new(x,plot.top()),Pos2::new(x,plot.top()+6.)],line);
+            }
+        }
+    }
 
     // ---- 金色最佳赛段竖带 + 顶部徽章 ----
     if ui_state.show_best {
@@ -1437,12 +1469,12 @@ fn paint_perf_curve_canvas(
         }
     }
 
-    // ---- 右轴：每秒命中率（1.5px 青蓝折线，缺口/零开火秒严格断开）----
+    // ---- 右轴：近 3 秒合计命中率（1.5px 青蓝折线，缺口/零开火秒严格断开）----
     if ui_state.show_acc {
         let acc_stroke = Stroke::new(1.5, palette::tint(teal, 217));
         let mut prev: Option<(u32, Pos2)> = None;
         for pt in series {
-            let Some(acc) = pt.bucket.accuracy_pct else {
+            let Some(acc) = pt.recent_accuracy_pct else {
                 prev = None;
                 continue;
             };
@@ -1462,18 +1494,19 @@ fn paint_perf_curve_canvas(
 
     // ---- 左轴：累计得分（2.2px 主强调色折线 + 顶部柔和渐变填充，无开火秒弱虚线诚实桥接）----
     if ui_state.show_score && has_score_series {
-        let score_stroke = Stroke::new(2.2, accent);
+        let color_for = |sec| review.and_then(|r| r.for_second(sec)).and_then(|s|s.pace)
+            .map_or(accent, |p| pace_label(lang,p).1);
         let top_fill = palette::accent_soft(56);
         let bot_fill = palette::accent_soft(3);
-        let mut seg: Vec<Pos2> = Vec::new();
+        let mut seg: Vec<(Pos2, Color32)> = Vec::new();
         let mut last_active: Option<(u32, Pos2)> = None;
 
-        let flush_score_seg = |p: &egui::Painter, pts: &mut Vec<Pos2>| {
+        let flush_score_seg = |p: &egui::Painter, pts: &mut Vec<(Pos2, Color32)>| {
             if pts.len() >= 2 {
                 let mut mesh = Mesh::default();
                 for pair in pts.windows(2) {
-                    let a = pair[0];
-                    let b = pair[1];
+                    let a = pair[0].0;
+                    let b = pair[1].0;
                     let base = mesh.vertices.len() as u32;
                     let t_a = ((a.y - plot.top()) / plot.height().max(1.0)).clamp(0.0, 1.0);
                     let t_b = ((b.y - plot.top()) / plot.height().max(1.0)).clamp(0.0, 1.0);
@@ -1498,9 +1531,11 @@ fn paint_perf_curve_canvas(
                     mesh.add_triangle(base, base + 2, base + 3);
                 }
                 p.add(egui::Shape::mesh(mesh));
-                p.add(egui::Shape::line(pts.clone(), score_stroke));
-            } else if let Some(&only) = pts.first() {
-                p.circle_filled(only, 2.2, accent);
+                for pair in pts.windows(2) {
+                    p.line_segment([pair[0].0,pair[1].0], Stroke::new(2.2,pair[1].1));
+                }
+            } else if let Some(&(only,color)) = pts.first() {
+                p.circle_filled(only, 2.2, color);
             }
             pts.clear();
         };
@@ -1524,13 +1559,13 @@ fn paint_perf_curve_canvas(
                     );
                 }
             }
-            seg.push(pos);
+            seg.push((pos, color_for(pt.bucket.sec as usize)));
             last_active = Some((pt.bucket.sec, pos));
         }
         flush_score_seg(&painter, &mut seg);
 
         // 金色加粗高亮最佳赛段得分折线 + 端点圆点（严格半开区间 [start, end)，遇静默秒断开不画实线）
-        if ui_state.show_best {
+        if ui_state.show_best && !review.is_some_and(|r| r.sectors[0].pace.is_some()) {
             if let Some(hl) = active_hl {
                 let mut hi_seg: Vec<Pos2> = Vec::new();
                 let mut prev_hi_sec: Option<u32> = None;
@@ -1574,7 +1609,7 @@ fn paint_perf_curve_canvas(
     }
 
     // 空状态诚实提示
-    if ui_state.show_acc && !ui_state.show_score && series.iter().all(|p| p.bucket.accuracy_pct.is_none()) {
+    if ui_state.show_acc && !ui_state.show_score && series.iter().all(|p| p.recent_accuracy_pct.is_none()) {
         painter.text(
             plot.center(),
             Align2::CENTER_CENTER,
@@ -1611,8 +1646,7 @@ fn paint_perf_curve_canvas(
     let Some(target_sec) = canvas_hover_sec.or(ui_state.chip_hover_sec) else {
         return;
     };
-    let Some(pt) = series.iter().min_by_key(|p| p.bucket.sec.abs_diff(target_sec)) else {
-        let _ = decoded;
+    let Some(pt) = point_at_second(series, target_sec) else {
         return;
     };
 
@@ -1640,10 +1674,12 @@ fn paint_perf_curve_canvas(
 
     if ui_state.show_score && has_score_series && pt.active {
         let cy = y_score(pt.cum_score);
-        painter.circle_filled(Pos2::new(cx, cy), 4.0, if in_best { gold } else { accent });
+        let color=review.and_then(|r|r.for_second(pt.bucket.sec as usize)).and_then(|s|s.pace)
+            .map_or(if in_best {gold} else {accent}, |p|pace_label(lang,p).1);
+        painter.circle_filled(Pos2::new(cx, cy), 4.0, color);
     }
     if ui_state.show_acc {
-        if let Some(acc) = pt.bucket.accuracy_pct {
+        if let Some(acc) = pt.recent_accuracy_pct {
             let cy = y_acc(acc);
             painter.circle_filled(Pos2::new(cx, cy), 3.4, teal);
         }
@@ -1658,7 +1694,33 @@ fn paint_perf_curve_canvas(
             });
         }
     }
-    let lines = if !pt.active {
+    let mut lines = hover_lines(pt, header, has_score_series, lang);
+    if target_sec == pt.bucket.sec {
+        if let Some((s,mean,pace))=review.and_then(|r|{
+            let s=r.for_second(target_sec as usize)?; Some((s,s.mean?,s.pace?))
+        }) {
+            lines.push(format!("{}–{}s · {}",s.start,s.end,pace_label(lang,pace).0));
+            lines.push(match lang {
+                UiLang::Zh=>format!("段分 {:.1} / 均值 {:.1} ±{:.2}",s.current,mean,s.margin),
+                UiLang::En=>format!("Pts {:.1} / {:.1} ±{:.2}",s.current,mean,s.margin)
+            });
+            lines.push(match lang {
+                UiLang::Zh=>format!("相差 {:+.1} · 历史 {} 局",s.current-mean,s.prior_n),
+                UiLang::En=>format!("Delta {:+.1} · {} prior",s.current-mean,s.prior_n)
+            });
+        }
+    }
+
+
+    paint_hover_card(&painter, cx, &lines, rect, plot, in_best);
+}
+
+fn point_at_second<'a, 'b>(series: &'a [DerivedPerfPoint<'b>], sec: u32) -> Option<&'a DerivedPerfPoint<'b>> {
+    series.binary_search_by_key(&sec, |p| p.bucket.sec).ok().map(|i| &series[i])
+}
+
+fn hover_lines(pt: &DerivedPerfPoint<'_>, header: String, has_score_series: bool, lang: UiLang) -> Vec<String> {
+    if !pt.active {
         vec![
             header,
             tr(
@@ -1676,15 +1738,17 @@ fn paint_perf_curve_canvas(
             .unwrap_or_else(|| "—".to_string());
         let line1 = if has_score_series {
             match lang {
-                UiLang::Zh => format!("得分 {:.1} · 命中率 {acc_txt}", pt.cum_score),
-                UiLang::En => format!("Score {:.1} · Acc {acc_txt}", pt.cum_score),
+                UiLang::Zh => format!("得分 {:.1} · 本秒 {acc_txt}", pt.cum_score),
+                UiLang::En => format!("Score {:.1} · This sec {acc_txt}", pt.cum_score),
             }
         } else {
             match lang {
-                UiLang::Zh => format!("命中率 {acc_txt}"),
-                UiLang::En => format!("Acc {acc_txt}"),
+                UiLang::Zh => format!("本秒命中率 {acc_txt}"),
+                UiLang::En => format!("This sec {acc_txt}"),
             }
         };
+        let window_txt = pt.recent_accuracy_pct.map(|a| format!("{a:.1}%")).unwrap_or_else(|| "—".into());
+        let window_label = format!("{} {window_txt}", tr(lang, "近 3 秒命中率", "3s accuracy"));
         let line2 = match lang {
             UiLang::Zh => format!(
                 "本秒击杀 {} · {}/{}",
@@ -1695,10 +1759,8 @@ fn paint_perf_curve_canvas(
                 pt.bucket.kills, pt.bucket.shots_hit, pt.bucket.shots_fired
             ),
         };
-        vec![header, line1, line2]
-    };
-
-    paint_hover_card(&painter, cx, &lines, rect, plot, in_best);
+        vec![header, line1, window_label, line2]
+    }
 }
 
 /// 在曲线画布内绘制逐秒明细卡，自动左右翻转避免溢出。
@@ -1976,6 +2038,11 @@ mod tests {
             has_timed_events: !timeline.is_empty(),
             timeline,
             minute_clock: Default::default(),
+            score_budget: None,
+            complete_score_ticks: false,
+            score_last_tick: 0.,
+            recorded_score: true,
+            score_coverage: vec![],
             time_scale: scale,
             observed_last_wall_sec: 0.0,
         }
@@ -2022,7 +2089,8 @@ mod tests {
     fn axis_span_follows_recorded_seconds_not_declared_duration() {
         // 0.75x SlowMo 局：官方 declaration 是 100s，但实际只记录到 59 秒桶
         let timeline: Vec<_> = (0..60).map(|s| bucket(s, 2, 1, 0, 1.0)).collect();
-        let decoded = decoded_with(timeline, 100.0, 0.75);
+        let mut decoded = decoded_with(timeline, 100.0, 0.75);
+        decoded.observed_last_wall_sec = 60.006; // end-of-second export jitter
         assert_eq!(perf_axis_span(&decoded), 60);
 
         // 中间存在空洞（第 10~19 秒无记录）时，跨度仍按最后记录到的秒数
@@ -2064,29 +2132,21 @@ mod tests {
     }
 
     #[test]
-    fn hover_resolves_nearest_bucket_and_zero_fire_second_stays_honest() {
-        let timeline = vec![
-            bucket(0, 2, 2, 0, 3.0),
-            bucket(1, 0, 0, 0, 0.0),
-            bucket(2, 4, 3, 1, 7.5),
-        ];
-        let decoded = decoded_with(timeline, 60.0, 1.0);
-        assert_eq!(nearest_bucket_by_sec(&decoded, 0).unwrap().sec, 0);
-        assert_eq!(nearest_bucket_by_sec(&decoded, 1).unwrap().sec, 1);
-        assert_eq!(nearest_bucket_by_sec(&decoded, 2).unwrap().sec, 2);
-        // 超出末端的探测值夹回最近桶而不是产生空指针
-        assert_eq!(nearest_bucket_by_sec(&decoded, 99).unwrap().sec, 2);
-
-        let lines = bucket_detail_lines(nearest_bucket_by_sec(&decoded, 1).unwrap(), UiLang::Zh);
-        assert_eq!(lines.len(), 4);
+    fn hover_reports_raw_and_weighted_accuracy_without_snapping_over_gaps() {
+        let decoded = decoded_with(vec![
+            bucket(0, 2, 2, 0, 3.0), bucket(1, 0, 0, 0, 0.0), bucket(2, 4, 3, 1, 7.5),
+        ], 60., 1.);
+        let (series, has_score, _, _) = build_cumulative_series(&decoded);
+        assert!(point_at_second(&series, 99).is_none());
+        let silent = point_at_second(&series, 1).unwrap();
+        let lines = hover_lines(silent, format_mmss(1), has_score, UiLang::Zh);
         assert_eq!(lines[0], "0:01");
-        assert!(lines[2].contains('—'), "零开火秒命中率必须显示 —：{lines:?}");
-        assert!(!lines[2].contains("0.0%"), "零开火秒绝不写 0%：{lines:?}");
-        assert_eq!(lines[3], "击杀 0 · 分数 +0.0");
-
-        let en = bucket_detail_lines(nearest_bucket_by_sec(&decoded, 2).unwrap(), UiLang::En);
-        assert_eq!(en[0], "0:02");
-        assert!(en[2].starts_with("Accuracy 75.0%"), "{en:?}");
+        assert!(lines[1].contains("无开火"));
+        assert!(lines.iter().all(|s| !s.contains('%')));
+        let point = point_at_second(&series, 2).unwrap();
+        let en = hover_lines(point, format_mmss(2), has_score, UiLang::En);
+        assert!(en.iter().any(|s| s.contains("This sec 75%")));
+        assert!(en.iter().any(|s| s.contains("3s accuracy 83.3%")));
     }
 
     #[test]
@@ -2178,6 +2238,7 @@ mod tests {
                                 Some(perf),
                                 &mut curve_state,
                                 None,
+                                None,
                                 false,
                                 true,
                             );
@@ -2190,6 +2251,7 @@ mod tests {
                             None,
                             &mut curve_state,
                             None,
+                            None,
                             false,
                             true,
                         );
@@ -2199,6 +2261,7 @@ mod tests {
                             &rows[0],
                             None,
                             &mut curve_state,
+                            None,
                             None,
                             false,
                             true,
@@ -2268,6 +2331,18 @@ mod tests {
         assert!(series[2].active);
         assert!((series[2].cum_score - 22.5).abs() < 1e-4);
         assert!(min_s <= 0.0 && max_s >= 22.5);
+    }
+
+    #[test]
+    fn trailing_accuracy_weights_shots_not_percentages_and_keeps_gaps_empty() {
+        let decoded = decoded_with(vec![
+            bucket(0, 1, 0, 0, 0.), bucket(1, 9, 9, 0, 0.),
+            bucket(2, 0, 0, 0, 0.), bucket(3, 1, 0, 0, 0.),
+            bucket(7, 2, 1, 0, 0.)], 8., 1.);
+        let (points, _, _, _) = build_cumulative_series(&decoded);
+        assert_eq!(points.iter().map(|p| p.recent_accuracy_pct).collect::<Vec<_>>(),
+            [Some(0.), Some(90.), None, Some(90.), Some(50.)]);
+        assert_eq!(points[1].bucket.accuracy_pct, Some(100.)); // hover keeps raw data
     }
 
     #[test]
@@ -2348,6 +2423,7 @@ mod tests {
                     Some(&ok_perf),
                     &mut state,
                     Some(&hl),
+                    None,
                     true,
                     false,
                 );
@@ -2358,6 +2434,42 @@ mod tests {
         assert!(text_tel.contains("命中率（右轴）"));
         assert!(text_tel.contains("个人最佳 3 秒"));
         assert!(text_tel.contains("慢放 0:10–0:13"));
+
+        // The CSV record is independent of the per-second official timeline.
+        let no_ticks = Ok(decoded_with(vec![], 60., 1.));
+        let mut wide_hl = RunHighlights::default();
+        wide_hl.set_for_test(WindowHighlight { window_sec: 10, start_sec: 10, end_sec: 20,
+            kills: 10, previous: 7, compared: 3, seconds: vec![1; 10] });
+        for lang in [UiLang::Zh, UiLang::En] {
+            let ctx = egui::Context::default();
+            configure_visuals_and_fonts(&ctx);
+            let narrow = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320., 900.))),
+                ..Default::default()
+            };
+            let mut narrow_state = PerfCurveUiState { window_sec: 10, ..Default::default() };
+            let narrow_frame = |ctx: &egui::Context, state: &mut PerfCurveUiState| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_in_run_perf_curve(ui, lang, &row, Some(&no_ticks), state,
+                        Some(&wide_hl), None, false, false);
+                });
+            };
+            let _ = ctx.run(narrow.clone(), |ctx| narrow_frame(ctx, &mut narrow_state));
+            let out = ctx.run(narrow, |ctx| narrow_frame(ctx, &mut narrow_state));
+            let text = collect_text(&out);
+            assert!(text.contains(tr(lang, "个人最佳 10 秒", "Personal Best 10s")));
+            assert!(text.contains(tr(lang, "19s:1杀", "19s:1k")), "last chip must be visible");
+            assert!(!text.contains(tr(lang, "近 3 秒命中率（右轴）", "3s accuracy (R)")));
+            assert!(!text.contains("+0.0"));
+            for shape in &out.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    if t.galley.text().contains("s:1") {
+                        let bounds = shape.shape.visual_bounding_rect();
+                        assert!(shape.clip_rect.expand(2.).contains_rect(bounds), "clipped chip: {bounds:?}");
+                    }
+                }
+            }
+        }
 
         // 官方独有局：即使误传 can_replay = true，也绝不渲染慢放按钮
         let off_row = mk_row(
@@ -2376,6 +2488,7 @@ mod tests {
                     Some(&ok_perf),
                     &mut state,
                     Some(&hl),
+                    None,
                     true,
                     true,
                 );
@@ -2386,5 +2499,271 @@ mod tests {
             !text_off.contains("慢放 0:10–0:13"),
             "纯官方局不得出现回放慢放按钮"
         );
+    }
+
+    fn sample_score_review() -> Review {
+        use crate::gui::score_sectors::{Highlight, HighlightKind, Pace, Record, Review, Sector, Stint};
+        Review {
+            sectors: std::array::from_fn(|i| Sector {
+                start: 20 * i,
+                end: 20 * (i + 1),
+                current: 20.,
+                observed: true,
+                prior_n: 3,
+                best: [30., 20., 20.][i],
+                best_at: [1000, 2000, 5000][i],
+                margin: 1.,
+                record: None,
+                mean: Some([30., 20., 10.][i]),
+                pace: Some([Pace::Below, Pace::Near, Pace::Above][i]),
+            }),
+            prior: 3,
+            actual: 60.,
+            theory_before: Some(60.),
+            calibration: crate::gui::score_sectors::Calibration::Insufficient,
+            recent_n: 3,
+            progress: Default::default(),
+            highlights: vec![Highlight {
+                kind: HighlightKind::AllTime, start: 40, end: 60, score: 20., reference: 10., at: 5000,
+                source: Some(Record { at: 1000, attempts: 2, previous: 10. }), n: 3,
+            }],
+            longest: Some(Stint {
+                start: 40,
+                end: 60,
+                score: 20.,
+                lead: 10.,
+                at: 5000,
+            }),
+        }
+    }
+
+    #[test]
+    fn incomplete_sector_never_paints_placeholder_points_or_source_date() {
+        let mut r=sample_score_review();
+        r.highlights.clear();
+        r.sectors[0].observed=false;
+        r.sectors[0].prior_n=2;
+        r.sectors[0].current=9666.25;
+        r.sectors[0].pace=None; r.sectors[0].mean=None;
+        r.sectors[1].observed=false;
+        r.sectors[1].prior_n=0;
+        r.sectors[1].current=9666.25; r.sectors[1].best=9777.25; r.sectors[1].best_at=0;
+        r.sectors[1].pace=None; r.sectors[1].mean=None;
+        r.theory_before=None;
+        let row=mk_row(RunId::Official("partial".into()),"QA",5000,60.,DisplaySourceBadge::OfficialPerf);
+        for lang in [UiLang::En,UiLang::Zh]{
+            let ctx=egui::Context::default();
+            configure_visuals_and_fonts(&ctx);
+            ctx.memory_mut(|m| m.set_everything_is_visible(true));
+            for _ in 0..2 {
+                let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(370.,1500.))),..Default::default()},|ctx|{
+                    egui::CentralPanel::default().show(ctx,|ui|{ score_feedback::render(ui,lang,&row,Some(&r)); });
+                });
+                let mut text=String::new();
+                for shape in out.shapes { if let egui::Shape::Text(t)=shape.shape {text.push_str(t.galley.text());text.push('\n');} }
+                assert!(text.contains(tr(lang,"已知历史最佳","known prior best")));
+                assert!(text.contains(tr(lang,"本局和历史均缺该段记录","no verified current or prior segment")));
+                assert!(text.contains(tr(lang,"暂不计算组合成绩","no three-sector composite")));
+                assert!(!text.contains("9666.25") && !text.contains("9777.25"));
+            }
+        }
+    }
+
+    #[test]
+    fn competitive_feedback_focus_and_evidence_follow_the_selected_run() {
+        use crate::gui::score_sectors::{Highlight, HighlightKind, progress::{Metric, MetricKind}};
+        let mut r=sample_score_review();
+        r.highlights.push(Highlight{kind:HighlightKind::Recent,start:1,end:2,score:5.,reference:4.,at:5000,source:None,n:20});
+        r.progress.recent_count=20;
+        r.progress.target_n=20;
+        r.progress.per_window=20;
+        r.progress.reference_count=10;
+        r.progress.peak_pace_by_start=vec![Some(3.2),None,Some(2.7)];
+        r.progress.stability_guard=Some((77.25,79.25,8.5,5.5));
+        for (kind, reference) in [(MetricKind::PeakHold,None),(MetricKind::Floor,None),(MetricKind::Stability,None),(MetricKind::RepeatRate,Some(73.5)),(MetricKind::Realization,Some(82.75))]{
+            r.progress.metrics.push(Metric{kind,before:10.,after:11.,reference,reference_count:if reference.is_some(){10}else{0},improved:false,announce:false});
+        }
+        let row=mk_row(RunId::Official("synthetic-first".into()),"QA",5000,60.,DisplaySourceBadge::OfficialPerf);
+        let other=mk_row(RunId::Official("synthetic-other".into()),"QA",9000,60.,DisplaySourceBadge::OfficialPerf);
+        for lang in [UiLang::Zh,UiLang::En] {
+            let ctx=egui::Context::default();
+            configure_visuals_and_fonts(&ctx);
+            let render=|events:Vec<egui::Event>,row:&HistoryRunRow| {
+                let mut focus=None;
+                let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(370.,1700.))),events,..Default::default()},|ctx|{
+                    egui::CentralPanel::default().show(ctx,|ui|{
+                        focus=score_feedback::render(ui,lang,row,Some(&r));
+                    });
+                });
+                let labels=out.shapes.iter().filter_map(|s|match &s.shape{
+                    egui::Shape::Text(t)=>Some((t.galley.text().to_string(),t.galley.rect.translate(t.pos.to_vec2()).center())),_=>None
+                }).collect::<Vec<_>>();
+                (focus,labels)
+            };
+            let (_, _)=render(vec![],&row);
+            let (default,labels)=render(vec![],&row);
+            assert_eq!(default,Some((40,60)));
+            let buttons:Vec<_>=labels.iter().filter(|(s,_)|s==tr(lang,"在曲线上定位","Locate on curve")).collect();
+            assert_eq!(buttons.len(),2);
+            let pos=buttons[1].1;
+            let click=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+            render(vec![egui::Event::PointerMoved(pos),click(true)],&row);
+            let (selected,_)=render(vec![click(false)],&row);
+            assert_eq!(selected,Some((1,2)), "second real button must focus its 1s interval");
+            assert_eq!(render(vec![],&other).0,None, "a different run must not inherit the old interval");
+            ctx.memory_mut(|m|m.set_everything_is_visible(true));
+            let _=render(vec![],&row);
+            let (_,expanded)=render(vec![],&row);
+            let text=expanded.iter().map(|(s,_)|s.as_str()).collect::<Vec<_>>().join("\n");
+            for need in [tr(lang,"巅峰维持时间","Peak hold"),tr(lang,"得分下限","Score floor"),
+                tr(lang,"得分离散度","Score spread"),tr(lang,"高分复现率","High-score repeat rate"),
+                tr(lang,"理论分兑现率","Theoretical conversion"),"3.20","73.50","82.75","77.25","79.25","5.50", "S1", "S2", "S3"]{
+                assert!(text.contains(need), "missing score evidence ({lang:?}): {need}");
+            }
+        }
+    }
+
+    #[test]
+    fn score_pace_chart_uses_three_distinct_score_strokes_in_both_locales() {
+        use eframe::egui::{Color32, Shape};
+        fn read_shape(shape: &Shape, colored: &mut [usize; 3], text: &mut Vec<(String, Rect)>) {
+            let mut accept_line = |a: Pos2, b: Pos2, color: Color32| {
+                if (a.x - b.x).abs() > 0.5 && (a.y - b.y).abs() > 0.25 {
+                    for (i, expected) in [palette::GOLD, palette::GREEN, palette::VIOLET]
+                        .iter()
+                        .enumerate()
+                    {
+                        if color == *expected {
+                            colored[i] += 1;
+                        }
+                    }
+                }
+            };
+            match shape {
+                Shape::LineSegment { points, stroke } => {
+                    if let eframe::egui::epaint::ColorMode::Solid(color) = stroke.color {
+                        accept_line(points[0], points[1], color)
+                    }
+                }
+                Shape::Text(t) => text.push((
+                    t.galley.text().into(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                Shape::Vec(v) => {
+                    for s in v {
+                        read_shape(s, colored, text)
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let perf = Ok(decoded_with(
+            (0..60).map(|s| bucket(s, 2, 1, 1, 1.)).collect(),
+            60.,
+            1.,
+        ));
+        let row = mk_row(
+            RunId::Telemetry(PathBuf::from("synthetic.json")),
+            "QA",
+            5000,
+            60.,
+            DisplaySourceBadge::OfficialPerf,
+        );
+        let review = sample_score_review();
+        assert_eq!(review.theoretical(), 70.);
+        for lang in [UiLang::Zh, UiLang::En] {
+            for width in [370., 800.] {
+                let size = Vec2::new(width, 890.);
+                let viewport = Rect::from_min_size(Pos2::ZERO, size);
+                let ctx = egui::Context::default();
+                configure_visuals_and_fonts(&ctx);
+                for show_score in [true, false] {
+                    let mut state = PerfCurveUiState {
+                        show_score,
+                        ..Default::default()
+                    };
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                render_in_run_perf_curve(
+                                    ui,
+                                    lang,
+                                    &row,
+                                    Some(&perf),
+                                    &mut state,
+                                    None,
+                                    Some(&review),
+                                    false,
+                                    false,
+                                );
+                            });
+                        },
+                    );
+                    let mut colored = [0; 3];
+                    let mut labels_seen = String::new();
+                    let mut time_ticks=Vec::new();
+                    for c in &out.shapes {
+                        let mut labels = Vec::new();
+                        read_shape(&c.shape, &mut colored, &mut labels);
+                        for (label, rect) in labels {
+                            if label.trim().is_empty() {
+                                continue;
+                            }
+                            let allowed = viewport.intersect(c.clip_rect).expand(2.);
+                            assert!(rect.left()>=allowed.left() && rect.right()<=allowed.right(),
+                                "{lang:?} {width}pt: clipped '{label}' ({rect:?}; clip {allowed:?})");
+                            if label.strip_prefix("0:").is_some_and(|s|s.len()==2&&s.bytes().all(|b|b.is_ascii_digit())) {
+                                time_ticks.push((label.clone(),rect));
+                            }
+                            labels_seen.push_str(&label);
+                            labels_seen.push('\n');
+                        }
+                    }
+                    time_ticks.sort_by(|a,b|a.1.left().total_cmp(&b.1.left()));
+                    assert_eq!(time_ticks.first().map(|(s,_)|s.as_str()),Some("0:00"));
+                    assert_eq!(time_ticks.last().map(|(s,_)|s.as_str()),Some("0:59"));
+                    assert!(time_ticks.windows(2).all(|v|v[0].1.right()+7.<=v[1].1.left()),
+                        "{lang:?} {width}pt: adjacent time labels must read separately: {time_ticks:?}");
+                    for label in [
+                        tr(lang, "低于平均", "Below average"),
+                        tr(lang, "接近平均", "Near average"),
+                        tr(lang, "高于平均", "Above average"),
+                        tr(lang, "历史赛段新纪录", "New all-time stint"),
+                        tr(lang, "期间 2 次", "2 intervening attempts"),
+                    ] {
+                        assert!(
+                            labels_seen.contains(label),
+                            "missing non-color pace label: {label}"
+                        );
+                    }
+                    assert_eq!(
+                        colored.map(|n| n > 0),
+                        [show_score; 3],
+                        "{lang:?} {width}pt colored strokes {colored:?}"
+                    );
+                    // Optional visual artifact only; CI never writes into the repository.
+                    if show_score {
+                        if let Some(dir) = std::env::var_os("KVK_UI_QA_PNG_DIR") {
+                            let path = std::path::Path::new(&dir)
+                                .join(format!("score-{lang:?}-{width:.0}.png"));
+                            crate::gui::screenshot::render_to_png(
+                                &ctx,
+                                out,
+                                size,
+                                1.,
+                                palette::BG_CANVAS,
+                                &path,
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+            }
+        }
     }
 }

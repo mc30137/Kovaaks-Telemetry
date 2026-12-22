@@ -18,6 +18,7 @@ pub(crate) mod nav_icons;
 pub(crate) mod official_detail;
 pub(crate) mod official_history;
 pub(crate) mod sector_best;
+pub(crate) mod score_sectors;
 pub(crate) mod onboarding;
 pub(crate) mod pages;
 pub mod sens_lab;

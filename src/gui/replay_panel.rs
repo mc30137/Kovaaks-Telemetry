@@ -515,6 +515,15 @@ impl ReplayTab {
         }
     }
 
+    /// The legacy peak/trough shortcuts are one-way jumps, not personal-best loops.
+    fn jump_to_performance_window(&mut self, time_ms: f32, speed_idx: usize) {
+        self.trace2d_selected_kill = None;
+        self.window_loop_range = None;
+        self.playhead_ms = time_ms;
+        self.speed_idx = speed_idx;
+        self.start_playing();
+    }
+
     fn toggle_play(&mut self, dur_ms: f32) {
         if self.playing {
             self.playing = false;
@@ -818,11 +827,7 @@ impl TelemetryTab for ReplayTab {
                             .stroke(Stroke::new(1.0, palette::tint(col, 130)))
                             .rounding(Rounding::same(6.0));
                             if ui.add(btn).clicked() {
-                                self.trace2d_selected_kill = None;
-                                self.window_loop_range = None;
-                                self.playhead_ms = t;
-                                self.speed_idx = speed;
-                                self.start_playing();
+                                self.jump_to_performance_window(t, speed);
                             }
                         }
                     }

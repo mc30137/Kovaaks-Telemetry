@@ -217,7 +217,7 @@ pub(super) fn render_session_header_bar(
     let is_beam_tick = is_beam_tick_session(report);
     let is_tracking_session = is_continuous_beam_tracking(report);
 
-    ui.horizontal(|ui| {
+    ui.vertical(|ui| {
         ui.vertical(|ui| {
             ui.horizontal_wrapped(|ui| {
                 if let Some(agg) = agg_opt {
@@ -412,16 +412,15 @@ pub(super) fn render_session_header_bar(
         });
         if agg_opt.is_none() {
             if let Some(hls) = run_highlights.filter(|h| !h.is_empty()) {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    egui::Frame::none()
+                egui::Frame::none()
                         .fill(palette::BG_PANEL)
                         .stroke(Stroke::new(1.0, palette::BORDER))
                         .rounding(Rounding::same(7.0))
                         .inner_margin(Margin::symmetric(2.0, 2.0))
-                        .show(ui, |ui| {
+                        .show(ui, |ui| ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
-                            // right_to_left 内从右往左添加，使最终视觉顺序保持 2s | 3s | 5s | 10s
-                            for &w in crate::gui::sector_best::WINDOW_SIZES.iter().rev() {
+                            // Small windows or large text: keep all four switches in reading order.
+                            for &w in &crate::gui::sector_best::WINDOW_SIZES {
                                 let has_hl = hls.get(w).is_some();
                                 let active = *selected_window_sec == w;
                                 let label = match cur_lang {
@@ -467,8 +466,7 @@ pub(super) fn render_session_header_bar(
                                     window_changed = true;
                                 }
                             }
-                        });
-                });
+                        }));
             }
         }
     });

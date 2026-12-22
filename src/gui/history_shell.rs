@@ -1570,6 +1570,7 @@ pub(crate) mod tests {
                     None,
                     &mut curve_state,
                     None,
+                    None,
                     false,
                     true,
                 );

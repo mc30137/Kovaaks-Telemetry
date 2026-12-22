@@ -184,6 +184,58 @@ fn retained_window_slow_motion_uses_the_report_shot_id() {
 }
 
 #[test]
+fn sector_loop_respects_partial_sidecars_and_clears_on_manual_or_session_navigation() {
+    let mut seq = ReplaySequence::build(&sample_replay(triple_frames()));
+    seq.duration_ms = 10_000;
+    seq.is_truncated_window = true;
+    seq.source_start_ms = Some(20_000);
+    let mut report = AiCoachSessionReport::default();
+    report.session_meta.duration_sec = 30.;
+    for prefix in [Some(20_000), None] {
+        seq.source_start_ms = prefix;
+        assert_eq!(seq.window_time_ms(19, 22, &report), Some((0., 2000.)));
+        assert_eq!(seq.window_time_ms(29, 33, &report), Some((9000., 10_000.)));
+        assert_eq!(seq.window_time_ms(17, 20, &report), None);
+        assert_eq!(seq.window_time_ms(30, 33, &report), None);
+    }
+    let dur = seq.duration_ms as f32;
+    let mut tab = ReplayTab::new();
+    let run_a = Some(std::path::Path::new("A.json"));
+    let run_b = Some(std::path::Path::new("B.json"));
+    tab.sync_session(dur, run_a);
+    let arm = |tab: &mut ReplayTab| {
+        tab.jump_to_window_slowmo(22, 25, &report, &seq);
+        assert_eq!(tab.window_loop_range, Some((2000., 5000.)));
+        assert_eq!(tab.playhead_ms, 2000.);
+        assert!(tab.playing);
+    };
+    arm(&mut tab);
+    tab.sync_session(dur, run_a);
+    assert!(tab.window_loop_range.is_some(), "redraw must not cancel playback");
+    tab.seek_timeline(3050., dur);
+    assert_eq!(tab.window_loop_range, None);
+    arm(&mut tab);
+    tab.step_playhead(8., dur);
+    assert_eq!(tab.window_loop_range, None);
+    for speed in [1, 2] {
+        arm(&mut tab);
+        tab.jump_to_performance_window(6000., speed);
+        assert_eq!(tab.window_loop_range, None);
+        assert_eq!(tab.playhead_ms, 6000.);
+        assert_eq!(tab.speed_idx, speed);
+    }
+    arm(&mut tab);
+    tab.sync_session(dur, run_b);
+    assert_eq!(tab.window_loop_range, None);
+    arm(&mut tab);
+    tab.reset_session(); // official rows have no local replay
+    tab.sync_session(dur, run_b);
+    assert_eq!(tab.window_loop_range, None);
+    assert_eq!(tab.playhead_ms, 0.);
+    assert!(!tab.playing);
+}
+
+#[test]
 fn rolling_windows_separate_click_performance_and_target_dwell() {
     use crate::gui::replay_math::ReplayPerformance;
     let mut seq = ReplaySequence::build(&sample_replay(triple_frames()));

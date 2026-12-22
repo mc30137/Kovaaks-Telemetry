@@ -396,6 +396,8 @@ pub struct KovaaksCoachApp {
     history_shell: HistoryShellState,
     history_rows: Vec<HistoryRunRow>,
     sector_bests: std::collections::HashMap<RunId, super::sector_best::RunHighlights>,
+    score_sectors: std::collections::HashMap<RunId, super::score_sectors::Selection>,
+    score_review: super::score_sectors::Cache,
     nav_collapsed: bool,
 }
 
@@ -834,6 +836,8 @@ impl KovaaksCoachApp {
             },
             history_rows: Vec::new(),
             sector_bests: Default::default(),
+            score_sectors: Default::default(),
+            score_review: Default::default(),
             nav_collapsed,
         };
 
@@ -1560,7 +1564,8 @@ impl KovaaksCoachApp {
                 &[]
             };
         self.history_rows = merge_history_rows(&self.sessions, official);
-        self.sector_bests =
+        self.score_review = Default::default();
+        (self.sector_bests, self.score_sectors) =
             super::sector_best::for_history(&self.history_rows, &self.sessions, official);
         // 概览页只读官方活跃统计与历史列表共用同一份去重结果，天然不会重复计数
         self.overview_state.official_activity =
@@ -2107,6 +2112,15 @@ impl KovaaksCoachApp {
             .as_ref()
             .and_then(|id| self.history_rows.iter().find(|r| &r.id == id))
             .cloned();
+        let score_selection = selected_row
+            .as_ref()
+            .filter(|_| !is_agg_mode)
+            .and_then(|r| Some((&r.id, self.score_sectors.get(&r.id)?)));
+        let review = self.score_review.selected(score_selection);
+        self.history_shell.perf_curve.score_review_pending = self.score_review.pending();
+        if self.history_shell.perf_curve.score_review_pending {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         let selected_official_row = selected_row
             .as_ref()
             .filter(|r| matches!(r.id, RunId::Official(_)))
@@ -2211,6 +2225,7 @@ impl KovaaksCoachApp {
                                     official_perf_res.as_ref(),
                                     &mut self.history_shell.perf_curve,
                                     None,
+                                    None,
                                     false,
                                     true,
                                 );
@@ -2306,7 +2321,7 @@ impl KovaaksCoachApp {
                                 } else {
                                     None
                                 },
-                                current_run_highlights.as_ref(),
+                                current_run_highlights.as_ref().filter(|_| review.is_none() && !self.history_shell.perf_curve.score_review_pending),
                                 &mut self.history_shell.perf_curve.window_sec,
                             ) {
                                 self.history_shell.perf_curve.chip_hover_sec = None;
@@ -2473,7 +2488,7 @@ impl KovaaksCoachApp {
                             if !matches!(self.active_tab, ActiveTabId::Replay)
                             {
                                 if let Some((_, _, ins)) = &self.history_verdict {
-                                    let active_best_hl = current_run_highlights.as_ref().and_then(|h| {
+                                    let active_best_hl = current_run_highlights.as_ref().filter(|_| review.is_none() && !self.history_shell.perf_curve.score_review_pending).and_then(|h| {
                                         h.get(self.history_shell.perf_curve.window_sec)
                                     });
                                     let a = render_history_top_verdict_banner(
@@ -2657,7 +2672,7 @@ impl KovaaksCoachApp {
                         if !is_agg_mode && !replay_compact_header {
                             if let Some(perf_row) = selected_row
                                 .as_ref()
-                                .filter(|_| merged_telemetry_perf_path.is_some())
+                                .filter(|_| merged_telemetry_perf_path.is_some() || current_run_highlights.as_ref().is_some_and(|h| !h.is_empty()))
                             {
                                 let can_replay_win = self
                                     .current_replay
@@ -2686,6 +2701,7 @@ impl KovaaksCoachApp {
                                     official_perf_res.as_ref(),
                                     &mut self.history_shell.perf_curve,
                                     current_run_highlights.as_ref(),
+                                    review.as_deref(),
                                     can_replay_win,
                                     false,
                                 );

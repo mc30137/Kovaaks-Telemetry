@@ -2815,7 +2815,14 @@ fn test_ai_coach_nav_badge_clears_on_open_and_recounts_new_runs() {
 /// steal or manufacture a record for the selected round.
 #[test]
 fn sector_best_from_paired_files_reaches_selected_history_page() {
-    use crate::collector::perf_watcher::{format_epoch_ms_iso8601, tests::build_perf_bytes};
+    verify_paired_history(false);
+}
+#[test]
+fn tracking_scores_reach_history_without_inheriting_click_eligibility() {
+    verify_paired_history(true);
+}
+fn verify_paired_history(beam:bool) {
+    use crate::collector::perf_watcher::{format_epoch_ms_iso8601, tests::build_sector_perf};
     use crate::gui::official_history::official_stem_tag20;
     use std::time::{Duration, Instant};
     let dir = crate::temp_util::StagingTempDir::with_prefix("kw-sector-").unwrap();
@@ -2853,21 +2860,12 @@ fn sector_best_from_paired_files_reaches_selected_history_page() {
         ic.telemetry_shots_fired = kills + 5;
         ic.official_shots_hit = kills;
         ic.telemetry_shots_hit = kills;
+        report.is_beam_tracking_session=beam;
         report.tracking_analysis.applicable = true; // Pasu targets move; the weapon still clicks.
         report.overall_summary.kills_total = kills;
         report.overall_summary.avg_ttk_ms = 400.;
         std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
-        let mut blob = build_perf_bytes(
-            "Pasu",
-            "v1",
-            ts,
-            60.,
-            ((kills + 5).into(), kills.into()),
-            score,
-            kills.into(),
-        );
-        blob.extend([0x12, 0x05, 0x0D]);
-        blob.extend(59.99f32.to_le_bytes());
+        let blob=build_sector_perf(ts,kills,score,if i==5 {25} else {4});
         std::fs::write(perf.join(format!("{stem} Performance.perf")), blob).unwrap();
         let clocks = match i {
             4 => "Challenge End,12:00:58.000\nFight Time,60",
@@ -2900,21 +2898,51 @@ fn sector_best_from_paired_files_reaches_selected_history_page() {
     crate::gui::data::scan_sessions_recursive_one_level(&sessions, &mut h.app.sessions);
     h.app.rebuild_history_rows();
     let id = |i: usize| RunId::Telemetry(paths[i].clone());
+    if beam {
+        assert!(!h.app.sector_bests.contains_key(&id(5)), "beam must not report click highlights");
+    } else {
     assert!(h.app.sector_bests.contains_key(&id(5)));
     assert!(!h.app.sector_bests.contains_key(&id(6)));
     let hl10 = h.app.sector_bests[&id(5)].get(10).expect("10s highlight");
     assert_eq!((hl10.start_sec, hl10.end_sec, hl10.kills, hl10.previous), (20, 30, 3, 1));
+    }
     h.app.active_page = PrimaryNavPage::History;
     h.app.select_history_run(id(5));
     assert!(h.text_present("本局得分与命中率走势"));
-    assert!(h.text_present("★ 本局最佳 3s"));
-    h.click_text("最佳 10s");
+    let deadline=Instant::now()+Duration::from_secs(5);
+    while !h.text_present("赛前理论最佳") {
+        assert!(Instant::now()<deadline,"verified input never reached the selected history chart");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.text_present("110.00"));
+    assert!(!h.app.score_sectors.contains_key(&id(4)));
+    let review=h.app.score_review.selected(Some((&id(5),&h.app.score_sectors[&id(5)]))).unwrap();
+    assert_eq!(review.prior,3);
+    assert_eq!((review.sectors[1].current,review.sectors[1].best,review.sectors[1].prior_n),(10.,10.,3));
+    // Before the correction a short burst was called the only "sustained" improvement.
+    // In these complete traces 10 points at second 25 beat 0 on [5,60); adding
+    // second 4 includes the opponents' 100 points. The current total is not a PB.
+    assert!(review.highlights.iter().any(|v|matches!(v.kind,crate::gui::score_sectors::HighlightKind::AllTime)
+        && (v.start,v.end,v.score,v.reference)==(5,60,10.,0.)), "{:?}",review.highlights);
+
+    if beam { return; }
+    for _ in 0..12 {
+        if h.text_present("查看击杀赛段详情") { break; }
+        b7_scroll_upper_half(&mut h);
+    }
+    h.click_text("查看击杀赛段详情");
+    let _ = h.frame(vec![]);
+    h.click_text_exact("击杀窗口 10s");
     let _ = h.frame(vec![]);
     assert_eq!(h.app.history_shell.perf_curve.window_sec, 10);
-    assert!(h.text_present("★ 本局最佳 10s"));
+    for _ in 0..12 {
+        if h.text_present("个人最佳 10 秒") { break; }
+        b7_scroll_upper_half(&mut h);
+    }
+    assert!(h.text_present("个人最佳 10 秒"));
     assert!(h.text_present("20–30") || h.text_present("0:20–0:30"));
     h.app.time_scope = ScenarioTimeScope::AllTime;
-    assert!(!h.text_present("★ 本局最佳 10s"));
+    assert!(!h.text_present("个人最佳 10 秒"));
 }
 
 #[test]

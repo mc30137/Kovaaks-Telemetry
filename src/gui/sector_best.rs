@@ -7,7 +7,7 @@ use std::collections::HashMap;
 pub(crate) const WINDOW_SIZES: [usize; 4] = [2, 3, 5, 10];
 pub(crate) const DEFAULT_WINDOW_SEC: usize = 3;
 
-const MIN_PRIOR: usize = 3;
+pub(super) const MIN_PRIOR: usize = 3;
 const TOTAL_SECS: usize = 60;
 type Seconds = [u32; TOTAL_SECS];
 
@@ -17,6 +17,13 @@ pub(crate) struct Settings {
     cm_per_360: u32,
     dpi: u32,
     fov: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SectorContext {
+    pub settings: Settings,
+    pub beam: bool,
+    pub click_minute: bool,
 }
 
 impl Settings {
@@ -165,21 +172,22 @@ pub(crate) fn for_history(
     rows: &[HistoryRunRow],
     sessions: &[SessionSummaryEntry],
     official: &[OfficialRunRecord],
-) -> HashMap<RunId, RunHighlights> {
+) -> (HashMap<RunId, RunHighlights>, HashMap<RunId, super::score_sectors::Selection>) {
     let by_csv: HashMap<_, _> = official
         .iter()
-        .filter(|o| o.verified_sectors > 0)
         .filter_map(|o| Some((o.csv_path.as_ref()?, o)))
         .collect();
     let mut cohorts: HashMap<(&str, &str, Settings), Vec<(u64, &RunId, Seconds, u8)>> =
         HashMap::new();
+    let mut score_groups = HashMap::new();
     for row in rows {
         let Some(session) = row.telemetry_index.and_then(|i| sessions.get(i)) else {
             continue;
         };
-        let Some(settings) = session.sector_settings else {
+        let Some(context) = session.sector_settings else {
             continue;
         };
+        let settings = context.settings;
         let Some(official) = row.evidence.csv_path.as_ref().and_then(|p| by_csv.get(p)) else {
             continue;
         };
@@ -188,7 +196,6 @@ pub(crate) fn for_history(
             || session.is_empty_run
             || session.scenario_hash.trim().is_empty()
             || session.scenario_hash != official.summary.scenario_hash
-            || session.kills_total != official.summary.official_kills
             || !session
                 .file_name
                 .contains(&format!("_{}_", official.stem_tag20))
@@ -196,6 +203,15 @@ pub(crate) fn for_history(
         {
             continue;
         }
+        if let Some(trace) = official.score_trace.as_ref().filter(|trace| {
+            super::score_sectors::scores_match(session.official_score as f64, official.summary.official_score as f64)
+            && (session.duration_sec - trace.seconds() as f64).abs() <= 0.15
+            && parse_timestamp_utc_to_epoch_ms(&official.summary.timestamp_utc) == Some(row.epoch_ms)
+        }) {
+            score_groups.entry((&row.scenario_key, &session.scenario_hash, settings, context.beam, trace.scale, trace.seconds()))
+                .or_insert_with(Vec::new).push((row.epoch_ms, &row.id, trace));
+        }
+        if !context.click_minute || official.verified_sectors == 0 || session.kills_total != official.summary.official_kills { continue; }
         let Some(seconds) = count_seconds(&official.summary.csv_kill_timestamps_ms) else {
             continue;
         };
@@ -208,7 +224,11 @@ pub(crate) fn for_history(
     for (_, group) in cohorts {
         collect_cohort(group, &mut highlights);
     }
-    highlights
+    let mut scores = HashMap::new();
+    for (_, group) in score_groups {
+        super::score_sectors::collect(group, &mut scores);
+    }
+    (highlights, scores)
 }
 
 fn collect_cohort(
