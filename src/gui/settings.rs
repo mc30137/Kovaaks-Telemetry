@@ -431,6 +431,9 @@ pub struct AppSettings {
     /// 局内得分与命中率走势图是否隐藏命中率曲线
     #[serde(default)]
     pub score_curve_hide_acc: bool,
+    /// Independent opt-in; older settings preserve the previous single-curve view.
+    #[serde(default)]
+    pub score_curve_show_cumulative_acc: bool,
     /// 局内得分与命中率走势图是否隐藏最佳赛段高亮
     #[serde(default)]
     pub score_curve_hide_best: bool,
@@ -482,6 +485,7 @@ impl Default for AppSettings {
             score_curve_mode: ScoreCurveMode::default(),
             score_curve_hide_score: false,
             score_curve_hide_acc: false,
+            score_curve_show_cumulative_acc: false,
             score_curve_hide_best: false,
             sector_best_window_sec: 0,
         }

@@ -81,7 +81,26 @@ fn covers_raw_window(decoded: &PerfDecodedRun, a: usize, b: usize) -> bool {
 }
 
 /// Width of the causal, shot-weighted accuracy trend in both chart and tooltip.
-pub(super) const ACCURACY_WINDOW_SECS: usize = 5;
+pub(super) const ACCURACY_WINDOW_SECS: usize = 3;
+
+#[derive(Default)]
+struct ShotCounts {
+    hits: u64,
+    fired: u64,
+}
+
+impl ShotCounts {
+    fn add(&mut self, b: &PerfSecondBucket) {
+        self.hits += u64::from(b.shots_hit);
+        self.fired += u64::from(b.shots_fired);
+    }
+
+    fn accuracy_pct(&self) -> Option<f32> {
+        // Hits can land in a later tick than shots. Neither invent shots nor clamp a rate >100%.
+        (self.fired != 0 && self.hits <= self.fired)
+            .then(|| (100. * self.hits as f64 / self.fired as f64) as f32)
+    }
+}
 
 fn trailing_accuracy(decoded: &PerfDecodedRun, ordered: &[&PerfSecondBucket]) -> Option<f32> {
     let point = ordered.last()?;
@@ -97,12 +116,11 @@ fn trailing_accuracy(decoded: &PerfDecodedRun, ordered: &[&PerfSecondBucket]) ->
     if !window.iter().enumerate().all(|(i, p)| p.sec as usize == start + i) {
         return None;
     }
-    let (hit, fired) = window.iter().fold((0_u64, 0_u64), |(h, f), p| {
-        (h + u64::from(p.shots_hit), f + u64::from(p.shots_fired))
-    });
-    // Delayed hit counters may land in a different bucket from the shot. Do not
-    // present an impossible percentage or clamp it to a fictitious 100%.
-    (hit <= fired).then(|| (100. * hit as f64 / fired as f64) as f32)
+    let mut counts = ShotCounts::default();
+    for b in window {
+        counts.add(b);
+    }
+    counts.accuracy_pct()
 }
 
 /// 单秒派生点（严格忠实于 `.perf` 桶，无开火秒不补 0% 命中率）。
@@ -113,6 +131,8 @@ pub(super) struct DerivedPerfPoint<'a> {
     pub(super) cum_score: f32,
     pub(super) active: bool,
     pub(super) recent_accuracy_pct: Option<f32>,
+    /// Recorded hit/fire totals from the start through this sample endpoint.
+    pub(super) cumulative_accuracy_pct: Option<f32>,
 }
 
 /// 按秒升序构建累计得分序列（过滤非有限值）。
@@ -126,6 +146,9 @@ pub(super) fn build_cumulative_series(decoded: &PerfDecodedRun) -> (Vec<DerivedP
     let mut max_score = 0.0_f32;
     let mut points = Vec::with_capacity(ordered.len());
 
+    let mut shots = ShotCounts::default();
+    let mut dense_rows_from_zero = true;
+    let mut every_tick_observed = true;
     for (i, &b) in ordered.iter().enumerate() {
         let sec = b.sec as usize;
         let sample = if decoded.tick_coverage == TickCoverage::Independent {
@@ -136,6 +159,18 @@ pub(super) fn build_cumulative_series(decoded: &PerfDecodedRun) -> (Vec<DerivedP
             SampleKind::AfterGap
         } else {
             SampleKind::Second
+        };
+        shots.add(b);
+        // Native timelines contain a row for every second (including synthesized empty rows).
+        // A missing *row* is different: we cannot re-anchor a running total after one.
+        dense_rows_from_zero &= sec == i;
+        every_tick_observed &= sample != SampleKind::Missing;
+        let cumulative_accuracy_pct = if b.shots_fired > 0 && dense_rows_from_zero
+            && decoded.tick_coverage.covers(&decoded.score_coverage, 0, sec + 1, || every_tick_observed)
+        {
+            shots.accuracy_pct()
+        } else {
+            None
         };
         let recent_accuracy_pct = trailing_accuracy(decoded, &ordered[..=i]);
         let delta = if b.score_delta.is_finite() {
@@ -156,9 +191,21 @@ pub(super) fn build_cumulative_series(decoded: &PerfDecodedRun) -> (Vec<DerivedP
             cum_score: running,
             active,
             recent_accuracy_pct,
+            cumulative_accuracy_pct,
         });
     }
 
+    // An unplaced shot/hit may belong anywhere in the run. A timed subset is not
+    // a certified from-start count. Never substitute the final rate for earlier knots.
+    // The trailing curve stays a local estimate from observed shot samples only.
+    let s = &decoded.summary;
+    if (s.official_shots_fired != 0 || s.official_shots_hit != 0)
+        && (shots.fired != u64::from(s.official_shots_fired) || shots.hits != u64::from(s.official_shots_hit))
+    {
+        for point in &mut points {
+            point.cumulative_accuracy_pct = None;
+        }
+    }
     let (nice_min, nice_max) = nice_score_bounds(min_score, max_score);
     (points, has_score, nice_min, nice_max)
 }
@@ -321,7 +368,7 @@ mod tests {
             bucket(7, 2, 1, 0, 0.)], 8., 1.);
         let (points, _, _, _) = build_cumulative_series(&decoded);
         assert_eq!(points.iter().map(|p| p.recent_accuracy_pct).collect::<Vec<_>>(),
-            [Some(0.), Some(90.), None, Some(900./11.), None]);
+            [Some(0.), Some(90.), None, Some(90.), None]);
         assert_eq!(points[1].bucket.accuracy_pct, Some(100.)); // hover keeps raw data
     }
 
@@ -334,22 +381,88 @@ mod tests {
         let (p, _, _, _) = build_cumulative_series(&d);
         assert_eq!(p[1].recent_accuracy_pct, None); // no shots at the plotted second
         assert_eq!(p[2].recent_accuracy_pct, None); // 3 hits for 2 shots: unknown, not 150%
-        assert_eq!(p[3].recent_accuracy_pct, Some(100.)); // 3 hits, 3 shots across the window
+        assert_eq!(p[3].recent_accuracy_pct, None); // 3 hits for 2 shots in the trailing window
+        assert_eq!(p[2].cumulative_accuracy_pct, None); // no fictitious 150%
+        assert_eq!(p[3].cumulative_accuracy_pct, Some(100.)); // 3 hits, 3 shots from start
     }
 
     #[test]
-    fn five_second_accuracy_has_no_lookahead_and_expires_old_shots() {
+    fn a_late_hit_after_the_last_shot_does_not_rewrite_the_last_visible_knot() {
+        let d = decoded_with(vec![
+            bucket(0, 1, 0, 0, 0.), bucket(1, 0, 1, 0, 0.), bucket(2, 0, 0, 0, 0.),
+        ], 3., 1.);
+        let (pts, _, _, _) = build_cumulative_series(&d);
+        assert_eq!(pts.iter().map(|p| p.cumulative_accuracy_pct).collect::<Vec<_>>(),
+            [Some(0.), None, None]);
+        assert_eq!(perf_totals(&d).accuracy_pct, Some(100.));
+    }
+
+    #[test]
+    fn recent_and_cumulative_curves_use_distinct_causal_windows() {
         let mut d = decoded_with((0..10).map(|sec| {
             bucket(sec, 1, u32::from(sec >= 5), 0, 2.)
         }).collect(), 10., 1.);
-        let line = |d: &PerfDecodedRun| build_cumulative_series(d).0.into_iter()
-            .map(|p| p.recent_accuracy_pct).collect::<Vec<_>>();
-        let full = line(&d);
-        // A switch from all misses to all hits reaches 60% on the third new shot.
-        assert_eq!(full, [0.,0.,0.,0.,0.,20.,40.,60.,80.,100.].map(Some));
+        let lines = |d: &PerfDecodedRun| build_cumulative_series(d).0.into_iter()
+            .map(|p| (p.recent_accuracy_pct, p.cumulative_accuracy_pct)).collect::<Vec<_>>();
+        let full = lines(&d);
+        assert_eq!(full.iter().map(|p| p.0).collect::<Vec<_>>(),
+            [0.,0.,0.,0.,0.,100./3.,200./3.,100.,100.,100.].map(Some));
+        assert_eq!(full[5].1, Some(100./6.));
+        assert_eq!(full[9].1, Some(50.));
         d.timeline.truncate(7);
-        assert_eq!(line(&d), full[..7]);
-        assert!((perf_totals(&d).accuracy_pct.unwrap() - 200./7.).abs() < 1e-4);
+        assert_eq!(lines(&d), full[..7]); // later shots cannot move earlier knots
+    }
+
+    #[test]
+    fn cumulative_counts_need_a_proven_start_and_end_not_interpolated_gaps() {
+        // The zero row is an absent sample. Its counts (if any) were bundled at t=3.
+        let mut d = decoded_with(vec![
+            bucket(0, 2, 0, 0, 0.), bucket(1, 0, 0, 0, 0.), bucket(2, 8, 8, 0, 0.),
+            bucket(3, 1, 0, 0, 0.), bucket(4, 0, 0, 0, 0.), bucket(5, 1, 1, 0, 0.),
+        ], 6., 1.);
+        d.score_coverage = vec![true, false, true, true, true, true];
+        let curves = |d: &PerfDecodedRun| build_cumulative_series(d).0.into_iter()
+            .map(|p| (p.recent_accuracy_pct, p.cumulative_accuracy_pct)).collect::<Vec<_>>();
+        d.tick_coverage = TickCoverage::Unverified;
+        let p = curves(&d);
+        assert_eq!(p[0], (Some(0.), Some(0.)));
+        assert!(p[1..].iter().all(|k| k.1.is_none()));
+        assert_eq!(p[5].0, Some(50.)); // locally complete even though the whole prefix isn't
+
+        d.tick_coverage = TickCoverage::Reconciled;
+        let p = curves(&d);
+        assert_eq!(p[1], (None, None)); // inside a merged span
+        assert_eq!(p[2], (Some(80.), Some(80.))); // its end is independently verified
+        assert_eq!(p[4], (None, None)); // observed silence is not an accuracy sample
+        assert_eq!(p[5], (Some(50.), Some(75.))); // held counts include silent time
+        d.timeline.remove(1); // physically absent row, not a corroborated merged bucket
+        let p = curves(&d);
+        assert!(p[1..].iter().all(|k| k.1.is_none()));
+        assert_eq!(p.last().unwrap().0, Some(50.));
+        d.timeline.remove(0); // file starts mid-run: no from-start claim
+        assert!(curves(&d).iter().all(|k| k.1.is_none()));
+    }
+
+    #[test]
+    fn unplaced_native_shot_invalidates_from_start_curve_not_the_local_sample() {
+        use crate::collector::perf_watcher::{parse_perf_protobuf_with_timeline, tests::build_sector_perf};
+        use crate::temp_util::StagingTempDir;
+        let tmp = StagingTempDir::with_prefix("kw-chart-untimed-").unwrap();
+        let path = tmp.path().join("counts.perf");
+        let mut bytes = build_sector_perf(1000, 5, 20., 2); // 5 hits / 10 shots at 3s
+        std::fs::write(&path, &bytes).unwrap();
+        let d = parse_perf_protobuf_with_timeline(&path).unwrap();
+        let p = build_cumulative_series(&d).0;
+        assert_eq!(p[2].cumulative_accuracy_pct, Some(50.));
+        // performance.proto: an additional shots_fired(count=1) with no timestamp.
+        bytes.extend([0x12, 4, 0x12, 2, 0x08, 1]);
+        std::fs::write(&path, &bytes).unwrap();
+        let d = parse_perf_protobuf_with_timeline(&path).unwrap();
+        assert_eq!(d.summary.official_shots_fired, 11);
+        let p = build_cumulative_series(&d).0;
+        assert!(p.iter().all(|k| k.cumulative_accuracy_pct.is_none()));
+        assert_eq!(p[2].recent_accuracy_pct, Some(50.)); // local timed samples unchanged
+        assert_eq!(p[2].cum_score, 20.);
     }
 
     #[test]

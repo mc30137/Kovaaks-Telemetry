@@ -26,6 +26,8 @@ use crate::gui::official_history::{
 use crate::gui::celebration::CelebrationFrame;
 use crate::gui::motion::{self, MotionTokens};
 use crate::gui::score_sectors::{local_pace::LocalPaceReason, Highlight, Pace, Review};
+mod accuracy_overlay;
+mod accuracy_path;
 mod curve_data;
 mod score_feedback;
 use curve_data::{build_cumulative_series, perf_axis_span, perf_totals, window_score_gain, DerivedPerfPoint, SampleKind, ACCURACY_WINDOW_SECS};
@@ -55,6 +57,7 @@ pub(crate) struct PerfCurveUiState {
     pub(crate) mode: ScoreCurveMode,
     pub(crate) show_score: bool,
     pub(crate) show_acc: bool,
+    pub(crate) show_cumulative_acc: bool,
     pub(crate) show_best: bool,
     pub(crate) collapsed: bool,
     pub(crate) window_sec: usize,
@@ -68,6 +71,7 @@ impl Default for PerfCurveUiState {
             mode: ScoreCurveMode::default(),
             show_score: true,
             show_acc: true,
+            show_cumulative_acc: false,
             show_best: true,
             collapsed: false,
             window_sec: DEFAULT_WINDOW_SEC,
@@ -88,6 +92,7 @@ impl PerfCurveUiState {
             mode: settings.score_curve_mode,
             show_score: true,
             show_acc: !settings.score_curve_hide_acc,
+            show_cumulative_acc: settings.score_curve_show_cumulative_acc,
             show_best: !settings.score_curve_hide_best,
             collapsed: settings.score_curve_collapsed,
             window_sec: win,
@@ -101,6 +106,7 @@ impl PerfCurveUiState {
         settings.score_curve_collapsed = self.collapsed;
         settings.score_curve_hide_score = false;
         settings.score_curve_hide_acc = !self.show_acc;
+        settings.score_curve_show_cumulative_acc = self.show_cumulative_acc;
         settings.score_curve_hide_best = !self.show_best;
     }
 
@@ -471,97 +477,21 @@ fn paint_official_perf_totals(ui: &mut egui::Ui, lang: UiLang, decoded: &PerfDec
     paint_metric_strip(ui, &agg);
 }
 
-/// 图例开关胶囊（对齐原型 `.lg-pill`）。
-fn render_legend_pill(
-    ui: &mut egui::Ui,
-    on: bool,
-    swatch_color: Color32,
-    is_band: bool,
-    label: &str,
-    gold_style: bool,
-) -> egui::Response {
-    let bg = if on {
-        if gold_style {
-            palette::tint(palette::GOLD, 36)
-        } else {
-            palette::BG_CARD_ALT
-        }
-    } else {
-        palette::BG_PANEL
-    };
-    let stroke_col = if on {
-        if gold_style {
-            palette::tint(palette::GOLD, 115)
-        } else {
-            palette::BORDER_STRONG
-        }
-    } else {
-        palette::BORDER
-    };
-    let txt_col = if on {
-        if gold_style {
-            palette::GOLD
-        } else {
-            palette::TEXT_PRIMARY
-        }
-    } else {
-        palette::TEXT_MUTED
-    };
-
-    let galley = ui.fonts(|f| {
-        f.layout_no_wrap(
-            label.to_string(),
-            FontId::proportional(type_scale::CAPTION),
-            txt_col,
-        )
-    });
-    let swatch_w = if is_band { 8.0 } else { 10.0 };
-    let desired = Vec2::new(8.0 + swatch_w + 5.0 + galley.size().x + 8.0, 22.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+/// 与高光带同色的显隐胶囊。两条命中率使用独立的原生复选框。
+fn best_band_toggle(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
+    let gold = palette::GOLD;
+    let text = if on { gold } else { palette::TEXT_MUTED };
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), FontId::proportional(type_scale::CAPTION), text));
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(29.0 + galley.size().x, 22.0), Sense::click());
     let p = ui.painter();
-    p.rect_filled(rect, Rounding::same(999.0), bg);
-    p.rect_stroke(rect, Rounding::same(999.0), Stroke::new(1.0, stroke_col));
-
+    p.rect_filled(rect, Rounding::same(999.), if on { palette::tint(gold, 36) } else { palette::BG_PANEL });
+    p.rect_stroke(rect, Rounding::same(999.), Stroke::new(1., if on { palette::tint(gold,115) } else { palette::BORDER }));
     let cy = rect.center().y;
-    let sw_left = rect.left() + 8.0;
-    if is_band {
-        let sw = Rect::from_min_size(Pos2::new(sw_left, cy - 4.0), Vec2::new(8.0, 8.0));
-        p.rect_filled(
-            sw,
-            Rounding::same(2.0),
-            palette::tint(swatch_color, if on { 90 } else { 35 }),
-        );
-        p.rect_stroke(
-            sw,
-            Rounding::same(2.0),
-            Stroke::new(
-                1.0,
-                if on {
-                    swatch_color
-                } else {
-                    palette::tint(swatch_color, 90)
-                },
-            ),
-        );
-    } else {
-        p.line_segment(
-            [Pos2::new(sw_left, cy), Pos2::new(sw_left + swatch_w, cy)],
-            Stroke::new(
-                2.4,
-                if on {
-                    swatch_color
-                } else {
-                    palette::tint(swatch_color, 85)
-                },
-            ),
-        );
-    }
-    p.galley(
-        Pos2::new(sw_left + swatch_w + 5.0, cy - galley.size().y * 0.5),
-        galley,
-        txt_col,
-    );
-    resp
+    let swatch = Rect::from_min_size(Pos2::new(rect.left()+8., cy-4.), Vec2::splat(8.));
+    p.rect_filled(swatch,Rounding::same(2.),palette::tint(gold, if on {90} else {35}));
+    p.rect_stroke(swatch,Rounding::same(2.),Stroke::new(1., if on {gold} else {palette::tint(gold,90)}));
+    p.galley(Pos2::new(swatch.right()+5., cy-galley.size().y*0.5),galley,text);
+    response
 }
 
 /// 渲染 `.perf` 局内双轴得分与命中率曲线，以及个人最佳赛段高光条。
@@ -842,39 +772,17 @@ pub(crate) fn render_in_run_perf_curve_with_frame(
                     UiLang::Zh => format!("最佳 {}s", hl.window_sec),
                     UiLang::En => format!("Best {}s", hl.window_sec),
                 };
-                if render_legend_pill(
-                    ui,
-                    ui_state.show_best,
-                    palette::GOLD,
-                    true,
-                    &best_lbl,
-                    true,
-                )
-                .clicked()
-                {
+                if best_band_toggle(ui, ui_state.show_best, &best_lbl).clicked() {
                     ui_state.show_best = !ui_state.show_best;
                     action.settings_changed = true;
                 }
-            }
-
-            if render_legend_pill(
-                ui,
-                ui_state.show_acc,
-                palette::ACC_CYAN,
-                false,
-                &accuracy_window_label(lang, true),
-                false,
-            )
-            .clicked()
-            {
-                ui_state.show_acc = !ui_state.show_acc;
-                action.settings_changed = true;
             }
         });
 
         if ui_state.collapsed {
             return;
         }
+        action.settings_changed |= accuracy_overlay::controls(ui, ui_state, lang);
 
         if is_official_only {
             ui.add_space(6.0);
@@ -1375,7 +1283,6 @@ fn paint_perf_curve_canvas(
     };
 
     let accent = palette::accent();
-    let teal = palette::ACC_CYAN;
     let gold = palette::GOLD;
     let half = plot.width() / (2. * last_sec.max(1) as f32);
     let boundary = |sec: usize| {
@@ -1419,13 +1326,13 @@ fn paint_perf_curve_canvas(
                 palette::tint(accent, 215),
             );
         }
-        if ui_state.show_acc {
+        if accuracy_overlay::any_enabled(ui_state) {
             painter.text(
                 Pos2::new(plot.right() + 7.0, y),
                 Align2::LEFT_CENTER,
                 format!("{:.0}%", 100.0 * frac),
                 FontId::proportional(10.0),
-                palette::tint(teal, 215),
+                palette::TEXT_SECONDARY,
             );
         }
     }
@@ -1583,29 +1490,6 @@ fn paint_perf_curve_canvas(
                 galley,
                 gold,
             );
-        }
-    }
-
-    // ---- 右轴：近 5 秒合计命中率（1.5px 青蓝折线，缺口/零开火秒严格断开）----
-    if ui_state.show_acc {
-        let acc_stroke = Stroke::new(1.5, palette::tint(teal, 217));
-        let mut prev: Option<(u32, Pos2)> = None;
-        for pt in series {
-            let Some(acc) = pt.recent_accuracy_pct else {
-                prev = None;
-                continue;
-            };
-            let pos = Pos2::new(x_of(pt.bucket.sec), y_acc(acc));
-            if let Some((prev_sec, prev_pos)) = prev {
-                if prev_sec.saturating_add(1) == pt.bucket.sec {
-                    painter.line_segment([prev_pos, pos], acc_stroke);
-                } else {
-                    painter.circle_filled(pos, 1.8, palette::tint(teal, 217));
-                }
-            } else {
-                painter.circle_filled(pos, 1.8, palette::tint(teal, 217));
-            }
-            prev = Some((pt.bucket.sec, pos));
         }
     }
 
@@ -1771,8 +1655,12 @@ fn paint_perf_curve_canvas(
         }
     }
 
+    // Overlay accuracy last: the score gradient must not wash out the dashed series.
+    accuracy_overlay::paint(&painter, series, ui_state, plot, last_sec);
+
     // 空状态诚实提示
-    if ui_state.show_acc && !ui_state.show_score && series.iter().all(|p| p.recent_accuracy_pct.is_none()) {
+    if accuracy_overlay::any_enabled(ui_state) && !(ui_state.show_score && has_score_series)
+        && !series.iter().any(|p| accuracy_overlay::has_value(ui_state, p)) {
         painter.text(
             plot.center(),
             Align2::CENTER_CENTER,
@@ -1786,7 +1674,7 @@ fn paint_perf_curve_canvas(
         );
         return;
     }
-    if !ui_state.show_acc && ui_state.show_score && !has_score_series {
+    if !accuracy_overlay::any_enabled(ui_state) && ui_state.show_score && !has_score_series {
         painter.text(
             plot.center(),
             Align2::CENTER_CENTER,
@@ -1850,12 +1738,7 @@ fn paint_perf_curve_canvas(
         }
         painter.circle_filled(Pos2::new(cx, cy), 4.0, color);
     }
-    if ui_state.show_acc {
-        if let Some(acc) = pt.recent_accuracy_pct {
-            let cy = y_acc(acc);
-            painter.circle_filled(Pos2::new(cx, cy), 3.4, teal);
-        }
-    }
+    accuracy_overlay::hover(ui_state, pt, &painter, cx, y_acc);
 
     let mut header = format_mmss(pt.bucket.sec);
     if in_best {
@@ -1866,7 +1749,7 @@ fn paint_perf_curve_canvas(
             });
         }
     }
-    let mut lines = hover_lines(pt, header, has_score_series, lang);
+    let mut lines = hover_lines(pt, header, has_score_series, lang, ui_state);
     if has_score_series && ui_state.show_score {
         let sec = target_sec as usize;
         if is_perf {
@@ -1946,15 +1829,7 @@ fn point_at_second<'a, 'b>(series: &'a [DerivedPerfPoint<'b>], sec: u32) -> Opti
     series.binary_search_by_key(&sec, |p| p.bucket.sec).ok().map(|i| &series[i])
 }
 
-fn accuracy_window_label(lang: UiLang, right_axis: bool) -> String {
-    let axis = if right_axis { tr(lang, "（右轴）", " (R)") } else { "" };
-    match lang {
-        UiLang::Zh => format!("近 {ACCURACY_WINDOW_SECS} 秒命中率{axis}"),
-        UiLang::En => format!("{ACCURACY_WINDOW_SECS}s accuracy{axis}"),
-    }
-}
-
-fn hover_lines(pt: &DerivedPerfPoint<'_>, header: String, has_score_series: bool, lang: UiLang) -> Vec<String> {
+fn hover_lines(pt: &DerivedPerfPoint<'_>, header: String, has_score_series: bool, lang: UiLang, state: &PerfCurveUiState) -> Vec<String> {
     if pt.sample == SampleKind::Missing {
         return vec![header, tr(lang, "本秒没有独立采样", "No separate sample for this second").into()];
     }
@@ -1984,8 +1859,6 @@ fn hover_lines(pt: &DerivedPerfPoint<'_>, header: String, has_score_series: bool
         } else {
             format!("{label} {acc_txt}")
         };
-        let window_txt = pt.recent_accuracy_pct.map(|a| format!("{a:.1}%")).unwrap_or_else(|| "—".into());
-        let window_label = format!("{} {window_txt}", accuracy_window_label(lang, false));
         let line2 = match lang {
             UiLang::Zh => format!(
                 "{label}击杀 {} · {}/{}",
@@ -1996,7 +1869,8 @@ fn hover_lines(pt: &DerivedPerfPoint<'_>, header: String, has_score_series: bool
                 pt.bucket.kills, pt.bucket.shots_hit, pt.bucket.shots_fired
             ),
         };
-        let mut lines = vec![header, line1, window_label, line2];
+        let mut lines = vec![header, line1, line2];
+        lines.extend(accuracy_overlay::hover_values(state, pt, lang));
         if pt.sample == SampleKind::AfterGap {
             lines.push(tr(lang, "前一秒未采样，不能拆分为逐秒计数", "Prior sample missing; cannot split counts by second").into());
         }
@@ -2313,14 +2187,14 @@ mod tests {
         let (series, has_score, _, _) = build_cumulative_series(&decoded);
         assert!(point_at_second(&series, 99).is_none());
         let silent = point_at_second(&series, 1).unwrap();
-        let lines = hover_lines(silent, format_mmss(1), has_score, UiLang::Zh);
+        let lines = hover_lines(silent, format_mmss(1), has_score, UiLang::Zh, &PerfCurveUiState::default());
         assert_eq!(lines[0], "0:01");
         assert!(lines[1].contains("无开火"));
         assert!(lines.iter().all(|s| !s.contains('%')));
         let point = point_at_second(&series, 2).unwrap();
-        let en = hover_lines(point, format_mmss(2), has_score, UiLang::En);
+        let en = hover_lines(point, format_mmss(2), has_score, UiLang::En, &PerfCurveUiState::default());
         assert!(en.iter().any(|s| s.contains("This sec 75%")));
-        assert!(en.iter().any(|s| s.contains("5s accuracy 83.3%")));
+        assert!(en.iter().any(|s| s.contains("Recent accuracy (3s) 83.3%")));
     }
 
     #[test]
@@ -2336,7 +2210,7 @@ mod tests {
         d.score_coverage = vec![false, true, true, true, true, true, true, true];
         d.tick_coverage = TickCoverage::Reconciled;
         let (series, _, _, _) = build_cumulative_series(&d);
-        let text = |sec: usize, lang| hover_lines(&series[sec], String::new(), true, lang).join(" ");
+        let text = |sec: usize, lang| hover_lines(&series[sec], String::new(), true, lang, &PerfCurveUiState::default()).join(" ");
         let missing = text(0, UiLang::Zh);
         assert!(missing.contains("没有独立采样") && !missing.contains("无开火"));
         let combined = text(1, UiLang::Zh);
@@ -2344,11 +2218,12 @@ mod tests {
         assert!(!combined.contains("本秒"));
         assert!(text(1, UiLang::En).contains("cannot split counts by second"));
         assert_eq!(series[1].cum_score, 6.0);
+        assert_eq!(series[1].recent_accuracy_pct, Some(50.)); // [0,2), entire merged tick
         assert_eq!(series[2].recent_accuracy_pct, Some(50.)); // [0,3)
-        assert_eq!(series[3].recent_accuracy_pct, Some(62.5)); // start of run: [0,4)
-        assert_eq!(series[4].recent_accuracy_pct, Some(600./9.)); // [0,5)
-        assert_eq!(series[5].recent_accuracy_pct, None); // [1,6) splits the merged tick
-        assert_eq!(series[6].recent_accuracy_pct, Some(62.5)); // [2,7)
+        assert_eq!(series[3].recent_accuracy_pct, None); // [1,4) cuts through that tick
+        assert_eq!(series[4].recent_accuracy_pct, Some(80.)); // [2,5)
+        assert_eq!(series[5].recent_accuracy_pct, Some(80.));
+        assert_eq!(series[6].recent_accuracy_pct, Some(50.));
         assert!(text(7, UiLang::Zh).contains("无开火"));    // observed, genuinely quiet
         assert_eq!(window_score_gain(&d, 0, 3), Some(9.));
         assert_eq!(window_score_gain(&d, 1, 4), None);
@@ -2356,14 +2231,14 @@ mod tests {
         d.tick_coverage = TickCoverage::Unverified;
         let (points, _, _, _) = build_cumulative_series(&d);
         assert_eq!(points[2].recent_accuracy_pct, None); // no independent pair proof
-        assert_eq!(points[4].recent_accuracy_pct, None);
-        assert_eq!(points[6].recent_accuracy_pct, Some(62.5));
+        assert_eq!(points[4].recent_accuracy_pct, Some(80.)); // all three seconds observed
+        assert_eq!(points[6].recent_accuracy_pct, Some(50.));
         assert_eq!(window_score_gain(&d, 0, 3), None);
         assert_eq!(window_score_gain(&d, 2, 5), Some(9.));
         // Irregular point events aren't native snapshots. Gaps do not imply merged counts.
         d.tick_coverage = TickCoverage::Independent;
         let (points, _, _, _) = build_cumulative_series(&d);
-        let raw = hover_lines(&points[1], String::new(), true, UiLang::En).join(" ");
+        let raw = hover_lines(&points[1], String::new(), true, UiLang::En, &PerfCurveUiState::default()).join(" ");
         assert!(raw.contains("This sec 50%") && !raw.contains("Sample total"));
         assert_eq!(points[3].recent_accuracy_pct, Some(62.5)); // 5 hits / 8 observed shots
     }
@@ -2597,7 +2472,7 @@ mod tests {
         });
         let text_tel = collect_text(&out_tel);
         assert!(!text_tel.contains("得分（左轴）"));
-        assert!(text_tel.contains("近 5 秒命中率（右轴）"));
+        assert!(text_tel.contains("实时命中率（近 3 秒）"));
         assert!(text_tel.contains("个人最佳 3 秒"));
         assert!(text_tel.contains("慢放 0:10–0:13"));
 
@@ -2638,7 +2513,7 @@ mod tests {
             let text = collect_text(&out);
             assert!(text.contains(tr(lang, "个人最佳 10 秒", "Personal Best 10s")));
             assert!(text.contains(tr(lang, "19s:1杀", "19s:1k")), "last chip must be visible");
-            assert!(!text.contains(tr(lang, "近 5 秒命中率（右轴）", "5s accuracy (R)")));
+            assert!(!text.contains(tr(lang, "实时命中率（近 3 秒）", "Recent accuracy (3s)")));
             assert!(!text.contains("+0.0"));
             for shape in &out.shapes {
                 if let egui::Shape::Text(t) = &shape.shape {
@@ -2684,13 +2559,16 @@ mod tests {
     fn score_mode_round_trips_and_old_settings_keep_the_score_visible() {
         let mut old = serde_json::to_value(AppSettings::default()).unwrap();
         old.as_object_mut().unwrap().remove("score_curve_mode");
+        old.as_object_mut().unwrap().remove("score_curve_show_cumulative_acc");
+        old["score_curve_hide_acc"] = true.into();
         old["score_curve_hide_score"] = true.into();
         let mut settings: AppSettings = serde_json::from_value(old).unwrap();
         let mut state = PerfCurveUiState::from_settings(&settings);
         assert!(state.show_score);
         assert_eq!(state.mode, ScoreCurveMode::Record);
+        assert!(!state.show_acc && !state.show_cumulative_acc); // legacy opt-out stays off
         state.mode = ScoreCurveMode::Performance;
-        state.show_acc = false;
+        state.show_cumulative_acc = true;
         state.apply_to_settings(&mut settings);
         let saved = serde_json::to_value(&settings).unwrap();
         assert_eq!(saved["score_curve_mode"], "performance");
