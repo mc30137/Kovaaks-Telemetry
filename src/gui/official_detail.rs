@@ -1226,7 +1226,7 @@ fn score_legend(ui: &mut egui::Ui, lang: UiLang, mode: ScoreCurveMode) {
         match mode {
             ScoreCurveMode::Record => {
                 item(
-                    tr(lang, "累计得分", "Cumulative score"),
+                    tr(lang, "等效分数", "Equivalent score"),
                     Some(palette::accent()),
                 );
                 item(tr(lang, "历史同期最佳区间", "All-time best interval"), None);

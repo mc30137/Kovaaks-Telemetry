@@ -1320,6 +1320,7 @@ pub(super) fn kpi_ribbon_row_splits(card_count: usize, available_width: f32) -> 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_history_top_verdict_banner(
     ui: &mut egui::Ui,
     ins: &crate::gui::local_insights::LocalSessionInsights,

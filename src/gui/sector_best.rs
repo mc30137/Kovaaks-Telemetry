@@ -168,6 +168,9 @@ impl Baseline {
     }
 }
 
+type CohortKey<'a> = (&'a str, &'a str, Settings);
+type CohortEntry<'a> = (u64, &'a RunId, Seconds, u8);
+
 pub(crate) fn for_history(
     rows: &[HistoryRunRow],
     sessions: &[SessionSummaryEntry],
@@ -177,8 +180,7 @@ pub(crate) fn for_history(
         .iter()
         .filter_map(|o| Some((o.csv_path.as_ref()?, o)))
         .collect();
-    let mut cohorts: HashMap<(&str, &str, Settings), Vec<(u64, &RunId, Seconds, u8)>> =
-        HashMap::new();
+    let mut cohorts: HashMap<CohortKey<'_>, Vec<CohortEntry<'_>>> = HashMap::new();
     let mut score_groups = HashMap::new();
     for row in rows {
         let Some(session) = row.telemetry_index.and_then(|i| sessions.get(i)) else {

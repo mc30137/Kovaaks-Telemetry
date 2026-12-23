@@ -1887,15 +1887,17 @@ mod tests {
         assert!(click_joined.contains("n=10"));
         assert!(!click_joined.contains("第一次进靶"));
 
-        let mut track_rep = AiCoachSessionReport::default();
-        track_rep.is_beam_tracking_session = true;
-        track_rep.tracking_analysis = crate::types::TrackingAnalysis {
-            applicable: true,
-            observed_ms: 30_000.0,
-            core_tracking_pct: 28.0,
-            edge_tracking_pct: 42.0,
-            reversal_count: 8,
-            anticipation_reversal_pct: 10.0,
+        let track_rep = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            tracking_analysis: crate::types::TrackingAnalysis {
+                applicable: true,
+                observed_ms: 30_000.0,
+                core_tracking_pct: 28.0,
+                edge_tracking_pct: 42.0,
+                reversal_count: 8,
+                anticipation_reversal_pct: 10.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let out = ctx.run(
