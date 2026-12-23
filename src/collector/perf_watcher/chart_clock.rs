@@ -1,0 +1,210 @@
+//! Evidence for the settlement-only observation grid. Never changes official scoring
+//! or the older history/replay decoder. A seen packet is not automatically a 1 s bin.
+use super::HistoryCsvProof;
+use std::sync::Arc;
+
+pub(super) type TimedEvent = (f32, u32, u32, u32, u32, f32);
+const GRID_TOL: f64 = 0.12;
+const MERGE_TOL: f64 = 0.03;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PerfChartBin {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub fired: u32,
+    pub hits: u32,
+    pub score_delta: f64,
+    /// Last partial interval needs independent corroboration of its physical end.
+    pub needs_verified_end: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PerfChartEvidence {
+    pub bins: Arc<[PerfChartBin]>,
+    /// Duration filled by the history index only after an independent CSV check.
+    pub verified_end_s: Option<f64>,
+    pub native_start_ms: Option<u64>,
+    pub score_clock_ok: bool,
+    pub paused: bool,
+    /// A paired official CSV positively contradicted these counter totals.
+    pub fired_conflict: bool,
+    pub hits_conflict: bool,
+    /// Candidate end is never itself proof: user may have stopped early.
+    declared_reached_end_s: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Group {
+    first: Option<f64>,
+    fired: u32,
+    hits: u32,
+    score: f64,
+}
+
+impl PerfChartEvidence {
+    pub(super) fn native_only(native_start_ms: Option<u64>) -> Self {
+        Self {
+            native_start_ms,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn verified_end(&self, proof: &HistoryCsvProof) -> Option<f64> {
+        let end = self.declared_reached_end_s?;
+        (proof.has_score_clock
+            && proof.chart_hash_matches
+            && proof.chart_no_pause
+            && proof.time_remaining == Some(0.0)
+            && (proof.chart_score_matches || proof.reconciled_counts_no_pause)
+            && proof
+                .end_seconds
+                .is_none_or(|x| (x - end).abs() <= GRID_TOL))
+        .then_some(end)
+    }
+
+    pub(super) fn decode(
+        raw_ticks: &[f32],
+        activity: &[TimedEvent],
+        fixed_end: Option<f64>,
+        score_ok: bool,
+        native_start_ms: Option<u64>,
+        pause_event: bool,
+    ) -> Self {
+        let mut out = Self {
+            score_clock_ok: score_ok,
+            native_start_ms,
+            paused: pause_event,
+            ..Self::default()
+        };
+        if pause_event || raw_ticks.is_empty() || raw_ticks.windows(2).any(|p| p[0] > p[1]) {
+            return out;
+        }
+        let last = f64::from(*raw_ticks.last().unwrap());
+        if !(0.0..=3600.0 + GRID_TOL).contains(&last) {
+            return out;
+        }
+        let end = fixed_end
+            .filter(|e| e.is_finite() && *e > 0.0 && *e <= 3600.0 && (*e - last).abs() <= GRID_TOL)
+            .map(|e| {
+                if (e - e.round()).abs() <= 1e-5 {
+                    e.round()
+                } else {
+                    e
+                }
+            });
+        let fractional = end.is_some_and(|e| e != e.round());
+        let tail = fractional || (last - last.round()).abs() > GRID_TOL;
+        let final_slot = last.ceil() as usize + 1;
+        let mut gs = vec![Group::default(); final_slot + 1];
+        let slot = |t: f64| {
+            if t == last && tail {
+                Some(final_slot)
+            } else if t >= 0.75 && (t - t.round()).abs() <= GRID_TOL && t.round() >= 1.0 {
+                Some(t.round() as usize)
+            } else {
+                None
+            }
+        };
+        for &t in raw_ticks {
+            let t = f64::from(t);
+            let Some(i) = slot(t) else { return out };
+            let g = &mut gs[i];
+            let first = *g.first.get_or_insert(t);
+            if t - first > MERGE_TOL {
+                return out;
+            }
+        }
+        for &(t, f, h, _, _, s) in activity {
+            let Some(i) = slot(f64::from(t)) else {
+                return out;
+            };
+            let g = &mut gs[i];
+            let (Some(f), Some(h)) = (g.fired.checked_add(f), g.hits.checked_add(h)) else {
+                return out;
+            };
+            g.fired = f;
+            g.hits = h;
+            g.score += f64::from(s);
+            if !g.score.is_finite() {
+                return out;
+            }
+        }
+        let mut bins = Vec::new();
+        let observed = |i: usize| i == 0 || gs[i].first.is_some();
+        for (i, g) in gs.iter().enumerate().take(final_slot).skip(1) {
+            if g.first.is_none() || !observed(i - 1) {
+                continue;
+            }
+            // No data after a fractional terminal bucket should overlap its end.
+            if end.is_some_and(|e| i as f64 > e + 1e-8) {
+                return out;
+            }
+            bins.push(PerfChartBin {
+                start_s: (i - 1) as f64,
+                end_s: i as f64,
+                fired: g.fired,
+                hits: g.hits,
+                score_delta: g.score,
+                needs_verified_end: false,
+            });
+        }
+        if let Some(e) = end.filter(|_| tail) {
+            let lo = e.floor() as usize;
+            let g = gs[final_slot];
+            if e > lo as f64 && observed(lo) && g.first.is_some() {
+                bins.push(PerfChartBin {
+                    start_s: lo as f64,
+                    end_s: e,
+                    fired: g.fired,
+                    hits: g.hits,
+                    score_delta: g.score,
+                    needs_verified_end: true,
+                });
+            }
+        }
+        out.bins = bins.into();
+        out.declared_reached_end_s = end;
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn events(ts: &[f32]) -> Vec<TimedEvent> {
+        ts.iter().map(|&t| (t, 2, 1, 0, 0, 5.)).collect()
+    }
+    #[test]
+    fn missing_tick_poison_only_itself_and_next() {
+        let t = [0.99, 2.99, 3.99, 4.99];
+        let s = PerfChartEvidence::decode(&t, &events(&t), Some(5.), true, Some(1), false);
+        assert_eq!(
+            s.bins.iter().map(|b| b.end_s).collect::<Vec<_>>(),
+            [1., 4., 5.]
+        );
+        assert!(s.verified_end_s.is_none());
+        assert!(s.verified_end(&HistoryCsvProof::default()).is_none());
+    }
+    #[test]
+    fn partial_and_ambiguous_events_are_not_full_seconds() {
+        let t = [1., 2., 2.71];
+        let s = PerfChartEvidence::decode(&t, &events(&t), Some(2.714), true, None, false);
+        assert_eq!(s.bins.last().unwrap().end_s, 2.714);
+        assert!(s.bins.last().unwrap().needs_verified_end);
+        let p = HistoryCsvProof {
+            has_score_clock: true,
+            chart_no_pause: true,
+            chart_hash_matches: true,
+            chart_score_matches: true,
+            time_remaining: Some(0.),
+            ..Default::default()
+        };
+        assert_eq!(s.verified_end(&p), Some(2.714));
+        let t = [0.7, 1.4, 2.1];
+        assert!(
+            PerfChartEvidence::decode(&t, &events(&t), Some(3.), true, None, false)
+                .bins
+                .is_empty()
+        );
+    }
+}

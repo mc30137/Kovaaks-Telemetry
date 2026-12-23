@@ -15,6 +15,8 @@ use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+use super::official_detail::pb;
+use std::sync::Arc;
 
 use crate::collector::perf_watcher::{
     read_history_csv, parse_perf_protobuf_inner, parse_perf_protobuf_with_timeline,
@@ -114,6 +116,7 @@ pub(crate) enum FeatureUnavailableReason {
     IncompleteTelemetry,
     MissingReplaySidecar,
     NoPerfTimeline,
+    UnverifiedOfficialLink,
 }
 
 /// 单一真源能力矩阵：由 `compute_capabilities` 集中产出，UI 视图只消费不猜测。
@@ -218,6 +221,15 @@ pub(crate) struct HistoryRunRow {
     pub(crate) telemetry_index: Option<usize>,
 }
 
+impl HistoryRunRow {
+    /// A weak 1:1 match is sufficient to group a list entry, not to attribute a
+    /// score/accuracy timeline (or its historical PB) to a telemetry session.
+    pub(crate) fn chart_perf_path(&self) -> Option<&Path> {
+        self.capabilities.perf_curve.ok()?;
+        self.evidence.perf_path.as_deref()
+    }
+}
+
 /// PB 记录。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PbRecord {
@@ -291,9 +303,9 @@ fn official_epoch_ms(summary: &OfficialPerfSummary, fallback_mtime_secs: u64) ->
 }
 
 /// 扫描与曲线缓存共用同一份文件指纹；写入同一秒内完成也要使旧的解析失败失效。
-type OfficialFileKey = (PathBuf, u64, Duration);
+pub(crate) type OfficialFileKey = (PathBuf, u64, Duration);
 
-fn official_file_key(path: &Path) -> Option<OfficialFileKey> {
+pub(crate) fn official_file_key(path: &Path) -> Option<OfficialFileKey> {
     let meta = fs::metadata(path).ok()?;
     let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).unwrap_or_default();
     Some((path.to_path_buf(), meta.len(), mtime))
@@ -307,29 +319,35 @@ pub(crate) fn merge_history_rows(
     let mut attached_official: Vec<Option<usize>> = vec![None; telemetry.len()];
     let mut used_official: Vec<bool> = vec![false; official.len()];
 
-    // 1) 强匹配：sha256(official_stem)[..20] 命中遥测文件名 `_{tag20}_` 且归一化场景名一致
-    let mut tag_index: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    for (o_idx, rec) in official.iter().enumerate() {
-        tag_index
-            .entry((rec.scenario_key.clone(), rec.stem_tag20.clone()))
-            .or_default()
-            .push(o_idx);
+    // The archived report name is {scenario}_{official stem tag}_{epoch}.json.
+    // Check the exact field (not an arbitrary substring of the scenario name)
+    // and uniqueness in BOTH directions. Duplicate imports must not inherit a
+    // curve based on filesystem enumeration order.
+    let mut official_tags: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (oi, rec) in official.iter().enumerate() {
+        official_tags.entry((&rec.scenario_key, &rec.stem_tag20)).or_default().push(oi);
     }
-    for (t_idx, entry) in telemetry.iter().enumerate() {
-        let scen_key = normalize_scenario_key(&entry.scenario_name);
-        for (tag_key, o_indices) in tag_index
-            .iter()
-            .filter(|((sk, _), _)| sk == &scen_key)
-            .map(|((_, tag), idxs)| (tag, idxs))
-        {
-            if entry.file_name.contains(&format!("_{}_", tag_key)) && o_indices.len() == 1 {
-                let o_idx = o_indices[0];
-                if !used_official[o_idx] {
-                    attached_official[t_idx] = Some(o_idx);
-                    used_official[o_idx] = true;
-                    break;
-                }
-            }
+    let mut claims: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (ti, entry) in telemetry.iter().enumerate().filter(|(_, v)| !v.is_synthetic) {
+        let Some((prefix, epoch)) = Path::new(&entry.file_name)
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .and_then(|v| v.rsplit_once('_')) else { continue };
+        if epoch.is_empty() || !epoch.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Some((_, tag)) = prefix.rsplit_once('_') else { continue };
+        let key = normalize_scenario_key(&entry.scenario_name);
+        if let Some(&[oi]) = official_tags.get(&(key.as_str(), tag)).map(Vec::as_slice) {
+            claims.entry(oi).or_default().push(ti);
+        }
+    }
+    let mut strong_attachment = vec![false; telemetry.len()];
+    for (oi, claimants) in claims {
+        if let [ti] = claimants[..] {
+            attached_official[ti] = Some(oi);
+            used_official[oi] = true;
+            strong_attachment[ti] = true;
         }
     }
 
@@ -378,7 +396,10 @@ pub(crate) fn merge_history_rows(
             csv_path: attached.and_then(|o| o.csv_path.clone()),
             has_replay_sidecar: has_companion_replay_sidecar(&entry.path),
         };
-        let capabilities = compute_capabilities(badge, &evidence);
+        let mut capabilities = compute_capabilities(badge, &evidence);
+        if evidence.perf_path.is_some() && !strong_attachment[t_idx] {
+            capabilities.perf_curve = Err(FeatureUnavailableReason::UnverifiedOfficialLink);
+        }
         rows.push(HistoryRunRow {
             id: RunId::Telemetry(entry.path.clone()),
             scenario_name: entry.scenario_name.clone(),
@@ -511,6 +532,8 @@ pub(crate) fn compute_dual_pb(rows: &[HistoryRunRow], scenario_key: &str) -> Dua
 
 #[derive(Debug, Clone)]
 struct CachedOfficialPair {
+    pb_evidence: pb::Evidence,
+    chart_pair: ChartPair,
     perf_meta: Option<OfficialFileKey>,
     csv_meta: Option<OfficialFileKey>,
     summary: Option<OfficialPerfSummary>,
@@ -519,7 +542,17 @@ struct CachedOfficialPair {
     fallback_mtime: u64,
 }
 
+#[derive(Debug,Default,Clone,Copy)]
+struct ChartPair {
+    end: Option<f64>,
+    paused: bool,
+    score_conflict:bool,
+    fired_conflict:bool,
+    hits_conflict:bool,
+}
+
 struct OfficialScanFinished {
+    pb_index: Arc<pb::Index>,
     generation: u64,
     records: Vec<OfficialRunRecord>,
     new_cache: HashMap<String, CachedOfficialPair>,
@@ -527,12 +560,13 @@ struct OfficialScanFinished {
     decoded_files: usize,
 }
 
+fn official_perf_stem(name: &str) -> Option<&str> {
+    name.strip_suffix(" Performance.perf").or_else(|| name.strip_suffix(".perf"))
+}
+
 fn stem_from_official_file(path: &Path) -> Option<(String, bool)> {
     let name = path.file_name()?.to_str()?;
-    if let Some(stem) = name
-        .strip_suffix(" Performance.perf")
-        .or_else(|| name.strip_suffix(".perf"))
-    {
+    if let Some(stem) = official_perf_stem(name) {
         Some((stem.to_string(), true))
     } else {
         name.strip_suffix(" Stats.csv")
@@ -575,28 +609,40 @@ fn scan_official_dirs_incremental(
     let mut decoded_files = 0usize;
 
     for (stem, (perf_opt, csv_opt)) in grouped {
+        let mut pb_evidence = pb::Evidence::default();
         let perf_meta = perf_opt.as_deref().and_then(official_file_key);
         let csv_meta = csv_opt.as_deref().and_then(official_file_key);
 
-        let (combined_summary, fallback_mtime, verified_sectors, score_trace) = if let Some(hit) = prev_cache
+        let (combined_summary, fallback_mtime, verified_sectors, score_trace, chart_pair) = if let Some(hit) = prev_cache
             .get(&stem)
             .filter(|c| c.perf_meta == perf_meta && c.csv_meta == csv_meta)
         {
-            (hit.summary.clone(), hit.fallback_mtime, hit.verified_sectors, hit.score_trace.clone())
+            pb_evidence = hit.pb_evidence;
+            (hit.summary.clone(), hit.fallback_mtime, hit.verified_sectors, hit.score_trace.clone(),hit.chart_pair)
         } else {
             let mut summary_opt: Option<OfficialPerfSummary> = None;
             let mut verified_sectors = 0;
             let mut score_trace = None;
+            let mut chart_pair=ChartPair::default();
             let mut mtime_anchor = 0u64;
             if let Some((_, _, mtime)) = perf_meta {
                 if let Some(ref perf_path) = perf_opt {
                     decoded_files += 1;
                     if let Ok(decoded) = parse_perf_protobuf_inner(perf_path, csv_meta.is_some()) {
+                        pb_evidence = pb::Evidence::from_decoded(&decoded);
                         let mut summary = decoded.summary.clone();
                         mtime_anchor = mtime.as_secs();
                         if let Some(ref csv_path) = csv_opt {
                             decoded_files += 1;
                             if let Ok(proof) = read_history_csv(csv_path, &mut summary, decoded.minute_clock) {
+                                pb_evidence.witness(&decoded, &proof);
+                                chart_pair=ChartPair {
+                                    end: decoded.chart_clock.verified_end(&proof),
+                                    paused: summary.pauses.is_some_and(|(n,t)|n>0 || t>0.),
+                                    score_conflict: !proof.chart_score_matches,
+                                    fired_conflict: proof.chart_fired_conflict,
+                                    hits_conflict: proof.chart_hits_conflict,
+                                };
                                 verified_sectors = proof.kill_sectors;
                                 score_trace = super::score_sectors::ScoreTrace::verified(&decoded, &proof, summary.official_score);
                             }
@@ -616,13 +662,14 @@ fn scan_official_dirs_incremental(
                     }
                 }
             }
-            (summary_opt, mtime_anchor, verified_sectors, score_trace)
+            (summary_opt, mtime_anchor, verified_sectors, score_trace,chart_pair)
         };
 
         next_cache.insert(
             stem.clone(),
             CachedOfficialPair {
-                perf_meta,
+                pb_evidence,
+                chart_pair, perf_meta,
                 csv_meta,
                 summary: combined_summary.clone(),
                 verified_sectors,
@@ -658,6 +705,7 @@ fn scan_official_dirs_incremental(
 /// 官方历史只读管理器：负责后台增量索引与 `.perf` 逐秒曲线按需 LRU 缓存。
 #[derive(Default)]
 pub(crate) struct OfficialHistoryManager {
+    pb_cache: pb::Cache,
     generation: u64,
     scanning: bool,
     pending_rx: Option<Receiver<OfficialScanFinished>>,
@@ -670,6 +718,11 @@ pub(crate) struct OfficialHistoryManager {
 }
 
 impl OfficialHistoryManager {
+    pub(crate) fn prior_accuracy(&mut self, path:&Path) -> Option<Arc<pb::PriorAccuracy>> {
+        if self.scanning { return None }
+        self.pb_cache.get(path)
+    }
+
     pub(crate) fn is_scanning(&self) -> bool {
         self.scanning
     }
@@ -679,6 +732,7 @@ impl OfficialHistoryManager {
         self.generation = self.generation.wrapping_add(1);
         self.scanning = false;
         self.pending_rx = None;
+        self.pb_cache.install(Default::default());
         self.records.clear();
         self.timeline_lru.clear();
         self.last_dirs = None;
@@ -693,6 +747,7 @@ impl OfficialHistoryManager {
         let dirs = (perf_dir.clone(), stats_dir.clone());
         if self.last_dirs.as_ref() != Some(&dirs) {
             self.file_cache.clear();
+            self.pb_cache.install(Default::default());
             self.timeline_lru.clear();
             self.records.clear();
             self.last_dirs = Some(dirs);
@@ -707,7 +762,14 @@ impl OfficialHistoryManager {
         thread::spawn(move || {
             let (records, new_cache, decoded_files) =
                 scan_official_dirs_incremental(&perf_dir, &stats_dir, &cache_snapshot);
+            let pb_index=Arc::new(pb::Index::new(records.iter().filter_map(|r| {
+                let pair=new_cache.get(&r.stem)?;
+                Some(pb::Row { scenario:r.scenario_key.clone(), hash:r.summary.scenario_hash.clone(),
+                    score:r.summary.official_score, ev:pair.pb_evidence, stem:r.stem.clone(),
+                    perf:pair.perf_meta.clone(), csv:pair.csv_meta.clone() })
+            }).collect()));
             let _ = tx.send(OfficialScanFinished {
+                pb_index,
                 generation: gen,
                 records,
                 new_cache,
@@ -731,6 +793,7 @@ impl OfficialHistoryManager {
                 if msg.generation != self.generation {
                     return false;
                 }
+                self.pb_cache.install(msg.pb_index);
                 self.file_cache = msg.new_cache;
                 self.records = msg.records;
                 #[cfg(test)]
@@ -746,6 +809,16 @@ impl OfficialHistoryManager {
                 false
             }
         }
+    }
+
+    /// Scan order is unique and sorted by official stem (BTreeMap). Verify the
+    /// complete path as well: identical basenames in different roots are not proof.
+    pub(crate) fn chart_record(&self, path: &Path) -> Option<&OfficialRunRecord> {
+        let stem = official_perf_stem(path.file_name()?.to_str()?)?;
+        let i = self.records.partition_point(|r| r.stem.as_str() < stem);
+        let r = self.records.get(i)?;
+        (r.stem == stem && r.perf_path.as_deref() == Some(path)
+            && !self.records.get(i + 1).is_some_and(|next| next.stem == stem)).then_some(r)
     }
 
     /// 按需读取并缓存单局 `.perf` 的逐秒曲线（最多缓存 24 局）。
@@ -766,6 +839,15 @@ impl OfficialHistoryManager {
         }?;
         // Bind the chart to this decoded file and the latest indexed CSV pair.
         // Never cache the pairing certificate with the .perf alone.
+        if let Some(pair) = stem_from_official_file(path).and_then(|(stem,_)| self.file_cache.get(&stem))
+            .filter(|p|p.perf_meta.as_ref()==Some(&key) && p.csv_meta.as_ref().is_some_and(|k|
+                official_file_key(&k.0).as_ref()==Some(k))) {
+            decoded.chart_clock.verified_end_s=pair.chart_pair.end;
+            decoded.chart_clock.paused |= pair.chart_pair.paused;
+            decoded.chart_clock.score_clock_ok &= !pair.chart_pair.score_conflict;
+            decoded.chart_clock.fired_conflict=pair.chart_pair.fired_conflict;
+            decoded.chart_clock.hits_conflict=pair.chart_pair.hits_conflict;
+        }
         use crate::collector::perf_watcher::TickCoverage;
         if decoded.tick_coverage == TickCoverage::Unverified {
             let pair = stem_from_official_file(path).and_then(|(stem, _)| self.file_cache.get(&stem));
@@ -1302,13 +1384,56 @@ mod tests {
         assert_eq!(case("D:/sessions/at_half_low.json", base_epoch, 89.5), 1, "反向 ±0.5 分边界必须合并");
         assert_eq!(case("D:/sessions/over_half.json", base_epoch, 90.6), 2, "超界 0.1 分不得合并");
 
-        // 合并后证据必须挂上官方 `.perf`，且能力矩阵随之放开逐秒曲线
+        // List-level grouping still records the candidate, not a verified chart identity.
         let merged = merge_history_rows(
             &[mk_telemetry("D:/sessions/edge.json", "Pasu", base_epoch - 15_000, 90.5, false, false)],
             &official,
         );
         assert_eq!(merged[0].badge, DisplaySourceBadge::Complete);
-        assert!(merged[0].capabilities.perf_curve.is_ok());
+        assert!(merged[0].evidence.perf_path.is_some());
+        assert_eq!(merged[0].capabilities.perf_curve, Err(FeatureUnavailableReason::UnverifiedOfficialLink));
+        assert!(merged[0].chart_perf_path().is_none());
+    }
+
+    #[test]
+    fn indexed_chart_record_requires_unique_stem_and_full_path() {
+        let mut manager = OfficialHistoryManager {
+            records: ["Alpha", "Bravo", "Charlie"].into_iter()
+                .map(|stem| mk_official(stem, "demo", 1234, 1., true, true)).collect(),
+            ..Default::default()
+        };
+        let p=Path::new("C:/perfs/Bravo Performance.perf");
+        manager.records[1].perf_path=Some(p.to_owned());
+        assert_eq!(manager.chart_record(p).map(|r|r.stem.as_str()),Some("Bravo"));
+        assert!(manager.chart_record(Path::new("elsewhere/Bravo Performance.perf")).is_none());
+        assert!(manager.chart_record(Path::new("C:/perfs/Bravo Stats.csv")).is_none());
+        assert!(manager.chart_record(Path::new("C:/perfs/X.perf")).is_none());
+        manager.records.insert(1,manager.records[1].clone());
+        assert!(manager.chart_record(p).is_none());
+    }
+
+    #[test]
+    fn metric_source_needs_unique_archived_tag_not_coincidental_same_score_or_embedded_tag() {
+        let stem="Pasu - Challenge - 2026.12.10-18.00.00";
+        let tag=official_stem_tag20(stem);
+        let t=1_765_360_800_000;
+        let records=vec![mk_official(stem,"Pasu",t,90.,true,true)];
+        let row=|path:&str,dt| mk_telemetry(path,"Pasu",t+dt,90.,false,false);
+        let strong=row(&format!("s/Pasu_{tag}_1765360800.json"),0);
+        for legacy in [row("s/no_tag.json",10_000),row(&format!("s/contains_{tag}_in_name_1765360800.json"),0)] {
+            let rows=merge_history_rows(&[legacy],&records);
+            assert_eq!(rows.len(),1);
+            assert!(rows[0].evidence.perf_path.is_some());
+            assert!(rows[0].chart_perf_path().is_none(),"PB and metrics cannot use a weak match");
+        }
+        let mut duplicate=strong.clone();
+        duplicate.path=PathBuf::from("s/import").join(&duplicate.file_name);
+        for input in [[strong.clone(),duplicate.clone()],[duplicate,strong.clone()]] {
+            let rows=merge_history_rows(&input,&records);
+            assert_eq!(rows.iter().filter(|r|r.chart_perf_path().is_some()).count(),1);
+            assert!(rows.iter().any(|r|matches!(r.id,RunId::Official(_))&&r.chart_perf_path().is_some()));
+        }
+        assert!(merge_history_rows(&[strong],&records)[0].chart_perf_path().is_some());
     }
 
     #[test]

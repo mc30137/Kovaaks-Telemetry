@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod chart_clock;
+mod pb_rules;
+use chart_clock::PerfChartEvidence;
+pub(crate) use chart_clock::PerfChartBin;
+
 type GameDirLookup = Option<(Instant, Option<PathBuf>)>;
 static DETECTED_GAME_DIR_CACHE: OnceLock<Mutex<GameDirLookup>> = OnceLock::new();
 const GAME_DIR_MISS_RETRY_TTL: Duration = Duration::from_secs(15);
@@ -1094,6 +1099,7 @@ impl TickCoverage {
 /// `.perf` 完整解码结果（汇总 + 逐秒事件时间轴）。
 #[derive(Debug, Clone, Default)]
 pub struct PerfDecodedRun {
+    pub(crate) chart_clock: PerfChartEvidence,
     pub summary: OfficialPerfSummary,
     pub timeline: Vec<PerfSecondBucket>,
     /// A real 60-second normal-speed budget, never the legacy duration fallback.
@@ -1213,6 +1219,14 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
     let mut last_tick = 0.0f32;
     let mut effective_time_scale = 1.0f32;
     let mut declared_game_sec = None;
+    // Separate chart evidence from legacy summary fallbacks. These are read
+    // only in a requested offline timeline decode.
+    let mut explicit_fixed_mode = None;
+    let mut explicit_clock = None;
+    let mut chart_profile_seen = false;
+    let mut native_stamp = None;
+    let mut stamp_seen = false;
+    let mut chart_pause = false;
     let mut raw_timed_events: Vec<(f32, u32, u32, u32, u32, f32)> = Vec::new();
     let mut has_timed_events = false;
 
@@ -1223,7 +1237,10 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
             };
             for (number, wire, value) in parse_pb_fields(header)? {
                 match (number, wire, value) {
-                    (4, 0, PbValue::Varint(v)) => alternate_mode |= v != 1,
+                    (4, 0, PbValue::Varint(v)) => {
+                        alternate_mode |= v != 1;
+                        explicit_fixed_mode = Some(explicit_fixed_mode.is_none() && v == 1);
+                    }
                     (1, 2, PbValue::Bytes(b)) => {
                         summary.scenario_name = String::from_utf8_lossy(b).into_owned()
                     }
@@ -1231,14 +1248,19 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
                         summary.scenario_hash = String::from_utf8_lossy(b).into_owned()
                     }
                     (3, 0, PbValue::Varint(ts)) => {
+                        native_stamp = (!stamp_seen && ts > 0).then_some(ts);
+                        stamp_seen = true;
                         summary.timestamp_utc = format_epoch_ms_iso8601(ts)
                     }
                     (5, 2, PbValue::Bytes(params)) => {
+                        let mut chart_profile_unique = !chart_profile_seen;
+                        chart_profile_seen = true;
                         let mut raw_duration: Option<f32> = None;
                         let mut time_scale: Option<f32> = None;
                         for field in parse_pb_fields(params)? {
                             match field {
                                 (1, 5, PbValue::Fixed32(duration)) => {
+                                    chart_profile_unique &= raw_duration.is_none();
                                     raw_duration = Some(duration);
                                 }
                                 // PerformanceFile v1 / ChallengeProfileSnapshot:
@@ -1246,6 +1268,7 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
                                 (4, 0, PbValue::Varint(n)) => alternate_mode |= n != 0,
                                 (11 | 12, 5, PbValue::Fixed32(n)) => alternate_mode |= n != 0.0,
                                 (10, 5, PbValue::Fixed32(ts)) => {
+                                    chart_profile_unique &= time_scale.is_none();
                                     time_scale = Some(ts);
                                 }
                                 _ => {}
@@ -1259,6 +1282,12 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
                             .filter(|v| v.is_finite() && (0.25..=4.0).contains(v))
                             .unwrap_or(1.0);
                         effective_time_scale = scale;
+                        explicit_clock = None;
+                        if let (true,Some(game_sec),Some(explicit_scale))=(chart_profile_unique,raw_duration,time_scale){
+                            if game_sec.is_finite() && game_sec>0.0 && game_sec!=1000.0 && explicit_scale==scale{
+                                explicit_clock=Some(f64::from(game_sec)/f64::from(scale));
+                            }
+                        }
                         score_budget = raw_duration.and_then(|d| {
                             let seconds = f64::from(d) / f64::from(scale);
                             ((3.0..=3600.0).contains(&seconds.round()) &&
@@ -1303,6 +1332,7 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
                 }
                 // Normal-speed comparisons exclude pauses, adaptive target changes and random sensitivity.
                 alternate_mode |= matches!(kind, 13 | 16 | 17 | 18);
+                chart_pause |= kind==13;
                 if !matches!(kind, 2 | 3 | 7 | 8) && !(collect_timeline && kind == 4) {
                     continue;
                 }
@@ -1383,6 +1413,10 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
     let mut complete_score_ticks=false;
     let mut sparse_end_ticks = false;
     let mut normalized_last_tick=0.;
+    let chart_clock=if collect_timeline {
+        let declared=explicit_clock.filter(|_| explicit_fixed_mode==Some(true) && !alternate_mode);
+        PerfChartEvidence::decode(&raw_ticks,&raw_timed_events,declared,score_clock_valid && scored,native_stamp,chart_pause)
+    } else { PerfChartEvidence::native_only(native_stamp) };
     let timeline = if collect_timeline && has_timed_events && !raw_timed_events.is_empty() {
         // Modern exports report wall-clock events even when the header budget is scaled.
         // For older game-clock exports require *both* a scaled first tick and a last
@@ -1476,7 +1510,7 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
     };
 
     Ok(PerfDecodedRun {
-        timeline,
+        chart_clock, timeline,
         score_budget: score_budget.filter(|&d| !alternate_mode && score_clock_valid && (scored ||
             (summary.official_shots_fired > 0 && summary.official_shots_hit == 0 && summary.official_kills == 0 && summary.official_score == 0.)) &&
             normalized_last_tick <= d as f32 + 0.10),
@@ -1603,6 +1637,12 @@ pub(crate) fn enrich_for_history(
 
 #[derive(Default)]
 pub(crate) struct HistoryCsvProof {
+    pub(crate) pb_rules: Option<[u8;32]>,
+    pub(crate) chart_hash_matches: bool,
+    pub(crate) chart_no_pause: bool,
+    pub(crate) chart_score_matches: bool,
+    pub(crate) chart_fired_conflict: bool,
+    pub(crate) chart_hits_conflict: bool,
     pub(crate) kill_sectors: u8,
     pub(crate) has_score_clock: bool,
     pub(crate) end_seconds: Option<f64>,
@@ -1624,8 +1664,10 @@ pub(crate) fn read_history_csv(
         .map_err(|e| e.to_string())?;
     let decoded = String::from_utf8_lossy(&raw_bytes);
     let text = decoded.strip_prefix('\u{FEFF}').unwrap_or(&decoded);
+    let original_perf_score=summary.official_score;
     let mut pause_count = None;
     let mut pause_duration = None;
+    let mut pb_settings = pb_rules::Builder::default();
     let mut score_seen = false;
     let mut time_remaining=None;
     let mut unique_clock_fields = std::collections::HashSet::new();
@@ -1678,6 +1720,9 @@ pub(crate) fn read_history_csv(
             continue;
         }
         let key = cells[0].trim().trim_end_matches(':');
+        if cells[0].trim().ends_with(':') {
+            pb_settings.observe(key, cells.get(1).map(String::as_str).unwrap_or(""));
+        }
         let summary_row = matches!(
             key,
             "Scenario"
@@ -1886,6 +1931,17 @@ pub(crate) fn read_history_csv(
         .and_then(|(_,s)|s.rsplit_once('-')).filter(|(date,t)|date.len()==10 && t.len()==8)
         .and_then(|(_,t)|parse_hms_to_sec_of_day(&t.replace('.',":"))).and_then(since_start);
     let score_proof = HistoryCsvProof {
+        pb_rules: pb_settings.finish(),
+        chart_hash_matches: summary.perf_file_matched && !summary.scenario_hash.is_empty()
+            && score_clock_valid && unique_clock_fields.contains("Hash"),
+        chart_no_pause: no_pauses,
+        chart_fired_conflict: (has_summary_counts && totals.is_none_or(|p|p.0!=expected.0))
+            || (weapon_rows>0 && table.is_none_or(|p|p.0!=expected.0)) || !count_rows_unique,
+        chart_hits_conflict: (has_summary_counts && totals.is_none_or(|p|p.1!=expected.1))
+            || (weapon_rows>0 && table.is_none_or(|p|p.1!=expected.1)) || !count_rows_unique,
+        chart_score_matches: score_seen && original_perf_score.is_finite() && summary.official_score.is_finite()
+            && (f64::from(original_perf_score)-f64::from(summary.official_score)).abs()
+                <= 0.0001_f64.max(f64::from(original_perf_score.abs().max(summary.official_score.abs()))*1e-5),
         kill_sectors: 0,
         has_score_clock: score_clock_valid && unique_clock_fields.contains("Scenario")
             && challenge_start_sec.is_some() && (no_pauses || aligned_end)

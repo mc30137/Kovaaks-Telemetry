@@ -669,6 +669,9 @@ pub(crate) fn feature_unavailable_label(
         FeatureUnavailableReason::MissingReplaySidecar => {
             tr(lang, "缺少回放侧车", "No replay sidecar")
         }
+        FeatureUnavailableReason::UnverifiedOfficialLink => {
+            tr(lang, "未核实是否对应本局", "Official run identity unverified")
+        }
         FeatureUnavailableReason::NoPerfTimeline => {
             tr(lang, "无 .perf 时间线", "No .perf timeline")
         }
@@ -1296,8 +1299,10 @@ pub(crate) fn render_history_right_drawer(
 
 // 官方局详情视图（摘要头 / 局内逐秒曲线 / 诚实降级卡）已拆至 `src/gui/official_detail.rs`，
 // 此处保留再导出，调用方（`app.rs`）无需改动导入路径。
+#[cfg(test)]
+use crate::gui::official_detail::render_in_run_perf_curve;
 pub(crate) use crate::gui::official_detail::{
-    render_in_run_perf_curve, render_official_degradation_card, render_official_summary_header,
+    render_official_degradation_card, render_official_summary_header,
 };
 
 #[cfg(test)]

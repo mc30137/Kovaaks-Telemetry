@@ -2,7 +2,7 @@
 //!
 //! 从 `history_shell.rs` 拆出的三块官方局视图：
 //! 1. [`render_official_summary_header`]：单局摘要头 + 可点击「置灰」页签栏；
-//! 2. [`render_in_run_perf_curve`]：`.perf` 逐秒曲线（按实际有效时长标轴 + 逐秒悬停）或诚实提示；
+//! 2. [`render_metrics`]：`.perf` 逐秒曲线（按实际有效时长标轴 + 逐秒悬停）或诚实提示；
 //! 3. [`render_official_degradation_card`]：点击置灰页签后展示的诚实降级说明卡。
 //!
 //! 职责边界（硬约束）：
@@ -26,11 +26,18 @@ use crate::gui::official_history::{
 use crate::gui::celebration::CelebrationFrame;
 use crate::gui::motion::{self, MotionTokens};
 use crate::gui::score_sectors::{local_pace::LocalPaceReason, Highlight, Pace, Review};
-mod accuracy_overlay;
+
+pub(crate) mod counts;
+pub(crate) mod spm;
+pub(crate) mod pb;
+pub(crate) mod view_speed;
+mod metric_model;
+mod metric_plot;
+pub(crate) use metric_plot::References;
 mod accuracy_path;
 mod curve_data;
 mod score_feedback;
-use curve_data::{build_cumulative_series, perf_axis_span, perf_totals, window_score_gain, DerivedPerfPoint, SampleKind, ACCURACY_WINDOW_SECS};
+use curve_data::{perf_axis_span, perf_totals, window_score_gain};
 use crate::gui::sector_best::{RunHighlights, WindowHighlight, DEFAULT_WINDOW_SEC, WINDOW_SIZES};
 use crate::gui::settings::{AppSettings, ScoreCurveMode};
 use crate::gui::tabs::ActiveTabId;
@@ -40,8 +47,8 @@ use crate::gui::widgets::{
     show_tinted_notice,
 };
 
-/// 局内双轴曲线画布高度（逻辑像素，对齐原型 215px）。
-const CURVE_HEIGHT: f32 = 215.0;
+/// 结算多指标画布高度（逻辑像素，不包含可选高光标签栏）。
+pub(crate) const CURVE_HEIGHT: f32 = 267.0;
 /// 曲绘画布左侧留给纵轴（累计得分）标签的宽度。
 const CURVE_AXIS_LEFT: f32 = 44.0;
 /// 曲绘画布右侧留给纵轴（命中率百分比）标签的宽度。
@@ -58,6 +65,7 @@ pub(crate) struct PerfCurveUiState {
     pub(crate) show_score: bool,
     pub(crate) show_acc: bool,
     pub(crate) show_cumulative_acc: bool,
+    pub(crate) extra: crate::gui::settings::MetricPreferences,
     pub(crate) show_best: bool,
     pub(crate) collapsed: bool,
     pub(crate) window_sec: usize,
@@ -72,6 +80,7 @@ impl Default for PerfCurveUiState {
             show_score: true,
             show_acc: true,
             show_cumulative_acc: false,
+            extra: Default::default(),
             show_best: true,
             collapsed: false,
             window_sec: DEFAULT_WINDOW_SEC,
@@ -90,9 +99,10 @@ impl PerfCurveUiState {
         };
         Self {
             mode: settings.score_curve_mode,
-            show_score: true,
+            show_score: !settings.history_metrics.hide_score,
             show_acc: !settings.score_curve_hide_acc,
             show_cumulative_acc: settings.score_curve_show_cumulative_acc,
+            extra: settings.history_metrics,
             show_best: !settings.score_curve_hide_best,
             collapsed: settings.score_curve_collapsed,
             window_sec: win,
@@ -104,7 +114,9 @@ impl PerfCurveUiState {
     pub(crate) fn apply_to_settings(&self, settings: &mut AppSettings) {
         settings.score_curve_mode = self.mode;
         settings.score_curve_collapsed = self.collapsed;
-        settings.score_curve_hide_score = false;
+        settings.history_metrics = self.extra;
+        settings.history_metrics.hide_score = !self.show_score;
+        settings.score_curve_hide_score = false; // pre-v2 readers cannot hide all indicators
         settings.score_curve_hide_acc = !self.show_acc;
         settings.score_curve_show_cumulative_acc = self.show_cumulative_acc;
         settings.score_curve_hide_best = !self.show_best;
@@ -170,6 +182,9 @@ pub(crate) fn feature_unavailable_label(
         FeatureUnavailableReason::MissingReplaySidecar => {
             tr(lang, "缺少回放侧车文件", "Replay sidecar missing")
         }
+        FeatureUnavailableReason::UnverifiedOfficialLink => tr(lang,
+            "官方记录仅时间和分数接近，无法确认是同一局。未叠加该记录的曲线。",
+            "The official run is only a time/score match. Its curves are not attributed to this session."),
         FeatureUnavailableReason::NoPerfTimeline => {
             tr(lang, "无匹配 .perf 逐秒文件", "No matching .perf timeline")
         }
@@ -477,7 +492,7 @@ fn paint_official_perf_totals(ui: &mut egui::Ui, lang: UiLang, decoded: &PerfDec
     paint_metric_strip(ui, &agg);
 }
 
-/// 与高光带同色的显隐胶囊。两条命中率使用独立的原生复选框。
+/// 与赛段高光带同色的显隐开关；其余指标由多曲线图例管理。
 fn best_band_toggle(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
     let gold = palette::GOLD;
     let text = if on { gold } else { palette::TEXT_MUTED };
@@ -494,7 +509,9 @@ fn best_band_toggle(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response 
     response
 }
 
-/// 渲染 `.perf` 局内双轴得分与命中率曲线，以及个人最佳赛段高光条。
+/// 旧版结算回归用的薄适配器；实际绘制走同一套多指标页面。
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_in_run_perf_curve(
     ui: &mut egui::Ui,
     lang: UiLang,
@@ -512,6 +529,7 @@ pub(crate) fn render_in_run_perf_curve(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn render_in_run_perf_curve_with_frame(
     ui: &mut egui::Ui,
     lang: UiLang,
@@ -524,6 +542,15 @@ pub(crate) fn render_in_run_perf_curve_with_frame(
     is_official_only: bool,
     celebration: Option<&CelebrationFrame>,
 ) -> PerfCurveAction {
+    render_metrics(ui,lang,row,perf_result,ui_state,highlights,review,can_replay,is_official_only,celebration,References::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_metrics(
+    ui:&mut egui::Ui, lang:UiLang, row:&HistoryRunRow, perf_result:Option<&Result<PerfDecodedRun,String>>,
+    ui_state:&mut PerfCurveUiState, highlights:Option<&RunHighlights>, review:Option<&Review>,
+    can_replay:bool,is_official_only:bool,celebration:Option<&CelebrationFrame>, refs:References<'_>,
+)->PerfCurveAction {
     let mut action = PerfCurveAction::default();
     // The ranked score feed is the only automatic celebration. Existing kill-based
     // diagnostics (and their replay controls) remain available on explicit request.
@@ -536,6 +563,10 @@ pub(crate) fn render_in_run_perf_curve_with_frame(
 
     show_card(ui, |ui| {
         if let Err(reason) = row.capabilities.perf_curve {
+            if reason == FeatureUnavailableReason::UnverifiedOfficialLink {
+                ui.weak(feature_unavailable_label(lang, reason));
+                return;
+            }
             show_tinted_notice(ui, palette::TEXT_SECONDARY, |ui| {
                 ui.label(
                     RichText::new(tr(
@@ -782,7 +813,8 @@ pub(crate) fn render_in_run_perf_curve_with_frame(
         if ui_state.collapsed {
             return;
         }
-        action.settings_changed |= accuracy_overlay::controls(ui, ui_state, lang);
+        let (changed, emphasis) = metric_plot::controls(ui, ui_state, lang);
+        action.settings_changed |= changed;
 
         if is_official_only {
             ui.add_space(6.0);
@@ -796,24 +828,24 @@ pub(crate) fn render_in_run_perf_curve_with_frame(
         } else {
             score_feedback::render(ui, lang, row, review, celebration)
         };
-        let (series, has_score_series, score_min, score_max) = build_cumulative_series(decoded);
+        let model = metric_model::cached(ui, decoded, row);
+        if review.is_none(){metric_plot::timing_without_history(ui,lang,&model);}
+        let has_score_series = model.score.len()>1;
+        metric_plot::source_note(ui,lang,ui_state,&model,refs);
         if has_score_series && ui_state.show_score {
             score_legend(ui, lang, ui_state.mode);
         }
         paint_perf_curve_canvas(
             ui,
             lang,
-            &series,
-            has_score_series,
-            score_min,
-            score_max,
+            &model,
             span_sec,
             ui_state,
             active_hl,
             review,
             if opt_in_kills && active_hl.is_some() { None } else { focus },
             egui::Id::new(&row.id),
-            celebration,
+            celebration, refs, emphasis,
         );
 
         // 有效记录跨度与官方局时长不一致时如实说明（不拉伸坐标、不补零）
@@ -1218,10 +1250,7 @@ fn score_legend(ui: &mut egui::Ui, lang: UiLang, mode: ScoreCurveMode) {
 fn paint_perf_curve_canvas(
     ui: &mut egui::Ui,
     lang: UiLang,
-    series: &[DerivedPerfPoint<'_>],
-    has_score_series: bool,
-    score_min: f32,
-    score_max: f32,
+    m: &metric_model::Model,
     span_sec: u32,
     ui_state: &PerfCurveUiState,
     active_hl: Option<&WindowHighlight>,
@@ -1229,7 +1258,12 @@ fn paint_perf_curve_canvas(
     focus: Option<(usize, usize)>,
     run_id: egui::Id,
     celebration: Option<&CelebrationFrame>,
+    refs: References<'_>,
+    emphasis: Option<metric_plot::Metric>,
 ) {
+    let has_score_series = m.score.len() > 1;
+    let (score_min,score_max) = m.bounds;
+    let accuracy_enabled=ui_state.show_acc||ui_state.show_cumulative_acc;
     let is_perf = ui_state.mode == ScoreCurveMode::Performance;
     let mix = motion::animate_bool(
         ui.ctx(),
@@ -1267,31 +1301,16 @@ fn paint_perf_curve_canvas(
         ),
     );
     let last_sec = span_sec.saturating_sub(1);
-    let x_of = |sec: u32| -> f32 {
-        if last_sec == 0 {
-            plot.center().x
-        } else {
-            plot.left() + (sec.min(last_sec) as f32 / last_sec as f32) * plot.width()
-        }
-    };
+    let axis_time=m.duration.unwrap_or(f64::from(span_sec.max(1)));
+    let x_time=|t:f64|plot.left()+plot.width()*(t/axis_time).clamp(0.,1.) as f32;
+    let x_of=|sec:u32|x_time(f64::from(sec));
     let score_span = (score_max - score_min).max(1e-3);
     let y_score = |v: f32| -> f32 {
         plot.bottom() - ((v.clamp(score_min, score_max) - score_min) / score_span) * plot.height()
     };
-    let y_acc = |v: f32| -> f32 {
-        plot.bottom() - (v.clamp(0.0, 100.0) / 100.0) * plot.height()
-    };
-
     let accent = palette::accent();
     let gold = palette::GOLD;
-    let half = plot.width() / (2. * last_sec.max(1) as f32);
-    let boundary = |sec: usize| {
-        if sec >= span_sec as usize {
-            plot.right()
-        } else {
-            (x_of(sec as u32) - half).max(plot.left())
-        }
-    };
+    let boundary = |sec:usize|x_time(sec as f64);
     let band = record
         .map(|h| RecordBand::new(boundary(h.start), boundary(h.end)))
         .filter(|b| b.x1 > b.x0);
@@ -1316,7 +1335,7 @@ fn paint_perf_curve_canvas(
             [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
             Stroke::new(1.0, palette::GRID_LINE),
         );
-        if ui_state.show_score && has_score_series {
+        if (ui_state.show_score && has_score_series) || (ui_state.extra.spm && !m.spm.is_empty()) {
             let val = score_min + score_span * frac;
             painter.text(
                 Pos2::new(plot.left() - 7.0, y),
@@ -1326,7 +1345,7 @@ fn paint_perf_curve_canvas(
                 palette::tint(accent, 215),
             );
         }
-        if accuracy_overlay::any_enabled(ui_state) {
+        if accuracy_enabled || ui_state.extra.prior_accuracy {
             painter.text(
                 Pos2::new(plot.right() + 7.0, y),
                 Align2::LEFT_CENTER,
@@ -1338,39 +1357,20 @@ fn paint_perf_curve_canvas(
     }
 
     // ---- 横轴 mm:ss 刻度（按实际记录跨度，不拉伸）----
-    let x_ticks: Vec<u32> = if last_sec == 0 {
-        vec![0]
-    } else if last_sec <= 10 {
-        vec![0, last_sec / 2, last_sec]
-    } else {
-        let step = 10.max(((last_sec as f32 / 6.0) / 5.0).ceil() as u32 * 5);
-        let mut t = Vec::new();
-        let mut cur = 0u32;
-        while cur < last_sec {
-            t.push(cur);
-            cur += step;
-        }
-        t.push(last_sec);
-        t
-    };
-    // Endpoints sit inside the plot, unlike centered ticks. Reserve the actual
-    // final label width so narrow views never read as e.g. "0:500:59".
-    let tick = |sec| painter.layout_no_wrap(format_mmss(sec), FontId::proportional(10.0), palette::TEXT_MUTED);
-    let end_tick = tick(last_sec);
-    let end_left = plot.right() - end_tick.size().x;
-    let y = plot.bottom() + 5.;
-    let mut prev_right = f32::NEG_INFINITY;
-    for &sec in &x_ticks {
-        if sec == last_sec { continue }
-        let galley = tick(sec);
-        let left = if sec == 0 { plot.left() } else { x_of(sec) - galley.size().x * 0.5 };
-        let right = left + galley.size().x;
-        if left < prev_right + 8. || right + 8. > end_left { continue }
-        painter.galley(Pos2::new(left,y),galley,palette::TEXT_MUTED);
-        prev_right = right;
+    let tick_step=if axis_time<=10. {2.}else{((axis_time/6./5.).ceil()*5.).max(10.)};
+    let end_caption=if (axis_time-axis_time.round()).abs()<0.00001 {format_mmss(axis_time.round() as u32)}
+        else {format!("{}:{:05.2}",(axis_time/60.).floor() as u32,axis_time%60.)};
+    let tick = |label:String| painter.layout_no_wrap(label, FontId::proportional(10.0), palette::TEXT_MUTED);
+    let end_tick=tick(end_caption);let end_left=plot.right()-end_tick.size().x;
+    let y=plot.bottom()+5.;let mut t=0.;let mut prev_right=f32::NEG_INFINITY;
+    while t<axis_time {
+        let galley=tick(format_mmss(t as u32));
+        let left=if t==0. {plot.left()}else{x_time(t)-galley.size().x*0.5};
+        let right=left+galley.size().x;
+        if left>=prev_right+8. && right+8.<=end_left {painter.galley(Pos2::new(left,y),galley,palette::TEXT_MUTED);prev_right=right;}
+        t+=tick_step;
     }
-    let left = if last_sec == 0 { plot.center().x - end_tick.size().x * 0.5 } else { end_left };
-    painter.galley(Pos2::new(left.max(plot.left()),y),end_tick,palette::TEXT_MUTED);
+    painter.galley(Pos2::new(end_left.max(plot.left()),y),end_tick,palette::TEXT_MUTED);
     painter.line_segment(
         [
             Pos2::new(plot.left(), plot.bottom()),
@@ -1434,7 +1434,7 @@ fn paint_perf_curve_canvas(
     if ui_state.show_best {
         if let Some(hl) = active_hl {
             let bx1 = x_of(hl.start_sec as u32);
-            let bx2 = x_of((hl.end_sec as u32).min(last_sec)).max(bx1 + 4.0);
+            let bx2 = boundary(hl.end_sec).max(bx1 + 4.0).min(plot.right());
             let band = Rect::from_min_max(Pos2::new(bx1, plot.top()), Pos2::new(bx2, plot.bottom()));
             painter.rect_filled(band, Rounding::ZERO, palette::tint(gold, 30));
             draw_dashed_line(
@@ -1517,7 +1517,7 @@ fn paint_perf_curve_canvas(
         let painter = painter.with_clip_rect(clip(reveal));
         // Markers use the whole canvas so partial reveal never cuts a timestamp in half.
         let mut record_painter = ui.painter_at(rect);
-        record_painter.multiply_opacity(record_alpha);
+        record_painter.multiply_opacity(record_alpha * metric_plot::opacity(metric_plot::Metric::Score,emphasis));
         if let Some((band, h)) = band.zip(record).filter(|_| record_alpha > 0. && reveal >= 1.) {
             band.markers(&record_painter, plot, h, rect.top() + 5.);
         }
@@ -1525,7 +1525,6 @@ fn paint_perf_curve_canvas(
         let top_fill = palette::tint(accent, (56. * (1. - mix)) as u8);
         let bot_fill = palette::tint(accent, (3. * (1. - mix)) as u8);
         let mut seg: Vec<(Pos2, Color32)> = Vec::new();
-        let mut last_active: Option<(u32, Pos2)> = None;
 
         let flush_score_seg = |p: &egui::Painter, pts: &mut Vec<(Pos2, Color32)>| {
             if pts.len() >= 2 {
@@ -1566,27 +1565,15 @@ fn paint_perf_curve_canvas(
             pts.clear();
         };
 
-        for pt in series {
-            if !pt.active {
-                flush_score_seg(&painter, &mut seg);
-                continue;
-            }
-            let pos = Pos2::new(x_of(pt.bucket.sec), y_score(pt.cum_score));
-            if let Some((prev_sec, prev_pos)) = last_active {
-                if prev_sec.saturating_add(1) != pt.bucket.sec {
-                    flush_score_seg(&painter, &mut seg);
-                    draw_dashed_line(
-                        &painter,
-                        prev_pos,
-                        pos,
-                        Stroke::new(1.2, palette::tint(palette::TEXT_MUTED, 96)),
-                        2.5,
-                        3.0,
-                    );
-                }
-            }
-            seg.push((pos, color_for(pt.bucket.sec as usize)));
-            last_active = Some((pt.bucket.sec, pos));
+        let coords:Vec<_>=m.score.iter().filter_map(|p| {
+            let sec=(p.t.ceil().max(1.) as usize).saturating_sub(1);
+            Some((sec,p.t,spm::equivalent_score(p.actual,axis_time)? as f32,p.join))
+        }).collect();
+        let mut painter=painter;
+        painter.multiply_opacity(metric_plot::opacity(metric_plot::Metric::Score,emphasis));
+        for &(sec,t,score,join) in &coords {
+            if !join {flush_score_seg(&painter,&mut seg);}
+            seg.push((Pos2::new(x_time(t),y_score(score)),color_for(sec)));
         }
         flush_score_seg(&painter, &mut seg);
 
@@ -1608,14 +1595,9 @@ fn paint_perf_curve_canvas(
             let mut prev: Option<(u32, Pos2)> = None;
             let mut fill = Mesh::default();
             let mut stroke = Vec::new();
-            for pt in series {
-                if !pt.active {
-                    prev = None;
-                    continue;
-                }
-                let sec = pt.bucket.sec;
-                let pos = Pos2::new(x_of(sec), y_score(pt.cum_score));
-                if let Some((_, a)) = prev.filter(|(s, _)| s.saturating_add(1) == sec) {
+            for &(sec,t,score,join) in &coords {
+                let sec=sec as u32;let pos=Pos2::new(x_time(t),y_score(score));
+                if let Some((_, a)) = prev.filter(|_|join) {
                     let base = fill.vertices.len() as u32;
                     for vertex in [
                         a,
@@ -1656,15 +1638,25 @@ fn paint_perf_curve_canvas(
     }
 
     // Overlay accuracy last: the score gradient must not wash out the dashed series.
-    accuracy_overlay::paint(&painter, series, ui_state, plot, last_sec);
+    metric_plot::paint(&painter,plot,axis_time,m,refs,ui_state,emphasis);
+    if ui_state.show_cumulative_acc {
+        metric_plot::paint_cumulative(&painter,plot,axis_time,&m.cumulative,emphasis);
+    }
+    let extra=ui_state.extra;
+    let aux_enabled=extra.view_speed||extra.spm||extra.fire_rate||extra.prior_accuracy;
 
+    if !aux_enabled && !ui_state.show_score && !accuracy_enabled {
+        painter.text(plot.center(),Align2::CENTER_CENTER,tr(lang,"未选择曲线，点击上方图例开启","No curves selected. Choose a legend above."),FontId::proportional(11.5),palette::TEXT_MUTED);
+        return;
+    }
     // 空状态诚实提示
-    if accuracy_overlay::any_enabled(ui_state) && !(ui_state.show_score && has_score_series)
-        && !series.iter().any(|p| accuracy_overlay::has_value(ui_state, p)) {
+    if !aux_enabled && accuracy_enabled && !(ui_state.show_score && has_score_series)
+        && !(ui_state.show_acc&&m.counts.iter().any(|p|p.accuracy.is_some()))
+        && !(ui_state.show_cumulative_acc&&m.cumulative.iter().any(|p|p.1.is_some())) {
         painter.text(
             plot.center(),
             Align2::CENTER_CENTER,
-            if series.iter().any(|p| p.bucket.shots_fired > 0 || p.sample != SampleKind::Second) {
+            if m.counts.is_empty() || m.counts.iter().any(|p|p.quality!=counts::CountQuality::NoFire) {
                 tr(lang, "没有可核验的命中率窗口", "No verified accuracy windows")
             } else {
                 tr(lang, "本局每秒均无开火记录，无命中率可绘制", "No shots were fired in any second — nothing to plot")
@@ -1674,14 +1666,14 @@ fn paint_perf_curve_canvas(
         );
         return;
     }
-    if !accuracy_overlay::any_enabled(ui_state) && ui_state.show_score && !has_score_series {
+    if !aux_enabled && !accuracy_enabled && ui_state.show_score && !has_score_series {
         painter.text(
             plot.center(),
             Align2::CENTER_CENTER,
             tr(
                 lang,
-                "本局 .perf 未包含逐秒得分增量",
-                "This .perf carries no per-second score deltas",
+                "本局没有可核实的等效得分曲线",
+                "No verified equivalent-score curve for this run",
             ),
             FontId::proportional(11.5),
             palette::TEXT_MUTED,
@@ -1690,11 +1682,10 @@ fn paint_perf_curve_canvas(
     }
 
     // ---- 悬停联动（画布鼠标悬停 或 下方秒数 chip 悬停）----
-    let canvas_hover_sec = resp.hover_pos().filter(|p| plot.contains(*p)).map(|hover| {
-        let ratio = ((hover.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0);
-        (ratio * last_sec as f32).round() as u32
-    });
-    let target = canvas_hover_sec.or(ui_state.chip_hover_sec);
+    let cursor_time=resp.hover_pos().filter(|p|plot.contains(*p)).map(|hover|
+        f64::from(((hover.x-plot.left())/plot.width().max(1.)).clamp(0.,1.))*axis_time
+    ).or_else(||ui_state.chip_hover_sec.map(|sec|f64::from(sec)+0.5));
+    let target=cursor_time.map(|t|(t.floor() as u32).min(last_sec));
     let alpha = motion::ease_out_cubic(motion::animate_bool(
         ui.ctx(),
         resp.id.with(("hud", run_id)),
@@ -1704,16 +1695,10 @@ fn paint_perf_curve_canvas(
     let Some(target_sec) = target else {
         return;
     };
-    let Some(pt) = point_at_second(series, target_sec) else {
-        return;
-    };
-
-    let cx = x_of(pt.bucket.sec);
-    let in_best = ui_state.show_best
-        && active_hl.is_some_and(|hl| {
-            let s = pt.bucket.sec as usize;
-            s >= hl.start_sec && s < hl.end_sec
-        });
+    let cursor_t=cursor_time.unwrap_or(f64::from(target_sec));
+    let cx = x_time(cursor_t);
+    let in_best = ui_state.show_best && active_hl.is_some_and(|hl|
+        (hl.start_sec..hl.end_sec).contains(&(target_sec as usize)));
     draw_dashed_line(
         &painter,
         Pos2::new(cx, plot.top()),
@@ -1730,26 +1715,8 @@ fn paint_perf_curve_canvas(
         3.0,
     );
 
-    if ui_state.show_score && has_score_series && pt.active {
-        let cy = y_score(pt.cum_score);
-        let mut color = color_for(pt.bucket.sec as usize);
-        if let Some(band) = band.filter(|b| (b.x0..=b.x1).contains(&cx)) {
-            color = lerp_color(color, band.color(cx), record_alpha);
-        }
-        painter.circle_filled(Pos2::new(cx, cy), 4.0, color);
-    }
-    accuracy_overlay::hover(ui_state, pt, &painter, cx, y_acc);
-
-    let mut header = format_mmss(pt.bucket.sec);
-    if in_best {
-        if let Some(hl) = active_hl {
-            header.push_str(&match lang {
-                UiLang::Zh => format!(" · 最佳 {}s", hl.window_sec),
-                UiLang::En => format!(" · Best {}s", hl.window_sec),
-            });
-        }
-    }
-    let mut lines = hover_lines(pt, header, has_score_series, lang, ui_state);
+    let mut lines=vec![format!("{cursor_t:.2} s")];
+    lines.extend(metric_plot::hover(lang,ui_state,m,refs,cursor_t));
     if has_score_series && ui_state.show_score {
         let sec = target_sec as usize;
         if is_perf {
@@ -1823,59 +1790,6 @@ fn paint_perf_curve_canvas(
     let mut hud = painter.clone();
     hud.set_opacity(alpha);
     paint_hover_card(&hud, cx, &lines, rect, plot, in_best);
-}
-
-fn point_at_second<'a, 'b>(series: &'a [DerivedPerfPoint<'b>], sec: u32) -> Option<&'a DerivedPerfPoint<'b>> {
-    series.binary_search_by_key(&sec, |p| p.bucket.sec).ok().map(|i| &series[i])
-}
-
-fn hover_lines(pt: &DerivedPerfPoint<'_>, header: String, has_score_series: bool, lang: UiLang, state: &PerfCurveUiState) -> Vec<String> {
-    if pt.sample == SampleKind::Missing {
-        return vec![header, tr(lang, "本秒没有独立采样", "No separate sample for this second").into()];
-    }
-    if !pt.active && pt.sample == SampleKind::Second {
-        vec![
-            header,
-            tr(
-                lang,
-                "本秒无开火记录（已跳过）",
-                "No shots fired (skipped)",
-            )
-            .to_string(),
-        ]
-    } else {
-        let acc_txt = pt
-            .bucket
-            .accuracy_pct
-            .map(|a| format!("{a:.0}%"))
-            .unwrap_or_else(|| "—".to_string());
-        let label = if pt.sample == SampleKind::AfterGap {
-            tr(lang, "采样合计", "Sample total")
-        } else {
-            tr(lang, "本秒", "This sec")
-        };
-        let line1 = if has_score_series {
-            format!("{} {:.1} · {label} {acc_txt}", tr(lang, "得分", "Score"), pt.cum_score)
-        } else {
-            format!("{label} {acc_txt}")
-        };
-        let line2 = match lang {
-            UiLang::Zh => format!(
-                "{label}击杀 {} · {}/{}",
-                pt.bucket.kills, pt.bucket.shots_hit, pt.bucket.shots_fired
-            ),
-            UiLang::En => format!(
-                "Kills {} · {}/{}",
-                pt.bucket.kills, pt.bucket.shots_hit, pt.bucket.shots_fired
-            ),
-        };
-        let mut lines = vec![header, line1, line2];
-        lines.extend(accuracy_overlay::hover_values(state, pt, lang));
-        if pt.sample == SampleKind::AfterGap {
-            lines.push(tr(lang, "前一秒未采样，不能拆分为逐秒计数", "Prior sample missing; cannot split counts by second").into());
-        }
-        lines
-    }
 }
 
 /// 在曲线画布内绘制逐秒明细卡，自动左右翻转避免溢出。
@@ -2180,67 +2094,53 @@ mod tests {
     }
 
     #[test]
-    fn hover_reports_raw_and_weighted_accuracy_without_snapping_over_gaps() {
-        let decoded = decoded_with(vec![
-            bucket(0, 2, 2, 0, 3.0), bucket(1, 0, 0, 0, 0.0), bucket(2, 4, 3, 1, 7.5),
-        ], 60., 1.);
-        let (series, has_score, _, _) = build_cumulative_series(&decoded);
-        assert!(point_at_second(&series, 99).is_none());
-        let silent = point_at_second(&series, 1).unwrap();
-        let lines = hover_lines(silent, format_mmss(1), has_score, UiLang::Zh, &PerfCurveUiState::default());
-        assert_eq!(lines[0], "0:01");
-        assert!(lines[1].contains("无开火"));
-        assert!(lines.iter().all(|s| !s.contains('%')));
-        let point = point_at_second(&series, 2).unwrap();
-        let en = hover_lines(point, format_mmss(2), has_score, UiLang::En, &PerfCurveUiState::default());
-        assert!(en.iter().any(|s| s.contains("This sec 75%")));
-        assert!(en.iter().any(|s| s.contains("Recent accuracy (3s) 83.3%")));
+    fn count_hover_keeps_a_silent_bin_and_a_gap_distinct() {
+        let d = decoded_with(vec![bucket(0,2,2,0,3.),bucket(1,0,0,0,0.),bucket(3,4,3,1,7.5)],4.,1.);
+        let row=mk_row(RunId::Official("test".into()),"test",0,10.5,DisplaySourceBadge::OfficialPerf);
+        let model=metric_model::Model::build(&d,&row);
+        let state=PerfCurveUiState{show_score:false,extra:crate::gui::settings::MetricPreferences{fire_rate:true,..Default::default()},..Default::default()};
+        let hover=|t|metric_plot::hover(UiLang::En,&state,&model,References::default(),t).join(" ");
+        assert!(hover(1.5).contains("no fire") && hover(1.5).contains("0.00/s"));
+        assert!(hover(2.5).contains("no reliable sample") && !hover(2.5).contains("0.00/s"));
+        assert_eq!(model.exact_at(2.),Some(3.));
+        assert_eq!(model.at(2.5).map(|p|p.actual),None);
+        assert_eq!(model.exact_at(4.),Some(10.5));
     }
 
     #[test]
-    fn sparse_chart_preserves_raw_counts_without_calling_them_single_second_events() {
-        use crate::collector::perf_watcher::TickCoverage;
-        let mut d = decoded_with(vec![
-            bucket(0, 0, 0, 0, 0.), bucket(1, 4, 2, 1, 6.), bucket(2, 2, 1, 0, 3.),
-            bucket(3, 2, 2, 0, 3.), bucket(4, 1, 1, 0, 3.), bucket(5, 2, 1, 0, 3.),
-            bucket(6, 1, 0, 0, 3.), bucket(7, 0, 0, 0, 0.),
-        ], 8., 1.);
-        // The first actual native sample spans two seconds. Compare only what
-        // can be known at *both* endpoints, even when the whole round reconciles.
-        d.score_coverage = vec![false, true, true, true, true, true, true, true];
-        d.tick_coverage = TickCoverage::Reconciled;
-        let (series, _, _, _) = build_cumulative_series(&d);
-        let text = |sec: usize, lang| hover_lines(&series[sec], String::new(), true, lang, &PerfCurveUiState::default()).join(" ");
-        let missing = text(0, UiLang::Zh);
-        assert!(missing.contains("没有独立采样") && !missing.contains("无开火"));
-        let combined = text(1, UiLang::Zh);
-        assert!(combined.contains("采样合计 50%") && combined.contains("2/4"));
-        assert!(!combined.contains("本秒"));
-        assert!(text(1, UiLang::En).contains("cannot split counts by second"));
-        assert_eq!(series[1].cum_score, 6.0);
-        assert_eq!(series[1].recent_accuracy_pct, Some(50.)); // [0,2), entire merged tick
-        assert_eq!(series[2].recent_accuracy_pct, Some(50.)); // [0,3)
-        assert_eq!(series[3].recent_accuracy_pct, None); // [1,4) cuts through that tick
-        assert_eq!(series[4].recent_accuracy_pct, Some(80.)); // [2,5)
-        assert_eq!(series[5].recent_accuracy_pct, Some(80.));
-        assert_eq!(series[6].recent_accuracy_pct, Some(50.));
-        assert!(text(7, UiLang::Zh).contains("无开火"));    // observed, genuinely quiet
-        assert_eq!(window_score_gain(&d, 0, 3), Some(9.));
-        assert_eq!(window_score_gain(&d, 1, 4), None);
+    fn timer_and_counts_do_not_need_a_score_certificate(){
+        let mut d=decoded_with((0..6).map(|i|bucket(i,4,2,0,1.)).collect(),6.,1.);
+        d.chart_clock.score_clock_ok=false;
+        let r=mk_row(RunId::Official("test".into()),"test",0,6.,DisplaySourceBadge::OfficialPerf);
+        let m=metric_model::Model::build(&d,&r);
+        assert_eq!(m.duration,Some(6.));
+        assert!(m.thirds().unwrap().iter().all(|x|x.2.is_none()));
+        assert!(m.spm.is_empty() && m.score.is_empty() && m.counts.iter().any(|x|x.accuracy==Some(50.)));
+    }
 
-        d.tick_coverage = TickCoverage::Unverified;
-        let (points, _, _, _) = build_cumulative_series(&d);
-        assert_eq!(points[2].recent_accuracy_pct, None); // no independent pair proof
-        assert_eq!(points[4].recent_accuracy_pct, Some(80.)); // all three seconds observed
-        assert_eq!(points[6].recent_accuracy_pct, Some(50.));
-        assert_eq!(window_score_gain(&d, 0, 3), None);
-        assert_eq!(window_score_gain(&d, 2, 5), Some(9.));
-        // Irregular point events aren't native snapshots. Gaps do not imply merged counts.
-        d.tick_coverage = TickCoverage::Independent;
-        let (points, _, _, _) = build_cumulative_series(&d);
-        let raw = hover_lines(&points[1], String::new(), true, UiLang::En, &PerfCurveUiState::default()).join(" ");
-        assert!(raw.contains("This sec 50%") && !raw.contains("Sample total"));
-        assert_eq!(points[3].recent_accuracy_pct, Some(62.5)); // 5 hits / 8 observed shots
+    #[test]
+    fn equal_axis_real_score_is_two_thirds_of_1200_peak_for_800_points(){
+        let d=decoded_with((0..60).map(|i|bucket(i,3,2,0,if i<20 {20.}else{10.})).collect(),60.,1.);
+        let r=mk_row(RunId::Official("test".into()),"test",0,800.,DisplaySourceBadge::OfficialPerf);
+        let m=metric_model::Model::build(&d,&r);
+        let final_score=spm::equivalent_score(m.exact_at(60.).unwrap(),60.).unwrap();
+        let peak=m.spm.iter().filter_map(|(_,v)| v.map(|x| x.value)).fold(f64::NEG_INFINITY,f64::max);
+        assert_eq!(m.bounds.0,0.);
+        assert!((peak-1200.).abs()<1e-6 && m.bounds.1>=1200.);
+        let pixel_delta=|v:f64|267.*v/f64::from(m.bounds.1-m.bounds.0);
+        assert!((pixel_delta(final_score)/pixel_delta(peak)-2./3.).abs()<1e-9);
+    }
+
+    #[test]
+    fn exact_thirds_require_observed_boundaries_and_never_prorate() {
+        for t in [3,4]{
+            let d=decoded_with((0..t).map(|i|bucket(i,1,1,0,1.)).collect(),f64::from(t),1.);
+            let r=mk_row(RunId::Official("test".into()),"test",0,t as f32,DisplaySourceBadge::OfficialPerf);
+            let m=metric_model::Model::build(&d,&r);
+            for (a,b,delta) in m.thirds().unwrap(){assert!((b-a-f64::from(t)/3.).abs()<1e-8);
+                assert_eq!(delta, if t==3 {Some(1.)}else{None});
+            }
+        }
     }
 
     #[test]
@@ -2472,13 +2372,13 @@ mod tests {
         });
         let text_tel = collect_text(&out_tel);
         assert!(!text_tel.contains("得分（左轴）"));
-        assert!(text_tel.contains("实时命中率（近 3 秒）"));
+        assert!(text_tel.contains("局部命中率"));
         assert!(text_tel.contains("个人最佳 3 秒"));
         assert!(text_tel.contains("慢放 0:10–0:13"));
 
         // "No shots" and "no trustworthy trend" are not interchangeable.
         for (shots, expected) in [(0, "无开火记录"), (2, "没有可核验的命中率窗口")] {
-            let disjoint = Ok(decoded_with(vec![bucket(7, shots, u32::from(shots > 0), 0, 0.)], 8., 1.));
+            let disjoint = Ok(decoded_with(if shots==0 {(0..8).map(|s|bucket(s,0,0,0,0.)).collect()}else{vec![bucket(7,shots,1,0,0.)]},8.,1.));
             let mut acc_only = PerfCurveUiState { show_score: false, ..Default::default() };
             let out = ctx.run(raw_input.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -2598,7 +2498,8 @@ mod tests {
         configure_visuals_and_fonts(&ctx);
         motion::sync_context_config(&ctx, false);
         let decoded = decoded_with((0..60).map(|i| bucket(i, 1, 1, 0, 1.)).collect(), 60., 1.);
-        let (series, has, min, max) = build_cumulative_series(&decoded);
+        let row=mk_row(RunId::Official("test".into()),"test",0,60.,DisplaySourceBadge::OfficialPerf);
+        let model=metric_model::Model::build(&decoded,&row);
         let mut review = sample_score_review();
         let h = review.record_stint.as_mut().unwrap();
         h.start = 59;
@@ -2629,17 +2530,14 @@ mod tests {
                         paint_perf_curve_canvas(
                             ui,
                             UiLang::En,
-                            &series,
-                            has,
-                            min,
-                            max,
+                            &model,
                             60,
                             &state,
                             None,
                             Some(review),
                             None,
                             egui::Id::new("test"),
-                            None,
+                            None, References::default(), None,
                         );
                     });
                 },
@@ -2655,7 +2553,7 @@ mod tests {
                         assert!(points
                             .iter()
                             .all(|p| shape.clip_rect.expand(0.01).contains(*p)));
-                        assert!(shape.clip_rect.width() < 3.);
+                        assert!(shape.clip_rect.width() < 6.); // one complete measured second on a 60s axis
                     }
                     egui::Shape::LineSegment { stroke, .. } if stroke.width == 2.2 => {
                         gray |= matches!(stroke.color, egui::epaint::ColorMode::Solid(c) if c == palette::TEXT_MUTED);
@@ -2882,7 +2780,7 @@ mod tests {
                         assert!((28..=31).contains(&overlay), "{overlay}");
                     }
                     if time == 1.5 {
-                        assert_eq!(overlay, 59);
+                        assert_eq!(overlay, 60); // 60 measured bins span 61 cumulative boundary points, including t=0
                         assert_eq!(local_glow, 0);
                     }
                     if !frame.active {
@@ -3077,7 +2975,7 @@ mod tests {
                             let allowed = viewport.intersect(c.clip_rect).expand(2.);
                             assert!(rect.left()>=allowed.left() && rect.right()<=allowed.right(),
                                 "{lang:?} {width}pt: clipped '{label}' ({rect:?}; clip {allowed:?})");
-                            if label.strip_prefix("0:").is_some_and(|s|s.len()==2&&s.bytes().all(|b|b.is_ascii_digit())) {
+                            if label.split_once(':').is_some_and(|(m,s)|m.len()==1 && m.bytes().all(|b|b.is_ascii_digit())&&s.len()==2&&s.bytes().all(|b|b.is_ascii_digit())) {
                                 time_ticks.push((label.clone(),rect));
                             }
                             labels_seen.push_str(&label);
@@ -3086,7 +2984,7 @@ mod tests {
                     }
                     time_ticks.sort_by(|a,b|a.1.left().total_cmp(&b.1.left()));
                     assert_eq!(time_ticks.first().map(|(s,_)|s.as_str()),Some("0:00"));
-                    assert_eq!(time_ticks.last().map(|(s,_)|s.as_str()),Some("0:59"));
+                    assert_eq!(time_ticks.last().map(|(s,_)|s.as_str()),Some("1:00"));
                     assert!(time_ticks.windows(2).all(|v|v[0].1.right()+7.<=v[1].1.left()),
                         "{lang:?} {width}pt: adjacent time labels must read separately: {time_ticks:?}");
                     for label in [

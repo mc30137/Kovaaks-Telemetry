@@ -2352,11 +2352,11 @@ fn test_history_official_run_scrolls_from_upper_half_under_large_font() {
         Some(RunId::Official("pasu_off_perf".into()))
     );
 
-    // 局内双轴曲线高 215 点，排除上方高 176 点的趋势图。
+    // 以生产画布高度识别多指标图，排除上方趋势图。
     let curve_height = |out: &egui::FullOutput| {
         b7_filled_rects(out)
             .find(|(r, color, _)| {
-                *color == palette::BG_CANVAS && (r.height() - 215.0).abs() < 1.0
+                *color == palette::BG_CANVAS && (r.height() - crate::gui::official_detail::CURVE_HEIGHT).abs() < 1.0
             })
             .map_or(0.0, |(r, _, clip)| r.intersect(clip).height().max(0.0))
     };

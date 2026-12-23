@@ -306,6 +306,18 @@ pub enum ScoreCurveMode {
     Record,
     Performance,
 }
+/// New settings are independent of the compatibility flags used by older versions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetricPreferences {
+    pub hide_score: bool,
+    pub spm: bool,
+    pub fire_rate: bool,
+    pub view_speed: bool,
+    pub prior_accuracy: bool,
+    pub full_aux_range: bool,
+}
+
 
 /// 软件全局配置结构
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -434,6 +446,8 @@ pub struct AppSettings {
     /// Independent opt-in; older settings preserve the previous single-curve view.
     #[serde(default)]
     pub score_curve_show_cumulative_acc: bool,
+    #[serde(default)]
+    pub history_metrics: MetricPreferences,
     /// 局内得分与命中率走势图是否隐藏最佳赛段高亮
     #[serde(default)]
     pub score_curve_hide_best: bool,
@@ -486,6 +500,7 @@ impl Default for AppSettings {
             score_curve_hide_score: false,
             score_curve_hide_acc: false,
             score_curve_show_cumulative_acc: false,
+            history_metrics: Default::default(),
             score_curve_hide_best: false,
             sector_best_window_sec: 0,
         }

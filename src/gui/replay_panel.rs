@@ -14,6 +14,7 @@
 
 mod fpv_paint;
 mod helpers;
+mod view_speed_plot;
 mod trace_paint;
 #[allow(unused_imports)]
 use fpv_paint::*;
@@ -736,6 +737,7 @@ impl TelemetryTab for ReplayTab {
             .or(self.window_loop_range);
         self.advance(ui, effective_dur_ms, loop_range);
 
+        view_speed_plot::show(ui, lang, seq, self.playhead_ms);
         let now_secs = ui.input(|i| i.time);
         let panel_top_y = ui.cursor().top();
 

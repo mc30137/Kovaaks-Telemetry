@@ -34,7 +34,7 @@ use crate::collector::sensitivity::{
 use crate::gui::coach_export::{CoachExportPage, CoachPageAction};
 use crate::gui::history_shell::{
     find_latest_complete_run_for_scenario, render_history_right_drawer, render_history_top_controls,
-    render_history_trend_strip, render_in_run_perf_curve, render_official_degradation_card,
+    render_history_trend_strip, render_official_degradation_card,
     render_official_summary_header, render_scenario_popup, render_scenario_trigger,
     should_dock_right_drawer, HistoryShellAction, HistoryShellState,
 };
@@ -2128,9 +2128,12 @@ impl KovaaksCoachApp {
             .as_ref()
             .and_then(|id| self.history_rows.iter().find(|r| &r.id == id))
             .cloned();
+        let weak_official_link = selected_row.as_ref().is_some_and(|r| {
+            r.capabilities.perf_curve == Err(super::official_history::FeatureUnavailableReason::UnverifiedOfficialLink)
+        });
         let score_selection = selected_row
             .as_ref()
-            .filter(|_| !is_agg_mode)
+            .filter(|_| !is_agg_mode && !weak_official_link)
             .and_then(|r| Some((&r.id, self.score_sectors.get(&r.id)?)));
         let review = self.score_review.selected(score_selection);
         let replay_compact_header = self.active_tab == ActiveTabId::Replay
@@ -2162,14 +2165,17 @@ impl KovaaksCoachApp {
             .cloned();
         let merged_telemetry_perf_path = selected_row
             .as_ref()
-            .filter(|r| matches!(r.id, RunId::Telemetry(_)) && r.capabilities.perf_curve.is_ok())
-            .and_then(|r| r.evidence.perf_path.clone());
+            .filter(|r| matches!(r.id, RunId::Telemetry(_)))
+            .and_then(|r| r.chart_perf_path().map(Path::to_path_buf));
         let official_perf_res = selected_official_row
             .as_ref()
             .and_then(|row| row.evidence.perf_path.as_deref())
             .or_else(|| merged_telemetry_perf_path.as_deref().filter(|_| !is_agg_mode))
             .map(|p| self.official_history.load_perf_timeline(p));
 
+        let prior_accuracy=if self.history_shell.perf_curve.extra.prior_accuracy && !is_agg_mode {
+            selected_row.as_ref().and_then(|r|r.chart_perf_path()).and_then(|p|self.official_history.prior_accuracy(p))
+        }else{None};
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -2253,16 +2259,16 @@ impl KovaaksCoachApp {
                                     &mut shell_action,
                                 );
                             } else {
-                                let curve_action = render_in_run_perf_curve(
+                                let curve_action = super::official_detail::render_metrics(
                                     ui,
                                     lang,
                                     off_row,
                                     official_perf_res.as_ref(),
                                     &mut self.history_shell.perf_curve,
                                     None,
-                                    None,
+                                    review.as_deref(),
                                     false,
-                                    true,
+                                    true,None,super::official_detail::References{prior:prior_accuracy.as_deref(),view:None},
                                 );
                                 if curve_action.settings_changed || curve_action.window_changed {
                                     if curve_action.settings_changed {
@@ -2703,7 +2709,7 @@ impl KovaaksCoachApp {
                         if !is_agg_mode && !replay_compact_header {
                             if let Some(perf_row) = selected_row
                                 .as_ref()
-                                .filter(|_| merged_telemetry_perf_path.is_some() || current_run_highlights.as_ref().is_some_and(|h| !h.is_empty()))
+                                .filter(|_| weak_official_link || merged_telemetry_perf_path.is_some() || current_run_highlights.as_ref().is_some_and(|h| !h.is_empty()))
                             {
                                 let can_replay_win = self
                                     .current_replay
@@ -2725,7 +2731,13 @@ impl KovaaksCoachApp {
                                                 .is_some()
                                             })
                                     });
-                                let curve_action = super::official_detail::render_in_run_perf_curve_with_frame(
+                                let view=if self.history_shell.perf_curve.extra.view_speed {
+                                    self.selected_session_path.as_deref().zip(self.current_report.as_ref()).zip(self.current_replay.as_ref()).zip(official_perf_res.as_ref().and_then(|p|p.as_ref().ok())).and_then(|(((path,rep),r),d)| {
+                                        let record=self.official_history.chart_record(perf_row.chart_perf_path()?)?;
+                                        super::official_detail::view_speed::for_score_clock(perf_row,path,rep,r,d,std::slice::from_ref(record))
+                                    })
+                                }else{None};
+                                let curve_action = super::official_detail::render_metrics(
                                     ui,
                                     lang,
                                     perf_row,
@@ -2735,7 +2747,7 @@ impl KovaaksCoachApp {
                                     review.as_deref(),
                                     can_replay_win,
                                     false,
-                                    celebration.as_ref(),
+                                    celebration.as_ref(),super::official_detail::References{prior:prior_accuracy.as_deref(),view},
                                 );
                                 if let Some(win) = curve_action.replay_window {
                                     self.pending_replay_window = Some(win);

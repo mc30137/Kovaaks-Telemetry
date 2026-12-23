@@ -63,6 +63,8 @@
 <details>
 <summary>历史记录：查看单局详情，对照同项目的近期趋势</summary>
 
+[多指标曲线使用说明：等效分数、局部 SPM、命中率、射速、视角速度及历史参考](docs/multi-metric-curves.md)
+
 ![v1.4.7 历史记录：同项目近期趋势、所选对局的指标与右侧对局列表](docs/screenshots/v1.4.7-history.png)
 
 </details>
