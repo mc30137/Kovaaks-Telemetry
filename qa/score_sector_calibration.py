@@ -8,10 +8,12 @@ import argparse
 import math
 import random
 import statistics
+import sys
 
 
 def greater(a, b):
-    return a - b > (16*math.ulp(1.0))*max(1.,abs(a),abs(b))
+    # 使用 sys.float_info.epsilon 兼容 Python 3.8（math.ulp 为 3.9+）
+    return a - b > (16 * sys.float_info.epsilon) * max(1., abs(a), abs(b))
 
 
 def draw(rng, kind, d):

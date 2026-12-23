@@ -604,6 +604,22 @@ fn generate_f1_visual_verification() {
     let s2_pts: f64 = timeline[20..40].iter().map(|b| f64::from(b.score_delta)).sum();
     let s3_pts: f64 = timeline[40..60].iter().map(|b| f64::from(b.score_delta)).sum();
 
+    let chart_bins: std::sync::Arc<[crate::collector::perf_watcher::PerfChartBin]> = timeline
+        .iter()
+        .map(|b| crate::collector::perf_watcher::PerfChartBin {
+            start_s: f64::from(b.sec),
+            end_s: f64::from(b.sec + 1),
+            fired: b.shots_fired,
+            hits: b.shots_hit,
+            score_delta: f64::from(b.score_delta),
+            needs_verified_end: false,
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let mut chart_clock = crate::collector::perf_watcher::chart_clock::PerfChartEvidence::default();
+    chart_clock.bins = chart_bins;
+    chart_clock.verified_end_s = Some(60.0);
+    chart_clock.score_clock_ok = true;
     let perf = Ok(PerfDecodedRun {
         timeline,
         has_timed_events: true,
@@ -613,9 +629,11 @@ fn generate_f1_visual_verification() {
         complete_score_ticks: true,
         recorded_score: true,
         score_coverage: vec![true; 60],
+        chart_clock,
         summary: crate::types::OfficialPerfSummary {
             official_score: total_score as f32,
             duration_sec: 60.0,
+            perf_file_matched: true,
             ..Default::default()
         },
         ..Default::default()
@@ -925,6 +943,22 @@ fn generate_dual_mode_verification() {
     let s2_pts: f64 = timeline[20..40].iter().map(|b| f64::from(b.score_delta)).sum();
     let s3_pts: f64 = timeline[40..60].iter().map(|b| f64::from(b.score_delta)).sum();
 
+    let chart_bins: std::sync::Arc<[crate::collector::perf_watcher::PerfChartBin]> = timeline
+        .iter()
+        .map(|b| crate::collector::perf_watcher::PerfChartBin {
+            start_s: f64::from(b.sec),
+            end_s: f64::from(b.sec + 1),
+            fired: b.shots_fired,
+            hits: b.shots_hit,
+            score_delta: f64::from(b.score_delta),
+            needs_verified_end: false,
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let mut chart_clock = crate::collector::perf_watcher::chart_clock::PerfChartEvidence::default();
+    chart_clock.bins = chart_bins;
+    chart_clock.verified_end_s = Some(60.0);
+    chart_clock.score_clock_ok = true;
     let perf = Ok(PerfDecodedRun {
         timeline,
         has_timed_events: true,
@@ -934,9 +968,11 @@ fn generate_dual_mode_verification() {
         complete_score_ticks: true,
         recorded_score: true,
         score_coverage: vec![true; 60],
+        chart_clock,
         summary: crate::types::OfficialPerfSummary {
             official_score: total_score as f32,
             duration_sec: 60.0,
+            perf_file_matched: true,
             ..Default::default()
         },
         ..Default::default()

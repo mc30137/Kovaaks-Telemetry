@@ -158,7 +158,7 @@ fn signed_and_gap_aware_aligned_records_match_brute_force_in_800_random_games() 
             })
             .collect();
         let masks: Vec<Vec<_>> = (0..=n)
-            .map(|_| (0..d).map(|_| next(&mut rng) % 7 != 0).collect())
+            .map(|_| (0..d).map(|_| !next(&mut rng).is_multiple_of(7)).collect())
             .collect();
         let tr: Vec<_> = rows
             .iter()
