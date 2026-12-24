@@ -2912,7 +2912,8 @@ mod tests {
                         }
                     }
                     if time >= 1.5 {
-                        assert!(labels.contains("ALL PURPLE"));
+                        assert!(labels.contains(tr(lang, "分段纪录", "Sector PB")));
+                    assert!(labels.contains("ALL PURPLE"));
                         assert!(labels.contains(tr(lang, "制胜赛段", "Winning sector")));
                         assert!(labels.contains("66.7%"));
                     }

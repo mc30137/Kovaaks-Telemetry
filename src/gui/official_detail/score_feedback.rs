@@ -469,34 +469,24 @@ pub(super) fn dock(
         let f1_stage = f1_reveal
             .filter(|f| !f.finished)
             .map(|f| f.sectors[i].stage);
-        let (status, color) = match f1_stage {
-            Some(F1SectorStage::Unstarted) => {
-                (tr(lang, "未揭晓", "Pending"), palette::TEXT_MUTED)
+        let settled = || {
+            if !s.observed {
+                (tr(lang, "缺测", "Missing"), palette::TEXT_MUTED)
+            } else if s.is_pb {
+                (tr(lang, "分段纪录", "Sector PB"), palette::RECORD_PURPLE)
+            } else {
+                s.pace.map(|v| pace_label(lang, v))
+                    .unwrap_or((tr(lang, "待比较", "Not rated"), palette::TEXT_SECONDARY))
             }
+        };
+        let (status, color) = match f1_stage {
+            Some(F1SectorStage::Unstarted) => (tr(lang, "未揭晓", "Pending"), palette::TEXT_MUTED),
             Some(F1SectorStage::Rolling { .. }) => (tr(lang, "结算中", "Rolling"), F1_WHITE),
             Some(F1SectorStage::Settled { snap }) => {
-                let (st, final_c) = if !s.observed {
-                    (tr(lang, "缺测", "Missing"), palette::TEXT_MUTED)
-                } else if s.is_pb {
-                    (tr(lang, "段纪录", "Sector PB"), palette::RECORD_PURPLE)
-                } else {
-                    s.pace
-                        .map(|v| pace_label(lang, v))
-                        .unwrap_or((tr(lang, "待比较", "Not rated"), palette::TEXT_SECONDARY))
-                };
-                (st, mix_color(F1_WHITE, final_c, snap))
+                let (text, color) = settled();
+                (text, mix_color(F1_WHITE, color, snap))
             }
-            None => {
-                if !s.observed {
-                    (tr(lang, "缺测", "Missing"), palette::TEXT_MUTED)
-                } else if s.is_pb {
-                    (tr(lang, "段纪录", "Sector PB"), palette::RECORD_PURPLE)
-                } else {
-                    s.pace
-                        .map(|v| pace_label(lang, v))
-                        .unwrap_or((tr(lang, "待比较", "Not rated"), palette::TEXT_SECONDARY))
-                }
-            }
+            None => settled(),
         };
         let bg = lerp_color(palette::BG_DOCK, palette::BG_RAISED, hover * 0.6);
         p.rect_filled(rect, 0., lerp_color(bg, color, glow * 0.10));

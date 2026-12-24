@@ -1584,6 +1584,7 @@ impl KovaaksCoachApp {
                 &[]
             };
         self.history_rows = merge_history_rows(&self.sessions, official);
+        self.history_shell.f1_reveal.invalidate_rank();
         self.score_review = Default::default();
         (self.sector_bests, self.score_sectors) =
             super::sector_best::for_history(&self.history_rows, &self.sessions, official);
@@ -2232,10 +2233,6 @@ impl KovaaksCoachApp {
                     Some(r.overall_pb.is_some() || r.all_purple)
                 } else if self.history_shell.perf_curve.score_review_pending {
                     None
-                } else if let Some(row) = selected_row.as_ref() {
-                    let hit = dual_pb.all_history_pb.as_ref().is_some_and(|p| p.run_id == row.id)
-                        || dual_pb.complete_pb.as_ref().is_some_and(|p| p.run_id == row.id);
-                    Some(hit)
                 } else {
                     Some(false)
                 };
@@ -2264,30 +2261,11 @@ impl KovaaksCoachApp {
                         .and_then(|r| super::data::measured_score(&r.session_meta.integrity_check))
                         .map(f64::from)
                 };
-                let (f1_rank, f1_rank_total): (Option<usize>, Option<usize>) = selected_row
-                    .as_ref()
-                    .and_then(|row| {
-                        if row.is_empty_run || row.is_synthetic || !row.score.is_finite() {
-                            return None;
-                        }
-                        let target_score = f1_final_score.unwrap_or_else(|| f64::from(row.score));
-                        let mut total = 0usize;
-                        let mut higher = 0usize;
-                        for other in &self.history_rows {
-                            if other.scenario_key == row.scenario_key
-                                && !other.is_empty_run
-                                && !other.is_synthetic
-                                && other.score.is_finite()
-                            {
-                                total += 1;
-                                if f64::from(other.score) > target_score + 1e-4 {
-                                    higher += 1;
-                                }
-                            }
-                        }
-                        (total > 0).then_some((Some(higher + 1), Some(total)))
-                    })
-                    .unwrap_or((None, None));
+                let (f1_rank, f1_rank_total) = selected_row.as_ref()
+                    .filter(|_| f1_active)
+                    .and_then(|row| self.history_shell.f1_reveal.scenario_rank(
+                        row, f1_final_score?, &self.history_rows))
+                    .unzip();
                 // The all-history podium can include this run or a later one.
                 // Only the verified comparison cohort can establish the pre-run PB.
                 let f1_pb_score = review.and_then(|r| r.prior_pb_splits[2]);

@@ -281,7 +281,6 @@ pub(crate) struct F1RevealFrame {
     pub elapsed: f32,
     pub total_done: f32,
     pub t: f64,
-    pub t_frac: f32,
     pub current_score: Option<f64>,
     pub current_delta: Option<f64>,
     pub score_color: Color32,
@@ -561,12 +560,6 @@ impl F1RevealClock {
         });
 
         let finished = self.settled || phase == F1RevealPhase::Finished;
-        let t_frac = if finished {
-            1.0
-        } else {
-            (t / d).clamp(0.0, 1.0) as f32
-        };
-
         F1RevealFrame {
             phase,
             finished,
@@ -574,7 +567,6 @@ impl F1RevealClock {
             elapsed: e,
             total_done: tl.total_done,
             t,
-            t_frac,
             current_score: score,
             current_delta: delta,
             score_color,
@@ -628,10 +620,43 @@ pub(crate) struct F1RevealController {
     active_run: Option<RunId>,
     revealed_runs: HashSet<RunId>,
     pending_pb_check: Option<RunId>,
+    rank_cache: Option<(RunId, u64, (usize, usize))>,
     manual_replay: bool,
 }
 
 impl F1RevealController {
+    pub(crate) fn invalidate_rank(&mut self) {
+        self.rank_cache = None;
+    }
+
+    /// The numeric rank is an all-date, same-scenario display (not a prior PB).
+    /// Re-scan only for a new selection, changed score, or rebuilt history.
+    pub(crate) fn scenario_rank(
+        &mut self,
+        row: &crate::gui::official_history::HistoryRunRow,
+        score: f64,
+        rows: &[crate::gui::official_history::HistoryRunRow],
+    ) -> Option<(usize, usize)> {
+        if row.is_empty_run || row.is_synthetic || !score.is_finite() || !row.score.is_finite() {
+            return None;
+        }
+        if let Some((id, key, rank)) = &self.rank_cache {
+            if id == &row.id && *key == score.to_bits() { return Some(*rank); }
+        }
+        let mut total = 0;
+        let mut higher = 0;
+        for other in rows.iter().filter(|r| r.scenario_key == row.scenario_key
+            && !r.is_empty_run && !r.is_synthetic && r.score.is_finite())
+        {
+            total += 1;
+            higher += usize::from(f64::from(other.score) > score + 1e-4);
+        }
+        if total == 0 { return None; }
+        let rank = (higher + 1, total);
+        self.rank_cache = Some((row.id.clone(), score.to_bits(), rank));
+        Some(rank)
+    }
+
     pub(crate) fn snap_finished(&mut self) {
         self.manual_replay = false;
         self.pending_pb_check = None;
@@ -1251,6 +1276,22 @@ mod tests {
             fix_hold.sectors[0].expand_factor > 0.9,
             "FixedEqual should crossfade S1 <-> SECTOR 1 in place"
         );
+    }
+
+    #[test]
+    fn scenario_rank_keeps_ties_and_invalidates_on_rescan() {
+        use crate::gui::{history_shell::tests::mk_row, official_history::DisplaySourceBadge};
+        let row = |name: &str, scenario: &str, pts: f32|
+            mk_row(RunId::Official(name.into()), scenario, 1, pts, DisplaySourceBadge::OfficialCsv);
+        let selected = row("me", "click", 50.);
+        let mut rows = vec![selected.clone(), row("tie", "click", 50.),
+            row("fast", "click", 60.), row("other", "track", 200.)];
+        let mut ctrl = F1RevealController::default();
+        assert_eq!(ctrl.scenario_rank(&selected, 50., &rows), Some((2, 3)));
+        rows.push(row("new", "click", 80.));
+        ctrl.invalidate_rank();
+        assert_eq!(ctrl.scenario_rank(&selected, 50., &rows), Some((3, 4)));
+        assert_eq!(ctrl.scenario_rank(&selected, f64::NAN, &rows), None);
     }
 
     #[test]
