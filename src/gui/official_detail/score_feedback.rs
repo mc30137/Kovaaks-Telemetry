@@ -667,7 +667,7 @@ pub(super) fn dock(
                 c,
             );
         }
-        let best = if s.observed || s.prior_n > 0 {
+        let best = if show_delta && (s.observed || s.prior_n > 0) {
             format!("{:.2}", s.best)
         } else {
             "—".into()

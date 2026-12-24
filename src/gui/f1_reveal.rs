@@ -238,20 +238,20 @@ impl F1Timeline {
 pub(crate) struct F1RevealInputs {
     pub duration_sec: f64,
     pub sector_ends_sec: [f64; 3],
-    pub sector_cum_scores: [f64; 3],
-    pub pb_score: Option<f64>,
+    pub sector_cum_scores: [Option<f64>; 3],
+    pub pb_cum_scores: [Option<f64>; 3],
     pub verdicts: [F1Verdict; 3],
 }
 
 impl F1RevealInputs {
     pub(crate) fn fallback(final_score: Option<f64>, duration_sec: Option<f64>, pb_score: Option<f64>, verdicts: [F1Verdict; 3]) -> Self {
         let d = duration_sec.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(60.0);
-        let score = final_score.filter(|v| v.is_finite()).unwrap_or(0.0);
+        let score = final_score.filter(|v| v.is_finite());
         Self {
             duration_sec: d,
             sector_ends_sec: [d / 3.0, d * 2.0 / 3.0, d],
-            sector_cum_scores: [score / 3.0, score * 2.0 / 3.0, score],
-            pb_score: pb_score.filter(|v| v.is_finite() && *v > 0.0),
+            sector_cum_scores: [None, None, score],
+            pb_cum_scores: [None, None, pb_score.filter(|v| v.is_finite())],
             verdicts,
         }
     }
@@ -282,7 +282,7 @@ pub(crate) struct F1RevealFrame {
     pub total_done: f32,
     pub t: f64,
     pub t_frac: f32,
-    pub current_score: f64,
+    pub current_score: Option<f64>,
     pub current_delta: Option<f64>,
     pub score_color: Color32,
     pub delta_color: Color32,
@@ -357,9 +357,11 @@ impl F1RevealClock {
         };
         let s_ends = inputs.sector_ends_sec;
         let s_scores = inputs.sector_cum_scores;
-        let pb_splits = inputs
-            .pb_score
-            .map(|pb| [pb * (s_ends[0] / d), pb * (s_ends[1] / d), pb]);
+        // Both endpoints must be observed. Never distribute a settlement total over time.
+        let deltas: [Option<f64>; 3] = std::array::from_fn(|i|
+            s_scores[i].zip(inputs.pb_cum_scores[i]).map(|(s, pb)| s - pb));
+        let roll = |a: Option<f64>, b: Option<f64>, p: f32|
+            a.zip(b).map(|(x, y)| lerp_f64(x, y, f64::from(p)));
         let verdicts = inputs.verdicts;
 
         let hold_starts = [tl.s1_hold_start, tl.s2_hold_start, tl.s3_hold_start];
@@ -388,10 +390,8 @@ impl F1RevealClock {
                 let p = clamp01(e / tl.safe_roll);
                 let eased = roll_ease(p);
                 let cur_t = lerp_f64(0.0, s_ends[0], eased as f64);
-                let cur_s = lerp_f64(0.0, s_scores[0], eased as f64);
-                let cur_d = pb_splits
-                    .filter(|_| p > 0.08)
-                    .map(|pb| lerp_f64(0.0, s_scores[0] - pb[0], eased as f64));
+                let cur_s = roll(Some(0.0), s_scores[0], eased);
+                let cur_d = roll(Some(0.0), deltas[0], eased).filter(|_| p > 0.08);
                 (
                     F1RevealPhase::RollS1,
                     cur_t,
@@ -413,7 +413,7 @@ impl F1RevealClock {
                     F1RevealPhase::HoldS1,
                     s_ends[0],
                     s_scores[0],
-                    pb_splits.map(|pb| s_scores[0] - pb[0]),
+                    deltas[0],
                     sc,
                     dc,
                     sc,
@@ -426,9 +426,8 @@ impl F1RevealClock {
                 let prev_c = verdicts[0].color();
                 let fb = clamp01(lt / tl.fade_back);
                 let cur_t = lerp_f64(s_ends[0], s_ends[1], eased as f64);
-                let cur_s = lerp_f64(s_scores[0], s_scores[1], eased as f64);
-                let cur_d = pb_splits
-                    .map(|pb| lerp_f64(s_scores[0] - pb[0], s_scores[1] - pb[1], eased as f64));
+                let cur_s = roll(s_scores[0], s_scores[1], eased);
+                let cur_d = roll(deltas[0], deltas[1], eased);
                 (
                     F1RevealPhase::RollS2,
                     cur_t,
@@ -450,7 +449,7 @@ impl F1RevealClock {
                     F1RevealPhase::HoldS2,
                     s_ends[1],
                     s_scores[1],
-                    pb_splits.map(|pb| s_scores[1] - pb[1]),
+                    deltas[1],
                     sc,
                     dc,
                     sc,
@@ -463,9 +462,8 @@ impl F1RevealClock {
                 let prev_c = verdicts[1].color();
                 let fb = clamp01(lt / tl.fade_back);
                 let cur_t = lerp_f64(s_ends[1], s_ends[2], eased as f64);
-                let cur_s = lerp_f64(s_scores[1], s_scores[2], eased as f64);
-                let cur_d = pb_splits
-                    .map(|pb| lerp_f64(s_scores[1] - pb[1], s_scores[2] - pb[2], eased as f64));
+                let cur_s = roll(s_scores[1], s_scores[2], eased);
+                let cur_d = roll(deltas[1], deltas[2], eased);
                 (
                     F1RevealPhase::RollS3,
                     cur_t,
@@ -487,7 +485,7 @@ impl F1RevealClock {
                     F1RevealPhase::HoldS3,
                     d,
                     s_scores[2],
-                    pb_splits.map(|pb| s_scores[2] - pb[2]),
+                    deltas[2],
                     sc,
                     dc,
                     sc,
@@ -504,7 +502,7 @@ impl F1RevealClock {
                     ph,
                     d,
                     s_scores[2],
-                    pb_splits.map(|pb| s_scores[2] - pb[2]),
+                    deltas[2],
                     if verdicts[2] == F1Verdict::Muted {
                         F1_WHITE
                     } else {
@@ -978,11 +976,8 @@ pub(crate) fn paint_f1_broadcast_card(
         p.add(egui::Shape::mesh(mesh));
     }
 
-    let score_str = if meta.score_known {
-        format!("{:.1}", frame.current_score)
-    } else {
-        "—".to_string()
-    };
+    let score_str = frame.current_score.filter(|_| meta.score_known)
+        .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"));
     let right_reserve = if compact { 88.0 } else { 108.0 };
     let score_max_w = (score_rect.width() - right_reserve - 28.0).max(80.0);
     let base_score_sz = if compact { 24.0 } else { 40.0 };
@@ -1005,7 +1000,7 @@ pub(crate) fn paint_f1_broadcast_card(
 
     let pb_txt = meta
         .pb_score
-        .filter(|v| v.is_finite() && *v > 0.0)
+        .filter(|v| v.is_finite())
         .map_or_else(|| "—".to_string(), |v| format!("{v:.1}"));
     let right_x = score_rect.right() - 14.0;
     let pb_y = score_rect.center().y - if compact { 7.0 } else { 11.0 };
@@ -1134,10 +1129,26 @@ mod tests {
         F1RevealInputs {
             duration_sec: 60.0,
             sector_ends_sec: [20.0, 40.0, 60.0],
-            sector_cum_scores: [220.91, 494.71, 747.26],
-            pb_score: Some(955.80),
+            sector_cum_scores: [Some(220.91), Some(494.71), Some(747.26)],
+            pb_cum_scores: [Some(400.0), Some(810.0), Some(955.80)],
             verdicts: [F1Verdict::Yellow, F1Verdict::Green, F1Verdict::Purple],
         }
+    }
+
+    #[test]
+    fn summary_only_never_invents_intermediate_scores_or_pb_splits() {
+        let inputs = F1RevealInputs::fallback(Some(90.0), Some(60.0), Some(0.0), [F1Verdict::Muted; 3]);
+        let mode = F1SectorBarMode::Expand;
+        let tl = F1Timeline::new(0.2, 0.5, mode);
+        for elapsed in [0.1, tl.s1_hold_start, tl.s2_hold_start, tl.s3_roll_start + 0.1] {
+            let f = F1RevealClock { elapsed, settled: false }.sample(&inputs, &tl, mode);
+            assert_eq!((f.current_score, f.current_delta), (None, None));
+        }
+        let f = F1RevealClock::default().sample(&inputs, &tl, mode);
+        assert_eq!((f.current_score, f.current_delta), (Some(90.0), Some(90.0)));
+        let measured = F1RevealClock { elapsed: tl.s1_hold_start, settled: false }
+            .sample(&sample_inputs(), &tl, mode);
+        assert!((measured.current_delta.unwrap() - (220.91 - 400.0)).abs() < 1e-8);
     }
 
     #[test]
@@ -1163,7 +1174,7 @@ mod tests {
                 settled: false,
             };
             let f = clock.sample(&inputs, &tl, F1SectorBarMode::Expand);
-            assert!(f.t.is_finite() && f.current_score.is_finite());
+            assert!(f.t.is_finite() && f.current_score.is_some_and(f64::is_finite));
             assert!(f.t >= prev_t - 1e-6, "t must be monotonic: {} < {}", f.t, prev_t);
             prev_t = f.t;
             let sum_w: f32 = f.sectors.iter().map(|s| s.width_frac).sum();

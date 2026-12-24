@@ -2245,7 +2245,7 @@ impl KovaaksCoachApp {
                     super::motion::animations_enabled(ctx),
                     f1_is_pb,
                 );
-                let f1_score_known = selected_official_row.as_ref().map_or_else(
+                let f1_score_known = review.is_some() || selected_official_row.as_ref().map_or_else(
                     || {
                         self.current_report
                             .as_ref()
@@ -2288,16 +2288,9 @@ impl KovaaksCoachApp {
                         (total > 0).then_some((Some(higher + 1), Some(total)))
                     })
                     .unwrap_or((None, None));
-                let f1_pb_score: Option<f64> = review
-                    .and_then(|r| r.overall_pb.map(|pb| pb.previous))
-                    .or_else(|| {
-                        dual_pb
-                            .all_history_pb
-                            .as_ref()
-                            .or(dual_pb.complete_pb.as_ref())
-                            .map(|p| f64::from(p.score))
-                    })
-                    .filter(|v| v.is_finite() && *v > 0.0);
+                // The all-history podium can include this run or a later one.
+                // Only the verified comparison cohort can establish the pre-run PB.
+                let f1_pb_score = review.and_then(|r| r.prior_pb_splits[2]);
                 let f1_duration_sec: Option<f64> = review
                     .map(|r| r.sectors[2].end as f64)
                     .filter(|&d| d > 0.0)
@@ -2316,9 +2309,9 @@ impl KovaaksCoachApp {
                     });
                 let f1_inputs = if let Some(r) = review {
                     let d = (r.sectors[2].end as f64).max(1.0);
-                    let s0 = r.sectors[0].current;
-                    let s1 = s0 + r.sectors[1].current;
-                    let s2 = r.actual;
+                    let s0 = r.sectors[0].observed.then_some(r.sectors[0].current);
+                    let s1 = s0.filter(|_| r.sectors[1].observed).map(|v| v + r.sectors[1].current);
+                    let s2 = Some(r.actual);
                     super::f1_reveal::F1RevealInputs {
                         duration_sec: d,
                         sector_ends_sec: [
@@ -2327,7 +2320,7 @@ impl KovaaksCoachApp {
                             d,
                         ],
                         sector_cum_scores: [s0, s1, s2],
-                        pb_score: f1_pb_score,
+                        pb_cum_scores: r.prior_pb_splits,
                         verdicts: std::array::from_fn(|i| {
                             super::f1_reveal::F1Verdict::from_sector(
                                 r.sectors[i].observed,
@@ -2337,16 +2330,11 @@ impl KovaaksCoachApp {
                         }),
                     }
                 } else {
-                    let v = if f1_is_pb == Some(true) {
-                        super::f1_reveal::F1Verdict::Purple
-                    } else {
-                        super::f1_reveal::F1Verdict::Muted
-                    };
                     super::f1_reveal::F1RevealInputs::fallback(
                         f1_final_score,
                         f1_duration_sec,
                         f1_pb_score,
-                        [v, v, v],
+                        [super::f1_reveal::F1Verdict::Muted; 3],
                     )
                 };
                 let f1_frame = f1_active.then(|| {

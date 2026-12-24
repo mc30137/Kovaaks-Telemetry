@@ -2057,7 +2057,8 @@ pub(super) fn render_global_kpi_ribbon(
             "Mean and peak angular speed. Legacy data may use replay or report estimates.",
         ),
     };
-    let composite = review.and_then(|r| r.composite_after());
+    let final_visible = f1.is_none_or(|(_, frame)| frame.final_locked);
+    let composite = review.filter(|_| final_visible).and_then(|r| r.composite_after());
     let sectors = Readout {
         title: tr(lang, "三段组合成绩", "Composite"),
         value: composite.map_or_else(|| "—".into(), |v| format!("{v:.2}")),
@@ -2080,7 +2081,7 @@ pub(super) fn render_global_kpi_ribbon(
     let f1_theory_ratio = f1.and_then(|(_, frame)| {
         theory
             .filter(|t| *t > 0.0)
-            .map(|t| frame.current_score / t)
+            .and_then(|t| frame.current_score.map(|s| s / t))
             .filter(|v| v.is_finite())
     });
     let f1_theory_color = f1.map_or_else(palette::accent, |(_, frame)| frame.theory_bar_color);
@@ -2193,7 +2194,9 @@ pub(super) fn render_global_kpi_ribbon(
                     });
                 }
             }
-            if let Some(ins) = insights {
+            if !final_visible {
+                ui.weak(tr(lang, "结算后揭晓", "Revealed at settlement"));
+            } else if let Some(ins) = insights {
                 actions = render_history_top_verdict_banner(
                     ui,
                     ins,

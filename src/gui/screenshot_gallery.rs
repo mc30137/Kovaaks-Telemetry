@@ -722,6 +722,7 @@ fn generate_f1_visual_verification() {
         }
         let record_stint = highlights.iter().find(|h| h.kind == HighlightKind::AllTime).cloned();
         Review {
+            prior_pb_splits: [None; 3],
             overall_pb: with_pb.then_some(OverallPbSummary {
                 score: total_score,
                 previous: prev_pb,
@@ -1083,6 +1084,7 @@ fn generate_dual_mode_verification() {
             at: 1_798_002_000_000,
         });
         Review {
+            prior_pb_splits: [None; 3],
             overall_pb: None,
             all_purple: false,
             winning_sector: None,

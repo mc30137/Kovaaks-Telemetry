@@ -754,7 +754,8 @@ pub(crate) fn render_metrics(
         .data(|d| d.get_temp::<bool>(kill_toggle_id))
         .unwrap_or(review.is_none());
     let highlights = highlights.filter(|_| !ui_state.score_review_pending && opt_in_kills);
-    let active_hl = highlights.and_then(|h| h.get(ui_state.window_sec));
+    let active_hl = highlights.and_then(|h| h.get(ui_state.window_sec))
+        .filter(|h| f1_reveal.is_none_or(|f| f.finished || h.end_sec as f64 <= f.t));
     let mut chip_hovered_this_frame: Option<u32> = None;
 
     ui.scope(|ui| {
@@ -1141,6 +1142,16 @@ fn performance_pace_color(p: &crate::gui::score_sectors::local_pace::LocalPacePo
     pace_label(UiLang::En, pace).1
 }
 
+// The leading dot belongs to the plotted line, including its gaps and endpoints.
+fn score_at_playhead(coords: &[(usize, f64, f32, bool)], t: f64) -> Option<f32> {
+    let idx = coords.partition_point(|p| p.1 < t);
+    let right = coords.get(idx)?;
+    if right.1 == t { return Some(right.2); }
+    let left = coords.get(idx.checked_sub(1)?)?;
+    if !right.3 || right.1 <= left.1 { return None; }
+    Some(left.2 + (right.2 - left.2) * ((t - left.1) / (right.1 - left.1)) as f32)
+}
+
 /// 绘制双轴得分 + 命中率折线图与金色最佳赛段高亮带。
 #[allow(clippy::too_many_arguments)]
 fn paint_perf_curve_canvas(
@@ -1173,6 +1184,7 @@ fn paint_perf_curve_canvas(
         h.kind == crate::gui::score_sectors::HighlightKind::AllTime
             && h.start < h.end
             && h.end <= span_sec as usize
+            && f1_reveal.is_none_or(|f| f.finished || h.end as f64 <= f.t)
     });
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(
@@ -1334,7 +1346,8 @@ fn paint_perf_curve_canvas(
     // Neutral bracket + light backdrop, drawn underneath both data series.
     // Edges straddle bucket centers; even a single last-second record stays visible.
     {
-        if let Some((a, b)) = focus.filter(|(a, b)| a < b && (*b as f64) <= axis_time + 1e-6) {
+        if let Some((a, b)) = focus.filter(|(a, b)| a < b && (*b as f64) <= axis_time + 1e-6
+                    && f1_reveal.is_none_or(|f| f.finished || *b as f64 <= f.t)) {
             let (x0, x1) = (boundary(a), boundary(b));
             let band = Rect::from_min_max(Pos2::new(x0, plot.top()), Pos2::new(x1, plot.bottom()));
             let entry = motion::ease_out_cubic(motion::reveal_progress(
@@ -1429,7 +1442,7 @@ fn paint_perf_curve_canvas(
         if f.finished {
             1.0
         } else {
-            f.t_frac.clamp(0.0, 1.0)
+            (f.t / axis_time).clamp(0.0, 1.0) as f32
         }
     } else {
         motion::ease_out_quart(motion::reveal_progress(
@@ -1520,59 +1533,18 @@ fn paint_perf_curve_canvas(
             if !join {
                 flush_score_seg(&painter, &mut seg);
 
-        // Leading playhead dot strictly aligned to shared F1 reveal clock `f.t`
-        if let Some(f) = f1_reveal.filter(|f| !f.finished && f.t > 0.0) {
-            let head_t = f.t.clamp(0.0, axis_time);
-            let idx = coords.partition_point(|c| c.1 <= head_t);
-            let head_score = if idx == 0 {
-                coords.first().map(|c| c.2)
-            } else if idx >= coords.len() {
-                coords.last().map(|c| c.2)
-            } else {
-                let c0 = coords[idx - 1];
-                let c1 = coords[idx];
-                if !c1.3 || (c1.1 - c0.1).abs() < 1e-6 {
-                    Some(c0.2)
-                } else {
-                    let frac = ((head_t - c0.1) / (c1.1 - c0.1)).clamp(0.0, 1.0) as f32;
-                    Some(c0.2 + (c1.2 - c0.2) * frac)
-                }
-            };
-            if let Some(hs) = head_score {
-                let hp = Pos2::new(x_time(head_t), y_score(hs));
-                let full_p = ui.painter_at(rect);
-                full_p.circle_filled(hp, 6.5, palette::accent_soft(76));
-                full_p.circle_filled(hp, 3.4, palette::accent());
-            }
-        }
             }
             seg.push((Pos2::new(x_time(t), y_score(score)), color_for(sec)));
         }
         flush_score_seg(&painter, &mut seg);
 
-        // Leading playhead dot strictly aligned to shared F1 reveal clock `f.t`
         if let Some(f) = f1_reveal.filter(|f| !f.finished && f.t > 0.0) {
-            let head_t = f.t.clamp(0.0, axis_time);
-            let idx = coords.partition_point(|c| c.1 <= head_t);
-            let head_score = if idx == 0 {
-                coords.first().map(|c| c.2)
-            } else if idx >= coords.len() {
-                coords.last().map(|c| c.2)
-            } else {
-                let c0 = coords[idx - 1];
-                let c1 = coords[idx];
-                if !c1.3 || (c1.1 - c0.1).abs() < 1e-6 {
-                    Some(c0.2)
-                } else {
-                    let frac = ((head_t - c0.1) / (c1.1 - c0.1)).clamp(0.0, 1.0) as f32;
-                    Some(c0.2 + (c1.2 - c0.2) * frac)
-                }
-            };
-            if let Some(hs) = head_score {
-                let hp = Pos2::new(x_time(head_t), y_score(hs));
-                let full_p = ui.painter_at(rect);
-                full_p.circle_filled(hp, 6.5, palette::accent_soft(76));
-                full_p.circle_filled(hp, 3.4, palette::accent());
+            if let Some(score) = score_at_playhead(&coords, f.t) {
+                let point = Pos2::new(x_time(f.t), y_score(score));
+                let mut dot = ui.painter_at(plot);
+                dot.multiply_opacity(metric_plot::opacity(metric_plot::Metric::Score, emphasis));
+                dot.circle_filled(point, 6.5, palette::accent_soft(76));
+                dot.circle_filled(point, 3.4, palette::accent());
             }
         }
 
@@ -1761,7 +1733,7 @@ fn paint_perf_curve_canvas(
     if has_score_series && ui_state.show_score {
         let sec = target_sec as usize;
         if is_perf {
-            if let Some(p) = local(sec) {
+            if let Some(p) = local(sec).filter(|p| f1_reveal.is_none_or(|f| f.finished || p.win_end as f64 <= f.t)) {
                 let label = p
                     .pace
                     .map_or(tr(lang, "样本不足", "Insufficient data"), |pace| {
@@ -2613,6 +2585,7 @@ mod tests {
             source: Some(Record { at: 1000, attempts: 2, previous: 10. }), n: 3,
         };
         Review {
+            prior_pb_splits: [None; 3],
             record_stint: Some(record.clone()),
             local_pace: (0usize..60).map(|sec| LocalPacePoint {
                 sec, win_start: sec.saturating_sub(2), win_end: (sec + 3).min(60),
@@ -3248,6 +3221,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn playhead_does_not_bridge_unknown_time_or_extend_past_evidence() {
+        let data = [(0, 1.0, 10.0, false), (1, 2.0, 20.0, true), (3, 4.0, 80.0, false)];
+        assert_eq!(score_at_playhead(&data, 0.5), None);
+        assert_eq!(score_at_playhead(&data, 1.5), Some(15.));
+        assert_eq!(score_at_playhead(&data, 3.0), None);
+        assert_eq!(score_at_playhead(&data, 4.0), Some(80.));
+        assert_eq!(score_at_playhead(&data, 4.2), None);
     }
 
     #[test]
