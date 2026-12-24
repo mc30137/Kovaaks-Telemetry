@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) mod chart_clock;
 mod pb_rules;
 use chart_clock::PerfChartEvidence;
-pub(crate) use chart_clock::PerfChartBin;
+pub(crate) use chart_clock::{PerfChartBin, PerfMergedCountCandidate};
 
 type GameDirLookup = Option<(Instant, Option<PathBuf>)>;
 static DETECTED_GAME_DIR_CACHE: OnceLock<Mutex<GameDirLookup>> = OnceLock::new();

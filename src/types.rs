@@ -17,6 +17,19 @@ pub struct BotSnapshot {
     pub collider_kind: u8,
 }
 
+/// 单帧武器计数器的内存读取质量状态（区分实读与 250ms 缓存保持）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CounterReadQuality {
+    /// 未读到武器实例、读失败已超时（>= 250ms）或无存活靶标回落零值
+    #[default]
+    Invalid = 0,
+    /// 本帧 ReadProcessMemory 实际成功读取到武器计数器
+    LiveRead = 1,
+    /// 局中瞬时读失败（< 250ms），沿用上一次有效读数（不可当成真实停火）
+    HeldFallback = 2,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct WorldFrameSnapshot {
     pub timestamp_ms: f64,      // 相对对局开始的毫秒数 (500Hz, dt ≈ 2.0ms)
@@ -40,9 +53,28 @@ pub struct WorldFrameSnapshot {
     /// 本帧计数器有实测读数或同一武器的短时保持值。
     #[serde(default = "default_true")]
     pub weapon_counter_valid: bool,
+    /// 细粒度计数器读取质量；旧快照缺省按 `weapon_counter_valid` 推断。
+    #[serde(default)]
+    pub weapon_counter_quality: CounterReadQuality,
     /// 采样时的武器实例地址，旧帧缺省为零。
     #[serde(default)]
     pub weapon_actor_id: u64,
+}
+
+impl WorldFrameSnapshot {
+    /// 返回兼容旧快照与合成字面量的有效读取质量：
+    /// - `weapon_counter_valid == false` 一律视为 `Invalid`；
+    /// - 旧数据/字面量仅置 `weapon_counter_valid = true` 且 `weapon_counter_quality` 为默认 `Invalid` 时，视为 `LiveRead`。
+    #[inline]
+    pub fn effective_counter_quality(&self) -> CounterReadQuality {
+        if !self.weapon_counter_valid {
+            CounterReadQuality::Invalid
+        } else if self.weapon_counter_quality == CounterReadQuality::Invalid {
+            CounterReadQuality::LiveRead
+        } else {
+            self.weapon_counter_quality
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -61,6 +93,7 @@ impl Default for WorldFrameSnapshot {
             raw_input_events: 0,
             capture_gap: false,
             weapon_counter_valid: true,
+            weapon_counter_quality: CounterReadQuality::LiveRead,
             weapon_actor_id: 0,
             lmb_pressed: false,
             shots_fired_total: 0,
@@ -625,6 +658,114 @@ pub struct AiCoachSessionReport {
 /// 回放侧车文件格式版本（独立于主报告 `schema_version = "1.0.0"`）
 pub const REPLAY_SCHEMA_VERSION: &str = "1.0.0";
 
+/// 本地稀疏高频计数流 Schema 版本号。消费端发现未知高版本时 fail-closed 回退 P0。
+pub const COUNT_TIMELINE_SCHEMA_VERSION: u16 = 1;
+
+/// 单条紧凑稀疏计数采样点标志位（bitflags 风格，序列化为 u8）。
+pub mod count_sample_flags {
+    /// 本点由真实 `LiveRead` 计数变化触发
+    pub const COUNTER_CHANGE: u8 = 1 << 0;
+    /// 本点为周期性存活心跳（每 1000ms 至少 1 点，用以证实长停火非采集卡死）
+    pub const HEARTBEAT: u8 = 1 << 1;
+    /// 本点紧跟在 `HeldFallback` (<250ms) 恢复后的首个 `LiveRead`
+    pub const AFTER_HELD: u8 = 1 << 2;
+    /// 本点为连续段起点（含开局首帧、切枪重置后首帧、Gap 恢复首帧）
+    pub const SEGMENT_START: u8 = 1 << 3;
+    /// 本点为连续段终点
+    pub const SEGMENT_END: u8 = 1 << 4;
+}
+
+/// 紧凑元组序列化 `[t_ms, fired_total, hit_total, flags]`，省去 JSON 键名开销。
+///
+/// 语义约定：
+/// - `t_ms`: 相对本局 `effective_frames[0]` 的毫秒时间（已归零）。
+/// - `fired_total` / `hit_total`: 该段内**不含开局盲窗基线**的相对累计计数（单调不减）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountDeltaTuple(pub u32, pub u32, pub u32, pub u8);
+
+/// 开局盲窗基线（仅记录总量与首个实读边界，绝不捏造盲窗内时间分布）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalOpeningBaseline {
+    /// 经官方总账上界裁剪后的开局盲窗开火总量（0 表示无盲窗）
+    #[serde(default)]
+    pub fired: u32,
+    /// 经官方总账上界裁剪后的开局盲窗命中总量（<= fired）
+    #[serde(default)]
+    pub hit: u32,
+    /// 首个 `LiveRead` 观测帧的毫秒时间戳；局部曲线左边界硬钳制 >= `first_live_ms`
+    #[serde(default)]
+    pub first_live_ms: u32,
+}
+
+/// 单个连续采集段（切枪 / 计数器重置 / 真实断档时开启新段，不泄露原始内存地址）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalCountSegment {
+    pub segment_id: u16,
+    pub start_ms: u32,
+    pub end_ms: u32,
+    /// 此前已完成连续段的累计开火增量（**严格不含 `opening_baseline`**，
+    /// 基线仅在累计命中率展示层从 `first_live_ms` 起加一次）。
+    #[serde(default)]
+    pub base_fired: u32,
+    /// 此前已完成连续段的累计命中增量（**严格不含 `opening_baseline`**）。
+    #[serde(default)]
+    pub base_hit: u32,
+    /// 稀疏变化点 + 1s 心跳锚点（按 `t_ms` 严格非降序）
+    #[serde(default)]
+    pub samples: Vec<CountDeltaTuple>,
+}
+
+/// 供 GUI 对钟核验的轻量元信息（不依赖回放截断后的事件数组）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalClockEvidence {
+    /// 对局起始 UTC 毫秒（用于身份防错配）
+    #[serde(default)]
+    pub session_start_utc_ms: i64,
+    /// `trim_frames_to_actual_round` 裁去的头部毫秒数（诊断与防偏移校验用）
+    #[serde(default)]
+    pub trim_head_ms: u32,
+    /// 完整未截断的本地击杀时间戳（ms），供 Tier 1 击杀对钟（不走 1200 条上限）
+    #[serde(default)]
+    pub kill_timestamps_ms: Vec<u32>,
+    /// 本局本地采集端总计开火（`= opening_baseline.fired + Σ段增量`）
+    #[serde(default)]
+    pub total_fired: u32,
+    /// 本局本地采集端总计命中（`= opening_baseline.hit + Σ段增量`）
+    #[serde(default)]
+    pub total_hit: u32,
+    /// 采集期观测到的最大单帧 dt（ms），用于识别严重采样卡顿
+    #[serde(default)]
+    pub max_frame_dt_ms: u16,
+}
+
+/// P2 核心侧车结构：挂载于 `SessionReplayData.count_timeline`。
+/// 不受 `MAX_REPLAY_FRAMES`（160s）或 `MAX_REPLAY_EVENTS`（1200）截断策略影响。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalCountTimeline {
+    #[serde(default)]
+    pub schema_version: u16,
+    /// 采集源标称采样率（当前 500 Hz）
+    #[serde(default)]
+    pub source_hz: u16,
+    /// 完整裁剪后帧窗物理时长（ms，不受回放 160s 帧上限截断）
+    #[serde(default)]
+    pub duration_ms: u32,
+    #[serde(default)]
+    pub is_beam_tracking: bool,
+    #[serde(default)]
+    pub opening_baseline: LocalOpeningBaseline,
+    #[serde(default)]
+    pub clock: LocalClockEvidence,
+    #[serde(default)]
+    pub segments: Vec<LocalCountSegment>,
+    /// 瞬时读失败缓存保持区间 `[last_live_ms, next_live_ms]`（< 250ms，不视为停火）
+    #[serde(default)]
+    pub held_spans: Vec<[u32; 2]>,
+    /// 真实采集断档或 `Invalid` 区间 `[start_ms, end_ms]`（必须 fail-closed 断线）
+    #[serde(default)]
+    pub invalid_spans: Vec<[u32; 2]>,
+}
+
 /// 目标碰撞体几何类型编码（与 `src/collector/memory_sampler.rs` 的 `CurrentBody` 判别一致）
 pub mod replay_collider_kind {
     /// 球体（`SphereBody`）
@@ -677,6 +818,10 @@ pub struct SessionReplayData {
     /// 为空时 GUI 自动基于目标锚点与相机位置外推标准 KovaaK's 靶室网格。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub map_boxes: Vec<ReplayMapBox>,
+    /// P2：未截断的稀疏高频本地计数流（独立于 `frames` / `events` 截断上限）。
+    /// 旧侧车缺省为 `None`，消费端自动回退 P0 官方 `.perf`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_timeline: Option<LocalCountTimeline>,
 }
 
 impl Default for SessionReplayData {
@@ -695,6 +840,7 @@ impl Default for SessionReplayData {
             events: Vec::new(),
             is_truncated_window: false,
             map_boxes: Vec::new(),
+            count_timeline: None,
         }
     }
 }

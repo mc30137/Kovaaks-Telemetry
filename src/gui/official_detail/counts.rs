@@ -1,6 +1,6 @@
 //! Post-round projections on witnessed whole source intervals. No interpolation,
 //! per-shot reconstruction, collection, or changes to official results.
-use crate::collector::perf_watcher::PerfDecodedRun;
+use crate::collector::perf_watcher::{PerfDecodedRun, TickCoverage};
 
 const EPS: f64 = 1e-7;
 const TARGET: u64 = 12;
@@ -26,6 +26,11 @@ pub(crate) struct CountPoint {
     pub(crate) end_s: f64,
     pub(crate) rate_start_s: f64,
     pub(crate) rate_end_s: f64,
+    pub(crate) cell_lo: f64,
+    pub(crate) cell_hi: f64,
+    pub(crate) is_merged_span: bool,
+    pub(crate) window_uses_merged: bool,
+    pub(crate) is_opening_blind: bool,
     pub(crate) quality: CountQuality,
 }
 
@@ -43,6 +48,11 @@ impl CountPoint {
             end_s: hi,
             rate_start_s: lo,
             rate_end_s: hi,
+            cell_lo: lo,
+            cell_hi: hi,
+            is_merged_span: false,
+            window_uses_merged: false,
+            is_opening_blind: false,
             quality: CountQuality::Missing,
         }
     }
@@ -54,6 +64,7 @@ struct Cell {
     hi: f64,
     fired: u32,
     hits: u32,
+    is_merged: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -174,7 +185,7 @@ fn append_run(
         let t = 0.5 * (c.lo + c.hi);
         let (l, r) = balanced(&edges, &prefix, k, t);
         let pooled = prefix[r].difference(prefix[l]);
-        let (rl, rr) = if idle[k] {
+        let (rl, rr) = if idle[k] || c.is_merged {
             (k, k + 1)
         } else {
             fixed(&edges, k, t, 1.)
@@ -218,6 +229,11 @@ fn append_run(
             end_s: edges[r],
             rate_start_s: edges[rl],
             rate_end_s: edges[rr],
+            cell_lo: c.lo,
+            cell_hi: c.hi,
+            is_merged_span: c.is_merged,
+            window_uses_merged: cells[l..r].iter().any(|x| x.is_merged),
+            is_opening_blind: false,
             quality,
         });
     }
@@ -244,15 +260,18 @@ fn witnessed_cells(decoded: &PerfDecodedRun, verified_t: Option<f64>) -> Option<
     let t = verified_t.filter(|v| v.is_finite() && *v > 0.);
     let mut cells = Vec::with_capacity(decoded.chart_clock.bins.len());
     let mut previous = 0.;
+    let mut skipped_unverified_tail = false;
     for b in decoded.chart_clock.bins.iter() {
         let lo = b.start_s;
         let hi = if b.needs_verified_end {
             // No fraction may infer its own duration: independent final timing
             // needs to certify that this actual snapshot closes the match.
             let Some(end) = decoded.chart_clock.verified_end_s else {
+                skipped_unverified_tail = true;
                 continue;
             };
             if !end.is_finite() || (end - b.end_s).abs() > 0.12 {
+                skipped_unverified_tail = true;
                 continue;
             }
             end
@@ -274,8 +293,54 @@ fn witnessed_cells(decoded: &PerfDecodedRun, verified_t: Option<f64>) -> Option<
             hi,
             fired: b.fired,
             hits: b.hits,
+            is_merged: false,
         });
         previous = hi;
+    }
+    // G1–G7 fail-closed merge gate for isolated 2s reconciled count candidates.
+    // G6 checks exact full-ledger closure across 1s bins, any verified fractional
+    // tail bin already included in `cells`, and the 2s merged candidates.
+    let e = &decoded.chart_clock;
+    if !e.merged_count_candidates.is_empty()
+        && !skipped_unverified_tail
+        && !e.has_multi_tick_gap
+        && e.counts_reconciled_no_pause
+        && hits_ok
+        && (decoded.tick_coverage == TickCoverage::Reconciled
+            || (decoded.tick_coverage == TickCoverage::Independent && e.verified_end_s.is_some()))
+    {
+        let all_valid = e.merged_count_candidates.iter().all(|c| {
+            c.start_s.is_finite()
+                && c.end_s.is_finite()
+                && (c.end_s - c.start_s - 2.0).abs() <= EPS
+                && c.start_s >= 0.0
+                && t.is_none_or(|limit| c.end_s - limit <= EPS)
+                && c.hits <= c.fired
+        });
+        if all_valid {
+            let mut candidate_cells = cells.clone();
+            for c in e.merged_count_candidates.iter() {
+                candidate_cells.push(Cell {
+                    lo: c.start_s,
+                    hi: c.end_s,
+                    fired: c.fired,
+                    hits: c.hits,
+                    is_merged: true,
+                });
+            }
+            candidate_cells.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+            let non_overlapping = candidate_cells
+                .windows(2)
+                .all(|w| w[0].hi <= w[1].lo + EPS);
+            let merged_sum = candidate_cells.iter().fold(Sum::default(), |a, &c| a.add(c));
+            if non_overlapping
+                && merged_sum.invalid_hits == 0
+                && merged_sum.fired == u64::from(s.official_shots_fired)
+                && merged_sum.hits == u64::from(s.official_shots_hit)
+            {
+                cells = candidate_cells;
+            }
+        }
     }
     Some((cells, hits_ok))
 }
@@ -324,8 +389,36 @@ pub(crate) fn cumulative(decoded: &PerfDecodedRun) -> Vec<(f64, Option<f64>)> {
                 return Vec::new();
             }
         } else {
-            out.push(((cursor + t) * 0.5, None));
-            out.push((t, Some(100. * total_h as f64 / total_f as f64)));
+            // Recover any contiguous exact suffix backwards from the verified final totals.
+            let mut right = vec![(t, Some(100. * total_h as f64 / total_f as f64))];
+            let mut r_cursor = t;
+            let mut r_fired = total_f;
+            let mut r_hits = total_h;
+            for &c in cells.iter().rev() {
+                if c.lo <= cursor + EPS || (c.hi - r_cursor).abs() > EPS {
+                    break;
+                }
+                let cf = u64::from(c.fired);
+                let ch = u64::from(c.hits);
+                if r_fired < cf || r_hits < ch {
+                    break;
+                }
+                let nf = r_fired - cf;
+                let nh = r_hits - ch;
+                if nf < sum.fired || nh < sum.hits || nh - sum.hits > nf - sum.fired {
+                    break;
+                }
+                r_fired = nf;
+                r_hits = nh;
+                r_cursor = c.lo;
+                right.push((
+                    r_cursor,
+                    (r_fired > 0).then(|| 100. * r_hits as f64 / r_fired as f64),
+                ));
+            }
+            right.reverse();
+            out.push(((cursor + r_cursor) * 0.5, None));
+            out.extend(right);
         }
     }
     out
@@ -388,6 +481,7 @@ mod tests {
                 hi: (i + 1) as f64,
                 fired,
                 hits,
+                is_merged: false,
             })
             .collect()
     }
@@ -454,6 +548,7 @@ mod tests {
             hi: 0.7,
             fired: 4,
             hits: 2,
+            is_merged: false,
         }]);
         equal(p[0].rate.unwrap(), 4. / 0.7);
         equal(p[0].accuracy.unwrap(), 50.);
@@ -542,6 +637,7 @@ mod tests {
             hi: 3.7,
             fired: 12,
             hits: 6,
+            is_merged: false,
         });
         let mut d = decoded(&b);
         assert_eq!(series(&d, None).len(), 3);
@@ -622,7 +718,14 @@ mod tests {
         d.chart_clock.verified_end_s = Some(5.);
         assert_eq!(
             cumulative(&d),
-            [(1., Some(50.)), (3., None), (5., Some(50.))]
+            [
+                (1., Some(50.)),
+                (1.5, None),
+                (2., Some(50.)),
+                (3., Some(50.)),
+                (4., Some(50.)),
+                (5., Some(50.)),
+            ]
         );
         d.chart_clock.hits_conflict = true;
         assert!(cumulative(&d).is_empty());
@@ -651,17 +754,190 @@ mod tests {
                 hi: 1.,
                 fired: 8,
                 hits: 4,
+                is_merged: false,
             },
             Cell {
                 lo: 1.,
                 hi: 1.7,
                 fired: 2,
                 hits: 2,
+                is_merged: false,
             },
         ];
         let mut d = decoded(&c);
         assert_eq!(cumulative(&d), [(1., Some(50.))]);
         d.chart_clock.verified_end_s = Some(1.7);
         assert_eq!(cumulative(&d), [(1., Some(50.)), (1.7, Some(60.))]);
+    }
+
+    fn reconciled_decoded_from_ticks(
+        bins: &[(f64, f64, u32, u32, bool)],
+        merged: &[(f64, f64, u32, u32)],
+        has_multi_tick_gap: bool,
+        end_s: f64,
+        official_fired: u32,
+        official_hits: u32,
+    ) -> PerfDecodedRun {
+        use crate::collector::perf_watcher::{
+            chart_clock::{PerfChartBin, PerfMergedCountCandidate},
+            PerfSecondBucket,
+        };
+        let mut d = PerfDecodedRun::default();
+        d.summary.perf_file_matched = true;
+        d.summary.official_shots_fired = official_fired;
+        d.summary.official_shots_hit = official_hits;
+        d.chart_clock.bins = bins
+            .iter()
+            .map(|&(lo, hi, fired, hits, needs_verified_end)| PerfChartBin {
+                start_s: lo,
+                end_s: hi,
+                fired,
+                hits,
+                needs_verified_end,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>()
+            .into();
+        d.chart_clock.merged_count_candidates = merged
+            .iter()
+            .map(|&(start_s, end_s, fired, hits)| PerfMergedCountCandidate {
+                start_s,
+                end_s,
+                fired,
+                hits,
+            })
+            .collect::<Vec<_>>()
+            .into();
+        d.chart_clock.has_multi_tick_gap = has_multi_tick_gap;
+        d.chart_clock.verified_end_s = Some(end_s);
+        d.chart_clock.counts_reconciled_no_pause = true;
+        d.tick_coverage = TickCoverage::Reconciled;
+        for &(lo, _, f, h, _) in bins {
+            d.timeline.push(PerfSecondBucket {
+                sec: lo.floor() as u32,
+                shots_fired: f,
+                shots_hit: h,
+                ..Default::default()
+            });
+        }
+        for &(_, hi, f, h) in merged {
+            d.timeline.push(PerfSecondBucket {
+                sec: (hi - 1.0).floor() as u32,
+                shots_fired: f,
+                shots_hit: h,
+                ..Default::default()
+            });
+        }
+        d
+    }
+
+    #[test]
+    fn t1_true_drop_unverified_and_multi_tick_gaps_never_merge() {
+        let bins = [
+            (0.0, 1.0, 5, 4, false),
+            (3.0, 4.0, 5, 5, false),
+            (4.0, 5.0, 5, 4, false),
+        ];
+        let merged = [(1.0, 3.0, 8, 6)];
+        // (a) Ledger off by 1 shot (true drop inside missing second)
+        let d_off = reconciled_decoded_from_ticks(&bins, &merged, false, 5.0, 24, 19);
+        assert!(series(&d_off, Some(5.0)).is_empty());
+        // (b) Consecutive 2-second missing ticks with exact totals
+        let multi_bins = [(0.0, 1.0, 5, 4, false), (4.0, 5.0, 5, 4, false)];
+        let d_multi = reconciled_decoded_from_ticks(
+            &multi_bins,
+            &[(1.0, 3.0, 10, 8)],
+            true,
+            5.0,
+            20,
+            16,
+        );
+        let p_multi = series(&d_multi, Some(5.0));
+        assert!(p_multi.iter().all(|p| !p.is_merged_span));
+        assert!(p_multi.iter().any(|p| p.quality == CountQuality::Missing && p.cell_lo == 1.0 && p.cell_hi == 4.0));
+        // (c) Isolated missing tick without CSV reconciliation
+        let mut d_unv = reconciled_decoded_from_ticks(&bins, &merged, false, 5.0, 23, 19);
+        d_unv.chart_clock.counts_reconciled_no_pause = false;
+        let p_unv = series(&d_unv, Some(5.0));
+        assert!(p_unv.iter().all(|p| !p.is_merged_span));
+        assert!(p_unv.iter().any(|p| p.quality == CountQuality::Missing));
+        d_unv.chart_clock.counts_reconciled_no_pause = true;
+        d_unv.tick_coverage = TickCoverage::Unverified;
+        let p_unv2 = series(&d_unv, Some(5.0));
+        assert!(p_unv2.iter().all(|p| !p.is_merged_span));
+        assert!(p_unv2.iter().any(|p| p.quality == CountQuality::Missing));
+    }
+
+    #[test]
+    fn t2_isolated_missing_tick_merges_handles_fractional_tail_and_recovers_suffix() {
+        // (a) 60s run missing tick 25s (merged into 26s): [24.0, 26.0] merged span
+        let mut bins = Vec::new();
+        let mut total_f = 0;
+        let mut total_h = 0;
+        for sec in 1..=60 {
+            if sec == 25 || sec == 26 {
+                continue;
+            }
+            bins.push((sec as f64 - 1.0, sec as f64, 5, 4, false));
+            total_f += 5;
+            total_h += 4;
+        }
+        let merged = [(24.0, 26.0, 10, 8)];
+        total_f += 10;
+        total_h += 8;
+        let d = reconciled_decoded_from_ticks(&bins, &merged, false, 60.0, total_f, total_h);
+        let pts = series(&d, Some(60.0));
+        assert!(pts.iter().all(|p| p.quality != CountQuality::Missing));
+        let merged_pt = pts
+            .iter()
+            .find(|p| (p.cell_lo - 24.0).abs() < 1e-6 && (p.cell_hi - 26.0).abs() < 1e-6)
+            .expect("merged [24, 26] span");
+        assert!(merged_pt.is_merged_span);
+        assert!(merged_pt.window_uses_merged);
+        equal(merged_pt.rate.unwrap(), 5.0);
+        assert!(pts.iter().any(|p| !p.is_merged_span && p.window_uses_merged));
+        let cum = cumulative(&d);
+        assert!(cum.iter().any(|&(t, v)| (t - 26.0).abs() < 1e-6 && v.is_some()));
+        assert!(cum.iter().all(|&(t, _)| (t - 25.0).abs() > 1e-6));
+
+        // (b) Fractional-end run (5.7s) with isolated interior missing tick 2s:
+        // G6 includes verified fractional tail [5.0, 5.7]; skipping tail rejects merge.
+        let fbins = [
+            (0.0, 1.0, 4, 2, false),
+            (3.0, 4.0, 4, 2, false),
+            (4.0, 5.0, 4, 2, false),
+            (5.0, 5.7, 5, 5, true),
+        ];
+        let fmerged = [(1.0, 3.0, 8, 6)];
+        let mut df = reconciled_decoded_from_ticks(&fbins, &fmerged, false, 5.7, 25, 17);
+        let pf = series(&df, Some(5.7));
+        assert!(pf.iter().any(|p| p.is_merged_span && p.cell_lo == 1.0 && p.cell_hi == 3.0));
+        assert!(pf.iter().all(|p| p.quality != CountQuality::Missing));
+        df.chart_clock.verified_end_s = None;
+        let pf_skip = series(&df, None);
+        assert!(pf_skip.iter().all(|p| !p.is_merged_span));
+
+        // (c) Consecutive 2-second gap [2, 4] with unknown shots inside gap recovers suffix.
+        let mut cs = regular(&[2; 7], &[1; 7]);
+        cs.remove(3);
+        cs.remove(2);
+        let mut ds = decoded(&cs);
+        ds.timeline.push(crate::collector::perf_watcher::PerfSecondBucket {
+            sec: 2,
+            shots_fired: 3,
+            shots_hit: 1,
+            ..Default::default()
+        });
+        ds.summary.official_shots_fired += 3;
+        ds.summary.official_shots_hit += 1;
+        ds.chart_clock.verified_end_s = Some(7.0);
+        let cum_s = cumulative(&ds);
+        assert_eq!(cum_s[0], (1., Some(50.)));
+        assert_eq!(cum_s[1], (2., Some(50.)));
+        assert_eq!(cum_s[2], (3., None));
+        equal(cum_s[3].0, 4.);
+        equal(cum_s[3].1.unwrap(), 100. * 3. / 7.);
+        equal(cum_s.last().unwrap().0, 7.);
+        equal(cum_s.last().unwrap().1.unwrap(), 100. * 6. / 13.);
     }
 }

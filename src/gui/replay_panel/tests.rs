@@ -110,6 +110,7 @@ fn sample_replay(frames: Vec<ReplayFrameTuple>) -> SessionReplayData {
         }],
         is_truncated_window: false,
         map_boxes: vec![],
+        count_timeline: None,
     }
 }
 
@@ -1180,6 +1181,7 @@ fn test_recent_markers_only_suppress_events_actually_drawn_in_viewport() {
         events,
         is_truncated_window: false,
         map_boxes: vec![],
+        count_timeline: None,
     };
     let seq = ReplaySequence::build(&raw);
     assert_eq!(seq.events.len(), 700);

@@ -556,6 +556,7 @@ struct ChartPair {
     score_conflict:bool,
     fired_conflict:bool,
     hits_conflict:bool,
+    reconciled_counts_no_pause:bool,
 }
 
 struct OfficialScanFinished {
@@ -649,6 +650,9 @@ fn scan_official_dirs_incremental(
                                     score_conflict: !proof.chart_score_matches,
                                     fired_conflict: proof.chart_fired_conflict,
                                     hits_conflict: proof.chart_hits_conflict,
+                                    reconciled_counts_no_pause: proof.reconciled_counts_no_pause
+                                        && proof.chart_hash_matches
+                                        && proof.chart_no_pause,
                                 };
                                 verified_sectors = proof.kill_sectors;
                                 score_trace = super::score_sectors::ScoreTrace::verified(&decoded, &proof, summary.official_score);
@@ -854,6 +858,8 @@ impl OfficialHistoryManager {
             decoded.chart_clock.score_clock_ok &= !pair.chart_pair.score_conflict;
             decoded.chart_clock.fired_conflict=pair.chart_pair.fired_conflict;
             decoded.chart_clock.hits_conflict=pair.chart_pair.hits_conflict;
+            decoded.chart_clock.counts_reconciled_no_pause =
+                pair.chart_pair.reconciled_counts_no_pause;
         }
         use crate::collector::perf_watcher::TickCoverage;
         if decoded.tick_coverage == TickCoverage::Unverified {

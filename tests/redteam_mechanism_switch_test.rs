@@ -122,6 +122,7 @@ fn build_frames_from_fire_times(
             },
             weapon_counter_valid: true,
             weapon_actor_id,
+            ..Default::default()
         });
     }
     frames
@@ -332,6 +333,7 @@ fn mid_session_weapon_switch_must_not_corrupt_counter_span() {
             },
             weapon_counter_valid: true,
             weapon_actor_id: weapon,
+            ..Default::default()
         });
     }
 
@@ -396,6 +398,7 @@ fn same_actor_counter_reset_must_not_underflow_or_lose_increments() {
             },
             weapon_counter_valid: true,
             weapon_actor_id: weapon,
+            ..Default::default()
         });
     }
 
@@ -602,6 +605,7 @@ fn measure_mixed_beam_and_click_weapon_session() {
                 },
                 weapon_counter_valid: true,
                 weapon_actor_id: weapon,
+                ..Default::default()
             });
         }
         let out = analyze_session(&frames, None);

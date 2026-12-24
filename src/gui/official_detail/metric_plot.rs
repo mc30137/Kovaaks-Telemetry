@@ -1,6 +1,7 @@
 //! egui presentation of the independently measured score, count and view clocks.
 use super::{
     counts::{CountPoint, CountQuality},
+    local_counts::{CountClockTier, CountSeriesSource, LocalCountContext},
     metric_model::Model,
     pb::PriorAccuracy,
     view_speed::ViewSpeed,
@@ -15,6 +16,7 @@ use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 pub(crate) struct References<'a> {
     pub prior: Option<&'a PriorAccuracy>,
     pub view: Option<&'a ViewSpeed>,
+    pub local_counts: Option<LocalCountContext<'a>>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Metric {
@@ -252,6 +254,59 @@ pub(super) fn source_note(
         if s.show_acc || s.extra.prior_accuracy || s.show_cumulative_acc {
             ui.weak(tr(l, "命中率：0–100%", "Accuracy: 0–100%"));
         }
+        if s.show_acc || s.show_cumulative_acc || s.extra.fire_rate {
+            match &m.count_source {
+                CountSeriesSource::LocalHighRes {
+                    step_ms,
+                    tier,
+                    offset_ms,
+                    has_opening_baseline,
+                } => {
+                    let badge = match l {
+                        UiLang::Zh => format!("计数源：本地高频 ({step_ms}ms)"),
+                        UiLang::En => format!("Counts: Local telemetry ({step_ms}ms)"),
+                    };
+                    let tier_label = match tier {
+                        CountClockTier::KillAnchored => tr(l, "击杀时间戳对钟", "kill-anchored clock"),
+                        CountClockTier::CounterCorrelated => {
+                            tr(l, "1Hz 计数包络互相关对钟", "1Hz counter-envelope correlation")
+                        }
+                    };
+                    let blind_note = if *has_opening_baseline {
+                        tr(l, " · 含开局盲窗基线（仅计入累计）", " · opening baseline (cumulative only)")
+                    } else {
+                        ""
+                    };
+                    ui.weak(badge).on_hover_text(format!(
+                        "{tier_label} · {} {offset_ms:+}ms{blind_note}",
+                        tr(l, "偏移", "offset")
+                    ));
+                }
+                CountSeriesSource::OfficialPerf {
+                    merged_span_count,
+                    fallback,
+                    ..
+                } => {
+                    if *merged_span_count > 0 {
+                        let resp = ui.weak(tr(
+                            l,
+                            "计数源：官方 .perf（含已核验合并段）",
+                            "Counts: Official .perf (reconciled spans)",
+                        ));
+                        if let Some(reason) = fallback {
+                            resp.on_hover_text(reason.summary(l));
+                        }
+                    } else if let Some(reason) = fallback {
+                        ui.weak(tr(
+                            l,
+                            "计数源：官方 .perf（已回退）",
+                            "Counts: Official .perf (fallback)",
+                        ))
+                        .on_hover_text(reason.summary(l));
+                    }
+                }
+            }
+        }
         if s.extra.fire_rate {
             ui.weak(format!(
                 "{} 0–{:.1} /s",
@@ -384,9 +439,10 @@ impl Axes<'_> {
     }
 }
 fn accuracy_path(c: &[CountPoint], width: f32, t: f64) -> Vec<(f64, Option<f64>)> {
-    // Source knots remain exact. Re-use the monotone interpolation only across uniform runs.
+    // Source knots remain exact. Re-use the monotone interpolation only across uniform 1s runs.
     let mut out = Vec::new();
     let mut run = Vec::<[f32; 2]>::new();
+    let mut prev_cell_hi: Option<f64> = None;
     let steps = (width / t.max(1.) as f32 / 2.).ceil().clamp(1., 8.) as usize;
     let flush = |out: &mut Vec<(f64, Option<f64>)>, r: &mut Vec<[f32; 2]>| {
         let z = if r.len() > 2 && steps > 1 {
@@ -402,16 +458,25 @@ fn accuracy_path(c: &[CountPoint], width: f32, t: f64) -> Vec<(f64, Option<f64>)
     };
     for p in c {
         if let Some(y) = p.accuracy {
-            if run
-                .last()
-                .is_some_and(|q| (p.t - f64::from(q[0]) - 1.).abs() > 1e-5)
-            {
-                flush(&mut out, &mut run); // Do not invent an in-between value in a fractional tail.
+            if let Some(hi) = prev_cell_hi {
+                if (p.cell_lo - hi).abs() > 1e-5 {
+                    flush(&mut out, &mut run);
+                    out.push((0.5 * (hi + p.cell_lo), None));
+                } else if run
+                    .last()
+                    .is_some_and(|q| (p.t - f64::from(q[0]) - 1.).abs() > 1e-5)
+                {
+                    // Adjacent cell with non-1s step (e.g. reconciled 2s span or fractional tail):
+                    // flush without emitting None so Axes::line joins linearly without cubic knots.
+                    flush(&mut out, &mut run);
+                }
             }
             run.push([p.t as f32, y as f32]);
+            prev_cell_hi = Some(p.cell_hi);
         } else {
             flush(&mut out, &mut run);
             out.push((p.t, None));
+            prev_cell_hi = None;
         }
     }
     flush(&mut out, &mut run);
@@ -522,11 +587,12 @@ pub(super) fn hover(
             ));
         }
     }
-    fn acc(l: UiLang, c: Option<&CountPoint>, name: Metric) -> String {
+    let is_local = matches!(m.count_source, CountSeriesSource::LocalHighRes { .. });
+    fn acc(l: UiLang, c: Option<&CountPoint>, name: Metric, tag: &str) -> String {
         c.and_then(|p| {
             p.accuracy.map(|y| {
                 format!(
-                    "{} {y:.1}% · {}/{} [{:.2},{:.2}]s{}",
+                    "{} {y:.1}% · {}/{} [{:.2},{:.2}]s{}{}",
                     name.label(l),
                     p.hits,
                     p.shots,
@@ -536,24 +602,38 @@ pub(super) fn hover(
                         tr(l, " 低样本", " low n")
                     } else {
                         ""
+                    },
+                    if p.is_merged_span || p.window_uses_merged {
+                        tr(l, " · 官方合并", " · reconciled")
+                    } else {
+                        tag
                     }
                 )
             })
         })
         .unwrap_or_else(|| {
-            let status = match c.map(|p| p.quality) {
-                Some(CountQuality::NoFire) => tr(l, "本段未开火", "no fire in this interval"),
-                Some(CountQuality::InvalidCounts) => {
-                    tr(l, "命中计数不一致", "inconsistent hit counts")
+            let status = if c.is_some_and(|p| p.is_opening_blind) {
+                tr(l, "开局盲窗 · 仅计入累计", "opening blind window · cumulative only")
+            } else {
+                match c.map(|p| p.quality) {
+                    Some(CountQuality::NoFire) => tr(l, "本段未开火", "no fire in this interval"),
+                    Some(CountQuality::InvalidCounts) => {
+                        tr(l, "命中计数不一致", "inconsistent hit counts")
+                    }
+                    _ => tr(l, "无可靠采样", "no reliable sample"),
                 }
-                _ => tr(l, "无可靠采样", "no reliable sample"),
             };
             format!("{} — · {status}", name.label(l))
         })
     }
     let c = observation(&m.counts, t);
+    let cur_tag = if is_local {
+        tr(l, " · 本地", " · local")
+    } else {
+        ""
+    };
     if s.show_acc {
-        lines.push(acc(l, c, Accuracy))
+        lines.push(acc(l, c, Accuracy, cur_tag))
     }
     if s.show_cumulative_acc {
         let idx = m.cumulative.partition_point(|p| p.0 <= t + 1e-8);
@@ -566,16 +646,22 @@ pub(super) fn hover(
                 if t > when + 1e-7 && m.cumulative.get(i + 1).is_none_or(|q| q.1.is_none()) {
                     return None;
                 }
-                Some(format!("{:.1}% @ {:.2}s", v?, when))
+                Some(format!("{:.1}% @ {:.2}s{cur_tag}", v?, when))
             })
             .unwrap_or_else(|| "—".into());
         lines.push(format!("{} {value}", Cumulative.label(l)));
     }
     if s.extra.prior_accuracy {
+        let pb_tag = if is_local {
+            tr(l, " · 官方", " · official")
+        } else {
+            ""
+        };
         lines.push(acc(
             l,
             r.prior.and_then(|p| observation(&p.points, t)),
             Prior,
+            pb_tag,
         ))
     }
     if s.extra.spm {
@@ -594,10 +680,15 @@ pub(super) fn hover(
             c.and_then(|p| {
                 p.rate.map(|y| {
                     format!(
-                        "{} {y:.2}/s [{:.2},{:.2}]s",
+                        "{} {y:.2}/s [{:.2},{:.2}]s{}",
                         Rate.label(l),
                         p.rate_start_s,
-                        p.rate_end_s
+                        p.rate_end_s,
+                        if p.is_merged_span {
+                            tr(l, " · 官方合并", " · reconciled")
+                        } else {
+                            cur_tag
+                        }
                     )
                 })
             })
@@ -748,5 +839,54 @@ mod tests {
             enabled(&mut s),
             [true, true, false, false, false, false, false]
         );
+    }
+
+    #[test]
+    fn accuracy_path_bridges_adjacent_merged_span_linearly_and_hover_labels_it() {
+        let mk = |lo: f64, hi: f64, y: f64, merged: bool| CountPoint {
+            t: 0.5 * (lo + hi),
+            rate_t: 0.5 * (lo + hi),
+            accuracy: Some(y),
+            rate: Some(if merged { 5.0 } else { 4.0 }),
+            hits: 8,
+            shots: 10,
+            start_s: lo,
+            end_s: hi,
+            rate_start_s: lo,
+            rate_end_s: hi,
+            cell_lo: lo,
+            cell_hi: hi,
+            is_merged_span: merged,
+            window_uses_merged: merged,
+            is_opening_blind: false,
+            quality: CountQuality::Observed,
+        };
+        let pts = vec![
+            mk(0., 1., 60., false),
+            mk(1., 2., 70., false),
+            mk(2., 4., 80., true),
+            mk(4., 5., 90., false),
+            mk(5., 6., 85., false),
+        ];
+        let path = accuracy_path(&pts, 600., 6.);
+        assert!(path.iter().all(|(_, v)| v.is_some()));
+        assert!(path.iter().any(|&(t, v)| (t - 3.0).abs() < 1e-6 && v == Some(80.)));
+        assert!(path.iter().all(|&(t, _)| t <= 1.5 || t >= 3.0 || (t - 3.0).abs() < 1e-6));
+
+        let m = Model {
+            counts: pts,
+            count_source: CountSeriesSource::OfficialPerf {
+                merged_span_count: 1,
+                suffix_recovered: false,
+                fallback: None,
+            },
+            ..Default::default()
+        };
+        let mut state = PerfCurveUiState::default();
+        state.extra.fire_rate = true;
+        let zh = hover(UiLang::Zh, &state, &m, References::default(), 3.0).join("\n");
+        let en = hover(UiLang::En, &state, &m, References::default(), 3.0).join("\n");
+        assert!(zh.contains("官方合并"), "{zh}");
+        assert!(en.contains("reconciled"), "{en}");
     }
 }

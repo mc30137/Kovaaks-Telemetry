@@ -694,13 +694,6 @@ pub(super) fn dock(
     }
 }
 
-fn key(row: &HistoryRunRow) -> egui::Id {
-    egui::Id::new(("score-stint-focus", &row.id))
-}
-pub(super) fn focus(ui: &egui::Ui, row: &HistoryRunRow, r: &Review) -> Option<(usize, usize)> {
-    cards::focus(ui, r, row.epoch_ms, key(row))
-}
-
 #[cfg(test)]
 pub(super) fn render(
     ui: &mut egui::Ui,
@@ -708,7 +701,7 @@ pub(super) fn render(
     row: &HistoryRunRow,
     r: Option<&Review>,
     frame: Option<&CelebrationFrame>,
-) -> Option<(usize, usize)> {
+) {
     feedback(ui, lang, row, r, frame, None, true, &mut None)
 }
 
@@ -722,14 +715,14 @@ pub(super) fn feedback(
     f1_reveal: Option<&F1RevealFrame>,
     show_dock: bool,
     focused: &mut Option<usize>,
-) -> Option<(usize, usize)> {
+) {
     let Some(r) = r else {
         ui.weak(tr(
             lang,
             "历史分段需要同设置、计时和结算分均可核对的完整对局。",
             "Sector history needs matching settings, verified timing and a reconciled final score.",
         ));
-        return None;
+        return;
     };
     if show_dock {
         dock(ui, lang, r, frame, f1_reveal, focused);
@@ -742,12 +735,9 @@ pub(super) fn feedback(
             UiLang::En => format!("{} prior matched runs; pace colors need 3.", r.prior),
         });
     }
-    let key = key(row);
-    let mut selected = if f1_reveal.is_some_and(|f| !f.final_locked) {
-        None
-    } else {
-        cards::render(ui, lang, r, row.epoch_ms, key, focused)
-    };
+    if f1_reveal.is_none_or(|f| f.final_locked) {
+        cards::render(ui, lang, r, row.epoch_ms);
+    }
     egui::CollapsingHeader::new(tr(lang,"纪录来源与长期趋势说明","Record sources and long-term trends"))
         .icon(|ui,t,resp|{
             let paint=if t>0.5{crate::gui::widgets::paint_caret_down}else{crate::gui::widgets::paint_caret_right};
@@ -760,16 +750,7 @@ pub(super) fn feedback(
             if let Some(text) = event_text(lang, r, overall) {
                 ui.label(text);
             }
-            if cards::drawable_range(overall, row.epoch_ms).is_some() && ui.selectable_label(
-                selected == Some((overall.start, overall.end)),
-                tr(lang, "定位整局", "Locate full run"),
-            ).clicked() {
-                *focused=None;
-                ui.ctx().request_repaint();
-                let range = (overall.start, overall.end);
-                ui.ctx().data_mut(|d| d.insert_temp(key, range));
-                selected = Some(range);
-            }
+
         }
         ui.weak(match lang{
             UiLang::Zh=>format!("以下为截至本局的三项纪录来源（含本局，共 {} 局）。",r.prior+1),
@@ -814,7 +795,6 @@ pub(super) fn feedback(
         });
         inspect_progress(ui,lang,r);
     }));
-    selected
 }
 
 #[cfg(test)]

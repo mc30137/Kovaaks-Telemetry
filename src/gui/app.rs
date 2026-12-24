@@ -2413,6 +2413,7 @@ impl KovaaksCoachApp {
                                             super::official_detail::References {
                                                 prior: prior_accuracy.as_deref(),
                                                 view: None,
+                                                local_counts: None,
                                             },
                                             focus,
                                         )
@@ -2748,6 +2749,23 @@ impl KovaaksCoachApp {
                                     } else {
                                         None
                                     };
+                                    let local_counts = self
+                                        .selected_session_path
+                                        .as_deref()
+                                        .zip(self.current_report.as_ref())
+                                        .zip(self.current_replay.as_ref())
+                                        .and_then(|((path, rep), r)| {
+                                            r.count_timeline.as_ref()?;
+                                            let record = self
+                                                .official_history
+                                                .chart_record(perf_row.chart_perf_path()?)?;
+                                            Some(super::official_detail::local_counts::LocalCountContext {
+                                                loaded_path: path,
+                                                report: rep,
+                                                replay: r,
+                                                record,
+                                            })
+                                        });
                                     super::official_detail::render_metrics(
                                         ui,
                                         lang,
@@ -2763,6 +2781,7 @@ impl KovaaksCoachApp {
                                         super::official_detail::References {
                                             prior: prior_accuracy.as_deref(),
                                             view,
+                                            local_counts,
                                         },
                                         focus,
                                     )
@@ -3195,6 +3214,7 @@ impl eframe::App for KovaaksCoachApp {
 
         // 非对局状态：低频检查后台新导出报告、官方历史扫描结果并按需更新同项目聚合视图
         if self.official_history.poll_updates() {
+            super::official_detail::invalidate_selected_metrics(ctx);
             self.rebuild_history_rows();
         }
         self.check_auto_exported_session(latest_exported);

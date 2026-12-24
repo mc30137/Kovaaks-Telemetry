@@ -1,7 +1,14 @@
 //! Read-only chart model. Build once per selected certified source; never derive new packets.
-use super::{counts, spm};
-use crate::collector::perf_watcher::{PerfChartBin, PerfDecodedRun};
+use super::{
+    counts,
+    local_counts::{self, CountSeriesSource, LocalCountContext},
+    spm,
+};
+use crate::collector::perf_watcher::{
+    PerfChartBin, PerfDecodedRun, PerfMergedCountCandidate, TickCoverage,
+};
 use crate::gui::official_history::HistoryRunRow;
+use crate::types::LocalCountTimeline;
 use eframe::egui;
 use std::sync::Arc;
 
@@ -21,15 +28,66 @@ pub(super) struct Model {
     pub bounds: (f32, f32),
     pub rate_max: f32,
     pub rate_p98: f32,
+    pub count_source: CountSeriesSource,
 }
 impl Model {
-    pub fn build(d: &PerfDecodedRun, r: &HistoryRunRow) -> Self {
+    pub fn build(
+        d: &PerfDecodedRun,
+        r: &HistoryRunRow,
+        local_ctx: Option<LocalCountContext<'_>>,
+    ) -> Self {
         let verified = spm::official_clock_and_bins(d, r);
         let e = &d.chart_clock;
         let duration = e.verified_end_s.filter(|v| {
             v.is_finite() && *v > 0.0 && !e.paused && d.summary.perf_file_matched && !r.is_synthetic
         });
-        let counts = counts::series(d, d.chart_clock.verified_end_s);
+        let (counts, cumulative, count_source) = match local_ctx
+            .and_then(|ctx| ctx.replay.count_timeline.as_deref().map(|tl| (ctx, tl)))
+        {
+            Some((ctx, tl)) => match local_counts::verify_and_project(r, d, ctx, tl) {
+                Ok(proj) => (proj.counts, proj.cumulative, proj.source),
+                Err(reason) => {
+                    eprintln!(
+                        "[LocalCounts] fallback to P0 official .perf ({}): {:?}",
+                        r.scenario_name, reason
+                    );
+                    let counts = counts::series(d, d.chart_clock.verified_end_s);
+                    let merged = counts.iter().filter(|p| p.is_merged_span).count();
+                    let cumulative = counts::cumulative(d);
+                    let has_gap_break =
+                        cumulative.windows(2).any(|w| w[0].1.is_some() && w[1].1.is_none());
+                    let suffix_recovered =
+                        has_gap_break && cumulative.last().is_some_and(|p| p.1.is_some());
+                    (
+                        counts,
+                        cumulative,
+                        CountSeriesSource::OfficialPerf {
+                            merged_span_count: merged,
+                            suffix_recovered,
+                            fallback: Some(reason),
+                        },
+                    )
+                }
+            },
+            None => {
+                let counts = counts::series(d, d.chart_clock.verified_end_s);
+                let merged = counts.iter().filter(|p| p.is_merged_span).count();
+                let cumulative = counts::cumulative(d);
+                let has_gap_break =
+                    cumulative.windows(2).any(|w| w[0].1.is_some() && w[1].1.is_none());
+                let suffix_recovered =
+                    has_gap_break && cumulative.last().is_some_and(|p| p.1.is_some());
+                (
+                    counts,
+                    cumulative,
+                    CountSeriesSource::OfficialPerf {
+                        merged_span_count: merged,
+                        suffix_recovered,
+                        fallback: None,
+                    },
+                )
+            }
+        };
         let rate_max = counts.iter().filter_map(|p| p.rate).fold(1f64, f64::max) as f32;
         let mut rates = counts.iter().filter_map(|v| v.rate).collect::<Vec<_>>();
         rates.sort_by(f64::total_cmp);
@@ -40,9 +98,10 @@ impl Model {
         let mut out = Self {
             duration,
             counts,
-            cumulative: counts::cumulative(d),
+            cumulative,
             rate_max,
             rate_p98,
+            count_source,
             bounds: (0., 1.),
             ..Self::default()
         };
@@ -169,19 +228,65 @@ struct TimingEvidence {
     hit_conflict: bool,
     fired: u32,
     hits: u32,
+    tick_coverage: TickCoverage,
+    counts_reconciled_no_pause: bool,
+    local_replay_seq_id: Option<u64>,
+    local_schema_version: u16,
+    local_total_fired: u32,
+    local_total_hit: u32,
+    local_duration_ms: u32,
+    official_kills: u32,
+    csv_kills_len: usize,
 }
 #[derive(Clone)]
 struct Memo {
     id: egui::Id,
     bins: Arc<[PerfChartBin]>,
+    merged_candidates: Arc<[PerfMergedCountCandidate]>,
+    local_timeline: Option<Arc<LocalCountTimeline>>,
     flags: TimingEvidence,
     result: Arc<Model>,
 }
-pub(super) fn cached(ui: &egui::Ui, d: &PerfDecodedRun, r: &HistoryRunRow) -> Arc<Model> {
-    let k = egui::Id::new("settlement-metrics/selected/v1");
+const CACHE_KEY: &str = "settlement-metrics/selected/v2";
+
+/// CSV scan results can replace timestamps without changing their count. A
+/// generation changes only when a scan publishes, never on each repaint.
+pub(super) fn invalidate(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Memo>(egui::Id::new(CACHE_KEY)));
+}
+pub(super) fn cached(
+    ui: &egui::Ui,
+    d: &PerfDecodedRun,
+    r: &HistoryRunRow,
+    local_ctx: Option<LocalCountContext<'_>>,
+) -> Arc<Model> {
+    let k = egui::Id::new(CACHE_KEY);
     let id = egui::Id::new(&r.id);
     let e = &d.chart_clock;
     let s = &d.summary;
+    let local_tl = local_ctx.and_then(|c| c.replay.count_timeline.clone());
+    let (local_replay_seq_id, local_schema_version, local_total_fired, local_total_hit, local_duration_ms, official_kills, csv_kills_len) =
+        match (local_ctx, local_tl.as_deref()) {
+            (Some(ctx), Some(tl)) => (
+                Some(ctx.replay.sequence_id),
+                tl.schema_version,
+                tl.clock.total_fired,
+                tl.clock.total_hit,
+                tl.duration_ms,
+                ctx.record.summary.official_kills,
+                ctx.record.summary.csv_kill_timestamps_ms.len(),
+            ),
+            (Some(ctx), None) => (
+                Some(ctx.replay.sequence_id),
+                0,
+                0,
+                0,
+                0,
+                ctx.record.summary.official_kills,
+                ctx.record.summary.csv_kill_timestamps_ms.len(),
+            ),
+            (None, _) => (None, 0, 0, 0, 0, s.official_kills, s.csv_kill_timestamps_ms.len()),
+        };
     let flags = TimingEvidence {
         end: e.verified_end_s.map(f64::to_bits),
         score_clock: e.score_clock_ok,
@@ -194,19 +299,40 @@ pub(super) fn cached(ui: &egui::Ui, d: &PerfDecodedRun, r: &HistoryRunRow) -> Ar
         hit_conflict: e.hits_conflict,
         fired: s.official_shots_fired,
         hits: s.official_shots_hit,
+        tick_coverage: d.tick_coverage,
+        counts_reconciled_no_pause: e.counts_reconciled_no_pause,
+        local_replay_seq_id,
+        local_schema_version,
+        local_total_fired,
+        local_total_hit,
+        local_duration_ms,
+        official_kills,
+        csv_kills_len,
+    };
+    let tl_eq = |a: &Option<Arc<LocalCountTimeline>>, b: &Option<Arc<LocalCountTimeline>>| match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
     };
     if let Some(c) = ui.ctx().data(|a| a.get_temp::<Memo>(k)) {
-        if c.id == id && c.flags == flags && Arc::ptr_eq(&c.bins, &e.bins) {
+        if c.id == id
+            && c.flags == flags
+            && Arc::ptr_eq(&c.bins, &e.bins)
+            && Arc::ptr_eq(&c.merged_candidates, &e.merged_count_candidates)
+            && tl_eq(&c.local_timeline, &local_tl)
+        {
             return c.result;
         }
     }
-    let result = Arc::new(Model::build(d, r));
+    let result = Arc::new(Model::build(d, r, local_ctx));
     ui.ctx().data_mut(|a| {
         a.insert_temp(
             k,
             Memo {
                 id,
                 bins: e.bins.clone(),
+                merged_candidates: e.merged_count_candidates.clone(),
+                local_timeline: local_tl,
                 flags,
                 result: result.clone(),
             },

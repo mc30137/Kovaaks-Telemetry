@@ -2248,6 +2248,7 @@ mod tests {
             events: vec![],
             is_truncated_window: false,
             map_boxes: vec![],
+            count_timeline: None,
         };
         let labels = |report: &AiCoachSessionReport, data: &SessionReplayData| {
             let seq = ReplaySequence::build(data);

@@ -29,10 +29,14 @@ use crate::gui::motion::{self, MotionTokens};
 use crate::gui::score_sectors::{local_pace::LocalPaceReason, Pace, Review};
 
 pub(crate) mod counts;
+pub(crate) mod local_counts;
 pub(crate) mod spm;
 pub(crate) mod pb;
 pub(crate) mod view_speed;
 mod metric_model;
+pub(super) fn invalidate_selected_metrics(ctx: &egui::Context) {
+    metric_model::invalidate(ctx);
+}
 mod metric_plot;
 pub(crate) use metric_plot::References;
 mod accuracy_path;
@@ -855,14 +859,13 @@ pub(crate) fn render_metrics(
 
         let (changed, emphasis) = metric_plot::legend(ui, ui_state, lang);
         action.settings_changed |= changed;
-        let model = metric_model::cached(ui, decoded, row);
+        let model = metric_model::cached(ui, decoded, row, refs.local_counts);
         let review=review.filter(|_|!ui_state.score_review_pending);
         let dock=review.is_some() && ui_state.mode==ScoreCurveMode::Record;
         let sector=focused_sector.filter(|_|dock).and_then(|i|review?.sectors.get(i)).map(|v|(v.start,v.end));
-        let focus=sector.or_else(||review.filter(|_|ui_state.show_score && !(opt_in_kills && active_hl.is_some())).and_then(|r|score_feedback::focus(ui,row,r)));
         let gap=ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y=0.;
-        paint_perf_curve_canvas(ui,lang,&model,span_sec,ui_state,active_hl,review,focus,egui::Id::new(&row.id),celebration,f1_reveal,refs,emphasis);
+        paint_perf_curve_canvas(ui,lang,&model,span_sec,ui_state,active_hl,review,sector,egui::Id::new(&row.id),celebration,f1_reveal,refs,emphasis);
         ui.spacing_mut().item_spacing.y=gap;
         if ui_state.score_review_pending {
             ui.weak(tr(lang,"正在比较同条件的历史对局…","Comparing matching historical runs…"));
@@ -1162,7 +1165,7 @@ fn paint_perf_curve_canvas(
     ui_state: &PerfCurveUiState,
     active_hl: Option<&WindowHighlight>,
     review: Option<&Review>,
-    focus: Option<(usize, usize)>,
+    selected_fixed_sector: Option<(usize, usize)>,
     run_id: egui::Id,
     celebration: Option<&CelebrationFrame>,
     f1_reveal: Option<&F1RevealFrame>,
@@ -1180,12 +1183,6 @@ fn paint_perf_curve_canvas(
         MotionTokens::CARD_UPDATE_SEC,
     );
     let regular = 1. - celebration.map_or(0., |f| f.score_purple);
-    let record = review.and_then(|r| r.record_stint.as_ref()).filter(|h| {
-        h.kind == crate::gui::score_sectors::HighlightKind::AllTime
-            && h.start < h.end
-            && h.end <= span_sec as usize
-            && f1_reveal.is_none_or(|f| f.finished || h.end as f64 <= f.t)
-    });
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(
             ui.available_width().max(0.0),
@@ -1343,16 +1340,16 @@ fn paint_perf_curve_canvas(
         }
     }
 
-    // Neutral bracket + light backdrop, drawn underneath both data series.
-    // Edges straddle bucket centers; even a single last-second record stays visible.
+    // Only a deliberately selected S1/S2/S3 may draw a bracket.
+    // Score achievements remain in their cards, not as a persistent plot overlay.
     {
-        if let Some((a, b)) = focus.filter(|(a, b)| a < b && (*b as f64) <= axis_time + 1e-6
+        if let Some((a, b)) = selected_fixed_sector.filter(|(a, b)| a < b && (*b as f64) <= axis_time + 1e-6
                     && f1_reveal.is_none_or(|f| f.finished || *b as f64 <= f.t)) {
             let (x0, x1) = (boundary(a), boundary(b));
             let band = Rect::from_min_max(Pos2::new(x0, plot.top()), Pos2::new(x1, plot.bottom()));
             let entry = motion::ease_out_cubic(motion::reveal_progress(
                 ui.ctx(),
-                ui.make_persistent_id("focus-entry"),
+                ui.make_persistent_id("fixed-sector-entry"),
                 run_id,
                 MotionTokens::RUN_SWITCH_SEC,
             ));
@@ -1730,9 +1727,8 @@ fn paint_perf_curve_canvas(
         lines.push(tr(lang, "该时段尚未揭晓", "Not yet revealed").to_string());
     } else {
     lines.extend(metric_plot::hover(lang, ui_state, m, refs, cursor_t));
-    if has_score_series && ui_state.show_score {
+    if has_score_series && ui_state.show_score && is_perf {
         let sec = target_sec as usize;
-        if is_perf {
             if let Some(p) = local(sec).filter(|p| f1_reveal.is_none_or(|f| f.finished || p.win_end as f64 <= f.t)) {
                 let label = p
                     .pace
@@ -1777,28 +1773,9 @@ fn paint_perf_curve_canvas(
                     .into(),
                 );
             }
-        } else if let Some(h) = record.filter(|h| h.start <= sec && sec < h.end) {
-            lines.push(format!(
-                "{} · {}–{}s ({}s)",
-                tr(lang, "历史同期最佳", "All-time best"),
-                h.start,
-                h.end,
-                h.end - h.start
-            ));
-            lines.push(format!(
-                "{} {:.2} · {} {:.2}",
-                tr(lang, "区间得分", "Points"),
-                h.score,
-                tr(lang, "原纪录", "Prior best"),
-                h.reference
-            ));
-                lines.push(format!(
-                    "{} {:+.2}",
-                    tr(lang, "提升", "Gain"),
-                    h.score - h.reference
-                ));
-            }
-        }
+
+    }
+
     }
 
     let mut hud = painter.clone();
@@ -2111,7 +2088,7 @@ mod tests {
     fn count_hover_keeps_a_silent_bin_and_a_gap_distinct() {
         let d = decoded_with(vec![bucket(0,2,2,0,3.),bucket(1,0,0,0,0.),bucket(3,4,3,1,7.5)],4.,1.);
         let row=mk_row(RunId::Official("test".into()),"test",0,10.5,DisplaySourceBadge::OfficialPerf);
-        let model=metric_model::Model::build(&d,&row);
+        let model=metric_model::Model::build(&d,&row,None);
         let state=PerfCurveUiState{show_score:false,extra:crate::gui::settings::MetricPreferences{fire_rate:true,..Default::default()},..Default::default()};
         let hover=|t|metric_plot::hover(UiLang::En,&state,&model,References::default(),t).join(" ");
         assert!(hover(1.5).contains("no fire") && hover(1.5).contains("0.00/s"));
@@ -2126,7 +2103,7 @@ mod tests {
         let mut d=decoded_with((0..6).map(|i|bucket(i,4,2,0,1.)).collect(),6.,1.);
         d.chart_clock.score_clock_ok=false;
         let r=mk_row(RunId::Official("test".into()),"test",0,6.,DisplaySourceBadge::OfficialPerf);
-        let m=metric_model::Model::build(&d,&r);
+        let m=metric_model::Model::build(&d,&r,None);
         assert_eq!(m.duration,Some(6.));
         assert!(m.thirds().unwrap().iter().all(|x|x.2.is_none()));
         assert!(m.spm.is_empty() && m.score.is_empty() && m.counts.iter().any(|x|x.accuracy==Some(50.)));
@@ -2136,7 +2113,7 @@ mod tests {
     fn equal_axis_real_score_is_two_thirds_of_1200_peak_for_800_points(){
         let d=decoded_with((0..60).map(|i|bucket(i,3,2,0,if i<20 {20.}else{10.})).collect(),60.,1.);
         let r=mk_row(RunId::Official("test".into()),"test",0,800.,DisplaySourceBadge::OfficialPerf);
-        let m=metric_model::Model::build(&d,&r);
+        let m=metric_model::Model::build(&d,&r,None);
         let final_score=spm::equivalent_score(m.exact_at(60.).unwrap(),60.).unwrap();
         let peak=m.spm.iter().filter_map(|(_,v)| v.map(|x| x.value)).fold(f64::NEG_INFINITY,f64::max);
         assert_eq!(m.bounds.0,0.);
@@ -2150,7 +2127,7 @@ mod tests {
         for t in [3,4]{
             let d=decoded_with((0..t).map(|i|bucket(i,1,1,0,1.)).collect(),f64::from(t),1.);
             let r=mk_row(RunId::Official("test".into()),"test",0,t as f32,DisplaySourceBadge::OfficialPerf);
-            let m=metric_model::Model::build(&d,&r);
+            let m=metric_model::Model::build(&d,&r,None);
             for (a,b,delta) in m.thirds().unwrap(){assert!((b-a-f64::from(t)/3.).abs()<1e-8);
                 assert_eq!(delta, if t==3 {Some(1.)}else{None});
             }
@@ -2500,7 +2477,7 @@ mod tests {
         motion::sync_context_config(&ctx, false);
         let decoded = decoded_with((0..60).map(|i| bucket(i, 1, 1, 0, 1.)).collect(), 60., 1.);
         let row=mk_row(RunId::Official("test".into()),"test",0,60.,DisplaySourceBadge::OfficialPerf);
-        let model=metric_model::Model::build(&decoded,&row);
+        let model=metric_model::Model::build(&decoded,&row,None);
         let mut review = sample_score_review();
         let h = review.record_stint.as_mut().unwrap();
         h.start = 59;
@@ -2562,7 +2539,7 @@ mod tests {
         };
         use ScoreCurveMode::*;
         let (labels, glow, gray) = frame(Record, 59, &review);
-        assert!(!glow && !gray && labels.contains("Prior best"));
+        assert!(!glow && !gray && !labels.contains("Prior best"));
         assert!(!frame(Record, 58, &review).0.contains("Prior best"));
         let (labels, glow, gray) = frame(Performance, 20, &review);
         assert!(!glow && gray && labels.contains("18–23s") && labels.contains("Aligned mean"));
@@ -2697,6 +2674,8 @@ mod tests {
         motion::sync_context_config(&ctx, false);
         let mut review = sample_score_review();
         review.local_pace.clear();
+        review.record_stint.as_mut().unwrap().start = 24;
+        review.record_stint.as_mut().unwrap().end = 55;
         let row = mk_row(
             RunId::Official("dock".into()),
             "QA",
@@ -2763,6 +2742,12 @@ mod tests {
         assert_eq!(canvas.height(), 306.);
         assert_eq!(dock.top(), canvas.bottom());
         assert_eq!(rects(&out, Color32::from_rgb(44, 49, 61)).len(), 30);
+        // The obsolete automatic 24–55s record used to paint a full-height
+        // accent rect and top bracket. The ordinary score fill is a mesh,
+        // not this rectangular selection. Only a deliberate dock click opts in.
+        let bands = |out: &egui::FullOutput| rects(out, palette::accent_soft(28))
+            .into_iter().filter(|r| r.height() > canvas.height() * 0.7).count();
+        assert_eq!(bands(&out), 0);
         let pos = dock.center();
         for expected in [Some(1), None] {
             for pressed in [true, false] {
@@ -2782,7 +2767,9 @@ mod tests {
                     assert_eq!(selected, expected);
                 }
             }
+            assert_eq!(bands(&frame(vec![], record).0), usize::from(expected.is_some()));
         }
+        assert_eq!(bands(&frame(vec![], record).0), 0);
         let (performance, _) = frame(vec![], ScoreCurveMode::Performance);
         assert_eq!(rects(&performance, palette::BG_CANVAS)[0].height(), 450.);
         assert!(rects(&performance, palette::BG_DOCK).is_empty());
@@ -2967,7 +2954,7 @@ mod tests {
     }
 
     #[test]
-    fn competitive_feedback_focus_and_evidence_follow_the_selected_run() {
+    fn competitive_feedback_keeps_evidence_without_obsolete_range_controls() {
         use crate::gui::score_sectors::{Highlight, HighlightKind, progress::{Metric, MetricKind}};
         let mut r=sample_score_review();
         r.highlights.push(Highlight{kind:HighlightKind::Recent,start:1,end:2,score:5.,reference:4.,at:5000,source:None,n:20});
@@ -2981,36 +2968,27 @@ mod tests {
             r.progress.metrics.push(Metric{kind,before:10.,after:11.,reference,reference_count:if reference.is_some(){10}else{0},improved:false,announce:false});
         }
         let row=mk_row(RunId::Official("synthetic-first".into()),"QA",5000,60.,DisplaySourceBadge::OfficialPerf);
-        let other=mk_row(RunId::Official("synthetic-other".into()),"QA",9000,60.,DisplaySourceBadge::OfficialPerf);
         for lang in [UiLang::Zh,UiLang::En] {
             let ctx=egui::Context::default();
             configure_visuals_and_fonts(&ctx);
             let render=|events:Vec<egui::Event>,row:&HistoryRunRow| {
-                let mut focus=None;
                 let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(370.,1700.))),events,..Default::default()},|ctx|{
                     egui::CentralPanel::default().show(ctx,|ui|{
-                        focus=score_feedback::render(ui,lang,row,Some(&r),None);
+                        score_feedback::render(ui,lang,row,Some(&r),None);
                     });
                 });
                 let labels=out.shapes.iter().filter_map(|s|match &s.shape{
                     egui::Shape::Text(t)=>Some((t.galley.text().to_string(),t.galley.rect.translate(t.pos.to_vec2()).center())),_=>None
                 }).collect::<Vec<_>>();
-                (focus,labels)
+                labels
             };
-            let (_, _)=render(vec![],&row);
-            let (default,labels)=render(vec![],&row);
-            assert_eq!(default,Some((40,60)));
-            let buttons:Vec<_>=labels.iter().filter(|(s,_)|s==tr(lang,"在曲线上定位","Locate on curve")).collect();
-            assert_eq!(buttons.len(),2);
-            let pos=buttons[1].1;
-            let click=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
-            render(vec![egui::Event::PointerMoved(pos),click(true)],&row);
-            let (selected,_)=render(vec![click(false)],&row);
-            assert_eq!(selected,Some((1,2)), "second real button must focus its 1s interval");
-            assert_eq!(render(vec![],&other).0,None, "a different run must not inherit the old interval");
+            render(vec![],&row);
+            let labels=render(vec![],&row);
+            assert!(!labels.iter().any(|(s,_)|s==tr(lang,"在曲线上定位","Locate on curve")));
             ctx.memory_mut(|m|m.set_everything_is_visible(true));
-            let _=render(vec![],&row);
-            let (_,expanded)=render(vec![],&row);
+            render(vec![],&row);
+            let expanded=render(vec![],&row);
+            assert!(!expanded.iter().any(|(s,_)|s==tr(lang,"定位整局","Locate full run")));
             let text=expanded.iter().map(|(s,_)|s.as_str()).collect::<Vec<_>>().join("\n");
             for need in [tr(lang,"巅峰维持时间","Peak hold"),tr(lang,"得分下限","Score floor"),
                 tr(lang,"得分离散度","Score spread"),tr(lang,"高分复现率","High-score repeat rate"),
@@ -3166,14 +3144,14 @@ mod tests {
         }
     }
     #[test]
-    fn overlapping_winning_evidence_shares_a_card_and_retains_exact_localized_focus() {
+    fn overlapping_winning_evidence_shares_a_card_without_range_overlay_controls() {
         use crate::gui::score_sectors::HighlightKind;
         let row = mk_row(RunId::Official("shared-stint".into()), "QA", 5000, 60., DisplaySourceBadge::OfficialPerf);
         for lang in [UiLang::Zh, UiLang::En] {
             // The all-time record is 40–60. Test identical, exactly 75%, below 75%, and disjoint.
-            for (win, merged, separate_link) in [
-                ((40, 60), true, false), ((45, 60), true, true),
-                ((46, 60), false, false), ((11, 18), false, false),
+            for (win, merged) in [
+                ((40, 60), true), ((45, 60), true),
+                ((46, 60), false), ((11, 18), false),
             ] {
                 let mut r = synthetic_pb();
                 let w = r.winning_sector.as_mut().unwrap();
@@ -3187,39 +3165,33 @@ mod tests {
                 let ctx = egui::Context::default();
                 configure_visuals_and_fonts(&ctx);
                 let draw = |events| {
-                    let mut focus = None;
                     let frame = ctx.run(egui::RawInput { events,
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(820., 1800.))),
                         ..Default::default()
                     }, |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            focus = score_feedback::render(ui, lang, &row, Some(&r), None);
+                            score_feedback::render(ui, lang, &row, Some(&r), None);
                         });
                     });
                     let labels: Vec<_> = frame.shapes.into_iter().filter_map(|s| match s.shape {
                         egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.galley.rect.translate(t.pos.to_vec2()).center())),
                         _ => None,
                     }).collect();
-                    (focus, labels)
+                    labels
                 };
                 draw(vec![]);
-                let (focus, labels) = draw(vec![]);
-                assert_eq!(focus, Some((40, 60)));
+                let labels = draw(vec![]);
                 let all = labels.iter().map(|(s,_)| s.as_str()).collect::<Vec<_>>().join("\n");
                 assert!(all.contains(tr(lang,"历史赛段新纪录","New all-time stint")));
                 assert!(all.contains(tr(lang,"制胜赛段","Winning sector")) && all.contains("66.7%"));
                 assert!(all.contains(tr(lang,"近期赛段新纪录","New recent stint")));
                 assert_eq!(all.contains(tr(lang,"卓越赛段","Exceptional stint")), merged,
                     "a separate winning sector takes a slot; a merged one leaves room");
-                assert_eq!(labels.iter().filter(|(s,_)| s == tr(lang,"在曲线上定位","Locate on curve")).count(), 3);
-                let distinct = labels.iter().find(|(s,_)| s == tr(lang,"定位制胜赛段","Locate winning sector"));
-                assert_eq!(distinct.is_some(), separate_link);
-                if let Some((_,pos)) = distinct {
-                    let click = |pressed| egui::Event::PointerButton { pos: *pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-                    draw(vec![egui::Event::PointerMoved(*pos),click(true)]);
-                    assert_eq!(draw(vec![click(false)]).0, Some(win));
-                    assert_eq!(draw(vec![]).0, Some(win));
-                }
+                assert!(!labels.iter().any(|(s,_)|
+                    s == tr(lang,"在曲线上定位","Locate on curve") ||
+                    s == tr(lang,"定位制胜赛段","Locate winning sector")
+                ));
+
             }
         }
     }
@@ -3347,4 +3319,241 @@ mod tests {
         );
     }
 
+    #[test]
+    fn t7_p2_local_with_p0_pb_overlay_cache_invalidation_and_fallback_badge() {
+        use crate::collector::perf_watcher::chart_clock::PerfChartBin;
+        use crate::gui::official_detail::local_counts::{
+            CountClockTier, CountSeriesSource, LocalCountContext, LocalFallbackReason,
+        };
+        use crate::gui::official_history::{
+            compute_capabilities, official_stem_tag20, OfficialRunRecord, RunEvidence,
+        };
+        use crate::gui::replay_math::ReplaySequence;
+        use crate::types::{
+            count_sample_flags, AiCoachSessionReport, CountDeltaTuple, LocalClockEvidence,
+            LocalCountSegment, LocalCountTimeline, LocalOpeningBaseline, SessionReplayData,
+            COUNT_TIMELINE_SCHEMA_VERSION,
+        };
+        use std::sync::Arc;
+
+        let tag = official_stem_tag20("t7 - Challenge - #1");
+        let p = PathBuf::from(format!("scene_{tag}_100001.json"));
+        let name = "T7Scenario";
+        let mut samples = vec![CountDeltaTuple(0, 0, 0, count_sample_flags::SEGMENT_START)];
+        let mut bins = Vec::new();
+        let mut lf = 0u32;
+        let mut lh = 0u32;
+        for sec in 0..20u32 {
+            let pf = 10 + (sec % 7) * 2;
+            let ph = (pf * (5 + (sec % 4))) / 10;
+            for k in 0..pf {
+                let frac = k as f64 / (pf - 1) as f64;
+                let t_local = (sec as f64 * 1000.0 + 5.0 + frac * 990.0).round() as u32;
+                lf += 1;
+                lh += u32::from((k + 1) * ph / pf > k * ph / pf);
+                samples.push(CountDeltaTuple(t_local, lf, lh, count_sample_flags::COUNTER_CHANGE));
+            }
+            bins.push(PerfChartBin {
+                start_s: sec as f64,
+                end_s: (sec + 1) as f64,
+                fired: pf,
+                hits: ph,
+                ..Default::default()
+            });
+        }
+        samples.push(CountDeltaTuple(20_000, lf, lh, count_sample_flags::SEGMENT_END));
+        let tl = LocalCountTimeline {
+            schema_version: COUNT_TIMELINE_SCHEMA_VERSION,
+            source_hz: 500,
+            duration_ms: 20_000,
+            is_beam_tracking: true,
+            opening_baseline: LocalOpeningBaseline::default(),
+            clock: LocalClockEvidence {
+                session_start_utc_ms: 100_001_000,
+                trim_head_ms: 0,
+                kill_timestamps_ms: vec![],
+                total_fired: lf,
+                total_hit: lh,
+                max_frame_dt_ms: 4,
+            },
+            segments: vec![LocalCountSegment {
+                segment_id: 0,
+                start_ms: 0,
+                end_ms: 20_000,
+                base_fired: 0,
+                base_hit: 0,
+                samples,
+            }],
+            held_spans: vec![],
+            invalid_spans: vec![],
+        };
+        let evidence = RunEvidence {
+            telemetry_path: Some(p.clone()),
+            perf_path: Some("t7.perf".into()),
+            csv_path: Some("t7.csv".into()),
+            has_replay_sidecar: true,
+        };
+        let row = HistoryRunRow {
+            id: RunId::Telemetry(p.clone()),
+            scenario_name: name.into(),
+            scenario_key: crate::gui::data::normalize_scenario_key(name),
+            epoch_ms: 100_001_000,
+            date_label: String::new(),
+            date_day: String::new(),
+            score: 100.0,
+            accuracy_pct: Some(70.0),
+            kills_total: Some(0),
+            avg_ttk_ms: None,
+            duration_sec: Some(20.0),
+            cm_per_360: None,
+            is_empty_run: false,
+            is_synthetic: false,
+            badge: DisplaySourceBadge::Complete,
+            capabilities: compute_capabilities(DisplaySourceBadge::Complete, &evidence),
+            evidence,
+            telemetry_index: Some(0),
+        };
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = name.into();
+        report.session_meta.timestamp_utc = "1970-01-02T03:46:41Z".into();
+        report.session_meta.duration_sec = 20.0;
+        report.session_meta.integrity_check.perf_file_matched = true;
+        report.replay_file = Some(format!(
+            "{}.replay.json",
+            p.file_stem().unwrap().to_str().unwrap()
+        ));
+        let replay = ReplaySequence::build(&SessionReplayData {
+            scenario_name: name.into(),
+            session_start_utc_ms: 100_001_000,
+            duration_ms: 20_000,
+            count_timeline: Some(tl.clone()),
+            ..Default::default()
+        });
+        let mut decoded = PerfDecodedRun::default();
+        decoded.summary.perf_file_matched = true;
+        decoded.summary.scenario_name = name.into();
+        decoded.summary.official_score = 100.0;
+        decoded.summary.official_shots_fired = lf;
+        decoded.summary.official_shots_hit = lh;
+        decoded.time_scale = 1.0;
+        decoded.chart_clock.score_clock_ok = true;
+        decoded.chart_clock.verified_end_s = Some(20.0);
+        for b in &bins {
+            decoded.timeline.push(crate::collector::perf_watcher::PerfSecondBucket {
+                sec: b.start_s as u32,
+                shots_fired: b.fired,
+                shots_hit: b.hits,
+                ..Default::default()
+            });
+        }
+        decoded.chart_clock.bins = bins.into();
+
+        let mut summary = decoded.summary.clone();
+        summary.pauses = Some((0, 0.0));
+        summary.official_kills = 0;
+        summary.official_kills_verified = true;
+        let record = OfficialRunRecord {
+            verified_sectors: 0,
+            score_trace: None,
+            stem: "t7 - Challenge - #1".into(),
+            stem_tag20: tag,
+            scenario_name: name.into(),
+            scenario_key: crate::gui::data::normalize_scenario_key(name),
+            epoch_ms: 100_001_000,
+            perf_path: Some("t7.perf".into()),
+            csv_path: Some("t7.csv".into()),
+            summary,
+        };
+        let pb_prior = pb::PriorAccuracy {
+            points: Arc::new(counts::series(&decoded, Some(20.0))),
+            source: "PB".into(),
+            score: 120.0,
+        };
+
+        let egui_ctx = egui::Context::default();
+        configure_visuals_and_fonts(&egui_ctx);
+        let mut cached_p0 = None;
+        let mut cached_p2 = None;
+        let _ = egui_ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // First render without replay context -> P0 OfficialPerf
+                cached_p0 = Some(metric_model::cached(ui, &decoded, &row, None));
+                // Async replay arrives -> cache invalidates immediately and switches to P2 LocalHighRes
+                let lctx = LocalCountContext {
+                    loaded_path: &p,
+                    report: &report,
+                    replay: &replay,
+                    record: &record,
+                };
+                cached_p2 = Some(metric_model::cached(ui, &decoded, &row, Some(lctx)));
+                assert!(std::sync::Arc::ptr_eq(cached_p2.as_ref().unwrap(),
+                    &metric_model::cached(ui, &decoded, &row, Some(lctx))));
+                metric_model::invalidate(ui.ctx());
+                assert!(!std::sync::Arc::ptr_eq(cached_p2.as_ref().unwrap(),
+                    &metric_model::cached(ui, &decoded, &row, Some(lctx))));
+            });
+        });
+        let m0 = cached_p0.unwrap();
+        let m2 = cached_p2.unwrap();
+        assert!(matches!(m0.count_source, CountSeriesSource::OfficialPerf { fallback: None, .. }));
+        assert!(matches!(
+            m2.count_source,
+            CountSeriesSource::LocalHighRes {
+                tier: CountClockTier::CounterCorrelated,
+                step_ms: 100,
+                ..
+            }
+        ));
+
+        // Hover overlay distinguishes local current run vs official PB
+        let mut state = PerfCurveUiState::default();
+        state.extra.prior_accuracy = true;
+        state.extra.fire_rate = true;
+        state.show_cumulative_acc = true;
+        let refs = References {
+            prior: Some(&pb_prior),
+            view: None,
+            local_counts: None,
+        };
+        let zh = metric_plot::hover(UiLang::Zh, &state, &m2, refs, 10.0).join("\n");
+        let en = metric_plot::hover(UiLang::En, &state, &m2, refs, 10.0).join("\n");
+        assert!(zh.contains("· 本地") && zh.contains("· 官方"), "{zh}");
+        assert!(en.contains("· local") && en.contains("· official"), "{en}");
+
+        // Fallback run with ledger mismatch reports concrete reason and renders fallback badge
+        let mut bad_dec = decoded.clone();
+        bad_dec.summary.official_shots_fired += 1;
+        let lctx = LocalCountContext {
+            loaded_path: &p,
+            report: &report,
+            replay: &replay,
+            record: &record,
+        };
+        let m_fb = metric_model::Model::build(&bad_dec, &row, Some(lctx));
+        assert!(matches!(
+            m_fb.count_source,
+            CountSeriesSource::OfficialPerf {
+                fallback: Some(LocalFallbackReason::LedgerMismatch { .. }),
+                ..
+            }
+        ));
+        let out = egui_ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                metric_plot::source_note(ui, UiLang::Zh, &state, &m_fb, refs);
+            });
+        });
+        let text: String = out
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("已回退"), "{text}");
+    }
+
 }
+
+#[cfg(test)]
+mod count_corpus_tests;

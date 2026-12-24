@@ -242,6 +242,15 @@ impl Index {
         }
         let t = fresh.end?;
         d.chart_clock.verified_end_s = Some(t);
+        d.chart_clock.counts_reconciled_no_pause =
+            proof.reconciled_counts_no_pause && proof.chart_hash_matches && proof.chart_no_pause;
+        if d.tick_coverage == crate::collector::perf_watcher::TickCoverage::Unverified
+            && d.chart_clock.counts_reconciled_no_pause
+            && proof.chart_score_matches
+            && !d.chart_clock.has_multi_tick_gap
+        {
+            d.tick_coverage = crate::collector::perf_watcher::TickCoverage::Reconciled;
+        }
         let points = counts::series(&d, Some(t));
         if !points.iter().any(|p| p.accuracy.is_some()) {
             return None;

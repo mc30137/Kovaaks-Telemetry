@@ -201,6 +201,7 @@ fn frame(t_ms: f64, fired: u32, hit: u32, lmb: bool, bots: &[BotSnapshot]) -> Wo
         bots: [BotSnapshot::default(); 16],
         weapon_counter_valid: true,
         weapon_actor_id: 0,
+        ..Default::default()
     };
     for (i, b) in bots.iter().take(16).enumerate() {
         f.bots[i] = *b;

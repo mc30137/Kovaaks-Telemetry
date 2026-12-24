@@ -37,8 +37,10 @@ use crate::math::projection_3d::{
     detect_and_project_shots, project_aim_onto_bot, sightline_angle_deg,
 };
 use crate::types::{
-    replay_collider_kind, BotSnapshot, ReplayCombatEvent, ReplayFrameTuple, ReplayTargetMeta,
-    SessionReplayData, WorldFrameSnapshot, REPLAY_SCHEMA_VERSION,
+    count_sample_flags, replay_collider_kind, BotSnapshot, CountDeltaTuple, CounterReadQuality,
+    LocalClockEvidence, LocalCountSegment, LocalCountTimeline, LocalOpeningBaseline,
+    ReplayCombatEvent, ReplayFrameTuple, ReplayTargetMeta, SessionReplayData, WorldFrameSnapshot,
+    COUNT_TIMELINE_SCHEMA_VERSION, REPLAY_SCHEMA_VERSION,
 };
 
 /// 基础采样间隔：500 Hz（2 ms）抽取到 125 Hz（8 ms）
@@ -477,6 +479,13 @@ pub fn build_session_replay(
         .first()
         .map(|(_, p)| *p)
         .unwrap_or([0, 0, 0]);
+    let count_timeline = build_local_count_timeline(
+        frames,
+        session_start_utc_ms,
+        is_beam_tracking_session,
+        (0, 0),
+        0,
+    );
 
     Some(SessionReplayData {
         source_start_ms: truncated_window.then_some(trimmed_prefix_ms),
@@ -492,6 +501,303 @@ pub fn build_session_replay(
         events,
         is_truncated_window: truncated_window,
         map_boxes: Vec::new(),
+        count_timeline,
+    })
+}
+
+/// 从完整未截断的 500 Hz 帧窗构建稀疏高频本地计数流（P2）。
+///
+/// 不受 `MAX_REPLAY_FRAMES`（160 s）或 `MAX_REPLAY_EVENTS`（1,200）截断策略影响，
+/// 也不持久化原始武器实例内存地址；`LocalCountSegment.base_fired / base_hit`
+/// **严格不含 `opening_baseline`**。
+pub fn build_local_count_timeline(
+    frames: &[WorldFrameSnapshot],
+    session_start_utc_ms: i64,
+    is_beam_tracking: bool,
+    opening_baseline: (u32, u32),
+    trim_head_ms: u32,
+) -> Option<LocalCountTimeline> {
+    if frames.is_empty() {
+        return None;
+    }
+    let t0 = frames[0].timestamp_ms;
+    let rel_ms = |t: f64| -> u32 {
+        if !t.is_finite() {
+            0
+        } else {
+            (t - t0).max(0.0).round() as u32
+        }
+    };
+    let duration_ms = rel_ms(frames.last()?.timestamp_ms);
+
+    let mut max_frame_dt_ms: u16 = 0;
+    for pair in frames.windows(2) {
+        let dt = (pair[1].timestamp_ms - pair[0].timestamp_ms).max(0.0);
+        if dt.is_finite() {
+            max_frame_dt_ms = max_frame_dt_ms.max(dt.round().min(u16::MAX as f64) as u16);
+        }
+    }
+
+    // 完整未截断的本地击杀时间戳，供 Tier 1 击杀对钟。
+    let shots = if is_beam_tracking {
+        Vec::new()
+    } else {
+        detect_and_project_shots(frames)
+    };
+    let mut kill_timestamps_ms: Vec<u32> = detect_kills(frames, &shots)
+        .into_iter()
+        .map(|k| rel_ms(k.timestamp_ms))
+        .collect();
+    kill_timestamps_ms.sort_unstable();
+
+    let mut segments: Vec<LocalCountSegment> = Vec::new();
+    let mut held_spans: Vec<[u32; 2]> = Vec::new();
+    let mut invalid_spans: Vec<[u32; 2]> = Vec::new();
+
+    // 当前打开的连续段状态
+    struct OpenSeg {
+        segment_id: u16,
+        start_ms: u32,
+        last_live_ms: u32,
+        base_fired: u32,
+        base_hit: u32,
+        origin_fired: u32,
+        origin_hit: u32,
+        last_raw_fired: u32,
+        last_raw_hit: u32,
+        weapon_actor_id: u64,
+        samples: Vec<CountDeltaTuple>,
+    }
+
+    impl OpenSeg {
+        fn push_sample(&mut self, t: u32, fired: u32, hit: u32, flags: u8) {
+            let rf = fired.saturating_sub(self.origin_fired);
+            let rh = hit.saturating_sub(self.origin_hit);
+            if let Some(last) = self.samples.last_mut() {
+                if last.0 == t && last.1 == rf && last.2 == rh {
+                    last.3 |= flags;
+                    return;
+                }
+            }
+            self.samples.push(CountDeltaTuple(t, rf, rh, flags));
+        }
+
+        fn finish(mut self) -> (LocalCountSegment, u32, u32) {
+            let df = self.last_raw_fired.saturating_sub(self.origin_fired);
+            let dh = self.last_raw_hit.saturating_sub(self.origin_hit);
+            self.push_sample(
+                self.last_live_ms,
+                self.last_raw_fired,
+                self.last_raw_hit,
+                count_sample_flags::SEGMENT_END,
+            );
+            (
+                LocalCountSegment {
+                    segment_id: self.segment_id,
+                    start_ms: self.start_ms,
+                    end_ms: self.last_live_ms,
+                    base_fired: self.base_fired,
+                    base_hit: self.base_hit,
+                    samples: self.samples,
+                },
+                df,
+                dh,
+            )
+        }
+    }
+
+    const HEARTBEAT_MS: u32 = 1_000;
+
+    let mut open_seg: Option<OpenSeg> = None;
+    let mut next_seg_id: u16 = 0;
+    let mut completed_fired: u32 = 0;
+    let mut completed_hit: u32 = 0;
+    let mut first_live_ms: Option<u32> = None;
+    let mut last_live_ms: Option<u32> = None;
+    let mut active_held: Option<(u32, u32)> = None; // (last_live_ms, latest_held_ms)
+    let mut active_invalid: Option<(u32, u32)> = None;
+
+    let close_seg = |open_seg: &mut Option<OpenSeg>,
+                     segments: &mut Vec<LocalCountSegment>,
+                     completed_fired: &mut u32,
+                     completed_hit: &mut u32| {
+        if let Some(seg) = open_seg.take() {
+            let (finished, df, dh) = seg.finish();
+            *completed_fired = completed_fired.saturating_add(df);
+            *completed_hit = completed_hit.saturating_add(dh);
+            segments.push(finished);
+        }
+    };
+
+    for f in frames {
+        let t = rel_ms(f.timestamp_ms);
+        let quality = f.effective_counter_quality();
+        if f.capture_gap || quality == CounterReadQuality::Invalid {
+            if let Some((h0, _)) = active_held.take() {
+                // 未恢复至 LiveRead 的保持段升级为 invalid_span
+                if let Some((_, inv_end)) = active_invalid.as_mut() {
+                    *inv_end = (*inv_end).max(t);
+                } else {
+                    active_invalid = Some((h0, t));
+                }
+            }
+            close_seg(
+                &mut open_seg,
+                &mut segments,
+                &mut completed_fired,
+                &mut completed_hit,
+            );
+            let start = last_live_ms.unwrap_or(t);
+            if let Some((_, inv_end)) = active_invalid.as_mut() {
+                *inv_end = (*inv_end).max(t);
+            } else {
+                active_invalid = Some((start, t));
+            }
+            continue;
+        }
+
+        if quality == CounterReadQuality::HeldFallback {
+            if let Some(seg) = open_seg.as_ref() {
+                if let Some((_, h_end)) = active_held.as_mut() {
+                    *h_end = (*h_end).max(t);
+                } else {
+                    active_held = Some((seg.last_live_ms, t));
+                }
+            } else {
+                // 无已打开的 LiveRead 段时的 HeldFallback 无法证明基线，记为 invalid_span
+                let start = last_live_ms.unwrap_or(t);
+                if let Some((_, inv_end)) = active_invalid.as_mut() {
+                    *inv_end = (*inv_end).max(t);
+                } else {
+                    active_invalid = Some((start, t));
+                }
+            }
+            continue;
+        }
+
+        // quality == CounterReadQuality::LiveRead && !f.capture_gap
+        first_live_ms.get_or_insert(t);
+        if let Some((inv_start, _)) = active_invalid.take() {
+            invalid_spans.push([inv_start, t]);
+        }
+
+        let mut recovered_from_held = false;
+        let held_to_close = active_held.take();
+
+        let need_new_seg = match open_seg.as_ref() {
+            None => true,
+            Some(seg) => {
+                let switched = f.weapon_actor_id != 0
+                    && seg.weapon_actor_id != 0
+                    && f.weapon_actor_id != seg.weapon_actor_id;
+                let dropped = f.shots_fired_total < seg.last_raw_fired
+                    || f.shots_hit_total < seg.last_raw_hit;
+                switched || dropped
+            }
+        };
+
+        if need_new_seg {
+            if let Some((h0, h1)) = held_to_close {
+                // 跨切枪/计数器重置时不得把 HeldFallback 当成有效保持段，升级为 invalid_span
+                invalid_spans.push([h0, h1.max(t)]);
+            }
+            close_seg(
+                &mut open_seg,
+                &mut segments,
+                &mut completed_fired,
+                &mut completed_hit,
+            );
+            let seg_id = next_seg_id;
+            next_seg_id = next_seg_id.saturating_add(1);
+            let mut seg = OpenSeg {
+                segment_id: seg_id,
+                start_ms: t,
+                last_live_ms: t,
+                // base_fired / base_hit 严格不含 opening_baseline
+                base_fired: completed_fired,
+                base_hit: completed_hit,
+                origin_fired: f.shots_fired_total,
+                origin_hit: f.shots_hit_total,
+                last_raw_fired: f.shots_fired_total,
+                last_raw_hit: f.shots_hit_total,
+                weapon_actor_id: f.weapon_actor_id,
+                samples: Vec::new(),
+            };
+            seg.push_sample(
+                t,
+                f.shots_fired_total,
+                f.shots_hit_total,
+                count_sample_flags::SEGMENT_START,
+            );
+            open_seg = Some(seg);
+        } else {
+            if let Some((h0, _)) = held_to_close {
+                // 正常恢复：记录精确 [last_live_ms, next_live_ms] 供 P2 射速端点对齐
+                held_spans.push([h0, t]);
+                recovered_from_held = true;
+            }
+            let seg = open_seg.as_mut().unwrap();
+            if seg.weapon_actor_id == 0 && f.weapon_actor_id != 0 {
+                seg.weapon_actor_id = f.weapon_actor_id;
+            }
+            let changed =
+                f.shots_fired_total != seg.last_raw_fired || f.shots_hit_total != seg.last_raw_hit;
+            let last_sample_t = seg.samples.last().map_or(t, |s| s.0);
+            let heartbeat = t >= last_sample_t.saturating_add(HEARTBEAT_MS);
+            let mut flags = 0u8;
+            if changed {
+                flags |= count_sample_flags::COUNTER_CHANGE;
+            }
+            if heartbeat {
+                flags |= count_sample_flags::HEARTBEAT;
+            }
+            if recovered_from_held {
+                flags |= count_sample_flags::AFTER_HELD;
+            }
+            if flags != 0 {
+                seg.push_sample(t, f.shots_fired_total, f.shots_hit_total, flags);
+            }
+            seg.last_live_ms = t;
+            seg.last_raw_fired = f.shots_fired_total;
+            seg.last_raw_hit = f.shots_hit_total;
+        }
+        last_live_ms = Some(t);
+    }
+
+    if let Some((h0, h1)) = active_held.take() {
+        invalid_spans.push([h0, h1.max(duration_ms)]);
+    }
+    if let Some((inv_start, inv_end)) = active_invalid.take() {
+        invalid_spans.push([inv_start, inv_end.max(duration_ms)]);
+    }
+    close_seg(
+        &mut open_seg,
+        &mut segments,
+        &mut completed_fired,
+        &mut completed_hit,
+    );
+
+    Some(LocalCountTimeline {
+        schema_version: COUNT_TIMELINE_SCHEMA_VERSION,
+        source_hz: 500,
+        duration_ms,
+        is_beam_tracking,
+        opening_baseline: LocalOpeningBaseline {
+            fired: opening_baseline.0,
+            hit: opening_baseline.1,
+            first_live_ms: first_live_ms.unwrap_or(0),
+        },
+        clock: LocalClockEvidence {
+            session_start_utc_ms,
+            trim_head_ms,
+            kill_timestamps_ms,
+            total_fired: opening_baseline.0.saturating_add(completed_fired),
+            total_hit: opening_baseline.1.saturating_add(completed_hit),
+            max_frame_dt_ms,
+        },
+        segments,
+        held_spans,
+        invalid_spans,
     })
 }
 
@@ -672,11 +978,21 @@ pub fn build_replay_json_with_target_duration(
     finish_replay_json(&mut replay, target_duration_ms)
 }
 
-/// 生产导出入口：在序列化前按同局报告核对击杀，避免新侧车重复记录。
+/// 生产导出入口：在序列化前按同局报告核对击杀，并附带未截断的稀疏计数流。
 pub fn build_replay_json_for_report(
     frames: &[WorldFrameSnapshot],
     report: &crate::types::AiCoachSessionReport,
     session_start_utc_ms: i64,
+) -> Option<(String, usize)> {
+    build_replay_json_for_report_with_trim(frames, report, session_start_utc_ms, 0)
+}
+
+/// 同 [`build_replay_json_for_report`]，额外记录头部裁剪毫秒数 `trim_head_ms` 与开局盲窗基线。
+pub fn build_replay_json_for_report_with_trim(
+    frames: &[WorldFrameSnapshot],
+    report: &crate::types::AiCoachSessionReport,
+    session_start_utc_ms: i64,
+    trim_head_ms: u32,
 ) -> Option<(String, usize)> {
     let mut replay = build_session_replay(
         frames,
@@ -684,6 +1000,24 @@ pub fn build_replay_json_for_report(
         session_start_utc_ms,
         report.is_beam_tracking_session,
     )?;
+    let ic = &report.session_meta.integrity_check;
+    let opening_baseline = if ic.perf_file_matched || ic.official_shots_fired > 0 {
+        crate::exporter::ai_coach_schema::compute_opening_baseline_counts(
+            frames,
+            report.is_beam_tracking_session,
+            ic.official_shots_fired,
+            ic.official_shots_hit,
+        )
+    } else {
+        (0, 0)
+    };
+    replay.count_timeline = build_local_count_timeline(
+        frames,
+        session_start_utc_ms,
+        report.is_beam_tracking_session,
+        opening_baseline,
+        trim_head_ms,
+    );
     crate::replay_events::reconcile(&mut replay, report);
     finish_replay_json(
         &mut replay,
@@ -1243,5 +1577,126 @@ mod tests {
             mid_emitted,
             expected_mid
         );
+    }
+
+    #[test]
+    fn t3_count_timeline_distinguishes_held_fallback_from_invalid_gap() {
+        let mut frames = Vec::new();
+        for i in 0..=1500u32 {
+            let t = i as f64 * 2.0;
+            let (quality, valid, fired, hit) = if (500..=580).contains(&i) {
+                // 160ms transient read failure (<250ms): held fallback at old counts
+                (CounterReadQuality::HeldFallback, true, 5, 4)
+            } else if i < 500 {
+                (CounterReadQuality::LiveRead, true, i / 100, (i / 100).min(4))
+            } else if i < 1000 {
+                // Recovers at frame 581 (1162ms) with +2 shots fired during held window
+                let extra = 2 + (i - 581) / 100;
+                (CounterReadQuality::LiveRead, true, 5 + extra, 4 + extra.min(1))
+            } else if (1000..=1140).contains(&i) {
+                // 280ms failure -> held then expired to Invalid
+                if i < 1125 {
+                    (CounterReadQuality::HeldFallback, true, 11, 5)
+                } else {
+                    (CounterReadQuality::Invalid, false, 0, 0)
+                }
+            } else {
+                (CounterReadQuality::LiveRead, true, 12 + (i - 1141) / 100, 6)
+            };
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: t,
+                weapon_counter_valid: valid,
+                weapon_counter_quality: quality,
+                weapon_actor_id: 77,
+                shots_fired_total: fired,
+                shots_hit_total: hit,
+                active_bots_count: 1,
+                ..Default::default()
+            });
+        }
+        let tl = build_local_count_timeline(&frames, 12345, false, (0, 0), 0).unwrap();
+        // First transient held span maps to [last_live_ms=998, next_live_ms=1162]
+        assert_eq!(tl.held_spans, vec![[998, 1162]]);
+        assert!(tl.segments[0]
+            .samples
+            .iter()
+            .any(|s| s.0 == 1162 && (s.3 & count_sample_flags::AFTER_HELD) != 0));
+        // Second held span expired into Invalid -> promoted to invalid_spans and split segment
+        assert_eq!(tl.invalid_spans.len(), 1);
+        assert_eq!(tl.segments.len(), 2);
+        assert_eq!(tl.invalid_spans[0][0], 1998);
+        assert_eq!(tl.invalid_spans[0][1], 2282);
+    }
+
+    #[test]
+    fn t6_opening_baseline_excluded_from_segment_base_counts() {
+        let mut frames = Vec::new();
+        // Simulate first live frame at 800ms with opening counts (20, 15), then weapon switch at 2000ms
+        for i in 0..=1500u32 {
+            let t = i as f64 * 2.0;
+            let (valid, quality, weapon, fired, hit) = if t < 800.0 {
+                (false, CounterReadQuality::Invalid, 0, 0, 0)
+            } else if t < 2000.0 {
+                let d = ((t - 800.0) / 40.0) as u32;
+                (true, CounterReadQuality::LiveRead, 100, 20 + d, 15 + (d * 2) / 3)
+            } else {
+                let d = ((t - 2000.0) / 100.0) as u32;
+                (true, CounterReadQuality::LiveRead, 200, d, (d * 7) / 10)
+            };
+            frames.push(WorldFrameSnapshot {
+                timestamp_ms: t,
+                weapon_counter_valid: valid,
+                weapon_counter_quality: quality,
+                weapon_actor_id: weapon,
+                shots_fired_total: fired,
+                shots_hit_total: hit,
+                active_bots_count: 1,
+                ..Default::default()
+            });
+        }
+        let tl = build_local_count_timeline(&frames, 999, true, (20, 15), 250).unwrap();
+        assert_eq!(tl.opening_baseline.fired, 20);
+        assert_eq!(tl.opening_baseline.hit, 15);
+        assert_eq!(tl.opening_baseline.first_live_ms, 800);
+        assert_eq!(tl.clock.trim_head_ms, 250);
+        assert_eq!(tl.segments.len(), 2);
+        let seg0_df = tl.segments[0].samples.last().unwrap().1;
+        let seg0_dh = tl.segments[0].samples.last().unwrap().2;
+        let seg1_df = tl.segments[1].samples.last().unwrap().1;
+        let seg1_dh = tl.segments[1].samples.last().unwrap().2;
+        // base_fired / base_hit strictly exclude opening_baseline (20, 15)
+        assert_eq!(tl.segments[0].base_fired, 0);
+        assert_eq!(tl.segments[0].base_hit, 0);
+        assert_eq!(tl.segments[1].base_fired, seg0_df);
+        assert_eq!(tl.segments[1].base_hit, seg0_dh);
+        assert_eq!(tl.clock.total_fired, 20 + seg0_df + seg1_df);
+        assert_eq!(tl.clock.total_hit, 15 + seg0_dh + seg1_dh);
+    }
+
+    #[test]
+    fn t8_count_timeline_untruncated_and_legacy_replay_compat() {
+        // 180s run (>160s MAX_REPLAY_FRAMES) with 2,500 shots (>1,200 MAX_REPLAY_EVENTS)
+        let frames = synth_frames(180.0, 1, false, 2_500);
+        let replay = build_session_replay(&frames, "LongRun", 777, false).unwrap();
+        assert!(replay.is_truncated_window);
+        assert!(replay.events.len() <= MAX_REPLAY_EVENTS);
+        let tl = replay.count_timeline.as_ref().expect("count_timeline present");
+        let expected_dur = frames.last().unwrap().timestamp_ms.round() as u32;
+        assert_eq!(tl.schema_version, COUNT_TIMELINE_SCHEMA_VERSION);
+        assert_eq!(tl.duration_ms, expected_dur);
+        let expected_fired = frames.last().unwrap().shots_fired_total;
+        assert!(expected_fired > MAX_REPLAY_EVENTS as u32);
+        assert_eq!(tl.clock.total_fired, expected_fired);
+
+        // Legacy replay JSON without `count_timeline` deserializes cleanly to None
+        let mut val = serde_json::to_value(&replay).unwrap();
+        val.as_object_mut().unwrap().remove("count_timeline");
+        let legacy: SessionReplayData = serde_json::from_value(val).unwrap();
+        assert!(legacy.count_timeline.is_none());
+
+        // Main report JSON schema has no `count_timeline` field
+        let report_json =
+            serde_json::to_value(crate::types::AiCoachSessionReport::default()).unwrap();
+        assert!(report_json.get("count_timeline").is_none());
     }
 }
