@@ -1952,7 +1952,29 @@ pub(crate) fn aggregate_same_scenario_reports(
     let rule = latest.session_meta.scenario_hash.clone();
     let beam = is_beam_tick_session(latest);
     let before = reports.len();
-    reports.retain(|r| r.session_meta.scenario_hash == rule && is_beam_tick_session(r) == beam);
+    reports.retain(|r| {
+        if r.session_meta.scenario_hash != rule {
+            return false;
+        }
+        if is_beam_tick_session(r) == beam {
+            return true;
+        }
+        // Legacy tracking exports can have a real directional/heat sample,
+        // yet neither a mode resolution nor any score/counters to mix. Keep
+        // their geometry only; do not treat measured click accuracy as ticks.
+        let ic = &r.session_meta.integrity_check;
+        beam && !r.beam_mode_resolved
+            && r.tracking_analysis.applicable
+            && (r.tracking_analysis.directional_8way.is_some()
+                || r.accuracy_heatmap.tracking_density_grid.is_some())
+            && measured_score(ic).is_none()
+            && ic.official_shots_fired == 0
+            && ic.official_shots_hit == 0
+            && ic.telemetry_shots_fired == 0
+            && ic.telemetry_shots_hit == 0
+            && ic.opening_baseline_compensated_fired == 0
+            && ic.opening_baseline_compensated_hit == 0
+    });
     let excluded_incompatible_runs = before - reports.len();
     let run_count = reports.len();
 
@@ -2008,7 +2030,6 @@ pub(crate) fn aggregate_same_scenario_reports(
     let mut accuracy_hits = 0_u64;
     let mut accuracy_shots = 0_u64;
 
-    let mut beam_runs = 0_usize;
 
     for r in &reports {
         let meta = &r.session_meta;
@@ -2046,12 +2067,10 @@ pub(crate) fn aggregate_same_scenario_reports(
             accuracy_shots += fired;
         }
 
-        if is_beam_tick_session(r) {
-            beam_runs += 1;
-        }
     }
 
-    let is_beam_agg = beam_runs * 2 >= run_count;
+    // Untagged geometry-only runs are not votes on the anchor's weapon mode.
+    let is_beam_agg = beam;
     let avg_score = if score_cnt > 0 {
         (score_sum / score_cnt as f64) as f32
     } else {
@@ -3271,6 +3290,22 @@ mod advanced_aggregation_tests {
         assert_eq!((agg.run_count, agg.excluded_incompatible_runs, agg.scored_runs), (1, 2, 1));
         assert_eq!(agg.best_score, 0.);
         assert_eq!(agg.report.session_meta.integrity_check.official_score, 0.);
+    }
+
+    #[test]
+    fn legacy_geometry_must_not_pool_measured_click_counters_into_a_beam() {
+        let mut beam = report(10, 2, 5.0);
+        beam.is_beam_tracking_session = true;
+        beam.session_meta.integrity_check.official_shots_fired = 20;
+        beam.session_meta.integrity_check.official_shots_hit = 5;
+        let mut clicks = beam.clone();
+        clicks.is_beam_tracking_session = false;
+        clicks.tracking_analysis.applicable = true;
+        clicks.tracking_analysis.directional_8way = Some(Default::default());
+        let agg = aggregate_same_scenario_reports(&[clicks, beam], "same").unwrap();
+        assert_eq!((agg.run_count, agg.excluded_incompatible_runs), (1, 1));
+        assert_eq!((agg.accuracy_hits, agg.accuracy_shots), (5, 20));
+        assert!(agg.report.is_beam_tracking_session);
     }
 
     #[test]
