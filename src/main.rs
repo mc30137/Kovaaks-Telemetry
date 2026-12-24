@@ -26,7 +26,7 @@ use kovaaks_telemetry::process::scanner::scan_ue4_globals;
 use kovaaks_telemetry::process::ue4_reflection::{
     load_or_rebuild_offset_registry, OffsetRegistry, Ue4Reflector,
 };
-use kovaaks_telemetry::replay_recorder::build_replay_json_for_report;
+use kovaaks_telemetry::replay_recorder::build_replay_json_for_report_with_trim;
 use kovaaks_telemetry::types::{OfficialPerfSummary, SensitivityMeta};
 mod round_delivery;
 use round_delivery::{Collector, Scan};
@@ -550,6 +550,13 @@ pub fn trim_frames_to_actual_round(
     frames: &[kovaaks_telemetry::types::WorldFrameSnapshot],
     target_duration_ms: Option<u32>,
 ) -> Option<Vec<kovaaks_telemetry::types::WorldFrameSnapshot>> {
+    trim_frames_to_actual_round_with_head_ms(frames, target_duration_ms).map(|(v, _)| v)
+}
+
+pub fn trim_frames_to_actual_round_with_head_ms(
+    frames: &[kovaaks_telemetry::types::WorldFrameSnapshot],
+    target_duration_ms: Option<u32>,
+) -> Option<(Vec<kovaaks_telemetry::types::WorldFrameSnapshot>, u32)> {
     if frames.len() < 8 {
         return None;
     }
@@ -709,6 +716,7 @@ pub fn trim_frames_to_actual_round(
     }
 
     let new_start_t = frames[start_idx].timestamp_ms;
+    let trim_head_ms = (new_start_t - frames[0].timestamp_ms).max(0.0).round() as u32;
     let mut out = Vec::with_capacity(tail_end_idx - start_idx);
     for f in &frames[start_idx..tail_end_idx] {
         let mut frame = *f;
@@ -720,7 +728,7 @@ pub fn trim_frames_to_actual_round(
             first.capture_gap = true;
         }
     }
-    Some(out)
+    Some((out, trim_head_ms))
 }
 
 /// 从候选静止段中挑选与官方 `Pause Count` 数量一致、且总时长最接近 `Pause Duration` 的子集。
@@ -1277,7 +1285,9 @@ fn save_session_report_json(
     let target_ms = perf
         .map(|p| (p.duration_sec.max(0.0) * 1000.0).round() as u32)
         .filter(|v| *v >= 500);
-    let trimmed_frames = trim_frames_to_actual_round(frames, target_ms);
+    let trimmed = trim_frames_to_actual_round_with_head_ms(frames, target_ms);
+    let trim_head_ms = trimmed.as_ref().map_or(0, |(_, h)| *h);
+    let trimmed_frames = trimmed.map(|(v, _)| v);
     let effective_frames = trimmed_frames.as_deref().unwrap_or(frames);
     if let Some(t) = trimmed_frames.as_ref() {
         if let (Some(first), Some(last)) = (t.first(), t.last()) {
@@ -1414,7 +1424,12 @@ fn save_session_report_json(
     // 任务包 G：回放侧车与主报告同目录、同 stem；主报告只存相对文件名，保持 <50 KB 与
     // `schema_version = "1.0.0"` 兼容（旧消费端忽略未知字段）。
     let replay_payload: Option<(String, usize)> = if record_replay && !effective_frames.is_empty() {
-        build_replay_json_for_report(effective_frames, &report, replay_start_utc_ms)
+        build_replay_json_for_report_with_trim(
+            effective_frames,
+            &report,
+            replay_start_utc_ms,
+            trim_head_ms,
+        )
     } else {
         None
     };

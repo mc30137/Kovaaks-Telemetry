@@ -1089,6 +1089,7 @@
             }],
             is_truncated_window: false,
             map_boxes: Vec::new(),
+            count_timeline: None,
         };
         let sidecar_path = entry.path.parent().unwrap().join("pasu_tier_test.replay.json");
         fs::write(&sidecar_path, serde_json::to_string(&rep_data).unwrap()).unwrap();
@@ -1927,6 +1928,7 @@
             }],
             is_truncated_window: false,
             map_boxes: Vec::new(),
+            count_timeline: None,
         };
         fs::write(
             sessions_dir.join("air_beam.replay.json"),

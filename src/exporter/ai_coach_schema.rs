@@ -377,6 +377,24 @@ fn compute_opening_baseline(
     OpeningBaseline { fired, hit }
 }
 
+/// 供 `replay_recorder` 复用与主报告完全一致的开局盲窗基线补偿量 `(fired, hit)`。
+pub(crate) fn compute_opening_baseline_counts(
+    frames: &[WorldFrameSnapshot],
+    is_beam_tracking_session: bool,
+    official_fired: u32,
+    official_hit: u32,
+) -> (u32, u32) {
+    let (span_f, span_h) = compute_counter_spans(frames);
+    let perf = OfficialPerfSummary {
+        perf_file_matched: official_fired > 0,
+        official_shots_fired: official_fired,
+        official_shots_hit: official_hit,
+        ..Default::default()
+    };
+    let b = compute_opening_baseline(frames, is_beam_tracking_session, span_f, span_h, Some(&perf));
+    (b.fired, b.hit)
+}
+
 /// 无逐发事件（光束跟枪 / 0 发局）时，按「准星最近、且在 25° 视锥内」的主目标统计形状。
 ///
 /// 混合靶场景（如 Air Pure 同时有 Box / Sphere / Capsule）不能拿全场首个 Bot 当主形态；

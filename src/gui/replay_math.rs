@@ -1870,6 +1870,7 @@ mod tests {
             }],
             is_truncated_window: false,
             map_boxes: vec![],
+            count_timeline: None,
         };
         ReplaySequence::build(&replay)
     }
@@ -2042,6 +2043,7 @@ mod tests {
             events: vec![],
             is_truncated_window: false,
             map_boxes: vec![],
+            count_timeline: None,
         };
         let seq = ReplaySequence::build(&replay);
         let mid = seq.sample_at(4.0).unwrap();
@@ -2109,6 +2111,7 @@ mod tests {
             ],
             is_truncated_window: false,
             map_boxes: vec![],
+            count_timeline: None,
         };
         let seq = ReplaySequence::build(&replay);
         assert_eq!(seq.spatial_overlay.total_events, 3);
@@ -2183,6 +2186,7 @@ mod tests {
             ],
             is_truncated_window: false,
             map_boxes: vec![],
+            count_timeline: None,
         };
         let seq = ReplaySequence::build(&replay);
         assert_eq!(seq.events.len(), 4);
@@ -2224,6 +2228,7 @@ mod tests {
             }],
             is_truncated_window: false,
             map_boxes: vec![],
+            count_timeline: None,
         };
         let seq = ReplaySequence::build(&replay);
         assert_eq!(
@@ -2252,6 +2257,7 @@ mod tests {
             events: vec![],
             is_truncated_window: false,
             map_boxes: vec![],
+            count_timeline: None,
         };
         let seq = ReplaySequence::build(&replay);
         assert_eq!(seq.trace_2d.len(), 3);
@@ -2343,6 +2349,7 @@ mod tests {
             ],
             is_truncated_window: false,
             map_boxes: vec![],
+            count_timeline: None,
         };
         let seq = ReplaySequence::build(&replay);
         assert_eq!(seq.trace_2d_kills.len(), 3);
