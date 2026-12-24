@@ -362,7 +362,7 @@ pub(crate) fn merge_history_rows(
     }
     for entries in by_scenario.values_mut() { entries.sort_unstable(); }
     for (t_idx, entry) in telemetry.iter().enumerate() {
-        if attached_official[t_idx].is_some() || entry.is_synthetic {
+        if attached_official[t_idx].is_some() || entry.is_synthetic || !entry.score_known {
             continue;
         }
         let t_key = normalize_scenario_key(&entry.scenario_name);
@@ -414,7 +414,7 @@ pub(crate) fn merge_history_rows(
             epoch_ms: entry.epoch_ms,
             date_label: entry.date_label.clone(),
             date_day: entry.date_day.clone(),
-            score: entry.official_score,
+            score: if entry.score_known { entry.official_score } else { f32::NAN },
             accuracy_pct: (!entry.is_empty_run && (0.0..=100.0).contains(&entry.accuracy_pct)).then_some(entry.accuracy_pct),
             kills_total: Some(entry.kills_total),
             avg_ttk_ms: (entry.avg_ttk_ms > 0.0).then_some(entry.avg_ttk_ms),
@@ -922,6 +922,7 @@ mod tests {
             is_synthetic: false,
             is_empty_run: false,
             is_incomplete,
+            score_known: true,
             official_score: score,
             accuracy_pct: 82.0,
             kills_total: 40,
@@ -997,6 +998,20 @@ mod tests {
         assert!(rows[0].evidence.perf_path.is_some());
         assert!(rows[0].capabilities.perf_curve.is_ok());
         assert!(rows[0].capabilities.diagnostics_3d.is_ok());
+    }
+
+    #[test]
+    fn weak_zero_score_needs_provenance_but_verified_zero_can_pair() {
+        let mut t = mk_telemetry("legacy.json", "Pasu", 100_000, 0., false, false);
+        let o = mk_official("official", "Pasu", 101_000, 0., true, false);
+        t.score_known = false;
+        let missing = merge_history_rows(std::slice::from_ref(&t), std::slice::from_ref(&o));
+        assert_eq!(missing.len(), 2);
+        assert!(missing.iter().find(|r| matches!(r.id, RunId::Telemetry(_))).unwrap().score.is_nan());
+        t.score_known = true;
+        let verified = merge_history_rows(&[t], &[o]);
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].score, 0.);
     }
 
     #[test]

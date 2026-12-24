@@ -305,7 +305,7 @@ pub(crate) fn render_official_summary_header(
                     .bold()
                     .color(palette::TEXT_PRIMARY),
             );
-            if let Some(ref pb) = dual_pb.all_history_pb {
+            if let Some(pb) = dual_pb.all_history_pb.as_ref().filter(|_| row.score.is_finite()) {
                 let diff = row.score - pb.score;
                 let col = if diff >= -0.05 {
                     palette::GREEN
@@ -323,7 +323,7 @@ pub(crate) fn render_official_summary_header(
                     pb.score
                 ));
             }
-            if let Some(ref pb) = dual_pb.complete_pb {
+            if let Some(pb) = dual_pb.complete_pb.as_ref().filter(|_| row.score.is_finite()) {
                 let diff = row.score - pb.score;
                 let col = if diff >= -0.05 {
                     palette::GREEN
@@ -2754,6 +2754,39 @@ mod tests {
             share: 4. / 6.,
         });
         r
+    }
+
+    #[test]
+    fn short_run_dock_hitbox_tracks_actual_sector_boundaries() {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        motion::sync_context_config(&ctx, false);
+        let mut review = sample_score_review();
+        for (sector, (a, b)) in review.sectors.iter_mut().zip([(0, 1), (1, 2), (2, 4)]) {
+            sector.start = a;
+            sector.end = b;
+        }
+        let mut focused = None;
+        let mut click = Pos2::ZERO;
+        for pressed in [None, Some(true), Some(false)] {
+            let events = pressed.map_or_else(Vec::new, |pressed| vec![
+                egui::Event::PointerMoved(click),
+                egui::Event::PointerButton { pos: click, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ]);
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 300.))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    click = egui::pos2(rect.left() + CURVE_AXIS_LEFT + 0.55 * (rect.width() - CURVE_AXIS_LEFT - CURVE_AXIS_RIGHT), rect.top() + 18.);
+                    score_feedback::dock(ui, UiLang::En, &review, None, &mut focused);
+                });
+            });
+        }
+        // 2.2 s is in [2,4), not S2 as an equal-width hit map would say.
+        assert_eq!(focused, Some(2));
     }
 
     #[test]

@@ -1231,6 +1231,7 @@ mod tests {
             is_synthetic: synth,
             is_empty_run: empty,
             is_incomplete: false,
+            score_known: true,
             official_score: 100.0,
             accuracy_pct: 90.0,
             kills_total: 80,

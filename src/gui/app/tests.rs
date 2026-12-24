@@ -98,6 +98,7 @@ fn test_history_ttk_values_skips_zero_samples() {
         is_synthetic: false,
         is_empty_run: false,
         is_incomplete: false,
+        score_known: true,
         official_score: 0.0,
         accuracy_pct: 0.0,
         kills_total: kills,
@@ -404,6 +405,7 @@ fn test_session_date_and_category_filtering() {
         is_synthetic: false,
         is_empty_run: false,
         is_incomplete: false,
+        score_known: true,
         official_score: 0.0,
         accuracy_pct: 0.0,
         kills_total: 0,
@@ -520,6 +522,7 @@ fn test_scenario_filter_orders_by_most_recent_and_matches_exact() {
             is_synthetic: false,
             is_empty_run: false,
             is_incomplete: false,
+            score_known: true,
             official_score: 0.0,
             accuracy_pct: 0.0,
             kills_total: 0,
@@ -631,6 +634,7 @@ fn test_filter_same_scenario_time_scopes_and_custom_range() {
                 is_synthetic,
                 is_empty_run,
                 is_incomplete: false,
+                score_known: true,
                 official_score: 100.0,
                 accuracy_pct: 90.0,
                 kills_total: 80,
@@ -2536,7 +2540,7 @@ fn test_merged_telemetry_with_perf_exposes_and_renders_in_run_curve() {
     let _ = harness.frame(vec![]);
     assert!(!harness.text_present("查看局内 .perf 曲线"));
     assert!(harness.text_present("官方 .perf"), "must render production decoder output rather than just the stage toolbar");
-    assert!(harness.text_present("60s 内有"), "must include witnessed stop-firing ticks after the final shot");
+    assert!(harness.text_present("官方 .perf 逐秒 · 有效 1s / 60s"), "must include witnessed stop-firing ticks after the final shot");
     assert!(!harness.text_present("未记录逐秒事件时间戳"));
     assert!(harness.text_present("纪录模式"));
     assert!(harness.text_present("预设与选项"));
@@ -2768,6 +2772,7 @@ fn test_ai_coach_nav_badge_clears_on_open_and_recounts_new_runs() {
         is_synthetic: false,
         is_empty_run: false,
         is_incomplete: false,
+        score_known: true,
         official_score: 100.0,
         accuracy_pct: 90.0,
         kills_total: 80,

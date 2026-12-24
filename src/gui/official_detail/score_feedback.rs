@@ -397,7 +397,7 @@ fn pace_cells(r: &Review, s: &Sector) -> [Option<super::Pace>; 10] {
     })
 }
 
-fn dock(
+pub(super) fn dock(
     ui: &mut egui::Ui,
     lang: UiLang,
     r: &Review,

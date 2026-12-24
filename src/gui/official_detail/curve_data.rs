@@ -8,12 +8,12 @@ pub(super) fn perf_axis_span(decoded: &PerfDecodedRun) -> u32 {
     // Decoder emits ordered, non-overlapping bins. The last shot and last
     // measured tick need not coincide (e.g. the player stops firing early).
     let clock = &decoded.chart_clock;
-    let witnessed_end = (!clock.paused).then(|| {
+    let witnessed_end = if clock.paused { 0 } else {
         clock.bins.iter().rev().find(|b| {
             b.end_s.is_finite() && b.end_s > 0.0 && b.end_s <= 3600.0
                 && (!b.needs_verified_end || clock.verified_end_s.is_some_and(|t| (t - b.end_s).abs() <= 0.12))
         }).map_or(0, |b| b.end_s.ceil() as u32)
-    }).unwrap_or(0);
+    };
     decoded.timeline.last().map_or(0, |b| b.sec.saturating_add(1))
         .max(witnessed_end).max(1)
 }
