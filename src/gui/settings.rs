@@ -299,6 +299,63 @@ fn default_true() -> bool {
     true
 }
 
+/// F1 广播计分卡底部赛段条宽度模式（仅作用于左上角 F1 卡片，图表下方 S1/S2/S3 始终保持等宽）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum F1SectorBarMode {
+    #[default]
+    #[serde(alias = "Expand")]
+    Expand,
+    #[serde(alias = "FixedEqual")]
+    FixedEqual,
+}
+
+/// F1 广播计分卡与全局同步揭晓动效触发条件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum F1RevealTrigger {
+    #[serde(alias = "Off")]
+    Off,
+    #[default]
+    #[serde(alias = "FirstTime")]
+    FirstTime,
+    #[serde(alias = "PbOnly")]
+    PbOnly,
+    #[serde(alias = "Always")]
+    Always,
+}
+
+pub const MIN_F1_ROLL_SECS: f32 = 0.10;
+pub const MAX_F1_ROLL_SECS: f32 = 1.50;
+pub const DEFAULT_F1_ROLL_SECS: f32 = 0.20;
+pub const MIN_F1_HOLD_SECS: f32 = 0.25;
+pub const MAX_F1_HOLD_SECS: f32 = 1.50;
+pub const DEFAULT_F1_HOLD_SECS: f32 = 0.55;
+
+fn default_f1_roll_secs() -> f32 {
+    DEFAULT_F1_ROLL_SECS
+}
+
+fn default_f1_hold_secs() -> f32 {
+    DEFAULT_F1_HOLD_SECS
+}
+
+/// 将任意输入的 F1 滚表时长规范化到 `[MIN_F1_ROLL_SECS, MAX_F1_ROLL_SECS]`。
+pub fn normalize_f1_roll_secs(raw: f32) -> f32 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return DEFAULT_F1_ROLL_SECS;
+    }
+    raw.clamp(MIN_F1_ROLL_SECS, MAX_F1_ROLL_SECS)
+}
+
+/// 将任意输入的 F1 节点定格时长规范化到 `[MIN_F1_HOLD_SECS, MAX_F1_HOLD_SECS]`。
+pub fn normalize_f1_hold_secs(raw: f32) -> f32 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return DEFAULT_F1_HOLD_SECS;
+    }
+    raw.clamp(MIN_F1_HOLD_SECS, MAX_F1_HOLD_SECS)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScoreCurveMode {
@@ -423,6 +480,18 @@ pub struct AppSettings {
     /// 界面微动效与实时破纪录庆祝，静态成绩始终保留。
     #[serde(default = "default_enable_animations")]
     pub enable_animations: bool,
+    /// F1 广播计分卡底部赛段条模式（仅影响本地 GUI 渲染，严禁写入导出数据）
+    #[serde(default)]
+    pub f1_sector_bar_mode: F1SectorBarMode,
+    /// F1 广播计分卡与全局同步揭晓动效触发条件（默认仅首次）
+    #[serde(default)]
+    pub f1_reveal_trigger: F1RevealTrigger,
+    /// F1 计分卡单段滚表时长（秒）
+    #[serde(default = "default_f1_roll_secs")]
+    pub f1_roll_secs: f32,
+    /// F1 计分卡节点定格时长（秒）
+    #[serde(default = "default_f1_hold_secs")]
+    pub f1_hold_secs: f32,
     /// 是否在历史记录与趋势图中混排 KovaaK's 官方 `.perf` / `Stats.csv` 记录（默认开启）
     #[serde(default = "default_true")]
     pub include_official_history: bool,
@@ -495,6 +564,10 @@ impl Default for AppSettings {
             onboarding_completed: false,
             ui_font_scale: 0.0,
             enable_animations: default_enable_animations(),
+            f1_sector_bar_mode: F1SectorBarMode::default(),
+            f1_reveal_trigger: F1RevealTrigger::default(),
+            f1_roll_secs: default_f1_roll_secs(),
+            f1_hold_secs: default_f1_hold_secs(),
             include_official_history: true,
             nav_collapsed: false,
             history_right_drawer_collapsed: false,
@@ -1796,6 +1869,70 @@ mod tests {
         let off = AppSettings { enable_animations: false, ..legacy };
         let saved = serde_json::to_string(&off).unwrap();
         assert!(!serde_json::from_str::<AppSettings>(&saved).unwrap().enable_animations);
+    }
+
+    #[test]
+    fn f1_settings_legacy_defaults_aliases_normalization_and_export_isolation() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"mouse_dpi":800}"#).unwrap();
+        assert_eq!(legacy.f1_sector_bar_mode, F1SectorBarMode::Expand);
+        assert_eq!(legacy.f1_reveal_trigger, F1RevealTrigger::FirstTime);
+        assert!((legacy.f1_roll_secs - 0.20).abs() < 1e-6);
+        assert!((legacy.f1_hold_secs - 0.55).abs() < 1e-6);
+
+        // 兼容 snake_case 与 PascalCase 别名
+        for (raw_mode, expected) in [
+            (r#""expand""#, F1SectorBarMode::Expand),
+            (r#""Expand""#, F1SectorBarMode::Expand),
+            (r#""fixed_equal""#, F1SectorBarMode::FixedEqual),
+            (r#""FixedEqual""#, F1SectorBarMode::FixedEqual),
+        ] {
+            assert_eq!(serde_json::from_str::<F1SectorBarMode>(raw_mode).unwrap(), expected);
+        }
+        for (raw_trig, expected) in [
+            (r#""off""#, F1RevealTrigger::Off),
+            (r#""Off""#, F1RevealTrigger::Off),
+            (r#""first_time""#, F1RevealTrigger::FirstTime),
+            (r#""FirstTime""#, F1RevealTrigger::FirstTime),
+            (r#""pb_only""#, F1RevealTrigger::PbOnly),
+            (r#""PbOnly""#, F1RevealTrigger::PbOnly),
+            (r#""always""#, F1RevealTrigger::Always),
+            (r#""Always""#, F1RevealTrigger::Always),
+        ] {
+            assert_eq!(serde_json::from_str::<F1RevealTrigger>(raw_trig).unwrap(), expected);
+            let round = serde_json::to_string(&expected).unwrap();
+            assert_eq!(serde_json::from_str::<F1RevealTrigger>(&round).unwrap(), expected);
+        }
+
+        // 规范化边界
+        assert_eq!(normalize_f1_roll_secs(f32::NAN), DEFAULT_F1_ROLL_SECS);
+        assert_eq!(normalize_f1_roll_secs(0.0), DEFAULT_F1_ROLL_SECS);
+        assert_eq!(normalize_f1_roll_secs(-1.0), DEFAULT_F1_ROLL_SECS);
+        assert_eq!(normalize_f1_roll_secs(0.01), MIN_F1_ROLL_SECS);
+        assert_eq!(normalize_f1_roll_secs(5.0), MAX_F1_ROLL_SECS);
+        assert_eq!(normalize_f1_hold_secs(f32::NAN), DEFAULT_F1_HOLD_SECS);
+        assert_eq!(normalize_f1_hold_secs(0.0), DEFAULT_F1_HOLD_SECS);
+        assert_eq!(normalize_f1_hold_secs(-1.0), DEFAULT_F1_HOLD_SECS);
+        assert_eq!(normalize_f1_hold_secs(0.05), MIN_F1_HOLD_SECS);
+        assert_eq!(normalize_f1_hold_secs(5.0), MAX_F1_HOLD_SECS);
+
+        // 导出隔离检查：报告 JSON 与 AI 灵敏度数据包不得包含任何 f1_* 字段
+        let report_json = serde_json::to_string(&crate::types::AiCoachSessionReport::default()).unwrap();
+        assert!(!report_json.contains("f1_"), "export report must not contain f1_* keys");
+        let hw = crate::gui::sens_lab::HardwareContextExport {
+            target_game_profile: "valorant".into(),
+            sens_scale_name: "Valorant".into(),
+            dpi: 1600,
+            grip_style: "claw".into(),
+            mouse_model: "test".into(),
+            mousepad: "cloth".into(),
+            scenario_scope: "all".into(),
+            current_in_game_sens: Some(0.25),
+            effective_fov_deg: None,
+            current_cm_per_360: 32.6,
+            weakest_octant_summary: String::new(),
+        };
+        let packet = crate::gui::sens_lab::build_objective_ai_sensitivity_packet(&hw, &[]);
+        assert!(!packet.contains("f1_"), "objective sensitivity packet must not contain f1_* keys");
     }
 
     #[test]

@@ -38,6 +38,8 @@ pub(crate) struct PageNavActions {
     pub jump_to_shot: Option<(u32, FocusYAxisHint)>,
     /// 概览页训练日历的「每日目标局数」被用户改动，需要主应用落盘持久化
     pub daily_goal_changed: bool,
+    /// 用户点击了 F1 广播计分卡上的重播按钮
+    pub replay_f1: bool,
 }
 
 /// 将时长秒数格式化为可读短文本（`<1m` / `23m` / `1h 12m`）

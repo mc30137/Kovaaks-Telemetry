@@ -1798,6 +1798,10 @@ pub(super) fn render_global_kpi_ribbon(
     celebration: Option<&crate::gui::celebration::CelebrationFrame>,
     insights: Option<&crate::gui::local_insights::LocalSessionInsights>,
     best: Option<&crate::gui::sector_best::WindowHighlight>,
+    f1: Option<(
+        &crate::gui::f1_reveal::F1CardMeta<'_>,
+        &crate::gui::f1_reveal::F1RevealFrame,
+    )>,
 ) -> PageNavActions {
     use crate::gui::{data, glossary::texts, motion, widgets::lerp_color};
     let mut actions = PageNavActions::default();
@@ -2072,33 +2076,55 @@ pub(super) fn render_global_kpi_ribbon(
         ),
     };
     let narrow = ui.available_width() < 820.;
+    let use_f1 = agg.is_none() && f1.is_some();
+    let f1_theory_ratio = f1.and_then(|(_, frame)| {
+        theory
+            .filter(|t| *t > 0.0)
+            .map(|t| frame.current_score / t)
+            .filter(|v| v.is_finite())
+    });
+    let f1_theory_color = f1.map_or_else(palette::accent, |(_, frame)| frame.theory_bar_color);
+    let theory_ratio = if use_f1 { f1_theory_ratio } else { ratio };
+    let theory_progress = if use_f1 {
+        f1_theory_ratio.map(|r| r.clamp(0.0, 1.0) as f32)
+    } else {
+        progress
+    };
+    let mut replay_f1_clicked = false;
     crate::gui::official_detail::hero_columns(
         ui,
         |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(5., 3.);
-            ui.columns(3, |cols| {
-                for (i, v) in [primary, accuracy, third].iter().enumerate() {
-                    readout(
-                        &mut cols[i],
-                        v,
-                        if i == 0 { type_scale::HERO_SCORE } else { 21. },
-                        false,
-                    );
+            if let Some((meta, frame)) = f1.filter(|_| use_f1) {
+                if crate::gui::f1_reveal::paint_f1_broadcast_card(ui, lang, meta, frame, narrow) {
+                    replay_f1_clicked = true;
                 }
-            });
-            ui.add_space(6.);
+                ui.add_space(if narrow { 3. } else { 5. });
+            } else {
+                ui.spacing_mut().item_spacing = Vec2::new(5., 3.);
+                ui.columns(3, |cols| {
+                    for (i, v) in [&primary, &accuracy, &third].into_iter().enumerate() {
+                        readout(
+                            &mut cols[i],
+                            v,
+                            if i == 0 { type_scale::HERO_SCORE } else { 21. },
+                            false,
+                        );
+                    }
+                });
+                ui.add_space(6.);
+            }
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.), Sense::hover());
             ui.painter().rect_filled(rect, 2., palette::BG_CARD_ALT);
-            if let Some(t) = progress {
+            if let Some(t) = theory_progress {
                 ui.painter().rect_filled(
                     Rect::from_min_size(rect.min, Vec2::new(rect.width() * t, 4.)),
                     2.,
-                    palette::accent(),
+                    theory_progress.map_or_else(palette::accent, |_| f1_theory_color),
                 );
             }
             ui.horizontal_wrapped(|ui| {
-                let pct = ratio.map_or_else(|| "—".into(), |r| format!("{:.1}%", r * 100.));
+                let pct = theory_ratio.map_or_else(|| "—".into(), |r| format!("{:.1}%", r * 100.));
                 let val = theory.map_or_else(|| "—".into(), |v| format!("{v:.1}"));
                 ui.label(
                     RichText::new(format!("{} {pct}", tr(lang, "达成理论最佳", "Conversion")))
@@ -2116,9 +2142,16 @@ pub(super) fn render_global_kpi_ribbon(
                     .size()
                     .x;
                 ui.add_space((ui.available_size_before_wrap().x - size - 6.).max(0.));
-                ui.label(RichText::new(label).size(11.).color(palette::RECORD_PURPLE));
+                let theory_lbl = ui.label(RichText::new(label).size(11.).color(palette::RECORD_PURPLE));
+                if use_f1 && theory_ratio.is_none() {
+                    theory_lbl.on_hover_text(tr(
+                        lang,
+                        "暂无可用的赛前理论基准",
+                        "No verified pre-run baseline",
+                    ));
+                }
             });
-            if ratio.is_none() {
+            if !use_f1 && theory_ratio.is_none() {
                 ui.weak(if agg.is_some() {
                     tr(lang, "聚合视图不计算单局达成率", "Conversion is per run")
                 } else {
@@ -2131,13 +2164,34 @@ pub(super) fn render_global_kpi_ribbon(
             }
         },
         |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6., 5.);
-            for group in [first, mechanics, velocity, sectors].chunks(if narrow { 2 } else { 4 }) {
-                ui.columns(group.len(), |cols| {
-                    for (col, v) in cols.iter_mut().zip(group) {
-                        readout(col, v, 17., true);
-                    }
-                });
+            ui.spacing_mut().item_spacing = if use_f1 && narrow {
+                Vec2::new(6., 2.)
+            } else {
+                Vec2::new(6., 5.)
+            };
+            if use_f1 {
+                let kpis = [&accuracy, &third, &first, &mechanics, &velocity, &sectors];
+                let per_row = if ui.available_width() >= 660.0 {
+                    6
+                } else {
+                    3
+                };
+                for group in kpis.chunks(per_row) {
+                    ui.columns(group.len(), |cols| {
+                        for (col, v) in cols.iter_mut().zip(group.iter().copied()) {
+                            readout(col, v, 17., true);
+                        }
+                    });
+                }
+            } else {
+                for group in [&first, &mechanics, &velocity, &sectors].chunks(if narrow { 2 } else { 4 })
+                {
+                    ui.columns(group.len(), |cols| {
+                        for (col, v) in cols.iter_mut().zip(group.iter().copied()) {
+                            readout(col, v, 17., true);
+                        }
+                    });
+                }
             }
             if let Some(ins) = insights {
                 actions = render_history_top_verdict_banner(
@@ -2158,6 +2212,7 @@ pub(super) fn render_global_kpi_ribbon(
             }
         },
     );
+    actions.replay_f1 |= replay_f1_clicked;
     actions
 }
 
@@ -2373,6 +2428,35 @@ mod tests {
                                     render_session_header_bar(
                                         ui, &report, lang, None, None, 10, &mut false,
                                     );
+                                    let f1_inputs = crate::gui::f1_reveal::F1RevealInputs::fallback(
+                                        Some(f64::from(row.score)),
+                                        Some(60.0),
+                                        Some(1400.0),
+                                        [
+                                            crate::gui::f1_reveal::F1Verdict::Yellow,
+                                            crate::gui::f1_reveal::F1Verdict::Green,
+                                            crate::gui::f1_reveal::F1Verdict::Purple,
+                                        ],
+                                    );
+                                    let f1_tl = crate::gui::f1_reveal::F1Timeline::new(
+                                        0.20,
+                                        0.55,
+                                        crate::gui::settings::F1SectorBarMode::Expand,
+                                    );
+                                    let f1_frame = crate::gui::f1_reveal::F1RevealClock::default()
+                                        .sample(
+                                            &f1_inputs,
+                                            &f1_tl,
+                                            crate::gui::settings::F1SectorBarMode::Expand,
+                                        );
+                                    let f1_meta = crate::gui::f1_reveal::F1CardMeta {
+                                        rank: Some(1),
+                                        scenario_name: "Layout",
+                                        duration_sec: Some(60.0),
+                                        pb_score: Some(1400.0),
+                                        score_known: true,
+                                        can_replay: true,
+                                    };
                                     render_global_kpi_ribbon(
                                         ui,
                                         &report,
@@ -2384,6 +2468,7 @@ mod tests {
                                         None,
                                         Some(&insights),
                                         None,
+                                        Some((&f1_meta, &f1_frame)),
                                     );
                                     assert!(
                                         ui.cursor().top() < if width >= 820. { 260. } else { 430. },

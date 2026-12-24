@@ -24,6 +24,7 @@ use crate::gui::official_history::{
     DisplaySourceBadge, DualPbSummary, FeatureUnavailableReason, HistoryRunRow, RunCapabilities,
 };
 use crate::gui::celebration::CelebrationFrame;
+use crate::gui::f1_reveal::{paint_f1_broadcast_card, F1CardMeta, F1RevealFrame};
 use crate::gui::motion::{self, MotionTokens};
 use crate::gui::score_sectors::{local_pace::LocalPaceReason, Highlight, Pace, Review};
 
@@ -270,6 +271,7 @@ pub(crate) fn render_official_summary_header(
     row: &HistoryRunRow,
     dual_pb: &DualPbSummary,
     active_degraded_tab: Option<ActiveTabId>,
+    f1: Option<(&F1CardMeta<'_>, &F1RevealFrame)>,
     action_out: &mut Option<HistoryShellAction>,
 ) {
     ui.scope(|ui| {
@@ -295,6 +297,12 @@ pub(crate) fn render_official_summary_header(
         ui.add_space(8.0);
 
         hero_columns(ui,|ui|{
+        if let Some((meta, frame)) = f1 {
+            if paint_f1_broadcast_card(ui, lang, meta, frame, ui.available_width() < 340.0) {
+                *action_out = Some(HistoryShellAction::ReplayF1Reveal);
+            }
+            ui.add_space(4.0);
+        } else {
         ui.weak(tr(lang,"实际得分 · Score","Actual score"));
         let score=motion::animate_number(ui.ctx(),ui.make_persistent_id("official-score"),row.score, MotionTokens::NUMBER_TWEEN_SEC);
         ui.horizontal_wrapped(|ui| {
@@ -342,6 +350,7 @@ pub(crate) fn render_official_summary_header(
                 ));
             }
         });
+        }
 
         },|ui|{
 
@@ -711,6 +720,7 @@ pub(crate) fn render_in_run_perf_curve_with_frame(
         can_replay,
         is_official_only,
         celebration,
+        None,
         References::default(),
         &mut None,
     )
@@ -728,6 +738,7 @@ pub(crate) fn render_metrics(
     can_replay: bool,
     is_official_only: bool,
     celebration: Option<&CelebrationFrame>,
+    f1_reveal: Option<&F1RevealFrame>,
     refs: References<'_>,
     focused_sector: &mut Option<usize>,
 ) -> PerfCurveAction {
@@ -850,12 +861,12 @@ pub(crate) fn render_metrics(
         let focus=sector.or_else(||review.filter(|_|ui_state.show_score && !(opt_in_kills && active_hl.is_some())).and_then(|r|score_feedback::focus(ui,row,r)));
         let gap=ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y=0.;
-        paint_perf_curve_canvas(ui,lang,&model,span_sec,ui_state,active_hl,review,focus,egui::Id::new(&row.id),celebration,refs,emphasis);
+        paint_perf_curve_canvas(ui,lang,&model,span_sec,ui_state,active_hl,review,focus,egui::Id::new(&row.id),celebration,f1_reveal,refs,emphasis);
         ui.spacing_mut().item_spacing.y=gap;
         if ui_state.score_review_pending {
             ui.weak(tr(lang,"正在比较同条件的历史对局…","Comparing matching historical runs…"));
         } else {
-            score_feedback::feedback(ui,lang,row,review,celebration,dock,focused_sector);
+            score_feedback::feedback(ui,lang,row,review,celebration,f1_reveal,dock,focused_sector);
             if review.is_none() && ui_state.mode==ScoreCurveMode::Record{metric_plot::timing_without_history(ui,lang,&model);}
         }
         if is_official_only {paint_official_perf_totals(ui,lang,decoded);}
@@ -1138,12 +1149,25 @@ impl RecordBand {
         }
     }
 
-    fn markers(self, painter: &egui::Painter, plot: Rect, h: &Highlight, y: f32) {
-        for x in [self.x0, self.x1] {
+    fn markers(
+        self,
+        painter: &egui::Painter,
+        plot: Rect,
+        h: &Highlight,
+        y: f32,
+        show_end: bool,
+    ) {
+        let both = [self.x0, self.x1];
+        let one = [self.x0];
+        for x in if show_end {
+            both.as_slice()
+        } else {
+            one.as_slice()
+        } {
             draw_dashed_line(
                 painter,
-                Pos2::new(x, plot.top()),
-                Pos2::new(x, plot.bottom()),
+                Pos2::new(*x, plot.top()),
+                Pos2::new(*x, plot.bottom()),
                 Stroke::new(1., palette::tint(BRIGHT_PURPLE, 160)),
                 3.,
                 3.,
@@ -1151,10 +1175,14 @@ impl RecordBand {
         }
         let label = |s: String| painter.layout_no_wrap(s, FontId::proportional(10.), BRIGHT_PURPLE);
         let a = label(format!("{}s", h.start));
-        let b = label(format!("{}s", h.end));
         let left =
             |x: f32, w: f32| (x - w * 0.5).clamp(plot.left(), (plot.right() - w).max(plot.left()));
         let xa = left(self.x0, a.size().x);
+        if !show_end {
+            painter.galley(Pos2::new(xa, y), a, BRIGHT_PURPLE);
+            return;
+        }
+        let b = label(format!("{}s", h.end));
         let xb = left(self.x1, b.size().x);
         if xa + a.size().x + 6. <= xb {
             painter.galley(Pos2::new(xa, y), a, BRIGHT_PURPLE);
@@ -1251,6 +1279,7 @@ fn paint_perf_curve_canvas(
     focus: Option<(usize, usize)>,
     run_id: egui::Id,
     celebration: Option<&CelebrationFrame>,
+    f1_reveal: Option<&F1RevealFrame>,
     refs: References<'_>,
     emphasis: Option<metric_plot::Metric>,
 ) {
@@ -1536,12 +1565,20 @@ fn paint_perf_curve_canvas(
     }
 
     // ---- 左轴：累计得分（2.2px 主强调色折线 + 顶部柔和渐变填充，无开火秒弱虚线诚实桥接）----
-    let reveal = motion::ease_out_quart(motion::reveal_progress(
-        ui.ctx(),
-        ui.make_persistent_id("score-curve-reveal"),
-        run_id,
-        MotionTokens::CURVE_REVEAL_SEC,
-    ));
+    let reveal = if let Some(f) = f1_reveal {
+        if f.finished {
+            1.0
+        } else {
+            f.t_frac.clamp(0.0, 1.0)
+        }
+    } else {
+        motion::ease_out_quart(motion::reveal_progress(
+            ui.ctx(),
+            ui.make_persistent_id("score-curve-reveal"),
+            run_id,
+            MotionTokens::CURVE_REVEAL_SEC,
+        ))
+    };
     let clip = |t: f32| {
         Rect::from_min_max(
             rect.min,
@@ -1563,11 +1600,12 @@ fn paint_perf_curve_canvas(
         record_painter.multiply_opacity(
             record_alpha * metric_plot::opacity(metric_plot::Metric::Score, emphasis),
         );
-        if let Some((band, h)) = band
-            .zip(record)
-            .filter(|_| record_alpha > 0. && reveal >= 1.)
-        {
-            band.markers(&record_painter, plot, h, rect.top() + 5.);
+        if let Some((band, h)) = band.zip(record).filter(|(_, h)| {
+            record_alpha > 0.
+                && f1_reveal.map_or(reveal >= 1., |f| f.finished || f.t >= h.start as f64)
+        }) {
+            let show_end = f1_reveal.is_none_or(|f| f.finished || f.t >= h.end as f64);
+            band.markers(&record_painter, plot, h, rect.top() + 5., show_end);
         }
         let record_painter = record_painter.with_clip_rect(clip(reveal));
         let top_fill = palette::tint(accent, (56. * (1. - mix)) as u8);
@@ -1631,10 +1669,62 @@ fn paint_perf_curve_canvas(
         for &(sec, t, score, join) in &coords {
             if !join {
                 flush_score_seg(&painter, &mut seg);
+
+        // Leading playhead dot strictly aligned to shared F1 reveal clock `f.t`
+        if let Some(f) = f1_reveal.filter(|f| !f.finished && f.t > 0.0) {
+            let head_t = f.t.clamp(0.0, axis_time);
+            let idx = coords.partition_point(|c| c.1 <= head_t);
+            let head_score = if idx == 0 {
+                coords.first().map(|c| c.2)
+            } else if idx >= coords.len() {
+                coords.last().map(|c| c.2)
+            } else {
+                let c0 = coords[idx - 1];
+                let c1 = coords[idx];
+                if !c1.3 || (c1.1 - c0.1).abs() < 1e-6 {
+                    Some(c0.2)
+                } else {
+                    let frac = ((head_t - c0.1) / (c1.1 - c0.1)).clamp(0.0, 1.0) as f32;
+                    Some(c0.2 + (c1.2 - c0.2) * frac)
+                }
+            };
+            if let Some(hs) = head_score {
+                let hp = Pos2::new(x_time(head_t), y_score(hs));
+                let full_p = ui.painter_at(rect);
+                full_p.circle_filled(hp, 6.5, palette::accent_soft(76));
+                full_p.circle_filled(hp, 3.4, palette::accent());
+            }
+        }
             }
             seg.push((Pos2::new(x_time(t), y_score(score)), color_for(sec)));
         }
         flush_score_seg(&painter, &mut seg);
+
+        // Leading playhead dot strictly aligned to shared F1 reveal clock `f.t`
+        if let Some(f) = f1_reveal.filter(|f| !f.finished && f.t > 0.0) {
+            let head_t = f.t.clamp(0.0, axis_time);
+            let idx = coords.partition_point(|c| c.1 <= head_t);
+            let head_score = if idx == 0 {
+                coords.first().map(|c| c.2)
+            } else if idx >= coords.len() {
+                coords.last().map(|c| c.2)
+            } else {
+                let c0 = coords[idx - 1];
+                let c1 = coords[idx];
+                if !c1.3 || (c1.1 - c0.1).abs() < 1e-6 {
+                    Some(c0.2)
+                } else {
+                    let frac = ((head_t - c0.1) / (c1.1 - c0.1)).clamp(0.0, 1.0) as f32;
+                    Some(c0.2 + (c1.2 - c0.2) * frac)
+                }
+            };
+            if let Some(hs) = head_score {
+                let hp = Pos2::new(x_time(head_t), y_score(hs));
+                let full_p = ui.painter_at(rect);
+                full_p.circle_filled(hp, 6.5, palette::accent_soft(76));
+                full_p.circle_filled(hp, 3.4, palette::accent());
+            }
+        }
 
         // Kill highlights keep their own gold band and badge above. The score
         // stroke always follows the selected mode, even without a verified review.
@@ -1812,7 +1902,11 @@ fn paint_perf_curve_canvas(
         3.0,
     );
 
+    let unrevealed_hover = f1_reveal.is_some_and(|f| !f.finished && cursor_t > f.t + 0.05);
     let mut lines = vec![format!("{cursor_t:.2} s")];
+    if unrevealed_hover {
+        lines.push(tr(lang, "该时段尚未揭晓", "Not yet revealed").to_string());
+    } else {
     lines.extend(metric_plot::hover(lang, ui_state, m, refs, cursor_t));
     if has_score_series && ui_state.show_score {
         let sec = target_sec as usize;
@@ -1876,11 +1970,12 @@ fn paint_perf_curve_canvas(
                 tr(lang, "原纪录", "Prior best"),
                 h.reference
             ));
-            lines.push(format!(
-                "{} {:+.2}",
-                tr(lang, "提升", "Gain"),
-                h.score - h.reference
-            ));
+                lines.push(format!(
+                    "{} {:+.2}",
+                    tr(lang, "提升", "Gain"),
+                    h.score - h.reference
+                ));
+            }
         }
     }
 
@@ -2307,6 +2402,7 @@ mod tests {
                         &rows[0],
                         &dual_pb,
                         degraded,
+                        None,
                         &mut action,
                     );
                     assert!(action.is_none(), "纯渲染不应自行触发状态迁移");
@@ -2634,7 +2730,7 @@ mod tests {
                             Some(review),
                             None,
                             egui::Id::new("test"),
-                            None, References::default(), None,
+                            None, None, References::default(), None,
                         );
                     });
                 },
@@ -2781,7 +2877,7 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let rect = ui.available_rect_before_wrap();
                     click = egui::pos2(rect.left() + CURVE_AXIS_LEFT + 0.55 * (rect.width() - CURVE_AXIS_LEFT - CURVE_AXIS_RIGHT), rect.top() + 18.);
-                    score_feedback::dock(ui, UiLang::En, &review, None, &mut focused);
+                    score_feedback::dock(ui, UiLang::En, &review, None, None, &mut focused);
                 });
             });
         }
@@ -2833,6 +2929,7 @@ mod tests {
                                 Some(&review),
                                 false,
                                 true,
+                                None,
                                 None,
                                 References::default(),
                                 &mut focus,
@@ -3319,6 +3416,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn f1_reveal_anti_spoiler_hides_future_sectors_summary_and_hover() {
+        use crate::gui::f1_reveal::{F1RevealClock, F1RevealInputs, F1Timeline, F1Verdict};
+        use crate::gui::settings::F1SectorBarMode;
+
+        let review = synthetic_pb();
+        let perf = Ok(decoded_with(
+            (0..60).map(|s| bucket(s, 2, 1, 1, 1.0)).collect(),
+            60.0,
+            1.0,
+        ));
+        let row = mk_row(
+            RunId::Telemetry("spoiler_check.json".into()),
+            "QA",
+            5000,
+            60.0,
+            DisplaySourceBadge::OfficialPerf,
+        );
+        let inputs = F1RevealInputs::fallback(
+            Some(60.0),
+            Some(60.0),
+            Some(55.0),
+            [F1Verdict::Green, F1Verdict::Purple, F1Verdict::Yellow],
+        );
+        let tl = F1Timeline::new(0.40, 0.55, F1SectorBarMode::Expand);
+        let clock = F1RevealClock {
+            elapsed: 0.15, // inside RollS1 (t < 20s)
+            settled: false,
+        };
+        let f1_frame = clock.sample(&inputs, &tl, F1SectorBarMode::Expand);
+        assert!(f1_frame.t < 20.0 && !f1_frame.finished && !f1_frame.final_locked);
+
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        motion::sync_context_config(&ctx, false);
+        let mut state = PerfCurveUiState::default();
+        // Hover at x corresponding to t ~ 30s (middle of plot, unrevealed during RollS1)
+        let hover_pos = Pos2::new(420.0, 150.0);
+        let mut run_frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(820.0, 900.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_metrics(
+                            ui,
+                            UiLang::En,
+                            &row,
+                            Some(&perf),
+                            &mut state,
+                            None,
+                            Some(&review),
+                            false,
+                            false,
+                            None,
+                            Some(&f1_frame),
+                            References::default(),
+                            &mut None,
+                        );
+                    });
+                },
+            )
+        };
+        let _ = run_frame(vec![egui::Event::PointerMoved(hover_pos)]);
+        let out = run_frame(vec![egui::Event::PointerMoved(hover_pos)]);
+        let texts: Vec<String> = out
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        let pending_count = texts.iter().filter(|t| t.as_str() == "Pending").count();
+        assert_eq!(pending_count, 2, "S2 and S3 must stay Pending while S1 rolls: {texts:?}");
+        assert!(texts.iter().any(|t| t.as_str() == "Rolling"));
+        assert!(texts.iter().any(|t| t.contains("Not yet revealed")));
     }
 
 }

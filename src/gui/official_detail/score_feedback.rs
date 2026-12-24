@@ -9,6 +9,7 @@ use crate::gui::score_sectors::{
 };
 use crate::gui::{
     celebration::{CelebrationFrame, CelebrationMode, CelebrationThresholds, CelebrationTier},
+    f1_reveal::{mix_color, F1RevealFrame, F1SectorStage, F1_WHITE},
     motion::{self, MotionTokens},
     theme::{semibold_font, type_scale, RichTextExt},
     widgets::{lerp_color, show_inset},
@@ -219,23 +220,37 @@ fn summary(
     row: &HistoryRunRow,
     r: &Review,
     frame: Option<&CelebrationFrame>,
+    f1_reveal: Option<&F1RevealFrame>,
 ) {
+    let locked = f1_reveal.is_none_or(|f| f.final_locked);
     let purple = palette::RECORD_PURPLE;
-    let actual = lerp_color(
-        palette::TEXT_PRIMARY,
-        purple,
-        frame.map_or(0., |f| f.score_purple),
-    );
+    let actual = if !locked {
+        palette::TEXT_MUTED
+    } else {
+        lerp_color(
+            palette::TEXT_PRIMARY,
+            purple,
+            frame.map_or(0., |f| f.score_purple),
+        )
+    };
     let gap = r.theory_before.map(|t| r.actual - t);
-    let gap_color = match gap {
-        Some(v) if v > 0. => palette::PACE_GREEN,
-        Some(v) if v < 0. => palette::PACE_YELLOW,
-        _ => palette::TEXT_SECONDARY,
+    let gap_color = if !locked {
+        palette::TEXT_MUTED
+    } else {
+        match gap {
+            Some(v) if v > 0. => palette::PACE_GREEN,
+            Some(v) if v < 0. => palette::PACE_YELLOW,
+            _ => palette::TEXT_SECONDARY,
+        }
     };
     let readings = [
         (
             tr(lang, "本局实际得分", "Actual score"),
-            format!("{:.2}", r.actual),
+            if locked {
+                format!("{:.2}", r.actual)
+            } else {
+                "—".into()
+            },
             actual,
         ),
         (
@@ -246,7 +261,11 @@ fn summary(
         ),
         (
             tr(lang, "与理论差距", "Gap to theoretical"),
-            gap.map_or_else(|| "—".into(), |v| format!("{v:+.2}")),
+            if locked {
+                gap.map_or_else(|| "—".into(), |v| format!("{v:+.2}"))
+            } else {
+                "—".into()
+            },
             gap_color,
         ),
     ];
@@ -304,7 +323,7 @@ fn summary(
                 });
             }
         });
-    if r.overall_pb.is_some() || r.all_purple {
+    if locked && (r.overall_pb.is_some() || r.all_purple) {
         ui.horizontal_wrapped(|ui| {
             if let Some(pb) = r.overall_pb {
                 badge(
@@ -336,7 +355,7 @@ fn summary(
             "Missing verified sector points; no three-sector composite yet.",
         ));
     }
-    if let Some(pb) = r.overall_pb {
+    if let Some(pb) = r.overall_pb.filter(|_| locked) {
         let alpha = frame.map_or(1., |f| f.record_meta_alpha);
         let mut info = match lang {
             UiLang::Zh => format!(
@@ -402,6 +421,7 @@ pub(super) fn dock(
     lang: UiLang,
     r: &Review,
     frame: Option<&CelebrationFrame>,
+    f1_reveal: Option<&F1RevealFrame>,
     focused: &mut Option<usize>,
 ) {
     use egui::{pos2, vec2, Align2, Rect, Stroke};
@@ -446,25 +466,74 @@ pub(super) fn dock(
                 motion::ease_out_cubic(t / 0.25) * (1. - motion::ease_out_cubic((t - 0.25) / 0.8))
             }
         });
-        let (status, color) = if !s.observed {
-            (tr(lang, "缺测", "Missing"), palette::TEXT_MUTED)
-        } else if s.is_pb {
-            (tr(lang, "段纪录", "Sector PB"), palette::RECORD_PURPLE)
-        } else {
-            s.pace
-                .map(|v| pace_label(lang, v))
-                .unwrap_or((tr(lang, "待比较", "Not rated"), palette::TEXT_SECONDARY))
+        let f1_stage = f1_reveal
+            .filter(|f| !f.finished)
+            .map(|f| f.sectors[i].stage);
+        let (status, color) = match f1_stage {
+            Some(F1SectorStage::Unstarted) => {
+                (tr(lang, "未揭晓", "Pending"), palette::TEXT_MUTED)
+            }
+            Some(F1SectorStage::Rolling { .. }) => (tr(lang, "结算中", "Rolling"), F1_WHITE),
+            Some(F1SectorStage::Settled { snap }) => {
+                let (st, final_c) = if !s.observed {
+                    (tr(lang, "缺测", "Missing"), palette::TEXT_MUTED)
+                } else if s.is_pb {
+                    (tr(lang, "段纪录", "Sector PB"), palette::RECORD_PURPLE)
+                } else {
+                    s.pace
+                        .map(|v| pace_label(lang, v))
+                        .unwrap_or((tr(lang, "待比较", "Not rated"), palette::TEXT_SECONDARY))
+                };
+                (st, mix_color(F1_WHITE, final_c, snap))
+            }
+            None => {
+                if !s.observed {
+                    (tr(lang, "缺测", "Missing"), palette::TEXT_MUTED)
+                } else if s.is_pb {
+                    (tr(lang, "段纪录", "Sector PB"), palette::RECORD_PURPLE)
+                } else {
+                    s.pace
+                        .map(|v| pace_label(lang, v))
+                        .unwrap_or((tr(lang, "待比较", "Not rated"), palette::TEXT_SECONDARY))
+                }
+            }
         };
         let bg = lerp_color(palette::BG_DOCK, palette::BG_RAISED, hover * 0.6);
         p.rect_filled(rect, 0., lerp_color(bg, color, glow * 0.10));
-        let dim = frame.map_or(0., |f| {
-            0.42 * (1. - motion::ease_out_cubic((f.elapsed - [0.30, 0.55, 0.80][i]) / 0.25))
-        });
-        p.rect_filled(
-            Rect::from_min_size(rect.min, vec2(cell, 3.)),
-            0.,
-            lerp_color(color, bg, dim),
-        );
+        match f1_stage {
+            Some(F1SectorStage::Unstarted) => {
+                p.rect_filled(
+                    Rect::from_min_size(rect.min, vec2(cell, 3.)),
+                    0.,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                );
+            }
+            Some(F1SectorStage::Rolling { progress }) => {
+                p.rect_filled(
+                    Rect::from_min_size(rect.min, vec2(cell, 3.)),
+                    0.,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                );
+                p.rect_filled(
+                    Rect::from_min_size(rect.min, vec2(cell * progress.clamp(0., 1.), 3.)),
+                    0.,
+                    F1_WHITE,
+                );
+            }
+            Some(F1SectorStage::Settled { .. }) => {
+                p.rect_filled(Rect::from_min_size(rect.min, vec2(cell, 3.)), 0., color);
+            }
+            None => {
+                let dim = frame.map_or(0., |f| {
+                    0.42 * (1. - motion::ease_out_cubic((f.elapsed - [0.30, 0.55, 0.80][i]) / 0.25))
+                });
+                p.rect_filled(
+                    Rect::from_min_size(rect.min, vec2(cell, 3.)),
+                    0.,
+                    lerp_color(color, bg, dim),
+                );
+            }
+        }
         if i > 0 {
             p.vline(
                 rect.left(),
@@ -529,35 +598,65 @@ pub(super) fn dock(
             semibold_font(ui.ctx(), size),
             color,
         );
-        let value = if s.observed {
-            format!("{:.2}", s.current)
-        } else {
-            "—".into()
+        let (value, val_color) = match f1_stage {
+            Some(F1SectorStage::Unstarted) => ("—".into(), palette::TEXT_MUTED),
+            Some(F1SectorStage::Rolling { progress }) => (
+                if s.observed {
+                    format!("{:.2}", s.current * progress as f64)
+                } else {
+                    "—".into()
+                },
+                F1_WHITE,
+            ),
+            _ => (
+                if s.observed {
+                    format!("{:.2}", s.current)
+                } else {
+                    "—".into()
+                },
+                palette::TEXT_PRIMARY,
+            ),
         };
         line(
             &value,
             if narrow { 56. } else { 43. },
             18.,
-            palette::TEXT_PRIMARY,
+            val_color,
             false,
             if narrow { w } else { w * 0.50 },
         );
-        if let Some(avg) = s.mean.filter(|_| s.observed) {
-            let delta = s.current - avg;
-            line(
-                &format!("{} {delta:+.2}", tr(lang, "较均值", "vs avg")),
-                if narrow { 76. } else { 44. },
-                11.,
-                s.pace
-                    .map_or(palette::TEXT_SECONDARY, |v| pace_label(lang, v).1),
-                !narrow,
-                if narrow { w } else { w * 0.49 },
-            );
+        let show_delta = !matches!(
+            f1_stage,
+            Some(F1SectorStage::Unstarted | F1SectorStage::Rolling { .. })
+        );
+        if show_delta {
+            if let Some(avg) = s.mean.filter(|_| s.observed) {
+                let delta = s.current - avg;
+                line(
+                    &format!("{} {delta:+.2}", tr(lang, "较均值", "vs avg")),
+                    if narrow { 76. } else { 44. },
+                    11.,
+                    s.pace
+                        .map_or(palette::TEXT_SECONDARY, |v| pace_label(lang, v).1),
+                    !narrow,
+                    if narrow { w } else { w * 0.49 },
+                );
+            }
         }
+        let dim_cell = egui::Color32::from_rgb(44, 49, 61);
         for (j, pace) in pace_cells(r, s).iter().enumerate() {
-            let c = pace.map_or(egui::Color32::from_rgb(44, 49, 61), |v| {
-                pace_label(lang, v).1
-            });
+            let c = match f1_stage {
+                Some(F1SectorStage::Unstarted) => dim_cell,
+                Some(F1SectorStage::Rolling { progress }) => {
+                    let lit = (progress * 10.0).floor() as usize;
+                    if j < lit {
+                        egui::Color32::from_rgba_unmultiplied(245, 247, 250, 115)
+                    } else {
+                        dim_cell
+                    }
+                }
+                _ => pace.map_or(dim_cell, |v| pace_label(lang, v).1),
+            };
             let step = w / 10.;
             p.rect_filled(
                 Rect::from_min_size(
@@ -620,15 +719,17 @@ pub(super) fn render(
     r: Option<&Review>,
     frame: Option<&CelebrationFrame>,
 ) -> Option<(usize, usize)> {
-    feedback(ui, lang, row, r, frame, true, &mut None)
+    feedback(ui, lang, row, r, frame, None, true, &mut None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn feedback(
     ui: &mut egui::Ui,
     lang: UiLang,
     row: &HistoryRunRow,
     r: Option<&Review>,
     frame: Option<&CelebrationFrame>,
+    f1_reveal: Option<&F1RevealFrame>,
     show_dock: bool,
     focused: &mut Option<usize>,
 ) -> Option<(usize, usize)> {
@@ -641,10 +742,10 @@ pub(super) fn feedback(
         return None;
     };
     if show_dock {
-        dock(ui, lang, r, frame, focused);
+        dock(ui, lang, r, frame, f1_reveal, focused);
     }
     ui.add_space(5.);
-    summary(ui, lang, row, r, frame);
+    summary(ui, lang, row, r, frame, f1_reveal);
     if r.prior < 3 {
         ui.weak(match lang {
             UiLang::Zh => format!("已有 {} 局可比历史；累计 3 局后显示表现对比色。", r.prior),
@@ -652,7 +753,11 @@ pub(super) fn feedback(
         });
     }
     let key = key(row);
-    let mut selected = cards::render(ui, lang, r, row.epoch_ms, key, focused);
+    let mut selected = if f1_reveal.is_some_and(|f| !f.final_locked) {
+        None
+    } else {
+        cards::render(ui, lang, r, row.epoch_ms, key, focused)
+    };
     egui::CollapsingHeader::new(tr(lang,"纪录来源与长期趋势说明","Record sources and long-term trends"))
         .icon(|ui,t,resp|{
             let paint=if t>0.5{crate::gui::widgets::paint_caret_down}else{crate::gui::widgets::paint_caret_right};
