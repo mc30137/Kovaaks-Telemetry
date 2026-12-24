@@ -339,16 +339,16 @@ impl KovaaksCoachApp {
             ui,
             tr(
                 lang,
-                "F1 广播计分卡与全局同步动效",
-                "F1 Broadcast Card & Sync Motion",
+                "分段计时计分卡与全局同步动效",
+                "Split-Timer Score Card & Sync Motion",
             ),
             |ui| {
                 if !self.settings.enable_animations {
                     ui.label(
                         RichText::new(tr(
                             lang,
-                            "已关闭全局界面动效，F1 分段揭晓当前不会自动播放。请先在下方开启「界面动效与破纪录庆祝」。",
-                            "Global interface motion is off, so F1 reveal animations are paused. Enable Interface motion below to activate.",
+                            "已关闭全局界面动效，分段同步揭晓当前不会自动播放。请先在下方开启「界面动效与破纪录庆祝」。",
+                            "Global interface motion is off, so split-sector reveal animations are paused. Enable Interface motion below to activate.",
                         ))
                         .size(type_scale::FOOTNOTE)
                         .color(palette::TEXT_MUTED),
@@ -536,8 +536,8 @@ impl KovaaksCoachApp {
                 }
                 ui.weak(tr(
                     lang,
-                    "关闭后将停用微动效、F1 分段揭晓与 PB / 三段全紫庆祝动画，保留全部静态纪录信息。",
-                    "Turn off transitions, F1 reveal, and PB / ALL PURPLE animations. All record details remain visible.",
+                    "关闭后将停用微动效、分段同步揭晓与 PB / 三段全紫庆祝动画，保留全部静态纪录信息。",
+                    "Turn off transitions, split-sector reveal, and PB / ALL PURPLE animations. All record details remain visible.",
                 ));
                 crate::gui::widgets::hairline_h(ui);
                 ui.horizontal_wrapped(|ui| {

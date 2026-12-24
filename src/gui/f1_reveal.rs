@@ -869,8 +869,8 @@ pub(crate) fn paint_f1_broadcast_card(
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(tr(
                 lang,
-                "重播 F1 分段揭晓动效",
-                "Replay F1 reveal animation",
+                "重播分段同步揭晓动效",
+                "Replay split-sector reveal animation",
             ));
         let bg = if resp.hovered() {
             Color32::from_rgb(40, 46, 58)
