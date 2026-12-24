@@ -17,6 +17,19 @@ pub struct BotSnapshot {
     pub collider_kind: u8,
 }
 
+/// 单帧武器计数器的内存读取质量状态（区分实读与 250ms 缓存保持）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CounterReadQuality {
+    /// 未读到武器实例、读失败已超时（>= 250ms）或无存活靶标回落零值
+    #[default]
+    Invalid = 0,
+    /// 本帧 ReadProcessMemory 实际成功读取到武器计数器
+    LiveRead = 1,
+    /// 局中瞬时读失败（< 250ms），沿用上一次有效读数（不可当成真实停火）
+    HeldFallback = 2,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct WorldFrameSnapshot {
     pub timestamp_ms: f64,      // 相对对局开始的毫秒数 (500Hz, dt ≈ 2.0ms)
@@ -40,9 +53,28 @@ pub struct WorldFrameSnapshot {
     /// 本帧计数器有实测读数或同一武器的短时保持值。
     #[serde(default = "default_true")]
     pub weapon_counter_valid: bool,
+    /// 细粒度计数器读取质量；旧快照缺省按 `weapon_counter_valid` 推断。
+    #[serde(default)]
+    pub weapon_counter_quality: CounterReadQuality,
     /// 采样时的武器实例地址，旧帧缺省为零。
     #[serde(default)]
     pub weapon_actor_id: u64,
+}
+
+impl WorldFrameSnapshot {
+    /// 返回兼容旧快照与合成字面量的有效读取质量：
+    /// - `weapon_counter_valid == false` 一律视为 `Invalid`；
+    /// - 旧数据/字面量仅置 `weapon_counter_valid = true` 且 `weapon_counter_quality` 为默认 `Invalid` 时，视为 `LiveRead`。
+    #[inline]
+    pub fn effective_counter_quality(&self) -> CounterReadQuality {
+        if !self.weapon_counter_valid {
+            CounterReadQuality::Invalid
+        } else if self.weapon_counter_quality == CounterReadQuality::Invalid {
+            CounterReadQuality::LiveRead
+        } else {
+            self.weapon_counter_quality
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -61,6 +93,7 @@ impl Default for WorldFrameSnapshot {
             raw_input_events: 0,
             capture_gap: false,
             weapon_counter_valid: true,
+            weapon_counter_quality: CounterReadQuality::LiveRead,
             weapon_actor_id: 0,
             lmb_pressed: false,
             shots_fired_total: 0,

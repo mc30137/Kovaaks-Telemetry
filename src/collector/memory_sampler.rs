@@ -3,7 +3,7 @@ use crate::collector::ring_buffer::{FrameRingBuffer, DEFAULT_RING_CAPACITY};
 use crate::process::attach::ProcessHandle;
 use crate::process::scanner::GlobalAddresses;
 use crate::process::ue4_reflection::{OffsetRegistry, Ue4Reflector};
-use crate::types::{BotSnapshot, WorldFrameSnapshot, MAX_TRACKED_BOTS};
+use crate::types::{BotSnapshot, CounterReadQuality, WorldFrameSnapshot, MAX_TRACKED_BOTS};
 use std::collections::{HashMap, HashSet};
 use std::ptr::null;
 use std::sync::Arc;
@@ -61,25 +61,25 @@ fn resolve_fallback_weapon_counters(
     read_result: Option<(u32, u32, f32)>,
     last_valid_counters: &mut Option<(u32, u32, f32)>,
     miss_since_ticks: &mut Option<i64>,
-) -> (u32, u32, f32, bool) {
+) -> (u32, u32, f32, CounterReadQuality) {
     if let Some(counters) = read_result {
         *last_valid_counters = Some(counters);
         *miss_since_ticks = None;
-        return (counters.0, counters.1, counters.2, true);
+        return (counters.0, counters.1, counters.2, CounterReadQuality::LiveRead);
     }
 
     if any_alive_bot {
         if let Some(prev) = *last_valid_counters {
             let start_ticks = *miss_since_ticks.get_or_insert(now_ticks);
             if clock.ticks_to_ms(now_ticks - start_ticks) < WEAPON_COUNTER_HOLD_MAX_MS {
-                return (prev.0, prev.1, prev.2, true);
+                return (prev.0, prev.1, prev.2, CounterReadQuality::HeldFallback);
             }
         }
     }
 
     *last_valid_counters = None;
     *miss_since_ticks = None;
-    (0, 0, 0.0, false)
+    (0, 0, 0.0, CounterReadQuality::Invalid)
 }
 
 fn bind_weapon_counter_cache(
@@ -1446,7 +1446,7 @@ impl MemorySampler {
             &mut self.last_valid_counters,
             &mut self.weapon_read_miss_since_ticks,
         );
-        let (shots_fired_total, shots_hit_total, damage_total, weapon_counter_valid) =
+        let (shots_fired_total, shots_hit_total, damage_total, weapon_counter_quality) =
             resolve_fallback_weapon_counters(
                 &self.clock,
                 now_ticks,
@@ -1455,9 +1455,11 @@ impl MemorySampler {
                 &mut self.last_valid_counters,
                 &mut self.weapon_read_miss_since_ticks,
             );
+        let weapon_counter_valid = weapon_counter_quality != CounterReadQuality::Invalid;
 
         Some(WorldFrameSnapshot {
             weapon_counter_valid,
+            weapon_counter_quality,
             weapon_actor_id: self.cached_player.weapon_actor,
             timestamp_ms,
             cam_pos,
@@ -1740,13 +1742,16 @@ mod tests {
     fn legacy_frame_defaults_keep_valid_counters_and_unknown_weapon() {
         let frame = WorldFrameSnapshot::default();
         assert!(frame.weapon_counter_valid);
+        assert_eq!(frame.weapon_counter_quality, CounterReadQuality::LiveRead);
         assert_eq!(frame.weapon_actor_id, 0);
         let mut json = serde_json::to_value(frame).unwrap();
         let fields = json.as_object_mut().unwrap();
         fields.remove("weapon_counter_valid");
+        fields.remove("weapon_counter_quality");
         fields.remove("weapon_actor_id");
         let legacy: WorldFrameSnapshot = serde_json::from_value(json).unwrap();
         assert!(legacy.weapon_counter_valid);
+        assert_eq!(legacy.effective_counter_quality(), CounterReadQuality::LiveRead);
         assert_eq!(legacy.weapon_actor_id, 0);
     }
 
@@ -1788,9 +1793,9 @@ mod tests {
             &mut last_valid,
             &mut miss_since,
         );
-        assert_eq!(c0, (42, 35, 3500.0, true));
+        assert_eq!(c0, (42, 35, 3500.0, CounterReadQuality::LiveRead));
 
-        // 局中瞬时读取失败（0ms / 50ms < 250ms）：应保持 42 不归零
+        // 局中瞬时读取失败（0ms / 50ms < 250ms）：应保持 42 不归零并标记 HeldFallback
         let t1 = t0 + ((clock.freq as f64 * 0.05) as i64);
         let c1 = resolve_fallback_weapon_counters(
             &clock,
@@ -1800,10 +1805,10 @@ mod tests {
             &mut last_valid,
             &mut miss_since,
         );
-        assert_eq!(c1, (42, 35, 3500.0, true));
+        assert_eq!(c1, (42, 35, 3500.0, CounterReadQuality::HeldFallback));
         assert!(miss_since.is_some());
 
-        // 超过 250ms（300ms）：应清空兜底并返回 (0, 0, 0.0)
+        // 超过 250ms（300ms）：应清空兜底并返回 (0, 0, 0.0, Invalid)
         let t2 = t1 + ((clock.freq as f64 * 0.30) as i64);
         let c2 = resolve_fallback_weapon_counters(
             &clock,
@@ -1813,7 +1818,7 @@ mod tests {
             &mut last_valid,
             &mut miss_since,
         );
-        assert_eq!(c2, (0, 0, 0.0, false));
+        assert_eq!(c2, (0, 0, 0.0, CounterReadQuality::Invalid));
         assert!(last_valid.is_none());
 
         // 无存活靶标时即使刚失读也立即归零，不拖尾到下一局
@@ -1833,7 +1838,7 @@ mod tests {
             &mut last_valid,
             &mut miss_since,
         );
-        assert_eq!(c3, (0, 0, 0.0, false));
+        assert_eq!(c3, (0, 0, 0.0, CounterReadQuality::Invalid));
         assert!(last_valid.is_none());
     }
 }
