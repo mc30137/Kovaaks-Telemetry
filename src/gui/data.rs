@@ -3298,6 +3298,9 @@ mod advanced_aggregation_tests {
         beam.is_beam_tracking_session = true;
         beam.session_meta.integrity_check.official_shots_fired = 20;
         beam.session_meta.integrity_check.official_shots_hit = 5;
+        beam.session_meta.integrity_check.telemetry_shots_fired = 20;
+        beam.session_meta.integrity_check.telemetry_shots_hit = 5;
+        assert!(!beam.session_meta.integrity_check.incomplete_frames());
         let mut clicks = beam.clone();
         clicks.is_beam_tracking_session = false;
         clicks.tracking_analysis.applicable = true;
