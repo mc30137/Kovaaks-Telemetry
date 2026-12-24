@@ -883,13 +883,32 @@ pub(crate) fn paint_f1_broadcast_card(
             F1_HEADER_FG
         };
         p.rect_filled(btn_rect, Rounding::same(3.0), bg);
-        p.text(
-            btn_rect.center(),
-            Align2::CENTER_CENTER,
-            "↻",
-            semibold_font(ui.ctx(), 11.5),
-            fg,
+        // 矢量绘制环形重播箭头，避免字体缺失显示豆腐块
+        let center = btn_rect.center();
+        let radius = (btn_size.x * 0.28).max(3.5);
+        let stroke = Stroke::new(1.5, fg);
+        let start_ang = -std::f32::consts::FRAC_PI_4;
+        let end_ang = start_ang + std::f32::consts::TAU * 0.78;
+        let segs = 12usize;
+        let arc: Vec<Pos2> = (0..=segs)
+            .map(|k| {
+                let a = lerp_f32(start_ang, end_ang, k as f32 / segs as f32);
+                Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+            })
+            .collect();
+        p.add(egui::Shape::line(arc, stroke));
+        // 起点处绘制顺时针小三角箭头
+        let tip = Pos2::new(
+            center.x + radius * start_ang.cos(),
+            center.y + radius * start_ang.sin(),
         );
+        let head = (radius * 0.85).max(2.6);
+        let tangent = Vec2::new(-start_ang.sin(), start_ang.cos());
+        let radial = Vec2::new(start_ang.cos(), start_ang.sin());
+        let p1 = tip + tangent * head;
+        let p2 = tip - tangent * (head * 0.35) + radial * (head * 0.55);
+        let p3 = tip - tangent * (head * 0.35) - radial * (head * 0.55);
+        p.add(egui::Shape::convex_polygon(vec![p1, p2, p3], fg, Stroke::NONE));
         if resp.clicked() {
             replayed = true;
         }
