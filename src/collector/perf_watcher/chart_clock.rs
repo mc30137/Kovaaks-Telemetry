@@ -18,9 +18,25 @@ pub(crate) struct PerfChartBin {
     pub needs_verified_end: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PerfMergedCountCandidate {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub fired: u32,
+    pub hits: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PerfChartEvidence {
     pub bins: Arc<[PerfChartBin]>,
+    /// Isolated 2-second merged count candidates `[i-2, i]` where tick `i-1`
+    /// is missing and both neighbors are observed. Never included in `bins`
+    /// so Score/SPM remain strictly unchanged.
+    pub merged_count_candidates: Arc<[PerfMergedCountCandidate]>,
+    /// True if any consecutive multi-tick gap or missing terminal boundary exists.
+    pub has_multi_tick_gap: bool,
+    /// True only when paired CSV confirms counts reconcile with no pauses and matching hash.
+    pub counts_reconciled_no_pause: bool,
     /// Duration filled by the history index only after an independent CSV check.
     pub verified_end_s: Option<f64>,
     pub native_start_ms: Option<u64>,
@@ -162,7 +178,44 @@ impl PerfChartEvidence {
                 });
             }
         }
+        let max_int_slot = end
+            .map(|e| e.floor() as usize)
+            .unwrap_or_else(|| {
+                (1..final_slot)
+                    .rev()
+                    .find(|&i| gs[i].first.is_some())
+                    .unwrap_or(0)
+            })
+            .min(final_slot.saturating_sub(1));
+        let mut has_multi_tick_gap = max_int_slot > 0 && !observed(max_int_slot);
+        if !has_multi_tick_gap {
+            has_multi_tick_gap = (2..=max_int_slot).any(|i| !observed(i - 1) && !observed(i));
+        }
+        if !has_multi_tick_gap && tail {
+            has_multi_tick_gap =
+                end.is_some_and(|e| e > e.floor() && !observed(e.floor() as usize));
+        }
+        let mut merged_count_candidates = Vec::new();
+        for i in 2..=max_int_slot {
+            if observed(i - 2)
+                && !observed(i - 1)
+                && observed(i)
+                && gs[i - 1].fired == 0
+                && gs[i - 1].hits == 0
+                && !end.is_some_and(|e| i as f64 > e + 1e-8)
+            {
+                let g = gs[i];
+                merged_count_candidates.push(PerfMergedCountCandidate {
+                    start_s: (i - 2) as f64,
+                    end_s: i as f64,
+                    fired: g.fired,
+                    hits: g.hits,
+                });
+            }
+        }
         out.bins = bins.into();
+        out.merged_count_candidates = merged_count_candidates.into();
+        out.has_multi_tick_gap = has_multi_tick_gap;
         out.declared_reached_end_s = end;
         out
     }
@@ -205,6 +258,49 @@ mod tests {
             PerfChartEvidence::decode(&t, &events(&t), Some(3.), true, None, false)
                 .bins
                 .is_empty()
+        );
+    }
+    #[test]
+    fn isolated_missing_tick_captures_2s_count_candidate_without_touching_bins() {
+        let t = [0.99, 2.99, 3.99, 4.99];
+        let s = PerfChartEvidence::decode(&t, &events(&t), Some(5.), true, Some(1), false);
+        assert_eq!(
+            s.bins.iter().map(|b| b.end_s).collect::<Vec<_>>(),
+            [1., 4., 5.]
+        );
+        assert!(!s.has_multi_tick_gap);
+        assert_eq!(
+            s.merged_count_candidates.as_ref(),
+            &[PerfMergedCountCandidate {
+                start_s: 1.,
+                end_s: 3.,
+                fired: 2,
+                hits: 1,
+            }]
+        );
+    }
+    #[test]
+    fn consecutive_missing_ticks_flag_multi_tick_gap_and_emit_no_candidate() {
+        let t = [0.99, 3.99, 4.99];
+        let s = PerfChartEvidence::decode(&t, &events(&t), Some(5.), true, Some(1), false);
+        assert!(s.has_multi_tick_gap);
+        assert!(s.merged_count_candidates.is_empty());
+    }
+    #[test]
+    fn fractional_tail_keeps_needs_verified_end_and_captures_interior_candidate() {
+        let t = [0.99, 2.99, 3.99, 4.71];
+        let s = PerfChartEvidence::decode(&t, &events(&t), Some(4.714), true, Some(1), false);
+        assert!(!s.has_multi_tick_gap);
+        assert_eq!(s.bins.last().unwrap().end_s, 4.714);
+        assert!(s.bins.last().unwrap().needs_verified_end);
+        assert_eq!(
+            s.merged_count_candidates.as_ref(),
+            &[PerfMergedCountCandidate {
+                start_s: 1.,
+                end_s: 3.,
+                fired: 2,
+                hits: 1,
+            }]
         );
     }
 }
