@@ -796,6 +796,7 @@ mod tests {
             cell_hi: hi,
             is_merged_span: merged,
             window_uses_merged: merged,
+            is_opening_blind: false,
             quality: CountQuality::Observed,
         };
         let pts = vec![

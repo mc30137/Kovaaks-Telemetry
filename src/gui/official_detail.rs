@@ -29,6 +29,7 @@ use crate::gui::motion::{self, MotionTokens};
 use crate::gui::score_sectors::{local_pace::LocalPaceReason, Pace, Review};
 
 pub(crate) mod counts;
+pub(crate) mod local_counts;
 pub(crate) mod spm;
 pub(crate) mod pb;
 pub(crate) mod view_speed;

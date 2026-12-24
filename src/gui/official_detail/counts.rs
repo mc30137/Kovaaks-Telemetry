@@ -30,6 +30,7 @@ pub(crate) struct CountPoint {
     pub(crate) cell_hi: f64,
     pub(crate) is_merged_span: bool,
     pub(crate) window_uses_merged: bool,
+    pub(crate) is_opening_blind: bool,
     pub(crate) quality: CountQuality,
 }
 
@@ -51,6 +52,7 @@ impl CountPoint {
             cell_hi: hi,
             is_merged_span: false,
             window_uses_merged: false,
+            is_opening_blind: false,
             quality: CountQuality::Missing,
         }
     }
@@ -231,6 +233,7 @@ fn append_run(
             cell_hi: c.hi,
             is_merged_span: c.is_merged,
             window_uses_merged: cells[l..r].iter().any(|x| x.is_merged),
+            is_opening_blind: false,
             quality,
         });
     }
