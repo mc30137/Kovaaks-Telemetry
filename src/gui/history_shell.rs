@@ -1038,14 +1038,14 @@ fn score_fraction(row: &HistoryRunRow, max_score: f32) -> Option<f32> {
 /// entry per drawer slot, and never skip a visible row or a selection animation.
 fn render_measured_drawer_row(
     ui: &mut egui::Ui, slot: usize, lang: UiLang, row: &HistoryRunRow,
-    selected: bool, best: Option<usize>, max_score: f32,
+    selected: bool, max_score: f32,
 ) -> egui::Response {
     let width = ui.available_width();
     let slot_id = ui.make_persistent_id(("drawer-measured-row", slot));
     let key = egui::Id::new((
         &row.id, &row.scenario_name, &row.date_label, row.badge.short_label(false),
         row.score.to_bits(), row.accuracy_pct.map(f32::to_bits),
-        score_fraction(row, max_score).is_some(), best, lang == UiLang::Zh,
+        score_fraction(row, max_score).is_some(), lang == UiLang::Zh,
         width.to_bits(), ui.ctx().pixels_per_point().to_bits(),
     ));
     let id = ui.make_persistent_id(("drawer-row", &row.id));
@@ -1061,7 +1061,7 @@ fn render_measured_drawer_row(
             }
         }
     }
-    let resp = render_drawer_run_row(ui, lang, row, selected, best, max_score);
+    let resp = render_drawer_run_row(ui, lang, row, selected, max_score);
     if folded {
         ui.ctx().data_mut(|d| d.insert_temp(slot_id, (key, resp.rect.height())));
     }
@@ -1073,7 +1073,6 @@ fn render_drawer_run_row(
     lang: UiLang,
     row: &HistoryRunRow,
     is_selected: bool,
-    best_window_sec: Option<usize>,
     max_score: f32,
 ) -> egui::Response {
     use super::motion::{animate_bool, ease_out_cubic, MotionTokens};
@@ -1140,13 +1139,6 @@ fn render_drawer_run_row(
                         palette::TEXT_SECONDARY
                     },
                 );
-                if let Some(w) = best_window_sec {
-                    let lbl = match lang {
-                        UiLang::Zh => format!("★ 最佳 {w}s"),
-                        UiLang::En => format!("★ Best {w}s"),
-                    };
-                    render_mini_pill(ui, &lbl, palette::GOLD);
-                }
                 let acc_str = row
                     .accuracy_pct
                     .filter(|v| v.is_finite())
@@ -1261,7 +1253,6 @@ pub(crate) fn render_history_right_drawer(
     rows: &[HistoryRunRow],
     dual_pb: &DualPbSummary,
     state: &mut HistoryShellState,
-    sector_bests: &std::collections::HashMap<RunId, crate::gui::sector_best::RunHighlights>,
     action_out: &mut Option<HistoryShellAction>,
 ) {
     let filtered = filter_drawer_rows(rows, state);
@@ -1423,15 +1414,7 @@ pub(crate) fn render_history_right_drawer(
             ui.spacing_mut().item_spacing.y = 4.;
             for (slot, row) in filtered.iter().take(DRAWER_MAX_VISIBLE_ROWS).enumerate() {
                 let is_selected = state.selected_run_id.as_ref() == Some(&row.id);
-                let best_win = sector_bests.get(&row.id).and_then(|hls| {
-                    let hl = if is_selected {
-                        hls.get(state.perf_curve.window_sec)
-                    } else {
-                        hls.best_or_preferred(state.perf_curve.window_sec)
-                    };
-                    hl.map(|h| h.window_sec)
-                });
-                let resp = render_measured_drawer_row(ui, slot, lang, row, is_selected, best_win, max_score);
+                let resp = render_measured_drawer_row(ui, slot, lang, row, is_selected, max_score);
                 if resp.clicked() {
                     *action_out = Some(HistoryShellAction::SelectRun(row.id.clone()));
                 }
@@ -1732,7 +1715,6 @@ pub(crate) mod tests {
                     &rows,
                     &compute_dual_pb(&rows, "pasu"),
                     &mut HistoryShellState::default(),
-                    &Default::default(),
                     &mut None,
                 );
             });
@@ -1891,14 +1873,12 @@ pub(crate) mod tests {
                     false,
                     true,
                 );
-                let empty_bests = std::collections::HashMap::new();
                 render_history_right_drawer(
                     ui,
                     UiLang::Zh,
                     &rows,
                     &dual_pb,
                     &mut state,
-                    &empty_bests,
                     &mut action,
                 );
             });
@@ -2065,7 +2045,7 @@ pub(crate) mod tests {
                     time: Some(i as f64 / 60.), ..Default::default()
                 }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
                     render_history_right_drawer(ui, UiLang::En, &rows, &DualPbSummary::default(),
-                        &mut state, &Default::default(), &mut None);
+                        &mut state, &mut None);
                 }); });
                 assert!(!out.shapes.is_empty());
                 costs.push(now.elapsed().as_secs_f64() * 1000.);
@@ -2272,14 +2252,12 @@ pub(crate) mod tests {
                 .exact_width(276.0)
                 .show(ctx, |ui| {
                     let mut action = None;
-                    let empty_bests = std::collections::HashMap::new();
                     render_history_right_drawer(
                         ui,
                         UiLang::Zh,
                         &rows,
                         &dual_pb,
                         &mut state,
-                        &empty_bests,
                         &mut action,
                     );
                     assert!(
@@ -2291,6 +2269,16 @@ pub(crate) mod tests {
         });
 
         assert!(!out.shapes.is_empty());
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            collect_shape_texts(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts
+                .iter()
+                .all(|t| !t.contains("★ 最佳") && !t.contains("★ Best")),
+            "抽屉不应再显示最佳秒数徽章: {texts:?}"
+        );
         let max_x = out
             .shapes
             .iter()
@@ -2324,7 +2312,7 @@ pub(crate) mod tests {
         let draw = |raw: egui::RawInput| {
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let resp = render_drawer_run_row(ui, UiLang::Zh, &rows[0], false, None, 100.);
+                    let resp = render_drawer_run_row(ui, UiLang::Zh, &rows[0], false, 100.);
                     hit.set(resp.rect);
                     if resp.clicked() {
                         clicked.set(true);

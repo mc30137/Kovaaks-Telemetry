@@ -2082,7 +2082,6 @@ impl KovaaksCoachApp {
                         &self.history_rows,
                         &dual_pb,
                         &mut self.history_shell,
-                        &self.sector_bests,
                         &mut shell_action,
                     );
                 },
@@ -2123,7 +2122,6 @@ impl KovaaksCoachApp {
                                 &self.history_rows,
                                 &dual_pb,
                                 &mut self.history_shell,
-                                &self.sector_bests,
                                 &mut shell_action,
                             );
                         });
