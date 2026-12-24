@@ -98,6 +98,8 @@ pub(crate) struct HistoryShellState {
     pub(crate) official_degraded_tab: Option<ActiveTabId>,
     /// 局内得分与命中率走势图交互状态（图例开关 / 折叠 / 最佳赛段窗口 / 芯片悬停联动）。
     pub(crate) perf_curve: crate::gui::official_detail::PerfCurveUiState,
+    /// F1 广播计分卡与全局同步揭晓动效控制器（仅用于本地 GUI 渲染）。
+    pub(crate) f1_reveal: crate::gui::f1_reveal::F1RevealController,
 }
 
 impl Default for HistoryShellState {
@@ -123,6 +125,7 @@ impl Default for HistoryShellState {
             right_drawer_collapsed: false,
             official_degraded_tab: None,
             perf_curve: crate::gui::official_detail::PerfCurveUiState::default(),
+            f1_reveal: crate::gui::f1_reveal::F1RevealController::default(),
         }
     }
 }
@@ -148,6 +151,7 @@ pub(crate) enum HistoryShellAction {
     SetTrendDateRange(HistoryTrendDateRange),
     ToggleTrendMa,
     SelectScenario(String),
+    ReplayF1Reveal,
 }
 
 /// 仅当中央可用逻辑宽度 `>= 680 pt` 时常驻右侧抽屉，防止窄窗或 `1.35x` 缩放下压扁回放画布。
@@ -1864,6 +1868,7 @@ pub(crate) mod tests {
                     &rows[0],
                     &dual_pb,
                     state.official_degraded_tab,
+                    None,
                     &mut action,
                 );
                 render_official_degradation_card(

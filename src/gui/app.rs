@@ -264,12 +264,14 @@ enum PrimaryNavPage {
     Settings,
 }
 
-/// 设置页顶部分区筛选胶囊（v2：简洁模式已下线，设置项按 4 组专业分区重排）
+/// 设置页顶部分区筛选胶囊（按 5 组专业分区组织，外观与动效独立成组）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsSection {
     All,
-    /// 常规与外观：语言、字体缩放、配色预设
+    /// 常规与外观：语言、字体缩放、主题配色
     General,
+    /// 动效与展示：界面动效总开关、F1 广播计分卡同步动效、游戏中静默休眠
+    Motion,
     /// 游戏与外设：KovaaK's 目录、启动方式、硬件/握法/灵敏度档案
     GameGear,
     /// 数据与存储：保存目录迁移、官方历史只读开关、存储空间清理
@@ -1582,6 +1584,7 @@ impl KovaaksCoachApp {
                 &[]
             };
         self.history_rows = merge_history_rows(&self.sessions, official);
+        self.history_shell.f1_reveal.invalidate_rank();
         self.score_review = Default::default();
         (self.sector_bests, self.score_sectors) =
             super::sector_best::for_history(&self.history_rows, &self.sessions, official);
@@ -1759,6 +1762,9 @@ impl KovaaksCoachApp {
                 {
                     self.select_history_run(latest);
                 }
+            }
+            HistoryShellAction::ReplayF1Reveal => {
+                self.history_shell.f1_reveal.replay();
             }
         }
     }
@@ -2222,6 +2228,121 @@ impl KovaaksCoachApp {
                 };
                 let review = review.as_deref();
                 let celebration = celebration.as_ref();
+                let f1_active = !replay_compact_header && !is_agg_mode && selected_row.is_some();
+                let f1_is_pb: Option<bool> = if let Some(r) = review {
+                    Some(r.overall_pb.is_some() || r.all_purple)
+                } else if self.history_shell.perf_curve.score_review_pending {
+                    None
+                } else {
+                    Some(false)
+                };
+                self.history_shell.f1_reveal.sync_run(
+                    selected_row.as_ref().filter(|_| f1_active).map(|r| &r.id),
+                    self.settings.f1_reveal_trigger,
+                    super::motion::animations_enabled(ctx),
+                    f1_is_pb,
+                );
+                let f1_score_known = review.is_some() || selected_official_row.as_ref().map_or_else(
+                    || {
+                        self.current_report
+                            .as_ref()
+                            .and_then(|r| super::data::measured_score(&r.session_meta.integrity_check))
+                            .is_some()
+                    },
+                    |row| !row.is_empty_run && row.score.is_finite(),
+                );
+                let f1_final_score: Option<f64> = if let Some(r) = review {
+                    Some(r.actual)
+                } else if let Some(row) = selected_official_row.as_ref() {
+                    f1_score_known.then_some(f64::from(row.score))
+                } else {
+                    self.current_report
+                        .as_ref()
+                        .and_then(|r| super::data::measured_score(&r.session_meta.integrity_check))
+                        .map(f64::from)
+                };
+                let (f1_rank, f1_rank_total) = selected_row.as_ref()
+                    .filter(|_| f1_active)
+                    .and_then(|row| self.history_shell.f1_reveal.scenario_rank(
+                        row, f1_final_score?, &self.history_rows))
+                    .unzip();
+                // The all-history podium can include this run or a later one.
+                // Only the verified comparison cohort can establish the pre-run PB.
+                let f1_pb_score = review.and_then(|r| r.prior_pb_splits[2]);
+                let f1_duration_sec: Option<f64> = review
+                    .map(|r| r.sectors[2].end as f64)
+                    .filter(|&d| d > 0.0)
+                    .or_else(|| {
+                        official_perf_res
+                            .as_ref()
+                            .and_then(|res| res.as_ref().ok())
+                            .map(|d| d.summary.duration_sec)
+                            .filter(|d| d.is_finite() && *d > 0.0)
+                    })
+                    .or_else(|| {
+                        selected_row
+                            .as_ref()
+                            .and_then(|r| r.duration_sec)
+                            .filter(|d| d.is_finite() && *d > 0.0)
+                    });
+                let f1_inputs = if let Some(r) = review {
+                    let d = (r.sectors[2].end as f64).max(1.0);
+                    let s0 = r.sectors[0].observed.then_some(r.sectors[0].current);
+                    let s1 = s0.filter(|_| r.sectors[1].observed).map(|v| v + r.sectors[1].current);
+                    let s2 = Some(r.actual);
+                    super::f1_reveal::F1RevealInputs {
+                        duration_sec: d,
+                        sector_ends_sec: [
+                            r.sectors[0].end as f64,
+                            r.sectors[1].end as f64,
+                            d,
+                        ],
+                        sector_cum_scores: [s0, s1, s2],
+                        pb_cum_scores: r.prior_pb_splits,
+                        verdicts: std::array::from_fn(|i| {
+                            super::f1_reveal::F1Verdict::from_sector(
+                                r.sectors[i].observed,
+                                r.sectors[i].is_pb,
+                                r.sectors[i].pace,
+                            )
+                        }),
+                    }
+                } else {
+                    super::f1_reveal::F1RevealInputs::fallback(
+                        f1_final_score,
+                        f1_duration_sec,
+                        f1_pb_score,
+                        [super::f1_reveal::F1Verdict::Muted; 3],
+                    )
+                };
+                let f1_frame = f1_active.then(|| {
+                    let dt = ctx.input(|i| i.stable_dt).min(0.05);
+                    let frame = self.history_shell.f1_reveal.advance_and_sample(
+                        dt,
+                        &f1_inputs,
+                        self.settings.f1_roll_secs,
+                        self.settings.f1_hold_secs,
+                        self.settings.f1_sector_bar_mode,
+                    );
+                    if !frame.finished {
+                        ctx.request_repaint();
+                    }
+                    frame
+                });
+                let f1_scenario_name = selected_row
+                    .as_ref()
+                    .map(|r| r.scenario_name.as_str())
+                    .unwrap_or(&active_scen_display);
+                let f1_meta = super::f1_reveal::F1CardMeta {
+                    rank: f1_rank,
+                    rank_total: f1_rank_total,
+                    scenario_name: f1_scenario_name,
+                    duration_sec: f1_duration_sec,
+                    pb_score: f1_pb_score,
+                    score_known: f1_score_known,
+                    can_replay: super::motion::animations_enabled(ctx) && f1_active,
+                };
+                let f1_pair = f1_frame.as_ref().map(|f| (&f1_meta, f));
                 if self.settings.history_right_drawer_collapsed
                     != self.history_shell.right_drawer_collapsed
                 {
@@ -2253,6 +2374,7 @@ impl KovaaksCoachApp {
                                 off_row,
                                 &dual_pb,
                                 self.history_shell.official_degraded_tab,
+                                f1_pair,
                                 &mut shell_action,
                             );
                             ui.add_space(8.0);
@@ -2289,6 +2411,7 @@ impl KovaaksCoachApp {
                                             false,
                                             true,
                                             None,
+                                            f1_frame.as_ref(),
                                             super::official_detail::References {
                                                 prior: prior_accuracy.as_deref(),
                                                 view: None,
@@ -2479,7 +2602,12 @@ impl KovaaksCoachApp {
                                     .filter(|_| !is_single_incomplete)
                                     .map(|(_, _, v)| v),
                                 highlights.and_then(|h| h.get(window)),
+                                if active_agg.is_none() { f1_pair } else { None },
                             );
+                            if a.replay_f1 {
+                                self.history_shell.f1_reveal.replay();
+                                ctx.request_repaint();
+                            }
                             if a.go_rating {
                                 self.active_page = PrimaryNavPage::Rating;
                                 if active_agg.is_none() {
@@ -2633,6 +2761,7 @@ impl KovaaksCoachApp {
                                         can_replay_win,
                                         false,
                                         celebration,
+                                        if active_agg.is_none() { f1_frame.as_ref() } else { None },
                                         super::official_detail::References {
                                             prior: prior_accuracy.as_deref(),
                                             view,

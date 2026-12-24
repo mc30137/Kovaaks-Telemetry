@@ -22,6 +22,7 @@
   pwsh -File scripts/qa_gate.ps1
   powershell -ExecutionPolicy Bypass -File scripts/test_release_privacy.ps1
   ```
+- **覆盖编译前自动关闭占用进程**：重编 `target\release\kovaaks-telemetry.exe` 前，若本机已有旧进程占用文件锁，直接执行 `Stop-Process -Name kovaaks-telemetry -Force -ErrorAction SilentlyContinue` 关闭后再构建，无需另行询问（仅做无头门禁可用 `CARGO_TARGET_DIR=target\gate-release`）。
 - **跨层核心契约**：
   - `src/types.rs` 新增导出或侧车字段必须加 `#[serde(default)]`。
   - `tr(lang, 中文, English)` 固定中文在前；新增中文文案保持自然。

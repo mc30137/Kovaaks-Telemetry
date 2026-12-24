@@ -266,6 +266,8 @@ pub(crate) struct WinningSector {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Review {
+    /// Cumulative checkpoints of the *same* strictly earlier, same-rule PB run.
+    pub prior_pb_splits: [Option<f64>; 3],
     pub record_stint: Option<Highlight>,
     pub local_pace: Vec<local_pace::LocalPacePoint>,
     pub overall_pb: Option<OverallPbSummary>,
@@ -534,7 +536,18 @@ fn review(runs: &[(u64, ScoreTrace)], cancel: &AtomicBool) -> Option<Review> {
         let origin = prior.checked_sub(pb.record?.attempts + 1)?;
         competitive::winning_sector(cur, &runs[origin].1)
     });
+    // Earliest tied record holder wins; never use another run to fill its missing split.
+    let holder = runs[..prior].iter().reduce(|old, new|
+        if new.1.official_score > old.1.official_score { new } else { old });
+    let prior_pb_splits = std::array::from_fn(|i| {
+        let (_, r) = holder?;
+        if i == 2 { Some(r.official_score) } else {
+            let end = sectors[i].end;
+            r.covers(0, end).then(|| r.delta(0, end))
+        }
+    });
     Some(Review {
+        prior_pb_splits,
         record_stint,
         local_pace: local_pace::compute(runs, cancel)?,
         overall_pb,
@@ -696,6 +709,13 @@ mod tests {
         assert!(ScoreTrace::verified(&d, &c, 4.).is_none());
         c.time_remaining = Some(0.25);
         assert!(ScoreTrace::verified(&d, &c, 3.).is_none());
+    }
+    #[test]
+    fn broadcast_pb_uses_one_prior_run_even_if_current_is_a_later_non_record() {
+        let r = go(&[vec![15., 35., 40.], vec![80., 0., 0.], vec![30., 30., 30.]]);
+        assert_eq!(r.prior_pb_splits, [Some(15.), Some(50.), Some(90.)]);
+        let first = go(&[vec![15., 35., 40.]]);
+        assert_eq!(first.prior_pb_splits, [None; 3]);
     }
     fn go(v: &[Vec<f64>]) -> Review {
         let runs = v

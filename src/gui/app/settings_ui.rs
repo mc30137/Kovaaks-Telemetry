@@ -1,6 +1,11 @@
 #![allow(float_literal_f32_fallback)]
 
 use super::*;
+use crate::gui::settings::{
+    normalize_f1_hold_secs, normalize_f1_roll_secs, F1RevealTrigger, F1SectorBarMode,
+    DEFAULT_F1_HOLD_SECS, DEFAULT_F1_ROLL_SECS, MAX_F1_HOLD_SECS, MAX_F1_ROLL_SECS,
+    MIN_F1_HOLD_SECS, MIN_F1_ROLL_SECS,
+};
 
 impl KovaaksCoachApp {
     pub(super) fn open_sleep_preview(&mut self, ctx: &egui::Context) {
@@ -47,7 +52,7 @@ impl KovaaksCoachApp {
         });
     }
 
-    /// 软件设置页面：按「常规与外观 → 游戏与外设 → 数据与存储 → AI 教练与更新」4 组居中限宽卡片展示
+    /// 软件设置页面：按「常规与外观 → 动效与展示 → 游戏与外设 → 数据与存储 → AI 教练与更新」5 组居中限宽卡片展示
     pub(super) fn render_settings_page(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
         let mut reopen_guide = false;
@@ -99,21 +104,22 @@ impl KovaaksCoachApp {
                             ui.label(
                                 RichText::new(tr(
                                     lang,
-                                    "按分类管理界面偏好、KovaaK's 目录与启动、客观外设灵敏度、官方历史只读开关、本地存储清理及 AI Coach 工作区。",
-                                    "Manage UI preferences, KovaaK's paths & launch, objective gear/sens profile, read-only official history, storage cleanup, and AI Coach workspace.",
+                                    "按分类管理常规外观、动效与展示、KovaaK's 目录与外设、本地数据存储及 AI 教练更新。",
+                                    "Manage appearance, motion & display, KovaaK's paths & gear, data storage, and AI Coach updates.",
                                 ))
                                 .size(12.5)
                                 .color(palette::TEXT_SECONDARY),
                             );
                             ui.add_space(10.0);
 
-                            // 顶部分区筛选胶囊栏（全部 + 4 组专业分区）
+                            // 顶部分区筛选胶囊栏（全部 + 5 组专业分区）
                             render_segmented_pill_bar(
                                 ui,
                                 &mut self.settings_section,
                                 &[
                                     (SettingsSection::All, tr(lang, "全部", "All")),
-                                    (SettingsSection::General, tr(lang, "常规与外观", "General")),
+                                    (SettingsSection::General, tr(lang, "常规与外观", "Appearance")),
+                                    (SettingsSection::Motion, tr(lang, "动效与展示", "Motion")),
                                     (
                                         SettingsSection::GameGear,
                                         tr(lang, "游戏与外设", "Game & Gear"),
@@ -148,7 +154,21 @@ impl KovaaksCoachApp {
                                 ui.add_space(12.0);
                             }
 
-                            // 2. 游戏与外设：KovaaK's 目录、启动方式、硬件/握法/灵敏度档案
+                            // 2. 动效与展示：F1 广播计分卡同步动效、全局动效开关、静默休眠
+                            if show_sec(SettingsSection::Motion) {
+                                if show_all {
+                                    Self::render_settings_group_title(
+                                        ui,
+                                        tr(lang, "动效与展示", "Motion & Display"),
+                                    );
+                                }
+                                self.render_settings_f1_motion_card(ui);
+                                ui.add_space(10.0);
+                                self.render_settings_motion_sleep_card(ui);
+                                ui.add_space(12.0);
+                            }
+
+                            // 3. 游戏与外设：KovaaK's 目录、启动方式、硬件/握法/灵敏度档案
                             if show_sec(SettingsSection::GameGear) {
                                 if show_all {
                                     Self::render_settings_group_title(
@@ -304,15 +324,211 @@ impl KovaaksCoachApp {
                 ui.separator();
                 ui.add_space(8.0);
                 self.render_settings_font_scale_controls(ui);
-                ui.add_space(8.);
-                ui.separator();
-                if ui.checkbox(
-                    &mut self.settings.enable_animations,
-                    tr(lang, "界面动效与破纪录庆祝", "Interface motion and record celebrations"),
-                ).changed() {
-                    crate::gui::motion::sync_context_config(ui.ctx(), self.settings.enable_animations);
+            },
+        );
+
+        // 卡片：主题配色（多套内置预设 + 用户自定义取色器）
+        self.render_settings_accent_card(ui);
+    }
+
+    /// 卡片：F1 广播计分卡与全局同步动效
+    fn render_settings_f1_motion_card(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let mut changed = false;
+        render_section_card(
+            ui,
+            tr(
+                lang,
+                "分段计时计分卡与全局同步动效",
+                "Split-Timer Score Card & Sync Motion",
+            ),
+            |ui| {
+                if !self.settings.enable_animations {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "已关闭全局界面动效，分段同步揭晓当前不会自动播放。请先在下方开启「界面动效与破纪录庆祝」。",
+                            "Global interface motion is off, so split-sector reveal animations are paused. Enable Interface motion below to activate.",
+                        ))
+                        .size(type_scale::FOOTNOTE)
+                        .color(palette::TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                }
+
+                ui.add_enabled_ui(self.settings.enable_animations, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, "动效触发条件:", "Trigger Condition:"))
+                                .size(type_scale::BODY)
+                                .bold()
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                        if render_segmented_pill_bar(
+                            ui,
+                            &mut self.settings.f1_reveal_trigger,
+                            &[
+                                (F1RevealTrigger::Off, tr(lang, "关闭", "Off")),
+                                (F1RevealTrigger::FirstTime, tr(lang, "仅首次", "First Time")),
+                                (F1RevealTrigger::PbOnly, tr(lang, "仅 PB", "PB Only")),
+                                (F1RevealTrigger::Always, tr(lang, "始终", "Always")),
+                            ],
+                        ) {
+                            changed = true;
+                        }
+                    });
+                    let trigger_hint = match self.settings.f1_reveal_trigger {
+                        F1RevealTrigger::Off => tr(
+                            lang,
+                            "关闭自动揭晓，打开任意对局直接显示最终分数、赛段颜色与完整曲线（仍可点击重播按钮手动播放）。",
+                            "Disable automatic reveal and show final scores, sector colors, and full curves immediately (manual replay still works).",
+                        ),
+                        F1RevealTrigger::FirstTime => tr(
+                            lang,
+                            "默认：每局在当前会话内首次打开时播放同步揭晓动效，再次切回直接显示最终结果。",
+                            "Default: plays once per run when first opened in this session; returning to it shows the settled result.",
+                        ),
+                        F1RevealTrigger::PbOnly => tr(
+                            lang,
+                            "仅在刷新个人最佳（PB）或三段全紫的对局播放同步揭晓动效。",
+                            "Plays only for Personal Best (PB) or All-Purple runs.",
+                        ),
+                        F1RevealTrigger::Always => tr(
+                            lang,
+                            "每次切换或打开对局时均重新播放同步揭晓动效。",
+                            "Replays the synchronized reveal every time you open or switch to a run.",
+                        ),
+                    };
+                    ui.label(
+                        RichText::new(trigger_hint)
+                            .size(type_scale::FOOTNOTE)
+                            .color(palette::TEXT_MUTED),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, "卡片赛段条模式:", "Card Sector Bar Mode:"))
+                                .size(type_scale::BODY)
+                                .bold()
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                        if render_segmented_pill_bar(
+                            ui,
+                            &mut self.settings.f1_sector_bar_mode,
+                            &[
+                                (F1SectorBarMode::Expand, tr(lang, "动态展开 (Expand)", "Expand")),
+                                (
+                                    F1SectorBarMode::FixedEqual,
+                                    tr(lang, "等宽锁定 (FixedEqual)", "Fixed Equal"),
+                                ),
+                            ],
+                        ) {
+                            changed = true;
+                        }
+                    });
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "动态展开会在节点定格时将当前段拉宽至 50%/25%/25% 并切换 S1 ↔ SECTOR 1，S3 结束后收回 33.3%；图表下方 S1/S2/S3 标签栏始终保持严格等宽不拉宽。",
+                            "Expand widens the active sector to 50%/25%/25% (S1 ↔ SECTOR 1) on freeze and returns to 33.3% after S3. The bottom chart S1/S2/S3 dock always remains strictly equal-width.",
+                        ))
+                        .size(type_scale::FOOTNOTE)
+                        .color(palette::TEXT_MUTED),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, "单段滚表时长:", "Sector Roll Duration:"))
+                                .size(type_scale::CAPTION)
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                        let mut roll = normalize_f1_roll_secs(self.settings.f1_roll_secs);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut roll, MIN_F1_ROLL_SECS..=MAX_F1_ROLL_SECS)
+                                    .step_by(0.05)
+                                    .custom_formatter(|v, _| format!("{v:.2}s")),
+                            )
+                            .changed()
+                        {
+                            self.settings.f1_roll_secs = normalize_f1_roll_secs(roll);
+                            changed = true;
+                        }
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(tr(lang, "节点定格时长:", "Sector Hold Duration:"))
+                                .size(type_scale::CAPTION)
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                        let mut hold = normalize_f1_hold_secs(self.settings.f1_hold_secs);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut hold, MIN_F1_HOLD_SECS..=MAX_F1_HOLD_SECS)
+                                    .step_by(0.05)
+                                    .custom_formatter(|v, _| format!("{v:.2}s")),
+                            )
+                            .changed()
+                        {
+                            self.settings.f1_hold_secs = normalize_f1_hold_secs(hold);
+                            changed = true;
+                        }
+
+                        if ui
+                            .small_button(tr(lang, "恢复默认", "Reset Defaults"))
+                            .clicked()
+                        {
+                            self.settings.f1_reveal_trigger = F1RevealTrigger::FirstTime;
+                            self.settings.f1_sector_bar_mode = F1SectorBarMode::Expand;
+                            self.settings.f1_roll_secs = DEFAULT_F1_ROLL_SECS;
+                            self.settings.f1_hold_secs = DEFAULT_F1_HOLD_SECS;
+                            changed = true;
+                        }
+                    });
+                });
+            },
+        );
+
+        if changed {
+            if self.settings.f1_reveal_trigger == F1RevealTrigger::Off {
+                self.history_shell.f1_reveal.snap_finished();
+            }
+            if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
+                self.settings_feedback = Some((true, err));
+            }
+        }
+    }
+
+    /// 卡片：全局动效总开关与游戏中静默休眠模式
+    fn render_settings_motion_sleep_card(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        render_section_card(
+            ui,
+            tr(lang, "全局动效与静默休眠", "Global Motion & Sleep Mode"),
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.settings.enable_animations,
+                        tr(
+                            lang,
+                            "界面动效与破纪录庆祝",
+                            "Interface motion and record celebrations",
+                        ),
+                    )
+                    .changed()
+                {
+                    crate::gui::motion::sync_context_config(
+                        ui.ctx(),
+                        self.settings.enable_animations,
+                    );
                     if !self.settings.enable_animations {
                         self.celebration.cancel();
+                        self.history_shell.f1_reveal.snap_finished();
                     }
                     if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
                         self.settings_feedback = Some((true, err));
@@ -320,13 +536,16 @@ impl KovaaksCoachApp {
                 }
                 ui.weak(tr(
                     lang,
-                    "关闭后将停用微动效与 PB / 三段全紫庆祝动画，保留全部静态纪录信息。",
-                    "Turn off transitions and PB / ALL PURPLE animations. All record details remain visible.",
+                    "关闭后将停用微动效、分段同步揭晓与 PB / 三段全紫庆祝动画，保留全部静态纪录信息。",
+                    "Turn off transitions, split-sector reveal, and PB / ALL PURPLE animations. All record details remain visible.",
                 ));
                 crate::gui::widgets::hairline_h(ui);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(tr(lang, "游戏中静默休眠模式", "In-game silent sleep mode"))
-                        .bold().color(palette::TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new(tr(lang, "游戏中静默休眠模式", "In-game silent sleep mode"))
+                            .bold()
+                            .color(palette::TEXT_PRIMARY),
+                    );
                     if ui.button(tr(lang, "预览", "Preview")).clicked() {
                         self.open_sleep_preview(ui.ctx());
                     }
@@ -338,9 +557,6 @@ impl KovaaksCoachApp {
                 ));
             },
         );
-
-        // 卡片：主题配色（多套内置预设 + 用户自定义取色器）
-        self.render_settings_accent_card(ui);
     }
 
     /// 卡片内字体大小与界面缩放调节区（预设胶囊 + 步进按钮 + 松手生效滑块 + 重置）
