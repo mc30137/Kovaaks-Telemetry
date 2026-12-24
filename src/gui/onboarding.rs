@@ -232,7 +232,7 @@ pub(crate) fn render_onboarding_modal(
                                             RichText::new(tr(lang, "下一步 →", "Next →"))
                                                 .size(type_scale::BODY)
                                                 .bold()
-                                                .color(palette::TEXT_DARK),
+                                                .color(palette::on_accent_text()),
                                         )
                                         .fill(palette::accent())
                                         .stroke(Stroke::NONE)
@@ -254,7 +254,7 @@ pub(crate) fn render_onboarding_modal(
                                         ))
                                         .size(type_scale::BODY)
                                         .bold()
-                                        .color(palette::TEXT_DARK),
+                                        .color(palette::contrast_text_on(palette::GREEN)),
                                     )
                                     .fill(palette::GREEN)
                                     .stroke(Stroke::NONE)
@@ -358,7 +358,7 @@ fn render_step_welcome_and_mode(ui: &mut egui::Ui, state: &mut OnboardingState) 
                             .size(type_scale::CAPTION)
                             .bold()
                             .color(if sel {
-                                palette::TEXT_DARK
+                                palette::on_accent_text()
                             } else {
                                 palette::TEXT_PRIMARY
                             }),
@@ -474,7 +474,7 @@ fn render_step_directories(
                         RichText::new(tr(lang, "选择文件夹...", "Browse..."))
                             .size(type_scale::CAPTION)
                             .bold()
-                            .color(palette::TEXT_DARK),
+                            .color(palette::on_accent_text()),
                     )
                     .fill(palette::accent())
                     .stroke(Stroke::NONE)
@@ -592,7 +592,7 @@ fn render_step_dpi_and_grip(
                             RichText::new(format!("{} DPI", preset))
                                 .size(type_scale::CAPTION)
                                 .color(if sel {
-                                    palette::TEXT_DARK
+                                    palette::on_accent_text()
                                 } else {
                                     palette::TEXT_PRIMARY
                                 }),
@@ -671,6 +671,7 @@ fn render_step_dpi_and_grip(
         let combo_resp = egui::ComboBox::from_id_source("onboarding_grip_combo")
             .selected_text(selected_label)
             .width(340.0)
+            .height(260.0)
             .show_ui(ui, |ui| {
                 for g in GRIP_PRESETS {
                     let label = if lang == UiLang::Zh { g.zh_name } else { g.en_name };
@@ -775,7 +776,7 @@ fn render_step_autostart_and_pin(
                         })
                         .size(type_scale::CAPTION)
                         .bold()
-                        .color(palette::TEXT_DARK),
+                        .color(palette::on_accent_text()),
                     )
                     .fill(palette::accent())
                     .stroke(Stroke::NONE)

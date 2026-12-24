@@ -1,8 +1,48 @@
 use super::*;
 
-/// 顶部 7-Tab 切换栏：直接复用 Apple 分段滑块组件（不再手写第二套逻辑）。
-pub(super) fn render_tab_bar(ui: &mut egui::Ui, active_tab: &mut ActiveTabId, tabs: &[(ActiveTabId, &str)]) {
-    render_segmented_tab_bar(ui, active_tab, tabs);
+pub(super) fn render_tab_bar(
+    ui: &mut egui::Ui,
+    active_tab: &mut ActiveTabId,
+    tabs: &[(ActiveTabId, &str)],
+    report: &AiCoachSessionReport,
+    agg: Option<&AggregatedSessionView>,
+    replay: Option<&ReplaySequence>,
+    lang: UiLang,
+) {
+    let misses = if is_beam_tick_session(report) {
+        None // 光束连续采样次数不能当作离散空枪数。
+    } else if let Some(a) = agg {
+        a.accuracy_shots.checked_sub(a.accuracy_hits)
+    } else {
+        crate::gui::review_charts::recorded_misses(report)
+    };
+    let replay_badge = replay.filter(|seq| agg.is_none() && seq.is_playable()).and_then(|seq| {
+        // 与 FPV 画布一致，必须至少有一帧存活目标能匹配几何元数据。
+        let id = ui.id().with("history_replay_capability");
+        let cached = ui.data(|d| d.get_temp::<(u64, bool)>(id));
+        let spatial = match cached {
+            Some((key, spatial)) if key == seq.sequence_id => spatial,
+            _ => {
+                let spatial = !seq.catalog.is_empty() && seq.frames.iter().any(|frame| {
+                    frame.targets.iter().any(|(uid, _)| seq.target_meta(*uid).is_some())
+                });
+                ui.data_mut(|d| d.insert_temp(id, (seq.sequence_id, spatial)));
+                spatial
+            }
+        };
+        if spatial { Some("3D") } else { (seq.trace_2d.len() >= 2).then_some("2D") }
+    });
+    let items: Vec<_> = tabs.iter().map(|&(tab, title)| {
+        let badge = match tab {
+            ActiveTabId::Heatmap => misses
+                .filter(|&count| count > 0)
+                .map(|count| format!("{} {count}", tr(lang, "空枪", "Misses"))),
+            ActiveTabId::Replay => replay_badge.map(str::to_owned),
+            _ => None,
+        };
+        (tab, title, badge)
+    }).collect();
+    render_underline_tab_bar(ui, active_tab, &items);
 }
 
 pub(super) fn render_collector_status_badge(
@@ -11,66 +51,72 @@ pub(super) fn render_collector_status_badge(
     mem_hz: u32,
     raw_hz: u32,
     lang: UiLang,
-) {
+    alert: Option<Color32>,
+) -> egui::Response {
     let (label, color) = match status {
-        CollectorStatus::WaitingForGame => (
-            tr(lang, "等待游戏", "Waiting"),
-            palette::TEXT_MUTED,
-        ),
-        CollectorStatus::IdleInMenu => (
-            tr(lang, "已连接", "Connected"),
-            palette::GREEN,
-        ),
-        CollectorStatus::InChallenge { .. } => {
-            (tr(lang, "采集中", "Live"), palette::accent())
-        }
-        CollectorStatus::Exporting => (
-            tr(lang, "导出中", "Saving"),
-            palette::AMBER,
-        ),
+        CollectorStatus::WaitingForGame => (tr(lang, "等待游戏", "Waiting"), palette::TEXT_MUTED),
+        CollectorStatus::IdleInMenu => (tr(lang, "已连接", "Connected"), palette::GREEN),
+        CollectorStatus::InChallenge { .. } => (tr(lang, "采集中", "Live"), palette::accent()),
+        CollectorStatus::Exporting => (tr(lang, "导出中", "Saving"), palette::AMBER),
     };
 
-    let resp = egui::Frame::none()
-        .fill(palette::BG_CARD)
-        .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(8.0, 5.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                ui.painter().circle_filled(
-                    dot_rect.center(),
-                    4.5,
-                    palette::tint(color, 44),
-                );
-                ui.painter().circle_filled(dot_rect.center(), 2.8, color);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(label)
-                            .size(11.5)
-                            .bold()
-                            .color(if matches!(status, CollectorStatus::WaitingForGame) {
-                                palette::TEXT_SECONDARY
-                            } else {
-                                color
-                            }),
-                    )
-                    .truncate(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{mem_hz}Hz"))
-                            .size(10.5)
-                            .monospace()
-                            .color(palette::TEXT_MUTED),
-                    );
-                });
-            });
-        })
-        .response;
-    resp.on_hover_text(format!("Mem: {} Hz • RawInput: {} Hz", mem_hz, raw_hz));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.), Sense::click());
+    let color = alert.unwrap_or(color);
+    let t = egui::remap_clamp(rect.width(), 40.0..=130.0, 0.0..=1.0);
+    let dot = Pos2::new(rect.left() + 20. - t * 7., rect.center().y);
+    ui.painter().rect(
+        rect,
+        6.,
+        if resp.hovered() {
+            palette::BG_CARD_ALT
+        } else {
+            palette::BG_CARD
+        },
+        Stroke::new(
+            1.,
+            if resp.hovered() {
+                palette::BORDER_STRONG
+            } else {
+                palette::BORDER_SUBTLE
+            },
+        ),
+    );
+    ui.painter().circle_filled(dot, 3.5, color);
+    if rect.width() > 104. {
+        let mut painter = ui.painter().with_clip_rect(rect);
+        painter.multiply_opacity(egui::remap_clamp(rect.width(), 104.0..=148.0, 0.0..=1.0));
+        let hz = painter.text(
+            Pos2::new(rect.right() - 9., rect.center().y),
+            Align2::RIGHT_CENTER,
+            format!("{mem_hz}Hz"),
+            egui::FontId::monospace(type_scale::FOOTNOTE),
+            palette::TEXT_MUTED,
+        );
+        painter.set_clip_rect(painter.clip_rect().intersect(Rect::from_min_max(
+            rect.min,
+            Pos2::new(hz.left() - 5., rect.bottom()),
+        )));
+        painter.text(
+            dot + Vec2::new(10., 0.),
+            Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(type_scale::CAPTION),
+            palette::TEXT_SECONDARY,
+        );
+    }
+    let hint = if alert.is_some() {
+        tr(
+            lang,
+            "点击前往设置查看诊断",
+            "Click for diagnostics in Settings",
+        )
+    } else {
+        tr(lang, "点击预览静默休眠", "Click to preview sleep mode")
+    };
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!(
+            "{label} · Mem {mem_hz} Hz · Raw Input {raw_hz} Hz\n{hint}"
+        ))
 }
 
 pub(super) fn collector_diagnostic_text(
@@ -195,7 +241,7 @@ pub(super) fn render_collector_diagnostic_banner(
     resp.clicked()
 }
 
-/// 场景元信息栏：只渲染状态徽章与时间 / 时长 / 采样率行。
+/// 一行采集摘要，完整的来源、校准和诊断信息按需打开。
 ///
 /// **不得再画项目名**：历史页项目名的唯一入口是 `history_shell::render_scenario_trigger`。
 pub(super) fn render_session_header_bar(
@@ -204,10 +250,10 @@ pub(super) fn render_session_header_bar(
     lang: UiLang,
     agg_opt: Option<&AggregatedSessionView>,
     run_highlights: Option<&crate::gui::sector_best::RunHighlights>,
-    selected_window_sec: &mut usize,
-) -> bool {
+    selected_window_sec: usize,
+    open: &mut bool,
+) {
     let cur_lang = lang;
-    let mut window_changed = false;
     let meta = &report.session_meta;
     let ic = &meta.integrity_check;
     let coord = &report.accuracy_heatmap.coordinate_system;
@@ -217,20 +263,120 @@ pub(super) fn render_session_header_bar(
     let is_beam_tick = is_beam_tick_session(report);
     let is_tracking_session = is_continuous_beam_tracking(report);
 
-    ui.vertical(|ui| {
+    let valid = |v: f32, d: usize| {
+        if v.is_finite() && v > 0. {
+            format!("{v:.d$}")
+        } else {
+            "—".into()
+        }
+    };
+    let sens = meta.sensitivity.as_ref();
+    let calibration = if sens.is_some_and(|v| v.mid_run_changed) {
+        tr(lang, "局中变更", "Changed mid-run")
+    } else if sens.is_some_and(|v| v.empirical_cm_per_360 > 0.) {
+        tr(lang, "已实测", "Measured")
+    } else {
+        tr(lang, "未实测", "Unmeasured")
+    };
+    let source = if is_synth {
+        tr(lang, "合成数据", "Synthetic")
+    } else if is_backfill {
+        tr(lang, "RawInput 回填", "RawInput backfill")
+    } else if ic.incomplete_frames() {
+        tr(lang, "逐帧数据不完整", "Incomplete frames")
+    } else if is_valid_3d_coordinate_system(coord) {
+        tr(lang, "3D 遥测", "3D telemetry")
+    } else {
+        tr(lang, "本地遥测", "Local telemetry")
+    };
+    let settings = format!(
+        "{}  {} · {} DPI · FOV {}°",
+        tr(lang, "灵敏度", "Sens"),
+        valid(sens.map_or(0., |s| s.horizontal_sens), 3),
+        valid(sens.map_or(0., |s| s.dpi as f32), 0),
+        valid(meta.fov_horizontal, 1)
+    );
+    let summary = if let Some(a) = agg_opt {
+        format!(
+            "{} {} · {} 3D  /  {} ~ {}",
+            a.run_count,
+            tr(lang, "局聚合", "runs merged"),
+            a.valid_3d_runs,
+            a.date_start,
+            a.date_end
+        )
+    } else {
+        let hz_text = if meta.raw_input_rate_hz.is_finite() && meta.raw_input_rate_hz > 0.0 {
+            format!(
+                "{} Hz · Raw {} Hz",
+                valid(meta.sampling_rate_hz, 0),
+                valid(meta.raw_input_rate_hz, 0)
+            )
+        } else {
+            format!("{} Hz", valid(meta.sampling_rate_hz, 0))
+        };
+        format!("{source} · {calibration}  /  {hz_text}  /  {settings}")
+    };
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(8.), Sense::hover());
+        ui.painter().circle_filled(
+            r.center(),
+            3.,
+            if agg_opt.is_some() {
+                palette::accent()
+            } else if is_synth || is_backfill || ic.incomplete_frames() || !ic.perf_file_matched {
+                palette::AMBER
+            } else {
+                palette::GREEN
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if crate::gui::official_detail::disclosure_button(
+                ui,
+                tr(lang, "采集详情", "Capture details"),
+                false,
+            )
+            .clicked()
+            {
+                *open = !*open;
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&summary)
+                            .size(11.5)
+                            .color(palette::TEXT_SECONDARY),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&summary);
+            });
+        });
+    });
+    if !*open {
+        return;
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *open = false;
+        return;
+    }
+    egui::Window::new(tr(lang,"采集与校准元数据","Capture & calibration metadata")).id(egui::Id::new("history-capture-metadata"))
+        .open(open).collapsible(false).default_width(465.).vscroll(true).show(ui.ctx(),|ui|{
+        ui.label(&summary);
+        if agg_opt.is_some(){
+            ui.weak(tr(lang,"切换到当前对局可查看单局采样率和校准数据。","Select Current Run for its sampling and calibration details."));
+            return;
+        }
+        if let Some(s)=sens{
+            ui.label(format!("{} · {} · {} cm/360°",s.sens_scale,s.source,valid(s.cm_per_360,2)));
+            ui.label(format!("{} {} cm/360° · R² {}  /  {} {} cm/360° · R² {}",
+                tr(lang,"实测水平","Measured yaw"),valid(s.empirical_cm_per_360,2),valid(s.empirical_yaw_r2,3),
+                tr(lang,"实测垂直","Measured pitch"),valid(s.empirical_pitch_cm_per_360,2),valid(s.empirical_pitch_r2,3)));
+            if s.accel_suspected{ui.colored_label(palette::AMBER,tr(lang,"疑似存在非线性缩放","Possible non-linear scaling"));}
+        }
+        ui.separator();
         ui.vertical(|ui| {
             ui.horizontal_wrapped(|ui| {
-                if let Some(agg) = agg_opt {
-                    render_mini_pill(
-                        ui,
-                        &if cur_lang == UiLang::Zh {
-                            format!("{} 局聚合视图", agg.run_count)
-                        } else {
-                            format!("Aggregated {} Runs", agg.run_count)
-                        },
-                        palette::accent(),
-                    );
-                }
                 render_mini_pill(
                     ui,
                     if ic.perf_file_matched {
@@ -344,7 +490,7 @@ pub(super) fn render_session_header_bar(
                     ));
                 }
                 if agg_opt.is_none() {
-                    if let Some(hl) = run_highlights.and_then(|h| h.get(*selected_window_sec)) {
+                    if let Some(hl) = run_highlights.and_then(|h| h.get(selected_window_sec)) {
                         let start_s = format!("{}:{:02}", hl.start_sec / 60, hl.start_sec % 60);
                         let end_s = format!("{}:{:02}", hl.end_sec / 60, hl.end_sec % 60);
                         let pill_txt = match cur_lang {
@@ -359,16 +505,7 @@ pub(super) fn render_session_header_bar(
                     }
                 }
             });
-            ui.add_space(2.0);
-            let time_span_text = if let Some(agg) = agg_opt {
-                if !agg.date_start.is_empty() {
-                    format!("{} ~ {}", agg.date_start, agg.date_end)
-                } else {
-                    format_timestamp_short(&meta.timestamp_utc)
-                }
-            } else {
-                format_timestamp_short(&meta.timestamp_utc)
-            };
+            let time_span_text = format_timestamp_short(&meta.timestamp_utc);
             let legacy_budget =
                 (meta.duration_sec - 1000.0).abs() < 0.5 && report.replay_file.is_some();
             let duration_text = if meta.scenario_budget_sec > meta.duration_sec + 5.0 {
@@ -397,234 +534,14 @@ pub(super) fn render_session_header_bar(
             };
             ui.label(
                 RichText::new(format!(
-                    "{}  •  {} {}  •  FOV {:.1}°  •  {:.0}Hz / Raw {:.0}Hz  •  v{}",
-                    time_span_text,
-                    duration_label,
-                    duration_text,
-                    meta.fov_horizontal,
-                    meta.sampling_rate_hz,
-                    meta.raw_input_rate_hz,
-                    report.schema_version
+                    "{}  ·  {} {}  ·  v{}", time_span_text, duration_label, duration_text, report.schema_version
                 ))
                 .size(11.0)
                 .color(palette::TEXT_MUTED),
             );
         });
-        if agg_opt.is_none() {
-            if let Some(hls) = run_highlights.filter(|h| !h.is_empty()) {
-                egui::Frame::none()
-                        .fill(palette::BG_PANEL)
-                        .stroke(Stroke::new(1.0, palette::BORDER))
-                        .rounding(Rounding::same(7.0))
-                        .inner_margin(Margin::symmetric(2.0, 2.0))
-                        .show(ui, |ui| ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
-                            // Small windows or large text: keep all four switches in reading order.
-                            for &w in &crate::gui::sector_best::WINDOW_SIZES {
-                                let has_hl = hls.get(w).is_some();
-                                let active = *selected_window_sec == w;
-                                let label = match cur_lang {
-                                    UiLang::Zh => {
-                                        if has_hl && !active {
-                                            format!("最佳 {w}s•")
-                                        } else {
-                                            format!("最佳 {w}s")
-                                        }
-                                    }
-                                    UiLang::En => {
-                                        if has_hl && !active {
-                                            format!("Best {w}s•")
-                                        } else {
-                                            format!("Best {w}s")
-                                        }
-                                    }
-                                };
-                                let color = if active {
-                                    palette::GOLD
-                                } else if has_hl {
-                                    palette::tint(palette::GOLD, 190)
-                                } else {
-                                    palette::TEXT_MUTED
-                                };
-                                let btn = egui::Button::new(
-                                    RichText::new(label).size(type_scale::FOOTNOTE).color(color),
-                                )
-                                .fill(if active {
-                                    palette::tint(palette::GOLD, 50)
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(if active {
-                                    Stroke::new(1.0, palette::tint(palette::GOLD, 110))
-                                } else {
-                                    Stroke::NONE
-                                })
-                                .rounding(Rounding::same(5.0))
-                                .min_size(Vec2::new(0.0, 20.0));
-                                if ui.add(btn).clicked() && *selected_window_sec != w {
-                                    *selected_window_sec = w;
-                                    window_changed = true;
-                                }
-                            }
-                        }));
-            }
-        }
+        extra_diagnostics(ui,report,lang);
     });
-    window_changed
-}
-
-/// 同练习项目数据范围切换栏（默认当前对局，可选 1天 / 1周 / 1月 / 1年 / 全部时间 / 自定义）
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_time_scope_bar(
-    ui: &mut egui::Ui,
-    lang: UiLang,
-    time_scope: &mut ScenarioTimeScope,
-    custom_start: &mut String,
-    custom_end: &mut String,
-    available_dates: &[(String, usize)],
-    agg_view: Option<&AggregatedSessionView>,
-    cache_key: &mut Option<String>,
-) {
-    let options: [(ScenarioTimeScope, &str); 7] = [
-        (
-            ScenarioTimeScope::CurrentRun,
-            ScenarioTimeScope::CurrentRun.label_i18n(lang),
-        ),
-        (
-            ScenarioTimeScope::Last1Day,
-            ScenarioTimeScope::Last1Day.label_i18n(lang),
-        ),
-        (
-            ScenarioTimeScope::Last1Week,
-            ScenarioTimeScope::Last1Week.label_i18n(lang),
-        ),
-        (
-            ScenarioTimeScope::Last1Month,
-            ScenarioTimeScope::Last1Month.label_i18n(lang),
-        ),
-        (
-            ScenarioTimeScope::Last1Year,
-            ScenarioTimeScope::Last1Year.label_i18n(lang),
-        ),
-        (
-            ScenarioTimeScope::AllTime,
-            ScenarioTimeScope::AllTime.label_i18n(lang),
-        ),
-        (
-            ScenarioTimeScope::CustomDateRange,
-            ScenarioTimeScope::CustomDateRange.label_i18n(lang),
-        ),
-    ];
-
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(tr(lang, "数据范围:", "Data Scope:"))
-                .size(11.5)
-                .color(palette::TEXT_SECONDARY),
-        );
-        render_segmented_pill_bar(ui, time_scope, &options);
-
-        if *time_scope != ScenarioTimeScope::CurrentRun {
-            if let Some(agg) = agg_view {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let msg = if lang == UiLang::Zh {
-                        format!(
-                            "已合并同项目 {} 局 ({} 局有效3D)  •  {} ~ {}",
-                            agg.run_count, agg.valid_3d_runs, agg.date_start, agg.date_end
-                        )
-                    } else {
-                        format!(
-                            "Merged {} runs ({} 3D)  •  {} ~ {}",
-                            agg.run_count, agg.valid_3d_runs, agg.date_start, agg.date_end
-                        )
-                    };
-                    render_mini_pill(ui, &msg, palette::accent());
-                });
-            }
-        }
-    });
-
-    if *time_scope == ScenarioTimeScope::CustomDateRange {
-        ui.add_space(4.0);
-        egui::Frame::none()
-            .fill(palette::BG_PANEL)
-            .stroke(Stroke::new(1.0, palette::BORDER))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::symmetric(10.0, 6.0))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(tr(lang, "自定义起止日期:", "Custom Dates:"))
-                            .size(11.5)
-                            .color(palette::TEXT_SECONDARY),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(custom_start)
-                            .hint_text("YYYY-MM-DD")
-                            .desired_width(96.0),
-                    );
-                    if !available_dates.is_empty() {
-                        egui::ComboBox::from_id_source("custom_start_day_pick")
-                            .selected_text(tr(lang, "选", "Pick"))
-                            .width(56.0)
-                            .show_ui(ui, |ui| {
-                                for (day, cnt) in available_dates {
-                                    if ui
-                                        .selectable_label(
-                                            custom_start == day,
-                                            format!("{} ({})", day, cnt),
-                                        )
-                                        .clicked()
-                                    {
-                                        *custom_start = day.clone();
-                                        *cache_key = None;
-                                    }
-                                }
-                            });
-                    }
-                    ui.label(RichText::new("~").color(palette::TEXT_MUTED));
-                    ui.add(
-                        egui::TextEdit::singleline(custom_end)
-                            .hint_text("YYYY-MM-DD")
-                            .desired_width(96.0),
-                    );
-                    if !available_dates.is_empty() {
-                        egui::ComboBox::from_id_source("custom_end_day_pick")
-                            .selected_text(tr(lang, "选", "Pick"))
-                            .width(56.0)
-                            .show_ui(ui, |ui| {
-                                for (day, cnt) in available_dates {
-                                    if ui
-                                        .selectable_label(
-                                            custom_end == day,
-                                            format!("{} ({})", day, cnt),
-                                        )
-                                        .clicked()
-                                    {
-                                        *custom_end = day.clone();
-                                        *cache_key = None;
-                                    }
-                                }
-                            });
-                    }
-                    if ui
-                        .small_button(RichText::new(tr(lang, "应用", "Apply")).color(palette::accent()))
-                        .clicked()
-                    {
-                        *cache_key = None;
-                    }
-                    ui.label(
-                        RichText::new(tr(
-                            lang,
-                            "（留空一端表示不限最早/最晚）",
-                            "(Leave blank for open start/end)",
-                        ))
-                        .size(10.5)
-                        .color(palette::TEXT_MUTED),
-                    );
-                });
-            });
-    }
 }
 
 /// 当选择的时间范围内没有任何同练习项目对局时的引导空态卡
@@ -683,277 +600,461 @@ pub(super) fn render_empty_scope_notice(
         });
 }
 
-/// 同练习项目对局对比控制栏（支持选择同项目任意一局进行对比，并可一键选择该项目历史最高记录 PB）。
+/// Returns the newly chosen baseline, including an explicit clear.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_session_comparison_bar(
+fn command_row(
     ui: &mut egui::Ui,
     lang: UiLang,
-    allow_detail_table: bool,
-    scenario_name: &str,
+    state: &mut HistoryShellState,
+    display: &str,
+    docked: bool,
+    scanning: bool,
+    scenario: Option<&str>,
+    scope_value: &mut ScenarioTimeScope,
+    can_compare: bool,
     sessions: &[SessionSummaryEntry],
-    current_session_path: Option<&Path>,
-    compare_session_path: Option<&Path>,
-    compare_report: Option<&AiCoachSessionReport>,
-    can_compare_replay: bool,
-    dual_replay_active: bool,
-    show_detail_table: &mut bool,
-    pending_compare_load: &mut Option<PathBuf>,
-    pending_compare_clear: &mut bool,
-    pending_open_dual_replay: &mut bool,
-    requested_session_jump: &mut Option<PathBuf>,
-) {
-    let candidates =
-        crate::gui::data::collect_same_scenario_comparison_candidates(sessions, scenario_name);
-    let pb_entry = crate::gui::data::find_same_scenario_pb_entry(sessions, scenario_name);
-
-    egui::Frame::none()
-        .fill(palette::BG_PANEL)
-        .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(10.0, 6.0))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(tr(lang, "对局对比:", "Compare Run:"))
-                        .size(11.5)
-                        .color(palette::TEXT_SECONDARY),
-                );
-
-                let selected_summary = compare_session_path.and_then(|cp| {
-                    candidates
-                        .iter()
-                        .copied()
-                        .find(|e| e.path.as_path() == cp)
-                });
-                let combo_text = if let Some(ent) = selected_summary {
-                    let is_pb = pb_entry
-                        .map(|pb| pb.path == ent.path)
-                        .unwrap_or(false);
-                    let pb_tag = if is_pb { " ★PB" } else { "" };
-                    format!(
-                        "{} · {:.1} ({:.1}%){}",
-                        ent.date_label, ent.official_score, ent.accuracy_pct, pb_tag
-                    )
-                } else if let Some(rep) = compare_report {
-                    format!(
-                        "{} · {:.1} ({:.1}%)",
-                        format_timestamp_short(&rep.session_meta.timestamp_utc),
-                        rep.session_meta.integrity_check.official_score,
-                        rep.overall_summary.accuracy_pct
-                    )
-                } else {
-                    tr(lang, "选择同项目对局进行对比…", "Select same-scenario run…").to_string()
-                };
-
-                egui::ComboBox::from_id_source("history_same_scenario_compare_pick")
-                    .selected_text(combo_text)
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
+    target: Option<&Path>,
+    score: Option<f32>,
+    current_path: Option<&Path>,
+) -> Option<Option<PathBuf>> {
+    let mut selection = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.;
+        let width = ui.available_width();
+        let combo = ((width - 135.) * 0.5).clamp(54., if lang == UiLang::Zh { 135. } else { 162. });
+        ui.scope(|ui| {
+            ui.set_max_width((width - 2. * combo - 56.).max(80.));
+            render_scenario_trigger(ui, lang, state, display);
+        });
+        let (r, _) = ui.allocate_exact_size(Vec2::new(1., 17.), Sense::hover());
+        ui.painter().vline(
+            r.center().x,
+            r.y_range(),
+            Stroke::new(1., palette::BORDER_SUBTLE),
+        );
+        let current = if scenario.is_some() {
+            *scope_value
+        } else {
+            ScenarioTimeScope::CurrentRun
+        };
+        let scope = if combo >= 125. {
+            format!(
+                "{}  {}",
+                tr(lang, "范围", "Scope"),
+                current.label_i18n(lang)
+            )
+        } else {
+            current.label_i18n(lang).to_string()
+        };
+        ui.add_enabled_ui(scenario.is_some(), |ui| {
+            egui::ComboBox::from_id_source("history-scope")
+                .width(combo)
+                .truncate()
+                .selected_text(RichText::new(scope).size(12.))
+                .show_ui(ui, |ui| {
+                    for option in ScenarioTimeScope::ALL {
+                        ui.selectable_value(scope_value, option, option.label_i18n(lang));
+                    }
+                })
+                .response
+                .on_hover_text(tr(lang, "数据范围", "Data scope"));
+        });
+        ui.add_enabled_ui(can_compare, |ui| {
+            let pb = scenario
+                .and_then(|name| crate::gui::data::find_same_scenario_pb_entry(sessions, name));
+            let name = if target.is_none() {
+                tr(lang, "无", "None").to_string()
+            } else if pb.is_some_and(|v| Some(v.path.as_path()) == target) {
+                "★ PB".to_owned()
+            } else {
+                score.map_or_else(|| "—".into(), |v| format!("{v:.1}"))
+            };
+            let text = if combo >= 125. {
+                format!("{}  {name}", tr(lang, "对比", "Compare"))
+            } else {
+                name
+            };
+            egui::ComboBox::from_id_source("history_same_scenario_compare_pick")
+                .width(combo)
+                .truncate()
+                .selected_text(RichText::new(text).size(12.))
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(target.is_none(), tr(lang, "无", "None"))
+                        .clicked()
+                    {
+                        selection = Some(None);
+                    }
+                    if let Some(pb) = pb {
                         if ui
                             .selectable_label(
-                                compare_session_path.is_none(),
-                                tr(lang, "— 关闭对局对比 —", "— Disable Comparison —"),
+                                Some(pb.path.as_path()) == target,
+                                RichText::new(format!("★ PB   {:.1}", pb.official_score))
+                                    .color(palette::GOLD),
                             )
                             .clicked()
                         {
-                            *pending_compare_clear = true;
+                            selection = Some(Some(pb.path.clone()));
                         }
-                        for (idx, ent) in candidates.iter().enumerate() {
-                            let is_cur = current_session_path
-                                .map(|p| p == ent.path.as_path())
-                                .unwrap_or(false);
-                            let is_pb = pb_entry
-                                .map(|pb| pb.path == ent.path)
-                                .unwrap_or(false);
-                            let is_selected = compare_session_path
-                                .map(|p| p == ent.path.as_path())
-                                .unwrap_or(false);
-                            let ttk_txt = if ent.category == ScenarioCategory::Tracking {
-                                if ent.max_on_target_streak_ms > 0.0 {
-                                    format!(
-                                        " · {} {}",
-                                        tr(lang, "最长在靶", "Streak"),
-                                        crate::gui::data::format_streak_duration(
-                                            ent.max_on_target_streak_ms
-                                        )
-                                    )
-                                } else {
-                                    String::new()
-                                }
-                            } else if ttk_sample_valid(ent.avg_ttk_ms, ent.kills_total) {
-                                format!(" · TTK {:.0}ms", ent.avg_ttk_ms)
-                            } else {
-                                String::new()
-                            };
-                            let cur_tag = if is_cur {
-                                tr(lang, " [当前局]", " [Current]")
-                            } else {
-                                ""
-                            };
-                            let pb_tag = if is_pb { " ★PB" } else { "" };
-                            let row_label = format!(
-                                "#{} {} · Score {:.1} · Acc {:.1}%{}{}{}",
-                                idx + 1,
-                                ent.date_label,
-                                ent.official_score,
-                                ent.accuracy_pct,
-                                ttk_txt,
-                                pb_tag,
-                                cur_tag
-                            );
-                            if ui.selectable_label(is_selected, row_label).clicked() {
-                                *pending_compare_load = Some(ent.path.clone());
-                            }
-                        }
-                    });
-
-                // 一键选择该项目的历史最高记录 (PB)
-                if let Some(pb) = pb_entry {
-                    let is_pb_selected = compare_session_path
-                        .map(|p| p == pb.path.as_path())
-                        .unwrap_or(false);
-                    let is_cur_already_pb = current_session_path
-                        .map(|p| p == pb.path.as_path())
-                        .unwrap_or(false);
-                    let pb_btn_label = if lang == UiLang::Zh {
-                        format!("★ 历史最高记录 (PB {:.1})", pb.official_score)
-                    } else {
-                        format!("★ Personal Best (PB {:.1})", pb.official_score)
-                    };
-                    let pb_btn = egui::Button::new(
-                        RichText::new(pb_btn_label)
-                            .size(11.5)
-                            .bold()
-                            .color(if is_pb_selected {
-                                palette::TEXT_DARK
-                            } else {
-                                palette::GOLD
-                            }),
-                    )
-                    .fill(if is_pb_selected {
-                        palette::GOLD
-                    } else {
-                        palette::tint(palette::GOLD, 22)
-                    })
-                    .stroke(Stroke::new(1.0, palette::GOLD))
-                    .rounding(Rounding::same(12.0));
-
-                    if ui
-                        .add(pb_btn)
-                        .on_hover_text(if is_cur_already_pb {
-                            tr(
-                                lang,
-                                "当前查看的对局已是该项目历史最高分；点击仍可将其设为对比基准或与聚合均值对比",
-                                "Current run is already the scenario Personal Best; click to pin it as comparison target",
-                            )
-                        } else {
-                            tr(
-                                lang,
-                                "一键加载该项目历史最高分对局进行全指标对比",
-                                "One-click compare against the scenario's highest-score run",
-                            )
-                        })
-                        .clicked()
-                    {
-                        *pending_compare_load = Some(pb.path.clone());
                     }
-                    if is_cur_already_pb {
-                        render_mini_pill(
-                            ui,
-                            tr(lang, "本局即 PB", "Current is PB"),
-                            palette::GOLD,
+                    ui.separator();
+                    ui.weak(tr(lang, "同项目对局", "Same scenario"));
+                    for ent in crate::gui::data::collect_same_scenario_comparison_candidates(
+                        sessions,
+                        scenario.unwrap_or_default(),
+                    ) {
+                        let tag = if current_path == Some(ent.path.as_path()) {
+                            tr(lang, " · 当前", " · Current")
+                        } else {
+                            ""
+                        };
+                        let label = format!(
+                            "{} · {:.1} · {:.1}%{tag}",
+                            ent.date_label, ent.official_score, ent.accuracy_pct
                         );
+                        if ui
+                            .selectable_label(Some(ent.path.as_path()) == target, label)
+                            .clicked()
+                        {
+                            selection = Some(Some(ent.path.clone()));
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(tr(lang, "选择对比基准", "Select baseline"));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            crate::gui::history_shell::drawer_toggle(ui, lang, state, docked);
+            if scanning && ui.available_width() > 130. {
+                ui.weak(tr(lang, "扫描官方记录…", "Scanning…"));
+            }
+        });
+    });
+    selection
+}
+
+impl KovaaksCoachApp {
+    pub(super) fn history_commands(
+        &mut self,
+        ui: &mut egui::Ui,
+        display: &str,
+        docked: bool,
+        can_compare: bool,
+        requested_session: &mut Option<PathBuf>,
+    ) {
+        let lang = self.lang;
+        let scenario = self
+            .current_report
+            .as_ref()
+            .map(|r| r.session_meta.scenario_name.clone());
+        let previous = self.time_scope;
+        let mut dirty = false;
+        let selection = command_row(
+            ui,
+            lang,
+            &mut self.history_shell,
+            display,
+            docked,
+            self.official_history.is_scanning(),
+            scenario.as_deref(),
+            &mut self.time_scope,
+            can_compare,
+            &self.sessions,
+            self.compare_session_path.as_deref(),
+            self.compare_report
+                .as_ref()
+                .map(|c| c.session_meta.integrity_check.official_score),
+            self.selected_session_path.as_deref(),
+        );
+        if !can_compare || selection == Some(None) {
+            self.clear_compare_session();
+            self.show_compare_detail_table = false;
+        }
+        if let Some(Some(p)) = selection {
+            self.load_compare_session(&p);
+        }
+        if let Some(name) = scenario {
+            if self.time_scope == ScenarioTimeScope::CustomDateRange {
+                if previous != self.time_scope
+                    && self.custom_date_start.is_empty()
+                    && self.custom_date_end.is_empty()
+                {
+                    self.init_custom_date_bounds_for_scenario(&name);
+                }
+                let dates = collect_available_dates(&self.sessions);
+                ui.horizontal_wrapped(|ui| {
+                    for (i, date) in [&mut self.custom_date_start, &mut self.custom_date_end]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if i == 1 {
+                            ui.weak("~");
+                        }
+                        dirty |= ui
+                            .add(
+                                egui::TextEdit::singleline(date)
+                                    .desired_width(94.)
+                                    .hint_text("YYYY-MM-DD"),
+                            )
+                            .changed();
+                        if !dates.is_empty() {
+                            egui::ComboBox::from_id_source(("history-date", i))
+                                .width(30.)
+                                .selected_text("")
+                                .show_ui(ui, |ui| {
+                                    for (day, count) in &dates {
+                                        dirty |= ui
+                                            .selectable_value(
+                                                date,
+                                                day.clone(),
+                                                format!("{day} ({count})"),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                        }
+                    }
+                });
+            }
+        }
+        if let Some(path) = self.compare_session_path.as_ref() {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(c) = &self.compare_report {
+                    ui.weak(format!(
+                        "{} · {:.1}",
+                        format_timestamp_short(&c.session_meta.timestamp_utc),
+                        c.session_meta.integrity_check.official_score
+                    ));
+                }
+                let label = if self.show_compare_detail_table {
+                    tr(lang, "收起全维对比", "Hide comparison")
+                } else {
+                    tr(lang, "展开全维对比", "Full comparison")
+                };
+                if ui.small_button(label).clicked() {
+                    self.show_compare_detail_table = !self.show_compare_detail_table;
+                    if self.show_compare_detail_table && self.active_tab == ActiveTabId::Replay {
+                        self.replay_compact_header_override = Some(false);
                     }
                 }
-
-                if compare_report.is_some() {
-                    let dual_btn = egui::Button::new(
-                        RichText::new(tr(lang, "▶ 双局回放对比", "▶ Compare Replays"))
-                            .size(11.5)
-                            .bold()
-                            .color(if !can_compare_replay {
-                                palette::TEXT_MUTED
-                            } else if dual_replay_active {
-                                palette::TEXT_DARK
-                            } else {
-                                palette::accent()
-                            }),
-                    )
-                    .fill(if dual_replay_active && can_compare_replay {
-                        palette::accent()
-                    } else {
-                        palette::accent_soft(if can_compare_replay { 22 } else { 8 })
-                    })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if can_compare_replay {
-                            palette::accent()
-                        } else {
-                            palette::BORDER
-                        },
-                    ))
-                    .rounding(Rounding::same(12.0));
-                    if ui
-                        .add_enabled(can_compare_replay, dual_btn)
-                        .on_hover_text(if can_compare_replay {
-                            tr(
-                                lang,
-                                "进入回放页并排同步播放当前对局与对比对局",
-                                "Open Replay tab and play both runs side by side in sync",
-                            )
-                        } else {
-                            tr(
-                                lang,
-                                "当前局或对比局缺少 .replay.json 回放侧车，无法双局同播",
-                                "Current or compared run lacks a .replay.json sidecar",
-                            )
-                        })
+                if self
+                    .current_replay
+                    .as_ref()
+                    .is_some_and(|v| v.is_playable())
+                    && self
+                        .compare_replay
+                        .as_ref()
+                        .is_some_and(|v| v.is_playable())
+                    && ui
+                        .small_button(tr(lang, "双局同步回放", "Sync replays"))
                         .clicked()
-                    {
-                        *pending_open_dual_replay = true;
-                    }
-                    if allow_detail_table {
-                        let detail_lbl = if *show_detail_table {
-                            tr(lang, "收起对比明细 ▲", "Hide Details ▲")
-                        } else {
-                            tr(lang, "展开全维对比 ▼", "Full Comparison ▼")
-                        };
-                        if ui
-                            .button(RichText::new(detail_lbl).size(11.5).color(palette::accent()))
-                            .clicked()
-                        {
-                            *show_detail_table = !*show_detail_table;
-                        }
-                    }
-                    if let Some(cp) = compare_session_path {
-                        let is_same_as_cur = current_session_path
-                            .map(|p| p == cp)
-                            .unwrap_or(false);
-                        if !is_same_as_cur
-                            && ui
-                                .button(
-                                    RichText::new(tr(lang, "跳转至对比局", "Jump to Target"))
-                                        .size(11.5)
-                                        .color(palette::TEXT_SECONDARY),
-                                )
-                                .clicked()
-                        {
-                            *requested_session_jump = Some(cp.to_path_buf());
-                        }
-                    }
-                    if ui
-                        .button(
-                            RichText::new(tr(lang, "清除对比", "Clear"))
-                                .size(11.5)
-                                .color(palette::TEXT_MUTED),
-                        )
+                {
+                    self.time_scope = ScenarioTimeScope::CurrentRun;
+                    self.active_tab = ActiveTabId::Replay;
+                    self.tab_replay.compare_sync_enabled = true;
+                }
+                if self.selected_session_path.as_ref() != Some(path)
+                    && ui
+                        .small_button(tr(lang, "跳转至对比局", "Open baseline"))
                         .clicked()
-                    {
-                        *pending_compare_clear = true;
-                    }
+                {
+                    *requested_session = Some(path.clone());
                 }
             });
+        }
+        if previous != self.time_scope || dirty {
+            self.aggregated_cache_key = None;
+            self.ensure_aggregated_view();
+            self.history_shell.focused_sector = None;
+            self.history_shell.curve_popover_open = false;
+        }
+        let (_, line) = ui.allocate_space(Vec2::new(ui.available_width(), 1.));
+        ui.painter().hline(
+            line.x_range(),
+            line.center().y,
+            Stroke::new(1., palette::BORDER_SUBTLE),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn history_stage(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    state: &mut HistoryShellState,
+    rows: &[HistoryRunRow],
+    scenario: &str,
+    pb: &crate::gui::official_history::DualPbSummary,
+    action: &mut Option<HistoryShellAction>,
+    row: Option<&HistoryRunRow>,
+    highlights: Option<&crate::gui::sector_best::RunHighlights>,
+    has_review: bool,
+    draw: impl FnOnce(
+        &mut egui::Ui,
+        &HistoryRunRow,
+        &mut crate::gui::official_detail::PerfCurveUiState,
+        &mut Option<usize>,
+    ) -> crate::gui::official_detail::PerfCurveAction,
+) -> crate::gui::official_detail::PerfCurveAction {
+    use crate::gui::{
+        history_shell::HistoryStageMode::*, official_detail::*, settings::ScoreCurveMode,
+    };
+    let mut result = PerfCurveAction::default();
+    let old = state.perf_curve.clone();
+    let previous = state.stage_mode;
+    if row.is_none() {
+        state.stage_mode = Trend;
+    }
+    if state.stage_mode == Trend && ui.available_width() < 560.0 {
+        state.curve_popover_open = false;
+        if row.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6., 4.);
+                render_segmented_pill_bar(
+                    ui,
+                    &mut state.stage_mode,
+                    &[
+                        (Intra, tr(lang, "本局走势", "In-run")),
+                        (Trend, tr(lang, "同项目历史趋势", "Scenario trend")),
+                        (Dual, tr(lang, "双图并排", "Side by side")),
+                    ],
+                );
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6., 4.);
+            render_history_top_controls(ui, lang, state, false, false);
+            let s = &mut state.perf_curve;
+            if ui
+                .small_button(if s.collapsed {
+                    tr(lang, "展开", "Expand")
+                } else {
+                    tr(lang, "收起", "Collapse")
+                })
+                .clicked()
+            {
+                s.collapsed = !s.collapsed;
+                s.chip_hover_sec = None;
+            }
         });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6., 4.);
+            if row.is_some() {
+                render_segmented_pill_bar(
+                    ui,
+                    &mut state.stage_mode,
+                    &[
+                        (Intra, tr(lang, "本局走势", "In-run")),
+                        (Trend, tr(lang, "同项目历史趋势", "Scenario trend")),
+                        (Dual, tr(lang, "双图并排", "Side by side")),
+                    ],
+                );
+            }
+            if state.stage_mode == Trend {
+                state.curve_popover_open = false;
+                render_history_top_controls(ui, lang, state, false, false);
+            } else {
+                render_segmented_pill_bar(
+                    ui,
+                    &mut state.perf_curve.mode,
+                    &[
+                        (ScoreCurveMode::Record, tr(lang, "纪录模式", "Record")),
+                        (
+                            ScoreCurveMode::Performance,
+                            tr(lang, "表现模式", "Performance"),
+                        ),
+                    ],
+                );
+            }
+            let buttons = |ui: &mut egui::Ui| {
+                let s = &mut state.perf_curve;
+                if ui
+                    .small_button(if s.collapsed {
+                        tr(lang, "展开", "Expand")
+                    } else {
+                        tr(lang, "收起", "Collapse")
+                    })
+                    .clicked()
+                {
+                    s.collapsed = !s.collapsed;
+                    state.curve_popover_open = false;
+                    s.chip_hover_sec = None;
+                }
+                if let Some(row) = row.filter(|_| state.stage_mode != Trend) {
+                    curve_options(
+                        ui,
+                        lang,
+                        row,
+                        s,
+                        &mut state.curve_popover_open,
+                        highlights,
+                        has_review,
+                    );
+                }
+            };
+            let right = if state.stage_mode == Trend {
+                74.
+            } else if lang == UiLang::Zh {
+                152.
+            } else {
+                218.
+            };
+            if ui.available_size_before_wrap().x < right {
+                ui.end_row();
+            }
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_size_before_wrap().x.max(1.), 28.),
+                Layout::right_to_left(Align::Center),
+                buttons,
+            );
+        });
+    }
+    if !state.perf_curve.collapsed {
+        let mut trend = |ui: &mut egui::Ui, state: &HistoryShellState| {
+            render_history_trend_strip(ui, lang, rows, scenario, pb, state, action)
+        };
+        match (state.stage_mode, row) {
+            (Trend, _) | (_, None) => trend(ui, state),
+            (Intra, Some(r)) => {
+                result = draw(ui, r, &mut state.perf_curve, &mut state.focused_sector)
+            }
+            (Dual, Some(r)) => {
+                let w = ui.available_width();
+                if w >= 820. {
+                    ui.horizontal_top(|ui| {
+                        let inner = w - ui.spacing().item_spacing.x;
+                        let layout = Layout::top_down(Align::Min);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(inner * 1.22 / 2.22, 0.),
+                            layout,
+                            |ui| {
+                                result =
+                                    draw(ui, r, &mut state.perf_curve, &mut state.focused_sector);
+                            },
+                        );
+                        ui.allocate_ui_with_layout(Vec2::new(inner / 2.22, 0.), layout, |ui| {
+                            trend(ui, state)
+                        });
+                    });
+                } else {
+                    result = draw(ui, r, &mut state.perf_curve, &mut state.focused_sector);
+                    trend(ui, state);
+                }
+            }
+        }
+    }
+    if row.is_none() {
+        state.stage_mode = previous;
+    }
+    result.window_changed = old.window_sec != state.perf_curve.window_sec;
+    result.settings_changed |= old.mode != state.perf_curve.mode
+        || old.collapsed != state.perf_curve.collapsed
+        || old.extra != state.perf_curve.extra
+        || old.show_best != state.perf_curve.show_best
+        || old.show_acc != state.perf_curve.show_acc
+        || old.show_cumulative_acc != state.perf_curve.show_cumulative_acc;
+    result
 }
 
 /// 格式化 KPI 卡片底部的对比差值行 `(文本, 颜色)`。
@@ -1047,10 +1148,8 @@ pub(super) fn render_head_to_head_comparison_panel(
             cmp_report.overall_summary.kills_total,
         );
         let is_tracking = kpi_metric_mode(cur_report) == KpiMetricMode::BeamTracking;
-        let cur_streak =
-            crate::gui::data::resolve_max_on_target_streak_ms(cur_report, cur_replay);
-        let cmp_streak =
-            crate::gui::data::resolve_max_on_target_streak_ms(cmp_report, cmp_replay);
+        let cur_streak = crate::gui::data::resolve_max_on_target_streak_ms(cur_report, cur_replay);
+        let cmp_streak = crate::gui::data::resolve_max_on_target_streak_ms(cmp_report, cmp_replay);
 
         // (指标名, 当前值, 对比值, 单位, 精度, Some(true)=越高越好 / Some(false)=越低越好 / None=中性, 是否有效)
         type ComparisonRow<'a> = (&'a str, f32, f32, &'a str, usize, Option<bool>, bool);
@@ -1210,91 +1309,101 @@ pub(super) fn render_head_to_head_comparison_panel(
             ),
         ];
 
-        egui::Grid::new("history_head_to_head_compare_grid")
-            .striped(true)
-            .spacing([24.0, 6.0])
+        egui::ScrollArea::horizontal()
+            .id_source("history-h2h-scroll")
             .show(ui, |ui| {
-                for hdr in [
-                    tr(lang, "对比维度", "Metric"),
-                    if is_agg_mode {
-                        tr(lang, "当前聚合均值", "Current Mean")
-                    } else {
-                        tr(lang, "当前对局", "Current Run")
-                    },
-                    tr(lang, "对比对局", "Compared Run"),
-                    tr(lang, "绝对差值 (Δ)", "Delta (Δ)"),
-                    tr(lang, "相对变化 (%)", "Rel Change (%)"),
-                ] {
-                    ui.label(RichText::new(hdr).size(11.5).bold().color(palette::accent()));
-                }
-                ui.end_row();
-
-                for (name, cur_v, cmp_v, unit, dec, polarity, avail) in rows {
-                    if !avail {
-                        continue;
-                    }
-                    let diff = cur_v - cmp_v;
-                    let rel_pct = if cmp_v.abs() > 1e-4 {
-                        Some((diff / cmp_v.abs()) * 100.0)
-                    } else {
-                        None
-                    };
-                    let col = match polarity {
-                        Some(true) => {
-                            if diff > 1e-3 {
-                                palette::GREEN
-                            } else if diff < -1e-3 {
-                                palette::RED
+                egui::Grid::new("history_head_to_head_compare_grid")
+                    .striped(true)
+                    .spacing([24.0, 6.0])
+                    .show(ui, |ui| {
+                        for hdr in [
+                            tr(lang, "对比维度", "Metric"),
+                            if is_agg_mode {
+                                tr(lang, "当前聚合均值", "Current Mean")
                             } else {
-                                palette::TEXT_SECONDARY
-                            }
+                                tr(lang, "当前对局", "Current Run")
+                            },
+                            tr(lang, "对比对局", "Compared Run"),
+                            tr(lang, "绝对差值 (Δ)", "Delta (Δ)"),
+                            tr(lang, "相对变化 (%)", "Rel Change (%)"),
+                        ] {
+                            ui.label(
+                                RichText::new(hdr)
+                                    .size(11.5)
+                                    .bold()
+                                    .color(palette::accent()),
+                            );
                         }
-                        Some(false) => {
-                            if diff < -1e-3 {
-                                palette::GREEN
-                            } else if diff > 1e-3 {
-                                palette::RED
-                            } else {
-                                palette::TEXT_SECONDARY
-                            }
-                        }
-                        None => palette::chart_secondary(),
-                    };
-                    let fmt_v = |v: f32| match dec {
-                        0 => format!("{:.0}{unit}", v),
-                        1 => format!("{:.1}{unit}", v),
-                        2 => format!("{:.2}{unit}", v),
-                        _ => format!("{:.3}{unit}", v),
-                    };
-                    let fmt_d = |v: f32| match dec {
-                        0 => format!("{:+.0}{unit}", v),
-                        1 => format!("{:+.1}{unit}", v),
-                        2 => format!("{:+.2}{unit}", v),
-                        _ => format!("{:+.3}{unit}", v),
-                    };
+                        ui.end_row();
 
-                    ui.label(RichText::new(name).bold().color(palette::TEXT_PRIMARY));
-                    ui.label(
-                        RichText::new(fmt_v(cur_v))
-                            .bold()
-                            .color(palette::TEXT_PRIMARY),
-                    );
-                    ui.label(RichText::new(fmt_v(cmp_v)).color(palette::TEXT_SECONDARY));
-                    ui.label(RichText::new(fmt_d(diff)).bold().color(col));
-                    ui.label(
-                        RichText::new(
-                            rel_pct
-                                .map(|p| format!("{:+.1}%", p))
-                                .unwrap_or_else(|| "—".to_string()),
-                        )
-                        .color(col),
-                    );
-                    ui.end_row();
-                }
+                        for (name, cur_v, cmp_v, unit, dec, polarity, avail) in rows {
+                            if !avail {
+                                continue;
+                            }
+                            let diff = cur_v - cmp_v;
+                            let rel_pct = if cmp_v.abs() > 1e-4 {
+                                Some((diff / cmp_v.abs()) * 100.0)
+                            } else {
+                                None
+                            };
+                            let col = match polarity {
+                                Some(true) => {
+                                    if diff > 1e-3 {
+                                        palette::GREEN
+                                    } else if diff < -1e-3 {
+                                        palette::RED
+                                    } else {
+                                        palette::TEXT_SECONDARY
+                                    }
+                                }
+                                Some(false) => {
+                                    if diff < -1e-3 {
+                                        palette::GREEN
+                                    } else if diff > 1e-3 {
+                                        palette::RED
+                                    } else {
+                                        palette::TEXT_SECONDARY
+                                    }
+                                }
+                                None => palette::chart_secondary(),
+                            };
+                            let fmt_v = |v: f32| match dec {
+                                0 => format!("{:.0}{unit}", v),
+                                1 => format!("{:.1}{unit}", v),
+                                2 => format!("{:.2}{unit}", v),
+                                _ => format!("{:.3}{unit}", v),
+                            };
+                            let fmt_d = |v: f32| match dec {
+                                0 => format!("{:+.0}{unit}", v),
+                                1 => format!("{:+.1}{unit}", v),
+                                2 => format!("{:+.2}{unit}", v),
+                                _ => format!("{:+.3}{unit}", v),
+                            };
+
+                            ui.label(RichText::new(name).bold().color(palette::TEXT_PRIMARY));
+                            ui.label(
+                                RichText::new(fmt_v(cur_v))
+                                    .bold()
+                                    .color(palette::TEXT_PRIMARY),
+                            );
+                            ui.label(RichText::new(fmt_v(cmp_v)).color(palette::TEXT_SECONDARY));
+                            ui.label(RichText::new(fmt_d(diff)).bold().color(col));
+                            ui.label(
+                                RichText::new(
+                                    rel_pct
+                                        .map(|p| format!("{:+.1}%", p))
+                                        .unwrap_or_else(|| "—".to_string()),
+                                )
+                                .color(col),
+                            );
+                            ui.end_row();
+                        }
+                    });
             });
     });
 }
 
+#[cfg(test)]
 /// 根据 KPI 卡片总数与可用宽度决定每行卡片数，避免窗口化模式下单行挤入过多窄卡导致文字拥挤。
 pub(super) fn kpi_ribbon_row_splits(card_count: usize, available_width: f32) -> &'static [usize] {
     match card_count {
@@ -1320,301 +1429,270 @@ pub(super) fn kpi_ribbon_row_splits(card_count: usize, available_width: f32) -> 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_history_top_verdict_banner(
+fn render_history_top_verdict_banner(
     ui: &mut egui::Ui,
     ins: &crate::gui::local_insights::LocalSessionInsights,
     lang: UiLang,
     single: bool,
     replay: Option<&ReplaySequence>,
     report: &AiCoachSessionReport,
-    simple: bool,
-    best_highlight: Option<&crate::gui::sector_best::WindowHighlight>,
+    best: Option<&crate::gui::sector_best::WindowHighlight>,
 ) -> PageNavActions {
-    let mut actions = PageNavActions::default();
-    let grade_color = crate::gui::pages::score_accent(ins.overall_score);
-    let banner_color = if ins.issues.first().is_some_and(|i| i.severity == "high") {
-        palette::AMBER
-    } else if !ins.issues.is_empty() {
-        palette::accent()
+    let mut a = PageNavActions::default();
+    let issue = ins.issues.first();
+    let summary = if let Some(v) = issue {
+        format!("{} · {}", v.title, v.metric)
+    } else if let Some(v) = ins.highlights.first() {
+        format!("{} · {}", v.title, v.badge)
     } else {
-        grade_color
+        format!("{} · {}", ins.mode_label, ins.overall_grade)
     };
-
-    let banner = crate::gui::widgets::show_card(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
-
-        // 第一行：总评徽章 + 模式胶囊 + 15.5pt 头号结论大标题 + 指标胶囊
-        ui.horizontal_wrapped(|ui| {
-            crate::gui::widgets::render_mini_pill(
-                ui,
-                &format!(
-                    "{} {} · {}/100",
-                    tr(lang, "总评", "Grade"),
-                    ins.overall_grade,
-                    ins.overall_score
-                ),
-                grade_color,
-            );
-            crate::gui::widgets::render_mini_pill(ui, &ins.mode_label, palette::accent());
-            if let Some(hl) = best_highlight.filter(|_| single) {
-                let badge_txt = match lang {
-                    UiLang::Zh => format!("★ 最佳 {}s", hl.window_sec),
-                    UiLang::En => format!("★ Best {}s", hl.window_sec),
-                };
-                crate::gui::widgets::render_mini_pill(ui, &badge_txt, palette::GOLD);
-            }
-
-            if let Some(issue) = ins.issues.first() {
-                ui.label(
-                    RichText::new(format!("▲ {}", issue.title))
-                        .size(15.5)
-                        .bold()
-                        .color(palette::TEXT_PRIMARY),
-                );
-                crate::gui::widgets::render_mini_pill(ui, &issue.metric, banner_color);
-                ui.label(
-                    RichText::new(&issue.detail)
-                        .size(12.5)
-                        .color(palette::TEXT_SECONDARY),
-                );
-            } else if let Some(hi) = ins.highlights.first() {
-                ui.label(
-                    RichText::new(format!("◆ {}", hi.title))
-                        .size(15.5)
-                        .bold()
-                        .color(palette::TEXT_PRIMARY),
-                );
-                crate::gui::widgets::render_mini_pill(ui, &hi.badge, palette::GREEN);
-                ui.label(
-                    RichText::new(&hi.detail)
-                        .size(12.5)
-                        .color(palette::TEXT_SECONDARY),
-                );
-            }
-        });
-
-        // 第二行：下局唯一动作重点 + 问题发一键 0.25× 慢放按钮 + 六维评分详情
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!("💡 {}", ins.next_session_goal))
-                    .size(13.0)
-                    .bold()
-                    .color(palette::accent()),
-            );
-
-            if let Some(hl) = best_highlight.filter(|hl| {
-                single
-                    && replay
-                        .filter(|r| r.is_playable())
-                        .is_some_and(|r| {
-                            r.window_time_ms(hl.start_sec as u32, hl.end_sec as u32, report)
-                                .is_some()
-                        })
-            }) {
-                let lbl = match lang {
-                    UiLang::Zh => format!("▶ 0.25× 慢放最佳 {}s", hl.window_sec),
-                    UiLang::En => format!("▶ 0.25× Best {}s", hl.window_sec),
-                };
-                let btn = egui::Button::new(
-                    RichText::new(lbl)
-                        .size(11.5)
-                        .bold()
-                        .color(palette::GOLD),
-                )
-                .fill(palette::tint(palette::GOLD, 30))
-                .stroke(Stroke::new(1.0, palette::tint(palette::GOLD, 95)))
-                .rounding(Rounding::same(5.0));
-                if ui.add(btn).clicked() {
-                    actions.jump_to_replay_window = Some((hl.start_sec as u32, hl.end_sec as u32));
-                }
-            }
-
-            if let Some(issue) = ins.issues.first().filter(|_| single) {
-                for &id in issue.example_shots.iter().take(3) {
-                    let playable = replay.is_some_and(|s| s.shot_time_ms(id, report).is_some());
-                    let label = if playable {
-                        tr(lang, "▶ 0.25× 慢放问题枪", "▶ 0.25× Slow-mo")
-                    } else if simple {
-                        tr(lang, "专业模式 · 查看问题枪", "Pro timeline")
-                    } else {
-                        tr(lang, "查看问题枪", "Inspect shot")
-                    };
-                    if ui
-                        .button(
-                            RichText::new(format!("{label} #{id}"))
-                                .size(11.5)
-                                .bold()
-                                .color(palette::AMBER),
-                        )
-                        .clicked()
+    let detail = issue
+        .map(|v| &v.detail)
+        .or_else(|| ins.highlights.first().map(|v| &v.detail));
+    let banner = egui::Frame::none()
+        .fill(palette::BG_CARD)
+        .rounding(5.)
+        .inner_margin(Margin::symmetric(9., 6.))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.;
+            ui.add(egui::Label::new(RichText::new(&summary).size(12.).bold()).truncate())
+                .on_hover_text(format!(
+                    "{}\n{}",
+                    summary,
+                    detail.map_or("", String::as_str)
+                ));
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 20.),
+                Layout::right_to_left(Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    if ui.small_button(tr(lang, "评分详情", "Rating")).clicked() {
+                        a.go_rating = true;
+                    }
+                    if let Some((v, &id)) = issue
+                        .filter(|_| single)
+                        .and_then(|v| Some((v, v.example_shots.first()?)))
                     {
-                        if playable {
-                            actions.jump_to_replay_shot = Some(id);
-                        } else {
-                            actions.jump_to_shot = Some((id, issue.focus_axis));
+                        if replay.is_some_and(|s| s.shot_time_ms(id, report).is_some())
+                            && ui
+                                .small_button(tr(lang, "问题枪回放", "Replay shot"))
+                                .clicked()
+                        {
+                            a.jump_to_replay_shot = Some(id);
+                        }
+                        if ui.small_button(tr(lang, "逐发时序", "Timeline")).clicked() {
+                            a.jump_to_shot = Some((id, v.focus_axis));
                         }
                     }
-                }
-            }
-            if ui
-                .button(RichText::new(tr(lang, "六维评分详情 →", "Rating details →")).size(11.5).bold())
-                .clicked()
-            {
-                actions.go_rating = true;
-            }
-        });
+                    if let Some(h) = best.filter(|h| {
+                        single
+                            && replay.is_some_and(|s| {
+                                s.is_playable()
+                                    && s.window_time_ms(
+                                        h.start_sec as u32,
+                                        h.end_sec as u32,
+                                        report,
+                                    )
+                                    .is_some()
+                            })
+                    }) {
+                        if ui
+                            .small_button(format!(
+                                "{} {}s",
+                                tr(lang, "慢放最佳", "Replay best"),
+                                h.window_sec
+                            ))
+                            .clicked()
+                        {
+                            a.jump_to_replay_window = Some((h.start_sec as u32, h.end_sec as u32));
+                        }
+                    }
+                    if ui.available_size_before_wrap().x > 100. {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_size_before_wrap().x, 18.),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&ins.next_session_goal)
+                                            .size(11.)
+                                            .color(palette::TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&ins.next_session_goal);
+                            },
+                        );
+                    }
+                },
+            );
+        })
+        .response
+        .rect;
+    ui.painter().rect_filled(
+        Rect::from_min_size(banner.min, Vec2::new(2.5, banner.height())),
+        1.,
+        palette::accent(),
+    );
+    a
+}
 
-        // 第三行：v1.3.4 高阶诊断指标置顶摘要胶囊（旧存档诚实降级展示，不伪造新指标）
-        let is_beam = crate::gui::data::is_beam_tick_session(report);
-        ui.horizontal_wrapped(|ui| {
-            if !is_beam {
-                let b = &report.flick_kinetics.miss_timing_breakdown;
-                if b.total_misses_analyzed > 0 {
+fn extra_diagnostics(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: UiLang) {
+    let is_beam = crate::gui::data::is_beam_tick_session(report);
+    ui.horizontal_wrapped(|ui| {
+        if !is_beam {
+            let b = &report.flick_kinetics.miss_timing_breakdown;
+            if b.total_misses_analyzed > 0 {
+                crate::gui::widgets::render_mini_pill(
+                    ui,
+                    &format!(
+                        "{}: {} {:.0}% · {} {:.0}% · {} {:.0}%",
+                        tr(lang, "空枪死因", "Miss Timing"),
+                        tr(lang, "早按抢射", "Early"),
+                        b.early_click_pct,
+                        tr(lang, "晚按滑过", "Late"),
+                        b.late_click_pct,
+                        tr(lang, "轨迹偏离", "Off-path"),
+                        b.trajectory_miss_pct,
+                    ),
+                    palette::AMBER,
+                );
+            }
+            if let Some(g) = report
+                .accuracy_heatmap
+                .fov_zone_grid
+                .as_ref()
+                .filter(|g| g.cells.len() == 15)
+            {
+                if g.center_ttfm_ms > 0.0 && g.peripheral_ttfm_ms > 0.0 {
+                    let diff = g.peripheral_ttfm_ms - g.center_ttfm_ms;
                     crate::gui::widgets::render_mini_pill(
                         ui,
                         &format!(
-                            "{}: {} {:.0}% · {} {:.0}% · {} {:.0}%",
-                            tr(lang, "空枪死因", "Miss Timing"),
-                            tr(lang, "早按抢射", "Early"),
-                            b.early_click_pct,
-                            tr(lang, "晚按滑过", "Late"),
-                            b.late_click_pct,
-                            tr(lang, "轨迹偏离", "Off-path"),
-                            b.trajectory_miss_pct,
+                            "{}: {:.0}ms vs {:.0}ms ({:+.0}ms)",
+                            tr(lang, "视野中央 vs 外缘初动", "FOV Center vs Edge TTFM"),
+                            g.center_ttfm_ms,
+                            g.peripheral_ttfm_ms,
+                            diff
                         ),
-                        palette::AMBER,
-                    );
-                }
-                if let Some(g) = report
-                    .accuracy_heatmap
-                    .fov_zone_grid
-                    .as_ref()
-                    .filter(|g| g.cells.len() == 15)
-                {
-                    if g.center_ttfm_ms > 0.0 && g.peripheral_ttfm_ms > 0.0 {
-                        let diff = g.peripheral_ttfm_ms - g.center_ttfm_ms;
-                        crate::gui::widgets::render_mini_pill(
-                            ui,
-                            &format!(
-                                "{}: {:.0}ms vs {:.0}ms ({:+.0}ms)",
-                                tr(lang, "视野中央 vs 外缘初动", "FOV Center vs Edge TTFM"),
-                                g.center_ttfm_ms,
-                                g.peripheral_ttfm_ms,
-                                diff
-                            ),
-                            if diff >= 35.0 {
-                                palette::AMBER
-                            } else {
-                                palette::TEAL
-                            },
-                        );
-                    }
-                }
-                if let Some(sens) = report
-                    .session_meta
-                    .sensitivity
-                    .as_ref()
-                    .filter(|s| s.sensor_angle_sample_count >= 6)
-                {
-                    let grip_txt = if sens.wrist_arc_suspected {
-                        tr(lang, "握鼠轨迹: 手腕画弧", "Grip: Wrist Arc").to_string()
-                    } else if sens.empirical_sensor_angle_deg.abs() >= 1.8 {
-                        format!(
-                            "{}: {:+.1}° ({}: {:+.1}°)",
-                            tr(lang, "握鼠偏角", "Grip Tilt"),
-                            sens.empirical_sensor_angle_deg,
-                            tr(lang, "建议驱动补偿", "Driver Offset"),
-                            -sens.empirical_sensor_angle_deg
-                        )
-                    } else {
-                        tr(lang, "握鼠偏角: 端正 (<1.8°)", "Grip Tilt: Neutral").to_string()
-                    };
-                    crate::gui::widgets::render_mini_pill(ui, &grip_txt, palette::accent());
-                }
-            } else if report.tracking_analysis.applicable {
-                let t = &report.tracking_analysis;
-                if t.core_tracking_pct + t.edge_tracking_pct > 0.0 {
-                    crate::gui::widgets::render_mini_pill(
-                        ui,
-                        &format!(
-                            "{}: {:.1}% / {}: {:.1}%",
-                            tr(lang, "靶心锁定", "Core Hold"),
-                            t.core_tracking_pct,
-                            tr(lang, "靶边擦边", "Edge Hold"),
-                            t.edge_tracking_pct
-                        ),
-                        palette::GREEN,
-                    );
-                    if t.reacquisition_count > 0 {
-                        let mut recovery = format!("{}: {:.0}ms", tr(lang, "脱靶追回", "Recovery"), t.avg_reacquisition_ms);
-                        if t.exits_by_position && t.exit_count > 0 {
-                            recovery.push_str(&format!(" ({} {:.0}% / {} {:.0}%)",
-                                tr(lang, "超前滑出", "Lead"), t.leading_exit_pct,
-                                tr(lang, "掉队", "Lag"), t.lagging_exit_pct));
-                        }
-                        crate::gui::widgets::render_mini_pill(
-                            ui,
-                            &recovery,
-                            if t.avg_reacquisition_ms >= 250.0 {
-                                palette::AMBER
-                            } else {
-                                palette::TEAL
-                            },
-                        );
-                    }
-                    if t.reversal_count > 0 {
-                        crate::gui::widgets::render_mini_pill(
-                            ui,
-                            &format!(
-                                "{}: {:.0}%",
-                                tr(lang, "折返预判抢拉率", "Early Turn Guess"),
-                                t.anticipation_reversal_pct
-                            ),
-                            if t.anticipation_reversal_pct >= 25.0 {
-                                palette::AMBER
-                            } else {
-                                palette::accent()
-                            },
-                        );
-                    }
-                } else if t.time_on_target_pct > 0.0 {
-                    crate::gui::widgets::render_mini_pill(
-                        ui,
-                        &format!(
-                            "{}: {:.1}%",
-                            tr(lang, "在靶率", "On-Target"),
-                            t.time_on_target_pct
-                        ),
-                        palette::GREEN,
-                    );
-                    if crate::gui::data::has_tracking_gain(t) {
-                        crate::gui::widgets::render_mini_pill(
-                            ui,
-                            &format!(
-                                "{}: {:.2}",
-                                tr(lang, "速度增益", "Vel Gain"),
-                                t.velocity_gain_mean
-                            ),
-                            palette::TEAL,
-                        );
-                    }
-                    crate::gui::widgets::render_mini_pill(
-                        ui,
-                        tr(
-                            lang,
-                            "旧版存档 · 需 v1.3.4 新局采集靶心/重捕明细",
-                            "Legacy save · v1.3.4 run needed for core/recovery",
-                        ),
-                        palette::TEXT_MUTED,
+                        if diff >= 35.0 {
+                            palette::AMBER
+                        } else {
+                            palette::TEAL
+                        },
                     );
                 }
             }
-        });
+            if let Some(sens) = report
+                .session_meta
+                .sensitivity
+                .as_ref()
+                .filter(|s| s.sensor_angle_sample_count >= 6)
+            {
+                let grip_txt = if sens.wrist_arc_suspected {
+                    tr(lang, "握鼠轨迹: 手腕画弧", "Grip: Wrist Arc").to_string()
+                } else if sens.empirical_sensor_angle_deg.abs() >= 1.8 {
+                    format!(
+                        "{}: {:+.1}° ({}: {:+.1}°)",
+                        tr(lang, "握鼠偏角", "Grip Tilt"),
+                        sens.empirical_sensor_angle_deg,
+                        tr(lang, "建议驱动补偿", "Driver Offset"),
+                        -sens.empirical_sensor_angle_deg
+                    )
+                } else {
+                    tr(lang, "握鼠偏角: 端正 (<1.8°)", "Grip Tilt: Neutral").to_string()
+                };
+                crate::gui::widgets::render_mini_pill(ui, &grip_txt, palette::accent());
+            }
+        } else if report.tracking_analysis.applicable {
+            let t = &report.tracking_analysis;
+            if t.core_tracking_pct + t.edge_tracking_pct > 0.0 {
+                crate::gui::widgets::render_mini_pill(
+                    ui,
+                    &format!(
+                        "{}: {:.1}% / {}: {:.1}%",
+                        tr(lang, "靶心锁定", "Core Hold"),
+                        t.core_tracking_pct,
+                        tr(lang, "靶边擦边", "Edge Hold"),
+                        t.edge_tracking_pct
+                    ),
+                    palette::GREEN,
+                );
+                if t.reacquisition_count > 0 {
+                    let mut recovery = format!(
+                        "{}: {:.0}ms",
+                        tr(lang, "脱靶追回", "Recovery"),
+                        t.avg_reacquisition_ms
+                    );
+                    if t.exits_by_position && t.exit_count > 0 {
+                        recovery.push_str(&format!(
+                            " ({} {:.0}% / {} {:.0}%)",
+                            tr(lang, "超前滑出", "Lead"),
+                            t.leading_exit_pct,
+                            tr(lang, "掉队", "Lag"),
+                            t.lagging_exit_pct
+                        ));
+                    }
+                    crate::gui::widgets::render_mini_pill(
+                        ui,
+                        &recovery,
+                        if t.avg_reacquisition_ms >= 250.0 {
+                            palette::AMBER
+                        } else {
+                            palette::TEAL
+                        },
+                    );
+                }
+                if t.reversal_count > 0 {
+                    crate::gui::widgets::render_mini_pill(
+                        ui,
+                        &format!(
+                            "{}: {:.0}%",
+                            tr(lang, "折返预判抢拉率", "Early Turn Guess"),
+                            t.anticipation_reversal_pct
+                        ),
+                        if t.anticipation_reversal_pct >= 25.0 {
+                            palette::AMBER
+                        } else {
+                            palette::accent()
+                        },
+                    );
+                }
+            } else if t.time_on_target_pct > 0.0 {
+                crate::gui::widgets::render_mini_pill(
+                    ui,
+                    &format!(
+                        "{}: {:.1}%",
+                        tr(lang, "在靶率", "On-Target"),
+                        t.time_on_target_pct
+                    ),
+                    palette::GREEN,
+                );
+                if crate::gui::data::has_tracking_gain(t) {
+                    crate::gui::widgets::render_mini_pill(
+                        ui,
+                        &format!(
+                            "{}: {:.2}",
+                            tr(lang, "速度增益", "Vel Gain"),
+                            t.velocity_gain_mean
+                        ),
+                        palette::TEAL,
+                    );
+                }
+                crate::gui::widgets::render_mini_pill(
+                    ui,
+                    tr(
+                        lang,
+                        "旧版存档 · 需 v1.3.4 新局采集靶心/重捕明细",
+                        "Legacy save · v1.3.4 run needed for core/recovery",
+                    ),
+                    palette::TEXT_MUTED,
+                );
+            }
+        }
     });
-    crate::gui::widgets::paint_left_accent_bar(ui, banner.rect, banner_color);
-    ui.add_space(8.0);
-    actions
 }
 
 /// 仅对单局视图检查逐帧数据完整性；`1D/7D/30D/AllTime` 聚合视图已把回填局与无 `.perf` 局的
@@ -1625,600 +1703,743 @@ pub(crate) fn is_single_run_incomplete(is_aggregated: bool, report: &AiCoachSess
     !is_aggregated && report.session_meta.integrity_check.incomplete_frames()
 }
 
+struct Readout<'a> {
+    title: &'a str,
+    value: String,
+    sub: String,
+    color: Color32,
+    delta: Option<(String, Color32)>,
+    help: &'a str,
+}
+
+fn readout(ui: &mut egui::Ui, v: &Readout<'_>, size: f32, matrix: bool) {
+    let width = ui.available_width();
+    let top = ui.cursor().top();
+    let left = ui.cursor().left();
+    let pad = if matrix { 9. } else { 0. };
+    egui::Frame::none()
+        .inner_margin(Margin {
+            left: pad,
+            ..Default::default()
+        })
+        .show(ui, |ui| {
+            ui.set_width((width - pad).max(1.));
+            ui.spacing_mut().item_spacing.y = 1.;
+            let title = if v.help.is_empty() {
+                v.title.to_owned()
+            } else {
+                format!("{} (?)", v.title)
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .size(11.)
+                        .color(palette::TEXT_SECONDARY),
+                )
+                .truncate(),
+            )
+            .on_hover_text(format!("{}\n{}", v.title, v.help));
+            let font = crate::gui::theme::semibold_font(ui.ctx(), size);
+            let len = ui
+                .painter()
+                .layout_no_wrap(v.value.clone(), font, v.color)
+                .size()
+                .x;
+            let sz = size * (ui.available_width() / len.max(1.)).clamp(0.5, 1.);
+            let h = if matrix { 24. } else { 38. };
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&v.value).size(sz).bold().color(v.color))
+                            .truncate(),
+                    )
+                    .on_hover_text(&v.value);
+                },
+            );
+            ui.add(
+                egui::Label::new(RichText::new(&v.sub).size(10.5).color(palette::TEXT_MUTED))
+                    .truncate(),
+            )
+            .on_hover_text(&v.sub);
+            if let Some((delta, c)) = &v.delta {
+                ui.add(egui::Label::new(RichText::new(delta).size(10.5).color(*c)).truncate())
+                    .on_hover_text(delta);
+            }
+        });
+    if matrix {
+        ui.painter().vline(
+            left,
+            top..=ui.min_rect().bottom(),
+            Stroke::new(1., palette::BORDER_SUBTLE),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_global_kpi_ribbon(
     ui: &mut egui::Ui,
     report: &AiCoachSessionReport,
     replay: Option<&ReplaySequence>,
     lang: UiLang,
-    agg_opt: Option<&AggregatedSessionView>,
-    (compare_report, compare_replay): (Option<&AiCoachSessionReport>, Option<&ReplaySequence>),
-    collapse_secondary: bool,
-    celebration: Option<(&crate::gui::celebration::CelebrationFrame, f64)>,
-) {
+    agg: Option<&AggregatedSessionView>,
+    (cmp, cmp_replay): (Option<&AiCoachSessionReport>, Option<&ReplaySequence>),
+    review: Option<&crate::gui::score_sectors::Review>,
+    celebration: Option<&crate::gui::celebration::CelebrationFrame>,
+    insights: Option<&crate::gui::local_insights::LocalSessionInsights>,
+    best: Option<&crate::gui::sector_best::WindowHighlight>,
+) -> PageNavActions {
+    use crate::gui::{data, glossary::texts, motion, widgets::lerp_color};
+    let mut actions = PageNavActions::default();
     let mode = kpi_metric_mode(report);
     let ic = &report.session_meta.integrity_check;
     let sum = &report.overall_summary;
-    let fk = &report.flick_kinetics;
-    let ilc = &fk.initial_landing_classification_pct;
-    let sw = &report.target_switching;
-    let sm = &report.smoothness_and_mechanics;
-    let tr_data = &report.tracking_analysis;
-
-    // 1. Official Score / Avg Score
-    let (score_title, score_sub) = if let Some(agg) = agg_opt {
-        (
-            tr(lang, "平均分数 (Avg Score)", "Avg Score"),
-            if lang == UiLang::Zh {
-                format!(
-                    "{} 局 · PB {:.1} · 总击杀 {}",
-                    agg.run_count, agg.best_score, sum.kills_total
-                )
-            } else {
-                format!(
-                    "{} runs · PB {:.1} · Kills {}",
-                    agg.run_count, agg.best_score, sum.kills_total
-                )
-            },
-        )
-    } else {
-        (
-            tr(lang, "官方分数 (Score)", "Official Score"),
-            if lang == UiLang::Zh {
-                format!(
-                    "Kills: {}  •  官方命中 {}/{}",
-                    sum.kills_total, ic.official_shots_hit, ic.official_shots_fired
-                )
-            } else {
-                format!(
-                    "Kills: {}  •  Hits {}/{}",
-                    sum.kills_total, ic.official_shots_hit, ic.official_shots_fired
-                )
-            },
+    let theory = review
+        .and_then(|r| r.theory_before)
+        .filter(|v| v.is_finite());
+    let score = ic.official_score;
+    let ratio = theory
+        .filter(|t| *t > 0.)
+        .map(|t| score as f64 / t)
+        .filter(|v| v.is_finite());
+    let tween = |name: &str, n: f32| {
+        motion::animate_number(
+            ui.ctx(),
+            egui::Id::new(("history-hero", name)),
+            n,
+            motion::MotionTokens::NUMBER_TWEEN_SEC,
         )
     };
-    let cmp_delta_1 = compare_report.map(|cmp| {
-        format_kpi_compare_delta(
-            lang,
-            ic.official_score,
-            cmp.session_meta.integrity_check.official_score,
-            "",
-            Some(true),
-            1,
+    let fmt = |v: Option<f32>, digits: usize, unit: &str| {
+        v.filter(|n| n.is_finite())
+            .map_or_else(|| "—".into(), |n| format!("{n:.digits$}{unit}"))
+    };
+    let delta = |a: Option<f32>, b: Option<f32>, unit: &str, good: Option<bool>, d: usize| {
+        a.zip(b)
+            .filter(|(a, b)| a.is_finite() && b.is_finite())
+            .map(|(a, b)| format_kpi_compare_delta(lang, a, b, unit, good, d))
+    };
+    let (hits, shots) = if let Some(a) = agg {
+        (a.accuracy_hits, a.accuracy_shots)
+    } else if ic.official_shots_fired > 0 {
+        (ic.official_shots_hit.into(), ic.official_shots_fired.into())
+    } else {
+        (
+            ic.telemetry_shots_hit.into(),
+            ic.telemetry_shots_fired.into(),
         )
-    });
-    let card1 = (
-        score_title,
-        format!("{:.1}", ic.official_score),
-        score_sub,
-        palette::GOLD,
-        cmp_delta_1,
-        None,
+    };
+    let score_cmp = delta(
+        Some(score),
+        cmp.map(|c| c.session_meta.integrity_check.official_score),
+        "",
+        Some(true),
+        1,
     );
-
-    // 2. Accuracy
-    let acc_color = if sum.accuracy_pct >= 85.0 {
-        palette::GREEN
-    } else if sum.accuracy_pct >= 65.0 {
-        palette::accent()
-    } else {
-        palette::AMBER
-    };
-    let acc_sub = if let Some(agg) = agg_opt.filter(|agg| agg.accuracy_shots > 0) {
-        format!(
-            "{} {}/{}",
-            tr(lang, "累计命中", "Total Hits"),
-            agg.accuracy_hits,
-            agg.accuracy_shots
-        )
-    } else if is_beam_batched_session(report)
-        && ic.telemetry_shots_fired < ic.official_shots_fired / 2
-    {
-        format!(
-            "{} {}/{} (~50Hz)",
-            tr(lang, "光束批采样", "Beam Batch"),
-            ic.telemetry_shots_hit,
-            ic.telemetry_shots_fired
-        )
+    let score_sub = if let Some((s, _)) = &score_cmp {
+        s.clone()
+    } else if let Some(a) = agg {
+        format!("{} · PB {:.1}", a.run_count, a.best_score)
     } else {
         format!(
-            "{} {}/{}",
-            tr(lang, "遥测", "Telemetry"),
-            ic.telemetry_shots_hit,
-            ic.telemetry_shots_fired
+            "{} {}",
+            tr(lang, "距赛前理论", "vs theory"),
+            theory.map_or_else(|| "—".into(), |t| format!("{:+.1}", score as f64 - t))
         )
     };
-    let cmp_delta_2 = compare_report.map(|cmp| {
-        format_kpi_compare_delta(
-            lang,
-            sum.accuracy_pct,
-            cmp.overall_summary.accuracy_pct,
+    let score_color = lerp_color(
+        palette::GOLD,
+        palette::RECORD_PURPLE,
+        celebration.map_or(0., |v| v.score_purple),
+    );
+    let primary = Readout {
+        title: if agg.is_some() {
+            tr(lang, "平均得分", "Avg score")
+        } else {
+            tr(lang, "实际得分 · Score", "Actual score")
+        },
+        value: fmt(Some(tween("score", score)), 1, ""),
+        sub: score_sub,
+        color: score_color,
+        delta: None,
+        help: "",
+    };
+    let acc = (shots > 0 || sum.accuracy_pct > 0.).then_some(sum.accuracy_pct);
+    let accuracy = Readout {
+        title: tr(lang, "命中率", "Accuracy"),
+        value: fmt(acc.map(|v| tween("acc", v)), 1, "%"),
+        color: palette::ACC_CYAN,
+        sub: if shots > 0 && hits <= shots {
+            format!(
+                "{} {hits} / {} {}",
+                tr(lang, "命中", "Hits"),
+                tr(lang, "空枪", "Miss"),
+                shots - hits
+            )
+        } else {
+            "—".into()
+        },
+        delta: delta(
+            acc,
+            cmp.map(|c| c.overall_summary.accuracy_pct),
             "%",
             Some(true),
             1,
-        )
-    });
-    let card2 = (
-        tr(lang, "命中率 (Accuracy)", "Accuracy"),
-        format!("{:.1}%", sum.accuracy_pct),
-        acc_sub,
-        acc_color,
-        cmp_delta_2,
-        None,
-    );
-
-    // 3. 跟枪项目展示「最长不脱靶时间」，其他项目展示 TTK (Avg / Med / P90)
-    let card3 = if mode == KpiMetricMode::BeamTracking {
-        let cur_streak = crate::gui::data::resolve_max_on_target_streak_ms(report, replay);
-        let cmp_streak = compare_report.and_then(|cmp| {
-            crate::gui::data::resolve_max_on_target_streak_ms(cmp, compare_replay)
-        });
-        let streak_head = cur_streak
-            .map(crate::gui::data::format_streak_duration)
-            .unwrap_or_else(|| "—".to_string());
-        let streak_sub = if cur_streak.is_some() {
-            tr(lang, "单次连续锁靶最久时长", "Longest continuous lock").to_string()
-        } else {
-            tr(lang, "旧存档无连续在靶数据", "No streak data (legacy)").to_string()
-        };
-        let cmp_delta_3 = match (cur_streak, cmp_streak) {
-            (Some(c), Some(b)) => Some(format_kpi_compare_delta(
-                lang,
-                c / 1000.0,
-                b / 1000.0,
-                " s",
-                Some(true),
-                2,
-            )),
-            _ => None,
-        };
-        (
-            tr(lang, "最长不脱靶时间", "Max On-Target Streak"),
-            streak_head,
-            streak_sub,
-            palette::accent(),
-            cmp_delta_3,
-            Some(crate::gui::glossary::texts::MAX_ON_TARGET_STREAK),
-        )
-    } else {
-        let ttk_valid = ttk_sample_valid(sum.avg_ttk_ms, sum.kills_total);
-        let ttk_head = if ttk_valid {
-            format!("{:.0} ms", sum.avg_ttk_ms)
-        } else {
-            "—".to_string()
-        };
-        let ttk_sub = if ttk_valid {
-            format!(
-                "Med {:.0}  •  P90 {:.0} ms",
-                sum.median_ttk_ms, sum.p90_ttk_ms
-            )
-        } else if lang == UiLang::Zh {
-            format!("{} 击杀 · 无 TTK 样本", sum.kills_total)
-        } else {
-            format!("{} kills · No TTK", sum.kills_total)
-        };
-        let cmp_delta_3 = compare_report.and_then(|cmp| {
-            if ttk_valid
-                && ttk_sample_valid(
-                    cmp.overall_summary.avg_ttk_ms,
-                    cmp.overall_summary.kills_total,
-                )
-            {
-                Some(format_kpi_compare_delta(
-                    lang,
-                    sum.avg_ttk_ms,
-                    cmp.overall_summary.avg_ttk_ms,
-                    " ms",
-                    Some(false),
-                    0,
-                ))
-            } else {
-                None
-            }
-        });
-        (
-            "TTK (Avg / Med / P90)",
-            ttk_head,
-            ttk_sub,
-            palette::accent(),
-            cmp_delta_3,
-            Some(crate::gui::glossary::texts::TTK_FUNNEL),
-        )
+        ),
+        help: "",
     };
-
-    // 4 ~ 6 按会话口径分流（连续跟靶删除「转火路径效率」，共 6 张核心卡）
-    let mid_cards = match mode {
-        KpiMetricMode::Click => {
-            let ont_color = if ilc.on_target_initial >= 55.0 {
-                palette::GREEN
-            } else if ilc.on_target_initial >= 35.0 {
-                palette::AMBER
-            } else {
-                palette::RED
-            };
-            let cmp_d4 = compare_report.map(|cmp| {
-                format_kpi_compare_delta(
-                    lang,
-                    ilc.on_target_initial,
-                    cmp.flick_kinetics
-                        .initial_landing_classification_pct
-                        .on_target_initial,
-                    "%",
-                    Some(true),
-                    1,
-                )
-            });
-            let c4 = (
-                tr(lang, "首发落点在靶 (On-Target)", "Initial On-Target"),
-                format!("{:.1}%", ilc.on_target_initial),
-                format!(
-                    "{} {:.1}%  •  {} {:.1}%",
-                    tr(lang, "过冲", "Over"),
-                    ilc.overshoot,
-                    tr(lang, "不足", "Under"),
-                    ilc.undershoot
-                ),
-                if ilc.overshoot > 30.0 {
-                    palette::AMBER
-                } else {
-                    ont_color
-                },
-                cmp_d4,
-                Some(crate::gui::glossary::texts::INITIAL_ACQUISITION),
-            );
-
-            let eff_pct = sw.avg_path_efficiency_ratio * 100.0;
-            let cmp_d5 = compare_report.map(|cmp| {
-                format_kpi_compare_delta(
-                    lang,
-                    eff_pct,
-                    cmp.target_switching.avg_path_efficiency_ratio * 100.0,
-                    "%",
-                    Some(true),
-                    1,
-                )
-            });
-            let c5 = (
-                tr(lang, "转火路径效率", "Switch Path Eff"),
-                format!("{:.1}%", eff_pct),
-                format!(
-                    "{} {:.0} ms",
-                    tr(lang, "停火迟滞", "Stop Delay"),
-                    sw.avg_overkill_stop_delay_ms
-                ),
-                if sw.avg_overkill_stop_delay_ms > 60.0 {
-                    palette::AMBER
-                } else {
-                    palette::TEXT_SECONDARY
-                },
-                cmp_d5,
-                Some(crate::gui::glossary::texts::PATH_EFFICIENCY),
-            );
-
-            let click_misses = sm.click_disturbance.click_tension_induced_misses_count;
-            let mech_color = if sm.high_freq_tremor_8_25hz_power_ratio > 0.18 || click_misses >= 5 {
-                palette::RED
-            } else if click_misses >= 2 || sm.click_disturbance.avg_pre_click_12ms_drift_norm > 0.15
-            {
-                palette::AMBER
-            } else {
-                palette::TEAL
-            };
-            let cmp_d6 = compare_report.map(|cmp| {
-                format_kpi_compare_delta(
-                    lang,
-                    sm.log_dimensionless_jerk_avg,
-                    cmp.smoothness_and_mechanics.log_dimensionless_jerk_avg,
-                    "",
-                    Some(true),
-                    2,
-                )
-            });
-            let c6 = (
-                tr(lang, "平滑度 (LDLJ)", "Smoothness (LDLJ)"),
-                format!("{:.2}", sm.log_dimensionless_jerk_avg),
-                format!(
-                    "{} {}",
-                    tr(lang, "点击牵拉空枪", "Pull Misses"),
-                    click_misses
-                ),
-                mech_color,
-                cmp_d6,
-                Some(crate::gui::glossary::texts::JERK),
-            );
-            vec![c4, c5, c6]
+    let cmp = cmp.filter(|v| kpi_metric_mode(v) == mode);
+    let tracking = mode == KpiMetricMode::BeamTracking;
+    let time = |r: &AiCoachSessionReport, p: Option<&ReplaySequence>| {
+        if tracking {
+            data::resolve_max_on_target_streak_ms(r, p)
+        } else {
+            let s = &r.overall_summary;
+            ttk_sample_valid(s.avg_ttk_ms, s.kills_total).then_some(s.avg_ttk_ms)
         }
-        KpiMetricMode::BeamTracking => {
-            let tot_color = if tr_data.time_on_target_pct >= 50.0 {
-                palette::GREEN
-            } else if tr_data.time_on_target_pct >= 25.0 {
-                palette::accent()
-            } else {
-                palette::AMBER
-            };
-            let gain_sub = match tr_data.velocity_gain_p25_p75 {
-                Some([p25, p75]) => format!(
-                    "Gain {:.3}  [{:.2}~{:.2}]",
-                    tr_data.velocity_gain_mean, p25, p75
-                ),
-                None => format!(
+    };
+    let ms = time(report, replay);
+    let shown = ms.map(|n| tween(if tracking { "streak" } else { "ttk" }, n));
+    let third = Readout {
+        title: if tracking {
+            tr(lang, "最长不脱靶", "Max streak")
+        } else {
+            tr(lang, "平均 TTK", "Avg TTK")
+        },
+        value: if tracking {
+            shown.map_or_else(|| "—".into(), data::format_streak_duration)
+        } else {
+            fmt(shown, 0, " ms")
+        },
+        sub: if !tracking && ms.is_some() && sum.median_ttk_ms > 0. && sum.p90_ttk_ms > 0. {
+            format!("Med {:.0} / P90 {:.0}", sum.median_ttk_ms, sum.p90_ttk_ms)
+        } else {
+            format!("{} {}", sum.kills_total, tr(lang, "击杀", "kills"))
+        },
+        color: palette::TEXT_PRIMARY,
+        delta: delta(
+            ms,
+            cmp.and_then(|c| time(c, cmp_replay)),
+            " ms",
+            Some(tracking),
+            0,
+        ),
+        help: if tracking {
+            texts::MAX_ON_TARGET_STREAK
+        } else {
+            ""
+        },
+    };
+    let progress = ratio.map(|r| tween("theory", r.clamp(0., 1.) as f32));
+    let smooth = |r: &AiCoachSessionReport| {
+        has_smoothness_metrics(r).then_some(r.smoothness_and_mechanics.log_dimensionless_jerk_avg)
+    };
+    // Zero is also the export sentinel when no kill sampled a stop delay.
+    let delay = |r: &AiCoachSessionReport| {
+        let ms = r.target_switching.avg_overkill_stop_delay_ms;
+        (r.overall_summary.kills_total > 0 && ms > 0.).then_some(ms)
+    };
+    let path = |r: &AiCoachSessionReport| {
+        let v = r.target_switching.avg_path_efficiency_ratio;
+        (v > 0.).then_some(100. * v)
+    };
+    let on_target = |r: &AiCoachSessionReport| {
+        r.tracking_analysis
+            .applicable
+            .then_some(r.tracking_analysis.time_on_target_pct)
+    };
+    let sm = &report.smoothness_and_mechanics;
+    let (title, value, sub, change, help) = match mode {
+        KpiMetricMode::Click => (
+            tr(lang, "转火路径效率", "Path efficiency"),
+            fmt(path(report), 1, "%"),
+            format!(
+                "{} {}",
+                tr(lang, "停火滞后", "Stop delay"),
+                fmt(delay(report), 0, " ms")
+            ),
+            delta(path(report), cmp.and_then(path), "%", Some(true), 1),
+            texts::PATH_EFFICIENCY,
+        ),
+        KpiMetricMode::BeamTracking => (
+            tr(lang, "在靶保持率", "Time on target"),
+            fmt(on_target(report), 1, "%"),
+            format!(
+                "{} {}",
+                tr(lang, "速度增益", "Gain"),
+                crate::gui::widgets::tracking_gain_text(&report.tracking_analysis)
+            ),
+            delta(
+                on_target(report),
+                cmp.and_then(on_target),
+                "%",
+                Some(true),
+                1,
+            ),
+            texts::TIME_ON_TARGET_AND_GAIN,
+        ),
+        KpiMetricMode::BeamSwitching => (
+            tr(lang, "停火滞后", "Stop delay"),
+            fmt(delay(report), 0, " ms"),
+            format!(
+                "{} {}",
+                tr(lang, "路径效率", "Path"),
+                fmt(path(report), 1, "%")
+            ),
+            delta(delay(report), cmp.and_then(delay), " ms", Some(false), 0),
+            tr(
+                lang,
+                "击杀后停止射击的平均延迟",
+                "Mean delay to stop firing after a kill",
+            ),
+        ),
+    };
+    let first = Readout {
+        title,
+        value,
+        sub,
+        delta: change,
+        color: palette::TEXT_PRIMARY,
+        help,
+    };
+    let mechanics = Readout {
+        title: tr(lang, "平滑度 LDLJ", "Smoothness LDLJ"),
+        value: fmt(smooth(report), 2, ""),
+        sub: if smooth(report).is_none() {
+            "—".into()
+        } else {
+            match mode {
+                KpiMetricMode::Click if has_shot_events(report) => format!(
                     "{} {}",
-                    tr(lang, "速度增益", "Gain"),
-                    crate::gui::widgets::tracking_gain_text(tr_data)
+                    tr(lang, "牵拉空枪", "Pull misses"),
+                    sm.click_disturbance.click_tension_induced_misses_count
                 ),
-            };
-            let cmp_d4 = compare_report.map(|cmp| {
-                format_kpi_compare_delta(
-                    lang,
-                    tr_data.time_on_target_pct,
-                    cmp.tracking_analysis.time_on_target_pct,
-                    "%",
-                    Some(true),
-                    1,
-                )
-            });
-            let c4 = (
-                tr(lang, "在靶保持率 / 增益", "Time on Target / Gain"),
-                format!("{:.1}%", tr_data.time_on_target_pct),
-                gain_sub,
-                tot_color,
-                cmp_d4,
-                Some(crate::gui::glossary::texts::TIME_ON_TARGET_AND_GAIN),
-            );
-
-            let tremor = sm.high_freq_tremor_8_25hz_power_ratio;
-            let mech_color = if tremor > 0.18 {
-                palette::RED
-            } else if tremor > 0.10 {
-                palette::AMBER
-            } else {
-                palette::TEAL
-            };
-            let cmp_d6 = compare_report.map(|cmp| {
-                format_kpi_compare_delta(
-                    lang,
-                    sm.log_dimensionless_jerk_avg,
-                    cmp.smoothness_and_mechanics.log_dimensionless_jerk_avg,
-                    "",
-                    Some(true),
-                    2,
-                )
-            });
-            let c6 = (
-                tr(lang, "平滑度 (LDLJ)", "Smoothness (LDLJ)"),
-                format!("{:.2}", sm.log_dimensionless_jerk_avg),
-                format!("{} {:.3}", tr(lang, "8-25Hz 震颤", "Tremor"), tremor),
-                mech_color,
-                cmp_d6,
-                Some(crate::gui::glossary::texts::JERK),
-            );
-            vec![c4, c6]
-        }
-        KpiMetricMode::BeamSwitching => {
-            let overkill = sw.avg_overkill_stop_delay_ms;
-            let ok_color = if overkill <= 60.0 {
-                palette::GREEN
-            } else if overkill <= 120.0 {
-                palette::AMBER
-            } else {
-                palette::RED
-            };
-            let cmp_d4 = compare_report.map(|cmp| {
-                format_kpi_compare_delta(
-                    lang,
-                    overkill,
-                    cmp.target_switching.avg_overkill_stop_delay_ms,
-                    " ms",
-                    Some(false),
-                    0,
-                )
-            });
-            let c4 = (
-                tr(lang, "过杀停火延迟", "Overkill Stop Delay"),
-                format!("{:.0} ms", overkill),
-                tr(lang, "击杀后停火切靶耗时", "Post-kill stop delay").to_string(),
-                ok_color,
-                cmp_d4,
-                None,
-            );
-
-            let cmp_d5 = compare_report.map(|cmp| {
-                format_kpi_compare_delta(
-                    lang,
-                    sm.log_dimensionless_jerk_avg,
-                    cmp.smoothness_and_mechanics.log_dimensionless_jerk_avg,
-                    "",
-                    Some(true),
-                    2,
-                )
-            });
-            let c5 = (
-                tr(lang, "轨迹平滑度 (LDLJ)", "Smoothness (LDLJ)"),
-                format!("{:.2}", sm.log_dimensionless_jerk_avg),
-                format!(
+                KpiMetricMode::Click => "—".into(),
+                KpiMetricMode::BeamTracking => format!(
                     "{} {:.3}",
-                    tr(lang, "速度 CV", "Vel CV"),
+                    tr(lang, "震颤比", "Tremor"),
+                    sm.high_freq_tremor_8_25hz_power_ratio
+                ),
+                KpiMetricMode::BeamSwitching => format!(
+                    "{} {:.3}",
+                    tr(lang, "速度 CV", "Velocity CV"),
                     sm.velocity_cv_steady
                 ),
-                palette::accent(),
-                cmp_d5,
-                Some(crate::gui::glossary::texts::JERK),
-            );
-
-            let tremor = sm.high_freq_tremor_8_25hz_power_ratio;
-            let tremor_color = if tremor > 0.18 {
-                palette::RED
-            } else if tremor > 0.10 {
-                palette::AMBER
-            } else {
-                palette::GREEN
-            };
-            let cmp_d6 = compare_report.map(|cmp| {
-                format_kpi_compare_delta(
-                    lang,
-                    tremor,
-                    cmp.smoothness_and_mechanics
-                        .high_freq_tremor_8_25hz_power_ratio,
-                    "",
-                    Some(false),
-                    3,
-                )
-            });
-            let c6 = (
-                tr(lang, "8-25Hz 震颤比", "8-25Hz Tremor"),
-                format!("{:.3}", tremor),
-                if tremor > 0.18 {
-                    tr(lang, "⚠ 超过 0.18 预警", "⚠ > 0.18 alert")
-                } else {
-                    tr(lang, "正常 (≤ 0.18)", "Normal (≤ 0.18)")
+            }
+        },
+        color: palette::TEXT_PRIMARY,
+        delta: delta(smooth(report), cmp.and_then(smooth), "", Some(true), 2),
+        help: texts::JERK,
+    };
+    let speed = data::resolve_crosshair_angular_speed_deg_s(report, replay);
+    let other = cmp.and_then(|c| data::resolve_crosshair_angular_speed_deg_s(c, cmp_replay));
+    let velocity = Readout {
+        title: tr(lang, "准心移动速度", "Crosshair speed"),
+        value: fmt(speed.map(|v| v.0), 0, " °/s"),
+        sub: format!(
+            "{} {}",
+            tr(lang, "峰值", "Peak"),
+            fmt(speed.map(|v| v.1), 0, " °/s")
+        ),
+        color: palette::TEXT_PRIMARY,
+        delta: delta(speed.map(|v| v.0), other.map(|v| v.0), " °/s", None, 0),
+        help: tr(
+            lang,
+            "平均和峰值角速度。旧存档可能使用回放或报告估算。",
+            "Mean and peak angular speed. Legacy data may use replay or report estimates.",
+        ),
+    };
+    let composite = review.and_then(|r| r.composite_after());
+    let sectors = Readout {
+        title: tr(lang, "三段组合成绩", "Composite"),
+        value: composite.map_or_else(|| "—".into(), |v| format!("{v:.2}")),
+        sub: if composite.is_some() {
+            tr(lang, "含本局 · 各段最佳", "Best of each sector")
+        } else {
+            tr(lang, "缺少可核验赛段", "Unverified sectors")
+        }
+        .into(),
+        color: palette::RECORD_PURPLE,
+        delta: None,
+        help: tr(
+            lang,
+            "截至本局的三段最佳得分之和，可能来自不同对局。",
+            "Sum of the three sector bests through this run, possibly from different runs.",
+        ),
+    };
+    let narrow = ui.available_width() < 820.;
+    crate::gui::official_detail::hero_columns(
+        ui,
+        |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5., 3.);
+            ui.columns(3, |cols| {
+                for (i, v) in [primary, accuracy, third].iter().enumerate() {
+                    readout(
+                        &mut cols[i],
+                        v,
+                        if i == 0 { type_scale::HERO_SCORE } else { 21. },
+                        false,
+                    );
                 }
-                .to_string(),
-                tremor_color,
-                cmp_d6,
-                Some(crate::gui::glossary::texts::TREMOR),
-            );
-            vec![c4, c5, c6]
-        }
-    };
-
-    // 7. 准心移动速度（主数字展示平均速度，下方小字展示最高速度）
-    let cur_speed = crate::gui::data::resolve_crosshair_angular_speed_deg_s(report, replay);
-    let cmp_speed = compare_report.and_then(|cmp| {
-        crate::gui::data::resolve_crosshair_angular_speed_deg_s(cmp, compare_replay)
-    });
-    let (speed_head, speed_sub) = match cur_speed {
-        Some((avg_deg_s, max_deg_s)) => (
-            format!("{:.0} °/s", avg_deg_s),
-            format!("{} {:.0} °/s", tr(lang, "最高速度", "Max Speed"), max_deg_s),
-        ),
-        None => (
-            "—".to_string(),
-            tr(lang, "最高速度 —", "Max Speed —").to_string(),
-        ),
-    };
-    let cmp_delta_7 = match (cur_speed, cmp_speed) {
-        (Some((cur_avg, cur_max)), Some((cmp_avg, cmp_max))) => {
-            let d_avg = cur_avg - cmp_avg;
-            let d_max = cur_max - cmp_max;
-            let txt = if lang == UiLang::Zh {
-                format!("对比 均{:+.0} / 峰{:+.0} °/s", d_avg, d_max)
-            } else {
-                format!("vs Avg{:+.0} / Max{:+.0} °/s", d_avg, d_max)
-            };
-            Some((txt, palette::chart_secondary()))
-        }
-        _ => None,
-    };
-    let card7 = (
-        tr(lang, "准心移动速度", "Crosshair Speed"),
-        speed_head,
-        speed_sub,
-        palette::chart_secondary(),
-        cmp_delta_7,
-        None,
-    );
-
-    let mut cards = vec![card1, card2, card3];
-    cards.extend(mid_cards);
-    cards.push(card7);
-    for (_, _, _, color, _, _) in &mut cards {
-        if *color != palette::RED && *color != palette::AMBER {
-            *color = palette::TEXT_SECONDARY;
-        }
-    }
-
-    let has_compare_row = compare_report.is_some();
-    type KpiRow<'a> = (
-        &'a str,
-        String,
-        String,
-        Color32,
-        Option<(String, Color32)>,
-        Option<&'static str>,
-    );
-    let render_slice = |ui: &mut egui::Ui, slice: &[KpiRow<'_>], offset: usize| {
-        ui.columns(slice.len(), |cols| {
-            for (idx, (title, val, sub, color, delta, help)) in slice.iter().enumerate() {
-                crate::gui::widgets::render_kpi_card_emphasized(
-                    &mut cols[idx],
-                    title,
-                    (val, sub),
-                    *color,
-                    delta.as_ref().map(|(s, c)| (s.as_str(), *c)),
-                    *help,
-                    has_compare_row,
-                    celebration.filter(|_| offset + idx == 0 && agg_opt.is_none()),
+            });
+            ui.add_space(6.);
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.), Sense::hover());
+            ui.painter().rect_filled(rect, 2., palette::BG_CARD_ALT);
+            if let Some(t) = progress {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(rect.min, Vec2::new(rect.width() * t, 4.)),
+                    2.,
+                    palette::accent(),
                 );
             }
-        });
-    };
-
-    let expand_id = ui.make_persistent_id("history_kpi_expand_all_7");
-    // 专业模式默认展开全部运动学指标；仅简洁模式提供「展开其余指标」折叠开关。
-    let mut show_all_kpis = ui.data(|d| d.get_temp::<bool>(expand_id).unwrap_or(false));
-    let visible_cards = if !collapse_secondary
-        || show_all_kpis
-        || has_compare_row
-        || cards.len() <= 4
-    {
-        &cards[..]
-    } else {
-        &cards[..4]
-    };
-
-    let splits = if visible_cards.len() == 7 && ui.available_width() < 520. {
-        &[2, 2, 2, 1][..]
-    } else if visible_cards.len() == 4 {
-        if ui.available_width() >= 680.0 {
-            &[4][..]
-        } else {
-            &[2, 2][..]
-        }
-    } else {
-        kpi_ribbon_row_splits(visible_cards.len(), ui.available_width())
-    };
-    if ui.available_width() < 330. {
-        for (idx, card) in visible_cards.iter().enumerate() {
-            render_slice(ui, std::slice::from_ref(card), idx);
-        }
-    } else if splits.is_empty() {
-        if !visible_cards.is_empty() {
-            render_slice(ui, visible_cards, 0);
-        }
-    } else {
-        let mut offset = 0usize;
-        for (row_idx, &count) in splits.iter().enumerate() {
-            if row_idx > 0 {
-                ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let pct = ratio.map_or_else(|| "—".into(), |r| format!("{:.1}%", r * 100.));
+                let val = theory.map_or_else(|| "—".into(), |v| format!("{v:.1}"));
+                ui.label(
+                    RichText::new(format!("{} {pct}", tr(lang, "达成理论最佳", "Conversion")))
+                        .size(11.)
+                        .color(palette::TEXT_SECONDARY),
+                );
+                let label = format!("{} {val}", tr(lang, "赛前理论最佳", "Pre-run best"));
+                let size = ui
+                    .painter()
+                    .layout_no_wrap(
+                        label.clone(),
+                        egui::FontId::proportional(11.),
+                        palette::RECORD_PURPLE,
+                    )
+                    .size()
+                    .x;
+                ui.add_space((ui.available_size_before_wrap().x - size - 6.).max(0.));
+                ui.label(RichText::new(label).size(11.).color(palette::RECORD_PURPLE));
+            });
+            if ratio.is_none() {
+                ui.weak(if agg.is_some() {
+                    tr(lang, "聚合视图不计算单局达成率", "Conversion is per run")
+                } else {
+                    tr(
+                        lang,
+                        "暂无可用的赛前理论基准",
+                        "No verified pre-run baseline",
+                    )
+                });
             }
-            let end = (offset + count).min(visible_cards.len());
-            if offset < end {
-                render_slice(ui, &visible_cards[offset..end], offset);
+        },
+        |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6., 5.);
+            for group in [first, mechanics, velocity, sectors].chunks(if narrow { 2 } else { 4 }) {
+                ui.columns(group.len(), |cols| {
+                    for (col, v) in cols.iter_mut().zip(group) {
+                        readout(col, v, 17., true);
+                    }
+                });
             }
-            offset = end;
-        }
-    }
-    if collapse_secondary && !has_compare_row && cards.len() > 4 {
-        let hidden_cnt = cards.len() - 4;
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let toggle_txt = if show_all_kpis {
-                tr(
+            if let Some(ins) = insights {
+                actions = render_history_top_verdict_banner(
+                    ui,
+                    ins,
                     lang,
-                    "▼ 收起次要运动学卡片（仅保留 4 项核心指标）",
-                    "▼ Collapse secondary KPI cards (keep 4 core metrics)",
-                )
-                .to_string()
+                    agg.is_none(),
+                    replay,
+                    report,
+                    best,
+                );
             } else {
-                match lang {
-                    UiLang::Zh => format!("▶ 展开其余 {hidden_cnt} 项运动学指标（平滑度 / 准心移速等）"),
-                    UiLang::En => format!("▶ Show {hidden_cnt} more kinematics KPIs"),
-                }
-            };
-            if ui.small_button(toggle_txt).clicked() {
-                show_all_kpis = !show_all_kpis;
+                ui.weak(tr(
+                    lang,
+                    "逐帧数据不完整，暂无诊断摘要。",
+                    "Incomplete frames. No diagnostic summary.",
+                ));
             }
+        },
+    );
+    actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::{
+        history_shell::{tests::mk_row, HistoryStageMode},
+        official_history::DisplaySourceBadge,
+    };
+
+    #[test]
+    fn heatmap_and_replay_badges_follow_the_current_record() {
+        use crate::types::{ReplayFrameTuple, ReplayTargetMeta};
+        let ctx = egui::Context::default();
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.integrity_check.official_shots_fired = 31;
+        report.session_meta.integrity_check.official_shots_hit = 26;
+        let mut data = SessionReplayData {
+            replay_version: crate::types::REPLAY_SCHEMA_VERSION.into(),
+            source_start_ms: None,
+            scenario_name: "QA".into(),
+            session_start_utc_ms: 0,
+            duration_ms: 8,
+            base_interval_ms: 8,
+            cam_origin_cm: [0; 3],
+            cam_keys: vec![],
+            target_catalog: vec![],
+            frames: vec![ReplayFrameTuple(0, 0, 0, 1, vec![1], vec![])],
+            events: vec![],
+            is_truncated_window: false,
+            map_boxes: vec![],
+        };
+        let labels = |report: &AiCoachSessionReport, data: &SessionReplayData| {
+            let seq = ReplaySequence::build(data);
+            let out = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_tab_bar(
+                        ui, &mut ActiveTabId::Heatmap,
+                        &[(ActiveTabId::Heatmap, "Heatmap"), (ActiveTabId::Replay, "Replay")],
+                        report, None, Some(&seq), UiLang::En,
+                    );
+                });
+            });
+            out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let initial = labels(&report, &data);
+        assert!(initial.iter().any(|s| s == "Misses 5"));
+        assert!(!initial.iter().any(|s| s == "2D" || s == "3D"));
+        data.frames.push(ReplayFrameTuple(8, 0, 100, 1, vec![], vec![]));
+        assert!(labels(&report, &data).iter().any(|s| s == "2D"));
+        report.session_meta.integrity_check.official_shots_hit = 31;
+        data.target_catalog.push(ReplayTargetMeta {
+            target_uid: 1,
+            collider_kind: crate::types::replay_collider_kind::SPHERE,
+            radius_cm: 20.,
+            half_height_cm: 20.,
+            anchor_pos_cm: [500, 0, 0],
         });
-        ui.data_mut(|d| d.insert_temp(expand_id, show_all_kpis));
+        let spatial = labels(&report, &data);
+        assert!(spatial.iter().any(|s| s == "3D"));
+        assert!(!spatial.iter().any(|s| s.starts_with("Misses")));
+    }
+
+    #[test]
+    fn history_shell_stage_popup_and_selection_lifetime() {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        crate::gui::motion::sync_context_config(&ctx, false);
+        let row = mk_row(
+            RunId::Telemetry("a.json".into()),
+            "QA",
+            5000,
+            50.,
+            DisplaySourceBadge::Complete,
+        );
+        let mut state = HistoryShellState {
+            selected_run_id: Some(row.id.clone()),
+            ..Default::default()
+        };
+        state.sync_stage_selection();
+        let draw = |state: &mut HistoryShellState, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(850., 640.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        history_stage(
+                            ui,
+                            UiLang::En,
+                            state,
+                            std::slice::from_ref(&row),
+                            &row.scenario_key,
+                            &Default::default(),
+                            &mut None,
+                            Some(&row),
+                            None,
+                            false,
+                            |_, _, _, _| Default::default(),
+                        );
+                    });
+                },
+            )
+        };
+        let click = |state: &mut HistoryShellState, label: &str| {
+            let _ = draw(state, vec![]);
+            let out = draw(state, vec![]);
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(s.shape.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect(label);
+            for pressed in [true, false] {
+                let _ = draw(
+                    state,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut state, "Presets & options");
+        assert!(state.curve_popover_open);
+        click(&mut state, "Rhythm");
+        assert!(state.perf_curve.extra.spm && state.perf_curve.extra.fire_rate);
+        assert!(!state.perf_curve.show_score);
+        state.metadata_modal_open = true;
+        state.focused_sector = Some(2);
+        state.selected_run_id = Some(RunId::Official("other".into()));
+        state.sync_stage_selection();
+        assert!(
+            !state.curve_popover_open
+                && !state.metadata_modal_open
+                && state.focused_sector.is_none()
+        );
+    }
+
+    #[test]
+    fn history_shell_stage_and_hero_fit_both_layouts() {
+        let row = mk_row(
+            RunId::Telemetry("layout.json".into()),
+            "Layout",
+            5000,
+            1234.5,
+            DisplaySourceBadge::Complete,
+        );
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.integrity_check.official_score = row.score;
+        report.session_meta.integrity_check.official_shots_hit = 60;
+        report.session_meta.integrity_check.official_shots_fired = 100;
+        report.overall_summary.accuracy_pct = 60.;
+        report.overall_summary.kills_total = 40;
+        report.overall_summary.avg_ttk_ms = 357.;
+        for lang in [UiLang::Zh, UiLang::En] {
+            let insights =
+                crate::gui::local_insights::compute_local_session_insights(&report, None, "", lang);
+            let ctx = egui::Context::default();
+            configure_visuals_and_fonts(&ctx);
+            crate::gui::motion::sync_context_config(&ctx, false);
+            for width in [320., 400., 512., 680., 819., 820., 1180.] {
+                for mode in [
+                    HistoryStageMode::Intra,
+                    HistoryStageMode::Dual,
+                    HistoryStageMode::Trend,
+                ] {
+                    let size = Vec2::new(width, 1000.);
+                    let mut state = HistoryShellState {
+                        stage_mode: mode,
+                        ..Default::default()
+                    };
+                    let mut curve = None;
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(egui::Frame::none().fill(palette::BG_ROOT))
+                                .show(ctx, |ui| {
+                                    command_row(
+                                        ui,
+                                        lang,
+                                        &mut state,
+                                        "A very long scenario name that must fit",
+                                        width >= 820.,
+                                        false,
+                                        Some("Layout"),
+                                        &mut ScenarioTimeScope::CurrentRun,
+                                        true,
+                                        &[],
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                    render_session_header_bar(
+                                        ui, &report, lang, None, None, 10, &mut false,
+                                    );
+                                    render_global_kpi_ribbon(
+                                        ui,
+                                        &report,
+                                        None,
+                                        lang,
+                                        None,
+                                        (None, None),
+                                        None,
+                                        None,
+                                        Some(&insights),
+                                        None,
+                                    );
+                                    assert!(
+                                        ui.cursor().top() < if width >= 820. { 260. } else { 430. },
+                                        "Hero too tall at {width}"
+                                    );
+                                    history_stage(
+                                        ui,
+                                        lang,
+                                        &mut state,
+                                        std::slice::from_ref(&row),
+                                        &row.scenario_key,
+                                        &Default::default(),
+                                        &mut None,
+                                        Some(&row),
+                                        None,
+                                        false,
+                                        |ui, _, _, _| {
+                                            curve = Some(ui.available_width());
+                                            Default::default()
+                                        },
+                                    );
+                                    assert!(
+                                        ui.min_rect().right() <= width + 1.,
+                                        "{lang:?} {mode:?} {width} {:?}",
+                                        ui.min_rect()
+                                    );
+                                });
+                        },
+                    );
+                    assert_eq!(curve.is_some(), mode != HistoryStageMode::Trend);
+                    if mode == HistoryStageMode::Dual && width >= 820. {
+                        let trend = out
+                            .shapes
+                            .iter()
+                            .find_map(|s| match &s.shape {
+                                egui::Shape::Rect(r) if r.fill == palette::BG_CANVAS => {
+                                    Some(r.rect)
+                                }
+                                _ => None,
+                            })
+                            .unwrap();
+                        assert_eq!(trend.height(), 420.);
+                        assert!((curve.unwrap() / trend.width() - 1.22).abs() < 0.01);
+                    }
+                    if let Some(dir) = std::env::var_os("KVK_UI_QA_PNG_DIR")
+                        .filter(|_| lang == UiLang::Zh && mode == HistoryStageMode::Trend)
+                    {
+                        crate::gui::screenshot::render_to_png(
+                            &ctx,
+                            out,
+                            size,
+                            1.,
+                            palette::BG_ROOT,
+                            &PathBuf::from(dir).join(format!("wave2-{width}.png")),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
     }
 }

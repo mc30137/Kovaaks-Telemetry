@@ -450,7 +450,7 @@ pub(crate) fn render_rating_page(
                                             RichText::new(tr(lang, "导出离线 HTML 战报", "Export HTML Report"))
                                                 .size(12.0)
                                                 .bold()
-                                                .color(palette::TEXT_DARK),
+                                                .color(palette::on_accent_text()),
                                         )
                                         .fill(palette::accent())
                                         .stroke(Stroke::NONE)
@@ -858,8 +858,8 @@ pub(crate) fn render_rating_page(
                                         let col = score_accent(dim.score);
                                         egui::Frame::none()
                                             .fill(palette::BG_CARD_ALT)
-                                            .stroke(Stroke::new(1.0, palette::BORDER))
-                                            .rounding(Rounding::same(10.0))
+                                            .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                                            .rounding(crate::gui::widgets::INSET_ROUNDING)
                                             .inner_margin(Margin::symmetric(12.0, 10.0))
                                             .show(&mut cols[idx], |ui| {
                                                 ui.set_width(ui.available_width());
@@ -928,6 +928,11 @@ pub(crate) fn render_rating_page(
     actions
 }
 
+fn takeaway_card(ui: &mut egui::Ui, accent: Color32, body: impl FnOnce(&mut egui::Ui)) {
+    let card = crate::gui::widgets::show_card_compact(ui, body);
+    crate::gui::widgets::paint_left_accent_bar(ui, card.rect, accent);
+}
+
 fn render_takeaways_body(
     ui: &mut egui::Ui,
     ins: &LocalSessionInsights,
@@ -938,90 +943,72 @@ fn render_takeaways_body(
         &AiCoachSessionReport,
     )>,
 ) {
-    egui::Frame::none()
-        .fill(palette::BG_CARD_ALT)
-        .stroke(Stroke::new(1.0, palette::accent()))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(format!("💡 {}", ins.next_session_goal))
-                    .size(14.5)
-                    .bold()
-                    .color(palette::accent()),
-            );
-        });
+    takeaway_card(ui, palette::accent(), |ui| {
+        ui.label(
+            RichText::new(&ins.next_session_goal)
+                .size(14.5)
+                .bold()
+                .color(palette::accent()),
+        );
+    });
     ui.add_space(6.0);
     for iss in &ins.issues {
-        egui::Frame::none()
-            .fill(palette::BG_CANVAS)
-            .stroke(Stroke::new(1.0, palette::AMBER))
-            .rounding(Rounding::same(8.0))
-            .inner_margin(Margin::symmetric(10.0, 8.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(format!("▲ {}  [{}]", iss.title, iss.metric))
-                        .size(12.5)
-                        .bold()
-                        .color(palette::AMBER),
-                );
-                ui.label(
-                    RichText::new(&iss.detail)
-                        .size(11.5)
-                        .color(palette::TEXT_SECONDARY),
-                );
-                if !iss.example_shots.is_empty() {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(tr(lang, "查看问题枪", "Inspect shots"))
-                                .size(11.0)
-                                .color(palette::TEXT_MUTED),
-                        );
-                        for &shot_id in &iss.example_shots {
-                            let replay_available = replay
-                                .is_some_and(|(seq, r)| seq.shot_time_ms(shot_id, r).is_some());
-                            let label = if replay_available {
-                                tr(lang, "慢放", "Slow motion")
+        takeaway_card(ui, palette::AMBER, |ui| {
+            ui.label(
+                RichText::new(format!("{}  ·  {}", iss.title, iss.metric))
+                    .size(12.5)
+                    .bold()
+                    .color(palette::AMBER),
+            );
+            ui.label(
+                RichText::new(&iss.detail)
+                    .size(11.5)
+                    .color(palette::TEXT_SECONDARY),
+            );
+            if !iss.example_shots.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "查看问题枪", "Inspect shots"))
+                            .size(11.0)
+                            .color(palette::TEXT_MUTED),
+                    );
+                    for &shot_id in &iss.example_shots {
+                        let replay_available = replay
+                            .is_some_and(|(seq, r)| seq.shot_time_ms(shot_id, r).is_some());
+                        let label = if replay_available {
+                            tr(lang, "慢放", "Slow motion")
+                        } else {
+                            tr(lang, "逐发时序", "Timeline")
+                        };
+                        if ui.small_button(format!("{label} #{shot_id}")).clicked() {
+                            if replay_available {
+                                actions.jump_to_replay_shot = Some(shot_id);
                             } else {
-                                tr(lang, "逐发时序", "Timeline")
-                            };
-                            if ui.small_button(format!("{label} #{shot_id}")).clicked() {
-                                if replay_available {
-                                    actions.jump_to_replay_shot = Some(shot_id);
-                                } else {
-                                    actions.jump_to_shot = Some((shot_id, iss.focus_axis));
-                                }
+                                actions.jump_to_shot = Some((shot_id, iss.focus_axis));
                             }
                         }
-                    });
-                }
-            });
+                    }
+                });
+            }
+        });
         ui.add_space(6.0);
     }
 
     for hi in &ins.highlights {
-        egui::Frame::none()
-            .fill(palette::BG_CANVAS)
-            .stroke(Stroke::new(1.0, palette::GREEN))
-            .rounding(Rounding::same(8.0))
-            .inner_margin(Margin::symmetric(10.0, 8.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(format!("◆ {}  [{}]", hi.title, hi.badge))
-                        .size(12.5)
-                        .bold()
-                        .color(palette::GREEN),
-                );
-                ui.label(
-                    RichText::new(&hi.detail)
-                        .size(11.5)
-                        .color(palette::TEXT_SECONDARY),
-                );
-            });
+        takeaway_card(ui, palette::GREEN, |ui| {
+            ui.label(
+                RichText::new(format!("{}  ·  {}", hi.title, hi.badge))
+                    .size(12.5)
+                    .bold()
+                    .color(palette::GREEN),
+            );
+            ui.label(
+                RichText::new(&hi.detail)
+                    .size(11.5)
+                    .color(palette::TEXT_SECONDARY),
+            );
+        });
         ui.add_space(6.0);
     }
 }
@@ -1079,7 +1066,7 @@ fn draw_hand_tension_card(
     show_segments: &mut bool,
 ) {
     let level_col = tension_accent(tension.level);
-    crate::gui::widgets::show_card(ui, |ui| {
+    let card = crate::gui::widgets::show_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::Label::new(
@@ -1107,7 +1094,7 @@ fn draw_hand_tension_card(
                         .color(palette::TEXT_PRIMARY),
                     )
                     .fill(palette::BG_CARD_ALT)
-                    .stroke(Stroke::new(1.0, palette::BORDER))
+                    .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
                     .rounding(Rounding::same(7.0)),
                 )
                 .clicked()
@@ -1155,7 +1142,7 @@ fn draw_hand_tension_card(
                 Pos2::new(r.max.x, r.center().y + 4.0),
             );
             painter.rect_filled(track, Rounding::same(4.0), palette::BG_CANVAS);
-            painter.rect_stroke(track, Rounding::same(4.0), Stroke::new(1.0, palette::BORDER));
+            painter.rect_stroke(track, Rounding::same(4.0), Stroke::new(1.0, palette::BORDER_SUBTLE));
             let frac = (tension.index as f32 / 100.0).clamp(0.02, 1.0);
             let fill_rect = Rect::from_min_max(
                 track.min,
@@ -1181,7 +1168,7 @@ fn draw_hand_tension_card(
                 egui::Frame::none()
                     .fill(palette::BG_CANVAS)
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(8.0))
+                    .rounding(crate::gui::widgets::INSET_ROUNDING)
                     .inner_margin(Margin::symmetric(10.0, 6.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1262,8 +1249,8 @@ fn draw_hand_tension_card(
             let w = ui.available_width().max(140.0);
             let (resp, painter) = ui.allocate_painter(Vec2::new(w, 68.0), Sense::hover());
             let rect = resp.rect;
-            painter.rect_filled(rect, Rounding::same(8.0), palette::BG_CANVAS);
-            painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
+            painter.rect_filled(rect, crate::gui::widgets::INSET_ROUNDING, palette::BG_CANVAS);
+            painter.rect_stroke(rect, crate::gui::widgets::INSET_ROUNDING, Stroke::new(1.0, palette::BORDER_SUBTLE));
 
             let inner = rect.shrink2(Vec2::new(8.0, 8.0));
             let col_w = inner.width() / 10.0;
@@ -1294,6 +1281,7 @@ fn draw_hand_tension_card(
             }
         }
     });
+    crate::gui::widgets::paint_left_accent_bar(ui, card.rect, level_col);
 }
 
 fn draw_aim_basics_card(ui: &mut egui::Ui, lang: UiLang, expanded: &mut bool) {
@@ -1329,7 +1317,7 @@ fn draw_aim_basics_card(ui: &mut egui::Ui, lang: UiLang, expanded: &mut bool) {
                         .color(palette::TEXT_PRIMARY),
                     )
                     .fill(palette::BG_CARD_ALT)
-                    .stroke(Stroke::new(1.0, palette::BORDER))
+                    .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
                     .rounding(Rounding::same(7.0)),
                 )
                 .clicked()
@@ -1405,7 +1393,7 @@ fn draw_aim_basics_card(ui: &mut egui::Ui, lang: UiLang, expanded: &mut bool) {
             egui::Frame::none()
                 .fill(palette::BG_CANVAS)
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::same(8.0))
+                .rounding(crate::gui::widgets::INSET_ROUNDING)
                 .inner_margin(Margin::symmetric(10.0, 6.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -1517,8 +1505,8 @@ fn draw_radar_canvas(ui: &mut egui::Ui, insights: &LocalSessionInsights, lang: U
     let h = 218.0;
     let (resp, painter) = ui.allocate_painter(Vec2::new(w, h), Sense::hover());
     let rect = resp.rect;
-    painter.rect_filled(rect, Rounding::same(10.0), palette::BG_CANVAS);
-    painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, palette::BORDER));
+    painter.rect_filled(rect, crate::gui::widgets::INSET_ROUNDING, palette::BG_CANVAS);
+    painter.rect_stroke(rect, crate::gui::widgets::INSET_ROUNDING, Stroke::new(1.0, palette::BORDER_SUBTLE));
 
     let center = rect.center();
     let r_max = (h * 0.34).min(w * 0.28);

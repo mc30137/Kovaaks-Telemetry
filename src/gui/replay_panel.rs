@@ -46,7 +46,10 @@ use crate::gui::replay_spatial_overlay::{
     paint_spatial_heatmap_3d, FpvViewCamera, SpatialOverlayMode,
 };
 use crate::gui::theme::{palette, RichTextExt};
-use crate::gui::widgets::{draw_dashed_circle, draw_dashed_line};
+use crate::gui::widgets::{
+    draw_dashed_circle, draw_dashed_line, paint_caret_down, paint_left_accent_bar,
+    render_filter_segments, CARD_ROUNDING, INSET_ROUNDING,
+};
 use crate::types::{replay_collider_kind, AiCoachSessionReport, ReplayTargetMeta};
 
 // ============================================================================
@@ -614,6 +617,137 @@ impl ReplayTab {
         }
         ui.ctx().request_repaint();
     }
+
+    fn display_options(&mut self, ui: &mut egui::Ui, lang: UiLang) {
+        ui.spacing_mut().item_spacing.y = 6.;
+        let fpv = self.mode == ReplayViewMode::Fpv;
+        if !fpv {
+            ui.label(RichText::new(tr(lang, "轨迹范围", "Trace history")).bold());
+            render_filter_segments(ui, &mut self.trace2d_trail_scope, &[
+                (Trace2DTrailScope::Full, tr(lang, "完整", "Full")),
+                (Trace2DTrailScope::Last2s, tr(lang, "最近 2 秒", "Last 2s")),
+                (Trace2DTrailScope::ShortWindow, tr(lang, "短尾迹", "Short")),
+            ], false);
+        }
+        if fpv || self.trace2d_trail_scope == Trace2DTrailScope::ShortWindow {
+            ui.label(RichText::new(tr(lang, "尾迹时长", "Trail length")).bold());
+            render_filter_segments(ui, &mut self.trail_idx,
+                &[(0, "180 ms"), (1, "320 ms"), (2, "550 ms")], false);
+        }
+        if fpv {
+            render_filter_segments(ui, &mut self.trail_mode, &[
+                (TrailGradientMode::VelocityGradient, tr(lang, "速度渐变", "Velocity gradient")),
+                (TrailGradientMode::TimeRainbow, tr(lang, "时间渐变", "Time gradient")),
+            ], false);
+        } else {
+            render_filter_segments(ui, &mut self.trace2d_color_mode, &[
+                (Trace2DColorMode::RefleksBlueRed, tr(lang, "蓝红渐变", "Blue to red")),
+                (Trace2DColorMode::VelocityHeat, tr(lang, "速度热力", "Velocity heat")),
+            ], false);
+        }
+        ui.checkbox(&mut self.show_next_kill_line, tr(lang, "下一目标连线", "Guide to next kill"));
+        if fpv {
+            ui.checkbox(&mut self.show_room_scene, tr(lang, "3D 靶场空间", "3D range"));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr(lang, "落点热点叠加", "Shot overlay"));
+                if ui.button(self.spatial_overlay_mode.button_label(lang)).clicked() {
+                    self.spatial_overlay_mode = self.spatial_overlay_mode.next();
+                }
+                if ui.button(format!("FOV {:.0}°", self.hfov())).clicked() {
+                    self.fov_idx = (self.fov_idx + 1) % FOV_STEPS.len();
+                }
+            });
+            ui.separator();
+            ui.label(RichText::new(tr(lang, "场景配色", "Scene palette")).bold())
+                .on_hover_text(&self.kovaaks_palette.source_label);
+            render_filter_segments(ui, &mut self.bg_source, &[
+                (BgColorSource::KovaaksSync, tr(lang, "跟随 KovaaK's", "KovaaK's")),
+                (BgColorSource::CustomColor, tr(lang, "自定义", "Custom")),
+            ], false);
+            if self.bg_source == BgColorSource::CustomColor {
+                ui.horizontal_wrapped(|ui| {
+                    for (name, rgb) in [
+                        (tr(lang, "墙", "Wall"), &mut self.custom_wall_rgb),
+                        (tr(lang, "地", "Floor"), &mut self.custom_floor_rgb),
+                        (tr(lang, "天", "Sky"), &mut self.custom_sky_rgb),
+                        (tr(lang, "目标", "Target"), &mut self.custom_target_rgb),
+                    ] {
+                        ui.label(name);
+                        ui.color_edit_button_srgb(rgb);
+                    }
+                    if ui.small_button(tr(lang, "重置配色", "Reset colors")).clicked() {
+                        self.custom_wall_rgb = self.kovaaks_palette.wall_rgb;
+                        self.custom_floor_rgb = self.kovaaks_palette.floor_rgb;
+                        self.custom_sky_rgb = self.kovaaks_palette.sky_rgb;
+                        self.custom_target_rgb = self.kovaaks_palette.target_rgb.unwrap_or(DEFAULT_TARGET_RGB);
+                    }
+                });
+            }
+        } else {
+            ui.checkbox(&mut self.trace2d_auto_follow, tr(lang, "跟随准星", "Follow crosshair"));
+            ui.checkbox(&mut self.trace2d_show_targets, tr(lang, "显示目标投影", "Show projected targets"));
+            ui.label(RichText::new(tr(lang, "射击标记", "Shot markers")).bold());
+            render_filter_segments(ui, &mut self.trace2d_click_mode, &[
+                (Trace2DClickMode::All, tr(lang, "全部", "All")),
+                (Trace2DClickMode::KillsAndMisses, tr(lang, "击杀 / 空枪", "Kills / misses")),
+                (Trace2DClickMode::None, tr(lang, "关闭", "Off")),
+            ], false);
+            if ui.button(tr(lang, "复位视角并取消击杀高亮", "Reset view and kill selection")).clicked() {
+                self.trace2d_zoom = 1.;
+                self.trace2d_center = None;
+                self.trace2d_auto_follow = false;
+                self.trace2d_selected_kill = None;
+            }
+        }
+    }
+
+    fn display_menu(&mut self, ui: &mut egui::Ui, lang: UiLang, sequence_id: u64) {
+        use crate::gui::motion::{panel_reveal, MotionTokens};
+        let id = ui.make_persistent_id(("replay_display_options", sequence_id));
+        let frame = ui.ctx().frame_nr();
+        // 离开当前标签或切换对局后，下一次进入时不恢复旧浮层。
+        let mut open = ui.data(|d| d.get_temp::<u64>(id)).is_some_and(|last| last + 1 == frame);
+        let (rect, trigger) = ui.allocate_exact_size(Vec2::new(94., 26.), Sense::click());
+        if trigger.clicked() {
+            open = !open;
+            ui.data_mut(|d| d.remove::<(egui::Id, f64)>(id.with("reveal")));
+        }
+        let label = tr(lang, "显示选项", "Display");
+        trigger.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+        let bg = if open || trigger.hovered() { palette::BG_RAISED } else { palette::BG_CARD_ALT };
+        ui.painter().rect_filled(rect, INSET_ROUNDING, bg);
+        ui.painter().text(rect.center() - Vec2::new(7., 0.), Align2::CENTER_CENTER,
+            label, FontId::proportional(12.), palette::TEXT_PRIMARY);
+        paint_caret_down(ui.painter(), rect.right_center() - Vec2::new(13., 0.), 7., palette::TEXT_SECONDARY);
+        let trigger = trigger.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !open || !ui.is_rect_visible(rect) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+        let (alpha, dy) = panel_reveal(ui.ctx(), id.with("reveal"), trigger.id, MotionTokens::POPOVER_SEC);
+        let picker_open = ui.memory(|m| m.any_popup_open());
+        let panel = egui::Area::new(id.with("panel"))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .pivot(Align2::RIGHT_TOP)
+            .fixed_pos(rect.right_bottom() + Vec2::new(0., 6. - dy))
+            .show(ui.ctx(), |ui| {
+                ui.set_opacity(alpha);
+                egui::Frame::popup(ui.style())
+                    .fill(palette::BG_CARD)
+                    .rounding(CARD_ROUNDING)
+                    .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+                    .inner_margin(Margin::same(12.))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.ctx().screen_rect().width() - 40.).clamp(150., 292.));
+                        egui::ScrollArea::vertical()
+                            .max_height((ui.ctx().screen_rect().height() - 48.).max(80.))
+                            .show(ui, |ui| self.display_options(ui, lang));
+                    });
+            });
+        if trigger.clicked() || picker_open || !panel.response.clicked_elsewhere() {
+            ui.data_mut(|d| d.insert_temp(id, frame));
+        }
+    }
 }
 
 /// 将毫秒数格式化为 CS2 Demo 进度条风格的时间字符串 `MM:SS.dd`（百分之一秒精度）。
@@ -741,420 +875,80 @@ impl TelemetryTab for ReplayTab {
         let now_secs = ui.input(|i| i.time);
         let panel_top_y = ui.cursor().top();
 
-        // ---- 顶部工具栏（使用普通 Frame 而非 TopBottomPanel::show_inside，严格遵守外层 ScrollArea 裁剪） ----
+        // 窄窗只横向滚动命令区，显示选项锚点固定在右侧。
         egui::Frame::none()
-            .fill(palette::BG_PANEL)
-            .stroke(Stroke::new(1.0, palette::BORDER))
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::symmetric(10.0, 6.0))
+            .fill(palette::BG_CARD)
+            .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+            .rounding(CARD_ROUNDING)
+            .inner_margin(Margin::symmetric(8., 5.))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-
-                    if pill(ui, self.mode == ReplayViewMode::Fpv, tr(lang, "3D 第一人称", "3D FPV"))
-                        .clicked()
-                    {
-                        self.mode = ReplayViewMode::Fpv;
-                    }
-                    if pill(
-                        ui,
-                        self.mode == ReplayViewMode::Trace2D,
-                        tr(lang, "2D 轨迹", "2D Trace"),
-                    )
-                    .clicked()
-                    {
-                        self.mode = ReplayViewMode::Trace2D;
-                        self.reset_fpv_free_look();
-                    }
-
-                    if compare_seq.is_some() {
-                        let sync_lbl = if self.compare_sync_enabled {
-                            tr(lang, "双局同播:开", "Dual Sync:ON")
-                        } else {
-                            tr(lang, "双局同播:关", "Dual Sync:OFF")
-                        };
-                        if pill(ui, self.compare_sync_enabled, sync_lbl)
-                            .on_hover_text(tr(
-                                lang,
-                                "并排同步播放当前对局与对比基准的回放画面",
-                                "Play current run and baseline side by side in lockstep",
-                            ))
-                            .clicked()
-                        {
-                            self.toggle_compare_sync();
-                        }
-                    } else if ctx_state.compare_report.is_some() {
-                        ui.label(
-                            RichText::new(tr(lang, "对比局无回放", "No Target Replay"))
-                                .size(10.5)
-                                .color(palette::TEXT_MUTED),
-                        )
-                        .on_hover_text(tr(
-                            lang,
-                            "当前所选对比基准缺少 .replay.json 侧车文件",
-                            "Selected comparison run has no .replay.json sidecar",
-                        ));
-                    }
-
-                    ui.add_space(3.0);
-                    let play_text = if self.playing {
-                        tr(lang, "⏸ 暂停", "⏸ Pause")
-                    } else {
-                        tr(lang, "▶ 播放", "▶ Play")
-                    };
-                    if pill(ui, self.playing, play_text).clicked() {
-                        self.toggle_play(effective_dur_ms);
-                    }
-
-                    for (time, speed, label, col) in [
-                        (
-                            seq.performance.peak,
-                            2,
-                            tr(lang, "🔥 最佳 5s", "🔥 Best 5s"),
-                            palette::GREEN,
-                        ),
-                        (
-                            seq.performance.low,
-                            1,
-                            tr(lang, "⚠ 最差 5s", "⚠ Worst 5s"),
-                            palette::AMBER,
-                        ),
-                    ] {
-                        if let Some(t) = time {
-                            let btn = egui::Button::new(
-                                RichText::new(label).size(11.5).bold().color(col),
-                            )
-                            .fill(palette::tint(col, 28))
-                            .stroke(Stroke::new(1.0, palette::tint(col, 130)))
-                            .rounding(Rounding::same(6.0));
-                            if ui.add(btn).clicked() {
-                                self.jump_to_performance_window(t, speed);
-                            }
-                        }
-                    }
-                    for (i, s) in SPEED_STEPS.iter().enumerate() {
-                        let text = if (*s - s.round()).abs() < 0.05 {
-                            format!("{s:.1}×")
-                        } else {
-                            format!("{s:.2}×")
-                        };
-                        if pill(ui, self.speed_idx == i, &text).clicked() {
-                            self.speed_idx = i;
-                        }
-                    }
-
-                    ui.add_space(3.0);
-                    if self.mode == ReplayViewMode::Fpv {
-                        // 尾迹窗口：单按钮循环 180 → 320 → 550 ms
-                        let trail_label = format!(
-                            "{} {}ms",
-                            tr(lang, "尾迹", "Trail"),
-                            self.trail_ms() as i32
-                        );
-                        if pill(ui, false, &trail_label).clicked() {
-                            self.trail_idx = (self.trail_idx + 1) % TRAIL_STEPS.len();
-                        }
-
-                        // Aimlabs 轨迹渐变模式切换（速度五段渐变 vs 时间彩虹渐变）
-                        let grad_label = match self.trail_mode {
-                            TrailGradientMode::VelocityGradient => {
-                                tr(lang, "轨迹:速度渐变", "Trail:Velocity")
-                            }
-                            TrailGradientMode::TimeRainbow => {
-                                tr(lang, "轨迹:时间渐变", "Trail:Time")
-                            }
-                        };
-                        if pill(ui, true, grad_label)
-                            .on_hover_text(tr(
-                                lang,
-                                "点击切换 Aimlabs 3D 准心轨迹渐变模式（速度五段平滑渐变 / 时间彩虹渐变）",
-                                "Toggle Aimlabs 3D trail gradient mode (5-stop velocity gradient / time rainbow gradient)",
-                            ))
-                            .clicked()
-                        {
-                            self.trail_mode = match self.trail_mode {
-                                TrailGradientMode::VelocityGradient => TrailGradientMode::TimeRainbow,
-                                TrailGradientMode::TimeRainbow => TrailGradientMode::VelocityGradient,
-                            };
-                        }
-
-                        // 准心 → 下一击杀目标引导线开关
-                        let guide_label = if self.show_next_kill_line {
-                            tr(lang, "🎯 目标连线:开", "🎯 Target Line:ON")
-                        } else {
-                            tr(lang, "🎯 目标连线:关", "🎯 Target Line:OFF")
-                        };
-                        if pill(ui, self.show_next_kill_line, guide_label)
-                            .on_hover_text(tr(
-                                lang,
-                                "开启或关闭连接准心与下一个被击杀目标的引导线",
-                                "Toggle the guide line connecting the crosshair to the next killed target",
-                            ))
-                            .clicked()
-                        {
-                            self.show_next_kill_line = !self.show_next_kill_line;
-                        }
-
-                        // 3D 场景房间背景开关
-                        let room_label = if self.show_room_scene {
-                            tr(lang, "🏠 3D场景:开", "🏠 3D Scene:ON")
-                        } else {
-                            tr(lang, "🏠 3D场景:关", "🏠 3D Scene:OFF")
-                        };
-                        if pill(ui, self.show_room_scene, room_label)
-                            .on_hover_text(tr(
-                                lang,
-                                "显示与 KovaaK's 场景一致的 3D 靶室墙壁、地板与 100cm 瓷砖网格",
-                                "Render KovaaK's 3D arena walls, floor, and 100cm tile grid",
-                            ))
-                            .clicked()
-                        {
-                            self.show_room_scene = !self.show_room_scene;
-                        }
-
-                        // 全对局 3D 射击热点叠加开关（关 / 空枪 / 全射）
-                        if pill(
-                            ui,
-                            self.spatial_overlay_mode != SpatialOverlayMode::Off,
-                            self.spatial_overlay_mode.button_label(lang),
-                        )
-                        .on_hover_text(tr(
-                            lang,
-                            "在 3D 靶室空间内叠加本局射击热点（默认关，可切仅空枪或全部射击）",
-                            "Overlay session shot spots in 3D space (OFF / Misses / All Shots)",
-                        ))
-                        .clicked()
-                        {
-                            self.spatial_overlay_mode = self.spatial_overlay_mode.next();
-                        }
-
-                        // 背景配色来源切换：默认跟随 KovaaK's 配色 vs 单独自定义颜色
-                        let bg_src_label = match self.bg_source {
-                            BgColorSource::KovaaksSync => {
-                                tr(lang, "🎨 配色:跟随KovaaK's", "🎨 Color:KovaaK's")
-                            }
-                            BgColorSource::CustomColor => {
-                                tr(lang, "🎨 配色:自定义", "🎨 Color:Custom")
-                            }
-                        };
-                        if pill(
-                            ui,
-                            self.bg_source == BgColorSource::CustomColor,
-                            bg_src_label,
-                        )
-                        .on_hover_text(format!(
-                            "{} ({})",
-                            tr(
-                                lang,
-                                "默认同步用户 KovaaK's 墙/地/天/目标颜色，点击可切换为单独自定义颜色",
-                                "Defaults to your KovaaK's wall/floor/sky/target palette; click for custom colors"
-                            ),
-                            self.kovaaks_palette.source_label
-                        ))
-                        .clicked()
-                        {
-                            self.bg_source = match self.bg_source {
-                                BgColorSource::KovaaksSync => BgColorSource::CustomColor,
-                                BgColorSource::CustomColor => BgColorSource::KovaaksSync,
-                            };
-                        }
-
-                        if self.bg_source == BgColorSource::CustomColor {
-                            ui.label(
-                                RichText::new(tr(lang, "墙", "Wall"))
-                                    .size(10.0)
-                                    .color(palette::TEXT_MUTED),
-                            );
-                            ui.color_edit_button_srgb(&mut self.custom_wall_rgb);
-                            ui.label(
-                                RichText::new(tr(lang, "地", "Floor"))
-                                    .size(10.0)
-                                    .color(palette::TEXT_MUTED),
-                            );
-                            ui.color_edit_button_srgb(&mut self.custom_floor_rgb);
-                            ui.label(
-                                RichText::new(tr(lang, "天", "Sky"))
-                                    .size(10.0)
-                                    .color(palette::TEXT_MUTED),
-                            );
-                            ui.color_edit_button_srgb(&mut self.custom_sky_rgb);
-                            ui.label(
-                                RichText::new(tr(lang, "目标", "Target"))
-                                    .size(10.0)
-                                    .color(palette::TEXT_MUTED),
-                            );
-                            ui.color_edit_button_srgb(&mut self.custom_target_rgb);
-                            if pill(ui, false, tr(lang, "重置", "Reset"))
-                                .on_hover_text(tr(
-                                    lang,
-                                    "恢复为 KovaaK's 场景配色",
-                                    "Reset to KovaaK's palette",
-                                ))
-                                .clicked()
-                            {
-                                self.custom_wall_rgb = self.kovaaks_palette.wall_rgb;
-                                self.custom_floor_rgb = self.kovaaks_palette.floor_rgb;
-                                self.custom_sky_rgb = self.kovaaks_palette.sky_rgb;
-                                self.custom_target_rgb =
-                                    self.kovaaks_palette.target_rgb.unwrap_or(DEFAULT_TARGET_RGB);
-                            }
-                        }
-
-                        // FOV：单按钮循环 90 → 103 → 120°
-                        if pill(ui, false, &format!("FOV {:.0}°", self.hfov())).clicked() {
-                            self.fov_idx = (self.fov_idx + 1) % FOV_STEPS.len();
-                        }
-                    } else {
-                        // RefleK's 2D 轨迹专属工具栏
-                        let scope_label = match self.trace2d_trail_scope {
-                            Trace2DTrailScope::Full => tr(lang, "路径:完整", "Trail:Full"),
-                            Trace2DTrailScope::Last2s => tr(lang, "路径:2s", "Trail:2s"),
-                            Trace2DTrailScope::ShortWindow => tr(lang, "路径:短尾迹", "Trail:Short"),
-                        };
-                        if pill(
-                            ui,
-                            self.trace2d_trail_scope != Trace2DTrailScope::Last2s,
-                            scope_label,
-                        )
-                        .on_hover_text(tr(
-                            lang,
-                            "切换 2D 轨迹时间窗（随时间渐隐淡出：最近 2 秒 / 短尾迹 / 完整路径）",
-                            "Cycle 2D trace trail window with time fade-out (Last 2s / Short / Full)",
-                        ))
-                        .clicked()
-                        {
-                            self.trace2d_trail_scope = match self.trace2d_trail_scope {
-                                Trace2DTrailScope::Full => Trace2DTrailScope::Last2s,
-                                Trace2DTrailScope::Last2s => Trace2DTrailScope::ShortWindow,
-                                Trace2DTrailScope::ShortWindow => Trace2DTrailScope::Full,
-                            };
-                        }
-
-                        if self.trace2d_trail_scope == Trace2DTrailScope::ShortWindow {
-                            let trail_label = format!(
-                                "{} {}ms",
-                                tr(lang, "尾迹", "Tail"),
-                                self.trail_ms() as i32
-                            );
-                            if pill(ui, false, &trail_label).clicked() {
-                                self.trail_idx = (self.trail_idx + 1) % TRAIL_STEPS.len();
-                            }
-                        }
-
-                        let follow_label = if self.trace2d_auto_follow {
-                            tr(lang, "👁 跟随", "👁 Follow")
-                        } else {
-                            tr(lang, "👁 静态", "👁 Static")
-                        };
-                        if pill(ui, self.trace2d_auto_follow, follow_label)
-                            .on_hover_text(tr(
-                                lang,
-                                "切换视角跟随当前准星移动或保持静态全局视角",
-                                "Toggle camera follow cursor vs static overview",
-                            ))
-                            .clicked()
-                        {
-                            self.trace2d_auto_follow = !self.trace2d_auto_follow;
-                        }
-
-                        let targets_label = if self.trace2d_show_targets {
-                            tr(lang, "⭕ 目标:开", "⭕ Targets:ON")
-                        } else {
-                            tr(lang, "⭕ 目标:关", "⭕ Targets:OFF")
-                        };
-                        if pill(ui, self.trace2d_show_targets, targets_label)
-                            .on_hover_text(tr(
-                                lang,
-                                "显示或隐藏 3D 靶标在 2D 角度平面上的半透明投影圈",
-                                "Toggle translucent 3D target projections in 2D trace view",
-                            ))
-                            .clicked()
-                        {
-                            self.trace2d_show_targets = !self.trace2d_show_targets;
-                        }
-
-                        let click_label = match self.trace2d_click_mode {
-                            Trace2DClickMode::All => tr(lang, "● 标记:全部", "● Marks:All"),
-                            Trace2DClickMode::KillsAndMisses => {
-                                tr(lang, "● 标记:杀/空", "● Marks:Kill/Miss")
-                            }
-                            Trace2DClickMode::None => tr(lang, "● 标记:关", "● Marks:OFF"),
-                        };
-                        if pill(
-                            ui,
-                            self.trace2d_click_mode != Trace2DClickMode::None,
-                            click_label,
-                        )
-                        .clicked()
-                        {
-                            self.trace2d_click_mode = match self.trace2d_click_mode {
-                                Trace2DClickMode::All => Trace2DClickMode::KillsAndMisses,
-                                Trace2DClickMode::KillsAndMisses => Trace2DClickMode::None,
-                                Trace2DClickMode::None => Trace2DClickMode::All,
-                            };
-                        }
-
-                        let color_label = match self.trace2d_color_mode {
-                            Trace2DColorMode::RefleksBlueRed => {
-                                tr(lang, "🎨 蓝红渐变", "🎨 Blue→Red")
-                            }
-                            Trace2DColorMode::VelocityHeat => {
-                                tr(lang, "🎨 速度热力", "🎨 Velocity")
-                            }
-                        };
-                        if pill(
-                            ui,
-                            self.trace2d_color_mode == Trace2DColorMode::VelocityHeat,
-                            color_label,
-                        )
-                        .clicked()
-                        {
-                            self.trace2d_color_mode = match self.trace2d_color_mode {
-                                Trace2DColorMode::RefleksBlueRed => Trace2DColorMode::VelocityHeat,
-                                Trace2DColorMode::VelocityHeat => Trace2DColorMode::RefleksBlueRed,
-                            };
-                        }
-
-                        let guide_label = if self.show_next_kill_line {
-                            tr(lang, "🎯 目标连线:开", "🎯 Target Line:ON")
-                        } else {
-                            tr(lang, "🎯 目标连线:关", "🎯 Target Line:OFF")
-                        };
-                        if pill(ui, self.show_next_kill_line, guide_label).clicked() {
-                            self.show_next_kill_line = !self.show_next_kill_line;
-                        }
-
-                        let pip_label = if self.pip_visible {
-                            tr(lang, "🔍 微距窗:开", "🔍 Micro PiP:ON")
-                        } else {
-                            tr(lang, "🔍 微距窗:关", "🔍 Micro PiP:OFF")
-                        };
-                        if pill(ui, self.pip_visible, pip_label)
-                            .on_hover_text(tr(
-                                lang,
-                                "显示或隐藏右下角可拖动的靶面微距悬浮小窗",
-                                "Show or hide the draggable Target Micro PiP window",
-                            ))
-                            .clicked()
-                        {
-                            self.pip_visible = !self.pip_visible;
-                        }
-
-                        if pill(ui, false, tr(lang, "↺ 复位", "↺ Reset"))
-                            .on_hover_text(tr(
-                                lang,
-                                "重置 2D 缩放与平移视角并取消击杀高亮",
-                                "Reset 2D zoom, pan, and kill highlight",
-                            ))
-                            .clicked()
-                        {
-                            self.trace2d_zoom = 1.0;
-                            self.trace2d_center = None;
-                            self.trace2d_auto_follow = false;
-                            self.trace2d_selected_kill = None;
-                        }
-                    }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    egui::ScrollArea::horizontal()
+                        .id_source("replay_command_strip")
+                        .auto_shrink([false, true])
+                        .min_scrolled_width(1.)
+                        .max_width((ui.available_width() - 100.).max(1.))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                // 画中画沿用 2D 轨迹上可拖动的靶面微距窗。
+                                let mut view = match self.mode {
+                                    ReplayViewMode::Fpv => 0,
+                                    ReplayViewMode::Trace2D if !self.pip_visible => 1,
+                                    ReplayViewMode::Trace2D => 2,
+                                };
+                                let column = egui::Layout::top_down(egui::Align::LEFT);
+                                ui.allocate_ui_with_layout(Vec2::new(258., 27.), column, |ui| {
+                                    if render_filter_segments(ui, &mut view, &[
+                                        (0, tr(lang, "3D 第一人称", "3D FPV")),
+                                        (1, tr(lang, "2D 轨迹", "2D Trace")),
+                                        (2, tr(lang, "画中画", "PiP")),
+                                    ], false) {
+                                        if view == 0 {
+                                            self.mode = ReplayViewMode::Fpv;
+                                        } else {
+                                            self.mode = ReplayViewMode::Trace2D;
+                                            self.pip_visible = view == 2;
+                                            self.reset_fpv_free_look();
+                                        }
+                                    }
+                                });
+                                ui.allocate_ui_with_layout(Vec2::new(188., 27.), column, |ui| {
+                                    render_filter_segments(ui, &mut self.speed_idx,
+                                        &[(0, "0.25×"), (1, "0.5×"), (2, "1.0×"), (3, "2.0×")], false);
+                                });
+                                for (time, speed, label, color) in [
+                                    (seq.performance.peak, 2, tr(lang, "最佳 5s", "Best 5s"), palette::GREEN),
+                                    (seq.performance.low, 1, tr(lang, "最差 5s", "Worst 5s"), palette::AMBER),
+                                ] {
+                                    if let Some(t) = time {
+                                        let button = egui::Button::new(RichText::new(label).size(11.5).bold().color(color))
+                                            .fill(palette::tint(color, 20))
+                                            .stroke(Stroke::NONE)
+                                            .rounding(INSET_ROUNDING);
+                                        if ui.add(button).clicked() {
+                                            self.jump_to_performance_window(t, speed);
+                                        }
+                                    }
+                                }
+                                let play = if self.playing { tr(lang, "暂停", "Pause") } else { tr(lang, "播放", "Play") };
+                                if ui.button(play).clicked() {
+                                    self.toggle_play(effective_dur_ms);
+                                }
+                                if compare_seq.is_some() {
+                                    if ui.selectable_label(self.compare_sync_enabled, tr(lang, "双局同播", "Dual sync"))
+                                        .on_hover_text(tr(lang, "并排同步播放当前局与对比局", "Play both runs side by side in lockstep"))
+                                        .clicked()
+                                    {
+                                        self.toggle_compare_sync();
+                                    }
+                                } else if ctx_state.compare_report.is_some() {
+                                    ui.weak(tr(lang, "对比局无回放", "No comparison replay"));
+                                }
+                            });
+                        });
+                    self.display_menu(ui, lang, seq.sequence_id);
                 });
             });
         ui.add_space(4.0);
@@ -1171,26 +965,22 @@ impl TelemetryTab for ReplayTab {
                     .collect();
                 if !playable_ids.is_empty() {
                     let mut jump_id: Option<u32> = None;
-                    egui::Frame::none()
-                        .fill(palette::tint(palette::AMBER, 22))
-                        .stroke(Stroke::new(1.0, palette::tint(palette::AMBER, 90)))
-                        .rounding(Rounding::same(10.0))
-                        .inner_margin(Margin::symmetric(10.0, 5.0))
+                    let strip = egui::Frame::none()
+                        .fill(palette::tint(palette::AMBER, 14))
+                        .rounding(INSET_ROUNDING)
+                        .inner_margin(Margin::symmetric(11., 4.))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                 ui.label(
-                                    RichText::new(format!("▲ {}", issue.title))
+                                    RichText::new(&issue.title)
                                         .size(11.5)
                                         .bold()
                                         .color(palette::AMBER),
                                 );
                                 for id in playable_ids {
-                                    let btn_lbl = format!(
-                                        "{} #{id}",
-                                        tr(lang, "▶ 0.25× 慢放问题枪", "▶ 0.25× Slow-mo")
-                                    );
+                                    let btn_lbl = format!("{} #{id} · 0.25×", tr(lang, "问题枪", "Shot"));
                                     if ui
                                         .add(
                                             egui::Button::new(
@@ -1199,12 +989,9 @@ impl TelemetryTab for ReplayTab {
                                                     .bold()
                                                     .color(palette::AMBER),
                                             )
-                                            .fill(palette::tint(palette::AMBER, 34))
-                                            .stroke(Stroke::new(
-                                                1.0,
-                                                palette::tint(palette::AMBER, 130),
-                                            ))
-                                            .rounding(Rounding::same(6.0)),
+                                            .fill(palette::tint(palette::AMBER, 22))
+                                            .stroke(Stroke::NONE)
+                                            .rounding(INSET_ROUNDING),
                                         )
                                         .clicked()
                                     {
@@ -1213,6 +1000,7 @@ impl TelemetryTab for ReplayTab {
                                 }
                             });
                         });
+                    paint_left_accent_bar(ui, strip.response.rect, palette::AMBER);
                     ui.add_space(4.0);
                     if let Some(id) = jump_id {
                         self.jump_to_shot_slowmo(id, report, seq);
@@ -1429,7 +1217,7 @@ impl TelemetryTab for ReplayTab {
                     });
                     if scroll_y.abs() > 0.01 {
                         if let Some(pp) = pointer_pos {
-                            if canvas.contains(pp) {
+                            if canvas.contains(pp) && ui.rect_contains_pointer(canvas) {
                                 let old_scale = trace_fit_scale(
                                     active_view.width(),
                                     active_view.height(),
@@ -2203,3 +1991,54 @@ impl ReplayTab {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod display_menu_tests {
+    use super::*;
+
+    #[test]
+    fn replay_panel_options_stay_open_for_edits_and_close_outside() {
+        let ctx = egui::Context::default();
+        let mut tab = ReplayTab::new();
+        let render = |tab: &mut ReplayTab, time, click: Option<Pos2>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520., 540.))),
+                time: Some(time),
+                ..Default::default()
+            };
+            if let Some(pos) = click {
+                input.events.push(egui::Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(340.);
+                        tab.display_menu(ui, UiLang::En, 1);
+                    });
+                });
+            })
+        };
+        let center = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+        };
+        let initial = render(&mut tab, 0., None);
+        assert!(center(&initial, "320 ms").is_none());
+        render(&mut tab, 0.1, Some(center(&initial, "Display").unwrap()));
+        let open = render(&mut tab, 0.3, None);
+        render(&mut tab, 0.4, Some(center(&open, "550 ms").unwrap()));
+        assert_eq!(tab.trail_ms(), 550.);
+        let edited = render(&mut tab, 0.6, None);
+        assert!(center(&edited, "550 ms").is_some());
+        render(&mut tab, 0.7, Some(Pos2::new(10., 480.)));
+        let closed = render(&mut tab, 0.8, None);
+        assert!(center(&closed, "550 ms").is_none());
+    }
+}

@@ -432,8 +432,8 @@ fn paint_card_hover_affordance(ui: &egui::Ui, resp: &egui::Response) {
     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     ui.painter().rect_stroke(
         resp.rect,
-        Rounding::same(12.0),
-        Stroke::new(1.0, palette::accent()),
+        Rounding::same(crate::gui::widgets::CARD_ROUNDING),
+        Stroke::new(1.0, palette::tint(palette::accent(), 100)),
     );
 }
 
@@ -921,11 +921,14 @@ pub(crate) fn render_overview_page(
                                 });
                                 ui.add_space(6.0);
                                 let (big_txt, col, sub_txt) = match perf_delta_opt {
-                                    Some(p) => (
-                                        format!("{:+.1}%", p),
-                                        if p >= 0.0 { palette::GREEN } else { palette::AMBER },
-                                        tr(lang, "近 5 局较此前均值", "Last 5 runs vs prior").to_string(),
-                                    ),
+                                    Some(p) => {
+                                        let p_norm = if p.abs() < 0.05 { 0.0 } else { p };
+                                        (
+                                            format!("{:+.1}%", p_norm),
+                                            if p_norm >= 0.0 { palette::GREEN } else { palette::AMBER },
+                                            tr(lang, "近 5 局较此前均值", "Last 5 runs vs prior").to_string(),
+                                        )
+                                    }
                                     None => (
                                         "--".to_string(),
                                         palette::TEXT_PRIMARY,
@@ -1357,8 +1360,8 @@ pub(crate) fn render_overview_page(
 
                     egui::Frame::none()
                         .fill(palette::BG_CARD)
-                        .stroke(Stroke::new(1.0, palette::BORDER))
-                        .rounding(Rounding::same(12.0))
+                        .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                        .rounding(Rounding::same(crate::gui::widgets::CARD_ROUNDING))
                         .inner_margin(Margin::symmetric(16.0, 10.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -1646,8 +1649,8 @@ fn bento_card(
     ui.allocate_ui_with_layout(Vec2::new(w, height), Layout::top_down(Align::LEFT), |ui| {
         let resp = egui::Frame::none()
             .fill(palette::BG_CARD)
-            .stroke(Stroke::new(1.0, palette::BORDER))
-            .rounding(Rounding::same(12.0))
+            .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+            .rounding(Rounding::same(crate::gui::widgets::CARD_ROUNDING))
             .inner_margin(Margin::symmetric(14.0, 12.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1656,7 +1659,6 @@ fn bento_card(
                 add_contents(ui);
             })
             .response;
-        // Apple 卡片顶部 1px 反光高光（Specular Top Hairline）
         crate::gui::widgets::paint_specular_top(ui, resp.rect);
         resp
     })
@@ -1720,7 +1722,7 @@ fn draw_sparkline_ribbon(
     // 柔和水平基线
     painter.line_segment(
         [Pos2::new(rect.min.x + 4.0, base_y), Pos2::new(rect.max.x - 4.0, base_y)],
-        Stroke::new(1.0, palette::BORDER),
+        Stroke::new(1.0, palette::BORDER_SUBTLE),
     );
 
     if days.len() < 2 {
@@ -1903,7 +1905,7 @@ fn draw_recent_score_spline(
         painter,
         Pos2::new(plot.min.x, avg_y),
         Pos2::new(plot.max.x, avg_y),
-        Stroke::new(1.2, palette::GOLD.linear_multiply(0.7)),
+        Stroke::new(1.2, palette::tint(palette::GOLD, 179)),
         4.0,
         3.0,
     );
@@ -1962,8 +1964,8 @@ fn draw_scenario_bar_chart(
     lang: UiLang,
 ) -> Option<usize> {
     let rect = resp.rect;
-    painter.rect_filled(rect, Rounding::same(8.0), palette::BG_CANVAS);
-    painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
+    painter.rect_filled(rect, Rounding::same(crate::gui::widgets::INSET_ROUNDING), palette::BG_CANVAS);
+    painter.rect_stroke(rect, Rounding::same(crate::gui::widgets::INSET_ROUNDING), Stroke::new(1.0, palette::BORDER_SUBTLE));
     if rows.is_empty() {
         painter.text(
             rect.center(),
@@ -2195,7 +2197,7 @@ fn draw_calendar_grid(
         let txt_col = if is_future || runs == 0 {
             palette::TEXT_MUTED
         } else if ratio >= 0.6 {
-            palette::TEXT_DARK
+            palette::contrast_text_on(goal_cell_color(runs, goal))
         } else {
             palette::TEXT_PRIMARY
         };
@@ -2268,8 +2270,8 @@ fn draw_overview_scatter_plot(
     lang: UiLang,
 ) {
     let rect = resp.rect;
-    painter.rect_filled(rect, Rounding::same(8.0), palette::BG_CANVAS);
-    painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
+    painter.rect_filled(rect, Rounding::same(crate::gui::widgets::INSET_ROUNDING), palette::BG_CANVAS);
+    painter.rect_stroke(rect, Rounding::same(crate::gui::widgets::INSET_ROUNDING), Stroke::new(1.0, palette::BORDER_SUBTLE));
 
     if runs.is_empty() {
         painter.text(
@@ -2376,7 +2378,7 @@ fn draw_overview_scatter_plot(
             painter,
             Pos2::new(plot.min.x, avg_y),
             Pos2::new(plot.max.x, avg_y),
-            Stroke::new(1.1, palette::GOLD.linear_multiply(0.65)),
+            Stroke::new(1.1, palette::tint(palette::GOLD, 166)),
             5.0,
             4.0,
         );
@@ -2405,7 +2407,7 @@ fn draw_overview_scatter_plot(
         painter.circle_filled(
             pt,
             6.5,
-            palette::GREEN.linear_multiply(0.16),
+            palette::tint(palette::GREEN, 41),
         );
         painter.circle_filled(pt, 4.0, palette::GREEN);
         if let Some(hp) = hover {
@@ -2441,8 +2443,8 @@ fn draw_composition_donut(
     let h = (ui.available_height() - 4.0).max(195.0);
     if pool.is_empty() {
         let (r, p) = ui.allocate_painter(Vec2::new(w, h), Sense::hover());
-        p.rect_filled(r.rect, Rounding::same(8.0), palette::BG_CANVAS);
-        p.rect_stroke(r.rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
+        p.rect_filled(r.rect, Rounding::same(crate::gui::widgets::INSET_ROUNDING), palette::BG_CANVAS);
+        p.rect_stroke(r.rect, Rounding::same(crate::gui::widgets::INSET_ROUNDING), Stroke::new(1.0, palette::BORDER_SUBTLE));
         p.text(
             r.rect.center(),
             Align2::CENTER_CENTER,

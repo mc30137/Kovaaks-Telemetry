@@ -197,8 +197,8 @@ impl AccentPreset {
     /// 预设内置的主强调色 `[R, G, B]`。
     pub fn accent_rgb(self) -> [u8; 3] {
         match self {
-            // Cobalt Blue
-            AccentPreset::AppleBlue | AccentPreset::HybridPro => [10, 132, 255],
+            // Cobalt Blue (WCAG white text 5.17:1)
+            AccentPreset::AppleBlue | AccentPreset::HybridPro => [37, 99, 235],
             // Ice Cyan
             AccentPreset::FitnessIce => [100, 210, 255],
             // Ember Orange
@@ -426,9 +426,12 @@ pub struct AppSettings {
     /// 是否在历史记录与趋势图中混排 KovaaK's 官方 `.perf` / `Stats.csv` 记录（默认开启）
     #[serde(default = "default_true")]
     pub include_official_history: bool,
-    /// 左侧一级导航栏是否处于折叠态（`56px` 仅图标 / `172px` 展开）
+    /// 左侧一级导航栏是否处于折叠态（`56px` 仅图标 / `188px` 展开）
     #[serde(default)]
     pub nav_collapsed: bool,
+    /// 宽屏历史页对局列表的折叠偏好。窄窗浮层独立控制。
+    #[serde(default)]
+    pub history_right_drawer_collapsed: bool,
     /// 「AI 教练」导航角标已读水位（epoch ms；`0` 表示尚未进入过，点进页面时自动清零，仅 `epoch_ms` 大于该值的新对局重新计数）
     #[serde(default)]
     pub ai_coach_badge_seen_ms: u64,
@@ -494,6 +497,7 @@ impl Default for AppSettings {
             enable_animations: default_enable_animations(),
             include_official_history: true,
             nav_collapsed: false,
+            history_right_drawer_collapsed: false,
             ai_coach_badge_seen_ms: 0,
             score_curve_collapsed: false,
             score_curve_mode: ScoreCurveMode::default(),
@@ -1772,6 +1776,17 @@ mod tests {
         assert_eq!(legacy.mouse_dpi, 1600);
         assert!(!legacy.onboarding_completed);
         assert_eq!(effective_ui_font_scale(&legacy), DEFAULT_UI_FONT_SCALE);
+    }
+
+    #[test]
+    fn history_shell_preserves_wide_drawer_preference_in_legacy_settings() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.history_right_drawer_collapsed);
+        settings.history_right_drawer_collapsed = true;
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert!(restored.history_right_drawer_collapsed);
+        assert!(!restored.nav_collapsed);
     }
 
     #[test]

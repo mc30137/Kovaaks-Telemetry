@@ -12,21 +12,21 @@
 //! - [`NavIcon::Settings`]  `6B` 设置（尖顶六边螺母 + 中心圆）
 //!
 //! 另含导航折叠键 [`nav_toggle_button`]：手绘汉堡图标，展开 / 折叠两态**共用同一枚按钮**
-//! （对齐原型 `.icon-btn` 的 `28×28` + 1px 描边 + 圆角 7）。
+//! （对齐原型 `.icon-btn` 的 `28×28` + 圆角 4）。
 
 #![allow(float_literal_f32_fallback)]
 
-use eframe::egui::{self, Align, Align2, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 
 use crate::gui::i18n::{tr, UiLang};
-use crate::gui::theme::{palette, semibold_font, RichTextExt};
+use crate::gui::theme::{palette, semibold_font, type_scale};
 
 /// 逻辑 viewBox 边长：所有图标路径坐标都在 `[0, 24]²` 内描述。
 pub(crate) const NAV_ICON_VIEWBOX: f32 = 24.0;
 /// 图标逻辑绘制区边长（与 HTML 原型一致的 `19×19` 居中矩形）。
 pub(crate) const NAV_ICON_SIZE: f32 = 19.0;
 /// 导航栏展开态宽度（生产、画廊与无头测试共用）。
-pub(crate) const NAV_WIDTH_EXPANDED: f32 = 164.0;
+pub(crate) const NAV_WIDTH_EXPANDED: f32 = 188.0;
 /// 导航栏折叠态宽度。
 pub(crate) const NAV_WIDTH_COLLAPSED: f32 = 56.0;
 /// 线宽（viewBox 单位，1:1 对齐定稿 SVG `stroke-width="1.75"`）。
@@ -279,10 +279,12 @@ pub(crate) fn paint_nav_icon(painter: &egui::Painter, rect: Rect, icon: NavIcon,
     draw_icon(&brush, icon);
 }
 
-/// 解析导航图标/文字前景色：柔和底上的选中项与悬停项使用主文本色。
+/// 选中图标使用主题强调色。
 #[inline]
 pub(crate) fn nav_icon_color(selected: bool, hovered: bool) -> Color32 {
-    if selected || hovered {
+    if selected {
+        palette::accent()
+    } else if hovered {
         palette::TEXT_PRIMARY
     } else {
         palette::TEXT_SECONDARY
@@ -349,25 +351,68 @@ fn paint_collapsed_badge(ui: &egui::Ui, button: Rect, count: usize) {
 // 展开与折叠导航共用状态底色和强调条
 // ============================================================================
 
-fn paint_nav_background(ui: &egui::Ui, rect: Rect, response: &egui::Response, selected: bool) {
+fn paint_nav_background(
+    ui: &egui::Ui,
+    rect: Rect,
+    response: &egui::Response,
+    selected: bool,
+) -> (egui::Painter, Color32, Color32) {
     use super::motion::{animate_bool, ease_out_cubic, MotionTokens};
+    use super::widgets::lerp_color;
     let tween = |key, value, duration| {
-        ease_out_cubic(animate_bool(ui.ctx(), response.id.with(key), value, duration))
+        ease_out_cubic(animate_bool(
+            ui.ctx(),
+            response.id.with(key),
+            value,
+            duration,
+        ))
     };
     let hover = tween("hover", response.hovered(), MotionTokens::HOVER_SEC);
-    let press = tween("press", response.is_pointer_button_down_on(), MotionTokens::PRESS_SEC);
+    let press = tween(
+        "press",
+        response.is_pointer_button_down_on(),
+        MotionTokens::PRESS_SEC,
+    );
     let selection = tween("selected", selected, MotionTokens::SELECTION_SEC);
-    let alpha = (34. * selection + 16. * hover + 18. * press).round() as u8;
-    if alpha > 0 {
-        ui.painter().rect_filled(rect.shrink(press), Rounding::same(4.), palette::accent_soft(alpha));
+    let rect = rect.shrink(press * 0.8);
+    if hover > 0. {
+        ui.painter().rect_filled(
+            rect,
+            6.,
+            palette::tint(palette::BG_CARD, (255. * hover) as u8),
+        );
     }
     if selection > 0. {
-        let bar = Rect::from_center_size(
-            Pos2::new(rect.left() + 1.5, rect.center().y),
-            Vec2::new(3., (rect.height() - 10.) * selection),
+        let alpha = (255. * selection) as u8;
+        ui.painter().rect(
+            rect,
+            6.,
+            palette::tint(palette::BG_CARD_ALT, alpha),
+            Stroke::new(
+                1.,
+                palette::tint(
+                    Color32::WHITE,
+                    (palette::BORDER_SUBTLE.a() as f32 * selection) as u8,
+                ),
+            ),
         );
-        ui.painter().rect_filled(bar, Rounding::same(1.), palette::accent_soft((255. * selection) as u8));
+        let bar = Rect::from_center_size(
+            Pos2::new(rect.left() + 1.25, rect.center().y),
+            Vec2::new(2.5, (rect.height() - 10.) * selection),
+        );
+        ui.painter()
+            .rect_filled(bar, 1.25, palette::tint(palette::accent(), alpha));
     }
+    let idle = lerp_color(
+        nav_icon_color(false, false),
+        nav_icon_color(false, true),
+        hover,
+    );
+    let icon = lerp_color(idle, nav_icon_color(true, false), selection);
+    let text = lerp_color(idle, palette::TEXT_PRIMARY, selection);
+    let mut painter = ui.painter().clone();
+    painter.multiply_opacity(0.8 + 0.2 * hover.max(selection));
+    (painter, icon, text)
 }
 
 /// 折叠态图标按钮（`40×36`）。
@@ -379,11 +424,9 @@ pub(crate) fn collapsed_nav_button(
     badge: Option<usize>,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(40.0, 36.0), Sense::click());
-    paint_nav_background(ui, rect, &response, selected);
-
-    let icon_col = nav_icon_color(selected, response.hovered());
+    let (painter, icon_col, _) = paint_nav_background(ui, rect, &response, selected);
     paint_nav_icon(
-        ui.painter(),
+        &painter,
         collapsed_icon_rect(rect, badge.is_some()),
         icon,
         icon_col,
@@ -399,6 +442,7 @@ pub(crate) fn collapsed_nav_button(
 }
 
 /// 展开态导航按钮（`height 36px`，左侧 19×19 图标 + 标签 + 右侧静态蓝色角标）。
+#[allow(dead_code)]
 pub(crate) fn expanded_nav_button(
     ui: &mut egui::Ui,
     icon: NavIcon,
@@ -406,46 +450,52 @@ pub(crate) fn expanded_nav_button(
     selected: bool,
     badge: Option<&str>,
 ) -> egui::Response {
-    let w = ui.available_width().max(110.0);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
-    paint_nav_background(ui, rect, &response, selected);
+    expanded_nav_button_fade(ui, icon, label, selected, badge, 1.)
+}
 
-    let fg = nav_icon_color(selected, response.hovered());
+pub(crate) fn expanded_nav_button_fade(
+    ui: &mut egui::Ui,
+    icon: NavIcon,
+    label: &str,
+    selected: bool,
+    badge: Option<&str>,
+    text_alpha: f32,
+) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, 36.), Sense::click());
+    let (icon_painter, icon_fg, fg) = paint_nav_background(ui, rect, &response, selected);
     let icon_rect = Rect::from_center_size(
-        Pos2::new(rect.min.x + 19.5, rect.center().y),
+        Pos2::new(rect.min.x + 20., rect.center().y),
         Vec2::splat(NAV_ICON_SIZE),
     );
-    paint_nav_icon(ui.painter(), icon_rect, icon, fg);
-
-    let badge_width = badge.map_or(0., |s| {
+    paint_nav_icon(&icon_painter, icon_rect, icon, icon_fg);
+    let mut painter = ui.painter().with_clip_rect(rect);
+    painter.multiply_opacity(text_alpha);
+    let badge_width = badge.filter(|_| w > 86.).map_or(0., |s| {
         let font = semibold_font(ui.ctx(), 10.);
         let color = palette::contrast_text_on(BADGE_BLUE);
-        let text = ui.painter().layout_no_wrap(s.into(), font, color);
+        let text = painter.layout_no_wrap(s.into(), font, color);
         let width = (text.size().x + 10.).max(18.);
         let center = Pos2::new(rect.right() - 8. - width * 0.5, rect.center().y);
         let pill = Rect::from_center_size(center, Vec2::new(width, 18.));
-        ui.painter().rect_filled(pill, 9., BADGE_BLUE);
-        ui.painter().galley(center - text.size() * 0.5, text, color);
+        painter.rect_filled(pill, 9., BADGE_BLUE);
+        painter.galley(center - text.size() * 0.5, text, color);
         width + 5.
     });
-    let mut content = ui.child_ui(
-        Rect::from_min_max(
-            Pos2::new(rect.min.x + 36.0, rect.min.y),
-            Pos2::new(rect.max.x - 8.0 - badge_width, rect.max.y),
-        ),
-        Layout::left_to_right(Align::Center),
-        None,
-    );
-    let mut text = RichText::new(label).size(12.5).color(fg);
-    if selected {
-        text = text.bold();
+    if text_alpha > 0. && w > 44. + badge_width {
+        let bounds = Rect::from_min_max(
+            Pos2::new(rect.min.x + 36., rect.min.y),
+            Pos2::new(rect.max.x - 8. - badge_width, rect.max.y),
+        );
+        let font = if selected {
+            semibold_font(ui.ctx(), type_scale::BODY)
+        } else {
+            egui::FontId::proportional(type_scale::BODY)
+        };
+        painter.set_clip_rect(bounds.intersect(ui.clip_rect()));
+        painter.text(bounds.left_center(), Align2::LEFT_CENTER, label, font, fg);
     }
-    content.add(egui::Label::new(text).truncate().selectable(false));
-
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 // ============================================================================
@@ -462,21 +512,13 @@ pub(crate) const NAV_TOGGLE_SIZE: f32 = 28.0;
 pub(crate) fn nav_toggle_button(ui: &mut egui::Ui, lang: UiLang) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(NAV_TOGGLE_SIZE), Sense::click());
     let hovered = response.hovered();
-    ui.painter().rect_filled(
-        rect,
-        Rounding::same(7.0),
-        if hovered {
-            palette::BG_CARD_ALT
-        } else {
-            palette::BG_CARD
-        },
-    );
-    ui.painter()
-        .rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.0, palette::BORDER));
+    if hovered {
+        ui.painter().rect_filled(rect, 4., palette::BG_HOVER);
+    }
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
-            Rounding::same(7.0),
+            Rounding::same(4.0),
             Stroke::new(1.5, palette::border_accent()),
         );
     }
@@ -604,8 +646,8 @@ mod tests {
 
     #[test]
     fn test_nav_icon_color_follows_state() {
-        assert_eq!(nav_icon_color(true, false), palette::TEXT_PRIMARY);
-        assert_eq!(nav_icon_color(true, true), palette::TEXT_PRIMARY);
+        assert_eq!(nav_icon_color(true, false), palette::accent());
+        assert_eq!(nav_icon_color(true, true), palette::accent());
         assert_eq!(nav_icon_color(false, true), palette::TEXT_PRIMARY);
         assert_eq!(nav_icon_color(false, false), palette::TEXT_SECONDARY);
     }

@@ -600,6 +600,8 @@ fn generate_f1_visual_verification() {
         })
         .collect();
     let total_score: f64 = timeline.iter().map(|b| f64::from(b.score_delta)).sum();
+    let total_fired: u32 = timeline.iter().map(|b| b.shots_fired).sum();
+    let total_hit: u32 = timeline.iter().map(|b| b.shots_hit).sum();
     let s1_pts: f64 = timeline[0..20].iter().map(|b| f64::from(b.score_delta)).sum();
     let s2_pts: f64 = timeline[20..40].iter().map(|b| f64::from(b.score_delta)).sum();
     let s3_pts: f64 = timeline[40..60].iter().map(|b| f64::from(b.score_delta)).sum();
@@ -632,6 +634,8 @@ fn generate_f1_visual_verification() {
         chart_clock,
         summary: crate::types::OfficialPerfSummary {
             official_score: total_score as f32,
+            official_shots_fired: total_fired,
+            official_shots_hit: total_hit,
             duration_sec: 60.0,
             perf_file_matched: true,
             ..Default::default()
@@ -939,6 +943,8 @@ fn generate_dual_mode_verification() {
         })
         .collect();
     let total_score: f64 = timeline.iter().map(|b| f64::from(b.score_delta)).sum();
+    let total_fired: u32 = timeline.iter().map(|b| b.shots_fired).sum();
+    let total_hit: u32 = timeline.iter().map(|b| b.shots_hit).sum();
     let s1_pts: f64 = timeline[0..20].iter().map(|b| f64::from(b.score_delta)).sum();
     let s2_pts: f64 = timeline[20..40].iter().map(|b| f64::from(b.score_delta)).sum();
     let s3_pts: f64 = timeline[40..60].iter().map(|b| f64::from(b.score_delta)).sum();
@@ -971,6 +977,8 @@ fn generate_dual_mode_verification() {
         chart_clock,
         summary: crate::types::OfficialPerfSummary {
             official_score: total_score as f32,
+            official_shots_fired: total_fired,
+            official_shots_hit: total_hit,
             duration_sec: 60.0,
             perf_file_matched: true,
             ..Default::default()

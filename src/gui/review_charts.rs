@@ -137,92 +137,84 @@ pub(super) fn click_verdict(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: U
     );
 }
 
+fn landing_pills(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: UiLang) {
+    let ilc = &r.flick_kinetics.initial_landing_classification_pct;
+    let parts = [
+        (tr(lang, "一步到位", "On-Target"), ilc.on_target_initial, palette::GREEN),
+        (tr(lang, "过冲", "Overshoot"), ilc.overshoot, palette::RED),
+        (tr(lang, "不足", "Undershoot"), ilc.undershoot, palette::AMBER),
+    ];
+    if r.flick_kinetics.total_flicks_analyzed == 0 || !parts.iter().any(|p| p.1 > 0.) {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(tr(lang, "初落点", "Initial landing")).size(11.5).color(palette::TEXT_SECONDARY));
+        for (name, pct, color) in parts {
+            render_mini_pill(ui, &format!("{name} {pct:.1}%"), color);
+        }
+    });
+}
+
+/// 单局角标与旧档时机提示共用计数来源，缺少证据时保留空值。
+pub(super) fn recorded_misses(report: &AiCoachSessionReport) -> Option<u64> {
+    let ic = &report.session_meta.integrity_check;
+    let counts = if ic.official_shots_fired > 0 {
+        Some((ic.official_shots_fired, ic.official_shots_hit))
+    } else if ic.telemetry_shots_fired > 0 {
+        Some((ic.telemetry_shots_fired, ic.telemetry_shots_hit))
+    } else {
+        None
+    };
+    counts.and_then(|(shots, hits)| shots.checked_sub(hits))
+        .map(u64::from)
+        .or_else(|| (!report.shot_events.is_empty()).then(|| {
+            report.shot_events.iter().filter(|s| !s.is_hit).count() as u64
+        }))
+}
+
 pub(super) fn miss_bar(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: UiLang) {
     let b = &r.flick_kinetics.miss_timing_breakdown;
     if b.total_misses_analyzed == 0 {
         if !is_beam_tick_session(r) {
-            let ic = &r.session_meta.integrity_check;
-            let actual_misses = r
-                .shot_events
-                .iter()
-                .filter(|s| !s.is_hit)
-                .count()
-                .max(ic.official_shots_fired.saturating_sub(ic.official_shots_hit) as usize);
-            if actual_misses == 0 && (r.overall_summary.kills_total > 0 || !r.shot_events.is_empty())
-            {
+            let actual_misses = recorded_misses(r);
+            if actual_misses == Some(0) {
                 ui.horizontal_wrapped(|ui| {
                     render_mini_pill(
                         ui,
                         tr(
                             lang,
-                            "开火时机完美 · 0 空枪失误",
-                            "Perfect Shot Timing · 0 Misses",
+                            "本局无空枪",
+                            "No misses recorded",
                         ),
                         palette::GREEN,
                     );
                 });
-            } else if actual_misses > 0 {
+            } else if let Some(actual_misses) = actual_misses {
                 ui.horizontal_wrapped(|ui| {
                     render_mini_pill(
                         ui,
                         tr(
                             lang,
-                            "旧版存档 · 需 v1.3.4 新对局采集",
-                            "Legacy Save · Needs v1.3.4 Run",
+                            "缺少时机分类",
+                            "Timing unavailable",
                         ),
                         palette::TEXT_MUTED,
                     );
                     ui.label(
                         RichText::new(match lang {
                             UiLang::Zh => format!(
-                                "本局共 {actual_misses} 发脱靶，旧版未记录逐帧入靶时机分类。"
+                                "本局共 {actual_misses} 发脱靶，没有可用的逐帧入靶时机分类。"
                             ),
                             UiLang::En => format!(
-                                "{actual_misses} misses in this run; legacy save lacks frame-level click timing."
+                                "Timing data is unavailable for the {actual_misses} misses in this run."
                             ),
                         })
                         .size(11.5)
                         .color(palette::TEXT_SECONDARY),
                     );
                 });
-                if r.flick_kinetics.total_flicks_analyzed > 0 {
-                    let ilc = &r.flick_kinetics.initial_landing_classification_pct;
-                    ui.add_space(4.0);
-                    proportion_bar(
-                        ui,
-                        &[
-                            (ilc.on_target_initial, palette::GREEN),
-                            (ilc.overshoot, palette::RED),
-                            (ilc.undershoot, palette::AMBER),
-                        ],
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        render_mini_pill(
-                            ui,
-                            &format!(
-                                "{} {:.1}%",
-                                tr(lang, "一步到位", "On-Target"),
-                                ilc.on_target_initial
-                            ),
-                            palette::GREEN,
-                        );
-                        render_mini_pill(
-                            ui,
-                            &format!("{} {:.1}%", tr(lang, "过冲", "Overshoot"), ilc.overshoot),
-                            palette::RED,
-                        );
-                        render_mini_pill(
-                            ui,
-                            &format!(
-                                "{} {:.1}%",
-                                tr(lang, "不足", "Undershoot"),
-                                ilc.undershoot
-                            ),
-                            palette::AMBER,
-                        );
-                    });
-                }
             }
+            landing_pills(ui, r, lang);
         }
         return;
     }
@@ -230,8 +222,8 @@ pub(super) fn miss_bar(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: UiLang
         ui.label(
             RichText::new(tr(
                 lang,
-                "空枪开火时机三分类（为什么没打中）",
-                "Shot Timing Miss Breakdown (Why You Missed)",
+                "空枪开火时机三分类",
+                "Miss timing breakdown",
             ))
             .size(13.5)
             .bold()
@@ -247,45 +239,37 @@ pub(super) fn miss_bar(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: UiLang
             palette::AMBER,
         );
     });
-    proportion_bar(
-        ui,
-        &[
-            (b.early_click_pct, palette::AMBER),
-            (b.late_click_pct, palette::VIOLET),
-            (b.trajectory_miss_pct, palette::RED),
-        ],
-    );
-    ui.horizontal_wrapped(|ui| {
-        render_mini_pill(
-            ui,
-            &format!(
-                "{} {:.0}% ({:.0} ms)",
-                tr(lang, "早按抢射", "Early Click"),
-                b.early_click_pct,
-                b.avg_early_lead_ms
-            ),
-            palette::AMBER,
-        );
-        render_mini_pill(
-            ui,
-            &format!(
-                "{} {:.0}% ({:.0} ms)",
-                tr(lang, "晚按滑过", "Late Click"),
-                b.late_click_pct,
-                b.avg_late_lag_ms
-            ),
-            palette::VIOLET,
-        );
-        render_mini_pill(
-            ui,
-            &format!(
-                "{} {:.0}%",
-                tr(lang, "轨迹偏离", "Off-Target Trajectory"),
-                b.trajectory_miss_pct
-            ),
-            palette::RED,
-        );
-    });
+    for (label, pct, offset, color) in [
+        (tr(lang, "早按抢射", "Early click"), b.early_click_pct, Some(b.avg_early_lead_ms), palette::AMBER),
+        (tr(lang, "晚按滑过", "Late click"), b.late_click_pct, Some(b.avg_late_lag_ms), palette::VIOLET),
+        (tr(lang, "轨迹偏离", "Off target"), b.trajectory_miss_pct, None, palette::RED),
+    ] {
+        let compact = ui.available_width() < 274.;
+        let h = if compact { 26. } else { 18. };
+        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+        let painter = ui.painter();
+        let text = match offset.filter(|_| pct > 0.) {
+            Some(ms) => format!("{ms:.0} ms  ·  {pct:.1}%"),
+            None => format!("{pct:.1}%"),
+        };
+        let font = FontId::proportional(11.);
+        let y = row.top() + 9.;
+        painter.text(Pos2::new(row.left(), y), Align2::LEFT_CENTER, label, font.clone(), palette::TEXT_SECONDARY);
+        painter.text(Pos2::new(row.right(), y), Align2::RIGHT_CENTER, text, font, palette::TEXT_PRIMARY);
+        let track = if compact {
+            Rect::from_min_size(row.left_bottom() - Vec2::new(0., 6.), Vec2::new(row.width(), 5.))
+        } else {
+            Rect::from_min_max(row.left_center() + Vec2::new(68., -2.5),
+                               row.right_center() + Vec2::new(-106., 2.5))
+        };
+        if track.width() > 0. {
+            painter.rect_filled(track, 2.5, palette::BG_CANVAS);
+            if pct > 0. {
+                let size = Vec2::new(track.width() * (pct / 100.).min(1.), track.height());
+                painter.rect_filled(Rect::from_min_size(track.min, size), 2.5, color);
+            }
+        }
+    }
 }
 
 pub(super) fn tracking_card(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: UiLang) {
@@ -313,7 +297,7 @@ pub(super) fn tracking_card(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: U
                 ui,
                 &[
                     (on_pct, palette::GREEN),
-                    (off_pct, palette::AMBER.linear_multiply(0.35)),
+                    (off_pct, palette::tint(palette::AMBER, 89)),
                 ],
             );
             ui.horizontal_wrapped(|ui| {
@@ -517,8 +501,12 @@ pub(super) fn tracking_card(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: U
     });
 }
 
+pub(super) fn sampled_fov_grid(grid: Option<&FovZoneHeatmapGrid>) -> Option<&FovZoneHeatmapGrid> {
+    grid.filter(|g| g.cells.len() == 15 && g.cells.iter().any(|cell| cell.shots > 0))
+}
+
 pub(super) fn fov_verdict(grid: Option<&FovZoneHeatmapGrid>, lang: UiLang) -> String {
-    let Some(g) = grid.filter(|g| g.cells.len() == 15) else {
+    let Some(g) = sampled_fov_grid(grid) else {
         return tr(
             lang,
             "这局没有目标起动角距样本。",
@@ -554,8 +542,9 @@ pub(super) fn fov_verdict(grid: Option<&FovZoneHeatmapGrid>, lang: UiLang) -> St
         tr(lang, "偏右", "right"),
         tr(lang, "右缘", "far right"),
     ];
+    let source = if g.estimated { tr(lang, "含估算 · ", "Estimated · ") } else { "" };
     format!(
-        "{} {:.0} ms · {} {:.0} ms (Δ {:+.0} ms) · {} {} / {}",
+        "{source}{} {:.0} ms · {} {:.0} ms (Δ {:+.0} ms) · {} {} / {}",
         tr(lang, "中央起动", "Center"),
         g.center_ttfm_ms,
         tr(lang, "外围起动", "Periphery"),
@@ -573,7 +562,7 @@ pub(super) fn fov_grid(
     metric: &mut usize,
     lang: UiLang,
 ) {
-    let Some(g) = grid.filter(|g| g.cells.len() == 15) else {
+    let Some(g) = sampled_fov_grid(grid) else {
         ui.label(tr(lang, "没有视野分区数据。", "No FOV data."));
         return;
     };
@@ -732,7 +721,7 @@ pub(super) fn fov_grid(
             (palette::GREEN, good),
             (palette::AMBER, fair),
             (palette::RED, weak),
-            (palette::accent(), tr(lang, "青蓝框: 中央视野", "Cyan border: Center")),
+            (palette::accent(), tr(lang, "强调框为中央视野", "Outline: Center")),
             (palette::TEXT_MUTED, tr(lang, "— 无样本", "— No data")),
         ] {
             ui.label(RichText::new(format!("● {txt}")).size(10.5).color(col));
@@ -823,7 +812,7 @@ pub(super) fn render_core_conclusions_card(
     };
 
     show_card(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.spacing_mut().item_spacing.y = 6.;
 
         // 1. 顶栏：主标题 + 局型胶囊（不与顶部 Hero 横幅重复总评/首条短板）
         let render_heading = |ui: &mut egui::Ui| {
@@ -871,46 +860,18 @@ pub(super) fn render_core_conclusions_card(
         // 2. 客观核心图条（自动按点击 / 跟枪 / 光束转火切换；旧存档走诚实降级展示）
         if !is_beam {
             let b = &report.flick_kinetics.miss_timing_breakdown;
+            let ic = &report.session_meta.integrity_check;
             let has_misses_or_shots = b.total_misses_analyzed > 0
-                || report.overall_summary.kills_total > 0
+                || report.flick_kinetics.total_flicks_analyzed > 0
+                || ic.official_shots_fired > 0 || ic.telemetry_shots_fired > 0
                 || !report.shot_events.is_empty();
             if has_misses_or_shots {
                 show_inset(ui, |ui| {
                     miss_bar(ui, report, lang);
                 });
             }
-            if b.total_misses_analyzed > 0 && report.flick_kinetics.total_flicks_analyzed > 0 {
-                let ilc = &report.flick_kinetics.initial_landing_classification_pct;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(tr(lang, "初落点:", "Initial landing:"))
-                            .size(11.5)
-                            .color(palette::TEXT_SECONDARY),
-                    );
-                    render_mini_pill(
-                        ui,
-                        &format!(
-                            "{} {:.1}%",
-                            tr(lang, "一步到位", "On-Target"),
-                            ilc.on_target_initial
-                        ),
-                        palette::GREEN,
-                    );
-                    render_mini_pill(
-                        ui,
-                        &format!("{} {:.1}%", tr(lang, "过冲", "Overshoot"), ilc.overshoot),
-                        palette::RED,
-                    );
-                    render_mini_pill(
-                        ui,
-                        &format!(
-                            "{} {:.1}%",
-                            tr(lang, "不足", "Undershoot"),
-                            ilc.undershoot
-                        ),
-                        palette::AMBER,
-                    );
-                });
+            if b.total_misses_analyzed > 0 {
+                landing_pills(ui, report, lang);
             }
 
             let f = &report.reaction_time_funnel_ms;
@@ -951,7 +912,7 @@ pub(super) fn render_core_conclusions_card(
             let t = &report.tracking_analysis;
             show_inset(ui, |ui| {
                 if t.core_tracking_pct + t.edge_tracking_pct > 0.0 {
-                    ui.strong(tr(lang, "跟枪驻留与重捕", "Tracking Hold & Recovery"));
+                    ui.label(RichText::new(tr(lang, "跟枪驻留与重捕", "Tracking Hold & Recovery")).bold());
                     proportion_bar(
                         ui,
                         &[
@@ -1008,11 +969,11 @@ pub(super) fn render_core_conclusions_card(
                     let on_pct = t.time_on_target_pct.clamp(0.0, 100.0);
                     let off_pct = (100.0 - on_pct).max(0.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong(tr(
+                        ui.label(RichText::new(tr(
                             lang,
                             "跟枪在靶与同步表现（旧版存档）",
                             "Tracking On-Target & Sync (Legacy Save)",
-                        ));
+                        )).bold());
                         render_mini_pill(
                             ui,
                             tr(lang, "旧版存档", "Legacy Save"),
@@ -1023,7 +984,7 @@ pub(super) fn render_core_conclusions_card(
                         ui,
                         &[
                             (on_pct, palette::GREEN),
-                            (off_pct, palette::AMBER.linear_multiply(0.35)),
+                            (off_pct, palette::tint(palette::AMBER, 89)),
                         ],
                     );
                     ui.horizontal_wrapped(|ui| {
@@ -1078,13 +1039,7 @@ pub(super) fn render_core_conclusions_card(
         }
 
         // 3. 5×3 屏幕视野偏心区（默认折叠仅保留一句话结论，点击展开 15 格表）
-        if !is_fov_mode
-            && report
-                .accuracy_heatmap
-                .fov_zone_grid
-                .as_ref()
-                .is_some_and(|g| g.cells.len() == 15)
-        {
+        if !is_fov_mode && sampled_fov_grid(report.accuracy_heatmap.fov_zone_grid.as_ref()).is_some() {
             show_inset(ui, |ui| {
                 let fov_headline = fov_verdict(report.accuracy_heatmap.fov_zone_grid.as_ref(), lang);
                 let expand_id = ui.make_persistent_id("home_core_card_fov_expanded");
@@ -1093,8 +1048,8 @@ pub(super) fn render_core_conclusions_card(
                     ui.label(
                         RichText::new(tr(
                             lang,
-                            "屏幕视野偏心区表现 (5×3 FOV Zones)",
-                            "Screen FOV Zone Heatmap (5×3)",
+                            "视野分布 (5×3 FOV)",
+                            "FOV zones (5×3)",
                         ))
                         .size(13.5)
                         .bold()
@@ -1262,9 +1217,7 @@ pub(super) fn render_core_conclusions_card(
         }
 
         // 6. 底部快捷操作栏（分隔线 + 统一样式紧凑胶囊按钮）
-        ui.add_space(6.0);
         crate::gui::widgets::hairline_h(ui);
-        ui.add_space(6.0);
         let pill_btn = |text: &str| {
             egui::Button::new(RichText::new(text).size(11.5).color(palette::TEXT_PRIMARY))
                 .fill(palette::BG_CARD_ALT)
@@ -1273,20 +1226,25 @@ pub(super) fn render_core_conclusions_card(
         };
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            if !ctx_state.is_aggregated_view && ctx_state.replay.is_some_and(|seq| seq.is_playable())
+                && ui.add(pill_btn(tr(lang, "前往回放复盘 →", "Review replay →"))).clicked()
+            {
+                *ctx_state.requested_tab = Some(ActiveTabId::Replay);
+            }
             if ui
                 .add(pill_btn(tr(lang, "六维评分详情 →", "Rating details →")))
                 .clicked()
             {
                 *ctx_state.requested_rating_page = true;
             }
-            if (!is_beam || is_tracking)
+            if !ctx_state.is_simple_mode && (!is_beam || is_tracking)
                 && ui
                     .add(pill_btn(tr(lang, "反应 & 动力学 →", "Reaction & Kinetics →")))
                     .clicked()
             {
                 *ctx_state.requested_tab = Some(ActiveTabId::ReactionFitts);
             }
-            if ui
+            if !ctx_state.is_simple_mode && ui
                 .add(pill_btn(tr(lang, "平滑 & 疲劳 →", "Smoothness & Fatigue →")))
                 .clicked()
             {
@@ -1299,6 +1257,30 @@ pub(super) fn render_core_conclusions_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heatmap_missing_evidence_is_not_treated_as_zero_misses_or_a_sampled_grid() {
+        let mut report = AiCoachSessionReport::default();
+        report.overall_summary.kills_total = 3;
+        assert_eq!(recorded_misses(&report), None);
+        report.shot_events.push(crate::types::ShotEventRecord { is_hit: false, ..Default::default() });
+        assert_eq!(recorded_misses(&report), Some(1));
+        report.session_meta.integrity_check.telemetry_shots_fired = 12;
+        report.session_meta.integrity_check.telemetry_shots_hit = 9;
+        assert_eq!(recorded_misses(&report), Some(3));
+        report.session_meta.integrity_check.official_shots_fired = 12;
+        report.session_meta.integrity_check.official_shots_hit = 12;
+        assert_eq!(recorded_misses(&report), Some(0));
+
+        let mut grid = FovZoneHeatmapGrid::default();
+        grid.cells.resize(15, Default::default());
+        assert!(sampled_fov_grid(Some(&grid)).is_none());
+        grid.cells[7].shots = 1;
+        assert!(sampled_fov_grid(Some(&grid)).is_some());
+        grid.cells.pop();
+        assert!(sampled_fov_grid(Some(&grid)).is_none());
+    }
+
     /// 以两种语言和两种宽度走实际绘图入口，并验证文字与网格均在面板内。
     #[test]
     fn tracking_card_distinguishes_zero_gain_from_no_gain_sample() {

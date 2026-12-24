@@ -53,22 +53,17 @@ impl Metric {
     fn color(self) -> Color32 {
         match self {
             Score => palette::accent(),
-            Accuracy => Color32::from_rgb(150, 237, 238),
+            Accuracy => palette::ACC_CYAN,
             Spm => Color32::from_rgb(253, 164, 76),
-            Rate => Color32::from_rgb(244, 122, 198),
-            View => Color32::from_rgb(245, 105, 90),
-            Prior => Color32::from_rgb(178, 221, 255),
-            Cumulative => Color32::LIGHT_GRAY,
+            Rate => palette::CURVE_RATE_PINK,
+            View => palette::CURVE_VIEW_RED,
+            Prior => palette::CURVE_PRIOR_BLUE,
+            Cumulative => palette::CURVE_CUMUL_SLATE,
         }
     }
 }
-pub(super) fn controls(
-    ui: &mut egui::Ui,
-    s: &mut PerfCurveUiState,
-    l: UiLang,
-) -> (bool, Option<Metric>) {
+pub(super) fn presets(ui: &mut egui::Ui, s: &mut PerfCurveUiState, l: UiLang) -> bool {
     let mut changed = false;
-    let mut focus = None;
     ui.horizontal_wrapped(|ui| {
         ui.weak(tr(l, "曲线预设", "Presets"));
         for (label, items) in [
@@ -85,31 +80,124 @@ pub(super) fn controls(
             }
         }
     });
+    s.extra.hide_score = !s.show_score;
+    changed
+}
+
+// Exercise the same controls together without needing a popup in the interaction harness.
+#[cfg(test)]
+fn controls(ui: &mut egui::Ui, s: &mut PerfCurveUiState, l: UiLang) -> (bool, Option<Metric>) {
+    let preset = presets(ui, s, l);
+    let (changed, focus) = legend(ui, s, l);
+    (preset || changed, focus)
+}
+
+pub(super) fn legend(
+    ui: &mut egui::Ui,
+    s: &mut PerfCurveUiState,
+    l: UiLang,
+) -> (bool, Option<Metric>) {
+    let mut changed = false;
+    let mut focus = None;
     let mouse = !ui.input(|i| i.any_touches());
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(9., 4.);
-        for m in [Score, Accuracy, Spm, Rate, View, Prior, Cumulative] {
+        ui.spacing_mut().item_spacing = egui::vec2(3., 3.);
+        for m in [Score, Spm, Accuracy, Cumulative, Prior, Rate, View] {
             let on = m.flag(s);
-            let resp = ui.checkbox(
-                on,
-                egui::RichText::new(m.label(l)).color(if *on {
+            let fg = if *on {
+                palette::TEXT_PRIMARY
+            } else {
+                palette::TEXT_MUTED
+            };
+            let label =
+                ui.painter()
+                    .layout_no_wrap(m.label(l).into(), egui::FontId::proportional(11.), fg);
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(label.size().x + 25., 23.), egui::Sense::click());
+            if *on || resp.hovered() {
+                ui.painter().rect(
+                    rect.shrink(0.5),
+                    5.,
+                    palette::BG_CARD,
+                    Stroke::new(1., palette::BORDER_SUBTLE),
+                );
+            }
+            let center = rect.left_center() + egui::vec2(10., 0.);
+            ui.painter().rect_filled(
+                Rect::from_center_size(center, egui::vec2(7., 7.)),
+                2.,
+                if *on {
                     m.color()
                 } else {
-                    palette::TEXT_MUTED
-                }),
+                    palette::tint(m.color(), 100)
+                },
             );
-            changed |= resp.changed();
+            ui.painter()
+                .galley(center + egui::vec2(8., -label.size().y * 0.5), label, fg);
+            if resp.clicked() {
+                *on = !*on;
+                changed = true;
+            }
             if mouse && resp.hovered() && *on {
                 focus = Some(m);
             }
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
-        if s.extra.fire_rate || s.extra.view_speed {
-            changed |= ui
-                .checkbox(
-                    &mut s.extra.full_aux_range,
-                    tr(l, "辅助轴全量程", "Full auxiliary axes"),
+        if s.mode == super::ScoreCurveMode::Performance {
+            let (low, _) = super::pace_label(l, super::Pace::Below);
+            let (mid, _) = super::pace_label(l, super::Pace::Near);
+            let (high, _) = super::pace_label(l, super::Pace::Above);
+            let txt = |t: &str| {
+                ui.painter().layout_no_wrap(
+                    t.to_owned(),
+                    egui::FontId::proportional(10.),
+                    palette::TEXT_SECONDARY,
                 )
-                .changed();
+            };
+            let (a, b) = (txt(low), txt(high));
+            let w = a.size().x + b.size().x + 76.;
+            let free = ui.available_size_before_wrap().x;
+            if free > w + 5. {
+                ui.add_space(free - w - 4.);
+            }
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 23.), egui::Sense::hover());
+            let x = r.left() + a.size().x + 6.;
+            let y = r.center().y;
+            ui.painter().galley(
+                egui::pos2(r.left(), y - a.size().y / 2.),
+                a,
+                palette::TEXT_SECONDARY,
+            );
+            ui.painter().galley(
+                egui::pos2(x + 70., y - b.size().y / 2.),
+                b,
+                palette::TEXT_SECONDARY,
+            );
+            for i in 0..64 {
+                let t = i as f32 / 32.;
+                let c = if t < 1. {
+                    super::lerp_color(palette::PACE_YELLOW, palette::PACE_GREEN, t)
+                } else {
+                    super::lerp_color(palette::PACE_GREEN, palette::RECORD_PURPLE, t - 1.)
+                };
+                ui.painter().rect_filled(
+                    Rect::from_min_size(egui::pos2(x + i as f32, y + 5.), egui::vec2(1.2, 3.)),
+                    0.,
+                    c,
+                );
+            }
+            ui.painter().text(
+                egui::pos2(x + 32., y - 4.),
+                egui::Align2::CENTER_CENTER,
+                mid,
+                egui::FontId::proportional(9.),
+                palette::TEXT_SECONDARY,
+            );
+            resp.on_hover_text(tr(
+                l,
+                "灰色表示样本不足",
+                "Gray indicates insufficient data",
+            ));
         }
     });
     s.extra.hide_score = !s.show_score;
