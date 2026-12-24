@@ -59,6 +59,7 @@ pub(crate) enum LocalFallbackReason {
         duration_ms: u32,
     },
     SegmentBoundsMismatch,
+    CountsOutsideOfficialClock,
     NonMonotonicOrAsyncOverflow,
     KillClockMismatch,
     InsufficientOfficialBins,
@@ -119,6 +120,11 @@ impl LocalFallbackReason {
                     "Too many local capture gaps ({invalid_ms}/{duration_ms}ms); fell back to official .perf"
                 ),
             },
+            Self::CountsOutsideOfficialClock => tr(
+                lang,
+                "对钟后计数落在官方有效对局之外，已回退官方 .perf",
+                "Clock alignment places counts outside official play time; using official .perf",
+            ).into(),
             Self::SegmentBoundsMismatch => tr(
                 lang,
                 "采样段起止与实际记录不符，已回退官方 .perf",
@@ -979,6 +985,21 @@ pub(crate) fn verify_and_project(
         (CountClockTier::CounterCorrelated, off)
     };
 
+    // A good clock fit and equal headline totals are not enough when a
+    // nonzero event would be dropped by the official bounds. An empty tail
+    // marker is harmless. Events exactly at 0 or T remain in the ledger.
+    let first = -f64::from(offset_ms);
+    let last = verified_end_s * 1000.0 - f64::from(offset_ms);
+    let opening_unknown = timeline.opening_baseline.fired > 0
+        && (first > 0.0 || f64::from(timeline.opening_baseline.first_live_ms) > last);
+    if opening_unknown
+        || (first > 0.0 && global_obs_at(timeline, first - 1.0) != (0, 0))
+        || (last < f64::from(timeline.duration_ms)
+            && global_obs_at(timeline, last) != global_obs_at(timeline, f64::from(timeline.duration_ms)))
+    {
+        return Err(LocalFallbackReason::CountsOutsideOfficialClock);
+    }
+
     Ok(project_local_counts(timeline, tier, offset_ms, verified_end_s))
 }
 
@@ -1481,5 +1502,29 @@ mod tests {
         let v = p.counts.iter().find(|v| (v.t - 5.).abs() < 1e-6).unwrap();
         assert_eq!(v.accuracy, Some(100.));
         assert!((v.end_s - v.start_s - 3.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clock_cannot_certify_counts_outside_official_play_time() {
+        for (off, event, kept) in [(50, 9990, false), (-50, 10, false), (50, 9950, true), (-50, 50, true)] {
+            let mut events = [(event, false), (200, true), (5000, true), (9400, true)];
+            events.sort_by_key(|e| e.0);
+            let mut samples = vec![CountDeltaTuple(0, 0, 0, 0)];
+            let (mut shots, mut hits) = (0, 0);
+            for (ms, hit) in events {
+                shots += 1;
+                hits += u32::from(hit);
+                samples.push(CountDeltaTuple(ms, shots, hits, 0));
+            }
+            samples.push(CountDeltaTuple(10000, shots, hits, 0));
+            let mut tl = simple_timeline(samples, 10000);
+            tl.clock.kill_timestamps_ms = vec![200, 5000, 9400];
+            let csv = tl.clock.kill_timestamps_ms.iter().map(|&ms| f64::from(ms) + f64::from(off)).collect();
+            let (row,path,report,replay,decoded,record) = mk_fixture(tl.clone(),vec![],3,csv);
+            let c = LocalCountContext { loaded_path: &path, report: &report, replay: &replay, record: &record };
+            let got = verify_and_project(&row, &decoded, c, &tl).map(|_| ());
+            let want = if kept { Ok(()) } else { Err(LocalFallbackReason::CountsOutsideOfficialClock) };
+            assert_eq!(got, want, "offset={off} event={event}");
+        }
     }
 }
