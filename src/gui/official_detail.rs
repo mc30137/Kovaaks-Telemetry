@@ -1120,6 +1120,27 @@ fn pace_label(lang: UiLang, pace: Pace) -> (&'static str, Color32) {
     }
 }
 
+/// 表现模式连续渐变色：相对同期均值越高越紫，越低越黄，接近均值过渡到绿色。
+fn performance_pace_color(p: &crate::gui::score_sectors::local_pace::LocalPacePoint) -> Color32 {
+    if p.insufficient.is_some() {
+        return palette::TEXT_MUTED;
+    }
+    let Some(pace) = p.pace else {
+        return palette::TEXT_MUTED;
+    };
+    if let (Some(cur), Some(mean)) = (p.current, p.mean) {
+        if cur.is_finite() && mean.is_finite() && p.margin.is_finite() && p.margin > 1e-9 {
+            let z = ((cur - mean) / (2.0 * p.margin)).clamp(-1.0, 1.0) as f32;
+            return if z < 0.0 {
+                lerp_color(palette::PACE_GREEN, palette::PACE_YELLOW, -z)
+            } else {
+                lerp_color(palette::PACE_GREEN, palette::RECORD_PURPLE, z)
+            };
+        }
+    }
+    pace_label(UiLang::En, pace).1
+}
+
 const BRIGHT_PURPLE: Color32 = Color32::from_rgb(196, 108, 255);
 const BLUE_VIOLET: Color32 = Color32::from_rgb(104, 102, 255);
 
@@ -1353,9 +1374,7 @@ fn paint_perf_curve_canvas(
             .filter(|p| p.sec == sec)
     };
     let color_for = |sec| {
-        let pace = local(sec)
-            .and_then(|p| p.pace)
-            .map_or(palette::TEXT_MUTED, |p| pace_label(lang, p).1);
+        let pace = local(sec).map_or(palette::TEXT_MUTED, performance_pace_color);
         lerp_color(accent, pace, mix * regular)
     };
     let record_alpha = (1. - mix) * regular;
@@ -1637,9 +1656,15 @@ fn paint_perf_curve_canvas(
                     if ca == cb {
                         p.line_segment([a, b], Stroke::new(2.2, ca));
                     } else {
-                        let mid = a.lerp(b, 0.5);
-                        p.line_segment([a, mid], Stroke::new(2.2, ca));
-                        p.line_segment([mid, b], Stroke::new(2.2, cb));
+                        const SUBSTEPS: usize = 6;
+                        for k in 0..SUBSTEPS {
+                            let t0 = k as f32 / SUBSTEPS as f32;
+                            let t1 = (k + 1) as f32 / SUBSTEPS as f32;
+                            p.line_segment(
+                                [a.lerp(b, t0), a.lerp(b, t1)],
+                                Stroke::new(2.2, lerp_color(ca, cb, (t0 + t1) * 0.5)),
+                            );
+                        }
                     }
                 }
             } else if let Some(&(only, color)) = pts.first() {
@@ -3498,6 +3523,37 @@ mod tests {
         assert_eq!(pending_count, 2, "S2 and S3 must stay Pending while S1 rolls: {texts:?}");
         assert!(texts.iter().any(|t| t.as_str() == "Rolling"));
         assert!(texts.iter().any(|t| t.contains("Not yet revealed")));
+    }
+
+    #[test]
+    fn performance_pace_color_is_continuous_yellow_green_purple_gradient() {
+        use crate::gui::score_sectors::{local_pace::LocalPacePoint, Pace};
+        let mk = |cur: f64, pace: Pace, insufficient: Option<LocalPaceReason>| LocalPacePoint {
+            sec: 10,
+            win_start: 8,
+            win_end: 13,
+            current: Some(cur),
+            mean: Some(100.0),
+            margin: 5.0,
+            prior_n: 5,
+            pace: Some(pace),
+            insufficient,
+        };
+        assert_eq!(performance_pace_color(&mk(100.0, Pace::Near, None)), palette::PACE_GREEN);
+        assert_eq!(performance_pace_color(&mk(110.0, Pace::Above, None)), palette::RECORD_PURPLE);
+        assert_eq!(performance_pace_color(&mk(125.0, Pace::Above, None)), palette::RECORD_PURPLE);
+        assert_eq!(performance_pace_color(&mk(90.0, Pace::Below, None)), palette::PACE_YELLOW);
+        assert_eq!(performance_pace_color(&mk(70.0, Pace::Below, None)), palette::PACE_YELLOW);
+        let mid_above = performance_pace_color(&mk(105.0, Pace::Above, None));
+        assert_ne!(mid_above, palette::PACE_GREEN);
+        assert_ne!(mid_above, palette::RECORD_PURPLE);
+        let mid_below = performance_pace_color(&mk(95.0, Pace::Below, None));
+        assert_ne!(mid_below, palette::PACE_GREEN);
+        assert_ne!(mid_below, palette::PACE_YELLOW);
+        assert_eq!(
+            performance_pace_color(&mk(105.0, Pace::Above, Some(LocalPaceReason::InsufficientHistory))),
+            palette::TEXT_MUTED
+        );
     }
 
 }
