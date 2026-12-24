@@ -26,7 +26,7 @@ use crate::gui::official_history::{
 use crate::gui::celebration::CelebrationFrame;
 use crate::gui::f1_reveal::{paint_f1_broadcast_card, F1CardMeta, F1RevealFrame};
 use crate::gui::motion::{self, MotionTokens};
-use crate::gui::score_sectors::{local_pace::LocalPaceReason, Highlight, Pace, Review};
+use crate::gui::score_sectors::{local_pace::LocalPaceReason, Pace, Review};
 
 pub(crate) mod counts;
 pub(crate) mod spm;
@@ -1141,152 +1141,6 @@ fn performance_pace_color(p: &crate::gui::score_sectors::local_pace::LocalPacePo
     pace_label(UiLang::En, pace).1
 }
 
-const BRIGHT_PURPLE: Color32 = Color32::from_rgb(196, 108, 255);
-const BLUE_VIOLET: Color32 = Color32::from_rgb(104, 102, 255);
-
-#[derive(Clone, Copy)]
-struct RecordBand {
-    x0: f32,
-    x1: f32,
-    edge: f32,
-}
-
-impl RecordBand {
-    fn new(x0: f32, x1: f32) -> Self {
-        let w = (x1 - x0).max(1.0);
-        let edge = (w * 0.18).clamp(4.0, 36.0).min(w * 0.21);
-        // Map the minimum 1 pt design width back to a subpixel bucket without
-        // widening it or allowing the two ordered ramps to cross.
-        let edge = edge * ((x1 - x0) / w);
-        Self { x0, x1, edge }
-    }
-
-    fn color(self, x: f32) -> Color32 {
-        let t = (x - self.x0).min(self.x1 - x) / self.edge;
-        if t < 0.5 {
-            lerp_color(palette::accent(), BLUE_VIOLET, t * 2.)
-        } else {
-            lerp_color(BLUE_VIOLET, BRIGHT_PURPLE, t * 2. - 1.)
-        }
-    }
-
-    fn markers(
-        self,
-        painter: &egui::Painter,
-        plot: Rect,
-        h: &Highlight,
-        y: f32,
-        show_end: bool,
-    ) {
-        let both = [self.x0, self.x1];
-        let one = [self.x0];
-        for x in if show_end {
-            both.as_slice()
-        } else {
-            one.as_slice()
-        } {
-            draw_dashed_line(
-                painter,
-                Pos2::new(*x, plot.top()),
-                Pos2::new(*x, plot.bottom()),
-                Stroke::new(1., palette::tint(BRIGHT_PURPLE, 160)),
-                3.,
-                3.,
-            );
-        }
-        let label = |s: String| painter.layout_no_wrap(s, FontId::proportional(10.), BRIGHT_PURPLE);
-        let a = label(format!("{}s", h.start));
-        let left =
-            |x: f32, w: f32| (x - w * 0.5).clamp(plot.left(), (plot.right() - w).max(plot.left()));
-        let xa = left(self.x0, a.size().x);
-        if !show_end {
-            painter.galley(Pos2::new(xa, y), a, BRIGHT_PURPLE);
-            return;
-        }
-        let b = label(format!("{}s", h.end));
-        let xb = left(self.x1, b.size().x);
-        if xa + a.size().x + 6. <= xb {
-            painter.galley(Pos2::new(xa, y), a, BRIGHT_PURPLE);
-            painter.galley(Pos2::new(xb, y), b, BRIGHT_PURPLE);
-        } else {
-            let both = label(format!("{}–{}s", h.start, h.end));
-            if both.size().x <= plot.width() {
-                let x = left((self.x0 + self.x1) * 0.5, both.size().x);
-                painter.galley(Pos2::new(x, y), both, BRIGHT_PURPLE);
-            }
-        }
-    }
-
-    // Interpolate on the original polyline. Subdivide just the two ramps, even
-    // when a whole ramp falls between two consecutive bucket centres.
-    fn paint(self, painter: &egui::Painter, pts: &[(Pos2, Color32)], bottom: f32) {
-        let mut clip = painter.clip_rect();
-        clip.min.x = clip.min.x.max(self.x0);
-        clip.max.x = clip.max.x.min(self.x1);
-        if clip.width() <= 0. {
-            return;
-        }
-        let painter = painter.with_clip_rect(clip);
-        let glow = Stroke::new(5.5, palette::tint(BRIGHT_PURPLE, 44));
-        if let [(p, _)] = pts {
-            if (self.x0..=self.x1).contains(&p.x) {
-                painter.circle_filled(*p, 4., palette::tint(BRIGHT_PURPLE, 44));
-                painter.circle_filled(*p, 2.8, BRIGHT_PURPLE);
-            }
-            return;
-        }
-        let mut mesh = Mesh::default();
-        let mut strokes = Vec::new();
-        for pair in pts.windows(2) {
-            let (a, b) = (pair[0].0, pair[1].0);
-            let start = a.x.max(self.x0);
-            let end = b.x.min(self.x1);
-            if start >= end {
-                continue;
-            }
-            let mut x = start;
-            let at = |x| Pos2::new(x, egui::lerp(a.y..=b.y, (x - a.x) / (b.x - a.x)));
-            painter.line_segment([at(x), at(end)], glow);
-            let mut segment = |next: f32| {
-                let (p, q) = (at(x), at(next));
-                let base = mesh.vertices.len() as u32;
-                for v in [p, q] {
-                    mesh.colored_vertex(v, palette::tint(self.color(v.x), 46));
-                }
-                for v in [q, p] {
-                    mesh.colored_vertex(Pos2::new(v.x, bottom), palette::tint(self.color(v.x), 2));
-                }
-                mesh.add_triangle(base, base + 1, base + 2);
-                mesh.add_triangle(base, base + 2, base + 3);
-                strokes.push(egui::Shape::line_segment(
-                    [p, q],
-                    Stroke::new(2.8, self.color((x + next) * 0.5)),
-                ));
-                x = next;
-            };
-            if start < self.x0 + self.edge || end > self.x1 - self.edge {
-                for i in 1..=12 {
-                    let stop = self.x0 + self.edge * (i as f32 / 12.);
-                    if start < stop && stop < end {
-                        segment(stop);
-                    }
-                }
-                for i in (1..=12).rev() {
-                    let stop = self.x1 - self.edge * (i as f32 / 12.);
-                    if start < stop && stop < end {
-                        segment(stop);
-                    }
-                }
-            }
-            segment(end);
-        }
-        if !mesh.vertices.is_empty() {
-            painter.add(egui::Shape::mesh(mesh));
-            painter.extend(strokes);
-        }
-    }
-}
-
 /// 绘制双轴得分 + 命中率折线图与金色最佳赛段高亮带。
 #[allow(clippy::too_many_arguments)]
 fn paint_perf_curve_canvas(
@@ -1320,12 +1174,6 @@ fn paint_perf_curve_canvas(
             && h.start < h.end
             && h.end <= span_sec as usize
     });
-    // Reserve the optional kill badge lane inside the canvas.
-    let extra = if record.is_some() && ui_state.show_best && active_hl.is_some() {
-        18.
-    } else {
-        0.
-    };
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(
             ui.available_width().max(0.0),
@@ -1345,10 +1193,7 @@ fn paint_perf_curve_canvas(
         return;
     }
     let plot = Rect::from_min_max(
-        Pos2::new(
-            rect.left() + CURVE_AXIS_LEFT,
-            rect.top() + CURVE_AXIS_TOP + extra,
-        ),
+        Pos2::new(rect.left() + CURVE_AXIS_LEFT, rect.top() + CURVE_AXIS_TOP),
         Pos2::new(
             rect.right() - CURVE_AXIS_RIGHT,
             rect.bottom() - CURVE_AXIS_BOTTOM,
@@ -1365,9 +1210,6 @@ fn paint_perf_curve_canvas(
     let accent = palette::accent();
     let gold = palette::GOLD;
     let boundary = |sec: usize| x_time(sec as f64);
-    let band = record
-        .map(|h| RecordBand::new(boundary(h.start), boundary(h.end)))
-        .filter(|b| b.x1 > b.x0);
     let local = |sec: usize| {
         review
             .and_then(|r| r.local_pace.get(sec))
@@ -1377,7 +1219,6 @@ fn paint_perf_curve_canvas(
         let pace = local(sec).map_or(palette::TEXT_MUTED, performance_pace_color);
         lerp_color(accent, pace, mix * regular)
     };
-    let record_alpha = (1. - mix) * regular;
 
     // ---- 参考网格与双侧纵轴刻度 ----
     for i in 0..=4 {
@@ -1473,7 +1314,7 @@ fn paint_perf_curve_canvas(
                     );
                 }
                 if right - left > 25. {
-                    let y = if record.is_some() || (ui_state.show_best && active_hl.is_some()) {
+                    let y = if ui_state.show_best && active_hl.is_some() {
                         plot.top() + 10.
                     } else {
                         plot.top() - 11.
@@ -1614,19 +1455,6 @@ fn paint_perf_curve_canvas(
     let series_painter = painter.with_clip_rect(clip(reveal));
     if ui_state.show_score && has_score_series {
         let painter = series_painter.clone();
-        // Markers use the whole canvas so partial reveal never cuts a timestamp in half.
-        let mut record_painter = ui.painter_at(rect);
-        record_painter.multiply_opacity(
-            record_alpha * metric_plot::opacity(metric_plot::Metric::Score, emphasis),
-        );
-        if let Some((band, h)) = band.zip(record).filter(|(_, h)| {
-            record_alpha > 0.
-                && f1_reveal.map_or(reveal >= 1., |f| f.finished || f.t >= h.start as f64)
-        }) {
-            let show_end = f1_reveal.is_none_or(|f| f.finished || f.t >= h.end as f64);
-            band.markers(&record_painter, plot, h, rect.top() + 5., show_end);
-        }
-        let record_painter = record_painter.with_clip_rect(clip(reveal));
         let top_fill = palette::tint(accent, (56. * (1. - mix)) as u8);
         let bot_fill = palette::tint(accent, (3. * (1. - mix)) as u8);
         let mut seg: Vec<(Pos2, Color32)> = Vec::new();
@@ -1669,9 +1497,6 @@ fn paint_perf_curve_canvas(
                 }
             } else if let Some(&(only, color)) = pts.first() {
                 p.circle_filled(only, 2.2, color);
-            }
-            if let Some(band) = band.filter(|_| record_alpha > 0.) {
-                band.paint(&record_painter, pts, plot.bottom());
             }
             pts.clear();
         };
@@ -2696,20 +2521,6 @@ mod tests {
     }
 
     #[test]
-    fn record_ramps_stay_inside_even_a_single_bucket() {
-        for width in [0.1, 1., 2., 6., 20., 180., 480.] {
-            let b = RecordBand::new(0., width);
-            assert!(width - 2. * b.edge >= 0.58 * width - 1e-5);
-            assert!(b.edge <= 36.);
-            assert_eq!(b.color(0.), palette::accent());
-            assert_eq!(b.color(b.edge * 0.5), BLUE_VIOLET);
-            assert_eq!(b.color(width * 0.5), BRIGHT_PURPLE);
-            assert_eq!(b.color(width - b.edge * 0.5), BLUE_VIOLET);
-            assert_eq!(b.color(width), palette::accent());
-        }
-    }
-
-    #[test]
     fn mode_specific_hover_and_strokes_share_bucket_boundaries() {
         use crate::gui::score_sectors::local_pace::LocalPaceReason::*;
         let ctx = egui::Context::default();
@@ -2766,12 +2577,8 @@ mod tests {
             for shape in out.shapes {
                 match shape.shape {
                     egui::Shape::Text(t) => labels.push_str(t.galley.text()),
-                    egui::Shape::LineSegment { points, stroke } if stroke.width == 5.5 => {
+                    egui::Shape::LineSegment { stroke, .. } if stroke.width == 5.5 => {
                         glow = true;
-                        assert!(points
-                            .iter()
-                            .all(|p| shape.clip_rect.expand(0.01).contains(*p)));
-                        assert!(shape.clip_rect.width() < 6.); // one complete measured second on a 60s axis
                     }
                     egui::Shape::LineSegment { stroke, .. } if stroke.width == 2.2 => {
                         gray |= matches!(stroke.color, egui::epaint::ColorMode::Solid(c) if c == palette::TEXT_MUTED);
@@ -2783,7 +2590,7 @@ mod tests {
         };
         use ScoreCurveMode::*;
         let (labels, glow, gray) = frame(Record, 59, &review);
-        assert!(glow && !gray && labels.contains("Prior best") && labels.contains("59–60s"));
+        assert!(!glow && !gray && labels.contains("Prior best"));
         assert!(!frame(Record, 58, &review).0.contains("Prior best"));
         let (labels, glow, gray) = frame(Performance, 20, &review);
         assert!(!glow && gray && labels.contains("18–23s") && labels.contains("Aligned mean"));
@@ -3145,7 +2952,7 @@ mod tests {
                     }
                     if !frame.active {
                         assert_eq!(overlay, 0);
-                        assert!(local_glow > 0);
+                        assert_eq!(local_glow, 0);
                     }
                 }
             }
