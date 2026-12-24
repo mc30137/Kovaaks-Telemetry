@@ -8,14 +8,30 @@ pub(super) fn perf_axis_span(decoded: &PerfDecodedRun) -> u32 {
     // Decoder emits ordered, non-overlapping bins. The last shot and last
     // measured tick need not coincide (e.g. the player stops firing early).
     let clock = &decoded.chart_clock;
-    let witnessed_end = if clock.paused { 0 } else {
-        clock.bins.iter().rev().find(|b| {
-            b.end_s.is_finite() && b.end_s > 0.0 && b.end_s <= 3600.0
-                && (!b.needs_verified_end || clock.verified_end_s.is_some_and(|t| (t - b.end_s).abs() <= 0.12))
-        }).map_or(0, |b| b.end_s.ceil() as u32)
+    let witnessed_end = if clock.paused {
+        0
+    } else {
+        clock
+            .bins
+            .iter()
+            .rev()
+            .find(|b| {
+                b.end_s.is_finite()
+                    && b.end_s > 0.0
+                    && b.end_s <= 3600.0
+                    && (!b.needs_verified_end
+                        || clock
+                            .verified_end_s
+                            .is_some_and(|t| (t - b.end_s).abs() <= 0.12))
+            })
+            .map_or(0, |b| b.end_s.ceil() as u32)
     };
-    decoded.timeline.last().map_or(0, |b| b.sec.saturating_add(1))
-        .max(witnessed_end).max(1)
+    decoded
+        .timeline
+        .last()
+        .map_or(0, |b| b.sec.saturating_add(1))
+        .max(witnessed_end)
+        .max(1)
 }
 
 /// 整局汇总口径（优先官方汇总，缺失时才由逐秒桶求和，两者皆空则保持 0）。
@@ -217,7 +233,9 @@ mod tests {
 
     #[test]
     fn observed_silent_tail_extends_axis_but_unwitnessed_budget_does_not() {
-        use crate::collector::perf_watcher::{parse_perf_protobuf_with_timeline, tests::build_sector_perf};
+        use crate::collector::perf_watcher::{
+            parse_perf_protobuf_with_timeline, tests::build_sector_perf,
+        };
         let dir = crate::temp_util::StagingTempDir::with_prefix("kvk-tail-").unwrap();
         let path = dir.path().join("silent.perf");
         std::fs::write(&path, build_sector_perf(1234, 5, 42., 25)).unwrap();
@@ -225,7 +243,10 @@ mod tests {
         assert_eq!(d.timeline.last().unwrap().sec, 25);
         assert_eq!(perf_axis_span(&d), 60);
         assert_eq!(d.chart_clock.verified_end_s, None);
-        assert_eq!(super::super::counts::series(&d, None).last().unwrap().rate, Some(0.));
+        assert_eq!(
+            super::super::counts::series(&d, None).last().unwrap().rate,
+            Some(0.)
+        );
         d.chart_clock.bins = Default::default();
         assert_eq!(perf_axis_span(&d), 26);
     }

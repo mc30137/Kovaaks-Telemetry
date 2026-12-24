@@ -297,8 +297,11 @@ pub(super) fn render_session_header_bar(
         valid(meta.fov_horizontal, 1)
     );
     let summary = if let Some(a) = agg_opt {
+        let excluded = if a.excluded_incompatible_runs == 0 { String::new() } else {
+            format!(" · {} {}", a.excluded_incompatible_runs, tr(lang, "局规则或计数口径不同，未合并", "incompatible runs excluded"))
+        };
         format!(
-            "{} {} · {} 3D  /  {} ~ {}",
+            "{} {} · {} 3D  /  {} ~ {}{excluded}",
             a.run_count,
             tr(lang, "局聚合", "runs merged"),
             a.valid_3d_runs,
@@ -709,8 +712,10 @@ fn command_row(
                             ""
                         };
                         let label = format!(
-                            "{} · {:.1} · {:.1}%{tag}",
-                            ent.date_label, ent.official_score, ent.accuracy_pct
+                            "{} · {} · {:.1}%{tag}",
+                            ent.date_label,
+                            if ent.score_known { format!("{:.1}", ent.official_score) } else { "—".into() },
+                            ent.accuracy_pct
                         );
                         if ui
                             .selectable_label(Some(ent.path.as_path()) == target, label)
@@ -763,7 +768,7 @@ impl KovaaksCoachApp {
             self.compare_session_path.as_deref(),
             self.compare_report
                 .as_ref()
-                .map(|c| c.session_meta.integrity_check.official_score),
+                .and_then(|c| crate::gui::data::measured_score(&c.session_meta.integrity_check)),
             self.selected_session_path.as_deref(),
         );
         if !can_compare || selection == Some(None) {
@@ -821,9 +826,10 @@ impl KovaaksCoachApp {
             ui.horizontal_wrapped(|ui| {
                 if let Some(c) = &self.compare_report {
                     ui.weak(format!(
-                        "{} · {:.1}",
+                        "{} · {}",
                         format_timestamp_short(&c.session_meta.timestamp_utc),
-                        c.session_meta.integrity_check.official_score
+                        crate::gui::data::measured_score(&c.session_meta.integrity_check)
+                            .map_or_else(|| "—".into(), |v| format!("{v:.1}"))
                     ));
                 }
                 let label = if self.show_compare_detail_table {
@@ -1161,7 +1167,8 @@ pub(super) fn render_head_to_head_comparison_panel(
                 "",
                 1,
                 Some(true),
-                true,
+                crate::gui::data::measured_score(&cur_report.session_meta.integrity_check).is_some()
+                    && crate::gui::data::measured_score(&cmp_report.session_meta.integrity_check).is_some(),
             ),
             (
                 tr(lang, "命中率 (Accuracy)", "Accuracy"),
@@ -1170,7 +1177,9 @@ pub(super) fn render_head_to_head_comparison_panel(
                 "%",
                 1,
                 Some(true),
-                true,
+                kpi_metric_mode(cur_report) == kpi_metric_mode(cmp_report)
+                    && crate::gui::data::evidenced_accuracy(cur_report).is_some()
+                    && crate::gui::data::evidenced_accuracy(cmp_report).is_some(),
             ),
             (
                 tr(lang, "总击杀 (Kills)", "Total Kills"),
@@ -1798,7 +1807,7 @@ pub(super) fn render_global_kpi_ribbon(
     let theory = review
         .and_then(|r| r.theory_before)
         .filter(|v| v.is_finite());
-    let score = data::measured_score(ic);
+    let score = agg.map_or_else(|| data::measured_score(ic), |a| (a.scored_runs > 0).then_some(ic.official_score));
     let ratio = theory
         .filter(|t| *t > 0.)
         .zip(score).map(|(t, score)| score as f64 / t)
@@ -1832,7 +1841,7 @@ pub(super) fn render_global_kpi_ribbon(
     let score_sub = if let Some((s, _)) = &score_cmp {
         s.clone()
     } else if let Some(a) = agg.filter(|_| score.is_some()) {
-        format!("{} · PB {:.1}", a.run_count, a.best_score)
+        format!("{} · PB {:.1}", a.scored_runs, a.best_score)
     } else {
         format!(
             "{} {}",
