@@ -283,6 +283,7 @@ pub struct ReplaySequence {
     pub(crate) performance: ReplayPerformance,
     pub(crate) source_start_ms: Option<u32>,
     pub(crate) spatial_overlay: crate::gui::replay_spatial_overlay::SpatialShotOverlayData,
+    pub(crate) count_timeline: Option<std::sync::Arc<crate::types::LocalCountTimeline>>,
 }
 
 /// 居中平滑表现曲线的单个采样点。
@@ -713,6 +714,7 @@ impl ReplaySequence {
             performance: ReplayPerformance::default(),
             source_start_ms: replay.source_start_ms,
             spatial_overlay,
+            count_timeline: replay.count_timeline.clone().map(std::sync::Arc::new),
         }
     }
 

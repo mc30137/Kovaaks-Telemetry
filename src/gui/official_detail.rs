@@ -856,7 +856,7 @@ pub(crate) fn render_metrics(
 
         let (changed, emphasis) = metric_plot::legend(ui, ui_state, lang);
         action.settings_changed |= changed;
-        let model = metric_model::cached(ui, decoded, row);
+        let model = metric_model::cached(ui, decoded, row, refs.local_counts);
         let review=review.filter(|_|!ui_state.score_review_pending);
         let dock=review.is_some() && ui_state.mode==ScoreCurveMode::Record;
         let sector=focused_sector.filter(|_|dock).and_then(|i|review?.sectors.get(i)).map(|v|(v.start,v.end));
@@ -2112,7 +2112,7 @@ mod tests {
     fn count_hover_keeps_a_silent_bin_and_a_gap_distinct() {
         let d = decoded_with(vec![bucket(0,2,2,0,3.),bucket(1,0,0,0,0.),bucket(3,4,3,1,7.5)],4.,1.);
         let row=mk_row(RunId::Official("test".into()),"test",0,10.5,DisplaySourceBadge::OfficialPerf);
-        let model=metric_model::Model::build(&d,&row);
+        let model=metric_model::Model::build(&d,&row,None);
         let state=PerfCurveUiState{show_score:false,extra:crate::gui::settings::MetricPreferences{fire_rate:true,..Default::default()},..Default::default()};
         let hover=|t|metric_plot::hover(UiLang::En,&state,&model,References::default(),t).join(" ");
         assert!(hover(1.5).contains("no fire") && hover(1.5).contains("0.00/s"));
@@ -2127,7 +2127,7 @@ mod tests {
         let mut d=decoded_with((0..6).map(|i|bucket(i,4,2,0,1.)).collect(),6.,1.);
         d.chart_clock.score_clock_ok=false;
         let r=mk_row(RunId::Official("test".into()),"test",0,6.,DisplaySourceBadge::OfficialPerf);
-        let m=metric_model::Model::build(&d,&r);
+        let m=metric_model::Model::build(&d,&r,None);
         assert_eq!(m.duration,Some(6.));
         assert!(m.thirds().unwrap().iter().all(|x|x.2.is_none()));
         assert!(m.spm.is_empty() && m.score.is_empty() && m.counts.iter().any(|x|x.accuracy==Some(50.)));
@@ -2137,7 +2137,7 @@ mod tests {
     fn equal_axis_real_score_is_two_thirds_of_1200_peak_for_800_points(){
         let d=decoded_with((0..60).map(|i|bucket(i,3,2,0,if i<20 {20.}else{10.})).collect(),60.,1.);
         let r=mk_row(RunId::Official("test".into()),"test",0,800.,DisplaySourceBadge::OfficialPerf);
-        let m=metric_model::Model::build(&d,&r);
+        let m=metric_model::Model::build(&d,&r,None);
         let final_score=spm::equivalent_score(m.exact_at(60.).unwrap(),60.).unwrap();
         let peak=m.spm.iter().filter_map(|(_,v)| v.map(|x| x.value)).fold(f64::NEG_INFINITY,f64::max);
         assert_eq!(m.bounds.0,0.);
@@ -2151,7 +2151,7 @@ mod tests {
         for t in [3,4]{
             let d=decoded_with((0..t).map(|i|bucket(i,1,1,0,1.)).collect(),f64::from(t),1.);
             let r=mk_row(RunId::Official("test".into()),"test",0,t as f32,DisplaySourceBadge::OfficialPerf);
-            let m=metric_model::Model::build(&d,&r);
+            let m=metric_model::Model::build(&d,&r,None);
             for (a,b,delta) in m.thirds().unwrap(){assert!((b-a-f64::from(t)/3.).abs()<1e-8);
                 assert_eq!(delta, if t==3 {Some(1.)}else{None});
             }
@@ -2501,7 +2501,7 @@ mod tests {
         motion::sync_context_config(&ctx, false);
         let decoded = decoded_with((0..60).map(|i| bucket(i, 1, 1, 0, 1.)).collect(), 60., 1.);
         let row=mk_row(RunId::Official("test".into()),"test",0,60.,DisplaySourceBadge::OfficialPerf);
-        let model=metric_model::Model::build(&decoded,&row);
+        let model=metric_model::Model::build(&decoded,&row,None);
         let mut review = sample_score_review();
         let h = review.record_stint.as_mut().unwrap();
         h.start = 59;
@@ -3346,6 +3346,235 @@ mod tests {
             performance_pace_color(&mk(105.0, Pace::Above, Some(LocalPaceReason::InsufficientHistory))),
             palette::TEXT_MUTED
         );
+    }
+
+    #[test]
+    fn t7_p2_local_with_p0_pb_overlay_cache_invalidation_and_fallback_badge() {
+        use crate::collector::perf_watcher::chart_clock::PerfChartBin;
+        use crate::gui::official_detail::local_counts::{
+            CountClockTier, CountSeriesSource, LocalCountContext, LocalFallbackReason,
+        };
+        use crate::gui::official_history::{
+            compute_capabilities, official_stem_tag20, OfficialRunRecord, RunEvidence,
+        };
+        use crate::gui::replay_math::ReplaySequence;
+        use crate::types::{
+            count_sample_flags, AiCoachSessionReport, CountDeltaTuple, LocalClockEvidence,
+            LocalCountSegment, LocalCountTimeline, LocalOpeningBaseline, SessionReplayData,
+            COUNT_TIMELINE_SCHEMA_VERSION,
+        };
+        use std::sync::Arc;
+
+        let tag = official_stem_tag20("t7 - Challenge - #1");
+        let p = PathBuf::from(format!("scene_{tag}_100001.json"));
+        let name = "T7Scenario";
+        let mut samples = vec![CountDeltaTuple(0, 0, 0, count_sample_flags::SEGMENT_START)];
+        let mut bins = Vec::new();
+        let mut lf = 0u32;
+        let mut lh = 0u32;
+        for sec in 0..20u32 {
+            let pf = 10 + (sec % 7) * 2;
+            let ph = (pf * (5 + (sec % 4))) / 10;
+            for k in 0..pf {
+                let frac = k as f64 / (pf - 1) as f64;
+                let t_local = (sec as f64 * 1000.0 + 5.0 + frac * 990.0).round() as u32;
+                lf += 1;
+                lh += u32::from((k + 1) * ph / pf > k * ph / pf);
+                samples.push(CountDeltaTuple(t_local, lf, lh, count_sample_flags::COUNTER_CHANGE));
+            }
+            bins.push(PerfChartBin {
+                start_s: sec as f64,
+                end_s: (sec + 1) as f64,
+                fired: pf,
+                hits: ph,
+                ..Default::default()
+            });
+        }
+        samples.push(CountDeltaTuple(20_000, lf, lh, count_sample_flags::SEGMENT_END));
+        let tl = LocalCountTimeline {
+            schema_version: COUNT_TIMELINE_SCHEMA_VERSION,
+            source_hz: 500,
+            duration_ms: 20_000,
+            is_beam_tracking: true,
+            opening_baseline: LocalOpeningBaseline::default(),
+            clock: LocalClockEvidence {
+                session_start_utc_ms: 100_001_000,
+                trim_head_ms: 0,
+                kill_timestamps_ms: vec![],
+                total_fired: lf,
+                total_hit: lh,
+                max_frame_dt_ms: 4,
+            },
+            segments: vec![LocalCountSegment {
+                segment_id: 0,
+                start_ms: 0,
+                end_ms: 20_000,
+                base_fired: 0,
+                base_hit: 0,
+                samples,
+            }],
+            held_spans: vec![],
+            invalid_spans: vec![],
+        };
+        let evidence = RunEvidence {
+            telemetry_path: Some(p.clone()),
+            perf_path: Some("t7.perf".into()),
+            csv_path: Some("t7.csv".into()),
+            has_replay_sidecar: true,
+        };
+        let row = HistoryRunRow {
+            id: RunId::Telemetry(p.clone()),
+            scenario_name: name.into(),
+            scenario_key: crate::gui::data::normalize_scenario_key(name),
+            epoch_ms: 100_001_000,
+            date_label: String::new(),
+            date_day: String::new(),
+            score: 100.0,
+            accuracy_pct: Some(70.0),
+            kills_total: Some(0),
+            avg_ttk_ms: None,
+            duration_sec: Some(20.0),
+            cm_per_360: None,
+            is_empty_run: false,
+            is_synthetic: false,
+            badge: DisplaySourceBadge::Complete,
+            capabilities: compute_capabilities(DisplaySourceBadge::Complete, &evidence),
+            evidence,
+            telemetry_index: Some(0),
+        };
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = name.into();
+        report.session_meta.timestamp_utc = "1970-01-02T03:46:41Z".into();
+        report.session_meta.duration_sec = 20.0;
+        report.session_meta.integrity_check.perf_file_matched = true;
+        report.replay_file = Some(format!(
+            "{}.replay.json",
+            p.file_stem().unwrap().to_str().unwrap()
+        ));
+        let replay = ReplaySequence::build(&SessionReplayData {
+            scenario_name: name.into(),
+            session_start_utc_ms: 100_001_000,
+            duration_ms: 20_000,
+            count_timeline: Some(tl.clone()),
+            ..Default::default()
+        });
+        let mut decoded = PerfDecodedRun::default();
+        decoded.summary.perf_file_matched = true;
+        decoded.summary.scenario_name = name.into();
+        decoded.summary.official_score = 100.0;
+        decoded.summary.official_shots_fired = lf;
+        decoded.summary.official_shots_hit = lh;
+        decoded.time_scale = 1.0;
+        decoded.chart_clock.score_clock_ok = true;
+        decoded.chart_clock.verified_end_s = Some(20.0);
+        for b in &bins {
+            decoded.timeline.push(crate::collector::perf_watcher::PerfSecondBucket {
+                sec: b.start_s as u32,
+                shots_fired: b.fired,
+                shots_hit: b.hits,
+                ..Default::default()
+            });
+        }
+        decoded.chart_clock.bins = bins.into();
+
+        let mut summary = decoded.summary.clone();
+        summary.pauses = Some((0, 0.0));
+        summary.official_kills = 0;
+        summary.official_kills_verified = true;
+        let record = OfficialRunRecord {
+            verified_sectors: 0,
+            score_trace: None,
+            stem: "t7 - Challenge - #1".into(),
+            stem_tag20: tag,
+            scenario_name: name.into(),
+            scenario_key: crate::gui::data::normalize_scenario_key(name),
+            epoch_ms: 100_001_000,
+            perf_path: Some("t7.perf".into()),
+            csv_path: Some("t7.csv".into()),
+            summary,
+        };
+        let pb_prior = pb::PriorAccuracy {
+            points: Arc::new(counts::series(&decoded, Some(20.0))),
+            source: "PB".into(),
+            score: 120.0,
+        };
+
+        let egui_ctx = egui::Context::default();
+        configure_visuals_and_fonts(&egui_ctx);
+        let mut cached_p0 = None;
+        let mut cached_p2 = None;
+        let _ = egui_ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // First render without replay context -> P0 OfficialPerf
+                cached_p0 = Some(metric_model::cached(ui, &decoded, &row, None));
+                // Async replay arrives -> cache invalidates immediately and switches to P2 LocalHighRes
+                let lctx = LocalCountContext {
+                    loaded_path: &p,
+                    report: &report,
+                    replay: &replay,
+                    record: &record,
+                };
+                cached_p2 = Some(metric_model::cached(ui, &decoded, &row, Some(lctx)));
+            });
+        });
+        let m0 = cached_p0.unwrap();
+        let m2 = cached_p2.unwrap();
+        assert!(matches!(m0.count_source, CountSeriesSource::OfficialPerf { fallback: None, .. }));
+        assert!(matches!(
+            m2.count_source,
+            CountSeriesSource::LocalHighRes {
+                tier: CountClockTier::CounterCorrelated,
+                step_ms: 100,
+                ..
+            }
+        ));
+
+        // Hover overlay distinguishes local current run vs official PB
+        let mut state = PerfCurveUiState::default();
+        state.extra.prior_accuracy = true;
+        state.extra.fire_rate = true;
+        state.show_cumulative_acc = true;
+        let refs = References {
+            prior: Some(&pb_prior),
+            view: None,
+            local_counts: None,
+        };
+        let zh = metric_plot::hover(UiLang::Zh, &state, &m2, refs, 10.0).join("\n");
+        let en = metric_plot::hover(UiLang::En, &state, &m2, refs, 10.0).join("\n");
+        assert!(zh.contains("· 本地") && zh.contains("· 官方"), "{zh}");
+        assert!(en.contains("· local") && en.contains("· official"), "{en}");
+
+        // Fallback run with ledger mismatch reports concrete reason and renders fallback badge
+        let mut bad_dec = decoded.clone();
+        bad_dec.summary.official_shots_fired += 1;
+        let lctx = LocalCountContext {
+            loaded_path: &p,
+            report: &report,
+            replay: &replay,
+            record: &record,
+        };
+        let m_fb = metric_model::Model::build(&bad_dec, &row, Some(lctx));
+        assert!(matches!(
+            m_fb.count_source,
+            CountSeriesSource::OfficialPerf {
+                fallback: Some(LocalFallbackReason::LedgerMismatch { .. }),
+                ..
+            }
+        ));
+        let out = egui_ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                metric_plot::source_note(ui, UiLang::Zh, &state, &m_fb, refs);
+            });
+        });
+        let text: String = out
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("已回退"), "{text}");
     }
 
 }
