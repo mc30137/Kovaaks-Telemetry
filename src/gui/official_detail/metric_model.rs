@@ -1,6 +1,8 @@
 //! Read-only chart model. Build once per selected certified source; never derive new packets.
 use super::{counts, spm};
-use crate::collector::perf_watcher::{PerfChartBin, PerfDecodedRun};
+use crate::collector::perf_watcher::{
+    PerfChartBin, PerfDecodedRun, PerfMergedCountCandidate, TickCoverage,
+};
 use crate::gui::official_history::HistoryRunRow;
 use eframe::egui;
 use std::sync::Arc;
@@ -21,6 +23,7 @@ pub(super) struct Model {
     pub bounds: (f32, f32),
     pub rate_max: f32,
     pub rate_p98: f32,
+    pub count_merged_spans: usize,
 }
 impl Model {
     pub fn build(d: &PerfDecodedRun, r: &HistoryRunRow) -> Self {
@@ -30,6 +33,7 @@ impl Model {
             v.is_finite() && *v > 0.0 && !e.paused && d.summary.perf_file_matched && !r.is_synthetic
         });
         let counts = counts::series(d, d.chart_clock.verified_end_s);
+        let count_merged_spans = counts.iter().filter(|p| p.is_merged_span).count();
         let rate_max = counts.iter().filter_map(|p| p.rate).fold(1f64, f64::max) as f32;
         let mut rates = counts.iter().filter_map(|v| v.rate).collect::<Vec<_>>();
         rates.sort_by(f64::total_cmp);
@@ -43,6 +47,7 @@ impl Model {
             cumulative: counts::cumulative(d),
             rate_max,
             rate_p98,
+            count_merged_spans,
             bounds: (0., 1.),
             ..Self::default()
         };
@@ -169,16 +174,19 @@ struct TimingEvidence {
     hit_conflict: bool,
     fired: u32,
     hits: u32,
+    tick_coverage: TickCoverage,
+    counts_reconciled_no_pause: bool,
 }
 #[derive(Clone)]
 struct Memo {
     id: egui::Id,
     bins: Arc<[PerfChartBin]>,
+    merged_candidates: Arc<[PerfMergedCountCandidate]>,
     flags: TimingEvidence,
     result: Arc<Model>,
 }
 pub(super) fn cached(ui: &egui::Ui, d: &PerfDecodedRun, r: &HistoryRunRow) -> Arc<Model> {
-    let k = egui::Id::new("settlement-metrics/selected/v1");
+    let k = egui::Id::new("settlement-metrics/selected/v2");
     let id = egui::Id::new(&r.id);
     let e = &d.chart_clock;
     let s = &d.summary;
@@ -194,9 +202,15 @@ pub(super) fn cached(ui: &egui::Ui, d: &PerfDecodedRun, r: &HistoryRunRow) -> Ar
         hit_conflict: e.hits_conflict,
         fired: s.official_shots_fired,
         hits: s.official_shots_hit,
+        tick_coverage: d.tick_coverage,
+        counts_reconciled_no_pause: e.counts_reconciled_no_pause,
     };
     if let Some(c) = ui.ctx().data(|a| a.get_temp::<Memo>(k)) {
-        if c.id == id && c.flags == flags && Arc::ptr_eq(&c.bins, &e.bins) {
+        if c.id == id
+            && c.flags == flags
+            && Arc::ptr_eq(&c.bins, &e.bins)
+            && Arc::ptr_eq(&c.merged_candidates, &e.merged_count_candidates)
+        {
             return c.result;
         }
     }
@@ -207,6 +221,7 @@ pub(super) fn cached(ui: &egui::Ui, d: &PerfDecodedRun, r: &HistoryRunRow) -> Ar
             Memo {
                 id,
                 bins: e.bins.clone(),
+                merged_candidates: e.merged_count_candidates.clone(),
                 flags,
                 result: result.clone(),
             },
