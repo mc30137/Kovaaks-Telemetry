@@ -725,6 +725,7 @@ impl F1RevealController {
 #[derive(Debug, Clone)]
 pub(crate) struct F1CardMeta<'a> {
     pub rank: Option<usize>,
+    pub rank_total: Option<usize>,
     pub scenario_name: &'a str,
     pub duration_sec: Option<f64>,
     pub pb_score: Option<f64>,
@@ -814,18 +815,37 @@ pub(crate) fn paint_f1_broadcast_card(
         F1_HEADER_BG,
     );
 
-    let rank_w = 32.0;
+    let rank_txt = if !frame.final_locked {
+        "—".to_string()
+    } else {
+        meta.rank
+            .map_or_else(|| "—".to_string(), |r| format!("#{r}"))
+    };
+    let rank_font = semibold_font(ui.ctx(), if compact { 11.5 } else { 13.0 });
+    let rank_galley = p.layout_no_wrap(rank_txt, rank_font, F1_HEADER_FG);
+    let rank_w = (rank_galley.size().x + 14.0).max(32.0);
     let rank_rect = Rect::from_min_size(header_rect.min, Vec2::new(rank_w, header_h));
-    let rank_txt = meta
-        .rank
-        .map_or_else(|| "—".to_string(), |r| r.to_string());
-    p.text(
-        rank_rect.center(),
-        Align2::CENTER_CENTER,
-        rank_txt,
-        semibold_font(ui.ctx(), if compact { 12.0 } else { 13.5 }),
+    p.galley(
+        rank_rect.center() - rank_galley.size() * 0.5,
+        rank_galley,
         F1_HEADER_FG,
     );
+    let rank_tip = if !frame.final_locked {
+        tr(lang, "结算完成后揭晓该项目排名", "Scenario rank revealed on finish").to_string()
+    } else if let (Some(r), Some(total)) = (meta.rank, meta.rank_total) {
+        match lang {
+            UiLang::Zh => format!("该项目历史分数排名：第 {r} / {total} 名"),
+            UiLang::En => format!("Scenario score rank: #{r} of {total}"),
+        }
+    } else {
+        tr(lang, "暂无可比较的同项目分数排名", "No comparable scenario rank").to_string()
+    };
+    ui.interact(
+        rank_rect,
+        ui.make_persistent_id("f1-card-rank-badge"),
+        Sense::hover(),
+    )
+    .on_hover_text(rank_tip);
     p.vline(
         rank_rect.right(),
         header_rect.y_range(),

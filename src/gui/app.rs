@@ -2245,33 +2245,6 @@ impl KovaaksCoachApp {
                     super::motion::animations_enabled(ctx),
                     f1_is_pb,
                 );
-                let f1_rank: Option<usize> = selected_row.as_ref().and_then(|row| {
-                    if row.is_empty_run || row.is_synthetic || !row.score.is_finite() {
-                        return None;
-                    }
-                    let higher = self
-                        .history_rows
-                        .iter()
-                        .filter(|other| {
-                            other.scenario_key == row.scenario_key
-                                && !other.is_empty_run
-                                && !other.is_synthetic
-                                && other.score.is_finite()
-                                && other.score > row.score + 1e-4
-                        })
-                        .count();
-                    Some(higher + 1)
-                });
-                let f1_pb_score: Option<f64> = review
-                    .and_then(|r| r.overall_pb.map(|pb| pb.previous))
-                    .or_else(|| {
-                        dual_pb
-                            .all_history_pb
-                            .as_ref()
-                            .or(dual_pb.complete_pb.as_ref())
-                            .map(|p| f64::from(p.score))
-                    })
-                    .filter(|v| v.is_finite() && *v > 0.0);
                 let f1_score_known = selected_official_row.as_ref().map_or_else(
                     || {
                         self.current_report
@@ -2291,6 +2264,40 @@ impl KovaaksCoachApp {
                         .and_then(|r| super::data::measured_score(&r.session_meta.integrity_check))
                         .map(f64::from)
                 };
+                let (f1_rank, f1_rank_total): (Option<usize>, Option<usize>) = selected_row
+                    .as_ref()
+                    .and_then(|row| {
+                        if row.is_empty_run || row.is_synthetic || !row.score.is_finite() {
+                            return None;
+                        }
+                        let target_score = f1_final_score.unwrap_or_else(|| f64::from(row.score));
+                        let mut total = 0usize;
+                        let mut higher = 0usize;
+                        for other in &self.history_rows {
+                            if other.scenario_key == row.scenario_key
+                                && !other.is_empty_run
+                                && !other.is_synthetic
+                                && other.score.is_finite()
+                            {
+                                total += 1;
+                                if f64::from(other.score) > target_score + 1e-4 {
+                                    higher += 1;
+                                }
+                            }
+                        }
+                        (total > 0).then_some((Some(higher + 1), Some(total)))
+                    })
+                    .unwrap_or((None, None));
+                let f1_pb_score: Option<f64> = review
+                    .and_then(|r| r.overall_pb.map(|pb| pb.previous))
+                    .or_else(|| {
+                        dual_pb
+                            .all_history_pb
+                            .as_ref()
+                            .or(dual_pb.complete_pb.as_ref())
+                            .map(|p| f64::from(p.score))
+                    })
+                    .filter(|v| v.is_finite() && *v > 0.0);
                 let f1_duration_sec: Option<f64> = review
                     .map(|r| r.sectors[2].end as f64)
                     .filter(|&d| d > 0.0)
@@ -2362,6 +2369,7 @@ impl KovaaksCoachApp {
                     .unwrap_or(&active_scen_display);
                 let f1_meta = super::f1_reveal::F1CardMeta {
                     rank: f1_rank,
+                    rank_total: f1_rank_total,
                     scenario_name: f1_scenario_name,
                     duration_sec: f1_duration_sec,
                     pb_score: f1_pb_score,

@@ -2451,6 +2451,7 @@ mod tests {
                                         );
                                     let f1_meta = crate::gui::f1_reveal::F1CardMeta {
                                         rank: Some(1),
+                                        rank_total: Some(10),
                                         scenario_name: "Layout",
                                         duration_sec: Some(60.0),
                                         pb_score: Some(1400.0),
