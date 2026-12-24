@@ -1898,6 +1898,28 @@ fn aggregate_tracking_sector(items: &[&TrackingDirectionalSectorStats]) -> Track
     }
 }
 
+/// Both counts must come from the same source. In particular, zero hits
+/// with a nonzero denominator is a measurement, zero shots is not.
+pub(crate) fn hit_evidence(ic: &crate::types::IntegrityCheck) -> Option<(u64, u64)> {
+    [(ic.official_shots_hit, ic.official_shots_fired),
+     (ic.telemetry_shots_hit, ic.telemetry_shots_fired)]
+        .into_iter().find(|&(h, n)| n > 0 && h <= n)
+        .map(|(h, n)| (u64::from(h), u64::from(n)))
+}
+
+pub(crate) fn measured_score(ic: &crate::types::IntegrityCheck) -> Option<f32> {
+    (ic.official_score.is_finite() && (ic.perf_file_matched || ic.official_score != 0.0))
+        .then_some(ic.official_score)
+}
+
+pub(crate) fn evidenced_accuracy(r: &AiCoachSessionReport) -> Option<f32> {
+    // The report preserves the native scenario's accuracy semantics (including
+    // beam tick accuracy); counters establish that a denominator was observed.
+    hit_evidence(&r.session_meta.integrity_check)?;
+    let pct = r.overall_summary.accuracy_pct;
+    (0.0..=100.0).contains(&pct).then_some(pct)
+}
+
 /// 将同练习项目的多局 [`AiCoachSessionReport`] 合并为一份可用于所有分析 Tab 的聚合报告。
 ///
 /// 合并口径原则：
@@ -1973,8 +1995,6 @@ pub(crate) fn aggregate_same_scenario_reports(
     let mut p90_ttk_sum = 0.0_f64;
     let mut accuracy_hits = 0_u64;
     let mut accuracy_shots = 0_u64;
-    let mut acc_w_sum = 0.0_f64;
-    let mut acc_weighted = 0.0_f64;
 
     let mut beam_runs = 0_usize;
 
@@ -1986,7 +2006,7 @@ pub(crate) fn aggregate_same_scenario_reports(
         sr_sum += meta.sampling_rate_hz as f64;
         raw_sr_sum += meta.raw_input_rate_hz as f64;
 
-        if ic.official_score > 0.0 || ic.perf_file_matched {
+        if measured_score(ic).is_some() {
             score_sum += ic.official_score as f64;
             best_score = best_score.max(ic.official_score);
             min_score = min_score.min(ic.official_score);
@@ -2009,20 +2029,10 @@ pub(crate) fn aggregate_same_scenario_reports(
             med_ttk_sum += sum.median_ttk_ms as f64 * kw;
             p90_ttk_sum += sum.p90_ttk_ms as f64 * kw;
         }
-        if ic.official_shots_fired > 0 {
-            accuracy_hits += u64::from(ic.official_shots_hit);
-            accuracy_shots += u64::from(ic.official_shots_fired);
-        } else if ic.telemetry_shots_fired > 0 {
-            accuracy_hits += u64::from(ic.telemetry_shots_hit);
-            accuracy_shots += u64::from(ic.telemetry_shots_fired);
+        if let Some((hits, fired)) = hit_evidence(ic) {
+            accuracy_hits += hits;
+            accuracy_shots += fired;
         }
-        let aw = ic
-            .official_shots_fired
-            .max(ic.telemetry_shots_fired)
-            .max(r.shot_events.len() as u32)
-            .max(1) as f64;
-        acc_w_sum += aw;
-        acc_weighted += sum.accuracy_pct as f64 * aw;
 
         if is_beam_tick_session(r) {
             beam_runs += 1;
@@ -2042,8 +2052,7 @@ pub(crate) fn aggregate_same_scenario_reports(
 
     let agg_accuracy_pct = if accuracy_shots > 0 {
         (accuracy_hits as f64 * 100.0 / accuracy_shots as f64) as f32
-    } else if acc_w_sum > 0.0 {
-        (acc_weighted / acc_w_sum) as f32
+
     } else {
         0.0
     };

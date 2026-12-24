@@ -2,7 +2,7 @@ name: Windows QA
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/ui-v2-prototype-upgrade]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -68,6 +68,14 @@ jobs:
       - name: Release privacy self-test
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/test_release_privacy.ps1
+
+      # A review checkpoint may opt into the repository's complete native gate.
+      # This builds both executable targets privately on the runner. It neither
+      # packages artifacts nor creates a GitHub Release.
+      - name: UI v2 full native acceptance
+        if: github.ref == 'refs/heads/feat/ui-v2-prototype-upgrade' && contains(github.event.head_commit.message, '[final-qa]')
+        shell: pwsh
+        run: ./scripts/qa_gate.ps1 -ReleaseBuild
 
       - name: Package Windows x64 release
         if: github.event_name == 'workflow_dispatch' && inputs.package_release

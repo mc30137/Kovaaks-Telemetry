@@ -1798,10 +1798,10 @@ pub(super) fn render_global_kpi_ribbon(
     let theory = review
         .and_then(|r| r.theory_before)
         .filter(|v| v.is_finite());
-    let score = ic.official_score;
+    let score = data::measured_score(ic);
     let ratio = theory
         .filter(|t| *t > 0.)
-        .map(|t| score as f64 / t)
+        .zip(score).map(|(t, score)| score as f64 / t)
         .filter(|v| v.is_finite());
     let tween = |name: &str, n: f32| {
         motion::animate_number(
@@ -1820,32 +1820,24 @@ pub(super) fn render_global_kpi_ribbon(
             .filter(|(a, b)| a.is_finite() && b.is_finite())
             .map(|(a, b)| format_kpi_compare_delta(lang, a, b, unit, good, d))
     };
-    let (hits, shots) = if let Some(a) = agg {
-        (a.accuracy_hits, a.accuracy_shots)
-    } else if ic.official_shots_fired > 0 {
-        (ic.official_shots_hit.into(), ic.official_shots_fired.into())
-    } else {
-        (
-            ic.telemetry_shots_hit.into(),
-            ic.telemetry_shots_fired.into(),
-        )
-    };
+    let (hits, shots) = agg.map(|a| (a.accuracy_hits, a.accuracy_shots))
+        .or_else(|| data::hit_evidence(ic)).unwrap_or((0, 0));
     let score_cmp = delta(
-        Some(score),
-        cmp.map(|c| c.session_meta.integrity_check.official_score),
+        score,
+        cmp.and_then(|c| data::measured_score(&c.session_meta.integrity_check)),
         "",
         Some(true),
         1,
     );
     let score_sub = if let Some((s, _)) = &score_cmp {
         s.clone()
-    } else if let Some(a) = agg {
+    } else if let Some(a) = agg.filter(|_| score.is_some()) {
         format!("{} · PB {:.1}", a.run_count, a.best_score)
     } else {
         format!(
             "{} {}",
             tr(lang, "距赛前理论", "vs theory"),
-            theory.map_or_else(|| "—".into(), |t| format!("{:+.1}", score as f64 - t))
+            theory.zip(score).map_or_else(|| "—".into(), |(t, v)| format!("{:+.1}", v as f64 - t))
         )
     };
     let score_color = lerp_color(
@@ -1859,18 +1851,20 @@ pub(super) fn render_global_kpi_ribbon(
         } else {
             tr(lang, "实际得分 · Score", "Actual score")
         },
-        value: fmt(Some(tween("score", score)), 1, ""),
+        value: fmt(score.map(|s| tween("score", s)), 1, ""),
         sub: score_sub,
         color: score_color,
         delta: None,
         help: "",
     };
-    let acc = (shots > 0 || sum.accuracy_pct > 0.).then_some(sum.accuracy_pct);
+    let acc = (shots > 0 && hits <= shots).then_some(sum.accuracy_pct).filter(|v| (0.0..=100.0).contains(v));
     let accuracy = Readout {
         title: tr(lang, "命中率", "Accuracy"),
         value: fmt(acc.map(|v| tween("acc", v)), 1, "%"),
         color: palette::ACC_CYAN,
-        sub: if shots > 0 && hits <= shots {
+        sub: if shots > 0 && mode != KpiMetricMode::Click {
+            format!("{} {hits} / {shots}", tr(lang, "命中采样", "Hit ticks"))
+        } else if shots > 0 && hits <= shots {
             format!(
                 "{} {hits} / {} {}",
                 tr(lang, "命中", "Hits"),
@@ -1882,7 +1876,7 @@ pub(super) fn render_global_kpi_ribbon(
         },
         delta: delta(
             acc,
-            cmp.map(|c| c.overall_summary.accuracy_pct),
+            cmp.filter(|c| kpi_metric_mode(c) == mode).and_then(data::evidenced_accuracy),
             "%",
             Some(true),
             1,
