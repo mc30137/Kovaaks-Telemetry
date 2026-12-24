@@ -623,7 +623,7 @@ fn command_row(
         let width = ui.available_width();
         let combo = ((width - 135.) * 0.5).clamp(54., if lang == UiLang::Zh { 135. } else { 162. });
         ui.scope(|ui| {
-            ui.set_max_width((width - 2. * combo - 56.).max(80.));
+            ui.set_max_width((width - 2. * combo - 56.).max(96.));
             render_scenario_trigger(ui, lang, state, display);
         });
         let (r, _) = ui.allocate_exact_size(Vec2::new(1., 17.), Sense::hover());

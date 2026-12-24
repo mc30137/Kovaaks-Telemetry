@@ -2838,12 +2838,9 @@ fn sector_best_from_paired_files_reaches_selected_history_page() {
 fn tracking_scores_reach_history_without_inheriting_click_eligibility() {
     verify_paired_history(true);
 }
-fn verify_paired_history(beam:bool) {
+fn paired_history_fixtures(root: &Path, beam: bool) -> Vec<PathBuf> {
     use crate::collector::perf_watcher::{format_epoch_ms_iso8601, tests::build_sector_perf};
     use crate::gui::official_history::official_stem_tag20;
-    use std::time::{Duration, Instant};
-    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-sector-").unwrap();
-    let root = dir.path();
     let sessions = root.join("sessions");
     let stats = root.join("stats");
     let perf = root.join("performances");
@@ -2897,6 +2894,15 @@ fn verify_paired_history(beam:bool) {
         std::fs::write(stats.join(format!("{stem} Stats.csv")), csv).unwrap();
         paths.push(path);
     }
+    paths
+}
+
+fn verify_paired_history(beam:bool) {
+    use std::time::{Duration, Instant};
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-sector-").unwrap();
+    let root = dir.path();
+    let sessions = root.join("sessions");
+    let paths = paired_history_fixtures(root, beam);
     let mut h = B7Harness::new(
         sessions.clone(),
         Vec2::new(1440., 1080.),
@@ -2999,11 +3005,36 @@ fn generate_ui_v2_full_app_screenshots() {
     let external = std::env::var_os("KVK_V2_SESSIONS_DIR").map(PathBuf::from);
     let sessions_dir = external.clone().unwrap_or_else(|| tmp.path().join("sessions"));
     let synthetic = if external.is_none() {
-        std::fs::create_dir_all(&sessions_dir).unwrap();
-        let p = b7_write_session(&sessions_dir, "Pasu", 50.0, true);
-        let perf = tmp.path().join("synthetic.perf");
-        std::fs::write(&perf, crate::collector::perf_watcher::tests::build_sector_perf(1_765_400_000_000, 5, 105.0, 25)).unwrap();
-        Some((p, perf))
+        // Reuse the exact chronological score/PB oracle corpus so the depicted
+        // score, official curve, three sectors and history agree with each other.
+        let paths = paired_history_fixtures(tmp.path(), false);
+        let selected = paths[5].clone();
+        let temp = tmp.path().join("sidecar-source");
+        std::fs::create_dir(&temp).unwrap();
+        let source = b7_write_session(&temp, "Pasu", 37.5, true);
+        let mut report: AiCoachSessionReport = serde_json::from_slice(&std::fs::read(&selected).unwrap()).unwrap();
+        let side = selected.with_extension("replay.json");
+        std::fs::copy(temp.join(format!("{}.replay.json", source.file_name().unwrap().to_string_lossy())), &side).unwrap();
+        report.replay_file = Some(side.file_name().unwrap().to_string_lossy().into_owned());
+        report.accuracy_heatmap.coordinate_system = "view_aligned_target_plane_normalized_uv".into();
+        let ic = &report.session_meta.integrity_check;
+        report.shot_events = (0..ic.official_shots_fired).map(|i| {
+            let hit = i < ic.official_shots_hit;
+            let radius = if hit { 0.3 } else { 1.2 };
+            let angle = i as f32 * 1.3;
+            crate::types::ShotEventRecord {
+                shot_id: i + 1,
+                t_ms: 25_000. + i as f64 * 80.,
+                is_hit: hit,
+                u_norm: angle.cos() * radius,
+                v_norm: angle.sin() * radius,
+                r_norm: radius,
+                ..Default::default()
+            }
+        }).collect();
+        report.overall_summary.accuracy_pct = 100. * ic.official_shots_hit as f32 / ic.official_shots_fired as f32;
+        std::fs::write(&selected, serde_json::to_vec(&report).unwrap()).unwrap();
+        Some(selected)
     } else { None };
 
     let ctx = egui::Context::default();
@@ -3017,23 +3048,23 @@ fn generate_ui_v2_full_app_screenshots() {
     app.history_shell.right_drawer_collapsed = false;
     app.refresh_sessions();
 
-    if let Some((path, perf)) = synthetic {
-        let mut row = b7_mk_row(RunId::Telemetry(path), "Pasu", 1_765_400_000_000, 105.);
-        row.evidence.perf_path = Some(perf);
-        row.capabilities = crate::gui::official_history::compute_capabilities(row.badge, &row.evidence);
-        app.history_rows = vec![row];
-    }
-    assert!(!app.history_rows.is_empty(), "screenshots require a loaded training fixture");
-
-    // 尽量选中带回放侧车的最新对局
-    if let Some(id) = app
-        .history_rows
-        .iter()
-        .find(|r| r.capabilities.replay_3d.is_ok())
-        .map(|r| r.id.clone())
-    {
+    if let Some(path) = synthetic {
+        use std::time::{Duration, Instant};
+        app.settings.include_official_history = true;
+        app.official_history.start_scan(Some(tmp.path()));
+        let start = Instant::now();
+        while !app.official_history.poll_updates() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.rebuild_history_rows();
+        let id = RunId::Telemetry(path);
+        assert!(app.score_sectors.contains_key(&id), "screenshot must exercise a verified score track");
+        app.select_history_run(id);
+    } else if let Some(id) = app.history_rows.iter().find(|r| r.capabilities.replay_3d.is_ok()).map(|r| r.id.clone()) {
         app.select_history_run(id);
     }
+    assert!(!app.history_rows.is_empty(), "screenshots require a loaded training fixture");
 
     fn run_full_frame(
         ctx: &egui::Context,
@@ -3165,6 +3196,7 @@ fn generate_ui_v2_full_app_screenshots() {
                 app.active_page = PrimaryNavPage::Rating;
             }
         });
+        crate::gui::screenshot::observe_color_textures(ctx, &out.textures_delta);
         (out, logical)
     }
 
