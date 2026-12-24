@@ -44,7 +44,7 @@ fn put_fixed32_field(out: &mut Vec<u8>, field: u32, value: f32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-/// 事件元组：`(游戏内相对秒, 开火, 命中, 未命中, 击杀, 得分增量)`。
+/// 事件元组：`(事件源相对秒, 开火, 命中, 未命中, 击杀, 得分增量)`。
 type Event = (f32, u32, u32, u32, u32, f32);
 
 /// 构造完整 `.perf` 字节流：头部（场景名/时间戳/预算与时间缩放）+ 逐事件消息。
@@ -171,6 +171,69 @@ fn perf_timeline_maps_075_slowmo_game_seconds_onto_wall_clock_axis() {
     // 游戏内 44.25s -> 墙钟 59.0s
     assert_eq!(decoded.timeline[59].kills, 1);
     assert_eq!(decoded.timeline[58].kills, 0);
+}
+
+#[test]
+fn scaled_header_does_not_rescale_a_wall_clock_tick_stream_or_fill_true_gaps() {
+    let dir = StagingTempDir::with_prefix("kw-wall-ticks-").unwrap();
+    for scale in [0.8_f32, 0.9, 1.0] {
+        for omitted in [None, Some(21)] {
+            let events: Vec<Event> = (1..=60)
+                .filter(|&tick| Some(tick) != omitted)
+                .map(|tick| {
+                    let jitter = if tick % 4 == 0 { 0.001 } else { -0.007 };
+                    (tick as f32 + jitter, 2, 1, 1, 0, 1.0)
+                })
+                .collect();
+            let path = write(dir.path(), "wall.perf", &build_perf("wall ticks", 60.0 * scale, scale, &events));
+            let run = parse_perf_protobuf_with_timeline(&path).unwrap();
+            assert!((run.summary.duration_sec - 60.0).abs() < 0.001);
+            assert_eq!(run.timeline.len(), 60);
+            for (index, bucket) in run.timeline.iter().enumerate() {
+                assert_eq!(bucket.sec, index as u32);
+                let active = Some(index as i32 + 1) != omitted;
+                assert_eq!(bucket.shots_fired, if active { 2 } else { 0 });
+                assert_eq!(bucket.accuracy_pct, active.then_some(50.0));
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_or_late_wall_ticks_align_only_when_the_entire_budget_grid_was_observed() {
+    let dir = StagingTempDir::with_prefix("kw-tick-grid-").unwrap();
+    for scale in [0.8_f32, 1.] {
+        for jitter in [0., 0.001] {
+            for complete in [false, true] {
+                let events: Vec<Event> = (1..=60)
+                    .filter(|tick| complete || *tick != 15)
+                    .map(|tick| (tick as f32 + jitter, 1, 1, 0, 0, 1.))
+                    .collect();
+                let path = write(dir.path(), "grid.perf",
+                    &build_perf("grid", 60. * scale, scale, &events));
+                let run = parse_perf_protobuf_with_timeline(&path).unwrap();
+                if complete {
+                    assert_eq!(run.timeline.len(), 60);
+                    assert!(run.timeline.iter().all(|b| b.shots_fired == 1));
+                } else {
+                    // Exact-looking event times without a complete grid are ambiguous;
+                    // retain standard [start,end) indexing rather than inventing a tick.
+                    assert_eq!(run.timeline[0].shots_fired, 0);
+                    assert_eq!(run.timeline[15].shots_fired, 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_wall_stream_is_not_stretched_to_a_complete_minute() {
+    let dir = StagingTempDir::with_prefix("kw-partial-wall-").unwrap();
+    let path = write(dir.path(), "partial.perf", &build_perf("partial", 48., 0.8,
+        &[(0.20, 1, 1, 0, 0, 1.), (47.99, 1, 1, 0, 0, 1.)]));
+    let run = parse_perf_protobuf_with_timeline(&path).unwrap();
+    assert_eq!(run.timeline.len(), 48);
+    assert_eq!(run.timeline[47].shots_fired, 1);
 }
 
 #[test]

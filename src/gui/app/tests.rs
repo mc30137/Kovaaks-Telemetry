@@ -98,6 +98,7 @@ fn test_history_ttk_values_skips_zero_samples() {
         is_synthetic: false,
         is_empty_run: false,
         is_incomplete: false,
+        score_known: true,
         official_score: 0.0,
         accuracy_pct: 0.0,
         kills_total: kills,
@@ -404,6 +405,7 @@ fn test_session_date_and_category_filtering() {
         is_synthetic: false,
         is_empty_run: false,
         is_incomplete: false,
+        score_known: true,
         official_score: 0.0,
         accuracy_pct: 0.0,
         kills_total: 0,
@@ -520,6 +522,7 @@ fn test_scenario_filter_orders_by_most_recent_and_matches_exact() {
             is_synthetic: false,
             is_empty_run: false,
             is_incomplete: false,
+            score_known: true,
             official_score: 0.0,
             accuracy_pct: 0.0,
             kills_total: 0,
@@ -631,6 +634,7 @@ fn test_filter_same_scenario_time_scopes_and_custom_range() {
                 is_synthetic,
                 is_empty_run,
                 is_incomplete: false,
+                score_known: true,
                 official_score: 100.0,
                 accuracy_pct: 90.0,
                 kills_total: 80,
@@ -1712,6 +1716,7 @@ impl B7Harness {
         app.settings.include_official_history = false;
         app.lang = lang;
         app.nav_collapsed = nav_collapsed;
+        app.settings.enable_animations = false;
         // `new_with_ctx` 会按设置把 zoom 重置回 1.0，缩放必须在建壳之后再设置。
         ctx.set_zoom_factor(zoom);
         let mut harness = Self {
@@ -1742,6 +1747,7 @@ impl B7Harness {
             ..Default::default()
         };
         ctx.run(input, |ctx| {
+            crate::gui::motion::sync_context_config(ctx, app.settings.enable_animations);
             let pending_count = app.coach_export_page.count_pending_unexported(&app.sessions);
             app.render_primary_nav_rail(ctx, &CollectorStatus::WaitingForGame, 0, 0, pending_count);
             let mut requested_tab: Option<ActiveTabId> = None;
@@ -1978,20 +1984,20 @@ fn test_history_page_headless_window_zoom_nav_lang_matrix() {
                     "[{tag}] 折叠/展开左侧导航的文字标签状态错误"
                 );
 
-                // 4) 中英文实时切换：顶部趋势口径开关按语言渲染（始终位于页面顶部，不受滚动裁剪影响）。
-                let trend_toggle = if lang == UiLang::Zh {
-                    "趋势含官方历史"
+                // 4) 中英文实时切换：顶部图表舞台分段控件按语言渲染（始终位于首屏上半区）。
+                let stage_toggle = if lang == UiLang::Zh {
+                    "本局走势"
                 } else {
-                    "Trend: All Sources"
+                    "In-run"
                 };
                 assert!(
-                    harness.text_present(trend_toggle),
-                    "[{tag}] 未渲染出对应语言的活动文案「{trend_toggle}」"
+                    harness.text_present(stage_toggle),
+                    "[{tag}] 未渲染出对应语言的活动文案「{stage_toggle}」"
                 );
                 let other_lang_toggle = if lang == UiLang::Zh {
-                    "Trend: All Sources"
+                    "In-run"
                 } else {
-                    "趋势含官方历史"
+                    "本局走势"
                 };
                 assert!(
                     !harness.text_present(other_lang_toggle),
@@ -2261,16 +2267,8 @@ fn test_history_page_upper_half_scrolls_under_large_font() {
     let first = b7_write_session(&sessions_dir, "Pasu", 82.0, true);
     let second = b7_write_session(&sessions_dir, "Pasu 2", 80.0, false);
 
-    // 趋势标题较早滚出裁剪区，用仍可见的趋势画布下沿测量位移。
-    let trend_bottom = |out: &egui::FullOutput| {
-        b7_filled_rects(out)
-            .find(|(r, color, _)| {
-                *color == palette::BG_CANVAS && (r.height() - 176.0).abs() < 1.0
-            })
-            .map(|(r, _, clip)| r.intersect(clip))
-            .filter(|r| r.is_positive())
-            .map(|r| r.bottom())
-    };
+    // 以顶部图表舞台分段控件「本局走势」的下沿测量上半区真实滚动位移。
+    let stage_bottom = |out: &egui::FullOutput| b7_visible_text(out, "本局走势").map(|r| r.bottom());
     // 热力球画布为正方形，趋势图与抽屉中的条带不会命中。
     let heatmap_height = |out: &egui::FullOutput| {
         b7_filled_rects(out)
@@ -2293,25 +2291,26 @@ fn test_history_page_upper_half_scrolls_under_large_font() {
         b7_seed_history(&mut harness.app, &first, &second);
         let before = harness.frame(Vec::new());
         let trigger = b7_visible_text(&before, "Pasu").expect("顶部应显示项目触发器");
-        let trend = b7_visible_text(&before, "同项目近期趋势").expect("首屏应显示趋势标题");
-        let initial_bottom = trend_bottom(&before).expect("首屏应显示趋势画布");
-        assert!(trigger.top() < 60.0 && trigger.bottom() < trend.top());
+        let stage = b7_visible_text(&before, "本局走势").expect("首屏应显示图表舞台切换栏");
+        let initial_bottom = stage_bottom(&before).expect("首屏应显示图表舞台");
+        assert!(trigger.top() < 60.0 && trigger.bottom() < stage.top());
         assert!(heatmap_height(&before) < 100.0);
 
         let mut moved_up = false;
         let mut best = 0.0_f32;
         for _ in 0..24 {
             let out = b7_scroll_upper_half(&mut harness);
-            moved_up |= trend_bottom(&out).is_some_and(|y| initial_bottom - y > 60.0);
+            let cur_bottom = stage_bottom(&out);
+            moved_up |= cur_bottom.is_none() || cur_bottom.is_some_and(|y| initial_bottom - y > 60.0);
             best = best.max(heatmap_height(&out));
             if best >= 250.0 {
                 let pinned = b7_visible_text(&out, "Pasu").expect("滚动后项目触发器应吸顶");
                 assert!((pinned.top() - trigger.top()).abs() < 1.0);
-                assert!(b7_visible_text(&out, "同项目近期趋势").is_none());
+                assert!(b7_visible_text(&out, "本局走势").is_none());
                 break;
             }
         }
-        assert!(moved_up, "{size:?} × {zoom} 趋势画布未明显上移");
+        assert!(moved_up, "{size:?} × {zoom} 上半区图表舞台未明显上移");
         assert!(
             best >= 250.0,
             "{size:?} × {zoom} 上半区滚动后热力图仅露出 {best} 点"
@@ -2352,24 +2351,22 @@ fn test_history_official_run_scrolls_from_upper_half_under_large_font() {
         Some(RunId::Official("pasu_off_perf".into()))
     );
 
-    // 局内双轴曲线高 215 点，排除上方高 176 点的趋势图。
+    // 以生产画布高度识别多指标图，排除上方趋势图。
     let curve_height = |out: &egui::FullOutput| {
         b7_filled_rects(out)
             .find(|(r, color, _)| {
-                *color == palette::BG_CANVAS && (r.height() - 215.0).abs() < 1.0
+                *color == palette::BG_CANVAS && (r.height() - crate::gui::official_detail::CURVE_HEIGHT).abs() < 1.0
             })
             .map_or(0.0, |(r, _, clip)| r.intersect(clip).height().max(0.0))
     };
     let before = harness.frame(Vec::new());
-    let trend = b7_visible_text(&before, "同项目近期趋势").expect("官方局应显示趋势");
     let badge = b7_visible_text(&before, "官方 .perf 记录").expect("首屏应显示官方摘要头");
-    assert!(trend.bottom() < badge.top());
-    assert!(curve_height(&before) < 100.0);
+    let stage = b7_visible_text(&before, "本局走势").expect("官方局应显示图表舞台切换栏");
+    assert!(badge.bottom() < stage.top());
     let mut out = before;
     for _ in 0..12 {
         out = b7_scroll_upper_half(&mut harness);
     }
-    assert!(b7_visible_text(&out, "同项目近期趋势").is_none());
     assert!(
         b7_visible_text(&out, "官方 .perf 记录").is_none(),
         "官方摘要头应滚出视口"
@@ -2403,14 +2400,18 @@ fn test_replay_viewport_usable_in_narrow_window_with_large_font() {
         "点击 Tab 栏「回放」应切到回放页"
     );
 
-    // 页签随正文滚动，窄窗首屏可能还看不到它；在页签可见的同一帧检查画布位置。
+    // 页签随正文滚动，窄窗首屏可能还看不到它；且下划线 Tab 横向滚动需多跑帧收敛。
+    let _ = harness.frame(Vec::new());
+    let _ = harness.frame(Vec::new());
     let mut out = harness.frame(Vec::new());
     let screen = harness.screen;
-    for _ in 0..12 {
+    for _ in 0..16 {
         if b7_visible_text(&out, "回放").is_some() {
             break;
         }
-        out = b7_scroll_upper_half(&mut harness);
+        let _ = b7_scroll_upper_half(&mut harness);
+        let _ = harness.frame(Vec::new());
+        out = harness.frame(Vec::new());
     }
     let tab_bottom = b7_visible_text(&out, "回放")
         .expect("窄窗大字体下应能滚动到回放页签")
@@ -2517,15 +2518,9 @@ fn test_merged_telemetry_with_perf_exposes_and_renders_in_run_curve() {
     let p = b7_write_session(&sessions_dir, "Pasu", 84.0, true);
 
     let perf_path = dir.path().join("demo.perf");
-    let mut header = Vec::new();
-    header.push((1 << 3) | 2);
-    let scen = b"Pasu";
-    header.push(scen.len() as u8);
-    header.extend_from_slice(scen);
-    let mut blob = Vec::new();
-    blob.push((1 << 3) | 2);
-    blob.push(header.len() as u8);
-    blob.extend_from_slice(&header);
+    let blob = crate::collector::perf_watcher::tests::build_sector_perf(
+        1_765_400_000_000, 5, 105., 25,
+    );
     std::fs::write(&perf_path, &blob).unwrap();
 
     let mut harness = B7Harness::new(
@@ -2544,7 +2539,11 @@ fn test_merged_telemetry_with_perf_exposes_and_renders_in_run_curve() {
 
     let _ = harness.frame(vec![]);
     assert!(!harness.text_present("查看局内 .perf 曲线"));
-    assert!(harness.text_present("本局得分与命中率走势"));
+    assert!(harness.text_present("官方 .perf"), "must render production decoder output rather than just the stage toolbar");
+    assert!(harness.text_present("官方 .perf 逐秒 · 有效 1s / 60s"), "must include witnessed stop-firing ticks after the final shot");
+    assert!(!harness.text_present("未记录逐秒事件时间戳"));
+    assert!(harness.text_present("纪录模式"));
+    assert!(harness.text_present("预设与选项"));
     assert!(harness.text_present("热力图 & 结论"));
     assert!(!harness.app.history_shell.perf_curve.collapsed);
     harness.click_text("收起");
@@ -2580,7 +2579,24 @@ fn test_narrow_drawer_overlay_opens_and_closes_without_crushing_canvas() {
 
     let _ = harness.frame(vec![]);
     assert!(!harness.app.history_shell.narrow_drawer_open);
-    harness.click_text("记录列表");
+    let toggle_rect: Rect = harness
+        .ctx
+        .data(|d| d.get_temp(egui::Id::new("right_panel_toggle_rect")))
+        .expect("右侧对局列表开关按钮位置应已记录");
+    let c = toggle_rect.center();
+    harness.frame(vec![egui::Event::PointerMoved(c)]);
+    harness.frame(vec![egui::Event::PointerButton {
+        pos: c,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::default(),
+    }]);
+    harness.frame(vec![egui::Event::PointerButton {
+        pos: c,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::default(),
+    }]);
     let _ = harness.frame(vec![]);
     assert!(harness.app.history_shell.narrow_drawer_open);
     assert!(harness.text_present("对局记录列表"));
@@ -2756,6 +2772,7 @@ fn test_ai_coach_nav_badge_clears_on_open_and_recounts_new_runs() {
         is_synthetic: false,
         is_empty_run: false,
         is_incomplete: false,
+        score_known: true,
         official_score: 100.0,
         accuracy_pct: 90.0,
         kills_total: 80,
@@ -2815,11 +2832,15 @@ fn test_ai_coach_nav_badge_clears_on_open_and_recounts_new_runs() {
 /// steal or manufacture a record for the selected round.
 #[test]
 fn sector_best_from_paired_files_reaches_selected_history_page() {
-    use crate::collector::perf_watcher::{format_epoch_ms_iso8601, tests::build_perf_bytes};
+    verify_paired_history(false);
+}
+#[test]
+fn tracking_scores_reach_history_without_inheriting_click_eligibility() {
+    verify_paired_history(true);
+}
+fn paired_history_fixtures(root: &Path, beam: bool) -> Vec<PathBuf> {
+    use crate::collector::perf_watcher::{format_epoch_ms_iso8601, tests::build_sector_perf};
     use crate::gui::official_history::official_stem_tag20;
-    use std::time::{Duration, Instant};
-    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-sector-").unwrap();
-    let root = dir.path();
     let sessions = root.join("sessions");
     let stats = root.join("stats");
     let perf = root.join("performances");
@@ -2853,21 +2874,12 @@ fn sector_best_from_paired_files_reaches_selected_history_page() {
         ic.telemetry_shots_fired = kills + 5;
         ic.official_shots_hit = kills;
         ic.telemetry_shots_hit = kills;
+        report.is_beam_tracking_session=beam;
         report.tracking_analysis.applicable = true; // Pasu targets move; the weapon still clicks.
         report.overall_summary.kills_total = kills;
         report.overall_summary.avg_ttk_ms = 400.;
         std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
-        let mut blob = build_perf_bytes(
-            "Pasu",
-            "v1",
-            ts,
-            60.,
-            ((kills + 5).into(), kills.into()),
-            score,
-            kills.into(),
-        );
-        blob.extend([0x12, 0x05, 0x0D]);
-        blob.extend(59.99f32.to_le_bytes());
+        let blob=build_sector_perf(ts,kills,score,if i==5 {25} else {4});
         std::fs::write(perf.join(format!("{stem} Performance.perf")), blob).unwrap();
         let clocks = match i {
             4 => "Challenge End,12:00:58.000\nFight Time,60",
@@ -2882,6 +2894,15 @@ fn sector_best_from_paired_files_reaches_selected_history_page() {
         std::fs::write(stats.join(format!("{stem} Stats.csv")), csv).unwrap();
         paths.push(path);
     }
+    paths
+}
+
+fn verify_paired_history(beam:bool) {
+    use std::time::{Duration, Instant};
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-sector-").unwrap();
+    let root = dir.path();
+    let sessions = root.join("sessions");
+    let paths = paired_history_fixtures(root, beam);
     let mut h = B7Harness::new(
         sessions.clone(),
         Vec2::new(1440., 1080.),
@@ -2900,21 +2921,56 @@ fn sector_best_from_paired_files_reaches_selected_history_page() {
     crate::gui::data::scan_sessions_recursive_one_level(&sessions, &mut h.app.sessions);
     h.app.rebuild_history_rows();
     let id = |i: usize| RunId::Telemetry(paths[i].clone());
+    if beam {
+        assert!(!h.app.sector_bests.contains_key(&id(5)), "beam must not report click highlights");
+    } else {
     assert!(h.app.sector_bests.contains_key(&id(5)));
     assert!(!h.app.sector_bests.contains_key(&id(6)));
     let hl10 = h.app.sector_bests[&id(5)].get(10).expect("10s highlight");
     assert_eq!((hl10.start_sec, hl10.end_sec, hl10.kills, hl10.previous), (20, 30, 3, 1));
+    }
     h.app.active_page = PrimaryNavPage::History;
     h.app.select_history_run(id(5));
-    assert!(h.text_present("本局得分与命中率走势"));
-    assert!(h.text_present("★ 本局最佳 3s"));
-    h.click_text("最佳 10s");
+    assert!(h.text_present("纪录模式"));
+    assert!(h.text_present("预设与选项"));
+    let deadline=Instant::now()+Duration::from_secs(5);
+    while !h.text_present("赛前理论最佳") {
+        assert!(Instant::now()<deadline,"verified input never reached the selected history chart");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.text_present("110.00"));
+    assert!(!h.app.score_sectors.contains_key(&id(4)));
+    let review=h.app.score_review.selected(Some((&id(5),&h.app.score_sectors[&id(5)]))).unwrap();
+    assert_eq!(review.prior,3);
+    assert_eq!((review.sectors[1].current,review.sectors[1].best,review.sectors[1].prior_n),(10.,10.,3));
+    // Before the correction a short burst was called the only "sustained" improvement.
+    // In these complete traces 10 points at second 25 beat 0 on [5,60); adding
+    // second 4 includes the opponents' 100 points. The current total is not a PB.
+    assert!(review.highlights.iter().any(|v|matches!(v.kind,crate::gui::score_sectors::HighlightKind::AllTime)
+        && (v.start,v.end,v.score,v.reference)==(5,60,10.,0.)), "{:?}",review.highlights);
+
+    if beam { return; }
+    for _ in 0..12 {
+        if h.text_present("预设与选项") { break; }
+        b7_scroll_upper_half(&mut h);
+    }
+    h.click_text("预设与选项");
+    let _ = h.frame(vec![]);
+    h.click_text("击杀赛段详情");
+    let _ = h.frame(vec![]);
+    h.click_text_exact("10s");
+    let _ = h.frame(vec![]);
+    h.click_text("预设与选项");
     let _ = h.frame(vec![]);
     assert_eq!(h.app.history_shell.perf_curve.window_sec, 10);
-    assert!(h.text_present("★ 本局最佳 10s"));
+    for _ in 0..12 {
+        if h.text_present("个人最佳 10 秒") { break; }
+        b7_scroll_upper_half(&mut h);
+    }
+    assert!(h.text_present("个人最佳 10 秒"));
     assert!(h.text_present("20–30") || h.text_present("0:20–0:30"));
     h.app.time_scope = ScenarioTimeScope::AllTime;
-    assert!(!h.text_present("★ 本局最佳 10s"));
+    assert!(!h.text_present("个人最佳 10 秒"));
 }
 
 #[test]
@@ -2929,4 +2985,326 @@ fn legacy_settings_json_deserializes_score_curve_defaults() {
     let ui = crate::gui::official_detail::PerfCurveUiState::from_settings(&parsed);
     assert!(ui.show_score && ui.show_acc && ui.show_best && !ui.collapsed);
     assert_eq!(ui.window_sec, 3);
+}
+
+#[test]
+#[ignore = "生成 UI v2 全页面真实无头验收截图到 KVK_V2_VERIFY_DIR"]
+fn generate_ui_v2_full_app_screenshots() {
+    use crate::gui::history_shell::HistoryStageMode;
+    use crate::gui::screenshot::render_to_png;
+    use crate::gui::settings::ScoreCurveMode;
+
+    let out_dir = std::env::var("KVK_V2_VERIFY_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("kovaaks_v2_full"));
+    std::fs::create_dir_all(&out_dir).expect("创建截图输出目录");
+
+    // An explicitly requested isolated corpus is never modified. Otherwise
+    // generate a self-contained synthetic telemetry + replay + official curve.
+    let tmp = crate::temp_util::StagingTempDir::with_prefix("kvk-screen-").unwrap();
+    let external = std::env::var_os("KVK_V2_SESSIONS_DIR").map(PathBuf::from);
+    let sessions_dir = external.clone().unwrap_or_else(|| tmp.path().join("sessions"));
+    let synthetic = if external.is_none() {
+        // Reuse the exact chronological score/PB oracle corpus so the depicted
+        // score, official curve, three sectors and history agree with each other.
+        let paths = paired_history_fixtures(tmp.path(), false);
+        let selected = paths[5].clone();
+        let temp = tmp.path().join("sidecar-source");
+        std::fs::create_dir(&temp).unwrap();
+        let source = b7_write_session(&temp, "Pasu", 37.5, true);
+        let mut report: AiCoachSessionReport = serde_json::from_slice(&std::fs::read(&selected).unwrap()).unwrap();
+        let side = selected.with_extension("replay.json");
+        std::fs::copy(temp.join(format!("{}.replay.json", source.file_name().unwrap().to_string_lossy())), &side).unwrap();
+        report.replay_file = Some(side.file_name().unwrap().to_string_lossy().into_owned());
+        report.accuracy_heatmap.coordinate_system = "view_aligned_target_plane_normalized_uv".into();
+        let ic = &report.session_meta.integrity_check;
+        report.shot_events = (0..ic.official_shots_fired).map(|i| {
+            let hit = i < ic.official_shots_hit;
+            let radius = if hit { 0.3 } else { 1.2 };
+            let angle = i as f32 * 1.3;
+            crate::types::ShotEventRecord {
+                shot_id: i + 1,
+                t_ms: 25_000. + i as f64 * 80.,
+                is_hit: hit,
+                u_norm: angle.cos() * radius,
+                v_norm: angle.sin() * radius,
+                r_norm: radius,
+                ..Default::default()
+            }
+        }).collect();
+        report.overall_summary.accuracy_pct = 100. * ic.official_shots_hit as f32 / ic.official_shots_fired as f32;
+        std::fs::write(&selected, serde_json::to_vec(&report).unwrap()).unwrap();
+        Some(selected)
+    } else { None };
+
+    let ctx = egui::Context::default();
+    let shared = Arc::new(Mutex::new(AppSharedState::default()));
+    let mut app = KovaaksCoachApp::new_with_ctx(&ctx, shared, sessions_dir);
+    app.official_history.clear();
+    app.settings.include_official_history = false;
+    app.settings.enable_animations = false;
+    app.lang = UiLang::Zh;
+    app.nav_collapsed = false;
+    app.history_shell.right_drawer_collapsed = false;
+    app.refresh_sessions();
+
+    if let Some(path) = synthetic {
+        use std::time::{Duration, Instant};
+        app.settings.include_official_history = true;
+        app.official_history.start_scan(Some(tmp.path()));
+        let start = Instant::now();
+        while !app.official_history.poll_updates() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.rebuild_history_rows();
+        let id = RunId::Telemetry(path);
+        assert!(app.score_sectors.contains_key(&id), "screenshot must exercise a verified score track");
+        app.select_history_run(id);
+    } else if let Some(id) = app.history_rows.iter().find(|r| r.capabilities.replay_3d.is_ok()).map(|r| r.id.clone()) {
+        app.select_history_run(id);
+    }
+    assert!(!app.history_rows.is_empty(), "screenshots require a loaded training fixture");
+
+    fn run_full_frame(
+        ctx: &egui::Context,
+        app: &mut KovaaksCoachApp,
+        size_px: Vec2,
+        zoom: f32,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Vec2) {
+        let logical = size_px / zoom;
+        ctx.set_zoom_factor(zoom);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, logical)),
+            events,
+            time: Some(ctx.frame_nr() as f64 / 60.),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            crate::gui::motion::sync_context_config(ctx, false);
+            if app.sleep_preview_open {
+                let _ = render_sleep_mask(
+                    app.lang,
+                    app.sleep_preview_trigger,
+                    ctx,
+                    500,
+                    1000,
+                    None,
+                );
+                return;
+            }
+            let pending_count = app.coach_export_page.count_pending_unexported(&app.sessions);
+            app.render_primary_nav_rail(
+                ctx,
+                &CollectorStatus::WaitingForGame,
+                0,
+                0,
+                pending_count,
+            );
+            let mut requested_tab: Option<ActiveTabId> = None;
+            let mut requested_session: Option<PathBuf> = None;
+            let mut requested_rating_page = false;
+            match app.active_page {
+                PrimaryNavPage::History => {
+                    app.render_history_page(
+                        ctx,
+                        &mut requested_tab,
+                        &mut requested_session,
+                        &mut requested_rating_page,
+                    );
+                }
+                PrimaryNavPage::Overview => {
+                    let active_rx = app.coach_export_page.active_prescription().cloned();
+                    let actions = render_overview_page(
+                        ctx,
+                        app.lang,
+                        &app.sessions,
+                        app.selected_session_path.as_deref(),
+                        app.current_report.as_ref(),
+                        app.cached_sensitivity_meta.as_ref(),
+                        &app.grip_style_input,
+                        &app.data_save_dir,
+                        pending_count,
+                        &mut app.overview_state,
+                        &mut app.html_export_feedback,
+                        AppUiMode::Professional,
+                        active_rx.as_ref(),
+                    );
+                    app.apply_page_nav_actions(actions, &mut requested_session);
+                }
+                PrimaryNavPage::Rating => {
+                    let actions = render_rating_page(
+                        ctx,
+                        app.lang,
+                        &app.sessions,
+                        app.selected_session_path.as_deref(),
+                        app.current_report.as_ref(),
+                        app.cached_sensitivity_meta.as_ref(),
+                        &app.grip_style_input,
+                        &app.data_save_dir,
+                        app.current_replay.as_ref(),
+                        &mut app.rating_state,
+                        &mut app.html_export_feedback,
+                    );
+                    app.apply_page_nav_actions(actions, &mut requested_session);
+                }
+                PrimaryNavPage::SensLab => {
+                    let cur_dpi = if app.settings.mouse_dpi > 0 {
+                        app.settings.mouse_dpi
+                    } else {
+                        1600
+                    };
+                    let mouse_sum = format_mouse_summary(&app.mouse_model_input, app.settings.mouse_weight_g);
+                    let pad_sum = format_mousepad_summary(&app.mousepad_surface_input, &app.mousepad_glide_input);
+                    let _ = render_sens_lab_page(
+                        ctx,
+                        app.lang,
+                        &app.data_save_dir,
+                        &app.sessions,
+                        app.cached_sensitivity_meta.as_ref(),
+                        cur_dpi,
+                        &app.sens_scale_input,
+                        app.settings.fov_deg,
+                        &app.grip_style_input,
+                        &mouse_sum,
+                        &pad_sum,
+                        &app.mousepad_surface_input,
+                        &app.mousepad_glide_input,
+                        &mut app.sens_lab_state,
+                    );
+                }
+                PrimaryNavPage::AiCoach => {
+                    let _ = app.coach_export_page.render_page(
+                        ctx,
+                        app.lang,
+                        &app.data_save_dir,
+                        &app.sessions,
+                    );
+                }
+                PrimaryNavPage::Settings => {
+                    app.render_settings_page(ctx);
+                }
+            }
+            if let Some(tab) = requested_tab {
+                app.active_tab = tab;
+            }
+            if let Some(path) = requested_session {
+                app.select_history_run(RunId::Telemetry(path));
+            }
+            if requested_rating_page {
+                app.active_page = PrimaryNavPage::Rating;
+            }
+        });
+        crate::gui::screenshot::observe_color_textures(ctx, &out.textures_delta);
+        (out, logical)
+    }
+
+    let capture_view = |ctx: &egui::Context,
+                        app: &mut KovaaksCoachApp,
+                        out_dir: &Path,
+                        name: &str,
+                        size_px: Vec2,
+                        zoom: f32,
+                        scroll_delta_y: f32| {
+        for _ in 0..15 { let _ = run_full_frame(ctx, app, size_px, zoom, Vec::new()); }
+        let (out, logical) = if scroll_delta_y.abs() > 0.1 {
+            let events = vec![
+                egui::Event::PointerMoved(Pos2::new((size_px.x / zoom) * 0.45, size_px.y / zoom * 0.5)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, scroll_delta_y),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = run_full_frame(ctx, app, size_px, zoom, events);
+            for _ in 0..24 { let _ = run_full_frame(ctx, app, size_px, zoom, Vec::new()); }
+            run_full_frame(ctx, app, size_px, zoom, Vec::new())
+        } else {
+            run_full_frame(ctx, app, size_px, zoom, Vec::new())
+        };
+        let path = out_dir.join(name);
+        render_to_png(ctx, out, logical, zoom, palette::BG_ROOT, &path)
+            .unwrap_or_else(|e| panic!("写出 {name} 失败: {e}"));
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        println!("SAVED {name} ({len} bytes)");
+    };
+
+    let std_size = Vec2::new(1440.0, 900.0);
+
+    // 01: History default Record top
+    app.active_page = PrimaryNavPage::History;
+    app.active_tab = ActiveTabId::Heatmap;
+    app.history_shell.stage_mode = HistoryStageMode::Intra;
+    app.history_shell.perf_curve.mode = ScoreCurveMode::Record;
+    app.nav_collapsed = false;
+    app.history_shell.right_drawer_collapsed = false;
+    app.sleep_preview_open = false;
+    capture_view(&ctx, &mut app, &out_dir, "01_history_record_top.png", std_size, 1.0, 0.0);
+
+    // 02: History scrolled down to underline 7-Tab bar + Heatmap & conclusions
+    capture_view(&ctx, &mut app, &out_dir, "02_history_heatmap_scroll.png", std_size, 1.0, -520.0);
+
+    // 03: History Performance mode (scroll back up first)
+    let _ = run_full_frame(&ctx, &mut app, std_size, 1.0, vec![
+        egui::Event::PointerMoved(Pos2::new(600.0, 450.0)),
+        egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, 800.0), modifiers: egui::Modifiers::NONE },
+    ]);
+    app.history_shell.perf_curve.mode = ScoreCurveMode::Performance;
+    capture_view(&ctx, &mut app, &out_dir, "03_history_performance.png", std_size, 1.0, 0.0);
+
+    // 04: History Dual chart mode
+    app.history_shell.stage_mode = HistoryStageMode::Dual;
+    app.history_shell.perf_curve.mode = ScoreCurveMode::Record;
+    capture_view(&ctx, &mut app, &out_dir, "04_history_dual_chart.png", std_size, 1.0, 0.0);
+
+    // 05: History Trend solo mode
+    app.history_shell.stage_mode = HistoryStageMode::Trend;
+    capture_view(&ctx, &mut app, &out_dir, "05_history_trend_solo.png", std_size, 1.0, 0.0);
+
+    // 06: History Replay tab
+    app.history_shell.stage_mode = HistoryStageMode::Intra;
+    app.active_tab = ActiveTabId::Replay;
+    capture_view(&ctx, &mut app, &out_dir, "06_history_replay.png", std_size, 1.0, -600.0);
+
+    // 07: Collapsed left rail + right drawer
+    app.active_tab = ActiveTabId::Heatmap;
+    app.nav_collapsed = true;
+    app.history_shell.right_drawer_collapsed = true;
+    let _ = run_full_frame(&ctx, &mut app, std_size, 1.0, vec![
+        egui::Event::PointerMoved(Pos2::new(600.0, 450.0)),
+        egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, 900.0), modifiers: egui::Modifiers::NONE },
+    ]);
+    capture_view(&ctx, &mut app, &out_dir, "07_history_collapsed_rails.png", std_size, 1.0, 0.0);
+
+    // 08: Narrow 960x680 @ 1.35x
+    app.nav_collapsed = false;
+    app.history_shell.right_drawer_collapsed = false;
+    capture_view(&ctx, &mut app, &out_dir, "08_history_narrow_960x680_135x.png", Vec2::new(960.0, 680.0), 1.35, 0.0);
+
+    // 09: Overview
+    app.active_page = PrimaryNavPage::Overview;
+    capture_view(&ctx, &mut app, &out_dir, "09_overview.png", std_size, 1.0, 0.0);
+
+    // 10: Rating
+    app.active_page = PrimaryNavPage::Rating;
+    capture_view(&ctx, &mut app, &out_dir, "10_rating.png", std_size, 1.0, 0.0);
+
+    // 11: SensLab
+    app.active_page = PrimaryNavPage::SensLab;
+    capture_view(&ctx, &mut app, &out_dir, "11_sens_lab.png", std_size, 1.0, 0.0);
+
+    // 12: AI Coach
+    app.active_page = PrimaryNavPage::AiCoach;
+    capture_view(&ctx, &mut app, &out_dir, "12_ai_coach.png", std_size, 1.0, 0.0);
+
+    // 13: Settings
+    app.active_page = PrimaryNavPage::Settings;
+    capture_view(&ctx, &mut app, &out_dir, "13_settings.png", std_size, 1.0, 0.0);
+
+    // 14: Sleep Preview Overlay
+    app.sleep_preview_open = true;
+    capture_view(&ctx, &mut app, &out_dir, "14_sleep_preview.png", std_size, 1.0, 0.0);
+
+    println!("UI v2 full-app screenshots written to {}", out_dir.display());
 }

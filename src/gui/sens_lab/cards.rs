@@ -316,14 +316,14 @@ pub(super) fn render_silent_diagnosis_card(
 
     let diag_resp = egui::Frame::none()
         .fill(palette::BG_CARD)
-        .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(12.0))
+        .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+        .rounding(crate::gui::widgets::CARD_ROUNDING)
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 egui::Frame::none()
-                    .fill(palette::tint(accent, 36))
+                    .fill(palette::tint(accent, 24))
                     .stroke(Stroke::NONE)
                     .rounding(Rounding::same(6.0))
                     .inner_margin(Margin::symmetric(8.0, 3.0))
@@ -470,9 +470,9 @@ pub(super) fn render_silent_diagnosis_card(
 pub(super) fn render_hero_verdict_header(ui: &mut egui::Ui, lang: UiLang, state_col: Color32, state_text: &str) {
     ui.horizontal_wrapped(|ui| {
         egui::Frame::none()
-            .fill(palette::tint(state_col, 44))
+            .fill(palette::tint(state_col, 24))
             .stroke(Stroke::NONE)
-            .rounding(Rounding::same(9.0))
+            .rounding(crate::gui::widgets::INSET_ROUNDING)
             .inner_margin(Margin::symmetric(8.0, 3.0))
             .show(ui, |ui| {
                 ui.label(
@@ -485,7 +485,7 @@ pub(super) fn render_hero_verdict_header(ui: &mut egui::Ui, lang: UiLang, state_
         ui.label(
             RichText::new(tr(
                 lang,
-                "本地生物力学拟合结论 · 仅应用内参考，不污染 AI 导出包",
+                "本地生物力学拟合结论 · 仅在应用内展示，不随 AI 数据导出",
                 "Local biomechanical verdict · In-app only, excluded from AI exports",
             ))
             .size(11.5)
@@ -548,8 +548,8 @@ pub(super) fn render_verdict_banner(
         } => {
             let card = egui::Frame::none()
                 .fill(palette::BG_CARD)
-                .stroke(Stroke::new(1.0, palette::BORDER))
-                .rounding(Rounding::same(12.0))
+                .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                .rounding(crate::gui::widgets::CARD_ROUNDING)
                 .inner_margin(Margin::symmetric(14.0, 12.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -677,8 +677,8 @@ pub(super) fn render_verdict_banner(
             let opt_sens = from_cm_per_360_with_fov(scale, optimal_cm, dpi, fov);
             let verdict_resp = egui::Frame::none()
                 .fill(palette::BG_CARD)
-                .stroke(Stroke::new(1.0, palette::BORDER))
-                .rounding(Rounding::same(12.0))
+                .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                .rounding(crate::gui::widgets::CARD_ROUNDING)
                 .inner_margin(Margin::symmetric(14.0, 12.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());

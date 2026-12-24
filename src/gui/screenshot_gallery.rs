@@ -552,3 +552,634 @@ fn generate_apple_ui_screenshots() {
     }
     println!("截图已输出到 {}", dir.display());
 }
+
+#[test]
+#[ignore = "生成 F1 升级与 PB / ALL PURPLE 动效关键帧与 GIF 源帧到 KVK_VERIFY_DIR"]
+fn generate_f1_visual_verification() {
+    use crate::collector::perf_watcher::{PerfDecodedRun, PerfSecondBucket};
+    use crate::gui::celebration::{CelebrationFrame, CelebrationMode, CelebrationPlayback};
+    use crate::gui::motion;
+    use crate::gui::official_detail::{render_in_run_perf_curve_with_frame, PerfCurveUiState};
+    use crate::gui::official_history::{
+        DisplaySourceBadge, HistoryRunRow, RunCapabilities, RunEvidence, RunId,
+    };
+    use crate::gui::score_sectors::{
+        progress::ProgressReport, Calibration, Highlight, HighlightKind, OverallPbSummary, Pace,
+        Record, Review, Sector, Stint, WinningSector,
+    };
+    use crate::gui::screenshot::render_to_png;
+    use std::path::Path;
+
+    let out_root = std::env::var("KVK_VERIFY_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("kovaaks_f1_verify"));
+    std::fs::create_dir_all(&out_root).expect("创建验证目录");
+
+    // 合成 60 秒真实感曲线：开局稳定、中段爆发（制胜赛段 22–38s）、尾段保持
+    let timeline: Vec<PerfSecondBucket> = (0..60u32)
+        .map(|s| {
+            let delta = match s {
+                0..=19 => 1.8 + ((s % 4) as f32) * 0.15,
+                20..=21 => 2.0,
+                22..=37 => 3.1 + ((s % 3) as f32) * 0.25,
+                38..=39 => 2.1,
+                _ => 2.3 + ((s % 5) as f32) * 0.18,
+            };
+            let fired = 3 + (s % 2);
+            let hit = if (22..=37).contains(&s) { fired } else { fired.saturating_sub(s % 2) };
+            let missed = fired.saturating_sub(hit);
+            PerfSecondBucket {
+                sec: s,
+                shots_fired: fired,
+                shots_hit: hit,
+                shots_missed: missed,
+                accuracy_pct: if fired > 0 { Some(hit as f32 / fired as f32 * 100.0) } else { None },
+                kills: if s % 2 == 0 { 1 } else { 0 },
+                score_delta: delta,
+            }
+        })
+        .collect();
+    let total_score: f64 = timeline.iter().map(|b| f64::from(b.score_delta)).sum();
+    let total_fired: u32 = timeline.iter().map(|b| b.shots_fired).sum();
+    let total_hit: u32 = timeline.iter().map(|b| b.shots_hit).sum();
+    let s1_pts: f64 = timeline[0..20].iter().map(|b| f64::from(b.score_delta)).sum();
+    let s2_pts: f64 = timeline[20..40].iter().map(|b| f64::from(b.score_delta)).sum();
+    let s3_pts: f64 = timeline[40..60].iter().map(|b| f64::from(b.score_delta)).sum();
+
+    let chart_bins: std::sync::Arc<[crate::collector::perf_watcher::PerfChartBin]> = timeline
+        .iter()
+        .map(|b| crate::collector::perf_watcher::PerfChartBin {
+            start_s: f64::from(b.sec),
+            end_s: f64::from(b.sec + 1),
+            fired: b.shots_fired,
+            hits: b.shots_hit,
+            score_delta: f64::from(b.score_delta),
+            needs_verified_end: false,
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let mut chart_clock = crate::collector::perf_watcher::chart_clock::PerfChartEvidence::default();
+    chart_clock.bins = chart_bins;
+    chart_clock.verified_end_s = Some(60.0);
+    chart_clock.score_clock_ok = true;
+    let perf = Ok(PerfDecodedRun {
+        timeline,
+        has_timed_events: true,
+        time_scale: 1.0,
+        score_budget: Some(60),
+        score_last_tick: 59.8,
+        complete_score_ticks: true,
+        recorded_score: true,
+        score_coverage: vec![true; 60],
+        chart_clock,
+        summary: crate::types::OfficialPerfSummary {
+            official_score: total_score as f32,
+            official_shots_fired: total_fired,
+            official_shots_hit: total_hit,
+            duration_sec: 60.0,
+            perf_file_matched: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let mk_row = |id: &str, name: &str, score: f32| HistoryRunRow {
+        id: RunId::Telemetry(PathBuf::from(id)),
+        scenario_name: name.to_string(),
+        scenario_key: name.to_lowercase(),
+        date_label: "2026-12-23 01:30".to_string(),
+        date_day: "2026-12-23".to_string(),
+        epoch_ms: 1_798_000_000_000,
+        score,
+        accuracy_pct: Some(86.4),
+        avg_ttk_ms: Some(412.0),
+        kills_total: Some(85),
+        duration_sec: Some(60.0),
+        cm_per_360: Some(32.5),
+        badge: DisplaySourceBadge::OfficialPerf,
+        capabilities: RunCapabilities {
+            summary: true,
+            perf_curve: Ok(()),
+            diagnostics_3d: Ok(()),
+            timeline_inspector: Ok(()),
+            replay_3d: Ok(()),
+            compare: Ok(()),
+        },
+        evidence: RunEvidence::default(),
+        is_empty_run: false,
+        is_synthetic: false,
+        telemetry_index: None,
+    };
+
+    let mk_review = |prior: usize, all_purple: bool, with_pb: bool, with_winning: bool| {
+        let sector = |start: usize, end: usize, cur: f64, best: f64, mean: f64, pace: Pace, rec: Option<Record>| Sector {
+            observed: true,
+            prior_n: prior,
+            start,
+            end,
+            current: cur,
+            best,
+            best_at: 1_794_000_000_000,
+            mean: (prior >= 3).then_some(mean),
+            margin: 2.0,
+            record: rec,
+            is_pb: rec.is_some(),
+            pace: (prior >= 3).then_some(pace),
+        };
+        let rec_s = |prev: f64| {
+            Record {
+                previous: prev,
+                at: 1_794_000_000_000,
+                attempts: 42,
+            }
+        };
+        let s1 = sector(0, 20, s1_pts, s1_pts, if all_purple { s1_pts - 2.4 } else { s1_pts + 2.8 }, if all_purple { Pace::Above } else { Pace::Below }, all_purple.then(|| rec_s(s1_pts - 1.8)));
+        let s2 = sector(20, 40, s2_pts, s2_pts, s2_pts - 6.2, Pace::Above, with_pb.then(|| rec_s(s2_pts - 5.4)));
+        let s3 = sector(40, 60, s3_pts, s3_pts, s3_pts - 0.8, if all_purple { Pace::Above } else { Pace::Near }, all_purple.then(|| rec_s(s3_pts - 2.1)));
+        let prev_pb = total_score - 11.4;
+        let mut highlights = Vec::new();
+        if with_pb {
+            highlights.push(Highlight {
+                kind: HighlightKind::AllTime,
+                start: 22,
+                end: 38,
+                score: 52.0,
+                reference: 45.2,
+                at: 1_798_000_000_000,
+                source: Some(rec_s(45.2)),
+                n: prior,
+            });
+            highlights.push(Highlight {
+                kind: HighlightKind::Recent,
+                start: 20,
+                end: 40,
+                score: s2_pts,
+                reference: s2_pts - 4.8,
+                at: 1_798_000_000_000,
+                source: None,
+                n: prior.min(20),
+            });
+        }
+        let record_stint = highlights.iter().find(|h| h.kind == HighlightKind::AllTime).cloned();
+        Review {
+            overall_pb: with_pb.then_some(OverallPbSummary {
+                score: total_score,
+                previous: prev_pb,
+                margin: 11.4,
+                record: Some(Record {
+                    previous: prev_pb,
+                    at: 1_793_940_000_000, // ~47 days earlier
+                    attempts: 128,
+                }),
+                prior_n: prior,
+            }),
+            all_purple,
+            winning_sector: (with_pb && with_winning).then_some(WinningSector {
+                start: 22,
+                end: 38,
+                current_pts: 52.0,
+                prior_pb_pts: 43.1,
+                advantage: 8.9,
+                total_pb_margin: 11.4,
+                share: 8.9 / 11.4,
+            }),
+            record_stint,
+            local_pace: Vec::new(),
+            sectors: [s1, s2, s3],
+            actual: total_score,
+            theory_before: (prior >= 1).then_some(total_score - 4.2),
+            recent_n: prior.min(20),
+            highlights,
+            calibration: Calibration::Split,
+            progress: ProgressReport::default(),
+            prior,
+            longest: (prior >= 3).then_some(Stint {
+                start: 22,
+                end: 38,
+                score: 52.0,
+                lead: 6.8,
+                at: 1_798_000_000_000,
+            }),
+        }
+    };
+
+    let capture_scene = |name: &str, size: Vec2, zoom: f32, anim_on: bool, row: &HistoryRunRow, review: &Review, frame: Option<&CelebrationFrame>, save_path: &Path| {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        ctx.set_zoom_factor(zoom);
+        let logical = size / zoom;
+        let mut state = PerfCurveUiState {
+            show_score: true,
+            show_acc: true,
+            show_best: true,
+            ..Default::default()
+        };
+        let mut full = None;
+        for step in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical)),
+                time: Some(if anim_on { 10.0 + step as f64 * 0.5 } else { 10.0 }),
+                ..Default::default()
+            };
+            full = Some(ctx.run(input, |ctx| {
+                motion::sync_context_config(ctx, anim_on);
+                if logical.x >= 720.0 {
+                    gallery_nav_rail(ctx);
+                }
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(palette::BG_ROOT)
+                            .inner_margin(Margin::symmetric(16.0, 14.0)),
+                    )
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical().id_source(name).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(&row.scenario_name)
+                                        .size(type_scale::PAGE_TITLE)
+                                        .bold()
+                                        .color(palette::TEXT_PRIMARY),
+                                );
+                                render_mini_pill(ui, "官方对齐", palette::GREEN);
+                                render_mini_pill(ui, "F1 计时板", palette::RECORD_PURPLE);
+                            });
+                            ui.add_space(8.0);
+                            // KPI row (with score card reacting to PB celebration)
+                            let pb_col = frame
+                                .map(|f| crate::gui::widgets::lerp_color(palette::GOLD, palette::RECORD_PURPLE, f.score_purple))
+                                .unwrap_or(palette::GOLD);
+                            let cols_n = if logical.x >= 680.0 { 4 } else { 2 };
+                            ui.columns(cols_n, |cols| {
+                                render_kpi_card(&mut cols[0], "官方分数", &format!("{:.1}", row.score), "Kills: 85 · 官方命中 168/194", pb_col);
+                                render_kpi_card(&mut cols[1], "命中率", "86.4%", "遥测 168/194", palette::GREEN);
+                                if cols_n == 4 {
+                                    render_kpi_card(&mut cols[2], "TTK 中位数", "412 ms", "有效击杀 85", palette::ACC_CYAN);
+                                    render_kpi_card(&mut cols[3], "准心速度", "22.8 °/s", "峰值 214 °/s", palette::TEXT_SECONDARY);
+                                }
+                            });
+                            ui.add_space(10.0);
+                            render_in_run_perf_curve_with_frame(
+                                ui,
+                                UiLang::Zh,
+                                row,
+                                Some(&perf),
+                                &mut state,
+                                None,
+                                Some(review),
+                                false,
+                                false,
+                                frame,
+                            );
+                        });
+                    });
+            }));
+        }
+        render_to_png(&ctx, full.unwrap(), logical, zoom, palette::BG_ROOT, save_path)
+            .expect("写出验证 PNG");
+    };
+
+    let main_row = mk_row("f1_demo.json", "Pasu Rasp Intermediate · Voltaic S5", total_score as f32);
+    let long_row = mk_row(
+        "long.json",
+        "1w4ts Reload Multi-Angle Precision Tracking Endurance Benchmark v3.2",
+        total_score as f32,
+    );
+
+    // 1. 静态常规视图（含制胜赛段与突破卡）
+    let normal_review = mk_review(24, false, true, true);
+    capture_scene("normal", Vec2::new(1360.0, 860.0), 1.0, false, &main_row, &normal_review, None, &out_root.join("history_f1_normal.png"));
+
+    // 2. 冷启动 0 局与 2 局
+    let cold0 = mk_review(0, false, false, false);
+    capture_scene("cold0", Vec2::new(1360.0, 820.0), 1.0, false, &main_row, &cold0, None, &out_root.join("history_cold_start_0.png"));
+    let cold2 = mk_review(2, false, true, false);
+    capture_scene("cold2", Vec2::new(1360.0, 820.0), 1.0, false, &main_row, &cold2, None, &out_root.join("history_cold_start_2.png"));
+
+    // 3. 窄窗 900×640 + 1.35x 缩放 + 长场景名
+    capture_scene("narrow", Vec2::new(900.0, 640.0), 1.35, false, &long_row, &normal_review, None, &out_root.join("history_narrow_135x.png"));
+
+    // 4. 关闭动效后的静态 ALL PURPLE
+    let ap_review = mk_review(24, true, true, true);
+    capture_scene("motion_off", Vec2::new(1360.0, 860.0), 1.0, false, &main_row, &ap_review, None, &out_root.join("history_all_purple_static.png"));
+
+    // 5. 普通 PB 动画关键帧 + 20fps GIF 帧序列（0.00..=2.65s）
+    let pb_dir = out_root.join("pb_frames");
+    std::fs::create_dir_all(&pb_dir).unwrap();
+    let pb_play = CelebrationPlayback::start_at(main_row.id.clone(), CelebrationMode::PersonalBest, 10.0);
+    for (idx, step) in (0..=27).enumerate() {
+        let t = step as f64 * 0.10;
+        let f = pb_play.sample(10.0 + t);
+        let p = pb_dir.join(format!("frame_{idx:02}.png"));
+        capture_scene("pb", Vec2::new(1240.0, 880.0), 1.0, true, &main_row, &normal_review, Some(&f), &p);
+        if matches!(step, 2 | 7 | 15 | 22 | 26) {
+            std::fs::copy(&p, out_root.join(format!("pb_key_{:03}ms.png", (t * 1000.0).round() as u32))).unwrap();
+        }
+    }
+
+    // 6. ALL PURPLE 动画关键帧 + 20fps GIF 帧序列（0.00..=3.45s）
+    let ap_dir = out_root.join("all_purple_frames");
+    std::fs::create_dir_all(&ap_dir).unwrap();
+    let ap_play = CelebrationPlayback::start_at(main_row.id.clone(), CelebrationMode::AllPurple, 10.0);
+    for (idx, step) in (0..=35).enumerate() {
+        let t = step as f64 * 0.10;
+        let f = ap_play.sample(10.0 + t);
+        let p = ap_dir.join(format!("frame_{idx:02}.png"));
+        capture_scene("ap", Vec2::new(1240.0, 880.0), 1.0, true, &main_row, &ap_review, Some(&f), &p);
+        if matches!(step, 2 | 4 | 7 | 10 | 15 | 29 | 34) {
+            std::fs::copy(&p, out_root.join(format!("all_purple_key_{:03}ms.png", (t * 1000.0).round() as u32))).unwrap();
+        }
+    }
+
+    println!("F1 visual verification assets written to {}", out_root.display());
+}
+
+#[test]
+#[ignore = "生成得分曲线双模式 4 张必需验收截图 + 1s 极短区间核验图到 KVK_DUAL_MODE_DIR"]
+fn generate_dual_mode_verification() {
+    use crate::collector::perf_watcher::{PerfDecodedRun, PerfSecondBucket};
+    use crate::gui::motion;
+    use crate::gui::official_detail::{render_in_run_perf_curve_with_frame, PerfCurveUiState};
+    use crate::gui::official_history::{
+        DisplaySourceBadge, HistoryRunRow, RunCapabilities, RunEvidence, RunId,
+    };
+    use crate::gui::score_sectors::{
+        local_pace::{LocalPacePoint, LocalPaceReason},
+        progress::ProgressReport,
+        Calibration, Highlight, HighlightKind, Pace, Record, Review, Sector, Stint,
+    };
+    use crate::gui::screenshot::render_to_png;
+    use crate::gui::settings::ScoreCurveMode;
+    use std::path::Path;
+
+    let out_root = std::env::var("KVK_DUAL_MODE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("kovaaks_dual_mode_verify"));
+    std::fs::create_dir_all(&out_root).expect("创建验证目录");
+
+    // 60 秒真实感曲线
+    let timeline: Vec<PerfSecondBucket> = (0..60u32)
+        .map(|s| {
+            let delta = match s {
+                0..=11 => 1.9 + ((s % 3) as f32) * 0.15,
+                12..=19 => 2.5 + ((s % 2) as f32) * 0.2,
+                20..=27 => 1.6 + ((s % 3) as f32) * 0.12,
+                28..=43 => 3.2 + ((s % 4) as f32) * 0.22,
+                44..=51 => 2.2 + ((s % 3) as f32) * 0.15,
+                _ => 2.7 + ((s % 2) as f32) * 0.25,
+            };
+            let fired = 3 + (s % 2);
+            let hit = if (28..=43).contains(&s) { fired } else { fired.saturating_sub(s % 2) };
+            let missed = fired.saturating_sub(hit);
+            PerfSecondBucket {
+                sec: s,
+                shots_fired: fired,
+                shots_hit: hit,
+                shots_missed: missed,
+                accuracy_pct: if fired > 0 { Some(hit as f32 / fired as f32 * 100.0) } else { None },
+                kills: if s % 2 == 0 { 1 } else { 0 },
+                score_delta: delta,
+            }
+        })
+        .collect();
+    let total_score: f64 = timeline.iter().map(|b| f64::from(b.score_delta)).sum();
+    let total_fired: u32 = timeline.iter().map(|b| b.shots_fired).sum();
+    let total_hit: u32 = timeline.iter().map(|b| b.shots_hit).sum();
+    let s1_pts: f64 = timeline[0..20].iter().map(|b| f64::from(b.score_delta)).sum();
+    let s2_pts: f64 = timeline[20..40].iter().map(|b| f64::from(b.score_delta)).sum();
+    let s3_pts: f64 = timeline[40..60].iter().map(|b| f64::from(b.score_delta)).sum();
+
+    let chart_bins: std::sync::Arc<[crate::collector::perf_watcher::PerfChartBin]> = timeline
+        .iter()
+        .map(|b| crate::collector::perf_watcher::PerfChartBin {
+            start_s: f64::from(b.sec),
+            end_s: f64::from(b.sec + 1),
+            fired: b.shots_fired,
+            hits: b.shots_hit,
+            score_delta: f64::from(b.score_delta),
+            needs_verified_end: false,
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let mut chart_clock = crate::collector::perf_watcher::chart_clock::PerfChartEvidence::default();
+    chart_clock.bins = chart_bins;
+    chart_clock.verified_end_s = Some(60.0);
+    chart_clock.score_clock_ok = true;
+    let perf = Ok(PerfDecodedRun {
+        timeline,
+        has_timed_events: true,
+        time_scale: 1.0,
+        score_budget: Some(60),
+        score_last_tick: 59.8,
+        complete_score_ticks: true,
+        recorded_score: true,
+        score_coverage: vec![true; 60],
+        chart_clock,
+        summary: crate::types::OfficialPerfSummary {
+            official_score: total_score as f32,
+            official_shots_fired: total_fired,
+            official_shots_hit: total_hit,
+            duration_sec: 60.0,
+            perf_file_matched: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let row = HistoryRunRow {
+        id: RunId::Telemetry(PathBuf::from("dual_mode_demo.json")),
+        scenario_name: "1wall 6targets small · Dual Mode QA".to_string(),
+        scenario_key: "1wall 6targets small".to_string(),
+        date_label: "2026-12-23 02:15".to_string(),
+        date_day: "2026-12-23".to_string(),
+        epoch_ms: 1_798_002_000_000,
+        score: total_score as f32,
+        accuracy_pct: Some(85.2),
+        avg_ttk_ms: Some(430.0),
+        kills_total: Some(84),
+        duration_sec: Some(60.0),
+        cm_per_360: Some(32.5),
+        badge: DisplaySourceBadge::OfficialPerf,
+        capabilities: RunCapabilities {
+            summary: true,
+            perf_curve: Ok(()),
+            diagnostics_3d: Ok(()),
+            timeline_inspector: Ok(()),
+            replay_3d: Ok(()),
+            compare: Ok(()),
+        },
+        evidence: RunEvidence::default(),
+        is_empty_run: false,
+        is_synthetic: false,
+        telemetry_index: None,
+    };
+
+    let mk_local_pace = || -> Vec<LocalPacePoint> {
+        (0..60usize)
+            .map(|sec| {
+                let win_start = sec.saturating_sub(2);
+                let win_end = (sec + 3).min(60);
+                // 刻意跨 S1/S2/S3 边界呈现真实局内波动 + 2 秒样本不足中性区（57–59s）
+                let (pace, insufficient) = match sec {
+                    0..=9 => (Some(Pace::Below), None),
+                    10..=17 => (Some(Pace::Above), None),
+                    18..=27 => (Some(Pace::Near), None),
+                    28..=38 => (Some(Pace::Above), None),
+                    39..=47 => (Some(Pace::Below), None),
+                    48..=56 => (Some(Pace::Near), None),
+                    _ => (None, Some(LocalPaceReason::InsufficientHistory)),
+                };
+                let prior_n = if insufficient.is_some() { 2 } else { 24 };
+                LocalPacePoint {
+                    sec,
+                    win_start,
+                    win_end,
+                    current: Some(12.4),
+                    mean: if insufficient.is_some() { None } else { Some(11.0) },
+                    margin: 0.9,
+                    prior_n,
+                    pace,
+                    insufficient,
+                }
+            })
+            .collect()
+    };
+
+    let mk_review = |stint: Option<(usize, usize, f64, f64)>, with_local_pace: bool| {
+        let sector = |start: usize, end: usize, cur: f64, best: f64, mean: f64, pace: Pace| Sector {
+            observed: true,
+            prior_n: 24,
+            start,
+            end,
+            current: cur,
+            best,
+            best_at: 1_794_000_000_000,
+            mean: Some(mean),
+            margin: 1.8,
+            record: None,
+            is_pb: false,
+            pace: Some(pace),
+        };
+        let record_stint = stint.map(|(a, b, sc, prev)| Highlight {
+            kind: HighlightKind::AllTime,
+            start: a,
+            end: b,
+            score: sc,
+            reference: prev,
+            at: 1_798_002_000_000,
+            source: Some(Record {
+                previous: prev,
+                at: 1_793_940_000_000,
+                attempts: 64,
+            }),
+            n: 24,
+        });
+        let highlights = record_stint.clone().into_iter().collect();
+        let longest = stint.map(|(a, b, sc, prev)| Stint {
+            start: a,
+            end: b,
+            score: sc,
+            lead: sc - prev,
+            at: 1_798_002_000_000,
+        });
+        Review {
+            overall_pb: None,
+            all_purple: false,
+            winning_sector: None,
+            record_stint,
+            local_pace: if with_local_pace { mk_local_pace() } else { Vec::new() },
+            sectors: [
+                sector(0, 20, s1_pts, s1_pts + 3.2, s1_pts + 2.5, Pace::Below),
+                sector(20, 40, s2_pts, s2_pts + 1.8, s2_pts - 4.1, Pace::Above),
+                sector(40, 60, s3_pts, s3_pts + 2.4, s3_pts + 0.4, Pace::Near),
+            ],
+            actual: total_score,
+            theory_before: Some(total_score + 7.4),
+            recent_n: 20,
+            highlights,
+            calibration: Calibration::Split,
+            progress: ProgressReport::default(),
+            prior: 24,
+            longest,
+        }
+    };
+
+    let capture_mode = |name: &str, mode: ScoreCurveMode, review: &Review, save_path: &Path| {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        let size = Vec2::new(1180.0, 740.0);
+        let mut state = PerfCurveUiState {
+            mode,
+            show_score: true,
+            show_acc: true,
+            show_best: true,
+            ..Default::default()
+        };
+        let mut full = None;
+        for step in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(10.0 + step as f64 * 0.5),
+                ..Default::default()
+            };
+            full = Some(ctx.run(input, |ctx| {
+                motion::sync_context_config(ctx, false);
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(palette::BG_ROOT)
+                            .inner_margin(Margin::symmetric(16.0, 14.0)),
+                    )
+                    .show(ctx, |ui| {
+                        render_in_run_perf_curve_with_frame(
+                            ui,
+                            UiLang::Zh,
+                            &row,
+                            Some(&perf),
+                            &mut state,
+                            None,
+                            Some(review),
+                            false,
+                            false,
+                            None,
+                        );
+                    });
+            }));
+        }
+        render_to_png(&ctx, full.unwrap(), size, 1.0, palette::BG_ROOT, save_path)
+            .unwrap_or_else(|e| panic!("写出 {name} 失败: {e}"));
+    };
+
+    capture_mode(
+        "1_record_short_stint",
+        ScoreCurveMode::Record,
+        &mk_review(Some((30, 32, 7.6, 6.2)), true),
+        &out_root.join("1_record_short_stint.png"),
+    );
+    capture_mode(
+        "1b_record_1s_stint",
+        ScoreCurveMode::Record,
+        &mk_review(Some((31, 32, 4.1, 3.0)), true),
+        &out_root.join("1b_record_1s_stint.png"),
+    );
+    capture_mode(
+        "2_record_long_stint",
+        ScoreCurveMode::Record,
+        &mk_review(Some((28, 44, 56.4, 48.9)), true),
+        &out_root.join("2_record_long_stint.png"),
+    );
+    capture_mode(
+        "3_record_no_breakthrough",
+        ScoreCurveMode::Record,
+        &mk_review(None, true),
+        &out_root.join("3_record_no_breakthrough.png"),
+    );
+    capture_mode(
+        "4_performance_local_pace",
+        ScoreCurveMode::Performance,
+        &mk_review(Some((28, 44, 56.4, 48.9)), true),
+        &out_root.join("4_performance_local_pace.png"),
+    );
+
+    println!("Dual-mode verification PNGs written to {}", out_root.display());
+}

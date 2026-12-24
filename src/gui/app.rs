@@ -34,7 +34,7 @@ use crate::collector::sensitivity::{
 use crate::gui::coach_export::{CoachExportPage, CoachPageAction};
 use crate::gui::history_shell::{
     find_latest_complete_run_for_scenario, render_history_right_drawer, render_history_top_controls,
-    render_history_trend_strip, render_in_run_perf_curve, render_official_degradation_card,
+    render_history_trend_strip, render_official_degradation_card,
     render_official_summary_header, render_scenario_popup, render_scenario_trigger,
     should_dock_right_drawer, HistoryShellAction, HistoryShellState,
 };
@@ -86,8 +86,8 @@ use crate::gui::updater::{
     UpdateStatus, RELEASES_PAGE_URL,
 };
 use crate::gui::widgets::{
-    render_empty_state, render_error_banner, render_kpi_card_with_compare_row, render_mini_pill,
-    render_section_card, render_segmented_pill_bar, render_segmented_tab_bar, show_inset,
+    render_empty_state, render_error_banner, render_mini_pill,
+    render_section_card, render_segmented_pill_bar, render_underline_tab_bar, show_inset,
     truncate_str, EmptyStateAction, EmptyStateContext, INSET_ROUNDING,
 };
 use crate::types::{AiCoachSessionReport, SensitivityMeta, SessionReplayData};
@@ -312,6 +312,11 @@ pub struct KovaaksCoachApp {
     start_menu_pinned: bool,
 
     active_page: PrimaryNavPage,
+    last_rendered_page: PrimaryNavPage,
+    page_switch: Option<egui::Id>,
+    /// 仅用于查看休眠界面，不写入共享采集状态或用户配置。
+    pub(crate) sleep_preview_open: bool,
+    sleep_preview_trigger: egui::Id,
     html_export_feedback: Option<(bool, String, Option<PathBuf>)>,
     history_verdict: Option<(
         UiLang,
@@ -364,6 +369,7 @@ pub struct KovaaksCoachApp {
     selected_category_filter: Option<ScenarioCategory>,
     selected_session_path: Option<PathBuf>,
     last_seen_exported_path: Option<PathBuf>,
+    refresh_after_challenge: bool,
 
     current_report: Option<AiCoachSessionReport>,
     load_error: Option<String>,
@@ -396,6 +402,9 @@ pub struct KovaaksCoachApp {
     history_shell: HistoryShellState,
     history_rows: Vec<HistoryRunRow>,
     sector_bests: std::collections::HashMap<RunId, super::sector_best::RunHighlights>,
+    score_sectors: std::collections::HashMap<RunId, super::score_sectors::Selection>,
+    score_review: super::score_sectors::Cache,
+    celebration: super::celebration::CelebrationController,
     nav_collapsed: bool,
 }
 
@@ -741,8 +750,12 @@ impl KovaaksCoachApp {
         tab_replay.apply_settings(&settings, effective_game_dir.as_deref());
 
         let nav_collapsed = settings.nav_collapsed;
+        let right_drawer_collapsed = settings.history_right_drawer_collapsed;
         let initial_perf_curve =
             crate::gui::official_detail::PerfCurveUiState::from_settings(&settings);
+        // An export already present at construction belongs to history.
+        let last_seen_exported_path = shared_state.lock().ok()
+            .and_then(|state| state.latest_exported_session.clone());
         let mut app = Self {
             shared_state,
             data_root,
@@ -769,6 +782,10 @@ impl KovaaksCoachApp {
             auto_start_enabled,
             start_menu_pinned,
             active_page: PrimaryNavPage::History,
+            last_rendered_page: PrimaryNavPage::History,
+            page_switch: None,
+            sleep_preview_open: false,
+            sleep_preview_trigger: egui::Id::NULL,
             html_export_feedback: None,
             history_verdict: None,
             pending_replay_shot: None,
@@ -806,7 +823,8 @@ impl KovaaksCoachApp {
             selected_scenario_filter: None,
             selected_category_filter: None,
             selected_session_path: None,
-            last_seen_exported_path: None,
+            last_seen_exported_path,
+            refresh_after_challenge: false,
             current_report: None,
             load_error: None,
             current_replay: None,
@@ -830,10 +848,14 @@ impl KovaaksCoachApp {
             official_history: OfficialHistoryManager::default(),
             history_shell: HistoryShellState {
                 perf_curve: initial_perf_curve,
+                right_drawer_collapsed,
                 ..HistoryShellState::default()
             },
             history_rows: Vec::new(),
             sector_bests: Default::default(),
+            score_sectors: Default::default(),
+            score_review: Default::default(),
+            celebration: Default::default(),
             nav_collapsed,
         };
 
@@ -1560,7 +1582,8 @@ impl KovaaksCoachApp {
                 &[]
             };
         self.history_rows = merge_history_rows(&self.sessions, official);
-        self.sector_bests =
+        self.score_review = Default::default();
+        (self.sector_bests, self.score_sectors) =
             super::sector_best::for_history(&self.history_rows, &self.sessions, official);
         // 概览页只读官方活跃统计与历史列表共用同一份去重结果，天然不会重复计数
         self.overview_state.official_activity =
@@ -1645,6 +1668,9 @@ impl KovaaksCoachApp {
 
     /// 原子切换当前选中的历史对局（本地遥测 vs 官方历史），切到官方局时彻底清零遥测/回放残留状态。
     fn select_history_run(&mut self, id: RunId) {
+        if self.history_shell.selected_run_id.as_ref() != Some(&id) {
+            self.celebration.cancel();
+        }
         self.history_shell.official_degraded_tab = None;
         self.history_shell.perf_curve.chip_hover_sec = None;
         self.pending_replay_window = None;
@@ -1995,8 +2021,14 @@ impl KovaaksCoachApp {
         if let Some(path) = latest_exported {
             if self.last_seen_exported_path.as_ref() != Some(&path) && path.exists() {
                 self.last_seen_exported_path = Some(path.clone());
+                let fresh = !self.sessions.iter().any(|s| s.path == path);
+                self.refresh_after_challenge = false;
                 self.refresh_sessions();
-                self.select_history_run(RunId::Telemetry(path));
+                let id = RunId::Telemetry(path);
+                self.select_history_run(id.clone());
+                if fresh && self.active_page == PrimaryNavPage::History && self.settings.enable_animations {
+                    self.celebration.live_export(id);
+                }
             }
         }
     }
@@ -2013,7 +2045,11 @@ impl KovaaksCoachApp {
         requested_rating_page: &mut bool,
     ) {
         let lang = self.lang;
-        let is_agg_mode = self.time_scope != ScenarioTimeScope::CurrentRun;
+        self.history_shell.sync_stage_selection();
+        if matches!(self.history_shell.selected_run_id, Some(RunId::Official(_))) {
+            self.time_scope = ScenarioTimeScope::CurrentRun;
+        }
+
         let mut shell_action: Option<HistoryShellAction> = None;
         let active_scen_key = self
             .history_shell
@@ -2030,24 +2066,10 @@ impl KovaaksCoachApp {
         let docked_drawer = should_dock_right_drawer(ctx.available_rect().width());
 
         if docked_drawer {
-            egui::SidePanel::right("history_right_drawer")
-                .resizable(true)
-                .default_width(318.0)
-                .min_width(276.0)
-                .max_width(360.0)
-                .frame(
-                    egui::Frame::none()
-                        .fill(palette::BG_PANEL)
-                        .stroke(Stroke::NONE)
-                        .inner_margin(Margin::symmetric(12.0, 12.0)),
-                )
-                .show(ctx, |ui| {
-                    // 抽屉左缘绘制 1px 极细发丝分隔线（与原型 .drawer 对齐）
-                    crate::gui::widgets::paint_panel_edge_hairline(
-                        ui,
-                        true,
-                        Vec2::new(12.0, 12.0),
-                    );
+            super::history_shell::show_docked_drawer(
+                ctx,
+                self.history_shell.right_drawer_collapsed,
+                |ui| {
                     render_history_right_drawer(
                         ui,
                         lang,
@@ -2057,7 +2079,8 @@ impl KovaaksCoachApp {
                         &self.sector_bests,
                         &mut shell_action,
                     );
-                });
+                },
+            );
         } else if self.history_shell.narrow_drawer_open {
             let avail = ctx.available_rect();
             let overlay_w = (avail.width() - 24.0).clamp(240.0, 320.0);
@@ -2069,7 +2092,7 @@ impl KovaaksCoachApp {
                     egui::Frame::none()
                         .fill(palette::BG_PANEL)
                         .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
-                        .rounding(Rounding::same(10.0))
+                        .rounding(Rounding::same(8.0))
                         .inner_margin(Margin::symmetric(10.0, 10.0))
                         .show(ui, |ui| {
                             ui.set_width(overlay_w);
@@ -2107,20 +2130,10 @@ impl KovaaksCoachApp {
             .as_ref()
             .and_then(|id| self.history_rows.iter().find(|r| &r.id == id))
             .cloned();
-        let selected_official_row = selected_row
-            .as_ref()
-            .filter(|r| matches!(r.id, RunId::Official(_)))
-            .cloned();
-        let merged_telemetry_perf_path = selected_row
-            .as_ref()
-            .filter(|r| matches!(r.id, RunId::Telemetry(_)) && r.capabilities.perf_curve.is_ok())
-            .and_then(|r| r.evidence.perf_path.clone());
-        let official_perf_res = selected_official_row
-            .as_ref()
-            .and_then(|row| row.evidence.perf_path.as_deref())
-            .or_else(|| merged_telemetry_perf_path.as_deref().filter(|_| !is_agg_mode))
-            .map(|p| self.official_history.load_perf_timeline(p));
-
+        let weak_official_link = selected_row.as_ref().is_some_and(|r| {
+            r.capabilities.perf_curve
+                == Err(super::official_history::FeatureUnavailableReason::UnverifiedOfficialLink)
+        });
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -2128,7 +2141,6 @@ impl KovaaksCoachApp {
                     .inner_margin(Margin::symmetric(14.0, 10.0)),
             )
             .show(ctx, |ui| {
-                // 项目名唯一入口 + 趋势控件同处一行（与原型一致的单行布局，不额外占用垂直空间）；
                 // 触发器在历史列表为空时也必须渲染，保证任何状态下页面都有一个可切换的项目名。
                 let active_scen_display = self
                     .history_rows
@@ -2137,20 +2149,89 @@ impl KovaaksCoachApp {
                     .map(|r| r.scenario_name.clone())
                     .unwrap_or_else(|| active_scen_key.clone());
                 let official_scanning = self.official_history.is_scanning();
-                let has_rows = !self.history_rows.is_empty();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                    render_scenario_trigger(ui, lang, &mut self.history_shell, &active_scen_display);
-                    if has_rows {
-                        render_history_top_controls(
-                            ui,
-                            lang,
-                            &mut self.history_shell,
-                            docked_drawer,
-                            official_scanning,
-                        );
-                    }
+                let compare_allowed = self.current_report.as_ref().is_some_and(|r| {
+                    selected_row.as_ref().map_or_else(
+                        || !is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system),
+                        |row| row.capabilities.compare.is_ok(),
+                    )
                 });
+                self.history_commands(
+                    ui,
+                    &active_scen_display,
+                    docked_drawer,
+                    compare_allowed,
+                    requested_session,
+                );
+                let is_agg_mode = self.time_scope != ScenarioTimeScope::CurrentRun;
+                let score_selection = selected_row
+                    .as_ref()
+                    .filter(|_| !is_agg_mode && !weak_official_link)
+                    .and_then(|r| Some((&r.id, self.score_sectors.get(&r.id)?)));
+                let review = self.score_review.selected(score_selection);
+                let replay_compact_header = self.active_tab == ActiveTabId::Replay
+                    && self
+                        .replay_compact_header_override
+                        .unwrap_or_else(|| ctx.screen_rect().height() < 920.0);
+                // The live selection may await its paired .perf scan before a review exists.
+                let celebration = if replay_compact_header || is_agg_mode || self.current_report.is_none()
+                {
+                    self.celebration.cancel();
+                    None
+                } else {
+                    self.celebration.frame(
+                        selected_row.as_ref().map(|r| &r.id),
+                        review.as_deref(),
+                        super::motion::animations_enabled(ctx),
+                        ctx.input(|i| i.time),
+                    )
+                };
+                if let Some(frame) = celebration {
+                    let remaining = Duration::from_secs_f32(frame.duration - frame.elapsed);
+                    ctx.request_repaint_after(Duration::from_millis(16).min(remaining));
+                }
+                self.history_shell.perf_curve.score_review_pending = self.score_review.pending();
+                if self.history_shell.perf_curve.score_review_pending {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                let selected_official_row = selected_row
+                    .as_ref()
+                    .filter(|r| matches!(r.id, RunId::Official(_)))
+                    .cloned();
+                let merged_telemetry_perf_path = selected_row
+                    .as_ref()
+                    .filter(|r| matches!(r.id, RunId::Telemetry(_)))
+                    .and_then(|r| r.chart_perf_path().map(Path::to_path_buf));
+                let official_perf_res = selected_official_row
+                    .as_ref()
+                    .and_then(|row| row.evidence.perf_path.as_deref())
+                    .or_else(|| {
+                        merged_telemetry_perf_path
+                            .as_deref()
+                            .filter(|_| !is_agg_mode)
+                    })
+                    .map(|p| self.official_history.load_perf_timeline(p));
+
+                let prior_accuracy = if self.history_shell.perf_curve.extra.prior_accuracy && !is_agg_mode
+                {
+                    selected_row
+                        .as_ref()
+                        .and_then(|r| r.chart_perf_path())
+                        .and_then(|p| self.official_history.prior_accuracy(p))
+                } else {
+                    None
+                };
+                let review = review.as_deref();
+                let celebration = celebration.as_ref();
+                if self.settings.history_right_drawer_collapsed
+                    != self.history_shell.right_drawer_collapsed
+                {
+                    self.settings.history_right_drawer_collapsed =
+                        self.history_shell.right_drawer_collapsed;
+                    if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
+                        self.settings_feedback = Some((true, err));
+                    }
+                    ctx.request_repaint();
+                }
                 render_scenario_popup(
                     ui,
                     lang,
@@ -2160,30 +2241,11 @@ impl KovaaksCoachApp {
                     official_scanning,
                 );
                 ui.add_space(4.0);
-                crate::gui::widgets::hairline_h(ui);
-                ui.add_space(4.0);
-
-                // 仅项目和趋势控件吸顶。回放画布按滚动区外的有限视口定高。
                 let page_scroll_viewport_h = ui.available_height().max(260.0);
                 egui::ScrollArea::vertical()
                     .id_source("history_page_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if has_rows {
-                            render_history_trend_strip(
-                                ui,
-                                lang,
-                                &self.history_rows,
-                                &active_scen_key,
-                                &dual_pb,
-                                &self.history_shell,
-                                &mut shell_action,
-                            );
-                            ui.add_space(4.0);
-                            crate::gui::widgets::hairline_h(ui);
-                            ui.add_space(4.0);
-                        }
-
                         if let Some(ref off_row) = selected_official_row {
                             render_official_summary_header(
                                 ui,
@@ -2204,15 +2266,36 @@ impl KovaaksCoachApp {
                                     &mut shell_action,
                                 );
                             } else {
-                                let curve_action = render_in_run_perf_curve(
+                                let curve_action = history_stage(
                                     ui,
                                     lang,
-                                    off_row,
-                                    official_perf_res.as_ref(),
-                                    &mut self.history_shell.perf_curve,
+                                    &mut self.history_shell,
+                                    &self.history_rows,
+                                    &active_scen_key,
+                                    &dual_pb,
+                                    &mut shell_action,
+                                    Some(off_row),
                                     None,
-                                    false,
-                                    true,
+                                    review.is_some(),
+                                    |ui, row, state, focus| {
+                                        super::official_detail::render_metrics(
+                                            ui,
+                                            lang,
+                                            row,
+                                            official_perf_res.as_ref(),
+                                            state,
+                                            None,
+                                            review,
+                                            false,
+                                            true,
+                                            None,
+                                            super::official_detail::References {
+                                                prior: prior_accuracy.as_deref(),
+                                                view: None,
+                                            },
+                                            focus,
+                                        )
+                                    },
                                 );
                                 if curve_action.settings_changed || curve_action.window_changed {
                                     if curve_action.settings_changed {
@@ -2290,69 +2373,7 @@ impl KovaaksCoachApp {
                         } else {
                             None
                         };
-                        if let Some(base_report) = self.current_report.as_ref() {
-                            let header_report = self
-                                .aggregated_view
-                                .as_ref()
-                                .filter(|_| is_agg_mode)
-                                .map(|v| &v.report)
-                                .unwrap_or(base_report);
-                            if render_session_header_bar(
-                                ui,
-                                header_report,
-                                lang,
-                                if is_agg_mode {
-                                    self.aggregated_view.as_ref()
-                                } else {
-                                    None
-                                },
-                                current_run_highlights.as_ref(),
-                                &mut self.history_shell.perf_curve.window_sec,
-                            ) {
-                                self.history_shell.perf_curve.chip_hover_sec = None;
-                                self.history_shell
-                                    .perf_curve
-                                    .apply_window_to_settings(&mut self.settings);
-                                let _ = save_app_settings(&self.data_root, &self.settings);
-                            }
-                        }
-                        ui.add_space(6.0);
-
-                        // 同练习项目数据范围切换栏（默认当前对局，可选 1天 / 1周 / 1月 / 1年 / 全部时间 / 自定义）
-                        let avail_dates = collect_available_dates(&self.sessions);
-                        let prev_scope = self.time_scope;
-                        let prev_s = self.custom_date_start.clone();
-                        let prev_e = self.custom_date_end.clone();
-                        render_time_scope_bar(
-                            ui,
-                            lang,
-                            &mut self.time_scope,
-                            &mut self.custom_date_start,
-                            &mut self.custom_date_end,
-                            &avail_dates,
-                            self.aggregated_view.as_ref(),
-                            &mut self.aggregated_cache_key,
-                        );
-                        if self.time_scope != prev_scope
-                            || self.custom_date_start != prev_s
-                            || self.custom_date_end != prev_e
-                        {
-                            if self.time_scope == ScenarioTimeScope::CustomDateRange
-                                && self.custom_date_start.is_empty()
-                            {
-                                self.init_custom_date_bounds_for_scenario(&scen_name);
-                            }
-                            self.aggregated_cache_key = None;
-                            self.ensure_aggregated_view();
-                        }
-                        ui.add_space(8.0);
-
-                        // 若选定了非当前对局的时间范围但该范围内无匹配局，展示引导卡。
-                        // 先用短借用完成判定，避免后续对比栏需要 `&mut self` 时与
-                        // `aggregated_view` 的长期不可变借用冲突。
-                        if self.time_scope != ScenarioTimeScope::CurrentRun
-                            && self.aggregated_view.is_none()
-                        {
+                        if self.time_scope != ScenarioTimeScope::CurrentRun && self.aggregated_view.is_none() {
                             render_empty_scope_notice(
                                 ui,
                                 lang,
@@ -2362,74 +2383,6 @@ impl KovaaksCoachApp {
                                 &mut self.aggregated_cache_key,
                             );
                             return;
-                        }
-
-                        let replay_compact_header = self.active_tab == ActiveTabId::Replay
-                            && self
-                                .replay_compact_header_override
-                                .unwrap_or_else(|| ctx.screen_rect().height() < 920.0);
-
-                        // 同项目对局对比栏（支持选择同项目任意一局，或一键选择该项目历史最高记录 PB）
-                        let mut pending_compare_load: Option<PathBuf> = None;
-                        let mut pending_compare_clear = false;
-                        let mut pending_open_dual_replay = false;
-                        let can_compare_replay = self
-                            .current_replay
-                            .as_ref()
-                            .map(|r| r.is_playable())
-                            .unwrap_or(false)
-                            && self
-                                .compare_replay
-                                .as_ref()
-                                .map(|r| r.is_playable())
-                                .unwrap_or(false);
-                        let dual_replay_active = self.active_tab == ActiveTabId::Replay
-                            && self.tab_replay.compare_sync_enabled
-                            && can_compare_replay;
-                        let compare_allowed = selected_row.as_ref().map_or_else(
-                            || {
-                                self.current_report.as_ref().is_some_and(|r| {
-                                    !crate::gui::data::is_backfill_coordinate_system(
-                                        &r.accuracy_heatmap.coordinate_system,
-                                    )
-                                })
-                            },
-                            |r| r.capabilities.compare.is_ok(),
-                        );
-                        if !compare_allowed && self.compare_session_path.is_some() {
-                            self.clear_compare_session();
-                        }
-                        if !replay_compact_header && compare_allowed {
-                            render_session_comparison_bar(
-                                ui,
-                                lang,
-                                !self.ui_mode.is_simple(),
-                                &scen_name,
-                                &self.sessions,
-                                self.selected_session_path.as_deref(),
-                                self.compare_session_path.as_deref(),
-                                self.compare_report.as_ref(),
-                                can_compare_replay,
-                                dual_replay_active,
-                                &mut self.show_compare_detail_table,
-                                &mut pending_compare_load,
-                                &mut pending_compare_clear,
-                                &mut pending_open_dual_replay,
-                                requested_session,
-                            );
-                            if pending_compare_clear {
-                                self.clear_compare_session();
-                            }
-                            if let Some(cmp_path) = pending_compare_load {
-                                self.load_compare_session(&cmp_path);
-                            }
-                            if pending_open_dual_replay {
-                                self.time_scope = ScenarioTimeScope::CurrentRun;
-                                self.aggregated_cache_key = None;
-                                self.active_tab = ActiveTabId::Replay;
-                                self.tab_replay.compare_sync_enabled = true;
-                            }
-                            ui.add_space(8.0);
                         }
 
                         let active_agg = if self.time_scope != ScenarioTimeScope::CurrentRun {
@@ -2449,8 +2402,7 @@ impl KovaaksCoachApp {
                             None
                         };
 
-                        let is_single_incomplete =
-                            is_single_run_incomplete(active_agg.is_some(), report);
+                        let is_single_incomplete = is_single_run_incomplete(active_agg.is_some(), report);
                         if !is_single_incomplete {
                             let key = format!(
                                 "{:?}|{:?}|{}",
@@ -2461,130 +2413,101 @@ impl KovaaksCoachApp {
                                 .as_ref()
                                 .is_some_and(|(l, k, _)| *l == lang && *k == key)
                             {
-                                let insights =
-                                    crate::gui::local_insights::compute_local_session_insights(
-                                        report,
-                                        self.cached_sensitivity_meta.as_ref(),
-                                        &self.grip_style_input,
-                                        lang,
-                                    );
+                                let insights = crate::gui::local_insights::compute_local_session_insights(
+                                    report,
+                                    self.cached_sensitivity_meta.as_ref(),
+                                    &self.grip_style_input,
+                                    lang,
+                                );
                                 self.history_verdict = Some((lang, key, insights));
-                            }
-                            if !matches!(self.active_tab, ActiveTabId::Replay)
-                            {
-                                if let Some((_, _, ins)) = &self.history_verdict {
-                                    let active_best_hl = current_run_highlights.as_ref().and_then(|h| {
-                                        h.get(self.history_shell.perf_curve.window_sec)
-                                    });
-                                    let a = render_history_top_verdict_banner(
-                                        ui,
-                                        ins,
-                                        lang,
-                                        active_agg.is_none(),
-                                        cur_replay_for_kpi,
-                                        report,
-                                        self.ui_mode.is_simple(),
-                                        active_best_hl,
-                                    );
-                                    if a.go_rating {
-                                        self.active_page = PrimaryNavPage::Rating;
-                                        if active_agg.is_none() {
-                                            self.rating_state.scope =
-                                                crate::gui::pages::RatingTimeScope::SingleSession;
-                                        }
-                                    }
-                                    if let Some(id) = a.jump_to_replay_shot {
-                                        self.pending_replay_shot = Some(id);
-                                    }
-                                    if let Some(win) = a.jump_to_replay_window {
-                                        self.pending_replay_window = Some(win);
-                                    }
-                                    if let Some(jump) = a.jump_to_shot {
-                                        self.pending_shot_jump = Some(jump);
-                                    }
-                                }
                             }
                         }
                         // 顶部核心数据：大字体或小屏回放时默认收起为单行紧凑摘要，腾出完整的 16:9 回放画布高度
                         if replay_compact_header {
-                            egui::Frame::none()
-                                .fill(palette::BG_CARD)
-                                .stroke(Stroke::new(1.0, palette::BORDER))
-                                .rounding(Rounding::same(8.0))
-                                .inner_margin(Margin::symmetric(10.0, 5.0))
-                                .show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Score {:.1}  ·  Acc {:.1}%  ·  Kills {}  ·  Avg {:.0}°/s",
-                                                report.session_meta.integrity_check.official_score,
-                                                report.overall_summary.accuracy_pct,
-                                                report.overall_summary.kills_total,
-                                                report.smoothness_and_mechanics.avg_angular_velocity_deg_s
-                                            ))
-                                            .size(type_scale::CAPTION)
-                                            .color(palette::TEXT_SECONDARY),
-                                        );
-                                        if let Some(cmp_rep) = self.compare_report.as_ref() {
-                                            render_mini_pill(
-                                                ui,
-                                                &format!(
-                                                    "vs {:.1}",
-                                                    cmp_rep.session_meta.integrity_check.official_score
-                                                ),
-                                                palette::GOLD,
-                                            );
-                                        }
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .small_button(tr(
-                                                        lang,
-                                                        "展开顶部指标",
-                                                        "Expand KPIs",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    self.replay_compact_header_override =
-                                                        Some(false);
-                                                }
-                                            },
-                                        );
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .small_button(tr(lang, "展开顶部指标", "Expand KPIs"))
+                                        .clicked()
+                                    {
+                                        self.replay_compact_header_override = Some(false);
+                                    }
+                                    let mut label = format!(
+                                        "Score {}  ·  Acc {}  ·  {} {}",
+                                        super::data::measured_score(&report.session_meta.integrity_check).map_or_else(|| "—".into(), |v| format!("{v:.1}")),
+                                        super::data::evidenced_accuracy(report).map_or_else(|| "—".into(), |v| format!("{v:.1}%")),
+                                        report.overall_summary.kills_total,
+                                        tr(lang, "击杀", "kills")
+                                    );
+                                    if let Some(c) = &self.compare_report {
+                                        label.push_str(&format!(
+                                            "  ·  vs {}",
+                                            super::data::measured_score(&c.session_meta.integrity_check).map_or_else(|| "—".into(), |v| format!("{v:.1}"))
+                                        ));
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(egui::Label::new(RichText::new(&label).size(12.)).truncate())
+                                            .on_hover_text(label);
                                     });
                                 });
-                            ui.add_space(6.0);
+                            });
                         } else {
-                            // 顶部核心数据：专业模式默认展开全部运动学 KPI；
-                            // 简洁模式默认只显示 4 项核心指标，并提供「展开其余指标」开关。
-                            render_global_kpi_ribbon(
+                            let highlights = current_run_highlights.as_ref().filter(|_| {
+                                review.is_none() && !self.history_shell.perf_curve.score_review_pending
+                            });
+                            let window = self.history_shell.perf_curve.window_sec;
+                            render_session_header_bar(
+                                ui,
+                                report,
+                                lang,
+                                active_agg,
+                                highlights,
+                                window,
+                                &mut self.history_shell.metadata_modal_open,
+                            );
+                            let a = render_global_kpi_ribbon(
                                 ui,
                                 report,
                                 cur_replay_for_kpi,
                                 lang,
                                 active_agg,
                                 (self.compare_report.as_ref(), self.compare_replay.as_ref()),
-                                self.ui_mode.is_simple(),
+                                review,
+                                celebration,
+                                self.history_verdict
+                                    .as_ref()
+                                    .filter(|_| !is_single_incomplete)
+                                    .map(|(_, _, v)| v),
+                                highlights.and_then(|h| h.get(window)),
                             );
+                            if a.go_rating {
+                                self.active_page = PrimaryNavPage::Rating;
+                                if active_agg.is_none() {
+                                    self.rating_state.scope = crate::gui::pages::RatingTimeScope::SingleSession;
+                                }
+                            }
+                            if let Some(id) = a.jump_to_replay_shot {
+                                self.pending_replay_shot = Some(id);
+                            }
+                            if let Some(win) = a.jump_to_replay_window {
+                                self.pending_replay_window = Some(win);
+                            }
+                            if let Some(jump) = a.jump_to_shot {
+                                self.pending_shot_jump = Some(jump);
+                            }
                             if let Some(cmp_rep) = self.compare_report.as_ref() {
                                 let base_metrics =
-                                    crate::gui::comparison_insights::CompareMetrics::from_report(
-                                        cmp_rep,
-                                    );
+                                    crate::gui::comparison_insights::CompareMetrics::from_report(cmp_rep);
                                 let cur_metrics =
-                                    crate::gui::comparison_insights::CompareMetrics::from_report(
-                                        report,
-                                    );
+                                    crate::gui::comparison_insights::CompareMetrics::from_report(report);
                                 let conclusions =
                                     crate::gui::comparison_insights::generate_preset_conclusions_i18n(
                                         &base_metrics,
                                         &cur_metrics,
                                         lang,
                                     );
-                                let cur_ts =
-                                    format_timestamp_short(&report.session_meta.timestamp_utc);
-                                let cmp_ts =
-                                    format_timestamp_short(&cmp_rep.session_meta.timestamp_utc);
+                                let cur_ts = format_timestamp_short(&report.session_meta.timestamp_utc);
+                                let cmp_ts = format_timestamp_short(&cmp_rep.session_meta.timestamp_utc);
                                 let cmp_subtitle = if lang == UiLang::Zh {
                                     format!(
                                         "{} ({}) vs 对比基准 ({})",
@@ -2617,7 +2540,7 @@ impl KovaaksCoachApp {
                                     "history_h2h_comparison_insights_scroll",
                                 );
                             }
-                            if self.show_compare_detail_table && !self.ui_mode.is_simple() {
+                            if self.show_compare_detail_table {
                                 if let Some(cmp_rep) = self.compare_report.as_ref() {
                                     ui.add_space(8.0);
                                     render_head_to_head_comparison_panel(
@@ -2633,80 +2556,108 @@ impl KovaaksCoachApp {
                             }
                             if self.active_tab == ActiveTabId::Replay {
                                 ui.horizontal(|ui| {
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .small_button(tr(
-                                                    lang,
-                                                    "收起顶部指标以放大回放",
-                                                    "Compact Header for Replay",
-                                                ))
-                                                .clicked()
-                                            {
-                                                self.replay_compact_header_override = Some(true);
-                                            }
-                                        },
-                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .small_button(tr(
+                                                lang,
+                                                "收起顶部指标以放大回放",
+                                                "Compact Header for Replay",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.replay_compact_header_override = Some(true);
+                                        }
+                                    });
                                 });
                             }
                             ui.add_space(10.0);
                         }
 
-                        // 局内得分与命中率走势图 + 个人最佳赛段高光条（固定嵌于 7 格 KPI 下方、7 个 Tab 上方）
-                        if !is_agg_mode && !replay_compact_header {
-                            if let Some(perf_row) = selected_row
-                                .as_ref()
-                                .filter(|_| merged_telemetry_perf_path.is_some())
-                            {
-                                let can_replay_win = self
-                                    .current_replay
-                                    .as_ref()
-                                    .filter(|r| r.is_playable())
-                                    .zip(self.current_report.as_ref())
-                                    .is_some_and(|(r, rep)| {
-                                        current_run_highlights
-                                            .as_ref()
-                                            .and_then(|h| {
-                                                h.get(self.history_shell.perf_curve.window_sec)
-                                            })
-                                            .is_some_and(|hl| {
-                                                r.window_time_ms(
-                                                    hl.start_sec as u32,
-                                                    hl.end_sec as u32,
+                        if !replay_compact_header && !self.history_rows.is_empty() {
+                            let curve_action = history_stage(
+                                ui,
+                                lang,
+                                &mut self.history_shell,
+                                &self.history_rows,
+                                &active_scen_key,
+                                &dual_pb,
+                                &mut shell_action,
+                                selected_row.as_ref().filter(|_| !is_agg_mode),
+                                current_run_highlights.as_ref(),
+                                review.is_some(),
+                                |ui, perf_row, state, focus| {
+                                    let can_replay_win = self
+                                        .current_replay
+                                        .as_ref()
+                                        .filter(|r| r.is_playable())
+                                        .zip(self.current_report.as_ref())
+                                        .is_some_and(|(r, rep)| {
+                                            current_run_highlights
+                                                .as_ref()
+                                                .and_then(|h| h.get(state.window_sec))
+                                                .is_some_and(|hl| {
+                                                    r.window_time_ms(hl.start_sec as u32, hl.end_sec as u32, rep)
+                                                        .is_some()
+                                                })
+                                        });
+                                    let view = if state.extra.view_speed {
+                                        self.selected_session_path
+                                            .as_deref()
+                                            .zip(self.current_report.as_ref())
+                                            .zip(self.current_replay.as_ref())
+                                            .zip(official_perf_res.as_ref().and_then(|p| p.as_ref().ok()))
+                                            .and_then(|(((path, rep), r), d)| {
+                                                let record = self
+                                                    .official_history
+                                                    .chart_record(perf_row.chart_perf_path()?)?;
+                                                super::official_detail::view_speed::for_score_clock(
+                                                    perf_row,
+                                                    path,
                                                     rep,
+                                                    r,
+                                                    d,
+                                                    std::slice::from_ref(record),
                                                 )
-                                                .is_some()
                                             })
-                                    });
-                                let curve_action = render_in_run_perf_curve(
-                                    ui,
-                                    lang,
-                                    perf_row,
-                                    official_perf_res.as_ref(),
-                                    &mut self.history_shell.perf_curve,
-                                    current_run_highlights.as_ref(),
-                                    can_replay_win,
-                                    false,
-                                );
-                                if let Some(win) = curve_action.replay_window {
-                                    self.pending_replay_window = Some(win);
-                                }
-                                if curve_action.settings_changed || curve_action.window_changed {
-                                    if curve_action.settings_changed {
-                                        self.history_shell
-                                            .perf_curve
-                                            .apply_to_settings(&mut self.settings);
-                                    }
-                                    if curve_action.window_changed {
-                                        self.history_shell
-                                            .perf_curve
-                                            .apply_window_to_settings(&mut self.settings);
-                                    }
-                                    let _ = save_app_settings(&self.data_root, &self.settings);
-                                }
-                                ui.add_space(10.0);
+                                    } else {
+                                        None
+                                    };
+                                    super::official_detail::render_metrics(
+                                        ui,
+                                        lang,
+                                        perf_row,
+                                        official_perf_res.as_ref(),
+                                        state,
+                                        current_run_highlights.as_ref(),
+                                        review,
+                                        can_replay_win,
+                                        false,
+                                        celebration,
+                                        super::official_detail::References {
+                                            prior: prior_accuracy.as_deref(),
+                                            view,
+                                        },
+                                        focus,
+                                    )
+                                },
+                            );
+                            if let Some(win) = curve_action.replay_window {
+                                self.pending_replay_window = Some(win);
                             }
+                            if curve_action.settings_changed || curve_action.window_changed {
+                                if curve_action.settings_changed {
+                                    self.history_shell
+                                        .perf_curve
+                                        .apply_to_settings(&mut self.settings);
+                                }
+                                if curve_action.window_changed {
+                                    self.history_shell
+                                        .perf_curve
+                                        .apply_window_to_settings(&mut self.settings);
+                                }
+                                let _ = save_app_settings(&self.data_root, &self.settings);
+                            }
+                            ui.add_space(10.0);
                         }
 
                         // 功能标签栏（支持中英文瞬时切换；「回放」为最后一页）
@@ -2714,10 +2665,7 @@ impl KovaaksCoachApp {
                         // 逐发时序与高阶图表入口（Polar8Way / ReactionFitts / MechanicsFatigue）仅在专业模式显示。
                         let is_simple_mode = self.ui_mode.is_simple();
                         if is_simple_mode
-                            && !matches!(
-                                self.active_tab,
-                                ActiveTabId::Heatmap | ActiveTabId::Replay
-                            )
+                            && !matches!(self.active_tab, ActiveTabId::Heatmap | ActiveTabId::Replay)
                         {
                             self.active_tab = ActiveTabId::Heatmap;
                         }
@@ -2758,7 +2706,10 @@ impl KovaaksCoachApp {
                                 (ActiveTabId::Replay, tr(lang, "回放", "Replay")),
                             ]
                         };
-                        render_tab_bar(ui, &mut self.active_tab, &tab_titles);
+                        render_tab_bar(
+                            ui, &mut self.active_tab, &tab_titles, report, active_agg,
+                            cur_replay_for_kpi, lang,
+                        );
                         ui.add_space(10.0);
 
                         // 标签页主体
@@ -2789,24 +2740,12 @@ impl KovaaksCoachApp {
                         };
 
                         match self.active_tab {
-                            ActiveTabId::Heatmap => {
-                                self.tab_heatmap.ui(ui, report, &mut ctx_state)
-                            }
-                            ActiveTabId::Polar8Way => {
-                                self.tab_polar.ui(ui, report, &mut ctx_state)
-                            }
-                            ActiveTabId::ReactionFitts => {
-                                self.tab_reaction.ui(ui, report, &mut ctx_state)
-                            }
-                            ActiveTabId::MechanicsFatigue => {
-                                self.tab_mechanics.ui(ui, report, &mut ctx_state)
-                            }
-                            ActiveTabId::TimelineInspector => {
-                                self.tab_timeline.ui(ui, report, &mut ctx_state)
-                            }
-                            ActiveTabId::Progression => {
-                                self.tab_progression.ui(ui, report, &mut ctx_state)
-                            }
+                            ActiveTabId::Heatmap => self.tab_heatmap.ui(ui, report, &mut ctx_state),
+                            ActiveTabId::Polar8Way => self.tab_polar.ui(ui, report, &mut ctx_state),
+                            ActiveTabId::ReactionFitts => self.tab_reaction.ui(ui, report, &mut ctx_state),
+                            ActiveTabId::MechanicsFatigue => self.tab_mechanics.ui(ui, report, &mut ctx_state),
+                            ActiveTabId::TimelineInspector => self.tab_timeline.ui(ui, report, &mut ctx_state),
+                            ActiveTabId::Progression => self.tab_progression.ui(ui, report, &mut ctx_state),
                             ActiveTabId::Replay => {
                                 self.tab_replay
                                     .set_viewport_height_hint(Some(page_scroll_viewport_h));
@@ -2824,8 +2763,169 @@ impl KovaaksCoachApp {
     }
 }
 
+fn render_sleep_mask(
+    lang: UiLang,
+    preview_trigger: egui::Id,
+    ctx: &egui::Context,
+    mem_hz: u32,
+    raw_hz: u32,
+    live: Option<(f32, u32, u32)>,
+) -> bool {
+    use super::motion::{animations_enabled, panel_reveal, MotionTokens};
+    let mut exit_preview = false;
+    let preview = live.is_none();
+    let animated = animations_enabled(ctx);
+    // 真实挑战只保留 500 ms 读数刷新，不启动逐帧动画。
+    ctx.request_repaint_after(Duration::from_millis(if preview && animated {
+        33
+    } else {
+        500
+    }));
+    let alpha = if preview {
+        panel_reveal(
+            ctx,
+            egui::Id::new("sleep-preview"),
+            preview_trigger,
+            MotionTokens::SLEEP_FADE_SEC,
+        )
+        .0
+    } else {
+        1.
+    };
+    let pulse = if animated {
+        ctx.input(|i| (i.time * std::f64::consts::FRAC_PI_2).sin() as f32 * 0.5 + 0.5)
+    } else {
+        0.5
+    };
+    egui::CentralPanel::default()
+        .frame(egui::Frame::none().fill(Color32::from_rgb(10, 11, 14)))
+        .show(ctx, |ui| {
+            ui.multiply_opacity(alpha);
+            ui.add_space(
+                ((ui.available_height() - if preview { 164. } else { 122. }) * 0.5).max(0.),
+            );
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 12.;
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
+                ui.painter().circle_filled(
+                    dot.center(),
+                    8. + 4. * pulse,
+                    palette::tint(palette::GREEN, (18. + 24. * pulse) as u8),
+                );
+                ui.painter().circle_filled(dot.center(), 5., palette::GREEN);
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "游戏挑战进行中 · UI 已进入静默休眠",
+                        "Challenge in progress · UI asleep",
+                    ))
+                    .size(type_scale::PAGE_TITLE)
+                    .bold()
+                    .color(palette::TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} {mem_hz} Hz    ·    Raw Input {raw_hz} Hz",
+                        tr(lang, "内存采样", "Memory"),
+                    ))
+                    .size(type_scale::BODY)
+                    .monospace()
+                    .color(palette::TEXT_SECONDARY),
+                );
+                let readings = match live {
+                    Some((elapsed, shots, hits)) => {
+                        let acc = if shots > 0 {
+                            format!(" ({:.1}%)", 100. * hits as f32 / shots as f32)
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "{} {elapsed:.1}s    ·    {} {hits}/{shots}{acc}",
+                            tr(lang, "耗时", "Elapsed"),
+                            tr(lang, "命中", "Hits")
+                        )
+                    }
+                    None => tr(
+                        lang,
+                        "模拟预览 · 耗时 — · 命中 —",
+                        "Preview · Elapsed — · Hits —",
+                    )
+                    .to_owned(),
+                };
+                ui.label(
+                    RichText::new(readings)
+                        .size(type_scale::BODY)
+                        .color(palette::TEXT_SECONDARY),
+                );
+                if preview
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(tr(
+                                    lang,
+                                    "退出模拟并返回分析界面",
+                                    "Exit preview and return to analysis",
+                                ))
+                                .bold()
+                                .color(palette::on_accent_text()),
+                            )
+                            .fill(palette::accent())
+                            .rounding(6.),
+                        )
+                        .clicked()
+                {
+                    exit_preview = true;
+                    ctx.request_repaint();
+                }
+            });
+        });
+    exit_preview
+}
+
+#[cfg(test)]
+#[test]
+fn motion_sleep_preview_is_the_only_mask_with_an_exit_button() {
+    let ctx = egui::Context::default();
+    configure_visuals_and_fonts(&ctx);
+    for i in 0..6 {
+        let preview = i == 5;
+        let input = egui::RawInput {
+            time: Some(i as f64),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            super::motion::sync_context_config(ctx, !preview);
+            let live = (!preview).then_some((9.5, 10, 8));
+            assert!(!render_sleep_mask(
+                UiLang::Zh,
+                egui::Id::NULL,
+                ctx,
+                500,
+                1000,
+                live
+            ));
+        });
+        let has_text = |needle: &str| {
+            out.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text().contains(needle))
+        })
+        };
+        assert_eq!(has_text("退出模拟并返回分析界面"), preview);
+        assert_eq!(has_text("8/10 (80.0%)"), !preview);
+        if i >= 2 {
+            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(
+                delay >= Duration::from_millis(450) && delay <= Duration::from_millis(500),
+                "{delay:?}"
+            );
+        }
+    }
+}
+
 impl eframe::App for KovaaksCoachApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        super::motion::sync_context_config(ctx, self.settings.enable_animations);
         if super::exit::handle(
             ctx,
             &self.monitor.shutdown,
@@ -2875,83 +2975,44 @@ impl eframe::App for KovaaksCoachApp {
             }
         };
 
-        // 对局中强制进入零掉帧休眠渲染（仅渲染极简静态提示，500ms 刷新一次）
+        // 真实挑战优先于预览，暂停分析页重绘，仅低频更新读数。
         if let CollectorStatus::InChallenge {
             elapsed_sec,
             shots,
             hits,
         } = status
         {
+            self.celebration.cancel();
+            // Consume the previous run's delayed export without disk work or live playback.
+            if latest_exported.is_some() && latest_exported != self.last_seen_exported_path {
+                self.last_seen_exported_path = latest_exported;
+                self.refresh_after_challenge = true;
+            }
             // 进入对局休眠模式时清理 AI 教练页的二级说明/确认子弹窗状态，
             // 避免对局结束后子弹窗带着旧状态重新出现。
             self.coach_export_page.reset_transient_ui();
-            let lang = self.lang;
-            ctx.request_repaint_after(Duration::from_millis(500));
-            egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(palette::BG_ROOT))
-                .show(ctx, |ui| {
-                    ui.centered_and_justified(|ui| {
-                        egui::Frame::none()
-                            .fill(palette::BG_CARD)
-                            .stroke(Stroke::new(1.5, palette::accent()))
-                            .rounding(Rounding::same(12.0))
-                            .inner_margin(Margin::symmetric(36.0, 28.0))
-                            .show(ui, |ui| {
-                                ui.vertical_centered(|ui| {
-                                    ui.label(
-                                        RichText::new(tr(
-                                            lang,
-                                            "● 对局遥测采集中 — 零掉帧休眠模式",
-                                            "● Telemetry Recording — Zero-Drop Sleep Mode",
-                                        ))
-                                        .size(20.0)
-                                        .bold()
-                                        .color(palette::accent()),
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        RichText::new(tr(
-                                            lang,
-                                            "已暂停所有图表与面板重绘，保障游戏帧率零干扰",
-                                            "UI charts suspended for zero in-game frame interference",
-                                        ))
-                                        .size(13.0)
-                                        .color(palette::TEXT_SECONDARY),
-                                    );
-                                    ui.add_space(16.0);
-                                    let acc = if shots > 0 {
-                                        (hits as f32 / shots as f32) * 100.0
-                                    } else {
-                                        0.0
-                                    };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} {:.1}s   |   {} {}   |   {} {} ({:.1}%)",
-                                            tr(lang, "耗时", "Elapsed"),
-                                            elapsed_sec,
-                                            tr(lang, "开火", "Shots"),
-                                            shots,
-                                            tr(lang, "命中", "Hits"),
-                                            hits,
-                                            acc
-                                        ))
-                                        .size(16.0)
-                                        .bold()
-                                        .color(palette::TEXT_PRIMARY),
-                                    );
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Memory: {} Hz   •   Raw Input: {} Hz",
-                                            mem_hz, raw_hz
-                                        ))
-                                        .size(12.0)
-                                        .color(palette::TEXT_MUTED),
-                                    );
-                                });
-                            });
-                    });
-                });
+            self.sleep_preview_open = false;
+            render_sleep_mask(
+                self.lang,
+                self.sleep_preview_trigger,
+                ctx,
+                mem_hz,
+                raw_hz,
+                Some((elapsed_sec, shots, hits)),
+            );
+            return;
+        }
+        if self.sleep_preview_open {
+            if render_sleep_mask(
+                self.lang,
+                self.sleep_preview_trigger,
+                ctx,
+                mem_hz,
+                raw_hz,
+                None,
+            ) {
+                self.sleep_preview_open = false;
+            }
             return;
         }
 
@@ -3010,12 +3071,15 @@ impl eframe::App for KovaaksCoachApp {
             self.rebuild_history_rows();
         }
         self.check_auto_exported_session(latest_exported);
+        if std::mem::take(&mut self.refresh_after_challenge) {
+            self.refresh_sessions();
+        }
         if self.active_page == PrimaryNavPage::History {
             self.ensure_aggregated_view();
         }
         ctx.request_repaint_after(Duration::from_millis(1000));
 
-        // 1. 最左侧：一级导航菜单（概览 / 评分 / 历史记录 / AI 教练 + 底部齿轮设置 & 语言切换）
+        // 1. 一级导航与采集状态
         let pending_count = self
             .coach_export_page
             .count_pending_unexported(&self.sessions);
@@ -3025,12 +3089,20 @@ impl eframe::App for KovaaksCoachApp {
             self.mark_ai_coach_badge_seen();
         }
         self.render_primary_nav_rail(ctx, &status, mem_hz, raw_hz, pending_count);
+        if self.active_page != PrimaryNavPage::History {
+            self.celebration.cancel();
+        }
 
         // 2. 分派当前一级页面
         let mut requested_tab: Option<ActiveTabId> = None;
         let mut requested_session: Option<PathBuf> = None;
         let mut requested_rating_page = false;
 
+        let page_rect = ctx.available_rect();
+        if self.last_rendered_page != self.active_page {
+            self.last_rendered_page = self.active_page;
+            self.page_switch = Some(egui::Id::new(ctx.frame_nr()));
+        }
         match self.active_page {
             PrimaryNavPage::Overview => {
                 let active_rx = self.coach_export_page.active_prescription().cloned();
@@ -3171,6 +3243,24 @@ impl eframe::App for KovaaksCoachApp {
             }
         }
 
+        if let Some(trigger) = self.page_switch {
+            // 各一级页自行创建 CentralPanel。仅在绘制层叠加轻淡遮色，布局与点击热区始终不动。
+            let (alpha, _) = super::motion::panel_reveal(
+                ctx,
+                egui::Id::new("primary-page"),
+                trigger,
+                super::motion::MotionTokens::PAGE_SWITCH_SEC,
+            );
+            if alpha >= 1. {
+                self.page_switch = None;
+            } else {
+                ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                    page_rect,
+                    0.,
+                    palette::tint(palette::BG_ROOT, (52. * (1. - alpha)) as u8),
+                );
+            }
+        }
         if requested_rating_page {
             self.active_page = PrimaryNavPage::Rating;
             if self.time_scope == ScenarioTimeScope::CurrentRun {
@@ -3203,6 +3293,14 @@ impl eframe::App for KovaaksCoachApp {
                 self.selected_shot_id = Some(shot_id);
                 self.tab_timeline.focus_shot(shot_id, axis_hint, rep);
             }
+        }
+
+        if self.active_page != PrimaryNavPage::History {
+            self.celebration.cancel();
+        }
+
+        if self.active_page != self.last_rendered_page {
+            ctx.request_repaint();
         }
 
         // 3. 初次上手引导向导弹窗
@@ -3347,7 +3445,7 @@ impl KovaaksCoachApp {
         }
     }
 
-    /// 最左侧一级导航栏（上方功能菜单：概览 / 评分 / 历史记录 / AI 教练；下方独立工具区：齿轮设置 / 中英切换）
+    /// 一级导航栏，收放过程保持图标中心与各行点击区域对齐。
     fn render_primary_nav_rail(
         &mut self,
         ctx: &egui::Context,
@@ -3359,150 +3457,120 @@ impl KovaaksCoachApp {
         let lang = self.lang;
         let nav_badge_count = self.nav_ai_coach_badge_count(pending_count);
 
-        let nav_width = if self.nav_collapsed {
-            crate::gui::nav_icons::NAV_WIDTH_COLLAPSED
-        } else {
-            crate::gui::nav_icons::NAV_WIDTH_EXPANDED
+        use crate::gui::nav_icons::{
+            badge_label, collapsed_nav_button, expanded_nav_button_fade, nav_toggle_button,
+            NavIcon, NAV_TOGGLE_SIZE, NAV_WIDTH_COLLAPSED, NAV_WIDTH_EXPANDED,
         };
+        let nav_width = super::motion::animate_value(
+            ctx,
+            egui::Id::new("primary-rail-width"),
+            if self.nav_collapsed {
+                NAV_WIDTH_COLLAPSED
+            } else {
+                NAV_WIDTH_EXPANDED
+            },
+            super::motion::MotionTokens::RAIL_COLLAPSE_SEC,
+        );
+        let collapsed = nav_width <= NAV_WIDTH_COLLAPSED;
+        let text_alpha = super::motion::ease_out_expo(egui::remap_clamp(
+            nav_width,
+            108.0..=NAV_WIDTH_EXPANDED,
+            0.0..=1.0,
+        ));
         egui::SidePanel::left("primary_nav_menu")
             .resizable(false)
+            .show_separator_line(false)
             .exact_width(nav_width)
             .frame(
                 egui::Frame::none()
-                    .fill(palette::BG_PANEL)
-                    .stroke(Stroke::NONE)
-                    .inner_margin(Margin::symmetric(if self.nav_collapsed { 7.0 } else { 10.0 }, 12.0)),
+                    .fill(palette::BG_RAIL)
+                    .inner_margin(Margin::symmetric(8., 12.)),
             )
             .show(ctx, |ui| {
-                // 左侧导航栏右缘绘制 1px 极细发丝分隔线（与原型视觉对齐）
-                crate::gui::widgets::paint_panel_edge_hairline(
-                    ui,
-                    false,
-                    Vec2::new(if self.nav_collapsed { 7.0 } else { 10.0 }, 12.0),
+                crate::gui::widgets::paint_panel_edge_hairline(ui, false, Vec2::new(8., 12.));
+                let (_, header) =
+                    ui.allocate_space(Vec2::new(ui.available_width(), NAV_TOGGLE_SIZE));
+                let toggle_bounds = Rect::from_center_size(
+                    Pos2::new(header.right() - 20., header.center().y),
+                    Vec2::splat(NAV_TOGGLE_SIZE),
                 );
-
-                // 折叠键：展开 / 折叠两态共用同一枚手绘汉堡按钮（对齐原型 `.icon-btn`），
-                // 展开态靠品牌行右对齐、折叠态居中。
-                let toggle_resp = if self.nav_collapsed {
-                    ui.horizontal(|ui| {
-                        let pad = ((ui.available_width() - crate::gui::nav_icons::NAV_TOGGLE_SIZE)
-                            * 0.5)
-                            .max(0.0);
-                        ui.add_space(pad);
-                        crate::gui::nav_icons::nav_toggle_button(ui, lang)
-                    })
-                    .inner
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("KOVAAK'S")
-                                .size(13.0)
-                                .bold()
-                                .color(palette::TEXT_PRIMARY),
-                        );
-                        // 紧凑型 R3 软胶囊徽标
-                        egui::Frame::none()
-                            .fill(palette::accent_soft(28))
-                            .stroke(Stroke::new(1.0, palette::border_accent()))
-                            .rounding(Rounding::same(4.0))
-                            .inner_margin(Margin::symmetric(4.0, 1.0))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("R3")
-                                        .size(9.5)
-                                        .bold()
-                                        .color(palette::accent()),
-                                );
-                            });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            crate::gui::nav_icons::nav_toggle_button(ui, lang)
-                        })
-                        .inner
-                    })
-                    .inner
-                };
-                if toggle_resp.clicked() {
+                let mut toggle =
+                    ui.child_ui(toggle_bounds, Layout::left_to_right(Align::Center), None);
+                if nav_toggle_button(&mut toggle, lang).clicked() {
                     self.nav_collapsed = !self.nav_collapsed;
                     self.settings.nav_collapsed = self.nav_collapsed;
-                    let _ = save_app_settings(&self.data_root, &self.settings);
+                    if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
+                        self.settings_feedback = Some((true, err));
+                    }
+                    ctx.request_repaint();
                 }
-                ui.add_space(10.0);
-                let (diag_opt, export_err_opt) = self
+                if text_alpha > 0. {
+                    let mut clip = header;
+                    clip.max.x = toggle_bounds.left() - 3.;
+                    let mut painter = ui.painter().with_clip_rect(clip);
+                    painter.multiply_opacity(text_alpha);
+                    let center = Pos2::new(header.left() + 14., header.center().y);
+                    crate::gui::widgets::paint_crosshair_brand_mark(
+                        &painter,
+                        Rect::from_center_size(center, Vec2::splat(18.)),
+                        palette::BRAND_BLUE,
+                    );
+                    let name = painter.text(
+                        center + Vec2::new(14., 0.),
+                        Align2::LEFT_CENTER,
+                        "KOVAAK'S",
+                        super::theme::semibold_font(ctx, 12.5),
+                        palette::TEXT_PRIMARY,
+                    );
+                    let tag = Rect::from_center_size(
+                        Pos2::new(name.right() + 18., center.y),
+                        Vec2::new(24., 16.),
+                    );
+                    painter.rect(
+                        tag,
+                        3.,
+                        palette::BG_CARD_ALT,
+                        Stroke::new(1., palette::BORDER),
+                    );
+                    painter.text(
+                        tag.center(),
+                        Align2::CENTER_CENTER,
+                        "R3",
+                        super::theme::semibold_font(ctx, 10.),
+                        palette::TEXT_SECONDARY,
+                    );
+                }
+                ui.add_space(6.);
+                let (diag, export_err) = self
                     .shared_state
                     .lock()
                     .ok()
                     .map(|st| (st.collector_diagnostic.clone(), st.export_error.clone()))
-                    .unwrap_or((None, None));
-                if self.nav_collapsed {
-                    let dot_color = if export_err_opt.is_some() {
-                        palette::RED
-                    } else if diag_opt.is_some() {
-                        palette::AMBER
-                    } else {
-                        match status {
-                            CollectorStatus::InChallenge { .. } => palette::accent(),
-                            CollectorStatus::IdleInMenu => palette::GREEN,
-                            CollectorStatus::Exporting => palette::AMBER,
-                            CollectorStatus::WaitingForGame => palette::TEXT_MUTED,
-                        }
-                    };
-                    let state_name = match status {
-                        CollectorStatus::InChallenge { .. } => tr(lang, "采集中", "Live"),
-                        CollectorStatus::IdleInMenu => tr(lang, "已连接", "Connected"),
-                        CollectorStatus::Exporting => tr(lang, "导出中", "Saving"),
-                        CollectorStatus::WaitingForGame => tr(lang, "等待游戏", "Waiting"),
-                    };
-                    let mut tip = format!("{} · Mem {}Hz · Raw {}Hz", state_name, mem_hz, raw_hz);
-                    if diag_opt.is_some() || export_err_opt.is_some() {
-                        tip.push('\n');
-                        if let Some(err) = export_err_opt.as_deref() {
-                            tip.push_str(&format!(
-                                "{}: {}\n",
-                                tr(lang, "对局保存异常", "Session export issue"),
-                                err
-                            ));
-                        }
-                        tip.push_str(tr(lang, "点击前往设置查看诊断", "Click to open Settings for diagnostics"));
-                    }
-                    ui.horizontal(|ui| {
-                        let pad = ((ui.available_width() - 32.0) * 0.5).max(0.0);
-                        ui.add_space(pad);
-                        let (pill_rect, dot_resp) =
-                            ui.allocate_exact_size(Vec2::new(32.0, 24.0), Sense::click());
-                        ui.painter().rect_filled(
-                            pill_rect,
-                            Rounding::same(7.0),
-                            palette::BG_CARD,
-                        );
-                        ui.painter().rect_stroke(
-                            pill_rect,
-                            Rounding::same(7.0),
-                            Stroke::new(1.0, palette::BORDER),
-                        );
-                        ui.painter().circle_filled(
-                            pill_rect.center(),
-                            6.5,
-                            palette::tint(dot_color, 44),
-                        );
-                        ui.painter()
-                            .circle_filled(pill_rect.center(), 3.6, dot_color);
-                        let resp = dot_resp.on_hover_text(tip);
-                        if resp.clicked() && (diag_opt.is_some() || export_err_opt.is_some()) {
-                            self.coach_export_page.reset_transient_ui();
-                            self.active_page = PrimaryNavPage::Settings;
-                        }
-                    });
+                    .unwrap_or_default();
+                let alert = if export_err.is_some() {
+                    Some(palette::RED)
                 } else {
-                    render_collector_status_badge(ui, status, mem_hz, raw_hz, lang);
-                    if let Some(diag) = diag_opt {
-                        ui.add_space(4.0);
+                    diag.as_ref().map(|_| palette::AMBER)
+                };
+                let compact_alert = alert.filter(|_| nav_width < NAV_WIDTH_EXPANDED);
+                if render_collector_status_badge(ui, status, mem_hz, raw_hz, lang, compact_alert)
+                    .clicked()
+                {
+                    if compact_alert.is_some() {
+                        self.coach_export_page.reset_transient_ui();
+                        self.active_page = PrimaryNavPage::Settings;
+                    } else {
+                        self.open_sleep_preview(ctx);
+                    }
+                }
+                if nav_width >= NAV_WIDTH_EXPANDED {
+                    if let Some(diag) = diag {
                         if render_collector_diagnostic_banner(ui, &diag, lang) {
                             self.coach_export_page.reset_transient_ui();
                             self.active_page = PrimaryNavPage::Settings;
                         }
                     }
-                    if let Some(error) = export_err_opt {
-                        ui.add_space(4.0);
+                    if let Some(error) = export_err {
                         ui.label(
                             RichText::new(format!(
                                 "{}: {error}",
@@ -3513,161 +3581,67 @@ impl KovaaksCoachApp {
                         );
                     }
                 }
-                ui.add_space(12.0);
-
-                if self.nav_collapsed {
-                    use crate::gui::nav_icons::{collapsed_nav_button, NavIcon};
-                    let nav_items = [
-                        (
-                            PrimaryNavPage::History,
-                            NavIcon::History,
-                            tr(lang, "历史记录", "History"),
-                            None,
-                        ),
-                        (
-                            PrimaryNavPage::Overview,
-                            NavIcon::Overview,
-                            tr(lang, "概览", "Overview"),
-                            None,
-                        ),
-                        (
-                            PrimaryNavPage::Rating,
-                            NavIcon::Rating,
-                            tr(lang, "评分", "Rating"),
-                            None,
-                        ),
-                        (
-                            PrimaryNavPage::SensLab,
-                            NavIcon::SensLab,
-                            tr(lang, "灵敏度教练", "Sens Coach"),
-                            None,
-                        ),
-                        (
-                            PrimaryNavPage::AiCoach,
-                            NavIcon::AiCoach,
-                            tr(lang, "AI 教练", "AI Coach"),
-                            (nav_badge_count > 0).then_some(nav_badge_count),
-                        ),
-                    ];
-                    for (page, icon, tip, badge) in nav_items {
-                        let active = self.active_page == page;
-                        // 页面路由与历史状态处理保持原样，仅把字母胶囊换成线性矢量图标
-                        if collapsed_nav_button(ui, icon, active, tip, badge).clicked() {
-                            if page == PrimaryNavPage::AiCoach {
-                                self.open_ai_coach_page();
-                            } else {
-                                self.coach_export_page.reset_transient_ui();
-                                self.active_page = page;
-                            }
-                        }
-                        ui.add_space(4.0);
-                    }
-                    let is_settings = self.active_page == PrimaryNavPage::Settings;
-                    ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                        if collapsed_nav_button(
+                ui.add_space(8.);
+                ui.spacing_mut().item_spacing.y = 3.;
+                let nav_button = |ui: &mut egui::Ui, icon, label: &str, active, count: usize| {
+                    if collapsed {
+                        collapsed_nav_button(ui, icon, active, label, (count > 0).then_some(count))
+                    } else {
+                        expanded_nav_button_fade(
                             ui,
-                            NavIcon::Settings,
-                            is_settings,
-                            tr(lang, "设置", "Settings"),
-                            None,
+                            icon,
+                            label,
+                            active,
+                            badge_label(count).as_deref(),
+                            text_alpha,
                         )
-                        .clicked()
-                        {
+                    }
+                };
+                for (page, icon, label, count) in [
+                    (
+                        PrimaryNavPage::History,
+                        NavIcon::History,
+                        tr(lang, "历史记录", "History"),
+                        0,
+                    ),
+                    (
+                        PrimaryNavPage::Overview,
+                        NavIcon::Overview,
+                        tr(lang, "概览", "Overview"),
+                        0,
+                    ),
+                    (
+                        PrimaryNavPage::Rating,
+                        NavIcon::Rating,
+                        tr(lang, "评分", "Rating"),
+                        0,
+                    ),
+                    (
+                        PrimaryNavPage::SensLab,
+                        NavIcon::SensLab,
+                        tr(lang, "灵敏度教练", "Sens Coach"),
+                        0,
+                    ),
+                    (
+                        PrimaryNavPage::AiCoach,
+                        NavIcon::AiCoach,
+                        tr(lang, "AI 教练", "AI Coach"),
+                        nav_badge_count,
+                    ),
+                ] {
+                    if nav_button(ui, icon, label, self.active_page == page, count).clicked() {
+                        if page == PrimaryNavPage::AiCoach {
+                            self.open_ai_coach_page();
+                        } else {
                             self.coach_export_page.reset_transient_ui();
-                            self.active_page = PrimaryNavPage::Settings;
+                            self.active_page = page;
                         }
-                    });
-                    return;
+                    }
                 }
-
-                use crate::gui::nav_icons::{expanded_nav_button, NavIcon};
-
-                // 1. 历史记录（默认启动页面，放第一项）
-                let is_history = self.active_page == PrimaryNavPage::History;
-                if expanded_nav_button(
-                    ui,
-                    NavIcon::History,
-                    tr(lang, "历史记录", "History"),
-                    is_history,
-                    None,
-                )
-                .clicked()
-                {
-                    self.coach_export_page.reset_transient_ui();
-                    self.active_page = PrimaryNavPage::History;
-                }
-                ui.add_space(2.0);
-
-                // 2. 概览（图表为主 Bento 仪表盘）
-                let is_overview = self.active_page == PrimaryNavPage::Overview;
-                if expanded_nav_button(
-                    ui,
-                    NavIcon::Overview,
-                    tr(lang, "概览", "Overview"),
-                    is_overview,
-                    None,
-                )
-                .clicked()
-                {
-                    self.coach_export_page.reset_transient_ui();
-                    self.active_page = PrimaryNavPage::Overview;
-                }
-                ui.add_space(2.0);
-
-                // 3. 评分（应用内六维评分与手部紧张度）
-                let is_rating = self.active_page == PrimaryNavPage::Rating;
-                if expanded_nav_button(
-                    ui,
-                    NavIcon::Rating,
-                    tr(lang, "评分", "Rating"),
-                    is_rating,
-                    None,
-                )
-                .clicked()
-                {
-                    self.coach_export_page.reset_transient_ui();
-                    self.active_page = PrimaryNavPage::Rating;
-                }
-                ui.add_space(2.0);
-
-                // 4. 灵敏度教练（静默历史评估 + 多梯度拟合 + 纯客观 AI 裁判包）
-                let is_sens_lab = self.active_page == PrimaryNavPage::SensLab;
-                if expanded_nav_button(
-                    ui,
-                    NavIcon::SensLab,
-                    tr(lang, "灵敏度教练", "Sens Coach"),
-                    is_sens_lab,
-                    None,
-                )
-                .clicked()
-                {
-                    self.coach_export_page.reset_transient_ui();
-                    self.active_page = PrimaryNavPage::SensLab;
-                }
-                ui.add_space(2.0);
-
-                // 5. AI 教练（类历史记录双栏页面：左侧勾选边栏 + 右侧练习清单与导出工作台）
-                let is_ai_coach = self.active_page == PrimaryNavPage::AiCoach;
-                let badge_text = crate::gui::nav_icons::badge_label(nav_badge_count);
-                if expanded_nav_button(
-                    ui,
-                    NavIcon::AiCoach,
-                    tr(lang, "AI 教练", "AI Coach"),
-                    is_ai_coach,
-                    badge_text.as_deref(),
-                )
-                .clicked()
-                {
-                    self.open_ai_coach_page();
-                }
-
-                // 底部独立工具区：与上方功能菜单分隔开；设置按钮置底
                 let is_settings = self.active_page == PrimaryNavPage::Settings;
-                // 底部独立工具区：极简置底「设置」，仅在托盘自启模式下保留低调「退出」入口
-                // （保存目录、检查更新、语言切换与完整诊断均集中于设置页）
                 let mut settings_clicked = false;
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    if self.auto_start_enabled {
+                    if self.auto_start_enabled && nav_width >= NAV_WIDTH_EXPANDED {
                         ui.horizontal(|ui| {
                             if ui
                                 .add(
@@ -3691,12 +3665,12 @@ impl KovaaksCoachApp {
                         });
                         ui.add_space(4.0);
                     }
-                    if expanded_nav_button(
+                    if nav_button(
                         ui,
                         NavIcon::Settings,
                         tr(lang, "设置", "Settings"),
                         is_settings,
-                        None,
+                        0,
                     )
                     .clicked()
                     {
@@ -3711,7 +3685,6 @@ impl KovaaksCoachApp {
                 }
             });
     }
-
 }
 #[cfg(test)]
 mod tests;

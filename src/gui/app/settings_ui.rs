@@ -3,6 +3,12 @@
 use super::*;
 
 impl KovaaksCoachApp {
+    pub(super) fn open_sleep_preview(&mut self, ctx: &egui::Context) {
+        self.sleep_preview_trigger = egui::Id::new(ctx.frame_nr());
+        self.sleep_preview_open = true;
+        ctx.request_repaint();
+    }
+
     /// 分区小标题（在「全部」视图下为各模块分组增加清晰视觉边界）
     fn render_settings_group_title(ui: &mut egui::Ui, title: &str) {
         ui.add_space(4.0);
@@ -298,6 +304,38 @@ impl KovaaksCoachApp {
                 ui.separator();
                 ui.add_space(8.0);
                 self.render_settings_font_scale_controls(ui);
+                ui.add_space(8.);
+                ui.separator();
+                if ui.checkbox(
+                    &mut self.settings.enable_animations,
+                    tr(lang, "界面动效与破纪录庆祝", "Interface motion and record celebrations"),
+                ).changed() {
+                    crate::gui::motion::sync_context_config(ui.ctx(), self.settings.enable_animations);
+                    if !self.settings.enable_animations {
+                        self.celebration.cancel();
+                    }
+                    if let Err(err) = save_app_settings(&self.data_root, &self.settings) {
+                        self.settings_feedback = Some((true, err));
+                    }
+                }
+                ui.weak(tr(
+                    lang,
+                    "关闭后将停用微动效与 PB / 三段全紫庆祝动画，保留全部静态纪录信息。",
+                    "Turn off transitions and PB / ALL PURPLE animations. All record details remain visible.",
+                ));
+                crate::gui::widgets::hairline_h(ui);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tr(lang, "游戏中静默休眠模式", "In-game silent sleep mode"))
+                        .bold().color(palette::TEXT_PRIMARY));
+                    if ui.button(tr(lang, "预览", "Preview")).clicked() {
+                        self.open_sleep_preview(ui.ctx());
+                    }
+                });
+                ui.weak(tr(
+                    lang,
+                    "挑战期间界面自动休眠。预览仅展示休眠画面，不影响遥测采集。",
+                    "The interface sleeps during challenges. Previewing the screen leaves capture unchanged.",
+                ));
             },
         );
 
@@ -347,7 +385,7 @@ impl KovaaksCoachApp {
                     RichText::new(tr(lang, zh_lbl, en_lbl))
                         .size(type_scale::CAPTION)
                         .color(if active {
-                            palette::TEXT_DARK
+                            palette::on_accent_text()
                         } else {
                             palette::TEXT_PRIMARY
                         }),
@@ -471,29 +509,26 @@ impl KovaaksCoachApp {
             );
             ui.add_space(10.0);
 
-            // 预设列表：每项一枚色卡 + 名称 + 一句话说明
             for p in AccentPreset::ALL {
                 let active = preset == p;
-                let (rect, resp) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 44.0),
-                    Sense::click(),
+                let width = ui.available_width();
+                let text_width = (width - 56.).max(1.);
+                let title = ui.painter().layout(
+                    p.label_i18n(zh).into(),
+                    crate::gui::theme::semibold_font(ui.ctx(), type_scale::BODY),
+                    palette::TEXT_PRIMARY, text_width,
                 );
-                let painter = ui.painter();
-                let rounding = Rounding::same(INSET_ROUNDING);
-                if active {
-                    painter.rect_filled(rect, rounding, palette::accent_soft(34));
-                    painter.rect_stroke(
-                        rect,
-                        rounding,
-                        Stroke::new(1.0, palette::border_accent()),
-                    );
-                } else if resp.hovered() {
-                    painter.rect_filled(
-                        rect,
-                        rounding,
-                        palette::tint(Color32::WHITE, 12),
-                    );
-                }
+                let hint = ui.painter().layout(
+                    p.hint_i18n(zh).into(), egui::FontId::proportional(type_scale::FOOTNOTE),
+                    palette::TEXT_SECONDARY, text_width,
+                );
+                let h = title.size().y + hint.size().y + 16.;
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
+                let painter = ui.painter_at(rect);
+                let bg = if active { palette::tint(palette::accent(), 20) }
+                    else if resp.hovered() { palette::BG_HOVER } else { palette::BG_CARD_ALT };
+                let border = if active { palette::accent() } else { palette::BORDER_SUBTLE };
+                painter.rect(rect, INSET_ROUNDING, bg, Stroke::new(1., border));
                 let sw_a = if p == AccentPreset::Custom {
                     custom_accent
                 } else {
@@ -504,68 +539,20 @@ impl KovaaksCoachApp {
                 } else {
                     p.secondary_rgb()
                 };
-                let sw = Rect::from_min_max(
-                    Pos2::new(rect.min.x + 12.0, rect.center().y - 9.0),
-                    Pos2::new(rect.min.x + 30.0, rect.center().y + 9.0),
-                );
-                painter.rect_filled(
-                    Rect::from_min_max(sw.min, Pos2::new(sw.center().x, sw.max.y)),
-                    Rounding::same(5.0),
-                    Color32::from_rgb(sw_a[0], sw_a[1], sw_a[2]),
-                );
-                painter.rect_filled(
-                    Rect::from_min_max(Pos2::new(sw.center().x, sw.min.y), sw.max),
-                    Rounding::same(5.0),
-                    Color32::from_rgb(sw_b[0], sw_b[1], sw_b[2]),
-                );
-                painter.rect_stroke(sw, Rounding::same(5.0), Stroke::new(1.0, palette::BORDER_STRONG));
-                let text_right = if active {
-                    rect.max.x - 74.0
-                } else {
-                    rect.max.x - 12.0
-                };
-                let text_painter = painter.with_clip_rect(
-                    Rect::from_min_max(rect.min, Pos2::new(text_right, rect.max.y))
-                        .intersect(painter.clip_rect()),
-                );
-                text_painter.text(
-                    Pos2::new(rect.min.x + 42.0, rect.min.y + 15.0),
-                    Align2::LEFT_CENTER,
-                    p.label_i18n(zh),
-                    crate::gui::theme::semibold_font(ui.ctx(), type_scale::BODY),
-                    if active {
-                        palette::TEXT_PRIMARY
-                    } else {
-                        palette::TEXT_SECONDARY
-                    },
-                );
-                text_painter.text(
-                    Pos2::new(rect.min.x + 42.0, rect.min.y + 31.0),
-                    Align2::LEFT_CENTER,
-                    p.hint_i18n(zh),
-                    egui::FontId::proportional(type_scale::FOOTNOTE),
-                    palette::TEXT_MUTED,
-                );
-                let resp = resp.on_hover_text(p.hint_i18n(zh));
-                if active {
-                    let active_lbl = tr(lang, "已启用", "Active");
-                    let badge_rect = Rect::from_min_max(
-                        Pos2::new(rect.max.x - 62.0, rect.center().y - 10.0),
-                        Pos2::new(rect.max.x - 10.0, rect.center().y + 10.0),
-                    );
-                    painter.rect_filled(
-                        badge_rect,
-                        Rounding::same(99.0),
-                        palette::accent_soft(32),
-                    );
-                    painter.text(
-                        badge_rect.center(),
-                        Align2::CENTER_CENTER,
-                        active_lbl,
-                        crate::gui::theme::semibold_font(ui.ctx(), type_scale::FOOTNOTE),
-                        palette::accent(),
+                for (offset, rgb) in [(16., sw_a), (30., sw_b)] {
+                    painter.circle_filled(
+                        Pos2::new(rect.left() + offset, rect.center().y), 6.,
+                        Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
                     );
                 }
+                let pos = rect.min + Vec2::new(44., 7.);
+                let hint_pos = pos + Vec2::new(0., title.size().y + 2.);
+                painter.galley(pos, title, palette::TEXT_PRIMARY);
+                painter.galley(hint_pos, hint, palette::TEXT_SECONDARY);
+                resp.widget_info(|| egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel, ui.is_enabled(), active, p.label_i18n(zh),
+                ));
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 if resp.clicked() && !active {
                     preset = p;
                     changed = true;
@@ -815,7 +802,7 @@ impl KovaaksCoachApp {
                                         "Copy Steam Launch Option",
                                     ))
                                     .bold()
-                                    .color(palette::TEXT_DARK),
+                                    .color(palette::on_accent_text()),
                                 )
                                 .fill(palette::accent())
                                 .stroke(Stroke::NONE)
@@ -886,7 +873,7 @@ impl KovaaksCoachApp {
                                 RichText::new(pin_btn_label)
                                     .size(type_scale::CAPTION)
                                     .bold()
-                                    .color(palette::TEXT_DARK),
+                                    .color(palette::on_accent_text()),
                             )
                             .fill(palette::accent())
                             .stroke(Stroke::NONE)
@@ -1435,7 +1422,7 @@ impl KovaaksCoachApp {
                                     "Sync to AI Coach Profile",
                                 ))
                                 .bold()
-                                .color(palette::TEXT_DARK),
+                                .color(palette::on_accent_text()),
                             )
                             .fill(palette::accent())
                             .stroke(Stroke::NONE)
@@ -1504,7 +1491,7 @@ impl KovaaksCoachApp {
                             tr(lang, "选择文件夹...", "Browse Folder...")
                         })
                         .bold()
-                        .color(palette::TEXT_DARK),
+                        .color(palette::on_accent_text()),
                     )
                     .fill(palette::accent())
                     .stroke(Stroke::NONE)
@@ -1828,7 +1815,7 @@ impl KovaaksCoachApp {
                             tr(lang, "检查更新", "Check for Updates")
                         })
                         .bold()
-                        .color(palette::TEXT_DARK),
+                        .color(palette::contrast_text_on(if busy { palette::TEXT_MUTED } else { palette::accent() })),
                     )
                     .fill(if busy { palette::TEXT_MUTED } else { palette::accent() })
                     .stroke(Stroke::NONE)
@@ -1926,7 +1913,7 @@ impl KovaaksCoachApp {
                                             "One-Click Update & Restart",
                                         ))
                                         .bold()
-                                        .color(palette::TEXT_DARK),
+                                        .color(palette::contrast_text_on(palette::GREEN)),
                                     )
                                     .fill(palette::GREEN)
                                     .stroke(Stroke::NONE)

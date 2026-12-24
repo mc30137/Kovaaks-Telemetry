@@ -324,6 +324,71 @@ fn sample_font(font: &epaint::FontImage, u: f32, v: f32) -> f32 {
     (a * (1.0 - ty) + b * ty).clamp(0.0, 1.0)
 }
 
+// Capture the colour textures the native renderer receives. Unlike the font
+// atlas, heatmaps upload only when their data changes, not on every frame.
+type QaTextureMap = std::collections::HashMap<TextureId, std::sync::Arc<egui::ColorImage>>;
+pub(crate) fn observe_color_textures(ctx: &egui::Context, changes: &egui::TexturesDelta) {
+    if changes.free.is_empty()
+        && !changes
+            .set
+            .iter()
+            .any(|(_, d)| matches!(d.image, egui::ImageData::Color(_)))
+    {
+        return;
+    }
+    ctx.data_mut(|d| {
+        let textures =
+            d.get_temp_mut_or_default::<QaTextureMap>(egui::Id::new("qa-color-textures"));
+        for id in &changes.free {
+            textures.remove(id);
+        }
+        for (id, delta) in &changes.set {
+            let egui::ImageData::Color(image) = &delta.image else {
+                continue;
+            };
+            if let Some([x, y]) = delta.pos {
+                if let Some(old) = textures.get_mut(id) {
+                    let dst = std::sync::Arc::make_mut(old);
+                    for row in 0..image.height() {
+                        let start = (y + row) * dst.width() + x;
+                        dst.pixels[start..start + image.width()].copy_from_slice(
+                            &image.pixels[row * image.width()..(row + 1) * image.width()],
+                        );
+                    }
+                }
+            } else {
+                textures.insert(*id, image.clone());
+            }
+        }
+    });
+}
+
+fn sample_color(tex: &egui::ColorImage, u: f32, v: f32) -> [f32; 4] {
+    let x = (u * tex.width() as f32 - 0.5).clamp(0., (tex.width() - 1) as f32);
+    let y = (v * tex.height() as f32 - 0.5).clamp(0., (tex.height() - 1) as f32);
+    let (a, b) = (x as usize, y as usize);
+    let (c, d) = ((a + 1).min(tex.width() - 1), (b + 1).min(tex.height() - 1));
+    let pix = |x, y| tex[(x, y)].to_array();
+    let (p, q, r, s) = (pix(a, b), pix(c, b), pix(a, d), pix(c, d));
+    let (i, j) = (x.fract(), y.fract());
+    std::array::from_fn(|k| {
+        (((1. - i) * p[k] as f32 + i * q[k] as f32) * (1. - j)
+            + ((1. - i) * r[k] as f32 + i * s[k] as f32) * j)
+            / 255.
+    })
+}
+
+#[test]
+fn screenshot_samples_a_color_texture_between_its_actual_pixels() {
+    let tex = egui::ColorImage {
+        size: [2, 1],
+        pixels: vec![Color32::RED, Color32::BLUE],
+    };
+    assert_eq!(sample_color(&tex, 0.25, 0.5), [1., 0., 0., 1.]);
+    assert_eq!(sample_color(&tex, 0.50, 0.5), [0.5, 0., 0.5, 1.]);
+    assert_eq!(sample_color(&tex, 0.75, 0.5), [0., 0., 1., 1.]);
+}
+
 /// 把 `egui::Context` 的一帧输出光栅化并写成 PNG。
 pub(crate) fn render_to_png(
     ctx: &egui::Context,
@@ -334,6 +399,8 @@ pub(crate) fn render_to_png(
     out_path: &Path,
 ) -> std::io::Result<()> {
     let primitives = ctx.tessellate(full.shapes, ppp);
+    observe_color_textures(ctx, &full.textures_delta);
+    let textures = ctx.data(|d| d.get_temp::<QaTextureMap>(egui::Id::new("qa-color-textures"))).unwrap_or_default();
     let font = ctx.fonts(|f| f.image());
     let w = (screen.x * ppp).round().max(1.0) as usize;
     let h = (screen.y * ppp).round().max(1.0) as usize;
@@ -397,13 +464,14 @@ pub(crate) fn render_to_png(
                     if cov <= 0.0 {
                         continue;
                     }
+                    let tint = textures.get(&mesh.texture_id).map_or([1.;4], |tex| sample_color(tex,u,v));
                     let c0 = v0.color.to_array();
                     let c1 = v1.color.to_array();
                     let c2 = v2.color.to_array();
                     let mut src = [0.0f32; 4];
                     for ch in 0..4 {
                         let c = c0[ch] as f32 * w0 + c1[ch] as f32 * w1 + c2[ch] as f32 * w2;
-                        src[ch] = c / 255.0 * cov;
+                        src[ch] = c / 255.0 * cov * tint[ch];
                     }
                     canvas.blend(x, y, src);
                 }

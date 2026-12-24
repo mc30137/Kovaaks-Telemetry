@@ -43,7 +43,7 @@ const STREAK_THRESHOLD_MS: f32 = 100.0;
 #[derive(Debug, Clone, Default)]
 pub struct CompareMetrics {
     /// 命中率（0.0–100.0 %）
-    pub accuracy: f32,
+    pub accuracy: Option<f32>,
     /// 平均击杀耗时（ms；`<= 0.0` 视为无效/0 击杀）
     pub ttk_ms: f32,
     /// 反应时间（ms；点击为 TTFM，跟靶为折返反应延迟；`<= 0.0` 视为无效）
@@ -190,7 +190,7 @@ impl CompareMetrics {
         };
 
         Self {
-            accuracy: sum.accuracy_pct,
+            accuracy: crate::gui::data::evidenced_accuracy(report),
             ttk_ms,
             reaction_time_ms,
             smoothness_score,
@@ -211,12 +211,16 @@ impl CompareMetrics {
         history: &[&SessionSummaryEntry],
     ) -> (Self, Self) {
         if history.is_empty() {
-            return (Self::default(), Self::default());
+            let missing = Self { overflick_unavailable: true, ..Self::default() };
+            return (missing.clone(), missing);
         }
 
         let n = history.len() as f32;
-        let base_acc = history.iter().map(|s| s.accuracy_pct).sum::<f32>() / n;
-        let cur_acc = report.overall_summary.accuracy_pct;
+        let (acc_sum, acc_n) = history.iter()
+            .filter(|s| !s.is_empty_run && (0.0..=100.0).contains(&s.accuracy_pct))
+            .fold((0.0, 0usize), |(total, n), s| (total + s.accuracy_pct, n + 1));
+        let base_acc = (acc_n > 0).then(|| acc_sum / acc_n as f32);
+        let cur_acc = crate::gui::data::evidenced_accuracy(report);
 
         // TTK 仅统计有效击杀局，双方都有效时才纳入对比
         let valid_ttks: Vec<f32> = history
@@ -336,31 +340,31 @@ pub fn generate_preset_conclusions_i18n(
     let mut insights = Vec::new();
 
     // 1. 命中率 (Accuracy)
-    let acc_diff = current.accuracy - base.accuracy;
-    if acc_diff >= ACC_THRESHOLD_PCT {
+    let acc_diff = current.accuracy.zip(base.accuracy).map(|(now, old)| now - old);
+    if let Some(acc_diff) = acc_diff.filter(|d| *d >= ACC_THRESHOLD_PCT) {
         insights.push(Conclusion {
             insight_type: InsightType::Positive,
             text: match lang {
                 UiLang::Zh => format!(
-                    "命中率显著提升 (+{:.1}%)，控枪稳定性更好，有效输出明显增加。",
+                    "命中率显著提升 (+{:.1} 个百分点)。",
                     acc_diff
                 ),
                 UiLang::En => format!(
-                    "Accuracy improved significantly (+{:.1}%), indicating steadier crosshair control and higher effective output.",
+                    "Accuracy improved significantly (+{:.1} percentage points).",
                     acc_diff
                 ),
             },
         });
-    } else if acc_diff <= -ACC_THRESHOLD_PCT {
+    } else if let Some(acc_diff) = acc_diff.filter(|d| *d <= -ACC_THRESHOLD_PCT) {
         insights.push(Conclusion {
             insight_type: InsightType::Negative,
             text: match lang {
                 UiLang::Zh => format!(
-                    "命中率出现下滑 ({:.1}%)，可能存在瞄准疲劳、注意力不集中或发力习惯改变。",
+                    "命中率出现下滑 ({:.1} 个百分点)。",
                     acc_diff
                 ),
                 UiLang::En => format!(
-                    "Accuracy dropped ({:.1}%), possibly due to aiming fatigue, drift in focus, or inconsistent tension.",
+                    "Accuracy dropped ({:.1} percentage points).",
                     acc_diff
                 ),
             },
@@ -599,6 +603,17 @@ pub fn generate_preset_conclusions_i18n(
 
     // 若所有有效维度均在平稳波动区间内，给出中立稳态总结
     if insights.is_empty() {
+        let comparable = acc_diff.is_some()
+            || (base.ttk_ms > 0. && current.ttk_ms > 0.)
+            || (base.reaction_is_reversal == current.reaction_is_reversal && base.reaction_time_ms > 0. && current.reaction_time_ms > 0.)
+            || (base.smoothness_score > 0. && current.smoothness_score > 0.)
+            || (!base.overflick_unavailable && !current.overflick_unavailable)
+            || base.time_on_target_pct.zip(current.time_on_target_pct).is_some()
+            || base.max_on_target_streak_ms.zip(current.max_on_target_streak_ms).is_some();
+        if !comparable {
+            return vec![Conclusion { insight_type: InsightType::Neutral,
+                text: tr(lang, "没有双方均有效的指标，暂不判断变化。", "Insufficient comparable measurements.").into() }];
+        }
         insights.push(Conclusion {
             insight_type: InsightType::Neutral,
             text: match lang {
@@ -724,46 +739,23 @@ pub(crate) fn compute_scenario_history_conclusions(
     let scenario = &report.session_meta.scenario_name;
     let base_scenario = scenario.replace("(Live Capture)", "").trim().to_string();
 
-    let matched: Vec<&SessionSummaryEntry> = all_sessions
-        .iter()
-        .filter(|s| {
-            let s_clean = s.scenario_name.replace("(Live Capture)", "");
-            let same_scen = s.scenario_name == *scenario
-                || (!base_scenario.is_empty() && s_clean.trim().eq_ignore_ascii_case(&base_scenario));
-            if !same_scen {
-                return false;
-            }
-            let is_cur = current_session_path
-                .map(|p| p == s.path.as_path())
-                .unwrap_or(false);
-            if is_cur {
-                return true;
-            }
-            !(s.is_synthetic || s.is_empty_run)
-        })
-        .take(20)
-        .collect();
-
-    if matched.len() < 2 {
-        return None;
-    }
-
-    let current_idx = if is_aggregated_view {
-        None
-    } else {
-        current_session_path.and_then(|cur| matched.iter().position(|s| s.path.as_path() == cur))
+    // A historical review must not use later runs, an ambiguous same-time
+    // session, or itself. Aggregate comparisons are descriptive rather than
+    // a historical record; their baseline remains separately labelled.
+    let now = if is_aggregated_view { None } else {
+        let path = current_session_path?;
+        Some(all_sessions.iter().find(|s| s.path == path && s.epoch_ms > 0)?.epoch_ms)
     };
-
-    // 历史均值必须排除当前局自身，否则「较均值变化」会被本局稀释
-    let mut history_excl: Vec<&SessionSummaryEntry> = matched
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| Some(*i) != current_idx)
-        .map(|(_, s)| *s)
-        .collect();
-    if history_excl.is_empty() {
-        history_excl = matched;
-    }
+    let history_excl: Vec<_> = all_sessions.iter().filter(|s| {
+        !s.is_synthetic && !s.is_empty_run && !s.is_incomplete
+            && current_session_path != Some(s.path.as_path())
+            && now.is_none_or(|now| s.epoch_ms > 0 && s.epoch_ms < now)
+            && (s.scenario_name == *scenario || (!base_scenario.is_empty()
+                && s.scenario_name.replace("(Live Capture)", "").trim().eq_ignore_ascii_case(&base_scenario)))
+            && (s.scenario_hash.is_empty() || report.session_meta.scenario_hash.is_empty()
+                || s.scenario_hash == report.session_meta.scenario_hash)
+    }).take(20).collect();
+    if history_excl.is_empty() || (is_aggregated_view && history_excl.len() < 2) { return None; }
 
     let (base_metrics, cur_metrics) =
         CompareMetrics::pair_from_report_and_history(report, &history_excl);
@@ -801,6 +793,22 @@ mod tests {
     };
     use std::path::PathBuf;
 
+    #[test]
+    fn missing_accuracy_is_not_zero_percent_or_a_stability_claim() {
+        let no = AiCoachSessionReport::default();
+        let mut yes = no.clone();
+        yes.session_meta.integrity_check.telemetry_shots_fired = 12;
+        let a = CompareMetrics::from_report(&no);
+        let b = CompareMetrics::from_report(&yes);
+        assert_eq!(a.accuracy, None);
+        assert_eq!(b.accuracy, Some(0.0));
+        for (x, y) in [(&a, &b), (&b, &a)] {
+            let result = generate_preset_conclusions_i18n(x, y, UiLang::En);
+            assert_eq!(result.len(), 1);
+            assert!(result[0].text.contains("Insufficient comparable"));
+        }
+    }
+
     fn sample_summary_entry(
         acc: f32,
         kills: u32,
@@ -823,6 +831,7 @@ mod tests {
             is_synthetic: false,
             is_empty_run: false,
             is_incomplete: false,
+            score_known: true,
             official_score: 100.0,
             accuracy_pct: acc,
             kills_total: kills,
@@ -842,7 +851,7 @@ mod tests {
     #[test]
     fn test_generate_conclusions_positive_and_negative_all_dimensions() {
         let base = CompareMetrics {
-            accuracy: 85.0,
+            accuracy: Some(85.0),
             ttk_ms: 560.0,
             reaction_time_ms: 195.0,
             smoothness_score: 68.0,
@@ -853,7 +862,7 @@ mod tests {
             max_on_target_streak_ms: None,
         };
         let improved = CompareMetrics {
-            accuracy: 88.5,
+            accuracy: Some(88.5),
             ttk_ms: 515.0,
             reaction_time_ms: 175.0,
             smoothness_score: 76.0,
@@ -875,7 +884,7 @@ mod tests {
         assert!(pos.iter().any(|c| c.text.contains("在靶保持率提升")));
 
         let regressed = CompareMetrics {
-            accuracy: 81.5,
+            accuracy: Some(81.5),
             ttk_ms: 610.0,
             reaction_time_ms: 218.0,
             smoothness_score: 60.0,
@@ -899,7 +908,7 @@ mod tests {
     #[test]
     fn test_generate_conclusions_neutral_and_bilingual() {
         let base = CompareMetrics {
-            accuracy: 90.0,
+            accuracy: Some(90.0),
             ttk_ms: 580.0,
             reaction_time_ms: 180.0,
             smoothness_score: 72.0,
@@ -910,7 +919,7 @@ mod tests {
             max_on_target_streak_ms: None,
         };
         let near = CompareMetrics {
-            accuracy: 90.8,
+            accuracy: Some(90.8),
             ttk_ms: 572.0,
             reaction_time_ms: 174.0,
             smoothness_score: 73.5,
@@ -938,7 +947,7 @@ mod tests {
         // 0 击杀局 (ttk_ms = 0.0)、无平滑度 (0.0)、光束无 Overflick (unavailable = true)
         // 应严格跳过对应维度，绝不触发虚假的 500ms 改善或 Overflick 结论
         let base = CompareMetrics {
-            accuracy: 60.0,
+            accuracy: Some(60.0),
             ttk_ms: 0.0,
             reaction_time_ms: 210.0,
             smoothness_score: 0.0,
@@ -949,7 +958,7 @@ mod tests {
             max_on_target_streak_ms: None,
         };
         let current = CompareMetrics {
-            accuracy: 60.5,
+            accuracy: Some(60.5),
             ttk_ms: 600.0,
             reaction_time_ms: 180.0,
             smoothness_score: 75.0,
@@ -990,6 +999,7 @@ mod tests {
     #[test]
     fn test_from_report_click_and_beam_tracking() {
         let click_rep = AiCoachSessionReport {
+            session_meta: crate::types::SessionMeta { integrity_check: crate::types::IntegrityCheck { telemetry_shots_fired: 1000, ..Default::default() }, ..Default::default() },
             overall_summary: OverallSummary {
                 accuracy_pct: 91.2,
                 kills_total: 95,
@@ -1019,7 +1029,7 @@ mod tests {
         };
 
         let m_click = CompareMetrics::from_report(&click_rep);
-        assert!((m_click.accuracy - 91.2).abs() < 1e-4);
+        assert!((m_click.accuracy.unwrap() - 91.2).abs() < 1e-4);
         assert!((m_click.ttk_ms - 585.0).abs() < 1e-4);
         assert!((m_click.reaction_time_ms - 86.5).abs() < 1e-4);
         assert!(!m_click.reaction_is_reversal);
@@ -1077,7 +1087,7 @@ mod tests {
     #[test]
     fn test_max_on_target_streak_conclusions() {
         let make = |streak: Option<f32>| CompareMetrics {
-            accuracy: 60.0,
+            accuracy: Some(60.0),
             max_on_target_streak_ms: streak,
             ..Default::default()
         };
@@ -1104,6 +1114,7 @@ mod tests {
     #[test]
     fn test_pair_from_report_and_history_apples_to_apples() {
         let cur_rep = AiCoachSessionReport {
+            session_meta: crate::types::SessionMeta { integrity_check: crate::types::IntegrityCheck { telemetry_shots_fired: 1000, ..Default::default() }, ..Default::default() },
             overall_summary: OverallSummary {
                 accuracy_pct: 93.0,
                 kills_total: 98,
@@ -1137,8 +1148,8 @@ mod tests {
         let history = [&h1, &h2];
 
         let (base, cur) = CompareMetrics::pair_from_report_and_history(&cur_rep, &history);
-        assert!((base.accuracy - 89.0).abs() < 1e-4);
-        assert!((cur.accuracy - 93.0).abs() < 1e-4);
+        assert!((base.accuracy.unwrap() - 89.0).abs() < 1e-4);
+        assert!((cur.accuracy.unwrap() - 93.0).abs() < 1e-4);
         assert!((base.ttk_ms - 590.0).abs() < 1e-4);
         assert!((cur.ttk_ms - 540.0).abs() < 1e-4);
         assert_eq!(base.reaction_time_ms, 0.0);
@@ -1176,6 +1187,7 @@ mod tests {
         let mut cur_rep = AiCoachSessionReport::default();
         cur_rep.session_meta.scenario_name = "1wall 6targets small (Live Capture)".to_string();
         cur_rep.overall_summary.accuracy_pct = 94.0;
+        cur_rep.session_meta.integrity_check.telemetry_shots_fired = 100;
         cur_rep.overall_summary.kills_total = 100;
         cur_rep.overall_summary.avg_ttk_ms = 530.0;
 
@@ -1198,12 +1210,17 @@ mod tests {
         // 加入 2 局历史有效记录 -> 排除当前局自身与合成局，仅以 2 局历史均值作基准
         let mut h1 = sample_summary_entry(86.0, 85, 620.0, 22.0, -14.5);
         h1.path = PathBuf::from("h1.json");
+        h1.epoch_ms -= 2000;
         let mut h2 = sample_summary_entry(88.0, 87, 600.0, 20.0, -14.2);
         h2.path = PathBuf::from("h2.json");
+        h2.epoch_ms -= 1000;
 
+        let mut later = sample_summary_entry(5.0, 3, 1500.0, 60.0, -30.0);
+        later.epoch_ms += 10_000;
+        later.path = PathBuf::from("future.json");
         let (conclusions, subtitle) = compute_scenario_history_conclusions(
             &cur_rep,
-            &[cur_entry.clone(), synth, h1, h2],
+            &[later, cur_entry.clone(), synth, h1, h2],
             Some(cur_entry.path.as_path()),
             false,
             UiLang::Zh,

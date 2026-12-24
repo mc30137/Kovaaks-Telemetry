@@ -26,7 +26,7 @@ use crate::gui::official_history::{
 use crate::gui::tabs::ActiveTabId;
 use crate::gui::theme::{palette, semibold_font, type_scale, RichTextExt};
 use crate::gui::widgets::{
-    render_mini_pill, render_segmented_pill_bar, show_inset, truncate_str,
+    paint_right_panel_toggle_btn, render_filter_segments, render_mini_pill, show_inset, truncate_str,
 };
 
 /// 右侧控制抽屉的浏览模式。
@@ -65,9 +65,22 @@ pub(crate) enum HistoryTrendDateRange {
     All,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HistoryStageMode {
+    #[default]
+    Intra,
+    Trend,
+    Dual,
+}
+
 /// 历史页壳层交互状态（独立于 `KovaaksCoachApp` 其余字段）。
 #[derive(Debug, Clone)]
 pub(crate) struct HistoryShellState {
+    pub(crate) stage_mode: HistoryStageMode,
+    pub(crate) curve_popover_open: bool,
+    pub(crate) focused_sector: Option<usize>,
+    pub(crate) metadata_modal_open: bool,
+    pub(crate) stage_run: Option<RunId>,
     pub(crate) selected_run_id: Option<RunId>,
     pub(crate) active_scenario_key: Option<String>,
     pub(crate) drawer_mode: HistoryDrawerMode,
@@ -80,6 +93,7 @@ pub(crate) struct HistoryShellState {
     pub(crate) trend_date_range: HistoryTrendDateRange,
     pub(crate) trend_show_ma: bool,
     pub(crate) narrow_drawer_open: bool,
+    pub(crate) right_drawer_collapsed: bool,
     /// 查看官方局时若用户点击了置灰纯遥测 Tab，记录该 Tab 以展示诚实降级说明卡；`None` 表示查看局内曲线/摘要。
     pub(crate) official_degraded_tab: Option<ActiveTabId>,
     /// 局内得分与命中率走势图交互状态（图例开关 / 折叠 / 最佳赛段窗口 / 芯片悬停联动）。
@@ -89,6 +103,11 @@ pub(crate) struct HistoryShellState {
 impl Default for HistoryShellState {
     fn default() -> Self {
         Self {
+            stage_mode: HistoryStageMode::default(),
+            curve_popover_open: false,
+            focused_sector: None,
+            metadata_modal_open: false,
+            stage_run: None,
             selected_run_id: None,
             active_scenario_key: None,
             drawer_mode: HistoryDrawerMode::AllRecent,
@@ -101,8 +120,20 @@ impl Default for HistoryShellState {
             trend_date_range: HistoryTrendDateRange::All,
             trend_show_ma: true,
             narrow_drawer_open: false,
+            right_drawer_collapsed: false,
             official_degraded_tab: None,
             perf_curve: crate::gui::official_detail::PerfCurveUiState::default(),
+        }
+    }
+}
+
+impl HistoryShellState {
+    pub(crate) fn sync_stage_selection(&mut self) {
+        if self.stage_run != self.selected_run_id {
+            self.stage_run.clone_from(&self.selected_run_id);
+            self.focused_sector = None;
+            self.curve_popover_open = false;
+            self.metadata_modal_open = false;
         }
     }
 }
@@ -122,6 +153,38 @@ pub(crate) enum HistoryShellAction {
 /// 仅当中央可用逻辑宽度 `>= 680 pt` 时常驻右侧抽屉，防止窄窗或 `1.35x` 缩放下压扁回放画布。
 pub(crate) fn should_dock_right_drawer(central_logical_width: f32) -> bool {
     central_logical_width >= 680.0
+}
+
+/// 滑动时保持内容宽度不变，让面板裁切画布。收起后完全释放布局空间。
+pub(super) fn show_docked_drawer(
+    ctx: &egui::Context,
+    collapsed: bool,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    const WIDTH: f32 = 304.;
+    let width = super::motion::animate_value(
+        ctx,
+        egui::Id::new("history-drawer-width"),
+        if collapsed { 0. } else { WIDTH },
+        super::motion::MotionTokens::DRAWER_COLLAPSE_SEC,
+    );
+    if width > 0. {
+        egui::SidePanel::right("history_right_drawer")
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_width(width)
+            .frame(egui::Frame::none().fill(palette::BG_RAIL))
+            .show(ctx, |ui| {
+                crate::gui::widgets::paint_panel_edge_hairline(ui, true, Vec2::ZERO);
+                // 固定内容宽度并裁切，避免收放时压缩 KPI、搜索框或改变列表行高。
+                let mut bounds = ui.max_rect();
+                bounds.max.x = bounds.left() + WIDTH;
+                let mut drawer =
+                    ui.child_ui(bounds.shrink(12.), Layout::top_down(Align::Min), None);
+                drawer.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                contents(&mut drawer);
+            });
+    }
 }
 
 /// 查找指定项目下最新一局「完整 3D 遥测」对局（严格排除官方、回填与缺帧局）。
@@ -228,10 +291,7 @@ const SCENARIO_TRIGGER_PAD_Y: f32 = 2.0;
 /// 渲染历史页**唯一**的项目名入口：标题式触发器（无底色无描边，hover 才出底色）
 /// + 右侧手绘下三角，点击切换 [`HistoryShellState::scenario_popup_open`]。
 ///
-/// 视觉对齐原型 `.scenario-trigger`。本函数**只画触发器本身**，下拉列表见
-/// [`render_scenario_popup`]；调用方必须把它与 [`render_history_top_controls`]
-/// 放进同一个 `horizontal_wrapped`（保持与原型一致的单行布局，不额外占用垂直空间），
-/// 并在「历史列表为空」时也调用，保证历史页任何状态下都只有一个可切换的项目名。
+/// 下拉面板由 [`render_scenario_popup`] 绘制。空列表也保留这个项目选择入口。
 pub(crate) fn render_scenario_trigger(
     ui: &mut egui::Ui,
     lang: UiLang,
@@ -410,11 +470,27 @@ pub(crate) fn render_scenario_popup(
     });
 }
 
-/// 渲染历史页顶部趋势口径开关、指标切换芯片及窄窗抽屉开关（项目名入口见 [`render_scenario_trigger`]）。
-///
-/// 三个开关都只改写 [`HistoryShellState`]，不产生 [`HistoryShellAction`]。
-/// **不自带横向行**：由调用方与 [`render_scenario_trigger`] 放进同一个 `horizontal_wrapped`，
-/// 保证名称与控件同处一行（与原型一致，不额外占用垂直空间）。
+pub(crate) fn drawer_toggle(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    state: &mut HistoryShellState,
+    docked: bool,
+) {
+    let expanded = if docked {
+        !state.right_drawer_collapsed
+    } else {
+        state.narrow_drawer_open
+    };
+    if paint_right_panel_toggle_btn(ui, lang, expanded).clicked() {
+        if docked {
+            state.right_drawer_collapsed = expanded;
+        } else {
+            state.narrow_drawer_open = !expanded;
+        }
+    }
+}
+
+/// 趋势筛选与舞台共用。没有选中局时也可独立显示筛选及列表入口。
 pub(crate) fn render_history_top_controls(
     ui: &mut egui::Ui,
     lang: UiLang,
@@ -422,7 +498,38 @@ pub(crate) fn render_history_top_controls(
     docked_drawer: bool,
     official_scanning: bool,
 ) {
-    // 趋势口径开关
+    if state.stage_mode == HistoryStageMode::Trend {
+        render_trend_metric_switcher(ui, lang, &mut state.trend_metric);
+        let active = state.trend_include_official;
+        let button = egui::Button::new(
+            RichText::new(tr(lang, "含官方历史", "Official"))
+                .size(type_scale::CAPTION)
+                .color(if active {
+                    palette::TEXT_PRIMARY
+                } else {
+                    palette::TEXT_MUTED
+                }),
+        )
+        .fill(if active {
+            palette::accent_soft(28)
+        } else {
+            palette::BG_CARD
+        })
+        .stroke(Stroke::new(
+            1.,
+            if active {
+                palette::border_accent()
+            } else {
+                palette::BORDER_SUBTLE
+            },
+        ))
+        .rounding(6.);
+        if ui.add(button).clicked() {
+            state.trend_include_official = !active;
+        }
+        history_trend::trend_options(ui, lang, state);
+        return;
+    }
     let scope_label = if state.trend_include_official {
         tr(lang, "趋势含官方历史", "Trend: All Sources")
     } else {
@@ -465,8 +572,11 @@ pub(crate) fn render_history_top_controls(
         );
     }
 
-    let runs = |ui: &mut egui::Ui, open: &mut bool| {
-        if !docked_drawer {
+    let right_group = |ui: &mut egui::Ui| {
+        if docked_drawer {
+            drawer_toggle(ui, lang, state, true);
+        } else {
+            let open = &mut state.narrow_drawer_open;
             let label = if *open {
                 tr(lang, "收起记录列表", "Hide Runs")
             } else {
@@ -476,25 +586,18 @@ pub(crate) fn render_history_top_controls(
                 *open = !*open;
             }
         }
+        render_trend_metric_switcher(ui, lang, &mut state.trend_metric);
     };
     // 自动换行布局的 available_width 返回整行宽度，这里只看本行剩余空间。
-    let right_group_min_w = if docked_drawer { 190.0 } else { 275.0 };
+    let right_group_min_w = if docked_drawer { 228.0 } else { 275.0 };
     if ui.available_size_before_wrap().x >= right_group_min_w {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            runs(ui, &mut state.narrow_drawer_open);
-            render_trend_metric_switcher(ui, lang, &mut state.trend_metric);
-        });
+        ui.with_layout(Layout::right_to_left(Align::Center), right_group);
     } else {
         // horizontal 默认按剩余宽度申请空间，须先让父布局按整组宽度决定换行。
         ui.allocate_ui_with_layout(
-            Vec2::new(right_group_min_w, ui.spacing().interact_size.y),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.horizontal(|ui| {
-                    render_trend_metric_switcher(ui, lang, &mut state.trend_metric);
-                    runs(ui, &mut state.narrow_drawer_open);
-                });
-            },
+            Vec2::new(ui.available_width().max(right_group_min_w), 28.0),
+            Layout::right_to_left(Align::Center),
+            right_group,
         );
     }
 }
@@ -669,6 +772,9 @@ pub(crate) fn feature_unavailable_label(
         FeatureUnavailableReason::MissingReplaySidecar => {
             tr(lang, "缺少回放侧车", "No replay sidecar")
         }
+        FeatureUnavailableReason::UnverifiedOfficialLink => {
+            tr(lang, "未核实是否对应本局", "Official run identity unverified")
+        }
         FeatureUnavailableReason::NoPerfTimeline => {
             tr(lang, "无 .perf 时间线", "No .perf timeline")
         }
@@ -702,50 +808,20 @@ pub(crate) fn drawer_filters_active(state: &HistoryShellState) -> bool {
 }
 
 /// 来源标记：实心 `●` = 完整采集，空心 `○` = 官方记录（用画笔绘制，避免字形依赖）。
-fn draw_drawer_source_marker(ui: &mut egui::Ui, complete: bool) {
+fn draw_drawer_source_marker(ui: &mut egui::Ui, source: DisplaySourceBadge) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 12.0), Sense::hover());
     let center = rect.center();
-    if complete {
-        ui.painter().circle_filled(center, 3.2, palette::accent());
+    if !source.is_official() {
+        let color = if source.is_complete() {
+            palette::accent()
+        } else {
+            palette::AMBER
+        };
+        ui.painter().circle_filled(center, 3.2, color);
     } else {
         ui.painter()
             .circle_stroke(center, 2.7, Stroke::new(1.2, palette::TEXT_SECONDARY));
     }
-}
-
-/// 抽屉筛选胶囊：选中为实心强调色，未选中为抬升灰底 + 细描边。
-fn drawer_filter_chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let text_color = if active {
-        palette::TEXT_DARK
-    } else {
-        palette::TEXT_SECONDARY
-    };
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .size(type_scale::FOOTNOTE)
-            .color(text_color),
-    )
-    .fill(if active {
-        palette::accent()
-    } else {
-        palette::BG_CARD
-    })
-    .stroke(if active {
-        Stroke::NONE
-    } else {
-        Stroke::new(1.0, palette::BORDER_STRONG)
-    })
-    .rounding(Rounding::same(7.0))
-    .min_size(Vec2::new(0.0, 21.0));
-    let resp = ui.add(btn);
-    if resp.hovered() && !active {
-        ui.painter().rect_filled(
-            resp.rect,
-            Rounding::same(7.0),
-            palette::tint(Color32::WHITE, 8),
-        );
-    }
-    resp
 }
 
 /// 抽屉顶部无边框 3 列摘要条：全历史 PB（+ 完整 PB 副标）/ 平均分数 / 平均命中率。
@@ -758,14 +834,29 @@ fn render_drawer_kpi(
     kpi: &DrawerKpiSnapshot,
 ) {
     let col_gap = 8.0;
-    let pb_main = dual_pb
-        .all_history_pb
-        .as_ref()
-        .map(|p| format!("{:.1}", p.score))
-        .unwrap_or_else(|| "—".to_string());
+    let number = |name, value: Option<f32>, unit: &str| {
+        value.filter(|x| x.is_finite()).map_or_else(
+            || "—".to_owned(),
+            |v| {
+                let display = super::motion::animate_number(
+                    ui.ctx(),
+                    ui.id().with(name),
+                    v,
+                    super::motion::MotionTokens::NUMBER_TWEEN_SEC,
+                );
+                format!("{display:.1}{unit}")
+            },
+        )
+    };
+    let pb_main = number(
+        "drawer-pb",
+        dual_pb.all_history_pb.as_ref().map(|p| p.score),
+        "",
+    );
     let pb_sub = dual_pb
         .complete_pb
         .as_ref()
+        .filter(|p| p.score.is_finite())
         .map(|p| format!("{} {:.1}", tr(lang, "完整", "Full"), p.score))
         .unwrap_or_else(|| format!("{} —", tr(lang, "完整", "Full")));
     let cells: [(&str, String, Color32, String); 3] = [
@@ -777,17 +868,13 @@ fn render_drawer_kpi(
         ),
         (
             tr(lang, "平均分数", "Avg Score"),
-            kpi.avg_score
-                .map(|v| format!("{:.1}", v))
-                .unwrap_or_else(|| "—".to_string()),
+            number("drawer-mean", kpi.avg_score, ""),
             palette::TEXT_PRIMARY,
             format!("{} {}", tr(lang, "筛选", "Filtered"), kpi.total),
         ),
         (
             tr(lang, "平均命中率", "Avg Acc"),
-            kpi.avg_accuracy
-                .map(|v| format!("{:.1}%", v))
-                .unwrap_or_else(|| "—".to_string()),
+            number("drawer-accuracy", kpi.avg_accuracy, "%"),
             palette::GREEN,
             format!("● {} · ○ {}", kpi.complete, kpi.official),
         ),
@@ -811,21 +898,24 @@ fn render_drawer_kpi(
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(*label)
-                                        .size(10.0)
+                                        .size(type_scale::FOOTNOTE)
                                         .color(palette::TEXT_MUTED),
                                 )
                                 .truncate(),
                             );
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(value.as_str()).size(16.0).bold().color(*color),
+                                    RichText::new(value.as_str())
+                                        .size(14.0)
+                                        .bold()
+                                        .color(*color),
                                 )
                                 .truncate(),
                             );
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(sub.as_str())
-                                        .size(9.5)
+                                        .size(type_scale::FOOTNOTE)
                                         .color(palette::TEXT_MUTED),
                                 )
                                 .truncate(),
@@ -854,13 +944,8 @@ fn render_drawer_kpi(
 
 /// 选中局就地展开的手风琴详情：顶部分隔发丝 + 轻量指标对 + 诚实能力说明。
 fn render_drawer_run_details(ui: &mut egui::Ui, lang: UiLang, row: &HistoryRunRow) {
-    ui.add_space(5.0);
-    egui::Frame::none()
-        .fill(palette::BG_CARD)
-        .stroke(Stroke::new(1.0, palette::BORDER))
-        .rounding(Rounding::same(6.0))
-        .inner_margin(Margin::symmetric(8.0, 6.0))
-        .show(ui, |ui| {
+    crate::gui::widgets::hairline_h(ui);
+    ui.scope(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         let pairs = drawer_run_metric_pairs(lang, row);
         if !pairs.is_empty() {
@@ -928,34 +1013,93 @@ fn render_drawer_run_details(ui: &mut egui::Ui, lang: UiLang, row: &HistoryRunRo
     });
 }
 
-/// 单条对局流条目：极细底部分隔发丝 + 选中左缘 3px 强调条（去重嵌套边框）。
+fn visible_score_max(filtered: &[&HistoryRunRow]) -> f32 {
+    filtered
+        .iter()
+        .take(DRAWER_MAX_VISIBLE_ROWS)
+        .filter(|r| !r.is_empty_run && r.score.is_finite())
+        .fold(0.0, |max, r| max.max(r.score))
+}
+
+fn score_fraction(row: &HistoryRunRow, max_score: f32) -> Option<f32> {
+    if row.is_empty_run || !row.score.is_finite() || max_score <= 0. {
+        None
+    } else {
+        Some((row.score / max_score).clamp(0., 1.))
+    }
+}
+
+/// A folded row can wrap at high DPI, so measure it once rather than assuming
+/// a fixed height. Reserve its exact layout when offscreen. Keep at most one
+/// entry per drawer slot, and never skip a visible row or a selection animation.
+fn render_measured_drawer_row(
+    ui: &mut egui::Ui, slot: usize, lang: UiLang, row: &HistoryRunRow,
+    selected: bool, best: Option<usize>, max_score: f32,
+) -> egui::Response {
+    let width = ui.available_width();
+    let slot_id = ui.make_persistent_id(("drawer-measured-row", slot));
+    let key = egui::Id::new((
+        &row.id, &row.scenario_name, &row.date_label, row.badge.short_label(false),
+        row.score.to_bits(), row.accuracy_pct.map(f32::to_bits),
+        score_fraction(row, max_score).is_some(), best, lang == UiLang::Zh,
+        width.to_bits(), ui.ctx().pixels_per_point().to_bits(),
+    ));
+    let id = ui.make_persistent_id(("drawer-row", &row.id));
+    let folded = super::motion::animate_bool(ui.ctx(), id.with("details"), selected,
+        super::motion::MotionTokens::SELECTION_SEC) == 0.0 && !selected;
+    if folded {
+        let old = ui.ctx().data(|d| d.get_temp::<(egui::Id, f32)>(slot_id));
+        if let Some((_, h)) = old.filter(|(k, _)| *k == key) {
+            let size = Vec2::new(width, h);
+            let rect = Rect::from_min_size(ui.next_widget_position(), size);
+            if !rect.intersects(ui.clip_rect().expand(12.0)) {
+                return ui.allocate_exact_size(size, Sense::hover()).1;
+            }
+        }
+    }
+    let resp = render_drawer_run_row(ui, lang, row, selected, best, max_score);
+    if folded {
+        ui.ctx().data_mut(|d| d.insert_temp(slot_id, (key, resp.rect.height())));
+    }
+    resp
+}
+
 fn render_drawer_run_row(
     ui: &mut egui::Ui,
     lang: UiLang,
     row: &HistoryRunRow,
     is_selected: bool,
     best_window_sec: Option<usize>,
+    max_score: f32,
 ) -> egui::Response {
+    use super::motion::{animate_bool, ease_out_cubic, MotionTokens};
     let zh = lang == UiLang::Zh;
-    let frame = egui::Frame::none()
-        .fill(if is_selected {
-            palette::accent_soft(18)
-        } else {
-            Color32::TRANSPARENT
-        })
-        .stroke(Stroke::NONE)
-        .rounding(Rounding::same(if is_selected { 6.0 } else { 4.0 }))
-        .inner_margin(Margin::symmetric(10.0, 8.0));
+    let id = ui.make_persistent_id(("drawer-row", &row.id));
+    let open = ease_out_cubic(animate_bool(
+        ui.ctx(),
+        id.with("details"),
+        is_selected,
+        MotionTokens::SELECTION_SEC,
+    ));
+    let score = if row.score.is_finite() {
+        format!("{:.1}", row.score)
+    } else {
+        "—".to_owned()
+    };
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let frame = egui::Frame::none().inner_margin(Margin::symmetric(11., 9.));
 
     let resp = frame
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.spacing_mut().interact_size.y = 16.;
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("{:.1}", row.score))
-                                .size(type_scale::CAPTION)
+                            RichText::new(&score)
+                                .size(type_scale::SECTION_TITLE)
                                 .bold()
                                 .color(if is_selected {
                                     palette::accent()
@@ -968,11 +1112,11 @@ fn render_drawer_run_row(
                     ui.add_space(2.0);
                     // 分数先占位，场景名只在剩余宽度内截断，保证任何抽屉宽度下都不折行、不压分数。
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        draw_drawer_source_marker(ui, row.badge.is_complete());
+                        draw_drawer_source_marker(ui, row.badge);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&row.scenario_name)
-                                    .size(type_scale::CAPTION)
+                                    .size(type_scale::BODY)
                                     .bold()
                                     .color(palette::TEXT_PRIMARY),
                             )
@@ -1006,42 +1150,69 @@ fn render_drawer_run_row(
                     .unwrap_or_else(|| "—".to_string());
                 ui.add(egui::Label::new(
                     RichText::new(format!("{} · {}", acc_str, row.date_label))
-                        .size(10.0)
+                        .size(type_scale::FOOTNOTE)
                         .color(palette::TEXT_MUTED),
                 ));
             });
-            if is_selected {
-                render_drawer_run_details(ui, lang, row);
+            if let Some(fraction) = score_fraction(row, max_score) {
+                ui.add_space(2.);
+                let (track, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.), Sense::hover());
+                ui.painter().rect_filled(track, 1., palette::BORDER_SUBTLE);
+                if fraction > 0. {
+                    let fill =
+                        Rect::from_min_size(track.min, Vec2::new(track.width() * fraction, 2.));
+                    let color = if is_selected {
+                        palette::accent()
+                    } else {
+                        palette::tint(Color32::WHITE, 56)
+                    };
+                    ui.painter().rect_filled(fill, 1., color);
+                }
+            }
+            if open > 0. {
+                // 在独立布局内测量真实高度，父级只为当前可见部分留位。
+                let bounds = ui.available_rect_before_wrap();
+                let mut details = ui.child_ui(bounds, Layout::top_down(Align::Min), None);
+                if open < 1. {
+                    let height = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(40.);
+                    let mut clip = ui.clip_rect();
+                    clip.max.y = clip.bottom().min(bounds.top() + height * open);
+                    details.set_clip_rect(clip);
+                    details.multiply_opacity(open);
+                }
+                render_drawer_run_details(&mut details, lang, row);
+                let height = details.min_rect().height();
+                ui.ctx().data_mut(|d| d.insert_temp(id, height));
+                ui.add_space(height * open);
             }
         })
         .response
         .interact(Sense::click());
 
-    if resp.hovered() && !is_selected {
-        ui.painter().rect_filled(
-            resp.rect,
-            Rounding::same(5.0),
-            palette::tint(Color32::WHITE, 8),
-        );
+    let hover = animate_bool(
+        ui.ctx(),
+        id.with("hover"),
+        resp.hovered(),
+        MotionTokens::HOVER_SEC,
+    );
+    if is_selected || hover > 0. {
+        let fill = if is_selected {
+            palette::BG_CARD
+        } else {
+            palette::tint(palette::BG_CARD, (255. * hover) as u8)
+        };
+        ui.painter()
+            .set(bg, egui::Shape::rect_filled(resp.rect, 6., fill));
     }
     if is_selected {
-        // 原型左缘 3px 竖直强调指示条
-        let bar_h = (resp.rect.height() - 8.0).max(12.0);
-        ui.painter().rect_filled(
-            Rect::from_min_size(
-                Pos2::new(resp.rect.min.x + 1.0, resp.rect.min.y + 4.0),
-                Vec2::new(3.0, bar_h),
-            ),
-            Rounding::same(1.5),
-            palette::accent(),
+        ui.painter()
+            .rect_stroke(resp.rect, 6., Stroke::new(1., palette::BORDER));
+        let bar = Rect::from_min_size(
+            resp.rect.min + Vec2::new(0., 4.),
+            Vec2::new(2.5, resp.rect.height() - 8.),
         );
-    } else {
-        // 极细 1px 列表底部分隔发丝
-        ui.painter().hline(
-            (resp.rect.left() + 8.0)..=(resp.rect.right() - 8.0),
-            resp.rect.bottom(),
-            Stroke::new(1.0, palette::tint(Color32::WHITE, 10)),
-        );
+        ui.painter().rect_filled(bar, 1.25, palette::accent());
     }
 
     resp.on_hover_ui(|ui| {
@@ -1061,7 +1232,7 @@ fn render_drawer_run_row(
             .size(type_scale::FOOTNOTE)
             .color(palette::TEXT_SECONDARY),
         );
-        let mut line = format!("{} {:.1}", tr(lang, "分数", "Score"), row.score);
+        let mut line = format!("{} {score}", tr(lang, "分数", "Score"));
         if let Some(acc) = row.accuracy_pct.filter(|v| v.is_finite()) {
             line.push_str(&format!(" · {} {:.1}%", tr(lang, "命中率", "Acc"), acc));
         }
@@ -1102,8 +1273,8 @@ pub(crate) fn render_history_right_drawer(
         ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             egui::Frame::none()
-                .fill(palette::BG_CARD)
-                .stroke(Stroke::new(1.0, palette::BORDER))
+                .fill(palette::BG_CARD_ALT)
+                .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
                 .rounding(Rounding::same(99.0))
                 .inner_margin(Margin::symmetric(7.0, 2.0))
                 .show(ui, |ui| {
@@ -1116,7 +1287,7 @@ pub(crate) fn render_history_right_drawer(
                 });
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(2.0);
 
     if rows.is_empty() {
         show_inset(ui, |ui| {
@@ -1135,9 +1306,7 @@ pub(crate) fn render_history_right_drawer(
 
     render_drawer_kpi(ui, lang, dual_pb, &kpi);
 
-    ui.add_space(8.0);
-    // —— 浏览模式：全部最近（时间流）↔ 仅看本项目 ——
-    let _ = render_segmented_pill_bar(
+    render_filter_segments(
         ui,
         &mut state.drawer_mode,
         &[
@@ -1150,13 +1319,12 @@ pub(crate) fn render_history_right_drawer(
                 tr(lang, "仅看本项目", "This Scenario"),
             ),
         ],
+        false,
     );
-
-    ui.add_space(6.0);
-    // —— 来源筛选：全部来源 / ● 仅完整 / ○ 仅官方 ——
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-        for (flt, lbl) in [
+    render_filter_segments(
+        ui,
+        &mut state.source_filter,
+        &[
             (HistorySourceFilter::All, tr(lang, "全部来源", "All")),
             (
                 HistorySourceFilter::CompleteOnly,
@@ -1166,22 +1334,44 @@ pub(crate) fn render_history_right_drawer(
                 HistorySourceFilter::OfficialOnly,
                 tr(lang, "○ 仅官方", "○ Official"),
             ),
-        ] {
-            let active = state.source_filter == flt;
-            if drawer_filter_chip(ui, lbl, active).clicked() {
-                state.source_filter = flt;
-            }
-        }
-        if drawer_filters_active(state)
+        ],
+        true,
+    );
+
+    ui.horizontal(|ui| {
+        let reset = state.source_filter != HistorySourceFilter::All;
+        let clear = !state.drawer_search.is_empty();
+        let buttons = if reset { 58. } else { 0. } + if clear { 26. } else { 0. };
+        let width = (ui.available_width() - buttons).max(60.);
+        ui.spacing_mut().item_spacing.x = 4.;
+        egui::Frame::none()
+            .fill(palette::BG_CARD)
+            .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+            .rounding(6.)
+            .inner_margin(Margin::symmetric(9., 5.))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.drawer_search)
+                        .frame(false)
+                        .desired_width(width - 18.)
+                        .hint_text(tr(
+                            lang,
+                            "搜索场景 / 灵敏度 / 日期…",
+                            "Scenario / sens / date…",
+                        )),
+                );
+            });
+        if clear
             && ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(tr(lang, "重置", "Reset"))
-                            .size(type_scale::FOOTNOTE)
-                            .color(palette::TEXT_MUTED),
-                    )
-                    .frame(false),
-                )
+                .add_sized([22., 22.], egui::Button::new("×").frame(false))
+                .on_hover_text(tr(lang, "清除搜索", "Clear search"))
+                .clicked()
+        {
+            state.drawer_search.clear();
+        }
+        if reset
+            && ui
+                .small_button(tr(lang, "重置", "Reset"))
                 .on_hover_text(tr(
                     lang,
                     "清除搜索与来源筛选",
@@ -1193,42 +1383,7 @@ pub(crate) fn render_history_right_drawer(
             state.source_filter = HistorySourceFilter::All;
         }
     });
-
-    ui.add_space(6.0);
-    // —— 搜索框（带就地清除按钮，宽度按剩余空间精确预留，绝不被挤出面板）——
-    let has_query = !state.drawer_search.trim().is_empty();
-    ui.horizontal(|ui| {
-        let clear_w = if has_query { 22.0 } else { 0.0 };
-        let gap = if has_query {
-            ui.spacing().item_spacing.x
-        } else {
-            0.0
-        };
-        let field_w = (ui.available_width() - clear_w - gap).max(80.0);
-        ui.add_sized(
-            [field_w, 22.0],
-            egui::TextEdit::singleline(&mut state.drawer_search).hint_text(tr(
-                lang,
-                "搜索场景 / 灵敏度 / 日期…",
-                "Search scenario / sens / date…",
-            )),
-        );
-        if has_query
-            && ui
-                .add(
-                    egui::Button::new(RichText::new("×").size(13.0).color(palette::TEXT_SECONDARY))
-                        .frame(false),
-                )
-                .on_hover_text(tr(lang, "清除搜索", "Clear search"))
-                .clicked()
-        {
-            state.drawer_search.clear();
-        }
-    });
-
-    ui.add_space(7.0);
-    ui.separator();
-    ui.add_space(5.0);
+    crate::gui::widgets::hairline_h(ui);
 
     // —— 手风琴列表（仅列表滚动，KPI 与筛选区固定不动）——
     egui::ScrollArea::vertical()
@@ -1260,7 +1415,9 @@ pub(crate) fn render_history_right_drawer(
                 return;
             }
 
-            for row in filtered.iter().take(DRAWER_MAX_VISIBLE_ROWS) {
+            let max_score = visible_score_max(&filtered);
+            ui.spacing_mut().item_spacing.y = 4.;
+            for (slot, row) in filtered.iter().take(DRAWER_MAX_VISIBLE_ROWS).enumerate() {
                 let is_selected = state.selected_run_id.as_ref() == Some(&row.id);
                 let best_win = sector_bests.get(&row.id).and_then(|hls| {
                     let hl = if is_selected {
@@ -1270,7 +1427,7 @@ pub(crate) fn render_history_right_drawer(
                     };
                     hl.map(|h| h.window_sec)
                 });
-                let resp = render_drawer_run_row(ui, lang, row, is_selected, best_win);
+                let resp = render_measured_drawer_row(ui, slot, lang, row, is_selected, best_win, max_score);
                 if resp.clicked() {
                     *action_out = Some(HistoryShellAction::SelectRun(row.id.clone()));
                 }
@@ -1296,8 +1453,10 @@ pub(crate) fn render_history_right_drawer(
 
 // 官方局详情视图（摘要头 / 局内逐秒曲线 / 诚实降级卡）已拆至 `src/gui/official_detail.rs`，
 // 此处保留再导出，调用方（`app.rs`）无需改动导入路径。
+#[cfg(test)]
+use crate::gui::official_detail::render_in_run_perf_curve;
 pub(crate) use crate::gui::official_detail::{
-    render_in_run_perf_curve, render_official_degradation_card, render_official_summary_header,
+    render_official_degradation_card, render_official_summary_header,
 };
 
 #[cfg(test)]
@@ -1405,7 +1564,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn mk_row(
+    pub(crate) fn mk_row(
         id: RunId,
         scen: &str,
         epoch_ms: u64,
@@ -1439,6 +1598,159 @@ pub(crate) mod tests {
             capabilities: compute_capabilities(badge, &evidence),
             evidence,
             telemetry_index: None,
+        }
+    }
+
+    #[test]
+    fn score_bar_uses_only_valid_scores_in_the_visible_filter() {
+        let sample = |n, score| {
+            mk_row(
+                RunId::Official(format!("{n}")),
+                "Pasu",
+                n,
+                score,
+                DisplaySourceBadge::OfficialPerf,
+            )
+        };
+        let mut empty = sample(1, 900.);
+        empty.is_empty_run = true;
+        let invalid = sample(2, f32::INFINITY);
+        let small = sample(3, 25.);
+        let large = sample(4, 100.);
+        let hidden = sample(5, 1000.);
+        let mut filtered = vec![&empty, &invalid, &small, &large];
+        filtered.resize(DRAWER_MAX_VISIBLE_ROWS, &small);
+        filtered.push(&hidden);
+        let max = visible_score_max(&filtered);
+        assert_eq!(max, 100.);
+        assert_eq!(score_fraction(&small, max), Some(0.25));
+        assert_eq!(score_fraction(&empty, max), None);
+        assert_eq!(score_fraction(&invalid, max), None);
+        assert_eq!(
+            score_fraction(&small, visible_score_max(&[&small])),
+            Some(1.)
+        );
+        assert_eq!(
+            score_fraction(&small, visible_score_max(&[&empty, &invalid])),
+            None
+        );
+    }
+
+    #[test]
+    fn docked_drawer_clips_without_reflow_and_releases_all_space() {
+        let ctx = egui::Context::default();
+        for (i, t) in [0., 1., 1.10, 1.25, 2., 3., 4.].into_iter().enumerate() {
+            let input = egui::RawInput {
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 600.))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                crate::gui::motion::sync_context_config(ctx, i < 5);
+                let mut painted = false;
+                show_docked_drawer(ctx, (1..5).contains(&i), |ui| {
+                    painted = true;
+                    assert!((ui.available_width() - 280.).abs() < 0.001);
+                    assert!(ui.clip_rect().right() <= 1000.);
+                    ui.label("Runs");
+                });
+                let width = 1000. - ctx.available_rect().width();
+                assert_eq!(painted, width > 0.);
+                match i {
+                    2 => assert!(width > 0. && width < 304.),
+                    3 | 4 => assert_eq!(width, 0.),
+                    _ => assert_eq!(width, 304.),
+                }
+            });
+            if i >= 5 {
+                assert_eq!(
+                    out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                    std::time::Duration::MAX
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn docked_toggle_click_does_not_open_the_narrow_overlay() {
+        let ctx = egui::Context::default();
+        configure_visuals_and_fonts(&ctx);
+        let mut state = HistoryShellState::default();
+        let pos = Pos2::new(786., 14.);
+        for pressed in [None, Some(true), Some(false), Some(true), Some(false)] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 500.))),
+                ..Default::default()
+            };
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            let before = state.right_drawer_collapsed;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            render_scenario_trigger(ui, UiLang::Zh, &mut state, "Pasu");
+                            render_history_top_controls(ui, UiLang::Zh, &mut state, true, false);
+                        });
+                    });
+            });
+            assert_eq!(
+                state.right_drawer_collapsed != before,
+                pressed == Some(false)
+            );
+            assert!(!state.narrow_drawer_open);
+        }
+    }
+
+    #[test]
+    fn drawer_segments_stay_on_one_line_at_fractional_widths() {
+        for width in [240., 258.25, 280., 302.75] {
+            let texts = visible_texts(width, 1.5, |ui| {
+                let row = mk_row(
+                    RunId::Official("a".into()),
+                    "Pasu",
+                    1,
+                    120.,
+                    DisplaySourceBadge::OfficialPerf,
+                );
+                let rows = [row];
+                render_history_right_drawer(
+                    ui,
+                    UiLang::Zh,
+                    &rows,
+                    &compute_dual_pb(&rows, "pasu"),
+                    &mut HistoryShellState::default(),
+                    &Default::default(),
+                    &mut None,
+                );
+            });
+            let center = |label| {
+                texts
+                    .iter()
+                    .find(|(s, _, _)| s == label)
+                    .unwrap_or_else(|| panic!("missing {label} at {width}: {texts:?}"))
+                    .1
+                    .center()
+            };
+            for labels in [
+                &["全部来源", "● 仅完整", "○ 仅官方"][..],
+                &["全部最近（时间流）", "仅看本项目"][..],
+            ] {
+                for pair in labels.windows(2) {
+                    let a = center(pair[0]);
+                    let b = center(pair[1]);
+                    assert!((a.y - b.y).abs() < 1., "{width} {a:?} {b:?}");
+                    assert!((b.x - a.x - (width - 2.) / labels.len() as f32).abs() < 2.);
+                }
+            }
         }
     }
 
@@ -1569,6 +1881,7 @@ pub(crate) mod tests {
                     &rows[1],
                     None,
                     &mut curve_state,
+                    None,
                     None,
                     false,
                     true,
@@ -1725,6 +2038,38 @@ pub(crate) mod tests {
         assert_eq!(empty_kpi.total, 0);
         assert!(empty_kpi.avg_score.is_none());
         assert!(empty_kpi.avg_accuracy.is_none());
+    }
+
+    #[test]
+    #[ignore = "offline drawer workload; print empirical cold/warm times with --nocapture"]
+    fn measure_ui_v2_history_drawer() {
+        use std::time::Instant;
+        for n in [250, 2_000, 10_000] {
+            let rows: Vec<_> = (0..n).map(|i| mk_row(
+                RunId::Official(format!("synthetic-{i}")), "Synthetic",
+                i as u64 + 1, i as f32 + 1., DisplaySourceBadge::OfficialCsv
+            )).collect();
+            let ctx = egui::Context::default();
+            super::super::motion::sync_context_config(&ctx, false);
+            let mut state = HistoryShellState::default();
+            let mut costs = Vec::new();
+            for i in 0..16 {
+                let now = Instant::now();
+                let out = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(320., 840.))),
+                    time: Some(i as f64 / 60.), ..Default::default()
+                }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
+                    render_history_right_drawer(ui, UiLang::En, &rows, &DualPbSummary::default(),
+                        &mut state, &Default::default(), &mut None);
+                }); });
+                assert!(!out.shapes.is_empty());
+                costs.push(now.elapsed().as_secs_f64() * 1000.);
+            }
+            let cold = costs[0];
+            let mut warm = costs[2..].to_vec();
+            warm.sort_by(f64::total_cmp);
+            println!("UI_V2_DRAWER n={n} cold_ms={cold:.3} warm_median_ms={:.3} warm_max_ms={:.3} cap={DRAWER_MAX_VISIBLE_ROWS}", warm[warm.len()/2], warm[warm.len()-1]);
+        }
     }
 
     #[test]
@@ -1915,7 +2260,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        // 276pt = app.rs 中 SidePanel 的 min_width，即窄窗 + 大字体下的最坏可用宽度
+        // 保留 276pt 窄抽屉回归样本，覆盖小于宽屏 304pt 的浮层。
         let out = ctx.run(raw_input, |ctx| {
             egui::SidePanel::right("drawer_narrow_probe")
                 .resizable(false)
@@ -1974,7 +2319,7 @@ pub(crate) mod tests {
         let draw = |raw: egui::RawInput| {
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let resp = render_drawer_run_row(ui, UiLang::Zh, &rows[0], false, None);
+                    let resp = render_drawer_run_row(ui, UiLang::Zh, &rows[0], false, None, 100.);
                     hit.set(resp.rect);
                     if resp.clicked() {
                         clicked.set(true);

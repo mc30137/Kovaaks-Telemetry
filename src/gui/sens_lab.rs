@@ -424,7 +424,7 @@ fn render_round_scope(
                     .color(palette::TEXT_PRIMARY),
             )
             .fill(palette::BG_CARD_ALT)
-            .stroke(Stroke::new(1.0, palette::BORDER))
+            .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
             .rounding(Rounding::same(8.0))
             .min_size(Vec2::new(0.0, 26.0))
         };
@@ -705,7 +705,7 @@ pub(crate) fn render_sens_lab_page(
                             .color(palette::TEXT_PRIMARY),
                         )
                         .fill(palette::BG_CARD)
-                        .stroke(Stroke::new(1.0, palette::BORDER))
+                        .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
                         .rounding(Rounding::same(8.0))
                         .min_size(Vec2::new(0.0, 30.0));
                         if ui.add(copy_btn).on_hover_text(tr(
@@ -732,29 +732,24 @@ pub(crate) fn render_sens_lab_page(
                     if let Some((ok, msg, file_path)) = state.feedback.clone() {
                         ui.add_space(6.0);
                         let accent = if ok { palette::GREEN } else { palette::RED };
-                        egui::Frame::none()
-                            .fill(palette::BG_CARD)
-                            .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(8.0))
-                            .inner_margin(Margin::symmetric(10.0, 6.0))
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(&msg).size(11.5).color(accent));
-                                    if let Some(p) = file_path {
-                                        if ui
-                                            .small_button(tr(
-                                                lang,
-                                                "打开导出文件位置",
-                                                "Reveal Exported File",
-                                            ))
-                                            .clicked()
-                                        {
-                                            let dir = p.parent().unwrap_or(save_dir);
-                                            let _ = open_folder_or_select_file(dir, Some(&p));
-                                        }
+                        crate::gui::widgets::show_tinted_notice(ui, accent, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&msg).size(11.5).color(accent));
+                                if let Some(p) = file_path {
+                                    if ui
+                                        .small_button(tr(
+                                            lang,
+                                            "打开导出文件位置",
+                                            "Reveal Exported File",
+                                        ))
+                                        .clicked()
+                                    {
+                                        let dir = p.parent().unwrap_or(save_dir);
+                                        let _ = open_folder_or_select_file(dir, Some(&p));
                                     }
-                                });
+                                }
                             });
+                        });
                     }
 
                     ui.add_space(10.0);
@@ -774,8 +769,8 @@ pub(crate) fn render_sens_lab_page(
                     let need_fov = cfg_scale.requires_fov();
                     egui::Frame::none()
                         .fill(palette::BG_CARD)
-                        .stroke(Stroke::new(1.0, palette::BORDER))
-                        .rounding(Rounding::same(12.0))
+                        .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                        .rounding(crate::gui::widgets::CARD_ROUNDING)
                         .inner_margin(Margin::symmetric(14.0, 10.0))
                         .show(ui, |ui| {
                             // 显式响应式行排布：避免 egui horizontal_wrapped 在折行边界造成 ComboBox/TextEdit 重叠或裁切
@@ -1150,39 +1145,33 @@ pub(crate) fn render_sens_lab_page(
                     ui.add_space(12.0);
 
                     // ── 区块二：5 档交错式实验向导（完全只读：复制数值 + 自动匹配进度）──
-                    egui::Frame::none()
-                        .fill(palette::BG_CARD)
-                        .stroke(Stroke::new(1.0, palette::BORDER))
-                        .rounding(Rounding::same(12.0))
-                        .inner_margin(Margin::symmetric(14.0, 12.0))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(tr(
-                                        lang,
-                                        "交错式 5 档测试向导（0% → -8% → +8% → -16% → +16%）",
-                                        "5-Rung Interleaved Log Ladder (0% → -8% → +8% → -16% → +16%)",
-                                    ))
-                                    .size(14.0)
-                                    .bold()
-                                    .color(palette::TEXT_PRIMARY),
-                                );
-                            });
-                            ui.add_space(8.0);
-
-                            if ladder.is_empty() {
-                                ui.label(tr(
+                    crate::gui::widgets::show_card_compact(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(tr(
                                     lang,
-                                    "基准超出向导范围（8–120 cm/360°）。换算和导出仍使用实际基准。",
-                                    "Outside the 8–120 cm/360° ladder range. Conversion and export keep the actual base.",
-                                ));
-                                return;
-                            }
-                            // 使用 columns(5) 保证每张档位卡内部垂直排布且五档等宽完整铺满容器
-                            ui.columns(ladder.len(), |cols| {
-                                for (idx, step) in ladder.iter().enumerate() {
-                                    let col_ui = &mut cols[idx];
+                                    "交错式 5 档测试向导（0% → -8% → +8% → -16% → +16%）",
+                                    "5-Rung Interleaved Log Ladder (0% → -8% → +8% → -16% → +16%)",
+                                ))
+                                .size(14.0)
+                                .bold()
+                                .color(palette::TEXT_PRIMARY),
+                            );
+                        });
+                        ui.add_space(8.0);
+
+                        if ladder.is_empty() {
+                            ui.label(tr(
+                                lang,
+                                "基准超出向导范围（8–120 cm/360°）。换算和导出仍使用实际基准。",
+                                "Outside the 8–120 cm/360° ladder range. Conversion and export keep the actual base.",
+                            ));
+                            return;
+                        }
+                        let columns = ((ui.available_width() / 180.).floor() as usize).clamp(1, ladder.len());
+                        for row in ladder.chunks(columns) {
+                            ui.columns(columns, |cols| {
+                                for (step, col_ui) in row.iter().zip(cols) {
                                     // 与分桶、拟合使用同一物理范围及有效样本口径。
                                     let matched_bucket = buckets
                                         .iter()
@@ -1208,23 +1197,16 @@ pub(crate) fn render_sens_lab_page(
 
                                     let ladder_resp = egui::Frame::none()
                                         .fill(if is_live_match {
-                                            palette::accent_soft(18)
+                                            palette::tint(palette::accent(), 16)
                                         } else {
                                             palette::BG_CARD_ALT
                                         })
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            if is_live_match {
-                                                palette::border_accent()
-                                            } else {
-                                                palette::BORDER
-                                            },
-                                        ))
-                                        .rounding(Rounding::same(10.0))
+                                        .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+                                        .rounding(crate::gui::widgets::INSET_ROUNDING)
                                         .inner_margin(Margin::symmetric(10.0, 9.0))
                                         .show(col_ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 ui.label(
                                                     RichText::new(tr(lang, step.label_zh, step.label_en))
                                                         .size(12.0)
@@ -1318,18 +1300,14 @@ pub(crate) fn render_sens_lab_page(
                                         });
 
                                     if is_complete || is_live_match {
-                                        let rect = ladder_resp.response.rect;
-                                        let bar_rect = Rect::from_center_size(
-                                            Pos2::new(rect.min.x + 1.5, rect.center().y),
-                                            Vec2::new(3.0, 16.0),
+                                        crate::gui::widgets::paint_left_accent_bar(
+                                            col_ui, ladder_resp.response.rect, status_bar_col,
                                         );
-                                        col_ui
-                                            .painter()
-                                            .rect_filled(bar_rect, Rounding::same(1.5), status_bar_col);
                                     }
                                 }
                             });
-                        });
+                        }
+                    });
 
                     ui.add_space(12.0);
 
@@ -1359,7 +1337,7 @@ pub(crate) fn render_sens_lab_page(
                                             .color(palette::TEXT_PRIMARY),
                                     )
                                     .fill(palette::BG_CARD)
-                                    .stroke(Stroke::new(1.0, palette::BORDER))
+                                    .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
                                     .rounding(Rounding::same(7.0)),
                                 )
                                 .clicked()

@@ -375,7 +375,7 @@ impl CoachExportPage {
             .max_width(480.0)
             .frame(
                 egui::Frame::none()
-                    .fill(palette::BG_PANEL)
+                    .fill(palette::BG_DOCK)
                     .stroke(Stroke::NONE)
                     .inner_margin(Margin::symmetric(12.0, 12.0)),
             )
@@ -549,7 +549,7 @@ impl CoachExportPage {
                 egui::Frame::none()
                     .fill(palette::BG_CARD_ALT)
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(8.0))
+                    .rounding(crate::gui::widgets::INSET_ROUNDING)
                     .inner_margin(Margin::symmetric(8.0, 6.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -683,53 +683,21 @@ impl CoachExportPage {
                             let (status, analyzed_rec) = ledger.status_and_note(entry);
                             let mut checked = self.selected_keys.contains(&key);
 
-                            let (bg, border, stripe_col, title_color) = match status {
-                                CoachSessionStatus::Analyzed => (
-                                    palette::tint(palette::GREEN, 14),
-                                    if checked {
-                                        palette::border_accent()
-                                    } else {
-                                        palette::BORDER
-                                    },
-                                    palette::GREEN,
-                                    palette::TEXT_PRIMARY,
-                                ),
-                                CoachSessionStatus::Exported => (
-                                    palette::tint(palette::chart_secondary(), 18),
-                                    if checked {
-                                        palette::border_accent()
-                                    } else {
-                                        palette::BORDER
-                                    },
-                                    palette::chart_secondary(),
-                                    palette::TEXT_PRIMARY,
-                                ),
-                                CoachSessionStatus::NotExported => (
-                                    if checked {
-                                        palette::accent_soft(24)
-                                    } else {
-                                        palette::BG_CARD
-                                    },
-                                    if checked {
-                                        palette::border_accent()
-                                    } else {
-                                        palette::BORDER
-                                    },
-                                    if checked {
-                                        palette::accent()
-                                    } else {
-                                        palette::TEXT_MUTED
-                                    },
-                                    palette::TEXT_PRIMARY,
-                                ),
+                            let stripe_col = match status {
+                                CoachSessionStatus::Analyzed => palette::GREEN,
+                                CoachSessionStatus::Exported => palette::chart_secondary(),
+                                CoachSessionStatus::NotExported if checked => palette::accent(),
+                                CoachSessionStatus::NotExported => palette::TEXT_MUTED,
                             };
+                            let bg = if checked { palette::BG_RAISED } else { palette::BG_CARD };
+                            let border = if checked { palette::border_accent() } else { palette::BORDER_SUBTLE };
 
                             // 注意：不要在整行 Frame 上后置 interact(Sense::click())，
                             // 否则 egui 0.28 会把整行点击层压在行内按钮之上，彻底吞掉「导出完整回放」点击。
                             let frame_out = egui::Frame::none()
                                 .fill(bg)
-                                .stroke(Stroke::new(if checked { 1.2 } else { 1.0 }, border))
-                                .rounding(Rounding::same(9.0))
+                                .stroke(Stroke::new(1., border))
+                                .rounding(crate::gui::widgets::CARD_ROUNDING)
                                 .inner_margin(Margin {
                                     left: 11.0,
                                     right: 9.0,
@@ -757,7 +725,7 @@ impl CoachExportPage {
                                                 ))
                                                 .size(12.5)
                                                 .bold()
-                                                .color(title_color),
+                                                .color(palette::TEXT_PRIMARY),
                                             )
                                             .sense(Sense::click()),
                                         );
@@ -843,7 +811,7 @@ impl CoachExportPage {
                                             .fill(palette::BG_CARD_ALT)
                                             .stroke(Stroke::new(
                                                 1.0,
-                                                palette::RED.linear_multiply(0.55),
+                                                palette::tint(palette::RED, 140),
                                             ))
                                             .rounding(Rounding::same(6.0));
                                             if ui
@@ -882,7 +850,7 @@ impl CoachExportPage {
                                             .fill(palette::BG_CARD_ALT)
                                             .stroke(Stroke::new(
                                                 1.0,
-                                                palette::VIOLET.linear_multiply(0.75),
+                                                palette::tint(palette::VIOLET, 191),
                                             ))
                                             .rounding(Rounding::same(6.0));
                                             let t3_resp = ui.add(t3_btn).on_hover_text(tr(
@@ -946,13 +914,7 @@ impl CoachExportPage {
                                 });
 
                             // 左侧 3px 状态色条
-                            let row_rect = frame_out.response.rect;
-                            let stripe = egui::Rect::from_min_max(
-                                Pos2::new(row_rect.min.x + 1.0, row_rect.min.y + 5.0),
-                                Pos2::new(row_rect.min.x + 4.0, row_rect.max.y - 5.0),
-                            );
-                            ui.painter()
-                                .rect_filled(stripe, Rounding::same(1.5), stripe_col);
+                            crate::gui::widgets::paint_left_accent_bar(ui, frame_out.response.rect, stripe_col);
 
                             if frame_out.inner {
                                 if self.selected_keys.contains(&key) {
@@ -1457,18 +1419,21 @@ impl CoachExportPage {
                 // 批量档位胶囊由 `BATCH_TIERS` 驱动，统一采用 Apple 140ms 分段滑块动画并挂载独立悬停说明
                 let tier_bar_id = ui.auto_id_with("coach_tier_bar");
                 egui::Frame::none()
-                    .fill(palette::BG_ROOT)
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(11.0))
+                    .fill(palette::BG_CANVAS)
+                    .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+                    .rounding(crate::gui::widgets::CARD_ROUNDING)
                     .inner_margin(Margin::symmetric(3.0, 3.0))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                             for (idx, &tier) in AiReplayDetailTier::BATCH_TIERS.iter().enumerate() {
                                 let active = self.batch_replay_tier == tier;
-                                let t = ui
-                                    .ctx()
-                                    .animate_bool_with_time(tier_bar_id.with(idx), active, 0.14);
+                                let t = crate::gui::motion::animate_bool(
+                                    ui.ctx(),
+                                    tier_bar_id.with(idx),
+                                    active,
+                                    crate::gui::motion::MotionTokens::TAB_SWITCH_SEC,
+                                );
                                 let fill = lerp_color(
                                     Color32::TRANSPARENT,
                                     palette::BG_RAISED,
@@ -1488,7 +1453,7 @@ impl CoachExportPage {
                                         "L2 Key Replay (~4,500 Tokens/run · Recommended)",
                                     ),
                                 };
-                                let pill_rounding = Rounding::same(12.0);
+                                let pill_rounding = crate::gui::widgets::INSET_ROUNDING;
                                 let btn = egui::Button::new(
                                     RichText::new(label)
                                         .size(type_scale::CAPTION)
@@ -1513,7 +1478,7 @@ impl CoachExportPage {
                                             Pos2::new(resp.rect.min.x + 8.0, resp.rect.min.y + 1.0),
                                             Pos2::new(resp.rect.max.x - 8.0, resp.rect.min.y + 1.0),
                                         ],
-                                        Stroke::new(1.0, palette::SPECULAR_TOP.linear_multiply(t)),
+                                        Stroke::new(1.0, palette::tint(Color32::WHITE, (palette::SPECULAR_TOP.a() as f32 * t) as u8)),
                                     );
                                 }
                                 if resp
@@ -1643,19 +1608,20 @@ impl CoachExportPage {
                     UiLang::Zh => format!("一键导出未导出 ({} 局)", unexported_len),
                     UiLang::En => format!("Export Unexported ({})", unexported_len),
                 };
+                let one_click_bg = if unexported_len > 0 {
+                    palette::accent()
+                } else {
+                    palette::TEXT_MUTED
+                };
                 let one_click_btn = egui::Button::new(
                     RichText::new(one_click_label)
                         .size(type_scale::BODY)
                         .bold()
-                        .color(palette::TEXT_DARK),
+                        .color(palette::contrast_text_on(one_click_bg)),
                 )
-                .fill(if unexported_len > 0 {
-                    palette::accent()
-                } else {
-                    palette::TEXT_MUTED
-                })
+                .fill(one_click_bg)
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::same(8.0))
+                .rounding(crate::gui::widgets::INSET_ROUNDING)
                 .min_size(Vec2::new(0.0, 29.0));
 
                 let one_click_hover = match lang {
@@ -1732,8 +1698,8 @@ impl CoachExportPage {
                         .color(palette::TEXT_PRIMARY),
                 )
                 .fill(palette::BG_CARD_ALT)
-                .stroke(Stroke::new(1.0, palette::chart_secondary()))
-                .rounding(Rounding::same(8.0))
+                .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+                .rounding(crate::gui::widgets::INSET_ROUNDING)
                 .min_size(Vec2::new(0.0, 29.0));
 
                 let sel_hover = match lang {
@@ -1806,7 +1772,7 @@ impl CoachExportPage {
                 )
                 .fill(palette::BG_ROOT)
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::same(8.0))
+                .rounding(crate::gui::widgets::INSET_ROUNDING)
                 .min_size(Vec2::new(0.0, 29.0));
                 if ui.add(open_btn).clicked() {
                     let coach_dir = ai_coach_dir_for_save_dir(save_dir);
@@ -1929,19 +1895,20 @@ impl CoachExportPage {
                         selected_len
                     ),
                 };
+                let web_bg = if selected_len > 0 {
+                    palette::VIOLET
+                } else {
+                    palette::TEXT_MUTED
+                };
                 let web_sel_btn = egui::Button::new(
                     RichText::new(web_sel_label)
                         .size(type_scale::BODY)
                         .bold()
-                        .color(palette::TEXT_DARK),
+                        .color(palette::contrast_text_on(web_bg)),
                 )
-                .fill(if selected_len > 0 {
-                    palette::VIOLET
-                } else {
-                    palette::TEXT_MUTED
-                })
+                .fill(web_bg)
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::same(8.0))
+                .rounding(crate::gui::widgets::INSET_ROUNDING)
                 .min_size(Vec2::new(0.0, 29.0));
 
                 let web_sel_hover = match lang {
@@ -2029,8 +1996,8 @@ impl CoachExportPage {
                         .color(palette::TEXT_PRIMARY),
                 )
                 .fill(palette::BG_CARD_ALT)
-                .stroke(Stroke::new(1.0, palette::VIOLET))
-                .rounding(Rounding::same(8.0))
+                .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+                .rounding(crate::gui::widgets::INSET_ROUNDING)
                 .min_size(Vec2::new(0.0, 29.0));
 
                 let web_unexp_hover = match lang {
@@ -2106,9 +2073,9 @@ impl CoachExportPage {
                 .fill(palette::BG_ROOT)
                 .stroke(Stroke::new(
                     1.0,
-                    palette::chart_secondary().linear_multiply(0.7),
+                    palette::tint(palette::chart_secondary(), 179),
                 ))
-                .rounding(Rounding::same(8.0))
+                .rounding(crate::gui::widgets::INSET_ROUNDING)
                 .min_size(Vec2::new(0.0, 29.0));
                 if ui.add(open_web_btn).clicked() {
                     let web_dir = web_ai_exports_dir_for_save_dir(save_dir);
@@ -2149,7 +2116,7 @@ impl CoachExportPage {
                 ui.painter().rect_filled(
                     rect,
                     Rounding::ZERO,
-                    Color32::from_rgba_premultiplied(1, 1, 2, 175),
+                    palette::tint(Color32::BLACK, 175),
                 );
             })
             .response;
@@ -2182,14 +2149,14 @@ impl CoachExportPage {
             .fixed_pos(help_pos)
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(palette::BG_PANEL)
-                    .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
-                    .rounding(Rounding::same(12.0))
+                    .fill(palette::BG_CARD)
+                    .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+                    .rounding(crate::gui::widgets::CARD_ROUNDING)
                     .shadow(egui::epaint::Shadow {
                         offset: Vec2::new(0.0, 8.0),
                         blur: 24.0,
                         spread: 2.0,
-                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 200),
+                        color: palette::tint(Color32::BLACK, 200),
                     })
                     .inner_margin(Margin::symmetric(18.0, 16.0))
                     .show(ui, |ui| {
@@ -2322,10 +2289,10 @@ impl CoachExportPage {
                                     egui::Button::new(
                                         RichText::new(tr(lang, "我知道了", "Got It"))
                                             .bold()
-                                            .color(palette::TEXT_DARK),
+                                            .color(palette::contrast_text_on(accent)),
                                     )
                                     .fill(accent)
-                                    .rounding(Rounding::same(8.0))
+                                    .rounding(crate::gui::widgets::INSET_ROUNDING)
                                     .min_size(Vec2::new(96.0, 28.0)),
                                 )
                                 .clicked()
@@ -2366,7 +2333,7 @@ impl CoachExportPage {
                 ui.painter().rect_filled(
                     rect,
                     Rounding::ZERO,
-                    Color32::from_rgba_premultiplied(1, 1, 2, 185),
+                    palette::tint(Color32::BLACK, 185),
                 );
             })
             .response;
@@ -2385,15 +2352,15 @@ impl CoachExportPage {
             .interactable(true)
             .fixed_pos(dlg_pos)
             .show(ctx, |ui| {
-                egui::Frame::none()
-                    .fill(palette::BG_PANEL)
-                    .stroke(Stroke::new(1.0, palette::RED.linear_multiply(0.75)))
-                    .rounding(Rounding::same(12.0))
+                let dialog = egui::Frame::none()
+                    .fill(palette::BG_CARD)
+                    .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+                    .rounding(crate::gui::widgets::CARD_ROUNDING)
                     .shadow(egui::epaint::Shadow {
                         offset: Vec2::new(0.0, 8.0),
                         blur: 24.0,
                         spread: 2.0,
-                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 210),
+                        color: palette::tint(Color32::BLACK, 210),
                     })
                     .inner_margin(Margin::symmetric(18.0, 16.0))
                     .show(ui, |ui| {
@@ -2431,8 +2398,8 @@ impl CoachExportPage {
 
                         egui::Frame::none()
                             .fill(palette::BG_CARD_ALT)
-                            .stroke(Stroke::new(1.0, palette::BORDER))
-                            .rounding(Rounding::same(8.0))
+                            .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+                            .rounding(crate::gui::widgets::INSET_ROUNDING)
                             .inner_margin(Margin::symmetric(10.0, 8.0))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -2477,10 +2444,10 @@ impl CoachExportPage {
                                     egui::Button::new(
                                         RichText::new(tr(lang, "确认删除", "Delete"))
                                             .bold()
-                                            .color(palette::TEXT_DARK),
+                                            .color(palette::contrast_text_on(palette::RED)),
                                     )
                                     .fill(palette::RED)
-                                    .rounding(Rounding::same(8.0))
+                                    .rounding(crate::gui::widgets::INSET_ROUNDING)
                                     .min_size(Vec2::new(108.0, 29.0)),
                                 )
                                 .clicked()
@@ -2495,8 +2462,8 @@ impl CoachExportPage {
                                             .color(palette::TEXT_PRIMARY),
                                     )
                                     .fill(palette::BG_CARD_ALT)
-                                    .stroke(Stroke::new(1.0, palette::BORDER))
-                                    .rounding(Rounding::same(8.0))
+                                    .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+                                    .rounding(crate::gui::widgets::INSET_ROUNDING)
                                     .min_size(Vec2::new(84.0, 29.0)),
                                 )
                                 .clicked()
@@ -2505,6 +2472,7 @@ impl CoachExportPage {
                             }
                         });
                     });
+                crate::gui::widgets::paint_left_accent_bar(ui, dialog.response.rect, palette::RED);
             });
 
         if execute_delete {
@@ -2578,7 +2546,7 @@ impl CoachExportPage {
                 ui.painter().rect_filled(
                     rect,
                     Rounding::ZERO,
-                    Color32::from_rgba_premultiplied(1, 1, 2, 185),
+                    palette::tint(Color32::BLACK, 185),
                 );
             })
             .response;
@@ -2598,14 +2566,14 @@ impl CoachExportPage {
             .fixed_pos(dlg_pos)
             .show(ctx, |ui| {
                 let tier3_resp = egui::Frame::none()
-                    .fill(palette::BG_PANEL)
-                    .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
-                    .rounding(Rounding::same(12.0))
+                    .fill(palette::BG_CARD)
+                    .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+                    .rounding(crate::gui::widgets::CARD_ROUNDING)
                     .shadow(egui::epaint::Shadow {
                         offset: Vec2::new(0.0, 8.0),
                         blur: 24.0,
                         spread: 2.0,
-                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 210),
+                        color: palette::tint(Color32::BLACK, 210),
                     })
                     .inner_margin(Margin::symmetric(18.0, 16.0))
                     .show(ui, |ui| {
@@ -2785,10 +2753,10 @@ impl CoachExportPage {
                                     egui::Button::new(
                                         RichText::new(primary_btn_label)
                                             .bold()
-                                            .color(palette::TEXT_DARK),
+                                            .color(palette::contrast_text_on(palette::VIOLET)),
                                     )
                                     .fill(palette::VIOLET)
-                                    .rounding(Rounding::same(8.0))
+                                    .rounding(crate::gui::widgets::INSET_ROUNDING)
                                     .min_size(Vec2::new(172.0, 29.0)),
                                 )
                                 .clicked()
@@ -2808,8 +2776,8 @@ impl CoachExportPage {
                                         .color(palette::TEXT_PRIMARY),
                                     )
                                     .fill(palette::BG_CARD_ALT)
-                                    .stroke(Stroke::new(1.0, palette::accent()))
-                                    .rounding(Rounding::same(8.0))
+                                    .stroke(Stroke::new(1., palette::BORDER_SUBTLE))
+                                    .rounding(crate::gui::widgets::INSET_ROUNDING)
                                     .min_size(Vec2::new(165.0, 29.0)),
                                 )
                                 .clicked()
@@ -2971,7 +2939,7 @@ fn render_token_estimate_strip(
         ),
     };
 
-    show_inset(ui, |ui| {
+    let strip = show_inset(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(tr(lang, "上下文预估", "Context Est."))
@@ -2989,6 +2957,7 @@ fn render_token_estimate_strip(
             });
         });
     });
+    crate::gui::widgets::paint_left_accent_bar(ui, strip.rect, fg);
 }
 
 fn render_help_section(ui: &mut egui::Ui, heading: &str, body: &str, body_color: Color32) {
@@ -3246,12 +3215,7 @@ pub(crate) fn render_active_prescription_card(
                         }
                     });
                     // 左侧 3px 状态色指示条
-                    let r = resp.rect;
-                    let stripe = egui::Rect::from_min_max(
-                        r.min,
-                        Pos2::new(r.min.x + 3.0, r.max.y),
-                    );
-                    ui.painter().rect_filled(stripe, Rounding::same(2.0), status_col);
+                    crate::gui::widgets::paint_left_accent_bar(ui, resp.rect, status_col);
                     if idx + 1 < rx.items.len() {
                         ui.add_space(4.0);
                     }

@@ -1,10 +1,4 @@
-//! macOS 石墨深灰（Graphite Dark）设计系统底座（`src/gui/theme.rs`）。
-//!
-//! 视觉基调对齐 macOS Sonoma 系统设置 / Xcode Instruments：
-//! - **表面阶梯**：底层画布 `#0D0D0F` → 侧栏/面板 `#141416` → 一级卡片 `#1C1C1E`
-//!   → 次级内嵌块 `#252528` → 抬升控件 `#3A3A3C`，完全依靠灰度明暗差区分层级。
-//! - **去框线降噪**：外层卡片只用 1px 极低透明度白色发丝内描边 + 顶部 1px 反光高光，
-//!   内层嵌套容器一律 `Stroke::NONE`。
+//! Warm Matte Obsidian 设计系统。侧栏、工作区、卡片和控件逐层提亮。
 //! - **动态主题色**：强调色与图表辅助色保存在无锁原子变量里，
 //!   通过 `palette::accent()` / `palette::chart_secondary()` 读取，
 //!   全库 1,200+ 处调用**零签名侵入**即可随用户在设置页选择的配色预设联动。
@@ -23,75 +17,60 @@ use eframe::egui::{self, *};
 pub(crate) const SEMIBOLD_FAMILY: &str = "graphite-semibold";
 
 // ============================================================================
-// 调色板与视觉常量（macOS 石墨深灰体系）
+// 调色板与视觉常量（Warm Matte Obsidian）
 // ============================================================================
 
 pub(crate) mod palette {
     use super::{AtomicBool, AtomicU32, Ordering};
     use eframe::egui::Color32;
 
-    // ------------------------------------------------------------------
-    // 表面阶梯（Elevated Surfaces）：越靠上越亮，靠明度差而非描边区分层级
-    // ------------------------------------------------------------------
+    /// 更深的品牌蓝使白色准心在小尺寸下仍有足够对比度。
+    pub const BRAND_BLUE: Color32 = Color32::from_rgb(37, 99, 235);
 
-    /// 最底层画布 / 应用主背景 `#0D0D0F`
-    pub const BG_ROOT: Color32 = Color32::from_rgb(13, 13, 15);
-    /// 侧边栏与顶栏容器背景 `#141416`
-    pub const BG_PANEL: Color32 = Color32::from_rgb(20, 20, 22);
-    /// 一级卡片底色 `#1C1C1E`
-    pub const BG_CARD: Color32 = Color32::from_rgb(28, 28, 30);
-    /// 次级内嵌块 / 悬停态 / 胶囊内嵌底色 `#252528`
-    pub const BG_CARD_ALT: Color32 = Color32::from_rgb(37, 37, 40);
-    /// 抬升控件底色（分段滑块、按下态、选中条）`#3A3A3C`
-    pub const BG_RAISED: Color32 = Color32::from_rgb(58, 58, 60);
-    /// 纯暗图表画布底色 `#0F0F11`（比卡片略暗，形成柔和的内凹感）
-    pub const BG_CANVAS: Color32 = Color32::from_rgb(15, 15, 17);
+    // 表面阶梯
+    pub const BG_RAIL: Color32 = Color32::from_rgb(12, 13, 16);
+    pub const BG_PANEL: Color32 = BG_RAIL;
+    pub const BG_ROOT: Color32 = Color32::from_rgb(17, 18, 22);
+    pub const BG_CARD: Color32 = Color32::from_rgb(22, 24, 30);
+    pub const BG_CARD_ALT: Color32 = Color32::from_rgb(27, 30, 37);
+    pub const BG_HOVER: Color32 = Color32::from_rgb(34, 38, 48);
+    pub const BG_RAISED: Color32 = Color32::from_rgb(39, 44, 56);
+    pub const BG_CANVAS: Color32 = Color32::from_rgb(15, 17, 21);
+    #[allow(dead_code)]
+    pub const BG_DOCK: Color32 = Color32::from_rgb(19, 21, 26);
 
-    // ------------------------------------------------------------------
-    // 发丝线（Hairlines）：只用白色极低透明度，避免「盒子套盒子」的实线框
-    // ------------------------------------------------------------------
-
-    /// 标准 1px 发丝内描边（白色 7% 透明度；预乘 alpha 写法保证 `const` 可用）
-    pub const BORDER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
-    /// 强调态分隔 / 悬浮描边（白色 14% 透明度）
-    pub const BORDER_STRONG: Color32 = Color32::from_rgba_premultiplied(36, 36, 36, 36);
-    /// 卡片上边缘 1px 反光高光（Specular Top Hairline，白色 10% 透明度）
-    pub const SPECULAR_TOP: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
-    /// 图表坐标网格线（白色 5% 透明度）
+    // 白色发丝线，使用预乘 alpha 以便在常量中定义。
+    pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(15, 15, 15, 15);
+    pub const BORDER: Color32 = Color32::from_rgba_premultiplied(23, 23, 23, 23);
+    pub const BORDER_STRONG: Color32 = Color32::from_rgba_premultiplied(41, 41, 41, 41);
+    pub const SPECULAR_TOP: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
     pub const GRID_LINE: Color32 = Color32::from_rgba_premultiplied(13, 13, 13, 13);
-    /// 图表坐标轴基线（白色 16% 透明度）
-    pub const AXIS_LINE: Color32 = Color32::from_rgba_premultiplied(41, 41, 41, 41);
+    pub const AXIS_LINE: Color32 = BORDER_STRONG;
 
-    // ------------------------------------------------------------------
-    // 文本阶梯
-    // ------------------------------------------------------------------
+    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 243, 245);
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(155, 163, 176);
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(99, 107, 120);
+    pub const TEXT_DARK: Color32 = BG_RAIL;
 
-    /// 主文本 `#F5F5F7`
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(245, 245, 247);
-    /// 次级文本 `#A1A1A6`
-    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(161, 161, 166);
-    /// 弱化文本 / 脚注 `#6E6E73`
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(110, 110, 115);
-    /// 亮色主按钮 / 彩色胶囊上的深炭黑文字
-    pub const TEXT_DARK: Color32 = Color32::from_rgb(13, 13, 15);
-
-    // ------------------------------------------------------------------
-    // 语义色（Apple System Colors · Dark）
-    // ------------------------------------------------------------------
-
-    /// 正向 / 命中 / 达标
-    pub const GREEN: Color32 = Color32::from_rgb(48, 209, 88);
-    /// 负向 / 脱靶 / 异常
-    pub const RED: Color32 = Color32::from_rgb(255, 69, 58);
-    /// 警示 / 待确认
-    pub const AMBER: Color32 = Color32::from_rgb(255, 214, 10);
-    /// 高亮标记（当前点 / 均值指针）
-    pub const GOLD: Color32 = Color32::from_rgb(255, 214, 10);
-    /// 第三序列色
-    pub const ORANGE: Color32 = Color32::from_rgb(255, 159, 10);
-    /// 第四序列色
-    pub const VIOLET: Color32 = Color32::from_rgb(191, 90, 242);
-    /// 第五序列色
+    // 语义色与多指标曲线不随主题强调色变化。
+    pub const GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+    pub const RED: Color32 = Color32::from_rgb(239, 68, 68);
+    pub const AMBER: Color32 = Color32::from_rgb(234, 179, 8);
+    pub const GOLD: Color32 = AMBER;
+    pub const ORANGE: Color32 = Color32::from_rgb(251, 146, 60);
+    pub const RECORD_PURPLE: Color32 = Color32::from_rgb(168, 85, 247);
+    pub const VIOLET: Color32 = RECORD_PURPLE;
+    pub const PACE_YELLOW: Color32 = AMBER;
+    pub const PACE_GREEN: Color32 = GREEN;
+    pub const ACC_CYAN: Color32 = Color32::from_rgb(103, 232, 249);
+    #[allow(dead_code)]
+    pub const CURVE_RATE_PINK: Color32 = Color32::from_rgb(244, 114, 182);
+    #[allow(dead_code)]
+    pub const CURVE_VIEW_RED: Color32 = Color32::from_rgb(248, 113, 113);
+    #[allow(dead_code)]
+    pub const CURVE_PRIOR_BLUE: Color32 = Color32::from_rgb(147, 197, 253);
+    #[allow(dead_code)]
+    pub const CURVE_CUMUL_SLATE: Color32 = Color32::from_rgb(203, 213, 225);
     pub const TEAL: Color32 = Color32::from_rgb(64, 200, 224);
     /// 均值虚线 / 热点核心
     #[allow(dead_code)]
@@ -101,8 +80,8 @@ pub(crate) mod palette {
     // 动态主题色（无锁原子变量，零签名侵入）
     // ------------------------------------------------------------------
 
-    /// 主强调色（默认 Apple System Blue `#0A84FF`）
-    static ACCENT_RGB: AtomicU32 = AtomicU32::new(0x00_0A_84_FF);
+    /// 主强调色（默认 钴蓝 `#2563EB`，WCAG 对比度白字 5.17:1）
+    static ACCENT_RGB: AtomicU32 = AtomicU32::new(0x00_25_63_EB);
     /// 图表辅助色（默认 Indigo `#5E5CE6`）
     static SECONDARY_RGB: AtomicU32 = AtomicU32::new(0x00_5E_5C_E6);
     /// 全主题统一启用高对比冷暖渐变热力图
@@ -224,18 +203,24 @@ pub(crate) mod palette {
 /// 全库散落的 `9.5 / 10.5 / 11.5 / 11.8 / 13.5` 等随意字号统一收口到这里，
 /// 拉开「浅灰小标签」与「紧凑粗体 KPI 大数字」的视觉对比。
 pub(crate) mod type_scale {
+    pub const MICRO: f32 = 9.5;
+    pub const HERO_SCORE: f32 = 30.0;
+    #[allow(dead_code)]
+    pub const HERO_MID: f32 = 21.0;
+    #[allow(dead_code)]
+    pub const KPI_NUM: f32 = 18.5;
     /// KPI 大数字 / 空态主标题
     pub const HERO: f32 = 24.0;
     /// 页面标题
-    pub const PAGE_TITLE: f32 = 16.0;
+    pub const PAGE_TITLE: f32 = 15.5;
     /// 区块卡片标题
     pub const SECTION_TITLE: f32 = 13.5;
     /// 正文
-    pub const BODY: f32 = 12.0;
+    pub const BODY: f32 = 12.5;
     /// 次级正文 / 表格内容
-    pub const CAPTION: f32 = 11.0;
+    pub const CAPTION: f32 = 11.5;
     /// 脚注 / 坐标轴刻度 / 图例
-    pub const FOOTNOTE: f32 = 10.0;
+    pub const FOOTNOTE: f32 = 10.5;
 }
 
 /// 构造一个使用 Semibold 字族的 [`FontId`]（真正的粗体字重）。
@@ -276,14 +261,14 @@ pub(crate) fn apply_visuals(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
 
     visuals.panel_fill = palette::BG_ROOT;
-    visuals.window_fill = palette::BG_PANEL;
-    visuals.window_rounding = Rounding::same(12.0);
+    visuals.window_fill = palette::BG_CARD;
+    visuals.window_rounding = Rounding::same(8.0);
     visuals.window_stroke = Stroke::new(1.0, palette::BORDER_STRONG);
     visuals.extreme_bg_color = palette::BG_CANVAS;
     visuals.faint_bg_color = palette::BG_CARD_ALT;
     visuals.hyperlink_color = palette::accent();
 
-    let ctrl_rounding = Rounding::same(7.0);
+    let ctrl_rounding = Rounding::same(6.0);
     visuals.widgets.noninteractive.bg_fill = palette::BG_CARD;
     visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
     visuals.widgets.noninteractive.rounding = ctrl_rounding;
@@ -295,8 +280,8 @@ pub(crate) fn apply_visuals(ctx: &egui::Context) {
     visuals.widgets.inactive.rounding = ctrl_rounding;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette::TEXT_PRIMARY);
 
-    visuals.widgets.hovered.bg_fill = palette::BG_RAISED;
-    visuals.widgets.hovered.weak_bg_fill = palette::BG_RAISED;
+    visuals.widgets.hovered.bg_fill = palette::BG_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = palette::BG_HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::NONE;
     visuals.widgets.hovered.rounding = ctrl_rounding;
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette::TEXT_PRIMARY);
@@ -324,7 +309,7 @@ pub(crate) fn apply_visuals(ctx: &egui::Context) {
         style.spacing.button_padding = Vec2::new(10.0, 5.0);
         style.spacing.window_margin = Margin::same(14.0);
         style.spacing.indent = 14.0;
-        // 统一语义字阶：Body 12 / Button 12 / Small 10.5 / Heading 13.5
+        // 统一语义字阶：Body 12.5 / Button 12.5 / Small 10.5 / Heading 13.5
         style.text_styles.insert(
             TextStyle::Body,
             FontId::proportional(type_scale::BODY),
@@ -335,7 +320,7 @@ pub(crate) fn apply_visuals(ctx: &egui::Context) {
         );
         style.text_styles.insert(
             TextStyle::Small,
-            FontId::proportional(type_scale::CAPTION - 0.5),
+            FontId::proportional(type_scale::FOOTNOTE),
         );
         // Heading 绑定到 Semibold 字族：RichTextExt::bold 与 semibold_font 都走这条解析路径
         style.text_styles.insert(
@@ -493,11 +478,29 @@ mod tests {
     use eframe::egui::Color32;
 
     #[test]
+    fn theme_cobalt_presets_and_brand_contrast() {
+        use crate::gui::settings::AccentPreset;
+        for preset in [AccentPreset::AppleBlue, AccentPreset::HybridPro] {
+            assert_eq!(preset.accent_rgb(), [37, 99, 235]);
+            assert_eq!(
+                palette::contrast_text_on(Color32::from_rgb(
+                    preset.accent_rgb()[0],
+                    preset.accent_rgb()[1],
+                    preset.accent_rgb()[2],
+                )),
+                Color32::WHITE
+            );
+        }
+        assert_eq!(palette::contrast_text_on(palette::BRAND_BLUE), Color32::WHITE);
+    }
+
+    #[test]
     fn test_contrast_text_on_picks_higher_wcag_contrast_without_global_state() {
-        let samples: [[u8; 3]; 7] = [
+        let samples: [[u8; 3]; 8] = [
             [255, 122, 26],
             [100, 210, 255],
             [10, 132, 255],
+            [37, 99, 235],
             [255, 255, 255],
             [0, 0, 0],
             [45, 50, 160],

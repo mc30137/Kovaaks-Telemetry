@@ -21,10 +21,12 @@ use crate::gui::i18n::{tr, UiLang};
 use crate::gui::official_history::{DisplaySourceBadge, DualPbSummary, HistoryRunRow};
 use crate::gui::pages::{parse_ymd_days, today_days_local};
 use crate::gui::theme::{palette, semibold_font, type_scale, RichTextExt};
-use crate::gui::widgets::{draw_dashed_line, show_card};
+use crate::gui::widgets::draw_dashed_line;
+use crate::gui::motion::{self, MotionTokens};
+use super::HistoryStageMode;
 
 /// 趋势画布固定高度（含 X 轴日期标签行）。
-const CANVAS_HEIGHT: f32 = 176.0;
+const CANVAS_HEIGHT: f32 = 420.0;
 /// 节点命中半径（pt）：比视觉半径大，便于点击与悬停。
 const HIT_RADIUS: f32 = 12.0;
 /// 左侧 Y 轴刻度栏宽度。
@@ -530,12 +532,23 @@ pub(crate) fn render_trend_strip(
         state.trend_date_range,
         today_days_local(),
     );
-    show_card(ui, |ui| {
-        render_header(ui, lang, &series, state, action_out);
-        render_score_goal(ui, lang, scenario_key, &series, state.trend_metric);
-        ui.add_space(6.0);
-        render_canvas(ui, lang, &series, dual_pb, state, action_out);
-    });
+    render_header(ui, lang, &series, state, action_out);
+    render_canvas(ui, lang, &series, dual_pb, state, action_out);
+    render_score_goal(ui, lang, scenario_key, &series, state.trend_metric);
+}
+
+pub(super) fn trend_options(ui: &mut egui::Ui, lang: UiLang, state: &mut HistoryShellState) {
+    let mut action = None;
+    if ui.available_size_before_wrap().x < 105. {
+        ui.end_row();
+    }
+    render_date_range_switcher(ui, lang, state.trend_date_range, &mut action);
+    render_ma_toggle_chip(ui, lang, state.trend_show_ma, &mut action);
+    match action {
+        Some(HistoryShellAction::SetTrendDateRange(range)) => state.trend_date_range = range,
+        Some(HistoryShellAction::ToggleTrendMa) => state.trend_show_ma = !state.trend_show_ma,
+        _ => {}
+    }
 }
 
 /// 只保留当前项目的一份临时输入。即使切项目时在看命中率或 TTK，也要清掉上一项目的目标。
@@ -624,14 +637,11 @@ fn render_header(
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-        ui.label(
-            RichText::new(tr(lang, "同项目近期趋势", "Scenario Trend"))
-                .size(type_scale::SECTION_TITLE)
-                .bold()
-                .color(palette::TEXT_PRIMARY),
-        );
-        render_date_range_switcher(ui, lang, state.trend_date_range, action_out);
-        render_ma_toggle_chip(ui, lang, state.trend_show_ma, action_out);
+        if state.stage_mode != HistoryStageMode::Trend {
+            ui.label(RichText::new(tr(lang, "同项目近期趋势", "Scenario Trend")).size(type_scale::CAPTION).bold().color(palette::TEXT_PRIMARY));
+            render_date_range_switcher(ui, lang, state.trend_date_range, action_out);
+            render_ma_toggle_chip(ui, lang, state.trend_show_ma, action_out);
+        }
         legend_item_with_tip(
             ui,
             "●",
@@ -894,7 +904,7 @@ fn render_canvas(
     action_out: &mut Option<HistoryShellAction>,
 ) {
     let metric = state.trend_metric;
-    let width = ui.available_width().max(220.0);
+    let width = ui.available_width().max(1.);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, CANVAS_HEIGHT), Sense::click());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, Rounding::same(10.0), palette::BG_CANVAS);
@@ -987,7 +997,7 @@ fn render_canvas(
             let val = y_min + frac * span;
             painter.line_segment(
                 [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
-                Stroke::new(1.0, palette::GRID_LINE),
+                Stroke::new(1.0, palette::tint(Color32::WHITE, 9)),
             );
             painter.text(
                 Pos2::new(plot.left() - 6.0, y),
@@ -1002,7 +1012,7 @@ fn render_canvas(
         let y = y_of(*tick);
         painter.line_segment(
             [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
-            Stroke::new(1.0, palette::GRID_LINE),
+            Stroke::new(1.0, palette::tint(Color32::WHITE, 9)),
         );
         painter.text(
             Pos2::new(plot.left() - 6.0, y),
@@ -1037,7 +1047,7 @@ fn render_canvas(
         let x = x_of(idx);
         painter.line_segment(
             [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
-            Stroke::new(1.0, palette::GRID_LINE),
+            Stroke::new(1.0, palette::tint(Color32::WHITE, 9)),
         );
         // 首/末锚点贴边对齐，中间锚点居中，避免两端日期被画布圆角切掉
         let (anchor, text_x) = if x_ticks.len() == 1 {
@@ -1075,7 +1085,7 @@ fn render_canvas(
                 ),
             ),
             PbLineKind::Complete => (
-                palette::TEXT_SECONDARY,
+                palette::RECORD_PURPLE,
                 3.0,
                 4.0,
                 1.0,
@@ -1137,6 +1147,24 @@ fn render_canvas(
         nodes.push(p);
     }
 
+    let reveal = motion::ease_out_quart(motion::reveal_progress(
+        ui.ctx(),
+        ui.make_persistent_id("trend-reveal"),
+        egui::Id::new((&state.selected_run_id, &state.active_scenario_key)),
+        MotionTokens::CURVE_REVEAL_SEC,
+    ));
+    let full_painter = painter;
+    let painter = full_painter.with_clip_rect(Rect::from_min_max(
+        rect.min,
+        Pos2::new(
+            if reveal < 1. {
+                plot.left() + plot.width() * reveal
+            } else {
+                rect.right()
+            },
+            rect.bottom(),
+        ),
+    ));
     // ---- 第 2–3 层：柔和面积渐变 + 主折线（逐局真实走势） ----------------
     let line_stroke = match tier {
         TrendDensityTier::Dense => Stroke::new(1.45, palette::tint(palette::accent(), 230)),
@@ -1313,11 +1341,7 @@ fn render_canvas(
             if pb_only_nodes {
                 painter.circle_filled(nodes[si], 2.2, palette::tint(palette::accent(), 185));
             } else if is_official {
-                painter.circle_filled(
-                    nodes[si],
-                    2.2,
-                    palette::tint(palette::TEXT_SECONDARY, 165),
-                );
+                painter.circle_filled(nodes[si], 2.2, palette::tint(palette::TEXT_SECONDARY, 165));
             }
         }
     }
@@ -1340,12 +1364,19 @@ fn render_canvas(
         }
     }
 
+    let painter = full_painter;
     // ---- 第 6 层：选中态与悬停聚焦高亮 + 信息卡 ---------------------------
     for (i, (idx, _)) in samples.iter().enumerate() {
         let row = series[*idx];
         let is_selected = state.selected_run_id.as_ref() == Some(&row.id);
         if is_selected && hovered != Some(i) {
-            paint_focus_node(&painter, nodes[i], 4.6, row.badge, pb_markers[i].is_all_time_pb);
+            paint_focus_node(
+                &painter,
+                nodes[i],
+                4.6,
+                row.badge,
+                pb_markers[i].is_all_time_pb,
+            );
             painter.circle_stroke(nodes[i], 7.6, Stroke::new(1.4, palette::TEXT_PRIMARY));
         }
     }

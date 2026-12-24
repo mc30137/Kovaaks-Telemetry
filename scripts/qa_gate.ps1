@@ -34,6 +34,9 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+# Captured Python stdout is a pipe, not a Unicode console on Windows.
+# The census prints Chinese labels; use the same encoding as the standalone CI check.
+$env:PYTHONIOENCODING = 'utf-8'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"

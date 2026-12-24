@@ -197,8 +197,8 @@ impl AccentPreset {
     /// 预设内置的主强调色 `[R, G, B]`。
     pub fn accent_rgb(self) -> [u8; 3] {
         match self {
-            // Cobalt Blue
-            AccentPreset::AppleBlue | AccentPreset::HybridPro => [10, 132, 255],
+            // Cobalt Blue (WCAG white text 5.17:1)
+            AccentPreset::AppleBlue | AccentPreset::HybridPro => [37, 99, 235],
             // Ice Cyan
             AccentPreset::FitnessIce => [100, 210, 255],
             // Ember Orange
@@ -291,9 +291,33 @@ pub(crate) fn apply_ui_font_scale_for_test(ctx: &eframe::egui::Context, scale: f
     norm
 }
 
+fn default_enable_animations() -> bool {
+    true
+}
+
 fn default_true() -> bool {
     true
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScoreCurveMode {
+    #[default]
+    Record,
+    Performance,
+}
+/// New settings are independent of the compatibility flags used by older versions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetricPreferences {
+    pub hide_score: bool,
+    pub spm: bool,
+    pub fire_rate: bool,
+    pub view_speed: bool,
+    pub prior_accuracy: bool,
+    pub full_aux_range: bool,
+}
+
 
 /// 软件全局配置结构
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -396,24 +420,37 @@ pub struct AppSettings {
     /// 界面字体与整体缩放倍率（`0.0` 表示未设置，按 `1.00` 标准缩放兜底；有效区间 `0.85..=1.50`）
     #[serde(default)]
     pub ui_font_scale: f32,
+    /// 界面微动效与实时破纪录庆祝，静态成绩始终保留。
+    #[serde(default = "default_enable_animations")]
+    pub enable_animations: bool,
     /// 是否在历史记录与趋势图中混排 KovaaK's 官方 `.perf` / `Stats.csv` 记录（默认开启）
     #[serde(default = "default_true")]
     pub include_official_history: bool,
-    /// 左侧一级导航栏是否处于折叠态（`56px` 仅图标 / `172px` 展开）
+    /// 左侧一级导航栏是否处于折叠态（`56px` 仅图标 / `188px` 展开）
     #[serde(default)]
     pub nav_collapsed: bool,
+    /// 宽屏历史页对局列表的折叠偏好。窄窗浮层独立控制。
+    #[serde(default)]
+    pub history_right_drawer_collapsed: bool,
     /// 「AI 教练」导航角标已读水位（epoch ms；`0` 表示尚未进入过，点进页面时自动清零，仅 `epoch_ms` 大于该值的新对局重新计数）
     #[serde(default)]
     pub ai_coach_badge_seen_ms: u64,
     /// 局内得分与命中率走势图是否收起（`#[serde(default)]` 兼容旧配置）
     #[serde(default)]
     pub score_curve_collapsed: bool,
+    #[serde(default)]
+    pub score_curve_mode: ScoreCurveMode,
     /// 局内得分与命中率走势图是否隐藏得分曲线
     #[serde(default)]
     pub score_curve_hide_score: bool,
     /// 局内得分与命中率走势图是否隐藏命中率曲线
     #[serde(default)]
     pub score_curve_hide_acc: bool,
+    /// Independent opt-in; older settings preserve the previous single-curve view.
+    #[serde(default)]
+    pub score_curve_show_cumulative_acc: bool,
+    #[serde(default)]
+    pub history_metrics: MetricPreferences,
     /// 局内得分与命中率走势图是否隐藏最佳赛段高亮
     #[serde(default)]
     pub score_curve_hide_best: bool,
@@ -457,12 +494,17 @@ impl Default for AppSettings {
             custom_secondary_rgb: None,
             onboarding_completed: false,
             ui_font_scale: 0.0,
+            enable_animations: default_enable_animations(),
             include_official_history: true,
             nav_collapsed: false,
+            history_right_drawer_collapsed: false,
             ai_coach_badge_seen_ms: 0,
             score_curve_collapsed: false,
+            score_curve_mode: ScoreCurveMode::default(),
             score_curve_hide_score: false,
             score_curve_hide_acc: false,
+            score_curve_show_cumulative_acc: false,
+            history_metrics: Default::default(),
             score_curve_hide_best: false,
             sector_best_window_sec: 0,
         }
@@ -1734,6 +1776,26 @@ mod tests {
         assert_eq!(legacy.mouse_dpi, 1600);
         assert!(!legacy.onboarding_completed);
         assert_eq!(effective_ui_font_scale(&legacy), DEFAULT_UI_FONT_SCALE);
+    }
+
+    #[test]
+    fn history_shell_preserves_wide_drawer_preference_in_legacy_settings() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.history_right_drawer_collapsed);
+        settings.history_right_drawer_collapsed = true;
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert!(restored.history_right_drawer_collapsed);
+        assert!(!restored.nav_collapsed);
+    }
+
+    #[test]
+    fn legacy_animations_default_and_explicit_opt_out() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"mouse_dpi":800}"#).unwrap();
+        assert!(legacy.enable_animations && AppSettings::default().enable_animations);
+        let off = AppSettings { enable_animations: false, ..legacy };
+        let saved = serde_json::to_string(&off).unwrap();
+        assert!(!serde_json::from_str::<AppSettings>(&saved).unwrap().enable_animations);
     }
 
     #[test]

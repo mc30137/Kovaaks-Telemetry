@@ -31,7 +31,7 @@ fn radial_ring_label(r: f32, lang: UiLang) -> &'static str {
     }
 }
 
-/// 靶面热力图视觉风格（支持在新版 Aimlabs 3D 热力球与旧版经典靶面之间自由切换）
+/// 靶面与屏幕视野分区共用同一个视图选择器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeatmapVisualStyle {
     /// 新版：Aimlabs 风格 3D 珠光球连续热力图 + 球外发光脱靶蓝点
@@ -129,6 +129,17 @@ fn single_cell_spike_share(grid: &TrackingHeatmapGrid) -> Option<f32> {
     Some(max_cell / grid.in_bounds_samples as f32)
 }
 
+fn shot_filters(ui: &mut Ui, filter: &mut ShotFilter, lang: UiLang) {
+    let options = [
+        ShotFilter::All,
+        ShotFilter::HitsOnly,
+        ShotFilter::MissesOnly,
+        ShotFilter::OvershootOnly,
+        ShotFilter::UndershootOnly,
+    ].map(|f| (f, f.label_i18n(lang)));
+    render_segmented_pill_bar(ui, filter, &options);
+}
+
 impl TelemetryTab for HeatmapTab {
     fn name(&self) -> &'static str {
         "热力图 & 结论"
@@ -166,17 +177,18 @@ impl TelemetryTab for HeatmapTab {
         let density_mode = has_grid
             && (!has_shots || is_continuous_beam_tracking(report) || self.prefer_density_overlay);
 
+        let grid = crate::gui::review_charts::sampled_fov_grid(report.accuracy_heatmap.fov_zone_grid.as_ref());
+        if grid.is_none() && self.visual_style == HeatmapVisualStyle::FovScreenZones {
+            self.visual_style = HeatmapVisualStyle::AimlabsSphere;
+        }
         let fov = self.visual_style == HeatmapVisualStyle::FovScreenZones;
         let headline = if fov {
-            crate::gui::review_charts::fov_verdict(
-                report.accuracy_heatmap.fov_zone_grid.as_ref(),
-                lang,
-            )
+            crate::gui::review_charts::fov_verdict(grid, lang)
         } else {
             build_spatial_diagnosis_text(report, lang)
         };
         let left_card_title = match self.visual_style {
-            HeatmapVisualStyle::FovScreenZones => tr(lang, "屏幕视野分区", "Screen FOV zones"),
+            HeatmapVisualStyle::FovScreenZones => tr(lang, "屏幕视野分区 (5×3 FOV)", "Screen FOV zones (5×3)"),
             HeatmapVisualStyle::AimlabsSphere => tr(lang, "精准度热力图", "Accuracy Heatmap"),
             HeatmapVisualStyle::ClassicTarget => {
                 if density_mode {
@@ -225,7 +237,7 @@ impl TelemetryTab for HeatmapTab {
                            ctx_state: &mut TabSharedContext<'_>,
                            min_outer_height: Option<f32>|
          -> (egui::Response, f32) {
-            // 左侧：Aimlabs 3D 热力球 (新版) / 经典靶面玫瑰环 (旧版)，支持随时切换
+            // 三种视图共用主卡，缺少样本时禁用分区选项。
             render_section_card_with_badge_help_aligned(
                 ui,
                 left_card_title,
@@ -234,41 +246,30 @@ impl TelemetryTab for HeatmapTab {
                 acc_badge_color,
                 min_outer_height,
                 |ui| {
-                    // 顶部风格切换胶囊栏 + 辅助开关
-                    ui.horizontal_wrapped(|ui| {
-                        render_segmented_pill_bar(
-                            ui,
-                            &mut tab.visual_style,
-                            &[
-                                (
-                                    HeatmapVisualStyle::AimlabsSphere,
-                                    tr(lang, "Aimlabs 热力球 (新版)", "Aimlabs Sphere (New)"),
-                                ),
-                                (
-                                    HeatmapVisualStyle::ClassicTarget,
-                                    tr(lang, "经典靶面 (旧版)", "Classic Target (Legacy)"),
-                                ),
-                                (
-                                    HeatmapVisualStyle::FovScreenZones,
-                                    tr(lang, "屏幕视野分区 (FOV)", "Screen FOV zones"),
-                                ),
-                            ],
+                    ui.spacing_mut().item_spacing = vec2(7., 5.);
+                    let styles = [
+                        (HeatmapVisualStyle::AimlabsSphere, tr(lang, "Aimlabs 热力球 (新版)", "Aimlabs Sphere (New)")),
+                        (HeatmapVisualStyle::ClassicTarget, tr(lang, "经典靶面 (旧版)", "Classic Target (Legacy)")),
+                        (HeatmapVisualStyle::FovScreenZones, tr(lang, "屏幕视野分区 (FOV)", "Screen FOV zones")),
+                    ];
+                    let unavailable = grid.is_none().then_some((
+                        HeatmapVisualStyle::FovScreenZones,
+                        tr(lang, "本局没有有效的视野分区样本。", "No FOV samples in this run."),
+                    ));
+                    render_segmented_pill_bar_with_disabled(ui, &mut tab.visual_style, &styles, unavailable);
+                    if tab.visual_style != HeatmapVisualStyle::FovScreenZones
+                        && has_grid && has_shots && !is_continuous_beam_tracking(report)
+                    {
+                        ui.checkbox(
+                            &mut tab.prefer_density_overlay,
+                            tr(lang, "按连续停留分布渲染", "Render Continuous Dwell Density"),
                         );
-                        if has_grid && has_shots && !is_continuous_beam_tracking(report) {
-                            ui.add_space(4.0);
-                            ui.checkbox(
-                                &mut tab.prefer_density_overlay,
-                                tr(lang, "按连续停留分布渲染", "Render Continuous Dwell Density"),
-                            );
-                        }
-                    });
-
-                    ui.add_space(6.0);
+                    }
 
                     match tab.visual_style {
                         HeatmapVisualStyle::FovScreenZones => crate::gui::review_charts::fov_grid(
                             ui,
-                            report.accuracy_heatmap.fov_zone_grid.as_ref(),
+                            grid,
                             &mut tab.fov_metric,
                             lang,
                         ),
@@ -289,41 +290,18 @@ impl TelemetryTab for HeatmapTab {
                                 {
                                     tab.zoom_level = 1.0;
                                 }
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(
                                     &mut tab.aimlabs_show_centroid,
-                                    tr(lang, "显示质心", "Show Centroid"),
+                                    tr(lang, "质心", "Centroid"),
                                 );
                                 ui.checkbox(
                                     &mut tab.aimlabs_show_sigma,
-                                    tr(lang, "显示 1σ 椭圆", "Show 1σ Ellipse"),
+                                    tr(lang, "1σ 椭圆", "1σ Ellipse"),
                                 );
                             });
 
                             if has_shots && !density_mode {
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(tr(lang, "筛选:", "Filter:"))
-                                            .size(11.5)
-                                            .color(palette::TEXT_SECONDARY),
-                                    );
-                                    for f in [
-                                        ShotFilter::All,
-                                        ShotFilter::HitsOnly,
-                                        ShotFilter::MissesOnly,
-                                        ShotFilter::OvershootOnly,
-                                        ShotFilter::UndershootOnly,
-                                    ] {
-                                        ui.selectable_value(
-                                            &mut tab.shot_filter,
-                                            f,
-                                            f.label_i18n(lang),
-                                        );
-                                    }
-                                });
+                                shot_filters(ui, &mut tab.shot_filter, lang);
                             }
 
                             ui.add_space(4.0);
@@ -403,28 +381,10 @@ impl TelemetryTab for HeatmapTab {
                                 {
                                     tab.zoom_level = 1.0;
                                 }
-                                if !density_mode && has_shots {
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(tr(lang, "筛选:", "Filter:"))
-                                            .size(11.5)
-                                            .color(palette::TEXT_SECONDARY),
-                                    );
-                                    for f in [
-                                        ShotFilter::All,
-                                        ShotFilter::HitsOnly,
-                                        ShotFilter::MissesOnly,
-                                        ShotFilter::OvershootOnly,
-                                        ShotFilter::UndershootOnly,
-                                    ] {
-                                        ui.selectable_value(
-                                            &mut tab.shot_filter,
-                                            f,
-                                            f.label_i18n(lang),
-                                        );
-                                    }
-                                }
                             });
+                            if has_shots && !density_mode {
+                                shot_filters(ui, &mut tab.shot_filter, lang);
+                            }
 
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
@@ -451,7 +411,7 @@ impl TelemetryTab for HeatmapTab {
                                     }
                                     render_legend_dot(
                                         ui,
-                                        Color32::from_rgb(56, 189, 248).linear_multiply(0.55),
+                                        palette::tint(Color32::from_rgb(56, 189, 248), 140),
                                         tr(lang, "低", "Low"),
                                     );
                                     render_legend_dot(
@@ -673,8 +633,8 @@ impl TelemetryTab for HeatmapTab {
         let avail_w = ui.available_width();
         if avail_w >= 860.0 {
             let gap = 12.0;
-            let left_w = (avail_w * 0.42).clamp(380.0, 520.0);
-            let right_w = (avail_w - left_w - gap).max(380.0);
+            let left_w = ((avail_w - gap) * 0.5).min(620.);
+            let right_w = avail_w - left_w - gap;
             let pair_id = ui.id().with((
                 "heatmap_top_pair_left_h",
                 (avail_w / 16.0).round() as i32,
@@ -726,9 +686,9 @@ impl TelemetryTab for HeatmapTab {
                 ui.ctx().request_repaint();
             }
         } else {
-            render_right(ui, ctx_state, None, None);
-            ui.add_space(10.0);
             render_left(self, ui, ctx_state, None);
+            ui.add_space(10.0);
+            render_right(ui, ctx_state, None, None);
         }
 
         if !fov {
@@ -760,7 +720,7 @@ impl TelemetryTab for HeatmapTab {
             if let Some(share) = single_cell_spike_share(grid).filter(|v| *v > 0.30) {
                 ui.add_space(8.0);
                 Frame::none()
-                    .fill(palette::AMBER.linear_multiply(0.14))
+                    .fill(palette::tint(palette::AMBER, 36))
                     .stroke(Stroke::NONE)
                     .rounding(Rounding::same(8.0))
                     .inner_margin(Margin::symmetric(10.0, 8.0))
@@ -818,7 +778,7 @@ impl HeatmapTab {
         ctx_state: &mut TabSharedContext<'_>,
     ) {
         let lang = ctx_state.lang;
-        let avail = ui.available_width().clamp(240.0, 420.0);
+        let avail = ui.available_width().clamp(1.0, 500.0);
         let size = Vec2::splat(avail);
         let sense = if report.shot_events.is_empty() {
             Sense::hover()
@@ -832,10 +792,10 @@ impl HeatmapTab {
         let center = rect.center();
 
         // 纯暗炭黑画布背景
-        painter.rect_filled(rect, Rounding::same(12.0), palette::BG_CANVAS);
+        painter.rect_filled(rect, INSET_ROUNDING, palette::BG_CANVAS);
 
         if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
-            painter.rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0, palette::BORDER));
+            painter.rect_stroke(rect, INSET_ROUNDING, Stroke::new(1.0, palette::BORDER_SUBTLE));
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
@@ -901,7 +861,7 @@ impl HeatmapTab {
         }
 
         // 外框细描边（放在纹理上层，呈现干净圆角边）
-        painter.rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0, palette::BORDER));
+        painter.rect_stroke(rect, INSET_ROUNDING, Stroke::new(1.0, palette::BORDER_SUBTLE));
 
         // 可选叠加：1σ 散布椭圆与质心标记
         if self.aimlabs_show_sigma && source_mode != AimlabsSourceMode::Empty {
@@ -915,7 +875,7 @@ impl HeatmapTab {
                 ell_center,
                 rx,
                 ry,
-                Stroke::new(1.3, palette::accent().linear_multiply(0.85)),
+                Stroke::new(1.3, palette::tint(palette::accent(), 217)),
                 56,
             );
         }
@@ -1093,7 +1053,7 @@ impl HeatmapTab {
         density_mode: bool,
     ) {
         let lang = ctx_state.lang;
-        let avail = ui.available_width().clamp(240.0, 420.0);
+        let avail = ui.available_width().clamp(1.0, 500.0);
         let size = Vec2::splat(avail);
         let sense = if density_mode || report.shot_events.is_empty() {
             Sense::hover()
@@ -1107,8 +1067,8 @@ impl HeatmapTab {
         let center = rect.center();
 
         // 背景板
-        painter.rect_filled(rect, Rounding::same(12.0), palette::BG_CANVAS);
-        painter.rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0, palette::BORDER));
+        painter.rect_filled(rect, INSET_ROUNDING, palette::BG_CANVAS);
+        painter.rect_stroke(rect, INSET_ROUNDING, Stroke::new(1.0, palette::BORDER_SUBTLE));
 
         if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system) {
             painter.text(
@@ -1172,8 +1132,8 @@ impl HeatmapTab {
             let intensity = (pct / rose_max).clamp(0.0, 1.0);
             let wedge_outer = r_rose_inner + (r_rose_outer - r_rose_inner) * (0.22 + 0.78 * intensity);
             let fill = lerp_color(
-                palette::BG_RAISED.linear_multiply(0.7),
-                palette::RED.linear_multiply(0.85),
+                palette::tint(palette::BG_RAISED, 179),
+                palette::tint(palette::RED, 217),
                 intensity,
             );
             draw_annular_sector(
@@ -1301,7 +1261,7 @@ impl HeatmapTab {
         };
 
         // r = 1.5 近距脱靶参考环
-        let near_miss_stroke = Stroke::new(1.0, palette::ORANGE.linear_multiply(0.55));
+        let near_miss_stroke = Stroke::new(1.0, palette::tint(palette::ORANGE, 140));
         if collider_kind == replay_collider_kind::SPHERE {
             draw_dashed_circle(&painter, center, r_unit * 1.5, near_miss_stroke, 48);
         } else {
@@ -1312,18 +1272,18 @@ impl HeatmapTab {
         let target_fill = if density_mode {
             None
         } else {
-            Some(palette::GREEN.linear_multiply(0.12))
+            Some(palette::tint(palette::GREEN, 31))
         };
         draw_target_ring(r_unit, target_fill, Stroke::new(1.6, palette::GREEN));
         draw_target_ring(
             r_unit * 0.66,
             None,
-            Stroke::new(1.0, palette::chart_secondary().linear_multiply(0.4)),
+            Stroke::new(1.0, palette::tint(palette::chart_secondary(), 102)),
         );
         draw_target_ring(
             r_unit * 0.33,
             None,
-            Stroke::new(1.0, palette::chart_secondary().linear_multiply(0.6)),
+            Stroke::new(1.0, palette::tint(palette::chart_secondary(), 153)),
         );
 
         // 十字坐标轴
@@ -1423,7 +1383,7 @@ impl HeatmapTab {
                         let tail_end = Pos2::new(pt.x - dx * tail_len, pt.y + dy * tail_len);
                         painter.line_segment(
                             [tail_end, pt],
-                            Stroke::new(1.2, dot_color.linear_multiply(0.55)),
+                            Stroke::new(1.2, palette::tint(dot_color, 140)),
                         );
                     }
                 }
@@ -1431,7 +1391,7 @@ impl HeatmapTab {
                 let is_selected = *ctx_state.selected_shot_id == Some(shot.shot_id);
                 let radius = if is_selected { 5.8 } else { 3.3 };
 
-                painter.circle_filled(pt, radius, dot_color.linear_multiply(0.92));
+                painter.circle_filled(pt, radius, palette::tint(dot_color, 235));
                 if is_selected {
                     painter.circle_stroke(pt, radius + 3.2, Stroke::new(2.0, palette::GOLD));
                 }
@@ -2010,6 +1970,7 @@ mod tests {
             is_synthetic: false,
             is_empty_run: false,
             is_incomplete: false,
+            score_known: true,
             official_score: 105.0,
             accuracy_pct: 82.5,
             kills_total: 90,
@@ -2163,6 +2124,7 @@ mod tests {
             is_synthetic: false,
             is_empty_run: false,
             is_incomplete: false,
+            score_known: true,
             official_score: 105.0,
             accuracy_pct: 83.96,
             kills_total: 90,

@@ -319,6 +319,7 @@ pub(crate) struct SessionSummaryEntry {
     pub(crate) is_synthetic: bool,
     pub(crate) is_empty_run: bool,
     pub(crate) is_incomplete: bool,
+    pub(crate) score_known: bool,
     pub(crate) official_score: f32,
     pub(crate) accuracy_pct: f32,
     pub(crate) kills_total: u32,
@@ -329,7 +330,7 @@ pub(crate) struct SessionSummaryEntry {
     pub(crate) path_eff_pct: f32,
     /// 跟枪单次连续在靶（不脱靶）最长持续时间（ms；未缓存/非跟枪为 0.0）
     pub(crate) max_on_target_streak_ms: f32,
-    pub(super) sector_settings: Option<super::sector_best::Settings>,
+    pub(super) sector_settings: Option<super::sector_best::SectorContext>,
     pub(crate) modified_epoch_secs: u64,
     pub(crate) duration_sec: f64,
     pub(crate) cm_per_360: Option<f32>,
@@ -949,9 +950,17 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         && (hdr.session_meta.duration_sec - 60.0).abs() <= 0.15
         && (category == ScenarioCategory::Static || (category == ScenarioCategory::Other
             && is_known_dynamic_click(&hdr.session_meta.scenario_name.to_lowercase())));
-    let sector_settings = hdr.session_meta.sensitivity.as_ref().filter(|_| eligible_click)
-        .and_then(|s| super::sector_best::Settings::measured(s.cm_per_360, s.dpi,
-            hdr.session_meta.fov_horizontal, s.mid_run_changed));
+    // Native score points work for tracking, non-minute durations and clicks.
+    // Keep the narrower legacy kill-window eligibility on that path only.
+    let sector_settings = hdr.session_meta.sensitivity.as_ref()
+        .filter(|_| hdr.session_meta.integrity_check.perf_file_matched)
+        .and_then(|s| Some(super::sector_best::SectorContext {
+            settings: super::sector_best::Settings::measured(
+                s.cm_per_360, s.dpi, hdr.session_meta.fov_horizontal, s.mid_run_changed,
+            )?,
+            beam: hdr.is_beam_tracking_session?,
+            click_minute: eligible_click,
+        }));
     Some(SessionSummaryEntry {
         sector_settings,
         path: path.to_path_buf(),
@@ -968,6 +977,7 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         is_synthetic,
         is_empty_run,
         is_incomplete,
+        score_known: ic_hdr.official_score.is_finite() && (ic_hdr.perf_file_matched || ic_hdr.official_score != 0.0),
         official_score: hdr.session_meta.integrity_check.official_score,
         accuracy_pct: hdr.overall_summary.accuracy_pct,
         kills_total,
@@ -1681,7 +1691,7 @@ pub(crate) fn find_same_scenario_pb_entry<'a>(
     scenario_name: &str,
 ) -> Option<&'a SessionSummaryEntry> {
     let candidates = collect_same_scenario_comparison_candidates(sessions, scenario_name);
-    candidates.into_iter().max_by(|a, b| {
+    candidates.into_iter().filter(|entry| entry.score_known && !entry.is_incomplete).max_by(|a, b| {
         a.official_score
             .total_cmp(&b.official_score)
             .then_with(|| a.accuracy_pct.total_cmp(&b.accuracy_pct))
@@ -1709,6 +1719,8 @@ pub(crate) struct AggregatedSessionView {
     pub(crate) run_count: usize,
     pub(crate) valid_3d_runs: usize,
     /// 逐局优先采用官方计数，否则取遥测；原始两套计数仍独立保留用于对账。
+    pub(crate) scored_runs: usize,
+    pub(crate) excluded_incompatible_runs: usize,
     pub(crate) accuracy_hits: u64,
     pub(crate) accuracy_shots: u64,
     pub(crate) date_start: String,
@@ -1890,6 +1902,28 @@ fn aggregate_tracking_sector(items: &[&TrackingDirectionalSectorStats]) -> Track
     }
 }
 
+/// Both counts must come from the same source. In particular, zero hits
+/// with a nonzero denominator is a measurement, zero shots is not.
+pub(crate) fn hit_evidence(ic: &crate::types::IntegrityCheck) -> Option<(u64, u64)> {
+    [(ic.official_shots_hit, ic.official_shots_fired),
+     (ic.telemetry_shots_hit, ic.telemetry_shots_fired)]
+        .into_iter().find(|&(h, n)| n > 0 && h <= n)
+        .map(|(h, n)| (u64::from(h), u64::from(n)))
+}
+
+pub(crate) fn measured_score(ic: &crate::types::IntegrityCheck) -> Option<f32> {
+    (ic.official_score.is_finite() && (ic.perf_file_matched || ic.official_score != 0.0))
+        .then_some(ic.official_score)
+}
+
+pub(crate) fn evidenced_accuracy(r: &AiCoachSessionReport) -> Option<f32> {
+    // The report preserves the native scenario's accuracy semantics (including
+    // beam tick accuracy); counters establish that a denominator was observed.
+    hit_evidence(&r.session_meta.integrity_check)?;
+    let pct = r.overall_summary.accuracy_pct;
+    (0.0..=100.0).contains(&pct).then_some(pct)
+}
+
 /// 将同练习项目的多局 [`AiCoachSessionReport`] 合并为一份可用于所有分析 Tab 的聚合报告。
 ///
 /// 合并口径原则：
@@ -1900,7 +1934,7 @@ pub(crate) fn aggregate_same_scenario_reports(
     raw_reports: &[AiCoachSessionReport],
     fallback_scenario_name: &str,
 ) -> Option<AggregatedSessionView> {
-    let reports: Vec<AiCoachSessionReport> = raw_reports
+    let mut reports: Vec<AiCoachSessionReport> = raw_reports
         .iter()
         .filter(|r| {
             !r.session_meta.integrity_check.incomplete_frames()
@@ -1912,6 +1946,36 @@ pub(crate) fn aggregate_same_scenario_reports(
     if reports.is_empty() {
         return None;
     }
+    // Input is chronological. Old difficulty revisions or a click-to-beam
+    // rule change under the same display name must not pool unlike counters.
+    let latest = reports.last()?;
+    let rule = latest.session_meta.scenario_hash.clone();
+    let beam = is_beam_tick_session(latest);
+    let before = reports.len();
+    reports.retain(|r| {
+        if r.session_meta.scenario_hash != rule {
+            return false;
+        }
+        if is_beam_tick_session(r) == beam {
+            return true;
+        }
+        // Legacy tracking exports can have a real directional/heat sample,
+        // yet neither a mode resolution nor any score/counters to mix. Keep
+        // their geometry only; do not treat measured click accuracy as ticks.
+        let ic = &r.session_meta.integrity_check;
+        beam && !r.beam_mode_resolved
+            && r.tracking_analysis.applicable
+            && (r.tracking_analysis.directional_8way.is_some()
+                || r.accuracy_heatmap.tracking_density_grid.is_some())
+            && measured_score(ic).is_none()
+            && ic.official_shots_fired == 0
+            && ic.official_shots_hit == 0
+            && ic.telemetry_shots_fired == 0
+            && ic.telemetry_shots_hit == 0
+            && ic.opening_baseline_compensated_fired == 0
+            && ic.opening_baseline_compensated_hit == 0
+    });
+    let excluded_incompatible_runs = before - reports.len();
     let run_count = reports.len();
 
     // 1. 起止时间与元信息汇总
@@ -1965,10 +2029,7 @@ pub(crate) fn aggregate_same_scenario_reports(
     let mut p90_ttk_sum = 0.0_f64;
     let mut accuracy_hits = 0_u64;
     let mut accuracy_shots = 0_u64;
-    let mut acc_w_sum = 0.0_f64;
-    let mut acc_weighted = 0.0_f64;
 
-    let mut beam_runs = 0_usize;
 
     for r in &reports {
         let meta = &r.session_meta;
@@ -1978,7 +2039,7 @@ pub(crate) fn aggregate_same_scenario_reports(
         sr_sum += meta.sampling_rate_hz as f64;
         raw_sr_sum += meta.raw_input_rate_hz as f64;
 
-        if ic.official_score > 0.0 || ic.perf_file_matched {
+        if measured_score(ic).is_some() {
             score_sum += ic.official_score as f64;
             best_score = best_score.max(ic.official_score);
             min_score = min_score.min(ic.official_score);
@@ -2001,27 +2062,15 @@ pub(crate) fn aggregate_same_scenario_reports(
             med_ttk_sum += sum.median_ttk_ms as f64 * kw;
             p90_ttk_sum += sum.p90_ttk_ms as f64 * kw;
         }
-        if ic.official_shots_fired > 0 {
-            accuracy_hits += u64::from(ic.official_shots_hit);
-            accuracy_shots += u64::from(ic.official_shots_fired);
-        } else if ic.telemetry_shots_fired > 0 {
-            accuracy_hits += u64::from(ic.telemetry_shots_hit);
-            accuracy_shots += u64::from(ic.telemetry_shots_fired);
+        if let Some((hits, fired)) = hit_evidence(ic) {
+            accuracy_hits += hits;
+            accuracy_shots += fired;
         }
-        let aw = ic
-            .official_shots_fired
-            .max(ic.telemetry_shots_fired)
-            .max(r.shot_events.len() as u32)
-            .max(1) as f64;
-        acc_w_sum += aw;
-        acc_weighted += sum.accuracy_pct as f64 * aw;
 
-        if is_beam_tick_session(r) {
-            beam_runs += 1;
-        }
     }
 
-    let is_beam_agg = beam_runs * 2 >= run_count;
+    // Untagged geometry-only runs are not votes on the anchor's weapon mode.
+    let is_beam_agg = beam;
     let avg_score = if score_cnt > 0 {
         (score_sum / score_cnt as f64) as f32
     } else {
@@ -2034,8 +2083,6 @@ pub(crate) fn aggregate_same_scenario_reports(
 
     let agg_accuracy_pct = if accuracy_shots > 0 {
         (accuracy_hits as f64 * 100.0 / accuracy_shots as f64) as f32
-    } else if acc_w_sum > 0.0 {
-        (acc_weighted / acc_w_sum) as f32
     } else {
         0.0
     };
@@ -2761,6 +2808,8 @@ pub(crate) fn aggregate_same_scenario_reports(
         report,
         run_count,
         valid_3d_runs,
+        scored_runs: score_cnt,
+        excluded_incompatible_runs,
         accuracy_hits,
         accuracy_shots,
         date_start,
@@ -3065,6 +3114,7 @@ mod tests {
                 is_synthetic: synth,
                 is_empty_run: false,
                 is_incomplete: false,
+                score_known: true,
                 official_score: score,
                 accuracy_pct: acc,
                 kills_total: 100,
@@ -3090,6 +3140,14 @@ mod tests {
         let pb = find_same_scenario_pb_entry(&sessions, "1wall 6targets small")
             .expect("应找到同项目 PB");
         assert_eq!(pb.file_name, "c.json", "应排除合成局与异项目，并在同分 1340 时选高命中率 c.json");
+        let mut unknown = mk("unknown.json", "Pasu", 0., 100., 200., 20, false);
+        unknown.score_known = false;
+        let mut interrupted = mk("partial.json", "Pasu", 99., 90., 300., 30, false);
+        interrupted.is_incomplete = true;
+        let real = mk("valid.json", "Pasu", -2., 50., 400., 10, false);
+        assert!(find_same_scenario_pb_entry(&[unknown.clone(), interrupted.clone()], "Pasu").is_none());
+        assert_eq!(find_same_scenario_pb_entry(&[unknown, interrupted, real], "Pasu").unwrap().file_name, "valid.json");
+
     }
 
     #[test]
@@ -3215,6 +3273,42 @@ mod advanced_aggregation_tests {
             false,
         );
         r
+    }
+
+    #[test]
+    fn aggregate_keeps_the_latest_comparable_rules_and_reports_exclusions() {
+        let mut current = report(10, 5, 20.);
+        current.session_meta.scenario_hash = "v2".into();
+        current.session_meta.integrity_check.perf_file_matched = true;
+        current.session_meta.integrity_check.official_score = 0.;
+        let mut other_rule = current.clone();
+        other_rule.session_meta.scenario_hash = "v1".into();
+        other_rule.session_meta.integrity_check.official_score = 100.;
+        let mut other_mode = current.clone();
+        other_mode.is_beam_tracking_session = true;
+        let agg = aggregate_same_scenario_reports(&[other_rule, other_mode, current], "test").unwrap();
+        assert_eq!((agg.run_count, agg.excluded_incompatible_runs, agg.scored_runs), (1, 2, 1));
+        assert_eq!(agg.best_score, 0.);
+        assert_eq!(agg.report.session_meta.integrity_check.official_score, 0.);
+    }
+
+    #[test]
+    fn legacy_geometry_must_not_pool_measured_click_counters_into_a_beam() {
+        let mut beam = report(10, 2, 5.0);
+        beam.is_beam_tracking_session = true;
+        beam.session_meta.integrity_check.official_shots_fired = 20;
+        beam.session_meta.integrity_check.official_shots_hit = 5;
+        beam.session_meta.integrity_check.telemetry_shots_fired = 20;
+        beam.session_meta.integrity_check.telemetry_shots_hit = 5;
+        assert!(!beam.session_meta.integrity_check.incomplete_frames());
+        let mut clicks = beam.clone();
+        clicks.is_beam_tracking_session = false;
+        clicks.tracking_analysis.applicable = true;
+        clicks.tracking_analysis.directional_8way = Some(Default::default());
+        let agg = aggregate_same_scenario_reports(&[clicks, beam], "same").unwrap();
+        assert_eq!((agg.run_count, agg.excluded_incompatible_runs), (1, 1));
+        assert_eq!((agg.accuracy_hits, agg.accuracy_shots), (5, 20));
+        assert!(agg.report.is_beam_tracking_session);
     }
 
     #[test]
@@ -3366,6 +3460,22 @@ mod advanced_aggregation_tests {
         );
         r.tracking_analysis.directional_8way.as_mut().unwrap().e = slow;
         assert_eq!(resolve_crosshair_angular_speed_deg_s(&r, None), None);
+    }
+
+    #[test]
+    fn missing_score_and_invalid_denominators_are_not_measurements() {
+        let mut ic = crate::types::IntegrityCheck::default();
+        assert_eq!(measured_score(&ic), None);
+        ic.perf_file_matched = true;
+        assert_eq!(measured_score(&ic), Some(0.));
+        ic.official_score = -2.;
+        assert_eq!(measured_score(&ic), Some(-2.));
+        ic.official_score = f32::NAN;
+        assert_eq!(measured_score(&ic), None);
+        ic.official_shots_fired = 2; ic.official_shots_hit = 3;
+        assert_eq!(hit_evidence(&ic), None);
+        ic.telemetry_shots_fired = 5;
+        assert_eq!(hit_evidence(&ic), Some((0, 5)));
     }
 
     #[test]

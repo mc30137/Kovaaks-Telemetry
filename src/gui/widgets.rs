@@ -3,10 +3,7 @@
 //! 所有 Tab 共用的卡片骨架、KPI 卡、图例、Tooltip 与几何绘制原语集中在此，
 //! 保证 7 个标签页视觉口径一致。
 //!
-//! **Apple 石墨设计系统的三条容器铁律**（本文件是全库唯一的表面容器原语来源）：
-//! 1. 外层一级卡片 → [`show_card`]：1px 发丝内描边 + 顶部 1px 反光高光；
-//! 2. 卡片内的次级分组 → [`show_inset`]：无描边纯色内嵌块，只靠灰度差区分层级；
-//! 3. 图表画布 → [`show_canvas`]：比卡片更暗的内凹纯色块，无描边。
+//! Warm Matte Obsidian 表面层级：一级卡片、浅色内嵌块、深色画布。
 
 #![allow(float_literal_f32_fallback)]
 
@@ -23,15 +20,10 @@ use crate::types::*;
 // 表面容器原语（Surface Primitives）
 // ============================================================================
 
-/// 一级卡片圆角（macOS 连续圆角观感，统一 12px）。
-pub(crate) const CARD_ROUNDING: f32 = 12.0;
-/// 次级内嵌块圆角（比外层小 4px，形成嵌套层级）。
-pub(crate) const INSET_ROUNDING: f32 = 8.0;
+pub(crate) const CARD_ROUNDING: f32 = 8.0;
+pub(crate) const INSET_ROUNDING: f32 = 6.0;
 
 /// 一级卡片：石墨灰底 + 1px 发丝内描边 + 顶部 1px 反光高光。
-///
-/// 用法与 `egui::Frame::none().show(ui, ..)` 完全一致，但额外补一道
-/// Specular Top Hairline，无需毛玻璃即可营造 macOS 原生卡片的立体感。
 pub(crate) fn show_card(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui),
@@ -52,7 +44,7 @@ pub(crate) fn show_card_aligned(
     const VERT_MARGIN: f32 = 28.0; // Margin::symmetric(16.0, 14.0) -> 14.0 * 2
     let out = egui::Frame::none()
         .fill(palette::BG_CARD)
-        .stroke(Stroke::new(1.0, palette::BORDER))
+        .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
         .rounding(Rounding::same(CARD_ROUNDING))
         .inner_margin(Margin::symmetric(16.0, 14.0))
         .show(ui, |ui| {
@@ -159,7 +151,7 @@ pub(crate) fn show_card_compact(
 ) -> egui::Response {
     let resp = egui::Frame::none()
         .fill(palette::BG_CARD)
-        .stroke(Stroke::new(1.0, palette::BORDER))
+        .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
         .rounding(Rounding::same(CARD_ROUNDING))
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
@@ -171,7 +163,7 @@ pub(crate) fn show_card_compact(
     resp
 }
 
-/// 次级内嵌块：**无描边**纯色块，完全依靠与父卡片的灰度明暗差区分层级。
+/// 次级内嵌块。
 pub(crate) fn show_inset(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui),
@@ -188,7 +180,7 @@ pub(crate) fn show_inset_aligned(
     const VERT_MARGIN: f32 = 24.0; // Margin::symmetric(14.0, 12.0) -> 12.0 * 2
     let out = egui::Frame::none()
         .fill(palette::BG_CARD_ALT)
-        .stroke(Stroke::NONE)
+        .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
         .rounding(Rounding::same(INSET_ROUNDING))
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
@@ -402,6 +394,25 @@ pub(crate) fn render_kpi_card_with_compare_row(
     help: Option<&str>,
     reserve_compare_row: bool,
 ) -> egui::Response {
+    render_kpi_card_emphasized(
+        ui, title, (big_value, sub_text), accent, compare_delta, help, reserve_compare_row, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_kpi_card_emphasized(
+    ui: &mut egui::Ui,
+    title: &str,
+    (big_value, sub_text): (&str, &str),
+    accent: Color32,
+    compare_delta: Option<(&str, Color32)>,
+    help: Option<&str>,
+    reserve_compare_row: bool,
+    celebration: Option<(&super::celebration::CelebrationFrame, f64)>,
+) -> egui::Response {
+    let hero_color = celebration.map_or(palette::TEXT_PRIMARY, |(f, _)| {
+        lerp_color(palette::TEXT_PRIMARY, palette::RECORD_PURPLE, f.score_purple)
+    });
     let has_compare = reserve_compare_row || compare_delta.is_some();
     let outer_h = if has_compare {
         KPI_CARD_HEIGHT_COMPARE
@@ -436,7 +447,15 @@ pub(crate) fn render_kpi_card_with_compare_row(
                         ui.painter().circle_filled(dot_rect.center(), 3.0, accent);
 
                         let help_reserve = if help.is_some() { 24.0 } else { 0.0 };
-                        let max_title_w = (inner_w - 12.0 - help_reserve).max(24.0);
+                        let badge = celebration.map(|(frame, delta)| {
+                            let font = crate::gui::theme::semibold_font(ui.ctx(), type_scale::MICRO);
+                            let alpha = frame.pb_badge_alpha * frame.score_purple;
+                            let text = format!("PB +{delta:.2}");
+                            let color = palette::tint(palette::RECORD_PURPLE, (alpha * 255.) as u8);
+                            (ui.painter().layout_no_wrap(text, font, color), alpha)
+                        });
+                        let badge_w = badge.as_ref().map_or(0., |(g, _)| g.size().x + 14.);
+                        let max_title_w = (inner_w - 12.0 - help_reserve - badge_w).max(12.0);
                         let title_font = FontId::proportional(type_scale::CAPTION);
                         let title_full_w = ui
                             .fonts(|f| {
@@ -470,6 +489,12 @@ pub(crate) fn render_kpi_card_with_compare_row(
                         if let Some(text) = help {
                             crate::gui::glossary::help_marker(ui, text);
                         }
+                        if let Some((g, alpha)) = badge {
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 8., 16.), Sense::hover());
+                            ui.painter().rect_filled(rect, Rounding::same(4.),
+                                palette::tint(palette::RECORD_PURPLE, (alpha * 38.) as u8));
+                            ui.painter().galley(rect.center() - g.size() * 0.5, g, palette::RECORD_PURPLE);
+                        }
                     },
                 );
 
@@ -495,7 +520,7 @@ pub(crate) fn render_kpi_card_with_compare_row(
                                     RichText::new(big_value)
                                         .size(hero_size)
                                         .bold()
-                                        .color(palette::TEXT_PRIMARY),
+                                        .color(hero_color),
                                 )
                                 .truncate(),
                             )
@@ -601,27 +626,148 @@ fn segmented_anim_id<T: Copy>(ui: &egui::Ui, options: &[(T, &str)]) -> Id {
     Id::new(("graphite_segmented", ui.id(), hash, options.len()))
 }
 
-/// macOS 分段切换条：深色内凹外槽 + 中灰抬升滑块 + 140ms 平滑过渡。
-///
-/// - 未激活项透明无框，悬停时浮现柔和微光；
-/// - 激活项为 `#3A3A3C` 抬升滑块 + 纯白字 + 顶部 1px 微高光；
-/// - 使用 `ctx.animate_bool_with_time` 逐项插值：既消除跨按钮滑块重绘导致的双文字重影，
-///   也在窄窗口 `horizontal_wrapped` 折行时保持位置绝对稳定，且**收敛后零后台重绘**。
+/// 分段条在窄窗允许折行。滑块只在同一行内插值。
 pub(crate) fn render_segmented_pill_bar<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     value: &mut T,
     options: &[(T, &str)],
 ) -> bool {
-    render_segmented_control(ui, value, options, 24.0, type_scale::CAPTION)
+    render_segmented_pill_bar_with_disabled(ui, value, options, None)
 }
 
-/// 顶栏 Tab 用的加高分段条（与 [`render_segmented_pill_bar`] 同一实现，仅尺寸不同）。
+pub(super) fn render_segmented_pill_bar_with_disabled<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    value: &mut T,
+    options: &[(T, &str)],
+    disabled: Option<(T, &str)>,
+) -> bool {
+    render_segmented_control(
+        ui,
+        value,
+        options,
+        24.0,
+        type_scale::CAPTION,
+        Segments::Natural,
+        disabled,
+    )
+}
+
+/// 窄窗横向滚动，只有选中项或布局变化时才跟随选中项，保留手动滚动位置。
+pub(crate) fn render_underline_tab_bar<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    selected: &mut T,
+    tabs: &[(T, &str, Option<String>)],
+) -> bool {
+    use super::motion::{animate_bool, sliding_indicator_x, MotionTokens};
+    if tabs.is_empty() {
+        return false;
+    }
+    let before = *selected;
+    let id = ui.next_auto_id().with("underline_tabs");
+    let width = ui.available_width();
+    ScrollArea::horizontal()
+        .min_scrolled_width(1.)
+        .id_source(id)
+        .auto_shrink([false, true])
+        .animated(super::motion::animations_enabled(ui.ctx()))
+        .show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            let origin = ui.cursor().min;
+            let bold = super::theme::semibold_font(ui.ctx(), 13.);
+            let mut items = Vec::with_capacity(tabs.len());
+            for (key, label, badge) in tabs {
+                let title = ui.painter().layout_no_wrap((*label).into(), bold.clone(), palette::TEXT_PRIMARY);
+                let badge = badge.as_ref().map(|s| {
+                    ui.painter().layout_no_wrap(s.clone(), FontId::proportional(10.5), palette::TEXT_MUTED)
+                });
+                let w = title.size().x + 20. + badge.as_ref().map_or(0., |g| g.size().x + 16.);
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.), Sense::click());
+                if resp.clicked() {
+                    *selected = *key;
+                }
+                resp.widget_info(|| WidgetInfo::selected(
+                    WidgetType::SelectableLabel, ui.is_enabled(), *key == *selected, *label,
+                ));
+                let hover = animate_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), MotionTokens::HOVER_SEC);
+                resp.on_hover_cursor(CursorIcon::PointingHand);
+                items.push((*key, rect, title, badge, hover));
+            }
+            let bottom = origin.y + 36.;
+            let right = ui.min_rect().right().max(origin.x + width);
+            ui.painter().hline(origin.x..=right, bottom - 0.5, Stroke::new(1., palette::BORDER_SUBTLE));
+            for (idx, (key, rect, title, badge, hover)) in items.into_iter().enumerate() {
+                let center_y = rect.center().y - 1.;
+                let pos = pos2(rect.left() + 10., center_y);
+                if key == *selected {
+                    let state = id.with("visible");
+                    let target = (idx, width.round(), (rect.left() - origin.x).round(), rect.width().round());
+                    if ui.data(|d| d.get_temp(state)) != Some(target) {
+                        ui.scroll_to_rect(rect, Some(Align::Center));
+                        ui.ctx().request_repaint();
+                        ui.data_mut(|d| d.insert_temp(state, target));
+                    }
+                    let (x, w) = sliding_indicator_x(
+                        ui.ctx(), id, rect.left() - origin.x + 6., rect.width() - 12., MotionTokens::TAB_SLIDE_SEC,
+                    );
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(pos2(origin.x + x, bottom - 2.), vec2(w, 2.)), 1., palette::accent(),
+                    );
+                    ui.painter().galley(pos - vec2(0., title.size().y * 0.5), title, palette::TEXT_PRIMARY);
+                } else {
+                    ui.painter().text(
+                        pos, Align2::LEFT_CENTER, title.text(), FontId::proportional(13.),
+                        lerp_color(palette::TEXT_SECONDARY, palette::TEXT_PRIMARY, hover),
+                    );
+                }
+                if let Some(g) = badge {
+                    let size = vec2(g.size().x + 10., 17.);
+                    let center = pos2(rect.right() - 10. - size.x * 0.5, center_y);
+                    ui.painter().rect_filled(Rect::from_center_size(center, size), 8.5, palette::BG_CARD_ALT);
+                    ui.painter().galley(center - g.size() * 0.5, g, palette::TEXT_MUTED);
+                }
+            }
+        });
+    });
+    before != *selected
+}
+
+/// 截图画廊仍使用原分段条作为对照。
+#[cfg(test)]
 pub(crate) fn render_segmented_tab_bar<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     value: &mut T,
     options: &[(T, &str)],
 ) -> bool {
-    render_segmented_control(ui, value, options, 28.0, type_scale::BODY)
+    render_segmented_control(
+        ui,
+        value,
+        options,
+        28.0,
+        type_scale::BODY,
+        Segments::Natural,
+        None,
+    )
+}
+
+enum Segments {
+    Natural,
+    Equal,
+    Accent,
+}
+
+pub(super) fn render_filter_segments<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    options: &[(T, &str)],
+    accent: bool,
+) -> bool {
+    let style = if accent {
+        Segments::Accent
+    } else {
+        Segments::Equal
+    };
+    render_segmented_control(ui, value, options, 23.0, type_scale::CAPTION, style, None)
 }
 
 fn render_segmented_control<T: Copy + PartialEq>(
@@ -630,68 +776,172 @@ fn render_segmented_control<T: Copy + PartialEq>(
     options: &[(T, &str)],
     item_h: f32,
     font_size: f32,
+    style: Segments,
+    disabled: Option<(T, &str)>,
 ) -> bool {
-    let mut changed = false;
+    use super::motion::{animate_bool, sliding_indicator_x, MotionTokens};
     if options.is_empty() {
         return false;
     }
-    let anim_id = segmented_anim_id(ui, options);
-    let outer_rounding = (item_h * 0.5 + 3.0).min(11.0);
-    let pill_rounding = Rounding::same(item_h * 0.5);
-
+    let before = *value;
+    let anim_id = segmented_anim_id(ui, options).with(ui.next_auto_id());
+    let accent = matches!(style, Segments::Accent);
     egui::Frame::none()
-        .fill(palette::BG_ROOT)
-        .stroke(Stroke::NONE)
-        .rounding(Rounding::same(outer_rounding))
-        .inner_margin(Margin::symmetric(3.0, 3.0))
+        .fill(palette::BG_CARD)
+        .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+        .rounding(INSET_ROUNDING)
+        .inner_margin(Margin::same(2.0))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                ui.spacing_mut().item_spacing = Vec2::splat(2.);
+                let origin = ui.max_rect().min;
+                let width = ui.available_width().max(1.);
+                let equal = ((width + 2.) / options.len() as f32 - 2.).max(1.);
+                let mut items = Vec::with_capacity(options.len());
                 for (idx, &(opt, label)) in options.iter().enumerate() {
-                    let active = *value == opt;
-                    let t = ui
-                        .ctx()
-                        .animate_bool_with_time(anim_id.with(idx), active, 0.14);
-                    let fill = lerp_color(Color32::TRANSPARENT, palette::BG_RAISED, t);
-                    let text_col = lerp_color(palette::TEXT_SECONDARY, palette::TEXT_PRIMARY, t);
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(font_size)
-                            .bold()
-                            .color(text_col),
-                    )
-                    .fill(fill)
-                    .stroke(Stroke::NONE)
-                    .rounding(pill_rounding)
-                    .min_size(Vec2::new(0.0, item_h));
-                    let resp = ui.add(btn);
-                    if resp.hovered() && !active {
-                        ui.painter().rect_filled(
-                            resp.rect,
-                            pill_rounding,
-                            palette::tint(Color32::WHITE, 10),
+                    let limit = if matches!(style, Segments::Natural) {
+                        width
+                    } else {
+                        equal
+                    };
+                    let galley = WidgetText::from(RichText::new(label).size(font_size).bold())
+                        .into_galley(
+                            ui,
+                            Some(TextWrapMode::Truncate),
+                            (limit - 6.).max(1.),
+                            TextStyle::Button,
                         );
-                    }
-                    if t > 0.05 && resp.rect.width() > 20.0 {
-                        ui.painter().line_segment(
-                            [
-                                Pos2::new(resp.rect.min.x + 8.0, resp.rect.min.y + 1.0),
-                                Pos2::new(resp.rect.max.x - 8.0, resp.rect.min.y + 1.0),
-                            ],
-                            Stroke::new(
-                                1.0,
-                                palette::SPECULAR_TOP.linear_multiply(t),
-                            ),
+                    let w = if matches!(style, Segments::Natural) {
+                        (galley.size().x + 20.).min(width)
+                    } else {
+                        equal.min(ui.available_size_before_wrap().x.max(1.))
+                    };
+                    let reason = disabled.filter(|(key, _)| *key == opt);
+                    let sense = if reason.is_some() { Sense::hover() } else { Sense::click() };
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, item_h), sense);
+                    if let Some((_, hint)) = reason {
+                        resp.on_hover_text(hint);
+                        ui.painter().galley_with_override_text_color(
+                            rect.center() - galley.size() * 0.5, galley, palette::TEXT_MUTED,
                         );
+                        continue;
                     }
-                    if resp.clicked() && !active {
+                    let id = anim_id.with(idx);
+                    let hover = animate_bool(
+                        ui.ctx(),
+                        id.with("hover"),
+                        resp.hovered(),
+                        MotionTokens::HOVER_SEC,
+                    );
+                    let press = animate_bool(
+                        ui.ctx(),
+                        id.with("press"),
+                        resp.is_pointer_button_down_on(),
+                        MotionTokens::PRESS_SEC,
+                    );
+                    if resp.clicked() {
                         *value = opt;
-                        changed = true;
                     }
+                    resp.widget_info(|| {
+                        WidgetInfo::selected(
+                            WidgetType::SelectableLabel,
+                            ui.is_enabled(),
+                            *value == opt,
+                            label,
+                        )
+                    });
+                    resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let rect = rect.shrink(press * 0.8);
+                    if hover > 0. {
+                        ui.painter().rect_filled(
+                            rect,
+                            4.,
+                            palette::tint(palette::BG_HOVER, (255. * hover) as u8),
+                        );
+                    }
+                    items.push((opt, rect, galley, hover));
+                }
+
+                if let Some((_, selected, _, _)) = items.iter().find(|item| item.0 == *value) {
+                    // 实色筛选与前景色同步切换，避免滑动中途出现低对比度文字。
+                    let (indicator, fill) = if accent {
+                        (*selected, palette::accent())
+                    } else {
+                        let row = ((selected.top() - origin.y) / (item_h + 2.)).round() as i32;
+                        let (x, w) = sliding_indicator_x(
+                            ui.ctx(),
+                            anim_id.with(("slider", row)),
+                            selected.left() - origin.x,
+                            selected.width(),
+                            MotionTokens::TAB_SLIDE_SEC,
+                        );
+                        let w = w.min(width);
+                        let pos = pos2(origin.x + x.clamp(0., width - w), selected.top());
+                        (
+                            Rect::from_min_size(pos, vec2(w, selected.height())),
+                            palette::BG_RAISED,
+                        )
+                    };
+                    ui.painter().rect_filled(indicator, 4., fill);
+                }
+                for (opt, rect, galley, hover) in items {
+                    let fg = if *value == opt {
+                        if accent {
+                            palette::on_accent_text()
+                        } else {
+                            palette::TEXT_PRIMARY
+                        }
+                    } else {
+                        lerp_color(palette::TEXT_SECONDARY, palette::TEXT_PRIMARY, hover)
+                    };
+                    ui.painter().galley_with_override_text_color(
+                        rect.center() - galley.size() * 0.5,
+                        galley,
+                        fg,
+                    );
                 }
             });
         });
-    changed
+    *value != before
+}
+
+/// 右侧对局列表开关。窄竖栏的位置在展开与收起时保持不变。
+pub(crate) fn paint_right_panel_toggle_btn(ui: &mut Ui, lang: UiLang, expanded: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.), Sense::click());
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(Id::new("right_panel_toggle_rect"), rect);
+    });
+    let color = if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 4., palette::BG_HOVER);
+        palette::TEXT_PRIMARY
+    } else {
+        palette::TEXT_SECONDARY
+    };
+    let icon = Rect::from_center_size(rect.center(), vec2(15., 13.));
+    let stroke = Stroke::new(1.3, color);
+    ui.painter().rect_stroke(icon, 2., stroke);
+    ui.painter()
+        .vline(icon.right() - 5., icon.y_range(), stroke);
+    let hint = if expanded {
+        tr(lang, "收起对局列表", "Hide runs")
+    } else {
+        tr(lang, "展开对局列表", "Show runs")
+    };
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hint)
+}
+
+pub(crate) fn paint_crosshair_brand_mark(painter: &Painter, rect: Rect, bg_color: Color32) {
+    let c = rect.center();
+    let unit = rect.width().min(rect.height()) / 18.;
+    let stroke = Stroke::new(1.2 * unit, palette::contrast_text_on(bg_color));
+    painter.rect_filled(rect, 4. * unit, bg_color);
+    painter.circle_stroke(c, 4.6 * unit, stroke);
+    for dir in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
+        painter.line_segment([c + dir * (3. * unit), c + dir * (7. * unit)], stroke);
+    }
 }
 
 pub(crate) fn draw_mini_line_chart(
@@ -1250,8 +1500,7 @@ fn render_section_card_with_badge_impl(
 
 /// 渲染一枚小徽章，返回其 [`egui::Response`] 以便调用方追加 `on_hover_text` 说明。
 ///
-/// Apple 化改造：**去掉 1px 描边**，改为 16% 透明度的语义色底 + 语义色文字，
-/// 在卡片内不再形成「盒子套盒子」的实线框。
+/// 文字使用语义色，背景使用同色薄底。
 pub(crate) fn render_mini_pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     let bg = palette::tint(color, 44);
     egui::Frame::none()
@@ -1585,7 +1834,7 @@ pub(crate) fn render_empty_state(
                                         ))
                                         .size(type_scale::BODY)
                                         .bold()
-                                        .color(palette::TEXT_DARK),
+                                        .color(palette::on_accent_text()),
                                     )
                                     .fill(palette::accent())
                                     .stroke(Stroke::NONE)
@@ -2195,6 +2444,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn underline_tab_selects_by_badge_and_slides_without_expanding_the_panel() {
+        let ctx = Context::default();
+        let tabs = [(0, "Heatmap", Some("Misses 12".into())), (1, "Replay", Some("3D".into()))];
+        let mut selected = 0;
+        let mut target = Pos2::ZERO;
+        let mut positions = Vec::new();
+        for (i, time) in [0., 1., 1.09, 1.25, 2.].into_iter().enumerate() {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(if i == 4 { 156. } else { 460. }, 90.))),
+                time: Some(time),
+                ..Default::default()
+            };
+            if i == 1 {
+                input.events.push(Event::PointerMoved(target));
+                for pressed in [true, false] {
+                    input.events.push(Event::PointerButton {
+                        pos: target, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                    });
+                }
+            }
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let width = ui.available_width();
+                    assert_eq!(render_underline_tab_bar(ui, &mut selected, &tabs), i == 1);
+                    assert!(ui.min_rect().width() <= width + 1.);
+                });
+            });
+            for shape in out.shapes {
+                match shape.shape {
+                    Shape::Text(t) if t.galley.text() == "3D" => target = t.pos + t.galley.size() * 0.5,
+                    Shape::Rect(r) if r.fill == palette::accent() && r.rect.height() == 2. => {
+                        positions.push(r.rect.left());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(selected, 1);
+        assert_eq!(positions.len(), 5);
+        assert!(positions[0] < positions[2] && positions[2] < positions[3]);
+    }
+
+    #[test]
+    fn segmented_motion_tracks_selection_without_idle_repaints() {
+        let ctx = egui::Context::default();
+        let mut left = 0.;
+        let mut mid = 0.;
+        for (frame, time) in [0., 1., 1.09, 1.25, 2., 3., 4.].into_iter().enumerate() {
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    crate::gui::motion::sync_context_config(ctx, frame < 6);
+                    let mut value = (1..6).contains(&frame);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_segmented_tab_bar(ui, &mut value, &[(false, "A"), (true, "Longer")]);
+                    });
+                },
+            );
+            let slider = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Rect(r) if r.fill == palette::BG_RAISED => Some(r.rect),
+                    _ => None,
+                })
+                .unwrap();
+            match frame {
+                0 => left = slider.left(),
+                2 => mid = slider.left(),
+                3 => assert!(left < mid && mid < slider.left()),
+                6 => assert_eq!(slider.left(), left),
+                _ => {}
+            }
+            if frame >= 5 {
+                assert_eq!(
+                    out.viewport_output[&ViewportId::ROOT].repaint_delay,
+                    std::time::Duration::MAX
+                );
+            }
+        }
+    }
+
+    #[test]
     fn tracking_text_distinguishes_missing_from_measured_zero() {
         let mut t = TrackingAnalysis {
             applicable: true,
@@ -2206,6 +2541,54 @@ mod tests {
         t.reversal_reaction_latency_ms_avg = 152.0;
         assert_eq!(tracking_gain_text(&t), "0.000x");
         assert_eq!(tracking_reversal_text(&t), "152.0 ms");
+    }
+
+    #[test]
+    fn test_kpi_pb_preserves_compare_row_and_card_bounds() {
+        use crate::gui::celebration::{CelebrationMode, CelebrationPlayback};
+        use crate::gui::official_history::RunId;
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+        let playback = CelebrationPlayback::start_at(
+            RunId::Telemetry("live.json".into()), CelebrationMode::PersonalBest, 0.,
+        );
+        let frame = playback.sample(1.);
+        for title in ["官方分数 (Score)", "Official Score"] {
+            let mut bounds = [Rect::NOTHING; 2];
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(330.);
+                    ui.columns(2, |cols| {
+                        for (i, col) in cols.iter_mut().enumerate() {
+                            bounds[i] = render_kpi_card_emphasized(
+                                col, title, ("11372.5", "Kills 299"), palette::GOLD,
+                                Some(("vs +52.5", palette::PACE_GREEN)), None, true,
+                                (i == 0).then_some((&frame, 1234.5)),
+                            ).rect;
+                        }
+                    });
+                });
+            });
+            assert_eq!(bounds[0].size(), bounds[1].size());
+            assert!(bounds[0].right() < bounds[1].left());
+            let (mut badges, mut comparisons, mut scores) = (0, 0, 0);
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    let rect = t.galley.rect.translate(t.pos.to_vec2());
+                    assert!(bounds.iter().any(|b| b.expand(1.).contains_rect(rect)));
+                    match t.galley.text() {
+                        "PB +1234.50" => {
+                            assert!(bounds[0].contains_rect(rect));
+                            badges += 1;
+                        }
+                        "vs +52.5" => comparisons += 1,
+                        "11372.5" => scores += 1,
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!((badges, comparisons, scores), (1, 2, 2));
+        }
     }
 
     #[test]

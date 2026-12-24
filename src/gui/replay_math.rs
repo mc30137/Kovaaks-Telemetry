@@ -279,6 +279,7 @@ pub struct ReplaySequence {
     pub trace_2d_events: Vec<TraceEventPoint2D>,
     /// 按击杀事件分段计算的 2D 轨迹形态分析结果
     pub trace_2d_kills: Vec<KillTraceSegment2D>,
+    pub(crate) view_speed: super::official_detail::view_speed::ViewSpeed,
     pub(crate) performance: ReplayPerformance,
     pub(crate) source_start_ms: Option<u32>,
     pub(crate) spatial_overlay: crate::gui::replay_spatial_overlay::SpatialShotOverlayData,
@@ -708,6 +709,7 @@ impl ReplaySequence {
             trace_2d_bounds,
             trace_2d_events,
             trace_2d_kills,
+            view_speed: super::official_detail::view_speed::from_replay(replay),
             performance: ReplayPerformance::default(),
             source_start_ms: replay.source_start_ms,
             spatial_overlay,
