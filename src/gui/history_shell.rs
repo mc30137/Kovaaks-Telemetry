@@ -1029,6 +1029,41 @@ fn score_fraction(row: &HistoryRunRow, max_score: f32) -> Option<f32> {
     }
 }
 
+/// A folded row can wrap at high DPI, so measure it once rather than assuming
+/// a fixed height. Reserve its exact layout when offscreen. Keep at most one
+/// entry per drawer slot, and never skip a visible row or a selection animation.
+fn render_measured_drawer_row(
+    ui: &mut egui::Ui, slot: usize, lang: UiLang, row: &HistoryRunRow,
+    selected: bool, best: Option<usize>, max_score: f32,
+) -> egui::Response {
+    let width = ui.available_width();
+    let slot_id = ui.make_persistent_id(("drawer-measured-row", slot));
+    let key = egui::Id::new((
+        &row.id, &row.scenario_name, &row.date_label, row.badge.short_label(false),
+        row.score.to_bits(), row.accuracy_pct.map(f32::to_bits),
+        score_fraction(row, max_score).is_some(), best, lang == UiLang::Zh,
+        width.to_bits(), ui.ctx().pixels_per_point().to_bits(),
+    ));
+    let id = ui.make_persistent_id(("drawer-row", &row.id));
+    let folded = super::motion::animate_bool(ui.ctx(), id.with("details"), selected,
+        super::motion::MotionTokens::SELECTION_SEC) == 0.0 && !selected;
+    if folded {
+        let old = ui.ctx().data(|d| d.get_temp::<(egui::Id, f32)>(slot_id));
+        if let Some((_, h)) = old.filter(|(k, _)| *k == key) {
+            let size = Vec2::new(width, h);
+            let rect = Rect::from_min_size(ui.next_widget_position(), size);
+            if !rect.intersects(ui.clip_rect().expand(12.0)) {
+                return ui.allocate_exact_size(size, Sense::hover()).1;
+            }
+        }
+    }
+    let resp = render_drawer_run_row(ui, lang, row, selected, best, max_score);
+    if folded {
+        ui.ctx().data_mut(|d| d.insert_temp(slot_id, (key, resp.rect.height())));
+    }
+    resp
+}
+
 fn render_drawer_run_row(
     ui: &mut egui::Ui,
     lang: UiLang,
@@ -1382,7 +1417,7 @@ pub(crate) fn render_history_right_drawer(
 
             let max_score = visible_score_max(&filtered);
             ui.spacing_mut().item_spacing.y = 4.;
-            for row in filtered.iter().take(DRAWER_MAX_VISIBLE_ROWS) {
+            for (slot, row) in filtered.iter().take(DRAWER_MAX_VISIBLE_ROWS).enumerate() {
                 let is_selected = state.selected_run_id.as_ref() == Some(&row.id);
                 let best_win = sector_bests.get(&row.id).and_then(|hls| {
                     let hl = if is_selected {
@@ -1392,7 +1427,7 @@ pub(crate) fn render_history_right_drawer(
                     };
                     hl.map(|h| h.window_sec)
                 });
-                let resp = render_drawer_run_row(ui, lang, row, is_selected, best_win, max_score);
+                let resp = render_measured_drawer_row(ui, slot, lang, row, is_selected, best_win, max_score);
                 if resp.clicked() {
                     *action_out = Some(HistoryShellAction::SelectRun(row.id.clone()));
                 }
@@ -2003,6 +2038,38 @@ pub(crate) mod tests {
         assert_eq!(empty_kpi.total, 0);
         assert!(empty_kpi.avg_score.is_none());
         assert!(empty_kpi.avg_accuracy.is_none());
+    }
+
+    #[test]
+    #[ignore = "offline drawer workload; print empirical cold/warm times with --nocapture"]
+    fn measure_ui_v2_history_drawer() {
+        use std::time::Instant;
+        for n in [250, 2_000, 10_000] {
+            let rows: Vec<_> = (0..n).map(|i| mk_row(
+                RunId::Official(format!("synthetic-{i}")), "Synthetic",
+                i as u64 + 1, i as f32 + 1., DisplaySourceBadge::OfficialCsv
+            )).collect();
+            let ctx = egui::Context::default();
+            super::super::motion::sync_context_config(&ctx, false);
+            let mut state = HistoryShellState::default();
+            let mut costs = Vec::new();
+            for i in 0..16 {
+                let now = Instant::now();
+                let out = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(320., 840.))),
+                    time: Some(i as f64 / 60.), ..Default::default()
+                }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
+                    render_history_right_drawer(ui, UiLang::En, &rows, &DualPbSummary::default(),
+                        &mut state, &Default::default(), &mut None);
+                }); });
+                assert!(!out.shapes.is_empty());
+                costs.push(now.elapsed().as_secs_f64() * 1000.);
+            }
+            let cold = costs[0];
+            let mut warm = costs[2..].to_vec();
+            warm.sort_by(f64::total_cmp);
+            println!("UI_V2_DRAWER n={n} cold_ms={cold:.3} warm_median_ms={:.3} warm_max_ms={:.3} cap={DRAWER_MAX_VISIBLE_ROWS}", warm[warm.len()/2], warm[warm.len()-1]);
+        }
     }
 
     #[test]

@@ -2433,16 +2433,16 @@ impl KovaaksCoachApp {
                                         self.replay_compact_header_override = Some(false);
                                     }
                                     let mut label = format!(
-                                        "Score {:.1}  ·  Acc {:.1}%  ·  {} {}",
-                                        report.session_meta.integrity_check.official_score,
-                                        report.overall_summary.accuracy_pct,
+                                        "Score {}  ·  Acc {}  ·  {} {}",
+                                        super::data::measured_score(&report.session_meta.integrity_check).map_or_else(|| "—".into(), |v| format!("{v:.1}")),
+                                        super::data::evidenced_accuracy(report).map_or_else(|| "—".into(), |v| format!("{v:.1}%")),
                                         report.overall_summary.kills_total,
                                         tr(lang, "击杀", "kills")
                                     );
                                     if let Some(c) = &self.compare_report {
                                         label.push_str(&format!(
-                                            "  ·  vs {:.1}",
-                                            c.session_meta.integrity_check.official_score
+                                            "  ·  vs {}",
+                                            super::data::measured_score(&c.session_meta.integrity_check).map_or_else(|| "—".into(), |v| format!("{v:.1}"))
                                         ));
                                     }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

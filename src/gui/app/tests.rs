@@ -2988,9 +2988,18 @@ fn generate_ui_v2_full_app_screenshots() {
         .unwrap_or_else(|_| std::env::temp_dir().join("kovaaks_v2_full"));
     std::fs::create_dir_all(&out_dir).expect("创建截图输出目录");
 
-    let sessions_dir = std::env::var("KVK_V2_SESSIONS_DIR")
-        .map(PathBuf::from)
-        .expect("需设置 KVK_V2_SESSIONS_DIR 指向隔离副本目录");
+    // An explicitly requested isolated corpus is never modified. Otherwise
+    // generate a self-contained synthetic telemetry + replay + official curve.
+    let tmp = crate::temp_util::StagingTempDir::with_prefix("kvk-screen-").unwrap();
+    let external = std::env::var_os("KVK_V2_SESSIONS_DIR").map(PathBuf::from);
+    let sessions_dir = external.clone().unwrap_or_else(|| tmp.path().join("sessions"));
+    let synthetic = if external.is_none() {
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let p = b7_write_session(&sessions_dir, "Pasu", 50.0, true);
+        let perf = tmp.path().join("synthetic.perf");
+        std::fs::write(&perf, crate::collector::perf_watcher::tests::build_sector_perf(1_765_400_000_000, 5, 105.0, 25)).unwrap();
+        Some((p, perf))
+    } else { None };
 
     let ctx = egui::Context::default();
     let shared = Arc::new(Mutex::new(AppSharedState::default()));
@@ -3002,6 +3011,14 @@ fn generate_ui_v2_full_app_screenshots() {
     app.nav_collapsed = false;
     app.history_shell.right_drawer_collapsed = false;
     app.refresh_sessions();
+
+    if let Some((path, perf)) = synthetic {
+        let mut row = b7_mk_row(RunId::Telemetry(path), "Pasu", 1_765_400_000_000, 105.);
+        row.evidence.perf_path = Some(perf);
+        row.capabilities = crate::gui::official_history::compute_capabilities(row.badge, &row.evidence);
+        app.history_rows = vec![row];
+    }
+    assert!(!app.history_rows.is_empty(), "screenshots require a loaded training fixture");
 
     // 尽量选中带回放侧车的最新对局
     if let Some(id) = app
@@ -3025,7 +3042,7 @@ fn generate_ui_v2_full_app_screenshots() {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, logical)),
             events,
-            time: Some(12.0),
+            time: Some(ctx.frame_nr() as f64 / 60.),
             ..Default::default()
         };
         let out = ctx.run(input, |ctx| {
@@ -3153,8 +3170,7 @@ fn generate_ui_v2_full_app_screenshots() {
                         size_px: Vec2,
                         zoom: f32,
                         scroll_delta_y: f32| {
-        let _ = run_full_frame(ctx, app, size_px, zoom, Vec::new());
-        let _ = run_full_frame(ctx, app, size_px, zoom, Vec::new());
+        for _ in 0..15 { let _ = run_full_frame(ctx, app, size_px, zoom, Vec::new()); }
         let (out, logical) = if scroll_delta_y.abs() > 0.1 {
             let events = vec![
                 egui::Event::PointerMoved(Pos2::new((size_px.x / zoom) * 0.45, size_px.y / zoom * 0.5)),
@@ -3165,6 +3181,7 @@ fn generate_ui_v2_full_app_screenshots() {
                 },
             ];
             let _ = run_full_frame(ctx, app, size_px, zoom, events);
+            for _ in 0..24 { let _ = run_full_frame(ctx, app, size_px, zoom, Vec::new()); }
             run_full_frame(ctx, app, size_px, zoom, Vec::new())
         } else {
             run_full_frame(ctx, app, size_px, zoom, Vec::new())

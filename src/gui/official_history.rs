@@ -354,19 +354,26 @@ pub(crate) fn merge_history_rows(
     // 2) 弱匹配：仅对未强匹配记录按 (场景名, ±15s, ±0.5 分) 做唯一 1:1 兜底；歧义保留独立
     let mut t_candidates_for_o: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut o_candidates_for_t: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Look up only the matching scenario and time band. Still collect every
+    // candidate in both directions: two plausible matches remain ambiguous.
+    let mut by_scenario: HashMap<&str, Vec<(u64, usize)>> = HashMap::new();
+    for (idx, rec) in official.iter().enumerate().filter(|(idx, _)| !used_official[*idx]) {
+        by_scenario.entry(&rec.scenario_key).or_default().push((rec.epoch_ms, idx));
+    }
+    for entries in by_scenario.values_mut() { entries.sort_unstable(); }
     for (t_idx, entry) in telemetry.iter().enumerate() {
         if attached_official[t_idx].is_some() || entry.is_synthetic {
             continue;
         }
         let t_key = normalize_scenario_key(&entry.scenario_name);
-        for (o_idx, rec) in official.iter().enumerate() {
-            if used_official[o_idx] || rec.scenario_key != t_key {
-                continue;
-            }
-            if entry.epoch_ms.abs_diff(rec.epoch_ms) <= WEAK_MATCH_TIME_TOLERANCE_MS
-                && (entry.official_score - rec.summary.official_score).abs()
-                    <= WEAK_MATCH_SCORE_TOLERANCE
-            {
+        let Some(candidates) = by_scenario.get(t_key.as_str()) else { continue };
+        let start = entry.epoch_ms.saturating_sub(WEAK_MATCH_TIME_TOLERANCE_MS);
+        let end = entry.epoch_ms.saturating_add(WEAK_MATCH_TIME_TOLERANCE_MS);
+        let lo = candidates.partition_point(|&(at, _)| at < start);
+        let hi = candidates.partition_point(|&(at, _)| at <= end);
+        for &(_, o_idx) in &candidates[lo..hi] {
+            let rec = &official[o_idx];
+            if (entry.official_score - rec.summary.official_score).abs() <= WEAK_MATCH_SCORE_TOLERANCE {
                 t_candidates_for_o.entry(o_idx).or_default().push(t_idx);
                 o_candidates_for_t.entry(t_idx).or_default().push(o_idx);
             }
@@ -408,7 +415,7 @@ pub(crate) fn merge_history_rows(
             date_label: entry.date_label.clone(),
             date_day: entry.date_day.clone(),
             score: entry.official_score,
-            accuracy_pct: Some(entry.accuracy_pct),
+            accuracy_pct: (!entry.is_empty_run && (0.0..=100.0).contains(&entry.accuracy_pct)).then_some(entry.accuracy_pct),
             kills_total: Some(entry.kills_total),
             avg_ttk_ms: (entry.avg_ttk_ms > 0.0).then_some(entry.avg_ttk_ms),
             duration_sec: (entry.duration_sec > 0.0).then_some(entry.duration_sec),

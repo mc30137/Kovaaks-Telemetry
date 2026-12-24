@@ -424,10 +424,12 @@ fn dock(
         palette::BG_DOCK,
     );
     for (i, s) in r.sectors.iter().enumerate() {
-        let rect = Rect::from_min_size(
-            outer.min + vec2(super::CURVE_AXIS_LEFT + i as f32 * cell, 0.),
-            vec2(cell, height),
-        );
+        let plot_width = 3. * cell;
+        let total = r.sectors[2].end.max(1) as f32;
+        let x = |sec: usize| outer.left() + super::CURVE_AXIS_LEFT + plot_width * (sec as f32 / total).clamp(0., 1.);
+        let rect = Rect::from_min_max(pos2(x(s.start), outer.top()), pos2(x(s.end), outer.bottom()));
+        let cell = rect.width();
+        if cell <= 0. { continue; }
         let id = ui.make_persistent_id(("sector-update", i));
         let resp = ui
             .interact(rect, id, egui::Sense::click())

@@ -2052,7 +2052,6 @@ pub(crate) fn aggregate_same_scenario_reports(
 
     let agg_accuracy_pct = if accuracy_shots > 0 {
         (accuracy_hits as f64 * 100.0 / accuracy_shots as f64) as f32
-
     } else {
         0.0
     };
@@ -3383,6 +3382,22 @@ mod advanced_aggregation_tests {
         );
         r.tracking_analysis.directional_8way.as_mut().unwrap().e = slow;
         assert_eq!(resolve_crosshair_angular_speed_deg_s(&r, None), None);
+    }
+
+    #[test]
+    fn missing_score_and_invalid_denominators_are_not_measurements() {
+        let mut ic = crate::types::IntegrityCheck::default();
+        assert_eq!(measured_score(&ic), None);
+        ic.perf_file_matched = true;
+        assert_eq!(measured_score(&ic), Some(0.));
+        ic.official_score = -2.;
+        assert_eq!(measured_score(&ic), Some(-2.));
+        ic.official_score = f32::NAN;
+        assert_eq!(measured_score(&ic), None);
+        ic.official_shots_fired = 2; ic.official_shots_hit = 3;
+        assert_eq!(hit_evidence(&ic), None);
+        ic.telemetry_shots_fired = 5;
+        assert_eq!(hit_evidence(&ic), Some((0, 5)));
     }
 
     #[test]

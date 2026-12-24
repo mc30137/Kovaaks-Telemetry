@@ -77,6 +77,28 @@ jobs:
         shell: pwsh
         run: ./scripts/qa_gate.ps1 -ReleaseBuild
 
+      - name: UI v2 synthetic visual and history workload
+        if: github.ref == 'refs/heads/feat/ui-v2-prototype-upgrade' && contains(github.event.head_commit.message, '[final-qa]')
+        shell: pwsh
+        run: |
+          $env:KVK_V2_VERIFY_DIR = Join-Path $env:RUNNER_TEMP 'kvk-v2-synthetic'
+          cargo test --locked --lib generate_ui_v2_full_app_screenshots -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $png = @(Get-ChildItem $env:KVK_V2_VERIFY_DIR -Filter '*.png')
+          if ($png.Count -ne 14) { throw "Expected 14 visual states, got $($png.Count)" }
+          $unique = @($png | Get-FileHash | Select-Object -ExpandProperty Hash -Unique)
+          if ($unique.Count -ne 14) { throw 'Two named visual states rendered exactly the same image' }
+          cargo test --locked --lib measure_ui_v2_history_drawer -- --ignored --nocapture
+
+      - name: Keep synthetic UI v2 review images
+        if: github.ref == 'refs/heads/feat/ui-v2-prototype-upgrade' && contains(github.event.head_commit.message, '[final-qa]')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-v2-synthetic-${{ github.sha }}
+          path: ${{ runner.temp }}/kvk-v2-synthetic/*.png
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Package Windows x64 release
         if: github.event_name == 'workflow_dispatch' && inputs.package_release
         shell: pwsh

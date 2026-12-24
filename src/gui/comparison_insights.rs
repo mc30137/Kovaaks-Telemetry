@@ -1214,9 +1214,12 @@ mod tests {
         h2.path = PathBuf::from("h2.json");
         h2.epoch_ms -= 1000;
 
+        let mut later = sample_summary_entry(5.0, 3, 1500.0, 60.0, -30.0);
+        later.epoch_ms += 10_000;
+        later.path = PathBuf::from("future.json");
         let (conclusions, subtitle) = compute_scenario_history_conclusions(
             &cur_rep,
-            &[cur_entry.clone(), synth, h1, h2],
+            &[later, cur_entry.clone(), synth, h1, h2],
             Some(cur_entry.path.as_path()),
             false,
             UiLang::Zh,

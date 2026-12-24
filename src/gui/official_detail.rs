@@ -1445,7 +1445,7 @@ fn paint_perf_curve_canvas(
     // Neutral bracket + light backdrop, drawn underneath both data series.
     // Edges straddle bucket centers; even a single last-second record stays visible.
     {
-        if let Some((a, b)) = focus.filter(|(a, b)| a < b && *b <= span_sec as usize) {
+        if let Some((a, b)) = focus.filter(|(a, b)| a < b && (*b as f64) <= axis_time + 1e-6) {
             let (x0, x1) = (boundary(a), boundary(b));
             let band = Rect::from_min_max(Pos2::new(x0, plot.top()), Pos2::new(x1, plot.bottom()));
             let entry = motion::ease_out_cubic(motion::reveal_progress(
