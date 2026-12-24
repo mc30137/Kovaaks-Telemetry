@@ -3578,3 +3578,6 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod count_corpus_tests;

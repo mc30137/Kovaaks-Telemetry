@@ -58,6 +58,7 @@ pub(crate) enum LocalFallbackReason {
         invalid_ms: u32,
         duration_ms: u32,
     },
+    SegmentBoundsMismatch,
     NonMonotonicOrAsyncOverflow,
     KillClockMismatch,
     InsufficientOfficialBins,
@@ -118,6 +119,11 @@ impl LocalFallbackReason {
                     "Too many local capture gaps ({invalid_ms}/{duration_ms}ms); fell back to official .perf"
                 ),
             },
+            Self::SegmentBoundsMismatch => tr(
+                lang,
+                "采样段起止与实际记录不符，已回退官方 .perf",
+                "Local segment bounds do not match recorded samples; fell back to official .perf",
+            ).into(),
             Self::NonMonotonicOrAsyncOverflow => tr(
                 lang,
                 "本地计数非单调或命中超前未在 120ms 内收敛，已回退官方 .perf",
@@ -126,7 +132,7 @@ impl LocalFallbackReason {
             .into(),
             Self::KillClockMismatch => tr(
                 lang,
-                "击杀时间戳对钟未通过（误差超限），已回退官方 .perf",
+                "击杀时间戳不完整或对钟误差超限，已回退官方 .perf",
                 "Kill-timestamp clock alignment failed; fell back to official .perf",
             )
             .into(),
@@ -280,8 +286,13 @@ fn validate_segments(timeline: &LocalCountTimeline) -> Result<(), LocalFallbackR
     let mut expected_base_hit = 0u64;
     let mut prev_end = 0u32;
     for (idx, seg) in timeline.segments.iter().enumerate() {
-        if seg.samples.is_empty() || seg.start_ms > seg.end_ms {
-            return Err(LocalFallbackReason::NonMonotonicOrAsyncOverflow);
+        // 稀疏段的起止必须由实际锚点见证；不向缺证的尾端推演轨迹。
+        if seg.start_ms > seg.end_ms
+            || seg.end_ms > timeline.duration_ms
+            || seg.samples.first().is_none_or(|s| s.0 != seg.start_ms || s.1 != 0 || s.2 != 0)
+            || seg.samples.last().is_none_or(|s| s.0 != seg.end_ms)
+        {
+            return Err(LocalFallbackReason::SegmentBoundsMismatch);
         }
         if idx > 0 && seg.start_ms < prev_end {
             return Err(LocalFallbackReason::NonMonotonicOrAsyncOverflow);
@@ -548,7 +559,7 @@ fn verify_counter_correlation(
     Ok(best_delta as i16)
 }
 
-fn align_rate_window_for_held(
+fn align_count_window(
     timeline: &LocalCountTimeline,
     mut ra: f64,
     mut rb: f64,
@@ -703,9 +714,13 @@ fn project_local_counts(
             let cum_h =
                 u64::from(timeline.opening_baseline.hit) + u64::from(seg.base_hit) + rh;
             let t_s = to_axis_s(t_ms);
-            if cum_f > 0 && cum_h <= cum_f {
+            let t_in_held = timeline.held_spans.iter().any(|&[lo, hi]| {
+                f64::from(lo) < t_ms && t_ms < f64::from(hi)
+            });
+            if cum_f > 0 && cum_h <= cum_f && !t_in_held {
                 cumulative.push((t_s, Some(100.0 * cum_h as f64 / cum_f as f64)));
-            } else if i == 0 && !cumulative.is_empty() {
+            } else if !cumulative.is_empty() {
+                // 读数保持或异步未收敛，不能把上次有效值画成这一刻的新测量。
                 cumulative.push((t_s, None));
             }
 
@@ -718,7 +733,12 @@ fn project_local_counts(
                     .max(eff_lo);
                 (start, start + ACCURACY_BASE_MS)
             };
-            let (mut df, mut dh) = seg_delta(seg, a_ms, b_ms);
+            // 保持段内无法定位计数跳变：与射速共用真实窗口端点，显示实际跨度。
+            let aligned = |a, b| align_count_window(timeline, a, b, eff_lo, eff_hi);
+            let nominal = |a,b| aligned(a,b).filter(|(x,y)| y-x <= ACCURACY_MAX_MS+EPS);
+            let mut window = nominal(a_ms, b_ms);
+            let read = |w: Option<(f64,f64)>| w.map_or((0,0), |(a,b)| seg_delta(seg,a,b));
+            let (mut df, mut dh) = read(window);
             if df < ACCURACY_TARGET_SHOTS && seg_len > ACCURACY_BASE_MS {
                 let want = ACCURACY_MAX_MS.min(seg_len);
                 let mut start = (t_ms - 0.5 * want).min(eff_hi - want).max(eff_lo);
@@ -730,27 +750,30 @@ fn project_local_counts(
                 }
                 a_ms = start;
                 b_ms = end;
-                let (nf, nh) = seg_delta(seg, a_ms, b_ms);
-                df = nf;
-                dh = nh;
+                window = nominal(a_ms, b_ms);
+                (df, dh) = read(window);
             }
+            if let Some((a,b)) = window { a_ms=a; b_ms=b; }
             // Refinement #4: delayed-hit ΔHit > ΔFired -> expand left boundary up to 250ms first.
             if dh > df {
                 let limit_lo = (a_ms - DELAYED_HIT_EXPAND_MS).max(eff_lo);
                 let mut try_lo = a_ms;
                 while try_lo > limit_lo + EPS && dh > df {
                     try_lo = (try_lo - 10.0).max(limit_lo);
-                    let (nf, nh) = seg_delta(seg, try_lo, b_ms);
-                    df = nf;
-                    dh = nh;
-                    a_ms = try_lo;
+                    let Some((a,b)) = aligned(try_lo,b_ms) else { break };
+                    if a < limit_lo - EPS { break; }
+                    (df,dh) = seg_delta(seg,a,b);
+                    a_ms=a;
+                    try_lo=a;
                 }
             }
             let acc_overlaps_held = timeline
                 .held_spans
                 .iter()
                 .any(|&[h0, h1]| a_ms < h1 as f64 - EPS && b_ms > h0 as f64 + EPS);
-            let quality = if dh > df {
+            let quality = if window.is_none() {
+                CountQuality::Missing
+            } else if dh > df {
                 CountQuality::InvalidCounts
             } else if df == 0 {
                 if !acc_overlaps_held && b_ms - a_ms >= NO_FIRE_MIN_SPAN_MS - EPS {
@@ -778,7 +801,7 @@ fn project_local_counts(
                     .min(eff_hi - RATE_WINDOW_MS)
                     .max(eff_lo);
                 let r_end = r_start + RATE_WINDOW_MS;
-                match align_rate_window_for_held(timeline, r_start, r_end, eff_lo, eff_hi) {
+                match align_count_window(timeline, r_start, r_end, eff_lo, eff_hi) {
                     None => (None, to_axis_s(r_start), to_axis_s(r_end)),
                     Some((ra, rb)) => {
                         let (rf, _) = seg_delta(seg, ra, rb);
@@ -786,10 +809,6 @@ fn project_local_counts(
                             .held_spans
                             .iter()
                             .any(|&[h0, h1]| ra < h1 as f64 - EPS && rb > h0 as f64 + EPS);
-                        let t_in_held = timeline
-                            .held_spans
-                            .iter()
-                            .any(|&[h0, h1]| (h0 as f64) < t_ms && t_ms < (h1 as f64));
                         let r = if rf == 0 && (overlaps_held || t_in_held) {
                             None
                         } else {
@@ -943,10 +962,11 @@ pub(crate) fn verify_and_project(
     validate_segments(timeline)?;
 
     // Tier 1 (kill-anchored) when official verified kill timestamps are available (>= 3).
-    let (tier, offset_ms) = if official.official_kills_verified
-        && official.official_kills >= 3
-        && official.csv_kill_timestamps_ms.len() >= 3
-    {
+    let (tier, offset_ms) = if official.official_kills_verified && official.official_kills >= 3 {
+        // 高击杀局不能把不完整的证据当作完整时钟，也不能降级绕过核验。
+        if official.csv_kill_timestamps_ms.len() != official.official_kills as usize {
+            return Err(LocalFallbackReason::KillClockMismatch);
+        }
         let off = verify_kill_clock(
             &timeline.clock.kill_timestamps_ms,
             &official.csv_kill_timestamps_ms,
@@ -1145,7 +1165,7 @@ mod tests {
         // (c) outward expansion crossing segment boundary or invalid_span -> rate = None
         tl.held_spans = vec![[100, 600]];
         tl.invalid_spans = vec![[0, 150]];
-        let aligned = align_rate_window_for_held(&tl, 300.0, 1_300.0, 200.0, 20_000.0);
+        let aligned = align_count_window(&tl, 300.0, 1_300.0, 200.0, 20_000.0);
         assert!(aligned.is_none());
         // Crossing opening blind window
         tl.invalid_spans.clear();
@@ -1154,7 +1174,7 @@ mod tests {
             hit: 3,
             first_live_ms: 400,
         };
-        assert!(align_rate_window_for_held(&tl, 500.0, 1_500.0, 400.0, 20_000.0).is_none());
+        assert!(align_count_window(&tl, 500.0, 1_500.0, 400.0, 20_000.0).is_none());
     }
 
     #[test]
@@ -1410,4 +1430,35 @@ mod tests {
             Some(LocalFallbackReason::DurationUnverifiedOrMismatch { .. })
         ));
     }
+
+    #[test]
+    fn review_segment_evidence_must_cover_its_declared_extent() {
+        let tl = simple_timeline(vec![CountDeltaTuple(0,0,0,0),CountDeltaTuple(2000,4,2,0)],2000);
+        assert!(validate_segments(&tl).is_ok());
+        for (lo,hi) in [(0,2100),(100,2000),(0,1950)] {
+            let mut stale=tl.clone(); stale.segments[0].start_ms=lo; stale.segments[0].end_ms=hi;
+            assert!(validate_segments(&stale).is_err(),"unwitnessed range {lo}..{hi}");
+        }
+    }
+    #[test]
+    fn review_held_interval_is_not_a_cumulative_observation_or_accuracy_cutoff() {
+        let mut samples=vec![CountDeltaTuple(0,0,0,0)];
+        for i in 1..=10u32 {samples.push(CountDeltaTuple(i*1000,i*8,i*4,0));}
+        let mut tl=simple_timeline(samples,10000);
+        tl.held_spans=vec![[2400,2800]];
+        let p=project_local_counts(&tl,CountClockTier::KillAnchored,0,10.);
+        assert!(p.cumulative.iter().any(|v|(v.0-2.6).abs()<1e-6 && v.1.is_none()));
+        let v=p.counts.iter().find(|v|(v.t-4.1).abs()<1e-6).unwrap();
+        assert!(v.accuracy.is_some());
+        assert!((v.start_s-2.4).abs()<1e-6,"unobserved left edge {}",v.start_s);
+    }
+    #[test]
+    fn review_incomplete_high_kill_witness_cannot_certify_tier_one() {
+        let mut tl = simple_timeline(vec![CountDeltaTuple(0,0,0,0),CountDeltaTuple(10000,100,50,0)],10000);
+        tl.clock.kill_timestamps_ms=vec![200,5000,9400];
+        let (row,path,report,replay,decoded,record)=mk_fixture(tl.clone(),vec![],5,vec![200.,5000.,9400.]);
+        let c=LocalCountContext{loaded_path:&path,report:&report,replay:&replay,record:&record};
+        assert!(matches!(verify_and_project(&row,&decoded,c,&tl),Err(LocalFallbackReason::KillClockMismatch)));
+    }
+
 }
