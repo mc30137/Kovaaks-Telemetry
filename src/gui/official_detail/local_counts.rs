@@ -653,7 +653,10 @@ fn project_local_counts(
         } else {
             seg.start_ms as f64
         };
-        let eff_hi = seg.end_ms as f64;
+        // Clip in the source clock before taking any deltas. Clamping timestamps
+        // only at display time would fold out-of-match shots onto the endpoints.
+        let eff_lo = eff_lo.max(-off);
+        let eff_hi = f64::from(seg.end_ms).min(verified_end_s * 1000.0 - off);
         if eff_hi < eff_lo - EPS {
             continue;
         }
@@ -741,17 +744,13 @@ fn project_local_counts(
             let (mut df, mut dh) = read(window);
             if df < ACCURACY_TARGET_SHOTS && seg_len > ACCURACY_BASE_MS {
                 let want = ACCURACY_MAX_MS.min(seg_len);
-                let mut start = (t_ms - 0.5 * want).min(eff_hi - want).max(eff_lo);
-                let mut end = start + want;
-                // Keep within [eff_lo, eff_hi]
-                if start < eff_lo {
-                    start = eff_lo;
-                    end = (start + want).min(eff_hi);
+                let start = (t_ms - 0.5 * want).min(eff_hi - want).max(eff_lo);
+                // Growth is optional: do not drop an observed short window solely
+                // because a held edge makes its longer replacement uncertifiable.
+                if let Some(w) = nominal(start, start + want) {
+                    window = Some(w);
+                    (df, dh) = read(window);
                 }
-                a_ms = start;
-                b_ms = end;
-                window = nominal(a_ms, b_ms);
-                (df, dh) = read(window);
             }
             if let Some((a,b)) = window { a_ms=a; b_ms=b; }
             // Refinement #4: delayed-hit ΔHit > ΔFired -> expand left boundary up to 250ms first.
@@ -1461,4 +1460,26 @@ mod tests {
         assert!(matches!(verify_and_project(&row,&decoded,c,&tl),Err(LocalFallbackReason::KillClockMismatch)));
     }
 
+
+    #[test]
+    fn offset_must_not_fold_postmatch_shots_into_last_anchor() {
+        let tl = simple_timeline(vec![
+            CountDeltaTuple(0, 0, 0, 0), CountDeltaTuple(2000, 4, 2, 0),
+            CountDeltaTuple(9900, 8, 4, 0), CountDeltaTuple(10000, 40, 4, 0),
+        ], 10000);
+        let p = project_local_counts(&tl, CountClockTier::KillAnchored, 100, 10.);
+        assert!(p.counts.windows(2).all(|w| w[0].t < w[1].t));
+        assert_eq!(p.cumulative.last().unwrap().1, Some(50.));
+    }
+
+    #[test]
+    fn optional_accuracy_window_growth_keeps_valid_shorter_evidence() {
+        let samples = (0..=10).map(|i| CountDeltaTuple(i * 1000, i, i, 0)).collect();
+        let mut tl = simple_timeline(samples, 10000);
+        tl.held_spans = vec![[2800, 3200]];
+        let p = project_local_counts(&tl, CountClockTier::KillAnchored, 0, 10.);
+        let v = p.counts.iter().find(|v| (v.t - 5.).abs() < 1e-6).unwrap();
+        assert_eq!(v.accuracy, Some(100.));
+        assert!((v.end_s - v.start_s - 3.).abs() < 1e-6);
+    }
 }

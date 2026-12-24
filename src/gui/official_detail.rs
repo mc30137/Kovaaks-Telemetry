@@ -34,6 +34,9 @@ pub(crate) mod spm;
 pub(crate) mod pb;
 pub(crate) mod view_speed;
 mod metric_model;
+pub(super) fn invalidate_selected_metrics(ctx: &egui::Context) {
+    metric_model::invalidate(ctx);
+}
 mod metric_plot;
 pub(crate) use metric_plot::References;
 mod accuracy_path;
@@ -860,10 +863,9 @@ pub(crate) fn render_metrics(
         let review=review.filter(|_|!ui_state.score_review_pending);
         let dock=review.is_some() && ui_state.mode==ScoreCurveMode::Record;
         let sector=focused_sector.filter(|_|dock).and_then(|i|review?.sectors.get(i)).map(|v|(v.start,v.end));
-        let focus=sector.or_else(||review.filter(|_|ui_state.show_score && !(opt_in_kills && active_hl.is_some())).and_then(|r|score_feedback::focus(ui,row,r)));
         let gap=ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y=0.;
-        paint_perf_curve_canvas(ui,lang,&model,span_sec,ui_state,active_hl,review,focus,egui::Id::new(&row.id),celebration,f1_reveal,refs,emphasis);
+        paint_perf_curve_canvas(ui,lang,&model,span_sec,ui_state,active_hl,review,sector,egui::Id::new(&row.id),celebration,f1_reveal,refs,emphasis);
         ui.spacing_mut().item_spacing.y=gap;
         if ui_state.score_review_pending {
             ui.weak(tr(lang,"正在比较同条件的历史对局…","Comparing matching historical runs…"));
@@ -1163,7 +1165,7 @@ fn paint_perf_curve_canvas(
     ui_state: &PerfCurveUiState,
     active_hl: Option<&WindowHighlight>,
     review: Option<&Review>,
-    focus: Option<(usize, usize)>,
+    selected_fixed_sector: Option<(usize, usize)>,
     run_id: egui::Id,
     celebration: Option<&CelebrationFrame>,
     f1_reveal: Option<&F1RevealFrame>,
@@ -1181,12 +1183,6 @@ fn paint_perf_curve_canvas(
         MotionTokens::CARD_UPDATE_SEC,
     );
     let regular = 1. - celebration.map_or(0., |f| f.score_purple);
-    let record = review.and_then(|r| r.record_stint.as_ref()).filter(|h| {
-        h.kind == crate::gui::score_sectors::HighlightKind::AllTime
-            && h.start < h.end
-            && h.end <= span_sec as usize
-            && f1_reveal.is_none_or(|f| f.finished || h.end as f64 <= f.t)
-    });
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(
             ui.available_width().max(0.0),
@@ -1344,16 +1340,16 @@ fn paint_perf_curve_canvas(
         }
     }
 
-    // Neutral bracket + light backdrop, drawn underneath both data series.
-    // Edges straddle bucket centers; even a single last-second record stays visible.
+    // Only a deliberately selected S1/S2/S3 may draw a bracket.
+    // Score achievements remain in their cards, not as a persistent plot overlay.
     {
-        if let Some((a, b)) = focus.filter(|(a, b)| a < b && (*b as f64) <= axis_time + 1e-6
+        if let Some((a, b)) = selected_fixed_sector.filter(|(a, b)| a < b && (*b as f64) <= axis_time + 1e-6
                     && f1_reveal.is_none_or(|f| f.finished || *b as f64 <= f.t)) {
             let (x0, x1) = (boundary(a), boundary(b));
             let band = Rect::from_min_max(Pos2::new(x0, plot.top()), Pos2::new(x1, plot.bottom()));
             let entry = motion::ease_out_cubic(motion::reveal_progress(
                 ui.ctx(),
-                ui.make_persistent_id("focus-entry"),
+                ui.make_persistent_id("fixed-sector-entry"),
                 run_id,
                 MotionTokens::RUN_SWITCH_SEC,
             ));
@@ -1731,9 +1727,8 @@ fn paint_perf_curve_canvas(
         lines.push(tr(lang, "该时段尚未揭晓", "Not yet revealed").to_string());
     } else {
     lines.extend(metric_plot::hover(lang, ui_state, m, refs, cursor_t));
-    if has_score_series && ui_state.show_score {
+    if has_score_series && ui_state.show_score && is_perf {
         let sec = target_sec as usize;
-        if is_perf {
             if let Some(p) = local(sec).filter(|p| f1_reveal.is_none_or(|f| f.finished || p.win_end as f64 <= f.t)) {
                 let label = p
                     .pace
@@ -1778,28 +1773,9 @@ fn paint_perf_curve_canvas(
                     .into(),
                 );
             }
-        } else if let Some(h) = record.filter(|h| h.start <= sec && sec < h.end) {
-            lines.push(format!(
-                "{} · {}–{}s ({}s)",
-                tr(lang, "历史同期最佳", "All-time best"),
-                h.start,
-                h.end,
-                h.end - h.start
-            ));
-            lines.push(format!(
-                "{} {:.2} · {} {:.2}",
-                tr(lang, "区间得分", "Points"),
-                h.score,
-                tr(lang, "原纪录", "Prior best"),
-                h.reference
-            ));
-                lines.push(format!(
-                    "{} {:+.2}",
-                    tr(lang, "提升", "Gain"),
-                    h.score - h.reference
-                ));
-            }
-        }
+
+    }
+
     }
 
     let mut hud = painter.clone();
@@ -2563,7 +2539,7 @@ mod tests {
         };
         use ScoreCurveMode::*;
         let (labels, glow, gray) = frame(Record, 59, &review);
-        assert!(!glow && !gray && labels.contains("Prior best"));
+        assert!(!glow && !gray && !labels.contains("Prior best"));
         assert!(!frame(Record, 58, &review).0.contains("Prior best"));
         let (labels, glow, gray) = frame(Performance, 20, &review);
         assert!(!glow && gray && labels.contains("18–23s") && labels.contains("Aligned mean"));
@@ -2698,6 +2674,8 @@ mod tests {
         motion::sync_context_config(&ctx, false);
         let mut review = sample_score_review();
         review.local_pace.clear();
+        review.record_stint.as_mut().unwrap().start = 24;
+        review.record_stint.as_mut().unwrap().end = 55;
         let row = mk_row(
             RunId::Official("dock".into()),
             "QA",
@@ -2764,6 +2742,12 @@ mod tests {
         assert_eq!(canvas.height(), 306.);
         assert_eq!(dock.top(), canvas.bottom());
         assert_eq!(rects(&out, Color32::from_rgb(44, 49, 61)).len(), 30);
+        // The obsolete automatic 24–55s record used to paint a full-height
+        // accent rect and top bracket. The ordinary score fill is a mesh,
+        // not this rectangular selection. Only a deliberate dock click opts in.
+        let bands = |out: &egui::FullOutput| rects(out, palette::accent_soft(28))
+            .into_iter().filter(|r| r.height() > canvas.height() * 0.7).count();
+        assert_eq!(bands(&out), 0);
         let pos = dock.center();
         for expected in [Some(1), None] {
             for pressed in [true, false] {
@@ -2783,7 +2767,9 @@ mod tests {
                     assert_eq!(selected, expected);
                 }
             }
+            assert_eq!(bands(&frame(vec![], record).0), usize::from(expected.is_some()));
         }
+        assert_eq!(bands(&frame(vec![], record).0), 0);
         let (performance, _) = frame(vec![], ScoreCurveMode::Performance);
         assert_eq!(rects(&performance, palette::BG_CANVAS)[0].height(), 450.);
         assert!(rects(&performance, palette::BG_DOCK).is_empty());
@@ -2968,7 +2954,7 @@ mod tests {
     }
 
     #[test]
-    fn competitive_feedback_focus_and_evidence_follow_the_selected_run() {
+    fn competitive_feedback_keeps_evidence_without_obsolete_range_controls() {
         use crate::gui::score_sectors::{Highlight, HighlightKind, progress::{Metric, MetricKind}};
         let mut r=sample_score_review();
         r.highlights.push(Highlight{kind:HighlightKind::Recent,start:1,end:2,score:5.,reference:4.,at:5000,source:None,n:20});
@@ -2982,36 +2968,27 @@ mod tests {
             r.progress.metrics.push(Metric{kind,before:10.,after:11.,reference,reference_count:if reference.is_some(){10}else{0},improved:false,announce:false});
         }
         let row=mk_row(RunId::Official("synthetic-first".into()),"QA",5000,60.,DisplaySourceBadge::OfficialPerf);
-        let other=mk_row(RunId::Official("synthetic-other".into()),"QA",9000,60.,DisplaySourceBadge::OfficialPerf);
         for lang in [UiLang::Zh,UiLang::En] {
             let ctx=egui::Context::default();
             configure_visuals_and_fonts(&ctx);
             let render=|events:Vec<egui::Event>,row:&HistoryRunRow| {
-                let mut focus=None;
                 let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(370.,1700.))),events,..Default::default()},|ctx|{
                     egui::CentralPanel::default().show(ctx,|ui|{
-                        focus=score_feedback::render(ui,lang,row,Some(&r),None);
+                        score_feedback::render(ui,lang,row,Some(&r),None);
                     });
                 });
                 let labels=out.shapes.iter().filter_map(|s|match &s.shape{
                     egui::Shape::Text(t)=>Some((t.galley.text().to_string(),t.galley.rect.translate(t.pos.to_vec2()).center())),_=>None
                 }).collect::<Vec<_>>();
-                (focus,labels)
+                labels
             };
-            let (_, _)=render(vec![],&row);
-            let (default,labels)=render(vec![],&row);
-            assert_eq!(default,Some((40,60)));
-            let buttons:Vec<_>=labels.iter().filter(|(s,_)|s==tr(lang,"在曲线上定位","Locate on curve")).collect();
-            assert_eq!(buttons.len(),2);
-            let pos=buttons[1].1;
-            let click=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
-            render(vec![egui::Event::PointerMoved(pos),click(true)],&row);
-            let (selected,_)=render(vec![click(false)],&row);
-            assert_eq!(selected,Some((1,2)), "second real button must focus its 1s interval");
-            assert_eq!(render(vec![],&other).0,None, "a different run must not inherit the old interval");
+            render(vec![],&row);
+            let labels=render(vec![],&row);
+            assert!(!labels.iter().any(|(s,_)|s==tr(lang,"在曲线上定位","Locate on curve")));
             ctx.memory_mut(|m|m.set_everything_is_visible(true));
-            let _=render(vec![],&row);
-            let (_,expanded)=render(vec![],&row);
+            render(vec![],&row);
+            let expanded=render(vec![],&row);
+            assert!(!expanded.iter().any(|(s,_)|s==tr(lang,"定位整局","Locate full run")));
             let text=expanded.iter().map(|(s,_)|s.as_str()).collect::<Vec<_>>().join("\n");
             for need in [tr(lang,"巅峰维持时间","Peak hold"),tr(lang,"得分下限","Score floor"),
                 tr(lang,"得分离散度","Score spread"),tr(lang,"高分复现率","High-score repeat rate"),
@@ -3167,14 +3144,14 @@ mod tests {
         }
     }
     #[test]
-    fn overlapping_winning_evidence_shares_a_card_and_retains_exact_localized_focus() {
+    fn overlapping_winning_evidence_shares_a_card_without_range_overlay_controls() {
         use crate::gui::score_sectors::HighlightKind;
         let row = mk_row(RunId::Official("shared-stint".into()), "QA", 5000, 60., DisplaySourceBadge::OfficialPerf);
         for lang in [UiLang::Zh, UiLang::En] {
             // The all-time record is 40–60. Test identical, exactly 75%, below 75%, and disjoint.
-            for (win, merged, separate_link) in [
-                ((40, 60), true, false), ((45, 60), true, true),
-                ((46, 60), false, false), ((11, 18), false, false),
+            for (win, merged) in [
+                ((40, 60), true), ((45, 60), true),
+                ((46, 60), false), ((11, 18), false),
             ] {
                 let mut r = synthetic_pb();
                 let w = r.winning_sector.as_mut().unwrap();
@@ -3188,39 +3165,33 @@ mod tests {
                 let ctx = egui::Context::default();
                 configure_visuals_and_fonts(&ctx);
                 let draw = |events| {
-                    let mut focus = None;
                     let frame = ctx.run(egui::RawInput { events,
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(820., 1800.))),
                         ..Default::default()
                     }, |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            focus = score_feedback::render(ui, lang, &row, Some(&r), None);
+                            score_feedback::render(ui, lang, &row, Some(&r), None);
                         });
                     });
                     let labels: Vec<_> = frame.shapes.into_iter().filter_map(|s| match s.shape {
                         egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.galley.rect.translate(t.pos.to_vec2()).center())),
                         _ => None,
                     }).collect();
-                    (focus, labels)
+                    labels
                 };
                 draw(vec![]);
-                let (focus, labels) = draw(vec![]);
-                assert_eq!(focus, Some((40, 60)));
+                let labels = draw(vec![]);
                 let all = labels.iter().map(|(s,_)| s.as_str()).collect::<Vec<_>>().join("\n");
                 assert!(all.contains(tr(lang,"历史赛段新纪录","New all-time stint")));
                 assert!(all.contains(tr(lang,"制胜赛段","Winning sector")) && all.contains("66.7%"));
                 assert!(all.contains(tr(lang,"近期赛段新纪录","New recent stint")));
                 assert_eq!(all.contains(tr(lang,"卓越赛段","Exceptional stint")), merged,
                     "a separate winning sector takes a slot; a merged one leaves room");
-                assert_eq!(labels.iter().filter(|(s,_)| s == tr(lang,"在曲线上定位","Locate on curve")).count(), 3);
-                let distinct = labels.iter().find(|(s,_)| s == tr(lang,"定位制胜赛段","Locate winning sector"));
-                assert_eq!(distinct.is_some(), separate_link);
-                if let Some((_,pos)) = distinct {
-                    let click = |pressed| egui::Event::PointerButton { pos: *pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-                    draw(vec![egui::Event::PointerMoved(*pos),click(true)]);
-                    assert_eq!(draw(vec![click(false)]).0, Some(win));
-                    assert_eq!(draw(vec![]).0, Some(win));
-                }
+                assert!(!labels.iter().any(|(s,_)|
+                    s == tr(lang,"在曲线上定位","Locate on curve") ||
+                    s == tr(lang,"定位制胜赛段","Locate winning sector")
+                ));
+
             }
         }
     }
@@ -3515,6 +3486,11 @@ mod tests {
                     record: &record,
                 };
                 cached_p2 = Some(metric_model::cached(ui, &decoded, &row, Some(lctx)));
+                assert!(std::sync::Arc::ptr_eq(cached_p2.as_ref().unwrap(),
+                    &metric_model::cached(ui, &decoded, &row, Some(lctx))));
+                metric_model::invalidate(ui.ctx());
+                assert!(!std::sync::Arc::ptr_eq(cached_p2.as_ref().unwrap(),
+                    &metric_model::cached(ui, &decoded, &row, Some(lctx))));
             });
         });
         let m0 = cached_p0.unwrap();

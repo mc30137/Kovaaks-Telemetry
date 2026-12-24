@@ -247,13 +247,20 @@ struct Memo {
     flags: TimingEvidence,
     result: Arc<Model>,
 }
+const CACHE_KEY: &str = "settlement-metrics/selected/v2";
+
+/// CSV scan results can replace timestamps without changing their count. A
+/// generation changes only when a scan publishes, never on each repaint.
+pub(super) fn invalidate(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Memo>(egui::Id::new(CACHE_KEY)));
+}
 pub(super) fn cached(
     ui: &egui::Ui,
     d: &PerfDecodedRun,
     r: &HistoryRunRow,
     local_ctx: Option<LocalCountContext<'_>>,
 ) -> Arc<Model> {
-    let k = egui::Id::new("settlement-metrics/selected/v2");
+    let k = egui::Id::new(CACHE_KEY);
     let id = egui::Id::new(&r.id);
     let e = &d.chart_clock;
     let s = &d.summary;

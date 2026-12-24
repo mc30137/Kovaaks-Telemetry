@@ -3214,6 +3214,7 @@ impl eframe::App for KovaaksCoachApp {
 
         // 非对局状态：低频检查后台新导出报告、官方历史扫描结果并按需更新同项目聚合视图
         if self.official_history.poll_updates() {
+            super::official_detail::invalidate_selected_metrics(ctx);
             self.rebuild_history_rows();
         }
         self.check_auto_exported_session(latest_exported);
