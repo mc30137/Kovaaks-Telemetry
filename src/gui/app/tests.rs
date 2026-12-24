@@ -2514,15 +2514,9 @@ fn test_merged_telemetry_with_perf_exposes_and_renders_in_run_curve() {
     let p = b7_write_session(&sessions_dir, "Pasu", 84.0, true);
 
     let perf_path = dir.path().join("demo.perf");
-    let mut header = Vec::new();
-    header.push((1 << 3) | 2);
-    let scen = b"Pasu";
-    header.push(scen.len() as u8);
-    header.extend_from_slice(scen);
-    let mut blob = Vec::new();
-    blob.push((1 << 3) | 2);
-    blob.push(header.len() as u8);
-    blob.extend_from_slice(&header);
+    let blob = crate::collector::perf_watcher::tests::build_sector_perf(
+        1_765_400_000_000, 5, 105., 25,
+    );
     std::fs::write(&perf_path, &blob).unwrap();
 
     let mut harness = B7Harness::new(
@@ -2541,6 +2535,9 @@ fn test_merged_telemetry_with_perf_exposes_and_renders_in_run_curve() {
 
     let _ = harness.frame(vec![]);
     assert!(!harness.text_present("查看局内 .perf 曲线"));
+    assert!(harness.text_present("官方 .perf"), "must render production decoder output rather than just the stage toolbar");
+    assert!(harness.text_present("60s 内有"), "must include witnessed stop-firing ticks after the final shot");
+    assert!(!harness.text_present("未记录逐秒事件时间戳"));
     assert!(harness.text_present("纪录模式"));
     assert!(harness.text_present("预设与选项"));
     assert!(harness.text_present("热力图 & 结论"));

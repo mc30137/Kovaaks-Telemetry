@@ -771,11 +771,11 @@ pub(crate) fn render_metrics(
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(tr(
+                    RichText::new(if is_official_only { tr(
                         lang,
                         "上方摘要仍为 KovaaK's 官方原始数值（分数 / 击杀 / 命中率 / 时长），仅缺少逐秒时间轴。",
                         "The summary above still shows KovaaK's official raw values (score / kills / accuracy / duration); only the per-second timeline is missing.",
-                    ))
+                    ) } else { tr(lang, "上方为本地遥测摘要；未关联可用的官方逐秒记录。", "The summary uses local telemetry; no verified official timeline is linked.") })
                     .size(type_scale::CAPTION)
                     .color(palette::TEXT_MUTED),
                 );
