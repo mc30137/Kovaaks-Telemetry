@@ -2963,20 +2963,55 @@ fn verify_paired_history(beam:bool) {
     assert!(!h.app.score_sectors.contains_key(&id(4)));
     let review = h.app.score_review.selected(Some((&id(5), &h.app.score_sectors[&id(5)])))
         .expect("completed production review must have a value for the selected fixture");
-    assert_eq!(review.theory_before, Some(110.0), "verified theoretical best");
-    let mut titles = Vec::new();
-    b7_collect_text(&settled_output.shapes, "赛前理论最佳", false, &mut titles);
-    assert!(!titles.is_empty(), "settled history chart must show its theory title");
-    let mut theory_hits = Vec::new();
-    b7_collect_text(&settled_output.shapes, "110.00", false, &mut theory_hits);
-    assert!(
-        !theory_hits.is_empty(),
-        "settled history chart must paint 110.00; review={:?}, pending={}",
-        review.theory_before,
-        h.app.score_review.pending(),
+    // 真实夹具：三个可比较旧局都只有第 4 秒的 100 分（S1），
+    // 当前局只有第 25 秒的 10 分（S2）。因此赛前 (100,0,0)=100，
+    // 截至本局的组合 (100,10,0)=110；两者不应在 UI 中互相冒充。
+    assert_eq!(review.prior, 3);
+    assert_eq!(review.actual, 10.0);
+    assert_eq!(
+        review.sectors.iter().map(|s| (s.start, s.end, s.current, s.best, s.prior_n)).collect::<Vec<_>>(),
+        vec![(0, 20, 0., 100., 3), (20, 40, 10., 10., 3), (40, 60, 0., 0., 3)],
+        "verified same-position sector increments and historical cohort",
     );
-    assert_eq!(review.prior,3);
-    assert_eq!((review.sectors[1].current,review.sectors[1].best,review.sectors[1].prior_n),(10.,10.,3));
+    assert_eq!(review.theory_before, Some(100.0), "prior-only theoretical best");
+    assert_eq!(review.composite_after(), Some(110.0), "through-current sector combination");
+
+    // 此 B7 夹具关闭动效，专门覆盖真实数据→历史页的静态结算口径；
+    // 首次动效的延迟揭晓由独立 F1 回归验证，生产默认配置不变。
+    assert!(!h.app.settings.enable_animations);
+    let texts = |needle: &str, exact: bool| {
+        let mut hits = Vec::new();
+        b7_collect_text(&settled_output.shapes, needle, exact, &mut hits);
+        hits
+    };
+    let prior_title = texts("赛前理论最佳 100.0", true);
+    assert!(
+        prior_title.iter().any(|(pos, _, clip)| clip.contains(*pos)),
+        "hero must show the prior-only label and value together",
+    );
+    let composite_titles = texts("三段组合成绩 (?)", true);
+    let composite_values = texts("110.00", true);
+    let composite_notes = texts("含本局 · 各段最佳", true);
+    // 同一张KPI卡：标题在数值上方，脚注在数值下方，三者左缘对齐。
+    // 不允许从抽屉、曲线或其它数值中凑出 110.00。
+    let same_card = composite_titles.iter().any(|(tp, title, tc)| {
+        tc.contains(*tp) && composite_values.iter().any(|(vp, value, vc)| {
+            vc.contains(*vp)
+                && (title.left() - value.left()).abs() <= 12.
+                && vp.y > tp.y
+                && vp.y - tp.y < 50.
+                && composite_notes.iter().any(|(np, note, nc)| {
+                    nc.contains(*np)
+                        && (note.left() - value.left()).abs() <= 12.
+                        && np.y > vp.y
+                        && np.y - vp.y < 50.
+                })
+        })
+    });
+    assert!(
+        same_card,
+        "settled history hero must paint 110.00 as the through-current combination: titles={composite_titles:?}, values={composite_values:?}, notes={composite_notes:?}",
+    );
     // Before the correction a short burst was called the only "sustained" improvement.
     // In these complete traces 10 points at second 25 beat 0 on [5,60); adding
     // second 4 includes the opponents' 100 points. The current total is not a PB.
