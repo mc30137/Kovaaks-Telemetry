@@ -358,3 +358,89 @@ fn csv_without_score_or_scenario_is_rejected() {
         "纯 CSV 记录缺少可对账的开火/命中数时必须拒收"
     );
 }
+
+// --- 第五阶段独立审计：只追加验证，不更改生产解析逻辑。 ---
+
+#[test]
+fn audit_signed_score_and_count_bins_match_independent_oracle() {
+    // 各局有重复秒桶、明确零开火秒及正负分；事件不置于边界以避开不同时间栅格解释。
+    let dir = StagingTempDir::with_prefix("audit56-score-oracle-").unwrap();
+    {
+        let scale=1.0f32;
+        for seed in 1..=16_u64 {
+            let mut x=seed;
+            let mut expected=[(0u32,0u32,0u32,0i32);60];
+            let mut events=Vec::new();
+            for i in 0..90 {
+                x^=x<<13;x^=x>>7;x^=x<<17;
+                // 整局不会呈规则整秒 tick。墙钟分布由生成器直接指定。
+                let b=if i==0 {59} else {(x%60) as usize};
+                let f=1+(x%5) as u32; let h=(x.rotate_left(11)%(u64::from(f)+1)) as u32;
+                let score=if i%7==0 { -3 } else { 5 };
+                expected[b].0+=f;expected[b].1+=h;expected[b].2+=f-h;expected[b].3+=score;
+                events.push(((b as f32+0.37)*scale,f,h,f-h,0,score as f32));
+            }
+            events.sort_by(|a,b| a.0.total_cmp(&b.0));
+            let path=write(dir.path(),"oracle.perf",&build_perf("synthetic oracle",60.0*scale,scale,&events));
+            let d=parse_perf_protobuf_with_timeline(&path).unwrap();
+            assert_eq!(d.timeline.len(),60);
+            for (b,expect) in d.timeline.iter().zip(expected) {
+                assert_eq!((b.shots_fired,b.shots_hit,b.shots_missed), (expect.0,expect.1,expect.2));
+                assert_eq!(b.score_delta,expect.3 as f32);
+                assert_eq!(b.accuracy_pct.is_none(),expect.0==0);
+            }
+            assert_eq!(d.summary.official_shots_fired,expected.iter().map(|b|b.0).sum::<u32>());
+            assert_eq!(d.summary.official_shots_hit,expected.iter().map(|b|b.1).sum::<u32>());
+            assert_eq!(d.summary.official_score,expected.iter().map(|b|b.3).sum::<i32>() as f32);
+        }
+    }
+}
+
+#[test]
+fn audit_csv_fight_time_does_not_contradict_observed_full_perf_tail() {
+    use kovaaks_telemetry::collector::perf_watcher::PerfWatcher;
+    let dir=StagingTempDir::with_prefix("audit56-csv-tail-").unwrap();
+    let mut watcher=PerfWatcher::with_dirs(dir.path().into(),dir.path().into(),std::time::Duration::ZERO);
+    let p=write(dir.path(),"tail Performance.perf",&build_perf("synthetic normal",60.,1.,&[
+        (0.1,1,1,0,1,5.),(47.5,1,1,0,1,5.),(59.9,1,0,1,0,-1.)
+    ]));
+    let decoded=parse_perf_protobuf_with_timeline(&p).unwrap();
+    assert_eq!(decoded.summary.duration_sec,60.);
+    assert_eq!(decoded.timeline[59].shots_fired,1);
+    assert!(decoded.observed_last_wall_sec>59.8);
+    let _csv=write(dir.path(),"tail Stats.csv",b"Scenario,synthetic normal\nScore,9\nChallenge Start,12:00:00\nFight Time,48.5\nPause Count,0\nPause Duration,0\nTime Remaining,0.0\nKills,2\nHit Count,2\nMiss Count,1\n\nKill #,Timestamp,Target\n1,12:00:00.100,A\n2,12:00:47.500,A\n");
+    let rounds=watcher.poll_new_summary();
+    assert_eq!(rounds.len(),1);
+    let summary=&rounds[0];
+    println!("AUDIT csv duration={} budget={} independent_last_wall={} last_bucket_fired={}",summary.duration_sec,summary.scenario_budget_sec,decoded.observed_last_wall_sec,decoded.timeline[59].shots_fired);
+    assert!(summary.duration_sec>=decoded.observed_last_wall_sec,"不能把已经观察到的尾部开火放到有效局长之外");
+}
+
+#[test]
+fn audit_completed_timer_guard_does_not_override_other_csv_clock_evidence() {
+    use kovaaks_telemetry::collector::perf_watcher::PerfWatcher;
+    let dir=StagingTempDir::with_prefix("audit56-csv-guard-").unwrap();
+    let standard="Scenario,synthetic normal\nScore,9\nChallenge Start,12:00:00\nFight Time,48.5\nPause Count,0\nPause Duration,0\nTime Remaining,0.0\nKills,2\nHit Count,2\nMiss Count,1\n\nKill #,Timestamp,Target\n1,12:00:00.100,A\n2,12:00:47.500,A\n";
+    let variants=[
+        ("positive",standard.to_owned(),60.,60.),
+        ("no_tail",standard.to_owned(),60.,48.5),
+        ("not_completed",standard.replace("Time Remaining,0.0","Time Remaining,10.0"),60.,48.5),
+        ("unknown_completion",standard.replace("Time Remaining,0.0\n",""),60.,48.5),
+        ("pause",standard.replace("Pause Count,0\nPause Duration,0","Pause Count,1\nPause Duration,2"),60.,48.5),
+        ("counter_conflict",standard.replace("Hit Count,2","Hit Count,1"),60.,48.5),
+        ("score_conflict",standard.replace("Score,9","Score,99"),60.,48.5),
+        ("explicit_end",standard.replace("Fight Time,48.5","Challenge End,12:00:49\nFight Time,48.5"),60.,49.),
+        ("long_budget",standard.to_owned(),1000.,48.5),
+    ];
+    for (name,csv_text,budget,expect) in variants {
+        let mut watcher=PerfWatcher::with_dirs(dir.path().into(),dir.path().into(),std::time::Duration::ZERO);
+        let last=if name=="no_tail" || name=="long_budget" {48.0} else {59.9};
+        let _perf=write(dir.path(),&format!("{name} Performance.perf"),&build_perf("synthetic normal",budget,1.,&[
+            (0.1,1,1,0,1,5.),(47.5,1,1,0,1,5.),(last,1,0,1,0,-1.),
+        ]));
+        let _csv=write(dir.path(),&format!("{name} Stats.csv"),csv_text.as_bytes());
+        let rounds=watcher.poll_new_summary();
+        assert_eq!(rounds.len(),1);
+        assert_eq!(rounds[0].duration_sec,expect,"{name}");
+    }
+}

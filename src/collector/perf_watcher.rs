@@ -627,6 +627,7 @@ struct PendingPerformance {
     round_id: String,
     csv_path: PathBuf,
     summary: OfficialPerfSummary,
+    minute_clock: MinuteClock,
     first_seen: Instant,
 }
 
@@ -752,12 +753,13 @@ impl PerfWatcher {
             }
 
             // 仅在解析成功后才标记为已知；若游戏仍持有写句柄导致读取失败，下轮自动重试
-            if let Ok(summary) = parse_perf_protobuf(perf_path) {
+            if let Ok(decoded) = parse_perf_protobuf_inner(perf_path, false) {
                 self.known_perfs.insert(perf_path.clone());
                 self.pending_perfs.push_back(PendingPerformance {
                     round_id: stem,
                     csv_path,
-                    summary,
+                    summary: decoded.summary,
+                    minute_clock: decoded.minute_clock,
                     first_seen: now,
                 });
             }
@@ -773,7 +775,7 @@ impl PerfWatcher {
             };
             // enrich_from_stats_csv 可能部分修改字段后才报错，必须先在副本上尝试，保持原 summary 完整
             let mut enriched = pending.summary.clone();
-            if enrich_from_stats_csv(&pending.csv_path, &mut enriched).is_ok() {
+            if stats_csv::enrich_for_history(&pending.csv_path, &mut enriched, pending.minute_clock).is_ok() {
                 pending.summary = enriched;
             } else if now.saturating_duration_since(pending.first_seen) < wait {
                 self.pending_perfs.push_front(pending);

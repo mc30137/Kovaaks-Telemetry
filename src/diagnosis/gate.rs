@@ -177,6 +177,20 @@ pub fn evaluate_quality_gate(
     if is_discrete_click_mechanism(mechanism) {
         if !report.shot_events.is_empty() && !is_beam {
             available.push("shot_events".to_string());
+            // A reconciled raw counter does not prove the geometry-projected
+            // event sample is complete: when no target can be located, the
+            // projection can omit misses preferentially. Compare the evidence
+            // actually consumed by discrete rules, including historical runs.
+            if ic.telemetry_shots_fired > 0
+                && (report.shot_events.len() != ic.telemetry_shots_fired as usize
+                    || report.shot_events.iter().filter(|s| s.is_hit).count()
+                        != ic.telemetry_shots_hit as usize)
+            {
+                hard_reasons.push(BilingualText::new(
+                    "逐发定位事件与本地开火/命中总数不一致，样本可能有选择性缺失，已主动弃权。",
+                    "Located shot events do not match local fired/hit totals; the sample may be selectively missing observations.",
+                ));
+            }
             let ang_n = report
                 .shot_events
                 .iter()
