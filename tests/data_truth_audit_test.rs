@@ -87,7 +87,7 @@ fn ring_fifo_matches_independent_model_across_wrap_and_drain() {
             expected.push_back(i as f64*2.0);
             if expected.len()>cap { expected.pop_front(); }
             assert_eq!(actual.len(),expected.len());
-            if rng(&mut state)%29==0 || i==2047 {
+            if rng(&mut state).is_multiple_of(29) || i==2047 {
                 let frame_times:Vec<_>=actual.drain_to_vec().iter().map(|f|f.timestamp_ms).collect();
                 assert_eq!(frame_times,expected.drain(..).collect::<Vec<_>>());
                 assert!(actual.is_empty());
