@@ -110,8 +110,8 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
     let mut kills = Vec::new();
     let mut last_kill_t_ms: Option<f64> = None;
     // UE4 池化靶标被击杀时会先在帧 k 血量归零（HpDroppedToZero），数毫秒后（实测 4–6ms）
-    // 再通过 SetActorLocation 瞬移到新出生点；仅当期间未出现新的同武器命中/伤害增量时
-    // 抑制该配对回声，避免误吞高射速或瞬移跟靶场景下同一 actor_id 的真实连续击杀。
+    // 再瞬移到出生点。武器总量不指明命中哪一个靶；窗口内只有该 actor 新一轮
+    // 存活期间确实掉过血，才允许用武器增量佐证第二次推断击杀。再次明确归零不受此限制。
     #[derive(Clone, Copy)]
     struct PendingRespawn {
         dead_t_ms: f64,
@@ -119,6 +119,7 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
         shots_hit_total: u32,
         damage_total: f32,
         counter_valid: bool,
+        saw_actor_damage: bool,
     }
     let mut pending_respawn_after_hp_zero: std::collections::HashMap<u64, PendingRespawn> =
         std::collections::HashMap::new();
@@ -130,8 +131,8 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
         RespawnJump,
     }
 
-    let has_new_damage_or_hit = |p: PendingRespawn, curr: &WorldFrameSnapshot| -> bool {
-        if !p.counter_valid || !curr.weapon_counter_valid {
+    let has_new_actor_hit = |p: PendingRespawn, curr: &WorldFrameSnapshot| -> bool {
+        if !p.saw_actor_damage || !p.counter_valid || !curr.weapon_counter_valid {
             return false;
         }
         let same_weapon = p.weapon_actor_id == 0
@@ -162,6 +163,22 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
                     } else if respawn_jump {
                         (Some(KillTrigger::RespawnJump), false)
                     } else {
+                        // 只认连续帧中同一存活靶自身的正血量下降。0 → 满血是旧死亡的
+                        // 重生过程；换靶命中、未知武器及采样缺口均不能替它作证。
+                        if !has_capture_gap
+                            && dt_ms > 0.0
+                            && curr_bot.health > 0.0
+                            && curr_bot.health < prev_bot.health
+                            && prev_bot.health <= prev_bot.max_health
+                            && prev_bot.max_health == curr_bot.max_health
+                            && prev_bot.max_health.is_finite()
+                        {
+                            if let Some(pending) =
+                                pending_respawn_after_hp_zero.get_mut(&prev_bot.actor_id)
+                            {
+                                pending.saw_actor_damage = true;
+                            }
+                        }
                         (None, false)
                     }
                 }
@@ -196,7 +213,7 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
                         {
                             let within_echo_window =
                                 t_curr >= pending.dead_t_ms && t_curr - pending.dead_t_ms <= 100.0;
-                            if within_echo_window && !has_new_damage_or_hit(pending, &frames[k]) {
+                            if within_echo_window && !has_new_actor_hit(pending, &frames[k]) {
                                 continue;
                             }
                         }
@@ -207,7 +224,7 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
                         {
                             let within_echo_window =
                                 t_curr >= pending.dead_t_ms && t_curr - pending.dead_t_ms <= 25.0;
-                            if within_echo_window && !has_new_damage_or_hit(pending, &frames[k]) {
+                            if within_echo_window && !has_new_actor_hit(pending, &frames[k]) {
                                 continue;
                             }
                         }
@@ -221,6 +238,7 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
                                 shots_hit_total: frames[k].shots_hit_total,
                                 damage_total: frames[k].damage_total,
                                 counter_valid: frames[k].weapon_counter_valid,
+                                saw_actor_damage: false,
                             },
                         );
                     }
@@ -789,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_kills_does_not_suppress_rapid_second_kill_with_new_hit_evidence() {
+    fn detect_kills_does_not_suppress_rapid_second_kill_with_actor_hit_evidence() {
         let mut f0 = bot_frame(0.0, 0.0, 1, false);
         f0.bots[0].health = 100.0;
         f0.bots[0].max_health = 100.0;
@@ -800,7 +818,7 @@ mod tests {
         f1.shots_hit_total = 1;
         f1.damage_total = 100.0;
 
-        // 4ms 后池化靶标先恢复满血，20ms 后出现新命中/伤害证据并伴随重生瞬移，不得误吞
+        // 先复活，再在原处观察到本靶掉血；随后重生瞬移，不得误吞第二次击杀。
         let mut f1b = bot_frame(4.0, 0.0, 1, false);
         f1b.bots[0].health = 100.0;
         f1b.bots[0].max_health = 100.0;
@@ -813,10 +831,121 @@ mod tests {
         f2.shots_hit_total = 2;
         f2.damage_total = 200.0;
 
-        let kills = detect_kills(&[f0, f1, f1b, f2], &[]);
-        assert_eq!(kills.len(), 2, "<=100ms 内若有新命中/伤害证据，不得误吞第二次击杀");
-        assert_eq!(kills[0].frame_idx, 1);
-        assert_eq!(kills[1].frame_idx, 3);
+        let mut wounded = f1b;
+        wounded.timestamp_ms = 20.0;
+        wounded.bots[0].health = 40.0;
+        wounded.shots_hit_total = 2;
+        wounded.damage_total = 160.0;
+
+        // 原来仅凭武器总量的样本没有任何定靶证据，即使只采到一靶也不能推断第二杀。
+        assert_eq!(kill_trace(&[f0, f1, f1b, f2]), [(42, 1, true)]);
+        let kills = detect_kills(&[f0, f1, f1b, wounded, f2], &[]);
+        assert_eq!(kills.len(), 2);
+        assert_eq!((kills[0].frame_idx, kills[0].confirmed), (1, true));
+        assert_eq!((kills[1].frame_idx, kills[1].confirmed), (4, false));
+
+        let mut frames = [f0, f1, f1b, wounded, f2];
+        for frame in &mut frames {
+            frame.weapon_actor_id = 10;
+        }
+        frames[4].weapon_actor_id = 11;
+        assert_eq!(kill_trace(&frames), [(42, 1, true)]);
+        frames[4].weapon_actor_id = 10;
+        frames[4].weapon_counter_valid = false;
+        assert_eq!(kill_trace(&frames), [(42, 1, true)]);
+    }
+
+    fn kill_trace(frames: &[WorldFrameSnapshot]) -> Vec<(u64, usize, bool)> {
+        detect_kills(frames, &[])
+            .into_iter()
+            .map(|k| (k.actor_id, k.frame_idx, k.confirmed))
+            .collect()
+    }
+
+    fn cross_target_frames(weapon: u64, b_after_hit: f32) -> [WorldFrameSnapshot; 4] {
+        std::array::from_fn(|i| {
+            let mut f = bot_frame(2.0 * i as f64, if i == 3 { 220.0 } else { 0.0 }, 2, false);
+            f.weapon_actor_id = weapon;
+            f.bots[1] = BotSnapshot {
+                actor_id: 43,
+                pos: [1000.0, -250.0, 100.0],
+                health: if i >= 2 { b_after_hit } else { 100.0 },
+                ..f.bots[0]
+            };
+            f.bots[0].health = if i == 1 { 0.0 } else { 100.0 };
+            f.shots_hit_total = [0, 1, 2, 2][i];
+            f.shots_fired_total = f.shots_hit_total;
+            f.damage_total = f.shots_hit_total as f32 * 100.0
+                - if i >= 2 { b_after_hit } else { 0.0 };
+            f
+        })
+    }
+
+    #[test]
+    fn other_actor_hit_does_not_add_a_respawn_kill_or_a_replay_timestamp() {
+        for weapon in [10, 0] {
+            let frames = cross_target_frames(weapon, 40.0);
+            assert_eq!(kill_trace(&frames), [(42, 1, true)]);
+            let timeline = crate::replay_recorder::build_local_count_timeline(
+                &frames, 0, false, (0, 0), 0,
+            )
+            .unwrap();
+            assert_eq!(timeline.clock.kill_timestamps_ms, [2]);
+        }
+    }
+
+    #[test]
+    fn other_actor_death_keeps_both_kills_without_a_third_timestamp() {
+        for weapon in [10, 0] {
+            let frames = cross_target_frames(weapon, 0.0);
+            assert_eq!(kill_trace(&frames), [(42, 1, true), (43, 2, true)]);
+            let timeline = crate::replay_recorder::build_local_count_timeline(
+                &frames, 0, false, (0, 0), 0,
+            )
+            .unwrap();
+            assert_eq!(timeline.clock.kill_timestamps_ms, [2, 4]);
+        }
+    }
+
+    #[test]
+    fn other_actor_damage_does_not_rearm_disappearing_pooled_target() {
+        let mut frames = cross_target_frames(10, 40.0);
+        frames[3].bots[0] = frames[3].bots[1];
+        frames[3].active_bots_count = 1;
+        assert_eq!(kill_trace(&frames), [(42, 1, true)]);
+    }
+
+    #[test]
+    fn rapid_new_hp_zero_edge_and_same_frame_death_both_survive() {
+        let mut frames = cross_target_frames(10, 40.0);
+        frames[3].bots[0].health = 0.0;
+        frames[3].bots[1].health = 0.0;
+        frames[3].shots_hit_total += 2;
+        frames[3].shots_fired_total += 2;
+        assert_eq!(kill_trace(&frames), [(42, 1, true), (42, 3, true), (43, 3, true)]);
+    }
+
+    #[test]
+    fn cross_target_local_kills_never_override_a_matched_official_total() {
+        let mut frames = cross_target_frames(10, 40.0);
+        // B 移出原位且未观测到归零，本地有一个确认项和一个推断项。
+        frames[3].bots[1].pos[1] += 220.0;
+        assert_eq!(kill_trace(&frames), [(42, 1, true), (43, 3, false)]);
+        assert_eq!(
+            crate::analyze_session(&frames, None).overall_summary.kills_total,
+            2
+        );
+        for official_kills in [0, 3] {
+            let perf = crate::OfficialPerfSummary {
+                perf_file_matched: true,
+                official_kills,
+                ..Default::default()
+            };
+            assert_eq!(
+                crate::analyze_session(&frames, Some(&perf)).overall_summary.kills_total,
+                official_kills
+            );
+        }
     }
 
     #[test]
