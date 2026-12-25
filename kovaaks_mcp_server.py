@@ -872,6 +872,59 @@ def _coach_workspace() -> Path:
     return Path.cwd()
 
 
+def _training_goals_module():
+    _coach_module()  # same package lookup, no model-specific dependencies
+    import training_goals
+    return training_goals
+
+
+def _training_goal_workspace() -> Path:
+    # Explicit server configuration supports a custom data-save directory; a wrong default
+    # never creates a second ledger because the tool requires an initialized workspace.
+    override = os.environ.get("KOVAAKS_COACH_WORKSPACE", "").strip()
+    return Path(override).expanduser() if override else _coach_workspace()
+
+
+def training_goal_capabilities() -> Dict[str, Any]:
+    """查询声明式目标的指标、比较运算、窗口、适用规则和示例。"""
+    try:
+        return _training_goals_module().capabilities()
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        return _error(str(exc))
+
+
+def create_training_goal(definition: Dict[str, Any]) -> Dict[str, Any]:
+    """创建声明式目标；不执行任意代码，进度由桌面软件在训练间隙确定性判定。"""
+    try:
+        return _training_goals_module().create(_training_goal_workspace(), definition)
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        return _error(str(exc))
+
+
+def query_training_goals(goal_id: str = "", include_history: bool = False, limit: int = 30, offset: int = 0) -> Dict[str, Any]:
+    """查询最后一次桌面判定的目标与进度；null 表示待计算，历史可分页。"""
+    try:
+        return _training_goals_module().query(_training_goal_workspace(), goal_id, include_history, limit, offset)
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        return _error(str(exc))
+
+
+def modify_training_goal(goal_id: str, expected_revision: int, definition: Dict[str, Any]) -> Dict[str, Any]:
+    """更新活动目标并保留旧版本与进度；默认新起点，不继承旧统计。"""
+    try:
+        return _training_goals_module().modify(_training_goal_workspace(), goal_id, expected_revision, definition)
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        return _error(str(exc))
+
+
+def manage_training_goal(goal_id: str, expected_revision: int, action: str) -> Dict[str, Any]:
+    """cancel 取消活动目标；archive 归档已结束目标。均保留定义和证据。"""
+    try:
+        return _training_goals_module().manage(_training_goal_workspace(), goal_id, expected_revision, action)
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        return _error(str(exc))
+
+
 def list_local_scenarios(query: str = "", archetype: str = "", limit: int = 40) -> Dict[str, Any]:
     """只读查询本机 .sce 的真实文件名、物理题型、物理签名与 Route 3 游玩局数。"""
     try:
@@ -920,7 +973,7 @@ SERVER_INSTRUCTIONS = (
     "read_telemetry_data 与 read_project_source 分别读取项目内的 Route 3 客观遥测与源码。"
     "布置练习前先用 list_local_scenarios 核实已安装场景、物理特征与游玩局数。"
     "再用 write_training_prescription 写入 KovaaK's 练习清单和 AI Coach 的 state/coach_state.json，"
-    "按返回结果报告练习清单文件名与场景数。"
+    "按返回结果报告练习清单文件名与场景数。声明式目标先查询 training_goal_capabilities，再创建、查询及管理；进度由桌面引擎计算。"
 )
 
 mcp: Any = None
@@ -931,6 +984,11 @@ if _ServerClass is not None:  # pragma: no cover - 需要安装 mcp 才能执行
     mcp.tool()(read_project_source)
     mcp.tool()(list_local_scenarios)
     mcp.tool()(write_training_prescription)
+    mcp.tool()(training_goal_capabilities)
+    mcp.tool()(create_training_goal)
+    mcp.tool()(query_training_goals)
+    mcp.tool()(modify_training_goal)
+    mcp.tool()(manage_training_goal)
 
 
 def main() -> int:

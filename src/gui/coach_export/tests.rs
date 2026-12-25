@@ -33,6 +33,7 @@
         fs::write(&file_path, serde_json::to_string(&rep).unwrap()).unwrap();
 
         SessionSummaryEntry {
+            goal_evidence: None,
             path: file_path,
             file_name: file_name.to_string(),
             scenario_name: scenario.to_string(),
@@ -1532,6 +1533,7 @@
         )
         .unwrap();
         let entry = SessionSummaryEntry {
+            goal_evidence: None,
             path: session_path,
             file_name: "sample_session.json".into(),
             scenario_name: "1w4ts reload".into(),
@@ -1691,6 +1693,7 @@
             ..Default::default()
         };
         let make_entry = |name: &str, scen: &str, epoch: u64, score: f32, acc: f32| SessionSummaryEntry {
+            goal_evidence: None,
             path: PathBuf::from(name),
             file_name: name.into(),
             scenario_name: scen.into(),
@@ -1814,6 +1817,7 @@
         fs::write(&bad_path, "{ \"schema_version\": \"1.0.0\", \"broken\": ").unwrap();
 
         let mk_entry = |p: PathBuf, name: &str, incomplete: bool| SessionSummaryEntry {
+            goal_evidence: None,
             path: p,
             file_name: name.into(),
             scenario_name: "1wall 6targets small".into(),
@@ -1965,6 +1969,7 @@
         .unwrap();
 
         let entry = SessionSummaryEntry {
+            goal_evidence: None,
             file_name: "air_beam.json".to_string(),
             path: rep_path.clone(),
             scenario_name: "Air CELESTIAL No UFO Medium".to_string(),

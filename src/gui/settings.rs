@@ -41,6 +41,7 @@ const TPL_AGENTS_MD: &str = include_str!("../../assets/ai_coach_template/AGENTS.
 const TPL_CLAUDE_MD: &str = include_str!("../../assets/ai_coach_template/CLAUDE.md");
 const TPL_RESEARCH_PROTOCOL_MD: &str = include_str!("../../assets/ai_coach_template/RESEARCH_PROTOCOL.md");
 const TPL_DATA_SCHEMA_MD: &str = include_str!("../../assets/ai_coach_template/DATA_SCHEMA.md");
+const TPL_TRAINING_GOALS_PY: &str = include_str!("../../assets/ai_coach_template/training_goals.py");
 const TPL_AC_BRIEF_PY: &str = include_str!("../../assets/ai_coach_template/ac_brief.py");
 const TPL_ROUTE3_EVIDENCE_PY: &str = include_str!("../../assets/ai_coach_template/route3_evidence.py");
 const TPL_ROUTE3_REPLAY_PY: &str = include_str!("../../assets/ai_coach_template/route3_replay.py");
@@ -1272,6 +1273,7 @@ pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, St
         ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
         ("RESEARCH_PROTOCOL.md", TPL_RESEARCH_PROTOCOL_MD),
         ("ac_brief.py", TPL_AC_BRIEF_PY),
+        ("training_goals.py", TPL_TRAINING_GOALS_PY),
         ("route3_evidence.py", TPL_ROUTE3_EVIDENCE_PY),
         ("route3_replay.py", TPL_ROUTE3_REPLAY_PY),
         ("route3_sensitivity.py", TPL_ROUTE3_SENSITIVITY_PY),
@@ -1302,6 +1304,8 @@ pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, St
         &mut report,
     )?;
 
+    write_if_missing(&state_dir.join("training_goals.json"), "state/training_goals.json",
+        "{\"schema_version\":1,\"goals\":[]}\n", &mut report)?;
     let empty_manifest = format!(
         "{{\n  \"schema_version\": 1,\n  \"updated_at\": \"{}\",\n  \"sessions\": []\n}}\n",
         current_iso8601_utc()
@@ -1344,6 +1348,8 @@ pub fn inspect_ai_coach_workspace(save_dir: &Path) -> Vec<(&'static str, bool)> 
         ("memory/preferences.md", dir.join("memory/preferences.md").is_file()),
         ("memory/research_index.md", dir.join("memory/research_index.md").is_file()),
         ("ac_brief.py", dir.join("ac_brief.py").is_file()),
+        ("training_goals.py", dir.join("training_goals.py").is_file()),
+        ("state/training_goals.json", dir.join("state/training_goals.json").is_file()),
         ("route3_evidence.py", dir.join("route3_evidence.py").is_file()),
         ("route3_replay.py", dir.join("route3_replay.py").is_file()),
         ("route3_sensitivity.py", dir.join("route3_sensitivity.py").is_file()),
@@ -1704,8 +1710,9 @@ mod tests {
             ("AGENTS.md", TPL_AGENTS_MD),
             ("CLAUDE.md", TPL_CLAUDE_MD),
             ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
-        ("RESEARCH_PROTOCOL.md", TPL_RESEARCH_PROTOCOL_MD),
+            ("RESEARCH_PROTOCOL.md", TPL_RESEARCH_PROTOCOL_MD),
             ("ac_brief.py", TPL_AC_BRIEF_PY),
+            ("training_goals.py", TPL_TRAINING_GOALS_PY),
             ("route3_evidence.py", TPL_ROUTE3_EVIDENCE_PY),
             ("route3_replay.py", TPL_ROUTE3_REPLAY_PY),
             ("route3_sensitivity.py", TPL_ROUTE3_SENSITIVITY_PY),
@@ -1731,6 +1738,7 @@ mod tests {
                 "exported_sessions/manifest.json",
                 r#"{"sessions":["a.json"]}"#,
             ),
+            ("state/training_goals.json", r#"{"schema_version":999,"goals":[],"personal":"retain even if unknown"}"#),
             ("memory/coaching_log.md", "# 历史教练记录\n- kept"),
             ("memory/player_profile.md", "# 玩家档案\r\n- 纯指握\r\n"),
             ("memory/preferences.md", "# 用户手改\n- 要短回复"),

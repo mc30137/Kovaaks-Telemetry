@@ -103,3 +103,20 @@ class UpgradeTests(unittest.TestCase):
         self.assertIn("RESEARCH_PROTOCOL.md", a)
         self.assertIn("只在用户明确要求", a)
         self.assertIn("preferences.md", a)
+
+    def test_prior_prescription_history_preserved_on_actual_playlist_write(self):
+        old = {"schema_version":1,"active_prescription":{"playlist_name":"old","custom":{"cue":"retain"}}, "analyzed":{"a":{"summary":"past"}}}
+        self.ledger.write_text(json.dumps(old), encoding="utf-8")
+        items=[{"scenario_name":"Synthetic Scene","target_runs":3,
+                "target_metric_goal":"10 points","action_cue":"confirm"}]
+        playlist_dir=self.root/"playlists";playlist_dir.mkdir()
+        with patch.object(coach.sce_parser,"index_sce_files",return_value={}):
+            first=coach.write_kovaaks_playlist_and_prescription("AI_Test","focus",items,
+                                                               state_path=str(self.ledger),playlists_dirs=[str(playlist_dir)])
+            second=coach.write_kovaaks_playlist_and_prescription("AI_Test","next focus",items,
+                                                                state_path=str(self.ledger),playlists_dirs=[str(playlist_dir)])
+        result=json.loads(self.ledger.read_text(encoding="utf-8"))
+        self.assertEqual(result["prescription_history"],[old["active_prescription"],first["active_prescription"]])
+        self.assertEqual(result["active_prescription"],second["active_prescription"])
+        self.assertEqual(result["analyzed"],old["analyzed"])
+        self.assertTrue((playlist_dir/"AI_Test.json").is_file())

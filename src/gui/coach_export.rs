@@ -42,6 +42,9 @@ use crate::gui::widgets::{
 use crate::types::{AiCoachSessionReport, SessionReplayData};
 
 mod export_io;
+mod goals;
+mod goals_view;
+pub(crate) use goals::GoalEvidence;
 mod queue_cards;
 mod queue_row;
 mod session_queue;
@@ -133,6 +136,7 @@ struct DeleteConfirmState {
 
 /// AI 教练导出与分析状态双栏页面控制器
 pub(crate) struct CoachExportPage {
+    goals: goals::Controller,
     coach_state: CoachStateFile,
     loaded_for_dir: Option<PathBuf>,
     selected_keys: BTreeSet<String>,
@@ -162,6 +166,7 @@ pub(crate) struct CoachExportPage {
 impl Default for CoachExportPage {
     fn default() -> Self {
         Self {
+            goals: goals::Controller::default(),
             coach_state: CoachStateFile::default(),
             loaded_for_dir: None,
             selected_keys: BTreeSet::new(),
@@ -187,6 +192,10 @@ impl Default for CoachExportPage {
 }
 
 impl CoachExportPage {
+    pub(crate) fn poll_training_goals(&mut self, save_dir: &Path, sessions: &[SessionSummaryEntry], sequence: u64) {
+        self.goals.poll(save_dir, sessions, sequence);
+    }
+
     /// 重新从磁盘 `<save_dir>/ai coach/state/coach_state.json` 加载状态（进入页面或导出后调用）
     pub(crate) fn reload_state(&mut self, save_dir: &Path) {
         let coach_dir = ai_coach_dir_for_save_dir(save_dir);
@@ -554,6 +563,9 @@ impl CoachExportPage {
                             });
                         }
 
+                        ui.add_space(10.0);
+
+                        goals_view::render(ui, &mut self.goals, lang, save_dir);
                         ui.add_space(10.0);
 
                         // ---- 2.5 全局共享：回放与 Token 档位控制条 ----

@@ -816,6 +816,7 @@ mod tests {
         ldlj: f32,
     ) -> SessionSummaryEntry {
         SessionSummaryEntry {
+            goal_evidence: None,
             path: PathBuf::from("dummy.json"),
             file_name: "dummy.json".to_string(),
             scenario_name: "1wall 6targets small".to_string(),

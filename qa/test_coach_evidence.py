@@ -371,6 +371,35 @@ class EvidenceTests(unittest.TestCase):
             self.assertNotIn("embedded_ai_digest", rejected["replay_file"] or {})
             self.assertTrue(rejected["warnings"])
 
+    def test_compact_review_keeps_evidence_and_does_not_read_replay(self):
+        data=report()
+        data.update(export_replay_tier="L2",replay_digest_status="embedded",replay_ai_digest="Miss#1")
+        self.write(data)
+        with patch.object(mcp,"project_root",return_value=self.root), patch.object(mcp,"_replay_summary",wraps=mcp._replay_summary) as replay:
+            concise=mcp.read_telemetry_data("exported_sessions/test.json",summary_only=True)
+            replay.assert_not_called()
+            self.assertEqual(concise["status"],"ok")
+            self.assertEqual(concise["effective_replay_tier"],"L2")
+            self.assertTrue(concise["summary_only"])
+            full=mcp.read_telemetry_data("exported_sessions/test.json",summary_only=True,replay_tier="L2")
+            replay.assert_called_once()
+            self.assertIn("Miss#1",full["replay_file"]["embedded_ai_digest"])
+        with patch.object(coach,"_render_route3_replay_section",side_effect=AssertionError("compact must not load replay")):
+            text="\n".join(coach._render_route3_telemetry_section("run.json",data,compact=True))
+            self.assertIn("未读取侧车",text)
+            self.assertIn("甩枪",text)
+            self.assertIn("对账校验",text)
+
+    def test_manifest_fast_skip_already_reviewed_without_opening(self):
+        data=report()
+        path=self.exports/"old.json"
+        path.write_text(json.dumps(data),encoding="utf-8")
+        manifest=self.exports/"manifest.json"
+        manifest.write_text(json.dumps({"schema_version":1,"sessions":[{"session_key":"old.json","exported_rel_path":"exported_sessions/old.json"}]}),encoding="utf-8")
+        coach.mark_coach_state_analyzed(["old.json"],sync_runs=False)
+        with patch.object(coach,"load_json",side_effect=AssertionError("reviewed report should not be read")), redirect_stdout(io.StringIO()):
+            self.assertEqual(coach.cmd_exported_brief(no_mark=True,compact=True),0)
+
     def test_l3_request_without_sidecar_keeps_l2_evidence_and_explains_limit(self):
         data = report()
         data.update(export_replay_tier="L2", replay_digest_status="embedded", replay_ai_digest="Miss#1")

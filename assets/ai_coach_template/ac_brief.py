@@ -169,8 +169,10 @@ def read_state() -> Dict[str, Any]:
     for key in ("history", "history_keys"):
         if key in state and not isinstance(state[key], list):
             raise ValueError(f".state.json 的 {key} 格式异常")
+    if any(type(x) is not int for x in state.get("history", [])) or any(not isinstance(x,str) for x in state.get("history_keys", [])):
+        raise ValueError(".state.json 的复盘历史内容异常")
     starts = state.get("route3_reviewed_starts", {})
-    if not isinstance(starts, dict) or any(not isinstance(v, list) for v in starts.values()):
+    if not isinstance(starts, dict) or any(not isinstance(v, list) or any(type(t) is not int for t in v) for v in starts.values()):
         raise ValueError(".state.json 的跨源复盘记录格式异常")
     return state
 
@@ -1187,6 +1189,8 @@ def _analyzed_records(value: Any) -> Dict[str, Any]:
             raise ValueError("教练账本含无效的对局标识")
         key = key.strip().replace("\\", "/")
         if isinstance(record, dict):
+            if any(f in record and not isinstance(record[f], str) for f in ("summary", "analyzed_at")):
+                raise ValueError("教练账本分析字段格式异常")
             records[key] = record
         elif isinstance(record, str):
             records[key] = {"summary": record}

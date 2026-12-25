@@ -1866,7 +1866,7 @@ impl KovaaksCoachApp {
             ),
             |ui| {
                 let checks = inspect_ai_coach_workspace(&self.data_save_dir);
-                let grid_cols = ((ui.available_width() / 205.0).floor() as usize).clamp(2, 4);
+                let grid_cols = ((ui.available_width() / 245.0).floor() as usize).clamp(1, 3);
                 egui::Grid::new("ai_coach_files_grid")
                     .num_columns(grid_cols)
                     .spacing([10.0, 6.0])
@@ -1900,8 +1900,8 @@ impl KovaaksCoachApp {
                 ui.label(
                     RichText::new(tr(
                         lang,
-                        "用法：在 Claude Code / Codex / Cursor 等 harness 中把本程序生成的 AI Coach 文件夹选为工作目录（或直接在该文件夹内启动会话），Agent 会自动读取 AGENTS.md / CLAUDE.md 的引导；打完新对局后再点「生成 / 更新 Agent 引导文件」刷新数据即可。",
-                        "Usage: in your harness (Claude Code / Codex / Cursor) select the AI Coach folder generated here as the workspace root, or launch the session inside that folder — the agent then reads AGENTS.md / CLAUDE.md automatically. Refresh with 'Generate / Refresh Agent Docs' after new sessions.",
+                        "用法：在本地 Agent 中把 AI Coach 文件夹设为工作目录。Codex 读取 AGENTS.md、Claude Code 读取 CLAUDE.md；其他工具按其规则配置选择入口。普通复盘无需刷新模板；明确要求深入研究时才加载研究协议。升级会备份修改过的旧规则和工具至 template_backups/，保留个人记忆、偏好及研究。",
+                        "Set AI Coach as your local agent's workspace. Codex uses AGENTS.md; Claude Code uses CLAUDE.md. Configure other agents to load the appropriate entry point. Routine review needs no template refresh; research is opt-in. Changed managed files are backed up in template_backups/; personal memory, preferences and research stay intact.",
                     ))
                     .size(11.0)
                     .color(palette::TEXT_MUTED),

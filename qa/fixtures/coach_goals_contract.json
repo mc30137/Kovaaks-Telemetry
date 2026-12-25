@@ -1,0 +1,226 @@
+{
+  "schema_version": 1,
+  "goals": [
+    {
+      "id": "00000000000000000000000000000001",
+      "revision": 1,
+      "created_at_ms": 1760000000000,
+      "status": "active",
+      "definition": {
+        "name": "single",
+        "reason": "synthetic contract",
+        "action_cue": "confirm",
+        "scenarios": [
+          "Pasu"
+        ],
+        "rule": {
+          "kind": "count",
+          "required": 1,
+          "any_of": [
+            [
+              {
+                "metric": "score",
+                "op": "gt",
+                "threshold": 1200
+              }
+            ]
+          ]
+        },
+        "start_at_ms": 1760000000000
+      },
+      "progress": null,
+      "ended_at_ms": null
+    },
+    {
+      "id": "00000000000000000000000000000002",
+      "revision": 1,
+      "created_at_ms": 1760000000000,
+      "status": "active",
+      "definition": {
+        "name": "runs",
+        "reason": "synthetic contract",
+        "action_cue": "confirm",
+        "scenarios": [
+          "Pasu"
+        ],
+        "rule": {
+          "kind": "count",
+          "required": 3,
+          "any_of": []
+        },
+        "start_at_ms": 1760000000000
+      },
+      "progress": null,
+      "ended_at_ms": null
+    },
+    {
+      "id": "00000000000000000000000000000003",
+      "revision": 1,
+      "created_at_ms": 1760000000000,
+      "status": "active",
+      "definition": {
+        "name": "cumulative",
+        "reason": "synthetic contract",
+        "action_cue": "confirm",
+        "scenarios": [
+          "Pasu"
+        ],
+        "rule": {
+          "kind": "count",
+          "required": 3,
+          "any_of": [
+            [
+              {
+                "metric": "score",
+                "op": "gt",
+                "threshold": 1100
+              }
+            ]
+          ]
+        },
+        "start_at_ms": 1760000000000
+      },
+      "progress": null,
+      "ended_at_ms": null
+    },
+    {
+      "id": "00000000000000000000000000000004",
+      "revision": 1,
+      "created_at_ms": 1760000000000,
+      "status": "active",
+      "definition": {
+        "name": "streak",
+        "reason": "synthetic contract",
+        "action_cue": "confirm",
+        "scenarios": [
+          "Pasu"
+        ],
+        "rule": {
+          "kind": "consecutive",
+          "required": 2,
+          "any_of": [
+            [
+              {
+                "metric": "score",
+                "op": "gt",
+                "threshold": 1100
+              }
+            ]
+          ]
+        },
+        "start_at_ms": 1760000000000
+      },
+      "progress": null,
+      "ended_at_ms": null
+    },
+    {
+      "id": "00000000000000000000000000000005",
+      "revision": 1,
+      "created_at_ms": 1760000000000,
+      "status": "active",
+      "definition": {
+        "name": "mean",
+        "reason": "synthetic contract",
+        "action_cue": "confirm",
+        "scenarios": [
+          "Pasu"
+        ],
+        "rule": {
+          "kind": "rolling_mean",
+          "required": 1,
+          "any_of": [
+            [
+              {
+                "metric": "score",
+                "op": "ge",
+                "threshold": 1120
+              }
+            ]
+          ],
+          "window": 3
+        },
+        "start_at_ms": 1760000000000
+      },
+      "progress": null,
+      "ended_at_ms": null
+    },
+    {
+      "id": "00000000000000000000000000000006",
+      "revision": 1,
+      "created_at_ms": 1760000000000,
+      "status": "active",
+      "definition": {
+        "name": "m_of_n",
+        "reason": "synthetic contract",
+        "action_cue": "confirm",
+        "scenarios": [
+          "Pasu"
+        ],
+        "rule": {
+          "kind": "rolling_count",
+          "required": 2,
+          "any_of": [
+            [
+              {
+                "metric": "score",
+                "op": "gt",
+                "threshold": 1100
+              }
+            ]
+          ],
+          "window": 3
+        },
+        "start_at_ms": 1760000000000
+      },
+      "progress": null,
+      "ended_at_ms": null
+    },
+    {
+      "id": "00000000000000000000000000000007",
+      "revision": 1,
+      "created_at_ms": 1760000000000,
+      "status": "active",
+      "definition": {
+        "name": "and_or",
+        "reason": "synthetic contract",
+        "action_cue": "confirm",
+        "scenarios": [
+          "Pasu"
+        ],
+        "rule": {
+          "kind": "count",
+          "required": 1,
+          "any_of": [
+            [
+              {
+                "metric": "score",
+                "op": "gt",
+                "threshold": 1200
+              },
+              {
+                "metric": "accuracy_pct",
+                "op": "ge",
+                "threshold": 85
+              }
+            ],
+            [
+              {
+                "metric": "score",
+                "op": "ge",
+                "threshold": 1150
+              },
+              {
+                "metric": "accuracy_pct",
+                "op": "ge",
+                "threshold": 95
+              }
+            ]
+          ]
+        },
+        "start_at_ms": 1760000000000
+      },
+      "progress": null,
+      "ended_at_ms": null
+    }
+  ]
+}

@@ -1649,8 +1649,12 @@ fn main() {
             kovaaks_telemetry::gui::settings::resolve_data_save_dir(&data_root, &app_settings);
         let sessions_dir = kovaaks_telemetry::gui::settings::sessions_dir_for_save_dir(&save_dir);
         let _ = fs::create_dir_all(&sessions_dir);
-        if !app_settings.data_save_dir.trim().is_empty() {
-            let _ = kovaaks_telemetry::gui::settings::scaffold_ai_coach_workspace(&save_dir);
+        if !app_settings.data_save_dir.trim().is_empty()
+            || kovaaks_telemetry::gui::settings::ai_coach_dir_for_save_dir(&save_dir).is_dir()
+        {
+            if let Err(err) = kovaaks_telemetry::gui::settings::scaffold_ai_coach_workspace(&save_dir) {
+                eprintln!("AI Coach workspace upgrade: {err}");
+            }
         }
         let kovaaks_game_dir = if app_settings.kovaaks_game_dir.trim().is_empty() {
             PathBuf::new()
@@ -1720,8 +1724,12 @@ fn main() {
         kovaaks_telemetry::gui::settings::resolve_data_save_dir(&data_root, &app_settings);
     let sessions_dir = kovaaks_telemetry::gui::settings::sessions_dir_for_save_dir(&save_dir);
     let _ = fs::create_dir_all(&sessions_dir);
-    if !app_settings.data_save_dir.trim().is_empty() {
-        let _ = kovaaks_telemetry::gui::settings::scaffold_ai_coach_workspace(&save_dir);
+    if !app_settings.data_save_dir.trim().is_empty()
+        || kovaaks_telemetry::gui::settings::ai_coach_dir_for_save_dir(&save_dir).is_dir()
+    {
+        if let Err(err) = kovaaks_telemetry::gui::settings::scaffold_ai_coach_workspace(&save_dir) {
+            eprintln!("AI Coach workspace upgrade: {err}");
+        }
     }
     let kovaaks_game_dir = if app_settings.kovaaks_game_dir.trim().is_empty() {
         PathBuf::new()

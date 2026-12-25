@@ -126,6 +126,7 @@ pub(crate) fn weekday_mon0(days: i64) -> usize {
 pub(super) fn mk_day_entry(day: &str) -> crate::gui::data::SessionSummaryEntry {
     use crate::gui::data::{ScenarioCategory, SessionSummaryEntry};
         SessionSummaryEntry {
+            goal_evidence: None,
             path: PathBuf::new(),
             file_name: String::new(),
             scenario_name: "Test".to_string(),

@@ -307,6 +307,7 @@ pub(crate) fn extract_date_day(date_label: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SessionSummaryEntry {
+    pub(crate) goal_evidence: Option<super::coach_export::GoalEvidence>,
     pub(crate) path: PathBuf,
     pub(crate) file_name: String,
     pub(crate) scenario_name: String,
@@ -404,6 +405,10 @@ struct LightSessionMeta {
 #[derive(Deserialize)]
 struct LightIntegrityCheck {
     official_score: f32,
+    #[serde(default)]
+    duration_unverified: bool,
+    #[serde(default)]
+    official_pauses: Option<(usize, f64)>,
     #[serde(default)]
     pause_detected: bool,
     #[serde(default)]
@@ -966,7 +971,25 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
             beam: hdr.is_beam_tracking_session?,
             click_minute: eligible_click,
         }));
+    // The goal evaluator has a deliberately stricter, independent evidence mask;
+    // existing historical/diagnostic/statistical fields retain their old semantics.
+    let goal_evidence = super::coach_export::GoalEvidence {
+        eligible: !is_backfill && !is_synthetic && !is_empty_run && !is_incomplete
+            && !ic_hdr.pause_detected
+            && !ic_hdr.official_pauses.is_some_and(|(n,t)| n > 0 || t != 0.0)
+            && !ic_hdr.duration_unverified
+            && hdr.session_meta.duration_sec.is_finite() && hdr.session_meta.duration_sec > 0.0
+            && ic_hdr.official_shots_fired > 0
+            && ic_hdr.official_shots_hit <= ic_hdr.official_shots_fired
+            && ic_hdr.telemetry_shots_fired == ic_hdr.official_shots_fired
+            && ic_hdr.telemetry_shots_hit == ic_hdr.official_shots_hit,
+        score: (ic_hdr.perf_file_matched && ic_hdr.official_score.is_finite())
+            .then_some(f64::from(ic_hdr.official_score)),
+        accuracy_pct: (ic_hdr.official_shots_fired > 0 && ic_hdr.official_shots_hit <= ic_hdr.official_shots_fired)
+            .then(|| 100.0 * f64::from(ic_hdr.official_shots_hit) / f64::from(ic_hdr.official_shots_fired)),
+    };
     Some(SessionSummaryEntry {
+        goal_evidence: Some(goal_evidence),
         sector_settings,
         path: path.to_path_buf(),
         file_name,
@@ -2455,6 +2478,7 @@ mod tests {
     fn test_find_same_scenario_pb_entry_selects_highest_score_and_tiebreaks() {
         let mk = |file: &str, scen: &str, score: f32, acc: f32, ttk: f32, epoch: u64, synth: bool| {
             SessionSummaryEntry {
+                goal_evidence: None,
                 path: PathBuf::from(file),
                 file_name: file.to_string(),
                 scenario_name: scen.to_string(),
@@ -2925,4 +2949,45 @@ mod audit_qa_probes {
             0
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn goal_evidence_requires_verified_complete_nonpaused_run() {
+    let tmp = crate::temp_util::StagingTempDir::with_prefix("goal-evidence-").unwrap();
+    let path = tmp.path().join("run.json");
+    let base = serde_json::json!({
+        "session_meta":{"scenario_name":"Pasu","scenario_hash":"real","timestamp_utc":"2026-01-02T00:00:00Z","duration_sec":60.0,
+          "integrity_check":{"official_score":0.0,"perf_file_matched":true,"official_shots_fired":100,"telemetry_shots_fired":100,
+            "official_shots_hit":0,"telemetry_shots_hit":0}},
+        "overall_summary":{"accuracy_pct":0.0,"kills_total":0,"avg_ttk_ms":0.0}
+    });
+    let inspect = |v: &serde_json::Value| {
+        fs::write(&path, serde_json::to_vec(v).unwrap()).unwrap();
+        parse_session_summary(&path).unwrap().goal_evidence.unwrap()
+    };
+    let evidence = inspect(&base);
+    assert!(evidence.eligible);
+    assert_eq!(evidence.score, Some(0.0));
+    assert_eq!(evidence.accuracy_pct, Some(0.0));
+    for (field,value) in [
+        ("pause_detected",serde_json::json!(true)),("official_pauses",serde_json::json!([1,0.2])),
+        ("duration_unverified",serde_json::json!(true)),("incomplete_frame_data",serde_json::json!(true)),
+        ("telemetry_shots_fired",serde_json::json!(99)),("official_shots_hit",serde_json::json!(101)),
+        ("official_shots_fired",serde_json::json!(0))
+    ] {
+        let mut r=base.clone();
+        r["session_meta"]["integrity_check"][field]=value;
+        assert!(!inspect(&r).eligible,"{field}");
+    }
+    let mut r=base.clone();
+    r["session_meta"]["integrity_check"]["perf_file_matched"]=serde_json::json!(false);
+    assert!(inspect(&r).eligible);
+    assert_eq!(inspect(&r).score,None);
+    r=base.clone();
+    r["session_meta"]["duration_sec"]=serde_json::json!(0.0);
+    assert!(!inspect(&r).eligible);
+    r=base;
+    r["accuracy_heatmap"]=serde_json::json!({"coordinate_system":"backfilled_rawinput_only_no_3d_target_pos"});
+    assert!(!inspect(&r).eligible);
 }
