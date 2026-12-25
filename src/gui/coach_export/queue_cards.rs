@@ -57,7 +57,7 @@ pub(super) fn render_queue_kpis(
     let selected_hint = if selected_len > 0 {
         tr(lang, "可用于右侧批量导出", "Ready for batch export")
     } else {
-        tr(lang, "在左侧勾选特定对局", "Check runs on the left")
+        tr(lang, "在对局列表勾选", "Select runs in queue")
     };
 
     if avail_w >= 640.0 {

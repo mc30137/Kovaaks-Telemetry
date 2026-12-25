@@ -31,6 +31,7 @@ pub(super) fn render_queue(
     lang: UiLang,
     snapshot: QueueSnapshot<'_>,
     controls: QueueControls<'_>,
+    compact: bool,
 ) -> bool {
     let QueueSnapshot {
         sessions,
@@ -56,20 +57,11 @@ pub(super) fn render_queue(
         last_row_body_rect,
     } = controls;
     let mut refresh_requested = false;
-    egui::SidePanel::left("ai_coach_sessions_sidebar")
-        .resizable(true)
-        .default_width(304.0)
-        .min_width(276.0)
-        .max_width(480.0)
-        .frame(
-            egui::Frame::none()
-                .fill(palette::BG_DOCK)
-                .stroke(Stroke::NONE)
-                .inner_margin(Margin::symmetric(12.0, 12.0)),
-        )
-        .show(ctx, |ui| {
-            // 队列边栏右缘 1px 极细发丝分隔线
-            crate::gui::widgets::paint_panel_edge_hairline(ui, false, Vec2::splat(12.0));
+    let content = |ui: &mut egui::Ui| {
+            // 队列边栏右缘 1px 极细发丝分隔线，仅宽窗仍为侧栏。
+            if !compact {
+                crate::gui::widgets::paint_panel_edge_hairline(ui, false, Vec2::splat(12.0));
+            }
             // 标题与刷新状态按钮
             ui.horizontal(|ui| {
                 ui.label(
@@ -381,6 +373,17 @@ pub(super) fn render_queue(
                         );
                     }
                 });
-        });
+        };
+    let frame = egui::Frame::none()
+        .fill(palette::BG_DOCK)
+        .stroke(Stroke::NONE)
+        .inner_margin(Margin::symmetric(12.0, 12.0));
+    if compact {
+        egui::CentralPanel::default().frame(frame).show(ctx, content);
+    } else {
+        egui::SidePanel::left("ai_coach_sessions_sidebar")
+            .resizable(true).default_width(304.0).min_width(276.0).max_width(480.0)
+            .frame(frame).show(ctx, content);
+    }
     refresh_requested
 }

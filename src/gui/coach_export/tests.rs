@@ -706,6 +706,34 @@
         let _ = fs::remove_dir_all(&save_dir);
     }
 
+    #[test]
+    fn coach_compact_queue_and_workspace_share_selection() {
+        let dir=temp_dir_for_test("coach_compact");
+        let sessions=vec![mk_entry(&dir,"2026-12-01","compact.json","Pasu")];
+        let ctx=egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+        let mut page=CoachExportPage::default();
+        let screen=egui::Rect::from_min_size(Pos2::ZERO,Vec2::new(540.0,505.0));
+        let frame=|page:&mut CoachExportPage,events| ctx.run(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},
+            |ctx| { let _=page.render_page(ctx,UiLang::En,&dir,&sessions); });
+        let _=frame(&mut page,Vec::new());
+        assert!(page.last_row_body_rect.is_none(),"workspace is single-pane by default");
+        page.compact_show_queue=true;
+        for _ in 0..2 { let _=frame(&mut page,Vec::new()); }
+        let pos=page.last_row_body_rect.expect("same session row rendered in queue pane").center();
+        assert!(screen.contains(pos));
+        for pressed in [true,false] {
+            let _=frame(&mut page,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+                pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);
+        }
+        assert_eq!(page.selected_keys.len(),1);
+        page.compact_show_queue=false;
+        let _=frame(&mut page,Vec::new());
+        assert!(page.last_row_body_rect.is_none());
+        assert_eq!(page.selected_keys.len(),1,"changing pane must not clear the user's batch selection");
+        let _=fs::remove_dir_all(dir);
+    }
+
     /// 回归（P0）：二级说明弹窗打开时，遮罩必须夹在主页面与说明面板之间；
     /// 点击说明面板外空白只关闭说明层，不触发主页面跳转。
     #[test]

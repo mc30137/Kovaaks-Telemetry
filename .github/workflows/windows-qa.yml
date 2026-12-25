@@ -69,22 +69,6 @@ jobs:
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/test_release_privacy.ps1
 
-      # A review checkpoint may opt into the repository's complete native gate.
-      # This builds both executable targets privately on the runner. It neither
-      # packages artifacts nor creates a GitHub Release.
-      - name: UI v2 full native acceptance
-        if: (github.ref == 'refs/heads/feat/ui-v2-prototype-upgrade' && contains(github.event.head_commit.message, '[final-qa]')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'qa/full-'))
-        shell: pwsh
-        run: |
-          ./scripts/qa_gate.ps1 -StrictClippy -ReleaseBuild
-          $gateExit = $LASTEXITCODE
-          if ($gateExit -ne 0) {
-            if (Test-Path 'qa/logs/gate_py_unittest.log') {
-              Get-Content 'qa/logs/gate_py_unittest.log' -Tail 100
-            }
-            exit $gateExit
-          }
-
       - name: UI v2 synthetic visual and history workload
         if: (github.ref == 'refs/heads/feat/ui-v2-prototype-upgrade' && contains(github.event.head_commit.message, '[final-qa]')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'qa/full-'))
         shell: pwsh
@@ -100,7 +84,7 @@ jobs:
           $unique = @($png | Get-FileHash | Select-Object -ExpandProperty Hash -Unique)
           if ($unique.Count -ne 14) { throw 'Two named visual states rendered exactly the same image' }
           $coach = @(Get-ChildItem $env:KVK_COACH_VERIFY_DIR -Filter '*.png')
-          if ($coach.Count -ne 4 -or @($coach | Get-FileHash | Select-Object -ExpandProperty Hash -Unique).Count -ne 4) { throw 'Expected 4 distinct AI Coach/settings visual states' }
+          if ($coach.Count -ne 5 -or @($coach | Get-FileHash | Select-Object -ExpandProperty Hash -Unique).Count -ne 5) { throw 'Expected 5 distinct AI Coach/settings visual states' }
           cargo test --locked --lib measure_ui_v2_history_drawer -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --lib coach_goal_cross_language_process -- --ignored --nocapture
@@ -124,6 +108,22 @@ jobs:
           path: ${{ runner.temp }}/kvk-coach-synthetic/*.png
           if-no-files-found: error
           retention-days: 7
+
+      # A review checkpoint may opt into the repository's complete native gate.
+      # This builds both executable targets privately on the runner. It neither
+      # packages artifacts nor creates a GitHub Release.
+      - name: UI v2 full native acceptance
+        if: (github.ref == 'refs/heads/feat/ui-v2-prototype-upgrade' && contains(github.event.head_commit.message, '[final-qa]')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'qa/full-'))
+        shell: pwsh
+        run: |
+          ./scripts/qa_gate.ps1 -StrictClippy -ReleaseBuild
+          $gateExit = $LASTEXITCODE
+          if ($gateExit -ne 0) {
+            if (Test-Path 'qa/logs/gate_py_unittest.log') {
+              Get-Content 'qa/logs/gate_py_unittest.log' -Tail 100
+            }
+            exit $gateExit
+          }
 
       - name: Package Windows x64 release
         if: github.event_name == 'workflow_dispatch' && inputs.package_release

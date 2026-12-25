@@ -3413,7 +3413,32 @@ fn generate_ui_v2_full_app_screenshots() {
         app.settings.accent_preset=AccentPreset::FitnessIce;
         apply_accent_preset(&app.settings); apply_visuals(&ctx);
         app.lang=UiLang::En;
-        capture_view(&ctx,&mut app,&coach_out,"coach_en_ice_960_135.png",Vec2::new(960.0,680.0),1.35,-240.0);
+        app.coach_export_page.show_compact_queue_for_test(false);
+        let narrow=Vec2::new(960.0,680.0);
+        // Scroll the actual workspace, not the old side queue. Require both the real
+        // goal name and its progress text to be on-screen, not merely painted out of bounds.
+        for _ in 0..15 { let _=run_full_frame(&ctx,&mut app,narrow,1.35,Vec::new()); }
+        let mut goal_visible=false;
+        for _ in 0..10 {
+            let (out,logical)=run_full_frame(&ctx,&mut app,narrow,1.35,Vec::new());
+            let visible=|needle:&str| {
+                let mut hits=Vec::new();
+                b7_collect_text(&out.shapes,needle,false,&mut hits);
+                hits.iter().any(|(pos,rect,clip)| clip.contains(*pos) &&
+                    rect.right()<=logical.x+1.0 && rect.bottom()<=logical.y+1.0 && pos.y>=0.0)
+            };
+            if visible("Stable score") && visible("Current 2/8") { goal_visible=true;break; }
+            let _=run_full_frame(&ctx,&mut app,narrow,1.35,vec![
+                egui::Event::PointerMoved(Pos2::new(logical.x*0.70,logical.y*0.50)),
+                egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:Vec2::new(0.0,-120.0),modifiers:egui::Modifiers::NONE}
+            ]);
+            for _ in 0..24 { let _=run_full_frame(&ctx,&mut app,narrow,1.35,Vec::new()); }
+        }
+        assert!(goal_visible,"active goal and progress must be visible in the narrow English workspace");
+        capture_view(&ctx,&mut app,&coach_out,"coach_en_ice_960_135.png",narrow,1.35,0.0);
+        app.coach_export_page.show_compact_queue_for_test(true);
+        capture_view(&ctx,&mut app,&coach_out,"coach_en_ice_queue_960_135.png",narrow,1.35,0.0);
+        app.coach_export_page.show_compact_queue_for_test(false);
         app.active_page=PrimaryNavPage::Settings;
         app.settings_section=SettingsSection::AiAndUpdate;
         capture_view(&ctx,&mut app,&coach_out,"settings_en_ice_960_135.png",Vec2::new(960.0,680.0),1.35,0.0);
