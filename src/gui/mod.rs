@@ -7,6 +7,7 @@ pub mod app;
 pub(crate) mod coach_export;
 pub mod comparison_insights;
 pub mod data;
+pub mod diagnosis_card;
 mod celebration;
 pub(crate) mod f1_reveal;
 mod motion;
