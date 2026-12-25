@@ -2,10 +2,10 @@
 //!
 //! 量化评估各规则的误报率（FPR）、检出率（TPR）、弃权率及抗混杂/防基线污染能力。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kovaaks_telemetry::diagnosis::{
-    diagnose_session, DiagnosisCode, DiagnosisInput, GateStatus,
+    diagnose_session, DiagnosisCode, DiagnosisInput, DiagnosisReport, FindingPolarity, GateStatus,
 };
 use kovaaks_telemetry::types::{
     AiCoachSessionReport, DirectionalSectorStats, SensitivityMeta, ShotEventRecord,
@@ -243,7 +243,7 @@ fn collect_code_rates(
 
 #[test]
 fn monte_carlo_reliability_audit_report() {
-    let mut rng = Rng(0x2026_1225_0534_A2F1);
+    let mut rng = Rng(LEGACY_SEED);
     let n_null = 200usize;
     let n_plant = 100usize;
 
@@ -406,83 +406,23 @@ fn monte_carlo_reliability_audit_report() {
     assert_eq!(comp_n, 3, "必须严格剔除重复、未来时间、异灵敏度和缺失灵敏度污染局");
     assert!(!bl_ready, "有效可比局仅 3 局时基线不应就绪");
 
-    // 6. 植入明确弱点实验（量化 TPR）
-    type ShotGen = Box<dyn FnMut(&mut Rng) -> (Vec<ShotEventRecord>, Option<f32>)>;
-    let mut check_tpr = |label: &str, code: DiagnosisCode, in_strength: bool, mut make_shots: ShotGen| {
-        let mut hit = 0usize;
-        for i in 0..n_plant {
-            let (shots, score_ov) = make_shots(&mut rng);
-            let cur = build_click_run(&ts_for(24, i % 60), 33.2, shots, score_ov);
-            let d = diagnose_session(&DiagnosisInput {
-                report: &cur,
-                history_reports: &base_refs,
-                perf_run: None,
-                prior_perf_runs: &[],
-            });
-            let list = if in_strength { &d.strengths } else { &d.primary_findings };
-            if list.iter().any(|f| f.code == code) {
-                hit += 1;
-            }
-        }
-        println!("[MC] TPR {label}: {hit}/{n_plant} ({:.1}%)", 100.0 * hit as f64 / n_plant as f64);
-    };
+    // 6. 植入明确弱点实验：保留原随机流/注入强度及主卡 TPR 口径。
+    // 概率与实际植入效应只由 STRONG_HIT_PLANTS 定义。
+    for plant in &STRONG_HIT_PLANTS[..4] {
+        audit_strong_hit_plant(*plant, &mut rng, &base_refs, n_plant);
+    }
 
-    check_tpr("OpeningDip(-20pp)", DiagnosisCode::OpeningDip, false, Box::new(|rng| {
-        let mut s = gen_null_static_shots(rng, 100);
-        for x in s.iter_mut() {
-            let p = if x.t_ms <= 10_000.0 { 0.65 } else { 0.92 };
-            x.is_hit = rng.next_f64() < p;
-        }
-        (s, None)
-    }));
-
-    check_tpr("SecondHalfAccuracyDrop(-16pp)", DiagnosisCode::SecondHalfAccuracyDrop, false, Box::new(|rng| {
-        let mut s = gen_null_static_shots(rng, 100);
-        for (idx, x) in s.iter_mut().enumerate() {
-            x.is_hit = rng.next_f64() < if idx < 50 { 0.94 } else { 0.72 };
-        }
-        (s, None)
-    }));
-
-    check_tpr("SpeedAccuracyTradeoffIntraRun(-22pp)", DiagnosisCode::SpeedAccuracyTradeoffIntraRun, false, Box::new(|rng| {
-        let mut s = gen_null_static_shots(rng, 96);
-        for (idx, x) in s.iter_mut().enumerate() {
-            let fast = idx % 2 == 1;
-            x.flick_angle_deg = if idx < 48 { 10.0 } else { 20.0 };
-            x.shot_angular_speed_deg_s = if fast { 60.0 } else { 18.0 };
-            x.is_hit = rng.next_f64() < if fast { 0.65 } else { 0.95 };
-        }
-        (s, None)
-    }));
-
-    check_tpr("DirectionalWeakness(SW -26pp)", DiagnosisCode::DirectionalWeakness, false, Box::new(|rng| {
-        let mut s = gen_null_static_shots(rng, 112);
-        for (idx, x) in s.iter_mut().enumerate() {
-            x.direction_sector = SECTORS[idx % 8].to_string();
-            x.is_hit = rng.next_f64() < if x.direction_sector == "SW" { 0.60 } else { 0.93 };
-        }
-        (s, None)
-    }));
-
-    check_tpr("TtfsStageBottleneck(micro +45ms)", DiagnosisCode::TtfsStageBottleneck, false, Box::new(|rng| {
+    check_legacy_tpr("TtfsStageBottleneck(micro +45ms)", DiagnosisCode::TtfsStageBottleneck, false, &mut rng, &base_refs, n_plant, |rng| {
         let mut s = gen_null_static_shots(rng, 100);
         for x in s.iter_mut() {
             x.micro_corr_ms += 45.0;
         }
         (s, Some(850.0))
-    }));
+    });
 
-    check_tpr("LandingErrorImpact(overshoot -25pp)", DiagnosisCode::LandingErrorImpact, false, Box::new(|rng| {
-        let mut s = gen_null_static_shots(rng, 100);
-        for (idx, x) in s.iter_mut().enumerate() {
-            let ov = idx < 30;
-            x.landing_type = if ov { "OVERSHOOT".to_string() } else { "UNDERSHOOT".to_string() };
-            x.is_hit = rng.next_f64() < if ov { 0.62 } else { 0.92 };
-        }
-        (s, None)
-    }));
+    audit_strong_hit_plant(STRONG_HIT_PLANTS[4], &mut rng, &base_refs, n_plant);
 
-    check_tpr("PeakPerformanceStretch(10s burst)", DiagnosisCode::PeakPerformanceStretch, true, Box::new(|rng| {
+    check_legacy_tpr("PeakPerformanceStretch(10s burst)", DiagnosisCode::PeakPerformanceStretch, true, &mut rng, &base_refs, n_plant, |rng| {
         let mut s = Vec::with_capacity(110);
         let mut t = 400.0;
         for i in 0..110 {
@@ -511,9 +451,10 @@ fn monte_carlo_reliability_audit_report() {
             });
         }
         (s, None)
-    }));
+    });
 
     // 跟枪 TPR
+    let track_seed = rng.0;
     let mut track_hit = 0usize;
     for i in 0..n_plant {
         let mut cur = gen_null_tracking_run(&mut rng, &ts_for(25, i % 60));
@@ -534,7 +475,733 @@ fn monte_carlo_reliability_audit_report() {
         }
     }
     println!(
-        "[MC] TPR TrackingVelocityBias(1.25/75%): {track_hit}/{n_plant} ({:.1}%)",
-        100.0 * track_hit as f64 / n_plant as f64
+        "[MC] TPR TrackingVelocityBias(1.25/75%): {}; root_seed={LEGACY_SEED:#x}; start_state={track_seed:#x}",
+        rate(track_hit, n_plant)
     );
+}
+
+// 第三轮统计审计（纯测试代码）。不向产品传递自定义门禁或阈值。
+const LEGACY_SEED: u64 = 0x2026_1225_0534_A2F1;
+const AUDIT_SEEDS: [u64; 3] = [11, 29, 101];
+const SHOT_COUNTS: [usize; 4] = [12, 40, 100, 180];
+const RUNS_PER_SEED: usize = 100;
+const PRIOR_RUNS: usize = 10;
+const Z95: f64 = 1.959_963_984_540_054;
+
+fn wilson95(k: usize, n: usize) -> Option<(f64, f64)> {
+    assert!(k <= n);
+    if n == 0 {
+        return None;
+    }
+    let n = n as f64;
+    let p = k as f64 / n;
+    let z2 = Z95 * Z95;
+    let den = 1.0 + z2 / n;
+    let center = (p + z2 / (2.0 * n)) / den;
+    let margin = Z95 * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt() / den;
+    Some(((center - margin).max(0.0), (center + margin).min(1.0)))
+}
+
+fn rate(k: usize, n: usize) -> String {
+    match wilson95(k, n) {
+        Some((lo, hi)) => format!(
+            "{k}/{n} ({:.2}%; Wilson95 [{:.2}%, {:.2}%])",
+            100.0 * k as f64 / n as f64,
+            lo * 100.0,
+            hi * 100.0,
+        ),
+        None => "0/0 (NA; Wilson95 NA)".to_string(),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PlantGroup {
+    OpeningWindow { end_ms: f64 },
+    LastHalfShots,
+    FastAlternating,
+    SouthWest,
+    Overshoot { first: usize },
+    FirstQuarterShots,
+}
+
+impl PlantGroup {
+    // 只设置植入实验的协变量、返回所属概率组，不自行持有第二套命中概率。
+    fn assign(self, idx: usize, n: usize, shot: &mut ShotEventRecord) -> bool {
+        match self {
+            Self::OpeningWindow { end_ms } => shot.t_ms <= end_ms,
+            Self::LastHalfShots => idx >= n / 2,
+            Self::FastAlternating => {
+                let fast = idx % 2 == 1;
+                shot.flick_angle_deg = if idx < n / 2 { 10.0 } else { 20.0 };
+                shot.shot_angular_speed_deg_s = if fast { 60.0 } else { 18.0 };
+                fast
+            }
+            Self::SouthWest => {
+                shot.direction_sector = SECTORS[idx % 8].to_string();
+                shot.direction_sector == "SW"
+            }
+            Self::Overshoot { first } => {
+                let overshoot = idx < first;
+                shot.landing_type = if overshoot { "OVERSHOOT" } else { "UNDERSHOOT" }.into();
+                overshoot
+            }
+            Self::FirstQuarterShots => idx < n / 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HitPlant {
+    code: DiagnosisCode,
+    group: PlantGroup,
+    n_shots: usize,
+    control_p: f64,
+    plant_p: f64,
+}
+
+const STRONG_HIT_PLANTS: [HitPlant; 5] = [
+    HitPlant {
+        code: DiagnosisCode::OpeningDip,
+        group: PlantGroup::OpeningWindow { end_ms: 10_000.0 },
+        n_shots: 100,
+        control_p: 0.92,
+        plant_p: 0.65,
+    },
+    HitPlant {
+        code: DiagnosisCode::SecondHalfAccuracyDrop,
+        group: PlantGroup::LastHalfShots,
+        n_shots: 100,
+        control_p: 0.94,
+        plant_p: 0.72,
+    },
+    HitPlant {
+        code: DiagnosisCode::SpeedAccuracyTradeoffIntraRun,
+        group: PlantGroup::FastAlternating,
+        n_shots: 96,
+        control_p: 0.95,
+        plant_p: 0.65,
+    },
+    HitPlant {
+        code: DiagnosisCode::DirectionalWeakness,
+        group: PlantGroup::SouthWest,
+        n_shots: 112,
+        control_p: 0.93,
+        plant_p: 0.60,
+    },
+    HitPlant {
+        code: DiagnosisCode::LandingErrorImpact,
+        group: PlantGroup::Overshoot { first: 30 },
+        n_shots: 100,
+        control_p: 0.92,
+        plant_p: 0.62,
+    },
+];
+
+impl HitPlant {
+    fn weak_opening(n_shots: usize) -> Self {
+        Self {
+            code: DiagnosisCode::OpeningDip,
+            group: PlantGroup::FirstQuarterShots,
+            n_shots,
+            control_p: 0.90,
+            plant_p: 0.82,
+        }
+    }
+    fn effect_pp(self) -> f64 {
+        100.0 * (self.plant_p - self.control_p)
+    }
+    fn label(self) -> String {
+        format!(
+            "{:?}({:+.0}pp; {:?})",
+            self.code,
+            self.effect_pp(),
+            self.group
+        )
+    }
+    fn generate(self, rng: &mut Rng) -> (Vec<ShotEventRecord>, [f64; 2]) {
+        let mut shots = gen_null_static_shots(rng, self.n_shots);
+        let mut totals = [0usize; 2];
+        let mut hits = [0usize; 2];
+        for (idx, shot) in shots.iter_mut().enumerate() {
+            let planted = self.group.assign(idx, self.n_shots, shot);
+            let p = if planted {
+                self.plant_p
+            } else {
+                self.control_p
+            };
+            shot.is_hit = rng.next_f64() < p;
+            let g = usize::from(planted);
+            totals[g] += 1;
+            hits[g] += usize::from(shot.is_hit);
+        }
+        assert!(
+            totals.iter().all(|&x| x > 0),
+            "植入实验每局必须同时具备两组样本"
+        );
+        (
+            shots,
+            [
+                100.0 * hits[0] as f64 / totals[0] as f64,
+                100.0 * hits[1] as f64 / totals[1] as f64,
+            ],
+        )
+    }
+}
+
+#[derive(Default)]
+struct PlantCounts {
+    runs: usize,
+    tpr_primary: usize,
+    tpr_candidates: usize,
+    global_abstained: usize,
+    opening_notice: usize,
+    // 等权逐局原始命中比例之和，不把同局射击误当成独立的检出样本。
+    control_acc_sum: f64,
+    plant_acc_sum: f64,
+}
+
+impl PlantCounts {
+    fn observe(&mut self, d: &DiagnosisReport, code: DiagnosisCode, rates: [f64; 2]) {
+        self.runs += 1;
+        self.control_acc_sum += rates[0];
+        self.plant_acc_sum += rates[1];
+        self.global_abstained += usize::from(d.gate.status == GateStatus::Abstained);
+        if code == DiagnosisCode::OpeningDip {
+            self.opening_notice +=
+                usize::from(d.abstentions.iter().any(|a| a.topic == "opening_state"));
+        }
+        let hit = |f: &kovaaks_telemetry::diagnosis::DiagnosisFinding| {
+            f.code == code && f.polarity == FindingPolarity::Issue
+        };
+        let primary = d.primary_findings.iter().any(hit);
+        let candidate = primary || d.secondary_findings.iter().any(hit);
+        self.tpr_primary += usize::from(primary);
+        self.tpr_candidates += usize::from(candidate);
+    }
+    fn merge(&mut self, x: &Self) {
+        self.runs += x.runs;
+        self.tpr_primary += x.tpr_primary;
+        self.tpr_candidates += x.tpr_candidates;
+        self.global_abstained += x.global_abstained;
+        self.opening_notice += x.opening_notice;
+        self.control_acc_sum += x.control_acc_sum;
+        self.plant_acc_sum += x.plant_acc_sum;
+    }
+    fn print(&self, group: &str, seeds: &str, plant: HitPlant) {
+        assert!(self.runs > 0 && self.tpr_primary <= self.tpr_candidates);
+        let opening_notice = if plant.code == DiagnosisCode::OpeningDip {
+            rate(self.opening_notice, self.runs)
+        } else {
+            "NA (not OpeningDip)".to_string()
+        };
+        let bc = self.control_acc_sum / self.runs as f64;
+        let pc = self.plant_acc_sum / self.runs as f64;
+        println!(
+            "[PLANT] group={group} seed={seeds} label={} shots={} p_control={:.3} p_plant={:.3} intended_pp={:+.2} measured_control_pct={bc:.3} measured_plant_pct={pc:.3} measured_effect_pp={:+.3} TPR_primary={} TPR_candidates={} global_abstained={} opening_state_notice={opening_notice}",
+            plant.label(), plant.n_shots, plant.control_p, plant.plant_p, plant.effect_pp(),
+            pc - bc, rate(self.tpr_primary, self.runs), rate(self.tpr_candidates, self.runs),
+            rate(self.global_abstained, self.runs),
+        );
+    }
+}
+
+fn audit_strong_hit_plant(
+    plant: HitPlant,
+    rng: &mut Rng,
+    history: &[&AiCoachSessionReport],
+    runs: usize,
+) {
+    let start_state = rng.0;
+    let mut counts = PlantCounts::default();
+    for i in 0..runs {
+        let (shots, measured) = plant.generate(rng);
+        let cur = build_click_run(&ts_for(24, i % 60), 33.2, shots, None);
+        let d = diagnose_session(&DiagnosisInput {
+            report: &cur,
+            history_reports: history,
+            perf_run: None,
+            prior_perf_runs: &[],
+        });
+        counts.observe(&d, plant.code, measured);
+    }
+    assert_eq!(counts.global_abstained, 0);
+    let label = plant.label();
+    println!("[MC] TPR {label}: {}", rate(counts.tpr_primary, runs));
+    counts.print(
+        "legacy_strong",
+        &format!("{LEGACY_SEED:#x}/start_state={start_state:#x}"),
+        plant,
+    );
+}
+
+// 非本轮错误标签的旧有耗时/亮点实验仍按原顺序和原生成器运行。
+fn check_legacy_tpr(
+    label: &str,
+    code: DiagnosisCode,
+    in_strength: bool,
+    rng: &mut Rng,
+    history: &[&AiCoachSessionReport],
+    runs: usize,
+    mut make_shots: impl FnMut(&mut Rng) -> (Vec<ShotEventRecord>, Option<f32>),
+) {
+    let start_state = rng.0;
+    let mut hit = 0;
+    for i in 0..runs {
+        let (shots, score_ov) = make_shots(rng);
+        let cur = build_click_run(&ts_for(24, i % 60), 33.2, shots, score_ov);
+        let d = diagnose_session(&DiagnosisInput {
+            report: &cur,
+            history_reports: history,
+            perf_run: None,
+            prior_perf_runs: &[],
+        });
+        let list = if in_strength {
+            &d.strengths
+        } else {
+            &d.primary_findings
+        };
+        hit += usize::from(list.iter().any(|f| f.code == code));
+    }
+    println!(
+        "[MC] TPR {label}: {}; root_seed={LEGACY_SEED:#x}; start_state={start_state:#x}",
+        rate(hit, runs)
+    );
+}
+
+#[test]
+fn plant_parameter_and_wilson_contract() {
+    // 这五个数字是原实验实际注入强度的冻结回归，防止只改标签或偷改生成器。
+    for (plant, expected) in STRONG_HIT_PLANTS
+        .iter()
+        .zip([-27.0_f64, -22.0, -30.0, -33.0, -30.0])
+    {
+        assert!((plant.effect_pp() - expected).abs() < 1e-9);
+        assert!(plant.label().contains(&format!("{expected:+.0}pp")));
+        assert!((0.0..=1.0).contains(&plant.control_p) && (0.0..=1.0).contains(&plant.plant_p));
+    }
+    assert!((HitPlant::weak_opening(40).effect_pp() + 8.0).abs() < 1e-9);
+    assert_eq!(wilson95(0, 0), None);
+    let (_, u) = wilson95(0, 100).unwrap();
+    let (l, _) = wilson95(100, 100).unwrap();
+    let (a, b) = wilson95(50, 100).unwrap();
+    assert!((u - 0.0369935).abs() < 1e-6 && (l - (1.0 - u)).abs() < 1e-12);
+    assert!((a - 0.4038315).abs() < 1e-6 && (b - (1.0 - a)).abs() < 1e-12);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NullModel {
+    Independent = 1,
+    ContinuousCorrelated = 2,
+    StreakyMarkov = 3,
+}
+const MODELS: [NullModel; 3] = [
+    NullModel::Independent,
+    NullModel::ContinuousCorrelated,
+    NullModel::StreakyMarkov,
+];
+const HIT_MEAN: f64 = 0.90;
+const LATENT_RHO: f64 = 0.90;
+const LATENT_PROB_AMPLITUDE: f64 = 0.09;
+const MARKOV_HIT_AFTER_HIT: f64 = 0.95;
+const MARKOV_HIT_AFTER_MISS: f64 = 0.45;
+
+impl NullModel {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Independent => "independent",
+            Self::ContinuousCorrelated => "continuous_correlated",
+            Self::StreakyMarkov => "streaky_markov",
+        }
+    }
+    fn sample_hits(self, shots: &mut [ShotEventRecord], rng: &mut Rng) {
+        match self {
+            Self::Independent => {
+                for s in shots {
+                    s.is_hit = rng.next_f64() < HIT_MEAN;
+                }
+            }
+            Self::ContinuousCorrelated => {
+                // z0 ~ N(0,1)，z_t=ρ z_{t-1}+sqrt(1-ρ²)ε，
+                // 对称的 tanh(z) 保证长期 E[p]=.90，p 在 [.81,.99]，
+                // ρ 是连续潜变量而不是二值命中序列的相关系数。
+                let mut z = rng.normal();
+                let innovation_sd = (1.0 - LATENT_RHO * LATENT_RHO).sqrt();
+                for (i, s) in shots.iter_mut().enumerate() {
+                    if i != 0 {
+                        z = LATENT_RHO * z + innovation_sd * rng.normal();
+                    }
+                    let p = HIT_MEAN + LATENT_PROB_AMPLITUDE * z.tanh();
+                    s.is_hit = rng.next_f64() < p;
+                }
+            }
+            Self::StreakyMarkov => {
+                // 平稳初态 π_H=p01/(1-p11+p01)=.90；命中/脱靶的 lag-1 相关约 .50。
+                let pi =
+                    MARKOV_HIT_AFTER_MISS / (1.0 - MARKOV_HIT_AFTER_HIT + MARKOV_HIT_AFTER_MISS);
+                let mut previous = false;
+                for (i, s) in shots.iter_mut().enumerate() {
+                    let p = if i == 0 {
+                        pi
+                    } else if previous {
+                        MARKOV_HIT_AFTER_HIT
+                    } else {
+                        MARKOV_HIT_AFTER_MISS
+                    };
+                    s.is_hit = rng.next_f64() < p;
+                    previous = s.is_hit;
+                }
+            }
+        }
+    }
+}
+
+// 将主种子、模型/实验域、样本量、试验编号与用途编码为互不重叠的位域，
+// 经 SplitMix64 置换得到 xorshift64 的独立起始状态。每次试验 10 局历史和本局
+// 都分别生成，而非复用一组共同的历史记录造成跨试验相关。
+fn trial_seed(seed: u64, domain: u8, n: usize, trial: usize, stream: u8) -> u64 {
+    assert!(seed < (1 << 16) && n < 256 && trial < (1 << 16));
+    let mut x = (seed << 48)
+        | (u64::from(domain) << 40)
+        | ((n as u64) << 32)
+        | ((trial as u64) << 8)
+        | u64::from(stream);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let x = x ^ (x >> 31);
+    assert_ne!(x, 0);
+    x
+}
+
+fn null_report(
+    model: NullModel,
+    seed: u64,
+    domain: u8,
+    n: usize,
+    trial: usize,
+    stream: u8,
+    ts: &str,
+) -> AiCoachSessionReport {
+    let mut feature_rng = Rng(trial_seed(seed, domain, n, trial, stream));
+    let mut hit_rng = Rng(trial_seed(seed, domain, n, trial, stream + 1));
+    let mut shots = gen_null_static_shots(&mut feature_rng, n);
+    model.sample_hits(&mut shots, &mut hit_rng);
+    build_click_run(ts, 33.2, shots, None)
+}
+
+fn prior_reports(
+    model: NullModel,
+    seed: u64,
+    domain: u8,
+    n: usize,
+    trial: usize,
+) -> Vec<AiCoachSessionReport> {
+    (0..PRIOR_RUNS)
+        .map(|j| {
+            let ts = format!("2026-12-20T00:{j:02}:00Z");
+            null_report(model, seed, domain, n, trial, (2 + j * 2) as u8, &ts)
+        })
+        .collect()
+}
+
+fn diagnose_with_independent_priors(
+    cur: &AiCoachSessionReport,
+    prior: &[AiCoachSessionReport],
+) -> DiagnosisReport {
+    assert_eq!(prior.len(), PRIOR_RUNS);
+    assert!(prior
+        .iter()
+        .all(|h| h.session_meta.timestamp_utc < cur.session_meta.timestamp_utc));
+    let refs: Vec<_> = prior.iter().collect();
+    let d = diagnose_session(&DiagnosisInput {
+        report: cur,
+        history_reports: &refs,
+        perf_run: None,
+        prior_perf_runs: &[],
+    });
+    if d.gate.status != GateStatus::Abstained {
+        let h = d.history_comparison.as_ref().unwrap();
+        assert_eq!(h.comparable_runs, PRIOR_RUNS);
+        assert!(h.baseline_ready);
+    }
+    d
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct CalibrationCounts {
+    runs: usize,
+    hits: usize,
+    shots: usize,
+    issue_pre: usize,
+    issue_post: usize,
+    issue_or_strength_pre: usize,
+    issue_or_strength_post: usize,
+    global_abstained: usize,
+    zero_cards: usize,
+    zero_cards_nonglobal: usize,
+    codes_pre: BTreeMap<String, usize>,
+    codes_post: BTreeMap<String, usize>,
+    topics: BTreeMap<String, usize>,
+}
+
+impl CalibrationCounts {
+    fn observe(&mut self, d: &DiagnosisReport, shots: usize, hits: usize) {
+        self.runs += 1;
+        self.shots += shots;
+        self.hits += hits;
+        let global = d.gate.status == GateStatus::Abstained;
+        // 先做局内按码去重：同一码出现在主/次时不能把一局当成两局。
+        let pre: BTreeSet<_> = d
+            .primary_findings
+            .iter()
+            .chain(&d.secondary_findings)
+            .filter(|f| f.polarity == FindingPolarity::Issue)
+            .map(|f| format!("{:?}", f.code))
+            .collect();
+        let post: BTreeSet<_> = d
+            .primary_findings
+            .iter()
+            .filter(|f| f.polarity == FindingPolarity::Issue)
+            .map(|f| format!("{:?}", f.code))
+            .collect();
+        assert!(post.is_subset(&pre));
+        assert!(
+            !pre.contains("ScoreChangeContributors"),
+            "事实分差卡不得计入训练问题 FWER"
+        );
+        self.issue_pre += usize::from(!pre.is_empty());
+        self.issue_post += usize::from(!post.is_empty());
+        for key in pre {
+            *self.codes_pre.entry(key).or_default() += 1;
+        }
+        for key in post {
+            *self.codes_post.entry(key).or_default() += 1;
+        }
+        let noncontext_post = d.primary_findings.iter().chain(&d.strengths).any(|f| {
+            matches!(
+                f.polarity,
+                FindingPolarity::Issue | FindingPolarity::Strength
+            )
+        });
+        let noncontext_pre = noncontext_post
+            || d.secondary_findings.iter().any(|f| {
+                matches!(
+                    f.polarity,
+                    FindingPolarity::Issue | FindingPolarity::Strength
+                )
+            });
+        self.issue_or_strength_pre += usize::from(noncontext_pre);
+        self.issue_or_strength_post += usize::from(noncontext_post);
+        let zero = d.primary_findings.is_empty() && d.strengths.is_empty();
+        self.zero_cards += usize::from(zero);
+        self.zero_cards_nonglobal += usize::from(zero && !global);
+        self.global_abstained += usize::from(global);
+        let topics: BTreeSet<_> = d.abstentions.iter().map(|a| a.topic.as_str()).collect();
+        if global {
+            assert!(zero && !noncontext_pre && d.secondary_findings.is_empty());
+            assert!(
+                topics.is_empty(),
+                "全局门禁退出，不将未检查的局部规则虚报为已弃权"
+            );
+        }
+        for t in topics {
+            *self.topics.entry(t.to_string()).or_default() += 1;
+        }
+    }
+
+    fn merge(&mut self, x: &Self) {
+        self.runs += x.runs;
+        self.hits += x.hits;
+        self.shots += x.shots;
+        self.issue_pre += x.issue_pre;
+        self.issue_post += x.issue_post;
+        self.issue_or_strength_pre += x.issue_or_strength_pre;
+        self.issue_or_strength_post += x.issue_or_strength_post;
+        self.global_abstained += x.global_abstained;
+        self.zero_cards += x.zero_cards;
+        self.zero_cards_nonglobal += x.zero_cards_nonglobal;
+        for (dst, src) in [
+            (&mut self.codes_pre, &x.codes_pre),
+            (&mut self.codes_post, &x.codes_post),
+            (&mut self.topics, &x.topics),
+        ] {
+            for (k, v) in src {
+                *dst.entry(k.clone()).or_default() += v;
+            }
+        }
+    }
+
+    fn check_invariants(&self, n_shots: usize) {
+        assert!(self.issue_pre >= self.issue_post && self.issue_pre <= self.runs);
+        assert!(self.codes_pre.values().all(|v| *v <= self.issue_pre));
+        assert!(self.codes_post.values().all(|v| *v <= self.issue_post));
+        assert!(self.codes_pre.values().sum::<usize>() >= self.issue_pre);
+        assert!(self.codes_post.values().sum::<usize>() >= self.issue_post);
+        assert!(self.codes_post.iter().all(|(k, v)| *v <= self.codes_pre[k]));
+        assert!(
+            self.issue_or_strength_pre >= self.issue_pre
+                && self.issue_or_strength_pre >= self.issue_or_strength_post
+        );
+        assert!(self.issue_or_strength_post >= self.issue_post);
+        assert!(self.issue_or_strength_pre <= self.runs);
+        assert_eq!(
+            self.zero_cards,
+            self.zero_cards_nonglobal + self.global_abstained
+        );
+        assert!(self
+            .topics
+            .values()
+            .all(|v| *v <= self.runs - self.global_abstained));
+        assert_eq!(self.shots, self.runs * n_shots);
+        if n_shots == 12 {
+            assert_eq!(self.global_abstained, self.runs);
+            assert_eq!(self.issue_pre, 0);
+            assert_eq!(self.zero_cards, self.runs);
+            assert_eq!(self.issue_or_strength_pre, 0);
+        } else {
+            assert_eq!(self.global_abstained, 0, "完整合成点击局不应全局弃权");
+        }
+    }
+
+    fn print(&self, model: NullModel, n: usize, seed_label: &str) {
+        let name = model.name();
+        let m = self.runs;
+        println!(
+            "[CAL] model={name} shots={n} seed={seed_label} runs={m} hit_tot={}/{} hit_pct={:.3} any_issue_pre={} any_issue_post={} global_abstained={} zero_cards={} zero_nonglobal={} issue_strength_pre={} issue_strength_post={}",
+            self.hits, self.shots, 100.0 * self.hits as f64 / self.shots as f64,
+            rate(self.issue_pre,m), rate(self.issue_post,m), rate(self.global_abstained,m),
+            rate(self.zero_cards,m), rate(self.zero_cards_nonglobal,m-self.global_abstained),
+            rate(self.issue_or_strength_pre,m), rate(self.issue_or_strength_post,m),
+        );
+        // topic 以全局未弃权局为实际可执行局部规则的条件分母，也同时保留全样本分母。
+        for (topic, &k) in &self.topics {
+            println!("[TOPIC] model={name} shots={n} seed={seed_label} topic={topic} all={} nonglobal={}",
+                rate(k,m), rate(k,m-self.global_abstained));
+        }
+        if n == 100 && !matches!(model, NullModel::Independent) {
+            let keys: BTreeSet<_> = self
+                .codes_pre
+                .keys()
+                .chain(self.codes_post.keys())
+                .collect();
+            for code in keys {
+                let pre = self.codes_pre.get(code).copied().unwrap_or(0);
+                let post = self.codes_post.get(code).copied().unwrap_or(0);
+                println!("[CODE] model={name} shots={n} seed={seed_label} code={code} pre_all={} pre_share_of_flagged={} post_all={} post_share_of_flagged={}",
+                    rate(pre,m), rate(pre,self.issue_pre), rate(post,m), rate(post,self.issue_post));
+            }
+        }
+    }
+}
+
+fn calibration_trial(
+    model: NullModel,
+    seed: u64,
+    n: usize,
+    trial: usize,
+) -> (DiagnosisReport, usize) {
+    let domain = model as u8;
+    let cur = null_report(model, seed, domain, n, trial, 0, "2026-12-21T00:00:00Z");
+    let history = prior_reports(model, seed, domain, n, trial);
+    let hits = cur.shot_events.iter().filter(|s| s.is_hit).count();
+    (diagnose_with_independent_priors(&cur, &history), hits)
+}
+
+// 基准 24a9987 的未修改产品引擎，使用本文件固定模型/种子首次实测的 pooled
+// 前/后 Any-Issue 次数（每格 300 局）。防恶化上限=历史实测 Wilson95 上界 + 2pp；
+// 这不代表产品目标或“通过统计校准”，也不改变任何诊断阈值。
+// 保留原始参考值；未来不得直接用变更后引擎的回测结果重写。
+const FWER_REFERENCE_RUNS: usize = 300;
+const FWER_REFERENCE: [[(usize, usize); 4]; 3] = [
+    [(0, 0), (7, 7), (24, 24), (23, 23)],
+    [(0, 0), (5, 5), (40, 40), (38, 38)],
+    [(0, 0), (5, 5), (67, 67), (66, 66)],
+];
+const REGRESSION_SLACK: f64 = 0.02;
+
+fn check_fwer_reference_envelope(model: NullModel, n: usize, counts: &CalibrationCounts) {
+    assert_eq!(
+        counts.runs, FWER_REFERENCE_RUNS,
+        "校准采样数改变须独立评估回归表"
+    );
+    let n_idx = SHOT_COUNTS.iter().position(|&x| x == n).unwrap();
+    let (ref_pre, ref_post) = FWER_REFERENCE[(model as usize) - 1][n_idx];
+    let cap = |k| (wilson95(k, FWER_REFERENCE_RUNS).unwrap().1 + REGRESSION_SLACK).min(1.0);
+    let pre_cap = cap(ref_pre);
+    let post_cap = cap(ref_post);
+    let name = model.name();
+    println!("[GUARD] model={name} shots={n} seed=pooled ref_pre={ref_pre}/{FWER_REFERENCE_RUNS} ref_post={ref_post}/{FWER_REFERENCE_RUNS} cap_pre_pct={:.2} cap_post_pct={:.2}", pre_cap * 100.0, post_cap * 100.0);
+    assert!(
+        counts.issue_pre as f64 / counts.runs as f64 <= pre_cap,
+        "{name}/{n}: any-issue candidates exceeded reference regression envelope"
+    );
+    assert!(
+        counts.issue_post as f64 / counts.runs as f64 <= post_cap,
+        "{name}/{n}: primary any-issue exceeded reference regression envelope"
+    );
+}
+
+#[test]
+fn whole_session_null_calibration() {
+    println!("[CAL_METHOD] seeds={AUDIT_SEEDS:?} repetitions_per_seed={RUNS_PER_SEED} fresh_strict_prior_per_trial={PRIOR_RUNS} hit_mean={HIT_MEAN} latent_rho={LATENT_RHO} latent_prob_amplitude={LATENT_PROB_AMPLITUDE} stationary_markov_p11={MARKOV_HIT_AFTER_HIT} p01={MARKOV_HIT_AFTER_MISS}");
+    println!("[CAL_METHOD] pre=engine_returned_primary+secondary_issue_after_internal_dedup; post=primary_issue; context_and_strength_excluded_from_FWER; issue_strength is NOT FWER. Unlisted code/topic=0, global abstained has no local notices. Conditional code shares overlap and need not sum to 100%.");
+    assert!(
+        (MARKOV_HIT_AFTER_MISS / (1.0 - MARKOV_HIT_AFTER_HIT + MARKOV_HIT_AFTER_MISS) - HIT_MEAN)
+            .abs()
+            < 1e-12
+    );
+    for model in MODELS {
+        for n in SHOT_COUNTS {
+            let mut pool = CalibrationCounts::default();
+            for seed in AUDIT_SEEDS {
+                let mut counts = CalibrationCounts::default();
+                for trial in 0..RUNS_PER_SEED {
+                    let (report, hits) = calibration_trial(model, seed, n, trial);
+                    if trial == 0 {
+                        // 同一全量报告（包括基线、排序、局部弃权）及命中数确定性重现。
+                        let repeated = calibration_trial(model, seed, n, trial);
+                        assert_eq!(repeated, (report.clone(), hits));
+                    }
+                    counts.observe(&report, n, hits);
+                }
+                counts.check_invariants(n);
+                counts.print(model, n, &seed.to_string());
+                pool.merge(&counts);
+            }
+            assert_eq!(pool.runs, RUNS_PER_SEED * AUDIT_SEEDS.len());
+            pool.check_invariants(n);
+            assert!(
+                (pool.hits as f64 / pool.shots as f64 - HIT_MEAN).abs() < 0.04,
+                "零模型观测整体命中率偏离平稳均值"
+            );
+            pool.print(model, n, "pooled");
+            check_fwer_reference_envelope(model, n, &pool);
+        }
+    }
+}
+
+#[test]
+fn weak_opening_effect_observation() {
+    // 独立于原强效应；前1/4枪 .82 vs 其余 .90。仍由真实 diagnose_session
+    // 的实际开局时间窗判断，而非把规则改成前1/4枪。历史每局独立生成。
+    const DOMAIN: u8 = 4;
+    for n in [40, 100, 180] {
+        let plant = HitPlant::weak_opening(n);
+        let mut pool = PlantCounts::default();
+        for seed in AUDIT_SEEDS {
+            let mut counts = PlantCounts::default();
+            for trial in 0..RUNS_PER_SEED {
+                let mut rng = Rng(trial_seed(seed, DOMAIN, n, trial, 0));
+                let (shots, measured) = plant.generate(&mut rng);
+                let cur = build_click_run("2026-12-21T00:00:00Z", 33.2, shots, None);
+                let history = prior_reports(NullModel::Independent, seed, DOMAIN, n, trial);
+                let d = diagnose_with_independent_priors(&cur, &history);
+                counts.observe(&d, plant.code, measured);
+            }
+            counts.print("weak_first_quarter", &seed.to_string(), plant);
+            pool.merge(&counts);
+        }
+        pool.print("weak_first_quarter", "pooled", plant);
+        assert_eq!(pool.global_abstained, 0);
+        assert_eq!(pool.runs, RUNS_PER_SEED * AUDIT_SEEDS.len());
+    }
 }
