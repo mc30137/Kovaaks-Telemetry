@@ -1804,6 +1804,34 @@ fn readout(ui: &mut egui::Ui, v: &Readout<'_>, size: f32, matrix: bool) {
     }
 }
 
+fn missing_verdict_summary_text(
+    ic: &crate::types::IntegrityCheck,
+    paired_paused: bool,
+    lang: UiLang,
+) -> &'static str {
+    let paused = ic.pause_detected || paired_paused;
+    let legacy_paused = paired_paused && !ic.pause_detected;
+    if paused && !ic.incomplete_frames() {
+        tr(
+            lang,
+            "本局中途存在暂停，暂无诊断摘要。",
+            "Paused run. No diagnostic summary.",
+        )
+    } else if legacy_paused && ic.incomplete_frames() {
+        tr(
+            lang,
+            "本局中途存在暂停（旧档完整性待复核），暂无诊断摘要。",
+            "Paused run (legacy integrity unverified). No diagnostic summary.",
+        )
+    } else {
+        tr(
+            lang,
+            "逐帧数据不完整，暂无诊断摘要。",
+            "Incomplete frames. No diagnostic summary.",
+        )
+    }
+}
+
 /// 单局及对比 KPI 的只读展示证据；导航意图由 PageNavActions 回传。
 pub(super) struct GlobalKpiView<'a> {
     pub(super) report: &'a AiCoachSessionReport,
@@ -2233,11 +2261,7 @@ pub(super) fn render_global_kpi_ribbon(
                     best,
                 );
             } else {
-                ui.weak(tr(
-                    lang,
-                    "逐帧数据不完整，暂无诊断摘要。",
-                    "Incomplete frames. No diagnostic summary.",
-                ));
+                ui.weak(missing_verdict_summary_text(ic, paired_paused, lang));
             }
         },
     );
@@ -2565,5 +2589,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn missing_verdict_summary_distinguishes_pause_from_incomplete() {
+        use crate::types::IntegrityCheck;
+
+        // 1) 新版完整暂停局
+        let paused_ok = IntegrityCheck {
+            pause_detected: true,
+            incomplete_frame_data: false,
+            ..Default::default()
+        };
+        let zh_paused = missing_verdict_summary_text(&paused_ok, false, UiLang::Zh);
+        let en_paused = missing_verdict_summary_text(&paused_ok, false, UiLang::En);
+        assert!(zh_paused.contains("暂停") && !zh_paused.contains("不完整"));
+        assert!(en_paused.contains("Paused") && !en_paused.contains("Incomplete"));
+
+        // 2) 旧档暂停且完整性待复核
+        let legacy_paused = IntegrityCheck {
+            pause_detected: false,
+            incomplete_frame_data: true,
+            ..Default::default()
+        };
+        let zh_legacy = missing_verdict_summary_text(&legacy_paused, true, UiLang::Zh);
+        let en_legacy = missing_verdict_summary_text(&legacy_paused, true, UiLang::En);
+        assert!(zh_legacy.contains("暂停") && zh_legacy.contains("待复核"));
+        assert!(en_legacy.contains("Paused") && en_legacy.contains("legacy"));
+
+        // 3) 新版暂停局同时存在真实缺帧
+        let paused_incomplete = IntegrityCheck {
+            pause_detected: true,
+            incomplete_frame_data: true,
+            ..Default::default()
+        };
+        assert!(missing_verdict_summary_text(&paused_incomplete, true, UiLang::Zh).contains("不完整"));
+        assert!(missing_verdict_summary_text(&paused_incomplete, true, UiLang::En).contains("Incomplete"));
+
+        // 4) 普通缺帧局
+        let incomplete = IntegrityCheck {
+            pause_detected: false,
+            incomplete_frame_data: true,
+            ..Default::default()
+        };
+        assert!(missing_verdict_summary_text(&incomplete, false, UiLang::Zh).contains("不完整"));
+        assert!(missing_verdict_summary_text(&incomplete, false, UiLang::En).contains("Incomplete"));
     }
 }

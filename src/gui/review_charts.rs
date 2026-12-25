@@ -792,6 +792,44 @@ pub(crate) fn describe_incomplete_frame_reason(
     .to_string()
 }
 
+pub(crate) fn describe_core_conclusions_notice(
+    report: &AiCoachSessionReport,
+    lang: UiLang,
+) -> (&'static str, String) {
+    let ic = &report.session_meta.integrity_check;
+    if ic.pause_detected && !ic.incomplete_frames() {
+        let title = tr(
+            lang,
+            "本局中途存在暂停，暂不生成综合评级；以下客观统计仍可参考。",
+            "This run was paused; grading is skipped, while objective stats below still apply.",
+        );
+        let detail = ic
+            .official_pauses
+            .filter(|(n, t)| *n > 0 && t.is_finite() && *t >= 0.0)
+            .map(|(n, t)| match lang {
+                UiLang::Zh => format!("（{n} 次 / {t:.1}s）"),
+                UiLang::En => format!(" ({n} / {t:.1}s)"),
+            })
+            .unwrap_or_default();
+        let reason = match lang {
+            UiLang::Zh => format!("原因：本局中途存在暂停{detail}，暂停时间轴不参与连续评级。"),
+            UiLang::En => format!(
+                "Reason: Mid-run pause detected{detail}; paused timelines are excluded from continuous grading."
+            ),
+        };
+        (title, reason)
+    } else {
+        (
+            tr(
+                lang,
+                "本局帧数据不完整，暂不生成综合评级；以下客观统计仍可参考。",
+                "Incomplete frame telemetry for grading; objective stats below still apply.",
+            ),
+            describe_incomplete_frame_reason(report, lang),
+        )
+    }
+}
+
 /// 热力图页右栏主卡：客观核心图解 + 5×3 屏幕视野热力图（头部 Hero 横幅已承担总评与头号结论）。
 pub(super) fn render_core_conclusions_card(
     ui: &mut egui::Ui,
@@ -836,17 +874,13 @@ pub(super) fn render_core_conclusions_card(
         }
 
         if ctx_state.insights.is_none() {
-            let reason = describe_incomplete_frame_reason(report, lang);
+            let (title, reason) = describe_core_conclusions_notice(report, lang);
             show_tinted_notice(ui, palette::AMBER, |ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new(tr(
-                            lang,
-                            "本局帧数据不完整，暂不生成综合评级；以下客观统计仍可参考。",
-                            "Incomplete frame telemetry for grading; objective stats below still apply.",
-                        ))
-                        .size(12.0)
-                        .color(palette::TEXT_PRIMARY),
+                        RichText::new(title)
+                            .size(12.0)
+                            .color(palette::TEXT_PRIMARY),
                     );
                     ui.label(
                         RichText::new(reason)
@@ -1902,5 +1936,56 @@ mod tests {
         }
         assert!(!joined.contains("把视线移到靶心"));
         assert!(joined.contains("贴后沿"));
+    }
+
+    #[test]
+    fn core_conclusions_notice_distinguishes_pause_from_incomplete() {
+        // 1) 完整暂停局（带 official_pauses）
+        let mut r_paused = AiCoachSessionReport::default();
+        r_paused.session_meta.integrity_check.perf_file_matched = true;
+        r_paused.session_meta.integrity_check.official_shots_fired = 107;
+        r_paused.session_meta.integrity_check.official_shots_hit = 94;
+        r_paused.session_meta.integrity_check.telemetry_shots_fired = 107;
+        r_paused.session_meta.integrity_check.telemetry_shots_hit = 94;
+        r_paused.session_meta.integrity_check.pause_detected = true;
+        r_paused.session_meta.integrity_check.official_pauses = Some((1, 3.0));
+        r_paused.session_meta.integrity_check.incomplete_frame_data = false;
+
+        let (zh_t, zh_r) = describe_core_conclusions_notice(&r_paused, UiLang::Zh);
+        let (en_t, en_r) = describe_core_conclusions_notice(&r_paused, UiLang::En);
+        assert!(zh_t.contains("暂停") && !zh_t.contains("不完整"));
+        assert!(zh_r.contains("暂停") && zh_r.contains("1 次 / 3.0s") && !zh_r.contains("不完整"));
+        assert!(en_t.contains("paused") && !en_t.contains("Incomplete"));
+        assert!(en_r.contains("pause") && en_r.contains("(1 / 3.0s)") && !en_r.contains("Incomplete"));
+
+        // 2) 暂停局无 official_pauses
+        let mut r_paused_no_detail = r_paused.clone();
+        r_paused_no_detail.session_meta.integrity_check.official_pauses = None;
+        let (zh_t2, zh_r2) = describe_core_conclusions_notice(&r_paused_no_detail, UiLang::Zh);
+        let (en_t2, en_r2) = describe_core_conclusions_notice(&r_paused_no_detail, UiLang::En);
+        assert!(zh_t2.contains("暂停") && !zh_t2.contains("不完整"));
+        assert!(zh_r2.contains("暂停") && !zh_r2.contains("次 /") && !zh_r2.contains("不完整"));
+        assert!(en_t2.contains("paused") && !en_t2.contains("Incomplete"));
+        assert!(en_r2.contains("pause") && !en_r2.contains("(") && !en_r2.contains("Incomplete"));
+
+        // 3) 普通缺帧局
+        let mut r_inc = AiCoachSessionReport::default();
+        r_inc.session_meta.integrity_check.incomplete_frame_data = true;
+        let (zh_ti, zh_ri) = describe_core_conclusions_notice(&r_inc, UiLang::Zh);
+        let (en_ti, en_ri) = describe_core_conclusions_notice(&r_inc, UiLang::En);
+        assert!(zh_ti.contains("不完整"));
+        assert_eq!(zh_ri, describe_incomplete_frame_reason(&r_inc, UiLang::Zh));
+        assert!(en_ti.contains("Incomplete"));
+        assert_eq!(en_ri, describe_incomplete_frame_reason(&r_inc, UiLang::En));
+
+        // 4) 暂停局同时存在真实缺帧，仍须如实报告不完整
+        let mut r_both = r_paused;
+        r_both.session_meta.integrity_check.incomplete_frame_data = true;
+        let (zh_tb, zh_rb) = describe_core_conclusions_notice(&r_both, UiLang::Zh);
+        let (en_tb, en_rb) = describe_core_conclusions_notice(&r_both, UiLang::En);
+        assert!(zh_tb.contains("不完整"));
+        assert_eq!(zh_rb, describe_incomplete_frame_reason(&r_both, UiLang::Zh));
+        assert!(en_tb.contains("Incomplete"));
+        assert_eq!(en_rb, describe_incomplete_frame_reason(&r_both, UiLang::En));
     }
 }
