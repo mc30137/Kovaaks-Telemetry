@@ -1478,3 +1478,34 @@ fn qa_bug_021_fpv_hud_and_legend_must_fit_narrow_large_font() {
         }
     }
 }
+
+
+#[test]
+fn background_replay_pauses_at_existing_playhead() {
+    let ctx = egui::Context::default();
+    let mut tab = ReplayTab::new();
+    tab.playhead_ms = 50.;
+    tab.start_playing();
+    for i in 0..4 {
+        let mut input = egui::RawInput {
+            time: Some(f64::from(i)),
+            ..Default::default()
+        };
+        let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        viewport.focused = Some(false);
+        viewport.minimized = Some(i == 2);
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| tab.advance(ui, 1000., None));
+        });
+        assert_eq!(tab.playhead_ms, 50.);
+        assert!(!tab.playing);
+        if i >= 2 {
+            assert!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay >= std::time::Duration::from_millis(100));
+        }
+    }
+    // Refocusing is deliberately not an automatic resume.
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| tab.advance(ui, 1000., None));
+    });
+    assert_eq!(tab.playhead_ms, 50.);
+}

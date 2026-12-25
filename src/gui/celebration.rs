@@ -63,6 +63,8 @@ pub(super) struct CelebrationPlayback {
     run_id: RunId,
     mode: CelebrationMode,
     start: Option<f64>,
+    paused_at: Option<f64>,
+    last_presented_at: f64,
 }
 
 impl CelebrationPlayback {
@@ -71,6 +73,8 @@ impl CelebrationPlayback {
             run_id,
             mode,
             start: Some(now_sec),
+            paused_at: None,
+            last_presented_at: now_sec,
         }
     }
 
@@ -78,11 +82,25 @@ impl CelebrationPlayback {
         self.start = None;
     }
 
+    fn set_foreground(&mut self, foreground: bool, now: f64) {
+        if foreground {
+            if let Some(paused) = self.paused_at.take() {
+                if let Some(start) = &mut self.start {
+                    *start += (now - paused).max(0.);
+                }
+            }
+        } else if self.paused_at.is_none() {
+            // If the OS throttles the first lost-focus frame, do not count
+            // the unseen gap since the last visible animation frame.
+            self.paused_at = Some(self.last_presented_at.min(now));
+        }
+    }
+
     pub fn sample(&self, now_sec: f64) -> CelebrationFrame {
         let purple = self.mode == CelebrationMode::AllPurple;
         let (fade_at, duration) = if purple { (2.55, 3.30) } else { (2.00, 2.50) };
         let elapsed = self.start.map_or(duration, |start| {
-            ((now_sec - start) as f32).clamp(0., duration)
+            ((self.paused_at.unwrap_or(now_sec) - start) as f32).clamp(0., duration)
         });
         let fade = if elapsed >= duration {
             0.
@@ -137,13 +155,24 @@ impl CelebrationController {
         }
     }
 
+    pub fn set_foreground(&mut self, foreground: bool, now: f64) {
+        if let Some(playback) = &mut self.active {
+            playback.set_foreground(foreground, now);
+        }
+    }
+
     pub fn frame(
         &mut self,
         selected: Option<&RunId>,
         review: Option<&Review>,
         enabled: bool,
+        foreground: bool,
         now: f64,
     ) -> Option<CelebrationFrame> {
+        self.set_foreground(foreground, now);
+        if !foreground {
+            return None;
+        }
         if !enabled
             || self
                 .pending_live_run
@@ -167,7 +196,9 @@ impl CelebrationController {
                 self.cancel();
             }
         }
-        let frame = self.active.as_ref()?.sample(now);
+        let playback = self.active.as_mut()?;
+        let frame = playback.sample(now);
+        playback.last_presented_at = now;
         if !frame.active {
             self.active = None;
             return None;

@@ -39,7 +39,7 @@ impl Model {
         let verified = spm::official_clock_and_bins(d, r);
         let e = &d.chart_clock;
         let duration = e.verified_end_s.filter(|v| {
-            v.is_finite() && *v > 0.0 && !e.paused && d.summary.perf_file_matched && !r.is_synthetic
+            v.is_finite() && *v > 0.0 && !e.paused && !d.summary.has_pause() && !r.evidence.had_pause && d.summary.perf_file_matched && !r.is_synthetic
         });
         let (counts, cumulative, count_source) = match local_ctx
             .and_then(|ctx| ctx.replay.count_timeline.as_deref().map(|tl| (ctx, tl)))

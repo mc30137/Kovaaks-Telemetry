@@ -819,17 +819,18 @@ fn select_matching_pause_spans(
 }
 
 /// 仅在静止区间的数量与总时长均与官方 `Stats.csv` 暂停记录一致时折叠暂停时间并扣除暂停期鼠标事件；
-/// 若数量或时长对不上，保留原始帧并标记 `capture_gap = true` 供完整性复核。
+/// 若数量或时长对不上，保留原始帧（暂停时间未对齐不等于真实采样断档）。
 fn remove_confirmed_pauses(
     frames: &mut Vec<kovaaks_telemetry::WorldFrameSnapshot>,
     pauses: Option<(usize, f64)>,
-) {
+) -> bool {
     let Some((count, seconds)) = pauses else {
-        return;
+        return false;
     };
     if count == 0 || !seconds.is_finite() || seconds <= 0.0 || frames.len() < 2 {
-        return;
+        return false;
     }
+    let had_gap = frames.iter().any(|f| f.capture_gap);
     // 纯菜单静止段：既无存活靶子、又无任何开火记录、且相机仍停在世界原点。
     // 这类段（开局前菜单 / 靶场预览）时长常与真实暂停接近，一旦被折叠进「已确认暂停」，
     // 就会放过局内真正的暂停且不标记 `capture_gap`，因此直接排除在候选之外。
@@ -897,13 +898,11 @@ fn remove_confirmed_pauses(
             })
     };
     let Some(selected) = selected else {
-        frames[0].capture_gap = true;
-        return;
+        return false;
     };
     let elapsed: f64 = selected.iter().map(|&i| span_ms[i]).sum();
     if (elapsed - target_ms).abs() > tolerance_ms {
-        frames[0].capture_gap = true;
-        return;
+        return false;
     }
     let spans: Vec<(usize, usize)> = selected.into_iter().map(|i| spans[i]).collect();
     let mut next = spans.into_iter().peekable();
@@ -940,6 +939,10 @@ fn remove_confirmed_pauses(
         keep += 1;
     }
     frames.truncate(keep);
+    if let Some(first) = frames.first_mut() {
+        first.capture_gap |= had_gap;
+    }
+    true
 }
 
 /// 保留名义回合时间窗，并保护其之外观测到的首次/末次开火或命中计数变化不被截断。
@@ -1168,8 +1171,17 @@ fn export_rounds(
     state: Arc<Mutex<AppSharedState>>,
 ) {
     for mut job in rx {
-        remove_confirmed_pauses(&mut job.frames, job.summary.pauses);
-        prepare_round_frames(&mut job.frames, job.summary.duration_sec);
+        let folded = remove_confirmed_pauses(&mut job.frames, job.summary.pauses);
+        job.summary.pause_time_removed = folded;
+        // Failed pause alignment must preserve the wall-clock capture for review.
+        let duration_sec = job.summary.duration_sec + if folded {
+            0.0
+        } else {
+            job.summary.pauses
+                .filter(|(n, seconds)| *n > 0 && seconds.is_finite() && *seconds > 0.0)
+                .map_or(0.0, |(_, seconds)| seconds)
+        };
+        prepare_round_frames(&mut job.frames, duration_sec);
         let span = span_shots(&job.frames);
         if span.abs_diff(job.summary.official_shots_fired) > 1 {
             append_reconcile_log(
@@ -1285,7 +1297,11 @@ fn save_session_report_json(
     let target_ms = perf
         .map(|p| (p.duration_sec.max(0.0) * 1000.0).round() as u32)
         .filter(|v| *v >= 500);
-    let trimmed = trim_frames_to_actual_round_with_head_ms(frames, target_ms);
+    let trimmed = if perf.is_some_and(OfficialPerfSummary::has_pause) {
+        None
+    } else {
+        trim_frames_to_actual_round_with_head_ms(frames, target_ms)
+    };
     let trim_head_ms = trimmed.as_ref().map_or(0, |(_, h)| *h);
     let trimmed_frames = trimmed.map(|(v, _)| v);
     let effective_frames = trimmed_frames.as_deref().unwrap_or(frames);
@@ -1341,7 +1357,8 @@ fn save_session_report_json(
     };
 
     // 实测 Yaw 增益线性回归：结合 1000Hz RawInput ΔX 与 500Hz 视角 ΔYaw 反推真实物理 cm/360° 与 R²
-    let empirical = estimate_empirical_yaw_from_frames(effective_frames, base_dpi);
+    let empirical = (!report.session_meta.integrity_check.pause_detected)
+        .then(|| estimate_empirical_yaw_from_frames(effective_frames, base_dpi)).flatten();
     if final_sens.is_none() {
         if let Some(emp) = empirical {
             final_sens = Some(SensitivityMeta {
@@ -1354,10 +1371,11 @@ fn save_session_report_json(
             });
         }
     }
-    let pitch = kovaaks_telemetry::collector::sensitivity::estimate_empirical_pitch_from_frames(
-        effective_frames,
-        base_dpi,
-    );
+    let pitch = (!report.session_meta.integrity_check.pause_detected)
+        .then(|| kovaaks_telemetry::collector::sensitivity::estimate_empirical_pitch_from_frames(
+            effective_frames,
+            base_dpi,
+        )).flatten();
     let angle = report.session_meta.sensitivity.take();
     if final_sens.is_none() && (angle.is_some() || pitch.is_some()) {
         final_sens = Some(SensitivityMeta {
@@ -2678,8 +2696,11 @@ mod round_export_tests {
         assert_eq!(frames.last().unwrap().raw_input_events, 3);
         assert_eq!(span_shots(&frames), 2);
         let mut ambiguous = make();
-        remove_confirmed_pauses(&mut ambiguous, Some((2, 344.0)));
+        assert!(!remove_confirmed_pauses(&mut ambiguous, Some((2, 344.0))));
         assert_eq!(ambiguous.len(), 5);
+        assert!(!ambiguous[0].capture_gap);
+        ambiguous[0].capture_gap = true;
+        assert!(!remove_confirmed_pauses(&mut ambiguous, Some((2, 344.0))));
         assert!(ambiguous[0].capture_gap);
     }
 

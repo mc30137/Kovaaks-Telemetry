@@ -131,7 +131,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
             incomplete_or_corrupt_skipped += 1;
             continue;
         };
-        if parsed_report.session_meta.integrity_check.incomplete_frames()
+        if parsed_report.session_meta.integrity_check.frame_analysis_unavailable()
             && !is_backfill_coordinate_system(&parsed_report.accuracy_heatmap.coordinate_system)
         {
             invalidate_rejected_exported_session(&dst_path, &key, &mut state);
@@ -330,7 +330,7 @@ pub fn export_sessions_for_web_ai_with_tier(
             incomplete_or_corrupt_skipped += 1;
             continue;
         };
-        if parsed_report.session_meta.integrity_check.incomplete_frames()
+        if parsed_report.session_meta.integrity_check.frame_analysis_unavailable()
             && !is_backfill_coordinate_system(&parsed_report.accuracy_heatmap.coordinate_system)
         {
             skipped_count += 1;

@@ -598,7 +598,15 @@ impl ReplayTab {
         }
     }
 
+    pub(super) fn pause_for_background(&mut self) {
+        self.playing = false;
+    }
+
     fn advance(&mut self, ui: &egui::Ui, dur_ms: f32, loop_range: Option<(f32, f32)>) {
+        if !super::motion::foreground(ui.ctx()) {
+            self.pause_for_background();
+            return;
+        }
         if !self.playing {
             return;
         }

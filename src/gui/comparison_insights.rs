@@ -747,7 +747,7 @@ pub(crate) fn compute_scenario_history_conclusions(
         Some(all_sessions.iter().find(|s| s.path == path && s.epoch_ms > 0)?.epoch_ms)
     };
     let history_excl: Vec<_> = all_sessions.iter().filter(|s| {
-        !s.is_synthetic && !s.is_empty_run && !s.is_incomplete
+        !s.is_synthetic && !s.is_empty_run && !s.is_incomplete && !s.had_pause
             && current_session_path != Some(s.path.as_path())
             && now.is_none_or(|now| s.epoch_ms > 0 && s.epoch_ms < now)
             && (s.scenario_name == *scenario || (!base_scenario.is_empty()
@@ -831,6 +831,7 @@ mod tests {
             is_synthetic: false,
             is_empty_run: false,
             is_incomplete: false,
+            had_pause: false,
             score_known: true,
             official_score: 100.0,
             accuracy_pct: acc,

@@ -244,6 +244,7 @@ pub(super) fn render_collector_diagnostic_banner(
 /// 一行采集摘要，完整的来源、校准和诊断信息按需打开。
 ///
 /// **不得再画项目名**：历史页项目名的唯一入口是 `history_shell::render_scenario_trigger`。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_session_header_bar(
     ui: &mut egui::Ui,
     report: &AiCoachSessionReport,
@@ -252,10 +253,13 @@ pub(super) fn render_session_header_bar(
     run_highlights: Option<&crate::gui::sector_best::RunHighlights>,
     selected_window_sec: usize,
     open: &mut bool,
+    paired_paused: bool,
 ) {
     let cur_lang = lang;
     let meta = &report.session_meta;
     let ic = &meta.integrity_check;
+    let paused = ic.pause_detected || paired_paused;
+    let legacy_paused = paired_paused && !ic.pause_detected;
     let coord = &report.accuracy_heatmap.coordinate_system;
     let is_backfill = is_backfill_coordinate_system(coord);
     let is_synth = is_synthetic_scenario_hash(&meta.scenario_hash);
@@ -282,8 +286,12 @@ pub(super) fn render_session_header_bar(
         tr(lang, "合成数据", "Synthetic")
     } else if is_backfill {
         tr(lang, "RawInput 回填", "RawInput backfill")
+    } else if legacy_paused && ic.incomplete_frames() {
+        tr(lang, "含暂停 · 旧完整性待复核", "Paused · legacy integrity unverified")
     } else if ic.incomplete_frames() {
         tr(lang, "逐帧数据不完整", "Incomplete frames")
+    } else if paused {
+        tr(lang, "含暂停 · 不计纪录", "Paused · unranked")
     } else if is_valid_3d_coordinate_system(coord) {
         tr(lang, "3D 遥测", "3D telemetry")
     } else {
@@ -327,7 +335,7 @@ pub(super) fn render_session_header_bar(
             3.,
             if agg_opt.is_some() {
                 palette::accent()
-            } else if is_synth || is_backfill || ic.incomplete_frames() || !ic.perf_file_matched {
+            } else if is_synth || is_backfill || paused || ic.incomplete_frames() || !ic.perf_file_matched {
                 palette::AMBER
             } else {
                 palette::GREEN
@@ -478,14 +486,25 @@ pub(super) fn render_session_header_bar(
                 // 仅限单局视图：1D/7D/30D/AllTime 聚合视图把回填局与无 `.perf` 局的官方计数
                 // 合并到一条报告，`official_shots_fired != telemetry_shots_fired` 是聚合口径的
                 // 正常结果，不能据此给整个聚合视图挂「不完整」红牌。
+                if agg_opt.is_none() && paused {
+                    let paused_label = ic.official_pauses.filter(|(n, t)| *n > 0 && t.is_finite() && *t >= 0.0)
+                        .map(|(n, t)| match cur_lang {
+                            UiLang::Zh => format!("中途暂停 {n} 次 / {t:.1}s"),
+                            UiLang::En => format!("Paused {n} / {t:.1}s"),
+                        }).unwrap_or_else(|| tr(cur_lang, "本局中途暂停", "Paused run").into());
+                    render_mini_pill(ui, &paused_label, palette::AMBER).on_hover_text(tr(
+                        cur_lang, "暂停局保留实际成绩和计数，不参与历史纪录、连续时间分析或教练评估。",
+                        "Actual score and counts are retained; paused runs are excluded from records, continuous-time analysis and coaching.",
+                    ));
+                }
                 if agg_opt.is_none() && ic.incomplete_frames() && !is_backfill {
                     render_mini_pill(
                         ui,
-                        tr(
-                            cur_lang,
-                            "逐帧数据不完整（仅保留官方成绩）",
-                            "Incomplete Frames (Official Score Only)",
-                        ),
+                        if legacy_paused {
+                            tr(cur_lang, "旧版完整性标记未复核", "Legacy integrity flag not rechecked")
+                        } else {
+                            tr(cur_lang, "逐帧数据不完整（仅保留官方成绩）", "Incomplete Frames (Official Score Only)")
+                        },
                         palette::RED,
                     )
                     .on_hover_text(crate::gui::review_charts::describe_incomplete_frame_reason(
@@ -1709,7 +1728,7 @@ fn extra_diagnostics(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: UiL
 /// 不能因此屏蔽综合评级或弹出「本局帧数据不完整」。
 #[inline]
 pub(crate) fn is_single_run_incomplete(is_aggregated: bool, report: &AiCoachSessionReport) -> bool {
-    !is_aggregated && report.session_meta.integrity_check.incomplete_frames()
+    !is_aggregated && report.session_meta.integrity_check.frame_analysis_unavailable()
 }
 
 struct Readout<'a> {
@@ -1802,11 +1821,13 @@ pub(super) fn render_global_kpi_ribbon(
         &crate::gui::f1_reveal::F1CardMeta<'_>,
         &crate::gui::f1_reveal::F1RevealFrame,
     )>,
+    paired_paused: bool,
 ) -> PageNavActions {
     use crate::gui::{data, glossary::texts, motion, widgets::lerp_color};
     let mut actions = PageNavActions::default();
     let mode = kpi_metric_mode(report);
     let ic = &report.session_meta.integrity_check;
+    let paused = paired_paused || ic.pause_detected;
     let sum = &report.overall_summary;
     let theory = review
         .and_then(|r| r.theory_before)
@@ -1842,7 +1863,9 @@ pub(super) fn render_global_kpi_ribbon(
         Some(true),
         1,
     );
-    let score_sub = if let Some((s, _)) = &score_cmp {
+    let score_sub = if paused {
+        tr(lang, "含暂停 · 不计纪录", "Paused · unranked").to_string()
+    } else if let Some((s, _)) = &score_cmp {
         s.clone()
     } else if let Some(a) = agg.filter(|_| score.is_some()) {
         format!("{} · PB {:.1}", a.scored_runs, a.best_score)
@@ -1906,7 +1929,7 @@ pub(super) fn render_global_kpi_ribbon(
             ttk_sample_valid(s.avg_ttk_ms, s.kills_total).then_some(s.avg_ttk_ms)
         }
     };
-    let ms = time(report, replay);
+    let ms = (!paused).then(|| time(report, replay)).flatten();
     let shown = ms.map(|n| tween(if tracking { "streak" } else { "ttk" }, n));
     let third = Readout {
         title: if tracking {
@@ -2004,16 +2027,16 @@ pub(super) fn render_global_kpi_ribbon(
     };
     let first = Readout {
         title,
-        value,
-        sub,
-        delta: change,
+        value: if paused { "—".into() } else { value },
+        sub: if paused { "—".into() } else { sub },
+        delta: if paused { None } else { change },
         color: palette::TEXT_PRIMARY,
         help,
     };
     let mechanics = Readout {
         title: tr(lang, "平滑度 LDLJ", "Smoothness LDLJ"),
-        value: fmt(smooth(report), 2, ""),
-        sub: if smooth(report).is_none() {
+        value: fmt((!paused).then(|| smooth(report)).flatten(), 2, ""),
+        sub: if paused || smooth(report).is_none() {
             "—".into()
         } else {
             match mode {
@@ -2039,7 +2062,7 @@ pub(super) fn render_global_kpi_ribbon(
         delta: delta(smooth(report), cmp.and_then(smooth), "", Some(true), 2),
         help: texts::JERK,
     };
-    let speed = data::resolve_crosshair_angular_speed_deg_s(report, replay);
+    let speed = (!paused).then(|| data::resolve_crosshair_angular_speed_deg_s(report, replay)).flatten();
     let other = cmp.and_then(|c| data::resolve_crosshair_angular_speed_deg_s(c, cmp_replay));
     let velocity = Readout {
         title: tr(lang, "准心移动速度", "Crosshair speed"),
@@ -2064,6 +2087,8 @@ pub(super) fn render_global_kpi_ribbon(
         value: composite.map_or_else(|| "—".into(), |v| format!("{v:.2}")),
         sub: if composite.is_some() {
             tr(lang, "含本局 · 各段最佳", "Best of each sector")
+        } else if paused {
+            tr(lang, "暂停局不计纪录", "Paused run unranked")
         } else {
             tr(lang, "缺少可核验赛段", "Unverified sectors")
         }
@@ -2430,7 +2455,7 @@ mod tests {
                                         None,
                                     );
                                     render_session_header_bar(
-                                        ui, &report, lang, None, None, 10, &mut false,
+                                        ui, &report, lang, None, None, 10, &mut false, false,
                                     );
                                     let f1_inputs = crate::gui::f1_reveal::F1RevealInputs::fallback(
                                         Some(f64::from(row.score)),
@@ -2474,6 +2499,7 @@ mod tests {
                                         Some(&insights),
                                         None,
                                         Some((&f1_meta, &f1_frame)),
+                                        false,
                                     );
                                     assert!(
                                         ui.cursor().top() < if width >= 820. { 260. } else { 430. },

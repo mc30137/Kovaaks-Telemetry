@@ -236,7 +236,7 @@ fn collect_scenario_popup_list(rows: &[HistoryRunRow]) -> Vec<ScenarioPopupSumma
             entry.latest_epoch_ms = r.epoch_ms;
             entry.display_name = r.scenario_name.clone();
         }
-        if !r.is_empty_run && !r.is_synthetic && r.score.is_finite() && r.score > entry.best_score {
+        if !r.is_empty_run && !r.is_synthetic && !r.evidence.had_pause && r.score.is_finite() && r.score > entry.best_score {
             entry.best_score = r.score;
         }
     }
@@ -1043,7 +1043,7 @@ fn render_measured_drawer_row(
     let width = ui.available_width();
     let slot_id = ui.make_persistent_id(("drawer-measured-row", slot));
     let key = egui::Id::new((
-        &row.id, &row.scenario_name, &row.date_label, row.badge.short_label(false),
+        &row.id, &row.scenario_name, &row.date_label, row.badge.short_label(false), row.evidence.had_pause,
         row.score.to_bits(), row.accuracy_pct.map(f32::to_bits),
         score_fraction(row, max_score).is_some(), lang == UiLang::Zh,
         width.to_bits(), ui.ctx().pixels_per_point().to_bits(),
@@ -1132,7 +1132,7 @@ fn render_drawer_run_row(
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
                 render_mini_pill(
                     ui,
-                    row.badge.short_label(zh),
+                    if row.evidence.had_pause { tr(lang, "含暂停", "Paused") } else { row.badge.short_label(zh) },
                     if row.badge.is_complete() {
                         palette::GREEN
                     } else {
@@ -1222,7 +1222,7 @@ fn render_drawer_run_row(
             RichText::new(format!(
                 "{}: {} · {}",
                 tr(lang, "来源", "Source"),
-                row.badge.short_label(zh),
+                if row.evidence.had_pause { tr(lang, "含暂停", "Paused") } else { row.badge.short_label(zh) },
                 row.date_label
             ))
             .size(type_scale::FOOTNOTE)
@@ -1565,6 +1565,7 @@ pub(crate) mod tests {
             csv_path: matches!(badge, DisplaySourceBadge::OfficialCsv)
                 .then(|| PathBuf::from("a.csv")),
             has_replay_sidecar: badge == DisplaySourceBadge::Complete,
+            had_pause: false,
         };
         HistoryRunRow {
             id,

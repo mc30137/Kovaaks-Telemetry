@@ -244,7 +244,7 @@ fn append_run(
 fn witnessed_cells(decoded: &PerfDecodedRun, verified_t: Option<f64>) -> Option<(Vec<Cell>, bool)> {
     let s = &decoded.summary;
     if !s.perf_file_matched
-        || decoded.chart_clock.paused
+        || decoded.chart_clock.paused || decoded.summary.has_pause()
         || s.pauses
             .is_some_and(|(n, seconds)| n != 0 || !seconds.is_finite() || seconds != 0.)
     {

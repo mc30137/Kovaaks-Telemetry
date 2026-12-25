@@ -29,7 +29,7 @@ pub fn evaluate_prescription_progress(
         if s.is_synthetic
             || s.is_empty_run
             || s.is_backfill
-            || s.is_incomplete
+            || s.is_incomplete || s.had_pause
             || s.epoch_ms < rx.created_at_epoch_ms
             || fallback_day.is_some_and(|day| s.date_day.as_str() < day)
         {
@@ -155,6 +155,6 @@ impl<'a> CoachSessionIndex<'a> {
     }
 
     pub(super) fn is_pending(&self, entry: &SessionSummaryEntry) -> bool {
-        !entry.is_incomplete && self.status(entry) == CoachSessionStatus::NotExported
+        !entry.is_incomplete && !entry.had_pause && self.status(entry) == CoachSessionStatus::NotExported
     }
 }

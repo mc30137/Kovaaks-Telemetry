@@ -158,7 +158,7 @@ pub(crate) fn compute_pb_markers(
     let mut best_so_far = f32::NEG_INFINITY;
 
     for (si, &(series_idx, val)) in samples.iter().enumerate() {
-        if series.get(series_idx).is_some_and(|r| r.is_synthetic) {
+        if series.get(series_idx).is_some_and(|r| r.is_synthetic || r.evidence.had_pause) {
             continue;
         }
         if val > best_so_far + 1e-4 {
@@ -1684,6 +1684,7 @@ mod tests {
             csv_path: matches!(badge, DisplaySourceBadge::OfficialCsv)
                 .then(|| PathBuf::from("a.csv")),
             has_replay_sidecar: badge == DisplaySourceBadge::Complete,
+            had_pause: false,
         };
         HistoryRunRow {
             id,

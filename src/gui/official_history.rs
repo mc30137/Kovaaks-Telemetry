@@ -104,6 +104,7 @@ pub(crate) struct RunEvidence {
     pub(crate) perf_path: Option<PathBuf>,
     pub(crate) csv_path: Option<PathBuf>,
     pub(crate) has_replay_sidecar: bool,
+    pub(crate) had_pause: bool,
 }
 
 /// 功能不可用的诚实原因（严禁伪造数据）。
@@ -402,6 +403,7 @@ pub(crate) fn merge_history_rows(
             perf_path: attached.and_then(|o| o.perf_path.clone()),
             csv_path: attached.and_then(|o| o.csv_path.clone()),
             has_replay_sidecar: has_companion_replay_sidecar(&entry.path),
+            had_pause: entry.had_pause || (strong_attachment[t_idx] && attached.is_some_and(|r| r.summary.has_pause())),
         };
         let mut capabilities = compute_capabilities(badge, &evidence);
         if evidence.perf_path.is_some() && !strong_attachment[t_idx] {
@@ -443,6 +445,7 @@ pub(crate) fn merge_history_rows(
             perf_path: rec.perf_path.clone(),
             csv_path: rec.csv_path.clone(),
             has_replay_sidecar: false,
+            had_pause: rec.summary.has_pause(),
         };
         let capabilities = compute_capabilities(badge, &evidence);
         let acc = (rec.summary.official_shots_fired > 0).then_some(
@@ -523,7 +526,7 @@ pub(crate) fn compute_dual_pb(rows: &[HistoryRunRow], scenario_key: &str) -> Dua
 
     let mut summary = DualPbSummary::default();
     for row in rows {
-        if row.scenario_key != scenario_key || row.is_empty_run || row.is_synthetic {
+        if row.scenario_key != scenario_key || row.is_empty_run || row.is_synthetic || row.evidence.had_pause {
             continue;
         }
         if !row.score.is_finite() {
@@ -646,7 +649,7 @@ fn scan_official_dirs_incremental(
                                 pb_evidence.witness(&decoded, &proof);
                                 chart_pair=ChartPair {
                                     end: decoded.chart_clock.verified_end(&proof),
-                                    paused: summary.pauses.is_some_and(|(n,t)|n>0 || t>0.),
+                                    paused: summary.has_pause(),
                                     score_conflict: !proof.chart_score_matches,
                                     fired_conflict: proof.chart_fired_conflict,
                                     hits_conflict: proof.chart_hits_conflict,
@@ -776,7 +779,7 @@ impl OfficialHistoryManager {
             let pb_index=Arc::new(pb::Index::new(records.iter().filter_map(|r| {
                 let pair=new_cache.get(&r.stem)?;
                 Some(pb::Row { scenario:r.scenario_key.clone(), hash:r.summary.scenario_hash.clone(),
-                    score:r.summary.official_score, ev:pair.pb_evidence, stem:r.stem.clone(),
+                    score:r.summary.official_score, ev:pair.pb_evidence.with_pause(r.summary.has_pause()), stem:r.stem.clone(),
                     perf:pair.perf_meta.clone(), csv:pair.csv_meta.clone() })
             }).collect()));
             let _ = tx.send(OfficialScanFinished {
@@ -855,6 +858,10 @@ impl OfficialHistoryManager {
                 official_file_key(&k.0).as_ref()==Some(k))) {
             decoded.chart_clock.verified_end_s=pair.chart_pair.end;
             decoded.chart_clock.paused |= pair.chart_pair.paused;
+            if let Some(summary) = &pair.summary {
+                decoded.summary.pauses = summary.pauses;
+                decoded.summary.pause_detected |= summary.has_pause();
+            }
             decoded.chart_clock.score_clock_ok &= !pair.chart_pair.score_conflict;
             decoded.chart_clock.fired_conflict=pair.chart_pair.fired_conflict;
             decoded.chart_clock.hits_conflict=pair.chart_pair.hits_conflict;
@@ -928,6 +935,7 @@ mod tests {
             is_synthetic: false,
             is_empty_run: false,
             is_incomplete,
+            had_pause: false,
             score_known: true,
             official_score: score,
             accuracy_pct: 82.0,
@@ -1081,6 +1089,7 @@ mod tests {
                 perf_path: Some(PathBuf::from("a.perf")),
                 csv_path: None,
                 has_replay_sidecar: false,
+                had_pause: false,
             },
         );
         assert!(c_complete.diagnostics_3d.is_ok());
@@ -1140,6 +1149,20 @@ mod tests {
             c_inc.replay_3d,
             Err(FeatureUnavailableReason::MissingReplaySidecar)
         );
+    }
+
+    #[test]
+    fn paused_runs_never_set_history_pb() {
+        let normal = mk_telemetry("normal.json", "Test", 1000, 111.0, false, false);
+        let mut paused = mk_telemetry("paused.json", "Test", 2000, 200.0, false, false);
+        paused.had_pause = true;
+        let mut official = mk_official("paused_official", "Test", 3000, 300.0, true, false);
+        official.summary.pauses = Some((1, 2.6));
+        let rows = merge_history_rows(&[normal, paused], &[official]);
+        assert_eq!(rows.iter().filter(|r| r.evidence.had_pause).count(), 2);
+        let pb = compute_dual_pb(&rows, "test");
+        assert_eq!(pb.all_history_pb.unwrap().score, 111.0);
+        assert_eq!(pb.complete_pb.unwrap().score, 111.0);
     }
 
     #[test]

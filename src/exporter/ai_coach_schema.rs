@@ -888,11 +888,11 @@ pub fn analyze_session(
         let has_usable_csv_dur =
             crate::collector::perf_watcher::is_usable_csv_duration(p.csv_wall_duration_sec)
                 || crate::collector::perf_watcher::is_usable_csv_duration(p.csv_fight_time_sec);
-        let has_internal_unpaused_hole = p.pauses.is_none()
-            && frames
+        // Even in a paused round a hole cannot be excused without its own evidence.
+        let has_internal_unpaused_hole = frames
                 .windows(2)
                 .any(|w| (w[1].timestamp_ms - w[0].timestamp_ms) > 2500.0);
-        let is_uncorrected_long_budget = p.duration_sec > 300.0
+        let is_uncorrected_long_budget = p.duration_sec > 300.0 && !p.has_pause()
             && !has_usable_csv_dur
             && duration_sec_telemetry >= 5.0
             && counts_reconciled;
@@ -920,10 +920,23 @@ pub fn analyze_session(
         // 若官方时长 >= 5.0s 的对局却只采到 `官方时长 - 2.0s` 以内的帧跨度，说明采集器是
         // 对局中途才挂载（或中途断流）的残局，无论漏枪数是否超过 350 发都必须标记不完整。
         // 上界（`> 官方时长 + 1.0s`）与下界成对校验，避免「补偿后计数对账通过」放行残缺轨迹。
+        // Check the clock actually supplied by acquisition. Accepting either
+        // active OR wall duration would let an unaligned paused recording lose
+        // a tail equal to its pause and still pass (even with matching counts).
+        let duration_matches = |expected: f64| {
+            duration_sec_telemetry <= expected + 1.0
+                && (expected < 5.0 || duration_sec_telemetry + 2.0 >= expected)
+        };
+        let wall_duration_sec = p.pauses
+            .filter(|(count, seconds)| *count > 0 && seconds.is_finite() && *seconds > 0.0)
+            .map(|(_, seconds)| resolved_duration_sec + seconds);
+        let expected_capture_sec = if p.pause_time_removed {
+            resolved_duration_sec
+        } else {
+            wall_duration_sec.unwrap_or(resolved_duration_sec)
+        };
         let duration_mismatch = resolved_duration_sec > 0.0
-            && (duration_sec_telemetry > resolved_duration_sec + 1.0
-                || (resolved_duration_sec >= 5.0
-                    && duration_sec_telemetry + 2.0 < resolved_duration_sec));
+            && !duration_matches(expected_capture_sec);
 
         let meta = SessionMeta {
             scenario_name: p.scenario_name.clone(),
@@ -951,6 +964,9 @@ pub fn analyze_session(
                 opening_baseline_compensated_fired: opening_baseline.fired,
                 opening_baseline_compensated_hit: opening_baseline.hit,
                 duration_unverified: is_uncorrected_long_budget,
+                pause_detected: p.has_pause(),
+                official_pauses: p.pauses.filter(|(_, seconds)| seconds.is_finite() && *seconds >= 0.0),
+                analyzed_frame_span_sec: Some(duration_sec_telemetry),
             },
             sensitivity: angle_measurement,
         };
@@ -982,6 +998,8 @@ pub fn analyze_session(
                 opening_baseline_compensated_fired: opening_baseline.fired,
                 opening_baseline_compensated_hit: opening_baseline.hit,
                 duration_unverified: false,
+                analyzed_frame_span_sec: Some(duration_sec_telemetry),
+                ..Default::default()
             },
             sensitivity: angle_measurement,
         };
@@ -992,7 +1010,9 @@ pub fn analyze_session(
     // 若 kills_total == 0（如 0 击杀连续跟靶局），三项 TTK 指标强制归零；
     // 若 Stats.csv 提供了有效击杀表时间且与官方击杀数一致，优先按 CSV 击杀表间隔计算，
     // 否则在遥测击杀中优先采信已确认击杀，避免跨盲窗位移假杀拉偏中位 TTK。
-    let (avg_ttk_ms, median_ttk_ms, p90_ttk_ms) = if kills_total == 0 {
+    let (avg_ttk_ms, median_ttk_ms, p90_ttk_ms) = if kills_total == 0
+        || session_meta.integrity_check.pause_detected
+    {
         (0.0, 0.0, 0.0)
     } else {
         let mut ttks: Vec<f32> = if let Some(p) = perf.filter(|p| {
@@ -1059,6 +1079,23 @@ pub fn analyze_session(
         // 纯解算函数不持有磁盘路径。
         replay_file: None,
     };
+    // The captured wall clock may include a stationary or active mouse interval
+    // whose exact pause boundaries are unknown. Retain official score and counts,
+    // raw replay (saved by caller) and directly observed hit/miss geometry, but
+    // never publish wall-clock-contaminated continuity diagnostics.
+    if report.session_meta.integrity_check.pause_detected {
+        report.flick_kinetics = Default::default();
+        report.reaction_time_funnel_ms = Default::default();
+        report.tracking_analysis = Default::default();
+        report.smoothness_and_mechanics = Default::default();
+        report.target_switching = Default::default();
+        report.directional_anisotropy_8way = Default::default();
+        report.intra_run_fatigue_segments = Default::default();
+        report.shot_events.clear();
+        report.accuracy_heatmap.tracking_density_grid = None;
+        report.accuracy_heatmap.fov_zone_grid = None;
+        report.session_meta.sensitivity = None;
+    }
     sanitize_report_non_finite(&mut report);
     report
 }
@@ -1105,6 +1142,63 @@ mod tests {
         let mut f = make_frame(i as f64 * 2.0, 0.0, fired, hit, bot);
         f.weapon_counter_valid = true;
         f
+    }
+
+    #[test]
+    fn paused_round_wall_clock_is_not_capture_gap() {
+        // Synthetic 60s active + 2.6s pause, continuous 500Hz wall-clock observations.
+        let mut frames: Vec<_> = (0..=31_300).map(|i| {
+            click_frame(i, (i / 250).min(107), (i / 250).min(94))
+        }).collect();
+        let perf = OfficialPerfSummary {
+            perf_file_matched: true,
+            official_shots_fired: 107,
+            official_shots_hit: 94,
+            official_kills: 94,
+            duration_sec: 60.0,
+            pauses: Some((1, 2.6)),
+            ..Default::default()
+        };
+        let report = analyze_session(&frames, Some(&perf));
+        let check = &report.session_meta.integrity_check;
+        assert_eq!(report.session_meta.duration_sec, 60.0);
+        assert_eq!(check.analyzed_frame_span_sec, Some(62.6));
+        assert_eq!(check.official_pauses, Some((1, 2.6)));
+        assert!(check.pause_detected && check.frame_analysis_unavailable());
+        assert!(!check.incomplete_frames());
+        assert_eq!(check.telemetry_shots_fired, 107);
+        assert_eq!(check.telemetry_shots_hit, 94);
+        assert_eq!(report.overall_summary.kills_total, 94);
+        assert!((report.overall_summary.accuracy_pct - (9400.0 / 107.0)).abs() < 1e-4);
+        assert_eq!(report.overall_summary.avg_ttk_ms, 0.0);
+        assert!(report.shot_events.is_empty());
+
+        // Exact-match counter totals cannot certify a truncated wall-clock round.
+        // Here all 107/94 counts occurred before the silent final 2.6 seconds.
+        let truncated = &frames[..=30_000];
+        let short = analyze_session(truncated, Some(&perf));
+        assert_eq!(short.session_meta.integrity_check.telemetry_shots_fired, 107);
+        assert!(short.session_meta.integrity_check.incomplete_frames());
+
+        // The same observed 60s span is eligible for the integrity check only
+        // when the capture pipeline independently verified successful folding.
+        let mut folded_perf = perf.clone();
+        folded_perf.pause_time_removed = true;
+        let folded = analyze_session(truncated, Some(&folded_perf));
+        assert!(!folded.session_meta.integrity_check.incomplete_frames());
+        assert!(folded.session_meta.integrity_check.frame_analysis_unavailable());
+        assert_eq!(folded.session_meta.integrity_check.analyzed_frame_span_sec, Some(60.0));
+
+        // A physical capture gap or an unreconciled counter is never excused.
+        frames[10].capture_gap = true;
+        assert!(analyze_session(&frames, Some(&perf)).session_meta.integrity_check.incomplete_frames());
+        frames[10].capture_gap = false;
+        let mut wrong = perf.clone();
+        wrong.official_shots_fired += 1;
+        assert!(analyze_session(&frames, Some(&wrong)).session_meta.integrity_check.incomplete_frames());
+        wrong.official_shots_fired = perf.official_shots_fired;
+        wrong.pauses = Some((0, 0.0));
+        assert!(analyze_session(&frames, Some(&wrong)).session_meta.integrity_check.incomplete_frames());
     }
 
     #[test]

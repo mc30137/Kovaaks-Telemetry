@@ -193,7 +193,7 @@ pub(crate) fn for_history(
         let Some(official) = row.evidence.csv_path.as_ref().and_then(|p| by_csv.get(p)) else {
             continue;
         };
-        if !row.badge.is_complete()
+        if row.evidence.had_pause || official.summary.has_pause() || !row.badge.is_complete()
             || session.is_synthetic
             || session.is_empty_run
             || session.scenario_hash.trim().is_empty()

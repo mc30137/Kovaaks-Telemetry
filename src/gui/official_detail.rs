@@ -730,6 +730,17 @@ pub(crate) fn render_in_run_perf_curve_with_frame(
     )
 }
 
+fn paused_curve_notice(lang: UiLang, pauses: Option<(usize, f64)>) -> String {
+    let detail = pauses.filter(|(n, t)| *n > 0 && t.is_finite() && *t >= 0.0)
+        .map(|(n, t)| match lang {
+            UiLang::Zh => format!("（{n} 次 / {t:.1}s）"),
+            UiLang::En => format!(" ({n} / {t:.1}s)"),
+        }).unwrap_or_default();
+    format!("{}{} · {}", tr(lang, "本局中途存在暂停", "This run was paused"), detail,
+        tr(lang, "保留官方成绩；暂停时间轴无法可靠对齐，暂不绘制曲线、不计入分段及历史纪录。",
+            "Official score retained; pause clock not verified. No curves, sector or personal records."))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_metrics(
     ui: &mut egui::Ui,
@@ -757,12 +768,23 @@ pub(crate) fn render_metrics(
         .ctx()
         .data(|d| d.get_temp::<bool>(kill_toggle_id))
         .unwrap_or(review.is_none());
-    let highlights = highlights.filter(|_| !ui_state.score_review_pending && opt_in_kills);
+    let highlights = highlights.filter(|_| !ui_state.score_review_pending && opt_in_kills
+        && !row.evidence.had_pause
+        && !perf_result.and_then(|r| r.as_ref().ok()).is_some_and(|d| d.chart_clock.paused || d.summary.has_pause()));
     let active_hl = highlights.and_then(|h| h.get(ui_state.window_sec))
         .filter(|h| f1_reveal.is_none_or(|f| f.finished || h.end_sec as f64 <= f.t));
     let mut chip_hovered_this_frame: Option<u32> = None;
 
     ui.scope(|ui| {
+        let decoded_pause = perf_result.and_then(|r| r.as_ref().ok())
+            .filter(|d| d.chart_clock.paused || d.summary.has_pause());
+        if row.evidence.had_pause || decoded_pause.is_some() {
+            let pauses = decoded_pause.and_then(|d| d.summary.pauses);
+            show_tinted_notice(ui, palette::AMBER, |ui| {
+                ui.label(paused_curve_notice(lang, pauses));
+            });
+            return;
+        }
         if let Err(reason) = row.capabilities.perf_curve {
             if reason == FeatureUnavailableReason::UnverifiedOfficialLink {
                 ui.weak(feature_unavailable_label(lang, reason));
@@ -2061,6 +2083,7 @@ mod tests {
             csv_path: matches!(badge, DisplaySourceBadge::OfficialCsv)
                 .then(|| PathBuf::from("a.csv")),
             has_replay_sidecar: badge == DisplaySourceBadge::Complete,
+            had_pause: false,
         };
         HistoryRunRow {
             id,
@@ -2084,6 +2107,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn paused_curve_never_renders_conflicting_coverage_badges() {
+        let row = mk_row(RunId::Official("paused".into()), "Test", 2000, 100.0,
+            DisplaySourceBadge::OfficialPerf);
+        let mut decoded = decoded_with((0..60).map(|s| bucket(s, 2, 1, 1, 1.0)).collect(), 60.0, 1.0);
+        decoded.summary.pauses = Some((1, 2.6));
+        decoded.chart_clock.paused = true;
+        let res = Ok(decoded);
+        for lang in [UiLang::Zh, UiLang::En] {
+            let ctx = egui::Context::default();
+            configure_visuals_and_fonts(&ctx);
+            let mut state = PerfCurveUiState::default();
+            let out = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 650.0))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_in_run_perf_curve(ui, lang, &row, Some(&res), &mut state,
+                        None, None, false, true);
+                });
+            });
+            let text = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>().join(" ");
+            assert!(text.contains(tr(lang, "本局中途存在暂停", "This run was paused")), "{text}");
+            assert!(text.contains("2.6s"));
+            assert!(!text.contains("有效局长未核实"));
+            assert!(!text.contains("Duration unverified"));
+            assert!(!text.contains("60s / 60s"));
+        }
+    }
     #[test]
     fn count_hover_keeps_a_silent_bin_and_a_gap_distinct() {
         let d = decoded_with(vec![bucket(0,2,2,0,3.),bucket(1,0,0,0,0.),bucket(3,4,3,1,7.5)],4.,1.);
@@ -2793,32 +2848,54 @@ mod tests {
         let id = RunId::Telemetry("new.json".into());
         let other = RunId::Official("other".into());
         let mut c = CelebrationController::default();
-        assert!(c.frame(Some(&id), Some(&r), true, 1.).is_none());
+        assert!(c.frame(Some(&id), Some(&r), true, true, 1.).is_none());
         c.live_export(other.clone());
-        assert!(c.frame(Some(&other), Some(&r), true, 2.).is_none());
+        assert!(c.frame(Some(&other), Some(&r), true, true, 2.).is_none());
         c.live_export(id.clone());
-        assert!(c.frame(Some(&id), None, true, 3.).is_none());
-        let start = c.frame(Some(&id), Some(&r), true, 5.).unwrap();
+        assert!(c.frame(Some(&id), None, true, true, 3.).is_none());
+        let start = c.frame(Some(&id), Some(&r), true, true, 5.).unwrap();
         assert_eq!(
             (start.mode, start.elapsed),
             (CelebrationMode::AllPurple, 0.)
         );
         c.live_export(id.clone());
-        assert_eq!(c.frame(Some(&id), Some(&r), true, 6.).unwrap().elapsed, 1.);
-        assert!(c.frame(Some(&id), Some(&r), true, 8.3).is_none());
+        assert_eq!(c.frame(Some(&id), Some(&r), true, true, 6.).unwrap().elapsed, 1.);
+        assert!(c.frame(Some(&id), Some(&r), true, true, 8.3).is_none());
         c.live_export(id.clone());
-        assert!(c.frame(Some(&id), Some(&r), true, 9.).is_none());
+        assert!(c.frame(Some(&id), Some(&r), true, true, 9.).is_none());
         for pending in [false, true] {
             for (selected, enabled) in [(Some(&other), true), (None, true), (Some(&id), false)] {
                 let mut c = CelebrationController::default();
                 c.live_export(id.clone());
                 if !pending {
-                    assert!(c.frame(Some(&id), Some(&r), true, 0.).is_some());
+                    assert!(c.frame(Some(&id), Some(&r), true, true, 0.).is_some());
                 }
-                assert!(c.frame(selected, Some(&r), enabled, 0.1).is_none());
-                assert!(c.frame(Some(&id), Some(&r), true, 0.2).is_none());
+                assert!(c.frame(selected, Some(&r), enabled, true, 0.1).is_none());
+                assert!(c.frame(Some(&id), Some(&r), true, true, 0.2).is_none());
             }
         }
+    }
+
+    #[test]
+    fn background_celebration_waits_for_visibility_and_pauses_wall_clock() {
+        use crate::gui::celebration::CelebrationController;
+        let review = synthetic_pb();
+        let id = RunId::Telemetry("new-background.json".into());
+        let mut controller = CelebrationController::default();
+        controller.live_export(id.clone());
+        for now in [1., 2., 10., 60.] {
+            assert!(controller.frame(Some(&id), Some(&review), true, false, now).is_none());
+        }
+        let start = controller.frame(Some(&id), Some(&review), true, true, 61.).unwrap();
+        assert_eq!(start.elapsed, 0.);
+        assert_eq!(controller.frame(Some(&id), Some(&review), true, true, 61.5).unwrap().elapsed, 0.5);
+        controller.set_foreground(false, 62.);
+        assert!(controller.frame(Some(&id), Some(&review), true, false, 100.).is_none());
+        let resume = controller.frame(Some(&id), Some(&review), true, true, 101.).unwrap();
+        assert_eq!(resume.elapsed, 0.5);
+        assert!(controller.frame(Some(&id), Some(&review), true, true, 104.).is_none());
+        controller.live_export(id.clone());
+        assert!(controller.frame(Some(&id), Some(&review), true, true, 105.).is_none());
     }
 
     #[test]
@@ -3392,6 +3469,7 @@ mod tests {
             perf_path: Some("t7.perf".into()),
             csv_path: Some("t7.csv".into()),
             has_replay_sidecar: true,
+            had_pause: false,
         };
         let row = HistoryRunRow {
             id: RunId::Telemetry(p.clone()),

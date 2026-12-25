@@ -72,7 +72,7 @@ pub(super) fn extract_sens_run_from_report(
     report: &AiCoachSessionReport,
 ) -> Option<CachedSensRun> {
     // 严格剔除逐帧不完整局、回填占位、合成演示与 0 发空局
-    if report.session_meta.integrity_check.incomplete_frames()
+    if report.session_meta.integrity_check.frame_analysis_unavailable()
         || entry.is_backfill
         || entry.is_synthetic
         || entry.is_empty_run

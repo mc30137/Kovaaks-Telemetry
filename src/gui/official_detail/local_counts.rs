@@ -1056,6 +1056,7 @@ mod tests {
             perf_path: Some("one.perf".into()),
             csv_path: Some("one.csv".into()),
             has_replay_sidecar: true,
+            had_pause: false,
         };
         let badge = DisplaySourceBadge::Complete;
         let name = "Synthetic";

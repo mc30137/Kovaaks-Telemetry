@@ -1894,6 +1894,12 @@ impl KovaaksCoachApp {
 
     /// 加载指定的同项目历史对局作为对比基准（自动自愈旧版伪击杀并回填回放侧车准心移速）
     fn load_compare_session(&mut self, path: &Path) {
+        if self.history_rows.iter().any(|row| {
+            matches!(&row.id, RunId::Telemetry(p) if p == path) && row.evidence.had_pause
+        }) {
+            self.clear_compare_session();
+            return;
+        }
         let Ok(raw) = fs::read_to_string(path) else {
             self.clear_compare_session();
             return;
@@ -1902,6 +1908,10 @@ impl KovaaksCoachApp {
             self.clear_compare_session();
             return;
         };
+        if report.session_meta.integrity_check.pause_detected {
+            self.clear_compare_session();
+            return;
+        }
         crate::gui::data::restore_fov_grid(&mut report);
         let max_shots = report
             .session_meta
@@ -2051,6 +2061,7 @@ impl KovaaksCoachApp {
         requested_rating_page: &mut bool,
     ) {
         let lang = self.lang;
+        let foreground = super::motion::foreground(ctx);
         self.history_shell.sync_stage_selection();
         if matches!(self.history_shell.selected_run_id, Some(RunId::Official(_))) {
             self.time_scope = ScenarioTimeScope::CurrentRun;
@@ -2134,6 +2145,16 @@ impl KovaaksCoachApp {
             .as_ref()
             .and_then(|id| self.history_rows.iter().find(|r| &r.id == id))
             .cloned();
+        let selected_is_paused = selected_row.as_ref().is_some_and(|r| r.evidence.had_pause)
+            || self.current_report.as_ref().is_some_and(|r| r.session_meta.integrity_check.pause_detected);
+        // A later official scan may identify pause evidence for an already-loaded comparison.
+        if selected_is_paused || self.compare_session_path.as_ref().is_some_and(|path| {
+            self.history_rows.iter().any(|row| {
+                matches!(&row.id, RunId::Telemetry(p) if p == path) && row.evidence.had_pause
+            })
+        }) {
+            self.clear_compare_session();
+        }
         let weak_official_link = selected_row.as_ref().is_some_and(|r| {
             r.capabilities.perf_curve
                 == Err(super::official_history::FeatureUnavailableReason::UnverifiedOfficialLink)
@@ -2153,7 +2174,7 @@ impl KovaaksCoachApp {
                     .map(|r| r.scenario_name.clone())
                     .unwrap_or_else(|| active_scen_key.clone());
                 let official_scanning = self.official_history.is_scanning();
-                let compare_allowed = self.current_report.as_ref().is_some_and(|r| {
+                let compare_allowed = !selected_is_paused && self.current_report.as_ref().is_some_and(|r| {
                     selected_row.as_ref().map_or_else(
                         || !is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system),
                         |row| row.capabilities.compare.is_ok(),
@@ -2169,7 +2190,7 @@ impl KovaaksCoachApp {
                 let is_agg_mode = self.time_scope != ScenarioTimeScope::CurrentRun;
                 let score_selection = selected_row
                     .as_ref()
-                    .filter(|_| !is_agg_mode && !weak_official_link)
+                    .filter(|_| !is_agg_mode && !weak_official_link && !selected_is_paused)
                     .and_then(|r| Some((&r.id, self.score_sectors.get(&r.id)?)));
                 let review = self.score_review.selected(score_selection);
                 let replay_compact_header = self.active_tab == ActiveTabId::Replay
@@ -2177,7 +2198,8 @@ impl KovaaksCoachApp {
                         .replay_compact_header_override
                         .unwrap_or_else(|| ctx.screen_rect().height() < 920.0);
                 // The live selection may await its paired .perf scan before a review exists.
-                let celebration = if replay_compact_header || is_agg_mode || self.current_report.is_none()
+                let celebration = if foreground
+                    && (replay_compact_header || is_agg_mode || selected_is_paused || self.current_report.is_none())
                 {
                     self.celebration.cancel();
                     None
@@ -2186,6 +2208,7 @@ impl KovaaksCoachApp {
                         selected_row.as_ref().map(|r| &r.id),
                         review.as_deref(),
                         super::motion::animations_enabled(ctx),
+                        foreground,
                         ctx.input(|i| i.time),
                     )
                 };
@@ -2194,7 +2217,7 @@ impl KovaaksCoachApp {
                     ctx.request_repaint_after(Duration::from_millis(16).min(remaining));
                 }
                 self.history_shell.perf_curve.score_review_pending = self.score_review.pending();
-                if self.history_shell.perf_curve.score_review_pending {
+                if foreground && self.history_shell.perf_curve.score_review_pending {
                     ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 }
                 let selected_official_row = selected_row
@@ -2215,7 +2238,7 @@ impl KovaaksCoachApp {
                     })
                     .map(|p| self.official_history.load_perf_timeline(p));
 
-                let prior_accuracy = if self.history_shell.perf_curve.extra.prior_accuracy && !is_agg_mode
+                let prior_accuracy = if self.history_shell.perf_curve.extra.prior_accuracy && !is_agg_mode && !selected_is_paused
                 {
                     selected_row
                         .as_ref()
@@ -2226,7 +2249,7 @@ impl KovaaksCoachApp {
                 };
                 let review = review.as_deref();
                 let celebration = celebration.as_ref();
-                let f1_active = !replay_compact_header && !is_agg_mode && selected_row.is_some();
+                let f1_active = !replay_compact_header && !is_agg_mode && !selected_is_paused && selected_row.is_some();
                 let f1_is_pb: Option<bool> = if let Some(r) = review {
                     Some(r.overall_pb.is_some() || r.all_purple)
                 } else if self.history_shell.perf_curve.score_review_pending {
@@ -2234,11 +2257,12 @@ impl KovaaksCoachApp {
                 } else {
                     Some(false)
                 };
-                self.history_shell.f1_reveal.sync_run(
+                let f1_started = self.history_shell.f1_reveal.sync_run(
                     selected_row.as_ref().filter(|_| f1_active).map(|r| &r.id),
                     self.settings.f1_reveal_trigger,
                     super::motion::animations_enabled(ctx),
                     f1_is_pb,
+                    foreground,
                 );
                 let f1_score_known = review.is_some() || selected_official_row.as_ref().map_or_else(
                     || {
@@ -2314,15 +2338,20 @@ impl KovaaksCoachApp {
                     )
                 };
                 let f1_frame = f1_active.then(|| {
-                    let dt = ctx.input(|i| i.stable_dt).min(0.05);
+                    let dt = if f1_started {
+                        0.
+                    } else {
+                        ctx.input(|i| i.stable_dt).min(0.05)
+                    };
                     let frame = self.history_shell.f1_reveal.advance_and_sample(
                         dt,
                         &f1_inputs,
                         self.settings.f1_roll_secs,
                         self.settings.f1_hold_secs,
                         self.settings.f1_sector_bar_mode,
+                        foreground,
                     );
-                    if !frame.finished {
+                    if foreground && !frame.finished {
                         ctx.request_repaint();
                     }
                     frame
@@ -2338,7 +2367,7 @@ impl KovaaksCoachApp {
                     duration_sec: f1_duration_sec,
                     pb_score: f1_pb_score,
                     score_known: f1_score_known,
-                    can_replay: super::motion::animations_enabled(ctx) && f1_active,
+                    can_replay: foreground && super::motion::animations_enabled(ctx) && f1_active,
                 };
                 let f1_pair = f1_frame.as_ref().map(|f| (&f1_meta, f));
                 if self.settings.history_right_drawer_collapsed
@@ -2487,7 +2516,7 @@ impl KovaaksCoachApp {
                         };
 
                         // 场景元信息栏
-                        let current_run_highlights = if !is_agg_mode {
+                        let current_run_highlights = if !is_agg_mode && !selected_is_paused {
                             selected_row
                                 .as_ref()
                                 .and_then(|r| self.sector_bests.get(&r.id))
@@ -2524,7 +2553,8 @@ impl KovaaksCoachApp {
                             None
                         };
 
-                        let is_single_incomplete = is_single_run_incomplete(active_agg.is_some(), report);
+                        let is_single_incomplete = is_single_run_incomplete(active_agg.is_some(), report)
+                            || (active_agg.is_none() && selected_is_paused);
                         if !is_single_incomplete {
                             let key = format!(
                                 "{:?}|{:?}|{}",
@@ -2586,6 +2616,7 @@ impl KovaaksCoachApp {
                                 highlights,
                                 window,
                                 &mut self.history_shell.metadata_modal_open,
+                                selected_is_paused && active_agg.is_none(),
                             );
                             let a = render_global_kpi_ribbon(
                                 ui,
@@ -2602,6 +2633,7 @@ impl KovaaksCoachApp {
                                     .map(|(_, _, v)| v),
                                 highlights.and_then(|h| h.get(window)),
                                 if active_agg.is_none() { f1_pair } else { None },
+                                selected_is_paused && active_agg.is_none(),
                             );
                             if a.replay_f1 {
                                 self.history_shell.f1_reveal.replay();
@@ -2920,7 +2952,7 @@ fn render_sleep_mask(
     use super::motion::{animations_enabled, panel_reveal, MotionTokens};
     let mut exit_preview = false;
     let preview = live.is_none();
-    let animated = animations_enabled(ctx);
+    let animated = super::motion::foreground(ctx) && animations_enabled(ctx);
     // 真实挑战只保留 500 ms 读数刷新，不启动逐帧动画。
     ctx.request_repaint_after(Duration::from_millis(if preview && animated {
         33
@@ -3071,7 +3103,22 @@ fn motion_sleep_preview_is_the_only_mask_with_an_exit_button() {
 
 impl eframe::App for KovaaksCoachApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
+    }
+}
+
+impl KovaaksCoachApp {
+    /// Shared native/headless update entry; background policy is tested on this path.
+    fn update_ui(&mut self, ctx: &egui::Context) {
         super::motion::sync_context_config(ctx, self.settings.enable_animations);
+        let (minimized, focused) = super::motion::window_activity(ctx);
+        // Also freeze playback on the frame that handles a tray hide or close.
+        let initially_foreground = focused && !self.hidden_in_tray
+            && !ctx.input(|i| i.viewport().close_requested());
+        self.celebration.set_foreground(initially_foreground, ctx.input(|i| i.time));
+        if !initially_foreground {
+            self.tab_replay.pause_for_background();
+        }
         if super::exit::handle(
             ctx,
             &self.monitor.shutdown,
@@ -3092,9 +3139,10 @@ impl eframe::App for KovaaksCoachApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
-        if self.hidden_in_tray {
-            ctx.request_repaint_after(Duration::from_millis(350));
-            return;
+        let hidden = self.hidden_in_tray || minimized;
+        let foreground = !hidden && focused;
+        if foreground != initially_foreground {
+            self.celebration.set_foreground(foreground, ctx.input(|i| i.time));
         }
 
         // 首帧确保将持久化的字体缩放倍率写入 egui::Context；之后同步 Ctrl + / Ctrl - / Ctrl 0 快捷键缩放
@@ -3138,6 +3186,10 @@ impl eframe::App for KovaaksCoachApp {
             // 避免对局结束后子弹窗带着旧状态重新出现。
             self.coach_export_page.reset_transient_ui();
             self.sleep_preview_open = false;
+            if hidden {
+                ctx.request_repaint_after(Duration::from_millis(1000));
+                return;
+            }
             render_sleep_mask(
                 self.lang,
                 self.sleep_preview_trigger,
@@ -3148,7 +3200,7 @@ impl eframe::App for KovaaksCoachApp {
             );
             return;
         }
-        if self.sleep_preview_open {
+        if self.sleep_preview_open && !hidden {
             if render_sleep_mask(
                 self.lang,
                 self.sleep_preview_trigger,
@@ -3168,13 +3220,15 @@ impl eframe::App for KovaaksCoachApp {
             ctx.request_repaint();
             return;
         }
-        if self.updater.is_busy() {
+        if foreground && self.updater.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
         // 轮询原生文件夹选择对话框异步结果
         if self.folder_picker_busy {
-            ctx.request_repaint_after(Duration::from_millis(120));
+            if foreground {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
             let picked = self
                 .folder_picker_result
                 .lock()
@@ -3221,10 +3275,13 @@ impl eframe::App for KovaaksCoachApp {
         if std::mem::take(&mut self.refresh_after_challenge) {
             self.refresh_sessions();
         }
+        ctx.request_repaint_after(Duration::from_millis(1000));
+        if hidden {
+            return;
+        }
         if self.active_page == PrimaryNavPage::History {
             self.ensure_aggregated_view();
         }
-        ctx.request_repaint_after(Duration::from_millis(1000));
 
         // 1. 一级导航与采集状态
         let pending_count = self
@@ -3236,7 +3293,7 @@ impl eframe::App for KovaaksCoachApp {
             self.mark_ai_coach_badge_seen();
         }
         self.render_primary_nav_rail(ctx, &status, mem_hz, raw_hz, pending_count);
-        if self.active_page != PrimaryNavPage::History {
+        if foreground && self.active_page != PrimaryNavPage::History {
             self.celebration.cancel();
         }
 
@@ -3390,7 +3447,7 @@ impl eframe::App for KovaaksCoachApp {
             }
         }
 
-        if let Some(trigger) = self.page_switch {
+        if let Some(trigger) = self.page_switch.filter(|_| foreground) {
             // 各一级页自行创建 CentralPanel。仅在绘制层叠加轻淡遮色，布局与点击热区始终不动。
             let (alpha, _) = super::motion::panel_reveal(
                 ctx,
@@ -3442,7 +3499,7 @@ impl eframe::App for KovaaksCoachApp {
             }
         }
 
-        if self.active_page != PrimaryNavPage::History {
+        if foreground && self.active_page != PrimaryNavPage::History {
             self.celebration.cancel();
         }
 

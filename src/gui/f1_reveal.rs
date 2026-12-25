@@ -637,7 +637,7 @@ impl F1RevealController {
         score: f64,
         rows: &[crate::gui::official_history::HistoryRunRow],
     ) -> Option<(usize, usize)> {
-        if row.is_empty_run || row.is_synthetic || !score.is_finite() || !row.score.is_finite() {
+        if row.evidence.had_pause || row.is_empty_run || row.is_synthetic || !score.is_finite() || !row.score.is_finite() {
             return None;
         }
         if let Some((id, key, rank)) = &self.rank_cache {
@@ -646,7 +646,7 @@ impl F1RevealController {
         let mut total = 0;
         let mut higher = 0;
         for other in rows.iter().filter(|r| r.scenario_key == row.scenario_key
-            && !r.is_empty_run && !r.is_synthetic && r.score.is_finite())
+            && !r.evidence.had_pause && !r.is_empty_run && !r.is_synthetic && r.score.is_finite())
         {
             total += 1;
             higher += usize::from(f64::from(other.score) > score + 1e-4);
@@ -675,18 +675,24 @@ impl F1RevealController {
         trigger: F1RevealTrigger,
         animations_enabled: bool,
         is_pb: Option<bool>,
-    ) {
+        foreground: bool,
+    ) -> bool {
+        if !foreground {
+            return false;
+        }
+        let was_settled = self.clock.settled;
         if !animations_enabled {
             self.snap_finished();
-            return;
+            return false;
         }
         let Some(id) = run_id else {
             self.active_run = None;
             self.snap_finished();
-            return;
+            return false;
         };
 
-        if self.active_run.as_ref() != Some(id) {
+        let switched = self.active_run.as_ref() != Some(id);
+        if switched {
             self.active_run = Some(id.clone());
             self.manual_replay = false;
             self.pending_pb_check = None;
@@ -722,6 +728,7 @@ impl F1RevealController {
                 }
             }
         }
+        !self.clock.settled && (switched || was_settled)
     }
 
     pub(crate) fn advance_and_sample(
@@ -731,8 +738,13 @@ impl F1RevealController {
         roll_secs: f32,
         hold_secs: f32,
         mode: F1SectorBarMode,
+        foreground: bool,
     ) -> F1RevealFrame {
         let tl = F1Timeline::new(roll_secs, hold_secs, mode);
+        // Show static data without changing FirstTime, deferred PB or manual playback state.
+        if !foreground {
+            return F1RevealClock::default().sample(inputs, &tl, mode);
+        }
         let running = self.clock.advance(dt, &tl);
         if !running {
             self.manual_replay = false;
@@ -1288,10 +1300,59 @@ mod tests {
             row("fast", "click", 60.), row("other", "track", 200.)];
         let mut ctrl = F1RevealController::default();
         assert_eq!(ctrl.scenario_rank(&selected, 50., &rows), Some((2, 3)));
+        let mut paused = row("paused", "click", 999.);
+        paused.evidence.had_pause = true;
+        rows.push(paused.clone());
+        assert_eq!(ctrl.scenario_rank(&paused, 999., &rows), None);
         rows.push(row("new", "click", 80.));
         ctrl.invalidate_rank();
         assert_eq!(ctrl.scenario_rank(&selected, 50., &rows), Some((3, 4)));
         assert_eq!(ctrl.scenario_rank(&selected, f64::NAN, &rows), None);
+    }
+
+    #[test]
+    fn background_first_time_does_not_consume_and_resume_starts_at_zero() {
+        let id = RunId::Official("background-new-run".into());
+        let trigger = F1RevealTrigger::FirstTime;
+        let mode = F1SectorBarMode::Expand;
+        let inputs = sample_inputs();
+        let mut ctrl = F1RevealController::default();
+        let initial = ctrl.clock;
+        for _ in 0..100 {
+            assert!(!ctrl.sync_run(Some(&id), trigger, true, Some(true), false));
+            let f = ctrl.advance_and_sample(0.05, &inputs, 0.8, 0.35, mode, false);
+            assert!(f.finished);
+            assert_eq!(ctrl.clock, initial);
+        }
+        assert!(!ctrl.revealed_runs.contains(&id));
+        assert!(ctrl.sync_run(Some(&id), trigger, true, Some(true), true));
+        let f = ctrl.advance_and_sample(0., &inputs, 0.8, 0.35, mode, true);
+        assert!(!f.finished);
+        assert_eq!(f.elapsed, 0.);
+        let f = ctrl.advance_and_sample(0.05, &inputs, 0.8, 0.35, mode, true);
+        let progress = f.elapsed;
+        for _ in 0..100 {
+            ctrl.sync_run(Some(&id), trigger, true, Some(true), false);
+            ctrl.advance_and_sample(0.05, &inputs, 0.8, 0.35, mode, false);
+            assert_eq!(ctrl.clock.elapsed, progress);
+            assert!(!ctrl.clock.settled);
+        }
+        assert!(!ctrl.sync_run(Some(&id), trigger, true, Some(true), true));
+        let resumed = ctrl.advance_and_sample(0.05, &inputs, 0.8, 0.35, mode, true);
+        assert!((resumed.elapsed - (progress + 0.05)).abs() < 1e-6);
+        assert!(ctrl.revealed_runs.contains(&id));
+    }
+
+    #[test]
+    fn deferred_pb_cannot_start_while_unfocused() {
+        let id = RunId::Official("pb-pending".into());
+        let mut ctrl = F1RevealController::default();
+        assert!(!ctrl.sync_run(Some(&id), F1RevealTrigger::PbOnly, true, None, true));
+        assert!(!ctrl.sync_run(Some(&id), F1RevealTrigger::PbOnly, true, Some(true), false));
+        assert!(ctrl.clock.settled);
+        assert!(ctrl.sync_run(Some(&id), F1RevealTrigger::PbOnly, true, Some(true), true));
+        assert!(!ctrl.clock.settled);
+        assert_eq!(ctrl.clock.elapsed, 0.);
     }
 
     #[test]
@@ -1301,44 +1362,44 @@ mod tests {
 
         // Off
         let mut ctrl = F1RevealController::default();
-        ctrl.sync_run(Some(&a), F1RevealTrigger::Off, true, Some(true));
+        ctrl.sync_run(Some(&a), F1RevealTrigger::Off, true, Some(true), true);
         assert!(ctrl.clock.settled);
 
         // FirstTime: A plays once, B plays once, returning to A stays settled
         let mut ctrl = F1RevealController::default();
-        ctrl.sync_run(Some(&a), F1RevealTrigger::FirstTime, true, Some(false));
+        ctrl.sync_run(Some(&a), F1RevealTrigger::FirstTime, true, Some(false), true);
         assert!(!ctrl.clock.settled);
         ctrl.clock.snap_finished();
-        ctrl.sync_run(Some(&b), F1RevealTrigger::FirstTime, true, Some(false));
+        ctrl.sync_run(Some(&b), F1RevealTrigger::FirstTime, true, Some(false), true);
         assert!(!ctrl.clock.settled);
         ctrl.clock.snap_finished();
-        ctrl.sync_run(Some(&a), F1RevealTrigger::FirstTime, true, Some(false));
+        ctrl.sync_run(Some(&a), F1RevealTrigger::FirstTime, true, Some(false), true);
         assert!(ctrl.clock.settled);
 
         // PbOnly: non-PB skips, PB plays (including delayed None -> Some(true))
         let mut ctrl = F1RevealController::default();
-        ctrl.sync_run(Some(&a), F1RevealTrigger::PbOnly, true, Some(false));
+        ctrl.sync_run(Some(&a), F1RevealTrigger::PbOnly, true, Some(false), true);
         assert!(ctrl.clock.settled);
-        ctrl.sync_run(Some(&b), F1RevealTrigger::PbOnly, true, None);
+        ctrl.sync_run(Some(&b), F1RevealTrigger::PbOnly, true, None, true);
         assert!(ctrl.clock.settled);
-        ctrl.sync_run(Some(&b), F1RevealTrigger::PbOnly, true, Some(true));
+        ctrl.sync_run(Some(&b), F1RevealTrigger::PbOnly, true, Some(true), true);
         assert!(!ctrl.clock.settled);
 
         // Always: plays every switch, disabled animations override
         let mut ctrl = F1RevealController::default();
-        ctrl.sync_run(Some(&a), F1RevealTrigger::Always, true, Some(false));
+        ctrl.sync_run(Some(&a), F1RevealTrigger::Always, true, Some(false), true);
         assert!(!ctrl.clock.settled);
         ctrl.clock.snap_finished();
-        ctrl.sync_run(Some(&b), F1RevealTrigger::Always, true, Some(false));
+        ctrl.sync_run(Some(&b), F1RevealTrigger::Always, true, Some(false), true);
         assert!(!ctrl.clock.settled);
-        ctrl.sync_run(Some(&a), F1RevealTrigger::Always, false, Some(true));
+        ctrl.sync_run(Some(&a), F1RevealTrigger::Always, false, Some(true), true);
         assert!(ctrl.clock.settled);
 
         // Manual replay works even in Off mode
-        ctrl.sync_run(Some(&a), F1RevealTrigger::Off, true, Some(false));
+        ctrl.sync_run(Some(&a), F1RevealTrigger::Off, true, Some(false), true);
         ctrl.replay();
         assert!(!ctrl.clock.settled);
-        ctrl.sync_run(Some(&a), F1RevealTrigger::Off, true, Some(false));
+        ctrl.sync_run(Some(&a), F1RevealTrigger::Off, true, Some(false), true);
         assert!(!ctrl.clock.settled);
     }
 }

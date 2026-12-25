@@ -315,7 +315,7 @@ impl CoachExportPage {
             }
             match ledger.status(entry) {
                 CoachSessionStatus::NotExported => {
-                    if !entry.is_incomplete {
+                    if !entry.is_incomplete && !entry.had_pause {
                         unexported_targets.push(entry);
                     }
                 }
@@ -588,7 +588,7 @@ impl CoachExportPage {
                                 .clicked()
                             {
                                 for e in &filtered_entries {
-                                    if !e.is_incomplete {
+                                    if !e.is_incomplete && !e.had_pause {
                                         self.selected_keys.insert(canonical_session_key(e));
                                     }
                                 }
@@ -738,7 +738,9 @@ impl CoachExportPage {
                                                 status.label_i18n(lang),
                                                 stripe_col,
                                             );
-                                            if entry.is_incomplete {
+                                            if entry.had_pause {
+                                                render_mini_pill(ui, tr(lang, "含暂停", "Paused"), palette::AMBER);
+                                            } else if entry.is_incomplete {
                                                 let inc_resp = ui.label(
                                                     RichText::new(tr(lang, "不完整", "Incomplete"))
                                                         .size(type_scale::FOOTNOTE)

@@ -98,6 +98,7 @@ fn test_history_ttk_values_skips_zero_samples() {
         is_synthetic: false,
         is_empty_run: false,
         is_incomplete: false,
+        had_pause: false,
         score_known: true,
         official_score: 0.0,
         accuracy_pct: 0.0,
@@ -405,6 +406,7 @@ fn test_session_date_and_category_filtering() {
         is_synthetic: false,
         is_empty_run: false,
         is_incomplete: false,
+        had_pause: false,
         score_known: true,
         official_score: 0.0,
         accuracy_pct: 0.0,
@@ -522,6 +524,7 @@ fn test_scenario_filter_orders_by_most_recent_and_matches_exact() {
             is_synthetic: false,
             is_empty_run: false,
             is_incomplete: false,
+            had_pause: false,
             score_known: true,
             official_score: 0.0,
             accuracy_pct: 0.0,
@@ -634,6 +637,7 @@ fn test_filter_same_scenario_time_scopes_and_custom_range() {
                 is_synthetic,
                 is_empty_run,
                 is_incomplete: false,
+                had_pause: false,
                 score_known: true,
                 official_score: 100.0,
                 accuracy_pct: 90.0,
@@ -1669,6 +1673,7 @@ fn b7_mk_row(id: RunId, scenario_name: &str, epoch_ms: u64, score: f32) -> Histo
             _ => None,
         },
         has_replay_sidecar: matches!(&id, RunId::Telemetry(_)),
+        had_pause: false,
     };
     HistoryRunRow {
         id,
@@ -2772,6 +2777,7 @@ fn test_ai_coach_nav_badge_clears_on_open_and_recounts_new_runs() {
         is_synthetic: false,
         is_empty_run: false,
         is_incomplete: false,
+        had_pause: false,
         score_known: true,
         official_score: 100.0,
         accuracy_pct: 90.0,
@@ -3307,4 +3313,91 @@ fn generate_ui_v2_full_app_screenshots() {
     capture_view(&ctx, &mut app, &out_dir, "14_sleep_preview.png", std_size, 1.0, 0.0);
 
     println!("UI v2 full-app screenshots written to {}", out_dir.display());
+}
+
+
+#[test]
+fn minimized_update_keeps_new_export_sync_without_drawing_or_consuming_reveal() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-minimized-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let shared = Arc::new(Mutex::new(AppSharedState::default()));
+    let ctx = egui::Context::default();
+    let mut app = KovaaksCoachApp::new_with_ctx(&ctx, shared.clone(), sessions_dir.clone());
+    app.active_page = PrimaryNavPage::History;
+    app.active_tab = ActiveTabId::Heatmap;
+    app.settings.enable_animations = true;
+    app.settings.f1_reveal_trigger = crate::gui::settings::F1RevealTrigger::FirstTime;
+    app.onboarding.open = false;
+    let exported = b7_write_session(&sessions_dir, "1wall 6targets small", 91.5, false);
+    shared.lock().unwrap().latest_exported_session = Some(exported.clone());
+    for i in 0..5 {
+        let mut input = egui::RawInput {
+            time: Some(f64::from(i)),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 1200.))),
+            ..Default::default()
+        };
+        let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        vp.minimized = Some(true);
+        vp.focused = Some(false);
+        let output = ctx.run(input, |ctx| app.update_ui(ctx));
+        assert_eq!(app.selected_session_path.as_deref(), Some(exported.as_path()));
+        assert_eq!(app.last_seen_exported_path.as_deref(), Some(exported.as_path()));
+        assert!(app.history_shell.f1_reveal.clock.settled);
+        assert!(output.shapes.is_empty(), "minimized update emitted draw shapes");
+        if i >= 3 {
+            assert!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay >= Duration::from_millis(900));
+        }
+    }
+    // Lost-focus visible selection still must not trigger the first reveal.
+    let mut input = egui::RawInput {
+        time: Some(5.),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 1200.))),
+        ..Default::default()
+    };
+    let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    vp.minimized = Some(false);
+    vp.focused = Some(false);
+    let _ = ctx.run(input.clone(), |ctx| app.update_ui(ctx));
+    assert!(app.history_shell.f1_reveal.clock.settled);
+    input.time = Some(6.);
+    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().focused = Some(true);
+    let _ = ctx.run(input, |ctx| app.update_ui(ctx));
+    assert!(!app.history_shell.f1_reveal.clock.settled);
+    assert_eq!(app.history_shell.f1_reveal.clock.elapsed, 0.);
+}
+
+
+#[test]
+fn paired_paused_legacy_run_never_enters_first_time_reveal_or_comparison() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-paused-ui-").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let first = b7_write_session(&sessions_dir, "Pasu", 82., true);
+    let second = b7_write_session(&sessions_dir, "Pasu 2", 80., false);
+    let mut harness = B7Harness::new(
+        sessions_dir,
+        Vec2::new(1440., 1200.),
+        1.,
+        UiLang::Zh,
+        false,
+    );
+    b7_seed_history(&mut harness.app, &first, &second);
+    harness.app.settings.enable_animations = true;
+    harness.app.settings.f1_reveal_trigger = crate::gui::settings::F1RevealTrigger::FirstTime;
+    harness.app.history_shell.f1_reveal = Default::default();
+    harness.app.load_compare_session(&second);
+    assert!(harness.app.compare_report.is_some());
+
+    harness.app.history_rows.iter_mut()
+        .find(|row| row.id == RunId::Telemetry(first.clone()))
+        .unwrap()
+        .evidence.had_pause = true;
+    // The legacy report itself does not carry the new pause annotation.
+    assert!(!harness.app.current_report.as_ref().unwrap().session_meta.integrity_check.pause_detected);
+    harness.frame(Vec::new());
+    assert!(harness.app.history_shell.f1_reveal.clock.settled);
+    assert!(harness.app.compare_report.is_none());
+    harness.app.load_compare_session(&first);
+    assert!(harness.app.compare_report.is_none());
 }

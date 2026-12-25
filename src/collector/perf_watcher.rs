@@ -1408,6 +1408,7 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
         return Err("Incomplete performance header".into());
     }
 
+    summary.pause_detected = chart_pause;
     let mut observed_last_wall_sec = 0.0f64;
     let mut score_coverage=Vec::new();
     let mut complete_score_ticks=false;
@@ -1781,6 +1782,7 @@ pub(crate) fn read_history_csv(
                 }
                 "Pause Count" => {
                     pause_count = val.parse::<usize>().ok();
+                    summary.pause_detected |= pause_count.is_some_and(|n| n > 0);
                     sector_input_valid &= pause_count == Some(0);
                 }
                 "Pause Duration" => {
@@ -1788,6 +1790,7 @@ pub(crate) fn read_history_csv(
                         .parse::<f64>()
                         .ok()
                         .filter(|v| v.is_finite() && *v >= 0.0);
+                    summary.pause_detected |= pause_duration.is_some_and(|t| t > 0.0);
                     sector_input_valid &= pause_duration == Some(0.0);
                 }
                 "Score" => {
@@ -1822,6 +1825,8 @@ pub(crate) fn read_history_csv(
     }
 
     summary.pauses = pause_count.zip(pause_duration);
+    summary.pause_detected |= pause_count.is_some_and(|n| n > 0)
+        || pause_duration.is_some_and(|t| t > 0.0);
     if !score_seen || summary.scenario_name.is_empty() {
         return Err("Incomplete stats summary".into());
     }

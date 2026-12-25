@@ -110,12 +110,20 @@ pub struct OfficialPerfSummary {
     /// `Stats.csv` 提供的暂停次数与总暂停秒数
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pauses: Option<(usize, f64)>,
+    /// Positive native .perf pause evidence, even if CSV duration is unavailable.
+    #[serde(default)]
+    pub pause_detected: bool,
+    /// Internal acquisition/export proof: this frame sequence has had official
+    /// pause time removed after reconciling the detected intervals. Never infer
+    /// successful folding from an apparent duration or persist it in raw summaries.
+    #[serde(skip)]
+    pub pause_time_removed: bool,
     pub perf_file_matched: bool,
     pub scenario_name: String,
     pub scenario_hash: String,
     pub timestamp_utc: String,
     pub duration_sec: f64,
-    /// Stats.csv 实测的「Challenge Start → 最后一次击杀」墙钟秒数（0 表示未解析到）
+    /// Stats.csv 实测的活动时长：墙钟结束（或末杀）减官方暂停秒数（0 表示未解析到；历史字段名保留）
     #[serde(default)]
     pub csv_wall_duration_sec: f64,
     /// Stats.csv 的 Fight Time 秒数（无法计算墙钟时长时的回退值）
@@ -140,6 +148,12 @@ pub struct OfficialPerfSummary {
     pub official_kills_verified: bool,
 }
 
+impl OfficialPerfSummary {
+    pub fn has_pause(&self) -> bool {
+        self.pause_detected || self.pauses.is_some_and(|(n, t)| n > 0 || t > 0.0)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IntegrityCheck {
     /// 逐帧数据覆盖或有效训练时长无法对账时为真（保留官方成绩，跳过依赖完整轨迹的教练评分）
@@ -160,9 +174,23 @@ pub struct IntegrityCheck {
     /// 长预算场景缺少可独立核验的实测时长。
     #[serde(default)]
     pub duration_unverified: bool,
+    /// Paused rounds are not a valid competitive or continuous-motion sample.
+    #[serde(default)]
+    pub pause_detected: bool,
+    /// Official pause count and duration, distinct from captured frame span.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_pauses: Option<(usize, f64)>,
+    /// Captured span submitted for analysis, after any independently matched pause removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analyzed_frame_span_sec: Option<f64>,
 }
 
 impl IntegrityCheck {
+    /// Unverified continuous-time metrics must not enter ratings or coach comparisons.
+    pub fn frame_analysis_unavailable(&self) -> bool {
+        self.pause_detected || self.incomplete_frames()
+    }
+
     /// 判定该局逐帧数据是否不完整（显式缺帧标记，或已匹配官方成绩但遥测开火/命中计数对账不一致）
     pub fn incomplete_frames(&self) -> bool {
         self.incomplete_frame_data

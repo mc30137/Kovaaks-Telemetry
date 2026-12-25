@@ -94,7 +94,7 @@ pub(crate) fn resolve_rating_date_range(
 
 /// 判断单局摘要是否满足评分准入口径（仅完整 3D 遥测局，排除空局/缺帧/回填/合成演示）。
 fn is_rating_eligible_summary(s: &SessionSummaryEntry) -> bool {
-    !s.is_empty_run && !s.is_incomplete && !s.is_backfill && !s.is_synthetic
+    !s.is_empty_run && !s.is_incomplete && !s.had_pause && !s.is_backfill && !s.is_synthetic
 }
 
 /// 判断单局完整报告是否满足评分准入口径（排除空局、缺帧、回填与合成局）。
@@ -103,7 +103,7 @@ fn is_rating_eligible_report(rep: &AiCoachSessionReport) -> bool {
     let is_empty = ic.official_shots_fired.max(ic.telemetry_shots_fired) == 0;
     !is_empty
         && !ic.incomplete_frame_data
-        && !ic.incomplete_frames()
+        && !ic.frame_analysis_unavailable()
         && !is_backfill_coordinate_system(&rep.accuracy_heatmap.coordinate_system)
         && !is_synthetic_scenario_hash(&rep.session_meta.scenario_hash)
 }
@@ -502,18 +502,20 @@ pub(crate) fn render_rating_page(
 
                     if rating_state.scope == RatingTimeScope::SingleSession
                         && current_report
-                            .is_some_and(|r| r.session_meta.integrity_check.incomplete_frames())
+                            .is_some_and(|r| r.session_meta.integrity_check.frame_analysis_unavailable())
                     {
                         render_section_card(
                             ui,
                             tr(lang, "已保留官方成绩", "Official Results Preserved"),
                             |ui| {
                                 ui.label(
-                                    RichText::new(tr(
-                                        lang,
-                                        "逐帧数据不完整，已保留官方成绩，本局跳过评分。",
-                                        "Incomplete frame data. Official results are available in history; rating skipped.",
-                                    ))
+                                    RichText::new(if current_report.is_some_and(|r| r.session_meta.integrity_check.pause_detected) {
+                                        tr(lang, "本局中途暂停，时间相关表现不参与评分，已保留官方成绩。",
+                                            "Paused run: timing-based rating skipped; official results preserved.")
+                                    } else {
+                                        tr(lang, "逐帧数据不完整，已保留官方成绩，本局跳过评分。",
+                                            "Incomplete frame data. Official results are available in history; rating skipped.")
+                                    })
                                     .size(13.0)
                                     .color(palette::TEXT_MUTED),
                                 );

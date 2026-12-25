@@ -319,6 +319,7 @@ pub(crate) struct SessionSummaryEntry {
     pub(crate) is_synthetic: bool,
     pub(crate) is_empty_run: bool,
     pub(crate) is_incomplete: bool,
+    pub(crate) had_pause: bool,
     pub(crate) score_known: bool,
     pub(crate) official_score: f32,
     pub(crate) accuracy_pct: f32,
@@ -401,6 +402,8 @@ struct LightSessionMeta {
 #[derive(Deserialize)]
 struct LightIntegrityCheck {
     official_score: f32,
+    #[serde(default)]
+    pause_detected: bool,
     #[serde(default)]
     incomplete_frame_data: bool,
     #[serde(default)]
@@ -977,6 +980,7 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
         is_synthetic,
         is_empty_run,
         is_incomplete,
+        had_pause: ic_hdr.pause_detected,
         score_known: ic_hdr.official_score.is_finite() && (ic_hdr.perf_file_matched || ic_hdr.official_score != 0.0),
         official_score: hdr.session_meta.integrity_check.official_score,
         accuracy_pct: hdr.overall_summary.accuracy_pct,
@@ -1670,6 +1674,7 @@ pub(crate) fn collect_same_scenario_comparison_candidates<'a>(
             !entry.is_synthetic
                 && !entry.is_empty_run
                 && !entry.is_backfill
+                && !entry.had_pause
                 && normalize_scenario_key(&entry.scenario_name) == target_key
         })
         .collect();
@@ -1691,7 +1696,7 @@ pub(crate) fn find_same_scenario_pb_entry<'a>(
     scenario_name: &str,
 ) -> Option<&'a SessionSummaryEntry> {
     let candidates = collect_same_scenario_comparison_candidates(sessions, scenario_name);
-    candidates.into_iter().filter(|entry| entry.score_known && !entry.is_incomplete).max_by(|a, b| {
+    candidates.into_iter().filter(|entry| entry.score_known && !entry.is_incomplete && !entry.had_pause).max_by(|a, b| {
         a.official_score
             .total_cmp(&b.official_score)
             .then_with(|| a.accuracy_pct.total_cmp(&b.accuracy_pct))
@@ -1937,7 +1942,7 @@ pub(crate) fn aggregate_same_scenario_reports(
     let mut reports: Vec<AiCoachSessionReport> = raw_reports
         .iter()
         .filter(|r| {
-            !r.session_meta.integrity_check.incomplete_frames()
+            !r.session_meta.integrity_check.frame_analysis_unavailable()
                 || is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system)
         })
         .cloned()
@@ -2778,6 +2783,7 @@ pub(crate) fn aggregate_same_scenario_reports(
                 opening_baseline_compensated_fired: comp_fired_sum,
                 opening_baseline_compensated_hit: comp_hit_sum,
                 duration_unverified: false,
+                ..Default::default()
             },
             sensitivity: last.session_meta.sensitivity.clone(),
         },
@@ -3114,6 +3120,7 @@ mod tests {
                 is_synthetic: synth,
                 is_empty_run: false,
                 is_incomplete: false,
+                had_pause: false,
                 score_known: true,
                 official_score: score,
                 accuracy_pct: acc,

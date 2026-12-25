@@ -669,7 +669,7 @@ pub(crate) fn render_underline_tab_bar<T: Copy + PartialEq>(
         .min_scrolled_width(1.)
         .id_source(id)
         .auto_shrink([false, true])
-        .animated(super::motion::animations_enabled(ui.ctx()))
+        .animated(super::motion::animations_enabled(ui.ctx()) && super::motion::foreground(ui.ctx()))
         .show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.;

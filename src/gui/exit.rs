@@ -115,9 +115,14 @@ pub(super) fn handle(
             true
         }
         Action::Wait | Action::Show => {
-            ctx.request_repaint_after(Duration::from_millis(16));
+            let (minimized, foreground) = super::motion::window_activity(ctx);
+            ctx.request_repaint_after(Duration::from_millis(if !*hidden && foreground {
+                16
+            } else {
+                1000
+            }));
             if next == Action::Show {
-                if !*hidden {
+                if !*hidden && !minimized {
                     saving_panel(ctx, lang);
                 }
                 true
@@ -140,7 +145,9 @@ pub(super) fn saving_panel(ctx: &egui::Context, lang: UiLang) -> egui::Rect {
                         ui.vertical_centered(|ui| {
                             ui.set_min_size(size - egui::vec2(40.0, 40.0));
                             ui.add_space(8.0);
-                            ui.spinner();
+                            if super::motion::foreground(ctx) {
+                                ui.spinner();
+                            }
                             ui.add_space(8.0);
                             ui.heading(tr(lang, "正在保存对局数据", "Saving session data"));
                             ui.add_space(6.0);

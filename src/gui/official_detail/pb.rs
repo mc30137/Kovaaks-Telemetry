@@ -35,8 +35,14 @@ pub(crate) struct Evidence {
     score_agrees: bool,
     counts_proven: bool,
     stopped_early: bool,
+    paused: bool,
 }
 impl Evidence {
+    pub(crate) fn with_pause(mut self, paused: bool) -> Self {
+        self.paused |= paused;
+        self
+    }
+
     pub(crate) fn from_decoded(d: &PerfDecodedRun) -> Self {
         Self {
             start: d.chart_clock.native_start_ms.and_then(|t| {
@@ -46,6 +52,7 @@ impl Evidence {
                     Some(t)
                 }
             }),
+            paused: d.summary.has_pause() || d.chart_clock.paused,
             perf_score: d
                 .summary
                 .official_score
@@ -55,6 +62,7 @@ impl Evidence {
         }
     }
     pub(crate) fn witness(&mut self, d: &PerfDecodedRun, p: &HistoryCsvProof) {
+        self.paused |= d.summary.has_pause() || d.chart_clock.paused;
         self.end = d.chart_clock.verified_end(p);
         self.scale = self.end.map(|_| d.time_scale.to_bits());
         self.rules = if p.chart_hash_matches {
@@ -87,7 +95,7 @@ impl Row {
             && self.ev.start.is_some()
     }
     fn may_match(&self, current: &Self) -> bool {
-        !self.ev.stopped_early
+        !self.ev.stopped_early && !self.ev.paused
             && (self.hash.is_empty() || self.hash == current.hash)
             && self.ev.rules.is_none_or(|r| Some(r) == current.ev.rules)
             && self.ev.scale.is_none_or(|v| Some(v) == current.ev.scale)
@@ -147,7 +155,7 @@ impl Index {
     // One O(n_scenario) selection per cache miss, O(1) extra space. No windows compared here.
     fn select(&self, cur: usize) -> Option<usize> {
         let current = self.rows.get(cur)?;
-        if !current.full_key() || current.ev.stopped_early {
+        if !current.full_key() || current.ev.stopped_early || current.ev.paused {
             return None;
         }
         let cutoff = current.ev.start?;
@@ -342,10 +350,21 @@ mod tests {
                 score_agrees: true,
                 counts_proven: true,
                 stopped_early: false,
+                paused: false,
             },
             perf: Some(file.clone()),
             csv: Some(file),
         }
+    }
+    #[test]
+    fn paused_native_record_cannot_block_or_become_prior_pb() {
+        let current = row(100, 10.0);
+        let normal = row(90, 20.0);
+        let mut paused = row(95, 999.0);
+        paused.ev.paused = true;
+        let index = Index::new(vec![current, normal, paused]);
+        assert_eq!(index.select(0), Some(1));
+        assert_eq!(index.select(2), None);
     }
     #[test]
     fn strict_prior_and_rule_keys() {

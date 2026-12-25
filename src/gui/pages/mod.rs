@@ -149,6 +149,7 @@ pub(super) fn mk_day_entry(day: &str) -> crate::gui::data::SessionSummaryEntry {
             is_synthetic: false,
             is_empty_run: false,
             is_incomplete: false,
+            had_pause: false,
             score_known: true,
             official_score: 100.0,
             accuracy_pct: 90.0,

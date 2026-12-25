@@ -526,7 +526,7 @@ pub(crate) fn render_session_list_row(
     is_selected: bool,
 ) -> egui::Response {
     let anim_id = ui.make_persistent_id(("graphite_session_row", anim_key));
-    let t = ui.ctx().animate_bool_with_time(anim_id, is_selected, 0.12);
+    let t = crate::gui::motion::animate_bool(ui.ctx(), anim_id, is_selected, 0.12);
 
     let row_w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 64.0), Sense::click());

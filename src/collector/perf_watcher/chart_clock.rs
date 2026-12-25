@@ -67,7 +67,7 @@ impl PerfChartEvidence {
 
     pub(crate) fn verified_end(&self, proof: &HistoryCsvProof) -> Option<f64> {
         let end = self.declared_reached_end_s?;
-        (proof.has_score_clock
+        (!self.paused && proof.has_score_clock
             && proof.chart_hash_matches
             && proof.chart_no_pause
             && proof.time_remaining == Some(0.0)
@@ -226,6 +226,17 @@ mod tests {
     use super::*;
     fn events(ts: &[f32]) -> Vec<TimedEvent> {
         ts.iter().map(|&t| (t, 2, 1, 0, 0, 5.)).collect()
+    }
+    #[test]
+    fn native_pause_remains_ineligible_even_with_unpaused_csv_proof() {
+        let times = [1.0, 2.0, 3.0];
+        let chart = PerfChartEvidence::decode(&times, &events(&times), Some(3.0), true, None, true);
+        assert!(chart.paused && chart.bins.is_empty());
+        let proof = HistoryCsvProof {
+            has_score_clock: true, chart_no_pause: true, chart_hash_matches: true,
+            chart_score_matches: true, time_remaining: Some(0.0), ..Default::default()
+        };
+        assert!(chart.verified_end(&proof).is_none());
     }
     #[test]
     fn missing_tick_poison_only_itself_and_next() {

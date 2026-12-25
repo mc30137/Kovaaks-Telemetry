@@ -1396,7 +1396,7 @@ pub(crate) fn render_overview_page(
                                     if ui
                                         .add_enabled(
                                             current_report.is_some_and(|r| {
-                                                !r.session_meta.integrity_check.incomplete_frames()
+                                                !r.session_meta.integrity_check.frame_analysis_unavailable()
                                             }),
                                             egui::Button::new(tr(
                                                 lang,
@@ -2932,6 +2932,7 @@ mod tests {
             perf_path: None,
             csv_path: Some(PathBuf::from("Stats.csv")),
             has_replay_sidecar: false,
+            had_pause: false,
         };
         HistoryRunRow {
             id: RunId::Official(format!("{scenario}-{day}-{score}")),

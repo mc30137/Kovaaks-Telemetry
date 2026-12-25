@@ -58,12 +58,28 @@ pub(super) fn sync_context_config(ctx: &Context, enabled: bool) {
     });
 }
 
+/// Unknown viewport state is treated as visible/focused (headless callers).
+pub(super) fn window_activity(ctx: &Context) -> (bool, bool) {
+    ctx.input(|i| {
+        let viewport = i.viewport();
+        let minimized = viewport.minimized == Some(true);
+        (minimized, !minimized && viewport.focused.unwrap_or(true))
+    })
+}
+
+pub(super) fn foreground(ctx: &Context) -> bool {
+    window_activity(ctx).1
+}
+
 pub(super) fn animations_enabled(ctx: &Context) -> bool {
     ctx.data(|d| d.get_temp(Id::new(CONFIG)).unwrap_or(true))
 }
 
 // Scope egui tweens to the current enabled interval. Disabled frames never tick old tweens.
 fn tween_id(ctx: &Context, id: Id) -> Option<Id> {
+    if !foreground(ctx) {
+        return None;
+    }
     ctx.data(|d| {
         let config = Id::new(CONFIG);
         d.get_temp::<bool>(config)
@@ -117,6 +133,11 @@ pub(super) fn panel_reveal(
 }
 
 pub(super) fn reveal_progress(ctx: &Context, key: Id, trigger_id: Id, duration_sec: f32) -> f32 {
+    // A background selection can display its final state, but must not
+    // consume the reveal trigger before the user returns.
+    if !foreground(ctx) {
+        return 1.;
+    }
     let now = ctx.input(|i| i.time);
     let enabled = animations_enabled(ctx) && duration_sec > 0.;
     let start = ctx.data_mut(|d| {
@@ -141,6 +162,37 @@ pub(super) fn reveal_progress(ctx: &Context, key: Id, trigger_id: Id, duration_s
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_tweens_do_not_schedule_frames_or_consume_new_reveal() {
+        use eframe::egui::{RawInput, ViewportId};
+        let ctx = Context::default();
+        let key = Id::new("background-reveal");
+        for i in 0..6 {
+            let visible = i >= 4;
+            let minimized = i == 2;
+            let mut input = RawInput {
+                time: Some(f64::from(i)),
+                ..Default::default()
+            };
+            let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+            viewport.minimized = Some(minimized);
+            viewport.focused = Some(visible);
+            let out = ctx.run(input, |ctx| {
+                sync_context_config(ctx, true);
+                assert_eq!(window_activity(ctx), (minimized, visible));
+                let reveal = reveal_progress(ctx, key, key, 0.38);
+                assert_eq!(reveal, if i == 4 { 0. } else { 1. });
+                if !visible {
+                    assert_eq!(animate_bool(ctx, key.with("bool"), true, 0.12), 1.);
+                    assert_eq!(animate_value(ctx, key.with("value"), i as f32, 0.2), i as f32);
+                }
+            });
+            if (2..4).contains(&i) {
+                assert_eq!(out.viewport_output[&ViewportId::ROOT].repaint_delay, Duration::MAX);
+            }
+        }
+    }
+
     #[test]
     fn settled_and_disabled_frames_do_not_schedule_repaints() {
         let ctx = Context::default();

@@ -942,6 +942,7 @@ mod audit_qa_probes {
             is_synthetic: false,
             is_empty_run: false,
             is_incomplete: false,
+            had_pause: false,
             score_known: true,
             official_score: score,
             accuracy_pct: 80.0,

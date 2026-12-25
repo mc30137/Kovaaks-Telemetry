@@ -87,7 +87,7 @@ pub(crate) fn for_score_clock<'a>(
         || replay.source_start_ms.unwrap_or(0) != 0
         || curve.segments.is_empty()
         || !ic.perf_file_matched
-        || ic.incomplete_frames()
+        || ic.frame_analysis_unavailable()
         || ic.duration_unverified
         || !decoded.has_timed_events
         || (decoded.time_scale - 1.0).abs() > 1e-6
@@ -178,6 +178,7 @@ mod tests {
             perf_path: Some("one.perf".into()),
             csv_path: Some("one.csv".into()),
             has_replay_sidecar: true,
+            had_pause: false,
         };
         let badge = DisplaySourceBadge::Complete;
         let name = "Synthetic";

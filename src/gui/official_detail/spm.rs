@@ -129,7 +129,7 @@ pub(crate) fn official_clock_and_bins(
     let ev = &decoded.chart_clock;
     let duration = ev.verified_end_s?;
     if row.is_synthetic
-        || ev.paused
+        || ev.paused || decoded.summary.has_pause() || row.evidence.had_pause
         || !row.score.is_finite()
         || !decoded.summary.official_score.is_finite()
         || !decoded.summary.perf_file_matched
