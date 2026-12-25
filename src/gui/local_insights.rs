@@ -21,18 +21,17 @@ use crate::types::{AiCoachSessionReport, SensitivityMeta, ShotEventRecord};
 
 /// 跳转至 Tab 5 逐发时序图时建议自动切换的纵轴维度
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum FocusYAxisHint {
     TotalTimeMs,
     RadialError,
     LandingRatio,
     PreClickDrift,
+    #[allow(dead_code, reason = "保留逐发时序中已实现的甩枪角度导航目标，当前诊断规则未自动跳转该轴")]
     FlickAngleDeg,
 }
 
 /// 手部紧张度拆解单项信号
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct TensionSignalItem {
     pub key: &'static str,
     pub name: &'static str,
@@ -76,9 +75,9 @@ pub(crate) struct CoachHighlight {
 
 /// 瓶颈诊断条（带可点击跳转的典型问题发号 `example_shots`）
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct CoachIssue {
     pub title: String,
+    #[allow(dead_code, reason = "单局与周期规则共享的严重性分级，当前只展示文字诊断")]
     pub severity: &'static str,
     pub metric: String,
     pub detail: String,
@@ -88,24 +87,20 @@ pub(crate) struct CoachIssue {
 
 /// 仅限应用内展示的灵敏度舒适适配参考（±8% 区间）
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct InAppSensitivityHint {
-    pub dpi: u32,
-    pub sens: f32,
-    pub scale: String,
-    pub cm_per_360: f32,
     pub band_label: String,
-    pub direction: &'static str,
     pub direction_label: String,
+    #[allow(dead_code, reason = "结构化参考值保留用于±8%区间与不自动调参的数值回归")]
     pub suggested_delta_pct: i32,
+    #[allow(dead_code, reason = "结构化参考值保留用于±8%区间与不自动调参的数值回归")]
     pub range_min_cm360: f32,
+    #[allow(dead_code, reason = "结构化参考值保留用于±8%区间与不自动调参的数值回归")]
     pub range_max_cm360: f32,
     pub summary: String,
 }
 
 /// 单局即时综合评分与教练速览总结构（永不序列化导出）
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct LocalSessionInsights {
     pub mode_label: String,
     /// 单局和同模式周期共用 KPI 口径；混合周期为 None。
@@ -1443,13 +1438,12 @@ fn build_sensitivity_hint(
     let max_cm = (cm * 1.08 * 10.0).round() / 10.0;
 
     // 单局仅供观察与 ±8% 舒适区参考，不根据单局震颤/紧张或少样本直接给出调参百分比指令
-    let (direction, direction_label, summary) = if !is_beam
+    let (direction_label, summary) = if !is_beam
         && report.flick_kinetics.total_flicks_analyzed >= 10
         && over >= 28.0
         && over > under + 10.0
     {
         (
-            "lower",
             tr(lang, "单局偏过冲 · 仅供观察", "Single-Run Overshoot · Observe").to_string(),
             match lang {
                 UiLang::Zh => format!(
@@ -1468,7 +1462,6 @@ fn build_sensitivity_hint(
         && over < 15.0
     {
         (
-            "higher",
             tr(lang, "单局偏欠冲 · 仅供观察", "Single-Run Undershoot · Observe").to_string(),
             match lang {
                 UiLang::Zh => format!(
@@ -1483,7 +1476,6 @@ fn build_sensitivity_hint(
         )
     } else if tremor > 0.20 || tension.index >= 72 {
         (
-            "keep",
             tr(
                 lang,
                 "先排查动作波动与发力",
@@ -1503,7 +1495,6 @@ fn build_sensitivity_hint(
         )
     } else {
         (
-            "keep",
             tr(lang, "当前灵敏度表现平稳", "Sensitivity Balanced").to_string(),
             match lang {
                 UiLang::Zh => format!(
@@ -1519,12 +1510,7 @@ fn build_sensitivity_hint(
     };
 
     Some(InAppSensitivityHint {
-        dpi: s.dpi,
-        sens: s.horizontal_sens,
-        scale: s.sens_scale.clone(),
-        cm_per_360: cm,
         band_label,
-        direction,
         direction_label,
         suggested_delta_pct: 0,
         range_min_cm360: min_cm,

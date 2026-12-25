@@ -13,17 +13,8 @@ use crate::gui::local_insights::FocusYAxisHint;
 mod overview;
 mod rating;
 
-#[allow(unused_imports)]
-pub(crate) use overview::{
-    compute_training_streak_days, format_compact_number, render_overview_page,
-    OfficialActivitySummary, OverviewCompScope, OverviewScatterMetric, OverviewScatterScope,
-    OverviewTrendMetric, OverviewTrendScope, OverviewUiState,
-};
-#[allow(unused_imports)]
-pub(crate) use rating::{
-    filter_rating_sessions, render_rating_page, resolve_rating_date_range, score_accent,
-    RatingTimeScope, RatingUiState,
-};
+pub(crate) use overview::{render_overview_page, OfficialActivitySummary, OverviewUiState};
+pub(crate) use rating::{render_rating_page, RatingTimeScope, RatingUiState};
 
 /// 概览 / 评分页面回传给主应用的导航与交互动作
 #[derive(Debug, Default)]

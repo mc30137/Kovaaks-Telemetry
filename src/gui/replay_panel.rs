@@ -17,15 +17,12 @@ mod panel_ui;
 mod paint_primitives;
 mod view_speed_plot;
 mod trace_paint;
-#[allow(unused_imports)]
 use fpv_paint::*;
-#[allow(unused_imports)]
 use paint_primitives::*;
-#[allow(unused_imports)]
 use trace_paint::*;
-#[allow(unused_imports)]
+// 截图回归直接读取实际渲染用的调色值，不另维护测试分支。
+#[cfg(test)]
 pub(crate) use fpv_paint::replay_label_colors;
-#[allow(unused_imports)]
 pub use paint_primitives::{aimlabs_speed_gradient_color, aimlabs_time_gradient_color};
 use eframe::egui::{
     self, Align2, Color32, FontId, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,

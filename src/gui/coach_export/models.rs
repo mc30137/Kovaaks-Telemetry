@@ -120,7 +120,7 @@ fn default_schema_version() -> u32 {
 #[derive(Debug, Clone)]
 pub struct ExportBatchResult {
     pub exported_count: usize,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "导出结果含跳过数，供完整性回归及未来展示")]
     pub skipped_count: usize,
     pub target_dir: PathBuf,
 }
@@ -336,9 +336,7 @@ pub struct Tier3ConfirmState {
 #[derive(Debug, Clone)]
 pub struct WebAiExportResult {
     pub exported_count: usize,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "导出结果含跳过数，供完整性回归及未来展示")]
     pub skipped_count: usize,
     pub output_file: PathBuf,
-    #[allow(dead_code)]
-    pub output_dir: PathBuf,
 }

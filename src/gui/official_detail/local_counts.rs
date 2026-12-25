@@ -1006,7 +1006,7 @@ pub(crate) fn verify_and_project(
 /// Helper for future same-grid PB comparisons: re-aggregate local high-res counts
 /// onto exact 1-second buckets `[sec, sec+1]` in official clock coordinates.
 /// Returns `(sec_index, fired, hits)`.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "同期比较未来共用的整数秒投影接口，现有回归检查实际计数守恒")]
 pub(crate) fn project_to_1s_grid(
     timeline: &LocalCountTimeline,
     offset_ms: i16,

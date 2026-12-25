@@ -1733,7 +1733,7 @@ pub(crate) struct AggregatedSessionView {
     pub(crate) date_start: String,
     pub(crate) date_end: String,
     pub(crate) best_score: f32,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "保留周期分数范围的结构化下界，由聚合口径回归验证")]
     pub(crate) min_score: f32,
 }
 

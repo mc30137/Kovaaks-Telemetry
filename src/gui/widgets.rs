@@ -156,7 +156,6 @@ pub(crate) fn paint_panel_edge_hairline(ui: &egui::Ui, on_left: bool, margin: Ve
 }
 
 /// 一级卡片的紧凑变体（KPI 卡 / 列表行用，内边距更小）。
-#[allow(dead_code)]
 pub(crate) fn show_card_compact(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui),
@@ -371,27 +370,6 @@ pub(crate) fn render_kpi_card_help(
         None,
         Some(help),
         false,
-    );
-}
-
-#[allow(dead_code)]
-pub(crate) fn render_kpi_card_with_compare(
-    ui: &mut egui::Ui,
-    title: &str,
-    big_value: &str,
-    sub_text: &str,
-    accent: Color32,
-    compare_delta: Option<(&str, Color32)>,
-    help: Option<&str>,
-) {
-    render_kpi_card_with_compare_row(
-        ui,
-        title,
-        (big_value, sub_text),
-        accent,
-        compare_delta,
-        help,
-        compare_delta.is_some(),
     );
 }
 
@@ -1327,24 +1305,6 @@ pub(crate) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// 截图画廊仍使用原分段条作为对照。
-#[cfg(test)]
-pub(crate) fn render_segmented_tab_bar<T: Copy + PartialEq>(
-    ui: &mut egui::Ui,
-    value: &mut T,
-    options: &[(T, &str)],
-) -> bool {
-    render_segmented_control(
-        ui,
-        value,
-        options,
-        28.0,
-        type_scale::BODY,
-        Segments::Natural,
-        None,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1409,7 +1369,7 @@ mod tests {
                     crate::gui::motion::sync_context_config(ctx, frame < 6);
                     let mut value = (1..6).contains(&frame);
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        render_segmented_tab_bar(ui, &mut value, &[(false, "A"), (true, "Longer")]);
+                        render_segmented_pill_bar(ui, &mut value, &[(false, "A"), (true, "Longer")]);
                     });
                 },
             );

@@ -261,7 +261,6 @@ pub struct ReplaySequence {
     /// 侧车是否因 160s 上限丢弃了更早帧（GUI 需提示仅展示最近一段）。
     pub is_truncated_window: bool,
     /// 可选的 `.sce` 场景几何块列表
-    #[allow(dead_code)]
     pub map_boxes: Vec<ReplayMapBox>,
     /// `.sce` 场景几何的**显式诊断状态**（`None` = 未探测 / 侧车自带几何）。
     ///
@@ -1812,24 +1811,6 @@ fn analyze_trace_2d_kills(
     out
 }
 
-#[inline]
-#[cfg(test)]
-fn norm3(v: [f32; 3]) -> f32 {
-    dot3(v, v).sqrt()
-}
-
-/// 由紧凑元组累加出绝对时间戳（测试与外部工具复用）。
-#[cfg(test)]
-pub fn accumulate_timestamps(frames: &[crate::types::ReplayFrameTuple]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(frames.len());
-    let mut t: u32 = 0;
-    for f in frames {
-        t = t.saturating_add(f.dt_ms() as u32);
-        out.push(t);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1974,7 +1955,7 @@ mod tests {
     fn test_camera_basis_is_orthonormal() {
         let (f, r, u) = camera_basis_ue4(12.0, -37.0);
         for v in [f, r, u] {
-            assert!((norm3(v) - 1.0).abs() < 1e-5);
+            assert!((dot3(v, v).sqrt() - 1.0).abs() < 1e-5);
         }
         assert!(dot3(f, r).abs() < 1e-5);
         assert!(dot3(f, u).abs() < 1e-5);
@@ -2019,7 +2000,13 @@ mod tests {
             ReplayFrameTuple(8, 0, 0, 0, vec![], vec![]),
             ReplayFrameTuple(9, 0, 0, 0, vec![], vec![]),
         ];
-        assert_eq!(accumulate_timestamps(&frames), vec![0, 8, 17]);
+        let seq = ReplaySequence::build(&SessionReplayData {
+            duration_ms: 17,
+            frames,
+            ..Default::default()
+        });
+        let timestamps: Vec<_> = seq.frames.iter().map(|f| f.t_ms).collect();
+        assert_eq!(timestamps, vec![0.0, 8.0, 17.0]);
     }
 
     #[test]

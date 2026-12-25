@@ -51,19 +51,11 @@ mod objective;
 mod progress;
 mod token_estimate;
 
-#[allow(unused_imports)]
-pub use export_io::{
-    export_sessions_for_web_ai, export_sessions_for_web_ai_with_tier, export_sessions_to_ai_coach,
-    export_sessions_to_ai_coach_with_tier,
-};
+pub use export_io::{export_sessions_for_web_ai_with_tier, export_sessions_to_ai_coach_with_tier};
 use export_io::{invalidate_rejected_exported_session, load_companion_replay};
 use ledger::{coach_state_for_write, lock_coach_ledger, now_iso8601_utc};
-#[allow(unused_imports)]
-use ledger::{coach_state_from_ledger, read_coach_ledger, scan_exported_files_into_state};
 pub use ledger::{delete_sessions_from_ai_coach, load_coach_state};
 pub(crate) use models::CoachPageAction;
-#[allow(unused_imports)]
-pub use models::PrescribedScenarioItem;
 pub use models::{
     AiReplayDetailTier, AiTrainingPrescription, AnalyzedRecord, CoachSessionStatus, CoachStateFile,
     DeleteSessionsResult, ExportBatchResult, ExportedRecord, PrescribedItemProgress,
@@ -75,14 +67,8 @@ use objective::{
     format_replay_digest_for_ai, format_web_ai_csv, format_web_ai_markdown_or_txt,
     web_ai_coach_prompt_text,
 };
-#[allow(unused_imports)]
-use objective::{
-    find_weakest_tracking_sector, strip_subjective_fields_from_json_value, ObjectiveSessionRow,
-};
 use progress::{normalize_key, CoachSessionIndex};
 pub use progress::{canonical_session_key, evaluate_prescription_progress};
-#[allow(unused_imports)]
-use token_estimate::estimate_single_entry_tokens_fast;
 use token_estimate::{compute_replay_shape_r_norm, load_replay_sequence_for_session};
 pub use token_estimate::{
     estimate_batch_export_tokens, estimate_session_tier_tokens, format_token_count,

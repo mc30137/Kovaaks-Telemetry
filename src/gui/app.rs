@@ -10,11 +10,9 @@ mod history_panels;
 mod history_layout;
 mod settings_ui;
 mod sidebar;
-#[allow(unused_imports)]
 use history_panels::*;
 pub(crate) use history_panels::is_single_run_incomplete;
-#[allow(unused_imports)]
-pub(crate) use sidebar::{category_accent_color, render_category_filter_chip, render_session_list_row};
+pub(crate) use sidebar::category_accent_color;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -44,10 +42,10 @@ use crate::gui::official_history::{
     compute_dual_pb, merge_history_rows, HistoryRunRow, OfficialHistoryManager, RunId,
 };
 use crate::gui::data::{
-    collect_available_dates, collect_available_scenarios_by_recency, filter_same_scenario_entries,
+    collect_available_dates, filter_same_scenario_entries,
     format_timestamp_short, has_shot_events, has_smoothness_metrics, is_beam_batched_session,
     is_beam_tick_session, is_continuous_beam_tracking, is_legacy_beam_false_kill_sample,
-    kpi_metric_mode, load_and_aggregate_same_scenario, matches_session_filters_with_scenario,
+    kpi_metric_mode, load_and_aggregate_same_scenario,
     normalize_scenario_key, opening_baseline_compensation, scan_sessions_recursive_one_level,
     ttk_sample_valid, AggregatedSessionView, KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
     SessionSummaryEntry,
@@ -55,8 +53,8 @@ use crate::gui::data::{
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::local_insights::FocusYAxisHint;
 use crate::gui::pages::{
-    civil_from_days, days_in_month, format_day_key, parse_ymd_days, render_overview_page,
-    render_rating_page, today_days_local, weekday_mon0, OfficialActivitySummary, OverviewUiState,
+    render_overview_page,
+    render_rating_page, today_days_local, OfficialActivitySummary, OverviewUiState,
     PageNavActions, RatingUiState,
 };
 use crate::gui::replay_math::ReplaySequence;
@@ -89,7 +87,7 @@ use crate::gui::updater::{
 use crate::gui::widgets::{
     render_empty_state, render_error_banner, render_mini_pill,
     render_section_card, render_segmented_pill_bar, render_underline_tab_bar, show_inset,
-    truncate_str, EmptyStateAction, EmptyStateContext, INSET_ROUNDING,
+    EmptyStateAction, EmptyStateContext, INSET_ROUNDING,
 };
 use crate::types::{AiCoachSessionReport, SensitivityMeta, SessionReplayData};
 
@@ -211,7 +209,6 @@ pub struct TabSharedContext<'a> {
     /// 当前界面语言（支持中/英文实时切换）
     pub(crate) lang: UiLang,
     /// 当前是否处于简洁模式（true = 简洁模式，false = 专业模式）
-    #[allow(dead_code)]
     pub(crate) is_simple_mode: bool,
     /// 当前会话或聚合视图的即时评估结论（帧不完整时为 `None`）
     pub(crate) insights: Option<&'a crate::gui::local_insights::LocalSessionInsights>,
@@ -361,15 +358,6 @@ pub struct KovaaksCoachApp {
     aggregated_cache_key: Option<String>,
 
     sessions: Vec<SessionSummaryEntry>,
-    search_query: String,
-    /// 按日期筛选（`None` = 全部日期，`Some("YYYY-MM-DD")` = 仅显示该日对局）
-    selected_date_filter: Option<String>,
-    /// 历史记录侧栏日历选择器当前查看的年月 `(年, 月)`
-    sidebar_calendar_month: Option<(i64, u32)>,
-    /// 按练习项目筛选（`None` = 全部项目，`Some(name)` = 仅显示该项目对局，按最近游玩倒序排列）
-    selected_scenario_filter: Option<String>,
-    /// 按项目类型筛选（`None` = 全部类型，`Some(cat)` = 跟枪 / 静态 / 目标选择 / 其他）
-    selected_category_filter: Option<ScenarioCategory>,
     selected_session_path: Option<PathBuf>,
     last_seen_exported_path: Option<PathBuf>,
     refresh_after_challenge: bool,
@@ -820,11 +808,6 @@ impl KovaaksCoachApp {
             aggregated_view: None,
             aggregated_cache_key: None,
             sessions: Vec::new(),
-            search_query: String::new(),
-            selected_date_filter: None,
-            sidebar_calendar_month: None,
-            selected_scenario_filter: None,
-            selected_category_filter: None,
             selected_session_path: None,
             last_seen_exported_path,
             refresh_after_challenge: false,
@@ -1028,10 +1011,6 @@ impl KovaaksCoachApp {
         self.load_error = None;
         self.aggregated_view = None;
         self.aggregated_cache_key = None;
-        self.selected_date_filter = None;
-        self.sidebar_calendar_month = None;
-        self.selected_scenario_filter = None;
-        self.selected_category_filter = None;
         self.rating_state.clear_cache();
         self.storage_panel.mark_dirty();
         // 旧目录的选中/项目键一律作废，由 refresh_sessions 内的选中收敛统一重选
@@ -1548,19 +1527,6 @@ impl KovaaksCoachApp {
                 .then_with(|| b.modified_epoch_secs.cmp(&a.modified_epoch_secs))
                 .then_with(|| b.file_name.cmp(&a.file_name))
         });
-        if let Some(ref selected_day) = self.selected_date_filter {
-            if !entries.iter().any(|e| &e.date_day == selected_day) {
-                self.selected_date_filter = None;
-            }
-        }
-        if let Some(ref selected_scen) = self.selected_scenario_filter {
-            if !entries
-                .iter()
-                .any(|e| e.scenario_name.trim() == selected_scen.trim())
-            {
-                self.selected_scenario_filter = None;
-            }
-        }
         self.sessions = entries;
         self.aggregated_cache_key = None;
         self.coach_export_page.reload_state(&self.data_save_dir);
@@ -2859,46 +2825,6 @@ fn render_sleep_mask(
     exit_preview
 }
 
-#[cfg(test)]
-#[test]
-fn motion_sleep_preview_is_the_only_mask_with_an_exit_button() {
-    let ctx = egui::Context::default();
-    configure_visuals_and_fonts(&ctx);
-    for i in 0..6 {
-        let preview = i == 5;
-        let input = egui::RawInput {
-            time: Some(i as f64),
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.))),
-            ..Default::default()
-        };
-        let out = ctx.run(input, |ctx| {
-            super::motion::sync_context_config(ctx, !preview);
-            let live = (!preview).then_some((9.5, 10, 8));
-            assert!(!render_sleep_mask(
-                UiLang::Zh,
-                egui::Id::NULL,
-                ctx,
-                500,
-                1000,
-                live
-            ));
-        });
-        let has_text = |needle: &str| {
-            out.shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text().contains(needle))
-        })
-        };
-        assert_eq!(has_text("退出模拟并返回分析界面"), preview);
-        assert_eq!(has_text("8/10 (80.0%)"), !preview);
-        if i >= 2 {
-            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-            assert!(
-                delay >= Duration::from_millis(450) && delay <= Duration::from_millis(500),
-                "{delay:?}"
-            );
-        }
-    }
-}
 
 impl eframe::App for KovaaksCoachApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

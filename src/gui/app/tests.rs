@@ -3403,3 +3403,43 @@ fn paired_paused_legacy_run_never_enters_first_time_reveal_or_comparison() {
     harness.app.load_compare_session(&first);
     assert!(harness.app.compare_report.is_none());
 }
+
+#[test]
+fn motion_sleep_preview_is_the_only_mask_with_an_exit_button() {
+    let ctx = egui::Context::default();
+    configure_visuals_and_fonts(&ctx);
+    for i in 0..6 {
+        let preview = i == 5;
+        let input = egui::RawInput {
+            time: Some(i as f64),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            crate::gui::motion::sync_context_config(ctx, !preview);
+            let live = (!preview).then_some((9.5, 10, 8));
+            assert!(!render_sleep_mask(
+                UiLang::Zh,
+                egui::Id::NULL,
+                ctx,
+                500,
+                1000,
+                live
+            ));
+        });
+        let has_text = |needle: &str| {
+            out.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text().contains(needle))
+        })
+        };
+        assert_eq!(has_text("退出模拟并返回分析界面"), preview);
+        assert_eq!(has_text("8/10 (80.0%)"), !preview);
+        if i >= 2 {
+            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(
+                delay >= Duration::from_millis(450) && delay <= Duration::from_millis(500),
+                "{delay:?}"
+            );
+        }
+    }
+}

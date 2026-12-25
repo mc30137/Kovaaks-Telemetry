@@ -50,8 +50,6 @@ pub use math::{
 };
 use math::build_sens_hero_viewmodel;
 use math::{fit_sensitivity_curve_at, CLUSTER_TOL_CM};
-#[allow(unused_imports)]
-use math::{next_probe, solve_3x3};
 pub use objective_packet::{
     build_objective_ai_sensitivity_packet, export_objective_sensitivity_packet_to_disk,
     HardwareContextExport,

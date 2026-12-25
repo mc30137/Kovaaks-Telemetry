@@ -115,33 +115,9 @@ pub(crate) struct SpatialShotPoint3D {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SpatialShotOverlayData {
     pub points: Vec<SpatialShotPoint3D>,
-    /// 实际进入 [`Self::points`] 的事件下标（已排序去重，供测试校验）。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub selected_event_indices: Vec<usize>,
     pub located_count: usize,
     pub total_events: usize,
     pub truncated_source: bool,
-}
-
-impl SpatialShotOverlayData {
-    /// 测试辅助：按叠加模式返回候选热点下标（未经过视口投影/裁剪）。
-    #[cfg(test)]
-    pub(crate) fn painted_event_indices(&self, mode: SpatialOverlayMode) -> HashSet<usize> {
-        let mut out = HashSet::new();
-        if mode == SpatialOverlayMode::Off {
-            return out;
-        }
-        let selected: HashSet<usize> = self.selected_event_indices.iter().copied().collect();
-        for p in &self.points {
-            if !selected.contains(&p.event_index) {
-                continue;
-            }
-            if mode == SpatialOverlayMode::AllShots || p.event_kind == KIND_MISS {
-                out.insert(p.event_index);
-            }
-        }
-        out
-    }
 }
 
 #[inline]
@@ -284,23 +260,6 @@ fn uniform_sample_bucket(
     }
 }
 
-/// 从解码后的回放帧与事件构建有界 3D 射击热点数据集。
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn build_spatial_shot_overlay(
-    frames: &[ResolvedFrame],
-    catalog: &[ReplayTargetMeta],
-    events: &[ReplayCombatEvent],
-    is_truncated_window: bool,
-) -> SpatialShotOverlayData {
-    build_spatial_shot_overlay_with_exclusions(
-        frames,
-        catalog,
-        events,
-        &[],
-        is_truncated_window,
-    )
-}
-
 /// 从解码后的回放帧与事件构建有界 3D 射击热点数据集（支持排除对齐前已越界的事件）。
 pub(crate) fn build_spatial_shot_overlay_with_exclusions(
     frames: &[ResolvedFrame],
@@ -313,7 +272,6 @@ pub(crate) fn build_spatial_shot_overlay_with_exclusions(
     if frames.is_empty() || catalog.is_empty() || events.is_empty() {
         return SpatialShotOverlayData {
             points: Vec::new(),
-            selected_event_indices: Vec::new(),
             located_count: 0,
             total_events,
             truncated_source: is_truncated_window,
@@ -412,13 +370,8 @@ pub(crate) fn build_spatial_shot_overlay_with_exclusions(
         uniform_sample_bucket(&misses, quotas[0], &mut points);
     }
 
-    let mut selected_event_indices: Vec<usize> = points.iter().map(|p| p.event_index).collect();
-    selected_event_indices.sort_unstable();
-    selected_event_indices.dedup();
-
     SpatialShotOverlayData {
         points,
-        selected_event_indices,
         located_count,
         total_events,
         truncated_source: is_truncated_window,
@@ -546,7 +499,7 @@ mod tests {
             pitch_centi_deg: 0,
             yaw_centi_deg: 0,
         }];
-        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        let data = build_spatial_shot_overlay_with_exclusions(&frames, &dummy_catalog(&[1]), &events, &[], false);
         assert_eq!(data.located_count, 1);
         assert!((data.points[0].world_pos[0] - 400.0).abs() < 1.0);
     }
@@ -566,7 +519,7 @@ mod tests {
             pitch_centi_deg: 0,
             yaw_centi_deg: 0,
         }];
-        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[2]), &events, false);
+        let data = build_spatial_shot_overlay_with_exclusions(&frames, &dummy_catalog(&[2]), &events, &[], false);
         assert_eq!(data.located_count, 1);
         assert!((data.points[0].world_pos[0] - 550.0).abs() < 1.0);
     }
@@ -586,7 +539,7 @@ mod tests {
             pitch_centi_deg: 0,
             yaw_centi_deg: 9000, // +90 deg (+Y)
         }];
-        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        let data = build_spatial_shot_overlay_with_exclusions(&frames, &dummy_catalog(&[1]), &events, &[], false);
         assert_eq!(data.located_count, 1);
         // 0 ms 时相机在原点，靶距 500 cm，沿 +Y 方向投射到 (0, 500, 0)
         assert!(data.points[0].world_pos[0].abs() < 1.0);
@@ -628,7 +581,7 @@ mod tests {
                 yaw_centi_deg: 0,
             },
         ];
-        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, true);
+        let data = build_spatial_shot_overlay_with_exclusions(&frames, &dummy_catalog(&[1]), &events, &[], true);
         assert_eq!(data.total_events, 3);
         assert_eq!(data.located_count, 1);
         assert!(data.truncated_source);
@@ -650,7 +603,7 @@ mod tests {
                 yaw_centi_deg: 100,
             })
             .collect();
-        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        let data = build_spatial_shot_overlay_with_exclusions(&frames, &dummy_catalog(&[1]), &events, &[], false);
         assert_eq!(data.located_count, 2000);
         assert!(data.points.len() <= MAX_SPATIAL_OVERLAY_POINTS);
         assert_eq!(data.points.len(), MAX_SPATIAL_OVERLAY_POINTS);
@@ -706,10 +659,11 @@ mod tests {
         let cross_y: f32 = 300.0 * 600.0 - (-100.0) * 1300.0;
         assert!(cross_y.abs() > 1.0, "测试几何必须保证相机与新旧靶不共线");
 
-        let kill = build_spatial_shot_overlay(
+        let kill = build_spatial_shot_overlay_with_exclusions(
             &frames,
             &dummy_catalog(&[1]),
             &[respawn_event(KIND_KILL)],
+            &[],
             false,
         );
         assert_eq!(kill.located_count, 1);
@@ -719,10 +673,11 @@ mod tests {
             "击杀应回退到旧靶/旧相机几何: {kill_pos:?}"
         );
 
-        let hit = build_spatial_shot_overlay(
+        let hit = build_spatial_shot_overlay_with_exclusions(
             &frames,
             &dummy_catalog(&[1]),
             &[respawn_event(KIND_HIT)],
+            &[],
             false,
         );
         assert_eq!(hit.located_count, 1);
@@ -752,7 +707,7 @@ mod tests {
             pitch_centi_deg: 0,
             yaw_centi_deg: 0,
         }];
-        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        let data = build_spatial_shot_overlay_with_exclusions(&frames, &dummy_catalog(&[1]), &events, &[], false);
         assert_eq!(
             data.located_count, 0,
             "相机单帧跳变 500cm 时禁止跨帧插值，且 90ms 已超出 60ms 沿用窗口"
@@ -774,7 +729,7 @@ mod tests {
             pitch_centi_deg: 0,
             yaw_centi_deg: 0,
         }];
-        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        let data = build_spatial_shot_overlay_with_exclusions(&frames, &dummy_catalog(&[1]), &events, &[], false);
         assert_eq!(
             data.located_count, 0,
             "帧距 200ms > 120ms 时必须放弃前 60ms 沿用旧帧的回退"
@@ -803,7 +758,7 @@ mod tests {
                 yaw_centi_deg: 0,
             })
             .collect();
-        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        let data = build_spatial_shot_overlay_with_exclusions(&frames, &dummy_catalog(&[1]), &events, &[], false);
         assert_eq!(data.located_count, 700);
         assert_eq!(data.points.len(), MAX_SPATIAL_OVERLAY_POINTS);
         assert_eq!(
@@ -833,41 +788,53 @@ mod tests {
             pitch_centi_deg: 0,
             yaw_centi_deg: 0,
         }];
-        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        let data = build_spatial_shot_overlay_with_exclusions(&frames, &dummy_catalog(&[1]), &events, &[], false);
         assert_eq!(data.total_events, 1);
         assert_eq!(data.located_count, 0);
         assert!(data.points.is_empty());
-        assert!(data.selected_event_indices.is_empty());
+        assert!(data.points.is_empty());
     }
 
     #[test]
     fn painted_event_indices_only_covers_events_actually_drawn_by_mode() {
-        let pt = |kind: u8, event_index: usize| SpatialShotPoint3D {
-            world_pos: [0.0; 3],
+        let point = |kind: u8, event_index: usize| SpatialShotPoint3D {
+            world_pos: [500.0, event_index as f32 * 20., 0.0],
             event_kind: kind,
             t_ms: 0.0,
             event_index,
         };
         let data = SpatialShotOverlayData {
-            points: vec![pt(KIND_MISS, 0), pt(KIND_HIT, 1), pt(KIND_KILL, 2)],
-            selected_event_indices: vec![0, 1, 2],
+            points: vec![point(KIND_MISS, 0), point(KIND_HIT, 1), point(KIND_KILL, 2)],
             located_count: 3,
             total_events: 3,
             truncated_source: false,
         };
-
-        let misses = data.painted_event_indices(SpatialOverlayMode::MissesOnly);
-        assert_eq!(misses.len(), 1);
-        assert!(misses.contains(&0));
-        assert!(!misses.contains(&1) && !misses.contains(&2));
-
-        let all = data.painted_event_indices(SpatialOverlayMode::AllShots);
-        assert_eq!(all.len(), 3);
-        assert!(all.contains(&0) && all.contains(&1) && all.contains(&2));
-
-        assert!(data
-            .painted_event_indices(SpatialOverlayMode::Off)
-            .is_empty());
+        let cam = FpvViewCamera {
+            pos: [0.0, 0.0, 0.0],
+            pitch_deg: 0.0,
+            yaw_deg: 0.0,
+            is_free_look: false,
+        };
+        let ctx = egui::Context::default();
+        for (mode, expected) in [
+            (SpatialOverlayMode::MissesOnly, HashSet::from([0])),
+            (SpatialOverlayMode::AllShots, HashSet::from([0, 1, 2])),
+            (SpatialOverlayMode::Off, HashSet::new()),
+        ] {
+            let mut drawn = HashSet::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        drawn = paint_spatial_heatmap_3d(ui.painter(), ui.max_rect(), &data, cam, 103., mode);
+                    });
+                },
+            );
+            assert_eq!(drawn, expected, "真实绘制入口应返回且仅返回该模式实际显示的热点");
+        }
     }
 
     #[test]
@@ -905,9 +872,11 @@ mod tests {
                 yaw_centi_deg: 0,
             },
         ];
-        let data = build_spatial_shot_overlay(&frames, &dummy_catalog(&[1]), &events, false);
+        let data = build_spatial_shot_overlay_with_exclusions(&frames, &dummy_catalog(&[1]), &events, &[], false);
         assert_eq!(data.located_count, 2);
-        assert_eq!(data.selected_event_indices, vec![0, 2]);
+        let mut event_indices: Vec<_> = data.points.iter().map(|point| point.event_index).collect();
+        event_indices.sort_unstable();
+        assert_eq!(event_indices, vec![0, 2]);
     }
 
     #[test]
@@ -919,7 +888,7 @@ mod tests {
                 t_ms: 100.0,
                 event_index: 0,
             }],
-            selected_event_indices: vec![0],
+
             located_count: 1,
             total_events: 1,
             truncated_source: false,
@@ -968,7 +937,7 @@ mod tests {
                 t_ms: 100.0,
                 event_index: 0,
             }],
-            selected_event_indices: vec![0],
+
             located_count: 1,
             total_events: 1,
             truncated_source: false,

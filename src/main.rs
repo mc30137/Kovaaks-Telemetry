@@ -6,8 +6,6 @@ use kovaaks_telemetry::collector::perf_watcher::{
     select_round_index_for_perf, span_shots,
     CompletedRoundFrames, CounterDropGuard, CounterDropOutcome, PerfWatcher,
 };
-#[cfg(test)]
-use kovaaks_telemetry::collector::perf_watcher::split_frames_at_reset;
 use kovaaks_telemetry::collector::raw_input::{spawn_raw_input_thread, RawInputAccumulator};
 use kovaaks_telemetry::collector::sensitivity::{
     compute_cm_per_360_with_fov, detect_kovaaks_sensitivity, estimate_empirical_yaw_from_frames,
@@ -238,12 +236,6 @@ fn probe_live_ini_cm360_with_fov(
         .unwrap_or_else(|| sc.default_fov().unwrap_or(103.0) as f32);
     let cm = compute_cm_per_360_with_fov(dpi, det.horizontal_sens, &det.sens_scale, eff_fov)?;
     Some((cm, det.horizontal_sens, det.sens_scale))
-}
-
-/// 兼容旧签名：未显式提供 FOV 时按比例默认 FOV 探测。
-#[allow(dead_code)]
-fn probe_live_ini_cm360(game_dir: Option<&Path>, dpi: u32) -> Option<(f32, f32, String)> {
-    probe_live_ini_cm360_with_fov(game_dir, dpi, None)
 }
 
 /// 依次配对有效计数帧，跳过已知的武器实例切换；实例编号为零表示未知。
@@ -2050,6 +2042,7 @@ mod tests {
 
 #[cfg(test)]
 mod round_export_tests {
+    use kovaaks_telemetry::collector::perf_watcher::split_frames_at_reset;
     use super::*;
     use kovaaks_telemetry::WorldFrameSnapshot;
 

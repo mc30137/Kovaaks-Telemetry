@@ -7,7 +7,7 @@
 //!    单文件损坏或被游戏锁定时跳过且不阻塞全列表；切换根目录或关闭混排开关时通过 `generation` 丢弃过期结果。
 //! 3. **时区统一口径**：底层排序与跨源去重统一走 UTC `epoch_ms`；UI 展示与自然日筛选统一走本地日。
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -113,7 +113,7 @@ pub(crate) enum FeatureUnavailableReason {
     OfficialPerfOnly,
     OfficialCsvOnly,
     RawInputBackfillOnly,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "保留旧完整性降级文案分支及覆盖该分支的回归")]
     IncompleteTelemetry,
     MissingReplaySidecar,
     NoPerfTimeline,
@@ -204,7 +204,6 @@ pub(crate) struct HistoryRunRow {
     pub(crate) scenario_key: String,
     pub(crate) epoch_ms: u64,
     pub(crate) date_label: String,
-    #[allow(dead_code)]
     pub(crate) date_day: String,
     pub(crate) score: f32,
     pub(crate) accuracy_pct: Option<f32>,
@@ -218,7 +217,7 @@ pub(crate) struct HistoryRunRow {
     pub(crate) evidence: RunEvidence,
     pub(crate) capabilities: RunCapabilities,
     /// 若源自本地 `sessions` 切片，记录其索引，供需要加载完整遥测报告时定位。
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "保留历史行与源遥测切片的关联索引，不作为官方文件身份")]
     pub(crate) telemetry_index: Option<usize>,
 }
 
@@ -880,20 +879,7 @@ impl OfficialHistoryManager {
         Ok(decoded)
     }
 
-    /// 返回当前已缓存路径集合，供测试验证热刷新不重复解码。
-    #[allow(dead_code)]
-    pub(crate) fn known_cached_files(&self) -> HashSet<PathBuf> {
-        self.file_cache
-            .values()
-            .flat_map(|c| {
-                c.perf_meta
-                    .as_ref()
-                    .map(|(p, _, _)| p.clone())
-                    .into_iter()
-                    .chain(c.csv_meta.as_ref().map(|(p, _, _)| p.clone()))
-            })
-            .collect()
-    }
+
 }
 
 #[cfg(test)]

@@ -1497,10 +1497,9 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
     })
 }
 
-#[allow(dead_code)]
 enum PbValue<'a> {
     Varint(u64),
-    Fixed64(f64),
+    Fixed64,
     Bytes(&'a [u8]),
     Fixed32(f32),
 }
@@ -1547,9 +1546,9 @@ fn parse_pb_fields(buf: &[u8]) -> Result<Vec<(u32, u8, PbValue<'_>)>, String> {
                 if i + 8 > buf.len() {
                     return Err("EOF in fixed64".to_string());
                 }
-                let v = f64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
                 i += 8;
-                out.push((field_num, wire_type, PbValue::Fixed64(v)));
+                // No decoded telemetry field consumes the fixed64 payload. Keep the wire tag and checked bounds.
+                out.push((field_num, wire_type, PbValue::Fixed64));
             }
             2 => {
                 let (len, ni) = read_varint(buf, i)?;

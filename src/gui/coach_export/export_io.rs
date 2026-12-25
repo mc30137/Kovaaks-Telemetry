@@ -238,7 +238,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
 }
 
 /// 默认二档（`Tier2KeyReplay`）兼容入口：供旧测试与便捷调用方复用。
-#[allow(dead_code)]
+#[allow(dead_code, reason = "旧默认二档导出的兼容入口；回归直接验证真实导出文件")]
 pub fn export_sessions_to_ai_coach(
     save_dir: &Path,
     entries: &[&SessionSummaryEntry],
@@ -258,7 +258,7 @@ pub fn export_sessions_to_ai_coach(
 ///
 /// 说明：这是「默认二档（关键回放）」的便捷入口；当前 GUI 统一走
 /// [`export_sessions_for_web_ai_with_tier`] 传入用户选择的档位，本函数保留给测试与后续调用方复用。
-#[allow(dead_code)]
+#[allow(dead_code, reason = "旧默认二档网页导出入口；回归覆盖所有导出格式")]
 pub fn export_sessions_for_web_ai(
     save_dir: &Path,
     entries: &[&SessionSummaryEntry],
@@ -445,6 +445,5 @@ pub fn export_sessions_for_web_ai_with_tier(
         exported_count,
         skipped_count,
         output_file,
-        output_dir,
     })
 }

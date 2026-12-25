@@ -1,6 +1,6 @@
 //! 设计系统截图画廊（仅测试期编译，`src/gui/screenshot_gallery.rs`）。
 //!
-//! 直接调用**真实的** `widgets.rs` / `app.rs` 组件代码（导航项、历史对局行、
+//! 当前组件直接调用生产绘制入口；旧版历史侧栏另作纯展示样例（导航项、历史对局行、
 //! KPI 卡、区块卡、内嵌块、分段滑块、提示块、迷你折线图），
 //! 通过 `screenshot.rs` 的无头光栅器输出 PNG 到 `docs/screenshots/`。
 //!
@@ -13,9 +13,9 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Margin, RichText, Stroke, Vec2};
 
-use crate::gui::app::{
-    category_accent_color, render_category_filter_chip, render_session_list_row,
-};
+use crate::gui::app::category_accent_color;
+use eframe::egui::{Align2, Color32, Pos2, Rect, Rounding, Sense};
+use crate::gui::widgets::truncate_str;
 use crate::gui::data::ScenarioCategory;
 use crate::gui::i18n::UiLang;
 use crate::gui::screenshot::{capture, screenshot_dir};
@@ -25,7 +25,7 @@ use crate::gui::theme::{
 };
 use crate::gui::widgets::{
     draw_mini_line_chart, render_kpi_card, render_mini_pill, render_section_card,
-    render_segmented_pill_bar, render_segmented_tab_bar, show_card, show_inset,
+    render_segmented_pill_bar, render_underline_tab_bar, show_card, show_inset,
     show_tinted_notice,
 };
 
@@ -83,7 +83,136 @@ fn gallery_nav_rail(ctx: &egui::Context) {
         });
 }
 
-/// 历史对局二级边栏（与 `app.rs::render_left_sidebar` 同一套组件）。
+/// 历史对局列表行（Apple 化）。
+///
+/// - 默认**无描边、无底色**，仅悬停时浮现 5% 白色圆角底；
+/// - 选中态给柔和强调色圆角高亮 + 左侧胶囊指示条（约 120ms 淡入淡出）；
+/// - 第 1 行：场景名（Semibold）；仅异常状态才追加一枚克制的文字小标；
+/// - 第 2 行：1 枚类别彩色小圆点 + 纯净次级灰指标行（Score · Acc · TTK）；
+/// - 第 3 行：日期（左）+ 文件名（右），弱化到脚注灰。
+///
+/// 旧版组件截图样例，不属于当前历史页的生产绘制路径。
+#[allow(clippy::too_many_arguments)]
+fn render_session_list_row(
+    ui: &mut egui::Ui,
+    anim_key: &str,
+    title: &str,
+    category_color: Color32,
+    metrics_line: &str,
+    date_label: &str,
+    file_name: &str,
+    flag: Option<(&str, Color32)>,
+    is_selected: bool,
+) -> egui::Response {
+    let anim_id = ui.make_persistent_id(("graphite_session_row", anim_key));
+    let t = crate::gui::motion::animate_bool(ui.ctx(), anim_id, is_selected, 0.12);
+
+    let row_w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 64.0), Sense::click());
+    let rounding = Rounding::same(8.0);
+    let painter = ui.painter().with_clip_rect(rect);
+
+    if resp.hovered() && !is_selected {
+        painter.rect_filled(
+            rect,
+            rounding,
+            palette::tint(Color32::WHITE, 12),
+        );
+    }
+    if t > 0.002 {
+        painter.rect_filled(
+            rect,
+            rounding,
+            palette::accent_soft((52.0 * t).round().clamp(0.0, 255.0) as u8),
+        );
+        let half = 11.0 * t;
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.min.x + 4.0, rect.center().y - half),
+            Pos2::new(rect.min.x + 7.0, rect.center().y + half),
+        );
+        painter.rect_filled(bar, Rounding::same(1.5), palette::accent());
+    }
+
+    let inner_left = rect.min.x + 13.0;
+
+    painter.text(
+        Pos2::new(inner_left, rect.min.y + 15.0),
+        Align2::LEFT_CENTER,
+        truncate_str(title, 30),
+        crate::gui::theme::semibold_font(ui.ctx(), type_scale::BODY),
+        palette::TEXT_PRIMARY,
+    );
+    if let Some((flag_text, flag_col)) = flag {
+        painter.text(
+            Pos2::new(rect.max.x - 10.0, rect.min.y + 15.0),
+            Align2::RIGHT_CENTER,
+            flag_text,
+            crate::gui::theme::semibold_font(ui.ctx(), type_scale::FOOTNOTE),
+            flag_col,
+        );
+    }
+
+    let y2 = rect.min.y + 34.0;
+    painter.circle_filled(Pos2::new(inner_left + 3.0, y2), 3.0, category_color);
+    painter.text(
+        Pos2::new(inner_left + 11.0, y2),
+        Align2::LEFT_CENTER,
+        metrics_line,
+        egui::FontId::proportional(type_scale::FOOTNOTE),
+        palette::TEXT_SECONDARY,
+    );
+
+    let y3 = rect.min.y + 51.0;
+    painter.text(
+        Pos2::new(inner_left, y3),
+        Align2::LEFT_CENTER,
+        date_label,
+        egui::FontId::proportional(type_scale::FOOTNOTE),
+        palette::TEXT_MUTED,
+    );
+    painter.text(
+        Pos2::new(rect.max.x - 10.0, y3),
+        Align2::RIGHT_CENTER,
+        truncate_str(file_name, 22),
+        egui::FontId::proportional(type_scale::FOOTNOTE),
+        palette::TEXT_MUTED,
+    );
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 渲染侧边栏项目类型筛选药丸按钮（Apple 化：无描边，激活态为柔和强调色底 + 强调色文字）
+fn render_category_filter_chip(
+    ui: &mut egui::Ui,
+    text: &str,
+    active: bool,
+    accent: Color32,
+) -> egui::Response {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .size(type_scale::FOOTNOTE)
+            .bold()
+            .color(if active {
+                accent
+            } else {
+                palette::TEXT_SECONDARY
+            }),
+    )
+    .fill(if active {
+        palette::tint(accent, 52)
+    } else {
+        palette::BG_CARD_ALT
+    })
+    .stroke(Stroke::NONE)
+    .rounding(Rounding::same(11.0))
+    .min_size(Vec2::new(0.0, 22.0));
+    ui.add(btn)
+}
+
+/// 旧版设计系统的二级边栏样例；实际历史抽屉由整页无头截图与导航回归覆盖。
 fn gallery_session_sidebar(ctx: &egui::Context) {
     egui::SidePanel::left("gallery_sessions")
         .resizable(false)
@@ -216,17 +345,17 @@ fn gallery_main_area(ctx: &egui::Context) {
             ui.add_space(10.0);
 
             let mut tab = 0usize;
-            render_segmented_tab_bar(
+            render_underline_tab_bar(
                 ui,
                 &mut tab,
                 &[
-                    (0usize, "热力图"),
-                    (1, "八方向"),
-                    (2, "反应动力学"),
-                    (3, "平滑疲劳"),
-                    (4, "逐发时序"),
-                    (5, "历史进化"),
-                    (6, "回放"),
+                    (0usize, "热力图", None),
+                    (1, "八方向", None),
+                    (2, "反应动力学", None),
+                    (3, "平滑疲劳", None),
+                    (4, "逐发时序", None),
+                    (5, "历史进化", None),
+                    (6, "回放", None),
                 ],
             );
             ui.add_space(14.0);
@@ -401,7 +530,7 @@ fn gallery_components(ctx: &egui::Context) {
                     );
                     ui.add_space(8.0);
                     let mut tab = 0usize;
-                    render_segmented_tab_bar(ui, &mut tab, &[(0usize, "热力图"), (1, "回放")]);
+                    render_underline_tab_bar(ui, &mut tab, &[(0usize, "热力图", None), (1, "回放", None)]);
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
                         render_mini_pill(ui, "无框小徽章", palette::accent());

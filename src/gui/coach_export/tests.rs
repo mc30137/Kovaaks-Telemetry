@@ -1,4 +1,7 @@
     use super::*;
+    use super::export_io::{export_sessions_for_web_ai, export_sessions_to_ai_coach};
+    use super::models::PrescribedScenarioItem;
+    use super::token_estimate::estimate_single_entry_tokens_fast;
 
     fn temp_dir_for_test(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
