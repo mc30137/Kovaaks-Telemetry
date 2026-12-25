@@ -16,6 +16,10 @@ use exporter::ai_coach_schema::analyze_session;
 use kovaaks_telemetry::gui::settings::{
     load_app_settings, resolve_effective_sensitivity_meta, sync_windows_autostart_monitor,
 };
+use kovaaks_telemetry::gui::window_restore::{
+    find_any_main_window, find_own_main_window, guard_window_placement, restore_main_window,
+    verify_own_main_window,
+};
 use kovaaks_telemetry::gui::{
     launch_gui_with_options, AppSharedState, CollectorStatus, MonitorControl,
     SHOW_REQ_FOREGROUND, SHOW_REQ_NO_ACTIVATE,
@@ -41,13 +45,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, RECT,
+};
 use windows_sys::Win32::System::Threading::{
     SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetForegroundWindow, ShowWindow, SW_SHOWNORMAL,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible, ShowWindow};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -79,11 +83,11 @@ const TIMER_ALL_ACCESS: u32 = 0x1F0003;
 const TELEMETRY_MUTEX_NAME: &str = "Local\\KovaaksRoute3TelemetryMutex\0";
 const SHOW_WINDOW_EVENT_NAME: &str = "Local\\KovaaksRoute3ShowWindowEvent\0";
 const EVENT_MODIFY_STATE: u32 = 0x0002;
-const INFINITE_WAIT: u32 = 0xFFFF_FFFF;
-const SW_SHOWNOACTIVATE: i32 = 4;
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 258;
+// 复用已验证 HWND 且零写入时开销极低；2000ms 周期既能及时修复塌缩矩形，又减少后台唤醒。
+const WINDOW_GUARD_INTERVAL_MS: u32 = 2000;
 const SW_SHOWMINNOACTIVE: i32 = 7;
-const SW_RESTORE: i32 = 9;
-const MAIN_WINDOW_TITLE: &str = "KovaaK's Aim Telemetry Coach\0";
 
 // SAFETY: The system ABI uses pointer-sized HWND, DWORD attributes and sizes, and a pointer to BOOL data.
 type DwmSetWindowAttributeFn = unsafe extern "system" fn(isize, u32, *const i32, u32) -> i32;
@@ -133,16 +137,9 @@ fn signal_existing_instance_to_show() {
             CloseHandle(ev);
         }
     }
-    let title: Vec<u16> = MAIN_WINDOW_TITLE.encode_utf16().collect();
-    // SAFETY: Null class matches any class. The NUL-terminated UTF-16 title lives through lookup. The HWND is borrowed.
-    let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
+    let hwnd = find_any_main_window();
     if hwnd != 0 {
-        // SAFETY: The nonzero HWND is borrowed across threads. These calls pass no Rust pointers and may race window teardown.
-        unsafe {
-            ShowWindow(hwnd, SW_RESTORE);
-            ShowWindow(hwnd, SW_SHOWNORMAL);
-            SetForegroundWindow(hwnd);
-        }
+        restore_main_window(hwnd, true);
     }
 }
 
@@ -1416,23 +1413,47 @@ fn spawn_window_show_enforcer(
             // SAFETY: Null selects default security. The NUL-terminated UTF-16 name lives through creation.
             // SAFETY: Only a nonzero handle is waited on and closed after the loop.
             let show_ev = unsafe { CreateEventW(null(), 0, 0, ev_name.as_ptr()) };
-            let title: Vec<u16> = MAIN_WINDOW_TITLE.encode_utf16().collect();
+            let mut cached_hwnd: isize = 0;
 
             for _ in 0..35 {
                 thread::sleep(Duration::from_millis(100));
-                // SAFETY: Null class matches any class. The NUL-terminated UTF-16 title lives through lookup. The HWND is borrowed.
-                let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
+                let hwnd = find_own_main_window();
                 if hwnd != 0 {
+                    cached_hwnd = hwnd;
                     enable_dark_title_bar(hwnd);
-                    // SAFETY: The nonzero HWND is borrowed across threads. These calls pass no Rust pointers and may race window teardown.
-                    unsafe {
-                        if start_minimized {
+                    if start_minimized {
+                        // 等待 winit 完成异步初始尺寸设定，避免在 0x0 客户区阶段最小化压塌正常矩形。
+                        for _ in 0..15 {
+                            let mut rc = RECT {
+                                left: 0,
+                                top: 0,
+                                right: 0,
+                                bottom: 0,
+                            };
+                            // SAFETY: hwnd 为当前进程主窗口句柄，rc 在栈上有效。
+                            let ready = unsafe {
+                                GetClientRect(hwnd, &mut rc) != 0
+                                    && rc.right > rc.left
+                                    && rc.bottom > rc.top
+                            };
+                            if ready {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                        guard_window_placement(hwnd);
+                        // SAFETY: 借用主窗口句柄做无焦点最小化，不传递 Rust 指针。
+                        unsafe {
                             ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
-                        } else if !activate_on_start {
-                            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        }
+                    } else {
+                        // 不粗暴覆写 winit 首次显示；短暂稳定后若窗口仍隐藏再由安全还原入口接管。
+                        thread::sleep(Duration::from_millis(150));
+                        // SAFETY: 只读查询窗口可见状态。
+                        if unsafe { IsWindowVisible(hwnd) } == 0 {
+                            restore_main_window(hwnd, activate_on_start);
                         } else {
-                            ShowWindow(hwnd, SW_SHOWNORMAL);
-                            SetForegroundWindow(hwnd);
+                            guard_window_placement(hwnd);
                         }
                     }
                     break;
@@ -1442,28 +1463,36 @@ fn spawn_window_show_enforcer(
             if show_ev != 0 {
                 loop {
                     // SAFETY: Only this worker owns this handle. It closes it after waiting ends, including on wait failure.
-                    let wait = unsafe { WaitForSingleObject(show_ev, INFINITE_WAIT) };
-                    if wait != 0 {
-                        break;
-                    }
-                    if monitor.shutdown.requested() {
-                        break;
-                    }
-                    if monitor.show_window_request.load(Ordering::Acquire) == 0 {
-                        monitor
-                            .show_window_request
-                            .store(SHOW_REQ_FOREGROUND, Ordering::Release);
-                    }
-                    // SAFETY: Null class matches any class. The NUL-terminated UTF-16 title lives through lookup. The HWND is borrowed.
-                    let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
-                    if hwnd != 0 {
-                        enable_dark_title_bar(hwnd);
-                        // SAFETY: The nonzero HWND is borrowed across threads. These calls pass no Rust pointers and may race window teardown.
-                        unsafe {
-                            ShowWindow(hwnd, SW_RESTORE);
-                            ShowWindow(hwnd, SW_SHOWNORMAL);
-                            SetForegroundWindow(hwnd);
+                    let wait = unsafe { WaitForSingleObject(show_ev, WINDOW_GUARD_INTERVAL_MS) };
+                    if wait == WAIT_OBJECT_0 {
+                        if monitor.shutdown.requested() {
+                            break;
                         }
+                        if monitor.show_window_request.load(Ordering::Acquire) == 0 {
+                            monitor
+                                .show_window_request
+                                .store(SHOW_REQ_FOREGROUND, Ordering::Release);
+                        }
+                        if !verify_own_main_window(cached_hwnd) {
+                            cached_hwnd = find_own_main_window();
+                        }
+                        if cached_hwnd != 0 {
+                            enable_dark_title_bar(cached_hwnd);
+                            restore_main_window(cached_hwnd, true);
+                        }
+                    } else if wait == WAIT_TIMEOUT {
+                        if monitor.shutdown.requested() {
+                            break;
+                        }
+                        // 周期静默守卫：优先复用已验证句柄，免除全桌面 EnumWindows 轮询开销。
+                        if !verify_own_main_window(cached_hwnd) {
+                            cached_hwnd = find_own_main_window();
+                        }
+                        if cached_hwnd != 0 {
+                            guard_window_placement(cached_hwnd);
+                        }
+                    } else {
+                        break;
                     }
                 }
                 // SAFETY: The worker has left the wait loop and can release its event handle once.
@@ -1533,7 +1562,6 @@ fn spawn_kovaaks_process_watcher(monitor: Arc<MonitorControl>) {
         .name("kovaaks-proc-watch".to_string())
         .spawn(move || {
             let mut prev_running = ProcessHandle::is_kovaaks_running();
-            let title: Vec<u16> = MAIN_WINDOW_TITLE.encode_utf16().collect();
             loop {
                 thread::sleep(Duration::from_secs(3));
                 if monitor.shutdown.requested() {
@@ -1546,13 +1574,9 @@ fn spawn_kovaaks_process_watcher(monitor: Arc<MonitorControl>) {
                     monitor
                         .show_window_request
                         .store(SHOW_REQ_NO_ACTIVATE, Ordering::Release);
-                    // SAFETY: Null class matches any class. The NUL-terminated UTF-16 title lives through lookup. The HWND is borrowed.
-                    let hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
+                    let hwnd = find_own_main_window();
                     if hwnd != 0 {
-                        // SAFETY: The nonzero HWND is borrowed across threads. These calls pass no Rust pointers and may race window teardown.
-                        unsafe {
-                            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        }
+                        restore_main_window(hwnd, false);
                     }
                 }
                 prev_running = cur_running;

@@ -40,6 +40,7 @@ pub(crate) mod theme;
 pub mod tray;
 pub(crate) mod updater;
 pub(crate) mod widgets;
+pub mod window_restore;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -149,9 +150,15 @@ pub fn launch_gui_with_options(
     let sessions_dir = sessions_dir.into();
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_title("KovaaK's Aim Telemetry Coach")
-        .with_inner_size([1360.0, 840.0])
-        .with_min_inner_size([960.0, 620.0])
+        .with_title(window_restore::MAIN_WINDOW_TITLE)
+        .with_inner_size([
+            window_restore::DEFAULT_WINDOW_INNER_W,
+            window_restore::DEFAULT_WINDOW_INNER_H,
+        ])
+        .with_min_inner_size([
+            window_restore::MIN_WINDOW_INNER_W,
+            window_restore::MIN_WINDOW_INNER_H,
+        ])
         .with_visible(true)
         .with_active(activate_on_start);
     if let Some(icon) = load_app_window_icon() {
@@ -166,7 +173,7 @@ pub fn launch_gui_with_options(
     };
 
     eframe::run_native(
-        "KovaaK's Aim Telemetry Coach",
+        window_restore::MAIN_WINDOW_TITLE,
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(KovaaksCoachApp::new(

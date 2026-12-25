@@ -17,7 +17,7 @@ pub(crate) use sidebar::category_accent_color;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align, Align2, Color32, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke,
@@ -337,6 +337,7 @@ pub struct KovaaksCoachApp {
     settings_feedback: Option<(bool, String)>,
     onboarding: OnboardingState,
     hidden_in_tray: bool,
+    last_viewport_size_repair_at: Option<Instant>,
     monitor: Arc<MonitorControl>,
 
     /// 全局界面语言（默认中文）
@@ -796,6 +797,7 @@ impl KovaaksCoachApp {
             settings_feedback: None,
             onboarding: OnboardingState::default(),
             hidden_in_tray: false,
+            last_viewport_size_repair_at: None,
             monitor,
             lang,
             ui_mode: initial_ui_mode,
@@ -2853,15 +2855,15 @@ impl KovaaksCoachApp {
         ) {
             return;
         }
-        let wake_req = self
-            .monitor
-            .show_window_request
-            .swap(SHOW_REQ_NONE, Ordering::AcqRel);
-        if wake_req != SHOW_REQ_NONE {
-            self.hidden_in_tray = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            if wake_req == SHOW_REQ_FOREGROUND {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if super::window_restore::handle_wake_and_viewport_guard(
+            ctx,
+            &self.monitor,
+            &mut self.hidden_in_tray,
+            &mut self.last_viewport_size_repair_at,
+        ) {
+            let hwnd = super::window_restore::find_own_main_window();
+            if hwnd != 0 {
+                super::window_restore::guard_window_placement(hwnd);
             }
         }
         let hidden = self.hidden_in_tray || minimized;

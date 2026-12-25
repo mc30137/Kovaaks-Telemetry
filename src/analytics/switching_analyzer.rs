@@ -110,8 +110,17 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
     let mut kills = Vec::new();
     let mut last_kill_t_ms: Option<f64> = None;
     // UE4 池化靶标被击杀时会先在帧 k 血量归零（HpDroppedToZero），数毫秒后（实测 4–6ms）
-    // 再通过 SetActorLocation 瞬移到新出生点；若不抑制该配对回声，detect_kills 会二次判杀。
-    let mut pending_respawn_after_hp_zero: std::collections::HashMap<u64, f64> =
+    // 再通过 SetActorLocation 瞬移到新出生点；仅当期间未出现新的同武器命中/伤害增量时
+    // 抑制该配对回声，避免误吞高射速或瞬移跟靶场景下同一 actor_id 的真实连续击杀。
+    #[derive(Clone, Copy)]
+    struct PendingRespawn {
+        dead_t_ms: f64,
+        weapon_actor_id: u64,
+        shots_hit_total: u32,
+        damage_total: f32,
+        counter_valid: bool,
+    }
+    let mut pending_respawn_after_hp_zero: std::collections::HashMap<u64, PendingRespawn> =
         std::collections::HashMap::new();
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,6 +129,17 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
         HpDroppedToZero,
         RespawnJump,
     }
+
+    let has_new_damage_or_hit = |p: PendingRespawn, curr: &WorldFrameSnapshot| -> bool {
+        if !p.counter_valid || !curr.weapon_counter_valid {
+            return false;
+        }
+        let same_weapon = p.weapon_actor_id == 0
+            || curr.weapon_actor_id == 0
+            || p.weapon_actor_id == curr.weapon_actor_id;
+        same_weapon
+            && (curr.shots_hit_total > p.shots_hit_total || curr.damage_total > p.damage_total)
+    };
 
     for k in 1..frames.len() {
         let dt_ms = frames[k].timestamp_ms - frames[k - 1].timestamp_ms;
@@ -171,24 +191,38 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
                 }
                 match trigger {
                     KillTrigger::RespawnJump => {
-                        if let Some(&t_dead) = pending_respawn_after_hp_zero.get(&prev_bot.actor_id) {
-                            if t_curr >= t_dead && t_curr - t_dead <= 100.0 {
-                                pending_respawn_after_hp_zero.remove(&prev_bot.actor_id);
+                        if let Some(pending) =
+                            pending_respawn_after_hp_zero.remove(&prev_bot.actor_id)
+                        {
+                            let within_echo_window =
+                                t_curr >= pending.dead_t_ms && t_curr - pending.dead_t_ms <= 100.0;
+                            if within_echo_window && !has_new_damage_or_hit(pending, &frames[k]) {
                                 continue;
                             }
                         }
                     }
                     KillTrigger::Disappeared => {
-                        if let Some(&t_dead) = pending_respawn_after_hp_zero.get(&prev_bot.actor_id) {
-                            if t_curr >= t_dead && t_curr - t_dead <= 25.0 {
-                                pending_respawn_after_hp_zero.remove(&prev_bot.actor_id);
+                        if let Some(pending) =
+                            pending_respawn_after_hp_zero.remove(&prev_bot.actor_id)
+                        {
+                            let within_echo_window =
+                                t_curr >= pending.dead_t_ms && t_curr - pending.dead_t_ms <= 25.0;
+                            if within_echo_window && !has_new_damage_or_hit(pending, &frames[k]) {
                                 continue;
                             }
                         }
-                        pending_respawn_after_hp_zero.remove(&prev_bot.actor_id);
                     }
                     KillTrigger::HpDroppedToZero => {
-                        pending_respawn_after_hp_zero.insert(prev_bot.actor_id, t_curr);
+                        pending_respawn_after_hp_zero.insert(
+                            prev_bot.actor_id,
+                            PendingRespawn {
+                                dead_t_ms: t_curr,
+                                weapon_actor_id: frames[k].weapon_actor_id,
+                                shots_hit_total: frames[k].shots_hit_total,
+                                damage_total: frames[k].damage_total,
+                                counter_valid: frames[k].weapon_counter_valid,
+                            },
+                        );
                     }
                 }
                 let t_kill = t_curr;
@@ -699,5 +733,118 @@ mod tests {
         assert_eq!(kills.len(), 2, "消费重生瞬移后，后续真实击杀必须正常记录");
         assert_eq!(kills[0].frame_idx, 1);
         assert_eq!(kills[1].frame_idx, 5);
+    }
+
+    #[test]
+    fn detect_kills_keeps_same_frame_multikill_across_distinct_actors() {
+        let mk_bot = |id: u64, x: f32, hp: f32| BotSnapshot {
+            actor_id: id,
+            pos: [x, 0.0, 0.0],
+            health: hp,
+            max_health: 100.0,
+            radius: 25.0,
+            ..Default::default()
+        };
+        let f0 = WorldFrameSnapshot {
+            timestamp_ms: 0.0,
+            active_bots_count: 2,
+            bots: {
+                let mut b = [BotSnapshot::default(); 16];
+                b[0] = mk_bot(10, 0.0, 100.0);
+                b[1] = mk_bot(20, 100.0, 100.0);
+                b
+            },
+            ..Default::default()
+        };
+        // 同帧内两个不同 actor_id 同时血量归零（霰弹/多杀），必须保留 2 次击杀
+        let f1 = WorldFrameSnapshot {
+            timestamp_ms: 2.0,
+            shots_hit_total: 2,
+            active_bots_count: 2,
+            bots: {
+                let mut b = [BotSnapshot::default(); 16];
+                b[0] = mk_bot(10, 0.0, 0.0);
+                b[1] = mk_bot(20, 100.0, 0.0);
+                b
+            },
+            ..Default::default()
+        };
+        // actor 10 在 4ms 后池化重生瞬移，actor 20 仍留原地；应只抑制 actor 10 回声
+        let f2 = WorldFrameSnapshot {
+            timestamp_ms: 4.0,
+            shots_hit_total: 2,
+            active_bots_count: 2,
+            bots: {
+                let mut b = [BotSnapshot::default(); 16];
+                b[0] = mk_bot(10, 260.0, 100.0);
+                b[1] = mk_bot(20, 100.0, 0.0);
+                b
+            },
+            ..Default::default()
+        };
+        let kills = detect_kills(&[f0, f1, f2], &[]);
+        assert_eq!(kills.len(), 2, "同帧多杀必须完整保留且仅抑制各 actor 自身的重生回声");
+        assert_eq!(kills[0].actor_id, 10);
+        assert_eq!(kills[1].actor_id, 20);
+    }
+
+    #[test]
+    fn detect_kills_does_not_suppress_rapid_second_kill_with_new_hit_evidence() {
+        let mut f0 = bot_frame(0.0, 0.0, 1, false);
+        f0.bots[0].health = 100.0;
+        f0.bots[0].max_health = 100.0;
+
+        let mut f1 = bot_frame(2.0, 0.0, 1, false);
+        f1.bots[0].health = 0.0;
+        f1.bots[0].max_health = 100.0;
+        f1.shots_hit_total = 1;
+        f1.damage_total = 100.0;
+
+        // 4ms 后池化靶标先恢复满血，20ms 后出现新命中/伤害证据并伴随重生瞬移，不得误吞
+        let mut f1b = bot_frame(4.0, 0.0, 1, false);
+        f1b.bots[0].health = 100.0;
+        f1b.bots[0].max_health = 100.0;
+        f1b.shots_hit_total = 1;
+        f1b.damage_total = 100.0;
+
+        let mut f2 = bot_frame(22.0, 220.0, 1, false);
+        f2.bots[0].health = 100.0;
+        f2.bots[0].max_health = 100.0;
+        f2.shots_hit_total = 2;
+        f2.damage_total = 200.0;
+
+        let kills = detect_kills(&[f0, f1, f1b, f2], &[]);
+        assert_eq!(kills.len(), 2, "<=100ms 内若有新命中/伤害证据，不得误吞第二次击杀");
+        assert_eq!(kills[0].frame_idx, 1);
+        assert_eq!(kills[1].frame_idx, 3);
+    }
+
+    #[test]
+    fn detect_kills_handles_tracking_pooled_actor_respawn_without_double_count() {
+        // 跟枪场景连续命中多帧导致 damage_total 在死亡前持续增长，但死亡后重生瞬移帧无新伤害
+        let mut f0 = bot_frame(0.0, 0.0, 1, false);
+        f0.bots[0].health = 10.0;
+        f0.bots[0].max_health = 300.0;
+        f0.lmb_pressed = true;
+        f0.shots_hit_total = 50;
+        f0.damage_total = 290.0;
+
+        let mut f1 = bot_frame(2.0, 0.0, 1, false);
+        f1.bots[0].health = 0.0;
+        f1.bots[0].max_health = 300.0;
+        f1.lmb_pressed = true;
+        f1.shots_hit_total = 51;
+        f1.damage_total = 300.0;
+
+        let mut f2 = bot_frame(6.0, 250.0, 1, false);
+        f2.bots[0].health = 300.0;
+        f2.bots[0].max_health = 300.0;
+        f2.lmb_pressed = true;
+        f2.shots_hit_total = 51;
+        f2.damage_total = 300.0;
+
+        let kills = detect_kills(&[f0, f1, f2], &[]);
+        assert_eq!(kills.len(), 1, "跟枪场景死亡后无新伤害的池化瞬移不得重复计杀");
+        assert_eq!(kills[0].frame_idx, 1);
     }
 }

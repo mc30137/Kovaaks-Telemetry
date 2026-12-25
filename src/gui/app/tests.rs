@@ -3730,3 +3730,108 @@ fn real_christmas_sessions_regression() {
         "real_christmas_sessions_regression_ok unpaused_local_ok={unpaused_local_ok} unpaused_late_attach={unpaused_late_attach} paused={paused_ok} early_live_checked={early_live_checked}"
     );
 }
+
+#[test]
+fn tray_no_activate_wake_keeps_wave4f_first_time_reveal_suspended() {
+    let sessions_dir = std::env::temp_dir().join(format!(
+        "kovaaks_wake_reveal_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&sessions_dir);
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let run_path = b7_write_session(&sessions_dir, "Wake Reveal Test", 90., false);
+    let mut harness = B7Harness::new(
+        sessions_dir.clone(),
+        Vec2::new(1440., 960.),
+        1.,
+        UiLang::Zh,
+        false,
+    );
+    b7_seed_history(&mut harness.app, &run_path, &run_path);
+    harness.app.settings.enable_animations = true;
+    harness.app.settings.f1_reveal_trigger = crate::gui::settings::F1RevealTrigger::FirstTime;
+    harness.app.history_shell.f1_reveal = Default::default();
+    // 先暖机一帧（跳过 egui 首帧布局自动重绘），再模拟托盘无焦点唤醒：minimized=false 但 focused=false
+    harness.app.onboarding.open = false;
+    harness.app.active_page = PrimaryNavPage::History;
+    harness.app.hidden_in_tray = true;
+    let mut warmup = egui::RawInput {
+        time: Some(0.5),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 960.))),
+        ..Default::default()
+    };
+    warmup.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
+    warmup.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().focused = Some(false);
+    let _ = harness.ctx.run(warmup, |ctx| {
+        harness.app.update_ui(ctx);
+    });
+
+    harness
+        .app
+        .monitor
+        .show_window_request
+        .store(SHOW_REQ_NO_ACTIVATE, Ordering::Release);
+    let mut input = egui::RawInput {
+        time: Some(1.0),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 960.))),
+        ..Default::default()
+    };
+    let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    vp.minimized = Some(false);
+    vp.focused = Some(false);
+    let out = harness.ctx.run(input, |ctx| {
+        harness.app.update_ui(ctx);
+    });
+    let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(!harness.app.hidden_in_tray, "唤醒请求应解除 hidden_in_tray");
+    assert!(cmds.contains(&egui::ViewportCommand::Visible(true)));
+    assert!(cmds.contains(&egui::ViewportCommand::Minimized(false)));
+    assert!(!cmds.contains(&egui::ViewportCommand::Focus), "NO_ACTIVATE 唤醒严禁抢占焦点");
+    assert!(
+        harness.app.history_shell.f1_reveal.clock.settled,
+        "失焦无焦点唤醒不得提前启动 FirstTime 首次揭晓动效"
+    );
+    // 连续运行数个失焦帧待 egui 首次面板布局稳定，稳态必须保持低频重绘（>=500ms）
+    let mut last_delay = Duration::ZERO;
+    for step in 0..4 {
+        let mut bg_steady = egui::RawInput {
+            time: Some(1.2 + f64::from(step) * 0.2),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 960.))),
+            ..Default::default()
+        };
+        bg_steady.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(false);
+        bg_steady.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().focused = Some(false);
+        let out_steady = harness.ctx.run(bg_steady, |ctx| {
+            harness.app.update_ui(ctx);
+        });
+        last_delay = out_steady.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    }
+    assert!(
+        last_delay >= Duration::from_millis(500),
+        "失焦后台唤醒后稳态不得请求 16ms 高频重绘，实际 {last_delay:?}"
+    );
+    assert!(
+        harness.app.history_shell.f1_reveal.clock.settled,
+        "失焦稳态仍不得提前启动 FirstTime 首次揭晓动效"
+    );
+
+    // 切回前台（focused=true, minimized=false）后才开始从 t=0 完整播放（证明此前未消费 FirstTime）
+    harness.app.active_page = PrimaryNavPage::History;
+    let mut fg_input = egui::RawInput {
+        time: Some(2.0),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 960.))),
+        ..Default::default()
+    };
+    let vp = fg_input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    vp.minimized = Some(false);
+    vp.focused = Some(true);
+    let _ = harness.ctx.run(fg_input, |ctx| {
+        harness.app.update_ui(ctx);
+    });
+    assert!(
+        !harness.app.history_shell.f1_reveal.clock.settled,
+        "切回前台后应从 t=0 正式启动 FirstTime 首次揭晓（证明失焦期间未消费）"
+    );
+    assert_eq!(harness.app.history_shell.f1_reveal.clock.elapsed, 0.0);
+    let _ = fs::remove_dir_all(&sessions_dir);
+}

@@ -361,14 +361,21 @@ fn verify_kill_clock(local: &[u32], csv: &[f64], duration_ms: f64) -> Option<i16
     let aligned_local: &[u32] = if local.len() == csv.len() {
         local
     } else if local.len() > csv.len() && csv.windows(2).all(|w| w[1] - w[0] > 10.0) {
-        // 兼容旧版侧车：在官方 CSV 无 <=10ms 同帧多杀的前提下，折叠 detect_kills 产生的
-        // 4–6ms 池化靶标重生回声双计（保留首帧时间戳），仅当折叠后数量严格相等才放行后续门禁。
+        // 兼容旧版侧车：在官方 CSV 无 <=10ms 同帧多杀的前提下，仅折叠成对（<=2 条/簇）的
+        // <=10ms 池化靶标重生回声双计（保留首帧时间戳）；3+ 条紧凑簇拒绝折叠以防误吞快速连杀。
         let mut dedup = Vec::with_capacity(csv.len());
-        for &t in local {
-            if dedup.last().is_some_and(|&prev| t.saturating_sub(prev) <= 10) {
-                continue;
-            }
+        let mut i = 0;
+        while i < local.len() {
+            let t = local[i];
             dedup.push(t);
+            let mut j = i + 1;
+            while j < local.len() && local[j].saturating_sub(local[j - 1]) <= 10 {
+                j += 1;
+            }
+            if j - i > 2 {
+                return None;
+            }
+            i = j;
         }
         if dedup.len() != csv.len() {
             return None;
@@ -1572,5 +1579,9 @@ mod tests {
         assert_eq!(verify_kill_clock(&local, &csv_residual, 10_000.0), None);
         let csv_offset = vec![900.0, 3100.0, 6100.0, 9500.0];
         assert_eq!(verify_kill_clock(&local, &csv_offset, 10_000.0), None);
+
+        // 反例 ④：3 条及以上 <=10ms 紧凑簇不得被误折成单次击杀。
+        let local_triple = vec![800, 3000, 3004, 3008, 6000, 9400];
+        assert_eq!(verify_kill_clock(&local_triple, &csv, 10_000.0), None);
     }
 }
