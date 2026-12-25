@@ -48,9 +48,11 @@ ROUTE3_SYNTHETIC_HASHES = {"live_telemetry_verify", "a8f9d2c1e4b5"}
 def _route3_unverified_window(ic: Dict[str, Any]) -> bool:
     """暂停或无法核验时长的局不是连续完整动作证据。"""
     pauses = ic.get("official_pauses")
-    return bool(ic.get("pause_detected") or ic.get("duration_unverified") or
-                (isinstance(pauses, (list, tuple)) and len(pauses) == 2 and
-                 (pauses[0] or pauses[1])))
+    pause_unknown = pauses is not None and (not isinstance(pauses,(list,tuple)) or
+        len(pauses)!=2 or type(pauses[0]) is not int or type(pauses[1]) not in (int,float) or
+        pauses[0]!=0 or pauses[1]!=0)
+    duration = ic.get("duration_unverified")
+    return bool(ic.get("pause_detected") or duration is not None and duration is not False or pause_unknown)
 
 
 def _route3_integrity_conflict(ic: Dict[str, Any]) -> bool:

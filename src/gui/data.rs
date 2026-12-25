@@ -406,9 +406,11 @@ struct LightSessionMeta {
 struct LightIntegrityCheck {
     official_score: f32,
     #[serde(default)]
-    duration_unverified: bool,
+    // These were previously ignored by the history header. Preserve existing list rows
+    // even if an older/custom report has a malformed value; only goals must abstain.
+    duration_unverified: serde_json::Value,
     #[serde(default)]
-    official_pauses: Option<(usize, f64)>,
+    official_pauses: serde_json::Value,
     #[serde(default)]
     pause_detected: bool,
     #[serde(default)]
@@ -976,8 +978,10 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
     let goal_evidence = super::coach_export::GoalEvidence {
         eligible: !is_backfill && !is_synthetic && !is_empty_run && !is_incomplete
             && !ic_hdr.pause_detected
-            && !ic_hdr.official_pauses.is_some_and(|(n,t)| n > 0 || t != 0.0)
-            && !ic_hdr.duration_unverified
+            && (ic_hdr.official_pauses.is_null() ||
+                ic_hdr.official_pauses.as_array().is_some_and(|p| p.len() == 2 &&
+                    p[0].as_u64() == Some(0) && p[1].as_f64() == Some(0.0)))
+            && (ic_hdr.duration_unverified.is_null() || ic_hdr.duration_unverified.as_bool() == Some(false))
             && hdr.session_meta.duration_sec.is_finite() && hdr.session_meta.duration_sec > 0.0
             && ic_hdr.official_shots_fired > 0
             && ic_hdr.official_shots_hit <= ic_hdr.official_shots_fired
@@ -2972,7 +2976,9 @@ fn goal_evidence_requires_verified_complete_nonpaused_run() {
     assert_eq!(evidence.accuracy_pct, Some(0.0));
     for (field,value) in [
         ("pause_detected",serde_json::json!(true)),("official_pauses",serde_json::json!([1,0.2])),
-        ("duration_unverified",serde_json::json!(true)),("incomplete_frame_data",serde_json::json!(true)),
+        ("duration_unverified",serde_json::json!(true)),("duration_unverified",serde_json::json!("bad")),
+        ("official_pauses",serde_json::json!({"count":0})),("official_pauses",serde_json::json!([0])),
+        ("incomplete_frame_data",serde_json::json!(true)),
         ("telemetry_shots_fired",serde_json::json!(99)),("official_shots_hit",serde_json::json!(101)),
         ("official_shots_fired",serde_json::json!(0))
     ] {

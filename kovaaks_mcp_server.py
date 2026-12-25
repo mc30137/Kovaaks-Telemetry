@@ -641,8 +641,11 @@ def _summarize_report(
     geometry = _geometry_summary(heatmap)
     warnings: List[str] = []
     pauses = integrity.get("official_pauses")
-    unverified_window = bool(integrity.get("pause_detected") or integrity.get("duration_unverified") or
-        (isinstance(pauses, (list, tuple)) and len(pauses) == 2 and (pauses[0] or pauses[1])))
+    pause_unknown = pauses is not None and (not isinstance(pauses,(list,tuple)) or
+        len(pauses)!=2 or type(pauses[0]) is not int or type(pauses[1]) not in (int,float) or
+        pauses[0]!=0 or pauses[1]!=0)
+    duration = integrity.get("duration_unverified")
+    unverified_window = bool(integrity.get("pause_detected") or duration is not None and duration is not False or pause_unknown)
     backfill = heatmap.get("coordinate_system") == "backfilled_rawinput_only_no_3d_target_pos"
     integrity_conflict = bool(integrity.get("incomplete_frame_data") or
         ((integrity.get("perf_file_matched") or integrity.get("official_shots_fired")) and

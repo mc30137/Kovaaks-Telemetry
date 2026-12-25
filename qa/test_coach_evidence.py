@@ -391,7 +391,7 @@ class EvidenceTests(unittest.TestCase):
             self.assertIn("对账校验",text)
 
     def test_paused_or_unverified_windows_never_become_complete_coach_evidence(self):
-        for extra in ({"pause_detected":True},{"official_pauses":[1,0.2]},{"duration_unverified":True},{"incomplete_frame_data":True}):
+        for extra in ({"pause_detected":True},{"official_pauses":[1,0.2]},{"official_pauses":{"count":0}},{"duration_unverified":True},{"duration_unverified":"bad"},{"incomplete_frame_data":True}):
             with self.subTest(extra=extra):
                 data=report()
                 data["session_meta"]["integrity_check"].update(extra)
