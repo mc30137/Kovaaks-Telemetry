@@ -29,6 +29,10 @@ const TIER2_SEARCH_MAX_MS: i32 = 150;
 const TIER2_ACCEPT_MAX_MS: i32 = 100;
 const TIER2_EXCLUSION_BUFFER_MS: f64 = 150.0;
 const TIER2_MAX_DRIFT_MS: i32 = 60;
+const KILL_ECHO_MAX_GAP_MS: u32 = 10;
+const KILL_CLOCK_OFFSET_MAX_MS: f64 = 80.0;
+const KILL_CLOCK_RESIDUAL_MAX_MS: f64 = 50.0;
+const KILL_CROSS_PAIR_MAX_DELTA_MS: f64 = KILL_CLOCK_OFFSET_MAX_MS + KILL_CLOCK_RESIDUAL_MAX_MS;
 const EPS: f64 = 1e-6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,70 +353,295 @@ fn validate_segments(timeline: &LocalCountTimeline) -> Result<(), LocalFallbackR
     Ok(())
 }
 
+fn median_f64(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 0 {
+        0.5 * (values[mid - 1] + values[mid])
+    } else {
+        values[mid]
+    }
+}
+
+fn exact_subsequence_passes(
+    local: &[u32],
+    csv: &[f64],
+    indices: &[usize],
+    duration_ms: f64,
+) -> bool {
+    if indices.len() != csv.len() || indices.is_empty() {
+        return false;
+    }
+    if f64::from(local[indices[0]]) > 0.15 * duration_ms
+        || f64::from(local[indices[indices.len() - 1]]) < 0.85 * duration_ms
+    {
+        return false;
+    }
+    let mut diffs = Vec::with_capacity(csv.len());
+    for (&idx, &y) in indices.iter().zip(csv) {
+        diffs.push(y - f64::from(local[idx]));
+    }
+    let offset = median_f64(&mut diffs);
+    if offset.abs() > KILL_CLOCK_OFFSET_MAX_MS {
+        return false;
+    }
+    indices
+        .iter()
+        .zip(csv)
+        .all(|(&idx, &y)| (f64::from(local[idx]) + offset - y).abs() <= KILL_CLOCK_RESIDUAL_MAX_MS)
+}
+
+fn find_cross_cluster_matching(
+    local: &[u32],
+    csv: &[f64],
+    cluster_of: &[usize],
+    duration_ms: f64,
+    offset: f64,
+    residual_limit: f64,
+) -> Option<Vec<usize>> {
+    let n = csv.len();
+    let mut same_idx = vec![None; n];
+    let mut diff_idx = vec![None; n];
+    let mut diff_from_same = vec![false; n];
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+
+    for (k, &y) in csv.iter().enumerate() {
+        let min_x = y - offset - residual_limit;
+        let max_x = y - offset + residual_limit;
+        while lo < local.len() && f64::from(local[lo]) < min_x - EPS {
+            lo += 1;
+        }
+        while hi < local.len() && f64::from(local[hi]) <= max_x + EPS {
+            hi += 1;
+        }
+        hi = hi.max(lo);
+
+        let mut cur_same = None;
+        let mut cur_diff = None;
+        let mut cur_from_same = false;
+        let prev_same = if k > 0 { same_idx[k - 1] } else { None };
+        let prev_diff = if k > 0 { diff_idx[k - 1] } else { None };
+
+        for i in lo..hi {
+            let x = f64::from(local[i]);
+            if (x + offset - y).abs() > residual_limit {
+                continue;
+            }
+            if k == 0 && x > 0.15 * duration_ms {
+                continue;
+            }
+            if k + 1 == n && x < 0.85 * duration_ms {
+                continue;
+            }
+            if k == 0 {
+                if cluster_of[i] == 0 && cur_same.is_none() {
+                    cur_same = Some(i);
+                }
+                if cluster_of[i] != 0 && cur_diff.is_none() {
+                    cur_diff = Some(i);
+                }
+            } else {
+                if cur_same.is_none() && cluster_of[i] == k && prev_same.is_some_and(|p| p < i) {
+                    cur_same = Some(i);
+                }
+                if cur_diff.is_none() {
+                    if cluster_of[i] != k && prev_same.is_some_and(|p| p < i) {
+                        cur_diff = Some(i);
+                        cur_from_same = true;
+                    } else if prev_diff.is_some_and(|p| p < i) {
+                        cur_diff = Some(i);
+                        cur_from_same = false;
+                    }
+                }
+            }
+        }
+        if cur_same.is_none() && cur_diff.is_none() {
+            return None;
+        }
+        same_idx[k] = cur_same;
+        diff_idx[k] = cur_diff;
+        diff_from_same[k] = cur_from_same;
+    }
+
+    diff_idx[n - 1]?;
+    let mut out = vec![0usize; n];
+    let mut in_diff = true;
+    for k in (0..n).rev() {
+        if in_diff {
+            out[k] = diff_idx[k]?;
+            if k > 0 && diff_from_same[k] {
+                in_diff = false;
+            }
+        } else {
+            out[k] = same_idx[k]?;
+        }
+    }
+    Some(out)
+}
+
+fn has_cross_cluster_candidate(local: &[u32], csv: &[f64], cluster_of: &[usize]) -> bool {
+    let mut j = 0usize;
+    for (i, &t) in local.iter().enumerate() {
+        let x = f64::from(t);
+        while j < csv.len() && csv[j] < x - KILL_CROSS_PAIR_MAX_DELTA_MS - EPS {
+            j += 1;
+        }
+        let mut k = j;
+        while k < csv.len() && csv[k] <= x + KILL_CROSS_PAIR_MAX_DELTA_MS + EPS {
+            if cluster_of[i] != k && (csv[k] - x).abs() <= KILL_CROSS_PAIR_MAX_DELTA_MS {
+                return true;
+            }
+            k += 1;
+        }
+    }
+    false
+}
+
 fn verify_kill_clock(local: &[u32], csv: &[f64], duration_ms: f64) -> Option<i16> {
     if local.len() < 3
         || csv.len() < 3
         || !local.windows(2).all(|w| w[0] < w[1])
         || !csv.windows(2).all(|w| w[0] < w[1])
+        || csv
+            .iter()
+            .any(|&y| !y.is_finite() || y < 0.0 || y > duration_ms + MAX_DURATION_DIFF_MS)
     {
         return None;
     }
-    let collapsed: Vec<u32>;
-    let aligned_local: &[u32] = if local.len() == csv.len() {
-        local
-    } else if local.len() > csv.len() && csv.windows(2).all(|w| w[1] - w[0] > 10.0) {
+
+    if local.len() == csv.len() {
+        if local[0] as f64 > 0.15 * duration_ms
+            || (local[local.len() - 1] as f64) < 0.85 * duration_ms
+        {
+            return None;
+        }
+        let mut diffs = Vec::with_capacity(local.len());
+        for (&x, &y) in local.iter().zip(csv) {
+            diffs.push(y - f64::from(x));
+        }
+        let offset = median_f64(&mut diffs);
+        if offset.abs() > KILL_CLOCK_OFFSET_MAX_MS {
+            return None;
+        }
+        for (&x, &y) in local.iter().zip(csv) {
+            if (f64::from(x) + offset - y).abs() > KILL_CLOCK_RESIDUAL_MAX_MS {
+                return None;
+            }
+        }
+        return Some(offset.round() as i16);
+    }
+
+    if local.len() > csv.len()
+        && csv
+            .windows(2)
+            .all(|w| w[1] - w[0] > f64::from(KILL_ECHO_MAX_GAP_MS))
+    {
         // 兼容旧版侧车：在官方 CSV 无 <=10ms 同帧多杀的前提下，仅折叠成对（<=2 条/簇）的
         // <=10ms 池化靶标重生回声双计（保留首帧时间戳）；3+ 条紧凑簇拒绝折叠以防误吞快速连杀。
-        let mut dedup = Vec::with_capacity(csv.len());
+        let mut clusters: Vec<(usize, usize)> = Vec::with_capacity(csv.len());
+        let mut cluster_of = vec![0usize; local.len()];
         let mut i = 0;
         while i < local.len() {
-            let t = local[i];
-            dedup.push(t);
             let mut j = i + 1;
-            while j < local.len() && local[j].saturating_sub(local[j - 1]) <= 10 {
+            while j < local.len() && local[j].saturating_sub(local[j - 1]) <= KILL_ECHO_MAX_GAP_MS
+            {
                 j += 1;
             }
             if j - i > 2 {
                 return None;
             }
+            let cid = clusters.len();
+            for slot in &mut cluster_of[i..j] {
+                *slot = cid;
+            }
+            clusters.push((i, j - i));
             i = j;
         }
-        if dedup.len() != csv.len() {
+        if clusters.len() != csv.len() {
             return None;
         }
-        collapsed = dedup;
-        &collapsed
-    } else {
-        return None;
-    };
-    if aligned_local[0] as f64 > 0.15 * duration_ms
-        || (aligned_local[aligned_local.len() - 1] as f64) < 0.85 * duration_ms
-    {
-        return None;
-    }
-    let mut diffs = Vec::with_capacity(aligned_local.len());
-    for (&x, &y) in aligned_local.iter().zip(csv) {
-        if !y.is_finite() || y < 0.0 || y > duration_ms + MAX_DURATION_DIFF_MS {
+
+        let collapsed: Vec<u32> = clusters.iter().map(|&(start, _)| local[start]).collect();
+        if collapsed[0] as f64 > 0.15 * duration_ms
+            || (collapsed[collapsed.len() - 1] as f64) < 0.85 * duration_ms
+        {
             return None;
         }
-        diffs.push(y - f64::from(x));
-    }
-    diffs.sort_by(f64::total_cmp);
-    let mid = diffs.len() / 2;
-    let offset = if diffs.len() % 2 == 0 {
-        0.5 * (diffs[mid - 1] + diffs[mid])
-    } else {
-        diffs[mid]
-    };
-    if offset.abs() > 80.0 {
-        return None;
-    }
-    for (&x, &y) in aligned_local.iter().zip(csv) {
-        if (f64::from(x) + offset - y).abs() > 50.0 {
+
+        // 优先使用无歧义的孤立单点锚点估计时钟偏移；不足 3 个时回退到全量折叠中位数。
+        let mut unambiguous_diffs = Vec::new();
+        for (k, &(idx, len)) in clusters.iter().enumerate() {
+            if len != 1 {
+                continue;
+            }
+            let x = f64::from(local[idx]);
+            let y = csv[k];
+            let isolated = (y - x).abs() <= KILL_CROSS_PAIR_MAX_DELTA_MS
+                && (idx == 0 || (y - f64::from(local[idx - 1])).abs() > KILL_CROSS_PAIR_MAX_DELTA_MS)
+                && (idx + 1 == local.len()
+                    || (f64::from(local[idx + 1]) - y).abs() > KILL_CROSS_PAIR_MAX_DELTA_MS)
+                && (k == 0 || (x - csv[k - 1]).abs() > KILL_CROSS_PAIR_MAX_DELTA_MS)
+                && (k + 1 == csv.len() || (csv[k + 1] - x).abs() > KILL_CROSS_PAIR_MAX_DELTA_MS);
+            if isolated {
+                unambiguous_diffs.push(y - x);
+            }
+        }
+        let offset = if unambiguous_diffs.len() >= 3 {
+            median_f64(&mut unambiguous_diffs)
+        } else {
+            let mut all_diffs: Vec<f64> = collapsed
+                .iter()
+                .zip(csv)
+                .map(|(&x, &y)| y - f64::from(x))
+                .collect();
+            median_f64(&mut all_diffs)
+        };
+        if offset.abs() > KILL_CLOCK_OFFSET_MAX_MS {
             return None;
         }
+        for (&x, &y) in collapsed.iter().zip(csv) {
+            if (f64::from(x) + offset - y).abs() > KILL_CLOCK_RESIDUAL_MAX_MS {
+                return None;
+            }
+        }
+
+        // 唯一性与稳定性检验：若存在任何跨簇候选配对能在残差/偏移门禁内形成合法替代解释，
+        // 说明局部折叠存在多解歧义，拒绝赋予 Tier 1 高置信身份。
+        if !has_cross_cluster_candidate(local, csv, &cluster_of) {
+            return Some(offset.round() as i16);
+        }
+        if find_cross_cluster_matching(
+            local,
+            csv,
+            &cluster_of,
+            duration_ms,
+            offset,
+            KILL_CLOCK_RESIDUAL_MAX_MS,
+        )
+        .is_some()
+        {
+            return None;
+        }
+        let max_probe = KILL_CLOCK_OFFSET_MAX_MS as i32;
+        for probe_ms in -max_probe..=max_probe {
+            if let Some(alt) = find_cross_cluster_matching(
+                local,
+                csv,
+                &cluster_of,
+                duration_ms,
+                f64::from(probe_ms),
+                KILL_CLOCK_RESIDUAL_MAX_MS + 0.5,
+            ) {
+                if exact_subsequence_passes(local, csv, &alt, duration_ms) {
+                    return None;
+                }
+            }
+        }
+        return Some(offset.round() as i16);
     }
-    Some(offset.round() as i16)
+
+    None
 }
 
 fn pearson_r(a: &[f64], b: &[f64]) -> Option<f64> {
@@ -1583,5 +1812,116 @@ mod tests {
         // 反例 ④：3 条及以上 <=10ms 紧凑簇不得被误折成单次击杀。
         let local_triple = vec![800, 3000, 3004, 3008, 6000, 9400];
         assert_eq!(verify_kill_clock(&local_triple, &csv, 10_000.0), None);
+    }
+
+    #[test]
+    fn verify_kill_clock_rejects_ambiguous_local_collapse_counterexample() {
+        let local = vec![800, 3000, 3008, 3021, 9400];
+        let csv = vec![800.0, 3000.0, 3012.0, 9400.0];
+        assert_eq!(verify_kill_clock(&local, &csv, 10_000.0), None);
+
+        // 非零时钟偏移（-7 ms）下同样必须拒绝歧义折叠。
+        let csv_shifted = vec![793.0, 2993.0, 3005.0, 9393.0];
+        assert_eq!(verify_kill_clock(&local, &csv_shifted, 10_000.0), None);
+
+        // 端到端 verify_and_project：不得赋予 Tier 1 高置信身份，且不得改写原始时间戳。
+        let mut tl = simple_timeline(
+            vec![
+                CountDeltaTuple(0, 0, 0, count_sample_flags::SEGMENT_START),
+                CountDeltaTuple(10_000, 40, 20, count_sample_flags::SEGMENT_END),
+            ],
+            10_000,
+        );
+        tl.clock.kill_timestamps_ms = local.clone();
+        let (row, path, report, replay, decoded, record) =
+            mk_fixture(tl.clone(), vec![], 4, csv.clone());
+        let c = LocalCountContext {
+            loaded_path: &path,
+            report: &report,
+            replay: &replay,
+            record: &record,
+        };
+        assert_eq!(
+            verify_and_project(&row, &decoded, c, &tl).err(),
+            Some(LocalFallbackReason::KillClockMismatch)
+        );
+        assert_eq!(tl.clock.kill_timestamps_ms, local);
+        assert_eq!(record.summary.csv_kill_timestamps_ms, csv);
+    }
+
+    #[test]
+    fn verify_kill_clock_degrades_on_multi_solution_anchor_ambiguities() {
+        // 含 3 个无歧义锚点（800, 6000, 9400）但局部仍存在多解歧义时必须降级拒绝。
+        assert_eq!(
+            verify_kill_clock(
+                &[800, 3000, 3008, 3021, 6000, 9400],
+                &[800.0, 3000.0, 3012.0, 6000.0, 9400.0],
+                10_000.0,
+            ),
+            None
+        );
+
+        // 镜像歧义：双点簇之前存在可替代单点。
+        assert_eq!(
+            verify_kill_clock(
+                &[800, 2987, 3000, 3008, 9400],
+                &[800.0, 2996.0, 3008.0, 9400.0],
+                10_000.0,
+            ),
+            None
+        );
+
+        // 链式歧义：双点簇之后连续多点均可跨簇错配通过残差检查。
+        assert_eq!(
+            verify_kill_clock(
+                &[800, 3000, 3008, 3045, 3080, 9400],
+                &[800.0, 3000.0, 3045.0, 3080.0, 9400.0],
+                10_000.0,
+            ),
+            None
+        );
+
+        // 偏移平移下的多解歧义：探针偏移扫描可发现另一组满足门禁的跨簇匹配。
+        assert_eq!(
+            verify_kill_clock(
+                &[800, 808, 860, 9400],
+                &[825.0, 860.0, 9400.0],
+                10_000.0,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn verify_kill_clock_prefers_unambiguous_anchors_and_accepts_clear_legacy_runs() {
+        // 3 个以上无歧义锚点锁定精确 -7 ms 偏移，即使回声簇带小幅抖动仍准确对钟。
+        assert_eq!(
+            verify_kill_clock(
+                &[800, 3000, 3004, 5500, 7500, 7506, 9400],
+                &[793.0, 2999.0, 5493.0, 7499.0, 9393.0],
+                10_000.0,
+            ),
+            Some(-7)
+        );
+
+        // 合法相邻真击杀（相距 40 ms）与他处孤立回声簇并存，仍应无歧义通过。
+        assert_eq!(
+            verify_kill_clock(
+                &[800, 3000, 3040, 6000, 6004, 9400],
+                &[793.0, 2993.0, 3033.0, 5993.0, 9393.0],
+                10_000.0,
+            ),
+            Some(-7)
+        );
+
+        // 孤立回声簇尾帧（3008）与下一真击杀（3060）相距 > 50 ms，不应误拒。
+        assert_eq!(
+            verify_kill_clock(
+                &[800, 3000, 3008, 3060, 9400],
+                &[800.0, 3000.0, 3060.0, 9400.0],
+                10_000.0,
+            ),
+            Some(0)
+        );
     }
 }
