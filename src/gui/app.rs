@@ -323,6 +323,7 @@ pub struct KovaaksCoachApp {
         String,
         crate::gui::local_insights::LocalSessionInsights,
     )>,
+    session_diagnosis: crate::gui::diagnosis_card::SessionDiagnosisCache,
     pending_replay_shot: Option<u32>,
     pending_replay_window: Option<(u32, u32)>,
     pending_shot_jump: Option<(u32, FocusYAxisHint)>,
@@ -780,6 +781,7 @@ impl KovaaksCoachApp {
             sleep_preview_trigger: egui::Id::NULL,
             html_export_feedback: None,
             history_verdict: None,
+            session_diagnosis: crate::gui::diagnosis_card::SessionDiagnosisCache::default(),
             pending_replay_shot: None,
             pending_replay_window: None,
             pending_shot_jump: None,
@@ -1014,6 +1016,7 @@ impl KovaaksCoachApp {
         self.aggregated_view = None;
         self.aggregated_cache_key = None;
         self.rating_state.clear_cache();
+        self.session_diagnosis.invalidate();
         self.storage_panel.mark_dirty();
         // 旧目录的选中/项目键一律作废，由 refresh_sessions 内的选中收敛统一重选
         self.history_shell.selected_run_id = None;
@@ -1585,6 +1588,7 @@ impl KovaaksCoachApp {
             self.aggregated_view = None;
             self.aggregated_cache_key = None;
             self.history_verdict = None;
+            self.session_diagnosis.invalidate();
             self.selected_shot_id = None;
             self.clear_compare_session();
             return;
@@ -1745,6 +1749,7 @@ impl KovaaksCoachApp {
             .map(|r| normalize_scenario_key(&r.session_meta.scenario_name))
             .unwrap_or_default();
         self.history_verdict = None;
+        self.session_diagnosis.invalidate();
         self.pending_replay_shot = None;
         self.pending_replay_window = None;
         self.selected_session_path = Some(path.to_path_buf());
@@ -2591,6 +2596,42 @@ impl KovaaksCoachApp {
                                         self.compare_replay.as_ref(),
                                         active_agg.is_some(),
                                     );
+                                }
+                            }
+                            ui.add_space(8.0);
+                            if active_agg.is_some() {
+                                crate::gui::diagnosis_card::render_aggregated_diagnosis_notice(
+                                    ui,
+                                    agg_run_count,
+                                    lang,
+                                );
+                            } else {
+                                let diag_report = self.session_diagnosis.get_or_compute(
+                                    base_report,
+                                    self.selected_session_path.as_deref(),
+                                    &self.sessions,
+                                    None,
+                                );
+                                let jump_ctx = crate::gui::diagnosis_card::DiagnosisJumpContext {
+                                    report: base_report,
+                                    replay: self.current_replay.as_ref(),
+                                };
+                                let diag_action =
+                                    crate::gui::diagnosis_card::render_session_diagnosis_card(
+                                        ui,
+                                        diag_report,
+                                        lang,
+                                        Some(&jump_ctx),
+                                    );
+                                if let Some(win) = diag_action.jump_to_replay_window {
+                                    self.pending_replay_window = Some(win);
+                                }
+                                if let Some(id) = diag_action.jump_to_replay_shot {
+                                    self.pending_replay_shot = Some(id);
+                                }
+                                if let Some(id) = diag_action.jump_to_timeline_shot {
+                                    self.pending_shot_jump =
+                                        Some((id, FocusYAxisHint::TotalTimeMs));
                                 }
                             }
                             if self.active_tab == ActiveTabId::Replay {
