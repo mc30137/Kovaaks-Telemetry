@@ -277,6 +277,17 @@ pub struct SessionDiagnosisCache {
     pending: Option<PendingHistory>,
 }
 
+// Preserve normalize_scenario_key exactly. Common ASCII names without the
+// legacy marker only need trimming and ASCII case comparison, not two
+// allocations per indexed entry on every warm diagnosis-cache lookup.
+fn scenario_key_matches(name: &str, key: &str) -> bool {
+    if name.is_ascii() && !name.contains("(Live Capture)") {
+        name.trim().eq_ignore_ascii_case(key)
+    } else {
+        normalize_scenario_key(name) == key
+    }
+}
+
 impl SessionDiagnosisCache {
     /// 切局、删局或切换数据目录时主动失效
     pub fn invalidate(&mut self) {
@@ -292,7 +303,7 @@ impl SessionDiagnosisCache {
     ) -> u64 {
         let mut hasher = DefaultHasher::new();
         for s in sessions {
-            if normalize_scenario_key(&s.scenario_name) != scenario_key {
+            if !scenario_key_matches(&s.scenario_name, scenario_key) {
                 continue;
             }
             if current_path.is_some_and(|p| s.path == p) {
@@ -356,7 +367,7 @@ impl SessionDiagnosisCache {
                 .iter()
                 .filter(|s| {
                     !session_path.is_some_and(|p| s.path == p)
-                        && normalize_scenario_key(&s.scenario_name) == scenario_key
+                        && scenario_key_matches(&s.scenario_name, &scenario_key)
                         && earlier_epoch(&report.session_meta.timestamp_utc, &s.timestamp_utc)
                             .is_some()
                         // 只排除由轻量报告头已能确定不满足 is_comparable 的局。
@@ -1250,6 +1261,80 @@ mod tests {
         assert_eq!(seq.shot_time_ms(7, &rep), Some(14_200.0));
         assert_eq!(seq.window_time_ms(30, 60, &rep), Some((30_000.0, 60_000.0)));
         (rep, seq)
+    }
+
+    #[test]
+    fn scenario_key_match_is_identical_to_full_normalization() {
+        let names = [
+            "", "  ", "Aim", " AIM ", "aIm", "AIM\t", "Aim(Live Capture)",
+            "A(Live Capture)IM", "(Live Capture)(Live Capture) Aim",
+            "AIM(live capture)", "Aim(Live Capture)other", "ÄIM", "äim",
+            "\u{2003}Aim\u{2003}", "İ", "i\u{307}", "Σ", "σ", "ς",
+            "中 文 (Live Capture)", "非 ASCII",
+        ];
+        for name in names {
+            for other in names {
+                let key = normalize_scenario_key(other);
+                assert_eq!(scenario_key_matches(name, &key), normalize_scenario_key(name) == key,
+                    "name={name:?}, other={other:?}");
+            }
+        }
+    }
+
+    /// Reproducible CPU-only warm-cache benchmark (not an egui frame or game FPS test).
+    #[test]
+    #[ignore = "performance audit; run explicitly with --ignored --nocapture --test-threads=1"]
+    fn measure_diagnosis_cache_audit56() {
+        use crate::gui::data::scan_sessions_recursive_one_level;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let dir = crate::temp_util::StagingTempDir::with_prefix("audit56-bench-").unwrap();
+        let mut report = make_session_report_with_shot(1);
+        report.schema_version = "1.0.0".to_owned();
+        let template = dir.path().join("template.json");
+        fs::write(&template, serde_json::to_vec(&report).unwrap()).unwrap();
+        let mut indexed = Vec::new();
+        scan_sessions_recursive_one_level(dir.path(), &mut indexed);
+        let seed = indexed.into_iter().next().expect("synthetic metadata");
+        let scenario = report.session_meta.scenario_name.clone();
+        let variants = [
+            scenario.clone(),
+            scenario.to_uppercase(),
+            format!(" {} ", scenario),
+            "unrelated scenario x".to_owned(),
+            "another unrelated scenario y".to_owned(),
+            "different scenario z".to_owned(),
+            "unrelated (Live Capture)".to_owned(),
+            "非 ASCII 场景 Δ".to_owned(),
+        ];
+        for n in [1_000usize, 10_000] {
+            let sessions = (0..n).map(|i| {
+                let mut item = seed.clone();
+                item.path = dir.path().join(format!("history_{i:06}.json"));
+                item.scenario_name = variants[i % variants.len()].clone();
+                item.timestamp_utc = report.session_meta.timestamp_utc.clone();
+                item
+            }).collect::<Vec<_>>();
+            let mut cache = SessionDiagnosisCache::default();
+            // Same-time metadata is rejected before I/O; benchmark is about
+            // warm lookup across a large existing index, not hypothetical disk speed.
+            assert!(cache.get_or_compute(&report, None, &sessions, None, 1).is_some());
+            for _ in 0..50 {
+                black_box(cache.get_or_compute(&report, None, &sessions, None, 1));
+            }
+            let mut times = Vec::with_capacity(512);
+            for _ in 0..512 {
+                let t = Instant::now();
+                black_box(cache.get_or_compute(black_box(&report), None, black_box(&sessions), None, 1));
+                times.push(t.elapsed().as_secs_f64() * 1e6);
+            }
+            times.sort_by(f64::total_cmp);
+            let quantile = |q: f64| times[((q * times.len() as f64).ceil() as usize).saturating_sub(1)];
+            println!("AUDIT_PERF warm_diagnosis_cache n={n} samples={} mean_us={:.3} p95_us={:.3} p99_us={:.3} max_us={:.3}",
+                times.len(), times.iter().sum::<f64>() / times.len() as f64,
+                quantile(0.95), quantile(0.99), times[times.len()-1]);
+        }
     }
 
     #[test]
