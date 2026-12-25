@@ -220,7 +220,7 @@
         let coach_dir = ai_coach_dir_for_save_dir(&save_dir);
         fs::create_dir_all(coach_dir.join("state")).unwrap();
         let ledger = coach_dir.join("state").join("coach_state.json");
-        for raw in ["{", "[]", r#"{"analyzed":"bad"}"#, r#"{"active_prescription":"bad"}"#] {
+        for raw in ["{", "[]", r#"{"analyzed":"bad"}"#, r#"{"active_prescription":"bad"}"#, r#"{"schema_version":99,"analyzed":{}}"#] {
             fs::write(&ledger, raw).unwrap();
             assert!(export_sessions_to_ai_coach_with_tier(
                 &save_dir, &[], AiReplayDetailTier::Tier1Summary, UiLang::Zh,
@@ -230,6 +230,27 @@
         fs::write(&ledger, "\u{feff}{\"analyzed\":[\"old.json\"]}").unwrap();
         assert!(coach_state_for_write(&coach_dir).unwrap().analyzed.contains_key("old.json"));
         let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn coach_export_write_preserves_user_extensions_and_legacy_history() {
+        let dir = temp_dir_for_test("ledger_custom");
+        let path = ai_coach_dir_for_save_dir(&dir).join("state/coach_state.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = serde_json::json!({"schema_version":1,"player_custom":{"a":[1,2]},
+            "analyzed":[{"file_name":"old.json","summary":"kept","user_note":{"x":true}}],
+            "active_prescription":{"playlist_name":"old","extra":"custom","items":[]},
+            "prescription_history":[{"custom":9}]});
+        fs::write(&path, raw.to_string()).unwrap();
+        export_sessions_to_ai_coach_with_tier(&dir,&[],AiReplayDetailTier::Tier1Summary,UiLang::Zh).unwrap();
+        let result: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(result["player_custom"],raw["player_custom"]);
+        assert_eq!(result["prescription_history"],raw["prescription_history"]);
+        assert_eq!(result["active_prescription"],raw["active_prescription"]);
+        assert_eq!(result["analyzed"]["old.json"]["user_note"]["x"],true);
+        assert_eq!(result["analyzed"]["old.json"]["summary"],"kept");
+        assert!(path.parent().unwrap().join("legacy_backups").is_dir());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

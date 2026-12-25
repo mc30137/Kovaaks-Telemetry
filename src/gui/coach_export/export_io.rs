@@ -1,4 +1,4 @@
-use super::ledger::write_manifest;
+use super::ledger::{write_manifest, write_preserved_coach_state};
 use super::{
     ai_coach_dir_for_save_dir, build_objective_row, build_tiered_objective_json_value,
     canonical_session_key, coach_state_for_write, format_compact_shot_events_block,
@@ -201,11 +201,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
     if !none_exported || state_dirty {
         state.schema_version = 1;
         state.updated_at = now_iso;
-        let state_path = ai_coach_dir.join("state").join("coach_state.json");
-        let state_json = serde_json::to_vec_pretty(&state)
-            .map_err(|e| format!("序列化 coach_state.json 失败: {e}"))?;
-        crate::temp_util::write_bytes_atomic(&state_path, &state_json)
-            .map_err(|e| format!("写入 {} 失败: {e}", state_path.display()))?;
+        write_preserved_coach_state(&ai_coach_dir, &state)?;
         write_manifest(&exported_root, &state, Some(tier_tag))?;
     }
     if none_exported {

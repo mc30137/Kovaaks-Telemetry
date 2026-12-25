@@ -508,6 +508,7 @@ def read_telemetry_data(
     replay_tier: Optional[str] = None,
     replay_start_sec: Optional[float] = None,
     replay_end_sec: Optional[float] = None,
+    summary_only: bool = False,
 ) -> Dict[str, Any]:
     """解析单份 Route 3 遥测 JSON，返回可直接用于教练诊断的结构化摘要。
 
@@ -520,7 +521,8 @@ def read_telemetry_data(
             传入 `L1`/`L2`/`L3` 可强制覆盖。`L1` 仅返回侧车基础统计；`L2` 提取 2s 节奏流与空枪前 350ms 靶面微回放；
             `L3` 额外返回整局 10Hz 连续预投影轨迹流。
         replay_start_sec: 可选回放切片起始时间（秒）。与 `replay_end_sec` 配合且窗口 <= 10s 时，按 125Hz（每 8ms）逐帧输出微距轨迹。
-        replay_end_sec: 可选回放切片结束时间（秒）。若与 `replay_start_sec` 倒置会自动交换区间。
+        replay_end_sec: 可选回放切片结束时间（秒）。若倒置会自动交换区间。
+        summary_only: 普通复盘只读客观局部摘要、不读取回放；此选项不改变任何导出档位。明确切片或逐发请求优先完整输出。
     """
     resolved, err = _resolve_inside_project(path)
     if err:
@@ -546,7 +548,7 @@ def read_telemetry_data(
     if "replay_version" in data and "frames" in data and "session_meta" not in data:
         return _summarize_direct_sidecar(resolved, data, replay_tier, replay_start_sec, replay_end_sec)
     return _summarize_report(resolved, data, include_shot_events, max_shot_events,
-                             replay_tier, replay_start_sec, replay_end_sec)
+                             replay_tier, replay_start_sec, replay_end_sec, summary_only)
 
 
 def _summarize_direct_sidecar(
@@ -592,6 +594,7 @@ def _summarize_report(
     resolved: Path, data: Dict[str, Any], include_shot_events: bool,
     max_shot_events: int, replay_tier: Optional[str],
     replay_start_sec: Optional[float], replay_end_sec: Optional[float],
+    summary_only: bool = False,
 ) -> Dict[str, Any]:
     meta = data.get("session_meta") or {}
     if not isinstance(meta, dict):
@@ -678,7 +681,8 @@ def _summarize_report(
         and has_embedded
         and (effective_tier == "L2" or exported_tier == "L3")
     )
-    replay_summary_obj = _replay_summary(
+    compact = summary_only and not has_slice and not include_shot_events and not explicit_tier
+    replay_summary_obj = None if compact else _replay_summary(
         resolved,
         data.get("replay_file"),
         meta,
@@ -689,7 +693,7 @@ def _summarize_report(
     )
     if replay_summary_obj and replay_summary_obj.get("error"):
         warnings.append(replay_summary_obj["error"])
-    if can_reuse_embedded:
+    if can_reuse_embedded and not compact:
         if replay_summary_obj is None:
             replay_summary_obj = {"file": data.get("replay_file"), "exists": False}
         if effective_tier == "L2":
@@ -708,6 +712,7 @@ def _summarize_report(
             "export_replay_tier": data.get("export_replay_tier"),
             "effective_replay_tier": effective_tier,
             "scenario_name": meta.get("scenario_name"),
+            "scenario_hash": meta.get("scenario_hash"),
             "timestamp_utc": meta.get("timestamp_utc"),
             "duration_sec": _num(meta.get("duration_sec"), 2),
             "scenario_budget_sec": _num(meta.get("scenario_budget_sec"), 2),
@@ -717,6 +722,9 @@ def _summarize_report(
             "is_beam_tracking_session": bool(data.get("is_beam_tracking_session")),
             "integrity_check": {
                 "incomplete_frame_data": bool(integrity.get("incomplete_frame_data")),
+                "pause_detected": bool(integrity.get("pause_detected")),
+                "official_pauses": integrity.get("official_pauses"),
+                "duration_unverified": bool(integrity.get("duration_unverified")),
                 "perf_file_matched": bool(integrity.get("perf_file_matched")),
                 "official_shots_hit": integrity.get("official_shots_hit"),
                 "official_shots_fired": integrity.get("official_shots_fired"),
@@ -826,6 +834,22 @@ def _summarize_report(
         }
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
         return {"status": "error", "error": f"遥测摘要解析失败：{exc}", "resolved_path": str(resolved)}
+    if compact:
+        # 只省略重复轨迹及不适用族，所有完整数据仍可用原接口获取。
+        result["summary_only"] = True
+        result["replay_file"] = {"detail": "deferred", "export_tier": data.get("export_replay_tier")}
+        result.pop("shot_events", None)
+        result.pop("shot_events_compact_csv", None)
+        if result.get("is_beam_tracking_session"):
+            result.pop("flick_kinetics", None)
+            result.pop("reaction_time_funnel_ms", None)
+            result.get("smoothness_and_mechanics", {}).pop("click_disturbance", None)
+        if not tracking.get("applicable"):
+            result["tracking_analysis"] = {"applicable": False}
+        if heatmap.get("coordinate_system") == "backfilled_rawinput_only_no_3d_target_pos":
+            for key in ("hit_centroid", "miss_centroid", "radial_zone_pct", "tracking_density_grid"):
+                result.pop(key, None)
+        result.pop("resolved_path", None)
     return result
 
 
