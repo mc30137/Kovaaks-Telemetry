@@ -45,11 +45,225 @@ pub struct DiagnosisJumpContext<'a> {
     pub replay: Option<&'a ReplaySequence>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionFileStamp {
+    pub len: u64,
+    pub modified_nanos: Option<u128>,
+}
+
+impl SessionFileStamp {
+    pub(crate) fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        let modified_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        Some(Self {
+            len: meta.len(),
+            modified_nanos,
+        })
+    }
+}
+
+pub(crate) fn hash_file_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 仅在 `refresh_sessions()` 中调用，严禁每帧扫描磁盘。
+pub(crate) fn compute_sessions_index_signature(sessions: &[SessionSummaryEntry]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    sessions.len().hash(&mut hasher);
+    for s in sessions {
+        s.path.hash(&mut hasher);
+        if let Some(stamp) = SessionFileStamp::from_path(&s.path) {
+            true.hash(&mut hasher);
+            stamp.len.hash(&mut hasher);
+            stamp.modified_nanos.hash(&mut hasher);
+        } else {
+            false.hash(&mut hasher);
+        }
+        s.scenario_name.hash(&mut hasher);
+        s.scenario_hash.hash(&mut hasher);
+        s.epoch_ms.hash(&mut hasher);
+        s.official_score.to_bits().hash(&mut hasher);
+        s.accuracy_pct.to_bits().hash(&mut hasher);
+        s.kills_total.hash(&mut hasher);
+        s.is_backfill.hash(&mut hasher);
+        s.is_synthetic.hash(&mut hasher);
+        s.is_empty_run.hash(&mut hasher);
+        s.is_incomplete.hash(&mut hasher);
+        s.had_pause.hash(&mut hasher);
+        s.modified_epoch_secs.hash(&mut hasher);
+        s.duration_sec.to_bits().hash(&mut hasher);
+        s.cm_per_360.map(f32::to_bits).hash(&mut hasher);
+        s.overshoot_pct.to_bits().hash(&mut hasher);
+        s.on_target_initial_pct.to_bits().hash(&mut hasher);
+        s.ldlj.to_bits().hash(&mut hasher);
+        s.path_eff_pct.to_bits().hash(&mut hasher);
+        s.max_on_target_streak_ms.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// 纯内存指纹：覆盖影响诊断结论的全部当前局字段，零堆分配、零磁盘 I/O。
+fn current_report_fingerprint(report: &AiCoachSessionReport) -> u64 {
+    let mut h = DefaultHasher::new();
+    let m = &report.session_meta;
+    m.scenario_name.hash(&mut h);
+    m.scenario_hash.hash(&mut h);
+    m.timestamp_utc.hash(&mut h);
+    m.duration_sec.to_bits().hash(&mut h);
+    m.scenario_budget_sec.to_bits().hash(&mut h);
+    m.fov_horizontal.to_bits().hash(&mut h);
+    let ic = &m.integrity_check;
+    ic.incomplete_frame_data.hash(&mut h);
+    ic.perf_file_matched.hash(&mut h);
+    ic.official_shots_fired.hash(&mut h);
+    ic.telemetry_shots_fired.hash(&mut h);
+    ic.official_shots_hit.hash(&mut h);
+    ic.telemetry_shots_hit.hash(&mut h);
+    ic.official_score.to_bits().hash(&mut h);
+    ic.opening_baseline_compensated_fired.hash(&mut h);
+    ic.opening_baseline_compensated_hit.hash(&mut h);
+    ic.duration_unverified.hash(&mut h);
+    ic.pause_detected.hash(&mut h);
+    ic.official_pauses.map(|(c, d)| (c, d.to_bits())).hash(&mut h);
+    ic.analyzed_frame_span_sec.map(f64::to_bits).hash(&mut h);
+    if let Some(sens) = &m.sensitivity {
+        true.hash(&mut h);
+        sens.dpi.hash(&mut h);
+        sens.cm_per_360.to_bits().hash(&mut h);
+        sens.mid_run_changed.hash(&mut h);
+        sens.wrist_arc_suspected.hash(&mut h);
+        sens.accel_suspected.hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    let ov = &report.overall_summary;
+    ov.accuracy_pct.to_bits().hash(&mut h);
+    ov.kills_total.hash(&mut h);
+    ov.avg_ttk_ms.to_bits().hash(&mut h);
+    ov.median_ttk_ms.to_bits().hash(&mut h);
+    ov.p90_ttk_ms.to_bits().hash(&mut h);
+    report.accuracy_heatmap.coordinate_system.hash(&mut h);
+    let fk = &report.flick_kinetics;
+    let mb = &fk.miss_timing_breakdown;
+    mb.total_misses_analyzed.hash(&mut h);
+    mb.early_click_pct.to_bits().hash(&mut h);
+    mb.late_click_pct.to_bits().hash(&mut h);
+    mb.trajectory_miss_pct.to_bits().hash(&mut h);
+    mb.avg_early_lead_ms.to_bits().hash(&mut h);
+    mb.avg_late_lag_ms.to_bits().hash(&mut h);
+    fk.total_flicks_analyzed.hash(&mut h);
+    fk.avg_flick_angle_deg.to_bits().hash(&mut h);
+    fk.avg_peak_angular_velocity_deg_s.to_bits().hash(&mut h);
+    fk.initial_landing_classification_pct.on_target_initial.to_bits().hash(&mut h);
+    fk.initial_landing_classification_pct.overshoot.to_bits().hash(&mut h);
+    fk.initial_landing_classification_pct.undershoot.to_bits().hash(&mut h);
+    fk.avg_overshoot_magnitude_deg.to_bits().hash(&mut h);
+    fk.avg_undershoot_magnitude_deg.to_bits().hash(&mut h);
+    fk.avg_micro_correction_duration_ms.to_bits().hash(&mut h);
+    let rt = &report.reaction_time_funnel_ms;
+    rt.ttfm_visual_confirmation_avg.to_bits().hash(&mut h);
+    rt.primary_flick_transit_avg.to_bits().hash(&mut h);
+    rt.micro_correction_avg.to_bits().hash(&mut h);
+    rt.trigger_confirmation_delay_avg.to_bits().hash(&mut h);
+    rt.total_ttfs_avg.to_bits().hash(&mut h);
+    let trk = &report.tracking_analysis;
+    trk.applicable.hash(&mut h);
+    trk.core_tracking_pct.to_bits().hash(&mut h);
+    trk.edge_tracking_pct.to_bits().hash(&mut h);
+    trk.exits_by_position.hash(&mut h);
+    trk.leading_exit_pct.to_bits().hash(&mut h);
+    trk.lagging_exit_pct.to_bits().hash(&mut h);
+    trk.avg_reacquisition_ms.to_bits().hash(&mut h);
+    trk.anticipation_reversal_pct.to_bits().hash(&mut h);
+    trk.observed_ms.to_bits().hash(&mut h);
+    trk.exit_count.hash(&mut h);
+    trk.reacquisition_count.hash(&mut h);
+    trk.reversal_count.hash(&mut h);
+    trk.reactive_count.hash(&mut h);
+    trk.velocity_gain_mean.to_bits().hash(&mut h);
+    trk.velocity_gain_p25_p75
+        .map(|[a, b]| (a.to_bits(), b.to_bits()))
+        .hash(&mut h);
+    trk.reversal_reaction_latency_ms_avg.to_bits().hash(&mut h);
+    trk.steady_state_rmse_deg.to_bits().hash(&mut h);
+    trk.time_on_target_pct.to_bits().hash(&mut h);
+    trk.max_on_target_streak_ms.to_bits().hash(&mut h);
+    trk.steady_tracking_sec.to_bits().hash(&mut h);
+    trk.unprompted_reversal_count.hash(&mut h);
+    trk.unprompted_reversal_off_target_ms.to_bits().hash(&mut h);
+    trk.unprompted_reversal_timestamps_ms.len().hash(&mut h);
+    for ts in &trk.unprompted_reversal_timestamps_ms {
+        ts.to_bits().hash(&mut h);
+    }
+    trk.steady_center_crossings.hash(&mut h);
+    trk.cross_track_observed_sec.to_bits().hash(&mut h);
+    trk.cross_track_rmse_r.to_bits().hash(&mut h);
+    trk.directional_reacquisition_count.hash(&mut h);
+    trk.recovery_overshoot_count.hash(&mut h);
+    let sm = &report.smoothness_and_mechanics;
+    sm.log_dimensionless_jerk_avg.to_bits().hash(&mut h);
+    sm.velocity_cv_steady.to_bits().hash(&mut h);
+    sm.high_freq_tremor_8_25hz_power_ratio.to_bits().hash(&mut h);
+    sm.click_disturbance.avg_pre_click_12ms_drift_norm.to_bits().hash(&mut h);
+    sm.click_disturbance.click_tension_induced_misses_count.hash(&mut h);
+    sm.click_disturbance.dominant_pull_direction.hash(&mut h);
+    sm.avg_angular_velocity_deg_s.to_bits().hash(&mut h);
+    sm.max_angular_velocity_deg_s.to_bits().hash(&mut h);
+    let sw = &report.target_switching;
+    sw.avg_path_efficiency_ratio.to_bits().hash(&mut h);
+    sw.avg_overkill_stop_delay_ms.to_bits().hash(&mut h);
+    sw.nearest_neighbor_selection_optimality_pct.to_bits().hash(&mut h);
+    let d = &report.directional_anisotropy_8way;
+    for sec in [d.e, d.ne, d.n, d.nw, d.w, d.sw, d.s, d.se] {
+        sec.count.hash(&mut h);
+        sec.acc_pct.to_bits().hash(&mut h);
+        sec.overshoot_pct.to_bits().hash(&mut h);
+        sec.undershoot_pct.to_bits().hash(&mut h);
+        sec.avg_peak_vel.to_bits().hash(&mut h);
+        sec.path_eff.to_bits().hash(&mut h);
+    }
+    report.intra_run_fatigue_segments.len().hash(&mut h);
+    for seg in &report.intra_run_fatigue_segments {
+        seg.window_sec[0].to_bits().hash(&mut h);
+        seg.window_sec[1].to_bits().hash(&mut h);
+        seg.acc_pct.to_bits().hash(&mut h);
+        seg.avg_ttk_ms.to_bits().hash(&mut h);
+        seg.ldlj.to_bits().hash(&mut h);
+        seg.ttfm_ms.to_bits().hash(&mut h);
+    }
+    report.is_beam_tracking_session.hash(&mut h);
+    report.shot_events.len().hash(&mut h);
+    for s in &report.shot_events {
+        s.shot_id.hash(&mut h);
+        s.t_ms.to_bits().hash(&mut h);
+        s.is_hit.hash(&mut h);
+        s.miss_timing_kind.hash(&mut h);
+        s.shot_angular_speed_deg_s.to_bits().hash(&mut h);
+        s.flick_angle_deg.to_bits().hash(&mut h);
+        s.direction_sector.hash(&mut h);
+        s.ttfm_ms.to_bits().hash(&mut h);
+        s.primary_flick_ms.to_bits().hash(&mut h);
+        s.micro_corr_ms.to_bits().hash(&mut h);
+        s.trigger_delay_ms.to_bits().hash(&mut h);
+        s.landing_type.hash(&mut h);
+        s.path_eff.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DiagnosisCacheKey {
     session_path: Option<PathBuf>,
     timestamp_utc: String,
     scenario_hash: String,
+    current_report_fingerprint: u64,
+    index_generation: u64,
     history_fingerprint: u64,
     perf_ready: bool,
 }
@@ -85,11 +299,24 @@ impl SessionDiagnosisCache {
                 continue;
             }
             s.path.hash(&mut hasher);
+            s.scenario_hash.hash(&mut hasher);
             s.epoch_ms.hash(&mut hasher);
             s.official_score.to_bits().hash(&mut hasher);
+            s.accuracy_pct.to_bits().hash(&mut hasher);
+            s.kills_total.hash(&mut hasher);
+            s.is_backfill.hash(&mut hasher);
+            s.is_synthetic.hash(&mut hasher);
+            s.is_empty_run.hash(&mut hasher);
             s.is_incomplete.hash(&mut hasher);
             s.had_pause.hash(&mut hasher);
             s.modified_epoch_secs.hash(&mut hasher);
+            s.duration_sec.to_bits().hash(&mut hasher);
+            s.cm_per_360.map(f32::to_bits).hash(&mut hasher);
+            s.overshoot_pct.to_bits().hash(&mut hasher);
+            s.on_target_initial_pct.to_bits().hash(&mut hasher);
+            s.ldlj.to_bits().hash(&mut hasher);
+            s.path_eff_pct.to_bits().hash(&mut hasher);
+            s.max_on_target_streak_ms.to_bits().hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -102,12 +329,15 @@ impl SessionDiagnosisCache {
         session_path: Option<&Path>,
         sessions: &[SessionSummaryEntry],
         perf_run: Option<&PerfDecodedRun>,
+        index_generation: u64,
     ) -> Option<&DiagnosisReport> {
         let scenario_key = normalize_scenario_key(&report.session_meta.scenario_name);
         let key = DiagnosisCacheKey {
             session_path: session_path.map(Path::to_path_buf),
             timestamp_utc: report.session_meta.timestamp_utc.clone(),
             scenario_hash: report.session_meta.scenario_hash.clone(),
+            current_report_fingerprint: current_report_fingerprint(report),
+            index_generation,
             history_fingerprint: Self::compute_history_fingerprint(
                 &scenario_key,
                 session_path,
@@ -867,23 +1097,490 @@ mod tests {
         assert_eq!(action.jump_to_replay_shot, None);
     }
 
+    fn collect_rendered_text(out: &egui::FullOutput) -> String {
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn find_first_text_rect(out: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+    }
+
+    fn run_card_frame(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        time: f64,
+        events: Vec<egui::Event>,
+        mut render_fn: impl FnMut(&mut egui::Ui) -> DiagnosisCardAction,
+    ) -> (egui::FullOutput, DiagnosisCardAction) {
+        let mut action = DiagnosisCardAction::default();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(palette::BG_ROOT)
+                            .inner_margin(Margin::same(16.0)),
+                    )
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            action = render_fn(ui);
+                        });
+                    });
+            },
+        );
+        (out, action)
+    }
+
+    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn make_matching_playable_replay_and_report() -> (AiCoachSessionReport, ReplaySequence) {
+        use crate::types::{
+            replay_collider_kind, ReplayCombatEvent, ReplayFrameTuple, ReplayTargetMeta,
+            SessionReplayData, REPLAY_SCHEMA_VERSION,
+        };
+        let mut rep = AiCoachSessionReport {
+            schema_version: "1.0.0".to_string(),
+            ..Default::default()
+        };
+        rep.session_meta.scenario_name = "1wall 6targets small".to_string();
+        rep.session_meta.scenario_hash = "h1".to_string();
+        rep.session_meta.timestamp_utc = "2026-12-25T05:00:00Z".to_string();
+        rep.session_meta.duration_sec = 60.0;
+        rep.session_meta.integrity_check.perf_file_matched = true;
+        rep.session_meta.integrity_check.official_shots_fired = 10;
+        rep.session_meta.integrity_check.telemetry_shots_fired = 10;
+        rep.session_meta.integrity_check.official_shots_hit = 6;
+        rep.session_meta.integrity_check.telemetry_shots_hit = 6;
+
+        let shot_times: [(u32, f64, bool); 10] = [
+            (1, 1_000.0, true),
+            (2, 3_000.0, true),
+            (3, 5_000.0, false),
+            (4, 7_500.0, true),
+            (5, 9_800.0, false),
+            (6, 12_000.0, true),
+            (7, 14_200.0, false),
+            (8, 16_500.0, true),
+            (9, 25_000.0, false),
+            (10, 42_000.0, true),
+        ];
+        let mut events = Vec::new();
+        for (id, t_ms, is_hit) in shot_times {
+            rep.shot_events.push(ShotEventRecord {
+                shot_id: id,
+                t_ms,
+                is_hit,
+                ..Default::default()
+            });
+            events.push(ReplayCombatEvent {
+                t_offset_ms: t_ms as u32,
+                event_kind: u8::from(is_hit),
+                target_uid: 1,
+                plane_du_mm: 0,
+                plane_dv_mm: 0,
+                pitch_centi_deg: 0,
+                yaw_centi_deg: 0,
+            });
+        }
+
+        let seq = ReplaySequence::build(&SessionReplayData {
+            source_start_ms: None,
+            replay_version: REPLAY_SCHEMA_VERSION.to_string(),
+            scenario_name: "1wall 6targets small".to_string(),
+            session_start_utc_ms: 0,
+            duration_ms: 60_000,
+            base_interval_ms: 8,
+            cam_origin_cm: [0, 0, 100],
+            cam_keys: vec![(0, [0, 0, 100])],
+            target_catalog: vec![ReplayTargetMeta {
+                target_uid: 1,
+                collider_kind: replay_collider_kind::SPHERE,
+                radius_cm: 40.0,
+                half_height_cm: 40.0,
+                anchor_pos_cm: [1000, 0, 100],
+            }],
+            frames: vec![
+                ReplayFrameTuple(0, 0, 0, 1, vec![1], vec![]),
+                ReplayFrameTuple(30_000, 0, 0, 1, vec![], vec![]),
+                ReplayFrameTuple(30_000, 0, 0, 1, vec![], vec![]),
+            ],
+            events,
+            is_truncated_window: false,
+            map_boxes: vec![],
+            count_timeline: None,
+        });
+        assert!(seq.is_playable());
+        assert_eq!(seq.shot_time_ms(7, &rep), Some(14_200.0));
+        assert_eq!(seq.window_time_ms(30, 60, &rep), Some((30_000.0, 60_000.0)));
+        (rep, seq)
+    }
+
     #[test]
     fn cache_hits_same_key_and_invalidates_on_change() {
         let mut cache = SessionDiagnosisCache::default();
         let rep = make_session_report_with_shot(1);
         let p = PathBuf::from("a.json");
-        let _ = cache.get_or_compute(&rep, Some(&p), &[], None);
+        let _ = cache.get_or_compute(&rep, Some(&p), &[], None, 1);
         let key1 = cache.cached_key.clone().unwrap();
-        let _ = cache.get_or_compute(&rep, Some(&p), &[], None);
+        assert!(cache.pending.is_none());
+        let _ = cache.get_or_compute(&rep, Some(&p), &[], None, 1);
         assert_eq!(cache.cached_key.as_ref(), Some(&key1));
 
+        // Same path, same timestamp, same hash, different report evidence -> invalidates.
+        let mut rep_modified = rep.clone();
+        rep_modified.flick_kinetics.miss_timing_breakdown.total_misses_analyzed = 12;
+        rep_modified.flick_kinetics.miss_timing_breakdown.early_click_pct = 58.0;
+        let _ = cache.get_or_compute(&rep_modified, Some(&p), &[], None, 1);
+        assert_ne!(cache.cached_key.as_ref(), Some(&key1));
+
+        // Index generation bump alone invalidates cache even with unchanged in-memory report.
+        let key2 = cache.cached_key.clone().unwrap();
+        let _ = cache.get_or_compute(&rep_modified, Some(&p), &[], None, 2);
+        assert_ne!(cache.cached_key.as_ref(), Some(&key2));
+
         let p2 = PathBuf::from("b.json");
-        let _ = cache.get_or_compute(&rep, Some(&p2), &[], None);
+        let _ = cache.get_or_compute(&rep, Some(&p2), &[], None, 2);
         assert_ne!(cache.cached_key.as_ref(), Some(&key1));
 
         cache.invalidate();
         assert!(cache.cached_key.is_none());
         assert!(cache.cached_report.is_none());
+    }
+
+    #[test]
+    fn paginated_cache_hits_without_reread_and_refreshes_on_same_path_overwrite() {
+        use crate::gui::data::scan_sessions_recursive_one_level;
+        use crate::types::MissTimingBreakdown;
+
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kvk-diag-gen-").unwrap();
+        let make_valid = |ts: &str, early_pct: f32| {
+            let mut r = AiCoachSessionReport {
+                schema_version: "1.0.0".to_string(),
+                ..Default::default()
+            };
+            r.session_meta.scenario_name = "1wall 6targets small".to_string();
+            r.session_meta.scenario_hash = "h1".to_string();
+            r.session_meta.timestamp_utc = ts.to_string();
+            r.session_meta.duration_sec = 60.0;
+            r.session_meta.fov_horizontal = 103.0;
+            r.session_meta.sensitivity = Some(crate::types::SensitivityMeta {
+                dpi: 800,
+                cm_per_360: 35.0,
+                ..Default::default()
+            });
+            r.session_meta.integrity_check.perf_file_matched = true;
+            r.session_meta.integrity_check.official_shots_fired = 40;
+            r.session_meta.integrity_check.telemetry_shots_fired = 40;
+            r.session_meta.integrity_check.official_shots_hit = 20;
+            r.session_meta.integrity_check.telemetry_shots_hit = 20;
+            r.session_meta.integrity_check.official_score = 800.0;
+            r.accuracy_heatmap.coordinate_system =
+                "view_aligned_target_plane_normalized_uv".to_string();
+            r.shot_events = (0..40u32)
+                .map(|i| {
+                    let is_hit = i % 2 == 0;
+                    ShotEventRecord {
+                        shot_id: i + 1,
+                        t_ms: 1000.0 + i as f64 * 1400.0,
+                        is_hit,
+                        flick_angle_deg: 10.0,
+                        direction_sector: "E".to_string(),
+                        path_eff: 0.9,
+                        miss_timing_kind: if !is_hit && early_pct >= 50.0 {
+                            if i < 24 {
+                                "EARLY_CLICK"
+                            } else {
+                                "TRAJECTORY_MISS"
+                            }
+                        } else if !is_hit {
+                            "TRAJECTORY_MISS"
+                        } else {
+                            ""
+                        }
+                        .to_string(),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            if early_pct >= 50.0 {
+                r.flick_kinetics.miss_timing_breakdown = MissTimingBreakdown {
+                    total_misses_analyzed: 20,
+                    early_click_pct: early_pct,
+                    trajectory_miss_pct: 100.0 - early_pct,
+                    avg_early_lead_ms: 25.0,
+                    ..Default::default()
+                };
+            }
+            r
+        };
+
+        // 6 comparable prior files (> READS_PER_UPDATE=4) + 1 excluded backfill file.
+        let prior0_path = dir.path().join("prior_0.json");
+        for i in 0..6 {
+            let p = dir.path().join(format!("prior_{i}.json"));
+            let r = make_valid(&format!("2026-12-24T12:0{i}:00Z"), 0.0);
+            fs::write(&p, serde_json::to_vec(&r).unwrap()).unwrap();
+        }
+        let mut backfill = make_valid("2026-12-24T11:00:00Z", 0.0);
+        backfill.accuracy_heatmap.coordinate_system =
+            "backfilled_rawinput_only_no_3d_target_pos".to_string();
+        fs::write(
+            dir.path().join("backfill.json"),
+            serde_json::to_vec(&backfill).unwrap(),
+        )
+        .unwrap();
+
+        let cur_path = dir.path().join("current.json");
+        let cur_v1 = make_valid("2026-12-25T12:00:00Z", 0.0);
+        fs::write(&cur_path, serde_json::to_vec(&cur_v1).unwrap()).unwrap();
+
+        let mut entries = Vec::new();
+        scan_sessions_recursive_one_level(dir.path(), &mut entries);
+        let sig1 = compute_sessions_index_signature(&entries);
+
+        let mut cache = SessionDiagnosisCache::default();
+        assert!(
+            cache
+                .get_or_compute(&cur_v1, Some(&cur_path), &entries, None, 1)
+                .is_none(),
+            "first call with 6 comparable prior runs must paginate (READS_PER_UPDATE=4)"
+        );
+        let d1 = cache
+            .get_or_compute(&cur_v1, Some(&cur_path), &entries, None, 1)
+            .expect("second call finishes remaining 2 prior runs");
+        assert_eq!(d1.history_comparison.as_ref().unwrap().comparable_runs, 6);
+        assert!(
+            !d1.primary_findings
+                .iter()
+                .any(|f| f.code == DiagnosisCode::EarlyClickDominance)
+        );
+        // Unchanged call hits cache immediately without reopening PendingHistory.
+        assert!(cache.pending.is_none());
+        assert!(cache
+            .get_or_compute(&cur_v1, Some(&cur_path), &entries, None, 1)
+            .is_some());
+
+        // Overwrite current file in-place (same path, timestamp_utc, scenario_hash; new evidence).
+        let cur_v2 = make_valid("2026-12-25T12:00:00Z", 60.0);
+        fs::write(&cur_path, serde_json::to_vec(&cur_v2).unwrap()).unwrap();
+        let mut entries2 = Vec::new();
+        scan_sessions_recursive_one_level(dir.path(), &mut entries2);
+        let sig2 = compute_sessions_index_signature(&entries2);
+        assert_ne!(sig1, sig2, "in-place current file overwrite must change index signature");
+
+        assert!(
+            cache
+                .get_or_compute(&cur_v2, Some(&cur_path), &entries2, None, 2)
+                .is_none(),
+            "invalidated cache must restart paginated scan"
+        );
+        let d2 = cache
+            .get_or_compute(&cur_v2, Some(&cur_path), &entries2, None, 2)
+            .expect("second page finishes");
+        assert_eq!(d2.history_comparison.as_ref().unwrap().comparable_runs, 6);
+        assert!(
+            d2.primary_findings
+                .iter()
+                .any(|f| f.code == DiagnosisCode::EarlyClickDominance),
+            "overwritten current file must emit updated EarlyClickDominance finding"
+        );
+
+        // Overwrite a prior history file in-place (same path/timestamp, changed score).
+        let mut prior0_v2 = make_valid("2026-12-24T12:00:00Z", 0.0);
+        prior0_v2.session_meta.integrity_check.official_score = 950.0;
+        fs::write(&prior0_path, serde_json::to_vec(&prior0_v2).unwrap()).unwrap();
+        let mut entries3 = Vec::new();
+        scan_sessions_recursive_one_level(dir.path(), &mut entries3);
+        let sig3 = compute_sessions_index_signature(&entries3);
+        assert_ne!(sig2, sig3, "prior file overwrite must change index signature");
+        assert!(cache
+            .get_or_compute(&cur_v2, Some(&cur_path), &entries3, None, 3)
+            .is_none());
+        let d3 = cache
+            .get_or_compute(&cur_v2, Some(&cur_path), &entries3, None, 3)
+            .unwrap();
+        assert_eq!(d3.history_comparison.as_ref().unwrap().comparable_runs, 6);
+    }
+
+    #[test]
+    fn clicking_collapsing_header_really_expands_numeric_evidence_and_sample_size() {
+        for (lang, header_needle, label_needle) in [
+            (UiLang::Zh, "查看原始证据与说明", "早按空枪占比"),
+            (UiLang::En, "Evidence & details", "Early-click miss share"),
+        ] {
+            let ctx = egui::Context::default();
+            let diag = sample_diagnosis_report(GateStatus::Trusted);
+            let (rep, seq) = make_matching_playable_replay_and_report();
+            let jctx = DiagnosisJumpContext {
+                report: &rep,
+                replay: Some(&seq),
+            };
+            let size = egui::vec2(1040.0, 620.0);
+
+            let (out0, _) = run_card_frame(&ctx, size, 0.0, Vec::new(), |ui| {
+                render_session_diagnosis_card(ui, &diag, lang, Some(&jctx))
+            });
+            let text0 = collect_rendered_text(&out0);
+            assert!(
+                !text0.contains("44.40") && !text0.contains("n=18"),
+                "evidence must start collapsed for {lang:?}"
+            );
+            let header_pos = find_first_text_rect(&out0, header_needle)
+                .unwrap_or_else(|| panic!("missing collapsing header '{header_needle}'"))
+                .center();
+
+            let _ = run_card_frame(&ctx, size, 0.1, click_events(header_pos), |ui| {
+                render_session_diagnosis_card(ui, &diag, lang, Some(&jctx))
+            });
+            let _ = run_card_frame(&ctx, size, 1.0, Vec::new(), |ui| {
+                render_session_diagnosis_card(ui, &diag, lang, Some(&jctx))
+            });
+            let (out3, _) = run_card_frame(&ctx, size, 1.5, Vec::new(), |ui| {
+                render_session_diagnosis_card(ui, &diag, lang, Some(&jctx))
+            });
+            let text3 = collect_rendered_text(&out3);
+            assert!(
+                text3.contains("44.40") && text3.contains("n=18") && text3.contains(label_needle),
+                "expanded evidence missing numeric values for {lang:?}: {text3}"
+            );
+        }
+    }
+
+    #[test]
+    fn playable_replay_jump_buttons_trigger_exact_shot_and_window_actions() {
+        let ctx = egui::Context::default();
+        let diag = sample_diagnosis_report(GateStatus::Trusted);
+        let (rep, seq) = make_matching_playable_replay_and_report();
+        let jctx = DiagnosisJumpContext {
+            report: &rep,
+            replay: Some(&seq),
+        };
+        let size = egui::vec2(1040.0, 620.0);
+
+        let (out0, _) = run_card_frame(&ctx, size, 0.0, Vec::new(), |ui| {
+            render_session_diagnosis_card(ui, &diag, UiLang::Zh, Some(&jctx))
+        });
+        let text0 = collect_rendered_text(&out0);
+        assert!(text0.contains("回放问题枪 #7"));
+        assert!(text0.contains("慢放该区间 30–60s"));
+        assert!(text0.contains("逐发时序 #7"));
+
+        // Click replay shot button #7.
+        let shot_pos = find_first_text_rect(&out0, "回放问题枪 #7")
+            .expect("missing replay shot button")
+            .center();
+        let (_, act_shot) = run_card_frame(&ctx, size, 0.1, click_events(shot_pos), |ui| {
+            render_session_diagnosis_card(ui, &diag, UiLang::Zh, Some(&jctx))
+        });
+        assert_eq!(act_shot.jump_to_replay_shot, Some(7));
+        assert_eq!(act_shot.jump_to_replay_window, None);
+        assert_eq!(act_shot.jump_to_timeline_shot, None);
+        // Verify resolved replay seek time is strictly shot #7 (14200ms), not #6 (12000) or #8 (16500).
+        assert_eq!(seq.shot_time_ms(7, &rep), Some(14_200.0));
+        assert_ne!(seq.shot_time_ms(6, &rep), seq.shot_time_ms(7, &rep));
+        assert_ne!(seq.shot_time_ms(8, &rep), seq.shot_time_ms(7, &rep));
+
+        // Click replay window button 30–60s.
+        let win_pos = find_first_text_rect(&out0, "慢放该区间 30–60s")
+            .expect("missing replay window button")
+            .center();
+        let (_, act_win) = run_card_frame(&ctx, size, 0.2, click_events(win_pos), |ui| {
+            render_session_diagnosis_card(ui, &diag, UiLang::Zh, Some(&jctx))
+        });
+        assert_eq!(act_win.jump_to_replay_window, Some((30, 60)));
+        assert_eq!(act_win.jump_to_replay_shot, None);
+        assert_eq!(seq.window_time_ms(30, 60, &rep), Some((30_000.0, 60_000.0)));
+
+        // Click timeline shot button #7.
+        let tl_pos = find_first_text_rect(&out0, "逐发时序 #7")
+            .expect("missing timeline shot button")
+            .center();
+        let (_, act_tl) = run_card_frame(&ctx, size, 0.3, click_events(tl_pos), |ui| {
+            render_session_diagnosis_card(ui, &diag, UiLang::Zh, Some(&jctx))
+        });
+        assert_eq!(act_tl.jump_to_timeline_shot, Some(7));
+    }
+
+    #[test]
+    fn non_continuous_or_truncated_sidecar_without_report_id_hides_replay_shot_button() {
+        let ctx = egui::Context::default();
+        let diag = sample_diagnosis_report(GateStatus::Trusted);
+        let (mut rep, mut seq) = make_matching_playable_replay_and_report();
+        // Remove shot_id #7 from report.shot_events so shot_time_ms would only work via unsafe fallback.
+        rep.shot_events.retain(|s| s.shot_id != 7);
+        seq.is_truncated_window = true;
+        let jctx_trunc = DiagnosisJumpContext {
+            report: &rep,
+            replay: Some(&seq),
+        };
+        let (out_trunc, _) = run_card_frame(
+            &ctx,
+            egui::vec2(1040.0, 620.0),
+            0.0,
+            Vec::new(),
+            |ui| render_session_diagnosis_card(ui, &diag, UiLang::Zh, Some(&jctx_trunc)),
+        );
+        assert!(
+            !collect_rendered_text(&out_trunc).contains("回放问题枪"),
+            "truncated sidecar without report shot_id must hide replay shot button"
+        );
+
+        // Non-truncated sidecar with missing shot event (non-continuous count).
+        let (mut rep2, mut seq2) = make_matching_playable_replay_and_report();
+        rep2.shot_events.clear();
+        seq2.events.pop(); // 9 events instead of report's 10
+        let jctx_gap = DiagnosisJumpContext {
+            report: &rep2,
+            replay: Some(&seq2),
+        };
+        let (out_gap, _) = run_card_frame(
+            &ctx,
+            egui::vec2(1040.0, 620.0),
+            0.0,
+            Vec::new(),
+            |ui| render_session_diagnosis_card(ui, &diag, UiLang::Zh, Some(&jctx_gap)),
+        );
+        assert!(
+            !collect_rendered_text(&out_gap).contains("回放问题枪"),
+            "non-continuous sidecar without report shot_id must hide replay shot button"
+        );
     }
 
     /// 真实原生 egui 无头截图导出（设置 KOVAAKS_DIAG_SHOT_DIR 后通过 `-- --ignored` 运行）
@@ -893,50 +1590,61 @@ mod tests {
         let out_dir = PathBuf::from(
             std::env::var("KOVAAKS_DIAG_SHOT_DIR").expect("请设置 KOVAAKS_DIAG_SHOT_DIR"),
         );
-        let render = |name: &str, size: egui::Vec2, ppp: f32, lang: UiLang, status: GateStatus, expand_first: bool| {
+        let (matching_rep, matching_seq) = make_matching_playable_replay_and_report();
+        let legacy_rep = make_session_report_with_shot(7);
+        let render = |name: &str,
+                      size: egui::Vec2,
+                      ppp: f32,
+                      lang: UiLang,
+                      status: GateStatus,
+                      expand_first: bool,
+                      with_replay: bool| {
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(ppp);
             crate::gui::theme::configure_visuals_and_fonts(&ctx);
             let diag = sample_diagnosis_report(status);
-            let rep = make_session_report_with_shot(7);
             let jctx = DiagnosisJumpContext {
-                report: &rep,
-                replay: None,
+                report: if with_replay { &matching_rep } else { &legacy_rep },
+                replay: with_replay.then_some(&matching_seq),
             };
-            let mut full = None;
-            for frame in 0..3 {
-                let raw = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                    ..Default::default()
+            let (out0, _) = run_card_frame(&ctx, size, 0.0, Vec::new(), |ui| {
+                render_session_diagnosis_card(ui, &diag, lang, Some(&jctx))
+            });
+            let final_out = if expand_first {
+                let needle = match lang {
+                    UiLang::Zh => "查看原始证据与说明",
+                    UiLang::En => "Evidence & details",
                 };
-                if frame == 1 && expand_first {
-                    ctx.data_mut(|d| {
-                        let id = egui::Id::new(("diag_evidence", 0usize, format!("{:?}", DiagnosisCode::EarlyClickDominance)));
-                        d.insert_persisted(id, true);
-                    });
-                }
-                full = Some(ctx.run(raw, |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(
-                            egui::Frame::none()
-                                .fill(palette::BG_ROOT)
-                                .inner_margin(Margin::same(16.0)),
-                        )
-                        .show(ctx, |ui| {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                let _ = render_session_diagnosis_card(
-                                    ui,
-                                    &diag,
-                                    lang,
-                                    Some(&jctx),
-                                );
-                            });
-                        });
-                }));
-            }
+                let pos = find_first_text_rect(&out0, needle)
+                    .unwrap_or_else(|| panic!("{name}: 找不到折叠标题 {needle}"))
+                    .center();
+                let _ = run_card_frame(&ctx, size, 0.1, click_events(pos), |ui| {
+                    render_session_diagnosis_card(ui, &diag, lang, Some(&jctx))
+                });
+                let _ = run_card_frame(&ctx, size, 1.0, Vec::new(), |ui| {
+                    render_session_diagnosis_card(ui, &diag, lang, Some(&jctx))
+                });
+                let (out3, _) = run_card_frame(&ctx, size, 1.5, Vec::new(), |ui| {
+                    render_session_diagnosis_card(ui, &diag, lang, Some(&jctx))
+                });
+                let expanded_text = collect_rendered_text(&out3);
+                assert!(
+                    expanded_text.contains("44.40") && expanded_text.contains("n=18"),
+                    "{name}: 真实点击展开后必须渲染出 44.40 与 n=18"
+                );
+                out3
+            } else {
+                let _ = run_card_frame(&ctx, size, 0.1, Vec::new(), |ui| {
+                    render_session_diagnosis_card(ui, &diag, lang, Some(&jctx))
+                });
+                let (out2, _) = run_card_frame(&ctx, size, 0.2, Vec::new(), |ui| {
+                    render_session_diagnosis_card(ui, &diag, lang, Some(&jctx))
+                });
+                out2
+            };
             crate::gui::screenshot::render_to_png(
                 &ctx,
-                full.unwrap(),
+                final_out,
                 size,
                 ppp,
                 palette::BG_ROOT,
@@ -945,11 +1653,11 @@ mod tests {
             .unwrap_or_else(|e| panic!("写出 {name} 失败: {e}"));
         };
 
-        render("1_history_diagnosis_zh_desktop.png", egui::vec2(1040.0, 620.0), 1.0, UiLang::Zh, GateStatus::Trusted, true);
-        render("2_history_diagnosis_zh_narrow_135.png", egui::vec2(640.0, 680.0), 1.35, UiLang::Zh, GateStatus::Trusted, false);
-        render("3_history_diagnosis_en_desktop.png", egui::vec2(1040.0, 620.0), 1.0, UiLang::En, GateStatus::Trusted, true);
-        render("4_history_diagnosis_limited_legacy.png", egui::vec2(960.0, 560.0), 1.0, UiLang::Zh, GateStatus::LimitedEvidence, false);
-        render("5_history_diagnosis_abstained.png", egui::vec2(920.0, 320.0), 1.0, UiLang::Zh, GateStatus::Abstained, false);
+        render("1_history_diagnosis_zh_desktop.png", egui::vec2(1040.0, 620.0), 1.0, UiLang::Zh, GateStatus::Trusted, true, true);
+        render("2_history_diagnosis_zh_narrow_135.png", egui::vec2(640.0, 680.0), 1.35, UiLang::Zh, GateStatus::Trusted, false, true);
+        render("3_history_diagnosis_en_desktop.png", egui::vec2(1040.0, 620.0), 1.0, UiLang::En, GateStatus::Trusted, true, true);
+        render("4_history_diagnosis_limited_legacy.png", egui::vec2(960.0, 560.0), 1.0, UiLang::Zh, GateStatus::LimitedEvidence, false, false);
+        render("5_history_diagnosis_abstained.png", egui::vec2(920.0, 320.0), 1.0, UiLang::Zh, GateStatus::Abstained, false, false);
         println!("diag_screenshots_written={}", out_dir.display());
     }
 }

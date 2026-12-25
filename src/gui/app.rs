@@ -360,6 +360,12 @@ pub struct KovaaksCoachApp {
     aggregated_cache_key: Option<String>,
 
     sessions: Vec<SessionSummaryEntry>,
+    sessions_index_signature: u64,
+    sessions_index_gen: u64,
+    sessions_refresh_seq: u64,
+    loaded_session_refresh_seq: u64,
+    loaded_session_stamp: Option<crate::gui::diagnosis_card::SessionFileStamp>,
+    loaded_session_content_hash: Option<u64>,
     selected_session_path: Option<PathBuf>,
     last_seen_exported_path: Option<PathBuf>,
     refresh_after_challenge: bool,
@@ -812,6 +818,12 @@ impl KovaaksCoachApp {
             aggregated_view: None,
             aggregated_cache_key: None,
             sessions: Vec::new(),
+            sessions_index_signature: 0,
+            sessions_index_gen: 0,
+            sessions_refresh_seq: 0,
+            loaded_session_refresh_seq: 0,
+            loaded_session_stamp: None,
+            loaded_session_content_hash: None,
             selected_session_path: None,
             last_seen_exported_path,
             refresh_after_challenge: false,
@@ -1011,6 +1023,8 @@ impl KovaaksCoachApp {
         }
         let scaffold_res = scaffold_ai_coach_workspace(&new_save_dir);
         self.selected_session_path = None;
+        self.loaded_session_stamp = None;
+        self.loaded_session_content_hash = None;
         self.current_report = None;
         self.load_error = None;
         self.aggregated_view = None;
@@ -1533,10 +1547,34 @@ impl KovaaksCoachApp {
                 .then_with(|| b.file_name.cmp(&a.file_name))
         });
         self.sessions = entries;
+        self.sessions_refresh_seq = self.sessions_refresh_seq.wrapping_add(1);
+        let new_sig = crate::gui::diagnosis_card::compute_sessions_index_signature(&self.sessions);
+        let current_changed = self
+            .selected_session_path
+            .as_deref()
+            .is_some_and(|p| self.selected_session_changed_on_disk(p));
+        if new_sig != self.sessions_index_signature || current_changed || self.sessions_index_gen == 0
+        {
+            self.sessions_index_signature = new_sig;
+            self.sessions_index_gen = self.sessions_index_gen.wrapping_add(1).max(1);
+        }
         self.aggregated_cache_key = None;
         self.coach_export_page.reload_state(&self.data_save_dir);
         self.rebuild_history_rows();
         self.trigger_official_scan();
+    }
+
+    fn selected_session_changed_on_disk(&self, path: &Path) -> bool {
+        let stamp = crate::gui::diagnosis_card::SessionFileStamp::from_path(path);
+        if stamp != self.loaded_session_stamp {
+            return true;
+        }
+        match (self.loaded_session_content_hash, fs::read(path).ok()) {
+            (Some(prev_hash), Some(bytes)) => {
+                crate::gui::diagnosis_card::hash_file_bytes(&bytes) != prev_hash
+            }
+            _ => true,
+        }
     }
 
     fn trigger_official_scan(&mut self) {
@@ -1581,6 +1619,8 @@ impl KovaaksCoachApp {
             self.history_shell.perf_curve.chip_hover_sec = None;
             self.tab_replay.reset_session();
             self.selected_session_path = None;
+            self.loaded_session_stamp = None;
+            self.loaded_session_content_hash = None;
             self.current_report = None;
             self.current_replay = None;
             self.replay_error = None;
@@ -1600,11 +1640,15 @@ impl KovaaksCoachApp {
                     RunId::Telemetry(p) => {
                         self.selected_session_path.as_ref() != Some(p)
                             || self.current_report.is_none()
+                            || (self.loaded_session_refresh_seq != self.sessions_refresh_seq
+                                && self.selected_session_changed_on_disk(p))
                     }
                     RunId::Official(_) => false,
                 };
                 if needs_load {
                     self.select_history_run(id);
+                } else if matches!(&id, RunId::Telemetry(_)) {
+                    self.loaded_session_refresh_seq = self.sessions_refresh_seq;
                 }
                 return;
             }
@@ -1683,6 +1727,8 @@ impl KovaaksCoachApp {
                     self.history_shell.active_scenario_key = Some(row.scenario_key.clone());
                 }
                 self.selected_session_path = None;
+                self.loaded_session_stamp = None;
+                self.loaded_session_content_hash = None;
                 self.current_report = None;
                 self.load_error = None;
                 self.current_replay = None;
@@ -1692,6 +1738,7 @@ impl KovaaksCoachApp {
                 self.compare_replay = None;
                 self.show_compare_detail_table = false;
                 self.history_verdict = None;
+                self.session_diagnosis.invalidate();
                 self.selected_shot_id = None;
                 self.aggregated_view = None;
                 self.aggregated_cache_key = None;
@@ -1753,11 +1800,19 @@ impl KovaaksCoachApp {
         self.pending_replay_shot = None;
         self.pending_replay_window = None;
         self.selected_session_path = Some(path.to_path_buf());
+        self.loaded_session_stamp = None;
+        self.loaded_session_content_hash = None;
         self.selected_shot_id = None;
         self.aggregated_cache_key = None;
         match fs::read_to_string(path) {
             Ok(raw) => match serde_json::from_str::<AiCoachSessionReport>(&raw) {
                 Ok(mut report) => {
+                    self.loaded_session_stamp =
+                        crate::gui::diagnosis_card::SessionFileStamp::from_path(path);
+                    self.loaded_session_content_hash = Some(
+                        crate::gui::diagnosis_card::hash_file_bytes(raw.as_bytes()),
+                    );
+                    self.loaded_session_refresh_seq = self.sessions_refresh_seq;
                     let max_shots = report
                         .session_meta
                         .integrity_check
@@ -2611,6 +2666,7 @@ impl KovaaksCoachApp {
                                     self.selected_session_path.as_deref(),
                                     &self.sessions,
                                     None,
+                                    self.sessions_index_gen,
                                 ) {
                                     let jump_ctx = crate::gui::diagnosis_card::DiagnosisJumpContext {
                                         report: base_report,
@@ -3187,6 +3243,8 @@ impl KovaaksCoachApp {
                             if !sel.exists() {
                                 selected_deleted = true;
                                 self.selected_session_path = None;
+                                self.loaded_session_stamp = None;
+                                self.loaded_session_content_hash = None;
                                 self.current_report = None;
                                 self.current_replay = None;
                                 self.replay_error = None;

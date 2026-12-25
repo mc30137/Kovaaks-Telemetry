@@ -3835,3 +3835,127 @@ fn tray_no_activate_wake_keeps_wave4f_first_time_reveal_suspended() {
     assert_eq!(harness.app.history_shell.f1_reveal.clock.elapsed, 0.0);
     let _ = fs::remove_dir_all(&sessions_dir);
 }
+
+#[test]
+fn same_path_overwrite_invalidates_session_diagnosis_cache_and_reloads_report() {
+    let sessions_dir = std::env::temp_dir().join(format!(
+        "kovaaks_diag_overwrite_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&sessions_dir);
+    fs::create_dir_all(&sessions_dir).unwrap();
+
+    let make_report = |early_pct: f32| {
+        let mut r = AiCoachSessionReport {
+            schema_version: "1.0.0".to_string(),
+            ..Default::default()
+        };
+        r.session_meta.scenario_name = "1wall 6targets small".to_string();
+        r.session_meta.scenario_hash = "same_hash_08".to_string();
+        r.session_meta.timestamp_utc = "2026-12-25T12:00:00Z".to_string();
+        r.session_meta.duration_sec = 60.0;
+        r.session_meta.fov_horizontal = 103.0;
+        r.session_meta.sensitivity = Some(crate::types::SensitivityMeta {
+            dpi: 800,
+            cm_per_360: 35.0,
+            ..Default::default()
+        });
+        r.session_meta.integrity_check.perf_file_matched = true;
+        r.session_meta.integrity_check.official_shots_fired = 40;
+        r.session_meta.integrity_check.telemetry_shots_fired = 40;
+        r.session_meta.integrity_check.official_shots_hit = 20;
+        r.session_meta.integrity_check.telemetry_shots_hit = 20;
+        r.session_meta.integrity_check.official_score = 800.0;
+        r.accuracy_heatmap.coordinate_system =
+            "view_aligned_target_plane_normalized_uv".to_string();
+        r.shot_events = (0..40u32)
+            .map(|i| {
+                let is_hit = i % 2 == 0;
+                ShotEventRecord {
+                    shot_id: i + 1,
+                    t_ms: 1000.0 + i as f64 * 1400.0,
+                    is_hit,
+                    flick_angle_deg: 10.0,
+                    direction_sector: "E".to_string(),
+                    path_eff: 0.9,
+                    miss_timing_kind: if !is_hit && early_pct >= 50.0 {
+                        if i < 24 {
+                            "EARLY_CLICK"
+                        } else {
+                            "TRAJECTORY_MISS"
+                        }
+                    } else if !is_hit {
+                        "TRAJECTORY_MISS"
+                    } else {
+                        ""
+                    }
+                    .to_string(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        if early_pct >= 50.0 {
+            r.flick_kinetics.miss_timing_breakdown = crate::types::MissTimingBreakdown {
+                total_misses_analyzed: 20,
+                early_click_pct: early_pct,
+                trajectory_miss_pct: 100.0 - early_pct,
+                avg_early_lead_ms: 25.0,
+                ..Default::default()
+            };
+        }
+        r
+    };
+
+    let cur_path = sessions_dir.join("current.json");
+    fs::write(&cur_path, serde_json::to_vec(&make_report(0.0)).unwrap()).unwrap();
+
+    let ctx = egui::Context::default();
+    let shared = Arc::new(Mutex::new(AppSharedState::default()));
+    let mut app = KovaaksCoachApp::new_with_ctx(&ctx, shared, sessions_dir.clone());
+    app.official_history.clear();
+    app.settings.include_official_history = false;
+    assert_eq!(app.selected_session_path.as_deref(), Some(cur_path.as_path()));
+    assert!(app.sessions_index_gen > 0);
+
+    let gen1 = app.sessions_index_gen;
+    let rep1 = app.current_report.as_ref().unwrap().clone();
+    let d1 = app
+        .session_diagnosis
+        .get_or_compute(&rep1, Some(&cur_path), &app.sessions, None, gen1)
+        .expect("no prior runs -> completes immediately");
+    assert!(
+        !d1.primary_findings
+            .iter()
+            .any(|f| f.code == crate::diagnosis::DiagnosisCode::EarlyClickDominance)
+    );
+
+    // Refresh with NO file change -> generation unchanged and cache still warm.
+    app.refresh_sessions();
+    assert_eq!(app.sessions_index_gen, gen1);
+    let rep1_again = app.current_report.as_ref().unwrap().clone();
+    assert!(app
+        .session_diagnosis
+        .get_or_compute(&rep1_again, Some(&cur_path), &app.sessions, None, app.sessions_index_gen)
+        .is_some());
+
+    // Overwrite the SAME path in-place (same timestamp_utc & scenario_hash, new shot evidence).
+    fs::write(&cur_path, serde_json::to_vec(&make_report(60.0)).unwrap()).unwrap();
+    app.refresh_sessions();
+    assert_eq!(app.selected_session_path.as_deref(), Some(cur_path.as_path()));
+    assert_ne!(app.sessions_index_gen, gen1);
+
+    let rep2 = app.current_report.as_ref().unwrap().clone();
+    assert_eq!(rep2.flick_kinetics.miss_timing_breakdown.early_click_pct, 60.0);
+    let d2 = app
+        .session_diagnosis
+        .get_or_compute(&rep2, Some(&cur_path), &app.sessions, None, app.sessions_index_gen)
+        .expect("no prior runs -> completes immediately");
+    assert!(
+        d2.primary_findings
+            .iter()
+            .any(|f| f.code == crate::diagnosis::DiagnosisCode::EarlyClickDominance),
+        "after same-path overwrite + refresh, diagnosis must reflect new evidence"
+    );
+
+    let _ = fs::remove_dir_all(&sessions_dir);
+}

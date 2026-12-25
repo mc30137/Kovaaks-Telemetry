@@ -992,11 +992,11 @@ fn check_firing_timing_and_slip(
             Some(k)
         } else { None };
         if let Some(k) = count {
-            BilingualText::new(format!("{n} 次可判定空枪中有 {k} 次{zh}。"),
-                format!("{k} of {n} classified misses were {en}."))
+            BilingualText::new(format!("{n} 次可判定空枪中有 {k} 次{zh}"),
+                format!("{k} of {n} classified misses were {en}"))
         } else {
-            BilingualText::new(format!("{n} 次可判定空枪中，记录的{zh}比例为 {pct:.1}%（未保存精确次数）。"),
-                format!("{pct:.1}% of {n} classified misses were marked {en}; exact count unavailable."))
+            BilingualText::new(format!("{n} 次可判定空枪中，记录的{zh}比例为 {pct:.1}%（未保存精确次数）"),
+                format!("{pct:.1}% of {n} classified misses were marked {en}; exact count unavailable"))
         }
     };
     if b.total_misses_analyzed < config.miss_timing_min_analyzed {

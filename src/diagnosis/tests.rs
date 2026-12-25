@@ -654,7 +654,7 @@ fn ui_pages_beyond_forty_rejected_files_and_matches_offline_engine() {
     let ui = loop {
         reads += 1;
         assert!(reads <= entries.len() + 1);
-        if let Some(r) = cache.get_or_compute(&current, None, &entries, None) {
+        if let Some(r) = cache.get_or_compute(&current, None, &entries, None, 1) {
             break r.clone();
         }
     };
@@ -701,9 +701,9 @@ fn ui_prefilters_only_known_ineligible_metadata_and_matches_offline() {
     let mut cache = SessionDiagnosisCache::default();
     // 36 份仅凭头部即可排除；6 份未知 mid-run sensitivity 仍需完整核验；
     // 5 份合格。每次最多 4 次读盘，11 份应在第 3 次更新结束。
-    assert!(cache.get_or_compute(&current, None, &entries, None).is_none());
-    assert!(cache.get_or_compute(&current, None, &entries, None).is_none());
-    let ui = cache.get_or_compute(&current, None, &entries, None).unwrap();
+    assert!(cache.get_or_compute(&current, None, &entries, None, 1).is_none());
+    assert!(cache.get_or_compute(&current, None, &entries, None, 1).is_none());
+    let ui = cache.get_or_compute(&current, None, &entries, None, 1).unwrap();
     assert_eq!(ui.history_comparison.as_ref().unwrap().comparable_runs, 5);
     assert_eq!(*ui, round2_diag(&current, &history));
 }
@@ -960,6 +960,91 @@ fn early_click_shows_exact_numerators_even_below_majority() {
             .contains(&format!("{n} 次可判定空枪中有 {k} 次早按")));
         assert!(f.headline.en.contains(&format!("{k} of {n}")) && !f.headline.en.contains("Most"));
     }
+}
+
+#[test]
+fn early_and_late_click_summary_has_no_double_period() {
+    for (kind, pct_early, pct_late, exact_tags, expected_code) in [
+        ("EARLY_CLICK", 50.0_f32, 0.0_f32, true, DiagnosisCode::EarlyClickDominance),
+        ("EARLY_CLICK", 50.3_f32, 0.0_f32, false, DiagnosisCode::EarlyClickDominance),
+        ("LATE_CLICK", 0.0_f32, 50.0_f32, true, DiagnosisCode::LateClickDominance),
+        ("LATE_CLICK", 0.0_f32, 50.3_f32, false, DiagnosisCode::LateClickDominance),
+    ] {
+        let mut current = round2_report("1704067200");
+        current.shot_events = make_steady_click_shots(100, 2);
+        if exact_tags {
+            for (j, s) in current
+                .shot_events
+                .iter_mut()
+                .filter(|s| !s.is_hit)
+                .take(10)
+                .enumerate()
+            {
+                s.miss_timing_kind = if j < 5 { kind } else { "TRAJECTORY_MISS" }.into();
+            }
+        }
+        current.session_meta.integrity_check.official_shots_hit = 50;
+        current.session_meta.integrity_check.telemetry_shots_hit = 50;
+        current.flick_kinetics.miss_timing_breakdown = MissTimingBreakdown {
+            total_misses_analyzed: 10,
+            early_click_pct: pct_early,
+            late_click_pct: pct_late,
+            ..Default::default()
+        };
+        let d = round2_diag(&current, &[]);
+        let f = all_findings(&d)
+            .find(|f| f.code == expected_code)
+            .expect("expected click timing finding");
+        assert!(!f.headline.zh.ends_with('。'), "unexpected trailing zh period: {}", f.headline.zh);
+        assert!(!f.headline.en.ends_with('.'), "unexpected trailing en period: {}", f.headline.en);
+        assert!(!d.summary_line.zh.contains("。。"), "double zh period: {}", d.summary_line.zh);
+        assert!(!d.summary_line.zh.contains("。；"), "double zh punctuation: {}", d.summary_line.zh);
+        assert!(!d.summary_line.en.contains(".."), "double en period: {}", d.summary_line.en);
+        assert!(!d.summary_line.en.contains(".;"), "double en punctuation: {}", d.summary_line.en);
+    }
+
+    // Also verify the "finding + strength" summary separator path has no double punctuation.
+    let mut current = round2_report("2026-12-25T12:00:00Z");
+    current.shot_events = make_steady_click_shots(100, 2);
+    for (j, s) in current
+        .shot_events
+        .iter_mut()
+        .filter(|s| !s.is_hit)
+        .take(10)
+        .enumerate()
+    {
+        s.miss_timing_kind = if j < 5 {
+            "EARLY_CLICK"
+        } else {
+            "TRAJECTORY_MISS"
+        }
+        .into();
+    }
+    current.session_meta.integrity_check.official_shots_hit = 50;
+    current.session_meta.integrity_check.telemetry_shots_hit = 50;
+    current.session_meta.integrity_check.official_score = 999.0;
+    current.flick_kinetics.miss_timing_breakdown = MissTimingBreakdown {
+        total_misses_analyzed: 10,
+        early_click_pct: 50.0,
+        ..Default::default()
+    };
+    let prior: Vec<_> = (0..6)
+        .map(|i| {
+            let mut r = round2_report(&format!("2026-12-24T12:0{i}:00Z"));
+            r.session_meta.integrity_check.official_score = 700.0 + i as f32 * 5.0;
+            r
+        })
+        .collect();
+    let d = round2_diag(&current, &prior);
+    let summary_with_strength = ranking::build_summary_line(
+        d.gate.status,
+        &d.primary_findings,
+        &d.strengths,
+    );
+    assert!(!summary_with_strength.zh.contains("。。"));
+    assert!(!summary_with_strength.zh.contains("。；"));
+    assert!(!summary_with_strength.en.contains(".."));
+    assert!(!summary_with_strength.en.contains(".;"));
 }
 
 #[test]

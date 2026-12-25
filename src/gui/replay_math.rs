@@ -855,14 +855,51 @@ impl ReplaySequence {
             let t = (s.t_ms - offset) as f32;
             return (0.0..=self.duration_ms as f32).contains(&t).then_some(t);
         }
-        if self.is_truncated_window {
+        if self.is_truncated_window
+            || self.source_start_ms.unwrap_or(0) > 0
+            || !report.shot_events.is_empty()
+            || report.is_beam_tracking_session
+        {
             return None;
         }
-        self.events
-            .iter()
-            .filter(|e| matches!(e.event_kind, 0 | 1))
-            .nth(id.checked_sub(1)? as usize)
-            .map(|e| e.t_offset_ms as f32)
+        let ic = &report.session_meta.integrity_check;
+        if ic.frame_analysis_unavailable() || ic.opening_baseline_compensated_fired > 0 {
+            return None;
+        }
+        if !self.scenario_name.is_empty()
+            && !report.session_meta.scenario_name.is_empty()
+            && crate::gui::data::normalize_scenario_key(&self.scenario_name)
+                != crate::gui::data::normalize_scenario_key(&report.session_meta.scenario_name)
+        {
+            return None;
+        }
+        let expected_shots = if ic.official_shots_fired > 0 && ic.telemetry_shots_fired > 0 {
+            if ic.official_shots_fired != ic.telemetry_shots_fired {
+                return None;
+            }
+            ic.official_shots_fired
+        } else {
+            ic.official_shots_fired.max(ic.telemetry_shots_fired)
+        };
+        if expected_shots == 0 {
+            return None;
+        }
+        let mut prev_t: Option<u32> = None;
+        let mut shot_count: u32 = 0;
+        let mut target_t: Option<f32> = None;
+        for ev in self.events.iter().filter(|e| matches!(e.event_kind, 0 | 1)) {
+            if prev_t.is_some_and(|p| ev.t_offset_ms < p) || ev.t_offset_ms > self.duration_ms {
+                return None;
+            }
+            prev_t = Some(ev.t_offset_ms);
+            shot_count = shot_count.saturating_add(1);
+            if shot_count == id {
+                target_t = Some(ev.t_offset_ms as f32);
+            }
+        }
+        (shot_count == expected_shots)
+            .then_some(target_t)
+            .flatten()
     }
 
 /// 将整局秒级窗口 `[start_sec, end_sec]` 映射到当前回放侧车的局部毫秒区间。
@@ -2383,5 +2420,130 @@ mod tests {
         )
         .unwrap();
         assert!(tx2 > 5.0);
+    }
+
+    fn make_fallback_test_replay(
+        events: Vec<ReplayCombatEvent>,
+        is_truncated_window: bool,
+        source_start_ms: Option<u32>,
+    ) -> ReplaySequence {
+        ReplaySequence::build(&SessionReplayData {
+            source_start_ms,
+            replay_version: REPLAY_SCHEMA_VERSION.to_string(),
+            scenario_name: "1wall 6targets small".to_string(),
+            session_start_utc_ms: 0,
+            duration_ms: 3000,
+            base_interval_ms: 8,
+            cam_origin_cm: [0, 0, 100],
+            cam_keys: vec![(0, [0, 0, 100])],
+            target_catalog: vec![catalog_entry(1, [1000, 0, 100])],
+            frames: vec![
+                ReplayFrameTuple(0, 0, 0, 1, vec![1], vec![]),
+                ReplayFrameTuple(1500, 0, 0, 1, vec![], vec![]),
+                ReplayFrameTuple(1500, 0, 0, 1, vec![], vec![]),
+            ],
+            events,
+            is_truncated_window,
+            map_boxes: vec![],
+            count_timeline: None,
+        })
+    }
+
+    fn make_ev(t_offset_ms: u32, event_kind: u8) -> ReplayCombatEvent {
+        ReplayCombatEvent {
+            t_offset_ms,
+            event_kind,
+            target_uid: 1,
+            plane_du_mm: 0,
+            plane_dv_mm: 0,
+            pitch_centi_deg: 0,
+            yaw_centi_deg: 0,
+        }
+    }
+
+    fn make_fallback_test_report(official_fired: u32, telemetry_fired: u32) -> crate::types::AiCoachSessionReport {
+        let mut r = crate::types::AiCoachSessionReport::default();
+        r.session_meta.scenario_name = "1wall 6targets small".to_string();
+        r.session_meta.duration_sec = 3.0;
+        r.session_meta.integrity_check.official_shots_fired = official_fired;
+        r.session_meta.integrity_check.telemetry_shots_fired = telemetry_fired;
+        r
+    }
+
+    #[test]
+    fn test_shot_time_ms_fallback_allows_complete_continuous_non_truncated_sidecar() {
+        let seq = make_fallback_test_replay(
+            vec![
+                make_ev(400, 1),
+                make_ev(420, 2), // kill event interleaved; ignored for shot indexing
+                make_ev(1100, 0),
+                make_ev(2200, 1),
+            ],
+            false,
+            None,
+        );
+        let rep = make_fallback_test_report(3, 3);
+        assert_eq!(seq.shot_time_ms(1, &rep), Some(400.0));
+        assert_eq!(seq.shot_time_ms(2, &rep), Some(1100.0));
+        assert_eq!(seq.shot_time_ms(3, &rep), Some(2200.0));
+        assert_eq!(seq.shot_time_ms(4, &rep), None);
+        assert_eq!(seq.shot_time_ms(0, &rep), None);
+    }
+
+    #[test]
+    fn test_shot_time_ms_fallback_rejects_truncated_trimmed_or_non_continuous_sidecar() {
+        let full_events = vec![make_ev(400, 1), make_ev(1100, 0), make_ev(2200, 1)];
+        let rep = make_fallback_test_report(3, 3);
+
+        // Truncated window
+        let truncated = make_fallback_test_replay(full_events.clone(), true, None);
+        assert_eq!(truncated.shot_time_ms(2, &rep), None);
+
+        // Trimmed prefix with non-zero source_start_ms even if is_truncated_window == false
+        let trimmed = make_fallback_test_replay(full_events.clone(), false, Some(500));
+        assert_eq!(trimmed.shot_time_ms(2, &rep), None);
+
+        // Missing event (only 2 shot events while report says 3)
+        let missing_ev = make_fallback_test_replay(vec![make_ev(400, 1), make_ev(1100, 0)], false, None);
+        assert_eq!(missing_ev.shot_time_ms(2, &rep), None);
+
+        // Non-monotonic timestamps
+        let out_of_order = make_fallback_test_replay(
+            vec![make_ev(400, 1), make_ev(1500, 0), make_ev(1200, 1)],
+            false,
+            None,
+        );
+        assert_eq!(out_of_order.shot_time_ms(2, &rep), None);
+
+        // Report already carries shot_events without requested shot_id (gap [1, 2, 4], query 3)
+        let valid_seq = make_fallback_test_replay(full_events.clone(), false, None);
+        let mut rep_with_gap = make_fallback_test_report(3, 3);
+        for (id, t_ms) in [(1, 400.0), (2, 1100.0), (4, 2200.0)] {
+            rep_with_gap.shot_events.push(crate::types::ShotEventRecord {
+                shot_id: id,
+                t_ms,
+                ..Default::default()
+            });
+        }
+        assert_eq!(valid_seq.shot_time_ms(3, &rep_with_gap), None);
+        assert_eq!(valid_seq.shot_time_ms(4, &rep_with_gap), Some(2200.0));
+
+        // Opening baseline compensated shots shift indices
+        let mut rep_comp = make_fallback_test_report(3, 3);
+        rep_comp.session_meta.integrity_check.opening_baseline_compensated_fired = 1;
+        assert_eq!(valid_seq.shot_time_ms(2, &rep_comp), None);
+
+        // Incomplete frame data or pause detected
+        let mut rep_inc = make_fallback_test_report(3, 3);
+        rep_inc.session_meta.integrity_check.incomplete_frame_data = true;
+        assert_eq!(valid_seq.shot_time_ms(2, &rep_inc), None);
+
+        let mut rep_pause = make_fallback_test_report(3, 3);
+        rep_pause.session_meta.integrity_check.pause_detected = true;
+        assert_eq!(valid_seq.shot_time_ms(2, &rep_pause), None);
+
+        // Zero expected shots (cannot verify completeness)
+        let rep_zero = make_fallback_test_report(0, 0);
+        assert_eq!(valid_seq.shot_time_ms(2, &rep_zero), None);
     }
 }
