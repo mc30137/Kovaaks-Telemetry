@@ -1267,13 +1267,10 @@ pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, St
         ..Default::default()
     };
 
+    // Publish shared modules first, then their entry points, then the instructions which
+    // reference them. Each replacement is atomic and backed up; avoid a newly launched Agent
+    // observing a new entry point before its dependency exists.
     for (name, content) in [
-        ("AGENTS.md", TPL_AGENTS_MD),
-        ("CLAUDE.md", TPL_CLAUDE_MD),
-        ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
-        ("RESEARCH_PROTOCOL.md", TPL_RESEARCH_PROTOCOL_MD),
-        ("ac_brief.py", TPL_AC_BRIEF_PY),
-        ("training_goals.py", TPL_TRAINING_GOALS_PY),
         ("route3_evidence.py", TPL_ROUTE3_EVIDENCE_PY),
         ("route3_replay.py", TPL_ROUTE3_REPLAY_PY),
         ("route3_sensitivity.py", TPL_ROUTE3_SENSITIVITY_PY),
@@ -1282,8 +1279,14 @@ pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, St
         ("sce_parser.py", TPL_SCE_PARSER_PY),
         ("sources.py", TPL_SOURCES_PY),
         ("recorder.py", TPL_RECORDER_PY),
+        ("ac_brief.py", TPL_AC_BRIEF_PY),
+        ("training_goals.py", TPL_TRAINING_GOALS_PY),
         ("make-brief.bat", TPL_MAKE_BRIEF_BAT),
         ("recorder_ctl.bat", TPL_RECORDER_CTL_BAT),
+        ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
+        ("RESEARCH_PROTOCOL.md", TPL_RESEARCH_PROTOCOL_MD),
+        ("AGENTS.md", TPL_AGENTS_MD),
+        ("CLAUDE.md", TPL_CLAUDE_MD),
     ] {
         let (created, updated) = super::coach_workspace::refresh_managed(
             &ai_coach_dir.join(name), content.as_bytes(), &ai_coach_dir.join("template_backups"),

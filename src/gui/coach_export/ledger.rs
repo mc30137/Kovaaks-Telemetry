@@ -131,6 +131,18 @@ fn read_manifest_for_write(path: &Path) -> Result<Value, String> {
     {
         return Err("导出清单格式或版本不明，保留原文件".into());
     }
+    let text_fields = [
+        "session_key",
+        "scenario_name",
+        "date_day",
+        "exported_rel_path",
+        "replay_rel_path",
+        "replay_tier",
+        "exported_at",
+        "analyzed_at",
+        "summary",
+        "file",
+    ];
     if let Some(rows) = value.get("sessions").and_then(Value::as_array) {
         // Old string-only manifests are recognized, preserved in a backup before regeneration.
         if rows.iter().any(|row| {
@@ -146,6 +158,22 @@ fn read_manifest_for_write(path: &Path) -> Result<Value, String> {
         }) {
             return Err("导出清单存在无法识别的历史记录，保留原文件".into());
         }
+    }
+    if value
+        .get("sessions")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                text_fields
+                    .iter()
+                    .any(|f| row.get(*f).is_some_and(|v| !v.is_null() && !v.is_string()))
+                    || row
+                        .get("analyzed")
+                        .is_some_and(|v| !v.is_null() && !v.is_boolean())
+            })
+        })
+    {
+        return Err("导出清单有异常的已有字段，保留原文件".into());
     }
     Ok(value)
 }
@@ -179,8 +207,12 @@ fn protect_custom_manifest(path: &Path, value: &Value) -> Result<(), String> {
             .and_then(Value::as_array)
             .is_some_and(|rows| {
                 rows.iter().any(|row| {
-                    row.as_object()
-                        .is_none_or(|obj| obj.keys().any(|k| !row_keys.contains(&k.as_str())))
+                    row.as_object().is_none_or(|obj| {
+                        obj.iter().any(|(k, v)| {
+                            !row_keys.contains(&k.as_str())
+                                || (v.is_null() && k != "replay_tier" && k != "replay_rel_path")
+                        })
+                    })
                 })
             });
     if !custom {
@@ -666,6 +698,10 @@ fn manifest_upgrade_preserves_custom_and_refuses_bad_rows() {
         .unwrap()
         .any(|d| fs::read(d.unwrap().path()).unwrap() == custom));
     let bad = b"{\"schema_version\":1,\"sessions\":[42]}";
+    fs::write(&path, bad).unwrap();
+    assert!(coach_state_for_write(dir.path()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bad);
+    let bad=b"{\"schema_version\":1,\"sessions\":[{\"session_key\":\"old.json\",\"summary\":{\"personal\":1}}]}";
     fs::write(&path, bad).unwrap();
     assert!(coach_state_for_write(dir.path()).is_err());
     assert_eq!(fs::read(&path).unwrap(), bad);

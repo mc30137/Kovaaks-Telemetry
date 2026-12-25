@@ -516,6 +516,7 @@ pub(super) struct Controller {
     raw: Vec<u8>,
     sequence: Option<u64>,
     last_poll: Option<Instant>,
+    attempted_sequence: Option<u64>,
     next_deadline: Option<u64>,
     pub(super) show_history: bool,
 }
@@ -536,7 +537,7 @@ impl Controller {
         }
         let now = now_ms();
         let deadline_due = self.next_deadline.is_some_and(|end| now > end);
-        if self.sequence == Some(sequence)
+        if self.attempted_sequence == Some(sequence)
             && self
                 .last_poll
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
@@ -544,6 +545,7 @@ impl Controller {
             return;
         }
         self.last_poll = Some(Instant::now());
+        self.attempted_sequence = Some(sequence);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -848,6 +850,15 @@ mod tests {
         controller.poll(dir.path(), &sessions, 3);
         assert_eq!(fs::read(&path).unwrap(), invalid);
         assert!(controller.error.is_some());
+        fs::write(&path, &bytes).unwrap();
+        controller.poll(dir.path(), &sessions, 3);
+        assert!(
+            controller.error.is_some(),
+            "same failed sequence must not spin each frame"
+        );
+        controller.last_poll = Some(Instant::now() - Duration::from_secs(2));
+        controller.poll(dir.path(), &sessions, 3);
+        assert!(controller.error.is_none());
     }
     #[test]
     fn malformed_contract_refused() {

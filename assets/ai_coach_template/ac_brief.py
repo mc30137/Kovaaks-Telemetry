@@ -1272,6 +1272,15 @@ def _mark_coach_state_analyzed(session_keys: List[str], summary: str) -> Tuple[i
     if "sessions" in manifest and (not isinstance(manifest["sessions"], list)
                                    or any(not isinstance(item, dict) and (not isinstance(item, str) or not item.strip()) for item in manifest["sessions"])):
         raise ValueError("导出清单格式异常，保留原文件")
+    for item in manifest.get("sessions", []):
+        if isinstance(item, dict):
+            if not any(isinstance(item.get(k),str) and item[k].strip()
+                       for k in ("session_key","exported_rel_path","file")) or any(
+                    item.get(k) is not None and not isinstance(item[k],str)
+                    for k in ("session_key","scenario_name","date_day","exported_rel_path","replay_rel_path",
+                              "replay_tier","exported_at","analyzed_at","summary","file")) or (
+                    item.get("analyzed") is not None and type(item["analyzed"]) is not bool):
+                raise ValueError("导出清单已有记录字段异常，保留原文件")
     ledger_path = Path(COACH_STATE_FILE)
     raw = _strict_object(ledger_path)
     # 旧格式归一化可能折叠标识或 false 标记；保存精确原字节，便于恢复。
