@@ -1,5 +1,6 @@
 pub mod analytics;
 pub mod collector;
+pub mod diagnosis;
 pub mod exporter;
 pub mod gui;
 pub mod math;
