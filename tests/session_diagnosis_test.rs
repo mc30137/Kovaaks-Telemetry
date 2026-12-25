@@ -188,3 +188,149 @@ fn validate_real_sessions_corpus_from_env() {
     println!("primary_code_counts={code_counts:?}");
     println!("strength_code_counts={strength_counts:?}");
 }
+
+/// 导出真实 150 局脱敏/本地中文诊断案例集（仅在同时设置 KOVAAKS_REAL_SESSIONS_DIR 与 KOVAAKS_CASEBOOK_OUT 时运行）。
+/// 输出目标必须位于公开仓外部，严禁提交真实个人数据。
+#[test]
+#[ignore]
+fn export_real_corpus_chinese_casebook_from_env() {
+    let dir = std::env::var("KOVAAKS_REAL_SESSIONS_DIR")
+        .expect("请设置 KOVAAKS_REAL_SESSIONS_DIR");
+    let out_path = std::env::var("KOVAAKS_CASEBOOK_OUT")
+        .expect("请设置 KOVAAKS_CASEBOOK_OUT（须位于公开仓外）");
+
+    let mut files = Vec::new();
+    collect_report_files(Path::new(&dir), &mut files);
+    let mut reports: Vec<AiCoachSessionReport> = files
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .filter_map(|raw| serde_json::from_str::<AiCoachSessionReport>(&raw).ok())
+        .collect();
+    reports.sort_by(|a, b| a.session_meta.timestamp_utc.cmp(&b.session_meta.timestamp_utc));
+
+    let mut success_cases = Vec::new();
+    let mut borderline_cases = Vec::new();
+    let mut abstained_cases = Vec::new();
+    let mut peak_cases = Vec::new();
+
+    for i in 0..reports.len() {
+        let prior: Vec<&AiCoachSessionReport> = reports[..i].iter().collect();
+        let r = &reports[i];
+        let d = diagnose_session(&DiagnosisInput {
+            report: r,
+            history_reports: &prior,
+            perf_run: None,
+            prior_perf_runs: &[],
+        });
+
+        let entry = (i, r.clone(), d);
+        if entry.2.gate.status == GateStatus::Abstained {
+            if abstained_cases.len() < 4 {
+                abstained_cases.push(entry);
+            }
+        } else if entry.2.gate.status == GateStatus::Trusted && !entry.2.primary_findings.is_empty()
+        {
+            if success_cases.len() < 5 {
+                success_cases.push(entry);
+            }
+        } else if entry
+            .2
+            .strengths
+            .iter()
+            .any(|s| format!("{:?}", s.code) == "PeakPerformanceStretch")
+            && peak_cases.len() < 4
+        {
+            peak_cases.push(entry);
+        } else if entry.2.gate.status == GateStatus::LimitedEvidence
+            && !entry.2.abstentions.is_empty()
+            && borderline_cases.len() < 4
+        {
+            borderline_cases.push(entry);
+        }
+    }
+
+    let mut md = String::new();
+    md.push_str("# 真实 150 局本局自动诊断中文案例审阅集（本地私有，禁入公开仓）\n\n");
+    md.push_str(&format!("- 样本总数：{}\n\n", reports.len()));
+
+    let write_group = |md: &mut String, title: &str, items: &[(usize, AiCoachSessionReport, kovaaks_telemetry::diagnosis::DiagnosisReport)]| {
+        md.push_str(&format!("## {title}\n\n"));
+        for (idx, r, d) in items {
+            let ic = &r.session_meta.integrity_check;
+            md.push_str(&format!(
+                "### 案例 #{idx}：`{}`（{}，{:.1}s，分 {:.1}，命中率 {:.1}%，门禁 `{:?}`，机制 `{:?}`）\n",
+                r.session_meta.scenario_name,
+                r.session_meta.timestamp_utc,
+                r.session_meta.duration_sec,
+                ic.official_score,
+                r.overall_summary.accuracy_pct,
+                d.gate.status,
+                d.mechanism
+            ));
+            md.push_str(&format!("- **一句话总结**：{}\n", d.summary_line.zh));
+            if let Some(hc) = &d.history_comparison {
+                md.push_str(&format!(
+                    "- **历史基线**：可比局 {}（就绪={}，中位分 {:?}）\n",
+                    hc.comparable_runs, hc.baseline_ready, hc.score_median
+                ));
+            }
+            if !d.gate.reasons.is_empty() {
+                md.push_str("- **门禁说明**：\n");
+                for rs in &d.gate.reasons {
+                    md.push_str(&format!("  - {}\n", rs.zh));
+                }
+            }
+            for f in &d.primary_findings {
+                md.push_str(&format!(
+                    "- **[核心结论 `{:?}` / `{:?}`]** {}\n  - 观测文案：{}\n",
+                    f.code, f.epistemic, f.headline.zh, f.observation.zh
+                ));
+                if let Some(s) = &f.suggestion {
+                    md.push_str(&format!(
+                        "  - 训练建议：{}（验证：{}）\n",
+                        s.drill_action.zh, s.verification_method.zh
+                    ));
+                }
+                for ev in &f.evidence {
+                    md.push_str(&format!(
+                        "  - 原始证据：`{}` 实测={:.2}{} / 基线={:?} / n={} / 区间={:?} / 枪号={:?}\n",
+                        ev.metric_key, ev.observed_value, ev.unit, ev.baseline_value, ev.sample_size, ev.time_range, ev.example_shot_ids
+                    ));
+                }
+            }
+            for s in &d.strengths {
+                md.push_str(&format!(
+                    "- **[真实亮点 `{:?}` / `{:?}`]** {}\n  - 观测文案：{}\n",
+                    s.code, s.epistemic, s.headline.zh, s.observation.zh
+                ));
+                for ev in &s.evidence {
+                    md.push_str(&format!(
+                        "  - 原始证据：`{}` 实测={:.2}{} / 基线={:?} / n={} / 区间={:?}\n",
+                        ev.metric_key, ev.observed_value, ev.unit, ev.baseline_value, ev.sample_size, ev.time_range
+                    ));
+                }
+            }
+            if !d.abstentions.is_empty() {
+                let topics: Vec<String> = d
+                    .abstentions
+                    .iter()
+                    .map(|a| format!("{}（{}）", a.topic, a.reason.zh))
+                    .collect();
+                md.push_str(&format!("- **弃权维度**：{}\n", topics.join("；")));
+            }
+            md.push('\n');
+        }
+    };
+
+    write_group(&mut md, "一、典型成功案例（Trusted + 有核心结论）", &success_cases);
+    write_group(&mut md, "二、高光区间案例（PeakPerformanceStretch 专项审查）", &peak_cases);
+    write_group(&mut md, "三、边界案例（LimitedEvidence 旧版缺字段/部分弃权）", &borderline_cases);
+    write_group(&mut md, "四、弃权案例（Abstained 完整性/时长/暂停拦截）", &abstained_cases);
+
+    let out = Path::new(&out_path);
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent).expect("创建私有案例输出目录失败");
+    }
+    fs::write(out, md).expect("写入中文案例集失败");
+    println!("casebook_written={out_path}");
+}
