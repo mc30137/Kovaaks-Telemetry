@@ -5,14 +5,17 @@ use crate::collector::perf_watcher::PerfDecodedRun;
 use crate::gui::data::is_beam_tick_session;
 use crate::types::{AiCoachSessionReport, ShotEventRecord};
 
-use super::baseline::HistoryBaseline;
+use super::baseline::{best_grid_hit_window, HistoryBaseline};
 use super::gate::{has_verified_perf_timeline, is_discrete_click_mechanism};
 use super::schema::{
     AbstentionNotice, ActionSuggestion, BilingualText, DiagnosisCode, DiagnosisConfig,
     DiagnosisFinding, DiagnosisInput, EpistemicLevel, FindingPolarity, FindingSeverity,
     MechanismProfile, MetricTrace, ScoreAttribution, ScoreContributorItem, TimeRangeSec,
 };
-use super::stats::{active_fire_rate_from_times, mad, median, quantile, two_proportion_test};
+use super::stats::{
+    active_fire_rate_from_times, bonferroni_z_one_sided, mad, median,
+    median_inter_shot_interval_ms, poisson_window_rate_z, quantile, two_proportion_test,
+};
 
 /// 收集时间轴、正反馈与分数归因相关的全部结论
 pub fn evaluate_temporal_and_attribution(
@@ -40,7 +43,7 @@ pub fn evaluate_temporal_and_attribution(
     if discrete {
         check_opening_discrete(report, &shots, baseline, config, findings, abstentions);
         check_halves_discrete(report, &shots, baseline, config, findings, abstentions);
-        check_peak_stretch_discrete(report, &shots, findings);
+        check_peak_stretch_discrete(report, &shots, baseline, findings);
     } else if has_verified_perf_timeline(perf_run) {
         if let Some(perf) = perf_run {
             check_opening_perf(perf, config, findings, abstentions);
@@ -106,14 +109,21 @@ fn check_opening_discrete(
     let settle_sec = estimate_settle_time_sec(shots, whole_acc - 2.0, 6);
 
     let recurring_ratio = if baseline.baseline_ready && baseline.open_minus_rest_pp.len() >= config.min_baseline_runs {
-        let neg = baseline.open_minus_rest_pp.iter().filter(|v| **v < 0.0).count();
+        let neg = baseline
+            .open_minus_rest_pp
+            .iter()
+            .filter(|v| **v <= -config.opening_drop_history_pp)
+            .count();
         Some(neg as f64 / baseline.open_minus_rest_pp.len() as f64)
     } else {
         None
     };
 
-    let strong_single = test.diff_pct <= -config.opening_drop_strong_pp && test.z_score <= -config.z_threshold;
+    let strong_single =
+        test.diff_pct <= -config.opening_drop_strong_pp && test.z_score <= -config.z_threshold;
+    // 历史复发路径必须显著高于随机噪声：本局满足 Z 检验且 ≥60% 历史局出现明显开局负偏（而非仅 < 0）
     let recurring_match = test.diff_pct <= -config.opening_drop_history_pp
+        && test.z_score <= -1.65
         && recurring_ratio.is_some_and(|r| r >= 0.60);
 
     if strong_single || recurring_match {
@@ -152,7 +162,7 @@ fn check_opening_discrete(
             ),
             observation: BilingualText::new(
                 format!(
-                    "前 {:.0} 秒命中率 {:.1}%（{}/{}），之后为 {:.1}%（{}/{}），差值 {:+.1} pp{settle_zh}{hist_note_zh}。",
+                    "前 {:.0} 秒命中率 {:.1}%（{}/{}），之后为 {:.1}%（{}/{}），差值 {:+.1} 个百分点{settle_zh}{hist_note_zh}。",
                     open_end_sec,
                     test.p2_pct,
                     open_hits,
@@ -272,11 +282,19 @@ fn check_halves_discrete(
     let acc_dropped = test.diff_pct <= -config.half_drop_pp && test.z_score <= -config.z_threshold;
     let span1 = (range1.end_sec - range1.start_sec).max(0.0);
     let span2 = (range2.end_sec - range2.start_sec).max(0.0);
+    // 后半程放慢改用中位相邻开火间隔（ISI）比较，避免局末 2–3s 等待空窗产生伪放慢
+    let isi_ratio = match (
+        median_inter_shot_interval_ms(&t1),
+        median_inter_shot_interval_ms(&t2),
+    ) {
+        (Some(i1), Some(i2)) if i1 > 10.0 => Some(i2 / i1),
+        _ => None,
+    };
     let cadence_dropped = !acc_dropped
         && test.diff_pct.abs() < config.half_drop_pp
         && span1 >= config.half_min_active_sec
         && span2 >= config.half_min_active_sec
-        && rate_ratio.is_some_and(|rr| rr <= config.half_rate_drop_ratio);
+        && isi_ratio.is_some_and(|r| r >= 1.15);
 
     let dur_hint = report.session_meta.duration_sec * 0.5;
     if acc_dropped {
@@ -291,7 +309,7 @@ fn check_halves_discrete(
                 ),
                 BilingualText::new(
                     format!(
-                        "后半程（{:.0}–{:.0}s）命中率 {:.1}%（{}/{}），比前半程 {:.1}% 低 {:.1} pp，同时出手频率上升约 {:.0}%。",
+                        "后半程（{:.0}–{:.0}s）命中率 {:.1}%（{}/{}），比前半程 {:.1}% 低 {:.1} 个百分点，同时出手频率上升约 {:.0}%。",
                         range2.start_sec, range2.end_sec, test.p2_pct, h2_hits, h2.len(),
                         test.p1_pct, -test.diff_pct, (rr - 1.0) * 100.0
                     ),
@@ -321,7 +339,7 @@ fn check_halves_discrete(
                 ),
                 BilingualText::new(
                     format!(
-                        "后半程（{:.0}–{:.0}s）命中率 {:.1}%（{}/{}），比前半程（{:.0}–{:.0}s）的 {:.1}% 低 {:.1} pp。",
+                        "后半程（{:.0}–{:.0}s）命中率 {:.1}%（{}/{}），比前半程（{:.0}–{:.0}s）的 {:.1}% 低 {:.1} 个百分点。",
                         range2.start_sec, range2.end_sec, test.p2_pct, h2_hits, h2.len(),
                         range1.start_sec, range1.end_sec, test.p1_pct, -test.diff_pct
                     ),
@@ -405,7 +423,7 @@ fn check_halves_discrete(
             ),
             observation: BilingualText::new(
                 format!(
-                    "后半程（{:.0}–{:.0}s）命中率 {:.1}%（与前半程差 {:+.1} pp），但出手频率从 {:.2}/s 降至 {:.2}/s（{:+.0}%）。",
+                    "后半程（{:.0}–{:.0}s）命中率 {:.1}%（与前半程差 {:+.1} 个百分点），但出手频率从 {:.2}/s 降至 {:.2}/s（{:+.0}%）。",
                     range2.start_sec, range2.end_sec, test.p2_pct, test.diff_pct,
                     rate1.unwrap_or(0.0), rate2.unwrap_or(0.0), (rr - 1.0) * 100.0
                 ),
@@ -492,7 +510,7 @@ fn check_opening_perf(
                 ),
                 observation: BilingualText::new(
                     format!(
-                        "依据官方逐秒记录，0–{} 秒命中率 {:.1}%（{}/{}），后续为 {:.1}%（{}/{}），差值 {:+.1} pp。",
+                        "依据官方逐秒记录，0–{} 秒命中率 {:.1}%（{}/{}），后续为 {:.1}%（{}/{}），差值 {:+.1} 个百分点。",
                         open_end, t.p2_pct, oh, of, t.p1_pct, rh, rf, t.diff_pct
                     ),
                     format!(
@@ -581,7 +599,7 @@ fn check_halves_perf(
                 ),
                 observation: BilingualText::new(
                     format!(
-                        "依据官方逐秒记录，后半程（{:.0}–{:.0}s）命中率 {:.1}%（{}/{}），比前半程 {:.1}% 低 {:.1} pp。",
+                        "依据官方逐秒记录，后半程（{:.0}–{:.0}s）命中率 {:.1}%（{}/{}），比前半程 {:.1}% 低 {:.1} 个百分点。",
                         range.start_sec, range.end_sec, t.p2_pct, hit2, f2, t.p1_pct, -t.diff_pct
                     ),
                     format!(
@@ -674,7 +692,7 @@ fn check_halves_segments_fallback(
             ),
             observation: BilingualText::new(
                 format!(
-                    "首段（{:.0}–{:.0}s）为 {:.1}%，末段（{:.0}–{:.0}s）为 {:.1}%（{:+.1} pp）。注意：分段未保存开火数，仅作趋势参考。",
+                    "首段（{:.0}–{:.0}s）为 {:.1}%，末段（{:.0}–{:.0}s）为 {:.1}%（{:+.1} 个百分点）。注意：分段未保存开火数，仅作趋势参考。",
                     first.window_sec[0], first.window_sec[1], first.acc_pct,
                     last.window_sec[0], last.window_sec[1], last.acc_pct, diff
                 ),
@@ -716,85 +734,116 @@ fn check_halves_segments_fallback(
 fn check_peak_stretch_discrete(
     report: &AiCoachSessionReport,
     shots: &[&ShotEventRecord],
+    baseline: &HistoryBaseline,
     findings: &mut Vec<DiagnosisFinding>,
 ) {
     let dur = report.session_meta.duration_sec;
-    if shots.len() < 24 || dur < 20.0 {
-        return;
-    }
-    let win_sec = if dur < 40.0 { 7.0 } else { 10.0 };
-    let win_ms = win_sec * 1000.0;
-    let total_hits = shots.iter().filter(|s| s.is_hit).count() as f64;
-    let avg_hit_rate = total_hits / dur;
-    let avg_acc = 100.0 * total_hits / shots.len() as f64;
-
-    let mut best: Option<(f64, f64, usize, usize, f64)> = None;
-    for i in 0..shots.len() {
-        let t0 = shots[i].t_ms;
-        let t1 = t0 + win_ms;
-        if t1 > dur * 1000.0 + 1500.0 {
-            continue;
-        }
-        let mut j = i;
-        let mut hits = 0usize;
-        while j < shots.len() && shots[j].t_ms <= t1 {
-            if shots[j].is_hit {
-                hits += 1;
-            }
-            j += 1;
-        }
-        let count = j - i;
-        if count < 8 {
-            continue;
-        }
-        let hps = hits as f64 / win_sec;
-        let acc = 100.0 * hits as f64 / count as f64;
-        if best.is_none_or(|b| hps > b.4 || ((hps - b.4).abs() < 1e-6 && acc > b.1)) {
-            best = Some((t0, acc, hits, count, hps));
-        }
-    }
-
-    let Some((t0_ms, acc, hits, count, hps)) = best else {
+    let Some((t0_ms, acc, hits, count, hps, win_sec, grid_count)) =
+        best_grid_hit_window(shots, dur)
+    else {
         return;
     };
+    let total_hits = shots.iter().filter(|s| s.is_hit).count() as u32;
+    let avg_hit_rate = total_hits as f64 / dur.max(1.0);
+    let avg_acc = 100.0 * total_hits as f64 / shots.len().max(1) as f64;
     let ratio = if avg_hit_rate > 1e-4 { hps / avg_hit_rate } else { 0.0 };
-    if (ratio >= 1.15 && acc >= avg_acc - 3.0) || (acc >= avg_acc + 6.0 && ratio >= 0.98) {
+
+    // 路径 A（历史真实高光）：超越个人同配置历史各局最优窗分布 P90 且不牺牲命中率
+    let beats_history_peak = if baseline.baseline_ready && baseline.peak_window_hps.len() >= 5 {
+        if let (Some(p90), Some(med_pk)) = (
+            quantile(&baseline.peak_window_hps, 0.90),
+            median(&baseline.peak_window_hps),
+        ) {
+            hps > p90 && hps >= med_pk * 1.12 && acc >= avg_acc
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    // 路径 B（局内统计显著爆发）：对有限网格窗数 M 做单侧 Bonferroni 校正，消除 92% 选择偏差
+    let z_crit = bonferroni_z_one_sided(grid_count, 0.05);
+    let z_win = poisson_window_rate_z(hits as u32, win_sec, total_hits, dur);
+    let rare_intra_burst = z_win.is_some_and(|z| z >= z_crit) && ratio >= 1.30 && acc >= avg_acc;
+
+    if beats_history_peak || rare_intra_burst {
         let range = TimeRangeSec {
             start_sec: (t0_ms / 1000.0).max(0.0),
-            end_sec: ((t0_ms + win_ms) / 1000.0).min(dur.max(win_sec)),
+            end_sec: ((t0_ms + win_sec * 1000.0) / 1000.0).min(dur.max(win_sec)),
         };
         let ids: Vec<u32> = shots
             .iter()
-            .filter(|s| s.t_ms >= t0_ms && s.t_ms <= t0_ms + win_ms && s.is_hit)
+            .filter(|s| s.t_ms >= t0_ms && s.t_ms <= t0_ms + win_sec * 1000.0 && s.is_hit)
             .take(5)
             .map(|s| s.shot_id)
             .collect();
+        let (headline, obs) = if beats_history_peak {
+            let base_pk = median(&baseline.peak_window_hps).unwrap_or(avg_hit_rate);
+            (
+                BilingualText::new(
+                    format!(
+                        "超越个人常见高光：{:.0}–{:.0} 秒打出罕见高节奏",
+                        range.start_sec, range.end_sec
+                    ),
+                    format!(
+                        "Above-baseline peak: {:.0}–{:.0}s beat your usual best window",
+                        range.start_sec, range.end_sec
+                    ),
+                ),
+                BilingualText::new(
+                    format!(
+                        "该 {:.0} 秒区间命中 {}/{} 发（{:.1}%，{:.2} 命中/秒），高于历史各局常见最佳窗口中位 {:.2} 命中/秒（且超过历史前 10%）。",
+                        win_sec, hits, count, acc, hps, base_pk
+                    ),
+                    format!(
+                        "Hit {}/{} ({:.1}%, {:.2} hits/s) in {:.0}s, beating your median best window ({:.2} hits/s) and historical P90.",
+                        hits, count, acc, hps, win_sec, base_pk
+                    ),
+                ),
+            )
+        } else {
+            (
+                BilingualText::new(
+                    format!(
+                        "明显爆发区间：{:.0}–{:.0} 秒显著高于本局均速",
+                        range.start_sec, range.end_sec
+                    ),
+                    format!(
+                        "Rare burst: {:.0}–{:.0}s stood out well above run pace",
+                        range.start_sec, range.end_sec
+                    ),
+                ),
+                BilingualText::new(
+                    format!(
+                        "该 {:.0} 秒区间命中 {}/{} 发（{:.1}%，{:.2} 命中/秒），比整局均值 {:.2} 命中/秒高约 {:.0}%（已做多窗校正，非随机波动）。",
+                        win_sec, hits, count, acc, hps, avg_hit_rate, (ratio - 1.0) * 100.0
+                    ),
+                    format!(
+                        "Hit {}/{} ({:.1}%, {:.2} hits/s) in {:.0}s, ~{:.0}% above overall {:.2} hits/s (multiplicity-adjusted).",
+                        hits, count, acc, hps, win_sec, (ratio - 1.0) * 100.0, avg_hit_rate
+                    ),
+                ),
+            )
+        };
+        let baseline_val = if beats_history_peak {
+            median(&baseline.peak_window_hps)
+        } else {
+            Some(avg_hit_rate)
+        };
         findings.push(DiagnosisFinding {
             code: DiagnosisCode::PeakPerformanceStretch,
             polarity: FindingPolarity::Strength,
             severity: FindingSeverity::Low,
-            epistemic: EpistemicLevel::DirectObservation,
-            priority_score: ((ratio - 1.0) * 80.0 + (acc - avg_acc).max(0.0)).max(20.0) as f32,
-            headline: BilingualText::new(
-                format!(
-                    "高光区间：{:.0}–{:.0} 秒打出本局最快命中节奏",
-                    range.start_sec, range.end_sec
-                ),
-                format!(
-                    "Peak stretch: {:.0}–{:.0}s delivered your strongest hit pace",
-                    range.start_sec, range.end_sec
-                ),
-            ),
-            observation: BilingualText::new(
-                format!(
-                    "该 {:.0} 秒区间命中 {}/{} 发（{:.1}%，平均 {:.2} 命中/秒），对比整局均值 {:.2} 命中/秒（{:+.0}%）。",
-                    win_sec, hits, count, acc, hps, avg_hit_rate, (ratio - 1.0) * 100.0
-                ),
-                format!(
-                    "In this {:.0}s window you hit {}/{} shots ({:.1}%, {:.2} hits/s) vs. {:.2} hits/s overall ({:+.0}%).",
-                    win_sec, hits, count, acc, hps, avg_hit_rate, (ratio - 1.0) * 100.0
-                ),
-            ),
+            epistemic: if beats_history_peak {
+                EpistemicLevel::DirectObservation
+            } else {
+                EpistemicLevel::StatisticalInference
+            },
+            priority_score: ((ratio - 1.0) * 80.0 + if beats_history_peak { 25.0 } else { 10.0 })
+                .max(20.0) as f32,
+            headline,
+            observation: obs,
             possible_factors: Vec::new(),
             suggestion: Some(ActionSuggestion {
                 drill_action: BilingualText::new(
@@ -807,10 +856,14 @@ fn check_peak_stretch_discrete(
                 ),
             }),
             evidence: vec![MetricTrace {
-                metric_key: "peak_window_hits_per_sec".to_string(),
+                metric_key: if beats_history_peak {
+                    "peak_window_vs_history_hps".to_string()
+                } else {
+                    "peak_window_hits_per_sec".to_string()
+                },
                 label: BilingualText::new("高光区间命中速率", "Peak window hit rate"),
                 observed_value: hps,
-                baseline_value: Some(avg_hit_rate),
+                baseline_value: baseline_val,
                 unit: "hits/s".to_string(),
                 sample_size: count as u32,
                 time_range: Some(range),
@@ -921,7 +974,7 @@ fn build_score_attribution(
     let base_acc = median(&baseline.accuracies)?;
     let spread = mad(&baseline.scores).unwrap_or(0.0);
     let score_delta = baseline.current.score - base_score;
-    let noise_band = (base_score.abs() * 0.03).max(spread);
+    let noise_band = (base_score.abs() * 0.05).max(1.5 * 1.4826 * spread);
 
     let mut contributors = Vec::new();
     let acc_delta_pp = baseline.current.accuracy_pct - base_acc;
@@ -978,7 +1031,7 @@ fn build_score_attribution(
     if score_delta.abs() >= noise_band && !contributors.is_empty() {
         let top_zh = if let Some(rd) = rate_delta_pct {
             format!(
-                "得分较历史中位 {:+.1}（{:+.1}%）；命中率变化 {:+.1} pp，出手节奏变化 {:+.1}%。",
+                "得分较历史中位 {:+.1}（{:+.1}%）；命中率变化 {:+.1} 个百分点，出手节奏变化 {:+.1}%。",
                 score_delta,
                 if base_score > 1e-6 { score_delta / base_score * 100.0 } else { 0.0 },
                 acc_delta_pp,

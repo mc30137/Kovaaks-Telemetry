@@ -164,3 +164,96 @@ pub fn active_fire_rate_from_times(times_ms: &[f64]) -> Option<f64> {
     }
     Some((times_ms.len() - 1) as f64 / span_sec)
 }
+
+/// 从按时间排序的开火时刻计算相邻开火间隔（ISI）中位数（毫秒），避免受局末空窗影响
+pub fn median_inter_shot_interval_ms(times_ms: &[f64]) -> Option<f64> {
+    if times_ms.len() < 3 {
+        return None;
+    }
+    let mut diffs = Vec::with_capacity(times_ms.len() - 1);
+    for w in times_ms.windows(2) {
+        let d = w[1] - w[0];
+        if d.is_finite() && d > 0.0 && d < 10_000.0 {
+            diffs.push(d);
+        }
+    }
+    median(&diffs)
+}
+
+/// 标准正态分布上尾分位数近似（Peter Acklam 算法，误差 < 1.2e-9，用于 Bonferroni 多重比较校正）
+pub fn normal_quantile_upper(alpha: f64) -> f64 {
+    let p = (1.0 - alpha).clamp(1e-12, 1.0 - 1e-12);
+    const A: [f64; 6] = [
+        -3.969683028665376e+01,
+        2.209460984245205e+02,
+        -2.759285104469687e+02,
+        1.383_577_518_672_69e2,
+        -3.066479806614716e+01,
+        2.506628277459239e+00,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e+01,
+        1.615858368580409e+02,
+        -1.556989798598866e+02,
+        6.680131188771972e+01,
+        -1.328068155288572e+01,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e+00,
+        -2.549732539343734e+00,
+        4.374664141464968e+00,
+        2.938163982698783e+00,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e+00,
+        3.754408661907416e+00,
+    ];
+    const P_LOW: f64 = 0.02425;
+    const P_HIGH: f64 = 1.0 - P_LOW;
+
+    if p < P_LOW {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= P_HIGH {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
+}
+
+/// 单侧 Bonferroni 校正后的 Z 临界值
+pub fn bonferroni_z_one_sided(tests: usize, family_alpha: f64) -> f64 {
+    let k = tests.max(1) as f64;
+    normal_quantile_upper((family_alpha / k).clamp(1e-9, 0.25))
+}
+
+/// 局部时间窗命中数相对于其余时段平均命中速率的泊松标准化 Z 值
+pub fn poisson_window_rate_z(
+    win_hits: u32,
+    win_sec: f64,
+    total_hits: u32,
+    total_sec: f64,
+) -> Option<f64> {
+    if win_sec <= 0.5 || total_sec <= win_sec + 1.0 || total_hits == 0 {
+        return None;
+    }
+    let rest_sec = total_sec - win_sec;
+    let rest_hits = total_hits.saturating_sub(win_hits) as f64;
+    let rate_rest = (rest_hits / rest_sec).max(1e-4);
+    let expected = rate_rest * win_sec;
+    let var = expected + (win_sec / rest_sec).powi(2) * rest_hits.max(1.0);
+    if var <= 0.0 || !var.is_finite() {
+        return None;
+    }
+    Some((win_hits as f64 - expected) / var.sqrt())
+}

@@ -1,13 +1,59 @@
 //! 个人历史同期可比基线构建器（严格同场景、同哈希、同配置、通过门槛、排除当前局）。
 
-use crate::gui::data::{is_beam_tick_session, normalize_scenario_key};
-use crate::types::AiCoachSessionReport;
+use std::collections::HashSet;
+
+use crate::gui::data::{
+    is_beam_tick_session, normalize_scenario_key, parse_timestamp_utc_to_epoch_ms,
+};
+use crate::types::{AiCoachSessionReport, ShotEventRecord};
 
 use super::gate::{
     evaluate_quality_gate, is_discrete_click_mechanism, resolve_mechanism_profile,
 };
 use super::schema::{DiagnosisConfig, GateStatus, HistoryComparisonSummary, MechanismProfile};
-use super::stats::{active_fire_rate_from_times, iqr, median, percentile_rank};
+use super::stats::{
+    active_fire_rate_from_times, iqr, median, median_inter_shot_interval_ms, percentile_rank,
+};
+
+/// 有限步长滑动窗计算单局最佳命中速率（发/秒）及其时间区间，供 `PeakPerformanceStretch` 与历史高光分布对齐
+pub fn best_grid_hit_window(
+    shots: &[&ShotEventRecord],
+    duration_sec: f64,
+) -> Option<(f64, f64, usize, usize, f64, f64, usize)> {
+    if shots.len() < 24 || duration_sec < 20.0 {
+        return None;
+    }
+    let win_sec = if duration_sec < 40.0 { 7.0 } else { 10.0 };
+    let step_sec = win_sec * 0.5;
+    let max_start = (duration_sec - win_sec).max(0.0);
+    let mut grid_count = 0usize;
+    let mut start = 0.0;
+    let mut best: Option<(f64, f64, usize, usize, f64, f64)> = None;
+    while start <= max_start + 0.05 {
+        grid_count += 1;
+        let t0 = start * 1000.0;
+        let t1 = (start + win_sec) * 1000.0;
+        let mut count = 0usize;
+        let mut hits = 0usize;
+        for s in shots {
+            if s.t_ms >= t0 && s.t_ms <= t1 {
+                count += 1;
+                if s.is_hit {
+                    hits += 1;
+                }
+            }
+        }
+        if count >= 8 {
+            let hps = hits as f64 / win_sec;
+            let acc = 100.0 * hits as f64 / count as f64;
+            if best.is_none_or(|b| hps > b.4 || ((hps - b.4).abs() < 1e-6 && acc > b.1)) {
+                best = Some((t0, acc, hits, count, hps, win_sec));
+            }
+        }
+        start += step_sec;
+    }
+    best.map(|(t0, acc, hits, count, hps, ws)| (t0, acc, hits, count, hps, ws, grid_count.max(1)))
+}
 
 /// 单局提取出的轻量可比特征向量
 #[derive(Debug, Clone)]
@@ -33,6 +79,9 @@ pub struct RunFeatures {
     pub avg_reacquisition_ms: Option<f64>,
     pub reversal_latency_ms: Option<f64>,
     pub max_on_target_streak_ms: Option<f64>,
+    pub peak_window_hps: Option<f64>,
+    pub flick_angle_median_deg: Option<f64>,
+    pub h2_over_h1_isi_ratio: Option<f64>,
 }
 
 /// 个人历史同期可比基线集合
@@ -62,6 +111,8 @@ pub struct HistoryBaseline {
     pub reacquisition_ms: Vec<f64>,
     pub reversal_latencies_ms: Vec<f64>,
     pub max_streaks_ms: Vec<f64>,
+    pub peak_window_hps: Vec<f64>,
+    pub flick_angle_medians: Vec<f64>,
 }
 
 impl HistoryBaseline {
@@ -143,13 +194,30 @@ fn is_comparable(
     if (cm.duration_sec - hm.duration_sec).abs() > dur_tol {
         return false;
     }
-    if let (Some(sc), Some(sh)) = (cm.sensitivity.as_ref(), hm.sensitivity.as_ref()) {
-        if sc.cm_per_360 > 0.0
-            && sh.cm_per_360 > 0.0
-            && (sc.cm_per_360 - sh.cm_per_360).abs() > config.cm360_tol
-        {
+    // 严格防止未来数据进入基线：双方都可解析 UTC 时间时必须满足候选早于当前局
+    if let (Some(c_ep), Some(h_ep)) = (
+        parse_timestamp_utc_to_epoch_ms(&cm.timestamp_utc),
+        parse_timestamp_utc_to_epoch_ms(&hm.timestamp_utc),
+    ) {
+        if h_ep >= c_ep {
             return false;
         }
+    }
+    // 防灵敏度混杂：当前局有实测 cm/360 时，候选局必须同样具备且在容差内
+    let cur_cm = cm
+        .sensitivity
+        .as_ref()
+        .map(|s| s.cm_per_360)
+        .filter(|v| *v > 0.0 && v.is_finite());
+    let cand_cm = hm
+        .sensitivity
+        .as_ref()
+        .map(|s| s.cm_per_360)
+        .filter(|v| *v > 0.0 && v.is_finite());
+    match (cur_cm, cand_cm) {
+        (Some(c), Some(h)) if (c - h).abs() > config.cm360_tol => return false,
+        (Some(_), None) | (None, Some(_)) => return false,
+        _ => {}
     }
     !(cm.fov_horizontal > 0.0
         && hm.fov_horizontal > 0.0
@@ -174,7 +242,7 @@ pub fn extract_run_features(
     let is_beam = is_beam_tick_session(report);
     let discrete = is_discrete_click_mechanism(mechanism) && !is_beam && !report.shot_events.is_empty();
 
-    let (
+        let (
         active_fire_rate,
         open_minus_rest_pp,
         h2_minus_h1_pp,
@@ -184,6 +252,9 @@ pub fn extract_run_features(
         trigger_delay_median_ms,
         total_ttfs_median_ms,
         path_eff_median,
+        peak_window_hps,
+        flick_angle_median_deg,
+        h2_over_h1_isi_ratio,
     ) = if discrete {
         let mut shots: Vec<_> = report.shot_events.iter().collect();
         shots.sort_by(|a, b| a.t_ms.total_cmp(&b.t_ms));
@@ -246,6 +317,24 @@ pub fn extract_run_features(
             .map(|s| s.path_eff as f64)
             .filter(|v| *v > 0.0 && *v <= 1.0 && v.is_finite())
             .collect();
+        let angles: Vec<f64> = shots
+            .iter()
+            .map(|s| s.flick_angle_deg as f64)
+            .filter(|v| *v >= 0.5 && v.is_finite())
+            .collect();
+        let peak_hps = best_grid_hit_window(&shots, dur).map(|b| b.4);
+        let h2_over_h1_isi = if shots.len() >= config.half_min_shots * 2 {
+            let mid = times.len() / 2;
+            match (
+                median_inter_shot_interval_ms(&times[..mid]),
+                median_inter_shot_interval_ms(&times[mid..]),
+            ) {
+                (Some(i1), Some(i2)) if i1 > 10.0 => Some(i2 / i1),
+                _ => None,
+            }
+        } else {
+            None
+        };
 
         (
             rate,
@@ -257,6 +346,9 @@ pub fn extract_run_features(
             median(&trig),
             median(&total),
             if peff.len() >= 15 { median(&peff) } else { None },
+            peak_hps,
+            if angles.len() >= 15 { median(&angles) } else { None },
+            h2_over_h1_isi,
         )
     } else {
         let rate = if dur > 1.0 && report.session_meta.integrity_check.official_shots_fired > 0 {
@@ -264,7 +356,7 @@ pub fn extract_run_features(
         } else {
             None
         };
-        (rate, None, None, None, None, None, None, None, None)
+        (rate, None, None, None, None, None, None, None, None, None, None, None)
     };
 
     let il = report.flick_kinetics.initial_landing_classification_pct;
@@ -340,6 +432,9 @@ pub fn extract_run_features(
         avg_reacquisition_ms,
         reversal_latency_ms,
         max_on_target_streak_ms,
+        peak_window_hps,
+        flick_angle_median_deg,
+        h2_over_h1_isi_ratio,
     }
 }
 
@@ -376,10 +471,23 @@ pub fn build_history_baseline(
         reacquisition_ms: Vec::new(),
         reversal_latencies_ms: Vec::new(),
         max_streaks_ms: Vec::new(),
+        peak_window_hps: Vec::new(),
+        flick_angle_medians: Vec::new(),
     };
+    let mut seen_keys: HashSet<(String, String, u32, u64)> = HashSet::new();
 
     for &cand in history_reports {
         if !is_comparable(report, cand, mechanism, config) {
+            continue;
+        }
+        let hm = &cand.session_meta;
+        let dedup_key = (
+            hm.timestamp_utc.clone(),
+            hm.scenario_hash.clone(),
+            hm.integrity_check.official_score.to_bits(),
+            hm.duration_sec.to_bits(),
+        );
+        if !seen_keys.insert(dedup_key) {
             continue;
         }
         bl.comparable_count += 1;
@@ -446,6 +554,12 @@ pub fn build_history_baseline(
         }
         if let Some(v) = f.max_on_target_streak_ms {
             bl.max_streaks_ms.push(v);
+        }
+        if let Some(v) = f.peak_window_hps {
+            bl.peak_window_hps.push(v);
+        }
+        if let Some(v) = f.flick_angle_median_deg {
+            bl.flick_angle_medians.push(v);
         }
     }
 

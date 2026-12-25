@@ -11,7 +11,7 @@ use super::schema::{
     DiagnosisFinding, EpistemicLevel, FindingPolarity, FindingSeverity, MechanismProfile,
     MetricTrace,
 };
-use super::stats::{median, two_proportion_test};
+use super::stats::{bonferroni_z_one_sided, mad, median, two_proportion_test};
 
 /// 评估离散点击 / 动态点射 / 非光束目标切换相关规则
 pub fn evaluate_clicking_rules(
@@ -34,7 +34,7 @@ pub fn evaluate_clicking_rules(
     check_speed_accuracy_intra_run(&shots, config, findings, abstentions);
     check_speed_accuracy_cross_run(report, baseline, findings);
     check_landing_error_impact(report, &shots, baseline, config, findings, abstentions);
-    check_ttfs_stage_bottleneck(baseline, findings);
+    check_ttfs_stage_bottleneck(baseline, findings, abstentions);
     check_directional_weakness(report, &shots, config, findings, abstentions);
     check_switching_efficiency(report, mechanism, &shots, baseline, findings, abstentions);
     check_firing_timing_and_slip(report, &shots, config, findings, abstentions);
@@ -95,6 +95,20 @@ fn check_speed_accuracy_intra_run(
         };
         bucket.sort_by(|a, b| a.shot_angular_speed_deg_s.total_cmp(&b.shot_angular_speed_deg_s));
         let half = bucket.len() / 2;
+        let (mut b_slow_ang, mut b_fast_ang) = (Vec::new(), Vec::new());
+        for (idx, s) in bucket.iter().enumerate() {
+            if idx < half || ((s.shot_angular_speed_deg_s as f64) <= med_spd && fast_n == slow_n) {
+                b_slow_ang.push(s.flick_angle_deg as f64);
+            } else {
+                b_fast_ang.push(s.flick_angle_deg as f64);
+            }
+        }
+        // 防桶内角度混杂（消除双峰角度被等计数三分桶劈开产生的残余 Simpson 悖论）
+        if let (Some(sa), Some(fa)) = (median(&b_slow_ang), median(&b_fast_ang)) {
+            if sa > 0.5 && ((fa - sa).abs() / sa) > 0.25 {
+                continue;
+            }
+        }
         for (idx, s) in bucket.iter().enumerate() {
             if idx < half || ((s.shot_angular_speed_deg_s as f64) <= med_spd && fast_n == slow_n) {
                 slow_n += 1;
@@ -117,12 +131,15 @@ fn check_speed_accuracy_intra_run(
     if slow_n < 10 || fast_n < 10 {
         return;
     }
+    let slow_med = median(&slow_speeds).unwrap_or(0.0);
+    let fast_med = median(&fast_speeds).unwrap_or(0.0);
+    if slow_med <= 0.1 || fast_med < slow_med * 1.25 {
+        return;
+    }
     let Some(test) = two_proportion_test(slow_hits, slow_n, fast_hits, fast_n) else {
         return;
     };
     if test.diff_pct <= -config.speed_tradeoff_drop_pp && test.z_score <= -config.z_threshold {
-        let slow_med = median(&slow_speeds).unwrap_or(0.0);
-        let fast_med = median(&fast_speeds).unwrap_or(0.0);
         findings.push(DiagnosisFinding {
             code: DiagnosisCode::SpeedAccuracyTradeoffIntraRun,
             polarity: FindingPolarity::Issue,
@@ -139,7 +156,7 @@ fn check_speed_accuracy_intra_run(
             ),
             observation: BilingualText::new(
                 format!(
-                    "按甩枪角度分 {} 桶后，较快一组命中率 {:.1}%（{}/{}，中位 {:.0}°/s），较慢一组为 {:.1}%（{}/{}，中位 {:.0}°/s），差值 {:+.1} pp。",
+                    "按甩枪角度分 {} 桶后，较快一组命中率 {:.1}%（{}/{}，中位 {:.0}°/s），较慢一组为 {:.1}%（{}/{}，中位 {:.0}°/s），差值 {:+.1} 个百分点。",
                     bucket_count, test.p2_pct, fast_hits, fast_n, fast_med,
                     test.p1_pct, slow_hits, slow_n, slow_med, test.diff_pct
                 ),
@@ -227,7 +244,7 @@ fn check_speed_accuracy_cross_run(
             ),
             observation: BilingualText::new(
                 format!(
-                    "较历史中位，命中率 {:+.1} pp，但有效射速 {:+.1}%（{:.2} vs {:.2}/s），得分 {:+.1}{trig_note_zh}。",
+                    "较历史中位，命中率 {:+.1} 个百分点，但有效射速 {:+.1}%（{:.2} vs {:.2}/s），得分 {:+.1}{trig_note_zh}。",
                     acc_diff, rate_pct, cur_rate, med_rate, score_diff
                 ),
                 format!(
@@ -286,7 +303,7 @@ fn check_speed_accuracy_cross_run(
             ),
             observation: BilingualText::new(
                 format!(
-                    "较历史中位，有效射速 {:+.1}%，但命中率 {:+.1} pp，总分 {:+.1}。",
+                    "较历史中位，有效射速 {:+.1}%，但命中率 {:+.1} 个百分点，总分 {:+.1}。",
                     rate_pct, acc_diff, score_diff
                 ),
                 format!(
@@ -397,7 +414,7 @@ fn check_landing_error_impact(
                     ),
                     observation: BilingualText::new(
                         format!(
-                            "过冲拉枪（占 {:.0}%，n={}）命中率 {:.1}%，比欠冲拉枪（n={}，{:.1}%）低 {:.1} pp；平均过冲幅度 {:.2}°。",
+                            "过冲拉枪（占 {:.0}%，n={}）命中率 {:.1}%，比欠冲拉枪（n={}，{:.1}%）低 {:.1} 个百分点；平均过冲幅度 {:.2}°。",
                             over_pct, over_n, t.p2_pct, under_n, t.p1_pct, -t.diff_pct,
                             report.flick_kinetics.avg_overshoot_magnitude_deg
                         ),
@@ -446,7 +463,7 @@ fn check_landing_error_impact(
                     ),
                     observation: BilingualText::new(
                         format!(
-                            "欠冲拉枪（n={}）命中率 {:.1}%，比过冲拉枪（n={}，{:.1}%）低 {:.1} pp。",
+                            "欠冲拉枪（n={}）命中率 {:.1}%，比过冲拉枪（n={}，{:.1}%）低 {:.1} 个百分点。",
                             under_n, t.p1_pct, over_n, t.p2_pct, t.diff_pct
                         ),
                         format!(
@@ -492,7 +509,11 @@ fn check_landing_error_impact(
             baseline.current.micro_corr_median_ms,
             median(&baseline.micro_corr_ms),
         ) {
-            if cur_o - base_o >= 8.0 && cur_m - base_m >= 15.0 {
+            let ov_scale = 1.4826 * mad(&baseline.overshoots).unwrap_or(0.0);
+            let mc_scale = 1.4826 * mad(&baseline.micro_corr_ms).unwrap_or(0.0);
+            if cur_o - base_o >= 8.0_f64.max(1.5 * ov_scale)
+                && cur_m - base_m >= 15.0_f64.max(1.5 * mc_scale)
+            {
                 candidate = Some(DiagnosisFinding {
                     code: DiagnosisCode::LandingErrorImpact,
                     polarity: FindingPolarity::Issue,
@@ -505,7 +526,7 @@ fn check_landing_error_impact(
                     ),
                     observation: BilingualText::new(
                         format!(
-                            "过冲占比 {:.1}%（历史中位 {:.1}%，{:+.1} pp），中位微调时长 {:.0} ms（历史 {:.0} ms）。",
+                            "过冲占比 {:.1}%（历史中位 {:.1}%，{:+.1} 个百分点），中位微调时长 {:.0} ms（历史 {:.0} ms）。",
                             cur_o, base_o, cur_o - base_o, cur_m, base_m
                         ),
                         format!(
@@ -548,10 +569,11 @@ fn check_landing_error_impact(
     }
 }
 
-/// 重点 4b（S06）：TTFS 变慢主要贡献阶段定位
+/// 重点 4b（S06）：TTFS 变慢主要贡献阶段定位（抗角度混杂 + 个人离散度门槛）
 fn check_ttfs_stage_bottleneck(
     baseline: &HistoryBaseline,
     findings: &mut Vec<DiagnosisFinding>,
+    abstentions: &mut Vec<AbstentionNotice>,
 ) {
     if !baseline.baseline_ready {
         return;
@@ -565,25 +587,44 @@ fn check_ttfs_stage_bottleneck(
         return;
     };
     let tot_delta = cur_tot - base_tot;
-    if tot_delta < 20.0 || cur_score > base_score + 0.5 {
+    let tot_scale = 1.4826 * mad(&baseline.total_ttfs_ms).unwrap_or(0.0);
+    if tot_delta < 20.0_f64.max(1.5 * tot_scale) || cur_score > base_score + 0.5 {
         return;
     }
 
     let stages = [
-        ("ttfm_ms", "起动耗时 (TTFM)", "Start latency (TTFM)", baseline.current.ttfm_median_ms, median(&baseline.ttfm_ms)),
-        ("primary_flick_ms", "主拉枪耗时", "Primary flick transit", baseline.current.primary_flick_median_ms, median(&baseline.primary_flick_ms)),
-        ("micro_corr_ms", "微调修正耗时", "Micro-correction time", baseline.current.micro_corr_median_ms, median(&baseline.micro_corr_ms)),
-        ("trigger_delay_ms", "扳机确认延迟", "Trigger confirmation delay", baseline.current.trigger_delay_median_ms, median(&baseline.trigger_delay_ms)),
+        ("ttfm_ms", "起动耗时", "Start latency (TTFM)", baseline.current.ttfm_median_ms, median(&baseline.ttfm_ms), mad(&baseline.ttfm_ms)),
+        ("primary_flick_ms", "主拉枪耗时", "Primary flick transit", baseline.current.primary_flick_median_ms, median(&baseline.primary_flick_ms), mad(&baseline.primary_flick_ms)),
+        ("micro_corr_ms", "微调修正耗时", "Micro-correction time", baseline.current.micro_corr_median_ms, median(&baseline.micro_corr_ms), mad(&baseline.micro_corr_ms)),
+        ("trigger_delay_ms", "扳机确认延迟", "Trigger confirmation delay", baseline.current.trigger_delay_median_ms, median(&baseline.trigger_delay_ms), mad(&baseline.trigger_delay_ms)),
     ];
     let best = stages
         .iter()
-        .filter_map(|(k, zh, en, c, b)| Some((*k, *zh, *en, (*c)?, (*b)?, (*c)? - (*b)?)))
+        .filter_map(|(k, zh, en, c, b, m)| Some((*k, *zh, *en, (*c)?, (*b)?, (*c)? - (*b)?, (*m).unwrap_or(0.0))))
         .max_by(|a, b| a.5.total_cmp(&b.5));
-    let Some((key, zh, en, cur_v, base_v, delta)) = best else {
+    let Some((key, zh, en, cur_v, base_v, delta, stage_mad)) = best else {
         return;
     };
-    if delta < 15.0 || delta < tot_delta * 0.45 {
+    if delta < 15.0_f64.max(1.5 * 1.4826 * stage_mad) || delta < tot_delta * 0.45 {
         return;
+    }
+    // 若主导变慢阶段是主拉枪且本局平均拉枪角度明显大于历史，视为目标分布混杂而非自身变慢
+    if key == "primary_flick_ms" {
+        if let (Some(ca), Some(ba)) = (
+            baseline.current.flick_angle_median_deg,
+            median(&baseline.flick_angle_medians),
+        ) {
+            if ba > 1.0 && (ca - ba) / ba > 0.10 {
+                abstentions.push(AbstentionNotice {
+                    topic: "ttfs_stage".to_string(),
+                    reason: BilingualText::new(
+                        "主拉枪变慢的同时平均甩枪角度明显增大，存在目标距离/角度混杂，已弃权。",
+                        "Primary flick slowed alongside larger flick angles; abstaining due to confounding.",
+                    ),
+                });
+                return;
+            }
+        }
     }
 
     findings.push(DiagnosisFinding {
@@ -666,6 +707,7 @@ fn check_directional_weakness(
     }
 
     let mut worst: Option<(&str, f64, f64, u32, f32, f32, f64)> = None;
+    let z_crit = bonferroni_z_one_sided(enough.len(), 0.05);
     for &&(name, st) in &enough {
         let s_hits = ((st.acc_pct / 100.0) * st.count as f32).round() as u32;
         let (mut rest_hits, mut rest_n) = (0u32, 0u32);
@@ -677,7 +719,7 @@ fn check_directional_weakness(
         }
         if let Some(t) = two_proportion_test(rest_hits, rest_n, s_hits, st.count) {
             if t.diff_pct <= -config.sector_drop_pp
-                && t.z_score <= -config.z_threshold
+                && t.z_score <= -z_crit
                 && worst.is_none_or(|w| t.diff_pct < w.1)
             {
                 worst = Some((name, t.diff_pct, t.p1_pct, st.count, st.overshoot_pct, st.undershoot_pct, t.p2_pct));
@@ -735,7 +777,7 @@ fn check_directional_weakness(
         ),
         observation: BilingualText::new(
             format!(
-                "向 {dir} 方向（n={count}）命中率 {:.1}%，比其余方向低 {:.1} pp（{lean_zh}）。",
+                "向 {dir} 方向（n={count}）命中率 {:.1}%，比其余方向低 {:.1} 个百分点（{lean_zh}）。",
                 dir_acc, -diff_pp
             ),
             format!(

@@ -274,8 +274,14 @@ fn monte_carlo_reliability_audit_report() {
             d.gate.status,
         ));
     }
-    let (_null_p, _null_s, null_abs) = collect_code_rates(null_click_res, "null_static_click");
+    let (null_p, null_s, null_abs) = collect_code_rates(null_click_res, "null_static_click");
     assert_eq!(null_abs, 0.0, "完整合成静态局不应被全局弃权");
+    assert!(*null_s.get("PeakPerformanceStretch").unwrap_or(&0.0) <= 5.0, "高光规则零假设误报率须 <= 5%");
+    assert!(*null_p.get("OpeningDip").unwrap_or(&0.0) <= 5.0, "开局偏低零假设误报率须 <= 5%");
+    assert!(*null_p.get("DirectionalWeakness").unwrap_or(&0.0) <= 5.0, "八方向多重比较 FWER 须 <= 5%");
+    assert!(*null_p.get("SecondHalfAccuracyDrop").unwrap_or(&0.0) <= 5.0, "后半程下降零假设误报率须 <= 5%");
+    assert!(*null_p.get("SpeedAccuracyTradeoffIntraRun").unwrap_or(&0.0) <= 5.0, "局内速度命中零假设误报率须 <= 5%");
+    assert!(*null_p.get("LandingErrorImpact").unwrap_or(&0.0) <= 6.0, "过冲欠冲零假设误报率须 <= 6%");
 
     // 2. 零假设：稳定连续跟枪
     let tr_base: Vec<AiCoachSessionReport> = (0..10)
@@ -342,7 +348,10 @@ fn monte_carlo_reliability_audit_report() {
             d.gate.status,
         ));
     }
-    let _ = collect_code_rates(conf_res, "confounded_angle_null");
+    let (conf_p, conf_s, _) = collect_code_rates(conf_res, "confounded_angle_null");
+    assert!(*conf_p.get("SpeedAccuracyTradeoffIntraRun").unwrap_or(&0.0) <= 5.0, "角度混杂下速度-命中误报率须 <= 5%");
+    assert!(*conf_p.get("DirectionalWeakness").unwrap_or(&0.0) <= 5.0, "角度混杂下八方向误报率须 <= 5%");
+    assert!(*conf_s.get("PeakPerformanceStretch").unwrap_or(&0.0) <= 5.0, "角度混杂下高光误报率须 <= 5%");
 
     // 4. 连中/连空自相关 + 局末 3s 空窗零假设
     let mut burst_res = Vec::with_capacity(n_null);
@@ -394,9 +403,12 @@ fn monte_carlo_reliability_audit_report() {
     let comp_n = d_contam.history_comparison.as_ref().map(|h| h.comparable_runs).unwrap_or(99);
     let bl_ready = d_contam.history_comparison.as_ref().map(|h| h.baseline_ready).unwrap_or(true);
     println!("[MC] contaminated_baseline_check: comparable_runs={comp_n} baseline_ready={bl_ready}");
+    assert_eq!(comp_n, 3, "必须严格剔除重复、未来时间、异灵敏度和缺失灵敏度污染局");
+    assert!(!bl_ready, "有效可比局仅 3 局时基线不应就绪");
 
     // 6. 植入明确弱点实验（量化 TPR）
-    let mut check_tpr = |label: &str, code: DiagnosisCode, in_strength: bool, mut make_shots: Box<dyn FnMut(&mut Rng) -> (Vec<ShotEventRecord>, Option<f32>)>| {
+    type ShotGen = Box<dyn FnMut(&mut Rng) -> (Vec<ShotEventRecord>, Option<f32>)>;
+    let mut check_tpr = |label: &str, code: DiagnosisCode, in_strength: bool, mut make_shots: ShotGen| {
         let mut hit = 0usize;
         for i in 0..n_plant {
             let (shots, score_ov) = make_shots(&mut rng);
