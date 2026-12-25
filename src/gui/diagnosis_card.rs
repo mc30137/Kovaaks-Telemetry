@@ -875,6 +875,7 @@ mod tests {
         );
         let render = |name: &str, size: egui::Vec2, ppp: f32, lang: UiLang, status: GateStatus, expand_first: bool| {
             let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
             crate::gui::theme::configure_visuals_and_fonts(&ctx);
             let diag = sample_diagnosis_report(status);
             let rep = make_session_report_with_shot(7);
