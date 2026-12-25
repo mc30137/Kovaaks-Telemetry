@@ -2,9 +2,9 @@
 
 基于 **500Hz 只读外部进程内存采样 + 1000Hz Windows RawInput 鼠标增量监听** 的 KovaaK's（`FPSAimTrainer-Win64-Shipping.exe`）3D 靶面空间投影、瞄准生物力学可视化与本地 AI Coach 数据导出桌面工具（Rust + `eframe` / `egui`）。
 
-![v1.4.7 概览：最近训练项目、训练日历和分数趋势](docs/screenshots/v1.4.7-overview.png)
+![历史记录：Pasu 三赛段成绩卡、八局得分走势与滚动均值](docs/screenshots/v1.5.1-history-trend.png)
 
-*v1.4.7 概览页。截图由该版本的界面代码离屏渲染，使用合成训练记录，未连接游戏。*
+*v1.5.1 历史记录页。蓝点是每局实际得分，橙色虚线是滚动均值，黄色虚线是个人最高分。本文截图均由该版本的桌面界面渲染，使用合成训练记录，未连接游戏。*
 
 ---
 
@@ -58,21 +58,28 @@
 
 ## 界面预览
 
-展开可查看 v1.4.7 的历史记录和评分页面。两图与上方概览使用同一组示例对局。
-
 <details>
-<summary>历史记录：查看单局详情，对照同项目的近期趋势</summary>
+<summary>双图并排：把本局三个赛段和同项目的历史走势放在一起看</summary>
+
+![双图并排：左侧为本局命中率与 S1、S2、S3 分段成绩，右侧为同项目的历史得分](docs/screenshots/v1.5.1-dual-chart.png)
+
+示例对局只有一个有效的逐秒命中率样本，所以左图是一个点，不会把没开枪的时段画成 0%。
 
 [多指标曲线使用说明：等效分数、局部 SPM、命中率、射速、视角速度及历史参考](docs/multi-metric-curves.md)
-
-![v1.4.7 历史记录：同项目近期趋势、所选对局的指标与右侧对局列表](docs/screenshots/v1.4.7-history.png)
 
 </details>
 
 <details>
-<summary>评分：查看本局的训练重点和能力雷达图</summary>
+<summary>概览：查看训练日历和最近得分</summary>
 
-![v1.4.7 评分：当前对局的训练重点、综合评分与能力雷达图](docs/screenshots/v1.4.7-rating.png)
+![概览：连续训练天数、上次训练、训练日历与最近八局得分](docs/screenshots/v1.5.1-overview.png)
+
+</details>
+
+<details>
+<summary>评分：看看下一局该重点练什么</summary>
+
+![评分：本局的优先训练建议、对应的逐发时序入口和有效评分分项](docs/screenshots/v1.5.1-rating.png)
 
 </details>
 
