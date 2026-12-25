@@ -217,6 +217,7 @@ impl Ue4Reflector {
         if self.block_ptrs.len() < num_blocks {
             self.block_ptrs.resize(num_blocks, 0);
             let bytes_len = num_blocks * 8;
+            // SAFETY: `block_ptrs` 拥有 `num_blocks` 个已初始化 `u64`，字节长度精确为 `num_blocks * 8`，`u8` 对齐为 1；切片仅在本次读取内使用。
             let buf_ptr = unsafe {
                 std::slice::from_raw_parts_mut(
                     self.block_ptrs.as_mut_ptr() as *mut u8,
@@ -264,6 +265,7 @@ impl Ue4Reflector {
                 }
             } else {
                 let mut buf = vec![0u16; len];
+                // SAFETY: `buf` 拥有 `len` 个已初始化 `u16`，字节长度精确为 `len * 2`，`u8` 对齐为 1；切片仅在本次读取内使用。
                 let byte_slice = unsafe {
                     std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, len * 2)
                 };
@@ -441,6 +443,7 @@ impl Ue4Reflector {
 
         let num_chunks = (num_elements as usize).div_ceil(65536);
         let mut chunk_ptrs = vec![0u64; num_chunks.min(256)];
+        // SAFETY: `chunk_ptrs` 拥有已初始化 `u64`，字节长度精确为 `chunk_ptrs.len() * 8`，`u8` 对齐为 1；切片仅在本次读取内使用。
         let chunk_bytes = unsafe {
             std::slice::from_raw_parts_mut(
                 chunk_ptrs.as_mut_ptr() as *mut u8,

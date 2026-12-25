@@ -522,7 +522,7 @@ fn all_purple_needs_three_observed_strict_records_even_before_min_prior() {
 /// Optional end-to-end model diagnostic on synthetic chronological games (no disk or UI).
 /// Initialization, conditional/merged achievements and all quiet runs remain in the denominator.
 #[test]
-#[ignore]
+#[ignore = "合成长序列反馈预算离线诊断，按需使用 --ignored --nocapture 运行"]
 fn chronological_feedback_budget() {
     use super::{review, HighlightKind};
     use std::{collections::BTreeMap, hint::black_box, time::Instant};

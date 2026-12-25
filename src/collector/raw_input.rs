@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::ptr::null;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -76,8 +76,13 @@ impl RawInputAccumulator {
     }
 }
 
-static mut GLOBAL_ACCUMULATOR: Option<*const RawInputAccumulator> = None;
+/// 供窗口过程读取的累加器指针：由 RawInput 线程入口写入、所有退出路径清空；
+/// 指向的 `Arc<RawInputAccumulator>` 由该线程闭包持有，生命周期覆盖整个消息循环。
+static GLOBAL_ACCUMULATOR: AtomicPtr<RawInputAccumulator> = AtomicPtr::new(null_mut());
 
+// SAFETY: 仅由 Win32 消息循环以系统约定的签名回调；`WM_INPUT` 的 `lparam` 为有效 `HRAWINPUT`；
+// 读取包体前已校验 `sz >= size_of::<RawInputMousePacket>()`，并用 `read_unaligned` 避免 `[u8; 128]` 对齐为 1 造成的未对齐引用；
+// `GLOBAL_ACCUMULATOR` 非空时必指向仍存活的累加器（见 `spawn_raw_input_thread`）。
 unsafe extern "system" fn raw_input_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -95,9 +100,10 @@ unsafe extern "system" fn raw_input_wnd_proc(
             size_of::<RAWINPUTHEADER>() as u32,
         );
         if res != u32::MAX && (sz as usize) >= size_of::<RawInputMousePacket>() {
-            let pkt = &*(buf.as_ptr() as *const RawInputMousePacket);
+            let pkt = std::ptr::read_unaligned(buf.as_ptr() as *const RawInputMousePacket);
             if pkt.header.dwType == RIM_TYPEMOUSE {
-                if let Some(acc_ptr) = GLOBAL_ACCUMULATOR {
+                let acc_ptr = GLOBAL_ACCUMULATOR.load(Ordering::Acquire);
+                if !acc_ptr.is_null() {
                     let acc = &*acc_ptr;
                     let bf = pkt.mouse.buttons.us_button_flags;
                     if (bf & (RI_MOUSE_LEFT_BUTTON_DOWN as u16)) != 0 {
@@ -131,8 +137,10 @@ pub fn spawn_raw_input_thread(acc: Arc<RawInputAccumulator>) -> thread::JoinHand
     acc.running.store(true, Ordering::Release);
     thread::Builder::new()
         .name("kovaaks-rawinput-1000hz".to_string())
+        // SAFETY: 线程内创建并独占一个仅消息窗口，窗口过程只在本线程分发；`acc`（`Arc`）被闭包持有直到线程结束，
+        // 且 `GLOBAL_ACCUMULATOR` 在每条退出路径上先于闭包返回被清空；窗口在返回前一律 `DestroyWindow`。
         .spawn(move || unsafe {
-            GLOBAL_ACCUMULATOR = Some(Arc::as_ptr(&acc));
+            GLOBAL_ACCUMULATOR.store(Arc::as_ptr(&acc) as *mut RawInputAccumulator, Ordering::Release);
             let hinstance = GetModuleHandleW(null());
             let class_name: Vec<u16> = "KovaaksTelemetryRawInputSink\0".encode_utf16().collect();
 
@@ -159,6 +167,7 @@ pub fn spawn_raw_input_thread(acc: Arc<RawInputAccumulator>) -> thread::JoinHand
                 null(),
             );
             if hwnd == 0 {
+                GLOBAL_ACCUMULATOR.store(null_mut(), Ordering::Release);
                 acc.running.store(false, Ordering::Release);
                 return;
             }
@@ -171,6 +180,7 @@ pub fn spawn_raw_input_thread(acc: Arc<RawInputAccumulator>) -> thread::JoinHand
             };
             if RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
                 DestroyWindow(hwnd);
+                GLOBAL_ACCUMULATOR.store(null_mut(), Ordering::Release);
                 acc.running.store(false, Ordering::Release);
                 return;
             }
@@ -186,6 +196,7 @@ pub fn spawn_raw_input_thread(acc: Arc<RawInputAccumulator>) -> thread::JoinHand
             }
 
             DestroyWindow(hwnd);
+            GLOBAL_ACCUMULATOR.store(null_mut(), Ordering::Release);
             acc.running.store(false, Ordering::Release);
         })
         .expect("Failed to spawn RawInput thread")

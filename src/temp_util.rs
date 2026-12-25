@@ -162,6 +162,7 @@ fn move_file_noclobber(src: &Path, dest: &Path) -> io::Result<()> {
         s_w.push(0);
         let mut d_w: Vec<u16> = dest.as_os_str().encode_wide().collect();
         d_w.push(0);
+        // SAFETY: `s_w` / `d_w` 均为以 NUL 结尾的 UTF-16 缓冲，在调用期间保持存活且只读传入。
         let ok = unsafe { MoveFileExW(s_w.as_ptr(), d_w.as_ptr(), 0) };
         if ok != 0 {
             return Ok(());

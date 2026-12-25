@@ -632,7 +632,7 @@ pub(super) fn paint_pip_target_micro_window(
     painter.rect_filled(
         shadow_rect,
         Rounding::same(12.0),
-        Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+        palette::tint(Color32::BLACK, 110),
     );
 
     // 外壳容器

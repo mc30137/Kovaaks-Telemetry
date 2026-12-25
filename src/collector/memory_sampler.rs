@@ -272,6 +272,7 @@ pub struct QpcClock {
 impl QpcClock {
     pub fn new() -> Self {
         let mut freq: i64 = 1;
+        // SAFETY: 出参为有效的栈上 `&mut i64`，API 仅写入该变量。
         unsafe { QueryPerformanceFrequency(&mut freq) };
         Self {
             freq: freq.max(1),
@@ -281,6 +282,7 @@ impl QpcClock {
     #[inline]
     pub fn now_ticks(&self) -> i64 {
         let mut ticks: i64 = 0;
+        // SAFETY: 出参为有效的栈上 `&mut i64`，API 仅写入该变量。
         unsafe { QueryPerformanceCounter(&mut ticks) };
         ticks
     }
@@ -1142,6 +1144,7 @@ impl MemorySampler {
             if chars_data != 0 && (1..=64).contains(&chars_count) {
                 let count = chars_count as usize;
                 let mut ptrs = vec![0u64; count];
+                // SAFETY: `ptrs` 拥有 `count` 个已初始化的 `u64`（共 `count * 8` 字节），`u8` 对齐为 1；该切片不逃逸出本作用域且期间无其他别名访问 `ptrs`。
                 let byte_slice = unsafe {
                     std::slice::from_raw_parts_mut(ptrs.as_mut_ptr() as *mut u8, count * 8)
                 };
@@ -1171,6 +1174,7 @@ impl MemorySampler {
                 if actors_data != 0 && (1..=10000).contains(&actors_count) {
                     let count = (actors_count as usize).min(4096);
                     let mut ptrs = vec![0u64; count];
+                    // SAFETY: `ptrs` 拥有 `count` 个已初始化的 `u64`（共 `count * 8` 字节），`u8` 对齐为 1；该切片不逃逸出本作用域且期间无其他别名访问 `ptrs`。
                     let byte_slice = unsafe {
                         std::slice::from_raw_parts_mut(ptrs.as_mut_ptr() as *mut u8, count * 8)
                     };
@@ -1492,6 +1496,7 @@ impl MemorySampler {
         let _ = self.refresh_actor_handles(proc, reflector);
         self.last_actor_scan_ticks = Some(self.clock.now_ticks());
 
+        // SAFETY: 安全属性与名称指针均为空；返回句柄为 0 表示失败，后续一律以 `timer != 0` 守卫使用。
         let timer = unsafe {
             CreateWaitableTimerExW(
                 null(),
@@ -1547,6 +1552,7 @@ impl MemorySampler {
                 if rem_ms > 0.45 && timer != 0 {
                     let wait_100ns = -(((rem_ms - 0.30) * 10_000.0) as i64);
                     if wait_100ns < 0 {
+                        // SAFETY: `timer` 已校验非 0；`&wait_100ns` 指向有效栈变量，调用期间不会被释放；完成回调与上下文均为空。
                         unsafe {
                             SetWaitableTimer(timer, &wait_100ns, 0, None, null(), 0);
                             WaitForSingleObject(timer, 2);
@@ -1559,6 +1565,7 @@ impl MemorySampler {
         }
 
         if timer != 0 {
+            // SAFETY: `timer` 为本函数创建且非 0 的有效句柄，此处是唯一一次关闭，之后不再使用。
             unsafe { CloseHandle(timer) };
         }
 

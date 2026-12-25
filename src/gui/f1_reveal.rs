@@ -397,7 +397,7 @@ impl F1RevealClock {
                     cur_s,
                     cur_d,
                     F1_WHITE,
-                    Color32::from_rgba_unmultiplied(214, 220, 232, 140),
+                    palette::tint(Color32::from_rgb(214, 220, 232), 140),
                     palette::accent(),
                     false,
                 )
@@ -872,7 +872,7 @@ pub(crate) fn paint_f1_broadcast_card(
     p.vline(
         rank_rect.right(),
         header_rect.y_range(),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 19, 25, 36)),
+        Stroke::new(1.0, palette::tint(Color32::from_rgb(16, 19, 25), 36)),
     );
 
     // 右侧时长胶囊 + 可选重播按钮
@@ -918,7 +918,7 @@ pub(crate) fn paint_f1_broadcast_card(
         let bg = if resp.hovered() {
             Color32::from_rgb(40, 46, 58)
         } else {
-            Color32::from_rgba_unmultiplied(16, 19, 25, 28)
+            palette::tint(Color32::from_rgb(16, 19, 25), 28)
         };
         let fg = if resp.hovered() {
             F1_WHITE
@@ -1054,7 +1054,7 @@ pub(crate) fn paint_f1_broadcast_card(
     p.hline(
         score_rect.x_range(),
         score_rect.bottom(),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+        Stroke::new(1.0, palette::tint(Color32::WHITE, 22)),
     );
 
     // ---------------- Row 3: 底部 3 格赛段条 ----------------
@@ -1083,7 +1083,7 @@ pub(crate) fn paint_f1_broadcast_card(
             p.vline(
                 cell_rect.left(),
                 cell_rect.y_range(),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                Stroke::new(1.0, palette::tint(Color32::WHITE, 22)),
             );
         }
 
@@ -1122,7 +1122,7 @@ pub(crate) fn paint_f1_broadcast_card(
         p.rect_filled(
             track,
             Rounding::ZERO,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+            palette::tint(Color32::WHITE, 36),
         );
         if cell.fill_frac > 0.001 {
             let fill = Rect::from_min_size(
@@ -1136,7 +1136,7 @@ pub(crate) fn paint_f1_broadcast_card(
     p.rect_stroke(
         outer,
         card_round,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 23)),
+        Stroke::new(1.0, palette::tint(Color32::WHITE, 23)),
     );
 
     replayed

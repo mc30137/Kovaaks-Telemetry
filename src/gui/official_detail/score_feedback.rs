@@ -495,14 +495,14 @@ pub(super) fn dock(
                 p.rect_filled(
                     Rect::from_min_size(rect.min, vec2(cell, 3.)),
                     0.,
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                    palette::tint(egui::Color32::WHITE, 24),
                 );
             }
             Some(F1SectorStage::Rolling { progress }) => {
                 p.rect_filled(
                     Rect::from_min_size(rect.min, vec2(cell, 3.)),
                     0.,
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                    palette::tint(egui::Color32::WHITE, 24),
                 );
                 p.rect_filled(
                     Rect::from_min_size(rect.min, vec2(cell * progress.clamp(0., 1.), 3.)),
@@ -640,7 +640,7 @@ pub(super) fn dock(
                 Some(F1SectorStage::Rolling { progress }) => {
                     let lit = (progress * 10.0).floor() as usize;
                     if j < lit {
-                        egui::Color32::from_rgba_unmultiplied(245, 247, 250, 115)
+                        palette::tint(egui::Color32::from_rgb(245, 247, 250), 115)
                     } else {
                         dim_cell
                     }

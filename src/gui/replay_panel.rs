@@ -13,19 +13,19 @@
 #![allow(float_literal_f32_fallback)]
 
 mod fpv_paint;
-mod helpers;
+mod paint_primitives;
 mod view_speed_plot;
 mod trace_paint;
 #[allow(unused_imports)]
 use fpv_paint::*;
 #[allow(unused_imports)]
-use helpers::*;
+use paint_primitives::*;
 #[allow(unused_imports)]
 use trace_paint::*;
 #[allow(unused_imports)]
 pub(crate) use fpv_paint::replay_label_colors;
 #[allow(unused_imports)]
-pub use helpers::{aimlabs_speed_gradient_color, aimlabs_time_gradient_color};
+pub use paint_primitives::{aimlabs_speed_gradient_color, aimlabs_time_gradient_color};
 use eframe::egui::{
     self, Align2, Color32, FontId, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
 };
