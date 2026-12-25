@@ -801,6 +801,78 @@ pub fn build_local_count_timeline(
     })
 }
 
+/// 主报告的计数器跨度也纳入开局首个实读之前的有效计数，稀疏流则只从
+/// `LiveRead && !capture_gap` 开段。因此两者可能恰好差这段头部增量。
+/// 仅同局官方总账与主报告精确一致、头部计数连续且没有其他断档时，
+/// 将该增量转入盲窗总量；不改变任何观测锚点或缺证区间。
+fn reconcile_verified_opening_delta(
+    timeline: &mut LocalCountTimeline,
+    frames: &[WorldFrameSnapshot],
+    integrity: &crate::types::IntegrityCheck,
+) {
+    if !integrity.perf_file_matched
+        || integrity.telemetry_shots_fired != integrity.official_shots_fired
+        || integrity.telemetry_shots_hit != integrity.official_shots_hit
+        || timeline.opening_baseline.first_live_ms == 0
+        || timeline.segments.len() != 1
+        || timeline
+            .invalid_spans
+            .iter()
+            .any(|span| span[1] > timeline.opening_baseline.first_live_ms)
+    {
+        return;
+    }
+
+    let Some(first_live_index) = frames.iter().position(|f| {
+        !f.capture_gap && f.effective_counter_quality() == CounterReadQuality::LiveRead
+    }) else {
+        return;
+    };
+    let first_live = &frames[first_live_index];
+    let mut valid_prefix = frames[..=first_live_index]
+        .iter()
+        .filter(|f| f.weapon_counter_valid);
+    let Some(first_valid) = valid_prefix.next() else {
+        return;
+    };
+    // 切枪或计数回退可能属于上一局，不能从总账差值反推这种未知头部。
+    if first_live.weapon_actor_id == 0 || first_valid.weapon_actor_id != first_live.weapon_actor_id {
+        return;
+    }
+    let mut previous = first_valid;
+    for frame in valid_prefix {
+        if frame.weapon_actor_id != first_live.weapon_actor_id
+            || frame.shots_fired_total < previous.shots_fired_total
+            || frame.shots_hit_total < previous.shots_hit_total
+        {
+            return;
+        }
+        previous = frame;
+    }
+    let delta_fired = first_live.shots_fired_total - first_valid.shots_fired_total;
+    let delta_hit = first_live.shots_hit_total - first_valid.shots_hit_total;
+    // 原基线补偿的是 first_valid 已累计的量，新增部分是其后的已见证增量，
+    // 不能重复计算，也不能凭空补齐其他来源的账差。
+    if timeline.clock.total_fired.checked_add(delta_fired) != Some(integrity.official_shots_fired)
+        || timeline.clock.total_hit.checked_add(delta_hit) != Some(integrity.official_shots_hit)
+    {
+        return;
+    }
+    let Some(fired) = timeline.opening_baseline.fired.checked_add(delta_fired) else {
+        return;
+    };
+    let Some(hit) = timeline.opening_baseline.hit.checked_add(delta_hit) else {
+        return;
+    };
+    if hit > fired {
+        return;
+    }
+    timeline.opening_baseline.fired = fired;
+    timeline.opening_baseline.hit = hit;
+    timeline.clock.total_fired = integrity.official_shots_fired;
+    timeline.clock.total_hit = integrity.official_shots_hit;
+}
+
 /// 从 500 Hz 帧窗捕获离散开火 / 命中 / 击杀事件。
 ///
 /// 命中判定沿用 [`detect_and_project_shots`] 的官方口径（开火后 50 ms 内命中计数增加，
@@ -1018,6 +1090,9 @@ pub fn build_replay_json_for_report_with_trim(
         opening_baseline,
         trim_head_ms,
     );
+    if let Some(timeline) = replay.count_timeline.as_mut() {
+        reconcile_verified_opening_delta(timeline, frames, ic);
+    }
     crate::replay_events::reconcile(&mut replay, report);
     finish_replay_json(
         &mut replay,
@@ -1671,6 +1746,132 @@ mod tests {
         assert_eq!(tl.segments[1].base_hit, seg0_dh);
         assert_eq!(tl.clock.total_fired, 20 + seg0_df + seg1_df);
         assert_eq!(tl.clock.total_hit, 15 + seg0_dh + seg1_dh);
+    }
+
+    fn early_live_frames(initial: u32) -> Vec<WorldFrameSnapshot> {
+        [initial, initial + 1, initial + 2, initial + 2, initial + 3]
+            .iter()
+            .enumerate()
+            .map(|(i, &count)| WorldFrameSnapshot {
+                timestamp_ms: i as f64 * 2.0,
+                weapon_counter_valid: true,
+                weapon_counter_quality: if i == 0 {
+                    CounterReadQuality::HeldFallback
+                } else {
+                    CounterReadQuality::LiveRead
+                },
+                weapon_actor_id: 77,
+                shots_fired_total: count,
+                shots_hit_total: count,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn verified_count(fired: u32, hit: u32) -> crate::types::IntegrityCheck {
+        crate::types::IntegrityCheck {
+            perf_file_matched: true,
+            official_shots_fired: fired,
+            telemetry_shots_fired: fired,
+            official_shots_hit: hit,
+            telemetry_shots_hit: hit,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn early_live_opening_shot_is_counted_without_timestamp_or_double_count() {
+        // Includes a valid-but-not-live head at t=0, then one new shot by t=2ms.
+        let frames = early_live_frames(0);
+        let mut timeline = build_local_count_timeline(&frames, 0, false, (0, 0), 0).unwrap();
+        assert_eq!((timeline.clock.total_fired, timeline.clock.total_hit), (2, 2));
+        let segments = timeline.segments.clone();
+        let invalid = timeline.invalid_spans.clone();
+        reconcile_verified_opening_delta(&mut timeline, &frames, &verified_count(3, 3));
+        assert_eq!((timeline.clock.total_fired, timeline.clock.total_hit), (3, 3));
+        assert_eq!(
+            timeline.opening_baseline,
+            LocalOpeningBaseline {
+                fired: 1,
+                hit: 1,
+                first_live_ms: 2,
+            }
+        );
+        assert_eq!(timeline.segments, segments);
+        assert_eq!(timeline.invalid_spans, invalid);
+        reconcile_verified_opening_delta(&mut timeline, &frames, &verified_count(3, 3));
+        assert_eq!((timeline.clock.total_fired, timeline.clock.total_hit), (3, 3));
+        assert_eq!(timeline.opening_baseline.fired, 1);
+    }
+
+    #[test]
+    fn early_live_adds_only_delta_after_an_existing_verified_baseline() {
+        let frames = early_live_frames(1);
+        let mut timeline = build_local_count_timeline(&frames, 0, true, (1, 1), 0).unwrap();
+        reconcile_verified_opening_delta(&mut timeline, &frames, &verified_count(4, 4));
+        assert_eq!(
+            timeline.opening_baseline,
+            LocalOpeningBaseline {
+                fired: 2,
+                hit: 2,
+                first_live_ms: 2,
+            }
+        );
+        assert_eq!((timeline.clock.total_fired, timeline.clock.total_hit), (4, 4));
+        assert_eq!((timeline.segments[0].base_fired, timeline.segments[0].base_hit), (0, 0));
+    }
+
+    #[test]
+    fn early_live_report_export_preserves_exact_head_count_and_gap() {
+        // 首个帧有计数但带断档标记（例如上游切片边界），P2 不用其定位开火。
+        let mut frames = synth_frames(2.0, 1, false, 0);
+        for (i, frame) in frames.iter_mut().enumerate() {
+            frame.weapon_actor_id = 77;
+            frame.capture_gap = i == 0;
+            frame.shots_fired_total = u32::from(i >= 1) + u32::from(i >= 400) + u32::from(i >= 800);
+            frame.shots_hit_total = frame.shots_fired_total;
+        }
+        let report = crate::types::AiCoachSessionReport {
+            session_meta: crate::types::SessionMeta {
+                scenario_name: "SyntheticClick".into(),
+                duration_sec: 2.0,
+                integrity_check: verified_count(3, 3),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (json, _) = build_replay_json_for_report(&frames, &report, 0).unwrap();
+        let replay: SessionReplayData = serde_json::from_str(&json).unwrap();
+        let tl = replay.count_timeline.unwrap();
+        assert_eq!((tl.clock.total_fired, tl.clock.total_hit), (3, 3));
+        assert_eq!(tl.opening_baseline.first_live_ms, 2);
+        assert_eq!(tl.opening_baseline.fired, 1);
+        assert_eq!(tl.invalid_spans, vec![[0, 2]]);
+        assert_eq!(tl.segments[0].samples.first().unwrap().0, 2);
+        assert_eq!(tl.segments[0].samples.first().unwrap().1, 0);
+    }
+
+    #[test]
+    fn early_live_never_recovers_unverified_or_nonopening_gaps() {
+        let frames = early_live_frames(0);
+        let mut timeline = build_local_count_timeline(&frames, 0, false, (0, 0), 0).unwrap();
+        let mut integrity = verified_count(3, 3);
+        integrity.perf_file_matched = false;
+        reconcile_verified_opening_delta(&mut timeline, &frames, &integrity);
+        reconcile_verified_opening_delta(&mut timeline, &frames, &verified_count(4, 4));
+        assert_eq!(timeline.opening_baseline.fired, 0);
+        for change in [0, 1, 2] {
+            let mut suspect = frames.clone();
+            match change {
+                0 => suspect[0].weapon_actor_id = 99,
+                1 => suspect[2].weapon_counter_valid = false,
+                _ => suspect[0].shots_fired_total = 2,
+            }
+            let mut tl = build_local_count_timeline(&suspect, 0, false, (0, 0), 0).unwrap();
+            let candidate = verified_count(tl.clock.total_fired + 1, tl.clock.total_hit + 1);
+            reconcile_verified_opening_delta(&mut tl, &suspect, &candidate);
+            assert_eq!(tl.opening_baseline.fired, 0);
+        }
     }
 
     #[test]
