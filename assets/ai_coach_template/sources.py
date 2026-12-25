@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import glob
 import json
+import math
+import struct
+import subprocess
 import os
 import sys
 import zlib
@@ -47,7 +50,7 @@ def _load_json(path: str, default: Any = None) -> Any:
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
+    except (OSError, ValueError, RecursionError):
         return default
 
 
@@ -173,7 +176,7 @@ def _scan_kovaak_csvs(cache: CacheIndex) -> Tuple[List[Dict[str, Any]], Dict[str
         else:
             try:
                 st = pp.parse_stats_csv(p, perf=None)
-            except Exception:
+            except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError):
                 continue
             w0 = st.get("window_start_epoch_ms")
             if not w0:
@@ -270,11 +273,8 @@ def _scan_native_runs(cache: CacheIndex) -> List[Dict[str, Any]]:
             }
             cache.put(p, {k: v for k, v in e.items() if k not in ("source_path", "trace_path")})
             entries.append(e)
-        except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, AttributeError, zlib.error) as exc:
+        except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError, RecursionError, zlib.error) as exc:
             print(f"[sources] 跳过损坏的 native run ({p}): {exc}", file=sys.stderr)
-            continue
-        except Exception as exc:
-            print(f"[sources] 跳过解析失败的 native run ({p}): {exc}", file=sys.stderr)
             continue
     return entries
 
@@ -490,11 +490,8 @@ def load_full_run(entry: Dict[str, Any], cache: Optional[CacheIndex] = None) -> 
     if src == "native":
         try:
             kdata = pp.parse_krun_gz(entry["trace_path"])
-        except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, zlib.error) as exc:
+        except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError, RecursionError, zlib.error) as exc:
             print(f"[sources] 读取 native run 失败 ({entry.get('trace_path')}): {exc}", file=sys.stderr)
-            kdata = None
-        except Exception as exc:
-            print(f"[sources] 读取 native run 异常 ({entry.get('trace_path')}): {exc}", file=sys.stderr)
             kdata = None
         if isinstance(kdata, dict) and kdata:
             raw_stats = kdata.get("stats")
@@ -508,7 +505,7 @@ def load_full_run(entry: Dict[str, Any], cache: Optional[CacheIndex] = None) -> 
     elif src == "refleks":
         try:
             rf = pp.parse_refleks_file(entry["trace_path"])
-        except Exception as exc:
+        except (OSError, EOFError, ValueError, TypeError, KeyError, IndexError, OverflowError, struct.error, subprocess.SubprocessError) as exc:
             print(f"[sources] 读取 refleks run 失败 ({entry.get('trace_path')}): {exc}", file=sys.stderr)
             rf = None
         if isinstance(rf, dict) and rf:
@@ -520,12 +517,12 @@ def load_full_run(entry: Dict[str, Any], cache: Optional[CacheIndex] = None) -> 
         if entry.get("perf_path") and os.path.exists(entry["perf_path"]):
             try:
                 perf_data = pp.parse_perf_file(entry["perf_path"])
-            except Exception:
+            except (OSError, ValueError, TypeError, IndexError, OverflowError, struct.error):
                 perf_data = None
         if entry.get("csv_path") and os.path.exists(entry["csv_path"]):
             try:
                 stats_data = pp.parse_stats_csv(entry["csv_path"], perf=perf_data)
-            except Exception:
+            except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError):
                 stats_data = None
         if src == "ac_run" and entry.get("trace_path"):
             tr = pp.parse_acri_trace(entry["trace_path"], window_start_ms=entry.get("window_start_epoch_ms"))

@@ -244,17 +244,21 @@ pub(super) fn render_collector_diagnostic_banner(
 /// 一行采集摘要，完整的来源、校准和诊断信息按需打开。
 ///
 /// **不得再画项目名**：历史页项目名的唯一入口是 `history_shell::render_scenario_trigger`。
-#[allow(clippy::too_many_arguments)]
+pub(super) struct SessionHeaderView<'a> {
+    pub(super) report: &'a AiCoachSessionReport,
+    pub(super) agg_opt: Option<&'a AggregatedSessionView>,
+    pub(super) run_highlights: Option<&'a crate::gui::sector_best::RunHighlights>,
+    pub(super) selected_window_sec: usize,
+    pub(super) paired_paused: bool,
+}
+
 pub(super) fn render_session_header_bar(
     ui: &mut egui::Ui,
-    report: &AiCoachSessionReport,
     lang: UiLang,
-    agg_opt: Option<&AggregatedSessionView>,
-    run_highlights: Option<&crate::gui::sector_best::RunHighlights>,
-    selected_window_sec: usize,
     open: &mut bool,
-    paired_paused: bool,
+    view: SessionHeaderView<'_>,
 ) {
+    let SessionHeaderView { report, agg_opt, run_highlights, selected_window_sec, paired_paused } = view;
     let cur_lang = lang;
     let meta = &report.session_meta;
     let ic = &meta.integrity_check;
@@ -622,23 +626,28 @@ pub(super) fn render_empty_scope_notice(
         });
 }
 
-/// Returns the newly chosen baseline, including an explicit clear.
-#[allow(clippy::too_many_arguments)]
+/// 命令栏只读视图；对局范围及选择结果仍由宿主处理。
+struct CommandRowView<'a> {
+    display: &'a str,
+    docked: bool,
+    scanning: bool,
+    scenario: Option<&'a str>,
+    can_compare: bool,
+    sessions: &'a [SessionSummaryEntry],
+    target: Option<&'a Path>,
+    score: Option<f32>,
+    current_path: Option<&'a Path>,
+}
+
+/// 返回新选择的对比基准，允许显式清空。
 fn command_row(
     ui: &mut egui::Ui,
     lang: UiLang,
     state: &mut HistoryShellState,
-    display: &str,
-    docked: bool,
-    scanning: bool,
-    scenario: Option<&str>,
     scope_value: &mut ScenarioTimeScope,
-    can_compare: bool,
-    sessions: &[SessionSummaryEntry],
-    target: Option<&Path>,
-    score: Option<f32>,
-    current_path: Option<&Path>,
+    view: CommandRowView<'_>,
 ) -> Option<Option<PathBuf>> {
+    let CommandRowView { display, docked, scanning, scenario, can_compare, sessions, target, score, current_path } = view;
     let mut selection = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.;
@@ -777,18 +786,18 @@ impl KovaaksCoachApp {
             ui,
             lang,
             &mut self.history_shell,
-            display,
-            docked,
-            self.official_history.is_scanning(),
-            scenario.as_deref(),
             &mut self.time_scope,
-            can_compare,
-            &self.sessions,
-            self.compare_session_path.as_deref(),
-            self.compare_report
-                .as_ref()
-                .and_then(|c| crate::gui::data::measured_score(&c.session_meta.integrity_check)),
-            self.selected_session_path.as_deref(),
+            CommandRowView {
+                display,
+                docked,
+                scanning: self.official_history.is_scanning(),
+                scenario: scenario.as_deref(),
+                can_compare,
+                sessions: &self.sessions,
+                target: self.compare_session_path.as_deref(),
+                score: self.compare_report.as_ref().and_then(|c| crate::gui::data::measured_score(&c.session_meta.integrity_check)),
+                current_path: self.selected_session_path.as_deref(),
+            },
         );
         if !can_compare || selection == Some(None) {
             self.clear_compare_session();
@@ -902,18 +911,22 @@ impl KovaaksCoachApp {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// 历史舞台只读资料，不包含设置写盘或选择修改权限。
+pub(super) struct HistoryStageView<'a> {
+    pub(super) rows: &'a [HistoryRunRow],
+    pub(super) scenario: &'a str,
+    pub(super) pb: &'a crate::gui::official_history::DualPbSummary,
+    pub(super) row: Option<&'a HistoryRunRow>,
+    pub(super) highlights: Option<&'a crate::gui::sector_best::RunHighlights>,
+    pub(super) has_review: bool,
+}
+
 pub(super) fn history_stage(
     ui: &mut egui::Ui,
     lang: UiLang,
     state: &mut HistoryShellState,
-    rows: &[HistoryRunRow],
-    scenario: &str,
-    pb: &crate::gui::official_history::DualPbSummary,
     action: &mut Option<HistoryShellAction>,
-    row: Option<&HistoryRunRow>,
-    highlights: Option<&crate::gui::sector_best::RunHighlights>,
-    has_review: bool,
+    view: HistoryStageView<'_>,
     draw: impl FnOnce(
         &mut egui::Ui,
         &HistoryRunRow,
@@ -921,6 +934,7 @@ pub(super) fn history_stage(
         &mut Option<usize>,
     ) -> crate::gui::official_detail::PerfCurveAction,
 ) -> crate::gui::official_detail::PerfCurveAction {
+    let HistoryStageView { rows, scenario, pb, row, highlights, has_review } = view;
     use crate::gui::{
         history_shell::HistoryStageMode::*, official_detail::*, settings::ScoreCurveMode,
     };
@@ -1431,29 +1445,14 @@ pub(super) fn render_head_to_head_comparison_panel(
     });
 }
 
-#[cfg(test)]
-/// 根据 KPI 卡片总数与可用宽度决定每行卡片数，避免窗口化模式下单行挤入过多窄卡导致文字拥挤。
-pub(super) fn kpi_ribbon_row_splits(card_count: usize, available_width: f32) -> &'static [usize] {
-    match card_count {
-        6 => {
-            if available_width >= 1140.0 {
-                &[6]
-            } else if available_width >= 560.0 {
-                &[3, 3]
-            } else {
-                &[2, 2, 2]
-            }
-        }
-        7 => {
-            if available_width >= 1320.0 {
-                &[7]
-            } else if available_width >= 720.0 {
-                &[4, 3]
-            } else {
-                &[3, 2, 2]
-            }
-        }
-        _ => &[],
+/// KPI 右栏每行卡片数：广播结算使用实际右栏宽度，普通英雄卡沿用整体窄窗判定。
+pub(super) fn kpi_ribbon_columns(use_f1: bool, available_width: f32, narrow: bool) -> usize {
+    if use_f1 {
+        if available_width >= 660.0 { 6 } else { 3 }
+    } else if narrow {
+        2
+    } else {
+        4
     }
 }
 
@@ -1805,24 +1804,30 @@ fn readout(ui: &mut egui::Ui, v: &Readout<'_>, size: f32, matrix: bool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// 单局及对比 KPI 的只读展示证据；导航意图由 PageNavActions 回传。
+pub(super) struct GlobalKpiView<'a> {
+    pub(super) report: &'a AiCoachSessionReport,
+    pub(super) replay: Option<&'a ReplaySequence>,
+    pub(super) agg: Option<&'a AggregatedSessionView>,
+    pub(super) cmp: Option<&'a AiCoachSessionReport>,
+    pub(super) cmp_replay: Option<&'a ReplaySequence>,
+    pub(super) review: Option<&'a crate::gui::score_sectors::Review>,
+    pub(super) celebration: Option<&'a crate::gui::celebration::CelebrationFrame>,
+    pub(super) insights: Option<&'a crate::gui::local_insights::LocalSessionInsights>,
+    pub(super) best: Option<&'a crate::gui::sector_best::WindowHighlight>,
+    pub(super) f1: Option<(
+        &'a crate::gui::f1_reveal::F1CardMeta<'a>,
+        &'a crate::gui::f1_reveal::F1RevealFrame,
+    )>,
+    pub(super) paired_paused: bool,
+}
+
 pub(super) fn render_global_kpi_ribbon(
     ui: &mut egui::Ui,
-    report: &AiCoachSessionReport,
-    replay: Option<&ReplaySequence>,
     lang: UiLang,
-    agg: Option<&AggregatedSessionView>,
-    (cmp, cmp_replay): (Option<&AiCoachSessionReport>, Option<&ReplaySequence>),
-    review: Option<&crate::gui::score_sectors::Review>,
-    celebration: Option<&crate::gui::celebration::CelebrationFrame>,
-    insights: Option<&crate::gui::local_insights::LocalSessionInsights>,
-    best: Option<&crate::gui::sector_best::WindowHighlight>,
-    f1: Option<(
-        &crate::gui::f1_reveal::F1CardMeta<'_>,
-        &crate::gui::f1_reveal::F1RevealFrame,
-    )>,
-    paired_paused: bool,
+    view: GlobalKpiView<'_>,
 ) -> PageNavActions {
+    let GlobalKpiView { report, replay, agg, cmp, cmp_replay, review, celebration, insights, best, f1, paired_paused } = view;
     use crate::gui::{data, glossary::texts, motion, widgets::lerp_color};
     let mut actions = PageNavActions::default();
     let mode = kpi_metric_mode(report);
@@ -2197,11 +2202,7 @@ pub(super) fn render_global_kpi_ribbon(
             };
             if use_f1 {
                 let kpis = [&accuracy, &third, &first, &mechanics, &velocity, &sectors];
-                let per_row = if ui.available_width() >= 660.0 {
-                    6
-                } else {
-                    3
-                };
+                let per_row = kpi_ribbon_columns(true, ui.available_width(), narrow);
                 for group in kpis.chunks(per_row) {
                     ui.columns(group.len(), |cols| {
                         for (col, v) in cols.iter_mut().zip(group.iter().copied()) {
@@ -2210,7 +2211,7 @@ pub(super) fn render_global_kpi_ribbon(
                     });
                 }
             } else {
-                for group in [&first, &mechanics, &velocity, &sectors].chunks(if narrow { 2 } else { 4 })
+                for group in [&first, &mechanics, &velocity, &sectors].chunks(kpi_ribbon_columns(false, ui.available_width(), narrow))
                 {
                     ui.columns(group.len(), |cols| {
                         for (col, v) in cols.iter_mut().zip(group.iter().copied()) {
@@ -2339,13 +2340,15 @@ mod tests {
                             ui,
                             UiLang::En,
                             state,
-                            std::slice::from_ref(&row),
-                            &row.scenario_key,
-                            &Default::default(),
                             &mut None,
-                            Some(&row),
-                            None,
-                            false,
+                            HistoryStageView {
+                                rows: std::slice::from_ref(&row),
+                                scenario: &row.scenario_key,
+                                pb: &Default::default(),
+                                row: Some(&row),
+                                highlights: None,
+                                has_review: false,
+                            },
                             |_, _, _, _| Default::default(),
                         );
                     });
@@ -2443,19 +2446,25 @@ mod tests {
                                         ui,
                                         lang,
                                         &mut state,
-                                        "A very long scenario name that must fit",
-                                        width >= 820.,
-                                        false,
-                                        Some("Layout"),
                                         &mut ScenarioTimeScope::CurrentRun,
-                                        true,
-                                        &[],
-                                        None,
-                                        None,
-                                        None,
+                                        CommandRowView {
+                                            display: "A very long scenario name that must fit",
+                                            docked: width >= 820.,
+                                            scanning: false,
+                                            scenario: Some("Layout"),
+                                            can_compare: true,
+                                            sessions: &[],
+                                            target: None,
+                                            score: None,
+                                            current_path: None,
+                                        },
                                     );
                                     render_session_header_bar(
-                                        ui, &report, lang, None, None, 10, &mut false, false,
+                                        ui, lang, &mut false,
+                                        SessionHeaderView {
+                                            report: &report, agg_opt: None, run_highlights: None,
+                                            selected_window_sec: 10, paired_paused: false,
+                                        },
                                     );
                                     let f1_inputs = crate::gui::f1_reveal::F1RevealInputs::fallback(
                                         Some(f64::from(row.score)),
@@ -2489,17 +2498,13 @@ mod tests {
                                     };
                                     render_global_kpi_ribbon(
                                         ui,
-                                        &report,
-                                        None,
                                         lang,
-                                        None,
-                                        (None, None),
-                                        None,
-                                        None,
-                                        Some(&insights),
-                                        None,
-                                        Some((&f1_meta, &f1_frame)),
-                                        false,
+                                        GlobalKpiView {
+                                            report: &report, replay: None, agg: None, cmp: None,
+                                            cmp_replay: None, review: None, celebration: None,
+                                            insights: Some(&insights), best: None,
+                                            f1: Some((&f1_meta, &f1_frame)), paired_paused: false,
+                                        },
                                     );
                                     assert!(
                                         ui.cursor().top() < if width >= 820. { 260. } else { 430. },
@@ -2509,13 +2514,13 @@ mod tests {
                                         ui,
                                         lang,
                                         &mut state,
-                                        std::slice::from_ref(&row),
-                                        &row.scenario_key,
-                                        &Default::default(),
                                         &mut None,
-                                        Some(&row),
-                                        None,
-                                        false,
+                                        HistoryStageView {
+                                            rows: std::slice::from_ref(&row),
+                                            scenario: &row.scenario_key,
+                                            pb: &Default::default(),
+                                            row: Some(&row), highlights: None, has_review: false,
+                                        },
                                         |ui, _, _, _| {
                                             curve = Some(ui.available_width());
                                             Default::default()

@@ -205,7 +205,7 @@ def _safe_float(v: Any, default: Optional[float] = None) -> Optional[float]:
         if not s:
             return default
         return float(s)
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -215,7 +215,7 @@ def _safe_int(v: Any, default: Optional[int] = None) -> Optional[int]:
         return default
     try:
         return int(round(f))
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -665,13 +665,13 @@ def parse_refleks_file(
     if perf_path:
         try:
             perf_data = parse_perf_file(perf_path)
-        except Exception:
+        except (OSError, ValueError, TypeError, IndexError, OverflowError, struct.error):
             perf_data = None
     stats_data = None
     if csv_path:
         try:
             stats_data = parse_stats_csv(csv_path, perf=perf_data)
-        except Exception:
+        except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError):
             stats_data = None
 
     w0 = None

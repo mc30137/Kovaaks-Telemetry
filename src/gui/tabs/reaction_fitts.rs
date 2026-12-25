@@ -635,14 +635,15 @@ impl ReactionFittsTab {
         draw_cartesian_grid(
             &painter,
             plot_rect,
-            x_min,
-            x_max,
-            y_min,
-            y_max,
-            tr(lang, "拉枪角度 (°)", "Flick Angle (°)"),
-            match self.fitts_y_axis {
-                FittsYAxis::LandingRatio => tr(lang, "着陆比", "Landing Ratio"),
-                FittsYAxis::FlickPlusMicroMs => tr(lang, "耗时 (ms)", "Time (ms)"),
+            crate::gui::widgets::PlotAxis {
+                min: x_min, max: x_max, label: tr(lang, "拉枪角度 (°)", "Flick Angle (°)"),
+            },
+            crate::gui::widgets::PlotAxis {
+                min: y_min, max: y_max,
+                label: match self.fitts_y_axis {
+                    FittsYAxis::LandingRatio => tr(lang, "着陆比", "Landing Ratio"),
+                    FittsYAxis::FlickPlusMicroMs => tr(lang, "耗时 (ms)", "Time (ms)"),
+                },
             },
         );
 

@@ -441,18 +441,7 @@ pub(crate) fn collapsed_nav_button(
     response.on_hover_text(hint)
 }
 
-/// 展开态导航按钮（`height 36px`，左侧 19×19 图标 + 标签 + 右侧静态蓝色角标）。
-#[allow(dead_code)]
-pub(crate) fn expanded_nav_button(
-    ui: &mut egui::Ui,
-    icon: NavIcon,
-    label: &str,
-    selected: bool,
-    badge: Option<&str>,
-) -> egui::Response {
-    expanded_nav_button_fade(ui, icon, label, selected, badge, 1.)
-}
-
+/// 展开态导航按钮（36px 高，含标签和角标）；alpha 控制展开过渡中文本的透明度。
 pub(crate) fn expanded_nav_button_fade(
     ui: &mut egui::Ui,
     icon: NavIcon,

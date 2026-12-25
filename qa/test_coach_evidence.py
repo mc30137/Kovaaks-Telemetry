@@ -1,5 +1,9 @@
 """AI 教练证据归属与口径回归；只在临时工作区创建合成数据。"""
 import io
+import gzip
+import re
+import shutil
+import subprocess
 import json
 import os
 import sys
@@ -58,6 +62,53 @@ class EvidenceTests(unittest.TestCase):
 
     def write(self, data, name="test.json"):
         (self.exports / name).write_text(json.dumps(data), encoding="utf-8")
+
+    def test_native_scan_accepts_valid_and_skips_bad_archives(self):
+        native = self.root / "native"
+        native.mkdir()
+        healthy = native / "good.krun.gz"
+        data = {"scenario": "Synthetic", "window_start_epoch_ms": START,
+                "duration_ms": 1000, "trace": [[i * 10, 0, 0, 0] for i in range(12)]}
+        healthy.write_bytes(gzip.compress(json.dumps(data).encode()))
+        (native / "bad.krun.gz").write_bytes(b"not gzip")
+        (native / "truncated.krun.gz").write_bytes(healthy.read_bytes()[:18])
+        (native / "bad-json.krun.gz").write_bytes(gzip.compress(b"{"))
+        (native / "bad-shape.krun.gz").write_bytes(gzip.compress(b"[]"))
+        cache = coach.sources.CacheIndex(str(self.root / "cache.json"))
+        with patch.object(coach.sources, "NATIVE_RUNS_DIR", str(native)):
+            for _ in range(2):  # cold scan and cache hit use identical validation
+                rows = coach.sources._scan_native_runs(cache)
+                self.assertEqual([(r["scenario"], r["has_trace"]) for r in rows], [("Synthetic", True)])
+
+    def test_truncated_perf_does_not_discard_metadata(self):
+        bad = self.root / "truncated.perf"
+        bad.write_bytes(b"\x0d\x00")  # fixed-width protobuf value cut short
+        entry = {"source": "kovaak_csv", "scenario": "Synthetic", "window_start_epoch_ms": START,
+                 "duration_ms": 1000, "perf_path": str(bad), "facts": {"score": 10}}
+        with patch.object(coach.sce_parser, "get_scenario_physics", return_value=None):
+            bundle = coach.sources.load_full_run(entry)
+        self.assertIsNone(bundle["perf"])
+        self.assertEqual(bundle["stats"]["facts"]["score"], 10)
+
+    def test_packaged_coach_imports_with_all_managed_modules(self):
+        settings = (ROOT / "src/gui/settings.rs").read_text(encoding="utf-8")
+        scaffold = settings.split("pub fn scaffold_ai_coach_workspace", 1)[1].split("    let empty_state", 1)[0]
+        managed = set(re.findall(r'\("([^"]+)", TPL_\w+\)', scaffold))
+        sync = (ROOT / "scripts/check_coach_template_sync.ps1").read_text(encoding="utf-8-sig")
+        listed = set(re.findall(r"'([^']+)'", sync.split("$managedFiles = @(", 1)[1].split(")", 1)[0]))
+        template = ROOT / "assets/ai_coach_template"
+        expected = {f.name for f in template.iterdir() if f.is_file()}
+        self.assertEqual(managed, listed)
+        self.assertEqual(managed, expected)
+        runtime = self.root / "output" / "ai coach"
+        runtime.mkdir(parents=True)
+        for name in managed:
+            shutil.copyfile(template / name, runtime / name)
+            self.assertEqual((runtime / name).read_bytes(), (template / name).read_bytes())
+        result = subprocess.run([sys.executable, str(runtime / "ac_brief.py"), "--help"],
+                                cwd=str(runtime), capture_output=True, check=True)
+        self.assertIn(b"--sens-audit", result.stdout)
+        self.assertIn(b"--exported", result.stdout)
 
     def test_flat_session_key_uses_gui_local_day_and_handles_invalid_time(self):
         day = datetime.fromtimestamp(START / 1000).strftime("%Y-%m-%d")

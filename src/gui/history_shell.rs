@@ -1440,11 +1440,12 @@ pub(crate) fn render_history_right_drawer(
 
 // 官方局详情视图（摘要头 / 局内逐秒曲线 / 诚实降级卡）已拆至 `src/gui/official_detail.rs`，
 // 此处保留再导出，调用方（`app.rs`）无需改动导入路径。
-#[cfg(test)]
-use crate::gui::official_detail::render_in_run_perf_curve;
 pub(crate) use crate::gui::official_detail::{
     render_official_degradation_card, render_official_summary_header,
 };
+
+#[cfg(test)]
+use crate::gui::official_detail::{render_metrics, MetricsContext};
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1863,16 +1864,16 @@ pub(crate) mod tests {
                     &mut action,
                 );
                 let mut curve_state = crate::gui::official_detail::PerfCurveUiState::default();
-                render_in_run_perf_curve(
+                render_metrics(
                     ui,
                     UiLang::Zh,
                     &rows[1],
-                    None,
                     &mut curve_state,
-                    None,
-                    None,
-                    false,
-                    true,
+                    MetricsContext {
+                        is_official_only: true,
+                        ..Default::default()
+                    },
+                    &mut None,
                 );
                 render_history_right_drawer(
                     ui,

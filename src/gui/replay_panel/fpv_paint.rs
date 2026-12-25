@@ -1,5 +1,38 @@
 use super::*;
 
+/// 本帧所有回放视口共享的只读渲染输入。
+#[derive(Clone, Copy)]
+pub(super) struct ReplayFramePaint<'a> {
+    pub(super) seq: &'a ReplaySequence,
+    pub(super) frame: &'a InterpolatedFrame,
+    pub(super) trail_ms: f32,
+    pub(super) vis_cfg: FpvVisualConfig,
+    pub(super) lang: UiLang,
+}
+
+/// FPV 投影与动画时间，独立于内容、工具栏状态和画布矩形。
+#[derive(Clone, Copy)]
+pub(super) struct FpvFramePaint<'a> {
+    pub(super) content: ReplayFramePaint<'a>,
+    pub(super) hfov: f32,
+    pub(super) now_secs: f64,
+}
+
+pub(super) struct ReplayPaneHeader<'a> {
+    pub(super) role_tag: &'a str,
+    pub(super) report: Option<&'a AiCoachSessionReport>,
+    pub(super) seq: &'a ReplaySequence,
+    pub(super) playhead_ms: f32,
+    pub(super) lang: UiLang,
+}
+
+struct TargetPaintStyle {
+    is_primary: bool,
+    is_next_kill: bool,
+    target_override_rgb: Option<[u8; 3]>,
+    now_secs: f64,
+}
+
 // ============================================================================
 // 双局并排分屏页眉栏 & 3D 第一人称视口
 // ============================================================================
@@ -46,17 +79,13 @@ pub(super) fn layout_single_line_ellipsized(
     painter.layout_no_wrap(out, font, color)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_replay_pane_header(
     painter: &egui::Painter,
     rect: Rect,
     accent: Color32,
-    role_tag: &str,
-    report: Option<&AiCoachSessionReport>,
-    seq: &ReplaySequence,
-    playhead_ms: f32,
-    lang: UiLang,
+    header: ReplayPaneHeader<'_>,
 ) {
+    let ReplayPaneHeader { role_tag, report, seq, playhead_ms, lang } = header;
     painter.rect_filled(rect, 0.0, palette::BG_PANEL);
     painter.line_segment(
         [rect.left_bottom(), rect.right_bottom()],
@@ -224,33 +253,22 @@ pub(super) fn paint_free_look_badge(painter: &egui::Painter, rect: Rect, lang: U
 }
 
 /// 绘制单个已安全裁剪的 3D FPV 视口（含超宽扁平保护与柔和边框）
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_fpv_fitted(
     painter: &egui::Painter,
     outer_rect: Rect,
     canvas_bg: Color32,
-    seq: &ReplaySequence,
-    frame: &InterpolatedFrame,
-    trail_ms: f32,
-    hfov_deg: f32,
-    vis_cfg: FpvVisualConfig,
-    now_secs: f64,
-    lang: UiLang,
+    view: FpvFramePaint<'_>,
 ) {
     let fpv_rect = fit_fpv_viewport_aspect(outer_rect);
     if fpv_rect.width() + 1.0 < outer_rect.width() {
         painter.rect_filled(outer_rect, Rounding::ZERO, palette::BG_ROOT);
         painter.rect_filled(fpv_rect, Rounding::ZERO, canvas_bg);
         let clip = painter.with_clip_rect(fpv_rect);
-        paint_fpv(
-            &clip, fpv_rect, seq, frame, trail_ms, hfov_deg, vis_cfg, now_secs, lang,
-        );
+        paint_fpv(&clip, fpv_rect, view);
         painter.rect_stroke(fpv_rect, Rounding::ZERO, Stroke::new(1.0, palette::BORDER));
     } else {
         let clip = painter.with_clip_rect(outer_rect);
-        paint_fpv(
-            &clip, outer_rect, seq, frame, trail_ms, hfov_deg, vis_cfg, now_secs, lang,
-        );
+        paint_fpv(&clip, outer_rect, view);
     }
 }
 
@@ -276,18 +294,14 @@ pub(super) fn recent_event_marker_indices(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_fpv(
     painter: &egui::Painter,
     rect: Rect,
-    seq: &ReplaySequence,
-    frame: &InterpolatedFrame,
-    trail_ms: f32,
-    hfov: f32,
-    vis_cfg: FpvVisualConfig,
-    now_secs: f64,
-    lang: UiLang,
+    view: FpvFramePaint<'_>,
 ) {
+    let FpvFramePaint {
+        content: ReplayFramePaint { seq, frame, trail_ms, vis_cfg, lang }, hfov, now_secs,
+    } = view;
     let view_cam = if vis_cfg.fpv_look_yaw_off.abs() > 1e-3
         || vis_cfg.fpv_look_pitch_off.abs() > 1e-3
     {
@@ -353,10 +367,12 @@ pub(super) fn paint_fpv(
             pos,
             view_cam,
             hfov,
-            is_primary,
-            is_next_kill,
-            vis_cfg.target_override_rgb,
-            now_secs,
+            TargetPaintStyle {
+                is_primary,
+                is_next_kill,
+                target_override_rgb: vis_cfg.target_override_rgb,
+                now_secs,
+            },
         );
     }
 
@@ -367,13 +383,8 @@ pub(super) fn paint_fpv(
                 paint_next_kill_guide_line_3d(
                     painter,
                     rect,
-                    seq,
-                    frame,
-                    target_uid,
-                    target_pos,
-                    is_next_kill,
-                    hfov,
-                    lang,
+                    view,
+                    (target_uid, target_pos, is_next_kill),
                 );
             }
         }
@@ -382,12 +393,8 @@ pub(super) fn paint_fpv(
         paint_trail_3d(
             painter,
             rect,
-            seq,
-            frame,
-            trail_ms,
-            hfov,
+            view,
             anchor_dist,
-            vis_cfg.trail_mode,
         );
 
         // 7. 射击 / 击杀事件标记：只抑制本栏本帧实际绘制出的热点事件
@@ -429,7 +436,7 @@ pub(super) fn paint_fpv(
     }
 
     // 9. HUD 读数与 Aimlabs 渐变色标图例
-    paint_fpv_hud_and_legend(painter, rect, seq, frame, trail_ms, hfov, vis_cfg, lang);
+    paint_fpv_hud_and_legend(painter, rect, view);
 }
 
 /// 渲染与 KovaaK's 靶场一致的 3D 房间（地板、天花板、四壁面片及 100–200cm 瓷砖网格线）。
@@ -671,18 +678,13 @@ pub(super) fn paint_celestial_grid(
 }
 
 /// 3D 视口中绘制「准心 → 下一个被击杀目标」的引导线、方向箭头与角度偏差读数。
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_next_kill_guide_line_3d(
+fn paint_next_kill_guide_line_3d(
     painter: &egui::Painter,
     rect: Rect,
-    seq: &ReplaySequence,
-    frame: &InterpolatedFrame,
-    target_uid: u16,
-    target_pos: [f32; 3],
-    is_next_kill: bool,
-    hfov: f32,
-    lang: UiLang,
+    view: FpvFramePaint<'_>,
+    (target_uid, target_pos, is_next_kill): (u16, [f32; 3], bool),
 ) {
+    let FpvFramePaint { content: ReplayFramePaint { seq, frame, lang, .. }, hfov, .. } = view;
     let crosshair = rect.center();
     let ang_deg = sightline_angle_to_target_deg(
         frame.cam_pos,
@@ -797,17 +799,14 @@ pub(super) fn paint_target_lock_brackets(painter: &egui::Painter, center: Pos2, 
 }
 
 /// 3D 尾迹：在尾迹窗口内按 4 ms 高密重采样，渲染 Aimlabs 风格连续 RGB 渐变轨迹。
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_trail_3d(
+fn paint_trail_3d(
     painter: &egui::Painter,
     rect: Rect,
-    seq: &ReplaySequence,
-    frame: &InterpolatedFrame,
-    trail_ms: f32,
-    hfov: f32,
+    view: FpvFramePaint<'_>,
     anchor_dist: f32,
-    trail_mode: TrailGradientMode,
 ) {
+    let FpvFramePaint { content: ReplayFramePaint { seq, frame, trail_ms, vis_cfg, .. }, hfov, .. } = view;
+    let trail_mode = vis_cfg.trail_mode;
     let start = (frame.t_ms - trail_ms).max(0.0);
     let step = 4.0_f32; // 250Hz 加密插值步长，使高速甩枪弧线与颜色过渡丝滑连续
     let mut prev: Option<(Pos2, InterpolatedFrame)> = None;
@@ -854,19 +853,16 @@ pub(super) fn paint_trail_3d(
 }
 
 /// 绘制单个目标体（球 / 胶囊 / 盒），盒体棱线支持近平面裁剪，杜绝近距闪烁消失。
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_target_body(
+fn paint_target_body(
     painter: &egui::Painter,
     rect: Rect,
     meta: &ReplayTargetMeta,
     pos: [f32; 3],
     view_cam: FpvViewCamera,
     hfov: f32,
-    is_primary: bool,
-    is_next_kill: bool,
-    target_override_rgb: Option<[u8; 3]>,
-    now_secs: f64,
+    style: TargetPaintStyle,
 ) {
+    let TargetPaintStyle { is_primary, is_next_kill, target_override_rgb, now_secs } = style;
     let project = |p: [f32; 3]| {
         project_world_to_screen(p, view_cam.pos, view_cam.pitch_deg, view_cam.yaw_deg, hfov, rect)
     };
@@ -1085,17 +1081,12 @@ pub(super) fn label_backdrop(bounds: Rect, opacity: f32) -> egui::Shape {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_fpv_hud_and_legend(
     painter: &egui::Painter,
     rect: Rect,
-    seq: &ReplaySequence,
-    frame: &InterpolatedFrame,
-    trail_ms: f32,
-    hfov: f32,
-    vis_cfg: FpvVisualConfig,
-    lang: UiLang,
+    view: FpvFramePaint<'_>,
 ) {
+    let FpvFramePaint { content: ReplayFramePaint { seq, frame, trail_ms, vis_cfg, lang }, hfov, .. } = view;
     let (_, ink) = replay_label_colors();
     let backdrop = |bounds| label_backdrop(bounds, 1.0);
     let left = Pos2::new(rect.left() + 12.0, rect.top() + 10.0);

@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import struct
 import sys
 import threading
 import time
@@ -284,7 +285,7 @@ def _log(msg: str) -> None:
             os.replace(LOG_FILE, bak)
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line)
-    except Exception:
+    except (AttributeError, OSError, ValueError):
         pass
 
 
@@ -329,7 +330,7 @@ def _ensure_route3_telemetry_running() -> None:
             close_fds=True,
         )
         _log("Started Route 3 telemetry engine (kovaaks-telemetry.exe).")
-    except Exception as e:
+    except (OSError, subprocess.SubprocessError) as e:
         _log(f"WARN failed to start Route 3 telemetry engine: {e}")
 
 
@@ -347,7 +348,7 @@ def _read_sync_lock_pid(lock_path: str) -> Optional[int]:
             return None
         pid = int(first_tok)
         return pid if pid > 0 else None
-    except Exception:
+    except (OSError, ValueError):
         return None
 
 
@@ -416,7 +417,7 @@ def _run_sync_memory(reason: str) -> None:
             err_lines = (proc.stderr or b"").decode("utf-8", "ignore").strip().splitlines()
             tail = err_lines[-1] if err_lines else ""
             _log(f"WARN AUTO-SYNC failed ({reason}) rc={proc.returncode} in {cost:.1f}s {tail}".rstrip())
-    except Exception as e:
+    except (OSError, subprocess.SubprocessError) as e:
         _log(f"WARN AUTO-SYNC exception ({reason}): {e}")
     finally:
         _release_sync_lock()
@@ -493,7 +494,7 @@ class MemorySyncScheduler:
         try:
             t = threading.Thread(target=_run_sync_memory, args=(reason,), daemon=True)
             t.start()
-        except Exception as e:
+        except RuntimeError as e:
             _release_sync_lock()
             self._pending_since = now
             _log(f"WARN AUTO-SYNC thread launch failed ({reason}): {e}")
@@ -521,7 +522,7 @@ def _read_pid() -> Optional[int]:
     try:
         with open(PID_FILE, encoding="utf-8") as f:
             return int(f.read().strip())
-    except Exception:
+    except (OSError, ValueError):
         return None
 
 
@@ -656,7 +657,7 @@ def _save_native_run(csv_path: str, buf: Deque[Tuple[int, int, int, int, int]]) 
     if os.path.exists(perf_path):
         try:
             perf_data = pp.parse_perf_file(perf_path)
-        except Exception as e:
+        except (OSError, ValueError, TypeError, IndexError, OverflowError, struct.error) as e:
             _log(f"WARN perf parse failed for {stem}: {e}")
 
     stats_data = pp.parse_stats_csv(csv_path, perf=perf_data)
@@ -717,14 +718,14 @@ def _scan_and_save_new_csvs(
             csv_p = os.path.join(pp.KOVAAK_STATS_DIR, fn)
             try:
                 saved = _save_native_run(csv_p, cap.buffer)
-            except Exception as e:
+            except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, struct.error) as e:
                 _log(f"ERROR saving run {fn}: {e}")
                 continue
             # 只有真正落盘成功才告知调度器，避免解析失败也去刷新画像。
             if saved and on_saved is not None:
                 try:
                     on_saved(saved)
-                except Exception as e:
+                except Exception as e:  # 可注入的回调不能阻断后续采集。
                     _log(f"WARN auto-sync hook failed for {fn}: {e}")
 
 
@@ -777,7 +778,7 @@ def run_daemon(auto_sync: bool = True) -> None:
                     try:
                         cap.start()
                         _log("KovaaK's detected -> Raw Input capture started.")
-                    except Exception as e:
+                    except Exception as e:  # ctypes 及 Windows 消息泵边界，启动失败回退。
                         _log(f"ERROR starting Raw Input capture: {e}")
                         cap = None
                     _ensure_route3_telemetry_running()
@@ -850,7 +851,7 @@ def cmd_launch(launch_args: List[str], auto_sync: bool = True) -> int:
         _log(f"Launch-mode started (pid={os.getpid()}, cmd={launch_args[0]})")
         proc = subprocess.Popen(launch_args)
         _ensure_route3_telemetry_running()
-    except Exception as e:
+    except Exception as e:  # 原生采集/子进程边界，确保异常后释放句柄与 PID。
         _log(f"ERROR in --launch startup: {e}")
         cap.stop()
         if os.path.exists(PID_FILE):
@@ -1103,7 +1104,7 @@ def get_recorder_status() -> Dict[str, Any]:
                 lines = [ln.strip() for ln in f if ln.strip()]
                 if lines:
                     last_log = lines[-1]
-        except Exception:
+        except OSError:
             pass
     return {
         "running": alive,
@@ -1132,7 +1133,7 @@ def cmd_status() -> int:
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
-    except Exception:
+    except (AttributeError, OSError, ValueError):
         pass
     ap = argparse.ArgumentParser(description="AI Coach KovaaK 静默后台录制器")
     ap.add_argument("--daemon", action="store_true", help="后台守护模式运行")

@@ -211,7 +211,6 @@ impl ReplayTab {
 }
 
 /// 绘制 RefleK's 风格 2D 鼠标轨迹回放画布。
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_refleks_2d_trace(
     painter: &egui::Painter,
     rect: Rect,
@@ -612,21 +611,22 @@ pub(super) fn paint_refleks_2d_trace(
 }
 
 /// 在 2D 轨迹画布右下角绘制可拖动「靶面微距」悬浮小窗（PiP）。
-#[allow(clippy::too_many_arguments)]
+pub(super) struct PipRects {
+    pub(super) pip_rect: Rect,
+    pub(super) header_rect: Rect,
+    pub(super) size_btn_rect: Rect,
+    pub(super) close_btn_rect: Rect,
+}
+
 pub(super) fn paint_pip_target_micro_window(
     painter: &egui::Painter,
-    pip_rect: Rect,
-    header_rect: Rect,
-    size_btn_rect: Rect,
-    close_btn_rect: Rect,
-    seq: &ReplaySequence,
-    frame: &InterpolatedFrame,
-    trail_ms: f32,
-    vis_cfg: FpvVisualConfig,
+    rects: PipRects,
+    content: ReplayFramePaint<'_>,
     expanded: bool,
     highlight_border: bool,
-    lang: UiLang,
 ) {
+    let PipRects { pip_rect, header_rect, size_btn_rect, close_btn_rect } = rects;
+    let lang = content.lang;
     // 柔阴影
     let shadow_rect = pip_rect.translate(Vec2::new(0.0, 4.0)).expand(2.0);
     painter.rect_filled(
@@ -683,7 +683,7 @@ pub(super) fn paint_pip_target_micro_window(
     );
     if body_rect.width() > 16.0 && body_rect.height() > 16.0 {
         let body_clip = painter.with_clip_rect(body_rect);
-        paint_target_plane(&body_clip, body_rect, seq, frame, trail_ms, vis_cfg, lang, true);
+        paint_target_plane(&body_clip, body_rect, content, true);
     }
 
     let border_col = if highlight_border {
@@ -702,17 +702,13 @@ pub(super) fn paint_pip_target_micro_window(
 // 靶面微距视口（嵌入 2D 轨迹右下角悬浮小窗，保留完整 1R/2R/3R 与 Aimlabs 渐变）
 // ============================================================================
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_target_plane(
+fn paint_target_plane(
     painter: &egui::Painter,
     rect: Rect,
-    seq: &ReplaySequence,
-    frame: &InterpolatedFrame,
-    trail_ms: f32,
-    vis_cfg: FpvVisualConfig,
-    lang: UiLang,
+    content: ReplayFramePaint<'_>,
     compact: bool,
 ) {
+    let ReplayFramePaint { seq, frame, trail_ms, vis_cfg, lang } = content;
     painter.rect_filled(rect, 0.0, Color32::from_rgb(13, 15, 19));
     let center = rect.center();
 

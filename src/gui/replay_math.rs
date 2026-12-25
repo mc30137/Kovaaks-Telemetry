@@ -1084,12 +1084,6 @@ fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-#[inline]
-#[cfg(test)]
-fn norm3(v: [f32; 3]) -> f32 {
-    dot3(v, v).sqrt()
-}
-
 /// 3D 世界坐标 → egui 画布屏幕坐标（针孔相机，水平 FOV 决定焦距）。
 pub fn project_world_to_screen(
     world_pt: [f32; 3],
@@ -1816,6 +1810,12 @@ fn analyze_trace_2d_kills(
     }
 
     out
+}
+
+#[inline]
+#[cfg(test)]
+fn norm3(v: [f32; 3]) -> f32 {
+    dot3(v, v).sqrt()
 }
 
 /// 由紧凑元组累加出绝对时间戳（测试与外部工具复用）。

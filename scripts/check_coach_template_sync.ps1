@@ -1,19 +1,20 @@
 ﻿<#
 .SYNOPSIS
-    检查 assets\ai_coach_template\ 与本地运行时目录（默认 output\ai coach）之间的 11 个托管文件是否一致。
+    检查 assets\ai_coach_template\ 与本地运行时目录（默认 output\ai coach）之间的 14 个托管文件是否一致。
 
 .DESCRIPTION
     严格只读检查：绝不复制、覆盖或修改任何运行时文件。
 
     托管文件清单与 src/gui/settings.rs 的 scaffold_ai_coach_workspace 保持一致：
-    AGENTS.md、CLAUDE.md、DATA_SCHEMA.md、ac_brief.py、kinematics.py、perf_parser.py、
+    AGENTS.md、CLAUDE.md、DATA_SCHEMA.md、ac_brief.py、route3_evidence.py、route3_replay.py、route3_sensitivity.py、
+    kinematics.py、perf_parser.py、
     sce_parser.py、sources.py、recorder.py、make-brief.bat、recorder_ctl.bat。
 
     比较规则：以 UTF-8 读取模板文件与运行时文件，仅将 CRLF（\r\n）归一化为 LF（\n），
     其余所有空白与字符原样保留，随后做精确字符串相等比较（区分大小写）。
 
     退出码：
-      0  全部 11 个文件一致；或运行时目录不存在且已指定 -AllowMissingRuntime
+      0  全部 14 个文件一致；或运行时目录不存在且已指定 -AllowMissingRuntime
       1  模板缺失 / 运行时目录缺失 / 运行时文件缺失或内容不一致 / 读取失败
 
 .PARAMETER RuntimeDir
@@ -36,12 +37,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# 11 个托管文件清单（与 src/gui/settings.rs 一致）
+# 14 个托管文件清单（与 src/gui/settings.rs 一致）
 $managedFiles = @(
     'AGENTS.md',
     'CLAUDE.md',
     'DATA_SCHEMA.md',
     'ac_brief.py',
+    'route3_evidence.py',
+    'route3_replay.py',
+    'route3_sensitivity.py',
     'kinematics.py',
     'perf_parser.py',
     'sce_parser.py',
@@ -87,7 +91,7 @@ if ([System.IO.Path]::IsPathRooted($RuntimeDir)) {
 }
 
 # ---------------------------------------------------------------------------
-# 2. 校验模板目录下的 11 个托管文件全部存在
+# 2. 校验模板目录下的 14 个托管文件全部存在
 # ---------------------------------------------------------------------------
 $templateMissing = New-Object System.Collections.Generic.List[string]
 foreach ($name in $managedFiles) {

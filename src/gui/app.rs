@@ -7,6 +7,7 @@
 
 use std::fs;
 mod history_panels;
+mod history_layout;
 mod settings_ui;
 mod sidebar;
 #[allow(unused_imports)]
@@ -2082,62 +2083,10 @@ impl KovaaksCoachApp {
         let dual_pb = compute_dual_pb(&self.history_rows, &active_scen_key);
         let docked_drawer = should_dock_right_drawer(ctx.available_rect().width());
 
-        if docked_drawer {
-            super::history_shell::show_docked_drawer(
-                ctx,
-                self.history_shell.right_drawer_collapsed,
-                |ui| {
-                    render_history_right_drawer(
-                        ui,
-                        lang,
-                        &self.history_rows,
-                        &dual_pb,
-                        &mut self.history_shell,
-                        &mut shell_action,
-                    );
-                },
-            );
-        } else if self.history_shell.narrow_drawer_open {
-            let avail = ctx.available_rect();
-            let overlay_w = (avail.width() - 24.0).clamp(240.0, 320.0);
-            let overlay_h = (avail.height() - 24.0).max(260.0);
-            egui::Area::new(egui::Id::new("history_narrow_drawer_overlay"))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-10.0, 12.0))
-                .show(ctx, |ui| {
-                    egui::Frame::none()
-                        .fill(palette::BG_PANEL)
-                        .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(10.0, 10.0))
-                        .show(ui, |ui| {
-                            ui.set_width(overlay_w);
-                            ui.set_max_height(overlay_h);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(tr(lang, "对局记录列表", "Runs List"))
-                                        .size(type_scale::CAPTION)
-                                        .bold()
-                                        .color(palette::TEXT_PRIMARY),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("×").clicked() {
-                                        self.history_shell.narrow_drawer_open = false;
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                            render_history_right_drawer(
-                                ui,
-                                lang,
-                                &self.history_rows,
-                                &dual_pb,
-                                &mut self.history_shell,
-                                &mut shell_action,
-                            );
-                        });
-                });
-        }
+        history_layout::render_drawer(
+            ctx, lang, docked_drawer, &self.history_rows, &dual_pb,
+            &mut self.history_shell, &mut shell_action,
+        );
 
         let selected_row = self
             .history_shell
@@ -2395,72 +2344,31 @@ impl KovaaksCoachApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if let Some(ref off_row) = selected_official_row {
-                            render_official_summary_header(
-                                ui,
-                                lang,
-                                off_row,
-                                &dual_pb,
-                                self.history_shell.official_degraded_tab,
-                                f1_pair,
-                                &mut shell_action,
-                            );
-                            ui.add_space(8.0);
-                            if self.history_shell.official_degraded_tab.is_some() {
-                                render_official_degradation_card(
-                                    ui,
-                                    lang,
-                                    &self.history_rows,
+                            let curve_action = history_layout::render_official_stage(
+                                ui, lang, &mut self.history_shell, &mut shell_action,
+                                history_layout::OfficialStage {
                                     off_row,
-                                    &off_row.capabilities,
-                                    &mut shell_action,
-                                );
-                            } else {
-                                let curve_action = history_stage(
-                                    ui,
-                                    lang,
-                                    &mut self.history_shell,
-                                    &self.history_rows,
-                                    &active_scen_key,
-                                    &dual_pb,
-                                    &mut shell_action,
-                                    Some(off_row),
-                                    None,
-                                    review.is_some(),
-                                    |ui, row, state, focus| {
-                                        super::official_detail::render_metrics(
-                                            ui,
-                                            lang,
-                                            row,
-                                            official_perf_res.as_ref(),
-                                            state,
-                                            None,
-                                            review,
-                                            false,
-                                            true,
-                                            None,
-                                            f1_frame.as_ref(),
-                                            super::official_detail::References {
-                                                prior: prior_accuracy.as_deref(),
-                                                view: None,
-                                                local_counts: None,
-                                            },
-                                            focus,
-                                        )
-                                    },
-                                );
-                                if curve_action.settings_changed || curve_action.window_changed {
-                                    if curve_action.settings_changed {
-                                        self.history_shell
-                                            .perf_curve
-                                            .apply_to_settings(&mut self.settings);
-                                    }
-                                    if curve_action.window_changed {
-                                        self.history_shell
-                                            .perf_curve
-                                            .apply_window_to_settings(&mut self.settings);
-                                    }
-                                    let _ = save_app_settings(&self.data_root, &self.settings);
+                                    rows: &self.history_rows,
+                                    pb: &dual_pb,
+                                    scenario: &active_scen_key,
+                                    perf_result: official_perf_res.as_ref(),
+                                    review,
+                                    prior_accuracy: prior_accuracy.as_deref(),
+                                    f1_pair,
+                                },
+                            );
+                            if curve_action.settings_changed || curve_action.window_changed {
+                                if curve_action.settings_changed {
+                                    self.history_shell
+                                        .perf_curve
+                                        .apply_to_settings(&mut self.settings);
                                 }
+                                if curve_action.window_changed {
+                                    self.history_shell
+                                        .perf_curve
+                                        .apply_window_to_settings(&mut self.settings);
+                                }
+                                let _ = save_app_settings(&self.data_root, &self.settings);
                             }
                             return;
                         }
@@ -2610,30 +2518,34 @@ impl KovaaksCoachApp {
                             let window = self.history_shell.perf_curve.window_sec;
                             render_session_header_bar(
                                 ui,
-                                report,
                                 lang,
-                                active_agg,
-                                highlights,
-                                window,
                                 &mut self.history_shell.metadata_modal_open,
-                                selected_is_paused && active_agg.is_none(),
+                                SessionHeaderView {
+                                    report,
+                                    agg_opt: active_agg,
+                                    run_highlights: highlights,
+                                    selected_window_sec: window,
+                                    paired_paused: selected_is_paused && active_agg.is_none(),
+                                },
                             );
                             let a = render_global_kpi_ribbon(
                                 ui,
-                                report,
-                                cur_replay_for_kpi,
                                 lang,
-                                active_agg,
-                                (self.compare_report.as_ref(), self.compare_replay.as_ref()),
-                                review,
-                                celebration,
-                                self.history_verdict
-                                    .as_ref()
-                                    .filter(|_| !is_single_incomplete)
-                                    .map(|(_, _, v)| v),
-                                highlights.and_then(|h| h.get(window)),
-                                if active_agg.is_none() { f1_pair } else { None },
-                                selected_is_paused && active_agg.is_none(),
+                                GlobalKpiView {
+                                    report,
+                                    replay: cur_replay_for_kpi,
+                                    agg: active_agg,
+                                    cmp: self.compare_report.as_ref(),
+                                    cmp_replay: self.compare_replay.as_ref(),
+                                    review,
+                                    celebration,
+                                    insights: self.history_verdict.as_ref()
+                                        .filter(|_| !is_single_incomplete)
+                                        .map(|(_, _, v)| v),
+                                    best: highlights.and_then(|h| h.get(window)),
+                                    f1: if active_agg.is_none() { f1_pair } else { None },
+                                    paired_paused: selected_is_paused && active_agg.is_none(),
+                                },
                             );
                             if a.replay_f1 {
                                 self.history_shell.f1_reveal.replay();
@@ -2733,90 +2645,23 @@ impl KovaaksCoachApp {
                         }
 
                         if !replay_compact_header && !self.history_rows.is_empty() {
-                            let curve_action = history_stage(
-                                ui,
-                                lang,
-                                &mut self.history_shell,
-                                &self.history_rows,
-                                &active_scen_key,
-                                &dual_pb,
-                                &mut shell_action,
-                                selected_row.as_ref().filter(|_| !is_agg_mode),
-                                current_run_highlights.as_ref(),
-                                review.is_some(),
-                                |ui, perf_row, state, focus| {
-                                    let can_replay_win = self
-                                        .current_replay
-                                        .as_ref()
-                                        .filter(|r| r.is_playable())
-                                        .zip(self.current_report.as_ref())
-                                        .is_some_and(|(r, rep)| {
-                                            current_run_highlights
-                                                .as_ref()
-                                                .and_then(|h| h.get(state.window_sec))
-                                                .is_some_and(|hl| {
-                                                    r.window_time_ms(hl.start_sec as u32, hl.end_sec as u32, rep)
-                                                        .is_some()
-                                                })
-                                        });
-                                    let view = if state.extra.view_speed {
-                                        self.selected_session_path
-                                            .as_deref()
-                                            .zip(self.current_report.as_ref())
-                                            .zip(self.current_replay.as_ref())
-                                            .zip(official_perf_res.as_ref().and_then(|p| p.as_ref().ok()))
-                                            .and_then(|(((path, rep), r), d)| {
-                                                let record = self
-                                                    .official_history
-                                                    .chart_record(perf_row.chart_perf_path()?)?;
-                                                super::official_detail::view_speed::for_score_clock(
-                                                    perf_row,
-                                                    path,
-                                                    rep,
-                                                    r,
-                                                    d,
-                                                    std::slice::from_ref(record),
-                                                )
-                                            })
-                                    } else {
-                                        None
-                                    };
-                                    let local_counts = self
-                                        .selected_session_path
-                                        .as_deref()
-                                        .zip(self.current_report.as_ref())
-                                        .zip(self.current_replay.as_ref())
-                                        .and_then(|((path, rep), r)| {
-                                            r.count_timeline.as_ref()?;
-                                            let record = self
-                                                .official_history
-                                                .chart_record(perf_row.chart_perf_path()?)?;
-                                            Some(super::official_detail::local_counts::LocalCountContext {
-                                                loaded_path: path,
-                                                report: rep,
-                                                replay: r,
-                                                record,
-                                            })
-                                        });
-                                    super::official_detail::render_metrics(
-                                        ui,
-                                        lang,
-                                        perf_row,
-                                        official_perf_res.as_ref(),
-                                        state,
-                                        current_run_highlights.as_ref(),
-                                        review,
-                                        can_replay_win,
-                                        false,
-                                        celebration,
-                                        if active_agg.is_none() { f1_frame.as_ref() } else { None },
-                                        super::official_detail::References {
-                                            prior: prior_accuracy.as_deref(),
-                                            view,
-                                            local_counts,
-                                        },
-                                        focus,
-                                    )
+                            let curve_action = history_layout::render_telemetry_stage(
+                                ui, lang, &mut self.history_shell, &mut shell_action,
+                                history_layout::TelemetryStage {
+                                    selected_row: selected_row.as_ref().filter(|_| !is_agg_mode),
+                                    rows: &self.history_rows,
+                                    pb: &dual_pb,
+                                    scenario: &active_scen_key,
+                                    perf_result: official_perf_res.as_ref(),
+                                    review,
+                                    prior_accuracy: prior_accuracy.as_deref(),
+                                    highlights: current_run_highlights.as_ref(),
+                                    celebration,
+                                    f1_frame: if active_agg.is_none() { f1_frame.as_ref() } else { None },
+                                    selected_session_path: self.selected_session_path.as_deref(),
+                                    current_report: self.current_report.as_ref(),
+                                    current_replay: self.current_replay.as_ref(),
+                                    official_history: &self.official_history,
                                 },
                             );
                             if let Some(win) = curve_action.replay_window {
@@ -2838,55 +2683,9 @@ impl KovaaksCoachApp {
                             ui.add_space(10.0);
                         }
 
-                        // 功能标签栏（支持中英文瞬时切换；「回放」为最后一页）
-                        // 简洁模式只保留 Heatmap / Replay 两个入口，
-                        // 逐发时序与高阶图表入口（Polar8Way / ReactionFitts / MechanicsFatigue）仅在专业模式显示。
-                        let is_simple_mode = self.ui_mode.is_simple();
-                        if is_simple_mode
-                            && !matches!(self.active_tab, ActiveTabId::Heatmap | ActiveTabId::Replay)
-                        {
-                            self.active_tab = ActiveTabId::Heatmap;
-                        }
-                        let tab_titles: Vec<(ActiveTabId, &str)> = if is_simple_mode {
-                            vec![
-                                (
-                                    ActiveTabId::Heatmap,
-                                    tr(lang, "热力图 & 结论", "Heatmap & Insights"),
-                                ),
-                                (ActiveTabId::Replay, tr(lang, "回放", "Replay")),
-                            ]
-                        } else {
-                            vec![
-                                (
-                                    ActiveTabId::Heatmap,
-                                    tr(lang, "热力图 & 结论", "Heatmap & Insights"),
-                                ),
-                                (
-                                    ActiveTabId::Polar8Way,
-                                    tr(lang, "八方向雷达", "8-Way Polar"),
-                                ),
-                                (
-                                    ActiveTabId::ReactionFitts,
-                                    tr(lang, "反应 & 动力学", "Reaction & Kinetics"),
-                                ),
-                                (
-                                    ActiveTabId::MechanicsFatigue,
-                                    tr(lang, "平滑 & 疲劳", "Smoothness & Fatigue"),
-                                ),
-                                (
-                                    ActiveTabId::TimelineInspector,
-                                    tr(lang, "逐发时序", "Shot Timeline"),
-                                ),
-                                (
-                                    ActiveTabId::Progression,
-                                    tr(lang, "历史进化", "Progression"),
-                                ),
-                                (ActiveTabId::Replay, tr(lang, "回放", "Replay")),
-                            ]
-                        };
-                        render_tab_bar(
-                            ui, &mut self.active_tab, &tab_titles, report, active_agg,
-                            cur_replay_for_kpi, lang,
+                        let is_simple_mode = history_layout::render_history_tabs(
+                            ui, lang, self.ui_mode, &mut self.active_tab,
+                            report, active_agg, cur_replay_for_kpi,
                         );
                         ui.add_space(10.0);
 

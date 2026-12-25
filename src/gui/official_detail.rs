@@ -41,6 +41,7 @@ mod metric_plot;
 pub(crate) use metric_plot::References;
 mod accuracy_path;
 mod curve_data;
+mod canvas_axes;
 mod score_feedback;
 use curve_data::{perf_axis_span, perf_totals, window_score_gain};
 use crate::gui::sector_best::{RunHighlights, WindowHighlight, DEFAULT_WINDOW_SEC, WINDOW_SIZES};
@@ -671,65 +672,6 @@ pub(crate) fn curve_options(
     }
 }
 
-/// 旧版结算回归用的薄适配器；实际绘制走同一套多指标页面。
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_in_run_perf_curve(
-    ui: &mut egui::Ui,
-    lang: UiLang,
-    row: &HistoryRunRow,
-    perf_result: Option<&Result<PerfDecodedRun, String>>,
-    ui_state: &mut PerfCurveUiState,
-    highlights: Option<&RunHighlights>,
-    review: Option<&Review>,
-    can_replay: bool,
-    is_official_only: bool,
-) -> PerfCurveAction {
-    render_in_run_perf_curve_with_frame(
-        ui,
-        lang,
-        row,
-        perf_result,
-        ui_state,
-        highlights,
-        review,
-        can_replay,
-        is_official_only,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub(crate) fn render_in_run_perf_curve_with_frame(
-    ui: &mut egui::Ui,
-    lang: UiLang,
-    row: &HistoryRunRow,
-    perf_result: Option<&Result<PerfDecodedRun, String>>,
-    ui_state: &mut PerfCurveUiState,
-    highlights: Option<&RunHighlights>,
-    review: Option<&Review>,
-    can_replay: bool,
-    is_official_only: bool,
-    celebration: Option<&CelebrationFrame>,
-) -> PerfCurveAction {
-    render_metrics(
-        ui,
-        lang,
-        row,
-        perf_result,
-        ui_state,
-        highlights,
-        review,
-        can_replay,
-        is_official_only,
-        celebration,
-        None,
-        References::default(),
-        &mut None,
-    )
-}
-
 fn paused_curve_notice(lang: UiLang, pauses: Option<(usize, f64)>) -> String {
     let detail = pauses.filter(|(n, t)| *n > 0 && t.is_finite() && *t >= 0.0)
         .map(|(n, t)| match lang {
@@ -741,22 +683,38 @@ fn paused_curve_notice(lang: UiLang, pauses: Option<(usize, f64)>) -> String {
             "Official score retained; pause clock not verified. No curves, sector or personal records."))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Borrowed evidence and presentation options for the selected run's metric curves.
+/// Mutable chart interaction and sector focus are deliberately kept outside this context.
+#[derive(Default)]
+pub(crate) struct MetricsContext<'a> {
+    pub(crate) perf_result: Option<&'a Result<PerfDecodedRun, String>>,
+    pub(crate) highlights: Option<&'a RunHighlights>,
+    pub(crate) review: Option<&'a Review>,
+    pub(crate) can_replay: bool,
+    pub(crate) is_official_only: bool,
+    pub(crate) celebration: Option<&'a CelebrationFrame>,
+    pub(crate) f1_reveal: Option<&'a F1RevealFrame>,
+    pub(crate) refs: References<'a>,
+}
+
 pub(crate) fn render_metrics(
     ui: &mut egui::Ui,
     lang: UiLang,
     row: &HistoryRunRow,
-    perf_result: Option<&Result<PerfDecodedRun, String>>,
     ui_state: &mut PerfCurveUiState,
-    highlights: Option<&RunHighlights>,
-    review: Option<&Review>,
-    can_replay: bool,
-    is_official_only: bool,
-    celebration: Option<&CelebrationFrame>,
-    f1_reveal: Option<&F1RevealFrame>,
-    refs: References<'_>,
+    context: MetricsContext<'_>,
     focused_sector: &mut Option<usize>,
 ) -> PerfCurveAction {
+    let MetricsContext {
+        perf_result,
+        highlights,
+        review,
+        can_replay,
+        is_official_only,
+        celebration,
+        f1_reveal,
+        refs,
+    } = context;
     let mut action = PerfCurveAction::default();
     // The ranked score feed is the only automatic celebration. Existing kill-based
     // diagnostics (and their replay controls) remain available on explicit request.
@@ -887,7 +845,7 @@ pub(crate) fn render_metrics(
         let sector=focused_sector.filter(|_|dock).and_then(|i|review?.sectors.get(i)).map(|v|(v.start,v.end));
         let gap=ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y=0.;
-        paint_perf_curve_canvas(ui,lang,&model,span_sec,ui_state,active_hl,review,sector,egui::Id::new(&row.id),celebration,f1_reveal,refs,emphasis);
+        paint_perf_curve_canvas(ui, CanvasScene { lang, m: &model, span_sec, ui_state, active_hl, review, selected_fixed_sector: sector, run_id: egui::Id::new(&row.id), celebration, f1_reveal, refs, emphasis });
         ui.spacing_mut().item_spacing.y=gap;
         if ui_state.score_review_pending {
             ui.weak(tr(lang,"正在比较同条件的历史对局…","Comparing matching historical runs…"));
@@ -1177,23 +1135,26 @@ fn score_at_playhead(coords: &[(usize, f64, f32, bool)], t: f64) -> Option<f32> 
     Some(left.2 + (right.2 - left.2) * ((t - left.1) / (right.1 - left.1)) as f32)
 }
 
-/// 绘制双轴得分 + 命中率折线图与金色最佳赛段高亮带。
-#[allow(clippy::too_many_arguments)]
-fn paint_perf_curve_canvas(
-    ui: &mut egui::Ui,
+/// 画布绘制只读输入：当前局、比较数据、选中的区间与动画快照。
+#[derive(Clone, Copy)]
+struct CanvasScene<'a> {
     lang: UiLang,
-    m: &metric_model::Model,
+    m: &'a metric_model::Model,
     span_sec: u32,
-    ui_state: &PerfCurveUiState,
-    active_hl: Option<&WindowHighlight>,
-    review: Option<&Review>,
+    ui_state: &'a PerfCurveUiState,
+    active_hl: Option<&'a WindowHighlight>,
+    review: Option<&'a Review>,
     selected_fixed_sector: Option<(usize, usize)>,
     run_id: egui::Id,
-    celebration: Option<&CelebrationFrame>,
-    f1_reveal: Option<&F1RevealFrame>,
-    refs: References<'_>,
+    celebration: Option<&'a CelebrationFrame>,
+    f1_reveal: Option<&'a F1RevealFrame>,
+    refs: References<'a>,
     emphasis: Option<metric_plot::Metric>,
-) {
+}
+
+fn paint_perf_curve_canvas(ui: &mut egui::Ui, scene: CanvasScene<'_>) {
+    let CanvasScene { lang, m, span_sec, ui_state, active_hl, review, run_id, celebration,
+        f1_reveal, refs, emphasis, .. } = scene;
     let has_score_series = m.score.len() > 1;
     let (score_min, score_max) = m.bounds;
     let accuracy_enabled = ui_state.show_acc || ui_state.show_cumulative_acc;
@@ -1232,15 +1193,14 @@ fn paint_perf_curve_canvas(
     );
     let last_sec = span_sec.saturating_sub(1);
     let axis_time = m.duration.unwrap_or(f64::from(span_sec.max(1)));
-    let x_time = |t: f64| plot.left() + plot.width() * (t / axis_time).clamp(0., 1.) as f32;
-    let x_of = |sec: u32| x_time(f64::from(sec));
+    let axes = canvas_axes::Axes { plot, axis_time };
+    let x_time = |t: f64| axes.x(t);
     let score_span = (score_max - score_min).max(1e-3);
     let y_score = |v: f32| -> f32 {
         plot.bottom() - ((v.clamp(score_min, score_max) - score_min) / score_span) * plot.height()
     };
     let accent = palette::accent();
     let gold = palette::GOLD;
-    let boundary = |sec: usize| x_time(sec as f64);
     let local = |sec: usize| {
         review
             .and_then(|r| r.local_pace.get(sec))
@@ -1251,210 +1211,8 @@ fn paint_perf_curve_canvas(
         lerp_color(accent, pace, mix * regular)
     };
 
-    // ---- 参考网格与双侧纵轴刻度 ----
-    for i in 0..=4 {
-        let frac = i as f32 / 4.0;
-        let y = plot.bottom() - frac * plot.height();
-        painter.line_segment(
-            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
-            Stroke::new(1.0, palette::GRID_LINE),
-        );
-        if (ui_state.show_score && has_score_series) || (ui_state.extra.spm && !m.spm.is_empty()) {
-            let val = score_min + score_span * frac;
-            painter.text(
-                Pos2::new(plot.left() - 7.0, y),
-                Align2::RIGHT_CENTER,
-                format!("{:.0}", val),
-                FontId::proportional(10.0),
-                palette::tint(accent, 215),
-            );
-        }
-        if accuracy_enabled || ui_state.extra.prior_accuracy {
-            painter.text(
-                Pos2::new(plot.right() + 7.0, y),
-                Align2::LEFT_CENTER,
-                format!("{:.0}%", 100.0 * frac),
-                FontId::proportional(10.0),
-                palette::TEXT_SECONDARY,
-            );
-        }
-    }
-
-    // ---- 横轴 mm:ss 刻度（按实际记录跨度，不拉伸）----
-    let tick_step = if axis_time <= 10. {
-        2.
-    } else {
-        ((axis_time / 6. / 5.).ceil() * 5.).max(10.)
-    };
-    let end_caption = if (axis_time - axis_time.round()).abs() < 0.00001 {
-        format_mmss(axis_time.round() as u32)
-    } else {
-        format!(
-            "{}:{:05.2}",
-            (axis_time / 60.).floor() as u32,
-            axis_time % 60.
-        )
-    };
-    let tick = |label: String| {
-        painter.layout_no_wrap(label, FontId::proportional(10.0), palette::TEXT_MUTED)
-    };
-    let end_tick = tick(end_caption);
-    let end_left = plot.right() - end_tick.size().x;
-    let y = plot.bottom() + 5.;
-    let mut t = 0.;
-    let mut prev_right = f32::NEG_INFINITY;
-    while t < axis_time {
-        let galley = tick(format_mmss(t as u32));
-        let left = if t == 0. {
-            plot.left()
-        } else {
-            x_time(t) - galley.size().x * 0.5
-        };
-        let right = left + galley.size().x;
-        if left >= prev_right + 8. && right + 8. <= end_left {
-            painter.galley(Pos2::new(left, y), galley, palette::TEXT_MUTED);
-            prev_right = right;
-        }
-        t += tick_step;
-    }
-    painter.galley(
-        Pos2::new(end_left.max(plot.left()), y),
-        end_tick,
-        palette::TEXT_MUTED,
-    );
-    painter.line_segment(
-        [
-            Pos2::new(plot.left(), plot.bottom()),
-            Pos2::new(plot.right(), plot.bottom()),
-        ],
-        Stroke::new(1.0, palette::AXIS_LINE),
-    );
-
-    if ui_state.show_score && has_score_series {
-        if let Some(r) = review {
-            for (i, sector) in r.sectors.iter().enumerate() {
-                let (left, right) = (boundary(sector.start), boundary(sector.end));
-                if i > 0 && left < plot.right() {
-                    draw_dashed_line(
-                        &painter,
-                        Pos2::new(left, plot.top()),
-                        Pos2::new(left, plot.bottom()),
-                        Stroke::new(1., palette::tint(palette::TEXT_PRIMARY, 26)),
-                        4.,
-                        4.,
-                    );
-                }
-                if right - left > 25. {
-                    let y = if ui_state.show_best && active_hl.is_some() {
-                        plot.top() + 10.
-                    } else {
-                        plot.top() - 11.
-                    };
-                    painter.text(
-                        Pos2::new((left + right) * 0.5, y),
-                        Align2::CENTER_CENTER,
-                        format!("S{}", i + 1),
-                        FontId::proportional(type_scale::MICRO),
-                        palette::TEXT_MUTED,
-                    );
-                }
-            }
-        }
-    }
-
-    // Only a deliberately selected S1/S2/S3 may draw a bracket.
-    // Score achievements remain in their cards, not as a persistent plot overlay.
-    {
-        if let Some((a, b)) = selected_fixed_sector.filter(|(a, b)| a < b && (*b as f64) <= axis_time + 1e-6
-                    && f1_reveal.is_none_or(|f| f.finished || *b as f64 <= f.t)) {
-            let (x0, x1) = (boundary(a), boundary(b));
-            let band = Rect::from_min_max(Pos2::new(x0, plot.top()), Pos2::new(x1, plot.bottom()));
-            let entry = motion::ease_out_cubic(motion::reveal_progress(
-                ui.ctx(),
-                ui.make_persistent_id("fixed-sector-entry"),
-                run_id,
-                MotionTokens::RUN_SWITCH_SEC,
-            ));
-            painter.rect_filled(
-                band,
-                Rounding::ZERO,
-                palette::accent_soft((28. * entry) as u8),
-            );
-            let line = Stroke::new(1.5, palette::TEXT_SECONDARY);
-            painter.line_segment([band.left_top(), band.right_top()], line);
-            for x in [x0, x1] {
-                painter.line_segment(
-                    [Pos2::new(x, plot.top()), Pos2::new(x, plot.top() + 6.)],
-                    line,
-                );
-            }
-        }
-    }
-
-    // ---- 金色最佳赛段竖带 + 顶部徽章 ----
-    if ui_state.show_best {
-        if let Some(hl) = active_hl {
-            let bx1 = x_of(hl.start_sec as u32);
-            let bx2 = boundary(hl.end_sec).max(bx1 + 4.0).min(plot.right());
-            let band =
-                Rect::from_min_max(Pos2::new(bx1, plot.top()), Pos2::new(bx2, plot.bottom()));
-            painter.rect_filled(band, Rounding::ZERO, palette::tint(gold, 30));
-            draw_dashed_line(
-                &painter,
-                Pos2::new(bx1, plot.top()),
-                Pos2::new(bx1, plot.bottom()),
-                Stroke::new(1.0, palette::tint(gold, 140)),
-                3.0,
-                3.0,
-            );
-            draw_dashed_line(
-                &painter,
-                Pos2::new(bx2, plot.top()),
-                Pos2::new(bx2, plot.bottom()),
-                Stroke::new(1.0, palette::tint(gold, 140)),
-                3.0,
-                3.0,
-            );
-
-            let tag = match lang {
-                UiLang::Zh => format!(
-                    "★ 最佳 {}s · {}–{}s (+{}杀)",
-                    hl.window_sec,
-                    hl.start_sec,
-                    hl.end_sec,
-                    hl.gain()
-                ),
-                UiLang::En => format!(
-                    "★ Best {}s · {}–{}s (+{}k)",
-                    hl.window_sec,
-                    hl.start_sec,
-                    hl.end_sec,
-                    hl.gain()
-                ),
-            };
-            let galley = ui.fonts(|f| f.layout_no_wrap(tag, FontId::proportional(10.0), gold));
-            let tw = galley.size().x + 12.0;
-            let th = 18.0;
-            let px = ((bx1 + bx2) * 0.5 - tw * 0.5)
-                .clamp(plot.left(), (plot.right() - tw).max(plot.left()));
-            let py = (plot.top() - th - 4.0).max(rect.top() + 3.0);
-            let pill_rect = Rect::from_min_size(Pos2::new(px, py), Vec2::new(tw, th));
-            painter.rect_filled(pill_rect, Rounding::same(9.0), palette::tint(gold, 46));
-            painter.rect_stroke(
-                pill_rect,
-                Rounding::same(9.0),
-                Stroke::new(1.0, palette::tint(gold, 132)),
-            );
-            painter.galley(
-                Pos2::new(
-                    pill_rect.left() + 6.0,
-                    pill_rect.center().y - galley.size().y * 0.5,
-                ),
-                galley,
-                gold,
-            );
-        }
-    }
+    scene.paint_axes(&painter, axes, score_span);
+    scene.paint_sectors(ui, &painter, rect, axes);
 
     // ---- 左轴：累计得分（2.2px 主强调色折线 + 顶部柔和渐变填充，无开火秒弱虚线诚实桥接）----
     let reveal = if let Some(f) = f1_reveal {
@@ -2124,8 +1882,18 @@ mod tests {
                 ..Default::default()
             }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_in_run_perf_curve(ui, lang, &row, Some(&res), &mut state,
-                        None, None, false, true);
+                    render_metrics(
+                        ui,
+                        lang,
+                        &row,
+                        &mut state,
+                        MetricsContext {
+                            perf_result: Some(&res),
+                            is_official_only: true,
+                            ..Default::default()
+                        },
+                        &mut None,
+                    );
                 });
             });
             let text = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -2272,40 +2040,41 @@ mod tests {
                     } else {
                         let mut curve_state = PerfCurveUiState::default();
                         for perf in [&ok_perf, &no_event, &broken] {
-                            let _ = render_in_run_perf_curve(
+                            let _ = render_metrics(
                                 ui,
                                 UiLang::Zh,
                                 &rows[0],
-                                Some(perf),
                                 &mut curve_state,
-                                None,
-                                None,
-                                false,
-                                true,
+                                MetricsContext {
+                                    perf_result: Some(perf),
+                                    is_official_only: true,
+                                    ..Default::default()
+                                },
+                                &mut None,
                             );
                         }
                         // csv 局与尚未加载的 .perf 也必须走诚实分支而不 panic
-                        let _ = render_in_run_perf_curve(
+                        let _ = render_metrics(
                             ui,
                             UiLang::Zh,
                             &rows[1],
-                            None,
                             &mut curve_state,
-                            None,
-                            None,
-                            false,
-                            true,
+                            MetricsContext {
+                                is_official_only: true,
+                                ..Default::default()
+                            },
+                            &mut None,
                         );
-                        let _ = render_in_run_perf_curve(
+                        let _ = render_metrics(
                             ui,
                             UiLang::En,
                             &rows[0],
-                            None,
                             &mut curve_state,
-                            None,
-                            None,
-                            false,
-                            true,
+                            MetricsContext {
+                                is_official_only: true,
+                                ..Default::default()
+                            },
+                            &mut None,
                         );
                     }
                 });
@@ -2404,16 +2173,18 @@ mod tests {
         let mut state = PerfCurveUiState::default();
         let out_tel = ctx.run(raw_input.clone(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = render_in_run_perf_curve(
+                let _ = render_metrics(
                     ui,
                     UiLang::Zh,
                     &row,
-                    Some(&ok_perf),
                     &mut state,
-                    Some(&hl),
-                    None,
-                    true,
-                    false,
+                    MetricsContext {
+                        perf_result: Some(&ok_perf),
+                        highlights: Some(&hl),
+                        can_replay: true,
+                        ..Default::default()
+                    },
+                    &mut None,
                 );
             });
         });
@@ -2429,8 +2200,18 @@ mod tests {
             let mut acc_only = PerfCurveUiState { show_score: false, ..Default::default() };
             let out = ctx.run(raw_input.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_in_run_perf_curve(ui, UiLang::Zh, &row, Some(&disjoint),
-                        &mut acc_only, None, None, true, false);
+                    render_metrics(
+                        ui,
+                        UiLang::Zh,
+                        &row,
+                        &mut acc_only,
+                        MetricsContext {
+                            perf_result: Some(&disjoint),
+                            can_replay: true,
+                            ..Default::default()
+                        },
+                        &mut None,
+                    );
                 });
             });
             assert!(collect_text(&out).contains(expected));
@@ -2451,8 +2232,18 @@ mod tests {
             let mut narrow_state = PerfCurveUiState { window_sec: 10, ..Default::default() };
             let narrow_frame = |ctx: &egui::Context, state: &mut PerfCurveUiState| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let _ = render_in_run_perf_curve(ui, lang, &row, Some(&no_ticks), state,
-                        Some(&wide_hl), None, false, false);
+                    let _ = render_metrics(
+                        ui,
+                        lang,
+                        &row,
+                        state,
+                        MetricsContext {
+                            perf_result: Some(&no_ticks),
+                            highlights: Some(&wide_hl),
+                            ..Default::default()
+                        },
+                        &mut None,
+                    );
                 });
             };
             let _ = ctx.run(narrow.clone(), |ctx| narrow_frame(ctx, &mut narrow_state));
@@ -2482,16 +2273,19 @@ mod tests {
         );
         let out_off = ctx.run(raw_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = render_in_run_perf_curve(
+                let _ = render_metrics(
                     ui,
                     UiLang::Zh,
                     &off_row,
-                    Some(&ok_perf),
                     &mut state,
-                    Some(&hl),
-                    None,
-                    true,
-                    true,
+                    MetricsContext {
+                        perf_result: Some(&ok_perf),
+                        highlights: Some(&hl),
+                        can_replay: true,
+                        is_official_only: true,
+                        ..Default::default()
+                    },
+                    &mut None,
                 );
             });
         });
@@ -2560,18 +2354,12 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        paint_perf_curve_canvas(
-                            ui,
-                            UiLang::En,
-                            &model,
-                            60,
-                            &state,
-                            None,
-                            Some(review),
-                            None,
-                            egui::Id::new("test"),
-                            None, None, References::default(), None,
-                        );
+                        paint_perf_curve_canvas(ui, CanvasScene {
+                            lang: UiLang::En, m: &model, span_sec: 60, ui_state: &state,
+                            active_hl: None, review: Some(review), selected_fixed_sector: None,
+                            run_id: egui::Id::new("test"), celebration: None, f1_reveal: None,
+                            refs: References::default(), emphasis: None,
+                        });
                     });
                 },
             );
@@ -2762,15 +2550,13 @@ mod tests {
                                 ui,
                                 UiLang::Zh,
                                 &row,
-                                Some(&perf),
                                 &mut state,
-                                None,
-                                Some(&review),
-                                false,
-                                true,
-                                None,
-                                None,
-                                References::default(),
+                                MetricsContext {
+                                    perf_result: Some(&perf),
+                                    review: Some(&review),
+                                    is_official_only: true,
+                                    ..Default::default()
+                                },
                                 &mut focus,
                             );
                         });
@@ -2933,17 +2719,18 @@ mod tests {
                         },
                         |ctx| {
                             egui::CentralPanel::default().show(ctx, |ui| {
-                                render_in_run_perf_curve_with_frame(
+                                render_metrics(
                                     ui,
                                     lang,
                                     &row,
-                                    Some(&perf),
                                     &mut state,
-                                    None,
-                                    Some(&review),
-                                    false,
-                                    false,
-                                    frame.active.then_some(&frame),
+                                    MetricsContext {
+                                        perf_result: Some(&perf),
+                                        review: Some(&review),
+                                        celebration: frame.active.then_some(&frame),
+                                        ..Default::default()
+                                    },
+                                    &mut None,
                                 );
                             });
                         },
@@ -3144,16 +2931,17 @@ mod tests {
                         },
                         |ctx| {
                             egui::CentralPanel::default().show(ctx, |ui| {
-                                render_in_run_perf_curve(
+                                render_metrics(
                                     ui,
                                     lang,
                                     &row,
-                                    Some(&perf),
                                     &mut state,
-                                    None,
-                                    Some(&review),
-                                    false,
-                                    false,
+                                    MetricsContext {
+                                        perf_result: Some(&perf),
+                                        review: Some(&review),
+                                        ..Default::default()
+                                    },
+                                    &mut None,
                                 );
                             });
                         },
@@ -3334,15 +3122,13 @@ mod tests {
                             ui,
                             UiLang::En,
                             &row,
-                            Some(&perf),
                             &mut state,
-                            None,
-                            Some(&review),
-                            false,
-                            false,
-                            None,
-                            Some(&f1_frame),
-                            References::default(),
+                            MetricsContext {
+                                perf_result: Some(&perf),
+                                review: Some(&review),
+                                f1_reveal: Some(&f1_frame),
+                                ..Default::default()
+                            },
                             &mut None,
                         );
                     });

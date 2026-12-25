@@ -12,7 +12,6 @@ use super::theme::palette;
 /// 说明：亚运动 / 离散点击节拍 / Fitts' ID / 吞吐量 这 4 项
 /// 目前尚无对应遥测字段，定稿文案先保留在词典中，待底层次指标落库后直接挂载；
 /// 其余词条均已在对应视图渲染 `(?)`。
-#[allow(dead_code)]
 pub(crate) mod texts {
     // ---- 4.1 核心系统与工作流 ----
     /// 命中热力图 (Heatmap)
@@ -28,6 +27,7 @@ pub(crate) mod texts {
 
     // ---- 4.2 发力与甩枪/点射指标 ----
     /// 亚运动 (Submovement)
+    #[allow(dead_code, reason = "定稿文案：对应客观指标尚未落库，不能提前挂载")]
     pub const SUBMOVEMENT: &str =
         "拉枪过程中的『发力修正次数』。一次甩枪如果包含了多次停顿和重新发力，说明肌肉记忆不自信。";
     /// 过冲 (Overshoot) / 欠调 (Undershoot)
@@ -42,10 +42,13 @@ pub(crate) mod texts {
     pub const INSTANT_FLICK: &str =
         "开火前约 12 毫秒准星还在目标内、开火瞬间偏出目标的幅度与占比。仅反映轨迹偏移，无法直接断定是否攥紧鼠标；可轻按左键或换键盘键开火做对照。";
     /// 离散点击节拍 (Discrete Click Rhythm)
+    #[allow(dead_code, reason = "定稿文案：对应客观指标尚未落库，不能提前挂载")]
     pub const CLICK_RHYTHM: &str = "点射时的节奏稳定性。看你是稳定规律开火，还是慌乱中一顿狂点。";
     /// 菲茨指数 (Fitts' ID)
+    #[allow(dead_code, reason = "定稿文案：对应客观指标尚未落库，不能提前挂载")]
     pub const FITTS_ID: &str = "综合拉枪难度。目标越小、距离越远，难度系数越大。";
     /// 吞吐量 (Throughput)
+    #[allow(dead_code, reason = "定稿文案：对应客观指标尚未落库，不能提前挂载")]
     pub const THROUGHPUT: &str = "手部信息处理效率。在不同难度下，你拉枪又快又准的综合得分。";
     /// 反应时间 (Reaction Time)
     pub const REACTION_TIME: &str =

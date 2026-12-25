@@ -1307,13 +1307,15 @@ fn test_legacy_tile_frenzy_sidecar_auto_upgrades_to_box() {
 
 #[test]
 fn test_kpi_ribbon_row_splits_responsive() {
-    assert_eq!(kpi_ribbon_row_splits(6, 1470.0), &[6]);
-    assert_eq!(kpi_ribbon_row_splits(6, 910.0), &[3, 3]);
-    assert_eq!(kpi_ribbon_row_splits(6, 510.0), &[2, 2, 2]);
-
-    assert_eq!(kpi_ribbon_row_splits(7, 1470.0), &[7]);
-    assert_eq!(kpi_ribbon_row_splits(7, 910.0), &[4, 3]);
-    assert_eq!(kpi_ribbon_row_splits(7, 510.0), &[3, 2, 2]);
+    // 使用实际广播右栏阈值，而不是旧版只在测试里存在的 6/7 张卡片布局。
+    assert_eq!(kpi_ribbon_columns(true, 1470.0, false), 6);
+    assert_eq!(kpi_ribbon_columns(true, 660.0, false), 6);
+    assert_eq!(kpi_ribbon_columns(true, 659.9, false), 3);
+    assert_eq!(kpi_ribbon_columns(true, 510.0, true), 3);
+    // 普通英雄卡的宽窗与窄窗使用相同生产函数，由整体视口窄窗判定控制。
+    assert_eq!(kpi_ribbon_columns(false, 1470.0, false), 4);
+    assert_eq!(kpi_ribbon_columns(false, 659.9, false), 4);
+    assert_eq!(kpi_ribbon_columns(false, 510.0, true), 2);
 }
 
 #[test]

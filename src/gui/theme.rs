@@ -8,7 +8,7 @@
 #![allow(float_literal_f32_fallback)]
 
 use std::fs;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use eframe::egui::{self, *};
@@ -21,7 +21,7 @@ pub(crate) const SEMIBOLD_FAMILY: &str = "graphite-semibold";
 // ============================================================================
 
 pub(crate) mod palette {
-    use super::{AtomicBool, AtomicU32, Ordering};
+    use super::{AtomicU32, Ordering};
     use eframe::egui::Color32;
 
     /// 更深的品牌蓝使白色准心在小尺寸下仍有足够对比度。
@@ -36,7 +36,6 @@ pub(crate) mod palette {
     pub const BG_HOVER: Color32 = Color32::from_rgb(34, 38, 48);
     pub const BG_RAISED: Color32 = Color32::from_rgb(39, 44, 56);
     pub const BG_CANVAS: Color32 = Color32::from_rgb(15, 17, 21);
-    #[allow(dead_code)]
     pub const BG_DOCK: Color32 = Color32::from_rgb(19, 21, 26);
 
     // 白色发丝线，使用预乘 alpha 以便在常量中定义。
@@ -63,18 +62,11 @@ pub(crate) mod palette {
     pub const PACE_YELLOW: Color32 = AMBER;
     pub const PACE_GREEN: Color32 = GREEN;
     pub const ACC_CYAN: Color32 = Color32::from_rgb(103, 232, 249);
-    #[allow(dead_code)]
     pub const CURVE_RATE_PINK: Color32 = Color32::from_rgb(244, 114, 182);
-    #[allow(dead_code)]
     pub const CURVE_VIEW_RED: Color32 = Color32::from_rgb(248, 113, 113);
-    #[allow(dead_code)]
     pub const CURVE_PRIOR_BLUE: Color32 = Color32::from_rgb(147, 197, 253);
-    #[allow(dead_code)]
     pub const CURVE_CUMUL_SLATE: Color32 = Color32::from_rgb(203, 213, 225);
     pub const TEAL: Color32 = Color32::from_rgb(64, 200, 224);
-    /// 均值虚线 / 热点核心
-    #[allow(dead_code)]
-    pub const MAGENTA: Color32 = Color32::from_rgb(255, 45, 146);
 
     // ------------------------------------------------------------------
     // 动态主题色（无锁原子变量，零签名侵入）
@@ -84,8 +76,6 @@ pub(crate) mod palette {
     static ACCENT_RGB: AtomicU32 = AtomicU32::new(0x00_25_63_EB);
     /// 图表辅助色（默认 Indigo `#5E5CE6`）
     static SECONDARY_RGB: AtomicU32 = AtomicU32::new(0x00_5E_5C_E6);
-    /// 全主题统一启用高对比冷暖渐变热力图
-    static HYBRID_CHARTS: AtomicBool = AtomicBool::new(true);
 
     #[inline]
     fn unpack(v: u32) -> Color32 {
@@ -182,19 +172,11 @@ pub(crate) mod palette {
         }
     }
 
-    /// 图表是否保留高对比冷暖渐变（全主题现已统一开启）。
-    #[allow(dead_code)]
-    #[inline]
-    pub fn hybrid_charts() -> bool {
-        HYBRID_CHARTS.load(Ordering::Relaxed)
-    }
-
     /// 安装新的主题色（由设置页在启动时与用户切换预设时调用）。
-    pub(crate) fn install(accent: [u8; 3], secondary: [u8; 3], hybrid_charts: bool) {
+    pub(crate) fn install(accent: [u8; 3], secondary: [u8; 3]) {
         let pack = |c: [u8; 3]| ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
         ACCENT_RGB.store(pack(accent), Ordering::Relaxed);
         SECONDARY_RGB.store(pack(secondary), Ordering::Relaxed);
-        HYBRID_CHARTS.store(hybrid_charts, Ordering::Relaxed);
     }
 }
 
@@ -205,10 +187,6 @@ pub(crate) mod palette {
 pub(crate) mod type_scale {
     pub const MICRO: f32 = 9.5;
     pub const HERO_SCORE: f32 = 30.0;
-    #[allow(dead_code)]
-    pub const HERO_MID: f32 = 21.0;
-    #[allow(dead_code)]
-    pub const KPI_NUM: f32 = 18.5;
     /// KPI 大数字 / 空态主标题
     pub const HERO: f32 = 24.0;
     /// 页面标题

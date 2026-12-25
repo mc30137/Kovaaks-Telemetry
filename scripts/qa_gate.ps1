@@ -192,6 +192,7 @@ Invoke-GateStep -Name '2. 静态检查 · rustfmt --check（QA 自有测试文�
 # ---------------------------------------------------------------------------
 $pyRequiredFiles = @(
     'kovaaks_mcp_server.py',
+    'kovaaks_mcp_replay.py',
     'qa\sce_census.py',
     'scripts\sync_playlist_scenarios.py',
     'assets\ai_coach_template\ac_brief.py'

@@ -1,7 +1,7 @@
 use crate::process::attach::ProcessHandle;
 use crate::process::scanner::{read_pe_fingerprint, GlobalAddresses, PeBuildFingerprint};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -71,7 +71,7 @@ pub struct OffsetRegistry {
     #[serde(default = "default_box_extent")]
     pub box_extent: u32,
     // 动态类属性映射表：ClassName -> (PropertyName -> Offset)
-    pub class_properties: HashMap<String, HashMap<String, u32>>,
+    pub class_properties: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
 fn default_ulevel_actors_offset() -> u32 {
@@ -88,7 +88,7 @@ fn default_box_extent() -> u32 {
 
 /// 当反射出的 `Level` 类暴露了 `Actors` 属性且偏移有效（`> 0`）时，动态覆盖 `reg.ulevel_actors_offset`；
 /// 标准 UE4.26 中 `ULevel::Actors` 并非 `UPROPERTY`，未暴露时保留默认 `0x98` 安全兜底，不做猜测。
-fn apply_level_class_offsets(reg: &mut OffsetRegistry, map: &HashMap<String, u32>) {
+fn apply_level_class_offsets(reg: &mut OffsetRegistry, map: &BTreeMap<String, u32>) {
     if let Some(&o) = map.get("Actors") {
         if o > 0 {
             reg.ulevel_actors_offset = o;
@@ -438,7 +438,7 @@ impl Ue4Reflector {
             capsule_radius: 0x464,
             sphere_radius: 0x460,
             box_extent: 0x460,
-            class_properties: HashMap::new(),
+            class_properties: BTreeMap::new(),
         };
 
         let num_chunks = (num_elements as usize).div_ceil(65536);
@@ -529,7 +529,7 @@ impl Ue4Reflector {
                 }
 
                 let props = self.collect_struct_properties(proc, obj_addr);
-                let mut map = HashMap::new();
+                let mut map = BTreeMap::new();
                 for p in &props {
                     map.entry(p.name.clone()).or_insert(p.offset);
                 }
@@ -682,27 +682,40 @@ mod tests {
         };
         reg.class_properties.insert(
             "FPSCharacter_C".to_string(),
-            HashMap::from([
+            BTreeMap::from([
                 ("Health".to_string(), 0xE58),
                 ("mCharacterProfileNative".to_string(), 0x610),
             ]),
         );
         reg.class_properties.insert(
             "KovGameState_C".to_string(),
-            HashMap::from([("Characters".to_string(), 0x2F0)]),
+            BTreeMap::from([("Characters".to_string(), 0x2F0)]),
         );
         reg.class_properties.insert(
             "BP_WeaponHandler_C".to_string(),
-            HashMap::from([("NativeWeapons".to_string(), 0x288)]),
+            BTreeMap::from([("NativeWeapons".to_string(), 0x288)]),
         );
         reg.class_properties.insert(
             "WeaponParentActor".to_string(),
-            HashMap::from([
+            BTreeMap::from([
                 ("ShotsFiredThisSession".to_string(), 0x290),
                 ("ShotsHitThisSession".to_string(), 0x288),
             ]),
         );
         reg
+    }
+
+    #[test]
+    fn cache_json_sorts_both_class_and_property_names() {
+        let mut reg = sample_complete_registry();
+        reg.class_properties = BTreeMap::from([
+            ("Zulu".into(), BTreeMap::from([("z".into(), 2), ("a".into(), 1)])),
+            ("Alpha".into(), BTreeMap::new()),
+        ]);
+        let encoded = serde_json::to_string(&reg).unwrap();
+        assert!(encoded.contains(r#""class_properties":{"Alpha":{},"Zulu":{"a":1,"z":2}}"#));
+        let decoded: OffsetRegistry = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), encoded);
     }
 
     #[test]
@@ -736,13 +749,13 @@ mod tests {
         assert_eq!(reg.ulevel_actors_offset, 0x98);
 
         // 缺少 Actors 或值为 0 时，必须保留默认 0x98
-        apply_level_class_offsets(&mut reg, &HashMap::from([("OwningWorld".to_string(), 0xB8)]));
+        apply_level_class_offsets(&mut reg, &BTreeMap::from([("OwningWorld".to_string(), 0xB8)]));
         assert_eq!(reg.ulevel_actors_offset, 0x98);
-        apply_level_class_offsets(&mut reg, &HashMap::from([("Actors".to_string(), 0)]));
+        apply_level_class_offsets(&mut reg, &BTreeMap::from([("Actors".to_string(), 0)]));
         assert_eq!(reg.ulevel_actors_offset, 0x98);
 
         // 反射到有效 Actors 偏移时，应动态覆盖
-        apply_level_class_offsets(&mut reg, &HashMap::from([("Actors".to_string(), 0xA0)]));
+        apply_level_class_offsets(&mut reg, &BTreeMap::from([("Actors".to_string(), 0xA0)]));
         assert_eq!(reg.ulevel_actors_offset, 0xA0);
     }
 }

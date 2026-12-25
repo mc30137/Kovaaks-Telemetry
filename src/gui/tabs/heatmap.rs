@@ -1138,11 +1138,13 @@ impl HeatmapTab {
             );
             draw_annular_sector(
                 &painter,
-                center,
-                r_rose_inner,
-                wedge_outer,
-                deg_center - 20.5,
-                deg_center + 20.5,
+                crate::gui::widgets::AnnularSector {
+                    center,
+                    r_inner: r_rose_inner,
+                    r_outer: wedge_outer,
+                    start_deg: deg_center - 20.5,
+                    end_deg: deg_center + 20.5,
+                },
                 fill,
                 Stroke::new(1.0, palette::BORDER),
             );

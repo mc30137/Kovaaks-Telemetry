@@ -184,22 +184,25 @@ fn anchors(calibration: &[Run]) -> Anchors {
         theoretical: (full >= MIN_REFERENCE && th > 0. && th.is_finite()).then_some(th),
     }
 }
-fn measurement(k: MetricKind, v: &[f64], reference: Option<f64>) -> f64 {
-    match k {
+fn measurement(k: MetricKind, v: &[f64], reference: Option<f64>) -> Option<f64> {
+    if v.is_empty() { return None; }
+    Some(match k {
         MetricKind::Floor => q(v, 0.1),
         MetricKind::Stability => mad(v),
         MetricKind::RepeatRate => {
-            100. * v.iter().filter(|x| **x >= reference.unwrap()).count() as f64 / v.len() as f64
+            let threshold = reference.filter(|r| r.is_finite() && *r > 0.)?;
+            100. * v.iter().filter(|x| **x >= threshold).count() as f64 / v.len() as f64
         }
-        MetricKind::Realization => 100. * q(v, 0.5) / reference.unwrap(),
+        MetricKind::Realization => 100. * q(v, 0.5) / reference.filter(|r| r.is_finite() && *r > 0.)?,
         MetricKind::PeakHold => q(v, 0.5),
-    }
+    })
 }
-fn metric(k: MetricKind, x: &[f64], y: &[f64], anchor: Option<(f64, usize)>) -> Metric {
+fn metric(k: MetricKind, x: &[f64], y: &[f64], anchor: Option<(f64, usize)>) -> Option<Metric> {
+    if x.len() < 5 || x.len() != y.len() { return None; }
     let reference = anchor.map(|(v, _)| v);
     use MetricKind::*;
-    let a = measurement(k, x, reference);
-    let b = measurement(k, y, reference);
+    let a = measurement(k, x, reference)?;
+    let b = measurement(k, y, reference)?;
     let practical = match k {
         PeakHold => b - a >= 2.0_f64.max(a * 0.1),
         Floor => b - a > 0.005_f64.max(q(x, 0.5).abs() * 0.02).max(mad(x) * 0.5),
@@ -221,7 +224,7 @@ fn metric(k: MetricKind, x: &[f64], y: &[f64], anchor: Option<(f64, usize)>) -> 
             };
             b - a >= 10. && bound(b, -1.) > bound(a, 1.)
         }
-        Realization => b - a > 2.0_f64.max(50. * mad(x) / reference.unwrap()),
+        Realization => b - a > 2.0_f64.max(50. * mad(x) / reference?),
     };
     // A single lucky/bad game (or a short burst within one block) cannot generate
     // an improvement: all five chronological sub-comparisons must agree in sign.
@@ -232,13 +235,14 @@ fn metric(k: MetricKind, x: &[f64], y: &[f64], anchor: Option<(f64, usize)>) -> 
                 measurement(k, &x[l..h], reference),
                 measurement(k, &y[l..h], reference),
             );
+            let (Some(a), Some(b)) = (a, b) else { return false; };
             if k == Stability {
                 b < a
             } else {
                 b > a
             }
         });
-    Metric {
+    Some(Metric {
         kind: k,
         before: a,
         after: b,
@@ -246,7 +250,7 @@ fn metric(k: MetricKind, x: &[f64], y: &[f64], anchor: Option<(f64, usize)>) -> 
         reference_count: anchor.map_or(0, |(_, n)| n),
         improved: replicated,
         announce: false,
-    }
+    })
 }
 fn describe(prior: &[Run], now: u64, start: usize) -> ProgressReport {
     let count = prior.len();
@@ -279,21 +283,22 @@ fn describe(prior: &[Run], now: u64, start: usize) -> ProgressReport {
                 .iter()
                 .map(|(_, r)| hold(r, &ref_.pace_by_start))
                 .collect();
-            let mut m = metric(PeakHold, &h[..n], &h[n..], None);
-            m.reference_count = ref_.full;
-            out.metrics.push(m);
+            if let Some(mut m) = metric(PeakHold, &h[..n], &h[n..], None) {
+                m.reference_count = ref_.full;
+                out.metrics.push(m);
+            }
             out.peak_pace_by_start = ref_.pace_by_start;
         }
     }
-    out.metrics.push(metric(Floor, old, new, None));
-    out.metrics.push(metric(Stability, old, new, None));
+    out.metrics.extend(metric(Floor, old, new, None));
+    out.metrics.extend(metric(Stability, old, new, None));
     if let Some(pb) = ref_.pb {
         out.metrics
-            .push(metric(RepeatRate, old, new, Some((pb, cal.len()))));
+            .extend(metric(RepeatRate, old, new, Some((pb, cal.len()))));
     }
     if let Some(th) = ref_.theoretical {
         out.metrics
-            .push(metric(Realization, old, new, Some((th, ref_.full))));
+            .extend(metric(Realization, old, new, Some((th, ref_.full))));
     }
     out
 }
@@ -398,6 +403,17 @@ pub(super) fn announced_at_checkpoint(runs: &[Run]) -> bool {
 mod tests {
     use super::super::test_trace;
     use super::*;
+    #[test]
+    fn 缺少可比基准时不生成复现率或兑现率() {
+        let sample = [2.0; 20];
+        for kind in [MetricKind::RepeatRate, MetricKind::Realization] {
+            for reference in [None, Some((0.0, 20)), Some((f64::NAN, 20))] {
+                assert!(metric(kind, &sample, &sample, reference).is_none());
+            }
+        }
+        assert!(metric(MetricKind::Floor, &sample, &sample, None).is_some());
+    }
+
     fn history(values: &[f64]) -> Vec<Run> {
         values
             .iter()

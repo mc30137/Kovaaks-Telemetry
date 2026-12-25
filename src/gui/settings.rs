@@ -3,7 +3,7 @@
 //! 职责：
 //! 1. 读写运行根目录下的 `telemetry_settings.json`，持久化保存对局数据根目录、语言偏好及可选的 KovaaK's 游戏目录。
 //! 2. 用户选定数据保存目录后，自动在该目录下生成 `sessions/` 与 **`AI Coach/`** 工作区，完整部署
-//!    `AGENTS.md`、`CLAUDE.md`、`DATA_SCHEMA.md`、`ac_brief.py`、`kinematics.py`、`perf_parser.py`、
+//!    `AGENTS.md`、`CLAUDE.md`、`DATA_SCHEMA.md`、`ac_brief.py`、`route3_evidence.py`、`route3_replay.py`、`route3_sensitivity.py`、`kinematics.py`、`perf_parser.py`、
 //!    `sce_parser.py`、`sources.py`、`recorder.py`、`make-brief.bat`、`recorder_ctl.bat` 与记忆/状态模板。
 //! 3. 兼容用户将既有的 `AI Coach` 目录（如 `memory/`、`state/`、`.state.json`、`data/`）原封不动迁入新路径：
 //!    脚手架仅刷新工具脚本与规范文档，绝不覆盖历史记忆与已分析状态。
@@ -41,6 +41,9 @@ const TPL_AGENTS_MD: &str = include_str!("../../assets/ai_coach_template/AGENTS.
 const TPL_CLAUDE_MD: &str = include_str!("../../assets/ai_coach_template/CLAUDE.md");
 const TPL_DATA_SCHEMA_MD: &str = include_str!("../../assets/ai_coach_template/DATA_SCHEMA.md");
 const TPL_AC_BRIEF_PY: &str = include_str!("../../assets/ai_coach_template/ac_brief.py");
+const TPL_ROUTE3_EVIDENCE_PY: &str = include_str!("../../assets/ai_coach_template/route3_evidence.py");
+const TPL_ROUTE3_REPLAY_PY: &str = include_str!("../../assets/ai_coach_template/route3_replay.py");
+const TPL_ROUTE3_SENSITIVITY_PY: &str = include_str!("../../assets/ai_coach_template/route3_sensitivity.py");
 const TPL_KINEMATICS_PY: &str = include_str!("../../assets/ai_coach_template/kinematics.py");
 const TPL_PERF_PARSER_PY: &str = include_str!("../../assets/ai_coach_template/perf_parser.py");
 const TPL_SCE_PARSER_PY: &str = include_str!("../../assets/ai_coach_template/sce_parser.py");
@@ -244,7 +247,7 @@ pub fn apply_accent_preset(settings: &AppSettings) {
     } else {
         (preset.accent_rgb(), preset.secondary_rgb())
     };
-    crate::gui::theme::palette::install(accent, secondary, preset.hybrid_charts());
+    crate::gui::theme::palette::install(accent, secondary);
 }
 
 /// 界面字体缩放允许的最小倍率（85%）
@@ -277,18 +280,6 @@ pub fn normalize_ui_font_scale(raw: f32) -> f32 {
 /// 读取用户配置中实际生效的字体与界面缩放倍率（缺省/旧配置自动回退 `1.0`）
 pub fn effective_ui_font_scale(settings: &AppSettings) -> f32 {
     normalize_ui_font_scale(settings.ui_font_scale)
-}
-
-/// 测试辅助：按真实界面字体缩放逻辑（与 `KovaaksCoachApp::apply_ui_font_scale` 一致）
-/// 将倍率写入 egui `zoom_factor`，返回规范化后的倍率。
-///
-/// `zoom_factor` 会在下一次 `begin_frame` 同时缩放字体与逻辑视口，
-/// 比测试里直接改 `pixels_per_point` 更贴近真实窗口行为。
-#[cfg(test)]
-pub(crate) fn apply_ui_font_scale_for_test(ctx: &eframe::egui::Context, scale: f32) -> f32 {
-    let norm = normalize_ui_font_scale(scale);
-    ctx.set_zoom_factor(norm);
-    norm
 }
 
 fn default_enable_animations() -> bool {
@@ -1284,7 +1275,7 @@ fn write_if_missing(
 ///
 /// 策略：
 /// - 始终同步最新的开源文档与 Python 工具链脚本（`AGENTS.md`、`CLAUDE.md`、`DATA_SCHEMA.md`、
-///   `ac_brief.py`、`kinematics.py`、`perf_parser.py`、`sce_parser.py`、`sources.py`、
+///   `ac_brief.py`、`route3_evidence.py`、`route3_replay.py`、`route3_sensitivity.py`、`kinematics.py`、`perf_parser.py`、`sce_parser.py`、`sources.py`、
 ///   `recorder.py`、`make-brief.bat`、`recorder_ctl.bat`）；
 /// - `state/coach_state.json`、`exported_sessions/manifest.json`、`memory/player_profile.md`、
 ///   `memory/coaching_log.md` 仅在缺失时初始化，**绝不覆盖**已有的分析状态或跨对话记忆，
@@ -1318,6 +1309,9 @@ pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, St
         ("CLAUDE.md", TPL_CLAUDE_MD),
         ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
         ("ac_brief.py", TPL_AC_BRIEF_PY),
+        ("route3_evidence.py", TPL_ROUTE3_EVIDENCE_PY),
+        ("route3_replay.py", TPL_ROUTE3_REPLAY_PY),
+        ("route3_sensitivity.py", TPL_ROUTE3_SENSITIVITY_PY),
         ("kinematics.py", TPL_KINEMATICS_PY),
         ("perf_parser.py", TPL_PERF_PARSER_PY),
         ("sce_parser.py", TPL_SCE_PARSER_PY),
@@ -1375,6 +1369,9 @@ pub fn inspect_ai_coach_workspace(save_dir: &Path) -> Vec<(&'static str, bool)> 
         ("CLAUDE.md", dir.join("CLAUDE.md").is_file()),
         ("DATA_SCHEMA.md", dir.join("DATA_SCHEMA.md").is_file()),
         ("ac_brief.py", dir.join("ac_brief.py").is_file()),
+        ("route3_evidence.py", dir.join("route3_evidence.py").is_file()),
+        ("route3_replay.py", dir.join("route3_replay.py").is_file()),
+        ("route3_sensitivity.py", dir.join("route3_sensitivity.py").is_file()),
         ("kinematics.py", dir.join("kinematics.py").is_file()),
         ("perf_parser.py", dir.join("perf_parser.py").is_file()),
         ("sce_parser.py", dir.join("sce_parser.py").is_file()),
@@ -1539,6 +1536,18 @@ const COACHING_LOG_MD_TEMPLATE: &str = r#"# 跨对话教练复盘日志（`coach
 
 ---
 "#;
+
+/// 测试辅助：按真实界面字体缩放逻辑（与 `KovaaksCoachApp::apply_ui_font_scale` 一致）
+/// 将倍率写入 egui `zoom_factor`，返回规范化后的倍率。
+///
+/// `zoom_factor` 会在下一次 `begin_frame` 同时缩放字体与逻辑视口，
+/// 比测试里直接改 `pixels_per_point` 更贴近真实窗口行为。
+#[cfg(test)]
+pub(crate) fn apply_ui_font_scale_for_test(ctx: &eframe::egui::Context, scale: f32) -> f32 {
+    let norm = normalize_ui_font_scale(scale);
+    ctx.set_zoom_factor(norm);
+    norm
+}
 
 #[cfg(test)]
 mod tests {
@@ -1721,6 +1730,9 @@ mod tests {
             ("CLAUDE.md", TPL_CLAUDE_MD),
             ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
             ("ac_brief.py", TPL_AC_BRIEF_PY),
+            ("route3_evidence.py", TPL_ROUTE3_EVIDENCE_PY),
+            ("route3_replay.py", TPL_ROUTE3_REPLAY_PY),
+            ("route3_sensitivity.py", TPL_ROUTE3_SENSITIVITY_PY),
             ("kinematics.py", TPL_KINEMATICS_PY),
             ("perf_parser.py", TPL_PERF_PARSER_PY),
             ("sce_parser.py", TPL_SCE_PARSER_PY),

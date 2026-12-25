@@ -629,8 +629,7 @@ pub fn generate_preset_conclusions_i18n(
     insights
 }
 
-/// 兼容单语直接挂载的结论卡片渲染入口。
-#[allow(dead_code)]
+/// 兼容单语直接挂载的公开结论卡片入口。
 pub fn render_conclusions(ui: &mut Ui, conclusions: &[Conclusion]) {
     render_conclusions_card(
         ui,

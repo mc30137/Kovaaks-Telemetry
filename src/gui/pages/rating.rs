@@ -2,6 +2,10 @@
 //!
 //! 所有应用内评分严格仅限前端渲染与便携离线 HTML 战报导出，绝不写入任何导出给 AI Coach 的 JSON。
 
+mod filters;
+mod model;
+mod results;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -177,15 +181,6 @@ pub(crate) fn render_rating_page(
 ) -> PageNavActions {
     let mut actions = PageNavActions::default();
     let today_days = today_days_local();
-    let lang_code: u8 = match lang {
-        UiLang::Zh => 0,
-        UiLang::En => 1,
-    };
-    let fallback_cm_bits: i64 = fallback_sens
-        .map(|s| (s.cm_per_360 * 100.0).round() as i64)
-        .unwrap_or(0);
-    let grip_owned = grip_key.to_string();
-
     egui::CentralPanel::default()
         .frame(
             egui::Frame::none()
@@ -225,162 +220,10 @@ pub(crate) fn render_rating_page(
                     });
                     ui.add_space(8.0);
 
-                    // 第一行筛选栏：时间周期胶囊 + 训练项目下拉筛选
-                    let run_unit = tr(lang, "局", " runs");
-                    let date_filtered_only = filter_rating_sessions(
-                        sessions,
-                        rating_state.scope,
-                        &rating_state.custom_start,
-                        &rating_state.custom_end,
-                        None,
-                        today_days,
+                    filters::render_filters(
+                        ui, lang, sessions, selected_session_path, today_days,
+                        rating_state, &mut actions,
                     );
-                    let owned_for_scenarios: Vec<SessionSummaryEntry> =
-                        date_filtered_only.iter().map(|s| (*s).clone()).collect();
-                    let scenarios_in_scope =
-                        collect_available_scenarios_by_recency(&owned_for_scenarios);
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(tr(lang, "评估周期:", "Period:"))
-                                .size(12.0)
-                                .color(palette::TEXT_SECONDARY),
-                        );
-                        render_segmented_pill_bar(
-                            ui,
-                            &mut rating_state.scope,
-                            &[
-                                (RatingTimeScope::SingleSession, tr(lang, "单局", "Run")),
-                                (RatingTimeScope::Day, tr(lang, "一天", "1D")),
-                                (RatingTimeScope::Week, tr(lang, "一周", "7D")),
-                                (RatingTimeScope::Month, tr(lang, "一个月", "30D")),
-                                (RatingTimeScope::Custom, tr(lang, "自定义", "Custom")),
-                                (RatingTimeScope::AllTime, tr(lang, "全部时间", "All Time")),
-                            ],
-                        );
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(tr(lang, "训练项目:", "Scenario:"))
-                                .size(12.0)
-                                .color(palette::TEXT_SECONDARY),
-                        );
-                        let cur_scen_text = match rating_state.selected_scenario.as_deref() {
-                            Some(scen) => {
-                                let cnt = scenarios_in_scope
-                                    .iter()
-                                    .find(|(n, _)| n.trim() == scen.trim())
-                                    .map(|(_, c)| *c)
-                                    .unwrap_or(0);
-                                format!("{} ({}{})", truncate_str(scen, 24), cnt, run_unit)
-                            }
-                            None => format!(
-                                "{} ({}{})",
-                                tr(lang, "全部项目", "All Scenarios"),
-                                date_filtered_only.len(),
-                                run_unit
-                            ),
-                        };
-                        let prev_scen = rating_state.selected_scenario.clone();
-                        egui::ComboBox::from_id_source("rating_scenario_combo")
-                            .selected_text(cur_scen_text)
-                            .width(230.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut rating_state.selected_scenario,
-                                    None,
-                                    format!(
-                                        "{} ({}{})",
-                                        tr(lang, "全部项目", "All Scenarios"),
-                                        date_filtered_only.len(),
-                                        run_unit
-                                    ),
-                                );
-                                for (scen, cnt) in &scenarios_in_scope {
-                                    ui.selectable_value(
-                                        &mut rating_state.selected_scenario,
-                                        Some(scen.clone()),
-                                        format!("{} ({}{})", scen, cnt, run_unit),
-                                    );
-                                }
-                            });
-                        // 单局模式下若切换了项目且当前选中对局不属于新项目，自动切换至该项目最新一局
-                        if rating_state.scope == RatingTimeScope::SingleSession
-                            && rating_state.selected_scenario != prev_scen
-                        {
-                            if let Some(ref scen) = rating_state.selected_scenario {
-                                let cur_matches = selected_session_path
-                                    .and_then(|sel| sessions.iter().find(|s| s.path == sel))
-                                    .is_some_and(|s| {
-                                        is_rating_eligible_summary(s)
-                                            && s.scenario_name.trim() == scen.trim()
-                                    });
-                                if !cur_matches {
-                                    if let Some(first_hit) = sessions
-                                        .iter()
-                                        .find(|s| is_rating_eligible_summary(s) && s.scenario_name.trim() == scen.trim())
-                                    {
-                                        actions.select_session_path = Some(first_hit.path.clone());
-                                    }
-                                }
-                            }
-                        }
-                    });
-
-                    // 自定义日期范围输入框（首次切换自动填入近 7 天，格式非法红字提示并安全回退）
-                    if rating_state.scope == RatingTimeScope::Custom {
-                        if rating_state.custom_start.is_empty() {
-                            rating_state.custom_start = format_day_key(today_days - 6);
-                        }
-                        if rating_state.custom_end.is_empty() {
-                            rating_state.custom_end = format_day_key(today_days);
-                        }
-                        let start_ok = parse_ymd_days(&rating_state.custom_start).is_some();
-                        let end_ok = parse_ymd_days(&rating_state.custom_end).is_some();
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(tr(lang, "自定义区间 从", "Custom Range From"))
-                                    .size(11.5)
-                                    .color(palette::TEXT_SECONDARY),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut rating_state.custom_start)
-                                    .desired_width(92.0)
-                                    .hint_text("YYYY-MM-DD")
-                                    .text_color(if start_ok {
-                                        palette::TEXT_PRIMARY
-                                    } else {
-                                        palette::RED
-                                    }),
-                            );
-                            ui.label(
-                                RichText::new(tr(lang, "至", "To"))
-                                    .size(11.5)
-                                    .color(palette::TEXT_SECONDARY),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut rating_state.custom_end)
-                                    .desired_width(92.0)
-                                    .hint_text("YYYY-MM-DD")
-                                    .text_color(if end_ok {
-                                        palette::TEXT_PRIMARY
-                                    } else {
-                                        palette::RED
-                                    }),
-                            );
-                            if !start_ok || !end_ok {
-                                ui.label(
-                                    RichText::new(tr(
-                                        lang,
-                                        "日期格式需为 YYYY-MM-DD（暂按近 7 天统计）",
-                                        "Use YYYY-MM-DD (falling back to 7D)",
-                                    ))
-                                    .size(11.0)
-                                    .color(palette::RED),
-                                );
-                            }
-                        });
-                    }
 
                     // 根据评估模式准备用于展示的 Insights 与 Hero 摘要
                     let single_insights = if rating_state.scope == RatingTimeScope::SingleSession {
@@ -524,194 +367,17 @@ pub(crate) fn render_rating_page(
                         return;
                     }
 
-                    let resolved: Option<(LocalSessionInsights, RatingHeroSummary)> = if rating_state.scope
-                        == RatingTimeScope::SingleSession
-                    {
-                        match (current_report, single_insights) {
-                            (Some(rep), Some(ins)) => {
-                                let mut pills = vec![
-                                    (
-                                        format!("Score {:.1}", rep.session_meta.integrity_check.official_score),
-                                        palette::GOLD,
-                                    ),
-                                    (
-                                        format!("Acc {:.1}%", rep.overall_summary.accuracy_pct),
-                                        palette::GREEN,
-                                    ),
-                                    (
-                                        format!("Kills {}", rep.overall_summary.kills_total),
-                                        palette::accent(),
-                                    ),
-                                ];
-                                if rep.overall_summary.avg_ttk_ms > 0.0 {
-                                    pills.push((
-                                        format!("TTK {:.0} ms", rep.overall_summary.avg_ttk_ms),
-                                        palette::chart_secondary(),
-                                    ));
-                                }
-                                Some((
-                                    ins,
-                                    RatingHeroSummary {
-                                        title: rep.session_meta.scenario_name.clone(),
-                                        desc: tr(
-                                            lang,
-                                            "根据 3D 靶面投影、反应速度、防过冲急停、平滑度与分段耐力实时计算，绝不写入 AI 导出包。",
-                                            "Computed locally from 3D target plane, reaction, braking, jerk & fatigue; excluded from AI Coach JSON.",
-                                        )
-                                        .to_string(),
-                                        pills,
-                                    },
-                                ))
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        let matched = filter_rating_sessions(
+                    let resolved = model::resolve_results(
+                        lang, rating_state,
+                        model::RatingInputs {
+                            current_report,
+                            single_insights,
                             sessions,
-                            rating_state.scope,
-                            &rating_state.custom_start,
-                            &rating_state.custom_end,
-                            rating_state.selected_scenario.as_deref(),
+                            fallback_sens,
+                            grip_key,
                             today_days,
-                        );
-                        if matched.is_empty() {
-                            None
-                        } else {
-                            let mut keys = Vec::with_capacity(matched.len());
-                            for entry in &matched {
-                                let key: RatingCacheKey = (
-                                    entry.path.clone(),
-                                    entry.modified_epoch_secs,
-                                    lang_code,
-                                    grip_owned.clone(),
-                                    fallback_cm_bits,
-                                );
-                                if !rating_state.insights_cache.contains_key(&key) {
-                                    let computed = fs::read_to_string(&entry.path)
-                                        .ok()
-                                        .and_then(|raw| serde_json::from_str::<AiCoachSessionReport>(&raw).ok())
-                                        .filter(is_rating_eligible_report)
-                                        .map(|mut rep| {
-                                            crate::gui::data::restore_fov_grid(&mut rep);
-                                            compute_local_session_insights(&rep, fallback_sens, grip_key, lang)
-                                        });
-                                    rating_state.insights_cache.insert(key.clone(), computed);
-                                }
-                                keys.push(key);
-                            }
-                            let ins_refs: Vec<&LocalSessionInsights> = keys
-                                .iter()
-                                .filter_map(|k| rating_state.insights_cache.get(k).and_then(|opt| opt.as_ref()))
-                                .collect();
-                            aggregate_period_insights(&ins_refs, lang).map(|agg_ins| {
-                                let n = matched.len();
-                                // 实际参与六维聚合的完整采集局数（缺帧 / 回填 / 损坏局已在缓存阶段被剔除）
-                                let evaluated = ins_refs.len();
-                                let skipped = n.saturating_sub(evaluated);
-                                let avg_score = matched.iter().map(|s| s.official_score as f64).sum::<f64>()
-                                    / n as f64;
-                                let best_score = matched
-                                    .iter()
-                                    .map(|s| s.official_score)
-                                    .fold(f32::NEG_INFINITY, f32::max);
-                                let avg_acc = matched.iter().map(|s| s.accuracy_pct as f64).sum::<f64>()
-                                    / n as f64;
-                                let total_kills: u64 = matched.iter().map(|s| s.kills_total as u64).sum();
-                                let total_dur: f64 = matched.iter().map(|s| s.duration_sec.max(0.0)).sum();
-                                let range_str = match resolve_rating_date_range(
-                                    rating_state.scope,
-                                    &rating_state.custom_start,
-                                    &rating_state.custom_end,
-                                    today_days,
-                                ) {
-                                    Some((d0, d1)) if d0 == d1 => format_day_key(d0),
-                                    Some((d0, d1)) => format!("{} ~ {}", format_day_key(d0), format_day_key(d1)),
-                                    None => {
-                                        let min_day = matched
-                                            .iter()
-                                            .map(|s| s.date_day.as_str())
-                                            .filter(|d| !d.is_empty())
-                                            .min();
-                                        let max_day = matched
-                                            .iter()
-                                            .map(|s| s.date_day.as_str())
-                                            .filter(|d| !d.is_empty())
-                                            .max();
-                                        match (min_day, max_day) {
-                                            (Some(a), Some(b)) if a != b => format!("{} ({} ~ {})", tr(lang, "全部时间", "All Time"), a, b),
-                                            (Some(a), _) => format!("{} ({})", tr(lang, "全部时间", "All Time"), a),
-                                            _ => tr(lang, "全部时间", "All Time").to_string(),
-                                        }
-                                    }
-                                };
-                                let title = rating_state
-                                    .selected_scenario
-                                    .clone()
-                                    .unwrap_or_else(|| tr(lang, "全部训练项目 · 周期综合评估", "All Scenarios · Period Rating").to_string());
-                                let desc = if skipped > 0 {
-                                    match lang {
-                                        UiLang::Zh => format!(
-                                            "统计范围：{} · 评估 {} 局完整采集（另跳过 {} 局缺帧/回填/损坏），绝不写入 AI 导出包。",
-                                            range_str, evaluated, skipped
-                                        ),
-                                        UiLang::En => format!(
-                                            "Period: {} · {} complete runs evaluated ({} incomplete/backfilled skipped); excluded from AI Coach JSON.",
-                                            range_str, evaluated, skipped
-                                        ),
-                                    }
-                                } else {
-                                    match lang {
-                                        UiLang::Zh => format!(
-                                            "统计范围：{} · 聚合 {} 局完整遥测对局，绝不写入 AI 导出包。",
-                                            range_str, evaluated
-                                        ),
-                                        UiLang::En => format!(
-                                            "Period: {} · Aggregated across {} complete runs; excluded from AI Coach JSON.",
-                                            range_str, evaluated
-                                        ),
-                                    }
-                                };
-                                let pills = vec![
-                                    (
-                                        match lang {
-                                            UiLang::Zh => format!("评估 {}{}", evaluated, run_unit),
-                                            UiLang::En => format!("{} evaluated", evaluated),
-                                        },
-                                        palette::accent(),
-                                    ),
-                                    (
-                                        match lang {
-                                            UiLang::Zh => format!("均分 {:.1} / 最高 {:.1}", avg_score, best_score),
-                                            UiLang::En => format!("Avg {:.1} / Best {:.1}", avg_score, best_score),
-                                        },
-                                        palette::GOLD,
-                                    ),
-                                    (
-                                        match lang {
-                                            UiLang::Zh => format!("均命中 {:.1}%", avg_acc),
-                                            UiLang::En => format!("Avg Acc {:.1}%", avg_acc),
-                                        },
-                                        palette::GREEN,
-                                    ),
-                                    (
-                                        match lang {
-                                            UiLang::Zh => format!("总击杀 {}", total_kills),
-                                            UiLang::En => format!("Kills {}", total_kills),
-                                        },
-                                        palette::chart_secondary(),
-                                    ),
-                                    (
-                                        match lang {
-                                            UiLang::Zh => format!("时长 {}", format_duration_compact(total_dur)),
-                                            UiLang::En => format!("Time {}", format_duration_compact(total_dur)),
-                                        },
-                                        palette::TEAL,
-                                    ),
-                                ];
-                                (agg_ins, RatingHeroSummary { title, desc, pills })
-                            })
-                        }
-                    };
+                        },
+                    );
 
                     let Some((ref ins, ref hero)) = resolved else {
                         let empty_title = if rating_state.scope == RatingTimeScope::SingleSession {
@@ -752,178 +418,19 @@ pub(crate) fn render_rating_page(
                         return;
                     };
 
-                    // 区块 1（首屏第一顺位置顶）：教练核心结论、头号短板与下局目标（含一键 0.25× 慢放）
-                    render_section_card_with_badge(
+                    results::render_results(
                         ui,
-                        tr(lang, "本局核心结论与下局唯一重点", "Core Verdict & Next Run Focus"),
-                        &format!(
-                            "{} {} · {}/100",
-                            tr(lang, "总评", "Grade"),
-                            ins.overall_grade,
-                            ins.overall_score
-                        ),
-                        score_accent(ins.overall_score),
-                        |ui| {
-                            render_takeaways_body(
-                                ui,
-                                ins,
-                                lang,
-                                &mut actions,
-                                replay
-                                    .zip(current_report)
-                                    .filter(|_| rating_state.scope == RatingTimeScope::SingleSession),
-                            );
-                        },
-                    );
-                    ui.add_space(12.0);
-
-                    // 区块 2：综合评分圆环 + 六维雷达图（双栏共用同一最小正文高度，底边严格齐平）
-                    const RATING_PAIR_BODY_HEIGHT: f32 = 246.0;
-                    let hero_title = truncate_str(&hero.title, 20);
-                    let draw_hero = |ui: &mut egui::Ui| {
-                        render_rating_pair_card(
-                            ui,
-                            &hero_title,
-                            Some(hero.title.as_str()),
-                            Some((ins.mode_label.as_str(), palette::accent())),
-                            RATING_PAIR_BODY_HEIGHT,
-                            |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    draw_score_ring(ui, ins.overall_score, ins.overall_grade);
-                                    ui.add_space(12.0);
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(tr(
-                                                lang,
-                                                "应用内综合能力评分",
-                                                "Overall In-App Ability Score",
-                                            ))
-                                            .size(16.0)
-                                            .bold()
-                                            .color(palette::TEXT_PRIMARY),
-                                        );
-                                        ui.label(
-                                            RichText::new(&hero.desc)
-                                                .size(11.5)
-                                                .color(palette::TEXT_SECONDARY),
-                                        );
-                                        ui.add_space(8.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            for (text, col) in &hero.pills {
-                                                render_mini_pill(ui, text, *col);
-                                            }
-                                        });
-                                    });
-                                });
-                            },
-                        );
-                    };
-
-                    let draw_radar = |ui: &mut egui::Ui| {
-                        render_rating_pair_card(
-                            ui,
-                            &format!(
-                                "{} · {}/6",
-                                tr(lang, "能力雷达图 · 有效分项", "Radar · Measured Axes"),
-                                ins.dimensions.len()
-                            ),
-                            None,
-                            None,
-                            RATING_PAIR_BODY_HEIGHT,
-                            |ui| {
-                                draw_radar_canvas(ui, ins, lang);
-                            },
-                        );
-                    };
-
-                    if ui.available_width() >= 840.0 {
-                        ui.columns(2, |cols| {
-                            draw_hero(&mut cols[0]);
-                            draw_radar(&mut cols[1]);
-                        });
-                    } else {
-                        draw_hero(ui);
-                        ui.add_space(10.0);
-                        draw_radar(ui);
-                    }
-                    ui.add_space(12.0);
-
-                    // 区块 3：六维分项能力得分卡（宽屏 3×2，窄屏 2×3）
-                    render_section_card(
-                        ui,
-                        tr(lang, "分项指标详评", "Measured Dimensions"),
-                        |ui| {
-                            let n_cols = if ui.available_width() >= 820.0 { 3 } else { 2 };
-                            for chunk in ins.dimensions.chunks(n_cols) {
-                                ui.columns(chunk.len(), |cols| {
-                                    for (idx, dim) in chunk.iter().enumerate() {
-                                        let col = score_accent(dim.score);
-                                        egui::Frame::none()
-                                            .fill(palette::BG_CARD_ALT)
-                                            .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
-                                            .rounding(crate::gui::widgets::INSET_ROUNDING)
-                                            .inner_margin(Margin::symmetric(12.0, 10.0))
-                                            .show(&mut cols[idx], |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new(dim.name)
-                                                            .size(13.0)
-                                                            .bold()
-                                                            .color(palette::TEXT_PRIMARY),
-                                                    );
-                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_mini_pill(
-                                                            ui,
-                                                            &format!("{} {}", dim.score, dim.grade),
-                                                            col,
-                                                        );
-                                                    });
-                                                });
-                                                ui.add_space(4.0);
-                                                let pw = ui.available_width().max(80.0);
-                                                let (pr, pp) = ui.allocate_painter(Vec2::new(pw, 6.0), Sense::hover());
-                                                pp.rect_filled(pr.rect, Rounding::same(3.0), palette::BG_CANVAS);
-                                                let fw = (pr.rect.width() * (dim.score as f32 / 100.0)).max(4.0);
-                                                pp.rect_filled(
-                                                    Rect::from_min_size(pr.rect.min, Vec2::new(fw, 6.0)),
-                                                    Rounding::same(3.0),
-                                                    col,
-                                                );
-                                                ui.add_space(4.0);
-                                                ui.label(
-                                                    RichText::new(&dim.metric_value)
-                                                        .size(12.0)
-                                                        .bold()
-                                                        .color(palette::accent()),
-                                                );
-                                                ui.label(
-                                                    RichText::new(&dim.summary)
-                                                        .size(11.0)
-                                                        .color(palette::TEXT_SECONDARY),
-                                                );
-                                            });
-                                    }
-                                });
-                                ui.add_space(8.0);
-                            }
-                        },
-                    );
-                    ui.add_space(12.0);
-
-                    // 区块 3：手部紧张度 0–100 + 可折叠全程 10 段走势热力条
-                    draw_hand_tension_card(
-                        ui,
-                        &ins.tension,
                         lang,
+                        results::RatingResults {
+                            ins,
+                            hero,
+                            review: replay.zip(current_report)
+                                .filter(|_| rating_state.scope == RatingTimeScope::SingleSession),
+                        },
+                        &mut actions,
                         &mut rating_state.show_tension_segments,
+                        &mut rating_state.show_aim_guide,
                     );
-                    ui.add_space(12.0);
-
-                    render_sensitivity_comfort_card(ui, ins, lang, &mut actions);
-                    ui.add_space(12.0);
-
-                    draw_aim_basics_card(ui, lang, &mut rating_state.show_aim_guide);
                 });
         });
 

@@ -22,7 +22,6 @@ use crate::gui::settings::{find_grip_preset, AppUiMode, GRIP_PRESETS};
 use crate::gui::theme::{palette, type_scale, RichTextExt};
 use crate::gui::widgets::{
     paint_specular_top, render_mini_pill, show_inset, show_tinted_notice, CARD_ROUNDING,
-    INSET_ROUNDING,
 };
 
 pub(crate) struct OnboardingState {
@@ -380,55 +379,6 @@ fn render_step_welcome_and_mode(ui: &mut egui::Ui, state: &mut OnboardingState) 
 
     // v2 起全仓统一为完整专业视图，此处保留状态字段以兼容调用方，不再渲染简洁模式切换卡
     state.ui_mode = AppUiMode::Professional;
-}
-
-#[allow(dead_code)]
-fn render_mode_choice_card(
-    ui: &mut egui::Ui,
-    selected: bool,
-    title: &str,
-    desc: &str,
-    on_select: impl FnOnce(),
-) {
-    let fill = if selected {
-        palette::accent_soft(34)
-    } else {
-        palette::BG_CARD_ALT
-    };
-    let stroke = if selected {
-        Stroke::new(1.5, palette::accent())
-    } else {
-        Stroke::new(1.0, palette::BORDER)
-    };
-    let resp = egui::Frame::none()
-        .fill(fill)
-        .stroke(stroke)
-        .rounding(Rounding::same(INSET_ROUNDING))
-        .inner_margin(Margin::symmetric(14.0, 12.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(106.0);
-            ui.label(
-                RichText::new(title)
-                    .size(type_scale::BODY)
-                    .bold()
-                    .color(if selected {
-                        palette::accent()
-                    } else {
-                        palette::TEXT_PRIMARY
-                    }),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(desc)
-                    .size(type_scale::CAPTION)
-                    .color(palette::TEXT_SECONDARY),
-            );
-        })
-        .response;
-    if resp.interact(egui::Sense::click()).clicked() {
-        on_select();
-    }
 }
 
 fn render_step_directories(

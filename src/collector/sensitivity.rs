@@ -894,291 +894,6 @@ pub fn detect_kovaaks_sensitivity(game_dir: Option<&Path>) -> Option<DetectedKov
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_weaponsettings_ini_and_cm360() {
-        let sample_ini = r#"
-[Default]
-MouseSensitivity=0.35
-HorizontalSens=0.35
-VerticalSens=0.35
-SensScale=Valorant
-"#;
-        let parsed = parse_weaponsettings_ini(sample_ini).expect("应能解析 weaponsettings.ini");
-        assert!((parsed.0 - 0.35).abs() < 1e-5);
-        assert_eq!(parsed.1, "valorant");
-
-        // Valorant 800 DPI * 0.35 * 0.07: 360*2.54 / (800*0.35*0.07) = 46.65 cm/360°
-        let cm_val = compute_cm_per_360(800, 0.35, "valorant").expect("Valorant 换算应成功");
-        assert!((cm_val - 46.65).abs() < 0.05, "实际值: {}", cm_val);
-        let back_val = sens_from_cm_per_360(800, cm_val, "valorant").unwrap();
-        assert!((back_val - 0.35).abs() < 0.002, "反算值: {}", back_val);
-
-        // CS2 800 DPI * 1.1 * 0.022: 360*2.54 / (800*1.1*0.022) = 47.23 cm/360°
-        let cm_cs2 = compute_cm_per_360(800, 1.1, "CS2 / Apex").expect("CS2 换算应成功");
-        assert!((cm_cs2 - 47.23).abs() < 0.05, "实际值: {}", cm_cs2);
-        let back_cs2 = sens_from_cm_per_360(800, cm_cs2, "cs2").unwrap();
-        assert!((back_cs2 - 1.1).abs() < 0.005);
-
-        // Overwatch 2 1600 DPI * 3.0 * 0.0066: 360*2.54 / (1600*3.0*0.0066) = 28.86 cm/360°
-        let cm_ow = compute_cm_per_360(1600, 3.0, "Overwatch 2").expect("OW2 换算应成功");
-        assert!((cm_ow - 28.86).abs() < 0.05, "实际值: {}", cm_ow);
-
-        // 直接 cm/360° 模式保持原值往返
-        assert_eq!(compute_cm_per_360(800, 38.5, "cm360"), Some(38.5));
-        assert_eq!(sens_from_cm_per_360(800, 38.5, "cm360"), Some(38.5));
-    }
-
-    #[test]
-    fn test_zero_sens_allowed_only_for_affine_or_exponential_scales() {
-        // GTA5 仿射截距非零，0 灵敏度是合法值
-        let gta_ini = "[WeaponSettings]\nHorizontalSens=0.000000\nSensScale=GTA 5\n";
-        let parsed = parse_weaponsettings_ini(gta_ini).expect("GTA5 的 0 灵敏度应被解析");
-        assert_eq!(parsed.0, 0.0);
-        assert_eq!(parsed.1, "gta5");
-        // Hero 中手动填 0 也必须走 manual_settings，不得回退自动探测
-        let settings = crate::gui::settings::AppSettings {
-            mouse_dpi: 800,
-            horizontal_sens: 0.0,
-            manual_sens_is_zero: true,
-            sens_scale: "gta5".to_string(),
-            ..Default::default()
-        };
-        let meta = crate::gui::settings::resolve_effective_sensitivity_meta(&settings, None)
-            .expect("手动 0 灵敏度不应被当作未设置");
-        assert_eq!(meta.source, "manual_settings");
-
-        // 线性游戏 0 灵敏度非法，仍视为未填写
-        let val_ini = "[WeaponSettings]\nHorizontalSens=0.000000\nSensScale=Valorant\n";
-        assert!(parse_weaponsettings_ini(val_ini).is_none());
-
-        // PrimaryUserSettings.json 同样尊重 allows_zero_sens
-        let gta_json = r#"{
-            "floatSettings": { "EFloatSettingId::XSens": 0.0 },
-            "stringSettings": { "EStringSettingId::SensScaleString": "GTA 5" },
-            "integerSettings": { "EIntegerSettingId::DPI": 1600 }
-        }"#;
-        assert!(parse_primary_user_settings_json(gta_json).is_some());
-        let val_json = r#"{
-            "floatSettings": { "EFloatSettingId::XSens": 0.0 },
-            "stringSettings": { "EStringSettingId::SensScaleString": "Valorant" },
-            "integerSettings": { "EIntegerSettingId::DPI": 1600 }
-        }"#;
-        assert!(parse_primary_user_settings_json(val_json).is_none());
-    }
-
-    #[test]
-    fn test_sens_scale_roundtrip_conversion() {
-        // Valorant: 0.3 @ 800 DPI -> 54.42857 cm/360°
-        let val_cm = to_cm_per_360(SensScale::Valorant, 0.3, 800.0).unwrap();
-        assert!((val_cm - 54.42857).abs() < 0.01, "Valorant cm={val_cm}");
-        let val_back = from_cm_per_360(SensScale::Valorant, val_cm, 800.0).unwrap();
-        assert!((val_back - 0.3).abs() < 1e-4, "Valorant back={val_back}");
-
-        // CounterStrike: 1.0 @ 800 DPI -> 51.95455 cm/360°
-        let cs_cm = to_cm_per_360(SensScale::CounterStrike, 1.0, 800.0).unwrap();
-        assert!((cs_cm - 51.95455).abs() < 0.01, "CS cm={cs_cm}");
-        let cs_back = from_cm_per_360(SensScale::CounterStrike, cs_cm, 800.0).unwrap();
-        assert!((cs_back - 1.0).abs() < 1e-4, "CS back={cs_back}");
-
-        // Overwatch: 4.0 @ 800 DPI -> 43.29545 cm/360°
-        let ow_cm = to_cm_per_360(SensScale::Overwatch, 4.0, 800.0).unwrap();
-        assert!((ow_cm - 43.29545).abs() < 0.01, "OW cm={ow_cm}");
-        let ow_back = from_cm_per_360(SensScale::Overwatch, ow_cm, 800.0).unwrap();
-        assert!((ow_back - 4.0).abs() < 1e-4, "OW back={ow_back}");
-
-        // Strinova (卡拉彼丘): 1.24 @ 800 DPI (yaw=0.01388194363) -> ≈ 66.40 cm/360°
-        assert_eq!(
-            SensScale::from_config_str("Strinova (卡拉彼丘)"),
-            SensScale::Strinova
-        );
-        let st_cm = to_cm_per_360(SensScale::Strinova, 1.24, 800.0).unwrap();
-        assert!((st_cm - 66.40).abs() < 0.05, "Strinova cm={st_cm}");
-        let st_back = from_cm_per_360(SensScale::Strinova, st_cm, 800.0).unwrap();
-        assert!((st_back - 1.24).abs() < 1e-4, "Strinova back={st_back}");
-
-        // 验证拆分后的独立游戏各自换算精准且名称不含合并项
-        for sc in SensScale::ALL_SELECTABLE {
-            let name = sc.display_name();
-            assert!(!name.contains("CS2 / Apex"), "不应合并多个游戏: {}", name);
-            assert!(!name.contains("OW2 / COD"), "不应合并多个游戏: {}", name);
-        }
-        // Delta Force (三角洲行动): sens=2.0 @ 800 DPI (yaw=0.03) -> 19.05 cm/360°
-        let df_cm = to_cm_per_360(SensScale::DeltaForce, 2.0, 800.0).unwrap();
-        assert!((df_cm - 19.05).abs() < 0.02, "DeltaForce cm={df_cm}");
-        assert!((from_cm_per_360(SensScale::DeltaForce, df_cm, 800.0).unwrap() - 2.0).abs() < 1e-4);
-
-        // THE FINALS: sens=30.0 @ 800 DPI (yaw=0.001) -> 38.10 cm/360°
-        let tf_cm = to_cm_per_360(SensScale::TheFinals, 30.0, 800.0).unwrap();
-        assert!((tf_cm - 38.10).abs() < 0.02, "TheFinals cm={tf_cm}");
-        assert!((from_cm_per_360(SensScale::TheFinals, tf_cm, 800.0).unwrap() - 30.0).abs() < 1e-3);
-
-        // Marvel Rivals: sens=1.5 @ 1600 DPI (yaw=0.0175) -> 21.77 cm/360°
-        let mr_cm = to_cm_per_360(SensScale::MarvelRivals, 1.5, 1600.0).unwrap();
-        assert!((mr_cm - 21.77).abs() < 0.02, "MarvelRivals cm={mr_cm}");
-
-        // Apex Legends 与 Call of Duty 各自独立
-        assert_eq!(SensScale::from_config_str("Apex Legends"), SensScale::ApexLegends);
-        assert_eq!(SensScale::from_config_str("Call of Duty"), SensScale::CallOfDuty);
-        assert!((to_cm_per_360(SensScale::CallOfDuty, 4.0, 800.0).unwrap() - 43.29545).abs() < 0.01);
-        assert!((to_cm_per_360(SensScale::InPer360, 15.0, 800.0).unwrap() - 38.10).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_all_35_kovaaks_scales_roundtrip_and_official_formulas() {
-        assert_eq!(SensScale::ALL_SELECTABLE.len(), 35);
-        assert_eq!(SensScale::ALL_SELECTABLE[0], SensScale::CmPer360);
-        assert_eq!(
-            &SensScale::ALL_SELECTABLE[33..],
-            &[SensScale::InPer360, SensScale::CountsPer360]
-        );
-        let unique: std::collections::HashSet<SensScale> =
-            SensScale::ALL_SELECTABLE.iter().copied().collect();
-        assert_eq!(unique.len(), 35, "ALL_SELECTABLE 不得含重复项");
-        for pair in SensScale::ALL_SELECTABLE[1..33].windows(2) {
-            let a = pair[0].display_name().to_ascii_lowercase();
-            let b = pair[1].display_name().to_ascii_lowercase();
-            assert!(
-                a < b,
-                "游戏列表应按显示名首字母升序排列: {:?} ({}) >= {:?} ({})",
-                pair[0],
-                pair[0].display_name(),
-                pair[1],
-                pair[1].display_name()
-            );
-        }
-        for sc in SensScale::ALL_SELECTABLE {
-            assert_eq!(SensScale::from_config_str(sc.as_key()), sc, "key={}", sc.as_key());
-            assert_eq!(
-                SensScale::from_config_str(sc.display_name()),
-                sc,
-                "name={}",
-                sc.display_name()
-            );
-            // 在足够快的 15 cm/360° 下，所有 35 项游戏（含仿射与 PUBG）均须可往返
-            for dpi in [800.0, 1600.0] {
-                let fov = sc.default_fov().unwrap_or(103.0);
-                let sens = from_cm_per_360_with_fov(sc, 15.0, dpi, fov)
-                    .unwrap_or_else(|| panic!("{sc:?} @ {dpi} DPI 15cm 反算失败"));
-                let cm_back = to_cm_per_360_with_fov(sc, sens, dpi, fov)
-                    .unwrap_or_else(|| panic!("{sc:?} @ {dpi} DPI 正算失败"));
-                assert!(
-                    (cm_back - 15.0).abs() < 1e-4,
-                    "{sc:?} @ {dpi} DPI 往返误差过大: {cm_back}"
-                );
-            }
-        }
-
-        // Reflex Arena 修正为 0.018/π，不再与 CS2 0.022 混淆
-        assert_eq!(SensScale::from_config_str("Reflex Arena"), SensScale::ReflexArena);
-        let reflex_cm = to_cm_per_360(SensScale::ReflexArena, 2.0, 800.0).unwrap();
-        let r6_cm = to_cm_per_360(SensScale::RainbowSix, 2.0, 800.0).unwrap();
-        assert!((reflex_cm - r6_cm).abs() < 1e-6);
-
-        // Battalion 兼容原拼写 Batallion
-        assert_eq!(SensScale::from_config_str("Batallion"), SensScale::Battalion);
-        assert_eq!(SensScale::from_config_str("Battalion 1944"), SensScale::Battalion);
-
-        // counts/360°
-        let counts_cm = to_cm_per_360(SensScale::CountsPer360, 12000.0, 800.0).unwrap();
-        assert!((counts_cm - 38.10).abs() < 1e-4);
-
-        // 仿射游戏 GTA 5: sens=0 时 deg_per_count=0.032809 -> @800 DPI ≈ 34.838 cm/360°
-        let gta_max = max_cm_per_360_for_scale(SensScale::Gta5, 800.0, 103.0).unwrap();
-        assert!((gta_max - 34.838).abs() < 0.02, "gta_max={gta_max}");
-        assert!(from_cm_per_360(SensScale::Gta5, 45.0, 800.0).is_none());
-        let gta_cm = to_cm_per_360(SensScale::Gta5, 5.0, 800.0).unwrap();
-        let gta_back = from_cm_per_360(SensScale::Gta5, gta_cm, 800.0).unwrap();
-        assert!((gta_back - 5.0).abs() < 1e-4);
-
-        // Battlefield V/1/Hardline & Battlefield 6
-        let bfv_cm = to_cm_per_360(SensScale::BattlefieldV, 12.0, 800.0).unwrap();
-        assert!((from_cm_per_360(SensScale::BattlefieldV, bfv_cm, 800.0).unwrap() - 12.0).abs() < 1e-4);
-        let bf6_cm = to_cm_per_360(SensScale::Battlefield6, 20.0, 800.0).unwrap();
-        assert!((from_cm_per_360(SensScale::Battlefield6, bf6_cm, 800.0).unwrap() - 20.0).abs() < 1e-4);
-
-        // FOV 联动游戏：PUBG / Splitgate / Paladins
-        let pubg_90 = to_cm_per_360_with_fov(SensScale::Pubg, 40.0, 800.0, 90.0).unwrap();
-        let pubg_103 = to_cm_per_360_with_fov(SensScale::Pubg, 40.0, 800.0, 103.0).unwrap();
-        assert!(pubg_103 < pubg_90, "PUBG 增大 FOV 应加快灵敏度（减小 cm/360°）");
-        assert!((from_cm_per_360_with_fov(SensScale::Pubg, pubg_103, 800.0, 103.0).unwrap() - 40.0).abs() < 1e-4);
-
-        let sg_cm = to_cm_per_360_with_fov(SensScale::Splitgate, 4.0, 800.0, 103.0).unwrap();
-        assert!((from_cm_per_360_with_fov(SensScale::Splitgate, sg_cm, 800.0, 103.0).unwrap() - 4.0).abs() < 1e-4);
-        let pal_cm = to_cm_per_360_with_fov(SensScale::Paladins, 4.0, 800.0, 100.0).unwrap();
-        assert!((from_cm_per_360_with_fov(SensScale::Paladins, pal_cm, 800.0, 100.0).unwrap() - 4.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn test_parse_primary_user_settings_json_strinova() {
-        let sample_json = r#"{
-            "integerSettings": {
-                "EIntegerSettingId::DPI": 1800
-            },
-            "floatSettings": {
-                "EFloatSettingId::XSens": 1.2400000095367432,
-                "EFloatSettingId::YSens": 1.2400000095367432
-            },
-            "stringSettings": {
-                "EStringSettingId::FOVScaleString": "Overwatch",
-                "EStringSettingId::SensScaleString": "Strinova"
-            }
-        }"#;
-        let (sens, scale, dpi) = parse_primary_user_settings_json_full(sample_json)
-            .expect("应能从 PrimaryUserSettings.json 解析 Strinova 主灵敏度与 DPI");
-        assert!((sens - 1.24).abs() < 1e-4, "实际灵敏度={}", sens);
-        assert_eq!(scale, "strinova");
-        assert_eq!(dpi, Some(1800));
-
-        // 1800 DPI * 1.24 * 0.01388194363 -> ≈ 29.51 cm/360°
-        let cm = compute_cm_per_360(dpi.unwrap(), sens, &scale).unwrap();
-        assert!((cm - 29.51).abs() < 0.05, "cm={cm}");
-    }
-
-    #[test]
-    fn test_empirical_yaw_regression_detects_linear_and_accel() {
-        // 线性输入：CS2 sens=1.0 (0.022 deg/count) @ 800 DPI
-        let mut dx_lin = Vec::with_capacity(120);
-        let mut dyaw_lin = Vec::with_capacity(120);
-        for i in 1..=120 {
-            let dx = (i as f64) * 1.5;
-            dx_lin.push(dx);
-            dyaw_lin.push(0.022 * dx);
-        }
-        let reg_lin = estimate_empirical_yaw_gain(&dx_lin, &dyaw_lin, 800.0)
-            .expect("线性样本应成功反推");
-        assert!(reg_lin.r_squared > 0.999, "R²={}", reg_lin.r_squared);
-        assert!(!reg_lin.accel_suspected);
-        assert!((reg_lin.effective_cm_per_360 - 51.9545).abs() < 0.05);
-
-        // 非线性鼠标加速输入：ΔYaw 随速度二次放大
-        let mut dx_acc = Vec::with_capacity(120);
-        let mut dyaw_acc = Vec::with_capacity(120);
-        for i in 1..=120 {
-            let dx = if i % 2 == 0 {
-                (i as f64) * 0.25 + 2.0
-            } else {
-                (i as f64) * 1.6 + 5.0
-            };
-            // 低速慢、高速急剧加速（分段指数/二次增益）
-            let gain = 0.008 + 0.00025 * dx * dx;
-            let dyaw = (dx * gain).min(44.0);
-            dx_acc.push(dx);
-            dyaw_acc.push(dyaw);
-        }
-        let reg_acc = estimate_empirical_yaw_gain(&dx_acc, &dyaw_acc, 800.0)
-            .expect("非线性加速样本也应产出回归诊断");
-        assert!(
-            reg_acc.r_squared < 0.94,
-            "加速样本 R² 应低于 0.94，实际为 {}",
-            reg_acc.r_squared
-        );
-        assert!(reg_acc.accel_suspected, "应正确标红 accel_suspected");
-    }
-}
 
 /// 从 KovaaK's 本地 `PrimaryUserSettings.json` 或 `Palette.ini` 只读解析出的用户场景视觉配色。
 ///
@@ -1855,5 +1570,291 @@ mod palette_tests {
             [51, 102, 153],
             "Palette.ini 中显式 SkyColor 也必须优先于后续 CeilingColor"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_weaponsettings_ini_and_cm360() {
+        let sample_ini = r#"
+[Default]
+MouseSensitivity=0.35
+HorizontalSens=0.35
+VerticalSens=0.35
+SensScale=Valorant
+"#;
+        let parsed = parse_weaponsettings_ini(sample_ini).expect("应能解析 weaponsettings.ini");
+        assert!((parsed.0 - 0.35).abs() < 1e-5);
+        assert_eq!(parsed.1, "valorant");
+
+        // Valorant 800 DPI * 0.35 * 0.07: 360*2.54 / (800*0.35*0.07) = 46.65 cm/360°
+        let cm_val = compute_cm_per_360(800, 0.35, "valorant").expect("Valorant 换算应成功");
+        assert!((cm_val - 46.65).abs() < 0.05, "实际值: {}", cm_val);
+        let back_val = sens_from_cm_per_360(800, cm_val, "valorant").unwrap();
+        assert!((back_val - 0.35).abs() < 0.002, "反算值: {}", back_val);
+
+        // CS2 800 DPI * 1.1 * 0.022: 360*2.54 / (800*1.1*0.022) = 47.23 cm/360°
+        let cm_cs2 = compute_cm_per_360(800, 1.1, "CS2 / Apex").expect("CS2 换算应成功");
+        assert!((cm_cs2 - 47.23).abs() < 0.05, "实际值: {}", cm_cs2);
+        let back_cs2 = sens_from_cm_per_360(800, cm_cs2, "cs2").unwrap();
+        assert!((back_cs2 - 1.1).abs() < 0.005);
+
+        // Overwatch 2 1600 DPI * 3.0 * 0.0066: 360*2.54 / (1600*3.0*0.0066) = 28.86 cm/360°
+        let cm_ow = compute_cm_per_360(1600, 3.0, "Overwatch 2").expect("OW2 换算应成功");
+        assert!((cm_ow - 28.86).abs() < 0.05, "实际值: {}", cm_ow);
+
+        // 直接 cm/360° 模式保持原值往返
+        assert_eq!(compute_cm_per_360(800, 38.5, "cm360"), Some(38.5));
+        assert_eq!(sens_from_cm_per_360(800, 38.5, "cm360"), Some(38.5));
+    }
+
+    #[test]
+    fn test_zero_sens_allowed_only_for_affine_or_exponential_scales() {
+        // GTA5 仿射截距非零，0 灵敏度是合法值
+        let gta_ini = "[WeaponSettings]\nHorizontalSens=0.000000\nSensScale=GTA 5\n";
+        let parsed = parse_weaponsettings_ini(gta_ini).expect("GTA5 的 0 灵敏度应被解析");
+        assert_eq!(parsed.0, 0.0);
+        assert_eq!(parsed.1, "gta5");
+        // Hero 中手动填 0 也必须走 manual_settings，不得回退自动探测
+        let settings = crate::gui::settings::AppSettings {
+            mouse_dpi: 800,
+            horizontal_sens: 0.0,
+            manual_sens_is_zero: true,
+            sens_scale: "gta5".to_string(),
+            ..Default::default()
+        };
+        let meta = crate::gui::settings::resolve_effective_sensitivity_meta(&settings, None)
+            .expect("手动 0 灵敏度不应被当作未设置");
+        assert_eq!(meta.source, "manual_settings");
+
+        // 线性游戏 0 灵敏度非法，仍视为未填写
+        let val_ini = "[WeaponSettings]\nHorizontalSens=0.000000\nSensScale=Valorant\n";
+        assert!(parse_weaponsettings_ini(val_ini).is_none());
+
+        // PrimaryUserSettings.json 同样尊重 allows_zero_sens
+        let gta_json = r#"{
+            "floatSettings": { "EFloatSettingId::XSens": 0.0 },
+            "stringSettings": { "EStringSettingId::SensScaleString": "GTA 5" },
+            "integerSettings": { "EIntegerSettingId::DPI": 1600 }
+        }"#;
+        assert!(parse_primary_user_settings_json(gta_json).is_some());
+        let val_json = r#"{
+            "floatSettings": { "EFloatSettingId::XSens": 0.0 },
+            "stringSettings": { "EStringSettingId::SensScaleString": "Valorant" },
+            "integerSettings": { "EIntegerSettingId::DPI": 1600 }
+        }"#;
+        assert!(parse_primary_user_settings_json(val_json).is_none());
+    }
+
+    #[test]
+    fn test_sens_scale_roundtrip_conversion() {
+        // Valorant: 0.3 @ 800 DPI -> 54.42857 cm/360°
+        let val_cm = to_cm_per_360(SensScale::Valorant, 0.3, 800.0).unwrap();
+        assert!((val_cm - 54.42857).abs() < 0.01, "Valorant cm={val_cm}");
+        let val_back = from_cm_per_360(SensScale::Valorant, val_cm, 800.0).unwrap();
+        assert!((val_back - 0.3).abs() < 1e-4, "Valorant back={val_back}");
+
+        // CounterStrike: 1.0 @ 800 DPI -> 51.95455 cm/360°
+        let cs_cm = to_cm_per_360(SensScale::CounterStrike, 1.0, 800.0).unwrap();
+        assert!((cs_cm - 51.95455).abs() < 0.01, "CS cm={cs_cm}");
+        let cs_back = from_cm_per_360(SensScale::CounterStrike, cs_cm, 800.0).unwrap();
+        assert!((cs_back - 1.0).abs() < 1e-4, "CS back={cs_back}");
+
+        // Overwatch: 4.0 @ 800 DPI -> 43.29545 cm/360°
+        let ow_cm = to_cm_per_360(SensScale::Overwatch, 4.0, 800.0).unwrap();
+        assert!((ow_cm - 43.29545).abs() < 0.01, "OW cm={ow_cm}");
+        let ow_back = from_cm_per_360(SensScale::Overwatch, ow_cm, 800.0).unwrap();
+        assert!((ow_back - 4.0).abs() < 1e-4, "OW back={ow_back}");
+
+        // Strinova (卡拉彼丘): 1.24 @ 800 DPI (yaw=0.01388194363) -> ≈ 66.40 cm/360°
+        assert_eq!(
+            SensScale::from_config_str("Strinova (卡拉彼丘)"),
+            SensScale::Strinova
+        );
+        let st_cm = to_cm_per_360(SensScale::Strinova, 1.24, 800.0).unwrap();
+        assert!((st_cm - 66.40).abs() < 0.05, "Strinova cm={st_cm}");
+        let st_back = from_cm_per_360(SensScale::Strinova, st_cm, 800.0).unwrap();
+        assert!((st_back - 1.24).abs() < 1e-4, "Strinova back={st_back}");
+
+        // 验证拆分后的独立游戏各自换算精准且名称不含合并项
+        for sc in SensScale::ALL_SELECTABLE {
+            let name = sc.display_name();
+            assert!(!name.contains("CS2 / Apex"), "不应合并多个游戏: {}", name);
+            assert!(!name.contains("OW2 / COD"), "不应合并多个游戏: {}", name);
+        }
+        // Delta Force (三角洲行动): sens=2.0 @ 800 DPI (yaw=0.03) -> 19.05 cm/360°
+        let df_cm = to_cm_per_360(SensScale::DeltaForce, 2.0, 800.0).unwrap();
+        assert!((df_cm - 19.05).abs() < 0.02, "DeltaForce cm={df_cm}");
+        assert!((from_cm_per_360(SensScale::DeltaForce, df_cm, 800.0).unwrap() - 2.0).abs() < 1e-4);
+
+        // THE FINALS: sens=30.0 @ 800 DPI (yaw=0.001) -> 38.10 cm/360°
+        let tf_cm = to_cm_per_360(SensScale::TheFinals, 30.0, 800.0).unwrap();
+        assert!((tf_cm - 38.10).abs() < 0.02, "TheFinals cm={tf_cm}");
+        assert!((from_cm_per_360(SensScale::TheFinals, tf_cm, 800.0).unwrap() - 30.0).abs() < 1e-3);
+
+        // Marvel Rivals: sens=1.5 @ 1600 DPI (yaw=0.0175) -> 21.77 cm/360°
+        let mr_cm = to_cm_per_360(SensScale::MarvelRivals, 1.5, 1600.0).unwrap();
+        assert!((mr_cm - 21.77).abs() < 0.02, "MarvelRivals cm={mr_cm}");
+
+        // Apex Legends 与 Call of Duty 各自独立
+        assert_eq!(SensScale::from_config_str("Apex Legends"), SensScale::ApexLegends);
+        assert_eq!(SensScale::from_config_str("Call of Duty"), SensScale::CallOfDuty);
+        assert!((to_cm_per_360(SensScale::CallOfDuty, 4.0, 800.0).unwrap() - 43.29545).abs() < 0.01);
+        assert!((to_cm_per_360(SensScale::InPer360, 15.0, 800.0).unwrap() - 38.10).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_all_35_kovaaks_scales_roundtrip_and_official_formulas() {
+        assert_eq!(SensScale::ALL_SELECTABLE.len(), 35);
+        assert_eq!(SensScale::ALL_SELECTABLE[0], SensScale::CmPer360);
+        assert_eq!(
+            &SensScale::ALL_SELECTABLE[33..],
+            &[SensScale::InPer360, SensScale::CountsPer360]
+        );
+        let unique: std::collections::HashSet<SensScale> =
+            SensScale::ALL_SELECTABLE.iter().copied().collect();
+        assert_eq!(unique.len(), 35, "ALL_SELECTABLE 不得含重复项");
+        for pair in SensScale::ALL_SELECTABLE[1..33].windows(2) {
+            let a = pair[0].display_name().to_ascii_lowercase();
+            let b = pair[1].display_name().to_ascii_lowercase();
+            assert!(
+                a < b,
+                "游戏列表应按显示名首字母升序排列: {:?} ({}) >= {:?} ({})",
+                pair[0],
+                pair[0].display_name(),
+                pair[1],
+                pair[1].display_name()
+            );
+        }
+        for sc in SensScale::ALL_SELECTABLE {
+            assert_eq!(SensScale::from_config_str(sc.as_key()), sc, "key={}", sc.as_key());
+            assert_eq!(
+                SensScale::from_config_str(sc.display_name()),
+                sc,
+                "name={}",
+                sc.display_name()
+            );
+            // 在足够快的 15 cm/360° 下，所有 35 项游戏（含仿射与 PUBG）均须可往返
+            for dpi in [800.0, 1600.0] {
+                let fov = sc.default_fov().unwrap_or(103.0);
+                let sens = from_cm_per_360_with_fov(sc, 15.0, dpi, fov)
+                    .unwrap_or_else(|| panic!("{sc:?} @ {dpi} DPI 15cm 反算失败"));
+                let cm_back = to_cm_per_360_with_fov(sc, sens, dpi, fov)
+                    .unwrap_or_else(|| panic!("{sc:?} @ {dpi} DPI 正算失败"));
+                assert!(
+                    (cm_back - 15.0).abs() < 1e-4,
+                    "{sc:?} @ {dpi} DPI 往返误差过大: {cm_back}"
+                );
+            }
+        }
+
+        // Reflex Arena 修正为 0.018/π，不再与 CS2 0.022 混淆
+        assert_eq!(SensScale::from_config_str("Reflex Arena"), SensScale::ReflexArena);
+        let reflex_cm = to_cm_per_360(SensScale::ReflexArena, 2.0, 800.0).unwrap();
+        let r6_cm = to_cm_per_360(SensScale::RainbowSix, 2.0, 800.0).unwrap();
+        assert!((reflex_cm - r6_cm).abs() < 1e-6);
+
+        // Battalion 兼容原拼写 Batallion
+        assert_eq!(SensScale::from_config_str("Batallion"), SensScale::Battalion);
+        assert_eq!(SensScale::from_config_str("Battalion 1944"), SensScale::Battalion);
+
+        // counts/360°
+        let counts_cm = to_cm_per_360(SensScale::CountsPer360, 12000.0, 800.0).unwrap();
+        assert!((counts_cm - 38.10).abs() < 1e-4);
+
+        // 仿射游戏 GTA 5: sens=0 时 deg_per_count=0.032809 -> @800 DPI ≈ 34.838 cm/360°
+        let gta_max = max_cm_per_360_for_scale(SensScale::Gta5, 800.0, 103.0).unwrap();
+        assert!((gta_max - 34.838).abs() < 0.02, "gta_max={gta_max}");
+        assert!(from_cm_per_360(SensScale::Gta5, 45.0, 800.0).is_none());
+        let gta_cm = to_cm_per_360(SensScale::Gta5, 5.0, 800.0).unwrap();
+        let gta_back = from_cm_per_360(SensScale::Gta5, gta_cm, 800.0).unwrap();
+        assert!((gta_back - 5.0).abs() < 1e-4);
+
+        // Battlefield V/1/Hardline & Battlefield 6
+        let bfv_cm = to_cm_per_360(SensScale::BattlefieldV, 12.0, 800.0).unwrap();
+        assert!((from_cm_per_360(SensScale::BattlefieldV, bfv_cm, 800.0).unwrap() - 12.0).abs() < 1e-4);
+        let bf6_cm = to_cm_per_360(SensScale::Battlefield6, 20.0, 800.0).unwrap();
+        assert!((from_cm_per_360(SensScale::Battlefield6, bf6_cm, 800.0).unwrap() - 20.0).abs() < 1e-4);
+
+        // FOV 联动游戏：PUBG / Splitgate / Paladins
+        let pubg_90 = to_cm_per_360_with_fov(SensScale::Pubg, 40.0, 800.0, 90.0).unwrap();
+        let pubg_103 = to_cm_per_360_with_fov(SensScale::Pubg, 40.0, 800.0, 103.0).unwrap();
+        assert!(pubg_103 < pubg_90, "PUBG 增大 FOV 应加快灵敏度（减小 cm/360°）");
+        assert!((from_cm_per_360_with_fov(SensScale::Pubg, pubg_103, 800.0, 103.0).unwrap() - 40.0).abs() < 1e-4);
+
+        let sg_cm = to_cm_per_360_with_fov(SensScale::Splitgate, 4.0, 800.0, 103.0).unwrap();
+        assert!((from_cm_per_360_with_fov(SensScale::Splitgate, sg_cm, 800.0, 103.0).unwrap() - 4.0).abs() < 1e-4);
+        let pal_cm = to_cm_per_360_with_fov(SensScale::Paladins, 4.0, 800.0, 100.0).unwrap();
+        assert!((from_cm_per_360_with_fov(SensScale::Paladins, pal_cm, 800.0, 100.0).unwrap() - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_parse_primary_user_settings_json_strinova() {
+        let sample_json = r#"{
+            "integerSettings": {
+                "EIntegerSettingId::DPI": 1800
+            },
+            "floatSettings": {
+                "EFloatSettingId::XSens": 1.2400000095367432,
+                "EFloatSettingId::YSens": 1.2400000095367432
+            },
+            "stringSettings": {
+                "EStringSettingId::FOVScaleString": "Overwatch",
+                "EStringSettingId::SensScaleString": "Strinova"
+            }
+        }"#;
+        let (sens, scale, dpi) = parse_primary_user_settings_json_full(sample_json)
+            .expect("应能从 PrimaryUserSettings.json 解析 Strinova 主灵敏度与 DPI");
+        assert!((sens - 1.24).abs() < 1e-4, "实际灵敏度={}", sens);
+        assert_eq!(scale, "strinova");
+        assert_eq!(dpi, Some(1800));
+
+        // 1800 DPI * 1.24 * 0.01388194363 -> ≈ 29.51 cm/360°
+        let cm = compute_cm_per_360(dpi.unwrap(), sens, &scale).unwrap();
+        assert!((cm - 29.51).abs() < 0.05, "cm={cm}");
+    }
+
+    #[test]
+    fn test_empirical_yaw_regression_detects_linear_and_accel() {
+        // 线性输入：CS2 sens=1.0 (0.022 deg/count) @ 800 DPI
+        let mut dx_lin = Vec::with_capacity(120);
+        let mut dyaw_lin = Vec::with_capacity(120);
+        for i in 1..=120 {
+            let dx = (i as f64) * 1.5;
+            dx_lin.push(dx);
+            dyaw_lin.push(0.022 * dx);
+        }
+        let reg_lin = estimate_empirical_yaw_gain(&dx_lin, &dyaw_lin, 800.0)
+            .expect("线性样本应成功反推");
+        assert!(reg_lin.r_squared > 0.999, "R²={}", reg_lin.r_squared);
+        assert!(!reg_lin.accel_suspected);
+        assert!((reg_lin.effective_cm_per_360 - 51.9545).abs() < 0.05);
+
+        // 非线性鼠标加速输入：ΔYaw 随速度二次放大
+        let mut dx_acc = Vec::with_capacity(120);
+        let mut dyaw_acc = Vec::with_capacity(120);
+        for i in 1..=120 {
+            let dx = if i % 2 == 0 {
+                (i as f64) * 0.25 + 2.0
+            } else {
+                (i as f64) * 1.6 + 5.0
+            };
+            // 低速慢、高速急剧加速（分段指数/二次增益）
+            let gain = 0.008 + 0.00025 * dx * dx;
+            let dyaw = (dx * gain).min(44.0);
+            dx_acc.push(dx);
+            dyaw_acc.push(dyaw);
+        }
+        let reg_acc = estimate_empirical_yaw_gain(&dx_acc, &dyaw_acc, 800.0)
+            .expect("非线性加速样本也应产出回归诊断");
+        assert!(
+            reg_acc.r_squared < 0.94,
+            "加速样本 R² 应低于 0.94，实际为 {}",
+            reg_acc.r_squared
+        );
+        assert!(reg_acc.accel_suspected, "应正确标红 accel_suspected");
     }
 }

@@ -518,32 +518,16 @@ pub(super) fn fit_sensitivity_curve_at(
     }
 }
 
-// ============================================================================
-// 二期算法扩展接口预留（ViewModel 与三大类最佳灵敏度占位，零改动现有拟合）
-// ============================================================================
-
-/// 二期大类分项最佳灵敏度占位槽（Clicking / Tracking / Switching）。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default)]
-pub(crate) struct CategoryBestSlot {
-    pub(crate) category_key: &'static str,
-    pub(crate) best_cm_per_360: Option<f64>,
-    pub(crate) sample_runs: usize,
-}
-
-/// 灵敏度教练页只读视图模型：将渲染层与拟合算法解耦，供二期直接替换算法提供方。
-#[allow(dead_code)]
+/// 灵敏度教练页只读视图模型：将渲染层与拟合算法解耦，不向客观导出层提供主观拟合字段。
 #[derive(Debug, Clone)]
 pub(crate) struct SensHeroViewModel {
     pub(crate) has_sweet_spot: bool,
     /// 拟合谷底物理灵敏度（`FittedSweetSpot` 专属；低置信态为 `None`）
     pub(crate) optimal_cm: Option<f64>,
     pub(crate) recommended_band_cm: Option<(f64, f64)>,
-    pub(crate) category_slots: Vec<CategoryBestSlot>,
 }
 
 /// 从现有 `SensFitVerdict` 构造只读视图模型（严禁写入客观导出包）。
-#[allow(dead_code)]
 pub(crate) fn build_sens_hero_viewmodel(verdict: &SensFitVerdict) -> SensHeroViewModel {
     match verdict {
         SensFitVerdict::FittedSweetSpot {
@@ -555,13 +539,11 @@ pub(crate) fn build_sens_hero_viewmodel(verdict: &SensFitVerdict) -> SensHeroVie
             has_sweet_spot: true,
             optimal_cm: Some(*optimal_cm_per_360),
             recommended_band_cm: Some((*band_min_cm, *band_max_cm)),
-            category_slots: Vec::new(),
         },
         _ => SensHeroViewModel {
             has_sweet_spot: false,
             optimal_cm: None,
             recommended_band_cm: None,
-            category_slots: Vec::new(),
         },
     }
 }

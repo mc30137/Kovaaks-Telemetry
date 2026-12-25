@@ -43,7 +43,7 @@ fn setup(preset: AccentPreset) -> egui::Context {
 /// 左侧一级导航栏（与 `app.rs::render_primary_nav_rail` 同一套生产组件）。
 fn gallery_nav_rail(ctx: &egui::Context) {
     use crate::gui::i18n::UiLang;
-    use crate::gui::nav_icons::{expanded_nav_button, nav_toggle_button, NavIcon, NAV_WIDTH_EXPANDED};
+    use crate::gui::nav_icons::{expanded_nav_button_fade, nav_toggle_button, NavIcon, NAV_WIDTH_EXPANDED};
     egui::SidePanel::left("gallery_nav")
         .resizable(false)
         .exact_width(NAV_WIDTH_EXPANDED)
@@ -75,11 +75,11 @@ fn gallery_nav_rail(ctx: &egui::Context) {
                 (NavIcon::SensLab, "灵敏度教练", false, None),
                 (NavIcon::AiCoach, "AI 教练", false, Some("3")),
             ] {
-                expanded_nav_button(ui, icon, label, active, badge);
+                expanded_nav_button_fade(ui, icon, label, active, badge, 1.);
                 ui.add_space(2.0);
             }
             ui.add_space(24.0);
-            expanded_nav_button(ui, NavIcon::Settings, "设置", false, None);
+            expanded_nav_button_fade(ui, NavIcon::Settings, "设置", false, None, 1.);
         });
 }
 
@@ -559,7 +559,7 @@ fn generate_f1_visual_verification() {
     use crate::collector::perf_watcher::{PerfDecodedRun, PerfSecondBucket};
     use crate::gui::celebration::{CelebrationFrame, CelebrationMode, CelebrationPlayback};
     use crate::gui::motion;
-    use crate::gui::official_detail::{render_in_run_perf_curve_with_frame, PerfCurveUiState};
+    use crate::gui::official_detail::{render_metrics, MetricsContext, PerfCurveUiState};
     use crate::gui::official_history::{
         DisplaySourceBadge, HistoryRunRow, RunCapabilities, RunEvidence, RunId,
     };
@@ -820,17 +820,18 @@ fn generate_f1_visual_verification() {
                                 }
                             });
                             ui.add_space(10.0);
-                            render_in_run_perf_curve_with_frame(
+                            render_metrics(
                                 ui,
                                 UiLang::Zh,
                                 row,
-                                Some(&perf),
                                 &mut state,
-                                None,
-                                Some(review),
-                                false,
-                                false,
-                                frame,
+                                MetricsContext {
+                                    perf_result: Some(&perf),
+                                    review: Some(review),
+                                    celebration: frame,
+                                    ..Default::default()
+                                },
+                                &mut None,
                             );
                         });
                     });
@@ -900,7 +901,7 @@ fn generate_f1_visual_verification() {
 fn generate_dual_mode_verification() {
     use crate::collector::perf_watcher::{PerfDecodedRun, PerfSecondBucket};
     use crate::gui::motion;
-    use crate::gui::official_detail::{render_in_run_perf_curve_with_frame, PerfCurveUiState};
+    use crate::gui::official_detail::{render_metrics, MetricsContext, PerfCurveUiState};
     use crate::gui::official_history::{
         DisplaySourceBadge, HistoryRunRow, RunCapabilities, RunEvidence, RunId,
     };
@@ -1133,17 +1134,17 @@ fn generate_dual_mode_verification() {
                             .inner_margin(Margin::symmetric(16.0, 14.0)),
                     )
                     .show(ctx, |ui| {
-                        render_in_run_perf_curve_with_frame(
+                        render_metrics(
                             ui,
                             UiLang::Zh,
                             &row,
-                            Some(&perf),
                             &mut state,
-                            None,
-                            Some(review),
-                            false,
-                            false,
-                            None,
+                            MetricsContext {
+                                perf_result: Some(&perf),
+                                review: Some(review),
+                                ..Default::default()
+                            },
+                            &mut None,
                         );
                     });
             }));

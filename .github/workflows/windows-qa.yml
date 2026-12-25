@@ -53,7 +53,7 @@ jobs:
 
       - name: Python compile check
         shell: bash
-        run: python -m py_compile kovaaks_mcp_server.py assets/ai_coach_template/*.py qa/*.py scripts/*.py
+        run: python -m py_compile kovaaks_mcp_server.py kovaaks_mcp_replay.py assets/ai_coach_template/*.py qa/*.py scripts/*.py
 
       - name: Python unit tests
         shell: bash
@@ -73,14 +73,16 @@ jobs:
       # This builds both executable targets privately on the runner. It neither
       # packages artifacts nor creates a GitHub Release.
       - name: UI v2 full native acceptance
-        if: github.ref == 'refs/heads/feat/ui-v2-prototype-upgrade' && contains(github.event.head_commit.message, '[final-qa]')
+        if: (github.ref == 'refs/heads/feat/ui-v2-prototype-upgrade' && contains(github.event.head_commit.message, '[final-qa]')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'qa/full-'))
         shell: pwsh
-        run: ./scripts/qa_gate.ps1 -ReleaseBuild
+        run: ./scripts/qa_gate.ps1 -StrictClippy -ReleaseBuild
 
       - name: UI v2 synthetic visual and history workload
-        if: github.ref == 'refs/heads/feat/ui-v2-prototype-upgrade' && contains(github.event.head_commit.message, '[final-qa]')
+        if: (github.ref == 'refs/heads/feat/ui-v2-prototype-upgrade' && contains(github.event.head_commit.message, '[final-qa]')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'qa/full-'))
         shell: pwsh
         run: |
+          cargo test --locked --lib screenshot_gallery -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:KVK_V2_VERIFY_DIR = Join-Path $env:RUNNER_TEMP 'kvk-v2-synthetic'
           cargo test --locked --lib generate_ui_v2_full_app_screenshots -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -91,7 +93,7 @@ jobs:
           cargo test --locked --lib measure_ui_v2_history_drawer -- --ignored --nocapture
 
       - name: Keep synthetic UI v2 review images
-        if: github.ref == 'refs/heads/feat/ui-v2-prototype-upgrade' && contains(github.event.head_commit.message, '[final-qa]')
+        if: (github.ref == 'refs/heads/feat/ui-v2-prototype-upgrade' && contains(github.event.head_commit.message, '[final-qa]')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'qa/full-'))
         uses: actions/upload-artifact@v4
         with:
           name: ui-v2-synthetic-${{ github.sha }}

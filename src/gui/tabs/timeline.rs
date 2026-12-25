@@ -691,12 +691,12 @@ impl TimelineInspectorTab {
         draw_cartesian_grid(
             &painter,
             plot_rect,
-            x_min,
-            x_max,
-            y_min,
-            y_max,
-            tr(lang, "对局时间 (s)", "Time (s)"),
-            self.y_axis.label_i18n(lang),
+            crate::gui::widgets::PlotAxis {
+                min: x_min, max: x_max, label: tr(lang, "对局时间 (s)", "Time (s)"),
+            },
+            crate::gui::widgets::PlotAxis {
+                min: y_min, max: y_max, label: self.y_axis.label_i18n(lang),
+            },
         );
 
         // 连续跟靶 / 无击杀场景（光束武器逐 tick 间隔 ~10ms/20ms 或低耗时）自动提示：避免被误读为单发点击反应耗时
