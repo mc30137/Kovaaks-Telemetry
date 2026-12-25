@@ -109,6 +109,17 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
     let evidence = collect_shot_evidence_times(frames);
     let mut kills = Vec::new();
     let mut last_kill_t_ms: Option<f64> = None;
+    // UE4 池化靶标被击杀时会先在帧 k 血量归零（HpDroppedToZero），数毫秒后（实测 4–6ms）
+    // 再通过 SetActorLocation 瞬移到新出生点；若不抑制该配对回声，detect_kills 会二次判杀。
+    let mut pending_respawn_after_hp_zero: std::collections::HashMap<u64, f64> =
+        std::collections::HashMap::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum KillTrigger {
+        Disappeared,
+        HpDroppedToZero,
+        RespawnJump,
+    }
 
     for k in 1..frames.len() {
         let dt_ms = frames[k].timestamp_ms - frames[k - 1].timestamp_ms;
@@ -120,23 +131,23 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
             if prev_bot.health <= 0.0 && prev_bot.max_health > 0.0 {
                 continue;
             }
-            let (killed, confirmed) = match curr_bots.iter().find(|b| b.actor_id == prev_bot.actor_id) {
-                None => (true, !has_capture_gap),
+            let (trigger, confirmed) = match curr_bots.iter().find(|b| b.actor_id == prev_bot.actor_id) {
+                None => (Some(KillTrigger::Disappeared), !has_capture_gap),
                 Some(curr_bot) => {
                     let hp_dropped_to_zero = prev_bot.health > 0.0 && curr_bot.health <= 0.0;
                     // 仅在相邻帧连续且无采集断档时才允许通过 >50cm 位移判定同 Actor 瞬移重生
                     let respawn_jump = !has_capture_gap && respawn_jump(prev_bot, curr_bot);
                     if hp_dropped_to_zero {
-                        (true, true)
+                        (Some(KillTrigger::HpDroppedToZero), true)
                     } else if respawn_jump {
-                        (true, false)
+                        (Some(KillTrigger::RespawnJump), false)
                     } else {
-                        (false, false)
+                        (None, false)
                     }
                 }
             };
 
-            if killed {
+            if let Some(trigger) = trigger {
                 let t_prev = frames[k - 1].timestamp_ms;
                 let t_curr = frames[k].timestamp_ms;
                 // 非有限的判定帧时间戳无法定位击杀时刻，直接跳过，不得凭残缺时间轴生成击杀
@@ -157,6 +168,28 @@ pub fn detect_kills(frames: &[WorldFrameSnapshot], shots: &[DetectedShot]) -> Ve
                 };
                 if !has_shot_evidence(&evidence, window_start, window_end, k) {
                     continue;
+                }
+                match trigger {
+                    KillTrigger::RespawnJump => {
+                        if let Some(&t_dead) = pending_respawn_after_hp_zero.get(&prev_bot.actor_id) {
+                            if t_curr >= t_dead && t_curr - t_dead <= 100.0 {
+                                pending_respawn_after_hp_zero.remove(&prev_bot.actor_id);
+                                continue;
+                            }
+                        }
+                    }
+                    KillTrigger::Disappeared => {
+                        if let Some(&t_dead) = pending_respawn_after_hp_zero.get(&prev_bot.actor_id) {
+                            if t_curr >= t_dead && t_curr - t_dead <= 25.0 {
+                                pending_respawn_after_hp_zero.remove(&prev_bot.actor_id);
+                                continue;
+                            }
+                        }
+                        pending_respawn_after_hp_zero.remove(&prev_bot.actor_id);
+                    }
+                    KillTrigger::HpDroppedToZero => {
+                        pending_respawn_after_hp_zero.insert(prev_bot.actor_id, t_curr);
+                    }
                 }
                 let t_kill = t_curr;
                 // 计算 TTK：优先用距上一次击杀的时间差，首杀用首枪或对局起始到击杀的时间
@@ -601,5 +634,70 @@ mod tests {
             "乱序时间戳下窗口不得反转，真实射击证据支撑的击杀必须保留"
         );
         assert_eq!(kills[0].frame_idx, 4);
+    }
+
+    #[test]
+    fn detect_kills_suppresses_pooled_actor_respawn_jump_after_hp_zero() {
+        let mut f0 = bot_frame(0.0, 0.0, 1, false);
+        f0.bots[0].health = 100.0;
+        f0.bots[0].max_health = 100.0;
+
+        let mut f1 = bot_frame(2.0, 0.0, 1, false);
+        f1.bots[0].health = 0.0;
+        f1.bots[0].max_health = 100.0;
+        f1.shots_hit_total = 1;
+
+        let mut f2 = bot_frame(4.0, 0.0, 1, false);
+        f2.bots[0].health = 100.0;
+        f2.bots[0].max_health = 100.0;
+        f2.shots_hit_total = 1;
+
+        // 4–6ms 后池化靶标瞬移到新出生点，不得二次判杀
+        let mut f3 = bot_frame(6.0, 200.0, 1, false);
+        f3.bots[0].health = 100.0;
+        f3.bots[0].max_health = 100.0;
+        f3.shots_hit_total = 1;
+
+        let kills = detect_kills(&[f0, f1, f2, f3], &[]);
+        assert_eq!(kills.len(), 1, "血量归零后的池化重生瞬移不得重复计杀");
+        assert_eq!(kills[0].frame_idx, 1);
+    }
+
+    #[test]
+    fn detect_kills_still_records_subsequent_real_kill_after_consumed_respawn() {
+        let mut f0 = bot_frame(0.0, 0.0, 1, false);
+        f0.bots[0].health = 100.0;
+        f0.bots[0].max_health = 100.0;
+
+        let mut f1 = bot_frame(2.0, 0.0, 1, false);
+        f1.bots[0].health = 0.0;
+        f1.bots[0].max_health = 100.0;
+        f1.shots_hit_total = 1;
+
+        let mut f2 = bot_frame(4.0, 0.0, 1, false);
+        f2.bots[0].health = 100.0;
+        f2.bots[0].max_health = 100.0;
+        f2.shots_hit_total = 1;
+
+        let mut f3 = bot_frame(6.0, 200.0, 1, false);
+        f3.bots[0].health = 100.0;
+        f3.bots[0].max_health = 100.0;
+        f3.shots_hit_total = 1;
+
+        // 消费完重生瞬移后，t=300ms 同一 actor_id 再次被真击杀
+        let mut f4 = bot_frame(298.0, 200.0, 1, false);
+        f4.bots[0].health = 100.0;
+        f4.bots[0].max_health = 100.0;
+        f4.shots_hit_total = 1;
+
+        let mut f5 = bot_frame(300.0, 200.0, 1, false);
+        f5.bots[0].health = 0.0;
+        f5.bots[0].max_health = 100.0;
+        f5.shots_hit_total = 2;
+
+        let kills = detect_kills(&[f0, f1, f2, f3, f4, f5], &[]);
+        assert_eq!(kills.len(), 2, "消费重生瞬移后，后续真实击杀必须正常记录");
+        assert_eq!(kills[0].frame_idx, 1);
+        assert_eq!(kills[1].frame_idx, 5);
     }
 }

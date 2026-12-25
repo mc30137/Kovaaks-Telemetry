@@ -351,18 +351,40 @@ fn validate_segments(timeline: &LocalCountTimeline) -> Result<(), LocalFallbackR
 
 fn verify_kill_clock(local: &[u32], csv: &[f64], duration_ms: f64) -> Option<i16> {
     if local.len() < 3
-        || local.len() != csv.len()
+        || csv.len() < 3
         || !local.windows(2).all(|w| w[0] < w[1])
         || !csv.windows(2).all(|w| w[0] < w[1])
     {
         return None;
     }
-    if local[0] as f64 > 0.15 * duration_ms || (local[local.len() - 1] as f64) < 0.85 * duration_ms
+    let collapsed: Vec<u32>;
+    let aligned_local: &[u32] = if local.len() == csv.len() {
+        local
+    } else if local.len() > csv.len() && csv.windows(2).all(|w| w[1] - w[0] > 10.0) {
+        // 兼容旧版侧车：在官方 CSV 无 <=10ms 同帧多杀的前提下，折叠 detect_kills 产生的
+        // 4–6ms 池化靶标重生回声双计（保留首帧时间戳），仅当折叠后数量严格相等才放行后续门禁。
+        let mut dedup = Vec::with_capacity(csv.len());
+        for &t in local {
+            if dedup.last().is_some_and(|&prev| t.saturating_sub(prev) <= 10) {
+                continue;
+            }
+            dedup.push(t);
+        }
+        if dedup.len() != csv.len() {
+            return None;
+        }
+        collapsed = dedup;
+        &collapsed
+    } else {
+        return None;
+    };
+    if aligned_local[0] as f64 > 0.15 * duration_ms
+        || (aligned_local[aligned_local.len() - 1] as f64) < 0.85 * duration_ms
     {
         return None;
     }
-    let mut diffs = Vec::with_capacity(local.len());
-    for (&x, &y) in local.iter().zip(csv) {
+    let mut diffs = Vec::with_capacity(aligned_local.len());
+    for (&x, &y) in aligned_local.iter().zip(csv) {
         if !y.is_finite() || y < 0.0 || y > duration_ms + MAX_DURATION_DIFF_MS {
             return None;
         }
@@ -378,7 +400,7 @@ fn verify_kill_clock(local: &[u32], csv: &[f64], duration_ms: f64) -> Option<i16
     if offset.abs() > 80.0 {
         return None;
     }
-    for (&x, &y) in local.iter().zip(csv) {
+    for (&x, &y) in aligned_local.iter().zip(csv) {
         if (f64::from(x) + offset - y).abs() > 50.0 {
             return None;
         }
@@ -1527,5 +1549,28 @@ mod tests {
             let want = if kept { Ok(()) } else { Err(LocalFallbackReason::CountsOutsideOfficialClock) };
             assert_eq!(got, want, "offset={off} event={event}");
         }
+    }
+
+    #[test]
+    fn verify_kill_clock_collapses_legacy_respawn_echo_pairs_safely() {
+        // 正例：旧侧车含 4ms / 6ms 池化重生回声双计，折叠后与官方严格对齐。
+        let local = vec![800, 3000, 3004, 6000, 6006, 9400];
+        let csv = vec![793.0, 2993.0, 5993.0, 9393.0];
+        assert_eq!(verify_kill_clock(&local, &csv, 10_000.0), Some(-7));
+
+        // 反例 ①：间隔 > 10ms 的多余假杀不得折叠。
+        let local_wide = vec![800, 3000, 3015, 6000, 9400];
+        assert_eq!(verify_kill_clock(&local_wide, &csv, 10_000.0), None);
+
+        // 反例 ②：官方 CSV 自身含 <= 10ms 真多杀时禁止折叠。
+        let csv_multi = vec![793.0, 2993.0, 3001.0, 9393.0];
+        let local_multi = vec![800, 3000, 3004, 3008, 9400];
+        assert_eq!(verify_kill_clock(&local_multi, &csv_multi, 10_000.0), None);
+
+        // 反例 ③：折叠后残差 > 50ms 或整体偏移 > 80ms 仍被拒。
+        let csv_residual = vec![793.0, 3060.0, 5993.0, 9393.0];
+        assert_eq!(verify_kill_clock(&local, &csv_residual, 10_000.0), None);
+        let csv_offset = vec![900.0, 3100.0, 6100.0, 9500.0];
+        assert_eq!(verify_kill_clock(&local, &csv_offset, 10_000.0), None);
     }
 }

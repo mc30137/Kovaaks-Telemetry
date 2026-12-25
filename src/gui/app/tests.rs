@@ -3504,3 +3504,229 @@ fn motion_sleep_preview_is_the_only_mask_with_an_exit_button() {
         }
     }
 }
+
+/// 本机真实圣诞节对局（4 局无暂停 + 1 局中途暂停）端到端回归测试。
+/// 仅在同时设置 `KOVAAKS_REAL_REGRESSION_SESSIONS_DIR` 与 `KOVAAKS_REAL_GAME_DIR` 时启用；
+/// 公开仓与 CI 未设置时直接跳过，且不包含任何本机路径、文件名或个人成绩。
+#[test]
+fn real_christmas_sessions_regression() {
+    let (Some(sessions_env), Some(game_env)) = (
+        std::env::var_os("KOVAAKS_REAL_REGRESSION_SESSIONS_DIR"),
+        std::env::var_os("KOVAAKS_REAL_GAME_DIR"),
+    ) else {
+        return;
+    };
+    let sessions_dir = PathBuf::from(sessions_env);
+    let game_dir = PathBuf::from(game_env);
+    assert!(sessions_dir.is_dir(), "sessions dir missing");
+    assert!(game_dir.is_dir(), "game dir missing");
+
+    let mut sessions = Vec::new();
+    crate::gui::data::scan_sessions_recursive_one_level(&sessions_dir, &mut sessions);
+    assert!(sessions.len() >= 5, "expected >= 5 real sessions, got {}", sessions.len());
+
+    let mut official_history = crate::gui::official_history::OfficialHistoryManager::default();
+    official_history.start_scan(Some(&game_dir));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !official_history.poll_updates() {
+        assert!(std::time::Instant::now() < deadline, "official scan timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let merged_rows = crate::gui::official_history::merge_history_rows(
+        &sessions,
+        &official_history.records,
+    );
+    let (highlights, score_groups) = crate::gui::sector_best::for_history(
+        &merged_rows,
+        &sessions,
+        &official_history.records,
+    );
+
+    let mut unpaused_local_ok = 0usize;
+    let mut unpaused_late_attach = 0usize;
+    let mut paused_ok = 0usize;
+    let mut early_live_checked = 0usize;
+
+    let ctx = egui::Context::default();
+    configure_visuals_and_fonts(&ctx);
+
+    for session in &sessions {
+        let row = merged_rows
+            .iter()
+            .find(|r| matches!(&r.id, RunId::Telemetry(p) if p == &session.path))
+            .expect("telemetry row must exist in merged history");
+        let raw_report = fs::read_to_string(&session.path).expect("read report json");
+        let report: AiCoachSessionReport = serde_json::from_str(&raw_report).expect("parse report");
+        let (replay_opt, replay_err) = load_replay_sidecar(&session.path, &report, UiLang::Zh);
+        let replay_seq = replay_opt.unwrap_or_else(|| panic!("replay sidecar must load: {replay_err:?}"));
+        assert!(replay_seq.count_timeline.is_some(), "expected count_timeline on real run");
+        assert!(replay_seq.is_playable());
+        let sample = replay_seq.sample_at(replay_seq.duration_ms as f32 * 0.5).expect("mid pose");
+        assert!(sample.cam_pos.iter().all(|v| v.is_finite()));
+        assert!(sample.pitch_deg.is_finite() && sample.yaw_deg.is_finite());
+
+        let perf_path = row.chart_perf_path().expect("matched .perf path").to_path_buf();
+        let record = official_history.chart_record(&perf_path).expect("matched official record").clone();
+        let decoded = official_history.load_perf_timeline(&perf_path).expect("decode .perf");
+        let timeline = replay_seq.count_timeline.as_ref().unwrap();
+        let lctx = crate::gui::official_detail::local_counts::LocalCountContext {
+            loaded_path: &session.path,
+            report: &report,
+            replay: &replay_seq,
+            record: &record,
+        };
+        let proj = crate::gui::official_detail::local_counts::verify_and_project(
+            row, &decoded, lctx, timeline,
+        );
+
+        let is_paused = record.summary.has_pause() || decoded.chart_clock.paused || row.evidence.had_pause;
+        println!(
+            "real_run scenario={} paused={} row_paused={} chart_paused={} pauses={:?} legacy_incomplete={} local_fired={} local_hit={} off_fired={} off_hit={} first_live_ms={} opening_fired={} proj_ok={}",
+            session.scenario_name,
+            is_paused,
+            row.evidence.had_pause,
+            decoded.chart_clock.paused,
+            record.summary.pauses,
+            report.session_meta.integrity_check.incomplete_frames(),
+            timeline.clock.total_fired,
+            timeline.clock.total_hit,
+            decoded.summary.official_shots_fired,
+            decoded.summary.official_shots_hit,
+            timeline.opening_baseline.first_live_ms,
+            timeline.opening_baseline.fired,
+            proj.is_ok(),
+        );
+
+        if is_paused {
+            assert!(record.summary.has_pause(), "paused run must have official pause flag");
+            assert!(record.summary.pauses.is_some_and(|(n, t)| n > 0 && t > 0.0), "positive pause duration");
+            assert!(decoded.chart_clock.paused, "decoded chart_clock must mark paused");
+            assert!(row.evidence.had_pause, "merged row must mark had_pause");
+            assert!(
+                matches!(
+                    proj,
+                    Err(
+                        crate::gui::official_detail::local_counts::LocalFallbackReason::PausedOrNonUnitTimeScale
+                        | crate::gui::official_detail::local_counts::LocalFallbackReason::IdentityOrContextMismatch
+                    )
+                ),
+                "paused run must not enter local high-res competitive curve: {:?}",
+                proj.err()
+            );
+            assert!(!highlights.contains_key(&row.id), "paused run excluded from sector_best");
+            assert!(!score_groups.contains_key(&row.id), "paused run excluded from score_groups");
+
+            // Headless render official_detail::render_metrics & header bar for paused run
+            let perf_ok = Ok(decoded.clone());
+            let mut curve_state = crate::gui::official_detail::PerfCurveUiState::default();
+            let mut focused = None;
+            let mut header_open = false;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    super::history_panels::render_session_header_bar(
+                        ui,
+                        UiLang::Zh,
+                        &mut header_open,
+                        super::history_panels::SessionHeaderView {
+                            report: &report,
+                            agg_opt: None,
+                            run_highlights: highlights.get(&row.id),
+                            selected_window_sec: 0,
+                            paired_paused: row.evidence.had_pause,
+                        },
+                    );
+                    crate::gui::official_detail::render_metrics(
+                        ui,
+                        UiLang::Zh,
+                        row,
+                        &mut curve_state,
+                        crate::gui::official_detail::MetricsContext {
+                            perf_result: Some(&perf_ok),
+                            highlights: highlights.get(&row.id),
+                            review: None,
+                            can_replay: true,
+                            is_official_only: false,
+                            celebration: None,
+                            f1_reveal: None,
+                            refs: crate::gui::official_detail::References::default(),
+                        },
+                        &mut focused,
+                    );
+                });
+            });
+            let text: String = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("本局中途存在暂停"), "expected pause notice, got: {text}");
+            assert!(!text.contains("有效 60s / 60s"), "must not emit contradictory valid 60s badge");
+            assert!(!text.contains("没有可核验的命中率窗口"), "must not emit misleading missing-window text");
+            assert!(!text.contains("有效局长未核实"), "must not emit unverified-duration text");
+
+            // Verify opening delta invariants when first_live_ms > 0
+            // (reconcile_verified_opening_delta itself is private and directly unit-tested in replay_recorder.rs)
+            if timeline.opening_baseline.first_live_ms > 0
+                && timeline.clock.total_fired < decoded.summary.official_shots_fired
+            {
+                let gap = decoded.summary.official_shots_fired - timeline.clock.total_fired;
+                let hit_gap = decoded.summary.official_shots_hit - timeline.clock.total_hit;
+                assert_eq!((gap, hit_gap), (1, 1), "expected single early opening shot gap on first_live_ms > 0");
+                assert_eq!(timeline.opening_baseline.fired, 0);
+                assert_eq!(timeline.opening_baseline.hit, 0);
+                assert!(timeline.invalid_spans.contains(&[0, timeline.opening_baseline.first_live_ms]));
+                early_live_checked += 1;
+            }
+            paused_ok += 1;
+        } else {
+            assert!(!record.summary.has_pause());
+            assert!(!decoded.chart_clock.paused);
+            assert!(!row.evidence.had_pause);
+            assert!(!report.session_meta.integrity_check.incomplete_frames());
+            assert_eq!(timeline.clock.total_fired, decoded.summary.official_shots_fired);
+            assert_eq!(timeline.clock.total_hit, decoded.summary.official_shots_hit);
+            let verified_end_s = decoded.chart_clock.verified_end_s.expect("verified_end_s");
+            let dur_diff_ms = (timeline.duration_ms as f64 - verified_end_s * 1000.0).abs();
+            if dur_diff_ms <= 120.0 {
+                let projection = proj.unwrap_or_else(|e| panic!("full unpaused run must verify P2 local counts: {e:?}"));
+                assert!(
+                    matches!(
+                        projection.source,
+                        crate::gui::official_detail::local_counts::CountSeriesSource::LocalHighRes {
+                            tier: crate::gui::official_detail::local_counts::CountClockTier::KillAnchored,
+                            ..
+                        }
+                    ),
+                    "expected LocalHighRes KillAnchored source"
+                );
+                unpaused_local_ok += 1;
+            } else {
+                assert!(
+                    matches!(
+                        proj,
+                        Err(crate::gui::official_detail::local_counts::LocalFallbackReason::DurationUnverifiedOrMismatch { .. })
+                    ),
+                    "late-attach unpaused run (dur_diff_ms={dur_diff_ms:.1}) must conservatively fall back: {:?}",
+                    proj.err()
+                );
+                unpaused_late_attach += 1;
+            }
+        }
+    }
+
+    assert!(unpaused_local_ok >= 3, "expected >= 3 full unpaused LocalHighRes runs, got {unpaused_local_ok}");
+    assert!(unpaused_late_attach >= 1, "expected >= 1 late-attach unpaused run, got {unpaused_late_attach}");
+    assert!(paused_ok >= 1, "expected >= 1 paused run, got {paused_ok}");
+    println!(
+        "real_christmas_sessions_regression_ok unpaused_local_ok={unpaused_local_ok} unpaused_late_attach={unpaused_late_attach} paused={paused_ok} early_live_checked={early_live_checked}"
+    );
+}
