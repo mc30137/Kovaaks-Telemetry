@@ -629,9 +629,30 @@ pub fn build_local_count_timeline(
         }
     };
 
-    for f in frames {
+    for (i, f) in frames.iter().enumerate() {
         let t = rel_ms(f.timestamp_ms);
         let quality = f.effective_counter_quality();
+        // The sampler may fail to emit any frame across a real gap. Apply the
+        // same >50ms continuity cutoff as kill-event evidence. Do not locate
+        // an unknown counter delta at the recovery frame, even if the total
+        // raw counters reconcile with the official score.
+        if i > 0 && f.timestamp_ms - frames[i - 1].timestamp_ms > 50.0 {
+            let start = active_held.take().map_or_else(
+                || last_live_ms.unwrap_or_else(|| rel_ms(frames[i - 1].timestamp_ms)),
+                |(start, _)| start,
+            );
+            close_seg(
+                &mut open_seg,
+                &mut segments,
+                &mut completed_fired,
+                &mut completed_hit,
+            );
+            if let Some((_, end)) = active_invalid.as_mut() {
+                *end = (*end).max(t);
+            } else {
+                active_invalid = Some((start, t));
+            }
+        }
         if f.capture_gap || quality == CounterReadQuality::Invalid {
             if let Some((h0, _)) = active_held.take() {
                 // 未恢复至 LiveRead 的保持段升级为 invalid_span

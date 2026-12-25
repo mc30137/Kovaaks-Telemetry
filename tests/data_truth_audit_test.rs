@@ -195,7 +195,6 @@ fn official_kill_total_stays_authoritative_even_if_other_target_disappears() {
 }
 
 #[test]
-#[ignore = "审计缺陷复现：尚未把未显式标记的中段采样空洞传递到完整性与局部计数契约"]
 fn audit_unmarked_interior_sampling_gap_must_not_be_exact_local_evidence() {
     let (mut frames,perf)=synthetic_click();
     // 500ms 内采样完全缺失，计数器恢复后仍与官方总账相符。
@@ -204,11 +203,13 @@ fn audit_unmarked_interior_sampling_gap_must_not_be_exact_local_evidence() {
     let ic=&report.session_meta.integrity_check;
     let tl=build_local_count_timeline(&frames,0,false,(0,0),0).unwrap();
     println!("AUDIT gap max_dt={} invalid_spans={} segments={} telemetry={}/{} incomplete={} shot_events={}",tl.clock.max_frame_dt_ms,tl.invalid_spans.len(),tl.segments.len(),ic.telemetry_shots_fired,ic.telemetry_shots_hit,ic.incomplete_frames(),report.shot_events.len());
-    assert!(ic.incomplete_frames() || !tl.invalid_spans.is_empty(),"500ms 无观测不可被当成连续 500Hz 局部证据");
+    assert_eq!(tl.invalid_spans, vec![[5000,5500]], "500ms 无观测必须显式分断本地计数时间轴");
+    assert_eq!(tl.segments.len(), 2);
+    assert_eq!((ic.official_shots_fired,ic.official_shots_hit),(40,20));
+    assert!(tl.clock.total_fired < 40, "跨缺口增量不能假装精确落在恢复帧");
 }
 
 #[test]
-#[ignore = "审计缺陷复现：匹配总开火和命中不能证明逐发定位集合完整"]
 fn audit_missing_discrete_events_must_not_be_treated_as_full_diagnosis_sample() {
     let (mut frames,perf)=synthetic_click();
     // 仅缺少空枪的靶标几何观察（且前帧也无靶）；计数器仍然全部实读。
@@ -228,5 +229,7 @@ fn audit_missing_discrete_events_must_not_be_treated_as_full_diagnosis_sample() 
     let d=diagnose_session(&DiagnosisInput{report:&report,history_reports:&[],perf_run:None,prior_perf_runs:&[]});
     let shot_hits=report.shot_events.iter().filter(|s|s.is_hit).count();
     println!("AUDIT missing-locations official={}/{} projected={}/{} telemetry={}/{} incomplete={} gate={:?} mechanism={:?}",ic.official_shots_hit,ic.official_shots_fired,shot_hits,report.shot_events.len(),ic.telemetry_shots_hit,ic.telemetry_shots_fired,ic.incomplete_frames(),d.gate.status,d.mechanism);
-    assert!(ic.incomplete_frames() || d.gate.status==GateStatus::Abstained || report.shot_events.len()==ic.telemetry_shots_fired as usize,"明显选择性缺少逐发事件的完整总账不能直接授权完整局内诊断样本");
+    assert_eq!(shot_hits,20);
+    assert_eq!(report.shot_events.len(),20);
+    assert_eq!(d.gate.status,GateStatus::Abstained,"明显选择性缺少逐发事件的完整总账不能直接授权完整局内诊断样本");
 }

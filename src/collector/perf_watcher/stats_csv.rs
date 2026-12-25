@@ -407,7 +407,28 @@ pub(crate) fn read_history_csv(
 
     // 有明确结束时间就按墙钟扣暂停；否则末杀只提供下界，不能截掉后续开火。
     // 没有 Fight Time 时保留普通计时局的 .perf，长预算局仍允许按末杀估算。
+    // A matched normal minute with a witnessed near-final perf tick,
+    // independently reconciled totals, explicit completion and zero pauses
+    // is not shortened by Fight Time (which can stop at the last combat
+    // action). Do not treat a default or unobserved budget as evidence.
+    let score_matches = score_seen && original_perf_score.is_finite() && summary.official_score.is_finite()
+        && (f64::from(original_perf_score) - f64::from(summary.official_score)).abs()
+            <= 0.0001_f64.max(f64::from(original_perf_score.abs().max(summary.official_score.abs())) * 1e-5);
+    let completed_timer = minute == MinuteClock::ReachedLastTick
+        && counts_agree
+        && score_clock_valid
+        && time_remaining == Some(0.0)
+        && pause_count == Some(0)
+        && pause_duration == Some(0.0)
+        && !summary.has_pause()
+        && !unique_clock_fields.contains("Challenge End")
+        && challenge_start_sec.is_some()
+        && summary.duration_sec == 60.0
+        && score_matches;
     let actual = match (end, active, fight) {
+        (None, active, fight) if completed_timer => Some(
+            active.unwrap_or(0.0).max(fight.unwrap_or(0.0)).max(summary.duration_sec),
+        ),
         (None, Some(kill), Some(fight)) => Some(kill.max(fight)),
         (None, Some(kill), None) if summary.perf_file_matched && summary.duration_sec <= 300.0 => {
             Some(kill.max(summary.duration_sec))
@@ -451,9 +472,7 @@ pub(crate) fn read_history_csv(
             || (weapon_rows>0 && table.is_none_or(|p|p.0!=expected.0)) || !count_rows_unique,
         chart_hits_conflict: (has_summary_counts && totals.is_none_or(|p|p.1!=expected.1))
             || (weapon_rows>0 && table.is_none_or(|p|p.1!=expected.1)) || !count_rows_unique,
-        chart_score_matches: score_seen && original_perf_score.is_finite() && summary.official_score.is_finite()
-            && (f64::from(original_perf_score)-f64::from(summary.official_score)).abs()
-                <= 0.0001_f64.max(f64::from(original_perf_score.abs().max(summary.official_score.abs()))*1e-5),
+        chart_score_matches: score_matches,
         kill_sectors: 0,
         has_score_clock: score_clock_valid && unique_clock_fields.contains("Scenario")
             && challenge_start_sec.is_some() && (no_pauses || aligned_end)
