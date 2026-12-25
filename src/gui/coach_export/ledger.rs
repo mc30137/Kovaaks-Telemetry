@@ -109,7 +109,9 @@ pub(super) fn coach_state_for_write(ai_coach_dir: &Path) -> Result<CoachStateFil
         }
     }
     // Manifest is derived, but damaged/future-format user files must not be silently replaced.
-    read_manifest_for_write(&ai_coach_dir.join("exported_sessions/manifest.json"))?;
+    let manifest_path = ai_coach_dir.join("exported_sessions/manifest.json");
+    let manifest = read_manifest_for_write(&manifest_path)?;
+    protect_custom_manifest(&manifest_path, &manifest)?;
     Ok(coach_state_from_ledger(ai_coach_dir, value))
 }
 
@@ -129,7 +131,77 @@ fn read_manifest_for_write(path: &Path) -> Result<Value, String> {
     {
         return Err("导出清单格式或版本不明，保留原文件".into());
     }
+    if let Some(rows) = value.get("sessions").and_then(Value::as_array) {
+        // Old string-only manifests are recognized, preserved in a backup before regeneration.
+        if rows.iter().any(|row| {
+            !row.is_string()
+                && (!row.is_object()
+                    || !["session_key", "exported_rel_path", "file"]
+                        .iter()
+                        .any(|f| {
+                            row.get(*f)
+                                .and_then(Value::as_str)
+                                .is_some_and(|v| !v.trim().is_empty())
+                        }))
+        }) {
+            return Err("导出清单存在无法识别的历史记录，保留原文件".into());
+        }
+    }
     Ok(value)
+}
+
+/// Derived manifest remains a clean generated index. Preserve exact old bytes when upgrading
+/// legacy rows or manually added fields, without taking quadratic-size backups for ordinary exports.
+fn protect_custom_manifest(path: &Path, value: &Value) -> Result<(), String> {
+    let root_keys = [
+        "schema_version",
+        "updated_at",
+        "default_replay_tier",
+        "sessions",
+    ];
+    let row_keys = [
+        "session_key",
+        "scenario_name",
+        "date_day",
+        "exported_rel_path",
+        "replay_rel_path",
+        "replay_tier",
+        "exported_at",
+        "analyzed",
+        "analyzed_at",
+        "summary",
+    ];
+    let custom = value
+        .as_object()
+        .is_some_and(|obj| obj.keys().any(|k| !root_keys.contains(&k.as_str())))
+        || value
+            .get("sessions")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row.as_object()
+                        .is_none_or(|obj| obj.keys().any(|k| !row_keys.contains(&k.as_str())))
+                })
+            });
+    if !custom {
+        return Ok(());
+    }
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let parent = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("导出清单工作区路径无效")?;
+    let backup = parent
+        .join("state/legacy_backups")
+        .join(format!("manifest.{digest}.json.bak"));
+    if !crate::gui::coach_workspace::create_missing(&backup, &bytes).map_err(|e| e.to_string())?
+        && fs::read(backup).map_err(|e| e.to_string())? != bytes
+    {
+        return Err("导出清单备份冲突，停止写入".into());
+    }
+    Ok(())
 }
 
 /// 用既有原始 JSON 为底，Rust 只维护导出/分析索引和时间戳；
@@ -496,7 +568,8 @@ pub(super) fn write_manifest(
         sessions,
     };
     let path = root.join("manifest.json");
-    read_manifest_for_write(&path)?;
+    let old = read_manifest_for_write(&path)?;
+    protect_custom_manifest(&path, &old)?;
     let json = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| format!("序列化 manifest.json 失败: {e}"))?;
     crate::temp_util::write_bytes_atomic(&path, &json)
@@ -576,4 +649,24 @@ pub fn delete_sessions_from_ai_coach(
         deleted_files: deleted_sessions + deleted_replays,
         freed_bytes: source_bytes.saturating_add(replay_bytes),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn manifest_upgrade_preserves_custom_and_refuses_bad_rows() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("coach-manifest-").unwrap();
+    let root = dir.path().join("exported_sessions");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("manifest.json");
+    let custom = b"{\"schema_version\":1,\"sessions\":[\"legacy.json\"],\"manual\":\"retain\"}";
+    fs::write(&path, custom).unwrap();
+    let state = coach_state_for_write(dir.path()).unwrap();
+    write_manifest(&root, &state, None).unwrap();
+    assert!(fs::read_dir(dir.path().join("state/legacy_backups"))
+        .unwrap()
+        .any(|d| fs::read(d.unwrap().path()).unwrap() == custom));
+    let bad = b"{\"schema_version\":1,\"sessions\":[42]}";
+    fs::write(&path, bad).unwrap();
+    assert!(coach_state_for_write(dir.path()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bad);
 }

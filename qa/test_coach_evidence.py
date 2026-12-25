@@ -390,6 +390,23 @@ class EvidenceTests(unittest.TestCase):
             self.assertIn("甩枪",text)
             self.assertIn("对账校验",text)
 
+    def test_paused_or_unverified_windows_never_become_complete_coach_evidence(self):
+        for extra in ({"pause_detected":True},{"official_pauses":[1,0.2]},{"duration_unverified":True},{"incomplete_frame_data":True}):
+            with self.subTest(extra=extra):
+                data=report()
+                data["session_meta"]["integrity_check"].update(extra)
+                self.write(data)
+                self.assertFalse(coach._route3_is_valid_3d(data))
+                with patch.object(mcp,"project_root",return_value=self.root):
+                    compact=mcp.read_telemetry_data("exported_sessions/test.json",summary_only=True)
+                    self.assertNotIn("flick_kinetics",compact)
+                    self.assertTrue(any("完整动作证据" in w for w in compact["warnings"]))
+                    full=mcp.read_telemetry_data("exported_sessions/test.json")
+                    self.assertIn("flick_kinetics",full)
+                with redirect_stdout(io.StringIO()) as out:
+                    coach.cmd_exported_brief(no_mark=True,compact=True)
+                self.assertNotIn("遥测复盘简报",out.getvalue())
+
     def test_manifest_fast_skip_already_reviewed_without_opening(self):
         data=report()
         path=self.exports/"old.json"

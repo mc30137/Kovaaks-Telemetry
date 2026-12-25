@@ -42,7 +42,7 @@ import sce_parser
 import sources
 from route3_evidence import (
     ROUTE3_BACKFILL_COORD, ROUTE3_SYNTHETIC_HASHES, fmt_num, _fmt_streak_ms,
-    _route3_integrity_conflict, _route3_is_valid_3d, _route3_is_continuous_tracking,
+    _route3_integrity_conflict, _route3_unverified_window, _route3_is_valid_3d, _route3_is_continuous_tracking,
     _route3_is_beam_like, _reversal_latency, _tracking_gain, _route3_gain_quartiles,
     _route3_spatial_obs as _classify_spatial_observations,
 )
@@ -1270,7 +1270,7 @@ def _mark_coach_state_analyzed(session_keys: List[str], summary: str) -> Tuple[i
     manifest_path = Path(BASE_DIR) / "exported_sessions" / "manifest.json"
     manifest = _strict_object(manifest_path)
     if "sessions" in manifest and (not isinstance(manifest["sessions"], list)
-                                   or any(not isinstance(item, dict) for item in manifest["sessions"])):
+                                   or any(not isinstance(item, dict) and (not isinstance(item, str) or not item.strip()) for item in manifest["sessions"])):
         raise ValueError("导出清单格式异常，保留原文件")
     ledger_path = Path(COACH_STATE_FILE)
     raw = _strict_object(ledger_path)
@@ -1642,7 +1642,7 @@ def _render_route3_telemetry_section(
     valid_3d = _route3_is_valid_3d(best_data)
     coord = hm.get("coordinate_system") or "unknown"
     lines = [
-        "## 4b. 3D 靶面空间遥测与生物力学诊断（Route 3）",
+        "## 4b. 3D 靶面与动作遥测（Route 3）",
         "",
     ]
     rates = []
@@ -1744,12 +1744,12 @@ def _render_route3_telemetry_section(
         )
     if _route3_is_continuous_tracking(best_data):
         lines.extend([
-            f"- 平滑度与稳定性：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz生理震颤比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))}",
+            f"- 平滑度与稳定性：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz高频运动功率比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))}",
             "- 采样说明：连续光束跟靶场景（按住左键持续射击），不适用单发点击反应漏斗与点击前牵拉指标",
         ])
     elif _route3_is_beam_like(best_data):
         lines.extend([
-            f"- 平滑度与稳定性：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz生理震颤比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))}",
+            f"- 平滑度与稳定性：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz高频运动功率比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))}",
             f"- 转火停火迟滞：avg_overkill_stop_delay={fmt_num(sw.get('avg_overkill_stop_delay_ms'))}ms",
             "- 采样说明：光束扫掠/转火会话（非单发点击），不适用单发甩枪着陆、四段反应漏斗与点击前牵拉指标",
         ])
@@ -1757,7 +1757,7 @@ def _render_route3_telemetry_section(
         lines.extend([
             f"- 甩枪着陆分解（共 {fk.get('total_flicks_analyzed', 0)} 次）：一步到位 {fmt_num(lc.get('on_target_initial'))}% / 过冲(Overshoot) {fmt_num(lc.get('overshoot'))}%（均幅 {fmt_num(fk.get('avg_overshoot_magnitude_deg'))}°） / 不足(Undershoot) {fmt_num(lc.get('undershoot'))}%（均幅 {fmt_num(fk.get('avg_undershoot_magnitude_deg'))}°）",
             f"- 四段式反应漏斗：视觉确认(TTFM) {fmt_num(rf.get('ttfm_visual_confirmation_avg'))}ms → 主甩枪 {fmt_num(rf.get('primary_flick_transit_avg'))}ms → 微调确认 {fmt_num(rf.get('micro_correction_avg'))}ms → 扳机延迟 {fmt_num(rf.get('trigger_confirmation_delay_avg'))}ms（总计 {fmt_num(rf.get('total_ttfs_avg'))}ms）",
-            f"- 平滑度与点击手部扰动：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz生理震颤比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))} · 点击前12ms牵拉偏移={fmt_num(cd.get('avg_pre_click_12ms_drift_norm'))}R（牵拉诱发空枪 {cd.get('click_tension_induced_misses_count', 0)} 次，主导方向 {cd.get('dominant_pull_direction', 'none')}）",
+            f"- 平滑度与点击手部扰动：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz高频运动功率比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))} · 点击前12ms牵拉偏移={fmt_num(cd.get('avg_pre_click_12ms_drift_norm'))}R（伴随偏移的标记脱靶 {cd.get('click_tension_induced_misses_count', 0)} 次，主导方向 {cd.get('dominant_pull_direction', 'none')}）",
             f"- 转火效率：路径直度 {fmt_num(sw.get('avg_path_efficiency_ratio'))} · 停火迟滞 {fmt_num(sw.get('avg_overkill_stop_delay_ms'))}ms · 最近邻目标选择最优率 {fmt_num(sw.get('nearest_neighbor_selection_optimality_pct'))}%",
         ])
     if tr.get("applicable"):
@@ -1826,7 +1826,7 @@ def _render_route3_telemetry_section(
             f"{s.get('window_sec')}s(准度{fmt_num(s.get('acc_pct'))}%/TTK {fmt_num(s.get('avg_ttk_ms'))}ms/LDLJ {fmt_num(s.get('ldlj'))})"
             for s in segs
         ]
-        lines.append("- 局内分段疲劳走势：" + " → ".join(seg_parts))
+        lines.append("- 局内分段表现走势：" + " → ".join(seg_parts))
     return lines
 
 
@@ -1849,7 +1849,7 @@ def _load_route3_telemetry_section_with_key(
         coord = (data.get("accuracy_heatmap") or {}).get("coordinate_system")
         if meta.get("scenario_hash") in ROUTE3_SYNTHETIC_HASHES:
             continue
-        if coord != ROUTE3_BACKFILL_COORD and _route3_integrity_conflict(meta.get("integrity_check") or {}):
+        if _route3_unverified_window(meta.get("integrity_check") or {}) or (coord != ROUTE3_BACKFILL_COORD and _route3_integrity_conflict(meta.get("integrity_check") or {})):
             continue
         if match is not None:
             return None, [], None
@@ -1894,7 +1894,7 @@ def cmd_exported_brief(
     manifest_keys: Dict[str, Optional[str]] = {}
     if os.path.isfile(manifest_path):
         mf = _strict_object(Path(manifest_path))
-        if isinstance(mf, dict) and isinstance(mf.get("sessions"), list):
+        if isinstance(mf, dict) and isinstance(mf.get("sessions"), list) and all(isinstance(item, dict) for item in mf["sessions"]):
             manifest_allowed_files = set()
             for item in mf["sessions"]:
                 if isinstance(item, dict):
@@ -1923,7 +1923,7 @@ def cmd_exported_brief(
         meta = data.get("session_meta") or {}
         hm = data.get("accuracy_heatmap") or {}
         ic = meta.get("integrity_check") or {}
-        if meta.get("scenario_hash") in ROUTE3_SYNTHETIC_HASHES or ic.get("pause_detected"):
+        if meta.get("scenario_hash") in ROUTE3_SYNTHETIC_HASHES or _route3_unverified_window(ic):
             continue
         coord = str(hm.get("coordinate_system") or "")
         if coord != ROUTE3_BACKFILL_COORD and _route3_integrity_conflict(ic):

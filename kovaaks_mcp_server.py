@@ -640,6 +640,17 @@ def _summarize_report(
 
     geometry = _geometry_summary(heatmap)
     warnings: List[str] = []
+    pauses = integrity.get("official_pauses")
+    unverified_window = bool(integrity.get("pause_detected") or integrity.get("duration_unverified") or
+        (isinstance(pauses, (list, tuple)) and len(pauses) == 2 and (pauses[0] or pauses[1])))
+    backfill = heatmap.get("coordinate_system") == "backfilled_rawinput_only_no_3d_target_pos"
+    integrity_conflict = bool(integrity.get("incomplete_frame_data") or
+        ((integrity.get("perf_file_matched") or integrity.get("official_shots_fired")) and
+         any((integrity.get("official_shots_"+f) or 0) != (integrity.get("telemetry_shots_"+f) or 0) for f in ("fired","hit"))))
+    synthetic = meta.get("scenario_hash") in ("live_telemetry_verify","a8f9d2c1e4b5")
+    motion_unverified = unverified_window or synthetic or (not backfill and integrity_conflict)
+    if motion_unverified:
+        warnings.append("暂停、合成、时长或计数对账不完整；不能当作连续完整动作证据。")
     if geometry["collider_kind"] not in (0, 1, 2):
         warnings.append(f"未知 primary_collider_kind={geometry['collider_kind']}，按 Sphere 处理")
     if geometry["legacy_capsule_healed"]:
@@ -848,6 +859,11 @@ def _summarize_report(
             result["tracking_analysis"] = {"applicable": False}
         if heatmap.get("coordinate_system") == "backfilled_rawinput_only_no_3d_target_pos":
             for key in ("hit_centroid", "miss_centroid", "radial_zone_pct", "tracking_density_grid"):
+                result.pop(key, None)
+        if motion_unverified:
+            for key in ("hit_centroid","miss_centroid","radial_zone_pct","tracking_density_grid",
+                        "flick_kinetics","reaction_time_funnel_ms","tracking_analysis","smoothness_and_mechanics",
+                        "target_switching","directional_anisotropy_8way","intra_run_fatigue_segments"):
                 result.pop(key, None)
         result.pop("resolved_path", None)
     return result

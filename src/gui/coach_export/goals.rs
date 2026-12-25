@@ -425,19 +425,20 @@ fn evaluate(def: &Definition, runs: &[Run<'_>], now: u64) -> Progress {
         evidence_accuracy_pct: None,
     };
     let mut window = Window::default();
-    let mut index = 0;
+    let unknown_end = runs.partition_point(|r| r.epoch == 0);
+    progress.unknown_time = runs[..unknown_end]
+        .iter()
+        .filter(|r| !r.synthetic && scenarios.contains(&r.scenario))
+        .count() as u32;
+    let mut index = runs.partition_point(|r| r.epoch < def.start_at_ms);
     while index < runs.len() {
         let start = index;
         let epoch = runs[start].epoch;
+        if epoch > now || def.end_at_ms.is_some_and(|end| epoch > end) {
+            break;
+        }
         while index < runs.len() && runs[index].epoch == epoch {
             index += 1;
-        }
-        if epoch == 0 {
-            progress.unknown_time += runs[start..index]
-                .iter()
-                .filter(|r| !r.synthetic && scenarios.contains(&r.scenario))
-                .count() as u32;
-            continue;
         }
         let mut group = runs[start..index].iter().filter(|r| {
             !r.synthetic && scenarios.contains(&r.scenario) && def.includes_time(epoch, now)

@@ -45,9 +45,17 @@ ROUTE3_BACKFILL_COORD = "backfilled_rawinput_only_no_3d_target_pos"
 ROUTE3_SYNTHETIC_HASHES = {"live_telemetry_verify", "a8f9d2c1e4b5"}
 
 
+def _route3_unverified_window(ic: Dict[str, Any]) -> bool:
+    """暂停或无法核验时长的局不是连续完整动作证据。"""
+    pauses = ic.get("official_pauses")
+    return bool(ic.get("pause_detected") or ic.get("duration_unverified") or
+                (isinstance(pauses, (list, tuple)) and len(pauses) == 2 and
+                 (pauses[0] or pauses[1])))
+
+
 def _route3_integrity_conflict(ic: Dict[str, Any]) -> bool:
     """逐发对账失败或采集不完整时不纳入教练分析。"""
-    if ic.get("incomplete_frame_data"):
+    if ic.get("incomplete_frame_data") or _route3_unverified_window(ic):
         return True
     if not (ic.get("perf_file_matched") or ic.get("official_shots_fired")):
         return False
@@ -88,7 +96,7 @@ def _route3_is_continuous_tracking(data: Dict[str, Any]) -> bool:
 # ---------------------------------------------------------------------------
 # 第 4 节 3D 空间证据规则阈值（尚未经过正式校准，只用于生成“值得做一次受控实验”的假设）。
 # 阈值口径经一轮独立审校后调整（详见 docs 交接说明）：
-# - 偏心象限：遥测开火数 >= 80 发；象限占比需同时越过 10pp 判定阈值与 95% 抽样噪声下界
+# - 偏心象限：遥测开火数 >= 80 发；象限占比需同时越过 10pp 判定阈值与 独立样本近似的参考噪声下界
 #   （n 发时噪声约 196*sqrt(0.1875/n) pp，n=80 已接近 9.5pp，故小样本不会被 10pp 误判）；
 #   若命中质心几乎居中（< 0.05R）却出现单象限堆量，提高到 12pp 才算偏置，避免自相矛盾。
 # - 点击前牵拉：静态点击用「或」（漂移 >= 0.10R 或 诱发空枪 >= 3）；
@@ -212,7 +220,7 @@ def _route3_spatial_obs(data: Dict[str, Any], peer_stats: Callable[[Dict[str, An
       无物理意义，按 AGENTS.md 2.4 的既定口径直接跳过。
 
     判定口径（经一轮独立审校后定稿）：
-    - 象限：占比需同时越过 10pp 判定阈值与 95% 抽样噪声下界；命中质心极居中
+    - 象限：占比需同时越过 10pp 判定阈值与 独立样本近似的参考噪声下界；命中质心极居中
       （< 0.05R）时阈值抬到 12pp，避免“质心在中心却单象限堆量”的自相矛盾；
     - 擦边脱靶质心只作为规则 1 的尾部括注线索，不参与主触发（脱靶里混有换靶/瞬移伪影）；
     - 牵拉：静态点击用「或」，动态点射/行进开火用「且」（幅度 + 诱发空枪 + 单一主导方向）；
@@ -237,6 +245,9 @@ def _route3_spatial_obs(data: Dict[str, Any], peer_stats: Callable[[Dict[str, An
             "refs": ["session_meta.scenario_hash"],
         }]
 
+    if _route3_unverified_window(ic):
+        return [{"severity": "info", "meaning": "本局暂停或时长无法核验，不能作为连续完整动作证据",
+                 "signal": "pause/duration integrity", "refs": ["session_meta.integrity_check"]}]
     valid_3d = _route3_is_valid_3d(data)
     shots = ic.get("telemetry_shots_fired") or 0
     hits = ic.get("telemetry_shots_hit") or 0
@@ -279,7 +290,7 @@ def _route3_spatial_obs(data: Dict[str, Any], peer_stats: Callable[[Dict[str, An
         dom_cn, dom_pct = max(q_items, key=lambda x: x[1]) if q_items else ("—", 0.0)
         bias_r = ((hu or 0.0) ** 2 + (hv or 0.0) ** 2) ** 0.5
         gap = dom_pct - 25.0
-        # 95% 抽样噪声下界：n 发时象限占比的标准误约 sqrt(0.1875/n)，乘 1.96 得 pp。
+        # 独立样本近似的参考噪声下界：n 发时象限占比的标准误约 sqrt(0.1875/n)，乘 1.96 得 pp。
         noise_pp = 196.0 * (0.25 * 0.75 / shots) ** 0.5 if shots else 99.0
         gap_thr = max(ROUTE3_QUAD_GAP_PCT, noise_pp)
         if bias_r < 0.05:
@@ -336,15 +347,15 @@ def _route3_spatial_obs(data: Dict[str, Any], peer_stats: Callable[[Dict[str, An
             })
         else:
             if gap <= noise_pp:
-                quiet_txt = f"抽样噪声 ±{fmt_num(noise_pp)}pp 内"
+                quiet_txt = f"独立样本近似噪声 ±{fmt_num(noise_pp)}pp 内"
             else:
-                quiet_txt = f"虽超出抽样噪声 ±{fmt_num(noise_pp)}pp，但未达判定阈值 {fmt_num(gap_thr)}pp"
+                quiet_txt = f"虽超出独立样本近似噪声 ±{fmt_num(noise_pp)}pp，但未达判定阈值 {fmt_num(gap_thr)}pp"
             obs.append({
                 "severity": "info",
                 "meaning": (
                     f"3D 偏心象限：命中质心 r={fmt_num(bias_r)}R（<{fmt_num(ROUTE3_CENTROID_BIAS_R)}R），"
                     f"主导{dom_cn} {fmt_num(dom_pct)}%（+{fmt_num(gap)}pp，{quiet_txt}）"
-                    f"{peer_head}，本局无显著偏置，记为稳定特征{miss_clue}"
+                    f"{peer_head}，未越过本局启发式门槛，不判定固定偏置{miss_clue}"
                 ),
                 "signal": f"hit_centroid r={fmt_num(bias_r)}R, dominant_quadrant={dom_cn} {fmt_num(dom_pct)}%, shots={shots}",
                 "refs": ["accuracy_heatmap.hit_centroid", "accuracy_heatmap.quadrant_distribution_pct"],
@@ -385,15 +396,15 @@ def _route3_spatial_obs(data: Dict[str, Any], peer_stats: Callable[[Dict[str, An
             if flagged:
                 if dynamic_like:
                     meaning = (
-                        f"点击前牵拉：移动中开火下仍有 {fmt_num(drift)}R 漂移与 {pulls} 发牵拉空枪，"
-                        f"且方向单一（{pdir}）{peer_drift}；移动位移是合法基线，方向集中才更像发力绷紧，"
+                        f"点击前牵拉：移动中开火下仍有 {fmt_num(drift)}R 漂移与 {pulls} 发伴随偏移的标记脱靶，"
+                        f"且方向单一（{pdir}）{peer_drift}；移动位移是合法基线，方向集中是值得验证的动作线索，不证明肌肉发力，"
                         "可做一次“停稳再扣”对照"
                     )
                 else:
                     meaning = (
-                        f"点击前牵拉：扣扳机前 12ms 准星漂移 {fmt_num(drift)}R，牵拉诱发空枪 {pulls} 发，"
+                        f"点击前牵拉：扣扳机前 12ms 准星漂移 {fmt_num(drift)}R，伴随偏移的标记脱靶 {pulls} 发，"
                         f"主导方向 {pdir}{peer_drift}；若真实存在手部预压/回带，"
-                        "降低扣扳机瞬间的手腕发力应能直接减少空枪"
+                        "可以用放松手腕、确认后点击的对照局验证；现有记录不建立因果"
                     )
                 obs.append({
                     "severity": "info",
@@ -410,7 +421,7 @@ def _route3_spatial_obs(data: Dict[str, Any], peer_stats: Callable[[Dict[str, An
             elif drift <= ROUTE3_PULL_STABLE_R and pulls == 0:
                 obs.append({
                     "severity": "info",
-                    "meaning": f"点击前牵拉仅 {fmt_num(drift)}R 且未诱发空枪（稳定特征，不是本局问题）",
+                    "meaning": f"点击前牵拉仅 {fmt_num(drift)}R 且无相关标记脱靶（本局未触发此线索）",
                     "signal": f"drift={fmt_num(drift)}R, induced_misses=0",
                     "refs": ["smoothness_and_mechanics.click_disturbance.avg_pre_click_12ms_drift_norm"],
                 })
@@ -418,7 +429,7 @@ def _route3_spatial_obs(data: Dict[str, Any], peer_stats: Callable[[Dict[str, An
                 obs.append({
                     "severity": "info",
                     "meaning": (
-                        f"点击前牵拉：移动中开火天然位移 {fmt_num(drift)}R、诱发空枪 {pulls} 发、方向 {pdir}，"
+                        f"点击前牵拉：移动中开火天然位移 {fmt_num(drift)}R、标记脱靶 {pulls} 发、方向 {pdir}，"
                         f"未同时越过阈值（{fmt_num(ROUTE3_PULL_FLAG_R)}R + {ROUTE3_PULL_FLAG_COUNT} 发 + 单一方向），"
                         "按移动基线处理"
                     ),
@@ -430,7 +441,7 @@ def _route3_spatial_obs(data: Dict[str, Any], peer_stats: Callable[[Dict[str, An
                     "severity": "info",
                     "meaning": (
                         f"点击前牵拉：本局 {fmt_num(drift)}R 处 {fmt_num(ROUTE3_PULL_STABLE_R)}~"
-                        f"{fmt_num(ROUTE3_PULL_FLAG_R)}R 灰色带（诱发空枪 {pulls}/阈值 "
+                        f"{fmt_num(ROUTE3_PULL_FLAG_R)}R 灰色带（标记脱靶 {pulls}/阈值 "
                         f"{ROUTE3_PULL_FLAG_COUNT} 发），暂不列为问题，仅作跨局留观"
                     ),
                     "signal": f"drift={fmt_num(drift)}R, induced_misses={pulls}, dominant_dir={pdir}",

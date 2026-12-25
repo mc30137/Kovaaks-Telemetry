@@ -1048,7 +1048,7 @@ pub(super) fn format_web_ai_markdown_or_txt(
         }
         let _ = writeln!(
             out,
-            "- Smoothness: LDLJ {:.2} | Velocity CV {:.3} | 8-25Hz Tremor Ratio {:.4}",
+            "- Smoothness: LDLJ {:.2} | Velocity CV {:.3} | 8-25Hz Motion-Band Power Ratio {:.4}",
             r.ldlj, r.velocity_cv, r.tremor_8_25hz
         );
         if !r.is_backfill {
@@ -1073,7 +1073,7 @@ pub(super) fn format_web_ai_markdown_or_txt(
             );
         }
         if !r.fatigue_summary.is_empty() {
-            let _ = writeln!(out, "- Intra-Run Fatigue: {}", r.fatigue_summary);
+            let _ = writeln!(out, "- Intra-Run Performance: {}", r.fatigue_summary);
         }
         if let Some(extra) = extra_sections.get(r.entry_index.saturating_sub(1)) {
             if !extra.is_empty() {

@@ -185,17 +185,16 @@ fn render_goal(ui: &mut egui::Ui, g: &Goal, lang: UiLang) -> Option<Status> {
                     r.required
                 )
             };
-            let ratio = if r.kind == Kind::RollingMean {
-                if p.achieved_at_ms.is_some() {
-                    1.0
-                } else {
-                    p.window_seen as f32 / r.window.unwrap_or(1) as f32
-                }
-            } else {
-                p.current as f32 / r.required.max(1) as f32
-            };
             wrap(ui, label, palette::TEXT_PRIMARY);
-            ui.add(egui::ProgressBar::new(ratio.clamp(0.0, 1.0)).fill(palette::accent()));
+            // A full mean window is not achievement. For M-of-N, fullness and successes
+            // are both required, so do not paint a full completion bar for a partial window.
+            if r.kind != Kind::RollingMean {
+                let mut ratio = p.current as f32 / r.required.max(1) as f32;
+                if let Some(window) = r.window {
+                    ratio = ratio.min(p.window_seen as f32 / window as f32);
+                }
+                ui.add(egui::ProgressBar::new(ratio.clamp(0.0, 1.0)).fill(palette::accent()));
+            }
             wrap(
                 ui,
                 format!(
@@ -221,6 +220,19 @@ fn render_goal(ui: &mut egui::Ui, g: &Goal, lang: UiLang) -> Option<Status> {
                         p.evidence_key.as_deref().unwrap_or("—")
                     ),
                     palette::GREEN,
+                );
+                let score = p.evidence_score.map_or_else(|| "—".into(), number);
+                let accuracy = p
+                    .evidence_accuracy_pct
+                    .map_or_else(|| "—".into(), |v| format!("{}%", number(v)));
+                wrap(
+                    ui,
+                    format!(
+                        "{} {score} · {} {accuracy}",
+                        tr(lang, "达成局分数", "Achieving run score"),
+                        tr(lang, "命中率", "Accuracy")
+                    ),
+                    palette::TEXT_SECONDARY,
                 );
             }
         } else {
