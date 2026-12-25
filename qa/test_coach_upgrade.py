@@ -120,3 +120,9 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(result["active_prescription"],second["active_prescription"])
         self.assertEqual(result["analyzed"],old["analyzed"])
         self.assertTrue((playlist_dir/"AI_Test.json").is_file())
+
+    def test_playlist_name_guard_on_old_and_new_python(self):
+        coach._validate_playlist_name("Aim Practice 03")
+        for name in ("CON", "nul.txt", "COM1", "LPT²", "A/B", "A\\B", "x:y", "bad.", "..", "trailing "):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                coach._validate_playlist_name(name)

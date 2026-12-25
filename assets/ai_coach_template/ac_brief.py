@@ -23,6 +23,7 @@ import argparse
 import glob
 import json
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -954,7 +955,7 @@ def resolve_kovaaks_playlists_dirs() -> List[str]:
 def _validate_playlist_name(name: str) -> None:
     """歌单名必须是单个可用的 Windows 文件名，同时排除设备名与数据流。"""
     if (not isinstance(name, str) or not name.strip() or name != name.strip()
-            or name.endswith(".") or ".." in name or PureWindowsPath(name).is_reserved()
+            or name.endswith(".") or ".." in name or (ntpath.isreserved(name) if hasattr(ntpath, "isreserved") else PureWindowsPath(name).is_reserved())
             or any(ch in '<>:"/\\|?*' or ord(ch) < 32 for ch in name)):
         raise ValueError("歌单名必须是合法文件名，不能包含路径、设备名或 ..")
 
