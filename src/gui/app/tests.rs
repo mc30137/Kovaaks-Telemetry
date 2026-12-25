@@ -2941,14 +2941,40 @@ fn verify_paired_history(beam:bool) {
     h.app.select_history_run(id(5));
     assert!(h.text_present("纪录模式"));
     assert!(h.text_present("预设与选项"));
-    let deadline=Instant::now()+Duration::from_secs(5);
-    while !h.text_present("赛前理论最佳") {
-        assert!(Instant::now()<deadline,"verified input never reached the selected history chart");
+    // 「赛前理论最佳」是固定 KPI 标题；异步 Review 尚未完成时也会显示
+    // 「赛前理论最佳 —」。因此不能拿标题是否出现作为计算已完成的屏障。
+    // 让真实历史页逐帧消费 Cache::selected 的后台结果，再独立核验同一帧内的数值。
+    assert!(h.app.score_sectors.contains_key(&id(5)), "selected fixture must retain verified score evidence");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let settled_output = loop {
+        let output = h.frame(Vec::new());
+        if !h.app.history_shell.perf_curve.score_review_pending {
+            break output;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "verified input never reached the selected history chart: selected={:?}, pending={}",
+            h.app.history_shell.selected_run_id,
+            h.app.score_review.pending(),
+        );
         std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(h.text_present("110.00"));
+    };
+    assert_eq!(h.app.history_shell.selected_run_id, Some(id(5)));
     assert!(!h.app.score_sectors.contains_key(&id(4)));
-    let review=h.app.score_review.selected(Some((&id(5),&h.app.score_sectors[&id(5)]))).unwrap();
+    let review = h.app.score_review.selected(Some((&id(5), &h.app.score_sectors[&id(5)])))
+        .expect("completed production review must have a value for the selected fixture");
+    assert_eq!(review.theory_before, Some(110.0), "verified theoretical best");
+    let mut titles = Vec::new();
+    b7_collect_text(&settled_output.shapes, "赛前理论最佳", false, &mut titles);
+    assert!(!titles.is_empty(), "settled history chart must show its theory title");
+    let mut theory_hits = Vec::new();
+    b7_collect_text(&settled_output.shapes, "110.00", false, &mut theory_hits);
+    assert!(
+        !theory_hits.is_empty(),
+        "settled history chart must paint 110.00; review={:?}, pending={}",
+        review.theory_before,
+        h.app.score_review.pending(),
+    );
     assert_eq!(review.prior,3);
     assert_eq!((review.sectors[1].current,review.sectors[1].best,review.sectors[1].prior_n),(10.,10.,3));
     // Before the correction a short burst was called the only "sustained" improvement.
