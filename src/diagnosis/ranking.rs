@@ -146,6 +146,13 @@ pub fn build_summary_line(
             format!("No major issues flagged. Highlight: {}.", s.headline.en),
         );
     }
+    if let Some(f) = primary.iter().find(|f| f.code == DiagnosisCode::ScoreChangeContributors) {
+        return f.observation.clone();
+    }
+    if primary.iter().any(|f| f.polarity == FindingPolarity::Context) {
+        return BilingualText::new("本局有可描述的指标变化，未发现可归因的训练问题。",
+            "There were measurable changes, but no attributable training issue was identified.");
+    }
     BilingualText::new(
         "本局各项可测指标未出现显著异常或大幅波动，可继续按当前节奏练习并积累样本。",
         "No significant anomalies detected in measurable metrics. Keep practicing to build comparable history.",

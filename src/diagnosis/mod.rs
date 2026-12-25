@@ -24,7 +24,7 @@ pub use schema::{
     ScoreContributorItem, TimeRangeSec, DIAGNOSIS_SCHEMA_VERSION,
 };
 
-use baseline::build_history_baseline;
+use baseline::{build_history_baseline, HistoryBaseline};
 use gate::{evaluate_quality_gate, resolve_mechanism_profile};
 use ranking::{build_summary_line, select_and_rank_findings};
 use rules_clicking::evaluate_clicking_rules;
@@ -40,6 +40,16 @@ pub fn diagnose_session(input: &DiagnosisInput<'_>) -> DiagnosisReport {
 pub fn diagnose_session_with_config(
     input: &DiagnosisInput<'_>,
     config: &DiagnosisConfig,
+) -> DiagnosisReport {
+    diagnose_with_prior(input, config, |mechanism| {
+        build_history_baseline(input.report, input.history_reports, mechanism, config)
+    })
+}
+
+/// Share evaluation after the UI has streamed its eligible reports from disk.
+pub(crate) fn diagnose_with_prior(
+    input: &DiagnosisInput<'_>, config: &DiagnosisConfig,
+    make_prior: impl FnOnce(MechanismProfile) -> HistoryBaseline,
 ) -> DiagnosisReport {
     let report = input.report;
     let mechanism = resolve_mechanism_profile(report, input.perf_run);
@@ -62,7 +72,7 @@ pub fn diagnose_session_with_config(
         };
     }
 
-    let baseline = build_history_baseline(report, input.history_reports, mechanism, config);
+    let baseline = make_prior(mechanism);
     let history_comparison = Some(baseline.to_summary());
     let mut findings = Vec::new();
     let mut abstentions = Vec::new();

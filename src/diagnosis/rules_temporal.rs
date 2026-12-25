@@ -5,7 +5,7 @@ use crate::collector::perf_watcher::PerfDecodedRun;
 use crate::gui::data::is_beam_tick_session;
 use crate::types::{AiCoachSessionReport, ShotEventRecord};
 
-use super::baseline::{best_grid_hit_window, HistoryBaseline};
+use super::baseline::{best_grid_hit_window, earlier_epoch, time_half_index, whole_run_accuracy_rate, HistoryBaseline};
 use super::gate::{has_verified_perf_timeline, is_discrete_click_mechanism};
 use super::schema::{
     AbstentionNotice, ActionSuggestion, BilingualText, DiagnosisCode, DiagnosisConfig,
@@ -47,7 +47,7 @@ pub fn evaluate_temporal_and_attribution(
     } else if has_verified_perf_timeline(perf_run) {
         if let Some(perf) = perf_run {
             check_opening_perf(perf, config, findings, abstentions);
-            check_halves_perf(perf, config, findings, abstentions);
+            check_halves_perf(perf, report.session_meta.duration_sec, config, findings, abstentions);
         }
     } else {
         check_opening_segments_fallback(report, abstentions);
@@ -55,9 +55,14 @@ pub fn evaluate_temporal_and_attribution(
     }
 
     check_historical_strength(report, mechanism, baseline, findings, abstentions);
-    let attribution = build_score_attribution(report, &shots, baseline, config, findings);
+    let attribution = build_score_attribution(report, &shots, baseline, findings);
     if let Some(perf) = perf_run {
-        check_sector_offset_perf(perf, prior_perf_runs, config, findings, abstentions);
+        // Time eligibility applies to every supplied history source, including .perf.
+        // Keep S04's own evidence tests, threshold and UI integration unchanged.
+        let dated: Vec<_> = prior_perf_runs.iter().copied()
+            .filter(|p| earlier_epoch(&report.session_meta.timestamp_utc, &p.summary.timestamp_utc).is_some())
+            .collect();
+        check_sector_offset_perf(perf, &dated, config, findings, abstentions);
     }
     attribution
 }
@@ -208,7 +213,7 @@ fn check_opening_discrete(
                 metric_key: "opening_minus_rest_acc_pp".to_string(),
                 label: BilingualText::new("开局与后续命中率差", "Opening vs rest accuracy gap"),
                 observed_value: test.diff_pct,
-                baseline_value: median(&baseline.open_minus_rest_pp),
+                baseline_value: baseline.metric_median(&baseline.open_minus_rest_pp),
                 unit: "pp".to_string(),
                 sample_size: open.len() as u32,
                 time_range: Some(range),
@@ -233,6 +238,53 @@ fn estimate_settle_time_sec(shots: &[&ShotEventRecord], threshold_pct: f64, win:
     None
 }
 
+/// 在共有靶角层内配平两半程的目标分布。固定 5° 分层避免连续角度被过度切碎；
+/// 权重为两侧样本量的调和重叠权重，不按命中结果筛层。
+fn adjusted_half_gap(
+    first: &[&ShotEventRecord],
+    second: &[&ShotEventRecord],
+    min: usize,
+) -> Option<(f64, f64, usize)> {
+    use std::collections::BTreeMap;
+    let mut bins = BTreeMap::<u16, [(u32, u32); 2]>::new();
+    let mut bounds = [(f32::INFINITY, f32::NEG_INFINITY); 2];
+    for (half, shots) in [first, second].into_iter().enumerate() {
+        for &shot in shots {
+            let a = shot.flick_angle_deg;
+            if a.is_finite() && a > 0.0 && a <= 180.0 {
+                bounds[half].0 = bounds[half].0.min(a);
+                bounds[half].1 = bounds[half].1.max(a);
+                // [175, 180] 最末层包含 180°。
+                let key = ((a / 5.0).floor() as u16).min(35);
+                let (n, h) = &mut bins.entry(key).or_default()[half];
+                *n += 1;
+                *h += u32::from(shot.is_hit);
+            }
+        }
+    }
+    // 即使极窄的两组碰巧落入同一个分箱，完全分离的角度仍不可比较。
+    // 仅判断整体支撑是否重叠，不在每个分箱内按实际极值二次裁切样本。
+    if bounds[0].0.max(bounds[1].0) > bounds[0].1.min(bounds[1].1) {
+        return None;
+    }
+    let (mut weight, mut delta, mut variance, mut overlap) = (0.0, 0.0, 0.0, 0usize);
+    for &[(n1, h1), (n2, h2)] in bins.values() {
+        if n1 == 0 || n2 == 0 {
+            continue;
+        }
+        // 既有双比例检验以 +0.5/+1 平滑标准误，全中/全空层也有有限正方差。
+        // 不能因结果恒定跳过有共同样本的分层。
+        let t = two_proportion_test(h1, n1, h2, n2)?;
+        let w = f64::from(n1) * f64::from(n2) / (f64::from(n1) + f64::from(n2));
+        overlap += n1.min(n2) as usize;
+        weight += w;
+        delta += w * t.diff_pct;
+        variance += (w * t.se_pct).powi(2);
+    }
+    (overlap >= min && weight > 0.0 && variance > 0.0)
+        .then(|| (delta / weight, delta / variance.sqrt(), overlap))
+}
+
 fn check_halves_discrete(
     report: &AiCoachSessionReport,
     shots: &[&ShotEventRecord],
@@ -241,18 +293,16 @@ fn check_halves_discrete(
     findings: &mut Vec<DiagnosisFinding>,
     abstentions: &mut Vec<AbstentionNotice>,
 ) {
-    if shots.len() < config.half_min_shots * 2 {
+    let Some(mid) = time_half_index(shots, report.session_meta.duration_sec, config.half_min_shots) else {
         abstentions.push(AbstentionNotice {
             topic: "intra_run_halves".to_string(),
             reason: BilingualText::new(
-                "有效开火数不足，无法可靠拆分前后半程进行对比。",
-                "Too few shots to reliably split and compare first vs. second half.",
+                "按有效比赛时长平分后，有一半开火数不足或时间戳无效。",
+                "Invalid timestamps or too few shots in a half of effective match time.",
             ),
         });
         return;
-    }
-
-    let mid = shots.len() / 2;
+    };
     let (h1, h2) = shots.split_at(mid);
     let h1_hits = h1.iter().filter(|s| s.is_hit).count() as u32;
     let h2_hits = h2.iter().filter(|s| s.is_hit).count() as u32;
@@ -277,7 +327,7 @@ fn check_halves_discrete(
         (Some(r1), Some(r2)) if r1 > 0.1 => Some(r2 / r1),
         _ => None,
     };
-    let base_diff = median(&baseline.h2_minus_h1_pp);
+    let base_diff = baseline.metric_median(&baseline.h2_minus_h1_pp);
 
     let acc_dropped = test.diff_pct <= -config.half_drop_pp && test.z_score <= -config.z_threshold;
     let span1 = (range1.end_sec - range1.start_sec).max(0.0);
@@ -296,76 +346,39 @@ fn check_halves_discrete(
         && span2 >= config.half_min_active_sec
         && isi_ratio.is_some_and(|r| r >= 1.15);
 
-    let dur_hint = report.session_meta.duration_sec * 0.5;
     if acc_dropped {
+        let adjusted = adjusted_half_gap(h1, h2, config.half_min_shots);
+        let raw_zh = format!("按有效比赛时间平分：前半段 {}/{}, 后半段 {}/{}。", h1_hits, h1.len(), h2_hits, h2.len());
+        let raw_en = format!("By effective game time: first half {}/{}, second half {}/{}. ", h1_hits, h1.len(), h2_hits, h2.len());
+        let Some((adj, z, overlap)) = adjusted else {
+            abstentions.push(AbstentionNotice {
+                topic: "intra_run_halves".into(),
+                reason: BilingualText::new(raw_zh + "两半段没有足够的共同角度样本，本局无法区分时间与靶分布差异。",
+                    raw_en + "Insufficient common target-angle coverage to distinguish time from target distribution."),
+            });
+            return;
+        };
+        if adj > -config.half_drop_pp || z > -config.z_threshold {
+            abstentions.push(AbstentionNotice {
+                topic: "intra_run_halves".into(),
+                reason: BilingualText::new(raw_zh + "统一角度分布后，前后半段差距未达到报告条件。",
+                    raw_en + "The angle-standardized gap did not meet the reporting criteria."),
+            });
+            return;
+        }
         let faster = rate_ratio.is_some_and(|rr| rr >= config.half_rate_rise_ratio);
-        let (code, headline, obs, suggest) = if faster {
-            let rr = rate_ratio.unwrap_or(1.0);
-            (
-                DiagnosisCode::SecondHalfPaceMismatch,
-                BilingualText::new(
-                    "后半程提速后命中率明显下降",
-                    "Second-half speedup coincided with lower accuracy",
-                ),
-                BilingualText::new(
-                    format!(
-                        "后半程（{:.0}–{:.0}s）命中率 {:.1}%（{}/{}），比前半程 {:.1}% 低 {:.1} 个百分点，同时出手频率上升约 {:.0}%。",
-                        range2.start_sec, range2.end_sec, test.p2_pct, h2_hits, h2.len(),
-                        test.p1_pct, -test.diff_pct, (rr - 1.0) * 100.0
-                    ),
-                    format!(
-                        "In the second half ({:.0}–{:.0}s), accuracy was {:.1}% ({}/{}) vs. {:.1}% in the first half ({:.1} pp), while fire rate rose ~{:.0}%.",
-                        range2.start_sec, range2.end_sec, test.p2_pct, h2_hits, h2.len(),
-                        test.p1_pct, test.diff_pct, (rr - 1.0) * 100.0
-                    ),
-                ),
-                ActionSuggestion {
-                    drill_action: BilingualText::new(
-                        "在后半程有意识保持前半程的出手节奏，不强行抢速。",
-                        "Maintain your first-half firing cadence during the second half instead of forcing speed.",
-                    ),
-                    verification_method: BilingualText::new(
-                        "复测 3–5 局，对比后半程命中率、有效射速与最终总分是否同步改善。",
-                        "Repeat 3–5 runs and check second-half accuracy, fire rate, and total score together.",
-                    ),
-                },
-            )
+        let code = if faster { DiagnosisCode::SecondHalfPaceMismatch } else { DiagnosisCode::SecondHalfAccuracyDrop };
+        let headline = if faster {
+            BilingualText::new("后半程命中率较低，同时出手更快", "Lower second-half accuracy alongside faster firing")
         } else {
-            (
-                DiagnosisCode::SecondHalfAccuracyDrop,
-                BilingualText::new(
-                    "后半程命中率明显低于前半程",
-                    "Second-half accuracy dropped below the first half",
-                ),
-                BilingualText::new(
-                    format!(
-                        "后半程（{:.0}–{:.0}s）命中率 {:.1}%（{}/{}），比前半程（{:.0}–{:.0}s）的 {:.1}% 低 {:.1} 个百分点。",
-                        range2.start_sec, range2.end_sec, test.p2_pct, h2_hits, h2.len(),
-                        range1.start_sec, range1.end_sec, test.p1_pct, -test.diff_pct
-                    ),
-                    format!(
-                        "Second-half accuracy ({:.0}–{:.0}s) was {:.1}% ({}/{}), down {:.1} pp from {:.1}% in the first half ({:.0}–{:.0}s).",
-                        range2.start_sec, range2.end_sec, test.p2_pct, h2_hits, h2.len(),
-                        -test.diff_pct, test.p1_pct, range1.start_sec, range1.end_sec
-                    ),
-                ),
-                ActionSuggestion {
-                    drill_action: BilingualText::new(
-                        format!(
-                            "可将练习拆成约 {:.0} 秒的短组并穿插短暂休息，观察后半程准度波动。",
-                            dur_hint.clamp(20.0, 45.0)
-                        ),
-                        format!(
-                            "Split practice into shorter ~{:.0}s sets with brief breaks to inspect accuracy consistency.",
-                            dur_hint.clamp(20.0, 45.0)
-                        ),
-                    ),
-                    verification_method: BilingualText::new(
-                        "对比同场景连续 5 局的后半程减前半程命中率差值，确认是否为重复现象。",
-                        "Track the second-minus-first-half accuracy gap across 5 comparable runs.",
-                    ),
-                },
-            )
+            BilingualText::new("相近靶角下，后半程命中率仍较低", "Lower second-half accuracy at comparable angles")
+        };
+        let obs = BilingualText::new(
+            format!("{raw_zh}统一两半段的靶角分布后，后半段仍低 {:.1} 个百分点。", -adj),
+            format!("{raw_en}At a common target-angle mix, second-half accuracy was {:.1} pp lower.", -adj));
+        let suggest = ActionSuggestion {
+            drill_action: BilingualText::new("对照回放中相近角度的目标，检查两半段的出手。", "Compare shots at similar angles in the two halves of the replay."),
+            verification_method: BilingualText::new("在同场景后续对局复核这一差距是否重复。", "Check whether the gap repeats on the same scenario."),
         };
         let mut evidence = vec![MetricTrace {
             metric_key: "half_acc_diff_pp".to_string(),
@@ -377,6 +390,12 @@ fn check_halves_discrete(
             time_range: Some(range2),
             example_shot_ids: h2_misses,
         }];
+        evidence.push(MetricTrace {
+            metric_key: "angle_adjusted_half_diff_pp".into(),
+            label: BilingualText::new("同角度分布半程差（分层配平样本数）", "Angle-standardized half gap (overlap count)"),
+            observed_value: adj, baseline_value: None, unit: "pp".into(), sample_size: overlap as u32,
+            time_range: Some(range2), example_shot_ids: Vec::new(),
+        });
         if let (Some(r1), Some(r2)) = (rate1, rate2) {
             evidence.push(MetricTrace {
                 metric_key: "half_fire_rate_rps".to_string(),
@@ -402,8 +421,8 @@ fn check_halves_discrete(
             headline,
             observation: obs,
             possible_factors: vec![BilingualText::new(
-                "仅凭表现无法确认原因；可能涉及节奏变化、目标刷新分布差异或身体/专注状态波动。",
-                "Performance data alone cannot prove the cause; pace shifts, target spawn variance, or physical/focus changes are all possibilities.",
+                "此处只比较命中率；同期射速变化不能说明原因。",
+                "A concurrent change in firing pace does not establish the cause.",
             )],
             suggestion: Some(suggest),
             evidence,
@@ -550,6 +569,7 @@ fn check_opening_perf(
 
 fn check_halves_perf(
     perf: &PerfDecodedRun,
+    duration: f64,
     config: &DiagnosisConfig,
     findings: &mut Vec<DiagnosisFinding>,
     abstentions: &mut Vec<AbstentionNotice>,
@@ -565,8 +585,32 @@ fn check_halves_perf(
         });
         return;
     }
-    let mid = active.len() / 2;
-    let (h1, h2) = active.split_at(mid);
+    let cut = duration / 2.0;
+    if !cut.is_finite() || cut <= 0.0 || active.iter().any(|b| f64::from(b.sec) >= duration) {
+        abstentions.push(AbstentionNotice {
+            topic: "intra_run_halves".into(),
+            reason: BilingualText::new("有效时长无效或开火秒桶超出有效局长。",
+                "Invalid effective duration or active second buckets outside it."),
+        });
+        return;
+    }
+    // .perf 只知 [sec, sec+1) 的合计，不把跨中点的桶强行切半或全部归给一侧。
+    // 按秒索引独立归类，不依赖输入排序，也不影响其余正常秒桶。
+    let mut h1: Vec<_> = active.iter().copied()
+        .filter(|b| f64::from(b.sec) + 1.0 <= cut).collect();
+    let mut h2: Vec<_> = active.iter().copied()
+        .filter(|b| f64::from(b.sec) >= cut).collect();
+    let skipped_midpoint = h1.len() + h2.len() < active.len();
+    h1.sort_by_key(|b| b.sec);
+    h2.sort_by_key(|b| b.sec);
+    if h1.len() + h2.len() < 10 {
+        abstentions.push(AbstentionNotice {
+            topic: "intra_run_halves".into(),
+            reason: BilingualText::new("剔除跨中点秒桶后，官方逐秒有效开火秒数不足。",
+                "Too few active firing seconds after omitting the midpoint bucket."),
+        });
+        return;
+    }
     let f1: u32 = h1.iter().map(|b| b.shots_fired).sum();
     let hit1: u32 = h1.iter().map(|b| b.shots_hit).sum();
     let f2: u32 = h2.iter().map(|b| b.shots_fired).sum();
@@ -585,13 +629,15 @@ fn check_halves_perf(
         if t.diff_pct <= -config.half_drop_pp && t.z_score <= -config.z_threshold {
             let range = TimeRangeSec {
                 start_sec: h2.first().map(|b| b.sec as f64).unwrap_or(0.0),
-                end_sec: h2.last().map(|b| (b.sec + 1) as f64).unwrap_or(0.0),
+                end_sec: h2.last().map(|b| (f64::from(b.sec) + 1.0).min(duration)).unwrap_or(0.0),
             };
+            let suffix_zh = if skipped_midpoint { "已剔除跨中点的秒桶。" } else { "" };
+            let suffix_en = if skipped_midpoint { " The bucket spanning the midpoint was omitted." } else { "" };
             findings.push(DiagnosisFinding {
                 code: DiagnosisCode::SecondHalfAccuracyDrop,
-                polarity: FindingPolarity::Issue,
+                polarity: FindingPolarity::Context,
                 severity: FindingSeverity::Medium,
-                epistemic: EpistemicLevel::StatisticalInference,
+                epistemic: EpistemicLevel::DirectObservation,
                 priority_score: (t.diff_pct.abs() * 1.5) as f32,
                 headline: BilingualText::new(
                     "后半程官方命中率低于前半程",
@@ -599,28 +645,19 @@ fn check_halves_perf(
                 ),
                 observation: BilingualText::new(
                     format!(
-                        "依据官方逐秒记录，后半程（{:.0}–{:.0}s）命中率 {:.1}%（{}/{}），比前半程 {:.1}% 低 {:.1} 个百分点。",
-                        range.start_sec, range.end_sec, t.p2_pct, hit2, f2, t.p1_pct, -t.diff_pct
+                        "依据官方逐秒记录，后半程（{:.0}–{:.0}s）命中率 {:.1}%（{}/{}），前半程 {:.1}%（{}/{}），差 {:.1} 个百分点。{suffix_zh}",
+                        range.start_sec, range.end_sec, t.p2_pct, hit2, f2, t.p1_pct, hit1, f1, -t.diff_pct
                     ),
                     format!(
-                        "From official .perf buckets, second-half ({:.0}–{:.0}s) accuracy was {:.1}% ({}/{}) vs. {:.1}% ({:+.1} pp).",
-                        range.start_sec, range.end_sec, t.p2_pct, hit2, f2, t.p1_pct, t.diff_pct
+                        "From official .perf buckets, second-half ({:.0}–{:.0}s) accuracy was {:.1}% ({}/{}) vs. {:.1}% ({}/{}; {:+.1} pp).{suffix_en}",
+                        range.start_sec, range.end_sec, t.p2_pct, hit2, f2, t.p1_pct, hit1, f1, t.diff_pct
                     ),
                 ),
                 possible_factors: vec![BilingualText::new(
-                    "仅凭逐秒命中统计无法判断具体成因；可能与目标阶段变化、出手节奏或个人状态波动有关。",
-                    "Per-second accuracy alone cannot establish cause; stage difficulty, pace, or state changes may contribute.",
+                    "逐秒数据不含靶角，本局无法区分时间与靶分布差异。",
+                    "Second buckets have no target angles; time and target distribution cannot be separated.",
                 )],
-                suggestion: Some(ActionSuggestion {
-                    drill_action: BilingualText::new(
-                        "拆分成较短组别并留出间隔，观察后半程下降是否持续。",
-                        "Practice in shorter sets with brief rests to check whether the drop repeats.",
-                    ),
-                    verification_method: BilingualText::new(
-                        "追踪未来 5 局同场景前后半程命中率差值。",
-                        "Track the half-to-half accuracy delta over your next 5 comparable runs.",
-                    ),
-                }),
+                suggestion: None,
                 evidence: vec![MetricTrace {
                     metric_key: "perf_half_acc_diff_pp".to_string(),
                     label: BilingualText::new("逐秒桶前后半程命中率差", "Official bucket half accuracy gap"),
@@ -682,9 +719,9 @@ fn check_halves_segments_fallback(
         };
         findings.push(DiagnosisFinding {
             code: DiagnosisCode::SecondHalfAccuracyDrop,
-            polarity: FindingPolarity::Issue,
+            polarity: FindingPolarity::Context,
             severity: FindingSeverity::Medium,
-            epistemic: EpistemicLevel::StatisticalInference,
+            epistemic: EpistemicLevel::DirectObservation,
             priority_score: (diff.abs() * 1.1) as f32,
             headline: BilingualText::new(
                 "末段命中率明显低于首段（分段粗估）",
@@ -706,16 +743,7 @@ fn check_halves_segments_fallback(
                 "缺乏各段开火数，可能受目标速度/距离阶段差异影响；建议搭配完整 .perf 曲线复核。",
                 "Without per-segment shot counts, target speed/stage differences may apply; verify with .perf curve.",
             )],
-            suggestion: Some(ActionSuggestion {
-                drill_action: BilingualText::new(
-                    "缩短单次跟枪时长并分段记录，观察末段波动是否减小。",
-                    "Shorten continuous tracking sets and monitor whether the final segment stabilizes.",
-                ),
-                verification_method: BilingualText::new(
-                    "配合官方逐秒曲线对比接下来 5 局的首末段在靶/命中率。",
-                    "Verify first vs. last segment accuracy across 5 runs with official .perf curves.",
-                ),
-            }),
+            suggestion: None,
             evidence: vec![MetricTrace {
                 metric_key: "segment_last_minus_first_pp".to_string(),
                 label: BilingualText::new("末段与首段命中率差", "Final vs. first segment accuracy"),
@@ -898,7 +926,7 @@ fn check_historical_strength(
         return;
     }
 
-    let Some(med) = median(&baseline.scores) else {
+    let Some(med) = baseline.metric_median(&baseline.scores) else {
         return;
     };
     let Some(q75) = quantile(&baseline.scores, 0.75) else {
@@ -948,7 +976,7 @@ fn check_historical_strength(
                 observed_value: score,
                 baseline_value: Some(med),
                 unit: "pts".to_string(),
-                sample_size: baseline.comparable_count as u32,
+                sample_size: baseline.scores.len() as u32,
                 time_range: Some(TimeRangeSec {
                     start_sec: 0.0,
                     end_sec: report.session_meta.duration_sec.max(0.0),
@@ -964,33 +992,31 @@ fn build_score_attribution(
     report: &AiCoachSessionReport,
     shots: &[&ShotEventRecord],
     baseline: &HistoryBaseline,
-    config: &DiagnosisConfig,
     findings: &mut Vec<DiagnosisFinding>,
 ) -> Option<ScoreAttribution> {
     if !baseline.baseline_ready {
         return None;
     }
-    let base_score = median(&baseline.scores)?;
-    let base_acc = median(&baseline.accuracies)?;
+    let base_score = baseline.metric_median(&baseline.scores)?;
     let spread = mad(&baseline.scores).unwrap_or(0.0);
     let score_delta = baseline.current.score - base_score;
     let noise_band = (base_score.abs() * 0.05).max(1.5 * 1.4826 * spread);
 
     let mut contributors = Vec::new();
-    let acc_delta_pp = baseline.current.accuracy_pct - base_acc;
-    let base_rate = median(&baseline.fire_rates);
-    let rate_delta_pct = match (baseline.current.active_fire_rate, base_rate) {
-        (Some(c), Some(b)) if b > 1e-6 => Some((c - b) / b * 100.0),
-        _ => None,
-    };
-
+    let dur = report.session_meta.duration_sec;
+    let full_range = TimeRangeSec { start_sec: 0.0, end_sec: dur };
+    let mut rate_and_acc_change = None;
+    let mut contributor_n = baseline.tracking_tots.len();
     if is_discrete_click_mechanism(super::gate::resolve_mechanism_profile(report, None))
         && !shots.is_empty()
     {
-        // 点击局一阶量化分解：ΔHits ≈ ΔRate * Dur * Acc_base + Rate_base * Dur * ΔAcc
-        let dur = report.session_meta.duration_sec.max(1.0);
-        let br = base_rate.unwrap_or(shots.len() as f64 / dur);
-        let cr = baseline.current.active_fire_rate.unwrap_or(shots.len() as f64 / dur);
+        // ΔHits is a first-order whole-match comparison, not game points or a local deficit.
+        let (acc, cr) = whole_run_accuracy_rate(report)?;
+        let base_acc = baseline.metric_median(&baseline.score_accs)?;
+        let br = baseline.metric_median(&baseline.score_rates)?;
+        let acc_delta_pp = acc - base_acc;
+        rate_and_acc_change = Some(((cr - br) / br * 100.0, acc_delta_pp));
+        contributor_n = baseline.score_rates.len();
         let acc_impact = br * dur * (acc_delta_pp / 100.0);
         let pace_impact = (cr - br) * dur * (base_acc / 100.0);
         contributors.push(ScoreContributorItem {
@@ -1005,7 +1031,7 @@ fn build_score_attribution(
             estimated_impact: pace_impact,
             unit: "hits".to_string(),
         });
-    } else if let (Some(c_tot), Some(b_tot)) = (baseline.current.tracking_tot_pct, median(&baseline.tracking_tots)) {
+    } else if let (Some(c_tot), Some(b_tot)) = (baseline.current.tracking_tot_pct, baseline.metric_median(&baseline.tracking_tots)) {
         contributors.push(ScoreContributorItem {
             factor_key: "tracking_tot_delta_pp".to_string(),
             label: BilingualText::new("在靶率相对历史变化", "On-target % vs. baseline"),
@@ -1014,49 +1040,32 @@ fn build_score_attribution(
         });
     }
 
-    let weakest_range = if shots.len() >= config.half_min_shots * 2 {
-        let mid = shots.len() / 2;
-        let (h1, h2) = shots.split_at(mid);
-        let a1 = h1.iter().filter(|s| s.is_hit).count() as f64 / h1.len() as f64;
-        let a2 = h2.iter().filter(|s| s.is_hit).count() as f64 / h2.len() as f64;
-        let seg = if a2 < a1 { h2 } else { h1 };
-        Some(TimeRangeSec {
-            start_sec: seg.first().map(|s| s.t_ms / 1000.0).unwrap_or(0.0),
-            end_sec: seg.last().map(|s| s.t_ms / 1000.0).unwrap_or(0.0),
-        })
-    } else {
-        None
-    };
-
     if score_delta.abs() >= noise_band && !contributors.is_empty() {
-        let top_zh = if let Some(rd) = rate_delta_pct {
+        let percent = if base_score.abs() > 1e-6 { format!(" ({:+.1}%)", 100.0 * score_delta / base_score) } else { String::new() };
+        let top_zh = if let Some((rd, acc_delta_pp)) = rate_and_acc_change {
             format!(
-                "得分较历史中位 {:+.1}（{:+.1}%）；命中率变化 {:+.1} 个百分点，出手节奏变化 {:+.1}%。",
+                "得分较历史中位 {:+.1}{percent}；命中率变化 {:+.1} 个百分点，出手节奏变化 {:+.1}%。",
                 score_delta,
-                if base_score > 1e-6 { score_delta / base_score * 100.0 } else { 0.0 },
                 acc_delta_pp,
                 rd
             )
         } else {
             format!(
-                "得分较历史中位 {:+.1}（{:+.1}%）；主要观测变化已列出。",
-                score_delta,
-                if base_score > 1e-6 { score_delta / base_score * 100.0 } else { 0.0 }
+                "得分较历史中位 {:+.1}{percent}；主要观测变化已列出。",
+                score_delta
             )
         };
-        let top_en = if let Some(rd) = rate_delta_pct {
+        let top_en = if let Some((rd, acc_delta_pp)) = rate_and_acc_change {
             format!(
-                "Score was {:+.1} ({:+.1}%) vs. median; accuracy shifted {:+.1} pp and fire rate {:+.1}%.",
+                "Score was {:+.1}{percent} vs. median; accuracy shifted {:+.1} pp and fire rate {:+.1}%.",
                 score_delta,
-                if base_score > 1e-6 { score_delta / base_score * 100.0 } else { 0.0 },
                 acc_delta_pp,
                 rd
             )
         } else {
             format!(
-                "Score was {:+.1} ({:+.1}%) vs. median; key metric shifts are summarized below.",
-                score_delta,
-                if base_score > 1e-6 { score_delta / base_score * 100.0 } else { 0.0 }
+                "Score was {:+.1}{percent} vs. median; key metric shifts are summarized below.",
+                score_delta
             )
         };
         let evidence: Vec<MetricTrace> = contributors
@@ -1067,8 +1076,8 @@ fn build_score_attribution(
                 observed_value: c.estimated_impact,
                 baseline_value: Some(0.0),
                 unit: c.unit.clone(),
-                sample_size: baseline.comparable_count as u32,
-                time_range: weakest_range,
+                sample_size: contributor_n as u32,
+                time_range: Some(full_range),
                 example_shot_ids: Vec::new(),
             })
             .collect();
@@ -1079,8 +1088,8 @@ fn build_score_attribution(
             epistemic: EpistemicLevel::StatisticalInference,
             priority_score: (25.0 + (score_delta.abs() / base_score.max(1.0) * 100.0) * 1.2) as f32,
             headline: BilingualText::new(
-                "本局分数变化的主要量化拆解",
-                "Key contributors to this score shift",
+                "整局分差与同期指标变化",
+                "Whole-run score difference and associated metrics",
             ),
             observation: BilingualText::new(top_zh, top_en),
             possible_factors: vec![BilingualText::new(
@@ -1089,7 +1098,7 @@ fn build_score_attribution(
             )],
             suggestion: None,
             evidence,
-            time_ranges: weakest_range.into_iter().collect(),
+            time_ranges: vec![full_range],
         });
     }
 
@@ -1097,7 +1106,7 @@ fn build_score_attribution(
         score_delta,
         baseline_score: base_score,
         contributors,
-        weakest_range,
+        weakest_range: None,
     })
 }
 

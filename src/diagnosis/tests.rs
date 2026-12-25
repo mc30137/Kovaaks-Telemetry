@@ -542,9 +542,12 @@ fn sector_offset_perf_detects_pb_sector_canceled_by_later_sector() {
             ..Default::default()
         }
     };
-    let p1 = make_perf(10.0, 10.0, 10.0);
-    let p2 = make_perf(9.0, 10.0, 10.0);
-    let p3 = make_perf(10.0, 9.0, 10.0);
+    let mut p1 = make_perf(10.0, 10.0, 10.0);
+    let mut p2 = make_perf(9.0, 10.0, 10.0);
+    let mut p3 = make_perf(10.0, 9.0, 10.0);
+    p1.summary.timestamp_utc = "2026-12-19T09:00:00Z".into();
+    p2.summary.timestamp_utc = "2026-12-19T10:00:00Z".into();
+    p3.summary.timestamp_utc = "2026-12-19T11:00:00Z".into();
     let cur = make_perf(12.0, 10.0, 5.0); // S1 破纪录 +20，但 S3 丢 -50
     let r = make_click_report("1wall 6targets small", "h_perf", "2026-12-20T10:00:00Z", 270.0, make_steady_click_shots(60, 10));
     let priors = [&p1, &p2, &p3];
@@ -558,5 +561,439 @@ fn sector_offset_perf_detects_pb_sector_canceled_by_later_sector() {
         .primary_findings
         .iter()
         .any(|f| f.code == DiagnosisCode::SectorOffsetScoreLoss));
+    let mut undated = r.clone();
+    undated.session_meta.timestamp_utc = "?".into();
+    let gated = diagnose_session(&DiagnosisInput {
+        report: &undated, history_reports: &[], perf_run: Some(&cur), prior_perf_runs: &priors,
+    });
+    assert!(!all_findings(&gated).any(|f| f.code == DiagnosisCode::SectorOffsetScoreLoss));
     assert_no_forbidden_claims(&d);
+}
+
+// Round-two regressions go through the same report entry point as the history panel.
+fn round2_report(ts: &str) -> AiCoachSessionReport {
+    make_click_report(
+        "1wall 6targets small",
+        "round2",
+        ts,
+        800.0,
+        make_steady_click_shots(100, 10),
+    )
+}
+
+fn round2_diag(current: &AiCoachSessionReport, prior: &[AiCoachSessionReport]) -> DiagnosisReport {
+    diagnose_session(&DiagnosisInput {
+        report: current,
+        history_reports: &prior.iter().collect::<Vec<_>>(),
+        perf_run: None,
+        prior_perf_runs: &[],
+    })
+}
+
+fn all_findings(d: &DiagnosisReport) -> impl Iterator<Item = &DiagnosisFinding> {
+    d.primary_findings
+        .iter()
+        .chain(&d.strengths)
+        .chain(&d.secondary_findings)
+}
+
+#[test]
+fn unknown_current_or_nonprior_history_cannot_establish_a_baseline() {
+    let history: Vec<_> = (20..25)
+        .map(|day| round2_report(&format!("2026-12-{day}T10:00:00Z")))
+        .collect();
+    for ts in ["?", "", "2026-12-20T18:00:00+08:00"] {
+        let d = round2_diag(&round2_report(ts), &history);
+        assert_ne!(d.gate.status, GateStatus::Abstained);
+        let h = d.history_comparison.unwrap();
+        assert_eq!(
+            (h.comparable_runs, h.baseline_ready, h.score_median),
+            (0, false, None)
+        );
+    }
+    let current = round2_report("2026-12-25T00:00:00Z");
+    let h = round2_diag(
+        &current,
+        &[
+            round2_report("?"),
+            round2_report(""),
+            round2_report("2026-12-25T08:00:00+08:00"),
+        ],
+    );
+    assert_eq!(h.history_comparison.unwrap().comparable_runs, 0);
+    assert!(baseline::earlier_epoch("1704067200001", "2024-01-01T08:00:00+08:00").is_some());
+    assert!(baseline::earlier_epoch("1704067200", "2024-01-01T00:00:00Z").is_none());
+}
+
+#[test]
+fn ui_pages_beyond_forty_rejected_files_and_matches_offline_engine() {
+    use crate::gui::{
+        data::scan_sessions_recursive_one_level, diagnosis_card::SessionDiagnosisCache,
+    };
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kvk-diag-history-").unwrap();
+    let current = round2_report("2026-12-25T12:00:00Z");
+    let mut history = Vec::new();
+    for minute in 0..45 {
+        let mut r = round2_report(&format!("2026-12-24T12:{minute:02}:00Z"));
+        if minute >= 5 {
+            r.session_meta.fov_horizontal = 80.0;
+        }
+        std::fs::write(
+            dir.path().join(format!("{minute:02}.json")),
+            serde_json::to_vec(&r).unwrap(),
+        )
+        .unwrap();
+        history.push(r);
+    }
+    let mut entries = Vec::new();
+    scan_sessions_recursive_one_level(dir.path(), &mut entries);
+    entries.sort_by_key(|e| std::cmp::Reverse(e.epoch_ms));
+    assert_eq!(entries.len(), 45);
+    let mut cache = SessionDiagnosisCache::default();
+    let mut reads = 0;
+    let ui = loop {
+        reads += 1;
+        assert!(reads <= entries.len() + 1);
+        if let Some(r) = cache.get_or_compute(&current, None, &entries, None) {
+            break r.clone();
+        }
+    };
+    assert!(reads > 1, "must page the disk reads");
+    assert_eq!(ui.history_comparison.as_ref().unwrap().comparable_runs, 5);
+    assert!(ui.history_comparison.as_ref().unwrap().baseline_ready);
+    assert_eq!(ui, round2_diag(&current, &history));
+}
+
+#[test]
+fn ui_prefilters_only_known_ineligible_metadata_and_matches_offline() {
+    use crate::gui::{
+        data::scan_sessions_recursive_one_level, diagnosis_card::SessionDiagnosisCache,
+    };
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kvk-diag-prefilter-").unwrap();
+    let current = round2_report("2026-12-25T12:00:00Z");
+    let mut history = Vec::new();
+    for minute in 0..47 {
+        let mut r = round2_report(&format!("2026-12-24T12:{minute:02}:00Z"));
+        if minute >= 5 {
+            match (minute - 5) % 7 {
+                0 => r.session_meta.scenario_hash = "other".into(),
+                1 => r.accuracy_heatmap.coordinate_system = "backfilled_rawinput_only_no_3d_target_pos".into(),
+                2 => r.session_meta.scenario_hash = "live_telemetry_verify".into(),
+                3 => {
+                    let ic = &mut r.session_meta.integrity_check;
+                    ic.official_shots_fired = 0;
+                    ic.telemetry_shots_fired = 0;
+                    ic.official_shots_hit = 0;
+                    ic.telemetry_shots_hit = 0;
+                }
+                4 => r.session_meta.integrity_check.incomplete_frame_data = true,
+                5 => r.session_meta.integrity_check.pause_detected = true,
+                _ => r.session_meta.sensitivity.as_mut().unwrap().mid_run_changed = true,
+            }
+        }
+        std::fs::write(dir.path().join(format!("{minute:02}.json")), serde_json::to_vec(&r).unwrap()).unwrap();
+        history.push(r);
+    }
+    let mut entries = Vec::new();
+    scan_sessions_recursive_one_level(dir.path(), &mut entries);
+    assert_eq!(entries.len(), 47);
+    entries.sort_by_key(|e| std::cmp::Reverse(e.epoch_ms));
+    let mut cache = SessionDiagnosisCache::default();
+    // 36 份仅凭头部即可排除；6 份未知 mid-run sensitivity 仍需完整核验；
+    // 5 份合格。每次最多 4 次读盘，11 份应在第 3 次更新结束。
+    assert!(cache.get_or_compute(&current, None, &entries, None).is_none());
+    assert!(cache.get_or_compute(&current, None, &entries, None).is_none());
+    let ui = cache.get_or_compute(&current, None, &entries, None).unwrap();
+    assert_eq!(ui.history_comparison.as_ref().unwrap().comparable_runs, 5);
+    assert_eq!(*ui, round2_diag(&current, &history));
+}
+
+#[test]
+fn continuous_angles_detect_real_half_drop_including_all_hit_and_miss_strata() {
+    // 100 发，连续浮点角度贯穿 5°–30°。两半有相近但逐枪不同的角度。
+    // 共有五层，每半每层十发：第一层双方全中、末层双方全空；中间三层掉准。
+    let shots = (0..100).map(|i| {
+        let second = i >= 50;
+        let k = i % 50;
+        let bin = k / 10;
+        let j = k % 10;
+        let hit = bin == 0 || (bin < 4 && j < if second { 2 } else { 9 });
+        let mut s = make_shot(i + 1, f64::from(i) * 600.0, hit);
+        s.flick_angle_deg = 5.11 + bin as f32 * 5.0 + j as f32 * 0.48
+            + if second { 0.32 } else { 0.0 };
+        s
+    }).collect();
+    let d = round2_diag(&make_click_report("1wall 6targets small", "round2", "1704067200", 800.0, shots), &[]);
+    let f = all_findings(&d).find(|f| f.code == DiagnosisCode::SecondHalfAccuracyDrop).unwrap();
+    let m = f.evidence.iter().find(|m| m.metric_key == "angle_adjusted_half_diff_pp").unwrap();
+    assert_eq!(m.sample_size, 50, "全中、全空层也计入共有样本");
+    assert!((m.observed_value + 42.0).abs() < 1e-9);
+    assert!(f.observation.zh.contains("37/50") && f.observation.zh.contains("16/50"));
+}
+
+#[test]
+fn continuous_angle_mix_alone_does_not_create_a_half_drop_finding() {
+    // 同一角度层内的命中率始终相同，只有小角度/大角度的比例交换。
+    let shots = (0..100).map(|i| {
+        let second = i >= 50;
+        let k = i % 50;
+        let small_count = if second { 10 } else { 40 };
+        let small = k < small_count;
+        let j = if small { k } else { k - small_count };
+        let hit = small || j % 5 == 0;
+        let mut s = make_shot(i + 1, f64::from(i) * 600.0, hit);
+        s.flick_angle_deg = if small { 5.12 } else { 25.12 }
+            + (j % 10) as f32 * 0.43 + (j / 10) as f32 * 0.04
+            + if second { 0.2 } else { 0.0 };
+        s
+    }).collect();
+    let d = round2_diag(&make_click_report("1wall 6targets small", "round2", "1704067200", 800.0, shots), &[]);
+    assert!(!all_findings(&d).any(|f| matches!(f.code, DiagnosisCode::SecondHalfAccuracyDrop | DiagnosisCode::SecondHalfPaceMismatch)));
+    let reason = &d.abstentions.iter().find(|a| a.topic == "intra_run_halves").unwrap().reason.zh;
+    assert!(reason.contains("42/50") && reason.contains("18/50") && reason.contains("统一角度分布后"));
+}
+
+#[test]
+fn time_half_index_tolerates_tail_jitter_and_requires_monotonic_times() {
+    let mut shots: Vec<_> = (0..100).map(|i| make_shot(i + 1,
+        if i == 99 { 60_010.0 } else { i as f64 * 600.0 },
+        i < 50 || i % 2 == 0)).collect();
+    let refs: Vec<_> = shots.iter().collect();
+    assert_eq!(baseline::time_half_index(&refs, 60.0, 20), Some(50));
+    let mut unordered = refs.clone();
+    unordered.swap(10, 11);
+    assert_eq!(baseline::time_half_index(&unordered, 60.0, 20), None);
+    let d = round2_diag(&make_click_report("1wall 6targets small", "round2", "1704067200", 800.0, shots.clone()), &[]);
+    assert!(all_findings(&d).any(|f| f.code == DiagnosisCode::SecondHalfAccuracyDrop));
+    shots[99].t_ms = 60_500.0;
+    let out_of_bounds: Vec<_> = shots.iter().collect();
+    assert_eq!(baseline::time_half_index(&out_of_bounds, 60.0, 20), None);
+}
+
+#[test]
+fn official_odd_duration_omits_only_the_midpoint_bucket() {
+    for (duration, omitted) in [(59.98, 29u32), (60.02, 30u32)] {
+        let mut r = round2_report("1704067200");
+        r.session_meta.duration_sec = duration;
+        r.shot_events.clear();
+        let timeline = (0..60).rev().map(|sec| {
+            let fired = if sec == omitted { 1000 } else { 4 };
+            let hit = if sec < omitted { fired } else if sec == omitted { 0 } else { 1 };
+            PerfSecondBucket { sec, shots_fired: fired, shots_hit: hit, shots_missed: fired - hit, ..Default::default() }
+        }).collect::<Vec<_>>();
+        let n = timeline.iter().map(|b| b.shots_fired).sum();
+        let h = timeline.iter().map(|b| b.shots_hit).sum();
+        let ic = &mut r.session_meta.integrity_check;
+        ic.official_shots_fired = n;
+        ic.telemetry_shots_fired = n;
+        ic.official_shots_hit = h;
+        ic.telemetry_shots_hit = h;
+        let perf = PerfDecodedRun { timeline, time_scale: 1.0, complete_score_ticks: true, ..Default::default() };
+        let d = diagnose_session(&DiagnosisInput { report: &r, history_reports: &[], perf_run: Some(&perf), prior_perf_runs: &[] });
+        let f = all_findings(&d).find(|f| f.code == DiagnosisCode::SecondHalfAccuracyDrop).unwrap();
+        assert_eq!(f.polarity, FindingPolarity::Context);
+        assert!(f.suggestion.is_none());
+        assert_eq!(f.evidence[0].sample_size, (59 - omitted) * 4);
+        assert_eq!(f.evidence[0].observed_value, -75.0);
+        assert!(f.observation.zh.contains("已剔除跨中点的秒桶"));
+        assert!(f.observation.en.contains(&format!("{}/{}", omitted * 4, omitted * 4)));
+        assert!(f.observation.en.contains(&format!("{}/{}", 59 - omitted, (59 - omitted) * 4)));
+    }
+}
+
+#[test]
+fn disjoint_angles_report_fractions_without_time_or_rest_attribution() {
+    let shots = (0..100)
+        .map(|i| {
+            let first = i < 50;
+            let mut s = make_shot(
+                i + 1,
+                f64::from(i) * 600.0,
+                if first { i < 47 } else { i < 85 },
+            );
+            s.flick_angle_deg = if first { 6.0 } else { 24.0 };
+            s
+        })
+        .collect();
+    let d = round2_diag(
+        &make_click_report("1wall 6targets small", "round2", "1704067200", 800.0, shots),
+        &[],
+    );
+    assert!(!all_findings(&d).any(|f| matches!(
+        f.code,
+        DiagnosisCode::SecondHalfAccuracyDrop | DiagnosisCode::SecondHalfPaceMismatch
+    )));
+    let reason = &d
+        .abstentions
+        .iter()
+        .find(|a| a.topic == "intra_run_halves")
+        .unwrap()
+        .reason;
+    assert!(
+        reason.zh.contains("47/50")
+            && reason.zh.contains("35/50")
+            && reason.zh.contains("无法区分")
+    );
+    assert!(reason.en.contains("47/50") && !reason.en.contains("rest"));
+}
+
+#[test]
+fn standardized_gap_removes_composition_only_drop_on_common_support() {
+    // In each half the 6-degree hit rate is 100%, 24-degree hit rate 50%.
+    let shots = (0..200)
+        .map(|i| {
+            let short = if i < 100 { i < 80 } else { i < 120 };
+            let mut s = make_shot(i + 1, f64::from(i) * 300.0, short || i % 2 == 0);
+            s.flick_angle_deg = if short { 6.0 } else { 24.0 };
+            s
+        })
+        .collect();
+    let d = round2_diag(
+        &make_click_report("1wall 6targets small", "round2", "1704067200", 800.0, shots),
+        &[],
+    );
+    assert!(d
+        .abstentions
+        .iter()
+        .any(|a| a.reason.zh.contains("统一角度分布后")));
+    assert!(!all_findings(&d).any(|f| matches!(
+        f.code,
+        DiagnosisCode::SecondHalfAccuracyDrop | DiagnosisCode::SecondHalfPaceMismatch
+    )));
+}
+
+#[test]
+fn half_boundary_uses_effective_time_not_median_shot_number() {
+    let shots = (0..100)
+        .map(|i| {
+            let t = if i < 70 {
+                f64::from(i) * 420.0
+            } else {
+                30_000.0 + f64::from(i - 70) * 950.0
+            };
+            make_shot(i + 1, t, i < 70 || i % 2 == 0)
+        })
+        .collect();
+    let d = round2_diag(
+        &make_click_report("1wall 6targets small", "round2", "1704067200", 800.0, shots),
+        &[],
+    );
+    let f = all_findings(&d)
+        .find(|f| f.code == DiagnosisCode::SecondHalfAccuracyDrop)
+        .unwrap();
+    assert!(f.observation.zh.contains("70/70") && f.observation.en.contains("15/30"));
+    assert!(f
+        .evidence
+        .iter()
+        .any(|m| m.metric_key == "angle_adjusted_half_diff_pp"));
+}
+
+#[test]
+fn score_decomposition_uses_whole_run_rates_ranges_and_factual_summary() {
+    let mut current = round2_report("2026-12-25T12:00:00Z");
+    current.session_meta.integrity_check.official_score = 600.0;
+    // Same official counts/time, completely different shot cadence within the run.
+    for s in &mut current.shot_events {
+        s.t_ms *= 0.5;
+    }
+    let prior: Vec<_> = (0..5)
+        .map(|i| round2_report(&format!("2026-12-24T12:0{i}:00Z")))
+        .collect();
+    let d = round2_diag(&current, &prior);
+    let a = d.score_attribution.as_ref().unwrap();
+    assert!(a.weakest_range.is_none());
+    assert_eq!(
+        a.contributors
+            .iter()
+            .find(|c| c.factor_key == "pace_contribution_hits")
+            .unwrap()
+            .estimated_impact,
+        0.0
+    );
+    let card = all_findings(&d)
+        .find(|f| f.code == DiagnosisCode::ScoreChangeContributors)
+        .unwrap();
+    let whole = TimeRangeSec {
+        start_sec: 0.0,
+        end_sec: 60.0,
+    };
+    assert_eq!(card.time_ranges, [whole]);
+    assert!(card.evidence.iter().all(|e| e.time_range == Some(whole)));
+    let summary = ranking::build_summary_line(d.gate.status, std::slice::from_ref(card), &[]);
+    assert_eq!(summary, card.observation);
+    assert!(summary.zh.contains("-200") && !summary.zh.contains("未出现"));
+}
+
+#[test]
+fn early_click_shows_exact_numerators_even_below_majority() {
+    for (k, n) in [(5, 10), (8, 18)] {
+        let mut current = round2_report("1704067200");
+        current.shot_events = make_steady_click_shots(100, 2);
+        for (j, s) in current
+            .shot_events
+            .iter_mut()
+            .filter(|s| !s.is_hit)
+            .take(n)
+            .enumerate()
+        {
+            s.miss_timing_kind = if j < k {
+                "EARLY_CLICK"
+            } else {
+                "TRAJECTORY_MISS"
+            }
+            .into();
+        }
+        current.session_meta.integrity_check.official_shots_hit = 50;
+        current.session_meta.integrity_check.telemetry_shots_hit = 50;
+        current.flick_kinetics.miss_timing_breakdown = MissTimingBreakdown {
+            total_misses_analyzed: n as u32,
+            early_click_pct: 100.0 * k as f32 / n as f32,
+            ..Default::default()
+        };
+        let d = round2_diag(&current, &[]);
+        let f = all_findings(&d)
+            .find(|f| f.code == DiagnosisCode::EarlyClickDominance)
+            .unwrap();
+        assert!(f
+            .headline
+            .zh
+            .contains(&format!("{n} 次可判定空枪中有 {k} 次早按")));
+        assert!(f.headline.en.contains(&format!("{k} of {n}")) && !f.headline.en.contains("Most"));
+    }
+}
+
+#[test]
+fn stage_with_one_valid_historical_value_cannot_trigger_and_stage_n_is_independent() {
+    let mut current = round2_report("2026-12-25T12:00:00Z");
+    for s in &mut current.shot_events {
+        s.ttfm_ms += 80.0;
+    }
+    let prior: Vec<_> = (0..6)
+        .map(|i| {
+            let mut r = round2_report(&format!("2026-12-24T12:0{i}:00Z"));
+            if i == 0 {
+                for s in &mut r.shot_events {
+                    s.ttfm_ms = 0.0;
+                }
+            }
+            r
+        })
+        .collect();
+    let mut sparse = prior[..5].to_vec();
+    for r in &mut sparse[1..4] {
+        for s in &mut r.shot_events {
+            s.ttfm_ms = 0.0;
+        }
+    }
+    let d = round2_diag(&current, &sparse);
+    assert_eq!(d.history_comparison.as_ref().unwrap().comparable_runs, 5);
+    assert!(!all_findings(&d).any(|f| f.code == DiagnosisCode::TtfsStageBottleneck));
+    let positive = round2_diag(&current, &prior);
+    let stage = all_findings(&positive)
+        .find(|f| f.code == DiagnosisCode::TtfsStageBottleneck)
+        .unwrap();
+    assert_eq!(stage.evidence[0].sample_size, 5);
+    assert!(
+        !stage.observation.zh.contains("贡献") && !stage.observation.en.contains("contributed")
+    );
 }

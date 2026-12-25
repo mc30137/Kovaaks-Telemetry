@@ -12,7 +12,8 @@ use eframe::egui::{self, Color32, Margin, RichText, Stroke};
 
 use crate::collector::perf_watcher::PerfDecodedRun;
 use crate::diagnosis::{
-    diagnose_session, DiagnosisFinding, DiagnosisInput, DiagnosisLang, DiagnosisReport,
+    baseline::{earlier_epoch, HistoryBaseline}, diagnose_with_prior, gate::resolve_mechanism_profile,
+    DiagnosisConfig, DiagnosisFinding, DiagnosisInput, DiagnosisLang, DiagnosisReport,
     EpistemicLevel, FindingPolarity, GateStatus, TimeRangeSec,
 };
 use crate::gui::data::{normalize_scenario_key, SessionSummaryEntry};
@@ -22,7 +23,13 @@ use crate::gui::theme::{palette, semibold_font, type_scale, RichTextExt};
 use crate::gui::widgets::{hairline_h, paint_left_accent_bar};
 use crate::types::AiCoachSessionReport;
 
-const MAX_PRIOR_REPORTS_TO_LOAD: usize = 40;
+// Bound synchronous JSON reads per UI update, not the number of valid prior runs.
+const READS_PER_UPDATE: usize = 4;
+
+struct PendingHistory {
+    paths: std::vec::IntoIter<PathBuf>,
+    baseline: HistoryBaseline,
+}
 
 /// 卡片交互回传动作（仅在对应位置真实可定位时才会触发）
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -53,6 +60,7 @@ struct DiagnosisCacheKey {
 pub struct SessionDiagnosisCache {
     cached_key: Option<DiagnosisCacheKey>,
     cached_report: Option<DiagnosisReport>,
+    pending: Option<PendingHistory>,
 }
 
 impl SessionDiagnosisCache {
@@ -60,6 +68,7 @@ impl SessionDiagnosisCache {
     pub fn invalidate(&mut self) {
         self.cached_key = None;
         self.cached_report = None;
+        self.pending = None;
     }
 
     fn compute_history_fingerprint(
@@ -85,14 +94,15 @@ impl SessionDiagnosisCache {
         hasher.finish()
     }
 
-    /// 命中缓存直接返回引用；未命中时按需从内存摘要粗筛最多 40 局同类更早报告并运行诊断
+    /// None 表示仍在逐页核对，不能把未完成扫描显示为基线不足。
+    /// comparable_runs 只计通过完整筛选且去重的历史局，不计已读文件数。
     pub(crate) fn get_or_compute(
         &mut self,
         report: &AiCoachSessionReport,
         session_path: Option<&Path>,
         sessions: &[SessionSummaryEntry],
         perf_run: Option<&PerfDecodedRun>,
-    ) -> &DiagnosisReport {
+    ) -> Option<&DiagnosisReport> {
         let scenario_key = normalize_scenario_key(&report.session_meta.scenario_name);
         let key = DiagnosisCacheKey {
             session_path: session_path.map(Path::to_path_buf),
@@ -106,57 +116,67 @@ impl SessionDiagnosisCache {
             perf_ready: perf_run.is_some(),
         };
 
-        if self.cached_key.as_ref() != Some(&key) || self.cached_report.is_none() {
-            let current_epoch = crate::gui::data::parse_timestamp_utc_to_epoch_ms(
-                &report.session_meta.timestamp_utc,
-            );
-            let mut candidates: Vec<&SessionSummaryEntry> = sessions
+        if self.cached_key.as_ref() == Some(&key) && self.pending.is_none() {
+            return self.cached_report.as_ref();
+        }
+        let config = DiagnosisConfig::default();
+        let mechanism = resolve_mechanism_profile(report, perf_run);
+        if self.cached_key.as_ref() != Some(&key) {
+            let paths = sessions
                 .iter()
                 .filter(|s| {
-                    if session_path.is_some_and(|p| s.path == p) {
-                        return false;
-                    }
-                    if normalize_scenario_key(&s.scenario_name) != scenario_key {
-                        return false;
-                    }
-                    if s.is_incomplete || s.had_pause || s.is_synthetic || s.is_empty_run || s.is_backfill {
-                        return false;
-                    }
-                    if !report.session_meta.scenario_hash.is_empty()
-                        && !s.scenario_hash.is_empty()
-                        && s.scenario_hash != report.session_meta.scenario_hash
-                    {
-                        return false;
-                    }
-                    if let Some(cur_ep) = current_epoch {
-                        if s.epoch_ms > 0 && s.epoch_ms >= cur_ep {
-                            return false;
-                        }
-                    }
-                    true
+                    !session_path.is_some_and(|p| s.path == p)
+                        && normalize_scenario_key(&s.scenario_name) == scenario_key
+                        && earlier_epoch(&report.session_meta.timestamp_utc, &s.timestamp_utc)
+                            .is_some()
+                        // 只排除由轻量报告头已能确定不满足 is_comparable 的局。
+                        // 空候选 hash、未知机制/参数等仍交给完整 JSON 验证。
+                        && !report.session_meta.scenario_hash.is_empty()
+                        && (s.scenario_hash.is_empty()
+                            || s.scenario_hash == report.session_meta.scenario_hash)
+                        && !s.is_backfill
+                        && !s.is_synthetic
+                        && !s.is_empty_run
+                        && !s.is_incomplete
+                        && !s.had_pause
                 })
-                .collect();
-            candidates.sort_by_key(|a| std::cmp::Reverse(a.epoch_ms));
-            candidates.truncate(MAX_PRIOR_REPORTS_TO_LOAD);
-
-            let loaded: Vec<AiCoachSessionReport> = candidates
-                .into_iter()
-                .filter_map(|s| fs::read_to_string(&s.path).ok())
-                .filter_map(|raw| serde_json::from_str::<AiCoachSessionReport>(&raw).ok())
-                .collect();
-            let refs: Vec<&AiCoachSessionReport> = loaded.iter().collect();
-
-            let diag = diagnose_session(&DiagnosisInput {
-                report,
-                history_reports: &refs,
-                perf_run,
-                prior_perf_runs: &[],
-            });
+                .map(|s| s.path.clone())
+                .collect::<Vec<_>>()
+                .into_iter();
             self.cached_key = Some(key);
-            self.cached_report = Some(diag);
+            self.cached_report = None;
+            self.pending = Some(PendingHistory {
+                paths,
+                baseline: HistoryBaseline::empty(report, mechanism, &config),
+            });
         }
-
-        self.cached_report.as_ref().expect("缓存已填充")
+        if let Some(pending) = self.pending.as_mut() {
+            for path in pending.paths.by_ref().take(READS_PER_UPDATE) {
+                if let Some(prior) = fs::read(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<AiCoachSessionReport>(&raw).ok())
+                {
+                    pending
+                        .baseline
+                        .consider(report, &prior, mechanism, &config);
+                }
+            }
+            if pending.paths.len() != 0 {
+                return None;
+            }
+            let prior = self.pending.take().expect("pending scan").baseline;
+            self.cached_report = Some(diagnose_with_prior(
+                &DiagnosisInput {
+                    report,
+                    history_reports: &[],
+                    perf_run,
+                    prior_perf_runs: &[],
+                },
+                &config,
+                |_| prior,
+            ));
+        }
+        self.cached_report.as_ref()
     }
 }
 

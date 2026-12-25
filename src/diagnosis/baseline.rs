@@ -88,6 +88,11 @@ pub struct RunFeatures {
 #[derive(Debug, Clone)]
 pub struct HistoryBaseline {
     pub comparable_count: usize,
+    min_metric_runs: usize,
+    seen_runs: HashSet<(u64, u32, u64)>,
+    /// Paired whole-run rates and accuracies from reconciled official counts.
+    pub score_rates: Vec<f64>,
+    pub score_accs: Vec<f64>,
     pub baseline_ready: bool,
     pub current: RunFeatures,
     pub scores: Vec<f64>,
@@ -116,25 +121,30 @@ pub struct HistoryBaseline {
 }
 
 impl HistoryBaseline {
+    /// Each metric has its own finite, qualifying runs; overall sample size is not evidence for it.
+    pub(super) fn metric_median(&self, values: &[f64]) -> Option<f64> {
+        (values.len() >= self.min_metric_runs).then(|| median(values)).flatten()
+    }
+
     /// 生成面向 UI 与报告顶部的轻量历史对比摘要
     pub fn to_summary(&self) -> HistoryComparisonSummary {
-        let score_median = median(&self.scores);
-        let score_iqr = iqr(&self.scores);
+        let score_median = self.metric_median(&self.scores);
+        let score_iqr = score_median.and_then(|_| iqr(&self.scores));
         let score_delta_pct = score_median
             .filter(|m| *m > 1e-6 && self.current.score.is_finite())
             .map(|m| (self.current.score - m) / m * 100.0);
-        let score_percentile_rank = if self.baseline_ready {
+        let score_percentile_rank = if score_median.is_some() {
             percentile_rank(self.current.score, &self.scores)
         } else {
             None
         };
-        let accuracy_delta_pp = median(&self.accuracies).map(|m| self.current.accuracy_pct - m);
-        let fire_rate_delta_pct = match (self.current.active_fire_rate, median(&self.fire_rates)) {
+        let accuracy_delta_pp = self.metric_median(&self.accuracies).map(|m| self.current.accuracy_pct - m);
+        let fire_rate_delta_pct = match (self.current.active_fire_rate, self.metric_median(&self.fire_rates)) {
             (Some(c), Some(m)) if m > 1e-6 => Some((c - m) / m * 100.0),
             _ => None,
         };
         let tracking_tot_delta_pp =
-            match (self.current.tracking_tot_pct, median(&self.tracking_tots)) {
+            match (self.current.tracking_tot_pct, self.metric_median(&self.tracking_tots)) {
                 (Some(c), Some(m)) => Some(c - m),
                 _ => None,
             };
@@ -152,17 +162,47 @@ impl HistoryBaseline {
     }
 }
 
-fn is_same_session(a: &AiCoachSessionReport, b: &AiCoachSessionReport) -> bool {
-    if std::ptr::eq(a, b) {
-        return true;
+/// Use only timestamps from the actual records, never the filesystem modification time.
+pub(crate) fn earlier_epoch(current: &str, candidate: &str) -> Option<u64> {
+    let end = parse_timestamp_utc_to_epoch_ms(current)?;
+    parse_timestamp_utc_to_epoch_ms(candidate).filter(|&t| t < end)
+}
+
+pub(super) fn whole_run_accuracy_rate(report: &AiCoachSessionReport) -> Option<(f64, f64)> {
+    let meta = &report.session_meta;
+    let ic = &meta.integrity_check;
+    let n = ic.official_shots_fired;
+    (n > 0
+        && ic.official_shots_hit <= n
+        && meta.duration_sec.is_finite()
+        && meta.duration_sec > 0.0)
+        .then(|| {
+            (
+                100.0 * f64::from(ic.official_shots_hit) / f64::from(n),
+                f64::from(n) / meta.duration_sec,
+            )
+        })
+}
+
+/// The cut is the midpoint of effective game time. A shot exactly at the cut belongs to H2.
+pub(super) fn time_half_index(
+    shots: &[&ShotEventRecord],
+    duration: f64,
+    min: usize,
+) -> Option<usize> {
+    let end = duration * 1000.0;
+    // 只容忍局末 50ms 内的采样/官方时长对账抖动；中点仍由有效局长决定，
+    // 不以最后一发延伸局长。明显越界、非法时间及非单调输入仍不可比较。
+    const TAIL_CLOCK_JITTER_MS: f64 = 50.0;
+    if !end.is_finite()
+        || end <= 0.0
+        || shots.iter().any(|s| !(0.0..=end + TAIL_CLOCK_JITTER_MS).contains(&s.t_ms))
+        || shots.windows(2).any(|w| w[0].t_ms > w[1].t_ms)
+    {
+        return None;
     }
-    let am = &a.session_meta;
-    let bm = &b.session_meta;
-    !am.timestamp_utc.is_empty()
-        && am.timestamp_utc == bm.timestamp_utc
-        && am.scenario_hash == bm.scenario_hash
-        && (am.integrity_check.official_score - bm.integrity_check.official_score).abs() < 1e-3
-        && (am.duration_sec - bm.duration_sec).abs() < 0.05
+    let mid = shots.partition_point(|s| s.t_ms < end * 0.5);
+    (mid >= min && shots.len() - mid >= min).then_some(mid)
 }
 
 fn is_comparable(
@@ -171,9 +211,6 @@ fn is_comparable(
     mechanism: MechanismProfile,
     config: &DiagnosisConfig,
 ) -> bool {
-    if is_same_session(current, candidate) {
-        return false;
-    }
     let cm = &current.session_meta;
     let hm = &candidate.session_meta;
     if normalize_scenario_key(&cm.scenario_name) != normalize_scenario_key(&hm.scenario_name) {
@@ -194,14 +231,11 @@ fn is_comparable(
     if (cm.duration_sec - hm.duration_sec).abs() > dur_tol {
         return false;
     }
-    // 严格防止未来数据进入基线：双方都可解析 UTC 时间时必须满足候选早于当前局
-    if let (Some(c_ep), Some(h_ep)) = (
-        parse_timestamp_utc_to_epoch_ms(&cm.timestamp_utc),
-        parse_timestamp_utc_to_epoch_ms(&hm.timestamp_utc),
-    ) {
-        if h_ep >= c_ep {
-            return false;
-        }
+    // Match the UI exclusions on the report itself, including legacy backfills.
+    if crate::gui::data::is_backfill_coordinate_system(&candidate.accuracy_heatmap.coordinate_system)
+        || hm.integrity_check.official_shots_fired.max(hm.integrity_check.telemetry_shots_fired) == 0
+    {
+        return false;
     }
     // 防灵敏度混杂：当前局有实测 cm/360 时，候选局必须同样具备且在容差内
     let cur_cm = cm
@@ -242,7 +276,7 @@ pub fn extract_run_features(
     let is_beam = is_beam_tick_session(report);
     let discrete = is_discrete_click_mechanism(mechanism) && !is_beam && !report.shot_events.is_empty();
 
-        let (
+    let (
         active_fire_rate,
         open_minus_rest_pp,
         h2_minus_h1_pp,
@@ -277,8 +311,8 @@ pub fn extract_run_features(
             None
         };
 
-        let half_diff = if shots.len() >= config.half_min_shots * 2 {
-            let mid = shots.len() / 2;
+        let half_index = time_half_index(&shots, dur, config.half_min_shots);
+        let half_diff = if let Some(mid) = half_index {
             let (h1, h2) = shots.split_at(mid);
             let a1 = 100.0 * h1.iter().filter(|s| s.is_hit).count() as f64 / h1.len() as f64;
             let a2 = 100.0 * h2.iter().filter(|s| s.is_hit).count() as f64 / h2.len() as f64;
@@ -297,18 +331,26 @@ pub fn extract_run_features(
             .map(|s| s.primary_flick_ms as f64)
             .filter(|v| *v > 0.0 && v.is_finite())
             .collect();
+        let segmented = |s: &&&ShotEventRecord| {
+            [s.ttfm_ms, s.primary_flick_ms, s.micro_corr_ms, s.trigger_delay_ms]
+                .iter().any(|v| v.is_finite() && *v > 0.0)
+        };
         let micro: Vec<f64> = shots
             .iter()
+            .filter(segmented)
             .map(|s| s.micro_corr_ms as f64)
             .filter(|v| *v >= 0.0 && v.is_finite())
             .collect();
         let trig: Vec<f64> = shots
             .iter()
+            .filter(segmented)
             .map(|s| s.trigger_delay_ms as f64)
             .filter(|v| *v >= 0.0 && v.is_finite())
             .collect();
         let total: Vec<f64> = shots
             .iter()
+            .filter(segmented)
+            .filter(|s| [s.ttfm_ms, s.primary_flick_ms, s.micro_corr_ms, s.trigger_delay_ms].iter().all(|v| v.is_finite() && *v >= 0.0))
             .map(|s| (s.ttfm_ms + s.primary_flick_ms + s.micro_corr_ms + s.trigger_delay_ms) as f64)
             .filter(|v| *v > 0.0 && v.is_finite())
             .collect();
@@ -323,8 +365,7 @@ pub fn extract_run_features(
             .filter(|v| *v >= 0.5 && v.is_finite())
             .collect();
         let peak_hps = best_grid_hit_window(&shots, dur).map(|b| b.4);
-        let h2_over_h1_isi = if shots.len() >= config.half_min_shots * 2 {
-            let mid = times.len() / 2;
+        let h2_over_h1_isi = if let Some(mid) = half_index {
             match (
                 median_inter_shot_interval_ms(&times[..mid]),
                 median_inter_shot_interval_ms(&times[mid..]),
@@ -438,131 +479,145 @@ pub fn extract_run_features(
     }
 }
 
-/// 构造本局对应的个人历史同期可比基线
+impl HistoryBaseline {
+    pub(crate) fn empty(
+        report: &AiCoachSessionReport, mechanism: MechanismProfile, config: &DiagnosisConfig,
+    ) -> Self {
+        let current = extract_run_features(report, mechanism, config);
+        HistoryBaseline {
+            min_metric_runs: config.min_baseline_runs.max(2),
+            seen_runs: HashSet::new(),
+            score_rates: Vec::new(),
+            score_accs: Vec::new(),
+            comparable_count: 0,
+            baseline_ready: false,
+            current,
+            scores: Vec::new(),
+            accuracies: Vec::new(),
+            fire_rates: Vec::new(),
+            kills_per_min: Vec::new(),
+            open_minus_rest_pp: Vec::new(),
+            h2_minus_h1_pp: Vec::new(),
+            overshoots: Vec::new(),
+            undershoots: Vec::new(),
+            micro_corr_ms: Vec::new(),
+            ttfm_ms: Vec::new(),
+            primary_flick_ms: Vec::new(),
+            trigger_delay_ms: Vec::new(),
+            total_ttfs_ms: Vec::new(),
+            path_effs: Vec::new(),
+            overkill_ms: Vec::new(),
+            tracking_tots: Vec::new(),
+            core_shares: Vec::new(),
+            velocity_gains: Vec::new(),
+            reacquisition_ms: Vec::new(),
+            reversal_latencies_ms: Vec::new(),
+            max_streaks_ms: Vec::new(),
+            peak_window_hps: Vec::new(),
+            flick_angle_medians: Vec::new(),
+        }
+    }
+
+    /// Identical disk/UI and offline path. Count only distinct, eligible reports.
+    pub(crate) fn consider(&mut self, report: &AiCoachSessionReport, cand: &AiCoachSessionReport,
+        mechanism: MechanismProfile, config: &DiagnosisConfig) {
+        let hm = &cand.session_meta;
+        let Some(epoch) = earlier_epoch(&report.session_meta.timestamp_utc, &hm.timestamp_utc) else {
+            return;
+        };
+        if !is_comparable(report, cand, mechanism, config)
+            || !self.seen_runs.insert((epoch, hm.integrity_check.official_score.to_bits(), hm.duration_sec.to_bits()))
+        {
+            return;
+        }
+        self.comparable_count += 1;
+        self.baseline_ready = self.comparable_count >= self.min_metric_runs;
+        if let Some((accuracy, rate)) = whole_run_accuracy_rate(cand) {
+            self.score_accs.push(accuracy);
+            self.score_rates.push(rate);
+        }
+        let f = extract_run_features(cand, mechanism, config);
+        if f.score.is_finite() {
+            self.scores.push(f.score);
+        }
+        if f.accuracy_pct.is_finite() {
+            self.accuracies.push(f.accuracy_pct);
+        }
+        if let Some(v) = f.active_fire_rate.filter(|v| v.is_finite()) {
+            self.fire_rates.push(v);
+        }
+        if let Some(v) = f.kills_per_min.filter(|v| v.is_finite()) {
+            self.kills_per_min.push(v);
+        }
+        if let Some(v) = f.open_minus_rest_pp.filter(|v| v.is_finite()) {
+            self.open_minus_rest_pp.push(v);
+        }
+        if let Some(v) = f.h2_minus_h1_pp.filter(|v| v.is_finite()) {
+            self.h2_minus_h1_pp.push(v);
+        }
+        if let Some(v) = f.overshoot_pct.filter(|v| v.is_finite()) {
+            self.overshoots.push(v);
+        }
+        if let Some(v) = f.undershoot_pct.filter(|v| v.is_finite()) {
+            self.undershoots.push(v);
+        }
+        if let Some(v) = f.micro_corr_median_ms.filter(|v| v.is_finite()) {
+            self.micro_corr_ms.push(v);
+        }
+        if let Some(v) = f.ttfm_median_ms.filter(|v| v.is_finite()) {
+            self.ttfm_ms.push(v);
+        }
+        if let Some(v) = f.primary_flick_median_ms.filter(|v| v.is_finite()) {
+            self.primary_flick_ms.push(v);
+        }
+        if let Some(v) = f.trigger_delay_median_ms.filter(|v| v.is_finite()) {
+            self.trigger_delay_ms.push(v);
+        }
+        if let Some(v) = f.total_ttfs_median_ms.filter(|v| v.is_finite()) {
+            self.total_ttfs_ms.push(v);
+        }
+        if let Some(v) = f.path_eff_median.filter(|v| v.is_finite()) {
+            self.path_effs.push(v);
+        }
+        if let Some(v) = f.overkill_ms.filter(|v| v.is_finite()) {
+            self.overkill_ms.push(v);
+        }
+        if let Some(v) = f.tracking_tot_pct.filter(|v| v.is_finite()) {
+            self.tracking_tots.push(v);
+        }
+        if let Some(v) = f.core_share_pct.filter(|v| v.is_finite()) {
+            self.core_shares.push(v);
+        }
+        if let Some(v) = f.velocity_gain_mean.filter(|v| v.is_finite()) {
+            self.velocity_gains.push(v);
+        }
+        if let Some(v) = f.avg_reacquisition_ms.filter(|v| v.is_finite()) {
+            self.reacquisition_ms.push(v);
+        }
+        if let Some(v) = f.reversal_latency_ms.filter(|v| v.is_finite()) {
+            self.reversal_latencies_ms.push(v);
+        }
+        if let Some(v) = f.max_on_target_streak_ms.filter(|v| v.is_finite()) {
+            self.max_streaks_ms.push(v);
+        }
+        if let Some(v) = f.peak_window_hps.filter(|v| v.is_finite()) {
+            self.peak_window_hps.push(v);
+        }
+        if let Some(v) = f.flick_angle_median_deg.filter(|v| v.is_finite()) {
+            self.flick_angle_medians.push(v);
+        }
+    }
+}
+
 pub fn build_history_baseline(
     report: &AiCoachSessionReport,
     history_reports: &[&AiCoachSessionReport],
     mechanism: MechanismProfile,
     config: &DiagnosisConfig,
 ) -> HistoryBaseline {
-    let current = extract_run_features(report, mechanism, config);
-    let mut bl = HistoryBaseline {
-        comparable_count: 0,
-        baseline_ready: false,
-        current,
-        scores: Vec::new(),
-        accuracies: Vec::new(),
-        fire_rates: Vec::new(),
-        kills_per_min: Vec::new(),
-        open_minus_rest_pp: Vec::new(),
-        h2_minus_h1_pp: Vec::new(),
-        overshoots: Vec::new(),
-        undershoots: Vec::new(),
-        micro_corr_ms: Vec::new(),
-        ttfm_ms: Vec::new(),
-        primary_flick_ms: Vec::new(),
-        trigger_delay_ms: Vec::new(),
-        total_ttfs_ms: Vec::new(),
-        path_effs: Vec::new(),
-        overkill_ms: Vec::new(),
-        tracking_tots: Vec::new(),
-        core_shares: Vec::new(),
-        velocity_gains: Vec::new(),
-        reacquisition_ms: Vec::new(),
-        reversal_latencies_ms: Vec::new(),
-        max_streaks_ms: Vec::new(),
-        peak_window_hps: Vec::new(),
-        flick_angle_medians: Vec::new(),
-    };
-    let mut seen_keys: HashSet<(String, String, u32, u64)> = HashSet::new();
-
+    let mut baseline = HistoryBaseline::empty(report, mechanism, config);
     for &cand in history_reports {
-        if !is_comparable(report, cand, mechanism, config) {
-            continue;
-        }
-        let hm = &cand.session_meta;
-        let dedup_key = (
-            hm.timestamp_utc.clone(),
-            hm.scenario_hash.clone(),
-            hm.integrity_check.official_score.to_bits(),
-            hm.duration_sec.to_bits(),
-        );
-        if !seen_keys.insert(dedup_key) {
-            continue;
-        }
-        bl.comparable_count += 1;
-        let f = extract_run_features(cand, mechanism, config);
-        if f.score.is_finite() {
-            bl.scores.push(f.score);
-        }
-        if f.accuracy_pct.is_finite() {
-            bl.accuracies.push(f.accuracy_pct);
-        }
-        if let Some(v) = f.active_fire_rate {
-            bl.fire_rates.push(v);
-        }
-        if let Some(v) = f.kills_per_min {
-            bl.kills_per_min.push(v);
-        }
-        if let Some(v) = f.open_minus_rest_pp {
-            bl.open_minus_rest_pp.push(v);
-        }
-        if let Some(v) = f.h2_minus_h1_pp {
-            bl.h2_minus_h1_pp.push(v);
-        }
-        if let Some(v) = f.overshoot_pct {
-            bl.overshoots.push(v);
-        }
-        if let Some(v) = f.undershoot_pct {
-            bl.undershoots.push(v);
-        }
-        if let Some(v) = f.micro_corr_median_ms {
-            bl.micro_corr_ms.push(v);
-        }
-        if let Some(v) = f.ttfm_median_ms {
-            bl.ttfm_ms.push(v);
-        }
-        if let Some(v) = f.primary_flick_median_ms {
-            bl.primary_flick_ms.push(v);
-        }
-        if let Some(v) = f.trigger_delay_median_ms {
-            bl.trigger_delay_ms.push(v);
-        }
-        if let Some(v) = f.total_ttfs_median_ms {
-            bl.total_ttfs_ms.push(v);
-        }
-        if let Some(v) = f.path_eff_median {
-            bl.path_effs.push(v);
-        }
-        if let Some(v) = f.overkill_ms {
-            bl.overkill_ms.push(v);
-        }
-        if let Some(v) = f.tracking_tot_pct {
-            bl.tracking_tots.push(v);
-        }
-        if let Some(v) = f.core_share_pct {
-            bl.core_shares.push(v);
-        }
-        if let Some(v) = f.velocity_gain_mean {
-            bl.velocity_gains.push(v);
-        }
-        if let Some(v) = f.avg_reacquisition_ms {
-            bl.reacquisition_ms.push(v);
-        }
-        if let Some(v) = f.reversal_latency_ms {
-            bl.reversal_latencies_ms.push(v);
-        }
-        if let Some(v) = f.max_on_target_streak_ms {
-            bl.max_streaks_ms.push(v);
-        }
-        if let Some(v) = f.peak_window_hps {
-            bl.peak_window_hps.push(v);
-        }
-        if let Some(v) = f.flick_angle_median_deg {
-            bl.flick_angle_medians.push(v);
-        }
+        baseline.consider(report, cand, mechanism, config);
     }
-
-    bl.baseline_ready = bl.comparable_count >= config.min_baseline_runs;
-    bl
+    baseline
 }

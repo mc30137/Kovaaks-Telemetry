@@ -205,10 +205,10 @@ fn check_speed_accuracy_cross_run(
         return;
     }
     let (Some(med_score), Some(med_acc), Some(cur_rate), Some(med_rate)) = (
-        median(&baseline.scores),
-        median(&baseline.accuracies),
+        baseline.metric_median(&baseline.scores),
+        baseline.metric_median(&baseline.accuracies),
         baseline.current.active_fire_rate,
-        median(&baseline.fire_rates),
+        baseline.metric_median(&baseline.fire_rates),
     ) else {
         return;
     };
@@ -220,13 +220,13 @@ fn check_speed_accuracy_cross_run(
     let score_diff = baseline.current.score - med_score;
 
     if acc_diff >= 2.0 && rate_pct <= -6.0 && score_diff <= 0.5 {
-        let trig_note_zh = match (baseline.current.trigger_delay_median_ms, median(&baseline.trigger_delay_ms)) {
+        let trig_note_zh = match (baseline.current.trigger_delay_median_ms, baseline.metric_median(&baseline.trigger_delay_ms)) {
             (Some(c), Some(b)) if c - b >= 10.0 => {
                 format!("（扳机确认延迟中位增 {:+.0} ms）", c - b)
             }
             _ => String::new(),
         };
-        let trig_note_en = match (baseline.current.trigger_delay_median_ms, median(&baseline.trigger_delay_ms)) {
+        let trig_note_en = match (baseline.current.trigger_delay_median_ms, baseline.metric_median(&baseline.trigger_delay_ms)) {
             (Some(c), Some(b)) if c - b >= 10.0 => {
                 format!(" (median trigger delay {:+.0} ms)", c - b)
             }
@@ -273,7 +273,7 @@ fn check_speed_accuracy_cross_run(
                     observed_value: acc_diff,
                     baseline_value: Some(0.0),
                     unit: "pp".to_string(),
-                    sample_size: baseline.comparable_count as u32,
+                    sample_size: baseline.accuracies.len() as u32,
                     time_range: None,
                     example_shot_ids: Vec::new(),
                 },
@@ -283,7 +283,7 @@ fn check_speed_accuracy_cross_run(
                     observed_value: rate_pct,
                     baseline_value: Some(0.0),
                     unit: "%".to_string(),
-                    sample_size: baseline.comparable_count as u32,
+                    sample_size: baseline.fire_rates.len() as u32,
                     time_range: None,
                     example_shot_ids: Vec::new(),
                 },
@@ -331,7 +331,7 @@ fn check_speed_accuracy_cross_run(
                 observed_value: acc_diff,
                 baseline_value: Some(0.0),
                 unit: "pp".to_string(),
-                sample_size: baseline.comparable_count as u32,
+                sample_size: baseline.accuracies.len() as u32,
                 time_range: None,
                 example_shot_ids: Vec::new(),
             }],
@@ -505,9 +505,9 @@ fn check_landing_error_impact(
     if candidate.is_none() && baseline.baseline_ready {
         if let (Some(cur_o), Some(base_o), Some(cur_m), Some(base_m)) = (
             baseline.current.overshoot_pct,
-            median(&baseline.overshoots),
+            baseline.metric_median(&baseline.overshoots),
             baseline.current.micro_corr_median_ms,
-            median(&baseline.micro_corr_ms),
+            baseline.metric_median(&baseline.micro_corr_ms),
         ) {
             let ov_scale = 1.4826 * mad(&baseline.overshoots).unwrap_or(0.0);
             let mc_scale = 1.4826 * mad(&baseline.micro_corr_ms).unwrap_or(0.0);
@@ -554,7 +554,7 @@ fn check_landing_error_impact(
                         observed_value: cur_o,
                         baseline_value: Some(base_o),
                         unit: "%".to_string(),
-                        sample_size: baseline.comparable_count as u32,
+                        sample_size: baseline.overshoots.len() as u32,
                         time_range: None,
                         example_shot_ids: Vec::new(),
                     }],
@@ -580,9 +580,9 @@ fn check_ttfs_stage_bottleneck(
     }
     let (Some(cur_tot), Some(base_tot), Some(cur_score), Some(base_score)) = (
         baseline.current.total_ttfs_median_ms,
-        median(&baseline.total_ttfs_ms),
+        baseline.metric_median(&baseline.total_ttfs_ms),
         Some(baseline.current.score),
-        median(&baseline.scores),
+        baseline.metric_median(&baseline.scores),
     ) else {
         return;
     };
@@ -592,17 +592,22 @@ fn check_ttfs_stage_bottleneck(
         return;
     }
 
+    let total_n = baseline.total_ttfs_ms.len();
     let stages = [
-        ("ttfm_ms", "起动耗时", "Start latency (TTFM)", baseline.current.ttfm_median_ms, median(&baseline.ttfm_ms), mad(&baseline.ttfm_ms)),
-        ("primary_flick_ms", "主拉枪耗时", "Primary flick transit", baseline.current.primary_flick_median_ms, median(&baseline.primary_flick_ms), mad(&baseline.primary_flick_ms)),
-        ("micro_corr_ms", "微调修正耗时", "Micro-correction time", baseline.current.micro_corr_median_ms, median(&baseline.micro_corr_ms), mad(&baseline.micro_corr_ms)),
-        ("trigger_delay_ms", "扳机确认延迟", "Trigger confirmation delay", baseline.current.trigger_delay_median_ms, median(&baseline.trigger_delay_ms), mad(&baseline.trigger_delay_ms)),
+        ("ttfm_ms", "起动耗时", "Start latency (TTFM)", baseline.current.ttfm_median_ms, &baseline.ttfm_ms),
+        ("primary_flick_ms", "主拉枪耗时", "Primary flick transit", baseline.current.primary_flick_median_ms, &baseline.primary_flick_ms),
+        ("micro_corr_ms", "微调修正耗时", "Micro-correction time", baseline.current.micro_corr_median_ms, &baseline.micro_corr_ms),
+        ("trigger_delay_ms", "扳机确认延迟", "Trigger confirmation delay", baseline.current.trigger_delay_median_ms, &baseline.trigger_delay_ms),
     ];
     let best = stages
         .iter()
-        .filter_map(|(k, zh, en, c, b, m)| Some((*k, *zh, *en, (*c)?, (*b)?, (*c)? - (*b)?, (*m).unwrap_or(0.0))))
+        .filter_map(|(k, zh, en, c, hist)| {
+            let cur = (*c)?;
+            let reference = baseline.metric_median(hist)?;
+            Some((*k, *zh, *en, cur, reference, cur - reference, mad(hist)?, hist.len()))
+        })
         .max_by(|a, b| a.5.total_cmp(&b.5));
-    let Some((key, zh, en, cur_v, base_v, delta, stage_mad)) = best else {
+    let Some((key, zh, en, cur_v, base_v, delta, stage_mad, stage_n)) = best else {
         return;
     };
     if delta < 15.0_f64.max(1.5 * 1.4826 * stage_mad) || delta < tot_delta * 0.45 {
@@ -612,7 +617,7 @@ fn check_ttfs_stage_bottleneck(
     if key == "primary_flick_ms" {
         if let (Some(ca), Some(ba)) = (
             baseline.current.flick_angle_median_deg,
-            median(&baseline.flick_angle_medians),
+            baseline.metric_median(&baseline.flick_angle_medians),
         ) {
             if ba > 1.0 && (ca - ba) / ba > 0.10 {
                 abstentions.push(AbstentionNotice {
@@ -634,16 +639,16 @@ fn check_ttfs_stage_bottleneck(
         epistemic: EpistemicLevel::StatisticalInference,
         priority_score: (38.0 + delta * 0.8) as f32,
         headline: BilingualText::new(
-            format!("TTFS 变慢主要出现在“{zh}”"),
-            format!("Slower TTFS concentrated in {en}"),
+            format!("与历史相比，{zh}的中位耗时增加最明显"),
+            format!("{en} showed the largest median increase vs. history"),
         ),
         observation: BilingualText::new(
             format!(
-                "单发中位总耗时较历史增 {:+.0} ms（{:.0} vs {:.0} ms），其中{zh}贡献 {:+.0} ms（{:.0} vs {:.0} ms）。",
+                "单发中位总耗时较历史增 {:+.0} ms（{:.0} vs {:.0} ms，历史 {total_n} 局），{zh}的中位数单独增加 {:+.0} ms（{:.0} vs {:.0} ms，历史 {stage_n} 局）。各阶段中位差不能相加。",
                 tot_delta, cur_tot, base_tot, delta, cur_v, base_v
             ),
             format!(
-                "Median total TTFS rose {:+.0} ms ({:.0} vs {:.0} ms); {en} contributed {:+.0} ms ({:.0} vs {:.0} ms).",
+                "Median total TTFS rose {:+.0} ms ({:.0} vs {:.0} ms; {total_n} historical runs); the median {en} increased {:+.0} ms ({:.0} vs {:.0} ms; {stage_n} historical runs). Median gaps are not additive.",
                 tot_delta, cur_tot, base_tot, delta, cur_v, base_v
             ),
         ),
@@ -667,7 +672,7 @@ fn check_ttfs_stage_bottleneck(
             observed_value: cur_v,
             baseline_value: Some(base_v),
             unit: "ms".to_string(),
-            sample_size: baseline.comparable_count as u32,
+            sample_size: stage_n as u32,
             time_range: None,
             example_shot_ids: Vec::new(),
         }],
@@ -826,7 +831,7 @@ fn check_switching_efficiency(
         .collect();
     if peffs.len() >= 20 {
         if let Some(cur_med) = median(&peffs) {
-            let base_med = median(&baseline.path_effs);
+            let base_med = baseline.metric_median(&baseline.path_effs);
             let triggered = match base_med {
                 Some(b) if baseline.baseline_ready => b - cur_med >= 0.05,
                 _ => mechanism == MechanismProfile::TargetSwitching && cur_med < 0.80,
@@ -913,7 +918,7 @@ fn check_switching_efficiency(
         && report.target_switching.avg_overkill_stop_delay_ms > 0.0
     {
         let ovk = report.target_switching.avg_overkill_stop_delay_ms as f64;
-        let base_ovk = median(&baseline.overkill_ms);
+        let base_ovk = baseline.metric_median(&baseline.overkill_ms);
         let triggered = match base_ovk {
             Some(b) if baseline.baseline_ready => ovk - b >= 25.0,
             _ => ovk >= 90.0,
@@ -972,6 +977,28 @@ fn check_firing_timing_and_slip(
     abstentions: &mut Vec<AbstentionNotice>,
 ) {
     let b = &report.flick_kinetics.miss_timing_breakdown;
+    let classified = |kind: &str, pct: f32, zh: &str, en: &str| {
+        let n = b.total_misses_analyzed;
+        let specific = shots.iter().filter(|s| !s.is_hit && s.miss_timing_kind == kind).count();
+        let tagged = shots.iter().filter(|s| !s.is_hit && matches!(s.miss_timing_kind.as_str(),
+            "EARLY_CLICK" | "LATE_CLICK" | "TRAJECTORY_MISS")).count();
+        let k = (f64::from(pct) * f64::from(n) / 100.0).round() as u32;
+        let export = |x: u32| 100.0 * x as f32 / n as f32;
+        let matches = |x| (export(x) - pct).abs() <= 2.0 * f32::EPSILON * pct.abs().max(1.0);
+        let count = if tagged == n as usize {
+            Some(specific as u32)
+        } else if n > 0 && k <= n && matches(k) && (k == 0 || !matches(k - 1))
+            && (k == n || !matches(k + 1)) {
+            Some(k)
+        } else { None };
+        if let Some(k) = count {
+            BilingualText::new(format!("{n} 次可判定空枪中有 {k} 次{zh}。"),
+                format!("{k} of {n} classified misses were {en}."))
+        } else {
+            BilingualText::new(format!("{n} 次可判定空枪中，记录的{zh}比例为 {pct:.1}%（未保存精确次数）。"),
+                format!("{pct:.1}% of {n} classified misses were marked {en}; exact count unavailable."))
+        }
+    };
     if b.total_misses_analyzed < config.miss_timing_min_analyzed {
         abstentions.push(AbstentionNotice {
             topic: "firing_timing".to_string(),
@@ -1043,10 +1070,7 @@ fn check_firing_timing_and_slip(
             severity: FindingSeverity::High,
             epistemic: EpistemicLevel::DirectObservation,
             priority_score: 52.0 + b.early_click_pct * 0.4,
-            headline: BilingualText::new(
-                "脱靶多发生在准星尚未进入目标时",
-                "Most analyzed misses clicked before entering the target",
-            ),
+            headline: classified("EARLY_CLICK", b.early_click_pct, "早按", "early"),
             observation: BilingualText::new(
                 format!(
                     "在可分析的 {} 次空枪中，{:.0}% 在开火后 60 ms 内才到达靶面（平均早按 {:.0} ms）。",
@@ -1093,10 +1117,7 @@ fn check_firing_timing_and_slip(
             severity: FindingSeverity::High,
             epistemic: EpistemicLevel::DirectObservation,
             priority_score: 52.0 + b.late_click_pct * 0.4,
-            headline: BilingualText::new(
-                "脱靶多发生在准星划过目标之后",
-                "Most analyzed misses clicked after passing the target",
-            ),
+            headline: classified("LATE_CLICK", b.late_click_pct, "晚按", "late"),
             observation: BilingualText::new(
                 format!(
                     "在可分析的 {} 次空枪中，{:.0}% 在开火前 60 ms 内曾经过靶面（平均晚按 {:.0} ms）。",

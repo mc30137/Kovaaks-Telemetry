@@ -2606,32 +2606,36 @@ impl KovaaksCoachApp {
                                     lang,
                                 );
                             } else {
-                                let diag_report = self.session_diagnosis.get_or_compute(
+                                if let Some(diag_report) = self.session_diagnosis.get_or_compute(
                                     base_report,
                                     self.selected_session_path.as_deref(),
                                     &self.sessions,
                                     None,
-                                );
-                                let jump_ctx = crate::gui::diagnosis_card::DiagnosisJumpContext {
-                                    report: base_report,
-                                    replay: self.current_replay.as_ref(),
-                                };
-                                let diag_action =
-                                    crate::gui::diagnosis_card::render_session_diagnosis_card(
-                                        ui,
-                                        diag_report,
-                                        lang,
-                                        Some(&jump_ctx),
-                                    );
-                                if let Some(win) = diag_action.jump_to_replay_window {
-                                    self.pending_replay_window = Some(win);
-                                }
-                                if let Some(id) = diag_action.jump_to_replay_shot {
-                                    self.pending_replay_shot = Some(id);
-                                }
-                                if let Some(id) = diag_action.jump_to_timeline_shot {
-                                    self.pending_shot_jump =
-                                        Some((id, FocusYAxisHint::TotalTimeMs));
+                                ) {
+                                    let jump_ctx = crate::gui::diagnosis_card::DiagnosisJumpContext {
+                                        report: base_report,
+                                        replay: self.current_replay.as_ref(),
+                                    };
+                                    let diag_action =
+                                        crate::gui::diagnosis_card::render_session_diagnosis_card(
+                                            ui,
+                                            diag_report,
+                                            lang,
+                                            Some(&jump_ctx),
+                                        );
+                                    if let Some(win) = diag_action.jump_to_replay_window {
+                                        self.pending_replay_window = Some(win);
+                                    }
+                                    if let Some(id) = diag_action.jump_to_replay_shot {
+                                        self.pending_replay_shot = Some(id);
+                                    }
+                                    if let Some(id) = diag_action.jump_to_timeline_shot {
+                                        self.pending_shot_jump =
+                                            Some((id, FocusYAxisHint::TotalTimeMs));
+                                    }
+                                } else {
+                                    ui.label(tr(lang, "正在核对可比历史对局…", "Checking comparable prior runs…"));
+                                    ui.ctx().request_repaint();
                                 }
                             }
                             if self.active_tab == ActiveTabId::Replay {

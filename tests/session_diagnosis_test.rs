@@ -96,7 +96,7 @@ fn validate_real_sessions_corpus_from_env() {
             Err(_) => parse_errors += 1,
         }
     }
-    reports.sort_by(|a, b| a.session_meta.timestamp_utc.cmp(&b.session_meta.timestamp_utc));
+    reports.sort_by_key(|r| kovaaks_telemetry::gui::data::parse_timestamp_utc_to_epoch_ms(&r.session_meta.timestamp_utc));
 
     let mut gate_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut mech_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -206,7 +206,7 @@ fn export_real_corpus_chinese_casebook_from_env() {
         .filter_map(|p| fs::read_to_string(p).ok())
         .filter_map(|raw| serde_json::from_str::<AiCoachSessionReport>(&raw).ok())
         .collect();
-    reports.sort_by(|a, b| a.session_meta.timestamp_utc.cmp(&b.session_meta.timestamp_utc));
+    reports.sort_by_key(|r| kovaaks_telemetry::gui::data::parse_timestamp_utc_to_epoch_ms(&r.session_meta.timestamp_utc));
 
     let mut success_cases = Vec::new();
     let mut borderline_cases = Vec::new();

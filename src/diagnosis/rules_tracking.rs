@@ -8,7 +8,6 @@ use super::schema::{
     DiagnosisFinding, EpistemicLevel, FindingPolarity, FindingSeverity, MechanismProfile,
     MetricTrace, TimeRangeSec,
 };
-use super::stats::median;
 
 /// 评估连续跟枪相关规则（光束转火或无 sustained tracking 的局不适用）
 pub fn evaluate_tracking_rules(
@@ -96,7 +95,7 @@ fn check_velocity_bias(
                         metric_key: "velocity_gain_mean".to_string(),
                         label: BilingualText::new("稳态速度增益", "Mean velocity gain"),
                         observed_value: gain,
-                        baseline_value: median(&baseline.velocity_gains),
+                        baseline_value: baseline.metric_median(&baseline.velocity_gains),
                         unit: "ratio".to_string(),
                         sample_size: ta.exit_count,
                         time_range: None,
@@ -155,7 +154,7 @@ fn check_velocity_bias(
                         metric_key: "velocity_gain_mean".to_string(),
                         label: BilingualText::new("稳态速度增益", "Mean velocity gain"),
                         observed_value: gain,
-                        baseline_value: median(&baseline.velocity_gains),
+                        baseline_value: baseline.metric_median(&baseline.velocity_gains),
                         unit: "ratio".to_string(),
                         sample_size: ta.exit_count,
                         time_range: None,
@@ -245,7 +244,7 @@ fn check_velocity_bias(
                     metric_key: "velocity_gain_mean_legacy".to_string(),
                     label: BilingualText::new("稳态速度增益（旧版）", "Velocity gain (legacy)"),
                     observed_value: gain,
-                    baseline_value: median(&baseline.velocity_gains),
+                    baseline_value: baseline.metric_median(&baseline.velocity_gains),
                     unit: "ratio".to_string(),
                     sample_size: 1,
                     time_range: None,
@@ -274,7 +273,7 @@ fn check_reacquisition_and_reversals(
 ) {
     if ta.reacquisition_count >= config.tracking_min_reacq_count && ta.avg_reacquisition_ms > 0.0 {
         let cur = ta.avg_reacquisition_ms as f64;
-        let base = median(&baseline.reacquisition_ms);
+        let base = baseline.metric_median(&baseline.reacquisition_ms);
         let slow = match base {
             Some(b) if baseline.baseline_ready => cur - b >= 40.0,
             _ => cur >= 280.0,
@@ -335,7 +334,7 @@ fn check_reacquisition_and_reversals(
         && ta.reversal_reaction_latency_ms_avg > 0.0
     {
         let cur = ta.reversal_reaction_latency_ms_avg as f64;
-        let base = median(&baseline.reversal_latencies_ms);
+        let base = baseline.metric_median(&baseline.reversal_latencies_ms);
         if let Some(b) = base.filter(|_| baseline.baseline_ready) {
             if cur - b >= 25.0 {
                 findings.push(DiagnosisFinding {
@@ -525,7 +524,7 @@ fn check_edge_hugging(
         return;
     }
     let core_share = 100.0 * ta.core_tracking_pct as f64 / on_sum as f64;
-    let base_share = median(&baseline.core_shares);
+    let base_share = baseline.metric_median(&baseline.core_shares);
     let edge_issue = match base_share {
         Some(b) if baseline.baseline_ready => b - core_share >= 8.0,
         _ => core_share < 45.0,
@@ -588,8 +587,8 @@ fn check_tracking_strength(
     let tot = ta.time_on_target_pct as f64;
     let streak = ta.max_on_target_streak_ms as f64;
     if let (Some(base_tot), Some(base_streak)) = (
-        median(&baseline.tracking_tots).filter(|_| baseline.baseline_ready),
-        median(&baseline.max_streaks_ms).filter(|_| baseline.baseline_ready),
+        baseline.metric_median(&baseline.tracking_tots).filter(|_| baseline.baseline_ready),
+        baseline.metric_median(&baseline.max_streaks_ms).filter(|_| baseline.baseline_ready),
     ) {
         if tot - base_tot >= 4.0 || (base_streak > 100.0 && streak >= base_streak * 1.25) {
             findings.push(DiagnosisFinding {
@@ -620,7 +619,7 @@ fn check_tracking_strength(
                     observed_value: tot,
                     baseline_value: Some(base_tot),
                     unit: "%".to_string(),
-                    sample_size: baseline.comparable_count as u32,
+                    sample_size: baseline.tracking_tots.len() as u32,
                     time_range: None,
                     example_shot_ids: Vec::new(),
                 }],
