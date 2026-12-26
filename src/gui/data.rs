@@ -6,8 +6,9 @@
 
 mod aggregation;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -459,39 +460,264 @@ struct LightTargetSwitching {
 // 历史目录扫描、时间戳归一化与统计口径判定
 // ============================================================================
 
-pub(crate) fn scan_sessions_recursive_one_level(root: &Path, out: &mut Vec<SessionSummaryEntry>) {
-    let Ok(read_dir) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in read_dir.flatten() {
+// 与 coach_export/ledger.rs 一致。旧报告没有固定前缀、日期目录或版本号。
+fn is_report_candidate(path: &Path) -> bool {
+    let Some(name) = path.file_name() else { return false };
+    const REPLAY: &[u8] = b".replay.json";
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        && !name.eq_ignore_ascii_case("manifest.json")
+        && !name.as_encoded_bytes().last_chunk::<{ REPLAY.len() }>()
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(REPLAY))
+}
+
+type FileChange = (u128, SystemTime);
+
+// Windows 目录枚举的普通 Metadata 没有文件 ID 和 ChangeTime。按目录批量补取，
+// 避免逐文件开句柄，也能辨别保留 mtime 的外部编辑和同名替换（包括 NTFS 创建时间隧道）。
+#[cfg(windows)]
+fn directory_changes(root: &Path) -> HashMap<std::ffi::OsString, FileChange> {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: *mut c_void, class: i32, buffer: *mut c_void, size: u32,
+        ) -> i32;
+    }
+    const FILE_LIST_DIRECTORY: u32 = 1;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+    const FILE_ID_EXTD_DIRECTORY_INFO: i32 = 19;
+    const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let mut changes = HashMap::new();
+    let Ok(dir) = fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)
+    else { return changes };
+
+    #[repr(align(8))]
+    struct Buffer([u8; 32768]);
+    let mut buf = Buffer([0; 32768]);
+    loop {
+        // SAFETY: dir 在同步调用期间保持打开，缓冲区按 8 字节对齐，长度按字节传入。
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(), FILE_ID_EXTD_DIRECTORY_INFO,
+                buf.0.as_mut_ptr().cast(), buf.0.len() as u32,
+            )
+        };
+        if ok == 0 { break; }
+        // FILE_ID_EXTD_DIR_INFO 的固定头为 88 字节，后接非 NUL 结尾的 UTF-16 文件名。
+        let mut row = &buf.0[..];
+        while row.len() >= 88 {
+            let next = u32::from_le_bytes(row[..4].try_into().unwrap()) as usize;
+            let ticks = u64::from_le_bytes(row[32..40].try_into().unwrap());
+            let len = u32::from_le_bytes(row[60..64].try_into().unwrap()) as usize;
+            let id = u128::from_le_bytes(row[72..88].try_into().unwrap());
+            let Some(bytes) = row[88..].get(..len) else { return changes };
+            if id != 0 && ticks >= UNIX_EPOCH_TICKS && len.is_multiple_of(2) {
+                let elapsed = ticks - UNIX_EPOCH_TICKS;
+                let changed = SystemTime::UNIX_EPOCH + std::time::Duration::new(
+                    elapsed / 10_000_000, (elapsed % 10_000_000) as u32 * 100,
+                );
+                let wide: Vec<_> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&b| u16::from_le_bytes(b))
+                    .collect();
+                changes.insert(OsString::from_wide(&wide), (id, changed));
+            }
+            if next == 0 { break; }
+            if next < 88 + len || next > row.len() { return changes; }
+            row = &row[next..];
+        }
+    }
+    changes
+}
+
+fn visit_session_files(
+    root: &Path,
+    descend: bool,
+    cached: bool,
+    visit: &mut impl FnMut(PathBuf, ReportStamp),
+) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    #[cfg(windows)]
+    let mut changes = None;
+    for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            // 扫描一层子目录（如 output/sessions/2026-11-21/*.json）
-            if let Ok(sub_dir) = fs::read_dir(&path) {
-                for sub_entry in sub_dir.flatten() {
-                    let sub_path = sub_entry.path();
-                    if is_json_file(&sub_path) {
-                        if let Some(item) = parse_session_summary(&sub_path) {
-                            out.push(item);
-                        }
-                    }
-                }
-            }
-        } else if is_json_file(&path) {
-            if let Some(item) = parse_session_summary(&path) {
-                out.push(item);
-            }
+        let candidate = is_report_candidate(&path);
+        if !candidate && (!descend || entry.file_type().is_ok_and(|kind| kind.is_file())) {
+            continue;
+        }
+        // Windows 的 DirEntry 元数据来自目录枚举。链接仍按原语义跟随目标。
+        let Ok(mut meta) = entry.metadata() else { continue };
+        let link = meta.is_symlink();
+        if link {
+            let Ok(target) = fs::metadata(&path) else { continue };
+            meta = target;
+        }
+        if descend && meta.is_dir() {
+            visit_session_files(&path, false, cached, visit);
+        } else if meta.is_file() && candidate {
+            #[cfg(windows)]
+            let change = if cached && !link {
+                changes.get_or_insert_with(|| directory_changes(root))
+                    .get(path.file_name().unwrap()).copied()
+            } else { None };
+            #[cfg(unix)]
+            let change = {
+                use std::os::unix::fs::MetadataExt;
+                let id = (u128::from(meta.dev()) << 64) | u128::from(meta.ino());
+                u64::try_from(meta.ctime()).ok().map(|secs| {
+                    (id, SystemTime::UNIX_EPOCH + std::time::Duration::new(secs, meta.ctime_nsec() as u32))
+                })
+            };
+            #[cfg(not(any(unix, windows)))]
+            let change = None;
+            visit(path, ReportStamp {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                created: meta.created().ok(),
+                change,
+            });
         }
     }
 }
 
-fn is_json_file(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("json"))
-            .unwrap_or(false)
+#[cfg_attr(not(test), allow(dead_code))] // 保留无状态冷扫入口
+pub(crate) fn scan_sessions_recursive_one_level(root: &Path, out: &mut Vec<SessionSummaryEntry>) {
+    visit_session_files(root, true, false, &mut |path, stamp| {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Some(item) = parse_session_header(&path, &raw, stamp.modified) {
+                out.push(item);
+            }
+        }
+    });
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+struct ReportStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    change: Option<FileChange>,
+}
+
+impl ReportStamp {
+    fn settled(self, now: SystemTime) -> bool {
+        // 粗粒度时钟可能把连续覆写记在同一刻。两次扫描均须离开写入窗口，
+        // 否则跨过窗口后的首次刷新仍可能命中窗口内的陈旧内容。
+        let (Some(modified), Some((_, changed))) = (self.modified, self.change) else {
+            return false;
+        };
+        // 即使手动恢复旧 mtime，仍需等 ChangeTime 跨过系统时钟 tick。
+        [modified, changed].into_iter().all(|time| {
+            let coarse = time.duration_since(SystemTime::UNIX_EPOCH)
+                .is_ok_and(|d| d.subsec_nanos() % 10_000_000 == 0);
+            let guard = std::time::Duration::from_millis(if coarse { 2000 } else { 32 });
+            now.duration_since(time).is_ok_and(|age| age >= guard)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedReport {
+    stamp: ReportStamp,
+    settled: bool,
+    content_hash: u64,
+    report_streak: f32,
+    position: usize,
+}
+
+/// 只保存上一轮成功解析的索引。摘要所有权留给 App，避免常驻第二份万局字符串。
+#[derive(Default)]
+pub(crate) struct SessionScanCache {
+    reports: HashMap<PathBuf, CachedReport>,
+    #[cfg(test)]
+    pub(crate) hits: usize,
+}
+
+impl SessionScanCache {
+    pub(crate) fn refresh(&mut self, root: &Path, save_dir: &Path, sessions: &mut Vec<SessionSummaryEntry>) {
+        let now = SystemTime::now();
+        let mut old: Vec<_> = std::mem::take(sessions).into_iter().map(Some).collect();
+        let previous = std::mem::take(&mut self.reports);
+        self.reports.reserve(previous.len());
+        sessions.reserve(old.len());
+        #[cfg(test)]
+        { self.hits = 0; }
+
+        let mut scan = |dir: &Path| {
+            let before = sessions.len();
+            visit_session_files(dir, true, true, &mut |path, stamp| {
+                let settled = stamp.settled(now);
+                let hit = previous.get(&path)
+                    .filter(|c| settled && c.settled && c.stamp == stamp)
+                    .and_then(|c| Some((c, old.get_mut(c.position)?.take()?)))
+                    .filter(|(_, entry)| entry.path == path);
+                if let Some((cached, mut entry)) = hit {
+                    // UI 可能已从回放懒回填这一项；冷扫只取主报告中的原值。
+                    entry.max_on_target_streak_ms = cached.report_streak;
+                    sessions.push(entry);
+                    self.reports.insert(path, *cached);
+                    #[cfg(test)]
+                    { self.hits += 1; }
+                    return;
+                }
+                let Ok(raw) = fs::read_to_string(&path) else { return };
+                let Some(entry) = parse_session_header(&path, &raw, stamp.modified) else { return };
+                self.reports.insert(path, CachedReport {
+                    stamp,
+                    settled: settled && raw.len() as u64 == stamp.len,
+                    content_hash: super::diagnosis_card::hash_file_bytes(raw.as_bytes()),
+                    report_streak: entry.max_on_target_streak_ms,
+                    position: 0,
+                });
+                sessions.push(entry);
+            });
+            sessions.len() - before
+        };
+        // 兼容自定义保存目录。主目录有报告时不合并旧目录或 AI Coach 导出副本。
+        if scan(root) == 0 && save_dir != root {
+            if let Ok(entries) = fs::read_dir(save_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if !name.eq_ignore_ascii_case("AI Coach") && !name.eq_ignore_ascii_case("sessions")
+                        && !entry.file_type().is_ok_and(|t| t.is_file())
+                    {
+                        scan(&entry.path());
+                    }
+                }
+            }
+        }
+        sessions.sort_by(|a, b| {
+            b.epoch_ms.cmp(&a.epoch_ms)
+                .then_with(|| b.modified_epoch_secs.cmp(&a.modified_epoch_secs))
+                .then_with(|| b.file_name.cmp(&a.file_name))
+        });
+        for (position, entry) in sessions.iter().enumerate() {
+            self.reports.get_mut(&entry.path).unwrap().position = position;
+        }
+    }
+
+    /// 顺序、完整路径、枚举属性和报告内容均参与失效。签名仅用于本进程的代际比较。
+    pub(crate) fn signature(&self, sessions: &[SessionSummaryEntry]) -> u64 {
+        let mut h = DefaultHasher::new();
+        sessions.len().hash(&mut h);
+        for entry in sessions {
+            let Some(report) = self.reports.get(&entry.path) else {
+                // 非本轮扫描产生的列表没有可复用的属性。
+                return super::diagnosis_card::compute_sessions_index_signature(sessions);
+            };
+            entry.path.hash(&mut h);
+            report.stamp.hash(&mut h);
+            report.content_hash.hash(&mut h);
+        }
+        h.finish()
+    }
 }
 
 /// 判定坐标系是否为 RawInput 离线历史回填（无 3D 靶点坐标，u/v/r 全 0）
@@ -870,16 +1096,19 @@ pub(crate) fn today_local_ymd() -> (i64, u32, u32) {
     (y, m, d)
 }
 
+#[cfg(test)]
 fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
     let raw = fs::read_to_string(path).ok()?;
-    let hdr: LightReportHeader = serde_json::from_str(&raw).ok()?;
+    parse_session_header(path, &raw, fs::metadata(path).and_then(|m| m.modified()).ok())
+}
+
+fn parse_session_header(path: &Path, raw: &str, modified: Option<SystemTime>) -> Option<SessionSummaryEntry> {
+    let hdr: LightReportHeader = serde_json::from_str(raw).ok()?;
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let modified_epoch_secs = fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
+    let modified_epoch_secs = modified
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
@@ -1588,7 +1817,11 @@ pub(crate) fn opening_baseline_compensation(report: &AiCoachSessionReport) -> Op
 
 /// 归一化练习项目名（去除 `(Live Capture)` 后缀并转小写，用于聚合匹配同一训练场景）
 pub(crate) fn normalize_scenario_key(name: &str) -> String {
-    name.replace("(Live Capture)", "").trim().to_lowercase()
+    if name.contains("(Live Capture)") {
+        name.replace("(Live Capture)", "").trim().to_lowercase()
+    } else {
+        name.trim().to_lowercase()
+    }
 }
 
 /// 解析合法的 `YYYY-MM-DD` 前缀（需满 10 字节且第 4/7 位为 `-`，其余为数字）

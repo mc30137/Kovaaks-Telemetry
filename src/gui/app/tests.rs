@@ -3910,6 +3910,121 @@ fn tray_no_activate_wake_keeps_wave4f_first_time_reveal_suspended() {
 }
 
 #[test]
+fn refresh_cache_filters_only_reserved_names_and_keeps_legacy_fallback() {
+    let temp = crate::temp_util::StagingTempDir::with_prefix("kt-scan-").unwrap();
+    let root = temp.path();
+    let sessions = root.join("sessions");
+    let day = sessions.join("2026-12-26");
+    let deeper = day.join("nested");
+    let fallback = root.join("legacy");
+    let coach = root.join("AI Coach");
+    for dir in [&deeper, &fallback, &coach] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let legacy = br#"{"session_meta":{"scenario_name":"Old","timestamp_utc":"1795372990000",
+        "integrity_check":{"official_score":5}},
+        "overall_summary":{"accuracy_pct":42,"kills_total":2,"avg_ttk_ms":500}}"#;
+    // 即使内容能被解析成报告，也只有两类保留名及超深目录应被排除。
+    for path in [
+        sessions.join("MaNiFeSt.JsOn"), sessions.join("foo.REPLAY.JSON"),
+        day.join("manifest.json"), day.join("abc.replay.json"),
+        deeper.join("hidden.json"), coach.join("export.json"), fallback.join("old.json"),
+    ] {
+        fs::write(path, legacy).unwrap();
+    }
+    let mut cache = SessionScanCache::default();
+    let mut rows = Vec::new();
+    cache.refresh(&sessions, root, &mut rows);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, fallback.join("old.json"));
+    for path in [sessions.join("replay.JSON"), day.join("old.replay.copy.json")] {
+        fs::write(path, legacy).unwrap();
+    }
+    let mut cold = Vec::new();
+    crate::gui::data::scan_sessions_recursive_one_level(&sessions, &mut cold);
+    cache.refresh(&sessions, root, &mut rows);
+    assert_eq!(cold.len(), 2);
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(cold.iter().any(|c| c.path == row.path));
+        assert_eq!(row.epoch_ms, 1_795_372_990_000);
+        assert_eq!(row.official_score, 5.);
+    }
+}
+
+#[test]
+fn refresh_cache_reuses_stable_reports_and_invalidates_replacements() {
+    let temp = crate::temp_util::StagingTempDir::with_prefix("kt-cache-").unwrap();
+    let dir = temp.path();
+    let path = b7_write_session(dir, "场景", 81., false);
+    let mut cache = SessionScanCache::default();
+    let mut rows = Vec::new();
+    let set_time = |p: &Path, t| {
+        fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    };
+    let old = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    set_time(&path, old);
+    std::thread::sleep(Duration::from_millis(40)); // 让 ChangeTime 越过 32ms 写入保护窗
+    cache.refresh(dir, dir, &mut rows);
+    let signature = cache.signature(&rows);
+    rows[0].max_on_target_streak_ms = 99.; // 回放懒回填不能污染原始摘要
+    cache.refresh(dir, dir, &mut rows);
+    assert_eq!(cache.hits, 1);
+    assert_eq!(cache.signature(&rows), signature);
+    assert_eq!(rows[0].max_on_target_streak_ms, 0.);
+
+    let size = fs::metadata(&path).unwrap().len();
+    std::thread::sleep(Duration::from_millis(40)); // 跨过系统时钟 tick 后强制恢复旧 mtime
+    b7_write_session(dir, "场景", 82., false);
+    set_time(&path, old);
+    assert_eq!(fs::metadata(&path).unwrap().len(), size);
+    cache.refresh(dir, dir, &mut rows);
+    assert_eq!(rows[0].accuracy_pct, 82.);
+    assert_ne!(cache.signature(&rows), signature);
+
+    fs::remove_file(&path).unwrap();
+    b7_write_session(dir, "场景", 83., false);
+    set_time(&path, old);
+    cache.refresh(dir, dir, &mut rows);
+    assert_eq!(rows[0].accuracy_pct, 83.);
+    let renamed = dir.join("moved.json");
+    fs::rename(&path, &renamed).unwrap();
+    cache.refresh(dir, dir, &mut rows);
+    assert_eq!(rows[0].path, renamed);
+    assert_eq!(rows[0].file_name, "moved.json");
+    let valid = fs::read(&renamed).unwrap();
+    fs::write(&renamed, b"{").unwrap();
+    cache.refresh(dir, dir, &mut rows);
+    assert!(rows.is_empty());
+    fs::write(&renamed, valid).unwrap();
+    set_time(&renamed, old);
+    cache.refresh(dir, dir, &mut rows);
+    assert_eq!(rows[0].accuracy_pct, 83.);
+    assert_eq!(cache.hits, 0);
+    fs::remove_file(&renamed).unwrap();
+    cache.refresh(dir, dir, &mut rows);
+    assert!(rows.is_empty());
+}
+
+#[test]
+fn refresh_cache_recent_same_size_overwrite_and_directory_switch() {
+    let a = crate::temp_util::StagingTempDir::with_prefix("kt-first-").unwrap();
+    let b = crate::temp_util::StagingTempDir::with_prefix("kt-other-").unwrap();
+    let mut cache = SessionScanCache::default();
+    let mut rows = Vec::new();
+    let stamp = UNIX_EPOCH + Duration::from_secs(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
+    for (dir, accuracy) in [(a.path(), 80.), (a.path(), 81.), (b.path(), 82.), (a.path(), 81.)] {
+        let path = b7_write_session(dir, "same", accuracy, false);
+        fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+        cache.refresh(dir, dir, &mut rows);
+        assert_eq!(cache.hits, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, path);
+        assert_eq!(rows[0].accuracy_pct, accuracy);
+    }
+}
+
+#[test]
 fn same_path_overwrite_invalidates_session_diagnosis_cache_and_reloads_report() {
     let sessions_dir = std::env::temp_dir().join(format!(
         "kovaaks_diag_overwrite_{}",

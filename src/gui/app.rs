@@ -46,7 +46,7 @@ use crate::gui::data::{
     format_timestamp_short, has_shot_events, has_smoothness_metrics, is_beam_batched_session,
     is_beam_tick_session, is_continuous_beam_tracking, is_legacy_beam_false_kill_sample,
     kpi_metric_mode, load_and_aggregate_same_scenario,
-    normalize_scenario_key, opening_baseline_compensation, scan_sessions_recursive_one_level,
+    normalize_scenario_key, opening_baseline_compensation, SessionScanCache,
     ttk_sample_valid, AggregatedSessionView, KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
     SessionSummaryEntry,
 };
@@ -360,6 +360,7 @@ pub struct KovaaksCoachApp {
     aggregated_cache_key: Option<String>,
 
     sessions: Vec<SessionSummaryEntry>,
+    session_scan_cache: SessionScanCache,
     sessions_index_signature: u64,
     sessions_index_gen: u64,
     sessions_refresh_seq: u64,
@@ -818,6 +819,7 @@ impl KovaaksCoachApp {
             aggregated_view: None,
             aggregated_cache_key: None,
             sessions: Vec::new(),
+            session_scan_cache: SessionScanCache::default(),
             sessions_index_signature: 0,
             sessions_index_gen: 0,
             sessions_refresh_seq: 0,
@@ -1519,40 +1521,17 @@ impl KovaaksCoachApp {
     }
 
     fn refresh_sessions(&mut self) {
-        let mut entries = Vec::new();
-        scan_sessions_recursive_one_level(&self.sessions_dir, &mut entries);
-        // 兼容用户选择已有直接存放日期目录/JSON的自定义路径（跳过 ai coach 目录）
-        if entries.is_empty() && self.data_save_dir != self.sessions_dir {
-            if let Ok(rd) = fs::read_dir(&self.data_save_dir) {
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-                    if name.eq_ignore_ascii_case("AI Coach")
-                        || name.eq_ignore_ascii_case("sessions")
-                    {
-                        continue;
-                    }
-                    if p.is_dir() {
-                        scan_sessions_recursive_one_level(&p, &mut entries);
-                    }
-                }
-            }
-        }
-        // 任务包 C：按统一解析出的 Unix 毫秒时间戳 epoch_ms 降序排列（最新在最前），
-        // 彻底解决新 ISO-8601 字符串 ("2026-11-22T...") 与旧毫秒数字串 ("1795372990000") 混排错乱问题。
-        entries.sort_by(|a, b| {
-            b.epoch_ms
-                .cmp(&a.epoch_ms)
-                .then_with(|| b.modified_epoch_secs.cmp(&a.modified_epoch_secs))
-                .then_with(|| b.file_name.cmp(&a.file_name))
-        });
-        self.sessions = entries;
+        self.session_scan_cache.refresh(&self.sessions_dir, &self.data_save_dir, &mut self.sessions);
         self.sessions_refresh_seq = self.sessions_refresh_seq.wrapping_add(1);
-        let new_sig = crate::gui::diagnosis_card::compute_sessions_index_signature(&self.sessions);
+        let new_sig = self.session_scan_cache.signature(&self.sessions);
         let current_changed = self
             .selected_session_path
             .as_deref()
             .is_some_and(|p| self.selected_session_changed_on_disk(p));
+        if !current_changed {
+            // 已核对选中局的完整内容，reconcile_history_selection 无需再读一遍。
+            self.loaded_session_refresh_seq = self.sessions_refresh_seq;
+        }
         if new_sig != self.sessions_index_signature || current_changed || self.sessions_index_gen == 0
         {
             self.sessions_index_signature = new_sig;
@@ -1660,28 +1639,28 @@ impl KovaaksCoachApp {
                 .find(|r| matches!(&r.id, RunId::Telemetry(rp) if rp == p))
                 .map(|r| r.id.clone())
         });
-        let by_scenario = self
+        let by_scenario = || self
             .history_shell
             .active_scenario_key
             .as_ref()
             .and_then(|key| {
-                let same: Vec<&HistoryRunRow> = self
+                let mut same = self
                     .history_rows
                     .iter()
-                    .filter(|r| &r.scenario_key == key)
-                    .collect();
-                same.iter()
+                    .filter(|r| &r.scenario_key == key);
+                let first = same.clone().next();
+                same
                     .find(|r| matches!(r.id, RunId::Telemetry(_)))
-                    .or_else(|| same.first())
+                    .or(first)
                     .map(|r| r.id.clone())
             });
-        let first_any = self
+        let first_any = || self
             .history_rows
             .iter()
             .find(|r| matches!(r.id, RunId::Telemetry(_)))
             .or_else(|| self.history_rows.first())
             .map(|r| r.id.clone());
-        if let Some(fallback) = by_loaded.or(by_scenario).or(first_any) {
+        if let Some(fallback) = by_loaded.or_else(by_scenario).or_else(first_any) {
             self.select_history_run(fallback);
         }
     }

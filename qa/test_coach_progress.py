@@ -115,6 +115,49 @@ class ProgressTests(unittest.TestCase):
         coach.mark_analyzed_state(["C"], 3000)
         self.assertEqual(self.pending(), ["A", "B"])
 
+    def test_pending_closed_windows_match_full_scan_in_input_order(self):
+        times = [94001, 14000, 30000, 46000, 30000, 54000, 66000, 85999, 500, 100]
+        runs = [dict(run_key=str(i), scenario=" S ", window_start_epoch_ms=t)
+                for i, t in enumerate(times)]
+        runs.append(dict(run_key="other", scenario="T", window_start_epoch_ms=14000))
+        starts = [10000, 30000, 50000, 70000, 90000, 10000, 4100]
+        state = {"route3_reviewed_starts": {"s": starts, "absent": [1]},
+                 "legacy_analyzed_through_ms": 100, "history_keys": ["3"]}
+        done = set(state["history_keys"])
+        for start in starts:
+            candidates = [r for r in runs if r["scenario"].strip().lower() == "s"
+                          and abs(r["window_start_epoch_ms"] - start) <= 4000]
+            if len(candidates) == 1:
+                done.add(candidates[0]["run_key"])
+        expected = [r for r in runs if r["window_start_epoch_ms"] > 100 and r["run_key"] not in done]
+        original = list(runs)
+        self.assertEqual(coach.pending_runs(runs, state, 999999), expected)
+        self.assertEqual(runs, original)
+
+    def test_route3_index_requires_both_directions_and_preserves_legacy_keys(self):
+        root, folder, _, runs, keys = self._make_r3_fixture()
+        target = dict(runs[1])  # 缺帧局，目标可为值相等的副本
+        target["window_start_epoch_ms"] += 4000
+        all_runs = [dict(target), runs[0]]
+
+        def unmarked(ledger=()):
+            return coach._find_unmarked_route3_keys_for_runs([target], all_runs, set(ledger))
+
+        with patch.object(coach, "_route3_session_dirs", return_value=[str(root / "sessions")]):
+            self.assertEqual(unmarked(), [keys[1]])
+            self.assertEqual(unmarked(["r2.json"]), [])
+            self.assertEqual(unmarked(["2026-12-24/r2.json"]), [keys[1]])
+            all_runs.append(dict(target, run_key="unreviewed"))
+            self.assertEqual(unmarked(), [])  # 未复盘局也参与歧义判定
+            all_runs.pop()
+            all_runs[0]["source"] = "different"
+            self.assertEqual(unmarked(), [])
+            all_runs[0] = dict(target)
+            other_day = folder.parent / "2026-12-24"
+            other_day.mkdir()
+            (other_day / "r2.json").write_bytes((folder / "r2.json").read_bytes())
+            self.assertEqual(unmarked(), [])  # 两天的同名报告不能合成一个键
+
     def _make_r3_fixture(self):
         root = Path(coach.STATE_FILE).parent
         sessions_dir = root / "sessions" / "2026-12-25"

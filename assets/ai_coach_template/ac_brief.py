@@ -30,6 +30,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -166,20 +167,39 @@ def save_state(state: Dict[str, Any]) -> None:
 RUN_MATCH_MS = 4000
 
 
+def _run_time_index(runs, scenarios):
+    """只为待核对的场景排序。保留重复时间戳，不能让歧义局变成唯一匹配。"""
+    groups = {}
+    for run in runs:
+        scenario = (run.get("scenario") or "").strip().lower()
+        if scenario in scenarios and run.get("window_start_epoch_ms") is not None:
+            groups.setdefault(scenario, []).append(run)
+    index = {}
+    for scenario, group in groups.items():
+        group.sort(key=lambda r: r["window_start_epoch_ms"])
+        index[scenario] = ([r["window_start_epoch_ms"] for r in group], group)
+    return index
+
+
+def _unique_run_in_window(index, scenario, start):
+    times, group = index.get(scenario, ((), ()))
+    lo = bisect_left(times, start - RUN_MATCH_MS)
+    hi = bisect_right(times, start + RUN_MATCH_MS)
+    return group[lo] if hi == lo + 1 else None
+
+
 def pending_runs(runs, st, last_ts):
     """迁移时保留旧版截止点，此后按逐局记录筛选，允许倒序或跨场景复盘。"""
     floor = st.get("legacy_analyzed_through_ms", last_ts) or 0
     done = set(st.get("history_keys", []))
     # Route 3 与全源列表的起始时间可能有秒级差异，沿用 sources 的同场景合并容差。
-    by_scenario = {}
-    for run in runs:
-        by_scenario.setdefault((run.get("scenario") or "").strip().lower(), []).append(run)
-    for scenario, starts in st.get("route3_reviewed_starts", {}).items():
-        group = by_scenario.get(scenario, [])
+    reviewed = st.get("route3_reviewed_starts", {})
+    index = _run_time_index(runs, reviewed) if reviewed else {}
+    for scenario, starts in reviewed.items():
         for start in starts:
-            matches = [r for r in group if abs(r["window_start_epoch_ms"] - start) <= RUN_MATCH_MS]
-            if len(matches) == 1:
-                done.add(matches[0]["run_key"])
+            match = _unique_run_in_window(index, scenario, start)
+            if match is not None:
+                done.add(match["run_key"])
     return [r for r in runs if r["window_start_epoch_ms"] > floor and r["run_key"] not in done]
 
 
@@ -1156,20 +1176,17 @@ def _find_unmarked_route3_keys_for_runs(
         state = read_coach_state()
         analyzed_keys = {_ledger_key(key) for key in state.get("analyzed", {})}
 
-    target_by_scenario: Dict[str, List[Dict[str, Any]]] = {}
+    # 仅在相同时间戳内做原有的整条记录相等检查，兼容传入副本和重复 run_key。
+    target_by_scenario: Dict[str, Dict[int, List[Dict[str, Any]]]] = {}
     for run in matches:
         scen = (run.get("scenario") or "").strip().lower()
         w0 = run.get("window_start_epoch_ms")
         if scen and w0 is not None:
-            target_by_scenario.setdefault(scen, []).append(run)
+            target_by_scenario.setdefault(scen, {}).setdefault(w0, []).append(run)
     if not target_by_scenario:
         return []
 
-    all_by_scenario: Dict[str, List[Dict[str, Any]]] = {}
-    for run in all_runs:
-        scen = (run.get("scenario") or "").strip().lower()
-        if scen in target_by_scenario and run.get("window_start_epoch_ms") is not None:
-            all_by_scenario.setdefault(scen, []).append(run)
+    index = _run_time_index(all_runs, target_by_scenario)
 
     keys_by_run: Dict[Any, set] = {}
     for fp, data in _iter_route3_reports(_route3_session_dirs()):
@@ -1182,15 +1199,11 @@ def _find_unmarked_route3_keys_for_runs(
         start_ms = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
         if not start_ms:
             continue
-        all_candidates = [
-            r for r in all_by_scenario.get(scen, [])
-            if abs(r["window_start_epoch_ms"] - start_ms) <= RUN_MATCH_MS
-        ]
-        if len(all_candidates) != 1:
+        matched_run = _unique_run_in_window(index, scen, start_ms)
+        if matched_run is None:
             continue
-        matched_run = all_candidates[0]
         rk = matched_run.get("run_key")
-        if not rk or matched_run not in target_by_scenario[scen]:
+        if not rk or matched_run not in target_by_scenario[scen].get(matched_run["window_start_epoch_ms"], ()):
             continue
         skey = _route3_session_key(fp, data)
         keys_by_run.setdefault(rk, set()).add(skey)

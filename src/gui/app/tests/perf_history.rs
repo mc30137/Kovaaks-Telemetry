@@ -1,6 +1,7 @@
 //! 仅由 --ignored 单线程调用。路径、局名、分数、用户设置和截图均不进入结果。
 //! 每个实例独立 egui 上下文，走生产 update_ui 与三角化，不含窗口、交换链、GPU。
 use super::*;
+use crate::gui::data::scan_sessions_recursive_one_level;
 use crate::temp_util::StagingTempDir;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -127,16 +128,23 @@ fn generate(sessions: &Path, n: usize) -> u64 {
     bytes
 }
 
-/// 将扫描、文件签名和合并行各自拆开计时。三者是独立复测，不能相加替代总耗时。
+/// init_ms 包含首次建缓存，refresh_ms 为完整热刷新（含近期文件复核），scan_ms 保持无缓存。
+/// signature_ms 保留旧版逐路径 stat 对照，cached_signature_ms 复测生产内存签名。
+/// 各项独立复测，不能相加替代总耗时。
 fn index(app: &mut KovaaksCoachApp, m: &mut Metrics) {
     let n = app.sessions.len();
     for _ in 0..2 {
         timed(m, "refresh_ms", || app.refresh_sessions());
         assert_eq!(app.sessions.len(), n);
+        m.entry("refresh_cache_hits").or_default().push(app.session_scan_cache.hits as f64);
         timed(m, "scan_ms", || scan(&app.sessions_dir, n));
         timed(m, "signature_ms", || {
             crate::gui::diagnosis_card::compute_sessions_index_signature(&app.sessions)
         });
+        let sig = timed(m, "cached_signature_ms", || {
+            app.session_scan_cache.signature(&app.sessions)
+        });
+        assert_eq!(sig, app.sessions_index_signature);
         timed(m, "rebuild_ms", || app.rebuild_history_rows());
         assert_eq!(app.history_rows.len(), n);
     }
