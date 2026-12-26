@@ -123,6 +123,6 @@ class UpgradeTests(unittest.TestCase):
 
     def test_playlist_name_guard_on_old_and_new_python(self):
         coach._validate_playlist_name("Aim Practice 03")
-        for name in ("CON", "nul.txt", "COM1", "LPT²", "A/B", "A\\B", "x:y", "bad.", "..", "trailing "):
+        for name in ("CON", "nul.txt", "CON .txt", "COM1", "COM¹", "LPT²", "LPT³.json", "A/B", "A\\B", "x:y", "bad.", "..", "trailing "):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 coach._validate_playlist_name(name)
