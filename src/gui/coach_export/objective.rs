@@ -29,7 +29,7 @@ pub(super) fn web_ai_coach_prompt_text(lang: UiLang) -> &'static str {
             "1. 跟靶分析适用时看在靶率、速度增益、折返延迟、稳态 RMSE 与平滑度。增益是同向角速度比，不能判断超前或滞后。增益为 0 且无四分位、折返延迟为 0 均表示缺少样本。光束局不看点击指标；光束转火看停火迟滞与平滑度，不把 0 击杀 TTK 当作缺陷。\n",
             "2. 非光束点击、动态点射或转火，即使有跟靶段，仍应分析反应时间四段漏斗（TTFM / 主拉枪 / 微调 / 扳机确认）、首落点一步到位率/过冲率/不足率、点击前 12ms 牵拉方向与幅度、路径效率与五环/四象限落点重心。\n",
             "3. 坐标系与字段口径防护：若 `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`，说明无 3D 靶点坐标，请勿解读五环、四象限或质心；`raw_input_rate_hz = 0` 仅表示 RawInput 静止或未计数，连续光束跟靶局中 `shot_events` 为空属正常协议口径，均不代表数据损坏。\n",
-            "4. 请按「核心优势 → 主要动作瓶颈（附物理因果链）→ 可量化训练任务与禁忌」三部分输出具体可执行的复盘建议。"
+            "4. 先简短说表现、主要问题、下一局怎么练，可靠进步可主动指出；依据数据区分观测、关联、机制假设与因果，连续帧非独立实验，缺证不强下结论。用户追问再展开，不自主升级深度研究。"
         ),
         UiLang::En => concat!(
             "Act as my KovaaK's aim biomechanics coach. Base your diagnosis strictly on the objective telemetry metrics and official scores below (never invent missing numbers).\n",
@@ -37,7 +37,7 @@ pub(super) fn web_ai_coach_prompt_text(lang: UiLang) -> &'static str {
             "1. Where tracking applies, analyze On-Target %, Velocity Gain (speed ratio, not lag or lead), Reversal Latency, RMSE and smoothness. Zero gain without quartiles and zero reversal latency mean no sample. Ignore click fields on beams; use stop delay and smoothness for beam switching. Do not treat zero-kill TTK as a flaw.\n",
             "2. On non-beam clicks or switches, even with tracking segments, analyze the 4-stage reaction funnel (TTFM / Primary Flick / Micro-Correction / Trigger Delay), initial landing (On-Target / Overshoot / Undershoot), pre-click 12ms pull drift & direction, path efficiency, and 5-ring / quadrant / centroid distributions.\n",
             "3. Coordinate & field guard: if `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`, ignore 3D rings, quadrants, and centroids; `raw_input_rate_hz = 0` only means RawInput was idle/uncounted, and empty `shot_events` on continuous beam runs is expected by schema (not file corruption).\n",
-            "4. Output: Strengths -> Primary Mechanical Bottlenecks (with causal evidence) -> Quantified Drills & Guardrails."
+            "4. Keep the default review brief: performance, main issue, concrete next drill. Note supported progress, distinguish observation, association, hypothesis and causality; consecutive frames are not independent trials. Do not infer unmeasured psychology or muscle tension. Expand on request only."
         ),
     }
 }
@@ -1048,7 +1048,7 @@ pub(super) fn format_web_ai_markdown_or_txt(
         }
         let _ = writeln!(
             out,
-            "- Smoothness: LDLJ {:.2} | Velocity CV {:.3} | 8-25Hz Tremor Ratio {:.4}",
+            "- Smoothness: LDLJ {:.2} | Velocity CV {:.3} | 8-25Hz Motion-Band Power Ratio {:.4}",
             r.ldlj, r.velocity_cv, r.tremor_8_25hz
         );
         if !r.is_backfill {
@@ -1073,7 +1073,7 @@ pub(super) fn format_web_ai_markdown_or_txt(
             );
         }
         if !r.fatigue_summary.is_empty() {
-            let _ = writeln!(out, "- Intra-Run Fatigue: {}", r.fatigue_summary);
+            let _ = writeln!(out, "- Intra-Run Performance: {}", r.fatigue_summary);
         }
         if let Some(extra) = extra_sections.get(r.entry_index.saturating_sub(1)) {
             if !extra.is_empty() {

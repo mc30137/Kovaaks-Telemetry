@@ -903,6 +903,7 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         SessionSummaryEntry {
+            goal_evidence: None,
             path: p,
             file_name,
             scenario_name: scenario.to_string(),

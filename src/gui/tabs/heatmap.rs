@@ -1958,6 +1958,7 @@ mod tests {
         });
 
         let mut cur_entry = SessionSummaryEntry {
+            goal_evidence: None,
             path: std::path::PathBuf::from("cur.json"),
             file_name: "cur.json".into(),
             scenario_name: "1wall6Targets".into(),
@@ -2113,6 +2114,7 @@ mod tests {
         });
 
         let mut cur_entry = SessionSummaryEntry {
+            goal_evidence: None,
             path: std::path::PathBuf::from("cur.json"),
             file_name: "cur.json".into(),
             scenario_name: "1wall6Targets".into(),

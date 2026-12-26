@@ -42,6 +42,9 @@ use crate::gui::widgets::{
 use crate::types::{AiCoachSessionReport, SessionReplayData};
 
 mod export_io;
+mod goals;
+mod goals_view;
+pub(crate) use goals::GoalEvidence;
 mod queue_cards;
 mod queue_row;
 mod session_queue;
@@ -133,6 +136,8 @@ struct DeleteConfirmState {
 
 /// AI 教练导出与分析状态双栏页面控制器
 pub(crate) struct CoachExportPage {
+    goals: goals::Controller,
+    compact_show_queue: bool,
     coach_state: CoachStateFile,
     loaded_for_dir: Option<PathBuf>,
     selected_keys: BTreeSet<String>,
@@ -162,6 +167,8 @@ pub(crate) struct CoachExportPage {
 impl Default for CoachExportPage {
     fn default() -> Self {
         Self {
+            goals: goals::Controller::default(),
+            compact_show_queue: false,
             coach_state: CoachStateFile::default(),
             loaded_for_dir: None,
             selected_keys: BTreeSet::new(),
@@ -187,6 +194,10 @@ impl Default for CoachExportPage {
 }
 
 impl CoachExportPage {
+    pub(crate) fn poll_training_goals(&mut self, save_dir: &Path, sessions: &[SessionSummaryEntry], sequence: u64) {
+        self.goals.poll(save_dir, sessions, sequence);
+    }
+
     /// 重新从磁盘 `<save_dir>/ai coach/state/coach_state.json` 加载状态（进入页面或导出后调用）
     pub(crate) fn reload_state(&mut self, save_dir: &Path) {
         let coach_dir = ai_coach_dir_for_save_dir(save_dir);
@@ -257,6 +268,11 @@ impl CoachExportPage {
             .active_prescription
             .as_ref()
             .filter(|rx| !rx.items.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn show_compact_queue_for_test(&mut self, show: bool) {
+        self.compact_show_queue = show;
     }
 
     /// 清理页面内部的二级说明弹窗与三档确认弹窗等瞬态 UI 状态（切页或进入对局休眠时调用）
@@ -356,7 +372,36 @@ impl CoachExportPage {
         // ====================================================================
         // 1. 左侧二级边栏：对局筛选、批量勾选与状态清单（与 History 侧栏同源风格）
         // ====================================================================
-        let refresh_requested = session_queue::render_queue(
+        // After the primary navigation rail, two independent panels need enough width.
+        // At high zoom/narrow window, use the SAME queue and workspace as two single panes.
+        // Selection/filter state lives in this controller regardless of panel presentation.
+        let compact = ctx.available_rect().width() < 850.0;
+        if compact {
+            egui::TopBottomPanel::top("coach_compact_panes")
+                .frame(
+                    egui::Frame::none()
+                        .fill(palette::BG_ROOT)
+                        .inner_margin(Margin::symmetric(12.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        render_segmented_pill_bar(
+                            ui, &mut self.compact_show_queue,
+                            &[
+                                (false, tr(lang, "教练工作台", "Coach workspace")),
+                                (true, tr(lang, "对局列表", "Session queue")),
+                            ],
+                        );
+                        ui.label(
+                            RichText::new(format!("{} {}", tr(lang, "已选", "Selected"), selected_len))
+                                .size(type_scale::CAPTION)
+                                .color(palette::TEXT_SECONDARY),
+                        );
+                    });
+                });
+        }
+        let refresh_requested = if !compact || self.compact_show_queue {
+            session_queue::render_queue(
             ctx, lang,
             session_queue::QueueSnapshot {
                 sessions,
@@ -381,7 +426,9 @@ impl CoachExportPage {
                 #[cfg(test)]
                 last_row_body_rect: &mut self.last_row_body_rect,
             },
-        );
+            compact,
+            )
+        } else { false };
 
         // Finish this frame's sidebar with one ledger snapshot; refresh for the next repaint.
         if refresh_requested {
@@ -392,6 +439,7 @@ impl CoachExportPage {
         // ====================================================================
         // 2. 右侧主工作区：页头、状态 KPI、今日练习清单与双通道导出工作台
         // ====================================================================
+        if !compact || !self.compact_show_queue {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -406,8 +454,7 @@ impl CoachExportPage {
                         let avail_w = ui.available_width();
 
                         // ---- 2.1 页头与快捷操作按钮 ----
-                        ui.horizontal_wrapped(|ui| {
-                            ui.vertical(|ui| {
+                        let info = |ui: &mut egui::Ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(tr(lang, "AI 教练", "AI Coach"))
@@ -432,9 +479,8 @@ impl CoachExportPage {
                                     .color(palette::TEXT_MUTED),
                                 )
                                 .on_hover_text(coach_dir.display().to_string());
-                            });
-
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            };
+                            let buttons = |ui: &mut egui::Ui| {
                                 if ui
                                     .button(tr(lang, "设置路径", "Settings"))
                                     .clicked()
@@ -465,8 +511,16 @@ impl CoachExportPage {
                                         .to_string(),
                                     ));
                                 }
-                            });
-                        });
+                            };
+                            if compact {
+                                info(ui);
+                                ui.horizontal_wrapped(buttons);
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.vertical(info);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), buttons);
+                                });
+                            }
 
                         ui.add_space(10.0);
 
@@ -556,6 +610,9 @@ impl CoachExportPage {
 
                         ui.add_space(10.0);
 
+                        goals_view::render(ui, &mut self.goals, lang, save_dir);
+                        ui.add_space(10.0);
+
                         // ---- 2.5 全局共享：回放与 Token 档位控制条 ----
                         self.render_shared_tier_bar(ui, lang);
                         ui.add_space(10.0);
@@ -606,6 +663,7 @@ impl CoachExportPage {
                         ui.add_space(8.0);
                     });
             });
+        }
 
         // ====================================================================
         // 3. 二级说明弹窗与单局三档确认弹窗（置于 Order::Tooltip 最顶层）

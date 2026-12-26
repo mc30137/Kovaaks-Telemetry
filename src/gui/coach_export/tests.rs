@@ -33,6 +33,7 @@
         fs::write(&file_path, serde_json::to_string(&rep).unwrap()).unwrap();
 
         SessionSummaryEntry {
+            goal_evidence: None,
             path: file_path,
             file_name: file_name.to_string(),
             scenario_name: scenario.to_string(),
@@ -220,7 +221,7 @@
         let coach_dir = ai_coach_dir_for_save_dir(&save_dir);
         fs::create_dir_all(coach_dir.join("state")).unwrap();
         let ledger = coach_dir.join("state").join("coach_state.json");
-        for raw in ["{", "[]", r#"{"analyzed":"bad"}"#, r#"{"active_prescription":"bad"}"#] {
+        for raw in ["{", "[]", r#"{"analyzed":"bad"}"#, r#"{"active_prescription":"bad"}"#, r#"{"schema_version":99,"analyzed":{}}"#] {
             fs::write(&ledger, raw).unwrap();
             assert!(export_sessions_to_ai_coach_with_tier(
                 &save_dir, &[], AiReplayDetailTier::Tier1Summary, UiLang::Zh,
@@ -230,6 +231,27 @@
         fs::write(&ledger, "\u{feff}{\"analyzed\":[\"old.json\"]}").unwrap();
         assert!(coach_state_for_write(&coach_dir).unwrap().analyzed.contains_key("old.json"));
         let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn coach_export_write_preserves_user_extensions_and_legacy_history() {
+        let dir = temp_dir_for_test("ledger_custom");
+        let path = ai_coach_dir_for_save_dir(&dir).join("state/coach_state.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = serde_json::json!({"schema_version":1,"player_custom":{"a":[1,2]},
+            "analyzed":[{"file_name":"old.json","summary":"kept","user_note":{"x":true}}],
+            "active_prescription":{"playlist_name":"old","extra":"custom","items":[]},
+            "prescription_history":[{"custom":9}]});
+        fs::write(&path, raw.to_string()).unwrap();
+        export_sessions_to_ai_coach_with_tier(&dir,&[],AiReplayDetailTier::Tier1Summary,UiLang::Zh).unwrap();
+        let result: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(result["player_custom"],raw["player_custom"]);
+        assert_eq!(result["prescription_history"],raw["prescription_history"]);
+        assert_eq!(result["active_prescription"],raw["active_prescription"]);
+        assert_eq!(result["analyzed"]["old.json"]["user_note"]["x"],true);
+        assert_eq!(result["analyzed"]["old.json"]["summary"],"kept");
+        assert!(path.parent().unwrap().join("legacy_backups").is_dir());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -682,6 +704,34 @@
         );
 
         let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn coach_compact_queue_and_workspace_share_selection() {
+        let dir=temp_dir_for_test("coach_compact");
+        let sessions=vec![mk_entry(&dir,"2026-12-01","compact.json","Pasu")];
+        let ctx=egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+        let mut page=CoachExportPage::default();
+        let screen=egui::Rect::from_min_size(Pos2::ZERO,Vec2::new(540.0,505.0));
+        let frame=|page:&mut CoachExportPage,events| ctx.run(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},
+            |ctx| { let _=page.render_page(ctx,UiLang::En,&dir,&sessions); });
+        let _=frame(&mut page,Vec::new());
+        assert!(page.last_row_body_rect.is_none(),"workspace is single-pane by default");
+        page.compact_show_queue=true;
+        for _ in 0..2 { let _=frame(&mut page,Vec::new()); }
+        let pos=page.last_row_body_rect.expect("same session row rendered in queue pane").center();
+        assert!(screen.contains(pos));
+        for pressed in [true,false] {
+            let _=frame(&mut page,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+                pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);
+        }
+        assert_eq!(page.selected_keys.len(),1);
+        page.compact_show_queue=false;
+        let _=frame(&mut page,Vec::new());
+        assert!(page.last_row_body_rect.is_none());
+        assert_eq!(page.selected_keys.len(),1,"changing pane must not clear the user's batch selection");
+        let _=fs::remove_dir_all(dir);
     }
 
     /// 回归（P0）：二级说明弹窗打开时，遮罩必须夹在主页面与说明面板之间；
@@ -1511,6 +1561,7 @@
         )
         .unwrap();
         let entry = SessionSummaryEntry {
+            goal_evidence: None,
             path: session_path,
             file_name: "sample_session.json".into(),
             scenario_name: "1w4ts reload".into(),
@@ -1670,6 +1721,7 @@
             ..Default::default()
         };
         let make_entry = |name: &str, scen: &str, epoch: u64, score: f32, acc: f32| SessionSummaryEntry {
+            goal_evidence: None,
             path: PathBuf::from(name),
             file_name: name.into(),
             scenario_name: scen.into(),
@@ -1793,6 +1845,7 @@
         fs::write(&bad_path, "{ \"schema_version\": \"1.0.0\", \"broken\": ").unwrap();
 
         let mk_entry = |p: PathBuf, name: &str, incomplete: bool| SessionSummaryEntry {
+            goal_evidence: None,
             path: p,
             file_name: name.into(),
             scenario_name: "1wall 6targets small".into(),
@@ -1944,6 +1997,7 @@
         .unwrap();
 
         let entry = SessionSummaryEntry {
+            goal_evidence: None,
             file_name: "air_beam.json".to_string(),
             path: rep_path.clone(),
             scenario_name: "Air CELESTIAL No UFO Medium".to_string(),

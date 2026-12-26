@@ -23,6 +23,7 @@ import argparse
 import glob
 import json
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -42,7 +43,7 @@ import sce_parser
 import sources
 from route3_evidence import (
     ROUTE3_BACKFILL_COORD, ROUTE3_SYNTHETIC_HASHES, fmt_num, _fmt_streak_ms,
-    _route3_integrity_conflict, _route3_is_valid_3d, _route3_is_continuous_tracking,
+    _route3_integrity_conflict, _route3_unverified_window, _route3_is_valid_3d, _route3_is_continuous_tracking,
     _route3_is_beam_like, _reversal_latency, _tracking_gain, _route3_gain_quartiles,
     _route3_spatial_obs as _classify_spatial_observations,
 )
@@ -149,15 +150,38 @@ def load_json(path: str, default: Any = None) -> Any:
         return default
 
 
+def _strict_object(path: Path) -> Dict[str, Any]:
+    """仅不存在才是空初始状态；损坏/未来协议必须保留并停止写入。"""
+    try:
+        with path.open(encoding="utf-8-sig") as f:
+            value = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{path.name} 顶层必须是对象")
+    version = value.get("schema_version", 1)
+    if type(version) is not int or version != 1:
+        raise ValueError(f"{path.name} 未知协议版本，保留原文件")
+    return value
+
+
 def read_state() -> Dict[str, Any]:
-    return load_json(STATE_FILE, {}) or {}
+    state = _strict_object(Path(STATE_FILE))
+    for key in ("history", "history_keys"):
+        if key in state and not isinstance(state[key], list):
+            raise ValueError(f".state.json 的 {key} 格式异常")
+    if any(type(x) is not int for x in state.get("history", [])) or any(not isinstance(x,str) for x in state.get("history_keys", [])):
+        raise ValueError(".state.json 的复盘历史内容异常")
+    starts = state.get("route3_reviewed_starts", {})
+    if not isinstance(starts, dict) or any(not isinstance(v, list) or any(type(t) is not int for t in v) for v in starts.values()):
+        raise ValueError(".state.json 的跨源复盘记录格式异常")
+    return state
 
 
 def save_state(state: Dict[str, Any]) -> None:
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, STATE_FILE)
+    with ExitStack() as cleanup:
+        path = Path(STATE_FILE)
+        os.replace(_stage_json(path, state, cleanup), path)
 
 
 # 与 sources.discover_unified_runs 的起始时间容差一致。
@@ -285,17 +309,10 @@ def find_ffmpeg(explicit: Optional[str] = None) -> Optional[str]:
 
 
 def _coach_prompt_header(domain: str) -> List[str]:
-    return [
-        "## 0. 给模型的指令",
-        "",
-        "你是 KovaaK's 瞄准教练。下面是从本机遥测/Raw Input 算出的确定性证据，"
-        "**只能使用其中的数字与结论，不许推测、不许编造任何未出现的数值或场景名**。"
-        "术语用中文社群说法：甩枪(flick)、停稳(settle)、转火(target switching)、跟靶(tracking)，不要写英文原词。"
-        "输出格式固定四段：① 一句话结论（含最关键的 1 个数字）；② 最多 3 条问题，没有证据就不列，每条必须引用本简报里的数字，"
-        "并说明它和命中/空枪/得失分的关系；③ 下次练什么：给具体场景名与剂量（几局/几分钟/盯哪个指标/允许退多少）；"
-        "④ 一条“这次不要做什么”。证据不足的地方直接说“这局看不出来”，不要补全。",
-        "",
-    ]
+    return ["## 0. 复盘说明", "",
+            "优先简洁说明表现、主要问题、下一局练法。只引用实测数字；"
+            "观察、关联、假设与因果分开；缺证直说，长期判断需可比历史。"
+            "没有充分证据不要强行找问题或制造进步。未明确要求不执行深度研究。", ""]
 
 
 # ---------------------------------------------------------------------------
@@ -809,7 +826,7 @@ def build_unified_brief(
 
     out.extend(["## 1. 本局", ""])
     id_tag = f"run:#{run_entry['seq_id']}" + (f" (AC analysis:{run_entry['ac_analysis_id']})" if run_entry.get("ac_analysis_id") else "")
-    out.append(f"- 编号：{id_tag}")
+    out.append(f"- 编号：{id_tag} · run_key: `{run_entry['run_key']}`")
     out.append(f"- 场景：{scenario}（{DOMAIN_CN.get(domain, domain)}）")
     out.append(f"- 完成时间：{run_entry['completed_at_local']}（局时 {run_entry['duration_ms']/1000:.0f}s）")
     hz = trace_meta.get("polling_hz")
@@ -935,10 +952,23 @@ def resolve_kovaaks_playlists_dirs() -> List[str]:
     return dirs
 
 
+_WIN_RESERVED_DEVICE_RE = re.compile(
+    r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])$",
+    re.IGNORECASE,
+)
+
+
 def _validate_playlist_name(name: str) -> None:
     """歌单名必须是单个可用的 Windows 文件名，同时排除设备名与数据流。"""
+    stem = name.split(".", 1)[0].rstrip(" ") if isinstance(name, str) else ""
+    reserved = (
+        ntpath.isreserved(name)
+        if hasattr(ntpath, "isreserved")
+        else PureWindowsPath(name).is_reserved()
+    ) if isinstance(name, str) else False
     if (not isinstance(name, str) or not name.strip() or name != name.strip()
-            or name.endswith(".") or ".." in name or PureWindowsPath(name).is_reserved()
+            or name.endswith(".") or ".." in name or reserved
+            or bool(_WIN_RESERVED_DEVICE_RE.match(stem))
             or any(ch in '<>:"/\\|?*' or ord(ch) < 32 for ch in name)):
         raise ValueError("歌单名必须是合法文件名，不能包含路径、设备名或 ..")
 
@@ -1077,17 +1107,21 @@ def write_kovaaks_playlist_and_prescription(
                 shutil.copyfile(path, backup)
             staged.append((path, _stage_json(path, payload, cleanup), backup))
 
-        # 仅在账本尚不存在时初始化。解析失败时保留原文件与所有原生歌单。
-        try:
-            with ledger.open(encoding="utf-8-sig") as f:
-                state = json.load(f)
-        except FileNotFoundError:
-            state = {}
-        if not isinstance(state, dict):
-            raise ValueError("处方账本顶层必须是 JSON 对象")
+        # 旧处方按原始对象进入历史，保留所有用户扩展字段。异常/未知版本停止。
+        state = _strict_object(ledger)
         state.setdefault("schema_version", 1)
         state.setdefault("exported", {})
         state.setdefault("analyzed", {})
+        if not isinstance(state["exported"], (dict, list)) or not isinstance(state["analyzed"], (dict, list)):
+            raise ValueError("处方账本导出或分析记录格式异常")
+        previous = state.get("active_prescription")
+        if previous is not None:
+            if not isinstance(previous, dict):
+                raise ValueError("旧处方格式异常，保留原文件")
+            history = state.setdefault("prescription_history", [])
+            if not isinstance(history, list):
+                raise ValueError("历史处方格式异常，保留原文件")
+            history.append(previous)
         state.update(active_prescription=prescription, updated_at=created)
         pending_state = _stage_json(ledger, state, cleanup)
         for path, pending, backup in staged:
@@ -1169,6 +1203,8 @@ def _analyzed_records(value: Any) -> Dict[str, Any]:
             raise ValueError("教练账本含无效的对局标识")
         key = key.strip().replace("\\", "/")
         if isinstance(record, dict):
+            if any(f in record and not isinstance(record[f], str) for f in ("summary", "analyzed_at")):
+                raise ValueError("教练账本分析字段格式异常")
             records[key] = record
         elif isinstance(record, str):
             records[key] = {"summary": record}
@@ -1194,19 +1230,18 @@ def _analyzed_records(value: Any) -> Dict[str, Any]:
 
 
 def read_coach_state() -> Dict[str, Any]:
-    try:
-        with open(COACH_STATE_FILE, encoding="utf-8-sig") as f:
-            st = json.load(f)
-    except FileNotFoundError:
-        st = {}
-    if not isinstance(st, dict):
-        raise ValueError("教练账本顶层必须是 JSON 对象")
+    st = _strict_object(Path(COACH_STATE_FILE))
+    if not isinstance(st.get("exported", {}), (dict, list)):
+        raise ValueError("教练账本导出记录格式异常")
     st.setdefault("schema_version", 1)
     st.setdefault("updated_at", "")
     st.setdefault("exported", {})
     analyzed = _analyzed_records(st.get("analyzed", {}))
     for key, record in _analyzed_records(st.pop("analyzed_files", {})).items():
-        analyzed.setdefault(key, record)
+        current = analyzed.setdefault(key, record)
+        if current is not record:
+            for field, value in record.items():
+                current.setdefault(field, value)
     st["analyzed"] = analyzed
     return st
 
@@ -1216,6 +1251,8 @@ def mark_coach_state_analyzed(session_keys: List[str], summary: str = "", *, syn
 
     返回 `(本次新增标记局数, 累计已分析总览局数)`。
     """
+    if sync_runs and session_keys:
+        read_state()  # 避免明知旧版复盘账本损坏仍推进另一账本。
     with _coach_state_write_lock(Path(COACH_STATE_FILE)):
         result = _mark_coach_state_analyzed(session_keys, summary)
     if sync_runs and session_keys:
@@ -1244,6 +1281,39 @@ def _mark_coach_state_analyzed(session_keys: List[str], summary: str) -> Tuple[i
     analyzed_map = st["analyzed"]
     if not cleaned:
         return 0, len(analyzed_map)
+    manifest_path = Path(BASE_DIR) / "exported_sessions" / "manifest.json"
+    manifest = _strict_object(manifest_path)
+    if "sessions" in manifest and (not isinstance(manifest["sessions"], list)
+                                   or any(not isinstance(item, dict) and (not isinstance(item, str) or not item.strip()) for item in manifest["sessions"])):
+        raise ValueError("导出清单格式异常，保留原文件")
+    for item in manifest.get("sessions", []):
+        if isinstance(item, dict):
+            if not any(isinstance(item.get(k),str) and item[k].strip()
+                       for k in ("session_key","exported_rel_path","file")) or any(
+                    item.get(k) is not None and not isinstance(item[k],str)
+                    for k in ("session_key","scenario_name","date_day","exported_rel_path","replay_rel_path",
+                              "replay_tier","exported_at","analyzed_at","summary","file")) or (
+                    item.get("analyzed") is not None and type(item["analyzed"]) is not bool):
+                raise ValueError("导出清单已有记录字段异常，保留原文件")
+    ledger_path = Path(COACH_STATE_FILE)
+    raw = _strict_object(ledger_path)
+    # 旧格式归一化可能折叠标识或 false 标记；保存精确原字节，便于恢复。
+    if ledger_path.exists() and ("analyzed_files" in raw or
+            isinstance(raw.get("analyzed"), list) or
+            any(not isinstance(v, dict) or k.strip().replace("\\", "/") != k
+                for k, v in (raw.get("analyzed") or {}).items())):
+        import hashlib
+        old = ledger_path.read_bytes()
+        backup = ledger_path.parent / "legacy_backups" / ("coach_state." + hashlib.sha256(old).hexdigest() + ".json.bak")
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        if backup.exists():
+            if backup.read_bytes() != old:
+                raise ValueError("旧账本备份冲突")
+        else:
+            with ExitStack() as cleanup:
+                tmp = _sibling_tmp(backup, cleanup)
+                tmp.write_bytes(old)
+                os.replace(tmp, backup)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     newly_marked = 0
     for key in cleaned:
@@ -1258,14 +1328,11 @@ def _mark_coach_state_analyzed(session_keys: List[str], summary: str) -> Tuple[i
         }
     st["updated_at"] = now_iso
     os.makedirs(os.path.dirname(COACH_STATE_FILE), exist_ok=True)
-    tmp = COACH_STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, COACH_STATE_FILE)
+    with ExitStack() as cleanup:
+        ledger_path = Path(COACH_STATE_FILE)
+        os.replace(_stage_json(ledger_path, st, cleanup), ledger_path)
 
     # 同步回写 exported_sessions/manifest.json（若存在），保持清单状态与账本一致
-    manifest_path = os.path.join(BASE_DIR, "exported_sessions", "manifest.json")
-    manifest = load_json(manifest_path, None)
     if isinstance(manifest, dict) and isinstance(manifest.get("sessions"), list):
         updates = {_ledger_key(k): analyzed_map[k] for k in cleaned}
         changed = False
@@ -1283,10 +1350,9 @@ def _mark_coach_state_analyzed(session_keys: List[str], summary: str) -> Tuple[i
                 changed = True
         if changed:
             manifest["updated_at"] = now_iso
-            m_tmp = manifest_path + ".tmp"
-            with open(m_tmp, "w", encoding="utf-8") as f:
-                json.dump(manifest, f, ensure_ascii=False, indent=2)
-            os.replace(m_tmp, manifest_path)
+            with ExitStack() as cleanup:
+                path = Path(manifest_path)
+                os.replace(_stage_json(path, manifest, cleanup), path)
 
     return newly_marked, len(analyzed_map)
 
@@ -1577,6 +1643,7 @@ def _render_route3_replay_section(best_fp: str, best_data: Dict[str, Any]) -> Li
 def _render_route3_telemetry_section(
     best_fp: str,
     best_data: Dict[str, Any],
+    compact: bool = False,
 ) -> List[str]:
     """将单份 Route 3 会话 JSON 渲染为 `## 4b.` 3D 靶面与回放微距诊断段落。"""
     meta = best_data.get("session_meta") or {}
@@ -1598,7 +1665,7 @@ def _render_route3_telemetry_section(
     valid_3d = _route3_is_valid_3d(best_data)
     coord = hm.get("coordinate_system") or "unknown"
     lines = [
-        "## 4b. 3D 靶面空间遥测与生物力学诊断（Route 3）",
+        "## 4b. 3D 靶面与动作遥测（Route 3）",
         "",
     ]
     rates = []
@@ -1673,7 +1740,11 @@ def _render_route3_telemetry_section(
             "（旧存档无预算标注或预算与实测一致）"
         )
 
-    lines.extend(_render_route3_replay_section(best_fp, best_data))
+    if compact:
+        lines.append(f"- 回放：导出档位 {best_data.get('export_replay_tier') or '未标注'}；"
+                     "普通摘要未读取侧车/轨迹，按实际证据需要再查（档位未改变）。")
+    else:
+        lines.extend(_render_route3_replay_section(best_fp, best_data))
 
     comp_f = ic.get("opening_baseline_compensated_fired") or 0
     comp_h = ic.get("opening_baseline_compensated_hit") or 0
@@ -1696,12 +1767,12 @@ def _render_route3_telemetry_section(
         )
     if _route3_is_continuous_tracking(best_data):
         lines.extend([
-            f"- 平滑度与稳定性：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz生理震颤比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))}",
+            f"- 平滑度与稳定性：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz高频运动功率比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))}",
             "- 采样说明：连续光束跟靶场景（按住左键持续射击），不适用单发点击反应漏斗与点击前牵拉指标",
         ])
     elif _route3_is_beam_like(best_data):
         lines.extend([
-            f"- 平滑度与稳定性：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz生理震颤比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))}",
+            f"- 平滑度与稳定性：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz高频运动功率比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))}",
             f"- 转火停火迟滞：avg_overkill_stop_delay={fmt_num(sw.get('avg_overkill_stop_delay_ms'))}ms",
             "- 采样说明：光束扫掠/转火会话（非单发点击），不适用单发甩枪着陆、四段反应漏斗与点击前牵拉指标",
         ])
@@ -1709,7 +1780,7 @@ def _render_route3_telemetry_section(
         lines.extend([
             f"- 甩枪着陆分解（共 {fk.get('total_flicks_analyzed', 0)} 次）：一步到位 {fmt_num(lc.get('on_target_initial'))}% / 过冲(Overshoot) {fmt_num(lc.get('overshoot'))}%（均幅 {fmt_num(fk.get('avg_overshoot_magnitude_deg'))}°） / 不足(Undershoot) {fmt_num(lc.get('undershoot'))}%（均幅 {fmt_num(fk.get('avg_undershoot_magnitude_deg'))}°）",
             f"- 四段式反应漏斗：视觉确认(TTFM) {fmt_num(rf.get('ttfm_visual_confirmation_avg'))}ms → 主甩枪 {fmt_num(rf.get('primary_flick_transit_avg'))}ms → 微调确认 {fmt_num(rf.get('micro_correction_avg'))}ms → 扳机延迟 {fmt_num(rf.get('trigger_confirmation_delay_avg'))}ms（总计 {fmt_num(rf.get('total_ttfs_avg'))}ms）",
-            f"- 平滑度与点击手部扰动：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz生理震颤比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))} · 点击前12ms牵拉偏移={fmt_num(cd.get('avg_pre_click_12ms_drift_norm'))}R（牵拉诱发空枪 {cd.get('click_tension_induced_misses_count', 0)} 次，主导方向 {cd.get('dominant_pull_direction', 'none')}）",
+            f"- 平滑度与点击手部扰动：LDLJ={fmt_num(sm.get('log_dimensionless_jerk_avg'))} · 8-25Hz高频运动功率比={fmt_num(sm.get('high_freq_tremor_8_25hz_power_ratio'))} · 点击前12ms牵拉偏移={fmt_num(cd.get('avg_pre_click_12ms_drift_norm'))}R（伴随偏移的标记脱靶 {cd.get('click_tension_induced_misses_count', 0)} 次，主导方向 {cd.get('dominant_pull_direction', 'none')}）",
             f"- 转火效率：路径直度 {fmt_num(sw.get('avg_path_efficiency_ratio'))} · 停火迟滞 {fmt_num(sw.get('avg_overkill_stop_delay_ms'))}ms · 最近邻目标选择最优率 {fmt_num(sw.get('nearest_neighbor_selection_optimality_pct'))}%",
         ])
     if tr.get("applicable"):
@@ -1778,7 +1849,7 @@ def _render_route3_telemetry_section(
             f"{s.get('window_sec')}s(准度{fmt_num(s.get('acc_pct'))}%/TTK {fmt_num(s.get('avg_ttk_ms'))}ms/LDLJ {fmt_num(s.get('ldlj'))})"
             for s in segs
         ]
-        lines.append("- 局内分段疲劳走势：" + " → ".join(seg_parts))
+        lines.append("- 局内分段表现走势：" + " → ".join(seg_parts))
     return lines
 
 
@@ -1801,7 +1872,7 @@ def _load_route3_telemetry_section_with_key(
         coord = (data.get("accuracy_heatmap") or {}).get("coordinate_system")
         if meta.get("scenario_hash") in ROUTE3_SYNTHETIC_HASHES:
             continue
-        if coord != ROUTE3_BACKFILL_COORD and _route3_integrity_conflict(meta.get("integrity_check") or {}):
+        if _route3_unverified_window(meta.get("integrity_check") or {}) or (coord != ROUTE3_BACKFILL_COORD and _route3_integrity_conflict(meta.get("integrity_check") or {})):
             continue
         if match is not None:
             return None, [], None
@@ -1830,6 +1901,7 @@ def cmd_exported_brief(
     last_n: Optional[int] = None,
     force: bool = False,
     no_mark: bool = False,
+    compact: bool = False,
 ) -> int:
     """专门针对 GUI「AI 教练」页面导出的 Route 3 JSON 生成复盘简报并回写已分析状态。"""
     exp_dir = os.path.join(BASE_DIR, "exported_sessions")
@@ -1842,16 +1914,22 @@ def cmd_exported_brief(
 
     manifest_path = os.path.join(exp_dir, "manifest.json")
     manifest_allowed_files: Optional[set] = None
+    manifest_keys: Dict[str, Optional[str]] = {}
     if os.path.isfile(manifest_path):
-        mf = load_json(manifest_path)
-        if isinstance(mf, dict) and isinstance(mf.get("sessions"), list):
+        mf = _strict_object(Path(manifest_path))
+        if isinstance(mf, dict) and isinstance(mf.get("sessions"), list) and all(isinstance(item, dict) for item in mf["sessions"]):
             manifest_allowed_files = set()
             for item in mf["sessions"]:
                 if isinstance(item, dict):
                     rel_file = item.get("exported_rel_path") or item.get("file")
                     if rel_file:
                         rel_norm = os.path.normpath(os.path.join(BASE_DIR, str(rel_file)))
-                        manifest_allowed_files.add(os.path.normcase(rel_norm))
+                        norm = os.path.normcase(rel_norm)
+                        manifest_allowed_files.add(norm)
+                        key = item.get("session_key")
+                        # 只以唯一明确的 manifest 映射提前跳过已分析文件。
+                        manifest_keys[norm] = (_ledger_key(key) if isinstance(key, str) and key
+                                               and norm not in manifest_keys else None)
 
     candidates: List[Tuple[int, str, str, Dict[str, Any]]] = []
     for fp in glob.glob(os.path.join(exp_dir, "**", "*.json"), recursive=True):
@@ -1859,12 +1937,17 @@ def cmd_exported_brief(
             continue
         if manifest_allowed_files is not None and os.path.normcase(os.path.normpath(fp)) not in manifest_allowed_files:
             continue
+        known = manifest_keys.get(os.path.normcase(os.path.normpath(fp)))
+        if not force and known and (known in analyzed_set or os.path.basename(known) in analyzed_set):
+            continue
         data = load_json(fp)
         if not isinstance(data, dict):
             continue
         meta = data.get("session_meta") or {}
         hm = data.get("accuracy_heatmap") or {}
         ic = meta.get("integrity_check") or {}
+        if meta.get("scenario_hash") in ROUTE3_SYNTHETIC_HASHES or _route3_unverified_window(ic):
+            continue
         coord = str(hm.get("coordinate_system") or "")
         if coord != ROUTE3_BACKFILL_COORD and _route3_integrity_conflict(ic):
             continue
@@ -1898,12 +1981,13 @@ def cmd_exported_brief(
             f"- 官方成绩: 分数 `{fmt_num(ic.get('official_score'))}` · 命中 `{ic.get('official_shots_hit', 0)}/{ic.get('official_shots_fired', 0)}` ({fmt_num(os_sum.get('accuracy_pct'))}%) · 击杀 `{os_sum.get('kills_total', 0)}`",
             "",
         ]
-        sec_lines.extend(_render_route3_telemetry_section(fp, d))
+        sec_lines.extend(_render_route3_telemetry_section(fp, d, compact=compact))
         briefs.append("\n".join(sec_lines))
         done_keys.append(skey)
 
     print(("\n\n" + "=" * 72 + "\n\n").join(briefs))
     if not no_mark and done_keys:
+        read_state()
         mark_coach_state_analyzed(done_keys, sync_runs=False)
         starts = []
         for _, _, _, data in candidates:
@@ -2285,6 +2369,15 @@ def _build_route3_profile_block(runs: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _replace_memory_block(existing: str, start: str, end: str, block: str) -> str:
+    """保留区块外全部字符；异常、重复标记拒写，和 Rust 硬件区块共锁。"""
+    if start not in existing and end not in existing:
+        return existing + "\n\n" + block + "\n"
+    if existing.count(start) != 1 or existing.count(end) != 1 or existing.index(start) >= existing.index(end):
+        raise ValueError("自动档案区块标记异常，原文件未改动")
+    return existing[:existing.index(start)] + block + existing[existing.index(end) + len(end):]
+
+
 def cmd_sync_memory(runs: List[Dict[str, Any]], cache: sources.CacheIndex) -> int:
     """Refresh auto-generated baselines & device specs in memory/player_profile.md."""
     mem_dir = os.path.join(BASE_DIR, "memory")
@@ -2375,41 +2468,23 @@ def cmd_sync_memory(runs: List[Dict[str, Any]], cache: sources.CacheIndex) -> in
     lines.append("<!-- AUTO-BASELINES:END -->")
     auto_block = "\n".join(lines)
 
-    existing = ""
-    if os.path.exists(profile_path):
-        with open(profile_path, encoding="utf-8") as f:
-            existing = f.read()
-
-    start_tag, end_tag = "<!-- AUTO-BASELINES:START -->", "<!-- AUTO-BASELINES:END -->"
-    if start_tag in existing and end_tag in existing:
-        pre = existing[: existing.index(start_tag)]
-        post = existing[existing.index(end_tag) + len(end_tag) :]
-        updated = pre + auto_block + post
-    else:
-        updated = "# 玩家档案与长期基线（跨对话记忆）\n\n" + auto_block + ("\n\n" + existing if existing else "\n")
-
-    # 任务包 D：Route 3 3D 遥测生物力学画像回写（独立 AUTO-ROUTE3 标记，
-    # 不覆盖 AUTO-BASELINES 基线表，也不触碰下方手写的“长期稳定特征”段落）。
     route3_block = _build_route3_profile_block(runs)
-    r3_start, r3_end = "<!-- AUTO-ROUTE3:START -->", "<!-- AUTO-ROUTE3:END -->"
-    if r3_start in updated and r3_end in updated:
-        pre = updated[: updated.index(r3_start)]
-        post = updated[updated.index(r3_end) + len(r3_end) :]
-        updated = pre + route3_block + post
-    else:
-        anchor = "<!-- AUTO-BASELINES:END -->"
-        if anchor in updated:
-            i = updated.index(anchor) + len(anchor)
-            updated = updated[:i] + "\n\n" + route3_block + updated[i:]
-        else:
-            updated = updated.rstrip() + "\n\n" + route3_block + "\n"
-
-    # 自动同步由 recorder.py 在后台触发，直接覆盖写有被并发读取到半截文件的风险，
-    # 因此先写临时文件再原子替换（Windows 上 os.replace 为原子操作）。
-    tmp_path = profile_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(updated)
-    os.replace(tmp_path, profile_path)
+    path = Path(profile_path)
+    with _coach_state_write_lock(path), ExitStack() as cleanup:
+        try:
+            existing = path.read_bytes().decode("utf-8")
+        except FileNotFoundError:
+            existing = "# 玩家档案与长期基线（跨对话记忆）\n"
+        updated = _replace_memory_block(existing, "<!-- AUTO-BASELINES:START -->",
+                                        "<!-- AUTO-BASELINES:END -->", auto_block)
+        updated = _replace_memory_block(updated, "<!-- AUTO-ROUTE3:START -->",
+                                        "<!-- AUTO-ROUTE3:END -->", route3_block)
+        # 手动编辑者不一定遵守锁；写入前再比对原字节。
+        if path.exists() and path.read_bytes().decode("utf-8") != existing:
+            raise ValueError("玩家档案在同步期间变化，请重试，原文件未改动")
+        pending = _sibling_tmp(path, cleanup)
+        pending.write_bytes(updated.encode("utf-8"))
+        os.replace(pending, path)
     print(f"已刷新玩家基线记忆: {profile_path}（覆盖 {len(picked)} 个主力场景，含 Route 3 3D 生物力学画像）")
     return 0
 
@@ -2435,6 +2510,8 @@ def _parse_cli() -> Tuple[argparse.ArgumentParser, argparse.Namespace]:
     ap.add_argument("--calibrate", action="store_true", help="用 Aiming Cookie 样本校准本地计算口径")
     ap.add_argument("--sync-memory", action="store_true", help="刷新 memory/player_profile.md 跨对话基线记忆")
     ap.add_argument("--local-only", action="store_true", help="强制使用本地运动学引擎重算（不读 AC 派生表）")
+    ap.add_argument("--compact", action="store_true", help="导出局普通摘要不展开回放，不改变已有导出档位")
+    ap.add_argument("--mark-run-keys", nargs="+", metavar="KEY", help="复盘后按稳定全源run_key回写，不重复生成简报")
     ap.add_argument("--no-mark", action="store_true", help="不更新 .state.json / coach_state.json 已分析状态")
     ap.add_argument("--exported", action="store_true", help="读取 exported_sessions/ 中尚未分析的导出对局并生成 Route 3 简报")
     ap.add_argument("--sens-audit", action="store_true", help="按物理 cm/360° 分档生成纯客观灵敏度生物力学对照表（供 AI 独立裁决）")
@@ -2450,6 +2527,8 @@ def _parse_cli() -> Tuple[argparse.ArgumentParser, argparse.Namespace]:
     ap.add_argument("--frames", help="按时间锚点抽帧（仅存在 MP4 时可用），如 13.3,28.8")
     ap.add_argument("--ffmpeg", help="ffmpeg 路径（默认自动找）")
     args = ap.parse_args()
+    if args.compact and not args.exported:
+        ap.error("--compact 仅配合 --exported")
     if args.archetype and args.list_scenarios is None:
         ap.error("--archetype 需要与 --list-scenarios 一起使用")
     if args.write_playlist is None and (args.item is not None or args.focus is not None):
@@ -2519,6 +2598,7 @@ def _dispatch_workspace_command(ap: argparse.ArgumentParser, args: argparse.Name
             last_n=args.last,
             force=args.force,
             no_mark=args.no_mark,
+            compact=args.compact,
         )
 
     if args.sens_audit:
@@ -2563,6 +2643,16 @@ def main() -> int:
     runs = sources.discover_unified_runs(cache=cache)
 
     try:
+        if args.mark_run_keys:
+            wanted = set(args.mark_run_keys)
+            matches = [r for r in runs if r["run_key"] in wanted]
+            if len(matches) != len(wanted) or {r["run_key"] for r in matches} != wanted:
+                raise ValueError("全源 run_key 缺失或歧义，未改动状态")
+            mark_analyzed_state(run_keys=[r["run_key"] for r in matches],
+                                run_ts=max(r["window_start_epoch_ms"] for r in matches),
+                                ac_ids=[r["ac_analysis_id"] for r in matches if r.get("ac_analysis_id")] or None)
+            print(f"全源复盘状态已回写 {len(matches)} 局；Route 3 单独用实际 session_key 标记。")
+            return 0
         if args.calibrate:
             return cmd_calibrate(runs, analyses)
         if args.sync_memory:

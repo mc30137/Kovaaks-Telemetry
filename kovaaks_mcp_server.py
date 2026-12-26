@@ -508,6 +508,7 @@ def read_telemetry_data(
     replay_tier: Optional[str] = None,
     replay_start_sec: Optional[float] = None,
     replay_end_sec: Optional[float] = None,
+    summary_only: bool = False,
 ) -> Dict[str, Any]:
     """解析单份 Route 3 遥测 JSON，返回可直接用于教练诊断的结构化摘要。
 
@@ -520,7 +521,8 @@ def read_telemetry_data(
             传入 `L1`/`L2`/`L3` 可强制覆盖。`L1` 仅返回侧车基础统计；`L2` 提取 2s 节奏流与空枪前 350ms 靶面微回放；
             `L3` 额外返回整局 10Hz 连续预投影轨迹流。
         replay_start_sec: 可选回放切片起始时间（秒）。与 `replay_end_sec` 配合且窗口 <= 10s 时，按 125Hz（每 8ms）逐帧输出微距轨迹。
-        replay_end_sec: 可选回放切片结束时间（秒）。若与 `replay_start_sec` 倒置会自动交换区间。
+        replay_end_sec: 可选回放切片结束时间（秒）。若倒置会自动交换区间。
+        summary_only: 普通复盘只读客观局部摘要、不读取回放；此选项不改变任何导出档位。明确切片或逐发请求优先完整输出。
     """
     resolved, err = _resolve_inside_project(path)
     if err:
@@ -546,7 +548,7 @@ def read_telemetry_data(
     if "replay_version" in data and "frames" in data and "session_meta" not in data:
         return _summarize_direct_sidecar(resolved, data, replay_tier, replay_start_sec, replay_end_sec)
     return _summarize_report(resolved, data, include_shot_events, max_shot_events,
-                             replay_tier, replay_start_sec, replay_end_sec)
+                             replay_tier, replay_start_sec, replay_end_sec, summary_only)
 
 
 def _summarize_direct_sidecar(
@@ -592,6 +594,7 @@ def _summarize_report(
     resolved: Path, data: Dict[str, Any], include_shot_events: bool,
     max_shot_events: int, replay_tier: Optional[str],
     replay_start_sec: Optional[float], replay_end_sec: Optional[float],
+    summary_only: bool = False,
 ) -> Dict[str, Any]:
     meta = data.get("session_meta") or {}
     if not isinstance(meta, dict):
@@ -637,6 +640,20 @@ def _summarize_report(
 
     geometry = _geometry_summary(heatmap)
     warnings: List[str] = []
+    pauses = integrity.get("official_pauses")
+    pause_unknown = pauses is not None and (not isinstance(pauses,(list,tuple)) or
+        len(pauses)!=2 or type(pauses[0]) is not int or type(pauses[1]) not in (int,float) or
+        pauses[0]!=0 or pauses[1]!=0)
+    duration = integrity.get("duration_unverified")
+    unverified_window = bool(integrity.get("pause_detected") or duration is not None and duration is not False or pause_unknown)
+    backfill = heatmap.get("coordinate_system") == "backfilled_rawinput_only_no_3d_target_pos"
+    integrity_conflict = bool(integrity.get("incomplete_frame_data") or
+        ((integrity.get("perf_file_matched") or integrity.get("official_shots_fired")) and
+         any((integrity.get("official_shots_"+f) or 0) != (integrity.get("telemetry_shots_"+f) or 0) for f in ("fired","hit"))))
+    synthetic = meta.get("scenario_hash") in ("live_telemetry_verify","a8f9d2c1e4b5")
+    motion_unverified = unverified_window or synthetic or (not backfill and integrity_conflict)
+    if motion_unverified:
+        warnings.append("暂停、合成、时长或计数对账不完整；不能当作连续完整动作证据。")
     if geometry["collider_kind"] not in (0, 1, 2):
         warnings.append(f"未知 primary_collider_kind={geometry['collider_kind']}，按 Sphere 处理")
     if geometry["legacy_capsule_healed"]:
@@ -678,7 +695,8 @@ def _summarize_report(
         and has_embedded
         and (effective_tier == "L2" or exported_tier == "L3")
     )
-    replay_summary_obj = _replay_summary(
+    compact = summary_only and not has_slice and not include_shot_events and not explicit_tier
+    replay_summary_obj = None if compact else _replay_summary(
         resolved,
         data.get("replay_file"),
         meta,
@@ -689,7 +707,7 @@ def _summarize_report(
     )
     if replay_summary_obj and replay_summary_obj.get("error"):
         warnings.append(replay_summary_obj["error"])
-    if can_reuse_embedded:
+    if can_reuse_embedded and not compact:
         if replay_summary_obj is None:
             replay_summary_obj = {"file": data.get("replay_file"), "exists": False}
         if effective_tier == "L2":
@@ -708,6 +726,7 @@ def _summarize_report(
             "export_replay_tier": data.get("export_replay_tier"),
             "effective_replay_tier": effective_tier,
             "scenario_name": meta.get("scenario_name"),
+            "scenario_hash": meta.get("scenario_hash"),
             "timestamp_utc": meta.get("timestamp_utc"),
             "duration_sec": _num(meta.get("duration_sec"), 2),
             "scenario_budget_sec": _num(meta.get("scenario_budget_sec"), 2),
@@ -717,6 +736,9 @@ def _summarize_report(
             "is_beam_tracking_session": bool(data.get("is_beam_tracking_session")),
             "integrity_check": {
                 "incomplete_frame_data": bool(integrity.get("incomplete_frame_data")),
+                "pause_detected": bool(integrity.get("pause_detected")),
+                "official_pauses": integrity.get("official_pauses"),
+                "duration_unverified": bool(integrity.get("duration_unverified")),
                 "perf_file_matched": bool(integrity.get("perf_file_matched")),
                 "official_shots_hit": integrity.get("official_shots_hit"),
                 "official_shots_fired": integrity.get("official_shots_fired"),
@@ -826,6 +848,27 @@ def _summarize_report(
         }
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
         return {"status": "error", "error": f"遥测摘要解析失败：{exc}", "resolved_path": str(resolved)}
+    if compact:
+        # 只省略重复轨迹及不适用族，所有完整数据仍可用原接口获取。
+        result["summary_only"] = True
+        result["replay_file"] = {"detail": "deferred", "export_tier": data.get("export_replay_tier")}
+        result.pop("shot_events", None)
+        result.pop("shot_events_compact_csv", None)
+        if result.get("is_beam_tracking_session"):
+            result.pop("flick_kinetics", None)
+            result.pop("reaction_time_funnel_ms", None)
+            result.get("smoothness_and_mechanics", {}).pop("click_disturbance", None)
+        if not tracking.get("applicable"):
+            result["tracking_analysis"] = {"applicable": False}
+        if heatmap.get("coordinate_system") == "backfilled_rawinput_only_no_3d_target_pos":
+            for key in ("hit_centroid", "miss_centroid", "radial_zone_pct", "tracking_density_grid"):
+                result.pop(key, None)
+        if motion_unverified:
+            for key in ("hit_centroid","miss_centroid","radial_zone_pct","tracking_density_grid",
+                        "flick_kinetics","reaction_time_funnel_ms","tracking_analysis","smoothness_and_mechanics",
+                        "target_switching","directional_anisotropy_8way","intra_run_fatigue_segments"):
+                result.pop(key, None)
+        result.pop("resolved_path", None)
     return result
 
 
@@ -846,6 +889,59 @@ def _coach_workspace() -> Path:
     if (root / "output").is_dir() or (root / "assets" / "ai_coach_template").is_dir():
         return root / "output" / "ai coach"
     return Path.cwd()
+
+
+def _training_goals_module():
+    _coach_module()  # same package lookup, no model-specific dependencies
+    import training_goals
+    return training_goals
+
+
+def _training_goal_workspace() -> Path:
+    # Explicit server configuration supports a custom data-save directory; a wrong default
+    # never creates a second ledger because the tool requires an initialized workspace.
+    override = os.environ.get("KOVAAKS_COACH_WORKSPACE", "").strip()
+    return Path(override).expanduser() if override else _coach_workspace()
+
+
+def training_goal_capabilities() -> Dict[str, Any]:
+    """查询声明式目标的指标、比较运算、窗口、适用规则和示例。"""
+    try:
+        return _training_goals_module().capabilities()
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        return _error(str(exc))
+
+
+def create_training_goal(definition: Dict[str, Any]) -> Dict[str, Any]:
+    """创建声明式目标；不执行任意代码，进度由桌面软件在训练间隙确定性判定。"""
+    try:
+        return _training_goals_module().create(_training_goal_workspace(), definition)
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        return _error(str(exc))
+
+
+def query_training_goals(goal_id: str = "", include_history: bool = False, limit: int = 30, offset: int = 0) -> Dict[str, Any]:
+    """查询最后一次桌面判定的目标与进度；null 表示待计算，历史可分页。"""
+    try:
+        return _training_goals_module().query(_training_goal_workspace(), goal_id, include_history, limit, offset)
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        return _error(str(exc))
+
+
+def modify_training_goal(goal_id: str, expected_revision: int, definition: Dict[str, Any]) -> Dict[str, Any]:
+    """更新活动目标并保留旧版本与进度；默认新起点，不继承旧统计。"""
+    try:
+        return _training_goals_module().modify(_training_goal_workspace(), goal_id, expected_revision, definition)
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        return _error(str(exc))
+
+
+def manage_training_goal(goal_id: str, expected_revision: int, action: str) -> Dict[str, Any]:
+    """cancel 取消活动目标；archive 归档已结束目标。均保留定义和证据。"""
+    try:
+        return _training_goals_module().manage(_training_goal_workspace(), goal_id, expected_revision, action)
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        return _error(str(exc))
 
 
 def list_local_scenarios(query: str = "", archetype: str = "", limit: int = 40) -> Dict[str, Any]:
@@ -896,7 +992,7 @@ SERVER_INSTRUCTIONS = (
     "read_telemetry_data 与 read_project_source 分别读取项目内的 Route 3 客观遥测与源码。"
     "布置练习前先用 list_local_scenarios 核实已安装场景、物理特征与游玩局数。"
     "再用 write_training_prescription 写入 KovaaK's 练习清单和 AI Coach 的 state/coach_state.json，"
-    "按返回结果报告练习清单文件名与场景数。"
+    "按返回结果报告练习清单文件名与场景数。声明式目标先查询 training_goal_capabilities，再创建、查询及管理；进度由桌面引擎计算。"
 )
 
 mcp: Any = None
@@ -907,6 +1003,11 @@ if _ServerClass is not None:  # pragma: no cover - 需要安装 mcp 才能执行
     mcp.tool()(read_project_source)
     mcp.tool()(list_local_scenarios)
     mcp.tool()(write_training_prescription)
+    mcp.tool()(training_goal_capabilities)
+    mcp.tool()(create_training_goal)
+    mcp.tool()(query_training_goals)
+    mcp.tool()(modify_training_goal)
+    mcp.tool()(manage_training_goal)
 
 
 def main() -> int:

@@ -3103,6 +3103,7 @@ impl KovaaksCoachApp {
         if std::mem::take(&mut self.refresh_after_challenge) {
             self.refresh_sessions();
         }
+        self.coach_export_page.poll_training_goals(&self.data_save_dir, &self.sessions, self.sessions_refresh_seq);
         ctx.request_repaint_after(Duration::from_millis(1000));
         if hidden {
             return;

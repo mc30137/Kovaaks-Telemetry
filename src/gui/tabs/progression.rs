@@ -928,6 +928,7 @@ mod audit_qa_probes {
 
     fn entry(path: &str, score: f32, epoch_ms: u64) -> SessionSummaryEntry {
         SessionSummaryEntry {
+            goal_evidence: None,
             path: PathBuf::from(path),
             file_name: format!("run_{epoch_ms}.json"),
             scenario_name: "Solo Scenario".to_string(),

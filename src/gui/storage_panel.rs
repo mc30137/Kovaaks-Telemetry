@@ -216,6 +216,8 @@ fn lowercase_rel_parts(rel: &Path) -> Vec<String> {
 /// 判定相对路径是否位于受保护目录（`memory/` 或 `state/`）之下
 fn is_protected_subpath(parts: &[String]) -> bool {
     parts.iter().any(|p| p == "memory" || p == "state")
+        || (parts.first().is_some_and(|p| p == "ai coach")
+            && parts.get(1).is_some_and(|p| p == "research" || p == "template_backups"))
 }
 
 /// 仅读取文件头，避免在设置页扫描数千份完整轨迹和回放。
@@ -1217,6 +1219,7 @@ mod tests {
 
     fn mk_summary(path: PathBuf, empty: bool, synth: bool) -> SessionSummaryEntry {
         SessionSummaryEntry {
+            goal_evidence: None,
             path,
             file_name: "run.json".to_string(),
             scenario_name: "1wall 6targets small".to_string(),

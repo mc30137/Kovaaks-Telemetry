@@ -84,6 +84,7 @@ fn test_ttk_sample_valid_rejects_zero_kill_runs() {
 #[test]
 fn test_history_ttk_values_skips_zero_samples() {
     let mk = |ttk: f32, kills: u32| SessionSummaryEntry {
+        goal_evidence: None,
         path: PathBuf::new(),
         file_name: String::new(),
         scenario_name: "VT Controlsphere Viscose Easier".to_string(),
@@ -392,6 +393,7 @@ fn test_classify_scenario_category_all_four_buckets() {
 #[test]
 fn test_session_date_and_category_filtering() {
     let mk = |name: &str, date_label: &str, cat: ScenarioCategory| SessionSummaryEntry {
+        goal_evidence: None,
         path: PathBuf::from(format!("{}.json", name)),
         file_name: format!("{}.json", name),
         scenario_name: name.to_string(),
@@ -510,6 +512,7 @@ fn test_session_date_and_category_filtering() {
 fn test_scenario_filter_orders_by_most_recent_and_matches_exact() {
     let mk_timed = |name: &str, epoch_ms: u64, date_label: &str, cat: ScenarioCategory| {
         SessionSummaryEntry {
+            goal_evidence: None,
             path: PathBuf::from(format!("{}_{}.json", name, epoch_ms)),
             file_name: format!("{}_{}.json", name, epoch_ms),
             scenario_name: name.to_string(),
@@ -623,6 +626,7 @@ fn test_filter_same_scenario_time_scopes_and_custom_range() {
     let mk_entry =
         |name: &str, day: &str, offset_days: u64, is_synthetic: bool, is_empty_run: bool| {
             SessionSummaryEntry {
+                goal_evidence: None,
                 path: PathBuf::from(format!("{}_{}_{}.json", name, day, offset_days)),
                 file_name: format!("{}_{}.json", day, offset_days),
                 scenario_name: name.to_string(),
@@ -2765,6 +2769,7 @@ fn test_ai_coach_nav_badge_clears_on_open_and_recounts_new_runs() {
     let sessions_dir = dir.path().join("sessions");
     std::fs::create_dir_all(&sessions_dir).unwrap();
     let mk = |name: &str, epoch_ms: u64| SessionSummaryEntry {
+        goal_evidence: None,
         path: sessions_dir.join(name),
         file_name: name.to_string(),
         scenario_name: "Tile Frenzy".to_string(),
@@ -3363,7 +3368,27 @@ fn generate_ui_v2_full_app_screenshots() {
     app.active_page = PrimaryNavPage::SensLab;
     capture_view(&ctx, &mut app, &out_dir, "11_sens_lab.png", std_size, 1.0, 0.0);
 
-    // 12: AI Coach
+    // 12: AI Coach. Only the isolated synthetic fixture may be seeded.
+    if external.is_none() {
+        let coach_dir = ai_coach_dir_for_save_dir(&app.data_save_dir);
+        scaffold_ai_coach_workspace(&app.data_save_dir).unwrap();
+        let mut fixture: serde_json::Value = serde_json::from_slice(
+            include_bytes!("../../../qa/fixtures/coach_goals_contract.json")
+        ).unwrap();
+        let rows=fixture["goals"].as_array_mut().unwrap();
+        rows.truncate(2);
+        rows[0]["definition"]["name"]=serde_json::json!("Pasu 稳定分数 / Stable score");
+        rows[0]["definition"]["reason"]=serde_json::json!("先稳定成绩，再提高难度 / Build consistency");
+        rows[0]["definition"]["action_cue"]=serde_json::json!("确认后点击 / Confirm then click");
+        rows[0]["definition"]["rule"]=serde_json::json!({"kind":"consecutive","required":8,
+            "any_of":[[{"metric":"score","op":"ge","threshold":100.0}]]});
+        rows[1]["definition"]["name"]=serde_json::json!("Pasu 练习局数 / Practice runs");
+        std::fs::write(coach_dir.join("state/training_goals.json"),serde_json::to_vec(&fixture).unwrap()).unwrap();
+        app.coach_export_page.poll_training_goals(&app.data_save_dir,&app.sessions,app.sessions_refresh_seq);
+        let stored:serde_json::Value=serde_json::from_slice(&std::fs::read(coach_dir.join("state/training_goals.json")).unwrap()).unwrap();
+        assert_eq!(stored["goals"][0]["status"],"active");
+        assert_eq!(stored["goals"][1]["status"],"completed");
+    }
     app.active_page = PrimaryNavPage::AiCoach;
     capture_view(&ctx, &mut app, &out_dir, "12_ai_coach.png", std_size, 1.0, 0.0);
 
@@ -3375,6 +3400,53 @@ fn generate_ui_v2_full_app_screenshots() {
     app.sleep_preview_open = true;
     capture_view(&ctx, &mut app, &out_dir, "14_sleep_preview.png", std_size, 1.0, 0.0);
 
+    if let Some(coach_out) = std::env::var_os("KVK_COACH_VERIFY_DIR").filter(|_| external.is_none()) {
+        use crate::gui::settings::AccentPreset;
+        let coach_out=PathBuf::from(coach_out);
+        std::fs::create_dir_all(&coach_out).unwrap();
+        app.sleep_preview_open=false;
+        app.active_page=PrimaryNavPage::AiCoach;
+        app.settings.accent_preset=AccentPreset::EmberOrange;
+        apply_accent_preset(&app.settings); apply_visuals(&ctx);
+        app.lang=UiLang::Zh;
+        capture_view(&ctx,&mut app,&coach_out,"coach_zh_ember_1440.png",std_size,1.0,0.0);
+        app.settings.accent_preset=AccentPreset::FitnessIce;
+        apply_accent_preset(&app.settings); apply_visuals(&ctx);
+        app.lang=UiLang::En;
+        app.coach_export_page.show_compact_queue_for_test(false);
+        let narrow=Vec2::new(960.0,680.0);
+        // Scroll the actual workspace, not the old side queue. Require both the real
+        // goal name and its progress text to be on-screen, not merely painted out of bounds.
+        for _ in 0..15 { let _=run_full_frame(&ctx,&mut app,narrow,1.35,Vec::new()); }
+        let mut goal_visible=false;
+        for _ in 0..10 {
+            let (out,logical)=run_full_frame(&ctx,&mut app,narrow,1.35,Vec::new());
+            let visible=|needle:&str| {
+                let mut hits=Vec::new();
+                b7_collect_text(&out.shapes,needle,false,&mut hits);
+                hits.iter().any(|(pos,rect,clip)| clip.contains(*pos) &&
+                    rect.right()<=logical.x+1.0 && rect.bottom()<=logical.y+1.0 && pos.y>=0.0)
+            };
+            if visible("Stable score") && visible("Current 2/8") { goal_visible=true;break; }
+            let _=run_full_frame(&ctx,&mut app,narrow,1.35,vec![
+                egui::Event::PointerMoved(Pos2::new(logical.x*0.70,logical.y*0.50)),
+                egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:Vec2::new(0.0,-120.0),modifiers:egui::Modifiers::NONE}
+            ]);
+            for _ in 0..24 { let _=run_full_frame(&ctx,&mut app,narrow,1.35,Vec::new()); }
+        }
+        assert!(goal_visible,"active goal and progress must be visible in the narrow English workspace");
+        capture_view(&ctx,&mut app,&coach_out,"coach_en_ice_960_135.png",narrow,1.35,0.0);
+        app.coach_export_page.show_compact_queue_for_test(true);
+        capture_view(&ctx,&mut app,&coach_out,"coach_en_ice_queue_960_135.png",narrow,1.35,0.0);
+        app.coach_export_page.show_compact_queue_for_test(false);
+        app.active_page=PrimaryNavPage::Settings;
+        app.settings_section=SettingsSection::AiAndUpdate;
+        capture_view(&ctx,&mut app,&coach_out,"settings_en_ice_960_135.png",Vec2::new(960.0,680.0),1.35,0.0);
+        app.settings.accent_preset=AccentPreset::EmberOrange;
+        apply_accent_preset(&app.settings); apply_visuals(&ctx);
+        app.lang=UiLang::Zh;
+        capture_view(&ctx,&mut app,&coach_out,"settings_zh_ember_1440.png",std_size,1.0,1000.0);
+    }
     println!("UI v2 full-app screenshots written to {}", out_dir.display());
 }
 

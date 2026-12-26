@@ -39,7 +39,9 @@ pub const AI_COACH_DIR_NAME: &str = "AI Coach";
 /// 内嵌开源模板资源（位于 `assets/ai_coach_template/`）
 const TPL_AGENTS_MD: &str = include_str!("../../assets/ai_coach_template/AGENTS.md");
 const TPL_CLAUDE_MD: &str = include_str!("../../assets/ai_coach_template/CLAUDE.md");
+const TPL_RESEARCH_PROTOCOL_MD: &str = include_str!("../../assets/ai_coach_template/RESEARCH_PROTOCOL.md");
 const TPL_DATA_SCHEMA_MD: &str = include_str!("../../assets/ai_coach_template/DATA_SCHEMA.md");
+const TPL_TRAINING_GOALS_PY: &str = include_str!("../../assets/ai_coach_template/training_goals.py");
 const TPL_AC_BRIEF_PY: &str = include_str!("../../assets/ai_coach_template/ac_brief.py");
 const TPL_ROUTE3_EVIDENCE_PY: &str = include_str!("../../assets/ai_coach_template/route3_evidence.py");
 const TPL_ROUTE3_REPLAY_PY: &str = include_str!("../../assets/ai_coach_template/route3_replay.py");
@@ -1105,6 +1107,7 @@ pub fn sync_hardware_profile_to_ai_coach(
         )
     })?;
     let profile_path = memory_dir.join("player_profile.md");
+    let _lock = super::coach_workspace::lock_document(&profile_path)?;
     let existing = if profile_path.is_file() {
         fs::read_to_string(&profile_path)
             .map_err(|e| format!("读取 player_profile.md 失败: {}", e))?
@@ -1149,33 +1152,9 @@ pub fn sync_hardware_profile_to_ai_coach(
         AUTO_HW_END
     );
 
-    let updated = if let (Some(s_idx), Some(e_idx)) =
-        (existing.find(AUTO_HW_START), existing.find(AUTO_HW_END))
-    {
-        if s_idx <= e_idx {
-            let after_end = e_idx + AUTO_HW_END.len();
-            format!("{}{}{}", &existing[..s_idx], block, &existing[after_end..])
-        } else {
-            format!("{}\n\n{}\n", existing.trim_end(), block)
-        }
-    } else if let Some(sec1_pos) = existing.find("## 1.") {
-        // 尽量紧跟在第 1 节标题下方插入，若无合适空行则直接追加
-        if let Some(rel_nl) = existing[sec1_pos..].find("\n\n") {
-            let insert_at = sec1_pos + rel_nl + 2;
-            format!(
-                "{}{}\n\n{}",
-                &existing[..insert_at],
-                block,
-                existing[insert_at..].trim_start_matches('\n')
-            )
-        } else {
-            format!("{}\n\n{}\n", existing.trim_end(), block)
-        }
-    } else {
-        format!("{}\n\n{}\n", existing.trim_end(), block)
-    };
-
-    fs::write(&profile_path, updated).map_err(|e| format!("写入 player_profile.md 失败: {}", e))
+    let updated = super::coach_workspace::replace_block(&existing, AUTO_HW_START, AUTO_HW_END, &block)?;
+    crate::temp_util::write_bytes_atomic(&profile_path, updated.as_bytes())
+        .map_err(|e| format!("写入 player_profile.md 失败: {e}"))
 }
 
 /// 生成 `AI Coach` 工作区文件的结果明细
@@ -1238,36 +1217,14 @@ pub fn ai_coach_dir_for_save_dir(save_dir: &Path) -> PathBuf {
     save_dir.join(AI_COACH_DIR_NAME)
 }
 
-fn write_always_refresh(
-    path: &Path,
-    label: &str,
-    content: &str,
-    report: &mut ScaffoldReport,
-) -> Result<(), String> {
-    let existed = path.exists();
-    fs::write(path, content)
-        .map_err(|e| format!("写入 {} 失败 ({}): {}", label, path.display(), e))?;
-    if existed {
-        report.updated_files.push(label.to_string());
-    } else {
+fn write_if_missing(path: &Path, label: &str, content: &str, report: &mut ScaffoldReport) -> Result<(), String> {
+    if super::coach_workspace::create_missing(path, content.as_bytes())
+        .map_err(|e| format!("初始化 {label} 失败: {e}"))?
+    {
         report.created_files.push(label.to_string());
-    }
-    Ok(())
-}
-
-fn write_if_missing(
-    path: &Path,
-    label: &str,
-    content: &str,
-    report: &mut ScaffoldReport,
-) -> Result<(), String> {
-    if path.exists() {
+    } else {
         report.preserved_files.push(label.to_string());
-        return Ok(());
     }
-    fs::write(path, content)
-        .map_err(|e| format!("初始化 {} 失败 ({}): {}", label, path.display(), e))?;
-    report.created_files.push(label.to_string());
     Ok(())
 }
 
@@ -1287,6 +1244,7 @@ pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, St
     let state_dir = ai_coach_dir.join("state");
     let memory_dir = ai_coach_dir.join("memory");
     let data_runs_dir = ai_coach_dir.join("data").join("runs");
+    let research_dir = ai_coach_dir.join("research");
 
     for dir in [
         &sessions_dir,
@@ -1295,20 +1253,24 @@ pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, St
         &state_dir,
         &memory_dir,
         &data_runs_dir,
+        &research_dir.join("findings"),
+        &research_dir.join("hypotheses"),
+        &research_dir.join("scripts"),
+        &research_dir.join("archive"),
     ] {
         fs::create_dir_all(dir).map_err(|e| format!("创建目录失败 ({}): {}", dir.display(), e))?;
     }
 
+    let _upgrade_lock = super::coach_workspace::lock_document(&ai_coach_dir.join(".template_upgrade"))?;
     let mut report = ScaffoldReport {
         ai_coach_dir: ai_coach_dir.clone(),
         ..Default::default()
     };
 
+    // Publish shared modules first, then their entry points, then the instructions which
+    // reference them. Each replacement is atomic and backed up; avoid a newly launched Agent
+    // observing a new entry point before its dependency exists.
     for (name, content) in [
-        ("AGENTS.md", TPL_AGENTS_MD),
-        ("CLAUDE.md", TPL_CLAUDE_MD),
-        ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
-        ("ac_brief.py", TPL_AC_BRIEF_PY),
         ("route3_evidence.py", TPL_ROUTE3_EVIDENCE_PY),
         ("route3_replay.py", TPL_ROUTE3_REPLAY_PY),
         ("route3_sensitivity.py", TPL_ROUTE3_SENSITIVITY_PY),
@@ -1317,10 +1279,21 @@ pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, St
         ("sce_parser.py", TPL_SCE_PARSER_PY),
         ("sources.py", TPL_SOURCES_PY),
         ("recorder.py", TPL_RECORDER_PY),
+        ("ac_brief.py", TPL_AC_BRIEF_PY),
+        ("training_goals.py", TPL_TRAINING_GOALS_PY),
         ("make-brief.bat", TPL_MAKE_BRIEF_BAT),
         ("recorder_ctl.bat", TPL_RECORDER_CTL_BAT),
+        ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
+        ("RESEARCH_PROTOCOL.md", TPL_RESEARCH_PROTOCOL_MD),
+        ("AGENTS.md", TPL_AGENTS_MD),
+        ("CLAUDE.md", TPL_CLAUDE_MD),
     ] {
-        write_always_refresh(&ai_coach_dir.join(name), name, content, &mut report)?;
+        let (created, updated) = super::coach_workspace::refresh_managed(
+            &ai_coach_dir.join(name), content.as_bytes(), &ai_coach_dir.join("template_backups"),
+        ).map_err(|e| format!("{name}: {e}"))?;
+        if created { report.created_files.push(name.into()); }
+        else if updated { report.updated_files.push(name.into()); }
+        else { report.preserved_files.push(name.into()); }
     }
 
     let empty_state = format!(
@@ -1334,6 +1307,8 @@ pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, St
         &mut report,
     )?;
 
+    write_if_missing(&state_dir.join("training_goals.json"), "state/training_goals.json",
+        "{\"schema_version\":1,\"goals\":[]}\n", &mut report)?;
     let empty_manifest = format!(
         "{{\n  \"schema_version\": 1,\n  \"updated_at\": \"{}\",\n  \"sessions\": []\n}}\n",
         current_iso8601_utc()
@@ -1358,6 +1333,10 @@ pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, St
         &mut report,
     )?;
 
+    write_if_missing(&memory_dir.join("preferences.md"), "memory/preferences.md",
+        "# 玩家长期偏好\n\n仅记录用户明确表达的复盘、训练和沟通偏好，可手动编辑。临时情绪与猜测不要长期固化。\n", &mut report)?;
+    write_if_missing(&memory_dir.join("research_index.md"), "memory/research_index.md",
+        "# 研究索引\n\n按场景/问题/主题记录已有研究、日期、结论状态和相对路径。原始证据留在原处；失效记录注明原因。\n", &mut report)?;
     Ok(report)
 }
 
@@ -1368,7 +1347,12 @@ pub fn inspect_ai_coach_workspace(save_dir: &Path) -> Vec<(&'static str, bool)> 
         ("AGENTS.md", dir.join("AGENTS.md").is_file()),
         ("CLAUDE.md", dir.join("CLAUDE.md").is_file()),
         ("DATA_SCHEMA.md", dir.join("DATA_SCHEMA.md").is_file()),
+        ("RESEARCH_PROTOCOL.md", dir.join("RESEARCH_PROTOCOL.md").is_file()),
+        ("memory/preferences.md", dir.join("memory/preferences.md").is_file()),
+        ("memory/research_index.md", dir.join("memory/research_index.md").is_file()),
         ("ac_brief.py", dir.join("ac_brief.py").is_file()),
+        ("training_goals.py", dir.join("training_goals.py").is_file()),
+        ("state/training_goals.json", dir.join("state/training_goals.json").is_file()),
         ("route3_evidence.py", dir.join("route3_evidence.py").is_file()),
         ("route3_replay.py", dir.join("route3_replay.py").is_file()),
         ("route3_sensitivity.py", dir.join("route3_sensitivity.py").is_file()),
@@ -1729,7 +1713,9 @@ mod tests {
             ("AGENTS.md", TPL_AGENTS_MD),
             ("CLAUDE.md", TPL_CLAUDE_MD),
             ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
+            ("RESEARCH_PROTOCOL.md", TPL_RESEARCH_PROTOCOL_MD),
             ("ac_brief.py", TPL_AC_BRIEF_PY),
+            ("training_goals.py", TPL_TRAINING_GOALS_PY),
             ("route3_evidence.py", TPL_ROUTE3_EVIDENCE_PY),
             ("route3_replay.py", TPL_ROUTE3_REPLAY_PY),
             ("route3_sensitivity.py", TPL_ROUTE3_SENSITIVITY_PY),
@@ -1755,8 +1741,11 @@ mod tests {
                 "exported_sessions/manifest.json",
                 r#"{"sessions":["a.json"]}"#,
             ),
+            ("state/training_goals.json", r#"{"schema_version":999,"goals":[],"personal":"retain even if unknown"}"#),
             ("memory/coaching_log.md", "# 历史教练记录\n- kept"),
             ("memory/player_profile.md", "# 玩家档案\r\n- 纯指握\r\n"),
+            ("memory/preferences.md", "# 用户手改\n- 要短回复"),
+            ("memory/research_index.md", "# 旧研究\n证据"),
         ];
         for (name, content) in user_files {
             let path = coach_dir.join(name);
@@ -1764,10 +1753,18 @@ mod tests {
             fs::write(path, content).unwrap();
         }
 
+        let private_paths = ["research/findings/old.md", "research/scripts/check.py", "research/archive/old.json", ".state.json", "data/runs/old.krun.gz"];
+        for name in private_paths { fs::write(coach_dir.join(name), b"legacy bytes\xff").unwrap(); }
+        let raw = sessions_dir_for_save_dir(&save_dir).join("raw.json");
+        fs::write(&raw, b"raw telemetry").unwrap();
         let rep2 = scaffold_ai_coach_workspace(&save_dir).expect("二次生成应成功");
-        assert!(rep2.updated_files.contains(&"AGENTS.md".to_string()));
+        for name in private_paths { assert_eq!(fs::read(coach_dir.join(name)).unwrap(), b"legacy bytes\xff"); }
+        assert_eq!(fs::read(raw).unwrap(), b"raw telemetry");
+        assert!(rep2.preserved_files.contains(&"AGENTS.md".to_string()));
         assert!(rep2.updated_files.contains(&"ac_brief.py".to_string()));
         assert_template("ac_brief.py", TPL_AC_BRIEF_PY);
+        assert!(fs::read_dir(coach_dir.join("template_backups")).unwrap().any(|e|
+            fs::read(e.unwrap().path()).unwrap() == b"# drifted runtime copy\n"));
         for (name, content) in user_files {
             assert!(
                 rep2.preserved_files.iter().any(|file| file == name),
