@@ -57,6 +57,49 @@ class GoalContractTests(unittest.TestCase):
             self.assertEqual(mcp.query_training_goals(id_,True)["total"],2)
         self.assertEqual((self.root/"state/coach_state.json").read_text(encoding="utf-8"),"{}")
 
+    def test_mcp_workspace_override_routes_catalog_goal_and_prescription_together(self):
+        import os
+        import ac_brief as brief
+
+        project = self.root / "project"
+        default = project / "output/ai coach"
+        other = self.root / "custom"
+        for workspace, runs in ((default, 1), (other, 2)):
+            (workspace / "state").mkdir(parents=True)
+            (workspace / "state/coach_state.json").write_bytes(b'{"custom":"keep"}')
+            exports = workspace / "exported_sessions"
+            exports.mkdir()
+            for n in range(runs):
+                (exports / f"run-{n}.json").write_text(json.dumps({
+                    "schema_version": "1.0.0", "session_meta": {"scenario_name": "Example"},
+                }), encoding="utf-8")
+        scenario = self.root / "Example.sce"
+        scenario.write_text("Duration=60\n", encoding="utf-8")
+        game_playlists = self.root / "playlists"
+        game_playlists.mkdir()
+        items = [{"scenario_name": "Example", "target_runs": 3,
+                  "target_metric_goal": "10", "action_cue": "steady"}]
+        with patch.dict(os.environ, KOVAAKS_PROJECT_ROOT=str(project),
+                        KOVAAKS_ROUTE3_SESSIONS_DIR="", KOVAAKS_COACH_WORKSPACE=""), \
+                patch.object(brief.sce_parser, "index_sce_files", return_value={"example": str(scenario)}), \
+                patch.object(brief, "resolve_kovaaks_playlists_dirs", return_value=[str(game_playlists)]):
+            self.assertEqual(mcp.list_local_scenarios()["scenarios"][0]["played_runs"], 1)
+            with patch.dict(os.environ, KOVAAKS_COACH_WORKSPACE=str(other)):
+                self.assertEqual(mcp.create_training_goal(self.example)["status"], "ok")
+                self.assertEqual(mcp.write_training_prescription("Test", "focus", items)["status"], "ok")
+                self.assertEqual(mcp.list_local_scenarios()["scenarios"][0]["played_runs"], 2)
+            self.assertEqual((default / "state/coach_state.json").read_bytes(), b'{"custom":"keep"}')
+            self.assertFalse((default / goals.FILE).exists())
+            self.assertTrue((other / goals.FILE).is_file())
+            self.assertEqual(json.loads((other / "state/coach_state.json").read_text(encoding="utf-8"))
+                             ["active_prescription"]["playlist_name"], "Test")
+            self.assertTrue((game_playlists / "Test.json").is_file())
+            missing = self.root / "typo"
+            with patch.dict(os.environ, KOVAAKS_COACH_WORKSPACE=str(missing)):
+                self.assertEqual(mcp.write_training_prescription("Wrong", "focus", items)["status"], "error")
+            self.assertFalse(missing.exists())
+            self.assertFalse((game_playlists / "Wrong.json").exists())
+
     def test_invalid_inputs_and_future_or_corrupt_ledger_no_write(self):
         for key,value in [("rule",{"kind":"python","required":1,"code":"bad"}),
                         ("rule",{"kind":"rolling_count","required":7,"window":5,"any_of":[[{"metric":"score","op":"ge","threshold":0}]]}),
