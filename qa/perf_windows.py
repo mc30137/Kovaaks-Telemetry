@@ -154,12 +154,23 @@ def resources(handle, ui):
     check(kernel.GetThreadTimes(ui, *(c.byref(f) for f in ui_times)))
     check(kernel.K32GetProcessMemoryInfo(handle, c.byref(mem), c.sizeof(mem)))
     check(kernel.GetProcessHandleCount(handle, c.byref(handles)))
-    return dict(t=time.perf_counter(), ui=(ui_times[2].value + ui_times[3].value) / 1e7,
+    cycles, ui_cycles = c.c_ulonglong(), c.c_ulonglong()
+    check(kernel.QueryProcessCycleTime(handle, c.byref(cycles)))
+    check(kernel.QueryThreadCycleTime(ui, c.byref(ui_cycles)))
+    return dict(t=time.perf_counter(), cycles=cycles.value, ui_cycles=ui_cycles.value,
+                ui=(ui_times[2].value + ui_times[3].value) / 1e7,
                 cpu=(times[2].value + times[3].value) / 1e7,
                 private_mib=mem.private / 2**20, working_mib=mem.ws / 2**20,
                 handles=handles.value, gdi=user.GetGuiResources(handle, 0),
                 user=user.GetGuiResources(handle, 1))
 
+
+
+def cycle_rates(start, end):
+    # 累计 CPU 时间常有量化误差。原生周期只用来交叉核验忙闲，不能按标称频率换算占用率。
+    scale = 1e6 * (end["t"] - start["t"])
+    return dict(mcycles_s=(end["cycles"] - start["cycles"]) / scale,
+                ui_mcycles_s=(end["ui_cycles"] - start["ui_cycles"]) / scale)
 
 
 def display():
@@ -205,7 +216,8 @@ def sample_phase(handle, ui, msg, gpu, name, seconds, log):
             raise RuntimeError("窗口状态不符 %s %s" % (name, status))
         cur = resources(handle, ui)
         dt = cur["t"] - prev["t"]
-        data = {k: v for k, v in cur.items() if k not in ("t", "cpu", "ui")}
+        data = {k: v for k, v in cur.items() if k not in ("t", "cpu", "ui", "cycles", "ui_cycles")}
+        data.update(cycle_rates(prev, cur))
         sys_end = system_times()
         data.update(ui_cpu_pct=100 * (cur["ui"]-prev["ui"]) / dt,
                     system_cpu_pct=system_pct(sys_start, sys_end),
@@ -291,6 +303,7 @@ def direct_hide(exe, env, folder, seconds):
         values = dict(cpu_total_pct=[100*(end["cpu"] - start["cpu"]) / duration],
                       ui_cpu_total_pct=[100*(end["ui"] - start["ui"]) / duration])
         values["updates_total_hz"] = [len(after["frames"]) / duration]
+        values.update({k: [v] for k, v in cycle_rates(start, end).items()})
         print("  window_direct_hide %.2f%% CPU, %.2f%% UI" %
               (values["cpu_total_pct"][0], values["ui_cpu_total_pct"][0]), flush=True)
         with (folder / "window_direct_hide.json").open("x") as out:
@@ -329,6 +342,8 @@ def mixed(exe, env, folder, sample):
             if phase == "refresh" and not hz:
                 raise RuntimeError("压力窗口未重绘")
             cpu = (end["cpu"] - start["cpu"]) * 100 / seconds
+            metrics = dict(cpu_total_pct=[cpu], updates_total_hz=[hz])
+            metrics.update({k: [v] for k, v in cycle_rates(start, end).items()})
             with (subdir / "window.json").open("x") as out:
-                json.dump(dict(case="window", metrics=dict(cpu_total_pct=[cpu], updates_total_hz=[hz]),
+                json.dump(dict(case="window", metrics=metrics,
                                meta=dict(status=after, renderer=setup["renderer"], elapsed_s=seconds)), out)

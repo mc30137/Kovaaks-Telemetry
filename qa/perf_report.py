@@ -45,10 +45,27 @@ def required(info):
     return cases
 
 
+def sampling_tail(row, case, number):
+    """极端间隔可能集中在一轮，跨轮中位数和 P99 都看不到。单独报告，不改门槛。"""
+    intervals = row["metrics"].get("interval_us")
+    if not intervals:
+        return None
+    late = sum(v > 4000 for v in intervals)
+    if row["meta"].get("over_4ms", late) != late:
+        raise ValueError("逐拍时序与超时计数不符 " + case)
+    waits = sum(row["metrics"].get("wait_timeouts", []))
+    if late or waits:
+        return (f"第 {number} 轮 {case} 有 {late}/{len(intervals)} 个间隔超过 4 ms，"
+                f"最长 {max(intervals)/1000:.3f} ms" +
+                (f"，等待超时 {waits} 次" if waits else ""))
+    return None
+
+
 def summarize(folder, info):
     pool = defaultdict(list)
     rounds = defaultdict(list)
     warnings = []
+    tails = []
     fixtures = {}
     count = info["config"]["rounds"]
     for n in range(count):
@@ -80,17 +97,22 @@ def summarize(folder, info):
                 name = case + "." + key
                 rounds[name].append(stats(values))
                 pool[name].extend(values)
+            tail = sampling_tail(row, case, n + 1)
+            if tail:
+                tails.append(tail)
         missing = required(info) - cases
         if missing:
             raise ValueError("缺少工况 " + str(sorted(missing)))
-    if any(run["system_busy_pct"] > 50 for run in info["runs"]):
-        warnings.append("系统总负载超过 50%，建议在空闲时复测")
+    for run in info["runs"]:
+        if run["system_busy_pct"] > 50:
+            warnings.append("第 %s 轮 %s 系统总负载 %.2f%%，超过 50%%，建议在空闲时复测" %
+                            (run.get("round", "?"), run.get("test", ""), run["system_busy_pct"]))
     result = {}
     for key, values in pool.items():
         result[key] = dict(pooled=stats(values), rounds=rounds[key])
     for warning in sorted(set(warnings)):
         print("WARNING", warning)
-    return dict(metrics=result, workloads=fixtures, warnings=sorted(set(warnings)))
+    return dict(metrics=result, workloads=fixtures, warnings=sorted(set(warnings)), tails=tails)
 
 
 def rule(name):
@@ -197,7 +219,24 @@ def write_tables(folder, info, result):
             "分位数按所有原始样本汇总。P95 少于 20 个样本、P99 少于 100 个样本时省略。",
             "比较器另按轮计算。窗口 idle / refresh / refresh33 / challenge 是模拟焦点，非游戏帧率。", ""]
     rows += ["- " + w for w in result["warnings"]]
+    if result.get("tails"):
+        rows += ["", "## 逐轮采样长尾", "", "仅列出有长间隔或等待超时的工况，单次长间隔不能证明已采帧丢失。", ""]
+        rows += ["- " + text for text in result["tails"]]
     metrics = result["metrics"]
+    if cfg["suite"] in ("window", "full"):
+        rows += ["", "## 窗口 CPU 交叉核验", "",
+                 "前两列取每轮整段进程 CPU 的中位和范围。周期取进程与 UI 线程样本中位，单位为百万周期/秒。"
+                 "接近零的 CPU 时间可能受计时量化影响，不能把周期直接换算成百分比。", "",
+                 "|状态|单核 CPU %|各轮范围 %|进程周期|UI 周期|", "|---|---:|---|---:|---:|"]
+        for key in sorted(metrics):
+            if not key.startswith("window_") or not key.endswith(".cpu_total_pct"):
+                continue
+            phase = key.split(".")[0]
+            cpu = [r["p50"] for r in metrics[key]["rounds"]]
+            cycles = [phase + suffix for suffix in (".mcycles_s", ".ui_mcycles_s")]
+            vals = [("%.2f" % metrics[k]["pooled"]["p50"]) if k in metrics else "—" for k in cycles]
+            rows.append("|%s|%.2f|%.2f–%.2f|%s|%s|" %
+                        (phase, median(cpu), min(cpu), max(cpu), *vals))
     if cfg["suite"] == "soak":
         cycles = cfg["cycles"]
         k = min(3, max(1, cycles // 3))

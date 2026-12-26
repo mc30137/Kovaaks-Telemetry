@@ -61,6 +61,17 @@ class PerfTests(unittest.TestCase):
         s = report.stats(list(range(1, 101)))
         self.assertEqual((s["p50"], s["p95"], s["p99"]), (50.5, 95, 99))
 
+    def test_isolated_stall_is_visible_and_counter_checked(self):
+        row = dict(metrics=dict(interval_us=[2000]*1000 + [4000, 20049.2], wait_timeouts=[1]),
+                   meta=dict(over_4ms=1))
+        text = report.sampling_tail(row, "sampling_idle", 3)
+        for label in ("第 3 轮", "1/1002", "20.049 ms", "等待超时 1 次"):
+            self.assertIn(label, text)
+        row["meta"]["over_4ms"] = 0
+        with self.assertRaises(ValueError):
+            report.sampling_tail(row, "sampling_idle", 3)
+        self.assertIsNone(report.sampling_tail(dict(metrics=dict(interval_us=[4000]), meta={}), "ok", 1))
+
     def test_lower_rate_and_higher_cost(self):
         def state(key, old, new):
             series = lambda values: [report.stats([i]) for i in values]
