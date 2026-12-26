@@ -30,12 +30,13 @@ import shutil
 import statistics
 import subprocess
 import sys
-import tempfile
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+from coach_document_io import load_json, _strict_object, _sibling_tmp, _stage_json, _coach_state_write_lock
 
 import kinematics as km
 import perf_parser as pp
@@ -140,29 +141,6 @@ DOMAIN_METRICS = {
     "target_switching": METRIC_META_SWITCHING,
     "continuous_tracking": METRIC_META_TRACKING,
 }
-
-
-def load_json(path: str, default: Any = None) -> Any:
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError, RecursionError):
-        return default
-
-
-def _strict_object(path: Path) -> Dict[str, Any]:
-    """仅不存在才是空初始状态；损坏/未来协议必须保留并停止写入。"""
-    try:
-        with path.open(encoding="utf-8-sig") as f:
-            value = json.load(f)
-    except FileNotFoundError:
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError(f"{path.name} 顶层必须是对象")
-    version = value.get("schema_version", 1)
-    if type(version) is not int or version != 1:
-        raise ValueError(f"{path.name} 未知协议版本，保留原文件")
-    return value
 
 
 def read_state() -> Dict[str, Any]:
@@ -1020,43 +998,6 @@ def _prescription_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             row["physics_tag"] = sce_parser.format_physics_tag(phys)
         normalized.append(row)
     return normalized
-
-
-def _sibling_tmp(path: Path, cleanup: ExitStack) -> Path:
-    """在同一文件系统内暂存，以便原子替换；失败或成功均清理临时文件。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as f:
-        tmp = Path(f.name)
-    cleanup.callback(tmp.unlink, missing_ok=True)
-    return tmp
-
-
-def _stage_json(path: Path, data: Dict[str, Any], cleanup: ExitStack) -> Path:
-    tmp = _sibling_tmp(path, cleanup)
-    with tmp.open("w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    return tmp
-
-
-@contextmanager
-def _coach_state_write_lock(ledger: Path) -> Iterator[None]:
-    """串行化 Python 端对同一账本的读改写，避免处方与分析标记互相覆盖。"""
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "nt":
-        # 独占临时文件随句柄关闭自动删除，进程异常退出也会释放。
-        try:
-            fd = os.open(str(ledger) + ".lock.tmp", os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY)
-        except FileExistsError as exc:
-            raise OSError("教练账本正在写入，请稍后重试") from exc
-    else:
-        import fcntl
-        fd = os.open(str(ledger.parent), os.O_RDONLY)
-    try:
-        if os.name != "nt":
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
 
 
 def write_kovaaks_playlist_and_prescription(

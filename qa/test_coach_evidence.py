@@ -103,6 +103,27 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn(b"--sens-audit", result.stdout)
         self.assertIn(b"--exported", result.stdout)
 
+    def test_packaged_goal_capabilities_do_not_load_replay_or_discover_game_paths(self):
+        # 服务旁安装布局；不借用源码树或旧解释器的 sys.modules。
+        runtime = self.root / "service"
+        runtime.mkdir()
+        for path in (ROOT / "assets/ai_coach_template").glob("*.py"):
+            shutil.copyfile(path, runtime / path.name)
+        for name in ("kovaaks_mcp_server.py", "kovaaks_mcp_replay.py"):
+            shutil.copyfile(ROOT / name, runtime / name)
+        for entry in ("import training_goals as api; caps = api.capabilities()",
+                      "import kovaaks_mcp_server as api; caps = api.training_goal_capabilities()"):
+            probe = (
+                "import json,sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
+                + entry + "; print(json.dumps({'schema': caps['schema_version'], 'modules': sorted("
+                "name for name in sys.modules if (Path(sys.argv[1]) / (name+'.py')).is_file() "
+                "and not name.startswith('kovaaks_mcp_'))}))"
+            )
+            result = subprocess.run([sys.executable, "-I", "-c", probe, str(runtime)],
+                                    capture_output=True, check=True, cwd=self.root)
+            self.assertEqual(json.loads(result.stdout),
+                             {"schema": 1, "modules": ["coach_document_io", "training_goals"]})
+
     def test_flat_session_key_uses_gui_local_day_and_handles_invalid_time(self):
         day = datetime.fromtimestamp(START / 1000).strftime("%Y-%m-%d")
         self.assertEqual(coach._route3_session_key("run.json", report()), f"{day}/run.json")

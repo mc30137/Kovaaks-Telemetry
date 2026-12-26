@@ -1499,6 +1499,9 @@ mod tests {
         for name in &asset_names {
             assert_template(name);
         }
+        let installed_at = |name: &str| rep1.created_files.iter().position(|p| p == name).unwrap();
+        assert!(installed_at("coach_document_io.py") < installed_at("ac_brief.py"));
+        assert!(installed_at("coach_document_io.py") < installed_at("training_goals.py"));
 
         // 二次生成应修复漂移的托管脚本，并原样保留用户状态与记忆。
         fs::write(coach_dir.join("ac_brief.py"), "# drifted runtime copy\n").unwrap();

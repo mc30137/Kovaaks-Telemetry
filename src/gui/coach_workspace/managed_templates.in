@@ -1,5 +1,6 @@
 managed_templates!
 [
+    ["coach_document_io.py", 175],
     ["route3_evidence.py", 100],
     ["route3_replay.py", 110],
     ["route3_sensitivity.py", 120],

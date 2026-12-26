@@ -8,7 +8,7 @@ import sys
 import time
 import uuid
 
-from ac_brief import _coach_state_write_lock, _stage_json
+from coach_document_io import _coach_state_write_lock, _stage_json
 
 FILE = "state/training_goals.json"
 MAX_ACTIVE = 32

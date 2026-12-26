@@ -872,16 +872,21 @@ def _summarize_report(
     return result
 
 
-def _coach_module() -> Any:
-    """从服务自带模板或部署在服务旁的 Coach 工作区加载共用实现。"""
+def _add_coach_tool_directory() -> None:
+    """只定位服务自带或随服务部署的工具；数据工作区覆盖项不能用作模块搜索路径。"""
     server_dir = Path(__file__).resolve().parent
     for directory in (server_dir / "assets" / "ai_coach_template", server_dir, server_dir / "output" / "ai coach"):
         if (directory / "ac_brief.py").is_file():
             if str(directory) not in sys.path:
                 sys.path.insert(0, str(directory))
-            import ac_brief
-            return ac_brief
+            return
     raise FileNotFoundError("服务目录中找不到 AI Coach 的 ac_brief.py")
+
+
+def _coach_module() -> Any:
+    _add_coach_tool_directory()
+    import ac_brief
+    return ac_brief
 
 
 def _coach_workspace() -> Path:
@@ -899,7 +904,7 @@ def _coach_workspace() -> Path:
 
 
 def _training_goals_module():
-    _coach_module()  # same package lookup, no model-specific dependencies
+    _add_coach_tool_directory()
     import training_goals
     return training_goals
 
