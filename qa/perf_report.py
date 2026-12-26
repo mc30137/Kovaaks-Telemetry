@@ -1,0 +1,229 @@
+"""比较独立轮次，保留原始长尾。不把同轮数千帧当作独立版本重复。"""
+import json
+import math
+from collections import defaultdict
+from statistics import median, mean
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf8"))
+
+
+def stats(samples):
+    if not samples or not all(type(v) in (int, float) and math.isfinite(v) and v >= 0
+                              for v in samples):
+        raise ValueError("需要有限、非负、非空的计时或资源样本")
+    ordered = sorted(samples)
+    return dict(n=len(samples), mean=mean(samples), p50=median(samples),
+                p95=ordered[math.ceil(.95 * len(samples))-1],
+                p99=ordered[math.ceil(.99 * len(samples))-1], maximum=ordered[-1])
+
+
+def required(info):
+    cfg = info["config"]
+    suite = cfg["suite"]
+    cases = set()
+    if suite == "mixed":
+        cases.update("mixed_" + phase + "_" + case for phase in ("minimized", "tray", "refresh")
+                     for case in ("window", "sampling_idle", "sampling_loaded", "sampling_diagnostic", "sampling_spill"))
+    if suite in ("sampling", "core", "full"):
+        cases.update("sampling_" + label for label in ("idle", "loaded", "diagnostic", "spill"))
+    if suite in ("history", "core", "full"):
+        cases.update("component_" + label for label in ("ring_push_batch", "ring_drain_batch",
+                     "analyze_report", "replay_build_json", "replay_json_decode"))
+        cases.update(("diagnosis_1000", "diagnosis_10000", "drawer_250", "drawer_2000",
+                      "drawer_10000", "history_charts", "history_1000", "history_10000"))
+        if info["snapshot"]:
+            cases.add("history_snapshot")
+    if suite in ("window", "full", "soak"):
+        cases.add("window_start")
+        phases = ["idle", "refresh", "challenge", "background"]
+        if suite == "soak":
+            cases.update("cycle_%03d_%s" % (i, p) for i in range(cfg["cycles"]) for p in phases)
+        else:
+            cases.update("window_" + p for p in phases + ["refresh33", "minimized", "tray", "direct_hide"])
+    return cases
+
+
+def summarize(folder, info):
+    pool = defaultdict(list)
+    rounds = defaultdict(list)
+    warnings = []
+    fixtures = {}
+    count = info["config"]["rounds"]
+    for n in range(count):
+        current = folder / ("round-%02d" % (n+1))
+        cases = set()
+        mixed = info["config"]["suite"] == "mixed"
+        for path in sorted(current.glob("mixed_*/*.json" if mixed else "*.json")):
+            row = read(path)
+            case = row["case"]
+            if case != path.stem or not row["metrics"]:
+                raise ValueError("无效数据 " + str(path))
+            if mixed:
+                case = path.parent.name + "_" + case
+            cases.add(case)
+            meta = row["meta"]
+            # 数据规模、采集并发度、视口与显卡必须可比。耗时、编码结果字节数等可变。
+            keys = ("sessions", "rows", "bots", "load_workers", "raw_frames",
+                    "high_resolution_timer", "renderer", "spilled")
+            workload = {k: meta[k] for k in keys if k in meta}
+            status = meta.get("status", {})
+            for k in ("size", "scale"):
+                if k in status:
+                    workload[k] = status[k]
+            if fixtures.setdefault(case, workload) != workload:
+                warnings.append("轮间负载条件变化 " + case)
+            if "gpu_samples" in row["meta"] and row["meta"]["gpu_samples"] < info["config"]["window_seconds"]:
+                warnings.append("GPU 计数器样本不全 " + case)
+            for key, values in row["metrics"].items():
+                name = case + "." + key
+                rounds[name].append(stats(values))
+                pool[name].extend(values)
+        missing = required(info) - cases
+        if missing:
+            raise ValueError("缺少工况 " + str(sorted(missing)))
+    if any(run["system_busy_pct"] > 50 for run in info["runs"]):
+        warnings.append("系统总负载超过 50%，建议在空闲时复测")
+    result = {}
+    for key, values in pool.items():
+        result[key] = dict(pooled=stats(values), rounds=rounds[key])
+    for warning in sorted(set(warnings)):
+        print("WARNING", warning)
+    return dict(metrics=result, workloads=fixtures, warnings=sorted(set(warnings)))
+
+
+def rule(name):
+    """返回方向、相对门槛、绝对门槛。其余数据只作诊断，避免批量误报。"""
+    _, key = name.split(".")
+    if key == "effective_hz":
+        return -1, .02, 5
+    if key == "over_4ms_pct":
+        return 1, .5, .1
+    if key in ("thread_cpu_pct", "cpu_total_pct", "gpu_3d_pct"):
+        return 1, .20, .5 if key == "gpu_3d_pct" else 2
+    if key == "private_mib":
+        return 1, .10, 16
+    if key == "thread_cycles_per_tick":
+        return 1, .20, 20000
+    if key in ("jitter_us", "read_us", "lookup_us", "elapsed_us", "update_us"):
+        return 1, .20, 10
+    if key.endswith("_ms") and key not in ("interval_ms", "diagnosis_step_ms", "drain_ms"):
+        return 1, .20, .2
+    return None
+
+
+def check_metric(name, old, new, stat):
+    direction, relative, floor = rule(name)
+
+    def center(series):
+        vals = [r[stat] for r in series]
+        mid = median(vals)
+        return mid, median(abs(v - mid) for v in vals)
+
+    base, ma = center(old)
+    current, mb = center(new)
+    noise = 3 * 1.4826 * max(ma, mb)
+    threshold = max(relative * base, floor)
+    loss = direction * (current - base)
+    state = "ok"
+    if loss > threshold:
+        if loss <= noise or min(len(old), len(new)) < 3:
+            state = "recheck"
+        else:
+            state = "regression"
+    return dict(name=name, statistic=stat, before=base, after=current,
+                delta_pct=100*(current-base)/base if base else None,
+                threshold=threshold, noise=noise, state=state)
+
+
+def compare(old, new):
+    a, b = [read(path / "manifest.json") for path in (old, new)]
+    if not a["completed"] or not b["completed"]:
+        raise ValueError("未完成测量不能参与比较")
+    for k in ("schema", "config", "environment", "snapshot"):
+        if a[k] != b[k]:
+            print("INCOMPATIBLE", k)
+            return 2
+    if a["config"]["suite"] == "soak" or a["config"]["rounds"] < 3:
+        print("INCONCLUSIVE 版本比较需要至少 3 轮独立进程")
+        return 2
+    x, y = summarize(old, a), summarize(new, b)
+    results = []
+    invalid = bool(x["warnings"] or y["warnings"])
+    if x["workloads"] != y["workloads"]:
+        print("INCOMPATIBLE workloads")
+        return 2
+    for name in sorted(set(x["metrics"]) | set(y["metrics"])):
+        if name.endswith(("refresh.updates_total_hz", "refresh33.updates_total_hz", "refresh_window.updates_total_hz")):
+            # 不能通过少画帧把 CPU/GPU 降低直接判作优化。
+            a_hz, b_hz = [v["metrics"].get(name, {}).get("pooled", {}).get("p50", 0)
+                          for v in (x, y)]
+            if not a_hz or abs(b_hz / a_hz - 1) > .10:
+                print("RECHECK", name, a_hz, b_hz)
+                invalid = True
+        if not rule(name):
+            continue
+        first, last = [r["metrics"].get(name, {}).get("rounds", []) for r in (x, y)]
+        if min(len(first), len(last)) < a["config"]["rounds"]:
+            print("MISSING", name)
+            invalid = True
+            continue
+        for stat in ("p50", "p95"):
+            if stat == "p95" and min(row["n"] for row in first + last) < 30:
+                continue
+            result = check_metric(name, first, last, stat)
+            results.append(result)
+            if result["state"] != "ok":
+                print(result["state"], name, stat, "%.4g -> %.4g" %
+                      (result["before"], result["after"]))
+    code = 2 if invalid or not results else int(any(r["state"] == "regression" for r in results))
+    if not code and any(r["state"] == "recheck" for r in results):
+        code = 2
+    file = new / ("comparison-" + a["start_utc"] + ".json")
+    file.write_text(json.dumps(dict(results=results, code=code, baseline=a["commit"],
+                                    candidate=b["commit"]), indent=2), encoding="utf8")
+    print("Compared", len(results), "exit", code, file)
+    return code
+
+
+def write_tables(folder, info, result):
+    cfg = info["config"]
+    rows = ["# Windows Release 性能基准", "",
+            "Git " + info["commit"] + ("（有未提交修改）" if info["dirty"] else ""),
+            "", " · ".join([info["start_utc"], cfg["suite"], str(cfg["rounds"]) + " 轮",
+                            info["environment"]["cpu"]]), "",
+            "CPU 以单逻辑核为 100%。GPU 为该进程最忙的 3D 引擎。单位见指标后缀。",
+            "分位数按所有原始样本汇总。P95 少于 20 个样本、P99 少于 100 个样本时省略。",
+            "比较器另按轮计算。窗口 idle / refresh / refresh33 / challenge 是模拟焦点，非游戏帧率。", ""]
+    rows += ["- " + w for w in result["warnings"]]
+    metrics = result["metrics"]
+    if cfg["suite"] == "soak":
+        cycles = cfg["cycles"]
+        k = min(3, max(1, cycles // 3))
+        rows += ["", "## 长测同状态变化", "",
+                 "首尾各 %d 个周期的周期中位数再取中位数，末列为全部周期的线性斜率。"
+                 "请结合原始时序判断平台期和阶跃。" % k, "",
+                 "|状态|指标|首段|尾段|变化|每周期变化|",
+                 "|---|---|---:|---:|---:|---:|"]
+        for phase in ("idle", "refresh", "challenge", "background"):
+            for key in ("private_mib", "working_mib", "handles", "gdi", "user",
+                        "cpu_total_pct", "updates_total_hz", "update_us"):
+                names = ["cycle_%03d_%s.%s" % (i, phase, key) for i in range(cycles)]
+                if not all(n in metrics for n in names):
+                    continue
+                v = [metrics[n]["pooled"]["p50"] for n in names]
+                a, b = median(v[:k]), median(v[-k:])
+                center = (cycles - 1) / 2
+                slope = sum((i-center)*y for i, y in enumerate(v)) / max(
+                    .5, sum((i-center)**2 for i in range(cycles)))
+                rows.append("|%s|%s|%.4g|%.4g|%+.4g|%+.4g|" % (phase, key, a, b, b-a, slope))
+    rows += ["", "## 样本统计", "", "|工况.指标|N|均值|P50|P95|P99|最大|",
+             "|---|---:|---:|---:|---:|---:|---:|"]
+    for name, metric in sorted(metrics.items()):
+        s = metric["pooled"]
+        rows.append("|%s|%d|%.5g|%.5g|%s|%s|%.5g|" %
+                    (name, s["n"], s["mean"], s["p50"],
+                     "%.5g" % s["p95"] if s["n"] >= 20 else "—",
+                     "%.5g" % s["p99"] if s["n"] >= 100 else "—", s["maximum"]))
+    (folder / "summary.md").write_text("\n".join(rows) + "\n", encoding="utf8")

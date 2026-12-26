@@ -1329,6 +1329,13 @@ mod tests {
                 black_box(cache.get_or_compute(black_box(&report), None, black_box(&sessions), None, 1));
                 times.push(t.elapsed().as_secs_f64() * 1e6);
             }
+            if let Some(dir) = std::env::var_os("KT_PERF_DIR") {
+                let case = format!("diagnosis_{n}");
+                let dest = std::path::PathBuf::from(dir).join(format!("{case}.json"));
+                let file = std::fs::File::create_new(dest).unwrap();
+                let row = serde_json::json!({"case":case, "metrics":{"lookup_us": times}, "meta":{"rows":n}});
+                serde_json::to_writer(file, &row).unwrap();
+            }
             times.sort_by(f64::total_cmp);
             let quantile = |q: f64| times[((q * times.len() as f64).ceil() as usize).saturating_sub(1)];
             println!("AUDIT_PERF warm_diagnosis_cache n={n} samples={} mean_us={:.3} p95_us={:.3} p99_us={:.3} max_us={:.3}",
