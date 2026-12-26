@@ -148,9 +148,13 @@ pub struct OfficialPerfSummary {
     pub official_kills_verified: bool,
 }
 
+pub(crate) fn has_pause_evidence(detected: bool, pauses: Option<(usize, f64)>) -> bool {
+    detected || pauses.is_some_and(|(n, t)| n > 0 || t > 0.0)
+}
+
 impl OfficialPerfSummary {
     pub fn has_pause(&self) -> bool {
-        self.pause_detected || self.pauses.is_some_and(|(n, t)| n > 0 || t > 0.0)
+        has_pause_evidence(self.pause_detected, self.pauses)
     }
 }
 
@@ -186,9 +190,18 @@ pub struct IntegrityCheck {
 }
 
 impl IntegrityCheck {
+    pub fn has_pause(&self) -> bool {
+        has_pause_evidence(self.pause_detected, self.official_pauses)
+    }
+
     /// Unverified continuous-time metrics must not enter ratings or coach comparisons.
     pub fn frame_analysis_unavailable(&self) -> bool {
-        self.pause_detected || self.incomplete_frames()
+        self.analysis_unavailable_with_backfill(false)
+    }
+
+    /// RawInput 回填允许缺少逐帧对账，仍须核验连续时段。官方总数可独立展示。
+    pub(crate) fn analysis_unavailable_with_backfill(&self, is_backfill: bool) -> bool {
+        self.has_pause() || self.duration_unverified || (!is_backfill && self.incomplete_frames())
     }
 
     /// 判定该局逐帧数据是否不完整（显式缺帧标记，或已匹配官方成绩但遥测开火/命中计数对账不一致）

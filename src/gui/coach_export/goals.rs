@@ -804,6 +804,44 @@ mod tests {
         assert_eq!(p.current, 2);
     }
     #[test]
+    fn legacy_hit_counts_must_be_present_on_both_sides_before_completion() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("goal-hits-").unwrap();
+        let mut goal = def(&contract(), "single");
+        goal.start_at_ms = 1;
+        goal.rule.any_of = vec![vec![Condition {
+            metric: Metric::AccuracyPct,
+            op: Op::Le,
+            threshold: 1.0,
+        }]];
+        for (official, telemetry, expected) in [
+            (None, None, None),
+            (None, Some(0), None),
+            (Some(0), None, None),
+            (Some(0), Some(0), Some(0.0)),
+            (Some(85), Some(85), Some(85.0)),
+        ] {
+            let mut report = serde_json::json!({
+                "session_meta": {"scenario_name": "Pasu", "timestamp_utc": "2025-10-09T08:53:21Z",
+                    "duration_sec": 60.0, "integrity_check": {"official_score": 1000.0,
+                    "perf_file_matched": true, "official_shots_fired": 100, "telemetry_shots_fired": 100}},
+                "overall_summary": {"accuracy_pct": 90.0, "kills_total": 20, "avg_ttk_ms": 500.0}
+            });
+            let ic = &mut report["session_meta"]["integrity_check"];
+            if let Some(n) = official { ic["official_shots_hit"] = n.into(); }
+            if let Some(n) = telemetry { ic["telemetry_shots_hit"] = n.into(); }
+            fs::write(dir.path().join("run.json"), report.to_string()).unwrap();
+            let mut sessions = Vec::new();
+            crate::gui::data::scan_sessions_recursive_one_level(dir.path(), &mut sessions);
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].accuracy_pct, 90.0);
+            let runs = runs_from_summaries(&sessions);
+            assert_eq!(runs[0].evidence.accuracy_pct, expected);
+            assert_eq!(runs[0].evidence.eligible, expected.is_some());
+            let progress = evaluate(&goal, &runs, BASE + 10_000);
+            assert_eq!(progress.achieved_at_ms.is_some(), expected == Some(0.0));
+        }
+    }
+    #[test]
     fn persistence_completion_is_immutable_and_corrupt_versions_not_overwritten() {
         let dir = crate::temp_util::StagingTempDir::with_prefix("coach-goal-").unwrap();
         let path = ai_coach_dir_for_save_dir(dir.path()).join(FILE_NAME);
