@@ -1,8 +1,10 @@
 """复盘进度回归，仅使用临时账本和合成对局。"""
+import io
 import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -112,6 +114,136 @@ class ProgressTests(unittest.TestCase):
         coach.save_state({})
         coach.mark_analyzed_state(["C"], 3000)
         self.assertEqual(self.pending(), ["A", "B"])
+
+    def _make_r3_fixture(self):
+        root = Path(coach.STATE_FILE).parent
+        sessions_dir = root / "sessions" / "2026-12-25"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        ledger = root / "state" / "coach_state.json"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        r1_ts = 1_798_173_692_000
+        r2_ts = 1_798_174_016_000
+        runs = [
+            dict(run_key="2026-12-25T12:41:32|s", scenario="S", source="kovaak_csv",
+                 domain="flicking", has_trace=False, seq_id=1, completed_at_local="2026-12-25 12:41",
+                 window_start_epoch_ms=r1_ts),
+            dict(run_key="2026-12-25T12:46:56|s", scenario="S", source="kovaak_csv",
+                 domain="flicking", has_trace=False, seq_id=2, completed_at_local="2026-12-25 12:46",
+                 window_start_epoch_ms=r2_ts),
+        ]
+        (sessions_dir / "r1.json").write_text(json.dumps({
+            "schema_version": "1.0.0",
+            "session_meta": {"scenario_name": "S", "timestamp_utc": r1_ts, "integrity_check": {}},
+        }), encoding="utf-8")
+        (sessions_dir / "r2.json").write_text(json.dumps({
+            "schema_version": "1.0.0",
+            "session_meta": {"scenario_name": "S", "timestamp_utc": r2_ts,
+                             "integrity_check": {"incomplete_frame_data": True}},
+        }), encoding="utf-8")
+        return root, sessions_dir, ledger, runs, ["2026-12-25/r1.json", "2026-12-25/r2.json"]
+
+    def test_mark_run_keys_warns_unmarked_route3_without_auto_marking(self):
+        root, sessions_dir, ledger, runs, skeys = self._make_r3_fixture()
+        out = io.StringIO()
+        with patch.object(coach, "BASE_DIR", str(root)), \
+             patch.object(coach, "COACH_STATE_FILE", str(ledger)), \
+             patch.object(coach, "_route3_session_dirs", return_value=[str(sessions_dir.parent)]), \
+             patch.object(coach.sources, "CacheIndex"), \
+             patch.object(coach.sources, "index_ac_analyses", return_value={}), \
+             patch.object(coach.sources, "discover_unified_runs", return_value=runs), \
+             patch.object(sys, "argv", ["ac_brief.py", "--mark-run-keys", runs[0]["run_key"], runs[1]["run_key"]]), \
+             redirect_stdout(out):
+            self.assertEqual(coach.main(), 0)
+        st = coach.read_state()
+        self.assertIn(runs[0]["run_key"], st["history_keys"])
+        self.assertIn(runs[1]["run_key"], st["history_keys"])
+        self.assertFalse(ledger.exists())
+        text = out.getvalue()
+        for skey in skeys:
+            self.assertIn(skey, text)
+        self.assertIn("--mark-analyzed", text)
+
+    def test_mark_run_keys_and_mark_analyzed_together_and_fail_fast(self):
+        root, sessions_dir, ledger, runs, skeys = self._make_r3_fixture()
+        before_state = Path(coach.STATE_FILE).read_bytes()
+        with patch.object(coach, "BASE_DIR", str(root)), \
+             patch.object(coach, "COACH_STATE_FILE", str(ledger)), \
+             patch.object(coach, "_route3_session_dirs", return_value=[str(sessions_dir.parent)]), \
+             patch.object(coach.sources, "CacheIndex"), \
+             patch.object(coach.sources, "index_ac_analyses", return_value={}), \
+             patch.object(coach.sources, "discover_unified_runs", return_value=runs), \
+             patch.object(sys, "argv", [
+                 "ac_brief.py", "--mark-run-keys", "missing|run",
+                 "--mark-analyzed", skeys[0], "--summary", "should not write",
+             ]):
+            with self.assertRaises(ValueError):
+                coach.main()
+        self.assertEqual(Path(coach.STATE_FILE).read_bytes(), before_state)
+        self.assertFalse(ledger.exists())
+
+        out = io.StringIO()
+        with patch.object(coach, "BASE_DIR", str(root)), \
+             patch.object(coach, "COACH_STATE_FILE", str(ledger)), \
+             patch.object(coach, "_route3_session_dirs", return_value=[str(sessions_dir.parent)]), \
+             patch.object(coach.sources, "CacheIndex"), \
+             patch.object(coach.sources, "index_ac_analyses", return_value={}), \
+             patch.object(coach.sources, "discover_unified_runs", return_value=runs), \
+             patch.object(sys, "argv", [
+                 "ac_brief.py", "--mark-run-keys", runs[0]["run_key"], runs[1]["run_key"],
+                 "--mark-analyzed", skeys[0], skeys[1], "--summary", "联合回写摘要",
+             ]), \
+             redirect_stdout(out):
+            self.assertEqual(coach.main(), 0)
+        st = coach.read_state()
+        self.assertIn(runs[0]["run_key"], st["history_keys"])
+        self.assertIn(runs[1]["run_key"], st["history_keys"])
+        saved_coach = json.loads(ledger.read_text(encoding="utf-8"))
+        for skey in skeys:
+            self.assertEqual(saved_coach["analyzed"][skey]["summary"], "联合回写摘要")
+        text = out.getvalue()
+        self.assertNotIn("尚未标记", text)
+        self.assertIn("均已在 state/coach_state.json 标记", text)
+
+    def test_status_reports_unmarked_exported_and_split_ledger(self):
+        root, sessions_dir, ledger, runs, skeys = self._make_r3_fixture()
+        exported_dir = root / "exported_sessions" / "2026-12-24"
+        exported_dir.mkdir(parents=True)
+        (exported_dir / "exp1.json").write_text(json.dumps({
+            "schema_version": "1.0.0",
+            "session_meta": {"scenario_name": "E", "timestamp_utc": 1_798_087_200_000},
+        }), encoding="utf-8")
+        (root / "exported_sessions" / "manifest.json").write_text(json.dumps({
+            "schema_version": 1,
+            "sessions": [{"session_key": "2026-12-24/exp1.json",
+                          "exported_rel_path": "exported_sessions/2026-12-24/exp1.json"}],
+        }), encoding="utf-8")
+        coach.save_state({
+            "last_analyzed_ts": runs[-1]["window_start_epoch_ms"],
+            "legacy_analyzed_through_ms": runs[-1]["window_start_epoch_ms"],
+            "history_keys": [r["run_key"] for r in runs],
+        })
+        fake_recorder = {"running": False, "pid": None, "autostart": False,
+                         "kovaak_running": False, "native_count": 0, "native_mb": 0.0}
+        with patch.object(coach, "BASE_DIR", str(root)), \
+             patch.object(coach, "COACH_STATE_FILE", str(ledger)), \
+             patch.object(coach, "_route3_session_dirs",
+                          return_value=[str(root / "exported_sessions"), str(sessions_dir.parent)]), \
+             patch("recorder.get_recorder_status", return_value=fake_recorder):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(coach.cmd_status(runs, {}), 0)
+            text = out.getvalue()
+            self.assertIn("2026-12-24/exp1.json", text)
+            self.assertIn("账本不一致", text)
+            self.assertIn(skeys[0], text)
+            self.assertIn(skeys[1], text)
+            self.assertNotIn("双账本一致", text)
+
+            coach.mark_coach_state_analyzed(["2026-12-24/exp1.json", *skeys], sync_runs=False)
+            out_ok = io.StringIO()
+            with redirect_stdout(out_ok):
+                self.assertEqual(coach.cmd_status(runs, {}), 0)
+            self.assertIn("双账本一致", out_ok.getvalue())
 
 
 if __name__ == "__main__":

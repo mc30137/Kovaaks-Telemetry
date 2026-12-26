@@ -6,7 +6,7 @@
 - 看 `memory/preferences.md`（如有）和最近3–5条 `memory/coaching_log.md`；只查相关场景的 `player_profile.md` 基线。不要通读历史。导出局直接用 `py ac_brief.py --exported --no-mark --compact --last 3`；全源复盘才用 `--status` / `--new --no-mark`；指定局用 `--scenario "关键词" --last 1 --no-mark`。导出清单与 `state/coach_state.json` 为 Route 3 状态，全源状态另计。预览不等于完成。
 - 优先采用软件已有指标和诊断（若提供）；缺证或弃权不能补猜。必要时读本局 JSON、按需查 `DATA_SCHEMA.md`。L1/L2/L3 是导出证据档位，按实际提供的数据；普通 MCP 查询用 `read_telemetry_data(summary_only=true)`；L3侧车才可切片（MCP `read_telemetry_data` 支持≤10秒），原始 `../sessions/` 只读。不自行改变导出档位、模型或思考档位。
 - 只在用户明确要求专项研究/深度诊断等自然语言意图时读取 `RESEARCH_PROTOCOL.md` 并执行。只限当前研究及明确延续；普通复盘不得自己升级，可简短建议。
-- 实际分析后运行 `py ac_brief.py --mark-analyzed "<实际session_key>" --summary "一句结论"`，仅标分析过的局。全量确实复盘才使用 `--mark-all-exported` 或 `--mark-all-sessions`。全源用 --mark-run-keys <实际run_key...> 回写；若同时分析了Route 3，另标实际session_key。记录4–6行核心成绩、证据、下次任务于 `memory/coaching_log.md`；长期/多局需要时 `--sync-memory`（自动区块由软件维护）。检查实际写入，答复末一句说明已标记/记忆/练习清单；失败具体报告，禁假回执。没有Python可保留现有账本和水位线手动追加，但无法核验时如实说明，绝不覆盖。
+- 实际分析后运行 `py ac_brief.py --mark-analyzed "<实际session_key>" --summary "一句结论"`，仅标分析过的局。全量确实复盘才使用 `--mark-all-exported` 或 `--mark-all-sessions`。全源用 --mark-run-keys <实际run_key...> 回写；凡实际分析了Route 3（含 exported_sessions/ 与 ../sessions/），必须同步 --mark-analyzed <实际session_key...>（软件「已分析」只认 state/coach_state.json，两参数可同命令传）。记录4–6行核心成绩、证据、下次任务于 `memory/coaching_log.md`；长期/多局需要时 `--sync-memory`（自动区块由软件维护）。检查实际写入，答复末一句说明已标记/记忆/练习清单；失败具体报告，禁假回执。没有Python可保留现有账本和水位线手动追加，但无法核验时如实说明，绝不覆盖。
 - 布置清单先 `--list-scenarios` 或 MCP 核实真实场景与物理特征；沿用 `--write-playlist` / `write_training_prescription`（1–8项、局数、目标文本、动作口诀，参数按需查 `py ac_brief.py --help`）。自由文本仅提示。声明式量化目标先查询 `py training_goals.py capabilities`（或 MCP `training_goal_capabilities`），按明确接口创建并查询，不执行任意代码判目标。目标达成不代表统计学进步。
 
 ## 证据边界

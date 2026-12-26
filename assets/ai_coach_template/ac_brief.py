@@ -1194,6 +1194,129 @@ def _ledger_key(key: str) -> str:
     return parts[-1]
 
 
+def _is_route3_key_analyzed(session_key: str, analyzed_keys: set) -> bool:
+    """与 GUI 的 LedgerLookup::get 一致：带日期键只匹配同日或无日期历史裸键。"""
+    lk = _ledger_key(session_key)
+    return lk in analyzed_keys or os.path.basename(lk) in analyzed_keys
+
+
+def _find_unmarked_route3_keys_for_runs(
+    matches: List[Dict[str, Any]],
+    all_runs: List[Dict[str, Any]],
+    analyzed_keys: Optional[set] = None,
+) -> List[str]:
+    """查找与指定全源对局双向唯一匹配、但尚未在 coach_state.json 标记的 Route 3 session_key。
+
+    过滤合成测试报告，但保留缺帧报告（GUI 列表同样会展示缺帧局并读取其分析状态）。
+    """
+    if not matches:
+        return []
+    if analyzed_keys is None:
+        state = read_coach_state()
+        analyzed_keys = {_ledger_key(key) for key in state.get("analyzed", {})}
+
+    target_by_scenario: Dict[str, List[Dict[str, Any]]] = {}
+    for run in matches:
+        scen = (run.get("scenario") or "").strip().lower()
+        w0 = run.get("window_start_epoch_ms")
+        if scen and w0 is not None:
+            target_by_scenario.setdefault(scen, []).append(run)
+    if not target_by_scenario:
+        return []
+
+    all_by_scenario: Dict[str, List[Dict[str, Any]]] = {}
+    for run in all_runs:
+        scen = (run.get("scenario") or "").strip().lower()
+        if scen in target_by_scenario and run.get("window_start_epoch_ms") is not None:
+            all_by_scenario.setdefault(scen, []).append(run)
+
+    keys_by_run: Dict[Any, set] = {}
+    for fp, data in _iter_route3_reports(_route3_session_dirs()):
+        meta = data.get("session_meta") or {}
+        if meta.get("scenario_hash") in ROUTE3_SYNTHETIC_HASHES:
+            continue
+        scen = (meta.get("scenario_name") or "").strip().lower()
+        if scen not in target_by_scenario:
+            continue
+        start_ms = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
+        if not start_ms:
+            continue
+        all_candidates = [
+            r for r in all_by_scenario.get(scen, [])
+            if abs(r["window_start_epoch_ms"] - start_ms) <= RUN_MATCH_MS
+        ]
+        if len(all_candidates) != 1:
+            continue
+        matched_run = all_candidates[0]
+        rk = matched_run.get("run_key")
+        if not rk or matched_run not in target_by_scenario[scen]:
+            continue
+        skey = _route3_session_key(fp, data)
+        keys_by_run.setdefault(rk, set()).add(skey)
+
+    unmarked = set()
+    for skeys in keys_by_run.values():
+        if len(skeys) != 1:
+            continue
+        skey = next(iter(skeys))
+        if not _is_route3_key_analyzed(skey, analyzed_keys):
+            unmarked.add(skey)
+    return sorted(unmarked)
+
+
+def _collect_unmarked_exported_keys(analyzed_keys: Optional[set] = None) -> List[str]:
+    """只读检查 exported_sessions/ 中尚未在 state/coach_state.json 标记的 session_key。"""
+    exp_dir = os.path.join(BASE_DIR, "exported_sessions")
+    if not os.path.isdir(exp_dir):
+        return []
+    if analyzed_keys is None:
+        state = read_coach_state()
+        analyzed_keys = {_ledger_key(key) for key in state.get("analyzed", {})}
+
+    manifest_path = os.path.join(exp_dir, "manifest.json")
+    manifest_allowed_files: Optional[set] = None
+    manifest_keys: Dict[str, Optional[str]] = {}
+    if os.path.isfile(manifest_path):
+        mf = _strict_object(Path(manifest_path))
+        if isinstance(mf, dict) and isinstance(mf.get("sessions"), list) and all(isinstance(item, dict) for item in mf["sessions"]):
+            manifest_allowed_files = set()
+            for item in mf["sessions"]:
+                rel_file = item.get("exported_rel_path") or item.get("file")
+                if rel_file:
+                    rel_norm = os.path.normpath(os.path.join(BASE_DIR, str(rel_file)))
+                    norm = os.path.normcase(rel_norm)
+                    manifest_allowed_files.add(norm)
+                    key = item.get("session_key")
+                    manifest_keys[norm] = (
+                        _ledger_key(key)
+                        if isinstance(key, str) and key.strip() and norm not in manifest_keys
+                        else None
+                    )
+
+    unmarked = set()
+    for fp in glob.glob(os.path.join(exp_dir, "**", "*.json"), recursive=True):
+        if os.path.basename(fp).lower() == "manifest.json" or fp.lower().endswith(".replay.json"):
+            continue
+        norm_fp = os.path.normcase(os.path.normpath(fp))
+        if manifest_allowed_files is not None and norm_fp not in manifest_allowed_files:
+            continue
+        known = manifest_keys.get(norm_fp)
+        if known:
+            if not _is_route3_key_analyzed(known, analyzed_keys):
+                unmarked.add(known)
+            continue
+        data = load_json(fp, None)
+        if not isinstance(data, dict) or "session_meta" not in data:
+            continue
+        meta = data.get("session_meta") or {}
+        if meta.get("scenario_hash") in ROUTE3_SYNTHETIC_HASHES:
+            continue
+        skey = _route3_session_key(fp, data)
+        if not _is_route3_key_analyzed(skey, analyzed_keys):
+            unmarked.add(skey)
+    return sorted(unmarked)
+
+
 def _analyzed_records(value: Any) -> Dict[str, Any]:
     """读取 GUI 也接受的历史格式；无法识别时绝不把原账本当空文件写回。"""
     records: Dict[str, Any] = {}
@@ -2173,10 +2296,41 @@ def cmd_status(runs: List[Dict[str, Any]], analyses: Dict[int, Dict[str, Any]]) 
             print(f"上次已复盘时间戳: {sources.format_epoch_local(last_ts)} ({st.get('last_analyzed_key') or 'AC#' + str(st.get('last_analyzed_id'))})")
             if new_runs:
                 print(f"🔔 发现新对局！共 {len(new_runs)} 局未分析（其中 {len(new_traced)} 局带鼠标轨迹）。")
-            else:
-                print("✅ 当前没有待复盘的对局。")
         else:
+            new_runs = []
             print("尚未记录已复盘状态。")
+
+        unmarked_exported: List[str] = []
+        split_r3: List[str] = []
+        coach_check_err: Optional[str] = None
+        try:
+            coach_state = read_coach_state()
+            analyzed_keys = {_ledger_key(key) for key in coach_state.get("analyzed", {})}
+            unmarked_exported = _collect_unmarked_exported_keys(analyzed_keys=analyzed_keys)
+            history_keys = set(st.get("history_keys", []))
+            reviewed_runs = [r for r in runs if r.get("run_key") in history_keys]
+            unmarked_exported_lk = {_ledger_key(k) for k in unmarked_exported}
+            split_r3 = [
+                k for k in _find_unmarked_route3_keys_for_runs(reviewed_runs, runs, analyzed_keys=analyzed_keys)
+                if _ledger_key(k) not in unmarked_exported_lk
+            ]
+        except ValueError as exc:
+            coach_check_err = str(exc)
+
+        if coach_check_err:
+            print(f"⚠️ GUI/Route 3 账本 (state/coach_state.json) 检查失败: {coach_check_err}")
+        if unmarked_exported:
+            samples = ", ".join(unmarked_exported[-5:])
+            print(f"⚠️ GUI/Route 3 账本 (state/coach_state.json): exported_sessions/ 仍有 {len(unmarked_exported)} 局未标记「已分析」（最新示例: {samples}）")
+        if split_r3:
+            samples = ", ".join(split_r3[-5:])
+            print(f"⚠️ 账本不一致: {len(split_r3)} 局已在 .state.json 标记复盘，但未写入 state/coach_state.json（软件界面不会显示「已分析」；最新: {samples}）")
+
+        if last_ts is not None and not new_runs:
+            if not coach_check_err and not unmarked_exported and not split_r3:
+                print("✅ 当前没有待复盘的对局（双账本一致）。")
+            else:
+                print("ℹ️ 全源账本 (.state.json) 无待复盘，但 state/coach_state.json 仍有未标记的 Route 3 对局或检查告警（见上方提示）。")
     return 0
 
 
@@ -2569,7 +2723,7 @@ def _dispatch_workspace_command(ap: argparse.ArgumentParser, args: argparse.Name
     else:
         os.environ.pop("KOVAAKS_REPLAY_TIER_EXPLICIT", None)
 
-    if args.mark_analyzed:
+    if args.mark_analyzed and not args.mark_run_keys:
         newly, total = mark_coach_state_analyzed(args.mark_analyzed, summary=args.summary)
         print(f"已回写 {len(args.mark_analyzed)} 局（本次新增 {newly} 局，累计已分析 {total} 局） -> {COACH_STATE_FILE}")
         return 0
@@ -2648,10 +2802,22 @@ def main() -> int:
             matches = [r for r in runs if r["run_key"] in wanted]
             if len(matches) != len(wanted) or {r["run_key"] for r in matches} != wanted:
                 raise ValueError("全源 run_key 缺失或歧义，未改动状态")
+            if args.mark_analyzed:
+                newly, total = mark_coach_state_analyzed(args.mark_analyzed, summary=args.summary)
+                print(f"已回写 {len(args.mark_analyzed)} 局（本次新增 {newly} 局，累计已分析 {total} 局） -> {COACH_STATE_FILE}")
             mark_analyzed_state(run_keys=[r["run_key"] for r in matches],
                                 run_ts=max(r["window_start_epoch_ms"] for r in matches),
                                 ac_ids=[r["ac_analysis_id"] for r in matches if r.get("ac_analysis_id")] or None)
-            print(f"全源复盘状态已回写 {len(matches)} 局；Route 3 单独用实际 session_key 标记。")
+            unmarked_r3 = _find_unmarked_route3_keys_for_runs(matches, runs)
+            if not unmarked_r3:
+                print(f"全源复盘状态已回写 {len(matches)} 局（匹配的 Route 3 均已在 state/coach_state.json 标记，或无匹配 Route 3 遥测）。")
+            else:
+                print(f"全源复盘状态已回写 {len(matches)} 局。")
+                print("⚠️ 注意：软件界面「已分析」只认 state/coach_state.json；以下匹配的 Route 3 局尚未标记：")
+                for skey in unmarked_r3:
+                    print(f"  - {skey}")
+                quoted = " ".join(f'"{k}"' for k in unmarked_r3)
+                print(f'若本次确实分析了上述 Route 3 报告，请执行: py ac_brief.py --mark-analyzed {quoted} --summary "一句结论"')
             return 0
         if args.calibrate:
             return cmd_calibrate(runs, analyses)

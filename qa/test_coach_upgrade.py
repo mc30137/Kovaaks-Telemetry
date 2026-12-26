@@ -103,6 +103,9 @@ class UpgradeTests(unittest.TestCase):
         self.assertIn("RESEARCH_PROTOCOL.md", a)
         self.assertIn("只在用户明确要求", a)
         self.assertIn("preferences.md", a)
+        rp = (base/"RESEARCH_PROTOCOL.md").read_text(encoding="utf-8")
+        self.assertIn("state/coach_state.json", rp)
+        self.assertIn("--mark-analyzed", rp)
 
     def test_prior_prescription_history_preserved_on_actual_playlist_write(self):
         old = {"schema_version":1,"active_prescription":{"playlist_name":"old","custom":{"cue":"retain"}}, "analyzed":{"a":{"summary":"past"}}}
