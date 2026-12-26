@@ -51,7 +51,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Threading::{
     SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible, ShowWindow};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, IsIconic, IsWindowVisible, PostMessageW, ShowWindow, ShowWindowAsync,
+    SW_SHOWNOACTIVATE, WM_CLOSE,
+};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -1449,8 +1452,8 @@ fn spawn_window_show_enforcer(
                     } else {
                         // 不粗暴覆写 winit 首次显示；短暂稳定后若窗口仍隐藏再由安全还原入口接管。
                         thread::sleep(Duration::from_millis(150));
-                        // SAFETY: 只读查询窗口可见状态。
-                        if unsafe { IsWindowVisible(hwnd) } == 0 {
+                        // SAFETY: 启动期间用户可能已关窗进托盘，不还原主动隐藏的最小化窗口。
+                        if unsafe { IsWindowVisible(hwnd) == 0 && IsIconic(hwnd) == 0 } {
                             restore_main_window(hwnd, activate_on_start);
                         } else {
                             guard_window_placement(hwnd);
@@ -1464,10 +1467,28 @@ fn spawn_window_show_enforcer(
                 loop {
                     // SAFETY: Only this worker owns this handle. It closes it after waiting ends, including on wait failure.
                     let wait = unsafe { WaitForSingleObject(show_ev, WINDOW_GUARD_INTERVAL_MS) };
-                    if wait == WAIT_OBJECT_0 {
-                        if monitor.shutdown.requested() {
-                            break;
+                    if monitor.shutdown.requested() {
+                        // 托盘退出也会置位 show_ev。最小化时 eframe 丢弃重绘请求，
+                        // 在此线程等采集器收尾或原截止时间，不能依赖 UI 再次轮询。
+                        while !monitor.shutdown.ready_to_close() {
+                            thread::sleep(Duration::from_millis(25));
                         }
+                        if !verify_own_main_window(cached_hwnd) {
+                            cached_hwnd = find_own_main_window();
+                        }
+                        if cached_hwnd != 0 {
+                            // SAFETY: 仅向已核验的本进程主窗口投递。先排入关闭事件，
+                            // 再无焦点还原以触发处理该事件的最后一帧，不经过前台唤醒。
+                            unsafe {
+                                PostMessageW(cached_hwnd, WM_CLOSE, 0, 0);
+                                if IsIconic(cached_hwnd) != 0 || IsWindowVisible(cached_hwnd) == 0 {
+                                    ShowWindowAsync(cached_hwnd, SW_SHOWNOACTIVATE);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if wait == WAIT_OBJECT_0 {
                         if monitor.show_window_request.load(Ordering::Acquire) == 0 {
                             monitor
                                 .show_window_request
@@ -1481,8 +1502,12 @@ fn spawn_window_show_enforcer(
                             restore_main_window(cached_hwnd, true);
                         }
                     } else if wait == WAIT_TIMEOUT {
-                        if monitor.shutdown.requested() {
-                            break;
+                        // SAFETY: 仅读状态。托盘休眠时跳过跨线程标题查询和位置修复，
+                        // 实际唤醒前会重新校验句柄并由 restore_main_window 检查还原矩形。
+                        if cached_hwnd != 0
+                            && unsafe { IsIconic(cached_hwnd) != 0 && IsWindowVisible(cached_hwnd) == 0 }
+                        {
+                            continue;
                         }
                         // 周期静默守卫：优先复用已验证句柄，免除全桌面 EnumWindows 轮询开销。
                         if !verify_own_main_window(cached_hwnd) {

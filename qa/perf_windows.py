@@ -209,8 +209,9 @@ def sample_phase(handle, ui, msg, gpu, name, seconds, log):
         status = msg("poll")
         times = status.pop("frames")
         frames.extend(times)
+        # QA-BUG-039：托盘必须同时满足不可见和 IsIconic，原生最小化仍须可见。
         if (status["visible"] != (name != "tray") or
-                status["minimized"] != (name == "minimized") or
+                status["minimized"] != (name in ("minimized", "tray")) or
                 status["simulated"] != (name in ("idle", "challenge", "refresh", "refresh33")) or
                 (name == "background" and status["focus"] is not False)):
             raise RuntimeError("窗口状态不符 %s %s" % (name, status))
@@ -282,7 +283,7 @@ def measure(exe, env, folder, seconds, cycles=0):
 
 
 def direct_hide(exe, env, folder, seconds):
-    """独立新进程，不经最小化，隐藏稳定后不轮询，排除观测唤醒。"""
+    """独立新进程直接关窗进托盘，无单独的最小化阶段，隐藏稳定后不轮询。"""
     with window(exe, env) as (handle, _, ui, msg):
         msg()
         time.sleep(5)
@@ -297,7 +298,7 @@ def direct_hide(exe, env, folder, seconds):
         end = resources(handle, ui)
         after = msg("poll")
         for state in (before, after):
-            if state["visible"] or state["minimized"] or state["simulated"]:
+            if state["visible"] or not state["minimized"] or state["simulated"]:
                 raise RuntimeError("未进入隐藏状态")
         duration = end["t"] - start["t"]
         values = dict(cpu_total_pct=[100*(end["cpu"] - start["cpu"]) / duration],
@@ -309,7 +310,7 @@ def direct_hide(exe, env, folder, seconds):
         with (folder / "window_direct_hide.json").open("x") as out:
             json.dump(dict(case="window_direct_hide", metrics=values, meta=dict(
                 elapsed_s=duration, frames=len(after["frames"]), start=start, end=end,
-                hidden=True, polling=False, minimized=False)), out)
+                hidden=not after["visible"], polling=False, minimized=after["minimized"])), out)
 
 
 def mixed(exe, env, folder, sample):
@@ -333,7 +334,7 @@ def mixed(exe, env, folder, sample):
             end = resources(handle, ui)
             after = msg("poll")
             for status in (before, after):
-                if (status["minimized"] != (phase == "minimized")
+                if (status["minimized"] != (phase in ("minimized", "tray"))
                         or status["visible"] != (phase != "tray")
                         or status["simulated"] != (phase == "refresh")):
                     raise RuntimeError("组合测试窗口状态不正确")

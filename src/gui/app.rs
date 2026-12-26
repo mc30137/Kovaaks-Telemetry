@@ -2939,9 +2939,9 @@ impl KovaaksCoachApp {
     /// Shared native/headless update entry; background policy is tested on this path.
     fn update_ui(&mut self, ctx: &egui::Context) {
         super::motion::sync_context_config(ctx, self.settings.enable_animations);
-        let (minimized, focused) = super::motion::window_activity(ctx);
+        let (minimized, foreground) = super::motion::window_activity(ctx);
         // Also freeze playback on the frame that handles a tray hide or close.
-        let initially_foreground = focused && !self.hidden_in_tray
+        let initially_foreground = foreground && !self.hidden_in_tray
             && !ctx.input(|i| i.viewport().close_requested());
         self.celebration.set_foreground(initially_foreground, ctx.input(|i| i.time));
         if !initially_foreground {
@@ -2967,8 +2967,10 @@ impl KovaaksCoachApp {
                 super::window_restore::guard_window_placement(hwnd);
             }
         }
-        let hidden = self.hidden_in_tray || minimized;
-        let foreground = !hidden && focused;
+        // 托盘由原生窗口事件唤醒。过渡帧不消费待处理导出，也不续排后台定时重绘。
+        if self.hidden_in_tray {
+            return;
+        }
         if foreground != initially_foreground {
             self.celebration.set_foreground(foreground, ctx.input(|i| i.time));
         }
@@ -3014,7 +3016,7 @@ impl KovaaksCoachApp {
             // 避免对局结束后子弹窗带着旧状态重新出现。
             self.coach_export_page.reset_transient_ui();
             self.sleep_preview_open = false;
-            if hidden {
+            if minimized {
                 ctx.request_repaint_after(Duration::from_millis(1000));
                 return;
             }
@@ -3028,7 +3030,7 @@ impl KovaaksCoachApp {
             );
             return;
         }
-        if self.sleep_preview_open && !hidden {
+        if self.sleep_preview_open && !minimized {
             if render_sleep_mask(
                 self.lang,
                 self.sleep_preview_trigger,
@@ -3105,7 +3107,7 @@ impl KovaaksCoachApp {
         }
         self.coach_export_page.poll_training_goals(&self.data_save_dir, &self.sessions, self.sessions_refresh_seq);
         ctx.request_repaint_after(Duration::from_millis(1000));
-        if hidden {
+        if minimized {
             return;
         }
         if self.active_page == PrimaryNavPage::History {
@@ -3721,5 +3723,59 @@ impl KovaaksCoachApp {
             });
     }
 }
+
+#[test]
+fn tray_hidden_update_defers_pending_export_and_stops_periodic_repaints() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-tray-").unwrap();
+    let shared = Arc::new(Mutex::new(AppSharedState {
+        data_root: dir.path().to_owned(),
+        ..Default::default()
+    }));
+    let ctx = egui::Context::default();
+    let mut app = KovaaksCoachApp::new_with_ctx(&ctx, shared.clone(), dir.path().join("sessions"));
+    app.monitor
+        .follow_kovaaks_enabled
+        .store(true, Ordering::Release);
+    let mut close = egui::RawInput::default();
+    close
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let _ = ctx.run(close, |ctx| app.update_ui(ctx));
+    assert!(app.hidden_in_tray);
+    let pending = dir.path().join("pending.json");
+    shared.lock().unwrap().latest_exported_session = Some(pending.clone());
+    for status in [
+        CollectorStatus::WaitingForGame,
+        CollectorStatus::InChallenge {
+            elapsed_sec: 1.,
+            shots: 0,
+            hits: 0,
+        },
+    ] {
+        shared.lock().unwrap().status = status;
+        for _ in 0..3 {
+            let _ = ctx.run(Default::default(), |ctx| app.update_ui(ctx));
+        }
+        let out = ctx.run(Default::default(), |ctx| app.update_ui(ctx));
+        assert!(out.shapes.is_empty());
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+        assert!(app.last_seen_exported_path.is_none());
+        assert!(!app.refresh_after_challenge);
+        assert!(!app.monitor.shutdown.requested());
+    }
+    app.monitor
+        .show_window_request
+        .store(SHOW_REQ_NO_ACTIVATE, Ordering::Release);
+    let _ = ctx.run(Default::default(), |ctx| app.update_ui(ctx));
+    assert_eq!(app.last_seen_exported_path, Some(pending));
+    assert!(app.refresh_after_challenge);
+}
+
 #[cfg(test)]
 mod tests;

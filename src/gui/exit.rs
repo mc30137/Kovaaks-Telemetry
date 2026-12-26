@@ -50,6 +50,11 @@ impl Shutdown {
     fn done(&self) -> bool {
         self.worker.get().is_none() || self.finished.load(Ordering::Acquire)
     }
+
+    /// 窗口监听线程与 UI 共用收尾条件，托盘退出不能提前中断末局导出。
+    pub fn ready_to_close(&self) -> bool {
+        self.requested() && (self.done() || self.timed_out())
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -104,7 +109,9 @@ pub(super) fn handle(
     match next {
         Action::Continue => false,
         Action::Hide => {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if !*hidden {
+                super::window_restore::hide_to_tray(ctx);
+            }
             *hidden = true;
             true
         }
@@ -115,14 +122,18 @@ pub(super) fn handle(
             true
         }
         Action::Wait | Action::Show => {
+            // 隐藏时没有可依赖的绘制帧，收尾结束或超时后由窗口监听线程唤醒。
+            if *hidden {
+                return true;
+            }
             let (minimized, foreground) = super::motion::window_activity(ctx);
-            ctx.request_repaint_after(Duration::from_millis(if !*hidden && foreground {
+            ctx.request_repaint_after(Duration::from_millis(if foreground {
                 16
             } else {
                 1000
             }));
             if next == Action::Show {
-                if !*hidden && !minimized {
+                if !minimized {
                     saving_panel(ctx, lang);
                 }
                 true
@@ -194,14 +205,68 @@ mod tests {
                 .clone()
         };
         let hide = frame(true, true);
-        assert!(hide.contains(&egui::ViewportCommand::CancelClose));
-        assert!(hide.contains(&egui::ViewportCommand::Visible(false)));
+        assert_eq!(
+            hide,
+            [
+                egui::ViewportCommand::CancelClose,
+                egui::ViewportCommand::Minimized(true),
+                egui::ViewportCommand::Visible(false),
+            ]
+        );
         assert!(!shutdown.requested());
         let waiting = frame(true, false);
         assert!(waiting.contains(&egui::ViewportCommand::CancelClose));
         assert!(shutdown.requested());
         shutdown.complete();
         assert!(frame(false, false).contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn hidden_quit_waits_for_export_and_accepts_native_close_only_when_ready() {
+        for elapsed in [Duration::ZERO, SHOW_AFTER, MAX_WAIT] {
+            let ctx = egui::Context::default();
+            let shutdown = Shutdown::default();
+            shutdown.register(std::thread::current());
+            assert!(!shutdown.ready_to_close());
+            shutdown.start.set(Instant::now() - elapsed).unwrap();
+            let mut hidden = true;
+            let mut frame = |close| {
+                let mut input = egui::RawInput::default();
+                let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+                vp.minimized = Some(true);
+                if close {
+                    vp.events.push(egui::ViewportEvent::Close);
+                }
+                ctx.run(input, |ctx| {
+                    assert!(handle(ctx, &shutdown, true, &mut hidden, UiLang::Zh));
+                })
+            };
+            if elapsed < MAX_WAIT {
+                assert!(!shutdown.ready_to_close());
+                assert_eq!(
+                    frame(true).viewport_output[&egui::ViewportId::ROOT].commands,
+                    [egui::ViewportCommand::CancelClose]
+                );
+                // 清掉 egui 命令自身引起的额外帧，隐藏等待不能续排定时器。
+                for _ in 0..3 {
+                    let out = frame(false);
+                    assert!(out.shapes.is_empty());
+                    assert!(out.viewport_output[&egui::ViewportId::ROOT].commands.is_empty());
+                }
+                assert_eq!(
+                    frame(false).viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                    Duration::MAX
+                );
+                shutdown.complete();
+            }
+            assert!(shutdown.ready_to_close());
+            assert_eq!(
+                frame(false).viewport_output[&egui::ViewportId::ROOT].commands,
+                [egui::ViewportCommand::Close]
+            );
+            assert!(frame(true).viewport_output[&egui::ViewportId::ROOT].commands.is_empty());
+            assert!(hidden);
+        }
     }
 
     #[test]
