@@ -3,8 +3,7 @@
 //! 职责：
 //! 1. 读写运行根目录下的 `telemetry_settings.json`，持久化保存对局数据根目录、语言偏好及可选的 KovaaK's 游戏目录。
 //! 2. 用户选定数据保存目录后，自动在该目录下生成 `sessions/` 与 **`AI Coach/`** 工作区，完整部署
-//!    `AGENTS.md`、`CLAUDE.md`、`DATA_SCHEMA.md`、`ac_brief.py`、`route3_evidence.py`、`route3_replay.py`、`route3_sensitivity.py`、`kinematics.py`、`perf_parser.py`、
-//!    `sce_parser.py`、`sources.py`、`recorder.py`、`make-brief.bat`、`recorder_ctl.bat` 与记忆/状态模板。
+//!    受托管的工具与文档；安装清单由 `coach_workspace::templates` 维护。
 //! 3. 兼容用户将既有的 `AI Coach` 目录（如 `memory/`、`state/`、`.state.json`、`data/`）原封不动迁入新路径：
 //!    脚手架仅刷新工具脚本与规范文档，绝不覆盖历史记忆与已分析状态。
 
@@ -13,11 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::collector::perf_watcher::format_epoch_ms_iso8601;
 use crate::collector::sensitivity::{
     compute_cm_per_360_with_fov, normalize_sens_scale, scale_display_name, DetectedKovaaksSens,
     SensScale,
@@ -36,23 +35,8 @@ pub const SETTINGS_FILE_NAME: &str = "telemetry_settings.json";
 /// 自动在保存根目录下生成的 AI Coach 文件夹名称
 pub const AI_COACH_DIR_NAME: &str = "AI Coach";
 
-/// 内嵌开源模板资源（位于 `assets/ai_coach_template/`）
-const TPL_AGENTS_MD: &str = include_str!("../../assets/ai_coach_template/AGENTS.md");
-const TPL_CLAUDE_MD: &str = include_str!("../../assets/ai_coach_template/CLAUDE.md");
-const TPL_RESEARCH_PROTOCOL_MD: &str = include_str!("../../assets/ai_coach_template/RESEARCH_PROTOCOL.md");
-const TPL_DATA_SCHEMA_MD: &str = include_str!("../../assets/ai_coach_template/DATA_SCHEMA.md");
-const TPL_TRAINING_GOALS_PY: &str = include_str!("../../assets/ai_coach_template/training_goals.py");
-const TPL_AC_BRIEF_PY: &str = include_str!("../../assets/ai_coach_template/ac_brief.py");
-const TPL_ROUTE3_EVIDENCE_PY: &str = include_str!("../../assets/ai_coach_template/route3_evidence.py");
-const TPL_ROUTE3_REPLAY_PY: &str = include_str!("../../assets/ai_coach_template/route3_replay.py");
-const TPL_ROUTE3_SENSITIVITY_PY: &str = include_str!("../../assets/ai_coach_template/route3_sensitivity.py");
-const TPL_KINEMATICS_PY: &str = include_str!("../../assets/ai_coach_template/kinematics.py");
-const TPL_PERF_PARSER_PY: &str = include_str!("../../assets/ai_coach_template/perf_parser.py");
-const TPL_SCE_PARSER_PY: &str = include_str!("../../assets/ai_coach_template/sce_parser.py");
-const TPL_SOURCES_PY: &str = include_str!("../../assets/ai_coach_template/sources.py");
-const TPL_RECORDER_PY: &str = include_str!("../../assets/ai_coach_template/recorder.py");
-const TPL_MAKE_BRIEF_BAT: &str = include_str!("../../assets/ai_coach_template/make-brief.bat");
-const TPL_RECORDER_CTL_BAT: &str = include_str!("../../assets/ai_coach_template/recorder_ctl.bat");
+pub use super::coach_workspace::templates::ScaffoldReport;
+use super::coach_workspace::templates::{self, PLAYER_PROFILE_MD_TEMPLATE};
 
 /// 界面信息密度模式。
 ///
@@ -1157,23 +1141,6 @@ pub fn sync_hardware_profile_to_ai_coach(
         .map_err(|e| format!("写入 player_profile.md 失败: {e}"))
 }
 
-/// 生成 `AI Coach` 工作区文件的结果明细
-#[derive(Debug, Clone, Default)]
-pub struct ScaffoldReport {
-    pub ai_coach_dir: PathBuf,
-    pub created_files: Vec<String>,
-    pub updated_files: Vec<String>,
-    pub preserved_files: Vec<String>,
-}
-
-fn current_iso8601_utc() -> String {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    format_epoch_ms_iso8601(ms)
-}
-
 /// 从 `data_root/telemetry_settings.json` 读取配置（缺失或格式异常时安全回退默认值）
 pub fn load_app_settings(data_root: &Path) -> AppSettings {
     let path = data_root.join(SETTINGS_FILE_NAME);
@@ -1217,169 +1184,14 @@ pub fn ai_coach_dir_for_save_dir(save_dir: &Path) -> PathBuf {
     save_dir.join(AI_COACH_DIR_NAME)
 }
 
-fn write_if_missing(path: &Path, label: &str, content: &str, report: &mut ScaffoldReport) -> Result<(), String> {
-    if super::coach_workspace::create_missing(path, content.as_bytes())
-        .map_err(|e| format!("初始化 {label} 失败: {e}"))?
-    {
-        report.created_files.push(label.to_string());
-    } else {
-        report.preserved_files.push(label.to_string());
-    }
-    Ok(())
-}
-
-/// 在用户选择的保存目录下生成并维护 `AI Coach` 本地 Agent 教练工作区。
-///
-/// 策略：
-/// - 始终同步最新的开源文档与 Python 工具链脚本（`AGENTS.md`、`CLAUDE.md`、`DATA_SCHEMA.md`、
-///   `ac_brief.py`、`route3_evidence.py`、`route3_replay.py`、`route3_sensitivity.py`、`kinematics.py`、`perf_parser.py`、`sce_parser.py`、`sources.py`、
-///   `recorder.py`、`make-brief.bat`、`recorder_ctl.bat`）；
-/// - `state/coach_state.json`、`exported_sessions/manifest.json`、`memory/player_profile.md`、
-///   `memory/coaching_log.md` 仅在缺失时初始化，**绝不覆盖**已有的分析状态或跨对话记忆，
-///   确保用户把旧版个人 `AI Coach` 数据迁入时完整保留。
+/// 安装托管工具，只在缺失时初始化玩家档案和账本。
 pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, String> {
-    let sessions_dir = sessions_dir_for_save_dir(save_dir);
-    let ai_coach_dir = ai_coach_dir_for_save_dir(save_dir);
-    let exported_dir = ai_coach_dir.join("exported_sessions");
-    let state_dir = ai_coach_dir.join("state");
-    let memory_dir = ai_coach_dir.join("memory");
-    let data_runs_dir = ai_coach_dir.join("data").join("runs");
-    let research_dir = ai_coach_dir.join("research");
-
-    for dir in [
-        &sessions_dir,
-        &ai_coach_dir,
-        &exported_dir,
-        &state_dir,
-        &memory_dir,
-        &data_runs_dir,
-        &research_dir.join("findings"),
-        &research_dir.join("hypotheses"),
-        &research_dir.join("scripts"),
-        &research_dir.join("archive"),
-    ] {
-        fs::create_dir_all(dir).map_err(|e| format!("创建目录失败 ({}): {}", dir.display(), e))?;
-    }
-
-    let _upgrade_lock = super::coach_workspace::lock_document(&ai_coach_dir.join(".template_upgrade"))?;
-    let mut report = ScaffoldReport {
-        ai_coach_dir: ai_coach_dir.clone(),
-        ..Default::default()
-    };
-
-    // Publish shared modules first, then their entry points, then the instructions which
-    // reference them. Each replacement is atomic and backed up; avoid a newly launched Agent
-    // observing a new entry point before its dependency exists.
-    for (name, content) in [
-        ("route3_evidence.py", TPL_ROUTE3_EVIDENCE_PY),
-        ("route3_replay.py", TPL_ROUTE3_REPLAY_PY),
-        ("route3_sensitivity.py", TPL_ROUTE3_SENSITIVITY_PY),
-        ("kinematics.py", TPL_KINEMATICS_PY),
-        ("perf_parser.py", TPL_PERF_PARSER_PY),
-        ("sce_parser.py", TPL_SCE_PARSER_PY),
-        ("sources.py", TPL_SOURCES_PY),
-        ("recorder.py", TPL_RECORDER_PY),
-        ("ac_brief.py", TPL_AC_BRIEF_PY),
-        ("training_goals.py", TPL_TRAINING_GOALS_PY),
-        ("make-brief.bat", TPL_MAKE_BRIEF_BAT),
-        ("recorder_ctl.bat", TPL_RECORDER_CTL_BAT),
-        ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
-        ("RESEARCH_PROTOCOL.md", TPL_RESEARCH_PROTOCOL_MD),
-        ("AGENTS.md", TPL_AGENTS_MD),
-        ("CLAUDE.md", TPL_CLAUDE_MD),
-    ] {
-        let (created, updated) = super::coach_workspace::refresh_managed(
-            &ai_coach_dir.join(name), content.as_bytes(), &ai_coach_dir.join("template_backups"),
-        ).map_err(|e| format!("{name}: {e}"))?;
-        if created { report.created_files.push(name.into()); }
-        else if updated { report.updated_files.push(name.into()); }
-        else { report.preserved_files.push(name.into()); }
-    }
-
-    let empty_state = format!(
-        "{{\n  \"schema_version\": 1,\n  \"updated_at\": \"{}\",\n  \"exported\": {{}},\n  \"analyzed\": {{}}\n}}\n",
-        current_iso8601_utc()
-    );
-    write_if_missing(
-        &state_dir.join("coach_state.json"),
-        "state/coach_state.json",
-        &empty_state,
-        &mut report,
-    )?;
-
-    write_if_missing(&state_dir.join("training_goals.json"), "state/training_goals.json",
-        "{\"schema_version\":1,\"goals\":[]}\n", &mut report)?;
-    let empty_manifest = format!(
-        "{{\n  \"schema_version\": 1,\n  \"updated_at\": \"{}\",\n  \"sessions\": []\n}}\n",
-        current_iso8601_utc()
-    );
-    write_if_missing(
-        &exported_dir.join("manifest.json"),
-        "exported_sessions/manifest.json",
-        &empty_manifest,
-        &mut report,
-    )?;
-
-    write_if_missing(
-        &memory_dir.join("player_profile.md"),
-        "memory/player_profile.md",
-        PLAYER_PROFILE_MD_TEMPLATE,
-        &mut report,
-    )?;
-    write_if_missing(
-        &memory_dir.join("coaching_log.md"),
-        "memory/coaching_log.md",
-        COACHING_LOG_MD_TEMPLATE,
-        &mut report,
-    )?;
-
-    write_if_missing(&memory_dir.join("preferences.md"), "memory/preferences.md",
-        "# 玩家长期偏好\n\n仅记录用户明确表达的复盘、训练和沟通偏好，可手动编辑。临时情绪与猜测不要长期固化。\n", &mut report)?;
-    write_if_missing(&memory_dir.join("research_index.md"), "memory/research_index.md",
-        "# 研究索引\n\n按场景/问题/主题记录已有研究、日期、结论状态和相对路径。原始证据留在原处；失效记录注明原因。\n", &mut report)?;
-    Ok(report)
+    templates::scaffold(sessions_dir_for_save_dir(save_dir), ai_coach_dir_for_save_dir(save_dir))
 }
 
-/// 检查 `AI Coach` 工作区核心文件的存在情况（供设置页可视化展示）
+/// 设置页按原有顺序展示核心文件的存在情况，不读取其内容。
 pub fn inspect_ai_coach_workspace(save_dir: &Path) -> Vec<(&'static str, bool)> {
-    let dir = ai_coach_dir_for_save_dir(save_dir);
-    vec![
-        ("AGENTS.md", dir.join("AGENTS.md").is_file()),
-        ("CLAUDE.md", dir.join("CLAUDE.md").is_file()),
-        ("DATA_SCHEMA.md", dir.join("DATA_SCHEMA.md").is_file()),
-        ("RESEARCH_PROTOCOL.md", dir.join("RESEARCH_PROTOCOL.md").is_file()),
-        ("memory/preferences.md", dir.join("memory/preferences.md").is_file()),
-        ("memory/research_index.md", dir.join("memory/research_index.md").is_file()),
-        ("ac_brief.py", dir.join("ac_brief.py").is_file()),
-        ("training_goals.py", dir.join("training_goals.py").is_file()),
-        ("state/training_goals.json", dir.join("state/training_goals.json").is_file()),
-        ("route3_evidence.py", dir.join("route3_evidence.py").is_file()),
-        ("route3_replay.py", dir.join("route3_replay.py").is_file()),
-        ("route3_sensitivity.py", dir.join("route3_sensitivity.py").is_file()),
-        ("kinematics.py", dir.join("kinematics.py").is_file()),
-        ("perf_parser.py", dir.join("perf_parser.py").is_file()),
-        ("sce_parser.py", dir.join("sce_parser.py").is_file()),
-        ("sources.py", dir.join("sources.py").is_file()),
-        ("recorder.py", dir.join("recorder.py").is_file()),
-        (
-            "state/coach_state.json",
-            dir.join("state").join("coach_state.json").is_file(),
-        ),
-        (
-            "exported_sessions/manifest.json",
-            dir.join("exported_sessions")
-                .join("manifest.json")
-                .is_file(),
-        ),
-        (
-            "memory/player_profile.md",
-            dir.join("memory").join("player_profile.md").is_file(),
-        ),
-        (
-            "memory/coaching_log.md",
-            dir.join("memory").join("coaching_log.md").is_file(),
-        ),
-    ]
+    templates::inspect(&ai_coach_dir_for_save_dir(save_dir))
 }
 
 pub type FolderPickerSlot = Arc<Mutex<Option<Result<Option<PathBuf>, String>>>>;
@@ -1494,32 +1306,6 @@ pub fn open_folder_or_select_file(dir: &Path, highlight_file: Option<&Path>) -> 
         open_folder_in_explorer(dir)
     }
 }
-
-const PLAYER_PROFILE_MD_TEMPLATE: &str = r#"# 玩家档案与长期训练基线（`player_profile.md`）
-
-> 本文件保存玩家的设备配置、全 4 题型历史定量基线与长期稳定特征。
-> - `AUTO-BASELINES` 区块由 `py ac_brief.py --sync-memory` 自动维护，请勿手改标记内表格。
-> - `AUTO-ROUTE3` 区块由 `--sync-memory` 从 Route 3 实机 3D 遥测会话自动聚合（RawInput 回填与合成演示会话不计入）。
-> - 下方「长期稳定特征与当前训练焦点」由本地 AI Coach Agent 在多次复盘后增量沉淀。
-
-## 1. 设备与灵敏度配置
-
-- 鼠标 DPI / 游戏内灵敏度 / 视野 FOV / 分辨率：*（首次复盘时由教练结合遥测元数据或向用户确认补充）*
-
-## 2. 长期稳定特征与近期焦点
-
-- **稳定特征**：*（与个人基线偏差 `< 5%` 的习惯特征记录在此，避免单局误报）*
-- **当前训练焦点**：*（由教练 Agent 每次布置后更新）*
-"#;
-
-const COACHING_LOG_MD_TEMPLATE: &str = r#"# 跨对话教练复盘日志（`coaching_log.md`）
-
-> **Agent 规则**：
-> - 每次复盘前先读取本文件最近 3–5 条，核对上一条布置的「下次任务与指标」是否落实。
-> - 每次完成正式分析后，请按统一格式追加一条 4–6 行记录，并同步更新 `state/coach_state.json`。
-
----
-"#;
 
 /// 测试辅助：按真实界面字体缩放逻辑（与 `KovaaksCoachApp::apply_ui_font_scale` 一致）
 /// 将倍率写入 egui `zoom_factor`，返回规范化后的倍率。
@@ -1699,35 +1485,19 @@ mod tests {
         let coach_dir = ai_coach_dir_for_save_dir(&save_dir);
         assert_eq!(coach_dir.file_name().unwrap().to_str().unwrap(), "AI Coach");
         assert_eq!(rep1.ai_coach_dir, coach_dir);
-        let assert_template = |name: &str, template: &str| {
-            let path = coach_dir.join(name);
-            assert!(path.is_file(), "缺少 {name}");
-            let actual = fs::read_to_string(path).unwrap();
-            assert_eq!(
-                actual.replace("\r\n", "\n"),
-                template.replace("\r\n", "\n"),
-                "{name} 与内嵌模板不一致"
-            );
+        // 独立对照源资产目录，不读生产注册表；多部署、漏注册及内容漂移都会失败。
+        let template_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ai_coach_template");
+        let asset_names: std::collections::BTreeSet<_> = fs::read_dir(&template_dir).unwrap()
+            .map(Result::unwrap).filter(|e| e.file_type().unwrap().is_file())
+            .map(|e| e.file_name().into_string().unwrap()).collect();
+        let deployed: std::collections::BTreeSet<_> = rep1.created_files.iter().filter(|name| !name.contains('/')).cloned().collect();
+        assert_eq!(asset_names, deployed);
+        let assert_template = |name: &str| {
+            assert_eq!(fs::read(coach_dir.join(name)).unwrap(),
+                       fs::read(template_dir.join(name)).unwrap(), "{name}");
         };
-        for (name, template) in [
-            ("AGENTS.md", TPL_AGENTS_MD),
-            ("CLAUDE.md", TPL_CLAUDE_MD),
-            ("DATA_SCHEMA.md", TPL_DATA_SCHEMA_MD),
-            ("RESEARCH_PROTOCOL.md", TPL_RESEARCH_PROTOCOL_MD),
-            ("ac_brief.py", TPL_AC_BRIEF_PY),
-            ("training_goals.py", TPL_TRAINING_GOALS_PY),
-            ("route3_evidence.py", TPL_ROUTE3_EVIDENCE_PY),
-            ("route3_replay.py", TPL_ROUTE3_REPLAY_PY),
-            ("route3_sensitivity.py", TPL_ROUTE3_SENSITIVITY_PY),
-            ("kinematics.py", TPL_KINEMATICS_PY),
-            ("perf_parser.py", TPL_PERF_PARSER_PY),
-            ("sce_parser.py", TPL_SCE_PARSER_PY),
-            ("sources.py", TPL_SOURCES_PY),
-            ("recorder.py", TPL_RECORDER_PY),
-            ("make-brief.bat", TPL_MAKE_BRIEF_BAT),
-            ("recorder_ctl.bat", TPL_RECORDER_CTL_BAT),
-        ] {
-            assert_template(name, template);
+        for name in &asset_names {
+            assert_template(name);
         }
 
         // 二次生成应修复漂移的托管脚本，并原样保留用户状态与记忆。
@@ -1762,7 +1532,7 @@ mod tests {
         assert_eq!(fs::read(raw).unwrap(), b"raw telemetry");
         assert!(rep2.preserved_files.contains(&"AGENTS.md".to_string()));
         assert!(rep2.updated_files.contains(&"ac_brief.py".to_string()));
-        assert_template("ac_brief.py", TPL_AC_BRIEF_PY);
+        assert_template("ac_brief.py");
         assert!(fs::read_dir(coach_dir.join("template_backups")).unwrap().any(|e|
             fs::read(e.unwrap().path()).unwrap() == b"# drifted runtime copy\n"));
         for (name, content) in user_files {
@@ -1779,6 +1549,12 @@ mod tests {
 
         let checks = inspect_ai_coach_workspace(&save_dir);
         assert!(checks.iter().all(|(_, ok)| *ok));
+        assert!(!checks.iter().any(|(name, _)| name.ends_with(".bat")));
+        let before_names: Vec<_> = checks.iter().map(|(name, _)| *name).collect();
+        fs::remove_file(coach_dir.join("ac_brief.py")).unwrap();
+        let missing = inspect_ai_coach_workspace(&save_dir);
+        assert_eq!(before_names, missing.iter().map(|(name, _)| *name).collect::<Vec<_>>());
+        assert_eq!(missing.iter().filter(|(_, ok)| !ok).map(|(name, _)| *name).collect::<Vec<_>>(), ["ac_brief.py"]);
 
         let _ = fs::remove_dir_all(&save_dir);
     }

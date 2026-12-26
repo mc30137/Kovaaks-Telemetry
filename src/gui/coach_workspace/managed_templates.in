@@ -1,0 +1,19 @@
+managed_templates!
+[
+    ["route3_evidence.py", 100],
+    ["route3_replay.py", 110],
+    ["route3_sensitivity.py", 120],
+    ["kinematics.py", 130],
+    ["perf_parser.py", 140],
+    ["sce_parser.py", 150],
+    ["sources.py", 160],
+    ["recorder.py", 170],
+    ["ac_brief.py", 70],
+    ["training_goals.py", 80],
+    ["make-brief.bat", 0],
+    ["recorder_ctl.bat", 0],
+    ["DATA_SCHEMA.md", 30],
+    ["RESEARCH_PROTOCOL.md", 40],
+    ["AGENTS.md", 10],
+    ["CLAUDE.md", 20]
+]

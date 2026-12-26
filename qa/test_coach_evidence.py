@@ -1,7 +1,6 @@
 """AI 教练证据归属与口径回归；只在临时工作区创建合成数据。"""
 import io
 import gzip
-import re
 import shutil
 import subprocess
 import json
@@ -91,15 +90,9 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(bundle["stats"]["facts"]["score"], 10)
 
     def test_packaged_coach_imports_with_all_managed_modules(self):
-        settings = (ROOT / "src/gui/settings.rs").read_text(encoding="utf-8")
-        scaffold = settings.split("pub fn scaffold_ai_coach_workspace", 1)[1].split("    let empty_state", 1)[0]
-        managed = set(re.findall(r'\("([^"]+)", TPL_\w+\)', scaffold))
-        sync = (ROOT / "scripts/check_coach_template_sync.ps1").read_text(encoding="utf-8-sig")
-        listed = set(re.findall(r"'([^']+)'", sync.split("$managedFiles = @(", 1)[1].split(")", 1)[0]))
+        # 从实际发布资产构造独立工作区；Rust 安装测试另行逐项、逐字节核对注册集合。
         template = ROOT / "assets/ai_coach_template"
-        expected = {f.name for f in template.iterdir() if f.is_file()}
-        self.assertEqual(managed, listed)
-        self.assertEqual(managed, expected)
+        managed = [f.name for f in template.iterdir() if f.is_file()]
         runtime = self.root / "output" / "ai coach"
         runtime.mkdir(parents=True)
         for name in managed:
