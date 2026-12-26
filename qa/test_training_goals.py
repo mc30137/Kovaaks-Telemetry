@@ -61,9 +61,11 @@ class GoalContractTests(unittest.TestCase):
         import os
         import ac_brief as brief
 
-        project = self.root / "project"
+        # 本用例只检验工作区归属；Windows 临时目录可能先给出 8.3 别名。
+        root = self.root.resolve()
+        project = root / "project"
         default = project / "output/ai coach"
-        other = self.root / "custom"
+        other = root / "custom"
         for workspace, runs in ((default, 1), (other, 2)):
             (workspace / "state").mkdir(parents=True)
             (workspace / "state/coach_state.json").write_bytes(b'{"custom":"keep"}')
@@ -73,9 +75,9 @@ class GoalContractTests(unittest.TestCase):
                 (exports / f"run-{n}.json").write_text(json.dumps({
                     "schema_version": "1.0.0", "session_meta": {"scenario_name": "Example"},
                 }), encoding="utf-8")
-        scenario = self.root / "Example.sce"
+        scenario = root / "Example.sce"
         scenario.write_text("Duration=60\n", encoding="utf-8")
-        game_playlists = self.root / "playlists"
+        game_playlists = root / "playlists"
         game_playlists.mkdir()
         items = [{"scenario_name": "Example", "target_runs": 3,
                   "target_metric_goal": "10", "action_cue": "steady"}]
@@ -94,7 +96,7 @@ class GoalContractTests(unittest.TestCase):
             self.assertEqual(json.loads((other / "state/coach_state.json").read_text(encoding="utf-8"))
                              ["active_prescription"]["playlist_name"], "Test")
             self.assertTrue((game_playlists / "Test.json").is_file())
-            missing = self.root / "typo"
+            missing = root / "typo"
             with patch.dict(os.environ, KOVAAKS_COACH_WORKSPACE=str(missing)):
                 self.assertEqual(mcp.write_training_prescription("Wrong", "focus", items)["status"], "error")
             self.assertFalse(missing.exists())

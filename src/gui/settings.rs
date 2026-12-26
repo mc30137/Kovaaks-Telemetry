@@ -1186,7 +1186,10 @@ pub fn ai_coach_dir_for_save_dir(save_dir: &Path) -> PathBuf {
 
 /// 安装托管工具，只在缺失时初始化玩家档案和账本。
 pub fn scaffold_ai_coach_workspace(save_dir: &Path) -> Result<ScaffoldReport, String> {
-    templates::scaffold(sessions_dir_for_save_dir(save_dir), ai_coach_dir_for_save_dir(save_dir))
+    templates::scaffold(
+        sessions_dir_for_save_dir(save_dir),
+        ai_coach_dir_for_save_dir(save_dir),
+    )
 }
 
 /// 设置页按原有顺序展示核心文件的存在情况，不读取其内容。
@@ -1487,14 +1490,21 @@ mod tests {
         assert_eq!(rep1.ai_coach_dir, coach_dir);
         // 独立对照源资产目录，不读生产注册表；多部署、漏注册及内容漂移都会失败。
         let template_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ai_coach_template");
-        let asset_names: std::collections::BTreeSet<_> = fs::read_dir(&template_dir).unwrap()
-            .map(Result::unwrap).filter(|e| e.file_type().unwrap().is_file())
-            .map(|e| e.file_name().into_string().unwrap()).collect();
-        let deployed: std::collections::BTreeSet<_> = rep1.created_files.iter().filter(|name| !name.contains('/')).cloned().collect();
+        let asset_names: std::collections::BTreeSet<_> = fs::read_dir(&template_dir)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|e| e.file_type().unwrap().is_file())
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        let deployed: std::collections::BTreeSet<_> = rep1.created_files.iter()
+            .filter(|name| !name.contains('/')).cloned().collect();
         assert_eq!(asset_names, deployed);
         let assert_template = |name: &str| {
-            assert_eq!(fs::read(coach_dir.join(name)).unwrap(),
-                       fs::read(template_dir.join(name)).unwrap(), "{name}");
+            assert_eq!(
+                fs::read(coach_dir.join(name)).unwrap(),
+                fs::read(template_dir.join(name)).unwrap(),
+                "{name}"
+            );
         };
         for name in &asset_names {
             assert_template(name);
@@ -1557,7 +1567,9 @@ mod tests {
         fs::remove_file(coach_dir.join("ac_brief.py")).unwrap();
         let missing = inspect_ai_coach_workspace(&save_dir);
         assert_eq!(before_names, missing.iter().map(|(name, _)| *name).collect::<Vec<_>>());
-        assert_eq!(missing.iter().filter(|(_, ok)| !ok).map(|(name, _)| *name).collect::<Vec<_>>(), ["ac_brief.py"]);
+        let missing_names: Vec<_> = missing.iter()
+            .filter(|(_, ok)| !ok).map(|(name, _)| *name).collect();
+        assert_eq!(missing_names, ["ac_brief.py"]);
 
         let _ = fs::remove_dir_all(&save_dir);
     }
