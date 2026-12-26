@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, QpcClock};
+use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, QpcClock, SamplingTimer};
 use kovaaks_telemetry::collector::perf_watcher::{
     format_epoch_ms_iso8601, is_usable_csv_duration, parse_iso8601_epoch_ms, perf_end_epoch_ms,
     select_round_index_for_perf, span_shots,
@@ -48,19 +48,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, RECT,
 };
-use windows_sys::Win32::System::Threading::{
-    SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, IsIconic, IsWindowVisible, PostMessageW, ShowWindow, ShowWindowAsync,
+    SW_SHOWNOACTIVATE, WM_CLOSE,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible, ShowWindow};
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateWaitableTimerExW(
-        lpTimerAttributes: *const std::ffi::c_void,
-        lpTimerName: *const u16,
-        dwFlags: u32,
-        dwDesiredAccess: u32,
-    ) -> isize;
     fn CreateMutexW(
         lpMutexAttributes: *const std::ffi::c_void,
         bInitialOwner: i32,
@@ -79,7 +74,6 @@ extern "system" {
     fn FreeLibrary(hLibModule: isize) -> i32;
 }
 
-const TIMER_ALL_ACCESS: u32 = 0x1F0003;
 const TELEMETRY_MUTEX_NAME: &str = "Local\\KovaaksRoute3TelemetryMutex\0";
 const SHOW_WINDOW_EVENT_NAME: &str = "Local\\KovaaksRoute3ShowWindowEvent\0";
 const EVENT_MODIFY_STATE: u32 = 0x0002;
@@ -1262,16 +1256,7 @@ fn run_500hz_timer_benchmark() {
     );
 
     let clock = QpcClock::new();
-    // SAFETY: Null requests default security and no name. The benchmark skips a null timer and closes a valid one below.
-    let timer = unsafe {
-        CreateWaitableTimerExW(
-            null(),
-            null(),
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-            TIMER_ALL_ACCESS,
-        )
-    };
-
+    let mut timer = SamplingTimer::start();
     let target_frames = 500usize;
     let start_ticks = clock.now_ticks();
     let mut prev_ms = 0.0f64;
@@ -1291,32 +1276,7 @@ fn run_500hz_timer_benchmark() {
         prev_ms = now_ms;
         let _ = raw_acc.consume_frame_delta();
 
-        let next_target_ms = ((idx + 1) as f64) * 2.0;
-        loop {
-            let cur_ms = clock.ticks_to_ms(clock.now_ticks() - start_ticks);
-            let rem_ms = next_target_ms - cur_ms;
-            if rem_ms <= 0.0 {
-                break;
-            }
-            if rem_ms > 0.45 && timer != 0 {
-                let wait_100ns = -(((rem_ms - 0.30) * 10_000.0) as i64);
-                if wait_100ns < 0 {
-                    // SAFETY: The local timer stays open. Win32 reads the aligned i64 synchronously with no callback
-                    // SAFETY: and the bounded wait returns control to the clock check even on failure.
-                    unsafe {
-                        SetWaitableTimer(timer, &wait_100ns, 0, None, null(), 0);
-                        WaitForSingleObject(timer, 2);
-                    }
-                }
-            } else {
-                std::hint::spin_loop();
-            }
-        }
-    }
-
-    if timer != 0 {
-        // SAFETY: Only this thread uses the valid timer and all waits have returned before this single close.
-        unsafe { CloseHandle(timer) };
+        timer.wait_next();
     }
     let total_ms = clock.ticks_to_ms(clock.now_ticks() - start_ticks);
     let avg_jitter = sum_jitter / ((target_frames - 1) as f64);
@@ -1449,8 +1409,8 @@ fn spawn_window_show_enforcer(
                     } else {
                         // 不粗暴覆写 winit 首次显示；短暂稳定后若窗口仍隐藏再由安全还原入口接管。
                         thread::sleep(Duration::from_millis(150));
-                        // SAFETY: 只读查询窗口可见状态。
-                        if unsafe { IsWindowVisible(hwnd) } == 0 {
+                        // SAFETY: 启动期间用户可能已关窗进托盘，不还原主动隐藏的最小化窗口。
+                        if unsafe { IsWindowVisible(hwnd) == 0 && IsIconic(hwnd) == 0 } {
                             restore_main_window(hwnd, activate_on_start);
                         } else {
                             guard_window_placement(hwnd);
@@ -1464,10 +1424,28 @@ fn spawn_window_show_enforcer(
                 loop {
                     // SAFETY: Only this worker owns this handle. It closes it after waiting ends, including on wait failure.
                     let wait = unsafe { WaitForSingleObject(show_ev, WINDOW_GUARD_INTERVAL_MS) };
-                    if wait == WAIT_OBJECT_0 {
-                        if monitor.shutdown.requested() {
-                            break;
+                    if monitor.shutdown.requested() {
+                        // 托盘退出也会置位 show_ev。最小化时 eframe 丢弃重绘请求，
+                        // 在此线程等采集器收尾或原截止时间，不能依赖 UI 再次轮询。
+                        while !monitor.shutdown.ready_to_close() {
+                            thread::sleep(Duration::from_millis(25));
                         }
+                        if !verify_own_main_window(cached_hwnd) {
+                            cached_hwnd = find_own_main_window();
+                        }
+                        if cached_hwnd != 0 {
+                            // SAFETY: 仅向已核验的本进程主窗口投递。先排入关闭事件，
+                            // 再无焦点还原以触发处理该事件的最后一帧，不经过前台唤醒。
+                            unsafe {
+                                PostMessageW(cached_hwnd, WM_CLOSE, 0, 0);
+                                if IsIconic(cached_hwnd) != 0 || IsWindowVisible(cached_hwnd) == 0 {
+                                    ShowWindowAsync(cached_hwnd, SW_SHOWNOACTIVATE);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if wait == WAIT_OBJECT_0 {
                         if monitor.show_window_request.load(Ordering::Acquire) == 0 {
                             monitor
                                 .show_window_request
@@ -1481,8 +1459,12 @@ fn spawn_window_show_enforcer(
                             restore_main_window(cached_hwnd, true);
                         }
                     } else if wait == WAIT_TIMEOUT {
-                        if monitor.shutdown.requested() {
-                            break;
+                        // SAFETY: 仅读状态。托盘休眠时跳过跨线程标题查询和位置修复，
+                        // 实际唤醒前会重新校验句柄并由 restore_main_window 检查还原矩形。
+                        if cached_hwnd != 0
+                            && unsafe { IsIconic(cached_hwnd) != 0 && IsWindowVisible(cached_hwnd) == 0 }
+                        {
+                            continue;
                         }
                         // 周期静默守卫：优先复用已验证句柄，免除全桌面 EnumWindows 轮询开销。
                         if !verify_own_main_window(cached_hwnd) {

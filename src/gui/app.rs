@@ -46,7 +46,7 @@ use crate::gui::data::{
     format_timestamp_short, has_shot_events, has_smoothness_metrics, is_beam_batched_session,
     is_beam_tick_session, is_continuous_beam_tracking, is_legacy_beam_false_kill_sample,
     kpi_metric_mode, load_and_aggregate_same_scenario,
-    normalize_scenario_key, opening_baseline_compensation, scan_sessions_recursive_one_level,
+    normalize_scenario_key, opening_baseline_compensation, SessionScanCache,
     ttk_sample_valid, AggregatedSessionView, KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
     SessionSummaryEntry,
 };
@@ -360,6 +360,7 @@ pub struct KovaaksCoachApp {
     aggregated_cache_key: Option<String>,
 
     sessions: Vec<SessionSummaryEntry>,
+    session_scan_cache: SessionScanCache,
     sessions_index_signature: u64,
     sessions_index_gen: u64,
     sessions_refresh_seq: u64,
@@ -818,6 +819,7 @@ impl KovaaksCoachApp {
             aggregated_view: None,
             aggregated_cache_key: None,
             sessions: Vec::new(),
+            session_scan_cache: SessionScanCache::default(),
             sessions_index_signature: 0,
             sessions_index_gen: 0,
             sessions_refresh_seq: 0,
@@ -1519,40 +1521,17 @@ impl KovaaksCoachApp {
     }
 
     fn refresh_sessions(&mut self) {
-        let mut entries = Vec::new();
-        scan_sessions_recursive_one_level(&self.sessions_dir, &mut entries);
-        // 兼容用户选择已有直接存放日期目录/JSON的自定义路径（跳过 ai coach 目录）
-        if entries.is_empty() && self.data_save_dir != self.sessions_dir {
-            if let Ok(rd) = fs::read_dir(&self.data_save_dir) {
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-                    if name.eq_ignore_ascii_case("AI Coach")
-                        || name.eq_ignore_ascii_case("sessions")
-                    {
-                        continue;
-                    }
-                    if p.is_dir() {
-                        scan_sessions_recursive_one_level(&p, &mut entries);
-                    }
-                }
-            }
-        }
-        // 任务包 C：按统一解析出的 Unix 毫秒时间戳 epoch_ms 降序排列（最新在最前），
-        // 彻底解决新 ISO-8601 字符串 ("2026-11-22T...") 与旧毫秒数字串 ("1795372990000") 混排错乱问题。
-        entries.sort_by(|a, b| {
-            b.epoch_ms
-                .cmp(&a.epoch_ms)
-                .then_with(|| b.modified_epoch_secs.cmp(&a.modified_epoch_secs))
-                .then_with(|| b.file_name.cmp(&a.file_name))
-        });
-        self.sessions = entries;
+        self.session_scan_cache.refresh(&self.sessions_dir, &self.data_save_dir, &mut self.sessions);
         self.sessions_refresh_seq = self.sessions_refresh_seq.wrapping_add(1);
-        let new_sig = crate::gui::diagnosis_card::compute_sessions_index_signature(&self.sessions);
+        let new_sig = self.session_scan_cache.signature(&self.sessions);
         let current_changed = self
             .selected_session_path
             .as_deref()
             .is_some_and(|p| self.selected_session_changed_on_disk(p));
+        if !current_changed {
+            // 已核对选中局的完整内容，reconcile_history_selection 无需再读一遍。
+            self.loaded_session_refresh_seq = self.sessions_refresh_seq;
+        }
         if new_sig != self.sessions_index_signature || current_changed || self.sessions_index_gen == 0
         {
             self.sessions_index_signature = new_sig;
@@ -1660,28 +1639,28 @@ impl KovaaksCoachApp {
                 .find(|r| matches!(&r.id, RunId::Telemetry(rp) if rp == p))
                 .map(|r| r.id.clone())
         });
-        let by_scenario = self
+        let by_scenario = || self
             .history_shell
             .active_scenario_key
             .as_ref()
             .and_then(|key| {
-                let same: Vec<&HistoryRunRow> = self
+                let mut same = self
                     .history_rows
                     .iter()
-                    .filter(|r| &r.scenario_key == key)
-                    .collect();
-                same.iter()
+                    .filter(|r| &r.scenario_key == key);
+                let first = same.clone().next();
+                same
                     .find(|r| matches!(r.id, RunId::Telemetry(_)))
-                    .or_else(|| same.first())
+                    .or(first)
                     .map(|r| r.id.clone())
             });
-        let first_any = self
+        let first_any = || self
             .history_rows
             .iter()
             .find(|r| matches!(r.id, RunId::Telemetry(_)))
             .or_else(|| self.history_rows.first())
             .map(|r| r.id.clone());
-        if let Some(fallback) = by_loaded.or(by_scenario).or(first_any) {
+        if let Some(fallback) = by_loaded.or_else(by_scenario).or_else(first_any) {
             self.select_history_run(fallback);
         }
     }
@@ -2190,8 +2169,7 @@ impl KovaaksCoachApp {
                     )
                 };
                 if let Some(frame) = celebration {
-                    let remaining = Duration::from_secs_f32(frame.duration - frame.elapsed);
-                    ctx.request_repaint_after(Duration::from_millis(16).min(remaining));
+                    super::motion::request_effect_frame(ctx, frame.duration - frame.elapsed);
                 }
                 self.history_shell.perf_curve.score_review_pending = self.score_review.pending();
                 if foreground && self.history_shell.perf_curve.score_review_pending {
@@ -2691,7 +2669,10 @@ impl KovaaksCoachApp {
                                     }
                                 } else {
                                     ui.label(tr(lang, "正在核对可比历史对局…", "Checking comparable prior runs…"));
-                                    ui.ctx().request_repaint();
+                                    // 前台每帧推进一批文件，失焦后复用常规状态刷新。
+                                    if foreground {
+                                        ui.ctx().request_repaint();
+                                    }
                                 }
                             }
                             if self.active_tab == ActiveTabId::Replay {
@@ -2939,9 +2920,9 @@ impl KovaaksCoachApp {
     /// Shared native/headless update entry; background policy is tested on this path.
     fn update_ui(&mut self, ctx: &egui::Context) {
         super::motion::sync_context_config(ctx, self.settings.enable_animations);
-        let (minimized, focused) = super::motion::window_activity(ctx);
+        let (minimized, foreground) = super::motion::window_activity(ctx);
         // Also freeze playback on the frame that handles a tray hide or close.
-        let initially_foreground = focused && !self.hidden_in_tray
+        let initially_foreground = foreground && !self.hidden_in_tray
             && !ctx.input(|i| i.viewport().close_requested());
         self.celebration.set_foreground(initially_foreground, ctx.input(|i| i.time));
         if !initially_foreground {
@@ -2967,8 +2948,10 @@ impl KovaaksCoachApp {
                 super::window_restore::guard_window_placement(hwnd);
             }
         }
-        let hidden = self.hidden_in_tray || minimized;
-        let foreground = !hidden && focused;
+        // 托盘由原生窗口事件唤醒。过渡帧不消费待处理导出，也不续排后台定时重绘。
+        if self.hidden_in_tray {
+            return;
+        }
         if foreground != initially_foreground {
             self.celebration.set_foreground(foreground, ctx.input(|i| i.time));
         }
@@ -3014,7 +2997,7 @@ impl KovaaksCoachApp {
             // 避免对局结束后子弹窗带着旧状态重新出现。
             self.coach_export_page.reset_transient_ui();
             self.sleep_preview_open = false;
-            if hidden {
+            if minimized {
                 ctx.request_repaint_after(Duration::from_millis(1000));
                 return;
             }
@@ -3028,7 +3011,7 @@ impl KovaaksCoachApp {
             );
             return;
         }
-        if self.sleep_preview_open && !hidden {
+        if self.sleep_preview_open && !minimized {
             if render_sleep_mask(
                 self.lang,
                 self.sleep_preview_trigger,
@@ -3105,7 +3088,7 @@ impl KovaaksCoachApp {
         }
         self.coach_export_page.poll_training_goals(&self.data_save_dir, &self.sessions, self.sessions_refresh_seq);
         ctx.request_repaint_after(Duration::from_millis(1000));
-        if hidden {
+        if minimized {
             return;
         }
         if self.active_page == PrimaryNavPage::History {
@@ -3313,6 +3296,11 @@ impl KovaaksCoachApp {
             self.active_tab = ActiveTabId::Replay;
             self.time_scope = ScenarioTimeScope::CurrentRun;
             self.tab_replay.compare_sync_enabled = false;
+            // 无可播放侧车时仍跳转展示提示，但回放页会在消费定位请求前返回。
+            if !self.current_replay.as_ref().is_some_and(|seq| seq.is_playable()) {
+                self.pending_replay_shot = None;
+                self.pending_replay_window = None;
+            }
             ctx.request_repaint();
         }
         if let Some((shot_id, axis_hint)) = self.pending_shot_jump.take() {
@@ -3721,5 +3709,79 @@ impl KovaaksCoachApp {
             });
     }
 }
+
+#[test]
+fn missing_replay_does_not_requeue_a_jump_every_frame() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-jump-").unwrap();
+    let shared = Arc::new(Mutex::new(AppSharedState {
+        data_root: dir.path().to_owned(),
+        ..Default::default()
+    }));
+    let ctx = egui::Context::default();
+    let mut app = KovaaksCoachApp::new_with_ctx(&ctx, shared, dir.path().join("sessions"));
+    app.onboarding.open = false;
+    app.pending_replay_shot = Some(1);
+    app.pending_replay_window = Some((1, 2));
+    let _ = ctx.run(Default::default(), |ctx| app.update_ui(ctx));
+    assert_eq!(app.active_tab, ActiveTabId::Replay);
+    assert!(app.pending_replay_shot.is_none() && app.pending_replay_window.is_none());
+    app.active_tab = ActiveTabId::Heatmap;
+    let _ = ctx.run(Default::default(), |ctx| app.update_ui(ctx));
+    assert_eq!(app.active_tab, ActiveTabId::Heatmap);
+}
+
+#[test]
+fn tray_hidden_update_defers_pending_export_and_stops_periodic_repaints() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-tray-").unwrap();
+    let shared = Arc::new(Mutex::new(AppSharedState {
+        data_root: dir.path().to_owned(),
+        ..Default::default()
+    }));
+    let ctx = egui::Context::default();
+    let mut app = KovaaksCoachApp::new_with_ctx(&ctx, shared.clone(), dir.path().join("sessions"));
+    app.monitor
+        .follow_kovaaks_enabled
+        .store(true, Ordering::Release);
+    let mut close = egui::RawInput::default();
+    close
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let _ = ctx.run(close, |ctx| app.update_ui(ctx));
+    assert!(app.hidden_in_tray);
+    let pending = dir.path().join("pending.json");
+    shared.lock().unwrap().latest_exported_session = Some(pending.clone());
+    for status in [
+        CollectorStatus::WaitingForGame,
+        CollectorStatus::InChallenge {
+            elapsed_sec: 1.,
+            shots: 0,
+            hits: 0,
+        },
+    ] {
+        shared.lock().unwrap().status = status;
+        for _ in 0..3 {
+            let _ = ctx.run(Default::default(), |ctx| app.update_ui(ctx));
+        }
+        let out = ctx.run(Default::default(), |ctx| app.update_ui(ctx));
+        assert!(out.shapes.is_empty());
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+        assert!(app.last_seen_exported_path.is_none());
+        assert!(!app.refresh_after_challenge);
+        assert!(!app.monitor.shutdown.requested());
+    }
+    app.monitor
+        .show_window_request
+        .store(SHOW_REQ_NO_ACTIVATE, Ordering::Release);
+    let _ = ctx.run(Default::default(), |ctx| app.update_ui(ctx));
+    assert_eq!(app.last_seen_exported_path, Some(pending));
+    assert!(app.refresh_after_challenge);
+}
+
 #[cfg(test)]
 mod tests;

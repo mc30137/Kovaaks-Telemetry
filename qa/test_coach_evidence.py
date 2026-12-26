@@ -1,7 +1,6 @@
 """AI 教练证据归属与口径回归；只在临时工作区创建合成数据。"""
 import io
 import gzip
-import re
 import shutil
 import subprocess
 import json
@@ -91,15 +90,9 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(bundle["stats"]["facts"]["score"], 10)
 
     def test_packaged_coach_imports_with_all_managed_modules(self):
-        settings = (ROOT / "src/gui/settings.rs").read_text(encoding="utf-8")
-        scaffold = settings.split("pub fn scaffold_ai_coach_workspace", 1)[1].split("    let empty_state", 1)[0]
-        managed = set(re.findall(r'\("([^"]+)", TPL_\w+\)', scaffold))
-        sync = (ROOT / "scripts/check_coach_template_sync.ps1").read_text(encoding="utf-8-sig")
-        listed = set(re.findall(r"'([^']+)'", sync.split("$managedFiles = @(", 1)[1].split(")", 1)[0]))
+        # 从实际发布资产构造独立工作区；Rust 安装测试另行逐项、逐字节核对注册集合。
         template = ROOT / "assets/ai_coach_template"
-        expected = {f.name for f in template.iterdir() if f.is_file()}
-        self.assertEqual(managed, listed)
-        self.assertEqual(managed, expected)
+        managed = [f.name for f in template.iterdir() if f.is_file()]
         runtime = self.root / "output" / "ai coach"
         runtime.mkdir(parents=True)
         for name in managed:
@@ -109,6 +102,27 @@ class EvidenceTests(unittest.TestCase):
                                 cwd=str(runtime), capture_output=True, check=True)
         self.assertIn(b"--sens-audit", result.stdout)
         self.assertIn(b"--exported", result.stdout)
+
+    def test_packaged_goal_capabilities_do_not_load_replay_or_discover_game_paths(self):
+        # 服务旁安装布局；不借用源码树或旧解释器的 sys.modules。
+        runtime = self.root / "service"
+        runtime.mkdir()
+        for path in (ROOT / "assets/ai_coach_template").glob("*.py"):
+            shutil.copyfile(path, runtime / path.name)
+        for name in ("kovaaks_mcp_server.py", "kovaaks_mcp_replay.py"):
+            shutil.copyfile(ROOT / name, runtime / name)
+        for entry in ("import training_goals as api; caps = api.capabilities()",
+                      "import kovaaks_mcp_server as api; caps = api.training_goal_capabilities()"):
+            probe = (
+                "import json,sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
+                + entry + "; print(json.dumps({'schema': caps['schema_version'], 'modules': sorted("
+                "name for name in sys.modules if (Path(sys.argv[1]) / (name+'.py')).is_file() "
+                "and not name.startswith('kovaaks_mcp_'))}))"
+            )
+            result = subprocess.run([sys.executable, "-I", "-c", probe, str(runtime)],
+                                    capture_output=True, check=True, cwd=self.root)
+            self.assertEqual(json.loads(result.stdout),
+                             {"schema": 1, "modules": ["coach_document_io", "training_goals"]})
 
     def test_flat_session_key_uses_gui_local_day_and_handles_invalid_time(self):
         day = datetime.fromtimestamp(START / 1000).strftime("%Y-%m-%d")

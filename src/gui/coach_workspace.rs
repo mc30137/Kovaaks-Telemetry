@@ -1,4 +1,6 @@
 //! AI Coach 工作区文件级事务原语；不处理报告内容，不触碰原始对局。
+pub(super) mod templates;
+
 use sha2::{Digest, Sha256};
 use std::{
     fs,

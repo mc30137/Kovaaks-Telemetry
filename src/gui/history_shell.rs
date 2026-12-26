@@ -2052,6 +2052,13 @@ pub(crate) mod tests {
                 assert!(!out.shapes.is_empty());
                 costs.push(now.elapsed().as_secs_f64() * 1000.);
             }
+            if let Some(dir) = std::env::var_os("KT_PERF_DIR") {
+                let case = format!("drawer_{n}");
+                let dest = std::path::PathBuf::from(dir).join(format!("{case}.json"));
+                let file = std::fs::File::create_new(dest).unwrap();
+                let row = serde_json::json!({"case":case, "metrics":{"first_ms":[costs[0]], "warm_ms": costs[2..]}, "meta":{"rows":n}});
+                serde_json::to_writer(file, &row).unwrap();
+            }
             let cold = costs[0];
             let mut warm = costs[2..].to_vec();
             warm.sort_by(f64::total_cmp);

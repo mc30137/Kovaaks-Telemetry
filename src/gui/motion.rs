@@ -132,6 +132,14 @@ pub(super) fn panel_reveal(
     (alpha, 5.0 * (1.0 - alpha))
 }
 
+/// Only for foreground, time-based effects. egui 0.28 subtracts predicted_dt
+/// from the delay, which otherwise turns a 16 ms request into an immediate one.
+pub(super) fn request_effect_frame(ctx: &Context, remaining_sec: f32) {
+    let predicted = ctx.input(|i| Duration::try_from_secs_f32(i.predicted_dt).unwrap_or_default());
+    let delay = Duration::from_secs_f32(remaining_sec.min(0.016));
+    ctx.request_repaint_after(predicted.saturating_add(delay));
+}
+
 pub(super) fn reveal_progress(ctx: &Context, key: Id, trigger_id: Id, duration_sec: f32) -> f32 {
     // A background selection can display its final state, but must not
     // consume the reveal trigger before the user returns.
@@ -152,7 +160,7 @@ pub(super) fn reveal_progress(ctx: &Context, key: Id, trigger_id: Id, duration_s
     });
     let elapsed = (now - start).max(0.) as f32;
     if enabled && elapsed < duration_sec {
-        ctx.request_repaint_after(Duration::from_millis(16));
+        request_effect_frame(ctx, duration_sec - elapsed);
         elapsed / duration_sec
     } else {
         1.
@@ -162,6 +170,34 @@ pub(super) fn reveal_progress(ctx: &Context, key: Id, trigger_id: Id, duration_s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_keeps_a_real_delay_until_the_last_frame() {
+        use eframe::egui::{RawInput, ViewportId};
+        for predicted_dt in [1. / 60., 1. / 170.] {
+            let ctx = Context::default();
+            let key = Id::new("paced-reveal");
+            let frame = |ms| {
+                let input = RawInput {
+                    time: Some(f64::from(ms) / 1000.),
+                    predicted_dt,
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    reveal_progress(ctx, key, key, 0.1);
+                });
+                out.viewport_output[&ViewportId::ROOT].repaint_delay
+            };
+            frame(0);
+            frame(10);
+            for (ms, expected) in [(20, 16), (95, 5)] {
+                let error = frame(ms).abs_diff(Duration::from_millis(expected));
+                assert!(error < Duration::from_micros(1));
+            }
+            assert_eq!(frame(110), Duration::MAX);
+        }
+    }
+
     #[test]
     fn background_tweens_do_not_schedule_frames_or_consume_new_reveal() {
         use eframe::egui::{RawInput, ViewportId};

@@ -168,6 +168,18 @@ pub fn compute_repaired_normal_rect(
     ))
 }
 
+const TRAY_MAXIMIZED: &str = "main-window-maximized-before-tray";
+
+pub(super) fn hide_to_tray(ctx: &egui::Context) {
+    // WM_SIZE 会在最小化时清除 winit 的最大化标记，保留本次隐藏前的状态。
+    let maximized = ctx.input(|i| i.viewport().maximized == Some(true));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(TRAY_MAXIMIZED), maximized));
+    // QA-BUG-039：视口命令本身也会排入重绘。先让 IsIconic 为真再 SW_HIDE，
+    // eframe 0.28 才会移除到期项，否则会一直 Poll 等待隐藏窗口的 WM_PAINT。
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+}
+
 /// 统一处理托盘/二次启动唤醒请求与非最小化塌缩视口保护。
 ///
 /// 返回 `true` 表示本帧触发了异常视口尺寸自愈，调用方可按需同步原生 `WINDOWPLACEMENT`。
@@ -181,13 +193,19 @@ pub fn handle_wake_and_viewport_guard(
         .show_window_request
         .swap(SHOW_REQ_NONE, Ordering::AcqRel);
     if wake_req != SHOW_REQ_NONE {
+        let was_maximized = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(TRAY_MAXIMIZED)));
         *hidden_in_tray = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         // winit 0.29 中 focus_window() 遇到最小化会直接忽略，显式发出 Minimized(false) 确保同步还原。
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        if was_maximized == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
         if wake_req == SHOW_REQ_FOREGROUND {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        // 此帧输入可能仍是最小化过渡期的零尺寸，等还原命令生效再检查。
+        return false;
     }
 
     if *hidden_in_tray {
@@ -477,7 +495,7 @@ mod win_impl {
             return (ok, last_good);
         }
 
-        if visible && !iconic && wp.showCmd == SW_SHOWNORMAL as u32 {
+        if visible && !iconic && !zoomed && wp.showCmd == SW_SHOWNORMAL as u32 {
             last_good = Some(screen_normal);
         }
 
@@ -804,6 +822,51 @@ mod tests {
         assert!(repaired.height() <= small_work.height());
         assert_eq!(repaired.left, 0);
         assert_eq!(repaired.top, 0);
+    }
+
+    #[test]
+    fn tray_wake_restores_maximized_once_and_ignores_transient_zero_size() {
+        use egui::ViewportCommand::{Focus, Maximized, Minimized, Visible};
+        let ctx = egui::Context::default();
+        let monitor = MonitorControl::default();
+        let mut last_repair = None;
+        for (maximized, wake) in [
+            (true, SHOW_REQ_FOREGROUND),
+            (false, SHOW_REQ_FOREGROUND),
+            (true, SHOW_REQ_NO_ACTIVATE),
+        ] {
+            let mut input = egui::RawInput::default();
+            let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            vp.maximized = Some(maximized);
+            let _ = ctx.run(input, hide_to_tray);
+            let mut hidden = true;
+            let mut wake_frame = |request| {
+                monitor.show_window_request.store(request, Ordering::Release);
+                let mut input = egui::RawInput::default();
+                let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+                vp.minimized = Some(false);
+                vp.maximized = Some(false);
+                vp.inner_rect = Some(egui::Rect::ZERO);
+                let out = ctx.run(input, |ctx| {
+                    assert!(!handle_wake_and_viewport_guard(
+                        ctx, &monitor, &mut hidden, &mut last_repair,
+                    ));
+                });
+                out.viewport_output[&egui::ViewportId::ROOT].commands.clone()
+            };
+            assert!(wake_frame(SHOW_REQ_NONE).is_empty());
+            let mut expected = vec![Visible(true), Minimized(false)];
+            if maximized {
+                expected.push(Maximized(true));
+            }
+            if wake == SHOW_REQ_FOREGROUND {
+                expected.push(Focus);
+            }
+            assert_eq!(wake_frame(wake), expected);
+            assert_eq!(wake_frame(SHOW_REQ_NO_ACTIVATE), [Visible(true), Minimized(false)]);
+            assert!(!hidden);
+            assert!(last_repair.is_none());
+        }
     }
 
     #[test]

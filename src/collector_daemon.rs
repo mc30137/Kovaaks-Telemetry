@@ -3,9 +3,8 @@
 use super::{
     defer_perf, export_rounds, keep_round_frame, reconcile_log, resolve_active_sessions_dir,
     take_round_for_perf, probe_live_ini_cm360_with_fov, RoundExport, FrameCounters,
-    CreateWaitableTimerExW, TIMER_ALL_ACCESS,
 };
-use kovaaks_telemetry::collector::memory_sampler::MemorySampler;
+use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, SamplingTimer};
 use kovaaks_telemetry::collector::perf_watcher::{
     detect_kovaaks_game_dir, game_dir_from_exe_path, insert_round_sorted, is_valid_kovaaks_game_dir,
     prune_expired_rounds, split_frames_at_reset, CompletedRoundFrames, CounterDropOutcome,
@@ -18,14 +17,10 @@ use kovaaks_telemetry::process::ue4_reflection::{load_or_rebuild_offset_registry
 use crate::round_delivery::{self, Collector, Scan};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::ptr::null;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::System::Threading::{
-    SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-};
 
 pub(super) fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, data_root: PathBuf) -> Collector {
     let shutdown = shared_state.lock().unwrap_or_else(|e| e.into_inner()).monitor.shutdown.clone();
@@ -56,16 +51,6 @@ pub(super) fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, d
             let export_state = shared_state.clone();
             let writer = thread::spawn(move || export_rounds(export_rx, export_state));
 
-            // SAFETY: Null security and name are optional. Failure selects sleep. The worker owns the timer
-            // SAFETY: but never explicitly closes it, so Windows reclaims it at process exit.
-            let timer = unsafe {
-                CreateWaitableTimerExW(
-                    null(),
-                    null(),
-                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                    TIMER_ALL_ACCESS,
-                )
-            };
             // 同一游戏进程生命周期内最多触发 1 次看门狗强制重反射，防止更新后引发 60MB/96MB 反射风暴（R3/R17）
             let mut force_rebuild_for_pid: Option<u32> = None;
 
@@ -215,6 +200,8 @@ pub(super) fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, d
                 let mut scanned = false;
                 let mut pending_job = None;
                 let mut rebuild = false;
+                // 每次挂载后重新起算，避免把等待游戏或重建偏移的时间计入首拍。
+                let mut timer = SamplingTimer::start();
                 loop {
                     if !finishing && (stop.requested() || rebuild || !proc.is_alive()) {
                         finishing = true;
@@ -614,18 +601,7 @@ pub(super) fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, d
                         break;
                     }
 
-                    // 2.0ms (500Hz) high-resolution wait
-                    if timer != 0 {
-                        let wait_100ns: i64 = -19_000; // 1.9ms
-                        // SAFETY: The worker keeps the timer open. The aligned i64 is copied synchronously, no callback
-                        // SAFETY: is registered and the wait is bounded even if arming fails.
-                        unsafe {
-                            SetWaitableTimer(timer, &wait_100ns, 0, None, null(), 0);
-                            WaitForSingleObject(timer, 3);
-                        }
-                    } else {
-                        thread::sleep(Duration::from_millis(2));
-                    }
+                    timer.wait_next();
                 }
             }
             drop(export_tx);
@@ -634,4 +610,29 @@ pub(super) fn spawn_collector_daemon(shared_state: Arc<Mutex<AppSharedState>>, d
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paced_collector_observes_shutdown_and_finishes_cleanup() {
+        // Exercise the worker and its timer without attaching to a game or starting RawInput.
+        let shutdown = Arc::new(kovaaks_telemetry::gui::Shutdown::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let collector = Collector::spawn(Arc::default(), shutdown.clone(), move |stop| {
+            let mut cadence = SamplingTimer::start();
+            cadence.wait_next();
+            tx.send("running").unwrap();
+            while !stop.requested() {
+                cadence.wait_next();
+            }
+            tx.send("cleanup").unwrap();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "running");
+        collector.finish();
+        assert_eq!(rx.try_recv().unwrap(), "cleanup");
+        assert!(shutdown.ready_to_close() && !shutdown.timed_out());
+    }
 }
