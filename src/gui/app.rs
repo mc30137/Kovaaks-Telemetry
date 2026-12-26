@@ -2169,8 +2169,7 @@ impl KovaaksCoachApp {
                     )
                 };
                 if let Some(frame) = celebration {
-                    let remaining = Duration::from_secs_f32(frame.duration - frame.elapsed);
-                    ctx.request_repaint_after(Duration::from_millis(16).min(remaining));
+                    super::motion::request_effect_frame(ctx, frame.duration - frame.elapsed);
                 }
                 self.history_shell.perf_curve.score_review_pending = self.score_review.pending();
                 if foreground && self.history_shell.perf_curve.score_review_pending {
@@ -2670,7 +2669,10 @@ impl KovaaksCoachApp {
                                     }
                                 } else {
                                     ui.label(tr(lang, "正在核对可比历史对局…", "Checking comparable prior runs…"));
-                                    ui.ctx().request_repaint();
+                                    // 前台每帧推进一批文件，失焦后复用常规状态刷新。
+                                    if foreground {
+                                        ui.ctx().request_repaint();
+                                    }
                                 }
                             }
                             if self.active_tab == ActiveTabId::Replay {
@@ -3294,6 +3296,11 @@ impl KovaaksCoachApp {
             self.active_tab = ActiveTabId::Replay;
             self.time_scope = ScenarioTimeScope::CurrentRun;
             self.tab_replay.compare_sync_enabled = false;
+            // 无可播放侧车时仍跳转展示提示，但回放页会在消费定位请求前返回。
+            if !self.current_replay.as_ref().is_some_and(|seq| seq.is_playable()) {
+                self.pending_replay_shot = None;
+                self.pending_replay_window = None;
+            }
             ctx.request_repaint();
         }
         if let Some((shot_id, axis_hint)) = self.pending_shot_jump.take() {
@@ -3701,6 +3708,26 @@ impl KovaaksCoachApp {
                 }
             });
     }
+}
+
+#[test]
+fn missing_replay_does_not_requeue_a_jump_every_frame() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("kw-jump-").unwrap();
+    let shared = Arc::new(Mutex::new(AppSharedState {
+        data_root: dir.path().to_owned(),
+        ..Default::default()
+    }));
+    let ctx = egui::Context::default();
+    let mut app = KovaaksCoachApp::new_with_ctx(&ctx, shared, dir.path().join("sessions"));
+    app.onboarding.open = false;
+    app.pending_replay_shot = Some(1);
+    app.pending_replay_window = Some((1, 2));
+    let _ = ctx.run(Default::default(), |ctx| app.update_ui(ctx));
+    assert_eq!(app.active_tab, ActiveTabId::Replay);
+    assert!(app.pending_replay_shot.is_none() && app.pending_replay_window.is_none());
+    app.active_tab = ActiveTabId::Heatmap;
+    let _ = ctx.run(Default::default(), |ctx| app.update_ui(ctx));
+    assert_eq!(app.active_tab, ActiveTabId::Heatmap);
 }
 
 #[test]

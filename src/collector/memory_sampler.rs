@@ -7,7 +7,8 @@ use crate::types::{BotSnapshot, CounterReadQuality, WorldFrameSnapshot, MAX_TRAC
 use std::collections::{HashMap, HashSet};
 use std::ptr::null;
 use std::sync::Arc;
-use windows_sys::Win32::Foundation::CloseHandle;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Performance::{
     QueryPerformanceCounter, QueryPerformanceFrequency,
 };
@@ -26,6 +27,90 @@ extern "system" {
 }
 
 const TIMER_ALL_ACCESS: u32 = 0x1F0003;
+
+// The deadline controls sleep only. Frame timestamps always come from the actual QPC read.
+fn next_sample_wait(deadline: &mut Instant, now: Instant) -> Duration {
+    let target = *deadline + SamplingTimer::PERIOD;
+    let wait = if now.saturating_duration_since(target) >= SamplingTimer::PERIOD {
+        // Discard missed ticks instead of emitting a burst after a stall.
+        SamplingTimer::PERIOD
+    } else {
+        target
+            .saturating_duration_since(now)
+            .clamp(SamplingTimer::MIN_WAIT, SamplingTimer::PERIOD)
+    };
+    // Rebase a clamped tick too, so one near-period miss cannot force two short waits.
+    *deadline = now + wait;
+    wait
+}
+
+/// Performance measurements must count timeouts and reject low-resolution fallback.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SamplingWait {
+    Signaled,
+    TimedOut,
+    SleepFallback,
+}
+
+/// One high-resolution, non-spinning timer per 500 Hz sampling loop.
+pub struct SamplingTimer {
+    handle: HANDLE,
+    deadline: Instant,
+}
+
+impl SamplingTimer {
+    pub const PERIOD: Duration = Duration::from_millis(2);
+    pub const MIN_WAIT: Duration = Duration::from_micros(100);
+    pub const TIMEOUT_MS: u32 = 3;
+
+    pub fn start() -> Self {
+        // SAFETY: No name or custom security attributes. A null handle selects sleep.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                null(),
+                null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self {
+            handle,
+            deadline: Instant::now(),
+        }
+    }
+
+    /// Begin a new measurement window without carrying over an earlier deadline.
+    pub fn reset_deadline(&mut self) {
+        self.deadline = Instant::now();
+    }
+
+    pub fn wait_next(&mut self) -> SamplingWait {
+        let wait = next_sample_wait(&mut self.deadline, Instant::now());
+        let due = -((wait.as_nanos() / 100) as i64);
+        // SAFETY: We own the non-null handle throughout arming and waiting. The relative
+        // due time is copied synchronously and no completion callback is registered.
+        unsafe {
+            if self.handle != 0 && SetWaitableTimer(self.handle, &due, 0, None, null(), 0) != 0 {
+                match WaitForSingleObject(self.handle, Self::TIMEOUT_MS) {
+                    WAIT_OBJECT_0 => return SamplingWait::Signaled,
+                    WAIT_TIMEOUT => return SamplingWait::TimedOut,
+                    _ => {}
+                }
+            }
+        }
+        std::thread::sleep(wait);
+        SamplingWait::SleepFallback
+    }
+}
+
+impl Drop for SamplingTimer {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            // SAFETY: Sole owner, all synchronous waits have returned.
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+}
 
 /// `CharacterProfileNative::CharBoundingBox` 在 Profile 结构体内的固定偏移（实机反射确认 +0x00E0）
 const PROFILE_CHAR_BOUNDING_BOX_OFFSET: u64 = 0x00E0;
@@ -1484,7 +1569,7 @@ impl MemorySampler {
         })
     }
 
-    /// 使用高精度可等待定时器 + QPC 相位锁定执行指定时长的 500Hz 采样基准测试
+    /// 使用高精度可等待定时器按单调时钟截止时间执行 500Hz 采样基准测试
     pub fn record_500hz_window(
         &mut self,
         proc: &ProcessHandle,
@@ -1496,16 +1581,7 @@ impl MemorySampler {
         let _ = self.refresh_actor_handles(proc, reflector);
         self.last_actor_scan_ticks = Some(self.clock.now_ticks());
 
-        // SAFETY: 安全属性与名称指针均为空；返回句柄为 0 表示失败，后续一律以 `timer != 0` 守卫使用。
-        let timer = unsafe {
-            CreateWaitableTimerExW(
-                null(),
-                null(),
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS,
-            )
-        };
-
+        let mut timer = SamplingTimer::start();
         let start_ticks = self.clock.now_ticks();
         let target_frames = (duration_sec * 500.0).round() as usize;
         let mut prev_frame_ms = 0.0f64;
@@ -1542,31 +1618,7 @@ impl MemorySampler {
                 max_read_us = read_us;
             }
 
-            let next_target_ms = ((frame_idx + 1) as f64) * 2.0;
-            loop {
-                let cur_ms = self.clock.ticks_to_ms(self.clock.now_ticks() - start_ticks);
-                let rem_ms = next_target_ms - cur_ms;
-                if rem_ms <= 0.0 {
-                    break;
-                }
-                if rem_ms > 0.45 && timer != 0 {
-                    let wait_100ns = -(((rem_ms - 0.30) * 10_000.0) as i64);
-                    if wait_100ns < 0 {
-                        // SAFETY: `timer` 已校验非 0；`&wait_100ns` 指向有效栈变量，调用期间不会被释放；完成回调与上下文均为空。
-                        unsafe {
-                            SetWaitableTimer(timer, &wait_100ns, 0, None, null(), 0);
-                            WaitForSingleObject(timer, 2);
-                        }
-                    }
-                } else {
-                    std::hint::spin_loop();
-                }
-            }
-        }
-
-        if timer != 0 {
-            // SAFETY: `timer` 为本函数创建且非 0 的有效句柄，此处是唯一一次关闭，之后不再使用。
-            unsafe { CloseHandle(timer) };
+            timer.wait_next();
         }
 
         let total_ms = self.clock.ticks_to_ms(self.clock.now_ticks() - start_ticks);
@@ -1588,6 +1640,50 @@ impl MemorySampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampling_deadline_compensates_work_and_wake_latency() {
+        let start = Instant::now();
+        let mut deadline = start;
+        let us = Duration::from_micros;
+        assert_eq!(next_sample_wait(&mut deadline, start + us(48)), us(1952));
+        assert_eq!(next_sample_wait(&mut deadline, start + us(2148)), us(1852));
+        assert_eq!(deadline, start + us(4000));
+    }
+
+    #[test]
+    fn sampling_deadline_resets_after_stalls_without_catch_up() {
+        for elapsed in [4000, 4001, 50_000] {
+            let mut deadline = Instant::now();
+            let now = deadline + Duration::from_micros(elapsed);
+            assert_eq!(next_sample_wait(&mut deadline, now), Duration::from_millis(2));
+            assert_eq!(deadline, now + Duration::from_millis(2));
+            let next = deadline + Duration::from_micros(150);
+            assert_eq!(next_sample_wait(&mut deadline, next), Duration::from_micros(1850));
+        }
+    }
+
+    #[test]
+    fn sampling_deadline_always_sleeps_even_when_work_overruns() {
+        for elapsed in [1950, 2000, 2100, 3999] {
+            let mut deadline = Instant::now();
+            let now = deadline + Duration::from_micros(elapsed);
+            assert_eq!(next_sample_wait(&mut deadline, now), Duration::from_micros(100));
+            assert_eq!(
+                next_sample_wait(&mut deadline, now + Duration::from_micros(100)),
+                Duration::from_millis(2)
+            );
+        }
+    }
+
+    #[test]
+    fn sampling_timer_reports_fallback_separately_from_timeout() {
+        let mut timer = SamplingTimer {
+            handle: 0,
+            deadline: Instant::now(),
+        };
+        assert_eq!(timer.wait_next(), SamplingWait::SleepFallback);
+    }
 
     /// 验证开局轻量探测仅在「没有任何存活靶标」时启用：
     /// - 有存活靶标（正常对局）一律不探测，避免对局中额外读取；

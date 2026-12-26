@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, QpcClock};
+use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, QpcClock, SamplingTimer};
 use kovaaks_telemetry::collector::perf_watcher::{
     format_epoch_ms_iso8601, is_usable_csv_duration, parse_iso8601_epoch_ms, perf_end_epoch_ms,
     select_round_index_for_perf, span_shots,
@@ -48,9 +48,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, RECT,
 };
-use windows_sys::Win32::System::Threading::{
-    SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-};
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, IsIconic, IsWindowVisible, PostMessageW, ShowWindow, ShowWindowAsync,
     SW_SHOWNOACTIVATE, WM_CLOSE,
@@ -58,12 +56,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateWaitableTimerExW(
-        lpTimerAttributes: *const std::ffi::c_void,
-        lpTimerName: *const u16,
-        dwFlags: u32,
-        dwDesiredAccess: u32,
-    ) -> isize;
     fn CreateMutexW(
         lpMutexAttributes: *const std::ffi::c_void,
         bInitialOwner: i32,
@@ -82,7 +74,6 @@ extern "system" {
     fn FreeLibrary(hLibModule: isize) -> i32;
 }
 
-const TIMER_ALL_ACCESS: u32 = 0x1F0003;
 const TELEMETRY_MUTEX_NAME: &str = "Local\\KovaaksRoute3TelemetryMutex\0";
 const SHOW_WINDOW_EVENT_NAME: &str = "Local\\KovaaksRoute3ShowWindowEvent\0";
 const EVENT_MODIFY_STATE: u32 = 0x0002;
@@ -1265,16 +1256,7 @@ fn run_500hz_timer_benchmark() {
     );
 
     let clock = QpcClock::new();
-    // SAFETY: Null requests default security and no name. The benchmark skips a null timer and closes a valid one below.
-    let timer = unsafe {
-        CreateWaitableTimerExW(
-            null(),
-            null(),
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-            TIMER_ALL_ACCESS,
-        )
-    };
-
+    let mut timer = SamplingTimer::start();
     let target_frames = 500usize;
     let start_ticks = clock.now_ticks();
     let mut prev_ms = 0.0f64;
@@ -1294,32 +1276,7 @@ fn run_500hz_timer_benchmark() {
         prev_ms = now_ms;
         let _ = raw_acc.consume_frame_delta();
 
-        let next_target_ms = ((idx + 1) as f64) * 2.0;
-        loop {
-            let cur_ms = clock.ticks_to_ms(clock.now_ticks() - start_ticks);
-            let rem_ms = next_target_ms - cur_ms;
-            if rem_ms <= 0.0 {
-                break;
-            }
-            if rem_ms > 0.45 && timer != 0 {
-                let wait_100ns = -(((rem_ms - 0.30) * 10_000.0) as i64);
-                if wait_100ns < 0 {
-                    // SAFETY: The local timer stays open. Win32 reads the aligned i64 synchronously with no callback
-                    // SAFETY: and the bounded wait returns control to the clock check even on failure.
-                    unsafe {
-                        SetWaitableTimer(timer, &wait_100ns, 0, None, null(), 0);
-                        WaitForSingleObject(timer, 2);
-                    }
-                }
-            } else {
-                std::hint::spin_loop();
-            }
-        }
-    }
-
-    if timer != 0 {
-        // SAFETY: Only this thread uses the valid timer and all waits have returned before this single close.
-        unsafe { CloseHandle(timer) };
+        timer.wait_next();
     }
     let total_ms = clock.ticks_to_ms(clock.now_ticks() - start_ticks);
     let avg_jitter = sum_jitter / ((target_frames - 1) as f64);

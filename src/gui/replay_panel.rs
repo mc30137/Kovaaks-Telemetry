@@ -621,7 +621,9 @@ impl ReplayTab {
                 self.playing = false;
             }
         }
-        ui.ctx().request_repaint();
+        if self.playing {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn display_options(&mut self, ui: &mut egui::Ui, lang: UiLang) {
@@ -1160,6 +1162,29 @@ impl ReplayTab {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn slow_motion_requests_immediate_frames_only_while_playing() {
+    use std::time::Duration;
+    let ctx = egui::Context::default();
+    let mut tab = ReplayTab::new();
+    tab.speed_idx = 0;
+    for _ in 0..3 {
+        let _ = ctx.run(Default::default(), |_| {});
+    }
+    let frame = |tab: &mut ReplayTab, duration| {
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| tab.advance(ui, duration, None));
+        });
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    tab.start_playing();
+    assert_eq!(frame(&mut tab, 1.), Duration::MAX);
+    assert_eq!(tab.playhead_ms, 1.);
+    tab.start_playing();
+    assert_eq!(frame(&mut tab, 1000.), Duration::ZERO);
+    assert!((tab.playhead_ms - 1. - 250. / 60.).abs() < 0.001);
+}
 
 #[cfg(test)]
 mod display_menu_tests {

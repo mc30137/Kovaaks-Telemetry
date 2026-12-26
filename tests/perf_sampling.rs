@@ -1,7 +1,7 @@
 //! 只读采集基准：只读取本测试自己启动的静态夹具子进程，不枚举进程、不监听用户输入。
 //! 实测 Windows 定时、跨进程读取、生产采样和环缓冲。未模拟游戏负载、RawInput 消息、
 //! 开局切换、目录扫描、计数器回落、界面同步或异步落盘队列。
-use kovaaks_telemetry::collector::memory_sampler::MemorySampler;
+use kovaaks_telemetry::collector::memory_sampler::{MemorySampler, SamplingTimer, SamplingWait};
 use kovaaks_telemetry::collector::raw_input::RawInputAccumulator;
 use kovaaks_telemetry::collector::ring_buffer::{FrameRingBuffer, DEFAULT_RING_CAPACITY};
 use kovaaks_telemetry::process::attach::ProcessHandle;
@@ -17,16 +17,14 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::ptr::null;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes, OpenProcess,
-    SetWaitableTimer, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-    PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, TIMER_ALL_ACCESS,
+    CREATE_NO_WINDOW, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
 };
 
 const BOTS: usize = 6;
@@ -151,57 +149,28 @@ fn start_fixture() -> (Child, ProcessHandle, MemorySampler) {
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateWaitableTimerExW(
-        attributes: *const std::ffi::c_void,
-        name: *const u16,
-        flags: u32,
-        access: u32,
-    ) -> HANDLE;
     fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
 }
 
-struct Timer(HANDLE);
-
-impl Timer {
-    fn new() -> Self {
-        // 守护线程每帧工作后相对等 1.9ms，与 --bench-timer 和 record_500hz_window 不同。
-        // 调度策略变更时须复核夹具，防止后续版本静默测到旧算法。
-        let source = include_str!("../src/collector_daemon.rs");
-        assert!(
-            source.contains("wait_100ns: i64 = -19_000;")
-                && source.contains("WaitForSingleObject(timer, 3)"),
-            "守护线程等待策略已变，请核对采样基准"
-        );
-        // SAFETY: 默认安全属性，无名称。拒绝将低精度回退与高精度基准混合。
-        let handle = unsafe {
-            CreateWaitableTimerExW(
-                null(),
-                null(),
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS,
-            )
-        };
-        assert_ne!(handle, 0, "{}", io::Error::last_os_error());
-        Self(handle)
-    }
-
-    fn timed_out(&self) -> bool {
-        // SAFETY: 计时器在整个调用期间有效，无回调；相对等待值由系统同步复制。
-        unsafe {
-            assert_ne!(SetWaitableTimer(self.0, &-19_000i64, 0, None, null(), 0), 0);
-            match WaitForSingleObject(self.0, 3) {
-                WAIT_OBJECT_0 => false,
-                WAIT_TIMEOUT => true,
-                _ => panic!("计时器等待失败"),
-            }
-        }
-    }
+// 与采集循环共用生产实现；守护线程改用其他调度器时要求复核基准。
+#[test]
+fn daemon_sampling_schedule_matches_fixture() {
+    let source = include_str!("../src/collector_daemon.rs");
+    assert!(
+        source.contains("let mut timer = SamplingTimer::start();")
+            && source.contains("timer.wait_next();"),
+        "守护线程等待策略已变，请核对采样基准"
+    );
+    assert_eq!(SamplingTimer::PERIOD.as_micros(), 2000);
+    assert_eq!(SamplingTimer::MIN_WAIT.as_micros(), 100);
+    assert_eq!(SamplingTimer::TIMEOUT_MS, 3);
 }
 
-impl Drop for Timer {
-    fn drop(&mut self) {
-        // SAFETY: 计时器由本对象独占，全部同步等待均已返回。
-        unsafe { CloseHandle(self.0) };
+fn timed_out(timer: &mut SamplingTimer) -> bool {
+    match timer.wait_next() {
+        SamplingWait::Signaled => false,
+        SamplingWait::TimedOut => true,
+        SamplingWait::SleepFallback => panic!("高精度计时器创建、设置或等待失败，拒绝混入降级样本"),
     }
 }
 
@@ -275,7 +244,6 @@ fn measure_phase(
     batches: Option<&AtomicUsize>,
     s: &mut MemorySampler,
     proc: &ProcessHandle,
-    timer: &Timer,
     seconds: u32,
 ) {
     let case = if batches.is_some() {
@@ -286,6 +254,7 @@ fn measure_phase(
     let completed = || batches.map_or(0, |b| b.load(Ordering::Relaxed));
     let mut reflector = Ue4Reflector::new(s.globals);
     let raw = RawInputAccumulator::default();
+    let mut timer = SamplingTimer::start();
     let start = Instant::now();
     while start.elapsed().as_secs_f64() < 1.0 {
         let frame = s
@@ -294,7 +263,7 @@ fn measure_phase(
         assert_eq!(frame.active_bots_count as usize, BOTS);
         assert_eq!(frame.shots_fired_total, 1);
         s.ring_buffer.push(frame);
-        timer.timed_out();
+        timed_out(&mut timer);
     }
     s.ring_buffer.clear();
     let capacity = seconds as usize * 550;
@@ -305,6 +274,8 @@ fn measure_phase(
     let (mut invalid, mut timeouts) = (0usize, 0usize);
     let initial = completed();
     let before = cpu();
+    // 预热、分配与前一阶段的耗时不参与本轮截止时间补偿。
+    timer.reset_deadline();
     let start = s.clock.now_ticks();
     let mut now = start;
     while s.clock.ticks_to_ms(now - start) < f64::from(seconds) * 1000.0 {
@@ -321,7 +292,7 @@ fn measure_phase(
             pushed.push(timestamp);
         }
         work.push(s.clock.ticks_to_us(s.clock.now_ticks() - now));
-        timeouts += usize::from(timer.timed_out());
+        timeouts += usize::from(timed_out(&mut timer));
         let next = s.clock.now_ticks();
         interval.push(s.clock.ticks_to_us(next - now));
         now = next;
@@ -367,7 +338,11 @@ fn measure_phase(
         json!({
             "elapsed_ms":elapsed_ms, "warmup_ms":1000, "bots":BOTS, "attempts":attempts,
             "pushed":pushed.len(), "retained":retained.len(), "over_4ms":over_4ms,
-            "relative_wait_us":1900, "timeout_ms":3, "high_resolution_timer":true,
+            "scheduler":"monotonic_deadline", "period_us":SamplingTimer::PERIOD.as_micros(),
+            "min_wait_us":SamplingTimer::MIN_WAIT.as_micros(),
+            "max_wait_us":SamplingTimer::PERIOD.as_micros(),
+            "reset_late_us":SamplingTimer::PERIOD.as_micros(),
+            "timeout_ms":SamplingTimer::TIMEOUT_MS, "high_resolution_timer":true,
             "fixture":"static child process", "raw_input":"empty accumulator",
             "load_workers":usize::from(batches.is_some()), "export_batches":export_batches
         }),
@@ -382,10 +357,11 @@ fn measure_phase(
         0,
         "{case} 读取或保留失败"
     );
+    assert!(interval.iter().all(|&dt| dt > 0.0), "{case} 非递增采样时间戳");
 }
 
-// 对照既有 dump-inspector --once 使用的绝对相位调度。内部有自旋及不同的计量边界，
-// 不把两者差异全归于定时器，更不把该模式当作后台守护线程的实际表现。
+// dump-inspector --once 共用截止时间等待，但仍按固定帧数采集、从帧时间戳计算间隔，
+// 读取耗时包含入队，保留独立的诊断对照口径。
 fn measure_diagnostic(dir: &Path, s: &mut MemorySampler, proc: &ProcessHandle, seconds: u32) {
     let seconds = seconds.min(5);
     let attempts = seconds as usize * 500;
@@ -495,8 +471,8 @@ fn measure_daemon_sampling() {
     assert!((1..=300).contains(&seconds), "每个阶段限 1 至 300 秒");
     let round = std::env::var("KT_PERF_ROUND").map_or(1usize, |v| v.parse().unwrap());
     let reverse = round.is_multiple_of(2);
+    daemon_sampling_schedule_matches_fixture();
     let (mut child, proc, mut s) = start_fixture();
-    let timer = Timer::new();
     s.ring_buffer.retain_started_rounds();
     let sample = s
         .sample_single_frame(
@@ -512,7 +488,7 @@ fn measure_daemon_sampling() {
     // 奇偶轮交换顺序。仅加载阶段加一条线程，持续执行 60 秒数据解算及回放编码。
     for loaded in [reverse, !reverse] {
         if !loaded {
-            measure_phase(dir, None, &mut s, &proc, &timer, seconds);
+            measure_phase(dir, None, &mut s, &proc, seconds);
             continue;
         }
         let frames: Vec<_> = (0..=30_000)
@@ -534,7 +510,7 @@ fn measure_daemon_sampling() {
                     batches.fetch_add(1, Ordering::Relaxed);
                 }
             });
-            measure_phase(dir, Some(batches), &mut s, &proc, &timer, seconds);
+            measure_phase(dir, Some(batches), &mut s, &proc, seconds);
             drop(stop);
         });
     }
