@@ -24,14 +24,16 @@ pub(crate) struct PerfMergedCountCandidate {
     pub end_s: f64,
     pub fired: u32,
     pub hits: u32,
+    // 独立计分对账后才用于累计分端点；不构造 1s 分数或 SPM。
+    pub score_delta: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PerfChartEvidence {
     pub bins: Arc<[PerfChartBin]>,
     /// Isolated 2-second merged count candidates `[i-2, i]` where tick `i-1`
-    /// is missing and both neighbors are observed. Never included in `bins`
-    /// so Score/SPM remain strictly unchanged.
+    /// is missing and both neighbors are observed. Never included in `bins`;
+    /// the optional score proves only the merged interval total after reconciliation.
     pub merged_count_candidates: Arc<[PerfMergedCountCandidate]>,
     /// True if any consecutive multi-tick gap or missing terminal boundary exists.
     pub has_multi_tick_gap: bool,
@@ -210,6 +212,7 @@ impl PerfChartEvidence {
                     end_s: i as f64,
                     fired: g.fired,
                     hits: g.hits,
+                    score_delta: (gs[i - 1].score == 0.).then_some(g.score),
                 });
             }
         }
@@ -287,9 +290,22 @@ mod tests {
                 end_s: 3.,
                 fired: 2,
                 hits: 1,
+                score_delta: Some(5.),
             }]
         );
     }
+    #[test]
+    fn merged_count_candidate_refuses_score_from_an_unobserved_tick() {
+        let t = [0.99, 2.99, 3.99, 4.99];
+        let mut activity = events(&t);
+        // 没有实测快照却带非零计分；计数候选仍独立存在，分数不得补证。
+        activity.push((1.99, 0, 0, 0, 0, -3.));
+        let s = PerfChartEvidence::decode(&t, &activity, Some(5.), true, Some(1), false);
+        assert_eq!(s.merged_count_candidates.len(), 1);
+        assert_eq!(s.merged_count_candidates[0].score_delta, None);
+        assert_eq!((s.merged_count_candidates[0].fired, s.merged_count_candidates[0].hits), (2, 1));
+    }
+
     #[test]
     fn consecutive_missing_ticks_flag_multi_tick_gap_and_emit_no_candidate() {
         let t = [0.99, 3.99, 4.99];
@@ -311,6 +327,7 @@ mod tests {
                 end_s: 3.,
                 fired: 2,
                 hits: 1,
+                score_delta: Some(5.),
             }]
         );
     }

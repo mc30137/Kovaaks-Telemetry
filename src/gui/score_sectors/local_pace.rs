@@ -49,6 +49,28 @@ fn baseline(samples: &mut [f64], unit_floor: f64) -> (f64, f64) {
     (mean, (0.5 * sigma).max(0.05 * mean_abs).max(unit_floor))
 }
 
+// 仅在本局已对账且恰有一个缺失端点时，向内收缩一秒。
+// 仍需真实端点、至少三秒；历史参照只使用同一实际区间，不因结果或样本数择窗。
+fn observed_window(cur: &ScoreTrace, a: usize, b: usize) -> (usize, usize) {
+    if cur.covers(a, b) || !cur.reconciled_ticks() || b - a < 4 {
+        return (a, b);
+    }
+    let left_missing = a > 0 && !cur.covered[a - 1];
+    let right_missing = !cur.covered[b - 1];
+    let candidate = match (left_missing, right_missing) {
+        (true, false) if (a == 1 || cur.covered[a - 2]) && cur.covered[a] => (a + 1, b),
+        (false, true) if b < cur.seconds() && cur.covered[b - 2] && cur.covered[b] => {
+            (a, b - 1)
+        }
+        _ => return (a, b),
+    };
+    if cur.covers(candidate.0, candidate.1) {
+        candidate
+    } else {
+        (a, b)
+    }
+}
+
 pub(super) fn compute(
     runs: &[(u64, ScoreTrace)],
     cancel: &AtomicBool,
@@ -61,7 +83,7 @@ pub(super) fn compute(
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let (a, b) = (sec.saturating_sub(2), (sec + 3).min(d));
+        let (a, b) = observed_window(cur, sec.saturating_sub(2), (sec + 3).min(d));
         samples.clear();
         let (mut integer, mut saw_unit) = (true, false);
         for (_, r) in prior {

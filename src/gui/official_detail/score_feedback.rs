@@ -400,7 +400,10 @@ fn summary(
 
 /// One observation per cell, sampled at the middle second of its own interval.
 /// Never stretch a sparse trace, carry a pace forward, or substitute the sector mean.
-fn pace_cells(r: &Review, s: &Sector) -> [Option<super::Pace>; 10] {
+pub(super) fn pace_cells<'a>(
+    r: &'a Review,
+    s: &Sector,
+) -> [Option<&'a crate::gui::score_sectors::local_pace::LocalPacePoint>; 10] {
     let span = s.end.saturating_sub(s.start);
     std::array::from_fn(|i| {
         let a = s.start + span * i / 10;
@@ -411,8 +414,7 @@ fn pace_cells(r: &Review, s: &Sector) -> [Option<super::Pace>; 10] {
         let sec = a + (b - a) / 2;
         r.local_pace
             .get(sec)
-            .filter(|p| p.sec == sec && p.insufficient.is_none())?
-            .pace
+            .filter(|p| p.sec == sec)
     })
 }
 
@@ -634,7 +636,8 @@ pub(super) fn dock(
             }
         }
         let dim_cell = egui::Color32::from_rgb(44, 49, 61);
-        for (j, pace) in pace_cells(r, s).iter().enumerate() {
+        for (j, point) in pace_cells(r, s).into_iter().enumerate() {
+            let pace = point.filter(|p| p.insufficient.is_none()).and_then(|p| p.pace);
             let c = match f1_stage {
                 Some(F1SectorStage::Unstarted) => dim_cell,
                 Some(F1SectorStage::Rolling { progress }) => {
@@ -648,14 +651,26 @@ pub(super) fn dock(
                 _ => pace.map_or(dim_cell, |v| pace_label(lang, v).1),
             };
             let step = w / 10.;
-            p.rect_filled(
-                Rect::from_min_size(
-                    pos2(x + j as f32 * step, rect.bottom() - 41.),
-                    vec2((step - 2.).max(1.), 6.),
-                ),
-                1.,
-                c,
+            let bar = Rect::from_min_size(
+                pos2(x + j as f32 * step, rect.bottom() - 41.),
+                vec2((step - 2.).max(1.), 6.),
             );
+            p.rect_filled(bar, 1., c);
+            if let Some(point) = point.filter(|p| {
+                f1_reveal.is_none_or(|f| f.finished || p.win_end as f64 <= f.t)
+                    && !matches!(f1_stage, Some(F1SectorStage::Unstarted | F1SectorStage::Rolling { .. }))
+                    && resp.hover_pos().is_some_and(|pos| bar.contains(pos))
+            }) {
+                // 复用赛段响应，避免覆盖赛段点击区域。
+                let label = pace.map_or(tr(lang, "样本不足", "Insufficient data"), |v| pace_label(lang, v).0);
+                let _ = resp.clone().on_hover_text(format!(
+                    "{}–{}s · {label} · {} {}",
+                    point.win_start,
+                    point.win_end,
+                    point.prior_n,
+                    tr(lang, "局历史同期", "aligned prior runs"),
+                ));
+            }
         }
         let best = if show_delta && (s.observed || s.prior_n > 0) {
             format!("{:.2}", s.best)

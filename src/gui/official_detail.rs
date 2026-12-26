@@ -2319,6 +2319,68 @@ mod tests {
     }
 
     #[test]
+    fn reconciled_score_keeps_exact_anchors_between_isolated_gaps_without_filling_them() {
+        use crate::collector::perf_watcher::{PerfMergedCountCandidate, TickCoverage};
+        use std::sync::Arc;
+        let mut d = decoded_with(
+            (0..12).map(|i| bucket(i, 1, 1, 0, 1.)).collect(), 12., 1.,
+        );
+        // t=1 和 t=7 未采到；其后的快照各覆盖两秒。包含真实负分。
+        let raw = [0., 2., 1., 1., -3., 1., 0., 2., 1., 1., 1., 1.];
+        let final_score = raw.iter().sum::<f32>();
+        for (b, s) in d.timeline.iter_mut().zip(raw) { b.score_delta = s; }
+        d.summary.official_score = final_score;
+        let mut clock = d.chart_clock.clone();
+        clock.bins = d.timeline.iter()
+            .filter(|b| ![0, 1, 6, 7].contains(&b.sec))
+            .map(|b| crate::collector::perf_watcher::PerfChartBin {
+                start_s: f64::from(b.sec), end_s: f64::from(b.sec)+1.,
+                score_delta: f64::from(b.score_delta), fired: 1, hits: 1,
+                needs_verified_end: false,
+            }).collect::<Vec<_>>().into();
+        clock.merged_count_candidates = vec![
+            PerfMergedCountCandidate { start_s: 0., end_s: 2., fired: 2, hits: 2, score_delta: Some(2.) },
+            PerfMergedCountCandidate { start_s: 6., end_s: 8., fired: 2, hits: 2, score_delta: Some(2.) },
+        ].into();
+        d.chart_clock = clock;
+        let row = mk_row(RunId::Official("gap".into()), "gap", 0, final_score, DisplaySourceBadge::OfficialPerf);
+        let old = metric_model::Model::build(&d,&row,None);
+        assert_eq!(old.score.len(),6);
+        assert!(old.exact_at(4.).is_none() && old.exact_at(6.).is_none());
+        d.tick_coverage = TickCoverage::Reconciled;
+        d.chart_clock.counts_reconciled_no_pause = true;
+        let new = metric_model::Model::build(&d,&row,None);
+        assert_eq!(new.score.len(),11);
+        for t in 0..=12 {
+            if [1,7].contains(&t) {
+                assert!(new.at(t as f64).is_none());
+            } else {
+                let want = f64::from(raw[..t].iter().sum::<f32>());
+                assert_eq!(new.exact_at(t as f64),Some(want), "t={t}");
+            }
+        }
+        assert_eq!(new.thirds().unwrap().map(|x|x.2), [Some(4.),Some(0.),Some(4.)]);
+        for t in [0.5,1.5,6.5,7.5] { assert!(new.at(t).is_none()); }
+        assert!(new.score.iter().filter(|p| p.t==2. || p.t==8.).all(|p| !p.join));
+        assert_eq!(new.spm.iter().map(|p|p.1.map(|v|v.value)).collect::<Vec<_>>(),
+            old.spm.iter().map(|p|p.1.map(|v|v.value)).collect::<Vec<_>>());
+        let mutations: [fn(&mut PerfDecodedRun); 6] = [
+            |d| d.chart_clock.counts_reconciled_no_pause=false,
+            |d| d.chart_clock.has_multi_tick_gap=true,
+            |d| d.chart_clock.hits_conflict=true,
+            |d| Arc::make_mut(&mut d.chart_clock.merged_count_candidates)[0].score_delta=Some(7.),
+            |d| Arc::make_mut(&mut d.chart_clock.merged_count_candidates)[0].score_delta=None,
+            |d| Arc::make_mut(&mut d.chart_clock.merged_count_candidates)[0].end_s=3.,
+        ];
+        for mutate in mutations {
+            let mut bad=d.clone(); mutate(&mut bad);
+            let m=metric_model::Model::build(&bad,&row,None);
+            assert_eq!(m.score.len(),old.score.len());
+            assert!(m.exact_at(4.).is_none());
+        }
+    }
+
+    #[test]
     fn mode_specific_hover_and_strokes_share_bucket_boundaries() {
         use crate::gui::score_sectors::local_pace::LocalPaceReason::*;
         let ctx = egui::Context::default();
@@ -2392,6 +2454,16 @@ mod tests {
         assert!(frame(Performance, 3, &review)
             .0
             .contains("Incomplete current window"));
+        // 退让后的真实区间必须同时反映在 S1 第 2 格及主曲线悬浮标签。
+        let repaired = &mut review.local_pace[3];
+        repaired.win_start = 2;
+        repaired.current = Some(4.);
+        repaired.mean = Some(4.);
+        repaired.pace = Some(Pace::Near);
+        repaired.insufficient = None;
+        let cell = score_feedback::pace_cells(&review, &review.sectors[0])[1].unwrap();
+        assert_eq!((cell.win_start, cell.win_end, cell.pace), (2, 6, Some(Pace::Near)));
+        assert!(frame(Performance, 3, &review).0.contains("2–6s"));
         review.record_stint = None;
         let (labels, glow, gray) = frame(Record, 59, &review);
         assert!(!glow && !gray && !labels.contains("Prior best"));

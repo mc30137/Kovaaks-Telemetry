@@ -805,6 +805,7 @@ mod tests {
                 end_s,
                 fired,
                 hits,
+                score_delta: None,
             })
             .collect::<Vec<_>>()
             .into();

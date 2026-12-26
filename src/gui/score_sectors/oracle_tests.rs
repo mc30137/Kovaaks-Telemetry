@@ -393,6 +393,86 @@ fn local_pace_uses_only_covered_aligned_gains_and_clips_edges() {
 }
 
 #[test]
+fn reconciled_pace_single_endpoint_retreat_uses_same_signed_window() {
+    use super::{local_pace, local_pace::LocalPaceReason::*, Pace, TickCoverage};
+    let stop = AtomicBool::new(false);
+    let current = |missing: &[usize], sparse| {
+        let mut points = [2.; 60];
+        points[0] = 0.;
+        points[1] = -20.; // 不允许把合并分值当成单独一秒。
+        let mut t = test_trace(&points);
+        for &i in missing {
+            std::sync::Arc::make_mut(&mut t.covered)[i] = false;
+        }
+        t.sparse = sparse;
+        t
+    };
+    let mut runs = (0..3).map(|i| (i, test_trace(&[1.; 60]))).collect::<Vec<_>>();
+    runs.push((3, current(&[0], TickCoverage::Reconciled)));
+    assert!(!runs[3].1.covers(1, 6));
+    let r = super::review(&runs, &stop).unwrap();
+    let p = r.local_pace[3];
+    assert_eq!((p.win_start, p.win_end, p.prior_n), (2, 6, 3));
+    assert_eq!((p.current, p.mean, p.pace), (Some(8.), Some(4.), Some(Pace::Above)));
+    assert_eq!(r.sectors[0].current, runs[3].1.delta(0,20));
+    assert!(r.sectors.iter().all(|s| s.observed));
+    assert_eq!((r.local_pace[2].win_start, r.local_pace[2].win_end), (0, 5));
+    for (missing, kind, sec, expected, reason) in [
+        (vec![5], TickCoverage::Reconciled, 3, (1, 5), None),
+        (vec![55], TickCoverage::Reconciled, 58, (57, 60), None),
+        (vec![0, 5], TickCoverage::Reconciled, 3, (1, 6), Some(CurrentUncovered)),
+        (vec![0, 1], TickCoverage::Unverified, 3, (1, 6), Some(CurrentUncovered)),
+        (vec![0], TickCoverage::Unverified, 3, (1, 6), Some(CurrentUncovered)),
+        (vec![59], TickCoverage::Unverified, 58, (56, 60), Some(CurrentUncovered)),
+    ] {
+        runs[3].1 = current(&missing, kind);
+        let p = local_pace::compute(&runs, &stop).unwrap()[sec];
+        assert_eq!((p.win_start, p.win_end), expected, "{missing:?} sec={sec}");
+        assert_eq!(p.insufficient, reason);
+    }
+    // 历史样本不足不尝试第二次择窗。
+    runs[3].1 = current(&[0], TickCoverage::Reconciled);
+    runs[0].1 = current(&[1], TickCoverage::Reconciled);
+    let p = local_pace::compute(&runs, &stop).unwrap()[3];
+    assert_eq!((p.win_start, p.win_end, p.prior_n, p.insufficient), (2, 6, 2, Some(InsufficientHistory)));
+    assert!(p.pace.is_none());
+}
+
+#[test]
+fn reconciled_pace_repairs_only_certified_endpoints_across_duration_and_gap_grid() {
+    use super::{local_pace, TickCoverage};
+    let stop = AtomicBool::new(false);
+    let mut n = 0;
+    let mut recovered = 0;
+    for d in [3, 4, 5, 12, 40, 60, 180] {
+        for k in 0..d-1 {
+            let mut cur = test_trace(&vec![1.; d]);
+            std::sync::Arc::make_mut(&mut cur.covered)[k] = false;
+            cur.sparse = TickCoverage::Reconciled;
+            let mut runs = (0..3).map(|i| (i, test_trace(&vec![1.; d]))).collect::<Vec<_>>();
+            runs.push((3, cur.clone()));
+            for p in local_pace::compute(&runs, &stop).unwrap() {
+                n += 1;
+                let a = p.sec.saturating_sub(2);
+                let b = (p.sec + 3).min(d);
+                if cur.covers(a, b) {
+                    assert_eq!((p.win_start, p.win_end), (a, b));
+                } else if p.current.is_some() {
+                    recovered += 1;
+                    assert!(p.win_start >= a && p.win_end <= b && p.win_end-p.win_start >= 3);
+                    assert_eq!(p.win_end-p.win_start, b-a-1);
+                    assert!(cur.covers(p.win_start,p.win_end));
+                    assert_eq!(p.current,p.mean);
+                    assert_eq!(p.pace,Some(super::Pace::Near));
+                }
+            }
+        }
+    }
+    eprintln!("window grid n={n}, recovered={recovered}");
+    assert!(recovered > 0);
+}
+
+#[test]
 fn local_pace_mad_sample_sd_and_floors() {
     use super::Pace::*;
     let point = |v: &[f64]| {

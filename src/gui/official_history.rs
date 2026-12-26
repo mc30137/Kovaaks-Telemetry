@@ -1676,6 +1676,29 @@ mod tests {
             assert!(!r.covers(a, b), "never split a merged bucket: {a}..{b}");
         }
         assert!(!r.fully_sampled(), "a known total does not certify peak hold or all-second calibration");
+        // 实际 .perf/CSV 配对结果经历史页 Selection/Cache 到达 S1 色块模型。
+        let prior = crate::gui::score_sectors::test_trace(&[5.; 60]);
+        let ids: Vec<_> = (0..4).map(|i| RunId::Official(format!("same-rule-{i}"))).collect();
+        let group = ids.iter().enumerate()
+            .map(|(i, id)| (i as u64, id, if i == 3 { &r } else { &prior }))
+            .collect();
+        let mut selections = HashMap::new();
+        crate::gui::score_sectors::collect(group, &mut selections);
+        let mut cache = crate::gui::score_sectors::Cache::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let review = loop {
+            if let Some(review) = cache.selected(Some((&ids[3], &selections[&ids[3]]))) { break review; }
+            assert!(std::time::Instant::now() < deadline, "sparse review timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(review.sectors[0].current, 100.);
+        let point = review.local_pace[3];
+        assert_eq!((point.win_start,point.win_end,point.current,point.mean,point.prior_n),
+            (2,6,Some(20.),Some(20.),3));
+        assert_eq!(point.pace,Some(crate::gui::score_sectors::Pace::Near));
+        let centers = (1usize..20).step_by(2);
+        assert_eq!(centers.clone().filter(|&i|r.covers(i.saturating_sub(2), (i+3).min(60))).count(), 9);
+        assert_eq!(centers.filter(|&i|review.local_pace[i].pace.is_some()).count(), 10);
         // Missing sector boundary: neither adjacent third may borrow points from the other.
         let r = scan(&[19], 0.972, counts, no_pause, 300).unwrap();
         assert!(!r.covers(0, 20) && !r.covers(20, 40));

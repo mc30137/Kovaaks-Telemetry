@@ -126,7 +126,10 @@ impl Model {
                     actual: 0.,
                     join: false,
                 });
-                for bin in &bins {
+                // 只恢复经过完整对账的 2s 合并区间端点；SPM 始终使用原始单秒证据。
+                let merged = reconciled_score_bins(d, r, t, &bins);
+                let score_bins = merged.as_deref().unwrap_or(&bins);
+                for bin in score_bins {
                     let Some(delta) = bin.delta else { break };
                     if (bin.start_s - end).abs() > 1e-7 {
                         break;
@@ -136,7 +139,7 @@ impl Model {
                     out.score.push(ScoreKnot {
                         t: end,
                         actual: acc,
-                        join: true,
+                        join: bin.end_s - bin.start_s <= 1.0 + 1e-7,
                     });
                 }
                 if end < t - 1e-7 {
@@ -215,6 +218,56 @@ impl Model {
         }
     }
 }
+// 多处孤立缺拍时，原图仅保留两端连续区间；已对账的合并分值可证明各实测端点。
+fn reconciled_score_bins(
+    decoded: &PerfDecodedRun,
+    row: &HistoryRunRow,
+    duration: f64,
+    bins: &[spm::ScoreBin],
+) -> Option<Vec<spm::ScoreBin>> {
+    let e = &decoded.chart_clock;
+    if decoded.tick_coverage != TickCoverage::Reconciled
+        || !e.counts_reconciled_no_pause
+        || e.has_multi_tick_gap
+        || e.fired_conflict
+        || e.hits_conflict
+        || e.merged_count_candidates.is_empty()
+    {
+        return None;
+    }
+    let mut all = bins.to_vec();
+    for c in e.merged_count_candidates.iter() {
+        if (c.end_s - c.start_s - 2.).abs() > 1e-7 {
+            return None;
+        }
+        all.push(spm::ScoreBin {
+            start_s: c.start_s,
+            end_s: c.end_s,
+            delta: Some(c.score_delta?),
+        });
+    }
+    all.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+    let mut end: f64 = 0.;
+    let mut sum = 0.;
+    for b in &all {
+        let delta = b.delta?;
+        if !b.start_s.is_finite()
+            || !b.end_s.is_finite()
+            || !delta.is_finite()
+            || (b.start_s - end).abs() > 1e-7
+            || b.end_s <= b.start_s
+        {
+            return None;
+        }
+        end = b.end_s;
+        sum += delta;
+    }
+    ((end - duration).abs() <= 1e-7
+        && crate::gui::score_sectors::scores_match(sum, f64::from(row.score))
+        && crate::gui::score_sectors::scores_match(sum, f64::from(decoded.summary.official_score)))
+        .then_some(all)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct TimingEvidence {
     end: Option<u64>,
