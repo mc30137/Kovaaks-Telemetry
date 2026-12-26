@@ -224,11 +224,17 @@ class ProgressTests(unittest.TestCase):
         })
         fake_recorder = {"running": False, "pid": None, "autostart": False,
                          "kovaak_running": False, "native_count": 0, "native_mb": 0.0}
+        # 这里只验证双账本状态；保留 Windows 原有导入检查，在无 Win32 的主机替换设备端点。
+        from types import SimpleNamespace
+        recorder_status = (patch("recorder.get_recorder_status", return_value=fake_recorder)
+                           if sys.platform == "win32" else
+                           patch.dict(sys.modules, {"recorder": SimpleNamespace(
+                               get_recorder_status=lambda: fake_recorder)}))
         with patch.object(coach, "BASE_DIR", str(root)), \
              patch.object(coach, "COACH_STATE_FILE", str(ledger)), \
              patch.object(coach, "_route3_session_dirs",
                           return_value=[str(root / "exported_sessions"), str(sessions_dir.parent)]), \
-             patch("recorder.get_recorder_status", return_value=fake_recorder):
+             recorder_status:
             out = io.StringIO()
             with redirect_stdout(out):
                 self.assertEqual(coach.cmd_status(runs, {}), 0)
