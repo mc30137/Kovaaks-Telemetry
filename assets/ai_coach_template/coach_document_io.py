@@ -30,9 +30,10 @@ def _strict_object(path: Path) -> Dict[str, Any]:
     return value
 
 
-def _sibling_tmp(path: Path, cleanup: ExitStack) -> Path:
+def _sibling_tmp(path: Path, cleanup: ExitStack, *, create_parent: bool = True) -> Path:
     """在同一文件系统内暂存，以便原子替换；失败或成功均清理临时文件。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as f:
         tmp = Path(f.name)
     cleanup.callback(tmp.unlink, missing_ok=True)
