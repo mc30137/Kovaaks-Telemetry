@@ -19,6 +19,7 @@ import struct
 import subprocess
 import os
 import sys
+import time
 import zlib
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -118,7 +119,16 @@ class CacheIndex:
                 with tmp.open("w", encoding="utf-8") as f:
                     json.dump({"engine_version": km.ENGINE_VERSION, "entries": self.entries},
                               f, ensure_ascii=False)
-                os.replace(tmp, path)
+                # Windows 对同一目标并行 rename 可能返回临时拒绝访问/共享冲突，
+                # 即使两个源文件均已关闭。只重试明确的系统冲突码，等待总上限 310ms。
+                for attempt in range(6):
+                    try:
+                        os.replace(tmp, path)
+                        break
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:
+                            raise
+                        time.sleep(0.01 * 2**attempt)
         except OSError as exc:
             print(f"[sources] 未能写入可重建的索引缓存：{exc}", file=sys.stderr)
             return
