@@ -238,15 +238,48 @@ fn estimate_settle_time_sec(shots: &[&ShotEventRecord], threshold_pct: f64, win:
     None
 }
 
-/// 在共有靶角层内配平两半程的目标分布。固定 5° 分层避免连续角度被过度切碎；
-/// 权重为两侧样本量的调和重叠权重，不按命中结果筛层。
+/// Split a coarse angle band only where the *angle distributions* clearly differ.
+/// The standard two-sample 5% KS scale (1.36) guides bin resolution, not the hit-rate
+/// significance test. Keep tied angles together; results never select a cut.
+fn angle_mix_split(sorted: &[(f32, usize, bool)], n1: u32, n2: u32) -> Option<usize> {
+    let (a, b) = (f64::from(n1), f64::from(n2));
+    let (mut seen, mut best_gap, mut best_cut) = ([0_u32; 2], 0.0, 0);
+    let (min, max) = (sorted[0].0, sorted[sorted.len() - 1].0);
+    let mut end = 0;
+    for level in sorted.chunk_by(|x, y| x.0 == y.0) {
+        end += level.len();
+        for &(_, half, _) in level {
+            seen[half] += 1;
+        }
+        // Even sparse bands can contain two isolated angle clusters. When the
+        // gap spans at least either cluster's width and both halves sampled both,
+        // compare them separately instead of pooling away a systematic mix shift.
+        if let Some(&(next, _, _)) = sorted.get(end) {
+            let cur = level[0].0;
+            if next - cur >= (cur - min).max(max - next)
+                && seen[0] > 0 && seen[0] < n1 && seen[1] > 0 && seen[1] < n2
+            {
+                return Some(end);
+            }
+        }
+        let gap = (f64::from(seen[0]) / a - f64::from(seen[1]) / b).abs();
+        if gap > best_gap {
+            best_gap = gap;
+            best_cut = end;
+        }
+    }
+    (best_gap > 1.36 * (1.0 / a + 1.0 / b).sqrt()).then_some(best_cut)
+}
+
+/// Start with 5° bands for continuous angles. Within a band, clearly different
+/// mixes get finer angle strata; only shared strata contribute harmonic weights.
 fn adjusted_half_gap(
     first: &[&ShotEventRecord],
     second: &[&ShotEventRecord],
     min: usize,
 ) -> Option<(f64, f64, usize)> {
     use std::collections::BTreeMap;
-    let mut bins = BTreeMap::<u16, [(u32, u32); 2]>::new();
+    let mut bins = BTreeMap::<u16, Vec<(f32, usize, bool)>>::new();
     let mut bounds = [(f32::INFINITY, f32::NEG_INFINITY); 2];
     for (half, shots) in [first, second].into_iter().enumerate() {
         for &shot in shots {
@@ -256,30 +289,41 @@ fn adjusted_half_gap(
                 bounds[half].1 = bounds[half].1.max(a);
                 // [175, 180] 最末层包含 180°。
                 let key = ((a / 5.0).floor() as u16).min(35);
-                let (n, h) = &mut bins.entry(key).or_default()[half];
-                *n += 1;
-                *h += u32::from(shot.is_hit);
+                bins.entry(key).or_default().push((a, half, shot.is_hit));
             }
         }
     }
-    // 即使极窄的两组碰巧落入同一个分箱，完全分离的角度仍不可比较。
-    // 仅判断整体支撑是否重叠，不在每个分箱内按实际极值二次裁切样本。
+    // 只判断整体角度支撑，不在各层按样本极值二次裁切连续数据。
     if bounds[0].0.max(bounds[1].0) > bounds[0].1.min(bounds[1].1) {
         return None;
     }
     let (mut weight, mut delta, mut variance, mut overlap) = (0.0, 0.0, 0.0, 0usize);
-    for &[(n1, h1), (n2, h2)] in bins.values() {
-        if n1 == 0 || n2 == 0 {
-            continue;
+    for mut band in bins.into_values() {
+        band.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut pending = vec![band.as_slice()];
+        while let Some(stratum) = pending.pop() {
+            let mut counts = [(0_u32, 0_u32); 2];
+            for &(_, half, hit) in stratum {
+                counts[half].0 += 1;
+                counts[half].1 += u32::from(hit);
+            }
+            let [(n1, h1), (n2, h2)] = counts;
+            if n1 == 0 || n2 == 0 {
+                continue;
+            }
+            if let Some(cut) = angle_mix_split(stratum, n1, n2) {
+                let (low, high) = stratum.split_at(cut);
+                pending.extend([high, low]);
+                continue;
+            }
+            // Include all-hit and all-miss strata; select neither by the outcome.
+            let t = two_proportion_test(h1, n1, h2, n2)?;
+            let w = f64::from(n1) * f64::from(n2) / (f64::from(n1) + f64::from(n2));
+            overlap += n1.min(n2) as usize;
+            weight += w;
+            delta += w * t.diff_pct;
+            variance += (w * t.se_pct).powi(2);
         }
-        // 既有双比例检验以 +0.5/+1 平滑标准误，全中/全空层也有有限正方差。
-        // 不能因结果恒定跳过有共同样本的分层。
-        let t = two_proportion_test(h1, n1, h2, n2)?;
-        let w = f64::from(n1) * f64::from(n2) / (f64::from(n1) + f64::from(n2));
-        overlap += n1.min(n2) as usize;
-        weight += w;
-        delta += w * t.diff_pct;
-        variance += (w * t.se_pct).powi(2);
     }
     (overlap >= min && weight > 0.0 && variance > 0.0)
         .then(|| (delta / weight, delta / variance.sqrt(), overlap))
@@ -361,7 +405,7 @@ fn check_halves_discrete(
         if adj > -config.half_drop_pp || z > -config.z_threshold {
             abstentions.push(AbstentionNotice {
                 topic: "intra_run_halves".into(),
-                reason: BilingualText::new(raw_zh + "统一角度分布后，前后半段差距未达到报告条件。",
+                reason: BilingualText::new(raw_zh + "按靶角区间统一角度分布后，前后半段差距未达到报告条件。",
                     raw_en + "The angle-standardized gap did not meet the reporting criteria."),
             });
             return;
@@ -374,8 +418,8 @@ fn check_halves_discrete(
             BilingualText::new("相近靶角下，后半程命中率仍较低", "Lower second-half accuracy at comparable angles")
         };
         let obs = BilingualText::new(
-            format!("{raw_zh}统一两半段的靶角分布后，后半段仍低 {:.1} 个百分点。", -adj),
-            format!("{raw_en}At a common target-angle mix, second-half accuracy was {:.1} pp lower.", -adj));
+            format!("{raw_zh}在可比的靶角区间内加权比较，后半段命中率低 {:.1} 个百分点。", -adj),
+            format!("{raw_en}After weighting comparable target-angle bands, second-half accuracy was {:.1} pp lower.", -adj));
         let suggest = ActionSuggestion {
             drill_action: BilingualText::new("对照回放中相近角度的目标，检查两半段的出手。", "Compare shots at similar angles in the two halves of the replay."),
             verification_method: BilingualText::new("在同场景后续对局复核这一差距是否重复。", "Check whether the gap repeats on the same scenario."),
@@ -392,7 +436,7 @@ fn check_halves_discrete(
         }];
         evidence.push(MetricTrace {
             metric_key: "angle_adjusted_half_diff_pp".into(),
-            label: BilingualText::new("同角度分布半程差（分层配平样本数）", "Angle-standardized half gap (overlap count)"),
+            label: BilingualText::new("可比靶角区间的加权命中率差（重叠样本数）", "Angle-standardized half gap (overlap count)"),
             observed_value: adj, baseline_value: None, unit: "pp".into(), sample_size: overlap as u32,
             time_range: Some(range2), example_shot_ids: Vec::new(),
         });
