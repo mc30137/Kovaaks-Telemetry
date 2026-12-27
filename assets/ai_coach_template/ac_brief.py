@@ -45,7 +45,7 @@ import perf_parser as pp
 import sce_parser
 import sources
 from route3_evidence import (
-    ROUTE3_BACKFILL_COORD, ROUTE3_SYNTHETIC_HASHES, fmt_num, _fmt_streak_ms,
+    ROUTE3_BACKFILL_COORD, ROUTE3_SYNTHETIC_HASHES, fmt_num, _fmt_streak_ms, _route3_results_header,
     _route3_integrity_conflict, _route3_unverified_window, _route3_is_valid_3d, _route3_is_continuous_tracking,
     _route3_is_beam_like, _reversal_latency, _tracking_gain, _route3_gain_quartiles,
     _route3_spatial_obs as _classify_spatial_observations,
@@ -1514,7 +1514,7 @@ def _route3_ts_to_epoch_ms(ts: Any) -> Optional[int]:
 
 
 def _route3_peer_stats(target: Dict[str, Any]) -> Dict[str, Any]:
-    """取同场景其它有效 3D 会话（最近 ≤20 局）的中位数，作为本局空间证据的参照。
+    """取本局之前、同场景最近 ≤20 局有效 3D 会话的中位数，作为本局空间证据的参照。
 
     只统计 `_route3_is_valid_3d` 为真的会话，因此 RawInput 回填的占位 0.0 与合成
     演示数据不会进入参照系；跟靶增益额外要求 `tracking_analysis.applicable`
@@ -1522,15 +1522,17 @@ def _route3_peer_stats(target: Dict[str, Any]) -> Dict[str, Any]:
     """
     meta = target.get("session_meta") or {}
     name = (meta.get("scenario_name") or "").strip().lower()
-    cur_ts = meta.get("timestamp_utc")
+    cur_ts = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
     peers: List[Dict[str, Any]] = []
-    if name:
+    if name and cur_ts is not None:
         for _ts, d in _collect_route3_sessions():
             m = d.get("session_meta") or {}
             if (m.get("scenario_name") or "").strip().lower() != name:
                 continue
-            if cur_ts is not None and m.get("timestamp_utc") == cur_ts:
-                continue  # 排除本局自身，避免自比对
+            # 列表排序允许用文件 mtime 兜底；它不能证明游玩先后。
+            peer_ts = _route3_ts_to_epoch_ms(m.get("timestamp_utc"))
+            if peer_ts is None or peer_ts >= cur_ts:
+                continue
             if not _route3_is_valid_3d(d):
                 continue
             peers.append(d)
@@ -2002,12 +2004,39 @@ def _load_route3_telemetry_section(
     return best_data, lines
 
 
+def _deliver_brief(text: str, out: Optional[str], clip: bool) -> bool:
+    """先完整交付至所有指定去处。失败时不推进任何复盘标记。"""
+    try:
+        if out:
+            path = Path(out).resolve()
+            if path.exists() and not path.is_file():
+                raise OSError(f"输出目标不是普通文件：{out}")
+            with ExitStack() as cleanup:
+                # 显式输出路径输错时不代建父目录；写满或替换失败也保留旧简报。
+                staged = _sibling_tmp(path, cleanup, create_parent=False)
+                staged.write_text(text, encoding="utf-8")
+                os.replace(staged, path)
+            print(f"已写入 {out}")
+        if clip:
+            subprocess.run("clip", input=text.encode("utf-16-le" if os.name == "nt" else "utf-8"),
+                           shell=False, check=True)
+            print("已复制到剪贴板")
+        if not out and not clip:
+            print(text, flush=True)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        print(f"简报交付失败：{exc}", file=sys.stderr)
+        return False
+    return True
+
+
 def cmd_exported_brief(
     scenario_filter: Optional[str] = None,
     last_n: Optional[int] = None,
     force: bool = False,
     no_mark: bool = False,
     compact: bool = False,
+    out: Optional[str] = None,
+    clip: bool = False,
 ) -> int:
     """专门针对 GUI「AI 教练」页面导出的 Route 3 JSON 生成复盘简报并回写已分析状态。"""
     exp_dir = os.path.join(BASE_DIR, "exported_sessions")
@@ -2084,17 +2113,17 @@ def cmd_exported_brief(
         sec_lines = [
             f"# {scen} — 已导出 Route 3 遥测复盘简报",
             f"- session_key: `{skey}`  |  时间: `{meta.get('timestamp_utc', '')}`  |  时长: `{fmt_num(meta.get('duration_sec'))}s`",
-            f"- 官方成绩: 分数 `{fmt_num(ic.get('official_score'))}` · 命中 `{ic.get('official_shots_hit', 0)}/{ic.get('official_shots_fired', 0)}` ({fmt_num(os_sum.get('accuracy_pct'))}%) · 击杀 `{os_sum.get('kills_total', 0)}`",
+            _route3_results_header(ic, os_sum),
             "",
         ]
         sec_lines.extend(_render_route3_telemetry_section(fp, d, compact=compact))
         briefs.append("\n".join(sec_lines))
         done_keys.append(skey)
 
-    print(("\n\n" + "=" * 72 + "\n\n").join(briefs))
+    if not _deliver_brief(("\n\n" + "=" * 72 + "\n\n").join(briefs), out, clip):
+        return 1
     if not no_mark and done_keys:
         read_state()
-        mark_coach_state_analyzed(done_keys, sync_runs=False)
         starts = []
         for _, _, _, data in candidates:
             meta = data.get("session_meta") or {}
@@ -2103,6 +2132,8 @@ def cmd_exported_brief(
                 starts.append((meta["scenario_name"], ts))
         if starts:
             mark_analyzed_state(run_ts=max(ts for _, ts in starts), route3_starts=starts)
+        # 最后消费本命令使用的导出清单：任一账本写失败，重试仍能选中此批。
+        mark_coach_state_analyzed(done_keys, sync_runs=False)
         print(f"\n[状态已回写] 已将 {len(done_keys)} 局标记为「已分析」: {COACH_STATE_FILE}")
     return 0
 
@@ -2736,6 +2767,7 @@ def _dispatch_workspace_command(ap: argparse.ArgumentParser, args: argparse.Name
             force=args.force,
             no_mark=args.no_mark,
             compact=args.compact,
+            out=args.out, clip=args.clip,
         )
 
     if args.sens_audit:
@@ -2743,24 +2775,7 @@ def _dispatch_workspace_command(ap: argparse.ArgumentParser, args: argparse.Name
             _collect_route3_sessions(),
             scenario_filter=args.scenario,
         )
-        if args.out:
-            with open(args.out, "w", encoding="utf-8") as f:
-                f.write(sens_md)
-            print(f"已写入 {args.out}")
-        if args.clip:
-            try:
-                subprocess.run(
-                    "clip",
-                    input=sens_md.encode("utf-16-le") if os.name == "nt" else sens_md.encode(),
-                    shell=False,
-                    check=True,
-                )
-                print("已复制到剪贴板")
-            except (OSError, subprocess.SubprocessError) as e:
-                print(f"复制失败: {e}")
-        if not args.out and not args.clip:
-            print(sens_md)
-        return 0
+        return 0 if _deliver_brief(sens_md, args.out, args.clip) else 1
 
     return None
 
@@ -2841,10 +2856,6 @@ def main() -> int:
             if extra:
                 text += "\n\n" + "\n".join(extra)
 
-            if not args.no_mark:
-                w0 = analyses[aid].get("window_start_epoch_ms")
-                rk = [matched_run["run_key"]] if matched_run else None
-                mark_analyzed_state(run_keys=rk, run_ts=w0, ac_ids=[aid])
         else:
             # Unified runs mode (--run, --scenario, --new, --last)
             pool = runs
@@ -2902,34 +2913,22 @@ def main() -> int:
                 briefs.append(b_txt)
 
             text = ("\n\n" + "=" * 72 + "\n\n").join(briefs)
-            if not args.no_mark:
-                ac_ids = [r["ac_analysis_id"] for r in targets if r.get("ac_analysis_id")]
-                mark_analyzed_state(
-                    run_keys=[r["run_key"] for r in targets],
-                    run_ts=max(r["window_start_epoch_ms"] for r in targets),
-                    ac_ids=ac_ids or None,
-                )
+
+        if not _deliver_brief(text, args.out, args.clip):
+            return 1
+        if not args.no_mark:
+            if args.analysis is not None:
+                mark_analyzed_state(run_keys=[matched_run["run_key"]] if matched_run else None,
+                                    run_ts=analyses[aid].get("window_start_epoch_ms"), ac_ids=[aid])
+            else:
+                # 先同步关联的 Route 3，再消费全源待办；后一步失败仍可不加 --force 重试。
                 r3_keys = [r["_matched_route3_key"] for r in targets if r.get("_matched_route3_key")]
                 if r3_keys:
                     mark_coach_state_analyzed(r3_keys, sync_runs=False)
-
-        if args.out:
-            with open(args.out, "w", encoding="utf-8") as f:
-                f.write(text)
-            print(f"已写入 {args.out}")
-        if args.clip:
-            try:
-                subprocess.run(
-                    "clip",
-                    input=text.encode("utf-16-le") if os.name == "nt" else text.encode(),
-                    shell=False,
-                    check=True,
-                )
-                print("已复制到剪贴板")
-            except (OSError, subprocess.SubprocessError) as e:
-                print(f"复制失败: {e}")
-        if not args.out and not args.clip:
-            print(text)
+                ac_ids = [r["ac_analysis_id"] for r in targets if r.get("ac_analysis_id")]
+                mark_analyzed_state(run_keys=[r["run_key"] for r in targets],
+                                    run_ts=max(r["window_start_epoch_ms"] for r in targets),
+                                    ac_ids=ac_ids or None)
         return 0
     finally:
         cache.save()

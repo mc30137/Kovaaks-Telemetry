@@ -17,6 +17,27 @@ def fmt_num(v: Any, unit: str = "") -> str:
     return f"{v}{unit}"
 
 
+def _route3_results_header(ic: Dict[str, Any], summary: Dict[str, Any]) -> str:
+    """命中分子、分母和百分比必须取自同一来源。没有官方记录时其零占位不是真值。"""
+    hit_label = "命中 —（缺少计数）"
+    for prefix, source in (("official", "官方"), ("telemetry", "遥测")):
+        hits, fired = (ic.get(prefix + "_shots_" + key) for key in ("hit", "fired"))
+        if not all(type(n) is int and 0 <= n <= 0xFFFFFFFF for n in (hits, fired)):
+            continue
+        if fired:
+            percent = f"{100 * hits / fired:.2f}".rstrip("0").rstrip(".")
+            hit_label = f"{source}命中 `{hits}/{fired}` ({percent}%)"
+            break
+        if hits == 0 and (prefix == "telemetry" or ic.get("perf_file_matched") is True):
+            hit_label = f"{source}命中 `0/0`（无开火）"
+            if prefix == "official":
+                break
+    score = ic.get("official_score")
+    if ic.get("perf_file_matched") is False and not ic.get("official_shots_fired") and score == 0:
+        score = None
+    return f"- 官方分数 `{fmt_num(score)}` · {hit_label} · 击杀 `{fmt_num(summary.get('kills_total'))}`"
+
+
 def _fmt_streak_ms(v: Any) -> str:
     """把 `max_on_target_streak_ms`（毫秒）渲染为秒；缺失/0 时返回 `—`。
 

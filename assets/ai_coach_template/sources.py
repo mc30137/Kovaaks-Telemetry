@@ -20,9 +20,12 @@ import subprocess
 import os
 import sys
 import zlib
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from coach_document_io import _sibling_tmp
 import kinematics as km
 import perf_parser as pp
 import sce_parser as sp
@@ -106,15 +109,19 @@ class CacheIndex:
     def save(self) -> None:
         if not self.dirty:
             return
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(
-                {"engine_version": km.ENGINE_VERSION, "entries": self.entries},
-                f,
-                ensure_ascii=False,
-            )
-        os.replace(tmp, self.path)
+        # 可重建的索引不是复盘账本。各写者独立暂存，最后一份完整快照获胜；
+        # 某项缓存未保留最多下次重算，不能令已交付的简报报告失败。
+        try:
+            with ExitStack() as cleanup:
+                path = Path(self.path)
+                tmp = _sibling_tmp(path, cleanup)
+                with tmp.open("w", encoding="utf-8") as f:
+                    json.dump({"engine_version": km.ENGINE_VERSION, "entries": self.entries},
+                              f, ensure_ascii=False)
+                os.replace(tmp, path)
+        except OSError as exc:
+            print(f"[sources] 未能写入可重建的索引缓存：{exc}", file=sys.stderr)
+            return
         self.dirty = False
 
 
