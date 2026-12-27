@@ -241,16 +241,19 @@ fn estimate_settle_time_sec(shots: &[&ShotEventRecord], threshold_pct: f64, win:
 /// Split a coarse angle band only where the *angle distributions* clearly differ.
 /// The standard two-sample 5% KS scale (1.36) guides bin resolution, not the hit-rate
 /// significance test. Keep tied angles together; results never select a cut.
-fn angle_mix_split(sorted: &[(f32, usize, bool)], n1: u32, n2: u32) -> Option<usize> {
+fn angle_mix_split(sorted: &[(f32, usize, bool)], n1: u32, n2: u32) -> (Option<usize>, f64) {
     let (a, b) = (f64::from(n1), f64::from(n2));
     let (mut seen, mut best_gap, mut best_cut) = ([0_u32; 2], 0.0, 0);
     let (min, max) = (sorted[0].0, sorted[sorted.len() - 1].0);
     let mut end = 0;
+    let mut exact_shared = true;
     for level in sorted.chunk_by(|x, y| x.0 == y.0) {
         end += level.len();
+        let before = seen;
         for &(_, half, _) in level {
             seen[half] += 1;
         }
+        exact_shared &= seen[0] > before[0] && seen[1] > before[1];
         // Even sparse bands can contain two isolated angle clusters. When the
         // gap spans at least either cluster's width and both halves sampled both,
         // compare them separately instead of pooling away a systematic mix shift.
@@ -259,7 +262,7 @@ fn angle_mix_split(sorted: &[(f32, usize, bool)], n1: u32, n2: u32) -> Option<us
             if next - cur >= (cur - min).max(max - next)
                 && seen[0] > 0 && seen[0] < n1 && seen[1] > 0 && seen[1] < n2
             {
-                return Some(end);
+                return (Some(end), 0.0);
             }
         }
         let gap = (f64::from(seen[0]) / a - f64::from(seen[1]) / b).abs();
@@ -268,7 +271,18 @@ fn angle_mix_split(sorted: &[(f32, usize, bool)], n1: u32, n2: u32) -> Option<us
             best_cut = end;
         }
     }
-    (best_gap > 1.36 * (1.0 / a + 1.0 / b).sqrt()).then_some(best_cut)
+    // If all levels occur in both halves, direct same-angle comparison is possible
+    // even when the sample is too small to reject a distribution-shift null.
+    let refine = (exact_shared && best_gap > 0.0)
+        || best_gap > 1.36 * (1.0 / a + 1.0 / b).sqrt();
+    (refine.then_some(best_cut), best_gap)
+}
+
+struct AdjustedHalfGap {
+    diff_pp: f64,
+    z: f64,
+    overlap: usize,
+    residual_angle_mix_pp: f64,
 }
 
 /// Start with 5° bands for continuous angles. Within a band, clearly different
@@ -277,7 +291,7 @@ fn adjusted_half_gap(
     first: &[&ShotEventRecord],
     second: &[&ShotEventRecord],
     min: usize,
-) -> Option<(f64, f64, usize)> {
+) -> Option<AdjustedHalfGap> {
     use std::collections::BTreeMap;
     let mut bins = BTreeMap::<u16, Vec<(f32, usize, bool)>>::new();
     let mut bounds = [(f32::INFINITY, f32::NEG_INFINITY); 2];
@@ -298,6 +312,7 @@ fn adjusted_half_gap(
         return None;
     }
     let (mut weight, mut delta, mut variance, mut overlap) = (0.0, 0.0, 0.0, 0usize);
+    let mut max_weighted_gap = 0.0_f64;
     for mut band in bins.into_values() {
         band.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut pending = vec![band.as_slice()];
@@ -311,7 +326,8 @@ fn adjusted_half_gap(
             if n1 == 0 || n2 == 0 {
                 continue;
             }
-            if let Some(cut) = angle_mix_split(stratum, n1, n2) {
+            let (cut, cdf_gap) = angle_mix_split(stratum, n1, n2);
+            if let Some(cut) = cut {
                 let (low, high) = stratum.split_at(cut);
                 pending.extend([high, low]);
                 continue;
@@ -319,6 +335,7 @@ fn adjusted_half_gap(
             // Include all-hit and all-miss strata; select neither by the outcome.
             let t = two_proportion_test(h1, n1, h2, n2)?;
             let w = f64::from(n1) * f64::from(n2) / (f64::from(n1) + f64::from(n2));
+            max_weighted_gap = max_weighted_gap.max(w * cdf_gap);
             overlap += n1.min(n2) as usize;
             weight += w;
             delta += w * t.diff_pct;
@@ -326,7 +343,10 @@ fn adjusted_half_gap(
         }
     }
     (overlap >= min && weight > 0.0 && variance > 0.0)
-        .then(|| (delta / weight, delta / variance.sqrt(), overlap))
+        .then(|| AdjustedHalfGap {
+            diff_pp: delta / weight, z: delta / variance.sqrt(), overlap,
+            residual_angle_mix_pp: 100.0 * max_weighted_gap / weight,
+        })
 }
 
 fn check_halves_discrete(
@@ -394,7 +414,7 @@ fn check_halves_discrete(
         let adjusted = adjusted_half_gap(h1, h2, config.half_min_shots);
         let raw_zh = format!("按有效比赛时间平分：前半段 {}/{}, 后半段 {}/{}。", h1_hits, h1.len(), h2_hits, h2.len());
         let raw_en = format!("By effective game time: first half {}/{}, second half {}/{}. ", h1_hits, h1.len(), h2_hits, h2.len());
-        let Some((adj, z, overlap)) = adjusted else {
+        let Some(AdjustedHalfGap { diff_pp: adj, z, overlap, residual_angle_mix_pp }) = adjusted else {
             abstentions.push(AbstentionNotice {
                 topic: "intra_run_halves".into(),
                 reason: BilingualText::new(raw_zh + "两半段没有足够的共同角度样本，本局无法区分时间与靶分布差异。",
@@ -407,6 +427,19 @@ fn check_halves_discrete(
                 topic: "intra_run_halves".into(),
                 reason: BilingualText::new(raw_zh + "按靶角区间统一角度分布后，前后半段差距未达到报告条件。",
                     raw_en + "The angle-standardized gap did not meet the reporting criteria."),
+            });
+            return;
+        }
+        // After reweighting, both halves assign equal mass to each disjoint stratum.
+        // The remaining maximum CDF distance bounds the possible rate gap for *any*
+        // monotone angle-difficulty curve bounded in [0, 1] (summation by parts).
+        // If even a simple angle-only model could account for the entire measured
+        // gap, the raw fractions do not justify a training issue, regardless of power.
+        if -adj <= residual_angle_mix_pp + 1e-9 {
+            abstentions.push(AbstentionNotice {
+                topic: "intra_run_halves".into(),
+                reason: BilingualText::new(raw_zh + "两半靶角分布仍有差异，现有样本无法排除靶角配比本身解释这段命中差距。",
+                    raw_en + "The remaining angle mix could account for the accuracy gap."),
             });
             return;
         }

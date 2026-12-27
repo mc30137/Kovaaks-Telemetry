@@ -1283,3 +1283,69 @@ fn several_sparse_angle_bands_do_not_hide_repeated_target_mix_changes() {
     assert!(!d.primary_findings.iter().chain(&d.secondary_findings).any(|f|
         matches!(f.code, DiagnosisCode::SecondHalfAccuracyDrop | DiagnosisCode::SecondHalfPaceMismatch)));
 }
+
+#[test]
+fn modest_discrete_mix_shifts_within_a_single_angle_band() {
+    for jitter in [0.0, 0.004] {
+        let mut shots = Vec::new();
+        for (half, counts) in [[8, 4, 4, 2, 2], [2, 2, 4, 4, 8]].iter().enumerate() {
+            for (group, &n) in counts.iter().enumerate() {
+                for j in 0..n {
+                    shots.push(ShotEventRecord {
+                        shot_id: shots.len() as u32 + 1,
+                        t_ms: (shots.len() as f64 + 0.5) * 1500.0,
+                        is_hit: group < 2,
+                        flick_angle_deg: 10.5 + group as f32
+                            + jitter * (2 * j + half) as f32,
+                        ttfm_ms: 145.0,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        let report = build_click_run("2026-01-01T12:00:00Z", 35.0, shots, None);
+        let d = diagnose_session(&DiagnosisInput {
+            report: &report, history_reports: &[], perf_run: None, prior_perf_runs: &[],
+        });
+        assert_ne!(d.gate.status, GateStatus::Abstained);
+        let issue = d.primary_findings.iter().chain(&d.secondary_findings).find(|f|
+            matches!(f.code, DiagnosisCode::SecondHalfAccuracyDrop | DiagnosisCode::SecondHalfPaceMismatch));
+        assert!(issue.is_none(), "jitter={jitter}, got {issue:?}");
+    }
+}
+
+
+#[test]
+fn a_monotone_angle_only_response_is_not_a_half_issue() {
+    // Sweep continuous angles across different outer bands in either direction.
+    // Each half has the same hit rule (a single angle cutoff); only its mix changes.
+    let mut rng = Rng(0x2026_1228_0040);
+    for n in [20usize, 40, 100] {
+        for (center, span) in [(12.5f32, 2.3f32), (15.0, 3.0), (35.0, 28.0)] {
+            for sign in [-1.0, 1.0] {
+                let shots = (0..2 * n).map(|i| {
+                    let easy = i % n < if i < n { 3 * n / 5 } else { n / 5 };
+                    let distance = (0.01 + 0.99 * rng.next_f64() as f32) * span;
+                    let angle = center + if easy { -sign } else { sign } * distance;
+                    ShotEventRecord {
+                        shot_id: i as u32 + 1,
+                        t_ms: (i as f64 + 0.5) * 30_000.0 / n as f64,
+                        flick_angle_deg: angle,
+                        is_hit: sign * (angle - center) < 0.0,
+                        ttfm_ms: 145.0,
+                        ..Default::default()
+                    }
+                }).collect();
+                let report = build_click_run("2026-01-01T12:00:00Z", 35.0, shots, None);
+                let d = diagnose_session(&DiagnosisInput {
+                    report: &report, history_reports: &[], perf_run: None, prior_perf_runs: &[],
+                });
+                assert_ne!(d.gate.status, GateStatus::Abstained);
+                assert!(d.abstentions.iter().any(|a| a.topic == "intra_run_halves"));
+                assert!(!d.primary_findings.iter().chain(&d.secondary_findings).any(|f|
+                    matches!(f.code, DiagnosisCode::SecondHalfAccuracyDrop | DiagnosisCode::SecondHalfPaceMismatch)),
+                    "n={n}, center={center}, span={span}, sign={sign}");
+            }
+        }
+    }
+}
