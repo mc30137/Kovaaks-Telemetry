@@ -1205,3 +1205,81 @@ fn weak_opening_effect_observation() {
         assert_eq!(pool.runs, RUNS_PER_SEED * AUDIT_SEEDS.len());
     }
 }
+
+#[test]
+fn half_accuracy_is_not_an_artifact_of_the_five_degree_boundary() {
+    for (upper, jitter, easy_counts, half_size, drop_pp) in [
+        (14.8, 0.0, [90, 10], 100, 0),       // same 5° bin: 88% -> 72% raw, no conditional gap
+        (14.8, 0.09, [90, 10], 100, 0),      // continuous angles within both target populations
+        (14.999, 0.0, [90, 10], 100, 0),
+        (15.0, 0.0, [90, 10], 100, 0),
+        (15.2, 0.0, [90, 10], 100, 0),
+        (14.8, 0.0, [50, 50], 100, 20),      // genuine decline on a balanced distribution
+        (14.8, 0.0, [270, 30], 300, 20),     // genuine decline despite a changing target mix
+    ] {
+        let mut shots = Vec::new();
+        for (half, easy) in easy_counts.into_iter().enumerate() {
+            let hard = half_size - easy;
+            let mut seen = [0usize; 2];
+            for i in 0..half_size {
+                let group = usize::from((i + 1) * easy / half_size == i * easy / half_size);
+                let count = [easy, hard][group];
+                let p = [90, 70][group] - half * drop_pp;
+                let k = seen[group];
+                seen[group] += 1;
+                shots.push(ShotEventRecord {
+                    shot_id: (shots.len() + 1) as u32,
+                    t_ms: (shots.len() as f64 + 0.5) * (30_000.0 / half_size as f64),
+                    is_hit: (k + 1) * p / 100 > k * p / 100,
+                    flick_angle_deg: [10.2, upper][group] + jitter * k as f32 / count as f32,
+                    shot_angular_speed_deg_s: 24.0,
+                    ttfm_ms: 145.0,
+                    direction_sector: "E".into(),
+                    ..Default::default()
+                });
+            }
+        }
+        let report = build_click_run("2026-01-01T12:00:00Z", 35.0, shots, None);
+        let d = diagnose_session(&DiagnosisInput {
+            report: &report, history_reports: &[], perf_run: None, prior_perf_runs: &[],
+        });
+        assert_ne!(d.gate.status, GateStatus::Abstained);
+        let finding = d.primary_findings.iter().chain(&d.secondary_findings).find(|f|
+            matches!(f.code, DiagnosisCode::SecondHalfAccuracyDrop | DiagnosisCode::SecondHalfPaceMismatch));
+        if drop_pp == 0 {
+            assert!(finding.is_none(), "mix alone, upper={upper}, jitter={jitter}: {finding:?}");
+        } else {
+            let ev = finding.expect("genuine decline should survive angle adjustment")
+                .evidence.iter().find(|m| m.metric_key == "angle_adjusted_half_diff_pp").unwrap();
+            assert!((ev.observed_value + drop_pp as f64).abs() < 1e-9, "{ev:?}");
+        }
+    }
+}
+
+#[test]
+fn several_sparse_angle_bands_do_not_hide_repeated_target_mix_changes() {
+    // In each 5° band the short population always hits, the long population misses.
+    // Swapping 8:2 to 2:8 in every band creates a 60 pp raw drop, with no time effect.
+    let shots = (0..200).map(|i| {
+        let second = i >= 100;
+        let j = i % 10;
+        let short = j < if second { 2 } else { 8 };
+        let start = 5.0 * ((i % 100 / 10) + 1) as f32;
+        ShotEventRecord {
+            shot_id: i as u32 + 1,
+            t_ms: (i as f64 + 0.5) * 300.0,
+            is_hit: short,
+            flick_angle_deg: start + if short { 0.2 } else { 4.2 }
+                + j as f32 * 0.01 + if second { 0.003 } else { 0.0 },
+            ttfm_ms: 145.0,
+            ..Default::default()
+        }
+    }).collect();
+    let report = build_click_run("2026-01-01T12:00:00Z", 35.0, shots, None);
+    let d = diagnose_session(&DiagnosisInput {
+        report: &report, history_reports: &[], perf_run: None, prior_perf_runs: &[],
+    });
+    assert_ne!(d.gate.status, GateStatus::Abstained);
+    assert!(!d.primary_findings.iter().chain(&d.secondary_findings).any(|f|
+        matches!(f.code, DiagnosisCode::SecondHalfAccuracyDrop | DiagnosisCode::SecondHalfPaceMismatch)));
+}
