@@ -102,20 +102,23 @@ impl AtomicTempFile {
         if let Some(mut f) = self.file.take() {
             f.flush()?;
         }
-        match fs::hard_link(&self.path, dest) {
+        // Windows 直接使用无覆盖的同卷移动。先生成硬链接再删临时名，会留下多余的删除窗口。
+        #[cfg(windows)]
+        let committed = move_file_noclobber(&self.path, dest);
+        #[cfg(not(windows))]
+        let committed = match fs::hard_link(&self.path, dest) {
             Ok(()) => {
                 let _ = fs::remove_file(&self.path);
-                self.persisted = true;
                 Ok(())
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-            Err(e) if is_hard_link_unsupported(&e) => {
-                move_file_noclobber(&self.path, dest)?;
-                self.persisted = true;
-                Ok(())
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                move_file_noclobber(&self.path, dest)
             }
             Err(e) => Err(e),
-        }
+        };
+        committed?;
+        self.persisted = true;
+        Ok(())
     }
 
     /// 刷新并关闭句柄后，原子覆盖提交到 `dest`（Windows 下先释放句柄再 `fs::rename`）。
@@ -127,22 +130,6 @@ impl AtomicTempFile {
         self.persisted = true;
         Ok(())
     }
-}
-
-fn is_hard_link_unsupported(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::Unsupported {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        // FAT32 / exFAT / 部分网络共享对 CreateHardLinkW 返回
-        // ERROR_INVALID_FUNCTION (1) 或 ERROR_NOT_SUPPORTED (50)，
-        // 在 Windows stdlib 中未必映射为 ErrorKind::Unsupported。
-        if matches!(err.raw_os_error(), Some(1) | Some(50)) {
-            return true;
-        }
-    }
-    false
 }
 
 /// 不覆盖既有目标文件的原子移动回退（Windows 使用不带 `MOVEFILE_REPLACE_EXISTING` 的 `MoveFileExW`）。
@@ -158,10 +145,20 @@ fn move_file_noclobber(src: &Path, dest: &Path) -> io::Result<()> {
                 dw_flags: u32,
             ) -> i32;
         }
-        let mut s_w: Vec<u16> = src.as_os_str().encode_wide().collect();
-        s_w.push(0);
-        let mut d_w: Vec<u16> = dest.as_os_str().encode_wide().collect();
-        d_w.push(0);
+        // canonicalize 由标准库处理长路径与 UNC 前缀；目标尚未创建，只规范化父目录。
+        let wide = |path: &Path| -> io::Result<Vec<u16>> {
+            let name = path.file_name().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let full = fs::canonicalize(parent)?.join(name);
+            let mut result: Vec<u16> = full.as_os_str().encode_wide().collect();
+            if result.contains(&0) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            result.push(0);
+            Ok(result)
+        };
+        let s_w = wide(src)?;
+        let d_w = wide(dest)?;
         // SAFETY: `s_w` / `d_w` 均为以 NUL 结尾的 UTF-16 缓冲，在调用期间保持存活且只读传入。
         let ok = unsafe { MoveFileExW(s_w.as_ptr(), d_w.as_ptr(), 0) };
         if ok != 0 {
@@ -321,6 +318,29 @@ mod tests {
         let kept_path = kept.keep();
         assert!(kept_path.is_dir());
         let _ = fs::remove_dir_all(&kept_path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_noclobber_keeps_unicode_long_paths_and_existing_bytes() {
+        let root = StagingTempDir::with_prefix("kw-long-").unwrap();
+        let mut folder = root.path().to_owned();
+        while folder.as_os_str().len() < 270 {
+            folder.push("long-export-subdirectory-abc");
+        }
+        fs::create_dir_all(&folder).unwrap();
+        let dest = folder.join("练习报告.json");
+        for bytes in [b"first", b"again"] {
+            let mut next = AtomicTempFile::new_in(&folder).unwrap();
+            next.file_mut().write_all(bytes).unwrap();
+            let result = next.persist_noclobber(&dest);
+            if bytes == b"first" {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            }
+        }
+        assert_eq!(fs::read(dest).unwrap(), b"first");
     }
 
     #[test]
