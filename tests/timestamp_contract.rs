@@ -68,11 +68,7 @@ fn timestamp_source_specific_formats() {
         ("2023-11-14T22:13:20-00", epoch, None),
         ("2023-11-14T22:13z", None, Some(1_699_999_980_000)),
         ("2023-11-14T23:13+01:00", None, Some(1_699_999_980_000)),
-        (
-            "2016-12-31T23:59:60Z",
-            Some(1_483_228_800_000),
-            Some(1_483_228_800_000),
-        ),
+        ("2016-12-31T23:59:60Z", None, None),
     ] {
         assert_eq!(parse_iso8601_epoch_ms(input), perf, "{input}");
         assert_eq!(parse_timestamp_utc_to_epoch_ms(input), report, "{input}");

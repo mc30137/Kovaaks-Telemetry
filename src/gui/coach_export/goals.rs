@@ -511,7 +511,8 @@ fn now_ms() -> u64 {
 #[derive(Default)]
 pub(super) struct Controller {
     pub(super) ledger: Option<Ledger>,
-    pub(super) error: Option<String>,
+    pub(super) load_error: Option<String>,
+    pub(super) action_error: Option<String>,
     path: Option<PathBuf>,
     raw: Vec<u8>,
     sequence: Option<u64>,
@@ -550,17 +551,17 @@ impl Controller {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.ledger = None;
-                self.error = None;
+                self.load_error = None;
                 self.raw.clear();
                 self.sequence = Some(sequence);
                 return;
             }
             Err(e) => {
-                self.error = Some(e.to_string());
+                self.load_error = Some(e.to_string());
                 return;
             }
         };
-        if self.error.is_none()
+        if self.load_error.is_none()
             && self.raw == bytes
             && self.sequence == Some(sequence)
             && !deadline_due
@@ -610,12 +611,16 @@ impl Controller {
             self.sequence = Some(sequence);
             Ok(())
         })();
-        self.error = result.err();
+        self.load_error = result.err();
+    }
+
+    pub(super) fn manage(&mut self, id: &str, revision: u32, expected: Status, action: Status) {
+        self.action_error = self.try_manage(id, revision, expected, action).err();
     }
 
     /// Compare revision + current status under same lock: UI commands cannot overwrite a newer
     /// Agent revision or cancel a goal that was completed before the button click.
-    pub(super) fn manage(
+    fn try_manage(
         &mut self,
         id: &str,
         revision: u32,
@@ -842,6 +847,38 @@ mod tests {
         }
     }
     #[test]
+    fn action_error_keeps_goals_visible_across_poll_until_next_action() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("coach-goal-").unwrap();
+        let path = ai_coach_dir_for_save_dir(dir.path()).join(FILE_NAME);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut ledger = contract();
+        ledger.goals.truncate(1);
+        let goal = &ledger.goals[0];
+        fs::write(&path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let mut controller = Controller::default();
+        controller.poll(dir.path(), &[], 1);
+        controller.manage(
+            &goal.id,
+            goal.revision + 1,
+            Status::Active,
+            Status::Cancelled,
+        );
+        let message = controller.action_error.clone().unwrap();
+        let assert_visible = |controller: &Controller| {
+            assert!(controller.load_error.is_none());
+            assert_eq!(controller.ledger.as_ref().unwrap().goals[0].id, goal.id);
+            assert_eq!(controller.action_error.as_ref(), Some(&message));
+        };
+        assert_visible(&controller);
+        for sequence in [1, 2] {
+            controller.last_poll = Some(Instant::now() - Duration::from_secs(2));
+            controller.poll(dir.path(), &[], sequence);
+            assert_visible(&controller);
+        }
+        controller.manage(&goal.id, goal.revision, Status::Active, Status::Cancelled);
+        assert!(controller.action_error.is_none());
+    }
+    #[test]
     fn persistence_completion_is_immutable_and_corrupt_versions_not_overwritten() {
         let dir = crate::temp_util::StagingTempDir::with_prefix("coach-goal-").unwrap();
         let path = ai_coach_dir_for_save_dir(dir.path()).join(FILE_NAME);
@@ -878,25 +915,24 @@ mod tests {
             .is_some());
         controller.poll(dir.path(), &[], 2);
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        controller
-            .manage(&saved.goals[0].id, 1, Status::Completed, Status::Archived)
-            .unwrap();
+        controller.manage(&saved.goals[0].id, 1, Status::Completed, Status::Archived);
+        assert!(controller.action_error.is_none());
         let archived = parse_ledger(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(archived.goals[0].progress, saved.goals[0].progress);
         let invalid = b"{\"schema_version\":2,\"goals\":[]}";
         fs::write(&path, invalid).unwrap();
         controller.poll(dir.path(), &sessions, 3);
         assert_eq!(fs::read(&path).unwrap(), invalid);
-        assert!(controller.error.is_some());
+        assert!(controller.load_error.is_some());
         fs::write(&path, &bytes).unwrap();
         controller.poll(dir.path(), &sessions, 3);
         assert!(
-            controller.error.is_some(),
+            controller.load_error.is_some(),
             "same failed sequence must not spin each frame"
         );
         controller.last_poll = Some(Instant::now() - Duration::from_secs(2));
         controller.poll(dir.path(), &sessions, 3);
-        assert!(controller.error.is_none());
+        assert!(controller.load_error.is_none());
     }
     #[test]
     fn malformed_contract_refused() {

@@ -95,15 +95,15 @@ fn parse_iso(s: &str, source: Source) -> Option<u64> {
     let year = i64::from(digits(&date[..4])?);
     let month = digits(&date[5..7])?;
     let day = digits(&date[8..])?;
-    if year < 1970 || !is_valid_ymd(year, month, day) {
+    // Apply the epoch bound after the offset; local 1969 may already be UTC 1970.
+    if !is_valid_ymd(year, month, day) {
         return None;
     }
     let time = hour_minute(&clock[1..])?;
     let (second, ms, zone) = if let Some(rest) = tail.strip_prefix(':') {
         let (ss, rest) = rest.split_at_checked(2)?;
         let second = digits(ss)?;
-        // Both legacy parsers carry a leap second into the next minute.
-        if second > 60 {
+        if second > 59 {
             return None;
         }
         let (ms, zone) = fraction_ms(rest)?;
@@ -124,7 +124,7 @@ pub(crate) fn parse_perf_utc_ms(s: &str) -> Option<u64> {
 
 pub(crate) fn parse_report_epoch_ms(ts: &str) -> Option<u64> {
     let s = ts.trim();
-    let numeric = s.strip_suffix('Z').unwrap_or(s);
+    let numeric = s.strip_suffix(['Z', 'z']).unwrap_or(s);
     if numeric.bytes().all(|b| b.is_ascii_digit()) {
         let value: u64 = numeric.parse().ok()?;
         return Some(if value < 100_000_000_000 {

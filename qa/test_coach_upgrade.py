@@ -124,8 +124,75 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(result["analyzed"],old["analyzed"])
         self.assertTrue((playlist_dir/"AI_Test.json").is_file())
 
+    def _write_prescription(self, ledger, *dirs):
+        items = [{"scenario_name": "Synthetic Scene", "target_runs": 1,
+                  "target_metric_goal": "10 points", "action_cue": "confirm"}]
+        with patch.object(coach.sce_parser, "index_sce_files", return_value={}):
+            return coach.write_kovaaks_playlist_and_prescription(
+                "AI_Test", "focus", items, state_path=str(ledger),
+                playlists_dirs=[str(d) for d in dirs],
+            )
+
+    def test_equivalent_paths_write_one_playlist_and_the_expected_ledger(self):
+        playlists = self.root / "playlists"
+        playlists.mkdir()
+        alias = self.root / "state" / ".."
+        result = self._write_prescription(alias / "state/coach_state.json", alias / "playlists", playlists)
+        self.assertEqual(result["playlist_file_paths"], [str(playlists / "AI_Test.json")])
+        self.assertEqual(result["state_path"], str(self.ledger))
+        self.assertTrue(self.ledger.is_file())
+        self.assertTrue((playlists / "AI_Test.json").is_file())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows junction")
+    def test_junction_root_allowed_but_redirected_child_rejected(self):
+        import _winapi
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        alias = self.root / "alias"
+        _winapi.CreateJunction(str(workspace), str(alias))
+        self.addCleanup(alias.rmdir)
+        with patch.object(coach, "BASE_DIR", str(alias)):
+            ledger = workspace / "state/coach_state.json"
+            result = self._write_prescription(ledger, alias)
+            self.assertEqual(result["playlist_file_paths"], [str(workspace / "AI_Test.json")])
+            self.assertTrue(ledger.is_file())
+        redirected = self.root / "redirected"
+        redirected.mkdir()
+        child = redirected / "state"
+        _winapi.CreateJunction(str(workspace / "state"), str(child))
+        self.addCleanup(child.rmdir)
+        with patch.object(coach, "BASE_DIR", str(redirected)), self.assertRaises(ValueError):
+            self._write_prescription(child / "coach_state.json", redirected)
+        self.assertFalse((redirected / "AI_Test.json").exists())
+
+    def test_prescription_rejects_escape_wrong_name_and_non_file_before_writing(self):
+        playlists = self.root / "playlists"
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        with patch.object(coach, "BASE_DIR", str(workspace)):
+            for bad in ("../outside.md", "state/../coach_state.json",
+                        "state/other.json", "../state/coach_state.json"):
+                with self.subTest(path=bad), self.assertRaises(ValueError):
+                    self._write_prescription(workspace / bad, playlists)
+                self.assertFalse(playlists.exists())
+        self.assertFalse((self.root / "outside.md").exists())
+        (playlists / "AI_Test.json").mkdir(parents=True)
+        with self.assertRaises(ValueError):
+            self._write_prescription(self.ledger, playlists)
+        self.assertFalse(self.ledger.exists())
+
+    def test_playlist_cannot_overwrite_ledger_via_equivalent_directory(self):
+        items = [{"scenario_name": "Synthetic Scene", "target_runs": 1,
+                  "target_metric_goal": "10 points", "action_cue": "confirm"}]
+        with patch.object(coach.sce_parser, "index_sce_files", return_value={}), self.assertRaises(ValueError):
+            coach.write_kovaaks_playlist_and_prescription(
+                "coach_state", "focus", items, playlists_dirs=[str(self.root / "state/../state")]
+            )
+        self.assertFalse(self.ledger.exists())
+
     def test_playlist_name_guard_on_old_and_new_python(self):
         coach._validate_playlist_name("Aim Practice 03")
-        for name in ("CON", "nul.txt", "CON .txt", "COM1", "COM¹", "LPT²", "LPT³.json", "A/B", "A\\B", "x:y", "bad.", "..", "trailing "):
+        for name in ("CON", "nul.txt", "CON .txt", "COM1", "COM¹", "COM² .txt", "COM³",
+                     "LPT¹", "LPT²", "LPT³.json", "A/B", "A\\B", "x:y", "bad.", "..", "trailing "):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 coach._validate_playlist_name(name)

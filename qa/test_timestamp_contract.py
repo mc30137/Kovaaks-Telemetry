@@ -43,9 +43,7 @@ class TimestampContractTests(unittest.TestCase):
         self.assertLessEqual(len(cases), 64)
         for case in cases:
             with self.subTest(case_id=case["id"]):
-                res = mcp._report_start_ms(case["input"])
-                normalized = res if res is not None and res >= 0 else None
-                self.assertEqual(normalized, case["report_ms"])
+                self.assertEqual(mcp._report_start_ms(case["input"]), case["report_ms"])
 
     def test_ac_brief_timestamp_matches_fixture(self):
         for case in load_fixture("timestamps_v1.json")["cases"]:
@@ -54,10 +52,12 @@ class TimestampContractTests(unittest.TestCase):
                     ac_brief._route3_ts_to_epoch_ms(case["input"]), case["report_ms"]
                 )
 
-    def test_ac_brief_timestamp_rejects_bool(self):
-        for value in (True, False):
-            with self.subTest(value=value):
-                self.assertIsNone(ac_brief._route3_ts_to_epoch_ms(value))
+    def test_numeric_timestamp_bounds(self):
+        for parse in (mcp._report_start_ms, ac_brief._route3_ts_to_epoch_ms):
+            for value in (True, False, -1, 2**64, float("inf"), float("nan")):
+                with self.subTest(parser=parse.__name__, value=value):
+                    self.assertIsNone(parse(value))
+            self.assertEqual(parse(2**64 - 1), 2**64 - 1)
 
     def test_ac_brief_local_time_iso(self):
         for iso, expected in (
@@ -156,6 +156,40 @@ class TimestampContractTests(unittest.TestCase):
                             ))
                             self.assertEqual("Miss#1" in brief, case["accepted"])
                             self.assertEqual("已忽略" in brief, not case["accepted"])
+
+    def test_all_hit_legacy_l2_pacing_matches_mcp_including_boundary_events(self):
+        case = load_fixture("replay_identity_v1.json")["cases"][0]
+        report = {
+            "session_meta": {"scenario_name": case["scenario_name"], "timestamp_utc": case["timestamp_utc"]},
+            "replay_file": case["replay_file"],
+        }
+        replay = build_sidecar(case["sidecar"])
+        replay.update(
+            duration_ms=4000,
+            target_catalog=[{"target_uid": 1, "anchor_pos_cm": [500, 0, 0], "radius_cm": 45}],
+            frames=[[8, 0, i % 25, 1, [1], []] for i in range(500)],
+            events=[{"event_kind": 1, "t_offset_ms": t, "target_uid": 1} for t in (8, 2000, 4000)],
+        )
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, KOVAAKS_REPLAY_TIER_EXPLICIT="L2"):
+            folder = Path(tmp)
+            (folder / report["replay_file"]).write_text(json.dumps(replay), encoding="utf-8")
+            for beam in (False, True):
+                with self.subTest(beam=beam):
+                    report["is_beam_tracking_session"] = beam
+                    lines = ac_brief._render_route3_telemetry_section(str(folder / "main.json"), report)
+                    header = next(line.strip() for line in lines if line.strip().startswith("window_s,"))
+                    columns = header.split(",")
+                    rows = [line.strip() for line in lines if line.strip().startswith(("0-2s,", "2-4s,"))]
+                    self.assertEqual(len(rows), 2)
+                    expected = mcp._build_replay_ai_digest_py(replay, tier="L2", is_beam=beam)["pacing_2s_windows"]
+                    self.assertCountEqual(columns, expected[0].keys())
+                    self.assertEqual([row["hits"] for row in expected], [None, None] if beam else [1, 2])
+                    self.assertEqual(rows, [
+                        ",".join("NA" if row[key] is None else str(row[key]) for key in columns)
+                        for row in expected
+                    ])
+                    self.assertNotIn("Miss#", "\n".join(lines))
+                    self.assertNotIn("t_s,pitch_deg", "\n".join(lines))
 
     def test_malformed_legacy_replay_does_not_abort_the_report(self):
         case = load_fixture("replay_identity_v1.json")["cases"][0]
