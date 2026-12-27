@@ -2294,3 +2294,204 @@
 
         let _ = fs::remove_dir_all(&save_dir);
     }
+
+// Rating V2 remains a consumer of the objective contract. Exercise the real
+// disk exporters under a private staging directory, including the replay DTO.
+mod rating_engine_isolation {
+    use super::*;
+    use crate::gui::rating_engine::History;
+    use crate::types::{ReplayFrameTuple, SensitivityMeta, ShotEventRecord};
+
+    const FORBIDDEN: &[&str] = &[
+        "overall_score", "overall_grade", "rating", "rating_v2", "ability_scores",
+        "ability_confidence", "ability_estimate", "effective_days", "ci95",
+        "tension_index", "segment_tension", "hand_tension", "sweet_spot", "optimal_cm",
+        "optimal_cm_per_360", "recommended_band_cm", "kinematic_loss", "pivot_fault_detected",
+        "quad_a", "quad_b", "quad_c", "sens_recommendation", "score_preview",
+        "score_items", "coach_feedback", "recommended_sens", "next_session_goal",
+        "local_insights", "in_app_score", "评分", "甜点", "推荐",
+    ];
+
+    fn objective(value: &Value) {
+        match value {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    assert!(!FORBIDDEN.contains(&key.as_str()), "unexpected field {key}");
+                    objective(child);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(objective),
+            Value::String(text) => {
+                assert!(!text.contains("V2_INJECTED"));
+                for key in FORBIDDEN {
+                    assert!(!text.contains(&format!("\"{key}\":")), "embedded {key}");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn read(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn fixture(entry: &SessionSummaryEntry) -> AiCoachSessionReport {
+        let mut report: AiCoachSessionReport = serde_json::from_value(read(&entry.path)).unwrap();
+        report.session_meta.scenario_hash.clone_from(&entry.scenario_hash);
+        let ic = &mut report.session_meta.integrity_check;
+        ic.official_score = 123.5;
+        ic.official_shots_fired = 100;
+        ic.telemetry_shots_fired = 100;
+        ic.official_shots_hit = 80;
+        ic.telemetry_shots_hit = 80;
+        report.overall_summary.accuracy_pct = 80.;
+        report.session_meta.sensitivity = Some(SensitivityMeta {
+            cm_per_360: 32., empirical_cm_per_360: 31.5, ..Default::default()
+        });
+        report.tracking_analysis.applicable = true;
+        report.tracking_analysis.velocity_gain_p25_p75 = Some([0., 0.]);
+        report.flick_kinetics.total_flicks_analyzed = 40;
+        report.flick_kinetics.avg_flick_angle_deg = 4.;
+        report.flick_kinetics.initial_landing_classification_pct.on_target_initial = 100.;
+        report.shot_events = vec![ShotEventRecord {
+            flick_angle_deg: 4., landing_ratio: 0.875, ..Default::default()
+        }; 40];
+        report.intra_run_fatigue_segments.push(Default::default());
+        fs::write(&entry.path, serde_json::to_vec(&report).unwrap()).unwrap();
+        let replay = SessionReplayData {
+            scenario_name: entry.scenario_name.clone(),
+            session_start_utc_ms: crate::gui::data::parse_timestamp_utc_to_epoch_ms(&entry.timestamp_utc).unwrap() as i64,
+            duration_ms: 60_000,
+            frames: vec![
+                ReplayFrameTuple(0, 0, 0, 0, vec![], vec![]),
+                ReplayFrameTuple(60_000, 0, 0, 0, vec![], vec![]),
+            ],
+            ..Default::default()
+        };
+        let mut data = serde_json::to_value(replay).unwrap();
+        data["score_preview"] = serde_json::json!([{"rating_v2":"V2_INJECTED"}]);
+        fs::write(entry.path.with_extension("replay.json"), serde_json::to_vec(&data).unwrap()).unwrap();
+        report
+    }
+
+    // E08: preserve legitimate zeros and physical measurements at every tier.
+    fn measurements(v: &Value) {
+        objective(v);
+        assert_eq!(v["session_meta"]["integrity_check"]["official_score"], 123.5);
+        assert_eq!(v["session_meta"]["sensitivity"]["cm_per_360"], 32.);
+        assert_eq!(v["session_meta"]["sensitivity"]["empirical_cm_per_360"], 31.5);
+        assert_eq!(v["tracking_analysis"]["velocity_gain_mean"], 0.);
+        assert_eq!(v["tracking_analysis"]["velocity_gain_p25_p75"], serde_json::json!([0.,0.]));
+    }
+
+    fn exports(dir: &Path, entry: &SessionSummaryEntry) -> Vec<Value> {
+        use AiReplayDetailTier::*;
+        let mut snapshots = Vec::new();
+        for tier in [Tier1Summary, Tier2KeyReplay, Tier3FullTrajectory] {
+            let root = export_sessions_to_ai_coach_with_tier(dir, &[entry], tier, UiLang::En).unwrap().target_dir;
+            let path = root.join(canonical_session_key(entry));
+            let local = read(&path);
+            measurements(&local);
+            match tier {
+                Tier1Summary => assert_eq!(local["replay_digest_status"], "omitted_tier1"),
+                Tier2KeyReplay => assert_eq!(local["replay_digest_status"], "embedded"),
+                Tier3FullTrajectory => {
+                    assert_eq!(local["replay_digest_status"], "embedded_with_sidecar");
+                    let replay = read(&path.with_extension("replay.json"));
+                    objective(&replay);
+                    assert_eq!(replay["frames"].as_array().unwrap().len(), 2);
+                    snapshots.push(replay);
+                }
+            }
+            if tier != Tier1Summary {
+                assert!(!local["replay_ai_digest"].as_str().unwrap().is_empty());
+                let csv = local["shot_events_compact_csv"].as_str().unwrap();
+                assert!(csv.lines().any(|line| line.split(',').nth(13) == Some("0.88")));
+            }
+            snapshots.push(local);
+            let web = export_sessions_for_web_ai_with_tier(
+                dir, &[entry], WebAiExportFormat::CombinedJson, tier, UiLang::En,
+            ).unwrap();
+            let mut bundle = read(&web.output_file);
+            objective(&bundle);
+            measurements(&bundle["sessions"][0]);
+            // The envelope records wall time independently of the report.
+            assert!(bundle.as_object_mut().unwrap().remove("exported_at_utc").is_some());
+            snapshots.push(bundle);
+        }
+        snapshots
+    }
+
+    #[test]
+    fn e01_e02_e03_e04_e05_e08_e09_objective_payloads_ignore_changed_rating_parameters() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-rating-isolation-").unwrap();
+        let entry = mk_entry(tmp.path(), "2026-11-28", "run.json", "Tile Frenzy");
+        let report = fixture(&entry);
+        let source = read(&entry.path);
+        measurements(&source);
+        assert_eq!(source["shot_events"][0]["landing_ratio"], 0.875);
+        let mut history = History::default();
+        for d in 0..7 {
+            for i in 0..3 {
+                let mut run = report.clone();
+                run.session_meta.timestamp_utc = format!("2026-11-{:02}T12:0{i}:00Z", 22+d);
+                if d == 6 {
+                    run.session_meta.integrity_check.telemetry_shots_hit = 96;
+                    run.session_meta.integrity_check.official_shots_hit = 96;
+                    run.overall_summary.accuracy_pct = 96.;
+                }
+                history.push(&run);
+            }
+        }
+        let rate = |half_life| history.evaluate(None, half_life, || false).unwrap().axes[0].score.unwrap();
+        let old_score = rate(28.);
+        let before = exports(tmp.path(), &entry);
+        assert_ne!(old_score, rate(1.));
+        assert_eq!(before, exports(tmp.path(), &entry));
+        assert_eq!(source, read(&entry.path));
+        assert_eq!(source, serde_json::to_value(report).unwrap());
+    }
+
+    #[test]
+    fn e07_nested_injection_in_shot_dto_and_recursive_legacy_fields() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-rating-inject-").unwrap();
+        let entry = mk_entry(tmp.path(), "2026-11-28", "run.json", "Tile Frenzy");
+        fixture(&entry);
+        let mut raw = read(&entry.path);
+        raw["shot_events"][0]["annotations"] = serde_json::json!([
+            [{"rating_v2":"V2_INJECTED", "ability_scores":[99], "sweet_spot":35, "recommended_band_cm":[30,40]}]
+        ]);
+        raw["intra_run_fatigue_segments"][0]["overall_score"] = Value::from("V2_INJECTED");
+        raw["intra_run_fatigue_segments"][0]["hand_tension"] = Value::from("V2_INJECTED");
+        fs::write(&entry.path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        exports(tmp.path(), &entry);
+    }
+
+    #[test]
+    fn e07_main_report_dto_rejects_unknown_nested_scores() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-rating-dto-").unwrap();
+        let entry = mk_entry(tmp.path(), "2026-11-28", "run.json", "Tile Frenzy");
+        fixture(&entry);
+        let original = read(&entry.path);
+        let mut injected = original.clone();
+        for &key in FORBIDDEN {
+            injected["intra_run_fatigue_segments"][0][key] = Value::from("V2_INJECTED");
+        }
+        let typed: AiCoachSessionReport = serde_json::from_value(injected).unwrap();
+        assert_eq!(serde_json::to_value(typed).unwrap(), original);
+    }
+
+    // This additional adversarial case bypasses the typed report writer. Unlike
+    // shot_events, fatigue segments are copied directly out of the raw Value.
+    // Keep a runnable reproducer until the export implementation can be changed.
+    #[test]
+    fn e07_raw_fatigue_extension_must_not_bypass_the_report_dto() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-rating-raw-").unwrap();
+        let entry = mk_entry(tmp.path(), "2026-11-28", "run.json", "Tile Frenzy");
+        fixture(&entry);
+        let mut raw = read(&entry.path);
+        raw["intra_run_fatigue_segments"][0]["rating_v2"] = Value::from("V2_INJECTED");
+        fs::write(&entry.path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        exports(tmp.path(), &entry);
+    }
+}

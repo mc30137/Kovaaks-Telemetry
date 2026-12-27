@@ -6,7 +6,6 @@ mod filters;
 mod model;
 mod results;
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,9 +15,9 @@ use eframe::egui::{
 };
 
 use crate::gui::data::{
-    collect_available_scenarios_by_recency, is_backfill_coordinate_system,
-    is_synthetic_scenario_hash, SessionSummaryEntry,
+    collect_available_scenarios_by_recency, SessionSummaryEntry,
 };
+use crate::gui::rating_engine::{AbilityAxis, EstimateStatus, RatingViewModel, complete as is_rating_eligible_report};
 use crate::gui::html_report::export_html_report_to_dir;
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::local_insights::{
@@ -47,10 +46,7 @@ pub(crate) enum RatingTimeScope {
     AllTime,
 }
 
-/// 单局评分缓存键：`(文件路径, 修改时间戳, 语言索引, 握法, 备用cm360*100)`
-type RatingCacheKey = (PathBuf, u64, u8, String, i64);
-
-/// 评分页面交互状态与惰性单局评分缓存（由主应用持久化保留）
+/// 评分页面交互状态与周期评分后台任务。
 #[derive(Debug, Default)]
 pub(crate) struct RatingUiState {
     pub scope: RatingTimeScope,
@@ -64,14 +60,15 @@ pub(crate) struct RatingUiState {
     pub show_tension_segments: bool,
     /// 瞄准常识白话速览卡片展开状态（默认收起保持首屏简洁）
     pub show_aim_guide: bool,
-    /// 多局周期聚合用的单局评分缓存（避免重复读取 JSON 文件）
-    insights_cache: HashMap<RatingCacheKey, Option<LocalSessionInsights>>,
+    generation: u64,
+    job: Option<model::Job>,
 }
 
 impl RatingUiState {
-    /// 清空已缓存的单局评分（切换数据目录或强制刷新时调用）
+    /// 切换数据目录或强制刷新时，取消旧任务并清空结果。
     pub(crate) fn clear_cache(&mut self) {
-        self.insights_cache.clear();
+        self.generation = self.generation.wrapping_add(1);
+        self.job = None;
     }
 }
 
@@ -99,17 +96,6 @@ pub(crate) fn resolve_rating_date_range(
 /// 判断单局摘要是否满足评分准入口径（仅完整 3D 遥测局，排除空局/缺帧/回填/合成演示）。
 fn is_rating_eligible_summary(s: &SessionSummaryEntry) -> bool {
     !s.is_empty_run && !s.is_incomplete && !s.had_pause && !s.is_backfill && !s.is_synthetic
-}
-
-/// 判断单局完整报告是否满足评分准入口径（排除空局、缺帧、回填与合成局）。
-fn is_rating_eligible_report(rep: &AiCoachSessionReport) -> bool {
-    let ic = &rep.session_meta.integrity_check;
-    let is_empty = ic.official_shots_fired.max(ic.telemetry_shots_fired) == 0;
-    !is_empty
-        && !ic.incomplete_frame_data
-        && !ic.frame_analysis_unavailable()
-        && !is_backfill_coordinate_system(&rep.accuracy_heatmap.coordinate_system)
-        && !is_synthetic_scenario_hash(&rep.session_meta.scenario_hash)
 }
 
 /// 根据周期和训练项目筛选评分候选对局（自动剔除空局、缺帧、回填与合成局）
@@ -227,6 +213,7 @@ pub(crate) fn render_rating_page(
 
                     // 根据评估模式准备用于展示的 Insights 与 Hero 摘要
                     let single_insights = if rating_state.scope == RatingTimeScope::SingleSession {
+                        rating_state.job = None;
                         current_report
                             .filter(|r| is_rating_eligible_report(r))
                             .map(|rep| {
@@ -373,13 +360,21 @@ pub(crate) fn render_rating_page(
                             current_report,
                             single_insights,
                             sessions,
-                            fallback_sens,
+                            directory: data_save_dir,
                             grip_key,
                             today_days,
                         },
                     );
 
-                    let Some((ref ins, ref hero)) = resolved else {
+                    let Some((ref ins, ref hero, ref view)) = resolved else {
+                        if model::pending(rating_state) {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(tr(lang, "正在离线计算个人基准和置信区间…", "Computing personal baselines and intervals offline…"));
+                            });
+                            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                            return;
+                        }
                         let empty_title = if rating_state.scope == RatingTimeScope::SingleSession {
                             tr(lang, "等待有效对局数据", "Waiting for Session Data")
                         } else {
@@ -424,6 +419,8 @@ pub(crate) fn render_rating_page(
                         results::RatingResults {
                             ins,
                             hero,
+                            view,
+                            single: rating_state.scope == RatingTimeScope::SingleSession,
                             review: replay.zip(current_report)
                                 .filter(|_| rating_state.scope == RatingTimeScope::SingleSession),
                         },
@@ -923,15 +920,39 @@ fn draw_aim_basics_card(ui: &mut egui::Ui, lang: UiLang, expanded: &mut bool) {
     });
 }
 
-fn draw_score_ring(ui: &mut egui::Ui, score: u8, grade: &str) {
+fn ability_color(score: Option<f64>) -> Color32 {
+    match score {
+        None => palette::TEXT_MUTED,
+        Some(s) if s >= 65. => palette::GREEN,
+        Some(s) if s < 35. => palette::AMBER,
+        _ => palette::accent(),
+    }
+}
+
+fn axis_name(axis: AbilityAxis, lang: UiLang) -> &'static str {
+    match axis {
+        AbilityAxis::StaticClick => tr(lang, "静态点击", "Static"),
+        AbilityAxis::DynamicClick => tr(lang, "动态点击", "Dynamic"),
+        AbilityAxis::PrecisionTracking => tr(lang, "精准跟枪", "Precision"),
+        AbilityAxis::ReactiveTracking => tr(lang, "反应跟枪", "Reactive"),
+        AbilityAxis::DiscreteSwitch => tr(lang, "离散转火", "Switch"),
+        AbilityAxis::BeamSwitch => tr(lang, "持续转火", "Beam switch"),
+    }
+}
+
+fn draw_score_ring(ui: &mut egui::Ui, score: Option<f64>, grade: &str) {
     let size = 104.0;
     let (resp, painter) = ui.allocate_painter(Vec2::splat(size), Sense::hover());
     let center = resp.rect.center();
     let radius = 42.0;
-    let col = score_accent(score);
+    let col = ability_color(score);
 
     painter.circle_stroke(center, radius, Stroke::new(7.5, palette::BG_CARD_ALT));
-    let frac = (score as f32 / 100.0).clamp(0.03, 1.0);
+    let Some(score) = score else {
+        painter.text(center, Align2::CENTER_CENTER, "—", FontId::proportional(26.0), col);
+        return;
+    };
+    let frac = (score as f32 / 100.0).clamp(0.0, 1.0);
     let steps = 64usize;
     let max_step = ((steps as f32) * frac).round().max(1.0) as usize;
     let mut arc_pts = Vec::with_capacity(max_step + 1);
@@ -947,7 +968,7 @@ fn draw_score_ring(ui: &mut egui::Ui, score: u8, grade: &str) {
     painter.text(
         Pos2::new(center.x, center.y - 6.0),
         Align2::CENTER_CENTER,
-        format!("{}", score),
+        format!("{score:.0}"),
         crate::gui::theme::semibold_font(ui.ctx(), 26.0),
         palette::TEXT_PRIMARY,
     );
@@ -1009,7 +1030,7 @@ fn render_rating_pair_card(
     });
 }
 
-fn draw_radar_canvas(ui: &mut egui::Ui, insights: &LocalSessionInsights, lang: UiLang) {
+fn draw_radar_canvas(ui: &mut egui::Ui, view: &RatingViewModel, lang: UiLang) {
     let w = ui.available_width().max(240.0);
     let h = 218.0;
     let (resp, painter) = ui.allocate_painter(Vec2::new(w, h), Sense::hover());
@@ -1019,22 +1040,7 @@ fn draw_radar_canvas(ui: &mut egui::Ui, insights: &LocalSessionInsights, lang: U
 
     let center = rect.center();
     let r_max = (h * 0.34).min(w * 0.28);
-    let n = insights.dimensions.len();
-    if n < 3 {
-        painter.text(
-            center,
-            Align2::CENTER_CENTER,
-            tr(
-                lang,
-                "有效分项不足三项，详见下方。",
-                "Fewer than 3 axes. See details below.",
-            ),
-            FontId::proportional(12.0),
-            palette::TEXT_SECONDARY,
-        );
-        return;
-    }
-
+    let n = view.axes.len();
     for ring in [0.25_f32, 0.50, 0.75, 1.0] {
         let pts: Vec<Pos2> = (0..n)
             .map(|i| {
@@ -1052,49 +1058,32 @@ fn draw_radar_canvas(ui: &mut egui::Ui, insights: &LocalSessionInsights, lang: U
         ));
     }
 
-    let mut data_pts = Vec::with_capacity(n);
-    for (i, dim) in insights.dimensions.iter().enumerate() {
-        let ang = -std::f32::consts::FRAC_PI_2
-            + (i as f32) * std::f32::consts::TAU / (n as f32);
-        let axis_end = Pos2::new(center.x + r_max * ang.cos(), center.y + r_max * ang.sin());
-        painter.line_segment(
-            [center, axis_end],
-            Stroke::new(1.0, palette::AXIS_LINE),
-        );
-        let ratio = (dim.score as f32 / 100.0).clamp(0.08, 1.0);
-        data_pts.push(Pos2::new(
-            center.x + r_max * ratio * ang.cos(),
-            center.y + r_max * ratio * ang.sin(),
-        ));
-
-        let lbl_pos = Pos2::new(
-            center.x + (r_max + 22.0) * ang.cos(),
-            center.y + (r_max + 16.0) * ang.sin(),
-        );
-        painter.text(
-            lbl_pos,
-            Align2::CENTER_CENTER,
-            format!("{} {}", dim.name, dim.score),
-            FontId::proportional(10.5),
-            palette::TEXT_SECONDARY,
-        );
+    let mut points = [None; 6];
+    for (i, axis) in view.axes.iter().enumerate() {
+        let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / n as f32;
+        let dir = Vec2::angled(angle);
+        let edge = center + dir * r_max;
+        let color = ability_color(axis.score);
+        let label = if let Some(score) = axis.score {
+            painter.line_segment([center, edge], Stroke::new(1., palette::AXIS_LINE));
+            points[i] = Some(center + dir * (r_max * score as f32 / 100.));
+            format!("{score:.0}")
+        } else {
+            painter.extend(egui::Shape::dashed_line(&[center, edge], Stroke::new(1., color), 4., 4.));
+            "—".to_owned()
+        };
+        painter.text(center + dir * (r_max + 17.), Align2::CENTER_CENTER,
+            format!("{} {label}", axis_name(axis.axis, lang)), FontId::proportional(10.5), color);
     }
-
-    painter.add(egui::Shape::convex_polygon(
-        data_pts.clone(),
-        palette::accent_soft(56),
-        Stroke::new(2.0, palette::accent()),
-    ));
-    for pt in data_pts {
-        painter.circle_filled(pt, 3.2, palette::accent());
+    for i in 0..n {
+        if let Some(p) = points[i] {
+            if let Some(next) = points[(i + 1) % n] {
+                painter.add(egui::Shape::convex_polygon(vec![center, p, next], palette::accent_soft(56), Stroke::NONE));
+                painter.line_segment([p, next], Stroke::new(2., palette::accent()));
+            }
+            painter.circle_filled(p, 3.2, palette::accent());
+        }
     }
-    painter.text(
-        Pos2::new(rect.min.x + 10.0, rect.min.y + 8.0),
-        Align2::LEFT_TOP,
-        tr(lang, "无样本分项不计分", "Unmeasured axes excluded"),
-        FontId::proportional(10.5),
-        palette::TEXT_MUTED,
-    );
 }
 
 
