@@ -21,8 +21,38 @@ pub(super) fn now_iso8601_utc() -> String {
 /// - `analyzed` 为字符串值对象 `{ "<key>": "summary" }` 或布尔标记 `{ "<key>": true }`；
 /// - `analyzed` 或 `analyzed_files` 为字符串数组 `["2026-11-28/foo.json", "foo.json"]`。
 pub fn load_coach_state(ai_coach_dir: &Path) -> CoachStateFile {
-    // 浏览时保留磁盘扫描兜底，但写入必须经过严格读取，不能把损坏的账本当作空账本。
-    coach_state_from_ledger(ai_coach_dir, read_coach_ledger(ai_coach_dir).ok().flatten())
+    let manifest = read_manifest_for_write(&ai_coach_dir.join("exported_sessions/manifest.json"));
+    // 副本、账本、清单依次发布。有清单的工作区必须三者齐全，才从待选队列移除。
+    // 没有清单的旧工作区仍按磁盘恢复；显式写入时也保留可恢复的手工副本。
+    let recover_unindexed = manifest.as_ref().is_ok_and(|m| m.get("sessions").is_none());
+    let mut state = coach_state_from_ledger(
+        ai_coach_dir, read_coach_ledger(ai_coach_dir).ok().flatten(), recover_unindexed,
+    );
+    let Ok(manifest) = manifest else {
+        state.exported.clear(); // 清单不可读不冒充提交成功，也不动既有分析历史与磁盘文件。
+        return state;
+    };
+    if let Some(rows) = manifest.get("sessions").and_then(Value::as_array) {
+        let committed: BTreeMap<_, _> = rows.iter().filter_map(|row| {
+            let key = ["exported_rel_path", "session_key", "file"].iter()
+                .filter_map(|field| row.get(*field).and_then(Value::as_str))
+                .chain(row.as_str())
+                .find(|key| !key.trim().is_empty())?;
+            Some((normalize_key(key), row))
+        }).collect();
+        let committed = LedgerLookup::new(&committed);
+        state.exported.retain(|key, rec| {
+            let row = committed.get(key).or_else(|| committed.get(&rec.exported_rel_path));
+            row.is_some_and(|row| {
+                // 重导同一局升级档位时，旧清单行也不能充当新提交的收据。
+                row.get("replay_tier").and_then(Value::as_str).zip(rec.replay_tier.as_deref())
+                    .is_none_or(|(a, b)| a == b)
+                    && row.get("exported_at").and_then(Value::as_str)
+                        .is_none_or(|at| rec.exported_at.is_empty() || rec.exported_at == at)
+            })
+        });
+    }
+    state
 }
 
 pub(super) fn read_coach_ledger(ai_coach_dir: &Path) -> Result<Option<Value>, String> {
@@ -112,7 +142,7 @@ pub(super) fn coach_state_for_write(ai_coach_dir: &Path) -> Result<CoachStateFil
     let manifest_path = ai_coach_dir.join("exported_sessions/manifest.json");
     let manifest = read_manifest_for_write(&manifest_path)?;
     protect_custom_manifest(&manifest_path, &manifest)?;
-    Ok(coach_state_from_ledger(ai_coach_dir, value))
+    Ok(coach_state_from_ledger(ai_coach_dir, value, true))
 }
 
 fn read_manifest_for_write(path: &Path) -> Result<Value, String> {
@@ -361,7 +391,11 @@ pub(super) fn write_preserved_coach_state(
     .map_err(|e| format!("写入教练账本失败: {e}"))
 }
 
-pub(super) fn coach_state_from_ledger(ai_coach_dir: &Path, value: Option<Value>) -> CoachStateFile {
+fn coach_state_from_ledger(
+    ai_coach_dir: &Path,
+    value: Option<Value>,
+    recover_unindexed: bool,
+) -> CoachStateFile {
     let mut state = CoachStateFile {
         schema_version: 1,
         ..Default::default()
@@ -426,7 +460,7 @@ pub(super) fn coach_state_from_ledger(ai_coach_dir: &Path, value: Option<Value>)
 
     // 额外扫描 `exported_sessions/` 磁盘文件，确保手动拷贝或旧版本导出也能被识别为「已导出」
     let exported_root = ai_coach_dir.join("exported_sessions");
-    let on_disk = scan_exported_files_into_state(&exported_root, &exported_root, 0, &mut state);
+    let on_disk = scan_exported_files_into_state(&exported_root, &exported_root, 0, &mut state, recover_unindexed);
 
     // 账本与磁盘对账：导出副本已被清理（例如存储页「清空导出与简报」只删文件、保留 state/）的
     // 条目必须剔除，否则界面会把「文件已不存在」的对局继续显示为「已导出」，本地 Agent 也读不到文件。
@@ -513,6 +547,7 @@ pub(super) fn scan_exported_files_into_state(
     dir: &Path,
     depth: u8,
     state: &mut CoachStateFile,
+    recover_unindexed: bool,
 ) -> BTreeSet<String> {
     let mut on_disk: BTreeSet<String> = BTreeSet::new();
     let Ok(rd) = fs::read_dir(dir) else {
@@ -521,7 +556,7 @@ pub(super) fn scan_exported_files_into_state(
     for ent in rd.flatten() {
         let p = ent.path();
         if p.is_dir() && depth < 2 {
-            on_disk.extend(scan_exported_files_into_state(root, &p, depth + 1, state));
+            on_disk.extend(scan_exported_files_into_state(root, &p, depth + 1, state, recover_unindexed));
         } else if p.is_file() {
             let file_name = p
                 .file_name()
@@ -539,7 +574,7 @@ pub(super) fn scan_exported_files_into_state(
                 on_disk.insert(rel_key.clone());
                 on_disk.insert(file_name.clone());
                 let bare_exists = state.exported.contains_key(&file_name);
-                if !state.exported.contains_key(&rel_key) && !bare_exists {
+                if recover_unindexed && !state.exported.contains_key(&rel_key) && !bare_exists {
                     state.exported.insert(
                         rel_key.clone(),
                         ExportedRecord {

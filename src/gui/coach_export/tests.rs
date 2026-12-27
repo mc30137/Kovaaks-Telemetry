@@ -294,6 +294,69 @@
         let _ = fs::remove_dir_all(&save_dir);
     }
 
+    // 模拟关机后看到的两种持久状态。日期不同、文件同名，不能借用另一天的清单行。
+    #[test]
+    fn partial_export_stays_selectable_until_one_click_retry_reconciles_indexes() {
+        for (ledger_was_written, manifest_was_written) in [(false, false), (true, false), (false, true)] {
+            let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-incomplete-export-").unwrap();
+            let first = mk_entry(tmp.path(), "2026-11-27", "run.json", "Pasu");
+            let next = mk_entry(tmp.path(), "2026-11-28", "run.json", "Pasu");
+            let original = fs::read(&next.path).unwrap();
+            let coach = ai_coach_dir_for_save_dir(tmp.path());
+            let manifest = coach.join("exported_sessions/manifest.json");
+            let ledger = coach.join("state/coach_state.json");
+            export_sessions_to_ai_coach(tmp.path(), &[&first]).unwrap();
+            let old_manifest = fs::read(&manifest).unwrap();
+            let old_ledger = fs::read(&ledger).unwrap();
+            export_sessions_to_ai_coach(tmp.path(), &[&next]).unwrap();
+            if !manifest_was_written {
+                fs::write(&manifest, old_manifest).unwrap();
+            }
+            if !ledger_was_written {
+                fs::write(&ledger, old_ledger).unwrap();
+            }
+            assert!(coach.join("exported_sessions").join(canonical_session_key(&next)).is_file());
+            let state = load_coach_state(&coach);
+            let index = CoachSessionIndex::new(&state);
+            assert_eq!(index.status(&first), CoachSessionStatus::Exported);
+            let retry: Vec<_> = [&first, &next].into_iter().filter(|s| index.is_pending(s)).collect();
+            assert_eq!(retry.len(), 1);
+            assert_eq!(canonical_session_key(retry[0]), canonical_session_key(&next));
+            export_sessions_to_ai_coach(tmp.path(), &retry).unwrap();
+            let state = load_coach_state(&coach);
+            assert!(!CoachSessionIndex::new(&state).is_pending(&next));
+            let rows: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            assert_eq!(rows["sessions"].as_array().unwrap().len(), 2);
+            assert_eq!(state.exported.len(), 2);
+            assert_eq!(fs::read(&next.path).unwrap(), original);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn denied_metadata_replace_does_not_hide_a_retryable_export() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        for blocked in ["state/coach_state.json", "exported_sessions/manifest.json"] {
+            let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-denied-export-").unwrap();
+            let entry = mk_entry(tmp.path(), "2026-11-28", "run.json", "Pasu");
+            let original = fs::read(&entry.path).unwrap();
+            scaffold_ai_coach_workspace(tmp.path()).unwrap();
+            let coach = ai_coach_dir_for_save_dir(tmp.path());
+            // 保留读写共享但拒绝删除共享，故读取与原子写暂存成功，替换指定目标必失败。
+            let lock = fs::OpenOptions::new().read(true).share_mode(3).open(coach.join(blocked)).unwrap();
+            let err = export_sessions_to_ai_coach(tmp.path(), &[&entry]).unwrap_err();
+            assert!(err.contains(if blocked.starts_with("state/") { "账本" } else { "manifest.json" }), "{err}");
+            assert!(CoachSessionIndex::new(&load_coach_state(&coach)).is_pending(&entry));
+            drop(lock);
+            assert_eq!(export_sessions_to_ai_coach(tmp.path(), &[&entry]).unwrap().exported_count, 1);
+            let state = load_coach_state(&coach);
+            assert_eq!(CoachSessionIndex::new(&state).status(&entry), CoachSessionStatus::Exported);
+            assert_eq!(state.exported.len(), 1);
+            assert_eq!(fs::read(&entry.path).unwrap(), original);
+        }
+    }
+
     #[test]
     fn test_export_batch_and_one_click_unexported_skips_exported_and_analyzed() {
         let save_dir = temp_dir_for_test("export");
