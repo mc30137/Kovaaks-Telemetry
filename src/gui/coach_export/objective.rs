@@ -24,20 +24,20 @@ pub fn web_ai_exports_dir_for_save_dir(save_dir: &Path) -> PathBuf {
 pub(super) fn web_ai_coach_prompt_text(lang: UiLang) -> &'static str {
     match lang {
         UiLang::Zh => concat!(
-            "请担任我的 KovaaK's 瞄准生物力学教练，严格只依据下方导出文件中的客观物理遥测指标与官方成绩进行分析（缺失数据请直说无法判断，严禁编造数值）。\n",
+            "请担任我的 KovaaK's 练枪教练，严格只依据下方导出文件中的客观遥测指标与官方成绩分析（缺数据直说看不出来，严禁编造数值）。\n",
             "分析规则：\n",
             "1. 跟靶分析适用时看在靶率、速度增益、折返延迟、稳态 RMSE 与平滑度。增益是同向角速度比，不能判断超前或滞后。增益为 0 且无四分位、折返延迟为 0 均表示缺少样本。光束局不看点击指标；光束转火看停火迟滞与平滑度，不把 0 击杀 TTK 当作缺陷。\n",
             "2. 非光束点击、动态点射或转火，即使有跟靶段，仍应分析反应时间四段漏斗（TTFM / 主拉枪 / 微调 / 扳机确认）、首落点一步到位率/过冲率/不足率、点击前 12ms 牵拉方向与幅度、路径效率与五环/四象限落点重心。\n",
             "3. 坐标系与字段口径防护：若 `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`，说明无 3D 靶点坐标，请勿解读五环、四象限或质心；`raw_input_rate_hz = 0` 仅表示 RawInput 静止或未计数，连续光束跟靶局中 `shot_events` 为空属正常协议口径，均不代表数据损坏。\n",
-            "4. 先简短说表现、主要问题、下一局怎么练，可靠进步可主动指出；依据数据区分观测、关联、机制假设与因果，连续帧非独立实验，缺证不强下结论。用户追问再展开，不自主升级深度研究。"
+            "4. 内部分析保持严谨（区分直接观测、关联、机制假设与因果，连续帧非独立实验，不臆断未测心理或肌肉紧张），但面向我默认说大白话，像真人教练聊天而非论文汇报：优先讲发现了什么、意味着什么、下一局怎么练，只带少数有帮助的关键数字，不堆公式、统计术语或原始缩写，有证据的进步可主动指出；不固定格式或字数，我追问细节再展开，不自行升级深度研究。"
         ),
         UiLang::En => concat!(
-            "Act as my KovaaK's aim biomechanics coach. Base your diagnosis strictly on the objective telemetry metrics and official scores below (never invent missing numbers).\n",
+            "Act as my KovaaK's aim coach. Base your analysis strictly on the objective telemetry metrics and official scores below (state clearly when data is missing; never invent numbers).\n",
             "Rules:\n",
             "1. Where tracking applies, analyze On-Target %, Velocity Gain (speed ratio, not lag or lead), Reversal Latency, RMSE and smoothness. Zero gain without quartiles and zero reversal latency mean no sample. Ignore click fields on beams; use stop delay and smoothness for beam switching. Do not treat zero-kill TTK as a flaw.\n",
             "2. On non-beam clicks or switches, even with tracking segments, analyze the 4-stage reaction funnel (TTFM / Primary Flick / Micro-Correction / Trigger Delay), initial landing (On-Target / Overshoot / Undershoot), pre-click 12ms pull drift & direction, path efficiency, and 5-ring / quadrant / centroid distributions.\n",
             "3. Coordinate & field guard: if `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`, ignore 3D rings, quadrants, and centroids; `raw_input_rate_hz = 0` only means RawInput was idle/uncounted, and empty `shot_events` on continuous beam runs is expected by schema (not file corruption).\n",
-            "4. Keep the default review brief: performance, main issue, concrete next drill. Note supported progress, distinguish observation, association, hypothesis and causality; consecutive frames are not independent trials. Do not infer unmeasured psychology or muscle tension. Expand on request only."
+            "4. Keep your analysis rigorous (distinguish observation, association, hypothesis, and causality; consecutive frames are not independent trials; do not infer unmeasured psychology or muscle tension), but talk to me in plain language like a real coach, not a research paper: lead with what you found, what it means, and what to practice next; share only numbers that help understanding or practice and avoid dumping formulas, statistical jargon, or raw abbreviations; note supported progress. Do not force a fixed template or length; expand technical details only if asked, and do not escalate to deep research on your own."
         ),
     }
 }
