@@ -151,8 +151,15 @@ class CoachReleaseTests(unittest.TestCase):
         second.entries = {"b": {"v": 456}}
         wait = threading.Barrier(2)
         real_replace = os.replace
+        started = set()
+        lock = threading.Lock()
         def sync_replace(src, dst):
-            wait.wait(5)
+            # 仅首次进入这道屏障；系统共享冲突后的有界重试不再等待已完成的写者。
+            with lock:
+                first_attempt = src not in started
+                started.add(src)
+            if first_attempt:
+                wait.wait(5)
             return real_replace(src, dst)
         with patch.object(os, "replace", side_effect=sync_replace), ThreadPoolExecutor(2) as pool:
             outcomes = [pool.submit(writer.save) for writer in (first, second)]
@@ -188,3 +195,69 @@ class CoachReleaseTests(unittest.TestCase):
         self.assertFalse(coach.read_coach_state()["analyzed"])
         self.assertEqual(self.cli("--exported", "--out", str(output))[0], 0)
         self.assertIn("Pasu", output.read_text(encoding="utf-8"))
+
+    def test_transient_windows_replace_error_retries_but_persistent_one_is_reported(self):
+        cache_path = self.root / "retry_cache.json"
+        cache = coach.sources.CacheIndex(str(cache_path))
+        cache.entries = {"unique": 456}
+        denied = PermissionError("sharing conflict")
+        denied.winerror = 5
+        actual_replace = os.replace
+        attempts = []
+        def transient(src, dst):
+            attempts.append(src)
+            if len(attempts) == 1:
+                raise denied
+            return actual_replace(src, dst)
+        with patch.object(os, "replace", side_effect=transient), patch.object(coach.sources.time, "sleep") as wait:
+            cache.save()
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(wait.call_count, 1)
+        self.assertFalse(cache.dirty)
+        old = cache_path.read_bytes()
+        cache.entries["unique"] = 999
+        cache.dirty = True
+        with patch.object(os, "replace", side_effect=denied) as replace, patch.object(coach.sources.time, "sleep") as wait, redirect_stderr(io.StringIO()) as err:
+            cache.save()
+        self.assertEqual(replace.call_count, 6)
+        self.assertAlmostEqual(sum(call.args[0] for call in wait.call_args_list), 0.31)
+        self.assertTrue(cache.dirty)
+        self.assertEqual(cache_path.read_bytes(), old)
+        self.assertIn("缓存", err.getvalue())
+        self.assertFalse(list(self.root.glob("*.tmp")))
+
+    def test_manifest_or_ledger_replace_failure_keeps_export_pending_and_retry_repairs(self):
+        (self.export / "2023-11-15").mkdir()
+        self.report("2023-11-15/round.json", START)
+        manifest = self.export / "manifest.json"
+        ledger = Path(coach.COACH_STATE_FILE)
+        original = {"schema_version": 1, "sessions": [
+            {"session_key": "2023-11-15/round.json", "exported_rel_path": "exported_sessions/2023-11-15/round.json",
+             "analyzed": False, "summary": "untouched", "personal_extra": 42}]}
+        original_bytes = json.dumps(original).encode("utf-8")
+        output = self.root / "out.md"
+        actual_replace = os.replace
+        for failed_target in (manifest, ledger):
+            with self.subTest(target=failed_target.name):
+                manifest.write_bytes(original_bytes)
+                ledger.unlink(missing_ok=True)
+                Path(coach.STATE_FILE).unlink(missing_ok=True)
+                def fail_one(src, dst):
+                    if Path(dst) == failed_target:
+                        raise PermissionError("simulated consumer lock")
+                    return actual_replace(src, dst)
+                with patch.object(os, "replace", side_effect=fail_one):
+                    with self.assertRaises(PermissionError):
+                        self.cli("--exported", "--out", str(output))
+                self.assertIn("Pasu", output.read_text(encoding="utf-8"))
+                self.assertFalse(coach.read_coach_state()["analyzed"])
+                self.assertEqual(manifest.read_bytes(), original_bytes)
+                # 交付过文件，不代表两索引已同步；普通重试应仍可再选中。
+                retry = self.root / "retry.md"
+                retry.unlink(missing_ok=True)
+                self.assertEqual(self.cli("--exported", "--out", str(retry))[0], 0)
+                self.assertIn("Pasu", retry.read_text(encoding="utf-8"))
+                self.assertTrue(coach.read_coach_state()["analyzed"])
+                row = json.loads(manifest.read_text(encoding="utf-8"))["sessions"][0]
+                self.assertTrue(row["analyzed"])
+                self.assertEqual(row["personal_extra"], 42)

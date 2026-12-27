@@ -1433,11 +1433,8 @@ def _mark_coach_state_analyzed(session_keys: List[str], summary: str) -> Tuple[i
         }
     st["updated_at"] = now_iso
     os.makedirs(os.path.dirname(COACH_STATE_FILE), exist_ok=True)
-    with ExitStack() as cleanup:
-        ledger_path = Path(COACH_STATE_FILE)
-        os.replace(_stage_json(ledger_path, st, cleanup), ledger_path)
-
-    # 同步回写 exported_sessions/manifest.json（若存在），保持清单状态与账本一致
+    # 先准备派生清单，最后才发布真正决定待办状态的 coach_state.json。
+    changed = False
     if isinstance(manifest, dict) and isinstance(manifest.get("sessions"), list):
         updates = {_ledger_key(k): analyzed_map[k] for k in cleaned}
         changed = False
@@ -1455,9 +1452,27 @@ def _mark_coach_state_analyzed(session_keys: List[str], summary: str) -> Tuple[i
                 changed = True
         if changed:
             manifest["updated_at"] = now_iso
-            with ExitStack() as cleanup:
-                path = Path(manifest_path)
-                os.replace(_stage_json(path, manifest, cleanup), path)
+
+    with ExitStack() as cleanup:
+        ledger_tmp = _stage_json(ledger_path, st, cleanup)
+        if changed:
+            # 两份新文件和恢复副本在第一次替换前全部写好；清单写失败不会消耗待办。
+            manifest_tmp = _stage_json(manifest_path, manifest, cleanup)
+            restore_tmp = _sibling_tmp(manifest_path, cleanup)
+            restore_tmp.write_bytes(manifest_path.read_bytes())
+            os.replace(manifest_tmp, manifest_path)
+            try:
+                os.replace(ledger_tmp, ledger_path)
+            except OSError:
+                # 账本失败时尽力恢复派生清单的原字节；若外部程序同时锁住清单，
+                # GUI/CLI 仍按未推进的权威账本筛选，普通重试可继续修复。
+                try:
+                    os.replace(restore_tmp, manifest_path)
+                except OSError as restore_error:
+                    print(f"恢复导出清单失败，请重试：{restore_error}", file=sys.stderr)
+                raise
+        else:
+            os.replace(ledger_tmp, ledger_path)
 
     return newly_marked, len(analyzed_map)
 
