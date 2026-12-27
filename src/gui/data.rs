@@ -586,17 +586,6 @@ fn visit_session_files(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // 保留无状态冷扫入口
-pub(crate) fn scan_sessions_recursive_one_level(root: &Path, out: &mut Vec<SessionSummaryEntry>) {
-    visit_session_files(root, true, false, &mut |path, stamp| {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Some(item) = parse_session_header(&path, &raw, stamp.modified) {
-                out.push(item);
-            }
-        }
-    });
-}
-
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 struct ReportStamp {
     len: u64,
@@ -1093,12 +1082,6 @@ pub(crate) fn today_local_ymd() -> (i64, u32, u32) {
         .unwrap_or(0);
     let (y, m, d, _, _, _) = epoch_ms_to_local_ymd_hms(now_ms);
     (y, m, d)
-}
-
-#[cfg(test)]
-fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
-    let raw = fs::read_to_string(path).ok()?;
-    parse_session_header(path, &raw, fs::metadata(path).and_then(|m| m.modified()).ok())
 }
 
 fn parse_session_header(path: &Path, raw: &str, modified: Option<SystemTime>) -> Option<SessionSummaryEntry> {
@@ -2490,6 +2473,24 @@ pub(crate) fn load_and_aggregate_same_scenario(
         }
     }
     aggregate_same_scenario_reports(&reports, scenario_name)
+}
+
+// 测试用无状态冷扫入口，用于对照增量扫描结果。
+#[cfg(test)]
+pub(crate) fn scan_sessions_recursive_one_level(root: &Path, out: &mut Vec<SessionSummaryEntry>) {
+    visit_session_files(root, true, false, &mut |path, stamp| {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Some(item) = parse_session_header(&path, &raw, stamp.modified) {
+                out.push(item);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
+    let raw = fs::read_to_string(path).ok()?;
+    parse_session_header(path, &raw, fs::metadata(path).and_then(|m| m.modified()).ok())
 }
 
 #[cfg(test)]
