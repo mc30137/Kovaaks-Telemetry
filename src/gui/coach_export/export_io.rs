@@ -131,9 +131,9 @@ pub fn export_sessions_to_ai_coach_with_tier(
             incomplete_or_corrupt_skipped += 1;
             continue;
         };
-        if parsed_report.session_meta.integrity_check.frame_analysis_unavailable()
-            && !is_backfill_coordinate_system(&parsed_report.accuracy_heatmap.coordinate_system)
-        {
+        if parsed_report.session_meta.integrity_check.analysis_unavailable_with_backfill(
+            is_backfill_coordinate_system(&parsed_report.accuracy_heatmap.coordinate_system),
+        ) {
             invalidate_rejected_exported_session(&dst_path, &key, &mut state);
             state_dirty = true;
             skipped_count += 1;
@@ -326,9 +326,9 @@ pub fn export_sessions_for_web_ai_with_tier(
             incomplete_or_corrupt_skipped += 1;
             continue;
         };
-        if parsed_report.session_meta.integrity_check.frame_analysis_unavailable()
-            && !is_backfill_coordinate_system(&parsed_report.accuracy_heatmap.coordinate_system)
-        {
+        if parsed_report.session_meta.integrity_check.analysis_unavailable_with_backfill(
+            is_backfill_coordinate_system(&parsed_report.accuracy_heatmap.coordinate_system),
+        ) {
             skipped_count += 1;
             incomplete_or_corrupt_skipped += 1;
             continue;
@@ -442,4 +442,58 @@ pub fn export_sessions_for_web_ai_with_tier(
         skipped_count,
         output_file,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn unverified_windows_preserve_history_totals_but_skip_both_coach_exports() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("coach-windows-").unwrap();
+    let root = dir.path().join("sessions");
+    fs::create_dir_all(&root).unwrap();
+    for (name, pauses, unverified) in [
+        ("paused.json", Some((1, 0.2)), false),
+        ("duration.json", None, true),
+        ("normal.json", Some((0, 0.0)), false),
+    ] {
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = "Pasu".into();
+        report.session_meta.timestamp_utc = "2026-01-02T00:00:00Z".into();
+        report.session_meta.duration_sec = 60.0;
+        report.session_meta.integrity_check = crate::types::IntegrityCheck {
+            perf_file_matched: true,
+            official_score: 900.0,
+            official_shots_fired: 100,
+            telemetry_shots_fired: 100,
+            official_shots_hit: 90,
+            telemetry_shots_hit: 90,
+            official_pauses: pauses,
+            duration_unverified: unverified,
+            ..Default::default()
+        };
+        report.overall_summary.accuracy_pct = 90.0;
+        let mut json = serde_json::to_value(report).unwrap();
+        json["session_meta"]["integrity_check"].as_object_mut().unwrap().remove("pause_detected");
+        fs::write(root.join(name), json.to_string()).unwrap();
+    }
+    let mut sessions = Vec::new();
+    crate::gui::data::scan_sessions_recursive_one_level(&root, &mut sessions);
+    assert_eq!(sessions.len(), 3);
+    for entry in &sessions {
+        let report: AiCoachSessionReport = serde_json::from_slice(&fs::read(&entry.path).unwrap()).unwrap();
+        let ic = &report.session_meta.integrity_check;
+        assert!(!ic.incomplete_frames());
+        assert_eq!(crate::gui::data::measured_score(ic), Some(900.0));
+        assert_eq!(crate::gui::data::evidenced_accuracy(&report), Some(90.0));
+        assert!(entry.score_known);
+        assert_eq!(entry.had_pause, entry.file_name == "paused.json");
+        assert_eq!(entry.is_incomplete, entry.file_name == "duration.json");
+        assert_eq!(ic.frame_analysis_unavailable(), entry.file_name != "normal.json");
+        assert_eq!(entry.goal_evidence.unwrap().eligible, entry.file_name == "normal.json");
+    }
+    let entries: Vec<_> = sessions.iter().collect();
+    let local = export_sessions_to_ai_coach(dir.path(), &entries).unwrap();
+    let web = export_sessions_for_web_ai(dir.path(), &entries, WebAiExportFormat::CombinedJson, UiLang::Zh).unwrap();
+    assert_eq!((local.exported_count, local.skipped_count), (1, 2));
+    assert_eq!((web.exported_count, web.skipped_count), (1, 2));
+    assert!(local.target_dir.join(&entries[0].date_day).join("normal.json").is_file());
 }

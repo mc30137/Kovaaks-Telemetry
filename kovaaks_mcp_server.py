@@ -314,16 +314,28 @@ def _directional_8way_summary(directional: Any, min_frames: int = 20) -> Optiona
 
 
 _ISO_TS_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})?$"
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?([Zz]|[+-]\d{2}:\d{2})?$",
+    re.ASCII,
 )
 
 
 def _report_start_ms(ts: Any) -> Optional[int]:
     """与 Rust 录制起点一致；独立使用 MCP 时不加载本机游戏目录或 Coach 工作区。"""
-    value = str(ts).strip()
-    digits = value[:-1] if value.endswith("Z") else value
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        if not 0 <= ts < 2**64:
+            return None
+        return int(ts * 1000 if ts < 100_000_000_000 else ts)
+    if not isinstance(ts, str):
+        return None
+    value = ts.strip()
+    digits = value[:-1] if value.endswith(("Z", "z")) else value
     if digits and digits.isascii() and digits.isdigit():
+        digits = digits.lstrip("0") or "0"
+        if len(digits) > 20:
+            return None
         epoch = int(digits)
+        if epoch >= 2**64:
+            return None
         return epoch * 1000 if epoch < 100_000_000_000 else epoch
     m = _ISO_TS_RE.match(value)
     if not m:
@@ -334,7 +346,7 @@ def _report_start_ms(ts: Any) -> Optional[int]:
         iso += f":{sec}"
         if frac is not None:
             iso += "." + (frac + "000")[:3]
-    if tz == "Z":
+    if tz in ("Z", "z"):
         iso += "+00:00"
     elif tz is not None:
         if int(tz[1:3]) > 23 or int(tz[-2:]) > 59:
@@ -347,6 +359,8 @@ def _report_start_ms(ts: Any) -> Optional[int]:
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
     delta = stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    if delta.days < 0:
+        return None
     return (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
 
 
@@ -971,10 +985,10 @@ def write_training_prescription(
     try:
         coach = _coach_module()
         # 客户端仅提供练习清单名和练习内容。共用写入器在任何写入前校验文件名及路径重定向。
-        state = _coach_workspace() / "state" / "coach_state.json"
+        workspace = _coach_workspace()
         return coach.write_kovaaks_playlist_and_prescription(
-            playlist_name, diagnosis_focus, items, state_path=str(state),
-            playlists_dirs=coach.resolve_kovaaks_playlists_dirs(),
+            playlist_name, diagnosis_focus, items,
+            playlists_dirs=coach.resolve_kovaaks_playlists_dirs(), coach_dir=str(workspace),
         )
     except (ImportError, OSError, ValueError) as exc:
         return _error(str(exc))

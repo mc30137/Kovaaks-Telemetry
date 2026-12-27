@@ -77,13 +77,18 @@ pub fn percentile_rank(current: f64, baseline: &[f64]) -> Option<f64> {
     let mut below = 0usize;
     let mut equal = 0usize;
     for v in &s {
-        if *v < current {
-            below += 1;
-        } else if (*v - current).abs() <= 1e-9 {
+        if (*v - current).abs() <= 1e-9 {
             equal += 1;
+        } else if *v < current {
+            below += 1;
         }
     }
     Some(100.0 * (below as f64 + 0.5 * equal as f64) / s.len() as f64)
+}
+
+#[test]
+fn percentile_rank_counts_near_ties_symmetrically() {
+    assert_eq!(percentile_rank(0.0, &[-5e-10, 5e-10]), Some(50.0));
 }
 
 /// Wilson 置信区间（百分比 `[0, 100]`）

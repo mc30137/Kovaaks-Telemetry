@@ -301,12 +301,21 @@ pub(super) fn render(
                 .small_button(tr(lang, "目标接口", "Goal tools"))
                 .clicked()
             {
-                if let Err(e) = open_folder_in_explorer(&ai_coach_dir_for_save_dir(save_dir)) {
-                    controller.error = Some(e);
-                }
+                controller.action_error =
+                    open_folder_in_explorer(&ai_coach_dir_for_save_dir(save_dir)).err();
             }
         });
-        if let Some(err) = &controller.error {
+        if let Some(err) = &controller.action_error {
+            wrap(
+                ui,
+                format!("{}: {err}", tr(lang, "操作失败", "Action failed")),
+                palette::RED,
+            );
+            if ui.small_button(tr(lang, "关闭提示", "Dismiss")).clicked() {
+                controller.action_error = None;
+            }
+        }
+        if let Some(err) = &controller.load_error {
             wrap(
                 ui,
                 format!(
@@ -388,8 +397,6 @@ pub(super) fn render(
         }
     });
     if let Some((id, rev, expected, next)) = action {
-        if let Err(err) = controller.manage(&id, rev, expected, next) {
-            controller.error = Some(err);
-        }
+        controller.manage(&id, rev, expected, next);
     }
 }

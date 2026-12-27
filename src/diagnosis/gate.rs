@@ -117,7 +117,7 @@ pub fn evaluate_quality_gate(
             "This record is marked as synthetic or live-verify data and is excluded from diagnosis.",
         ));
     }
-    if ic.pause_detected || ic.official_pauses.is_some_and(|(n, t)| n > 0 || t > 0.0) {
+    if ic.has_pause() {
         hard_reasons.push(BilingualText::new(
             "本局检测到中途暂停，时间轴与节奏指标不可比。",
             "A mid-run pause was detected; timing and pace metrics are not comparable.",
@@ -311,5 +311,36 @@ pub fn evaluate_quality_gate(
             available_signals: available,
             missing_signals: missing,
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn continuous_analysis_and_diagnosis_agree_on_time_evidence() {
+    let perf = PerfDecodedRun {
+        complete_score_ticks: true,
+        time_scale: 1.0,
+        timeline: vec![Default::default(); 60],
+        ..Default::default()
+    };
+    let mut report = AiCoachSessionReport::default();
+    report.session_meta.duration_sec = 60.0;
+    for (pauses, unverified, blocked) in [
+        (Some((1, 0.2)), false, true),
+        (Some((1, 0.0)), false, true),
+        (Some((0, 0.2)), false, true),
+        (None, true, true),
+        (None, false, false),
+        (Some((0, 0.0)), false, false),
+    ] {
+        let ic = &mut report.session_meta.integrity_check;
+        ic.official_pauses = pauses;
+        ic.duration_unverified = unverified;
+        assert_eq!(ic.frame_analysis_unavailable(), blocked);
+        assert_eq!(ic.analysis_unavailable_with_backfill(true), blocked);
+        let gate = evaluate_quality_gate(
+            &report, MechanismProfile::OfficialScoreOnly, Some(&perf), &DiagnosisConfig::default(),
+        );
+        assert_eq!(gate.status == GateStatus::Abstained, blocked);
     }
 }

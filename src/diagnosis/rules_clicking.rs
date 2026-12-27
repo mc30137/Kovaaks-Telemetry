@@ -85,46 +85,32 @@ fn check_speed_accuracy_intra_run(
         } else {
             (b + 1) * chunk_size
         };
-        let mut bucket: Vec<&ShotEventRecord> = valid[start..end].to_vec();
-        let speeds: Vec<f64> = bucket
-            .iter()
-            .map(|s| s.shot_angular_speed_deg_s as f64)
-            .collect();
-        let Some(med_spd) = median(&speeds) else {
-            continue;
-        };
+        let bucket = &mut valid[start..end];
         bucket.sort_by(|a, b| a.shot_angular_speed_deg_s.total_cmp(&b.shot_angular_speed_deg_s));
-        let half = bucket.len() / 2;
-        let (mut b_slow_ang, mut b_fast_ang) = (Vec::new(), Vec::new());
-        for (idx, s) in bucket.iter().enumerate() {
-            if idx < half || ((s.shot_angular_speed_deg_s as f64) <= med_spd && fast_n == slow_n) {
-                b_slow_ang.push(s.flick_angle_deg as f64);
-            } else {
-                b_fast_ang.push(s.flick_angle_deg as f64);
-            }
-        }
+        // 稳定排序后只切一次，奇数桶的中位枪始终归快组。
+        let (slow, fast) = bucket.split_at(bucket.len() / 2);
+        let median_angle = |group: &[&ShotEventRecord]| {
+            median(&group.iter().map(|s| f64::from(s.flick_angle_deg)).collect::<Vec<_>>())
+        };
         // 防桶内角度混杂（消除双峰角度被等计数三分桶劈开产生的残余 Simpson 悖论）
-        if let (Some(sa), Some(fa)) = (median(&b_slow_ang), median(&b_fast_ang)) {
+        if let (Some(sa), Some(fa)) = (median_angle(slow), median_angle(fast)) {
             if sa > 0.5 && ((fa - sa).abs() / sa) > 0.25 {
                 continue;
             }
         }
-        for (idx, s) in bucket.iter().enumerate() {
-            if idx < half || ((s.shot_angular_speed_deg_s as f64) <= med_spd && fast_n == slow_n) {
-                slow_n += 1;
-                if s.is_hit {
-                    slow_hits += 1;
-                }
-                slow_speeds.push(s.shot_angular_speed_deg_s as f64);
-            } else {
-                fast_n += 1;
-                if s.is_hit {
-                    fast_hits += 1;
-                } else if fast_miss_ids.len() < 5 {
-                    fast_miss_ids.push(s.shot_id);
-                }
-                fast_speeds.push(s.shot_angular_speed_deg_s as f64);
+        slow_n += slow.len() as u32;
+        fast_n += fast.len() as u32;
+        for s in slow {
+            slow_hits += u32::from(s.is_hit);
+            slow_speeds.push(s.shot_angular_speed_deg_s as f64);
+        }
+        for s in fast {
+            if s.is_hit {
+                fast_hits += 1;
+            } else if fast_miss_ids.len() < 5 {
+                fast_miss_ids.push(s.shot_id);
             }
+            fast_speeds.push(s.shot_angular_speed_deg_s as f64);
         }
     }
 
@@ -1219,5 +1205,46 @@ fn check_firing_timing_and_slip(
             }],
             time_ranges: Vec::new(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_speed_buckets_guard_the_same_shots_used_for_accuracy() {
+        for angle_only in [true, false] {
+            let shots: Vec<_> = (0..42).map(|i| {
+                let rank = i % 21;
+                // 第一桶按速度排序为 5°×5、25°×5、10°×11，第二桶全为 30°。
+                // 中位枪若只在守卫中归慢组，15° vs 10° 就会被误算为 10° vs 10°。
+                let angle = match i {
+                    0..=4 if angle_only => 5.0,
+                    5..=9 if angle_only => 25.0,
+                    10..=20 if angle_only => 10.0,
+                    _ if angle_only => 30.0,
+                    _ => 20.0,
+                };
+                ShotEventRecord {
+                    shot_id: i + 1,
+                    flick_angle_deg: angle,
+                    shot_angular_speed_deg_s: (rank + 1) as f32,
+                    is_hit: if angle_only { angle != 10.0 } else { rank < 10 },
+                    ..Default::default()
+                }
+            }).collect();
+            let mut findings = Vec::new();
+            check_speed_accuracy_intra_run(
+                &shots.iter().collect::<Vec<_>>(), &DiagnosisConfig::default(),
+                &mut findings, &mut Vec::new(),
+            );
+            assert_eq!(findings.iter().any(|f| f.code == DiagnosisCode::SpeedAccuracyTradeoffIntraRun),
+                !angle_only, "angle_only={angle_only}");
+            if !angle_only {
+                assert_eq!(findings[0].evidence[0].sample_size, 42);
+                assert_eq!(findings[0].evidence[0].observed_value, -100.0);
+            }
+        }
     }
 }

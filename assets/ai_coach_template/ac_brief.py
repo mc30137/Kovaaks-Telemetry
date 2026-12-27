@@ -27,6 +27,7 @@ import ntpath
 import os
 import re
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -238,18 +239,19 @@ def mark_analyzed_state(
 
 
 _ISO_TS_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})?$"
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?([Zz]|[+-]\d{2}:\d{2})?$",
+    re.ASCII,
 )
 
 
-def _parse_iso_to_utc_datetime(s: str) -> Optional[datetime]:
+def _parse_iso_datetime(s: str) -> Optional[datetime]:
     match = _ISO_TS_RE.fullmatch(s)
     if not match:
         return None
     base, seconds, frac, offset = match.groups(default="")
     # Python 3.8–3.10 仅接受 3 位或 6 位小数秒，统一截断到毫秒。
     millis = (frac + "000")[:3]
-    if offset == "Z":
+    if offset in ("Z", "z"):
         offset = "+00:00"
     elif offset:
         if int(offset[1:3]) > 23 or int(offset[-2:]) > 59:
@@ -259,7 +261,8 @@ def _parse_iso_to_utc_datetime(s: str) -> Optional[datetime]:
         dt = datetime.fromisoformat(f"{base}:{seconds or '00'}.{millis}{offset}")
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
+        # 保留偏移，用带时区的时间差计算毫秒，避免跨入 UTC 10000 年时溢出。
+        return dt if dt >= datetime(1970, 1, 1, tzinfo=timezone.utc) else None
     except (ValueError, OverflowError):
         return None
 
@@ -269,7 +272,7 @@ def local_time_iso(iso: Optional[str]) -> str:
         return "—"
     if not isinstance(iso, str):
         return iso
-    dt = _parse_iso_to_utc_datetime(iso.strip())
+    dt = _parse_iso_datetime(iso.strip())
     if dt is None:
         return iso
     try:
@@ -935,7 +938,8 @@ def build_unified_brief(
 # Route 3 (500Hz UE4 3D Memory Telemetry) Integration
 # ---------------------------------------------------------------------------
 
-COACH_STATE_FILE = os.path.join(BASE_DIR, "state", "coach_state.json")
+_COACH_STATE_RELATIVE = Path("state/coach_state.json")
+COACH_STATE_FILE = os.path.join(BASE_DIR, _COACH_STATE_RELATIVE)
 
 
 def resolve_kovaaks_playlists_dirs() -> List[str]:
@@ -1020,9 +1024,28 @@ def _prescription_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return normalized
 
 
+def _prescription_output(root: Path, relative: Path, target: Optional[Path] = None) -> Path:
+    """允许根目录别名，但解析后只能写入约定的文件，不能跟随输出文件链接。"""
+    allowed = Path(os.path.realpath(root))
+    if target is None:
+        target = allowed / relative
+    resolved = Path(os.path.realpath(target))
+    if target.name != relative.name or resolved.relative_to(allowed) != relative:
+        raise ValueError(f"输出路径发生重定向：{target}")
+    try:
+        mode = target.lstat().st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"输出路径不是普通文件：{target}")
+    return resolved
+
+
 def write_kovaaks_playlist_and_prescription(
     playlist_name: str, diagnosis_focus: str, items: List[Dict[str, Any]],
     state_path: Optional[str] = None, playlists_dirs: Optional[List[str]] = None,
+    coach_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """按各歌单目录的原生格式写入，最后原子提交含完整历史的处方账本。"""
     _validate_playlist_name(playlist_name)
@@ -1031,13 +1054,18 @@ def write_kovaaks_playlist_and_prescription(
     focus = diagnosis_focus.strip()
     items = _prescription_items(items)
     dirs = resolve_kovaaks_playlists_dirs() if playlists_dirs is None else playlists_dirs
-    paths = list(dict.fromkeys(Path(d).absolute() / (playlist_name + ".json") for d in dirs))
+    filename = Path(playlist_name + ".json")
+    paths = list(dict.fromkeys(_prescription_output(Path(d), filename) for d in dirs))
     if not paths:
         raise ValueError("未找到歌单目录")
-    ledger = Path(state_path or COACH_STATE_FILE).absolute()
-    for path in [ledger] + paths:
-        if path.resolve() != path:
-            raise ValueError(f"输出路径发生重定向：{path}")
+    if state_path is None and coach_dir is None:
+        state_path = COACH_STATE_FILE
+    ledger = _prescription_output(
+        Path(coach_dir or BASE_DIR), _COACH_STATE_RELATIVE,
+        Path(state_path) if state_path is not None else None,
+    )
+    if ledger in paths:
+        raise ValueError("歌单与处方账本不能使用同一文件")
     now = datetime.now(timezone.utc)
     created = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
     prescription = {
@@ -1463,25 +1491,26 @@ def _route3_ts_to_epoch_ms(ts: Any) -> Optional[int]:
     if ts is None or isinstance(ts, bool):
         return None
     if isinstance(ts, (int, float)):
-        if ts < 0 or (isinstance(ts, float) and not math.isfinite(ts)):
+        if not 0 <= ts < 2**64:
             return None
         return int(ts * 1000 if ts < 100_000_000_000 else ts)
     if not isinstance(ts, str):
         return None
     s = ts.strip()
-    core = s[:-1] if s.endswith("Z") else s
+    core = s[:-1] if s.endswith(("Z", "z")) else s
     if core and core.isascii() and core.isdigit():
-        try:
-            v = int(core)
-        except ValueError:
+        core = core.lstrip("0") or "0"
+        if len(core) > 20:
+            return None
+        v = int(core)
+        if v >= 2**64:
             return None
         return v if v >= 100_000_000_000 else v * 1000
-    dt = _parse_iso_to_utc_datetime(s)
+    dt = _parse_iso_datetime(s)
     if dt is None:
         return None
     delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
-    ms = (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
-    return ms if ms >= 0 else None
+    return (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
 
 
 def _route3_peer_stats(target: Dict[str, Any]) -> Dict[str, Any]:
@@ -1704,7 +1733,7 @@ def _render_route3_replay_section(best_fp: str, best_data: Dict[str, Any]) -> Li
                 pass
         if digest is not None:
             lines.append(
-                f"- 回放侧车：`{replay_name}`（按 `{effective_tier}` 提取关键微回放）"
+                f"- 回放侧车：`{replay_name}`（按 `{effective_tier}` 提取节奏与关键微回放）"
             )
             lines.extend(digest)
         else:

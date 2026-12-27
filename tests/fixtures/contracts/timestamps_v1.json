@@ -2,6 +2,60 @@
   "version": 1,
   "cases": [
     {
+      "id": "iso_lower_z",
+      "input": "2023-11-14T22:13:20z",
+      "perf_ms": 1700000000000,
+      "report_ms": 1700000000000
+    },
+    {
+      "id": "iso_minute_lower_z",
+      "input": "2023-11-14T22:13z",
+      "perf_ms": null,
+      "report_ms": 1699999980000
+    },
+    {
+      "id": "numeric_lower_z",
+      "input": "1700000000z",
+      "perf_ms": null,
+      "report_ms": 1700000000000
+    },
+    {
+      "id": "invalid_leap_second",
+      "input": "2016-12-31T23:59:60Z",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "invalid_negative_utc_offset",
+      "input": "1970-01-01T00:00:59.999+00:01",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "offset_to_epoch",
+      "input": "1969-12-31T23:00:00-01:00",
+      "perf_ms": null,
+      "report_ms": 0
+    },
+    {
+      "id": "numeric_u64_overflow",
+      "input": "18446744073709551616",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "invalid_non_ascii_fraction",
+      "input": "2023-11-14T22:13:20.123４Z",
+      "perf_ms": null,
+      "report_ms": null
+    },
+    {
+      "id": "offset_past_year_9999",
+      "input": "9999-12-31T23:59:00-00:01",
+      "perf_ms": null,
+      "report_ms": 253402300800000
+    },
+    {
       "id": "iso_utc_z",
       "input": "2023-11-14T22:13:20Z",
       "perf_ms": 1700000000000,

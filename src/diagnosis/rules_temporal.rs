@@ -493,7 +493,8 @@ fn check_opening_perf(
         if b.shots_fired == 0 {
             continue;
         }
-        if b.sec <= open_end {
+        // 每桶覆盖 [sec, sec + 1)，从 open_end 开始的桶属于后续。
+        if b.sec < open_end {
             of += b.shots_fired;
             oh += b.shots_hit;
         } else {
@@ -547,8 +548,8 @@ fn check_opening_perf(
                         "Add a brief unranked warm-up before scored runs and watch opening consistency.",
                     ),
                     verification_method: BilingualText::new(
-                        "比较后续 5 局同区间（0–10 秒）命中率是否向整局均值靠拢。",
-                        "Check whether the 0–10s accuracy moves closer to the run average over the next 5 runs.",
+                        format!("比较后续 5 局同区间（0–{open_end} 秒）命中率是否向整局均值靠拢。"),
+                        format!("Check whether the 0–{open_end}s accuracy moves closer to the run average over the next 5 runs."),
                     ),
                 }),
                 evidence: vec![MetricTrace {
@@ -1287,6 +1288,46 @@ fn check_sector_offset_perf(
                 }],
                 time_ranges: vec![win_range],
             });
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn perf_opening_excludes_the_bucket_starting_at_ten_seconds() {
+    use crate::collector::perf_watcher::PerfSecondBucket;
+
+    for early_misses in [false, true] {
+        let perf = PerfDecodedRun {
+            timeline: (0..60).map(|sec| {
+                let fired = if sec == 10 { 100 } else { 1 };
+                let miss = if early_misses { sec < 10 } else { sec == 10 };
+                PerfSecondBucket {
+                    sec,
+                    shots_fired: fired,
+                    shots_hit: if miss { 0 } else { fired },
+                    shots_missed: if miss { fired } else { 0 },
+                    ..Default::default()
+                }
+            }).collect(),
+            complete_score_ticks: true,
+            time_scale: 1.0,
+            ..Default::default()
+        };
+        assert!(has_verified_perf_timeline(Some(&perf)));
+        let mut findings = Vec::new();
+        let mut abstentions = Vec::new();
+        check_opening_perf(&perf, &DiagnosisConfig::default(), &mut findings, &mut abstentions);
+        assert!(abstentions.is_empty());
+        let dip = findings.iter().find(|f| f.code == DiagnosisCode::OpeningDip);
+        assert_eq!(dip.is_some(), early_misses);
+        if let Some(dip) = dip {
+            let range = TimeRangeSec { start_sec: 0.0, end_sec: 10.0 };
+            assert_eq!(dip.evidence[0].sample_size, 10);
+            assert_eq!(dip.evidence[0].time_range, Some(range));
+            assert_eq!(dip.time_ranges, [range]);
+            assert!(dip.observation.zh.contains("0–10 秒命中率 0.0%（0/10）"));
+            assert!(dip.observation.en.contains("100.0% (149/149)"));
         }
     }
 }

@@ -407,8 +407,7 @@ struct LightSessionMeta {
 struct LightIntegrityCheck {
     official_score: f32,
     #[serde(default)]
-    // These were previously ignored by the history header. Preserve existing list rows
-    // even if an older/custom report has a malformed value; only goals must abstain.
+    // 旧报告的时段证据即使格式有误，也保留历史行和官方成绩。
     duration_unverified: serde_json::Value,
     #[serde(default)]
     official_pauses: serde_json::Value,
@@ -423,9 +422,9 @@ struct LightIntegrityCheck {
     #[serde(default)]
     telemetry_shots_fired: u32,
     #[serde(default)]
-    official_shots_hit: u32,
+    official_shots_hit: Option<u32>,
     #[serde(default)]
-    telemetry_shots_hit: u32,
+    telemetry_shots_hit: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -585,17 +584,6 @@ fn visit_session_files(
             });
         }
     }
-}
-
-#[cfg_attr(not(test), allow(dead_code))] // 保留无状态冷扫入口
-pub(crate) fn scan_sessions_recursive_one_level(root: &Path, out: &mut Vec<SessionSummaryEntry>) {
-    visit_session_files(root, true, false, &mut |path, stamp| {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Some(item) = parse_session_header(&path, &raw, stamp.modified) {
-                out.push(item);
-            }
-        }
-    });
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -1096,12 +1084,6 @@ pub(crate) fn today_local_ymd() -> (i64, u32, u32) {
     (y, m, d)
 }
 
-#[cfg(test)]
-fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
-    let raw = fs::read_to_string(path).ok()?;
-    parse_session_header(path, &raw, fs::metadata(path).and_then(|m| m.modified()).ok())
-}
-
 fn parse_session_header(path: &Path, raw: &str, modified: Option<SystemTime>) -> Option<SessionSummaryEntry> {
     let hdr: LightReportHeader = serde_json::from_str(raw).ok()?;
     let file_name = path
@@ -1146,11 +1128,16 @@ fn parse_session_header(path: &Path, raw: &str, modified: Option<SystemTime>) ->
     let is_backfill = is_backfill_coordinate_system(&coordinate_system);
     let is_synthetic = is_synthetic_scenario_hash(&hdr.session_meta.scenario_hash);
     let ic_hdr = &hdr.session_meta.integrity_check;
-    let is_incomplete = !is_backfill
-        && (ic_hdr.incomplete_frame_data
-            || ((ic_hdr.perf_file_matched || ic_hdr.official_shots_fired > 0)
-                && (ic_hdr.telemetry_shots_fired != ic_hdr.official_shots_fired
-                    || ic_hdr.telemetry_shots_hit != ic_hdr.official_shots_hit)));
+    let pauses = Option::<(usize, f64)>::deserialize(&ic_hdr.official_pauses);
+    let invalid_pauses = pauses.is_err() || matches!(pauses, Ok(Some((_, t))) if t < 0.0);
+    let had_pause = crate::types::has_pause_evidence(ic_hdr.pause_detected, pauses.ok().flatten());
+    let duration_unverified = !ic_hdr.duration_unverified.is_null()
+        && ic_hdr.duration_unverified.as_bool() != Some(false);
+    let count_mismatch = (ic_hdr.perf_file_matched || ic_hdr.official_shots_fired > 0)
+        && (ic_hdr.telemetry_shots_fired != ic_hdr.official_shots_fired
+            || ic_hdr.telemetry_shots_hit != ic_hdr.official_shots_hit);
+    let is_incomplete = duration_unverified || invalid_pauses
+        || (!is_backfill && (ic_hdr.incomplete_frame_data || count_mismatch));
     let max_shots_fired = ic_hdr
         .official_shots_fired
         .max(ic_hdr.telemetry_shots_fired);
@@ -1202,24 +1189,21 @@ fn parse_session_header(path: &Path, raw: &str, modified: Option<SystemTime>) ->
             beam: hdr.is_beam_tracking_session?,
             click_minute: eligible_click,
         }));
-    // The goal evaluator has a deliberately stricter, independent evidence mask;
-    // existing historical/diagnostic/statistical fields retain their old semantics.
+    // 只有两路计数都明确给出且对账成功，才能把零命中作为目标证据。
+    let goal_accuracy = ic_hdr.official_shots_hit.zip(ic_hdr.telemetry_shots_hit)
+        .filter(|&(official, telemetry)| {
+            ic_hdr.official_shots_fired > 0
+                && ic_hdr.telemetry_shots_fired == ic_hdr.official_shots_fired
+                && official == telemetry && official <= ic_hdr.official_shots_fired
+        })
+        .map(|(hits, _)| 100.0 * f64::from(hits) / f64::from(ic_hdr.official_shots_fired));
     let goal_evidence = super::coach_export::GoalEvidence {
         eligible: !is_backfill && !is_synthetic && !is_empty_run && !is_incomplete
-            && !ic_hdr.pause_detected
-            && (ic_hdr.official_pauses.is_null() ||
-                ic_hdr.official_pauses.as_array().is_some_and(|p| p.len() == 2 &&
-                    p[0].as_u64() == Some(0) && p[1].as_f64() == Some(0.0)))
-            && (ic_hdr.duration_unverified.is_null() || ic_hdr.duration_unverified.as_bool() == Some(false))
-            && hdr.session_meta.duration_sec.is_finite() && hdr.session_meta.duration_sec > 0.0
-            && ic_hdr.official_shots_fired > 0
-            && ic_hdr.official_shots_hit <= ic_hdr.official_shots_fired
-            && ic_hdr.telemetry_shots_fired == ic_hdr.official_shots_fired
-            && ic_hdr.telemetry_shots_hit == ic_hdr.official_shots_hit,
+            && !had_pause && goal_accuracy.is_some()
+            && hdr.session_meta.duration_sec.is_finite() && hdr.session_meta.duration_sec > 0.0,
         score: (ic_hdr.perf_file_matched && ic_hdr.official_score.is_finite())
             .then_some(f64::from(ic_hdr.official_score)),
-        accuracy_pct: (ic_hdr.official_shots_fired > 0 && ic_hdr.official_shots_hit <= ic_hdr.official_shots_fired)
-            .then(|| 100.0 * f64::from(ic_hdr.official_shots_hit) / f64::from(ic_hdr.official_shots_fired)),
+        accuracy_pct: goal_accuracy,
     };
     Some(SessionSummaryEntry {
         goal_evidence: Some(goal_evidence),
@@ -1238,7 +1222,7 @@ fn parse_session_header(path: &Path, raw: &str, modified: Option<SystemTime>) ->
         is_synthetic,
         is_empty_run,
         is_incomplete,
-        had_pause: ic_hdr.pause_detected,
+        had_pause,
         score_known: ic_hdr.official_score.is_finite() && (ic_hdr.perf_file_matched || ic_hdr.official_score != 0.0),
         official_score: hdr.session_meta.integrity_check.official_score,
         accuracy_pct: hdr.overall_summary.accuracy_pct,
@@ -2204,8 +2188,9 @@ pub(crate) fn aggregate_same_scenario_reports(
     let mut reports: Vec<AiCoachSessionReport> = raw_reports
         .iter()
         .filter(|r| {
-            !r.session_meta.integrity_check.frame_analysis_unavailable()
-                || is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system)
+            !r.session_meta.integrity_check.analysis_unavailable_with_backfill(
+                is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system),
+            )
         })
         .cloned()
         .map(clean_report_for_aggregation)
@@ -2488,6 +2473,24 @@ pub(crate) fn load_and_aggregate_same_scenario(
         }
     }
     aggregate_same_scenario_reports(&reports, scenario_name)
+}
+
+// 测试用无状态冷扫入口，用于对照增量扫描结果。
+#[cfg(test)]
+pub(crate) fn scan_sessions_recursive_one_level(root: &Path, out: &mut Vec<SessionSummaryEntry>) {
+    visit_session_files(root, true, false, &mut |path, stamp| {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Some(item) = parse_session_header(&path, &raw, stamp.modified) {
+                out.push(item);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
+    let raw = fs::read_to_string(path).ok()?;
+    parse_session_header(path, &raw, fs::metadata(path).and_then(|m| m.modified()).ok())
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 from typing import Any, Dict, List, Optional, Tuple
 
 def _format_route3_replay_digest_lines(
@@ -139,7 +140,53 @@ def _format_route3_replay_digest_lines(
         out_lines.append("  - 回放已截断，仅保留对局末段。以下时间从保留片段起点算起。")
     if is_beam:
         out_lines.append("  - 连续光束跟靶会话：逐发事件不记录，权威总命中/总开火请以 session_meta.integrity_check 为准。")
-    elif misses:
+
+    # 与 MCP 一致：边界帧供相邻两窗取样，事件仅归入后一窗，末窗包含终点。
+    duration = rep_data["duration_ms"]
+    step = 2000
+    counts = [[0, 0, 0] for _ in range(0, duration, step)]
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("event_kind")
+        t = event.get("t_offset_ms")
+        if type(t) is int and 0 <= t <= duration and type(kind) is int and 0 <= kind <= 2:
+            counts[min(t // step, len(counts) - 1)][kind] += 1
+
+    times = [f["t_ms"] for f in frames]
+    out_lines.extend([
+        "  - 回放节奏时间轴 (2s Window Pacing)：",
+        "    ```csv",
+        "    window_s,avg_spd_deg_s,peak_spd_deg_s,on_target_pct,valid_proj_samples,kills,hits,misses",
+    ])
+    for i, (miss_count, hits, kills) in enumerate(counts):
+        start = i * step
+        end = min(start + step, duration)
+        lo, hi = bisect_left(times, start), bisect_right(times, end)
+        speeds = []
+        valid = on_target = 0
+        for index in range(lo, hi, max(1, (hi - lo) // 40)):
+            frame = frames[index]
+            if index > lo:
+                speeds.append(round(_aspd(frames[index - 1], frame), 1))
+            uid = frame["primary_uid"]
+            pos = frame["targets"].get(uid)
+            if pos and uid in catalog:
+                projection = _proj(frame["cam_pos"], pos, frame["pitch_deg"], frame["yaw_deg"], catalog[uid])
+                if projection:
+                    valid += 1
+                    if round(projection[2], 3) <= 1.0:
+                        on_target += 1
+        avg = sum(speeds) / len(speeds) if speeds else 0.0
+        peak = max(speeds, default=0.0)
+        pct = f"{on_target * 100.0 / valid:.1f}" if valid else "NA"
+        shots = "NA,NA" if is_beam else f"{hits},{miss_count}"
+        out_lines.append(
+            f"    {start/1000:.0f}-{end/1000:.0f}s,{avg:.1f},{peak:.1f},{pct},{valid},{kills},{shots}"
+        )
+    out_lines.append("    ```")
+
+    if not is_beam and misses:
         stride = max(1, len(misses) // 10)
         picked = misses[::stride][:10]
         out_lines.append(f"  - 关键空枪前 350ms 靶面微距慢动作回放（抽样 {len(picked)}/{len(misses)} 发，-320ms -> -160ms -> -80ms -> -40ms -> -16ms -> 0ms）：")

@@ -12,8 +12,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
-#[cfg(test)]
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -1325,6 +1323,7 @@ pub(crate) fn apply_ui_font_scale_for_test(ctx: &eframe::egui::Context, scale: f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir_for_test(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
