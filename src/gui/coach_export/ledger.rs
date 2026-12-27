@@ -14,6 +14,32 @@ pub(super) fn now_iso8601_utc() -> String {
     format_epoch_ms_iso8601(ms)
 }
 
+// 同一账本写锁下，一个批次只需一次小文件写入；正常结束即删除，不改变公开账本格式。
+const PENDING_EXPORTS: &str = "state/.export-pending-v1.json";
+
+pub(super) fn pending_export_keys(root: &Path) -> Result<BTreeSet<String>, String> {
+    match fs::read(root.join(PENDING_EXPORTS)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("未完成导出记录损坏，已保留原件: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(format!("读取未完成导出记录失败: {e}")),
+    }
+}
+
+pub(super) fn store_pending_export_keys(root: &Path, keys: &BTreeSet<String>) -> Result<(), String> {
+    let path = root.join(PENDING_EXPORTS);
+    let result = if keys.is_empty() {
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    } else {
+        let bytes = serde_json::to_vec(keys).map_err(|e| e.to_string())?;
+        crate::temp_util::write_bytes_atomic(&path, &bytes)
+    };
+    result.map_err(|e| format!("保存未完成导出记录失败: {e}"))
+}
+
 /// 从 `coach_state.json` 及 `exported_sessions/` 目录容错加载导出与分析状态。
 ///
 /// 兼容本地 Agent 可能采用的多样写入格式：
@@ -28,6 +54,14 @@ pub fn load_coach_state(ai_coach_dir: &Path) -> CoachStateFile {
     let mut state = coach_state_from_ledger(
         ai_coach_dir, read_coach_ledger(ai_coach_dir).ok().flatten(), recover_unindexed,
     );
+    // 重导时可能留有一对相互吻合的旧收据。只有本批真正在两处落账后才清掉待办键。
+    let Ok(pending) = pending_export_keys(ai_coach_dir) else {
+        state.exported.clear();
+        return state;
+    };
+    if !pending.is_empty() {
+        state.exported.retain(|key, rec| !exported_record_on_disk(&pending, key, rec));
+    }
     let Ok(manifest) = manifest else {
         state.exported.clear(); // 清单不可读不冒充提交成功，也不动既有分析历史与磁盘文件。
         return state;
@@ -657,6 +691,8 @@ pub fn delete_sessions_from_ai_coach(
     let exported_root = ai_coach_dir.join("exported_sessions");
     let _ledger_lock = lock_coach_ledger(&ai_coach_dir)?;
     let mut state = coach_state_for_write(&ai_coach_dir)?;
+    let mut pending = pending_export_keys(&ai_coach_dir)?;
+    let old_pending_count = pending.len();
     let mut state_dirty = false;
 
     // 先确认主报告实际删除成功。文件被替换、改名或占用时，不动它的侧车、导出和账本。
@@ -685,6 +721,7 @@ pub fn delete_sessions_from_ai_coach(
         let dst_dir = exported_root.join(sub_folder);
         let dst_path = dst_dir.join(&entry.file_name);
         let key = canonical_session_key(entry);
+        pending.remove(&key);
         let had_exported = state.exported.contains_key(&key) || dst_path.is_file();
         let had_analyzed = state.analyzed.remove(&key).is_some();
         invalidate_rejected_exported_session(&dst_path, &key, &mut state);
@@ -709,6 +746,10 @@ pub fn delete_sessions_from_ai_coach(
         if exported_root.is_dir() {
             write_manifest(&exported_root, &state, None)?;
         }
+    }
+
+    if pending.len() != old_pending_count {
+        store_pending_export_keys(&ai_coach_dir, &pending)?;
     }
 
     Ok(DeleteSessionsResult {
