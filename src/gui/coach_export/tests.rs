@@ -357,6 +357,57 @@
         }
     }
 
+    // 已有旧档位的两份收据描述的是旧副本，不能被误认为重导已完成。
+    #[cfg(windows)]
+    #[test]
+    fn failed_reexport_does_not_reuse_old_receipt_after_an_unrelated_export() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = crate::temp_util::StagingTempDir::with_prefix("kw-retier-").unwrap();
+        let root = temp.path();
+        let entry = mk_entry(root, "2026-11-27", "same.json", "Pasu");
+        let other = mk_entry(root, "2026-11-28", "same.json", "Pasu");
+        let coach = ai_coach_dir_for_save_dir(root);
+        let key = canonical_session_key(&entry);
+        let original = fs::read(&entry.path).unwrap();
+        let export = |rows: &[&SessionSummaryEntry], tier| {
+            export_sessions_to_ai_coach_with_tier(root, rows, tier, UiLang::Zh)
+        };
+        export(&[&entry], AiReplayDetailTier::Tier1Summary).unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(3)
+            .open(coach.join("state/coach_state.json")).unwrap();
+        let err = export(&[&entry], AiReplayDetailTier::Tier2KeyReplay).unwrap_err();
+        assert!(err.contains("账本"), "{err}");
+        drop(held);
+        assert!(CoachSessionIndex::new(&load_coach_state(&coach)).is_pending(&entry));
+        export(&[&other], AiReplayDetailTier::Tier1Summary).unwrap();
+        let state = load_coach_state(&coach);
+        let index = CoachSessionIndex::new(&state);
+        assert!(index.is_pending(&entry));
+        assert_eq!(index.status(&other), CoachSessionStatus::Exported);
+        export(&[&entry], AiReplayDetailTier::Tier2KeyReplay).unwrap();
+        let state = load_coach_state(&coach);
+        assert_eq!(state.exported.len(), 2);
+        assert_eq!(state.exported[&key].replay_tier.as_deref(), Some("L2"));
+        assert!(!coach.join("state/.export-pending-v1.json").exists());
+        assert_eq!(CoachSessionIndex::new(&state).status(&entry), CoachSessionStatus::Exported);
+        assert_eq!(fs::read(&entry.path).unwrap(), original);
+    }
+
+    #[test]
+    fn deleting_a_failed_export_only_clears_its_own_pending_key() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-delete-pending-").unwrap();
+        let a = mk_entry(tmp.path(), "2026-11-27", "same.json", "Pasu");
+        let b = mk_entry(tmp.path(), "2026-11-28", "same.json", "Pasu");
+        let coach = ai_coach_dir_for_save_dir(tmp.path());
+        scaffold_ai_coach_workspace(tmp.path()).unwrap();
+        let keys = [canonical_session_key(&a), canonical_session_key(&b)].into_iter().collect();
+        super::ledger::store_pending_export_keys(&coach, &keys).unwrap();
+        delete_sessions_from_ai_coach(tmp.path(), &[&a]).unwrap();
+        assert!(b.path.exists());
+        let left = super::ledger::pending_export_keys(&coach).unwrap();
+        assert_eq!(left, [canonical_session_key(&b)].into_iter().collect());
+    }
+
     #[test]
     fn test_export_batch_and_one_click_unexported_skips_exported_and_analyzed() {
         let save_dir = temp_dir_for_test("export");

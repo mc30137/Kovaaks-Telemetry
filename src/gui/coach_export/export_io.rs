@@ -1,4 +1,5 @@
-use super::ledger::{write_manifest, write_preserved_coach_state};
+use super::ledger::{pending_export_keys, store_pending_export_keys, write_manifest, write_preserved_coach_state};
+use std::collections::BTreeSet;
 use super::{
     ai_coach_dir_for_save_dir, build_objective_row, build_tiered_objective_json_value,
     canonical_session_key, coach_state_for_write, format_compact_shot_events_block,
@@ -90,6 +91,14 @@ pub fn export_sessions_to_ai_coach_with_tier(
     let exported_root = ai_coach_dir.join("exported_sessions");
 
     let mut state = coach_state_for_write(&ai_coach_dir)?;
+    // 先保存本批意图再发布副本：即便进程在两份索引之间退出，也能从队列重选。
+    let mut pending = pending_export_keys(&ai_coach_dir)?;
+    let mut completed: BTreeSet<_> = entries.iter().filter(|e| e.path.is_file())
+        .map(|e| canonical_session_key(e)).collect();
+    if !completed.is_subset(&pending) {
+        pending.extend(completed.iter().cloned());
+        store_pending_export_keys(&ai_coach_dir, &pending)?;
+    }
     let now_iso = now_iso8601_utc();
     let tier_tag = tier.short_tag();
 
@@ -100,7 +109,9 @@ pub fn export_sessions_to_ai_coach_with_tier(
     let mut replay_errors = Vec::new();
 
     for entry in entries {
-        if !entry.path.is_file() {
+        let key = canonical_session_key(entry);
+        if !completed.contains(&key) || !entry.path.is_file() {
+            completed.remove(&key);
             skipped_count += 1;
             continue;
         }
@@ -114,7 +125,6 @@ pub fn export_sessions_to_ai_coach_with_tier(
             .map_err(|e| format!("创建导出日期目录失败 ({}): {}", dst_dir.display(), e))?;
         let dst_path = dst_dir.join(&entry.file_name);
 
-        let key = canonical_session_key(entry);
         let raw_str = match fs::read_to_string(&entry.path) {
             Ok(s) => s,
             Err(_) => {
@@ -158,6 +168,7 @@ pub fn export_sessions_to_ai_coach_with_tier(
         if let (AiReplayDetailTier::Tier3FullTrajectory, Some((data, _))) = (tier, &replay_loaded) {
             let dest = dst_path.with_extension("replay.json");
             if let Err(err) = write_replay_atomic(data, &dest) {
+                completed.remove(&key);
                 replay_errors.push(format!("{} ({err})", entry.file_name));
                 continue;
             }
@@ -203,6 +214,11 @@ pub fn export_sessions_to_ai_coach_with_tier(
         state.updated_at = now_iso;
         write_preserved_coach_state(&ai_coach_dir, &state)?;
         write_manifest(&exported_root, &state, Some(tier_tag))?;
+        if !completed.is_empty() {
+            // 仅提交本次成功处理的键；其他批次曾中断的同名/同日记录不被顺带确认。
+            pending.retain(|key| !completed.contains(key));
+            store_pending_export_keys(&ai_coach_dir, &pending)?;
+        }
     }
     if none_exported {
         return Err(if incomplete_or_corrupt_skipped > 0 {
