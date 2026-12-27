@@ -159,6 +159,72 @@ def check_metric(name, old, new, stat):
                 threshold=threshold, noise=noise, state=state)
 
 
+def check_tray(folder):
+    """QA-BUG-039。同轮普通最小化作对照，离线重读原始结果，不改写归档。"""
+    try:
+        info = read(folder / "manifest.json")
+        cfg = info["config"]
+        count = cfg["rounds"]
+        if (info["completed"] is not True or cfg["suite"] not in ("window", "full")
+                or count < 3 or cfg["window_seconds"] < 1):
+            raise ValueError("需要至少三轮完整 window 或 full 测量")
+        runs = [r for r in info["runs"] if r["test"] in ("window", "native")]
+        if (sorted(r["round"] for r in runs) != list(range(1, count + 1))
+                or stats([r["system_busy_pct"] for r in runs])["maximum"] > 50):
+            raise ValueError("缺少窗口轮次或系统总负载超过 50%")
+
+        def load_phase(phase):
+            direct = phase == "direct_hide"
+            case = "window_" + phase
+            cpu, ui, cycles, frames = [], [], [], []
+            for n in range(1, count + 1):
+                row = read(folder / ("round-%02d" % n) / (case + ".json"))
+                meta, values = row["meta"], row["metrics"]
+                if (row["case"] != case or not math.isfinite(meta["elapsed_s"])
+                        or meta["elapsed_s"] < cfg["window_seconds"] * .95):
+                    raise ValueError("状态名称或测量时长不符 " + case)
+                if direct:
+                    valid = meta["hidden"] is True and meta["polling"] is False
+                else:
+                    st = meta["status"]
+                    valid = (st["visible"] is False if phase == "tray"
+                             else st["visible"] is True and st["minimized"] is True)
+                if not valid:
+                    raise ValueError("窗口状态或轮询条件不符 " + case)
+                cpu.append(stats(values["cpu_total_pct"]))
+                ui.append(stats(values["ui_cpu_total_pct"]))
+                cycles.append(stats(values["ui_mcycles_s"]))
+                frames.append(meta["frames"])
+                if (cpu[-1]["n"] != 1 or ui[-1]["n"] != 1
+                        or cycles[-1]["n"] != (1 if direct else cfg["window_seconds"])):
+                    raise ValueError("CPU 或周期样本数不符 " + case)
+            return cpu, median(v["p50"] for v in ui), median(v["p50"] for v in cycles), stats(frames)["maximum"]
+
+        control, _, _, _ = load_phase("minimized")
+        states = set()
+        for phase in ("tray", "direct_hide"):
+            cpu, ui, cycles, frames = load_phase(phase)
+            key = "window_" + phase + ".cpu_total_pct"
+            result = check_metric(key, control, cpu, "p50")
+            floor = rule(key)[2]
+            # 进程的其他线程也会工作。只有 UI 时间与周期同时支持时才判为 UI 持续高占用。
+            if result["state"] == "regression" and ui > floor and cycles > 0:
+                state = "regression"
+            elif (result["state"] != "ok" or max(result["before"], ui) > floor
+                  or any(r["p50"] > floor for r in cpu) or frames or (ui == 0 and cycles > 0)):
+                state = "recheck"
+            else:
+                state = "ok"
+            states.add(state)
+            print("QA-BUG-039", phase, state, "minimized %.3f%%, hidden %.3f%%, "
+                  "UI %.3f%% / %.3f Mcycles/s, max updates %d" %
+                  (result["before"], result["after"], ui, cycles, frames))
+        return 1 if "regression" in states else 2 if "recheck" in states else 0
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print("QA-BUG-039 recheck", str(exc))
+        return 2
+
+
 def compare(old, new):
     a, b = [read(path / "manifest.json") for path in (old, new)]
     if not a["completed"] or not b["completed"]:

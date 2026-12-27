@@ -110,12 +110,15 @@ cargo test
 
 ```powershell
 python qa/perf.py
+python qa/perf.py --suite window --rounds 4 --window-seconds 20 --check-tray
+python qa/perf.py --check-tray "$new"
 python qa/perf.py --suite full --rounds 5 --seconds 30 --window-seconds 20
 python qa/perf.py --suite soak
 python qa/perf.py --compare "$old" "$new"
 ```
 
-- 默认 `core` 串行跑 3 轮采集、整局分析/回放编码、诊断缓存、抽屉、千局与万局索引、聚合、页面、动效和回放。可单独选 `--suite sampling` 或 `--suite history`。采集测实际跨进程读取、相对等待及并发导出，诊断的绝对定时单独列出。无头 UI 计入三角化，不含 GPU。
+- 默认 `core` 串行跑 3 轮采集、整局分析/回放编码、诊断缓存、抽屉、千局与万局索引、聚合、页面、动效和回放。可单独选 `--suite sampling` 或 `--suite history`。采集测实际跨进程读取、截止时间补偿及并发导出，用同一定时器的固定帧数诊断单独列出。无头 UI 计入三角化，不含 GPU。
+- `--check-tray` 在至少 3 轮的 `window` 或 `full` 后检查隐藏空转。也可以单独传入已有完整结果目录 `$new`，只读原始数据。用同轮最小化对照关闭转隐藏和独立直接隐藏，无需旧版本。进程 CPU 增幅超过原有门槛和波动范围、UI 线程 CPU 中位超过单核 2% 且周期增加时返回 1，即使应用没有重绘也会检出。资料不足、负载过高、隐藏时有重绘或 CPU 时间与周期读数存疑时返回 2，正常返回 0。新测量可同时传 `--baseline "$old"`，任一检查报回归时优先返回 1。
 - `window` 在独立 Win32 桌面运行真实 eframe + OpenGL，加入 `full` 可和 core 一次跑完。无桌面权限或驱动不可用时会失败，不回落至当前桌面。测试程序不启动产品主入口、采集守护或系统托盘图标。idle、refresh、refresh33 和 challenge 模拟应用收到的前台焦点，refresh 两档每帧额外请求 16/33 ms 后重绘，challenge 注入挑战状态。后台、最小化、关闭转隐藏按原生窗口状态核验。另起进程直接隐藏，在观测窗口内停止轮询。CPU 按单逻辑核计，同时记录进程与 UI 线程的百万周期/秒以复核接近零或波动较大的读数。周期不直接换算为 CPU 百分比。GPU 取进程最忙的 3D 引擎，结果不代表游戏帧率。
 - `mixed` 在独立窗口最小化、关闭转隐藏、16 ms 持续刷新三种状态轮换时运行相同采集基准。窗口和采样是独立进程，测的是系统资源竞争，不含产品共享锁。
 - `soak` 默认同一进程循环 10 次，每次依次测空闲、16 ms 刷新、挑战和后台，各预热 5 秒再采约 40 秒。调整 `--cycles` 和 `--window-seconds` 可延长。按同一状态比较首尾，持续增长需再用更长稳态复核。

@@ -84,6 +84,69 @@ class PerfTests(unittest.TestCase):
         self.assertEqual(state("a.refresh_ms", [0]*3, [.1]*3), "ok")
         self.assertEqual(state("a.cpu_total_pct", [0]*3, [80]*3), "regression")
 
+    def tray_fixture(self, root):
+        info = dict(completed=True, config=dict(suite="window", rounds=3, window_seconds=10),
+                    runs=[dict(round=i, test="native", system_busy_pct=15) for i in range(1, 4)])
+        perf.write(root/"manifest.json", info)
+        for i in range(1, 4):
+            folder = root/("round-%02d" % i)
+            folder.mkdir()
+            for phase in ("minimized", "tray", "direct_hide"):
+                direct = phase == "direct_hide"
+                case = "window_" + phase
+                meta = dict(frames=0, elapsed_s=10.1, hidden=direct, polling=not direct,
+                            status=dict(visible=phase == "minimized", minimized=True))
+                metrics = dict(cpu_total_pct=[.12], ui_cpu_total_pct=[0], ui_mcycles_s=[0]*(1 if direct else 10))
+                perf.write(folder/(case+".json"), dict(case=case, meta=meta, metrics=metrics))
+
+    def test_tray_check_detects_either_busy_path_even_without_updates(self):
+        for case in ("window_tray", "window_direct_hide"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+                root = Path(tmp)
+                self.tray_fixture(root)
+                self.assertEqual(report.check_tray(root), 0)
+                for path in root.glob("round-*/"+case+".json"):
+                    row = report.read(path)
+                    data = row["metrics"]
+                    data["cpu_total_pct"] = [85]
+                    data["ui_cpu_total_pct"] = [84]
+                    data["ui_mcycles_s"] = [4100]*len(data["ui_mcycles_s"])
+                    perf.write(path, row)
+                self.assertEqual(report.check_tray(root), 1)
+                self.assertFalse((root/"summary.json").exists())
+
+    def test_tray_check_preserves_uncertainty(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            self.tray_fixture(root)
+            for condition in ("other_thread", "outlier", "cycles_only", "updated", "short", "polling", "missing"):
+                for path in root.glob("round-*/window_direct_hide.json"):
+                    row = report.read(path)
+                    busy = condition == "other_thread" or (condition == "outlier" and path.parent.name == "round-02")
+                    row["metrics"]["cpu_total_pct"] = [70] if busy else [0]
+                    row["metrics"]["ui_mcycles_s"] = [3000] if condition == "cycles_only" else [0]
+                    row["meta"].update(frames=int(condition == "updated"), polling=condition == "polling",
+                                       elapsed_s=1 if condition == "short" else 10)
+                    if condition == "missing":
+                        del row["metrics"]["ui_mcycles_s"]
+                    perf.write(path, row)
+                self.assertEqual(report.check_tray(root), 2, condition)
+
+    def test_tray_check_refuses_incomplete_or_busy_runs(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            self.tray_fixture(root)
+            p = root/"manifest.json"
+            info = report.read(p)
+            info["config"]["suite"] = "full"
+            perf.write(p, info)
+            self.assertEqual(report.check_tray(root), 0)
+            for change in (dict(completed=False), dict(runs=[]),
+                           dict(config=dict(info["config"], rounds=2)),
+                           dict(runs=[dict(r, system_busy_pct=68) for r in info["runs"]])):
+                perf.write(p, dict(info, **change))
+                self.assertEqual(report.check_tray(root), 2)
+
     def test_generated_comparison_and_missing_case(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             a, b = Path(tmp) / "old", Path(tmp) / "new"

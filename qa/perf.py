@@ -231,9 +231,12 @@ def benchmark(args):
     info["completed"] = True
     write(out / "manifest.json", info)
     print("Completed", out, flush=True)
+    codes = []
     if args.baseline:
-        return perf_report.compare(args.baseline, out)
-    return 0
+        codes.append(perf_report.compare(args.baseline, out))
+    if args.check_tray:
+        codes.append(perf_report.check_tray(out))
+    return 1 if 1 in codes else 2 if 2 in codes else 0
 
 
 def main():
@@ -250,7 +253,19 @@ def main():
     parser.add_argument("--baseline", type=Path, help="可选，和已有结果目录比较")
     parser.add_argument("--summarize", type=Path, help="根据原始结果重建报告")
     parser.add_argument("--compare", nargs=2, type=Path, metavar=("OLD", "NEW"), help="只比较两个结果目录")
+    parser.add_argument("--check-tray", type=Path, nargs="?", const=True, metavar="RESULT",
+                        help="在 window/full 后检查隐藏 UI 占用，或提供已有结果目录只读检查。0 通过，1 疑似回归，2 复核")
     args = parser.parse_args()
+    if args.check_tray:
+        if args.summarize or args.compare:
+            parser.error("--check-tray 不与 --summarize、--compare 混用")
+        if isinstance(args.check_tray, Path):
+            if args.baseline:
+                parser.error("只读检查已有结果时不能指定 --baseline")
+            import perf_report
+            return perf_report.check_tray(args.check_tray)
+        if args.suite not in ("window", "full") or args.rounds < 3:
+            parser.error("--check-tray 需要 --suite window 或 full，至少三轮")
     if args.summarize:
         import perf_report
         info = perf_report.read(args.summarize / "manifest.json")
