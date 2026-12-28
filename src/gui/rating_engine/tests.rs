@@ -240,12 +240,12 @@ fn r11_extreme_day_is_clipped_and_shrunk() {
         name: "Static",
         axis: StaticClick,
         mask: base.mask(),
-        history: vec![vec![base; 3]; 4],
+        history: (-4..0).map(|d| (d, vec![base; 3])).collect(),
         current: (0..8)
             .map(|d| (d, vec![if d == 7 { extreme } else { base }]))
             .collect(),
     };
-    let result = aggregate::point(&[scene], 7, 28., None);
+    let result = aggregate::point(&[scene], 7, 28., None).unwrap();
     assert!((result.score - 54.08).abs() < 0.02);
 }
 
@@ -385,4 +385,46 @@ fn broad_intervals_abstain_and_sparse_days_hide_intervals() {
     assert_eq!(a.status, EstimateStatus::Preliminary);
     assert!(a.effective_days < 5.);
     assert_eq!(a.ci95, None);
+}
+
+#[test]
+fn shared_day_bootstrap_preserves_cross_map_correlation() {
+    let base = features::Sample{axis:StaticClick,quality:1.,values:[Some(70.),Some(0.7),Some(72.),Some(120.)]};
+    let up = features::Sample{values:[Some(79.),Some(0.85),Some(81.),Some(75.)],..base};
+    let down = features::Sample{values:[Some(61.),Some(0.55),Some(63.),Some(165.)],..base};
+    let names:Vec<_>=(0..6).map(|i|format!("shared-map-{i}")).collect();
+    let make_scenes=|independent:bool| -> Vec<Scene<'_>> {
+        names.iter().enumerate().map(|(i,name)|Scene{
+            name,axis:StaticClick,mask:15,
+            history:(0..4).map(|d|(d,vec![base;3])).collect(),
+            current:(0..8).map(|d|{
+                let sign=if independent { (d as usize & (i+1)).count_ones()%2 == 0 } else { d%2==0 };
+                (4+d,vec![if sign {up}else{down};3])
+            }).collect()
+        }).collect()
+    };
+    let scenes=make_scenes(false);
+    let mut one=AbilityEstimate::empty(StaticClick);
+    let mut six=AbilityEstimate::empty(StaticClick);
+    aggregate::estimate(&mut one,&scenes[..1],11,HALF_LIFE_DAYS,&||false).unwrap();
+    aggregate::estimate(&mut six,&scenes,11,HALF_LIFE_DAYS,&||false).unwrap();
+    let (lo1,hi1)=one.ci95.unwrap();
+    let (lo6,hi6)=six.ci95.unwrap();
+    assert!((lo1-lo6).abs()<1e-9 && (hi1-hi6).abs()<1e-9, "{one:?} {six:?}");
+    assert_eq!(six.status,EstimateStatus::Unstable);
+    let scenes=make_scenes(true);
+    let independent=confidence::interval(&scenes,11,HALF_LIFE_DAYS,&||false).unwrap().unwrap();
+    assert!(independent.1-independent.0<hi6-lo6);
+}
+
+#[test]
+fn a_cluster_sample_without_a_map_or_its_history_is_not_a_score() {
+    let sample=extract(&click(50))[0];
+    let scenes=[
+        Scene{name:"a",axis:StaticClick,mask:sample.mask(),history:vec![(0,vec![sample])],current:vec![(2,vec![sample])]},
+        Scene{name:"b",axis:StaticClick,mask:sample.mask(),history:vec![(1,vec![sample])],current:vec![(3,vec![sample])]},
+    ];
+    let counts=BTreeMap::from([(0,2),(2,2)]);
+    assert!(aggregate::point(&scenes,3,28.,Some(&counts)).is_none());
+    assert!(aggregate::point(&scenes,3,28.,None).is_some());
 }

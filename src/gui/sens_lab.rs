@@ -560,8 +560,8 @@ fn help_marker(ui: &mut egui::Ui, lang: UiLang, term: &str) {
     let text = match term {
         texts::SENS_GATING => tr(
             lang,
-            "每次换档先热身。本轮交错测完 5 档，至少 3 组用于拟合，最后一组单独确认。历史数据只用于探索和复测。",
-            "Warm up after each change. Test five interleaved steps in at least three passes plus a held-out confirmation pass. History supports retesting only.",
+            "每次换档先热身。五档轮换测试顺序，五组各档覆盖全部顺位，再用不同顺序单独确认。三组仍可作为候选复测；历史只用于探索。",
+            "Warm up after each change. Rotate five steps across five passes, then confirm in a different-order pass. Three passes still support a candidate; history is exploratory.",
         ),
         texts::SENS_LOSS_CURVE => tr(
             lang,

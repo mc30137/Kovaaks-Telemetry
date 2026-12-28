@@ -635,7 +635,7 @@ pub(super) fn render_verdict_banner(
                     });
 
                     if let Some((lo,hi))=evidence.confidence_interval_cm {
-                        let label=if evidence.effective_blocks<6 {tr(lang,"初步区间","Preliminary interval")}else{tr(lang,"95% 区间","95% interval")};
+                        let label=tr(lang,"95% 重采样区间","95% bootstrap interval");
                         ui.label(format!("{label}  {lo:.2}–{hi:.2} cm · {} {} · Bootstrap {:.1}% · {} {:.2}%",
                             evidence.effective_blocks,tr(lang,"组","blocks"),100.0*evidence.valid_fit_ratio,
                             tr(lang,"留一最大偏移","Max leave-one-out shift"),evidence.leave_one_out_shift_pct.unwrap_or_default()));

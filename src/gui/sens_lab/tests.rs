@@ -75,8 +75,9 @@ fn assert_abstained(m:&SensRecommendation){
 
 fn convex(blocks:usize)->Vec<CachedSensRun>{
     let mut runs=vec![];
-    for _ in 0..blocks{
-        for j in [0,-1,1,-2,2]{
+    for pass in 0..blocks{
+        for position in 0..5{
+            let j=[0,-1,1,-2,2][(position+pass)%5];
             let x=0.1*j as f64;
             let cm=40.0*x.exp();
             let y=0.20+8.0*x*x;
@@ -96,8 +97,11 @@ fn convex(blocks:usize)->Vec<CachedSensRun>{
     runs
 }
 
+fn fixture_plan()->[f64;5]{
+    [0,-1,1,-2,2].map(|j|40.0*(0.1*j as f64).exp())
+}
 fn formal(runs:&[CachedSensRun])->SensRecommendation{
-    estimate(&experiment(runs,Some(&[])),TacticalFlick,40.0)
+    estimate(&experiment(runs,Some(&fixture_plan())),TacticalFlick,40.0)
 }
 
 #[test]
@@ -220,7 +224,7 @@ fn test_sens_hero_viewmodel_separates_probe_from_fit() {
     let low=formal(&convex(1));
     assert_abstained(&low);
     assert_eq!(low.next_probe_cm,Some(40.0));
-    let m=formal(&convex(4));
+    let m=formal(&convex(6));
     assert!(m.hero.has_sweet_spot);
     let (lo,hi)=m.hero.recommended_band_cm.unwrap();
     assert!(lo<40.0 && 40.0<hi);
@@ -1208,7 +1212,7 @@ fn s05_changed_run_excluded_before_assignment(){
 #[test]
 fn s06_acceleration_unreliable_empirical_or_conflict_stops_fitting(){
     for kind in 0..3{
-        let mut runs=convex(4);
+        let mut runs=convex(6);
         let r=&mut runs[0]; // Even a warmup is a calibration warning.
         let s=r.calibration.as_mut().unwrap();
         match kind{
@@ -1220,10 +1224,10 @@ fn s06_acceleration_unreliable_empirical_or_conflict_stops_fitting(){
         assert_abstained(&m);
         assert!(m.reason.0.contains("校准") && m.next_probe_cm.is_none());
     }
-    let mut runs=convex(4);
+    let mut runs=convex(6);
     runs[2].fov=90.0;
     assert_abstained(&formal(&runs));
-    let mut runs=convex(4);
+    let mut runs=convex(6);
     runs[2].has_recorded_start=false;
     assert_eq!(formal(&runs).evidence.status,Status::Candidate);
 }
@@ -1252,7 +1256,7 @@ fn s07_s08_s09_angle_edges_and_beam_exclusion(){
 
 #[test]
 fn s10_common_mask_drops_reversals_and_requires_on_target() {
-    let mut runs = convex(4);
+    let mut runs = convex(6);
     for r in &mut runs {
         r.is_beam_tracking = true;
         r.tracking_applicable = true;
@@ -1263,7 +1267,7 @@ fn s10_common_mask_drops_reversals_and_requires_on_target() {
             r.tracking_reversal_ms = 0.0;
         }
     }
-    let fit = |rs: &[CachedSensRun]| estimate(&experiment(rs, Some(&[])), PureTracking, 40.0);
+    let fit = |rs: &[CachedSensRun]| estimate(&experiment(rs, Some(&fixture_plan())), PureTracking, 40.0);
     let m = fit(&runs);
     assert_eq!(m.evidence.status, Status::Confirmed, "{m:?}");
     for r in &mut runs {
@@ -1280,8 +1284,8 @@ fn s10_common_mask_drops_reversals_and_requires_on_target() {
 
 #[test]
 fn s11_hybrid_requires_both_modalities() {
-    let mut runs = convex(4);
-    let m = estimate(&experiment(&runs, Some(&[])), HybridArena, 40.0);
+    let mut runs = convex(6);
+    let m = estimate(&experiment(&runs, Some(&fixture_plan())), HybridArena, 40.0);
     assert_abstained(&m);
     assert_eq!(m.evidence.eligible_buckets, 0);
     assert_eq!(m.progress[0].1, 0);
@@ -1290,7 +1294,7 @@ fn s11_hybrid_requires_both_modalities() {
         r.tracking_gain_mean = Some(1.0);
         r.tot = Some(75.0);
     }
-    assert!(estimate(&experiment(&runs, Some(&[])), HybridArena, 40.0).hero.has_sweet_spot);
+    assert!(estimate(&experiment(&runs, Some(&fixture_plan())), HybridArena, 40.0).hero.has_sweet_spot);
 }
 
 #[test]
@@ -1307,8 +1311,8 @@ fn s13_log_quadratic_recovers_40_with_paired_bootstrap() {
     let m = formal(&runs);
     assert_eq!(m.evidence.status, Status::Confirmed, "{m:?}");
     assert!((m.hero.optimal_cm.unwrap() - 40.0).abs() < 1e-8);
-    assert_eq!(m.evidence.effective_blocks, 6);
-    assert_eq!(m.evidence.scored_runs, 60);
+    assert_eq!(m.evidence.effective_blocks, 5);
+    assert_eq!(m.evidence.scored_runs, 50);
     assert_eq!(m.evidence.valid_fit_ratio, 1.0);
     assert_eq!(m.evidence.neighborhood_ratio, 1.0);
     let (lo, hi) = m.evidence.confidence_interval_cm.unwrap();
@@ -1334,7 +1338,7 @@ fn s14_monotone_flat_double_and_edge_valleys_abstain() {
 
 #[test]
 fn s15_pb_cannot_rank_steps_and_repeated_decline_only_vetoes() {
-    let mut runs = convex(4);
+    let mut runs = convex(6);
     let before = formal(&runs);
     runs[4].official_score *= 100.0;
     let after = formal(&runs);
@@ -1344,7 +1348,7 @@ fn s15_pb_cannot_rank_steps_and_repeated_decline_only_vetoes() {
     for r in &mut runs {
         r.official_score = if r.cm_per_360 == Some(40.0) { -5.0 } else { 0.0 };
     }
-    let m = estimate(&experiment(&runs, Some(&[])), TacticalFlick, 40.0 * 0.1_f64.exp());
+    let m = estimate(&experiment(&runs, Some(&fixture_plan())), TacticalFlick, 40.0 * 0.1_f64.exp());
     assert_abstained(&m);
     assert!(m.reason.0.contains("官方"));
 }
@@ -1370,7 +1374,7 @@ fn s16_extreme_run_and_independent_confirmation() {
 
 #[test]
 fn s17_repeated_angle_disagreement_uses_minimum_denominators() {
-    let mut runs = convex(4);
+    let mut runs = convex(6);
     for r in &mut runs {
         r.events = [0, 5, 3];
         r.gain_arm_over_18deg = Some(0.86);
@@ -1387,8 +1391,8 @@ fn s17_repeated_angle_disagreement_uses_minimum_denominators() {
 
 #[test]
 fn s18_wide_paired_bootstrap_interval_blocks_precision() {
-    let mut runs = convex(4);
-    for (block, shift) in runs.as_chunks_mut::<15>().0.iter_mut().zip([-0.08, 0.0, 0.08, 0.0]) {
+    let mut runs = convex(6);
+    for (block, shift) in runs.as_chunks_mut::<15>().0.iter_mut().zip([-0.08, -0.08, 0.0, 0.08, 0.08, 0.0]) {
         for r in block {
             let y = 0.2 + 8.0 * ((r.cm_per_360.unwrap() / 40.0).ln() - shift).powi(2);
             r.overshoot_pct = 50.0 * y;
@@ -1420,9 +1424,9 @@ fn s19_hero_chart_and_silent_card_agree_for_every_status() {
     for (n, status, level) in [
         (3, Status::Explore, SilentSensVerdictLevel::InsufficientData),
         (9, Status::Candidate, SilentSensVerdictLevel::Candidate),
-        (60, Status::Confirmed, SilentSensVerdictLevel::Confirmed),
+        (90, Status::Confirmed, SilentSensVerdictLevel::Confirmed),
     ] {
-        let e = experiment(&convex(4)[..n], Some(&[]));
+        let e = experiment(&convex(6)[..n], Some(&fixture_plan()));
         let m = estimate(&e, TacticalFlick, 40.0);
         let d = diagnosis::describe(&m, &e.buckets, 40.0);
         assert_eq!((m.evidence.status, d.level), (status, level));
@@ -1457,7 +1461,7 @@ fn s20_zero_roundtrip_after_dpi_and_fov_change() {
 
 #[test]
 fn e06_e10_clipboard_is_the_exact_objective_packet_for_any_provider() {
-    let exp = experiment(&convex(4), Some(&[]));
+    let exp = experiment(&convex(6), Some(&fixture_plan()));
     let before = serde_json::to_vec(&exp.buckets).unwrap();
     let hw = HardwareContextExport { current_cm_per_360: 40.0, ..Default::default() };
     let export = |provider: fn(&Experiment) -> SensRecommendation| {
@@ -1512,4 +1516,78 @@ fn cache_generation_invalidates_content_even_with_identical_list_timestamp() {
     entries.iter_mut().find(|e| e.path == path).unwrap().modified_epoch_secs = secs;
     state.refresh_cache(&entries, 2, &scan);
     assert_eq!(state.run_cache[&path].1.as_ref().unwrap().micro_corr_ms, 125.0);
+}
+
+/// Compare planned progress and confirmation using the actual five guide settings.
+fn guided_evidence(passes: usize, rotate: bool, setting_signal: bool, time_slope: f64) -> (Vec<CachedSensRun>, [f64;5]) {
+    let targets = [0.0, -0.08, 0.08, -0.16, 0.16].map(|v| 40.0 / (1.0 + v));
+    let mut runs = Vec::new();
+    for pass in 0..passes {
+        for pos in 0..5 {
+            let j = if rotate {(pos+pass)%5} else {pos};
+            let cm = targets[j];
+            let y = 0.20 + time_slope * pos as f64 + if setting_signal { 8.0 * (cm/40.0_f64).ln().powi(2) } else { 0.0 };
+            for _ in 0..3 {
+                let mut r=mk_cached_run(50.0*y,50.0*y,0.12*y,1.0,false);
+                r.scenario_hash="map".into();
+                r.click_drift_norm=0.15*y;
+                r.micro_corr_ms=150.0*y;
+                r.cm_per_360=Some(cm);
+                r.has_recorded_start=true;
+                r.epoch_ms+=60000*runs.len() as u64;
+                r.fov=103.0;
+                r.calibration=Some(SensitivityMeta{cm_per_360:cm as f32,dpi:800,sens_scale:"cm360".into(),..Default::default()});
+                runs.push(r);
+            }
+        }
+    }
+    (runs, targets)
+}
+
+#[test]
+fn fixed_order_is_not_confirmation_and_balancing_rejects_time_only_valley() {
+    let (runs, plan) = guided_evidence(7, false, false, 0.07);
+    let m = estimate(&experiment(&runs,Some(&plan)),TacticalFlick,40.0);
+    assert_eq!(m.evidence.status, Status::Candidate);
+    assert_abstained(&m);
+    let (runs, plan) = guided_evidence(6, true, false, 0.07);
+    assert_abstained(&estimate(&experiment(&runs,Some(&plan)),TacticalFlick,40.0));
+    let (runs, plan) = guided_evidence(6, true, true, 0.001);
+    let m = estimate(&experiment(&runs,Some(&plan)),TacticalFlick,40.0);
+    assert_eq!(m.evidence.status, Status::Confirmed, "{m:?}");
+    assert!((m.hero.optimal_cm.unwrap()-40.0).abs()<0.1);
+    let m = estimate(&experiment(&runs[..45],Some(&plan)),TacticalFlick,40.0);
+    assert_eq!(m.evidence.status, Status::Candidate);
+    assert_abstained(&m);
+}
+
+#[test]
+fn only_planned_steps_contribute_to_confirmation_and_stray_tail_cannot_erase_passes() {
+    let (mut runs, plan) = guided_evidence(6, true, true, 0.0);
+    let e = experiment(&runs,Some(&plan));
+    let before = estimate(&e,TacticalFlick,40.0);
+    assert_eq!(before.evidence.status,Status::Confirmed,"{before:?}");
+    let mut stray = runs.last().unwrap().clone();
+    stray.epoch_ms += 60000;
+    stray.cm_per_360 = Some(60.0);
+    stray.calibration.as_mut().unwrap().cm_per_360=60.0;
+    runs.push(stray);
+    let after = estimate(&experiment(&runs,Some(&plan)),TacticalFlick,40.0);
+    assert_eq!(after.hero.optimal_cm,before.hero.optimal_cm);
+    assert_eq!(after.evidence.confidence_interval_cm,before.evidence.confidence_interval_cm);
+    assert_eq!(after.evidence.effective_blocks,before.evidence.effective_blocks);
+
+    // Four unplanned settings are substitutes, never completed guide steps.
+    let (mut runs, plan) = guided_evidence(6,true,true,0.0);
+    for r in &mut runs {
+        let i = plan.iter().position(|&v|r.cm_per_360==Some(v)).unwrap();
+        let cm = [40.0,44.5,36.0,51.0,31.0][i];
+        r.cm_per_360=Some(cm);
+        r.calibration.as_mut().unwrap().cm_per_360=cm as f32;
+    }
+    let e=experiment(&runs,Some(&plan));
+    let pending=SensRecommendation::pending(&e,&plan,TacticalFlick);
+    let m=confidence::estimate(&e,TacticalFlick,40.0,pending,&AtomicBool::new(false));
+    assert_eq!(&m.progress[1..], &[(0,0);4]);
+    assert_abstained(&m);
 }

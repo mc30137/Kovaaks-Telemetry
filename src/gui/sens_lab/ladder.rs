@@ -27,8 +27,8 @@ pub(super) fn render_ladder(
             ui.label(
                 RichText::new(tr(
                     lang,
-                    "交错式 5 档测试向导（0% → -8% → +8% → -16% → +16%）",
-                    "5-Rung Interleaved Log Ladder (0% → -8% → +8% → -16% → +16%)",
+                    "交错式 5 档测试向导",
+                    "5-Step Counterbalanced Test Ladder",
                 ))
                 .size(14.0)
                 .bold()
@@ -45,7 +45,7 @@ pub(super) fn render_ladder(
             ));
             return;
         }
-        ui.label(tr(lang,"每次换档先热身。均衡目标的进度取定位、跟枪两类有效计分局数中较小的一个。","Warm up after each change. Balanced progress uses the lower of the clicking and tracking counts."));
+        ui.label(tr(lang,"首组①②③④⑤，下一组②③④⑤①，依次轮换起点，五组后另换顺序确认。每次换档先热身 1 局、有效计分 2 局。均衡进度取定位和跟枪较小数。","Start ①②③④⑤, then ②③④⑤①; rotate the starting step for five passes and confirm in a separate order. Warm up once and score twice per visit. Balanced progress uses the smaller count."));
         let columns = ((ui.available_width() / 180.).floor() as usize).clamp(1, ladder.len());
         for row in ladder.chunks(columns) {
             ui.columns(columns, |cols| {

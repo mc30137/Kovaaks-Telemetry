@@ -61,18 +61,19 @@ pub(super) fn point(
     scenes: &[Scene<'_>],
     end: i64,
     half_life: f64,
-    mut rng: Option<&mut confidence::Sampler>,
-) -> Point {
+    counts: Option<&BTreeMap<i64, usize>>,
+) -> Option<Point> {
     type MapDays<'a> = BTreeMap<&'a str, BTreeMap<i64, Vec<(f64, f64)>>>;
     let mut maps = MapDays::new();
     let mut speed_guard = false;
     for scene in scenes {
-        let history: Vec<_> = (0..scene.history.len())
-            .map(|i| {
-                let j = rng.as_mut().map_or(i, |r| r.index(scene.history.len()));
-                scene.history[j].as_slice()
-            })
+        let copies = |d: &i64| counts.map_or(1, |c| c.get(d).copied().unwrap_or(0));
+        let history: Vec<_> = scene.history.iter()
+            .flat_map(|(d, runs)| std::iter::repeat_n(runs.as_slice(), copies(d)))
             .collect();
+        if history.is_empty() {
+            return None;
+        }
         let anchor = scene.fit(&history);
         let days = maps.entry(scene.name).or_default();
         for (day, runs) in &scene.current {
@@ -93,12 +94,19 @@ pub(super) fn point(
                 let q = values.iter().map(|v| v.1).sum::<f64>();
                 let weight = (q / 2.).min(1.) * decay(end - d, half_life);
                 *all_days.entry(d).or_default() += weight;
-                (weighted_median(values, q), weight)
+                (d, weighted_median(values, q), weight)
             })
             .collect();
-        let sample: Vec<_> = (0..blocks.len())
-            .map(|i| blocks[rng.as_mut().map_or(i, |r| r.index(blocks.len()))])
-            .collect();
+        let sample: Vec<_> = blocks.iter()
+            .flat_map(|&(d, z, w)| {
+                let n = counts.map_or(1, |c| c.get(&d).copied().unwrap_or(0));
+                std::iter::repeat_n((z, w), n)
+            }).collect();
+        // A bootstrap draw with no evidence for a map cannot estimate the
+        // same target. Do not silently drop it or invent a neutral score.
+        if sample.is_empty() {
+            return None;
+        }
         let n = effective(sample.iter().map(|v| v.1));
         let weight = sample.iter().map(|v| v.1).sum::<f64>();
         if n > 0. {
@@ -106,12 +114,12 @@ pub(super) fn point(
             estimates.push((mean * n / (n + 4.), n.sqrt().min(3.)));
         }
     }
-    Point {
+    Some(Point {
         score: combine(estimates),
         effective_days: effective(all_days.values().copied()),
         days: all_days.len(),
         speed_guard,
-    }
+    })
 }
 
 pub(super) fn estimate(
@@ -121,7 +129,7 @@ pub(super) fn estimate(
     half_life: f64,
     cancelled: &impl Fn() -> bool,
 ) -> Option<()> {
-    let p = point(scenes, end, half_life, None);
+    let p = point(scenes, end, half_life, None)?;
     a.speed_guard = p.speed_guard;
     a.effective_days = p.effective_days;
     a.distinct_scenarios = scenes
@@ -143,7 +151,11 @@ pub(super) fn estimate(
         return Some(());
     }
     if a.effective_days >= 5. {
-        a.ci95 = Some(confidence::interval(scenes, end, half_life, cancelled)?);
+        a.ci95 = confidence::interval(scenes, end, half_life, cancelled)?;
+        if a.ci95.is_none() {
+            a.status = EstimateStatus::Unstable;
+            return Some(());
+        }
     }
     let width = a.ci95.map(|(lo, hi)| hi - lo);
     if width.is_some_and(|w| w > 30.) {

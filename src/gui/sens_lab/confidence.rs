@@ -33,7 +33,7 @@ pub(super) struct SensCurveModel{
 
 type Reason=(&'static str,&'static str);
 const MORE:Reason=("请在同一场景完成至少 3 档，每次换档先热身 1 局，再计分至少 2 局。均衡目标需要定位和跟枪两类数据。","Test 3 steps in one scenario. Warm up once per change, then score at least twice. Balanced needs both clicking and tracking.");
-const RETEST:Reason=("仅作候选复测。请在本轮交错测完 5 档，至少重复 3 组，每档累计 6 局计分，再独立确认一组。","Candidate only. Interleave all 5 steps for at least 3 passes and 6 scored runs per step, then confirm in a separate pass.");
+const RETEST:Reason=("仅作候选复测。先做候选复测。本轮五档每组换序，五组各档覆盖全部顺位，再另做一组不同顺序确认。","Candidate only. Rotate five steps for five passes to cover every order position, then confirm in a different-order pass.");
 const UNSTABLE:Reason=("重复测量未能稳定定位谷底，请补测完整交错组。","The minimum is unstable. Repeat full interleaved passes.");
 const CONFLICT:Reason=("微调、手腕或手臂角度段的增益方向有分歧，请分段复测。角度段仅表示动作幅度。","Micro, wrist or arm angle bands disagree. Retest separately. Angles describe amplitude only.");
 
@@ -73,24 +73,68 @@ impl SensRecommendation{
 
 type Block=Vec<Vec<usize>>;
 
-fn passes(exp:&Experiment,ids:&[Vec<usize>])->Vec<Block>{
-    let n=ids.len();
-    if !exp.timed || n<5{return vec![]}
-    let mut blocks=vec![];
-    // Never join partial passes, monotonically ordered sweeps or missing steps.
-    for pass in exp.visits.chunks_exact(n){
-        let mut block=vec![vec![];n];
-        if pass.windows(2).all(|w|w[0].0<w[1].0) || pass.windows(2).all(|w|w[0].0>w[1].0){
-            return vec![];
-        }
-        for (j,visit) in pass{
-            if !block[*j].is_empty(){return vec![]}
-            block[*j]=visit.iter().copied().filter(|i|ids[*j].binary_search(i).is_ok()).collect();
-            if block[*j].is_empty(){return vec![]}
-        }
-        blocks.push(block);
+// Retain the actual order separately from the sorted physical setting IDs.
+// An unrelated visit or repeated step breaks only the partial pass, not
+// already completed passes. Off-plan observations remain available for exploration.
+type Pass = (Vec<usize>, Block);
+
+fn passes(exp: &Experiment, ids: &[Vec<usize>], steps: &[usize]) -> Vec<Pass> {
+    let n = steps.len();
+    if !exp.timed || n != 5 {
+        return vec![];
     }
-    blocks
+    let mut complete = Vec::new();
+    let mut order = Vec::new();
+    let mut block = vec![vec![]; n];
+    for (bucket, visit) in &exp.visits {
+        let Some(j) = steps.iter().position(|x| x == bucket) else {
+            order.clear();
+            block.iter_mut().for_each(Vec::clear);
+            continue;
+        };
+        let valid: Vec<_> = visit.iter().copied()
+            .filter(|i| ids[*bucket].binary_search(i).is_ok()).collect();
+        if order.contains(&j) || valid.len() < 2 {
+            order.clear();
+            block.iter_mut().for_each(Vec::clear);
+        }
+        if valid.len() < 2 {
+            continue;
+        }
+        order.push(j);
+        block[j] = valid;
+        if order.len() == n {
+            complete.push((std::mem::take(&mut order), std::mem::replace(&mut block, vec![vec![]; n])));
+        }
+    }
+    complete
+}
+
+// A fixed permutation repeated in every pass is perfectly confounded with
+// time-in-pass. Before confirmation use complete cycles of five passes where
+// every setting occupies every ordinal position exactly once (a Latin square).
+// Choose cycles by order alone, never by performance; reserve the latest pass.
+fn balanced_training(passes: &[Pass]) -> Option<(Vec<Block>, Block)> {
+    let (last, earlier) = passes.split_last()?;
+    let mut training = Vec::new();
+    let mut i = 0;
+    while i + 5 <= earlier.len() {
+        let cycle = &earlier[i..i+5];
+        let balanced = (0..5).all(|position| {
+            let mask = cycle.iter().fold(0u8, |m, (order, _)| m | (1 << order[position]));
+            mask == 0b11111
+        });
+        if balanced {
+            training.extend_from_slice(cycle);
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+    if training.last().is_none_or(|(order, _)| order == &last.0) {
+        return None;
+    }
+    Some((training.into_iter().map(|(_, block)| block).collect(), last.1.clone()))
 }
 
 struct Dataset<'a>{
@@ -204,11 +248,18 @@ pub(super) fn estimate(exp:&Experiment,profile:TargetGameProfile,base:f64,mut ou
         }
         return out.stop(MORE)
     }
-    let cm:Vec<_>=qualified.iter().map(|&i|exp.buckets[i].cm_per_360).collect();
-    let mut blocks=if qualified.len()==ids.len(){passes(exp,&ids)}else{vec![]};
-    let confirmation=if blocks.len()>=4{blocks.pop()}else{None};
-    if blocks.is_empty(){blocks.push(qualified.iter().map(|&i|ids[i].clone()).collect());}
-    else{out.evidence.effective_blocks=blocks.len();}
+    let planned = exp.planned.iter().copied().collect::<Option<Vec<_>>>()
+        .filter(|steps| steps.len() == 5 && steps.iter().all(|i| qualified.contains(i)))
+        .map(|mut steps| { steps.sort_unstable(); steps });
+    let steps = planned.as_ref().unwrap_or(&qualified);
+    let cm:Vec<_>=steps.iter().map(|&i|exp.buckets[i].cm_per_360).collect();
+    let formal = planned.as_ref().and_then(|steps| balanced_training(&passes(exp, &ids, steps)));
+    let (blocks, confirmation) = if let Some((blocks, confirm)) = formal {
+        out.evidence.effective_blocks = blocks.len();
+        (blocks, Some(confirm))
+    } else {
+        (vec![steps.iter().map(|&i|ids[i].clone()).collect()], None)
+    };
     let training:Vec<Vec<_>>=(0..cm.len()).map(|j|blocks.iter().flat_map(|b|b[j].iter().copied()).collect()).collect();
     out.evidence.scored_runs=training.iter().map(Vec::len).sum();
     let Some(mask)=Mask::common(&exp.runs,&training,profile,false) else{return out.stop(MORE)};

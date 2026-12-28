@@ -42,6 +42,8 @@ pub(super) struct Experiment {
     pub scored: Vec<Vec<usize>>,
     pub runs: Vec<CachedSensRun>,
     pub visits: Vec<(usize,Vec<usize>)>,
+    /// Guided targets -> sorted bucket index, including unplayed targets.
+    pub planned: Vec<Option<usize>>,
     pub calibration: bool,
     pub mixed: bool,
     pub timed: bool,
@@ -73,11 +75,13 @@ impl Experiment {
         let mut groups:Vec<_>=groups.into_iter().enumerate().filter(|(_,g)|!g.is_empty()).map(|(j,g)| {
             let center=targets.get(j).copied().unwrap_or_else(|| (g[(g.len()-1)/2].1+g[g.len()/2].1)*0.5);
             debug_assert!(g.iter().all(|(_,cm)|within(*cm,center)));
-            (center,g)
+            (center,g,j)
         }).collect();
         groups.sort_by(|a,b|a.0.total_cmp(&b.0));
+        exp.planned=vec![None;targets.len()];
         let mut assignment=vec![None;exp.runs.len()];
-        for (j,(_,group)) in groups.iter().enumerate(){
+        for (j,(_,group,target)) in groups.iter().enumerate(){
+            if let Some(slot)=exp.planned.get_mut(*target){*slot=Some(j);}
             for &(i,_) in group {assignment[i]=Some(j);}
         }
         exp.scored.resize(groups.len(),Vec::new());
@@ -99,7 +103,7 @@ impl Experiment {
                 if plan.is_some(){exp.visits.last_mut().unwrap().1.push(i);}
             }
         }
-        for (j,(center,group)) in groups.iter().enumerate(){
+        for (j,(center,group,_)) in groups.iter().enumerate(){
             let scored:Vec<_>=exp.scored[j].iter().map(|&i|&exp.runs[i]).collect();
             let accel=group.iter().any(|&(i,_)|exp.runs[i].accel_suspected);
             exp.buckets.push(super::buckets::measure(*center,group.len(),&scored,accel));

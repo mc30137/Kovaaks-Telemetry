@@ -25,7 +25,7 @@ impl Scale {
 pub(super) struct Scene<'a> {
     pub name: &'a str,
     pub axis: AbilityAxis,
-    pub history: Vec<Vec<Sample>>,
+    pub history: Vec<(i64, Vec<Sample>)>,
     pub current: Vec<(i64, Vec<Sample>)>,
     pub mask: u16,
 }
@@ -163,7 +163,7 @@ pub(super) fn prepare<'a>(
     Some(Scene {
         name: &key.name,
         axis: a.axis,
-        history: history.into_iter().map(|(_, r)| r).collect(),
+        history,
         current,
         mask,
     })

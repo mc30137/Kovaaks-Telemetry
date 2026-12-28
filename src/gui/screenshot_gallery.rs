@@ -1441,8 +1441,9 @@ mod phase2_sens {
         // Same interleaved passes as S18. Only the location of the loss
         // minimum varies between passes in the wide-interval case.
         let mut runs = Vec::new();
-        for shift in if narrow { [-0.08, 0., 0.08, 0.] } else { [0.; 4] } {
-            for j in [0, -1, 1, -2, 2] {
+        for (pass, shift) in (if narrow { [-0.08, -0.08, 0., 0.08, 0.08, 0.] } else { [0.; 6] }).into_iter().enumerate() {
+            for pos in 0..5 {
+                let j = [0, -1, 1, -2, 2][(pos+pass)%5];
                 let x = 0.1 * f64::from(j);
                 let cm = 40. * x.exp();
                 let y = 0.2 + 8. * (x - shift).powi(2);
@@ -1476,7 +1477,8 @@ mod phase2_sens {
                 }
             }
         }
-        let exp = experiment::Experiment::new(&runs.iter().collect::<Vec<_>>(), Some(&[]));
+        let plan = [0, -1, 1, -2, 2].map(|j| 40. * (0.1 * f64::from(j)).exp());
+        let exp = experiment::Experiment::new(&runs.iter().collect::<Vec<_>>(), Some(&plan));
         let profile = TargetGameProfile::TacticalFlick;
         let pending = confidence::SensRecommendation::pending(&exp, &[40.], profile);
         let model = confidence::estimate(&exp, profile, 40., pending, &AtomicBool::new(false));
