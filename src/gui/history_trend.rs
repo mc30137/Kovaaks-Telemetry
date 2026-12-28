@@ -183,7 +183,7 @@ pub(crate) fn compute_pb_markers(
 
 /// 过滤出「同项目 + 当前口径 + 日期范围」的对局序列，按时间升序排列。
 pub(crate) fn trend_series<'a>(
-    rows: &'a [HistoryRunRow],
+    rows: impl IntoIterator<Item = &'a HistoryRunRow>,
     scenario_key: &str,
     include_official: bool,
     date_range: HistoryTrendDateRange,
@@ -191,7 +191,7 @@ pub(crate) fn trend_series<'a>(
 ) -> Vec<&'a HistoryRunRow> {
     let cutoff_days = today_days - 29;
     let mut series: Vec<&HistoryRunRow> = rows
-        .iter()
+        .into_iter()
         .filter(|r| r.scenario_key == scenario_key && !r.is_empty_run)
         .filter(|r| include_official || r.badge.is_complete())
         .filter(|r| match date_range {
@@ -526,7 +526,7 @@ pub(crate) fn render_trend_strip(
     action_out: &mut Option<HistoryShellAction>,
 ) {
     let series = trend_series(
-        rows,
+        state.index.scenario_rows(rows, scenario_key),
         scenario_key,
         state.trend_include_official,
         state.trend_date_range,

@@ -40,6 +40,7 @@ mod controls;
 mod export_controls;
 use controls::PendingCalcEdit;
 mod ladder;
+mod guide;
 mod diagnosis;
 mod math;
 mod objective_packet;
@@ -560,8 +561,8 @@ fn help_marker(ui: &mut egui::Ui, lang: UiLang, term: &str) {
     let text = match term {
         texts::SENS_GATING => tr(
             lang,
-            "每次换档先热身。五档轮换测试顺序，五组各档覆盖全部顺位，再用不同顺序单独确认。三组仍可作为候选复测；历史只用于探索。",
-            "Warm up after each change. Rotate five steps across five passes, then confirm in a different-order pass. Three passes still support a candidate; history is exploratory.",
+            "每次换档先热身。五档轮换测试顺序，五组各档覆盖全部顺位，再用不同顺序单独确认。三档即可探索候选，历史只用于探索。",
+            "Warm up after each change. Rotate five steps across five passes, then confirm in a different-order pass. Three steps allow candidate exploration. History is exploratory.",
         ),
         texts::SENS_LOSS_CURVE => tr(
             lang,
@@ -650,31 +651,33 @@ pub(crate) fn render_sens_lab_page(
                         );
                     });
                     let round = current_round_window(state);
-                    let (all_valid_runs, scenario_names) = select_sens_runs(
-                        sessions,
-                        &state.run_cache,
-                        &state.scenario_filter,
-                        round,
-                    );
-                    // The mask is derived from this exact data version and profile, and cached
-                    // with the result. Theme and language never affect the estimator.
-                    let key=cache::Key{
-                        generation, round:state.round_started_ms,
-                        scenario:state.scenario_filter.clone(),base:anchor,profile:state.profile,
-                        versions:(experiment::CLUSTER_VERSION,2),gear_changed,count:all_valid_runs.len(),
+                    let key = cache::Key {
+                        generation, round: state.round_started_ms,
+                        scenario: state.scenario_filter.clone(), base: anchor, profile: state.profile,
+                        versions: (experiment::CLUSTER_VERSION, 2), gear_changed,
                     };
-                    if state.analysis.as_ref().is_none_or(|c|c.key!=key){
-                        let targets:Vec<_>=ladder.iter().map(|s|s.target_cm_per_360).collect();
-                        let exp=experiment::Experiment::new(&all_valid_runs,state.round_started_ms.map(|_|targets.as_slice()));
-                        state.analysis=Some(cache::Cache::start(key,exp,&targets,ctx));
+                    if state.analysis.as_ref().is_none_or(|c| c.key != key ||
+                        round.as_ref().is_some_and(|w| !c.window.contains(w.end())))
+                    {
+                        // Scenario counts include other scenarios, too. Expire on crossing
+                        // any recorded start, even after a backwards clock adjustment.
+                        let window = round.as_ref().map_or(0..u64::MAX, |w| {
+                            cache::selection_window(*w.end(), state.run_cache.values()
+                                .filter_map(|(_, run)| run.as_ref())
+                                .filter(|r| r.has_recorded_start)
+                                .map(|r| r.epoch_ms))
+                        });
+                        let (runs, names) = select_sens_runs(
+                            sessions, &state.run_cache, &state.scenario_filter, round,
+                        );
+                        let targets: Vec<_> = ladder.iter().map(|s|s.target_cm_per_360).collect();
+                        state.analysis = Some(cache::Cache::start(key, &runs, &targets, ctx, names, window));
                     }
                     let analysis=state.analysis.as_mut().expect("initialized for this selection");
                     analysis.poll(ctx);
                     let model=&analysis.recommendation;
                     let buckets=&analysis.exp.buckets;
                     let silent_diag=diagnosis::describe(model,buckets,anchor);
-                    let scored:Vec<_>=analysis.exp.scored.iter().flatten().map(|&i|&analysis.exp.runs[i]).collect();
-                    let weakest_octant=summarize_weakest_octant(&scored);
 
                     ui.horizontal_wrapped(|ui| {
                         let grip_preset = find_grip_preset(grip_key);
@@ -712,7 +715,7 @@ pub(crate) fn render_sens_lab_page(
                                 }),
                             effective_fov_deg: state.scale.requires_fov().then_some(fov_val),
                             current_cm_per_360: base_cm,
-                            weakest_octant_summary: weakest_octant.clone(),
+                            weakest_octant_summary: analysis.weakest_octant.clone(),
                         };
 
                         export_controls::render_export_buttons(
@@ -728,7 +731,7 @@ pub(crate) fn render_sens_lab_page(
                     pending_edit = controls::render_controls(
                         ui, ctx, lang,
                         controls::FormInputs {
-                            all_valid_len: all_valid_runs.len(), scenario_names: &scenario_names,
+                            all_valid_len: analysis.exp.runs.len(), scenario_names: &analysis.scenarios,
                             current_sens, manual_capture,
                         },
                         controls::FormState {
@@ -756,7 +759,7 @@ pub(crate) fn render_sens_lab_page(
                         ui.label(format!("{} {anchor:.2} cm/360°",tr(lang,"本轮固定基准","Fixed round baseline")));
                     }
                     // ── 区块零：静默历史表现自动评估（与 Hero 共用当前档和门禁）──
-                    render_sensor_calibration(ui,lang,&all_valid_runs);
+                    render_sensor_calibration(ui, lang, analysis.calibration);
                     ui.add_space(8.0);
                     render_silent_diagnosis_card(
                         ui,
@@ -786,6 +789,12 @@ pub(crate) fn render_sens_lab_page(
 
                     ui.add_space(12.0);
 
+                    if !ladder.is_empty() {
+                        let practice = guide::build(lang, model, &analysis.practice,
+                            analysis.key.round.is_some(), &ladder, state.scale);
+                        guide::render(ui, lang, &practice);
+                        ui.add_space(12.0);
+                    }
                     ladder::render_ladder(
                         ui, ctx, lang,
                         ladder::LadderInputs {

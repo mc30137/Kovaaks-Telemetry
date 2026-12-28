@@ -504,7 +504,7 @@ pub(crate) fn merge_history_rows(
 }
 
 /// 计算指定项目的双轨 PB（全历史 PB vs 仅完整采集 PB）。
-pub(crate) fn compute_dual_pb(rows: &[HistoryRunRow], scenario_key: &str) -> DualPbSummary {
+pub(crate) fn compute_dual_pb<'a>(rows: impl IntoIterator<Item = &'a HistoryRunRow>, scenario_key: &str) -> DualPbSummary {
     let pick_better = |cur: &mut Option<PbRecord>, row: &HistoryRunRow| {
         let replace = match cur {
             None => true,

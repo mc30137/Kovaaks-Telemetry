@@ -640,11 +640,11 @@ impl F1RevealController {
 
     /// The numeric rank is an all-date, same-scenario display (not a prior PB).
     /// Re-scan only for a new selection, changed score, or rebuilt history.
-    pub(crate) fn scenario_rank(
+    pub(crate) fn scenario_rank<'a>(
         &mut self,
         row: &crate::gui::official_history::HistoryRunRow,
         score: f64,
-        rows: &[crate::gui::official_history::HistoryRunRow],
+        rows: impl IntoIterator<Item = &'a crate::gui::official_history::HistoryRunRow>,
     ) -> Option<(usize, usize)> {
         if row.evidence.had_pause || row.is_empty_run || row.is_synthetic || !score.is_finite() || !row.score.is_finite() {
             return None;
@@ -654,7 +654,7 @@ impl F1RevealController {
         }
         let mut total = 0;
         let mut higher = 0;
-        for other in rows.iter().filter(|r| r.scenario_key == row.scenario_key
+        for other in rows.into_iter().filter(|r| r.scenario_key == row.scenario_key
             && !r.evidence.had_pause && !r.is_empty_run && !r.is_synthetic && r.score.is_finite())
         {
             total += 1;

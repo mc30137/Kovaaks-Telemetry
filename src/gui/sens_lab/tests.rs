@@ -575,7 +575,7 @@ fn test_render_sensor_calibration_plain_language_and_widths() {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let viewport = ui.max_rect();
-                    render_sensor_calibration(ui, lang, &runs_slice);
+                    render_sensor_calibration(ui, lang, cards::summarize_calibration(&runs_slice));
                     assert!(
                         ui.min_rect().right() <= viewport.right() + 4.0,
                         "sensor calibration overflowed at width={width}"
@@ -1518,6 +1518,14 @@ fn e06_e10_clipboard_is_the_exact_objective_packet_for_any_provider() {
 }
 
 #[test]
+fn cached_selection_expires_when_recorded_starts_cross_the_clock() {
+    let starts = [300, 100, 200, 400];
+    assert_eq!(cache::selection_window(200, starts.into_iter()), 200..300);
+    assert_eq!(cache::selection_window(199, starts.into_iter()), 100..200);
+    assert_eq!(cache::selection_window(300, starts.into_iter()), 300..400);
+}
+
+#[test]
 fn cache_generation_invalidates_content_even_with_identical_list_timestamp() {
     let dir = crate::temp_util::StagingTempDir::with_prefix("sens-version-").unwrap();
     let mut entries = round_sessions(dir.path());
@@ -1537,7 +1545,7 @@ fn cache_generation_invalidates_content_even_with_identical_list_timestamp() {
 }
 
 /// Compare planned progress and confirmation using the actual five guide settings.
-fn guided_evidence(passes: usize, rotate: bool, setting_signal: bool, time_slope: f64) -> (Vec<CachedSensRun>, [f64;5]) {
+pub(super) fn guided_evidence(passes: usize, rotate: bool, setting_signal: bool, time_slope: f64) -> (Vec<CachedSensRun>, [f64;5]) {
     let targets = [0.0, -0.08, 0.08, -0.16, 0.16].map(|v| 40.0 / (1.0 + v));
     let mut runs = Vec::new();
     for pass in 0..passes {
