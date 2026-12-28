@@ -527,7 +527,7 @@ fn render_sensitivity_comfort_card(
 ) {
     render_section_card_with_badge(
         ui,
-        tr(lang, "动态灵敏度舒适区间 (±8%)", "Sensitivity Comfort Band (±8%)"),
+        tr(lang, "灵敏度设置参考", "Sensitivity Settings"),
         tr(lang, "仅供参考", "Reference"),
         palette::chart_secondary(),
         |ui| {
@@ -543,14 +543,14 @@ fn render_sensitivity_comfort_card(
                         .color(palette::TEXT_SECONDARY),
                 );
                 ui.add_space(8.0);
-                if ui.button(tr(lang, "前往「设置」调整 DPI / 灵敏度", "Adjust in Settings")).clicked() {
+                if ui.button(tr(lang, "查看设置", "View Settings")).clicked() {
                     actions.go_settings = true;
                 }
             } else {
                 ui.label(
                     RichText::new(tr(
                         lang,
-                        "尚未配置 DPI 与游戏灵敏度。可在「设置」中自动读取 KovaaK's weaponsettings.ini 后查看个人 ±8% 舒适适配区间。",
+                        "尚未配置 DPI 与游戏灵敏度。可在「设置」中自动读取 KovaaK's weaponsettings.ini 后查看设置值。",
                         "No DPI / sensitivity metadata found. Visit Settings to auto-detect weaponsettings.ini or enter values manually.",
                     ))
                     .size(12.0)

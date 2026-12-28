@@ -31,6 +31,75 @@ fn mk_bucket(cm: f64, over: f64, under: f64, micro: f64, tremor: f64, gain: f64)
     }
 }
 
+use confidence::{SensEstimateEvidence,SensEstimateStatus as Status,SensRecommendation};
+use experiment::Experiment;
+use TargetGameProfile::{HybridArena,PureTracking,TacticalFlick};
+use std::sync::atomic::AtomicBool;
+
+fn estimate(exp:&Experiment,profile:TargetGameProfile,base:f64)->SensRecommendation{
+    let pending=SensRecommendation::pending(exp,&[base],profile);
+    confidence::estimate(exp,profile,base,pending,&AtomicBool::new(false))
+}
+
+fn experiment(runs:&[CachedSensRun],plan:Option<&[f64]>)->Experiment{
+    Experiment::new(&runs.iter().collect::<Vec<_>>(),plan)
+}
+
+// Recreate the original bucket fixtures at run granularity, including one warmup.
+fn from_steps(steps:&[SensBucketMetrics],profile:TargetGameProfile,base:f64)->SensRecommendation{
+    let mut runs=vec![];
+    for b in steps {
+        for n in 0..=b.scored_runs{
+            let click=n<=b.clicking_runs;
+            let track=n<=b.tracking_gain_runs;
+            runs.push(CachedSensRun{
+                cm_per_360:Some(b.cm_per_360),scenario_name:b.scenarios[0].clone(),
+                on_target_initial_pct:b.on_target_initial_pct,
+                is_beam_tracking:!click,
+                overshoot_pct:b.overshoot_pct,undershoot_pct:b.undershoot_pct,
+                micro_corr_ms:b.micro_corr_ms,click_drift_norm:b.click_drift_norm,
+                tremor_8_25hz_ratio:b.tremor_8_25hz_ratio,
+                tracking_applicable:track,tracking_gain_mean:track.then_some(b.tracking_gain_mean),
+                tracking_rmse_deg:b.tracking_rmse_deg,tracking_reversal_ms:b.tracking_reversal_ms,
+                tot:track.then_some(75.0),..Default::default()
+            });
+        }
+    }
+    estimate(&experiment(&runs,None),profile,base)
+}
+
+fn assert_abstained(m:&SensRecommendation){
+    assert!(!m.hero.has_sweet_spot);
+    assert!(m.hero.optimal_cm.is_none() && m.hero.recommended_band_cm.is_none() && m.curve.is_none());
+}
+
+fn convex(blocks:usize)->Vec<CachedSensRun>{
+    let mut runs=vec![];
+    for _ in 0..blocks{
+        for j in [0,-1,1,-2,2]{
+            let x=0.1*j as f64;
+            let cm=40.0*x.exp();
+            let y=0.20+8.0*x*x;
+            for _ in 0..3{
+                let mut r=mk_cached_run(50.0*y,50.0*y,0.12*y,1.0,false);
+                r.click_drift_norm=0.15*y;
+                r.micro_corr_ms=150.0*y;
+                r.cm_per_360=Some(cm);
+                r.has_recorded_start=true;
+                r.epoch_ms+=60000*runs.len() as u64;
+                r.fov=103.0;
+                r.calibration=Some(SensitivityMeta{cm_per_360:cm as f32,dpi:800,sens_scale:"cm360".into(),..Default::default()});
+                runs.push(r);
+            }
+        }
+    }
+    runs
+}
+
+fn formal(runs:&[CachedSensRun])->SensRecommendation{
+    estimate(&experiment(runs,Some(&[])),TacticalFlick,40.0)
+}
+
 #[test]
 fn test_quadratic_fitter_gate_and_minimum() {
     // 门禁校验：< 3 档梯度绝不可返回 FittedSweetSpot
@@ -38,14 +107,9 @@ fn test_quadratic_fitter_gate_and_minimum() {
         mk_bucket(30.0, 26.0, 12.0, 110.0, 0.06, 1.09),
         mk_bucket(38.0, 10.0, 25.0, 115.0, 0.03, 0.92),
     ];
-    match fit_sensitivity_curve(&two_buckets, TargetGameProfile::HybridArena) {
-        SensFitVerdict::ProbeOnly { bucket_count, .. } => {
-            assert_eq!(bucket_count, 2);
-        }
-        SensFitVerdict::FittedSweetSpot { .. } => {
-            panic!("少于 3 个灵敏度档位时必须被门禁拦截，不能输出 FittedSweetSpot");
-        }
-    }
+    let m=from_steps(&two_buckets,HybridArena,34.0);
+    assert_eq!(m.evidence.eligible_buckets,2);
+    assert_abstained(&m);
 
     // 在对数空间围绕 34.0 cm 构造严格对称 U 型生物力学损失分布
     let center = 34.0_f64;
@@ -67,23 +131,10 @@ fn test_quadratic_fitter_gate_and_minimum() {
         })
         .collect();
 
-    match fit_sensitivity_curve(&five_buckets, TargetGameProfile::HybridArena) {
-        SensFitVerdict::FittedSweetSpot {
-            optimal_cm_per_360,
-            quad_a,
-            ..
-        } => {
-            assert!(quad_a > 0.0, "对称 U 型分布应拟合出凸抛物线");
-            assert!(
-                (33.5..=34.5).contains(&optimal_cm_per_360),
-                "拟合谷底应落在 [33.5, 34.5]，实际为 {:.3}",
-                optimal_cm_per_360
-            );
-        }
-        SensFitVerdict::ProbeOnly { .. } => {
-            panic!("5 档有效梯度应成功拟合 FittedSweetSpot");
-        }
-    }
+    let m=from_steps(&five_buckets,HybridArena,34.0);
+    assert_eq!(m.evidence.status,Status::Candidate);
+    assert_eq!(m.next_probe_cm,Some(34.0));
+    assert_abstained(&m);
 }
 
 #[test]
@@ -94,6 +145,7 @@ fn fit_requires_a_single_observed_valley_and_profile_evidence() {
             .zip(errors)
             .map(|(cm, over)| SensBucketMetrics {
                 cm_per_360: cm,
+                micro_corr_ms: 70.0,
                 scored_runs: 2,
                 clicking_runs: 2,
                 overshoot_pct: over,
@@ -111,29 +163,20 @@ fn fit_requires_a_single_observed_valley_and_profile_evidence() {
         [37.0, 18.0, 35.0, 21.0, 36.0], // 双谷
         [37.0, 18.0, 18.0, 22.0, 36.0], // 并列
     ] {
-        let verdict = fit_sensitivity_curve(&steps(errors), profile);
-        assert!(matches!(verdict, SensFitVerdict::ProbeOnly { .. }), "{verdict:?}");
+        let result=from_steps(&steps(errors),profile,35.5);
+        assert_eq!(result.evidence.status,Status::Explore);
+        assert_abstained(&result);
     }
-    let mut u = steps([42.0, 23.0, 14.0, 23.0, 42.0]);
-    u.reverse(); // 不能依赖调用方的档位排序
-    let SensFitVerdict::FittedSweetSpot {
-        optimal_cm_per_360, band_min_cm, band_max_cm, ..
-    } = fit_sensitivity_curve(&u, profile) else {
-        panic!("有实测支持的单谷曲线应允许插值");
-    };
-    assert_eq!((band_min_cm, band_max_cm), (32.87, 38.59));
-    assert!(band_min_cm < optimal_cm_per_360 && optimal_cm_per_360 < band_max_cm);
-    assert!(matches!(
-        fit_sensitivity_curve(&u, TargetGameProfile::PureTracking),
-        SensFitVerdict::ProbeOnly { .. }
-    ));
-    // 一档偶然试用不应毁掉其他四档已经完成的实验，也不应虚增展示的样本量。
-    u[0].clicking_runs = 1;
-    assert!(matches!(
-        fit_sensitivity_curve(&u, profile),
-        SensFitVerdict::FittedSweetSpot { fitted_buckets: 4, scored_runs: 8, .. }
-    ));
-    assert!(matches!(fit_sensitivity_curve(&u[..3], profile), SensFitVerdict::ProbeOnly { .. }));
+    let mut u=steps([42.0,23.0,14.0,23.0,42.0]);
+    u.reverse();
+    let m=from_steps(&u,profile,35.5);
+    assert_eq!(m.next_probe_cm,Some(35.5));
+    assert_eq!(m.evidence.status,Status::Candidate);
+    assert_eq!(from_steps(&u,PureTracking,35.5).evidence.status,Status::Explore);
+    u[0].clicking_runs=1;
+    let m=from_steps(&u,profile,35.5);
+    assert_eq!((m.evidence.eligible_buckets,m.evidence.scored_runs),(4,8));
+    assert_eq!(from_steps(&u[..3],profile,35.5).evidence.status,Status::Explore);
 }
 
 #[test]
@@ -146,11 +189,11 @@ fn switching_scenario_or_losing_reversals_cannot_create_a_valley() {
     });
     let profile = TargetGameProfile::PureTracking;
     buckets[1].tracking_reversal_ms = 0.0;
-    assert!(matches!(fit_sensitivity_curve(&buckets, profile), SensFitVerdict::ProbeOnly { .. }));
+    assert_eq!(from_steps(&buckets,profile,35.0).evidence.status,Status::Explore);
     buckets[1].tracking_reversal_ms = 150.0;
-    assert!(matches!(fit_sensitivity_curve(&buckets, profile), SensFitVerdict::FittedSweetSpot { .. }));
+    assert_eq!(from_steps(&buckets,profile,35.0).evidence.status,Status::Candidate);
     buckets[1].scenarios = vec!["Easier Task".into()];
-    assert!(matches!(fit_sensitivity_curve(&buckets, profile), SensFitVerdict::ProbeOnly { .. }));
+    assert_eq!(from_steps(&buckets,profile,35.0).evidence.status,Status::Explore);
 }
 
 #[test]
@@ -160,11 +203,9 @@ fn probe_direction_follows_current_base_not_fastest_bucket() {
         mk_bucket(35.50, 35.0, 10.0, 80.0, 0.03, 1.0),
     ];
     let probe = |buckets: &[SensBucketMetrics], base| {
-        let result = fit_sensitivity_curve_at(buckets, TargetGameProfile::TacticalFlick, Some(base));
-        let SensFitVerdict::ProbeOnly { suggested_next_cm, .. } = result else {
-            panic!("两档不能拟合");
-        };
-        suggested_next_cm
+        let result=from_steps(buckets,TacticalFlick,base);
+        assert_abstained(&result);
+        result.next_probe_cm
     };
     assert_eq!(probe(&pair, 35.5), Some(39.05));
     assert_eq!(probe(&pair, 32.0), None);
@@ -176,33 +217,14 @@ fn probe_direction_follows_current_base_not_fastest_bucket() {
 /// Hero 卡仅在有实测支持的谷底下展示估计；其他情况不把试探档位伪装成结论。
 #[test]
 fn test_sens_hero_viewmodel_separates_probe_from_fit() {
-    let low = SensFitVerdict::ProbeOnly {
-        bucket_count: 2,
-        suggested_next_cm: Some(30.5),
-        reason_zh: "样本只有 2 档".to_string(),
-        reason_en: "Only 2 buckets".to_string(),
-    };
-    let vm_low = build_sens_hero_viewmodel(&low);
-    assert!(!vm_low.has_sweet_spot, "低置信态不得标记为已拟合");
-    assert!(vm_low.optimal_cm.is_none(), "低置信态不得携带谷底数值");
-    assert!(vm_low.recommended_band_cm.is_none());
-
-    let convex = SensFitVerdict::FittedSweetSpot {
-        fitted_buckets: 5,
-        scored_runs: 10,
-        optimal_cm_per_360: 34.2,
-        band_min_cm: 32.8,
-        band_max_cm: 35.7,
-        quad_a: 0.42,
-        quad_b: -1.1,
-        quad_c: 2.0,
-        pivot_fault_detected: false,
-        pivot_fault_delta: 0.03,
-    };
-    let vm_convex = build_sens_hero_viewmodel(&convex);
-    assert!(vm_convex.has_sweet_spot);
-    assert_eq!(vm_convex.optimal_cm, Some(34.2));
-    assert_eq!(vm_convex.recommended_band_cm, Some((32.8, 35.7)));
+    let low=formal(&convex(1));
+    assert_abstained(&low);
+    assert_eq!(low.next_probe_cm,Some(40.0));
+    let m=formal(&convex(4));
+    assert!(m.hero.has_sweet_spot);
+    let (lo,hi)=m.hero.recommended_band_cm.unwrap();
+    assert!(lo<40.0 && 40.0<hi);
+    assert!(m.next_probe_cm.is_none());
 }
 
 #[test]
@@ -324,6 +346,7 @@ fn mk_cached_run(over: f64, under: f64, tremor: f64, gain: f64, tracking: bool) 
         tremor_8_25hz_ratio: tremor,
         ldlj: -14.0,
         click_drift_norm: if over > 25.0 { 0.13 } else { 0.04 },
+        tot: tracking.then_some(80.0),
         tracking_applicable: tracking,
         tracking_gain_mean: (tracking && gain > 0.0).then_some(gain),
         tracking_rmse_deg: 2.1,
@@ -350,6 +373,7 @@ fn fast_clicking_keeps_click_evidence_and_legacy_beams_stay_excluded() {
         .map(|i| crate::types::ShotEventRecord {
             t_ms: f64::from(i) * 200.0,
             primary_flick_ms: 150.0,
+            flick_angle_deg: 1.0,
             landing_ratio: 1.1,
             ..Default::default()
         })
@@ -375,13 +399,12 @@ fn fast_clicking_keeps_click_evidence_and_legacy_beams_stay_excluded() {
         report.tracking_analysis.velocity_gain_p25_p75 = quartiles;
         let mut run = extract_sens_run_from_report(entry, &report).unwrap();
         run.cm_per_360 = Some(35.5);
-        let b = &cluster_runs_into_buckets(&[&run])[0];
+        let b = &cluster_runs_into_buckets(&[&run,&run])[0];
         assert_eq!(b.has_tracking_gain(), measured);
         assert!(b.tracking_summary().starts_with(if measured { "0.00 /" } else { "— /" }));
-        let d = evaluate_current_sensitivity_from_history(
-            &[&run; 3], 35.5, TargetGameProfile::PureTracking, "", "",
-        );
-        assert_eq!(d.tracking_runs, if measured { 3 } else { 0 });
+        let exp=Experiment::new(&[&run;4],None);
+        let d=diagnosis::describe(&estimate(&exp,PureTracking,35.5),&exp.buckets,35.5);
+        assert_eq!(d.tracking_runs,if measured{3}else{0});
     }
 }
 
@@ -417,8 +440,8 @@ fn tracking_metrics_have_independent_denominators() {
     assert_eq!(b.tracking_gain_mean, 1.05);
     assert_eq!(b.tracking_reversal_ms, 160.0);
     assert_eq!(b.tracking_rmse_deg, 2.0);
-    assert_eq!(b.eligible_runs(TargetGameProfile::PureTracking), 1);
-    assert_eq!(cluster_runs_into_buckets(&[&slow])[0].tracking_summary(), "— / 1.80°");
+    assert_eq!(b.tracking_gain_runs, 1);
+    assert_eq!(cluster_runs_into_buckets(&[&slow,&slow])[0].tracking_summary(), "— / 1.80°");
 }
 
 #[test]
@@ -443,119 +466,69 @@ fn low_dpi_legal_zero_keeps_real_base_outside_ladder_range() {
 #[test]
 fn no_eligible_click_or_tracking_sample_cannot_produce_optimal() {
     let no_gain = mk_cached_run(0.0, 0.0, 0.0, 0.0, true);
-    let d = evaluate_current_sensitivity_from_history(
-        &[&no_gain; 3], 66.4, TargetGameProfile::HybridArena, "", "",
-    );
-    assert_eq!(d.level, SilentSensVerdictLevel::InsufficientData);
-    assert_eq!((d.click_runs, d.tracking_runs), (0, 0));
-    assert!(d.suggested_cm_per_360.is_none());
+    let exp=Experiment::new(&[&no_gain;3],None);
+    let m=estimate(&exp,HybridArena,66.4);
+    let d=diagnosis::describe(&m,&exp.buckets,66.4);
+    assert_eq!(d.level,SilentSensVerdictLevel::InsufficientData);
+    assert_eq!((d.click_runs,d.tracking_runs),(0,0));
+    assert!(m.next_probe_cm.is_none());
 }
 
 #[test]
-fn history_needs_actual_evidence_for_the_selected_profile() {
-    let click = mk_cached_run(36.0, 9.0, 0.03, 0.0, false);
-    let empty = mk_cached_run(0.0, 0.0, 0.0, 0.0, true);
-    for (runs, profile) in [
-        ([&click, &empty, &empty], TargetGameProfile::HybridArena),
-        ([&click; 3], TargetGameProfile::PureTracking),
-    ] {
-        let d = evaluate_current_sensitivity_from_history(&runs, 66.4, profile, "", "");
-        assert_eq!(d.level, SilentSensVerdictLevel::InsufficientData);
-        assert!(d.suggested_cm_per_360.is_none());
+fn history_needs_actual_evidence_for_the_selected_profile(){
+    let click=mk_cached_run(36.0,9.0,0.03,0.0,false);
+    let empty=mk_cached_run(0.0,0.0,0.0,0.0,true);
+    for (runs,profile) in [([&click,&empty,&empty],HybridArena),([&click;3],PureTracking)]{
+        let m=estimate(&Experiment::new(&runs,None),profile,66.4);
+        assert!(m.next_probe_cm.is_none());
+        assert_abstained(&m);
     }
 }
 
 #[test]
-fn history_requires_three_runs_at_current_setting() {
-    let old = mk_cached_run(36.0, 9.0, 0.03, 1.0, false);
-    let mut current = old.clone();
-    current.cm_per_360 = Some(50.8);
-    let mut runs = vec![&old; 30];
-    for n in 0..=3 {
-        let d = evaluate_current_sensitivity_from_history(
-            &runs,
-            50.8,
-            TargetGameProfile::HybridArena,
-            "",
-            "",
-        );
-        assert_eq!(d.analyzed_runs, n);
-        assert_eq!(d.level == SilentSensVerdictLevel::InsufficientData, n < 3);
+fn history_requires_three_runs_at_current_setting(){
+    let old=mk_cached_run(36.0,9.0,0.03,1.0,false);
+    let mut current=old.clone();
+    current.cm_per_360=Some(50.8);
+    let mut runs=vec![&old;30];
+    for n in 0usize..=3{
+        let exp=Experiment::new(&runs,None);
+        let m=estimate(&exp,TacticalFlick,50.8);
+        let d=diagnosis::describe(&m,&exp.buckets,50.8);
+        assert_eq!(d.analyzed_runs,n.saturating_sub(1));
+        assert_eq!(m.next_probe_cm.is_some(),n==3);
         runs.push(&current);
     }
 }
 
 #[test]
-fn mixed_click_errors_follow_the_larger_median() {
-    for (over, under, evidence) in [
-        (28.03, 50.76, "median undershoot"),
-        (50.76, 28.03, "median overshoot"),
-        (35.0, 35.0, "Both overshoot"),
-    ] {
-        let run = mk_cached_run(over, under, 0.03, 1.0, false);
-        let d = evaluate_current_sensitivity_from_history(
-            &[&run; 3],
-            66.4,
-            TargetGameProfile::HybridArena,
-            "",
-            "",
-        );
-        assert!(d.evidence_en.iter().any(|line| line.contains(evidence)));
+fn mixed_click_errors_follow_the_larger_median(){
+    for (over,under,direction) in [(28.03,50.76,-1),(50.76,28.03,1),(35.0,35.0,0)]{
+        let run=mk_cached_run(over,under,0.03,1.0,false);
+        let exp=Experiment::new(&[&run;3],None);
+        let m=estimate(&exp,TacticalFlick,66.4);
+        assert_eq!(m.next_probe_cm.map_or(0,|cm|(cm-66.4).signum() as i32),direction);
+        assert_abstained(&m);
     }
 }
 
 #[test]
-fn test_silent_sensitivity_diagnosis_detects_high_low_and_optimal() {
-    // 1. 过高案例：严重过冲 + 震颤偏高 + 牵拉偏高 -> 判定 TooHigh 并建议增大 cm/360°
-    let high_runs = [
-        mk_cached_run(36.0, 9.0, 0.085, 1.15, false),
-        mk_cached_run(33.0, 11.0, 0.075, 1.13, false),
-        mk_cached_run(38.0, 8.0, 0.080, 1.16, true),
-    ];
-    let high_refs: Vec<&CachedSensRun> = high_runs.iter().collect();
-    let d_high = evaluate_current_sensitivity_from_history(
-        &high_refs,
-        66.4,
-        TargetGameProfile::HybridArena,
-        "hard",
-        "speed",
-    );
-    assert_eq!(d_high.level, SilentSensVerdictLevel::TooHigh);
-    assert!(d_high.suggested_cm_per_360.unwrap() > 66.4);
-
-    // 2. 过低案例：严重欠冲 + 手臂增益短 + 跟枪滞后 -> 判定 TooLow 并建议缩小 cm/360°
-    let low_runs = [
-        mk_cached_run(8.0, 35.0, 0.025, 0.83, false),
-        mk_cached_run(9.0, 33.0, 0.030, 0.85, false),
-        mk_cached_run(10.0, 32.0, 0.028, 0.84, true),
-    ];
-    let low_refs: Vec<&CachedSensRun> = low_runs.iter().collect();
-    let d_low = evaluate_current_sensitivity_from_history(
-        &low_refs,
-        66.4,
-        TargetGameProfile::HybridArena,
-        "soft",
-        "control",
-    );
-    assert_eq!(d_low.level, SilentSensVerdictLevel::TooLow);
-    assert!(d_low.suggested_cm_per_360.unwrap() < 66.4);
-
-    // 3. 合适案例：过冲/欠冲均衡、低震颤、跟枪同步接近 1.0 -> 判定 Optimal
-    let ok_runs = [
-        mk_cached_run(14.0, 13.0, 0.032, 1.01, false),
-        mk_cached_run(15.0, 15.0, 0.035, 0.99, false),
-        mk_cached_run(13.0, 14.0, 0.031, 1.02, true),
-    ];
-    let ok_refs: Vec<&CachedSensRun> = ok_runs.iter().collect();
-    let d_ok = evaluate_current_sensitivity_from_history(
-        &ok_refs,
-        66.4,
-        TargetGameProfile::HybridArena,
-        "soft",
-        "balanced",
-    );
-    assert_eq!(d_ok.level, SilentSensVerdictLevel::Optimal);
-    assert!(d_ok.suggested_cm_per_360.is_none());
+fn silent_sensitivity_diagnosis_never_overrides_the_shared_probe(){
+    for (over,under,gain) in [(36.0,9.0,1.15),(8.0,35.0,0.83),(14.0,13.0,1.01)]{
+        let click=mk_cached_run(over,under,0.085,gain,false);
+        // Hybrid 需要在靶观测。缺这一项时连方向试探也不应给出。
+        let mut beam=mk_cached_run(over,under,0.080,gain,true);
+        beam.tot=None;
+        let missing=Experiment::new(&[&click,&click,&click,&beam,&beam],None);
+        assert!(estimate(&missing,HybridArena,66.4).next_probe_cm.is_none());
+        beam.tot=Some(80.0);
+        let exp=Experiment::new(&[&click,&click,&click,&beam,&beam],None);
+        let m=estimate(&exp,HybridArena,66.4);
+        let d=diagnosis::describe(&m,&exp.buckets,66.4);
+        assert_eq!(d.level,SilentSensVerdictLevel::InsufficientData);
+        assert_eq!(d.action_en,m.reason.1);
+        assert_eq!(m.next_probe_cm.map_or(0,|cm|(cm-66.4).signum() as i32),if gain>1.08{1}else if gain<0.92{-1}else{0});
+    }
 }
 
 #[test]
@@ -612,7 +585,7 @@ fn test_render_sensor_calibration_plain_language_and_widths() {
 
 #[test]
 fn test_tremor_and_drift_without_overshoot_do_not_trigger_too_high_or_biased_probe() {
-    // 1. 过冲/欠冲均衡，但高频震颤 + 按键牵拉偏高 -> 不得误报 TooHigh，保持 Optimal 并提示排查握持
+    // 1. 过冲/欠冲均衡，但高频震颤 + 按键牵拉偏高 -> 不得误报 TooHigh，保留握持自查提示
     let mut tense_runs = [
         mk_cached_run(14.0, 14.0, 0.11, 1.00, false),
         mk_cached_run(15.0, 15.0, 0.10, 0.99, false),
@@ -622,40 +595,13 @@ fn test_tremor_and_drift_without_overshoot_do_not_trigger_too_high_or_biased_pro
         r.click_drift_norm = 0.16;
     }
     let refs: Vec<&CachedSensRun> = tense_runs.iter().collect();
-    let diag = evaluate_current_sensitivity_from_history(
-        &refs,
-        66.4,
-        TargetGameProfile::HybridArena,
-        "soft",
-        "balanced",
-    );
-    assert_eq!(diag.level, SilentSensVerdictLevel::Optimal);
-    assert!(diag.suggested_cm_per_360.is_none());
-    assert!(diag.action_zh.contains("握持"));
-
-    // 2. <3 档且过冲/欠冲均衡时，不误报「偏欠冲/滞后」
-    let balanced_bucket = vec![SensBucketMetrics {
-        cm_per_360: 40.0,
-        total_runs: 3,
-        scored_runs: 3,
-        overshoot_pct: 14.0,
-        undershoot_pct: 14.0,
-        on_target_initial_pct: 72.0,
-        tremor_8_25hz_ratio: 0.04,
-        ..Default::default()
-    }];
-    let verdict = fit_sensitivity_curve(&balanced_bucket, TargetGameProfile::HybridArena);
-    match verdict {
-        SensFitVerdict::ProbeOnly {
-            suggested_next_cm,
-            reason_zh,
-            ..
-        } => {
-            assert!(suggested_next_cm.is_none());
-            assert!(!reason_zh.contains("偏欠冲"));
-        }
-        _ => panic!("expected ProbeOnly"),
-    }
+    let exp=Experiment::new(&refs,None);
+    let m=estimate(&exp,HybridArena,66.4);
+    let diag=diagnosis::describe(&m,&exp.buckets,66.4);
+    assert_eq!(diag.level,SilentSensVerdictLevel::InsufficientData);
+    assert!(m.next_probe_cm.is_none());
+    assert!(diag.evidence_zh.iter().any(|e|e.contains("握持")));
+    assert_abstained(&m);
 }
 
 fn click_sens_control(
@@ -691,6 +637,7 @@ fn round_sessions(dir: &Path) -> Vec<SessionSummaryEntry> {
     report.session_meta.duration_sec = 60.0;
     report.session_meta.integrity_check.telemetry_shots_fired = 100;
     report.session_meta.integrity_check.official_shots_fired = 100;
+    report.reaction_time_funnel_ms.micro_correction_avg=75.0;
     report.session_meta.sensitivity = Some(SensitivityMeta {
         cm_per_360: 35.0,
         ..Default::default()
@@ -729,7 +676,7 @@ fn round_sessions(dir: &Path) -> Vec<SessionSummaryEntry> {
 }
 
 #[test]
-fn round_uses_recorded_starts_across_midnight_before_warmup_and_scenario_counts() {
+fn s04_round_uses_recorded_starts_across_midnight_before_warmup_and_scenario_counts() {
     let dir = crate::temp_util::StagingTempDir::with_prefix("sens-round-").unwrap();
     let mut sessions = round_sessions(dir.path());
     let start = parse_timestamp_utc_to_epoch_ms("2023-01-01T23:59:59.500Z").unwrap();
@@ -742,7 +689,7 @@ fn round_uses_recorded_starts_across_midnight_before_warmup_and_scenario_counts(
     }
     let mut state = SensLabState::default();
     assert_eq!(state.round_started_ms, None);
-    state.refresh_cache(&sessions);
+    state.refresh_cache(&sessions,1,&SessionScanCache::default());
     let (runs, counts) = select_sens_runs(
         &sessions,
         &state.run_cache,
@@ -771,6 +718,7 @@ fn round_controls_filter_real_ladder_and_packet_then_restore_history() {
         crate::gui::theme::configure_visuals_and_fonts(&ctx);
         let mut state = SensLabState {
             scenario_filter: "Test".into(),
+            profile:TacticalFlick,
             round_started_ms: parse_timestamp_utc_to_epoch_ms("2023-01-01T23:59:59.500Z"),
             ..Default::default()
         };
@@ -796,8 +744,7 @@ fn round_controls_filter_real_ladder_and_packet_then_restore_history() {
                     "",
                     "",
                     "",
-                    "",
-                    "",
+                    1u64, &SessionScanCache::default(),
                     &mut state,
                 );
                 assert!(actions.synced_profile.is_none());
@@ -891,7 +838,7 @@ fn round_button_sits_in_control_bar_and_shows_hover_tooltip() {
                 ctx.run(input, |ctx| {
                     render_sens_lab_page(
                         ctx, lang, Path::new("."), &[], None, 1600, "Quake",
-                        100.0, "", "", "", "", "", &mut state,
+                        100.0, "", "", "", 1, &SessionScanCache::default(), &mut state,
                     );
                 })
             };
@@ -947,7 +894,7 @@ fn objective_export_buttons_fit_narrow_viewports() {
                 ctx.run(input, |ctx| {
                     render_sens_lab_page(
                         ctx, lang, Path::new("."), &[], None, 1600, "Quake",
-                        100.0, "", "", "", "", "", state,
+                        100.0, "", "", "", 1, &SessionScanCache::default(), state,
                     );
                 })
             };
@@ -998,7 +945,7 @@ fn use_live_fills_the_calculator_without_writing_a_manual_override() {
             ctx.run(input, |ctx| {
                 let actions = render_sens_lab_page(
                     ctx, UiLang::En, Path::new("."), &[], Some(&live), live.dpi, "cm360",
-                    90.25, "", "", "", "", "", &mut state,
+                    90.25, "", "", "", 1, &SessionScanCache::default(), &mut state,
                 );
                 assert!(actions.synced_profile.is_none());
             })
@@ -1120,8 +1067,7 @@ fn top_config_bar_has_no_overlap_or_clipping_across_widths() {
                                 "",
                                 "",
                                 "",
-                                "",
-                                "",
+                                1u64, &SessionScanCache::default(),
                                 &mut state,
                             );
                         },
@@ -1202,4 +1148,368 @@ fn top_config_bar_has_no_overlap_or_clipping_across_widths() {
             }
         }
     }
+}
+
+// W2-2b · run-level regression matrix. All samples are synthetic and kept in memory.
+fn settings(cms:&[f64])->Vec<CachedSensRun>{
+    cms.iter().enumerate().map(|(i,&cm)|{
+        let mut r=mk_cached_run(12.0,10.0,0.02,1.0,false);
+        r.cm_per_360=Some(cm);
+        r.epoch_ms+=i as u64;
+        r
+    }).collect()
+}
+
+#[test]
+fn s01_inclusive_boundary_and_nearest_fixed_target(){
+    assert!(experiment::within(f64::from(10.35_f32), 10.0));
+    assert!(!experiment::within(f64::from(10.35_f32.next_up()), 10.0));
+    let runs=settings(&[40.0,40.35,40.0]);
+    let e=experiment(&runs,None);
+    assert_eq!(e.buckets.len(),1);
+    assert_eq!(e.buckets[0].scored_runs,2);
+    let e=experiment(&settings(&[39.65,40.25,40.35,40.5]),Some(&[40.5,40.0]));
+    assert_eq!(e.buckets.iter().map(|b|b.total_runs).collect::<Vec<_>>(),[2,2]);
+}
+
+#[test]
+fn s02_no_chaining_or_duplicate_membership(){
+    let runs=settings(&[40.0,40.350001,40.66,40.9,41.0,41.33]);
+    let e=experiment(&runs,None);
+    assert_eq!(e.buckets[0].total_runs,1);
+    assert!(e.buckets.len()>=3);
+    assert_eq!(e.buckets.iter().map(|b|b.total_runs).sum::<usize>(),runs.len());
+    assert_eq!(e.buckets[1].cm_per_360,(40.350001+40.66)/2.0);
+    let mut rev=runs.clone();
+    rev.reverse();
+    assert_eq!(serde_json::to_vec(&e.buckets).unwrap(),serde_json::to_vec(&experiment(&rev,None).buckets).unwrap());
+}
+
+#[test]
+fn s03_warmups_are_not_scored_even_after_switching_back(){
+    let e=experiment(&settings(&[30.0,40.0,50.0,40.0]),Some(&[]));
+    assert!(e.buckets.iter().all(|b|b.scored_runs==0 && b.clicking_runs==0));
+    let m=estimate(&e,TacticalFlick,40.0);
+    assert_abstained(&m);
+    assert_eq!(m.evidence.eligible_buckets,0);
+    assert!(m.next_probe_cm.is_none());
+}
+
+// S04 is covered by round_uses_recorded_starts_across_midnight_before_warmup_and_scenario_counts.
+#[test]
+fn s05_changed_run_excluded_before_assignment(){
+    let mut runs=settings(&[35.0,35.0,36.0]);
+    runs[2].mid_run_changed=true;
+    runs[2].accel_suspected=true;
+    let e=experiment(&runs,None);
+    assert_eq!((e.runs.len(),e.buckets.len(),e.calibration),(2,1,false));
+}
+
+#[test]
+fn s06_acceleration_unreliable_empirical_or_conflict_stops_fitting(){
+    for kind in 0..3{
+        let mut runs=convex(4);
+        let r=&mut runs[0]; // Even a warmup is a calibration warning.
+        let s=r.calibration.as_mut().unwrap();
+        match kind{
+            0=>r.accel_suspected=true,
+            1=>{s.empirical_cm_per_360=48.0;s.empirical_yaw_r2=0.99;}
+            _=>{s.cm_per_360=0.0;s.empirical_cm_per_360=40.0;s.empirical_yaw_r2=0.93;}
+        }
+        let m=formal(&runs);
+        assert_abstained(&m);
+        assert!(m.reason.0.contains("校准") && m.next_probe_cm.is_none());
+    }
+    let mut runs=convex(4);
+    runs[2].fov=90.0;
+    assert_abstained(&formal(&runs));
+    let mut runs=convex(4);
+    runs[2].has_recorded_start=false;
+    assert_eq!(formal(&runs).evidence.status,Status::Candidate);
+}
+
+#[test]
+fn s07_s08_s09_angle_edges_and_beam_exclusion(){
+    let dir=crate::temp_util::StagingTempDir::with_prefix("sens-angles-").unwrap();
+    let entries=round_sessions(dir.path());
+    let mut rep:AiCoachSessionReport=serde_json::from_str(&fs::read_to_string(&entries[0].path).unwrap()).unwrap();
+    rep.shot_events = [
+        (0.25, 1.0), (f32::NAN, 1.0), (3.0, 0.8), (18.0, 1.2),
+        (18.01, 1.4), (0.5, 0.1), (0.6, 3.1),
+    ].map(|(flick_angle_deg, landing_ratio)| crate::types::ShotEventRecord {
+        flick_angle_deg, landing_ratio, ..Default::default()
+    }).to_vec();
+    let r = extract_sens_run_from_report(&entries[0], &rep).unwrap();
+    assert_eq!(r.events, [0, 2, 1]);
+    assert!(r.gain_micro_under_3deg.is_none());
+    assert!((r.gain_wrist_3_to_18deg.unwrap() - 1.0).abs() < 1e-6);
+    rep.is_beam_tracking_session = true;
+    let beam = extract_sens_run_from_report(&entries[0], &rep).unwrap();
+    assert!(!beam.has_click_data());
+    assert_eq!(beam.events, [0; 3]);
+    assert!(beam.gain_arm_over_18deg.is_none() && beam.gain_wrist_3_to_18deg.is_none());
+}
+
+#[test]
+fn s10_common_mask_drops_reversals_and_requires_on_target() {
+    let mut runs = convex(4);
+    for r in &mut runs {
+        r.is_beam_tracking = true;
+        r.tracking_applicable = true;
+        r.tracking_gain_mean = Some(1.0);
+        r.tracking_rmse_deg = 3.5 * (r.tremor_8_25hz_ratio / 0.12);
+        r.tot = Some(80.0);
+        if r.cm_per_360 == Some(40.0) {
+            r.tracking_reversal_ms = 0.0;
+        }
+    }
+    let fit = |rs: &[CachedSensRun]| estimate(&experiment(rs, Some(&[])), PureTracking, 40.0);
+    let m = fit(&runs);
+    assert_eq!(m.evidence.status, Status::Confirmed, "{m:?}");
+    for r in &mut runs {
+        r.tracking_reversal_ms = 0.0;
+    }
+    let all_missing = fit(&runs);
+    assert_eq!(m.evidence.mask, all_missing.evidence.mask);
+    assert_eq!(m.hero.optimal_cm, all_missing.hero.optimal_cm);
+    for r in &mut runs {
+        r.tot = None;
+    }
+    assert_abstained(&fit(&runs));
+}
+
+#[test]
+fn s11_hybrid_requires_both_modalities() {
+    let mut runs = convex(4);
+    let m = estimate(&experiment(&runs, Some(&[])), HybridArena, 40.0);
+    assert_abstained(&m);
+    assert_eq!(m.evidence.eligible_buckets, 0);
+    assert_eq!(m.progress[0].1, 0);
+    for r in &mut runs {
+        r.tracking_applicable = true;
+        r.tracking_gain_mean = Some(1.0);
+        r.tot = Some(75.0);
+    }
+    assert!(estimate(&experiment(&runs, Some(&[])), HybridArena, 40.0).hero.has_sweet_spot);
+}
+
+#[test]
+fn s12_three_steps_two_runs_candidate_only() {
+    let m = formal(&convex(1)[..9]);
+    assert_eq!((m.evidence.status, m.evidence.scored_runs), (Status::Candidate, 6));
+    assert_eq!(m.next_probe_cm, Some(40.0));
+    assert_abstained(&m);
+}
+
+#[test]
+fn s13_log_quadratic_recovers_40_with_paired_bootstrap() {
+    let runs = convex(7);
+    let m = formal(&runs);
+    assert_eq!(m.evidence.status, Status::Confirmed, "{m:?}");
+    assert!((m.hero.optimal_cm.unwrap() - 40.0).abs() < 1e-8);
+    assert_eq!(m.evidence.effective_blocks, 6);
+    assert_eq!(m.evidence.scored_runs, 60);
+    assert_eq!(m.evidence.valid_fit_ratio, 1.0);
+    assert_eq!(m.evidence.neighborhood_ratio, 1.0);
+    let (lo, hi) = m.evidence.confidence_interval_cm.unwrap();
+    assert!((hi - lo).abs() < 1e-7);
+    assert_ne!(m.hero.recommended_band_cm, m.evidence.confidence_interval_cm);
+    assert_eq!(formal(&runs).evidence.confidence_interval_cm, Some((lo, hi)));
+    assert_abstained(&formal(&runs[..45]));
+    assert_abstained(&estimate(&experiment(&runs, None), TacticalFlick, 40.0));
+}
+
+#[test]
+fn s14_monotone_flat_double_and_edge_valleys_abstain() {
+    for loss in [
+        [1., 2., 3., 4., 5.], [1.; 5], [4., 2., 3., 1., 3.],
+        [1., 4., 3., 2., 3.], [4., 2., 2., 3., 4.],
+    ] {
+        let pts = loss.iter().enumerate()
+            .map(|(i, &y)| robust_fit::Point::new(32.0 + i as f64 * 4.0, &[y], 6).unwrap())
+            .collect::<Vec<_>>();
+        assert!(robust_fit::fit(&pts, 40.0).is_none());
+    }
+}
+
+#[test]
+fn s15_pb_cannot_rank_steps_and_repeated_decline_only_vetoes() {
+    let mut runs = convex(4);
+    let before = formal(&runs);
+    runs[4].official_score *= 100.0;
+    let after = formal(&runs);
+    assert!(before.hero.has_sweet_spot);
+    assert_eq!(before.hero.optimal_cm, after.hero.optimal_cm);
+    assert_eq!(before.curve.unwrap().measured, after.curve.unwrap().measured);
+    for r in &mut runs {
+        r.official_score = if r.cm_per_360 == Some(40.0) { -5.0 } else { 0.0 };
+    }
+    let m = estimate(&experiment(&runs, Some(&[])), TacticalFlick, 40.0 * 0.1_f64.exp());
+    assert_abstained(&m);
+    assert!(m.reason.0.contains("官方"));
+}
+
+#[test]
+fn s16_extreme_run_and_independent_confirmation() {
+    let mut runs = convex(7);
+    runs[1].micro_corr_ms = 1e8;
+    let short = formal(&runs[..60]);
+    assert_abstained(&short);
+    assert!(short.evidence.valid_fit_ratio < 0.85);
+    let m = formal(&runs);
+    assert!(m.hero.has_sweet_spot);
+    assert!(m.evidence.leave_one_out_shift_pct.unwrap() <= 5.0);
+    assert!((m.hero.optimal_cm.unwrap() - 40.0).abs() < 1e-6);
+    for r in &mut runs[90..] {
+        r.micro_corr_ms = if r.cm_per_360 == Some(40.0) { 10000.0 } else { 5.0 };
+    }
+    let failed = formal(&runs);
+    assert_abstained(&failed);
+    assert!(failed.reason.0.contains("确认组"));
+}
+
+#[test]
+fn s17_repeated_angle_disagreement_uses_minimum_denominators() {
+    let mut runs = convex(4);
+    for r in &mut runs {
+        r.events = [0, 5, 3];
+        r.gain_arm_over_18deg = Some(0.86);
+        r.gain_wrist_3_to_18deg = Some(1.14);
+    }
+    let m = formal(&runs);
+    assert_abstained(&m);
+    assert!(m.reason.0.contains("手腕") && m.reason.0.contains("手臂"));
+    for r in &mut runs {
+        r.events = [0, 1, 1];
+    }
+    assert!(formal(&runs).hero.has_sweet_spot);
+}
+
+#[test]
+fn s18_wide_paired_bootstrap_interval_blocks_precision() {
+    let mut runs = convex(4);
+    for (block, shift) in runs.as_chunks_mut::<15>().0.iter_mut().zip([-0.08, 0.0, 0.08, 0.0]) {
+        for r in block {
+            let y = 0.2 + 8.0 * ((r.cm_per_360.unwrap() / 40.0).ln() - shift).powi(2);
+            r.overshoot_pct = 50.0 * y;
+            r.undershoot_pct = 50.0 * y;
+            r.micro_corr_ms = 150.0 * y;
+            r.tremor_8_25hz_ratio = 0.12 * y;
+            r.click_drift_norm = 0.15 * y;
+        }
+    }
+    let m = formal(&runs);
+    let (lo, hi) = m.evidence.confidence_interval_cm.expect("bootstrap interval");
+    assert!((hi - lo) / 40.0 > 0.12);
+    assert_abstained(&m);
+    let mut e = SensEstimateEvidence {
+        confidence_interval_cm: Some((lo, hi)),
+        valid_fit_ratio: 1.0,
+        neighborhood_ratio: 1.0,
+        ..Default::default()
+    };
+    assert!(!confidence::stable_interval(&e, 40.0));
+    e.confidence_interval_cm = Some((39.0, 41.0));
+    assert!(confidence::stable_interval(&e, 40.0));
+    e.valid_fit_ratio = 0.849;
+    assert!(!confidence::stable_interval(&e, 40.0));
+}
+
+#[test]
+fn s19_hero_chart_and_silent_card_agree_for_every_status() {
+    for (n, status, level) in [
+        (3, Status::Explore, SilentSensVerdictLevel::InsufficientData),
+        (9, Status::Candidate, SilentSensVerdictLevel::Candidate),
+        (60, Status::Confirmed, SilentSensVerdictLevel::Confirmed),
+    ] {
+        let e = experiment(&convex(4)[..n], Some(&[]));
+        let m = estimate(&e, TacticalFlick, 40.0);
+        let d = diagnosis::describe(&m, &e.buckets, 40.0);
+        assert_eq!((m.evidence.status, d.level), (status, level));
+        assert_eq!(d.action_zh, m.reason.0);
+        assert_eq!(m.curve.is_some(), m.hero.has_sweet_spot);
+        assert_eq!(m.hero.optimal_cm.is_some(), status == Status::Confirmed);
+        assert_eq!(m.next_probe_cm.is_some(), status == Status::Candidate);
+        let current = e.buckets.iter().find(|b| b.cm_per_360 == 40.0).unwrap();
+        assert_eq!(m.progress[0].1, current.scored_runs);
+    }
+}
+
+#[test]
+fn s20_zero_roundtrip_after_dpi_and_fov_change() {
+    let mut s = SensLabState {
+        scale: SensScale::Pubg,
+        dpi_text: "400".into(),
+        in_game_sens_text: "0".into(),
+        fov_text: "90.25".into(),
+        ..Default::default()
+    };
+    let base = s.on_in_game_sens_text_changed(400).unwrap().base_cm;
+    for (dpi, fov) in [(800, 103.0), (400, 90.25)] {
+        s.dpi_text = dpi.to_string();
+        s.on_dpi_text_changed().unwrap();
+        s.fov_text = fov.to_string();
+        s.on_fov_text_changed(dpi).unwrap();
+        assert_eq!(s.base_cm, base);
+    }
+    assert_eq!(s.in_game_sens_text.parse::<f64>().unwrap(), 0.0);
+}
+
+#[test]
+fn e06_e10_clipboard_is_the_exact_objective_packet_for_any_provider() {
+    let exp = experiment(&convex(4), Some(&[]));
+    let before = serde_json::to_vec(&exp.buckets).unwrap();
+    let hw = HardwareContextExport { current_cm_per_360: 40.0, ..Default::default() };
+    let export = |provider: fn(&Experiment) -> SensRecommendation| {
+        let model = provider(&exp);
+        let markdown = build_objective_ai_sensitivity_packet(&hw, &exp.buckets);
+        let ctx = egui::Context::default();
+        crate::gui::theme::configure_visuals_and_fonts(&ctx);
+        let mut feedback = None;
+        let copied = click_sens_control(&mut |events| {
+            ctx.run(RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    export_controls::render_export_buttons(
+                        ui, ctx, UiLang::En, Path::new("."), &hw, &exp.buckets, &mut feedback,
+                    );
+                });
+            })
+        }, "Copy Packet for Web AI").platform_output.copied_text;
+        assert_eq!(markdown, copied);
+        assert!(copied.contains("官方分中位") && copied.contains("跟枪 Gain") && copied.contains("cm/360°"));
+        let lower = copied.to_lowercase();
+        for key in [
+            "kinematic_loss", "quad_a", "quad_b", "quad_c", "optimal_cm", "sweet_spot",
+            "recommended_band", "confidence_interval", "next_probe", "pivot_fault",
+            "sens_recommendation", "损失", "拟合", "甜点", "最佳", "推荐",
+        ] {
+            assert!(!lower.contains(key), "{key}");
+        }
+        assert_eq!(before, serde_json::to_vec(&exp.buckets).unwrap());
+        (model.hero.has_sweet_spot, copied)
+    };
+    let (real, a) = export(|e| estimate(e, TacticalFlick, 40.0));
+    let (mock, b) = export(|_| SensRecommendation { next_probe_cm: Some(123.456), ..Default::default() });
+    assert!(real && !mock);
+    assert_eq!(a, b);
+    assert!(!b.contains("123.456"));
+}
+
+#[test]
+fn cache_generation_invalidates_content_even_with_identical_list_timestamp() {
+    let dir = crate::temp_util::StagingTempDir::with_prefix("sens-version-").unwrap();
+    let mut entries = round_sessions(dir.path());
+    let mut state = SensLabState::default();
+    let mut scan = SessionScanCache::default();
+    scan.refresh(dir.path(), dir.path(), &mut entries);
+    let path = entries[0].path.clone();
+    let secs = entries[0].modified_epoch_secs;
+    state.refresh_cache(&entries, 1, &scan);
+    let mut report: AiCoachSessionReport = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    report.reaction_time_funnel_ms.micro_correction_avg = 125.0;
+    fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
+    scan.refresh(dir.path(), dir.path(), &mut entries);
+    entries.iter_mut().find(|e| e.path == path).unwrap().modified_epoch_secs = secs;
+    state.refresh_cache(&entries, 2, &scan);
+    assert_eq!(state.run_cache[&path].1.as_ref().unwrap().micro_corr_ms, 125.0);
 }

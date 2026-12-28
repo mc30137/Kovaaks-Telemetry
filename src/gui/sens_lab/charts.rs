@@ -4,15 +4,14 @@ use crate::collector::sensitivity::{format_sens_for_scale, from_cm_per_360_with_
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::theme::{palette, RichTextExt};
 
-use super::math::{compute_kinematic_loss, SensBucketMetrics, SensFitVerdict, TargetGameProfile};
+use super::{SensBucketMetrics, confidence::SensRecommendation};
 
 /// 绘制双联 2D 物理曲线图：左图为综合损失 `L(S)` + 二次抛物线 + 相邻实测档范围；右图为过冲/欠冲交叉与 8-25Hz 震颤曲线
 pub(super) fn render_sensitivity_charts(
     ui: &mut egui::Ui,
     lang: UiLang,
     buckets: &[SensBucketMetrics],
-    verdict: &SensFitVerdict,
-    profile: TargetGameProfile,
+    model: &SensRecommendation,
 ) {
     let avail_w = ui.available_width();
     let row_id = ui
@@ -34,10 +33,7 @@ pub(super) fn render_sensitivity_charts(
                         .bold()
                         .color(palette::TEXT_PRIMARY),
                     );
-                    crate::gui::glossary::help_marker(
-                        ui,
-                        crate::gui::glossary::texts::SENS_LOSS_CURVE,
-                    );
+                    super::help_marker(ui, lang, crate::gui::glossary::texts::SENS_LOSS_CURVE);
                 });
                 ui.add_space(4.0);
                 let chart_w = ui.available_width().max(180.0);
@@ -49,21 +45,17 @@ pub(super) fn render_sensitivity_charts(
                 painter.rect_filled(rect, Rounding::same(8.0), palette::BG_CANVAS);
                 painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
 
-                let pts: Vec<_> = buckets
-                    .iter()
-                    .filter(|b| b.eligible_runs(profile) >= 2)
-                    .map(|b| (b.cm_per_360, compute_kinematic_loss(b, profile)))
-                    .collect();
-                if pts.is_empty() {
+                let Some(curve)=&model.curve else {
                     painter.text(
                         rect.center(),
                         Align2::CENTER_CENTER,
-                        tr(lang, "暂无多梯度数据", "No multi-step sensitivity data yet"),
+                        tr(lang, "尚无通过验证的曲线", "No validated curve yet"),
                         FontId::proportional(12.0),
                         palette::TEXT_MUTED,
                     );
                     return;
-                }
+                };
+                let pts=&curve.measured;
 
                 let pad_l = 44.0_f32;
                 let pad_r = 16.0_f32;
@@ -77,11 +69,11 @@ pub(super) fn render_sensitivity_charts(
                 let mut x_min = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
                 let mut x_max = pts.iter().map(|p| p.0).fold(0.0_f64, f64::max);
                 if (x_max - x_min).abs() < 2.0 {
-                    x_min = (x_min - 4.0).max(5.0);
+                    x_min = (x_min - 4.0).max(0.0);
                     x_max += 4.0;
                 } else {
                     let margin = (x_max - x_min) * 0.12;
-                    x_min = (x_min - margin).max(5.0);
+                    x_min = (x_min - margin).max(0.0);
                     x_max += margin;
                 }
                 let mut y_min = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
@@ -118,33 +110,16 @@ pub(super) fn render_sensitivity_charts(
                 }
 
                 // 若完成拟合：绘制实测复测范围半透明带 + 拟合抛物线 + 谷底竖线
-                if let SensFitVerdict::FittedSweetSpot {
-                    optimal_cm_per_360,
-                    band_min_cm,
-                    band_max_cm,
-                    quad_a,
-                    quad_b,
-                    quad_c,
-                    ..
-                } = verdict
-                {
-                    let bx0 = map_x(*band_min_cm);
-                    let bx1 = map_x(*band_max_cm);
+                if let (Some(optimal_cm_per_360),Some((lo,hi)))=(model.hero.optimal_cm,model.hero.recommended_band_cm) {
+                    let bx0 = map_x(lo);
+                    let bx1 = map_x(hi);
                     painter.rect_filled(
                         Rect::from_min_max(Pos2::new(bx0, plot.min.y), Pos2::new(bx1, plot.max.y)),
                         Rounding::ZERO,
                         palette::GREEN.linear_multiply(0.14),
                     );
 
-                    let mut curve_pts = Vec::with_capacity(48);
-                    for i in 0..48 {
-                        let cm = *band_min_cm + (*band_max_cm - *band_min_cm) * (i as f64 / 47.0);
-                        let lx = cm.max(1.0).ln();
-                        let ly = quad_a * lx * lx + quad_b * lx + quad_c;
-                        if ly.is_finite() {
-                            curve_pts.push(Pos2::new(map_x(cm), map_y(ly)));
-                        }
-                    }
+                    let curve_pts:Vec<_>=curve.line.iter().map(|&(cm,y)|Pos2::new(map_x(cm),map_y(y))).collect();
                     if curve_pts.len() >= 2 {
                         painter.add(Shape::line(
                             curve_pts,
@@ -152,7 +127,7 @@ pub(super) fn render_sensitivity_charts(
                         ));
                     }
 
-                    let ox = map_x(*optimal_cm_per_360);
+                    let ox = map_x(optimal_cm_per_360);
                     painter.line_segment(
                         [Pos2::new(ox, plot.min.y), Pos2::new(ox, plot.max.y)],
                         Stroke::new(1.2, palette::GREEN),
@@ -167,7 +142,7 @@ pub(super) fn render_sensitivity_charts(
                 }
 
                 // 实测梯度散点
-                for (cm, loss) in &pts {
+                for (cm, loss) in pts {
                     let p = Pos2::new(map_x(*cm), map_y(*loss));
                     painter.circle_filled(p, 4.5, palette::TEXT_PRIMARY);
                     painter.circle_stroke(p, 4.5, Stroke::new(1.5, palette::accent()));
@@ -194,8 +169,8 @@ pub(super) fn render_sensitivity_charts(
                         .bold()
                         .color(palette::TEXT_PRIMARY),
                     );
-                    crate::gui::glossary::help_marker(
-                        ui,
+                    super::help_marker(
+                        ui, lang,
                         crate::gui::glossary::texts::SENS_CROSSOVER_TREMOR_CURVE,
                     );
                     ui.label(RichText::new(tr(lang, "●过冲%", "●Over%")).size(10.0).color(palette::RED));
@@ -212,7 +187,7 @@ pub(super) fn render_sensitivity_charts(
                 painter.rect_filled(rect, Rounding::same(8.0), palette::BG_CANVAS);
                 painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, palette::BORDER));
 
-                if buckets.is_empty() {
+                if buckets.iter().all(|b|b.scored_runs==0) {
                     painter.text(
                         rect.center(),
                         Align2::CENTER_CENTER,
@@ -235,11 +210,11 @@ pub(super) fn render_sensitivity_charts(
                 let mut x_min = buckets.iter().map(|b| b.cm_per_360).fold(f64::INFINITY, f64::min);
                 let mut x_max = buckets.iter().map(|b| b.cm_per_360).fold(0.0_f64, f64::max);
                 if (x_max - x_min).abs() < 2.0 {
-                    x_min = (x_min - 4.0).max(5.0);
+                    x_min = (x_min - 4.0).max(0.0);
                     x_max += 4.0;
                 } else {
                     let m = (x_max - x_min) * 0.12;
-                    x_min = (x_min - m).max(5.0);
+                    x_min = (x_min - m).max(0.0);
                     x_max += m;
                 }
                 let y_max = buckets
@@ -281,7 +256,7 @@ pub(super) fn render_sensitivity_charts(
                 let mut over_pts = Vec::with_capacity(buckets.len());
                 let mut under_pts = Vec::with_capacity(buckets.len());
                 let mut trem_pts = Vec::with_capacity(buckets.len());
-                for b in buckets {
+                for b in buckets.iter().filter(|b|b.scored_runs>0) {
                     let x = map_x(b.cm_per_360);
                     if b.clicking_runs > 0 {
                         over_pts.push(Pos2::new(x, map_y(b.overshoot_pct)));
@@ -406,7 +381,7 @@ pub(super) fn render_bucket_comparison_table(
                                         .color(palette::TEXT_SECONDARY),
                                 );
                                 ui.label(
-                                    RichText::new(format!("{:.1}%", b.accuracy_median_pct))
+                                    RichText::new(if b.scored_runs>0 {format!("{:.1}%", b.accuracy_median_pct)}else{"—".into()})
                                         .size(11.5)
                                         .color(palette::TEXT_PRIMARY),
                                 );
@@ -438,7 +413,7 @@ pub(super) fn render_bucket_comparison_table(
                                         .color(palette::TEXT_PRIMARY),
                                 );
                                 ui.label(
-                                    RichText::new(format!("{:.4}", b.tremor_8_25hz_ratio))
+                                    RichText::new(if b.scored_runs>0 {format!("{:.4}", b.tremor_8_25hz_ratio)}else{"—".into()})
                                         .size(11.5)
                                         .color(if b.tremor_8_25hz_ratio > 0.08 {
                                             palette::AMBER

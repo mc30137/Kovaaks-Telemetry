@@ -3,9 +3,8 @@ use super::*;
 
 pub(super) struct LadderInputs<'a> {
     pub(super) ladder: &'a [GuidedSensStep],
-    pub(super) buckets: &'a [SensBucketMetrics],
+    pub(super) model: &'a confidence::SensRecommendation,
     pub(super) current_sens: Option<&'a SensitivityMeta>,
-    pub(super) profile: TargetGameProfile,
     pub(super) scale: SensScale,
 }
 
@@ -18,9 +17,8 @@ pub(super) fn render_ladder(
 ) {
     let LadderInputs {
         ladder,
-        buckets,
+        model,
         current_sens,
-        profile,
         scale,
     } = inputs;
     // ── 区块二：5 档交错式实验向导（完全只读：复制数值 + 自动匹配进度）──
@@ -47,24 +45,19 @@ pub(super) fn render_ladder(
             ));
             return;
         }
+        ui.label(tr(lang,"每次换档先热身。均衡目标的进度取定位、跟枪两类有效计分局数中较小的一个。","Warm up after each change. Balanced progress uses the lower of the clicking and tracking counts."));
         let columns = ((ui.available_width() / 180.).floor() as usize).clamp(1, ladder.len());
         for row in ladder.chunks(columns) {
             ui.columns(columns, |cols| {
                 for (step, col_ui) in row.iter().zip(cols) {
                     // 与分桶、拟合使用同一物理范围及有效样本口径。
-                    let matched_bucket = buckets
-                        .iter()
-                        .find(|b| (b.cm_per_360 - step.target_cm_per_360).abs() <= CLUSTER_TOL_CM);
-                    let total = matched_bucket.map(|b| b.total_runs).unwrap_or(0);
-                    let warmup_done = total.min(step.warmup_runs_required);
-                    let scored_done = total
-                        .saturating_sub(step.warmup_runs_required)
-                        .min(matched_bucket.map_or(0, |b| b.eligible_runs(profile)))
-                        .min(step.scored_runs_required);
+                    let (total,scored)=model.progress[step.step_index-1];
+                    let warmup_done=total.min(step.warmup_runs_required);
+                    let scored_done=scored.min(step.scored_runs_required);
                     let is_complete = scored_done >= step.scored_runs_required;
                     let is_live_match = current_sens
                         .map(|s| {
-                            (s.cm_per_360 as f64 - step.target_cm_per_360).abs() <= CLUSTER_TOL_CM
+                            experiment::within(s.cm_per_360 as f64, step.target_cm_per_360)
                         })
                         .unwrap_or(false);
 

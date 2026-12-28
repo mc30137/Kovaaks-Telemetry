@@ -383,8 +383,8 @@ pub(crate) fn aggregate_period_insights(
             let mut cloned = sh.clone();
             if n > 1 {
                 cloned.summary = match lang {
-                    UiLang::Zh => format!("（基于最近对局灵敏度 · 本周期共 {} 局）{}", n, sh.summary),
-                    UiLang::En => format!("(Latest run sens · {} runs in period) {}", n, sh.summary),
+                    UiLang::Zh => format!("（最近一局的设置参考 · 本周期共 {} 局）{}", n, sh.summary),
+                    UiLang::En => format!("(Latest settings reference · {} runs in period) {}", n, sh.summary),
                 };
             }
             cloned

@@ -3,7 +3,7 @@
 //! 双层解耦架构：
 //! - **Layer 1（本地确定性生物力学分析与可视化）**：仅在应用内运行，基于 500Hz 3D 遥测指标
 //!   构建多梯度（`±0.35 cm/360°` 聚合）生物力学损失函数 `L(S)`、对数空间加权二次抛物线拟合、
-//!   手腕/手臂转轴断层（Pivot Fault）检测与交错式 5 档无盲目实验向导；
+//!   动作幅度分段比较与交错式 5 档无盲目实验向导；
 //! - **Layer 2（纯客观 AI 灵敏度裁判数据包导出）**：严格遵守防污染铁律，
 //!   导出的 Markdown / 剪贴板数据包**只包含客观物理分组统计表、分角度段增益与硬件档案**，
 //!   绝不混入本地拟合的 `optimal_cm_per_360`、`FittedSweetSpot`、`kinematic_loss` 或任何主观推荐，
@@ -24,12 +24,18 @@ use crate::collector::sensitivity::{
     to_cm_per_360_with_fov, SensScale,
 };
 use crate::gui::data::{format_epoch_ms_short_local, parse_timestamp_utc_to_epoch_ms, SessionSummaryEntry};
+use crate::gui::data::SessionScanCache;
 use crate::gui::i18n::{tr, UiLang};
 use crate::gui::settings::{find_grip_preset, open_folder_or_select_file};
 use crate::gui::theme::{palette, RichTextExt};
 use crate::types::{AiCoachSessionReport, SensitivityMeta};
 
 mod buckets;
+mod cache;
+mod experiment;
+mod loss;
+mod robust_fit;
+mod confidence;
 mod controls;
 mod export_controls;
 use controls::PendingCalcEdit;
@@ -40,16 +46,13 @@ mod objective_packet;
 mod cards;
 mod charts;
 
-use buckets::{cluster_runs_into_buckets, extract_sens_run_from_report, median_f64, select_sens_runs, CachedSensRun};
-use diagnosis::{evaluate_current_sensitivity_from_history, summarize_weakest_octant};
+use buckets::{extract_sens_run_from_report, select_sens_runs, CachedSensRun};
+#[cfg(test)]
+use buckets::cluster_runs_into_buckets;
+use diagnosis::summarize_weakest_octant;
 pub use diagnosis::{SilentSensDiagnosis, SilentSensVerdictLevel};
-pub use math::{
-    compute_kinematic_loss, fit_sensitivity_curve, generate_guided_ladder,
-    generate_guided_ladder_with_fov, GuidedSensStep, SensBucketMetrics, SensFitVerdict,
-    TargetGameProfile,
-};
-use math::build_sens_hero_viewmodel;
-use math::{fit_sensitivity_curve_at, CLUSTER_TOL_CM};
+pub use math::{generate_guided_ladder, generate_guided_ladder_with_fov, GuidedSensStep, SensBucketMetrics, TargetGameProfile};
+use math::CLUSTER_TOL_CM;
 pub use objective_packet::{
     build_objective_ai_sensitivity_packet, export_objective_sensitivity_packet_to_disk,
     HardwareContextExport,
@@ -65,6 +68,10 @@ use charts::{render_bucket_comparison_table, render_sensitivity_charts};
 
 /// 灵敏度实验室页面状态（缓存历史 JSON 解析结果，避免 UI 每帧重读磁盘）
 pub struct SensLabState {
+    analysis: Option<cache::Cache>,
+    generation: Option<u64>,
+    // Freeze the physical plan on round start. Calculator edits do not relabel recorded runs.
+    anchor: Option<(u64, f64, String)>,
     show_raw_table: bool,
     show_detailed_charts: bool,
     pub profile: TargetGameProfile,
@@ -80,8 +87,8 @@ pub struct SensLabState {
     round_started_ms: Option<u64>,
     /// 是否已经从全局设置/自动检测初始化过默认基准值
     initialized_from_settings: bool,
-    /// 按 `(文件路径, 修改时间)` 缓存的单局灵敏度遥测摘要
-    run_cache: HashMap<(PathBuf, u64), Option<CachedSensRun>>,
+    /// 按报告路径及内容签名 缓存的单局灵敏度遥测摘要
+    run_cache: HashMap<PathBuf, (u64, Option<CachedSensRun>)>,
     /// 最近一次复制或导出操作反馈 `(是否成功, 提示文本, 可选文件路径)`
     feedback: Option<(bool, String, Option<PathBuf>)>,
 }
@@ -94,6 +101,9 @@ impl Default for SensLabState {
             .map(|s| format_sens_for_scale(default_scale, s))
             .unwrap_or_default();
         Self {
+            analysis: None,
+            generation: None,
+            anchor: None,
             show_raw_table: false,
             show_detailed_charts: true,
             profile: TargetGameProfile::HybridArena,
@@ -336,13 +346,18 @@ impl SensLabState {
     }
 
     /// 增量读取并缓存历史对局中的灵敏度遥测特征
-    fn refresh_cache(&mut self, sessions: &[SessionSummaryEntry]) {
+    fn refresh_cache(&mut self, sessions: &[SessionSummaryEntry], generation:u64, index:&SessionScanCache) {
+        if self.generation==Some(generation){return}
+        self.analysis=None;
+        let mut previous=std::mem::take(&mut self.run_cache);
         for entry in sessions {
             if entry.is_backfill || entry.is_synthetic || entry.is_empty_run {
                 continue;
             }
-            let key = (entry.path.clone(), entry.modified_epoch_secs);
-            if self.run_cache.contains_key(&key) {
+            // SessionScanCache includes the file stamp and content hash, even for same-second rewrites.
+            let version=index.signature(std::slice::from_ref(entry));
+            if let Some(cached)=previous.remove(&entry.path).filter(|(v,_)|*v==version){
+                self.run_cache.insert(entry.path.clone(),cached);
                 continue;
             }
             let parsed = fs::read_to_string(&entry.path)
@@ -353,8 +368,9 @@ impl SensLabState {
                     rep
                 })
                 .and_then(|rep| extract_sens_run_from_report(entry, &rep));
-            self.run_cache.insert(key, parsed);
+            self.run_cache.insert(entry.path.clone(), (version,parsed));
         }
+        self.generation=Some(generation);
     }
 }
 
@@ -512,6 +528,55 @@ fn render_round_scope(
     changed
 }
 
+/// App 的旧无头页面测试只提供列表，没有扫描索引。仍使用同一渲染与估计路径。
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_unindexed_page(
+    ctx: &egui::Context,
+    lang: UiLang,
+    save_dir: &Path,
+    sessions: &[SessionSummaryEntry],
+    current_sens: Option<&SensitivityMeta>,
+    default_dpi: u32,
+    default_scale: &str,
+    default_fov: f32,
+    grip_key: &str,
+    mouse_summary: &str,
+    mousepad_summary: &str,
+    _surface: &str,
+    _glide: &str,
+    state: &mut SensLabState,
+) -> SensLabUiActions {
+    let index = SessionScanCache::default();
+    render_sens_lab_page(
+        ctx, lang, save_dir, sessions, current_sens, default_dpi, default_scale, default_fov,
+        grip_key, mouse_summary, mousepad_summary, index.signature(sessions), &index, state,
+    )
+}
+
+/// 词典保留旧版本定义。只在实验室里按当前版本解释门禁和复测区间。
+fn help_marker(ui: &mut egui::Ui, lang: UiLang, term: &str) {
+    use crate::gui::glossary::texts;
+    let text = match term {
+        texts::SENS_GATING => tr(
+            lang,
+            "每次换档先热身。本轮交错测完 5 档，至少 3 组用于拟合，最后一组单独确认。历史数据只用于探索和复测。",
+            "Warm up after each change. Test five interleaved steps in at least three passes plus a held-out confirmation pass. History supports retesting only.",
+        ),
+        texts::SENS_LOSS_CURVE => tr(
+            lang,
+            "仅比较各档共同测得的力学指标。绿色区域为通过验证的实用复测区间，统计区间见结论卡。",
+            "Only shared measurements are compared. Green shows the practical retest band. See the result card for statistical uncertainty.",
+        ),
+        texts::SENS_CROSSOVER_TREMOR_CURVE => tr(
+            lang, texts::SENS_CROSSOVER_TREMOR_CURVE,
+            "Red and blue show overshoot and undershoot for steps with click data. Amber shows 8–25 Hz motion energy ratio × 200.",
+        ),
+        other => other,
+    };
+    crate::gui::glossary::help_marker(ui, text);
+}
+
 /// 渲染「灵敏度教练」主页面（左侧导航栏独立一级入口）
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_sens_lab_page(
@@ -526,15 +591,15 @@ pub(crate) fn render_sens_lab_page(
     grip_key: &str,
     mouse_summary: &str,
     mousepad_summary: &str,
-    mousepad_surface: &str,
-    mousepad_glide: &str,
+    generation: u64,
+    index: &SessionScanCache,
     state: &mut SensLabState,
 ) -> SensLabUiActions {
     // 只有已经显式选择手动采集的用户才回写设置；自动读取时，实验基准仅用于换算与对照。
     let manual_capture = current_sens.is_some_and(|s| s.source == "manual_settings");
     let mut actions = SensLabUiActions::default();
     state.ensure_initialized(current_sens, default_dpi, default_scale, default_fov);
-    state.refresh_cache(sessions);
+    state.refresh_cache(sessions,generation,index);
 
     let mut pending_edit: Option<PendingCalcEdit> = None;
 
@@ -542,7 +607,13 @@ pub(crate) fn render_sens_lab_page(
     let fov_val: f64 = state.effective_fov();
     let base_cm = state.base_cm;
 
-    let ladder = generate_guided_ladder_with_fov(base_cm, state.scale, dpi_val as f64, fov_val);
+    let gear=format!("{grip_key}|{mouse_summary}|{mousepad_summary}");
+    if state.anchor.as_ref().map(|a|a.0)!=state.round_started_ms {
+        state.anchor=state.round_started_ms.map(|start|(start,base_cm,gear.clone()));
+    }
+    let anchor=state.anchor.as_ref().map_or(base_cm,|a|a.1);
+    let gear_changed=state.anchor.as_ref().is_some_and(|a|a.2!=gear);
+    let ladder = generate_guided_ladder_with_fov(anchor, state.scale, dpi_val as f64, fov_val);
 
     egui::CentralPanel::default()
         .frame(
@@ -567,10 +638,7 @@ pub(crate) fn render_sens_lab_page(
                             .bold()
                             .color(palette::TEXT_PRIMARY),
                         );
-                        crate::gui::glossary::help_marker(
-                            ui,
-                            crate::gui::glossary::texts::SENS_GATING,
-                        );
+                        help_marker(ui, lang, crate::gui::glossary::texts::SENS_GATING);
                         ui.add_space(4.0);
                         crate::gui::widgets::render_mini_pill(
                             ui,
@@ -589,18 +657,25 @@ pub(crate) fn render_sens_lab_page(
                         &state.scenario_filter,
                         round,
                     );
-                    let silent_diag = evaluate_current_sensitivity_from_history(
-                        &all_valid_runs,
-                        base_cm,
-                        state.profile,
-                        mousepad_surface,
-                        mousepad_glide,
-                    );
-                    let buckets = cluster_runs_into_buckets(&all_valid_runs);
-                    let verdict = fit_sensitivity_curve_at(&buckets, state.profile, Some(base_cm));
-                    // 只读视图模型：渲染层只消费该模型，二期替换算法提供方时无需改动 Hero 卡排版
-                    let hero_vm = build_sens_hero_viewmodel(&verdict);
-                    let weakest_octant = summarize_weakest_octant(&all_valid_runs);
+                    // The mask is derived from this exact data version and profile, and cached
+                    // with the result. Theme and language never affect the estimator.
+                    let key=cache::Key{
+                        generation, round:state.round_started_ms,
+                        scenario:state.scenario_filter.clone(),base:anchor,profile:state.profile,
+                        versions:(experiment::CLUSTER_VERSION,2),gear_changed,count:all_valid_runs.len(),
+                    };
+                    if state.analysis.as_ref().is_none_or(|c|c.key!=key){
+                        let targets:Vec<_>=ladder.iter().map(|s|s.target_cm_per_360).collect();
+                        let exp=experiment::Experiment::new(&all_valid_runs,state.round_started_ms.map(|_|targets.as_slice()));
+                        state.analysis=Some(cache::Cache::start(key,exp,&targets,ctx));
+                    }
+                    let analysis=state.analysis.as_mut().expect("initialized for this selection");
+                    analysis.poll(ctx);
+                    let model=&analysis.recommendation;
+                    let buckets=&analysis.exp.buckets;
+                    let silent_diag=diagnosis::describe(model,buckets,anchor);
+                    let scored:Vec<_>=analysis.exp.scored.iter().flatten().map(|&i|&analysis.exp.runs[i]).collect();
+                    let weakest_octant=summarize_weakest_octant(&scored);
 
                     ui.horizontal_wrapped(|ui| {
                         let grip_preset = find_grip_preset(grip_key);
@@ -642,7 +717,7 @@ pub(crate) fn render_sens_lab_page(
                         };
 
                         export_controls::render_export_buttons(
-                            ui, ctx, lang, save_dir, &hw_ctx, &buckets,
+                            ui, ctx, lang, save_dir, &hw_ctx, buckets,
                             &mut state.feedback,
                         );
                     });
@@ -673,12 +748,19 @@ pub(crate) fn render_sens_lab_page(
 
                     ui.add_space(12.0);
 
-                    // ── 区块零：静默历史表现自动评估（直接判断过高/过低/合适并给修改数值建议）──
+                    if analysis.key.round!=state.round_started_ms || analysis.key.profile!=state.profile
+                        || analysis.key.scenario!=state.scenario_filter {
+                        ctx.request_repaint();
+                        return;
+                    }
+                    if anchor!=base_cm{
+                        ui.label(format!("{} {anchor:.2} cm/360°",tr(lang,"本轮固定基准","Fixed round baseline")));
+                    }
+                    // ── 区块零：静默历史表现自动评估（与 Hero 共用当前档和门禁）──
                     render_sensor_calibration(ui,lang,&all_valid_runs);
                     ui.add_space(8.0);
                     render_silent_diagnosis_card(
                         ui,
-                        ctx,
                         lang,
                         &silent_diag,
                         DiagnosisInputs {
@@ -688,7 +770,6 @@ pub(crate) fn render_sens_lab_page(
                             mouse_summary,
                             mousepad_summary,
                         },
-                        &mut state.feedback,
                     );
 
                     ui.add_space(12.0);
@@ -697,13 +778,11 @@ pub(crate) fn render_sens_lab_page(
                     render_verdict_banner(
                         ui,
                         lang,
-                        &hero_vm,
-                        &verdict,
-                        &buckets,
+                        model,
                         state.scale,
                         dpi_val as f64,
                         fov_val,
-                        base_cm,
+                        anchor,
                     );
 
                     ui.add_space(12.0);
@@ -712,9 +791,8 @@ pub(crate) fn render_sens_lab_page(
                         ui, ctx, lang,
                         ladder::LadderInputs {
                             ladder: &ladder,
-                            buckets: &buckets,
+                            model,
                             current_sens,
-                            profile: state.profile,
                             scale: state.scale,
                         },
                         &mut state.feedback,
@@ -759,14 +837,14 @@ pub(crate) fn render_sens_lab_page(
                     });
                     if state.show_detailed_charts {
                         ui.add_space(6.0);
-                        render_sensitivity_charts(ui, lang, &buckets, &verdict, state.profile);
+                        render_sensitivity_charts(ui, lang, buckets, model);
                     }
 
                     ui.add_space(12.0);
 
                     // ── 区块四：6 维客观测量对照矩阵 ─────────────────────────────────────
                     if crate::gui::widgets::raw_table_toggle(ui,&mut state.show_raw_table, lang) {
-                        render_bucket_comparison_table(ui, lang, &buckets, state.scale, dpi_val as f64, fov_val);
+                        render_bucket_comparison_table(ui, lang, buckets, state.scale, dpi_val as f64, fov_val);
                     }
                 });
         });
