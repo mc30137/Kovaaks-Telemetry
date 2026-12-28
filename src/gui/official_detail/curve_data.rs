@@ -3,6 +3,33 @@
 
 use crate::collector::perf_watcher::{PerfDecodedRun, TickCoverage};
 
+/// Within each continuous run keep the first, last and both extrema per pixel.
+/// Sort indices rather than scores so a deduction cannot turn into a gain.
+pub(super) fn preview_columns(run: &[(f64, f64)], duration: f64, width: f32) -> Vec<(f64, f64)> {
+    let columns = width.ceil().max(1.) as usize;
+    let column = |t: f64| ((t / duration * columns as f64) as usize).min(columns - 1);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < run.len() {
+        let (mut low, mut high) = (i, i);
+        let mut j = i + 1;
+        while j < run.len() && column(run[j].0) == column(run[i].0) {
+            if run[j].1 < run[low].1 { low = j; }
+            if run[j].1 > run[high].1 { high = j; }
+            j += 1;
+        }
+        let mut keep = [i, low, high, j - 1];
+        keep.sort_unstable();
+        for (k, &index) in keep.iter().enumerate() {
+            if k == 0 || keep[k - 1] != index {
+                out.push(run[index]);
+            }
+        }
+        i = j;
+    }
+    out
+}
+
 /// 逐秒时间轴的真实跨度：使用实际分桶的最后一秒，绝不套用场景预算时长。
 pub(super) fn perf_axis_span(decoded: &PerfDecodedRun) -> u32 {
     // Decoder emits ordered, non-overlapping bins. The last shot and last

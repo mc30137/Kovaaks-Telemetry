@@ -44,18 +44,40 @@ pub(super) fn web_ai_coach_prompt_text(lang: UiLang) -> &'static str {
 
 /// 递归清洗 JSON Value 中可能存在的应用内主观评分/评级字段，确保导给任何外部 AI 的数据保持 100% 客观
 pub(super) fn strip_subjective_fields_from_json_value(val: &mut Value) {
-    const FORBIDDEN_KEYS: [&str; 11] = [
+    const FORBIDDEN_KEYS: [&str; 33] = [
         "overall_score",
         "overall_grade",
+        "rating",
+        "rating_v2",
+        "ability_scores",
+        "ability_confidence",
+        "ability_estimate",
+        "effective_days",
+        "ci95",
         "tension_index",
         "segment_tension",
+        "hand_tension",
+        "sweet_spot",
+        "optimal_cm",
+        "optimal_cm_per_360",
+        "recommended_band_cm",
+        "kinematic_loss",
+        "pivot_fault_detected",
+        "quad_a",
+        "quad_b",
+        "quad_c",
+        "sens_recommendation",
+        "score_preview",
+        "local_score_preview",
         "score_items",
         "coach_feedback",
         "recommended_sens",
         "next_session_goal",
         "local_insights",
         "in_app_score",
-        "hand_tension",
+        "评分",
+        "甜点",
+        "推荐",
     ];
     match val {
         Value::Object(map) => {

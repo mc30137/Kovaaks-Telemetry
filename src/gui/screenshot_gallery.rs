@@ -1315,3 +1315,216 @@ fn generate_dual_mode_verification() {
 
     println!("Dual-mode verification PNGs written to {}", out_root.display());
 }
+
+// Exercise the actual period loader, frozen anchors and rating page. All files
+// belong to this test's temporary directory. No history directory is scanned.
+fn phase2_rating_png(path: &std::path::Path, size: Vec2, narrow: bool) {
+    use crate::gui::{data::format_epoch_ms_date_local, pages};
+    use crate::types::AiCoachSessionReport;
+    use std::time::{Duration, Instant};
+
+    let tmp = crate::temp_util::StagingTempDir::with_prefix("phase2-rating-").unwrap();
+    let mut entries = Vec::new();
+    let scenarios = ["Static", "Pasu", "SmoothSphere", "Target Switching", "Beam switching"];
+    for (kind, name) in scenarios.iter().enumerate().take(if narrow { 3 } else { 5 }) {
+        for map in 1..=2 {
+            // Four baseline days, then six days of independent observations.
+            for day in 0..10 {
+                for run in 0..3 {
+                    let mut r = AiCoachSessionReport::default();
+                    let ms = 1_770_000_000_000u64 + day * 86_400_000 + entries.len() as u64 * 1000;
+                    let mut entry = pages::mk_day_entry(&format_epoch_ms_date_local(ms));
+                    entry.path = tmp.path().join(format!("{ms}.json"));
+                    entry.epoch_ms = ms;
+                    entry.timestamp_utc = ms.to_string();
+                    entry.scenario_name = format!("{name} {map}");
+                    entry.scenario_hash = format!("qa-map-{kind}-{map}");
+                    let meta = &mut r.session_meta;
+                    meta.scenario_name.clone_from(&entry.scenario_name);
+                    meta.scenario_hash.clone_from(&entry.scenario_hash);
+                    meta.timestamp_utc.clone_from(&entry.timestamp_utc);
+                    meta.duration_sec = 60.;
+                    let ic = &mut meta.integrity_check;
+                    let gain = if day < 4 { 0 } else { [10, 4, 6, 2, 8][kind] };
+                    let hits = 70 + gain + run + (day % 3) as u32;
+                    ic.telemetry_shots_fired = 100;
+                    ic.official_shots_fired = 100;
+                    ic.telemetry_shots_hit = hits;
+                    ic.official_shots_hit = hits;
+                    ic.official_score = hits as f32;
+                    ic.analyzed_frame_span_sec = Some(60.);
+                    r.overall_summary.accuracy_pct = hits as f32;
+                    r.flick_kinetics.total_flicks_analyzed = 80;
+                    r.flick_kinetics.avg_flick_angle_deg = 10.;
+                    let landing = &mut r.flick_kinetics.initial_landing_classification_pct;
+                    landing.on_target_initial = hits as f32;
+                    landing.overshoot = 100. - hits as f32;
+                    if matches!(kind, 2 | 4) {
+                        r.is_beam_tracking_session = true;
+                        let t = &mut r.tracking_analysis;
+                        t.applicable = true;
+                        t.observed_ms = 45_000.;
+                        t.time_on_target_pct = hits as f32;
+                        t.cross_track_observed_sec = 20.;
+                        t.cross_track_rmse_r = 0.1;
+                        t.reversal_count = 20;
+                        t.reactive_count = 16;
+                        t.reacquisition_count = 10;
+                        t.avg_reacquisition_ms = 140. - gain as f32 * 2.;
+                        t.reversal_reaction_latency_ms_avg = 155. - gain as f32;
+                    }
+                    if kind >= 3 {
+                        r.overall_summary.kills_total = 30 + gain;
+                        r.target_switching.avg_path_efficiency_ratio = 0.92;
+                        r.target_switching.avg_overkill_stop_delay_ms = 24.;
+                    }
+                    std::fs::write(&entry.path, serde_json::to_vec(&r).unwrap()).unwrap();
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    let mut state = pages::RatingUiState::default();
+    state.scope = pages::RatingTimeScope::AllTime;
+    let ctx = setup(AccentPreset::AppleBlue);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let out = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default()
+        }, |ctx| {
+            pages::render_rating_page(ctx, UiLang::Zh, &entries, None, None, None,
+                "", tmp.path(), None, &mut state, &mut None);
+        });
+        let labels = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        }).collect::<Vec<_>>().join(" ");
+        if labels.contains("能力雷达图") {
+            assert!(labels.contains(if narrow { "4/6" } else { "6/6" }), "{labels}");
+            assert_eq!(labels.contains("总分暂不评估"), narrow, "{labels}");
+            assert!(narrow || labels.contains("/100"), "{labels}");
+            crate::gui::screenshot::render_to_png(&ctx, out, size, 1., palette::BG_ROOT, path).unwrap();
+            break;
+        }
+        assert!(Instant::now() < deadline, "rating worker timed out: {labels}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+// SensLab's estimator and chart are private siblings. Compile the same source
+// modules together for the gallery, without exposing them in the application.
+#[path = "sens_lab"]
+#[allow(dead_code, clippy::duplicate_mod, reason = "compile private sens_lab siblings in test gallery without widening production visibility")]
+mod phase2_sens {
+    use super::{egui, UiLang};
+    use crate::collector::sensitivity::SensScale;
+    use crate::gui::data::{parse_timestamp_utc_to_epoch_ms, SessionSummaryEntry};
+    use crate::types::{AiCoachSessionReport, SensitivityMeta};
+    use std::{ops::RangeInclusive, path::PathBuf, sync::atomic::AtomicBool};
+    mod buckets;
+    mod cards;
+    mod charts;
+    mod confidence;
+    mod diagnosis;
+    mod experiment;
+    mod loss;
+    mod math;
+    mod robust_fit;
+    use buckets::CachedSensRun;
+    use math::{SensBucketMetrics, TargetGameProfile, CLUSTER_TOL_CM};
+
+    fn help_marker(ui: &mut egui::Ui, _: UiLang, term: &str) {
+        crate::gui::glossary::help_marker(ui, term);
+    }
+
+    pub(super) fn render(ui: &mut egui::Ui, narrow: bool) {
+        // Same interleaved passes as S18. Only the location of the loss
+        // minimum varies between passes in the wide-interval case.
+        let mut runs = Vec::new();
+        for shift in if narrow { [-0.08, 0., 0.08, 0.] } else { [0.; 4] } {
+            for j in [0, -1, 1, -2, 2] {
+                let x = 0.1 * f64::from(j);
+                let cm = 40. * x.exp();
+                let y = 0.2 + 8. * (x - shift).powi(2);
+                // Distinguish both paths in the crossover chart while preserving
+                // the same weighted landing loss at each physical step.
+                let over = 50. * y - 0.85 * 45. * x;
+                let under = 50. * y + 1.15 * 45. * x;
+                for _ in 0..3 {
+                    runs.push(CachedSensRun {
+                        epoch_ms: 1_795_900_000_000 + 60_000 * runs.len() as u64,
+                        has_recorded_start: true,
+                        scenario_name: "Static".into(),
+                        calibration: Some(SensitivityMeta {
+                            cm_per_360: cm as f32, dpi: 800, sens_scale: "cm360".into(),
+                            ..Default::default()
+                        }),
+                        fov: 103.,
+                        cm_per_360: Some(cm),
+                        accuracy_pct: 90.,
+                        official_score: 100.,
+                        on_target_initial_pct: 100. - over - under,
+                        overshoot_pct: over,
+                        undershoot_pct: under,
+                        micro_corr_ms: 150. * y,
+                        click_drift_norm: 0.15 * y,
+                        tremor_8_25hz_ratio: 0.12 * y,
+                        ldlj: -14.,
+                        empirical_r2: 0.996,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        let exp = experiment::Experiment::new(&runs.iter().collect::<Vec<_>>(), Some(&[]));
+        let profile = TargetGameProfile::TacticalFlick;
+        let pending = confidence::SensRecommendation::pending(&exp, &[40.], profile);
+        let model = confidence::estimate(&exp, profile, 40., pending, &AtomicBool::new(false));
+        let (lo, hi) = model.evidence.confidence_interval_cm.unwrap();
+        assert_eq!((hi - lo) / 40. > 0.12, narrow);
+        assert_eq!(model.curve.is_none(), narrow);
+        assert_eq!(model.hero.optimal_cm.is_none(), narrow);
+        if let Some(curve) = &model.curve {
+            let minimum = curve.measured.iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+            assert!((minimum.0 - model.hero.optimal_cm.unwrap()).abs() < 0.1);
+            assert_eq!(model.evidence.status, confidence::SensEstimateStatus::Confirmed);
+        }
+        let lang = UiLang::Zh;
+        let scale = SensScale::Valorant;
+        let diag = diagnosis::describe(&model, &exp.buckets, 40.);
+        cards::render_silent_diagnosis_card(ui, lang, &diag, cards::DiagnosisInputs {
+            scale, dpi: 800., fov: 103., mouse_summary: "轻量对称", mousepad_summary: "布垫",
+        });
+        ui.add_space(12.);
+        cards::render_verdict_banner(ui, lang, &model, scale, 800., 103., 40.);
+        ui.add_space(12.);
+        charts::render_sensitivity_charts(ui, lang, &exp.buckets, &model);
+    }
+}
+
+#[test]
+#[ignore = "Manual offline PNGs under target/qa_visual_w2"]
+fn generate_phase2_v2_visual_check() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/qa_visual_w2");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (narrow, size, suffix) in [
+        (false, Vec2::new(1280., 800.), "desktop_zh"),
+        (true, Vec2::new(720., 900.), "abstain_narrow"),
+    ] {
+        let rating = dir.join(format!("rating_v2_{suffix}.png"));
+        let sens = dir.join(format!("senslab_v2_{suffix}.png"));
+        phase2_rating_png(&rating, size, narrow);
+        let ctx = setup(AccentPreset::AppleBlue);
+        capture(&ctx, size, palette::BG_ROOT, &sens, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(palette::BG_ROOT).inner_margin(Margin::symmetric(18., 14.)))
+                .show(ctx, |ui| phase2_sens::render(ui, narrow));
+        }).unwrap();
+        for path in [rating, sens] {
+            let png = std::fs::read(&path).unwrap();
+            assert!(png.len() > 20_000);
+            assert_eq!(&png[16..20], &(size.x as u32).to_be_bytes());
+            assert_eq!(&png[20..24], &(size.y as u32).to_be_bytes());
+        }
+    }
+}

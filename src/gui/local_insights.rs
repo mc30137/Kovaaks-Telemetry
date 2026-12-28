@@ -85,7 +85,7 @@ pub(crate) struct CoachIssue {
     pub focus_axis: FocusYAxisHint,
 }
 
-/// 仅限应用内展示的灵敏度舒适适配参考（±8% 区间）
+/// 本地物理设置参考。保留旧数值字段供兼容性检查，不展示为推荐区间。
 #[derive(Debug, Clone)]
 pub(crate) struct InAppSensitivityHint {
     pub band_label: String,
@@ -789,7 +789,7 @@ pub(crate) fn compute_local_session_insights(
     };
     issues.splice(0..0, new_issues.into_iter().map(|(issue, _)| issue));
     let effective_sens = report.session_meta.sensitivity.as_ref().or(fallback_sens);
-    let sensitivity_hint = effective_sens.and_then(|s| build_sensitivity_hint(report, &tension, s, lang));
+    let sensitivity_hint = effective_sens.and_then(|s| build_sensitivity_hint(s, lang));
 
     LocalSessionInsights {
         mode_label,
@@ -1398,117 +1398,20 @@ fn tension_level_meta(index: u8, lang: UiLang) -> (&'static str, &'static str, &
 
 pub(crate) use period::aggregate_period_insights;
 
-fn build_sensitivity_hint(
-    report: &AiCoachSessionReport,
-    tension: &HandTensionInsight,
-    s: &SensitivityMeta,
-    lang: UiLang,
-) -> Option<InAppSensitivityHint> {
-    if s.cm_per_360 <= 0.0 || !s.cm_per_360.is_finite() {
+fn build_sensitivity_hint(s: &SensitivityMeta, lang: UiLang) -> Option<InAppSensitivityHint> {
+    let cm = s.cm_per_360;
+    if cm <= 0.0 || !cm.is_finite() {
         return None;
     }
-    let cm = s.cm_per_360;
-    let band_label = if cm >= 48.0 {
-        match lang {
-            UiLang::Zh => format!("低敏臂流 ({:.1} cm/360°)", cm),
-            UiLang::En => format!("Low Arm ({:.1} cm/360°)", cm),
-        }
-    } else if cm >= 33.0 {
-        match lang {
-            UiLang::Zh => format!("中低敏均衡 ({:.1} cm/360°)", cm),
-            UiLang::En => format!("Balanced ({:.1} cm/360°)", cm),
-        }
-    } else if cm >= 23.0 {
-        match lang {
-            UiLang::Zh => format!("中高敏腕流 ({:.1} cm/360°)", cm),
-            UiLang::En => format!("Mid-High Wrist ({:.1} cm/360°)", cm),
-        }
-    } else {
-        match lang {
-            UiLang::Zh => format!("高敏指腕 ({:.1} cm/360°)", cm),
-            UiLang::En => format!("High Finger/Wrist ({:.1} cm/360°)", cm),
-        }
-    };
-
-    let over = report.flick_kinetics.initial_landing_classification_pct.overshoot;
-    let under = report.flick_kinetics.initial_landing_classification_pct.undershoot;
-    let tremor = report.smoothness_and_mechanics.high_freq_tremor_8_25hz_power_ratio;
-    let is_beam = is_beam_tick_session(report);
+    let band_label = format!("{} · {cm:.1} cm/360°", scale_display_name(&s.sens_scale));
+    let direction_label = tr(lang, "独立体感参考", "Personal reference").to_string();
+    let summary = tr(
+        lang,
+        "这里只显示设置值。是否调整请看灵敏度实验室的跨局验证，样本不足时暂不判断。",
+        "Settings only. Consult Sensitivity Lab for cross-run validation. Insufficient data gives no verdict.",
+    ).to_string();
     let min_cm = (cm * 0.92 * 10.0).round() / 10.0;
     let max_cm = (cm * 1.08 * 10.0).round() / 10.0;
-
-    // 单局仅供观察与 ±8% 舒适区参考，不根据单局震颤/紧张或少样本直接给出调参百分比指令
-    let (direction_label, summary) = if !is_beam
-        && report.flick_kinetics.total_flicks_analyzed >= 10
-        && over >= 28.0
-        && over > under + 10.0
-    {
-        (
-            tr(lang, "单局偏过冲 · 仅供观察", "Single-Run Overshoot · Observe").to_string(),
-            match lang {
-                UiLang::Zh => format!(
-                    "本局过冲明显高于欠冲（{:.1}% vs {:.1}%），先练急停减速；若多局均如此，可去灵敏度实验室在 {:.1}–{:.1} cm/360°（±8%）内做跨局对照。",
-                    over, under, min_cm, max_cm
-                ),
-                UiLang::En => format!(
-                    "Single-run overshoot exceeded undershoot ({:.1}% vs {:.1}%). Practice braking first; check Sensitivity Lab across runs within {:.1}–{:.1} cm/360° (±8%).",
-                    over, under, min_cm, max_cm
-                ),
-            },
-        )
-    } else if !is_beam
-        && report.flick_kinetics.total_flicks_analyzed >= 10
-        && under >= 38.0
-        && over < 15.0
-    {
-        (
-            tr(lang, "单局偏欠冲 · 仅供观察", "Single-Run Undershoot · Observe").to_string(),
-            match lang {
-                UiLang::Zh => format!(
-                    "本局欠冲偏多（{:.1}%）且过冲很少，先看是否因初段启动保守；若多局均如此，可去灵敏度实验室在 {:.1}–{:.1} cm/360°（±8%）内对照。",
-                    under, min_cm, max_cm
-                ),
-                UiLang::En => format!(
-                    "Single-run undershoot was high ({:.1}%) with low overshoot. Check Sensitivity Lab across runs within {:.1}–{:.1} cm/360° (±8%) before changing sens.",
-                    under, min_cm, max_cm
-                ),
-            },
-        )
-    } else if tremor > 0.20 || tension.index >= 72 {
-        (
-            tr(
-                lang,
-                "先排查动作波动与发力",
-                "Check Motion Stability First",
-            )
-            .to_string(),
-            match lang {
-                UiLang::Zh => format!(
-                    "本局高频波动或波动指数偏高，暂不建议仅凭单局就调低灵敏度；先结合回放自查发力收劲与点击稳定性，当前舒适参考区间为 {:.1}–{:.1} cm/360°（±8%）。",
-                    min_cm, max_cm
-                ),
-                UiLang::En => format!(
-                    "Elevated motion fluctuation in this run; check replay for pacing and click stability before changing sens. Reference ±8% band: {:.1}–{:.1} cm/360°.",
-                    min_cm, max_cm
-                ),
-            },
-        )
-    } else {
-        (
-            tr(lang, "当前灵敏度表现平稳", "Sensitivity Balanced").to_string(),
-            match lang {
-                UiLang::Zh => format!(
-                    "当前 {} ({:.1} cm/360°) 在控制与节奏间处于平稳区间，参考舒适范围为 {:.1}–{:.1} cm/360°（±8%）。",
-                    scale_display_name(&s.sens_scale), cm, min_cm, max_cm
-                ),
-                UiLang::En => format!(
-                    "Current {} ({:.1} cm/360°) sits steadily inside your {:.1}–{:.1} cm/360° (±8%) comfort band.",
-                    scale_display_name(&s.sens_scale), cm, min_cm, max_cm
-                ),
-            },
-        )
-    };
-
     Some(InAppSensitivityHint {
         band_label,
         direction_label,

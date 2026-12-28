@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{
     parse_timestamp_utc_to_epoch_ms, AiCoachSessionReport, PathBuf, RangeInclusive, SensBucketMetrics,
-    SensitivityMeta, SessionSummaryEntry, CLUSTER_TOL_CM,
+    SensitivityMeta, SessionSummaryEntry,
 };
 use crate::gui::data::{has_tracking_gain, is_backfill_coordinate_system, is_synthetic_scenario_hash};
 
@@ -13,6 +13,14 @@ use crate::gui::data::{has_tracking_gain, is_backfill_coordinate_system, is_synt
 /// 轻量缓存：单局提取后的灵敏度实验特征（避免每帧重读 JSON；兼容无 sensitivity 元数据的历史 3D 对局）
 #[derive(Debug, Clone, Default)]
 pub(super) struct CachedSensRun {
+    pub(super) scenario_hash: String,
+    pub(super) fov: f32,
+    pub(super) events: [usize; 3],
+    pub(super) strict_micro: Option<f64>,
+    pub(super) strict_events: usize,
+    pub(super) tot: Option<f64>,
+    pub(super) overkill: Option<f64>,
+    pub(super) hits_per_sec: Option<f64>,
     pub(super) calibration: Option<SensitivityMeta>,
     /// 仅全部历史允许用文件时间兜底排序；本轮实验必须有报告记录的开局时间。
     pub(super) epoch_ms: u64,
@@ -55,16 +63,7 @@ impl CachedSensRun {
 }
 
 pub(super) fn median_f64(vals: &mut [f64]) -> f64 {
-    if vals.is_empty() {
-        return 0.0;
-    }
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = vals.len();
-    if n % 2 == 1 {
-        vals[n / 2]
-    } else {
-        0.5 * (vals[n / 2 - 1] + vals[n / 2])
-    }
+    crate::diagnosis::stats::median(vals).unwrap_or_default()
 }
 
 pub(super) fn extract_sens_run_from_report(
@@ -91,6 +90,7 @@ pub(super) fn extract_sens_run_from_report(
             } else if sens.empirical_cm_per_360.is_finite()
                 && sens.empirical_cm_per_360 > 1.0
                 && sens.empirical_cm_per_360 < 250.0
+                && (0.94..=1.0).contains(&sens.empirical_yaw_r2)
             {
                 Some(sens.empirical_cm_per_360 as f64)
             } else {
@@ -107,6 +107,7 @@ pub(super) fn extract_sens_run_from_report(
         };
 
     // 从逐发事件提取三角度段着陆增益（<3° 手指微调 / 3–18° 手腕区 / >18° 手臂区）
+    let mut strict = Vec::new();
     let mut g_micro = Vec::new();
     let mut g_wrist = Vec::new();
     let mut g_arm = Vec::new();
@@ -118,7 +119,9 @@ pub(super) fn extract_sens_run_from_report(
                 continue;
             }
             let ang = ev.flick_angle_deg.abs();
+            if !ang.is_finite() || ang <= 0.25 { continue; }
             if ang < 3.0 {
+                if ang >= 0.5 { strict.push(ev.landing_ratio as f64); }
                 g_micro.push(ev.landing_ratio as f64);
             } else if ang <= 18.0 {
                 g_wrist.push(ev.landing_ratio as f64);
@@ -157,7 +160,20 @@ pub(super) fn extract_sens_run_from_report(
     }
 
     let start_ms = parse_timestamp_utc_to_epoch_ms(&report.session_meta.timestamp_utc);
+    let meta = &report.session_meta;
+    let integrity = &meta.integrity_check;
+    let tot = report.tracking_analysis.time_on_target_pct;
+    let stop = report.target_switching.avg_overkill_stop_delay_ms;
     Some(CachedSensRun {
+        scenario_hash: meta.scenario_hash.clone(),
+        fov: meta.fov_horizontal,
+        events: [g_micro.len(),g_wrist.len(),g_arm.len()],
+        strict_micro: crate::diagnosis::stats::median(&strict),
+        strict_events: strict.len(),
+        tot: (report.tracking_analysis.applicable && (0.0..=100.0).contains(&tot)).then_some(tot as f64),
+        overkill: (!is_beam_tracking && stop.is_finite() && stop>0.0).then_some(stop as f64),
+        hits_per_sec: (integrity.official_shots_fired>0 && meta.duration_sec>0.0)
+            .then(||integrity.official_shots_hit as f64/meta.duration_sec),
         calibration: report.session_meta.sensitivity.clone(),
         epoch_ms: start_ms.unwrap_or(entry.epoch_ms),
         has_recorded_start: start_ms.is_some(),
@@ -195,40 +211,12 @@ pub(super) fn extract_sens_run_from_report(
     })
 }
 
-/// 将若干含有效 `cm/360°` 的对局按 `±0.35 cm/360°` 聚类为物理灵敏度桶（同一桶 >= 2 局时自动丢弃第 1 局冷启动热身）
+#[cfg(test)]
 pub(super) fn cluster_runs_into_buckets(runs: &[&CachedSensRun]) -> Vec<SensBucketMetrics> {
-    let mut sorted_by_cm: Vec<(&CachedSensRun, f64)> = runs
-        .iter()
-        .copied()
-        .filter_map(|r| {
-            if r.mid_run_changed {
-                return None;
-            }
-            let cm = r.cm_per_360?;
-            (cm > 1.0).then_some((r, cm))
-        })
-        .collect();
-    sorted_by_cm.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    super::experiment::Experiment::new(runs,None).buckets
+}
 
-    let mut groups: Vec<(f64, Vec<&CachedSensRun>)> = Vec::new();
-    for (r, cm) in sorted_by_cm {
-        if let Some((center, list)) = groups.last_mut() {
-            if (cm - *center).abs() <= CLUSTER_TOL_CM {
-                list.push(r);
-                let sum: f64 = list.iter().filter_map(|x| x.cm_per_360).sum();
-                *center = sum / (list.len() as f64);
-                continue;
-            }
-        }
-        groups.push((cm, vec![r]));
-    }
-
-    let mut out = Vec::with_capacity(groups.len());
-    for (center_cm, mut list) in groups {
-        list.sort_by_key(|r| r.epoch_ms);
-        let total_runs = list.len();
-        // 冷启动热身过滤：同梯度 >= 2 局时自动剔除最早的 1 局热身
-        let scored_slice: &[&CachedSensRun] = if total_runs >= 2 { &list[1..] } else { &list[..] };
+pub(super) fn measure(center_cm:f64,total_runs:usize,scored_slice:&[&CachedSensRun],any_accel_suspected:bool)->SensBucketMetrics {
         let scored_runs = scored_slice.len();
 
         let mut accs: Vec<f64> = scored_slice.iter().map(|r| r.accuracy_pct).collect();
@@ -258,15 +246,15 @@ pub(super) fn cluster_runs_into_buckets(runs: &[&CachedSensRun]) -> Vec<SensBuck
             .collect();
 
         let mut g_micro: Vec<f64> = scored_slice
-            .iter()
+            .iter().filter(|r|!r.is_beam_tracking)
             .filter_map(|r| r.gain_micro_under_3deg)
             .collect();
         let mut g_wrist: Vec<f64> = scored_slice
-            .iter()
+            .iter().filter(|r|!r.is_beam_tracking)
             .filter_map(|r| r.gain_wrist_3_to_18deg)
             .collect();
         let mut g_arm: Vec<f64> = scored_slice
-            .iter()
+            .iter().filter(|r|!r.is_beam_tracking)
             .filter_map(|r| r.gain_arm_over_18deg)
             .collect();
         let mut fatigues: Vec<f64> = scored_slice
@@ -285,8 +273,8 @@ pub(super) fn cluster_runs_into_buckets(runs: &[&CachedSensRun]) -> Vec<SensBuck
         }
         let scenarios: Vec<String> = sc_set.into_keys().collect();
 
-        out.push(SensBucketMetrics {
-            cm_per_360: (center_cm * 100.0).round() / 100.0,
+        SensBucketMetrics {
+            cm_per_360: center_cm,
             total_runs,
             scored_runs,
             accuracy_median_pct: median_f64(&mut accs),
@@ -309,26 +297,23 @@ pub(super) fn cluster_runs_into_buckets(runs: &[&CachedSensRun]) -> Vec<SensBuck
             gain_arm_over_18deg: median_f64(&mut g_arm),
             fatigue_acc_drift_pp: median_f64(&mut fatigues),
             empirical_r2_median: median_f64(&mut r2s),
-            any_accel_suspected: scored_slice.iter().any(|r| r.accel_suspected),
+            any_accel_suspected,
             scenarios,
-        });
-    }
-
-    out
+        }
 }
 
 /// 先限定时间再累计场景局数；诊断、分桶、向导、拟合和客观导出共用这一批样本。
 pub(super) fn select_sens_runs<'a>(
     sessions: &[SessionSummaryEntry],
-    cache: &'a HashMap<(PathBuf, u64), Option<CachedSensRun>>,
+    cache: &'a HashMap<PathBuf, (u64, Option<CachedSensRun>)>,
     scenario: &str,
     round: Option<RangeInclusive<u64>>,
 ) -> (Vec<&'a CachedSensRun>, BTreeMap<String, usize>) {
     let mut all_valid_runs: Vec<&CachedSensRun> = Vec::new();
     let mut scenario_names: BTreeMap<String, usize> = BTreeMap::new();
     for entry in sessions {
-        let key = (entry.path.clone(), entry.modified_epoch_secs);
-        if let Some(Some(run)) = cache.get(&key) {
+        if let Some((_,Some(run))) = cache.get(&entry.path) {
+            if run.mid_run_changed || entry.is_synthetic || entry.is_backfill || entry.is_empty_run {continue;}
             // 允许先开始实验，再从练过的场景中挑选；未开局的场景显示 0。
             let count = scenario_names.entry(run.scenario_name.clone()).or_default();
             if round

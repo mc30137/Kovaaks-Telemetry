@@ -807,6 +807,81 @@ pub struct LocalCountTimeline {
     pub invalid_spans: Vec<[u32; 2]>,
 }
 
+/// 本地观测到的累计分，允许扣分。时间相对完整对局，非截短回放。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct LocalScorePoint {
+    #[serde(default)]
+    pub t_ms: u32,
+    #[serde(default)]
+    pub score: f64,
+    #[serde(default)]
+    pub flags: u8,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalScoreSegment {
+    #[serde(default)]
+    pub start_ms: u32,
+    #[serde(default)]
+    pub end_ms: u32,
+    #[serde(default)]
+    pub points: Vec<LocalScorePoint>,
+}
+
+/// 仅供本地绘制。来源、时钟和分数必须由消费方重新核验。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalScorePreview {
+    #[serde(default)]
+    pub schema_version: u16,
+    #[serde(default)]
+    pub source_kind: u8,
+    #[serde(default)]
+    pub session_start_utc_ms: i64,
+    #[serde(default)]
+    pub scenario_hash: String,
+    #[serde(default)]
+    pub duration_ms: u32,
+    #[serde(default)]
+    pub nominal_source_hz: u16,
+    #[serde(default)]
+    pub trim_head_ms: u32,
+    #[serde(default)]
+    pub opening_score: Option<f64>,
+    #[serde(default)]
+    pub final_observed_score: Option<f64>,
+    #[serde(default)]
+    pub segments: Vec<LocalScoreSegment>,
+    #[serde(default)]
+    pub invalid_spans: Vec<[u32; 2]>,
+}
+
+/// Offline view of the same flat replay JSON. The recorder and the coach
+/// exporter continue to use only the objective SessionReplayData fields.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalReplaySidecar {
+    #[serde(default, flatten)]
+    pub replay: SessionReplayData,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_score_preview")]
+    pub local_score_preview: Option<LocalScorePreview>,
+}
+
+// An unknown layout must not invalidate the rest of the replay. Don't let
+// serde defaults turn absent observations into genuine zero scores.
+fn read_score_preview<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<LocalScorePreview>, D::Error> {
+    let raw = serde_json::Value::deserialize(d)?;
+    let valid = raw["schema_version"] == 1
+        && raw.get("trim_head_ms").is_some()
+        && raw["segments"].as_array().is_some_and(|segments| segments.iter().all(|s| {
+            s.get("start_ms").is_some() && s.get("end_ms").is_some()
+                && s["points"].as_array().is_some_and(|points| points.iter().all(|p| {
+                    p.get("t_ms").is_some() && p.get("score").is_some()
+                }))
+        }));
+    Ok(if valid { serde_json::from_value(raw).ok() } else { None })
+}
+
 /// 目标碰撞体几何类型编码（与 `src/collector/memory_sampler.rs` 的 `CurrentBody` 判别一致）
 pub mod replay_collider_kind {
     /// 球体（`SphereBody`）

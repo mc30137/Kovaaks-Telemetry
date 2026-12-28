@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 
 use eframe::egui::{self, *};
 
@@ -9,7 +8,7 @@ use crate::gui::widgets::paint_specular_top;
 
 use super::buckets::CachedSensRun;
 use super::diagnosis::{SilentSensDiagnosis, SilentSensVerdictLevel};
-use super::math::{SensBucketMetrics, SensFitVerdict, SensHeroViewModel};
+use super::confidence::{SensEstimateStatus, SensRecommendation};
 
 pub(super) fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, runs: &[&CachedSensRun]) {
     let (mut east, mut west, mut n) = (0.0, 0.0, 0u32);
@@ -292,11 +291,9 @@ pub(super) struct DiagnosisInputs<'a> {
 
 pub(super) fn render_silent_diagnosis_card(
     ui: &mut egui::Ui,
-    ctx: &egui::Context,
     lang: UiLang,
     diag: &SilentSensDiagnosis,
     inputs: DiagnosisInputs<'_>,
-    feedback: &mut Option<(bool, String, Option<PathBuf>)>,
 ) {
     let DiagnosisInputs {
         scale,
@@ -306,9 +303,8 @@ pub(super) fn render_silent_diagnosis_card(
         mousepad_summary,
     } = inputs;
     let (accent, badge_txt) = match diag.level {
-        SilentSensVerdictLevel::TooHigh => (palette::RED, tr(lang, "偏高 · 建议放慢", "Too High · Slow Down")),
-        SilentSensVerdictLevel::TooLow => (palette::chart_secondary(), tr(lang, "偏低 · 建议加快", "Too Low · Speed Up")),
-        SilentSensVerdictLevel::Optimal => (palette::GREEN, tr(lang, "暂时保持", "Keep Steady")),
+        SilentSensVerdictLevel::Candidate => (palette::AMBER, tr(lang, "复测", "Retest")),
+        SilentSensVerdictLevel::Confirmed => (palette::GREEN, tr(lang, "已确认", "Confirmed")),
         SilentSensVerdictLevel::InsufficientData => {
             (palette::AMBER, tr(lang, "样本积累中", "Gathering Data"))
         }
@@ -346,11 +342,11 @@ pub(super) fn render_silent_diagnosis_card(
                 );
                 ui.label(
                     RichText::new(format!(
-                        "· {} {} (定位 {} / 跟枪 {})",
-                        tr(lang, "静默分析最近", "Analyzed"),
+                        "· {} {} ({} {} / {} {})",
+                        tr(lang, "当前档计分", "Scored at base"),
                         diag.analyzed_runs,
-                        diag.click_runs,
-                        diag.tracking_runs
+                        tr(lang,"定位","Clicking"), diag.click_runs,
+                        tr(lang,"跟枪","Tracking"), diag.tracking_runs
                     ))
                     .size(11.0)
                     .color(palette::TEXT_MUTED),
@@ -375,49 +371,6 @@ pub(super) fn render_silent_diagnosis_card(
                     .color(palette::TEXT_SECONDARY),
                 );
 
-                if let Some(sug_cm) = diag.suggested_cm_per_360 {
-                    if let Some(sug_gs) = from_cm_per_360_with_fov(scale, sug_cm, dpi, fov) {
-                        let sug_gs_txt = format_sens_for_scale(scale, sug_gs);
-                        ui.label(
-                            RichText::new(format!(
-                                "→ {}: {:.2} cm/360° ({} {})",
-                                tr(lang, "建议调整至", "Suggested"),
-                                sug_cm,
-                                scale.as_key().to_uppercase(),
-                                sug_gs_txt
-                            ))
-                            .size(13.5)
-                            .bold()
-                            .color(accent),
-                        );
-                        let btn_fg = palette::contrast_text_on(accent);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(tr(lang, "复制建议数值", "Copy Suggested"))
-                                        .size(11.5)
-                                        .bold()
-                                        .color(btn_fg),
-                                )
-                                .fill(accent)
-                                .rounding(Rounding::same(6.0)),
-                            )
-                            .clicked()
-                        {
-                            ctx.copy_text(sug_gs_txt.clone());
-                            *feedback = Some((
-                                true,
-                                format!(
-                                    "{} {} ({:.2} cm/360°)",
-                                    tr(lang, "已复制建议灵敏度数值：", "Copied suggested sens:"),
-                                    sug_gs_txt,
-                                    sug_cm
-                                ),
-                                None,
-                            ));
-                        }
-                    }
-                }
             });
 
             ui.add_space(4.0);
@@ -529,23 +482,170 @@ pub(super) fn hero_sens_note(scale: SensScale, dpi: f64, fov: f64, cm: f64) -> O
 pub(super) fn render_verdict_banner(
     ui: &mut egui::Ui,
     lang: UiLang,
-    vm: &SensHeroViewModel,
-    verdict: &SensFitVerdict,
-    buckets: &[SensBucketMetrics],
+    model: &SensRecommendation,
     scale: SensScale,
     dpi: f64,
     fov: f64,
     base_cm: f64,
 ) {
-    let any_accel = buckets.iter().any(|b| b.any_accel_suspected);
+    let vm=&model.hero;
+    let evidence=&model.evidence;
+    let fitted_buckets=evidence.eligible_buckets;
+    let scored_runs=evidence.scored_runs;
     let state_col = if vm.has_sweet_spot { palette::GREEN } else { palette::AMBER };
-    match verdict {
-        SensFitVerdict::ProbeOnly {
-            bucket_count,
-            suggested_next_cm,
-            reason_zh,
-            reason_en,
-        } => {
+    match (vm.has_sweet_spot,vm.optimal_cm,vm.recommended_band_cm) {
+        (true,Some(optimal_cm),Some(band)) => {
+            let opt_sens = from_cm_per_360_with_fov(scale, optimal_cm, dpi, fov);
+            let verdict_resp = egui::Frame::none()
+                .fill(palette::BG_CARD)
+                .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                .rounding(crate::gui::widgets::CARD_ROUNDING)
+                .inner_margin(Margin::symmetric(14.0, 12.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let hero_badge_txt = tr(lang, "本轮局部估计 · 已独立确认", "Local estimate · Independently confirmed");
+                    render_hero_verdict_header(
+                        ui,
+                        lang,
+                        state_col,
+                        hero_badge_txt,
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(18.0, 6.0);
+                        ui.vertical(|ui| {
+                            let opt_lbl = tr(lang, "拟合谷底灵敏度", "Fitted Valley");
+                            ui.label(
+                                RichText::new(opt_lbl)
+                                    .size(11.0)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.2} cm/360°", optimal_cm))
+                                    .size(24.0)
+                                    .bold()
+                                    .color(palette::accent()),
+                            );
+                        });
+                        if let Some(gs) = opt_sens {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} ({:.0} DPI)",
+                                        scale.display_name(),
+                                        dpi
+                                    ))
+                                    .size(11.0)
+                                    .color(palette::TEXT_MUTED),
+                                );
+                                ui.label(
+                                    RichText::new(format_sens_for_scale(scale, gs))
+                                    .size(24.0)
+                                    .bold()
+                                    .color(palette::TEXT_PRIMARY),
+                                );
+                            });
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(tr(lang, "实用复测区间", "Retest Band"))
+                                    .size(11.0)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.2} ~ {:.2} cm", band.0, band.1))
+                                    .size(18.0)
+                                    .bold()
+                                    .color(palette::GREEN),
+                            );
+                        });
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(tr(lang, "参与拟合", "Fit Coverage"))
+                                    .size(11.0)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            let coverage = match lang {
+                                UiLang::Zh => format!("{fitted_buckets} 档 · {scored_runs} 局计分"),
+                                UiLang::En => format!("{fitted_buckets} steps · {scored_runs} scored runs"),
+                            };
+                            ui.label(RichText::new(coverage).size(15.0).bold().color(palette::TEXT_PRIMARY));
+                        });
+                    });
+
+                    // 参数对比区：仅提示复测范围，不把相邻档位解释为统计置信区间。
+                    ui.add_space(8.0);
+                    let in_band = base_cm >= band.0 && base_cm <= band.1;
+                    let delta = optimal_cm - base_cm;
+                    let pct = if base_cm.abs() > f64::EPSILON {
+                        delta / base_cm * 100.0
+                    } else {
+                        0.0
+                    };
+                    crate::gui::widgets::show_inset(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "参数对比：当前基准 ↔ 拟合谷底（仅供复测）",
+                                "Compare: Current Base ↔ Fitted Valley (Retest Only)",
+                            ))
+                            .size(10.5)
+                            .color(palette::TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.columns(3, |cols| {
+                            render_hero_stat(
+                                &mut cols[0],
+                                tr(lang, "当前基准", "Current Base"),
+                                format!("{:.2} cm/360°", base_cm),
+                                if in_band {
+                                    palette::GREEN
+                                } else {
+                                    palette::TEXT_PRIMARY
+                                },
+                                hero_sens_note(scale, dpi, fov, base_cm),
+                            );
+                            render_hero_stat(
+                                &mut cols[1],
+                                tr(lang, "拟合谷底", "Fitted Valley"),
+                                format!("{:.2} cm/360°", optimal_cm),
+                                palette::accent(),
+                                hero_sens_note(scale, dpi, fov, optimal_cm),
+                            );
+                            render_hero_stat(
+                                &mut cols[2],
+                                tr(lang, "相对差值", "Delta"),
+                                format!("{:+.2} cm ({:+.1}%)", delta, pct),
+                                if in_band {
+                                    palette::GREEN
+                                } else {
+                                    palette::AMBER
+                                },
+                                Some(
+                                    if in_band {
+                                        tr(lang, "位于复测范围内", "Within retest range")
+                                    } else {
+                                        tr(lang, "建议复测后再调整", "Retest before adjusting")
+                                    }
+                                    .to_string(),
+                                ),
+                            );
+                        });
+                    });
+
+                    if let Some((lo,hi))=evidence.confidence_interval_cm {
+                        let label=if evidence.effective_blocks<6 {tr(lang,"初步区间","Preliminary interval")}else{tr(lang,"95% 区间","95% interval")};
+                        ui.label(format!("{label}  {lo:.2}–{hi:.2} cm · {} {} · Bootstrap {:.1}% · {} {:.2}%",
+                            evidence.effective_blocks,tr(lang,"组","blocks"),100.0*evidence.valid_fit_ratio,
+                            tr(lang,"留一最大偏移","Max leave-one-out shift"),evidence.leave_one_out_shift_pct.unwrap_or_default()));
+                    }
+                });
+            paint_specular_top(ui, verdict_resp.response.rect);
+            crate::gui::widgets::paint_left_accent_bar(ui, verdict_resp.response.rect, state_col);
+        }
+        _ => {
+            let suggested_next_cm=&model.next_probe_cm;
             let card = egui::Frame::none()
                 .fill(palette::BG_CARD)
                 .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
@@ -559,19 +659,14 @@ pub(super) fn render_verdict_banner(
                         state_col,
                         &format!(
                             "{} ({})",
-                            tr(
-                                lang,
-                                "暂不推荐灵敏度 · 已测档数",
-                                "More testing needed · Steps tested"
-                            ),
-                            bucket_count
+                            if evidence.status == SensEstimateStatus::Candidate {
+                                tr(lang,"候选复测 · 合格档数","Retest candidate · Eligible steps")
+                            } else { tr(lang,"暂不推荐 · 合格档数","More testing needed · Eligible steps") },
+                            fitted_buckets
                         ),
                     );
                     ui.add_space(6.0);
-                    let reason_txt = match lang {
-                        UiLang::Zh => reason_zh.as_str(),
-                        UiLang::En => reason_en.as_str(),
-                    };
+                    let reason_txt = tr(lang, model.reason.0, model.reason.1);
                     ui.label(
                         RichText::new(reason_txt)
                             .size(12.0)
@@ -659,191 +754,6 @@ pub(super) fn render_verdict_banner(
             paint_specular_top(ui, card.response.rect);
             crate::gui::widgets::paint_left_accent_bar(ui, card.response.rect, state_col);
         }
-        SensFitVerdict::FittedSweetSpot {
-            fitted_buckets,
-            scored_runs,
-            optimal_cm_per_360,
-            band_min_cm,
-            band_max_cm,
-            pivot_fault_detected,
-            pivot_fault_delta,
-            ..
-        } => {
-            // 数值统一取自只读视图模型（`vm`），二期替换算法提供方时 Hero 卡排版保持不变
-            let optimal_cm = vm.optimal_cm.unwrap_or(*optimal_cm_per_360);
-            let band = vm
-                .recommended_band_cm
-                .unwrap_or((*band_min_cm, *band_max_cm));
-            let opt_sens = from_cm_per_360_with_fov(scale, optimal_cm, dpi, fov);
-            let verdict_resp = egui::Frame::none()
-                .fill(palette::BG_CARD)
-                .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
-                .rounding(crate::gui::widgets::CARD_ROUNDING)
-                .inner_margin(Margin::symmetric(14.0, 12.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let hero_badge_txt = tr(lang, "拟合结果 · 建议复测", "Fit ready · Retest to confirm");
-                    render_hero_verdict_header(
-                        ui,
-                        lang,
-                        state_col,
-                        hero_badge_txt,
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(18.0, 6.0);
-                        ui.vertical(|ui| {
-                            let opt_lbl = tr(lang, "拟合谷底灵敏度", "Fitted Valley");
-                            ui.label(
-                                RichText::new(opt_lbl)
-                                    .size(11.0)
-                                    .color(palette::TEXT_MUTED),
-                            );
-                            ui.label(
-                                RichText::new(format!("{:.2} cm/360°", optimal_cm))
-                                    .size(24.0)
-                                    .bold()
-                                    .color(palette::accent()),
-                            );
-                        });
-                        if let Some(gs) = opt_sens {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} ({:.0} DPI)",
-                                        scale.display_name(),
-                                        dpi
-                                    ))
-                                    .size(11.0)
-                                    .color(palette::TEXT_MUTED),
-                                );
-                                ui.label(
-                                    RichText::new(format_sens_for_scale(scale, gs))
-                                    .size(24.0)
-                                    .bold()
-                                    .color(palette::TEXT_PRIMARY),
-                                );
-                            });
-                        }
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(tr(lang, "相邻实测档位", "Adjacent Tested Steps"))
-                                    .size(11.0)
-                                    .color(palette::TEXT_MUTED),
-                            );
-                            ui.label(
-                                RichText::new(format!("{:.2} ~ {:.2} cm", band.0, band.1))
-                                    .size(18.0)
-                                    .bold()
-                                    .color(palette::GREEN),
-                            );
-                        });
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(tr(lang, "参与拟合", "Fit Coverage"))
-                                    .size(11.0)
-                                    .color(palette::TEXT_MUTED),
-                            );
-                            let coverage = match lang {
-                                UiLang::Zh => format!("{fitted_buckets} 档 · {scored_runs} 局计分"),
-                                UiLang::En => format!("{fitted_buckets} steps · {scored_runs} scored runs"),
-                            };
-                            ui.label(RichText::new(coverage).size(15.0).bold().color(palette::TEXT_PRIMARY));
-                        });
-                    });
 
-                    // 参数对比区：仅提示复测范围，不把相邻档位解释为统计置信区间。
-                    ui.add_space(8.0);
-                    let in_band = base_cm >= band.0 && base_cm <= band.1;
-                    let delta = optimal_cm - base_cm;
-                    let pct = if base_cm.abs() > f64::EPSILON {
-                        delta / base_cm * 100.0
-                    } else {
-                        0.0
-                    };
-                    crate::gui::widgets::show_inset(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "参数对比：当前基准 ↔ 拟合谷底（仅供复测）",
-                                "Compare: Current Base ↔ Fitted Valley (Retest Only)",
-                            ))
-                            .size(10.5)
-                            .color(palette::TEXT_MUTED),
-                        );
-                        ui.add_space(4.0);
-                        ui.columns(3, |cols| {
-                            render_hero_stat(
-                                &mut cols[0],
-                                tr(lang, "当前基准", "Current Base"),
-                                format!("{:.2} cm/360°", base_cm),
-                                if in_band {
-                                    palette::GREEN
-                                } else {
-                                    palette::TEXT_PRIMARY
-                                },
-                                hero_sens_note(scale, dpi, fov, base_cm),
-                            );
-                            render_hero_stat(
-                                &mut cols[1],
-                                tr(lang, "拟合谷底", "Fitted Valley"),
-                                format!("{:.2} cm/360°", optimal_cm),
-                                palette::accent(),
-                                hero_sens_note(scale, dpi, fov, optimal_cm),
-                            );
-                            render_hero_stat(
-                                &mut cols[2],
-                                tr(lang, "相对差值", "Delta"),
-                                format!("{:+.2} cm ({:+.1}%)", delta, pct),
-                                if in_band {
-                                    palette::GREEN
-                                } else {
-                                    palette::AMBER
-                                },
-                                Some(
-                                    if in_band {
-                                        tr(lang, "位于复测范围内", "Within retest range")
-                                    } else {
-                                        tr(lang, "建议复测后再调整", "Retest before adjusting")
-                                    }
-                                    .to_string(),
-                                ),
-                            );
-                        });
-                    });
-
-                    if *pivot_fault_detected {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "⚠ {} (|ΔGain| = {:.2})",
-                                tr(
-                                    lang,
-                                    "检测到手腕(3–18°)与手臂(>18°)转轴断层（Pivot Fault）：建议先排查握姿/支点衔接，或导出客观包交由 AI 教练联合诊断",
-                                    "Wrist (3–18°) vs Arm (>18°) Pivot Fault detected: check anchor mechanics or export objective packet to AI Coach",
-                                ),
-                                pivot_fault_delta
-                            ))
-                            .size(11.5)
-                            .color(palette::ORANGE),
-                        );
-                    }
-                    if any_accel {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "⚠ 实测 RawInput ΔX 与视角 ΔYaw 回归 R² < 0.94：疑似开启了 Windows 指针精度或鼠标加速驱动，物理 cm/360° 拟合可能受干扰！",
-                                "⚠ Empirical RawInput vs ΔYaw regression R² < 0.94: Mouse acceleration / Enhance Pointer Precision suspected!",
-                            ))
-                            .size(11.5)
-                            .color(palette::RED),
-                        );
-                    }
-                });
-            paint_specular_top(ui, verdict_resp.response.rect);
-            crate::gui::widgets::paint_left_accent_bar(ui, verdict_resp.response.rect, state_col);
-        }
     }
 }

@@ -38,6 +38,7 @@ pub(super) fn invalidate_selected_metrics(ctx: &egui::Context) {
     metric_model::invalidate(ctx);
 }
 mod metric_plot;
+mod score_preview;
 pub(crate) use metric_plot::References;
 mod accuracy_path;
 mod curve_data;
@@ -1827,7 +1828,7 @@ mod tests {
     use eframe::egui::Rect;
     use std::path::PathBuf;
 
-    fn mk_row(
+    pub(super) fn mk_row(
         id: RunId,
         scen: &str,
         epoch_ms: u64,

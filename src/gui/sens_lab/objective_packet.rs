@@ -12,7 +12,7 @@ use super::SensBucketMetrics;
 use crate::gui::settings::ai_coach_dir_for_save_dir;
 
 /// 导出给 AI 教练的纯客观硬件档案上下文
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HardwareContextExport {
     pub target_game_profile: String,
     pub sens_scale_name: String,
@@ -46,7 +46,7 @@ pub fn build_objective_ai_sensitivity_packet(
         "> **重要协议**：本数据包严格只包含 500Hz 3D 靶面投影与 1000Hz RawInput 采集的客观测量统计，\n",
     );
     md.push_str(
-        "> 不包含任何本地预设评分、本地拟合最优值或主观调参结论。请你作为独立生物力学与 FPS 瞄准专家完成审校。\n\n",
+        "> 各档均按相同规则汇总。请你作为独立生物力学与 FPS 瞄准专家完成审校。\n\n",
     );
 
     md.push_str("## 1. 玩家硬件档案与实验范围\n");
@@ -85,7 +85,7 @@ pub fn build_objective_ai_sensitivity_packet(
         }
     ));
     md.push_str(&format!(
-        "- **有效物理灵敏度档位数**: {} 档（同档位 >= 2 局时已自动剔除首局冷启动热身）\n\n",
+        "- **有效物理灵敏度档位数**: {} 档（已剔除热身，单局仅计入总局数）\n\n",
         buckets.len()
     ));
 
@@ -93,9 +93,13 @@ pub fn build_objective_ai_sensitivity_packet(
     if buckets.is_empty() {
         md.push_str("_当前筛选范围内暂无包含有效 `cm/360°` 的 3D 遥测对局。_\n\n");
     } else {
-        md.push_str("| 物理 cm/360° | 计分局数 (总) | 命中率中位 | 一步到位% | 过冲% | 欠冲% | 微调 ms | 8-25Hz 震颤 | LDLJ 平滑度 | 点击牵拉 R | 跟枪 Gain / RMSE / 折返ms | 局内疲劳ΔAcc |\n");
-        md.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|\n");
+        md.push_str("| 物理 cm/360° | 计分局数 (总) | 命中率中位 | 一步到位% | 过冲% | 欠冲% | 微调 ms | 8-25Hz 震颤 | LDLJ 平滑度 | 点击牵拉 R | 跟枪 Gain / RMSE / 折返ms | 局内疲劳ΔAcc | 官方分中位 |\n");
+        md.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|\n");
         for b in buckets {
+            if b.scored_runs == 0 {
+                md.push_str(&format!("| {:.2} | 0 ({}) | — | — | — | — | — | — | — | — | — | — | — |\n",b.cm_per_360,b.total_runs));
+                continue;
+            }
             let track_col = if b.tracking_runs > 0 {
                 let reversal = if b.tracking_reversal_ms > 0.0 {
                     format!("{:.0}ms", b.tracking_reversal_ms)
@@ -123,20 +127,20 @@ pub fn build_objective_ai_sensitivity_packet(
                 "—".to_string()
             };
             md.push_str(&format!(
-                "| {:.2} | {} ({}) | {:.1}% | {click_cols} | {:.4} | {ldlj_col} | {drift} | {track_col} | {:+.1}pp |\n",
+                "| {:.2} | {} ({}) | {:.1}% | {click_cols} | {:.4} | {ldlj_col} | {drift} | {track_col} | {:+.1}pp | {:.2} |\n",
                 b.cm_per_360,
                 b.scored_runs,
                 b.total_runs,
                 b.accuracy_median_pct,
                 b.tremor_8_25hz_ratio,
-                b.fatigue_acc_drift_pp
+                b.fatigue_acc_drift_pp, b.score_median
             ));
         }
         md.push('\n');
 
         md.push_str("## 3. 分角度段着陆增益（手指/手腕/手臂力学解耦）与线性度审计\n\n");
         md.push_str("分角度增益先取每局中位数，再取各局中位数，各局等权。— 表示无样本。\n\n");
-        md.push_str("| 物理 cm/360° | <3° 微调增益 | 3–18° 手腕增益 | >18° 手臂增益 | 实测 Yaw R² | 鼠标加速告警 | 覆盖场景 |\n");
+        md.push_str("| 物理 cm/360° | 0.25°<角度<3° 微调增益 | 3–18° 手腕增益 | >18° 手臂增益 | 实测 Yaw R² | 鼠标加速告警 | 覆盖场景 |\n");
         md.push_str("|---:|---:|---:|---:|---:|---|---|\n");
         for b in buckets {
             let fmt_g = |v: f64| {
@@ -154,7 +158,7 @@ pub fn build_objective_ai_sensitivity_packet(
             let accel_str = if b.any_accel_suspected {
                 "疑似加速 (R²<0.94)"
             } else {
-                "线性正常/未触发"
+                "未触发"
             };
             let sc_str = if b.scenarios.is_empty() {
                 "—".to_string()
@@ -180,7 +184,7 @@ pub fn build_objective_ai_sensitivity_packet(
     md.push_str("2. **高频运动与点击偏移**：比较各档的 `8–25Hz` 分量与点击前偏移，说明变化能否复现，不据此推断肌张力。\n");
     md.push_str("3. **跟枪表现**：分别分析速度增益、稳态 RMSE 和折返延迟。速度比不代表相位延迟，缺失值不当作零。\n");
     md.push_str("4. **方向与局内变化**：结合方向样本量及局内命中率变化，列出值得复测的差异。仅凭这些数据不能确定握姿、阻力或疲劳。\n");
-    md.push_str("5. **最终定量处方**：仅在同场景多档复测支持时，在实测范围内给出 `cm/360°` 建议区间；确认游戏、比例和 DPI 后再换算。否则注明「证据不足」，给出复测步骤，不推荐数值。\n");
+    md.push_str("5. **最终定量处方**：仅在同场景多档复测支持时，在实测范围内给出 `cm/360°` 建议区间；确认游戏、比例和 DPI 后再换算。否则注明「证据不足」，给出复测步骤，仅列出待补测的客观指标。\n");
     md
 }
 

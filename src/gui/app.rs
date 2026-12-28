@@ -59,7 +59,9 @@ use crate::gui::pages::{
 };
 use crate::gui::replay_math::ReplaySequence;
 use crate::gui::replay_panel::ReplayTab;
-use crate::gui::sens_lab::{render_sens_lab_page, SensLabState, SensProfileSync};
+use crate::gui::sens_lab::{SensLabState, SensProfileSync};
+#[cfg(test)]
+use crate::gui::sens_lab::render_unindexed_page as render_sens_lab_page;
 use crate::gui::settings::{
     ai_coach_dir_for_save_dir, apply_accent_preset, build_steam_launch_option,
     compute_badge_clear_watermark_ms, effective_daily_goal_runs, effective_ui_font_scale,
@@ -3181,7 +3183,7 @@ impl KovaaksCoachApp {
                     &self.mousepad_surface_input,
                     &self.mousepad_glide_input,
                 );
-                let sens_actions = render_sens_lab_page(
+                let sens_actions = crate::gui::sens_lab::render_sens_lab_page(
                     ctx,
                     self.lang,
                     &self.data_save_dir,
@@ -3193,8 +3195,8 @@ impl KovaaksCoachApp {
                     &self.grip_style_input,
                     &mouse_sum,
                     &pad_sum,
-                    &self.mousepad_surface_input,
-                    &self.mousepad_glide_input,
+                    self.sessions_index_gen,
+                    &self.session_scan_cache,
                     &mut self.sens_lab_state,
                 );
                 if let Some(sync) = sens_actions.synced_profile {

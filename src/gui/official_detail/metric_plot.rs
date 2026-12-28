@@ -251,6 +251,13 @@ pub(super) fn source_note(
                 )
             });
         }
+        if s.show_score && m.preview.is_some() {
+            ui.weak(tr(
+                l,
+                "浅色虚线为本地高频预览，仅供观察，不参与纪录",
+                "Light dashed line · local preview only · excluded from records",
+            ));
+        }
         if s.show_acc || s.extra.prior_accuracy || s.show_cumulative_acc {
             ui.weak(tr(l, "命中率：0–100%", "Accuracy: 0–100%"));
         }
@@ -492,6 +499,28 @@ pub(super) fn paint(
     focus: Option<Metric>,
 ) {
     let a = Axes { p, rect, t, focus };
+    if let Some(preview) = m.preview.as_ref().filter(|_| s.show_score) {
+        let mut painter = p.with_clip_rect(rect);
+        painter.multiply_opacity(opacity(Score, focus));
+        let stroke = Stroke::new(1.2, palette::tint(palette::TEXT_PRIMARY, 155));
+        let (lo, hi) = m.bounds;
+        for run in &preview.segments {
+            let mut path: Vec<Pos2> = Vec::new();
+            for (time, actual) in super::curve_data::preview_columns(run, t, rect.width()) {
+                let Some(value) = super::spm::equivalent_score(actual, t) else { continue };
+                let x = rect.left() + (time / t) as f32 * rect.width();
+                let y = rect.bottom() - ((value as f32).clamp(lo, hi) - lo)
+                    / (hi - lo).max(1e-3) * rect.height();
+                if let Some(last) = path.last() {
+                    path.push(Pos2::new(x, last.y));
+                }
+                path.push(Pos2::new(x, y));
+            }
+            if path.len() > 1 {
+                painter.extend(egui::Shape::dashed_line(&path, stroke, 4., 3.));
+            }
+        }
+    }
     if s.show_acc {
         a.line(
             Accuracy,

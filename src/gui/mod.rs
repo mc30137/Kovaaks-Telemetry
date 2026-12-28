@@ -26,6 +26,7 @@ pub(crate) mod sector_best;
 pub(crate) mod score_sectors;
 pub(crate) mod onboarding;
 pub(crate) mod pages;
+pub(crate) mod rating_engine;
 pub mod sens_lab;
 pub(crate) mod replay_math;
 pub(crate) mod replay_panel;

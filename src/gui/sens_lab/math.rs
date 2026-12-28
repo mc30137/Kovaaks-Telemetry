@@ -49,7 +49,7 @@ impl TargetGameProfile {
         match self {
             Self::TacticalFlick => clicking,
             Self::PureTracking => tracking,
-            Self::HybridArena => clicking || tracking,
+            Self::HybridArena => clicking && tracking,
         }
     }
 
@@ -68,7 +68,7 @@ pub struct SensBucketMetrics {
     pub cm_per_360: f64,
     /// 该梯度下全部有效对局数（含首局冷启动热身）
     pub total_runs: usize,
-    /// 实际计入聚合的计分局数（当 total_runs >= 2 时已自动剔除首局冷启动热身）
+    /// 实际计入聚合的计分局数（已排除热身，单局为 0）
     pub scored_runs: usize,
     /// 命中率中位数（%）
     pub accuracy_median_pct: f64,
@@ -122,15 +122,6 @@ impl SensBucketMetrics {
         self.tracking_gain_runs > 0
     }
 
-    /// 均衡型至少有一类达到计分局要求，不把同一局的两类证据算作两局。
-    pub(super) fn eligible_runs(&self, profile: TargetGameProfile) -> usize {
-        match profile {
-            TargetGameProfile::TacticalFlick => self.clicking_runs,
-            TargetGameProfile::PureTracking => self.tracking_gain_runs,
-            TargetGameProfile::HybridArena => self.clicking_runs.max(self.tracking_gain_runs),
-        }
-    }
-
     pub(super) fn tracking_summary(&self) -> String {
         if self.tracking_runs == 0 {
             return "—".to_string();
@@ -142,46 +133,6 @@ impl SensBucketMetrics {
         };
         format!("{gain} / {:.2}°", self.tracking_rmse_deg)
     }
-}
-
-/// 应用内复合生物力学损失函数 `L(S)`（越低代表该灵敏度下控制代价越小；仅限 Layer 1 展示）
-pub fn compute_kinematic_loss(m: &SensBucketMetrics, profile: TargetGameProfile) -> f64 {
-    // 1. 甩枪失准率：过冲在实操中比欠冲更难二次修正，赋 1.15x 惩罚系数
-    let flick_err = (m.overshoot_pct * 1.15 + m.undershoot_pct * 0.85) / 100.0;
-    // 2. 微调时间代价（以 150ms 为归一化参考）
-    let micro_cost = (m.micro_corr_ms / 150.0).clamp(0.0, 2.5);
-    // 3. 生理震颤代价（8-25Hz 占比 > 0.08 即显著抖动）
-    let tremor_cost = (m.tremor_8_25hz_ratio / 0.12).clamp(0.0, 2.5);
-
-    // 4-6. 跟枪维度（无跟枪样本时取中性常量，避免惩罚纯静态测试桶）
-    let gain_err = if m.has_tracking_gain() {
-        ((m.tracking_gain_mean - 1.0).abs() / 0.25).clamp(0.0, 2.5)
-    } else {
-        0.35
-    };
-    let rmse_cost = if m.tracking_runs > 0 {
-        (m.tracking_rmse_deg / 3.5).clamp(0.0, 2.5)
-    } else {
-        0.35
-    };
-    let rev_cost = if m.tracking_reversal_ms > 0.0 {
-        ((m.tracking_reversal_ms - 140.0).max(0.0) / 140.0).clamp(0.0, 2.5)
-    } else {
-        0.35
-    };
-
-    let (w_flick, w_micro, w_tremor, w_gain, w_rmse, w_rev) = match profile {
-        TargetGameProfile::TacticalFlick => (0.34, 0.22, 0.24, 0.06, 0.08, 0.06),
-        TargetGameProfile::HybridArena => (0.20, 0.14, 0.16, 0.20, 0.16, 0.14),
-        TargetGameProfile::PureTracking => (0.05, 0.05, 0.15, 0.30, 0.25, 0.20),
-    };
-
-    w_flick * flick_err
-        + w_micro * micro_cost
-        + w_tremor * tremor_cost
-        + w_gain * gain_err
-        + w_rmse * rmse_cost
-        + w_rev * rev_cost
 }
 
 /// 5 档交错式对数梯度向导的单个测试台阶
@@ -234,7 +185,7 @@ pub fn generate_guided_ladder_with_fov(
         .iter()
         .enumerate()
         .map(|(idx, &(lz, le, pct))| {
-            let cm = ((base_cm / (1.0 + pct)) * 100.0).round() / 100.0;
+            let cm = base_cm / (1.0 + pct);
             let game_sens = from_cm_per_360_with_fov(scale, cm, dpi, fov);
             GuidedSensStep {
                 step_index: idx + 1,
@@ -248,33 +199,6 @@ pub fn generate_guided_ladder_with_fov(
             }
         })
         .collect()
-}
-
-/// Layer 1 二次拟合结论（带严格统计门禁）
-#[derive(Debug, Clone)]
-pub enum SensFitVerdict {
-    /// 档位、证据或谷底形态不足：仅给出复测提示。
-    ProbeOnly {
-        bucket_count: usize,
-        suggested_next_cm: Option<f64>,
-        reason_zh: String,
-        reason_en: String,
-    },
-    /// 实测支持单一谷底，给出拟合估计及其两侧的实测档位，供复测。
-    FittedSweetSpot {
-        fitted_buckets: usize,
-        scored_runs: usize,
-        optimal_cm_per_360: f64,
-        band_min_cm: f64,
-        band_max_cm: f64,
-        /// `y = a*x^2 + b*x + c`，其中 `x = ln(cm_per_360)`
-        quad_a: f64,
-        quad_b: f64,
-        quad_c: f64,
-        /// 是否检测到手腕区（3–18°）与手臂区（>18°）增益断层（|Δgain| >= 0.12）
-        pivot_fault_detected: bool,
-        pivot_fault_delta: f64,
-    },
 }
 
 /// 高斯消元求解 3×3 线性方程组 `A * x = b`（无第三方矩阵库依赖）
@@ -325,26 +249,14 @@ pub(super) fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3
 
 pub(super) const CLUSTER_TOL_CM: f64 = 0.35;
 
-/// 未提供当前试算基准时，不能将排序首档猜作当前档。
-pub fn fit_sensitivity_curve(
-    buckets: &[SensBucketMetrics],
-    profile: TargetGameProfile,
-) -> SensFitVerdict {
-    let base = match buckets {
-        [only] => Some(only.cm_per_360),
-        _ => None,
-    };
-    fit_sensitivity_curve_at(buckets, profile, base)
-}
-
 /// 试探方向只参考当前档，且只能给出与实际基准同向、尚未覆盖的下一档。
 pub(super) fn next_probe(buckets: &[SensBucketMetrics], profile: TargetGameProfile, base: f64) -> Option<f64> {
     let b = buckets.iter().min_by(|a, b| {
         (a.cm_per_360 - base).abs().total_cmp(&(b.cm_per_360 - base).abs())
     })?;
-    let clicking = b.clicking_runs > 0;
-    let tracking = b.has_tracking_gain();
-    if (b.cm_per_360 - base).abs() > CLUSTER_TOL_CM || !profile.has_evidence(clicking, tracking) {
+    let clicking = b.clicking_runs >= 2 && profile != TargetGameProfile::PureTracking;
+    let tracking = b.tracking_gain_runs >= 2 && profile != TargetGameProfile::TacticalFlick;
+    if !super::experiment::within(b.cm_per_360,base) || !profile.has_evidence(clicking, tracking) {
         return None;
     }
     let slow = (clicking && b.overshoot_pct > b.undershoot_pct + 6.0)
@@ -357,193 +269,15 @@ pub(super) fn next_probe(buckets: &[SensBucketMetrics], profile: TargetGameProfi
         _ => return None,
     };
     let next = (base * factor * 100.0).round() / 100.0;
-    (next > 1.0 && next < 250.0 && buckets.iter().all(|x| (x.cm_per_360 - next).abs() > CLUSTER_TOL_CM))
+    (next > 1.0 && next < 250.0 && buckets.iter().all(|x| !super::experiment::within(x.cm_per_360,next)))
         .then_some(next)
 }
 
-/// 在 `x = ln(cm_per_360)` 空间加权拟合；不外推，不拿样本数充当统计置信度。
-pub(super) fn fit_sensitivity_curve_at(
-    buckets: &[SensBucketMetrics],
-    profile: TargetGameProfile,
-    base: Option<f64>,
-) -> SensFitVerdict {
-    let probe = |suggested_next_cm, zh: &str, en: &str| SensFitVerdict::ProbeOnly {
-        bucket_count: buckets.len(),
-        suggested_next_cm,
-        reason_zh: zh.to_string(),
-        reason_en: en.to_string(),
-    };
-    if buckets.len() < 3 {
-        return probe(
-            base.and_then(|cm| next_probe(buckets, profile, cm)),
-            "至少需要 3 个不同档位。请在同一场景下，每档完成 1 局热身和至少 2 局计分。",
-            "Test at least 3 steps on the same scenario, with 1 warmup and 2 scored runs each.",
-        );
-    }
-
-    // 单局试用或缺少当前类型证据的档位仍保留在原始表中，不干扰已完成的实验。
-    let mut points: Vec<_> = buckets
-        .iter()
-        .filter(|b| b.eligible_runs(profile) >= 2)
-        .map(|b| (b, compute_kinematic_loss(b, profile)))
-        .collect();
-    if points.len() < 3 {
-        return probe(
-            None,
-            "符合训练侧重的档位不足 3 个。请在同一场景下为每档补足至少 2 局有效计分。",
-            "Use at least 3 steps with 2 scored runs each for this profile on the same scenario.",
-        );
-    }
-    // 不能把场景本身的难度差异归因于灵敏度。
-    let scenarios = &points[0].0.scenarios;
-    if scenarios.len() != 1
-        || scenarios[0].trim().is_empty()
-        || points.iter().any(|(b, _)| b.scenarios != *scenarios)
-    {
-        return probe(
-            None,
-            "请将「分析场景」限定为同一个场景。不同任务的难度差异会干扰灵敏度对比。",
-            "Filter to one scenario so task difficulty does not bias the comparison.",
-        );
-    }
-    // 不同档混用有/无跟枪或点击的占位值，会人为制造谷底。
-    let coverage = |b: &SensBucketMetrics| {
-        (
-            b.clicking_runs > 0,
-            b.tracking_runs > 0,
-            b.has_tracking_gain(),
-            b.tracking_reversal_ms > 0.0,
-        )
-    };
-    if points.iter().any(|(b, _)| coverage(b) != coverage(points[0].0)) {
-        return probe(
-            None,
-            "各档的定位、跟枪或折返数据不齐。请在相同训练条件下补测。",
-            "Clicking, tracking or reversal coverage differs. Retest under the same conditions.",
-        );
-    }
-
-    // 观察值本身应当先降后升。平坦、单调、锯齿或多谷曲线即使能解出正二次项，也不作推荐。
-    points.sort_by(|a, b| a.0.cm_per_360.total_cmp(&b.0.cm_per_360));
-    let best = (0..points.len())
-        .min_by(|&i, &j| points[i].1.total_cmp(&points[j].1))
-        .unwrap();
-    let last = points.len() - 1;
-    if best == 0 || best == last {
-        return probe(
-            None,
-            "目前没有两侧都更差的实测低点。请复测边缘档位，并在相邻档补充对照。",
-            "No observed minimum with higher loss on both sides. Retest the edges and adjacent steps.",
-        );
-    }
-    let unstable = || probe(
-        None,
-        "实测曲线没有稳定的单一谷底。请在同一场景复测，不要据此直接改灵敏度。",
-        "No stable single minimum. Repeat the same scenario before changing sensitivity.",
-    );
-    if points[best].1 == points[best + 1].1
-        || !points[..=best].is_sorted_by(|a, b| a.1 >= b.1)
-        || !points[best..].is_sorted_by(|a, b| a.1 <= b.1)
-    {
-        return unstable();
-    }
-
-    // 正规方程加权最小二乘：minimize Σ w_i * (a*x_i^2 + b*x_i + c - y_i)^2
-    let mut s0 = 0.0_f64;
-    let mut s1 = 0.0_f64;
-    let mut s2 = 0.0_f64;
-    let mut s3 = 0.0_f64;
-    let mut s4 = 0.0_f64;
-    let mut sy0 = 0.0_f64;
-    let mut sy1 = 0.0_f64;
-    let mut sy2 = 0.0_f64;
-
-    let mut pivot_fault_detected = false;
-    let mut pivot_fault_delta = 0.0_f64;
-    for &(b, y) in &points {
-        let x = b.cm_per_360.ln();
-        let n = b.scored_runs;
-        let w = (n as f64).sqrt();
-        let x2 = x * x;
-        let x3 = x2 * x;
-        let x4 = x2 * x2;
-        s0 += w;
-        s1 += w * x;
-        s2 += w * x2;
-        s3 += w * x3;
-        s4 += w * x4;
-        sy0 += w * y;
-        sy1 += w * x * y;
-        sy2 += w * x2 * y;
-
-        // 检测手腕区 (3-18°) 与手臂区 (>18°) 的转轴断层（Pivot Fault）
-        if b.gain_wrist_3_to_18deg > 0.5 && b.gain_arm_over_18deg > 0.5 {
-            let delta = (b.gain_wrist_3_to_18deg - b.gain_arm_over_18deg).abs();
-            if delta >= 0.12 {
-                pivot_fault_detected = true;
-                if delta > pivot_fault_delta {
-                    pivot_fault_delta = delta;
-                }
-            }
-        }
-    }
-
-    let mat = [[s4, s3, s2], [s3, s2, s1], [s2, s1, s0]];
-    let rhs = [sy2, sy1, sy0];
-    let Some([quad_a, quad_b, quad_c]) = solve_3x3(mat, rhs) else {
-        return unstable();
-    };
-    if quad_a <= 1e-4 {
-        return unstable();
-    }
-    // 仅在实测最低档的相邻两档间插值。复测范围取这两档，不虚构固定误差带。
-    let band_min_cm = points[best - 1].0.cm_per_360;
-    let band_max_cm = points[best + 1].0.cm_per_360;
-    let optimal_cm_per_360 = ((-quad_b / (2.0 * quad_a)).exp() * 100.0).round() / 100.0;
-    if !(band_min_cm < optimal_cm_per_360 && optimal_cm_per_360 < band_max_cm) {
-        return unstable();
-    }
-
-    SensFitVerdict::FittedSweetSpot {
-        fitted_buckets: points.len(),
-        scored_runs: points.iter().map(|(b, _)| b.scored_runs).sum(),
-        optimal_cm_per_360,
-        band_min_cm,
-        band_max_cm,
-        quad_a,
-        quad_b,
-        quad_c,
-        pivot_fault_detected,
-        pivot_fault_delta,
-    }
-}
-
 /// 灵敏度教练页只读视图模型：将渲染层与拟合算法解耦，不向客观导出层提供主观拟合字段。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct SensHeroViewModel {
     pub(crate) has_sweet_spot: bool,
-    /// 拟合谷底物理灵敏度（`FittedSweetSpot` 专属；低置信态为 `None`）
+    /// 拟合谷底物理灵敏度（仅正式估计；低置信态为 `None`）
     pub(crate) optimal_cm: Option<f64>,
     pub(crate) recommended_band_cm: Option<(f64, f64)>,
-}
-
-/// 从现有 `SensFitVerdict` 构造只读视图模型（严禁写入客观导出包）。
-pub(crate) fn build_sens_hero_viewmodel(verdict: &SensFitVerdict) -> SensHeroViewModel {
-    match verdict {
-        SensFitVerdict::FittedSweetSpot {
-            optimal_cm_per_360,
-            band_min_cm,
-            band_max_cm,
-            ..
-        } => SensHeroViewModel {
-            has_sweet_spot: true,
-            optimal_cm: Some(*optimal_cm_per_360),
-            recommended_band_cm: Some((*band_min_cm, *band_max_cm)),
-        },
-        _ => SensHeroViewModel {
-            has_sweet_spot: false,
-            optimal_cm: None,
-            recommended_band_cm: None,
-        },
-    }
 }
