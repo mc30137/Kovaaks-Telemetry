@@ -253,10 +253,15 @@ pub(super) fn estimate(exp:&Experiment,profile:TargetGameProfile,base:f64,mut ou
         .map(|mut steps| { steps.sort_unstable(); steps });
     let steps = planned.as_ref().unwrap_or(&qualified);
     let cm:Vec<_>=steps.iter().map(|&i|exp.buckets[i].cm_per_360).collect();
-    let formal = planned.as_ref().and_then(|steps| balanced_training(&passes(exp, &ids, steps)));
-    let (blocks, confirmation) = if let Some((blocks, confirm)) = formal {
+    let complete = planned.as_ref().map_or_else(Vec::new, |steps| passes(exp, &ids, steps));
+    let (blocks, confirmation) = if let Some((blocks, confirm)) = balanced_training(&complete) {
         out.evidence.effective_blocks = blocks.len();
         (blocks, Some(confirm))
+    } else if !complete.is_empty() {
+        // Still provide a candidate using equally represented visits/passes,
+        // not a single pooled estimate that lets a long visit dominate.
+        out.evidence.effective_blocks = complete.len();
+        (complete.into_iter().map(|(_, block)| block).collect(), None)
     } else {
         (vec![steps.iter().map(|&i|ids[i].clone()).collect()], None)
     };

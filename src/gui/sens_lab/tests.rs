@@ -1558,6 +1558,7 @@ fn fixed_order_is_not_confirmation_and_balancing_rejects_time_only_valley() {
     assert!((m.hero.optimal_cm.unwrap()-40.0).abs()<0.1);
     let m = estimate(&experiment(&runs[..45],Some(&plan)),TacticalFlick,40.0);
     assert_eq!(m.evidence.status, Status::Candidate);
+    assert_eq!(m.evidence.effective_blocks, 3);
     assert_abstained(&m);
 }
 
