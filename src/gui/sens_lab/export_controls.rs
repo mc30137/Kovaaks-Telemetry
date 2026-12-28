@@ -10,8 +10,16 @@ pub(super) fn render_export_buttons(
     buckets: &[SensBucketMetrics],
     feedback: &mut Option<(bool, String, Option<PathBuf>)>,
 ) {
-    // 导出客观包到磁盘并定位文件（给网页端 AI / 本地 Agent）
-    let export_btn = egui::Button::new(
+    // 使用缩放后可用的逻辑宽度。两项放不下时各占一行，更窄时允许按钮内换行。
+    let button_text = |text: RichText| {
+        egui::WidgetText::from(text).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Wrap),
+            (ui.available_width() - 2.0 * ui.spacing().button_padding.x).max(1.0),
+            egui::TextStyle::Button,
+        )
+    };
+    let export = button_text(
         RichText::new(tr(
             lang,
             "导出客观 AI 裁判包 (.md)",
@@ -20,10 +28,21 @@ pub(super) fn render_export_buttons(
         .size(12.0)
         .bold()
         .color(palette::on_accent_text()),
-    )
-    .fill(palette::accent())
-    .rounding(Rounding::same(8.0))
-    .min_size(Vec2::new(0.0, 30.0));
+    );
+    let copy = button_text(
+        RichText::new(tr(lang, "复制客观包给网页 AI", "Copy Packet for Web AI"))
+            .size(12.0)
+            .color(palette::TEXT_PRIMARY),
+    );
+    let pair_width = export.size().x + copy.size().x
+        + 4.0 * ui.spacing().button_padding.x
+        + ui.spacing().item_spacing.x;
+    let stacked = pair_width > ui.available_width();
+    let min_size = Vec2::new(if stacked { ui.available_width() } else { 0.0 }, 30.0);
+    let export_btn = egui::Button::new(export)
+        .fill(palette::accent())
+        .rounding(Rounding::same(8.0))
+        .min_size(min_size);
     if ui.add(export_btn).on_hover_text(tr(
         lang,
         "【给玩家与 AI 教练用】把各档灵敏度的纯客观 3D 力学数据导出为 .md 文件并复制到剪贴板，方便发给网页端 Gemini / ChatGPT / Claude 或本地 AI 教练当你的灵敏度裁判。",
@@ -56,15 +75,11 @@ pub(super) fn render_export_buttons(
     }
 
     // 仅复制纯客观 Markdown 到剪贴板
-    let copy_btn = egui::Button::new(
-        RichText::new(tr(lang, "复制客观包给网页 AI", "Copy Packet for Web AI"))
-            .size(12.0)
-            .color(palette::TEXT_PRIMARY),
-    )
-    .fill(palette::BG_CARD)
-    .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
-    .rounding(Rounding::same(8.0))
-    .min_size(Vec2::new(0.0, 30.0));
+    let copy_btn = egui::Button::new(copy)
+        .fill(palette::BG_CARD)
+        .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+        .rounding(Rounding::same(8.0))
+        .min_size(min_size);
     if ui.add(copy_btn).on_hover_text(tr(
         lang,
         "【给玩家与网页 AI 用】一键复制纯客观灵敏度数据表格，直接粘贴到网页版 Gemini / ChatGPT / Claude 里，让外部大模型帮你做深度灵敏度复盘（不含本地主观推荐）。",

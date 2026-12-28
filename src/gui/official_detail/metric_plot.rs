@@ -109,7 +109,7 @@ pub(super) fn legend(
             let fg = if *on {
                 palette::TEXT_PRIMARY
             } else {
-                palette::TEXT_MUTED
+                palette::TEXT_SECONDARY
             };
             let label =
                 ui.painter()

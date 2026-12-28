@@ -486,7 +486,7 @@ pub(super) fn dock(
         };
         let rolling_accent = rolling_bar_color();
         let (status, color) = match f1_stage {
-            Some(F1SectorStage::Unstarted) => (tr(lang, "未揭晓", "Pending"), palette::TEXT_MUTED),
+            Some(F1SectorStage::Unstarted) => (tr(lang, "未揭晓", "Pending"), palette::TEXT_SECONDARY),
             Some(F1SectorStage::Rolling { .. }) => (tr(lang, "结算中", "Rolling"), rolling_accent),
             Some(F1SectorStage::Settled { snap }) => {
                 let (text, color) = settled();
@@ -609,7 +609,7 @@ pub(super) fn dock(
             color,
         );
         let (value, val_color) = match f1_stage {
-            Some(F1SectorStage::Unstarted) => ("—".into(), palette::TEXT_MUTED),
+            Some(F1SectorStage::Unstarted) => ("—".into(), palette::TEXT_SECONDARY),
             Some(F1SectorStage::Rolling { progress }) => (
                 if s.observed {
                     format!("{:.2}", s.current * progress as f64)

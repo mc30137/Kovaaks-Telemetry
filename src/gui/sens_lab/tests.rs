@@ -886,7 +886,12 @@ fn round_button_sits_in_control_bar_and_shows_hover_tooltip() {
 #[test]
 fn objective_export_buttons_fit_narrow_viewports() {
     for lang in [UiLang::Zh, UiLang::En] {
-        for (width, scale) in [(1360.0, 1.0), (640.0, 1.5), (520.0, 1.35), (480.0, 1.5)] {
+        for (width, scale) in [
+            (1360.0, 1.0), (640.0, 1.5), (520.0, 1.35), (480.0, 1.5),
+            // Physical viewport minus the navigation rail, in logical points.
+            (720.0 / 1.35 - 88.0, 1.35), (960.0 / 1.35 - 88.0, 1.35),
+            (480.0 / 1.35 - 88.0, 1.35),
+        ] {
             let ctx = egui::Context::default();
             crate::gui::theme::configure_visuals_and_fonts(&ctx);
             crate::gui::settings::apply_ui_font_scale_for_test(&ctx, scale);
@@ -906,17 +911,30 @@ fn objective_export_buttons_fit_narrow_viewports() {
                 let mut state = SensLabState { round_started_ms, ..Default::default() };
                 frame(&mut state);
                 let out = frame(&mut state);
+                let mut previous = None;
                 for label in [
                     tr(lang, "导出客观 AI 裁判包 (.md)", "Export Objective AI Packet (.md)"),
                     tr(lang, "复制客观包给网页 AI", "Copy Packet for Web AI"),
                 ] {
-                    let visible = out.shapes.iter().any(|s| match &s.shape {
-                        Shape::Text(t) if t.galley.text() == label => s.clip_rect
-                            .expand(1.0)
-                            .contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
-                        _ => false,
-                    });
-                    assert!(visible, "{lang:?} {width}pt {scale}x 按钮 {label} 缺失或被裁切");
+                    let bounds = out.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == label => {
+                            let text = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                            assert!(s.clip_rect.expand(1.).contains_rect(text),
+                                "{label} {width}pt {scale}x: {text:?} vs {:?}", s.clip_rect);
+                            Some(text)
+                        }
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("{lang:?} {width}pt {scale}x 缺少 {label}"));
+                    let button = out.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Rect(r) if r.rect.height() >= 30. && r.rect.height() < 75.
+                            && r.rect.contains_rect(bounds) => {
+                            assert!(s.clip_rect.expand(1.).contains_rect(r.rect), "{label}: {r:?}");
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("{label}: {bounds:?} 不在按钮内"));
+                    assert!(previous.is_none_or(|r: Rect| !r.intersects(button)));
+                    previous = Some(button);
                 }
             }
         }

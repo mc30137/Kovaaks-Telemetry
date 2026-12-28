@@ -33,6 +33,9 @@ fn setup(preset: AccentPreset) -> egui::Context {
     let ctx = egui::Context::default();
     let s = AppSettings {
         accent_preset: preset,
+        // Exercise an actual custom palette instead of Custom's AppleBlue fallback.
+        custom_accent_rgb: Some([193, 155, 255]),
+        custom_secondary_rgb: Some([73, 223, 183]),
         ..Default::default()
     };
     apply_accent_preset(&s);
@@ -1316,9 +1319,107 @@ fn generate_dual_mode_verification() {
     println!("Dual-mode verification PNGs written to {}", out_root.display());
 }
 
+fn assert_roll_s2(out: &egui::FullOutput) {
+    use crate::gui::f1_reveal::F1_WHITE;
+    // Include both the in-run legend and the rolling dock badge, before clipping.
+    for label in ["等效分数", "局部 SPM", "局部命中率", "累计命中率", "历史最高分局命中率",
+        "射击频率", "视角角速度", "结算中"] {
+        let (t, clip) = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some((t, s.clip_rect)),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing {label}"));
+        let rect = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+        assert!(clip.expand(1.).contains_rect(rect), "{label}: {rect:?} vs {clip:?}");
+        if label == "结算中" {
+            assert_eq!(t.galley.job.sections[0].format.color, F1_WHITE);
+            // Upper bound for the dock's raised background plus the rolling tint.
+            let bg = crate::gui::widgets::lerp_color(palette::BG_RAISED, F1_WHITE, 0.20);
+            assert!(palette::wcag_contrast(F1_WHITE, bg) >= 4.5);
+        }
+    }
+}
+
+#[test]
+fn w3_roll_s2_badge_and_legend_fit_at_large_zoom() {
+    let ctx = egui::Context::default();
+    configure_visuals_and_fonts(&ctx);
+    let zoom = crate::gui::settings::apply_ui_font_scale_for_test(&ctx, 1.35);
+    for width in [720., 840., 960.] {
+        let size = Vec2::new(width / zoom - 88., 840.);
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        }, |_| {});
+        assert_roll_s2(&crate::gui::official_detail::f1_visual_frame(&ctx, size, true));
+    }
+}
+
+#[test]
+#[ignore = "Manual offline PNGs under target/qa_w3_themes"]
+fn generate_w3_theme_matrix_check() {
+    use crate::gui::{official_detail, screenshot::render_to_png, sens_lab};
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/qa_w3_themes");
+    std::fs::create_dir_all(&dir).unwrap();
+    for preset in AccentPreset::ALL {
+        for (suffix, pixels, narrow) in [
+            ("wide", Vec2::new(1600., 1080.), false),
+            ("narrow", Vec2::new(720., 1230.), true),
+        ] {
+            let path = |scene: &str| dir.join(format!("{preset:?}_{scene}_{suffix}_135x.png"));
+            let zoom = 1.35;
+            let size = pixels / zoom;
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let context = || {
+                let ctx = setup(preset);
+                crate::gui::settings::apply_ui_font_scale_for_test(&ctx, zoom);
+                let _ = ctx.run(input(), |_| {});
+                assert!((ctx.pixels_per_point() - zoom).abs() < 0.001);
+                ctx
+            };
+            let ctx = context();
+            let out = official_detail::f1_visual_frame(&ctx, size, true);
+            assert_roll_s2(&out);
+            render_to_png(&ctx, out, size, zoom, palette::BG_ROOT, &path("F1_RollS2")).unwrap();
+            phase2_rating_png(&context(), &path("Rating_V2"), size, narrow);
+
+            // Real scrollable page including export actions, then a populated V2 fit.
+            let ctx = context();
+            let mut state = sens_lab::SensLabState::default();
+            let mut page = || ctx.run(input(), |ctx| {
+                sens_lab::render_unindexed_page(
+                    ctx, UiLang::Zh, &dir, &[], None, 800, "Valorant", 103.,
+                    "", "轻量对称", "布垫", "", "", &mut state,
+                );
+            });
+            let _ = page();
+            let out = page();
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text().contains("导出客观 AI 裁判包"))));
+            render_to_png(&ctx, out, size, zoom, palette::BG_ROOT, &path("SensLab_V2_export")).unwrap();
+
+            let ctx = context();
+            let out = ctx.run(input(), |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(palette::BG_ROOT).inner_margin(Margin::symmetric(18., 14.)))
+                    .show(ctx, |ui| phase2_sens::render(ui, narrow));
+            });
+            render_to_png(&ctx, out, size, zoom, palette::BG_ROOT, &path("SensLab_V2")).unwrap();
+            for scene in ["F1_RollS2", "Rating_V2", "SensLab_V2", "SensLab_V2_export"] {
+                let png = std::fs::read(path(scene)).unwrap();
+                assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+                assert_eq!(&png[16..20], &(pixels.x as u32).to_be_bytes());
+                assert_eq!(&png[20..24], &(pixels.y as u32).to_be_bytes());
+            }
+        }
+    }
+}
+
 // Exercise the actual period loader, frozen anchors and rating page. All files
 // belong to this test's temporary directory. No history directory is scanned.
-fn phase2_rating_png(path: &std::path::Path, size: Vec2, narrow: bool) {
+fn phase2_rating_png(ctx: &egui::Context, path: &std::path::Path, size: Vec2, narrow: bool) {
     use crate::gui::{data::format_epoch_ms_date_local, pages};
     use crate::types::AiCoachSessionReport;
     use std::time::{Duration, Instant};
@@ -1386,7 +1487,6 @@ fn phase2_rating_png(path: &std::path::Path, size: Vec2, narrow: bool) {
     }
     let mut state = pages::RatingUiState::default();
     state.scope = pages::RatingTimeScope::AllTime;
-    let ctx = setup(AccentPreset::AppleBlue);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let out = ctx.run(egui::RawInput {
@@ -1403,7 +1503,16 @@ fn phase2_rating_png(path: &std::path::Path, size: Vec2, narrow: bool) {
             assert!(labels.contains(if narrow { "4/6" } else { "6/6" }), "{labels}");
             assert_eq!(labels.contains("总分暂不评估"), narrow, "{labels}");
             assert!(narrow || labels.contains("/100"), "{labels}");
-            crate::gui::screenshot::render_to_png(&ctx, out, size, 1., palette::BG_ROOT, path).unwrap();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    if t.galley.text().contains("总分暂不评估") || t.galley.text().ends_with("/100")
+                        || t.galley.text().starts_with("时长 ") {
+                        let rect = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                        assert!(s.clip_rect.expand(1.).contains_rect(rect), "rating badge {rect:?} vs {:?}", s.clip_rect);
+                    }
+                }
+            }
+            crate::gui::screenshot::render_to_png(ctx, out, size, ctx.pixels_per_point(), palette::BG_ROOT, path).unwrap();
             break;
         }
         assert!(Instant::now() < deadline, "rating worker timed out: {labels}");
@@ -1515,7 +1624,7 @@ fn generate_phase2_v2_visual_check() {
     ] {
         let rating = dir.join(format!("rating_v2_{suffix}.png"));
         let sens = dir.join(format!("senslab_v2_{suffix}.png"));
-        phase2_rating_png(&rating, size, narrow);
+        phase2_rating_png(&setup(AccentPreset::AppleBlue), &rating, size, narrow);
         let ctx = setup(AccentPreset::AppleBlue);
         capture(&ctx, size, palette::BG_ROOT, &sens, |ctx| {
             egui::CentralPanel::default()

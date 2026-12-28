@@ -67,6 +67,29 @@ pub fn evaluate_temporal_and_attribution(
     attribution
 }
 
+// 对两个相邻时间窗分别去均值，避免把真正的阶跃变化本身算成序列相关。
+// 开局和半程都做检查，使用三倍白噪声标准差作为强正相关筛选线，避免
+// 单局随机成串就削弱真实阶跃。这是保守筛查而非精确检验。对平稳一阶马尔可夫链，
+// 自相关按 rho^k 衰减，长窗方差倍率为 1 + 2 sum(rho^k)；短窗沿用此保守上界。
+fn streak_se_factor(a: &[&ShotEventRecord], b: &[&ShotEventRecord]) -> f64 {
+    let mut lag = 0.0;
+    let mut ss = 0.0;
+    for window in [a, b] {
+        let n = window.len() as f64;
+        let mean = window.iter().filter(|s| s.is_hit).count() as f64 / n;
+        ss += n * mean * (1.0 - mean);
+        let residual = |s: &ShotEventRecord| f64::from(s.is_hit) - mean;
+        for pair in window.windows(2) {
+            lag += residual(pair[0]) * residual(pair[1]);
+        }
+    }
+    if ss <= 0.0 || lag <= 3.0 * ss / ((a.len() + b.len()) as f64).sqrt() {
+        return 1.0;
+    }
+    let rho = lag / ss;
+    ((1.0 + rho) / (1.0 - rho)).sqrt()
+}
+
 fn check_opening_discrete(
     report: &AiCoachSessionReport,
     shots: &[&ShotEventRecord],
@@ -124,11 +147,11 @@ fn check_opening_discrete(
         None
     };
 
-    let strong_single =
-        test.diff_pct <= -config.opening_drop_strong_pp && test.z_score <= -config.z_threshold;
+    let z = test.z_score / streak_se_factor(&open, &rest);
+    let strong_single = test.diff_pct <= -config.opening_drop_strong_pp && z <= -config.z_threshold;
     // 历史复发路径必须显著高于随机噪声：本局满足 Z 检验且 ≥60% 历史局出现明显开局负偏（而非仅 < 0）
     let recurring_match = test.diff_pct <= -config.opening_drop_history_pp
-        && test.z_score <= -1.65
+        && z <= -1.65
         && recurring_ratio.is_some_and(|r| r >= 0.60);
 
     if strong_single || recurring_match {
@@ -440,6 +463,15 @@ fn check_halves_discrete(
                 topic: "intra_run_halves".into(),
                 reason: BilingualText::new(raw_zh + "两半靶角分布仍有差异，现有样本无法排除靶角配比本身解释这段命中差距。",
                     raw_en + "The remaining angle mix could account for the accuracy gap."),
+            });
+            return;
+        }
+        // 原始差距仅用于初筛，最终检验针对可比靶角下的差距。
+        if z > -config.z_threshold * streak_se_factor(h1, h2) {
+            abstentions.push(AbstentionNotice {
+                topic: "intra_run_halves".into(),
+                reason: BilingualText::new(raw_zh + "考虑连续命中或脱靶造成的波动后，尚不能确认后半程掉准。",
+                    raw_en + "The angle-adjusted drop is inconclusive after accounting for hit or miss streaks."),
             });
             return;
         }

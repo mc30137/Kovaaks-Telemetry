@@ -386,7 +386,12 @@ fn check_landing_error_impact(
         && under_n >= config.landing_min_bucket_shots as u32
     {
         if let Some(t) = two_proportion_test(under_hits, under_n, over_hits, over_n) {
-            if t.diff_pct <= -config.landing_miss_diff_pp && t.z_score <= -config.z_threshold {
+            // 小组接近全中时，未合并方差可能严重偏小。双向比较同时要求通过
+            // 零假设下合并命中率的 score 检验，保留原有平滑标准误作为下限。
+            let p = (over_hits + under_hits) as f64 / (over_n + under_n) as f64;
+            let pooled_se = 100.0 * (p * (1.0 - p) * (1.0 / over_n as f64 + 1.0 / under_n as f64)).sqrt();
+            let z = t.diff_pct / t.se_pct.max(pooled_se);
+            if t.diff_pct <= -config.landing_miss_diff_pp && z <= -config.z_threshold {
                 let over_pct = 100.0 * over_n as f64 / (over_n + under_n + on_n) as f64;
                 candidate = Some(DiagnosisFinding {
                     code: DiagnosisCode::LandingErrorImpact,
@@ -436,7 +441,7 @@ fn check_landing_error_impact(
                     }],
                     time_ranges: Vec::new(),
                 });
-            } else if t.diff_pct >= config.landing_miss_diff_pp && t.z_score >= config.z_threshold {
+            } else if t.diff_pct >= config.landing_miss_diff_pp && z >= config.z_threshold {
                 candidate = Some(DiagnosisFinding {
                     code: DiagnosisCode::LandingErrorImpact,
                     polarity: FindingPolarity::Issue,

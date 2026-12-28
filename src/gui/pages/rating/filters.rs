@@ -42,7 +42,13 @@ pub(super) fn render_filters(
                 (RatingTimeScope::AllTime, tr(lang, "全部时间", "All Time")),
             ],
         );
-        ui.add_space(8.0);
+        // ComboBox 的内部 Frame 不会带着外部标签一起换行。
+        // 整组预留 230pt 下拉框和标签，防止撑宽后续结论卡。
+        if ui.available_size_before_wrap().x < 310.0 {
+            ui.end_row();
+        } else {
+            ui.add_space(8.0);
+        }
         ui.label(
             RichText::new(tr(lang, "训练项目:", "Scenario:"))
                 .size(12.0)
@@ -67,7 +73,7 @@ pub(super) fn render_filters(
         let prev_scen = rating_state.selected_scenario.clone();
         egui::ComboBox::from_id_source("rating_scenario_combo")
             .selected_text(cur_scen_text)
-            .width(230.0)
+            .width(ui.available_size_before_wrap().x.clamp(100.0, 230.0))
             .show_ui(ui, |ui| {
                 ui.selectable_value(
                     &mut rating_state.selected_scenario,

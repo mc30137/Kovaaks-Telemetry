@@ -197,8 +197,7 @@ pub(crate) fn render_rating_page(
                                 "In-app 6-axis rating & motion stability self-check: used strictly for local review and never exported to AI Coach JSON. Only complete 3D telemetry runs qualify; incomplete, RawInput-backfilled, synthetic and official (.perf / Stats.csv) runs are skipped.",
                             ),
                         );
-                        ui.add_space(4.0);
-                        render_mini_pill(
+                        crate::gui::widgets::render_wrapped_mini_pill(
                             ui,
                             tr(lang, "仅完整采集局参与评估", "Complete Runs Only"),
                             palette::TEXT_SECONDARY,
@@ -920,12 +919,20 @@ fn draw_aim_basics_card(ui: &mut egui::Ui, lang: UiLang, expanded: &mut bool) {
     });
 }
 
+fn rating_text_color(color: Color32) -> Color32 {
+    if palette::wcag_contrast(color, palette::BG_CARD_ALT) >= 4.5 {
+        color
+    } else {
+        crate::gui::widgets::lerp_color(color, palette::TEXT_PRIMARY, 0.55)
+    }
+}
+
 fn ability_color(score: Option<f64>) -> Color32 {
     match score {
-        None => palette::TEXT_MUTED,
+        None => palette::TEXT_SECONDARY,
         Some(s) if s >= 65. => palette::GREEN,
         Some(s) if s < 35. => palette::AMBER,
-        _ => palette::accent(),
+        _ => rating_text_color(palette::accent()),
     }
 }
 
