@@ -2308,6 +2308,7 @@ mod rating_engine_isolation {
         "tension_index", "segment_tension", "hand_tension", "sweet_spot", "optimal_cm",
         "optimal_cm_per_360", "recommended_band_cm", "kinematic_loss", "pivot_fault_detected",
         "quad_a", "quad_b", "quad_c", "sens_recommendation", "score_preview",
+        "local_score_preview",
         "score_items", "coach_feedback", "recommended_sens", "next_session_goal",
         "local_insights", "in_app_score", "评分", "甜点", "推荐",
     ];
@@ -2370,8 +2371,34 @@ mod rating_engine_isolation {
         };
         let mut data = serde_json::to_value(replay).unwrap();
         data["score_preview"] = serde_json::json!([{"rating_v2":"V2_INJECTED"}]);
+        data["local_score_preview"] = serde_json::json!({
+            "schema_version": 1, "source_kind": 1, "scenario_hash": "V2_INJECTED",
+            "opening_score": 0.0, "final_observed_score": 123.5,
+            "trim_head_ms": 0, "segments": [], "invalid_spans": []
+        });
         fs::write(entry.path.with_extension("replay.json"), serde_json::to_vec(&data).unwrap()).unwrap();
         report
+    }
+
+    #[test]
+    fn score_preview_is_local_even_for_tier3_replay() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("kw-preview-").unwrap();
+        let entry = mk_entry(tmp.path(), "2026-11-28", "run.json", "Tile Frenzy");
+        fixture(&entry);
+        let source = entry.path.with_extension("replay.json");
+        let before = read(&source);
+        let local: crate::types::LocalReplaySidecar = serde_json::from_value(before.clone()).unwrap();
+        assert!(local.local_score_preview.is_some());
+        let mut nested = serde_json::json!([{"local_score_preview": before["local_score_preview"]}]);
+        super::super::objective::strip_subjective_fields_from_json_value(&mut nested);
+        assert_eq!(nested, serde_json::json!([{}]));
+        let root = export_sessions_to_ai_coach_with_tier(
+            tmp.path(), &[&entry], AiReplayDetailTier::Tier3FullTrajectory, UiLang::Zh,
+        ).unwrap().target_dir;
+        let exported = read(&root.join(canonical_session_key(&entry)).with_extension("replay.json"));
+        assert!(exported.get("local_score_preview").is_none());
+        assert_eq!(exported["frames"], before["frames"]);
+        assert_eq!(read(&source), before);
     }
 
     // E08: preserve legitimate zeros and physical measurements at every tier.
@@ -2399,6 +2426,7 @@ mod rating_engine_isolation {
                     assert_eq!(local["replay_digest_status"], "embedded_with_sidecar");
                     let replay = read(&path.with_extension("replay.json"));
                     objective(&replay);
+                    assert!(replay.get("local_score_preview").is_none());
                     assert_eq!(replay["frames"].as_array().unwrap().len(), 2);
                     snapshots.push(replay);
                 }

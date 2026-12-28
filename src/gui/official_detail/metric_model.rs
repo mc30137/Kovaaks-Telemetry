@@ -20,6 +20,7 @@ pub(super) struct ScoreKnot {
 }
 #[derive(Default)]
 pub(super) struct Model {
+    pub preview: Option<super::score_preview::PreviewGeometry>,
     pub duration: Option<f64>,
     pub score: Vec<ScoreKnot>,
     pub spm: Vec<(f64, Option<spm::SpmPoint>)>,
@@ -35,6 +36,16 @@ impl Model {
         d: &PerfDecodedRun,
         r: &HistoryRunRow,
         local_ctx: Option<LocalCountContext<'_>>,
+    ) -> Self {
+        // No live source has verified cumulative score semantics.
+        Self::build_with_preview(d, r, local_ctx, None)
+    }
+
+    pub(super) fn build_with_preview(
+        d: &PerfDecodedRun,
+        r: &HistoryRunRow,
+        local_ctx: Option<LocalCountContext<'_>>,
+        sidecar: Option<&crate::types::LocalReplaySidecar>,
     ) -> Self {
         let verified = spm::official_clock_and_bins(d, r);
         let e = &d.chart_clock;
@@ -181,6 +192,17 @@ impl Model {
                 out.bounds = super::curve_data::nice_score_bounds(lo, hi);
             }
         }
+        out.preview = sidecar.zip(local_ctx).and_then(|(local, ctx)| {
+            let p = local.local_score_preview.as_ref()?;
+            if local.replay.session_start_utc_ms != p.session_start_utc_ms
+                || local.replay.scenario_name != ctx.replay.scenario_name
+                || local.replay.replay_version != crate::types::REPLAY_SCHEMA_VERSION
+                || local.replay.count_timeline.as_ref() != ctx.replay.count_timeline.as_deref()
+            {
+                return None;
+            }
+            super::score_preview::decode(p, ctx, d, &out).ok()
+        });
         out
     }
     /// Only actual score knots count as timer boundaries. A gap's total is not a

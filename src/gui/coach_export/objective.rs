@@ -44,7 +44,7 @@ pub(super) fn web_ai_coach_prompt_text(lang: UiLang) -> &'static str {
 
 /// 递归清洗 JSON Value 中可能存在的应用内主观评分/评级字段，确保导给任何外部 AI 的数据保持 100% 客观
 pub(super) fn strip_subjective_fields_from_json_value(val: &mut Value) {
-    const FORBIDDEN_KEYS: [&str; 32] = [
+    const FORBIDDEN_KEYS: [&str; 33] = [
         "overall_score",
         "overall_grade",
         "rating",
@@ -68,6 +68,7 @@ pub(super) fn strip_subjective_fields_from_json_value(val: &mut Value) {
         "quad_c",
         "sens_recommendation",
         "score_preview",
+        "local_score_preview",
         "score_items",
         "coach_feedback",
         "recommended_sens",
