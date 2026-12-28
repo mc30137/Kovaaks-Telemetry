@@ -3,6 +3,17 @@ use std::sync::{Arc,atomic::{AtomicBool,Ordering},mpsc};
 use super::{confidence::{estimate,SensRecommendation},experiment::Experiment,TargetGameProfile};
 use eframe::egui;
 
+pub(super) fn selection_window(now: u64, starts: impl Iterator<Item = u64>) -> std::ops::Range<u64> {
+    starts.fold(0..u64::MAX, |mut range, start| {
+        if start <= now {
+            range.start = range.start.max(start);
+        } else {
+            range.end = range.end.min(start);
+        }
+        range
+    })
+}
+
 #[derive(PartialEq)]
 pub(super) struct Key{
     pub generation:u64,
@@ -12,11 +23,15 @@ pub(super) struct Key{
     pub profile:TargetGameProfile,
     pub versions:(u8,u8),
     pub gear_changed:bool,
-    pub count:usize,
 }
 
 pub(super) struct Cache{
     pub key:Key,
+    pub scenarios: std::collections::BTreeMap<String, usize>,
+    pub calibration: super::cards::Calibration,
+    pub weakest_octant: String,
+    pub practice: super::guide::Progress,
+    pub window: std::ops::Range<u64>,
     pub exp:Arc<Experiment>,
     pub recommendation:SensRecommendation,
     receiver:Option<mpsc::Receiver<SensRecommendation>>,
@@ -28,7 +43,15 @@ impl Drop for Cache{
 }
 
 impl Cache{
-    pub fn start(key:Key,exp:Experiment,targets:&[f64],ctx:&egui::Context)->Self{
+    pub fn start(
+        key: Key, runs: &[&super::CachedSensRun], targets: &[f64], ctx: &egui::Context,
+        scenarios: std::collections::BTreeMap<String, usize>, window: std::ops::Range<u64>,
+    ) -> Self {
+        let calibration = super::cards::summarize_calibration(runs);
+        let exp = Experiment::new(runs, key.round.map(|_|targets));
+        let practice = super::guide::Progress::new(&exp, key.profile);
+        let scored: Vec<_> = exp.scored.iter().flatten().map(|&i| &exp.runs[i]).collect();
+        let weakest_octant = super::summarize_weakest_octant(&scored);
         let cancel=Arc::new(AtomicBool::new(false));
         let exp=Arc::new(exp);
         let mut recommendation=SensRecommendation::pending(&exp,targets,key.profile);
@@ -52,7 +75,7 @@ impl Cache{
             }).is_ok(){receiver=Some(rx);}
             else{recommendation.reason=("计算线程启动失败，请重试。","Unable to start analysis. Retry.");}
         }
-        Self{key,exp,recommendation,receiver,cancel}
+        Self{key,exp,recommendation,receiver,cancel,scenarios,calibration,weakest_octant,practice,window}
     }
 
     pub fn poll(&mut self,ctx:&egui::Context){

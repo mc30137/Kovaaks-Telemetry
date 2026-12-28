@@ -45,9 +45,7 @@ pub(super) fn render_ladder(
             ));
             return;
         }
-        ui.label(tr(lang,"首组①②③④⑤，下一组②③④⑤①，依次轮换起点，五组后另换顺序确认。每次换档先热身 1 局、有效计分 2 局。均衡进度取定位和跟枪较小数。","Start ①②③④⑤, then ②③④⑤①; rotate the starting step for five passes and confirm in a separate order. Warm up once and score twice per visit. Balanced progress uses the smaller count."));
-        ui.label(tr(lang, "单档完成仅表示累计计分达标，不等于整轮确认。", "Done means that step has enough scored runs, not a confirmed experiment."));
-        ui.small(format!("{} {}", tr(lang, "用于估计的完整组（不含确认组）：", "Complete passes used (excluding confirmation):"), model.evidence.effective_blocks));
+        ui.label(tr(lang, "单档完成表示累计计分达标。均衡目标取定位和跟枪较小数。", "Done refers to cumulative scored runs. Balanced uses the smaller click and tracking count."));
         let columns = ((ui.available_width() / 180.).floor() as usize).clamp(1, ladder.len());
         for row in ladder.chunks(columns) {
             ui.columns(columns, |cols| {

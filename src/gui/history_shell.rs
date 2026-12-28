@@ -11,6 +11,9 @@
 // 以 `#[path]` 子模块方式挂载，避免改动 `src/gui/mod.rs`（派工单文件白名单只含本文件与 `history_trend.rs`）。
 #[path = "history_trend.rs"]
 mod history_trend;
+#[cfg(test)]
+mod perf_history;
+mod index;
 
 use std::collections::BTreeMap;
 
@@ -76,6 +79,7 @@ pub(crate) enum HistoryStageMode {
 /// 历史页壳层交互状态（独立于 `KovaaksCoachApp` 其余字段）。
 #[derive(Debug, Clone)]
 pub(crate) struct HistoryShellState {
+    pub(crate) index: index::HistoryIndex,
     pub(crate) stage_mode: HistoryStageMode,
     pub(crate) curve_popover_open: bool,
     pub(crate) focused_sector: Option<usize>,
@@ -105,6 +109,7 @@ pub(crate) struct HistoryShellState {
 impl Default for HistoryShellState {
     fn default() -> Self {
         Self {
+            index: Default::default(),
             stage_mode: HistoryStageMode::default(),
             curve_popover_open: false,
             focused_sector: None,
@@ -247,36 +252,6 @@ fn collect_scenario_popup_list(rows: &[HistoryRunRow]) -> Vec<ScenarioPopupSumma
             .then_with(|| a.scenario_key.cmp(&b.scenario_key))
     });
     out
-}
-
-fn filter_drawer_rows<'a>(
-    rows: &'a [HistoryRunRow],
-    state: &HistoryShellState,
-) -> Vec<&'a HistoryRunRow> {
-    let q = state.drawer_search.trim().to_ascii_lowercase();
-    rows.iter()
-        .filter(|r| match state.drawer_mode {
-            HistoryDrawerMode::AllRecent => true,
-            HistoryDrawerMode::ScenarioOnly => state
-                .active_scenario_key
-                .as_deref()
-                .is_none_or(|k| r.scenario_key == k),
-        })
-        .filter(|r| match state.source_filter {
-            HistorySourceFilter::All => true,
-            HistorySourceFilter::CompleteOnly => r.badge.is_complete(),
-            HistorySourceFilter::OfficialOnly => r.badge.is_official(),
-        })
-        .filter(|r| {
-            if q.is_empty() {
-                return true;
-            }
-            r.scenario_name.to_ascii_lowercase().contains(&q)
-                || r.date_label.to_ascii_lowercase().contains(&q)
-                || r.cm_per_360
-                    .is_some_and(|cm| format!("{:.1}", cm).contains(&q))
-        })
-        .collect()
 }
 
 /// 项目名触发器字号（对齐原型 `.scenario-trigger` 的 `19.5px`）。
@@ -1035,16 +1010,14 @@ fn score_fraction(row: &HistoryRunRow, max_score: f32) -> Option<f32> {
 
 /// A folded row can wrap at high DPI, so measure it once rather than assuming
 /// a fixed height. Reserve its exact layout when offscreen. Keep at most one
-/// entry per drawer slot, and never skip a visible row or a selection animation.
+/// entry per source row across filter changes. Never skip a visible row or a selection animation.
 fn render_measured_drawer_row(
-    ui: &mut egui::Ui, slot: usize, lang: UiLang, row: &HistoryRunRow,
+    ui: &mut egui::Ui, height: &mut Option<(egui::Id, f32)>, lang: UiLang, row: &HistoryRunRow,
     selected: bool, max_score: f32,
-) -> egui::Response {
+) -> bool {
     let width = ui.available_width();
-    let slot_id = ui.make_persistent_id(("drawer-measured-row", slot));
+    // Heights belong to this immutable snapshot. Only layout inputs can change.
     let key = egui::Id::new((
-        &row.id, &row.scenario_name, &row.date_label, row.badge.short_label(false), row.evidence.had_pause,
-        row.score.to_bits(), row.accuracy_pct.map(f32::to_bits),
         score_fraction(row, max_score).is_some(), lang == UiLang::Zh,
         width.to_bits(), ui.ctx().pixels_per_point().to_bits(),
     ));
@@ -1052,20 +1025,20 @@ fn render_measured_drawer_row(
     let folded = super::motion::animate_bool(ui.ctx(), id.with("details"), selected,
         super::motion::MotionTokens::SELECTION_SEC) == 0.0 && !selected;
     if folded {
-        let old = ui.ctx().data(|d| d.get_temp::<(egui::Id, f32)>(slot_id));
-        if let Some((_, h)) = old.filter(|(k, _)| *k == key) {
+        if let Some((_, h)) = height.filter(|(k, _)| *k == key) {
             let size = Vec2::new(width, h);
             let rect = Rect::from_min_size(ui.next_widget_position(), size);
             if !rect.intersects(ui.clip_rect().expand(12.0)) {
-                return ui.allocate_exact_size(size, Sense::hover()).1;
+                ui.allocate_space(size);
+                return false;
             }
         }
     }
     let resp = render_drawer_run_row(ui, lang, row, selected, max_score);
     if folded {
-        ui.ctx().data_mut(|d| d.insert_temp(slot_id, (key, resp.rect.height())));
+        *height = Some((key, resp.rect.height()));
     }
-    resp
+    resp.clicked()
 }
 
 fn render_drawer_run_row(
@@ -1255,8 +1228,7 @@ pub(crate) fn render_history_right_drawer(
     state: &mut HistoryShellState,
     action_out: &mut Option<HistoryShellAction>,
 ) {
-    let filtered = filter_drawer_rows(rows, state);
-    let kpi = summarize_drawer_rows(&filtered);
+    let kpi = state.drawer_view(rows).kpi;
 
     // —— 抽屉标题行：名称 + 轻量化右对齐总数胶囊 ——
     ui.horizontal(|ui| {
@@ -1385,7 +1357,7 @@ pub(crate) fn render_history_right_drawer(
         .id_source("history_right_drawer_list")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if filtered.is_empty() {
+            if kpi.total == 0 {
                 show_inset(ui, |ui| {
                     ui.label(
                         RichText::new(tr(
@@ -1410,18 +1382,19 @@ pub(crate) fn render_history_right_drawer(
                 return;
             }
 
-            let max_score = visible_score_max(&filtered);
+            let view = state.index.drawer.as_ref().unwrap();
+            let max_score = view.max_score;
             ui.spacing_mut().item_spacing.y = 4.;
-            for (slot, row) in filtered.iter().take(DRAWER_MAX_VISIBLE_ROWS).enumerate() {
+            for &i in &view.visible {
+                let row = &rows[i];
                 let is_selected = state.selected_run_id.as_ref() == Some(&row.id);
-                let resp = render_measured_drawer_row(ui, slot, lang, row, is_selected, max_score);
-                if resp.clicked() {
+                if render_measured_drawer_row(ui, &mut state.index.heights[i], lang, row, is_selected, max_score) {
                     *action_out = Some(HistoryShellAction::SelectRun(row.id.clone()));
                 }
                 ui.add_space(1.0);
             }
 
-            if filtered.len() > DRAWER_MAX_VISIBLE_ROWS {
+            if kpi.total > DRAWER_MAX_VISIBLE_ROWS {
                 ui.add_space(2.0);
                 let cap_note = format!(
                     "{}{}{}",
@@ -2093,26 +2066,25 @@ pub(crate) mod tests {
         ];
 
         let mut state = HistoryShellState::default();
-        assert_eq!(filter_drawer_rows(&rows, &state).len(), 3);
-
+        assert_eq!(state.drawer_view(&rows).kpi.total, 3);
         state.drawer_mode = HistoryDrawerMode::ScenarioOnly;
         state.active_scenario_key = Some("pasu".into());
-        assert_eq!(filter_drawer_rows(&rows, &state).len(), 2);
+        assert_eq!(state.drawer_view(&rows).visible, [0, 1]);
         // 尚未选定项目时「仅看本项目」表现为全部，不伪装成空列表
         state.active_scenario_key = None;
-        assert_eq!(filter_drawer_rows(&rows, &state).len(), 3);
+        assert_eq!(state.drawer_view(&rows).kpi.total, 3);
 
         state.drawer_mode = HistoryDrawerMode::AllRecent;
         state.source_filter = HistorySourceFilter::CompleteOnly;
-        assert_eq!(filter_drawer_rows(&rows, &state).len(), 2);
+        assert_eq!(state.drawer_view(&rows).visible, [0, 2]);
         state.source_filter = HistorySourceFilter::OfficialOnly;
-        assert_eq!(filter_drawer_rows(&rows, &state).len(), 1);
+        assert_eq!(state.drawer_view(&rows).visible, [1]);
 
         state.source_filter = HistorySourceFilter::All;
         state.drawer_search = "34.6".into();
-        assert_eq!(filter_drawer_rows(&rows, &state).len(), 2);
+        assert_eq!(state.drawer_view(&rows).visible, [0, 2]);
         state.drawer_search = "无此项目".into();
-        assert!(filter_drawer_rows(&rows, &state).is_empty());
+        assert!(state.drawer_view(&rows).visible.is_empty());
     }
 
     #[test]

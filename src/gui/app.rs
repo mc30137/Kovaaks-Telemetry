@@ -1575,7 +1575,7 @@ impl KovaaksCoachApp {
                 &[]
             };
         self.history_rows = merge_history_rows(&self.sessions, official);
-        self.history_shell.f1_reveal.invalidate_rank();
+        self.history_shell.rebuild_index(&self.history_rows);
         self.score_review = Default::default();
         (self.sector_bests, self.score_sectors) =
             super::sector_best::for_history(&self.history_rows, &self.sessions, official);
@@ -1704,7 +1704,7 @@ impl KovaaksCoachApp {
             RunId::Official(stem) => {
                 let target_id = RunId::Official(stem);
                 self.history_shell.selected_run_id = Some(target_id.clone());
-                if let Some(row) = self.history_rows.iter().find(|r| r.id == target_id) {
+                if let Some(row) = self.history_shell.index.find(&self.history_rows, &target_id) {
                     self.history_shell.active_scenario_key = Some(row.scenario_key.clone());
                 }
                 self.selected_session_path = None;
@@ -2089,7 +2089,10 @@ impl KovaaksCoachApp {
             })
             .or_else(|| self.history_rows.first().map(|r| r.scenario_key.clone()))
             .unwrap_or_default();
-        let dual_pb = compute_dual_pb(&self.history_rows, &active_scen_key);
+        let dual_pb = compute_dual_pb(
+            self.history_shell.index.scenario_rows(&self.history_rows, &active_scen_key),
+            &active_scen_key,
+        );
         let docked_drawer = should_dock_right_drawer(ctx.available_rect().width());
 
         history_layout::render_drawer(
@@ -2101,7 +2104,7 @@ impl KovaaksCoachApp {
             .history_shell
             .selected_run_id
             .as_ref()
-            .and_then(|id| self.history_rows.iter().find(|r| &r.id == id))
+            .and_then(|id| self.history_shell.index.find(&self.history_rows, id))
             .cloned();
         let selected_is_paused = selected_row.as_ref().is_some_and(|r| r.evidence.had_pause)
             || self.current_report.as_ref().is_some_and(|r| r.session_meta.integrity_check.pause_detected);
@@ -2244,7 +2247,7 @@ impl KovaaksCoachApp {
                 let (f1_rank, f1_rank_total) = selected_row.as_ref()
                     .filter(|_| f1_active)
                     .and_then(|row| self.history_shell.f1_reveal.scenario_rank(
-                        row, f1_final_score?, &self.history_rows))
+                        row, f1_final_score?, self.history_shell.index.scenario_rows(&self.history_rows, &row.scenario_key)))
                     .unzip();
                 // The all-history podium can include this run or a later one.
                 // Only the verified comparison cohort can establish the pre-run PB.

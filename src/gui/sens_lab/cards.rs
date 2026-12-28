@@ -10,7 +10,13 @@ use super::buckets::CachedSensRun;
 use super::diagnosis::{SilentSensDiagnosis, SilentSensVerdictLevel};
 use super::confidence::{SensEstimateStatus, SensRecommendation};
 
-pub(super) fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, runs: &[&CachedSensRun]) {
+#[derive(Clone, Copy)]
+pub(super) struct Calibration {
+    east: f32, west: f32, n: u32,
+    horizontal: f32, vertical: f32, paired: u32,
+}
+
+pub(super) fn summarize_calibration(runs: &[&CachedSensRun]) -> Calibration {
     let (mut east, mut west, mut n) = (0.0, 0.0, 0u32);
     let (mut horizontal, mut vertical, mut paired) = (0.0, 0.0, 0u32);
     for s in runs
@@ -28,6 +34,11 @@ pub(super) fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, runs: &
             paired += 1;
         }
     }
+    Calibration { east, west, n, horizontal, vertical, paired }
+}
+
+pub(super) fn render_sensor_calibration(ui: &mut egui::Ui, lang: UiLang, summary: Calibration) {
+    let Calibration { east, west, n, horizontal, vertical, paired } = summary;
     let calc_help = tr(
         lang,
         "• 握鼠偏斜怎么算：\n\
@@ -673,15 +684,15 @@ pub(super) fn render_verdict_banner(
                             .color(palette::TEXT_SECONDARY),
                     );
 
-                    // 参数对比区：当前基准 → 下一步试探档位（只给试探方向，不给最优结论）
+                    // 探索方向或候选复测值与五档计划的实际出场顺序分开。
                     ui.add_space(8.0);
                     crate::gui::widgets::show_inset(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(tr(
                                 lang,
-                                "参数对比：当前基准 → 下一步试探",
-                                "Compare: Current Base → Next Probe",
+                                "当前基准与复测参考",
+                                "Baseline and retest reference",
                             ))
                             .size(10.5)
                             .color(palette::TEXT_MUTED),
@@ -699,7 +710,7 @@ pub(super) fn render_verdict_banner(
                                 Some(next_cm) => {
                                     render_hero_stat(
                                         &mut cols[1],
-                                        tr(lang, "建议下一档", "Next Probe"),
+                                        tr(lang, "复测参考", "Reference"),
                                         format!("{:.2} cm/360°", *next_cm),
                                         palette::accent(),
                                         hero_sens_note(scale, dpi, fov, *next_cm),
@@ -724,7 +735,7 @@ pub(super) fn render_verdict_banner(
                                 None => {
                                     render_hero_stat(
                                         &mut cols[1],
-                                        tr(lang, "建议下一档", "Next Probe"),
+                                        tr(lang, "复测参考", "Reference"),
                                         "—".to_string(),
                                         palette::TEXT_MUTED,
                                         None,
@@ -743,8 +754,8 @@ pub(super) fn render_verdict_banner(
                         ui.label(
                             RichText::new(tr(
                                 lang,
-                                "样本门禁未通过前，本卡只提示下一步测试方向，绝不给出「最佳灵敏度」结论。",
-                                "Until the gate passes, this card only suggests the next probe — never a 'best sensitivity' verdict.",
+                                "复测参考仅提示探索方向，不代表最优灵敏度或本轮出场顺序。",
+                                "The reference is exploratory. The practice guide shows the order for this round.",
                             ))
                             .size(10.5)
                             .color(palette::TEXT_SECONDARY),
