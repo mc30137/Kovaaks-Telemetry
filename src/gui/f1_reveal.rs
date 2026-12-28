@@ -37,11 +37,17 @@ pub(crate) const F1_PILL_BG: Color32 = Color32::from_rgb(24, 27, 34); // #181B22
 pub(crate) const F1_SECTOR_BG: Color32 = Color32::from_rgb(13, 16, 22); // #0D1016
 
 const EXPAND_DUR: f32 = 0.18;
-const SNAP_DUR: f32 = 0.04;
+const SNAP_DUR: f32 = 0.14;
 const FADE_BACK_DUR: f32 = 0.12;
 const F1_MUTED_ROLL_DELTA: Color32 = Color32::from_rgb(175, 184, 200);
 const F1_PB_LABEL_COLOR: Color32 = Color32::from_rgb(140, 149, 166);
 const F1_PB_VAL_COLOR: Color32 = Color32::from_rgb(214, 220, 232);
+
+/// 滚表进行中赛段进度条与状态徽章的主色（对齐 F1 电视转播计时塔的利落白光）。
+#[inline]
+pub(crate) fn rolling_bar_color() -> Color32 {
+    F1_WHITE
+}
 
 // ============================================================================
 // 缓动与颜色混合
@@ -72,7 +78,7 @@ pub(crate) fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// 无回弹滚表缓动：`1 - (1 - p)^1.35`。
+/// 无回弹单调平滑缓动（柔和起步 + 顺滑停靠到赛段节点）。
 #[inline]
 pub(crate) fn roll_ease(p: f32) -> f32 {
     if p <= 0.0 {
@@ -80,7 +86,9 @@ pub(crate) fn roll_ease(p: f32) -> f32 {
     } else if p >= 1.0 {
         1.0
     } else {
-        1.0 - (1.0 - p).powf(1.35)
+        let smooth = p * p * (3.0 - 2.0 * p);
+        let out = 1.0 - (1.0 - p).powf(1.25);
+        0.35 * smooth + 0.65 * out
     }
 }
 
@@ -398,13 +406,13 @@ impl F1RevealClock {
                     cur_d,
                     F1_WHITE,
                     palette::tint(Color32::from_rgb(214, 220, 232), 140),
-                    palette::accent(),
+                    F1_WHITE,
                     false,
                 )
             } else if e < tl.s2_roll_start {
                 let lt = e - tl.s1_hold_start;
                 let vc = verdicts[0].color();
-                let snap = clamp01(lt / SNAP_DUR);
+                let snap = cubic_bezier_ease_out(clamp01(lt / SNAP_DUR));
                 let sc = mix_color(F1_WHITE, vc, snap);
                 let dc = mix_color(F1_MUTED, vc, snap);
                 apply_sweep(lt, vc);
@@ -434,13 +442,13 @@ impl F1RevealClock {
                     cur_d,
                     mix_color(prev_c, F1_WHITE, fb),
                     mix_color(prev_c, F1_MUTED_ROLL_DELTA, fb),
-                    palette::accent(),
+                    F1_WHITE,
                     false,
                 )
             } else if e < tl.s3_roll_start {
                 let lt = e - tl.s2_hold_start;
                 let vc = verdicts[1].color();
-                let snap = clamp01(lt / SNAP_DUR);
+                let snap = cubic_bezier_ease_out(clamp01(lt / SNAP_DUR));
                 let sc = mix_color(F1_WHITE, vc, snap);
                 let dc = mix_color(F1_MUTED, vc, snap);
                 apply_sweep(lt, vc);
@@ -470,13 +478,13 @@ impl F1RevealClock {
                     cur_d,
                     mix_color(prev_c, F1_WHITE, fb),
                     mix_color(prev_c, F1_MUTED_ROLL_DELTA, fb),
-                    palette::accent(),
+                    F1_WHITE,
                     false,
                 )
             } else if e < tl.settle_start {
                 let lt = e - tl.s3_hold_start;
                 let vc = verdicts[2].color();
-                let snap = clamp01(lt / SNAP_DUR);
+                let snap = cubic_bezier_ease_out(clamp01(lt / SNAP_DUR));
                 let sc = mix_color(F1_WHITE, vc, snap);
                 let dc = mix_color(F1_MUTED, vc, snap);
                 apply_sweep(lt, vc);
@@ -541,11 +549,11 @@ impl F1RevealClock {
                 (
                     F1SectorStage::Settled { snap },
                     1.0,
-                    mix_color(F1_WHITE, verdicts[i].color(), snap),
+                    mix_color(rolling_bar_color(), verdicts[i].color(), cubic_bezier_ease_out(snap)),
                 )
             } else if e >= rs {
                 let p = roll_ease(clamp01((e - rs) / tl.safe_roll));
-                (F1SectorStage::Rolling { progress: p }, p, F1_WHITE)
+                (F1SectorStage::Rolling { progress: p }, p, rolling_bar_color())
             } else {
                 (F1SectorStage::Unstarted, 0.0, F1_IDLE)
             };
@@ -620,6 +628,7 @@ pub(crate) struct F1RevealController {
     active_run: Option<RunId>,
     revealed_runs: HashSet<RunId>,
     pending_pb_check: Option<RunId>,
+    pending_review: Option<RunId>,
     rank_cache: Option<(RunId, u64, (usize, usize))>,
     manual_replay: bool,
 }
@@ -660,12 +669,14 @@ impl F1RevealController {
     pub(crate) fn snap_finished(&mut self) {
         self.manual_replay = false;
         self.pending_pb_check = None;
+        self.pending_review = None;
         self.clock.snap_finished();
     }
 
     pub(crate) fn replay(&mut self) {
         self.manual_replay = true;
         self.pending_pb_check = None;
+        self.pending_review = None;
         self.clock.reset();
     }
 
@@ -675,6 +686,7 @@ impl F1RevealController {
         trigger: F1RevealTrigger,
         animations_enabled: bool,
         is_pb: Option<bool>,
+        review_pending: bool,
         foreground: bool,
     ) -> bool {
         if !foreground {
@@ -692,18 +704,31 @@ impl F1RevealController {
         };
 
         let switched = self.active_run.as_ref() != Some(id);
+        let mut deferred_started = false;
         if switched {
             self.active_run = Some(id.clone());
             self.manual_replay = false;
             self.pending_pb_check = None;
+            self.pending_review = None;
             match trigger {
                 F1RevealTrigger::Off => self.clock.snap_finished(),
-                F1RevealTrigger::Always => self.clock.reset(),
-                F1RevealTrigger::FirstTime => {
-                    if self.revealed_runs.insert(id.clone()) {
-                        self.clock.reset();
-                    } else {
+                F1RevealTrigger::Always => {
+                    if review_pending {
+                        self.pending_review = Some(id.clone());
                         self.clock.snap_finished();
+                    } else {
+                        self.clock.reset();
+                    }
+                }
+                F1RevealTrigger::FirstTime => {
+                    if self.revealed_runs.contains(id) {
+                        self.clock.snap_finished();
+                    } else if review_pending {
+                        self.pending_review = Some(id.clone());
+                        self.clock.snap_finished();
+                    } else {
+                        self.revealed_runs.insert(id.clone());
+                        self.clock.reset();
                     }
                 }
                 F1RevealTrigger::PbOnly => match is_pb {
@@ -717,18 +742,36 @@ impl F1RevealController {
             }
         } else {
             if trigger == F1RevealTrigger::Off && !self.manual_replay {
+                self.pending_review = None;
                 self.clock.snap_finished();
+            }
+            if self.pending_review.as_ref() == Some(id) && !review_pending {
+                self.pending_review = None;
+                match trigger {
+                    F1RevealTrigger::Always => {
+                        self.clock.reset();
+                        deferred_started = true;
+                    }
+                    F1RevealTrigger::FirstTime => {
+                        if self.revealed_runs.insert(id.clone()) {
+                            self.clock.reset();
+                            deferred_started = true;
+                        }
+                    }
+                    F1RevealTrigger::Off | F1RevealTrigger::PbOnly => {}
+                }
             }
             if self.pending_pb_check.as_ref() == Some(id) {
                 if let Some(pb) = is_pb {
                     self.pending_pb_check = None;
                     if pb && trigger == F1RevealTrigger::PbOnly {
                         self.clock.reset();
+                        deferred_started = true;
                     }
                 }
             }
         }
-        !self.clock.settled && (switched || was_settled)
+        !self.clock.settled && (switched || was_settled || deferred_started)
     }
 
     pub(crate) fn advance_and_sample(
@@ -1103,9 +1146,11 @@ pub(crate) fn paint_f1_broadcast_card(
         let full_alpha = clamp01((cell.expand_factor - 0.25) / 0.65);
         let label_center = Pos2::new(cell_rect.center().x, cell_rect.center().y - 1.5);
         let label_font = semibold_font(ui.ctx(), if compact { 9.0 } else { 10.5 });
+        let is_rolling = matches!(cell.stage, F1SectorStage::Rolling { .. });
+        let label_base = if is_rolling { F1_WHITE } else { cell.color };
 
         if short_alpha > 0.01 {
-            let c = palette::tint(cell.color, (short_alpha * 255.0).round() as u8);
+            let c = palette::tint(label_base, (short_alpha * 255.0).round() as u8);
             p.text(
                 label_center,
                 Align2::CENTER_CENTER,
@@ -1115,7 +1160,7 @@ pub(crate) fn paint_f1_broadcast_card(
             );
         }
         if full_alpha > 0.01 {
-            let c = palette::tint(cell.color, (full_alpha * 255.0).round() as u8);
+            let c = palette::tint(label_base, (full_alpha * 255.0).round() as u8);
             let cp = p.with_clip_rect(cell_rect);
             cp.text(
                 label_center,
@@ -1126,7 +1171,7 @@ pub(crate) fn paint_f1_broadcast_card(
             );
         }
 
-        // 底部 3px 进度细线
+        // 底部 3px 进度细线（进行中用主题强调色渐变扫光 + 柔和前沿，定格后用赛段判定色）
         let track = Rect::from_min_size(
             Pos2::new(cell_rect.left(), cell_rect.bottom() - 3.0),
             Vec2::new(cell_rect.width(), 3.0),
@@ -1134,14 +1179,16 @@ pub(crate) fn paint_f1_broadcast_card(
         p.rect_filled(
             track,
             Rounding::ZERO,
-            palette::tint(Color32::WHITE, 36),
+            palette::tint(Color32::WHITE, 26),
         );
         if cell.fill_frac > 0.001 {
-            let fill = Rect::from_min_size(
-                track.min,
-                Vec2::new(track.width() * cell.fill_frac.clamp(0.0, 1.0), 3.0),
-            );
-            p.rect_filled(fill, Rounding::ZERO, cell.color);
+            let fill_w = (track.width() * cell.fill_frac.clamp(0.0, 1.0)).max(0.0);
+            let fill = Rect::from_min_size(track.min, Vec2::new(fill_w, 3.0));
+            if is_rolling {
+                paint_rolling_bar_gradient(&p, fill, cell.color, 10.0, 0.85);
+            } else {
+                p.rect_filled(fill, Rounding::ZERO, cell.color);
+            }
         }
     }
 
@@ -1152,6 +1199,47 @@ pub(crate) fn paint_f1_broadcast_card(
     );
 
     replayed
+}
+
+/// 绘制滚表进行中的 F1 广播白渐变进度条（银白拖尾 + 亮白主体 + 纯白前沿）。
+pub(crate) fn paint_rolling_bar_gradient(
+    painter: &egui::Painter,
+    fill: Rect,
+    base: Color32,
+    tip_px: f32,
+    tip_white_mix: f32,
+) {
+    if fill.width() <= 0.5 || fill.height() <= 0.0 {
+        return;
+    }
+    let tail_col = palette::tint(base, 140);
+    let tip_col = mix_color(base, Color32::WHITE, tip_white_mix);
+    let tip_w = tip_px.clamp(0.0, fill.width());
+    let mid_x = (fill.right() - tip_w).clamp(fill.left(), fill.right());
+
+    let mut mesh = Mesh::default();
+    let add_quad = |mesh: &mut Mesh, x0: f32, x1: f32, c0: Color32, c1: Color32| {
+        if x1 - x0 <= 0.01 {
+            return;
+        }
+        let base_idx = mesh.vertices.len() as u32;
+        mesh.colored_vertex(Pos2::new(x0, fill.top()), c0);
+        mesh.colored_vertex(Pos2::new(x1, fill.top()), c1);
+        mesh.colored_vertex(Pos2::new(x1, fill.bottom()), c1);
+        mesh.colored_vertex(Pos2::new(x0, fill.bottom()), c0);
+        mesh.add_triangle(base_idx, base_idx + 1, base_idx + 2);
+        mesh.add_triangle(base_idx, base_idx + 2, base_idx + 3);
+    };
+    add_quad(&mut mesh, fill.left(), mid_x, tail_col, base);
+    let tip_start_col = if mid_x <= fill.left() + 0.01 {
+        mix_color(tail_col, base, 0.5)
+    } else {
+        base
+    };
+    add_quad(&mut mesh, mid_x, fill.right(), tip_start_col, tip_col);
+    if !mesh.vertices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
 }
 
 // ============================================================================
@@ -1319,25 +1407,25 @@ mod tests {
         let mut ctrl = F1RevealController::default();
         let initial = ctrl.clock;
         for _ in 0..100 {
-            assert!(!ctrl.sync_run(Some(&id), trigger, true, Some(true), false));
+            assert!(!ctrl.sync_run(Some(&id), trigger, true, Some(true), false, false));
             let f = ctrl.advance_and_sample(0.05, &inputs, 0.8, 0.35, mode, false);
             assert!(f.finished);
             assert_eq!(ctrl.clock, initial);
         }
         assert!(!ctrl.revealed_runs.contains(&id));
-        assert!(ctrl.sync_run(Some(&id), trigger, true, Some(true), true));
+        assert!(ctrl.sync_run(Some(&id), trigger, true, Some(true), false, true));
         let f = ctrl.advance_and_sample(0., &inputs, 0.8, 0.35, mode, true);
         assert!(!f.finished);
         assert_eq!(f.elapsed, 0.);
         let f = ctrl.advance_and_sample(0.05, &inputs, 0.8, 0.35, mode, true);
         let progress = f.elapsed;
         for _ in 0..100 {
-            ctrl.sync_run(Some(&id), trigger, true, Some(true), false);
+            ctrl.sync_run(Some(&id), trigger, true, Some(true), false, false);
             ctrl.advance_and_sample(0.05, &inputs, 0.8, 0.35, mode, false);
             assert_eq!(ctrl.clock.elapsed, progress);
             assert!(!ctrl.clock.settled);
         }
-        assert!(!ctrl.sync_run(Some(&id), trigger, true, Some(true), true));
+        assert!(!ctrl.sync_run(Some(&id), trigger, true, Some(true), false, true));
         let resumed = ctrl.advance_and_sample(0.05, &inputs, 0.8, 0.35, mode, true);
         assert!((resumed.elapsed - (progress + 0.05)).abs() < 1e-6);
         assert!(ctrl.revealed_runs.contains(&id));
@@ -1347,10 +1435,10 @@ mod tests {
     fn deferred_pb_cannot_start_while_unfocused() {
         let id = RunId::Official("pb-pending".into());
         let mut ctrl = F1RevealController::default();
-        assert!(!ctrl.sync_run(Some(&id), F1RevealTrigger::PbOnly, true, None, true));
-        assert!(!ctrl.sync_run(Some(&id), F1RevealTrigger::PbOnly, true, Some(true), false));
+        assert!(!ctrl.sync_run(Some(&id), F1RevealTrigger::PbOnly, true, None, false, true));
+        assert!(!ctrl.sync_run(Some(&id), F1RevealTrigger::PbOnly, true, Some(true), false, false));
         assert!(ctrl.clock.settled);
-        assert!(ctrl.sync_run(Some(&id), F1RevealTrigger::PbOnly, true, Some(true), true));
+        assert!(ctrl.sync_run(Some(&id), F1RevealTrigger::PbOnly, true, Some(true), false, true));
         assert!(!ctrl.clock.settled);
         assert_eq!(ctrl.clock.elapsed, 0.);
     }
@@ -1362,44 +1450,99 @@ mod tests {
 
         // Off
         let mut ctrl = F1RevealController::default();
-        ctrl.sync_run(Some(&a), F1RevealTrigger::Off, true, Some(true), true);
+        ctrl.sync_run(Some(&a), F1RevealTrigger::Off, true, Some(true), false, true);
         assert!(ctrl.clock.settled);
 
         // FirstTime: A plays once, B plays once, returning to A stays settled
         let mut ctrl = F1RevealController::default();
-        ctrl.sync_run(Some(&a), F1RevealTrigger::FirstTime, true, Some(false), true);
+        ctrl.sync_run(Some(&a), F1RevealTrigger::FirstTime, true, Some(false), false, true);
         assert!(!ctrl.clock.settled);
         ctrl.clock.snap_finished();
-        ctrl.sync_run(Some(&b), F1RevealTrigger::FirstTime, true, Some(false), true);
+        ctrl.sync_run(Some(&b), F1RevealTrigger::FirstTime, true, Some(false), false, true);
         assert!(!ctrl.clock.settled);
         ctrl.clock.snap_finished();
-        ctrl.sync_run(Some(&a), F1RevealTrigger::FirstTime, true, Some(false), true);
+        ctrl.sync_run(Some(&a), F1RevealTrigger::FirstTime, true, Some(false), false, true);
         assert!(ctrl.clock.settled);
 
         // PbOnly: non-PB skips, PB plays (including delayed None -> Some(true))
         let mut ctrl = F1RevealController::default();
-        ctrl.sync_run(Some(&a), F1RevealTrigger::PbOnly, true, Some(false), true);
+        ctrl.sync_run(Some(&a), F1RevealTrigger::PbOnly, true, Some(false), false, true);
         assert!(ctrl.clock.settled);
-        ctrl.sync_run(Some(&b), F1RevealTrigger::PbOnly, true, None, true);
+        ctrl.sync_run(Some(&b), F1RevealTrigger::PbOnly, true, None, false, true);
         assert!(ctrl.clock.settled);
-        ctrl.sync_run(Some(&b), F1RevealTrigger::PbOnly, true, Some(true), true);
+        ctrl.sync_run(Some(&b), F1RevealTrigger::PbOnly, true, Some(true), false, true);
         assert!(!ctrl.clock.settled);
 
         // Always: plays every switch, disabled animations override
         let mut ctrl = F1RevealController::default();
-        ctrl.sync_run(Some(&a), F1RevealTrigger::Always, true, Some(false), true);
+        ctrl.sync_run(Some(&a), F1RevealTrigger::Always, true, Some(false), false, true);
         assert!(!ctrl.clock.settled);
         ctrl.clock.snap_finished();
-        ctrl.sync_run(Some(&b), F1RevealTrigger::Always, true, Some(false), true);
+        ctrl.sync_run(Some(&b), F1RevealTrigger::Always, true, Some(false), false, true);
         assert!(!ctrl.clock.settled);
-        ctrl.sync_run(Some(&a), F1RevealTrigger::Always, false, Some(true), true);
+        ctrl.sync_run(Some(&a), F1RevealTrigger::Always, false, Some(true), false, true);
         assert!(ctrl.clock.settled);
 
         // Manual replay works even in Off mode
-        ctrl.sync_run(Some(&a), F1RevealTrigger::Off, true, Some(false), true);
+        ctrl.sync_run(Some(&a), F1RevealTrigger::Off, true, Some(false), false, true);
         ctrl.replay();
         assert!(!ctrl.clock.settled);
-        ctrl.sync_run(Some(&a), F1RevealTrigger::Off, true, Some(false), true);
+        ctrl.sync_run(Some(&a), F1RevealTrigger::Off, true, Some(false), false, true);
         assert!(!ctrl.clock.settled);
+    }
+
+    #[test]
+    fn rolling_sector_uses_f1_white_and_smoothly_settles() {
+        let inputs = sample_inputs();
+        let mode = F1SectorBarMode::Expand;
+        let tl = F1Timeline::new(0.32, 0.42, mode);
+        assert_eq!(rolling_bar_color(), F1_WHITE);
+
+        let roll_times = [
+            (0usize, tl.s1_roll_start + tl.safe_roll * 0.5),
+            (1usize, tl.s2_roll_start + tl.safe_roll * 0.55),
+            (2usize, tl.s3_roll_start + tl.safe_roll * 0.5),
+        ];
+        for (idx, elapsed) in roll_times {
+            let f = F1RevealClock { elapsed, settled: false }.sample(&inputs, &tl, mode);
+            assert!(matches!(f.sectors[idx].stage, F1SectorStage::Rolling { .. }));
+            assert_eq!(f.sectors[idx].color, F1_WHITE);
+            assert_eq!(f.theory_bar_color, F1_WHITE);
+        }
+
+        // Mid-snap on S1 hold smoothly interpolates between F1_WHITE and verdict color (Yellow)
+        let mid_hold = F1RevealClock {
+            elapsed: tl.s1_hold_start + SNAP_DUR * 0.4,
+            settled: false,
+        }
+        .sample(&inputs, &tl, mode);
+        let s0 = mid_hold.sectors[0];
+        assert!(matches!(s0.stage, F1SectorStage::Settled { snap } if snap > 0.0 && snap < 1.0));
+        assert_ne!(s0.color, F1_WHITE);
+        assert_ne!(s0.color, inputs.verdicts[0].color());
+    }
+
+    #[test]
+    fn first_time_and_always_defer_until_async_review_finishes() {
+        let a = RunId::Official("async-first".into());
+        let b = RunId::Official("async-always".into());
+
+        // FirstTime waits for review_pending to clear without consuming revealed_runs
+        let mut ctrl = F1RevealController::default();
+        assert!(!ctrl.sync_run(Some(&a), F1RevealTrigger::FirstTime, true, None, true, true));
+        assert!(ctrl.clock.settled);
+        assert!(!ctrl.revealed_runs.contains(&a));
+        assert!(ctrl.sync_run(Some(&a), F1RevealTrigger::FirstTime, true, Some(false), false, true));
+        assert!(!ctrl.clock.settled);
+        assert_eq!(ctrl.clock.elapsed, 0.0);
+        assert!(ctrl.revealed_runs.contains(&a));
+
+        // Always also defers while review_pending is true, then starts at t=0
+        let mut ctrl_always = F1RevealController::default();
+        assert!(!ctrl_always.sync_run(Some(&b), F1RevealTrigger::Always, true, None, true, true));
+        assert!(ctrl_always.clock.settled);
+        assert!(ctrl_always.sync_run(Some(&b), F1RevealTrigger::Always, true, Some(false), false, true));
+        assert!(!ctrl_always.clock.settled);
+        assert_eq!(ctrl_always.clock.elapsed, 0.0);
     }
 }

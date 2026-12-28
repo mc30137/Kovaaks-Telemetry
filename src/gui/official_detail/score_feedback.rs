@@ -9,7 +9,10 @@ use crate::gui::score_sectors::{
 };
 use crate::gui::{
     celebration::{CelebrationFrame, CelebrationMode, CelebrationThresholds, CelebrationTier},
-    f1_reveal::{mix_color, F1RevealFrame, F1SectorStage, F1_WHITE},
+    f1_reveal::{
+        cubic_bezier_ease_out, mix_color, paint_rolling_bar_gradient, rolling_bar_color,
+        F1RevealFrame, F1SectorStage,
+    },
     motion::{self, MotionTokens},
     theme::{semibold_font, type_scale, RichTextExt},
     widgets::{lerp_color, show_inset},
@@ -481,36 +484,40 @@ pub(super) fn dock(
                     .unwrap_or((tr(lang, "待比较", "Not rated"), palette::TEXT_SECONDARY))
             }
         };
+        let rolling_accent = rolling_bar_color();
         let (status, color) = match f1_stage {
             Some(F1SectorStage::Unstarted) => (tr(lang, "未揭晓", "Pending"), palette::TEXT_MUTED),
-            Some(F1SectorStage::Rolling { .. }) => (tr(lang, "结算中", "Rolling"), F1_WHITE),
+            Some(F1SectorStage::Rolling { .. }) => (tr(lang, "结算中", "Rolling"), rolling_accent),
             Some(F1SectorStage::Settled { snap }) => {
                 let (text, color) = settled();
-                (text, mix_color(F1_WHITE, color, snap))
+                (text, mix_color(rolling_accent, color, cubic_bezier_ease_out(snap)))
             }
             None => settled(),
         };
-        let bg = lerp_color(palette::BG_DOCK, palette::BG_RAISED, hover * 0.6);
+        let mut bg = lerp_color(palette::BG_DOCK, palette::BG_RAISED, hover * 0.6);
+        if matches!(f1_stage, Some(F1SectorStage::Rolling { .. })) {
+            bg = lerp_color(bg, rolling_accent, 0.03);
+        }
         p.rect_filled(rect, 0., lerp_color(bg, color, glow * 0.10));
         match f1_stage {
             Some(F1SectorStage::Unstarted) => {
                 p.rect_filled(
                     Rect::from_min_size(rect.min, vec2(cell, 3.)),
                     0.,
-                    palette::tint(egui::Color32::WHITE, 24),
+                    palette::tint(egui::Color32::WHITE, 22),
                 );
             }
             Some(F1SectorStage::Rolling { progress }) => {
                 p.rect_filled(
                     Rect::from_min_size(rect.min, vec2(cell, 3.)),
                     0.,
-                    palette::tint(egui::Color32::WHITE, 24),
+                    palette::tint(egui::Color32::WHITE, 22),
                 );
-                p.rect_filled(
-                    Rect::from_min_size(rect.min, vec2(cell * progress.clamp(0., 1.), 3.)),
-                    0.,
-                    F1_WHITE,
+                let fill = Rect::from_min_size(
+                    rect.min,
+                    vec2(cell * progress.clamp(0., 1.), 3.),
                 );
+                paint_rolling_bar_gradient(&p, fill, rolling_accent, 14.0, 0.85);
             }
             Some(F1SectorStage::Settled { .. }) => {
                 p.rect_filled(Rect::from_min_size(rect.min, vec2(cell, 3.)), 0., color);
@@ -581,7 +588,18 @@ pub(super) fn dock(
             ),
             vec2(tag_w, 16.),
         );
-        p.rect_filled(tag, 4., palette::tint(color, 24));
+        p.rect_filled(
+            tag,
+            4.,
+            palette::tint(
+                color,
+                if matches!(f1_stage, Some(F1SectorStage::Rolling { .. })) {
+                    26
+                } else {
+                    24
+                },
+            ),
+        );
         let size = 10. * ((tag_w - 5.) / text_w.max(1.)).clamp(0.2, 1.);
         p.text(
             tag.center(),
@@ -598,7 +616,7 @@ pub(super) fn dock(
                 } else {
                     "—".into()
                 },
-                F1_WHITE,
+                palette::TEXT_PRIMARY,
             ),
             _ => (
                 if s.observed {
@@ -638,17 +656,29 @@ pub(super) fn dock(
         let dim_cell = egui::Color32::from_rgb(44, 49, 61);
         for (j, point) in pace_cells(r, s).into_iter().enumerate() {
             let pace = point.filter(|p| p.insufficient.is_none()).and_then(|p| p.pace);
+            let target_col = pace.map_or(dim_cell, |v| pace_label(lang, v).1);
             let c = match f1_stage {
                 Some(F1SectorStage::Unstarted) => dim_cell,
                 Some(F1SectorStage::Rolling { progress }) => {
-                    let lit = (progress * 10.0).floor() as usize;
+                    let pos = progress.clamp(0., 1.) * 10.0;
+                    let lit = pos.floor() as usize;
+                    let frac = pos.fract();
                     if j < lit {
-                        palette::tint(egui::Color32::from_rgb(245, 247, 250), 115)
+                        palette::tint(rolling_accent, 145)
+                    } else if j == lit && lit < 10 {
+                        lerp_color(dim_cell, palette::tint(egui::Color32::WHITE, 225), frac)
                     } else {
                         dim_cell
                     }
                 }
-                _ => pace.map_or(dim_cell, |v| pace_label(lang, v).1),
+                Some(F1SectorStage::Settled { snap }) => {
+                    lerp_color(
+                        palette::tint(rolling_accent, 145),
+                        target_col,
+                        cubic_bezier_ease_out(snap),
+                    )
+                }
+                None => target_col,
             };
             let step = w / 10.;
             let bar = Rect::from_min_size(

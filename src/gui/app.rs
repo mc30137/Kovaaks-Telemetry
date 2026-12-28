@@ -2219,6 +2219,7 @@ impl KovaaksCoachApp {
                     self.settings.f1_reveal_trigger,
                     super::motion::animations_enabled(ctx),
                     f1_is_pb,
+                    self.history_shell.perf_curve.score_review_pending,
                     foreground,
                 );
                 let f1_score_known = review.is_some() || selected_official_row.as_ref().map_or_else(

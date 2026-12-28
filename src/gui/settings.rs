@@ -302,10 +302,10 @@ pub enum F1RevealTrigger {
 
 pub const MIN_F1_ROLL_SECS: f32 = 0.10;
 pub const MAX_F1_ROLL_SECS: f32 = 1.50;
-pub const DEFAULT_F1_ROLL_SECS: f32 = 0.20;
+pub const DEFAULT_F1_ROLL_SECS: f32 = 0.32;
 pub const MIN_F1_HOLD_SECS: f32 = 0.25;
 pub const MAX_F1_HOLD_SECS: f32 = 1.50;
-pub const DEFAULT_F1_HOLD_SECS: f32 = 0.55;
+pub const DEFAULT_F1_HOLD_SECS: f32 = 0.42;
 
 fn default_f1_roll_secs() -> f32 {
     DEFAULT_F1_ROLL_SECS
@@ -1675,8 +1675,8 @@ mod tests {
         let legacy: AppSettings = serde_json::from_str(r#"{"mouse_dpi":800}"#).unwrap();
         assert_eq!(legacy.f1_sector_bar_mode, F1SectorBarMode::Expand);
         assert_eq!(legacy.f1_reveal_trigger, F1RevealTrigger::FirstTime);
-        assert!((legacy.f1_roll_secs - 0.20).abs() < 1e-6);
-        assert!((legacy.f1_hold_secs - 0.55).abs() < 1e-6);
+        assert!((legacy.f1_roll_secs - DEFAULT_F1_ROLL_SECS).abs() < 1e-6);
+        assert!((legacy.f1_hold_secs - DEFAULT_F1_HOLD_SECS).abs() < 1e-6);
 
         // 兼容 snake_case 与 PascalCase 别名
         for (raw_mode, expected) in [
