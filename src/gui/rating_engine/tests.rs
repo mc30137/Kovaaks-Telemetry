@@ -398,7 +398,7 @@ fn shared_day_bootstrap_preserves_cross_map_correlation() {
             name,axis:StaticClick,mask:15,
             history:(0..4).map(|d|(d,vec![base;3])).collect(),
             current:(0..8).map(|d|{
-                let sign=if independent { (d as usize & (i+1)).count_ones()%2 == 0 } else { d%2==0 };
+                let sign=if independent { (d as usize & (i+1)).count_ones().is_multiple_of(2) } else { d%2==0 };
                 (4+d,vec![if sign {up}else{down};3])
             }).collect()
         }).collect()
