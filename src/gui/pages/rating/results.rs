@@ -73,7 +73,7 @@ pub(super) fn render_results(
             ui,
             &hero_title,
             Some(hero.title.as_str()),
-            Some((ins.mode_label.as_str(), palette::accent())),
+            Some((ins.mode_label.as_str(), rating_text_color(palette::accent()))),
             RATING_PAIR_BODY_HEIGHT,
             |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -94,7 +94,7 @@ pub(super) fn render_results(
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
                             for (text, col) in &hero.pills {
-                                render_mini_pill(ui, text, *col);
+                                crate::gui::widgets::render_wrapped_mini_pill(ui, text, rating_text_color(*col));
                             }
                         });
                     });

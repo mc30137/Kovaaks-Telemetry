@@ -726,6 +726,12 @@ fn audit_strong_hit_plant(
     }
     assert_eq!(counts.global_abstained, 0);
     let label = plant.label();
+    if plant.code == DiagnosisCode::SecondHalfAccuracyDrop {
+        assert!(
+            counts.tpr_primary * 100 >= runs * 78,
+            "strong half-drop sensitivity: {}/{}", counts.tpr_primary, runs
+        );
+    }
     println!("[MC] TPR {label}: {}", rate(counts.tpr_primary, runs));
     counts.print(
         "legacy_strong",
@@ -1077,7 +1083,7 @@ impl CalibrationCounts {
             println!("[TOPIC] model={name} shots={n} seed={seed_label} topic={topic} all={} nonglobal={}",
                 rate(k,m), rate(k,m-self.global_abstained));
         }
-        if n == 100 && !matches!(model, NullModel::Independent) {
+        if n == 100 {
             let keys: BTreeSet<_> = self
                 .codes_pre
                 .keys()
@@ -1175,7 +1181,66 @@ fn whole_session_null_calibration() {
             );
             pool.print(model, n, "pooled");
             check_fwer_reference_envelope(model, n, &pool);
+            if n == 100 {
+                // 严于历史回归包络。候选含次要问题，不能靠降级排名通过。
+                assert!(pool.issue_pre <= 36, "{model:?}: >12% Any-Issue");
+            }
         }
+    }
+}
+
+#[test]
+fn markov_holdout_calibration() {
+    let mut counts = CalibrationCounts::default();
+    for seed in [137, 211, 307] {
+        for trial in 0..RUNS_PER_SEED {
+            let (report, hits) = calibration_trial(NullModel::StreakyMarkov, seed, 100, trial);
+            counts.observe(&report, 100, hits);
+        }
+    }
+    counts.check_invariants(100);
+    counts.print(NullModel::StreakyMarkov, 100, "holdout");
+    assert_eq!(counts.runs, 300);
+    assert!(counts.issue_pre <= 36);
+}
+
+#[test]
+fn angle_mix_null_calibration() {
+    // Equal overall difficulty. Shift the proportion of hard targets between halves
+    // only in the dense case. Same hit law conditional on angle in both halves.
+    for (domain, name, easy_per_half) in [
+        (5, "balanced", [25, 25]),
+        (6, "dense", [40, 10]),
+    ] {
+        let mut counts = CalibrationCounts::default();
+        for seed in AUDIT_SEEDS {
+            for trial in 0..RUNS_PER_SEED {
+                let mut rng = Rng(trial_seed(seed, domain, 100, trial, 0));
+                let mut shots = gen_null_static_shots(&mut rng, 100);
+                for (i, s) in shots.iter_mut().enumerate() {
+                    let k = i % 50;
+                    let easy = easy_per_half[i / 50];
+                    let hard = (k + 1) * easy / 50 == k * easy / 50;
+                    s.t_ms = (i as f64 + 0.5) * 600.0;
+                    s.flick_angle_deg = if easy_per_half[0] == easy_per_half[1] {
+                        if hard { 24. } else { 6. }
+                    } else {
+                        12. + f32::from(hard) + rng.next_f64() as f32
+                    };
+                    s.is_hit = rng.next_f64() < if hard { 0.81 } else { 0.99 };
+                }
+                let cur = build_click_run("2026-12-21T00:00:00Z", 33.2, shots, None);
+                let history = prior_reports(NullModel::Independent, seed, domain, 100, trial);
+                let report = diagnose_with_independent_priors(&cur, &history);
+                let hits = cur.shot_events.iter().filter(|s| s.is_hit).count();
+                counts.observe(&report, 100, hits);
+            }
+        }
+        counts.check_invariants(100);
+        println!("[ANGLE] {name} any={} codes={:?}",
+            rate(counts.issue_pre, counts.runs), counts.codes_pre);
+        assert_eq!(counts.runs, 300);
+        assert!(counts.issue_pre <= 36);
     }
 }
 

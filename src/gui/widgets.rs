@@ -1077,6 +1077,18 @@ fn render_section_card_with_badge_impl(
     })
 }
 
+/// horizontal_wrapped 内先测量整枚徽章。Frame 内部的 Extend 标签无法替父级换行。
+pub(crate) fn render_wrapped_mini_pill(ui: &mut Ui, text: &str, color: Color32) {
+    let label = WidgetText::from(RichText::new(text).size(type_scale::FOOTNOTE).bold())
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Body);
+    if ui.available_size_before_wrap().x < label.size().x + 2. * PILL_PAD_X {
+        ui.end_row();
+    }
+    render_mini_pill(ui, text, color);
+}
+
+const PILL_PAD_X: f32 = 7.0;
+
 /// 渲染一枚小徽章，返回其 [`egui::Response`] 以便调用方追加 `on_hover_text` 说明。
 ///
 /// 文字使用语义色，背景使用同色薄底。
@@ -1086,7 +1098,7 @@ pub(crate) fn render_mini_pill(ui: &mut egui::Ui, text: &str, color: Color32) ->
         .fill(bg)
         .stroke(Stroke::NONE)
         .rounding(Rounding::same(9.0))
-        .inner_margin(Margin::symmetric(7.0, 2.0))
+        .inner_margin(Margin::symmetric(PILL_PAD_X, 2.0))
         .show(ui, |ui| {
             ui.add(
                 egui::Label::new(

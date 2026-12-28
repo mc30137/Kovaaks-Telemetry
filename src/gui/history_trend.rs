@@ -539,9 +539,6 @@ pub(crate) fn render_trend_strip(
 
 pub(super) fn trend_options(ui: &mut egui::Ui, lang: UiLang, state: &mut HistoryShellState) {
     let mut action = None;
-    if ui.available_size_before_wrap().x < 105. {
-        ui.end_row();
-    }
     render_date_range_switcher(ui, lang, state.trend_date_range, &mut action);
     render_ma_toggle_chip(ui, lang, state.trend_show_ma, &mut action);
     match action {
@@ -641,6 +638,9 @@ fn render_header(
             ui.label(RichText::new(tr(lang, "同项目近期趋势", "Scenario Trend")).size(type_scale::CAPTION).bold().color(palette::TEXT_PRIMARY));
             render_date_range_switcher(ui, lang, state.trend_date_range, action_out);
             render_ma_toggle_chip(ui, lang, state.trend_show_ma, action_out);
+            if ui.available_width() < 560.0 {
+                ui.end_row();
+            }
         }
         legend_item_with_tip(
             ui,
@@ -731,55 +731,61 @@ fn render_date_range_switcher(
     selected: HistoryTrendDateRange,
     action_out: &mut Option<HistoryShellAction>,
 ) {
+    let gap = 2.0;
+    let items = [
+        (
+            HistoryTrendDateRange::Last30Days,
+            tr(lang, "30天", "30D"),
+            tr(
+                lang,
+                "仅显示最近 30 天（含今日）的同项目趋势",
+                "Show runs from the last 30 days (including today)",
+            ),
+        ),
+        (
+            HistoryTrendDateRange::All,
+            tr(lang, "全部", "All"),
+            tr(
+                lang,
+                "显示全部历史日期的同项目趋势",
+                "Show all historical runs for this scenario",
+            ),
+        ),
+    ]
+    .map(|(range, label, tip)| {
+        let text = RichText::new(label)
+            .size(type_scale::CAPTION)
+            .bold()
+            .color(if selected == range {
+                palette::TEXT_PRIMARY
+            } else {
+                palette::TEXT_MUTED
+            });
+        let galley = egui::WidgetText::from(text).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        );
+        (range, galley, tip)
+    });
+    let width = items
+        .iter()
+        .map(|(_, g, _)| g.size().x + 2.0 * ui.spacing().button_padding.x)
+        .sum::<f32>()
+        + (items.len() - 1) as f32 * gap;
+    // Frame 内部的子布局无法让父级换行，提前为两段和左右内边距留出空间。
+    let margin = Margin::symmetric(2.0, 1.0);
+    if ui.available_size_before_wrap().x < width + margin.sum().x {
+        ui.end_row();
+    }
     egui::Frame::none()
         .fill(palette::BG_CARD_ALT)
         .stroke(Stroke::new(1.0, palette::BORDER))
         .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(2.0, 1.0))
+        .inner_margin(margin)
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
-            let items = [
-                (
-                    HistoryTrendDateRange::Last30Days,
-                    tr(lang, "30天", "30D"),
-                    tr(
-                        lang,
-                        "仅显示最近 30 天（含今日）的同项目趋势",
-                        "Show runs from the last 30 days (including today)",
-                    ),
-                ),
-                (
-                    HistoryTrendDateRange::All,
-                    tr(lang, "全部", "All"),
-                    tr(
-                        lang,
-                        "显示全部历史日期的同项目趋势",
-                        "Show all historical runs for this scenario",
-                    ),
-                ),
-            ]
-            .map(|(range, label, tip)| {
-                let text = RichText::new(label)
-                    .size(type_scale::CAPTION)
-                    .bold()
-                    .color(if selected == range {
-                        palette::TEXT_PRIMARY
-                    } else {
-                        palette::TEXT_MUTED
-                    });
-                let galley = egui::WidgetText::from(text).into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Extend),
-                    f32::INFINITY,
-                    egui::TextStyle::Button,
-                );
-                (range, galley, tip)
-            });
-            let width = items
-                .iter()
-                .map(|(_, g, _)| g.size().x + 2.0 * ui.spacing().button_padding.x)
-                .sum::<f32>()
-                + (items.len() - 1) as f32 * ui.spacing().item_spacing.x;
+            ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(width, ui.spacing().interact_size.y),
                 Layout::left_to_right(Align::Center),
@@ -887,7 +893,7 @@ fn build_legend_job(glyph: &str, color: Color32, text: &str) -> egui::text::Layo
         3.0,
         egui::TextFormat {
             font_id: FontId::proportional(type_scale::FOOTNOTE),
-            color: palette::TEXT_MUTED,
+            color: palette::TEXT_SECONDARY,
             ..Default::default()
         },
     );
@@ -1599,6 +1605,76 @@ mod tests {
     use crate::gui::theme::configure_visuals_and_fonts;
     use eframe::egui::Rect;
     use std::path::PathBuf;
+
+    #[test]
+    fn w3_narrow_trend_header_keeps_legends_and_range_in_sync() {
+        let mut rows = mixed_rows();
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.date_day = crate::gui::pages::format_day_key(if i == 0 { 60 } else { 100 });
+        }
+        for pixels in [720., 840., 960.] {
+            for lang in [UiLang::Zh, UiLang::En] {
+                let ctx = egui::Context::default();
+                configure_visuals_and_fonts(&ctx);
+                let scale = crate::gui::settings::apply_ui_font_scale_for_test(&ctx, 1.35);
+                let size = Vec2::new(pixels / scale - 88., 360.);
+                let mut state = HistoryShellState {
+                    stage_mode: HistoryStageMode::Trend,
+                    ..Default::default()
+                };
+                let frame = |events, state: &mut HistoryShellState| {
+                    ctx.run(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        events,
+                        ..Default::default()
+                    }, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                super::super::render_history_top_controls(ui, lang, state, false, false);
+                            });
+                            let series = trend_series(&rows, scen(), true, state.trend_date_range, 100);
+                            render_header(ui, lang, &series, state, &mut None);
+                        });
+                    })
+                };
+                let _ = frame(vec![], &mut state);
+                for (target, expected, count) in [
+                    (tr(lang, "30天", "30D"), HistoryTrendDateRange::Last30Days, 4),
+                    (tr(lang, "全部", "All"), HistoryTrendDateRange::All, 5),
+                ] {
+                    let out = frame(vec![], &mut state);
+                    let pos = out.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == target =>
+                            Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+                        _ => None,
+                    }).expect("date range button");
+                    let click = |pressed| egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+                    };
+                    let _ = frame(vec![egui::Event::PointerMoved(pos), click(true)], &mut state);
+                    let _ = frame(vec![click(false)], &mut state);
+                    assert_eq!(state.trend_date_range, expected);
+                    let out = frame(vec![], &mut state);
+                    let mut texts = Vec::new();
+                    for s in &out.shapes {
+                        if let egui::Shape::Text(t) = &s.shape {
+                            let rect = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                            let text = t.galley.text();
+                            assert!(s.clip_rect.expand(1.).contains_rect(rect), "{text} {rect:?} vs {:?}", s.clip_rect);
+                            assert!(rect.right() <= size.x && t.galley.rows.len() == 1, "{text}: {rect:?}");
+                            texts.push(text);
+                        }
+                    }
+                    for item in [tr(lang, "完整采集", "Complete"), tr(lang, "官方历史", "Official"),
+                        tr(lang, "PB 节点", "PB Peak"), tr(lang, "滚动均值", "Avg Line")] {
+                        assert!(texts.iter().any(|t| t.ends_with(item)), "{texts:?}");
+                    }
+                    let total = format!("{count} {}", tr(lang, "局可绘", "plotted"));
+                    assert!(texts.iter().any(|t| t.contains(&total)), "{texts:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn headless_trend_header_never_overlaps_or_splits_legends_on_narrow_width() {

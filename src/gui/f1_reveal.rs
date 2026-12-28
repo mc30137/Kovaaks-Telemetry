@@ -1146,8 +1146,11 @@ pub(crate) fn paint_f1_broadcast_card(
         let full_alpha = clamp01((cell.expand_factor - 0.25) / 0.65);
         let label_center = Pos2::new(cell_rect.center().x, cell_rect.center().y - 1.5);
         let label_font = semibold_font(ui.ctx(), if compact { 9.0 } else { 10.5 });
-        let is_rolling = matches!(cell.stage, F1SectorStage::Rolling { .. });
-        let label_base = if is_rolling { F1_WHITE } else { cell.color };
+        let label_base = match cell.stage {
+            F1SectorStage::Rolling { .. } => F1_WHITE,
+            F1SectorStage::Unstarted => palette::TEXT_SECONDARY,
+            F1SectorStage::Settled { .. } => cell.color,
+        };
 
         if short_alpha > 0.01 {
             let c = palette::tint(label_base, (short_alpha * 255.0).round() as u8);
@@ -1171,7 +1174,7 @@ pub(crate) fn paint_f1_broadcast_card(
             );
         }
 
-        // 底部 3px 进度细线（进行中用主题强调色渐变扫光 + 柔和前沿，定格后用赛段判定色）
+        // 底部 3px 进度细线（进行中用广播白扫光，定格后用赛段判定色）
         let track = Rect::from_min_size(
             Pos2::new(cell_rect.left(), cell_rect.bottom() - 3.0),
             Vec2::new(cell_rect.width(), 3.0),
@@ -1184,7 +1187,7 @@ pub(crate) fn paint_f1_broadcast_card(
         if cell.fill_frac > 0.001 {
             let fill_w = (track.width() * cell.fill_frac.clamp(0.0, 1.0)).max(0.0);
             let fill = Rect::from_min_size(track.min, Vec2::new(fill_w, 3.0));
-            if is_rolling {
+            if matches!(cell.stage, F1SectorStage::Rolling { .. }) {
                 paint_rolling_bar_gradient(&p, fill, cell.color, 10.0, 0.85);
             } else {
                 p.rect_filled(fill, Rounding::ZERO, cell.color);

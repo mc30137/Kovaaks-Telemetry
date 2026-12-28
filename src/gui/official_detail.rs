@@ -3493,16 +3493,28 @@ mod tests {
     #[test]
     #[ignore = "Manual offline PNGs under target/qa_f1_reveal"]
     fn render_f1_reveal_visual_check() {
+        use crate::gui::settings::{apply_accent_preset, AppSettings};
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/qa_f1_reveal");
+        let size = Vec2::new(1040.0, 660.0);
+        for (name, rolling) in [
+            ("f1_reveal_rolls2_zh.png", true),
+            ("f1_reveal_settled_zh.png", false),
+        ] {
+            let ctx = egui::Context::default();
+            apply_accent_preset(&AppSettings::default());
+            configure_visuals_and_fonts(&ctx);
+            let out = f1_visual_frame(&ctx, size, rolling);
+            crate::gui::screenshot::render_to_png(&ctx, out, size, 1., palette::BG_ROOT, &dir.join(name)).unwrap();
+        }
+    }
+
+    pub(crate) fn f1_visual_frame(ctx: &egui::Context, size: Vec2, rolling: bool) -> egui::FullOutput {
         use crate::gui::f1_reveal::{
-            paint_f1_broadcast_card, F1CardMeta, F1RevealClock, F1RevealInputs, F1Timeline,
-            F1Verdict,
+            F1RevealClock, F1RevealInputs, F1RevealPhase, F1Timeline, F1Verdict, F1_WHITE,
         };
         use crate::gui::score_sectors::Pace;
-        use crate::gui::screenshot::capture;
-        use crate::gui::settings::{apply_accent_preset, AccentPreset, AppSettings, F1SectorBarMode};
-
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/qa_f1_reveal");
-        std::fs::create_dir_all(&dir).unwrap();
+        use crate::gui::settings::F1SectorBarMode;
 
         let mut review = sample_score_review();
         review.prior = 46;
@@ -3566,69 +3578,67 @@ mod tests {
             verdicts: [F1Verdict::Green, F1Verdict::Purple, F1Verdict::Purple],
         };
         let tl = F1Timeline::new(0.32, 0.42, F1SectorBarMode::Expand);
-        let size = Vec2::new(1040.0, 660.0);
-
-        for (name, clock) in [
-            (
-                "f1_reveal_rolls2_zh.png",
-                F1RevealClock {
-                    elapsed: tl.s2_roll_start + tl.safe_roll * 0.55,
-                    settled: false,
-                },
-            ),
-            ("f1_reveal_settled_zh.png", F1RevealClock::default()),
-        ] {
-            let f1_frame = clock.sample(&inputs, &tl, F1SectorBarMode::Expand);
-            let f1_meta = F1CardMeta {
-                rank: Some(4),
-                rank_total: Some(47),
-                scenario_name: "1wall 6targets small",
-                duration_sec: Some(60.0),
-                pb_score: Some(876.2),
-                score_known: true,
-                can_replay: true,
-            };
-            let ctx = egui::Context::default();
-            apply_accent_preset(&AppSettings {
-                accent_preset: AccentPreset::AppleBlue,
-                ..Default::default()
-            });
-            configure_visuals_and_fonts(&ctx);
-            motion::sync_context_config(&ctx, false);
-            let mut state = PerfCurveUiState::default();
-            let out_path = dir.join(name);
-            capture(&ctx, size, palette::BG_ROOT, &out_path, |ctx| {
-                egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::none()
-                            .fill(palette::BG_ROOT)
-                            .inner_margin(egui::Margin::symmetric(16.0, 14.0)),
-                    )
-                    .show(ctx, |ui| {
-                        ui.allocate_ui(Vec2::new(340.0, 140.0), |ui| {
-                            let _ = paint_f1_broadcast_card(ui, UiLang::Zh, &f1_meta, &f1_frame, false);
-                        });
-                        ui.add_space(12.0);
-                        render_metrics(
-                            ui,
-                            UiLang::Zh,
-                            &row,
-                            &mut state,
-                            MetricsContext {
-                                perf_result: Some(&perf),
-                                review: Some(&review),
-                                f1_reveal: Some(&f1_frame),
-                                ..Default::default()
-                            },
-                            &mut None,
-                        );
-                    });
-            })
-            .unwrap();
+        let clock = if rolling {
+            F1RevealClock {
+                elapsed: tl.s2_roll_start + tl.safe_roll * 0.55,
+                settled: false,
+            }
+        } else {
+            F1RevealClock::default()
+        };
+        let f1_frame = clock.sample(&inputs, &tl, F1SectorBarMode::Expand);
+        if rolling {
+            assert_eq!(f1_frame.phase, F1RevealPhase::RollS2);
+            assert_eq!(f1_frame.sectors[1].color, F1_WHITE);
+            assert_eq!(f1_frame.theory_bar_color, F1_WHITE);
         }
+        let f1_meta = F1CardMeta {
+            rank: Some(4),
+            rank_total: Some(47),
+            scenario_name: "1wall 6targets small",
+            duration_sec: Some(60.0),
+            pb_score: Some(876.2),
+            score_known: true,
+            can_replay: true,
+        };
+        motion::sync_context_config(ctx, false);
+        let mut state = PerfCurveUiState::default();
+        ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::none()
+                        .fill(palette::BG_ROOT)
+                        .inner_margin(egui::Margin::symmetric(16.0, 14.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.allocate_ui(Vec2::new(340.0, 140.0), |ui| {
+                        let _ = paint_f1_broadcast_card(ui, UiLang::Zh, &f1_meta, &f1_frame, false);
+                    });
+                    ui.add_space(12.0);
+                    render_metrics(
+                        ui,
+                        UiLang::Zh,
+                        &row,
+                        &mut state,
+                        MetricsContext {
+                            perf_result: Some(&perf),
+                            review: Some(&review),
+                            f1_reveal: Some(&f1_frame),
+                            ..Default::default()
+                        },
+                        &mut None,
+                    );
+                });
+        })
     }
 
 }
+
+#[cfg(test)]
+pub(crate) use tests::f1_visual_frame;
 
 #[cfg(test)]
 mod count_corpus_tests;

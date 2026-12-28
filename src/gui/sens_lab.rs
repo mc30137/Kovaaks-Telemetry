@@ -631,7 +631,7 @@ pub(crate) fn render_sens_lab_page(
                         ui.label(
                             RichText::new(tr(
                                 lang,
-                                "灵敏度教练 · Sensitivity Coach",
+                                if ui.available_width() < 320.0 { "灵敏度教练" } else { "灵敏度教练 · Sensitivity Coach" },
                                 "Sensitivity Coach",
                             ))
                             .size(21.0)
@@ -639,8 +639,7 @@ pub(crate) fn render_sens_lab_page(
                             .color(palette::TEXT_PRIMARY),
                         );
                         help_marker(ui, lang, crate::gui::glossary::texts::SENS_GATING);
-                        ui.add_space(4.0);
-                        crate::gui::widgets::render_mini_pill(
+                        crate::gui::widgets::render_wrapped_mini_pill(
                             ui,
                             tr(
                                 lang,
