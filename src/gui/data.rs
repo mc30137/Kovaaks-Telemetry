@@ -459,14 +459,110 @@ struct LightTargetSwitching {
 // 历史目录扫描、时间戳归一化与统计口径判定
 // ============================================================================
 
+const REPLAY_SUFFIX: &str = ".replay.json";
+
+fn replay_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().last_chunk::<{ REPLAY_SUFFIX.len() }>()
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(REPLAY_SUFFIX.as_bytes()))
+}
+
 // 与 coach_export/ledger.rs 一致。旧报告没有固定前缀、日期目录或版本号。
 fn is_report_candidate(path: &Path) -> bool {
     let Some(name) = path.file_name() else { return false };
-    const REPLAY: &[u8] = b".replay.json";
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
         && !name.eq_ignore_ascii_case("manifest.json")
-        && !name.as_encoded_bytes().last_chunk::<{ REPLAY.len() }>()
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(REPLAY))
+        && !replay_name(name)
+}
+
+/// 只在一次扫描/合并内有效。不能随主报告命中缓存，侧车可独立创建或删除。
+#[derive(Default)]
+pub(crate) struct ReplaySnapshot {
+    dirs: HashMap<std::ffi::OsString, ReplayDirectory>,
+    scratch: String,
+    #[cfg(test)]
+    fallback_probes: usize,
+}
+
+#[derive(Default)]
+struct ReplayDirectory {
+    // ASCII 折叠仅用于筛选候选。拼写不完全相同仍由文件系统裁决大小写。
+    files: HashMap<String, String>,
+    non_ascii: bool,
+    incomplete: bool,
+}
+
+impl ReplayDirectory {
+    fn observe(&mut self, entry: &fs::DirEntry, name: &std::ffi::OsStr) {
+        if !replay_name(name) {
+            return;
+        }
+        let Some(name) = name.to_str() else {
+            self.incomplete = true;
+            return;
+        };
+        // DirEntry 不跟随链接，原来的 Path::is_file 会跟随。未知类型也回退。
+        let Ok(kind) = entry.file_type() else {
+            self.incomplete = true;
+            return;
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if !entry.metadata().is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0) {
+                self.incomplete = true;
+                return;
+            }
+        }
+        if kind.is_file() {
+            self.non_ascii |= !name.is_ascii();
+            self.files.insert(name.to_ascii_lowercase(), name.to_owned());
+        } else if !kind.is_dir() {
+            self.incomplete = true;
+        }
+    }
+
+    fn read(parent: &Path) -> Self {
+        let mut dir = Self::default();
+        if let Ok(entries) = fs::read_dir(parent) {
+            for item in entries {
+                let Ok(entry) = item else { dir.incomplete = true; break };
+                dir.observe(&entry, &entry.file_name());
+            }
+        } else {
+            dir.incomplete = true;
+        }
+        dir
+    }
+}
+
+impl ReplaySnapshot {
+    pub(super) fn has_companion(&mut self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else { return false };
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return false };
+        let key = parent.as_os_str();
+        let dir = match self.dirs.get(key) {
+            Some(dir) => dir,
+            None => self.dirs.entry(key.to_owned()).or_insert_with(|| ReplayDirectory::read(parent)),
+        };
+        if !dir.incomplete {
+            if dir.files.is_empty() {
+                return false;
+            }
+            self.scratch.clear();
+            self.scratch.push_str(stem);
+            self.scratch.push_str(REPLAY_SUFFIX);
+            self.scratch.make_ascii_lowercase();
+            match dir.files.get(&self.scratch) {
+                Some(name) if name.strip_suffix(REPLAY_SUFFIX) == Some(stem) => return true,
+                None if !dir.non_ascii && stem.is_ascii() => return false,
+                _ => {}
+            }
+        }
+        #[cfg(test)]
+        { self.fallback_probes += 1; }
+        parent.join(format!("{stem}{REPLAY_SUFFIX}")).is_file()
+    }
 }
 
 type FileChange = (u128, SystemTime);
@@ -539,15 +635,22 @@ fn directory_changes(root: &Path) -> HashMap<std::ffi::OsString, FileChange> {
 fn visit_session_files(
     root: &Path,
     descend: bool,
-    cached: bool,
+    mut replays: Option<&mut ReplaySnapshot>,
     visit: &mut impl FnMut(PathBuf, ReportStamp),
 ) {
     let Ok(entries) = fs::read_dir(root) else { return };
+    let mut directory = ReplayDirectory::default();
     #[cfg(windows)]
     let mut changes = None;
-    for entry in entries.flatten() {
+    for item in entries {
+        let Ok(entry) = item else { directory.incomplete = true; continue };
         let path = entry.path();
         let candidate = is_report_candidate(&path);
+        if !candidate && replays.is_some() {
+            if let Some(name) = path.file_name() {
+                directory.observe(&entry, name);
+            }
+        }
         if !candidate && (!descend || entry.file_type().is_ok_and(|kind| kind.is_file())) {
             continue;
         }
@@ -559,10 +662,10 @@ fn visit_session_files(
             meta = target;
         }
         if descend && meta.is_dir() {
-            visit_session_files(&path, false, cached, visit);
+            visit_session_files(&path, false, replays.as_deref_mut(), visit);
         } else if meta.is_file() && candidate {
             #[cfg(windows)]
-            let change = if cached && !link {
+            let change = if replays.is_some() && !link {
                 changes.get_or_insert_with(|| directory_changes(root))
                     .get(path.file_name().unwrap()).copied()
             } else { None };
@@ -583,6 +686,9 @@ fn visit_session_files(
                 change,
             });
         }
+    }
+    if let Some(snapshot) = replays {
+        snapshot.dirs.insert(root.as_os_str().to_owned(), directory);
     }
 }
 
@@ -629,7 +735,13 @@ pub(crate) struct SessionScanCache {
 }
 
 impl SessionScanCache {
-    pub(crate) fn refresh(&mut self, root: &Path, save_dir: &Path, sessions: &mut Vec<SessionSummaryEntry>) {
+    pub(crate) fn refresh(
+        &mut self,
+        root: &Path,
+        save_dir: &Path,
+        sessions: &mut Vec<SessionSummaryEntry>,
+    ) -> ReplaySnapshot {
+        let mut replays = ReplaySnapshot::default();
         let now = SystemTime::now();
         let mut old: Vec<_> = std::mem::take(sessions).into_iter().map(Some).collect();
         let previous = std::mem::take(&mut self.reports);
@@ -640,7 +752,7 @@ impl SessionScanCache {
 
         let mut scan = |dir: &Path| {
             let before = sessions.len();
-            visit_session_files(dir, true, true, &mut |path, stamp| {
+            visit_session_files(dir, true, Some(&mut replays), &mut |path, stamp| {
                 let settled = stamp.settled(now);
                 let hit = previous.get(&path)
                     .filter(|c| settled && c.settled && c.stamp == stamp)
@@ -689,6 +801,7 @@ impl SessionScanCache {
         for (position, entry) in sessions.iter().enumerate() {
             self.reports.get_mut(&entry.path).unwrap().position = position;
         }
+        replays
     }
 
     /// 顺序、完整路径、枚举属性和报告内容均参与失效。签名仅用于本进程的代际比较。
@@ -2478,7 +2591,7 @@ pub(crate) fn load_and_aggregate_same_scenario(
 // 测试用无状态冷扫入口，用于对照增量扫描结果。
 #[cfg(test)]
 pub(crate) fn scan_sessions_recursive_one_level(root: &Path, out: &mut Vec<SessionSummaryEntry>) {
-    visit_session_files(root, true, false, &mut |path, stamp| {
+    visit_session_files(root, true, None, &mut |path, stamp| {
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Some(item) = parse_session_header(&path, &raw, stamp.modified) {
                 out.push(item);
@@ -2496,6 +2609,29 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w5_directory_batch_avoids_per_run_probes_and_rechecks_uncertain_paths() {
+        let tmp = crate::temp_util::StagingTempDir::with_prefix("kt-replay-batch-").unwrap();
+        let root = tmp.path();
+        let mut snapshot = ReplaySnapshot::default();
+        for d in 0..100 {
+            let dir = root.join(d.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("run_0.replay.json"), b"broken").unwrap();
+            for i in 0..100 {
+                let path = dir.join(format!("run_{i}.json"));
+                assert_eq!(snapshot.has_companion(&path), i == 0);
+            }
+        }
+        assert_eq!(snapshot.dirs.len(), 100);
+        assert_eq!(snapshot.fallback_probes, 0);
+        let dir = root.join("0");
+        snapshot.dirs.get_mut(dir.as_os_str()).unwrap().incomplete = true;
+        assert!(snapshot.has_companion(&dir.join("run_0.json")));
+        assert!(!snapshot.has_companion(&dir.join("run_1.json")));
+        assert_eq!(snapshot.fallback_probes, 2);
+    }
 
     /// 旧存档场景名回填：Tile / Cube / Box 必须识别为方块，SmoothBot 识别为胶囊，
     /// 1wall 系列是 Spheroid 靶，不得识别为方块；未知场景返回 None。

@@ -3910,6 +3910,108 @@ fn tray_no_activate_wake_keeps_wave4f_first_time_reveal_suspended() {
 }
 
 #[test]
+fn w5_refresh_reconciles_selection_and_invalidates_history() {
+    let tmp = crate::temp_util::StagingTempDir::with_prefix("kt-history-w5-").unwrap();
+    let root = tmp.path();
+    let sessions = root.join("sessions");
+    let nested = sessions.join("day");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir(root.join("stats")).unwrap();
+    let settings = AppSettings {
+        include_official_history: false,
+        onboarding_completed: true,
+        kovaaks_game_dir: root.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    save_app_settings(root, &settings).unwrap();
+    let shared = Arc::new(Mutex::new(AppSharedState {
+        data_root: root.to_owned(),
+        ..Default::default()
+    }));
+    let path = b7_write_session(&nested, "Pasu", 81., false);
+    let mut app = KovaaksCoachApp::new_with_ctx(&egui::Context::default(), shared, sessions.clone());
+    let id = RunId::Telemetry(path.clone());
+    let sidecar = path.with_extension("replay.json");
+    let check = |app: &KovaaksCoachApp, replay: bool| {
+        let row = app.history_shell.index.find(&app.history_rows, &id).unwrap();
+        assert_eq!(row.evidence.has_replay_sidecar, replay);
+        assert_eq!(row.capabilities.replay_3d.is_ok(), replay);
+        assert_eq!(app.history_shell.selected_run_id.as_ref(), Some(&id));
+        assert_eq!(app.history_shell.active_scenario_key.as_deref(), Some("pasu"));
+        assert!(app.sector_bests.is_empty() && app.score_sectors.is_empty());
+    };
+    check(&app, false);
+    let initial = app.history_rows.as_ptr();
+    app.history_shell.selected_run_id = Some(RunId::Official("gone".into()));
+    app.history_shell.active_scenario_key = None;
+    app.refresh_sessions();
+    assert_eq!(app.history_rows.as_ptr(), initial, "热刷新应复用行，仍需修复选中状态");
+    check(&app, false);
+    let sig = app.sessions_index_signature;
+    fs::write(&sidecar, b"{").unwrap();
+    app.refresh_sessions();
+    assert_eq!(app.sessions_index_signature, sig);
+    check(&app, true);
+    fs::remove_file(&sidecar).unwrap();
+    app.refresh_sessions();
+    check(&app, false);
+    fs::write(&sidecar, b"{}").unwrap();
+    app.rebuild_history_rows();
+    check(&app, true);
+    fs::remove_file(&sidecar).unwrap();
+    app.rebuild_history_rows();
+    check(&app, false);
+
+    app.telemetry_only_snapshot = Some((false, today_days_local() - 1));
+    let before_midnight = app.history_rows.as_ptr();
+    app.refresh_sessions();
+    assert_ne!(app.history_rows.as_ptr(), before_midnight);
+    assert_eq!(app.telemetry_only_snapshot, Some((false, today_days_local())));
+    b7_write_session(&nested, "Pasu", 82., false);
+    app.refresh_sessions();
+    check(&app, false);
+    assert_eq!(app.history_rows[0].accuracy_pct, Some(82.));
+    assert_eq!(app.current_report.as_ref().unwrap().overall_summary.accuracy_pct, 82.);
+    let second = b7_write_session(&sessions, "Another", 72., false);
+    app.refresh_sessions();
+    assert_eq!(app.history_rows.len(), 2);
+    check(&app, false);
+    app.sessions.reverse();
+    app.rebuild_history_rows();
+    for row in &app.history_rows {
+        assert_eq!(row.id, RunId::Telemetry(app.sessions[row.telemetry_index.unwrap()].path.clone()));
+    }
+
+    app.settings.include_official_history = true;
+    app.official_history.records.push(crate::gui::official_history::OfficialRunRecord {
+        verified_sectors: 0, score_trace: None,
+        stem: "off".into(), stem_tag20: "tag".into(),
+        scenario_name: "Unique".into(), scenario_key: "unique".into(),
+        epoch_ms: 1_765_400_000_000,
+        summary: crate::types::OfficialPerfSummary { official_score: 19., ..Default::default() },
+        perf_path: None, csv_path: Some(root.join("test.csv")),
+    });
+    app.rebuild_history_rows();
+    assert!(app.telemetry_only_snapshot.is_none());
+    assert_eq!(app.overview_state.official_activity.as_ref().unwrap().best_score, 19.);
+    app.official_history.records[0].summary.official_score = 23.;
+    app.refresh_sessions();
+    assert_eq!(app.overview_state.official_activity.as_ref().unwrap().best_score, 23.);
+    app.settings.include_official_history = false;
+    app.refresh_sessions();
+    assert!(app.overview_state.official_activity.is_none());
+    assert_eq!(app.history_rows.len(), 2);
+    fs::remove_file(&path).unwrap();
+    app.refresh_sessions();
+    assert_eq!(app.selected_session_path.as_ref(), Some(&second));
+    fs::write(&second, b"{").unwrap();
+    app.refresh_sessions();
+    assert!(app.history_rows.is_empty());
+    assert!(app.history_shell.selected_run_id.is_none());
+    assert!(app.current_report.is_none());
+}
+
+#[test]
 fn refresh_cache_filters_only_reserved_names_and_keeps_legacy_fallback() {
     let temp = crate::temp_util::StagingTempDir::with_prefix("kt-scan-").unwrap();
     let root = temp.path();
@@ -3934,9 +4036,11 @@ fn refresh_cache_filters_only_reserved_names_and_keeps_legacy_fallback() {
     }
     let mut cache = SessionScanCache::default();
     let mut rows = Vec::new();
-    cache.refresh(&sessions, root, &mut rows);
+    fs::write(fallback.join("old.replay.json"), b"{}").unwrap();
+    let mut replays = cache.refresh(&sessions, root, &mut rows);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].path, fallback.join("old.json"));
+    assert!(replays.has_companion(&rows[0].path));
     for path in [sessions.join("replay.JSON"), day.join("old.replay.copy.json")] {
         fs::write(path, legacy).unwrap();
     }
@@ -3968,10 +4072,18 @@ fn refresh_cache_reuses_stable_reports_and_invalidates_replacements() {
     cache.refresh(dir, dir, &mut rows);
     let signature = cache.signature(&rows);
     rows[0].max_on_target_streak_ms = 99.; // 回放懒回填不能污染原始摘要
-    cache.refresh(dir, dir, &mut rows);
+    let replay = path.with_extension("replay.json");
+    fs::write(&replay, b"{}").unwrap();
+    let mut present = cache.refresh(dir, dir, &mut rows);
     assert_eq!(cache.hits, 1);
+    assert!(present.has_companion(&rows[0].path));
     assert_eq!(cache.signature(&rows), signature);
     assert_eq!(rows[0].max_on_target_streak_ms, 0.);
+    fs::remove_file(replay).unwrap();
+    let mut absent = cache.refresh(dir, dir, &mut rows);
+    assert_eq!(cache.hits, 1);
+    assert!(!absent.has_companion(&rows[0].path));
+    assert_eq!(cache.signature(&rows), signature);
 
     let size = fs::metadata(&path).unwrap().len();
     std::thread::sleep(Duration::from_millis(40)); // 跨过系统时钟 tick 后强制恢复旧 mtime

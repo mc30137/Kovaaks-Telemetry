@@ -23,8 +23,8 @@ use crate::collector::perf_watcher::{
     parse_stats_csv_standalone, resolve_kovaaks_score_dirs, PerfDecodedRun,
 };
 use crate::gui::data::{
-    format_epoch_ms_date_local, format_epoch_ms_short_local, normalize_scenario_key,
-    parse_timestamp_utc_to_epoch_ms, SessionSummaryEntry,
+    format_epoch_ms_short_local, normalize_scenario_key,
+    parse_timestamp_utc_to_epoch_ms, ReplaySnapshot, SessionSummaryEntry,
 };
 use crate::types::OfficialPerfSummary;
 
@@ -267,16 +267,6 @@ pub(crate) fn official_stem_tag20(stem: &str) -> String {
     hex.chars().take(20).collect()
 }
 
-fn has_companion_replay_sidecar(telemetry_path: &Path) -> bool {
-    let Some(parent) = telemetry_path.parent() else {
-        return false;
-    };
-    let Some(stem) = telemetry_path.file_stem().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    parent.join(format!("{}.replay.json", stem)).is_file()
-}
-
 fn telemetry_badge(entry: &SessionSummaryEntry) -> DisplaySourceBadge {
     if entry.is_backfill {
         DisplaySourceBadge::RawInputBackfill
@@ -285,6 +275,39 @@ fn telemetry_badge(entry: &SessionSummaryEntry) -> DisplaySourceBadge {
     } else {
         DisplaySourceBadge::Complete
     }
+}
+
+/// 仅适用于前后都没有官方记录的快照。按上次排序后保留的源索引核对，
+/// 不依赖哈希无碰撞；场景名相同则归一化键也必相同。
+pub(super) fn telemetry_rows_unchanged(
+    rows: &[HistoryRunRow],
+    sessions: &[SessionSummaryEntry],
+    replays: &mut ReplaySnapshot,
+) -> bool {
+    rows.len() == sessions.len() && rows.iter().all(|row| {
+        let Some(entry) = row.telemetry_index.and_then(|i| sessions.get(i)) else {
+            return false;
+        };
+        let score = if entry.score_known { entry.official_score } else { f32::NAN };
+        let accuracy = (!entry.is_empty_run && (0.0..=100.0).contains(&entry.accuracy_pct))
+            .then_some(entry.accuracy_pct);
+        matches!(&row.id, RunId::Telemetry(p) if p.as_os_str() == entry.path.as_os_str())
+            && row.epoch_ms == entry.epoch_ms
+            && row.scenario_name == entry.scenario_name
+            && row.date_label == entry.date_label
+            && row.date_day == entry.date_day
+            && row.score.to_bits() == score.to_bits()
+            && row.accuracy_pct.map(f32::to_bits) == accuracy.map(f32::to_bits)
+            && row.kills_total == Some(entry.kills_total)
+            && row.avg_ttk_ms.map(f32::to_bits) == (entry.avg_ttk_ms > 0.).then(|| entry.avg_ttk_ms.to_bits())
+            && row.duration_sec.map(f64::to_bits) == (entry.duration_sec > 0.).then(|| entry.duration_sec.to_bits())
+            && row.cm_per_360.map(f32::to_bits) == entry.cm_per_360.map(f32::to_bits)
+            && row.is_empty_run == entry.is_empty_run
+            && row.is_synthetic == entry.is_synthetic
+            && row.badge == telemetry_badge(entry)
+            && row.evidence.had_pause == entry.had_pause
+            && row.evidence.has_replay_sidecar == replays.has_companion(&entry.path)
+    })
 }
 
 fn official_epoch_ms(summary: &OfficialPerfSummary, fallback_mtime_secs: u64) -> u64 {
@@ -316,18 +339,34 @@ pub(crate) fn merge_history_rows(
     telemetry: &[SessionSummaryEntry],
     official: &[OfficialRunRecord],
 ) -> Vec<HistoryRunRow> {
-    let mut attached_official: Vec<Option<usize>> = vec![None; telemetry.len()];
-    let mut used_official: Vec<bool> = vec![false; official.len()];
+    merge_with_replays(telemetry, official, ReplaySnapshot::default())
+}
+
+// 只区分无候选、唯一候选与歧义。即使某一端已歧义，另一端仍要计入该候选。
+fn claim<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Option<usize>>, key: K, index: usize) {
+    map.entry(key).and_modify(|v| *v = None).or_insert(Some(index));
+}
+
+fn match_official(
+    telemetry: &[SessionSummaryEntry],
+    keys: &[String],
+    official: &[OfficialRunRecord],
+    used_official: &mut [bool],
+) -> Vec<Option<(usize, bool)>> {
+    if official.is_empty() || telemetry.is_empty() {
+        return Vec::new();
+    }
+    let mut attached = vec![None; telemetry.len()];
 
     // The archived report name is {scenario}_{official stem tag}_{epoch}.json.
     // Check the exact field (not an arbitrary substring of the scenario name)
     // and uniqueness in BOTH directions. Duplicate imports must not inherit a
     // curve based on filesystem enumeration order.
-    let mut official_tags: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    let mut official_tags = HashMap::new();
     for (oi, rec) in official.iter().enumerate() {
-        official_tags.entry((&rec.scenario_key, &rec.stem_tag20)).or_default().push(oi);
+        claim(&mut official_tags, (rec.scenario_key.as_str(), rec.stem_tag20.as_str()), oi);
     }
-    let mut claims: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut claims = HashMap::new();
     for (ti, entry) in telemetry.iter().enumerate().filter(|(_, v)| !v.is_synthetic) {
         let Some((prefix, epoch)) = Path::new(&entry.file_name)
             .file_stem()
@@ -337,23 +376,20 @@ pub(crate) fn merge_history_rows(
             continue;
         }
         let Some((_, tag)) = prefix.rsplit_once('_') else { continue };
-        let key = normalize_scenario_key(&entry.scenario_name);
-        if let Some(&[oi]) = official_tags.get(&(key.as_str(), tag)).map(Vec::as_slice) {
-            claims.entry(oi).or_default().push(ti);
+        if let Some(&Some(oi)) = official_tags.get(&(keys[ti].as_str(), tag)) {
+            claim(&mut claims, oi, ti);
         }
     }
-    let mut strong_attachment = vec![false; telemetry.len()];
-    for (oi, claimants) in claims {
-        if let [ti] = claimants[..] {
-            attached_official[ti] = Some(oi);
+    for (oi, claimant) in claims {
+        if let Some(ti) = claimant {
+            attached[ti] = Some((oi, true));
             used_official[oi] = true;
-            strong_attachment[ti] = true;
         }
     }
 
     // 2) 弱匹配：仅对未强匹配记录按 (场景名, ±15s, ±0.5 分) 做唯一 1:1 兜底；歧义保留独立
-    let mut t_candidates_for_o: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut o_candidates_for_t: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut t_candidates_for_o = HashMap::new();
+    let mut o_candidates_for_t = HashMap::new();
     // Look up only the matching scenario and time band. Still collect every
     // candidate in both directions: two plausible matches remain ambiguous.
     let mut by_scenario: HashMap<&str, Vec<(u64, usize)>> = HashMap::new();
@@ -362,11 +398,10 @@ pub(crate) fn merge_history_rows(
     }
     for entries in by_scenario.values_mut() { entries.sort_unstable(); }
     for (t_idx, entry) in telemetry.iter().enumerate() {
-        if attached_official[t_idx].is_some() || entry.is_synthetic || !entry.score_known {
+        if attached[t_idx].is_some() || entry.is_synthetic || !entry.score_known {
             continue;
         }
-        let t_key = normalize_scenario_key(&entry.scenario_name);
-        let Some(candidates) = by_scenario.get(t_key.as_str()) else { continue };
+        let Some(candidates) = by_scenario.get(keys[t_idx].as_str()) else { continue };
         let start = entry.epoch_ms.saturating_sub(WEAK_MATCH_TIME_TOLERANCE_MS);
         let end = entry.epoch_ms.saturating_add(WEAK_MATCH_TIME_TOLERANCE_MS);
         let lo = candidates.partition_point(|&(at, _)| at < start);
@@ -374,44 +409,52 @@ pub(crate) fn merge_history_rows(
         for &(_, o_idx) in &candidates[lo..hi] {
             let rec = &official[o_idx];
             if (entry.official_score - rec.summary.official_score).abs() <= WEAK_MATCH_SCORE_TOLERANCE {
-                t_candidates_for_o.entry(o_idx).or_default().push(t_idx);
-                o_candidates_for_t.entry(t_idx).or_default().push(o_idx);
+                claim(&mut t_candidates_for_o, o_idx, t_idx);
+                claim(&mut o_candidates_for_t, t_idx, o_idx);
             }
         }
     }
-    for (t_idx, o_list) in o_candidates_for_t {
-        if o_list.len() == 1 {
-            let o_idx = o_list[0];
-            if !used_official[o_idx]
-                && t_candidates_for_o
-                    .get(&o_idx)
-                    .is_some_and(|tl| tl.len() == 1 && tl[0] == t_idx)
-            {
-                attached_official[t_idx] = Some(o_idx);
+    for (t_idx, candidate) in o_candidates_for_t {
+        if let Some(o_idx) = candidate {
+            if !used_official[o_idx] && t_candidates_for_o.get(&o_idx) == Some(&Some(t_idx)) {
+                attached[t_idx] = Some((o_idx, false));
                 used_official[o_idx] = true;
             }
         }
     }
 
+    attached
+}
+
+pub(super) fn merge_with_replays(
+    telemetry: &[SessionSummaryEntry],
+    official: &[OfficialRunRecord],
+    mut replays: ReplaySnapshot,
+) -> Vec<HistoryRunRow> {
+    let keys: Vec<_> = telemetry.iter().map(|e| normalize_scenario_key(&e.scenario_name)).collect();
+    let mut used_official = vec![false; official.len()];
+    let links = match_official(telemetry, &keys, official, &mut used_official);
     let mut rows = Vec::with_capacity(telemetry.len() + official.len());
-    for (t_idx, entry) in telemetry.iter().enumerate() {
+    for (t_idx, (entry, scenario_key)) in telemetry.iter().zip(keys).enumerate() {
         let badge = telemetry_badge(entry);
-        let attached = attached_official[t_idx].map(|idx| &official[idx]);
+        let link = links.get(t_idx).copied().flatten();
+        let attached = link.map(|(idx, _)| &official[idx]);
+        let strong = matches!(link, Some((_, true)));
         let evidence = RunEvidence {
             telemetry_path: Some(entry.path.clone()),
             perf_path: attached.and_then(|o| o.perf_path.clone()),
             csv_path: attached.and_then(|o| o.csv_path.clone()),
-            has_replay_sidecar: has_companion_replay_sidecar(&entry.path),
-            had_pause: entry.had_pause || (strong_attachment[t_idx] && attached.is_some_and(|r| r.summary.has_pause())),
+            has_replay_sidecar: replays.has_companion(&entry.path),
+            had_pause: entry.had_pause || (strong && attached.is_some_and(|r| r.summary.has_pause())),
         };
         let mut capabilities = compute_capabilities(badge, &evidence);
-        if evidence.perf_path.is_some() && !strong_attachment[t_idx] {
+        if evidence.perf_path.is_some() && !strong {
             capabilities.perf_curve = Err(FeatureUnavailableReason::UnverifiedOfficialLink);
         }
         rows.push(HistoryRunRow {
             id: RunId::Telemetry(entry.path.clone()),
             scenario_name: entry.scenario_name.clone(),
-            scenario_key: normalize_scenario_key(&entry.scenario_name),
+            scenario_key,
             epoch_ms: entry.epoch_ms,
             date_label: entry.date_label.clone(),
             date_day: entry.date_day.clone(),
@@ -463,11 +506,8 @@ pub(crate) fn merge_history_rows(
         } else {
             "—".to_string()
         };
-        let date_day = if rec.epoch_ms > 0 {
-            format_epoch_ms_date_local(rec.epoch_ms)
-        } else {
-            String::new()
-        };
+        // 短标签由同一次本地时间转换生成，年份可能超过四位。
+        let date_day = date_label.split_once(' ').map_or_else(String::new, |(d, _)| d.to_owned());
         rows.push(HistoryRunRow {
             id: RunId::Official(rec.stem.clone()),
             scenario_name: rec.scenario_name.clone(),
@@ -970,6 +1010,50 @@ mod tests {
             perf_path: has_perf.then(|| PathBuf::from(format!("C:/perfs/{stem}.perf"))),
             csv_path: has_csv.then(|| PathBuf::from(format!("C:/stats/{stem} - Stats.csv"))),
         }
+    }
+
+    #[test]
+    fn w5_replay_snapshot_matches_path_is_file_and_source_order() {
+        let tmp = StagingTempDir::with_prefix("kw-sidecars-").unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fs::create_dir_all(a.join("folder.replay.json")).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(a.join("mix.REPLAY.JSON"), b"{").unwrap();
+        fs::write(a.join("Foo.json.replay.json"), b"{}").unwrap();
+        fs::write(b.join("Foo.replay.json"), b"{}").unwrap();
+        fs::write(b.join("中文.v1.replay.json"), b"{}").unwrap();
+        let mut sessions: Vec<_> = [
+            a.join("Foo.json"), a.join("folder.json"), a.join("Mix.JSON"),
+            b.join("Foo.json"), b.join("中文.v1.json"),
+        ].iter().map(|path| {
+            mk_telemetry(path.to_str().unwrap(), "Ä (Live Capture)", 1000, 0., false, false)
+        }).collect();
+        sessions[0].score_known = false;
+        let rows = merge_history_rows(&sessions, &[]);
+        for row in &rows {
+            let entry = &sessions[row.telemetry_index.unwrap()];
+            let actual = entry.path.with_extension("replay.json").is_file();
+            assert_eq!(row.scenario_key, "ä");
+            assert_eq!(row.evidence.has_replay_sidecar, actual);
+            assert_eq!(row.capabilities.replay_3d.is_ok(), actual);
+        }
+        let unchanged = |s: &[SessionSummaryEntry]| {
+            telemetry_rows_unchanged(&rows, s, &mut ReplaySnapshot::default())
+        };
+        assert!(unchanged(&sessions));
+        sessions.swap(1, 2);
+        assert!(!unchanged(&sessions));
+        sessions.swap(1, 2);
+        sessions[1].official_score = -0.;
+        assert!(!unchanged(&sessions));
+        sessions[1].official_score = 0.;
+        sessions[1].cm_per_360 = Some(34.6_f32.next_up());
+        assert!(!unchanged(&sessions));
+        sessions[1].cm_per_360 = Some(34.6);
+        assert!(unchanged(&sessions));
+        fs::remove_file(b.join("Foo.replay.json")).unwrap();
+        assert!(!unchanged(&sessions));
     }
 
     #[test]

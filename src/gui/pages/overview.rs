@@ -102,6 +102,8 @@ impl OfficialActivitySummary {
         let mut summary = Self::default();
         let mut scenarios: BTreeSet<&str> = BTreeSet::new();
         let mut best = f32::NEG_INFINITY;
+        let mut best_name = "";
+        let mut last_day = None;
         for row in rows {
             if !row.badge.is_official() || row.is_empty_run {
                 continue;
@@ -114,21 +116,27 @@ impl OfficialActivitySummary {
             if !row.scenario_key.is_empty() {
                 scenarios.insert(row.scenario_key.as_str());
             }
-            if let Some(day) = parse_ymd_days(&row.date_day) {
-                if day >= today_days - 6 && day <= today_days {
-                    summary.runs_7d += 1;
-                }
+            // 按时间排序的相邻局通常同日。保留无效日期和未来日期的排除语义。
+            let recent = match last_day {
+                Some((label, recent)) if label == row.date_day.as_str() => recent,
+                _ => parse_ymd_days(&row.date_day)
+                    .is_some_and(|day| day >= today_days - 6 && day <= today_days),
+            };
+            last_day = Some((row.date_day.as_str(), recent));
+            if recent {
+                summary.runs_7d += 1;
             }
             if row.score > best {
                 best = row.score;
                 summary.best_score = row.score;
-                summary.best_scenario = row.scenario_name.clone();
+                best_name = &row.scenario_name;
             }
         }
         if summary.runs == 0 {
             return None;
         }
         summary.scenarios = scenarios.len();
+        summary.best_scenario = best_name.to_owned();
         Some(summary)
     }
 }

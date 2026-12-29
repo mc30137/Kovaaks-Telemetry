@@ -176,10 +176,17 @@ pub(crate) fn for_history(
     sessions: &[SessionSummaryEntry],
     official: &[OfficialRunRecord],
 ) -> (HashMap<RunId, RunHighlights>, HashMap<RunId, super::score_sectors::Selection>) {
+    if official.is_empty() || sessions.is_empty() || rows.is_empty() {
+        return Default::default();
+    }
     let by_csv: HashMap<_, _> = official
         .iter()
         .filter_map(|o| Some((o.csv_path.as_ref()?, o)))
         .collect();
+    if by_csv.is_empty() {
+        return Default::default();
+    }
+    let mut tag = String::new();
     let mut cohorts: HashMap<CohortKey<'_>, Vec<CohortEntry<'_>>> = HashMap::new();
     let mut score_groups = HashMap::new();
     for row in rows {
@@ -193,14 +200,19 @@ pub(crate) fn for_history(
         let Some(official) = row.evidence.csv_path.as_ref().and_then(|p| by_csv.get(p)) else {
             continue;
         };
+        if official.score_trace.is_none() && (!context.click_minute || official.verified_sectors == 0) {
+            continue;
+        }
+        tag.clear();
+        tag.push('_');
+        tag.push_str(&official.stem_tag20);
+        tag.push('_');
         if row.evidence.had_pause || official.summary.has_pause() || !row.badge.is_complete()
             || session.is_synthetic
             || session.is_empty_run
             || session.scenario_hash.trim().is_empty()
             || session.scenario_hash != official.summary.scenario_hash
-            || !session
-                .file_name
-                .contains(&format!("_{}_", official.stem_tag20))
+            || !session.file_name.contains(&tag)
             || parse_timestamp_utc_to_epoch_ms(&session.timestamp_utc) != Some(row.epoch_ms)
         {
             continue;

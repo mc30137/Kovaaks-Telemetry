@@ -1,14 +1,50 @@
 //! Derived from one merged snapshot. Keep source order, including equal-time ties.
 use super::*;
 use std::collections::HashMap;
+use std::fmt::Write;
+use std::hash::BuildHasher;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistoryIndex {
-    by_id: HashMap<RunId, usize>,
+    by_id: HashMap<u64, usize>,
     by_scenario: HashMap<String, Vec<usize>>,
-    search: Vec<[String; 3]>,
+    search: Option<SearchText>,
     pub(super) drawer: Option<DrawerView>,
     pub(super) heights: Vec<Option<(egui::Id, f32)>>,
+}
+
+/// 首次非空搜索才格式化。三个字段分别匹配，不能跨字段命中，也不折叠 cm 的 NaN。
+#[derive(Clone, Debug, Default)]
+struct SearchText {
+    text: String,
+    offsets: Vec<[usize; 4]>,
+}
+
+impl SearchText {
+    fn new(rows: &[HistoryRunRow]) -> Self {
+        let mut text = String::with_capacity(rows.len() * 40);
+        let mut offsets = Vec::with_capacity(rows.len());
+        for row in rows {
+            let start = text.len();
+            text.push_str(&row.scenario_name);
+            let date = text.len();
+            text.push_str(&row.date_label);
+            text[start..].make_ascii_lowercase();
+            let cm_start = text.len();
+            if let Some(cm) = row.cm_per_360 {
+                write!(text, "{cm:.1}").unwrap();
+            }
+            offsets.push([start, date, cm_start, text.len()]);
+        }
+        Self { text, offsets }
+    }
+
+    fn contains(&self, i: usize, query: &str) -> bool {
+        let [a, b, c, d] = self.offsets[i];
+        self.text[a..b].contains(query)
+            || self.text[b..c].contains(query)
+            || self.text[c..d].contains(query)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -27,8 +63,14 @@ impl HistoryShellState {
         self.index = HistoryIndex::new(rows);
     }
 
+    pub(crate) fn reset_index_views(&mut self) {
+        self.f1_reveal.invalidate_rank();
+        self.index.drawer = None;
+        self.index.heights.fill(None);
+    }
+
     pub(super) fn drawer_view(&mut self, rows: &[HistoryRunRow]) -> &DrawerView {
-        if self.index.search.len() != rows.len() {
+        if self.index.heights.len() != rows.len() {
             self.rebuild_index(rows);
         }
         let scenario = match self.drawer_mode {
@@ -43,6 +85,9 @@ impl HistoryShellState {
                 || !v.query.eq_ignore_ascii_case(query)
         }) {
             let query = query.to_ascii_lowercase();
+            if !query.is_empty() && self.index.search.is_none() {
+                self.index.search = Some(SearchText::new(rows));
+            }
             let mut visible = Vec::new();
             let mut filtered = Vec::new();
             for i in self.index.positions(rows, scenario) {
@@ -53,7 +98,7 @@ impl HistoryShellState {
                     HistorySourceFilter::OfficialOnly => row.badge.is_official(),
                 };
                 if include
-                    && (query.is_empty() || self.index.search[i].iter().any(|s| s.contains(&query)))
+                    && (query.is_empty() || self.index.search.as_ref().is_some_and(|s| s.contains(i, &query)))
                 {
                     if visible.len() < DRAWER_MAX_VISIBLE_ROWS {
                         visible.push(i);
@@ -78,21 +123,15 @@ impl HistoryIndex {
     fn new(rows: &[HistoryRunRow]) -> Self {
         let mut index = Self::default();
         index.by_id.reserve(rows.len());
-        index.search.reserve(rows.len());
         index.heights.resize(rows.len(), None);
         for (i, row) in rows.iter().enumerate() {
-            index.by_id.entry(row.id.clone()).or_insert(i);
-            index
-                .by_scenario
-                .entry(row.scenario_key.clone())
-                .or_default()
-                .push(i);
-            index.search.push([
-                row.scenario_name.to_ascii_lowercase(),
-                row.date_label.to_ascii_lowercase(),
-                row.cm_per_360
-                    .map_or_else(String::new, |cm| format!("{cm:.1}")),
-            ]);
+            let hash = index.by_id.hasher().hash_one(&row.id);
+            index.by_id.entry(hash).or_insert(i);
+            if let Some(group) = index.by_scenario.get_mut(row.scenario_key.as_str()) {
+                group.push(i);
+            } else {
+                index.by_scenario.insert(row.scenario_key.clone(), vec![i]);
+            }
         }
         index
     }
@@ -102,10 +141,17 @@ impl HistoryIndex {
         rows: &'a [HistoryRunRow],
         id: &RunId,
     ) -> Option<&'a HistoryRunRow> {
-        if self.search.len() != rows.len() {
+        if self.heights.len() != rows.len() {
             return rows.iter().find(|r| &r.id == id);
         }
-        self.by_id.get(id).map(|&i| &rows[i])
+        // 哈希只作定位提示。重复 ID 取首行，碰撞时仍按完整 RunId 比较。
+        let hash = self.by_id.hasher().hash_one(id);
+        let i = *self.by_id.get(&hash)?;
+        if &rows[i].id == id {
+            Some(&rows[i])
+        } else {
+            rows.iter().find(|r| &r.id == id)
+        }
     }
 
     fn positions(
@@ -114,7 +160,7 @@ impl HistoryIndex {
         scenario: Option<&str>,
     ) -> impl Iterator<Item = usize> + '_ {
         // Standalone renderers can supply an unindexed slice. Consumers still check the key.
-        let all = scenario.is_none() || self.search.len() != rows.len();
+        let all = scenario.is_none() || self.heights.len() != rows.len();
         let subset = scenario.and_then(|key| self.by_scenario.get(key));
         (0..if all { rows.len() } else { 0 })
             .chain(subset.filter(|_| !all).into_iter().flatten().copied())
