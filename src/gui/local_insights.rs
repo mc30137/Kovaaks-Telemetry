@@ -1233,15 +1233,15 @@ fn measured_issues(report: &AiCoachSessionReport, lang: UiLang) -> Vec<(CoachIss
         .as_ref()
         .filter(|g| !g.estimated)
     {
-        let outer: u32 = g
+        let outer: u64 = g
             .cells
             .iter()
             .enumerate()
             .filter(|(i, _)| !matches!(*i, 6..=8))
-            .map(|(_, c)| c.shots)
+            .map(|(_, c)| u64::from(c.shots))
             .sum();
         let delta = g.peripheral_ttfm_ms - g.center_ttfm_ms;
-        if g.cells.get(7).is_some_and(|c| c.shots >= 5) && outer >= 5 && delta >= 40.0 {
+        if g.cells.get(7).is_some_and(|c| c.shots >= 5) && outer >= 5 && delta.is_finite() && delta >= 40.0 {
             add_sev(
                 tr(
                     lang,
@@ -1579,6 +1579,38 @@ mod tests {
 
         let ins_en = compute_local_session_insights(&rep, None, "fingertip", UiLang::En);
         assert_ne!(ins_en.mode_label, ins_zh.mode_label);
+    }
+
+    #[test]
+    fn w6_large_fov_counts_do_not_overflow_or_create_nonfinite_advice() {
+        let mut r = sample_click_report();
+        r.accuracy_heatmap.fov_zone_grid = Some(FovZoneHeatmapGrid {
+            cells: vec![FovZoneCell { shots: u32::MAX, ..Default::default() }; 15],
+            peripheral_ttfm_ms: 80.,
+            ..Default::default()
+        });
+        let edge = |r: &AiCoachSessionReport| measured_issues(r, UiLang::En).iter()
+            .any(|(issue, _)| issue.title.contains("edge of vision"));
+        assert!(edge(&r));
+        r.accuracy_heatmap.fov_zone_grid.as_mut().unwrap().peripheral_ttfm_ms = f32::INFINITY;
+        assert!(!edge(&r));
+    }
+
+    #[test]
+    fn w6_invalid_gain_is_missing_in_both_dimensions_and_hand_signals() {
+        let mut r = AiCoachSessionReport {
+            is_beam_tracking_session: true,
+            tracking_analysis: TrackingAnalysis {
+                applicable: true, time_on_target_pct: 70., ..Default::default()
+            },
+            ..Default::default()
+        };
+        for gain in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            r.tracking_analysis.velocity_gain_mean = gain;
+            let view = compute_local_session_insights(&r, None, "palm", UiLang::En);
+            assert!(!view.dimensions.iter().any(|d| d.key == "micro_or_gain"));
+            assert!(view.tension.signals.iter().any(|s| s.key == "brake" && s.value_text.contains('—')));
+        }
     }
 
     #[test]

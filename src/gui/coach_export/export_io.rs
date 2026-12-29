@@ -156,13 +156,12 @@ pub fn export_sessions_to_ai_coach_with_tier(
             None
         };
         let mut tiered_val = build_tiered_objective_json_value(
-            entry,
             &raw_str,
-            Some(&parsed_report),
+            parsed_report,
             replay_loaded.as_ref(),
             tier,
             lang,
-        );
+        )?;
         // 先交付 L3 侧车，失败时跳过本局，继续提交本批其他局及其账本。
         let mut replay_rel_path = None;
         if let (AiReplayDetailTier::Tier3FullTrajectory, Some((data, _))) = (tier, &replay_loaded) {
@@ -382,13 +381,12 @@ pub fn export_sessions_for_web_ai_with_tier(
 
         if format == WebAiExportFormat::CombinedJson {
             let val = build_tiered_objective_json_value(
-                entry,
                 &raw_str,
-                Some(&parsed_report),
+                parsed_report,
                 replay_loaded.as_ref(),
                 tier,
                 lang,
-            );
+            )?;
             json_bundles.push(val);
         }
     }

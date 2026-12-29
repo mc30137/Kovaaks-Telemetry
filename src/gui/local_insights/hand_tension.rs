@@ -161,10 +161,12 @@ pub(super) fn build_hand_tension_insight(
             score: s_brake,
             value_text: if mode == KpiMetricMode::BeamTracking {
                 let t = &report.tracking_analysis;
-                format!(
-                    "Gain {:.2} / {:.2}°",
-                    t.velocity_gain_mean, t.steady_state_rmse_deg
-                )
+                let gain = if has_tracking_gain(t) {
+                    format!("{:.2}", t.velocity_gain_mean)
+                } else {
+                    "—".to_owned()
+                };
+                format!("Gain {gain} / {:.2}°", t.steady_state_rmse_deg)
             } else {
                 format!("{:.1}%", overshoot)
             },

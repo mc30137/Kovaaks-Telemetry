@@ -25,6 +25,9 @@ pub(super) fn summarize_weakest_octant(runs: &[&CachedSensRun]) -> String {
     let mut hits = [0f64; 8];
     for run in runs {
         for i in 0..8 {
+            if !run.octant_hits[i].is_finite() {
+                continue;
+            }
             counts[i] += run.octant_counts[i] as u64;
             hits[i] += run.octant_hits[i] as f64;
         }
@@ -56,6 +59,13 @@ pub(super) fn summarize_weakest_octant(runs: &[&CachedSensRun]) -> String {
     let Some(idx) = weakest_idx else {
         return String::new();
     };
+    // Hits are reconstructed from f32 percentages. A tied minimum has no
+    // unique direction, even when the sectors have different sample counts.
+    if (0..8).any(|i| i != idx && counts[i] >= min_samples
+        && (hits[i] / counts[i] as f64 * 100.0 - weakest_acc).abs() <= 100.0 * f64::from(f32::EPSILON))
+    {
+        return String::new();
+    }
     let (letter, dir_zh) = LABELS[idx];
     format!(
         "`{}` 扇区（{}）命中率 `{:.1}%`（样本 {} 发，占八方向共计 {} 发中的 {:.1}%）为最弱象限",

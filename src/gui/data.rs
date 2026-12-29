@@ -1857,7 +1857,13 @@ pub(crate) fn is_continuous_beam_tracking(report: &AiCoachSessionReport) -> bool
 
 /// 新报告无有效增益样本时为 (0, None)；兼容旧报告只保存均值的情况。
 pub(crate) fn has_tracking_gain(t: &TrackingAnalysis) -> bool {
-    t.applicable && (t.velocity_gain_p25_p75.is_some() || t.velocity_gain_mean != 0.0)
+    t.applicable
+        && t.velocity_gain_mean.is_finite()
+        && t.velocity_gain_mean >= 0.0
+        && match t.velocity_gain_p25_p75 {
+            Some([lo, hi]) => lo >= 0.0 && lo <= hi && hi.is_finite(),
+            None => t.velocity_gain_mean != 0.0,
+        }
 }
 
 /// 扇区没有增益分位数。实测全零时所有增益样本均小于 0.85，低速缺测则两项都为零。

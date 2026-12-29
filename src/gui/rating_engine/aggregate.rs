@@ -16,13 +16,17 @@ fn effective(weights: impl Iterator<Item = f64>) -> f64 {
 
 fn weighted_median(values: &mut [(f64, f64)], sum: f64) -> f64 {
     values.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    // The total and the sorted prefix accumulate positive weights in different
+    // orders. Allow their rounding error at the half-mass boundary.
+    let half = sum / 2.;
+    let tolerance = f64::EPSILON * values.len() as f64 * sum;
     let mut cumulative = 0.;
     for (i, &(z, q)) in values.iter().enumerate() {
         cumulative += q;
-        if cumulative >= sum / 2. {
-            if cumulative == sum / 2. && i + 1 < values.len() {
-                return (z + values[i + 1].0) / 2.;
-            }
+        if (cumulative - half).abs() <= tolerance && i + 1 < values.len() {
+            return (z + values[i + 1].0) / 2.;
+        }
+        if cumulative > half {
             return z;
         }
     }
