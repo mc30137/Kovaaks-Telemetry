@@ -28,7 +28,7 @@ pub(super) fn web_ai_coach_prompt_text(lang: UiLang) -> &'static str {
             "分析规则：\n",
             "1. 跟靶分析适用时看在靶率、速度增益、折返延迟、稳态 RMSE 与平滑度。增益是同向角速度比，不能判断超前或滞后。增益为 0 且无四分位、折返延迟为 0 均表示缺少样本。光束局不看点击指标；光束转火看停火迟滞与平滑度，不把 0 击杀 TTK 当作缺陷。\n",
             "2. 非光束点击、动态点射或转火，即使有跟靶段，仍应分析反应时间四段漏斗（TTFM / 主拉枪 / 微调 / 扳机确认）、首落点一步到位率/过冲率/不足率、点击前 12ms 牵拉方向与幅度、路径效率与五环/四象限落点重心。\n",
-            "3. 坐标系与字段口径防护：若 `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`，说明无 3D 靶点坐标，请勿解读五环、四象限或质心；`raw_input_rate_hz = 0` 仅表示 RawInput 静止或未计数，连续光束跟靶局中 `shot_events` 为空属正常协议口径，均不代表数据损坏。\n",
+            "3. mixed_weapon_mechanism 为真时逐发分析不可用，默认值不代表实测零。坐标系与字段口径防护：若 `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`，说明无 3D 靶点坐标，请勿解读五环、四象限或质心；`raw_input_rate_hz = 0` 仅表示 RawInput 静止或未计数，连续光束跟靶局中 `shot_events` 为空属正常协议口径，均不代表数据损坏。\n",
             "4. 内部分析保持严谨（区分直接观测、关联、机制假设与因果，连续帧非独立实验，不臆断未测心理或肌肉紧张），但面向我默认说大白话，像真人教练聊天而非论文汇报：优先讲发现了什么、意味着什么、下一局怎么练，只带少数有帮助的关键数字，不堆公式、统计术语或原始缩写，有证据的进步可主动指出；不固定格式或字数，我追问细节再展开，不自行升级深度研究。"
         ),
         UiLang::En => concat!(
@@ -36,7 +36,7 @@ pub(super) fn web_ai_coach_prompt_text(lang: UiLang) -> &'static str {
             "Rules:\n",
             "1. Where tracking applies, analyze On-Target %, Velocity Gain (speed ratio, not lag or lead), Reversal Latency, RMSE and smoothness. Zero gain without quartiles and zero reversal latency mean no sample. Ignore click fields on beams; use stop delay and smoothness for beam switching. Do not treat zero-kill TTK as a flaw.\n",
             "2. On non-beam clicks or switches, even with tracking segments, analyze the 4-stage reaction funnel (TTFM / Primary Flick / Micro-Correction / Trigger Delay), initial landing (On-Target / Overshoot / Undershoot), pre-click 12ms pull drift & direction, path efficiency, and 5-ring / quadrant / centroid distributions.\n",
-            "3. Coordinate & field guard: if `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`, ignore 3D rings, quadrants, and centroids; `raw_input_rate_hz = 0` only means RawInput was idle/uncounted, and empty `shot_events` on continuous beam runs is expected by schema (not file corruption).\n",
+            "3. When mixed_weapon_mechanism is true, per-shot analysis is unavailable. Ignore default click fields. Coordinate & field guard: if `coordinate_system = backfilled_rawinput_only_no_3d_target_pos`, ignore 3D rings, quadrants, and centroids; `raw_input_rate_hz = 0` only means RawInput was idle/uncounted, and empty `shot_events` on continuous beam runs is expected by schema (not file corruption).\n",
             "4. Keep your analysis rigorous (distinguish observation, association, hypothesis, and causality; consecutive frames are not independent trials; do not infer unmeasured psychology or muscle tension), but talk to me in plain language like a real coach, not a research paper: lead with what you found, what it means, and what to practice next; share only numbers that help understanding or practice and avoid dumping formulas, statistical jargon, or raw abbreviations; note supported progress. Do not force a fixed template or length; expand technical details only if asked, and do not escalate to deep research on your own."
         ),
     }
@@ -202,6 +202,7 @@ pub(super) fn build_objective_row(
         let tracking_app = r.tracking_analysis.applicable;
         let is_backfill = is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system);
         let mode_tag = match mode {
+            KpiMetricMode::Mixed => crate::gui::data::mixed_mechanism_label(lang),
             KpiMetricMode::BeamTracking => tr(lang, "连续光束跟靶", "Continuous Beam Tracking"),
             KpiMetricMode::BeamSwitching => tr(lang, "光束转火", "Beam Switching"),
             KpiMetricMode::Click if tracking_app => tr(lang, "点击与跟靶", "Clicking with Tracking"),
@@ -249,7 +250,7 @@ pub(super) fn build_objective_row(
             horizontal_sens: sens.map(|s| s.horizontal_sens),
             sens_scale: sens.map(|s| s.sens_scale.clone()).unwrap_or_default(),
             cm_per_360: sens.map(|s| s.cm_per_360).or(entry.cm_per_360),
-            official_score: if ic.official_score > 0.0 {
+            official_score: if ic.perf_file_matched || ic.official_score > 0.0 {
                 ic.official_score
             } else {
                 entry.official_score
@@ -373,7 +374,7 @@ pub(super) fn build_objective_row(
 
 /// 生成紧凑 CSV 表头化的逐发开火明细（相比原始 JSON 缩进对象数组节省 ~87.7% Token，且保留全部 16 个物理维度）
 pub(super) fn format_compact_shot_events_block(report: &AiCoachSessionReport, lang: UiLang) -> String {
-    if report.shot_events.is_empty() {
+    if !crate::gui::data::has_shot_events(report) {
         return String::new();
     }
     let mut out = String::with_capacity(report.shot_events.len() * 68 + 256);
@@ -467,7 +468,7 @@ pub(super) fn format_replay_digest_for_ai(
             )
         );
     }
-    let is_beam = report_opt.is_some_and(|r| kpi_metric_mode(r) != KpiMetricMode::Click);
+    let suppress_shots = report_opt.is_some_and(|r| kpi_metric_mode(r) != KpiMetricMode::Click);
     // 2) 整局 2 秒级节奏时间轴（让 AI 看清整局哪几秒连杀、哪几秒断档或掉在靶率）
     let _ = writeln!(
         out,
@@ -478,7 +479,9 @@ pub(super) fn format_replay_digest_for_ai(
             "2-Second Replay Pacing Timeline"
         )
     );
-    if is_beam {
+    if report_opt.is_some_and(|r| r.session_meta.integrity_check.mixed_weapon_mechanism) {
+        let _ = writeln!(out, "  > {} · hits/misses = NA", crate::gui::data::mixed_mechanism_label(lang));
+    } else if suppress_shots {
         let _ = writeln!(
             out,
             "  > {}",
@@ -576,7 +579,7 @@ pub(super) fn format_replay_digest_for_ai(
         } else {
             "NA".to_string()
         };
-        let (hits_str, misses_str) = if is_beam {
+        let (hits_str, misses_str) = if suppress_shots {
             ("NA".to_string(), "NA".to_string())
         } else {
             (hits.to_string(), misses.to_string())
@@ -605,7 +608,7 @@ pub(super) fn format_replay_digest_for_ai(
         .filter(|e| e.event_kind == 0)
         .collect();
 
-    if !is_beam && !miss_events.is_empty() {
+    if !suppress_shots && !miss_events.is_empty() {
         let max_slices = 18usize;
         let stride = (miss_events.len() / max_slices).max(1);
         let selected_misses: Vec<_> = miss_events.iter().step_by(stride).take(max_slices).collect();
@@ -938,6 +941,7 @@ pub(super) fn format_web_ai_markdown_or_txt(
         let _ = writeln!(out, "|---|---|---|---|---:|---:|---:|---:|---:|---|");
         for r in rows {
             let mech = match r.mode {
+                KpiMetricMode::Mixed => format!("LDLJ {:.2}", r.ldlj),
                 KpiMetricMode::BeamTracking => format!(
                     "OnTarget {:.1}%, Gain {}, Reversal {}, RMSE {:.2}°",
                     r.on_target_pct,
@@ -1016,16 +1020,19 @@ pub(super) fn format_web_ai_markdown_or_txt(
             r.coordinate_system,
             r.source_file
         );
+        let ttk = if r.mode == KpiMetricMode::Mixed && r.avg_ttk_ms <= 0. {
+            "NA".to_string()
+        } else {
+            format!("{:.1}ms (P90 {:.1}ms)", r.avg_ttk_ms, r.p90_ttk_ms)
+        };
         let _ = writeln!(
             out,
-            "- Official: Score {:.1} | Acc {:.2}% ({}/{}) | Kills {} | Avg TTK {:.1}ms (P90 {:.1}ms)",
+            "- Official: Score {:.1} | Acc {:.2}% ({}/{}) | Kills {} | Avg TTK {ttk}",
             r.official_score,
             r.accuracy_pct,
             r.shots_hit,
             r.shots_fired,
-            r.kills_total,
-            r.avg_ttk_ms,
-            r.p90_ttk_ms
+            r.kills_total
         );
         if r.tracking_applicable {
             let iq = match r.velocity_gain_p25_p75 {
@@ -1045,7 +1052,9 @@ pub(super) fn format_web_ai_markdown_or_txt(
                 let _ = writeln!(out, "- Weakest 8-Way Sector: {}", r.weakest_8way_summary);
             }
         }
-        if r.mode == KpiMetricMode::BeamSwitching {
+        if r.mode == KpiMetricMode::BeamSwitching
+            || (r.mode == KpiMetricMode::Mixed && r.kills_total > 0 && r.overkill_stop_delay_ms > 0.)
+        {
             let _ = writeln!(out, "- Switching: Overkill Stop Delay {:.1}ms", r.overkill_stop_delay_ms);
         } else if r.mode == KpiMetricMode::Click {
             let _ = writeln!(
@@ -1073,7 +1082,7 @@ pub(super) fn format_web_ai_markdown_or_txt(
             "- Smoothness: LDLJ {:.2} | Velocity CV {:.3} | 8-25Hz Motion-Band Power Ratio {:.4}",
             r.ldlj, r.velocity_cv, r.tremor_8_25hz
         );
-        if !r.is_backfill {
+        if !r.is_backfill && r.mode != KpiMetricMode::Mixed {
             let _ = writeln!(
                 out,
                 "- 3D Spatial: Hit Centroid ({:+.3}, {:+.3}) | Miss Centroid ({:+.3}, {:+.3}) | Bullseye {:.1}% | Far Miss >1.5R {:.1}% | Quadrants TL {:.1}% / TR {:.1}% / BL {:.1}% / BR {:.1}%",
@@ -1088,7 +1097,7 @@ pub(super) fn format_web_ai_markdown_or_txt(
                 r.quad_bl,
                 r.quad_br
             );
-        } else {
+        } else if r.is_backfill {
             let _ = writeln!(
                 out,
                 "- 3D Spatial: Backfilled RawInput session (no 3D target coords; skip spatial/ring/quadrant conclusions)"
@@ -1123,6 +1132,7 @@ pub(super) fn format_web_ai_csv(rows: &[ObjectiveSessionRow]) -> String {
     );
     for r in rows {
         let click = r.mode == KpiMetricMode::Click;
+        let mixed = r.mode == KpiMetricMode::Mixed;
         let cell = |valid: bool, value: f32, decimals: usize| {
             if valid {
                 format!("{value:.decimals$}")
@@ -1148,8 +1158,8 @@ pub(super) fn format_web_ai_csv(rows: &[ObjectiveSessionRow]) -> String {
             r.shots_hit.to_string(),
             r.shots_fired.to_string(),
             r.kills_total.to_string(),
-            format!("{:.2}", r.avg_ttk_ms),
-            format!("{:.2}", r.p90_ttk_ms),
+            cell(!mixed || r.avg_ttk_ms > 0., r.avg_ttk_ms, 2),
+            cell(!mixed || r.p90_ttk_ms > 0., r.p90_ttk_ms, 2),
             cell(r.tracking_applicable, r.on_target_pct, 2),
             r.velocity_gain_mean
                 .map(|g| format!("{g:.3}"))
@@ -1167,7 +1177,7 @@ pub(super) fn format_web_ai_csv(rows: &[ObjectiveSessionRow]) -> String {
             cell(click, r.total_ttfs_ms, 2),
             cell(click, r.path_eff_ratio, 3),
             cell(
-                r.mode != KpiMetricMode::BeamTracking,
+                r.mode != KpiMetricMode::BeamTracking && (!mixed || (r.kills_total > 0 && r.overkill_stop_delay_ms > 0.)),
                 r.overkill_stop_delay_ms,
                 2,
             ),
@@ -1180,12 +1190,12 @@ pub(super) fn format_web_ai_csv(rows: &[ObjectiveSessionRow]) -> String {
             } else {
                 String::new()
             },
-            format!("{:.4}", r.hit_centroid_u),
-            format!("{:.4}", r.hit_centroid_v),
-            format!("{:.4}", r.miss_centroid_u),
-            format!("{:.4}", r.miss_centroid_v),
-            format!("{:.2}", r.bullseye_pct),
-            format!("{:.2}", r.far_miss_pct),
+            cell(!mixed, r.hit_centroid_u, 4),
+            cell(!mixed, r.hit_centroid_v, 4),
+            cell(!mixed, r.miss_centroid_u, 4),
+            cell(!mixed, r.miss_centroid_v, 4),
+            cell(!mixed, r.bullseye_pct, 2),
+            cell(!mixed, r.far_miss_pct, 2),
             csv_escape(&r.source_file),
         ];
         out.push_str(&fields.join(","));
@@ -1227,11 +1237,12 @@ pub(super) fn build_tiered_objective_json_value(
             Value::String(tier.short_tag().to_string()),
         );
         // 旧报告需要在删去逐发证据前完成判型，保证三档本地简报口径相同。
-        let is_beam = parsed_report.is_some_and(|r| kpi_metric_mode(r) != KpiMetricMode::Click);
+        let mixed = parsed_report.is_some_and(|r| r.session_meta.integrity_check.mixed_weapon_mechanism);
+        let is_beam = !mixed && parsed_report.is_some_and(|r| kpi_metric_mode(r) != KpiMetricMode::Click);
         if parsed_report.is_some() {
             map.insert("is_beam_tracking_session".to_string(), Value::Bool(is_beam));
         }
-        if is_beam {
+        if is_beam || mixed {
             // 历史版本的逐 tick 事件不是点击，不能再包装成逐发样本。
             map.insert("shot_events".to_string(), Value::Array(Vec::new()));
             map.remove("shot_events_compact_csv");
@@ -1252,7 +1263,7 @@ pub(super) fn build_tiered_objective_json_value(
             AiReplayDetailTier::Tier2KeyReplay | AiReplayDetailTier::Tier3FullTrajectory => {
                 // 二档/三档：将冗长重复键名的 shot_events JSON 对象数组替换为紧凑 CSV 表 + 预投影回放摘要
                 if let Some(rep) = parsed_report {
-                    if !is_beam && !rep.shot_events.is_empty() {
+                    if !is_beam && !mixed && !rep.shot_events.is_empty() {
                         map.remove("shot_events");
                         map.insert(
                             "shot_events_compact_csv".to_string(),

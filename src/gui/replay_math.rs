@@ -858,6 +858,7 @@ impl ReplaySequence {
         if self.is_truncated_window
             || self.source_start_ms.unwrap_or(0) > 0
             || !report.shot_events.is_empty()
+            || report.session_meta.integrity_check.mixed_weapon_mechanism
             || report.is_beam_tracking_session
         {
             return None;

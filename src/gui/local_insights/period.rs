@@ -15,6 +15,7 @@ pub(crate) fn aggregate_period_insights(
         .filter(|&m| runs.iter().all(|r| r.mode == Some(m)));
     let mode_label = if let Some(mode) = mode {
         let label = match mode {
+            KpiMetricMode::Mixed => crate::gui::data::mixed_mechanism_label(lang),
             KpiMetricMode::Click => tr(lang, "定位点射周期", "Clicking Period"),
             KpiMetricMode::BeamTracking => tr(lang, "连续跟靶周期", "Tracking Period"),
             KpiMetricMode::BeamSwitching => tr(lang, "光束转火周期", "Beam Switching Period"),
@@ -369,7 +370,7 @@ pub(crate) fn aggregate_period_insights(
                 "Period focus: Keep cycling fast launch, early ease-off, and light micro-adjustments; push speed once accuracy holds.",
             )
             .to_string(),
-            None => tr(
+            Some(KpiMetricMode::Mixed) | None => tr(
                 lang,
                 "阶段试试：这阶段未见固定高频坏习惯；快速移动后记得早点收劲，并在稳住命中率后逐步提速。",
                 "Period focus: No single recurring habit stood out; ease off after fast moves and push speed once accuracy holds.",

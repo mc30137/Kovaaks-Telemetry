@@ -160,6 +160,9 @@ impl OfficialPerfSummary {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IntegrityCheck {
+    /// 连续计数与离散射击证据混合或冲突。只限制逐发分析，不影响成绩资格。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mixed_weapon_mechanism: bool,
     /// 逐帧数据覆盖或有效训练时长无法对账时为真（保留官方成绩，跳过依赖完整轨迹的教练评分）
     #[serde(default)]
     pub incomplete_frame_data: bool,

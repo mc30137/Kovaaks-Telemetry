@@ -9,7 +9,7 @@ pub(super) fn render_tab_bar(
     replay: Option<&ReplaySequence>,
     lang: UiLang,
 ) {
-    let misses = if is_beam_tick_session(report) {
+    let misses = if kpi_metric_mode(report) != KpiMetricMode::Click {
         None // 光束连续采样次数不能当作离散空枪数。
     } else if let Some(a) = agg {
         a.accuracy_shots.checked_sub(a.accuracy_hits)
@@ -309,11 +309,8 @@ pub(super) fn render_session_header_bar(
         valid(meta.fov_horizontal, 1)
     );
     let summary = if let Some(a) = agg_opt {
-        let excluded = if a.excluded_incompatible_runs == 0 { String::new() } else {
-            format!(" · {} {}", a.excluded_incompatible_runs, tr(lang, "局规则或计数口径不同，未合并", "incompatible runs excluded"))
-        };
         format!(
-            "{} {} · {} 3D  /  {} ~ {}{excluded}",
+            "{} {} · {} 3D  /  {} ~ {}",
             a.run_count,
             tr(lang, "局聚合", "runs merged"),
             a.valid_3d_runs,
@@ -330,7 +327,12 @@ pub(super) fn render_session_header_bar(
         } else {
             format!("{} Hz", valid(meta.sampling_rate_hz, 0))
         };
-        format!("{source} · {calibration}  /  {hz_text}  /  {settings}")
+        let detail = format!("{source} · {calibration}  /  {hz_text}  /  {settings}");
+        if ic.mixed_weapon_mechanism {
+            format!("{} · {detail}", crate::gui::data::mixed_mechanism_label(lang))
+        } else {
+            detail
+        }
     };
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::splat(8.), Sense::hover());
@@ -437,7 +439,9 @@ pub(super) fn render_session_header_bar(
                         palette::ORANGE,
                     );
                 }
-                if is_tracking_session {
+                if ic.mixed_weapon_mechanism {
+                    render_mini_pill(ui, crate::gui::data::mixed_mechanism_label(cur_lang), palette::AMBER);
+                } else if is_tracking_session {
                     render_mini_pill(
                         ui,
                         tr(cur_lang, "连续跟靶口径", "Tracking Mode"),
@@ -1276,7 +1280,7 @@ pub(super) fn render_head_to_head_comparison_panel(
                 "%",
                 1,
                 Some(true),
-                !is_beam_tick_session(cur_report) && !is_beam_tick_session(cmp_report),
+                kpi_metric_mode(cur_report) == KpiMetricMode::Click && kpi_metric_mode(cmp_report) == KpiMetricMode::Click,
             ),
             (
                 tr(lang, "过冲率 (Overshoot)", "Overshoot"),
@@ -1291,7 +1295,7 @@ pub(super) fn render_head_to_head_comparison_panel(
                 "%",
                 1,
                 Some(false),
-                !is_beam_tick_session(cur_report) && !is_beam_tick_session(cmp_report),
+                kpi_metric_mode(cur_report) == KpiMetricMode::Click && kpi_metric_mode(cmp_report) == KpiMetricMode::Click,
             ),
             (
                 tr(lang, "在靶保持率 (Time on Target)", "Time on Target"),
@@ -1567,9 +1571,8 @@ fn render_history_top_verdict_banner(
 }
 
 fn extra_diagnostics(ui: &mut egui::Ui, report: &AiCoachSessionReport, lang: UiLang) {
-    let is_beam = crate::gui::data::is_beam_tick_session(report);
     ui.horizontal_wrapped(|ui| {
-        if !is_beam {
+        if kpi_metric_mode(report) == KpiMetricMode::Click {
             let b = &report.flick_kinetics.miss_timing_breakdown;
             if b.total_misses_analyzed > 0 {
                 crate::gui::widgets::render_mini_pill(
@@ -1931,7 +1934,9 @@ pub(super) fn render_global_kpi_ribbon(
         title: tr(lang, "命中率", "Accuracy"),
         value: fmt(acc.map(|v| tween("acc", v)), 1, "%"),
         color: palette::ACC_CYAN,
-        sub: if shots > 0 && mode != KpiMetricMode::Click {
+        sub: if shots > 0 && mode == KpiMetricMode::Mixed {
+            format!("{} {hits} / {shots}", tr(lang, "命中 / 开火计数", "Hit / fire counts"))
+        } else if shots > 0 && mode != KpiMetricMode::Click {
             format!("{} {hits} / {shots}", tr(lang, "命中采样", "Hit ticks"))
         } else if shots > 0 && hits <= shots {
             format!(
@@ -2042,6 +2047,14 @@ pub(super) fn render_global_kpi_ribbon(
             ),
             texts::TIME_ON_TARGET_AND_GAIN,
         ),
+        KpiMetricMode::Mixed => {
+            let (label, metric) = if let Some(ms) = delay(report) {
+                (tr(lang, "停火滞后", "Stop delay"), fmt(Some(ms), 0, " ms"))
+            } else {
+                (tr(lang, "在靶保持率", "Time on target"), fmt(on_target(report), 1, "%"))
+            };
+            (label, metric, crate::gui::data::mixed_mechanism_label(lang).into(), None, "")
+        }
         KpiMetricMode::BeamSwitching => (
             tr(lang, "停火滞后", "Stop delay"),
             fmt(delay(report), 0, " ms"),
@@ -2084,7 +2097,7 @@ pub(super) fn render_global_kpi_ribbon(
                     tr(lang, "震颤比", "Tremor"),
                     sm.high_freq_tremor_8_25hz_power_ratio
                 ),
-                KpiMetricMode::BeamSwitching => format!(
+                KpiMetricMode::Mixed | KpiMetricMode::BeamSwitching => format!(
                     "{} {:.3}",
                     tr(lang, "速度 CV", "Velocity CV"),
                     sm.velocity_cv_steady

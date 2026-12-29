@@ -158,6 +158,7 @@ fn landing_pills(ui: &mut egui::Ui, r: &AiCoachSessionReport, lang: UiLang) {
 /// 单局角标与旧档时机提示共用计数来源，缺少证据时保留空值。
 pub(super) fn recorded_misses(report: &AiCoachSessionReport) -> Option<u64> {
     let ic = &report.session_meta.integrity_check;
+    if ic.mixed_weapon_mechanism { return None; }
     let counts = if ic.official_shots_fired > 0 {
         Some((ic.official_shots_fired, ic.official_shots_hit))
     } else if ic.telemetry_shots_fired > 0 {
@@ -841,7 +842,9 @@ pub(super) fn render_core_conclusions_card(
     let lang = ctx_state.lang;
     let is_beam = is_beam_tick_session(report);
     let is_tracking = is_continuous_beam_tracking(report);
-    let fallback_mode = if is_tracking {
+    let fallback_mode = if report.session_meta.integrity_check.mixed_weapon_mechanism {
+        crate::gui::data::mixed_mechanism_label(lang)
+    } else if is_tracking {
         tr(lang, "连续跟枪", "Tracking")
     } else if is_beam {
         tr(lang, "光束转火", "Beam Switching")
@@ -892,7 +895,7 @@ pub(super) fn render_core_conclusions_card(
         }
 
         // 2. 客观核心图条（自动按点击 / 跟枪 / 光束转火切换；旧存档走诚实降级展示）
-        if !is_beam {
+        if !is_beam && !report.session_meta.integrity_check.mixed_weapon_mechanism {
             let b = &report.flick_kinetics.miss_timing_breakdown;
             let ic = &report.session_meta.integrity_check;
             let has_misses_or_shots = b.total_misses_analyzed > 0

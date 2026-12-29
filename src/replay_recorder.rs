@@ -1091,7 +1091,8 @@ pub fn build_replay_json_for_report_with_trim(
         frames,
         &report.session_meta.scenario_name,
         session_start_utc_ms,
-        report.is_beam_tracking_session,
+        // 仅抑制战斗事件。下方重新生成的计数时间线仍使用真实光束标志。
+        report.is_beam_tracking_session || report.session_meta.integrity_check.mixed_weapon_mechanism,
     )?;
     let ic = &report.session_meta.integrity_check;
     let opening_baseline = if ic.perf_file_matched || ic.official_shots_fired > 0 {

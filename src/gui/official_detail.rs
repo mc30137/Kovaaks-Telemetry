@@ -551,7 +551,7 @@ fn paint_official_perf_totals(ui: &mut egui::Ui, lang: UiLang, decoded: &PerfDec
     let totals = perf_totals(decoded);
     let agg = vec![
         (
-            tr(lang, "开火", "Shots").to_string(),
+            tr(lang, "开火计数", "Fire count").to_string(),
             totals.fired.to_string(),
         ),
         (tr(lang, "命中", "Hits").to_string(), totals.hit.to_string()),
@@ -716,6 +716,9 @@ pub(crate) fn render_metrics(
         f1_reveal,
         refs,
     } = context;
+    if refs.local_counts.is_some_and(|ctx| ctx.report.session_meta.integrity_check.mixed_weapon_mechanism) {
+        ui.colored_label(palette::AMBER, crate::gui::data::mixed_mechanism_label(lang));
+    }
     let mut action = PerfCurveAction::default();
     // The ranked score feed is the only automatic celebration. Existing kill-based
     // diagnostics (and their replay controls) remain available on explicit request.

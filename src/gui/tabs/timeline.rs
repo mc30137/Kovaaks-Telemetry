@@ -232,6 +232,10 @@ impl TelemetryTab for TimelineInspectorTab {
     ) {
         let lang = ctx_state.lang;
 
+        if report.session_meta.integrity_check.mixed_weapon_mechanism {
+            ui.label(crate::gui::data::mixed_mechanism_label(lang));
+            return;
+        }
         // 其他页也能直接选中某发。先让外部选中项可见，再响应本页新的筛选。
         if let Some(id) = *ctx_state.selected_shot_id {
             if report

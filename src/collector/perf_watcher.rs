@@ -398,6 +398,47 @@ pub fn split_frames_at_reset(
         .partition(|f| f.timestamp_ms < reset_t_ms)
 }
 
+/// 计算帧序列中武器计数器的累计正向增量跨度 `(fired_span, hit_span)`。
+/// 跳过无效计数帧；若同武器发生明确重置（如未切分的上一回合残留 900→0），重置高水位以累计新回合增量，
+/// 而单帧无效抖动已被 `weapon_counter_valid = false` 过滤，不会重复累加。
+pub(crate) fn compute_counter_spans(frames: &[WorldFrameSnapshot]) -> (u32, u32) {
+    let mut fired_span = 0u32;
+    let mut hit_span = 0u32;
+    let mut cur_weapon: Option<u64> = None;
+    let mut prev_fired = 0u32;
+    let mut prev_hit = 0u32;
+
+    for f in frames {
+        if !f.weapon_counter_valid {
+            continue;
+        }
+        if let Some(prev_w) = cur_weapon {
+            if f.weapon_actor_id != 0 && prev_w != 0 && f.weapon_actor_id != prev_w {
+                cur_weapon = Some(f.weapon_actor_id);
+                prev_fired = f.shots_fired_total;
+                prev_hit = f.shots_hit_total;
+                continue;
+            }
+            if f.shots_fired_total > prev_fired {
+                fired_span = fired_span.saturating_add(f.shots_fired_total - prev_fired);
+            }
+            if f.shots_hit_total > prev_hit {
+                hit_span = hit_span.saturating_add(f.shots_hit_total - prev_hit);
+            }
+            prev_fired = f.shots_fired_total;
+            prev_hit = f.shots_hit_total;
+            if prev_w == 0 && f.weapon_actor_id != 0 {
+                cur_weapon = Some(f.weapon_actor_id);
+            }
+        } else {
+            cur_weapon = Some(f.weapon_actor_id);
+            prev_fired = f.shots_fired_total;
+            prev_hit = f.shots_hit_total;
+        }
+    }
+    (fired_span, hit_span)
+}
+
 /// 一局完成后的待对账帧窗（结构化候选）。
 ///
 /// 相比旧实现的 `(i64, Vec<WorldFrameSnapshot>)`，额外记录**墙钟时间窗**与**计数器跨度**，
@@ -413,7 +454,7 @@ pub struct CompletedRoundFrames {
     pub window_start_epoch_ms: u64,
     /// 帧窗结束墙钟时间（Unix epoch 毫秒）。
     pub window_end_epoch_ms: u64,
-    /// 计数器跨度（末帧 − 首帧，口径与 `span_shots` 一致）。
+    /// 计数器跨度与报告对账一致，换枪和回落时按段累计。
     pub counter_fired_span: u32,
     pub counter_hit_span: u32,
     pub start_cm360: Option<f32>,
@@ -450,13 +491,19 @@ impl CompletedRoundFrames {
             last = current;
         }
         let (last_fired, last_hit) = last;
+        // 单调单枪仍走首尾差。混合局若只取最后一把枪的计数，下一局可能反而更接近官方。
+        let (counter_fired_span, counter_hit_span) = if monotone {
+            (last_fired - first_fired, last_hit - first_hit)
+        } else {
+            compute_counter_spans(&frames)
+        };
         Self {
             queued_ticks,
             frames,
             window_start_epoch_ms,
             window_end_epoch_ms,
-            counter_fired_span: last_fired.saturating_sub(first_fired),
-            counter_hit_span: last_hit.saturating_sub(first_hit),
+            counter_fired_span,
+            counter_hit_span,
             start_cm360: None,
             first_fired,
             first_hit,
@@ -1420,7 +1467,15 @@ fn parse_perf_proto_detailed(blob: &[u8], collect_timeline: bool) -> Result<Perf
                 && (end - contiguous_ticks as f32).abs() <= 0.02
                 && last.round() == contiguous_ticks as f32
         });
-        let tick_ends = near_tick_ends && first_ticks == 7 && (before_boundary || complete_grid);
+        // 停射秒可只有时间戳，不进入 raw_timed_events。仅当原始 tick 完整覆盖
+        // 1..N 且与墙钟预算逐秒吻合时，允许这些空秒证明时间栅格，绝不补缺失 tick。
+        let explicit_grid = declared_game_sec.is_some_and(|budget| {
+            let end = budget / scale;
+            (3.0..=3600.0).contains(&end.round())
+                && (end - raw_ticks.len() as f32).abs() <= 0.02
+                && raw_ticks.iter().enumerate().all(|(i, t)| (*t - (i + 1) as f32).abs() <= 0.02)
+        });
+        let tick_ends = explicit_grid || (near_tick_ends && first_ticks == 7 && (before_boundary || complete_grid));
         let game_clock = !tick_ends && (scale - 1.0).abs() > 0.02
             && (first - scale).abs() < 0.02 && (first - 1.0).abs() > 0.02
             && declared_game_sec.is_some_and(|budget| {

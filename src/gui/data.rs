@@ -405,6 +405,8 @@ struct LightSessionMeta {
 
 #[derive(Deserialize)]
 struct LightIntegrityCheck {
+    #[serde(default)]
+    mixed_weapon_mechanism: bool,
     official_score: f32,
     #[serde(default)]
     // 旧报告的时段证据即使格式有误，也保留历史行和官方成绩。
@@ -620,9 +622,91 @@ struct CachedReport {
     position: usize,
 }
 
+#[derive(Default, Debug)]
+pub(crate) struct ReportSkips {
+    io: usize,
+    syntax: usize,
+    fields: usize,
+}
+
+impl ReportSkips {
+    fn record(&mut self, error: serde_json::Error) {
+        use serde_json::error::Category;
+        match error.classify() {
+            Category::Io => self.io += 1,
+            Category::Syntax | Category::Eof => self.syntax += 1,
+            Category::Data => self.fields += 1,
+        }
+    }
+
+    pub(crate) fn summary(&self, lang: UiLang) -> String {
+        [
+            (self.io, tr(lang, "读取失败", "Read failed")),
+            (
+                self.syntax,
+                tr(lang, "JSON 截断或损坏", "Truncated or corrupt JSON"),
+            ),
+            (
+                self.fields,
+                tr(
+                    lang,
+                    "字段缺失、类型或 null 不合法",
+                    "Missing, invalid or null fields",
+                ),
+            ),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, label)| format!("{label} {n}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct AggregationStats {
+    candidates: usize,
+    included: usize,
+    unavailable: usize,
+    incompatible: usize,
+    skipped: ReportSkips,
+}
+
+impl AggregationStats {
+    pub(crate) fn summary(&self, lang: UiLang) -> String {
+        let mut parts = vec![format!(
+            "{} {} / {} {}",
+            tr(lang, "纳入", "Included"),
+            self.included,
+            tr(lang, "可用", "Available"),
+            self.candidates
+        )];
+        let skipped = self.skipped.summary(lang);
+        if !skipped.is_empty() {
+            parts.push(skipped);
+        }
+        if self.unavailable > 0 {
+            parts.push(format!(
+                "{} {}",
+                tr(lang, "时长、暂停或缺帧", "Timing, pause or gaps"),
+                self.unavailable
+            ));
+        }
+        if self.incompatible > 0 {
+            parts.push(format!(
+                "{} {}",
+                tr(lang, "规则或计数口径不同", "Incompatible runs"),
+                self.incompatible
+            ));
+        }
+        parts.join(" · ")
+    }
+}
+
 /// 只保存上一轮成功解析的索引。摘要所有权留给 App，避免常驻第二份万局字符串。
 #[derive(Default)]
 pub(crate) struct SessionScanCache {
+    pub(crate) skipped: ReportSkips,
     reports: HashMap<PathBuf, CachedReport>,
     #[cfg(test)]
     pub(crate) hits: usize,
@@ -632,6 +716,7 @@ impl SessionScanCache {
     pub(crate) fn refresh(&mut self, root: &Path, save_dir: &Path, sessions: &mut Vec<SessionSummaryEntry>) {
         let now = SystemTime::now();
         let mut old: Vec<_> = std::mem::take(sessions).into_iter().map(Some).collect();
+        self.skipped = ReportSkips::default();
         let previous = std::mem::take(&mut self.reports);
         self.reports.reserve(previous.len());
         sessions.reserve(old.len());
@@ -655,12 +740,21 @@ impl SessionScanCache {
                     { self.hits += 1; }
                     return;
                 }
-                let Ok(raw) = fs::read_to_string(&path) else { return };
-                let Some(entry) = parse_session_header(&path, &raw, stamp.modified) else { return };
+                let Ok(raw) = fs::read(&path) else {
+                    self.skipped.io += 1;
+                    return;
+                };
+                let entry = match parse_session_header(&path, &raw, stamp.modified) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        self.skipped.record(error);
+                        return;
+                    }
+                };
                 self.reports.insert(path, CachedReport {
                     stamp,
                     settled: settled && raw.len() as u64 == stamp.len,
-                    content_hash: super::diagnosis_card::hash_file_bytes(raw.as_bytes()),
+                    content_hash: super::diagnosis_card::hash_file_bytes(&raw),
                     report_streak: entry.max_on_target_streak_ms,
                     position: 0,
                 });
@@ -954,7 +1048,7 @@ pub(crate) fn history_ttk_values(history: &[&SessionSummaryEntry]) -> Vec<f32> {
 pub(crate) fn is_beam_batched_session(report: &AiCoachSessionReport) -> bool {
     let ic = &report.session_meta.integrity_check;
     let n_ev = report.shot_events.len() as u32;
-    !report.beam_mode_resolved
+    !ic.mixed_weapon_mechanism && !report.beam_mode_resolved
         && report.tracking_analysis.applicable
         && n_ev > 100
         && ic.official_shots_fired > n_ev.saturating_mul(2)
@@ -1084,8 +1178,8 @@ pub(crate) fn today_local_ymd() -> (i64, u32, u32) {
     (y, m, d)
 }
 
-fn parse_session_header(path: &Path, raw: &str, modified: Option<SystemTime>) -> Option<SessionSummaryEntry> {
-    let hdr: LightReportHeader = serde_json::from_str(raw).ok()?;
+fn parse_session_header(path: &Path, raw: &[u8], modified: Option<SystemTime>) -> serde_json::Result<SessionSummaryEntry> {
+    let hdr: LightReportHeader = serde_json::from_slice(raw)?;
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1143,7 +1237,7 @@ fn parse_session_header(path: &Path, raw: &str, modified: Option<SystemTime>) ->
         .max(ic_hdr.telemetry_shots_fired);
     let is_empty_run = max_shots_fired == 0;
     // 防护已落盘的历史光束跟靶伪击杀 JSON（shots_fired >= 2000 && kills_total <= 2 && avg_ttk_ms < 500.0）
-    let (kills_total, avg_ttk_ms) = if ttk_sample_valid_with_shots(
+    let (kills_total, avg_ttk_ms) = if ic_hdr.mixed_weapon_mechanism || ttk_sample_valid_with_shots(
         hdr.overall_summary.avg_ttk_ms,
         hdr.overall_summary.kills_total,
         max_shots_fired,
@@ -1205,7 +1299,7 @@ fn parse_session_header(path: &Path, raw: &str, modified: Option<SystemTime>) ->
             .then_some(f64::from(ic_hdr.official_score)),
         accuracy_pct: goal_accuracy,
     };
-    Some(SessionSummaryEntry {
+    Ok(SessionSummaryEntry {
         goal_evidence: Some(goal_evidence),
         sector_settings,
         path: path.to_path_buf(),
@@ -1424,6 +1518,9 @@ pub(crate) fn linear_regression(points: &[(f32, f32)]) -> Option<(f32, f32)> {
 /// 动态点射场景没有持续 >300ms 的跟靶段（因此 `applicable == false`），但同样会逐 tick 写入
 /// 数千条伪事件，其四段反应漏斗实测仅约 `17 ms`，必须一并拦截。
 pub(crate) fn is_beam_tick_session(report: &AiCoachSessionReport) -> bool {
+    if report.session_meta.integrity_check.mixed_weapon_mechanism {
+        return false;
+    }
     if report.is_beam_tracking_session || report.beam_mode_resolved {
         return report.is_beam_tracking_session;
     }
@@ -1448,7 +1545,7 @@ pub(crate) fn is_beam_tick_session(report: &AiCoachSessionReport) -> bool {
 /// 因此 GUI 不能把「事件数为 0」等同于「本局没开火」并退回点击口径渲染一张全零反应漏斗。
 /// 该判定用于把这类会话引导到跟靶 / 平滑度口径，或给出明确的成因说明。
 pub(crate) fn has_shot_events(report: &AiCoachSessionReport) -> bool {
-    !report.shot_events.is_empty()
+    !report.session_meta.integrity_check.mixed_weapon_mechanism && !report.shot_events.is_empty()
 }
 
 /// 平滑度指标是否可用。
@@ -1739,7 +1836,8 @@ pub(crate) fn resolve_max_on_target_streak_ms(
 /// 真实点击式跟靶（事件数虽少但 `is_beam_tick_session == false` 且有事件）不会命中，
 /// 仍走点击口径。
 pub(crate) fn is_continuous_beam_tracking(report: &AiCoachSessionReport) -> bool {
-    report.tracking_analysis.applicable && (is_beam_tick_session(report) || !has_shot_events(report))
+    !report.session_meta.integrity_check.mixed_weapon_mechanism
+        && report.tracking_analysis.applicable && (is_beam_tick_session(report) || !has_shot_events(report))
 }
 
 /// 新报告无有效增益样本时为 (0, None)；兼容旧报告只保存均值的情况。
@@ -1754,10 +1852,11 @@ pub(crate) fn has_sector_gain(s: &TrackingDirectionalSectorStats) -> bool {
 
 /// 全局 KPI 横幅（`render_global_kpi_ribbon`）应采用的展示口径。
 ///
-/// 三种口径决定第 4 / 5 / 6 张卡片的字段来源，避免在光束会话下展示
+/// 四种口径决定第 4 / 5 / 6 张卡片的字段来源，避免在光束会话下展示
 /// 「Initial On-Target 0.0%」「点击牵拉空枪 0 次」「路径效率 0.0%」这类无物理意义的数值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KpiMetricMode {
+    Mixed,
     /// 真实点击 / 甩枪局：沿用原始 6 卡点击口径，不做任何替换。
     Click,
     /// 连续光束跟靶：第 4 卡换为 Tracking On-Target + Velocity Gain，第 6 卡去除点击牵拉。
@@ -1767,9 +1866,15 @@ pub(crate) enum KpiMetricMode {
     BeamSwitching,
 }
 
+pub(crate) fn mixed_mechanism_label(lang: UiLang) -> &'static str {
+    crate::gui::i18n::tr(lang, "机制混合或冲突，逐发分析不可用", "Mixed or conflicting mechanisms · Per-shot analysis unavailable")
+}
+
 /// 依据会话类型解析全局 KPI 横幅口径。
 pub(crate) fn kpi_metric_mode(report: &AiCoachSessionReport) -> KpiMetricMode {
-    if is_continuous_beam_tracking(report) {
+    if report.session_meta.integrity_check.mixed_weapon_mechanism {
+        KpiMetricMode::Mixed
+    } else if is_continuous_beam_tracking(report) {
         KpiMetricMode::BeamTracking
     } else if is_beam_tick_session(report) {
         KpiMetricMode::BeamSwitching
@@ -2031,7 +2136,7 @@ fn clean_report_for_aggregation(mut report: AiCoachSessionReport) -> AiCoachSess
         .integrity_check
         .official_shots_fired
         .max(report.session_meta.integrity_check.telemetry_shots_fired);
-    if is_legacy_beam_false_kill_sample(
+    if !report.session_meta.integrity_check.mixed_weapon_mechanism && is_legacy_beam_false_kill_sample(
         max_shots,
         report.overall_summary.kills_total,
         report.overall_summary.avg_ttk_ms,
@@ -2202,10 +2307,11 @@ pub(crate) fn aggregate_same_scenario_reports(
     // rule change under the same display name must not pool unlike counters.
     let latest = reports.last()?;
     let rule = latest.session_meta.scenario_hash.clone();
+    let mixed = latest.session_meta.integrity_check.mixed_weapon_mechanism;
     let beam = is_beam_tick_session(latest);
     let before = reports.len();
     reports.retain(|r| {
-        if r.session_meta.scenario_hash != rule {
+        if r.session_meta.scenario_hash != rule || r.session_meta.integrity_check.mixed_weapon_mechanism != mixed {
             return false;
         }
         if is_beam_tick_session(r) == beam {
@@ -2349,10 +2455,10 @@ pub(crate) fn aggregate_same_scenario_reports(
     };
 
     let (accuracy_heatmap, valid_3d_runs) = aggregation::target_heatmap(&reports, is_beam_agg);
-    let shot_events = aggregation::chronological_shots(&reports, is_beam_agg);
+    let shot_events = aggregation::chronological_shots(&reports, is_beam_agg || mixed);
     let (flick_kinetics, reaction_time_funnel_ms, directional_anisotropy_8way) = aggregation::flick_and_reaction(&reports);
     let tracking_analysis = aggregation::tracking(&reports);
-    let (smoothness_and_mechanics, target_switching) = aggregation::mechanics_and_switching(&reports, is_beam_agg);
+    let (smoothness_and_mechanics, target_switching) = aggregation::mechanics_and_switching(&reports, is_beam_agg || mixed);
     let intra_run_fatigue_segments = aggregation::fatigue_windows(&reports);
 
     let report = AiCoachSessionReport {
@@ -2368,6 +2474,7 @@ pub(crate) fn aggregate_same_scenario_reports(
             fov_horizontal: (fov_sum / run_count as f64) as f32,
             integrity_check: IntegrityCheck {
                 incomplete_frame_data: false,
+                mixed_weapon_mechanism: mixed,
                 perf_file_matched: perf_matched_any,
                 official_shots_fired: off_fired_sum,
                 telemetry_shots_fired: tel_fired_sum,
@@ -2429,50 +2536,65 @@ pub(crate) fn load_and_aggregate_same_scenario(
     entries: &[&SessionSummaryEntry],
     scenario_name: &str,
     backfilled: &mut Vec<(PathBuf, f32)>,
-) -> Option<AggregatedSessionView> {
+) -> (Option<AggregatedSessionView>, AggregationStats) {
+    let mut stats = AggregationStats {
+        candidates: entries.len(),
+        ..Default::default()
+    };
     let mut reports = Vec::with_capacity(entries.len());
     for entry in entries {
-        if let Ok(raw) = fs::read_to_string(&entry.path) {
-            if let Ok(mut report) = serde_json::from_str::<AiCoachSessionReport>(&raw) {
-                // 历史摘要已缓存的值可直接回填，省去读侧车
-                if report.tracking_analysis.max_on_target_streak_ms <= 0.0
-                    && entry.max_on_target_streak_ms > 0.0
+        let Ok(raw) = fs::read(&entry.path) else {
+            stats.skipped.io += 1;
+            continue;
+        };
+        let mut report = match serde_json::from_slice::<AiCoachSessionReport>(&raw) {
+            Ok(report) => report,
+            Err(error) => {
+                stats.skipped.record(error);
+                continue;
+            }
+        };
+        // 历史摘要已缓存的值可直接回填，省去读侧车
+        if report.tracking_analysis.max_on_target_streak_ms <= 0.0
+            && entry.max_on_target_streak_ms > 0.0
+        {
+            report.tracking_analysis.max_on_target_streak_ms = entry.max_on_target_streak_ms;
+        }
+        let need_vel = report.smoothness_and_mechanics.avg_angular_velocity_deg_s <= 0.05;
+        let need_streak = report.tracking_analysis.applicable
+            && report.tracking_analysis.max_on_target_streak_ms <= 0.0;
+        if need_vel || need_streak {
+            let (replay_opt, _) =
+                crate::gui::app::load_replay_sidecar(&entry.path, &report, UiLang::Zh);
+            if need_vel {
+                if let Some((avg_spd, max_spd)) =
+                    resolve_crosshair_angular_speed_deg_s(&report, replay_opt.as_ref())
                 {
-                    report.tracking_analysis.max_on_target_streak_ms =
-                        entry.max_on_target_streak_ms;
+                    report.smoothness_and_mechanics.avg_angular_velocity_deg_s = avg_spd;
+                    report.smoothness_and_mechanics.max_angular_velocity_deg_s = max_spd;
                 }
-                let need_vel =
-                    report.smoothness_and_mechanics.avg_angular_velocity_deg_s <= 0.05;
-                let need_streak = report.tracking_analysis.applicable
-                    && report.tracking_analysis.max_on_target_streak_ms <= 0.0;
-                if need_vel || need_streak {
-                    let (replay_opt, _) =
-                        crate::gui::app::load_replay_sidecar(&entry.path, &report, UiLang::Zh);
-                    if need_vel {
-                        if let Some((avg_spd, max_spd)) =
-                            resolve_crosshair_angular_speed_deg_s(&report, replay_opt.as_ref())
-                        {
-                            report.smoothness_and_mechanics.avg_angular_velocity_deg_s = avg_spd;
-                            report.smoothness_and_mechanics.max_angular_velocity_deg_s = max_spd;
-                        }
-                    }
-                    if need_streak {
-                        if let Some(streak_ms) =
-                            resolve_max_on_target_streak_ms(&report, replay_opt.as_ref())
-                        {
-                            report.tracking_analysis.max_on_target_streak_ms = streak_ms;
-                            // 侧车回填结果同时登记，调用方可写回 `sessions` 内存缓存：
-                            // 既避免在 1D/7D/30D/AllTime 之间切换时反复读盘解析同一份侧车，
-                            // 也让左侧历史列表与「历史进化」折线图立刻拿到该峰值。
-                            backfilled.push((entry.path.clone(), streak_ms));
-                        }
-                    }
+            }
+            if need_streak {
+                if let Some(streak_ms) =
+                    resolve_max_on_target_streak_ms(&report, replay_opt.as_ref())
+                {
+                    report.tracking_analysis.max_on_target_streak_ms = streak_ms;
+                    // 侧车回填结果同时登记，调用方可写回 `sessions` 内存缓存：
+                    // 既避免在 1D/7D/30D/AllTime 之间切换时反复读盘解析同一份侧车，
+                    // 也让左侧历史列表与「历史进化」折线图立刻拿到该峰值。
+                    backfilled.push((entry.path.clone(), streak_ms));
                 }
-                reports.push(report);
             }
         }
+        reports.push(report);
     }
-    aggregate_same_scenario_reports(&reports, scenario_name)
+    let view = aggregate_same_scenario_reports(&reports, scenario_name);
+    if let Some(a) = &view {
+        stats.included = a.run_count;
+        stats.incompatible = a.excluded_incompatible_runs;
+    }
+    stats.unavailable = reports.len() - stats.included - stats.incompatible;
+    (view, stats)
 }
 
 // 测试用无状态冷扫入口，用于对照增量扫描结果。
@@ -2480,7 +2602,7 @@ pub(crate) fn load_and_aggregate_same_scenario(
 pub(crate) fn scan_sessions_recursive_one_level(root: &Path, out: &mut Vec<SessionSummaryEntry>) {
     visit_session_files(root, true, false, &mut |path, stamp| {
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Some(item) = parse_session_header(&path, &raw, stamp.modified) {
+            if let Ok(item) = parse_session_header(&path, raw.as_bytes(), stamp.modified) {
                 out.push(item);
             }
         }
@@ -2490,12 +2612,152 @@ pub(crate) fn scan_sessions_recursive_one_level(root: &Path, out: &mut Vec<Sessi
 #[cfg(test)]
 fn parse_session_summary(path: &Path) -> Option<SessionSummaryEntry> {
     let raw = fs::read_to_string(path).ok()?;
-    parse_session_header(path, &raw, fs::metadata(path).and_then(|m| m.modified()).ok())
+    parse_session_header(path, raw.as_bytes(), fs::metadata(path).and_then(|m| m.modified()).ok()).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_mechanism_gui_keeps_score_eligibility_and_separates_clicks() {
+        use crate::gui::official_history::{compute_dual_pb, merge_history_rows};
+        let mut report = AiCoachSessionReport::default();
+        report.session_meta.scenario_name = "Pasu".into();
+        report.session_meta.timestamp_utc = "2026-12-29T00:00:00Z".into();
+        report.session_meta.duration_sec = 20.;
+        report.session_meta.integrity_check = IntegrityCheck {
+            perf_file_matched: true,
+            official_score: 911.,
+            official_shots_fired: 2020,
+            telemetry_shots_fired: 2020,
+            official_shots_hit: 1010,
+            telemetry_shots_hit: 1010,
+            ..Default::default()
+        };
+        report.overall_summary.accuracy_pct = 50.;
+        let clicks = report.clone();
+        report.overall_summary.kills_total = 1;
+        report.overall_summary.avg_ttk_ms = 250.;
+        report.tracking_analysis.applicable = true;
+        report.session_meta.integrity_check.mixed_weapon_mechanism = true;
+        assert!(!is_beam_tick_session(&report));
+        assert!(!is_continuous_beam_tracking(&report));
+        assert!(!has_shot_events(&report));
+        assert_eq!(kpi_metric_mode(&report), KpiMetricMode::Mixed);
+        assert_eq!(crate::gui::review_charts::recorded_misses(&report), None);
+        assert_eq!(evidenced_accuracy(&report), Some(50.));
+        let entry = parse_session_header(
+            Path::new("run.json"),
+            &serde_json::to_vec(&report).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(entry.kills_total, 1);
+        let rows = merge_history_rows(&[entry], &[]);
+        let pb = compute_dual_pb(&rows, "pasu");
+        assert_eq!(pb.all_history_pb.unwrap().score, 911.);
+        assert_eq!(pb.complete_pb.unwrap().score, 911.);
+        let agg = aggregate_same_scenario_reports(&[clicks, report], "Pasu").unwrap();
+        assert_eq!(agg.run_count, 1);
+        assert_eq!(kpi_metric_mode(&agg.report), KpiMetricMode::Mixed);
+        assert_eq!(agg.report.overall_summary.kills_total, 1);
+    }
+
+    #[test]
+    fn restart_history_keeps_one_row_per_file_and_excludes_paused_or_late_complete_pb() {
+        use crate::gui::official_history::{compute_dual_pb, merge_history_rows};
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-restart-").unwrap();
+        let mut cache = SessionScanCache::default();
+        let mut sessions = Vec::new();
+        for (i, score) in [120., 140., 160.].into_iter().enumerate() {
+            let mut report = AiCoachSessionReport::default();
+            report.session_meta.scenario_name = "1wall".into();
+            report.session_meta.timestamp_utc = format!("2026-12-29T00:00:{:02}Z", i * 7);
+            report.session_meta.duration_sec = 6.;
+            report.session_meta.integrity_check = IntegrityCheck {
+                perf_file_matched: true,
+                official_score: score,
+                pause_detected: i == 1,
+                incomplete_frame_data: i == 2,
+                official_shots_fired: 12,
+                telemetry_shots_fired: 12,
+                official_shots_hit: 10,
+                telemetry_shots_hit: 10,
+                ..Default::default()
+            };
+            fs::write(
+                dir.path().join(format!("{i}.json")),
+                serde_json::to_vec(&report).unwrap(),
+            )
+            .unwrap();
+            for _ in 0..2 {
+                cache.refresh(dir.path(), dir.path(), &mut sessions);
+                assert_eq!(sessions.len(), i + 1);
+            }
+        }
+        let rows = merge_history_rows(&sessions, &[]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            compute_dual_pb(&rows, "1wall").complete_pb.unwrap().score,
+            120.
+        );
+    }
+
+    #[test]
+    fn aggregation_reports_skips_without_modifying_old_json() {
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-agg-").unwrap();
+        let old = include_str!("../../tests/fixtures/synthetic_legacy_session.json");
+        let current: AiCoachSessionReport = serde_json::from_str(old).unwrap();
+        let mut stripped = serde_json::to_value(current).unwrap();
+        assert!(stripped
+            .as_object_mut()
+            .unwrap()
+            .remove("is_beam_tracking_session")
+            .is_some());
+        assert!(stripped["session_meta"]["integrity_check"]
+            .as_object_mut()
+            .unwrap()
+            .remove("duration_unverified")
+            .is_some());
+        let optional = stripped.to_string();
+        stripped["overall_summary"]["accuracy_pct"] = serde_json::Value::Null;
+        let invalid = stripped.to_string();
+        let raws = [old, &optional, &invalid, &old[..old.len() / 2]];
+        let mut entries = Vec::new();
+        for (i, raw) in raws.iter().enumerate() {
+            let path = dir.path().join(format!("run{i}.json"));
+            fs::write(&path, raw).unwrap();
+            // 扫描后文件损坏时仍有先前的候选摘要。
+            entries.push(parse_session_header(&path, old.as_bytes(), None).unwrap());
+        }
+        let refs: Vec<_> = entries.iter().collect();
+        let (view, stats) = load_and_aggregate_same_scenario(&refs, "SyntheticLegacy", &mut vec![]);
+        assert_eq!(view.unwrap().run_count, 2);
+        assert_eq!(
+            (stats.skipped.io, stats.skipped.fields, stats.skipped.syntax),
+            (0, 1, 1)
+        );
+        assert!(stats.summary(UiLang::Zh).contains("纳入 2 / 可用 4"));
+        for (entry, raw) in entries.iter().zip(raws) {
+            assert_eq!(fs::read_to_string(&entry.path).unwrap(), raw);
+        }
+        let mut cache = SessionScanCache::default();
+        let mut sessions = vec![];
+        cache.refresh(dir.path(), dir.path(), &mut sessions);
+        assert_eq!(sessions.len(), 2);
+        assert_eq!((cache.skipped.fields, cache.skipped.syntax), (1, 1));
+        let mut missing = entries[0].clone();
+        missing.path = dir.path().join("gone.json");
+        let (empty, stats) = load_and_aggregate_same_scenario(
+            &[&missing, refs[2], refs[3]],
+            "SyntheticLegacy",
+            &mut vec![],
+        );
+        assert!(empty.is_none());
+        assert_eq!(stats.skipped.io, 1);
+        assert!(stats.summary(UiLang::Zh).contains("纳入 0 / 可用 3"));
+    }
 
     /// 旧存档场景名回填：Tile / Cube / Box 必须识别为方块，SmoothBot 识别为胶囊，
     /// 1wall 系列是 Spheroid 靶，不得识别为方块；未知场景返回 None。

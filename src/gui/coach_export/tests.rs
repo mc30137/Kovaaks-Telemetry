@@ -945,7 +945,7 @@
                 has_replay_sidecar: true,
                 replay_frame_count: 6757,
                 target_count: 12,
-                shot_event_count: 113,
+                shot_event_count: Some(113),
                 est_tier1_tokens: 1050,
                 est_tier2_tokens: 5436,
                 est_tier3_tokens: 12936,
@@ -1720,6 +1720,94 @@
     }
 
     #[test]
+    fn mixed_mechanism_exports_counts_without_discrete_metrics() {
+        use super::objective::*;
+        let dir = crate::temp_util::StagingTempDir::with_prefix("kw-mixed-").unwrap();
+        let entry = mk_entry(dir.path(), "2026-12-29", "mixed.json", "Pasu");
+        let mut report: AiCoachSessionReport =
+            serde_json::from_slice(&fs::read(&entry.path).unwrap()).unwrap();
+        report.session_meta.integrity_check = crate::types::IntegrityCheck {
+            mixed_weapon_mechanism: true,
+            perf_file_matched: true,
+            official_score: 911.,
+            official_shots_fired: 1020,
+            telemetry_shots_fired: 1020,
+            official_shots_hit: 510,
+            telemetry_shots_hit: 510,
+            ..Default::default()
+        };
+        report.tracking_analysis.applicable = true;
+        report.overall_summary.accuracy_pct = 50.;
+        let raw = serde_json::to_string(&report).unwrap();
+        for tier in [
+            AiReplayDetailTier::Tier1Summary,
+            AiReplayDetailTier::Tier2KeyReplay,
+            AiReplayDetailTier::Tier3FullTrajectory,
+        ] {
+            let json = build_tiered_objective_json_value(
+                &entry,
+                &raw,
+                Some(&report),
+                None,
+                tier,
+                UiLang::Zh,
+            );
+            assert_eq!(json["is_beam_tracking_session"], false);
+            let ic = &json["session_meta"]["integrity_check"];
+            assert_eq!(ic["mixed_weapon_mechanism"], true);
+            assert_eq!(ic["official_score"], 911.);
+            assert_eq!(ic["telemetry_shots_fired"], 1020);
+            assert!(json.get("shot_events_compact_csv").is_none());
+        }
+        fs::write(&entry.path, &raw).unwrap();
+        let estimate = estimate_session_tier_tokens(&entry);
+        assert!(!estimate.is_beam_or_tracking);
+        assert_eq!(estimate.shot_event_count, None);
+        let seq = crate::gui::replay_math::ReplaySequence {
+            duration_ms: 2000,
+            frames: [0., 2000.]
+                .into_iter()
+                .map(|t_ms| crate::gui::replay_math::ResolvedFrame {
+                    t_ms,
+                    cam_pos: [0.; 3],
+                    pitch_deg: 0.,
+                    yaw_deg: 0.,
+                    primary_uid: 0,
+                    targets: vec![],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let digest = format_replay_digest_for_ai(
+            &seq,
+            Some(&report),
+            AiReplayDetailTier::Tier2KeyReplay,
+            UiLang::En,
+        );
+        assert!(digest.contains(",NA,NA"));
+        assert!(digest.contains("Per-shot analysis unavailable"));
+        assert!(!digest.contains("Continuous beam session"));
+        let rows = [build_objective_row(0, &entry, Some(&report), UiLang::En)];
+        let csv = format_web_ai_csv(&rows);
+        let fields: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+        assert!(fields[4].contains("Per-shot analysis unavailable"));
+        assert_eq!(&fields[12..14], &["510", "1020"]);
+        assert!(fields[22..30].iter().all(|v| v.is_empty()));
+        assert!(fields[33..41].iter().all(|v| v.is_empty()));
+        let md = format_web_ai_markdown_or_txt(
+            &rows,
+            &[],
+            AiReplayDetailTier::Tier1Summary,
+            "",
+            true,
+            UiLang::En,
+        );
+        assert!(md.contains("510/1020"));
+        assert!(!md.contains("Initial On-Target 0.0%"));
+        assert!(!md.contains("Continuous Beam Tracking"));
+    }
+
+    #[test]
     fn web_export_keeps_discrete_clicks_and_distinguishes_beam_switching() {
         let dir = temp_dir_for_test("mixed");
         let entry = mk_entry(&dir, "2026-12-01", "pasu.json", "Pasu");
@@ -1741,7 +1829,7 @@
         };
         let click = export(&report, WebAiExportFormat::MarkdownPrompt);
         let estimate = estimate_session_tier_tokens(&entry);
-        assert_eq!(estimate.shot_event_count, 1);
+        assert_eq!(estimate.shot_event_count, Some(1));
         assert!(!estimate.is_beam_or_tracking);
         assert!(click.contains("Initial On-Target 73.0%"));
         assert!(click.contains("TTFS 412ms"));
@@ -1782,7 +1870,7 @@
         ];
         let json = export(&report, WebAiExportFormat::CombinedJson);
         let estimate = estimate_session_tier_tokens(&entry);
-        assert_eq!(estimate.shot_event_count, 0);
+        assert_eq!(estimate.shot_event_count, None);
         assert!(estimate.is_beam_or_tracking);
         assert!(!json.contains("shot_events_compact_csv"));
         let summary: Value = serde_json::from_str(&json).unwrap();

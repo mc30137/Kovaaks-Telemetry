@@ -384,6 +384,10 @@ pub(crate) fn draw_no_shot_events_notice(
     lang: UiLang,
 ) {
     let ic = &report.session_meta.integrity_check;
+    if ic.mixed_weapon_mechanism {
+        ui.label(crate::gui::data::mixed_mechanism_label(lang));
+        return;
+    }
     show_inset(ui, |ui| {
         ui.label(
             RichText::new(tr(

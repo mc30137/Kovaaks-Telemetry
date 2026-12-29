@@ -189,7 +189,7 @@ fn dimension_specs(
             ("smoothness", smooth, 0.12),
             ("consistency", stable, 0.10),
         ],
-        None => [
+        Some(KpiMetricMode::Mixed) | None => [
             (
                 "accuracy_or_tot",
                 tr(lang, "精准 / 在靶", "Acc / On-Target"),
@@ -235,7 +235,9 @@ pub(crate) fn compute_local_session_insights(
     let is_tracking_cont = mode == KpiMetricMode::BeamTracking;
     let has_shots = !is_beam_tick && has_shot_events(report);
 
-    let mode_label = if is_tracking_cont {
+    let mode_label = if mode == KpiMetricMode::Mixed {
+        crate::gui::data::mixed_mechanism_label(lang).to_string()
+    } else if is_tracking_cont {
         tr(lang, "连续跟靶 · Tracking", "Continuous Tracking").to_string()
     } else if is_beam_tick {
         tr(lang, "光束转火 · Beam Switching", "Beam Switching").to_string()
@@ -298,7 +300,9 @@ pub(crate) fn compute_local_session_insights(
     } else {
         let acc = sum.accuracy_pct;
         let sc = clamp_score(30.0 + (acc - 35.0) * 1.15, 25.0, 99.0);
-        let summary = if is_beam_tick {
+        let summary = if mode == KpiMetricMode::Mixed {
+            crate::gui::data::mixed_mechanism_label(lang)
+        } else if is_beam_tick {
             tr(
                 lang,
                 "按光束命中次数与开火次数计算，不计作逐发点击。",
@@ -734,6 +738,7 @@ pub(crate) fn compute_local_session_insights(
                 .to_string()
             }
         }
+        _ if mode == KpiMetricMode::Mixed => crate::gui::data::mixed_mechanism_label(lang).to_string(),
         _ if is_beam_tick && !is_tracking_cont => {
             if weakest.score < 84 {
                 tr(

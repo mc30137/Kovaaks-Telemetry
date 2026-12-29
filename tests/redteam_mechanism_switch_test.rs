@@ -10,7 +10,7 @@
 //!
 //! **真实数据锚定**（不凭空造数）：
 //! - 真实会话 `KOVAAKS_SLOWMO_FIXTURE`：
-//!   其 `shot_events[].t_ms` 由与 `detect_beam_tracking_session` **完全相同**的计数器增量
+//!   其 `shot_events[].t_ms` 由与 `detect_fire_mode` **完全相同**的计数器增量
 //!   检测逻辑产出（`projection_3d.rs::detect_and_project_shots` 与 `ai_coach_schema.rs`
 //!   的 `inc_timestamps` 采集逐条同构），因此可无损还原该局的真实开火事件时间轴。
 //! - 真实场景 `Skeet Tracking.sce`（本机已安装）：`time_between_shots_s = 0.05`、
@@ -157,7 +157,7 @@ fn build_burst_fire_times(
 #[test]
 fn real_slowmo_beam_timeline_must_still_be_detected_as_beam() {
     let Some(report) = load_slowmo_beam_report() else {
-        println!("[SKIP] 未设置 KOVAAKS_SLOWMO_FIXTURE，跳过慢放样本回归");
+        assert_pure_beam(61.59);
         return;
     };
 
@@ -243,44 +243,26 @@ fn real_scenario_fixed_rate_bursts_with_high_silence_must_not_be_beam() {
         "定频 50ms 点射（14 发/击杀 + 1s 转火停顿，断档 ≈ 60%）被误判为连续光束，逐发数据被清空"
     );
     assert!(
-        !out.shot_events.is_empty(),
+        out.shot_events.len() == 280 && !out.session_meta.integrity_check.mixed_weapon_mechanism,
         "非光束会话必须保留逐发 shot_events"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 面 2 · 用例 3（边界测量，不做断言）：断档占比刚好低于 35% 阈值时的实际判定
-// ---------------------------------------------------------------------------
-
 #[test]
-fn measure_silence_ratio_boundary_behavior() {
-    let interval_ms = 50.0;
-    let shots_per_kill = 14;
-    println!("[边界测量] 真实场景 Skeet Tracking（tbs=50ms / htk=14）不同转火停顿下的判定：");
-    println!("  停顿(ms)  断档占比   is_beam  shot_events  逐发指标是否被销毁");
-    for pause_ms in [100.0, 200.0, 300.0, 350.0, 400.0, 500.0, 700.0, 1000.0] {
-        let fire_times = build_burst_fire_times(interval_ms, shots_per_kill, pause_ms, 20);
-        let hit_flags = vec![true; fire_times.len()];
-        let window_ms = fire_times.last().copied().unwrap_or(0.0) + 50.0;
-        let frames = build_frames_from_fire_times(window_ms, &fire_times, &hit_flags, 0xC0C);
-        let out = analyze_session(&frames, None);
-        let silence = pause_ms / (13.0 * interval_ms + pause_ms);
-        println!(
-            "  {:>8}  {:>7.1}%  {:>7}  {:>11}  {}",
-            pause_ms,
-            silence * 100.0,
-            out.is_beam_tracking_session,
-            out.shot_events.len(),
-            if out.is_beam_tracking_session {
-                "是（shot_events 清空 + 四项归零）"
-            } else {
-                "否"
-            }
+fn silence_ratio_boundary_is_conflicting() {
+    for pause_ms in [348.0, 350.0, 352.0, 400.0] {
+        let times = build_burst_fire_times(50.0, 14, pause_ms, 20);
+        let frames = build_frames_from_fire_times(times[279] + 50.0, &times, &[true; 280], 1);
+        let report = analyze_session(&frames, None);
+        assert_suppressed(&report);
+        assert_eq!(
+            report.session_meta.integrity_check.telemetry_shots_fired,
+            280
         );
     }
 }
 
-// ---------------------------------------------------------------------------
 // 面 3 · 用例 4：局中切换武器实例（真实多武器场景）→ 计数器跨度不得归因漂移
 // ---------------------------------------------------------------------------
 
@@ -339,6 +321,8 @@ fn mid_session_weapon_switch_must_not_corrupt_counter_span() {
 
     let out = analyze_session(&frames, None);
     let fired_span = out.session_meta.integrity_check.telemetry_shots_fired;
+    assert_eq!(out.shot_events.len(), 40);
+    assert!(!out.session_meta.integrity_check.mixed_weapon_mechanism);
     println!(
         "[多武器] A 打 {} 发 + B 打 {} 发 → telemetry_shots_fired={} （期望 40）",
         fired_a, fired_b, fired_span
@@ -404,6 +388,8 @@ fn same_actor_counter_reset_must_not_underflow_or_lose_increments() {
 
     let out = analyze_session(&frames, None);
     let fired_span = out.session_meta.integrity_check.telemetry_shots_fired;
+    assert_eq!(out.shot_events.len(), 40);
+    assert!(!out.session_meta.integrity_check.mixed_weapon_mechanism);
     println!(
         "[同 actor 回落] 20 发后归零再打 20 发 → telemetry_shots_fired={} shot_events={}",
         fired_span,
@@ -480,7 +466,7 @@ fn cold_start_timestamp_parser_must_never_panic_on_external_input() {
 }
 
 // ---------------------------------------------------------------------------
-// 面 4 · 用例 7：历史 JSON 向后兼容（缺字段 / null 数值）不得反序列化失败
+// 面 4 · 用例 7：历史 JSON 兼容后加字段缺失，但拒绝非法 null
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -526,97 +512,161 @@ fn legacy_session_json_missing_later_added_fields_must_still_load() {
     );
     println!("[历史 JSON] 合成会话移除后加字段后仍成功加载");
 
-    // 数值字段为 null（serde 对 NaN 的序列化产物）时的行为：只要求不 panic，
-    // 并把实际结果打印出来供人工判断是否属于「静默丢局」。
-    let mut v2: serde_json::Value = serde_json::from_str(text).expect("合成会话 JSON");
-    if let Some(sum) = v2
-        .get_mut("overall_summary")
-        .and_then(|s| s.as_object_mut())
-    {
-        sum.insert("accuracy_pct".into(), serde_json::Value::Null);
+    let mut invalid: serde_json::Value = serde_json::from_str(text).unwrap();
+    invalid["overall_summary"]["accuracy_pct"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<AiCoachSessionReport>(invalid).is_err());
+    let old = parsed.unwrap();
+    assert!(!old.session_meta.integrity_check.mixed_weapon_mechanism);
+    assert!(!serde_json::to_string(&old)
+        .unwrap()
+        .contains("mixed_weapon_mechanism"));
+}
+
+fn assert_pure_beam(dt: f64) {
+    let times: Vec<_> = (1..=160).map(|i| dt * i as f64).collect();
+    let frames = build_frames_from_fire_times(dt * 161., &times, &[true; 160], 42);
+    let report = analyze_session(&frames, None);
+    assert!(report.is_beam_tracking_session);
+    assert!(report.shot_events.is_empty());
+    assert_eq!(report.session_meta.integrity_check.telemetry_shots_hit, 160);
+    assert!(!serde_json::to_string(&report)
+        .unwrap()
+        .contains("mixed_weapon_mechanism"));
+}
+
+#[test]
+fn pure_mechanisms_remain_distinct() {
+    for dt in [10., 61.59, 54.34] {
+        assert_pure_beam(dt);
     }
-    let with_null = serde_json::to_string(&v2).expect("重新序列化");
-    let r2 = catch_unwind(AssertUnwindSafe(|| {
-        serde_json::from_str::<AiCoachSessionReport>(&with_null)
-    }));
-    assert!(r2.is_ok(), "含 null 数值字段的 JSON 反序列化触发了 panic");
-    println!(
-        "[历史 JSON] accuracy_pct=null → {}",
-        match r2.unwrap() {
-            Ok(_) => "加载成功".to_string(),
-            Err(e) => format!("加载失败（该局会被静默跳过）：{e}"),
-        }
+    let times: Vec<_> = (1..=40).map(|i| i as f64 * 500.).collect();
+    let frames = build_frames_from_fire_times(20000., &times, &[true; 40], 7);
+    let report = analyze_session(&frames, None);
+    assert_eq!(report.shot_events.len(), 40);
+    assert!(!report.is_beam_tracking_session);
+    assert!(!serde_json::to_string(&report)
+        .unwrap()
+        .contains("mixed_weapon_mechanism"));
+}
+
+fn assert_suppressed(report: &AiCoachSessionReport) {
+    use kovaaks_telemetry::diagnosis::{diagnose_session, DiagnosisInput, GateStatus};
+    assert!(report.session_meta.integrity_check.mixed_weapon_mechanism);
+    assert!(!report.is_beam_tracking_session);
+    assert!(report.shot_events.is_empty());
+    let json = serde_json::to_value(report).unwrap();
+    let default = serde_json::to_value(AiCoachSessionReport::default()).unwrap();
+    for field in [
+        "flick_kinetics",
+        "directional_anisotropy_8way",
+        "reaction_time_funnel_ms",
+    ] {
+        assert_eq!(json[field], default[field]);
+    }
+    assert_eq!(
+        json["smoothness_and_mechanics"]["click_disturbance"],
+        default["smoothness_and_mechanics"]["click_disturbance"]
+    );
+    let decoded: AiCoachSessionReport = serde_json::from_value(json).unwrap();
+    let diagnosis = diagnose_session(&DiagnosisInput {
+        report: &decoded,
+        history_reports: &[],
+        perf_run: None,
+        prior_perf_runs: &[],
+    });
+    assert_eq!(diagnosis.gate.status, GateStatus::Abstained);
+    assert!(diagnosis
+        .gate
+        .reasons
+        .iter()
+        .any(|r| r.zh.contains("逐发") && r.en.contains("Per-shot")));
+    assert!(diagnosis.primary_findings.is_empty());
+    assert!(!report.intra_run_fatigue_segments.is_empty());
+}
+
+#[test]
+fn irregular_batched_beam_followed_by_clicks_is_not_discrete() {
+    // 交替 30/44 ms，既不是 <=25 ms 高频，亦非 ±10% 定频。
+    let mut t = 0.;
+    let mut times = Vec::new();
+    for i in 0..60 {
+        t += if i % 2 == 0 { 30. } else { 44. };
+        times.push(t);
+    }
+    let end = t;
+    times.extend((1..=12).map(|i| end + 500. * i as f64));
+    let mut input = build_frames_from_fire_times(end + 6000., &times, &[true; 72], 1);
+    for frame in &mut input {
+        frame.shots_fired_total += 2 * frame.shots_fired_total.min(60);
+    }
+    let report = analyze_session(&input, None);
+    assert_suppressed(&report);
+    assert_eq!(
+        report.session_meta.integrity_check.telemetry_shots_fired,
+        192
     );
 }
 
-// ---------------------------------------------------------------------------
-// 面 3 · 用例 8（边界测量，不做断言）：光束武器 + 点击武器混用的真实多武器场景
-// ---------------------------------------------------------------------------
-
-/// 本机 45 个真实多武器场景中，存在「光束级射速 + 点击级射速」共存组合，例如：
-/// `Smooth Tracking` = [0.01, 1.0, 0.8, 0.01]、`Thin Gauntlet V2` = [0.01, 1.0, 0.8, 0.05]、
-/// `POPCORN` = [0.1, 0.01]、`Amare Dynamic TAF Micro` = [0.1, 0.01]。
-/// 本用例测量「局中先用光束武器、后换点击武器」时整局的光束判定与逐发数据留存情况。
 #[test]
-fn measure_mixed_beam_and_click_weapon_session() {
-    let bot = real_smoothbot();
-    let dt = 2.0f64;
-    let beam_weapon: u64 = 0x1111_0001;
-    let click_weapon: u64 = 0x2222_0002;
-
-    println!("[混用武器] 光束武器(10ms) + 点击武器(500ms) 同局，测量整局判定：");
-    println!("  光束段时长(s)  点击段时长(s)  光束事件数  点击事件数  is_beam  shot_events");
-
-    for (beam_sec, click_sec) in [(10.0, 10.0), (20.0, 10.0), (10.0, 20.0), (5.0, 25.0)] {
-        let mut frames = Vec::new();
-        let total_ms = (beam_sec + click_sec) * 1000.0;
-        let steps = (total_ms / dt).ceil() as usize;
-        let mut beam_events = 0u32;
-        let mut click_events = 0u32;
-        for step in 0..=steps {
-            let t_ms = step as f64 * dt;
-            let (weapon, fired) = if t_ms <= beam_sec * 1000.0 {
-                beam_events = (t_ms / 10.0) as u32;
-                (beam_weapon, beam_events)
-            } else {
-                click_events = ((t_ms - beam_sec * 1000.0) / 500.0) as u32;
-                (click_weapon, click_events)
-            };
-            let mut b = bot;
-            b.pos = [1000.0, 0.0, 100.0];
-            frames.push(WorldFrameSnapshot {
-                timestamp_ms: t_ms,
-                cam_pos: [0.0, 0.0, 100.0],
-                cam_rot: [0.0, 0.0, 0.0],
-                cam_fov: 103.0,
-                mouse_dx: 0,
-                mouse_dy: 0,
-                raw_input_events: step as u64,
-                capture_gap: false,
-                lmb_pressed: false,
-                shots_fired_total: fired,
-                shots_hit_total: fired / 2,
-                damage_total: 0.0,
-                active_bots_count: 1,
-                bots: {
-                    let mut arr = [BotSnapshot::default(); 16];
-                    arr[0] = b;
-                    arr
-                },
-                weapon_counter_valid: true,
-                weapon_actor_id: weapon,
-                ..Default::default()
-            });
+fn mixed_mechanisms_both_orders_same_or_different_actor() {
+    for (beam_sec, click_sec) in [(10, 10), (20, 10), (10, 20), (5, 25)] {
+        for reverse in [false, true] {
+            for same_actor in [false, true] {
+                let mut segments = [(beam_sec * 1000, 10), (click_sec * 1000, 500)];
+                if reverse {
+                    segments.reverse();
+                }
+                let duration = (beam_sec + click_sec) * 1000;
+                let mut frames = build_frames_from_fire_times(duration as f64, &[], &[], 1);
+                let (split, first_dt) = segments[0];
+                for f in &mut frames {
+                    let t = f.timestamp_ms as u32;
+                    let fired = if t <= split {
+                        t / first_dt
+                    } else {
+                        let base = if same_actor {
+                            split / first_dt
+                        } else {
+                            f.weapon_actor_id = 2;
+                            0
+                        };
+                        base + (t - split) / segments[1].1
+                    };
+                    f.shots_fired_total = fired;
+                    f.shots_hit_total = fired / 2;
+                    f.cam_rot[1] = (t as f32 / 400.).sin();
+                }
+                let total = beam_sec * 100 + click_sec * 2;
+                let perf = OfficialPerfSummary {
+                    perf_file_matched: true,
+                    official_score: 911.,
+                    official_shots_fired: total,
+                    official_shots_hit: total / 2,
+                    duration_sec: duration as f64 / 1000.,
+                    scenario_name: "Pasu".into(),
+                    ..Default::default()
+                };
+                let report = analyze_session(&frames, Some(&perf));
+                assert_suppressed(&report);
+                let ic = &report.session_meta.integrity_check;
+                assert_eq!(
+                    (ic.telemetry_shots_fired, ic.telemetry_shots_hit),
+                    (total, total / 2)
+                );
+                assert_eq!(
+                    (
+                        ic.official_shots_fired,
+                        ic.official_shots_hit,
+                        ic.official_score
+                    ),
+                    (total, total / 2, 911.)
+                );
+                assert!(!ic.frame_analysis_unavailable());
+                assert_eq!(report.overall_summary.accuracy_pct, 50.);
+                assert!(report.tracking_analysis.applicable);
+                assert!(report.smoothness_and_mechanics.avg_angular_velocity_deg_s > 0.);
+                assert_eq!(report.target_switching.avg_overkill_stop_delay_ms, 0.);
+            }
         }
-        let out = analyze_session(&frames, None);
-        println!(
-            "  {:>12}  {:>13}  {:>10}  {:>11}  {:>7}  {:>11}",
-            beam_sec,
-            click_sec,
-            beam_events,
-            click_events,
-            out.is_beam_tracking_session,
-            out.shot_events.len()
-        );
     }
 }

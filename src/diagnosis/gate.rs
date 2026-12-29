@@ -17,6 +17,9 @@ pub fn resolve_mechanism_profile(
     report: &AiCoachSessionReport,
     perf_run: Option<&PerfDecodedRun>,
 ) -> MechanismProfile {
+    if report.session_meta.integrity_check.mixed_weapon_mechanism {
+        return MechanismProfile::OfficialScoreOnly;
+    }
     if is_backfill_coordinate_system(&report.accuracy_heatmap.coordinate_system)
         && report.shot_events.is_empty()
         && !report.tracking_analysis.applicable
@@ -174,7 +177,13 @@ pub fn evaluate_quality_gate(
         available.push("3d_target_projection".to_string());
     }
 
-    if is_discrete_click_mechanism(mechanism) {
+    if ic.mixed_weapon_mechanism {
+        missing.push("shot_events".to_string());
+        hard_reasons.push(BilingualText::new(
+            "武器机制混合或证据冲突，本局逐发分析证据不足。",
+            "Mixed weapon mechanisms or conflicting evidence. Per-shot analysis is unavailable.",
+        ));
+    } else if is_discrete_click_mechanism(mechanism) {
         if !report.shot_events.is_empty() && !is_beam {
             available.push("shot_events".to_string());
             // A reconciled raw counter does not prove the geometry-projected

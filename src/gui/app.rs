@@ -359,6 +359,7 @@ pub struct KovaaksCoachApp {
     custom_date_start: String,
     custom_date_end: String,
     aggregated_view: Option<AggregatedSessionView>,
+    aggregation_stats: crate::gui::data::AggregationStats,
     aggregated_cache_key: Option<String>,
 
     sessions: Vec<SessionSummaryEntry>,
@@ -562,10 +563,13 @@ pub(crate) fn load_replay_sidecar(
                     ),
                 );
             }
-            seq.performance = crate::gui::replay_math::ReplayPerformance::build(
-                &seq,
-                crate::gui::data::is_beam_tick_session(report),
-            );
+            // 纯击杀侧车的旧版回退会把击杀当作命中事件。
+            if !report.session_meta.integrity_check.mixed_weapon_mechanism {
+                seq.performance = crate::gui::replay_math::ReplayPerformance::build(
+                    &seq,
+                    crate::gui::data::is_beam_tick_session(report),
+                );
+            }
             (Some(seq), None)
         }
         Err(err) => (
@@ -819,6 +823,7 @@ impl KovaaksCoachApp {
             custom_date_start: String::new(),
             custom_date_end: String::new(),
             aggregated_view: None,
+            aggregation_stats: Default::default(),
             aggregated_cache_key: None,
             sessions: Vec::new(),
             session_scan_cache: SessionScanCache::default(),
@@ -1799,7 +1804,7 @@ impl KovaaksCoachApp {
                         .integrity_check
                         .official_shots_fired
                         .max(report.session_meta.integrity_check.telemetry_shots_fired);
-                    if is_legacy_beam_false_kill_sample(
+                    if !report.session_meta.integrity_check.mixed_weapon_mechanism && is_legacy_beam_false_kill_sample(
                         max_shots,
                         report.overall_summary.kills_total,
                         report.overall_summary.avg_ttk_ms,
@@ -1928,7 +1933,7 @@ impl KovaaksCoachApp {
             .integrity_check
             .official_shots_fired
             .max(report.session_meta.integrity_check.telemetry_shots_fired);
-        if is_legacy_beam_false_kill_sample(
+        if !report.session_meta.integrity_check.mixed_weapon_mechanism && is_legacy_beam_false_kill_sample(
             max_shots,
             report.overall_summary.kills_total,
             report.overall_summary.avg_ttk_ms,
@@ -2025,11 +2030,8 @@ impl KovaaksCoachApp {
         );
         let mut backfilled: Vec<(PathBuf, f32)> = Vec::new();
         self.history_verdict = None;
-        self.aggregated_view = if matched.is_empty() {
-            None
-        } else {
-            load_and_aggregate_same_scenario(&matched, scen, &mut backfilled)
-        };
+        (self.aggregated_view, self.aggregation_stats) =
+            load_and_aggregate_same_scenario(&matched, scen, &mut backfilled);
         // 把侧车回填出的连击峰值写回 `sessions` 内存缓存：实现「单次懒回填、终身复用」，
         // 否则每次切换 1D/7D/30D/AllTime 都会重复解析同一份 `.replay.json`，
         // 且左侧历史列表与「历史进化」折线在用户点开该局之前一直显示 `—`。
@@ -2444,6 +2446,15 @@ impl KovaaksCoachApp {
                         } else {
                             None
                         };
+                        if self.time_scope != ScenarioTimeScope::CurrentRun {
+                            ui.label(self.aggregation_stats.summary(lang));
+                            // 摘要都无法读取时不可推断所属场景，也不混入本场景分母。
+                            let skipped = self.session_scan_cache.skipped.summary(lang);
+                            if !skipped.is_empty() {
+                                ui.colored_label(palette::AMBER, format!("{} · {skipped}",
+                                    tr(lang, "全库扫描另跳过", "Also skipped across library")));
+                            }
+                        }
                         if self.time_scope != ScenarioTimeScope::CurrentRun && self.aggregated_view.is_none() {
                             render_empty_scope_notice(
                                 ui,

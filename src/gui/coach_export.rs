@@ -1691,18 +1691,18 @@ impl CoachExportPage {
                                         if confirm.has_replay_sidecar {
                                             match lang {
                                                 UiLang::Zh => format!(
-                                                    "有效时长 {:.1}s · 125Hz 回放侧车 {} 帧 · 登记目标实体 {} 个 · 离散开火 {} 发",
+                                                    "有效时长 {:.1}s · 125Hz 回放侧车 {} 帧 · 登记目标实体 {} 个 · 离散开火 {}",
                                                     confirm.duration_sec,
                                                     confirm.replay_frame_count,
                                                     confirm.target_count,
-                                                    confirm.shot_event_count
+                                                    confirm.shot_event_count.map_or_else(|| "不可用".into(), |n| format!("{n} 发"))
                                                 ),
                                                 UiLang::En => format!(
-                                                    "Duration {:.1}s · 125Hz sidecar {} frames · {} targets · {} shots",
+                                                    "Duration {:.1}s · 125Hz sidecar {} frames · {} targets · discrete shots {}",
                                                     confirm.duration_sec,
                                                     confirm.replay_frame_count,
                                                     confirm.target_count,
-                                                    confirm.shot_event_count
+                                                    confirm.shot_event_count.map_or_else(|| "N/A".into(), |n| n.to_string())
                                                 ),
                                             }
                                         } else {

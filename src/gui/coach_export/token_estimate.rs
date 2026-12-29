@@ -67,13 +67,13 @@ pub fn estimate_session_tier_tokens(entry: &SessionSummaryEntry) -> Tier3Confirm
     let parsed_report = serde_json::from_str::<AiCoachSessionReport>(&raw_main).ok();
     let is_beam_or_tracking = parsed_report
         .as_ref()
-        .map(|r| kpi_metric_mode(r) != KpiMetricMode::Click)
+        .map(|r| matches!(kpi_metric_mode(r), KpiMetricMode::BeamTracking | KpiMetricMode::BeamSwitching))
         .unwrap_or(entry.category == ScenarioCategory::Tracking);
     // 旧光束局的逐 tick 事件会在导出时移除，不计入离散点击。
     let shot_count = parsed_report
         .as_ref()
-        .filter(|_| !is_beam_or_tracking)
-        .map_or(0, |r| r.shot_events.len());
+        .filter(|r| !is_beam_or_tracking && crate::gui::data::has_shot_events(r))
+        .map(|r| r.shot_events.len());
     let duration_sec = parsed_report
         .as_ref()
         .map(|r| {
@@ -103,7 +103,7 @@ pub fn estimate_session_tier_tokens(entry: &SessionSummaryEntry) -> Tier3Confirm
     // 一档：全局统计表 + 3D 靶面指标摘要 ≈ 1,050 tokens
     let est_tier1_tokens = 1_050usize;
     // 二档：一档 + 紧凑 CSV 逐发表（每发 ~22 tokens，省去 87% JSON 键名）+ 2s 时间轴 + 关键失误前 350ms 微回放
-    let compact_shots_tokens = shot_count * 22;
+    let compact_shots_tokens = shot_count.map_or(0, |count| count * 22);
     let micro_replay_tokens = if has_replay { 1_450 } else { 0 };
     let est_tier2_tokens = est_tier1_tokens + compact_shots_tokens + micro_replay_tokens + 450;
     // 三档：二档 + 全程 10Hz（每 100ms 一点）预投影连续靶面轨迹与目标运动流（每秒约 125 tokens）

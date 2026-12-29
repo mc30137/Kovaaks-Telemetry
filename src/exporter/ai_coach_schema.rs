@@ -11,6 +11,7 @@ use crate::analytics::{
     switching_analyzer::{analyze_target_switching, detect_kills},
     tracking_analyzer::analyze_tracking_with_heatmap,
 };
+use crate::collector::perf_watcher::compute_counter_spans;
 use crate::math::{kinematics::compute_kinematics, projection_3d::detect_and_project_shots};
 use crate::types::{
     AccuracyHeatmap, AiCoachSessionReport, ClickDisturbance, DirectionalAnisotropy8Way,
@@ -87,47 +88,6 @@ fn estimate_raw_input_rate_hz(frames: &[WorldFrameSnapshot]) -> f32 {
     }
 }
 
-/// 计算帧序列中武器计数器的累计正向增量跨度 `(fired_span, hit_span)`。
-/// 跳过无效计数帧；若同武器发生明确重置（如未切分的上一回合残留 900→0），重置高水位以累计新回合增量，
-/// 而单帧无效抖动已被 `weapon_counter_valid = false` 过滤，不会重复累加。
-fn compute_counter_spans(frames: &[WorldFrameSnapshot]) -> (u32, u32) {
-    let mut fired_span = 0u32;
-    let mut hit_span = 0u32;
-    let mut cur_weapon: Option<u64> = None;
-    let mut prev_fired = 0u32;
-    let mut prev_hit = 0u32;
-
-    for f in frames {
-        if !f.weapon_counter_valid {
-            continue;
-        }
-        if let Some(prev_w) = cur_weapon {
-            if f.weapon_actor_id != 0 && prev_w != 0 && f.weapon_actor_id != prev_w {
-                cur_weapon = Some(f.weapon_actor_id);
-                prev_fired = f.shots_fired_total;
-                prev_hit = f.shots_hit_total;
-                continue;
-            }
-            if f.shots_fired_total > prev_fired {
-                fired_span = fired_span.saturating_add(f.shots_fired_total - prev_fired);
-            }
-            if f.shots_hit_total > prev_hit {
-                hit_span = hit_span.saturating_add(f.shots_hit_total - prev_hit);
-            }
-            prev_fired = f.shots_fired_total;
-            prev_hit = f.shots_hit_total;
-            if prev_w == 0 && f.weapon_actor_id != 0 {
-                cur_weapon = Some(f.weapon_actor_id);
-            }
-        } else {
-            cur_weapon = Some(f.weapon_actor_id);
-            prev_fired = f.shots_fired_total;
-            prev_hit = f.shots_hit_total;
-        }
-    }
-    (fired_span, hit_span)
-}
-
 /// 取中位数（输入无需有序，空切片返回 `None`）
 fn median_f64(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
@@ -143,6 +103,76 @@ fn median_f64(values: &[f64]) -> Option<f64> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FireMode {
+    Discrete,
+    Beam,
+    Conflicting,
+}
+
+fn regular_auto_fire(intervals: &[f64], median: f64) -> bool {
+    let tol = median * BEAM_AUTO_REGULARITY_TOL;
+    let regular = intervals
+        .iter()
+        .filter(|&&dt| (dt - median).abs() <= tol)
+        .count();
+    regular as f64 / intervals.len() as f64 >= BEAM_AUTO_REGULARITY_MIN_RATIO
+}
+
+/// 换枪或回落时截断局部证据，已证实的段可跨实例匹配。
+#[derive(Default)]
+struct MechanismRuns {
+    fast: usize,
+    batches: usize,
+    increments: u32,
+    slow: usize,
+    has_beam: bool,
+    has_clicks: bool,
+}
+
+impl MechanismRuns {
+    fn reset_fast(&mut self) {
+        self.fast = 0;
+        self.batches = 0;
+        self.increments = 0;
+    }
+
+    fn observe(&mut self, times: &[f64], delta: u32) {
+        let [.., prev, now] = times else { return };
+        let dt = now - prev;
+        if !self.has_beam && dt > 0.0 && dt <= BEAM_MAX_MEDIAN_AUTO_MS {
+            self.fast += 1;
+            self.batches += usize::from(delta >= BEAM_BATCH_DELTA_THRESHOLD);
+            self.increments = self.increments.saturating_add(delta);
+            if self.fast >= BEAM_MIN_COUNTER_EVENTS - 1 {
+                // 按块复用高频及定频签名，避免每个 tick 重新排序。
+                let intervals: Vec<_> = times[times.len() - BEAM_MIN_COUNTER_EVENTS..]
+                    .windows(2)
+                    .map(|w| w[1] - w[0])
+                    .collect();
+                if let Some(median) = median_f64(&intervals) {
+                    let batch = median <= BEAM_MAX_MEDIAN_BATCH_MS
+                        && self.batches as f64 / self.fast as f64 >= BEAM_BATCH_EVENT_RATIO_MIN
+                        && self.increments >= self.fast as u32 * BEAM_SPAN_TO_EVENT_MULTIPLIER;
+                    self.has_beam = batch
+                        || median <= BEAM_MAX_MEDIAN_TICK_MS
+                        || regular_auto_fire(&intervals, median);
+                }
+                self.reset_fast();
+            }
+        } else if self.fast > 0 {
+            self.reset_fast();
+        }
+        // 100ms 为已有 10 CPS 点击对照。至少四个连续单增量间隔，排除孤立停火。
+        if delta == 1 && dt >= 100.0 {
+            self.slow += 1;
+            self.has_clicks |= self.slow >= 4;
+        } else {
+            self.slow = 0;
+        }
+    }
+}
+
 /// 连续性守卫（签名一 / 二 / 三共用）：光束的物理定义是「整局持续开火」。
 ///
 /// 1. 覆盖率：开火事件首尾跨度必须覆盖整局帧窗 ≥ [`BEAM_AUTO_MIN_COVERAGE_RATIO`]；
@@ -152,12 +182,12 @@ fn median_f64(values: &[f64]) -> Option<f64> {
 /// QA-BUG-005：签名一 / 二原先只看间隔中位数，导致「高频爆发 + 长停火」的离散点射
 /// （中位间隔极小、但大部分时间是停火）被误判为连续光束并清空逐发数据；
 /// 现统一叠加本守卫，签名三不再单独内联实现。
-fn passes_beam_continuity_guard(
+fn beam_continuity_mode(
     frames: &[WorldFrameSnapshot],
     inc_timestamps: &[f64],
     intervals_ms: &[f64],
     median_interval_ms: f64,
-) -> bool {
+) -> FireMode {
     // 判据 1：覆盖率（开火跨度 / 帧窗跨度）
     let coverage_ok = match (
         inc_timestamps.first(),
@@ -176,16 +206,33 @@ fn passes_beam_continuity_guard(
     };
 
     // 判据 2：停火断档累计占比
-    let gap_threshold =
-        (median_interval_ms * BEAM_AUTO_GAP_MULTIPLIER).max(BEAM_AUTO_GAP_FLOOR_MS);
+    let gap_threshold = (median_interval_ms * BEAM_AUTO_GAP_MULTIPLIER).max(BEAM_AUTO_GAP_FLOOR_MS);
     let total_ms: f64 = intervals_ms.iter().sum();
-    let silence_ms: f64 = intervals_ms
-        .iter()
-        .filter(|&&dt| dt > gap_threshold)
-        .sum();
-    let continuity_ok = total_ms > 0.0 && silence_ms / total_ms <= BEAM_AUTO_MAX_SILENCE_RATIO;
-
-    coverage_ok && continuity_ok
+    if !coverage_ok || total_ms <= 0.0 {
+        return FireMode::Discrete;
+    }
+    let mut gaps = 0;
+    let mut silence_ms = 0.0;
+    let mut boundary_ms = 0.0;
+    for &dt in intervals_ms {
+        // 纳入一个 500 Hz 采样周期的量化误差，仅用于冲突检测。
+        if dt >= gap_threshold - 2.0 {
+            gaps += 1;
+            boundary_ms += dt;
+        }
+        if dt > gap_threshold {
+            silence_ms += dt;
+        }
+    }
+    // 重复点射恰好落在 8 倍间隔时，单个采样的抖动就会翻转整局。
+    // 对反复断档计入等号，35% 两侧各留 5 个百分点的冲突区。
+    if gaps >= 3 && (boundary_ms / total_ms - BEAM_AUTO_MAX_SILENCE_RATIO).abs() <= 0.05 {
+        FireMode::Conflicting
+    } else if silence_ms / total_ms <= BEAM_AUTO_MAX_SILENCE_RATIO {
+        FireMode::Beam
+    } else {
+        FireMode::Discrete
+    }
 }
 
 /// 基于武器计数器写入特征判定是否为「连续光束武器跟靶会话」。
@@ -205,18 +252,17 @@ fn passes_beam_continuity_guard(
 ///   覆盖引擎按 `+N` 批量写内存的光束武器（如 Whisphere 每批约 +10）；
 /// - **定频自动/变速光束签名**：中位间隔 ≤ 75ms 且落在中位 ±10% 窗口内的间隔占比 ≥ 80%。
 ///
-/// **三条签名必须同时通过 [`passes_beam_continuity_guard`]**：高频爆发 + 长停火的离散点射
+/// **三条签名必须同时通过 [`beam_continuity_mode`]**：高频爆发 + 长停火的离散点射
 /// 同样能拿到极小的中位间隔与极稳定的节拍（QA-BUG-005），只靠中位数会把逐发数据整片清空。
 ///
 /// 判定完全不依赖 `tracking_analysis.applicable`，避免把「移动靶 + 离散点射」（Pasu）误判为连续光束。
-pub(crate) fn detect_beam_tracking_session(
+fn detect_fire_mode(
     frames: &[WorldFrameSnapshot],
     counter_fired_span: u32,
     event_fired: u32,
-) -> bool {
-    if frames.len() < 2 {
-        return false;
-    }
+) -> FireMode {
+    let mut runs = MechanismRuns::default();
+    let mut segment_start = 0;
 
     // 逐对有效帧扫描计数器正增量：记录事件时刻与「批量写入」（单帧增量 >= 2）事件数
     let mut inc_timestamps: Vec<f64> = Vec::new();
@@ -230,9 +276,17 @@ pub(crate) fn detect_beam_tracking_session(
             let same_weapon = prev.weapon_actor_id == 0
                 || f.weapon_actor_id == 0
                 || prev.weapon_actor_id == f.weapon_actor_id;
-            if same_weapon && f.shots_fired_total > prev.shots_fired_total {
+            if !same_weapon || f.shots_fired_total < prev.shots_fired_total {
+                segment_start = inc_timestamps.len();
+                runs.reset_fast();
+                runs.slow = 0;
+            } else if f.shots_fired_total > prev.shots_fired_total {
                 let delta = f.shots_fired_total - prev.shots_fired_total;
                 inc_timestamps.push(f.timestamp_ms);
+                runs.observe(&inc_timestamps[segment_start..], delta);
+                if runs.has_beam && runs.has_clicks {
+                    return FireMode::Conflicting;
+                }
                 if delta >= BEAM_BATCH_DELTA_THRESHOLD {
                     batch_events += 1;
                 }
@@ -243,7 +297,7 @@ pub(crate) fn detect_beam_tracking_session(
 
     let total_inc_events = inc_timestamps.len();
     if total_inc_events < BEAM_MIN_COUNTER_EVENTS {
-        return false;
+        return FireMode::Discrete;
     }
 
     // 增量事件间隔中位数（光束 ~10–20ms，点击 >= 380ms）
@@ -253,16 +307,15 @@ pub(crate) fn detect_beam_tracking_session(
         .filter(|&dt| dt > 0.0)
         .collect();
     let Some(median_interval_ms) = median_f64(&intervals_ms) else {
-        return false;
+        return FireMode::Discrete;
     };
 
-    // 连续性守卫只依赖时间轴，与具体签名无关，先算一次复用
-    let continuity_ok =
-        passes_beam_continuity_guard(frames, &inc_timestamps, &intervals_ms, median_interval_ms);
+    let continuity =
+        || beam_continuity_mode(frames, &inc_timestamps, &intervals_ms, median_interval_ms);
 
     // 签名一：高频连发（SmoothBot / VT Controlsphere 型）
-    if median_interval_ms <= BEAM_MAX_MEDIAN_TICK_MS && continuity_ok {
-        return true;
+    if median_interval_ms <= BEAM_MAX_MEDIAN_TICK_MS {
+        return continuity();
     }
 
     // 签名二：批量写入（Whisphere 型），覆盖恰好 `+2` 连续批写使 span == 2x 的边界情况
@@ -275,26 +328,18 @@ pub(crate) fn detect_beam_tracking_session(
         if span_matches_batch_inc
             && span_matches_batch_proj
             && batch_ratio >= BEAM_BATCH_EVENT_RATIO_MIN
-            && continuity_ok
         {
-            return true;
+            return continuity();
         }
     }
 
     // 签名三：定频慢速/变速自动光束（如 75% 慢放 LG，中位 ~62ms 且节拍极稳定）
-    if median_interval_ms > 0.0 && median_interval_ms <= BEAM_MAX_MEDIAN_AUTO_MS {
-        let tol = median_interval_ms * BEAM_AUTO_REGULARITY_TOL;
-        let regular_count = intervals_ms
-            .iter()
-            .filter(|&&dt| (dt - median_interval_ms).abs() <= tol)
-            .count();
-        let regular_ratio = regular_count as f64 / intervals_ms.len() as f64;
-        if regular_ratio >= BEAM_AUTO_REGULARITY_MIN_RATIO && continuity_ok {
-            return true;
-        }
+    if median_interval_ms <= BEAM_MAX_MEDIAN_AUTO_MS
+        && regular_auto_fire(&intervals_ms, median_interval_ms)
+    {
+        return continuity();
     }
-
-    false
+    FireMode::Discrete
 }
 
 /// 开局盲窗首帧计数器基线补偿量 `(开火, 命中)`，单位：发
@@ -686,8 +731,9 @@ pub fn analyze_session(
     let event_fired = detected_shots.len() as u32;
     let event_hit = detected_shots.iter().filter(|s| s.is_hit).count() as u32;
     let (counter_fired_span, counter_hit_span) = compute_counter_spans(frames);
-    let is_beam_tracking_session =
-        detect_beam_tracking_session(frames, counter_fired_span, event_fired);
+    let mode = detect_fire_mode(frames, counter_fired_span, event_fired);
+    let is_beam_tracking_session = mode == FireMode::Beam;
+    let mixed_weapon_mechanism = mode == FireMode::Conflicting;
 
     // 开局挂载盲窗首帧基线补偿（仅光束会话 + 官方计数一致时生效）
     let opening_baseline = compute_opening_baseline(
@@ -708,8 +754,12 @@ pub fn analyze_session(
             (compensated_fired_span, compensated_hit_span)
         };
 
-    // 命中热力图保持批采样投影口径与 coordinate_system 不变；跟靶分析同步生成八方向与 2D 停留密度网格
-    let mut accuracy_heatmap = compute_accuracy_heatmap(&detected_shots);
+    // 混合局不将 tick 与点击混合成落点分布，仍独立计算跟靶密度。
+    let mut accuracy_heatmap = compute_accuracy_heatmap(if mixed_weapon_mechanism {
+        &[]
+    } else {
+        &detected_shots
+    });
     let (tracking_analysis, tracking_density_grid) = analyze_tracking_with_heatmap(frames, &kin);
     if tracking_analysis.applicable && tracking_density_grid.is_some() {
         accuracy_heatmap.tracking_density_grid = tracking_density_grid;
@@ -748,8 +798,8 @@ pub fn analyze_session(
         target_switching,
         intra_run_fatigue_segments,
         shot_events,
-    ) = if is_beam_tracking_session {
-        // 连续光束跟靶会话：不执行 Meyer 离散甩枪切分与点击前牵拉计算，
+    ) = if is_beam_tracking_session || mixed_weapon_mechanism {
+        // 光束或机制冲突会话：不执行 Meyer 离散甩枪切分与点击前牵拉计算，
         // 复用平滑度分析的整局切窗 LDLJ 及全帧 CV / 震颤功率比，并将点击扰动三项归零/空串。
         let (mut smoothness, _) = analyze_smoothness(frames, &kin, &[]);
         smoothness.click_disturbance = ClickDisturbance::default();
@@ -948,6 +998,7 @@ pub fn analyze_session(
             raw_input_rate_hz,
             fov_horizontal,
             integrity_check: IntegrityCheck {
+                mixed_weapon_mechanism,
                 incomplete_frame_data: frames.is_empty()
                     || frames.iter().any(|f| f.capture_gap)
                     || has_internal_unpaused_hole
@@ -988,6 +1039,7 @@ pub fn analyze_session(
             raw_input_rate_hz,
             fov_horizontal,
             integrity_check: IntegrityCheck {
+                mixed_weapon_mechanism,
                 incomplete_frame_data: frames.is_empty() || frames.iter().any(|f| f.capture_gap),
                 perf_file_matched: false,
                 official_shots_fired: 0,
@@ -2372,7 +2424,7 @@ mod tests {
         let (f_span, h_span) = compute_counter_spans(&frames);
         assert_eq!(f_span, 64);
         assert_eq!(h_span, 32);
-        assert!(detect_beam_tracking_session(&frames, f_span, 32));
+        assert!(detect_fire_mode(&frames, f_span, 32) == FireMode::Beam);
     }
 
     #[test]
@@ -2417,7 +2469,7 @@ mod tests {
             click_frames.push(make_frame(t, 0.0, f_cnt, f_cnt, bot));
         }
         assert!(
-            !detect_beam_tracking_session(&click_frames, f_cnt, f_cnt),
+            detect_fire_mode(&click_frames, f_cnt, f_cnt) != FireMode::Beam,
             "不规则高速离散点击不得误判为光束会话"
         );
 
@@ -2427,7 +2479,7 @@ mod tests {
             fixed_100ms_clicks.push(make_frame(i as f64 * 100.0, 0.0, i, i, bot));
         }
         assert!(
-            !detect_beam_tracking_session(&fixed_100ms_clicks, 40, 40),
+            detect_fire_mode(&fixed_100ms_clicks, 40, 40) != FireMode::Beam,
             "100ms 定频高速离散点击不得误判为光束会话"
         );
     }

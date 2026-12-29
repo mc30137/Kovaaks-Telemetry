@@ -325,7 +325,7 @@ pub struct Tier3ConfirmState {
     pub has_replay_sidecar: bool,
     pub replay_frame_count: usize,
     pub target_count: usize,
-    pub shot_event_count: usize,
+    pub shot_event_count: Option<usize>,
     pub est_tier1_tokens: usize,
     pub est_tier2_tokens: usize,
     pub est_tier3_tokens: usize,
