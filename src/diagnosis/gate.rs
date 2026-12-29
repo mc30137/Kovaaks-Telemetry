@@ -8,7 +8,7 @@ use crate::gui::data::{
     classify_scenario_category, is_backfill_coordinate_system, is_beam_tick_session,
     is_synthetic_scenario_hash, ScenarioCategory,
 };
-use crate::types::AiCoachSessionReport;
+use crate::types::{AiCoachSessionReport, FatigueSegment, ShotEventRecord, TrackingAnalysis};
 
 use super::schema::{BilingualText, DiagnosisConfig, GateStatus, MechanismProfile, QualityGateResult};
 
@@ -85,16 +85,65 @@ pub fn is_discrete_click_mechanism(mechanism: MechanismProfile) -> bool {
     )
 }
 
+pub(super) fn ordered_shots(report: &AiCoachSessionReport) -> Vec<&ShotEventRecord> {
+    let mut shots: Vec<_> = report.shot_events.iter().collect();
+    shots.sort_by(|a, b| a.t_ms.total_cmp(&b.t_ms).then(a.shot_id.cmp(&b.shot_id)));
+    shots
+}
+
+pub(super) fn valid_speed_sample(s: &ShotEventRecord) -> bool {
+    s.shot_angular_speed_deg_s > 0.0 && s.shot_angular_speed_deg_s.is_finite()
+        && s.flick_angle_deg >= 0.5 && s.flick_angle_deg.is_finite()
+}
+
+pub(super) fn valid_segment(s: &FatigueSegment) -> bool {
+    let [start, end] = s.window_sec;
+    start >= 0.0 && end.is_finite() && end > start && s.acc_pct > 0.0 && s.acc_pct <= 100.0
+}
+
+pub(super) fn valid_exit_shares(ta: &TrackingAnalysis) -> bool {
+    (0.0..=100.0).contains(&ta.leading_exit_pct) && (0.0..=100.0).contains(&ta.lagging_exit_pct)
+}
+
+/// 不把其他场景的时间轴（含暂停标记）用于本局。旧记录可能没有哈希。
+pub(super) fn matching_perf<'a>(
+    report: &AiCoachSessionReport, perf: Option<&'a PerfDecodedRun>,
+) -> Option<&'a PerfDecodedRun> {
+    let meta = &report.session_meta;
+    perf.filter(|p| {
+        (meta.scenario_hash.is_empty() || p.summary.scenario_hash.is_empty()
+            || meta.scenario_hash == p.summary.scenario_hash)
+            && (meta.integrity_check.perf_file_matched || p.summary.perf_file_matched
+                || (meta.scenario_hash.is_empty() && p.summary.scenario_hash.is_empty()))
+    })
+}
+
 /// 判定 `.perf` 逐秒时间轴是否可安全用于得分/射速比较
 pub fn has_verified_perf_timeline(perf_run: Option<&PerfDecodedRun>) -> bool {
     let Some(p) = perf_run else {
         return false;
     };
-    !p.summary.has_pause()
-        && p.complete_score_ticks
-        && p.time_scale.is_finite()
-        && (p.time_scale - 1.0).abs() <= 1e-3
-        && !p.timeline.is_empty()
+    if p.summary.has_pause() || !p.complete_score_ticks || !p.time_scale.is_finite()
+        || (p.time_scale - 1.0).abs() > 1e-3 || p.timeline.is_empty()
+        || p.score_coverage.contains(&false)
+    {
+        return false;
+    }
+    // 每秒恰好一个桶。先验证全局计数上界，保证任一子窗的 u32 求和安全。
+    let mut seen = vec![false; p.timeline.len()];
+    let mut fired = 0u64;
+    for b in &p.timeline {
+        let Some(slot) = seen.get_mut(b.sec as usize) else { return false };
+        if *slot || !b.score_delta.is_finite() || b.shots_hit > b.shots_fired {
+            return false;
+        }
+        *slot = true;
+        fired += u64::from(b.shots_fired);
+        if fired > u64::from(u32::MAX) {
+            return false;
+        }
+    }
+    true
 }
 
 /// 执行全局可信度门禁评估（不通过时主动弃权）
@@ -117,7 +166,8 @@ pub fn evaluate_quality_gate(
             "This record is marked as synthetic or live-verify data and is excluded from diagnosis.",
         ));
     }
-    if ic.has_pause() {
+    let perf_run = matching_perf(report, perf_run);
+    if ic.has_pause() || perf_run.is_some_and(|p| p.summary.has_pause()) {
         hard_reasons.push(BilingualText::new(
             "本局检测到中途暂停，时间轴与节奏指标不可比。",
             "A mid-run pause was detected; timing and pace metrics are not comparable.",
@@ -141,7 +191,12 @@ pub fn evaluate_quality_gate(
             "Sensitivity changed mid-run; excluded from diagnosis.",
         ));
     }
-    if !meta.duration_sec.is_finite() || meta.duration_sec < config.min_duration_sec {
+    if !meta.duration_sec.is_finite() {
+        hard_reasons.push(BilingualText::new(
+            "本局有效时长无效，已主动弃权。",
+            "Invalid effective duration. Diagnosis skipped.",
+        ));
+    } else if meta.duration_sec < config.min_duration_sec {
         hard_reasons.push(BilingualText::new(
             format!(
                 "有效时长过短（{:.1} 秒，至少需要 {:.0} 秒）。",
@@ -157,7 +212,7 @@ pub fn evaluate_quality_gate(
     }
 
     let is_beam = is_beam_tick_session(report);
-    let perf_ok = has_verified_perf_timeline(perf_run);
+    let perf_ok = !ic.has_pause() && has_verified_perf_timeline(perf_run);
     if perf_ok {
         available.push("perf_timeline".to_string());
     } else {
@@ -194,15 +249,15 @@ pub fn evaluate_quality_gate(
             let ang_n = report
                 .shot_events
                 .iter()
-                .filter(|s| s.shot_angular_speed_deg_s > 0.0 && s.shot_angular_speed_deg_s.is_finite())
+                .filter(|s| valid_speed_sample(s))
                 .count();
             if ang_n >= config.speed_tradeoff_min_shots {
                 available.push("shot_angular_speed".to_string());
             } else {
                 missing.push("shot_angular_speed".to_string());
                 limited_reasons.push(BilingualText::new(
-                    "旧版报告缺少开火帧角速度字段，将跳过局内速度-命中分层检验。",
-                    "Legacy report lacks shot angular speed; intra-run speed-accuracy check skipped.",
+                    "同时具备有效角速度与甩枪角度的样本不足，跳过局内速度与命中率分层检验。",
+                    "Too few shots with usable angular speed and flick angle for the speed–accuracy check.",
                 ));
             }
             if report.flick_kinetics.miss_timing_breakdown.total_misses_analyzed
@@ -240,25 +295,25 @@ pub fn evaluate_quality_gate(
         let ta = &report.tracking_analysis;
         if ta.applicable {
             available.push("tracking_analysis".to_string());
-            if ta.observed_ms >= config.tracking_min_observed_ms {
+            if ta.observed_ms.is_finite() && ta.observed_ms >= config.tracking_min_observed_ms {
                 available.push("tracking_observed_ms".to_string());
             } else {
                 missing.push("tracking_observed_ms".to_string());
                 limited_reasons.push(BilingualText::new(
-                    "旧版跟枪报告未记录观测时长 observed_ms，部分贴边与在靶结论将降级或弃权。",
-                    "Legacy tracking report lacks observed_ms; some tracking checks may abstain.",
+                    "有效跟枪观测时长不足，跳过贴边分析。",
+                    "Insufficient valid tracking time for core and edge analysis.",
                 ));
             }
-            if ta.exits_by_position && ta.exit_count >= config.tracking_min_exit_count {
+            if ta.exits_by_position && ta.exit_count >= config.tracking_min_exit_count && valid_exit_shares(ta) {
                 available.push("tracking_exits_by_position".to_string());
             } else {
                 missing.push("tracking_exits_by_position".to_string());
                 limited_reasons.push(BilingualText::new(
-                    "报告缺少按位置判定的脱靶方位（exits_by_position），不将旧版领前/拖后占比作为直接证据。",
-                    "Position-based exit directions are unavailable; legacy leading/lagging exits are ignored.",
+                    "按位置判定的有效脱靶方位样本不足，无法直接核对领前或拖后。",
+                    "Insufficient valid positional exits to verify leading or lagging directly.",
                 ));
             }
-        } else if !perf_ok && report.intra_run_fatigue_segments.len() < 3 {
+        } else if !perf_ok && report.intra_run_fatigue_segments.iter().filter(|s| valid_segment(s)).count() < 3 {
             hard_reasons.push(BilingualText::new(
                 "本局为光束/跟枪类型，但缺少有效跟枪观测段与逐秒曲线。",
                 "Beam/tracking session lacks usable tracking segments and verified .perf timeline.",
@@ -320,7 +375,9 @@ fn continuous_analysis_and_diagnosis_agree_on_time_evidence() {
     let perf = PerfDecodedRun {
         complete_score_ticks: true,
         time_scale: 1.0,
-        timeline: vec![Default::default(); 60],
+        timeline: (0..60).map(|sec| crate::collector::perf_watcher::PerfSecondBucket {
+            sec, ..Default::default()
+        }).collect(),
         ..Default::default()
     };
     let mut report = AiCoachSessionReport::default();

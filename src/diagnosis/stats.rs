@@ -33,14 +33,20 @@ pub fn finite_sorted(values: &[f64]) -> Vec<f64> {
 /// 线性插值分位数（`p` 钳制在 `0..=1`）
 pub fn quantile(values: &[f64], p: f64) -> Option<f64> {
     let s = finite_sorted(values);
-    if s.is_empty() {
+    if s.is_empty() || p.is_nan() {
         return None;
     }
     let idx = p.clamp(0.0, 1.0) * (s.len() - 1) as f64;
     let lo = idx.floor() as usize;
     let hi = idx.ceil() as usize;
     let frac = idx.fract();
-    Some(s[lo] + (s[hi] - s[lo]) * frac)
+    let span = s[hi] - s[lo];
+    Some(if span.is_finite() {
+        s[lo] + span * frac
+    } else {
+        // 两端均有限但异号，直接相减可能溢出。
+        s[lo] * (1.0 - frac) + s[hi] * frac
+    })
 }
 
 #[inline]
@@ -51,7 +57,8 @@ pub fn median(values: &[f64]) -> Option<f64> {
 pub fn iqr(values: &[f64]) -> Option<f64> {
     let q75 = quantile(values, 0.75)?;
     let q25 = quantile(values, 0.25)?;
-    Some((q75 - q25).max(0.0))
+    let spread = q75 - q25;
+    spread.is_finite().then_some(spread.max(0.0))
 }
 
 pub fn mad(values: &[f64]) -> Option<f64> {
@@ -96,6 +103,10 @@ pub fn wilson_interval_pct(hits: u32, total: u32, z: f64) -> (f64, f64) {
     if total == 0 {
         return (0.0, 0.0);
     }
+    if !(z * z).is_finite() {
+        return (0.0, 100.0);
+    }
+    let z = z.abs();
     let n = total as f64;
     let p = (hits.min(total) as f64 / n).clamp(0.0, 1.0);
     let z2 = z * z;
@@ -147,7 +158,7 @@ pub fn robust_deviation(current: f64, baseline: &[f64]) -> Option<RobustDelta> {
     let scale = (1.4826 * spread_mad).max(spread_iqr / 1.349);
     let delta = current - med;
     let robust_z = if scale > 1e-6 { delta / scale } else { 0.0 };
-    Some(RobustDelta {
+    (scale.is_finite() && delta.is_finite() && robust_z.is_finite()).then_some(RobustDelta {
         median: med,
         iqr: spread_iqr,
         mad: spread_mad,
@@ -158,16 +169,19 @@ pub fn robust_deviation(current: f64, baseline: &[f64]) -> Option<RobustDelta> {
 
 /// 从 `shot_events` 子切片估算有效射速（发/秒）
 pub fn active_fire_rate_from_times(times_ms: &[f64]) -> Option<f64> {
-    if times_ms.len() < 2 {
-        return None;
+    let mut first = f64::INFINITY;
+    let mut last = f64::NEG_INFINITY;
+    let mut n = 0usize;
+    for t in times_ms.iter().copied().filter(|t| t.is_finite()) {
+        first = first.min(t);
+        last = last.max(t);
+        n += 1;
     }
-    let first = times_ms.iter().copied().fold(f64::INFINITY, f64::min);
-    let last = times_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let span_sec = (last - first) / 1000.0;
     if !span_sec.is_finite() || span_sec <= 0.5 {
         return None;
     }
-    Some((times_ms.len() - 1) as f64 / span_sec)
+    Some((n - 1) as f64 / span_sec)
 }
 
 /// 从按时间排序的开火时刻计算相邻开火间隔（ISI）中位数（毫秒），避免受局末空窗影响
@@ -249,7 +263,9 @@ pub fn poisson_window_rate_z(
     total_hits: u32,
     total_sec: f64,
 ) -> Option<f64> {
-    if win_sec <= 0.5 || total_sec <= win_sec + 1.0 || total_hits == 0 {
+    if !win_sec.is_finite() || !total_sec.is_finite() || win_hits > total_hits
+        || win_sec <= 0.5 || total_sec <= win_sec + 1.0 || total_hits == 0
+    {
         return None;
     }
     let rest_sec = total_sec - win_sec;

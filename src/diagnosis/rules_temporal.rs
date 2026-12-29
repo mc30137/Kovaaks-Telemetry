@@ -6,7 +6,7 @@ use crate::gui::data::is_beam_tick_session;
 use crate::types::{AiCoachSessionReport, ShotEventRecord};
 
 use super::baseline::{best_grid_hit_window, earlier_epoch, time_half_index, whole_run_accuracy_rate, HistoryBaseline};
-use super::gate::{has_verified_perf_timeline, is_discrete_click_mechanism};
+use super::gate::{has_verified_perf_timeline, is_discrete_click_mechanism, matching_perf, ordered_shots, valid_segment};
 use super::schema::{
     AbstentionNotice, ActionSuggestion, BilingualText, DiagnosisCode, DiagnosisConfig,
     DiagnosisFinding, DiagnosisInput, EpistemicLevel, FindingPolarity, FindingSeverity,
@@ -27,42 +27,43 @@ pub fn evaluate_temporal_and_attribution(
     abstentions: &mut Vec<AbstentionNotice>,
 ) -> Option<ScoreAttribution> {
     let report = input.report;
-    let perf_run = input.perf_run;
-    let prior_perf_runs = input.prior_perf_runs;
+    let perf_run = matching_perf(report, input.perf_run).filter(|p| has_verified_perf_timeline(Some(p)));
     let is_beam = is_beam_tick_session(report);
     let discrete = is_discrete_click_mechanism(mechanism) && !is_beam && !report.shot_events.is_empty();
-    let mut shots: Vec<&ShotEventRecord> = if discrete {
-        let mut s: Vec<_> = report.shot_events.iter().collect();
-        s.sort_by(|a, b| a.t_ms.total_cmp(&b.t_ms));
-        s
-    } else {
-        Vec::new()
-    };
-    let _ = &mut shots;
+    let shots = if discrete { ordered_shots(report) } else { Vec::new() };
+    let blind_opening = report.session_meta.integrity_check.opening_baseline_compensated_fired > 2;
+    if blind_opening {
+        abstentions.push(AbstentionNotice {
+            topic: "opening_state".into(),
+            reason: BilingualText::new(
+                "开局存在挂载盲窗补偿，前几秒射击分布不可靠，已弃权。",
+                "Opening blind-window compensation was applied. Opening diagnosis skipped.",
+            ),
+        });
+    }
 
     if discrete {
-        check_opening_discrete(report, &shots, baseline, config, findings, abstentions);
+        if !blind_opening {
+            check_opening_discrete(report, &shots, baseline, config, findings, abstentions);
+        }
         check_halves_discrete(report, &shots, baseline, config, findings, abstentions);
         check_peak_stretch_discrete(report, &shots, baseline, findings);
-    } else if has_verified_perf_timeline(perf_run) {
-        if let Some(perf) = perf_run {
+    } else if let Some(perf) = perf_run {
+        if !blind_opening {
             check_opening_perf(perf, config, findings, abstentions);
-            check_halves_perf(perf, report.session_meta.duration_sec, config, findings, abstentions);
         }
+        check_halves_perf(perf, report.session_meta.duration_sec, config, findings, abstentions);
     } else {
-        check_opening_segments_fallback(report, abstentions);
+        if !blind_opening {
+            check_opening_segments_fallback(report, abstentions);
+        }
         check_halves_segments_fallback(report, findings, abstentions);
     }
 
     check_historical_strength(report, mechanism, baseline, findings, abstentions);
     let attribution = build_score_attribution(report, &shots, baseline, findings);
     if let Some(perf) = perf_run {
-        // Time eligibility applies to every supplied history source, including .perf.
-        // Keep S04's own evidence tests, threshold and UI integration unchanged.
-        let dated: Vec<_> = prior_perf_runs.iter().copied()
-            .filter(|p| earlier_epoch(&report.session_meta.timestamp_utc, &p.summary.timestamp_utc).is_some())
-            .collect();
-        check_sector_offset_perf(perf, &dated, config, findings, abstentions);
+        check_sector_offset_perf(perf, input, config, findings, abstentions);
     }
     attribution
 }
@@ -98,17 +99,6 @@ fn check_opening_discrete(
     findings: &mut Vec<DiagnosisFinding>,
     abstentions: &mut Vec<AbstentionNotice>,
 ) {
-    if report.session_meta.integrity_check.opening_baseline_compensated_fired > 2 {
-        abstentions.push(AbstentionNotice {
-            topic: "opening_state".to_string(),
-            reason: BilingualText::new(
-                "开局存在挂载盲窗补偿，前几秒射击分布不可靠，已弃权。",
-                "Opening blind-window compensation was applied; opening diagnosis abstained.",
-            ),
-        });
-        return;
-    }
-
     let dur = report.session_meta.duration_sec;
     let open_end_sec = (dur * 0.25).min(config.opening_window_max_sec);
     let open_end_ms = open_end_sec * 1000.0;
@@ -164,7 +154,7 @@ fn check_opening_discrete(
             .map(|t| format!("，首次连续 6 发回到整体水平附近约在 {:.1} 秒", t))
             .unwrap_or_default();
         let settle_en = settle_sec
-            .map(|t| format!(", first 6-shot window reaching overall pace around {:.1}s", t))
+        .map(|t| format!(", first 6-shot window near overall accuracy around {:.1}s", t))
             .unwrap_or_default();
         let hist_note_zh = recurring_ratio
             .map(|r| format!("（同配置历史局中 {:.0}% 出现同类开局偏低）", r * 100.0))
@@ -793,7 +783,7 @@ fn check_opening_segments_fallback(
             topic: "opening_state".to_string(),
             reason: BilingualText::new(
                 "本局无逐发事件或官方逐秒曲线，分段数据不含开火数，无法可靠判断开局状态。",
-                "No shot events or .perf timeline available; fatigue segments lack shot counts for opening analysis.",
+                "No usable shots or verified .perf timeline. Segments lack shot counts for opening analysis.",
             ),
         });
     }
@@ -804,11 +794,13 @@ fn check_halves_segments_fallback(
     findings: &mut Vec<DiagnosisFinding>,
     abstentions: &mut Vec<AbstentionNotice>,
 ) {
-    let segs: Vec<_> = report
+    let mut segs: Vec<_> = report
         .intra_run_fatigue_segments
         .iter()
-        .filter(|s| s.window_sec[1] > s.window_sec[0] && s.acc_pct.is_finite() && s.acc_pct > 0.0)
+        .filter(|s| valid_segment(s))
         .collect();
+    segs.sort_by(|a, b| a.window_sec[0].total_cmp(&b.window_sec[0])
+        .then_with(|| a.window_sec[1].total_cmp(&b.window_sec[1])));
     if segs.len() < 3 {
         abstentions.push(AbstentionNotice {
             topic: "intra_run_halves".to_string(),
@@ -1036,7 +1028,7 @@ fn check_historical_strength(
         return;
     }
 
-    let Some(med) = baseline.metric_median(&baseline.scores) else {
+    let Some(med) = baseline.metric_median(&baseline.scores).filter(|_| baseline.current.score.is_finite()) else {
         return;
     };
     let Some(q75) = quantile(&baseline.scores, 0.75) else {

@@ -8,7 +8,7 @@ use crate::gui::data::{
 use crate::types::{AiCoachSessionReport, ShotEventRecord};
 
 use super::gate::{
-    evaluate_quality_gate, is_discrete_click_mechanism, resolve_mechanism_profile,
+    evaluate_quality_gate, is_discrete_click_mechanism, ordered_shots, resolve_mechanism_profile,
 };
 use super::schema::{DiagnosisConfig, GateStatus, HistoryComparisonSummary, MechanismProfile};
 use super::stats::{
@@ -20,7 +20,7 @@ pub fn best_grid_hit_window(
     shots: &[&ShotEventRecord],
     duration_sec: f64,
 ) -> Option<(f64, f64, usize, usize, f64, f64, usize)> {
-    if shots.len() < 24 || duration_sec < 20.0 {
+    if shots.len() < 24 || !duration_sec.is_finite() || duration_sec < 20.0 {
         return None;
     }
     let win_sec = if duration_sec < 40.0 { 7.0 } else { 10.0 };
@@ -138,7 +138,8 @@ impl HistoryBaseline {
         } else {
             None
         };
-        let accuracy_delta_pp = self.metric_median(&self.accuracies).map(|m| self.current.accuracy_pct - m);
+        let accuracy_delta_pp = self.metric_median(&self.accuracies)
+            .map(|m| self.current.accuracy_pct - m).filter(|v| v.is_finite());
         let fire_rate_delta_pct = match (self.current.active_fire_rate, self.metric_median(&self.fire_rates)) {
             (Some(c), Some(m)) if m > 1e-6 => Some((c - m) / m * 100.0),
             _ => None,
@@ -290,8 +291,7 @@ pub fn extract_run_features(
         flick_angle_median_deg,
         h2_over_h1_isi_ratio,
     ) = if discrete {
-        let mut shots: Vec<_> = report.shot_events.iter().collect();
-        shots.sort_by(|a, b| a.t_ms.total_cmp(&b.t_ms));
+        let shots = ordered_shots(report);
         let times: Vec<f64> = shots.iter().map(|s| s.t_ms).collect();
         let rate = active_fire_rate_from_times(&times);
 
@@ -402,7 +402,8 @@ pub fn extract_run_features(
 
     let il = report.flick_kinetics.initial_landing_classification_pct;
     let has_landing = discrete && report.flick_kinetics.total_flicks_analyzed >= 15;
-    let overkill_ms = if report.target_switching.avg_overkill_stop_delay_ms > 0.0
+    let overkill_ms = if report.target_switching.avg_overkill_stop_delay_ms.is_finite()
+        && report.target_switching.avg_overkill_stop_delay_ms > 0.0
         && report.overall_summary.kills_total >= 15
     {
         Some(report.target_switching.avg_overkill_stop_delay_ms as f64)
@@ -411,25 +412,29 @@ pub fn extract_run_features(
     };
 
     let ta = &report.tracking_analysis;
-    let tracking_tot_pct = if ta.applicable && ta.time_on_target_pct > 0.0 {
+    let tracking = ta.applicable && matches!(mechanism,
+        MechanismProfile::ContinuousTracking | MechanismProfile::BeamSwitching);
+    let tracking_tot_pct = if tracking && ta.time_on_target_pct > 0.0 && ta.time_on_target_pct <= 100.0 {
         Some(ta.time_on_target_pct as f64)
     } else {
         None
     };
-    let core_share_pct = if ta.applicable
+    let core_share_pct = if tracking && ta.observed_ms.is_finite()
         && ta.observed_ms >= config.tracking_min_observed_ms
+        && (0.0..=100.0).contains(&ta.core_tracking_pct)
+        && (0.0..=100.0).contains(&ta.edge_tracking_pct)
         && (ta.core_tracking_pct + ta.edge_tracking_pct) >= 15.0
     {
         Some(100.0 * ta.core_tracking_pct as f64 / (ta.core_tracking_pct + ta.edge_tracking_pct) as f64)
     } else {
         None
     };
-    let velocity_gain_mean = if ta.applicable && ta.velocity_gain_mean > 0.05 {
+    let velocity_gain_mean = if tracking && ta.velocity_gain_mean.is_finite() && ta.velocity_gain_mean > 0.05 {
         Some(ta.velocity_gain_mean as f64)
     } else {
         None
     };
-    let avg_reacquisition_ms = if ta.applicable
+    let avg_reacquisition_ms = if tracking && ta.avg_reacquisition_ms.is_finite()
         && ta.reacquisition_count >= config.tracking_min_reacq_count
         && ta.avg_reacquisition_ms > 0.0
     {
@@ -437,7 +442,7 @@ pub fn extract_run_features(
     } else {
         None
     };
-    let reversal_latency_ms = if ta.applicable
+    let reversal_latency_ms = if tracking && ta.reversal_reaction_latency_ms_avg.is_finite()
         && ta.reversal_count >= config.tracking_min_reversal_count
         && ta.reversal_reaction_latency_ms_avg > 0.0
     {
@@ -445,7 +450,7 @@ pub fn extract_run_features(
     } else {
         None
     };
-    let max_on_target_streak_ms = if ta.applicable && ta.max_on_target_streak_ms > 0.0 {
+    let max_on_target_streak_ms = if tracking && ta.max_on_target_streak_ms.is_finite() && ta.max_on_target_streak_ms > 0.0 {
         Some(ta.max_on_target_streak_ms as f64)
     } else {
         None
@@ -458,8 +463,8 @@ pub fn extract_run_features(
         kills_per_min,
         open_minus_rest_pp,
         h2_minus_h1_pp,
-        overshoot_pct: has_landing.then_some(il.overshoot as f64),
-        undershoot_pct: has_landing.then_some(il.undershoot as f64),
+        overshoot_pct: (has_landing && (0.0..=100.0).contains(&il.overshoot)).then_some(il.overshoot as f64),
+        undershoot_pct: (has_landing && (0.0..=100.0).contains(&il.undershoot)).then_some(il.undershoot as f64),
         micro_corr_median_ms,
         ttfm_median_ms,
         primary_flick_median_ms,
