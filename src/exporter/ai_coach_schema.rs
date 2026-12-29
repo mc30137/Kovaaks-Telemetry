@@ -87,12 +87,12 @@ fn estimate_raw_input_rate_hz(frames: &[WorldFrameSnapshot]) -> f32 {
     }
 }
 
-/// 计算帧序列中武器计数器的累计正向增量跨度 `(fired_span, hit_span)`。
+/// 计算累计正向增量 `(fired_span, hit_span, overflow)`。溢出后保留饱和值，但不能判为精确对账。
 /// 跳过无效计数帧；若同武器发生明确重置（如未切分的上一回合残留 900→0），重置高水位以累计新回合增量，
 /// 而单帧无效抖动已被 `weapon_counter_valid = false` 过滤，不会重复累加。
-fn compute_counter_spans(frames: &[WorldFrameSnapshot]) -> (u32, u32) {
-    let mut fired_span = 0u32;
-    let mut hit_span = 0u32;
+fn compute_counter_spans(frames: &[WorldFrameSnapshot]) -> (u32, u32, bool) {
+    let mut fired_span = 0u64;
+    let mut hit_span = 0u64;
     let mut cur_weapon: Option<u64> = None;
     let mut prev_fired = 0u32;
     let mut prev_hit = 0u32;
@@ -108,12 +108,10 @@ fn compute_counter_spans(frames: &[WorldFrameSnapshot]) -> (u32, u32) {
                 prev_hit = f.shots_hit_total;
                 continue;
             }
-            if f.shots_fired_total > prev_fired {
-                fired_span = fired_span.saturating_add(f.shots_fired_total - prev_fired);
-            }
-            if f.shots_hit_total > prev_hit {
-                hit_span = hit_span.saturating_add(f.shots_hit_total - prev_hit);
-            }
+            let df = f.shots_fired_total.saturating_sub(prev_fired);
+            let dh = f.shots_hit_total.saturating_sub(prev_hit);
+            fired_span = fired_span.saturating_add(u64::from(df));
+            hit_span = hit_span.saturating_add(u64::from(dh));
             prev_fired = f.shots_fired_total;
             prev_hit = f.shots_hit_total;
             if prev_w == 0 && f.weapon_actor_id != 0 {
@@ -125,7 +123,12 @@ fn compute_counter_spans(frames: &[WorldFrameSnapshot]) -> (u32, u32) {
             prev_hit = f.shots_hit_total;
         }
     }
-    (fired_span, hit_span)
+    let limit = u64::from(u32::MAX);
+    (
+        fired_span.min(limit) as u32,
+        hit_span.min(limit) as u32,
+        fired_span > limit || hit_span > limit,
+    )
 }
 
 /// 取中位数（输入无需有序，空切片返回 `None`）
@@ -384,7 +387,7 @@ pub(crate) fn compute_opening_baseline_counts(
     official_fired: u32,
     official_hit: u32,
 ) -> (u32, u32) {
-    let (span_f, span_h) = compute_counter_spans(frames);
+    let (span_f, span_h, _) = compute_counter_spans(frames);
     let perf = OfficialPerfSummary {
         perf_file_matched: official_fired > 0,
         official_shots_fired: official_fired,
@@ -493,7 +496,17 @@ pub fn sanitize_report_non_finite(report: &mut AiCoachSessionReport) {
     zero_if_non_finite_f32(&mut report.session_meta.sampling_rate_hz);
     zero_if_non_finite_f32(&mut report.session_meta.raw_input_rate_hz);
     zero_if_non_finite_f32(&mut report.session_meta.fov_horizontal);
-    zero_if_non_finite_f32(&mut report.session_meta.integrity_check.official_score);
+    let ic = &mut report.session_meta.integrity_check;
+    zero_if_non_finite_f32(&mut ic.official_score);
+    // 可选时长缺证时省略，不能把无效秒数写成元组中的 null，或丢掉已知暂停。
+    if ic.official_pauses.is_some_and(|(_, sec)| !sec.is_finite()) {
+        ic.pause_detected = ic.has_pause();
+        ic.official_pauses = None;
+    }
+    if ic.analyzed_frame_span_sec.is_some_and(|sec| !sec.is_finite()) {
+        ic.analyzed_frame_span_sec = None;
+        ic.incomplete_frame_data = true;
+    }
     if let Some(ref mut sens) = report.session_meta.sensitivity {
         zero_if_non_finite_f32(&mut sens.empirical_sensor_angle_deg);
         zero_if_non_finite_f32(&mut sens.sensor_angle_east_median_deg);
@@ -685,7 +698,7 @@ pub fn analyze_session(
     // 会被识别为连续光束，此时同样采用计数器跨度口径（span == 事件数，二者等价）。
     let event_fired = detected_shots.len() as u32;
     let event_hit = detected_shots.iter().filter(|s| s.is_hit).count() as u32;
-    let (counter_fired_span, counter_hit_span) = compute_counter_spans(frames);
+    let (counter_fired_span, counter_hit_span, counter_overflow) = compute_counter_spans(frames);
     let is_beam_tracking_session =
         detect_beam_tracking_session(frames, counter_fired_span, event_fired);
 
@@ -883,7 +896,8 @@ pub fn analyze_session(
         // 长预算场景（如 1000s Air Pure）若配套 Stats.csv 未能补全实测时长，
         // 且遥测计数与官方计数在 ±1 发内完全对账，则采用实测遥测时长并留存原预算，
         // 同时标记 `duration_unverified = true` 并检查内部大跨度无暂停空洞。
-        let counts_reconciled = telemetry_shots_fired.abs_diff(p.official_shots_fired) <= 1
+        let counts_reconciled = !counter_overflow
+            && telemetry_shots_fired.abs_diff(p.official_shots_fired) <= 1
             && telemetry_shots_hit.abs_diff(p.official_shots_hit) <= 1;
         let has_usable_csv_dur =
             crate::collector::perf_watcher::is_usable_csv_duration(p.csv_wall_duration_sec)
@@ -949,6 +963,7 @@ pub fn analyze_session(
             fov_horizontal,
             integrity_check: IntegrityCheck {
                 incomplete_frame_data: frames.is_empty()
+                    || counter_overflow
                     || frames.iter().any(|f| f.capture_gap)
                     || has_internal_unpaused_hole
                     || telemetry_shots_fired != p.official_shots_fired
@@ -988,7 +1003,9 @@ pub fn analyze_session(
             raw_input_rate_hz,
             fov_horizontal,
             integrity_check: IntegrityCheck {
-                incomplete_frame_data: frames.is_empty() || frames.iter().any(|f| f.capture_gap),
+                incomplete_frame_data: frames.is_empty()
+                    || counter_overflow
+                    || frames.iter().any(|f| f.capture_gap),
                 perf_file_matched: false,
                 official_shots_fired: 0,
                 telemetry_shots_fired,
@@ -2369,7 +2386,8 @@ mod tests {
         let mut glitch = make_frame(176.0, 0.0, 0, 0, bot);
         glitch.weapon_counter_valid = false;
         frames.insert(6, glitch);
-        let (f_span, h_span) = compute_counter_spans(&frames);
+        let (f_span, h_span, overflow) = compute_counter_spans(&frames);
+        assert!(!overflow);
         assert_eq!(f_span, 64);
         assert_eq!(h_span, 32);
         assert!(detect_beam_tracking_session(&frames, f_span, 32));

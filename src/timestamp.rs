@@ -146,4 +146,28 @@ mod tests {
         assert!(is_valid_ymd(2000, 2, 29));
         assert!(!is_valid_ymd(2024, 2, 30));
     }
+
+    #[test]
+    fn utc_rollover_at_century_leap_day_and_epoch() {
+        for (local, utc) in [
+            ("2000-03-01T00:15:00+00:30", "2000-02-29T23:45:00Z"),
+            ("2100-02-28T23:45:00-00:30", "2100-03-01T00:15:00Z"),
+            ("1999-12-31T23:59:59.9999-01:00", "2000-01-01T00:59:59.999Z"),
+            ("1969-12-31T23:00:00-01:00", "1970-01-01T00:00:00Z"),
+        ] {
+            let expected = parse_perf_utc_ms(utc).unwrap();
+            assert_eq!(parse_report_epoch_ms(local), Some(expected), "{local}");
+            assert_eq!(parse_perf_utc_ms(local), None, "{local}");
+        }
+        for bad in [
+            "2100-02-29T00:00:00Z",
+            "1970-01-01T00:59:59.999-00:00+01:00",
+            "1970-01-01T00:59:59.999+01:00",
+            "-1",
+            "-1Z",
+        ] {
+            assert_eq!(parse_report_epoch_ms(bad), None, "{bad}");
+            assert_eq!(parse_perf_utc_ms(bad), None, "{bad}");
+        }
+    }
 }

@@ -9,6 +9,7 @@ struct RoundHistory {
     file: Option<BufWriter<File>>,
     count: usize,
     failed: bool,
+    started: bool,
 }
 
 impl RoundHistory {
@@ -55,6 +56,7 @@ pub struct FrameRingBuffer {
 }
 
 impl FrameRingBuffer {
+    /// 容量为零时禁用采集，push 不保留帧，也不创建溢写文件。
     pub fn with_capacity(capacity: usize) -> Self {
         let mut storage = Vec::with_capacity(capacity);
         storage.resize(capacity, WorldFrameSnapshot::default());
@@ -69,20 +71,22 @@ impl FrameRingBuffer {
 
     /// 启用已开火回合的溢出临时文件保留（用于 500Hz 实机采集主循环）
     pub fn retain_started_rounds(&mut self) {
-        self.history = Some(RoundHistory::default());
+        self.history.get_or_insert_with(RoundHistory::default);
     }
 
     #[inline]
     pub fn push(&mut self, frame: WorldFrameSnapshot) {
+        if self.capacity == 0 {
+            return;
+        }
         let write_idx = (self.head + self.len) % self.capacity;
-        if self.len == self.capacity {
-            if let Some(history) = &mut self.history {
-                // 尚未开火的菜单/预览阶段正常滚动覆写，仅在开火后保留溢出历史
-                if !history.failed && (frame.shots_fired_total > 0 || history.count > 0) {
-                    if let Err(err) = history.append(&self.storage[write_idx]) {
-                        eprintln!("Unable to spool round history: {err}");
-                        history.failed = true;
-                    }
+        if let Some(history) = &mut self.history {
+            // 首次溢出可能正好遇到重置确认窗。开火状态保持到 drain / clear。
+            history.started |= frame.shots_fired_total > 0;
+            if self.len == self.capacity && history.started && !history.failed {
+                if let Err(err) = history.append(&self.storage[write_idx]) {
+                    eprintln!("Unable to spool round history: {err}");
+                    history.failed = true;
                 }
             }
         }
