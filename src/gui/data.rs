@@ -1921,6 +1921,15 @@ pub(crate) fn normalize_scenario_key(name: &str) -> String {
     }
 }
 
+/// 与 normalize_scenario_key 完全同口径。普通 ASCII 名匹配无需逐项分配字符串。
+pub(crate) fn scenario_key_matches(name: &str, key: &str) -> bool {
+    if name.is_ascii() && !name.contains("(Live Capture)") {
+        name.trim().eq_ignore_ascii_case(key)
+    } else {
+        normalize_scenario_key(name) == key
+    }
+}
+
 /// 解析合法的 `YYYY-MM-DD` 前缀（需满 10 字节且第 4/7 位为 `-`，其余为数字）
 fn parse_valid_day_str(raw: &str) -> Option<String> {
     let s = raw.trim();
@@ -1979,7 +1988,7 @@ pub(crate) fn filter_same_scenario_entries<'a>(
             if entry.is_synthetic || entry.is_empty_run {
                 return false;
             }
-            if normalize_scenario_key(&entry.scenario_name) != target_key {
+            if !scenario_key_matches(&entry.scenario_name, &target_key) {
                 return false;
             }
             match scope {
@@ -2288,24 +2297,31 @@ pub(crate) fn evidenced_accuracy(r: &AiCoachSessionReport) -> Option<f32> {
     (0.0..=100.0).contains(&pct).then_some(pct)
 }
 
+#[cfg(test)]
+pub(crate) fn aggregate_same_scenario_reports(
+    raw_reports: &[AiCoachSessionReport],
+    fallback_scenario_name: &str,
+) -> Option<AggregatedSessionView> {
+    aggregate_owned_reports(raw_reports.to_vec(), fallback_scenario_name)
+}
+
 /// 将同练习项目的多局 [`AiCoachSessionReport`] 合并为一份可用于所有分析 Tab 的聚合报告。
 ///
 /// 合并口径原则：
 /// 1. 仅对具备真实 3D 靶面坐标的局汇总 `accuracy_heatmap`，彻底屏蔽 `backfilled_rawinput_only_no_3d_target_pos` 的全零 `(0,0)` 污染；
 /// 2. 跟枪 / 光束局累加 `24×24` 停留密度网格（若混入旧版无网格跟枪局且含 3D `shot_events`，同步栅格化并累加），并置空 `shot_events` 以免堆积数万条光束 tick；
 /// 3. 点击 / 动态点射局按时序拼接 `shot_events` 并顺延 `t_ms`，使热力球、Fitts 散点与时序波形完整展示。
-pub(crate) fn aggregate_same_scenario_reports(
-    raw_reports: &[AiCoachSessionReport],
+fn aggregate_owned_reports(
+    raw_reports: Vec<AiCoachSessionReport>,
     fallback_scenario_name: &str,
 ) -> Option<AggregatedSessionView> {
     let mut reports: Vec<AiCoachSessionReport> = raw_reports
-        .iter()
+        .into_iter()
         .filter(|r| {
             !r.session_meta.integrity_check.analysis_unavailable_with_backfill(
                 is_backfill_coordinate_system(&r.accuracy_heatmap.coordinate_system),
             )
         })
-        .cloned()
         .map(clean_report_for_aggregation)
         .collect();
     if reports.is_empty() {
@@ -2351,23 +2367,15 @@ pub(crate) fn aggregate_same_scenario_reports(
         fallback_scenario_name.to_string()
     };
 
-    let mut min_epoch = u64::MAX;
-    let mut max_epoch = 0_u64;
-    let mut date_start = String::new();
-    let mut date_end = String::new();
-    for r in &reports {
-        if let Some(ms) = parse_timestamp_utc_to_epoch_ms(&r.session_meta.timestamp_utc) {
-            let day = format_epoch_ms_date_local(ms);
-            if ms <= min_epoch {
-                min_epoch = ms;
-                date_start = day.clone();
-            }
-            if ms >= max_epoch {
-                max_epoch = ms;
-                date_end = day;
-            }
-        }
-    }
+    // 仍以实际可解析的主报告时间为准，只对首尾两个极值调用系统时区转换。
+    let mut epochs = reports.iter()
+        .filter_map(|r| parse_timestamp_utc_to_epoch_ms(&r.session_meta.timestamp_utc));
+    let (date_start, date_end) = if let Some(first) = epochs.next() {
+        let (lo, hi) = epochs.fold((first, first), |(lo, hi), t| (lo.min(t), hi.max(t)));
+        (format_epoch_ms_date_local(lo), format_epoch_ms_date_local(hi))
+    } else {
+        (String::new(), String::new())
+    };
 
     let mut total_duration = 0.0_f64;
     let mut fov_sum = 0.0_f64;
@@ -2462,7 +2470,6 @@ pub(crate) fn aggregate_same_scenario_reports(
     };
 
     let (accuracy_heatmap, valid_3d_runs) = aggregation::target_heatmap(&reports, is_beam_agg);
-    let shot_events = aggregation::chronological_shots(&reports, is_beam_agg);
     let (flick_kinetics, reaction_time_funnel_ms, directional_anisotropy_8way) = aggregation::flick_and_reaction(&reports);
     let tracking_analysis = aggregation::tracking(&reports);
     let (smoothness_and_mechanics, target_switching) = aggregation::mechanics_and_switching(&reports, is_beam_agg);
@@ -2509,7 +2516,8 @@ pub(crate) fn aggregate_same_scenario_reports(
         target_switching,
         directional_anisotropy_8way,
         intra_run_fatigue_segments,
-        shot_events,
+        // 其他统计全部读完后才取走事件，避免再克隆逐发字符串。
+        shot_events: aggregation::chronological_shots(&mut reports, is_beam_agg),
         is_beam_tracking_session: is_beam_agg,
         // 回填局参与官方对账，但不拼接其零坐标事件，汇总后的两个计数不能重跑单局启发式。
         beam_mode_resolved: true,
@@ -2532,6 +2540,30 @@ pub(crate) fn aggregate_same_scenario_reports(
     })
 }
 
+/// 回填只产生正值。路径重复时仍以第一条回填和第一条摘要为准。
+pub(crate) fn apply_aggregate_streaks(
+    sessions: &mut [SessionSummaryEntry],
+    backfilled: Vec<(PathBuf, f32)>,
+) {
+    if backfilled.is_empty() {
+        return;
+    }
+    let mut streaks = HashMap::with_capacity(backfilled.len());
+    for (path, streak) in backfilled {
+        streaks.entry(path).or_insert(streak);
+    }
+    for entry in sessions {
+        if let Some(streak) = streaks.remove(&entry.path) {
+            if entry.max_on_target_streak_ms <= 0.0 {
+                entry.max_on_target_streak_ms = streak;
+            }
+            if streaks.is_empty() {
+                break;
+            }
+        }
+    }
+}
+
 /// 从磁盘批量读取同练习项目对局并聚合为 [`AggregatedSessionView`]
 ///
 /// 旧存档（`v1.2.2` 及更早）磁盘 JSON 上的 `tracking_analysis.max_on_target_streak_ms`
@@ -2543,49 +2575,96 @@ pub(crate) fn load_and_aggregate_same_scenario(
     scenario_name: &str,
     backfilled: &mut Vec<(PathBuf, f32)>,
 ) -> Option<AggregatedSessionView> {
+    // 仅主报告的读取、反序列化并行。按原顺序逐局处理侧车，避免并存多份回放，
+    // 也不改变回填顺序、最新局选择、逐发拼接或任何浮点归约的顺序。
     let mut reports = Vec::with_capacity(entries.len());
-    for entry in entries {
-        if let Ok(raw) = fs::read_to_string(&entry.path) {
-            if let Ok(mut report) = serde_json::from_str::<AiCoachSessionReport>(&raw) {
-                // 历史摘要已缓存的值可直接回填，省去读侧车
-                if report.tracking_analysis.max_on_target_streak_ms <= 0.0
-                    && entry.max_on_target_streak_ms > 0.0
-                {
-                    report.tracking_analysis.max_on_target_streak_ms =
-                        entry.max_on_target_streak_ms;
+    let mut accept = |entry: &SessionSummaryEntry, mut report: AiCoachSessionReport| {
+        backfill_aggregate_report(entry, &mut report, backfilled);
+        reports.push(report);
+    };
+    let workers = if entries.len() < 64 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    };
+    if workers == 1 {
+        for (entry, report) in read_main_reports(entries) {
+            accept(entry, report);
+        }
+    } else {
+        std::thread::scope(|scope| {
+            let (first, rest) = entries.split_at(entries.len().div_ceil(workers));
+            let jobs: Vec<_> = rest.chunks(first.len()).map(|chunk| {
+                let job = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || read_main_reports(chunk).collect::<Vec<_>>());
+                (chunk, job)
+            }).collect();
+            for (entry, report) in read_main_reports(first) {
+                accept(entry, report);
+            }
+            for (chunk, job) in jobs {
+                // 系统无法创建线程时，同步处理该分块，不丢局。
+                let batch = match job {
+                    Ok(handle) => handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                    Err(_) => read_main_reports(chunk).collect(),
+                };
+                for (entry, report) in batch {
+                    accept(entry, report);
                 }
-                let need_vel =
-                    report.smoothness_and_mechanics.avg_angular_velocity_deg_s <= 0.05;
-                let need_streak = report.tracking_analysis.applicable
-                    && report.tracking_analysis.max_on_target_streak_ms <= 0.0;
-                if need_vel || need_streak {
-                    let (replay_opt, _) =
-                        crate::gui::app::load_replay_sidecar(&entry.path, &report, UiLang::Zh);
-                    if need_vel {
-                        if let Some((avg_spd, max_spd)) =
-                            resolve_crosshair_angular_speed_deg_s(&report, replay_opt.as_ref())
-                        {
-                            report.smoothness_and_mechanics.avg_angular_velocity_deg_s = avg_spd;
-                            report.smoothness_and_mechanics.max_angular_velocity_deg_s = max_spd;
-                        }
-                    }
-                    if need_streak {
-                        if let Some(streak_ms) =
-                            resolve_max_on_target_streak_ms(&report, replay_opt.as_ref())
-                        {
-                            report.tracking_analysis.max_on_target_streak_ms = streak_ms;
-                            // 侧车回填结果同时登记，调用方可写回 `sessions` 内存缓存：
-                            // 既避免在 1D/7D/30D/AllTime 之间切换时反复读盘解析同一份侧车，
-                            // 也让左侧历史列表与「历史进化」折线图立刻拿到该峰值。
-                            backfilled.push((entry.path.clone(), streak_ms));
-                        }
-                    }
-                }
-                reports.push(report);
+            }
+        });
+    }
+    aggregate_owned_reports(reports, scenario_name)
+}
+
+fn read_main_reports<'a>(
+    entries: &'a [&'a SessionSummaryEntry],
+) -> impl Iterator<Item = (&'a SessionSummaryEntry, AiCoachSessionReport)> {
+    entries.iter().filter_map(|&entry| {
+        let raw = fs::read_to_string(&entry.path).ok()?;
+        Some((entry, serde_json::from_str(&raw).ok()?))
+    })
+}
+
+fn backfill_aggregate_report(
+    entry: &SessionSummaryEntry,
+    report: &mut AiCoachSessionReport,
+    backfilled: &mut Vec<(PathBuf, f32)>,
+) {
+    // 历史摘要已缓存的值可直接回填，省去读侧车
+    if report.tracking_analysis.max_on_target_streak_ms <= 0.0
+        && entry.max_on_target_streak_ms > 0.0
+    {
+        report.tracking_analysis.max_on_target_streak_ms =
+            entry.max_on_target_streak_ms;
+    }
+    let need_vel =
+        report.smoothness_and_mechanics.avg_angular_velocity_deg_s <= 0.05;
+    let need_streak = report.tracking_analysis.applicable
+        && report.tracking_analysis.max_on_target_streak_ms <= 0.0;
+    if need_vel || need_streak {
+        let (replay_opt, _) =
+            crate::gui::app::load_replay_sidecar(&entry.path, report, UiLang::Zh);
+        if need_vel {
+            if let Some((avg_spd, max_spd)) =
+                resolve_crosshair_angular_speed_deg_s(report, replay_opt.as_ref())
+            {
+                report.smoothness_and_mechanics.avg_angular_velocity_deg_s = avg_spd;
+                report.smoothness_and_mechanics.max_angular_velocity_deg_s = max_spd;
+            }
+        }
+        if need_streak {
+            if let Some(streak_ms) =
+                resolve_max_on_target_streak_ms(report, replay_opt.as_ref())
+            {
+                report.tracking_analysis.max_on_target_streak_ms = streak_ms;
+                // 侧车回填结果同时登记，调用方可写回 `sessions` 内存缓存：
+                // 既避免在 1D/7D/30D/AllTime 之间切换时反复读盘解析同一份侧车，
+                // 也让左侧历史列表与「历史进化」折线图立刻拿到该峰值。
+                backfilled.push((entry.path.clone(), streak_ms));
             }
         }
     }
-    aggregate_same_scenario_reports(&reports, scenario_name)
 }
 
 // 测试用无状态冷扫入口，用于对照增量扫描结果。

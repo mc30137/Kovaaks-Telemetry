@@ -1,5 +1,6 @@
 use super::*;
 mod perf_history;
+mod w6_history;
 use crate::gui::data::{
     aggregate_same_scenario_reports, classify_scenario_category, collect_available_dates,
     collect_available_scenarios_by_recency, extract_date_day, filter_same_scenario_entries,

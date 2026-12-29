@@ -47,7 +47,7 @@ use crate::gui::data::{
     format_timestamp_short, has_shot_events, has_smoothness_metrics, is_beam_batched_session,
     is_beam_tick_session, is_continuous_beam_tracking, is_legacy_beam_false_kill_sample,
     kpi_metric_mode, load_and_aggregate_same_scenario,
-    normalize_scenario_key, opening_baseline_compensation, SessionScanCache,
+    normalize_scenario_key, opening_baseline_compensation, scenario_key_matches, SessionScanCache,
     ttk_sample_valid, AggregatedSessionView, KpiMetricMode, ScenarioCategory, ScenarioTimeScope,
     SessionSummaryEntry,
 };
@@ -2027,13 +2027,6 @@ impl KovaaksCoachApp {
         };
         let scen = &cur.session_meta.scenario_name;
         let scen_key = normalize_scenario_key(scen);
-        let anchor_ms = self
-            .sessions
-            .iter()
-            .filter(|s| normalize_scenario_key(&s.scenario_name) == scen_key)
-            .map(|s| s.epoch_ms)
-            .max()
-            .unwrap_or(0);
         let latest_all = self.sessions.first().map(|s| s.epoch_ms).unwrap_or(0);
         let cache_key = format!(
             "{}|{:?}|{}|{}|{}|{}",
@@ -2048,6 +2041,15 @@ impl KovaaksCoachApp {
             return;
         }
 
+        // 只有相对时间范围需要锚点；仍取所有同名记录的最大值（包括空局）。
+        let anchor_ms = match self.time_scope {
+            ScenarioTimeScope::AllTime | ScenarioTimeScope::CustomDateRange => 0,
+            _ => self.sessions.iter()
+                .filter(|s| scenario_key_matches(&s.scenario_name, &scen_key))
+                .map(|s| s.epoch_ms)
+                .max()
+                .unwrap_or(0),
+        };
         let matched = filter_same_scenario_entries(
             &self.sessions,
             scen,
@@ -2066,13 +2068,7 @@ impl KovaaksCoachApp {
         // 把侧车回填出的连击峰值写回 `sessions` 内存缓存：实现「单次懒回填、终身复用」，
         // 否则每次切换 1D/7D/30D/AllTime 都会重复解析同一份 `.replay.json`，
         // 且左侧历史列表与「历史进化」折线在用户点开该局之前一直显示 `—`。
-        for (path, streak) in backfilled {
-            if let Some(orig) = self.sessions.iter_mut().find(|s| s.path == path) {
-                if orig.max_on_target_streak_ms <= 0.0 {
-                    orig.max_on_target_streak_ms = streak;
-                }
-            }
-        }
+        crate::gui::data::apply_aggregate_streaks(&mut self.sessions, backfilled);
         self.aggregated_cache_key = Some(cache_key);
     }
 
