@@ -533,10 +533,10 @@ pub(super) fn merge_with_replays(
     rows.sort_by(|a, b| {
         b.epoch_ms
             .cmp(&a.epoch_ms)
-            .then_with(|| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| match (a.score.is_finite(), b.score.is_finite()) {
+                // Unknown scores form one class after finite scores. Keep ±0 tied.
+                (true, true) if a.score != b.score => b.score.total_cmp(&a.score),
+                (finite_a, finite_b) => finite_b.cmp(&finite_a),
             })
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -1603,6 +1603,31 @@ mod tests {
             &[mk_official("Pasu - amb-single", "Pasu", base_epoch, 90.0, true, false)],
         );
         assert_eq!(ambiguous_rev.len(), 3, "多局遥测争抢同一官方局时必须保留全部记录");
+    }
+
+    #[test]
+    fn merge_sort_unknown_scores_have_total_order() {
+        let scores = [0., -0., 3., -1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 99.];
+        let mut seed = 42u32;
+        for _ in 0..400 {
+            let mut sessions = Vec::new();
+            let mut expected = Vec::new();
+            for i in 0..96 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let k = (seed >> 29) as usize;
+                let epoch = 1_700_000_000_000 + u64::from((seed >> 16) % 3);
+                let path = format!("s{i:02}.json");
+                let mut entry = mk_telemetry(&path, "Sort", epoch, scores[k], false, false);
+                entry.score_known = k != 7;
+                sessions.push(entry);
+                let rank = [1, 1, 0, 2, 3, 3, 3, 3][k];
+                expected.push((std::cmp::Reverse(epoch), rank, RunId::Telemetry(path.into())));
+            }
+            expected.sort();
+            sessions.reverse();
+            let actual = merge_history_rows(&sessions, &[]);
+            assert!(actual.iter().map(|r| &r.id).eq(expected.iter().map(|e| &e.2)));
+        }
     }
 
     #[test]

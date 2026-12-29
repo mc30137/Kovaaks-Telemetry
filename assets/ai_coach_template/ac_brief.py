@@ -20,10 +20,8 @@
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import math
-import ntpath
 import os
 import re
 import shutil
@@ -35,10 +33,12 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from coach_document_io import load_json, _strict_object, _sibling_tmp, _stage_json, _coach_state_write_lock
+from coach_document_io import (
+    load_json, safe_windows_filename, _strict_object, _sibling_tmp, _stage_json, _coach_state_write_lock,
+)
 
 import kinematics as km
 import perf_parser as pp
@@ -48,7 +48,7 @@ from route3_evidence import (
     ROUTE3_BACKFILL_COORD, ROUTE3_SYNTHETIC_HASHES, fmt_num, _fmt_streak_ms, _route3_results_header,
     _route3_integrity_conflict, _route3_unverified_window, _route3_is_valid_3d, _route3_is_continuous_tracking,
     _route3_is_beam_like, _reversal_latency, _tracking_gain, _route3_gain_quartiles,
-    _route3_spatial_obs as _classify_spatial_observations,
+    _route3_report_shape, _finite_number, _route3_spatial_obs as _classify_spatial_observations,
 )
 from route3_replay import _format_route3_replay_digest_lines
 from route3_sensitivity import (
@@ -327,10 +327,16 @@ def _ac_analysis_dir(aid: int) -> str:
 def _ac_read_facts(aid: int) -> Tuple[Dict[str, Any], List[str]]:
     ev = load_json(os.path.join(_ac_analysis_dir(aid), "evidence.json"), {}) or {}
     facts: Dict[str, Any] = {}
-    for sec in (ev.get("canonical_run_facts") or {}).get("sections") or []:
-        facts.update(sec.get("facts") or {})
-    lims = list((ev.get("canonical_run_facts") or {}).get("limitations") or [])
-    return facts, lims
+    canonical = ev.get("canonical_run_facts") if isinstance(ev, dict) else None
+    if not isinstance(canonical, dict):
+        return facts, []
+    sections = canonical.get("sections")
+    if isinstance(sections, list):
+        for sec in sections:
+            if isinstance(sec, dict) and isinstance(sec.get("facts"), dict):
+                facts.update(sec["facts"])
+    lims = canonical.get("limitations")
+    return facts, [s for s in lims if isinstance(s, str)] if isinstance(lims, list) else []
 
 
 def _ac_read_stats_txt(aid: int) -> Optional[Dict[str, int]]:
@@ -339,7 +345,7 @@ def _ac_read_stats_txt(aid: int) -> Optional[Dict[str, int]]:
         return None
     shots = hits = kills = 0
     try:
-        with open(path, encoding="utf-8", errors="ignore") as f:
+        with open(path, encoding="utf-8-sig") as f:
             hdr = f.readline()
             if "Kill #" not in hdr:
                 return None
@@ -347,12 +353,12 @@ def _ac_read_stats_txt(aid: int) -> Optional[Dict[str, int]]:
                 parts = line.strip().split(",")
                 if len(parts) < 9:
                     continue
-                try:
-                    kills += 1
-                    shots += int(float(parts[5]))
-                    hits += int(float(parts[6]))
-                except ValueError:
-                    continue
+                fired, hit = pp._safe_int(parts[5]), pp._safe_int(parts[6])
+                if fired is None or hit is None:
+                    return None
+                kills += 1
+                shots += fired
+                hits += hit
     except (OSError, ValueError, OverflowError):
         return None
     return {"kills": kills, "shots": shots, "hits": hits}
@@ -954,24 +960,10 @@ def resolve_kovaaks_playlists_dirs() -> List[str]:
     return dirs
 
 
-_WIN_RESERVED_DEVICE_RE = re.compile(
-    r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])$",
-    re.IGNORECASE,
-)
-
-
 def _validate_playlist_name(name: str) -> None:
     """歌单名必须是单个可用的 Windows 文件名，同时排除设备名与数据流。"""
-    stem = name.split(".", 1)[0].rstrip(" ") if isinstance(name, str) else ""
-    reserved = (
-        ntpath.isreserved(name)
-        if hasattr(ntpath, "isreserved")
-        else PureWindowsPath(name).is_reserved()
-    ) if isinstance(name, str) else False
     if (not isinstance(name, str) or not name.strip() or name != name.strip()
-            or name.endswith(".") or ".." in name or reserved
-            or bool(_WIN_RESERVED_DEVICE_RE.match(stem))
-            or any(ch in '<>:"/\\|?*' or ord(ch) < 32 for ch in name)):
+            or name.endswith(".") or ".." in name or not safe_windows_filename(name + ".json")):
         raise ValueError("歌单名必须是合法文件名，不能包含路径、设备名或 ..")
 
 
@@ -980,11 +972,7 @@ def _playlist_key_pairs(directory: Path) -> List[Tuple[str, str]]:
     for path in sorted(directory.glob("*.json")):
         if not path.is_file() or path.is_symlink():
             continue
-        try:
-            with path.open(encoding="utf-8-sig") as f:
-                sample = json.load(f)
-        except (OSError, ValueError):
-            continue
+        sample = load_json(path)
         entries = sample.get("scenarioList") if isinstance(sample, dict) else None
         if isinstance(entries, list) and entries and isinstance(entries[0], dict):
             found = [pair for pair in pairs if all(k in entries[0] for k in pair)]
@@ -1246,6 +1234,22 @@ def _find_unmarked_route3_keys_for_runs(
     return sorted(unmarked)
 
 
+def _report_paths(root: str) -> Iterator[str]:
+    """允许根目录别名，但不跟随其下的链接或 Windows 联接点。"""
+    for folder, dirs, files in os.walk(root):
+        # Python 3.8 os.walk does not treat Windows junctions as symlinks.
+        real = os.path.realpath(folder)
+        dirs[:] = [name for name in dirs if not name.startswith(".")
+                   and os.path.normcase(os.path.realpath(os.path.join(folder, name)))
+                   == os.path.normcase(os.path.join(real, name))]
+        for name in files:
+            if name.startswith(".") or not name.lower().endswith(".json"):
+                continue
+            path = os.path.join(folder, name)
+            if not os.path.islink(path):
+                yield path
+
+
 def _collect_unmarked_exported_keys(analyzed_keys: Optional[set] = None) -> List[str]:
     """只读检查 exported_sessions/ 中尚未在 state/coach_state.json 标记的 session_key。"""
     exp_dir = os.path.join(BASE_DIR, "exported_sessions")
@@ -1276,7 +1280,7 @@ def _collect_unmarked_exported_keys(analyzed_keys: Optional[set] = None) -> List
                     )
 
     unmarked = set()
-    for fp in glob.glob(os.path.join(exp_dir, "**", "*.json"), recursive=True):
+    for fp in _report_paths(exp_dir):
         if os.path.basename(fp).lower() == "manifest.json" or fp.lower().endswith(".replay.json"):
             continue
         norm_fp = os.path.normcase(os.path.normpath(fp))
@@ -1288,7 +1292,7 @@ def _collect_unmarked_exported_keys(analyzed_keys: Optional[set] = None) -> List
                 unmarked.add(known)
             continue
         data = load_json(fp, None)
-        if not isinstance(data, dict) or "session_meta" not in data:
+        if not _route3_report_shape(data):
             continue
         meta = data.get("session_meta") or {}
         if meta.get("scenario_hash") in ROUTE3_SYNTHETIC_HASHES:
@@ -1365,11 +1369,11 @@ def mark_coach_state_analyzed(session_keys: List[str], summary: str = "", *, syn
         wanted = {_ledger_key(key) for key in session_keys}
         starts = []
         for root in _route3_session_dirs():
-            for fp in glob.iglob(os.path.join(root, "**", "*.json"), recursive=True):
+            for fp in _report_paths(root):
                 if os.path.basename(fp) not in wanted and _route3_session_key(fp, {}) not in wanted:
                     continue
                 data = load_json(fp)
-                if not isinstance(data, dict) or not isinstance(data.get("session_meta"), dict):
+                if not _route3_report_shape(data):
                     continue
                 meta = data["session_meta"]
                 ts = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
@@ -1483,11 +1487,11 @@ def collect_route3_keys_in_dir(root_dir: str) -> List[str]:
         return []
     keys: List[str] = []
     seen = set()
-    for fp in sorted(glob.glob(os.path.join(root_dir, "**", "*.json"), recursive=True)):
+    for fp in sorted(_report_paths(root_dir)):
         if os.path.basename(fp).lower() == "manifest.json" or fp.lower().endswith(".replay.json"):
             continue
         data = load_json(fp, None)
-        if not isinstance(data, dict) or "session_meta" not in data:
+        if not _route3_report_shape(data):
             continue
         skey = _route3_session_key(fp, data)
         if skey not in seen:
@@ -1554,7 +1558,7 @@ def _route3_peer_stats(target: Dict[str, Any]) -> Dict[str, Any]:
     peers = peers[-20:]
 
     def med(vals: List[Any]) -> Optional[float]:
-        nums = [float(v) for v in vals if isinstance(v, (int, float))]
+        nums = [float(v) for v in vals if _finite_number(v)]
         return statistics.median(nums) if nums else None
 
     hms = [(d.get("accuracy_heatmap") or {}) for d in peers]
@@ -1577,7 +1581,7 @@ def _iter_route3_reports(session_dirs: List[str]) -> Iterator[Tuple[str, Dict[st
     """逐份读取主报告，原始对局与导出副本按同一会话键只计一次。"""
     seen_files = set()
     for base_dir in session_dirs:
-        for fp in glob.iglob(os.path.join(base_dir, "**", "*.json"), recursive=True):
+        for fp in _report_paths(base_dir):
             fname = os.path.basename(fp)
             if fname.lower() == "manifest.json" or fname.lower().endswith(".replay.json"):
                 continue
@@ -1585,7 +1589,7 @@ def _iter_route3_reports(session_dirs: List[str]) -> Iterator[Tuple[str, Dict[st
             if dedup_key in seen_files:
                 continue
             data = load_json(fp)
-            if not isinstance(data, dict) or data.get("schema_version") != "1.0.0":
+            if not _route3_report_shape(data) or data.get("schema_version") != "1.0.0":
                 continue
             key = _route3_session_key(fp, data)
             if key not in seen_files:
@@ -1631,27 +1635,19 @@ def _collect_route3_sessions() -> List[Tuple[int, Dict[str, Any]]]:
 
 
 def _is_safe_replay_sidecar_name(name: str) -> bool:
-    if not name or name in (".", ".."):
-        return False
-    if any(ch in name for ch in ("/", "\\", ":", "\x00")):
-        return False
-    if ".." in name:
-        return False
-    if os.path.isabs(name) or os.path.basename(name) != name:
-        return False
-    return True
+    return safe_windows_filename(name) and ".." not in name
 
 
 def _resolve_file_within_dir(cand_path: str, base_dir: str) -> Optional[str]:
     try:
         base_real = os.path.realpath(base_dir)
         cand_real = os.path.realpath(cand_path)
-        if os.path.commonpath([base_real, cand_real]) != base_real:
+        if os.path.normcase(os.path.commonpath([base_real, cand_real])) != os.path.normcase(base_real):
             return None
+        if os.path.isfile(cand_real):
+            return cand_real
     except (OSError, ValueError):
         return None
-    if os.path.isfile(cand_real):
-        return cand_real
     return None
 
 
@@ -1659,7 +1655,7 @@ def _resolve_route3_replay_sidecar_path(report_fp: str, replay_name: Any) -> Opt
     if not isinstance(replay_name, str) or not replay_name.strip():
         return None
     clean = replay_name.strip()
-    if not clean.endswith(".replay.json") or not _is_safe_replay_sidecar_name(clean):
+    if clean != replay_name or not clean.endswith(".replay.json") or not _is_safe_replay_sidecar_name(clean):
         return None
     report_dir = os.path.dirname(os.path.abspath(report_fp))
     cand1 = _resolve_file_within_dir(os.path.join(report_dir, clean), report_dir)
@@ -1851,7 +1847,7 @@ def _render_route3_telemetry_section(
         budget_val = float(meta.get("scenario_budget_sec") or 0.0)
     except (TypeError, ValueError):
         budget_val = 0.0
-    dur_val = meta.get("duration_sec") or 0.0
+    dur_val = meta.get("duration_sec")
     if budget_val > 0.01:
         lines.append(
             f"- 场景预算与实际时长：`.perf` 场景预算 {budget_val:.1f}s · "
@@ -1917,8 +1913,8 @@ def _render_route3_telemetry_section(
     valid_sectors = [
         (name, stat)
         for name, stat in dir8.items()
-        if isinstance(stat, dict) and (stat.get("sample_frames") or 0) >= 20
-        and isinstance(stat.get("time_on_target_pct"), (int, float))
+        if isinstance(stat, dict) and type(stat.get("sample_frames")) is int and stat["sample_frames"] >= 20
+        and _finite_number(stat.get("time_on_target_pct"))
     ]
     if tr.get("applicable") and len({s["time_on_target_pct"] for _, s in valid_sectors}) > 1:
         weakest = min(
@@ -2038,7 +2034,7 @@ def _deliver_brief(text: str, out: Optional[str], clip: bool) -> bool:
             print("已复制到剪贴板")
         if not out and not clip:
             print(text, flush=True)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
         print(f"简报交付失败：{exc}", file=sys.stderr)
         return False
     return True
@@ -2082,7 +2078,7 @@ def cmd_exported_brief(
                                                and norm not in manifest_keys else None)
 
     candidates: List[Tuple[int, str, str, Dict[str, Any]]] = []
-    for fp in glob.glob(os.path.join(exp_dir, "**", "*.json"), recursive=True):
+    for fp in _report_paths(exp_dir):
         if os.path.basename(fp).lower() == "manifest.json" or fp.lower().endswith(".replay.json"):
             continue
         if manifest_allowed_files is not None and os.path.normcase(os.path.normpath(fp)) not in manifest_allowed_files:
@@ -2091,7 +2087,7 @@ def cmd_exported_brief(
         if not force and known and (known in analyzed_set or os.path.basename(known) in analyzed_set):
             continue
         data = load_json(fp)
-        if not isinstance(data, dict):
+        if not _route3_report_shape(data):
             continue
         meta = data.get("session_meta") or {}
         hm = data.get("accuracy_heatmap") or {}
@@ -2119,6 +2115,7 @@ def cmd_exported_brief(
 
     briefs: List[str] = []
     done_keys: List[str] = []
+    starts = []
     for _ts, skey, fp, d in candidates:
         meta = d.get("session_meta") or {}
         ic = meta.get("integrity_check") or {}
@@ -2131,20 +2128,23 @@ def cmd_exported_brief(
             _route3_results_header(ic, os_sum),
             "",
         ]
-        sec_lines.extend(_render_route3_telemetry_section(fp, d, compact=compact))
+        try:
+            sec_lines.extend(_render_route3_telemetry_section(fp, d, compact=compact))
+        except (TypeError, ValueError, OverflowError) as exc:
+            print(f"跳过字段损坏的报告 {fp}：{exc}", file=sys.stderr)
+            continue
         briefs.append("\n".join(sec_lines))
         done_keys.append(skey)
+        ts = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
+        if ts and meta.get("scenario_name"):
+            starts.append((meta["scenario_name"], ts))
 
+    if not briefs:
+        return 1
     if not _deliver_brief(("\n\n" + "=" * 72 + "\n\n").join(briefs), out, clip):
         return 1
     if not no_mark and done_keys:
         read_state()
-        starts = []
-        for _, _, _, data in candidates:
-            meta = data.get("session_meta") or {}
-            ts = _route3_ts_to_epoch_ms(meta.get("timestamp_utc"))
-            if ts and meta.get("scenario_name"):
-                starts.append((meta["scenario_name"], ts))
         if starts:
             mark_analyzed_state(run_ts=max(ts for _, ts in starts), route3_starts=starts)
         # 最后消费本命令使用的导出清单：任一账本写失败，重试仍能选中此批。
@@ -2427,7 +2427,7 @@ def _build_route3_profile_block(runs: List[Dict[str, Any]]) -> str:
         return "\n".join(lines)
 
     def med(vals: List[Any]) -> Optional[float]:
-        nums = [float(v) for v in vals if isinstance(v, (int, float))]
+        nums = [float(v) for v in vals if _finite_number(v)]
         return statistics.median(nums) if nums else None
 
     ordered = sorted(grouped.items(), key=lambda kv: -kv[1][-1][0])[:8]

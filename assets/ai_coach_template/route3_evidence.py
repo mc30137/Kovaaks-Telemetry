@@ -1,10 +1,71 @@
 """Route 3 证据分类、客观数值与空间观察规则（不访问文件系统）。"""
 from __future__ import annotations
 
+import math
+import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+
+def _finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
+def _route3_report_shape(data: Any) -> bool:
+    """旧报告可以缺少可选段，但损坏的计数或容器不能当成缺失证据。"""
+    if not isinstance(data, dict) or not isinstance(data.get("session_meta"), dict):
+        return False
+    meta = data["session_meta"]
+    if any(not isinstance(meta.get(key, ""), str) for key in ("scenario_name", "scenario_hash")):
+        return False
+    if "duration_sec" in meta and (not _finite_number(meta["duration_sec"]) or meta["duration_sec"] < 0):
+        return False
+    ic = meta.get("integrity_check", {})
+    if not isinstance(ic, dict):
+        return False
+    for key in ("perf_file_matched", "incomplete_frame_data", "pause_detected"):
+        if key in ic and type(ic[key]) is not bool:
+            return False
+    if "official_score" in ic and ic["official_score"] is not None and not _finite_number(ic["official_score"]):
+        return False
+    for key in ("telemetry_shots_fired", "telemetry_shots_hit", "official_shots_fired", "official_shots_hit",
+                "opening_baseline_compensated_fired", "opening_baseline_compensated_hit"):
+        if key in ic and (type(ic[key]) is not int or not 0 <= ic[key] <= 0xFFFFFFFF):
+            return False
+    for parent, keys in (
+        (data, ("overall_summary", "accuracy_heatmap", "tracking_analysis", "flick_kinetics",
+                "reaction_time_funnel_ms", "smoothness_and_mechanics", "target_switching")),
+        (meta, ("sensitivity",)),
+        (data.get("accuracy_heatmap") or {}, ("hit_centroid", "miss_centroid", "radial_zone_pct",
+                                             "quadrant_distribution_pct", "spread_std")),
+        (data.get("smoothness_and_mechanics") or {}, ("click_disturbance",)),
+        (data.get("flick_kinetics") or {}, ("initial_landing_classification_pct",)),
+    ):
+        if any(parent.get(k) is not None and not isinstance(parent[k], dict) for k in keys):
+            return False
+    tracking = data.get("tracking_analysis") or {}
+    if "applicable" in tracking and type(tracking["applicable"]) is not bool:
+        return False
+    hm = data.get("accuracy_heatmap") or {}
+    for key in ("quadrant_distribution_pct", "radial_zone_pct"):
+        if any(not _finite_number(v) for v in (hm.get(key) or {}).values()):
+            return False
+    disturbance = (data.get("smoothness_and_mechanics") or {}).get("click_disturbance") or {}
+    pulls = disturbance.get("click_tension_induced_misses_count", 0)
+    if type(pulls) is not int or pulls < 0 or not isinstance(disturbance.get("dominant_pull_direction", ""), str):
+        return False
+    for key in ("hit_centroid", "miss_centroid"):
+        center = hm.get(key) or {}
+        if any(center.get(axis) is not None and not _finite_number(center[axis]) for axis in ("u", "v")):
+            return False
+    for key in ("shot_events", "intra_run_fatigue_segments"):
+        rows = data.get(key)
+        if rows is not None and (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)):
+            return False
+    return True
+
+
 def fmt_num(v: Any, unit: str = "") -> str:
-    if v is None:
+    if v is None or isinstance(v, bool) or (isinstance(v, float) and not math.isfinite(v)):
         return "—"
     if isinstance(v, float):
         if abs(v) >= 1000:
@@ -44,7 +105,7 @@ def _fmt_streak_ms(v: Any) -> str:
     旧存档（v1.2.2 及更早）该字段恒为 0，简报里必须显式区分「无样本」与「0 秒锁靶」，
     避免把历史存档直接读成退步。
     """
-    if not isinstance(v, (int, float)) or isinstance(v, bool):
+    if not _finite_number(v):
         return "—"
     if v <= 0:
         return "—"
@@ -92,7 +153,7 @@ def _route3_is_valid_3d(data: Dict[str, Any]) -> bool:
     排除：RawInput 回填坐标系、零射击会话、--capture-live 合成标记、
     以及坐标系被误标但落点全零的防御情形。
     """
-    if not isinstance(data, dict) or data.get("schema_version") != "1.0.0":
+    if not _route3_report_shape(data) or data.get("schema_version") != "1.0.0":
         return False
     meta = data.get("session_meta") or {}
     hm = data.get("accuracy_heatmap") or {}
@@ -168,7 +229,7 @@ def _route3_gain_quartiles(tr: Dict[str, Any]) -> Tuple[Optional[float], Optiona
     if not isinstance(raw, (list, tuple)) or len(raw) < 2:
         return None, None, None
     p25, p75 = raw[0], raw[1]
-    if not (isinstance(p25, (int, float)) and isinstance(p75, (int, float))):
+    if not (_finite_number(p25) and _finite_number(p75)):
         return None, None, None
     return float(p25), float(p75), float(p75) - float(p25)
 
@@ -177,14 +238,14 @@ def _route3_gain_quartiles(tr: Dict[str, Any]) -> Tuple[Optional[float], Optiona
 def _tracking_gain(tr: Dict[str, Any]) -> Optional[float]:
     """跟靶适用不代表有速度样本。旧报告缺四分位时保留非零值。"""
     gain = tr.get("velocity_gain_mean")
-    if not tr.get("applicable") or not isinstance(gain, (int, float)):
+    if tr.get("applicable") is not True or not _finite_number(gain):
         return None
     return gain if gain != 0 or _route3_gain_quartiles(tr)[0] is not None else None
 
 
 def _reversal_latency(tr: Dict[str, Any]) -> Optional[float]:
     ms = tr.get("reversal_reaction_latency_ms_avg")
-    return ms if tr.get("applicable") and isinstance(ms, (int, float)) and ms > 0 else None
+    return ms if tr.get("applicable") is True and _finite_number(ms) and ms > 0 else None
 
 
 def _compact_shot_csv_rows(data: Dict[str, Any]) -> List[List[str]]:
@@ -249,7 +310,7 @@ def _route3_spatial_obs(data: Dict[str, Any], peer_stats: Callable[[Dict[str, An
     - 牵拉：静态点击用「或」，动态点射/行进开火用「且」（幅度 + 诱发空枪 + 单一主导方向）；
     - 增益：均值区间之外再看 p25/p75 四分位，描述速度比分散程度。
     """
-    if not isinstance(data, dict) or data.get("schema_version") != "1.0.0":
+    if not _route3_report_shape(data) or data.get("schema_version") != "1.0.0":
         return []
 
     meta = data.get("session_meta") or {}
@@ -311,7 +372,7 @@ def _route3_spatial_obs(data: Dict[str, Any], peer_stats: Callable[[Dict[str, An
         hu, hv = hc.get("u"), hc.get("v")
         q_items = [(ROUTE3_QUAD_CN.get(k, k), float(v)) for k, v in quad.items() if isinstance(v, (int, float))]
         dom_cn, dom_pct = max(q_items, key=lambda x: x[1]) if q_items else ("—", 0.0)
-        bias_r = ((hu or 0.0) ** 2 + (hv or 0.0) ** 2) ** 0.5
+        bias_r = math.hypot(hu or 0.0, hv or 0.0)
         gap = dom_pct - 25.0
         # 独立样本近似的参考噪声下界：n 发时象限占比的标准误约 sqrt(0.1875/n)，乘 1.96 得 pp。
         noise_pp = 196.0 * (0.25 * 0.75 / shots) ** 0.5 if shots else 99.0
@@ -325,7 +386,7 @@ def _route3_spatial_obs(data: Dict[str, Any], peer_stats: Callable[[Dict[str, An
         miss_count = max(0, int(shots) - int(hits))
         mc = hm.get("miss_centroid") or {}
         mu, mv = mc.get("u"), mc.get("v")
-        miss_r = ((mu or 0.0) ** 2 + (mv or 0.0) ** 2) ** 0.5
+        miss_r = math.hypot(mu or 0.0, mv or 0.0)
         rz = hm.get("radial_zone_pct") or {}
         near_pct = rz.get("near_miss_1.0_to_1.5") or 0.0
         far_pct = rz.get("far_miss_gt_1.5") or 0.0

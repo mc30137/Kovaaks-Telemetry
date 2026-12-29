@@ -13,6 +13,10 @@ def _format_route3_replay_digest_lines(
     if tier_u == "L1":
         return []
 
+    duration = rep_data.get("duration_ms")
+    if type(duration) is not int or not 0 < duration <= 3_600_000:
+        raise ValueError("无效的回放时长")
+
     catalog: Dict[int, Dict[str, Any]] = {}
     for m in rep_data.get("target_catalog") or []:
         if isinstance(m, dict) and m.get("target_uid") is not None:
@@ -75,12 +79,14 @@ def _format_route3_replay_digest_lines(
             }
         )
     # 与 MCP 的 2 秒窗口对齐，避免用末帧填充异常过长的时间轴。
-    if len(frames) < 2 or rep_data["duration_ms"] > last_t + 2000:
+    if len(frames) < 2 or duration > last_t + 2000:
         raise ValueError("回放帧与声明时长不符")
 
     def _proj(cpos: List[float], tpos: List[float], p_deg: float, y_deg: float, meta: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
         rx, ry, rz = tpos[0] - cpos[0], tpos[1] - cpos[1], tpos[2] - cpos[2]
         dsq = rx * rx + ry * ry + rz * rz
+        if not math.isfinite(dsq):
+            raise ValueError("无效的回放坐标")
         if dsq < 1.0:
             return None
         dist = math.sqrt(dsq)
@@ -100,6 +106,8 @@ def _format_route3_replay_digest_lines(
         dv = hx * pv[0] + hy * pv[1] + hz_v * pv[2]
         r_cm = max(float(meta.get("radius_cm") or 45.0), 0.5)
         h_cm = max(float(meta.get("half_height_cm") or r_cm), 0.5)
+        if not math.isfinite(r_cm) or not math.isfinite(h_cm):
+            raise ValueError("无效的碰撞体尺寸")
         ck = int(meta.get("collider_kind") or 0)
         if ck == 2:
             rn = max(abs(du) / r_cm, abs(dv) / h_cm)
@@ -134,7 +142,7 @@ def _format_route3_replay_digest_lines(
         return frames[lo]
 
     events = rep_data.get("events") or []
-    misses = [e for e in events if isinstance(e, dict) and e.get("event_kind") == 0]
+    misses = []
     out_lines: List[str] = []
     if rep_data.get("is_truncated_window"):
         out_lines.append("  - 回放已截断，仅保留对局末段。以下时间从保留片段起点算起。")
@@ -142,7 +150,6 @@ def _format_route3_replay_digest_lines(
         out_lines.append("  - 连续光束跟靶会话：逐发事件不记录，权威总命中/总开火请以 session_meta.integrity_check 为准。")
 
     # 与 MCP 一致：边界帧供相邻两窗取样，事件仅归入后一窗，末窗包含终点。
-    duration = rep_data["duration_ms"]
     step = 2000
     counts = [[0, 0, 0] for _ in range(0, duration, step)]
     for event in events:
@@ -152,6 +159,8 @@ def _format_route3_replay_digest_lines(
         t = event.get("t_offset_ms")
         if type(t) is int and 0 <= t <= duration and type(kind) is int and 0 <= kind <= 2:
             counts[min(t // step, len(counts) - 1)][kind] += 1
+            if kind == 0:
+                misses.append(event)
 
     times = [f["t_ms"] for f in frames]
     out_lines.extend([
