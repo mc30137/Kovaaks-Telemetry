@@ -165,7 +165,7 @@ pub(crate) fn aggregate_period_insights(
         let mut ssum = 0.0_f32;
         let mut scnt = 0usize;
         for r in runs {
-            if let Some(sig) = r.tension.signals.iter().find(|s| s.key == skey) {
+            if let Some(sig) = r.tension.signals.iter().find(|s| s.key == skey && s.score > 0) {
                 ssum += sig.score as f32;
                 scnt += 1;
             }

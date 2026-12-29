@@ -33,12 +33,16 @@ pub(super) fn build_hand_tension_insight(
 
     // 3. 急停僵硬反弹 / 过冲张力
     let overshoot = fk.initial_landing_classification_pct.overshoot;
+    let tracking = &report.tracking_analysis;
+    let rmse = tracking.steady_state_rmse_deg;
+    let valid_rmse = rmse.is_finite() && rmse >= 0.0;
+    let valid_gain = has_tracking_gain(tracking);
     let s_brake = if mode == KpiMetricMode::Click && fk.total_flicks_analyzed >= 5 {
         clamp_score(overshoot * 2.2 + fk.avg_overshoot_magnitude_deg * 8.0, 5.0, 98.0)
-    } else if mode == KpiMetricMode::BeamTracking && has_tracking_gain(&report.tracking_analysis) {
+    } else if mode == KpiMetricMode::BeamTracking && valid_gain && valid_rmse {
         // 跟枪场景以稳态速度增益超前与 RMSE 估算紧绷刹车
-        let lead_excess = (report.tracking_analysis.velocity_gain_mean - 1.0).max(0.0);
-        clamp_score(lead_excess * 140.0 + report.tracking_analysis.steady_state_rmse_deg * 9.0, 10.0, 92.0)
+        let lead_excess = (tracking.velocity_gain_mean - 1.0).max(0.0);
+        clamp_score(lead_excess * 140.0 + rmse * 9.0, 10.0, 92.0)
     } else {
         0
     };
@@ -160,13 +164,16 @@ pub(super) fn build_hand_tension_insight(
             name: tr(lang, "过冲 / 跟靶误差", "Overshoot / Tracking Error"),
             score: s_brake,
             value_text: if mode == KpiMetricMode::BeamTracking {
-                let t = &report.tracking_analysis;
-                let gain = if has_tracking_gain(t) {
-                    format!("{:.2}", t.velocity_gain_mean)
+                let gain = if valid_gain {
+                    format!("{:.2}", tracking.velocity_gain_mean)
                 } else {
                     "—".to_owned()
                 };
-                format!("Gain {gain} / {:.2}°", t.steady_state_rmse_deg)
+                if valid_rmse {
+                    format!("Gain {gain} / {rmse:.2}°")
+                } else {
+                    format!("Gain {gain} / —")
+                }
             } else {
                 format!("{:.1}%", overshoot)
             },
@@ -206,7 +213,10 @@ pub(super) fn build_hand_tension_insight(
         },
     ];
 
-    signals.retain(|signal| signal.score > 0);
+    // 跟靶的增益缺测时仍可展示独立的角误差，但不能给急停分项打分。
+    signals.retain(|signal| {
+        signal.score > 0 || (mode == KpiMetricMode::BeamTracking && signal.key == "brake")
+    });
 
     let mut relaxation_tips = Vec::new();
     let grip = find_grip_preset(grip_key);

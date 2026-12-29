@@ -35,6 +35,7 @@ pub(crate) enum FocusYAxisHint {
 pub(crate) struct TensionSignalItem {
     pub key: &'static str,
     pub name: &'static str,
+    /// 有效分项的下限大于零。0 仅表示缺测，不参与周期均分或分数展示。
     pub score: u8,
     pub value_text: String,
     pub status: &'static str,
@@ -1342,7 +1343,9 @@ fn pick_example_shots_for_dimension(
 }
 
 fn status_of(score: u8) -> &'static str {
-    if score <= 38 {
+    if score == 0 {
+        "missing"
+    } else if score <= 38 {
         "good"
     } else if score <= 64 {
         "warn"
@@ -1601,16 +1604,44 @@ mod tests {
         let mut r = AiCoachSessionReport {
             is_beam_tracking_session: true,
             tracking_analysis: TrackingAnalysis {
-                applicable: true, time_on_target_pct: 70., ..Default::default()
+                applicable: true,
+                time_on_target_pct: 70.,
+                steady_state_rmse_deg: 0.5,
+                ..Default::default()
             },
             ..Default::default()
         };
+        let rate = |report: &AiCoachSessionReport| {
+            compute_local_session_insights(report, None, "palm", UiLang::En)
+        };
+        let missing = rate(&r);
         for gain in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             r.tracking_analysis.velocity_gain_mean = gain;
-            let view = compute_local_session_insights(&r, None, "palm", UiLang::En);
+            let view = rate(&r);
             assert!(!view.dimensions.iter().any(|d| d.key == "micro_or_gain"));
-            assert!(view.tension.signals.iter().any(|s| s.key == "brake" && s.value_text.contains('—')));
+            let brake = view.tension.signals.iter().find(|s| s.key == "brake").unwrap();
+            assert_eq!(brake.value_text, "Gain — / 0.50°");
+            assert_eq!((brake.score, brake.status), (0, "missing"));
+            assert_eq!(view.tension.index, missing.tension.index);
+            let html = crate::gui::html_report::generate_standalone_html_report(&r, &view, UiLang::En);
+            assert!(html.contains("<strong>—</strong><small>Gain — / 0.50°</small>"));
         }
+        // A measured zero has quartiles and must still count in a mixed period.
+        r.tracking_analysis.velocity_gain_mean = 0.;
+        r.tracking_analysis.velocity_gain_p25_p75 = Some([0., 0.]);
+        let measured = rate(&r);
+        let brake = measured.tension.signals.iter().find(|s| s.key == "brake").unwrap();
+        assert_eq!(brake.value_text, "Gain 0.00 / 0.50°");
+        assert!(brake.score > 0);
+        let period = aggregate_period_insights(&[&missing, &measured], UiLang::En).unwrap();
+        let avg = period.tension.signals.iter().find(|s| s.key == "brake").unwrap();
+        assert_eq!(avg.score, brake.score);
+
+        r.tracking_analysis.steady_state_rmse_deg = f32::INFINITY;
+        let invalid_rmse = rate(&r);
+        let brake = invalid_rmse.tension.signals.iter().find(|s| s.key == "brake").unwrap();
+        assert_eq!(brake.value_text, "Gain 0.00 / —");
+        assert_eq!(brake.status, "missing");
     }
 
     #[test]
