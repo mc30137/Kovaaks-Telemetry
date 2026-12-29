@@ -105,7 +105,7 @@ impl ViewAlignedPlane {
         let t_pos = to_f64_3(target_pos);
         let to_target = vec3_sub(t_pos, p_cam);
         let d = vec3_norm(to_target);
-        if d <= 1e-6 {
+        if !d.is_finite() || d <= 1e-6 {
             return None;
         }
         let n = vec3_scale(to_target, 1.0 / d);
@@ -151,6 +151,19 @@ pub struct TargetProjection {
 }
 
 impl TargetProjection {
+    pub(crate) fn is_finite(&self) -> bool {
+        self.target_pos.iter().chain(&self.target_vel).all(|v| v.is_finite())
+            && self.target_dist_cm.is_finite()
+            && self.target_radius_cm.is_finite()
+            && self.target_half_height_cm.is_finite()
+            && self.u_norm.is_finite()
+            && self.v_norm.is_finite()
+            && self.r_norm.is_finite()
+            && self.delta_yaw_deg.is_finite()
+            && self.delta_pitch_deg.is_finite()
+            && self.angle_to_center_deg.is_finite()
+    }
+
     /// 恢复投影时的几何形态，包括同帧击杀时已回溯的形态；不含血量等游戏状态。
     pub(crate) fn geometry(&self) -> BotSnapshot {
         BotSnapshot {
@@ -210,6 +223,9 @@ pub fn project_aim_onto_bot(
     cam_rot: [f32; 3],
     bot: &BotSnapshot,
 ) -> Option<TargetProjection> {
+    if !bot.half_height.is_finite() {
+        return None;
+    }
     let plane = ViewAlignedPlane::build(cam_pos, bot.pos)?;
     let u_aim = aim_unit_vector(cam_rot);
     let cos_theta = vec3_dot(u_aim, plane.normal);
@@ -264,7 +280,7 @@ pub fn project_aim_onto_bot(
     let delta_yaw = wrap_angle_deg(cam_rot[1] as f64 - target_yaw);
     let delta_pitch = cam_rot[0] as f64 - target_pitch;
 
-    Some(TargetProjection {
+    let projection = TargetProjection {
         actor_id: bot.actor_id,
         target_pos: bot.pos,
         target_vel: bot.vel,
@@ -278,7 +294,9 @@ pub fn project_aim_onto_bot(
         delta_yaw_deg: delta_yaw as f32,
         delta_pitch_deg: delta_pitch as f32,
         angle_to_center_deg: angle_deg as f32,
-    })
+    };
+    // f64 几何量缩窄到 f32 后也可能溢出，缺测不能当作有效靶面。
+    projection.is_finite().then_some(projection)
 }
 
 /// 提取帧中有效的活动 Bot 切片
@@ -290,7 +308,8 @@ pub fn active_bots(frame: &WorldFrameSnapshot) -> &[BotSnapshot] {
 
 /// 相邻采样间复用同一 actor_id 的重生跳变，投影与亚运动回溯共用。
 pub(crate) fn respawn_jump(prev: &BotSnapshot, curr: &BotSnapshot) -> bool {
-    vec3_norm(vec3_sub(to_f64_3(curr.pos), to_f64_3(prev.pos))) > 50.0
+    let distance = vec3_norm(vec3_sub(to_f64_3(curr.pos), to_f64_3(prev.pos)));
+    distance.is_finite() && distance > 50.0
 }
 
 /// 防击杀消失与同帧瞬移回溯：
@@ -507,6 +526,9 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
             .copied()
             .unwrap_or(frames.len());
         let t_shot = frames[k].timestamp_ms;
+        if !t_shot.is_finite() {
+            continue;
+        }
         let shot_weapon = frames[k].weapon_actor_id;
         let same_weapon = |a: u64, b: u64| a == 0 || b == 0 || a == b;
 
@@ -522,7 +544,7 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
             (shot_indices[shot_pos - 1] + 1).min(k)
         };
         for j in (back_start..k).rev() {
-            if t_shot - frames[j].timestamp_ms > 10.0 {
+            if !(0.0..=10.0).contains(&(t_shot - frames[j].timestamp_ms)) {
                 break;
             }
             if frames[j].weapon_counter_valid && !same_weapon(frames[j].weapon_actor_id, shot_weapon)
@@ -537,7 +559,7 @@ pub fn detect_and_project_shots(frames: &[WorldFrameSnapshot]) -> Vec<DetectedSh
         }
         if !is_hit {
             for j in k..=next_shot_idx.min(frames.len() - 1) {
-                if frames[j].timestamp_ms - t_shot > 50.0 {
+                if !(0.0..=50.0).contains(&(frames[j].timestamp_ms - t_shot)) {
                     break;
                 }
                 if j > k

@@ -54,6 +54,23 @@ pub struct SubmovementResult {
     pub path_eff: f32,
 }
 
+impl SubmovementResult {
+    pub(crate) fn is_finite(&self) -> bool {
+        self.flick_angle_deg.is_finite()
+            && self.peak_angular_velocity_deg_s.is_finite()
+            && self.ttfm_ms.is_finite()
+            && self.primary_flick_ms.is_finite()
+            && self.micro_corr_ms.is_finite()
+            && self.trigger_delay_ms.is_finite()
+            && self.landing_ratio.is_finite()
+            && self.overshoot_magnitude_deg.is_finite()
+            && self.undershoot_magnitude_deg.is_finite()
+            && self.path_eff.is_finite()
+            && self.onset_offset_deg.is_none_or(|[x, y]| x.is_finite() && y.is_finite())
+            && self.ballistic_angle_bias_deg.is_none_or(f32::is_finite)
+    }
+}
+
 /// Meyer 亚运动分割与落点分类：
 /// 在 [segment_start_idx, shot_idx] 内：
 /// 1. 定位峰值角速度 ω_peak 时刻 t_peak；
@@ -102,6 +119,8 @@ pub(crate) fn analyze_target_submovement(
     for i in (segment_start_idx..shot_idx).rev() {
         let frame = &frames[i];
         if frames[shot_idx].timestamp_ms - frame.timestamp_ms > 2000.0
+            || !kin.timestamps_ms[i].is_finite()
+            || !frame.cam_pos.iter().all(|v| v.is_finite())
             || continuous_interval_ms(frame, &frames[i + 1], kin.dt_sec * 1000.).is_none()
         {
             break;
@@ -110,7 +129,10 @@ pub(crate) fn analyze_target_submovement(
             let Some(bot) = active_bots(frame).iter().find(|b| b.actor_id == actor_id) else {
                 break;
             };
-            if respawn_jump(bot, current) || (bot.max_health > 0. && bot.health <= 0.) {
+            if !bot.pos.iter().all(|v| v.is_finite())
+                || respawn_jump(bot, current)
+                || (bot.max_health > 0. && bot.health <= 0.)
+            {
                 break;
             }
             current = bot;

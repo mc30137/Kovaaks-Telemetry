@@ -13,7 +13,11 @@ pub fn analyze_smoothness(
     flicks: &[AnalyzedShotFlick],
 ) -> (SmoothnessAndMechanics, Vec<f32>) {
     // 1. 平均 LDLJ：优先使用各次拉枪的 LDLJ；若无开火则按整局切窗计算
-    let mut ldlj_vals: Vec<f64> = flicks.iter().filter_map(|f| f.ldlj).collect();
+    let mut ldlj_vals: Vec<f64> = flicks
+        .iter()
+        .filter_map(|f| f.ldlj)
+        .filter(|v| (*v as f32).is_finite())
+        .collect();
     if ldlj_vals.is_empty() && frames.len() >= 25 {
         let win = 250_usize; // ~500ms 窗口
         let mut start = 0;
@@ -61,7 +65,7 @@ pub fn analyze_smoothness(
         .angular_speed_deg_s
         .iter()
         .copied()
-        .filter(|v| v.is_finite() && *v >= 0.0)
+        .filter(|v| (0.0..=f64::from(f32::MAX)).contains(v))
         .collect();
     let avg_angular_velocity_deg_s = if !valid_speeds.is_empty() {
         (valid_speeds.iter().sum::<f64>() / valid_speeds.len() as f64) as f32
@@ -76,7 +80,7 @@ pub fn analyze_smoothness(
     let max_angular_velocity_deg_s = peak_slice
         .iter()
         .copied()
-        .filter(|v| v.is_finite() && *v >= 0.0)
+        .filter(|v| (0.0..=f64::from(f32::MAX)).contains(v))
         .fold(0.0_f64, f64::max)
         .max(avg_angular_velocity_deg_s as f64) as f32;
 
@@ -109,7 +113,11 @@ pub fn analyze_smoothness(
 
     for f in flicks {
         let k = f.shot.frame_idx;
-        let t_shot = frames[k].timestamp_ms;
+        let Some(shot_frame) = frames.get(k) else {
+            per_shot_drifts.push(0.0);
+            continue;
+        };
+        let t_shot = shot_frame.timestamp_ms;
         let target_id = f.shot.projection.actor_id;
 
         // 固定开火时的靶面和相机位置，只比较两次朝向，排除靶子移动和玩家平移。
@@ -126,7 +134,7 @@ pub fn analyze_smoothness(
         }
         let pre = &frames[pre_idx];
         let frozen = if t_shot - pre.timestamp_ms >= 12.0 {
-            project_aim_onto_bot(frames[k].cam_pos, pre.cam_rot, &projection.geometry())
+            project_aim_onto_bot(shot_frame.cam_pos, pre.cam_rot, &projection.geometry())
         } else {
             None
         };
@@ -153,6 +161,10 @@ pub fn analyze_smoothness(
         };
         let (du, dv) = (ax * fraction, ay * fraction);
         let drift_norm = du.hypot(dv);
+        if !(drift_norm as f32).is_finite() {
+            per_shot_drifts.push(0.0);
+            continue;
+        }
         per_shot_drifts.push(drift_norm as f32);
         drift_sum += drift_norm;
         drift_count += 1;
