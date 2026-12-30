@@ -6,9 +6,9 @@
 use crate::collector::perf_watcher::PerfDecodedRun;
 use crate::gui::data::{
     classify_scenario_category, is_backfill_coordinate_system, is_beam_tick_session,
-    is_synthetic_scenario_hash, ScenarioCategory,
+    is_synthetic_scenario_hash, parse_timestamp_utc_to_epoch_ms, ScenarioCategory,
 };
-use crate::types::{AiCoachSessionReport, FatigueSegment, ShotEventRecord, TrackingAnalysis};
+use crate::types::{AiCoachSessionReport, FatigueSegment, MissTimingBreakdown, ShotEventRecord, TrackingAnalysis};
 
 use super::schema::{BilingualText, DiagnosisConfig, GateStatus, MechanismProfile, QualityGateResult};
 
@@ -65,7 +65,7 @@ pub fn resolve_mechanism_profile(
                 MechanismProfile::DynamicClick
             } else if report.tracking_analysis.applicable {
                 MechanismProfile::ContinuousTracking
-            } else if perf_run.is_some() {
+            } else if verified_perf(report, perf_run, MechanismProfile::OfficialScoreOnly).is_some() {
                 MechanismProfile::OfficialScoreOnly
             } else {
                 MechanismProfile::DynamicClick
@@ -101,20 +101,48 @@ pub(super) fn valid_segment(s: &FatigueSegment) -> bool {
     start >= 0.0 && end.is_finite() && end > start && s.acc_pct > 0.0 && s.acc_pct <= 100.0
 }
 
+pub(super) fn valid_miss_timing(b: &MissTimingBreakdown) -> bool {
+    b.total_misses_analyzed > 0
+        && (0.0..=100.0).contains(&b.early_click_pct)
+        && (0.0..=100.0).contains(&b.late_click_pct)
+        && b.early_click_pct + b.late_click_pct <= 100.0
+        && b.avg_early_lead_ms.is_finite() && b.avg_late_lag_ms.is_finite()
+}
+
 pub(super) fn valid_exit_shares(ta: &TrackingAnalysis) -> bool {
     (0.0..=100.0).contains(&ta.leading_exit_pct) && (0.0..=100.0).contains(&ta.lagging_exit_pct)
 }
 
 /// 不把其他场景的时间轴（含暂停标记）用于本局。旧记录可能没有哈希。
-pub(super) fn matching_perf<'a>(
+fn matching_perf<'a>(
     report: &AiCoachSessionReport, perf: Option<&'a PerfDecodedRun>,
 ) -> Option<&'a PerfDecodedRun> {
     let meta = &report.session_meta;
+    // 解码器本身就会设置 summary.perf_file_matched，只有报告能确认与本局的关联。
     perf.filter(|p| {
-        (meta.scenario_hash.is_empty() || p.summary.scenario_hash.is_empty()
-            || meta.scenario_hash == p.summary.scenario_hash)
-            && (meta.integrity_check.perf_file_matched || p.summary.perf_file_matched
-                || (meta.scenario_hash.is_empty() && p.summary.scenario_hash.is_empty()))
+        meta.integrity_check.perf_file_matched
+            && (meta.scenario_hash.is_empty() || p.summary.scenario_hash.is_empty()
+                || meta.scenario_hash == p.summary.scenario_hash)
+            && parse_timestamp_utc_to_epoch_ms(&meta.timestamp_utc)
+                .zip(parse_timestamp_utc_to_epoch_ms(&p.summary.timestamp_utc))
+                .is_none_or(|(r, t)| r == t)
+    })
+}
+
+pub(super) fn verified_perf<'a>(
+    report: &AiCoachSessionReport,
+    perf: Option<&'a PerfDecodedRun>,
+    mechanism: MechanismProfile,
+) -> Option<&'a PerfDecodedRun> {
+    let ic = &report.session_meta.integrity_check;
+    matching_perf(report, perf).filter(|p| {
+        if ic.has_pause() || !has_verified_perf_timeline(Some(p)) {
+            return false;
+        }
+        // 只有离散逐发局独立计算命中率。光束局即使留有旧版伪逐发事件，仍须核对秒桶。
+        (is_discrete_click_mechanism(mechanism) && !report.shot_events.is_empty())
+            || (p.timeline.iter().map(|b| b.shots_fired).sum::<u32>() == ic.official_shots_fired
+                && p.timeline.iter().map(|b| b.shots_hit).sum::<u32>() == ic.official_shots_hit)
     })
 }
 
@@ -212,7 +240,7 @@ pub fn evaluate_quality_gate(
     }
 
     let is_beam = is_beam_tick_session(report);
-    let perf_ok = !ic.has_pause() && has_verified_perf_timeline(perf_run);
+    let perf_ok = verified_perf(report, perf_run, mechanism).is_some();
     if perf_ok {
         available.push("perf_timeline".to_string());
     } else {
@@ -262,6 +290,7 @@ pub fn evaluate_quality_gate(
             }
             if report.flick_kinetics.miss_timing_breakdown.total_misses_analyzed
                 >= config.miss_timing_min_analyzed
+                && valid_miss_timing(&report.flick_kinetics.miss_timing_breakdown)
             {
                 available.push("miss_timing".to_string());
             } else {
@@ -382,6 +411,7 @@ fn continuous_analysis_and_diagnosis_agree_on_time_evidence() {
     };
     let mut report = AiCoachSessionReport::default();
     report.session_meta.duration_sec = 60.0;
+    report.session_meta.integrity_check.perf_file_matched = true;
     for (pauses, unverified, blocked) in [
         (Some((1, 0.2)), false, true),
         (Some((1, 0.0)), false, true),

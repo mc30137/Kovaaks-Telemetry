@@ -20,29 +20,31 @@ pub fn best_grid_hit_window(
     shots: &[&ShotEventRecord],
     duration_sec: f64,
 ) -> Option<(f64, f64, usize, usize, f64, f64, usize)> {
-    if shots.len() < 24 || !duration_sec.is_finite() || duration_sec < 20.0 {
+    if shots.len() < 24 || duration_sec < 20.0 || !valid_shot_times(shots, duration_sec) {
         return None;
     }
     let win_sec = if duration_sec < 40.0 { 7.0 } else { 10.0 };
     let step_sec = win_sec * 0.5;
     let max_start = (duration_sec - win_sec).max(0.0);
-    let mut grid_count = 0usize;
-    let mut start = 0.0;
-    let mut best: Option<(f64, f64, usize, usize, f64, f64)> = None;
-    while start <= max_start + 0.05 {
-        grid_count += 1;
-        let t0 = start * 1000.0;
-        let t1 = (start + win_sec) * 1000.0;
-        let mut count = 0usize;
-        let mut hits = 0usize;
-        for s in shots {
-            if s.t_ms >= t0 && s.t_ms <= t1 {
-                count += 1;
-                if s.is_hit {
-                    hits += 1;
-                }
+    // 只枚举有样本的窗口，避免极长时长导致空窗循环甚至浮点步长失效。
+    // 窗口含两端，正好落在网格点上的一发最多属于三个窗口。校正仍计入所有空窗。
+    let last = ((max_start + 0.05) / step_sec).floor() as usize;
+    let grid_count = last.checked_add(1)?;
+    let mut windows = std::collections::BTreeMap::new();
+    for s in shots {
+        let slot = (s.t_ms / (step_sec * 1000.0)) as usize;
+        for index in slot.saturating_sub(2)..=slot.min(last) {
+            let start = index as f64 * step_sec;
+            if s.t_ms >= start * 1000.0 && s.t_ms <= (start + win_sec) * 1000.0 {
+                let (count, hits) = windows.entry(index).or_insert((0usize, 0usize));
+                *count += 1;
+                *hits += usize::from(s.is_hit);
             }
         }
+    }
+    let mut best: Option<(f64, f64, usize, usize, f64, f64)> = None;
+    for (index, (count, hits)) in windows {
+        let t0 = index as f64 * step_sec * 1000.0;
         if count >= 8 {
             let hps = hits as f64 / win_sec;
             let acc = 100.0 * hits as f64 / count as f64;
@@ -50,9 +52,8 @@ pub fn best_grid_hit_window(
                 best = Some((t0, acc, hits, count, hps, win_sec));
             }
         }
-        start += step_sec;
     }
-    best.map(|(t0, acc, hits, count, hps, ws)| (t0, acc, hits, count, hps, ws, grid_count.max(1)))
+    best.map(|(t0, acc, hits, count, hps, ws)| (t0, acc, hits, count, hps, ws, grid_count))
 }
 
 /// 单局提取出的轻量可比特征向量
@@ -88,7 +89,7 @@ pub struct RunFeatures {
 #[derive(Debug, Clone)]
 pub struct HistoryBaseline {
     pub comparable_count: usize,
-    min_metric_runs: usize,
+    pub(super) min_metric_runs: usize,
     seen_runs: HashSet<(u64, u32, u64)>,
     /// Paired whole-run rates and accuracies from reconciled official counts.
     pub score_rates: Vec<f64>,
@@ -185,25 +186,26 @@ pub(super) fn whole_run_accuracy_rate(report: &AiCoachSessionReport) -> Option<(
         })
 }
 
+pub(super) fn valid_shot_times(shots: &[&ShotEventRecord], duration: f64) -> bool {
+    let end = duration * 1000.0;
+    // 只容忍局末 50ms 内的采样/官方时长对账抖动；中点仍由有效局长决定，
+    // 不以最后一发延伸局长。明显越界、非法时间及非单调输入仍不可比较。
+    const TAIL_CLOCK_JITTER_MS: f64 = 50.0;
+    end.is_finite() && end > 0.0
+        && shots.iter().all(|s| (0.0..=end + TAIL_CLOCK_JITTER_MS).contains(&s.t_ms))
+}
+
 /// The cut is the midpoint of effective game time. A shot exactly at the cut belongs to H2.
 pub(super) fn time_half_index(
     shots: &[&ShotEventRecord],
     duration: f64,
     min: usize,
 ) -> Option<usize> {
-    let end = duration * 1000.0;
-    // 只容忍局末 50ms 内的采样/官方时长对账抖动；中点仍由有效局长决定，
-    // 不以最后一发延伸局长。明显越界、非法时间及非单调输入仍不可比较。
-    const TAIL_CLOCK_JITTER_MS: f64 = 50.0;
-    if !end.is_finite()
-        || end <= 0.0
-        || shots.iter().any(|s| !(0.0..=end + TAIL_CLOCK_JITTER_MS).contains(&s.t_ms))
-        || shots.windows(2).any(|w| w[0].t_ms > w[1].t_ms)
-    {
+    if !valid_shot_times(shots, duration) || shots.windows(2).any(|w| w[0].t_ms > w[1].t_ms) {
         return None;
     }
-    let mid = shots.partition_point(|s| s.t_ms < end * 0.5);
-    (mid >= min && shots.len() - mid >= min).then_some(mid)
+    let mid = shots.partition_point(|s| s.t_ms < duration * 1000.0 * 0.5);
+    (mid > 0 && mid < shots.len() && mid >= min && shots.len() - mid >= min).then_some(mid)
 }
 
 fn is_comparable(
@@ -293,12 +295,14 @@ pub fn extract_run_features(
     ) = if discrete {
         let shots = ordered_shots(report);
         let times: Vec<f64> = shots.iter().map(|s| s.t_ms).collect();
-        let rate = active_fire_rate_from_times(&times);
+        let valid_times = valid_shot_times(&shots, dur);
+        let rate = active_fire_rate_from_times(&times).filter(|_| valid_times);
 
         let open_end_ms = (dur * 0.25).min(config.opening_window_max_sec) * 1000.0;
         let open_shots: Vec<_> = shots.iter().filter(|s| s.t_ms <= open_end_ms).collect();
         let rest_shots: Vec<_> = shots.iter().filter(|s| s.t_ms > open_end_ms).collect();
-        let open_diff = if report.session_meta.integrity_check.opening_baseline_compensated_fired <= 2
+        let open_diff = if valid_times && !open_shots.is_empty() && !rest_shots.is_empty()
+            && report.session_meta.integrity_check.opening_baseline_compensated_fired <= 2
             && open_shots.len() >= config.opening_min_shots
             && rest_shots.len() >= config.opening_min_rest_shots
         {

@@ -56,8 +56,8 @@ fn check_speed_accuracy_intra_run(
         abstentions.push(AbstentionNotice {
             topic: "speed_accuracy_intra".to_string(),
             reason: BilingualText::new(
-                "有效开火帧角速度样本不足（旧版报告缺少该字段），已跳过局内速度-命中分层检验。",
-                "Insufficient shot angular speed samples (missing in legacy reports); skipping intra-run speed-accuracy test.",
+                "同时具备有效角速度与甩枪角度的样本不足，跳过局内速度与命中率分层检验。",
+                "Too few shots with usable angular speed and flick angle for the speed–accuracy check.",
             ),
         });
         return;
@@ -1004,10 +1004,7 @@ fn check_firing_timing_and_slip(
                 ),
             ),
         });
-    } else if !(0.0..=100.0).contains(&b.early_click_pct)
-        || !(0.0..=100.0).contains(&b.late_click_pct)
-        || !b.avg_early_lead_ms.is_finite() || !b.avg_late_lag_ms.is_finite()
-    {
+    } else if !super::gate::valid_miss_timing(b) {
         abstentions.push(AbstentionNotice {
             topic: "firing_timing".into(),
             reason: BilingualText::new("早按或晚按数据无效，跳过时机判断。",
@@ -1164,15 +1161,9 @@ fn check_firing_timing_and_slip(
         && ((slip_n as f64 / total_shots as f64) >= 0.05
             || (total_misses > 0 && (slip_n as f64 / total_misses as f64) >= 0.30))
     {
-        let dir_text = if cd.dominant_pull_direction.trim().is_empty() {
-            "混合方向"
-        } else {
-            cd.dominant_pull_direction.trim()
-        };
-        let dir_en = if cd.dominant_pull_direction.trim().is_empty() {
-            "mixed directions"
-        } else {
-            cd.dominant_pull_direction.trim()
+        let (dir_zh, dir_en) = match cd.dominant_pull_direction.trim() {
+            "" | "NONE" => (String::new(), String::new()),
+            dir => (format!("，主要偏向 {dir}"), format!(", mostly toward {dir}")),
         };
         findings.push(DiagnosisFinding {
             code: DiagnosisCode::ClickMomentSlip,
@@ -1186,11 +1177,11 @@ fn check_firing_timing_and_slip(
             ),
             observation: BilingualText::new(
                 format!(
-                    "有 {} 发（占总开火 {:.1}%）在开火前准星曾在靶内、点击瞬间已滑出，主要偏向 {}。",
-                    slip_n, 100.0 * slip_n as f64 / total_shots as f64, dir_text
+                    "有 {} 发（占总开火 {:.1}%）在开火前准星曾在靶内、点击瞬间已滑出{dir_zh}。",
+                    slip_n, 100.0 * slip_n as f64 / total_shots as f64
                 ),
                 format!(
-                    "{} shots ({:.1}% of shots) were on target just before firing and slipped off at click time, mostly toward {dir_en}.",
+                    "{} shots ({:.1}% of shots) were on target just before firing and slipped off at click time{dir_en}.",
                     slip_n, 100.0 * slip_n as f64 / total_shots as f64
                 ),
             ),

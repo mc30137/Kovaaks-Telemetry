@@ -6,7 +6,7 @@ use crate::gui::data::is_beam_tick_session;
 use crate::types::{AiCoachSessionReport, ShotEventRecord};
 
 use super::baseline::{best_grid_hit_window, earlier_epoch, time_half_index, whole_run_accuracy_rate, HistoryBaseline};
-use super::gate::{has_verified_perf_timeline, is_discrete_click_mechanism, matching_perf, ordered_shots, valid_segment};
+use super::gate::{has_verified_perf_timeline, is_discrete_click_mechanism, ordered_shots, valid_segment, verified_perf};
 use super::schema::{
     AbstentionNotice, ActionSuggestion, BilingualText, DiagnosisCode, DiagnosisConfig,
     DiagnosisFinding, DiagnosisInput, EpistemicLevel, FindingPolarity, FindingSeverity,
@@ -27,11 +27,12 @@ pub fn evaluate_temporal_and_attribution(
     abstentions: &mut Vec<AbstentionNotice>,
 ) -> Option<ScoreAttribution> {
     let report = input.report;
-    let perf_run = matching_perf(report, input.perf_run).filter(|p| has_verified_perf_timeline(Some(p)));
+    let perf_run = verified_perf(report, input.perf_run, mechanism);
     let is_beam = is_beam_tick_session(report);
     let discrete = is_discrete_click_mechanism(mechanism) && !is_beam && !report.shot_events.is_empty();
     let shots = if discrete { ordered_shots(report) } else { Vec::new() };
     let blind_opening = report.session_meta.integrity_check.opening_baseline_compensated_fired > 2;
+    let invalid_times = discrete && !super::baseline::valid_shot_times(&shots, report.session_meta.duration_sec);
     if blind_opening {
         abstentions.push(AbstentionNotice {
             topic: "opening_state".into(),
@@ -40,10 +41,18 @@ pub fn evaluate_temporal_and_attribution(
                 "Opening blind-window compensation was applied. Opening diagnosis skipped.",
             ),
         });
+    } else if invalid_times {
+        abstentions.push(AbstentionNotice {
+            topic: "opening_state".into(),
+            reason: BilingualText::new(
+                "逐发时间戳无效，无法可靠划分开局窗口。",
+                "Invalid shot timestamps prevent a reliable opening comparison.",
+            ),
+        });
     }
 
     if discrete {
-        if !blind_opening {
+        if !blind_opening && !invalid_times {
             check_opening_discrete(report, &shots, baseline, config, findings, abstentions);
         }
         check_halves_discrete(report, &shots, baseline, config, findings, abstentions);
@@ -60,7 +69,7 @@ pub fn evaluate_temporal_and_attribution(
         check_halves_segments_fallback(report, findings, abstentions);
     }
 
-    check_historical_strength(report, mechanism, baseline, findings, abstentions);
+    check_historical_strength(report, baseline, findings, abstentions);
     let attribution = build_score_attribution(report, &shots, baseline, findings);
     if let Some(perf) = perf_run {
         check_sector_offset_perf(perf, input, config, findings, abstentions);
@@ -410,18 +419,12 @@ fn check_halves_discrete(
     let span1 = (range1.end_sec - range1.start_sec).max(0.0);
     let span2 = (range2.end_sec - range2.start_sec).max(0.0);
     // 后半程放慢改用中位相邻开火间隔（ISI）比较，避免局末 2–3s 等待空窗产生伪放慢
-    let isi_ratio = match (
-        median_inter_shot_interval_ms(&t1),
-        median_inter_shot_interval_ms(&t2),
-    ) {
-        (Some(i1), Some(i2)) if i1 > 10.0 => Some(i2 / i1),
-        _ => None,
-    };
-    let cadence_dropped = !acc_dropped
-        && test.diff_pct.abs() < config.half_drop_pp
-        && span1 >= config.half_min_active_sec
-        && span2 >= config.half_min_active_sec
-        && isi_ratio.is_some_and(|r| r >= 1.15);
+    let slower_intervals = median_inter_shot_interval_ms(&t1)
+        .zip(median_inter_shot_interval_ms(&t2))
+        .filter(|&(i1, i2)| {
+            i1 > 10.0 && i2 / i1 >= 1.15 && test.diff_pct.abs() < config.half_drop_pp
+                && span1 >= config.half_min_active_sec && span2 >= config.half_min_active_sec
+        });
 
     if acc_dropped {
         let adjusted = adjusted_half_gap(h1, h2, config.half_min_shots);
@@ -527,28 +530,25 @@ fn check_halves_discrete(
             evidence,
             time_ranges: vec![range1, range2],
         });
-    } else if cadence_dropped {
-        let rr = rate_ratio.unwrap_or(1.0);
+    } else if let Some((i1, i2)) = slower_intervals {
         findings.push(DiagnosisFinding {
             code: DiagnosisCode::SecondHalfCadenceDrop,
             polarity: FindingPolarity::Issue,
             severity: FindingSeverity::Medium,
             epistemic: EpistemicLevel::StatisticalInference,
-            priority_score: ((1.0 - rr) * 120.0) as f32,
+            priority_score: ((1.0 - rate_ratio.unwrap_or(1.0)) * 120.0) as f32,
             headline: BilingualText::new(
-                "后半程命中率维持，但出手节奏明显放慢",
-                "Accuracy held steady, but firing pace slowed in the second half",
+                "后半程命中率接近前半程，开火间隔中位数变长",
+                "Similar second-half accuracy with a longer median interval between shots",
             ),
             observation: BilingualText::new(
                 format!(
-                    "后半程（{:.0}–{:.0}s）命中率 {:.1}%（与前半程差 {:+.1} 个百分点），但出手频率从 {:.2}/s 降至 {:.2}/s（{:+.0}%）。",
-                    range2.start_sec, range2.end_sec, test.p2_pct, test.diff_pct,
-                    rate1.unwrap_or(0.0), rate2.unwrap_or(0.0), (rr - 1.0) * 100.0
+                    "后半程（{:.0}–{:.0}s）命中率 {:.1}%（与前半程差 {:+.1} 个百分点），相邻开火间隔中位数从 {i1:.0} ms 增至 {i2:.0} ms。",
+                    range2.start_sec, range2.end_sec, test.p2_pct, test.diff_pct
                 ),
                 format!(
-                    "Second-half accuracy ({:.0}–{:.0}s) held at {:.1}% ({:+.1} pp vs first half), while fire rate dropped from {:.2}/s to {:.2}/s ({:+.0}%).",
-                    range2.start_sec, range2.end_sec, test.p2_pct, test.diff_pct,
-                    rate1.unwrap_or(0.0), rate2.unwrap_or(0.0), (rr - 1.0) * 100.0
+                    "Second-half accuracy ({:.0}–{:.0}s) was {:.1}% ({:+.1} pp vs first half). The median interval between shots rose from {i1:.0} ms to {i2:.0} ms.",
+                    range2.start_sec, range2.end_sec, test.p2_pct, test.diff_pct
                 ),
             ),
             possible_factors: vec![BilingualText::new(
@@ -566,11 +566,11 @@ fn check_halves_discrete(
                 ),
             }),
             evidence: vec![MetricTrace {
-                metric_key: "half_fire_rate_ratio".to_string(),
-                label: BilingualText::new("后半程相对前半程射速", "Second vs. first half fire rate"),
-                observed_value: rate2.unwrap_or(0.0),
-                baseline_value: rate1,
-                unit: "shots/s".to_string(),
+                metric_key: "half_median_isi_ms".to_string(),
+                label: BilingualText::new("后半程与前半程开火间隔中位数", "Median shot interval, second vs. first half"),
+                observed_value: i2,
+                baseline_value: Some(i1),
+                unit: "ms".to_string(),
                 sample_size: h2.len() as u32,
                 time_range: Some(range2),
                 example_shot_ids: Vec::new(),
@@ -1006,7 +1006,6 @@ fn check_peak_stretch_discrete(
 
 fn check_historical_strength(
     report: &AiCoachSessionReport,
-    _mechanism: MechanismProfile,
     baseline: &HistoryBaseline,
     findings: &mut Vec<DiagnosisFinding>,
     abstentions: &mut Vec<AbstentionNotice>,
@@ -1016,12 +1015,12 @@ fn check_historical_strength(
             topic: "history_baseline".to_string(),
             reason: BilingualText::new(
                 format!(
-                    "同配置可比历史局仅 {} 局（需 ≥5 局），暂不输出个人历史定位结论。",
-                    baseline.comparable_count
+                    "同配置可比历史局仅 {} 局（需 ≥{} 局），暂不输出个人历史定位结论。",
+                    baseline.comparable_count, baseline.min_metric_runs
                 ),
                 format!(
-                    "Only {} comparable prior runs available (need ≥5); skipping personal-baseline comparison.",
-                    baseline.comparable_count
+                    "Only {} comparable prior runs available (need ≥{}). Skipping personal-baseline comparison.",
+                    baseline.comparable_count, baseline.min_metric_runs
                 ),
             ),
         });
@@ -1053,12 +1052,12 @@ fn check_historical_strength(
             ),
             observation: BilingualText::new(
                 format!(
-                    "本局得分 {:.1}，超过同配置 {} 局历史中位数 {:.1} 及 P75（{:.1}）。",
-                    score, baseline.comparable_count, med, q75
+                    "本局得分 {:.1}，高于同配置 {} 局历史中位数 {:.1}，达到或超过 P75（{:.1}）。",
+                    score, baseline.scores.len(), med, q75
                 ),
                 format!(
-                    "Score {:.1} topped your median ({:.1}) and P75 ({:.1}) across {} comparable runs.",
-                    score, med, q75, baseline.comparable_count
+                    "Score {:.1} exceeded the median ({:.1}) and met or exceeded P75 ({:.1}) across {} comparable runs.",
+                    score, med, q75, baseline.scores.len()
                 ),
             ),
             possible_factors: Vec::new(),
@@ -1096,7 +1095,7 @@ fn build_score_attribution(
     baseline: &HistoryBaseline,
     findings: &mut Vec<DiagnosisFinding>,
 ) -> Option<ScoreAttribution> {
-    if !baseline.baseline_ready {
+    if !baseline.baseline_ready || !baseline.current.score.is_finite() {
         return None;
     }
     let base_score = baseline.metric_median(&baseline.scores)?;
@@ -1214,22 +1213,41 @@ fn build_score_attribution(
 
 fn check_sector_offset_perf(
     perf: &PerfDecodedRun,
-    prior_perf_runs: &[&PerfDecodedRun],
+    input: &DiagnosisInput<'_>,
     config: &DiagnosisConfig,
     findings: &mut Vec<DiagnosisFinding>,
     abstentions: &mut Vec<AbstentionNotice>,
 ) {
-    if !has_verified_perf_timeline(Some(perf)) {
-        return;
+    let n = perf.timeline.len();
+    let bounds = [(0, n / 3), (n / 3, 2 * n / 3), (2 * n / 3, n)];
+    // 已核验每秒唯一且不越界。按秒号还原累加顺序，避免排列和浮点加法顺序影响结果。
+    let scores = |run: &PerfDecodedRun| {
+        let mut ticks = vec![0.0; n];
+        for b in &run.timeline {
+            ticks[b.sec as usize] = f64::from(b.score_delta);
+        }
+        let sectors = bounds.map(|(a, b)| ticks[a..b].iter().sum::<f64>());
+        (ticks.iter().sum::<f64>(), sectors)
+    };
+    let mut dated = std::collections::BTreeMap::new();
+    for p in input.prior_perf_runs {
+        let Some(epoch) = earlier_epoch(&input.report.session_meta.timestamp_utc, &p.summary.timestamp_utc) else {
+            continue;
+        };
+        if perf.summary.scenario_hash.is_empty() || p.summary.scenario_hash != perf.summary.scenario_hash
+            || p.timeline.len() != n || !has_verified_perf_timeline(Some(p))
+        {
+            continue;
+        }
+        // 同一时间戳只计一次。若副本的赛段数据冲突，整组不用于对比。
+        let sample = Some(scores(p));
+        dated.entry(epoch).and_modify(|old| {
+            if *old != sample {
+                *old = None;
+            }
+        }).or_insert(sample);
     }
-    let valid_priors: Vec<&&PerfDecodedRun> = prior_perf_runs
-        .iter()
-        .filter(|p| {
-            has_verified_perf_timeline(Some(p))
-                && p.timeline.len() == perf.timeline.len()
-                && p.summary.scenario_hash == perf.summary.scenario_hash
-        })
-        .collect();
+    let valid_priors: Vec<_> = dated.into_values().flatten().collect();
     if valid_priors.len() < config.min_prior_perf_runs {
         abstentions.push(AbstentionNotice {
             topic: "sector_offset".to_string(),
@@ -1248,29 +1266,20 @@ fn check_sector_offset_perf(
         });
         return;
     }
-    let n = perf.timeline.len();
     if n < 9 {
         return;
     }
-    let bounds = [(0, n / 3), (n / 3, 2 * n / 3), (2 * n / 3, n)];
-    let sector_sum = |r: &PerfDecodedRun, (a, b): (usize, usize)| -> f64 {
-        r.timeline[a..b].iter().map(|t| t.score_delta as f64).sum()
-    };
-
-    let cur_total: f64 = sector_sum(perf, (0, n));
-    let Some(best_prior) = valid_priors
-        .iter()
-        .max_by(|a, b| sector_sum(a, (0, n)).total_cmp(&sector_sum(b, (0, n))))
+    let (cur_total, cur_sectors) = scores(perf);
+    // BTreeMap 按时间升序，max_by 在总分相同时选最近的一局。
+    let Some(&(best_prior_total, best_sectors)) = valid_priors.iter().max_by(|a, b| a.0.total_cmp(&b.0))
     else {
         return;
     };
-    let best_prior_total = sector_sum(best_prior, (0, n));
     let mut pb_sector: Option<(usize, f64)> = None;
-    for (i, &bd) in bounds.iter().enumerate() {
-        let cur = sector_sum(perf, bd);
+    for (i, &cur) in cur_sectors.iter().enumerate() {
         let prior_max = valid_priors
             .iter()
-            .map(|r| sector_sum(r, bd))
+            .map(|(_, sectors)| sectors[i])
             .fold(f64::NEG_INFINITY, f64::max);
         let lead = cur - prior_max;
         if lead > 0.5 && pb_sector.is_none_or(|p| lead > p.1) {
@@ -1286,10 +1295,8 @@ fn check_sector_offset_perf(
         if cur_total < best_prior_total {
             let mut worst_idx = win_idx;
             let mut worst_diff = 0.0;
-            let mut diffs = [0.0f64; 3];
-            for (i, &bd) in bounds.iter().enumerate() {
-                let d = sector_sum(perf, bd) - sector_sum(best_prior, bd);
-                diffs[i] = d;
+            for (i, &cur) in cur_sectors.iter().enumerate() {
+                let d = cur - best_sectors[i];
                 if d < worst_diff {
                     worst_diff = d;
                     worst_idx = i;
@@ -1345,7 +1352,7 @@ fn check_sector_offset_perf(
                 evidence: vec![MetricTrace {
                     metric_key: "sector_diff_vs_pb_pts".to_string(),
                     label: BilingualText::new("最弱赛段相对原纪录分差", "Worst sector vs. PB run"),
-                    observed_value: diffs[worst_idx],
+                    observed_value: worst_diff,
                     baseline_value: Some(0.0),
                     unit: "pts".to_string(),
                     sample_size: valid_priors.len() as u32,

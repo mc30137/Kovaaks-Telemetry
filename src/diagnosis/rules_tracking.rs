@@ -35,7 +35,7 @@ pub fn evaluate_tracking_rules(
 
     check_velocity_bias(ta, baseline, config, findings, abstentions);
     check_reacquisition_and_reversals(ta, baseline, config, findings, abstentions);
-    check_edge_hugging(ta, baseline, config, findings, abstentions);
+    check_edge_hugging(ta, baseline, findings, abstentions);
     check_tracking_strength(ta, baseline, findings);
 }
 
@@ -517,7 +517,6 @@ fn check_reacquisition_and_reversals(
 fn check_edge_hugging(
     ta: &crate::types::TrackingAnalysis,
     baseline: &HistoryBaseline,
-    _config: &DiagnosisConfig,
     findings: &mut Vec<DiagnosisFinding>,
     abstentions: &mut Vec<AbstentionNotice>,
 ) {
