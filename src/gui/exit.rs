@@ -147,14 +147,19 @@ pub(super) fn handle(
 pub(super) fn saving_panel(ctx: &egui::Context, lang: UiLang) -> egui::Rect {
     egui::CentralPanel::default()
         .show(ctx, |ui| {
-            let size = egui::vec2(360.0, 160.0).min(ui.available_size());
+            let avail = ui.available_size();
+            let safe_avail = egui::vec2(avail.x.max(0.0), avail.y.max(0.0));
+            let size = egui::vec2(360.0, 160.0).min(safe_avail);
             let panel = egui::Rect::from_center_size(ui.max_rect().center(), size);
             ui.allocate_ui_at_rect(panel, |ui| {
                 egui::Frame::window(ui.style())
                     .inner_margin(20.0)
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            ui.set_min_size(size - egui::vec2(40.0, 40.0));
+                            ui.set_min_size(egui::vec2(
+                                (size.x - 40.0).max(0.0),
+                                (size.y - 40.0).max(0.0),
+                            ));
                             ui.add_space(8.0);
                             if super::motion::foreground(ctx) {
                                 ui.spinner();
@@ -300,5 +305,26 @@ mod tests {
         let first = *quit.start.get().unwrap();
         quit.request();
         assert_eq!(*quit.start.get().unwrap(), first);
+    }
+
+    #[test]
+    fn w6_saving_panel_handles_extreme_viewports_and_both_languages() {
+        for (w, h) in [(0.0, 0.0), (20.0, 20.0), (320.0, 240.0), (800.0, 600.0), (3840.0, 2160.0)] {
+            for lang in [UiLang::Zh, UiLang::En] {
+                let ctx = egui::Context::default();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, h),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    let rect = saving_panel(ctx, lang);
+                    assert!(rect.min.x.is_finite() && rect.min.y.is_finite());
+                    assert!(rect.max.x.is_finite() && rect.max.y.is_finite());
+                });
+            }
+        }
     }
 }

@@ -438,7 +438,9 @@ impl ReplayTab {
             self.reset_session();
             self.last_session = path.map(|p| p.to_path_buf());
         }
-        self.playhead_ms = self.playhead_ms.clamp(0.0, dur_ms.max(0.0));
+        let safe_dur = if dur_ms.is_finite() { dur_ms.max(0.0) } else { 0.0 };
+        let safe_head = if self.playhead_ms.is_finite() { self.playhead_ms } else { 0.0 };
+        self.playhead_ms = safe_head.clamp(0.0, safe_dur);
     }
 
     /// 对比基准切换时复位自由环顾，避免沿用上一基准的观察角度
@@ -472,13 +474,16 @@ impl ReplayTab {
     fn step_playhead(&mut self, delta_ms: f32, dur_ms: f32) {
         self.playing = false;
         self.window_loop_range = None;
-        self.playhead_ms = (self.playhead_ms + delta_ms).clamp(0.0, dur_ms.max(0.0));
+        let safe_dur = if dur_ms.is_finite() { dur_ms.max(0.0) } else { 0.0 };
+        let next = self.playhead_ms + delta_ms;
+        self.playhead_ms = if next.is_finite() { next } else { 0.0 }.clamp(0.0, safe_dur);
         self.reset_fpv_free_look();
     }
 
     /// 时间轴点击/拖动定位：暂停播放并复位自由环顾
     fn seek_timeline(&mut self, t_ms: f32, dur_ms: f32) {
-        self.playhead_ms = t_ms.clamp(0.0, dur_ms.max(0.0));
+        let safe_dur = if dur_ms.is_finite() { dur_ms.max(0.0) } else { 0.0 };
+        self.playhead_ms = if t_ms.is_finite() { t_ms } else { 0.0 }.clamp(0.0, safe_dur);
         self.playing = false;
         self.window_loop_range = None;
         self.reset_fpv_free_look();
@@ -760,7 +765,10 @@ impl ReplayTab {
 
 /// 将毫秒数格式化为 CS2 Demo 进度条风格的时间字符串 `MM:SS.dd`（百分之一秒精度）。
 pub fn format_cs2_time_ms(ms: f32) -> String {
-    let clamped = ms.max(0.0).round() as u64;
+    if !ms.is_finite() || ms <= 0.0 {
+        return "00:00.00".to_string();
+    }
+    let clamped = ms.round() as u64;
     let total_secs = clamped / 1000;
     let mins = total_secs / 60;
     let secs = total_secs % 60;
@@ -937,13 +945,22 @@ impl ReplayTab {
         let mut hovered_event = None;
         let mut hovered_time_ms = None;
         let track = timeline_track_rect(outer);
-        let dur_ms = dur_ms_override.max(seq.duration_ms as f32).max(1.0);
+        let safe_override = if dur_ms_override.is_finite() {
+            dur_ms_override
+        } else {
+            0.0
+        };
+        let dur_ms = safe_override.max(seq.duration_ms as f32).max(1.0);
 
         // 1. 轨道槽与已播放进度填充
         painter.rect_filled(track, 4.0, Color32::from_rgb(18, 21, 27));
         painter.rect_stroke(track, 4.0, Stroke::new(1.0, palette::BORDER));
 
-        let frac = (self.playhead_ms / dur_ms).clamp(0.0, 1.0);
+        let frac = if self.playhead_ms.is_finite() {
+            (self.playhead_ms / dur_ms).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let head_x = track.left() + track.width() * frac;
         let filled = Rect::from_min_max(track.left_top(), Pos2::new(head_x, track.bottom()));
         painter.rect_filled(
@@ -988,8 +1005,14 @@ impl ReplayTab {
         }
 
         // 2. CS2 Demo 风格底部时间刻度尺（自适应主/副秒级刻度与时间戳标签）
-        let dur_sec = (dur_ms / 1000.0).ceil() as u32;
-        let (major_step_s, minor_step_s) = if dur_sec <= 25 {
+        const MAX_RULER_TICKS: u32 = 240;
+        let dur_sec_f = (dur_ms / 1000.0).ceil();
+        let dur_sec = if dur_sec_f.is_finite() && dur_sec_f >= 0.0 {
+            dur_sec_f.min(u32::MAX as f32) as u32
+        } else {
+            0
+        };
+        let (mut major_step_s, mut minor_step_s) = if dur_sec <= 25 {
             (5u32, 1u32)
         } else if dur_sec <= 75 {
             (10u32, 2u32)
@@ -998,10 +1021,16 @@ impl ReplayTab {
         } else {
             (30u32, 10u32)
         };
+        if dur_sec / minor_step_s.max(1) > MAX_RULER_TICKS {
+            let scaled = (dur_sec / MAX_RULER_TICKS).max(1);
+            minor_step_s = scaled;
+            major_step_s = scaled.saturating_mul(3).max(scaled);
+        }
 
         let mut s = 0u32;
-        while s <= dur_sec {
-            let t_ms = (s * 1000) as f32;
+        let mut ticks = 0u32;
+        while s <= dur_sec && ticks <= MAX_RULER_TICKS {
+            let t_ms = (s as f32) * 1000.0;
             if t_ms <= dur_ms + 50.0 {
                 let ratio = (t_ms / dur_ms).clamp(0.0, 1.0);
                 let x = track.left() + track.width() * ratio;
@@ -1038,14 +1067,18 @@ impl ReplayTab {
                     );
                 }
             }
-            s += minor_step_s.max(1);
+            let Some(next_s) = s.checked_add(minor_step_s.max(1)) else {
+                break;
+            };
+            s = next_s;
+            ticks = ticks.saturating_add(1);
         }
 
         // 3. 战斗事件标记（Kill 贴顶金色菱形旗标、Miss 轨道内下沿品红点、Hit 绿细线）
         let pointer_pos = painter.ctx().pointer_hover_pos();
         let mut best_hover_dist = 5.5_f32;
         for (idx, e) in seq.events.iter().enumerate() {
-            let x = track.left() + track.width() * (e.t_offset_ms as f32 / dur_ms);
+            let x = track.left() + track.width() * (e.t_offset_ms as f32 / dur_ms).clamp(0.0, 1.0);
             match e.event_kind {
                 KIND_KILL => {
                     painter.line_segment(
@@ -1124,10 +1157,13 @@ impl ReplayTab {
                 );
                 let pill_w = galley.size().x + 10.0;
                 let pill_h = 14.0;
-                let pill_x = hx.clamp(
-                    track.left() + pill_w * 0.5,
-                    track.right() - pill_w * 0.5,
-                );
+                let pill_min = track.left() + pill_w * 0.5;
+                let pill_max = track.right() - pill_w * 0.5;
+                let pill_x = if pill_min <= pill_max {
+                    hx.clamp(pill_min, pill_max)
+                } else {
+                    track.center().x
+                };
                 let pill_rect = Rect::from_center_size(
                     Pos2::new(pill_x, outer.top() + 5.5),
                     Vec2::new(pill_w, pill_h),
@@ -1234,5 +1270,46 @@ mod display_menu_tests {
         render(&mut tab, 0.7, Some(Pos2::new(10., 480.)));
         let closed = render(&mut tab, 0.8, None);
         assert!(center(&closed, "550 ms").is_none());
+    }
+
+    #[test]
+    fn w6_replay_time_format_seek_and_narrow_timeline_are_safe() {
+        assert_eq!(format_cs2_time_ms(f32::NAN), "00:00.00");
+        assert_eq!(format_cs2_time_ms(f32::INFINITY), "00:00.00");
+        assert_eq!(format_cs2_time_ms(f32::NEG_INFINITY), "00:00.00");
+        assert_eq!(format_cs2_time_ms(-50.0), "00:00.00");
+        assert_eq!(format_cs2_time_ms(0.0), "00:00.00");
+        assert_eq!(format_cs2_time_ms(61_250.0), "01:01.25");
+
+        let mut tab = ReplayTab::new();
+        tab.playhead_ms = f32::NAN;
+        tab.sync_session(f32::INFINITY, None);
+        assert_eq!(tab.playhead_ms, 0.0);
+        tab.seek_timeline(f32::INFINITY, 10_000.0);
+        assert_eq!(tab.playhead_ms, 0.0);
+        tab.step_playhead(f32::NAN, 10_000.0);
+        assert_eq!(tab.playhead_ms, 0.0);
+        tab.seek_timeline(500.0, f32::NAN);
+        assert_eq!(tab.playhead_ms, 0.0);
+
+        let seq = ReplaySequence::default();
+        for (w, h) in [(60.0, 48.0), (320.0, 240.0), (800.0, 600.0), (3840.0, 2160.0)] {
+            for lang in [UiLang::Zh, UiLang::En] {
+                for dur_override in [0.0, 60_000.0, 1e12, f32::INFINITY, f32::NAN] {
+                    let ctx = egui::Context::default();
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        events: vec![egui::Event::PointerMoved(Pos2::new(w * 0.5, 24.0))],
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let outer = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 48.0));
+                            let _ = tab.paint_cs2_timeline(ui.painter(), outer, &seq, dur_override, lang);
+                        });
+                    });
+                }
+            }
+        }
     }
 }
